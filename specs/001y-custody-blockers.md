@@ -1,6 +1,7 @@
 # Spec 1y: what the exchange owes custody slices 2 to 4 (plan)
 
-Status: draft plan, 2026-11-23; Codex rounds 1 and 2 answered (`plan1y-review.md`, `plan1y-review2.md`, `plan1y-answers.md` in
+Status: draft plan, 2026-11-23; Codex rounds 1 to 3 answered (`plan1y-review.md`, `plan1y-review2.md`, `plan1y-review3.md`,
+`plan1y-answers.md` in
 `~/claude/fbx-next/design-review-2026-11-18/`). Risk tier A (it feeds the money service's tests).
 Scope: the fbx-exchange side of custody spec 3a-3 slices 2, 3 and 4 (addresses and deposits,
 withdrawals, reconciliation) on a **test journal** with a `BTC/bitcoin-testnet4` rail (regtest in
@@ -29,8 +30,8 @@ Each row below is proved on main by a file and line, read with `git show origin/
 | Item 13, a cancel's `withdrawal_prepared` where its authorization is taken | 6 | **done**, mainnet only | 1c line 180 ("A cancel's `withdrawal_prepared` is taken in every state"); `ledgers.rs:708-715` |
 | Item 23, one `withdrawal_broadcast` per change of result | 3 | **done on a mainnet journal only**. A test journal still writes one record per broadcast | 1c line 185 ("This holds in a mainnet journal only"), line 123, line 379 ("three for one attempt are taken"); `ledgers.rs:2904-2915` (`self.is_mainnet()`), `book.rs:1200-1214`; replay re-runs the same path, `replay.rs:442-449` |
 | Item 17, a recovery's cut is never before the verified run | 2, 3 (rows 6, 7); pilot start | **true on a mainnet journal; on a test journal run with `primary` it is an assumption** (section 2) | spec 1 line 456 and Records 3 step 1 (lines 630-636); 1c line 193; `service.rs:1565-1576` |
-| Item 19, a recovery at a chosen cut that a test can run | 2, 3 (rows 6, 7) | **missing**. Recoveries exist only inside fbx-exchange's own tests | `git grep -n "Chain::recover(" origin/main -- crates` finds only `tests/` files and `chain.rs:153`; the recipe is `crates/fbx-api/tests/http.rs:1261-1298` |
-| Item 18, a controllable verifier | 6 (row 38) | mainnet; deferred (section 6) | |
+| Item 19, a recovery at a chosen cut that a test can run | 2, 3 (rows 6, 7) | **missing**. Recoveries exist only inside fbx-exchange's own tests | `git grep -n "Chain::recover(" origin/main -- crates` finds only `tests/` files (the constructor is `chain.rs:153`); the recipe is `crates/fbx-api/tests/http.rs:1261-1298` |
+| Item 18, a controllable verifier | 6 (row 38) | mainnet; deferred (section 7) | |
 
 So for slices 2 to 4 on a test journal, the exchange owes three things: the test fixture (item
 19), the cut rule written down for test journals (item 17), and a decision on item 23 for test
@@ -68,7 +69,7 @@ Two more guards come with it:
   (section 4).
 - **(b) A requirement on the future recovery command.** The operator command line is not planned
   yet (gap map, slice 4; 1p 16.1). Its plan must include "refuses a journal that is not mainnet",
-  with a test. This plan records the requirement in section 6, so that plan picks it up.
+  with a test. This plan records the requirement in section 7, so that plan picks it up.
 
 **A2. Item 23 on a test journal: no 1c change (recommended).** 1c line 185 keeps repeats of one
 result on a test journal, and replay re-runs the writer's own `broadcast` (`replay.rs:442-449`).
@@ -100,31 +101,46 @@ stdout, one JSON line: {"parent":{"gen","seq","hash"},"generation","recovery_seq
 exit 0: recovered, lease released
 exit 2: refused before commit, naming the cause
 exit 3: recovered (committed), but the lease release or the stdout line failed
+exit 4: commit outcome unknown: inspect the journal's last generation before any retry
 ```
 
 The setting names match the exchange's own (`main.rs:429`, `:458`, `:783`, `:1099-1105`).
 
-**What exit 2 and exit 3 promise.** Exit 2 means the transaction of step 6 never committed.
-Journal rows, `segment` rows and stored objects are as before. The lease epoch may have advanced,
-since taking the lease moves it to the next epoch (`JournalDb::connect`,
-`crates/fbx-io/src/db.rs:183-191`). Exit 3 means the recovery is committed, and then
-`JournalDb::release` (`db.rs:401-409`, which can fail) or the report failed. The test must then
-let the lease lapse before restarting the exchange.
+**What each exit promises.**
+- **Exit 0.** The recovery is committed and the lease is released.
+- **Exit 2.** The transaction of step 6 is known not to have committed. Journal rows, `segment`
+  rows and stored objects are as before. The lease epoch may have advanced, since taking the lease
+  moves it to the next epoch (`JournalDb::connect`, `crates/fbx-io/src/db.rs:183-191`).
+- **Exit 3.** The recovery is known to be committed, and then `JournalDb::release`
+  (`db.rs:401-409`, which can fail) or the report failed. The test lets the lease lapse before
+  restarting the exchange.
+- **Exit 4.** The commit's answer was lost, and the step 6 check after a reconnect could not run.
+  The fixture prints the one query that settles it,
+  `SELECT seq, encode(generation, 'hex') FROM public.journal ORDER BY seq DESC LIMIT 1;`
+  (the `journal` table's columns, `crates/fbx-io/migrations/V1__journal.sql:10-16`). The recovery
+  committed exactly when that row's generation is `--generation`. Nothing may be retried before
+  this is read.
 
 **The floor: the verified position the exchange's own `verified_run` would answer.** It depends on
 the journal's backup position, the same switch the exchange reads (`main.rs:1099-1105`):
 - **`primary`.** The route answers the writer's acknowledged checkpoint (`service.rs:1565-1576`),
   which `Archiver::reconcile` computes at start (`crates/fbx-io/src/archive.rs:25-45`, its
   `acknowledged()`; `crates/fbx-server/src/writer.rs:630`). The fixture runs that same
-  `reconcile` under its lease, so the floor is the end of the stored run. The only possible cut
-  is that end. **Only the tail not yet archived can be orphaned**, and no stored segment can.
+  `reconcile` under its lease. The floor is that checkpoint only when it is in the journal's
+  active generation, as the route filters it (`service.rs:1568-1570`). Otherwise the route would
+  answer 503 `backup`, and the fixture exits 2 with "no verified position". So the floor is the end
+  of the stored run, and the only possible cut is that end. **Only the tail not yet archived can be orphaned**, and no stored segment can.
   `--verified` is refused in this mode.
 - **`verifier`.** The route answers the checkpoint a verifier posted, held in memory
   (`service.rs:1577-1588`; `crates/fbx-api/src/verified_run.rs:29-52`). A stopped exchange keeps
   no copy, so `--verified` is required. It is the checkpoint the test itself posted as the
   verifier. The fixture checks it with the exchange's own rule: `VerifiedRun::accept`
   (`verified_run.rs:29-52`), run against the journal's record hash at that sequence and the
-  journal's active generation. A checkpoint that fails is refused. The floor is its sequence.
+  journal's active generation. `accept` compares the generation and the hash separately
+  (`verified_run.rs:38-47`), so the fixture also requires the journal row at that sequence to
+  carry the checkpoint's generation (`journal.generation`, `V1__journal.sql:12`). A checkpoint
+  that names the active generation at an older record's sequence is refused. The floor is its
+  sequence.
   **Stored segments past the verified position can be orphaned too.**
 
 A test journal can run with `verifier`. `backup_source` takes it with only `FBX_BACKUP_BUCKET`
@@ -134,7 +150,21 @@ A test journal can run with `verifier`. `backup_source` takes it with only `FBX_
 `verifier` through to serving: `tests/binary.rs:1028-1030` checks only that a missing
 `FBX_BACKUP_BUCKET` is refused. So Y2's verifier-mode orphan test starts one and asserts it serves. 3a-3 rows 6 and 7 run in `verifier`.
 
-**Order of work.** Each step fails hard. Nothing is written before step 6 commits.
+**One floor rule, in both modes.** The cut is never below the verified checkpoint, and that
+checkpoint is a real record of the active generation. A held checkpoint of an older generation is
+dropped (`verified_run.rs:39`, `:76-84`), and the primary checkpoint is filtered to the active
+generation (`service.rs:1568-1570`). So in both modes the floor, and every cut, lies at or after
+the active generation's first record. Two consequences follow:
+- no stored segment of a later generation lies past the cut;
+- no earlier recovery's parent can be the cut again.
+
+The cross-generation orphan case and the competing-branch case (step 6) cannot arise end to end
+through this fixture.
+They are tested at library level, on the orphan function and the real `fbx_journal::walk`, with no
+floor claim (section 4).
+
+**Order of work.** Each step fails hard. No journal row, `segment` row or stored object changes
+before step 6 commits; taking the lease in step 3 advances its epoch, and nothing else.
 1. It prints the fixture line. A missing setting or argument exits 2 naming it.
 2. A mainnet journal (`fbx_io::is_mainnet`) is refused.
 3. **The lease.** It needs a free writer lease. The test stops the exchange cleanly, and
@@ -157,9 +187,19 @@ A test journal can run with `verifier`. `backup_source` takes it with only `FBX_
 6. **One transaction.** On one admin connection under the lease it does three things, then
    commits: it deletes the journal rows and the `segment` rows past `--at` (the
    `http.rs:1267-1277` recipe), appends `Chain::recover` with the parent's format through the
-   journal's append function, and reads the new tail back. Any failure rolls it all back.
-   - **Orphans.** The orphan list is every stored segment the walk of step 4 reaches past `--at`,
-     in any generation (a later recovery or upgrade included), not only the parent's.
+   journal's append function, and reads the new tail back. Any failure before `COMMIT` rolls it
+   all back (exit 2).
+   - **A lost commit answer.** If `COMMIT` returns an error, the fixture reconnects and reads the
+     journal's last row. Its generation is `--generation`: committed, go on to step 7. It is not:
+     not committed, exit 2. It cannot reconnect or read: exit 4.
+   - **Orphans.** The orphan list is computed by one function, `orphans(store, cut)`, with two
+     parts. First, every stored segment that the walk of step 4 reaches past `--at`, in any
+     generation. Second, every stored segment of every generation whose first record names the
+     cut as its parent: the competing branches at that point, including ones an earlier recovery
+     already orphaned. The walk picks a branch only when its recovery names every other
+     candidate's generation as orphaned (`choose`, `crates/fbx-journal/src/walk.rs:480-496`;
+     names come from the orphaned keys' generations, `walk.rs:134-139`). So leaving out a sibling
+     would make the walk ambiguous or pick another branch.
    - **Deleted records are gone.** A defined-but-unuploaded segment past the cut has no object,
      so it is not listed. Its row and its records are deleted. The archiver defines segments only
      from rows still in the journal (`archive.rs:115-122`), so the new writer never writes those
@@ -211,6 +251,7 @@ It is checked by the Y1 diff matching section 2's quotes.
 assertion:
 - the `[[bin]] fbx-recover-at` entry in `Cargo.toml`, **without** `required-features`;
 - a `main` that exits 64 and does nothing.
+- `crates/fbx-api/src/recover_at.rs` with an `orphans` stub that returns an empty list.
 
 Each test's own red line from this commit is recorded in the PR.
 
@@ -220,29 +261,43 @@ Each test's own red line from this commit is recorded in the PR.
 | `the_fixture_says_it_is_not_a_recovery_procedure` | the fixture line is on standard error, on success and on refusal | no line |
 | `verified_run_answers_503_until_the_new_generation_is_acknowledged` | after the restart, `GET verified_run` is 503 `backup`, then 200 with the new generation | no new generation |
 | `a_cut_below_the_stored_run_is_refused` | under `primary`: exit 2 naming the floor; journal rows, `segment` rows and stored objects unchanged (row counts, tail hash, object list; the lease epoch may differ) | exit 64 |
-| `a_cut_below_a_checkpoint_that_moved_is_refused` | run 1 at cut X succeeds while the run ends at X; the exchange restarts and archives to Y > X; run 2 at a cut in [X, Y) is refused | run 1 exits 64 |
+| `a_cut_below_a_checkpoint_that_moved_is_refused` | run 1 at cut X succeeds while the stored run ends at X; the exchange restarts and archives the new generation to Y; run 2 at a segment end of the new generation below Y is refused naming the floor Y | run 1 exits 64 |
 | `a_cut_at_a_defined_but_unuploaded_segment_is_refused` | the archive's put is stopped (MinIO down for that put), the segment row exists, and exit 2 naming it; contents unchanged | exit 64 |
 | `a_later_unuploaded_segment_is_dropped_and_its_records_are_gone` | the cut is at the stored run's end with one later defined-but-unuploaded segment; exit 0; that segment is not in `orphaned`; its row and its records are absent after the restart; the test issues the same operations again, and the new records are archived under the new generation | exit 64 |
 | `a_stored_segment_beyond_the_cut_is_orphaned_under_a_verifier_position` | the real `fbx-exchange` on a test journal starts and serves with `FBX_BACKUP_POSITION=verifier` and `FBX_BACKUP_BUCKET`, and `GET verified_run` answers the checkpoint the test posted; then, with `--verified` below a stored segment and the cut at the verified position: exit 0; that segment is in `orphaned`; its object is still in MinIO | exit 64 |
 | `the_same_cut_is_refused_under_primary` | the same journal and cut under `primary`: exit 2 naming the floor (the stored run's end); contents unchanged | exit 64 |
 | `a_verified_checkpoint_off_the_journal_is_refused` | `--verified` with a wrong hash, another generation, or given under `primary`: exit 2; contents unchanged | exit 64 |
-| `a_cut_before_a_later_generation_orphans_its_stored_segments` | a journal with an earlier recovery (generation 2) under `verifier`; a cut in generation 1 below the recovery: exit 0; `orphaned` lists the stored segments of both generation 1 past the cut and generation 2 | exit 64 |
+| `a_cut_into_an_older_generation_is_refused` | after an earlier recovery (generation 2 active, verified in generation 2), a cut in generation 1: exit 2 naming the floor; contents unchanged | exit 64 |
 | `a_snapshot_past_the_cut_is_not_used` | a snapshot object stays in MinIO after its naming record is cut; the restart starts from an older named snapshot or the launch (`crates/fbx-server/src/snapshot.rs:38-41`), and its state equals a replay to the cut | no recovery |
 | `a_used_generation_is_refused_before_any_change` | `--generation` equal to the launch's, to an earlier recovery's, or to an orphaned stored segment's: exit 2; contents unchanged; with a fresh one the restart succeeds | exit 64 (and the restart case would fail at `replay.rs:136`) |
 | `a_mainnet_journal_is_refused` | exit 2; contents unchanged | exit 64 |
-| `a_missing_setting_exits_2_naming_it` | exit 2 naming each of `FBX_JOURNAL_URL`, `FBX_ADMIN_URL`, `FBX_BUCKET`, `--at`, `--generation` | exit 64 |
+| `a_missing_setting_exits_2_naming_it` | exit 2 naming each of `FBX_JOURNAL_URL`, `FBX_ADMIN_URL`, `FBX_BUCKET`, `--at`, `--generation`, and `--verified` under `verifier` (the default when `FBX_BACKUP_POSITION` is unset, as `main.rs:1100`) | exit 64 |
 | `a_live_writer_is_refused_and_nothing_changes` | with `fbx-exchange` running, exit 2 "the lease is held"; the exchange keeps serving | exit 64 |
 | `a_competing_writer_cannot_take_the_lease_during_the_change` | while the fixture holds the lease (stopped at a test-util stop point before commit), a `JournalDb::connect` is refused | exit 64 |
 | `a_failure_mid_change_leaves_the_database_as_before` | a test-util stop point fails the transaction after the delete; exit 2; row counts, tail hash and object list unchanged; the lease epoch has advanced | exit 64 |
 | `a_failed_release_after_commit_exits_3` | a test-util stop point fails the release after commit: exit 3; the recovery record is the tail; once the lease lapses the exchange restarts on it | exit 64 |
+| `a_lost_commit_answer_after_the_commit_is_classed_committed` | a test-util stop point runs the real `COMMIT`, then reports an error in its place; the fixture reconnects, finds `--generation` as the last row, releases and exits 0; the restart works | exit 64 |
+| `a_lost_commit_answer_before_the_commit_is_classed_not_committed` | at a test-util stop point just before `COMMIT`, the test ends the fixture's backend with `pg_terminate_backend` (as `tests/binary.rs:952` does); the fixture reconnects, finds the old tail and exits 2; contents unchanged | exit 64 |
+| `an_unreadable_outcome_exits_4_with_the_query` | the commit's answer is lost as in the first case, and the test-util stop point also fails the reconnect: exit 4; standard error holds the query of section 3 | exit 64 |
 | `the_exchange_restarts_at_once_after_the_fixture` | `fbx-exchange` starts within its normal start bound right after exit 0, with no lease wait | exit 64 |
 | `the_custody_lease_token_only_rises_across_a_recovery` | the token granted after the restart is above the one before; the old token's write is 409 `lease` | exit 64 |
 | `the_production_build_has_no_fixture_binary` | `cargo metadata` shows `required-features = ["test-util"]` on `fbx-recover-at`, and the `Dockerfile` builds only `--bin fbx-exchange` | the scaffold's bin has no `required-features` |
 | `the_runbook_says_a_primary_test_journal_ends_at_a_region_loss` | `docs/pilot-runbook.md` holds A1's line (a) | the line is absent until Y1 merges; Y2 is based on Y1 |
 
+Two library-level tests, in the fixture's module (`crates/fbx-api/src/recover_at.rs` under
+`test-util`), cover the cases the floor rule keeps out of an end-to-end run (section 3). They
+build stored segments with the real `Chain` and encoder, run the real `orphans` and
+`fbx_journal::walk`, and make no floor claim:
+
+| Test | Expected outcome | Red in Y2 because |
+|---|---|---|
+| `orphans_span_generations` | a store whose walk past the cut crosses into a later generation's segments: `orphans` lists the segments of both generations | `orphans` is a stub that returns nothing |
+| `a_second_recovery_at_a_used_cut_walks_unambiguously` | a store holding an older recovery branch at the cut (its first record names the cut as parent): `orphans` lists that branch, and `walk` over the store plus the new recovery's segment picks the new generation with no ambiguity stop; without the sibling in `orphaned` the same walk is ambiguous (`walk.rs:42`) | the stub leaves the sibling out, so the walk is ambiguous |
+
 "Contents unchanged" in this table means journal rows, `segment` rows and stored objects; the
-lease epoch may advance (section 3). The verify step for Y2 is
-`cargo test -p fbx-api --features test-util --test recover_at`. Every
+lease epoch may advance (section 3). The verify steps for Y2 are
+`cargo test -p fbx-api --features test-util --test recover_at` and
+`cargo test -p fbx-api --features test-util --lib recover_at`. Every
 test fails at its own assertion except the runbook test, which is green once Y1 is in. It is red
 on a tree without Y1, and that red is recorded too.
 
