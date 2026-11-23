@@ -41,7 +41,7 @@ const LEASE: Duration = fbx_budget::DEFAULT_LEASE;
 const BOUND: Duration = fbx_budget::WRITER_TRANSACTION_BOUND;
 const BUCKET_LEASE: Duration = fbx_budget::INSTALL_LEASE;
 const SETTLE: &str = "BEGIN; SELECT 1 FROM public.lease WHERE id = 1 FOR UPDATE; SELECT seq, encode(generation, 'hex') FROM public.journal ORDER BY seq DESC LIMIT 1; COMMIT;";
-const IDENTITY: &str = "SELECT (SELECT system_identifier FROM pg_catalog.pg_control_system())::text, (SELECT oid FROM pg_catalog.pg_database WHERE datname = pg_catalog.current_database())::bigint, (SELECT generation FROM public.journal WHERE seq = 1), (SELECT hash FROM public.journal WHERE seq = 1)";
+const IDENTITY: &str = "SELECT (SELECT system_identifier FROM pg_catalog.pg_control_system())::text, (SELECT oid FROM pg_catalog.pg_database WHERE datname = pg_catalog.current_database())::bigint, (SELECT generation FROM public.journal WHERE seq = 1), (SELECT hash FROM public.journal WHERE seq = 1), pg_catalog.pg_postmaster_start_time()::text, pg_catalog.pg_is_in_recovery()";
 const USAGE: &str =
     "usage: fbx-recover-at --at <seq> --generation <32 hex> [--verified <gen>:<seq>:<hash>]";
 
@@ -356,32 +356,67 @@ async fn admin_session(url: &str, bound: Duration) -> Result<Client, String> {
     session("FBX_ADMIN_URL", url, bound).await
 }
 
-/// The cluster's system identifier, the database's oid and the launch row's generation and hash.
-type Identity = (String, i64, Option<Vec<u8>>, Option<Vec<u8>>);
-
-async fn identity(name: &str, client: &Client) -> Result<Identity, Failure> {
-    let row = client
-        .query_one(IDENTITY, &[])
-        .await
-        .map_err(|e| refused(format!("{name}: {}", pg(&e))))?;
-    Ok((row.get(0), row.get(1), row.get(2), row.get(3)))
+/// What one session says of the database it reached.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Identity {
+    /// The cluster's `system_identifier`, which a physical replica or clone keeps.
+    system: String,
+    /// The database's oid.
+    database: i64,
+    /// The launch row's generation and hash.
+    launch: Option<(Vec<u8>, Vec<u8>)>,
+    /// `pg_postmaster_start_time()`: one running server, not a copy of it.
+    started: String,
+    /// `pg_is_in_recovery()`: a standby.
+    standby: bool,
 }
 
-/// Refuses unless both URLs name one database: the mainnet check, the lease and the change must
-/// all be on it.
-async fn one_database(s: &Settings, admin: &Client) -> Result<(), Failure> {
+async fn identity(client: &Client) -> Result<Identity, String> {
+    let row = client.query_one(IDENTITY, &[]).await.map_err(|e| pg(&e))?;
+    let (generation, hash): (Option<Vec<u8>>, Option<Vec<u8>>) = (row.get(2), row.get(3));
+    Ok(Identity {
+        system: row.get(0),
+        database: row.get(1),
+        launch: generation.zip(hash),
+        started: row.get(4),
+        standby: row.get(5),
+    })
+}
+
+/// Accepts only two sessions on one running, writable server and one database of it.
+fn one_writable_server(admin: &Identity, journal: &Identity) -> Result<(), String> {
+    if admin.standby || journal.standby {
+        return Err(
+            "a session reached a standby (pg_is_in_recovery): this fixture changes only a \
+             writable database"
+                .to_owned(),
+        );
+    }
+    if admin != journal {
+        return Err(
+            "FBX_JOURNAL_URL and FBX_ADMIN_URL name different databases (cluster, database, \
+             launch record or server start): this fixture changes only one database, under its \
+             own lease"
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
+/// Refuses unless both URLs name one database of one running, writable server: the mainnet
+/// check, the lease and the change must all be on it. Answers the admin session's identity.
+async fn one_database(s: &Settings, admin: &Client) -> Result<Identity, Failure> {
     let journal = session("FBX_JOURNAL_URL", &s.journal_url, s.bound)
         .await
         .map_err(refused)?;
-    let theirs = identity("FBX_JOURNAL_URL", &journal).await?;
-    let ours = identity("FBX_ADMIN_URL", admin).await?;
-    if theirs != ours {
-        return Err(refused(
-            "FBX_JOURNAL_URL and FBX_ADMIN_URL name different databases (cluster, database or \
-             launch record): this fixture changes only one database, under its own lease",
-        ));
-    }
-    Ok(())
+    let theirs = identity(&journal)
+        .await
+        .map_err(|e| refused(format!("FBX_JOURNAL_URL: {e}")))?;
+    let ours = identity(admin)
+        .await
+        .map_err(|e| refused(format!("FBX_ADMIN_URL: {e}")))?;
+    one_writable_server(&ours, &theirs).map_err(refused)?;
+    Ok(ours)
 }
 
 async fn s3_client(path_style: bool) -> aws_sdk_s3::Client {
@@ -415,7 +450,7 @@ async fn run() -> Result<Report, Failure> {
     let mut admin = admin_session(&s.admin_url, s.bound)
         .await
         .map_err(refused)?;
-    one_database(&s, &admin).await?;
+    let proof = one_database(&s, &admin).await?;
     if is_mainnet(&mut admin)
         .await
         .map_err(|e| refused(format!("FBX_ADMIN_URL: {e}")))?
@@ -433,7 +468,7 @@ async fn run() -> Result<Report, Failure> {
         }
         Err(e) => return Err(refused(format!("FBX_JOURNAL_URL: {e}"))),
     };
-    match Box::pin(under_lease(&s, &mut admin, &mut db, &store)).await {
+    match Box::pin(under_lease(&s, &proof, &mut admin, &mut db, &store)).await {
         Ok(report) => {
             if s.stop == Stop::FailRelease {
                 return Err(Failure::Unreleased(
@@ -532,8 +567,31 @@ fn segment_end(key: SegmentKey, bytes: &[u8]) -> Option<u64> {
         .map(|record| record.position.seq())
 }
 
+/// Under the lease, the admin session still reaches the proved server and database, and its
+/// launch record is the one the lease's own connection reads.
+async fn still_one_database(
+    proof: &Identity,
+    admin: &Client,
+    launch_hash: RecordHash,
+) -> Result<(), Failure> {
+    let now = identity(admin)
+        .await
+        .map_err(|e| refused(format!("FBX_ADMIN_URL: {e}")))?;
+    one_writable_server(proof, &now).map_err(refused)?;
+    if now.launch.as_ref().map(|(_, hash)| hash.as_slice())
+        != Some(launch_hash.as_bytes().as_slice())
+    {
+        return Err(refused(
+            "FBX_JOURNAL_URL and FBX_ADMIN_URL name different databases: the launch record under \
+             the lease is not the admin session's",
+        ));
+    }
+    Ok(())
+}
+
 async fn under_lease(
     s: &Settings,
+    proof: &Identity,
     admin: &mut Client,
     db: &mut JournalDb,
     store: &SegmentStore,
@@ -556,12 +614,7 @@ async fn under_lease(
         .await?
         .ok_or_else(|| refused("the journal has no launch record"))?;
     let launch = launch.position.generation();
-    let (_, _, _, admin_launch) = identity("FBX_ADMIN_URL", admin).await?;
-    if admin_launch.as_deref() != Some(launch_hash.as_bytes().as_slice()) {
-        return Err(refused(
-            "FBX_JOURNAL_URL and FBX_ADMIN_URL name different databases: the launch records differ",
-        ));
-    }
+    still_one_database(proof, admin, launch_hash).await?;
     let segments = store.list().await.map_err(|e| storage(&e))?;
     let walked = walk(&segments, Checkpoint::before_launch(launch));
     let (at_record, at_hash) = record_at(db, s.at)
@@ -628,7 +681,7 @@ async fn under_lease(
         .to_line()
         .map_err(|e| refused(format!("the recovery record: {e}")))?;
     db.renew().await.map_err(|e| storage(&e))?;
-    Box::pin(change(s, admin, db.epoch(), &line, expected)).await?;
+    Box::pin(change(s, proof, admin, db.epoch(), &line, expected)).await?;
     Ok(Report {
         parent,
         generation: s.generation,
@@ -638,6 +691,7 @@ async fn under_lease(
 
 async fn change(
     s: &Settings,
+    proof: &Identity,
     admin: &mut Client,
     epoch: i64,
     line: &str,
@@ -720,7 +774,7 @@ async fn change(
             s.stop.name()
         ))
     } else {
-        settle(&s.admin_url, s.bound, s.generation).await
+        settle(&s.admin_url, s.bound, proof, s.generation).await
     };
     match settled {
         Ok(true) => Ok(()),
@@ -740,9 +794,19 @@ async fn change(
 
 /// Settles a commit whose answer was lost: one transaction that first takes the lease row's
 /// exclusive lock, which waits out any transaction still holding its shared lock (the append's,
-/// through `fbx_check_lease`), and only then reads the journal's last row.
-async fn settle(admin_url: &str, bound: Duration, generation: Generation) -> Result<bool, String> {
+/// through `fbx_check_lease`), and only then reads the journal's last row. Its session must reach
+/// the server and database the change was made on.
+async fn settle(
+    admin_url: &str,
+    bound: Duration,
+    proof: &Identity,
+    generation: Generation,
+) -> Result<bool, String> {
     let mut client = admin_session(admin_url, bound).await?;
+    let reached = identity(&client)
+        .await
+        .map_err(|e| format!("the settling session: {e}"))?;
+    one_writable_server(proof, &reached).map_err(|e| format!("the settling session: {e}"))?;
     let txn = client
         .transaction()
         .await
