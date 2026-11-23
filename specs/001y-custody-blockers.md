@@ -1,10 +1,16 @@
 # Spec 1y: what the exchange owes custody slices 2 to 4 (plan)
 
-Status: draft plan, 2026-11-23, not yet reviewed. Risk tier A (it feeds the money service's tests).
+Status: draft plan, 2026-11-23; Codex round 1 answered (`plan1y-review.md`, `plan1y-answers.md` in
+`~/claude/fbx-next/design-review-2026-11-18/`). Risk tier A (it feeds the money service's tests).
 Scope: the fbx-exchange side of custody spec 3a-3 slices 2, 3 and 4 (addresses and deposits,
 withdrawals, reconciliation) on a **test journal** with a `BTC/bitcoin-testnet4` rail (regtest in
 CI). Gap map item 1 (`~/claude/fbx-next/pilot-gap-2026-11-23.md`, section 2). Measured on
 fbx-exchange `origin/main` 8a996579 and fbx-custody `main` 0b77ed61. No cargo was run for this plan.
+
+**`fbx-recover-at` is a test fixture, not a recovery procedure.** It lets fbx-custody's tests ask
+one question: "the exchange came back at an earlier cut; does custody cope?" It must never be used
+to recover a real journal. It refuses every mainnet journal, and every run prints
+`fbx-recover-at: test fixture, not a recovery procedure` on standard error first.
 
 ## 1. What slices 2 to 4 need, and what main already has
 
@@ -22,60 +28,65 @@ Each row below is proved on main by a file and line, read with `git show origin/
 | Item 12, a failure for authorized-only attempts | 6 | **done**, mainnet only | 1c line 179; `ledgers.rs:3502` |
 | Item 13, a cancel's `withdrawal_prepared` where its authorization is taken | 6 | **done**, mainnet only | 1c line 180 ("A cancel's `withdrawal_prepared` is taken in every state"); `ledgers.rs:708-715` |
 | Item 23, one `withdrawal_broadcast` per change of result | 3 | **done on a mainnet journal only**. A test journal still writes one record per broadcast | 1c line 185 ("This holds in a mainnet journal only"), line 123, line 379 ("three for one attempt are taken"); `ledgers.rs:2904-2915` (`self.is_mainnet()`), `book.rs:1200-1214`; replay re-runs the same path, `replay.rs:442-449` |
-| Item 17, a recovery's cut is never before the verified run | 2, 3 (rows 6, 7); pilot start | **true on a mainnet journal, false on a test journal run with `primary`** (section 2) | spec 1 line 456 and Records 3 step 1 (lines 630-636); 1c line 193; `service.rs:1565-1576` |
+| Item 17, a recovery's cut is never before the verified run | 2, 3 (rows 6, 7); pilot start | **true on a mainnet journal; on a test journal run with `primary` it is an assumption** (section 2) | spec 1 line 456 and Records 3 step 1 (lines 630-636); 1c line 193; `service.rs:1565-1576` |
 | Item 19, a recovery at a chosen cut that a test can run | 2, 3 (rows 6, 7) | **missing**. Recoveries exist only inside fbx-exchange's own tests | `git grep -n "Chain::recover(" origin/main -- crates` finds only `tests/` files and `chain.rs:153`; the recipe is `crates/fbx-api/tests/http.rs:1261-1298` |
 | Item 18, a controllable verifier | 6 (row 38) | mainnet; deferred (section 6) | |
 
-So for slices 2 to 4 on a test journal, the exchange owes three things: the recovery harness
-(item 19), the cut rule written for test journals (item 17), and a decision on item 23 for test
+So for slices 2 to 4 on a test journal, the exchange owes three things: the test fixture (item
+19), the cut rule written down for test journals (item 17), and a decision on item 23 for test
 journals. Items 10 to 13 are mainnet rules, already in 1c and in code; slices 2 to 4 on a test
 journal do not use them.
 
 ## 2. The 1c amendments still missing
 
-**A1. The recovery cut on every journal (item 17).** On a mainnet journal the verified run is the
-verifier's checkpoint of the backup. Spec 1's walk starts there, so the cut is never earlier. On a
-test journal run with `FBX_BACKUP_POSITION=primary`, the verified run is the **primary** bucket's
-acknowledged checkpoint (`service.rs:1565-1576`). After a primary-region loss the walk reads the
-backup bucket, and replication can lag the primary. The cut can then fall before a record the
-custody service already broadcast on. The custody gate (3a-3 section 5, "Between the check and the
-act") would then rest on a false rule.
+**A1. The recovery cut on a test journal (item 17): an assumption and its consequence.** On a
+mainnet journal the verified run is the verifier's checkpoint of the backup, and spec 1's walk
+starts there, so the cut is never earlier. On a test journal run with `FBX_BACKUP_POSITION=primary`
+the verified run is the **primary** bucket's acknowledged checkpoint (`service.rs:1565-1576`).
+Replication can lag the primary, so a recovery from the backup could cut before a record custody
+acted on. No exchange code can stop an operator from doing that. So A1 is not an invariant. It is
+an assumption that the pilot keeps by never recovering such a journal.
 
-Exact change to `specs/001c-record-format-2.md`: after line 193 (the last bullet of "What replay
-cannot check"), add this paragraph:
+No real recovery command exists today. `main.rs:138-141` takes only `install`, `check-feed`, `key`
+and `check-records`, and `git grep -n "Chain::recover(" origin/main -- 'crates/*/src'` finds
+nothing: no source file calls the constructor (`crates/fbx-journal/src/chain.rs:153`). So there is nothing else to guard
+now. Exact change to `specs/001c-record-format-2.md`: after line 193 (the last bullet of "What
+replay cannot check"), add this paragraph:
 
-> **The recovery cut, on every journal.** A recovery's cut is never before the verified run that
-> `GET verified_run` (spec 1o) last answered. On a mainnet journal spec 1 Records 3 keeps it: the
-> walk starts at the newest verified checkpoint of the backup. A test journal run with
-> `FBX_BACKUP_POSITION=primary` answers the primary bucket's acknowledged checkpoint, which the
-> backup may not hold yet, so such a journal is never recovered from its backup: a lost primary
-> region ends it, and the operators launch a new journal and return the testnet coins by hand. A
-> test journal run with `verifier` follows the mainnet rule. Replay cannot check this rule; the
-> fbx-exchange recovery harness (spec 1y) refuses a cut that breaks it.
+> **The recovery cut, an assumption on a test journal.** On a mainnet journal a recovery's cut is
+> never before the verified run, because spec 1 Records 3's walk starts at the newest verified
+> checkpoint of the backup. A test journal that ran with `FBX_BACKUP_POSITION=primary` has no
+> recovery from backup: its verified run is the primary bucket's, which the backup may not hold
+> yet, so a region loss ends it, and the operators launch a new journal and return the testnet
+> coins by hand. The custody service's gate (spec 3a-3 section 5) assumes this; replay cannot
+> check it. Any future recovery command must refuse a journal that is not mainnet.
+
+Two more guards come with it:
+- **(a) Runbook line.** `docs/pilot-runbook.md`, section "Operating the pilot" (line 600), gains:
+  "A test journal that ran with `FBX_BACKUP_POSITION=primary` is never recovered from backup: a
+  region loss ends it (spec 1c, 'The recovery cut')." A test checks that the line exists
+  (section 4).
+- **(b) A requirement on the future recovery command.** The operator command line is not planned
+  yet (gap map, slice 4; 1p 16.1). Its plan must include "refuses a journal that is not mainnet",
+  with a test. This plan records the requirement in section 6, so that plan picks it up.
 
 **A2. Item 23 on a test journal: no 1c change (recommended).** 1c line 185 keeps repeats of one
 result on a test journal, and replay re-runs the writer's own `broadcast` (`replay.rs:442-449`).
 Making the writer answer a repeat on a test journal would make replay refuse older test journals
-that hold repeats, unless replay kept a second path. The smaller fix is on the custody side. Before
-each `POST broadcast` on a test journal, the service reads the attempt's newest result from the
-pass's `withdrawals` answer (`internal_protocol.rs:1816-1830`, `"broadcasts"`). It skips the call
-when the result is the same. One holder writes broadcasts under the lease, so the read is current
-for its pass. A lost answer whose record was written is seen at the next pass's read, and no second
-record is written. That gives rows 13 and 15 of 3a-3 one record per change of result. This is a
-one-line rule in 3a-3 6d, written in fbx-custody, not here. If the owner wants the exchange to
-enforce it instead, see open question 2.
+that hold repeats, unless replay kept a second path. The fix goes on the custody side and is handed
+to 3a-3 slice 3 (section 5). No exchange change.
 
-## 3. The recovery harness (item 19)
+## 3. The test fixture (item 19)
 
 **What it must offer the custody tests** (3a-3 rows 6 and 7):
-- a primary-region recovery at a cut the test picks, on the real journal database. The parent is
-  the cut record, a new generation starts, and the orphaned segments are listed. This is the same
-  as spec 1 Records 3 step 4, and as `tests/http.rs:1261-1298` does today;
-- a refusal of every cut that breaks A1 or that the real procedure could not reach;
+- a primary-region recovery at a cut the test picks, on the real journal database and store. The
+  parent is the cut record, a new generation starts, and the orphaned segments are listed. This is
+  spec 1 Records 3 step 4, and what `tests/http.rs:1261-1298` does today;
+- the cut checked against what the store really holds, the same walk the writer makes at start;
 - a pinned generation id, so runs are deterministic;
 - no change to how the exchange decides anything. The real `fbx-exchange` binary is started again
-  on the recovered database and does its own start-up, key-store recovery
-  (`crates/fbx-api/src/http.rs:1969`) and gate.
+  on the recovered database. It does its own start-up, its key-store recovery (`http.rs:1969`) and
+  its gate.
 
 **Interface.** A second binary, `fbx-recover-at`, in `crates/fbx-api`, with
 `required-features = ["test-util"]` (the crate's existing feature, `Cargo.toml` line 17). The
@@ -83,36 +94,63 @@ production image builds only `--bin fbx-exchange` with no features (`Dockerfile`
 never holds this binary.
 
 ```
-fbx-recover-at --at <seq> --verified <seq> --generation <32 hex>
-  env FBX_JOURNAL_URL, FBX_JOURNAL_ADMIN_URL
+fbx-recover-at --at <seq> --generation <32 hex>
+  env FBX_JOURNAL_URL, FBX_ADMIN_URL, FBX_BUCKET (and the store's AWS settings, as fbx-exchange reads them)
 stdout, one JSON line: {"parent":{"gen","seq","hash"},"generation","recovery_seq","orphaned":[{"gen","first"}]}
-exit 0 done; exit 2 naming the cause
+exit 0 done; exit 2 naming the cause; nothing is changed on any exit but 0
 ```
 
-Order of work, each step fails hard:
-1. A missing setting or argument exits 2 naming it.
+The setting names match the exchange's own (`main.rs:429`, `:458`, `:783`). No caller value is
+trusted as a checkpoint.
+
+**Order of work.** Each step fails hard and changes nothing before step 6.
+1. It prints the fixture line. A missing setting or argument exits 2 naming it.
 2. A mainnet journal (`fbx_io::is_mainnet`) is refused.
-3. `--at` below `--verified` is refused (A1). The test reads `--verified` from `GET verified_run`
-   just before it stops the exchange.
-4. `--at` that is not the `last` of a row of the `segment` table (`crates/fbx-io/migrations/
-   V1__journal.sql:18-25`) is refused, since a backup holds whole segments.
-5. It lapses the stopped writer's lease with `fbx_test_db::advance_lease_clock`
-   (`crates/fbx-test-db/src/lib.rs:73`), never by sleeping. A writer that still holds the lease
-   after that is refused.
-6. It lists the segments past `--at` as orphaned, deletes their rows and the journal rows past
-   `--at` (the `http.rs:1267-1277` recipe), and appends `Chain::recover` with the parent's format
-   (`crates/fbx-journal/src/chain.rs:153`) through `JournalDb::append`. MinIO objects stay, as in
+3. **The lease.** It needs a free writer lease. The test stops the exchange cleanly, and
+   `JournalDb::release` gives the lease back at once (`crates/fbx-io/src/db.rs:401-409`). It never
+   moves the lease clock. It takes the writer lease (`JournalDb::connect`, `db.rs:191`) before any
+   read that decides anything. A lease still held by a live writer exits 2: "the lease is held;
+   stop the exchange first".
+4. **The checkpoint, read by the tool itself.** Under that lease it runs
+   `fbx_io::Archiver::reconcile` (`crates/fbx-io/src/archive.rs:25-45`). That is the writer's own
+   start-up walk: the unbroken run of defined segments whose objects are in the store with the
+   bytes their rows give. Its `acknowledged()` checkpoint (generation, sequence and hash) is the
+   floor. It refuses:
+   - a checkpoint whose hash is not the journal's record at that position, so it is not on the
+     retained chain;
+   - an `--at` below the checkpoint's sequence (A1);
+   - an `--at` that is not the `last` of a segment inside that run. So a cut at a segment that is
+     defined but not uploaded is refused, since a backup holds whole stored segments
+     (`define_segment` comes before upload, `db.rs:582-584`).
+5. **The generation.** `--generation` must differ from every generation in the journal's rows and
+   in every stored segment key (`SegmentStore::list`, `crates/fbx-io/src/store.rs:275-281`). Replay
+   refuses a reused generation (`crates/fbx-server/src/replay.rs:130-139`), while `Chain::recover`
+   checks only the parent's (`chain.rs:153-163`).
+6. **One transaction.** On one admin connection under the lease it does three things, then
+   commits: it deletes the journal rows and the `segment` rows past `--at` (the
+   `http.rs:1267-1277` recipe), appends `Chain::recover` with the parent's format through the
+   journal's append function, and reads the new tail back. Any failure rolls it all back. The
+   orphan list is the stored segment objects past `--at` on the parent's generation, from
+   `SegmentStore::list` and `fbx_journal::walk` (`crates/fbx-journal/src/walk.rs:344`). A
+   defined-but-unuploaded segment past the cut has no object, so it is not listed. Its row is
+   deleted, and the new writer defines its records again. MinIO objects are never deleted, as in
    spec 1.
+7. It releases the lease explicitly (`JournalDb::release`), so the exchange restarts at once.
 
-The test owns the exchange process: it kills it, runs the harness, and starts the binary again.
-For row 6's orphaned case, a record must stay outside the verified run. The test then runs the
-exchange with `FBX_BACKUP_POSITION=verifier` and posts its own checkpoints over the verifier
-listener (`internal.rs:175`, mutual TLS from the test's `rcgen` CA through `FBX_VERIFIER_CA` and
-`FBX_VERIFIER_LEAF_KEYS`). A test journal may use `verifier` (`http.rs:1635-1643` limits only
-mainnet), and the exchange still checks every posted hash (`verified_run.rs:46`).
+**The custody lease.** The custody lease is the `custody_lease` row, not the journal
+(`crates/fbx-io/migrations/V15__custody_lease.sql:1-5`). The fixture leaves it untouched. Its token
+only rises (`fbx_custody_lease`, same file, line 23), so after the restart a holder's old token is
+stale, and the next grant is above every token from before the recovery. A test proves it
+(section 4).
 
-**Where it lives.** `crates/fbx-api/src/bin/fbx-recover-at.rs`, with `fbx-test-db` as an optional
-dependency that `test-util` turns on.
+**Holding a record outside the verified run.** Row 6's orphaned case needs a record outside the
+verified run. The test then runs the exchange with `FBX_BACKUP_POSITION=verifier` and posts its own
+checkpoints over the verifier listener (`internal.rs:175`, mutual TLS from the test's `rcgen` CA
+through `FBX_VERIFIER_CA` and `FBX_VERIFIER_LEAF_KEYS`). A test journal may use `verifier`
+(`http.rs:1635-1643` limits only mainnet). The exchange still checks every posted hash
+(`verified_run.rs:46`). The fixture's floor in step 4 is the store's run either way.
+
+**Where it lives.** `crates/fbx-api/src/bin/fbx-recover-at.rs`.
 
 **How fbx-custody's CI gets it.** 3a-3 slice 1's `check/exchange.sh`, in fbx-custody, does this:
 - fetches fbx-exchange at the pinned commit, read-only (open question 1);
@@ -126,46 +164,86 @@ A missing tool fails the step naming it. This plan pins the interface. The scrip
 **Build or buy.** Searched 2026-11-23: "PostgreSQL point-in-time recovery recovery_target_lsn
 test harness fault injection event sourcing truncate journal". PostgreSQL's `recovery_target_lsn`
 ([docs](https://www.postgresql.org/docs/10/recovery-target-settings.html)) rolls a database back
-to a WAL position. It cannot write the `region_loss_recovery` record, pick a segment boundary, list
-orphans or refuse a cut before the verified run. Those are the exchange's own rules
-(`chain.rs:153`). So we build a thin binary over existing code: `Chain::recover`,
-`JournalDb::append` and `advance_lease_clock`. Nothing new decides anything.
-
-**Spike before build** (slice Y2, pinned in the test file before the code):
-- whether `Writer::start` picks a snapshot past the cut;
-- whether a recovery whose parent is a segment's `last` while a later segment was only defined (not
-  put) starts clean.
+to a WAL position. It cannot write the `region_loss_recovery` record, walk the segment store, list
+orphans or refuse a cut below the store's run. Those are the exchange's own rules. So we build a
+thin binary over existing code: `Archiver::reconcile`, `SegmentStore::list`,
+`fbx_journal::walk`, `Chain::recover` and `JournalDb`. Nothing new decides anything.
 
 ## 4. Slices, tests first
 
-Each slice is its own PR, in the order plan, failing tests, code (common rules).
+Each slice is its own PR, in the order plan, failing tests, code (common rules). The tests live in
+`crates/fbx-api/tests/recover_at.rs` and run the real binaries against PostgreSQL and MinIO.
 
-| Slice | Builds | Tests (named for the outcome; each fails without its code) | Verify |
-|---|---|---|---|
-| Y1 | A1 written into 1c (spec only) | none: text | the 1c diff equals section 2's quote |
-| Y2 | failing tests for the harness, in `crates/fbx-api/tests/recover_at.rs`, against the real binary, PostgreSQL and MinIO | `a_recovery_at_a_chosen_cut_keeps_every_record_up_to_it` (the restarted `fbx-exchange` has the recovery record at cut + 1; a repeated write of a record at or below the cut answers its first position with `first` false; one past it is written anew); `verified_run_answers_503_until_the_new_generation_is_acknowledged`; `a_cut_below_the_verified_run_is_refused`; `a_cut_inside_a_segment_is_refused`; `a_mainnet_journal_is_refused`; `a_missing_setting_exits_2_naming_it`; `a_held_lease_is_refused` | `cargo test -p fbx-api --features test-util --test recover_at`: every test fails (no binary) |
-| Y3 | `fbx-recover-at` and the feature wiring | Y2's tests; `the_production_build_has_no_recovery_binary` (`cargo metadata` shows `required-features = ["test-util"]` on it, and the `Dockerfile` builds only `fbx-exchange`) | full CI, `check/test_inventory.py` `PASS` with `recover_at` in the list |
+**Y1 (spec only).** A1 goes into 1c, and the runbook line (a) goes into `docs/pilot-runbook.md`.
+It is checked by the Y1 diff matching section 2's quotes.
 
-What custody must build, not this repo: A2's read-before-broadcast rule (3a-3 6d) and
-`check/exchange.sh` (3a-3 slice 1).
+**Y2 (failing tests only).** The commit carries only scaffolding, so each test reaches its own
+assertion:
+- the `[[bin]] fbx-recover-at` entry in `Cargo.toml`, **without** `required-features`;
+- a `main` that exits 64 and does nothing.
 
-## 5. Done when
+Each test's own red line from this commit is recorded in the PR.
+
+| Test | Expected outcome | Red in Y2 because |
+|---|---|---|
+| `a_recovery_at_a_chosen_cut_keeps_every_record_up_to_it` | exit 0; the restarted `fbx-exchange` has the recovery record at cut + 1; a repeated write of a record at or below the cut answers its first position with `first` false; one past it is written anew | exit 64, no recovery record |
+| `the_fixture_says_it_is_not_a_recovery_procedure` | the fixture line is on standard error, on success and on refusal | no line |
+| `verified_run_answers_503_until_the_new_generation_is_acknowledged` | after the restart, `GET verified_run` is 503 `backup`, then 200 with the new generation | no new generation |
+| `a_cut_below_the_stored_run_is_refused` | exit 2 naming the floor; the database is unchanged (row counts and tail hash equal) | exit 64 |
+| `a_cut_below_a_checkpoint_that_moved_is_refused` | run 1 at cut X succeeds while the run ends at X; the exchange restarts and archives to Y > X; run 2 at a cut in [X, Y) is refused | run 1 exits 64 |
+| `a_cut_at_a_defined_but_unuploaded_segment_is_refused` | the archive's put is stopped (MinIO down for that put), the segment row exists, and exit 2 naming it; nothing changed | exit 64 |
+| `a_later_unuploaded_segment_is_dropped_not_orphaned` | the cut is at the stored run's end with one later defined-but-unuploaded segment; exit 0; that segment is not in `orphaned`; its row is gone; the restarted writer archives those records again under the new generation | exit 64 |
+| `a_snapshot_past_the_cut_is_not_used` | a snapshot object stays in MinIO after its naming record is cut; the restart starts from an older named snapshot or the launch (`crates/fbx-server/src/snapshot.rs:38-41`), and its state equals a replay to the cut | no recovery |
+| `a_used_generation_is_refused_before_any_change` | `--generation` equal to the launch's, to an earlier recovery's, or to an orphaned stored segment's: exit 2; nothing changed; with a fresh one the restart succeeds | exit 64 (and the restart case would fail at `replay.rs:136`) |
+| `a_mainnet_journal_is_refused` | exit 2; nothing changed | exit 64 |
+| `a_missing_setting_exits_2_naming_it` | exit 2 naming each of `FBX_JOURNAL_URL`, `FBX_ADMIN_URL`, `FBX_BUCKET`, `--at`, `--generation` | exit 64 |
+| `a_live_writer_is_refused_and_nothing_changes` | with `fbx-exchange` running, exit 2 "the lease is held"; the exchange keeps serving | exit 64 |
+| `a_competing_writer_cannot_take_the_lease_during_the_change` | while the fixture holds the lease (stopped at a test-util stop point before commit), a `JournalDb::connect` is refused | exit 64 |
+| `a_failure_mid_change_leaves_the_database_as_before` | a test-util stop point fails the transaction after the delete; row counts and tail hash are unchanged | exit 64 |
+| `the_exchange_restarts_at_once_after_the_fixture` | `fbx-exchange` starts within its normal start bound right after exit 0, with no lease wait | exit 64 |
+| `the_custody_lease_token_only_rises_across_a_recovery` | the token granted after the restart is above the one before; the old token's write is 409 `lease` | exit 64 |
+| `the_production_build_has_no_fixture_binary` | `cargo metadata` shows `required-features = ["test-util"]` on `fbx-recover-at`, and the `Dockerfile` builds only `--bin fbx-exchange` | the scaffold's bin has no `required-features` |
+| `the_runbook_says_a_primary_test_journal_ends_at_a_region_loss` | `docs/pilot-runbook.md` holds A1's line (a) | the line is absent until Y1 merges; Y2 is based on Y1 |
+
+The verify step for Y2 is `cargo test -p fbx-api --features test-util --test recover_at`. Every
+test fails at its own assertion except the runbook test, which is green once Y1 is in. It is red
+on a tree without Y1, and that red is recorded too.
+
+**Y3 (code).** It builds the fixture and adds `required-features = ["test-util"]`. Verify: full CI,
+and `check/test_inventory.py` gives `PASS` with `recover_at` listed.
+
+## 5. Handed to plan 3a-3 (fbx-custody), not built here
+
+- **Slice 3, one broadcast record per change of result on a test journal (A2).** The custody
+  service handles one attempt at a time. Before each `POST broadcast` it compares the result with
+  the attempt's newest journaled result, from the pass's `withdrawals` answer
+  (`crates/fbx-api/src/internal_protocol.rs:1816-1830`, `"broadcasts"`). After a confirmed write
+  it updates that local view. After an ambiguous answer (lost or timed out) it reads `withdrawals`
+  again before any retry. A same-result call is skipped, and a changed `reason` alone is not a
+  change, matching the mainnet result-only rule. A repeat never pays twice; this keeps the record
+  invariant and the journal's size. Tests:
+  - `a_same_pass_retry_writes_no_second_broadcast`;
+  - `a_lost_broadcast_answer_is_read_again_before_a_retry`;
+  - `a_lease_turnover_writes_no_second_broadcast`.
+- **Slice 1, `check/exchange.sh`** (section 3).
+
+## 6. Done when
 
 - Y1 to Y3 are merged on fbx-exchange main, and CI is green on that tree.
 - fbx-custody's `check/exchange.sh` builds that commit and exports both binaries.
 - 3a-3 rows 6 and 7 lose "blocked" in fbx-custody.
 
-## 6. Mainnet only, deferred, with the risk
+## 7. Mainnet only, deferred, with the risk
 
 | Deferred | Why a test journal does not need it | Risk |
 |---|---|---|
 | Items 10 to 13 and 23 on mainnet | already in 1c and in code (section 1); used only by 3a-3 slice 6 | none new: they wait for slice 6's tests to exercise them end to end |
 | Item 18, a controllable verifier for "fresh but behind" (row 38) | row 38 is mainnet. The verifier-listener posting of section 3 already gives a test a position it controls. It is not specified as 1n's verifier | slice 6 may need 1n's real verifier, not the test posting a position |
-| The production recovery procedure (1p section 12 runbook) and its A1 check | a test journal under A1 is never recovered from its backup | a region loss during the testnet pilot ends that journal; testers lose testnet coins and trading history only |
+| The real recovery command and procedure (1p section 12 runbook; the operator command line, 1p 16.1) | a test journal under A1 is never recovered from its backup. **Requirement recorded for that plan:** the command refuses a journal that is not mainnet, with a test | a region loss during the testnet pilot ends that journal; testers lose testnet coins and trading history only |
 | Items 20 to 22 (no user cancel once authorized; bounding `watch`; what reconciliation journals each minute) | 20 is mainnet; 3a-3 decides 21 and 22 for the pilot (decided 5 and 6) | `watch` grows with the journal; fine for a short pilot |
-| The operator command line, the verifier binary, 1n 6b and 6d | no real money, no enrolment | unchanged from the gap map, section 4 |
+| The verifier binary, 1n 6b and 6d | no real money, no enrolment | unchanged from the gap map, section 4 |
 
-## 7. Open questions for the owner
+## 8. Open questions for the owner
 
 1. How does fbx-custody's CI read the private fbx-exchange repo at a pinned commit? Recommended
    default: a read-only deploy key on fbx-exchange, held as an fbx-custody Actions secret.
