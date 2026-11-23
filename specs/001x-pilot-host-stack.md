@@ -1,7 +1,7 @@
 # Spec 1x: the pilot host stack for a testnet-first pilot
 
-Status: plan, draft 4, 2026-11-23, after Codex review rounds 1 (13 findings), 2 (4 partly fixed, 3
-new) and 3 (3 new), all taken; section 11.
+Status: plan, draft 5, 2026-11-23, after Codex review rounds 1 (13 findings), 2 (4 partly fixed, 3
+new), 3 (3 new) and 4 (1 partly fixed, 2 new), all taken; section 11. Round 4 was the last.
 Gap map item 5 (spec 1p slice 9d plus the host parts of spec 1l). It changes no market rule, no
 record kind and no API route. Every line cited was read at `8a996579` (main). Spike output is saved,
 sanitized and timestamped, in `/home/oem/claude/fbx-next/design-review-2026-11-18/plan1x-spikes/`
@@ -116,14 +116,16 @@ never served. It becomes the cert file's shape: HSTS, `/v1/*` and `/auth*` to `1
 the rest from `/srv/site` with `deploy/front/Caddyfile`'s headers.
 
 **Invites.** `~/.config/fbx/pilot-invites` on the build machine (one address a line, 1l's rules),
-never in the repository. It lists both testers and the two smoke addresses `smoke-a@` and
-`smoke-b@pilot.fbatchex.com`. The play writes it to `invites.new`, then renames it over `invites`.
+never in the repository. It lists only the testers. The play writes it to `invites.new`, then
+renames it over `invites`. Smoke addresses are never in it: each smoke run adds and removes its own
+(section 8, "Smoke identities").
 
 **DNS and mail.** Terraform in the pilot account makes the zone `pilot.fbatchex.com`; its A record
 to the existing Elastic IP; the SES domain identity with Easy DKIM; the MAIL FROM domain
 `mail.pilot.fbatchex.com` (MX to SES feedback, SPF `v=spf1 include:amazonses.com -all`); DMARC
 `p=reject` with reports to `dmarc@pilot.fbatchex.com`; the receiving MX; a receipt rule storing
-mail for `smoke-a@`, `smoke-b@` and `dmarc@` in a private bucket (smoke mail kept 1 day); an SNS
+all mail to the domain `pilot.fbatchex.com` (smoke and `dmarc@` addresses) in a private bucket
+(kept 1 day); an SNS
 topic for bounces and complaints that feeds the alerts topic; the IAM user `fbx-pilot-ses-smtp`
 with `ses:SendRawEmail` only on that identity and `ses:FromAddress = no-reply@pilot.fbatchex.com`;
 and the testers' addresses as identities from a tfvars list outside the repository.
@@ -160,8 +162,8 @@ environment variable or a command line.
    in an `EXIT` trap so a failure also removes it. It prints only "written" and the directory's
    path. The raw secret access key exists nowhere else; a lost SMTP file means a new key (step 4).
 3. **Store.** The play copies the file with `no_log: true` and restarts Kratos.
-4. **Rotate with overlap.** An IAM user holds two keys. Make key 2, derive, play, send a code to
-   `smoke-a@`, see it in the mail bucket, then delete key 1. Never delete before that delivery.
+4. **Rotate with overlap.** An IAM user holds two keys. Make key 2, derive, play, run the smoke's
+   5.2 (a new run id), see its code in the mail bucket, then delete key 1. Never delete before that delivery.
 5. **Revoke.** `aws iam update-access-key --status Inactive`, then `delete-access-key`.
 6. **Recover from a failed send.** Kratos retries a queued message (spike 12: `send_count` rises).
    A 535 in Kratos's log means a bad credential: rotate (step 4). The bounce topic alarm pages.
@@ -241,18 +243,25 @@ Each step runs only when the gate before it passes. Rollback is the R list below
 | W8 | `pilot-play.sh <commit>` with `phase=certification`, `FBX_PILOT_DOMAIN=pilot.fbatchex.com` | `dig +short pilot.fbatchex.com` equals the Elastic IP **before** the play starts Caddy; then `curl` gives `200` with `ssl_verify_result` 0 | US$0.00 | R1 |
 | W9 | Caddy asks Let's Encrypt for a certificate (inside W8) | as W8 | US$0.00 | none |
 
-**Rollback, in this order.** Rollback may start after any failed step, so every R step first asks
-whether its write happened. If it did not, the step does nothing and its gate passes on the absent
-resource; the next step then runs. No R step assumes a later W step ran.
+**The rollout record.** `deploy/aws/pilot-rollout.sh <rollout id> <step>` runs each W step and
+appends one JSON line to `~/.config/fbx/pilot-rollout-<rollout id>.jsonl` (0600, outside the
+repository, no secrets or addresses) when the step **begins** and when it **ends**, with its exit
+code. Before W8 begins it records the host's state as it was: whether `/opt/fbx/phase` and
+`/opt/fbx/state` exist and whether `docker volume inspect fbx_postgres` succeeds. Rollback reads
+this record and nothing else to decide what this rollout did.
+
+**Rollback, in this order.** Rollback may start after any failed step. Every R step first reads the
+record: if its W step never began, the step does nothing and its gate passes on the absent
+resource, and the next step runs. No R step assumes a later W step ran.
 
 | Step | Undoes | Happened if | Undo | Gate (an absent resource passes) |
 |---|---|---|---|---|
-| R1 | W8 | `ssh` to the host finds `/opt/fbx/phase`, or `docker volume inspect fbx_postgres` succeeds, or `/opt/fbx/state` exists | the **wipe** path of section 6, "Host state" | `systemctl is-active fbx-pilot` is not `active`; no `fbx_postgres` volume; no `/opt/fbx/state` |
-| R2 | W6 | `aws iam get-user --user-name fbx-pilot-ses-smtp` succeeds and `aws iam list-access-keys --user-name fbx-pilot-ses-smtp` lists a key; `~/.config/fbx/pilot-ses-smtp.yml` exists | section 5 step 5 for each key; `shred -u` the local file | no user, or a user with no key; no local file. Before R5: Terraform cannot delete a user that holds keys |
-| R3 | W3 | `aws --profile default route53 list-resource-record-sets --hosted-zone-id Z10157617EFPV9KWVD16` lists `pilot.fbatchex.com.` NS | `change-resource-record-sets` `DELETE` of that exact record | the listing has no such record, and `dig +short NS pilot.fbatchex.com @1.1.1.1` is empty after the TTL. Before R5, so the parent never points at a deleted zone |
-| R4 | the buckets made in W2 and the records written after W8 | `aws s3api head-bucket` succeeds on the test bucket or the mail bucket | make the receipt rule set inactive (`aws ses set-active-receipt-rule-set` with no name) if it is active; writers are already stopped (R1); wait for retention plus lifecycle; delete versions still locked only after their retention date with `aws s3api delete-object --version-id` | for each bucket: it does not exist, or `list-object-versions` shows 0 versions and 0 delete markers |
-| R5 | W2 (and W5, whose identities Terraform holds) | `pilot-tf.sh state list` names any resource this plan added | remove them from code; `pilot-tf.sh plan`, then `apply` | `pilot-tf.sh plan -detailed-exitcode` exits 0 and `state list` names none of them |
-| R6 | W1 | `aws ecr describe-images --image-ids imageTag=<commit>` succeeds in any of the four repositories | `aws ecr batch-delete-image` for that tag in each | `describe-images` fails with `ImageNotFoundException` in all four |
+| R1 | W8 | the record has W8 `begin` | if the record's pre-W8 state shows `/opt/fbx/state` or `fbx_postgres` existed, **stop** with exit 1 and `R1: host state existed before rollout <id>; not wiped; the owner decides`, and run no later R step; else the **wipe** path of section 6, "Host state" | `systemctl is-active fbx-pilot` is not `active`; no `fbx_postgres` volume; no `/opt/fbx/state` |
+| R2 | W6 | the record has W6 `begin`, and `aws iam get-user --user-name fbx-pilot-ses-smtp` succeeds and `aws iam list-access-keys --user-name fbx-pilot-ses-smtp` lists a key; `~/.config/fbx/pilot-ses-smtp.yml` exists | section 5 step 5 for each key; `shred -u` the local file | no user, or a user with no key; no local file. Before R5: Terraform cannot delete a user that holds keys |
+| R3 | W3 | the record has W3 `begin`, and `aws --profile default route53 list-resource-record-sets --hosted-zone-id Z10157617EFPV9KWVD16` lists `pilot.fbatchex.com.` NS | `change-resource-record-sets` `DELETE` of that exact record | the listing has no such record, and `dig +short NS pilot.fbatchex.com @1.1.1.1` is empty after the TTL. Before R5, so the parent never points at a deleted zone |
+| R4 | the buckets made in W2 and the records written after W8 | the record has W2 `begin`, and `aws s3api head-bucket` succeeds on the test bucket or the mail bucket | make the receipt rule set inactive (`aws ses set-active-receipt-rule-set` with no name) if it is active; writers are already stopped (R1); wait for retention plus lifecycle; delete versions still locked only after their retention date with `aws s3api delete-object --version-id` | for each bucket: it does not exist, or `list-object-versions` shows 0 versions and 0 delete markers |
+| R5 | W2 (and W5, whose identities Terraform holds) | the record has W2 `begin`, and `pilot-tf.sh state list` names any resource this plan added | remove them from code; `pilot-tf.sh plan`, then `apply` | `pilot-tf.sh plan -detailed-exitcode` exits 0 and `state list` names none of them |
+| R6 | W1 | the record has W1 `begin`, and `aws ecr describe-images --image-ids imageTag=<commit>` succeeds in any of the four repositories | `aws ecr batch-delete-image` for that tag in each | `describe-images` fails with `ImageNotFoundException` in all four |
 
 W4, W7 and W9 write nothing this plan must undo: W4 and W7 are reads, and W9's certificate lives in
 `/opt/fbx/caddy`, which R1's host wipe leaves for the next play (a re-issue would count against
@@ -329,15 +338,34 @@ destructive abandon check moved to slice 7 (L.1).
 | # | Check | Break | Expected red line | Restore |
 |---|---|---|---|---|
 | 5.1 | `stranger_is_refused_registration` (403 `invite`) | play with `invites_enforced=false` (the invite overlay left out) | `FAIL 5.1: a stranger registered` | replay with the overlay |
-| 5.2 | `invited_addresses_register_and_verify_with_the_ses_code` (smoke-a and smoke-b) | Kratos's SMTP file with a wrong password | `FAIL 5.2: no code for smoke-a within 120 s` | replay with the right file |
+| 5.2 | `invited_addresses_register_and_verify_with_the_ses_code` (the run's `a` and `b`) | Kratos's SMTP file with a wrong password | `FAIL 5.2: no code for a within 120 s` | replay with the right file |
 | 5.3 | `mail_passes_spf_dkim_and_dmarc` (spike 1's verdict source, matched by message id) | `aws sesv2 put-email-identity-dkim-attributes --email-identity pilot.fbatchex.com --no-signing-enabled` | `FAIL 5.3: dkim verdict FAIL` | the same call with `--signing-enabled`; DKIM `SUCCESS` again |
 | 5.4 | `users_enrol_totp_and_sign_in_with_password_and_totp` | play with `totp_enabled=false` in the rendered Kratos file | `FAIL 5.4: no totp method in the settings flow` | replay with TOTP on |
 | 5.5 | `a_sells_b_buys_and_both_see_the_fill_and_balances` | play with `FBX_SEAL_INTERVAL_MS=600000` | `FAIL 5.5: no fill in either history within 60 s` | replay with the phase value |
 | 5.6 | `kratos_admin_and_inner_ports_are_closed_from_outside` (TCP 4433, 4434, 5432, 8025, 8080, 8081; the 2.5 paths by HTTPS) | a break overlay publishing 4434 on the host and a security-group rule for 4434 from the operator's `/32` only | `FAIL 5.6: 4434 accepts a connection` | remove the overlay and the rule; `describe-security-groups` shows three rules |
 | 5.7 | `live_bounds_match_the_plan` (security-group rules: 80, 443, and 22 from one `/32`; host `ss -tlnp` and `docker ps`: only 80, 443, 22 outside loopback) | `aws ec2 authorize-security-group-ingress` tcp 8443 from the operator's `/32` | `FAIL 5.7: unexpected rule tcp 8443` | `revoke-security-group-ingress` of that rule |
-| 5.9 | `revoked_session_signs_out_and_sign_in_works_again` | `pilot-reset-identity.sh` revoke aimed at smoke-a's id while the check watches smoke-b | `FAIL 5.9: smoke-b still signed in after revocation` | rerun with the right id |
+| 5.9 | `revoked_session_signs_out_and_sign_in_works_again` | `pilot-reset-identity.sh` revoke aimed at `a`'s id while the check watches `b` | `FAIL 5.9: b still signed in after revocation` | rerun with the right id |
 | 5.10 | `expired_session_signs_out_and_sign_in_works_again` (lifespan `2m` on the pilot host before testers; wait 150 s) | play with the shared value `24h` | `FAIL 5.10: whoami 200 after 150 s` | replay with `2m`, then back to `24h` before testers |
 | 5.11 | `host_pulls_each_image_with_the_certification_role` (on the host: `docker image rm`, then `docker pull` of each digest) | Terraform variable `cert_ecr_pull=false` and apply | `FAIL 5.11: pull of fbx-exchange denied` | variable back, apply; plan exits 0 |
+| 5.12 | `the_run_leaves_no_smoke_identity_and_no_smoke_invite` (last, after cleanup) | the cleanup step skipped | `FAIL 5.12: 2 identities of run <id> remain` | `pilot-smoke-cleanup.sh <run id>` |
+
+**Smoke identities.** Every run is a first registration, so every run repeats green. A run draws a
+run id (`<UTC yyyymmddThhmmssZ, lower case>-<8 random hex>`) and uses two fresh addresses,
+`smoke-<run id>-a@pilot.fbatchex.com` and `-b@`, which SES may send to in the sandbox because the
+domain is a verified identity, and which the receipt rule stores. Both scripts below accept only
+addresses matching `^smoke-[0-9]{8}t[0-9]{6}z-[0-9a-f]{8}-[ab]@pilot\.fbatchex\.com$` and exit 1
+on any other, so no tester address can match.
+- **Start:** `deploy/aws/pilot-smoke-invite.sh add <run id>` writes, over SSH, the host's invite
+  list plus the run's two addresses to `invites.new` and renames it over `invites` (1l's pattern).
+- **End, pass or fail:** `deploy/aws/pilot-smoke-cleanup.sh <run id>` sends `DELETE /v1/orders` for
+  each run account that still has a session, deletes each run identity through
+  `DELETE /admin/identities/<id>` inside the stack (found by `credentials_identifier=<address>`),
+  removes the run's addresses from the invite list the same way, and fails unless `GET
+  /admin/identities` lists no `smoke-<run id>-` address and the invite file holds none.
+  `--sweep` does the same for every run id matching the pattern, for runs that died before cleanup.
+- The run's exchange accounts stay on the certification journal with their faucet balances and no
+  open orders; nothing else in the journal is touched.
+- Check L.4 proves the cleanup refuses tester-like addresses (section 8, slice 7).
 
 The smoke prints no password, code, TOTP seed or cookie, and fails hard on any missing tool.
 
@@ -345,28 +373,36 @@ The smoke prints no password, code, TOTP seed or cookie, and fails hard on any m
 
 **Slice 7: identity resets on a local disposable stack** (`check/pilot_identity_local.py`, in CI).
 The stack is the same compose files the host merges for identity, as `check/page_e2e.py:10-11`
-already runs them (`deploy/compose.yaml`, `deploy/compose.identity.yaml`, plus
+already runs them, and isolated the way `page_e2e.py:54-61` and `check/kratos_flows.py:577-586`
+already isolate theirs. `deploy/compose.yaml:1` fixes `name: fbx`; `-p` overrides it, so every
+run uses `-p fbx-test-<run id>` and its volumes are `fbx-test-<run id>_postgres` and `_minio`, not
+`fbx_postgres` (pinned: `spikes/18-compose-project-name.txt`). Each run makes its own secrets with
+`deploy/make-secrets.sh` in a fresh `mktemp -d`, its own invites directory, and `FBX_PORT=` and
+`FBX_MAIL_PORT=` empty so Docker picks free ports. The stack's files are (`deploy/compose.yaml`, `deploy/compose.identity.yaml`, plus
 `deploy/compose.invites.yaml` and the page fixture), with a throwaway journal, MinIO and Mailpit,
 `FBX_ENVIRONMENT=certification`, and the real `pilot-reset-identity.sh` against its Kratos. The
 operator's observation of an account is: read the account id from the key store with the query at
 `keys.rs:1185`, make a read key for it with `fbx-exchange key create --account <32 hex> --scope
 read` (`crates/fbx-api/src/main.rs:82`, refused only in production, `:87`), and send signed
 `GET /v1/orders/open` and `GET /v1/balance` with `check/fbx_request.py` (`http.rs:2331`, `:2323`;
-both take a read key, `:5352-5361`, `:5335`). The stack is removed with `docker compose down -v`
-at the end of each run, pass or fail, so nothing carries into the next.
+both take a read key, `:5352-5361`, `:5335`). At the end of each run, pass or fail, the stack is
+removed with `docker compose -p fbx-test-<run id> … down -v`, the same project name and never
+`fbx`, and its secrets and invites directories are removed.
 
 | # | Check | Red how |
 |---|---|---|
 | L.1 | `abandon_cancels_open_orders_and_the_new_identity_gets_a_new_account` (a user rests one order, runs `abandon`, registers again; the old account is observed as above) | break: `kratos delete identity` without step 1 gives `FAIL L.1: the old account has 1 open order`; without the script, no cancel happens |
 | L.2 | `lost_totp_reset_keeps_the_same_account_and_balance` (enrolled user with faucet funds and a resting order; `totp` reset; password sign-in; re-enrol; same account id, same balance and the same open order) | without the script there is no way back in: `FAIL L.2: aal2 not reached` |
 | L.3 | `lost_password_reset_keeps_the_same_account_and_balance` (same, with the `password` reset and the kept TOTP device) | without the script: `FAIL L.3: sign-in refused` |
+| L.4 | `smoke_cleanup_deletes_only_smoke_identities` (on this stack: a tester-like identity and two smoke identities; cleanup by run id and `--sweep`; then `pilot-smoke-cleanup.sh` given `alice@example.test`, `smoke@pilot.fbatchex.com`, `xsmoke-<run id>-a@pilot.fbatchex.com` and `smoke-<run id>-a@other.example`) | without the pattern: `FAIL L.4: the tester-like identity was deleted`, or an argument accepted |
+| L.5 | `a_test_run_leaves_the_fbx_projects_volume_alone` (before the run: if `fbx_postgres` exists it is left as it is and only inspected; if not, the check creates `fbx_postgres` with the labels `com.docker.compose.project=fbx` and `com.docker.compose.volume=postgres` as a marker; after the run `docker volume inspect fbx_postgres` must still succeed; the check removes the marker only if it created it) | with `-p` dropped the run is project `fbx` and its `down -v` removes `fbx_postgres`: `FAIL L.5: fbx_postgres gone` |
 
 ## 9. Spikes at slice start (plan lines amended from their output)
 
 These need AWS writes or the built stack, so they run at the start of their slice and their saved
 output amends this plan.
 
-1. **What the SES-to-S3 object holds** (before slice 5): send one mail to `smoke-a@` and read the
+1. **What the SES-to-S3 object holds** (before slice 5): send one mail to a smoke address and read the
    stored object's headers. If they carry SPF, DKIM and DMARC verdicts, 5.3 reads them there. If
    not, the receipt rule adds an SNS action to a topic with one SQS queue; 5.3 matches the
    notification's `mail.messageId` to the S3 object key and reads `receipt.spfVerdict`,
@@ -394,11 +430,11 @@ output amends this plan.
 | 5 | The name and certificate work | `curl -sS -o /dev/null -w '%{http_code} %{ssl_verify_result}' https://pilot.fbatchex.com/` | `200 0` |
 | 6 | The phase is certification | `ssh … cat /opt/fbx/phase` and the exchange's `FBX_ENVIRONMENT`, `FBX_BACKUP_POSITION`, `FBX_BUCKET` | `certification`, `certification`, `primary`, the test bucket |
 | 7 | Cross writes are denied | check 4.7 | every decision `explicitDeny` |
-| 8 | Invited humans can use it | `python3 -I check/pilot_smoke.py https://pilot.fbatchex.com` | ten `PASS` (5.1-5.7, 5.9-5.11), exit 0 |
+| 8 | Invited humans can use it, every run | `python3 -I check/pilot_smoke.py https://pilot.fbatchex.com` twice in a row | each run: eleven `PASS` (5.1-5.7, 5.9-5.12), exit 0 |
 | 9 | The record bucket is untouched | `aws --profile fbx-pilot s3api list-object-versions --bucket fbx-pilot-records-primary-688090942172-us-east-1-an --query 'length(Versions[] \|\| \`[]\`)'` | `0`, as on 2026-11-23 |
 | 10 | No secret leaked | `python3 -I check/pilot_secret_paths.py` | every line `PASS` |
 | 11 | Memory fits | spike 3's log | under the headroom line, no OOM |
-| 12 | Identity resets keep or abandon accounts as stated | `python3 -I check/pilot_identity_local.py` | L.1-L.3 `PASS`, exit 0, in CI; `docker volume ls` shows none of its volumes after |
+| 12 | Identity resets keep or abandon accounts as stated | `python3 -I check/pilot_identity_local.py` | L.1-L.5 `PASS`, exit 0, in CI; `docker volume ls` shows none of its volumes after |
 
 ## 11. Review rounds (Codex)
 
@@ -439,6 +475,14 @@ Round 3 (3 new, all taken):
 | R3-8 the abandon check leaves the deployed smoke | slice 5 (5.8 removed); slice 7 L.1 on a local disposable stack, with the operator observation named by file and line; Done-when 12 |
 | R3-9 both resets on an enrolled identity | section 6 (pinned in `spikes/16-kratos-enrolled-totp-recovery.txt`); checks L.2, L.3 |
 | R3-10 each rollback step conditional | section 7, rollback table (happened if, undo, gate on absent) |
+
+Round 4, the last (1 partly fixed, 2 new, all taken):
+
+| Item | Where |
+|---|---|
+| R4-3 rollback never wipes state from before the rollout | section 7, "The rollout record" and R1 |
+| R4-4 repeatable smoke identities | section 3 "Invites" and "DNS and mail"; section 8 "Smoke identities"; checks 5.12, L.4; Done-when 8 |
+| R4-5 unique project per local run | slice 7 text; check L.5; `spikes/18-compose-project-name.txt` |
 
 ## 12. Out of scope
 
