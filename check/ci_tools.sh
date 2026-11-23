@@ -61,6 +61,7 @@ if ! { [ -x "$minio" ] && echo "$MINIO_SHA256  $minio" | sha256sum -c --quiet - 
   git clone --quiet --depth 1 --branch "$MINIO_RELEASE" https://github.com/minio/minio.git "$run/minio"
   [ "$(git -C "$run/minio" rev-parse HEAD)" = "$MINIO_COMMIT" ] \
     || { echo "MinIO $MINIO_RELEASE is not commit $MINIO_COMMIT" >&2; exit 1; }
+  git -C "$run/minio" apply "$here/minio-getconfig-race.patch"
   mkdir -p "$tools/bin"
   (cd "$run/minio" && CGO_ENABLED=0 GOTOOLCHAIN=local GOPATH="$tools/gopath" GOCACHE="$tools/gocache" \
     "$run/go/bin/go" build -trimpath -o "$minio.part" .)
