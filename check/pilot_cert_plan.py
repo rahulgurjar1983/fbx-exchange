@@ -41,6 +41,10 @@ ADDRESSES = {
     "aws_cloudwatch_metric_alarm.cert_expiry",
     "aws_cloudwatch_metric_alarm.unlock",
 }
+OURS = {"fbx-env": "pilot", "fbx-part": "cert-custody"}
+ROLE = "fbx-pilot-cert-custody"
+LOG_GROUPS = {"fbx-pilot-cert-node-measure", "fbx-pilot-cert-custody-service"}
+EXCHANGE_GROUP = "sg-0907e29bfc5fb2cbf"
 USAGE = "usage: deploy/pilot-cert/tf.sh show -json | python3 -I check/pilot_cert_plan.py [--destroy] [plan.json]"
 
 
@@ -62,6 +66,44 @@ def mainnet_hits(value):
         if MAINNET_NAME.search(s):
             hits.append(f"{s!r} (the mainnet instance's role, profile or group fbx-pilot-custody)")
     return sorted(set(hits))
+
+
+def state_values(plan, address):
+    for r in (plan.get("prior_state") or {}).get("values", {}).get("root_module", {}).get("resources", []):
+        if r.get("mode") == "managed" and r.get("address") == address:
+            return r.get("values") or {}
+    return None
+
+
+def tagged_ours(values):
+    tags = values.get("tags_all") if isinstance(values, dict) else None
+    return isinstance(tags, dict) and all(tags.get(k) == v for k, v in OURS.items())
+
+
+def state_id(plan, address):
+    values = state_values(plan, address)
+    if values and tagged_ours(values) and isinstance(values.get("id"), str) and values["id"]:
+        return values["id"]
+    return None
+
+
+def owned(plan, kind, before):
+    if not isinstance(before, dict):
+        return None
+    if kind == "aws_cloudwatch_log_metric_filter":
+        return before.get("log_group_name") in LOG_GROUPS
+    if kind == "aws_iam_role_policy":
+        return before.get("role") == ROLE
+    if kind == "aws_iam_role_policy_attachment":
+        return before.get("role") == ROLE and before.get("policy_arn") == "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore"
+    if kind == "aws_volume_attachment":
+        instance, volume = state_id(plan, "aws_instance.cert_custody"), state_id(plan, "aws_ebs_volume.data")
+        return instance is not None and volume is not None and before.get("instance_id") == instance and before.get("volume_id") == volume
+    if kind == "aws_vpc_security_group_ingress_rule" and before.get("security_group_id") != EXCHANGE_GROUP:
+        return False
+    if "tags_all" not in before:
+        return False
+    return tagged_ours(before)
 
 
 def first_apply(plan):
@@ -105,6 +147,12 @@ def problems(plan, destroy):
         if actions == ["no-op"]:
             continue
         acting.append(c)
+        if "update" in actions or "delete" in actions:
+            mine = owned(plan, c.get("type", address.split(".")[0]), c.get("change", {}).get("before"))
+            if mine is None:
+                found.append(f"{address}'s prior identity is unknown, so it may not be updated or deleted")
+            elif not mine:
+                found.append(f"{address} is not this module's own (its prior tags or parent ids), so it may not be updated or deleted")
         if destroy:
             if actions != ["delete"]:
                 found.append(f"{address} would {'/'.join(actions)} in a destroy plan, which may only delete")

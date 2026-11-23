@@ -2,6 +2,8 @@
 set -euo pipefail
 shopt -s inherit_errexit
 umask 077
+usage="usage: deploy/pilot-cert/play.sh <commit> [--check]"
+[ "$#" = 1 ] || { [ "$#" = 2 ] && [ "$2" = --check ]; } || { echo "$usage" >&2; exit 2; }
 for tool in ansible-playbook aws cut date git mktemp readlink sha256sum ssh tee terraform; do command -v "$tool" >/dev/null || { echo "$tool is required" >&2; exit 1; }; done
 smp_version=1.2.896.0
 smp_url="https://s3.amazonaws.com/session-manager-downloads/plugin/$smp_version/ubuntu_64bit/session-manager-plugin.deb"
@@ -12,7 +14,7 @@ if [ -z "$smp" ] || [ "$(sha256sum "$(readlink -f "$smp")" | cut -d' ' -f1)" != 
   echo "session-manager-plugin $smp_version is required, the binary from AWS's package with SHA-256 $smp_binary_sha256; install the package, checked: curl -fsSLo /tmp/session-manager-plugin.deb $smp_url && echo '$smp_sha256  /tmp/session-manager-plugin.deb' | sha256sum -c - && sudo dpkg -i /tmp/session-manager-plugin.deb" >&2
   exit 1
 fi
-commit="${1:?usage: deploy/pilot-cert/play.sh <commit> [--check]}"
+commit="$1"
 shift
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 here="$(cd "$(dirname "$0")" && pwd)"
