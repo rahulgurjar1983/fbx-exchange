@@ -62,14 +62,18 @@ buy.
   `fbx_journal::Custody::from_launch_terms(&[u8])`.
 
 **How the file is read.**
-- One `open` of the path with `O_NOFOLLOW`; a symlink is refused.
-- Every check runs on that open descriptor: a regular file, owned by the process's user, mode with
+- One `open` of the path with `O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC`: a symlink is refused, and a
+  FIFO with no writer cannot block the open.
+- Every check runs on that open descriptor, and the regular-file check comes before any read: a
+  regular file (a FIFO, socket or device is refused here), owned by the process's user, mode with
   no group or other bits, size at most `fbx_budget::LAUNCH_TERMS_MAX` (a new named constant,
   64 KiB, as `FEED_BODY_MAX` is, `crates/fbx-budget/src/lib.rs:86`).
 - Then one bounded read to the end of that same descriptor. Reading more than the bound, or less
   than the size the metadata gave, is refused.
 - The pattern is `private_file`'s (`internal_tls.rs:13-27`), with the no-follow open and owner
-  check added. Every error exits 2 naming `FBX_LAUNCH_TERMS`.
+  check added. Every error exits 2 naming `FBX_LAUNCH_TERMS`. The whole read and check is bounded by
+  `fbx_budget::LAUNCH_TERMS_READ_BOUND` (a new named constant, 1 s, as `DECODE_BOUND` is,
+  `crates/fbx-budget/src/lib.rs:74`).
 
 **Refused terms**, exit 2 naming the setting:
 - a field that breaks `Custody::new`: a rail id not in `FORMAT_2_RAILS` (so case variants, aliases
@@ -185,10 +189,12 @@ Each slice is its own PR: plan, failing tests, code.
 | `every_mainnet_rail_is_refused` | `BTC/bitcoin`, `ETH/ethereum`, `USDT/ethereum` each alone: exit 2 "test journals only" (they pass `Custody::new`, so the setting's own `is_mainnet` check gives it); the lease is never taken | starts |
 | `a_mixed_mainnet_and_test_file_is_refused` | each mainnet rail with `BTC/bitcoin-regtest`: exit 2 naming `FBX_LAUNCH_TERMS` with `Custody::new`'s own reason, "mainnet and test rails cannot be mixed" (`custody.rs:441`), which that check gives first | starts |
 | `money_rules_on_a_rails_journal_answer_as_on_main` | a rails journal launched by the setting: a faucet claim with empty houses is `faucet_empty`; a signed `seed` is refused with main's reason (`ledgers.rs:1947`); a signed `gain` of USDT is taken, and the next claim is still `faucet_empty` (the BTC house is empty), as on main | no rails journal can be launched |
+| `a_funded_claim_on_a_rails_journal_credits_both_assets_as_on_main` | a rails journal launched by the setting, whose BTC and USDT houses were funded by signed `gain`s: a faucet claim credits 0.1 BTC and 10,000 USDT, and takes both from the houses, exactly as on main (`book.rs:1788-1820`); after a restart, replay gives the same user and house balances and the same records | no rails journal can be launched |
 | `replay_of_existing_journals_is_unchanged` | the vector journals (`record_lines.json`, `record_lines_format2.json`, `record_lines_mainnet.json`) replay to the same records and state as on main; `python3 -I check/journal_lines.py` prints only `PASS` | green before and after; it is the guard that Z3 changes no replay rule, so it is not a touched test and does not need to be red |
 | `invalid_rail_ids_are_refused` | `btc/bitcoin-testnet4`, `BTC/testnet4`, `BTC/bitcoin-testnet3`, unsorted rails, falling keys: exit 2 | starts |
 | `the_file_grammar_is_strict` | duplicate key (top level, in `limits`, in a rail), unknown nested field, `limits` without `markets`, an absent `day`, a malformed decimal, trailing input: exit 2 each | starts |
-| `the_file_is_read_once_owner_only_and_bounded` | a symlink, mode 0644, a file over 64 KiB, a file that shrinks between the size check and the read (at a stop point), a FIFO; and, at a stop point between open and read, the path replaced: the original descriptor's bytes are used. Each exits 2 except the last | starts |
+| `the_file_is_read_once_owner_only_and_bounded` | a symlink, mode 0644, a file over 64 KiB, a file that shrinks between the size check and the read (at a stop point); and, at a stop point between open and read, the path replaced: the original descriptor's bytes are used. Each exits 2 except the last | starts |
+| `a_fifo_with_no_writer_is_refused_within_its_bound` | `FBX_LAUNCH_TERMS` names a FIFO that nothing writes: the binary exits 2 naming the setting as not a regular file, and the test sees the exit within `fbx_budget::ANSWER_WAIT` (`lib.rs:42`), with the check itself under `LAUNCH_TERMS_READ_BOUND` | a blocking `open` never returns, so the test's wait ends red |
 | `a_file_of_another_owner_is_refused` (fbx-api unit) | the descriptor check is a pure function of the open file's metadata and the process's uid; given the metadata of a root-owned file the test can open (`/etc/hostname`, owner 0) and a non-root uid, it refuses naming the owner. A test runner with uid 0 fails the test, never skips it | the stub accepts |
 | `a_competing_launch_before_the_lease_is_judged_under_it` | at a stop point after the pre-lease read, a seeded writer launches the empty journal with other terms and releases: the binary exits 2 "differs" and writes nothing | no under-lease check |
 | `a_competing_upgrade_before_the_lease_is_judged_under_it` | the same, with a format-1 journal upgraded at the stop point: exit 2 | no under-lease check |
