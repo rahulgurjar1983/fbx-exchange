@@ -489,6 +489,7 @@ each test binary and how many tests passed.
 | The test inventory itself | `python3 check/test_inventory_selftest.py` | `PASS` |
 | CI jobs run on the fleet, actions pinned | `python3 check/ci_jobs.py && python3 check/ci_jobs_selftest.py` | two `PASS` lines |
 | The test environment | `check/test_env_parallel.sh && check/test_db_volume_selftest.sh && check/ci_minio_stop_selftest.sh && python3 check/pg_ready.py` | every line `PASS` |
+| The test MinIO keeps a new bucket's Object Lock while buckets are listed (#179) | `check/minio_lock_race.sh` | `PASS` |
 | CI's clean-up stops an earlier job's leftovers and says why Docker refused | `check/ci_leftover_stop_selftest.sh && check/ci_cleanup_selftest.sh` | two `PASS` lines |
 | README current, model covers the repo | `python3 check/repodocs.py check` | last line starts `PASS` |
 | The image as deployed | `check/docker_smoke.sh`, as a user other than root | every line `PASS` |
