@@ -204,7 +204,7 @@ oracles, in `src` test modules and under `tests/`, are not under this lint.
 | clippy `wildcard_in_or_patterns` (`complexity`) | a `_` inside an or-pattern | Already on: `complexity = deny` (`Cargo.toml:30`) |
 | rustc `non_exhaustive_omitted_patterns`, doc.rust-lang.org/unstable-book/language-features/non-exhaustive-omitted-patterns-lint.html | unstable (feature `non_exhaustive_omitted_patterns_lint`, issue #89554); only for `#[non_exhaustive]` types | No: the toolchain is stable 1.96.0 (`rust-toolchain.toml`), and these enums are ours and exhaustive |
 | rustc exhaustiveness (E0004) | a `match` with no catch-all fails to build when a variant is added | Yes: that is what listing buys |
-| clippy `allow_attributes` (`restriction`) | lints an outer `#[allow]` | No: it lets `#[expect]` through by design, and the probe's own `#[allow(dead_code, ..)]` would trip it. The scan covers this lint by name, in any attribute |
+| clippy `allow_attributes` (`restriction`) | lints an outer `#[allow]` | Not as this plan's check: it lets `#[expect]` through by design. The workspace denies it since plan 1t slice 4 (`Cargo.toml:37`), which is why the probe uses `#[expect(dead_code, ..)]`. The scan covers the wildcard lint by name, in any attribute |
 | A `UserAsset` type with `TryFrom<Asset>` | no tool; the type would carry the "user asset" rule | Not now (Open question 1) |
 
 Nothing written by hand checks the arms: clippy and rustc do. There are two text scans. Row A4's
