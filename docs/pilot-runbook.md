@@ -666,3 +666,8 @@ R5 while state holds a spec 1x resource; fix that and run it again.
 To wipe the host's state (spec 1x section 6, R1): `ssh admin@<ip> sudo /opt/fbx/deploy/pilot-wipe.sh`.
 Identity resets for testers (spec 1x section 6):
 `ssh admin@<ip> sudo /opt/fbx/deploy/pilot-reset-identity.sh totp|password|revoke|abandon <address>`.
+A lost password keeps the account (`password`). A lost TOTP device keeps the sign-in only while
+the identity holds no exchange account (`totp`). Once it holds one, `totp` refuses and names the
+account: tell the tester a lost device on an open account means a new account and its faucet
+balance is lost, have them cancel open orders, then run `abandon`. A way back in that keeps the
+account is issue #187.

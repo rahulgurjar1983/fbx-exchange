@@ -15,11 +15,23 @@ ids="$(identity_ids "$address")"
 id="$ids"
 [[ "$id" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || { echo "FAIL: Kratos gave an identity id that is not a UUID" >&2; exit 1; }
 expect() { local got; got="$(head -1 <<<"$1")"; [ "$got" = "$2" ] || { echo "FAIL: $3 answered $got, not $2" >&2; exit 1; }; }
+held() {
+  local postgres found
+  postgres="$(container postgres)"
+  found="$(docker exec -i "$postgres" psql -q -U postgres -d identity -tA -v ON_ERROR_STOP=1 -c "SELECT encode(account, 'hex') FROM account WHERE identity = '$id'")"
+  [ -z "$found" ] || [[ "$found" =~ ^[0-9a-f]{32}$ ]] || { echo "FAIL: the key store gave an account that is not 32 hex" >&2; exit 1; }
+  echo "$found"
+}
 
 case "$mode" in
   totp)
+    account="$(held)"
+    if [ -n "$account" ]; then
+      echo "refused: $id holds exchange account $account; a lost TOTP device on it means a new account: the tester cancels open orders and the operator runs pilot-reset-identity.sh abandon $address" >&2
+      exit 1
+    fi
     expect "$(admin DELETE "/admin/identities/$id/credentials/totp")" 204 "removing the TOTP credential"
-    echo "TOTP removed from $id; the password stays; the tester signs in and enrols a new device"
+    echo "TOTP removed from $id, which holds no exchange account; the password stays; the tester signs in and enrols a new device"
     ;;
   revoke)
     expect "$(admin DELETE "/admin/identities/$id/sessions")" 204 "revoking the sessions"
@@ -41,10 +53,8 @@ print(json.dumps(body))
     echo "one-time password for $address: $(head -1 <<<"$pair")"
     ;;
   abandon)
-    postgres="$(container postgres)"
-    account="$(docker exec -i "$postgres" psql -q -U postgres -d identity -tA -v ON_ERROR_STOP=1 -c "SELECT encode(account, 'hex') FROM account WHERE identity = '$id'")"
+    account="$(held)"
     if [ -n "$account" ]; then
-      [[ "$account" =~ ^[0-9a-f]{32}$ ]] || { echo "FAIL: the key store gave an account that is not 32 hex" >&2; exit 1; }
       api="${FBX_API_URL:-$(sed -n 's/^FBX_PAGE_ORIGIN=//p' /opt/fbx/host.env 2>/dev/null)}"
       [ -n "$api" ] || { echo "set FBX_API_URL; /opt/fbx/host.env has no FBX_PAGE_ORIGIN" >&2; exit 1; }
       request="$here/fbx_request.py"
