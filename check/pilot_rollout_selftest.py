@@ -70,14 +70,19 @@ case "$(basename "$0") $*" in
   "pilot-tf.sh output -raw exchange_public_ip") echo 192.0.2.10 ;;
   "pilot-tf.sh output -raw test_bucket") echo fbx-pilot-test-records-688090942172-us-east-1-an ;;
   "pilot-tf.sh output -raw mail_bucket") echo fbx-pilot-mail-688090942172-us-east-1-an ;;
-  "pilot-tf.sh output -json pilot_name_servers") echo '["ns-1.example.org","ns-2.example.net"]' ;;
+  "pilot-tf.sh output -json pilot_name_servers") cat "$FAKE/name-servers" 2>/dev/null || echo '["ns-1.example.org","ns-2.example.net"]' ;;
+  "pilot-tf.sh apply") [ ! -e "$FAKE/fail-apply" ] || exit 1 ;;
   "pilot-tf.sh state list") [ ! -e "$FAKE/fail-state-list" ] || exit 1; cat "$FAKE/state" 2>/dev/null || true ;;
   "pilot-tf.sh plan -detailed-exitcode") exit "$(cat "$FAKE/plan-exit" 2>/dev/null || echo 0)" ;;
-  "ses-smtp-key.sh ") n=$(( $(cat "$FAKE/created" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$FAKE/created"
+  "ses-smtp-key.sh ") [ ! -e "$FAKE/crash-before-create" ] || exit 1
+    if [ -e "$FAKE/other-key" ]; then echo AKIAOTHER00000000001 >> "$FAKE/keys"; fi
+    n=$(( $(cat "$FAKE/created" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$FAKE/created"
     key="$(printf 'AKIANEW%013d' "$n")"; echo "$key" >> "$FAKE/keys"
+    [ ! -e "$FAKE/crash-after-create" ] || exit 1
+    echo "key_sha256 $(printf '%s' "$key" | sha256sum | cut -c1-64)"
     [ ! -e "$FAKE/fail-smtp-script" ] || exit 1
     printf 'courier:\n  smtp:\n    connection_uri: smtp://%s:pw%s@email-smtp.us-east-1.amazonaws.com:587/\n' "$key" "$n" > "$FBX_PILOT_CONFIG/pilot-ses-smtp.yml"
-    chmod 600 "$FBX_PILOT_CONFIG/pilot-ses-smtp.yml" ;;
+    chmod 600 "$FBX_PILOT_CONFIG/pilot-ses-smtp.yml"; echo "written $FBX_PILOT_CONFIG/pilot-ses-smtp.yml; removed /tmp/x" ;;
 esac
 exit 0
 """
@@ -103,6 +108,7 @@ esac
 TEST_BUCKET = "fbx-pilot-test-records-688090942172-us-east-1-an"
 MAIL_BUCKET = "fbx-pilot-mail-688090942172-us-east-1-an"
 OLD_KEY = "AKIAOLD0000000000000"
+OTHER_KEY = "AKIAOTHER00000000001"
 PRIOR_NS = {"Name": "pilot.fbatchex.com.", "Type": "NS", "TTL": 172800, "ResourceRecords": [{"Value": "ns-old.example.com."}]}
 results = []
 
@@ -162,6 +168,9 @@ class Rig:
     def record(self, rollout):
         p = self.config / f"pilot-rollout-{rollout}.jsonl"
         return [json.loads(l) for l in p.read_text().splitlines()] if p.exists() else []
+
+    def ran(self, rollout, r):
+        return r in [l["step"] for l in self.record(rollout) if l["event"] == "rollback"]
 
     def writes(self):
         return [l for l in self.log().splitlines() if l.startswith("aws ") and any(w in l for w in WRITES)]
@@ -252,7 +261,7 @@ def rollback_follows_the_record(rig):
     (rig.fake / "ruleset").write_text("fbx-pilot\n")
     rig.bucket(TEST_BUCKET, [("seg/1", "v1", "2020-01-01T00:00:00Z", "v"), ("seg/1", "m1", "None", "m")])
     rig.bucket(MAIL_BUCKET, [])
-    (rig.fake / "state").write_text('aws_s3_bucket.test\naws_ses_email_identity.tester["a"]\naws_s3_bucket.primary\n')
+    (rig.fake / "state").write_text('aws_s3_bucket.test\naws_ses_email_identity.tester["a"]\naws_s3_bucket.mail\naws_s3_bucket.primary\n')
     rc, out, err = rig.run("full", "rollback")
     log = rig.log()
     if rc != 1 or "R5: state still holds aws_s3_bucket.test aws_ses_email_identity.tester[\"a\"]" not in err or "aws_s3_bucket.primary" in err:
@@ -268,6 +277,8 @@ def rollback_follows_the_record(rig):
     if "batch-delete-image" in log:
         problems.append("R6 ran after R5 stopped")
     (rig.fake / "state").write_text("aws_s3_bucket.primary\n")
+    (rig.fake / f"bucket-{TEST_BUCKET}").unlink()
+    (rig.fake / f"bucket-{MAIL_BUCKET}").unlink()
     rc, out, err = rig.run("full", "rollback")
     if rc != 0 or rig.log().count("batch-delete-image") != 4 or len(list(rig.fake.glob("gone-fbx-*"))) != 4:
         problems.append(f"after state was cleared the rerun did not finish with R6 deleting the commit in four repositories: {rc} {err[-300:]}")
@@ -283,7 +294,7 @@ def locked_versions_stop_r4(rig):
     rig.bucket(TEST_BUCKET, [("seg/2", "v2", "2099-01-01T00:00:00Z", "v")])
     (rig.fake / "state").write_text("aws_s3_bucket.test\n")
     rc, _, err = rig.run("locked", "rollback")
-    if rc != 3 or "R4: 1 versions are locked until 2099-01-01T00:00:00Z" not in err or "s3api delete-object" in rig.log() or "state list" in rig.log():
+    if rc != 3 or "R4: 1 versions are locked until 2099-01-01T00:00:00Z" not in err or "s3api delete-object" in rig.log() or rig.ran("locked", "R5"):
         problems.append(f"R4 did not stop with exit 3 and the retain-until date, or deleted a locked version, or R5 ran: {rc} {err[-300:]}")
     check("B.4", "r4_stops_on_a_locked_version_and_names_its_date", problems)
 
@@ -313,17 +324,18 @@ def r4_keeps_a_bucket_from_before(rig):
         problems.append(f"R4 did not stop on a bucket from before the rollout: {rc} {err[-300:]}")
     if rig.writes() or rig.rows(TEST_BUCKET) != [list(r) for r in old] or text(rig.fake / "ruleset").strip() != "fbx-pilot":
         problems.append(f"R4 changed something while it stopped: {rig.writes()}")
-    if "state list" in rig.log():
+    if rig.ran("pre", "R5"):
         problems.append("R5 ran after R4 stopped")
     (rig.fake / "ruleset").unlink(missing_ok=True)
     (rig.fake / f"bucket-{TEST_BUCKET}").unlink(missing_ok=True)
     rig.run("again", "W2")
     rig.bucket(TEST_BUCKET, old)
+    (rig.fake / "state").write_text("aws_s3_bucket.test\n")
     rc, _, _ = rig.run("again", "W2")
     if rc != 0 or len([l for l in rig.record("again") if l["event"] == "before"]) != 1:
         problems.append(f"a second W2 journaled the buckets again: {rc}")
     rc, _, err = rig.run("again", "rollback")
-    if rc != 0 or rig.rows(TEST_BUCKET) != []:
+    if rc != 1 or "R5: state still holds aws_s3_bucket.test" not in err or rig.rows(TEST_BUCKET) != []:
         problems.append(f"after a second W2, R4 did not empty the bucket the first W2 made: {rc} {rig.rows(TEST_BUCKET)} {err[-300:]}")
     check("B.5", "r4_stops_on_a_bucket_that_existed_before_w2", problems)
 
@@ -357,6 +369,20 @@ def r3_restores_only_its_own(rig):
         problems.append("R3 changed a delegation it did not write")
     if "R4" in [l["step"] for l in rig.record("moved") if l["event"] == "rollback"]:
         problems.append("R4 ran after R3 stopped")
+
+    (rig.fake / "ns").unlink(missing_ok=True)
+    rc1, _, _ = rig.run("changed", "W3")
+    installed = rig.ns()
+    (rig.fake / "name-servers").write_text('["ns-7.example.org","ns-8.example.net"]')
+    (rig.fake / "fail-change-resource-record-sets").touch()
+    rc2, _, _ = rig.run("changed", "W3")
+    (rig.fake / "fail-change-resource-record-sets").unlink(missing_ok=True)
+    (rig.fake / "name-servers").unlink(missing_ok=True)
+    if rc1 != 0 or rc2 == 0 or canon(rig.ns()) != canon(installed):
+        problems.append(f"W3 then a retry with other servers whose UPSERT fails exited {rc1} and {rc2} and left {rig.ns()}")
+    rc, _, err = rig.run("changed", "rollback")
+    if rc != 0 or rig.ns() is not None:
+        problems.append(f"after a failed retry with other servers R3 did not remove the record the first W3 wrote: {rc} {rig.ns()} {err[-300:]}")
     check("B.6", "r3_restores_the_prior_delegation_and_stops_on_one_it_did_not_write", problems)
 
 
@@ -372,12 +398,14 @@ def failures_fail(rig):
         rollout = f"deny-{op}"
         rig.run(rollout, "W2")
         rig.bucket(TEST_BUCKET, expired)
+        (rig.fake / "state").write_text("aws_s3_bucket.test\n")
         (rig.fake / f"fail-{op}").touch()
         rc, out, _ = rig.run(rollout, "rollback")
         (rig.fake / f"fail-{op}").unlink(missing_ok=True)
-        if rc == 0 or "PASS R4" in out or rig.rows(TEST_BUCKET) != [list(r) for r in expired] or "state list" in rig.log():
+        if rc == 0 or "PASS R4" in out or rig.rows(TEST_BUCKET) != [list(r) for r in expired] or rig.ran(rollout, "R5"):
             problems.append(f"with {op} denied R4 exited {rc}, passed, deleted or let R5 run")
     (rig.fake / f"bucket-{TEST_BUCKET}").unlink(missing_ok=True)
+    (rig.fake / "state").unlink(missing_ok=True)
     rig.run("iam", "W6")
     (rig.fake / "fail-get-user").touch()
     rc, out, _ = rig.run("iam", "rollback")
@@ -428,6 +456,37 @@ def w6_key_journal(rig):
     rc, _, _ = rig.run("broken", "rollback")
     if rc != 0 or text(rig.fake / "keys").split() != [OLD_KEY]:
         problems.append(f"R2 did not revoke the key a failed W6 made: {rc} {text(rig.fake / 'keys').split()}")
+
+    (rig.fake / "other-key").touch()
+    rc, _, _ = rig.run("busy", "W6")
+    (rig.fake / "other-key").unlink()
+    rc2, _, _ = rig.run("busy", "rollback")
+    if rc != 0 or rc2 != 0 or sorted(text(rig.fake / "keys").split()) != sorted([OLD_KEY, OTHER_KEY]) or OTHER_KEY in rig.log():
+        problems.append(f"W6 claimed, or R2 revoked, a key another actor made during W6: {rc} {rc2} {text(rig.fake / 'keys').split()}")
+    (rig.fake / "keys").write_text(OLD_KEY + "\n")
+
+    made = text(rig.fake / "created").strip()
+    (rig.fake / "crash-after-create").touch()
+    rc1, _, _ = rig.run("crash", "W6")
+    (rig.fake / "crash-after-create").unlink()
+    lost = [k for k in text(rig.fake / "keys").split() if k != OLD_KEY]
+    rc2, _, err2 = rig.run("crash", "W6")
+    if rc1 == 0 or rc2 == 0 or "ownership unclear" not in err2 or text(rig.fake / "created").strip() != str(int(made) + 1):
+        problems.append(f"after a crash between the create and the key line, a retry of W6 exited {rc2} or made another key: {err2[-300:]}")
+    rc, _, err = rig.run("crash", "rollback")
+    want = "R2: a key appeared after rollout crash began making one and is not journaled; ownership unclear; the owner decides"
+    if rc != 1 or want not in err or text(rig.fake / "keys").split() != [OLD_KEY, *lost] or "delete-access-key" in rig.log():
+        problems.append(f"R2 did not stop on a key a crashed W6 may have made: {rc} {err[-300:]}")
+    (rig.fake / "keys").write_text(OLD_KEY + "\n")
+
+    made = text(rig.fake / "created").strip()
+    (rig.fake / "crash-before-create").touch()
+    rc1, _, _ = rig.run("early", "W6")
+    (rig.fake / "crash-before-create").unlink()
+    rc2, _, err2 = rig.run("early", "W6")
+    rc3, _, _ = rig.run("early", "rollback")
+    if rc1 == 0 or rc2 != 0 or text(rig.fake / "created").strip() != str(int(made) + 1) or rc3 != 0 or text(rig.fake / "keys").split() != [OLD_KEY]:
+        problems.append(f"after a crash before the create, the retry exited {rc2} or rollback {rc3} left {text(rig.fake / 'keys').split()}: {err2[-300:]}")
     check("B.8", "w6_reuses_its_journaled_key_and_r2_revokes_only_journaled_keys", problems)
 
 
@@ -453,12 +512,30 @@ def rule_set_restore(rig):
     check("B.9", "r4_restores_the_prior_receipt_rule_set_and_leaves_another", problems)
 
 
+def r4_needs_this_stacks_state(rig):
+    problems = []
+    (rig.fake / "fail-apply").touch()
+    rc, _, _ = rig.run("appear", "W2")
+    (rig.fake / "fail-apply").unlink()
+    before = [l for l in rig.record("appear") if l["event"] == "before"]
+    if rc == 0 or not before or before[0].get("test_bucket_existed") is not False:
+        problems.append(f"W2 with a failing apply exited {rc} or did not journal the test bucket absent: {before}")
+    theirs = [("seg/9", "v9", "2020-01-01T00:00:00Z", "v")]
+    rig.bucket(TEST_BUCKET, theirs)
+    rc, _, err = rig.run("appear", "rollback")
+    want = f"R4: {TEST_BUCKET} is not in this stack's Terraform state; rollout appear did not make it; its versions are not deleted; the owner decides"
+    if rc != 1 or want not in err or rig.rows(TEST_BUCKET) != [list(r) for r in theirs] or rig.writes():
+        problems.append(f"R4 emptied or did not stop on a bucket that appeared after W2's failed apply: {rc} {rig.writes()} {err[-300:]}")
+    check("B.10", "r4_stops_on_a_bucket_absent_from_this_stacks_state", problems)
+
+
 def main():
-    for tool in ("bash", "awk", "sed", "paste", "python3"):
+    for tool in ("bash", "awk", "sed", "paste", "python3", "sha256sum"):
         if shutil.which(tool) is None:
             sys.exit(f"FAIL: {tool} is required")
     for test in (steps_record_begin_and_end, w8_records_the_host_first, rollback_follows_the_record, locked_versions_stop_r4,
-                 r4_keeps_a_bucket_from_before, r3_restores_only_its_own, failures_fail, w6_key_journal, rule_set_restore):
+                 r4_keeps_a_bucket_from_before, r3_restores_only_its_own, failures_fail, w6_key_journal, rule_set_restore,
+                 r4_needs_this_stacks_state):
         with tempfile.TemporaryDirectory() as tmp:
             test(Rig(Path(tmp)))
     failed = 0
@@ -468,7 +545,7 @@ def main():
             print(f"FAIL {number} {name}: {'; '.join(problems)}")
         else:
             print(f"PASS {number} {name}")
-    sys.exit(1 if failed or len(results) != 9 else 0)
+    sys.exit(1 if failed or len(results) != 10 else 0)
 
 
 if __name__ == "__main__":

@@ -149,7 +149,7 @@ exec "$REAL_SHRED" "$@"
 def key_script():
     problems = []
     if not KEY_SCRIPT.is_file():
-        check("5.0c", "smtp_key_script_shreds_the_raw_key_and_prints_only_written", [f"{KEY_SCRIPT.relative_to(ROOT)} does not exist"])
+        check("5.0c", "smtp_key_script_shreds_the_raw_key_and_prints_only_its_key_hash_and_written", [f"{KEY_SCRIPT.relative_to(ROOT)} does not exist"])
         return
     real_shred = shutil.which("shred")
     if real_shred is None:
@@ -187,9 +187,12 @@ def key_script():
             problems.append(f"the script exited {r.returncode}: {r.stderr[-300:]}")
         if secret in said or password in said or urllib.parse.quote(password, safe="") in said:
             problems.append("the script printed a secret")
-        words = r.stdout.split()
-        if not words or words[0] != "written":
-            problems.append(f"the script did not print 'written' first: {r.stdout!r}")
+        lines = r.stdout.splitlines()
+        want = f"key_sha256 {hashlib.sha256(KEY_ID.encode()).hexdigest()}"
+        if len(lines) != 2 or lines[0] != want or not lines[1].startswith("written "):
+            problems.append(f"the script did not print the SHA-256 of its own key id and then 'written': {r.stdout!r}")
+        if KEY_ID in said:
+            problems.append("the script printed the access key id")
         named = Path((config / "pilot-ses-key.dir").read_text().strip()) if (config / "pilot-ses-key.dir").is_file() else None
         if named is None or str(named) not in r.stdout:
             problems.append("the script did not record and print its private directory")
@@ -206,8 +209,13 @@ def key_script():
         if list(scratch.iterdir()):
             problems.append(f"the script left {sorted(p.name for p in scratch.iterdir())} in the temporary directory")
 
+        (tmp / "short.json").write_text(key_json(secret[:-1]))
+        r = run("688090942172", FAKE_KEY=str(tmp / "short.json"))
+        if r.returncode == 0 or r.stdout.splitlines()[:1] != [want]:
+            problems.append(f"a derivation that fails after the create did not still print the key's SHA-256 and exit non-zero: {r.returncode} {r.stdout!r}")
         for case, extra in (("a failed create-access-key", {"FAKE_CREATE_FAILS": "1"}),
-                            ("a derivation that fails", {"FAKE_KEY": str(tmp / "bad.json")})):
+                            ("a derivation that fails", {"FAKE_KEY": str(tmp / "bad.json")}),
+                            ("a derivation that fails after the key's hash", {"FAKE_KEY": str(tmp / "short.json")})):
             before = smtp.read_bytes()
             r = run("688090942172", **extra)
             if r.returncode == 0:
@@ -216,7 +224,7 @@ def key_script():
                 problems.append(f"after {case} the script left {sorted(p.name for p in scratch.iterdir())}")
             if smtp.read_bytes() != before:
                 problems.append(f"after {case} the SMTP file changed")
-    check("5.0c", "smtp_key_script_shreds_the_raw_key_and_prints_only_written", problems)
+    check("5.0c", "smtp_key_script_shreds_the_raw_key_and_prints_only_its_key_hash_and_written", problems)
 
 
 SMOKE = ROOT / "check" / "pilot_smoke.py"
