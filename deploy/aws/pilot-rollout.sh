@@ -302,7 +302,7 @@ r3() {
   fi
 }
 r4() {
-  local name bucket held prior active now locked=0 latest="" key version until listing state="" read_state=no
+  local name bucket held prior active now locked=0 latest="" key version until listing state="" read_state=no address shown ids created began_at why
   if ! has W2 before; then pass "W2 never reached its apply; it made no bucket"; return; fi
   for name in test_bucket mail_bucket; do
     if [ "$(field W2 before "${name}_existed")" != false ]; then
@@ -310,13 +310,33 @@ r4() {
       exit 1
     fi
   done
+  began_at="$(grep -m1 -F '"step":"W2","event":"begin"' "$record" | sed -nE 's/.*"time":"([^"]+)".*/\1/p')"
+  began_at="$(date -u -d "$began_at" +%s)"
   for name in test_bucket mail_bucket; do
     bucket="$(field W2 before "$name")"
     held="$(probe "$no_bucket" aws s3api head-bucket --bucket "$bucket")"
     [ "$held" = present ] || continue
+    address="aws_s3_bucket.${name%_bucket}"
     if [ "$read_state" = no ]; then state="$(tf state list)"; read_state=yes; fi
-    if ! grep -qxF -- "aws_s3_bucket.${name%_bucket}" <<<"$state"; then
-      echo "R4: $bucket is not in this stack's Terraform state; rollout $id did not make it; its versions are not deleted; the owner decides" >&2
+    why=""
+    if ! grep -qxF -- "$address" <<<"$state"; then
+      why="$address is not in this stack's Terraform state"
+    else
+      shown="$(tf state show -no-color "$address")"
+      ids="$(sed -nE 's/^    id += "([^"]*)"$/\1/p' <<<"$shown")"
+      if [ "$(sed -n 1p <<<"$shown")" != "# $address:" ] || [ "$ids" != "$bucket" ]; then
+        why="$address in state names ${ids:-no id}, not $bucket"
+      else
+        created="$(aws s3api list-buckets --query "Buckets[?Name=='$bucket'].CreationDate" --output text)"
+        if [[ ! "$created" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+(Z|[+-][0-9:]+)$ ]]; then
+          why="S3 gives no single creation date for it"
+        elif [ "$(date -u -d "$created" +%s)" -lt "$began_at" ]; then
+          why="S3 says it was made at $created, before W2 began"
+        fi
+      fi
+    fi
+    if [ -n "$why" ]; then
+      echo "R4: $bucket is not the bucket rollout $id made ($why); its versions are not deleted; the owner decides" >&2
       exit 1
     fi
   done

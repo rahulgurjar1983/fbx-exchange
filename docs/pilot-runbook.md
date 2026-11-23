@@ -665,10 +665,10 @@ and end in `~/.config/fbx/pilot-rollout-<id>.jsonl`, and its `rollback` reads on
     --query 'length(Versions[] || `[]`)'`. Gate: `0`.
 15. **Testers.** Only now tell the testers the origin.
 
-To roll back after any failed step: `deploy/aws/pilot-rollout.sh <id> rollback`. It undoes only
-what the record shows this rollout made. It stops on R1 if the host held state before this
+To roll back after any failed step: `deploy/aws/pilot-rollout.sh <id> rollback`. Run it only for
+a rollout you ran. It undoes only what the record shows this rollout made. It stops on R1 if the host held state before this
 rollout, on R2 if a key's owner is unclear, on R3 if the NS record is none W3 wrote, on R4 if a
-bucket was there before W2 or is not in this stack's Terraform state,
+bucket was there before W2, is not the one this stack's state names, or is older than W2,
 with exit 3 on R4 while a version is still locked, and on R5 while state holds a spec 1x resource.
 Any AWS error other than "not found" stops the step too. Fix that and run it again.
 
