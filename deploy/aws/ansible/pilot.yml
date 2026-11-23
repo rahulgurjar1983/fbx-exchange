@@ -5,6 +5,8 @@
   vars:
     deploy: "{{ playbook_dir }}/../.."
     aws: "{{ playbook_dir }}/.."
+    invites_file: "{{ lookup('env', 'HOME') }}/.config/fbx/pilot-invites"
+    smtp_file: "{{ lookup('env', 'HOME') }}/.config/fbx/pilot-ses-smtp.yml"
   tasks:
     - name: The host's common ground
       ansible.builtin.import_tasks: pilot-common.yml
@@ -34,28 +36,42 @@
       become_user: fbx
       no_log: true
 
-    - name: The stack's settings
+    - name: The phase, its secrets and the invite list
+      ansible.builtin.import_tasks: pilot-phase.yml
+
+    - name: Kratos's directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0755"
+      loop:
+        - /opt/fbx/deploy/kratos
+        - /opt/fbx/deploy/kratos/templates/verification_code/valid
+
+    - name: Kratos's identity schema and mail templates
       ansible.builtin.copy:
-        dest: /opt/fbx/host.env
-        content: |
-          FBX_SECRETS=/opt/fbx/state/secrets
-          FBX_ENVIRONMENT=production
-          FBX_UID={{ fbx_user.uid }}
-          FBX_GID={{ fbx_user.group }}
-          FBX_SEAL_INTERVAL_MS=500
-          FBX_RETENTION_DAYS=2557
-          FBX_EXCHANGE_IMAGE={{ images['fbx-exchange'] }}
-          FBX_MINIO_IMAGE={{ images['fbx-minio'] }}
-          FBX_CHRONY_IMAGE={{ images['fbx-chrony'] }}
-          FBX_FRONT_IMAGE={{ images['fbx-front'] }}
-          FBX_PRIMARY_BUCKET={{ primary_bucket }}
-          FBX_BACKUP_BUCKET={{ backup_bucket }}
-          FBX_PRIMARY_REGION={{ primary_region }}
-          FBX_BACKUP_REGION={{ backup_region }}
-          FBX_PRIMARY_ACCOUNT_ID={{ aws_account_id }}
-          FBX_BACKUP_ACCOUNT_ID={{ aws_account_id }}
-        mode: "0640"
+        src: "{{ deploy }}/kratos/{{ item }}"
+        dest: "/opt/fbx/deploy/kratos/{{ item }}"
+        mode: "0644"
+      loop:
+        - identity.schema.json
+        - templates/verification_code/valid/email.subject.gotmpl
+        - templates/verification_code/valid/email.body.plaintext.gotmpl
+        - templates/verification_code/valid/email.body.gotmpl
       notify: Restart the stack
+
+    - name: Kratos's pilot configuration
+      ansible.builtin.template:
+        src: "{{ aws }}/kratos.pilot.yml.j2"
+        dest: /opt/fbx/deploy/kratos/kratos.yml
+        mode: "0644"
+      notify: Restart the stack
+
+    - name: The script that wipes the host's state
+      ansible.builtin.copy:
+        src: "{{ aws }}/pilot-wipe.sh"
+        dest: /opt/fbx/deploy/pilot-wipe.sh
+        mode: "0755"
 
     - name: The stack's files
       ansible.builtin.copy:
