@@ -331,7 +331,7 @@ def main():
     finally:
         names = docker("ps", "-aq", "--filter", f"name=^{run}-", check=False).stdout.split()
         if names:
-            docker("rm", "-f", *names, check=False)
+            docker("rm", "-f", "-v", *names, check=False)
         for network in (f"{run}-kratos", f"{run}-front"):
             docker("network", "rm", network, check=False)
         if image:
