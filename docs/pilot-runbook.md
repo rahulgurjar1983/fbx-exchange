@@ -638,7 +638,9 @@ and end in `~/.config/fbx/pilot-rollout-<id>.jsonl`, and its `rollback` reads on
    again until it passes.
 7. **W5.** The testers click the SES verification mail. Then `deploy/aws/pilot-rollout.sh <id> W5`.
    Gate: `PASS W5: <n> tester addresses are verified`.
-8. **W6.** `deploy/aws/pilot-rollout.sh <id> W6`. Gate: `PASS W6: the SMTP file is there, mode 0600`.
+8. **W6.** `deploy/aws/pilot-rollout.sh <id> W6`. Gate: `PASS W6: the SMTP file is there, mode 0600,
+   with the key this rollout made`. A rerun reuses that key while it is active. It stops if
+   `~/.config/fbx/pilot-ses-smtp.yml` holds a key another rollout made: rotate or remove it first.
 9. **W7.** `deploy/aws/pilot-rollout.sh <id> W7`. Gate: eight `PASS` lines (4.7 three
    `explicitDeny`, 4.8 four `allowed` and one `implicitDeny`), then `PASS W7`.
 10. **W8 and W9.** Start spike 3's memory log on the host, then
@@ -661,9 +663,11 @@ and end in `~/.config/fbx/pilot-rollout-<id>.jsonl`, and its `rollback` reads on
     --query 'length(Versions[] || `[]`)'`. Gate: `0`.
 15. **Testers.** Only now tell the testers the origin.
 
-To roll back after any failed step: `deploy/aws/pilot-rollout.sh <id> rollback`. It stops on R1 if
-the host held state before this rollout, with exit 3 on R4 while a version is still locked, and on
-R5 while state holds a spec 1x resource; fix that and run it again.
+To roll back after any failed step: `deploy/aws/pilot-rollout.sh <id> rollback`. It undoes only
+what the record shows this rollout made. It stops on R1 if the host held state before this
+rollout, on R3 if the NS record is not the one W3 wrote, on R4 if a bucket was there before W2,
+with exit 3 on R4 while a version is still locked, and on R5 while state holds a spec 1x resource.
+Any AWS error other than "not found" stops the step too. Fix that and run it again.
 
 To wipe the host's state (spec 1x section 6, R1): `ssh admin@<ip> sudo /opt/fbx/deploy/pilot-wipe.sh`.
 Identity resets for testers (spec 1x section 6):

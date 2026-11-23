@@ -2,7 +2,7 @@
 set -euo pipefail
 shopt -s inherit_errexit
 umask 077
-for tool in aws bash curl date dig grep mktemp paste sed sort ssh shred stat; do command -v "$tool" >/dev/null || { echo "$tool is required" >&2; exit 1; }; done
+for tool in aws base64 bash curl cut date dig grep mktemp paste python3 sed sha256sum sort ssh shred stat tr; do command -v "$tool" >/dev/null || { echo "$tool is required" >&2; exit 1; }; done
 usage="usage: deploy/aws/pilot-rollout.sh <rollout id> W1 <commit> | W2 | W3 | W4 | W5 | W6 | W7 | W8 <commit> | rollback"
 id="${1:?$usage}"
 step="${2:?$usage}"
@@ -13,6 +13,12 @@ default_account=361248982964
 parent_zone=Z10157617EFPV9KWVD16
 domain=pilot.fbatchex.com
 repos=(fbx-exchange fbx-minio fbx-chrony fbx-front)
+test_bucket=fbx-pilot-test-records-688090942172-us-east-1-an
+mail_bucket=fbx-pilot-mail-688090942172-us-east-1-an
+rule_set=fbx-pilot
+smtp_user=fbx-pilot-ses-smtp
+no_bucket="An error occurred (404) when calling the HeadBucket operation"
+no_user="An error occurred (NoSuchEntity) when calling the GetUser operation"
 here="$(cd "$(dirname "$0")" && pwd)"
 config="${FBX_PILOT_CONFIG:-$HOME/.config/fbx}"
 account="$(aws sts get-caller-identity --query Account --output text)"
@@ -24,6 +30,7 @@ chmod 600 "$record"
 
 note() { printf '{"rollout":"%s","step":"%s","event":"%s","time":"%s"%s}\n' "$id" "$1" "$2" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${3:-}" >> "$record"; }
 began() { grep -qF "\"step\":\"$1\",\"event\":\"begin\"" "$record"; }
+has() { grep -qF "\"step\":\"$1\",\"event\":\"$2\"" "$record"; }
 field() { grep -F "\"step\":\"$1\",\"event\":\"$2\"" "$record" | tail -1 | sed -nE "s/.*\"$3\":\"?([^\",}]*)\"?.*/\1/p"; }
 tf() { bash "$here/pilot-tf.sh" "$@"; }
 on_host() {
@@ -39,6 +46,33 @@ as_default() {
 dots() { sed 's/\.$//' | tr '[:upper:]' '[:lower:]' | sort; }
 pass() { echo "PASS $step: $*"; }
 refuse() { echo "FAIL $step: $*" >&2; return 1; }
+probe() {
+  local missing="$1" err rc=0
+  shift
+  err="$(mktemp)"
+  "$@" >/dev/null 2>"$err" || rc=$?
+  if [ "$rc" = 0 ]; then rm -f "$err"; echo present; return 0; fi
+  if grep -qF -- "$missing" "$err"; then rm -f "$err"; echo absent; return 0; fi
+  echo "FAIL $step: $1 $2 $3 exited $rc, not with \"$missing\": $(tr '\n' ' ' < "$err" | cut -c1-300)" >&2
+  rm -f "$err"
+  return 1
+}
+sha() { printf '%s' "$1" | sha256sum | cut -c1-64; }
+canon() {
+  python3 -I -c '
+import json, sys
+r = json.load(sys.stdin)
+if r is not None:
+    r["ResourceRecords"] = sorted(r.get("ResourceRecords", []), key=lambda v: v["Value"].lower())
+print(json.dumps(r, sort_keys=True, separators=(",", ":")))'
+}
+parent_ns() {
+  as_default route53 list-resource-record-sets --hosted-zone-id "$parent_zone" --query "ResourceRecordSets[?Name=='$domain.' && Type=='NS'] | [0]" --output json | canon
+}
+active_rule_set() { aws ses describe-active-receipt-rule-set --region us-east-1 --query Metadata.Name --output text; }
+smtp_key() { sed -nE 's|^ *connection_uri: smtp://([A-Z0-9]{20}):.*|\1|p' "$1"; }
+journaled() { grep -qE "\"step\":\"W6\",\"event\":\"key\",.*\"key_sha256\":\"$(sha "$1")\"" "$record"; }
+smtp_keys() { aws iam list-access-keys --user-name "$smtp_user" --query "AccessKeyMetadata[${1:-}].AccessKeyId" --output text; }
 
 w1() {
   local commit="${1:?W1 needs the commit}" repo digest
@@ -50,22 +84,38 @@ w1() {
   pass "four digests for $commit"
 }
 w2() {
+  local rc=0 test_held mail_held prior name
+  if ! has W2 before; then
+    test_held="$(probe "$no_bucket" aws s3api head-bucket --bucket "$test_bucket")"
+    mail_held="$(probe "$no_bucket" aws s3api head-bucket --bucket "$mail_bucket")"
+    prior="$(active_rule_set)"
+    [[ "$prior" =~ ^[A-Za-z0-9_.-]+$ ]] || refuse "the active receipt rule set's name is not a plain name"
+    note W2 before ",\"test_bucket\":\"$test_bucket\",\"test_bucket_existed\":$([ "$test_held" = present ] && echo true || echo false),\"mail_bucket\":\"$mail_bucket\",\"mail_bucket_existed\":$([ "$mail_held" = present ] && echo true || echo false),\"rule_set\":\"$rule_set\",\"prior_rule_set\":\"$prior\""
+  fi
   tf apply
-  local rc=0
   tf plan -detailed-exitcode >/dev/null || rc=$?
   [ "$rc" = 0 ] || refuse "pilot-tf.sh plan -detailed-exitcode exited $rc after the apply"
+  for name in test_bucket mail_bucket; do
+    [ "$(tf output -raw "$name")" = "${!name}" ] || refuse "terraform output $name is not ${!name}, the bucket W2 journaled"
+  done
   pass "the plan is empty after the apply"
 }
 w3() {
-  local want got batch ns
+  local want got batch ns prior written
   want="$(tf output -json pilot_name_servers | tr -d '[]" ' | tr ',' '\n' | grep . | dots)"
   [ "$(grep -c . <<<"$want")" -ge 2 ] || refuse "terraform output pilot_name_servers holds no name servers"
-  batch="$(mktemp)"
-  {
-    printf '{"Changes":[{"Action":"UPSERT","ResourceRecordSet":{"Name":"%s.","Type":"NS","TTL":300,"ResourceRecords":[' "$domain"
+  if ! has W3 prior; then
+    prior="$(parent_ns)"
+    note W3 prior ",\"prior_ns\":\"$(printf '%s' "$prior" | base64 -w0)\""
+  fi
+  written="$({
+    printf '{"Name":"%s.","Type":"NS","TTL":300,"ResourceRecords":[' "$domain"
     while read -r ns; do printf '{"Value":"%s."}\n' "$ns"; done <<<"$want" | paste -sd, -
-    printf ']}}]}\n'
-  } > "$batch"
+    printf ']}\n'
+  } | canon)"
+  note W3 written ",\"written_ns\":\"$(printf '%s' "$written" | base64 -w0)\""
+  batch="$(mktemp)"
+  printf '{"Changes":[{"Action":"UPSERT","ResourceRecordSet":%s}]}\n' "$written" > "$batch"
   as_default route53 change-resource-record-sets --hosted-zone-id "$parent_zone" --change-batch "file://$batch" >/dev/null
   rm -f "$batch"
   got="$(dig +short NS "$domain" @1.1.1.1 | dots)"
@@ -94,10 +144,28 @@ w5() {
   pass "$count tester addresses are verified"
 }
 w6() {
-  bash "$here/ses-smtp-key.sh"
-  local smtp="$config/pilot-ses-smtp.yml"
+  local smtp="$config/pilot-ses-smtp.yml" held before after key rc=0
+  if [ -e "$smtp" ]; then
+    held="$(smtp_key "$smtp")"
+    if [ -z "$held" ] || ! journaled "$held"; then refuse "$smtp holds a key this rollout did not make; rotate it (plan section 5, step 4) or remove it, then rerun"; fi
+    after="$(smtp_keys "?Status=='Active'")"
+    if grep -qwF -- "$held" <<<"$after"; then
+      [ "$(stat -c %a "$smtp")" = 600 ] || refuse "$smtp is not mode 0600"
+      pass "the SMTP file holds the key this rollout made, still active; no new key"
+      return
+    fi
+  fi
+  before="$(smtp_keys)"
+  bash "$here/ses-smtp-key.sh" || rc=$?
+  after="$(smtp_keys)"
+  for key in $after; do
+    if ! grep -qwF -- "$key" <<<"$before"; then note W6 key ",\"key_sha256\":\"$(sha "$key")\""; fi
+  done
+  [ "$rc" = 0 ] || refuse "ses-smtp-key.sh exited $rc; any key it made is journaled for R2"
   [ -f "$smtp" ] && [ "$(stat -c %a "$smtp")" = 600 ] || refuse "$smtp is not there with mode 0600"
-  pass "the SMTP file is there, mode 0600"
+  held="$(smtp_key "$smtp")"
+  if [ -z "$held" ] || ! journaled "$held"; then refuse "$smtp does not hold the key this run made"; fi
+  pass "the SMTP file is there, mode 0600, with the key this rollout made"
 }
 w7() {
   bash "$here/pilot-iam-check.sh"
@@ -153,88 +221,140 @@ r1() {
   pass "the host is wiped"
 }
 r2() {
-  local user=fbx-pilot-ses-smtp key keys smtp="$config/pilot-ses-smtp.yml"
-  if ! began W6; then pass "W6 never began; no key to revoke"; return; fi
-  if aws iam get-user --user-name "$user" >/dev/null 2>&1; then
-    keys="$(aws iam list-access-keys --user-name "$user" --query 'AccessKeyMetadata[].AccessKeyId' --output text)"
+  local user key keys held smtp="$config/pilot-ses-smtp.yml"
+  if ! has W6 key; then pass "W6 made no key; nothing to revoke"; return; fi
+  user="$(probe "$no_user" aws iam get-user --user-name "$smtp_user")"
+  if [ "$user" = present ]; then
+    keys="$(smtp_keys)"
     for key in $keys; do
-      aws iam update-access-key --user-name "$user" --access-key-id "$key" --status Inactive
-      aws iam delete-access-key --user-name "$user" --access-key-id "$key"
+      if journaled "$key"; then
+        aws iam update-access-key --user-name "$smtp_user" --access-key-id "$key" --status Inactive
+        aws iam delete-access-key --user-name "$smtp_user" --access-key-id "$key"
+      fi
     done
-    [ -z "$(aws iam list-access-keys --user-name "$user" --query 'AccessKeyMetadata[].AccessKeyId' --output text)" ] || refuse "$user still holds a key"
+    keys="$(smtp_keys)"
+    for key in $keys; do
+      if journaled "$key"; then refuse "$smtp_user still holds a key this rollout made"; fi
+    done
   fi
-  if [ -e "$smtp" ]; then shred -u "$smtp"; fi
-  [ ! -e "$smtp" ] || refuse "$smtp is still there"
-  pass "no SES SMTP key and no local SMTP file"
+  if [ -e "$smtp" ]; then
+    held="$(smtp_key "$smtp")"
+    if [ -n "$held" ] && journaled "$held"; then shred -u "$smtp"; fi
+  fi
+  if [ -e "$smtp" ]; then
+    held="$(smtp_key "$smtp")"
+    if [ -n "$held" ] && journaled "$held"; then refuse "$smtp is still there"; fi
+  fi
+  pass "no SES SMTP key this rollout made and no local SMTP file holding one"
 }
 r3() {
-  local set batch
-  if ! began W3; then pass "W3 never began; no delegation to remove"; return; fi
-  set="$(as_default route53 list-resource-record-sets --hosted-zone-id "$parent_zone" --query "ResourceRecordSets[?Name=='$domain.' && Type=='NS'] | [0]" --output json)"
-  if [ "$set" != null ]; then
+  local prior written now batch
+  if ! has W3 written; then pass "W3 wrote no delegation; nothing to undo"; return; fi
+  prior="$(field W3 prior prior_ns | base64 -d)"
+  written="$(field W3 written written_ns | base64 -d)"
+  now="$(parent_ns)"
+  if [ "$now" != "$prior" ]; then
+    if [ "$now" != "$written" ]; then
+      echo "R3: the NS record for $domain is not the one rollout $id wrote; not changed; the owner decides" >&2
+      exit 1
+    fi
     batch="$(mktemp)"
-    printf '{"Changes":[{"Action":"DELETE","ResourceRecordSet":%s}]}\n' "$set" > "$batch"
+    if [ "$prior" = null ]; then
+      printf '{"Changes":[{"Action":"DELETE","ResourceRecordSet":%s}]}\n' "$now" > "$batch"
+    else
+      printf '{"Changes":[{"Action":"UPSERT","ResourceRecordSet":%s}]}\n' "$prior" > "$batch"
+    fi
     as_default route53 change-resource-record-sets --hosted-zone-id "$parent_zone" --change-batch "file://$batch" >/dev/null
     rm -f "$batch"
   fi
-  [ "$(as_default route53 list-resource-record-sets --hosted-zone-id "$parent_zone" --query "ResourceRecordSets[?Name=='$domain.' && Type=='NS'] | [0]" --output json)" = null ] \
-    || refuse "the parent zone still delegates $domain"
-  pass "the parent zone no longer delegates $domain; dig +short NS $domain @1.1.1.1 empties after the TTL"
+  [ "$(parent_ns)" = "$prior" ] || refuse "the parent zone's NS record for $domain is not the one from before rollout $id"
+  if [ "$prior" = null ]; then
+    pass "the parent zone no longer delegates $domain; dig +short NS $domain @1.1.1.1 empties after the TTL"
+  else
+    pass "the parent zone holds the NS record for $domain from before rollout $id"
+  fi
 }
 r4() {
-  local bucket now locked=0 latest="" key version until
-  if ! began W2; then pass "W2 never began; no bucket to empty"; return; fi
-  now="$(date -u +%s)"
-  for bucket in "$(tf output -raw test_bucket)" "$(tf output -raw mail_bucket)"; do
-    aws s3api head-bucket --bucket "$bucket" >/dev/null 2>&1 || continue
-    if [ "$bucket" = "$(tf output -raw mail_bucket)" ] && [ "$(aws ses describe-active-receipt-rule-set --region us-east-1 --query Metadata.Name --output text)" != None ]; then
-      aws ses set-active-receipt-rule-set --region us-east-1
+  local name bucket held prior active now locked=0 latest="" key version until listing
+  if ! has W2 before; then pass "W2 never reached its apply; it made no bucket"; return; fi
+  for name in test_bucket mail_bucket; do
+    if [ "$(field W2 before "${name}_existed")" != false ]; then
+      echo "R4: $(field W2 before "$name") existed before rollout $id; its versions are not deleted; the owner decides" >&2
+      exit 1
     fi
-    while read -r key version; do
-      [ -n "$key" ] || continue
-      until="$(aws s3api get-object-retention --bucket "$bucket" --key "$key" --version-id "$version" --query Retention.RetainUntilDate --output text 2>/dev/null || echo None)"
+  done
+  prior="$(field W2 before prior_rule_set)"
+  active="$(active_rule_set)"
+  if [ "$active" = "$rule_set" ] && [ "$prior" != "$rule_set" ]; then
+    if [ "$prior" = None ]; then
+      aws ses set-active-receipt-rule-set --region us-east-1
+    else
+      aws ses set-active-receipt-rule-set --region us-east-1 --rule-set-name "$prior"
+    fi
+  fi
+  now="$(date -u +%s)"
+  for bucket in "$(field W2 before test_bucket)" "$(field W2 before mail_bucket)"; do
+    held="$(probe "$no_bucket" aws s3api head-bucket --bucket "$bucket")"
+    [ "$held" = present ] || continue
+    listing="$(aws s3api list-object-versions --bucket "$bucket" --query 'DeleteMarkers[].[Key,VersionId]' --output text)"
+    while IFS=$'\t' read -r key version; do
+      if [ -z "$version" ] && { [ -z "$key" ] || [ "$key" = None ]; }; then continue; fi
+      aws s3api delete-object --bucket "$bucket" --key "$key" --version-id "$version" >/dev/null
+    done <<<"$listing"
+    listing="$(aws s3api list-object-versions --bucket "$bucket" --query 'Versions[].[Key,VersionId]' --output text)"
+    while IFS=$'\t' read -r key version; do
+      if [ -z "$version" ] && { [ -z "$key" ] || [ "$key" = None ]; }; then continue; fi
+      until="$(aws s3api head-object --bucket "$bucket" --key "$key" --version-id "$version" --query ObjectLockRetainUntilDate --output text)"
       if [ "$until" != None ] && [ "$(date -u -d "$until" +%s)" -gt "$now" ]; then
         locked=$((locked + 1))
         if [ -z "$latest" ] || [ "$(date -u -d "$until" +%s)" -gt "$(date -u -d "$latest" +%s)" ]; then latest="$until"; fi
         continue
       fi
       aws s3api delete-object --bucket "$bucket" --key "$key" --version-id "$version" >/dev/null
-    done < <(aws s3api list-object-versions --bucket "$bucket" --query '[Versions,DeleteMarkers][].[Key,VersionId]' --output text | grep -v '^None$' || true)
+    done <<<"$listing"
   done
   if [ "$locked" -gt 0 ]; then
     echo "R4: $locked versions are locked until $latest; rerun rollback after it" >&2
     exit 3
   fi
-  for bucket in "$(tf output -raw test_bucket)" "$(tf output -raw mail_bucket)"; do
-    aws s3api head-bucket --bucket "$bucket" >/dev/null 2>&1 || continue
-    [ -z "$(aws s3api list-object-versions --bucket "$bucket" --query '[Versions,DeleteMarkers][].[Key,VersionId]' --output text | grep -v '^None$' || true)" ] \
-      || refuse "$bucket still holds versions or delete markers"
+  for bucket in "$(field W2 before test_bucket)" "$(field W2 before mail_bucket)"; do
+    held="$(probe "$no_bucket" aws s3api head-bucket --bucket "$bucket")"
+    [ "$held" = present ] || continue
+    for key in DeleteMarkers Versions; do
+      listing="$(aws s3api list-object-versions --bucket "$bucket" --query "${key}[].[Key,VersionId]" --output text)"
+      [ -z "$listing" ] || [ "$listing" = None ] || refuse "$bucket still holds versions or delete markers"
+    done
   done
-  pass "the test and mail buckets hold no version and no delete marker"
+  active="$(active_rule_set)"
+  if [ "$active" = "$rule_set" ] && [ "$prior" != "$rule_set" ]; then refuse "the receipt rule set $rule_set this rollout made active is still active"; fi
+  pass "the test and mail buckets hold no version and no delete marker, and the receipt rule set is as it was before rollout $id"
 }
 r5() {
-  local held listed
+  local held="" listed address state
   if ! began W2; then pass "W2 never began; nothing to remove from state"; return; fi
-  listed="$(sed -nE 's/.*"resources":\[([^]]*)\].*/\1/p' "$record" | head -1 | tr -d '"' | tr ',' '\n')"
-  held="$(tf state list | while read -r address; do grep -qxF "${address%%\[*}" <<<"$listed" && echo "$address"; done || true)"
+  listed="$(sed -nE '/"resources":\[/{s/.*"resources":\[([^]]*)\].*/\1/p;q}' "$record" | tr -d '"' | tr ',' '\n')"
+  state="$(tf state list)"
+  while read -r address; do
+    [ -n "$address" ] || continue
+    if grep -qxF -- "${address%%\[*}" <<<"$listed"; then held="$held $address"; fi
+  done <<<"$state"
   if [ -n "$held" ]; then
-    echo "R5: state still holds $(tr '\n' ' ' <<<"$held"); remove them from code, then pilot-tf.sh plan and apply" >&2
+    echo "R5: state still holds${held}; remove them from code, then pilot-tf.sh plan and apply" >&2
     exit 1
   fi
   pass "state holds none of the resources W2 added"
 }
 r6() {
-  local commit repo err
+  local commit repo held
   if ! began W1; then pass "W1 never began; no image to delete"; return; fi
   commit="$(field W1 begin commit)"
   for repo in "${repos[@]}"; do
-    if aws ecr describe-images --region us-east-1 --repository-name "$repo" --image-ids "imageTag=$commit" >/dev/null 2>&1; then
+    held="$(probe ImageNotFoundException aws ecr describe-images --region us-east-1 --repository-name "$repo" --image-ids "imageTag=$commit")"
+    if [ "$held" = present ]; then
       aws ecr batch-delete-image --region us-east-1 --repository-name "$repo" --image-ids "imageTag=$commit" >/dev/null
     fi
-    err="$(mktemp)"
-    if aws ecr describe-images --region us-east-1 --repository-name "$repo" --image-ids "imageTag=$commit" >/dev/null 2>"$err"; then rm -f "$err"; refuse "$repo still holds $commit"; fi
-    grep -q ImageNotFoundException "$err" || { rm -f "$err"; refuse "$repo's describe-images failed for a reason other than ImageNotFoundException"; }
-    rm -f "$err"
+    held="$(probe ImageNotFoundException aws ecr describe-images --region us-east-1 --repository-name "$repo" --image-ids "imageTag=$commit")"
+    [ "$held" = absent ] || refuse "$repo still holds $commit"
   done
   pass "no repository holds $commit"
 }
