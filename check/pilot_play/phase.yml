@@ -26,13 +26,6 @@
         - { path: /opt/fbx/deploy, owner: root, mode: "0755" }
         - { path: /opt/fbx/state, owner: fbx, mode: "0700" }
 
-    - name: The secrets, made on the host once
-      ansible.builtin.command:
-        cmd: "{{ deploy }}/make-secrets.sh /opt/fbx/state/secrets"
-        creates: /opt/fbx/state/secrets/master_key
-      become_user: fbx
-      no_log: true
-
   tasks:
     - name: The phase, its secrets and the invite list
       ansible.builtin.import_tasks: /repo/deploy/aws/ansible/pilot-phase.yml

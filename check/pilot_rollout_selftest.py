@@ -15,27 +15,47 @@ WRITES = ("batch-delete-image", "delete-access-key", "update-access-key", "chang
           "set-active-receipt-rule-set")
 FAKE_AWS = r"""#!/usr/bin/env bash
 printf 'aws profile=%s %s\n' "${AWS_PROFILE:-}" "$*" >> "$FAKE/log"
+denied() { echo "An error occurred ($1) when calling the $2 operation: $3" >&2; exit 254; }
+op="$(cut -d' ' -f2 <<<"$*")"
+if [ -e "$FAKE/fail-$op" ]; then denied AccessDenied "$op" "Access Denied"; fi
+arg() { sed -nE "s/.*--$1 ([^ ]+).*/\1/p" <<<"$*"; }
 case "$*" in
   "sts get-caller-identity --query Account --output text") if [ "${AWS_PROFILE:-}" = default ]; then echo 361248982964; else cat "$FAKE/account"; fi ;;
-  "ecr "*) repo="$(sed -E 's/.*--repository-name ([^ ]+).*/\1/' <<<"$*")"
+  "ecr "*) repo="$(arg repository-name "$*")"
     held=no; if [ -e "$FAKE/images" ] && [ ! -e "$FAKE/gone-$repo" ]; then held=yes; fi
     case "$*" in
       "ecr describe-images "*"--query"*) if [ "$held" = yes ]; then echo "sha256:$(printf '0%.0s' $(seq 64))"; else echo None; fi ;;
-      "ecr describe-images "*) if [ "$held" = yes ]; then echo '{}'; else echo "An error occurred (ImageNotFoundException)" >&2; exit 254; fi ;;
+      "ecr describe-images "*) if [ "$held" = yes ]; then echo '{}'; else denied ImageNotFoundException DescribeImages "no image"; fi ;;
       "ecr batch-delete-image "*) touch "$FAKE/gone-$repo" ;;
     esac ;;
-  "iam get-user "*) [ -e "$FAKE/user" ] || exit 254 ;;
-  "iam list-access-keys "*) cat "$FAKE/keys" 2>/dev/null | paste -sd' ' - ;;
+  "iam get-user "*) [ -e "$FAKE/user" ] || denied NoSuchEntity GetUser "The user cannot be found." ;;
+  "iam list-access-keys "*) [ -e "$FAKE/user" ] || denied NoSuchEntity ListAccessKeys "The user cannot be found."
+    if [ -s "$FAKE/keys" ]; then paste -sd'\t' "$FAKE/keys"; else echo; fi ;;
   "iam update-access-key "*) ;;
-  "iam delete-access-key "*) key="$(sed -E 's/.*--access-key-id ([^ ]+).*/\1/' <<<"$*")"; grep -vxF "$key" "$FAKE/keys" > "$FAKE/keys.new" || true; mv "$FAKE/keys.new" "$FAKE/keys" ;;
-  "route53 list-resource-record-sets "*) if [ -e "$FAKE/ns" ]; then echo '{"Name":"pilot.fbatchex.com.","Type":"NS","TTL":300,"ResourceRecords":[{"Value":"ns-1.example."}]}'; else echo null; fi ;;
-  "route53 change-resource-record-sets "*"--change-batch file://"*) f="$(sed -E 's|.*file://([^ ]+).*|\1|' <<<"$*")"; cp "$f" "$FAKE/last-batch"; if grep -q '"DELETE"' "$f"; then rm -f "$FAKE/ns"; else touch "$FAKE/ns"; fi; echo '{}' ;;
-  "s3api head-bucket "*) b="$(sed -E 's/.*--bucket ([^ ]+).*/\1/' <<<"$*")"; [ -e "$FAKE/bucket-$b" ] || exit 254 ;;
-  "s3api list-object-versions "*) b="$(sed -E 's/.*--bucket ([^ ]+).*/\1/' <<<"$*")"; cut -f1,2 "$FAKE/bucket-$b" 2>/dev/null || true ;;
-  "s3api get-object-retention "*) b="$(sed -E 's/.*--bucket ([^ ]+).*/\1/' <<<"$*")"; v="$(sed -E 's/.*--version-id ([^ ]+).*/\1/' <<<"$*")"; awk -F'\t' -v v="$v" '$2 == v {print $3}' "$FAKE/bucket-$b" ;;
-  "s3api delete-object "*) b="$(sed -E 's/.*--bucket ([^ ]+).*/\1/' <<<"$*")"; v="$(sed -E 's/.*--version-id ([^ ]+).*/\1/' <<<"$*")"; awk -F'\t' -v v="$v" '$2 != v' "$FAKE/bucket-$b" > "$FAKE/b.new"; mv "$FAKE/b.new" "$FAKE/bucket-$b" ;;
-  "ses describe-active-receipt-rule-set "*"Metadata.Name"*) if [ -e "$FAKE/ruleset" ]; then echo fbx-pilot; else echo None; fi ;;
+  "iam delete-access-key "*) key="$(arg access-key-id "$*")"; grep -vxF "$key" "$FAKE/keys" > "$FAKE/keys.new" || true; mv "$FAKE/keys.new" "$FAKE/keys" ;;
+  "route53 list-resource-record-sets "*) if [ -e "$FAKE/ns" ]; then python3 -I -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1])), indent=4))' "$FAKE/ns"; else echo null; fi ;;
+  "route53 change-resource-record-sets "*"--change-batch file://"*) f="$(sed -E 's|.*file://([^ ]+).*|\1|' <<<"$*")"; cp "$f" "$FAKE/last-batch"
+    python3 -I - "$f" "$FAKE/ns" <<'PY' || denied InvalidChangeBatch ChangeResourceRecordSets "the record does not match"
+import json, os, sys
+change = json.load(open(sys.argv[1]))["Changes"][0]
+rrs, ns = change["ResourceRecordSet"], sys.argv[2]
+canon = lambda r: json.dumps({**r, "ResourceRecords": sorted(r["ResourceRecords"], key=lambda v: v["Value"])}, sort_keys=True)
+if change["Action"] == "UPSERT":
+    json.dump(rrs, open(ns, "w"))
+elif change["Action"] == "DELETE" and os.path.exists(ns) and canon(json.load(open(ns))) == canon(rrs):
+    os.unlink(ns)
+else:
+    sys.exit(1)
+PY
+    echo '{}' ;;
+  "s3api head-bucket "*) b="$(arg bucket "$*")"; [ -e "$FAKE/bucket-$b" ] || denied 404 HeadBucket "Not Found" ;;
+  "s3api list-object-versions "*) b="$(arg bucket "$*")"; kind=v; case "$*" in *DeleteMarkers*) kind=m ;; esac
+    rows="$(awk -F'\t' -v k="$kind" '$4 == k {print $1 "\t" $2}' "$FAKE/bucket-$b")"; if [ -n "$rows" ]; then printf '%s\n' "$rows"; else echo None; fi ;;
+  "s3api head-object "*) b="$(arg bucket "$*")"; v="$(arg version-id "$*")"; awk -F'\t' -v v="$v" '$2 == v && $4 == "v" {print $3}' "$FAKE/bucket-$b" ;;
+  "s3api delete-object "*) b="$(arg bucket "$*")"; v="$(arg version-id "$*")"; awk -F'\t' -v v="$v" '$2 != v' "$FAKE/bucket-$b" > "$FAKE/b.new"; mv "$FAKE/b.new" "$FAKE/bucket-$b" ;;
+  "ses describe-active-receipt-rule-set "*"Metadata.Name"*) if [ -e "$FAKE/ruleset" ]; then cat "$FAKE/ruleset"; else echo None; fi ;;
   "ses describe-active-receipt-rule-set "*) echo store-pilot-mail ;;
+  "ses set-active-receipt-rule-set "*"--rule-set-name "*) arg rule-set-name "$*" > "$FAKE/ruleset" ;;
   "ses set-active-receipt-rule-set "*) rm -f "$FAKE/ruleset" ;;
   "sesv2 get-email-identity "*"VerifiedForSendingStatus"*) echo True ;;
   "sesv2 get-email-identity "*"DkimAttributes.Status"*) echo SUCCESS ;;
@@ -51,9 +71,13 @@ case "$(basename "$0") $*" in
   "pilot-tf.sh output -raw test_bucket") echo fbx-pilot-test-records-688090942172-us-east-1-an ;;
   "pilot-tf.sh output -raw mail_bucket") echo fbx-pilot-mail-688090942172-us-east-1-an ;;
   "pilot-tf.sh output -json pilot_name_servers") echo '["ns-1.example.org","ns-2.example.net"]' ;;
-  "pilot-tf.sh state list") cat "$FAKE/state" 2>/dev/null || true ;;
+  "pilot-tf.sh state list") [ ! -e "$FAKE/fail-state-list" ] || exit 1; cat "$FAKE/state" 2>/dev/null || true ;;
   "pilot-tf.sh plan -detailed-exitcode") exit "$(cat "$FAKE/plan-exit" 2>/dev/null || echo 0)" ;;
-  "ses-smtp-key.sh ") printf 'x\n' > "$FBX_PILOT_CONFIG/pilot-ses-smtp.yml"; chmod 600 "$FBX_PILOT_CONFIG/pilot-ses-smtp.yml"; touch "$FAKE/user"; printf 'AKIAONE\nAKIATWO\n' > "$FAKE/keys" ;;
+  "ses-smtp-key.sh ") n=$(( $(cat "$FAKE/created" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$FAKE/created"
+    key="$(printf 'AKIANEW%013d' "$n")"; echo "$key" >> "$FAKE/keys"
+    [ ! -e "$FAKE/fail-smtp-script" ] || exit 1
+    printf 'courier:\n  smtp:\n    connection_uri: smtp://%s:pw%s@email-smtp.us-east-1.amazonaws.com:587/\n' "$key" "$n" > "$FBX_PILOT_CONFIG/pilot-ses-smtp.yml"
+    chmod 600 "$FBX_PILOT_CONFIG/pilot-ses-smtp.yml" ;;
 esac
 exit 0
 """
@@ -61,7 +85,7 @@ FAKE_TOOLS = {
     "dig": r"""#!/usr/bin/env bash
 printf 'dig %s\n' "$*" >> "$FAKE/log"
 case "$*" in
-  "+short NS "*) if [ -e "$FAKE/ns" ]; then printf 'ns-2.example.net.\nns-1.example.org.\n'; fi ;;
+  "+short NS "*) if [ -e "$FAKE/ns" ]; then python3 -I -c 'import json,sys; [print(r["Value"]) for r in reversed(json.load(open(sys.argv[1]))["ResourceRecords"])]' "$FAKE/ns"; fi ;;
   *) cat "$FAKE/a-record" 2>/dev/null || true ;;
 esac
 """,
@@ -76,6 +100,10 @@ case "$*" in
 esac
 """,
 }
+TEST_BUCKET = "fbx-pilot-test-records-688090942172-us-east-1-an"
+MAIL_BUCKET = "fbx-pilot-mail-688090942172-us-east-1-an"
+OLD_KEY = "AKIAOLD0000000000000"
+PRIOR_NS = {"Name": "pilot.fbatchex.com.", "Type": "NS", "TTL": 172800, "ResourceRecords": [{"Value": "ns-old.example.com."}]}
 results = []
 
 
@@ -106,6 +134,18 @@ class Rig:
             f.chmod(0o755)
         (self.fake / "account").write_text("688090942172\n")
         (self.fake / "a-record").write_text("192.0.2.10\n")
+        (self.fake / "user").touch()
+
+    def bucket(self, name, rows):
+        (self.fake / f"bucket-{name}").write_text("".join("\t".join(r) + "\n" for r in rows))
+
+    def rows(self, name):
+        p = self.fake / f"bucket-{name}"
+        return [l.split("\t") for l in p.read_text().splitlines()] if p.exists() else None
+
+    def ns(self):
+        p = self.fake / "ns"
+        return json.loads(p.read_text()) if p.exists() else None
 
     def log(self):
         p = self.fake / "log"
@@ -152,7 +192,7 @@ def steps_record_begin_and_end(rig):
         problems.append(f"with no image after the push W1 exited {rc} and recorded {lines[-1:]}")
     rc, _, _ = rig.run("first", "W2")
     lines = rig.record("first")
-    w2 = [l for l in lines if l["step"] == "W2"]
+    w2 = [l for l in lines if l["step"] == "W2" and l["event"] in ("begin", "end")]
     if rc != 0 or len(w2) != 2 or "aws_s3_bucket.test" not in w2[0].get("resources", []) or "aws_route53_zone.pilot" not in w2[0].get("resources", []):
         problems.append(f"W2 did not record the resources it adds: {rc} {w2}")
     for rollout in ("first", "gate"):
@@ -198,6 +238,8 @@ def rollback_follows_the_record(rig):
     if "pilot-wipe.sh" in rig.log() or any(" iam " in l for l in rig.log().splitlines()):
         problems.append("R1 wiped the host or a later R step ran after R1 stopped")
     (rig.fake / "host-volume").unlink(missing_ok=True)
+    (rig.config / "pilot-ses-smtp.yml").unlink(missing_ok=True)
+    (rig.fake / "keys").unlink(missing_ok=True)
 
     (rig.fake / "images").touch()
     rig.run("full", "W1", COMMIT)
@@ -207,9 +249,9 @@ def rollback_follows_the_record(rig):
     rig.run("full", "W8", COMMIT)
     (rig.fake / "host-state").touch()
     (rig.fake / "host-volume").touch()
-    (rig.fake / "ruleset").touch()
-    (rig.fake / "bucket-fbx-pilot-test-records-688090942172-us-east-1-an").write_text("seg/1\tv1\t2020-01-01T00:00:00Z\nseg/1\tm1\tNone\n")
-    (rig.fake / "bucket-fbx-pilot-mail-688090942172-us-east-1-an").write_text("")
+    (rig.fake / "ruleset").write_text("fbx-pilot\n")
+    rig.bucket(TEST_BUCKET, [("seg/1", "v1", "2020-01-01T00:00:00Z", "v"), ("seg/1", "m1", "None", "m")])
+    rig.bucket(MAIL_BUCKET, [])
     (rig.fake / "state").write_text('aws_s3_bucket.test\naws_ses_email_identity.tester["a"]\naws_s3_bucket.primary\n')
     rc, out, err = rig.run("full", "rollback")
     log = rig.log()
@@ -217,8 +259,8 @@ def rollback_follows_the_record(rig):
         problems.append(f"R5 did not stop naming the plan's resources still in state: {rc} {err[-400:]}")
     if "pilot-wipe.sh" not in log:
         problems.append("R1 did not wipe a host that held no state before the rollout")
-    if text(rig.fake / "keys").strip() or log.count("iam update-access-key") != 2 or (rig.config / "pilot-ses-smtp.yml").exists():
-        problems.append("R2 did not deactivate and delete both keys and shred the local SMTP file")
+    if text(rig.fake / "keys").strip() or log.count("iam update-access-key") != 1 or (rig.config / "pilot-ses-smtp.yml").exists():
+        problems.append("R2 did not deactivate and delete the key W6 made and shred the local SMTP file")
     if (rig.fake / "ns").exists() or "aws profile=default route53 change-resource-record-sets" not in log:
         problems.append("R3 did not delete the NS record in the default account")
     if (rig.fake / "ruleset").exists() or text(rig.fake / "bucket-fbx-pilot-test-records-688090942172-us-east-1-an").strip():
@@ -238,7 +280,7 @@ def rollback_follows_the_record(rig):
 def locked_versions_stop_r4(rig):
     problems = []
     rig.run("locked", "W2")
-    (rig.fake / "bucket-fbx-pilot-test-records-688090942172-us-east-1-an").write_text("seg/2\tv2\t2099-01-01T00:00:00Z\n")
+    rig.bucket(TEST_BUCKET, [("seg/2", "v2", "2099-01-01T00:00:00Z", "v")])
     (rig.fake / "state").write_text("aws_s3_bucket.test\n")
     rc, _, err = rig.run("locked", "rollback")
     if rc != 3 or "R4: 1 versions are locked until 2099-01-01T00:00:00Z" not in err or "s3api delete-object" in rig.log() or "state list" in rig.log():
@@ -246,11 +288,177 @@ def locked_versions_stop_r4(rig):
     check("B.4", "r4_stops_on_a_locked_version_and_names_its_date", problems)
 
 
+def canon(record):
+    if record is None:
+        return None
+    return {**record, "ResourceRecords": sorted(record["ResourceRecords"], key=lambda r: r["Value"])}
+
+
+def r4_keeps_a_bucket_from_before(rig):
+    problems = []
+    old = [("seg/0", "v0", "2020-01-01T00:00:00Z", "v")]
+    rig.bucket(TEST_BUCKET, old)
+    rc, _, _ = rig.run("pre", "W2")
+    before = [l for l in rig.record("pre") if l["event"] == "before"]
+    if rc != 0 or len(before) != 1 or before[0].get("test_bucket") != TEST_BUCKET or before[0].get("test_bucket_existed") is not True \
+            or before[0].get("mail_bucket_existed") is not False:
+        problems.append(f"W2 did not journal, before its apply, that the test bucket was there and the mail bucket was not: {rc} {before}")
+    log = rig.log()
+    if "pilot-tf.sh apply" not in log or not -1 < log.find("s3api head-bucket") < log.find("pilot-tf.sh apply"):
+        problems.append("W2 did not read the buckets before the apply")
+    (rig.fake / "ruleset").write_text("fbx-pilot\n")
+    rc, _, err = rig.run("pre", "rollback")
+    want = f"R4: {TEST_BUCKET} existed before rollout pre; its versions are not deleted; the owner decides"
+    if rc != 1 or want not in err:
+        problems.append(f"R4 did not stop on a bucket from before the rollout: {rc} {err[-300:]}")
+    if rig.writes() or rig.rows(TEST_BUCKET) != [list(r) for r in old] or text(rig.fake / "ruleset").strip() != "fbx-pilot":
+        problems.append(f"R4 changed something while it stopped: {rig.writes()}")
+    if "state list" in rig.log():
+        problems.append("R5 ran after R4 stopped")
+    (rig.fake / "ruleset").unlink(missing_ok=True)
+    (rig.fake / f"bucket-{TEST_BUCKET}").unlink(missing_ok=True)
+    rig.run("again", "W2")
+    rig.bucket(TEST_BUCKET, old)
+    rc, _, _ = rig.run("again", "W2")
+    if rc != 0 or len([l for l in rig.record("again") if l["event"] == "before"]) != 1:
+        problems.append(f"a second W2 journaled the buckets again: {rc}")
+    rc, _, err = rig.run("again", "rollback")
+    if rc != 0 or rig.rows(TEST_BUCKET) != []:
+        problems.append(f"after a second W2, R4 did not empty the bucket the first W2 made: {rc} {rig.rows(TEST_BUCKET)} {err[-300:]}")
+    check("B.5", "r4_stops_on_a_bucket_that_existed_before_w2", problems)
+
+
+def r3_restores_only_its_own(rig):
+    problems = []
+    (rig.fake / "ns").write_text(json.dumps(PRIOR_NS))
+    rc1, _, _ = rig.run("prior", "W3")
+    rc2, _, err = rig.run("prior", "W3")
+    if rc1 != 0 or rc2 != 0:
+        problems.append(f"W3 over an earlier delegation exited {rc1} then {rc2}: {err[-300:]}")
+    if canon(rig.ns()) == canon(PRIOR_NS):
+        problems.append("W3 did not write the pilot zone's servers")
+    rc, _, err = rig.run("prior", "rollback")
+    if rc != 0 or canon(rig.ns()) != canon(PRIOR_NS):
+        problems.append(f"R3 did not put back the delegation from before the rollout: {rc} {rig.ns()} {err[-300:]}")
+    if '"UPSERT"' not in text(rig.fake / "last-batch"):
+        problems.append("R3 did not restore the prior record with an UPSERT")
+    rc, _, _ = rig.run("prior", "rollback")
+    if rc != 0 or "change-resource-record-sets" in rig.log():
+        problems.append(f"a second rollback changed the restored record again: {rc}")
+
+    (rig.fake / "ns").unlink(missing_ok=True)
+    rig.run("moved", "W3")
+    third = {"Name": "pilot.fbatchex.com.", "Type": "NS", "TTL": 300, "ResourceRecords": [{"Value": "ns-third.example.net."}]}
+    (rig.fake / "ns").write_text(json.dumps(third))
+    rc, _, err = rig.run("moved", "rollback")
+    if rc != 1 or "R3: the NS record for pilot.fbatchex.com is not the one rollout moved wrote; not changed; the owner decides" not in err:
+        problems.append(f"R3 did not stop on a delegation it did not write: {rc} {err[-300:]}")
+    if canon(rig.ns()) != canon(third) or "change-resource-record-sets" in rig.log():
+        problems.append("R3 changed a delegation it did not write")
+    if "R4" in [l["step"] for l in rig.record("moved") if l["event"] == "rollback"]:
+        problems.append("R4 ran after R3 stopped")
+    check("B.6", "r3_restores_the_prior_delegation_and_stops_on_one_it_did_not_write", problems)
+
+
+def failures_fail(rig):
+    problems = []
+    (rig.fake / "fail-head-bucket").touch()
+    rc, _, _ = rig.run("w2deny", "W2")
+    if rc == 0 or "pilot-tf.sh apply" in rig.log():
+        problems.append(f"with head-bucket denied W2 exited {rc} or applied")
+    (rig.fake / "fail-head-bucket").unlink(missing_ok=True)
+    expired = [("seg/1", "v1", "2020-01-01T00:00:00Z", "v")]
+    for op in ("list-object-versions", "head-object", "head-bucket"):
+        rollout = f"deny-{op}"
+        rig.run(rollout, "W2")
+        rig.bucket(TEST_BUCKET, expired)
+        (rig.fake / f"fail-{op}").touch()
+        rc, out, _ = rig.run(rollout, "rollback")
+        (rig.fake / f"fail-{op}").unlink(missing_ok=True)
+        if rc == 0 or "PASS R4" in out or rig.rows(TEST_BUCKET) != [list(r) for r in expired] or "state list" in rig.log():
+            problems.append(f"with {op} denied R4 exited {rc}, passed, deleted or let R5 run")
+    (rig.fake / f"bucket-{TEST_BUCKET}").unlink(missing_ok=True)
+    rig.run("iam", "W6")
+    (rig.fake / "fail-get-user").touch()
+    rc, out, _ = rig.run("iam", "rollback")
+    (rig.fake / "fail-get-user").unlink(missing_ok=True)
+    if rc == 0 or "PASS R2" in out or not text(rig.fake / "keys").strip() or not (rig.config / "pilot-ses-smtp.yml").exists():
+        problems.append(f"with get-user denied R2 exited {rc}, passed or revoked")
+    rig.run("state", "W2")
+    (rig.fake / "fail-state-list").touch()
+    rc, out, _ = rig.run("state", "rollback")
+    (rig.fake / "fail-state-list").unlink(missing_ok=True)
+    if rc == 0 or "PASS R5" in out:
+        problems.append(f"with state list failing R5 exited {rc} or passed")
+    check("B.7", "an_aws_failure_that_is_not_not_found_fails_the_step", problems)
+
+
+def w6_key_journal(rig):
+    problems = []
+    smtp = rig.config / "pilot-ses-smtp.yml"
+    (rig.fake / "keys").write_text(OLD_KEY + "\n")
+    rc1, _, _ = rig.run("key", "W6")
+    rc2, _, err = rig.run("key", "W6")
+    made = text(rig.fake / "created").strip()
+    if rc1 != 0 or rc2 != 0 or made != "1":
+        problems.append(f"two runs of W6 exited {rc1} and {rc2} and made {made or 0} keys, not one: {err[-300:]}")
+    record = text(rig.config / "pilot-rollout-key.jsonl")
+    keys = [l for l in rig.record("key") if l["event"] == "key"]
+    if not keys or "AKIA" in record:
+        problems.append(f"W6 did not journal its key as a SHA-256 alone: {keys}")
+    rc, _, err = rig.run("key", "rollback")
+    if rc != 0 or text(rig.fake / "keys").split() != [OLD_KEY] or smtp.exists() or OLD_KEY in rig.log():
+        problems.append(f"R2 did not revoke only the key W6 made: {rc} {text(rig.fake / 'keys').split()} {err[-300:]}")
+
+    smtp.write_text(f"courier:\n  smtp:\n    connection_uri: smtp://{OLD_KEY}:pw@email-smtp.us-east-1.amazonaws.com:587/\n")
+    smtp.chmod(0o600)
+    rc, _, err = rig.run("foreign", "W6")
+    if rc == 0 or "holds a key this rollout did not make" not in err or text(rig.fake / "created").strip() != "1":
+        problems.append(f"W6 made a key over an SMTP file of another key: {rc} {err[-300:]}")
+    rc, _, _ = rig.run("foreign", "rollback")
+    if rc != 0 or not smtp.exists() or OLD_KEY not in text(rig.fake / "keys"):
+        problems.append(f"R2 removed a key or file this rollout did not make: {rc}")
+    smtp.unlink(missing_ok=True)
+
+    (rig.fake / "fail-smtp-script").touch()
+    rc, _, _ = rig.run("broken", "W6")
+    (rig.fake / "fail-smtp-script").unlink(missing_ok=True)
+    if rc == 0 or not [l for l in rig.record("broken") if l["event"] == "key"]:
+        problems.append(f"a W6 whose script failed after making the key exited {rc} or did not journal the key")
+    rc, _, _ = rig.run("broken", "rollback")
+    if rc != 0 or text(rig.fake / "keys").split() != [OLD_KEY]:
+        problems.append(f"R2 did not revoke the key a failed W6 made: {rc} {text(rig.fake / 'keys').split()}")
+    check("B.8", "w6_reuses_its_journaled_key_and_r2_revokes_only_journaled_keys", problems)
+
+
+def rule_set_restore(rig):
+    problems = []
+    (rig.fake / "ruleset").write_text("other-set\n")
+    rig.run("rs", "W2")
+    (rig.fake / "ruleset").write_text("fbx-pilot\n")
+    rc, _, err = rig.run("rs", "rollback")
+    if rc != 0 or text(rig.fake / "ruleset").strip() != "other-set" or "set-active-receipt-rule-set --region us-east-1 --rule-set-name other-set" not in rig.log():
+        problems.append(f"R4 did not make the rule set active before the rollout active again: {rc} {text(rig.fake / 'ruleset')!r} {err[-300:]}")
+    (rig.fake / "ruleset").unlink(missing_ok=True)
+    rig.run("rs2", "W2")
+    (rig.fake / "ruleset").write_text("someone-else\n")
+    rc, _, _ = rig.run("rs2", "rollback")
+    if rc != 0 or text(rig.fake / "ruleset").strip() != "someone-else" or "set-active-receipt-rule-set" in rig.log():
+        problems.append(f"R4 changed a rule set this rollout did not make active: {rc}")
+    (rig.fake / "ruleset").write_text("fbx-pilot\n")
+    rig.run("rs3", "W2")
+    rc, _, _ = rig.run("rs3", "rollback")
+    if rc != 0 or text(rig.fake / "ruleset").strip() != "fbx-pilot" or "set-active-receipt-rule-set" in rig.log():
+        problems.append(f"R4 turned off a rule set that was active before the rollout: {rc}")
+    check("B.9", "r4_restores_the_prior_receipt_rule_set_and_leaves_another", problems)
+
+
 def main():
-    for tool in ("bash", "awk", "sed", "paste"):
+    for tool in ("bash", "awk", "sed", "paste", "python3"):
         if shutil.which(tool) is None:
             sys.exit(f"FAIL: {tool} is required")
-    for test in (steps_record_begin_and_end, w8_records_the_host_first, rollback_follows_the_record, locked_versions_stop_r4):
+    for test in (steps_record_begin_and_end, w8_records_the_host_first, rollback_follows_the_record, locked_versions_stop_r4,
+                 r4_keeps_a_bucket_from_before, r3_restores_only_its_own, failures_fail, w6_key_journal, rule_set_restore):
         with tempfile.TemporaryDirectory() as tmp:
             test(Rig(Path(tmp)))
     failed = 0
@@ -260,7 +468,7 @@ def main():
             print(f"FAIL {number} {name}: {'; '.join(problems)}")
         else:
             print(f"PASS {number} {name}")
-    sys.exit(1 if failed or len(results) != 4 else 0)
+    sys.exit(1 if failed or len(results) != 9 else 0)
 
 
 if __name__ == "__main__":

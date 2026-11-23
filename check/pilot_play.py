@@ -57,12 +57,15 @@ def sh(name, script, check=True, timeout=600):
 
 
 class Host:
-    def __init__(self, run, image, label, privileged=False):
+    def __init__(self, run, image, label, docker_up=True):
         self.name = f"{run}-{label}"
-        args = ["run", "-d", "--name", self.name, "-v", f"{ROOT}:/repo:ro"]
-        if privileged:
-            args += ["--privileged", "-v", "/var/lib/docker"]
-        docker(*args, image)
+        docker("run", "-d", "--name", self.name, "-v", f"{ROOT}:/repo:ro", "--privileged", "-v", "/var/lib/docker", image)
+        if docker_up:
+            sh(self.name, "nohup dockerd > /var/log/dockerd.log 2>&1 &")
+            up = sh(self.name, f"for i in $(seq 1 {BOUND_S}); do docker info >/dev/null 2>&1 && exit 0; sleep 1; done; tail -20 /var/log/dockerd.log; exit 1",
+                    check=False, timeout=BOUND_S + 30)
+            if up.returncode != 0:
+                fail(f"dockerd did not start in the Debian host {self.name}: {up.stdout[-600:]}")
 
     def controller(self, password, invites=True, smtp_mode="0600"):
         sh(self.name, f"install -d -m 0700 {CONFIG}")
@@ -285,9 +288,53 @@ def production_refuses_keys(run, exchange_image):
     check("3.6", "production_stack_has_no_faucet_and_refuses_key_create", problems)
 
 
+def pilot_play_makes_no_state_before_the_phase_tasks():
+    tasks = yaml.safe_load((AWS / "ansible" / "pilot.yml").read_text())[0]["tasks"]
+    before = []
+    for task in tasks:
+        if task.get("ansible.builtin.import_tasks") == "pilot-phase.yml":
+            return [f"pilot.yml makes state before the phase marker: {t['name']}" for t in before
+                    if "make-secrets" in json.dumps(t) or "/opt/fbx/state" in json.dumps(t)]
+        before.append(task)
+    return ["pilot.yml does not import pilot-phase.yml"]
+
+
+def unmarked_host_fails_closed(run, image):
+    problems = pilot_play_makes_no_state_before_the_phase_tasks()
+    cases = [
+        ("unmarked-secrets", True, "install -d -m 0700 /opt/fbx/state/secrets; echo key > /opt/fbx/state/secrets/master_key", "production",
+         "has no phase marker but holds state"),
+        ("unmarked-volume", True, "docker volume create fbx_postgres >/dev/null", "production", "has no phase marker but holds state"),
+        ("docker-down", False, "true", "certification", "Docker did not answer whether the fbx_postgres volume exists"),
+    ]
+    for label, docker_up, seed, phase, said in cases:
+        host = Host(run, image, label, docker_up=docker_up)
+        host.controller(secrets.token_hex(20))
+        sh(host.name, seed)
+        rc, out = host.play(phase)
+        if rc == 0 or said not in out:
+            problems.append(f"{label}: a {phase} play exited {rc} without saying {said!r}: {out[-600:]}")
+        if host.exists("/opt/fbx/phase") or host.exists("/opt/fbx/host.env") or host.exists(TARGET):
+            problems.append(f"{label}: the refused play wrote the marker, host.env or the SMTP file")
+        if label == "unmarked-secrets" and sh(host.name, "cat /opt/fbx/state/secrets/master_key", check=False).stdout.strip() != "key":
+            problems.append(f"{label}: the refused play changed the secrets it found")
+    host = Host(run, image, "secrets-fail")
+    host.controller(secrets.token_hex(20))
+    sh(host.name, "install -d /opt/fbx/deploy/make-secrets.sh")
+    rc, out = host.play("certification")
+    marker = sh(host.name, "cat /opt/fbx/phase", check=False).stdout.strip()
+    if rc == 0 or marker != "certification":
+        problems.append(f"a certification play that failed making the secrets exited {rc} and left the marker {marker!r}, not certification")
+    sh(host.name, "rm -rf /opt/fbx/deploy/make-secrets.sh")
+    rc, out = host.play("production")
+    if rc == 0 or "certification host" not in out:
+        problems.append(f"a production play after the failed certification play exited {rc} without naming the certification host")
+    check("3.8", "unmarked_host_with_state_fails_closed_and_the_marker_comes_first", problems)
+
+
 def wipe_and_restart(run, image):
     problems = []
-    host = Host(run, image, "wipe", privileged=True)
+    host = Host(run, image, "wipe")
     shim = (
         "#!/bin/sh\n"
         "echo \"$*\" >> /var/log/systemctl.calls\n"
@@ -296,12 +343,6 @@ def wipe_and_restart(run, image):
         "esac\n"
     )
     docker("exec", "-i", host.name, "bash", "-c", "cat > /usr/local/bin/systemctl; chmod 755 /usr/local/bin/systemctl", stdin=shim)
-    sh(host.name, "nohup dockerd > /var/log/dockerd.log 2>&1 &")
-    up = sh(host.name, f"for i in $(seq 1 {BOUND_S}); do docker info >/dev/null 2>&1 && exit 0; sleep 1; done; tail -20 /var/log/dockerd.log; exit 1",
-            check=False, timeout=BOUND_S + 30)
-    if up.returncode != 0:
-        check("3.7", "wipe_leaves_neither_volume_nor_secrets_and_restart_keeps_both", [f"dockerd did not start in the Debian host: {up.stdout[-600:]}"])
-        return
     seed = ("docker volume create --label com.docker.compose.project=fbx --label com.docker.compose.volume=postgres fbx_postgres >/dev/null; "
             "install -d -m 0700 /opt/fbx/state/secrets; echo key > /opt/fbx/state/secrets/master_key")
     sh(host.name, seed)
@@ -359,6 +400,7 @@ def main():
         host_env_per_phase({"certification": (cert, cert_first), "production": (prod, prod_first)})
         production_refuses_certification(cert, prod)
         invite_replace(cert)
+        unmarked_host_fails_closed(run, image)
         wipe_and_restart(run, image)
         exchange = build_exchange(run)
         images.append(exchange)
@@ -376,7 +418,7 @@ def main():
             print(f"FAIL {number} {name}: {'; '.join(problems)}")
         else:
             print(f"PASS {number} {name}")
-    if failed or len(results) != 7:
+    if failed or len(results) != 8:
         sys.exit(1)
 
 
