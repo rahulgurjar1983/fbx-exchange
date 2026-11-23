@@ -577,6 +577,156 @@ impl Custody {
         Self::new(rails, [a.parse()?, b.parse()?])?
             .with_limits(Limits::from_wire(limits)?.with_markets(MarketLimits::from_wire(markets)?))
     }
+
+    /// The terms a launch-terms file states (spec 1z section 2): `operators` and `rails` as a
+    /// launch carries them, and `limits` and `markets` both or neither, certification's when
+    /// neither is given. Every field of a rail and a limit must be present, `null` where the
+    /// launch writes `null`; unknown and repeated fields, a `null` in place of `limits` or
+    /// `markets`, and anything after the JSON value are refused. Arrays are taken in their
+    /// canonical order or refused, never sorted, and the terms are checked as a launch's are
+    /// ([`Custody::new`], [`Custody::with_limits`]).
+    ///
+    /// # Errors
+    ///
+    /// Fails, naming the cause, on a file outside that grammar or terms a launch cannot carry.
+    pub fn from_launch_terms(bytes: &[u8]) -> Result<Self, JournalError> {
+        let file: TermsFile = serde_json::from_slice(bytes)
+            .map_err(|e| JournalError::new("launch terms outside their grammar", e))?;
+        let (limits, markets) = match (file.limits, file.markets) {
+            (Some(limits), Some(markets)) => (limits.into_wire(), markets.into_wire()),
+            (None, None) => (
+                Limits::certification().to_wire(),
+                MarketLimits::certification().to_wire(),
+            ),
+            (Some(_), None) | (None, Some(_)) => {
+                return Err(JournalError::new(
+                    "launch terms give limits and markets both or neither",
+                    "limits, markets",
+                ));
+            }
+        };
+        let rails = file
+            .rails
+            .into_iter()
+            .map(|r| RailWire {
+                minimum: r.minimum,
+                rail: r.rail,
+                token: r.token,
+            })
+            .collect();
+        Self::from_wire(rails, &file.operators, &limits, &markets)
+    }
+
+    /// The `limits` and `markets` fields these terms launch with, in the launch record's wire
+    /// form (record format 2, section 2).
+    ///
+    /// # Errors
+    ///
+    /// Fails if the wire form cannot be written as JSON.
+    pub fn limits_wire(&self) -> Result<(serde_json::Value, serde_json::Value), JournalError> {
+        let json = |e: serde_json::Error| JournalError::new("limits as JSON", e);
+        Ok((
+            serde_json::to_value(self.limits.to_wire()).map_err(json)?,
+            serde_json::to_value(self.limits.markets.to_wire()).map_err(json)?,
+        ))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TermsFile {
+    operators: Vec<String>,
+    rails: Vec<RailFile>,
+    #[serde(default, deserialize_with = "present")]
+    limits: Option<LimitsFile>,
+    #[serde(default, deserialize_with = "present")]
+    markets: Option<MarketsFile>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RailFile {
+    minimum: String,
+    rail: String,
+    #[serde(deserialize_with = "nullable")]
+    token: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LimitFile {
+    ceiling: String,
+    #[serde(deserialize_with = "nullable")]
+    day: Option<String>,
+    #[serde(deserialize_with = "nullable")]
+    exchange_day: Option<String>,
+    #[serde(deserialize_with = "nullable")]
+    net: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LimitsFile {
+    #[serde(rename = "BTC")]
+    btc: LimitFile,
+    #[serde(rename = "ETH")]
+    eth: LimitFile,
+    #[serde(rename = "TRX")]
+    trx: LimitFile,
+    #[serde(rename = "USDT")]
+    usdt: LimitFile,
+}
+
+impl LimitsFile {
+    fn into_wire(self) -> BTreeMap<String, LimitWire> {
+        [
+            ("BTC", self.btc),
+            ("ETH", self.eth),
+            ("TRX", self.trx),
+            ("USDT", self.usdt),
+        ]
+        .into_iter()
+        .map(|(id, l)| {
+            (
+                id.to_owned(),
+                LimitWire {
+                    ceiling: l.ceiling,
+                    day: l.day,
+                    exchange_day: l.exchange_day,
+                    net: l.net,
+                },
+            )
+        })
+        .collect()
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MarketsFile {
+    #[serde(rename = "BTC-USDT")]
+    book: MarketWire,
+}
+
+impl MarketsFile {
+    fn into_wire(self) -> BTreeMap<String, MarketWire> {
+        BTreeMap::from([(crate::kinds::BOOK.to_owned(), self.book)])
+    }
+}
+
+fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
+fn nullable<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer)
 }
 
 #[derive(Serialize, Deserialize)]

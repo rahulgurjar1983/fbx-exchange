@@ -1163,6 +1163,7 @@ dependencies = [
  "rcgen",
  "refinery",
  "reqwest",
+ "rustix",
  "rustls",
  "rustls-pki-types",
  "rustls-webpki",

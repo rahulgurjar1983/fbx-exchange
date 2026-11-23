@@ -13,7 +13,7 @@ mod trace;
 pub use archive::{Archiver, Stopped};
 pub use db::{
     BLOCKER_GRACE, JournalBounds, JournalDb, Published, RESTORE_READS, SEGMENT_DEFINITIONS,
-    SegmentDefinition, SegmentDefinitions, install, is_mainnet,
+    SegmentDefinition, SegmentDefinitions, install, is_mainnet, launch_record, launches_mainnet,
 };
 pub use error::IoError;
 pub use store::{Put, SegmentStore};

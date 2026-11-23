@@ -28,6 +28,8 @@ use tokio_postgres::{Client, NoTls};
 
 /// The one list of internal calls the acceptance matrix runs (spec 1o Done when 15).
 mod internal_calls;
+/// A test journal launched with rails by `FBX_LAUNCH_TERMS` (spec 1z).
+mod launch_terms;
 
 const SYNCED: &str = "A9FEA97B,169.254.169.123,4,1793842916.137732219,0.000000412,0.000000150,0.000000900,-8.124,0.001,0.010,0.000022000,0.000106000,16.0,Normal";
 const UNSYNCED: &str = "00000000,,0,0.000000000,0.000000000,0.000000000,0.000000000,0.000,0.000,0.000,1.000000000,1.000000000,0.0,Not synchronised";
@@ -4814,15 +4816,6 @@ async fn exchange_on_fixture(
     String,
     Exchange,
 ) {
-    let tag: u64 = rand::rng().random();
-    let (journal_admin, journal_db) = database(tag, "journal").await;
-    let mut admin = connect(&journal_admin).await;
-    let role = format!("fbx_writer_{tag:016x}");
-    let password = format!("pw{tag:016x}");
-    install(&mut admin, &role, &password)
-        .await
-        .expect("install");
-    let journal_url = with_role(&journal_admin, &role, &password);
     let doc: serde_json::Value = serde_json::from_str(fixture).expect("the fixture");
     let records: Vec<Record> = doc["journals"][index]["lines"]
         .as_array()
@@ -4832,10 +4825,33 @@ async fn exchange_on_fixture(
         .map(|line| Record::parse_line(line["line"].as_str().expect("a line")).expect("a record"))
         .collect();
     assert_eq!(records.len(), lines, "the fixture holds the lines");
+    Box::pin(exchange_on_records(&records, installed_keys, overrides)).await
+}
+
+/// As [`exchange_on_fixture`], on a journal holding `records`.
+async fn exchange_on_records(
+    records: &[Record],
+    installed_keys: bool,
+    overrides: &[(&str, &str)],
+) -> (
+    Option<Vec<(&'static str, Vec<String>)>>,
+    String,
+    String,
+    Exchange,
+) {
+    let tag: u64 = rand::rng().random();
+    let (journal_admin, journal_db) = database(tag, "journal").await;
+    let mut admin = connect(&journal_admin).await;
+    let role = format!("fbx_writer_{tag:016x}");
+    let password = format!("pw{tag:016x}");
+    install(&mut admin, &role, &password)
+        .await
+        .expect("install");
+    let journal_url = with_role(&journal_admin, &role, &password);
     let mut db = JournalDb::connect(&journal_url, "fixture", fbx_budget::TICK * 20)
         .await
         .expect("the lease is free");
-    db.append(&records).await.expect("the fixture journal");
+    db.append(records).await.expect("the fixture journal");
     drop(db);
     until_the_writer_lease_is_free(&journal_admin).await;
     let (keys_url, keys_db) = database(tag, "identity").await;

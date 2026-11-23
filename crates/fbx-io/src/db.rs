@@ -1228,32 +1228,51 @@ pub const RESTORE_READS: [(&str, &str, &str, &str); 4] = [
 /// Whether the journal `client` reads is a mainnet journal.
 ///
 /// It is when its record at `seq` 1 is a launch whose terms are mainnet terms
-/// ([`fbx_journal::Custody::is_mainnet`], the rule the writer's replay keeps; spec 1m section 1,
-/// "One kind per journal"); an empty journal is not. It is one read in a read-only transaction,
+/// ([`launches_mainnet`]); an empty journal is not. It is one read in a read-only transaction,
 /// so it takes no lease and writes nothing.
 ///
 /// # Errors
 ///
 /// Fails on a database error, a read that outlasts its bound or a line that is not a record.
 pub async fn is_mainnet(client: &mut Client) -> Result<bool, IoError> {
+    Ok(launch_record(client)
+        .await?
+        .as_ref()
+        .is_some_and(launches_mainnet))
+}
+
+/// The journal's record at `seq` 1, its launch, or none for an empty journal (spec 1z section
+/// 3). It is one read in a read-only transaction, so it takes no lease and writes nothing.
+///
+/// # Errors
+///
+/// Fails on a database error, a read that outlasts its bound or a line that is not a record.
+pub async fn launch_record(client: &mut Client) -> Result<Option<Record>, IoError> {
     bounded(fbx_budget::STATEMENT_BOUND, async {
         let read = client.build_transaction().read_only(true).start().await?;
         let launch = read.query_opt(RECORD_AT, &[&seq_param(1)?]).await?;
         read.commit().await?;
         Ok(launch
             .map(|row| Record::parse_line(row.get(0)))
-            .transpose()?
-            .is_some_and(|record| {
-                matches!(
-                    record.body,
-                    Body::Launch {
-                        custody: Some(ref terms),
-                        ..
-                    } if terms.is_mainnet()
-                )
-            }))
+            .transpose()?)
     })
     .await
+}
+
+/// Whether `launch`, a journal's record at `seq` 1, launches a mainnet journal.
+///
+/// It does when it is a launch whose terms are mainnet terms
+/// ([`fbx_journal::Custody::is_mainnet`], the rule the writer's replay keeps; spec 1m section 1,
+/// "One kind per journal").
+#[must_use]
+pub fn launches_mainnet(launch: &Record) -> bool {
+    matches!(
+        launch.body,
+        Body::Launch {
+            custody: Some(ref terms),
+            ..
+        } if terms.is_mainnet()
+    )
 }
 
 fn seq_param(seq: u64) -> Result<i64, IoError> {
