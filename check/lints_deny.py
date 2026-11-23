@@ -55,6 +55,8 @@ MACRO = re.compile(r"macro_rules!\s*(\w+)?")
 PATH_ATTR = re.compile(r"#\s*!?\s*\[\s*path\b")
 INCLUDE = re.compile(r"\binclude!\s*\(")
 
+if not WILDCARD_HOSTS:
+    fails.append("WILDCARD_HOSTS is empty, so no file is checked for the wildcard lint")
 scanned = set()
 for crate in WILDCARD_CRATES:
     base = ROOT / "crates" / crate
