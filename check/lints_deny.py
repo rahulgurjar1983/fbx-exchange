@@ -45,7 +45,7 @@ if fails:
     sys.exit("FAIL lint table: " + ", ".join(fails))
 
 WILDCARD_DENY = "#![cfg_attr(not(test), deny(clippy::wildcard_enum_match_arm))]"
-WILDCARD_HOSTS = ["crates/fbx-core/src/lib.rs", "crates/fbx-journal/src/lib.rs"]
+WILDCARD_HOSTS = ["crates/fbx-core/src/lib.rs", "crates/fbx-journal/src/lib.rs", "crates/fbx-server/src/encoding4.rs", "crates/fbx-server/src/error.rs", "crates/fbx-server/src/replay.rs", "crates/fbx-server/src/writer.rs"]
 WILDCARD_CRATES = ["fbx-core", "fbx-journal", "fbx-server"]
 WILDCARD_MACROS = {("crates/fbx-core/src/types.rs", "newtype")}
 RESTRICTION = re.compile(r"clippy\s*::\s*restriction")
@@ -181,11 +181,16 @@ with tempfile.TemporaryDirectory() as tmp:
         child_rel = child.relative_to(work).as_posix()
         if child.exists() or text.count(WILDCARD_DENY + "\n") != 1:
             sys.exit(f"FAIL wildcard probe: {child_rel} exists, or {host} does not hold its deny line once")
-        r = wildcard(file, text.replace(WILDCARD_DENY + "\n", WILDCARD_DENY + "\nmod wildcard_probe;\n"), child)
+        lines = text.split("\n")
+        top = 0
+        while top < len(lines) and lines[top].lstrip().startswith(("#![", "//!")):
+            top += 1
+        planted = "\n".join([*lines[:top], "mod wildcard_probe;", *lines[top:]])
+        r = wildcard(file, planted, child)
         errors = [line for line in r.stderr.splitlines() if line.startswith("error") and not line.startswith("error: could not compile")]
         if r.returncode == 0 or errors != [WILDCARD_ERROR] or f"--> {child_rel}:" not in r.stderr:
             sys.exit(f"FAIL wildcard probe bare: a planted wildcard arm under {host} must fail clippy with the wildcard lint as its one error (exit {r.returncode}, errors {errors})\n{r.stderr}")
-        c = wildcard(file, text.replace(WILDCARD_DENY + "\n", "mod wildcard_probe;\n"), child)
+        c = wildcard(file, planted.replace(WILDCARD_DENY + "\n", "", 1), child)
         if c.returncode != 0:
             sys.exit(f"FAIL wildcard probe control: with the deny line of {host} removed, the planted arm must pass clippy (exit {c.returncode}); something else denies the wildcard lint\n{c.stderr}")
         k = wildcard(file, text, None)
