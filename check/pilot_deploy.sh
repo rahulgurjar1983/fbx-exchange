@@ -87,6 +87,8 @@ python3 -I "$root/check/pilot_front.py"
 python3 -I "$root/check/pilot_play.py"
 python3 -I "$root/check/pilot_smoke_selftest.py"
 python3 -I "$root/check/pilot_secret_paths_selftest.py"
+python3 -I "$root/check/pilot_rollout_selftest.py"
+python3 -I "$root/check/pilot_invite_switch.py"
 
 fake="$(mktemp -d)"
 trap 'rm -rf "$plain" "$each" "$fake"' EXIT
@@ -191,6 +193,20 @@ done
 for want in '"phase":"certification"' '"test_bucket":"fbx-pilot-test-records-688090942172-us-east-1-an"' "\"invites_file\":\"$fake/config/pilot-invites\"" "\"smtp_file\":\"$fake/config/pilot-ses-smtp.yml\""; do
   grep -qF "$want" <<<"$play" || { cat "$fake/log"; echo "FAIL: pilot-play.sh did not pass $want" >&2; exit 1; }
 done
+for allowed in invites_enforced=false totp_enabled=false seal_interval_ms=600000 session_lifespan=2m; do
+  : > "$fake/log"
+  as 688090942172 env FBX_PILOT_DOMAIN=pilot.example.invalid FBX_PILOT_PHASE=certification bash "$copy/pilot-play.sh" "$commit" "$allowed" > "$fake/out" \
+    || { cat "$fake/out"; echo "FAIL: pilot-play.sh refused the break variable $allowed" >&2; exit 1; }
+  grep '^ansible-playbook ' "$fake/log" | grep -qF -- " -e $allowed" || { cat "$fake/log"; echo "FAIL: pilot-play.sh did not pass -e $allowed to the play" >&2; exit 1; }
+done
+for refused in phase=production smtp_file=/tmp/x invites_enforced; do
+  : > "$fake/log"
+  if as 688090942172 env FBX_PILOT_DOMAIN=pilot.example.invalid FBX_PILOT_PHASE=certification bash "$copy/pilot-play.sh" "$commit" "$refused" > "$fake/out" 2>&1; then
+    echo "FAIL: pilot-play.sh accepted $refused" >&2; exit 1
+  fi
+  if grep -q '^ansible-playbook ' "$fake/log"; then echo "FAIL: pilot-play.sh ran the play with $refused" >&2; exit 1; fi
+done
+echo "PASS: pilot-play.sh passes only the four break variables, invites_enforced, totp_enabled, seal_interval_ms and session_lifespan, and refuses any other before the play"
 echo "PASS: pilot-play.sh pins each image by digest from the pilot account's registry in us-east-1, which it reads from terraform output, with the phase, the test bucket and the build machine's invite and SMTP files"
 
 : > "$fake/log"
@@ -237,5 +253,5 @@ grep -q '^FAIL 4.8 certification_role_pulls_only_the_pilot_repositories: .*fbx-o
 if as 361248982964 bash "$copy/pilot-iam-check.sh" > "$fake/out" 2>&1; then echo "FAIL: pilot-iam-check.sh ran with another account's credentials" >&2; exit 1; fi
 echo "PASS: pilot-iam-check.sh passes only when both cross writes are explicitly denied with each bucket's policy and the certification role pulls the four repositories alone, and names what failed"
 
-shellcheck "$aws/pilot-tf.sh" "$aws/pilot-play.sh" "$aws/push-images.sh" "$aws/pilot-iam-check.sh" "$aws/ses-smtp-key.sh" "$root/check/pilot_deploy.sh"
-echo "PASS: shellcheck pilot-tf.sh pilot-play.sh push-images.sh pilot-iam-check.sh ses-smtp-key.sh pilot_deploy.sh"
+shellcheck "$aws/pilot-tf.sh" "$aws/pilot-play.sh" "$aws/push-images.sh" "$aws/pilot-iam-check.sh" "$aws/ses-smtp-key.sh" "$aws/pilot-rollout.sh" "$root/check/pilot_deploy.sh"
+echo "PASS: shellcheck pilot-tf.sh pilot-play.sh push-images.sh pilot-iam-check.sh ses-smtp-key.sh pilot-rollout.sh pilot_deploy.sh"
