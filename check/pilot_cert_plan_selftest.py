@@ -31,6 +31,13 @@ def data(plan, address):
     sys.exit(f"FAIL: the recorded plan's prior state has no {address}")
 
 
+def data_state(plan, address):
+    for r in plan["prior_state"]["values"]["root_module"]["resources"]:
+        if r["address"] == address:
+            return r
+    sys.exit(f"FAIL: the planted prior state has no {address}")
+
+
 def after(address, **values):
     return lambda p: change(p, address)["change"]["after"].update(values)
 
@@ -45,14 +52,44 @@ def acts(address, actions):
     return lambda p: change(p, address)["change"].update(actions=actions)
 
 
+OURS = {"fbx-env": "pilot", "fbx-part": "cert-custody"}
+STATE_INSTANCE = "i-0c0ffee0c0ffee0c0"
+STATE_VOLUME = "vol-0c0ffee0c0ffee0c0"
+
+
 def later(p):
-    p["prior_state"]["values"]["root_module"]["resources"].append({"address": "aws_ebs_volume.data", "mode": "managed", "type": "aws_ebs_volume", "name": "data", "values": {}})
+    p["prior_state"]["values"]["root_module"]["resources"] += [
+        {"address": "aws_instance.cert_custody", "mode": "managed", "type": "aws_instance", "name": "cert_custody",
+         "values": {"id": STATE_INSTANCE, "tags_all": {**OURS, "Name": "fbx-pilot-cert-custody"}}},
+        {"address": "aws_ebs_volume.data", "mode": "managed", "type": "aws_ebs_volume", "name": "data",
+         "values": {"id": STATE_VOLUME, "tags_all": {**OURS, "Name": "fbx-pilot-cert-data"}}},
+    ]
+    for c in p["resource_changes"]:
+        before = copy.deepcopy(c["change"]["after"])
+        if c["type"] in ("aws_iam_role_policy", "aws_iam_role_policy_attachment"):
+            before["role"] = "fbx-pilot-cert-custody"
+        if c["type"] == "aws_volume_attachment":
+            before.update(instance_id=STATE_INSTANCE, volume_id=STATE_VOLUME)
+        c["change"]["before"] = before
 
 
 def as_destroy(p):
     later(p)
     for c in p["resource_changes"]:
-        c["change"]["before"], c["change"]["after"], c["change"]["actions"] = c["change"]["after"], None, ["delete"]
+        c["change"]["after"], c["change"]["actions"] = None, ["delete"]
+
+
+def before(address, **values):
+    return lambda p: change(p, address)["change"]["before"].update(values)
+
+
+def foreign(address, actions, destroy=False, **values):
+    def plant(p):
+        (as_destroy if destroy else later)(p)
+        before(address, **values)(p)
+        if not destroy:
+            acts(address, actions)(p)
+    return plant
 
 
 def main():
@@ -80,6 +117,23 @@ def main():
         "a replacement of the data volume": (lambda p: (later(p), acts("aws_ebs_volume.data", ["delete", "create"])(p)), "aws_ebs_volume.data would be deleted", []),
         "a create in a destroy plan": (lambda p: (as_destroy(p), acts("aws_instance.cert_custody", ["create"])(p)), "aws_instance.cert_custody would create in a destroy plan", ["--destroy"]),
         "a provider that allows another account": (lambda p: p["configuration"]["provider_config"]["aws"]["expressions"]["allowed_account_ids"].update(constant_value=["688090942172", "123456789012"]), "does not allow only 688090942172", []),
+        "an imported foreign instance updated at the module's address": (foreign("aws_instance.cert_custody", ["update"], tags_all={"Name": "fbx-pilot-exchange", "fbx-env": "pilot"}),
+                                                                           "aws_instance.cert_custody is not this module's own", []),
+        "an imported foreign group deleted in a destroy plan": (foreign("aws_security_group.cert_custody", None, destroy=True, tags_all={"Name": "default"}),
+                                                                "aws_security_group.cert_custody is not this module's own", ["--destroy"]),
+        "an update whose prior object has no tags": (lambda p: (later(p), change(p, "aws_ecr_repository.custody")["change"]["before"].pop("tags_all"), acts("aws_ecr_repository.custody", ["update"])(p)),
+                                                     "aws_ecr_repository.custody is not this module's own", []),
+        "an update with no prior object": (lambda p: (later(p), change(p, "aws_key_pair.cert_custody")["change"].update(before=None), acts("aws_key_pair.cert_custody", ["update"])(p)),
+                                           "aws_key_pair.cert_custody's prior identity is unknown", []),
+        "the 9443 rule moved onto another group": (foreign("aws_vpc_security_group_ingress_rule.exchange_custody", ["update"], security_group_id="sg-0aaaaaaaaaaaaaaaa"),
+                                                   "aws_vpc_security_group_ingress_rule.exchange_custody is not this module's own", []),
+        "a policy on another role updated": (foreign("aws_iam_role_policy.cert_custody", ["update"], role="fbx-pilot-writer"), "aws_iam_role_policy.cert_custody is not this module's own", []),
+        "an attachment of another volume deleted": (foreign("aws_volume_attachment.data", None, destroy=True, volume_id="vol-0bbbbbbbbbbbbbbbb"),
+                                                    "aws_volume_attachment.data is not this module's own", ["--destroy"]),
+        "a metric filter on another log group updated": (foreign("aws_cloudwatch_log_metric_filter.page", ["update"], log_group_name="fbx-pilot-node-measure"),
+                                                         "aws_cloudwatch_log_metric_filter.page is not this module's own", []),
+        "an attachment when the state's instance is not the module's own": (lambda p: (as_destroy(p), data_state(p, "aws_instance.cert_custody")["values"].update(tags_all={"Name": "other"})),
+                                                                            "aws_volume_attachment.data is not this module's own", ["--destroy"]),
         "a plan that changes nothing": (lambda p: [c["change"].update(actions=["no-op"]) for c in p["resource_changes"]], "the plan changes no resource", []),
     }
     for name, (plant, expected, flags) in cases.items():
@@ -98,7 +152,7 @@ def main():
         r = run(plan, *flags)
         if r.returncode != 0 or expected not in r.stdout:
             sys.exit(f"FAIL: the checker refused {name}:\n{r.stdout}{r.stderr}")
-    print(f"PASS T.6 cert_plan_check_refuses_every_mainnet_id_and_an_unlisted_address: the recorded first-apply plan passes; refused: {', '.join(cases)}; accepted: {', '.join(accepted)}")
+    print(f"PASS T.6 cert_plan_check_refuses_every_mainnet_id_an_unlisted_address_and_a_foreign_prior_object: the recorded first-apply plan passes; refused: {', '.join(cases)}; accepted: {', '.join(accepted)}")
 
 
 if __name__ == "__main__":

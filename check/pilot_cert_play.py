@@ -16,6 +16,38 @@ PLAY = "/repo/deploy/pilot-cert/ansible/node.yml"
 CACHE = Path(os.environ.get("FBX_CI_TOOLS", Path.home() / ".cache" / "fbx-ci")) / "downloads"
 INSTANCE = "i-0123456789abcdef0"
 OTHER_INSTANCE = "i-0fedcba9876543210"
+MAINNET_INSTANCE = "i-011bee10bcf21df2a"
+FAKE_IMDS = r"""
+import http.server
+
+TOKEN = "fbx-test-imds-token"
+
+
+class Imds(http.server.BaseHTTPRequestHandler):
+    def answer(self, code, body=b""):
+        self.send_response(code)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_PUT(self):
+        if self.path == "/latest/api/token" and self.headers.get("X-aws-ec2-metadata-token-ttl-seconds"):
+            return self.answer(200, TOKEN.encode())
+        self.answer(400)
+
+    def do_GET(self):
+        if self.headers.get("X-aws-ec2-metadata-token") != TOKEN:
+            return self.answer(401)
+        if self.path == "/latest/meta-data/instance-id":
+            return self.answer(200, open("/etc/fbx-test/imds-id").read().strip().encode())
+        self.answer(404)
+
+    def log_message(self, *args):
+        pass
+
+
+http.server.HTTPServer(("169.254.169.254", 80), Imds).serve_forever()
+"""
 MOUNT = "/srv/bitcoin-testnet4"
 RUN_DIR = "/run/bitcoin-testnet4"
 COOKIE = f"{RUN_DIR}/rpc.cookie"
@@ -110,9 +142,17 @@ class Host:
             "esac\n"
         )
         self.sh("cat > /usr/local/bin/aws; chmod 755 /usr/local/bin/aws", stdin=fake_aws)
+        self.sh("cat > /usr/local/sbin/fake-imds", stdin=FAKE_IMDS)
+        self.sh(f"ip addr add 169.254.169.254/32 dev lo && echo {INSTANCE} > /etc/fbx-test/imds-id")
+        docker("exec", "-d", self.name, "python3", "-I", "/usr/local/sbin/fake-imds")
+        probe = "import urllib.request as u; u.urlopen(u.Request('http://169.254.169.254/latest/api/token', method='PUT', headers={'X-aws-ec2-metadata-token-ttl-seconds': '60'}), timeout=2)"
+        up = self.sh(f"for i in $(seq 1 {BOUND_S}); do python3 -I -c \"{probe}\" 2>/dev/null && exit 0; sleep 1; done; exit 1",
+                     check=False, timeout=BOUND_S + 30)
+        if up.returncode != 0:
+            fail("the test's instance metadata answer did not start")
         self.sh("printf '[cert_custody]\\nlocalhost ansible_connection=local ansible_python_interpreter=/usr/bin/python3\\n' > /etc/fbx-test/inventory")
 
-    def disk(self, label, links, fs_label=None):
+    def disk(self, label, links, fs_label=None, serial_short=None):
         label = re.sub(r"[^a-z0-9]+", "-", label)
         self.sh(f"truncate -s 96M /var/lib/fbx-test/{label}.img")
         loop = self.sh(f"losetup -f --show /var/lib/fbx-test/{label}.img").stdout.strip()
@@ -123,6 +163,8 @@ class Host:
             self.sh(f"mkfs.ext4 -q -L {fs_label} {loop}")
         base = loop.rsplit("/", 1)[1]
         rule = "".join(f'KERNEL=="{base}", SYMLINK+="{link}"\n' for link in links)
+        if serial_short:
+            rule += f'KERNEL=="{base}", ENV{{ID_SERIAL_SHORT}}="{serial_short}"\n'
         self.sh(f"cat > /etc/udev/rules.d/90-fbx-test-{label}.rules", stdin=rule)
         self.sh(f"udevadm control --reload && udevadm trigger --action=add --settle /sys/class/block/{base}")
         for link in links:
@@ -135,8 +177,9 @@ class Host:
         r = self.sh(f"head -c 8M {loop} | sha256sum; blkid -p -o export {loop} || true")
         return r.stdout
 
-    def play(self, volume_id, attached, connect="0"):
+    def play(self, volume_id, attached, connect="0", imds=INSTANCE):
         self.sh("cat > /etc/fbx-test/attached", stdin=json.dumps(attached))
+        self.sh("cat > /etc/fbx-test/imds-id", stdin=imds + "\n")
         extra = {"data_volume_id": volume_id, "cert_instance_id": INSTANCE}
         if connect is not None:
             extra["bitcoin_connect"] = connect
@@ -155,8 +198,8 @@ def recap_changed(out):
     return int(m.group(1)) if m else None
 
 
-def refused_before_mkfs(host, label, volume_id, links, said, fs_label=None, attached=None, decoy=None):
-    loops = [host.disk(label + f"-{i}", group, fs_label) for i, group in enumerate(links)] if links else []
+def refused_before_mkfs(host, label, volume_id, links, said, fs_label=None, attached=None, decoy=None, serial_short=None):
+    loops = [host.disk(label + f"-{i}", group, fs_label, serial_short or serial(volume_id)) for i, group in enumerate(links)] if links else []
     before = {loop: host.fingerprint(loop) for loop in loops + ([decoy] if decoy else [])}
     rc, out = host.play(volume_id, attached if attached is not None else [INSTANCE])
     problems = []
@@ -188,8 +231,11 @@ def volume_cases(host):
     v = volume(4)
     problems += refused_before_mkfs(host, "attached to another instance", v, [[f"disk/by-id/nvme-Amazon_Elastic_Block_Store_{serial(v)}"]],
                                     "TASK [AWS says the data volume is attached to this instance]", attached=[OTHER_INSTANCE], decoy=decoy)
+    v = volume(6)
+    problems += refused_before_mkfs(host, "a link to a device with another serial", v, [[f"disk/by-id/nvme-Amazon_Elastic_Block_Store_{serial(v)}"]],
+                                    f"whose serial is 'vol0dddddddddddddddd', not {serial(v)}", serial_short="vol0dddddddddddddddd", decoy=decoy)
     v = volume(5)
-    right = host.disk("right", [f"disk/by-id/nvme-Amazon_Elastic_Block_Store_{serial(v)}", f"disk/by-id/nvme-Amazon_Elastic_Block_Store_{serial(v)}_1"])
+    right = host.disk("right", [f"disk/by-id/nvme-Amazon_Elastic_Block_Store_{serial(v)}", f"disk/by-id/nvme-Amazon_Elastic_Block_Store_{serial(v)}_1"], serial_short=serial(v))
     decoy_before = host.fingerprint(decoy)
     rc, out = host.play(v, [INSTANCE])
     if rc != 0:
@@ -205,6 +251,24 @@ def volume_cases(host):
             problems.append("the right case: the decoy /dev/sdf, a blank disk no link names, changed")
     check("N.3", "the_play_formats_only_the_volume_named_by_id", problems)
     return rc == 0, out
+
+
+def metadata_refusal(host):
+    problems = []
+    for label, answer in (("another instance", OTHER_INSTANCE), ("the mainnet instance", MAINNET_INSTANCE), ("an empty answer", "")):
+        rc, out = host.play(volume(5), [INSTANCE], imds=answer)
+        if rc == 0:
+            problems.append(f"{label}: the play exited 0")
+        if "TASK [The package lists are fresh]" in out:
+            problems.append(f"{label}: the play went past the metadata check")
+        if answer and f"names {answer}" not in out:
+            problems.append(f"{label}: the play did not name {answer}: {out[-600:]}")
+    for path in ("/etc/ssh/sshd_config.d/10-fbx.conf", f"/etc/systemd/system/bitcoind-testnet4.service"):
+        if host.sh(f"test -e {path}", check=False).returncode == 0:
+            problems.append(f"a refused play wrote {path}")
+    if host.sh(f"id {USER}", check=False).returncode == 0:
+        problems.append(f"a refused play made the user {USER}")
+    check("N.6", "the_play_refuses_a_host_whose_metadata_names_another_instance", problems)
 
 
 def cli(host, *args, check=True):
@@ -295,6 +359,7 @@ def main():
         image = build(run)
         host = Host(run, image)
         host.seed()
+        metadata_refusal(host)
         ok, _ = volume_cases(host)
         if ok:
             node_listens(host)
@@ -318,7 +383,7 @@ def main():
             print(f"FAIL {number} {name}: {'; '.join(problems)}")
         else:
             print(f"PASS {number} {name}")
-    if failed or len(results) != 4:
+    if failed or len(results) != 5:
         sys.exit(1)
 
 
