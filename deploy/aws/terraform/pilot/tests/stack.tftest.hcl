@@ -256,3 +256,21 @@ run "without_ecr_pull_the_certification_role_cannot_pull" {
     error_message = "cert_ecr_pull=false leaves an ECR grant on the certification role."
   }
 }
+
+run "mail_dns_and_host_resources_are_tagged_fbx_part_host" {
+  command = plan
+  assert {
+    condition = alltrue([
+      for tags in [
+        aws_route53_zone.pilot.tags, aws_s3_bucket.mail.tags, aws_sns_topic.ses_feedback.tags,
+        aws_cloudwatch_metric_alarm.ses_feedback.tags, aws_iam_user.ses_smtp.tags,
+        aws_iam_role.cert_writer.tags, aws_iam_instance_profile.cert_writer.tags,
+      ] : lookup(tags == null ? {} : tags, "fbx-part", "") == "host"
+    ])
+    error_message = "a mail, DNS or host resource is not tagged fbx-part=host, so the records budget would count it."
+  }
+  assert {
+    condition     = lookup(aws_s3_bucket.test.tags, "fbx-part", "records") == "records"
+    error_message = "the test bucket left fbx-part=records."
+  }
+}
