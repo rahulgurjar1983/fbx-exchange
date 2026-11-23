@@ -1,0 +1,384 @@
+import json
+import os
+import secrets
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+import yaml
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import pilot_compose
+
+ROOT = Path(__file__).resolve().parent.parent
+DEPLOY = ROOT / "deploy"
+AWS = DEPLOY / "aws"
+CONFIG = "/root/.config/fbx"
+INVITES = f"{CONFIG}/pilot-invites"
+SMTP = f"{CONFIG}/pilot-ses-smtp.yml"
+TARGET = "/opt/fbx/state/secrets/kratos.smtp.yml"
+KRATOS_UID = "10000"
+TEST_BUCKET = "fbx-pilot-test-records-688090942172-us-east-1-an"
+PRIMARY_BUCKET = "fbx-pilot-records-primary-688090942172-us-east-1-an"
+DIGEST = "sha256:" + "0" * 64
+BOUND_S = 120
+WANT_ENV = {
+    "certification": {"FBX_ENVIRONMENT": "certification", "FBX_RETENTION_DAYS": "1", "FBX_BACKUP_POSITION": "primary",
+                      "FBX_RECORDS_BUCKET": TEST_BUCKET},
+    "production": {"FBX_ENVIRONMENT": "production", "FBX_RETENTION_DAYS": "2557", "FBX_BACKUP_POSITION": "verifier",
+                   "FBX_RECORDS_BUCKET": PRIMARY_BUCKET},
+}
+results = []
+
+
+def fail(message):
+    sys.exit(f"FAIL: {message}")
+
+
+def check(number, name, problems):
+    results.append((number, name, problems))
+
+
+def docker(*args, check=True, timeout=600, stdin=None):
+    r = subprocess.run(["docker", *args], capture_output=True, text=True, timeout=timeout, check=False, input=stdin)
+    if check and r.returncode != 0:
+        fail(f"docker {args[0]} exited {r.returncode}: {r.stderr.strip()[-800:]}")
+    return r
+
+
+def sh(name, script, check=True, timeout=600):
+    r = docker("exec", "-i", name, "bash", "-euo", "pipefail", "-c", script, check=False, timeout=timeout)
+    if check and r.returncode != 0:
+        fail(f"{name}: {script[:80]!r} exited {r.returncode}: {(r.stdout + r.stderr)[-800:]}")
+    return r
+
+
+class Host:
+    def __init__(self, run, image, label, privileged=False):
+        self.name = f"{run}-{label}"
+        args = ["run", "-d", "--name", self.name, "-v", f"{ROOT}:/repo:ro"]
+        if privileged:
+            args += ["--privileged", "-v", "/var/lib/docker"]
+        docker(*args, image)
+
+    def controller(self, password, invites=True, smtp_mode="0600"):
+        sh(self.name, f"install -d -m 0700 {CONFIG}")
+        if invites:
+            sh(self.name, f"printf 'tester-a@example.test\\ntester-b@example.test\\n' > {INVITES}; chmod 0600 {INVITES}")
+        docker("exec", "-i", self.name, "bash", "-c", f"umask 077; cat > {SMTP}; chmod {smtp_mode} {SMTP}",
+               stdin=f"courier:\n  smtp:\n    connection_uri: smtp://AKIACHECK:{password}@email-smtp.us-east-1.amazonaws.com:587/\n")
+
+    def play(self, phase):
+        extra = {
+            "phase": phase,
+            "images": {f"fbx-{s}": f"registry.example.test/fbx-{s}@{DIGEST}" for s in ("exchange", "minio", "chrony", "front")},
+            "primary_bucket": PRIMARY_BUCKET, "backup_bucket": "fbx-pilot-records-backup-688090942172-us-west-2-an",
+            "test_bucket": TEST_BUCKET, "primary_region": "us-east-1", "backup_region": "us-west-2",
+            "aws_account_id": "688090942172", "pilot_domain": "pilot.example.test",
+            "invites_file": INVITES, "smtp_file": SMTP,
+        }
+        r = docker("exec", self.name, "ansible-playbook", "-vv", "-i", "localhost,", "/repo/check/pilot_play/phase.yml",
+                   "-e", json.dumps(extra), check=False, timeout=900)
+        return r.returncode, r.stdout + r.stderr
+
+    def env(self):
+        r = sh(self.name, "cat /opt/fbx/host.env", check=False)
+        return dict(line.split("=", 1) for line in r.stdout.splitlines() if "=" in line) if r.returncode == 0 else {}
+
+    def exists(self, path):
+        return sh(self.name, f"test -e {path}", check=False).returncode == 0
+
+
+def refuses(run, image):
+    password = secrets.token_hex(20)
+    problems = []
+    a = Host(run, image, "no-invites")
+    a.controller(password, invites=False)
+    rc, out = a.play("certification")
+    if rc == 0 or "the invite list" not in out or "is missing" not in out:
+        problems.append(f"with no invite file the play exited {rc} without saying the invite list is missing: {out[-600:]}")
+    if a.exists(TARGET):
+        problems.append("with no invite file the play still copied the SMTP file")
+    b = Host(run, image, "wide-secret")
+    b.controller(password, smtp_mode="0644")
+    rc, out = b.play("certification")
+    if rc == 0 or "the SMTP file" not in out or "readable by group or others" not in out:
+        problems.append(f"with a 0644 SMTP file the play exited {rc} without saying it is readable by others: {out[-600:]}")
+    if b.exists(TARGET):
+        problems.append("with a 0644 SMTP file the play still copied it")
+    if password in out:
+        problems.append("the refusing play printed the SMTP password")
+    check("3.1", "play_refuses_without_the_invite_file_or_with_a_wide_secret", problems)
+
+
+def certification_host(run, image):
+    password = secrets.token_hex(20)
+    host = Host(run, image, "certification")
+    host.controller(password)
+    rc, out = host.play("certification")
+    first = (rc, out)
+    names = {"3.2": "play_copies_the_smtp_file_0400_to_kratos_and_prints_it_nowhere"}
+    if rc != 0:
+        check("3.2", names["3.2"], [f"the certification play exited {rc}: {out[-800:]}"])
+        return host, first
+    problems = []
+    stat = sh(host.name, f"stat -c '%a %u' {TARGET}", check=False).stdout.split()
+    if stat != ["400", KRATOS_UID]:
+        problems.append(f"{TARGET} is mode and owner {stat}, not 400 and Kratos's uid {KRATOS_UID}")
+    if sh(host.name, f"cmp -s {SMTP} {TARGET}", check=False).returncode != 0:
+        problems.append(f"{TARGET} does not hold the build machine's file")
+    if password in out:
+        problems.append("the play's output holds the SMTP password")
+    found = sh(host.name, f"grep -rlF -- {password} /opt /etc /root /tmp /var /home /run /srv 2>/dev/null || true").stdout.split()
+    extra = sorted(set(found) - {TARGET, SMTP})
+    if extra:
+        problems.append(f"the SMTP password is also in {extra}")
+    rc, out = host.play("certification")
+    if rc != 0 or "changed=0" not in out:
+        problems.append(f"a second certification play exited {rc} and was not changed=0")
+    if password in out:
+        problems.append("the second play's output holds the SMTP password")
+    check("3.2", names["3.2"], problems)
+    return host, first
+
+
+def production_refuses_certification(cert, prod_host):
+    problems = []
+    if cert is None:
+        problems.append("no certification host was made")
+    else:
+        before = cert.env()
+        rc, out = cert.play("production")
+        if rc == 0 or "certification host" not in out:
+            problems.append(f"a production play on a certification host exited {rc} without naming the certification host: {out[-600:]}")
+        if cert.env() != before:
+            problems.append("the refused production play changed host.env")
+        marker = sh(cert.name, "stat -c '%a %U' /opt/fbx/phase && cat /opt/fbx/phase", check=False).stdout.split()
+        if marker != ["644", "root", "certification"]:
+            problems.append(f"/opt/fbx/phase is {marker}, not 644 root certification")
+    rc, out = prod_host.play("certification")
+    if rc == 0 or "production host" not in out:
+        problems.append(f"a certification play on a production host exited {rc} without naming the production host: {out[-600:]}")
+    if prod_host.env().get("FBX_ENVIRONMENT") != "production":
+        problems.append("the refused certification play changed the production host's host.env")
+    check("3.4", "production_play_refuses_a_certification_host_and_the_reverse", problems)
+
+
+def host_env_per_phase(hosts):
+    problems = []
+    for phase, (host, first) in hosts.items():
+        rc, out = first
+        if rc != 0:
+            problems.append(f"the {phase} play exited {rc}: {out[-400:]}")
+            continue
+        env = host.env()
+        for key, want in WANT_ENV[phase].items():
+            if env.get(key) != want:
+                problems.append(f"{phase}: host.env {key}={env.get(key)}, not {want}")
+        if env.get("FBX_PAGE_ORIGIN") != "https://pilot.example.test":
+            problems.append(f"{phase}: host.env FBX_PAGE_ORIGIN={env.get('FBX_PAGE_ORIGIN')}")
+        if env.get("FBX_INVITES_DIR") != "/opt/fbx/invites":
+            problems.append(f"{phase}: host.env FBX_INVITES_DIR={env.get('FBX_INVITES_DIR')}")
+    check("3.5", "host_env_holds_1_day_in_certification_and_2557_in_production", problems)
+
+
+def invite_replace(cert):
+    script = r"""
+dir=/opt/fbx/invites
+replace=/opt/fbx/deploy/pilot-invites-replace.sh
+test -x "$replace" || { echo "no $replace"; exit 1; }
+seq -f 'tester-%g@example.test' 1 2000 > /tmp/list-a
+seq -f 'tester-%g@example.test' 1 4000 > /tmp/list-b
+ha=$(sha256sum < /tmp/list-a | cut -c1-64)
+hb=$(sha256sum < /tmp/list-b | cut -c1-64)
+cp /tmp/list-a "$dir/invites.new"
+"$replace" "$dir" >/dev/null
+rm -f /tmp/stop /tmp/bad /tmp/reads
+( while [ ! -e /tmp/stop ]; do
+    h=$(sha256sum < "$dir/invites" | cut -c1-64)
+    echo r >> /tmp/reads
+    [ "$h" = "$ha" ] || [ "$h" = "$hb" ] || echo "$h $(wc -l < "$dir/invites")" >> /tmp/bad
+  done ) &
+reader=$!
+for i in $(seq 1 100); do
+  if [ $((i % 2)) = 0 ]; then cp /tmp/list-a "$dir/invites.new"; else cp /tmp/list-b "$dir/invites.new"; fi
+  "$replace" "$dir" >/dev/null
+done
+touch /tmp/stop
+wait "$reader"
+echo "reads $(wc -l < /tmp/reads) bad $(wc -l < /tmp/bad 2>/dev/null || echo 0)"
+cmp -s /tmp/list-a "$dir/invites" && echo "last a"
+stat -c 'mode %a owner %U:%G' "$dir/invites"
+"""
+    problems = []
+    if cert is None:
+        problems.append("no certification host was made")
+    else:
+        r = sh(cert.name, script, check=False, timeout=900)
+        words = r.stdout.split()
+        if r.returncode != 0 or "reads" not in words:
+            problems.append(f"the replacement loop did not run: {(r.stdout + r.stderr)[-400:]}")
+        else:
+            reads, bad = int(words[words.index("reads") + 1]), int(words[words.index("bad") + 1])
+            if reads < 100:
+                problems.append(f"the reader read only {reads} times during 100 replacements")
+            if bad:
+                problems.append(f"{bad} of {reads} reads saw a list that was neither whole list")
+            if "last a" not in r.stdout:
+                problems.append("after 100 replacements the list is not the last one written")
+            if "mode 640 owner root:fbx" not in r.stdout:
+                problems.append(f"the list is not mode 640 root:fbx: {r.stdout[-200:]}")
+    check("3.3", "invite_replace_never_shows_a_longer_or_partial_list", problems)
+
+
+def build_exchange(run):
+    env = {**os.environ, "FBX_TAG": run, "FBX_ENVIRONMENT": "local", "FBX_UID": str(os.getuid()), "FBX_GID": str(os.getgid())}
+    r = subprocess.run(["docker", "compose", "-p", run, "-f", str(DEPLOY / "compose.yaml"), "build", "-q", "install"],
+                       env=env, capture_output=True, text=True, timeout=3600, check=False)
+    if r.returncode != 0:
+        fail(f"the exchange image did not build: {r.stderr[-1500:]}")
+    return f"fbx-exchange:{run}"
+
+
+def production_refuses_keys(run, exchange_image):
+    problems = []
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        deploy, secrets_dir, invites = tmp / "deploy", tmp / "state" / "secrets", tmp / "invites"
+        deploy.mkdir()
+        invites.mkdir()
+        (tmp / "docker").mkdir()
+        made = subprocess.run([str(DEPLOY / "make-secrets.sh"), str(secrets_dir)], capture_output=True, text=True,
+                              timeout=120, check=False)
+        if made.returncode != 0:
+            fail(f"make-secrets.sh exited {made.returncode}")
+        for dest, src in pilot_compose.shipped().items():
+            if src.is_file():
+                shutil.copy(src, deploy / dest)
+        answers = {}
+        for phase in ("production", "certification"):
+            m, error = pilot_compose.model(deploy, pilot_compose.host_env(secrets_dir, invites, phase))
+            if error is not None:
+                problems.append(f"{phase}: the six files do not merge: {error}")
+                continue
+            env = dict(m["services"]["exchange"]["environment"])
+            env["FBX_KEYS_URL"] = "postgres://fbx_keys:none@keys-unreachable.invalid:5432/identity"
+            env_file = tmp / f"{phase}.env"
+            env_file.write_text("".join(f"{k}={v}\n" for k, v in env.items()))
+            r = docker("run", "--rm", "--network", "none", "--env-file", str(env_file), exchange_image, "key", "create",
+                       "--account", "new", "--scope", "read", check=False, timeout=120)
+            answers[phase] = (r.returncode, r.stdout + r.stderr)
+    refused = "key is refused in production"
+    if "production" in answers:
+        rc, out = answers["production"]
+        if rc == 0 or refused not in out:
+            problems.append(f"under the production model key create exited {rc} without {refused!r}: {out[-300:]}")
+        if "keys-unreachable.invalid" in out:
+            problems.append("under the production model key create tried the key store before refusing")
+    if "certification" in answers:
+        rc, out = answers["certification"]
+        if refused in out:
+            problems.append("under the certification model key create was refused as production")
+    check("3.6", "production_stack_has_no_faucet_and_refuses_key_create", problems)
+
+
+def wipe_and_restart(run, image):
+    problems = []
+    host = Host(run, image, "wipe", privileged=True)
+    shim = (
+        "#!/bin/sh\n"
+        "echo \"$*\" >> /var/log/systemctl.calls\n"
+        "case \"$1\" in\n"
+        "  stop|restart) ids=$(docker ps -aq --filter label=com.docker.compose.project=fbx); [ -z \"$ids\" ] || docker rm -f $ids >/dev/null ;;\n"
+        "esac\n"
+    )
+    docker("exec", "-i", host.name, "bash", "-c", "cat > /usr/local/bin/systemctl; chmod 755 /usr/local/bin/systemctl", stdin=shim)
+    sh(host.name, "nohup dockerd > /var/log/dockerd.log 2>&1 &")
+    up = sh(host.name, f"for i in $(seq 1 {BOUND_S}); do docker info >/dev/null 2>&1 && exit 0; sleep 1; done; tail -20 /var/log/dockerd.log; exit 1",
+            check=False, timeout=BOUND_S + 30)
+    if up.returncode != 0:
+        check("3.7", "wipe_leaves_neither_volume_nor_secrets_and_restart_keeps_both", [f"dockerd did not start in the Debian host: {up.stdout[-600:]}"])
+        return
+    seed = ("docker volume create --label com.docker.compose.project=fbx --label com.docker.compose.volume=postgres fbx_postgres >/dev/null; "
+            "install -d -m 0700 /opt/fbx/state/secrets; echo key > /opt/fbx/state/secrets/master_key")
+    sh(host.name, seed)
+    sh(host.name, "systemctl restart fbx-pilot")
+    if sh(host.name, "docker volume inspect fbx_postgres", check=False).returncode != 0:
+        problems.append("restart removed fbx_postgres")
+    if not host.exists("/opt/fbx/state/secrets/master_key"):
+        problems.append("restart removed /opt/fbx/state")
+    wipe = AWS / "pilot-wipe.sh"
+    if not wipe.is_file():
+        problems.append(f"{wipe.relative_to(ROOT)} does not exist")
+    else:
+        r = sh(host.name, "/repo/deploy/aws/pilot-wipe.sh", check=False)
+        if r.returncode != 0:
+            problems.append(f"pilot-wipe.sh exited {r.returncode}: {(r.stdout + r.stderr)[-400:]}")
+        if sh(host.name, "docker volume inspect fbx_postgres", check=False).returncode == 0:
+            problems.append("after the wipe fbx_postgres is still there")
+        if host.exists("/opt/fbx/state"):
+            problems.append("after the wipe /opt/fbx/state is still there")
+        calls = sh(host.name, "cat /var/log/systemctl.calls", check=False).stdout.splitlines()
+        if "stop fbx-pilot" not in calls:
+            problems.append(f"the wipe did not stop the unit first: {calls}")
+        sh(host.name, seed)
+        r = sh(host.name, "/repo/deploy/aws/pilot-wipe.sh && /repo/deploy/aws/pilot-wipe.sh", check=False)
+        if r.returncode != 0:
+            problems.append(f"a second wipe of an already wiped host exited {r.returncode}: {(r.stdout + r.stderr)[-300:]}")
+    check("3.7", "wipe_leaves_neither_volume_nor_secrets_and_restart_keeps_both", problems)
+
+
+def build_play_image(run):
+    snapshot = yaml.safe_load((DEPLOY / "compose.yaml").read_text())["x-debian-snapshot"]
+    tag = f"{run}-play"
+    r = subprocess.run(["docker", "build", "-q", "-t", tag, "--build-arg", f"DEBIAN_SNAPSHOT={snapshot}",
+                        "--build-context", f"snapshot={DEPLOY / 'snapshot'}", "--build-context", f"requirements={ROOT / 'check'}",
+                        str(ROOT / "check" / "pilot_play")], capture_output=True, text=True, timeout=3600, check=False)
+    if r.returncode != 0:
+        fail(f"the Debian 13 test host did not build: {r.stderr[-1500:]}")
+    return tag
+
+
+def main():
+    for tool in ("docker", "openssl"):
+        if shutil.which(tool) is None:
+            fail(f"{tool} is required")
+    run = f"fbx-test-{time.strftime('%Y%m%dt%H%M%Sz', time.gmtime())}-{secrets.token_hex(4)}"
+    images = []
+    try:
+        image = build_play_image(run)
+        images.append(image)
+        refuses(run, image)
+        cert, cert_first = certification_host(run, image)
+        prod = Host(run, image, "production")
+        prod.controller(secrets.token_hex(20))
+        prod_first = prod.play("production")
+        host_env_per_phase({"certification": (cert, cert_first), "production": (prod, prod_first)})
+        production_refuses_certification(cert, prod)
+        invite_replace(cert)
+        wipe_and_restart(run, image)
+        exchange = build_exchange(run)
+        images.append(exchange)
+        production_refuses_keys(run, exchange)
+    finally:
+        names = docker("ps", "-aq", "--filter", f"name=^{run}-", check=False).stdout.split()
+        if names:
+            docker("rm", "-f", "-v", *names, check=False, timeout=300)
+        for image in images:
+            docker("image", "rm", image, check=False)
+    failed = 0
+    for number, name, problems in sorted(results):
+        if problems:
+            failed += 1
+            print(f"FAIL {number} {name}: {'; '.join(problems)}")
+        else:
+            print(f"PASS {number} {name}")
+    if failed or len(results) != 7:
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

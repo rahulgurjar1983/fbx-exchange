@@ -77,6 +77,7 @@ echo "PASS: ansible-playbook --syntax-check pilot-site.yml pilot.yml verifier.ym
 
 python3 -I "$root/check/pilot_compose.py"
 python3 -I "$root/check/pilot_front.py"
+python3 -I "$root/check/pilot_play.py"
 
 fake="$(mktemp -d)"
 trap 'rm -rf "$plain" "$each" "$fake"' EXIT
