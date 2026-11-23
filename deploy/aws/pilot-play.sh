@@ -2,7 +2,18 @@
 set -euo pipefail
 umask 077
 for tool in ansible-playbook aws cat date git mktemp ssh tee terraform wc; do command -v "$tool" >/dev/null || { echo "$tool is required" >&2; exit 1; }; done
-commit="${1:?usage: deploy/aws/pilot-play.sh <commit>}"
+commit="${1:?usage: deploy/aws/pilot-play.sh <commit> [invites_enforced|totp_enabled|seal_interval_ms|session_lifespan=<value>]...}"
+shift
+breaks=()
+for setting in "$@"; do
+  case "$setting" in
+    invites_enforced=true | invites_enforced=false | totp_enabled=true | totp_enabled=false) ;;
+    seal_interval_ms=[1-9]*) [[ "$setting" =~ ^seal_interval_ms=[1-9][0-9]*$ ]] || { echo "seal_interval_ms takes a whole number" >&2; exit 1; } ;;
+    session_lifespan=[1-9]*) [[ "$setting" =~ ^session_lifespan=[1-9][0-9]*[mh]$ ]] || { echo "session_lifespan takes minutes or hours, as 2m or 24h" >&2; exit 1; } ;;
+    *) echo "pilot-play.sh takes only invites_enforced, totp_enabled, seal_interval_ms and session_lifespan after the commit, not $setting" >&2; exit 1 ;;
+  esac
+  breaks+=(-e "$setting")
+done
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 pilot_account=688090942172
 account="$(aws sts get-caller-identity --query Account --output text)"
@@ -56,6 +67,6 @@ export ANSIBLE_SSH_ARGS="-o UserKnownHostsFile=$known -o StrictHostKeyChecking=y
 export ANSIBLE_PIPELINING=True
 if [ -n "${FBX_PILOT_SSH_PROXY:-}" ]; then ANSIBLE_SSH_ARGS="$ANSIBLE_SSH_ARGS -o ProxyCommand=\"$FBX_PILOT_SSH_PROXY\""; fi
 export ANSIBLE_HOST_KEY_CHECKING=True
-ansible-playbook -i "$inventory" "$here/ansible/pilot-site.yml" \
+ansible-playbook -i "$inventory" "$here/ansible/pilot-site.yml" "${breaks[@]}" \
   -e "{\"images\":$images,\"registry\":\"$registry\",\"primary_bucket\":\"$primary_bucket\",\"backup_bucket\":\"$backup_bucket\",\"primary_region\":\"$primary_region\",\"backup_region\":\"$backup_region\",\"aws_account_id\":\"$pilot_account\",\"pilot_domain\":\"$domain\",\"phase\":\"$phase\",\"test_bucket\":\"$test_bucket\",\"invites_file\":\"$config/pilot-invites\",\"smtp_file\":\"$config/pilot-ses-smtp.yml\"}" 2>&1 | tee "$config/pilot-ansible-$(date -u +%Y%m%dT%H%M%SZ).log"
 exit "${PIPESTATUS[0]}"
