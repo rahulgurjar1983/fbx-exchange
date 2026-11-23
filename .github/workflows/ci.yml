@@ -189,6 +189,8 @@ jobs:
         run: python3 -I check/kratos_flows.py
       - name: the web page in a real browser (spec 1h, phase 1)
         run: python3 -I check/page_e2e.py
+      - name: the pilot's identity resets and smoke cleanup on a disposable local stack (spec 1x slice 7)
+        run: python3 -I check/pilot_identity_local.py
       - name: the key page on the cert front, in a phone-sized browser (spec 1q)
         run: python3 -I check/try_page.py
       - name: remove what this run started, even when it was cancelled (spec 1f)
