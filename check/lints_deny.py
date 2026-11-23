@@ -45,7 +45,7 @@ if fails:
     sys.exit("FAIL lint table: " + ", ".join(fails))
 
 WILDCARD_DENY = "#![cfg_attr(not(test), deny(clippy::wildcard_enum_match_arm))]"
-WILDCARD_HOSTS = ["crates/fbx-core/src/lib.rs", "crates/fbx-journal/src/kinds.rs", "crates/fbx-journal/src/record.rs"]
+WILDCARD_HOSTS = ["crates/fbx-core/src/lib.rs", "crates/fbx-journal/src/lib.rs"]
 WILDCARD_CRATES = ["fbx-core", "fbx-journal", "fbx-server"]
 WILDCARD_MACROS = {("crates/fbx-core/src/types.rs", "newtype")}
 RESTRICTION = re.compile(r"clippy\s*::\s*restriction")
