@@ -135,6 +135,8 @@ jobs:
         run: check/pilot_deploy.sh
       - name: the pilot's network and custody node deployment, offline, with a real Bitcoin Core (spec 1p slices 9a and 9b)
         run: check/pilot_node.sh
+      - name: the pilot's certification custody instance, offline (plan 1zb slices 1 and 2)
+        run: check/pilot_cert.sh
       - name: two checkouts' test environments run side by side
         run: check/test_env_parallel.sh
       - name: the test MinIO keeps a new bucket's Object Lock while buckets are listed (spec 1w, #179)
