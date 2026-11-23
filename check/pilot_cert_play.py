@@ -195,7 +195,7 @@ def volume_cases(host):
     if rc != 0:
         problems.append(f"the right case: the play exited {rc}: {out[-1500:]}")
     else:
-        probe = host.sh(f"blkid -p -o export {right}").stdout
+        probe = host.sh(f"blkid -p -o export {right}", check=False).stdout
         if "TYPE=ext4" not in probe or f"LABEL={LABEL}" not in probe:
             problems.append(f"the right case: the volume holds {probe!r}, not ext4 {LABEL}")
         mount = host.sh(f"findmnt -n -o SOURCE,OPTIONS {MOUNT}", check=False).stdout.split()
