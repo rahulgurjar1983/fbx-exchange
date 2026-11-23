@@ -93,8 +93,14 @@ ECR read (`deploy/aws/terraform/pilot/main.tf:525`). Checks 4.8 and 5.11. Terraf
 variable `phase` picks the exchange instance's profile; `certification` attaches this role. The
 existing writer role gets an explicit `Deny` on the test bucket.
 
-**Phase marker.** The play writes `/opt/fbx/phase` (root, 0644) on its first run. A play with
-`phase=production` refuses a host whose marker says `certification`, and the reverse.
+**Phase marker.** The play writes `/opt/fbx/phase` (root, 0644) on its first run, before it makes
+any phase state: the secrets (`make-secrets.sh`), the SMTP file, the invite list and `host.env`
+all come after the marker, in `deploy/aws/ansible/pilot-phase.yml`. Only the checks of the build
+machine's files, which write nothing, come before it. A play with `phase=production` refuses a host
+whose marker says `certification`, and the reverse. A play that finds no marker but finds an entry
+in `/opt/fbx/state` or the `fbx_postgres` volume (`docker volume ls -q --filter
+name=^fbx_postgres$`) fails closed, writes no marker and changes nothing; if Docker cannot answer,
+it fails too (spike 22). Check 3.8.
 
 **Compose files.** A new overlay `deploy/aws/compose.pilot-identity.yaml`. The unit names, in this
 order and no other (fact 11): `compose.yaml`, `compose.identity.yaml`, `compose.invites.yaml`,
@@ -265,11 +271,11 @@ Each step runs only when the gate before it passes. Rollback is the R list below
 | Step | Write | Gate before the next step | Monthly cost | Rollback |
 |---|---|---|---|---|
 | W1 | `push-images.sh <commit> pilot` | four digests from `aws ecr describe-images` | about US$0.03 a commit (1n section 5) | R6 |
-| W2 | `pilot-tf.sh plan`, then `apply`: zone, records, SES identity, MAIL FROM, receipt rule and buckets, SNS, SES user, tester identities, test bucket, certification role | `plan -detailed-exitcode` exits 0 | zone US$0.50; mail under US$0.01 (fact 17); test bucket under US$0.01 | R4, then R5 |
-| W3 | NS record `pilot.fbatchex.com` in 361248982964 | `dig +short NS pilot.fbatchex.com @1.1.1.1` names the new zone's servers | US$0.00 | R3 |
+| W2 | `pilot-tf.sh plan`, then `apply`: zone, records, SES identity, MAIL FROM, receipt rule and buckets, SNS, SES user, tester identities, test bucket, certification role. Before the apply, once per rollout, W2 journals whether `head-bucket` finds the test bucket and the mail bucket, and the active receipt rule set's name (or `None`) | `plan -detailed-exitcode` exits 0, and `terraform output` names the two buckets W2 journaled | zone US$0.50; mail under US$0.01 (fact 17); test bucket under US$0.01 | R4, then R5 |
+| W3 | NS record `pilot.fbatchex.com` in 361248982964. Before the `UPSERT`, once per rollout, W3 journals the parent's NS record as it was (or none); then the exact record it writes | `dig +short NS pilot.fbatchex.com @1.1.1.1` names the new zone's servers | US$0.00 | R3 |
 | W4 | none (SES checks) | `aws sesv2 get-email-identity --email-identity pilot.fbatchex.com`: `VerifiedForSendingStatus` true, DKIM `SUCCESS`, MAIL FROM `SUCCESS`; `aws ses describe-active-receipt-rule-set` names the rule | US$0.00 | none |
 | W5 | testers click the SES verification mail | `aws sesv2 get-email-identity` for each: verified | US$0.00 | R5 (the identities are in Terraform) |
-| W6 | SMTP key (section 5, steps 1-2) | the derived file exists, 0600 | US$0.00 | R2 |
+| W6 | SMTP key (section 5, steps 1-2). W6 lists the user's keys before and after `ses-smtp-key.sh` and journals the SHA-256 of each new key id, even when the script fails (never the id itself: the leak check looks for it in every file under `~/.config/fbx/`). A rerun whose SMTP file holds a journaled key that `list-access-keys` still lists `Active` makes no new key; an SMTP file holding a key this rollout did not make stops W6 for the operator | the derived file exists, 0600, and holds a journaled key | US$0.00 | R2 |
 | W7 | the denied-write simulation (check 4.7) | every `EvalDecision` is `explicitDeny` | US$0.00 | none |
 | W8 | `pilot-play.sh <commit>` with `phase=certification`, `FBX_PILOT_DOMAIN=pilot.fbatchex.com` | `dig +short pilot.fbatchex.com` equals the Elastic IP **before** the play starts Caddy; then `curl` gives `200` with `ssl_verify_result` 0 | US$0.00 | R1 |
 | W9 | Caddy asks Let's Encrypt for a certificate (inside W8) | as W8 | US$0.00 | none |
@@ -283,7 +289,16 @@ this record and nothing else to decide what this rollout did. `pilot-rollout.sh 
 rollback` runs R1 to R6 in order. R4 stops with exit 3 and the last retain-until date while a
 version is still locked; R5 stops with exit 1 and names the resources while state still holds
 them, since removing them from code is the operator's edit. A rerun after either picks up where it
-stopped.
+stopped. Records the steps journal (W2's buckets and rule set, W3's NS records, W6's key ids) are
+kept from the first run of a step, so a rerun never counts this rollout's own work as "there
+before". JSON records are kept canonical (sorted keys, the NS values sorted) and base64, so a
+journal line stays one flat line.
+
+**Every AWS read checks its exit status.** No listing is followed by `|| true`. Only the CLI's
+not-found answer means absent: `head-bucket` `An error occurred (404)`, `get-user`
+`(NoSuchEntity)`, `describe-images` `ImageNotFoundException` (pinned offline against a local stub
+with the real CLI, `spikes/22-aws-cli-absent-answers.txt`). Any other failure, such as a 403 or
+a timeout, fails the step, and rollback runs no later step.
 
 **Rollback, in this order.** Rollback may start after any failed step. Every R step first reads the
 record: if its W step never began, the step does nothing and its gate passes on the absent
@@ -292,15 +307,23 @@ resource, and the next step runs. No R step assumes a later W step ran.
 | Step | Undoes | Happened if | Undo | Gate (an absent resource passes) |
 |---|---|---|---|---|
 | R1 | W8 | the record has W8 `begin` | if the record's pre-W8 state shows `/opt/fbx/state` or `fbx_postgres` existed, **stop** with exit 1 and `R1: host state existed before rollout <id>; not wiped; the owner decides`, and run no later R step; else the **wipe** path of section 6, "Host state" | `systemctl is-active fbx-pilot` is not `active`; no `fbx_postgres` volume; no `/opt/fbx/state` |
-| R2 | W6 | the record has W6 `begin`, and `aws iam get-user --user-name fbx-pilot-ses-smtp` succeeds and `aws iam list-access-keys --user-name fbx-pilot-ses-smtp` lists a key; `~/.config/fbx/pilot-ses-smtp.yml` exists | section 5 step 5 for each key; `shred -u` the local file | no user, or a user with no key; no local file. Before R5: Terraform cannot delete a user that holds keys |
-| R3 | W3 | the record has W3 `begin`, and `aws --profile default route53 list-resource-record-sets --hosted-zone-id Z10157617EFPV9KWVD16` lists `pilot.fbatchex.com.` NS | `change-resource-record-sets` `DELETE` of that exact record | the listing has no such record, and `dig +short NS pilot.fbatchex.com @1.1.1.1` is empty after the TTL. Before R5, so the parent never points at a deleted zone |
-| R4 | the buckets made in W2 and the records written after W8 | the record has W2 `begin`, and `aws s3api head-bucket` succeeds on the test bucket or the mail bucket | make the receipt rule set inactive (`aws ses set-active-receipt-rule-set` with no name) if it is active; writers are already stopped (R1); wait for retention plus lifecycle; delete versions still locked only after their retention date with `aws s3api delete-object --version-id` | for each bucket: it does not exist, or `list-object-versions` shows 0 versions and 0 delete markers |
+| R2 | W6 | the record has a W6 `key` line, and `aws iam get-user --user-name fbx-pilot-ses-smtp` succeeds and `aws iam list-access-keys` lists a key whose id's SHA-256 the record holds | section 5 step 5 for each such key, and no other: a key this rollout did not make stays; `shred -u` the local file only if the key id in it is journaled | no user, or a user holding no journaled key; no local file holding a journaled key. Before R5: Terraform cannot delete a user that holds keys |
+| R3 | W3 | the record has a W3 `written` line | read the parent's NS record (`aws --profile default route53 list-resource-record-sets --hosted-zone-id Z10157617EFPV9KWVD16`); if it equals the record W3 wrote, `UPSERT` the journaled prior record, or `DELETE` it when there was none; if it already equals the prior, nothing; else **stop** with exit 1 and `R3: the NS record for pilot.fbatchex.com is not the one rollout <id> wrote; not changed; the owner decides` | the listing equals the prior record (none, or the record as it was), and with none `dig +short NS pilot.fbatchex.com @1.1.1.1` is empty after the TTL. Before R5, so the parent never points at a deleted zone |
+| R4 | the buckets made in W2 and the records written after W8 | the record has a W2 `before` line | if a bucket existed before W2, **stop** with exit 1 and `R4: <bucket> existed before rollout <id>; its versions are not deleted; the owner decides`, changing nothing; the receipt rule set: only if the active one is `fbx-pilot` and it was not active before W2, make the journaled prior one active again (`aws ses set-active-receipt-rule-set --rule-set-name <prior>`), or none (no name) if there was none; writers are already stopped (R1); delete markers at once; for each version, `head-object --version-id` gives its retain-until date; delete versions still locked only after it with `aws s3api delete-object --version-id` | for each bucket: `head-bucket` answers 404, or `list-object-versions` shows 0 versions and 0 delete markers; the active rule set is not `fbx-pilot` unless it was before W2 |
 | R5 | W2 (and W5, whose identities Terraform holds) | the record has W2 `begin`, and `pilot-tf.sh state list` names any resource this plan added | remove them from code; `pilot-tf.sh plan`, then `apply` | `pilot-tf.sh plan -detailed-exitcode` exits 0 and `state list` names none of them |
 | R6 | W1 | the record has W1 `begin`, and `aws ecr describe-images --image-ids imageTag=<commit>` succeeds in any of the four repositories | `aws ecr batch-delete-image` for that tag in each | `describe-images` fails with `ImageNotFoundException` in all four |
 
 W4, W7 and W9 write nothing this plan must undo: W4 and W7 are reads, and W9's certificate lives in
 `/opt/fbx/caddy`, which R1's host wipe leaves for the next play (a re-issue would count against
 Let's Encrypt's limits).
+
+Offline, `check/pilot_rollout_selftest.py` (in `check/pilot_deploy.sh`) runs the script against a
+fake `aws` and proves, each red without its code: B.5 `r4_stops_on_a_bucket_that_existed_before_w2`;
+B.6 `r3_restores_the_prior_delegation_and_stops_on_one_it_did_not_write`; B.7
+`an_aws_failure_that_is_not_not_found_fails_the_step` (403 on `head-bucket`, a failed
+`list-object-versions`, `head-object` or `get-user`, a failed `state list`, and before W2's apply);
+B.8 `w6_reuses_its_journaled_key_and_r2_revokes_only_journaled_keys`; B.9
+`r4_restores_the_prior_receipt_rule_set_and_leaves_another`.
 
 **Sum added: about US$0.55 a month.** If spike 3 forces `t3.medium`: plus US$15.18
 (US$0.0416 − US$0.0208, × 730 h).
@@ -349,6 +372,7 @@ inside it, the play's secret and invite tasks only).
 | 3.5 | `host_env_holds_1_day_in_certification_and_2557_in_production` | `pilot.yml:46` fixed |
 | 3.6 | `production_stack_has_no_faucet_and_refuses_key_create` (the image under `FBX_ENVIRONMENT=production`: `fbx-exchange key create` refused, `main.rs:87`; the faucet route is observed by the deployed smoke, 5.13, since offline it needs a whole running stack) | red if the phase setting fails to reach the exchange |
 | 3.7 | `wipe_leaves_neither_volume_nor_secrets_and_restart_keeps_both` (in the Debian container with Docker: a volume and a state directory, then each path) | no `pilot-wipe.sh` |
+| 3.8 | `unmarked_host_with_state_fails_closed_and_the_marker_comes_first` (each host runs Docker: no marker with secrets in `/opt/fbx/state`, no marker with `fbx_postgres`, and no marker with Docker down are each refused with no marker and no `host.env` written; a play that fails while making the secrets leaves the marker, and a production play then refuses that host) | secrets made before the marker; no guard |
 
 **Slice 4: Terraform** (`terraform test` on mock providers, as `tests/records.tftest.hcl`).
 
@@ -563,3 +587,4 @@ production access; the verifier, replication checks and production retention (se
 | 3.6's faucet route | it needs a whole running stack, so the deployed smoke observes it | slice 3 row 3.6; slice 5 row 5.13 |
 | Break 5.1 | `invites_enforced=false` leaves `compose.invites.yaml` out by a unit drop-in and adds `compose.pilot-open-registration.yaml`, which restates the exchange's environment with `!override`, less the invite setting. `!reset` cannot do it: with Compose v5.8.0, `FBX_REGISTRATION_INVITES: !reset null` drops the key from one file's merge but not after an earlier `!override`, as `compose.pilot.yaml` has (`spikes/20-compose-reset-after-override.txt`). Check 5.1b proves the overlay's environment is the unit's less that one key | `deploy/aws/ansible/pilot-phase.yml` |
 | Lost TOTP on a funded account (2026-11-24) | the `aal1` enrolment rule stays and no Rust changes; `totp` resets an identity with no account (L.2a) and refuses one with an account, naming `abandon` (L.2b); funded is read exactly from the key store, so no acknowledgement flag; the page note (2.6) and the runbook say a lost device on an open account means a new account; real money: issue #187. Build or buy: none, a guard on the key-store read `abandon` already makes | section 3 "Page"; section 6; slice 7; `deploy/aws/pilot-reset-identity.sh` |
+| Code review round 1 (2026-11-23), 6 findings, all taken | (1) the marker comes before any phase state, and an unmarked host with state fails closed; (2) R4 deletes versions only in buckets W2 journaled as absent before its apply; (3) only a confirmed not-found means absent; (4) R3 undoes only the NS record W3 wrote and restores the prior one; (5) W6 journals its key ids (as SHA-256) and reuses a working one, R2 revokes only those; (6) R4 restores the prior receipt rule set only if `fbx-pilot` is still the active one. Build or buy: searched for a rollback that undoes only what one run made; CloudFormation and CDK rollback cover their own stacks only, and tag-based cleanup (a run id tag) cannot mark an NS record in another account or a bucket that predates the run, so the journal in the existing script stays, hand-rolled | section 3 "Phase marker"; section 7; checks 3.8, B.5-B.9; `spikes/22-aws-cli-absent-answers.txt` |
