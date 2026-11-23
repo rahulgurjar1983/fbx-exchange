@@ -80,7 +80,16 @@ impl WriterError {
             Kind::Refused(detail, _) => Self {
                 kind: Kind::Refused(detail, Some(reason)),
             },
-            kind => Self { kind },
+            kind @ (Kind::Input(_)
+            | Kind::OutOfOrder(_)
+            | Kind::Stopped
+            | Kind::Replay(..)
+            | Kind::Io(_)
+            | Kind::Journal(_)
+            | Kind::Commit(_)
+            | Kind::Engine(_)
+            | Kind::Clear(_)
+            | Kind::Unexpected(_)) => Self { kind },
         }
     }
 
@@ -91,7 +100,16 @@ impl WriterError {
             Kind::Refused(detail, _) => {
                 Self::unexpected(format!("refused after a change: {detail}"))
             }
-            kind => Self { kind },
+            kind @ (Kind::Input(_)
+            | Kind::OutOfOrder(_)
+            | Kind::Stopped
+            | Kind::Replay(..)
+            | Kind::Io(_)
+            | Kind::Journal(_)
+            | Kind::Commit(_)
+            | Kind::Engine(_)
+            | Kind::Clear(_)
+            | Kind::Unexpected(_)) => Self { kind },
         }
     }
 
@@ -111,7 +129,16 @@ impl WriterError {
     pub(crate) fn noting(self, note: &str) -> Self {
         match self.kind {
             Kind::Replay(at, detail) => Self::replay(at, format!("{detail}; {note}")),
-            _ => self,
+            Kind::Input(_)
+            | Kind::Refused(..)
+            | Kind::OutOfOrder(_)
+            | Kind::Stopped
+            | Kind::Io(_)
+            | Kind::Journal(_)
+            | Kind::Commit(_)
+            | Kind::Engine(_)
+            | Kind::Clear(_)
+            | Kind::Unexpected(_) => self,
         }
     }
 
@@ -146,7 +173,16 @@ impl WriterError {
     pub fn refusal_detail(&self) -> Option<&str> {
         match &self.kind {
             Kind::Refused(detail, _) => Some(detail),
-            _ => None,
+            Kind::Input(_)
+            | Kind::OutOfOrder(_)
+            | Kind::Stopped
+            | Kind::Replay(..)
+            | Kind::Io(_)
+            | Kind::Journal(_)
+            | Kind::Commit(_)
+            | Kind::Engine(_)
+            | Kind::Clear(_)
+            | Kind::Unexpected(_) => None,
         }
     }
 
@@ -156,7 +192,16 @@ impl WriterError {
     pub const fn reason(&self) -> Option<Reason> {
         match self.kind {
             Kind::Refused(_, reason) => reason,
-            _ => None,
+            Kind::Input(_)
+            | Kind::OutOfOrder(_)
+            | Kind::Stopped
+            | Kind::Replay(..)
+            | Kind::Io(_)
+            | Kind::Journal(_)
+            | Kind::Commit(_)
+            | Kind::Engine(_)
+            | Kind::Clear(_)
+            | Kind::Unexpected(_) => None,
         }
     }
 
