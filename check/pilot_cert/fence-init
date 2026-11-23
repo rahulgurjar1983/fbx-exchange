@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+for node in /dev/sd* /dev/hd* /dev/vd* /dev/xvd* /dev/nvme* /dev/mmcblk* /dev/md* /dev/dm-* /dev/nbd* /dev/zram* /dev/sr*; do
+  if [ -e "$node" ] || [ -L "$node" ]; then rm -f "$node"; fi
+done
+exec /sbin/init

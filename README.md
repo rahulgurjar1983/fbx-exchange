@@ -503,7 +503,7 @@ each test binary and how many tests passed.
 | Request signing and host keys | `python3 -I check/fbx_request_selftest.py && check/host_key_selftest.sh` | two `PASS` lines |
 | The key page on the try host | `python3 -I check/try_page_selftest.py && python3 -I check/try_page_sync_selftest.py && python3 -I check/try_page.py` | every line `PASS` |
 | The pilot's network and custody node, offline, with a real Bitcoin Core | `check/pilot_node.sh` | every line `PASS` |
-| The pilot's certification custody instance, offline: its Terraform on mock providers (T.1-T.5) and the plan check on a recorded plan (T.6) | `check/pilot_cert.sh` | every line `PASS` |
+| The pilot's certification custody instance, offline: its Terraform on mock providers and the plan check on a recorded plan (T.1-T.6); its play's session guard and its testnet4 node play on a throwaway Ubuntu 24.04 host with a real Bitcoin Core (N.1-N.5) | `check/pilot_cert.sh` | every line `PASS` |
 | The pilot node's plan, in the pilot account | `AWS_PROFILE=fbx-pilot deploy/pilot/tf.sh plan`, then `AWS_PROFILE=fbx-pilot deploy/pilot/tf.sh show -json \| python3 -I check/pilot_node_plan.py` | `PASS`, with the resource count |
 | The try host | `python3 -I check/try_host_selftest.py`, `deploy/aws/tf.sh plan -detailed-exitcode`, `deploy/aws/play.sh <commit>` twice, then `python3 -I check/try_host.py cert.fbatchex.com <commit>` | `PASS`; plan exit 0; the second play `changed=0`; every line `PASS` |
 | The pilot's AWS records deployment and host stack, offline, with a real Kratos, Caddy and a Debian 13 test host | `check/pilot_deploy.sh`; the AWS proofs are in `docs/pilot-runbook.md` | every line `PASS` |

@@ -1,0 +1,326 @@
+import hashlib
+import json
+import os
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+PILOT = ROOT / "deploy" / "pilot"
+PLAY = "/repo/deploy/pilot-cert/ansible/node.yml"
+CACHE = Path(os.environ.get("FBX_CI_TOOLS", Path.home() / ".cache" / "fbx-ci")) / "downloads"
+INSTANCE = "i-0123456789abcdef0"
+OTHER_INSTANCE = "i-0fedcba9876543210"
+MOUNT = "/srv/bitcoin-testnet4"
+RUN_DIR = "/run/bitcoin-testnet4"
+COOKIE = f"{RUN_DIR}/rpc.cookie"
+USER = "bitcoin-testnet4"
+LABEL = "fbx-cert-data"
+DISK_NODES = re.compile(r"^(sd|hd|vd|xvd|nvme|mmcblk|md|dm-|nbd|zram|sr)")
+BOUND_S = 120
+results = []
+
+
+def fail(message):
+    sys.exit(f"FAIL: {message}")
+
+
+def check(number, name, problems):
+    results.append((number, name, problems))
+
+
+def docker(*args, check=True, timeout=600, stdin=None):
+    r = subprocess.run(["docker", *args], capture_output=True, text=True, timeout=timeout, check=False, input=stdin)
+    if check and r.returncode != 0:
+        fail(f"docker {args[0]} exited {r.returncode}: {r.stderr.strip()[-800:]}")
+    return r
+
+
+def fetch(url, name):
+    CACHE.mkdir(parents=True, exist_ok=True)
+    out = CACHE / name
+    if not out.is_file():
+        part = out.with_suffix(out.suffix + ".part")
+        for attempt in range(5):
+            try:
+                with urllib.request.urlopen(url, timeout=120) as r, open(part, "wb") as f:
+                    shutil.copyfileobj(r, f)
+                break
+            except OSError as e:
+                if attempt == 4:
+                    fail(f"could not download {url}: {e}")
+                time.sleep(10)
+        os.replace(part, out)
+    return out
+
+
+def volume(n):
+    return f"vol-{n:017x}"
+
+
+def serial(volume_id):
+    return volume_id.replace("-", "")
+
+
+class Host:
+    def __init__(self, run, image):
+        self.name = f"{run}-node"
+        self.loops = []
+        docker("run", "-d", "--name", self.name, "--privileged", "--cgroupns=private", "--tmpfs", "/run", "--tmpfs", "/run/lock",
+               "-v", f"{ROOT}:/repo:ro", image)
+        up = self.sh(f"for i in $(seq 1 {BOUND_S}); do s=$(systemctl is-system-running 2>/dev/null || true); "
+                     "case $s in running|degraded) echo $s; exit 0 ;; esac; sleep 1; done; systemctl list-jobs; exit 1", check=False, timeout=BOUND_S + 30)
+        if up.returncode != 0:
+            fail(f"systemd did not come up in the Ubuntu 24.04 test host: {(up.stdout + up.stderr)[-800:]}")
+        nodes = [n for n in self.sh("ls /dev").stdout.split() if DISK_NODES.match(n)]
+        if nodes:
+            fail(f"the test host still sees the build machine's disks {nodes}; the fence did not hold, nothing was run")
+
+    def sh(self, script, check=True, timeout=600, stdin=None):
+        r = docker("exec", "-i", self.name, "bash", "-euo", "pipefail", "-c", script, check=False, timeout=timeout, stdin=stdin)
+        if check and r.returncode != 0:
+            fail(f"{self.name}: {script[:100]!r} exited {r.returncode}: {(r.stdout + r.stderr)[-800:]}")
+        return r
+
+    def seed(self):
+        pins = json.loads((PILOT / "ansible" / "pins.json").read_text())
+        release = f"/var/cache/fbx/bitcoin-{pins['bitcoin_version']}"
+        self.sh(f"install -d -m 0755 /var/cache/fbx {release} /opt/fbx /etc/fbx-test /var/lib/fbx-test")
+        tarball = f"bitcoin-{pins['bitcoin_version']}-{pins['bitcoin_platform']}.tar.gz"
+        files = {tarball: fetch(f"{pins['bitcoin_release_url']}/{tarball}", tarball)}
+        for name in ("SHA256SUMS", "SHA256SUMS.asc"):
+            files[name] = fetch(f"{pins['bitcoin_release_url']}/{name}", f"bitcoin-{pins['bitcoin_version']}-{name}")
+        for name, path in files.items():
+            docker("cp", "-L", str(path), f"{self.name}:{release}/{name}")
+        verify = fetch(pins["verify_py_url"], f"verify-binaries-{pins['verify_py_commit']}.py")
+        if hashlib.sha256(verify.read_bytes()).hexdigest() != pins["verify_py_sha256"]:
+            fail(f"{verify} does not have the pinned SHA-256")
+        docker("cp", "-L", str(verify), f"{self.name}:/opt/fbx/verify.py")
+        fake_aws = (
+            "#!/bin/sh\n"
+            "echo \"aws $*\" >> /var/lib/fbx-test/aws.calls\n"
+            "case \"$*\" in\n"
+            "  'ec2 describe-volumes '*) cat /etc/fbx-test/attached ;;\n"
+            "  *) echo \"the test's aws does not answer $*\" >&2; exit 2 ;;\n"
+            "esac\n"
+        )
+        self.sh("cat > /usr/local/bin/aws; chmod 755 /usr/local/bin/aws", stdin=fake_aws)
+        self.sh("printf '[cert_custody]\\nlocalhost ansible_connection=local ansible_python_interpreter=/usr/bin/python3\\n' > /etc/fbx-test/inventory")
+
+    def disk(self, label, links, fs_label=None):
+        label = re.sub(r"[^a-z0-9]+", "-", label)
+        self.sh(f"truncate -s 96M /var/lib/fbx-test/{label}.img")
+        loop = self.sh(f"losetup -f --show /var/lib/fbx-test/{label}.img").stdout.strip()
+        if not re.fullmatch(r"/dev/loop\d+", loop):
+            fail(f"losetup gave {loop!r}")
+        self.loops.append(loop)
+        if fs_label:
+            self.sh(f"mkfs.ext4 -q -L {fs_label} {loop}")
+        base = loop.rsplit("/", 1)[1]
+        rule = "".join(f'KERNEL=="{base}", SYMLINK+="{link}"\n' for link in links)
+        self.sh(f"cat > /etc/udev/rules.d/90-fbx-test-{label}.rules", stdin=rule)
+        self.sh(f"udevadm control --reload && udevadm trigger --action=add --settle /sys/class/block/{base}")
+        for link in links:
+            got = self.sh(f"readlink -f /dev/{link}", check=False).stdout.strip()
+            if got != loop:
+                fail(f"udev did not make /dev/{link} for {loop}: {got!r}")
+        return loop
+
+    def fingerprint(self, loop):
+        r = self.sh(f"head -c 8M {loop} | sha256sum; blkid -p -o export {loop} || true")
+        return r.stdout
+
+    def play(self, volume_id, attached, connect="0"):
+        self.sh("cat > /etc/fbx-test/attached", stdin=json.dumps(attached))
+        extra = {"data_volume_id": volume_id, "cert_instance_id": INSTANCE}
+        if connect is not None:
+            extra["bitcoin_connect"] = connect
+        r = docker("exec", self.name, "ansible-playbook", "-i", "/etc/fbx-test/inventory", PLAY, "-e", json.dumps(extra),
+                   "--skip-tags", "timesync,cloudwatch", check=False, timeout=1800)
+        return r.returncode, r.stdout + r.stderr
+
+    def detach(self):
+        docker("exec", self.name, "systemctl", "stop", "bitcoind-testnet4.service", "srv-bitcoin\\x2dtestnet4.mount", check=False, timeout=300)
+        for loop in reversed(self.loops):
+            docker("exec", self.name, "losetup", "-d", loop, check=False)
+
+
+def recap_changed(out):
+    m = re.search(r"^localhost\s+:\s+ok=\d+\s+changed=(\d+)\s+unreachable=0\s+failed=0", out, re.M)
+    return int(m.group(1)) if m else None
+
+
+def refused_before_mkfs(host, label, volume_id, links, said, fs_label=None, attached=None, decoy=None):
+    loops = [host.disk(label + f"-{i}", group, fs_label) for i, group in enumerate(links)] if links else []
+    before = {loop: host.fingerprint(loop) for loop in loops + ([decoy] if decoy else [])}
+    rc, out = host.play(volume_id, attached if attached is not None else [INSTANCE])
+    problems = []
+    if rc == 0:
+        problems.append(f"{label}: the play exited 0")
+    if said not in out:
+        problems.append(f"{label}: the play did not say {said!r}: {out[-700:]}")
+    if "TASK [A blank data volume gets ext4" in out:
+        problems.append(f"{label}: the play reached mkfs")
+    for loop, print_ in before.items():
+        if host.fingerprint(loop) != print_:
+            problems.append(f"{label}: {loop} changed")
+    if host.sh(f"findmnt -n {MOUNT}", check=False).returncode == 0:
+        problems.append(f"{label}: {MOUNT} is mounted")
+    return problems
+
+
+def volume_cases(host):
+    decoy = host.disk("decoy", ["sdf", "xvdf"])
+    problems = []
+    v = volume(1)
+    problems += refused_before_mkfs(host, "a disk with a file system", v, [[f"disk/by-id/nvme-Amazon_Elastic_Block_Store_{serial(v)}"]],
+                                    "holds", fs_label="other", decoy=decoy)
+    v = volume(2)
+    problems += refused_before_mkfs(host, "a missing link", v, [], f"nvme-Amazon_Elastic_Block_Store_{serial(v)} is missing", decoy=decoy)
+    v = volume(3)
+    problems += refused_before_mkfs(host, "two links", v, [[f"disk/by-id/nvme-Amazon_Elastic_Block_Store_{serial(v)}"], [f"disk/by-id/nvme-Amazon_Elastic_Block_Store_{serial(v)}_1"]],
+                                    "name 2 devices", decoy=decoy)
+    v = volume(4)
+    problems += refused_before_mkfs(host, "attached to another instance", v, [[f"disk/by-id/nvme-Amazon_Elastic_Block_Store_{serial(v)}"]],
+                                    "TASK [AWS says the data volume is attached to this instance]", attached=[OTHER_INSTANCE], decoy=decoy)
+    v = volume(5)
+    right = host.disk("right", [f"disk/by-id/nvme-Amazon_Elastic_Block_Store_{serial(v)}", f"disk/by-id/nvme-Amazon_Elastic_Block_Store_{serial(v)}_1"])
+    decoy_before = host.fingerprint(decoy)
+    rc, out = host.play(v, [INSTANCE])
+    if rc != 0:
+        problems.append(f"the right case: the play exited {rc}: {out[-1500:]}")
+    else:
+        probe = host.sh(f"blkid -p -o export {right}").stdout
+        if "TYPE=ext4" not in probe or f"LABEL={LABEL}" not in probe:
+            problems.append(f"the right case: the volume holds {probe!r}, not ext4 {LABEL}")
+        mount = host.sh(f"findmnt -n -o SOURCE,OPTIONS {MOUNT}", check=False).stdout.split()
+        if len(mount) != 2 or mount[0] != right or not {"noatime", "nodev", "nosuid", "noexec"} <= set(mount[1].split(",")):
+            problems.append(f"the right case: {MOUNT} is {mount}, not {right} with noatime,nodev,nosuid,noexec")
+        if host.fingerprint(decoy) != decoy_before:
+            problems.append("the right case: the decoy /dev/sdf, a blank disk no link names, changed")
+    check("N.3", "the_play_formats_only_the_volume_named_by_id", problems)
+    return rc == 0, out
+
+
+def cli(host, *args, check=True):
+    return host.sh(f"runuser -u {USER} -- /usr/local/bin/bitcoin-cli -datadir={MOUNT} {' '.join(args)}", check=check, timeout=300)
+
+
+def node_listens(host):
+    problems = []
+    cli(host, "-rpcwait", "-rpcwaittimeout=120", "getblockchaininfo", check=False)
+    info = cli(host, "getblockchaininfo", check=False)
+    if info.returncode != 0:
+        check("N.1", "node_listens_only_on_loopback_48332", [f"the node does not answer RPC: {(info.stdout + info.stderr)[-500:]}"])
+        return
+    got = json.loads(info.stdout)
+    if got.get("chain") != "testnet4" or got.get("pruned") is not True:
+        problems.append(f"the node is not a pruned testnet4 node: {got}")
+    if host.sh("systemctl is-active bitcoind-testnet4", check=False).stdout.strip() != "active":
+        problems.append("bitcoind-testnet4.service is not active")
+    pid = host.sh("systemctl show -p MainPID --value bitcoind-testnet4").stdout.strip()
+    listen = host.sh("ss -Htlnp").stdout.splitlines()
+    mine = sorted(line.split()[3] for line in listen if f"pid={pid}," in line)
+    if mine != ["127.0.0.1:48332"]:
+        problems.append(f"bitcoind listens on {mine}, not 127.0.0.1:48332 alone")
+    if any(":48333" in line.split()[3] for line in listen):
+        problems.append("something listens for testnet4 peers on 48333")
+    host.sh("systemctl start fbx-node-measure-testnet4.service", check=False)
+    line = host.sh("tail -n 1 /var/log/fbx-node-testnet4/measure.jsonl", check=False).stdout.strip()
+    try:
+        measured = json.loads(line)
+    except json.JSONDecodeError:
+        measured = {}
+    if measured.get("chain") != "testnet4" or set(measured.get("du_bytes", {})) != {"blocks", "chainstate", "indexes"}:
+        problems.append(f"the hourly measurement did not read the testnet4 node and its chain directories: {line!r}")
+    if host.sh("systemctl is-enabled fbx-node-measure-testnet4.timer bitcoind-testnet4.service", check=False).stdout.split() != ["enabled", "enabled"]:
+        problems.append("the node or its measurement timer is not enabled at boot")
+    check("N.1", "node_listens_only_on_loopback_48332", problems)
+
+
+def cookie_only(host):
+    problems = []
+    stat = host.sh(f"stat -c '%a %U %G' {COOKIE} {RUN_DIR} {MOUNT}", check=False).stdout.splitlines()
+    want = [f"640 {USER} {USER}", f"750 {USER} {USER}", f"750 {USER} {USER}"]
+    if stat != want:
+        problems.append(f"the cookie, its directory and the datadir are {stat}, not {want}")
+    host.sh(f"id fbx-probe >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin -G {USER} fbx-probe")
+    readable = host.sh(f"runuser -u fbx-probe -- find {MOUNT} {RUN_DIR} -type f -readable 2>/dev/null || true").stdout.split()
+    if readable != [COOKIE]:
+        problems.append(f"a member of the {USER} group reads {readable}, not the cookie alone")
+    readable = host.sh(f"runuser -u nobody -- find {MOUNT} {RUN_DIR} -readable 2>/dev/null || true").stdout.split()
+    if readable:
+        problems.append(f"another user reads {readable}")
+    conf = host.sh(f"stat -c '%a %U' {MOUNT}/bitcoin.conf", check=False).stdout.strip()
+    if conf != f"400 {USER}":
+        problems.append(f"bitcoin.conf is {conf!r}, not 400 {USER}")
+    check("N.2", "cookie_is_group_readable_and_nothing_else_is", problems)
+
+
+def second_run(host, first_ok):
+    problems = []
+    if not first_ok:
+        problems.append("the first right run failed, so there is nothing to repeat")
+    else:
+        rc, out = host.play(volume(5), [INSTANCE])
+        changed = recap_changed(out)
+        if rc != 0 or changed != 0:
+            problems.append(f"a second run exited {rc} with changed={changed}: {out[-1500:]}")
+    check("N.5", "a_second_run_changes_nothing", problems)
+
+
+def build(run):
+    tag = f"{run}-ubuntu"
+    r = subprocess.run(["docker", "build", "-q", "-t", tag, "--build-context", f"requirements={ROOT / 'check'}", str(ROOT / "check" / "pilot_cert")],
+                       capture_output=True, text=True, timeout=3600, check=False)
+    if r.returncode != 0:
+        fail(f"the Ubuntu 24.04 test host did not build: {r.stderr[-1500:]}")
+    return tag
+
+
+def main():
+    if shutil.which("docker") is None:
+        fail("docker is required")
+    if not Path(ROOT / PLAY.removeprefix("/repo/")).is_file():
+        fail(f"{PLAY.removeprefix('/repo/')} is missing")
+    run = f"fbx-test-{time.strftime('%Y%m%dt%H%M%Sz', time.gmtime())}-{secrets.token_hex(4)}"
+    image = None
+    host = None
+    try:
+        image = build(run)
+        host = Host(run, image)
+        host.seed()
+        ok, _ = volume_cases(host)
+        if ok:
+            node_listens(host)
+            cookie_only(host)
+        else:
+            check("N.1", "node_listens_only_on_loopback_48332", ["the right volume case failed, so no node ran"])
+            check("N.2", "cookie_is_group_readable_and_nothing_else_is", ["the right volume case failed, so no node ran"])
+        second_run(host, ok)
+    finally:
+        if host is not None:
+            host.detach()
+        names = docker("ps", "-aq", "--filter", f"name=^{run}-", check=False).stdout.split()
+        if names:
+            docker("rm", "-f", "-v", *names, check=False, timeout=300)
+        if image:
+            docker("image", "rm", image, check=False)
+    failed = 0
+    for number, name, problems in sorted(results):
+        if problems:
+            failed += 1
+            print(f"FAIL {number} {name}: {'; '.join(problems)}")
+        else:
+            print(f"PASS {number} {name}")
+    if failed or len(results) != 4:
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

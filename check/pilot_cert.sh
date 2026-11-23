@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 shopt -s inherit_errexit
-for tool in terraform shellcheck python3; do
+for tool in terraform ansible-playbook shellcheck python3 git ssh-keygen curl dpkg-deb sha256sum docker; do
   command -v "$tool" >/dev/null || { echo "$tool is required" >&2; exit 1; }
 done
 root="$(cd "$(dirname "$0")/.." && pwd)"
 cert="$root/deploy/pilot-cert"
 module="$cert/terraform"
-for path in "$module" "$cert/tf.sh" "$root/check/pilot_cert_plan.py"; do
+for path in "$module" "$cert/tf.sh" "$root/check/pilot_cert_plan.py" "$cert/play.sh" "$cert/ansible/node.yml"; do
   [ -e "$path" ] || { echo "FAIL: ${path#"$root"/} is missing" >&2; exit 1; }
 done
 offline=(env -u TF_DATA_DIR -u AWS_PROFILE -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY -u AWS_SESSION_TOKEN -u AWS_REGION -u AWS_DEFAULT_REGION
@@ -137,5 +137,82 @@ for extra in "apply -auto-approve" "apply other.plan" "show other.plan" "plan -o
 done
 echo "PASS: deploy/pilot-cert/tf.sh refuses another account before anything else, plans into its saved plan with the owner's tfvars, applies and shows only that plan, refuses destroy and any other plan file, and keeps Terraform's data owner-only"
 
-shellcheck "$cert/tf.sh" "$root/check/pilot_cert.sh"
-echo "PASS: shellcheck deploy/pilot-cert/tf.sh check/pilot_cert.sh"
+ansible-playbook --syntax-check -i localhost, "$cert/ansible/node.yml" >/dev/null
+echo "PASS: ansible-playbook --syntax-check deploy/pilot-cert/ansible/node.yml"
+
+smp_url=https://s3.amazonaws.com/session-manager-downloads/plugin/1.2.896.0/ubuntu_64bit/session-manager-plugin.deb
+smp_sha=53f51fcc67314a4bf85888a38a3967cd41f8d0f28a60a9469a63acf935ba713e
+downloads="${FBX_CI_TOOLS:-$HOME/.cache/fbx-ci}/downloads"
+mkdir -p "$downloads"
+smp_deb="$downloads/session-manager-plugin-1.2.896.0.deb"
+[ -f "$smp_deb" ] || { curl -sSfL --retry 10 --retry-all-errors -o "$smp_deb.part" "$smp_url" && mv "$smp_deb.part" "$smp_deb"; }
+echo "$smp_sha  $smp_deb" | sha256sum -c --quiet - || { rm -f "$smp_deb"; echo "FAIL: $smp_url does not have the pinned SHA-256" >&2; exit 1; }
+dpkg-deb -x "$smp_deb" "$fake/smp"
+ln -s "$fake/smp/usr/local/sessionmanagerplugin/bin/session-manager-plugin" "$fake/bin/session-manager-plugin"
+cat > "$fake/bin/terraform" <<'FAKE'
+#!/usr/bin/env bash
+printf 'terraform %s\n' "$*" >> "$FAKE_LOG"
+case "$*" in
+  *" output -raw region") echo us-east-1 ;;
+  *" output -raw cert_custody_instance_id") echo "$FAKE_INSTANCE" ;;
+  *" output -raw data_volume_id") echo vol-0aaaaaaaaaaaaaaaa ;;
+esac
+FAKE
+cat > "$fake/bin/aws" <<'FAKE'
+#!/usr/bin/env bash
+printf 'aws %s\n' "$*" >> "$FAKE_LOG"
+case "$*" in
+  "sts get-caller-identity --query Account --output text") echo 688090942172 ;;
+  "ec2 describe-instances "*) echo "$FAKE_DESCRIBE" ;;
+  "ec2 get-console-output "*) exit 1 ;;
+  *) exit 2 ;;
+esac
+FAKE
+cat > "$fake/bin/ssh" <<'FAKE'
+#!/usr/bin/env bash
+printf 'ssh %s\n' "$*" >> "$FAKE_LOG"
+for arg in "$@"; do
+  case "$arg" in UserKnownHostsFile=*) printf '%s %s\n' "$FAKE_INSTANCE" "$(cut -d' ' -f1,2 "$FAKE_HOST_PUB")" > "${arg#UserKnownHostsFile=}" ;; esac
+done
+FAKE
+cat > "$fake/bin/ansible-playbook" <<'FAKE'
+#!/usr/bin/env bash
+printf 'ansible-playbook %s\n' "$*" >> "$FAKE_LOG"
+FAKE
+chmod +x "$fake/bin/"*
+ssh-keygen -q -t ed25519 -N '' -f "$fake/hostkey"
+mkdir -p "$fake/repo/deploy/pilot-cert/ansible" "$fake/repo/deploy/aws"
+cp "$cert/play.sh" "$cert/tf.sh" "$fake/repo/deploy/pilot-cert/"
+cp "$root/deploy/aws/host-key.sh" "$fake/repo/deploy/aws/"
+touch "$fake/repo/deploy/pilot-cert/ansible/node.yml"
+git -C "$fake/repo" init -q
+git -C "$fake/repo" add -A
+git -C "$fake/repo" -c user.name=check -c user.email=check@example.invalid commit -q -m copy
+commit="$(git -C "$fake/repo" rev-parse HEAD)"
+good="i-0123456789abcdef0 fbx-pilot-cert-custody subnet-037f5520da25bd279 running"
+playing() { env PATH="$fake/bin:$PATH" FAKE_LOG="$fake/log" FAKE_INSTANCE="$1" FAKE_DESCRIBE="$2" FAKE_HOST_PUB="$fake/hostkey.pub" FBX_PILOT_CONFIG="$fake/config" FBX_TRY_KEY_WAIT=5 FBX_TRY_KEY_EVERY=1 bash "$fake/repo/deploy/pilot-cert/play.sh" "$commit"; }
+for case in "i-011bee10bcf21df2a|i-011bee10bcf21df2a fbx-pilot-custody subnet-0977919a4dcb0a936 running|is the mainnet node's instance" \
+  "i-0123456789abcdef0|i-0123456789abcdef0 fbx-pilot-exchange subnet-037f5520da25bd279 running|is tagged Name=fbx-pilot-exchange, not fbx-pilot-cert-custody" \
+  "i-0123456789abcdef0|i-0123456789abcdef0 fbx-pilot-cert-custody subnet-0977919a4dcb0a936 running|is in subnet-0977919a4dcb0a936, not the exchange host's subnet-037f5520da25bd279" \
+  "i-0123456789abcdef0|i-0123456789abcdef0 None subnet-037f5520da25bd279 running|is tagged Name=None"; do
+  IFS='|' read -r instance described said <<<"$case"
+  : > "$fake/log"
+  if playing "$instance" "$described" > "$fake/out" 2>&1; then cat "$fake/out"; echo "FAIL N.4: play.sh went on for $described" >&2; exit 1; fi
+  grep -qF "refused: $instance $said" "$fake/out" || { cat "$fake/out"; echo "FAIL N.4: play.sh did not say $instance $said" >&2; exit 1; }
+  if grep -q '^ssh \|^ansible-playbook \|^aws ssm \|^aws ec2 get-console-output ' "$fake/log"; then cat "$fake/log"; echo "FAIL N.4: play.sh opened a session for $described" >&2; exit 1; fi
+  if [ "$instance" = i-011bee10bcf21df2a ] && grep -q '^aws ec2 ' "$fake/log"; then cat "$fake/log"; echo "FAIL N.4: play.sh called EC2 about the mainnet instance" >&2; exit 1; fi
+done
+: > "$fake/log"
+printf '%s %s\n' i-0123456789abcdef0 "$(cut -d' ' -f1,2 "$fake/hostkey.pub")" > "$fake/config/pilot-cert-known_hosts"
+playing i-0123456789abcdef0 "$good" > "$fake/out" 2>&1 || { cat "$fake/out" "$fake/log"; echo "FAIL N.4: play.sh refused the certification custody instance" >&2; exit 1; }
+grep -qxF "aws ec2 describe-instances --region us-east-1 --instance-ids i-0123456789abcdef0 --query Reservations[0].Instances[0].[InstanceId, Tags[?Key=='Name'] | [0].Value, SubnetId, State.Name] --output text" "$fake/log" \
+  || { cat "$fake/log"; echo "FAIL N.4: play.sh did not read the instance's tag and subnet from EC2 before the session" >&2; exit 1; }
+grep -qF 'ProxyCommand=aws ssm start-session --region us-east-1 --target %h --document-name AWS-StartSSHSession' "$fake/log" || { cat "$fake/log"; echo "FAIL N.4: play.sh did not reach the instance through Session Manager" >&2; exit 1; }
+grep -qF '/deploy/pilot-cert/ansible/node.yml -e {"data_volume_id":"vol-0aaaaaaaaaaaaaaaa","cert_instance_id":"i-0123456789abcdef0"}' "$fake/log" \
+  || { cat "$fake/log"; echo "FAIL N.4: play.sh did not pass the module's volume and instance to the play" >&2; exit 1; }
+echo "PASS N.4 the_play_refuses_the_mainnet_instance_id: play.sh refuses i-011bee10bcf21df2a by literal before any EC2 call, and an instance tagged otherwise, untagged or in another subnet before any session; the certification custody instance reaches the play with this module's volume and instance"
+
+python3 -I "$root/check/pilot_cert_play.py"
+
+shellcheck "$cert/tf.sh" "$cert/play.sh" "$root/check/pilot_cert.sh" "$root/check/pilot_cert/fence-init"
+echo "PASS: shellcheck deploy/pilot-cert/tf.sh deploy/pilot-cert/play.sh check/pilot_cert.sh check/pilot_cert/fence-init"
