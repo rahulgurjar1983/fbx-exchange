@@ -603,3 +603,5 @@ writes fail `AccessDenied`. Row 1 showed the operator alone sets and releases ho
 - Never run `terraform destroy` expecting the buckets to go: retention outlives the stack, and
   `prevent_destroy` refuses the plan.
 - Keep the row evidence (keys, versions, answers, job ID and report) with the pilot records.
+- A test journal that ran with `FBX_BACKUP_POSITION=primary` is never recovered from backup: a
+  region loss ends it (spec 1c, 'The recovery cut').
