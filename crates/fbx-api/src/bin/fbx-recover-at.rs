@@ -829,7 +829,7 @@ async fn settle(
 
 #[cfg(test)]
 mod tests {
-    use super::{Identity, one_writable_server};
+    use super::{Identity, lease_connection_reaches_the_proof, one_writable_server};
 
     fn primary() -> Identity {
         Identity {
@@ -882,6 +882,33 @@ mod tests {
             let refused = one_writable_server(admin, journal);
             assert!(
                 refused.as_ref().is_err_and(|why| why.contains("standby")),
+                "{refused:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_lease_connection_with_the_proved_launch_record_is_accepted() {
+        let proof = primary();
+        assert_eq!(
+            lease_connection_reaches_the_proof(&proof, proof.launch.clone()),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn a_lease_connection_with_another_launch_record_is_refused_naming_the_epoch() {
+        let proof = primary();
+        for launch in [
+            Some((vec![1; 16], vec![3; 32])),
+            Some((vec![4; 16], vec![2; 32])),
+            None,
+        ] {
+            let refused = lease_connection_reaches_the_proof(&proof, launch);
+            assert!(
+                refused
+                    .as_ref()
+                    .is_err_and(|why| why.contains("lease epoch") && why.contains("advanced")),
                 "{refused:?}"
             );
         }
