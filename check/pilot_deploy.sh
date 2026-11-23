@@ -254,4 +254,6 @@ if as 361248982964 bash "$copy/pilot-iam-check.sh" > "$fake/out" 2>&1; then echo
 echo "PASS: pilot-iam-check.sh passes only when both cross writes are explicitly denied with each bucket's policy and the certification role pulls the four repositories alone, and names what failed"
 
 shellcheck "$aws/pilot-tf.sh" "$aws/pilot-play.sh" "$aws/push-images.sh" "$aws/pilot-iam-check.sh" "$aws/ses-smtp-key.sh" "$aws/pilot-rollout.sh" "$root/check/pilot_deploy.sh"
-echo "PASS: shellcheck pilot-tf.sh pilot-play.sh push-images.sh pilot-iam-check.sh ses-smtp-key.sh pilot-rollout.sh pilot_deploy.sh"
+shellcheck -e SC2034 "$aws/pilot-kratos-admin.sh"
+shellcheck -e SC1091,SC2154 "$aws/pilot-smoke-invite.sh" "$aws/pilot-smoke-cleanup.sh" "$aws/pilot-reset-identity.sh"
+echo "PASS: shellcheck pilot-tf.sh pilot-play.sh push-images.sh pilot-iam-check.sh ses-smtp-key.sh pilot-rollout.sh pilot_deploy.sh, and the host's pilot-kratos-admin.sh, pilot-smoke-invite.sh, pilot-smoke-cleanup.sh and pilot-reset-identity.sh"
