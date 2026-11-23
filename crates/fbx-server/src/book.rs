@@ -19,6 +19,9 @@ use crate::ledgers::{
 };
 use crate::writer::{Markets, RULE_VERSION, Request};
 
+#[cfg(test)]
+mod tests;
+
 /// The final answer to a request that waited for an outcome (spec 1 rule 4).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Final {
@@ -642,11 +645,7 @@ impl Book {
             let amount = units(&identity).ok_or_else(|| {
                 WriterError::unexpected("a credit past 2^126 that admission took")
             })?;
-            match asset {
-                Asset::Btc => self.engine.credit_btc(user, amount),
-                _ => self.engine.credit_usdt(user, amount),
-            }
-            .map_err(|r| WriterError::unexpected(format!("a credit the engine refused: {r:?}")))?;
+            credit_user(&mut self.engine, user, asset, amount, "a deposit credit")?;
             self.balances(&before, tx, false)?;
         }
         let kind = new.kind;
@@ -979,13 +978,7 @@ impl Book {
             if owed == 0 {
                 continue;
             }
-            let paid = match asset {
-                Asset::Btc => self.engine.take_btc(account, owed),
-                _ => self.engine.take_usdt(account, owed),
-            }
-            .map_err(|r| {
-                WriterError::unexpected(format!("a repayment the engine refused: {r:?}"))
-            })?;
+            let paid = take_user(&mut self.engine, account, asset, owed, "a repayment")?;
             ledgers.set_debt(account, asset, owed.saturating_sub(paid));
         }
         self.engine.set_frozen(account, ledgers.owes(account));
@@ -1009,10 +1002,9 @@ impl Book {
                 owed: self.debts(*account),
                 held: self.holds(*account),
             };
-            for (i, asset) in [Asset::Btc, Asset::Usdt].into_iter().enumerate() {
-                let (was, was_reserved) = old.side(i)?;
-                let (is, reserved) = new.side(i)?;
-                let (was_held, now_held) = (old.held[i], new.held[i]);
+            for asset in [Asset::Btc, Asset::Usdt] {
+                let (was, was_reserved, was_held) = old.side(asset)?;
+                let (is, reserved, now_held) = new.side(asset)?;
                 if (was, was_reserved, was_held) == (is, reserved, now_held) {
                     continue;
                 }
@@ -1085,7 +1077,8 @@ impl Book {
         let available = match rail_asset(rail) {
             _ if !known => 0,
             Some(Asset::Btc) => self.engine.funds(account).btc_available,
-            _ => self.engine.funds(account).usdt_available,
+            Some(Asset::Usdt) => self.engine.funds(account).usdt_available,
+            Some(Asset::Eth | Asset::Trx) | None => 0,
         };
         let day = utc_day(tx.time);
         let asset = self
@@ -1108,11 +1101,13 @@ impl Book {
             .push(Some(account), Body::Custody(event.clone()))
             .map_err(WriterError::refused)?;
         let before = self.funds([account]);
-        let taken = match asset {
-            Asset::Btc => self.engine.take_btc(account, amount),
-            _ => self.engine.take_usdt(account, amount),
-        }
-        .map_err(|r| WriterError::unexpected(format!("a hold the engine refused: {r:?}")))?;
+        let taken = take_user(
+            &mut self.engine,
+            account,
+            asset,
+            amount,
+            "a withdrawal hold",
+        )?;
         if taken != amount {
             return Err(WriterError::unexpected(
                 "a hold above the account's available",
@@ -1328,11 +1323,13 @@ impl Book {
             .ledgers_mut()?
             .paid(id, occurrence, landing, position)
             .map_err(WriterError::after_change)?;
-        let taken = match settles.asset {
-            Asset::Btc => self.engine.take_btc(account, amount),
-            _ => self.engine.take_usdt(account, amount),
-        }
-        .map_err(|r| WriterError::unexpected(format!("a paid-twice the engine refused: {r:?}")))?;
+        let taken = take_user(
+            &mut self.engine,
+            account,
+            settles.asset,
+            amount,
+            "a paid-twice",
+        )?;
         let ledgers = self.ledgers_mut()?;
         let owed = ledgers
             .debt(account, settles.asset)
@@ -1434,11 +1431,13 @@ impl Book {
             .ledgers_mut()?
             .unpaid(id, attempt, occurrence, position)
             .map_err(WriterError::after_change)?;
-        match settles.asset {
-            Asset::Btc => self.engine.credit_btc(account, settles.amount),
-            _ => self.engine.credit_usdt(account, settles.amount),
-        }
-        .map_err(|r| WriterError::unexpected(format!("a reversal the engine refused: {r:?}")))?;
+        credit_user(
+            &mut self.engine,
+            account,
+            settles.asset,
+            settles.amount,
+            "a paid-twice reversal",
+        )?;
         self.balances(&before, tx, false)?;
         self.house_block(tx, settles)?;
         Ok(position)
@@ -1475,13 +1474,13 @@ impl Book {
             .ledgers_mut()?
             .failed(id, occurrence, proof, network_fee, position)
             .map_err(WriterError::after_change)?;
-        match settles.asset {
-            Asset::Btc => self.engine.credit_btc(account, hold),
-            _ => self.engine.credit_usdt(account, hold),
-        }
-        .map_err(|r| {
-            WriterError::unexpected(format!("a released hold the engine refused: {r:?}"))
-        })?;
+        credit_user(
+            &mut self.engine,
+            account,
+            settles.asset,
+            hold,
+            "a failure's released hold",
+        )?;
         self.balances(&before, tx, false)?;
         self.house_block(tx, settles)?;
         Ok(position)
@@ -1511,11 +1510,13 @@ impl Book {
             .ledgers_mut()?
             .unfailed(id, occurrence, position)
             .map_err(WriterError::after_change)?;
-        let taken = match settles.asset {
-            Asset::Btc => self.engine.take_btc(account, hold),
-            _ => self.engine.take_usdt(account, hold),
-        }
-        .map_err(|r| WriterError::unexpected(format!("a hold the engine refused: {r:?}")))?;
+        let taken = take_user(
+            &mut self.engine,
+            account,
+            settles.asset,
+            hold,
+            "a failure reversal's hold",
+        )?;
         let ledgers = self.ledgers_mut()?;
         let owed = ledgers
             .debt(account, settles.asset)
@@ -1546,11 +1547,13 @@ impl Book {
             )
             .map_err(WriterError::refused)?;
         let before = self.funds([account]);
-        match asset {
-            Asset::Btc => self.engine.credit_btc(account, amount),
-            _ => self.engine.credit_usdt(account, amount),
-        }
-        .map_err(|r| WriterError::unexpected(format!("a release the engine refused: {r:?}")))?;
+        credit_user(
+            &mut self.engine,
+            account,
+            asset,
+            amount,
+            "a cancel's release",
+        )?;
         self.ledgers
             .as_mut()
             .ok_or_else(|| WriterError::unexpected("no custody state"))?
@@ -1595,11 +1598,7 @@ impl Book {
             )
             .map_err(WriterError::refused)?;
         let before = self.funds([account]);
-        match asset {
-            Asset::Btc => self.engine.credit_btc(account, amount),
-            _ => self.engine.credit_usdt(account, amount),
-        }
-        .map_err(|r| WriterError::unexpected(format!("a credit the engine refused: {r:?}")))?;
+        credit_user(&mut self.engine, account, asset, amount, "a credit out")?;
         self.balances(&before, tx, false)?;
         let ledgers = self
             .ledgers
@@ -1650,11 +1649,7 @@ impl Book {
             .map_err(WriterError::refused)?;
         if let Some((user, asset)) = debtor {
             let before = self.funds([user]);
-            let taken = match asset {
-                Asset::Btc => self.engine.take_btc(user, amount),
-                _ => self.engine.take_usdt(user, amount),
-            }
-            .map_err(|r| WriterError::unexpected(format!("a removal the engine refused: {r:?}")))?;
+            let taken = take_user(&mut self.engine, user, asset, amount, "a removal")?;
             let ledgers = self
                 .ledgers
                 .as_mut()
@@ -2283,6 +2278,49 @@ fn held(position: i128, hold: u128, reserved: u128) -> Result<i128, WriterError>
         .ok_or_else(|| WriterError::unexpected("a balance out of range"))
 }
 
+/// Credits `amount` of a user asset to `account` in the engine. `what` names the move in the
+/// error. A gas asset is never in a user's balance, so it stops the writer and moves nothing.
+fn credit_user(
+    engine: &mut Engine,
+    account: AccountId,
+    asset: Asset,
+    amount: u128,
+    what: &str,
+) -> Result<(), WriterError> {
+    match asset {
+        Asset::Btc => engine.credit_btc(account, amount),
+        Asset::Usdt => engine.credit_usdt(account, amount),
+        Asset::Eth | Asset::Trx => {
+            return Err(WriterError::unexpected(format!(
+                "{what}: a gas asset in a user's balance"
+            )));
+        }
+    }
+    .map_err(|r| WriterError::unexpected(format!("{what} the engine refused: {r:?}")))
+}
+
+/// Takes up to `amount` of a user asset from `account`'s free funds in the engine and returns
+/// what it took. `what` names the move in the error. A gas asset is never in a user's balance,
+/// so it stops the writer and moves nothing.
+fn take_user(
+    engine: &mut Engine,
+    account: AccountId,
+    asset: Asset,
+    amount: u128,
+    what: &str,
+) -> Result<u128, WriterError> {
+    match asset {
+        Asset::Btc => engine.take_btc(account, amount),
+        Asset::Usdt => engine.take_usdt(account, amount),
+        Asset::Eth | Asset::Trx => {
+            return Err(WriterError::unexpected(format!(
+                "{what}: a gas asset in a user's balance"
+            )));
+        }
+    }
+    .map_err(|r| WriterError::unexpected(format!("{what} the engine refused: {r:?}")))
+}
+
 /// An account's funds in the engine, what it owes and what it holds for withdrawals, BTC then
 /// USDT.
 struct Holding {
@@ -2292,14 +2330,19 @@ struct Holding {
 }
 
 impl Holding {
-    /// The signed position and the reserve of side `i`: 0 for BTC, 1 for USDT.
-    fn side(&self, i: usize) -> Result<(i128, u128), WriterError> {
-        let (free, reserved) = if i == 0 {
-            (self.funds.btc_available, self.funds.btc_reserved)
-        } else {
-            (self.funds.usdt_available, self.funds.usdt_reserved)
+    /// The signed position, the reserve and the hold of a user asset; a gas asset is never in a
+    /// user's balance, so it stops the writer.
+    fn side(&self, asset: Asset) -> Result<(i128, u128, u128), WriterError> {
+        let (i, free, reserved) = match asset {
+            Asset::Btc => (0, self.funds.btc_available, self.funds.btc_reserved),
+            Asset::Usdt => (1, self.funds.usdt_available, self.funds.usdt_reserved),
+            Asset::Eth | Asset::Trx => {
+                return Err(WriterError::unexpected(
+                    "a balance: a gas asset in a user's balance",
+                ));
+            }
         };
-        Ok((position(free, self.owed[i])?, reserved))
+        Ok((position(free, self.owed[i])?, reserved, self.held[i]))
     }
 }
 
