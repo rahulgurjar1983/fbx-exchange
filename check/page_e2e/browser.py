@@ -285,7 +285,8 @@ def heading(page, name):
 
 DISCLOSURE = [
     "Your sign-in details are kept apart from the trading records and cannot be rebuilt from them.",
-    "If you lose your authenticator or your password, the operator resets it and you keep your account.",
+    "If you lose your password, the operator resets it and you keep your account.",
+    "If you lose your authenticator after your account opens, you can only get a new account.",
     "If you ask for a fresh account instead, the old account and its faucet balance are lost.",
     "A session lasts 24 hours; then you sign in again.",
 ]

@@ -168,7 +168,7 @@ def v1(stack, c, method, path, body=None):
     return client.call(method, path, body, extra={"Origin": ORIGIN, "X-CSRF-Token": session["csrf"]})
 
 
-def funded_user(stack, label, rest_order):
+def enrolled_user(stack, label):
     address = f"{label}-{secrets.token_hex(4)}@example.test"
     password = secrets.token_urlsafe(18)
     c = register(stack, address, password)
@@ -183,6 +183,15 @@ def funded_user(stack, label, rest_order):
     status, who = c.call("GET", "/sessions/whoami")
     if status != 200 or who.get("authenticator_assurance_level") != "aal2":
         return None, f"{label} did not reach aal2 after enrolling"
+    return {"address": address, "password": password, "client": c, "secret": secret, "step": step,
+            "identity": who["identity"]["id"]}, None
+
+
+def funded_user(stack, label, rest_order):
+    user, error = enrolled_user(stack, label)
+    if error:
+        return None, error
+    c = user["client"]
     status, session = v1(stack, c, "GET", "/v1/session")
     if status != 200:
         return None, f"{label}'s session opened no account: {status}"
@@ -193,8 +202,7 @@ def funded_user(stack, label, rest_order):
         status, answer = v1(stack, c, "POST", "/v1/orders", {"client_id": 1, "side": "buy", "price": RESTING_PRICE, "lots": 1, "tif": "gtc"})
         if status != 200 or answer.get("reply") != "accepted":
             return None, f"{label}'s resting buy answered {status}: {answer}"
-    return {"address": address, "password": password, "client": c, "secret": secret, "step": step,
-            "identity": who["identity"]["id"], "account": session["account"]}, None
+    return {**user, "account": session["account"]}, None
 
 
 def settle(stack, account, keys, want_orders):
@@ -259,15 +267,21 @@ def same_account(stack, keys, user, c, problems, label):
         problems.append(f"after the {label} reset the account's balance is {balance}")
 
 
-def totp_reset(stack, keys):
+def totp_reset_unfunded(stack, keys):
     problems = []
-    user, error = funded_user(stack, "totp", True)
+    name = "lost_totp_reset_before_the_account_opens_keeps_the_identity"
+    user, error = enrolled_user(stack, "totpnew")
     if error:
-        check("L.2", "lost_totp_reset_keeps_the_same_account_and_balance", [error])
+        check("L.2a", name, [error])
+        return
+    if stack.account_of(user["identity"]) is not None:
+        check("L.2a", name, ["the identity holds an account before its first session"])
         return
     r = stack.script("pilot-reset-identity.sh", "totp", user["address"])
     if r.returncode != 0:
         problems.append(f"the totp reset exited {r.returncode}: {r.stderr[-300:]}")
+    elif "holds no exchange account" not in r.stdout:
+        problems.append("the reset did not say the identity holds no account")
     c, status, answer = password_login(stack, user["address"], user["password"])
     who_status, who = c.call("GET", "/sessions/whoami")
     if who_status != 200:
@@ -283,8 +297,37 @@ def totp_reset(stack, keys):
                 problems.append(f"aal2 not reached with the password and the new TOTP: {status}")
             elif who["identity"]["id"] != user["identity"]:
                 problems.append("the identity id changed")
-            same_account(stack, keys, user, c, problems, "totp")
-    check("L.2", "lost_totp_reset_keeps_the_same_account_and_balance", problems)
+            else:
+                status, session = v1(stack, c, "GET", "/v1/session")
+                account = session.get("account") if isinstance(session, dict) else None
+                if status != 200 or not account:
+                    problems.append(f"the first session after the reset opened no account: {status}")
+                elif stack.account_of(user["identity"]) != account:
+                    problems.append("the key store does not hold the session's account for the identity")
+    check("L.2a", name, problems)
+
+
+def totp_reset_funded(stack, keys):
+    problems = []
+    name = "lost_totp_reset_on_a_funded_account_is_refused_and_points_to_abandon"
+    user, error = funded_user(stack, "totp", True)
+    if error:
+        check("L.2b", name, [error])
+        return
+    settle(stack, user["account"], keys, 1)
+    r = stack.script("pilot-reset-identity.sh", "totp", user["address"])
+    if r.returncode == 0:
+        problems.append("the totp reset of a funded account exited 0")
+    elif user["account"] not in r.stderr or f"pilot-reset-identity.sh abandon {user['address']}" not in r.stderr:
+        problems.append(f"the refusal does not name the account and the abandon path: {r.stderr[-300:]}")
+    c, status, _ = password_login(stack, user["address"], user["password"])
+    status, who, _ = second_factor(c, user["secret"], user["step"])
+    if status != 200 or who.get("authenticator_assurance_level") != "aal2" or who["identity"]["id"] != user["identity"]:
+        problems.append(f"the old TOTP device no longer reaches aal2 on the same identity: {status} "
+                        f"{who.get('authenticator_assurance_level') if isinstance(who, dict) else ''}")
+    else:
+        same_account(stack, keys, user, c, problems, "refused totp")
+    check("L.2b", name, problems)
 
 
 def password_reset(stack, keys):
@@ -383,7 +426,7 @@ def main():
             stack = Stack(project, env, invites)
             try:
                 stack.up()
-                for test in (abandon, totp_reset, password_reset):
+                for test in (abandon, totp_reset_unfunded, totp_reset_funded, password_reset):
                     test(stack, keys)
                 smoke_cleanup(stack)
             finally:
@@ -401,7 +444,7 @@ def main():
         if marker:
             docker("volume", "rm", "fbx_postgres")
     failed = [n for n, _, p in results if p]
-    sys.exit(1 if failed or len(results) != 5 else 0)
+    sys.exit(1 if failed or len(results) != 6 else 0)
 
 
 if __name__ == "__main__":
