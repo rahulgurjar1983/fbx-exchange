@@ -1,6 +1,6 @@
 # Spec 1w: the test MinIO keeps a new bucket's Object Lock
 
-Status: draft plan; fixes #179. Evidence: `~/claude/fbx-next/design-review-2026-11-18/`
+Status: draft plan, review round 1 answered; fixes #179. Evidence: `~/claude/fbx-next/design-review-2026-11-18/`
 (`flake179-diagnosis.md`, `flake179-race.sh`, `fix179-*.txt`).
 
 ## Goal
@@ -25,7 +25,8 @@ MinIO's bucket metadata cache, at `MINIO_COMMIT` 9e49d5e7:
    (line 490).
 4. So a list that reads the new bucket before its metadata is saved, and stores after `Set`,
    overwrites the locked metadata. The lock PUT then finds no lock config and returns 409
-   (`cmd/bucket-handlers.go` 1826-1829). The cache stays wrong until a restart.
+   (`cmd/bucket-handlers.go` 1826-1829). The cache stays wrong until the 15-minute refresh or a
+   restart.
 
 In CI the reader is MinIO's own data scanner, which lists buckets once a minute
 (`cmd/data-scanner.go` 56, 172). Our code never lists buckets.
@@ -43,19 +44,28 @@ In CI the reader is MinIO's own data scanner, which lists buckets once a minute
 
 - Diagnosis (`flake179-diagnosis.md`), 2400 creates in all: no ListBuckets clients, 0 of 1200
   failed; with 4 ListBuckets loops, 5 of 1200 failed, each with the CI body.
-- This plan, the check's shape on the unpatched binary (`fix179-measure.txt`):
-  - 5000 creates, buckets kept: 5 failed, 215 s. ListBuckets grows with the bucket count, so the
-    run slows down and the early buckets fail most.
-  - Each bucket deleted after its lock PUT: 64 of 2000, then 35, 25, 32, 43 and 36 of 1000; about
-    50 s per 1000 on this box, at load 6-7. In all, 235 of 7000 (3.4%).
-  - The patched binary, same shape: 0 of 1000.
-- Builds: the unpatched source rebuilt on 2026-11-23 with a fresh Go cache gives sha256
+- This plan, on the unpatched binary:
+  - 5000 creates, buckets kept (`fix179-measure-5000.txt`): 5 failed, 215 s, the failures at
+    buckets 145 to 2117. ListBuckets grows with the bucket count, so the run slows down.
+  - Each bucket deleted after its lock PUT (`fix179-measure.txt`): 35, 25, 32, 43 and 36 of 1000,
+    about 50 s each on this box, at load 6-7. In all, 171 of 5000 (3.4%). Then 39 of 1000
+    (`fix179-fail.txt`) and 28 of 1000 (`fix179-wrong-build.txt`).
+  - The patched binary, same shape: 0 of 1000, three times (`fix179-pass.txt`).
+- Builds (`fix179-builds-r0.txt`): the unpatched source rebuilt with a fresh Go cache gives sha256
   `41e0fe57…`, the same as `~/.local/bin/minio` built on 2026-11-05. Two patched builds, from
   two source folders with two fresh caches, both give `ac0e948b…`. So the build is reproducible,
-  and a pinned sha256 of the binary proves the patch.
+  and a pinned sha256 of the binary proves the patch. Round 1 repeats the two clean builds with
+  the build settings made explicit (`fix179-r1-builds.txt`).
 
 Not measured: the race rate on the CI runner, the scanner's timing in run 44657386053, and other
 `GetConfig` callers one by one (the patch covers them all).
+
+Delete, then a create of the same name, at 9e49d5e7: `DeleteBucketHandler` calls
+`globalNotificationSys.DeleteBucketMetadata` (`cmd/bucket-handlers.go` 1766), which calls
+`globalBucketMetadataSys.Remove` (`cmd/notification.go` 531). `Remove` deletes the map entry and
+forgets the load in flight (`cmd/bucket-metadata-sys.go` 64-72). So a new bucket of an old name
+starts with no entry, and `MakeBucket`'s `Set` replaces any entry a late reader stored in between.
+The patch needs no change for this. Our tests use random bucket names anyway.
 
 ## Design
 
@@ -65,17 +75,34 @@ Not measured: the race rate on the CI runner, the scanner's timing in run 446573
 2. `check/minio_lock_race.sh` starts its own MinIO from the binary `check/test_env.sh` uses
    (`MINIO_BIN`, else `~/.local/bin/minio`), on a free port with data in `/dev/shm`. Beside 4
    ListBuckets loops, it runs 1000 lock-enabled creates, each followed by the lock PUT and a
-   delete. It fails on any create or PUT other than 200, and on a delete other than 204. A trap
-   stops MinIO and the loops by pid and removes the data. It fails hard if a tool or the binary
-   is missing. It has no random input.
-3. N = 1000. Every run so far failed at least 2.5% of creates. At 1.5%, a clean run of 1000 on
-   the unpatched binary has probability e^-15, below 10^-6. It takes about 50 s here.
-4. `check/test_env.sh` and `check/ci_tools.sh` refuse a binary whose sha256 is not the pinned
-   patched one (`MINIO_SHA256` in `ci.yml`). `ci_tools.sh` rebuilds when its cached binary does
-   not match, applies the patch, and fails if the result does not match. It puts `MINIO_BIN` in
-   `GITHUB_ENV`, so CI's `test_env.sh` uses the binary CI built.
-5. The race check is a one-line step in `ci.yml` and a README Verify row. The build commands in
-   `crates/fbx-io/README.md` apply the patch and name the sha256.
+   delete. It fails on any create or PUT other than 200, and on a delete other than 204. The
+   loops are bash arithmetic, and it fails unless all 1000 creates ran. Each lister counts its
+   ListBuckets 200s; it fails if a lister died or got none, and the PASS line prints the count.
+   It fails hard if a tool or the binary is missing. It has no random input.
+3. Clean-up: the listers start under `set -m`, so each has its own process group in the step's
+   session. The trap (EXIT, INT, TERM) kills each group, so a curl in flight dies too, then MinIO,
+   then removes the data. Not `setsid`: a new session would leave CI's step session
+   (`check/ci_step_shell.sh`, spec 1u part 2) and escape a cancel.
+4. N = 1000, from a model, not a proof. The model assumes each create fails on its own, at a
+   fixed rate. Every run here failed at least 2.5% of creates. At 1.5%, a clean run of 1000 on the
+   unpatched binary would have probability e^-15, below 10^-6. Timing and load change the rate,
+   and the CI rate is not measured (Open 3). It takes about 50 s here. A forced interleaving would
+   give a deterministic check, but it needs a second MinIO patch that holds `MakeBucket` between
+   its steps; that is test-only code inside MinIO, so it is not done.
+5. `check/test_env.sh` refuses a binary whose sha256 is not the pinned patched one. The MinIO part
+   of `check/ci_tools.sh` moves to `check/ci_minio_build.sh`, so a self-test can run it with
+   stand-in `git` and `go`. It keeps the binary at `$FBX_CI_TOOLS/minio/<first 16 hex of
+   MINIO_SHA256>/minio`, a path only this pin uses. An older branch's job still checks and
+   rebuilds `bin/minio`, so it can neither take nor replace this one. The file keeps the name
+   `minio`, which `ci_minio_stop.sh` matches. It rebuilds when the file there does not match,
+   applies the patch, and fails if the result does not match. `ci_tools.sh` puts that path in
+   `GITHUB_ENV` as `MINIO_BIN`, and CI's MinIO step and `test_env.sh` start `$MINIO_BIN`.
+6. The build fails unless `go version` is `go$GO_VERSION`. It sets `GOFLAGS=`, `GOEXPERIMENT=`,
+   `CGO_ENABLED=0`, `GOOS=linux`, `GOARCH=amd64`, `GOAMD64=v1` and `-trimpath` itself. The
+   README recipe does the same.
+7. The race check is a one-line step in `ci.yml`, its self-tests run with the spec checks, and
+   one README Verify row covers them. The build commands in `crates/fbx-io/README.md` apply the
+   patch and name the sha256.
 
 ## Checks
 
@@ -83,8 +110,12 @@ Not measured: the race rate on the CI runner, the scanner's timing in run 446573
 | --- | --- | --- |
 | 1 | 1000 lock-enabled creates beside 4 ListBuckets loops all get 200 (`minio_lock_race.sh`) | The patch |
 | 2 | `test_env.sh` refuses the unpatched binary and names the README | The sha256 check |
-| 3 | `ci_tools.sh` rebuilds a cached unpatched binary, and fails if its build does not match | The sha256 check |
-| 4 | The race check leaves no MinIO, loop or data folder, also when stopped by TERM | The trap |
+| 3 | `ci_minio_build.sh` rebuilds a file at its path that does not match, and fails if its build does not match (`ci_minio_build_selftest.sh`) | The sha256 check |
+| 4 | The race check leaves no MinIO, curl, loop or data folder when stopped by TERM mid-run (`minio_lock_race_selftest.sh`, a stand-in MinIO whose lists hang) | Process groups |
+| 5 | A stand-in MinIO that answers every list with 503 fails the race check (same) | Lister counts |
+| 6 | A `seq` that fails for `1 1000`: a PASS means the stand-in saw 1000 lock-enabled creates (same) | Arithmetic loops and the done count |
+| 7 | An unpatched `bin/minio` left by an older branch is not used; `MINIO_BIN` is the pinned path (`ci_minio_build_selftest.sh`) | The pinned path |
+| 8 | A `go` that is not `go$GO_VERSION` fails the build; a caller's `GOFLAGS` and `GOEXPERIMENT` do not reach it (same) | The version check and explicit settings |
 
 ## Done when
 
@@ -92,6 +123,8 @@ Not measured: the race rate on the CI runner, the scanner's timing in run 446573
   unpatched one.
 - With the unpatched binary put back, `test_env.sh` refuses it.
 - `cargo test -p fbx-api --test binary` passes on `test_env.sh`.
+- `minio_lock_race_selftest.sh` and `ci_minio_build_selftest.sh` print `PASS`, and each fails
+  on the code before round 1.
 - `ci_jobs.py`, `ci_jobs_selftest.py`, `repodocs.py check`, `timing_literals.py` and
   `shellcheck` on the new script exit 0.
 - CI is green on the pull request.
