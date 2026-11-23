@@ -1,7 +1,8 @@
 # Spec 1z: a test journal launched with rails (plan)
 
-Status: draft plan, 2026-11-23, not yet reviewed. Risk tier A (it sets a journal's custody terms).
-Measured on fbx-exchange `origin/main` 8a996579 in this worktree. No cargo was run.
+Status: draft plan, 2026-11-23; Codex round 1 answered (`plan1z-review1.md`, `plan1z-answers.md` in
+`~/claude/fbx-next/design-review-2026-11-18/`). Risk tier A (it sets a journal's custody terms and
+its faucet). Measured on fbx-exchange `origin/main` 8a996579 in this worktree. No cargo was run.
 
 ## 1. The blocker, and what already exists
 
@@ -9,115 +10,252 @@ Measured on fbx-exchange `origin/main` 8a996579 in this worktree. No cargo was r
 (`crates/fbx-api/src/main.rs:1259`). That passes `custody: None` (`crates/fbx-server/src/writer.rs:358`),
 so an empty journal is launched at format 1 with no rails (`writer.rs:426-429`). `GET journal` then
 answers `"rails": []` (`crates/fbx-api/src/internal_protocol.rs:1720-1735`, from
-`Writer::custody_rails`, `writer.rs:1352-1357`). The custody service refuses to start when
-`FBX_CUSTODY_RAILS` names "a rail the journal does not have" (3a-3 section 3, settings table;
-section 6, `GET journal` gives `rails`; section 10, needs 1). So custody slice 2 and every testnet
-deposit are blocked.
+`Writer::custody_rails`, `writer.rs:1352-1357`). Custody plan 3a-3 is read here on the slice 1
+branch, `~/claude/fbx-custody-svc1` (`feat/3a3-s1-service`, 7575d7c),
+`specs/003a-3-custody-service.md`. There the service refuses a rail "the journal does not have"
+(line 60), reads `launch`, `mainnet` and `rails` from `GET journal` (line 225), and records this
+blocker (lines 647-657). So custody slice 2 and every testnet deposit are blocked.
 
 **What exists already, all on main.** #131 is merged: `git merge-base --is-ancestor 5d3069a0
-origin/main` exits 0. Its format-2 terms are on main.
+origin/main` exits 0.
 
 | Part | Where |
 |---|---|
 | Format-2 launch with custody terms | `Chain::launch_format_2`, called by the writer's start when `custody` is `Some` (`writer.rs:426-434`) |
 | A writer start that takes the terms and the server's clock | `Writer::start_format_2_stamped` (`writer.rs:281-305`). No production caller: `git grep -n "start_format_2" -- crates/fbx-api/src` finds none |
-| The terms type and its checks: rail ids from 1c's list, minimums, tokens, two rising Ed25519 operator keys, test and mainnet rails never mixed | `fbx_journal::Custody::new` (`crates/fbx-journal/src/custody.rs:400-470`); the list `FORMAT_2_RAILS` (`custody.rs:19-33`); `MAINNET_RAILS` (`custody.rs:13`); `Custody::is_mainnet` |
-| The launch body's wire form: `limits`, `markets`, `operators`, `rails` | `Launch2Wire` (`crates/fbx-journal/src/record.rs:310-319`); `Custody::from_wire` (`custody.rs:555-577`, crate-private) |
-| Certification limits, the default when none are given | `Limits::certification` (`custody.rs:227`); `Custody::new` uses it (`custody.rs:498`) |
-| Replay and restart of a format-2 launch: the custody state starts from the launch's terms | `crates/fbx-server/src/replay.rs:58-92` |
-| The mainnet test the binary already makes from the launch record | `fbx_io::is_mainnet` (`crates/fbx-io/src/db.rs:1228-1258`); `check_backup_position` (`crates/fbx-api/src/http.rs:1635-1643`) |
-| 1c's rule for test rails: ids, `"10000"` for a BTC rail, `token` `null` | `specs/001c-record-format-2.md` line 30 |
-
-So the change is small: a setting that hands `Custody` terms to `start_format_2_stamped`, and the
-refusals around it.
+| The terms type and its checks: rail ids from 1c's list, minimums, tokens, two rising Ed25519 operator keys, test and mainnet rails never mixed | `fbx_journal::Custody::new` (`crates/fbx-journal/src/custody.rs:400-470`); `FORMAT_2_RAILS` (`custody.rs:19-33`); `MAINNET_RAILS` (`custody.rs:13`); `Custody::is_mainnet` |
+| The launch body's wire form | `Launch2Wire` (`crates/fbx-journal/src/record.rs:310-319`); `RailWire`, `LimitWire`, `MarketWire` (`custody.rs:582-615`); `Custody::from_wire` (`custody.rs:555-577`, crate-private) |
+| Limits: hard maxima, certification's values | `hard_maximum` (`custody.rs:104-113`); `Limits::certification` (`custody.rs:227-257`), which `Custody::new` uses (`custody.rs:498`) |
+| Replay and restart of a format-2 launch | the custody state starts from the launch's terms (`crates/fbx-server/src/replay.rs:58-92`) |
+| The binary's mainnet test and backup check | `fbx_io::is_mainnet` reads the record at `seq` 1 (`crates/fbx-io/src/db.rs:1228-1258`), before the lease (`main.rs:1235-1239`); `check_backup_position` (`crates/fbx-api/src/http.rs:1635-1643`) |
+| An owner-only key file read | `private_file` (`crates/fbx-api/src/internal_tls.rs:13-27`): one open, metadata from the open file, mode `& 0o077` refused, 1 MiB bound |
+| A launch-terms check for pilot caps | `check_pilot_caps` (`crates/fbx-server/src/ledgers.rs:1007`, mainnet launches only today) |
 
 **Build or reuse.** Reuse. The grammar, the decoder, the checks and the launch path are the
-journal's own (rows above). An outside tool cannot define this journal's launch record, so there is
-nothing to buy. No new format and no new record kind.
+journal's own. An outside tool cannot define this journal's launch record, so there is nothing to
+buy. Signing (section 4) uses OpenSSL, which is already the operators' key tool (spec 1p decision
+4).
 
-## 2. The setting
+## 2. The setting and its file
 
-`FBX_LAUNCH_TERMS`: a path to a JSON file holding exactly the format-2 launch body's custody
-fields, in the launch record's own wire form (`record.rs:310-319`):
+`FBX_LAUNCH_TERMS`: a path to a JSON file of custody terms.
+
+**The file's schema**, its own, mapped field by field onto the launch's wire form:
+
+| Field | Required | Form |
+|---|---|---|
+| `operators` | yes | an array of exactly two 64-hex Ed25519 keys, rising (`Custody::new`) |
+| `rails` | yes | an array of `{"minimum": decimal string, "rail": id, "token": string or null}`, by `rail` rising, each of the three keys present (`token` is `null` for BTC, never absent) |
+| `limits` | with `markets`, or neither | an object with exactly the keys `BTC`, `ETH`, `TRX`, `USDT`, each `{"ceiling": decimal string, "day": decimal string or null, "exchange_day": …, "net": …}`, all four keys present |
+| `markets` | with `limits`, or neither | an object with exactly the key `BTC-USDT`, whose value has exactly `max_lots`, `max_open`, `max_price`, `max_value` (decimal string), `min_price` |
+
+**How it is decoded.**
+- Unknown fields are refused at every level.
+- A duplicate key is refused. The top level, `limits` and `markets` are structs with named fields
+  (serde's derive refuses a repeated field). The nested limit fields are required-present: `null` is
+  a value, and absence is an error.
+- Malformed values and anything after the JSON value are refused (`serde_json::from_slice`).
+- Arrays that are not in their canonical order (rails by id, keys rising) are refused, not sorted.
+- Key order inside an object, and whitespace, are free.
+- Without `limits` and `markets`, the terms take `Limits::certification()`, and that use is for
+  custody tests on regtest only (section 5).
+- The result goes through the existing `Custody::from_wire`, behind a new public
+  `fbx_journal::Custody::from_launch_terms(&[u8])`.
+
+**How the file is read.**
+- One `open` of the path with `O_NOFOLLOW`; a symlink is refused.
+- Every check runs on that open descriptor: a regular file, owned by the process's user, mode with
+  no group or other bits, size at most `fbx_budget::LAUNCH_TERMS_MAX` (a new named constant,
+  64 KiB, as `FEED_BODY_MAX` is, `crates/fbx-budget/src/lib.rs:86`).
+- Then one bounded read to the end of that same descriptor. Reading more than the bound, or less
+  than the size the metadata gave, is refused.
+- The pattern is `private_file`'s (`internal_tls.rs:13-27`), with the no-follow open and owner
+  check added. Every error exits 2 naming `FBX_LAUNCH_TERMS`.
+
+**Refused terms**, exit 2 naming the setting:
+- a field that breaks `Custody::new`: a rail id not in `FORMAT_2_RAILS` (so case variants, aliases
+  and unknown ids), a wrong minimum, keys that are not two rising canonical points;
+- **any mainnet rail** (`Custody::is_mainnet`): `BTC/bitcoin`, `ETH/ethereum`, `USDT/ethereum`,
+  alone or mixed with test rails: "FBX_LAUNCH_TERMS launches test journals only". A mainnet
+  journal's launch stays the ceremony's (spec 1p 9f and 9g). This plan adds no mainnet path.
+
+## 3. When it applies: checked twice, the second time under the lease
+
+1. **Before the lease (early errors only).** The file is read and decoded, and the journal's
+   launch is read with a new `fbx_io::launch_terms`: a one-statement read-only read of `seq` 1,
+   beside `is_mainnet` (`db.rs:1238`). It returns nothing for an empty journal and the launch's
+   terms otherwise.
+2. **Under the lease, before any append or any listener serves.** After `JournalDb::connect` takes
+   the writer lease (`main.rs:1241-1247`), the binary reads the launch record again on the leased
+   connection. It redoes the table below and `check_backup_position` from that read. A journal
+   launched or upgraded by another writer between steps 1 and 2 is judged by what it now holds.
+   Only then does it call `start_format_2_stamped` (journal empty) or `start_stamped` (otherwise).
+   The lease is held from that read to the launch append, so no other writer can launch between
+   them.
+
+**Equality** compares `Custody` values: the file's terms after defaults, against the **original
+launch's** terms (the record at `seq` 1). A later signed `limits_changed`, and a recovery
+generation, do not count as a difference: the launch record is unchanged by both.
+
+| Journal (read under the lease) | `FBX_LAUNCH_TERMS` unset | `FBX_LAUNCH_TERMS` set |
+|---|---|---|
+| empty | as today: format-1 launch, no rails | `start_format_2_stamped`: a format-2 launch with those terms |
+| launched at format 2, equal terms | replays as today | replays; nothing is written (`writer.rs:450-459` only upgrades a format-1 chain) |
+| launched at format 2, other terms | replays as today | exit 2: "FBX_LAUNCH_TERMS differs from the journal's launch" |
+| launched at format 1 | as today | exit 2: "FBX_LAUNCH_TERMS needs an empty journal". It never writes the `format_upgrade` that `start_format_2` would (`writer.rs:450-458`) |
+| launched mainnet | as today (its own rules) | exit 2 (terms differ; a mainnet file is refused anyway) |
+
+A missing or unreadable file on a restart exits 2. Unsetting the setting is how a launched journal
+runs without it.
+
+**What this does not weaken.** A mainnet journal keeps every rule:
+- `check_backup_position` still demands a verifier (`http.rs:1635-1643`), and now also under the
+  lease;
+- authorization, the house-address gate, fencing and the flags run only on `is_mainnet` terms
+  (1c lines 177-187; `ledgers.rs:2910`);
+- the faucet is still refused on mainnet (`crates/fbx-server/src/book.rs:1785-1787`).
+
+## 4. The faucet on a rails journal: finding and ruling
+
+**Finding, from the code.**
+- The faucet route exists outside production (`main.rs:459`; `http.rs:2338-2339`).
+- At format 2 a claim credits **both** 0.1 BTC and 10,000 USDT
+  (`book.rs:1788-1797`; `crates/fbx-core/src/engine.rs:10`, `:13`).
+- The claim is paid from the houses (`book.rs:1812-1820`). If the houses cannot cover both credits,
+  it is answered `faucet_empty` (`book.rs:1798-1800`; `ledgers.rs:1895-1899`). Its replay re-runs
+  the same code (`replay.rs:758`).
+- A `house_adjusted` `seed` is refused in a journal with any rail (`ledgers.rs:1945-1947`; 1c line
+  166). A `gain` is allowed with rails (`ledgers.rs:1946`). It goes through
+  `/operator/v1/house_adjust` (`crates/fbx-api/src/internal.rs:168`, `:921-940`), signed by both
+  operators.
+- So, unchanged, a BTC-testnet4 journal answers every claim `faucet_empty`, until signed `gain`s
+  fund **both** houses. A BTC `gain` creates BTC that is on no chain. A tester could then withdraw
+  it through the rail: the custody wallet would pay out real testnet coins, and reconciliation
+  would show a difference. A faucet claim is not a net deposit (1c line 60), so the pilot caps do
+  not see it either.
+
+**Ruling.**
+- **An asset with a rail never gets faucet claims.** House funds on a railed asset come only from
+  real deposits.
+- On a format-2 journal, a claim credits only the user assets (BTC, USDT) that no rail of the
+  journal carries. A journal whose rails cover both gets no faucet route answer but
+  `faucet_unavailable`.
+- **The house of an asset with no rail is funded by `seed`.** 1c's rule "`seed` only in a journal
+  whose `rails` is empty" becomes "`seed` only for an asset no rail of the journal carries". The
+  check at `ledgers.rs:1947` changes with it.
+- So the first rails journal is **BTC-testnet4 only for deposits and withdrawals**. USDT comes only
+  from the faucet, backed by one seed, and cannot leave (no rail).
+- **Signing the seed.** The two operators sign the `house_adjusted` message (its bytes:
+  `crates/fbx-journal/src/custody_kinds.rs:801`, tag `fbx-house-adjusted-v1`) with OpenSSL.
+  Spiked 2026-11-23: OpenSSL 3.6.2 `genpkey -algorithm ed25519` and
+  `pkeyutl -sign -rawin` give a 64-byte signature, and the key's 32 public bytes are the last 32
+  of its DER. Then it is posted to `/operator/v1/house_adjust`. A test proves that the writer
+  accepts an OpenSSL signature over those bytes.
+
+**Exact 1c changes** (Z1):
+- Line 37, after "writes no record.": add "In a journal with rails, a claim credits only the user
+  assets no rail carries, and a journal whose rails carry both is answered `faucet_unavailable`, a new reject name the HTTP API answers as it answers every reject name."
+- Line 166: "`reason` `seed` only in a journal whose `rails` is empty (the local environment's
+  faucet backing)" becomes "`reason` `seed` only for an asset that no rail of the journal carries
+  (the faucet's backing)".
+- Line 354 changes with it. `seed` of a railed asset is refused, and a seed of USDT in a
+  BTC-testnet4 journal is taken.
+
+## 5. Limits: explicit for the pilot
+
+The owner approved the pilot caps on 2026-11-12 ("Number limits" decision 3: net deposits of 0.0005
+BTC and 50 USDT, the same per account per day for withdrawals). Spec 1m line 54-57 puts them in
+the launch: `day`, `exchange_day` and `net` of 50,000 satoshis and 50,000,000 micro-USDT. The
+market values are 1c's "Certification's and the US$100 pilot's values" (line 309). The pilot's
+file carries every limit explicitly:
 
 ```json
-{"operators": ["<64 hex>", "<64 hex>"],
+{"limits": {
+   "BTC":  {"ceiling": "2100000000000000", "day": "50000", "exchange_day": "50000", "net": "50000"},
+   "ETH":  {"ceiling": "1000000000000000000000000000", "day": null, "exchange_day": null, "net": null},
+   "TRX":  {"ceiling": "1000000000000000000", "day": null, "exchange_day": null, "net": null},
+   "USDT": {"ceiling": "1000000000000000000", "day": "50000000", "exchange_day": "50000000", "net": "50000000"}},
+ "markets": {"BTC-USDT": {"max_lots": 10000, "max_open": 200, "max_price": 10000000000, "max_value": "1000000000000", "min_price": 1}},
+ "operators": ["<64 hex>", "<64 hex>"],
  "rails": [{"minimum": "10000", "rail": "BTC/bitcoin-testnet4", "token": null}]}
 ```
 
-- `limits` and `markets` may be added as a pair, in the launch's wire form. Without them the terms
-  carry `Limits::certification()`.
-- The file is decoded by a new public `fbx_journal::Custody::from_launch_terms(&[u8])`. It is a thin
-  wrapper over the existing `from_wire`, with `deny_unknown_fields`, so it has one grammar with
-  replay.
-- The pilot uses `BTC/bitcoin-testnet4`. Custody's CI uses `BTC/bitcoin-regtest`.
+The ceilings are the hard maxima (`custody.rs:104-113`, decision 2). ETH and TRX are gas assets
+with no day limit, as in certification (`custody.rs:227-257`).
 
-**When it applies.** Before the writer starts, the binary reads the launch record. This is a new
-`fbx_io::launch_terms`, a read-only one-statement read beside `is_mainnet` (`db.rs:1238`), which
-returns nothing for an empty journal and the launch's terms otherwise.
+**The deploy check reads them back.** `GET journal` gains a `limits` and a `markets` field: the
+original launch's, in the wire form. The pilot's deploy check compares them, with `rails`,
+`launch` and `mainnet`, to the file. Certification's defaults remain only for custody tests on
+regtest.
 
-| Journal | `FBX_LAUNCH_TERMS` unset | `FBX_LAUNCH_TERMS` set |
-|---|---|---|
-| empty | as today: format-1 launch, no rails | `start_format_2_stamped` with the terms: a format-2 launch with those rails |
-| launched at format 2 with equal terms | replays as today | replays; the terms are not written again (`writer.rs:450-459` only upgrades a format-1 chain) |
-| launched at format 2 with other terms | replays as today | refused, exit 2: "FBX_LAUNCH_TERMS differs from the journal's launch" |
-| launched at format 1 | as today | refused, exit 2: "FBX_LAUNCH_TERMS needs an empty journal". It never writes a `format_upgrade`, which `start_format_2` would do (`writer.rs:450-458`) |
+## 6. Slices, tests first
 
-**Refusals, all before the lease is taken, exit 2 naming the setting:**
-- the file is unreadable, or readable by others (as the listener key files are);
-- a field is unknown, malformed, or breaks `Custody::new` (a rail outside 1c's list, a wrong
-  minimum, keys that are not two rising canonical points);
-- **a mainnet rail** (`Custody::is_mainnet`): "FBX_LAUNCH_TERMS launches test journals only". A
-  mainnet journal's launch stays the ceremony's (spec 1p 9f and 9g). This plan adds no mainnet
-  path.
-
-**What this does not weaken.** A mainnet journal keeps every rule:
-- `check_backup_position` still demands a verifier (`http.rs:1635-1643`);
-- authorization, the house-address gate, fencing and the flags still run only on
-  `is_mainnet` terms (1c lines 177-187; `ledgers.rs:2910`).
-
-The setting cannot make a mainnet journal, and it cannot change the terms of an existing one.
-
-## 3. Slices, tests first
-
-Each slice is its own PR: plan, then failing tests, then code. The tests live in
-`crates/fbx-api/tests/binary.rs`, which spawns the real binary (`exchange_with`, as
-`bad_backup_settings_are_refused_before_the_lease` does, `binary.rs:1021-1045`), plus one unit test
-in fbx-journal. The tests commit adds only a `Custody::from_launch_terms` stub that refuses
-everything, so each test reaches its own assertion.
+Each slice is its own PR: plan, failing tests, code.
+- **Binary tests** go in `crates/fbx-api/tests/binary.rs`, spawning the real binary
+  (`exchange_with`, `binary.rs:222`, as `bad_backup_settings_are_refused_before_the_lease` does,
+  `binary.rs:1021-1045`).
+- **Seeding.** A test that needs an already-launched journal seeds it without this feature. A
+  format-2 journal is seeded with `Writer::start_format_2` in-process (as `binary.rs:4781` does),
+  then dropped. A format-1 journal is seeded with `Chain::launch` records (`started_journal`,
+  `binary.rs:4236-4250`).
+- **Scaffolding.** The tests commit adds only a `Custody::from_launch_terms` stub that refuses
+  everything, the `LAUNCH_TERMS_MAX` constant, and test-util stop points in the binary (the crate's
+  `test-util` pattern, `http.rs:1172`). So each test reaches its own assertion.
 
 | Test | Expected outcome | Red without the code because |
 |---|---|---|
-| `a_test_journal_launches_with_its_rails` | empty journal, the setting with `BTC/bitcoin-regtest`: `GET journal` answers that rail, `mainnet` false, and the launch record's `rails` and `operators` equal the file's | the binary ignores the setting: `rails` is `[]` |
-| `a_rails_journal_restarts_with_the_same_terms` | stop, start again with the same setting, and also with it unset: both replay, `GET journal` keeps the rail, no record is added | the first start launched no rails |
-| `other_terms_on_a_launched_journal_are_refused` | restart with a second rail added: exit 2 naming `FBX_LAUNCH_TERMS`; journal unchanged | starts and serves |
-| `a_format_1_journal_is_not_upgraded_by_the_setting` | a format-1 journal, then a start with the setting: exit 2; no `format_upgrade` | starts, ignoring it |
-| `a_mainnet_rail_is_refused` | `BTC/bitcoin` in the file: exit 2 "test journals only"; the lease was never taken | starts with no rails |
-| `bad_launch_terms_are_refused_before_the_lease` | unreadable, readable by others, unknown field, wrong minimum, one key, falling keys: each exit 2 naming the setting | starts |
-| `launch_terms_use_the_launch_grammar` (fbx-journal unit) | the file form of the launch vector's terms (`crates/fbx-journal/tests/record_lines_format2.json`) decodes to the same `Custody` as that launch record | the stub refuses |
-| `a_custody_service_finds_its_rail` (custody repo, slice 2) | fbx-custody's start check passes against this binary | rails `[]` (blocked today) |
+| `a_test_journal_launches_with_its_rails` | empty journal, regtest rail, no limits in the file: `GET journal` answers the full `launch`, `mainnet` false, the rail's `minimum`, `rail`, `token`, and certification's `limits` and `markets` | `rails` is `[]` |
+| `the_pilot_file_launches_its_explicit_limits` | the section 5 file with `BTC/bitcoin-testnet4`: `GET journal`'s `limits` and `markets` equal the file's | no `limits` field; no rails |
+| `a_seeded_rails_journal_restarts_with_equal_terms` | a seeded format-2 journal; a start with equal terms (keys reordered inside objects, whitespace, defaults omitted vs written explicitly): replays, no record added | the stub refuses the file |
+| `a_journal_whose_limits_changed_still_matches_its_launch` | a seeded format-2 journal plus a signed `limits_changed`; the original file: replays | stub |
+| `a_recovered_generation_still_matches_its_launch` | a seeded format-2 journal plus a `region_loss_recovery`; the original file: replays | stub |
+| `other_terms_on_a_launched_journal_are_refused` | seeded format-2; a file with a second rail, other keys, other limits: each exit 2, journal unchanged | starts and serves |
+| `a_format_1_journal_is_not_upgraded_by_the_setting` | seeded format-1; a start with the setting: exit 2; no `format_upgrade` | starts, ignoring it |
+| `a_missing_or_changed_file_on_restart_is_refused` | after a launch, the file removed, then replaced by other terms: exit 2 each | starts |
+| `every_mainnet_rail_is_refused` | `BTC/bitcoin`, `ETH/ethereum`, `USDT/ethereum` each alone, and each mixed with a test rail: exit 2 "test journals only"; the lease is never taken | starts |
+| `invalid_rail_ids_are_refused` | `btc/bitcoin-testnet4`, `BTC/testnet4`, `BTC/bitcoin-testnet3`, unsorted rails, falling keys: exit 2 | starts |
+| `the_file_grammar_is_strict` | duplicate key (top level, in `limits`, in a rail), unknown nested field, `limits` without `markets`, an absent `day`, a malformed decimal, trailing input: exit 2 each | starts |
+| `the_file_is_read_once_owner_only_and_bounded` | a symlink, mode 0644, a file over 64 KiB, a file that shrinks between the size check and the read (at a stop point), a FIFO; and, at a stop point between open and read, the path replaced: the original descriptor's bytes are used. Each exits 2 except the last | starts |
+| `a_file_of_another_owner_is_refused` (fbx-api unit) | the descriptor check is a pure function of the open file's metadata and the process's uid; given the metadata of a root-owned file the test can open (`/etc/hostname`, owner 0) and a non-root uid, it refuses naming the owner. A test runner with uid 0 fails the test, never skips it | the stub accepts |
+| `a_competing_launch_before_the_lease_is_judged_under_it` | at a stop point after the pre-lease read, a seeded writer launches the empty journal with other terms and releases: the binary exits 2 "differs" and writes nothing | no under-lease check |
+| `a_competing_upgrade_before_the_lease_is_judged_under_it` | the same, with a format-1 journal upgraded at the stop point: exit 2 | no under-lease check |
+| `a_railed_asset_gets_no_faucet_claim` | a BTC-testnet4 journal: a claim credits USDT only, never BTC, before and after a USDT seed, after a BTC deposit funds a user, and across a restart (replay gives the same balances) | the claim credits both, or is `faucet_empty` |
+| `a_seed_funds_only_an_unrailed_asset` | a BTC seed is refused; a USDT seed signed with OpenSSL keys is taken, and the next claim pays 10,000 USDT | seed refused with any rail |
+| `launch_terms_use_the_launch_grammar` (fbx-journal unit) | the file form of the vector launch's terms (`crates/fbx-journal/tests/record_lines_format2.json`) decodes to the same `Custody` as that launch record | stub |
 
 | Slice | Builds |
 |---|---|
-| Z1 | this plan |
-| Z2 | the failing tests above (the last row lives in fbx-custody) |
-| Z3 | `Custody::from_launch_terms`, `fbx_io::launch_terms`, the setting in `main.rs` (one branch at `main.rs:1259`), and its line in `main.rs`'s module doc (lines 14-23) |
+| Z1 | this plan and section 4's 1c changes (spec only) |
+| Z2 | the failing tests above |
+| Z3 | `Custody::from_launch_terms`, the file read, `fbx_io::launch_terms`, the two-step check in `main.rs` (one branch at `main.rs:1259`), `GET journal`'s `limits` and `markets` (1o's answer gains two fields; custody's parser must take them, and section 7's run of its binary proves it), the module doc (`main.rs` lines 14-23) |
+| Z4 | the faucet and `seed` rule of section 4, in `book.rs:1784-1822` and `ledgers.rs:1947`, with `check/journal_lines.py` and its vectors kept passing (`python3 -I check/journal_lines.py` prints only `PASS`) |
 
-## 4. Done when
+## 7. Done when
 
-- Z2 and Z3 are merged, and fbx-exchange CI is green on that tree:
+- Z2 to Z4 are merged, and fbx-exchange CI is green on that tree:
   `cargo test --workspace --locked > test.log 2>&1 && python3 check/test_inventory.py test.log`
   prints `PASS`, with `binary` in the inventory.
-- On the pilot host, with `FBX_LAUNCH_TERMS` naming `BTC/bitcoin-testnet4`,
-  `curl --cert … https://<custody listener>/internal/v1/journal` answers that rail.
-- fbx-custody's start check passes against that commit.
+- **The full journal answer is checked.** On the pilot host, with the section 5 file,
+  `curl --cert … https://<custody listener>/internal/v1/journal` answers:
+  - the launch hash of the launch record;
+  - `"mainnet": false`;
+  - exactly one rail, `{"minimum": "10000", "rail": "BTC/bitcoin-testnet4", "token": null}`;
+  - `limits` and `markets` equal to the file.
+- **The real custody binary passes and fails as it should.** fbx-custody's start check (3a-3 on
+  `feat/3a3-s1-service`, settings table line 60; slice 1's checks, line 662) is run against that
+  exchange commit:
+  - it passes with `FBX_CUSTODY_RAILS=BTC/bitcoin-regtest` against a regtest-rail journal;
+  - it exits 2 naming the rail with `FBX_CUSTODY_RAILS=BTC/bitcoin-testnet4` against the same
+    journal.
 
-## 5. Owner questions, with defaults
+## 8. Owner questions, with defaults
 
-1. Which two operator keys sign the testnet journal? Recommended default: two fresh test keys on
-   your two devices, never the mainnet ones (spec 1p's key files).
-2. Launch the testnet journal with the pilot caps (1c's `net` of 50,000,000 micro-USDT), or with
-   certification limits? Recommended default: the pilot caps, written into the file's `limits`, so
-   the rehearsal runs the same numbers as mainnet.
-3. Keep the old format-1 cert-host journal as it is, rather than upgrading it? Recommended default:
-   yes. The testnet pilot launches a new, empty journal.
+1. Which two operator keys sign the testnet journal and its USDT seed? Recommended default: two
+   fresh OpenSSL Ed25519 test keys on your two devices, never the mainnet ones.
+2. Do you accept section 4's ruling: railed assets get no faucet claims, USDT comes from the faucet
+   backed by one signed seed, and the first journal is BTC-testnet4 only for deposits? Recommended
+   default: yes. The other path, a signed BTC `gain`, would let testers withdraw BTC that is on no
+   chain.
+3. How much USDT should the seed hold? Recommended default: 100,000 USDT, enough for ten claims.
+4. Keep the old format-1 cert-host journal as it is? Recommended default: yes. The testnet pilot
+   launches a new, empty journal.
