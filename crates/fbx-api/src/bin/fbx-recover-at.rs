@@ -7,12 +7,15 @@
 //! `fbx-recover-at --at <seq> --generation <32 hex> [--verified <gen>:<seq>:<hash>]` reads
 //! `FBX_JOURNAL_URL`, `FBX_ADMIN_URL`, `FBX_BUCKET`, `FBX_BACKUP_POSITION` (`verifier`, the
 //! default, or `primary`), `FBX_S3_PATH_STYLE` and the AWS SDK's own settings, as `fbx-exchange`
-//! reads them. Under the writer lease it finds the floor the exchange's own `verified_run` would
-//! answer, checks the cut against the segments the bucket holds, and in one transaction deletes
+//! reads them. It refuses two URLs that name different databases. Under the writer lease it
+//! finds the floor the exchange's own `verified_run` would answer, checks the cut against the segments the bucket holds, and in one transaction deletes
 //! the journal and segment rows past the cut and appends the recovery record of a new
 //! generation. It prints one JSON line on standard output and exits 0 when the recovery is
 //! committed and the lease released, 2 when it refused before any commit, 3 when the recovery is
 //! committed but the release or the report failed, and 4 when the commit's outcome is unknown.
+//!
+//! Test seams: `FBX_RECOVER_AT_STOP` names a stop point, and `FBX_RECOVER_AT_BOUND_MS` replaces
+//! the sessions' bound (`fbx_budget::WRITER_TRANSACTION_BOUND`) for a test that holds a commit.
 
 use std::collections::BTreeSet;
 use std::io::Write as _;
@@ -38,6 +41,7 @@ const LEASE: Duration = fbx_budget::DEFAULT_LEASE;
 const BOUND: Duration = fbx_budget::WRITER_TRANSACTION_BOUND;
 const BUCKET_LEASE: Duration = fbx_budget::INSTALL_LEASE;
 const SETTLE: &str = "BEGIN; SELECT 1 FROM public.lease WHERE id = 1 FOR UPDATE; SELECT seq, encode(generation, 'hex') FROM public.journal ORDER BY seq DESC LIMIT 1; COMMIT;";
+const IDENTITY: &str = "SELECT (SELECT system_identifier FROM pg_catalog.pg_control_system())::text, (SELECT oid FROM pg_catalog.pg_database WHERE datname = pg_catalog.current_database())::bigint, (SELECT generation FROM public.journal WHERE seq = 1), (SELECT hash FROM public.journal WHERE seq = 1)";
 const USAGE: &str =
     "usage: fbx-recover-at --at <seq> --generation <32 hex> [--verified <gen>:<seq>:<hash>]";
 
@@ -53,6 +57,18 @@ enum Failure {
 
 fn refused(why: impl Into<String>) -> Failure {
     Failure::Refused(why.into())
+}
+
+/// A database error with its causes, which `tokio_postgres::Error`'s own text leaves out.
+fn pg(e: &tokio_postgres::Error) -> String {
+    let mut text = e.to_string();
+    let mut cause = std::error::Error::source(e);
+    while let Some(next) = cause {
+        text.push_str(": ");
+        text.push_str(&next.to_string());
+        cause = next.source();
+    }
+    text
 }
 
 /// A test-util stop point, named by `FBX_RECOVER_AT_STOP`.
@@ -117,6 +133,7 @@ struct Settings {
     admin_url: String,
     bucket: String,
     path_style: bool,
+    bound: Duration,
     at: u64,
     generation: Generation,
     floor: Floor,
@@ -175,8 +192,31 @@ impl Settings {
                 )));
             }
         };
+        let bound = match setting("FBX_RECOVER_AT_BOUND_MS")? {
+            None => BOUND,
+            Some(ms) => ms
+                .parse::<u64>()
+                .ok()
+                .filter(|ms| *ms > 0)
+                .map(Duration::from_millis)
+                .ok_or_else(|| {
+                    refused(format!(
+                        "FBX_RECOVER_AT_BOUND_MS must be milliseconds above 0, not {ms:?}"
+                    ))
+                })?,
+        };
         let (mut at, mut generation, mut verified) = (None, None, None);
-        let args: Vec<String> = std::env::args().skip(1).collect();
+        let args: Vec<String> = std::env::args_os()
+            .skip(1)
+            .map(|arg| {
+                arg.into_string().map_err(|arg| {
+                    refused(format!(
+                        "the argument {} is not Unicode; {USAGE}",
+                        arg.display()
+                    ))
+                })
+            })
+            .collect::<Result<_, _>>()?;
         let mut words = args.iter();
         while let Some(flag) = words.next() {
             let slot = match flag.as_str() {
@@ -226,6 +266,7 @@ impl Settings {
             admin_url,
             bucket,
             path_style,
+            bound,
             at,
             generation,
             floor,
@@ -296,19 +337,51 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn admin_session(url: &str) -> Result<Client, String> {
+async fn session(name: &str, url: &str, bound: Duration) -> Result<Client, String> {
     let (client, connection) = tokio_postgres::connect(url, NoTls)
         .await
-        .map_err(|e| format!("FBX_ADMIN_URL: {e}"))?;
+        .map_err(|e| format!("{name}: {}", pg(&e)))?;
     tokio::spawn(connection);
-    let bound = BOUND.as_millis();
+    let bound = bound.as_millis();
     client
         .batch_execute(&format!(
             "SET transaction_timeout = '{bound}ms'; SET lock_timeout = '{bound}ms'"
         ))
         .await
-        .map_err(|e| format!("FBX_ADMIN_URL: {e}"))?;
+        .map_err(|e| format!("{name}: {}", pg(&e)))?;
     Ok(client)
+}
+
+async fn admin_session(url: &str, bound: Duration) -> Result<Client, String> {
+    session("FBX_ADMIN_URL", url, bound).await
+}
+
+/// The cluster's system identifier, the database's oid and the launch row's generation and hash.
+type Identity = (String, i64, Option<Vec<u8>>, Option<Vec<u8>>);
+
+async fn identity(name: &str, client: &Client) -> Result<Identity, Failure> {
+    let row = client
+        .query_one(IDENTITY, &[])
+        .await
+        .map_err(|e| refused(format!("{name}: {}", pg(&e))))?;
+    Ok((row.get(0), row.get(1), row.get(2), row.get(3)))
+}
+
+/// Refuses unless both URLs name one database: the mainnet check, the lease and the change must
+/// all be on it.
+async fn one_database(s: &Settings, admin: &Client) -> Result<(), Failure> {
+    let journal = session("FBX_JOURNAL_URL", &s.journal_url, s.bound)
+        .await
+        .map_err(refused)?;
+    let theirs = identity("FBX_JOURNAL_URL", &journal).await?;
+    let ours = identity("FBX_ADMIN_URL", admin).await?;
+    if theirs != ours {
+        return Err(refused(
+            "FBX_JOURNAL_URL and FBX_ADMIN_URL name different databases (cluster, database or \
+             launch record): this fixture changes only one database, under its own lease",
+        ));
+    }
+    Ok(())
 }
 
 async fn s3_client(path_style: bool) -> aws_sdk_s3::Client {
@@ -339,7 +412,10 @@ fn system_now() -> UtcMicros {
 
 async fn run() -> Result<Report, Failure> {
     let s = Settings::read()?;
-    let mut admin = admin_session(&s.admin_url).await.map_err(refused)?;
+    let mut admin = admin_session(&s.admin_url, s.bound)
+        .await
+        .map_err(refused)?;
+    one_database(&s, &admin).await?;
     if is_mainnet(&mut admin)
         .await
         .map_err(|e| refused(format!("FBX_ADMIN_URL: {e}")))?
@@ -476,10 +552,16 @@ async fn under_lease(
             floor.position.seq()
         )));
     }
-    let (launch, _) = record_at(db, 1)
+    let (launch, launch_hash) = record_at(db, 1)
         .await?
         .ok_or_else(|| refused("the journal has no launch record"))?;
     let launch = launch.position.generation();
+    let (_, _, _, admin_launch) = identity("FBX_ADMIN_URL", admin).await?;
+    if admin_launch.as_deref() != Some(launch_hash.as_bytes().as_slice()) {
+        return Err(refused(
+            "FBX_JOURNAL_URL and FBX_ADMIN_URL name different databases: the launch records differ",
+        ));
+    }
     let segments = store.list().await.map_err(|e| storage(&e))?;
     let walked = walk(&segments, Checkpoint::before_launch(launch));
     let (at_record, at_hash) = record_at(db, s.at)
@@ -565,9 +647,10 @@ async fn change(
     let pid: i32 = admin
         .query_one("SELECT pg_backend_pid()", &[])
         .await
-        .map_err(|e| refused(format!("FBX_ADMIN_URL: {e}")))?
+        .map_err(|e| refused(format!("FBX_ADMIN_URL: {}", pg(&e))))?
         .get(0);
-    let failed = |e: tokio_postgres::Error| refused(format!("the change is rolled back: {e}"));
+    let failed =
+        |e: tokio_postgres::Error| refused(format!("the change is rolled back: {}", pg(&e)));
     let txn = admin.transaction().await.map_err(failed)?;
     txn.execute("DELETE FROM public.segment WHERE first > $1", &[&at])
         .await
@@ -613,15 +696,20 @@ async fn change(
     if s.stop == Stop::HoldBeforeCommit {
         s.stop.hold(pid).await?;
     }
-    let committed = match s.stop {
-        Stop::LoseCommitAnswer | Stop::LoseCommitAnswerAndReconnect => {
-            txn.commit().await.map_err(failed)?;
+    let committed = match txn.commit().await {
+        Err(e) => Err(pg(&e)),
+        Ok(())
+            if matches!(
+                s.stop,
+                Stop::LoseCommitAnswer | Stop::LoseCommitAnswerAndReconnect
+            ) =>
+        {
             Err(format!(
                 "the commit's answer was lost (stop point {})",
                 s.stop.name()
             ))
         }
-        _ => txn.commit().await.map_err(|e| e.to_string()),
+        Ok(()) => Ok(()),
     };
     let Err(lost) = committed else {
         return Ok(());
@@ -632,7 +720,7 @@ async fn change(
             s.stop.name()
         ))
     } else {
-        settle(&s.admin_url, s.generation).await
+        settle(&s.admin_url, s.bound, s.generation).await
     };
     match settled {
         Ok(true) => Ok(()),
@@ -653,24 +741,24 @@ async fn change(
 /// Settles a commit whose answer was lost: one transaction that first takes the lease row's
 /// exclusive lock, which waits out any transaction still holding its shared lock (the append's,
 /// through `fbx_check_lease`), and only then reads the journal's last row.
-async fn settle(admin_url: &str, generation: Generation) -> Result<bool, String> {
-    let mut client = admin_session(admin_url).await?;
+async fn settle(admin_url: &str, bound: Duration, generation: Generation) -> Result<bool, String> {
+    let mut client = admin_session(admin_url, bound).await?;
     let txn = client
         .transaction()
         .await
-        .map_err(|e| format!("the settling transaction: {e}"))?;
+        .map_err(|e| format!("the settling transaction: {}", pg(&e)))?;
     txn.execute("SELECT 1 FROM public.lease WHERE id = 1 FOR UPDATE", &[])
         .await
-        .map_err(|e| format!("the settling lock: {e}"))?;
+        .map_err(|e| format!("the settling lock: {}", pg(&e)))?;
     let row = txn
         .query_opt(
             "SELECT seq, encode(generation, 'hex') FROM public.journal ORDER BY seq DESC LIMIT 1",
             &[],
         )
         .await
-        .map_err(|e| format!("the settling read: {e}"))?;
+        .map_err(|e| format!("the settling read: {}", pg(&e)))?;
     txn.commit()
         .await
-        .map_err(|e| format!("the settling commit: {e}"))?;
+        .map_err(|e| format!("the settling commit: {}", pg(&e)))?;
     Ok(row.is_some_and(|row| row.get::<_, String>(1) == format!("{:032x}", generation.get())))
 }
