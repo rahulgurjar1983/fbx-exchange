@@ -478,7 +478,7 @@ each test binary and how many tests passed.
 | The verifier's passes and hourly audit, with the test PostgreSQL and MinIO | `env=$(check/test_env.sh) && eval "$env"`, then `cargo test -p fbx-verifier --locked` | exit 0 |
 | Every test drops its database | `check/test_db_leftovers.sh <postgres container>` | `PASS` |
 | Seal speed | `cargo run --release --locked -p fbx-core --example seal_speed` | exit 0 |
-| Lints stop a plain build | `python3 check/lints_deny.py` | last line starts `PASS` |
+| Lints stop a plain build, and the wildcard lint (`clippy::wildcard_enum_match_arm`) stops a wildcard arm in each file that denies it | `python3 check/lints_deny.py` | last line starts `PASS` |
 | Supply chain | `cargo hack check --workspace --each-feature --locked && cargo audit --deny warnings && cargo deny check` | exit 0 |
 | Clearing rules, second build | `python3 check/clearing_cases.py && python3 check/fuzz_tie_price.py && python3 check/fuzz_unfilled.py` | `clearing_cases.py` prints `PASS` on every line; each fuzz script ends with its count, 0 |
 | Seal commitment, second build | `python3 check/seal_commitment.py` | every line `PASS` |
