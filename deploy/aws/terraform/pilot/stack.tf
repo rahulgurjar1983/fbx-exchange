@@ -223,7 +223,8 @@ resource "aws_iam_role" "cert_writer" {
   name               = "fbx-pilot-cert-writer"
   assume_role_policy = local.ec2_assume
   tags = {
-    Name = "fbx-pilot-cert-writer"
+    "fbx-part" = "host"
+    Name       = "fbx-pilot-cert-writer"
   }
 }
 
@@ -238,11 +239,17 @@ resource "aws_iam_instance_profile" "cert_writer" {
   provider = aws.primary
   name     = "fbx-pilot-cert-writer"
   role     = aws_iam_role.cert_writer.name
+  tags = {
+    "fbx-part" = "host"
+  }
 }
 
 resource "aws_route53_zone" "pilot" {
   provider = aws.primary
   name     = var.pilot_domain
+  tags = {
+    "fbx-part" = "host"
+  }
 }
 
 resource "aws_route53_record" "host" {
@@ -338,7 +345,8 @@ resource "aws_s3_bucket" "mail" {
   bucket_namespace = "account-regional"
   force_destroy    = false
   tags = {
-    Name = var.mail_bucket
+    "fbx-part" = "host"
+    Name       = var.mail_bucket
   }
 }
 
@@ -416,6 +424,9 @@ resource "aws_ses_active_receipt_rule_set" "pilot" {
 resource "aws_sns_topic" "ses_feedback" {
   provider = aws.primary
   name     = local.feedback_topic
+  tags = {
+    "fbx-part" = "host"
+  }
 }
 
 resource "aws_sns_topic_policy" "ses_feedback" {
@@ -449,13 +460,17 @@ resource "aws_cloudwatch_metric_alarm" "ses_feedback" {
   treat_missing_data  = "notBreaching"
   alarm_actions       = [local.alerts_topic_arn]
   depends_on          = [aws_sns_topic_policy.alerts, aws_sns_topic.ses_feedback]
+  tags = {
+    "fbx-part" = "host"
+  }
 }
 
 resource "aws_iam_user" "ses_smtp" {
   provider = aws.primary
   name     = "fbx-pilot-ses-smtp"
   tags = {
-    Name = "fbx-pilot-ses-smtp"
+    "fbx-part" = "host"
+    Name       = "fbx-pilot-ses-smtp"
   }
 }
 
