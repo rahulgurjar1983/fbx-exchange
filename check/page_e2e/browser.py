@@ -283,11 +283,29 @@ def heading(page, name):
     expect(page.get_by_role("heading", name=name, exact=True)).to_be_visible()
 
 
+DISCLOSURE = [
+    "Your sign-in details are kept apart from the trading records and cannot be rebuilt from them.",
+    "If you lose your authenticator or your password, the operator resets it and you keep your account.",
+    "If you ask for a fresh account instead, the old account and its faucet balance are lost.",
+    "A session lasts 24 hours; then you sign in again.",
+]
+
+
+def disclosure_before_the_form(page):
+    note = page.get_by_role("note", name="Before you sign up")
+    expect(note).to_be_visible()
+    for line in DISCLOSURE:
+        expect(note.get_by_text(line, exact=True)).to_be_visible()
+    if note.bounding_box()["y"] >= page.get_by_label("Email").bounding_box()["y"]:
+        fail("the recovery limit is shown below the registration form, not before it")
+
+
 def sign_up(page, email, password):
     page.goto("/")
     heading(page, "Sign in")
     page.get_by_role("button", name="Create an account").click()
     heading(page, "Sign up")
+    disclosure_before_the_form(page)
     page.get_by_label("Email").fill(email)
     page.get_by_label("Password").fill(password)
     page.get_by_role("button", name="Sign up").click()
@@ -382,6 +400,7 @@ def main_flow(run):
     email = f"page-{secrets.token_hex(6)}@example.test"
     password = secrets.token_urlsafe(18)
     sign_up(page, email, password)
+    passed("page_shows_the_recovery_limit_before_registration: the Sign up screen shows the four recovery and session lines above its form")
     posts = [r.url for r in run.requests if r.method == "POST" and "/auth/self-service/" in r.url]
     if len(posts) != 1 or "/registration?flow=" not in posts[0]:
         fail(f"sign up sent {posts}, not one registration")
