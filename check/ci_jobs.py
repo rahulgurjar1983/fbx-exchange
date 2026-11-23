@@ -45,6 +45,13 @@ def image_problems(image, where):
     return []
 
 
+def knob_problems(owner, where):
+    env = owner.get("env") if isinstance(owner, dict) else None
+    if not isinstance(env, dict):
+        return []
+    return [f"{where}: env sets {key}, a clean-up bound only ci_cleanup.sh may set" for key in env if str(key).startswith("FBX_CI_DOCKER_")]
+
+
 def run_defaults(owner):
     defaults = owner.get("defaults") if isinstance(owner, dict) else None
     run = defaults.get("run") if isinstance(defaults, dict) else None
@@ -66,6 +73,7 @@ def shell_problems(job, steps, where):
             found.append(f"{where} step {label!r}: sets its own shell {step['shell']!r}, so a cancel would leave its processes")
         if "working-directory" in step:
             found.append(f"{where} step {label!r}: its working-directory moves {STEP_SHELL!r} off the checkout")
+        found += knob_problems(step, f"{where} step {label!r}")
     return found
 
 
@@ -79,6 +87,7 @@ def workflow_problems(workflow, name):
         found.append(f"{name}: defaults.run.shell is {top.get('shell')!r}, not {STEP_SHELL!r}, so a cancelled step would leave its processes")
     if "working-directory" in top:
         found.append(f"{name}: defaults.run.working-directory moves {STEP_SHELL!r} off the checkout")
+    found += knob_problems(workflow, name)
     for job_id, job in jobs.items():
         where = f"{name} job {job_id}"
         if job.get("runs-on") != FLEET:
@@ -90,6 +99,7 @@ def workflow_problems(workflow, name):
         for service, spec in (services.items() if isinstance(services, dict) else [("services", services)]):
             found += image_problems(spec.get("image") if isinstance(spec, dict) else None, f"{where} service {service}")
         found += step_problems(job.get("steps"), where)
+        found += knob_problems(job, where)
         found += shell_problems(job, job.get("steps"), where)
     return found
 
@@ -98,7 +108,11 @@ def action_problems(action, name):
     runs = action.get("runs") if isinstance(action, dict) else None
     if not isinstance(runs, dict):
         return [f"{name}: no runs"]
-    return step_problems(runs.get("steps"), name)
+    found = step_problems(runs.get("steps"), name)
+    for step in runs.get("steps") or []:
+        if isinstance(step, dict) and "run" in step:
+            found.append(f"{name}: a run step in a local action, which defaults.run and {STEP_SHELL!r} do not reach")
+    return found
 
 
 def load(path):
@@ -133,7 +147,7 @@ def main():
     if fails:
         sys.exit(f"{len(fails)} failed")
     print(
-        f"PASS: every job in {len(workflows)} workflow file(s) runs on the fleet and every run step in {STEP_SHELL!r}, and no step there or in "
+        f"PASS: every job in {len(workflows)} workflow file(s) runs on the fleet and every workflow run step in {STEP_SHELL!r}, and no step there or in "
         f"{len(actions)} local action(s) uses a setup or cache action or an unpinned action, and every step, service and job image is pinned"
     )
 
