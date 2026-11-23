@@ -1,3 +1,4 @@
+#![cfg_attr(not(test), deny(clippy::wildcard_enum_match_arm))]
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
@@ -456,7 +457,32 @@ impl Body {
     pub fn rails(&self) -> Vec<&str> {
         match self {
             Self::Custody(event) => event.rails(),
-            _ => Vec::new(),
+            Self::Launch { .. }
+            | Self::FormatUpgrade { .. }
+            | Self::BookListed
+            | Self::CustodyBalance(_)
+            | Self::SegmentConfirmed { .. }
+            | Self::ClockSample { .. }
+            | Self::Seal { .. }
+            | Self::SealSkipped { .. }
+            | Self::RegionLossRecovery { .. }
+            | Self::AccountOpened
+            | Self::FaucetCredit { .. }
+            | Self::OrderAccepted { .. }
+            | Self::OrderRejected { .. }
+            | Self::OrderCancelled { .. }
+            | Self::OrderModified { .. }
+            | Self::OrderReplaced { .. }
+            | Self::CancelAll { .. }
+            | Self::Balance { .. }
+            | Self::OrderExpired { .. }
+            | Self::FeeReleased { .. }
+            | Self::RequestQueued { .. }
+            | Self::RequestRefused { .. }
+            | Self::Outcome { .. }
+            | Self::Fill { .. }
+            | Self::Rotation { .. }
+            | Self::Snapshot { .. } => Vec::new(),
         }
     }
 
@@ -475,7 +501,23 @@ impl Body {
             Self::Custody(event) => event.kind(),
             Self::CustodyBalance(_) => "balance",
             Self::SegmentConfirmed { .. } => "segment_confirmed",
-            _ => "unknown",
+            Self::AccountOpened
+            | Self::FaucetCredit { .. }
+            | Self::OrderAccepted { .. }
+            | Self::OrderRejected { .. }
+            | Self::OrderCancelled { .. }
+            | Self::OrderModified { .. }
+            | Self::OrderReplaced { .. }
+            | Self::CancelAll { .. }
+            | Self::Balance { .. }
+            | Self::OrderExpired { .. }
+            | Self::FeeReleased { .. }
+            | Self::RequestQueued { .. }
+            | Self::RequestRefused { .. }
+            | Self::Outcome { .. }
+            | Self::Fill { .. }
+            | Self::Rotation { .. }
+            | Self::Snapshot { .. } => "unknown",
         }
     }
 
@@ -490,6 +532,7 @@ impl Body {
         Ok(value)
     }
 
+    #[expect(clippy::too_many_lines, reason = "the match lists every variant")]
     fn to_value_without_book(&self, format: RecordFormat) -> Result<Value, JournalError> {
         if let Some(value) = kinds::to_value(self) {
             return Ok(value);
@@ -575,7 +618,25 @@ impl Body {
                 last,
                 clock_error_ns,
             } => Ok(segment_confirmed_value(segment, *last, *clock_error_ns)),
-            _ => Err(JournalError::new("a kind with no encoding", self.kind())),
+            Self::AccountOpened
+            | Self::FaucetCredit { .. }
+            | Self::OrderAccepted { .. }
+            | Self::OrderRejected { .. }
+            | Self::OrderCancelled { .. }
+            | Self::OrderModified { .. }
+            | Self::OrderReplaced { .. }
+            | Self::CancelAll { .. }
+            | Self::Balance { .. }
+            | Self::OrderExpired { .. }
+            | Self::FeeReleased { .. }
+            | Self::RequestQueued { .. }
+            | Self::RequestRefused { .. }
+            | Self::Outcome { .. }
+            | Self::Fill { .. }
+            | Self::Rotation { .. }
+            | Self::Snapshot { .. } => {
+                Err(JournalError::new("a kind with no encoding", self.kind()))
+            }
         }
     }
 
@@ -844,7 +905,31 @@ impl Record {
                     self.position,
                 ))
             }
-            _ => Ok(()),
+            Body::Launch { .. }
+            | Body::FormatUpgrade { .. }
+            | Body::BookListed
+            | Body::SegmentConfirmed { .. }
+            | Body::ClockSample { .. }
+            | Body::Seal { .. }
+            | Body::SealSkipped { .. }
+            | Body::RegionLossRecovery { .. }
+            | Body::AccountOpened
+            | Body::FaucetCredit { .. }
+            | Body::OrderAccepted { .. }
+            | Body::OrderRejected { .. }
+            | Body::OrderCancelled { .. }
+            | Body::OrderModified { .. }
+            | Body::OrderReplaced { .. }
+            | Body::CancelAll { .. }
+            | Body::Balance { .. }
+            | Body::OrderExpired { .. }
+            | Body::FeeReleased { .. }
+            | Body::RequestQueued { .. }
+            | Body::RequestRefused { .. }
+            | Body::Outcome { .. }
+            | Body::Fill { .. }
+            | Body::Rotation { .. }
+            | Body::Snapshot { .. } => Ok(()),
         }
     }
 
@@ -941,7 +1026,33 @@ impl Record {
                     self.position,
                 ))
             }
-            _ => Ok(()),
+            Body::Launch { .. }
+            | Body::FormatUpgrade { .. }
+            | Body::BookListed
+            | Body::Custody(_)
+            | Body::CustodyBalance(_)
+            | Body::SegmentConfirmed { .. }
+            | Body::ClockSample { .. }
+            | Body::Seal { .. }
+            | Body::SealSkipped { .. }
+            | Body::RegionLossRecovery { .. }
+            | Body::AccountOpened
+            | Body::FaucetCredit { .. }
+            | Body::OrderAccepted { .. }
+            | Body::OrderRejected { .. }
+            | Body::OrderCancelled { .. }
+            | Body::OrderModified { .. }
+            | Body::OrderReplaced { .. }
+            | Body::CancelAll { .. }
+            | Body::Balance { .. }
+            | Body::OrderExpired { .. }
+            | Body::FeeReleased { .. }
+            | Body::RequestQueued { .. }
+            | Body::RequestRefused { .. }
+            | Body::Outcome { .. }
+            | Body::Fill { .. }
+            | Body::Rotation { .. }
+            | Body::Snapshot { .. } => Ok(()),
         }
     }
 
