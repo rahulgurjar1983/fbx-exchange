@@ -11,6 +11,8 @@ pub mod internal;
 /// Strict internal protocol types.
 pub mod internal_protocol;
 pub mod keys;
+#[cfg(feature = "test-util")]
+pub mod recover_at;
 mod reference;
 mod service;
 mod sign_in;
