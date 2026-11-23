@@ -1,0 +1,16 @@
+chain=testnet4
+server=1
+prune={{ bitcoin_prune_mib }}
+blockfilterindex=1
+dbcache={{ bitcoin_dbcache_mib }}
+maxmempool={{ bitcoin_maxmempool_mb }}
+listen=0
+disablewallet=0
+rpccookieperms=group
+rpccookiefile=/run/{{ node_user }}/rpc.cookie
+[testnet4]
+rpcbind=127.0.0.1
+rpcallowip=127.0.0.1
+{% if bitcoin_connect is defined %}
+connect={{ bitcoin_connect }}
+{% endif %}

@@ -1,0 +1,14 @@
+{
+  "bitcoin_prune_mib": 30000,
+  "bitcoin_dbcache_mib": 300,
+  "bitcoin_maxmempool_mb": 50,
+  "node_user": "bitcoin-testnet4",
+  "node_mount": "/srv/bitcoin-testnet4",
+  "node_label": "fbx-cert-data",
+  "node_rpc_port": 48332,
+  "node_namespace": "fbx-pilot/cert",
+  "measure_log_group": "fbx-pilot-cert-node-measure",
+  "measure_log": "/var/log/fbx-node-testnet4/measure.jsonl",
+  "aws_region": "us-east-1",
+  "mainnet_instance_id": "i-011bee10bcf21df2a"
+}

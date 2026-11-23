@@ -1,0 +1,11 @@
+[Unit]
+Description=The fbx pilot certification data volume
+
+[Mount]
+What={{ node_device }}
+Where={{ node_mount }}
+Type=ext4
+Options=noatime,nodev,nosuid,noexec
+
+[Install]
+WantedBy=multi-user.target

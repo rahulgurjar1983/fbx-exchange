@@ -1,0 +1,370 @@
+- name: The fbx pilot certification custody instance's testnet4 node
+  hosts: cert_custody
+  become: true
+  force_handlers: true
+  vars_files:
+    - ../../pilot/ansible/pins.json
+    - cert.json
+  vars:
+    pilot: "{{ playbook_dir }}/../../pilot"
+    aws: "{{ playbook_dir }}/../../aws"
+    release_dir: "/var/cache/fbx/bitcoin-{{ bitcoin_version }}"
+    tarball: "bitcoin-{{ bitcoin_version }}-{{ bitcoin_platform }}.tar.gz"
+    volume_serial: "{{ data_volume_id | replace('-', '') }}"
+    node_device: "/dev/disk/by-id/nvme-Amazon_Elastic_Block_Store_{{ volume_serial }}"
+    mount_unit: "srv-bitcoin\\x2dtestnet4.mount"
+  tasks:
+    - name: The instance and its data volume are named by this module's Terraform output, and the instance is not the mainnet node's
+      ansible.builtin.assert:
+        that:
+          - data_volume_id is match('^vol-[0-9a-f]{17}$')
+          - cert_instance_id is match('^i-[0-9a-f]{17}$')
+          - cert_instance_id != mainnet_instance_id
+        fail_msg: "pass data_volume_id and cert_instance_id, the outputs of deploy/pilot-cert/terraform (deploy/pilot-cert/play.sh does); never the mainnet instance {{ mainnet_instance_id }}"
+
+    - name: The package lists are fresh
+      ansible.builtin.apt:
+        update_cache: true
+        cache_valid_time: 86400
+      changed_when: false
+
+    - name: Packages
+      ansible.builtin.apt:
+        name: [chrony, gnupg, python3, e2fsprogs, util-linux, iproute2]
+        state: present
+
+    - name: Services present
+      ansible.builtin.service_facts:
+      tags: [timesync]
+
+    - name: systemd-timesyncd is off
+      ansible.builtin.systemd_service:
+        name: systemd-timesyncd
+        state: stopped
+        enabled: false
+        masked: true
+      when: >-
+        'systemd-timesyncd.service' in ansible_facts.services and
+        ansible_facts.services['systemd-timesyncd.service'].status != 'not-found'
+      tags: [timesync]
+
+    - name: The host's chrony takes the Amazon Time Sync endpoint alone
+      ansible.builtin.copy:
+        src: "{{ aws }}/chrony.host.conf"
+        dest: /etc/chrony/chrony.conf
+        mode: "0644"
+      notify: Restart chrony
+      tags: [timesync]
+
+    - name: chrony runs
+      ansible.builtin.systemd_service:
+        name: chrony
+        state: started
+        enabled: true
+      tags: [timesync]
+
+    - name: sshd takes keys only, no root, and listens on loopback for Session Manager alone
+      ansible.builtin.copy:
+        dest: /etc/ssh/sshd_config.d/10-fbx.conf
+        content: |
+          ListenAddress 127.0.0.1
+          PasswordAuthentication no
+          KbdInteractiveAuthentication no
+          PermitRootLogin no
+        mode: "0644"
+      notify: Apply the sshd settings
+
+    - name: Handlers apply before anything reads the clock or the SSH listener
+      ansible.builtin.meta: flush_handlers
+
+    - name: chrony is synchronised to the endpoint
+      ansible.builtin.command:
+        cmd: chronyc waitsync 60 0.0001
+      changed_when: false
+      check_mode: false
+      tags: [timesync]
+
+    - name: Nothing but loopback listens for SSH
+      ansible.builtin.command:
+        cmd: ss -Htln sport = :22
+      register: ssh_listen
+      changed_when: false
+      check_mode: false
+      failed_when: >-
+        ssh_listen.rc != 0 or ssh_listen.stdout_lines | length == 0 or
+        ssh_listen.stdout_lines | map('split') | map(attribute=3) | reject('equalto', '127.0.0.1:22') | list | length > 0
+
+    - name: The testnet4 user runs the node
+      ansible.builtin.user:
+        name: "{{ node_user }}"
+        system: true
+        shell: /usr/sbin/nologin
+        home: "{{ node_mount }}"
+        create_home: false
+
+    - name: Every by-id link that names the data volume
+      ansible.builtin.find:
+        paths: /dev/disk/by-id
+        patterns: "*{{ volume_serial }}*"
+        file_type: link
+      register: volume_links
+
+    - name: Where each link points
+      ansible.builtin.stat:
+        path: "{{ item.path }}"
+        follow: false
+      loop: "{{ volume_links.files }}"
+      register: volume_link_stats
+
+    - name: The data volume is the one device its by-id link names
+      ansible.builtin.assert:
+        that:
+          - node_device in (volume_links.files | map(attribute='path') | list)
+          - volume_devices | length == 1
+        fail_msg: >-
+          refused before any mkfs: {{ node_device }} {{ 'is missing' if node_device not in (volume_links.files | map(attribute='path') | list) else 'and its other links name ' ~ (volume_devices | length) ~ ' devices: ' ~ (volume_devices | join(', ')) }}
+      vars:
+        volume_devices: "{{ volume_link_stats.results | map(attribute='stat.lnk_source') | unique | list }}"
+
+    - name: AWS says the data volume is attached to this instance
+      ansible.builtin.command:
+        argv:
+          - aws
+          - ec2
+          - describe-volumes
+          - --region
+          - "{{ aws_region }}"
+          - --volume-ids
+          - "{{ data_volume_id }}"
+          - --query
+          - "Volumes[0].Attachments[?State=='attached'].InstanceId"
+          - --output
+          - json
+      delegate_to: localhost
+      become: false
+      register: attached
+      changed_when: false
+      check_mode: false
+      failed_when: attached.rc != 0 or (attached.stdout | from_json) != [cert_instance_id]
+
+    - name: The data volume's file systems and partition tables, probed
+      ansible.builtin.command:
+        cmd: "blkid -p -o export {{ node_device }}"
+      register: probe
+      changed_when: false
+      check_mode: false
+      failed_when: probe.rc not in [0, 2]
+
+    - name: The data volume is blank or holds only this play's file system
+      ansible.builtin.assert:
+        that:
+          - probe.rc == 2 or (found.TYPE | default('') == 'ext4' and found.LABEL | default('') == node_label and 'PTTYPE' not in found)
+        fail_msg: "refused before any mkfs: {{ node_device }} holds {{ found }}, not nothing and not this play's ext4 {{ node_label }}"
+      vars:
+        found: "{{ dict(probe.stdout_lines | select('search', '=') | map('split', '=', 1)) }}"
+
+    - name: Where the data volume is mounted
+      ansible.builtin.command:
+        cmd: "lsblk -n -o MOUNTPOINTS {{ node_device }}"
+      register: mounted
+      changed_when: false
+      check_mode: false
+      failed_when: >-
+        mounted.rc != 0 or
+        (mounted.stdout_lines | map('trim') | reject('equalto', '') | reject('equalto', node_mount) | list | length > 0) or
+        (probe.rc == 2 and mounted.stdout_lines | map('trim') | reject('equalto', '') | list | length > 0)
+
+    - name: A blank data volume gets ext4 with no blocks reserved for root
+      ansible.builtin.command:
+        cmd: "mkfs.ext4 -q -m 0 -L {{ node_label }} {{ node_device }}"
+      when: probe.rc == 2
+
+    - name: The data volume's mount
+      ansible.builtin.template:
+        src: srv-bitcoin-testnet4.mount.j2
+        dest: "/etc/systemd/system/{{ mount_unit }}"
+        mode: "0644"
+      register: mount_file
+
+    - name: The data volume is mounted at boot
+      ansible.builtin.systemd_service:
+        name: "{{ mount_unit }}"
+        enabled: true
+        state: "{{ 'restarted' if mount_file is changed else 'started' }}"
+        daemon_reload: true
+
+    - name: The datadir is the testnet4 user's, its group may list it
+      ansible.builtin.file:
+        path: "{{ node_mount }}"
+        state: directory
+        owner: "{{ node_user }}"
+        group: "{{ node_user }}"
+        mode: "0750"
+
+    - name: Directories
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: directory
+        owner: "{{ item.owner }}"
+        group: "{{ item.owner }}"
+        mode: "{{ item.mode }}"
+      loop:
+        - { path: /var/cache/fbx, owner: root, mode: "0755" }
+        - { path: "{{ release_dir }}", owner: root, mode: "0755" }
+        - { path: /opt/fbx, owner: root, mode: "0755" }
+        - { path: /opt/fbx/bitcoin-builders, owner: root, mode: "0755" }
+        - { path: /usr/local/lib/fbx, owner: root, mode: "0755" }
+        - { path: /var/log/fbx-node-testnet4, owner: "{{ node_user }}", mode: "0755" }
+
+    - name: Bitcoin Core's own verifier, pinned by commit and SHA-256
+      ansible.builtin.get_url:
+        url: "{{ verify_py_url }}"
+        dest: /opt/fbx/verify.py
+        checksum: "sha256:{{ verify_py_sha256 }}"
+        mode: "0644"
+
+    - name: The release and its signed sums, which the verifier checks
+      ansible.builtin.get_url:
+        url: "{{ bitcoin_release_url }}/{{ item }}"
+        dest: "{{ release_dir }}/{{ item }}"
+        mode: "0644"
+        force: false
+      loop:
+        - "{{ tarball }}"
+        - SHA256SUMS
+        - SHA256SUMS.asc
+
+    - name: The pinned builder keys
+      ansible.builtin.copy:
+        src: "{{ pilot }}/bitcoin-builders/"
+        dest: /opt/fbx/bitcoin-builders/
+        mode: "0644"
+
+    - name: The installer and the measurement logger
+      ansible.builtin.copy:
+        src: "{{ item.src }}"
+        dest: "{{ item.dest }}"
+        mode: "0644"
+      loop:
+        - { src: "{{ pilot }}/bitcoin_install.py", dest: /opt/fbx/bitcoin_install.py }
+        - { src: "{{ pilot }}/node_measure.py", dest: /usr/local/lib/fbx/node_measure.py }
+
+    - name: Bitcoin Core is installed only from a release with three good pinned signatures
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -I
+          - /opt/fbx/bitcoin_install.py
+          - --release-dir
+          - "{{ release_dir }}"
+          - --version
+          - "{{ bitcoin_version }}"
+          - --platform
+          - "{{ bitcoin_platform }}"
+          - --verify-py
+          - /opt/fbx/verify.py
+          - --verify-py-sha256
+          - "{{ verify_py_sha256 }}"
+          - --builders
+          - /opt/fbx/bitcoin-builders
+          - --min-good-sigs
+          - "{{ bitcoin_min_good_sigs }}"
+          - --prefix
+          - /usr/local
+      register: core
+      changed_when: (core.stdout | from_json).changed | length > 0
+      notify: Restart bitcoind-testnet4
+
+    - name: The verified release, for the evidence
+      ansible.builtin.debug:
+        msg: "{{ core.stdout | from_json | to_json }}"
+      when: not ansible_check_mode
+
+    - name: The node's configuration, testnet4, pruned, with the filter index and a group-readable cookie, readable by the node alone
+      ansible.builtin.template:
+        src: bitcoin.conf.j2
+        dest: "{{ node_mount }}/bitcoin.conf"
+        owner: "{{ node_user }}"
+        group: "{{ node_user }}"
+        mode: "0400"
+      notify: Restart bitcoind-testnet4
+
+    - name: The node's unit
+      ansible.builtin.copy:
+        src: bitcoind-testnet4.service
+        dest: /etc/systemd/system/bitcoind-testnet4.service
+        mode: "0644"
+      notify: Restart bitcoind-testnet4
+
+    - name: The measurement units
+      ansible.builtin.copy:
+        src: "{{ item }}"
+        dest: "/etc/systemd/system/{{ item }}"
+        mode: "0644"
+      loop:
+        - fbx-node-measure-testnet4.service
+        - fbx-node-measure-testnet4.timer
+
+    - name: The CloudWatch agent, pinned by SHA-256
+      ansible.builtin.get_url:
+        url: "{{ cloudwatch_agent_url }}"
+        dest: /var/cache/fbx/amazon-cloudwatch-agent.deb
+        checksum: "sha256:{{ cloudwatch_agent_sha256 }}"
+        mode: "0644"
+      tags: [cloudwatch]
+
+    - name: The CloudWatch agent is installed
+      ansible.builtin.apt:
+        deb: /var/cache/fbx/amazon-cloudwatch-agent.deb
+      tags: [cloudwatch]
+
+    - name: The CloudWatch agent's configuration
+      ansible.builtin.template:
+        src: "{{ pilot }}/ansible/cloudwatch-agent.json.j2"
+        dest: /opt/aws/amazon-cloudwatch-agent/etc/fbx-node.json
+        mode: "0644"
+      notify: Load the CloudWatch agent's configuration
+      tags: [cloudwatch]
+
+    - name: The node runs at boot
+      ansible.builtin.systemd_service:
+        name: bitcoind-testnet4
+        enabled: true
+        state: started
+        daemon_reload: true
+
+    - name: The node is measured every hour
+      ansible.builtin.systemd_service:
+        name: fbx-node-measure-testnet4.timer
+        enabled: true
+        state: started
+        daemon_reload: true
+
+    - name: The CloudWatch agent runs at boot
+      ansible.builtin.systemd_service:
+        name: amazon-cloudwatch-agent
+        enabled: true
+      tags: [cloudwatch]
+
+  handlers:
+    - name: Restart chrony
+      ansible.builtin.systemd_service:
+        name: chrony
+        state: restarted
+
+    - name: Apply the sshd settings
+      ansible.builtin.shell:
+        cmd: |
+          set -eu
+          systemctl daemon-reload
+          if systemctl is-enabled --quiet ssh.socket; then systemctl restart ssh.socket; else systemctl reload ssh; fi
+
+    - name: Restart bitcoind-testnet4
+      ansible.builtin.systemd_service:
+        name: bitcoind-testnet4
+        state: restarted
+        daemon_reload: true
+
+    - name: Load the CloudWatch agent's configuration
+      ansible.builtin.command:
+        cmd: /opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl -a fetch-config -m ec2 -c file:/opt/aws/amazon-cloudwatch-agent/etc/fbx-node.json -s
