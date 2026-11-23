@@ -232,3 +232,34 @@ Each slice is its own PR: plan, failing tests, code.
    launches a new, empty journal.
 
 The faucet and funding questions moved to plan 1za.
+
+## 9. Build notes (2026-11-23, before slice Z2)
+
+What the build found on `origin/main` 6fc0d3cb, and how the slices meet the plan's text:
+- **Exit 2.** Today every refused serve start exits 1 (`main.rs:151`, `ExitCode::FAILURE`). An
+  `FBX_LAUNCH_TERMS` refusal exits 2, as `check-feed`'s refusals do with a named code
+  (`main.rs:127`). Every other refusal keeps exit 1.
+- **Seeding.** `binary.rs:4781` no longer seeds with `Writer::start_format_2`; the binary tests
+  seed a journal by appending records under a short fixture lease, as
+  `exchange_on_fixture` does (`binary.rs`, `exchange_on_fixture`). Z2 splits it so a test can
+  append its own `Chain::launch_format_2` or `Chain::launch` records (`exchange_on_records`).
+- **The pre-lease read** is `fbx_io::launch_record`, which answers the record at `seq` 1 (none
+  for an empty journal); `is_mainnet` is that read and the mainnet test. Under the lease the
+  binary reads the same record with `JournalDb::record_at(1)` on the leased connection.
+- **Stop points.** With the `test-util` feature only, `FBX_TEST_PAUSE=<point>:<fifo>` makes the
+  binary open the FIFO to read at `<point>` and go on when the test closes its end: `pre_lease`
+  (after the pre-lease judgement) and `terms_read` (after the descriptor checks, before the
+  read). No sleep is added to the binary.
+- **The bound.** The open with its checks, and the read with its decoding, each run under
+  `LAUNCH_TERMS_READ_BOUND`, so a stop point between them does not count against it.
+- **`GET journal`'s `limits` and `markets`** are the generation's custody terms
+  (`Ledgers::terms`, `crates/fbx-server/src/ledgers.rs:4242`): the launch's for a journal
+  launched at format 2, unchanged by `limits_changed` (which moves `Ledgers::limits`, line 1990)
+  and by a recovery (`region_loss_recovery` carries no terms). For a format-1 journal both are
+  `null`; for one upgraded by `format_upgrade` they are the upgrade's, as `rails` already is.
+- **`replay_of_existing_journals_is_unchanged`** is the existing gate, not a new test:
+  `python3 -I check/journal_lines.py` and the fbx-journal and fbx-server vector tests, run before
+  and after Z3.
+- **The process's uid** comes from `rustix::process::geteuid` (rustix 1.1.6 is already in
+  `Cargo.lock`, through tempfile): the workspace forbids `unsafe_code`, so `libc::geteuid` is not
+  callable. Search: crates.io "geteuid safe" finds `rustix` and `nix`; rustix is already locked.
