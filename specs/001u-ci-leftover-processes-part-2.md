@@ -17,8 +17,9 @@ A killed worker's own processes get only `Kill()` of its pid ([JobDispatcher.cs 
 
 ## Goal
 
-From the worker's `Sending SIGINT` line, none of the step's session is left 6 s later, plus at most
-one 0.1 s poll in each of its three waits (3 s after INT, 2 s after TERM, 1 s after KILL). That covers
+From the worker's `Sending SIGINT` line, none of the step's session is left 6 s later, plus its
+last polls: 3 s after INT, 2 s after TERM, 1 s after KILL, each wait ending with one 0.1 s poll and
+one `pgrep`. The slowest of ten runs took 6.36 s on the dev box (`spec1u2-fix-10runs.txt`). That covers
 every workflow `run:` step, except two composite `uses:` steps (Design 2). Out of the goal, with part
 1's next-job stopper as the backstop:
 - the job's own clean-up step, which a starved worker may never reach;
