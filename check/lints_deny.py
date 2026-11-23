@@ -44,11 +44,87 @@ if any(not s.get("reason") for s in deny.get("bans", {}).get("skip", [])):
 if fails:
     sys.exit("FAIL lint table: " + ", ".join(fails))
 
+WILDCARD_DENY = "#![cfg_attr(not(test), deny(clippy::wildcard_enum_match_arm))]"
+WILDCARD_HOSTS = ["crates/fbx-core/src/lib.rs", "crates/fbx-journal/src/kinds.rs", "crates/fbx-journal/src/record.rs"]
+WILDCARD_CRATES = ["fbx-core", "fbx-journal", "fbx-server"]
+WILDCARD_MACROS = {("crates/fbx-core/src/types.rs", "newtype")}
+RESTRICTION = re.compile(r"clippy\s*::\s*restriction")
+CFG = re.compile(r"#\s*!?\s*\[\s*cfg\s*\(")
+MOD = re.compile(r"^\s*(pub(\([^)]*\))?\s+)?mod\s")
+MACRO = re.compile(r"macro_rules!\s*(\w+)?")
+PATH_ATTR = re.compile(r"#\s*!?\s*\[\s*path\b")
+INCLUDE = re.compile(r"\binclude!\s*\(")
+
+scanned = set()
+for crate in WILDCARD_CRATES:
+    base = ROOT / "crates" / crate
+    for extra in ["build.rs", "src/main.rs", "src/bin"]:
+        if (base / extra).exists():
+            fails.append(f"crates/{crate}/{extra}: rule 8, a build script or bin the wildcard lint does not cover")
+    for path in sorted((base / "src").rglob("*.rs")):
+        rel = path.relative_to(ROOT).as_posix()
+        scanned.add(rel)
+        lines = path.read_text().split("\n")
+        denies = 0
+        for n, line in enumerate(lines, 1):
+            s = line.strip()
+            where = f"{rel}:{n}"
+            if "wildcard_enum_match_arm" in line:
+                if rel in WILDCARD_HOSTS and s == WILDCARD_DENY:
+                    denies += 1
+                else:
+                    fails.append(f"{where}: rule 1, names wildcard_enum_match_arm outside its one deny line: {s}")
+            if RESTRICTION.search(line):
+                fails.append(f"{where}: rule 3, names clippy::restriction: {s}")
+            if "cfg_attr" in line and s != WILDCARD_DENY:
+                fails.append(f"{where}: rule 4, a cfg_attr that is not the deny line: {s}")
+            if CFG.search(line) and not (s == "#[cfg(test)]" and MOD.match(lines[n] if n < len(lines) else "")):
+                fails.append(f"{where}: rule 5, a #[cfg] that is not #[cfg(test)] above a mod: {s}")
+            for m in MACRO.finditer(line):
+                if (rel, m.group(1)) not in WILDCARD_MACROS:
+                    fails.append(f"{where}: rule 6, a macro_rules! not on the allow-list: {s}")
+            if PATH_ATTR.search(line):
+                fails.append(f"{where}: rule 7, a #[path] attribute: {s}")
+            if INCLUDE.search(line):
+                fails.append(f"{where}: rule 7, an include!: {s}")
+        if rel in WILDCARD_HOSTS and denies != 1:
+            fails.append(f"{rel}: rule 2, a host holds its deny line {denies} times, not once")
+fails += [f"{h}: rule 2, a host that is not a .rs file under the src of {', '.join(WILDCARD_CRATES)}" for h in WILDCARD_HOSTS if h not in scanned]
+if fails:
+    sys.exit("FAIL wildcard scan:\n  " + "\n  ".join(fails))
+print(f"wildcard scan: no file names wildcard_enum_match_arm but its one deny line in each of {len(WILDCARD_HOSTS)} hosts, and nothing hides an arm from it")
+
 PROBES = [
     ("build", "pub fn probe() -> u8 {\n    3u8 as u8\n}\n", "trivial numeric cast"),
     ("clippy", "/// Probe.\npub fn probe() -> u8 {\n    3\n}\n", "this function could have a `#[must_use]` attribute"),
     ("doc", "/// See https://example.com\n#[must_use]\npub fn probe() -> u8 {\n    3\n}\n", "this URL is not a hyperlink"),
 ]
+
+WILDCARD_PROBE = """//! A probe: a wildcard arm the lint must catch.
+
+/// Three variants.
+#[derive(Debug, Clone, Copy)]
+#[expect(dead_code, reason = "a probe no caller uses")]
+pub(crate) enum Probe {
+    /// One.
+    A,
+    /// Two.
+    B,
+    /// Three.
+    C,
+}
+
+/// Matches one variant and a wildcard.
+#[must_use]
+#[expect(dead_code, reason = "a probe no caller uses")]
+pub(crate) fn probe(p: Probe) -> u8 {
+    match p {
+        Probe::A => 1,
+        _ => 2,
+    }
+}
+"""
+WILDCARD_ERROR = "error: wildcard match will also match any future added variants"
 
 env = {k: v for k, v in os.environ.items() if not (k.startswith("CARGO_") and k != "CARGO_HOME") and k not in {"RUSTFLAGS", "RUSTDOCFLAGS"}}
 with tempfile.TemporaryDirectory() as tmp:
@@ -78,4 +154,40 @@ with tempfile.TemporaryDirectory() as tmp:
         if r.returncode == 0 or f"error: {message}" not in r.stderr:
             sys.exit(f"FAIL planted lint did not stop a plain cargo {cmd} (exit {r.returncode}): expected error: {message}\n{r.stderr}")
         print(f"cargo {cmd} with no flags: warn levels exit 0, Cargo.toml levels exit {r.returncode}, error: {message}")
-print("PASS the lint table is pinned at deny, and a planted lint stops a plain build, clippy and doc run only because of Cargo.toml")
+    lib.write_text(clean)
+
+    def wildcard(file, source, child):
+        text = file.read_text()
+        made = child is not None and not child.parent.exists()
+        file.write_text(source)
+        if child is not None:
+            child.parent.mkdir(exist_ok=True)
+            child.write_text(WILDCARD_PROBE)
+        r = subprocess.run([*CARGO, "clippy", "-p", file.relative_to(work).parts[1], "--lib", "--locked", "--color", "never", "--", "-D", "warnings"], cwd=work, env=env, capture_output=True, text=True)
+        file.write_text(text)
+        if child is not None:
+            child.unlink()
+            if made:
+                child.parent.rmdir()
+        return r
+
+    for host in WILDCARD_HOSTS:
+        file = work / host
+        crate = host.split("/")[1]
+        text = file.read_text()
+        child = file.parent / "wildcard_probe.rs" if file.name == "lib.rs" else file.parent / file.stem / "wildcard_probe.rs"
+        child_rel = child.relative_to(work).as_posix()
+        if child.exists() or text.count(WILDCARD_DENY + "\n") != 1:
+            sys.exit(f"FAIL wildcard probe: {child_rel} exists, or {host} does not hold its deny line once")
+        r = wildcard(file, text.replace(WILDCARD_DENY + "\n", WILDCARD_DENY + "\nmod wildcard_probe;\n"), child)
+        errors = [line for line in r.stderr.splitlines() if line.startswith("error") and not line.startswith("error: could not compile")]
+        if r.returncode == 0 or errors != [WILDCARD_ERROR] or f"--> {child_rel}:" not in r.stderr:
+            sys.exit(f"FAIL wildcard probe bare: a planted wildcard arm under {host} must fail clippy with the wildcard lint as its one error (exit {r.returncode}, errors {errors})\n{r.stderr}")
+        c = wildcard(file, text.replace(WILDCARD_DENY + "\n", "mod wildcard_probe;\n"), child)
+        if c.returncode != 0:
+            sys.exit(f"FAIL wildcard probe control: with the deny line of {host} removed, the planted arm must pass clippy (exit {c.returncode}); something else denies the wildcard lint\n{c.stderr}")
+        k = wildcard(file, text, None)
+        if k.returncode != 0:
+            sys.exit(f"FAIL wildcard probe clean: with no probe, clippy -p {crate} must pass (exit {k.returncode})\n{k.stderr}")
+        print(f"wildcard {host}: planted arm exit {r.returncode} with its one error at {child_rel}, deny line removed exit 0, no probe exit 0")
+print(f"PASS the lint table is pinned at deny, a planted lint stops a plain build, clippy and doc run only because of Cargo.toml, and a planted wildcard arm stops clippy in each of the {len(WILDCARD_HOSTS)} wildcard hosts")
