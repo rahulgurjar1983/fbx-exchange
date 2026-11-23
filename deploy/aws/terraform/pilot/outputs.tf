@@ -69,3 +69,23 @@ output "verifier_host" {
 output "registry" {
   value = "${local.pilot_account}.dkr.ecr.${var.primary_region}.amazonaws.com"
 }
+
+output "test_bucket" {
+  value = aws_s3_bucket.test.bucket
+}
+
+output "mail_bucket" {
+  value = aws_s3_bucket.mail.bucket
+}
+
+output "pilot_name_servers" {
+  value = aws_route53_zone.pilot.name_servers
+}
+
+output "cert_writer_role_arn" {
+  value = aws_iam_role.cert_writer.arn
+}
+
+output "ses_smtp_user" {
+  value = aws_iam_user.ses_smtp.name
+}

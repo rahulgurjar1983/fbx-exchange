@@ -1,0 +1,97 @@
+serve:
+  public:
+    base_url: https://{{ pilot_domain }}/auth/
+    host: kratos-admin
+    port: 4433
+    cors:
+      enabled: false
+  admin:
+    base_url: http://kratos-admin:4434/
+    host: kratos-admin
+    port: 4434
+
+selfservice:
+  default_browser_return_url: https://{{ pilot_domain }}/
+  allowed_return_urls:
+    - https://{{ pilot_domain }}/
+  methods:
+    password:
+      enabled: true
+      config:
+        haveibeenpwned_enabled: false
+    totp:
+      enabled: {{ totp_enabled | default(true) | bool | lower }}
+      config:
+        issuer: FBX
+    code:
+      enabled: true
+      passwordless_enabled: false
+      mfa_enabled: false
+    link:
+      enabled: false
+  flows:
+    error:
+      ui_url: https://{{ pilot_domain }}/error
+    registration:
+      enabled: true
+      ui_url: https://{{ pilot_domain }}/signup
+      login_hints: false
+      after:
+        password:
+          hooks:
+            - hook: show_verification_ui
+    login:
+      ui_url: https://{{ pilot_domain }}/login
+      after:
+        password:
+          hooks:
+            - hook: require_verified_address
+    verification:
+      enabled: true
+      use: code
+      lifespan: 45m
+      notify_unknown_recipients: false
+      ui_url: https://{{ pilot_domain }}/verify
+    recovery:
+      enabled: false
+    settings:
+      ui_url: https://{{ pilot_domain }}/settings
+      required_aal: highest_available
+      privileged_session_max_age: 5m
+    logout:
+      after:
+        default_browser_return_url: https://{{ pilot_domain }}/
+
+session:
+  lifespan: {{ session_lifespan | default('24h') }}
+  whoami:
+    required_aal: highest_available
+  cookie:
+    same_site: Lax
+
+courier:
+  smtp:
+    from_address: no-reply@{{ pilot_domain }}
+    from_name: FBX
+  templates:
+    verification_code:
+      valid:
+        email:
+          subject: file:///etc/kratos/templates/verification_code/valid/email.subject.gotmpl
+          body:
+            plaintext: file:///etc/kratos/templates/verification_code/valid/email.body.plaintext.gotmpl
+            html: file:///etc/kratos/templates/verification_code/valid/email.body.gotmpl
+
+identity:
+  default_schema_id: fbx
+  schemas:
+    - id: fbx
+      url: file:///etc/kratos/identity.schema.json
+
+ciphers:
+  algorithm: xchacha20-poly1305
+
+log:
+  level: info
+  format: json
+  leak_sensitive_values: false

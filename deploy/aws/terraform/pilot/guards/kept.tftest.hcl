@@ -11,6 +11,11 @@ mock_provider "aws" {
       arn = "arn:aws:sns:us-east-1:688090942172:fbx-pilot-alerts"
     }
   }
+  mock_resource "aws_ses_domain_dkim" {
+    defaults = {
+      dkim_tokens = ["dkimonetoken", "dkimtwotoken", "dkimthreetoken"]
+    }
+  }
 }
 
 mock_provider "aws" {
@@ -18,12 +23,14 @@ mock_provider "aws" {
 }
 
 variables {
-  operator_cidr  = "203.0.113.7/32"
-  ssh_public_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEexampleexampleexampleexampleexampleexample test"
-  exchange_ami   = "ami-0123456789abcdef0"
-  verifier_ami   = "ami-0fedcba9876543210"
-  alert_email    = "alerts@example.invalid"
-  budget_usd     = "60"
+  operator_cidr    = "203.0.113.7/32"
+  ssh_public_key   = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEexampleexampleexampleexampleexampleexample test"
+  exchange_ami     = "ami-0123456789abcdef0"
+  verifier_ami     = "ami-0fedcba9876543210"
+  alert_email      = "alerts@example.invalid"
+  budget_usd       = "60"
+  phase            = "certification"
+  tester_addresses = ["tester-a@example.test"]
 }
 
 run "the_pilot_is_applied" {
