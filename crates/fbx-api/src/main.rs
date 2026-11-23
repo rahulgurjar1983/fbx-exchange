@@ -1230,9 +1230,13 @@ async fn launch_terms_setting() -> Result<Option<fbx_journal::Custody>, String> 
     let opened = bounded_read(move || launch_terms::open(&path)).await?;
     #[cfg(feature = "test-util")]
     pause_for_test("terms_read").await?;
-    bounded_read(move || launch_terms::read(opened))
-        .await
-        .map(Some)
+    bounded_read(move || {
+        #[cfg(feature = "test-util")]
+        pause_here_for_test("terms_blocked")?;
+        launch_terms::read(opened)
+    })
+    .await
+    .map(Some)
 }
 
 /// Takes the writer lease and judges `terms` again on what the journal holds under it, before
@@ -1396,7 +1400,15 @@ async fn run() -> Result<ExitCode, String> {
 /// Waits at `point` when `FBX_TEST_PAUSE` is `<point>:<fifo>`: the binary opens the FIFO to read,
 /// which waits for a writer, and goes on once the writer closes it. Built for tests only.
 #[cfg(feature = "test-util")]
-async fn pause_for_test(point: &str) -> Result<(), String> {
+async fn pause_for_test(point: &'static str) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || pause_here_for_test(point))
+        .await
+        .map_err(|e| format!("FBX_TEST_PAUSE: {e}"))?
+}
+
+/// [`pause_for_test`] on the calling thread, for a stop point inside a blocking step.
+#[cfg(feature = "test-util")]
+fn pause_here_for_test(point: &str) -> Result<(), String> {
     use std::io::Read;
     let Some(value) = setting("FBX_TEST_PAUSE")? else {
         return Ok(());
@@ -1407,16 +1419,11 @@ async fn pause_for_test(point: &str) -> Result<(), String> {
     if at != point {
         return Ok(());
     }
-    let fifo = fifo.to_owned();
-    tokio::task::spawn_blocking(move || {
-        let mut held = Vec::new();
-        std::fs::File::open(&fifo)
-            .and_then(|mut file| file.read_to_end(&mut held))
-            .map(|_| ())
-            .map_err(|e| format!("FBX_TEST_PAUSE {fifo}: {e}"))
-    })
-    .await
-    .map_err(|e| format!("FBX_TEST_PAUSE: {e}"))?
+    let mut held = Vec::new();
+    std::fs::File::open(fifo)
+        .and_then(|mut file| file.read_to_end(&mut held))
+        .map(|_| ())
+        .map_err(|e| format!("FBX_TEST_PAUSE {fifo}: {e}"))
 }
 
 async fn serve(

@@ -1120,3 +1120,141 @@ async fn a_competing_upgrade_before_the_lease_is_judged_under_it() {
     refused(&mut x, "needs an empty journal").await;
     assert_eq!(x.records().await, other, "the binary writes nothing");
 }
+
+#[tokio::test]
+async fn a_read_held_past_its_bound_ends_the_process_with_exit_2() {
+    let k = keys([73, 74]);
+    let dir = tempfile::tempdir().expect("a directory");
+    let path = terms_file(dir.path(), "terms.json", &regtest_terms(&k).to_string());
+    let path = path_text(&path);
+    let (fifo, pause) = pause_at(dir.path(), "terms_blocked");
+    let mut x = exchange_with(
+        SYNCED,
+        &[(SETTING, path.as_str()), ("FBX_TEST_PAUSE", pause.as_str())],
+    )
+    .await;
+    let held = paused(&mut x, &fifo).await;
+    let exit = tokio::time::timeout(
+        fbx_budget::LAUNCH_TERMS_READ_BOUND + fbx_budget::ANSWER_WAIT,
+        x.child.wait(),
+    )
+    .await
+    .expect("a read held past its bound ends the process, whatever the read still does")
+    .expect("an exit status");
+    drop(held);
+    let mut stderr = String::new();
+    x.child
+        .stderr
+        .take()
+        .expect("stderr")
+        .read_to_string(&mut stderr)
+        .await
+        .expect("stderr reads");
+    assert_eq!(exit.code(), Some(REFUSED), "{stderr}");
+    assert!(
+        stderr.contains(SETTING) && stderr.contains("was not read within"),
+        "{stderr}"
+    );
+    assert_eq!(lease_epoch(&x).await, 0, "no lease is taken");
+}
+
+#[tokio::test]
+async fn test_terms_on_a_mainnet_journal_are_refused_before_the_backup_check() {
+    let k = keys([75, 76]);
+    let dir = tempfile::tempdir().expect("a directory");
+    let path = terms_file(dir.path(), "terms.json", &regtest_terms(&k).to_string());
+    let path = path_text(&path);
+    let (before, journal_admin, keys_url, mut x) = Box::pin(super::exchange_on_fixture(
+        (super::MAINNET_LINES, 0, 28),
+        true,
+        &[(SETTING, path.as_str())],
+    ))
+    .await;
+    assert!(
+        x.settings
+            .iter()
+            .any(|(name, value)| name == "FBX_BACKUP_POSITION" && value == "primary"),
+        "no verifier: the backup check alone would refuse this start"
+    );
+    let stderr = refused(&mut x, "differs from the journal's launch").await;
+    assert!(
+        !stderr.contains("FBX_BACKUP_POSITION"),
+        "the launch terms are judged first: {stderr}"
+    );
+    super::left_as_it_was(before, &journal_admin, &keys_url).await;
+}
+
+#[tokio::test]
+async fn an_upgraded_journal_answers_its_upgrade_terms_also_after_a_recovery() {
+    let k = keys([77, 78]);
+    let lowered = fbx_journal::AssetLimits {
+        day: Some(4_000_000),
+        ..Limits::certification().get(Asset::Btc)
+    };
+    let upgrade_terms = custody(&k)
+        .with_limits(Limits::certification().with(Asset::Btc, lowered))
+        .expect("lowered limits");
+    let now = now_micros();
+    let generation = Generation::new(rand::rng().random::<u128>() | 1);
+    let (mut chain, launch) = Chain::launch(generation, now, 1).expect("a format-1 launch");
+    let listed = chain
+        .append(now, None, Body::BookListed)
+        .expect("the listing");
+    let (_, upgrade) = chain
+        .upgrade(Generation::new(generation.get() ^ 2), now, upgrade_terms)
+        .expect("an upgrade");
+    let seeded = vec![launch, listed, upgrade];
+    let dir = tempfile::tempdir().expect("a directory");
+    let roles = roles(dir.path());
+    let (_, _, _, mut x) = Box::pin(exchange_on_records(
+        &seeded,
+        false,
+        &overrides(&roles.settings),
+    ))
+    .await;
+    x.serving_after_a_killed_writer().await;
+    let mut limits = certification_limits();
+    limits["BTC"]["day"] = json!("4000000");
+    let expected = json!({
+        "launch": seeded[0].hash().expect("a hash").to_string(),
+        "mainnet": false,
+        "rails": [regtest()],
+        "limits": limits,
+        "markets": certification_markets(),
+    });
+    assert_eq!(
+        journal_of(&mut x, &roles.custody).await,
+        expected,
+        "an upgraded journal answers its upgrade's terms"
+    );
+    stopped(&mut x).await;
+    let mut db = JournalDb::connect(&x.journal_url, "recovery", fbx_budget::TICK * 20)
+        .await
+        .expect("the stopped binary released its lease");
+    let held = db.records(1).await.expect("the journal");
+    let last = held.last().expect("a record");
+    let parent = Checkpoint::new(last.position, last.hash().expect("a hash"));
+    let (_, recovery) = Chain::recover(
+        Generation::new(rand::rng().random::<u128>() | 1),
+        parent,
+        RecordFormat::Two,
+        Vec::new(),
+        now_micros(),
+    )
+    .expect("a recovery record");
+    db.append(std::slice::from_ref(&recovery))
+        .await
+        .expect("the recovery");
+    db.release().await.expect("released");
+    x.respawn();
+    x.serving_after_a_killed_writer().await;
+    assert!(
+        x.records().await.contains(&recovery),
+        "the recovery is kept"
+    );
+    assert_eq!(
+        journal_of(&mut x, &roles.custody).await,
+        expected,
+        "the recovered generation answers its upgrade's terms"
+    );
+}
