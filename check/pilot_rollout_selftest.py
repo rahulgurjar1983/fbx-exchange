@@ -561,6 +561,13 @@ def r4_needs_this_stacks_state(rig):
     stops("older", "a bucket created before W2 began")
     reset()
 
+    rig.run("undated", "W2")
+    rig.bucket(TEST_BUCKET, theirs)
+    (rig.fake / "state").write_text("aws_s3_bucket.test\n")
+    (rig.fake / f"created-{TEST_BUCKET}").write_text("2026-13-45T99:99:99Z\n")
+    stops("undated", "a creation date that is no date")
+    reset()
+
     rig.run("good", "W2")
     rig.bucket(TEST_BUCKET, theirs)
     (rig.fake / "state").write_text("aws_s3_bucket.test\n")
