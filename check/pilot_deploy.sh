@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 shopt -s inherit_errexit
-for tool in terraform ansible-playbook ansible shellcheck git ssh-keygen awk docker python3 openssl; do
+for tool in terraform ansible-playbook ansible shellcheck git ssh-keygen awk docker python3 openssl shred; do
   command -v "$tool" >/dev/null || { echo "$tool is required" >&2; exit 1; }
 done
 root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -40,7 +40,8 @@ grep -qF '"aws_route53_record.dkim" -> "aws_ses_domain_dkim.pilot"' <<<"$graph" 
 if grep -E '"aws_s3_bucket_replication_configuration\.[a-z_]+" -> "aws_s3_bucket\.test"' <<<"$graph"; then echo "FAIL: a replication rule reads the test bucket" >&2; exit 1; fi
 echo "PASS: the host record takes the Elastic IP, the DKIM records the identity's tokens, and no replication rule reads the test bucket"
 if grep -n 'resource "aws_iam_access_key"' "$module"/*.tf; then echo "FAIL: an IAM access key is made in Terraform, so its secret would be in state" >&2; exit 1; fi
-echo "PASS: no IAM access key is made in Terraform; the SES SMTP key comes from deploy/aws/ses-smtp-key.sh"
+[ -f "$aws/ses-smtp-key.sh" ] || { echo "FAIL: deploy/aws/ses-smtp-key.sh, which makes the SES SMTP key outside Terraform, does not exist" >&2; exit 1; }
+echo "PASS: no IAM access key is made in Terraform; deploy/aws/ses-smtp-key.sh makes the SES SMTP key, proved by 5.0a-5.0d below"
 
 kept=(aws_s3_bucket.primary aws_s3_bucket.backup aws_s3_bucket_policy.primary aws_s3_bucket_policy.backup
   aws_s3_bucket_object_lock_configuration.primary aws_s3_bucket_object_lock_configuration.backup
@@ -84,6 +85,8 @@ echo "PASS: ansible-playbook --syntax-check pilot-site.yml pilot.yml verifier.ym
 python3 -I "$root/check/pilot_compose.py"
 python3 -I "$root/check/pilot_front.py"
 python3 -I "$root/check/pilot_play.py"
+python3 -I "$root/check/pilot_smoke_selftest.py"
+python3 -I "$root/check/pilot_secret_paths_selftest.py"
 
 fake="$(mktemp -d)"
 trap 'rm -rf "$plain" "$each" "$fake"' EXIT
@@ -234,5 +237,5 @@ grep -q '^FAIL 4.8 certification_role_pulls_only_the_pilot_repositories: .*fbx-o
 if as 361248982964 bash "$copy/pilot-iam-check.sh" > "$fake/out" 2>&1; then echo "FAIL: pilot-iam-check.sh ran with another account's credentials" >&2; exit 1; fi
 echo "PASS: pilot-iam-check.sh passes only when both cross writes are explicitly denied with each bucket's policy and the certification role pulls the four repositories alone, and names what failed"
 
-shellcheck "$aws/pilot-tf.sh" "$aws/pilot-play.sh" "$aws/push-images.sh" "$aws/pilot-iam-check.sh" "$root/check/pilot_deploy.sh"
-echo "PASS: shellcheck pilot-tf.sh pilot-play.sh push-images.sh pilot-iam-check.sh pilot_deploy.sh"
+shellcheck "$aws/pilot-tf.sh" "$aws/pilot-play.sh" "$aws/push-images.sh" "$aws/pilot-iam-check.sh" "$aws/ses-smtp-key.sh" "$root/check/pilot_deploy.sh"
+echo "PASS: shellcheck pilot-tf.sh pilot-play.sh push-images.sh pilot-iam-check.sh ses-smtp-key.sh pilot_deploy.sh"
