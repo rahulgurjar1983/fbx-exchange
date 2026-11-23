@@ -7,7 +7,8 @@ Status: draft plan, 2026-11-23; Codex rounds 1 to 4 answered (`plan1y-review.md`
 under a stop point, `FBX_RECOVER_AT_BOUND_MS`, the non-Unicode argument refusal and the custody
 lease test without a wall-clock wait, all below. Round 2 (`plan1y-code-review2.md`) added the
 standby and server-start checks to the one-database proof, with a rebuttal recorded in step 2,
-and the custody lease test's order (section 3). Risk tier A (it feeds the money service's tests).
+and the custody lease test's order (section 3). Round 3 (`plan1y-code-review3.md`) added the
+check through the lease connection, in step 2. Risk tier A (it feeds the money service's tests).
 Scope: the fbx-exchange side of custody spec 3a-3 slices 2, 3 and 4 (addresses and deposits,
 withdrawals, reconciliation) on a **test journal** with a `BTC/bitcoin-testnet4` rail (regtest in
 CI). Gap map item 1 (`~/claude/fbx-next/pilot-gap-2026-11-23.md`, section 2). Measured on
@@ -189,6 +190,19 @@ before step 6 commits; taking the lease in step 3 advances its epoch, and nothin
    launch row. The settling session of step 6 reads the same proof and must match, or the
    outcome is unknown (exit 4). The lease's own `JournalDb` connection is tied by the launch
    record it reads under the lease, which must equal the admin session's.
+   **Round 3.** Before `JournalDb::connect`, the plain `FBX_JOURNAL_URL` session proves the
+   identity, that it is not a standby, and that the journal is not mainnet (`is_mainnet` on that
+   session too), so both URLs are proved before any lease. Right after `JournalDb::connect`, and
+   before any read that decides anything, the fixture reads the launch record (generation and
+   hash) through the lease-holding connection (`JournalDb::record_at(1)`) and compares it with the
+   proof. On a mismatch it releases the lease, changes nothing else and exits 2, saying the lease
+   epoch on that database advanced. Why not "before the lease, on the same connection":
+   `JournalDb::connect` takes the lease as it connects (`db.rs:191`), and a test fixture must not
+   change that production API. `JournalDb` exposes no raw query on its session: its reads are
+   journal and segment reads (`record_at`, `tail`, `segments`), plus the test-only
+   `timeout_ms_for_test`, which reads numeric `pg_settings` only and panics otherwise. So the
+   system identifier, the server start and `pg_is_in_recovery()` cannot be read on the lease
+   connection; the launch record is what it can prove there.
    **Rebuttal (round 2).** The review asks for tests that stand up physical replicas and promoted
    copies. Not done: this is a test-only fixture, built only with `test-util`, run against the
    single local test server of `check/test_env.sh`, and it refuses every mainnet journal. The
