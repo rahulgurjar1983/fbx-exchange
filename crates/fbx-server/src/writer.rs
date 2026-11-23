@@ -1,3 +1,4 @@
+#![cfg_attr(not(test), deny(clippy::wildcard_enum_match_arm))]
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::time::Duration;
@@ -521,7 +522,11 @@ impl Writer {
         };
         let cached = match request {
             Request::Place(p) => self.book.cached(p.account, p.client_id).map(|(_, at)| at),
-            _ => None,
+            Request::OpenAccount(_)
+            | Request::Faucet(..)
+            | Request::Cancel { .. }
+            | Request::Modify { .. }
+            | Request::CancelAll(_) => None,
         };
         let position = tx.first().or(cached).unwrap_or(self.chain.head().position);
         self.commit(tx).await?;
