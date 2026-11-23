@@ -40,7 +40,7 @@ The tests need `PostgreSQL` 17 and `MinIO` and fail without them. Each test leav
 images in October 2025 and is archived, so build its last release from source with Go 1.24.13
 (the recipe stops on any other version), from the repo root. It sets the Go build settings that
 change the bytes itself, so a `GOFLAGS` or `GOAMD64` in your shell does not reach the build. The build applies `check/minio-getconfig-race.patch`: without it, a bucket
-listed while it is being made can lose its Object Lock in MinIO's cache (#179, spec 1w). The
+listed while it is being made can lose its Object Lock in the cache of `MinIO` (#179, spec 1w). The
 build is reproducible, and `check/test_env.sh` refuses any binary whose sha256 is not
 `ac0e948b4a1a1bbeab417ae50468a0a20d4f211f516576df7fd1042a14ef5fcb`:
 
