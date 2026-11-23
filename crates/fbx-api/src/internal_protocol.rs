@@ -1714,17 +1714,30 @@ fn position_json(position: Position) -> Value {
     })
 }
 
-/// A journal read's answer: the hash of the record at `seq` 1, whether the journal is mainnet,
-/// and the rails of the terms in force (spec 1o section 3, `journal`).
-#[must_use]
+/// A journal read's answer (spec 1o section 3, `journal`; spec 1z section 5).
+///
+/// It holds the hash of the record at `seq` 1, whether the journal is mainnet, the rails of the
+/// terms in force, and the `limits` and `markets` of `terms`, the generation's custody terms,
+/// `null` without them.
+///
+/// # Errors
+///
+/// Fails if the terms' limits cannot be written as JSON.
 pub fn journal_answer(
     launch: fbx_journal::RecordHash,
     mainnet: bool,
     rails: &[fbx_journal::Rail],
-) -> Value {
-    serde_json::json!({
+    terms: Option<&fbx_journal::Custody>,
+) -> Result<Value, fbx_journal::JournalError> {
+    let (limits, markets) = terms
+        .map(fbx_journal::Custody::limits_wire)
+        .transpose()?
+        .unwrap_or((Value::Null, Value::Null));
+    Ok(serde_json::json!({
         "launch": launch.to_string(),
+        "limits": limits,
         "mainnet": mainnet,
+        "markets": markets,
         "rails": rails.iter().map(|rail| {
             serde_json::json!({
                 "minimum": rail.minimum.to_string(),
@@ -1732,7 +1745,7 @@ pub fn journal_answer(
                 "token": rail.token,
             })
         }).collect::<Vec<Value>>(),
-    })
+    }))
 }
 
 /// A reference price read's answer (spec 1o section 3, `reference_price`).
