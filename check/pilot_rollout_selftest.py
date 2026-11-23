@@ -51,6 +51,8 @@ PY
   "s3api head-bucket "*) b="$(arg bucket "$*")"; [ -e "$FAKE/bucket-$b" ] || denied 404 HeadBucket "Not Found" ;;
   "s3api list-object-versions "*) b="$(arg bucket "$*")"; kind=v; case "$*" in *DeleteMarkers*) kind=m ;; esac
     rows="$(awk -F'\t' -v k="$kind" '$4 == k {print $1 "\t" $2}' "$FAKE/bucket-$b")"; if [ -n "$rows" ]; then printf '%s\n' "$rows"; else echo None; fi ;;
+  "s3api list-buckets "*) b="$(sed -nE "s/.*Name=='([^']+)'.*/\1/p" <<<"$*")"
+    if [ -e "$FAKE/bucket-$b" ]; then cat "$FAKE/created-$b" 2>/dev/null || date -u +%Y-%m-%dT%H:%M:%S+00:00; else echo; fi ;;
   "s3api head-object "*) b="$(arg bucket "$*")"; v="$(arg version-id "$*")"; awk -F'\t' -v v="$v" '$2 == v && $4 == "v" {print $3}' "$FAKE/bucket-$b" ;;
   "s3api delete-object "*) b="$(arg bucket "$*")"; v="$(arg version-id "$*")"; awk -F'\t' -v v="$v" '$2 != v' "$FAKE/bucket-$b" > "$FAKE/b.new"; mv "$FAKE/b.new" "$FAKE/bucket-$b" ;;
   "ses describe-active-receipt-rule-set "*"Metadata.Name"*) if [ -e "$FAKE/ruleset" ]; then cat "$FAKE/ruleset"; else echo None; fi ;;
@@ -73,6 +75,12 @@ case "$(basename "$0") $*" in
   "pilot-tf.sh output -json pilot_name_servers") cat "$FAKE/name-servers" 2>/dev/null || echo '["ns-1.example.org","ns-2.example.net"]' ;;
   "pilot-tf.sh apply") [ ! -e "$FAKE/fail-apply" ] || exit 1 ;;
   "pilot-tf.sh state list") [ ! -e "$FAKE/fail-state-list" ] || exit 1; cat "$FAKE/state" 2>/dev/null || true ;;
+  "pilot-tf.sh state show -no-color "*) address="$4"; grep -qxF "$address" "$FAKE/state" 2>/dev/null || { echo "No instance found for the given address!" >&2; exit 1; }
+    case "$address" in aws_s3_bucket.test) name=fbx-pilot-test-records-688090942172-us-east-1-an ;; *) name=fbx-pilot-mail-688090942172-us-east-1-an ;; esac
+    if [ -e "$FAKE/state-id-$address" ]; then name="$(cat "$FAKE/state-id-$address")"; fi
+    printf '# %s:\nresource "aws_s3_bucket" "%s" {\n    arn                         = "arn:aws:s3:::%s"\n    bucket                      = "%s"\n' "$address" "${address#aws_s3_bucket.}" "$name" "$name"
+    if [ "$name" != MISSING ]; then printf '    id                          = "%s"\n' "$name"; fi
+    printf '}\n' ;;
   "pilot-tf.sh plan -detailed-exitcode") exit "$(cat "$FAKE/plan-exit" 2>/dev/null || echo 0)" ;;
   "ses-smtp-key.sh ") [ ! -e "$FAKE/crash-before-create" ] || exit 1
     if [ -e "$FAKE/other-key" ]; then echo AKIAOTHER00000000001 >> "$FAKE/keys"; fi
@@ -514,18 +522,52 @@ def rule_set_restore(rig):
 
 def r4_needs_this_stacks_state(rig):
     problems = []
+    theirs = [("seg/9", "v9", "2020-01-01T00:00:00Z", "v")]
+
+    def stops(rollout, why):
+        rc, _, err = rig.run(rollout, "rollback")
+        head = f"R4: {TEST_BUCKET} is not the bucket rollout {rollout} made ("
+        tail = "); its versions are not deleted; the owner decides"
+        said = [l for l in err.splitlines() if l.startswith(head) and l.endswith(tail)]
+        if rc != 1 or not said or rig.rows(TEST_BUCKET) != [list(r) for r in theirs] or rig.writes():
+            problems.append(f"{why}: R4 exited {rc}, wrote {rig.writes()} or did not say the bucket is not this rollout's: {err[-300:]}")
+
+    def reset():
+        for name in ("state", f"bucket-{TEST_BUCKET}", f"created-{TEST_BUCKET}", "state-id-aws_s3_bucket.test"):
+            (rig.fake / name).unlink(missing_ok=True)
+
     (rig.fake / "fail-apply").touch()
     rc, _, _ = rig.run("appear", "W2")
     (rig.fake / "fail-apply").unlink()
     before = [l for l in rig.record("appear") if l["event"] == "before"]
     if rc == 0 or not before or before[0].get("test_bucket_existed") is not False:
         problems.append(f"W2 with a failing apply exited {rc} or did not journal the test bucket absent: {before}")
-    theirs = [("seg/9", "v9", "2020-01-01T00:00:00Z", "v")]
     rig.bucket(TEST_BUCKET, theirs)
-    rc, _, err = rig.run("appear", "rollback")
-    want = f"R4: {TEST_BUCKET} is not in this stack's Terraform state; rollout appear did not make it; its versions are not deleted; the owner decides"
-    if rc != 1 or want not in err or rig.rows(TEST_BUCKET) != [list(r) for r in theirs] or rig.writes():
-        problems.append(f"R4 emptied or did not stop on a bucket that appeared after W2's failed apply: {rc} {rig.writes()} {err[-300:]}")
+    stops("appear", "a bucket that appeared after W2's failed apply, not in state")
+    reset()
+
+    for rollout, state_id in (("stale", "fbx-pilot-other-records-688090942172-us-east-1-an"), ("noid", "MISSING")):
+        rig.run(rollout, "W2")
+        rig.bucket(TEST_BUCKET, theirs)
+        (rig.fake / "state").write_text("aws_s3_bucket.test\n")
+        (rig.fake / "state-id-aws_s3_bucket.test").write_text(state_id)
+        stops(rollout, f"a state address whose id is {state_id}")
+        reset()
+
+    rig.run("older", "W2")
+    rig.bucket(TEST_BUCKET, theirs)
+    (rig.fake / "state").write_text("aws_s3_bucket.test\n")
+    (rig.fake / f"created-{TEST_BUCKET}").write_text("2020-01-01T00:00:00+00:00\n")
+    stops("older", "a bucket created before W2 began")
+    reset()
+
+    rig.run("good", "W2")
+    rig.bucket(TEST_BUCKET, theirs)
+    (rig.fake / "state").write_text("aws_s3_bucket.test\n")
+    rc, _, err = rig.run("good", "rollback")
+    if rc != 1 or "R5: state still holds aws_s3_bucket.test" not in err or rig.rows(TEST_BUCKET) != []:
+        problems.append(f"R4 did not empty the bucket W2 made, named in state and newer than W2: {rc} {rig.rows(TEST_BUCKET)} {err[-300:]}")
+    reset()
     check("B.10", "r4_stops_on_a_bucket_absent_from_this_stacks_state", problems)
 
 
