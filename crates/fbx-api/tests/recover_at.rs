@@ -1948,31 +1948,92 @@ async fn hold_commits(j: &Journal, fail: bool) -> Client {
     holder
 }
 
+/// The fixture's session bound while a test holds its commit open: long enough for any
+/// orchestration, and still a bound, so a deadlock fails the test.
+const HELD_BOUND: Duration = Duration::from_mins(1);
+
+/// `HELD_BOUND` as the fixture reads it, in `FBX_RECOVER_AT_BOUND_MS`.
+fn held_bound() -> (String, String) {
+    (
+        "FBX_RECOVER_AT_BOUND_MS".to_owned(),
+        HELD_BOUND.as_millis().to_string(),
+    )
+}
+
+const COMMITTING: &str = "SELECT pid FROM pg_locks WHERE locktype = 'advisory' AND NOT granted \
+     AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
+     AND $1::int IS NULL";
+const SETTLING: &str =
+    "SELECT a.pid FROM pg_stat_activity a WHERE $1 = ANY(pg_blocking_pids(a.pid))";
+
+/// Waits, with no fixed count of polls, until `sql` names a session; `HELD_BOUND` is only the
+/// deadlock bound.
 async fn waiting_on(
     owner: &Client,
     sql: &str,
     pid: Option<i32>,
     fixture: &mut tokio::task::JoinHandle<Run>,
 ) -> i32 {
-    for _ in 0..2_000 {
-        let rows = owner.query(sql, &[&pid]).await.expect("pg_locks");
-        if let Some(row) = rows.first() {
-            return row.get(0);
+    tokio::time::timeout(HELD_BOUND, async {
+        loop {
+            let rows = owner.query(sql, &[&pid]).await.expect("pg_locks");
+            if let Some(row) = rows.first() {
+                return row.get(0);
+            }
+            if fixture.is_finished() {
+                let run = fixture.await.expect("the fixture's task");
+                panic!("the fixture ended before any session waited ({sql}): {run:?}");
+            }
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "polls pg_locks every millisecond for a session that waits on a lock"
+            )]
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
-        if fixture.is_finished() {
-            let run = fixture.await.expect("the fixture's task");
-            panic!("the fixture ended before any session waited ({sql}): {run:?}");
-        }
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "polls pg_locks every millisecond for a session that waits on a lock"
-        )]
-        tokio::time::sleep(Duration::from_millis(1)).await;
-    }
-    panic!("no session waited: {sql}");
+    })
+    .await
+    .unwrap_or_else(|_| panic!("no session waited within the deadlock bound: {sql}"))
 }
 
-async fn in_flight(fail: bool) -> (Journal, Checkpoint, Contents, Generation, Run) {
+/// Waits until the held transaction of `pid` is older than the production bound
+/// (`fbx_budget::WRITER_TRANSACTION_BOUND`), read on the database's clock, and is still waiting
+/// on its lock: the fixture's session bound is then not the production one.
+async fn outlives_the_production_bound(owner: &Client, pid: i32) {
+    let bound = i64::try_from(fbx_budget::WRITER_TRANSACTION_BOUND.as_millis()).expect("a bound");
+    tokio::time::timeout(HELD_BOUND, async {
+        loop {
+            let row = owner
+                .query_opt(
+                    "SELECT clock_timestamp() - a.xact_start > $2::bigint * interval '1 millisecond', \
+                     EXISTS (SELECT FROM pg_locks l WHERE l.pid = a.pid AND NOT l.granted) \
+                     FROM pg_stat_activity a WHERE a.pid = $1",
+                    &[&pid, &bound],
+                )
+                .await
+                .expect("pg_stat_activity");
+            let Some(row) = row else {
+                panic!("the held transaction's session {pid} ended inside the production bound");
+            };
+            let (older, waiting): (Option<bool>, bool) = (row.get(0), row.get(1));
+            assert!(waiting, "the held transaction of {pid} still waits on its lock");
+            if older == Some(true) {
+                return;
+            }
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "polls pg_stat_activity every millisecond until the held transaction is older than the production bound"
+            )]
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the held transaction outlives the production bound within the deadlock bound");
+}
+
+async fn in_flight(
+    fail: bool,
+    stop: Option<&str>,
+) -> (Journal, Checkpoint, Contents, Generation, Run) {
     let (j, end) = one_stored_segment().await;
     let before = j.contents().await;
     let cutter = socket_cutter(&j.admin).await;
@@ -1980,27 +2041,18 @@ async fn in_flight(fail: bool) -> (Journal, Checkpoint, Contents, Generation, Ru
     let mut settings = j.fixture_settings(Some(Mode::Primary));
     settings.retain(|(k, _)| k != "FBX_ADMIN_URL");
     settings.push(("FBX_ADMIN_URL".to_owned(), through(&j.admin, cutter.addr)));
+    settings.push(held_bound());
+    if let Some(stop) = stop {
+        settings.push(("FBX_RECOVER_AT_STOP".to_owned(), stop.to_owned()));
+    }
     let g = fresh_generation();
     let mut fixture =
         tokio::spawn(async move { run(&settings, &cut_at(end.position.seq(), g)).await });
     let watcher = j.owner().await;
-    let committing = waiting_on(
-        &watcher,
-        "SELECT pid FROM pg_locks WHERE locktype = 'advisory' AND NOT granted \
-         AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
-         AND $1::int IS NULL",
-        None,
-        &mut fixture,
-    )
-    .await;
+    let committing = waiting_on(&watcher, COMMITTING, None, &mut fixture).await;
     cutter.cut();
-    waiting_on(
-        &watcher,
-        "SELECT a.pid FROM pg_stat_activity a WHERE $1 = ANY(pg_blocking_pids(a.pid))",
-        Some(committing),
-        &mut fixture,
-    )
-    .await;
+    waiting_on(&watcher, SETTLING, Some(committing), &mut fixture).await;
+    outlives_the_production_bound(&watcher, committing).await;
     holder
         .execute("SELECT pg_advisory_unlock($1)", &[&HOLD_LOCK])
         .await
@@ -2014,15 +2066,90 @@ async fn in_flight(fail: bool) -> (Journal, Checkpoint, Contents, Generation, Ru
 }
 
 #[tokio::test]
+async fn the_production_bound_ends_a_held_commit() {
+    let (j, end) = one_stored_segment().await;
+    let before = j.contents().await;
+    let holder = hold_commits(&j, false).await;
+    let done = j
+        .fixture(
+            Mode::Primary,
+            &cut_at(end.position.seq(), fresh_generation()),
+        )
+        .await;
+    done.refused("timeout");
+    let held: bool = holder
+        .query_one(
+            "SELECT EXISTS (SELECT FROM pg_locks WHERE locktype = 'advisory' AND granted \
+             AND pid = pg_backend_pid())",
+            &[],
+        )
+        .await
+        .expect("pg_locks")
+        .get(0);
+    assert!(held, "the test never gave up the held commit's lock");
+    holder
+        .execute("SELECT pg_advisory_unlock($1)", &[&HOLD_LOCK])
+        .await
+        .expect("the advisory lock is given up");
+    holder
+        .batch_execute("DROP TRIGGER test_hold ON public.journal")
+        .await
+        .expect("the hold is taken away");
+    assert_eq!(
+        j.contents().await,
+        before,
+        "the timed-out change left nothing"
+    );
+}
+
+#[tokio::test]
+async fn a_real_commit_error_under_a_stop_point_is_classified() {
+    let (j, end, _, g, done) = in_flight(false, Some("lose_commit_answer")).await;
+    done.report();
+    recovery_is_the_record_after(&j, end, g).await;
+    let (j, end) = one_stored_segment().await;
+    let cutter = socket_cutter(&j.admin).await;
+    let holder = hold_commits(&j, false).await;
+    let mut settings = j.fixture_settings(Some(Mode::Primary));
+    settings.retain(|(k, _)| k != "FBX_ADMIN_URL");
+    settings.push(("FBX_ADMIN_URL".to_owned(), through(&j.admin, cutter.addr)));
+    settings.push(held_bound());
+    settings.push((
+        "FBX_RECOVER_AT_STOP".to_owned(),
+        "lose_commit_answer_and_reconnect".to_owned(),
+    ));
+    let mut fixture = tokio::spawn(async move {
+        run(&settings, &cut_at(end.position.seq(), fresh_generation())).await
+    });
+    let watcher = j.owner().await;
+    waiting_on(&watcher, COMMITTING, None, &mut fixture).await;
+    cutter.cut();
+    let done = fixture.await.expect("the fixture's task");
+    assert_eq!(
+        done.code,
+        Some(4),
+        "a real commit error is unknown, not refused: {done:?}"
+    );
+    holder
+        .execute("SELECT pg_advisory_unlock($1)", &[&HOLD_LOCK])
+        .await
+        .expect("the advisory lock is given up");
+    watcher
+        .batch_execute("DROP TRIGGER test_hold ON public.journal")
+        .await
+        .expect("the hold is taken away");
+}
+
+#[tokio::test]
 async fn an_in_flight_commit_is_waited_out_before_it_is_classed() {
-    let (j, end, _, g, done) = in_flight(false).await;
+    let (j, end, _, g, done) = in_flight(false, None).await;
     done.report();
     recovery_is_the_record_after(&j, end, g).await;
     assert_eq!(
         j.tail().await.position,
         Position::new(g, end.position.seq() + 1)
     );
-    let (j, _, before, _, done) = in_flight(true).await;
+    let (j, _, before, _, done) = in_flight(true, None).await;
     done.refused("not committed");
     assert_eq!(
         j.contents().await,
@@ -2100,6 +2227,7 @@ async fn the_custody_lease_token_only_rises_across_a_recovery() {
     )
     .await
     .report();
+    clear_custody_holder(&j).await;
     let mut x = j.exchange(Mode::Primary).await;
     x.serving().await;
     let (status, stale) = j
@@ -2120,32 +2248,91 @@ async fn the_custody_lease_token_only_rises_across_a_recovery() {
         (409, Some("lease")),
         "the old token's write is refused: {stale}"
     );
-    for _ in 0..600 {
-        let (status, answer) = j
-            .custody_post(
-                &mut x,
-                "/internal/v1/lease",
-                serde_json::json!({"holder": holder2}),
-            )
-            .await;
-        if status == 200 {
-            let after = answer["token"].as_i64().expect("a token");
-            assert!(after > before, "the token rose: {before} then {after}");
-            x.stop().await;
-            return;
-        }
+    let (status, answer) = j
+        .custody_post(
+            &mut x,
+            "/internal/v1/lease",
+            serde_json::json!({"holder": holder2}),
+        )
+        .await;
+    assert_eq!(
+        status, 200,
+        "the cleared lease is granted at once: {answer}"
+    );
+    let after = answer["token"].as_i64().expect("a token");
+    assert!(after > before, "the token rose: {before} then {after}");
+    x.stop().await;
+}
+
+/// Ends the old custody holder's lease on the row, as its lapse would, without waiting out the
+/// restart's custody grace; the token is left as it is.
+async fn clear_custody_holder(j: &Journal) {
+    let cleared = j
+        .owner()
+        .await
+        .execute(
+            "UPDATE public.custody_lease SET holder = NULL WHERE id = 1 AND holder IS NOT NULL",
+            &[],
+        )
+        .await
+        .expect("the custody lease row");
+    assert_eq!(cleared, 1, "the old holder is on the row until cleared");
+}
+
+#[tokio::test]
+async fn two_urls_naming_different_databases_are_refused() {
+    let mainnet = journal_with(Some((MAINNET_LINES, 0, 28))).await;
+    let (a, a_end) = one_stored_segment().await;
+    let (b, _) = one_stored_segment().await;
+    for (journal, admin) in [(&mainnet, &a), (&a, &b), (&b, &a)] {
+        let before = (journal.contents().await, admin.contents().await);
+        let epochs = (journal.epoch().await, admin.epoch().await);
+        let mut settings = admin.fixture_settings(Some(Mode::Primary));
+        settings.retain(|(k, _)| k != "FBX_JOURNAL_URL");
+        settings.push(("FBX_JOURNAL_URL".to_owned(), journal.url.clone()));
+        run(&settings, &cut_at(a_end.position.seq(), fresh_generation()))
+            .await
+            .refused("different databases");
         assert_eq!(
-            (status, answer["code"].as_str()),
-            (409, Some("held")),
-            "the old holder's grace runs out first: {answer}"
+            (journal.contents().await, admin.contents().await),
+            before,
+            "neither database changes"
         );
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "polls every 100 ms until the start's custody grace ends"
-        )]
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            (journal.epoch().await, admin.epoch().await),
+            epochs,
+            "neither lease epoch moves"
+        );
     }
-    panic!("the custody lease was never granted after the restart");
+}
+
+#[tokio::test]
+async fn a_non_unicode_argument_exits_2() {
+    use std::os::unix::ffi::OsStringExt as _;
+    let out = tokio::time::timeout(
+        Duration::from_mins(1),
+        Command::new(env!("CARGO_BIN_EXE_fbx-recover-at"))
+            .env_clear()
+            .envs([
+                ("FBX_JOURNAL_URL", "postgres://unused@127.0.0.1:1/unused"),
+                ("FBX_ADMIN_URL", "postgres://unused@127.0.0.1:1/unused"),
+                ("FBX_BUCKET", "unused"),
+            ])
+            .arg("--at")
+            .arg(std::ffi::OsString::from_vec(vec![b'1', 0xff]))
+            .args(["--generation", &"0".repeat(32)])
+            .stdin(Stdio::null())
+            .output(),
+    )
+    .await
+    .expect("the fixture ends within 60 s")
+    .expect("the fixture runs");
+    let run = Run {
+        code: out.status.code(),
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+    };
+    run.refused("not Unicode");
 }
 
 #[test]
