@@ -1,6 +1,6 @@
 # Spec 1y: what the exchange owes custody slices 2 to 4 (plan)
 
-Status: draft plan, 2026-11-23; Codex rounds 1 to 3 answered (`plan1y-review.md`, `plan1y-review2.md`, `plan1y-review3.md`,
+Status: draft plan, 2026-11-23; Codex rounds 1 to 4 answered (`plan1y-review.md` to `plan1y-review4.md`,
 `plan1y-answers.md` in
 `~/claude/fbx-next/design-review-2026-11-18/`). Risk tier A (it feeds the money service's tests).
 Scope: the fbx-exchange side of custody spec 3a-3 slices 2, 3 and 4 (addresses and deposits,
@@ -115,11 +115,14 @@ The setting names match the exchange's own (`main.rs:429`, `:458`, `:783`, `:109
   (`db.rs:401-409`, which can fail) or the report failed. The test lets the lease lapse before
   restarting the exchange.
 - **Exit 4.** The commit's answer was lost, and the step 6 check after a reconnect could not run.
-  The fixture prints the one query that settles it,
-  `SELECT seq, encode(generation, 'hex') FROM public.journal ORDER BY seq DESC LIMIT 1;`
-  (the `journal` table's columns, `crates/fbx-io/migrations/V1__journal.sql:10-16`). The recovery
-  committed exactly when that row's generation is `--generation`. Nothing may be retried before
-  this is read.
+  The fixture prints the one transaction that settles it. It locks first, then reads:
+  `BEGIN; SELECT 1 FROM public.lease WHERE id = 1 FOR UPDATE; SELECT seq, encode(generation, 'hex')
+  FROM public.journal ORDER BY seq DESC LIMIT 1; COMMIT;`
+  The tables are `crates/fbx-io/migrations/V1__journal.sql:1-16`. The `FOR UPDATE` waits until any
+  transaction still holding the lease row's shared lock has ended; the append takes that lock
+  through `fbx_check_lease` (`V1__journal.sql:31`, called at `:88`). Only then does the read run,
+  so it sees the final outcome. The recovery committed exactly when that row's generation is
+  `--generation`. Nothing may be retried before this has been run.
 
 **The floor: the verified position the exchange's own `verified_run` would answer.** It depends on
 the journal's backup position, the same switch the exchange reads (`main.rs:1099-1105`):
@@ -189,9 +192,17 @@ before step 6 commits; taking the lease in step 3 advances its epoch, and nothin
    `http.rs:1267-1277` recipe), appends `Chain::recover` with the parent's format through the
    journal's append function, and reads the new tail back. Any failure before `COMMIT` rolls it
    all back (exit 2).
-   - **A lost commit answer.** If `COMMIT` returns an error, the fixture reconnects and reads the
-     journal's last row. Its generation is `--generation`: committed, go on to step 7. It is not:
-     not committed, exit 2. It cannot reconnect or read: exit 4.
+   - **A lost commit answer.** If `COMMIT` returns an error, the fixture reconnects and opens one
+     transaction. It first takes the lease row's exclusive lock (`SELECT ... FROM public.lease
+     WHERE id = 1 FOR UPDATE`). The original transaction's append holds a shared lock on that row
+     until it ends (`fbx_check_lease`, `V1__journal.sql:31`, called from the append at `:88`), so
+     this waits out any commit still in flight. Then, in a fresh statement of the same
+     transaction, it reads the journal's last row. Its generation is `--generation`: committed, go
+     on to step 7. It is not: not committed, exit 2. Both of the fixture's sessions set
+     `transaction_timeout` and `lock_timeout` to the writer's transaction bound
+     (`fbx_budget::WRITER_TRANSACTION_BOUND`, `db.rs:62`), as the writer role has it (`db.rs:141`).
+     So the original transaction cannot outlive the wait. If it cannot reconnect, the lock wait
+     times out, or the read fails, it exits 4.
    - **Orphans.** The orphan list is computed by one function, `orphans(store, cut)`, with two
      parts. First, every stored segment that the walk of step 4 reaches past `--at`, in any
      generation. Second, every stored segment of every generation whose first record names the
@@ -278,7 +289,8 @@ Each test's own red line from this commit is recorded in the PR.
 | `a_failed_release_after_commit_exits_3` | a test-util stop point fails the release after commit: exit 3; the recovery record is the tail; once the lease lapses the exchange restarts on it | exit 64 |
 | `a_lost_commit_answer_after_the_commit_is_classed_committed` | a test-util stop point runs the real `COMMIT`, then reports an error in its place; the fixture reconnects, finds `--generation` as the last row, releases and exits 0; the restart works | exit 64 |
 | `a_lost_commit_answer_before_the_commit_is_classed_not_committed` | at a test-util stop point just before `COMMIT`, the test ends the fixture's backend with `pg_terminate_backend` (as `tests/binary.rs:952` does); the fixture reconnects, finds the old tail and exits 2; contents unchanged | exit 64 |
-| `an_unreadable_outcome_exits_4_with_the_query` | the commit's answer is lost as in the first case, and the test-util stop point also fails the reconnect: exit 4; standard error holds the query of section 3 | exit 64 |
+| `an_in_flight_commit_is_waited_out_before_it_is_classed` | the fixture's transaction is held at a test-util stop point inside `COMMIT`'s path with its locks held, and the test kills the fixture's client socket. The classify step's lock blocks (the test sees it waiting in `pg_locks`, with no sleep) until the test releases the stop point. Run twice: the held transaction then commits, and the fixture exits 0 with the recovery as the tail; or it is rolled back, and the fixture exits 2 with contents unchanged | exit 64 |
+| `an_unreadable_outcome_exits_4_with_the_query` | the commit's answer is lost as in the first case, and the test-util stop point also fails the reconnect: exit 4; standard error holds the lock-then-read transaction of section 3 | exit 64 |
 | `the_exchange_restarts_at_once_after_the_fixture` | `fbx-exchange` starts within its normal start bound right after exit 0, with no lease wait | exit 64 |
 | `the_custody_lease_token_only_rises_across_a_recovery` | the token granted after the restart is above the one before; the old token's write is 409 `lease` | exit 64 |
 | `the_production_build_has_no_fixture_binary` | `cargo metadata` shows `required-features = ["test-util"]` on `fbx-recover-at`, and the `Dockerfile` builds only `--bin fbx-exchange` | the scaffold's bin has no `required-features` |
