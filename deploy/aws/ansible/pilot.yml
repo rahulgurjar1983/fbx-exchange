@@ -73,6 +73,19 @@
         dest: /opt/fbx/deploy/pilot-wipe.sh
         mode: "0755"
 
+    - name: The smoke and reset scripts
+      ansible.builtin.copy:
+        src: "{{ item.src }}"
+        dest: "/opt/fbx/deploy/{{ item.dest }}"
+        mode: "{{ item.mode }}"
+      loop:
+        - { src: "{{ aws }}/pilot-kratos-admin.sh", dest: pilot-kratos-admin.sh, mode: "0644" }
+        - { src: "{{ aws }}/pilot-smoke-invite.sh", dest: pilot-smoke-invite.sh, mode: "0755" }
+        - { src: "{{ aws }}/pilot-smoke-cleanup.sh", dest: pilot-smoke-cleanup.sh, mode: "0755" }
+        - { src: "{{ aws }}/pilot-reset-identity.sh", dest: pilot-reset-identity.sh, mode: "0755" }
+        - { src: "{{ aws }}/pilot-invites-replace.sh", dest: pilot-invites-replace.sh, mode: "0755" }
+        - { src: "{{ deploy }}/../check/fbx_request.py", dest: fbx_request.py, mode: "0644" }
+
     - name: The stack's files
       ansible.builtin.copy:
         src: "{{ item.src }}"
