@@ -19,14 +19,17 @@ A killed worker's own processes get only `Kill()` of its pid ([JobDispatcher.cs 
 
 From the worker's `Sending SIGINT` line, none of the step's session is left 6 s later, plus its
 last polls: 3 s after INT, 2 s after TERM, 1 s after KILL, each wait ending with one 0.1 s poll and
-one `pgrep`. The slowest of ten runs took 6.36 s on the dev box (`spec1u2-fix-10runs.txt`). That covers
+one `pgrep`. The slowest of ten runs took 6.38 s on the dev box (`spec1u2-fix2-10runs.txt`). An INT
+that lands before `setsid` has made the session is lost on the child, which still ignores INT
+there. TERM then reaches it 3 s later, so that path ends in about 3.2 s (measured: 3.18 s). That covers
 every workflow `run:` step, except two composite `uses:` steps (Design 2). Out of the goal, with part
 1's next-job stopper as the backstop:
 - the job's own clean-up step, which a starved worker may never reach;
 - a worker killed before it sends SIGINT, whose step tree only that stopper ends;
 - containers and Compose projects, which are Docker's children. `ci_cleanup.sh` removes them (this
   job's, else the next job's). A script's EXIT trap or Python `finally` that takes them down gets up
-  to 3 s after INT, and 2 s more after TERM;
+  to 3 s after INT. Only clean-up that survives TERM gets 2 s more; TERM ends Python, even inside
+  `finally`;
 - a process that calls `setsid` itself. It leaves the step's session, so it escapes.
 
 ## Design
@@ -38,7 +41,11 @@ every workflow `run:` step, except two composite `uses:` steps (Design 2). Out o
    On INT or TERM it signals the whole session, not just a group, because `timeout` makes its own
    group (`docker_smoke.sh` and `ci_cleanup.sh` use it). It sends INT, waits up to 3 s for the session
    to empty (`pgrep -s`, every 0.1 s), sends TERM, waits up to 2 s, sends KILL, and waits up to 1 s.
-   If any process is still there, it prints one line saying how many. It exits 130 after INT and 143
+   Each signal goes to the session and to the child's pid. The session counts as empty only when
+   `pgrep` exits 1 and the child's pid is gone, so a child that has not yet called `setsid` is
+   waited for. Any other `pgrep` exit is reported once and counts as not empty, so the stop goes on
+   to TERM and KILL. The deadlines read `/proc/uptime`, which the wall clock cannot move; the helper
+   fails hard if it cannot read it. If any process is still there, it prints one line saying how many. It exits 130 after INT and 143
    after TERM. A signal during the stop changes nothing. INT first lets Python run `finally`.
    Otherwise it exits with the script's code and leaves background processes alone; the MinIO step
    needs that.
@@ -97,10 +104,12 @@ rejected:
 | 5 | A `nohup … &` from a step that passes is alive after it (same) | KILL on every exit |
 | 6 | A step's `trap … INT` is set; its child ignores neither INT nor QUIT (same) | No `env --default-signal` |
 | 7 | No `setsid`, or an `env` without `--default-signal`: fails before the script runs (same) | No tool check |
-| 7a | `timeout 60 sleep 60` in the body: nothing of the session is left after INT (same) | The group instead of the session |
-| 7b | A called script whose EXIT trap needs 2 s finishes it (same) | The old `tail --pid` wait on the top shell |
+| 7a | `timeout 60 sleep 60` in the body, signalled once `timeout` has its own group: nothing of the session is left after INT (same) | The group instead of the session |
+| 7b | A called script whose EXIT trap needs 1 s finishes it (same) | The old `tail --pid` wait on the top shell |
 | 7c | A Python `finally` writes its file (same) | TERM before INT |
-| 7d | INT just after the fork, before `pg=$!` (a helper copy with `read -t 1` there): nothing is left (same) | Traps after the fork |
+| 7d | INT just after the fork, before `pg=$!` (a helper copy held there until released): nothing is left (same) | Traps after the fork |
+| 7g | INT while the child is held before `setsid` (a helper copy): the helper waits, then nothing is left, exit 130 (same) | Empty means the session only |
+| 7h | `pgrep` fails (a stub, exit 2) over a step that ignores INT and TERM: reported, KILL reached, nothing left (same) | Any `pgrep` failure means empty |
 | 7e | INT, then TERM 0.1 s later: exit 130, nothing left (same) | A stop that a second signal restarts |
 | 7f | When `pgrep` still sees a process after KILL (a stub), one line says how many (same) | A silent give-up |
 | 8 | After `stopped 2`, a list answering in 2 s passes (bound 1, settle 6) and prints its time (`ci_cleanup_settle_selftest.sh`) | No settle wait |
