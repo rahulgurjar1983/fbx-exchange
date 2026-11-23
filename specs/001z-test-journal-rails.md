@@ -1,8 +1,8 @@
 # Spec 1z: a test journal launched with rails (plan)
 
-Status: draft plan, 2026-11-23; Codex round 1 answered (`plan1z-review1.md`, `plan1z-answers.md` in
-`~/claude/fbx-next/design-review-2026-11-18/`). Risk tier A (it sets a journal's custody terms and
-its faucet). Measured on fbx-exchange `origin/main` 8a996579 in this worktree. No cargo was run.
+Status: draft plan, 2026-11-23; Codex rounds 1 and 2 answered (`plan1z-review1.md`, `plan1z-review2.md`,
+`plan1z-answers.md` in
+`~/claude/fbx-next/design-review-2026-11-18/`). Risk tier A (it sets a journal's custody terms). Measured on fbx-exchange `origin/main` 8a996579 in this worktree. No cargo was run.
 
 ## 1. The blocker, and what already exists
 
@@ -33,8 +33,7 @@ origin/main` exits 0.
 
 **Build or reuse.** Reuse. The grammar, the decoder, the checks and the launch path are the
 journal's own. An outside tool cannot define this journal's launch record, so there is nothing to
-buy. Signing (section 4) uses OpenSSL, which is already the operators' key tool (spec 1p decision
-4).
+buy.
 
 ## 2. The setting and its file
 
@@ -113,53 +112,24 @@ runs without it.
   lease;
 - authorization, the house-address gate, fencing and the flags run only on `is_mainnet` terms
   (1c lines 177-187; `ledgers.rs:2910`);
-- the faucet is still refused on mainnet (`crates/fbx-server/src/book.rs:1785-1787`).
+- the faucet is still refused on mainnet (`crates/fbx-server/src/book.rs:1785-1787`), and nothing
+  here touches it.
 
-## 4. The faucet on a rails journal: finding and ruling
+## 4. Not in this plan: tester funds on a rails journal
 
-**Finding, from the code.**
-- The faucet route exists outside production (`main.rs:459`; `http.rs:2338-2339`).
-- At format 2 a claim credits **both** 0.1 BTC and 10,000 USDT
-  (`book.rs:1788-1797`; `crates/fbx-core/src/engine.rs:10`, `:13`).
-- The claim is paid from the houses (`book.rs:1812-1820`). If the houses cannot cover both credits,
-  it is answered `faucet_empty` (`book.rs:1798-1800`; `ledgers.rs:1895-1899`). Its replay re-runs
-  the same code (`replay.rs:758`).
-- A `house_adjusted` `seed` is refused in a journal with any rail (`ledgers.rs:1945-1947`; 1c line
-  166). A `gain` is allowed with rails (`ledgers.rs:1946`). It goes through
-  `/operator/v1/house_adjust` (`crates/fbx-api/src/internal.rs:168`, `:921-940`), signed by both
-  operators.
-- So, unchanged, a BTC-testnet4 journal answers every claim `faucet_empty`, until signed `gain`s
-  fund **both** houses. A BTC `gain` creates BTC that is on no chain. A tester could then withdraw
-  it through the rail: the custody wallet would pay out real testnet coins, and reconciliation
-  would show a difference. A faucet claim is not a net deposit (1c line 60), so the pilot caps do
-  not see it either.
+**Plan 1z changes no faucet, `seed`, `gain`, engine or replay behaviour, on any journal.** That is
+a tested claim (section 6, `money_rules_on_a_rails_journal_answer_as_on_main` and
+`replay_of_existing_journals_is_unchanged`).
 
-**Ruling.**
-- **An asset with a rail never gets faucet claims.** House funds on a railed asset come only from
-  real deposits.
-- On a format-2 journal, a claim credits only the user assets (BTC, USDT) that no rail of the
-  journal carries. A journal whose rails cover both gets no faucet route answer but
-  `faucet_unavailable`.
-- **The house of an asset with no rail is funded by `seed`.** 1c's rule "`seed` only in a journal
-  whose `rails` is empty" becomes "`seed` only for an asset no rail of the journal carries". The
-  check at `ledgers.rs:1947` changes with it.
-- So the first rails journal is **BTC-testnet4 only for deposits and withdrawals**. USDT comes only
-  from the faucet, backed by one seed, and cannot leave (no rail).
-- **Signing the seed.** The two operators sign the `house_adjusted` message (its bytes:
-  `crates/fbx-journal/src/custody_kinds.rs:801`, tag `fbx-house-adjusted-v1`) with OpenSSL.
-  Spiked 2026-11-23: OpenSSL 3.6.2 `genpkey -algorithm ed25519` and
-  `pkeyutl -sign -rawin` give a 64-byte signature, and the key's 32 public bytes are the last 32
-  of its DER. Then it is posted to `/operator/v1/house_adjust`. A test proves that the writer
-  accepts an OpenSSL signature over those bytes.
+On main today, a rails journal's faucet works like this:
+- a claim credits 0.1 BTC and 10,000 USDT together, paid from the houses (`book.rs:1788-1820`);
+- it answers `faucet_empty` until both houses can cover it (`book.rs:1798-1800`;
+  `ledgers.rs:1895-1899`);
+- `seed` is refused with any rail (`ledgers.rs:1945-1947`).
 
-**Exact 1c changes** (Z1):
-- Line 37, after "writes no record.": add "In a journal with rails, a claim credits only the user
-  assets no rail carries, and a journal whose rails carry both is answered `faucet_unavailable`, a new reject name the HTTP API answers as it answers every reject name."
-- Line 166: "`reason` `seed` only in a journal whose `rails` is empty (the local environment's
-  faucet backing)" becomes "`reason` `seed` only for an asset that no rail of the journal carries
-  (the faucet's backing)".
-- Line 354 changes with it. `seed` of a railed asset is refused, and a seed of USDT in a
-  BTC-testnet4 journal is taken.
+So a journal launched by this plan answers `faucet_empty` until the houses are funded. How the
+testers get funds is plan 1za (`specs/001za-tester-funds-on-rails.md`). Custody slices 2 to 4 do
+not wait on it.
 
 ## 5. Limits: explicit for the pilot
 
@@ -212,27 +182,27 @@ Each slice is its own PR: plan, failing tests, code.
 | `other_terms_on_a_launched_journal_are_refused` | seeded format-2; a file with a second rail, other keys, other limits: each exit 2, journal unchanged | starts and serves |
 | `a_format_1_journal_is_not_upgraded_by_the_setting` | seeded format-1; a start with the setting: exit 2; no `format_upgrade` | starts, ignoring it |
 | `a_missing_or_changed_file_on_restart_is_refused` | after a launch, the file removed, then replaced by other terms: exit 2 each | starts |
-| `every_mainnet_rail_is_refused` | `BTC/bitcoin`, `ETH/ethereum`, `USDT/ethereum` each alone, and each mixed with a test rail: exit 2 "test journals only"; the lease is never taken | starts |
+| `every_mainnet_rail_is_refused` | `BTC/bitcoin`, `ETH/ethereum`, `USDT/ethereum` each alone: exit 2 "test journals only" (they pass `Custody::new`, so the setting's own `is_mainnet` check gives it); the lease is never taken | starts |
+| `a_mixed_mainnet_and_test_file_is_refused` | each mainnet rail with `BTC/bitcoin-regtest`: exit 2 naming `FBX_LAUNCH_TERMS` with `Custody::new`'s own reason, "mainnet and test rails cannot be mixed" (`custody.rs:441`), which that check gives first | starts |
+| `money_rules_on_a_rails_journal_answer_as_on_main` | a rails journal launched by the setting: a faucet claim with empty houses is `faucet_empty`; a signed `seed` is refused with main's reason (`ledgers.rs:1947`); a signed `gain` of USDT is taken, and the next claim is still `faucet_empty` (the BTC house is empty), as on main | no rails journal can be launched |
+| `replay_of_existing_journals_is_unchanged` | the vector journals (`record_lines.json`, `record_lines_format2.json`, `record_lines_mainnet.json`) replay to the same records and state as on main; `python3 -I check/journal_lines.py` prints only `PASS` | green before and after; it is the guard that Z3 changes no replay rule, so it is not a touched test and does not need to be red |
 | `invalid_rail_ids_are_refused` | `btc/bitcoin-testnet4`, `BTC/testnet4`, `BTC/bitcoin-testnet3`, unsorted rails, falling keys: exit 2 | starts |
 | `the_file_grammar_is_strict` | duplicate key (top level, in `limits`, in a rail), unknown nested field, `limits` without `markets`, an absent `day`, a malformed decimal, trailing input: exit 2 each | starts |
 | `the_file_is_read_once_owner_only_and_bounded` | a symlink, mode 0644, a file over 64 KiB, a file that shrinks between the size check and the read (at a stop point), a FIFO; and, at a stop point between open and read, the path replaced: the original descriptor's bytes are used. Each exits 2 except the last | starts |
 | `a_file_of_another_owner_is_refused` (fbx-api unit) | the descriptor check is a pure function of the open file's metadata and the process's uid; given the metadata of a root-owned file the test can open (`/etc/hostname`, owner 0) and a non-root uid, it refuses naming the owner. A test runner with uid 0 fails the test, never skips it | the stub accepts |
 | `a_competing_launch_before_the_lease_is_judged_under_it` | at a stop point after the pre-lease read, a seeded writer launches the empty journal with other terms and releases: the binary exits 2 "differs" and writes nothing | no under-lease check |
 | `a_competing_upgrade_before_the_lease_is_judged_under_it` | the same, with a format-1 journal upgraded at the stop point: exit 2 | no under-lease check |
-| `a_railed_asset_gets_no_faucet_claim` | a BTC-testnet4 journal: a claim credits USDT only, never BTC, before and after a USDT seed, after a BTC deposit funds a user, and across a restart (replay gives the same balances) | the claim credits both, or is `faucet_empty` |
-| `a_seed_funds_only_an_unrailed_asset` | a BTC seed is refused; a USDT seed signed with OpenSSL keys is taken, and the next claim pays 10,000 USDT | seed refused with any rail |
 | `launch_terms_use_the_launch_grammar` (fbx-journal unit) | the file form of the vector launch's terms (`crates/fbx-journal/tests/record_lines_format2.json`) decodes to the same `Custody` as that launch record | stub |
 
 | Slice | Builds |
 |---|---|
-| Z1 | this plan and section 4's 1c changes (spec only) |
+| Z1 | this plan (spec only) |
 | Z2 | the failing tests above |
 | Z3 | `Custody::from_launch_terms`, the file read, `fbx_io::launch_terms`, the two-step check in `main.rs` (one branch at `main.rs:1259`), `GET journal`'s `limits` and `markets` (1o's answer gains two fields; custody's parser must take them, and section 7's run of its binary proves it), the module doc (`main.rs` lines 14-23) |
-| Z4 | the faucet and `seed` rule of section 4, in `book.rs:1784-1822` and `ledgers.rs:1947`, with `check/journal_lines.py` and its vectors kept passing (`python3 -I check/journal_lines.py` prints only `PASS`) |
 
 ## 7. Done when
 
-- Z2 to Z4 are merged, and fbx-exchange CI is green on that tree:
+- Z2 and Z3 are merged, and fbx-exchange CI is green on that tree:
   `cargo test --workspace --locked > test.log 2>&1 && python3 check/test_inventory.py test.log`
   prints `PASS`, with `binary` in the inventory.
 - **The full journal answer is checked.** On the pilot host, with the section 5 file,
@@ -250,12 +220,9 @@ Each slice is its own PR: plan, failing tests, code.
 
 ## 8. Owner questions, with defaults
 
-1. Which two operator keys sign the testnet journal and its USDT seed? Recommended default: two
-   fresh OpenSSL Ed25519 test keys on your two devices, never the mainnet ones.
-2. Do you accept section 4's ruling: railed assets get no faucet claims, USDT comes from the faucet
-   backed by one signed seed, and the first journal is BTC-testnet4 only for deposits? Recommended
-   default: yes. The other path, a signed BTC `gain`, would let testers withdraw BTC that is on no
-   chain.
-3. How much USDT should the seed hold? Recommended default: 100,000 USDT, enough for ten claims.
-4. Keep the old format-1 cert-host journal as it is? Recommended default: yes. The testnet pilot
+1. Which two operator keys sign the testnet journal? Recommended default: two fresh OpenSSL
+   Ed25519 test keys on your two devices, never the mainnet ones.
+2. Keep the old format-1 cert-host journal as it is? Recommended default: yes. The testnet pilot
    launches a new, empty journal.
+
+The faucet and funding questions moved to plan 1za.
