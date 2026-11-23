@@ -102,6 +102,7 @@ class Fixture:
                "rm -rf /fixture /opt/fbx /etc/systemd/system/fbx-pilot.service")
         put(self.host, HOST_FILES[0], "[Service]\nExecStart=/usr/bin/docker compose up\n")
         put(self.host, HOST_FILES[1], "FBX_ENVIRONMENT=certification\n")
+        docker("exec", self.host, "mkdir", "-p", "/opt/fbx/deploy")
         for path in HOST_OUTPUTS.values():
             put(self.host, path, "{}\n")
 
