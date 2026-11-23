@@ -1,7 +1,8 @@
 # Spec 1x: the pilot host stack for a testnet-first pilot
 
-Status: plan, draft 5, 2026-11-23, after Codex review rounds 1 (13 findings), 2 (4 partly fixed, 3
-new), 3 (3 new) and 4 (1 partly fixed, 2 new), all taken; section 11. Round 4 was the last.
+Status: plan, draft 6, 2026-11-23, after Codex review rounds 1 (13 findings), 2 (4 partly fixed, 3
+new), 3 (3 new) and 4 (1 partly fixed, 2 new), all taken; section 11. Round 4 was the last. Draft 6
+records the owner's three rulings and what the build of slices 5 and 7 needed (section 14).
 Gap map item 5 (spec 1p slice 9d plus the host parts of spec 1l). It changes no market rule, no
 record kind and no API route. Every line cited was read at `8a996579` (main). Spike output is saved,
 sanitized and timestamped, in `/home/oem/claude/fbx-next/design-review-2026-11-18/plan1x-spikes/`
@@ -53,6 +54,8 @@ Searched 2026-11-23.
 |---|---|---|
 | Mail for codes | Kratos courier over SMTP; Ory's SES example: `smtp://<user>:<password>@email-smtp.<region>.amazonaws.com:587/`, URL-encoded ([Ory](https://www.ory.com/docs/kratos/emails-sms/sending-emails-smtp)); SES STARTTLS on 25, 587, 2587 ([SES SMTP](https://docs.aws.amazon.com/ses/latest/DeveloperGuide/smtp-connect.html)) | **Kratos courier to SES SMTP on 587** (1l) |
 | SES credentials | SMTP credentials come from an IAM user's access key; temporary keys do not work ([SES credentials](https://docs.aws.amazon.com/ses/latest/DeveloperGuide/smtp-credentials.html)) | **IAM user by Terraform, no key in Terraform**; lifecycle in section 5 |
+| SMTP password from the key | AWS publishes the derivation and a Python example, `smtp_credentials_generate.py`, under "Obtaining SES SMTP credentials by converting existing AWS credentials" ([SES SMTP credentials](https://docs.aws.amazon.com/ses/latest/dg/smtp-credentials.html#smtp-credentials-convert)); no library or CLI does it, and the page gives no test vector | **`ses-smtp-password.py` follows that algorithm**, reading the key on stdin, not argv as the example does |
+| A Kratos admin call on the host | Kratos's CLI (`kratos list/get/delete identity`) has no call for credentials or sessions; the host has no `curl` in any image it runs | **HTTP/1.0 through the pinned `alpine/socat` image** on the stack's `identity-admin` network, as `check/kratos.compose.yaml` already uses it |
 | Sandbox | 200 a day, 1 a second, verified recipients and domains only ([quotas](https://docs.aws.amazon.com/ses/latest/DeveloperGuide/quotas.html)) | **Stay in the sandbox** |
 | A mailbox the smoke can read | Gmail by IMAP; a mail-testing vendor; SES receiving with an S3 action, which stores the raw message ([SES S3 action](https://docs.aws.amazon.com/ses/latest/dg/receiving-email-action-s3.html)) and an SNS action, whose notification carries the receipt verdicts | **SES receiving to S3**; verdict source pinned by spike 1 (section 9) |
 | TLS | Caddy's automatic HTTPS (cert host) | **Reuse Caddy** |
@@ -128,7 +131,12 @@ all mail to the domain `pilot.fbatchex.com` (smoke and `dmarc@` addresses) in a 
 (kept 1 day); an SNS
 topic for bounces and complaints that feeds the alerts topic; the IAM user `fbx-pilot-ses-smtp`
 with `ses:SendRawEmail` only on that identity and `ses:FromAddress = no-reply@pilot.fbatchex.com`;
-and the testers' addresses as identities from a tfvars list outside the repository.
+and the testers' addresses as identities from a tfvars list outside the repository. The
+SES user's `SendRawEmail` grant keeps its recipient-identity list as built (owner ruling 1);
+spike 4 confirms that list sends to a smoke address and a tester. The zone, the mail bucket, the
+feedback topic and alarm, the SES user and the certification role and profile carry
+`fbx-part=host` (owner ruling 2), so the records budget counts only records; the test bucket keeps
+`fbx-part=records`.
 
 **SSH, a temporary exception.** Port 22 from the operator's `/32` (fact 4) departs from 1p section
 4 (no inbound SSH). It stays only for the certification phase. Removal gate: before any mainnet
@@ -161,6 +169,9 @@ environment variable or a command line.
    `pilot-ses-smtp.yml`. The script then runs `shred -u` on the raw file and removes the directory,
    in an `EXIT` trap so a failure also removes it. It prints only "written" and the directory's
    path. The raw secret access key exists nowhere else; a lost SMTP file means a new key (step 4).
+   AWS publishes no test vector, so the offline check (5.0 below) pins each step of the algorithm
+   against a second, independent computation, an `openssl dgst -sha256 -mac HMAC` chain, on a
+   throwaway key. The real proof that the password is right is the first SMTP login, in spike 4.
 3. **Store.** The play copies the file with `no_log: true` and restarts Kratos.
 4. **Rotate with overlap.** An IAM user holds two keys. Make key 2, derive, play, run the smoke's
    5.2 (a new run id), see its code in the mail bucket, then delete key 1. Never delete before that delivery.
@@ -248,7 +259,11 @@ appends one JSON line to `~/.config/fbx/pilot-rollout-<rollout id>.jsonl` (0600,
 repository, no secrets or addresses) when the step **begins** and when it **ends**, with its exit
 code. Before W8 begins it records the host's state as it was: whether `/opt/fbx/phase` and
 `/opt/fbx/state` exist and whether `docker volume inspect fbx_postgres` succeeds. Rollback reads
-this record and nothing else to decide what this rollout did.
+this record and nothing else to decide what this rollout did. `pilot-rollout.sh <rollout id>
+rollback` runs R1 to R6 in order. R4 stops with exit 3 and the last retain-until date while a
+version is still locked; R5 stops with exit 1 and names the resources while state still holds
+them, since removing them from code is the operator's edit. A rerun after either picks up where it
+stopped.
 
 **Rollback, in this order.** Rollback may start after any failed step. Every R step first reads the
 record: if its W step never began, the step does nothing and its gate passes on the absent
@@ -312,7 +327,7 @@ inside it, the play's secret and invite tasks only).
 | 3.3 | `invite_replace_never_shows_a_longer_or_partial_list` (a reader loops during 100 replacements) | no task |
 | 3.4 | `production_play_refuses_a_certification_host` and the reverse | no marker |
 | 3.5 | `host_env_holds_1_day_in_certification_and_2557_in_production` | `pilot.yml:46` fixed |
-| 3.6 | `production_stack_has_no_faucet_and_refuses_key_create` (the image under `FBX_ENVIRONMENT=production`: `fbx-exchange key create` refused, `main.rs:87`; the faucet route absent) | red if the phase setting fails to reach the exchange |
+| 3.6 | `production_stack_has_no_faucet_and_refuses_key_create` (the image under `FBX_ENVIRONMENT=production`: `fbx-exchange key create` refused, `main.rs:87`; the faucet route is observed by the deployed smoke, 5.13, since offline it needs a whole running stack) | red if the phase setting fails to reach the exchange |
 | 3.7 | `wipe_leaves_neither_volume_nor_secrets_and_restart_keeps_both` (in the Debian container with Docker: a volume and a state directory, then each path) | no `pilot-wipe.sh` |
 
 **Slice 4: Terraform** (`terraform test` on mock providers, as `tests/records.tftest.hcl`).
@@ -348,6 +363,7 @@ destructive abandon check moved to slice 7 (L.1).
 | 5.10 | `expired_session_signs_out_and_sign_in_works_again` (lifespan `2m` on the pilot host before testers; wait 150 s) | play with the shared value `24h` | `FAIL 5.10: whoami 200 after 150 s` | replay with `2m`, then back to `24h` before testers |
 | 5.11 | `host_pulls_each_image_with_the_certification_role` (on the host: `docker image rm`, then `docker pull` of each digest) | Terraform variable `cert_ecr_pull=false` and apply | `FAIL 5.11: pull of fbx-exchange denied` | variable back, apply; plan exits 0 |
 | 5.12 | `the_run_leaves_no_smoke_identity_and_no_smoke_invite` (last, after cleanup) | the cleanup step skipped | `FAIL 5.12: 2 identities of run <id> remain` | `pilot-smoke-cleanup.sh <run id>` |
+| 5.13 | `faucet_route_follows_the_phase` (`POST /v1/faucet` with no session: certification answers, not 404; with `--phase production`, against a production host after the cutover, 404) | play with `phase=production` on a fresh host is not possible on this host (marker, 3.4), so the break is the smoke run with `--phase production` against the certification host | `FAIL 5.13: the faucet route answers under production` | run without `--phase` |
 
 **Smoke identities.** Every run is a first registration, so every run repeats green. A run draws a
 run id (`<UTC yyyymmddThhmmssZ, lower case>-<8 random hex>`) and uses two fresh addresses,
@@ -355,10 +371,14 @@ run id (`<UTC yyyymmddThhmmssZ, lower case>-<8 random hex>`) and uses two fresh 
 domain is a verified identity, and which the receipt rule stores. Both scripts below accept only
 addresses matching `^smoke-[0-9]{8}t[0-9]{6}z-[0-9a-f]{8}-[ab]@pilot\.fbatchex\.com$` and exit 1
 on any other, so no tester address can match.
+Both scripts, and `pilot-reset-identity.sh`, run as root on the host (the play copies them to
+`/opt/fbx/deploy/`); the smoke and the operator call them over SSH with `sudo`. `FBX_PROJECT` and
+`FBX_INVITES_DIR` point them at a local disposable stack for slice 7. The smoke itself sends
+`DELETE /v1/orders` with each run session it still holds before it calls the cleanup, since the
+sessions live on the build machine.
 - **Start:** `deploy/aws/pilot-smoke-invite.sh add <run id>` writes, over SSH, the host's invite
   list plus the run's two addresses to `invites.new` and renames it over `invites` (1l's pattern).
-- **End, pass or fail:** `deploy/aws/pilot-smoke-cleanup.sh <run id>` sends `DELETE /v1/orders` for
-  each run account that still has a session, deletes each run identity through
+- **End, pass or fail:** `deploy/aws/pilot-smoke-cleanup.sh <run id>` deletes each run identity through
   `DELETE /admin/identities/<id>` inside the stack (found by `credentials_identifier=<address>`),
   removes the run's addresses from the invite list the same way, and fails unless `GET
   /admin/identities` lists no `smoke-<run id>-` address and the invite file holds none.
@@ -368,6 +388,10 @@ on any other, so no tester address can match.
 - Check L.4 proves the cleanup refuses tester-like addresses (section 8, slice 7).
 
 The smoke prints no password, code, TOTP seed or cookie, and fails hard on any missing tool.
+Offline, `check/pilot_smoke_selftest.py` (5.0, in `check/pilot_deploy.sh`) proves what needs no
+deployed host: the run id and address patterns, both scripts' refusals before any call, the
+cleanup's allow-list on an invite file, the smoke's parsing of codes, verdicts and `ss` and
+security-group listings, and `ses-smtp-password.py` against the `openssl` chain.
 
 **Slice 6: apply and run** (section 7, run by the main session after owner approval).
 
@@ -416,6 +440,8 @@ output amends this plan.
    Stop: any OOM kill or a peak above 90%: `systemctl stop fbx-pilot`, then the owner decides on
    `t3.medium` (US$15.18 a month more).
 4. **Kratos SES SMTP on 587 with STARTTLS** sends, and a bad password gives 535 (needs W2 and W6).
+   The first good login is the real proof of `ses-smtp-password.py`. It also confirms the SES
+   user's recipient-identity list lets one mail reach a smoke address and one reach a tester.
 5. **`browser.py` reads the code from a function** instead of Mailpit with no change to its page
    steps (before slice 5).
 
@@ -430,7 +456,7 @@ output amends this plan.
 | 5 | The name and certificate work | `curl -sS -o /dev/null -w '%{http_code} %{ssl_verify_result}' https://pilot.fbatchex.com/` | `200 0` |
 | 6 | The phase is certification | `ssh … cat /opt/fbx/phase` and the exchange's `FBX_ENVIRONMENT`, `FBX_BACKUP_POSITION`, `FBX_BUCKET` | `certification`, `certification`, `primary`, the test bucket |
 | 7 | Cross writes are denied | check 4.7 | every decision `explicitDeny` |
-| 8 | Invited humans can use it, every run | `python3 -I check/pilot_smoke.py https://pilot.fbatchex.com` twice in a row | each run: eleven `PASS` (5.1-5.7, 5.9-5.12), exit 0 |
+| 8 | Invited humans can use it, every run | `python3 -I check/pilot_smoke.py https://pilot.fbatchex.com` twice in a row | each run: twelve `PASS` (5.1-5.7, 5.9-5.13), exit 0 |
 | 9 | The record bucket is untouched | `aws --profile fbx-pilot s3api list-object-versions --bucket fbx-pilot-records-primary-688090942172-us-east-1-an --query 'length(Versions[] \|\| \`[]\`)'` | `0`, as on 2026-11-23 |
 | 10 | No secret leaked | `python3 -I check/pilot_secret_paths.py` | every line `PASS` |
 | 11 | Memory fits | spike 3's log | under the headroom line, no OOM |
@@ -505,3 +531,14 @@ production access; the verifier, replication checks and production retention (se
 7. The budget is about US$15 over before this stack (section 7). Raise `fbx-pilot-monthly` to
    US$170, or US$185 if spike 3 forces `t3.medium`? Default: US$170; the other choice is to stop
    the node until custody slices 2-4 land.
+
+## 14. Owner rulings and build notes (2026-11-23)
+
+| Item | Ruling or note | Where |
+|---|---|---|
+| Owner question: the `SendRawEmail` recipient list | keep it as built; spike 4 confirms it | section 3 "DNS and mail"; section 9 spike 4 |
+| Owner question: tags of the new resources | mail, DNS and host resources carry `fbx-part=host`, tests first | section 3 "DNS and mail" |
+| Owner question: the SMTP key script | build it | section 5; `deploy/aws/ses-smtp-key.sh`, `ses-smtp-password.py`, `check/pilot_secret_paths.py` |
+| 3.6's faucet route | it needs a whole running stack, so the deployed smoke observes it | slice 3 row 3.6; slice 5 row 5.13 |
+| Break 5.1 | `invites_enforced=false` leaves `compose.invites.yaml` out by a unit drop-in and adds `compose.pilot-open-registration.yaml`, whose `!reset` removes the invite setting the pilot overlay puts back. Pinned with Compose v5.8.0: `FBX_REGISTRATION_INVITES: !reset null` drops that key and keeps the rest | `deploy/aws/ansible/pilot-phase.yml` |
+
