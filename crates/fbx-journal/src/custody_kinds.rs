@@ -590,14 +590,56 @@ impl CustodyEvent {
             Self::Reconciliation { heights, .. } => {
                 heights.iter().map(|h| h.rail.as_str()).collect()
             }
-            _ => Vec::new(),
+            Self::DepositRemoved { .. }
+            | Self::SuspenseCredited { .. }
+            | Self::WithdrawalCancelled { .. }
+            | Self::WithdrawalPrepared { .. }
+            | Self::WithdrawalSent { .. }
+            | Self::WithdrawalBroadcast { .. }
+            | Self::WithdrawalCompleted { .. }
+            | Self::WithdrawalReopened { .. }
+            | Self::WithdrawalPaidTwice { .. }
+            | Self::WithdrawalPaidTwiceReversed { .. }
+            | Self::WithdrawalFailed { .. }
+            | Self::WithdrawalFailureReversed { .. }
+            | Self::HouseAdjusted { .. }
+            | Self::LimitsChanged { .. }
+            | Self::KeyCreated { .. }
+            | Self::KeyScopesChanged { .. }
+            | Self::KeyRevoked { .. } => Vec::new(),
         }
     }
 
     fn rail(&self) -> Option<&str> {
         match self {
             Self::Reconciliation { .. } => None,
-            other => other.rails().first().copied(),
+            other @ (Self::Pilot(_)
+            | Self::DepositAddress { .. }
+            | Self::HouseAddress { .. }
+            | Self::HouseFunded { .. }
+            | Self::ForeignReceived { .. }
+            | Self::DepositQuarantined { .. }
+            | Self::DepositCredited { .. }
+            | Self::DepositSuspense { .. }
+            | Self::DepositRemoved { .. }
+            | Self::SuspenseCredited { .. }
+            | Self::WithdrawalRequested { .. }
+            | Self::WithdrawalCancelled { .. }
+            | Self::WithdrawalPrepared { .. }
+            | Self::WithdrawalSent { .. }
+            | Self::WithdrawalBroadcast { .. }
+            | Self::WithdrawalCompleted { .. }
+            | Self::WithdrawalReopened { .. }
+            | Self::WithdrawalPaidTwice { .. }
+            | Self::WithdrawalPaidTwiceReversed { .. }
+            | Self::WithdrawalFailed { .. }
+            | Self::WithdrawalFailureReversed { .. }
+            | Self::HouseAdjusted { .. }
+            | Self::LimitsChanged { .. }
+            | Self::CustodyCursor { .. }
+            | Self::KeyCreated { .. }
+            | Self::KeyScopesChanged { .. }
+            | Self::KeyRevoked { .. }) => other.rails().first().copied(),
         }
     }
 
@@ -633,7 +675,32 @@ impl CustodyEvent {
                 *occurrence,
                 quarantine_name(*reason),
             ),
-            _ => Value::Null,
+            Self::Pilot(_)
+            | Self::DepositAddress { .. }
+            | Self::HouseAddress { .. }
+            | Self::HouseFunded { .. }
+            | Self::ForeignReceived { .. }
+            | Self::DepositCredited { .. }
+            | Self::DepositRemoved { .. }
+            | Self::SuspenseCredited { .. }
+            | Self::WithdrawalRequested { .. }
+            | Self::WithdrawalCancelled { .. }
+            | Self::WithdrawalPrepared { .. }
+            | Self::WithdrawalSent { .. }
+            | Self::WithdrawalBroadcast { .. }
+            | Self::WithdrawalCompleted { .. }
+            | Self::WithdrawalReopened { .. }
+            | Self::WithdrawalPaidTwice { .. }
+            | Self::WithdrawalPaidTwiceReversed { .. }
+            | Self::WithdrawalFailed { .. }
+            | Self::WithdrawalFailureReversed { .. }
+            | Self::HouseAdjusted { .. }
+            | Self::LimitsChanged { .. }
+            | Self::CustodyCursor { .. }
+            | Self::KeyCreated { .. }
+            | Self::KeyScopesChanged { .. }
+            | Self::KeyRevoked { .. }
+            | Self::Reconciliation { .. } => Value::Null,
         }
     }
 
@@ -726,7 +793,16 @@ impl CustodyEvent {
             } => json!({"ip_ranges": ip_ranges, "key_id": hex(key_id), "permissions": permissions}),
             Self::KeyRevoked { key_id } => json!({"key_id": hex(key_id)}),
             Self::Reconciliation { .. } => reconciliation_value(self)?,
-            _ => withdrawal_value(self)?,
+            Self::WithdrawalCancelled { .. }
+            | Self::WithdrawalPrepared { .. }
+            | Self::WithdrawalSent { .. }
+            | Self::WithdrawalBroadcast { .. }
+            | Self::WithdrawalCompleted { .. }
+            | Self::WithdrawalReopened { .. }
+            | Self::WithdrawalPaidTwice { .. }
+            | Self::WithdrawalPaidTwiceReversed { .. }
+            | Self::WithdrawalFailed { .. }
+            | Self::WithdrawalFailureReversed { .. } => withdrawal_value(self)?,
         })
     }
 
@@ -755,7 +831,32 @@ impl CustodyEvent {
             Self::HouseAdjusted { operators, .. } | Self::LimitsChanged { operators, .. } => {
                 Ok(operators)
             }
-            _ => Err(JournalError::new(
+            Self::Pilot(_)
+            | Self::DepositAddress { .. }
+            | Self::HouseAddress { .. }
+            | Self::HouseFunded { .. }
+            | Self::ForeignReceived { .. }
+            | Self::DepositQuarantined { .. }
+            | Self::DepositCredited { .. }
+            | Self::DepositSuspense { .. }
+            | Self::DepositRemoved { .. }
+            | Self::SuspenseCredited { .. }
+            | Self::WithdrawalRequested { .. }
+            | Self::WithdrawalCancelled { .. }
+            | Self::WithdrawalPrepared { .. }
+            | Self::WithdrawalSent { .. }
+            | Self::WithdrawalBroadcast { .. }
+            | Self::WithdrawalCompleted { .. }
+            | Self::WithdrawalReopened { .. }
+            | Self::WithdrawalPaidTwice { .. }
+            | Self::WithdrawalPaidTwiceReversed { .. }
+            | Self::WithdrawalFailed { .. }
+            | Self::WithdrawalFailureReversed { .. }
+            | Self::CustodyCursor { .. }
+            | Self::KeyCreated { .. }
+            | Self::KeyScopesChanged { .. }
+            | Self::KeyRevoked { .. }
+            | Self::Reconciliation { .. } => Err(JournalError::new(
                 "neither a house_adjusted nor a limits_changed",
                 self.kind(),
             )),
@@ -791,7 +892,32 @@ impl CustodyEvent {
                     .map_err(|e| JournalError::new("cannot encode", e))?,
                 "nonce": format!("{nonce:032x}"),
             })),
-            _ => Err(JournalError::new(
+            Self::Pilot(_)
+            | Self::DepositAddress { .. }
+            | Self::HouseAddress { .. }
+            | Self::HouseFunded { .. }
+            | Self::ForeignReceived { .. }
+            | Self::DepositQuarantined { .. }
+            | Self::DepositCredited { .. }
+            | Self::DepositSuspense { .. }
+            | Self::DepositRemoved { .. }
+            | Self::SuspenseCredited { .. }
+            | Self::WithdrawalRequested { .. }
+            | Self::WithdrawalCancelled { .. }
+            | Self::WithdrawalPrepared { .. }
+            | Self::WithdrawalSent { .. }
+            | Self::WithdrawalBroadcast { .. }
+            | Self::WithdrawalCompleted { .. }
+            | Self::WithdrawalReopened { .. }
+            | Self::WithdrawalPaidTwice { .. }
+            | Self::WithdrawalPaidTwiceReversed { .. }
+            | Self::WithdrawalFailed { .. }
+            | Self::WithdrawalFailureReversed { .. }
+            | Self::CustodyCursor { .. }
+            | Self::KeyCreated { .. }
+            | Self::KeyScopesChanged { .. }
+            | Self::KeyRevoked { .. }
+            | Self::Reconciliation { .. } => Err(JournalError::new(
                 "neither a house_adjusted nor a limits_changed",
                 self.kind(),
             )),
@@ -1052,7 +1178,28 @@ impl CustodyEvent {
                     .chain(final_unjournaled_out.iter().map(|o| o.amount))
                     .collect()
             }
-            _ => Vec::new(),
+            Self::Pilot(_)
+            | Self::DepositAddress { .. }
+            | Self::HouseAddress { .. }
+            | Self::HouseFunded { .. }
+            | Self::ForeignReceived { .. }
+            | Self::DepositQuarantined { .. }
+            | Self::DepositCredited { .. }
+            | Self::DepositSuspense { .. }
+            | Self::DepositRemoved { .. }
+            | Self::SuspenseCredited { .. }
+            | Self::WithdrawalCancelled { .. }
+            | Self::WithdrawalSent { .. }
+            | Self::WithdrawalBroadcast { .. }
+            | Self::WithdrawalReopened { .. }
+            | Self::WithdrawalPaidTwiceReversed { .. }
+            | Self::WithdrawalFailureReversed { .. }
+            | Self::HouseAdjusted { .. }
+            | Self::LimitsChanged { .. }
+            | Self::CustodyCursor { .. }
+            | Self::KeyCreated { .. }
+            | Self::KeyScopesChanged { .. }
+            | Self::KeyRevoked { .. } => Vec::new(),
         };
         for amount in amounts {
             bounded(amount)?;
@@ -1076,7 +1223,24 @@ impl CustodyEvent {
                 account == Some(ledger_id(Ledger::Suspense, *asset))
             }
             Self::DepositRemoved { .. } => true,
-            _ => account.is_some_and(|a| ledger_of(a).is_none()),
+            Self::Pilot(_)
+            | Self::DepositAddress { .. }
+            | Self::DepositCredited { .. }
+            | Self::SuspenseCredited { .. }
+            | Self::WithdrawalRequested { .. }
+            | Self::WithdrawalCancelled { .. }
+            | Self::WithdrawalPrepared { .. }
+            | Self::WithdrawalSent { .. }
+            | Self::WithdrawalBroadcast { .. }
+            | Self::WithdrawalCompleted { .. }
+            | Self::WithdrawalReopened { .. }
+            | Self::WithdrawalPaidTwice { .. }
+            | Self::WithdrawalPaidTwiceReversed { .. }
+            | Self::WithdrawalFailed { .. }
+            | Self::WithdrawalFailureReversed { .. }
+            | Self::KeyCreated { .. }
+            | Self::KeyScopesChanged { .. }
+            | Self::KeyRevoked { .. } => account.is_some_and(|a| ledger_of(a).is_none()),
         };
         if wanted {
             Ok(())
@@ -1163,7 +1327,17 @@ impl CustodyEvent {
                 ..
             } => check_key_scopes(ip_ranges, permissions),
             Self::Reconciliation { .. } => self.check_reconciliation(),
-            _ => self.check_withdrawal_steps(),
+            Self::Pilot(_)
+            | Self::WithdrawalCancelled { .. }
+            | Self::WithdrawalPrepared { .. }
+            | Self::WithdrawalSent { .. }
+            | Self::WithdrawalBroadcast { .. }
+            | Self::WithdrawalCompleted { .. }
+            | Self::WithdrawalReopened { .. }
+            | Self::WithdrawalPaidTwice { .. }
+            | Self::WithdrawalPaidTwiceReversed { .. }
+            | Self::WithdrawalFailed { .. }
+            | Self::WithdrawalFailureReversed { .. } => self.check_withdrawal_steps(),
         }
     }
 
@@ -1236,7 +1410,24 @@ impl CustodyEvent {
                 check_from_1("id", *id)?;
                 check_from_1("occurrence", *occurrence)
             }
-            _ => Ok(()),
+            Self::Pilot(_)
+            | Self::DepositAddress { .. }
+            | Self::HouseAddress { .. }
+            | Self::HouseFunded { .. }
+            | Self::ForeignReceived { .. }
+            | Self::DepositQuarantined { .. }
+            | Self::DepositCredited { .. }
+            | Self::DepositSuspense { .. }
+            | Self::DepositRemoved { .. }
+            | Self::SuspenseCredited { .. }
+            | Self::WithdrawalRequested { .. }
+            | Self::HouseAdjusted { .. }
+            | Self::LimitsChanged { .. }
+            | Self::CustodyCursor { .. }
+            | Self::KeyCreated { .. }
+            | Self::KeyScopesChanged { .. }
+            | Self::KeyRevoked { .. }
+            | Self::Reconciliation { .. } => Ok(()),
         }
     }
 
@@ -1723,7 +1914,7 @@ fn identity(value: &Value) -> Result<Identity, JournalError> {
         token: match field(f, "token")? {
             Value::Null => None,
             Value::String(s) => Some(s.clone()),
-            other => {
+            other @ (Value::Bool(_) | Value::Number(_) | Value::Array(_) | Value::Object(_)) => {
                 return Err(JournalError::new(
                     "a token that is not an address or null",
                     other,
@@ -1910,7 +2101,26 @@ fn withdrawal_value(event: &CustodyEvent) -> Result<Value, JournalError> {
         CustodyEvent::WithdrawalFailureReversed { id, occurrence } => {
             json!({"id": id, "occurrence": occurrence})
         }
-        _ => return Err(JournalError::new("not a withdrawal record", event.kind())),
+        CustodyEvent::Pilot(_)
+        | CustodyEvent::DepositAddress { .. }
+        | CustodyEvent::HouseAddress { .. }
+        | CustodyEvent::HouseFunded { .. }
+        | CustodyEvent::ForeignReceived { .. }
+        | CustodyEvent::DepositQuarantined { .. }
+        | CustodyEvent::DepositCredited { .. }
+        | CustodyEvent::DepositSuspense { .. }
+        | CustodyEvent::DepositRemoved { .. }
+        | CustodyEvent::SuspenseCredited { .. }
+        | CustodyEvent::WithdrawalRequested { .. }
+        | CustodyEvent::HouseAdjusted { .. }
+        | CustodyEvent::LimitsChanged { .. }
+        | CustodyEvent::CustodyCursor { .. }
+        | CustodyEvent::KeyCreated { .. }
+        | CustodyEvent::KeyScopesChanged { .. }
+        | CustodyEvent::KeyRevoked { .. }
+        | CustodyEvent::Reconciliation { .. } => {
+            return Err(JournalError::new("not a withdrawal record", event.kind()));
+        }
     })
 }
 
@@ -2124,7 +2334,10 @@ fn attempt_step(kind: &str, value: &Value) -> Result<CustodyEvent, JournalError>
                 reason: match field(f, "reason")? {
                     Value::Null => None,
                     Value::String(s) => Some(s.clone()),
-                    other => {
+                    other @ (Value::Bool(_)
+                    | Value::Number(_)
+                    | Value::Array(_)
+                    | Value::Object(_)) => {
                         return Err(JournalError::new(
                             "a reason that is not text or null",
                             other,
@@ -2191,11 +2404,19 @@ fn attempt_money(kind: &str, value: &Value) -> Result<CustodyEvent, JournalError
                 )?,
                 change: match field(f, "change")? {
                     Value::Null => None,
-                    _ => Some(number(f, "change")?),
+                    Value::Bool(_)
+                    | Value::Number(_)
+                    | Value::String(_)
+                    | Value::Array(_)
+                    | Value::Object(_) => Some(number(f, "change")?),
                 },
                 expiry: match field(f, "expiry")? {
                     Value::Null => None,
-                    _ => Some(parse_time(text(f, "expiry")?)?),
+                    Value::Bool(_)
+                    | Value::Number(_)
+                    | Value::String(_)
+                    | Value::Array(_)
+                    | Value::Object(_) => Some(parse_time(text(f, "expiry")?)?),
                 },
                 network_fee: amount_126(f, "network_fee")?,
                 tx: hex_vec(text(f, "tx")?)?,
@@ -2494,7 +2715,7 @@ pub fn canonical_ip_range(s: &str) -> bool {
     let host_zero = match ip {
         IpAddr::V4(ip) if bits <= 32 => u32::from(ip).checked_shl(bits).unwrap_or(0) == 0,
         IpAddr::V6(ip) if bits <= 128 => u128::from(ip).checked_shl(bits).unwrap_or(0) == 0,
-        _ => false,
+        IpAddr::V4(_) | IpAddr::V6(_) => false,
     };
     host_zero && s == format!("{ip}/{bits}")
 }

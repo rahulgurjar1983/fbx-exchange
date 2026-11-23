@@ -45,9 +45,12 @@ command -v curl >/dev/null || { echo "curl is required" >&2; exit 1; }
 command -v python3 >/dev/null || { echo "python3 is required" >&2; exit 1; }
 command -v flock >/dev/null || { echo "flock is required" >&2; exit 1; }
 [ -x "$minio_bin" ] || { echo "MinIO is required at $minio_bin (crates/fbx-io/README.md)" >&2; exit 1; }
+command -v sha256sum >/dev/null || { echo "sha256sum is required" >&2; exit 1; }
 minio_commit=9e49d5e7a648f00e26f2246f4dc28e6b07f8c84a
-grep -a -q "vcs.revision=$minio_commit" "$minio_bin" \
-  || { echo "$minio_bin was not built from MinIO commit $minio_commit (crates/fbx-io/README.md)" >&2; exit 1; }
+minio_sha256=ac0e948b4a1a1bbeab417ae50468a0a20d4f211f516576df7fd1042a14ef5fcb
+minio_got="$(sha256sum "$minio_bin" | cut -d ' ' -f 1)"
+[ "$minio_got" = "$minio_sha256" ] \
+  || { echo "$minio_bin has sha256 $minio_got, not $minio_sha256: build MinIO commit $minio_commit with check/minio-getconfig-race.patch (crates/fbx-io/README.md)" >&2; exit 1; }
 
 stop_pg
 docker run -d --name "$pg" --label "fbx.test-env.root=$root" --tmpfs /var/lib/postgresql/data:rw,size=1g \

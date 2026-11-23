@@ -79,7 +79,29 @@ fn disposition(
             *occurrence,
             *block,
         ),
-        _ => return None,
+        CustodyEvent::Pilot(_)
+        | CustodyEvent::DepositAddress { .. }
+        | CustodyEvent::HouseAddress { .. }
+        | CustodyEvent::DepositRemoved { .. }
+        | CustodyEvent::SuspenseCredited { .. }
+        | CustodyEvent::WithdrawalRequested { .. }
+        | CustodyEvent::WithdrawalCancelled { .. }
+        | CustodyEvent::WithdrawalPrepared { .. }
+        | CustodyEvent::WithdrawalSent { .. }
+        | CustodyEvent::WithdrawalBroadcast { .. }
+        | CustodyEvent::WithdrawalCompleted { .. }
+        | CustodyEvent::WithdrawalReopened { .. }
+        | CustodyEvent::WithdrawalPaidTwice { .. }
+        | CustodyEvent::WithdrawalPaidTwiceReversed { .. }
+        | CustodyEvent::WithdrawalFailed { .. }
+        | CustodyEvent::WithdrawalFailureReversed { .. }
+        | CustodyEvent::HouseAdjusted { .. }
+        | CustodyEvent::LimitsChanged { .. }
+        | CustodyEvent::CustodyCursor { .. }
+        | CustodyEvent::KeyCreated { .. }
+        | CustodyEvent::KeyScopesChanged { .. }
+        | CustodyEvent::KeyRevoked { .. }
+        | CustodyEvent::Reconciliation { .. } => return None,
     })
 }
 
@@ -113,7 +135,32 @@ fn landing(event: &CustodyEvent) -> Option<(u64, u64, Landing)> {
                 network_fee: *network_fee,
             },
         )),
-        _ => None,
+        CustodyEvent::Pilot(_)
+        | CustodyEvent::DepositAddress { .. }
+        | CustodyEvent::HouseAddress { .. }
+        | CustodyEvent::HouseFunded { .. }
+        | CustodyEvent::ForeignReceived { .. }
+        | CustodyEvent::DepositQuarantined { .. }
+        | CustodyEvent::DepositCredited { .. }
+        | CustodyEvent::DepositSuspense { .. }
+        | CustodyEvent::DepositRemoved { .. }
+        | CustodyEvent::SuspenseCredited { .. }
+        | CustodyEvent::WithdrawalRequested { .. }
+        | CustodyEvent::WithdrawalCancelled { .. }
+        | CustodyEvent::WithdrawalPrepared { .. }
+        | CustodyEvent::WithdrawalSent { .. }
+        | CustodyEvent::WithdrawalBroadcast { .. }
+        | CustodyEvent::WithdrawalReopened { .. }
+        | CustodyEvent::WithdrawalPaidTwiceReversed { .. }
+        | CustodyEvent::WithdrawalFailed { .. }
+        | CustodyEvent::WithdrawalFailureReversed { .. }
+        | CustodyEvent::HouseAdjusted { .. }
+        | CustodyEvent::LimitsChanged { .. }
+        | CustodyEvent::CustodyCursor { .. }
+        | CustodyEvent::KeyCreated { .. }
+        | CustodyEvent::KeyScopesChanged { .. }
+        | CustodyEvent::KeyRevoked { .. }
+        | CustodyEvent::Reconciliation { .. } => None,
     }
 }
 
@@ -123,6 +170,7 @@ impl Ledgers {
     /// terms, not its money. `house_adjusted` and `limits_changed` add their nonce, and an
     /// adjustment its amount and `adjusted_since`; their signatures were checked when written and
     /// are checked again by any replay.
+    #[expect(clippy::too_many_lines, reason = "the match lists every variant")]
     pub(crate) fn book_history(&mut self, r: &Record, event: &CustodyEvent) -> Result<(), String> {
         let at = r.position;
         let text = |e: WriterError| format!("at {at}: {e}");
@@ -148,7 +196,33 @@ impl Ledgers {
         if let Some((id, occurrence, f)) = landing(event) {
             return match event {
                 CustodyEvent::WithdrawalCompleted { .. } => self.completed(id, occurrence, f, at),
-                _ => self.paid(id, occurrence, f, at),
+                CustodyEvent::Pilot(_)
+                | CustodyEvent::DepositAddress { .. }
+                | CustodyEvent::HouseAddress { .. }
+                | CustodyEvent::HouseFunded { .. }
+                | CustodyEvent::ForeignReceived { .. }
+                | CustodyEvent::DepositQuarantined { .. }
+                | CustodyEvent::DepositCredited { .. }
+                | CustodyEvent::DepositSuspense { .. }
+                | CustodyEvent::DepositRemoved { .. }
+                | CustodyEvent::SuspenseCredited { .. }
+                | CustodyEvent::WithdrawalRequested { .. }
+                | CustodyEvent::WithdrawalCancelled { .. }
+                | CustodyEvent::WithdrawalPrepared { .. }
+                | CustodyEvent::WithdrawalSent { .. }
+                | CustodyEvent::WithdrawalBroadcast { .. }
+                | CustodyEvent::WithdrawalReopened { .. }
+                | CustodyEvent::WithdrawalPaidTwice { .. }
+                | CustodyEvent::WithdrawalPaidTwiceReversed { .. }
+                | CustodyEvent::WithdrawalFailed { .. }
+                | CustodyEvent::WithdrawalFailureReversed { .. }
+                | CustodyEvent::HouseAdjusted { .. }
+                | CustodyEvent::LimitsChanged { .. }
+                | CustodyEvent::CustodyCursor { .. }
+                | CustodyEvent::KeyCreated { .. }
+                | CustodyEvent::KeyScopesChanged { .. }
+                | CustodyEvent::KeyRevoked { .. }
+                | CustodyEvent::Reconciliation { .. } => self.paid(id, occurrence, f, at),
             }
             .map(|_| ())
             .map_err(text);
@@ -177,7 +251,30 @@ impl Ledgers {
                 self.credited_out(identity, *occurrence, account()?, asset, amount, at)
                     .map_err(text)?;
             }
-            _ => self.book_other(r, event).map_err(text)?,
+            CustodyEvent::Pilot(_)
+            | CustodyEvent::HouseFunded { .. }
+            | CustodyEvent::ForeignReceived { .. }
+            | CustodyEvent::DepositQuarantined { .. }
+            | CustodyEvent::DepositCredited { .. }
+            | CustodyEvent::DepositSuspense { .. }
+            | CustodyEvent::WithdrawalRequested { .. }
+            | CustodyEvent::WithdrawalCancelled { .. }
+            | CustodyEvent::WithdrawalPrepared { .. }
+            | CustodyEvent::WithdrawalSent { .. }
+            | CustodyEvent::WithdrawalBroadcast { .. }
+            | CustodyEvent::WithdrawalCompleted { .. }
+            | CustodyEvent::WithdrawalReopened { .. }
+            | CustodyEvent::WithdrawalPaidTwice { .. }
+            | CustodyEvent::WithdrawalPaidTwiceReversed { .. }
+            | CustodyEvent::WithdrawalFailed { .. }
+            | CustodyEvent::WithdrawalFailureReversed { .. }
+            | CustodyEvent::HouseAdjusted { .. }
+            | CustodyEvent::LimitsChanged { .. }
+            | CustodyEvent::CustodyCursor { .. }
+            | CustodyEvent::KeyCreated { .. }
+            | CustodyEvent::KeyScopesChanged { .. }
+            | CustodyEvent::KeyRevoked { .. }
+            | CustodyEvent::Reconciliation { .. } => self.book_other(r, event).map_err(text)?,
         }
         Ok(())
     }
@@ -204,7 +301,32 @@ impl Ledgers {
                         identity,
                         ..
                     } => (rail.clone(), *block, identity.clone()),
-                    _ => {
+                    CustodyEvent::Pilot(_)
+                    | CustodyEvent::DepositAddress { .. }
+                    | CustodyEvent::HouseAddress { .. }
+                    | CustodyEvent::HouseFunded { .. }
+                    | CustodyEvent::ForeignReceived { .. }
+                    | CustodyEvent::DepositQuarantined { .. }
+                    | CustodyEvent::DepositRemoved { .. }
+                    | CustodyEvent::SuspenseCredited { .. }
+                    | CustodyEvent::WithdrawalRequested { .. }
+                    | CustodyEvent::WithdrawalCancelled { .. }
+                    | CustodyEvent::WithdrawalPrepared { .. }
+                    | CustodyEvent::WithdrawalSent { .. }
+                    | CustodyEvent::WithdrawalBroadcast { .. }
+                    | CustodyEvent::WithdrawalCompleted { .. }
+                    | CustodyEvent::WithdrawalReopened { .. }
+                    | CustodyEvent::WithdrawalPaidTwice { .. }
+                    | CustodyEvent::WithdrawalPaidTwiceReversed { .. }
+                    | CustodyEvent::WithdrawalFailed { .. }
+                    | CustodyEvent::WithdrawalFailureReversed { .. }
+                    | CustodyEvent::HouseAdjusted { .. }
+                    | CustodyEvent::LimitsChanged { .. }
+                    | CustodyEvent::CustodyCursor { .. }
+                    | CustodyEvent::KeyCreated { .. }
+                    | CustodyEvent::KeyScopesChanged { .. }
+                    | CustodyEvent::KeyRevoked { .. }
+                    | CustodyEvent::Reconciliation { .. } => {
                         return Err(WriterError::refused(
                             "a pilot deposit that is not a deposit",
                         ));
@@ -325,7 +447,18 @@ impl Ledgers {
                 self.limits = **limits;
                 self.nonces.insert(*nonce);
             }
-            _ => {}
+            CustodyEvent::Pilot(_)
+            | CustodyEvent::DepositAddress { .. }
+            | CustodyEvent::HouseAddress { .. }
+            | CustodyEvent::HouseFunded { .. }
+            | CustodyEvent::ForeignReceived { .. }
+            | CustodyEvent::DepositQuarantined { .. }
+            | CustodyEvent::DepositCredited { .. }
+            | CustodyEvent::DepositSuspense { .. }
+            | CustodyEvent::DepositRemoved { .. }
+            | CustodyEvent::SuspenseCredited { .. }
+            | CustodyEvent::WithdrawalCompleted { .. }
+            | CustodyEvent::WithdrawalPaidTwice { .. } => {}
         }
         Ok(())
     }

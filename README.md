@@ -478,7 +478,7 @@ each test binary and how many tests passed.
 | The verifier's passes and hourly audit, with the test PostgreSQL and MinIO | `env=$(check/test_env.sh) && eval "$env"`, then `cargo test -p fbx-verifier --locked` | exit 0 |
 | Every test drops its database | `check/test_db_leftovers.sh <postgres container>` | `PASS` |
 | Seal speed | `cargo run --release --locked -p fbx-core --example seal_speed` | exit 0 |
-| Lints stop a plain build | `python3 check/lints_deny.py` | last line starts `PASS` |
+| Lints stop a plain build, and the wildcard lint (`clippy::wildcard_enum_match_arm`) stops a wildcard arm in each file that denies it | `python3 check/lints_deny.py` | last line starts `PASS` |
 | Supply chain | `cargo hack check --workspace --each-feature --locked && cargo audit --deny warnings && cargo deny check` | exit 0 |
 | Clearing rules, second build | `python3 check/clearing_cases.py && python3 check/fuzz_tie_price.py && python3 check/fuzz_unfilled.py` | `clearing_cases.py` prints `PASS` on every line; each fuzz script ends with its count, 0 |
 | Seal commitment, second build | `python3 check/seal_commitment.py` | every line `PASS` |
@@ -489,6 +489,7 @@ each test binary and how many tests passed.
 | The test inventory itself | `python3 check/test_inventory_selftest.py` | `PASS` |
 | CI jobs run on the fleet, actions pinned | `python3 check/ci_jobs.py && python3 check/ci_jobs_selftest.py` | two `PASS` lines |
 | The test environment | `check/test_env_parallel.sh && check/test_db_volume_selftest.sh && check/ci_minio_stop_selftest.sh && python3 check/pg_ready.py` | every line `PASS` |
+| The test MinIO keeps a new bucket's Object Lock while buckets are listed, and CI builds only the patched MinIO (#179) | `check/minio_lock_race.sh && check/minio_lock_race_selftest.sh && check/ci_minio_build_selftest.sh` | three `PASS` lines |
 | CI's clean-up stops an earlier job's leftovers and says why Docker refused | `check/ci_leftover_stop_selftest.sh && check/ci_cleanup_selftest.sh` | two `PASS` lines |
 | A cancelled CI step's processes die with it, and the clean-up waits once for Docker after a stop | `python3 -I check/ci_step_shell_selftest.py && check/ci_cleanup_settle_selftest.sh` | every line `PASS` |
 | README current, model covers the repo | `python3 check/repodocs.py check` | last line starts `PASS` |

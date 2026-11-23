@@ -170,7 +170,33 @@ fn check_references(body: &Body) -> Result<(), JournalError> {
             "a cancel's refusal with a reference",
             reference.ticks(),
         )),
-        _ => Ok(()),
+        Body::Launch { .. }
+        | Body::FormatUpgrade { .. }
+        | Body::BookListed
+        | Body::Custody(_)
+        | Body::CustodyBalance(_)
+        | Body::SegmentConfirmed { .. }
+        | Body::ClockSample { .. }
+        | Body::Seal { .. }
+        | Body::SealSkipped { .. }
+        | Body::RegionLossRecovery { .. }
+        | Body::AccountOpened
+        | Body::FaucetCredit { .. }
+        | Body::OrderAccepted { .. }
+        | Body::OrderRejected { .. }
+        | Body::OrderCancelled { .. }
+        | Body::OrderModified { .. }
+        | Body::OrderReplaced { .. }
+        | Body::CancelAll { .. }
+        | Body::Balance { .. }
+        | Body::OrderExpired { .. }
+        | Body::FeeReleased { .. }
+        | Body::RequestQueued { .. }
+        | Body::RequestRefused { .. }
+        | Body::Outcome { .. }
+        | Body::Fill { .. }
+        | Body::Rotation { .. }
+        | Body::Snapshot { .. } => Ok(()),
     }
 }
 
@@ -188,6 +214,7 @@ fn format_2_allowed(reason: Reject, format: RecordFormat) -> bool {
 /// amounts, and a BTC balance moves only in whole lots; record format 2 keeps them and adds
 /// `frozen`, `price_range` and `value_too_large` to the reasons a place or a modify may carry. The writer checks before it writes and
 /// replay checks what it reads.
+#[expect(clippy::too_many_lines, reason = "the match lists every variant")]
 pub(crate) fn check_kinds(body: &Body, format: RecordFormat) -> Result<(), JournalError> {
     check_references(body)?;
     match body {
@@ -280,7 +307,33 @@ pub(crate) fn check_kinds(body: &Body, format: RecordFormat) -> Result<(), Journ
                 format!("{available} available, {reserved} reserved"),
             ))
         }
-        _ => Ok(()),
+        Body::Launch { .. }
+        | Body::FormatUpgrade { .. }
+        | Body::BookListed
+        | Body::Custody(_)
+        | Body::CustodyBalance(_)
+        | Body::SegmentConfirmed { .. }
+        | Body::ClockSample { .. }
+        | Body::Seal { .. }
+        | Body::SealSkipped { .. }
+        | Body::RegionLossRecovery { .. }
+        | Body::AccountOpened
+        | Body::FaucetCredit { .. }
+        | Body::OrderAccepted { .. }
+        | Body::OrderRejected { .. }
+        | Body::OrderCancelled { .. }
+        | Body::OrderModified { .. }
+        | Body::OrderReplaced { .. }
+        | Body::CancelAll { .. }
+        | Body::Balance { .. }
+        | Body::OrderExpired { .. }
+        | Body::FeeReleased { .. }
+        | Body::RequestQueued { .. }
+        | Body::RequestRefused { .. }
+        | Body::Outcome { .. }
+        | Body::Fill { .. }
+        | Body::Rotation { .. }
+        | Body::Snapshot { .. } => Ok(()),
     }
 }
 
@@ -341,10 +394,20 @@ pub(crate) const fn kind(body: &Body) -> Option<&'static str> {
         Body::Fill { .. } => "fill",
         Body::Rotation { .. } => "rotation",
         Body::Snapshot { .. } => "snapshot",
-        _ => return None,
+        Body::Launch { .. }
+        | Body::FormatUpgrade { .. }
+        | Body::BookListed
+        | Body::Custody(_)
+        | Body::CustodyBalance(_)
+        | Body::SegmentConfirmed { .. }
+        | Body::ClockSample { .. }
+        | Body::Seal { .. }
+        | Body::SealSkipped { .. }
+        | Body::RegionLossRecovery { .. } => return None,
     })
 }
 
+#[expect(clippy::too_many_lines, reason = "the match lists every variant")]
 pub(crate) fn to_value(body: &Body) -> Option<Value> {
     Some(match body {
         Body::AccountOpened => json!({}),
@@ -441,7 +504,16 @@ pub(crate) fn to_value(body: &Body) -> Option<Value> {
         } => {
             json!({"order": order, "lots": lots.get(), "price": price.ticks(), "fee": fee})
         }
-        _ => return None,
+        Body::Launch { .. }
+        | Body::FormatUpgrade { .. }
+        | Body::BookListed
+        | Body::Custody(_)
+        | Body::CustodyBalance(_)
+        | Body::SegmentConfirmed { .. }
+        | Body::ClockSample { .. }
+        | Body::Seal { .. }
+        | Body::SealSkipped { .. }
+        | Body::RegionLossRecovery { .. } => return None,
     })
 }
 
@@ -504,7 +576,26 @@ fn order_value(body: &Body) -> Option<Value> {
             json!({"cancelled": cancelled, "queued": queued})
         }
         Body::OrderExpired { order } => json!({"order": order}),
-        _ => return None,
+        Body::Launch { .. }
+        | Body::FormatUpgrade { .. }
+        | Body::BookListed
+        | Body::Custody(_)
+        | Body::CustodyBalance(_)
+        | Body::SegmentConfirmed { .. }
+        | Body::ClockSample { .. }
+        | Body::Seal { .. }
+        | Body::SealSkipped { .. }
+        | Body::RegionLossRecovery { .. }
+        | Body::AccountOpened
+        | Body::FaucetCredit { .. }
+        | Body::Balance { .. }
+        | Body::FeeReleased { .. }
+        | Body::RequestQueued { .. }
+        | Body::RequestRefused { .. }
+        | Body::Outcome { .. }
+        | Body::Fill { .. }
+        | Body::Rotation { .. }
+        | Body::Snapshot { .. } => return None,
     })
 }
 

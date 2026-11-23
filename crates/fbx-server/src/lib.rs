@@ -1,5 +1,6 @@
 #![doc = include_str!("../README.md")]
 #![deny(clippy::arithmetic_side_effects)]
+#![cfg_attr(not(test), deny(clippy::wildcard_enum_match_arm))]
 
 mod book;
 mod encoding3;
