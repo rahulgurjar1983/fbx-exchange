@@ -23,19 +23,6 @@
         - { path: /opt/fbx/caddy/data, owner: "65532", mode: "0700" }
         - { path: /opt/fbx/caddy/config, owner: "65532", mode: "0700" }
 
-    - name: The script that makes the secrets
-      ansible.builtin.copy:
-        src: "{{ deploy }}/make-secrets.sh"
-        dest: /opt/fbx/deploy/make-secrets.sh
-        mode: "0755"
-
-    - name: The secrets, made on the host once
-      ansible.builtin.command:
-        cmd: /opt/fbx/deploy/make-secrets.sh /opt/fbx/state/secrets
-        creates: /opt/fbx/state/secrets/master_key
-      become_user: fbx
-      no_log: true
-
     - name: The phase, its secrets and the invite list
       ansible.builtin.import_tasks: pilot-phase.yml
 

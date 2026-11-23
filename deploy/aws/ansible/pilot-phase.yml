@@ -44,6 +44,36 @@
     fail_msg: "this is a {{ (phase_marker.content | default('') | b64decode | trim) }} host; a {{ phase }} play refuses it"
     quiet: true
 
+- name: What an unmarked host holds in /opt/fbx/state
+  ansible.builtin.find:
+    paths: /opt/fbx/state
+    file_type: any
+    hidden: true
+  register: held_state
+  when: phase_marker.content is not defined
+
+- name: Whether an unmarked host holds the fbx_postgres volume
+  ansible.builtin.command:
+    argv: [docker, volume, ls, -q, --filter, "name=^fbx_postgres$"]
+  register: held_volume
+  changed_when: false
+  failed_when: false
+  when: phase_marker.content is not defined
+
+- name: Docker answers for an unmarked host
+  ansible.builtin.assert:
+    that: held_volume.rc is defined and held_volume.rc == 0
+    fail_msg: "Docker did not answer whether the fbx_postgres volume exists ({{ held_volume.stderr | default(held_volume.msg | default('')) }}); the play refuses an unmarked host it cannot read"
+    quiet: true
+  when: phase_marker.content is not defined
+
+- name: An unmarked host holds no state
+  ansible.builtin.assert:
+    that: held_state.matched == 0 and (held_volume.stdout | trim) == ''
+    fail_msg: "this host has no phase marker but holds state ({{ held_state.matched }} entries in /opt/fbx/state, fbx_postgres {{ 'there' if (held_volume.stdout | trim) else 'absent' }}); a {{ phase }} play refuses it: wipe it with pilot-wipe.sh, or the owner decides"
+    quiet: true
+  when: phase_marker.content is not defined
+
 - name: The phase marker, written on the first run
   ansible.builtin.copy:
     dest: /opt/fbx/phase
@@ -52,6 +82,19 @@
     group: root
     mode: "0644"
     force: false
+
+- name: The script that makes the secrets
+  ansible.builtin.copy:
+    src: "{{ deploy }}/make-secrets.sh"
+    dest: /opt/fbx/deploy/make-secrets.sh
+    mode: "0755"
+
+- name: The secrets, made on the host once
+  ansible.builtin.command:
+    cmd: /opt/fbx/deploy/make-secrets.sh /opt/fbx/state/secrets
+    creates: /opt/fbx/state/secrets/master_key
+  become_user: fbx
+  no_log: true
 
 - name: Kratos's SMTP file
   ansible.builtin.copy:
