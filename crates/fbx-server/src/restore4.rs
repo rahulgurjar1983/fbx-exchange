@@ -1,4 +1,3 @@
-#![cfg_attr(not(test), deny(clippy::wildcard_enum_match_arm))]
 //! Restoring a writer from an encoding-4 snapshot (record format 2, section 6): the object's
 //! state, its custody keys filled in and checked against the journal's custody records read in
 //! bounded pages, and the rest of section 6's restore checks by bounded reads.

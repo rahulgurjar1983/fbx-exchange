@@ -1,4 +1,3 @@
-#![cfg_attr(not(test), deny(clippy::wildcard_enum_match_arm))]
 use std::fmt;
 
 use fbx_core::ClearError;

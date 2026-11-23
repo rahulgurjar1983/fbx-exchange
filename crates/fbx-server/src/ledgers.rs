@@ -710,7 +710,7 @@ fn may_authorize(w: &Withdrawal, kind: &str, attempt: u64) -> bool {
         State::Requested => (kind == "send" && attempt == 1) || (kind == "cancel" && attempt > 1),
         State::InFlight => true,
         State::Sending => kind == "cancel" || may_prepare(w),
-        _ => false,
+        State::Cancelled(_) | State::Completed | State::Failed => false,
     }
 }
 
@@ -1678,7 +1678,9 @@ impl Ledgers {
             PilotEvent::Kind(PilotKind::FundingStop { on, rail }) => {
                 self.rail_flag_transition(rail, RailFlag::FundingStop, *on)
             }
-            _ => Err(WriterError::refused("pilot transition is not implemented")),
+            PilotEvent::Deposit { .. } | PilotEvent::Prepared { .. } => {
+                Err(WriterError::refused("pilot transition is not implemented"))
+            }
         }
     }
 
@@ -1790,7 +1792,33 @@ impl Ledgers {
                 }
                 key.revoked = true;
             }
-            _ => return Err(WriterError::refused("not a key record")),
+            CustodyEvent::Pilot(_)
+            | CustodyEvent::DepositAddress { .. }
+            | CustodyEvent::HouseAddress { .. }
+            | CustodyEvent::HouseFunded { .. }
+            | CustodyEvent::ForeignReceived { .. }
+            | CustodyEvent::DepositQuarantined { .. }
+            | CustodyEvent::DepositCredited { .. }
+            | CustodyEvent::DepositSuspense { .. }
+            | CustodyEvent::DepositRemoved { .. }
+            | CustodyEvent::SuspenseCredited { .. }
+            | CustodyEvent::WithdrawalRequested { .. }
+            | CustodyEvent::WithdrawalCancelled { .. }
+            | CustodyEvent::WithdrawalPrepared { .. }
+            | CustodyEvent::WithdrawalSent { .. }
+            | CustodyEvent::WithdrawalBroadcast { .. }
+            | CustodyEvent::WithdrawalCompleted { .. }
+            | CustodyEvent::WithdrawalReopened { .. }
+            | CustodyEvent::WithdrawalPaidTwice { .. }
+            | CustodyEvent::WithdrawalPaidTwiceReversed { .. }
+            | CustodyEvent::WithdrawalFailed { .. }
+            | CustodyEvent::WithdrawalFailureReversed { .. }
+            | CustodyEvent::HouseAdjusted { .. }
+            | CustodyEvent::LimitsChanged { .. }
+            | CustodyEvent::CustodyCursor { .. }
+            | CustodyEvent::Reconciliation { .. } => {
+                return Err(WriterError::refused("not a key record"));
+            }
         }
         Ok(None)
     }
@@ -2171,7 +2199,7 @@ impl Ledgers {
             })?;
         let amount = match d.kind {
             Kind::Foreign | Kind::Quarantined(..) => 0,
-            _ => units(identity)
+            Kind::Credited(..) | Kind::Suspense(..) | Kind::House(_) => units(identity)
                 .ok_or_else(|| WriterError::unexpected("a live disposition past 2^126"))?,
         };
         Ok((d.kind, amount, d.credited_to))
@@ -2785,9 +2813,40 @@ impl Ledgers {
             CustodyEvent::WithdrawalPrepared { .. } => event,
             CustodyEvent::Pilot(pilot) => match pilot.as_ref() {
                 fbx_journal::PilotEvent::Prepared { base, .. } => base.as_ref(),
-                _ => return Err(WriterError::unexpected("not a withdrawal_prepared")),
+                fbx_journal::PilotEvent::Kind(_)
+                | fbx_journal::PilotEvent::Deposit { .. }
+                | fbx_journal::PilotEvent::HouseAddress { .. } => {
+                    return Err(WriterError::unexpected("not a withdrawal_prepared"));
+                }
             },
-            _ => return Err(WriterError::unexpected("not a withdrawal_prepared")),
+            CustodyEvent::DepositAddress { .. }
+            | CustodyEvent::HouseAddress { .. }
+            | CustodyEvent::HouseFunded { .. }
+            | CustodyEvent::ForeignReceived { .. }
+            | CustodyEvent::DepositQuarantined { .. }
+            | CustodyEvent::DepositCredited { .. }
+            | CustodyEvent::DepositSuspense { .. }
+            | CustodyEvent::DepositRemoved { .. }
+            | CustodyEvent::SuspenseCredited { .. }
+            | CustodyEvent::WithdrawalRequested { .. }
+            | CustodyEvent::WithdrawalCancelled { .. }
+            | CustodyEvent::WithdrawalSent { .. }
+            | CustodyEvent::WithdrawalBroadcast { .. }
+            | CustodyEvent::WithdrawalCompleted { .. }
+            | CustodyEvent::WithdrawalReopened { .. }
+            | CustodyEvent::WithdrawalPaidTwice { .. }
+            | CustodyEvent::WithdrawalPaidTwiceReversed { .. }
+            | CustodyEvent::WithdrawalFailed { .. }
+            | CustodyEvent::WithdrawalFailureReversed { .. }
+            | CustodyEvent::HouseAdjusted { .. }
+            | CustodyEvent::LimitsChanged { .. }
+            | CustodyEvent::CustodyCursor { .. }
+            | CustodyEvent::KeyCreated { .. }
+            | CustodyEvent::KeyScopesChanged { .. }
+            | CustodyEvent::KeyRevoked { .. }
+            | CustodyEvent::Reconciliation { .. } => {
+                return Err(WriterError::unexpected("not a withdrawal_prepared"));
+            }
         };
         let CustodyEvent::WithdrawalPrepared {
             id,
@@ -3701,7 +3760,11 @@ impl Ledgers {
                     Kind::Suspense(reason, _) if d.credited_to.is_none() => {
                         DepositState::Suspense(reason)
                     }
-                    _ => DepositState::Credited,
+                    Kind::Credited(..)
+                    | Kind::Suspense(..)
+                    | Kind::House(_)
+                    | Kind::Foreign
+                    | Kind::Quarantined(..) => DepositState::Credited,
                 };
                 Some(DepositView {
                     rail: d.rail.clone(),
@@ -4127,7 +4190,7 @@ impl Ledgers {
         } = new;
         let amount = match kind {
             Kind::Foreign | Kind::Quarantined(..) => 0,
-            _ => units(&identity)
+            Kind::Credited(..) | Kind::Suspense(..) | Kind::House(_) => units(&identity)
                 .and_then(|a| i128::try_from(a).ok())
                 .ok_or_else(|| WriterError::refused("an amount of our asset past 2^126"))?,
         };

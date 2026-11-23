@@ -1,4 +1,3 @@
-#![cfg_attr(not(test), deny(clippy::wildcard_enum_match_arm))]
 //! Snapshot encoding 4 (record format 2, section 6; the schema is `check/snapshot_encoding_4.md`):
 //! the writer's whole state, record format 2's custody state included, as one CBOR object.
 //!
