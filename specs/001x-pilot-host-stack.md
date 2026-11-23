@@ -110,9 +110,10 @@ and no SMTP URI. The URI lives in a second file, `kratos.smtp.yml` (section 5), 
 hours (`:66`). Section 6 covers what testers are told.
 
 **Page.** Before the registration form, the page shows 1l's disclosure: identity data is not
-rebuildable from the journal; a lost TOTP device or password is reset by the operator and the
-account kept; a fresh account on request loses the old faucet balance (section 6); a session lasts
-24 hours.
+rebuildable from the journal; a lost password is reset by the operator and the account kept; a
+lost TOTP device is reset and the sign-in kept only before the account opens, and once it is open
+a lost device means a new account; a fresh account loses the old faucet balance (section 6); a
+session lasts 24 hours.
 
 **Caddy.** `Caddyfile.pilot.j2` today sends every path to the exchange (`:12`), so `/srv/site` is
 never served. It becomes the cert file's shape: HSTS, `/v1/*` and `/auth*` to `127.0.0.1:8080`,
@@ -200,11 +201,30 @@ pinned on an identity **with TOTP enrolled** (`spikes/16-kratos-enrolled-totp-re
 Kratos v26.2.0 without `--dev`): before any reset, a password-only session is `aal1` and `whoami`
 gives 403 until the TOTP step makes it `aal2`.
 
-- **Lost TOTP device: the account is kept.** `deploy/aws/pilot-reset-identity.sh totp <address>`
-  calls `DELETE /admin/identities/<id>/credentials/totp` inside the stack over SSH. Pinned: 204;
-  the identity keeps only `password`; a password sign-in is `aal1` and `whoami` gives 200; the
-  tester re-enrols (a new secret), and password plus the new TOTP is `aal2`; the identity id is
-  unchanged. Check L.2 proves the same exchange account and balance afterwards.
+- **Lost TOTP device: kept only while the identity holds no account.** The exchange lets an
+  `aal1` session add TOTP only to an identity that holds no account (`crates/fbx-api/src/auth.rs:770`
+  to `:787`, `holds_account` at `crates/fbx-api/src/keys.rs:1306`). That rule stays; this plan
+  changes no Rust. Pinned on the local stack: after a `totp` reset of an identity that holds an
+  account, a password sign-in is `aal1` and `whoami` 200, but adding TOTP answers
+  `403 {"code": "aal", "message": "sign in with your second factor"}`
+  (`spikes/21-totp-reenrol-through-the-proxy.txt`), so the tester would be stranded.
+  "Funded" here means what the exchange's rule means: a row in the key store's `account` table for
+  the identity, the same read `abandon` already makes (`deploy/aws/pilot-reset-identity.sh:45`).
+  It is exact, not a guess, since the exchange asks the same table, so the tool refuses up front
+  and needs no acknowledgement flag.
+  - **No account yet:** `deploy/aws/pilot-reset-identity.sh totp <address>` reads the key store,
+    finds no account, and calls `DELETE /admin/identities/<id>/credentials/totp` inside the stack
+    over SSH. Pinned: 204; the identity keeps only `password`; a password sign-in is `aal1` and
+    `whoami` gives 200; the tester re-enrols (a new secret), and password plus the new TOTP is
+    `aal2`; the identity id is unchanged, and its first session opens its account. The script
+    says the identity holds no exchange account. Check L.2a.
+  - **An account is held:** the script stops before any Kratos write, exit 1, with
+    `refused: <id> holds exchange account <32 hex>; a lost TOTP device on it means a new account:
+    the tester cancels open orders and the operator runs pilot-reset-identity.sh abandon
+    <address>`. The TOTP credential, the account, its balance and its open order stay as they
+    were. The page and the runbook tell testers the same. Check L.2b.
+  - A way back in that keeps a funded account (for real money) is issue
+    rahulgurjar1983/fbx-exchange#187, not this plan.
 - **Lost password: the account is kept.** Recovery is off (`kratos.yml:55-56`).
   `pilot-reset-identity.sh password <address>` sets a one-time random password with
   `PUT /admin/identities/<id>`. Pinned: 200; `password` and `totp` both kept; the old password gives
@@ -416,7 +436,8 @@ removed with `docker compose -p fbx-test-<run id> … down -v`, the same project
 | # | Check | Red how |
 |---|---|---|
 | L.1 | `abandon_cancels_open_orders_and_the_new_identity_gets_a_new_account` (a user rests one order, runs `abandon`, registers again; the old account is observed as above) | break: `kratos delete identity` without step 1 gives `FAIL L.1: the old account has 1 open order`; without the script, no cancel happens |
-| L.2 | `lost_totp_reset_keeps_the_same_account_and_balance` (enrolled user with faucet funds and a resting order; `totp` reset; password sign-in; re-enrol; same account id, same balance and the same open order) | without the script there is no way back in: `FAIL L.2: aal2 not reached` |
+| L.2a | `lost_totp_reset_before_the_account_opens_keeps_the_identity` (enrolled user, no session yet so no account; `totp` reset says the identity holds no exchange account; password sign-in; re-enrol a new secret; password plus the new TOTP is `aal2` on the same identity id; its first session opens one account) | without the code the script does not say it read the key store: `FAIL L.2a: the reset did not say the identity holds no account`; a script that refuses every `totp` reset gives `FAIL L.2a: the totp reset exited 1` |
+| L.2b | `lost_totp_reset_on_a_funded_account_is_refused_and_points_to_abandon` (enrolled user with faucet funds and a resting order; `totp` reset exits 1 naming the account and `abandon`; the old TOTP device still gives `aal2`; same account id, same balance and the same open order) | without the code the reset removes TOTP and the tester is stranded: `FAIL L.2b: the totp reset of a funded account exited 0` |
 | L.3 | `lost_password_reset_keeps_the_same_account_and_balance` (same, with the `password` reset and the kept TOTP device) | without the script: `FAIL L.3: sign-in refused` |
 | L.4 | `smoke_cleanup_deletes_only_smoke_identities` (on this stack: a tester-like identity and two smoke identities; cleanup by run id and `--sweep`; then `pilot-smoke-cleanup.sh` given `alice@example.test`, `smoke@pilot.fbatchex.com`, `xsmoke-<run id>-a@pilot.fbatchex.com` and `smoke-<run id>-a@other.example`) | without the pattern: `FAIL L.4: the tester-like identity was deleted`, or an argument accepted |
 | L.5 | `a_test_run_leaves_the_fbx_projects_volume_alone` (before the run: if `fbx_postgres` exists it is left as it is and only inspected; if not, the check creates `fbx_postgres` with the labels `com.docker.compose.project=fbx` and `com.docker.compose.volume=postgres` as a marker; after the run `docker volume inspect fbx_postgres` must still succeed; the check removes the marker only if it created it) | with `-p` dropped the run is project `fbx` and its `down -v` removes `fbx_postgres`: `FAIL L.5: fbx_postgres gone` |
@@ -460,7 +481,7 @@ output amends this plan.
 | 9 | The record bucket is untouched | `aws --profile fbx-pilot s3api list-object-versions --bucket fbx-pilot-records-primary-688090942172-us-east-1-an --query 'length(Versions[] \|\| \`[]\`)'` | `0`, as on 2026-11-23 |
 | 10 | No secret leaked | `python3 -I check/pilot_secret_paths.py` | every line `PASS` |
 | 11 | Memory fits | spike 3's log | under the headroom line, no OOM |
-| 12 | Identity resets keep or abandon accounts as stated | `python3 -I check/pilot_identity_local.py` | L.1-L.5 `PASS`, exit 0, in CI; `docker volume ls` shows none of its volumes after |
+| 12 | Identity resets keep or abandon accounts as stated | `python3 -I check/pilot_identity_local.py` | L.1, L.2a, L.2b, L.3, L.4 and L.5 `PASS`, exit 0, in CI; `docker volume ls` shows none of its volumes after |
 
 ## 11. Review rounds (Codex)
 
@@ -541,4 +562,4 @@ production access; the verifier, replication checks and production retention (se
 | Owner question: the SMTP key script | build it | section 5; `deploy/aws/ses-smtp-key.sh`, `ses-smtp-password.py`, `check/pilot_secret_paths.py` |
 | 3.6's faucet route | it needs a whole running stack, so the deployed smoke observes it | slice 3 row 3.6; slice 5 row 5.13 |
 | Break 5.1 | `invites_enforced=false` leaves `compose.invites.yaml` out by a unit drop-in and adds `compose.pilot-open-registration.yaml`, which restates the exchange's environment with `!override`, less the invite setting. `!reset` cannot do it: with Compose v5.8.0, `FBX_REGISTRATION_INVITES: !reset null` drops the key from one file's merge but not after an earlier `!override`, as `compose.pilot.yaml` has (`spikes/20-compose-reset-after-override.txt`). Check 5.1b proves the overlay's environment is the unit's less that one key | `deploy/aws/ansible/pilot-phase.yml` |
-
+| Lost TOTP on a funded account (2026-11-24) | the `aal1` enrolment rule stays and no Rust changes; `totp` resets an identity with no account (L.2a) and refuses one with an account, naming `abandon` (L.2b); funded is read exactly from the key store, so no acknowledgement flag; the page note (2.6) and the runbook say a lost device on an open account means a new account; real money: issue #187. Build or buy: none, a guard on the key-store read `abandon` already makes | section 3 "Page"; section 6; slice 7; `deploy/aws/pilot-reset-identity.sh` |
