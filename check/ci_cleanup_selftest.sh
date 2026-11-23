@@ -11,7 +11,7 @@ mkdir -p "$work/bin" "$work/bad-sort" "$work/ws" "$work/check"
 cp "$here/ci_cleanup.sh" "$here/ci_minio_stop.sh" "$work/check/"
 cat >"$work/check/ci_leftover_stop.sh" <<'STUB'
 #!/bin/sh
-echo "PASS: stand-in stopper"
+echo "${STUB_STOP_LINE:-PASS: stopped 0 process(es) an earlier job of this runner left}"
 STUB
 cat >"$work/bin/docker" <<'STUB'
 #!/bin/sh
@@ -36,7 +36,7 @@ chmod 755 "$work/bin/docker" "$work/bad-sort/sort" "$work/check/ci_leftover_stop
 
 run() {
   rc=0
-  env PATH="$2:$PATH" STUB_REFUSE="$1" STUB_WS="$work/ws" GITHUB_WORKSPACE="$work/ws" FBX_CI_DOCKER_BOUND_S=1 \
+  env PATH="$2:$PATH" STUB_REFUSE="$1" STUB_WS="$work/ws" GITHUB_WORKSPACE="$work/ws" FBX_CI_DOCKER_BOUND_S=1 FBX_CI_DOCKER_DOWN_BOUND_S=1 \
     FBX_CI_MINIO_DATA="$work/minio-data" timeout 40 "$work/check/ci_cleanup.sh" >"$work/out" 2>"$work/err" || rc=$?
 }
 
@@ -60,4 +60,9 @@ for refuse in "ps:could not list Docker's containers:exit 9:Cannot connect to th
   grep -qF "$text" "$work/err" || { echo "FAIL: the clean-up did not show the failing $call's own words" >&2; cat "$work/err" >&2; exit 1; }
 done
 
-echo "PASS: ci_cleanup.sh shows the error text and exit code of each refused Docker call and of a failed sort, and stops a hung Docker call at its bound"
+STUB_STOP_LINE="PASS: stand-in stopper" run none "$work/bin"
+[ "$rc" != 0 ] && [ "$rc" != 124 ] || { echo "FAIL: the clean-up passed (exit $rc) when the leftover stopper printed no count" >&2; cat "$work/out" >&2; exit 1; }
+grep -qF "the leftover stopper printed no 'PASS: stopped N process(es)' line" "$work/err" \
+  || { echo "FAIL: the clean-up did not say the leftover stopper printed no count" >&2; cat "$work/err" >&2; exit 1; }
+
+echo "PASS: ci_cleanup.sh fails when the leftover stopper prints no count, shows the error text and exit code of each refused Docker call and of a failed sort, and stops a hung Docker call at its bound"

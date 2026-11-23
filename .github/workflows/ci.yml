@@ -12,6 +12,10 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+defaults:
+  run:
+    shell: bash --noprofile --norc check/ci_step_shell.sh {0}
+
 jobs:
   check:
     runs-on: [self-hosted, fbx-heavy]
@@ -164,6 +168,8 @@ jobs:
           check/ci_minio_stop_selftest.sh
           check/ci_leftover_stop_selftest.sh
           check/ci_cleanup_selftest.sh
+          check/ci_cleanup_settle_selftest.sh
+          python3 -I check/ci_step_shell_selftest.py
           python3 check/pg_ready.py
       - name: test databases live in memory and leave no volume behind (it stops MinIO, so it runs last)
         run: check/test_db_volume_selftest.sh
