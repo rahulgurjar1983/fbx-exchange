@@ -1,13 +1,167 @@
 //! `FBX_LAUNCH_TERMS`: the custody terms a test journal is launched with (spec 1z).
+//!
+//! The file is opened once, without following a link and without waiting on a FIFO, and every
+//! check runs on that open file: a regular file, owned by the process's user, with no group or
+//! other access, at most [`fbx_budget::LAUNCH_TERMS_MAX`] bytes. Its bytes are then read from
+//! the same descriptor, and decoded by [`Custody::from_launch_terms`]. A mainnet rail is
+//! refused: a mainnet journal's launch is the ceremony's (spec 1p).
+//!
+//! [`judge`] then says how the writer starts against the journal's record at `seq` 1. The
+//! binary judges twice: before the lease for early errors, and again under the lease, before
+//! anything is written, on what the journal then holds.
 
-/// Checks an open launch-terms file's metadata against `uid`, the process's user, and answers
-/// its size.
+use std::io::Read;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::Path;
+
+use fbx_journal::{Body, Custody, Record};
+
+/// The setting's name, which every refusal names.
+pub const SETTING: &str = "FBX_LAUNCH_TERMS";
+
+/// A launch-terms file opened and checked, not yet read.
+#[derive(Debug)]
+pub struct Opened {
+    file: std::fs::File,
+    size: u64,
+    path: String,
+}
+
+/// How the writer starts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Start {
+    /// As without the setting: a format-1 launch on an empty journal, else a replay.
+    AsBefore,
+    /// A format-2 launch of an empty journal with these terms.
+    Launch(Box<Custody>),
+}
+
+/// Opens `path` once, with no link followed and no wait on a FIFO, and checks the open file
+/// ([`check_descriptor`]) against the process's user.
 ///
 /// # Errors
 ///
-/// Accepts every file until spec 1z slice Z3 checks them.
-pub fn check_descriptor(metadata: &std::fs::Metadata, _uid: u32) -> Result<u64, String> {
+/// Names the setting and the path when the file cannot be opened, is a symbolic link, or fails
+/// a check.
+pub fn open(path: &Path) -> Result<Opened, String> {
+    let shown = path.display().to_string();
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|e| {
+            if e.raw_os_error() == Some(libc::ELOOP) {
+                format!("{SETTING} {shown} is a symbolic link, which is not followed")
+            } else {
+                format!("{SETTING} {shown}: {e}")
+            }
+        })?;
+    let metadata = file
+        .metadata()
+        .map_err(|e| format!("{SETTING} {shown}: {e}"))?;
+    let size = check_descriptor(&metadata, rustix::process::geteuid().as_raw())
+        .map_err(|e| format!("{SETTING} {shown} {e}"))?;
+    Ok(Opened {
+        file,
+        size,
+        path: shown,
+    })
+}
+
+/// Checks an open launch-terms file's metadata against `uid`, the process's user, and answers
+/// its size: a regular file first, then its owner, its mode and its size.
+///
+/// # Errors
+///
+/// Says which check failed.
+pub fn check_descriptor(metadata: &std::fs::Metadata, uid: u32) -> Result<u64, String> {
+    if !metadata.is_file() {
+        return Err("is not a regular file".to_owned());
+    }
+    if metadata.uid() != uid {
+        return Err(format!(
+            "is owned by uid {}, not by the process's uid {uid}",
+            metadata.uid()
+        ));
+    }
+    if metadata.mode() & 0o077 != 0 {
+        return Err(format!(
+            "has mode {:o}: group or other access is refused",
+            metadata.mode() & 0o777
+        ));
+    }
+    let max = u64::try_from(fbx_budget::LAUNCH_TERMS_MAX).map_err(|e| e.to_string())?;
+    if metadata.len() > max {
+        return Err(format!(
+            "is larger than {} bytes",
+            fbx_budget::LAUNCH_TERMS_MAX
+        ));
+    }
     Ok(metadata.len())
+}
+
+/// Reads the opened file to its end, at most one byte past its bound, and decodes its terms.
+///
+/// # Errors
+///
+/// Names the setting and the path when the read fails, gives other than the size the open
+/// file's metadata gave, or when the terms are refused: outside their grammar, refused by
+/// [`Custody::new`], or a mainnet journal's.
+pub fn read(opened: Opened) -> Result<Custody, String> {
+    let Opened { file, size, path } = opened;
+    let max = u64::try_from(fbx_budget::LAUNCH_TERMS_MAX).map_err(|e| e.to_string())?;
+    let mut bytes = Vec::new();
+    file.take(max.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("{SETTING} {path}: {e}"))?;
+    if u64::try_from(bytes.len()).ok() != Some(size) {
+        return Err(format!(
+            "{SETTING} {path} changed while it was read: {} bytes, not {size}",
+            bytes.len()
+        ));
+    }
+    let terms = Custody::from_launch_terms(&bytes).map_err(|e| format!("{SETTING} {path}: {e}"))?;
+    if terms.is_mainnet() {
+        return Err(format!(
+            "{SETTING} launches test journals only: {path} names a mainnet rail"
+        ));
+    }
+    Ok(terms)
+}
+
+/// How the writer starts with `terms` against `launch`.
+///
+/// `terms` are the setting's, none when it is unset; `launch` is the journal's record at `seq`
+/// 1, none when the journal is empty. Terms equal the launch's when they are the same
+/// [`Custody`]: a later `limits_changed` or recovery does not change the launch record.
+///
+/// # Errors
+///
+/// Names the setting when it is set and the journal is not empty: its record at `seq` 1 is no
+/// format-2 launch, or launches other terms.
+pub fn judge(terms: Option<&Custody>, launch: Option<&Record>) -> Result<Start, String> {
+    let Some(terms) = terms else {
+        return Ok(Start::AsBefore);
+    };
+    let Some(launch) = launch else {
+        return Ok(Start::Launch(Box::new(terms.clone())));
+    };
+    match &launch.body {
+        Body::Launch {
+            custody: Some(launched),
+            ..
+        } if launched == terms => Ok(Start::AsBefore),
+        Body::Launch {
+            custody: Some(_), ..
+        } => Err(format!("{SETTING} differs from the journal's launch")),
+        Body::Launch { custody: None, .. } => Err(format!(
+            "{SETTING} needs an empty journal: this one was launched at record format 1, and \
+             the setting never upgrades it"
+        )),
+        _ => Err(format!(
+            "{SETTING} needs an empty journal or a format-2 launch at seq 1, not another record"
+        )),
+    }
 }
 
 #[cfg(test)]

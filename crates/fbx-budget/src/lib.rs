@@ -86,6 +86,9 @@ pub const FEED_FETCH_BOUND: Duration = ms(2_000);
 pub const FEED_BODY_MAX: usize = 64 * 1024;
 /// The largest `FBX_LAUNCH_TERMS` file read, in bytes (spec 1z section 2).
 pub const LAUNCH_TERMS_MAX: usize = 64 * 1024;
+/// The longest opening and checking, and then reading and decoding, an `FBX_LAUNCH_TERMS` file
+/// may each take (spec 1z section 2).
+pub const LAUNCH_TERMS_READ_BOUND: Duration = ms(1_000);
 /// The largest segment body, in bytes.
 pub const SEGMENT_BODY_MAX: usize = 4 * 1024 * 1024;
 /// The shortest lease the exchange runs with: the shortest for which every path's worst gap

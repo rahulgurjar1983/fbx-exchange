@@ -3562,11 +3562,13 @@ async fn journal<C: Clock + 'static, F: Feed>(
     records_open(service)?;
     let launch = service.launch_hash().await?;
     let writer = service.writer();
-    Ok(crate::internal_protocol::journal_answer(
+    crate::internal_protocol::journal_answer(
         launch,
         writer.mainnet(),
         &writer.custody_rails(),
-    ))
+        writer.custody_terms(),
+    )
+    .map_err(|e| crate::CustodyError::Failed(e.to_string()))
 }
 
 fn reference_price<C: Clock + 'static, F: Feed>(

@@ -31,6 +31,11 @@
 //!   authorities), `FBX_CHRONYC` (default `chronyc`) and `FBX_S3_PATH_STYLE` (`1` for
 //!   path-style bucket addresses, `0` otherwise).
 //! - Optional: `FBX_REGISTRATION_INVITES`, the path to the registration invite file; requires Kratos.
+//! - Optional: `FBX_LAUNCH_TERMS`, the path to a test journal's custody terms (spec 1z): an
+//!   owner-only JSON file of `operators`, `rails` and, both or neither, `limits` and `markets`.
+//!   An empty journal is launched at record format 2 with them; a journal launched with equal
+//!   terms replays; any other journal, a mainnet rail and a file that fails a check are refused
+//!   with exit 2, before the lease and again under it, before anything is written.
 //! - Optional, both or neither: `FBX_KRATOS_PUBLIC_URL` and `FBX_KRATOS_ADMIN_URL`, Kratos's
 //!   public and admin APIs (`http` or `https`). With them the server serves the `/auth/` proxy
 //!   in front of Kratos and takes Kratos sessions on `/v1` (spec 1 part 2, "Identity: Ory
@@ -102,6 +107,7 @@ use fbx_api::http::{
     App, AppConfig, CsrfKeys, SessionConfig, Startup, TrustedHop, check_backup_position,
 };
 use fbx_api::keys::{Fence, Keys, MasterKey, Scope};
+use fbx_api::launch_terms;
 use fbx_api::signing::hex;
 use fbx_api::{
     BackupSource, COINBASE_BOOK, ChronyError, Clock, ClockHealth, Coinbase, FeedError, FixedFeed,
@@ -128,13 +134,14 @@ const CHECK_FEED_NOT_USABLE: u8 = 2;
 const CHECK_FEED_NO_QUOTE: u8 = 3;
 const PRODUCTION_RETENTION_DAYS: i32 = 2557;
 const CHECK_RECORDS_SETUP: u8 = 2;
+const LAUNCH_TERMS_REFUSED: u8 = 2;
 
 #[tokio::main]
 async fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match args.as_slice() {
-        [] => Box::pin(run()).await.map(|()| ExitCode::SUCCESS),
+        [] => Box::pin(run()).await,
         ["install"] => install().await.map(|()| ExitCode::SUCCESS),
         ["check-feed"] => check_feed().await,
         ["key", rest @ ..] => key(rest).await.map(|()| ExitCode::SUCCESS),
@@ -1192,10 +1199,111 @@ fn check_listen(s: &Settings) -> Result<(), String> {
     Ok(())
 }
 
-async fn run() -> Result<(), String> {
+fn launch_terms_refused(why: &str) -> ExitCode {
+    eprintln!("fbx-exchange: {why}");
+    ExitCode::from(LAUNCH_TERMS_REFUSED)
+}
+
+async fn bounded_read<T: Send + 'static>(
+    step: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tokio::time::timeout(
+        fbx_budget::LAUNCH_TERMS_READ_BOUND,
+        tokio::task::spawn_blocking(step),
+    )
+    .await
+    .map_err(|_e| {
+        format!(
+            "{} was not read within {} ms",
+            launch_terms::SETTING,
+            fbx_budget::LAUNCH_TERMS_READ_BOUND.as_millis()
+        )
+    })?
+    .map_err(|e| format!("{}: {e}", launch_terms::SETTING))?
+}
+
+async fn launch_terms_setting() -> Result<Option<fbx_journal::Custody>, String> {
+    let Some(path) = setting(launch_terms::SETTING)? else {
+        return Ok(None);
+    };
+    let path = std::path::PathBuf::from(path);
+    let opened = bounded_read(move || launch_terms::open(&path)).await?;
+    #[cfg(feature = "test-util")]
+    pause_for_test("terms_read").await?;
+    bounded_read(move || launch_terms::read(opened))
+        .await
+        .map(Some)
+}
+
+/// Takes the writer lease and judges `terms` again on what the journal holds under it, before
+/// anything is written (spec 1z section 3). Answers the leased journal and how the writer
+/// starts, or, with the lease released, why `FBX_LAUNCH_TERMS` is refused.
+async fn leased(
+    s: &Settings,
+    terms: Option<&fbx_journal::Custody>,
+    backup: &BackupSource,
+) -> Result<Result<(JournalDb, launch_terms::Start), String>, String> {
+    let db = tokio::time::timeout(
+        LEASE_CONNECT_TIMEOUT,
+        JournalDb::connect(&s.journal_url, &s.holder, s.lease),
+    )
+    .await
+    .map_err(|_e| "FBX_JOURNAL_URL: the lease was not taken in 15 s".to_owned())?
+    .map_err(|e| format!("FBX_JOURNAL_URL: {e}"))?;
+    let launched = db
+        .record_at(1)
+        .await
+        .map_err(|e| format!("FBX_JOURNAL_URL: {e}"))?;
+    let start = match launch_terms::judge(terms, launched.as_ref()) {
+        Ok(start) => start,
+        Err(why) => {
+            db.release()
+                .await
+                .map_err(|e| format!("FBX_JOURNAL_URL: {e}"))?;
+            return Ok(Err(why));
+        }
+    };
+    check_backup_position(
+        launched.as_ref().is_some_and(fbx_io::launches_mainnet),
+        backup,
+    )?;
+    Ok(Ok((db, start)))
+}
+
+async fn start_writer(
+    db: JournalDb,
+    store: SegmentStore,
+    clock: &Arc<SystemClock>,
+    start: launch_terms::Start,
+) -> Result<Writer, String> {
+    let generation = Generation::new(rand::rng().random());
+    let (now, health) = clock.reading();
+    let error_ns = health.outcome_error_ns();
+    let stamps = Arc::clone(clock);
+    let stamp = move || {
+        let (now, health) = stamps.reading();
+        health.synced.then_some((now, health.error_ns))
+    };
+    match start {
+        launch_terms::Start::AsBefore => {
+            Writer::start_stamped(db, store, generation, now, error_ns, stamp).await
+        }
+        launch_terms::Start::Launch(terms) => {
+            Writer::start_format_2_stamped(db, store, generation, now, error_ns, *terms, stamp)
+                .await
+        }
+    }
+    .map_err(|e| format!("the writer: {e}"))
+}
+
+async fn run() -> Result<ExitCode, String> {
     let s = Settings::from_env()?;
     let backup = backup_source()?;
     check_listen(&s)?;
+    let terms = match launch_terms_setting().await {
+        Ok(terms) => terms,
+        Err(why) => return Ok(launch_terms_refused(&why)),
+    };
     let service = ServiceConfig {
         seal_interval: s.seal_interval,
         custody_lease: fbx_budget::CUSTODY_LEASE,
@@ -1237,16 +1345,19 @@ async fn run() -> Result<(), String> {
         .await
         .map_err(|e| format!("FBX_JOURNAL_URL: {e}"))?;
     check_backup_position(mainnet, &backup)?;
+    let launched = fbx_io::launch_record(&mut api_journal)
+        .await
+        .map_err(|e| format!("FBX_JOURNAL_URL: {e}"))?;
+    if let Err(why) = launch_terms::judge(terms.as_ref(), launched.as_ref()) {
+        return Ok(launch_terms_refused(&why));
+    }
     let keys_db = key_store(&s.keys_url, &mut watched).await?;
     #[cfg(feature = "test-util")]
     pause_for_test("pre_lease").await?;
-    let mut db = tokio::time::timeout(
-        LEASE_CONNECT_TIMEOUT,
-        JournalDb::connect(&s.journal_url, &s.holder, s.lease),
-    )
-    .await
-    .map_err(|_e| "FBX_JOURNAL_URL: the lease was not taken in 15 s".to_owned())?
-    .map_err(|e| format!("FBX_JOURNAL_URL: {e}"))?;
+    let (mut db, start) = match Box::pin(leased(&s, terms.as_ref(), &backup)).await? {
+        Ok(leased) => leased,
+        Err(why) => return Ok(launch_terms_refused(&why)),
+    };
     check_trust(&mut db, &*clock)
         .await
         .map_err(|e| format!("FBX_JOURNAL_URL: {e}"))?;
@@ -1254,16 +1365,7 @@ async fn run() -> Result<(), String> {
         return Err("the clock lost its trust while the lease was taken".to_owned());
     }
     let epoch = db.epoch();
-    let generation = Generation::new(rand::rng().random());
-    let (now, health) = clock.reading();
-    let error_ns = health.outcome_error_ns();
-    let stamps = Arc::clone(&clock);
-    let writer = Writer::start_stamped(db, store, generation, now, error_ns, move || {
-        let (now, health) = stamps.reading();
-        health.synced.then_some((now, health.error_ns))
-    })
-    .await
-    .map_err(|e| format!("the writer: {e}"))?;
+    let writer = Box::pin(start_writer(db, store, &clock, start)).await?;
     let config = app_config(&s);
     let keys = Box::pin(fenced_keys(
         keys_db,
@@ -1286,7 +1388,9 @@ async fn run() -> Result<(), String> {
     )
     .await?;
     let kratos = s.kratos.map(|(kratos, _)| (kratos, s.registration_invites));
-    serve(kratos, s.listeners, listeners, app, watched).await
+    serve(kratos, s.listeners, listeners, app, watched)
+        .await
+        .map(|()| ExitCode::SUCCESS)
 }
 
 /// Waits at `point` when `FBX_TEST_PAUSE` is `<point>:<fifo>`: the binary opens the FIFO to read,

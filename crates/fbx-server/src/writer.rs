@@ -1347,6 +1347,13 @@ impl Writer {
         self.pilot_inventory(event, now).await
     }
 
+    /// The generation's custody terms: its launch's, or its `format_upgrade`'s. A signed
+    /// `limits_changed` and a recovery leave them as they are; none at record format 1.
+    #[must_use]
+    pub fn custody_terms(&self) -> Option<&fbx_journal::Custody> {
+        self.book.ledgers.as_ref().map(Ledgers::terms)
+    }
+
     /// The immutable custody rails for the current journal.
     #[must_use]
     pub fn custody_rails(&self) -> Vec<fbx_journal::Rail> {
