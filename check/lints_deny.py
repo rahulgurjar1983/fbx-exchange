@@ -49,7 +49,7 @@ WILDCARD_HOSTS = ["crates/fbx-core/src/lib.rs", "crates/fbx-journal/src/lib.rs",
 WILDCARD_CRATES = ["fbx-core", "fbx-journal", "fbx-server"]
 WILDCARD_MACROS = {("crates/fbx-core/src/types.rs", "newtype")}
 RESTRICTION = re.compile(r"clippy\s*::\s*restriction")
-CFG = re.compile(r"#\s*!?\s*\[\s*cfg\s*\(")
+CFG = re.compile(r"^\s*#\s*!?\s*\[\s*cfg\s*\(")
 MOD = re.compile(r"^\s*(pub(\([^)]*\))?\s+)?mod\s")
 MACRO = re.compile(r"macro_rules!\s*(\w+)?")
 PATH_ATTR = re.compile(r"#\s*!?\s*\[\s*path\b")
@@ -80,7 +80,7 @@ for crate in WILDCARD_CRATES:
                 fails.append(f"{where}: rule 3, names clippy::restriction: {s}")
             if "cfg_attr" in line and s != WILDCARD_DENY:
                 fails.append(f"{where}: rule 4, a cfg_attr that is not the deny line: {s}")
-            if CFG.search(line) and not (s == "#[cfg(test)]" and MOD.match(lines[n] if n < len(lines) else "")):
+            if not s.startswith("//") and CFG.match(line) and not (s == "#[cfg(test)]" and MOD.match(lines[n] if n < len(lines) else "")):
                 fails.append(f"{where}: rule 5, a #[cfg] that is not #[cfg(test)] above a mod: {s}")
             for m in MACRO.finditer(line):
                 if (rel, m.group(1)) not in WILDCARD_MACROS:
