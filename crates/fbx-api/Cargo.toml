@@ -13,6 +13,11 @@ workspace = true
 name = "fbx-exchange"
 path = "src/main.rs"
 
+[[bin]]
+name = "fbx-recover-at"
+path = "src/bin/fbx-recover-at.rs"
+required-features = ["test-util"]
+
 [features]
 test-util = []
 

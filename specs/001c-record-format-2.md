@@ -199,6 +199,8 @@ Replay keeps each key's account, permissions, ranges and journal state `created`
 - Left to hands: an uncertain receipt while two nonces are live (a reorganisation below Ethereum's finalized cut after a later attempt was sent) has no record. The rail stays paused and the operators close it by hand with `house_adjusted`.
 - A failed execution (a final receipt with status 0) has no record in this amendment; spec 3b brings it with the actual fee, and until then only a live `not_paid` resolution frees a nonce.
 
+**The recovery cut, an assumption on a test journal.** On a mainnet journal a recovery's cut is never before the verified run, because spec 1 Records 3's walk starts at the newest verified checkpoint of the backup. A test journal that ran with `FBX_BACKUP_POSITION=primary` has no recovery from backup: its verified run is the primary bucket's, which the backup may not hold yet, so a region loss ends it, and the operators launch a new journal and return the testnet coins by hand. The custody service's gate (spec 3a-3 section 5) assumes this; replay cannot check it. Any future recovery command must refuse a journal that is not mainnet.
+
 ## 5. The internal API
 
 The custody service writes only through these calls (spec 3, "The custody service"; the API itself is spec 3's and is not redesigned here). Each is named with the record it writes:

@@ -2,7 +2,13 @@
 
 Status: draft plan, 2026-11-23; Codex rounds 1 to 4 answered (`plan1y-review.md` to `plan1y-review4.md`,
 `plan1y-answers.md` in
-`~/claude/fbx-next/design-review-2026-11-18/`). Risk tier A (it feeds the money service's tests).
+`~/claude/fbx-next/design-review-2026-11-18/`). Code review round 1 (`plan1y-code-review1.md`,
+`plan1y-code-answers.md`, same folder) added the same-database check, the commit classification
+under a stop point, `FBX_RECOVER_AT_BOUND_MS`, the non-Unicode argument refusal and the custody
+lease test without a wall-clock wait, all below. Round 2 (`plan1y-code-review2.md`) added the
+standby and server-start checks to the one-database proof, with a rebuttal recorded in step 2,
+and the custody lease test's order (section 3). Round 3 (`plan1y-code-review3.md`) added the
+check through the lease connection, in step 2. Risk tier A (it feeds the money service's tests).
 Scope: the fbx-exchange side of custody spec 3a-3 slices 2, 3 and 4 (addresses and deposits,
 withdrawals, reconciliation) on a **test journal** with a `BTC/bitcoin-testnet4` rail (regtest in
 CI). Gap map item 1 (`~/claude/fbx-next/pilot-gap-2026-11-23.md`, section 2). Measured on
@@ -97,6 +103,7 @@ never holds this binary.
 ```
 fbx-recover-at --at <seq> --generation <32 hex> [--verified <gen>:<seq>:<hash>]
   env FBX_JOURNAL_URL, FBX_ADMIN_URL, FBX_BUCKET, FBX_BACKUP_POSITION (and the store's AWS settings, as fbx-exchange reads them)
+  test seams: FBX_RECOVER_AT_STOP (a stop point), FBX_RECOVER_AT_BOUND_MS (the sessions' bound)
 stdout, one JSON line: {"parent":{"gen","seq","hash"},"generation","recovery_seq","orphaned":[{"gen","first"}]}
 exit 0: recovered, lease released
 exit 2: refused before commit, naming the cause
@@ -168,8 +175,40 @@ floor claim (section 4).
 
 **Order of work.** Each step fails hard. No journal row, `segment` row or stored object changes
 before step 6 commits; taking the lease in step 3 advances its epoch, and nothing else.
-1. It prints the fixture line. A missing setting or argument exits 2 naming it.
-2. A mainnet journal (`fbx_io::is_mainnet`) is refused.
+1. It prints the fixture line. A missing setting or argument exits 2 naming it. An argument
+   that is not Unicode exits 2 naming it (`std::env::args_os`; `std::env::args` would panic).
+2. **One database.** Before the lease or any change, it reads on an `FBX_ADMIN_URL` session and on
+   an `FBX_JOURNAL_URL` session the cluster's `system_identifier` (`pg_control_system()`, which
+   PostgreSQL 17.6 lets the writer role run: spiked 2026-11-24 with
+   `SELECT system_identifier FROM pg_control_system()` as a plain login role), the database's
+   oid (`pg_database`) and the launch row (`journal` at seq 1, generation and hash). Any
+   difference exits 2 ("name different databases"): the mainnet check, the lease and the change
+   must all be on one database. Nothing changes on either, the lease epoch included.
+   Each session also reads `pg_is_in_recovery()`, which must be false (a standby is refused),
+   and `pg_postmaster_start_time()`, which must be equal: one running server, so a replica, a
+   clone or a promoted copy on another server is refused even with the same identifier, oid and
+   launch row. The settling session of step 6 reads the same proof and must match, or the
+   outcome is unknown (exit 4). The lease's own `JournalDb` connection is tied by the launch
+   record it reads under the lease, which must equal the admin session's.
+   **Round 3.** Before `JournalDb::connect`, the plain `FBX_JOURNAL_URL` session proves the
+   identity, that it is not a standby, and that the journal is not mainnet (`is_mainnet` on that
+   session too), so both URLs are proved before any lease. Right after `JournalDb::connect`, and
+   before any read that decides anything, the fixture reads the launch record (generation and
+   hash) through the lease-holding connection (`JournalDb::record_at(1)`) and compares it with the
+   proof. On a mismatch it releases the lease, changes nothing else and exits 2, saying the lease
+   epoch on that database advanced. Why not "before the lease, on the same connection":
+   `JournalDb::connect` takes the lease as it connects (`db.rs:191`), and a test fixture must not
+   change that production API. `JournalDb` exposes no raw query on its session: its reads are
+   journal and segment reads (`record_at`, `tail`, `segments`), plus the test-only
+   `timeout_ms_for_test`, which reads numeric `pg_settings` only and panics otherwise. So the
+   system identifier, the server start and `pg_is_in_recovery()` cannot be read on the lease
+   connection; the launch record is what it can prove there.
+   **Rebuttal (round 2).** The review asks for tests that stand up physical replicas and promoted
+   copies. Not done: this is a test-only fixture, built only with `test-util`, run against the
+   single local test server of `check/test_env.sh`, and it refuses every mainnet journal. The
+   comparison itself is tested at unit level, each value altered in turn, and the two-databases
+   case end to end.
+   Then a mainnet journal (`fbx_io::is_mainnet`) is refused.
 3. **The lease.** It needs a free writer lease. The test stops the exchange cleanly, and
    `JournalDb::release` gives the lease back at once (`db.rs:401-409`). It never moves the lease
    clock. It takes the writer lease (`JournalDb::connect`, `db.rs:191`) before any read that
@@ -203,6 +242,13 @@ before step 6 commits; taking the lease in step 3 advances its epoch, and nothin
      (`fbx_budget::WRITER_TRANSACTION_BOUND`, `db.rs:62`), as the writer role has it (`db.rs:141`).
      So the original transaction cannot outlive the wait. If it cannot reconnect, the lock wait
      times out, or the read fails, it exits 4.
+   - **Every commit error is classified this way**, with or without a stop point. The stop points
+     `lose_commit_answer` and `lose_commit_answer_and_reconnect` only add a lost answer after a
+     commit that returned; a real `COMMIT` error under them goes through the same lock-then-read.
+   - **The bound's test seam.** `FBX_RECOVER_AT_BOUND_MS` (milliseconds, above 0) replaces the
+     bound on both sessions. The binary is built only with `test-util`, so production never reads
+     it. A test that holds a commit open sets it long, so its orchestration never races the 2 s
+     bound; a separate test, with it unset, proves the production bound ends a held commit.
    - **Orphans.** The orphan list is computed by one function, `orphans(store, cut)`, with two
      parts. First, every stored segment that the walk of step 4 reaches past `--at`, in any
      generation. Second, every stored segment of every generation whose first record names the
@@ -223,7 +269,13 @@ before step 6 commits; taking the lease in step 3 advances its epoch, and nothin
 (`crates/fbx-io/migrations/V15__custody_lease.sql:1-5`). The fixture leaves it untouched. Its token
 only rises (`fbx_custody_lease`, same file, line 23), so after the restart a holder's old token is
 stale, and the next grant is above every token from before the recovery. A test proves it
-(section 4).
+(section 4), in this order: (a) after the recovery and the restart, with the old holder and
+token still on the row, the old token's write is 409 `lease` (the restarted service holds no
+custody lease in memory, `service.rs:364-372`, so no time needs to pass); (b) the test stops the
+exchange, clears the old holder on the row (`UPDATE public.custody_lease SET holder = NULL`,
+which leaves the token as it is), restarts it, and the next grant is above the old token; (c) the
+old token's write is still 409 `lease` after that grant. It never waits out the restart's custody
+grace (`service.rs:271-275`, a monotonic clock the binary does not let a test move).
 
 **Holding a record outside the verified run.** Row 6's orphaned case needs a record outside the
 verified run. The test runs the exchange with `FBX_BACKUP_POSITION=verifier` and posts its own
@@ -289,10 +341,14 @@ Each test's own red line from this commit is recorded in the PR.
 | `a_failed_release_after_commit_exits_3` | a test-util stop point fails the release after commit: exit 3; the recovery record is the tail; once the lease lapses the exchange restarts on it | exit 64 |
 | `a_lost_commit_answer_after_the_commit_is_classed_committed` | a test-util stop point runs the real `COMMIT`, then reports an error in its place; the fixture reconnects, finds `--generation` as the last row, releases and exits 0; the restart works | exit 64 |
 | `a_lost_commit_answer_before_the_commit_is_classed_not_committed` | at a test-util stop point just before `COMMIT`, the test ends the fixture's backend with `pg_terminate_backend` (as `tests/binary.rs:952` does); the fixture reconnects, finds the old tail and exits 2; contents unchanged | exit 64 |
-| `an_in_flight_commit_is_waited_out_before_it_is_classed` | the fixture's transaction is held at a test-util stop point inside `COMMIT`'s path with its locks held, and the test kills the fixture's client socket. The classify step's lock blocks (the test sees it waiting in `pg_locks`, with no sleep) until the test releases the stop point. Run twice: the held transaction then commits, and the fixture exits 0 with the recovery as the tail; or it is rolled back, and the fixture exits 2 with contents unchanged | exit 64 |
+| `an_in_flight_commit_is_waited_out_before_it_is_classed` | the fixture's transaction is held at a test-util stop point inside `COMMIT`'s path with its locks held, and the test kills the fixture's client socket. The classify step's lock blocks (the test sees it waiting in `pg_locks`, with no sleep) until the test releases the stop point. Run with `FBX_RECOVER_AT_BOUND_MS` long, and the test releases only after the held transaction is older than the production bound. Run twice: the held transaction then commits, and the fixture exits 0 with the recovery as the tail; or it is rolled back, and the fixture exits 2 with contents unchanged | exit 64 |
+| `the_production_bound_ends_a_held_commit` (round 1) | `FBX_RECOVER_AT_BOUND_MS` unset, the commit held and never released: exit 2 naming the timeout; contents unchanged | a guard: green before the fix too |
+| `a_real_commit_error_under_a_stop_point_is_classified` (round 1) | as the in-flight test under `lose_commit_answer`: exit 0 with the recovery as the tail; under `lose_commit_answer_and_reconnect`: exit 4 | exit 2 "the change is rolled back" |
+| `two_urls_naming_different_databases_are_refused` (round 1) | `FBX_JOURNAL_URL` on a mainnet journal with `FBX_ADMIN_URL` on a test journal, and two test journals both ways: exit 2 naming it; contents and lease epoch unchanged on both | the lease epoch advances |
+| `a_non_unicode_argument_exits_2` (round 1) | an argument that is not UTF-8: exit 2 naming it | a panic, exit 101 |
 | `an_unreadable_outcome_exits_4_with_the_query` | the commit's answer is lost as in the first case, and the test-util stop point also fails the reconnect: exit 4; standard error holds the lock-then-read transaction of section 3 | exit 64 |
 | `the_exchange_restarts_at_once_after_the_fixture` | `fbx-exchange` starts within its normal start bound right after exit 0, with no lease wait | exit 64 |
-| `the_custody_lease_token_only_rises_across_a_recovery` | the token granted after the restart is above the one before; the old token's write is 409 `lease` | exit 64 |
+| `the_custody_lease_token_only_rises_across_a_recovery` | the token granted after the restart is above the one before; the old token's write is 409 `lease`; the old holder is cleared on the row, not waited out (section 3) | exit 64 |
 | `the_production_build_has_no_fixture_binary` | `cargo metadata` shows `required-features = ["test-util"]` on `fbx-recover-at`, and the `Dockerfile` builds only `--bin fbx-exchange` | the scaffold's bin has no `required-features` |
 | `the_runbook_says_a_primary_test_journal_ends_at_a_region_loss` | `docs/pilot-runbook.md` holds A1's line (a) | the line is absent until Y1 merges; Y2 is based on Y1 |
 
