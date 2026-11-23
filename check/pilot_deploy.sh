@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 shopt -s inherit_errexit
-for tool in terraform ansible-playbook shellcheck git ssh-keygen awk; do
+for tool in terraform ansible-playbook shellcheck git ssh-keygen awk docker python3 openssl; do
   command -v "$tool" >/dev/null || { echo "$tool is required" >&2; exit 1; }
 done
 root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -74,6 +74,8 @@ for playbook in pilot-site.yml pilot.yml verifier.yml; do
   ansible-playbook --syntax-check -i localhost, "$aws/ansible/$playbook" >/dev/null
 done
 echo "PASS: ansible-playbook --syntax-check pilot-site.yml pilot.yml verifier.yml"
+
+python3 -I "$root/check/pilot_compose.py"
 
 fake="$(mktemp -d)"
 trap 'rm -rf "$plain" "$each" "$fake"' EXIT
