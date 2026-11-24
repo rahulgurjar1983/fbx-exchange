@@ -1228,6 +1228,7 @@ enum Read {
     Deposits(Option<(u64, String)>, usize),
     Open,
     DepositAddress(String),
+    Rails,
 }
 
 enum CreationError {
@@ -2322,6 +2323,7 @@ impl App {
             .route("/v1/backup-position", get(backup_position))
             .route("/v1/balance", get(balance))
             .route("/v1/deposit-address", get(deposit_address))
+            .route("/v1/rails", get(rails))
             .route("/v1/deposits", get(list_deposits))
             .route("/v1/withdrawals", post(withdrawal).get(list_withdrawals))
             .route(
@@ -4110,6 +4112,29 @@ fn pending_for_read<C: Clock + 'static, F: Feed>(
     }
 }
 
+fn rails_answer(writer: &Writer) -> Value {
+    let rails: Vec<_> = writer
+        .custody_rails()
+        .iter()
+        .filter_map(|rail| {
+            let (asset, scale) = match rail.asset() {
+                "BTC" => (Asset::Btc, 8),
+                "USDT" => (Asset::Usdt, 6),
+                _ => return None,
+            };
+            let limits = writer.asset_limits(asset)?;
+            Some(json!({
+                "asset": rail.asset(),
+                "network": rail.network(),
+                "minimum": decimal(rail.minimum, scale),
+                "account_day_limit": limits.day.map(|d| decimal(d, scale)),
+                "exchange_day_limit": limits.exchange_day.map(|d| decimal(d, scale)),
+            }))
+        })
+        .collect();
+    json!({ "rails": rails })
+}
+
 fn read_answer(
     writer: &Writer,
     account: AccountId,
@@ -4134,6 +4159,7 @@ fn read_answer(
             })
         }
         Read::DepositAddress(_) => unreachable!(),
+        Read::Rails => rails_answer(writer),
         Read::Deposits(before, limit) => {
             deposit_list(writer, account, before.as_ref(), *limit, pending)
         }
@@ -5332,6 +5358,23 @@ async fn deposit_address(
         Read::DepositAddress(format!("{asset}/{network}")),
     )
     .await
+}
+
+async fn rails(
+    State(st): Shared,
+    ConnectInfo(peer): Peer,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    match st
+        .auth(&method, &uri, &headers, &body, peer, Scope::Read)
+        .await
+    {
+        Ok(account) => read(&st, account, Read::Rails).await,
+        Err(e) => st.error(e),
+    }
 }
 
 async fn balance(
