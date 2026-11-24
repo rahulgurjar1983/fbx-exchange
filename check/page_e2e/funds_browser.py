@@ -1412,7 +1412,12 @@ def switched_mid_send(t, how):
 
 def session_switch_mid_send(t):
     for how in ("before the post", "retry", "header"):
-        switched_mid_send(t, how)
+        try:
+            switched_mid_send(t, how)
+        except BaseException as e:
+            print(f"WAITED: the session switch {how!r} failed: {type(e).__name__}: {str(e)[:300]}", flush=True)
+            b.explain(t.page)
+            raise
 
 
 def lost_intent(t, page, to, amount):
