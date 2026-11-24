@@ -484,7 +484,7 @@ image, the local exchange test environment and a regtest node in place of testne
 | S5.8 | `health_is_zero_for_each_cause` (unit stopped; exchange gone; a stale lease line; node with `setnetworkactive false`; a stale tip from a stub explorer; a certificate 29 days from expiry) | `blocks = headers` alone |
 | S5.9 | `page_alarm_stays_ok_when_quiet_and_fires_on_a_page` (on mock data in `terraform test`, and live in slice 7) | missing data breaching |
 | S5.10 | `unlock_probe_fails_on_a_wrong_passphrase_and_leaves_the_wallet_locked` | no timer |
-| S5.11 | `rollback_touches_only_what_this_rollout_made` (`check/pilot_cert_rollout_selftest.py` on a container host: a unit, a file and a secret file present before W4 to W10 are left or restored byte for byte; a partial rerun does the same; S5.11b-g: a cut journal, W6's play scope, a crash then another actor, a later edit, forged lines, `clean`, review round 3; S5.11h-k: a `restored` line without the host's proof, no W step after removed backups, a change between the read and the write, a held lock, a `systemctl` answer outside fact 28, review round 4) | rollback by name; each round 3 and round 4 rule removed alone |
+| S5.11 | `rollback_touches_only_what_this_rollout_made` (`check/pilot_cert_rollout_selftest.py` on a container host: a unit, a file and a secret file present before W4 to W10 are left or restored byte for byte; a partial rerun does the same; S5.11b-g: a cut journal, W6's play scope, a crash then another actor, a later edit, forged lines, `clean`, review round 3; S5.11h-j: a `restored` line without the host's proof and no W step after removed backups, a held lock and a change between the read and the write, a `systemctl` answer outside fact 28; S5.11k-l: the plays of W4 and W10 write only journaled or reported objects; review round 4) | rollback by name; each round 3 and round 4 rule removed alone |
 
 **Slice 6: the smoke** (`check/pilot_custody_smoke.py <origin>`, from the build machine). It uses
 plan 1x's smoke identities and a funder wallet `fbx-smoke-funder` on the testnet4 node (not
@@ -655,6 +655,19 @@ term on the service group (T.5 holds its missing-data rule); its live half stays
   every object that play can write from the play itself (every task's module and target, the task
   names cross-checked with `ansible-playbook --list-tasks`) and fails on any outside W6's list,
   and runs that real play on its test host.
+- **W4 and W10 play scope (build 3, review round 4).** The node play (W4) and the custody play
+  (W10) also make objects the journal reports and does not remove: packages, the node's and the
+  custody service's users, the agent's group, directories, downloads under `/var/cache/fbx`, the
+  data volume's filesystem and `bitcoin.conf`, Bitcoin Core in `/usr/local/bin`, the AWS CLI, the
+  custody image, the agent's merged configuration, the custody logs, Docker running,
+  systemd-timesyncd masked and ssh restarted on its settings. `REPORTED` in
+  `deploy/pilot-cert/rollout-host.py` lists them by step; R4 and R10 print that list as kept.
+  S5.11k and S5.11l read every task of the play the step runs (module and target, templates
+  rendered from the play's own variables, loops expanded; a command or shell task counts as a
+  read only with `changed_when: false`, else the check's own table names what it writes), cross-
+  check the task names with `ansible-playbook --list-tasks`, and fail on an object on neither
+  list, on one on both, or on a listed one the play never writes. Limit: R4 and R10 leave these
+  objects; a host that must lose them is rebuilt (R1 destroys the instance).
 - **Build or buy (round 3).** Searched for a tool that journals and rolls back host files and
   units: etckeeper keeps `/etc` alone in git (secrets would enter its history; no `/opt`,
   `/usr/local` or unit state); Ansible has no host rollback (its rollback modules are for network
