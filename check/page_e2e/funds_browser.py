@@ -1065,6 +1065,41 @@ def two_at_once(t):
         other.close()
 
 
+LOCK_HOLD = "() => { navigator.locks.request('fbx-withdrawal', () => new Promise((done) => { window.__unlock = done; })); }"
+
+
+def waiting_then_undone(t):
+    page = t.page
+    pace(t, 1)
+    holder = t.ctx.new_page()
+    try:
+        holder.goto("/app.css")
+        before = len(posts(t))
+        for undo in ("untick", "edit"):
+            confirm(page, DESTS[7], "0.0001")
+            holder.evaluate(LOCK_HOLD)
+            until_locks(holder, 1, 0)
+            send(page).click()
+            until_locks(holder, 1, 1)
+            if undo == "untick":
+                withdraw(page).get_by_label(TICK, exact=True).uncheck()
+            else:
+                withdraw(page).get_by_role("button", name="Edit", exact=True).click()
+                expect(withdraw(page).get_by_role("button", name="Review", exact=True)).to_be_visible()
+            holder.evaluate("window.__unlock()")
+            until_locks(holder, 0, 0)
+            b.settled(page)
+            page.wait_for_timeout(500)
+            if len(posts(t)) != before or intent(page, t.account) is not None:
+                b.fail(f"a Send waiting for the lock, then {undo}, sent {len(posts(t)) - before} requests and stored {intent(page, t.account)}")
+            if undo == "untick":
+                expect(send(page)).to_be_disabled()
+                withdraw(page).get_by_role("button", name="Edit", exact=True).click()
+            expect(withdraw(page).get_by_role("button", name="Review", exact=True)).to_be_visible()
+    finally:
+        holder.close()
+
+
 def check_waits(t):
     page = t.page
     pace(t, 2)
@@ -1538,6 +1573,7 @@ CHECKS = [
     ("cancel_returns_the_hold_and_a_lost_cancel_is_not_resent", cancels),
     ("a_held_answer_then_history_clear_stops_a_waiting_confirmation", held_answer_clear),
     ("two_confirmations_released_at_once_in_two_tabs_make_one_request", two_at_once),
+    ("a_send_waiting_for_the_lock_then_unticked_or_edited_sends_nothing", waiting_then_undone),
     ("check_waits_while_the_original_send_holds_the_lock", check_waits),
     ("resuming_is_treated_as_unknown_and_check_resolves_it", resuming),
     ("frozen_and_clock_show_their_words", frozen_and_clock),
