@@ -6252,7 +6252,7 @@ async fn served_rails(writer: Writer, p: Parts) -> Server {
     .await
 }
 
-fn rail_row(asset: &str, network: &str, minimum: &str, day: &str, exchange: Value) -> Value {
+fn rail_row(asset: &str, network: &str, minimum: &str, day: &str, exchange: Option<&str>) -> Value {
     json!({
         "asset": asset,
         "network": network,
@@ -6320,9 +6320,9 @@ async fn rails_route_lists_each_user_rail_with_minimum_and_live_asset_limits() {
     assert_eq!(
         v["rails"],
         json!([
-            rail_row("BTC", "bitcoin-regtest", "0.0001", "0.05", Value::Null),
-            rail_row("USDT", "ethereum-anvil", "1", "5000", Value::Null),
-            rail_row("USDT", "tron-nile", "1", "5000", Value::Null),
+            rail_row("BTC", "bitcoin-regtest", "0.0001", "0.05", None),
+            rail_row("USDT", "ethereum-anvil", "1", "5000", None),
+            rail_row("USDT", "tron-nile", "1", "5000", None),
         ]),
         "{v}"
     );
@@ -6345,13 +6345,7 @@ async fn rails_route_shows_a_changed_limit_after_limits_changed() {
     assert_eq!(status, 200, "{before}");
     assert_eq!(
         before["rails"],
-        json!([rail_row(
-            "BTC",
-            "bitcoin-regtest",
-            "0.0001",
-            "0.05",
-            Value::Null
-        )]),
+        json!([rail_row("BTC", "bitcoin-regtest", "0.0001", "0.05", None)]),
         "{before}"
     );
     let operator = || fbx_api::internal::operator_api(s.app.service_handle());
@@ -6377,7 +6371,7 @@ async fn rails_route_shows_a_changed_limit_after_limits_changed() {
             "bitcoin-regtest",
             "0.0001",
             "0.0004",
-            json!("0.0009")
+            Some("0.0009")
         )]),
         "the live limits, not the launch's: {after}"
     );
