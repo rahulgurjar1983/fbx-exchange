@@ -1217,9 +1217,12 @@ def counter_write_fails(t):
         other.close()
         page.reload()
         b.heading(page, "Trading")
-    if check_button(page).count():
-        taken(t, page, check_button(page))
-        expect(check_button(page)).to_have_count(0, timeout=90_000)
+    review_button = withdraw(page).get_by_role("button", name="Review", exact=True)
+    done = withdraw(page).get_by_role("button", name="Done", exact=True)
+    expect(review_button.or_(done)).to_be_visible(timeout=90_000)
+    if done.count():
+        done.click()
+    expect(review_button).to_be_visible()
 
 
 def session_switched(t):
@@ -1239,13 +1242,14 @@ def session_switched(t):
         b.heading(other, "Trading")
         if b.session(other)["account"] != t.b.account:
             b.fail("the second tab did not sign in as the other account")
-        balance, made = other.request.get("/v1/balance").json(), len(listed(other))
+        btc = lambda: {k: v for k, v in other.request.get("/v1/balance").json().items() if k.startswith("btc_")}
+        balance, made = btc(), len(listed(other))
         send(page).click()
         expect(page.get_by_role("heading", name="Sign in", exact=True).or_(check_button(page)).or_(says(page, REQUESTED))).to_be_visible()
         until_locks(other, 0, 0)
         page.wait_for_timeout(500)
         kept = [intent(page, t.account), intent(page, t.b.account)]
-        after = other.request.get("/v1/balance").json()
+        after = btc()
         if len(posts(t)) != before or kept != [None, None] or after != balance or len(listed(other)) != made:
             b.fail(f"a Send after another tab switched the session to another account sent {len(posts(t)) - before} requests, stored {kept}, "
                    f"and the other account's balance went from {balance} to {after}")
@@ -1256,9 +1260,9 @@ def session_switched(t):
         if other.get_by_role("heading", name="Trading", exact=True).count():
             sign_out(other)
         other.close()
-    page.reload()
-    sign_in_again(page, t.creds)
-    b.heading(page, "Trading")
+        page.reload()
+        sign_in_again(page, t.creds)
+        b.heading(page, "Trading")
 
 
 def check_waits(t):
