@@ -56,6 +56,8 @@ Probes for S1 to S11 and S15 are in `spike-answers.jsonl` (no custody service); 
 | S28 | **Web Locks serialise tabs** (`lock-spike-answers.json`). Two tabs in Chromium 156, page script served from `'self'` under the front's real CSP, both secure contexts, no CSP violation. 20 rounds of two claims released at once: each time one stored an intent and the other waited until release, then saw that intent. A tab closed while holding releases the lock. A separate browser profile sees neither the lock nor the key | `all_rounds_one_stored_one_saw` true; `after_holder_tab_closed`; `other_context_sees_intent` null |
 | S29 | **The counter stops the held-answer race** (`lock-spike-r3-answers.json`; same front, CSP and Chromium; the exchange is simulated in-page, so this tests the procedure, not the answers). Control, with clearing outside the lock and no counter: B sends a second withdrawal (2 sends). Clearing under the lock with B queued first: B sees the intent and shows Check. Clear queued first: B's counter is stale, so it returns to Review. Clearing outside the lock but with the counter: Review. Each is 1 send. A held answer with the session ended: the lock is released, the intent kept, and the waiting Check in tab B resends the same `client_id` | `control_clear_outside_lock_no_generation` sends 2; `rule_*` sends 1; `session_end_settles_lock` |
 | S30 | **F2a settles the failure reversal** (`f2a-selftest-answers.txt`, the self-test's real answers). `POST /internal/v1/failure_reversed` `{id, occurrence: 1}` on a `failed` withdrawal answers 200; the withdrawal is `in_flight` again and its hold is taken again (available 30000 → 20000, held 0 → 0.0001). Pending deposits are listed in `/v1/deposits` under `pending` (txid, confirmations, amount), apart from `deposits` | `python3 -I check/page_e2e/custody_driver_selftest.py` |
+| S31 | **F3's funds stack** (`f3-spike-answers.jsonl`). A launch with `BTC/bitcoin-regtest`, `BTC/bitcoin-testnet4` and `USDT/ethereum-sepolia` starts; `/v1/rails` lists all three. The operator listener needs its own CA: with the custody CA the exchange stops, "FBX_OPERATOR_CA and FBX_CUSTODY_CA contain the same public key". `POST /operator/v1/limits_change`, signed by both launch operators over `fbx-limits-changed-v1` and the canonical body, answers 200, and the next `/v1/rails` shows BTC `account_day_limit` `"0.0004"` | `rails_three`, `operator_limits_change`, `rails_after_change` |
+| S32 | **A removed deposit re-included.** After `removed`, a `pending` report of the same identity lists it under `pending` while the `removed` entry stays; a second `credit` makes the one entry `credited` again in the new block. `limit=2` pages follow `next` | `deposits_after_removed`, `deposits_after_reincluded`, `deposits_after_credit_again`, `deposits_limit_2_next` |
 
 Driver note: its client must not trust the CA that signed its own certificate. OpenSSL then
 sends that CA as an intermediate, and the exchange refuses any intermediate as `unknown ca`
@@ -165,7 +167,7 @@ sent."; 404 "No such withdrawal."; lost or 503 "Outcome unknown: reading your wi
 The faucet gains `faucet_empty`: "The faucet is empty; ask the operator." (S11)
 
 **Refresh.** Rails with their limits and the first pages of deposits and of withdrawals are read
-on one poll every 5 s, the address every 5 s while `pending`; balances keep the trading refresh, once a seal
+on one poll every 5 s (when the rails list has no `BTC/bitcoin-testnet4`, the page reads them once per load and stops), the address every 5 s while `pending`; pages hold 10 deposits; balances keep the trading refresh, once a seal
 (`app.js:560`). Each read **replaces** the first page shown, so a changed or re-included entry shows
 as the newest answer says. Pages from "Show older" are dropped when the first page changes. A
 failed or 429 read keeps the last answer, adds "Funds last updated 14:02:31 UTC; retrying." and
@@ -295,6 +297,8 @@ the page-test image runs Python 3.12.3 (`page_test_python`). zbar is an apt pack
   `send`, `tx`, `txid`, `network_fee`, `change`, `expiry` null), `sent`, `completed`, and `failed`
   with a `proof` naming another spender (S21, S22); `cut` then `reconcile` with `holdings` `"0"`,
   which pauses the asset (S23).
+- The launch also lists `BTC/bitcoin-regtest` and `USDT/ethereum-sepolia` (S31), and an operator listener
+  with its own CA takes a limits change signed by the launch's two operator keys, kept per run (S31).
 - Every answer the browser sees is the real exchange's; the driver only plays custody. Today's stack
   keeps its format-1 journal, so the faucet-based trading checks stay (S11).
 
