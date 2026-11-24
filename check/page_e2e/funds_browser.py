@@ -1960,6 +1960,105 @@ def rails_aborted(t):
     expect(line).to_have_text(limits_line("0.0004"), timeout=90_000)
 
 
+LATER_FAILS = """(mode) => {
+  const real = Storage.prototype.getItem;
+  const realSet = Storage.prototype.setItem;
+  const realFetch = window.fetch;
+  const fail = () => new DOMException("the storage read failed", "SecurityError");
+  window.__failGet = false;
+  window.__intentReads = null;
+  Storage.prototype.getItem = function (k) {
+    const key = String(k);
+    if (window.__failGet && key.startsWith("fbx-withdrawal-")) throw fail();
+    if (window.__intentReads !== null && key.startsWith("fbx-withdrawal-intent:")) {
+      if (window.__intentReads === 0) {
+        window.__failGet = true;
+        throw fail();
+      }
+      window.__intentReads -= 1;
+    }
+    return real.call(this, k);
+  };
+  if (mode === "send") {
+    Storage.prototype.setItem = function (k, v) {
+      const out = realSet.call(this, k, v);
+      if (String(k).startsWith("fbx-withdrawal-intent:")) window.__failGet = true;
+      return out;
+    };
+  }
+  if (mode === "check") {
+    window.fetch = async (...args) => {
+      const answer = await realFetch(...args);
+      if (!String(args[0]).includes("/v1/session")) return answer;
+      const read = answer.text.bind(answer);
+      answer.text = async () => {
+        const text = await read();
+        window.__intentReads = 1;
+        return text;
+      };
+      return answer;
+    };
+  }
+}"""
+
+
+def sends_nothing_after(t, other, before, what):
+    expect(says(other, UNREADABLE)).to_be_visible()
+    until_locks(t.page, 0, 0)
+    if len(posts(t)) != before:
+        b.fail(f"a storage read that failed after the first one at {what} sent {len(posts(t)) - before} requests")
+    region = withdraw(other)
+    if region.get_by_role("button").count() or region.get_by_label(TO_LABEL, exact=True).count():
+        b.fail(f"a storage read that failed after the first one at {what} left buttons or the form")
+
+
+def resolve_kept(t, to, amount):
+    page = t.page
+    page.reload()
+    b.heading(page, "Trading")
+    expect(says(page, unknown(amount, to))).to_be_visible()
+    stored = intent(page, t.account)
+    pace(t, 1)
+    taken(t, page, check_button(page))
+    expect(check_button(page)).to_have_count(0, timeout=90_000)
+    if len(by_client(page, stored["client_id"])) != 1:
+        b.fail(f"the kept intent {stored} did not resolve to one withdrawal")
+
+
+def later_read_fails(t):
+    page = t.page
+    pace(t, 3)
+    other = t.ctx.new_page()
+    try:
+        other.goto("/")
+        b.heading(other, "Trading")
+        confirm(other, DESTS[6], "0.0001")
+        before = len(posts(t))
+        other.evaluate(LATER_FAILS, "send")
+        send(other).click()
+        sends_nothing_after(t, other, before, "Send")
+        if intent(page, t.account) is None:
+            b.fail("the Send stored no intent before its render read failed")
+    finally:
+        other.close()
+    resolve_kept(t, DESTS[6], "0.0001")
+    stored = lost_intent(t, page, DESTS[7], "0.0001")
+    other = t.ctx.new_page()
+    try:
+        other.goto("/")
+        b.heading(other, "Trading")
+        expect(says(other, unknown("0.0001", DESTS[7]))).to_be_visible()
+        before = len(posts(t))
+        other.evaluate(LATER_FAILS, "check")
+        b.write(other, check_button(other))
+        sends_nothing_after(t, other, before, "Check")
+        if intent(page, t.account) != stored:
+            b.fail(f"a Check whose render read failed changed the intent from {stored} to {intent(page, t.account)}")
+    finally:
+        other.close()
+    resolve_kept(t, DESTS[7], "0.0001")
+
+
 CHECKS = [
     ("deposit_block_says_testnet_coins_have_no_value_and_real_bitcoin_is_lost", deposit_block),
     ("other_btc_and_non_btc_rails_show_not_supported_and_ask_for_no_address", other_rails),
@@ -2008,6 +2107,7 @@ CHECKS = [
     ("a_session_switched_to_another_account_in_another_tab_sends_nothing", session_switched),
     ("a_session_switched_after_the_session_read_or_at_the_csrf_retry_makes_no_withdrawal", session_switch_mid_send),
     ("a_storage_read_failure_keeps_the_intent_and_opens_no_form", storage_unreadable),
+    ("a_storage_read_that_fails_after_the_first_one_sends_nothing_on_send_or_check", later_read_fails),
     ("another_accounts_history_with_the_same_client_id_keeps_the_intent", other_history_same_id),
     ("sign_out_clears_the_funds_part_but_keeps_an_unresolved_intent", sign_out_clears),
     ("an_unresolved_intent_survives_sign_out_and_shows_only_to_its_account", only_its_account),
