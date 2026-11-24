@@ -10,5 +10,16 @@
   "measure_log_group": "fbx-pilot-cert-node-measure",
   "measure_log": "/var/log/fbx-node-testnet4/measure.jsonl",
   "aws_region": "us-east-1",
-  "mainnet_instance_id": "i-011bee10bcf21df2a"
+  "mainnet_instance_id": "i-011bee10bcf21df2a",
+  "custody_user": "fbx-custody",
+  "custody_rail": "BTC/bitcoin-testnet4",
+  "custody_wallet": "fbx-pilot-testnet4",
+  "custody_internal_url": "https://172.31.33.120:9443",
+  "custody_passphrase_parameter": "/fbx-pilot/cert/testnet4-wallet-passphrase",
+  "custody_fee_cap": 5000,
+  "custody_watch_blocks": 144,
+  "custody_aws": "/usr/local/lib/fbx/aws-cli/bin/aws",
+  "aws_cli_url": "https://awscli.amazonaws.com/awscli-exe-linux-x86_64-2.40.0.zip",
+  "aws_cli_sha256": "4a6d34150060a6bc30160ef1f66e536db64674797bbb582044f93bb9c6e299e7",
+  "pilot_account": "688090942172"
 }

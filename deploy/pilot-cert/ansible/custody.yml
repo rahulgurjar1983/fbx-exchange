@@ -1,0 +1,214 @@
+- name: The fbx pilot certification custody instance's custody service
+  hosts: cert_custody
+  become: true
+  force_handlers: true
+  vars_files:
+    - cert.json
+  vars:
+    registry: "{{ custody_image.split('@')[0].split('/')[0] }}"
+  tasks:
+    - name: This host's own instance id, from instance metadata (IMDSv2), read before any change
+      ansible.builtin.uri:
+        url: http://169.254.169.254/latest/api/token
+        method: PUT
+        headers:
+          X-aws-ec2-metadata-token-ttl-seconds: "60"
+        return_content: true
+        timeout: 5
+      register: imds_token
+      check_mode: false
+      changed_when: false
+      tags: [always]
+
+    - name: The instance id the metadata gives
+      ansible.builtin.uri:
+        url: http://169.254.169.254/latest/meta-data/instance-id
+        headers:
+          X-aws-ec2-metadata-token: "{{ imds_token.content }}"
+        return_content: true
+        timeout: 5
+      register: imds_id
+      check_mode: false
+      changed_when: false
+      tags: [always]
+
+    - name: This host is the certification custody instance, not the mainnet node's, and the image and journal are well formed
+      ansible.builtin.assert:
+        that:
+          - cert_instance_id is match('^i-[0-9a-f]{17}$')
+          - cert_instance_id != mainnet_instance_id
+          - imds_id.content | trim == cert_instance_id
+          - imds_id.content | trim != mainnet_instance_id
+          - custody_image is match('^' ~ pilot_account ~ '\.dkr\.ecr\.' ~ aws_region ~ '\.amazonaws\.com/fbx-custody@sha256:[0-9a-f]{64}$')
+          - custody_journal is match('^[0-9a-f]{64}$')
+        fail_msg: "refused before any change: this host's instance metadata names {{ imds_id.content | trim }}, the expected certification instance is {{ cert_instance_id }}, the mainnet instance {{ mainnet_instance_id }} is never a target; the image must be {{ pilot_account }}.dkr.ecr.{{ aws_region }}.amazonaws.com/fbx-custody@sha256:<digest> and the journal 64 hex digits"
+      tags: [always]
+
+    - name: The node's user, whose group reads the cookie, is there (the node play made it)
+      ansible.builtin.getent:
+        database: group
+        key: "{{ node_user }}"
+
+    - name: Packages
+      ansible.builtin.apt:
+        name: [docker.io, unzip, python3]
+        state: present
+        update_cache: true
+        cache_valid_time: 86400
+
+    - name: Docker runs at boot
+      ansible.builtin.systemd_service:
+        name: docker
+        enabled: true
+        state: started
+
+    - name: The custody service's user
+      ansible.builtin.user:
+        name: "{{ custody_user }}"
+        system: true
+        shell: /usr/sbin/nologin
+        create_home: false
+        home: /nonexistent
+
+    - name: The custody user's ids
+      ansible.builtin.getent:
+        database: passwd
+        key: "{{ custody_user }}"
+
+    - name: Directories
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "{{ item.mode }}"
+      loop:
+        - { path: /etc/fbx-custody, mode: "0755" }
+        - { path: /etc/fbx-custody/tls, mode: "0755" }
+        - { path: /var/log/fbx-custody, mode: "0750" }
+        - { path: /usr/local/lib/fbx, mode: "0755" }
+        - { path: /var/cache/fbx, mode: "0755" }
+
+    - name: The certificates and the client key W5 installed are there
+      ansible.builtin.stat:
+        path: "/etc/fbx-custody/tls/{{ item }}"
+        follow: false
+      loop: [server-ca.pem, client.pem, client.key]
+      register: tls_files
+
+    - name: Each is a regular file, not a link
+      ansible.builtin.assert:
+        that: item.stat.exists and item.stat.isreg
+        fail_msg: "refused: /etc/fbx-custody/tls/{{ item.item }} is missing or not a regular file; W5 installs it"
+      loop: "{{ tls_files.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+
+    - name: The server CA and the client certificate are public, root's
+      ansible.builtin.file:
+        path: "/etc/fbx-custody/tls/{{ item }}"
+        owner: root
+        group: root
+        mode: "0444"
+      loop: [server-ca.pem, client.pem]
+
+    - name: The client key is the custody user's alone
+      ansible.builtin.file:
+        path: /etc/fbx-custody/tls/client.key
+        owner: "{{ custody_user }}"
+        group: "{{ custody_user }}"
+        mode: "0400"
+
+    - name: The exchange's custody listener, asked with the client leaf, answers the journal this play was given
+      ansible.builtin.uri:
+        url: "{{ custody_internal_url }}/internal/v1/journal"
+        ca_path: /etc/fbx-custody/tls/server-ca.pem
+        client_cert: /etc/fbx-custody/tls/client.pem
+        client_key: /etc/fbx-custody/tls/client.key
+        return_content: true
+        timeout: 10
+      register: journal
+      check_mode: false
+      changed_when: false
+      failed_when: journal.status != 200 or (journal.content | from_json).launch != custody_journal
+
+    - name: The AWS CLI, pinned by SHA-256
+      ansible.builtin.get_url:
+        url: "{{ aws_cli_url }}"
+        dest: "/var/cache/fbx/{{ aws_cli_url | basename }}"
+        checksum: "sha256:{{ aws_cli_sha256 }}"
+        mode: "0644"
+
+    - name: The AWS CLI is unpacked
+      ansible.builtin.unarchive:
+        src: "/var/cache/fbx/{{ aws_cli_url | basename }}"
+        dest: /var/cache/fbx
+        remote_src: true
+        creates: /var/cache/fbx/aws/install
+
+    - name: The AWS CLI is installed for the custody unit alone
+      ansible.builtin.command:
+        argv: [/var/cache/fbx/aws/install, -i, /usr/local/lib/fbx/aws-cli, -b, /usr/local/lib/fbx/aws-cli/bin]
+        creates: /usr/local/lib/fbx/aws-cli/bin/aws
+
+    - name: The image, by digest, is on this host
+      ansible.builtin.command:
+        argv: [docker, image, inspect, --format, "{{ '{{.Id}}' }}", "{{ custody_image }}"]
+      register: present
+      failed_when: false
+      changed_when: false
+      check_mode: false
+
+    - name: The image is pulled by digest from ECR, the login kept in a throwaway directory
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: |
+          set -euo pipefail
+          shopt -s inherit_errexit
+          umask 077
+          config="$(mktemp -d)"
+          trap 'rm -rf "$config"' EXIT
+          "{{ custody_aws }}" ecr get-login-password --region "{{ aws_region }}" | DOCKER_CONFIG="$config" docker login --username AWS --password-stdin "{{ registry }}" > /dev/null
+          DOCKER_CONFIG="$config" docker pull --quiet "{{ custody_image }}"
+      when: present.rc != 0
+
+    - name: The passphrase helper
+      ansible.builtin.copy:
+        src: custody-passphrase
+        dest: /usr/local/lib/fbx/custody-passphrase
+        mode: "0755"
+      notify: Restart fbx-custody
+
+    - name: The service's settings, public values only
+      ansible.builtin.template:
+        src: service.env.j2
+        dest: /etc/fbx-custody/service.env
+        owner: root
+        group: root
+        mode: "0644"
+      notify: Restart fbx-custody
+
+    - name: The service's unit
+      ansible.builtin.template:
+        src: fbx-custody.service.j2
+        dest: /etc/systemd/system/fbx-custody.service
+        mode: "0644"
+      vars:
+        custody_uid: "{{ ansible_facts.getent_passwd[custody_user][1] }}"
+        custody_gid: "{{ ansible_facts.getent_passwd[custody_user][2] }}"
+        node_gid: "{{ ansible_facts.getent_group[node_user][1] }}"
+      notify: Restart fbx-custody
+
+    - name: The custody service runs at boot
+      ansible.builtin.systemd_service:
+        name: fbx-custody
+        enabled: true
+        state: started
+        daemon_reload: true
+
+  handlers:
+    - name: Restart fbx-custody
+      ansible.builtin.systemd_service:
+        name: fbx-custody
+        state: restarted
+        daemon_reload: true

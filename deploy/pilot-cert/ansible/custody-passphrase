@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+set -euo pipefail
+shopt -s inherit_errexit
+umask 077
+usage="usage: custody-passphrase clear | fetch <aws> <region> <parameter> <user> | check <rpc port> <cookie> <wallet>"
+dir=/run/fbx-custody
+file="$dir/passphrase"
+case "${1:-}" in
+  clear)
+    [ "$#" = 1 ] || { echo "$usage" >&2; exit 2; }
+    left="$(docker ps -aq --filter 'name=^fbx-custody$')"
+    if [ -n "$left" ]; then
+      if ! docker rm --force "$left" > /dev/null 2>&1 && [ -n "$(docker ps -aq --filter "id=$left")" ]; then
+        echo "refused: the container fbx-custody this unit left, $left, cannot be removed" >&2
+        exit 1
+      fi
+      for _ in $(seq 1 30); do
+        [ -n "$(docker ps -aq --filter 'name=^fbx-custody$')" ] || break
+        sleep 1
+      done
+      [ -z "$(docker ps -aq --filter 'name=^fbx-custody$')" ] || { echo "refused: the container fbx-custody is still there 30 s after its removal" >&2; exit 1; }
+      echo "removed the container fbx-custody this unit left, $left"
+    fi
+    ;;
+  fetch)
+    [ "$#" = 5 ] || { echo "$usage" >&2; exit 2; }
+    aws="$2" region="$3" parameter="$4" user="$5"
+    [ "$(stat -c '%U %G %a' "$dir")" = "$user $user 700" ] || { echo "refused: $dir is not $user's with mode 0700" >&2; exit 1; }
+    tmp="$(mktemp "$dir/.passphrase.XXXXXX")"
+    trap 'rm -f "$tmp"' EXIT
+    "$aws" ssm get-parameter --region "$region" --name "$parameter" --with-decryption --query Parameter.Value --output text > "$tmp"
+    { [ "$(wc -l < "$tmp")" = 1 ] && [ "$(wc -c < "$tmp")" -gt 16 ]; } || { echo "refused: the parameter $parameter is not one line of at least 16 characters" >&2; exit 1; }
+    chown "$user:$user" "$tmp"
+    chmod 0400 "$tmp"
+    mv -f "$tmp" "$file"
+    trap - EXIT
+    ;;
+  check)
+    [ "$#" = 4 ] || { echo "$usage" >&2; exit 2; }
+    port="$2" cookie="$3" wallet="$4"
+    [ -f "$file" ] || { echo "refused: $file is missing" >&2; exit 1; }
+    cli=(/usr/local/bin/bitcoin-cli -rpcconnect=127.0.0.1 "-rpcport=$port" "-rpccookiefile=$cookie" "-rpcwallet=$wallet")
+    set +e
+    "${cli[@]}" -stdinwalletpassphrase walletpassphrase 1 < "$file" > /dev/null
+    opened=$?
+    "${cli[@]}" walletlock > /dev/null
+    locked=$?
+    set -e
+    until="$("${cli[@]}" getwalletinfo | python3 -I -c 'import json, sys; print(json.load(sys.stdin).get("unlocked_until"))')"
+    [ "$opened" = 0 ] || { echo "refused: the passphrase does not open the wallet $wallet (walletpassphrase exited $opened)" >&2; exit 1; }
+    { [ "$locked" = 0 ] && [ "$until" = 0 ]; } || { echo "refused: the wallet $wallet is not locked again (walletlock exited $locked, unlocked_until $until)" >&2; exit 1; }
+    echo "the passphrase opens the wallet $wallet, which is locked again"
+    ;;
+  *) echo "$usage" >&2; exit 2 ;;
+esac
