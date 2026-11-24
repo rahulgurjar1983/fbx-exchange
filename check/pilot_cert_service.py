@@ -698,7 +698,8 @@ def peers_and_explorer(box):
     deadline = time.monotonic() + BOUND_S
     while time.monotonic() < deadline:
         if json.loads(box.cli("getnetworkinfo").stdout).get("connections", 0) >= 4 and \
-                box.sh(f"python3 -I -c \"import urllib.request as u; u.urlopen('{EXPLORER_URL}', timeout=2)\"", check=False).returncode == 0:
+                box.sh(f"python3 -I -c \"import socket, urllib.request as u; idle = socket.create_connection(('127.0.0.1', {EXPLORER_PORT})); "
+                       f"u.urlopen('{EXPLORER_URL}', timeout=2); idle.close()\"", check=False).returncode == 0:
             return True
         time.sleep(1)
     return False
