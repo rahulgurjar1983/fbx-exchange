@@ -187,6 +187,8 @@ notes = {}
 
 
 def fail(message):
+    for number, name, problems in results:
+        print(f"FAIL {number} {name}: {'; '.join(problems)}" if problems else f"PASS {number} {name}")
     print(f"FAIL: {message}", flush=True)
     sys.exit(1)
 
