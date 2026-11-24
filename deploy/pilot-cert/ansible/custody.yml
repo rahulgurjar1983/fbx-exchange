@@ -85,9 +85,20 @@
       loop:
         - { path: /etc/fbx-custody, mode: "0755" }
         - { path: /etc/fbx-custody/tls, mode: "0755" }
-        - { path: /var/log/fbx-custody, mode: "0750" }
+        - { path: /var/log/fbx-custody, mode: "0755" }
         - { path: /usr/local/lib/fbx, mode: "0755" }
         - { path: /var/cache/fbx, mode: "0755" }
+
+    - name: The logs the CloudWatch agent ships hold public lines only (S5.5) and are readable by its user
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: touch
+        owner: root
+        group: root
+        mode: "0644"
+        access_time: preserve
+        modification_time: preserve
+      loop: "{{ custody_shipped_logs }}"
 
     - name: The certificates and the client key W5 installed are there
       ansible.builtin.stat:
@@ -190,6 +201,38 @@
         node_gid: "{{ ansible_facts.getent_group[node_user][1] }}"
       notify: Restart fbx-custody
 
+    - name: The health line and the unlock probe
+      ansible.builtin.copy:
+        src: custody-health
+        dest: /usr/local/lib/fbx/custody-health
+        mode: "0755"
+
+    - name: The health and probe units
+      ansible.builtin.template:
+        src: "{{ item }}.service.j2"
+        dest: "/etc/systemd/system/{{ item }}.service"
+        mode: "0644"
+      loop: [fbx-custody-health, fbx-custody-passphrase]
+
+    - name: Their timers
+      ansible.builtin.copy:
+        src: "{{ item }}.timer"
+        dest: "/etc/systemd/system/{{ item }}.timer"
+        mode: "0644"
+      loop: [fbx-custody-health, fbx-custody-passphrase]
+
+    - name: The CloudWatch agent's configuration directory
+      ansible.builtin.file:
+        path: /opt/aws/amazon-cloudwatch-agent/etc
+        state: directory
+
+    - name: The CloudWatch agent's custody configuration ships the service, health and probe lines
+      ansible.builtin.template:
+        src: cloudwatch-custody.json.j2
+        dest: /opt/aws/amazon-cloudwatch-agent/etc/fbx-custody.json
+        mode: "0644"
+      notify: Append the CloudWatch agent's custody configuration
+
     - name: The custody service runs at boot
       ansible.builtin.systemd_service:
         name: fbx-custody
@@ -197,7 +240,20 @@
         state: started
         daemon_reload: true
 
+    - name: The health line every minute and the unlock probe every 15 minutes
+      ansible.builtin.systemd_service:
+        name: "{{ item }}.timer"
+        enabled: true
+        state: started
+        daemon_reload: true
+      loop: [fbx-custody-health, fbx-custody-passphrase]
+
   handlers:
+    - name: Append the CloudWatch agent's custody configuration
+      ansible.builtin.command:
+        cmd: /opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl -a append-config -m ec2 -c file:/opt/aws/amazon-cloudwatch-agent/etc/fbx-custody.json -s
+      tags: [cloudwatch]
+
     - name: Restart fbx-custody
       ansible.builtin.systemd_service:
         name: fbx-custody

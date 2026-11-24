@@ -1,0 +1,17 @@
+{
+  "logs": {
+    "logs_collected": {
+      "files": {
+        "collect_list": [
+{% for file in custody_shipped_logs %}
+          {
+            "file_path": "{{ file }}",
+            "log_group_name": "{{ custody_log_group }}",
+            "log_stream_name": "{instance_id}"
+          }{{ "," if not loop.last else "" }}
+{% endfor %}
+        ]
+      }
+    }
+  }
+}

@@ -2,7 +2,7 @@
 set -euo pipefail
 shopt -s inherit_errexit
 umask 077
-usage="usage: custody-passphrase clear | fetch <aws> <region> <parameter> <user> | check <rpc port> <cookie> <wallet>"
+usage="usage: custody-passphrase clear | fetch <aws> <region> <parameter> <user> | check <rpc port> <cookie> <wallet> | probe <rpc port> <cookie> <wallet>"
 dir=/run/fbx-custody
 file="$dir/passphrase"
 case "${1:-}" in
@@ -50,6 +50,25 @@ case "${1:-}" in
     [ "$opened" = 0 ] || { echo "refused: the passphrase does not open the wallet $wallet (walletpassphrase exited $opened)" >&2; exit 1; }
     { [ "$locked" = 0 ] && [ "$until" = 0 ]; } || { echo "refused: the wallet $wallet is not locked again (walletlock exited $locked, unlocked_until $until)" >&2; exit 1; }
     echo "the passphrase opens the wallet $wallet, which is locked again"
+    ;;
+  probe)
+    [ "$#" = 4 ] || { echo "$usage" >&2; exit 2; }
+    port="$2" cookie="$3" wallet="$4"
+    out=/var/log/fbx-custody/unlock.jsonl
+    cli=(/usr/local/bin/bitcoin-cli -rpcconnect=127.0.0.1 "-rpcport=$port" "-rpccookiefile=$cookie" "-rpcwallet=$wallet")
+    unlock=0
+    if [ -f "$file" ]; then
+      set +e
+      "${cli[@]}" -stdinwalletpassphrase walletpassphrase 1 < "$file" > /dev/null 2>&1
+      opened=$?
+      "${cli[@]}" walletlock > /dev/null 2>&1
+      locked=$?
+      until="$("${cli[@]}" getwalletinfo 2> /dev/null | python3 -I -c 'import json, sys; print(json.load(sys.stdin).get("unlocked_until"))' 2> /dev/null)"
+      set -e
+      { [ "$opened" = 0 ] && [ "$locked" = 0 ] && [ "$until" = 0 ]; } && unlock=1
+    fi
+    printf '{"time":%s,"unlock":%s}\n' "$(date +%s)" "$unlock" >> "$out"
+    [ "$unlock" = 1 ] || { echo "the passphrase in $file did not open the wallet $wallet and leave it locked" >&2; exit 1; }
     ;;
   *) echo "$usage" >&2; exit 2 ;;
 esac

@@ -21,5 +21,12 @@
   "custody_aws": "/usr/local/lib/fbx/aws-cli/bin/aws",
   "aws_cli_url": "https://awscli.amazonaws.com/awscli-exe-linux-x86_64-2.40.0.zip",
   "aws_cli_sha256": "4a6d34150060a6bc30160ef1f66e536db64674797bbb582044f93bb9c6e299e7",
-  "pilot_account": "688090942172"
+  "pilot_account": "688090942172",
+  "custody_explorer_url": "https://mempool.space/testnet4/api/blocks/tip/height",
+  "custody_log_group": "fbx-pilot-cert-custody-service",
+  "custody_shipped_logs": [
+    "/var/log/fbx-custody/service.log",
+    "/var/log/fbx-custody/health.jsonl",
+    "/var/log/fbx-custody/unlock.jsonl"
+  ]
 }
