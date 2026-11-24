@@ -176,7 +176,7 @@ with open(out + ".tmp", "w") as f:
 
 restore() {
   local ciphertext="$1" identity="$2" record="$3" out="$4"
-  for tool in age bitcoind bitcoin-cli python3 sha256sum stat; do command -v "$tool" > /dev/null || stop "$tool is required"; done
+  for tool in age bitcoind bitcoin-cli findmnt python3 sha256sum stat; do command -v "$tool" > /dev/null || stop "$tool is required"; done
   for path in "$ciphertext" "$identity" "$record"; do [ -f "$path" ] || stop "$path is missing"; done
   local port memory kind
   chain="$(json 'print(v["chain"])' < "$record")"
@@ -185,12 +185,19 @@ restore() {
   [ -d "$memory" ] || stop "the memory folder $memory is missing; set XDG_RUNTIME_DIR to a tmpfs folder"
   kind="$(stat -f -c %T "$memory")"
   [[ "$kind" =~ ^(tmpfs|ramfs)$ ]] || stop "$memory is on $kind, not memory-backed (tmpfs or ramfs); the throwaway wallet must not reach a disk"
+  ulimit -c 0
+  [ "$(ulimit -c)" = 0 ] || stop "the core file limit is $(ulimit -c), not 0; a crash could write the decrypted keys to a disk"
+  noswap() { [[ ",$(findmnt -n -o OPTIONS --target "$1")," == *,noswap,* ]]; }
+  if [ -n "$(tail -n +2 /proc/swaps)" ] && ! noswap "$memory"; then
+    stop "swap is active and $memory's tmpfs is not mounted noswap, so its pages may reach the swap device; mount one (sudo mount -t tmpfs -o noswap,size=512m,mode=0700,uid=\$(id -u) tmpfs <dir>) and set XDG_RUNTIME_DIR to it"
+  fi
   port="$(python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
   work="$(mktemp -d -p "$memory" fbx-restore.XXXXXX)"
   rcli=(bitcoin-cli "-datadir=$work" "-chain=$chain" "-rpcport=$port")
   trap '"${rcli[@]}" stop > /dev/null 2>&1; for _ in $(seq 1 60); do [ -e "$work/bitcoind.pid" ] || [ -e "$work/$chain/bitcoind.pid" ] || break; sleep 1; done; rm -rf "$work"' EXIT
   kind="$(stat -f -c %T "$work")"
   [[ "$kind" =~ ^(tmpfs|ramfs)$ ]] || stop "$work is on $kind, not memory-backed (tmpfs or ramfs)"
+  if [ -n "$(tail -n +2 /proc/swaps)" ] && ! noswap "$work"; then stop "swap is active and $work is not on a noswap tmpfs"; fi
   bitcoind "-datadir=$work" "-chain=$chain" -connect=0 -listen=0 -server=1 "-rpcport=$port" -rpcbind=127.0.0.1 -rpcallowip=127.0.0.1 -daemonwait > /dev/null
   install -m 0600 "$ciphertext" "$work/backup.age"
   "${rcli[@]}" -rpcwait -rpcwaittimeout=120 -named createwallet wallet_name=fbx-restore blank=true > /dev/null
