@@ -45,6 +45,8 @@ DISK_RUNTIME = "/var/lib/fbx-test/disk-runtime"
 SPY = "/var/lib/fbx-test/spy"
 SYNC_SPY = "/var/lib/fbx-test/sync-spy"
 SYNC_LOG = "/var/lib/fbx-test/sync.log"
+SWAPPABLE = "/var/lib/fbx-test/swappable"
+CORE_LOG = "/var/lib/fbx-test/core-limits"
 SWAP_FLAG = "/var/lib/fbx-test/swap-backup"
 BACKUP_ORIG = "/var/lib/fbx-test/backup.orig"
 MARKER = "/var/lib/fbx-test/restore-marker"
@@ -517,7 +519,7 @@ def scan_after(box):
 
 
 def restore_run(box, evidence, out, runtime=MEM):
-    return wallet_run(box, "restore", BACKUP, AGE_KEY, evidence, out, env=f"XDG_RUNTIME_DIR={runtime} PATH={SPY}:$PATH ")
+    return wallet_run(box, "restore", BACKUP, AGE_KEY, evidence, out, env=f"ulimit -c unlimited && XDG_RUNTIME_DIR={runtime} PATH={SPY}:$PATH ")
 
 
 def s5_7(box, recipient):
@@ -527,13 +529,18 @@ def s5_7(box, recipient):
     head = box.sh(f"head -c 21 {BACKUP}; echo; stat -c '%a %U' {BACKUP}", check=False).stdout.splitlines()
     if head != ["age-encryption.org/v1", "400 root"]:
         problems.append(f"the backup begins and is held as {head}, not age-encryption.org/v1 at 400 root")
-    box.sh(f"mkdir -p {MEM} {KEYS} {SPY} {DISK_RUNTIME} && mountpoint -q {MEM} || mount -t tmpfs -o size=512m,mode=0700 tmpfs {MEM}")
+    box.sh(f"mkdir -p {MEM} {KEYS} {SPY} {DISK_RUNTIME} {SWAPPABLE} && mountpoint -q {MEM} || mount -t tmpfs -o noswap,size=512m,mode=0700 tmpfs {MEM}")
+    box.sh(f"mountpoint -q {SWAPPABLE} || mount -t tmpfs -o size=512m,mode=0700 tmpfs {SWAPPABLE}")
     box.sh(f"mountpoint -q {KEYS} || mount -t tmpfs -o size=1m,mode=0700 tmpfs {KEYS}")
     box.sh("cat > /usr/local/sbin/fbx-test-keyscan", stdin=KEY_SCAN)
     box.sh(f"cat > /usr/local/sbin/fbx-test-keysecrets", stdin=KEY_SECRETS)
     box.sh(f"age -d -i {AGE_KEY} {BACKUP} | python3 -I /usr/local/sbin/fbx-test-keysecrets > {SECRETS}")
     box.sh(f"cat > {SPY}/bitcoin-cli && chmod 755 {SPY}/bitcoin-cli", stdin=f"""#!/bin/sh
 case "$*" in *listdescriptors*) python3 -I /usr/local/sbin/fbx-test-keyscan {MARKER} {SECRETS} {DURING}
+  for a in "$@"; do case "$a" in -datadir=*) d="${{a#-datadir=}}" ;; esac; done
+  pid="$(cat "$d/regtest/bitcoind.pid" "$d/bitcoind.pid" 2>/dev/null | head -n 1)"
+  echo "spy $(grep '^Max core file size' /proc/$$/limits | tr -s ' ')" >> {CORE_LOG}
+  echo "bitcoind $(grep '^Max core file size' /proc/$pid/limits | tr -s ' ')" >> {CORE_LOG}
   if [ -e {SWAP_FLAG} ]; then rm -f {SWAP_FLAG}; cp -p {BACKUP} {BACKUP_ORIG}; chmod 0600 {BACKUP}; printf x >> {BACKUP}; chmod 0400 {BACKUP}; fi ;;
 esac
 exec /usr/local/bin/bitcoin-cli "$@"
@@ -553,9 +560,19 @@ exec /usr/local/bin/bitcoin-cli "$@"
     rc, out = restore_run(box, EVIDENCE, RESTORED, runtime=DISK_RUNTIME)
     if rc == 0 or "not memory-backed" not in out or box.sh(f"ls -A {DISK_RUNTIME}").stdout.strip() or box.exists(RESTORED):
         problems.append(f"a restore whose datadir would be on a disk ({DISK_RUNTIME}) exited {rc}, not a refusal before any node: {out[-500:]}")
+    swaps = box.sh("tail -n +2 /proc/swaps | grep -c . || true", check=False).stdout.strip()
+    if swaps in ("", "0"):
+        problems.append("this host has no active swap, so a drill on a swappable tmpfs cannot be shown refused; run S5.7 on a host with swap")
+    rc, out = restore_run(box, EVIDENCE, RESTORED, runtime=SWAPPABLE)
+    if rc == 0 or "noswap" not in out or box.sh(f"ls -A {SWAPPABLE}").stdout.strip() or box.exists(RESTORED):
+        problems.append(f"with swap active, a restore on a tmpfs without noswap ({SWAPPABLE}) exited {rc}, not a refusal before any node: {out[-500:]}")
+    box.sh(f"rm -f {CORE_LOG}")
     rc, out = restore_run(box, EVIDENCE, RESTORED)
     if rc != 0 or "restore-verified: " not in out:
         problems.append(f"the restore drill exited {rc}: {out[-800:]}")
+    cores = box.sh(f"cat {CORE_LOG}", check=False).stdout.splitlines()
+    if len(cores) != 2 or any(line.split()[-3:-1] != ["0", "0"] for line in cores):
+        problems.append(f"the drill's processes under a caller with ulimit -c unlimited have the core limits {cores}, not 0 soft and hard for the drill and its node")
     during = scans(box)
     if not during or any(not x.get("scanned") for x in during):
         problems.append(f"no key scan ran while the drill's node held the restored wallet: {during}")
