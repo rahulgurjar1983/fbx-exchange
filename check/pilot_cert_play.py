@@ -55,6 +55,8 @@ USER = "bitcoin-testnet4"
 LABEL = "fbx-cert-data"
 DISK_NODES = re.compile(r"^(sd|hd|vd|xvd|nvme|mmcblk|md|dm-|nbd|zram|sr)")
 BOUND_S = 120
+AWS_CLI = "/usr/local/lib/fbx/aws-cli"
+OTHER_ZIP = "/var/lib/fbx-test/awscli-exe-linux-x86_64-other.zip"
 results = []
 
 
@@ -133,6 +135,9 @@ class Host:
         if hashlib.sha256(verify.read_bytes()).hexdigest() != pins["verify_py_sha256"]:
             fail(f"{verify} does not have the pinned SHA-256")
         docker("cp", "-L", str(verify), f"{self.name}:/opt/fbx/verify.py")
+        cert = json.loads((ROOT / "deploy" / "pilot-cert" / "ansible" / "cert.json").read_text())
+        aws_zip = cert["aws_cli_url"].rsplit("/", 1)[1]
+        docker("cp", "-L", str(fetch(cert["aws_cli_url"], aws_zip)), f"{self.name}:/var/cache/fbx/{aws_zip}")
         fake_aws = (
             "#!/bin/sh\n"
             "echo \"aws $*\" >> /var/lib/fbx-test/aws.calls\n"
@@ -177,10 +182,10 @@ class Host:
         r = self.sh(f"head -c 8M {loop} | sha256sum; blkid -p -o export {loop} || true")
         return r.stdout
 
-    def play(self, volume_id, attached, connect="0", imds=INSTANCE, tags=None):
+    def play(self, volume_id, attached, connect="0", imds=INSTANCE, tags=None, extra=None):
         self.sh("cat > /etc/fbx-test/attached", stdin=json.dumps(attached))
         self.sh("cat > /etc/fbx-test/imds-id", stdin=imds + "\n")
-        extra = {"data_volume_id": volume_id, "cert_instance_id": INSTANCE}
+        extra = {"data_volume_id": volume_id, "cert_instance_id": INSTANCE, **(extra or {})}
         if connect is not None:
             extra["bitcoin_connect"] = connect
         limit = ["--tags", tags] if tags else ["--skip-tags", "timesync,cloudwatch"]
@@ -369,6 +374,48 @@ def cookie_only(host):
     check("N.2", "cookie_is_group_readable_and_nothing_else_is", problems)
 
 
+def failed_task(out):
+    task = None
+    for line in out.splitlines():
+        m = re.match(r"^TASK \[(.*)\]", line)
+        if m:
+            task = m.group(1)
+        elif line.startswith("fatal:"):
+            return task
+    return None
+
+
+def aws_cli(host, first_ok):
+    problems = []
+    if not first_ok:
+        check("N.7", "the_node_play_installs_the_pinned_aws_cli", ["the first right run failed, so nothing was installed"])
+        return
+    cert = json.loads((ROOT / "deploy" / "pilot-cert" / "ansible" / "cert.json").read_text())
+    version = host.sh(f"{AWS_CLI}/bin/aws --version", check=False)
+    if version.returncode != 0 or not version.stdout.startswith("aws-cli/2.40.0 "):
+        problems.append(f"{AWS_CLI}/bin/aws --version gave {(version.stdout + version.stderr).strip()[:300]!r}, not aws-cli/2.40.0")
+    zip_sha = host.sh(f"sha256sum /var/cache/fbx/{cert['aws_cli_url'].rsplit('/', 1)[1]}", check=False).stdout.split()[:1]
+    if zip_sha != [cert["aws_cli_sha256"]]:
+        problems.append(f"the AWS CLI zip on the host has SHA-256 {zip_sha}, not the pinned {cert['aws_cli_sha256']}")
+    owners = host.sh(f"find {AWS_CLI} ! -type l \\( ! -user root -o -perm /022 \\) -print | head -n 5", check=False).stdout.split()
+    if owners:
+        problems.append(f"files under {AWS_CLI} are not root's alone or are writable by others: {owners}")
+    host.sh(f"python3 -I -c 'import sys, zipfile; z = zipfile.ZipFile(sys.argv[1], \"w\"); z.writestr(\"aws/install\", \"#!/bin/sh\\nexit 0\\n\"); z.close()' {OTHER_ZIP}")
+    other_sha = host.sh(f"sha256sum {OTHER_ZIP}").stdout.split()[0]
+    before = host.sh(f"find {AWS_CLI} /var/cache/fbx -xdev -printf '%p %s %T@\\n' | sort | sha256sum").stdout
+    rc, out = host.play(volume(5), [INSTANCE], extra={"aws_cli_url": f"file://{OTHER_ZIP}"})
+    if rc == 0:
+        problems.append("the play exited 0 with an AWS CLI zip of another SHA-256")
+    failed = failed_task(out)
+    if failed is None or "pinned by SHA-256" not in failed or "AWS CLI" not in failed:
+        problems.append(f"the play did not stop at the AWS CLI's SHA-256 check: {out[-800:]}")
+    if host.sh(f"find {AWS_CLI} /var/cache/fbx -xdev -printf '%p %s %T@\\n' | sort | sha256sum").stdout != before:
+        problems.append(f"a refused zip changed {AWS_CLI} or /var/cache/fbx")
+    if host.sh(f"ls -d /var/cache/fbx/aws-cli-{other_sha}", check=False).returncode == 0:
+        problems.append("a zip of another SHA-256 was unpacked")
+    check("N.7", "the_node_play_installs_the_pinned_aws_cli", problems)
+
+
 def second_run(host, first_ok):
     problems = []
     if not first_ok:
@@ -411,6 +458,7 @@ def main():
             check("N.1", "node_listens_only_on_loopback_48332", ["the right volume case failed, so no node ran"])
             check("N.2", "cookie_is_group_readable_and_nothing_else_is", ["the right volume case failed, so no node ran"])
         second_run(host, ok)
+        aws_cli(host, ok)
         replaced_node(host)
     finally:
         if host is not None:
@@ -427,7 +475,7 @@ def main():
             print(f"FAIL {number} {name}: {'; '.join(problems)}")
         else:
             print(f"PASS {number} {name}")
-    want = {"N.1", "N.2", "N.3", "N.5", "N.6"}
+    want = {"N.1", "N.2", "N.3", "N.5", "N.6", "N.7"}
     if failed or {number for number, _, _ in results} != want or len({name for _, name, _ in results}) != len(results):
         sys.exit(1)
 
