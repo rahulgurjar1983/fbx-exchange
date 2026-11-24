@@ -181,36 +181,53 @@ def pending_address(t):
         page = ctx.new_page()
         page.set_default_timeout(b.WAIT_MS)
         asked = []
-        page.on("request", lambda r: asked.append(r.url) if "/v1/deposit-address" in r.url else None)
+        page.on("request", lambda r: asked.append("address" if "/v1/deposit-address" in r.url else "deposits")
+                if "/v1/deposit-address" in r.url or DEPOSITS_READ.match(r.url) else None)
         page.clock.install()
         steps.append(("page opened", time.monotonic(), None))
         page.goto("/")
         b.heading(page, "Trading")
         region = funds(page)
         expect(region.get_by_text(BEING_MADE, exact=True)).to_be_visible()
-        steps.append(("being made shown", time.monotonic(), page.evaluate("Date.now()")))
+        start = page.evaluate("Date.now()")
+        steps.append(("being made shown", time.monotonic(), start))
         if region.get_by_text(NOT_READY, exact=True).count():
             b.fail("the address is called not ready before 2 minutes")
-        page.clock.run_for(ADDRESS_WAIT_MS - 10_000)
-        steps.append(("ran the clock 110 s", time.monotonic(), page.evaluate("Date.now()")))
-        page.wait_for_timeout(500)
+        page.clock.set_system_time((start + ADDRESS_WAIT_MS - 10_000) / 1000)
+        rendered_after(page, asked, len(asked))
+        steps.append(("a pending address was read and shown after the clock moved 110 s", time.monotonic(), page.evaluate("Date.now()")))
+        if not ADDRESS_WAIT_MS - 10_000 <= page.evaluate("Date.now()") - start < ADDRESS_WAIT_MS:
+            b.fail(f"the page's clock reads {page.evaluate('Date.now()')}, not between 110 s and 120 s after {start}")
         if region.get_by_text(NOT_READY, exact=True).count():
             b.fail("the address is called not ready before 2 minutes passed on the page's clock")
-        page.clock.run_for(15_000)
-        steps.append(("ran the clock 15 s more", time.monotonic(), page.evaluate("Date.now()")))
+        page.clock.set_system_time((start + ADDRESS_WAIT_MS + 5_000) / 1000)
+        steps.append(("moved the clock to 125 s", time.monotonic(), page.evaluate("Date.now()")))
+        if not 0 <= page.evaluate("Date.now()") - start - ADDRESS_WAIT_MS - 5_000 < ADDRESS_WAIT_MS:
+            b.fail(f"the page's clock reads {page.evaluate('Date.now()')}, not 125 s after {start}")
         expect(region.get_by_text(NOT_READY, exact=True)).to_be_visible()
         expect(region.get_by_text(BEING_MADE, exact=True)).to_be_visible()
-        before = len(asked)
+        before = asked.count("address")
         deadline = time.monotonic() + 20
-        while len(asked) < before + 2:
+        while asked.count("address") < before + 2:
             if time.monotonic() > deadline:
-                b.fail(f"the page stopped reading a pending address: {len(asked) - before} reads in 20 s after it said not ready")
+                b.fail(f"the page stopped reading a pending address: {asked.count('address') - before} reads in 20 s after it said not ready")
             page.wait_for_timeout(200)
     except BaseException:
         pending_explain(ctx, seen, steps)
         raise
     finally:
         ctx.close()
+
+
+def rendered_after(page, asked, mark):
+    deadline = time.monotonic() + b.WAIT_MS / 1000
+    while True:
+        later = asked[mark:]
+        if "address" in later and "deposits" in later[later.index("address"):]:
+            return
+        if time.monotonic() > deadline:
+            b.fail(f"no pending address read was shown within {b.WAIT_MS} ms after the page's clock moved: {later}")
+        page.wait_for_timeout(200)
 
 
 def pending_explain(ctx, seen, steps):
