@@ -1,19 +1,45 @@
 #!/usr/bin/env bash
 set -euo pipefail
 umask 077
+for variable in $(compgen -e); do
+  case "$variable" in
+    ANSIBLE_*) echo "refused: $variable is set; pilot-play.sh takes no Ansible settings from the environment, unset it" >&2; exit 2 ;;
+  esac
+done
 for tool in ansible-playbook aws cat date git mktemp ssh tee terraform wc; do command -v "$tool" >/dev/null || { echo "$tool is required" >&2; exit 1; }; done
-commit="${1:?usage: deploy/aws/pilot-play.sh <commit> [invites_enforced|totp_enabled|seal_interval_ms|session_lifespan=<value>]...}"
+commit="${1:?usage: deploy/aws/pilot-play.sh <commit> [invites_enforced|totp_enabled|seal_interval_ms|session_lifespan=<value>]... [custody_leaf_keys=<hex>[,<hex>]... operator_leaf_keys=<hex>[,<hex>]...]}"
 shift
 breaks=()
+custody_keys=""
+operator_keys=""
+invites_off=false
+leaf_keys='^[0-9a-f]{64}(,[0-9a-f]{64})*$'
 for setting in "$@"; do
   case "$setting" in
-    invites_enforced=true | invites_enforced=false | totp_enabled=true | totp_enabled=false) ;;
+    custody_leaf_keys=* | operator_leaf_keys=*)
+      list="${setting#*=}"
+      [[ "$list" =~ $leaf_keys ]] || { echo "${setting%%=*} takes comma-separated SHA-256 digests, 64 lowercase hex digits each" >&2; exit 1; }
+      if [ "${setting%%=*}" = custody_leaf_keys ]; then
+        [ -z "$custody_keys" ] || { echo "custody_leaf_keys is given twice" >&2; exit 1; }
+        custody_keys="$list"
+      else
+        [ -z "$operator_keys" ] || { echo "operator_leaf_keys is given twice" >&2; exit 1; }
+        operator_keys="$list"
+      fi
+      continue
+      ;;
+    invites_enforced=false) invites_off=true ;;
+    invites_enforced=true | totp_enabled=true | totp_enabled=false) ;;
     seal_interval_ms=[1-9]*) [[ "$setting" =~ ^seal_interval_ms=[1-9][0-9]*$ ]] || { echo "seal_interval_ms takes a whole number" >&2; exit 1; } ;;
     session_lifespan=[1-9]*) [[ "$setting" =~ ^session_lifespan=[1-9][0-9]*[mh]$ ]] || { echo "session_lifespan takes minutes or hours, as 2m or 24h" >&2; exit 1; } ;;
-    *) echo "pilot-play.sh takes only invites_enforced, totp_enabled, seal_interval_ms and session_lifespan after the commit, not $setting" >&2; exit 1 ;;
+    *) echo "pilot-play.sh takes only invites_enforced, totp_enabled, seal_interval_ms, session_lifespan, custody_leaf_keys and operator_leaf_keys after the commit, not $setting" >&2; exit 1 ;;
   esac
   breaks+=(-e "$setting")
 done
+if [ -n "$custody_keys$operator_keys" ]; then
+  [ -n "$custody_keys" ] && [ -n "$operator_keys" ] || { echo "custody_leaf_keys and operator_leaf_keys come together: the custody overlay needs both listeners' lists" >&2; exit 1; }
+  [ "$invites_off" = false ] || { echo "custody_leaf_keys refuses invites_enforced=false: both drop-ins set the unit's ExecStart" >&2; exit 1; }
+fi
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 pilot_account=688090942172
 account="$(aws sts get-caller-identity --query Account --output text)"
@@ -36,6 +62,12 @@ test_bucket="$(output test_bucket)"
 exchange="$(aws ec2 describe-instances --region "$primary_region" --filters Name=tag:Name,Values=fbx-pilot-exchange Name=instance-state-name,Values=running --query 'Reservations[].Instances[].InstanceId' --output text)"
 [ "$(wc -w <<<"$exchange")" = 1 ] || { echo "not one running exchange host: $exchange" >&2; exit 1; }
 exchange_ip="$(aws ec2 describe-instances --region "$primary_region" --instance-ids "$exchange" --query 'Reservations[0].Instances[0].PublicIpAddress' --output text)"
+custody=()
+if [ -n "$custody_keys" ]; then
+  private_ip="$(aws ec2 describe-instances --region "$primary_region" --instance-ids "$exchange" --query 'Reservations[0].Instances[0].PrivateIpAddress' --output text)"
+  [[ "$private_ip" =~ ^172\.31\.[0-9]{1,3}\.[0-9]{1,3}$ ]] || { echo "refused: the exchange host's private address is '$private_ip', not in 172.31.0.0/16" >&2; exit 1; }
+  custody=(-e "{\"custody_listeners\":{\"private_ip\":\"$private_ip\",\"custody_leaf_keys\":\"$custody_keys\",\"operator_leaf_keys\":\"$operator_keys\"}}")
+fi
 exchange_known="$config/pilot-exchange-known_hosts"
 "$here/host-key.sh" "$exchange_ip" "$exchange" "$exchange_known" "$primary_region"
 known="$config/pilot-known_hosts"
@@ -62,11 +94,14 @@ for service in exchange minio chrony front; do
   images="$images\"fbx-$service\":\"$registry/fbx-$service@$digest\","
 done
 images="${images%,}}"
-export ANSIBLE_PRIVATE_KEY_FILE="$config/try-host-ssh"
-export ANSIBLE_SSH_ARGS="-o UserKnownHostsFile=$known -o StrictHostKeyChecking=yes -o ControlMaster=auto -o ControlPersist=120s"
-export ANSIBLE_PIPELINING=True
-if [ -n "${FBX_PILOT_SSH_PROXY:-}" ]; then ANSIBLE_SSH_ARGS="$ANSIBLE_SSH_ARGS -o ProxyCommand=\"$FBX_PILOT_SSH_PROXY\""; fi
-export ANSIBLE_HOST_KEY_CHECKING=True
-ansible-playbook -i "$inventory" "$here/ansible/pilot-site.yml" "${breaks[@]}" \
+cfg="$here/ansible/ansible.cfg"
+[ -f "$cfg" ] || { echo "$cfg is missing" >&2; exit 1; }
+ssh_args="-o UserKnownHostsFile=$known -o StrictHostKeyChecking=yes -o ControlMaster=auto -o ControlPersist=120s"
+if [ -n "${FBX_PILOT_SSH_PROXY:-}" ]; then ssh_args="$ssh_args -o ProxyCommand=\"$FBX_PILOT_SSH_PROXY\""; fi
+play=(env -i PATH="$PATH" HOME="$HOME" LANG=C.UTF-8 ANSIBLE_CONFIG="$cfg" ANSIBLE_PRIVATE_KEY_FILE="$config/try-host-ssh" ANSIBLE_SSH_ARGS="$ssh_args")
+for variable in AWS_PROFILE AWS_REGION AWS_DEFAULT_REGION AWS_CONFIG_FILE AWS_SHARED_CREDENTIALS_FILE AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN; do
+  [ -z "${!variable+set}" ] || play+=("$variable=${!variable}")
+done
+"${play[@]}" ansible-playbook -i "$inventory" "$here/ansible/pilot-site.yml" "${breaks[@]}" "${custody[@]}" \
   -e "{\"images\":$images,\"registry\":\"$registry\",\"primary_bucket\":\"$primary_bucket\",\"backup_bucket\":\"$backup_bucket\",\"primary_region\":\"$primary_region\",\"backup_region\":\"$backup_region\",\"aws_account_id\":\"$pilot_account\",\"pilot_domain\":\"$domain\",\"phase\":\"$phase\",\"test_bucket\":\"$test_bucket\",\"invites_file\":\"$config/pilot-invites\",\"smtp_file\":\"$config/pilot-ses-smtp.yml\"}" 2>&1 | tee "$config/pilot-ansible-$(date -u +%Y%m%dT%H%M%SZ).log"
 exit "${PIPESTATUS[0]}"
