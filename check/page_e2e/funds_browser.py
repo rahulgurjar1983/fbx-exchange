@@ -2000,6 +2000,14 @@ LATER_FAILS = """(mode) => {
     };
   }
 }"""
+GEN_FAILS = """(() => {
+  const real = Storage.prototype.getItem;
+  window.__failGen = true;
+  Storage.prototype.getItem = function (k) {
+    if (window.__failGen && String(k).startsWith("fbx-withdrawal-gen:")) throw new DOMException("the counter read failed", "SecurityError");
+    return real.call(this, k);
+  };
+})()"""
 
 
 def sends_nothing_after(t, other, before, what):
@@ -2059,6 +2067,40 @@ def later_read_fails(t):
     resolve_kept(t, DESTS[7], "0.0001")
 
 
+def counter_unreadable(t):
+    page = t.page
+    pace(t, 2)
+    if intent(page, t.account) is not None:
+        b.fail("the counter check needs no stored intent at its start")
+    other = t.ctx.new_page()
+    try:
+        other.add_init_script(GEN_FAILS)
+        other.goto("/")
+        b.heading(other, "Trading")
+        expect(says(other, UNREADABLE)).to_be_visible()
+        region = withdraw(other)
+        shown = (region.get_by_role("button").count(), region.get_by_label(TO_LABEL, exact=True).count())
+        if shown != (0, 0):
+            b.fail(f"a tab that cannot read the counter on load showed {shown[0]} buttons and {shown[1]} address fields")
+    finally:
+        other.close()
+    stored = lost_intent(t, page, DESTS[5], "0.0001")
+    other = t.ctx.new_page()
+    try:
+        other.goto("/")
+        b.heading(other, "Trading")
+        expect(says(other, unknown("0.0001", DESTS[5]))).to_be_visible()
+        before = len(posts(t))
+        other.evaluate(GEN_FAILS)
+        b.write(other, check_button(other))
+        sends_nothing_after(t, other, before, "Check with an unreadable counter")
+        if intent(page, t.account) != stored:
+            b.fail(f"a Check with an unreadable counter changed the intent from {stored} to {intent(page, t.account)}")
+    finally:
+        other.close()
+    resolve_kept(t, DESTS[5], "0.0001")
+
+
 CHECKS = [
     ("deposit_block_says_testnet_coins_have_no_value_and_real_bitcoin_is_lost", deposit_block),
     ("other_btc_and_non_btc_rails_show_not_supported_and_ask_for_no_address", other_rails),
@@ -2108,6 +2150,7 @@ CHECKS = [
     ("a_session_switched_after_the_session_read_or_at_the_csrf_retry_makes_no_withdrawal", session_switch_mid_send),
     ("a_storage_read_failure_keeps_the_intent_and_opens_no_form", storage_unreadable),
     ("a_storage_read_that_fails_after_the_first_one_sends_nothing_on_send_or_check", later_read_fails),
+    ("a_counter_read_that_fails_shows_only_the_unreadable_line_on_load_and_check_sends_nothing", counter_unreadable),
     ("another_accounts_history_with_the_same_client_id_keeps_the_intent", other_history_same_id),
     ("sign_out_clears_the_funds_part_but_keeps_an_unresolved_intent", sign_out_clears),
     ("an_unresolved_intent_survives_sign_out_and_shows_only_to_its_account", only_its_account),
