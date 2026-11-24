@@ -59,6 +59,7 @@ a measured gate for each estimate.
 | 25 | The image's trust | config (fbx-custody 3a-3 "The image's trust", `f9a9903`) | spike 19 item 5 | the image holds no CA store; the node client trusts no TLS root and refuses a node URL that is not `http`; only the exchange client trusts `FBX_CUSTODY_CA` |
 | 26 | The CloudWatch agent's user | config (the pinned agent package 1.300074.1b2005, build 3 p3) | `spikes/22-cloudwatch-agent-user.txt` | the package's `preinst` makes a system group `cwagent` only when `/etc/group` has none, then a system user `cwagent` in it; plan 1x's agent configuration sets `run_as_user` `cwagent` |
 | 27 | Rollback's tools | live (build 3 r3, coreutils 9.4, the slice 5 test host, Ansible core 2.21.2) | `spikes/24-rollback-tools.txt` | `sync FILE DIR` opens each and calls `fsync` on it, a directory included. `systemctl restart` of an active unit with `RefuseManualStart=yes` is refused (non-zero) and leaves it active. `ansible-playbook --list-tasks` prints one `<name>\tTAGS:` line per task |
+| 28 | `systemctl` state words and exits | live (build 3 r4, systemd 255.4-1ubuntu8.18, the slice 5 test host) | `spikes/25-systemctl-states.txt` | `is-enabled`: `enabled`, `enabled-runtime`, `alias`, `static`, `indirect` exit 0; `disabled`, `masked`, `linked` exit 1; a unit not found prints `not-found`, exit 4. `is-active`: `active` exit 0; `inactive`, `failed`, `activating`, `deactivating` exit 3; a unit not found prints `inactive`, exit 4. The rollout accepts these pairs and the man page's other documented ones (`generated`, `transient` 0; `masked-runtime`, `linked-runtime` 1; `reloading` 0) alone |
 
 ## 2. Build or buy
 
@@ -483,7 +484,7 @@ image, the local exchange test environment and a regtest node in place of testne
 | S5.8 | `health_is_zero_for_each_cause` (unit stopped; exchange gone; a stale lease line; node with `setnetworkactive false`; a stale tip from a stub explorer; a certificate 29 days from expiry) | `blocks = headers` alone |
 | S5.9 | `page_alarm_stays_ok_when_quiet_and_fires_on_a_page` (on mock data in `terraform test`, and live in slice 7) | missing data breaching |
 | S5.10 | `unlock_probe_fails_on_a_wrong_passphrase_and_leaves_the_wallet_locked` | no timer |
-| S5.11 | `rollback_touches_only_what_this_rollout_made` (`check/pilot_cert_rollout_selftest.py` on a container host: a unit, a file and a secret file present before W4 to W10 are left or restored byte for byte; a partial rerun does the same; S5.11b-g: a cut journal, W6's play scope, a crash then another actor, a later edit, forged lines, `clean`, review round 3) | rollback by name; each round 3 rule removed alone |
+| S5.11 | `rollback_touches_only_what_this_rollout_made` (`check/pilot_cert_rollout_selftest.py` on a container host: a unit, a file and a secret file present before W4 to W10 are left or restored byte for byte; a partial rerun does the same; S5.11b-g: a cut journal, W6's play scope, a crash then another actor, a later edit, forged lines, `clean`, review round 3; S5.11h-k: a `restored` line without the host's proof, no W step after removed backups, a change between the read and the write, a held lock, a `systemctl` answer outside fact 28, review round 4) | rollback by name; each round 3 and round 4 rule removed alone |
 
 **Slice 6: the smoke** (`check/pilot_custody_smoke.py <origin>`, from the build machine). It uses
 plan 1x's smoke identities and a funder wallet `fbx-smoke-funder` on the testnet4 node (not
@@ -617,6 +618,26 @@ term on the service group (T.5 holds its missing-data rule); its live half stays
   failed one, a **result** line holds each object's resulting state (a file's presence, SHA-256,
   mode, owner and group; a unit's existence, enabled and running state). A crash inside the step
   leaves no result line.
+- **Rollout journal rules (build 3, review round 4).** Before any step the build machine checks
+  the whole journal with the host's own rules (every line's rollout, step, event, fields and time;
+  a malformed line is a refusal naming it). A `restored` line lets a later rollback skip that step
+  and host only when it carries the host's verification digest (the SHA-256 of the rollout id,
+  step, host and each object's compared state, as the host's answer gave it after it read every
+  object back equal to its prior), that digest equals the one computed from the step's prior
+  line, and no line of that W step follows it; otherwise the host is asked again. A `restored`
+  line also records how many secret backups the host removed; once one is above 0, every W step
+  of that rollout id is refused (its priors name backups that are gone): the operator starts a
+  new rollout id. A `systemctl is-enabled` or `is-active` answer counts only as one of the
+  word and exit pairs of fact 28; any other is a refusal. Each host call holds an exclusive
+  `flock` on `/root/fbx-rollout.lock` (root's, 0600, opened without following links) for its
+  whole run, so two rollouts cannot interleave; a held lock is a refusal. Just before it changes
+  an object, rollback reads that object again (a file through the same directory descriptor it
+  then writes or unlinks through; a unit by `systemctl`) and stops for the operator, the object
+  untouched, if it differs from what it classified.
+- **Limit (review round 4).** The host has one operator and no other deployer, so no lock is
+  shared with other writers (an operator's editor, a package upgrade). Between the re-read and
+  the rename or unlink there is still a window of a few system calls in which such a writer's
+  change would be overwritten; the plan accepts it for this pilot.
 - **Revert only the step's own result.** Rollback first reads every object: one equal to its
   prior is left; one equal to a journaled result of that step and host is put back; any other
   (a file another actor made after a crash, a unit someone else started, a later edit) stops that
