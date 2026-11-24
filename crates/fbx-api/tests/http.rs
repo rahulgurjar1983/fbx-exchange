@@ -6236,6 +6236,290 @@ async fn deposit_address_refuses_unknown_and_gas_rails() {
     }
 }
 
+async fn rails_of(s: &Server, nonce: u64) -> (u16, Value) {
+    let key = s.key(A, Scope::Read, &[]).await;
+    s.signed(&key, nonce, "GET", "/v1/rails", &Value::Null)
+        .await
+}
+
+async fn served_rails(writer: Writer, p: Parts) -> Server {
+    Box::pin(serve_writer(
+        p,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        config(),
+        writer,
+    ))
+    .await
+}
+
+fn rail_row(asset: &str, network: &str, minimum: &str, day: &str, exchange: Value) -> Value {
+    json!({
+        "asset": asset,
+        "network": network,
+        "minimum": minimum,
+        "account_day_limit": day,
+        "exchange_day_limit": exchange,
+    })
+}
+
+fn asset_limits_change_call(nonce: u128, asset: Asset, limits: fbx_journal::AssetLimits) -> Value {
+    let event = CustodyEvent::LimitsChanged {
+        limits: Box::new(Limits::certification().with(asset, limits)),
+        nonce,
+        operators: [BLANK_OPERATOR_SIGNATURE; 2],
+    };
+    let operators = signed_operators(&event);
+    let Value::Object(mut text) = json!({
+        "BTC": {"ceiling": "2100000000000000", "day": "5000000", "exchange_day": null, "net": null},
+        "ETH": {"ceiling": "1000000000000000000000000000", "day": null, "exchange_day": null, "net": null},
+        "TRX": {"ceiling": "1000000000000000000", "day": null, "exchange_day": null, "net": null},
+        "USDT": {"ceiling": "1000000000000000000", "day": "5000000000", "exchange_day": null, "net": null},
+    }) else {
+        unreachable!()
+    };
+    let id = match asset {
+        Asset::Btc => "BTC",
+        Asset::Eth => "ETH",
+        Asset::Trx => "TRX",
+        Asset::Usdt => "USDT",
+    };
+    let unit = |v: Option<u128>| v.map_or(Value::Null, |v| json!(v.to_string()));
+    text.insert(
+        id.to_owned(),
+        json!({
+            "ceiling": limits.ceiling.to_string(),
+            "day": unit(limits.day),
+            "exchange_day": unit(limits.exchange_day),
+            "net": unit(limits.net),
+        }),
+    );
+    let markets = MarketLimits::certification();
+    json!({
+        "limits": text,
+        "markets": {
+            "BTC-USDT": {
+                "max_lots": markets.max_lots,
+                "max_open": markets.max_open,
+                "max_price": markets.max_price,
+                "max_value": markets.max_value.to_string(),
+                "min_price": markets.min_price,
+            },
+        },
+        "nonce": format!("{nonce:032x}"),
+        "operators": operators,
+    })
+}
+
+#[tokio::test]
+async fn rails_route_lists_each_user_rail_with_minimum_and_live_asset_limits() {
+    let p = parts().await;
+    let writer = custody_writer_with_extra_rails(&p, true).await;
+    let s = served_rails(writer, p).await;
+    let (status, v) = rails_of(&s, 1).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(
+        v["rails"],
+        json!([
+            rail_row("BTC", "bitcoin-regtest", "0.0001", "0.05", Value::Null),
+            rail_row("USDT", "ethereum-anvil", "1", "5000", Value::Null),
+            rail_row("USDT", "tron-nile", "1", "5000", Value::Null),
+        ]),
+        "{v}"
+    );
+    let mut keys: Vec<_> = v.as_object().expect("an object").keys().cloned().collect();
+    keys.sort();
+    assert_eq!(
+        keys,
+        ["generation", "rails", "watermark"],
+        "no operator-only data: {v}"
+    );
+}
+
+#[tokio::test]
+async fn rails_route_shows_a_changed_limit_after_limits_changed() {
+    let p = parts().await;
+    let mut writer = custody_address_writer(&p).await;
+    archive_all(&mut writer).await;
+    let s = served_rails(writer, p).await;
+    let (status, before) = rails_of(&s, 1).await;
+    assert_eq!(status, 200, "{before}");
+    assert_eq!(
+        before["rails"],
+        json!([rail_row(
+            "BTC",
+            "bitcoin-regtest",
+            "0.0001",
+            "0.05",
+            Value::Null
+        )]),
+        "{before}"
+    );
+    let operator = || fbx_api::internal::operator_api(s.app.service_handle());
+    let changed = fbx_journal::AssetLimits {
+        ceiling: 2_100_000_000_000_000,
+        day: Some(40_000),
+        exchange_day: Some(90_000),
+        net: None,
+    };
+    let (status, first) = post_json(
+        operator(),
+        "/operator/v1/limits_change",
+        asset_limits_change_call(3, Asset::Btc, changed),
+    )
+    .await;
+    assert_eq!(status, 200, "{first}");
+    let (status, after) = rails_of(&s, 2).await;
+    assert_eq!(status, 200, "{after}");
+    assert_eq!(
+        after["rails"],
+        json!([rail_row(
+            "BTC",
+            "bitcoin-regtest",
+            "0.0001",
+            "0.0004",
+            json!("0.0009")
+        )]),
+        "the live limits, not the launch's: {after}"
+    );
+}
+
+#[tokio::test]
+async fn rails_route_gives_two_rails_of_one_asset_the_same_asset_limit() {
+    let p = parts().await;
+    let mut writer = custody_writer_with_extra_rails(&p, true).await;
+    archive_all(&mut writer).await;
+    let s = served_rails(writer, p).await;
+    let operator = || fbx_api::internal::operator_api(s.app.service_handle());
+    let changed = fbx_journal::AssetLimits {
+        ceiling: 1_000_000_000_000_000_000,
+        day: Some(1_250_000),
+        exchange_day: Some(7_500_000),
+        net: None,
+    };
+    let (status, first) = post_json(
+        operator(),
+        "/operator/v1/limits_change",
+        asset_limits_change_call(4, Asset::Usdt, changed),
+    )
+    .await;
+    assert_eq!(status, 200, "{first}");
+    let (status, v) = rails_of(&s, 1).await;
+    assert_eq!(status, 200, "{v}");
+    let usdt: Vec<_> = v["rails"]
+        .as_array()
+        .expect("rails")
+        .iter()
+        .filter(|r| r["asset"] == "USDT")
+        .map(|r| {
+            (
+                r["network"].clone(),
+                r["account_day_limit"].clone(),
+                r["exchange_day_limit"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        usdt,
+        [
+            (json!("ethereum-anvil"), json!("1.25"), json!("7.5")),
+            (json!("tron-nile"), json!("1.25"), json!("7.5")),
+        ],
+        "{v}"
+    );
+}
+
+#[tokio::test]
+async fn rails_route_leaves_out_gas_rails() {
+    let p = parts().await;
+    let writer = custody_writer_with_extra_rails(&p, true).await;
+    let s = served_rails(writer, p).await;
+    let (status, v) = rails_of(&s, 1).await;
+    assert_eq!(status, 200, "{v}");
+    let ids: Vec<_> = v["rails"]
+        .as_array()
+        .expect("rails")
+        .iter()
+        .map(|r| {
+            format!(
+                "{}/{}",
+                r["asset"].as_str().unwrap_or(""),
+                r["network"].as_str().unwrap_or("")
+            )
+        })
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            "BTC/bitcoin-regtest",
+            "USDT/ethereum-anvil",
+            "USDT/tron-nile"
+        ],
+        "ETH/ethereum-anvil is a gas rail: {v}"
+    );
+}
+
+#[tokio::test]
+async fn rails_route_is_empty_on_a_format_1_journal() {
+    let s = server().await;
+    s.app.open_account(A).await.expect("provisioned");
+    let (status, v) = rails_of(&s, 1).await;
+    assert_eq!((status, v["rails"].clone()), (200, json!([])), "{v}");
+}
+
+#[tokio::test]
+async fn rails_route_needs_an_aal2_session_or_a_read_key() {
+    let sessions: Sessions = Arc::default();
+    for (cookie, level) in [("aal1", "aal1"), ("aal2", "aal2")] {
+        sessions.lock().expect("sessions").insert(
+            format!("ory_kratos_session={cookie}"),
+            kratos_session(cookie, IDENTITY_X, level, true, true),
+        );
+    }
+    let kratos = kratos_whoami(Arc::clone(&sessions)).await;
+    let p = parts().await;
+    let writer = custody_address_writer(&p).await;
+    let s = Box::pin(serve_writer(
+        p,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        session_config(&kratos, None),
+        writer,
+    ))
+    .await;
+    let (status, v, _) = s
+        .with_cookie(
+            "ory_kratos_session=aal1",
+            "GET",
+            "/v1/rails",
+            &[],
+            &Value::Null,
+        )
+        .await;
+    assert_eq!((status, v["code"].as_str()), (403, Some("aal")), "{v}");
+    let (status, v, _) = s
+        .with_cookie(
+            "ory_kratos_session=aal2",
+            "GET",
+            "/v1/rails",
+            &[],
+            &Value::Null,
+        )
+        .await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["rails"][0]["network"], "bitcoin-regtest", "{v}");
+    let (status, v, _) = s
+        .with_cookie(
+            "ory_kratos_session=none",
+            "GET",
+            "/v1/rails",
+            &[],
+            &Value::Null,
+        )
+        .await;
+    assert_eq!(status, 401, "{v}");
+    let (status, v) = rails_of(&s, 1).await;
+    assert_eq!(status, 200, "a read key: {v}");
+}
+
 async fn custody_address_writer(p: &Parts) -> Writer {
     custody_writer_with_extra_rails(p, false).await
 }
