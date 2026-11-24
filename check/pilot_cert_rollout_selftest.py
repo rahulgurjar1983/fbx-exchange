@@ -562,9 +562,10 @@ def restored_lines(rig, rollout):
 
 def restored_proof(rig, before):
     problems = []
-    rc, out, err = rig.run("cert8", "W10", COMMIT, DIGEST)
-    if rc != 0:
-        return [f"W10 exited {rc}: {(out + err)[-600:]}"]
+    for args in (("W5",), ("W10", COMMIT, DIGEST)):
+        rc, out, err = rig.run("cert8", *args)
+        if rc != 0:
+            return [f"{args[0]} exited {rc}: {(out + err)[-600:]}"]
     path = rig.journal("cert8")
     whole = path.read_text()
     during = state(rig.host)
@@ -582,7 +583,7 @@ def restored_proof(rig, before):
     if rc != 0 or "by an earlier rollback" in out:
         problems.append(f"a restored line with a wrong digest let the rollback skip R10 or the rollback exited {rc}: {(out + err)[-400:]}")
     problems += [f"after a rollback over a restored line with a wrong digest {d}" for d in differences(before, state(rig.host))]
-    lines = restored_lines(rig, "cert8")
+    lines = [l for l in restored_lines(rig, "cert8") if l["step"] == "R10"]
     true = [l for l in lines if l.get("verified") != "0" * 64]
     if len(true) != 1 or not re.fullmatch("[0-9a-f]{64}", str(true[0].get("verified"))) or true[0].get("removed") != 1:
         problems.append(f"the rollback's restored line holds no host digest or no count of the one removed backup: {true}")
@@ -633,8 +634,9 @@ def change_between_read_and_write(rig, before):
         problems.append(f"a change made to custody.env after the rollback read it was overwritten, or the rollback exited {rc} or did not name it: {(out + err)[-400:]}")
     rig.host.sh("sed -i '/^FBX_ACTOR_BETWEEN_READ_AND_WRITE=1$/d' /opt/fbx/custody.env")
     rc, out, err = rig.run("cert10", "rollback")
-    if rc != 0 or differences(before, state(rig.host)):
-        problems.append(f"with the change undone the rollback exited {rc} or the host differs: {(out + err)[-400:]}")
+    if rc != 0:
+        problems.append(f"with the change undone the rollback exited {rc}: {(out + err)[-400:]}")
+    problems += [f"with the change undone, after the rollback {d}" for d in differences(before, state(rig.host))]
     return problems
 
 
@@ -649,8 +651,9 @@ def systemctl_pairs(rig, before):
     if rc == 0 or priors or "pilot-play.sh" in rig.log() or "is-active" not in out + err:
         problems.append(f"W6 with an is-active answer of 'active' and exit 1 exited {rc}, journaled {len(priors)} prior lines or ran the play: {(out + err)[-400:]}")
     rc, out, err = rig.run("cert11", "rollback")
-    if rc != 0 or differences(before, state(rig.host)):
-        problems.append(f"the rollback of the refused W6 exited {rc} or the host differs: {(out + err)[-300:]}")
+    if rc != 0:
+        problems.append(f"the rollback of the refused W6 exited {rc}: {(out + err)[-300:]}")
+    problems += [f"after the rollback of the refused W6 {d}" for d in differences(before, state(rig.host))]
     return problems
 
 
