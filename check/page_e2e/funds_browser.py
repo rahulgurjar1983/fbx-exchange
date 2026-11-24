@@ -1168,6 +1168,45 @@ def held_history_read(t):
         other.close()
 
 
+def session_switched(t):
+    page = t.page
+    pace(t, 1)
+    other = t.ctx.new_page()
+    reads = re.compile(r".*/v1/.*")
+    blind = lambda route: route.abort() if route.request.method == "GET" and not route.request.url.endswith("/v1/session") else route.continue_()
+    try:
+        other.goto("/")
+        b.heading(other, "Trading")
+        before = len(posts(t))
+        confirm(page, DESTS[2], "0.0001")
+        page.route(reads, blind)
+        sign_out(other)
+        sign_in_again(other, t.b.creds)
+        b.heading(other, "Trading")
+        if b.session(other)["account"] != t.b.account:
+            b.fail("the second tab did not sign in as the other account")
+        balance, made = other.request.get("/v1/balance").json(), len(listed(other))
+        send(page).click()
+        expect(page.get_by_role("heading", name="Sign in", exact=True).or_(check_button(page)).or_(says(page, REQUESTED))).to_be_visible()
+        until_locks(other, 0, 0)
+        page.wait_for_timeout(500)
+        kept = [intent(page, t.account), intent(page, t.b.account)]
+        after = other.request.get("/v1/balance").json()
+        if len(posts(t)) != before or kept != [None, None] or after != balance or len(listed(other)) != made:
+            b.fail(f"a Send after another tab switched the session to another account sent {len(posts(t)) - before} requests, stored {kept}, "
+                   f"and the other account's balance went from {balance} to {after}")
+        b.heading(page, "Sign in")
+        expect(page.get_by_text("your session ended; sign in again", exact=True)).to_be_visible()
+    finally:
+        page.unroute(reads)
+        if other.get_by_role("heading", name="Trading", exact=True).count():
+            sign_out(other)
+        other.close()
+    page.reload()
+    sign_in_again(page, t.creds)
+    b.heading(page, "Trading")
+
+
 def check_waits(t):
     page = t.page
     pace(t, 2)
@@ -1650,6 +1689,7 @@ CHECKS = [
     ("a_lost_send_survives_a_reload_and_check_makes_exactly_one_withdrawal", reload_mid_send),
     ("insufficient_after_another_session_spends_shows_review_again", insufficient),
     ("after_the_original_is_abandoned_check_gets_429_or_5xx_and_the_intent_stays", abandoned_check_429),
+    ("a_session_switched_to_another_account_in_another_tab_sends_nothing", session_switched),
     ("sign_out_clears_the_funds_part_but_keeps_an_unresolved_intent", sign_out_clears),
     ("an_unresolved_intent_survives_sign_out_and_shows_only_to_its_account", only_its_account),
     ("sign_out_with_a_held_answer_releases_the_lock_for_other_tabs", sign_out_held),
