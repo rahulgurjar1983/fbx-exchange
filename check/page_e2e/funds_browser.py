@@ -10,7 +10,7 @@ import types
 from pathlib import Path
 
 import zxingcpp
-from PIL import Image
+from PIL import Image, ImageDraw
 from playwright.sync_api import expect, sync_playwright
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -1833,10 +1833,10 @@ def hostile(t):
                 {"asset": script, "network": script + '"', "minimum": "1", "account_day_limit": None, "exchange_day_limit": None}]})
 
         def address(route):
-            route.fulfill(status=200, headers=NO_STORE, json={"state": "ready", "address": script})
+            route.fulfill(status=200, headers=NO_STORE, json={"state": "ready", "address": script, "account": t.account})
 
         def deposits_list(route):
-            route.fulfill(status=200, headers=NO_STORE, json={"pending": [], "pending_more": False, "next": None, "deposits": [
+            route.fulfill(status=200, headers=NO_STORE, json={"account": t.account, "pending": [], "pending_more": False, "next": None, "deposits": [
                 {"state": "suspense", "reason": script, "amount": "0.00005", "asset": "BTC", "txid": script, "block": None}]})
 
         def withdrawals(route):
@@ -2156,6 +2156,160 @@ def older_other_account(t):
         b.heading(page, "Trading")
 
 
+RECORDER = """(() => {
+  window.__texts = new Set();
+  window.__qrs = new Set();
+  const qr = 'svg[aria-label="QR code of your deposit address"]';
+  const look = (node) => {
+    if (node.nodeType === 3) return window.__texts.add(node.data);
+    if (node.nodeType !== 1) return;
+    window.__texts.add(node.textContent);
+    for (const svg of node.matches(qr) ? [node] : node.querySelectorAll(qr)) window.__qrs.add(svg.outerHTML);
+  };
+  new MutationObserver((records) => {
+    for (const r of records) {
+      if (r.type === "characterData") window.__texts.add(r.target.data);
+      for (const n of r.addedNodes) look(n);
+    }
+  }).observe(document, { childList: true, subtree: true, characterData: true });
+})()"""
+
+
+def first_hold(name, match):
+    return f"""(() => {{
+  const realFetch = window.fetch;
+  window.__{name}Held = 0;
+  window.__{name}Gate = new Promise((done) => {{ window.__release_{name} = done; }});
+  window.fetch = async (...args) => {{
+    const url = String(args[0]);
+    if (window.__{name}Held === 0 && {match}) {{
+      window.__{name}Held += 1;
+      await window.__{name}Gate;
+    }}
+    return realFetch(...args);
+  }};
+}})()"""
+
+
+ADDRESS_HOLD = first_hold("address", 'url.includes("/v1/deposit-address?")')
+DEPOSITS_HOLD = first_hold("deposits", 'url.includes("/v1/deposits?") && !url.includes("before=")')
+OLDER_DEPOSITS_HOLD = first_hold("olderDeposits", 'url.includes("/v1/deposits?") && url.includes("before=")')
+
+
+def qr_text(svg):
+    size = int(re.search(r'<svg[^>]* width="(\d+)"', svg).group(1))
+    image = Image.new("L", (size, size), 255)
+    draw = ImageDraw.Draw(image)
+    for x, y, w, h, fill in re.findall(r'<rect x="(\d+)" y="(\d+)" width="(\d+)" height="(\d+)" fill="(#[0-9a-f]{6})"', svg):
+        draw.rectangle([int(x), int(y), int(x) + int(w) - 1, int(y) + int(h) - 1], fill=0 if fill == "#000000" else 255)
+    return [r.bytes.decode() for r in zxingcpp.read_barcodes(image) if r.format == zxingcpp.BarcodeFormat.QRCode]
+
+
+def recorded(page):
+    texts = page.evaluate("[...window.__texts]")
+    qrs = [q for svg in page.evaluate("[...window.__qrs]") for q in qr_text(svg)]
+    return texts, qrs
+
+
+def recorded_page(t, *scripts):
+    page = t.ctx.new_page()
+    page.set_default_timeout(b.WAIT_MS)
+    for script in (RECORDER, *scripts):
+        page.add_init_script(script)
+    return page
+
+
+def recorder_sees(t, address, txid):
+    page = recorded_page(t)
+    try:
+        page.goto("/")
+        b.heading(page, "Trading")
+        expect(funds(page).get_by_label("Your deposit address", exact=True)).to_have_text(address)
+        expect(deposit(page, txid)).to_have_count(1)
+        texts, qrs = recorded(page)
+        if not any(address in x for x in texts) or address not in qrs or not any(f"Transaction {txid}" in x for x in texts):
+            b.fail(f"the recorder did not see this account's own address {address}, its QR code or deposit {txid}: QR codes {qrs}")
+    finally:
+        page.close()
+
+
+def swapped_answer(t, page, name, match, what, wanted):
+    own = t.ctx.cookies()
+    try:
+        b.until(page, f"window.__{name}Held > 0")
+        session_of(t, t.b.ctx.cookies())
+        with page.expect_response(lambda r: r.request.method == "GET" and match(r.url)) as answer:
+            page.evaluate(f"window.__release_{name}()")
+        got = answer.value.json()
+        if got.get("account") != t.b.account or not wanted(got):
+            b.fail(f"the held {what} read was not answered for the other account: {got}")
+        expect(page.get_by_role("heading", name="Sign in", exact=True)).to_be_visible()
+        expect(page.get_by_text("your session ended; sign in again", exact=True)).to_be_visible()
+        return recorded(page), page.locator("body").inner_text()
+    finally:
+        t.ctx.add_cookies(own)
+
+
+def never_shown(what, seen, needles):
+    (texts, qrs), body = seen
+    leaked = sorted({n for n in needles if any(n in x for x in texts) or n in body or n in qrs})
+    if leaked:
+        b.fail(f"{what} of the other account appeared on this account's page: {leaked}; QR codes seen {qrs}")
+
+
+def back_to_trading(t):
+    t.page.reload()
+    b.heading(t.page, "Trading")
+
+
+def other_address_never_shown(t):
+    page = recorded_page(t, ADDRESS_HOLD)
+    try:
+        page.goto("/")
+        seen = swapped_answer(t, page, "address", lambda u: "/v1/deposit-address?" in u, "deposit address",
+                              lambda got: got.get("state") == "ready" and got.get("address") == BOUND_B)
+        never_shown("the deposit address or its QR code", seen, [BOUND_B])
+    finally:
+        page.close()
+        back_to_trading(t)
+    recorder_sees(t, cd.BOUND, "f0" * 32)
+
+
+def other_rows_never_shown(t):
+    older_b = "b5" * 32
+    credit(t, BOUND_B, 5000, "b5", 50)
+    expect(deposit(t.b.page, older_b)).to_have_count(1)
+    theirs = ["b0" * 32, older_b]
+    page = recorded_page(t, DEPOSITS_HOLD)
+    try:
+        page.goto("/")
+        seen = swapped_answer(t, page, "deposits", lambda u: "/v1/deposits?" in u and "before=" not in u, "first deposits page",
+                              lambda got: {d.get("txid") for d in got.get("deposits", [])} >= set(theirs))
+        never_shown("a deposit row", seen, [f"Transaction {x}" for x in theirs])
+    finally:
+        page.close()
+        back_to_trading(t)
+    page = recorded_page(t)
+    first_page = re.compile(r".*/v1/deposits\?limit=\d+$")
+    try:
+        page.goto("/")
+        b.heading(page, "Trading")
+        older = page.locator("#deposits-older")
+        expect(older).to_be_visible()
+        page.evaluate(OLDER_DEPOSITS_HOLD)
+        older.click()
+        b.until(page, "window.__olderDepositsHeld > 0")
+        page.route(first_page, lambda route: route.abort() if route.request.method == "GET" else route.continue_())
+        seen = swapped_answer(t, page, "olderDeposits", lambda u: "/v1/deposits?" in u and "before=" in u, "older deposits page",
+                              lambda got: older_b in {d.get("txid") for d in got.get("deposits", [])})
+        never_shown("an older deposit row", seen, [f"Transaction {older_b}"])
+    finally:
+        page.unroute(first_page)
+        page.close()
+        back_to_trading(t)
+    recorder_sees(t, cd.BOUND, "f0" * 32)
+
+
 CHECKS = [
     ("deposit_block_says_testnet_coins_have_no_value_and_real_bitcoin_is_lost", deposit_block),
     ("other_btc_and_non_btc_rails_show_not_supported_and_ask_for_no_address", other_rails),
@@ -2212,6 +2366,8 @@ CHECKS = [
     ("sign_out_with_a_held_answer_releases_the_lock_for_other_tabs", sign_out_held),
     ("hostile_values_render_as_text_only", hostile),
     ("an_older_withdrawals_page_of_another_account_is_not_shown", older_other_account),
+    ("another_accounts_deposit_address_never_shows_on_this_page", other_address_never_shown),
+    ("another_accounts_deposit_rows_never_show_on_this_page", other_rows_never_shown),
     ("limit_after_a_cancel_paused_after_a_shortage_and_rate_show_their_words", limit_and_rate_and_paused),
 ]
 
