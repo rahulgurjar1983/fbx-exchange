@@ -1,5 +1,7 @@
+import importlib.util
 import json
 import os
+import re
 import secrets
 import shutil
 import stat
@@ -9,23 +11,28 @@ import tempfile
 import time
 from pathlib import Path
 
+import yaml
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import pilot_cert_play as host_play
 
 ROOT = Path(__file__).resolve().parent.parent
 CERT = ROOT / "deploy" / "pilot-cert"
+ANSIBLE = ROOT / "deploy" / "aws" / "ansible"
 SCRIPT = CERT / "rollout.sh"
 COMMIT = "0123456789abcdef0123456789abcdef01234567"
 DIGEST = "sha256:" + "a" * 64
 LAUNCH = "1d2c3b4a" * 8
 TLS = "/etc/fbx-custody/tls"
 XTLS = "/opt/fbx/state/secrets/tls"
+VICTIM = "/etc/fbx-victim"
+VICTIM_UNIT = "fbx-victim.service"
 PLANTED_FILES = {"/etc/chrony/chrony.conf": ("0640", "root", "adm"), "/opt/fbx/deploy/compose.pilot-custody.yaml": ("0644", "root", "root"),
                  "/etc/systemd/system/fbx-custody-health.timer": ("0644", "root", "root"),
-                 "/etc/systemd/system/amazon-cloudwatch-agent.service": ("0644", "root", "root")}
+                 "/etc/systemd/system/amazon-cloudwatch-agent.service": ("0644", "root", "root"), VICTIM: ("0644", "root", "root")}
 PLANTED_SECRETS = {f"{TLS}/client.key": ("0600", "root", "root"), f"{XTLS}/internal.key": ("0400", "root", "root")}
 UNITS = ["fbx-node-measure-testnet4.timer", "bitcoind-testnet4.service", "srv-bitcoin\\x2dtestnet4.mount", "chrony.service", "amazon-cloudwatch-agent.service",
-         "fbx-pilot.service", "fbx-custody-health.timer", "fbx-custody-passphrase.timer", "fbx-custody.service"]
+         "fbx-pilot.service", "fbx-custody-health.timer", "fbx-custody-passphrase.timer", "fbx-custody.service", VICTIM_UNIT]
 PATHS = ["/etc/chrony/chrony.conf", "/etc/ssh/sshd_config.d/10-fbx.conf", "/etc/systemd/system/srv-bitcoin\\x2dtestnet4.mount",
          "/etc/systemd/system/bitcoind-testnet4.service", "/etc/systemd/system/fbx-node-measure-testnet4.service",
          "/etc/systemd/system/fbx-node-measure-testnet4.timer", "/opt/fbx/verify.py", "/opt/fbx/bitcoin_install.py", "/usr/local/lib/fbx/node_measure.py",
@@ -34,10 +41,13 @@ PATHS = ["/etc/chrony/chrony.conf", "/etc/ssh/sshd_config.d/10-fbx.conf", "/etc/
          "/etc/systemd/system/fbx-pilot.service.d/custody-listeners.conf", "/opt/fbx/deploy/compose.pilot-custody.yaml", "/etc/fbx-custody/service.env",
          "/etc/systemd/system/fbx-custody.service", "/etc/systemd/system/fbx-custody-health.service", "/etc/systemd/system/fbx-custody-health.timer",
          "/etc/systemd/system/fbx-custody-passphrase.service", "/etc/systemd/system/fbx-custody-passphrase.timer", "/usr/local/lib/fbx/custody-passphrase",
-         "/usr/local/lib/fbx/custody-health", "/opt/aws/amazon-cloudwatch-agent/etc/fbx-custody.json", "/etc/systemd/system/fbx-pilot.service"]
+         "/usr/local/lib/fbx/custody-health", "/opt/aws/amazon-cloudwatch-agent/etc/fbx-custody.json", "/etc/systemd/system/fbx-pilot.service", VICTIM]
 KEPT = ["/srv/bitcoin-testnet4/fbx-wallet-evidence.json", "/srv/bitcoin-testnet4/backup/descriptors.age"]
 SLEEPER = "[Unit]\nDescription={name}\n[Service]\nExecStart=/bin/sleep infinity\n[Install]\nWantedBy=multi-user.target\n"
 TICKER = "[Unit]\nDescription={name}\n[Timer]\nOnCalendar=hourly\n[Install]\nWantedBy=timers.target\n"
+FAKE_DOCKER = "#!/bin/sh\necho \"docker $*\" >> /var/log/fbx-test-docker.log\n"
+DOCKER_UNIT = "[Unit]\nDescription=the test host's docker stand-in\n[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/bin/true\n[Install]\nWantedBy=multi-user.target\n"
+PILOT_INVENTORY = "[pilot]\nlocalhost ansible_connection=local ansible_python_interpreter=/usr/bin/python3\n[verifier]\n"
 FAKE_SSH = r"""#!/usr/bin/env bash
 target=""
 while [ "$#" -gt 0 ]; do
@@ -57,6 +67,12 @@ case "$*" in
   "sts get-caller-identity --query Account --output text") cat "$FAKE/account" ;;
   *) echo "fake aws: unexpected $*" >&2; exit 2 ;;
 esac
+"""
+SYNC_SHIM = r"""#!/usr/bin/env bash
+lines=""
+for a in "$@"; do if [ -f "$a" ]; then lines="$lines $(wc -l < "$a")"; fi; done
+printf 'sync %s lines%s\n' "$*" "$lines" >> "$FAKE/log"
+exec /usr/bin/sync "$@"
 """
 ON_HOST = 'docker exec -i "$FAKE_HOST" bash -euo pipefail -s'
 STUBS = {
@@ -79,6 +95,7 @@ esac
     "deploy/pilot-cert/play.sh": r"""#!/usr/bin/env bash
 printf 'play.sh %s\n' "$*" >> "$FAKE/log"
 if [ "${2:-}" = custody ]; then
+  if [ -e "$FAKE/crash-custody-play" ]; then kill -KILL 0; fi
   ON_HOST <<'HOST'
 chown nobody:nogroup /etc/fbx-custody/tls/client.key
 chmod 0400 /etc/fbx-custody/tls/client.key
@@ -121,15 +138,18 @@ HOST
 """,
     "deploy/aws/pilot-play.sh": r"""#!/usr/bin/env bash
 printf 'pilot-play.sh %s domain=%s phase=%s\n' "$*" "${FBX_PILOT_DOMAIN:-}" "${FBX_PILOT_PHASE:-}" >> "$FAKE/log"
-ON_HOST <<'HOST'
-echo FBX_PRIVATE_IP=172.31.33.120 > /opt/fbx/custody.env
-install -d /etc/systemd/system/fbx-pilot.service.d
-printf '[Service]\nEnvironmentFile=/opt/fbx/custody.env\n' > /etc/systemd/system/fbx-pilot.service.d/custody-listeners.conf
-echo "# the play's overlay" >> /opt/fbx/deploy/compose.pilot-custody.yaml
-chmod 0440 /opt/fbx/state/secrets/tls/internal.key
-systemctl daemon-reload
-systemctl restart fbx-pilot.service
-HOST
+play=pilot-site.yml
+custody=""
+operator=""
+for a in "$@"; do
+  case "$a" in
+    overlay=custody) play=pilot-custody-overlay.yml ;;
+    custody_leaf_keys=*) custody="${a#*=}" ;;
+    operator_leaf_keys=*) operator="${a#*=}" ;;
+  esac
+done
+docker exec "$FAKE_HOST" ansible-playbook -i /etc/fbx-test/pilot-inventory "/repo/deploy/aws/ansible/$play" \
+  -e "{\"custody_listeners\":{\"private_ip\":\"172.31.33.120\",\"custody_leaf_keys\":\"$custody\",\"operator_leaf_keys\":\"$operator\"}}" >> "$FAKE/play.out" 2>&1
 """,
     "deploy/pilot-cert/testnet4-wallet.sh": r"""#!/usr/bin/env bash
 printf 'testnet4-wallet.sh %s\n' "$*" >> "$FAKE/log"
@@ -138,10 +158,18 @@ echo '{"stage":"restore-verified","wallet":"fbx-pilot-testnet4"}' > "$5"
 """,
 }
 FAKE_CURL = "#!/bin/sh\nprintf '{\"launch\":\"%s\"}\\n200' " + LAUNCH + "\n"
+WRITES = {"ansible.builtin.copy": ("file", "dest"), "ansible.builtin.template": ("file", "dest"), "ansible.builtin.file": ("file", "path"),
+          "ansible.builtin.systemd_service": ("unit", "name"), "ansible.builtin.systemd": ("unit", "name"), "ansible.builtin.service": ("unit", "name")}
+READS = {"ansible.builtin.assert", "ansible.builtin.stat", "ansible.builtin.fail", "ansible.builtin.meta", "ansible.builtin.debug"}
+KEYWORDS = {"name", "when", "notify", "loop", "vars", "register", "changed_when", "failed_when", "tags", "become", "no_log", "listen", "check_mode"}
 results = []
 
 
-def check(number, name, problems):
+def check(number, name, scenario, *args):
+    try:
+        problems = scenario(*args)
+    except SystemExit as e:
+        problems = [f"stopped: {e}"]
     results.append((number, name, problems))
 
 
@@ -159,6 +187,7 @@ class Rig:
             (self.repo / rel).chmod(0o755)
         (self.bin / "ssh").write_text(FAKE_SSH)
         (self.bin / "aws").write_text(FAKE_AWS)
+        (self.bin / "sync").write_text(SYNC_SHIM)
         for f in self.bin.iterdir():
             f.chmod(0o755)
         (self.fake / "account").write_text("688090942172\n")
@@ -175,17 +204,25 @@ class Rig:
         env = {"PATH": f"{self.bin}:{os.environ['PATH']}", "HOME": str(self.tmp), "FAKE": str(self.fake), "FAKE_HOST": self.host.name,
                "FBX_PILOT_CONFIG": str(self.config), "AWS_PROFILE": "fbx-pilot", "LANG": "C.UTF-8"}
         r = subprocess.run(["bash", str(self.repo / "deploy" / "pilot-cert" / "rollout.sh"), *args], env=env, capture_output=True, text=True,
-                           timeout=600, check=False)
+                           timeout=900, check=False, start_new_session=True)
         return r.returncode, r.stdout, r.stderr
 
+    def journal(self, rollout):
+        return self.config / f"pilot-cert-rollout-{rollout}.jsonl"
+
     def record(self, rollout):
-        p = self.config / f"pilot-cert-rollout-{rollout}.jsonl"
+        p = self.journal(rollout)
         return [json.loads(line) for line in p.read_text().splitlines()] if p.exists() else []
 
 
 def plant(host):
-    host.sh("install -d -m 0755 /dev/disk/by-id /etc/fbx-custody /etc/fbx-custody/tls /opt/fbx/deploy /opt/fbx/state /opt/fbx/state/secrets /opt/fbx/state/secrets/tls /usr/local/lib/fbx")
+    host.sh("install -d -m 0755 /dev/disk/by-id /etc/fbx-custody /etc/fbx-custody/tls /opt/fbx/deploy /opt/fbx/state /opt/fbx/state/secrets /opt/fbx/state/secrets/tls "
+            "/usr/local/lib/fbx /etc/systemd/system/fbx-pilot.service.d /etc/fbx-test")
     host.sh("cat > /usr/local/bin/curl && chmod 0755 /usr/local/bin/curl", stdin=FAKE_CURL)
+    host.sh("cat > /usr/bin/docker && chmod 0755 /usr/bin/docker", stdin=FAKE_DOCKER)
+    host.sh("cat > /etc/systemd/system/docker.service", stdin=DOCKER_UNIT)
+    host.sh("cat > /etc/fbx-test/pilot-inventory", stdin=PILOT_INVENTORY)
+    host.sh("install -m 0600 /dev/null /opt/fbx/host.env")
     secret_text = {}
     for path, (mode, owner, group) in {**PLANTED_FILES, **PLANTED_SECRETS}.items():
         if path.endswith(".key"):
@@ -198,15 +235,16 @@ def plant(host):
         else:
             text = f"# {path} as the operator left it, {secrets.token_hex(8)}\n"
         host.sh(f"install -m {mode} -o {owner} -g {group} /dev/stdin '{path}'", stdin=text)
-    host.sh("cat > /etc/systemd/system/fbx-pilot.service", stdin=SLEEPER.format(name="plan 1x's stack"))
-    host.sh("systemctl daemon-reload && systemctl enable --now fbx-pilot.service amazon-cloudwatch-agent.service")
+    host.sh("cat > /etc/systemd/system/fbx-pilot.service", stdin=(ROOT / "deploy" / "aws" / "fbx-pilot.service").read_text())
+    host.sh(f"cat > /etc/systemd/system/{VICTIM_UNIT}", stdin=SLEEPER.format(name="another actor's service"))
+    host.sh(f"systemctl daemon-reload && systemctl enable --now docker.service fbx-pilot.service amazon-cloudwatch-agent.service {VICTIM_UNIT}")
     return secret_text
 
 
 def state(host):
     script = r"""
 for p in "$@"; do
-  if [ -e "$p" ]; then printf '%s\t%s\t%s\n' "$p" "$(stat -c '%a %U %G' "$p")" "$(sha256sum "$p" | cut -d' ' -f1)"; else printf '%s\tabsent\n' "$p"; fi
+  if [ -L "$p" ]; then printf '%s\tsymlink\n' "$p"; elif [ -e "$p" ]; then printf '%s\t%s\t%s\n' "$p" "$(stat -c '%a %U %G' "$p")" "$(sha256sum "$p" | cut -d' ' -f1)"; else printf '%s\tabsent\n' "$p"; fi
 done
 """
     files = host.sh("bash -s -- " + " ".join(f"'{p}'" for p in PATHS) + " <<'S'\n" + script + "S\n").stdout
@@ -221,6 +259,14 @@ def differences(before, after):
     return [f"{a} (before: {b})" for a, b in zip(after, before) if a != b]
 
 
+def line_of(state_lines, path):
+    return next((s for s in state_lines if s.startswith(path + "\t")), "")
+
+
+def backups(host, rollout):
+    return host.sh(f"find /root/fbx-rollout/{rollout} 2>/dev/null || true").stdout.split()
+
+
 def full_rollout(rig, secret_text, before):
     problems = []
     (rig.fake / "fail-node-play").touch()
@@ -231,42 +277,67 @@ def full_rollout(rig, secret_text, before):
     for args in (("W4", COMMIT), ("W5",), ("W6", COMMIT), ("W7",), ("W8",), ("W9",), ("W10", COMMIT, DIGEST)):
         rc, out, err = rig.run("cert1", *args)
         if rc != 0:
-            problems.append(f"{args[0]} exited {rc}: {(out + err)[-700:]}")
+            play = (rig.fake / "play.out").read_text()[-600:] if (rig.fake / "play.out").exists() else ""
+            problems.append(f"{args[0]} exited {rc}: {(out + err)[-700:]} {play}")
             return problems
+        if args[0] == "W10":
+            problems += synced_before_write(rig, "cert1", "W10", "play.sh")
     lines = rig.record("cert1")
     priors = [(l["step"], l["host"]) for l in lines if l["event"] == "prior"]
     if priors != [("W4", "cert"), ("W5", "cert"), ("W5", "exchange"), ("W6", "exchange"), ("W10", "cert")]:
         problems.append(f"the prior state lines are {priors}, not one per step and host, taken once (the W4 rerun must keep the first run's)")
+    made = [(l["step"], l["host"]) for l in lines if l["event"] == "result"]
+    if made != [("W4", "cert"), ("W4", "cert"), ("W5", "cert"), ("W5", "exchange"), ("W6", "exchange"), ("W10", "cert")]:
+        problems.append(f"the result lines are {made}, not one per run of each step and host, the failed W4 included")
     w4 = next((l for l in lines if l["event"] == "prior" and l["step"] == "W4"), {"objects": []})
     chrony = next((o for o in w4["objects"] if o["path"] == "/etc/chrony/chrony.conf"), {})
-    if chrony.get("sha256") != next(b.split("\t")[2] for b in before if b.startswith("/etc/chrony/chrony.conf\t")):
+    if chrony.get("sha256") != line_of(before, "/etc/chrony/chrony.conf").split("\t")[-1]:
         problems.append("W4's prior line does not hold chrony.conf as it was before the first, failed W4")
     order = [(l["step"], l["event"]) for l in lines if l["step"] == "W10"]
-    if order[:3] != [("W10", "begin"), ("W10", "prior"), ("W10", "intent")] or order[-1] != ("W10", "end"):
-        problems.append(f"W10's lines are {order}, not begin, prior, intent, then the write and its end")
-    path = rig.config / "pilot-cert-rollout-cert1.jsonl"
+    if order[:3] != [("W10", "begin"), ("W10", "prior"), ("W10", "intent")] or order[-2:] != [("W10", "result"), ("W10", "end")]:
+        problems.append(f"W10's lines are {order}, not begin, prior, intent, then the write, its result and its end")
+    path = rig.journal("cert1")
     text = path.read_text()
     if stat.S_IMODE(path.stat().st_mode) != 0o600:
         problems.append("the rollout journal is not 0600")
-    made = rig.host.sh(f"cat {TLS}/client.key {XTLS}/internal.key").stdout
-    for secret in [*secret_text.values(), made]:
+    made_keys = rig.host.sh(f"cat {TLS}/client.key {XTLS}/internal.key").stdout
+    for secret in [*secret_text.values(), made_keys]:
         for line in secret.splitlines():
             if "PRIVATE KEY" not in line and len(line) > 20 and line in text:
                 problems.append("the rollout journal holds a private key's text")
-    backups = rig.host.sh("stat -c '%a %n' /root/fbx-rollout /root/fbx-rollout/cert1 /root/fbx-rollout/cert1/* /root/fbx-rollout/cert1/*/*").stdout.split("\n")
-    for line in filter(None, backups):
+    held = rig.host.sh("stat -c '%a %n' /root/fbx-rollout /root/fbx-rollout/cert1 /root/fbx-rollout/cert1/* /root/fbx-rollout/cert1/*/*").stdout.split("\n")
+    for line in filter(None, held):
         mode, name = line.split(" ", 1)
         want = "400" if name.count("/") == 5 else "700"
         if mode != want:
             problems.append(f"the secret backup {name} is {mode}, not {want}")
-    if not any(o.get("backup") for l in lines if l["event"] == "prior" for o in l["objects"] if o["path"] == f"{TLS}/client.key" and o["present"]):
-        problems.append("W5's prior line has no root-only backup path for the client key present before it")
     during = state(rig.host)
     if not differences(before, during):
-        problems.append("the stub plays changed nothing, so the rollback was not tested")
+        problems.append("the plays changed nothing, so the rollback was not tested")
+    if line_of(during, "/opt/fbx/custody.env").endswith("absent") or line_of(during, "/etc/systemd/system/fbx-pilot.service.d/custody-listeners.conf").endswith("absent"):
+        problems.append("W6's real overlay play wrote no custody.env or drop-in")
+    victim = line_of(before, VICTIM)
+    rig.host.sh(f"ln -s {VICTIM} {TLS}/client.key.fbx-rollout")
+    rig.host.sh("printf '[Unit]\\nRefuseManualStart=yes\\n' > /etc/systemd/system/fbx-pilot.service.d/zz-refuse.conf && systemctl daemon-reload")
+    rc, out, err = rig.run("cert1", "rollback")
+    said = out + err
+    if rc == 0:
+        problems.append("the rollback exited 0 with a symlink planted at the client key's temporary name and a stack that refuses its restart")
+    if line_of(state(rig.host), VICTIM) != victim:
+        problems.append(f"the rollback wrote through the planted symlink {TLS}/client.key.fbx-rollout into {VICTIM}")
+    if f"{TLS}/client.key.fbx-rollout" not in said:
+        problems.append("the rollback did not name the planted temporary file it refused")
+    if "PASS R6" in said or "restart fbx-pilot.service" not in said:
+        problems.append(f"R6 claimed the exchange back although fbx-pilot.service's restart was refused, or did not name the failed restart: {said[-500:]}")
+    if rig.host.sh(f"test -L {TLS}/client.key.fbx-rollout", check=False).returncode != 0:
+        problems.append("the planted symlink is gone; the rollback acted on it")
+    rig.host.sh(f"rm {TLS}/client.key.fbx-rollout /etc/systemd/system/fbx-pilot.service.d/zz-refuse.conf && systemctl daemon-reload")
+    rig.host.sh(": > /var/log/fbx-test-docker.log")
     rc, out, err = rig.run("cert1", "rollback")
     if rc != 0:
-        problems.append(f"the rollback exited {rc}: {(out + err)[-900:]}")
+        problems.append(f"the rollback after the operator cleared both exited {rc}: {(out + err)[-900:]}")
+    if "restarted fbx-pilot.service" not in out or " up -d " not in rig.host.sh("cat /var/log/fbx-test-docker.log").stdout:
+        problems.append("the rerun did not restart fbx-pilot.service, whose restart the first rollback owed")
     after = state(rig.host)
     problems += [f"after the rollback {d}" for d in differences(before, after)]
     for path in KEPT:
@@ -274,10 +345,26 @@ def full_rollout(rig, secret_text, before):
             problems.append(f"the rollback removed {path}, which R7 keeps")
     if not (rig.config / "pilot-cert-backup" / "descriptors.age").is_file() or "kept: the wallet" not in out:
         problems.append("R7 did not keep and report the wallet and the fetched backup")
+    left = backups(rig.host, "cert1")
+    if left:
+        problems.append(f"after a verified rollback the secret backups are still there: {left}")
     rc, out, err = rig.run("cert1", "rollback")
     if rc != 0 or differences(before, state(rig.host)):
         problems.append(f"a second rollback exited {rc} or changed the host: {(out + err)[-400:]}")
     return problems
+
+
+def synced_before_write(rig, rollout, step, writer):
+    log = rig.log().splitlines()
+    lines = rig.journal(rollout).read_text().splitlines()
+    intent = next((n for n, l in enumerate(lines) if f'"step":"{step}","event":"intent"' in l), None)
+    first = next((n for n, l in enumerate(log) if l.startswith(writer + " ")), None)
+    if intent is None or first is None:
+        return [f"{step} journaled no intent line or never ran {writer}"]
+    want = f"sync {rig.journal(rollout)} {rig.config} lines {intent + 1}"
+    if want not in log[:first]:
+        return [f"{step} ran {writer} before the journal and its folder were synced with its intent line ({want!r} not among {log[:first][-4:]})"]
+    return []
 
 
 def partial_rollout(rig, before):
@@ -287,8 +374,19 @@ def partial_rollout(rig, before):
     (rig.fake / "fail-node-play").unlink()
     if rc == 0:
         problems.append("the failing W4 exited 0")
-    if differences(before, state(rig.host)) == []:
+    during = state(rig.host)
+    if differences(before, during) == []:
         problems.append("the failed W4 changed nothing, so its rollback was not tested")
+    path = rig.journal("cert2")
+    whole = path.read_text()
+    path.write_text(whole + '{"rollout":"cert2","step":"W4","event":"pri')
+    rc, out, err = rig.run("cert2", "rollback")
+    if rc == 0 or "not a whole record" not in out + err or "wrote nothing" in out + err or differences(during, state(rig.host)):
+        problems.append(f"a rollback over a journal whose last line is cut exited {rc}, read it as no prior or changed the host: {(out + err)[-400:]}")
+    rc, out, err = rig.run("cert2", "W4", COMMIT)
+    if rc == 0 or "not a whole record" not in out + err or "play.sh" in rig.log():
+        problems.append(f"W4 over a journal whose last line is cut exited {rc} or ran the play")
+    path.write_text(whole)
     rc, out, err = rig.run("cert2", "rollback")
     if rc != 0:
         problems.append(f"the rollback of a half-done W4 exited {rc}: {(out + err)[-600:]}")
@@ -303,14 +401,14 @@ def never_began(rig, before):
     rc, out, err = rig.run("empty", "rollback")
     if rc != 0 or "ssh " in rig.log() or differences(before, state(rig.host)):
         problems.append(f"a rollback of a rollout that did nothing exited {rc}, reached a host or changed it: {(out + err)[-300:]}")
-    for args, said in ((("W1",), "not this script's"), (("W4",), "usage"), (("W10", COMMIT, "sha256:abc"), "usage"), (("W5", "x"), "usage")):
+    for args, said in ((("W1",), "not this script's"), (("W4",), "usage"), (("W10", COMMIT, "sha256:abc"), "usage"), (("W5", "x"), "usage"), (("clean", "x"), "usage")):
         rc, out, err = rig.run("refused", *args)
         if rc != 2 or said not in err or rig.log().strip():
             problems.append(f"rollout.sh {' '.join(args)} exited {rc} or acted, not a refusal (exit 2) naming '{said}'")
     (rig.fake / "account").write_text("361248982964\n")
     rc, _, err = rig.run("other", "W5")
     (rig.fake / "account").write_text("688090942172\n")
-    if rc == 0 or "not the pilot's 688090942172" not in err or (rig.config / "pilot-cert-rollout-other.jsonl").exists():
+    if rc == 0 or "not the pilot's 688090942172" not in err or rig.journal("other").exists():
         problems.append("with another account's credentials W5 went on or wrote a journal")
     (rig.fake / "instance").write_text(host_play.MAINNET_INSTANCE + "\n")
     rc, _, err = rig.run("mainnet", "W4", COMMIT)
@@ -320,9 +418,214 @@ def never_began(rig, before):
     return problems
 
 
+def crash_then_another_actor(rig, before):
+    problems = []
+    (rig.fake / "crash-custody-play").touch()
+    rc, _, _ = rig.run("cert3", "W10", COMMIT, DIGEST)
+    (rig.fake / "crash-custody-play").unlink()
+    if rc != -9:
+        problems.append(f"the crashed W10 ended {rc}, not killed (-9), so no crash was tested")
+    events = [l["event"] for l in rig.record("cert3")]
+    if "result" in events or "end" in events:
+        problems.append(f"a W10 killed before its play has lines {events}")
+    rig.host.sh("echo 'FBX_CUSTODY_RAIL=the operator s own' > /etc/fbx-custody/service.env && printf '[Service]\\nType=oneshot\\nExecStart=/bin/true\\n' > /etc/systemd/system/fbx-custody-health.service "
+                "&& systemctl daemon-reload && systemctl start fbx-custody-health.timer")
+    during = state(rig.host)
+    rc, out, err = rig.run("cert3", "rollback")
+    if rc == 0:
+        problems.append("the rollback of a W10 killed before its play exited 0 with a file and a timer another actor made")
+    if line_of(state(rig.host), "/etc/fbx-custody/service.env").endswith("absent"):
+        problems.append("the rollback removed service.env, which another actor made after the crash")
+    if "active" not in line_of(state(rig.host), "fbx-custody-health.timer").split("\t")[-1].split():
+        problems.append("the rollback stopped fbx-custody-health.timer, which another actor started")
+    problems += [f"the stopped rollback changed {d}" for d in differences(during, state(rig.host))]
+    if "/etc/fbx-custody/service.env" not in out + err or "fbx-custody-health.timer" not in out + err:
+        problems.append(f"the rollback did not name the objects it could not account for: {(out + err)[-400:]}")
+    rig.host.sh("systemctl stop fbx-custody-health.timer && rm /etc/fbx-custody/service.env /etc/systemd/system/fbx-custody-health.service && systemctl daemon-reload")
+    rc, out, err = rig.run("cert3", "rollback")
+    if rc != 0 or differences(before, state(rig.host)):
+        problems.append(f"with the actor's objects gone the rollback exited {rc} or the host differs: {(out + err)[-400:]}")
+    return problems
+
+
+def later_edit(rig, before):
+    problems = []
+    for args in (("W5",), ("W6", COMMIT)):
+        rc, out, err = rig.run("cert4", *args)
+        if rc != 0:
+            return [f"{args[0]} exited {rc}: {(out + err)[-600:]}"]
+    played = rig.host.sh("cat /opt/fbx/custody.env").stdout
+    rig.host.sh("echo FBX_OPERATOR_EDIT=1 >> /opt/fbx/custody.env")
+    during = state(rig.host)
+    rc, out, err = rig.run("cert4", "rollback")
+    after = state(rig.host)
+    if rc == 0 or "/opt/fbx/custody.env" not in out + err:
+        problems.append(f"the rollback over a later edit of custody.env exited {rc} or did not name it: {(out + err)[-400:]}")
+    if "FBX_OPERATOR_EDIT=1" not in rig.host.sh("cat /opt/fbx/custody.env").stdout:
+        problems.append("the rollback overwrote a later edit of custody.env")
+    for path in ("/opt/fbx/deploy/compose.pilot-custody.yaml", "/etc/systemd/system/fbx-pilot.service.d/custody-listeners.conf"):
+        if line_of(after, path) != line_of(during, path):
+            problems.append(f"R6 stopped for custody.env yet changed {path}")
+    rig.host.sh("cat > /opt/fbx/custody.env", stdin=played)
+    rc, out, err = rig.run("cert4", "rollback")
+    if rc != 0 or differences(before, state(rig.host)):
+        problems.append(f"with the edit undone the rollback exited {rc} or the host differs: {(out + err)[-400:]}")
+    return problems
+
+
+def forged_lines(rig, before):
+    problems = []
+    rc, out, err = rig.run("cert5", "W10", COMMIT, DIGEST)
+    if rc != 0:
+        return [f"W10 exited {rc}: {(out + err)[-600:]}"]
+    path = rig.journal("cert5")
+    whole = path.read_text()
+    prior = next(json.loads(l) for l in whole.splitlines() if '"event":"prior"' in l)
+    duplicate = dict(prior, objects=[{"kind": "file", "path": VICTIM, "present": False}, {"kind": "unit", "path": VICTIM_UNIT, "exists": False, "enabled": "not-found", "active": "inactive"}])
+    swapped = json.loads(json.dumps(prior))
+    for o in swapped["objects"]:
+        if o["path"] == f"{TLS}/client.key":
+            o["backup"] = VICTIM
+        if o["path"] == "/etc/fbx-custody/service.env":
+            o["path"] = VICTIM
+    during = state(rig.host)
+    for label, text in (("a second prior line", whole + json.dumps(duplicate, separators=(",", ":")) + "\n"),
+                        ("a prior line naming another path and backup", whole.replace(json.dumps(prior, separators=(",", ":")), json.dumps(swapped, separators=(",", ":"))))):
+        if text == whole:
+            problems.append(f"the check could not plant {label}")
+            continue
+        path.write_text(text)
+        rc, out, err = rig.run("cert5", "rollback")
+        n = next(i for i, l in enumerate(text.splitlines(), 1) if l not in whole.splitlines())
+        if rc == 0 or f"line {n}" not in out + err:
+            problems.append(f"a rollback over {label} exited {rc} or did not name line {n}: {(out + err)[-400:]}")
+        problems += [f"a rollback over {label} changed {d}" for d in differences(during, state(rig.host))]
+    path.write_text(whole)
+    rc, out, err = rig.run("cert5", "rollback")
+    if rc != 0 or differences(before, state(rig.host)):
+        problems.append(f"over the true journal the rollback exited {rc} or the host differs: {(out + err)[-400:]}")
+    return problems
+
+
+def clean_after_acceptance(rig):
+    problems = []
+    rc, out, err = rig.run("cert6", "W5")
+    if rc != 0:
+        return [f"W5 exited {rc}: {(out + err)[-600:]}"]
+    made = backups(rig.host, "cert6")
+    if not made:
+        problems.append("W5 made no secret backup, so clean was not tested")
+    rc, out, err = rig.run("cert6", "clean")
+    if rc == 0 or backups(rig.host, "cert6") != made:
+        problems.append(f"clean before W10 ended 0 exited {rc} or removed backups")
+    rc, out, err = rig.run("cert6", "W10", COMMIT, DIGEST)
+    if rc != 0:
+        return problems + [f"W10 exited {rc}: {(out + err)[-600:]}"]
+    rc, out, err = rig.run("cert6", "clean")
+    left = backups(rig.host, "cert6")
+    if rc != 0 or left:
+        problems.append(f"clean after W10 ended 0 exited {rc} or left {left}: {(out + err)[-400:]}")
+    if not any(l["event"] == "clean" for l in rig.record("cert6")):
+        problems.append("clean journaled no line")
+    return problems
+
+
+def tasks_of(path, problems):
+    found = []
+    for play in yaml.safe_load(path.read_text()) or []:
+        if "import_playbook" in play:
+            found += tasks_of(path.parent / play["import_playbook"], problems)
+            continue
+        for section in ("pre_tasks", "tasks", "post_tasks", "handlers"):
+            found += task_list(play.get(section) or [], path.parent, section == "handlers", problems)
+    return found
+
+
+def task_list(items, base, handler, problems):
+    found = []
+    for t in items:
+        for key in ("ansible.builtin.import_tasks", "ansible.builtin.include_tasks", "import_tasks", "include_tasks"):
+            if key in t:
+                found += task_list(yaml.safe_load((base / t[key]).read_text()) or [], base, handler, problems)
+                break
+        else:
+            if "block" in t:
+                found += task_list(t["block"], base, handler, problems)
+                continue
+            modules = [k for k in t if k not in KEYWORDS]
+            found.append((t.get("name"), modules[0] if len(modules) == 1 else None, t, handler))
+    return found
+
+
+def written(task, problems):
+    name, module, t, _ = task
+    if module in READS:
+        return []
+    if module not in WRITES:
+        problems.append(f"the task {name!r} uses {module}, whose writes this check cannot list")
+        return []
+    kind, key = WRITES[module]
+    args = t[module] or {}
+    target = args.get(key)
+    if kind == "file" and module == "ansible.builtin.file" and args.get("state") == "directory":
+        problems.append(f"the task {name!r} makes the directory {target}, which no journal lists")
+        return []
+    if kind == "unit" and target and not re.search(r"\.(service|timer|mount|socket)$", target):
+        target += ".service"
+    if not isinstance(target, str) or "{{" in target or "loop" in t:
+        problems.append(f"the task {name!r} writes {target!r}, not one fixed object")
+        return []
+    return [[kind, target]]
+
+
+def w6_scope(rig):
+    problems = []
+    if shutil.which("ansible-playbook") is None:
+        return ["ansible-playbook is required"]
+    calls = [l for l in rig.log_w6 if l.startswith("pilot-play.sh ")]
+    if len(calls) != 1:
+        return [f"W6 called pilot-play.sh {len(calls)} times, not once: {calls}"]
+    play = ANSIBLE / ("pilot-custody-overlay.yml" if " overlay=custody " in calls[0] + " " else "pilot-site.yml")
+    spec = importlib.util.spec_from_file_location("rollout_host", CERT / "rollout-host.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    manifest = getattr(module, "MANIFEST", None)
+    if not isinstance(manifest, dict) or "W6" not in manifest:
+        return ["deploy/pilot-cert/rollout-host.py holds no MANIFEST with W6's objects"]
+    listed = {(k, p) for k, p in manifest["W6"].get("exchange", [])}
+    found = tasks_of(play, problems)
+    with tempfile.TemporaryDirectory() as tmp:
+        inv = Path(tmp) / "inventory"
+        inv.write_text("[pilot]\nlocalhost\n[verifier]\n")
+        r = subprocess.run(["ansible-playbook", "--list-tasks", "-i", str(inv), str(play)], capture_output=True, text=True, timeout=300, check=False,
+                           env={"PATH": os.environ["PATH"], "HOME": tmp, "LANG": "C.UTF-8", "ANSIBLE_CONFIG": str(ANSIBLE / "ansible.cfg")})
+    if r.returncode != 0:
+        return problems + [f"ansible-playbook --list-tasks {play.name} exited {r.returncode}: {r.stderr[-300:]}"]
+    names = [l.strip().split("\tTAGS:")[0] for l in r.stdout.splitlines() if "\tTAGS:" in l and not l.strip().startswith("play #")]
+    parsed = [n for n, _, _, h in found if not h]
+    if names != parsed:
+        problems.append(f"the tasks this check read from {play.name} are not ansible-playbook's list: {parsed} against {names}")
+    objects = set()
+    for task in found:
+        for kind, target in written(task, problems):
+            objects.add((kind, target))
+    outside = sorted(objects - listed)
+    if outside:
+        problems.append(f"{play.name}, which W6 runs, can write {outside}, outside W6's journal list")
+    unlisted = sorted(listed - objects)
+    if unlisted:
+        problems.append(f"W6's journal list names {unlisted}, which {play.name} never writes")
+    base = {t.get("name"): t for t in yaml.safe_load((ANSIBLE / "pilot.yml").read_text())[0]["tasks"] + yaml.safe_load((ANSIBLE / "pilot.yml").read_text())[0]["handlers"]}
+    for name, _, t, _ in found:
+        if name in base and base[name] != t:
+            problems.append(f"the overlay's task {name!r} is not plan 1x's task of that name")
+    return problems
+
+
 def main():
-    if shutil.which("docker") is None or shutil.which("openssl") is None:
-        sys.exit("FAIL: docker and openssl are required")
+    for tool in ("docker", "openssl", "ansible-playbook"):
+        if shutil.which(tool) is None:
+            sys.exit(f"FAIL: {tool} is required")
     run = f"fbx-test-{time.strftime('%Y%m%dt%H%M%Sz', time.gmtime())}-{secrets.token_hex(4)}"
     image = host = None
     try:
@@ -332,9 +635,23 @@ def main():
         before = state(host)
         with tempfile.TemporaryDirectory() as tmp:
             rig = Rig(Path(tmp), host)
-            check("S5.11a", "a_rollout_that_did_nothing_rolls_back_nothing_and_bad_calls_are_refused", never_began(rig, before))
-            check("S5.11b", "a_half_done_w4_rolls_back_to_the_state_before_it", partial_rollout(rig, before))
-            check("S5.11", "rollback_touches_only_what_this_rollout_made", full_rollout(rig, secret_text, before))
+            rig.log_w6 = []
+            original = rig.run
+
+            def run_and_keep(*args):
+                out = original(*args)
+                if len(args) > 1 and args[1] == "W6" and not rig.log_w6:
+                    rig.log_w6 = rig.log().splitlines()
+                return out
+            rig.run = run_and_keep
+            check("S5.11a", "a_rollout_that_did_nothing_rolls_back_nothing_and_bad_calls_are_refused", never_began, rig, before)
+            check("S5.11b", "a_half_done_w4_rolls_back_to_the_state_before_it_and_a_cut_journal_is_refused", partial_rollout, rig, before)
+            check("S5.11", "rollback_touches_only_what_this_rollout_made", full_rollout, rig, secret_text, before)
+            check("S5.11c", "w6_runs_a_play_that_writes_only_what_its_journal_lists", w6_scope, rig)
+            check("S5.11d", "after_a_crash_rollback_leaves_what_another_actor_made", crash_then_another_actor, rig, before)
+            check("S5.11e", "rollback_stops_on_a_later_edit_and_touches_nothing_more", later_edit, rig, before)
+            check("S5.11f", "a_forged_or_duplicated_journal_line_is_refused_by_line", forged_lines, rig, before)
+            check("S5.11g", "clean_removes_the_backups_only_after_w10", clean_after_acceptance, rig)
     finally:
         if host is not None:
             host_play.docker("rm", "-f", "-v", host.name, check=False, timeout=300)
@@ -347,7 +664,7 @@ def main():
             print(f"FAIL {number} {name}: {'; '.join(problems)}")
         else:
             print(f"PASS {number} {name}")
-    if failed or len(results) != 3:
+    if failed or len(results) != 8:
         sys.exit(1)
 
 
