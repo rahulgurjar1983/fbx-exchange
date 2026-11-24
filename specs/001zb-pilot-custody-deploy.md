@@ -58,6 +58,7 @@ a measured gate for each estimate.
 | 24 | The container's stop | live (build 3, the slice 5 test host) | `check/pilot_cert_service.py` runs | without `--init` the service, as PID 1, ignored `SIGTERM` and `systemctl stop` hung for the 60 s stop bound; with `--init` it stops at once. A killed run can leave a stopped `fbx-custody` container whose name blocks the next `docker run --name` |
 | 25 | The image's trust | config (fbx-custody 3a-3 "The image's trust", `f9a9903`) | spike 19 item 5 | the image holds no CA store; the node client trusts no TLS root and refuses a node URL that is not `http`; only the exchange client trusts `FBX_CUSTODY_CA` |
 | 26 | The CloudWatch agent's user | config (the pinned agent package 1.300074.1b2005, build 3 p3) | `spikes/22-cloudwatch-agent-user.txt` | the package's `preinst` makes a system group `cwagent` only when `/etc/group` has none, then a system user `cwagent` in it; plan 1x's agent configuration sets `run_as_user` `cwagent` |
+| 27 | Rollback's tools | live (build 3 r3, coreutils 9.4, the slice 5 test host, Ansible core 2.21.2) | `spikes/24-rollback-tools.txt` | `sync FILE DIR` opens each and calls `fsync` on it, a directory included. `systemctl restart` of an active unit with `RefuseManualStart=yes` is refused (non-zero) and leaves it active. `ansible-playbook --list-tasks` prints one `<name>\tTAGS:` line per task |
 
 ## 2. Build or buy
 
@@ -247,8 +248,8 @@ publishes `${FBX_PRIVATE_IP}:9443:9443` and `127.0.0.1:9444:9444`. The unit take
 through a drop-in, `fbx-pilot.service.d/custody-listeners.conf`, as plan 1x's open-registration
 break does: plan 1x's play writes it, with `/opt/fbx/custody.env` (`FBX_PRIVATE_IP` and both
 leaf-key lists, public values), only when it is given `custody_listeners` (`private_ip`,
-`custody_leaf_keys`, `operator_leaf_keys`), and removes it otherwise, so R6's play without the
-overlay is that same play without the variable. It refuses `custody_listeners` with
+`custody_leaf_keys`, `operator_leaf_keys`), and removes it otherwise. Since review round 3, W6 runs only these custody tasks, in
+`pilot-custody-overlay.yml` (section 7), and R6 restores W6's journaled files instead of a play. It refuses `custody_listeners` with
 `invites_enforced=false`, since both drop-ins set `ExecStart`. W6's entry point is
 `deploy/aws/pilot-play.sh <commit> custody_leaf_keys=<hex>[,<hex>]... operator_leaf_keys=<hex>[,<hex>]...`
 (build 2, review round 1): both lists or neither, each of 64-hex SPKI digests; it takes
@@ -589,7 +590,7 @@ passes on a stale lease or a stopped unit and prints which it saw (ruling). S5.8
 and a stub explorer; S5.9's offline half is the shipping configuration and the page filter's
 term on the service group (T.5 holds its missing-data rule); its live half stays in slice 7.
 
-**Slice 5 as built (build 3, step 4: S5.11).** `deploy/pilot-cert/rollout.sh <rollout id> W4 <commit> | W5 | W6 <commit> | W7 | W8 | W9 | W10 <commit> sha256:<digest> | rollback` covers W4-W10 and R10-R4 alone; W0-W3, W11 and R3-R1 are refused (exit 2) and stay by hand until slice 7. Each host step has a fixed list of objects (units, non-secret files, secret files) per host. On its first begin, the step's host part (`deploy/pilot-cert/rollout-host.py`, sent over SSH to `sudo -n python3 -I -`) journals each object's prior state: a unit's load state, enabled and active state; a file's mode, owner, group, SHA-256 and content (base64); a secret file's mode, owner, group and SHA-256, its bytes copied to `/root/fbx-rollout/<id>/<step>/` (0700, files 0400, never overwritten). A rerun keeps the first prior line, so a partial run then a rerun rolls back to the state before the first. Then an intent line names the objects, then the step writes, then its end line holds the exit. W5 makes each key on its host (reused on a rerun only when its SHA-256 is one this rollout journaled), signs it with `cert-ca.sh` (an issued certificate for the same key is reused) and makes the operator leaf on the build machine, refusing one it did not make. W10 also journals the TLS files, since the custody play changes the client key's owner and mode. Rollback stops units that were absent or inactive before, disables units that were absent before, removes files that were absent, rewrites changed files from the journal or the backup (checked by SHA-256), reloads systemd, puts each prior unit back to its enabled and active state, then compares every object with its prior line and stops for the operator on any difference; it runs every R step and exits 1 if any failed. R7 keeps and reports the wallet, its volume and backups and the evidence files. **Stated limits:** packages, the Bitcoin Core binaries, the AWS CLI tree, users, groups, directories and logs a step made are reported, not removed; the selftest's plays are stubs that write the listed objects on a real systemd host (the plays themselves are N.1-N.7 and S5.1-S5.10), and both hosts are one container.
+**Slice 5 as built (build 3, step 4: S5.11).** `deploy/pilot-cert/rollout.sh <rollout id> W4 <commit> | W5 | W6 <commit> | W7 | W8 | W9 | W10 <commit> sha256:<digest> | rollback` covers W4-W10 and R10-R4 alone; W0-W3, W11 and R3-R1 are refused (exit 2) and stay by hand until slice 7. Each host step has a fixed list of objects (units, non-secret files, secret files) per host. On its first begin, the step's host part (`deploy/pilot-cert/rollout-host.py`, sent over SSH to `sudo -n python3 -I -`) journals each object's prior state: a unit's load state, enabled and active state; a file's mode, owner, group, SHA-256 and content (base64); a secret file's mode, owner, group and SHA-256, its bytes copied to `/root/fbx-rollout/<id>/<step>/` (0700, files 0400, never overwritten). A rerun keeps the first prior line, so a partial run then a rerun rolls back to the state before the first. Then an intent line names the objects, then the step writes, then its end line holds the exit. W5 makes each key on its host (reused on a rerun only when its SHA-256 is one this rollout journaled), signs it with `cert-ca.sh` (an issued certificate for the same key is reused) and makes the operator leaf on the build machine, refusing one it did not make. W10 also journals the TLS files, since the custody play changes the client key's owner and mode. Rollback stops units that were absent or inactive before, disables units that were absent before, removes files that were absent, rewrites changed files from the journal or the backup (checked by SHA-256), reloads systemd, puts each prior unit back to its enabled and active state, then compares every object with its prior line and stops for the operator on any difference; it runs every R step and exits 1 if any failed. R7 keeps and reports the wallet, its volume and backups and the evidence files. Review round 3 replaced the rollback rules of this paragraph with those in section 7 (journal rules, result lines, revert only the step's own result, W6 the overlay alone, `clean`). **Stated limits:** packages, the Bitcoin Core binaries, the AWS CLI tree, users, groups, directories and logs a step made are reported, not removed; the selftest's plays are stubs that write the listed objects on a real systemd host (the plays themselves are N.1-N.7 and S5.1-S5.10), and both hosts are one container.
 
 **Slice 7: apply and run** (section 7, by the main session, after the owner's yes to the spend).
 
@@ -605,14 +606,46 @@ term on the service group (T.5 holds its missing-data rule); its live half stays
   too: whether it exists, is enabled and is active. The step then appends an **intent** line with
   what it will make. Only then does it write, and it appends the result (ids, digests) and the
   exit code (finding 9).
+- **Rollout journal rules (build 3, review round 3).** Each line is appended, then the journal file
+  and its folder are synced (`sync FILE DIR`, fact 27) before the step may write. A journal with a
+  line that is not a whole JSON record of this rollout is refused as its own failure ("not a
+  whole record"), never read as "no prior". The objects of each step and host are a fixed list
+  compiled into `deploy/pilot-cert/rollout-host.py`; the host part reads no path, unit or backup
+  name from the journal: it validates the whole journal it is sent (every line's rollout, step,
+  event and fields; exactly one prior line per step and host; its objects equal the list) and
+  derives each backup path from the rollout id, step and object. After each run of a step, even a
+  failed one, a **result** line holds each object's resulting state (a file's presence, SHA-256,
+  mode, owner and group; a unit's existence, enabled and running state). A crash inside the step
+  leaves no result line.
+- **Revert only the step's own result.** Rollback first reads every object: one equal to its
+  prior is left; one equal to a journaled result of that step and host is put back; any other
+  (a file another actor made after a crash, a unit someone else started, a later edit) stops that
+  step for the operator before it touches anything. Files are written through a directory file
+  descriptor: no symlinked path component, the temporary file made with `O_EXCL | O_NOFOLLOW`,
+  the rename through that descriptor and the folder synced. Every `systemctl` call's exit status
+  is checked; a failed stop, enable, disable, reload or restart fails the step and the step never
+  says restored; a rerun restarts a unit whose earlier rollback failed. After a step is verified
+  back, its backup files and empty folders under `/root/fbx-rollout/<id>/` are removed. After a
+  completed rollout (W10 ended 0 and accepted) the operator removes every backup with
+  `deploy/pilot-cert/rollout.sh <id> clean`, which refuses before that.
+- **W6 is the overlay alone.** W6 runs `deploy/aws/ansible/pilot-custody-overlay.yml` through
+  `pilot-play.sh <commit> overlay=custody custody_leaf_keys=… operator_leaf_keys=…`: the custody
+  tasks of plan 1x's play (same text, checked) and the stack's restart, nothing else. S5.11 lists
+  every object that play can write from the play itself (every task's module and target, the task
+  names cross-checked with `ansible-playbook --list-tasks`) and fails on any outside W6's list,
+  and runs that real play on its test host.
+- **Build or buy (round 3).** Searched for a tool that journals and rolls back host files and
+  units: etckeeper keeps `/etc` alone in git (secrets would enter its history; no `/opt`,
+  `/usr/local` or unit state); Ansible has no host rollback (its rollback modules are for network
+  devices). None fits; the journal stays hand-rolled.
 - **Absent means a confirmed not-found.** Every AWS read checks its exit status.
 - **Act only on what is proved.** Every R step, stopping and disabling units included, acts only
   on what the journal shows this rollout made or changed. It deletes an object only if the journal
   shows it absent before **and** (for AWS objects) this module's `state list` holds it. A changed
   pre-existing file is restored from the journal or the backup path, and its SHA-256 checked. A
   pre-existing unit goes back to its journaled enabled and active state.
-- **Stop when unclear.** An intent line with no result means a crash mid-write: compare the live
-  state with the prior and stop for the operator on any object the journal cannot account for.
+- **Stop when unclear.** An intent line with no result means a crash mid-write: an object that
+  differs from its prior is not accounted for, so that step stops for the operator.
 - **Keep one, clean the rest.** When one object must be kept (the wallet, its volume, the
   passphrase, a pushed image a later rollout uses), rollback reports it and goes on with every
   independent clean-up. It never stops before the listener, the 9443 rule and the instance are
@@ -626,7 +659,7 @@ term on the service group (T.5 holds its missing-data rule); its live half stays
 | W3 | `push-custody-image.sh <commit>` | the digest from `describe-images` | 0.02 |
 | W4 | `ls -l /dev/disk/by-id` read over Session Manager first, recorded (the device names the play's link rule accepts: the volume's link and any `_1` alias of the same device); then `play.sh` node part: volume by id (N.3), node, timer, agent, the AWS CLI 2.40.0 pinned by SHA-256 (fact 23) and the wallet script | N.1-N.7; then the sync and gate S-1 | 0 |
 | W5 | client and server keys made on each host; CSRs fetched; `cert-ca.sh` signs; certificates installed (finding 5) | SPKI digests journaled; each key 0400 on its host | 0 |
-| W6 | plan 1x's play with the custody overlay on the exchange host | K.1-K.3; then `curl --cert` from the cert custody instance gives 200 on `GET /internal/v1/journal`; certificate inventory written | 0 |
+| W6 | the custody overlay play alone on the exchange host (`pilot-play.sh <commit> overlay=custody …`) | K.1-K.3; then `curl --cert` from the cert custody instance gives 200 on `GET /internal/v1/journal`; certificate inventory written | 0 |
 | W7 | `testnet4-wallet.sh` stages 0-4 | the evidence file; one `house` label; `unlocked_until` 0; wallet fields added to the inventory | 0 |
 | W8 | stage 5, the restore drill (build machine), its datadir on `tmpfs` | descriptors and the ordered addresses equal; `evidence/testnet4-restore.json` written | 0 |
 | W9 | `tf.sh` apply of the prune alarm with the birth height | plan check | 0.10 |
@@ -639,7 +672,7 @@ term on the service group (T.5 holds its missing-data rule); its live half stays
 |---|---|---|
 | R10 | W10 | `fbx-custody` and its timers back to their journaled state (stopped and disabled when absent before); remove each file the journal shows made here; restore any it changed |
 | R7 | W7, W8 | keep the wallet, its volume and its backups; report them. Never deleted by a script |
-| R6 | W6 | play without the overlay; remove `/opt/fbx/state/secrets/tls` files only if journaled absent before; restore journaled prior content otherwise |
+| R6 | W6 | the overlay's files and `fbx-pilot.service` back to their journaled prior state, each only when it equals W6's journaled result; the stack restarted |
 | R5 | W5 | remove each key and certificate file journaled as made here; the CA directory stays on the build machine and is reported |
 | R4 | W4 | the node's unit and timer back to their journaled state (stopped and disabled only when the journal shows them absent before W4); files as R10; leave the data volume's content |
 | R3 | W3 | `batch-delete-image` only for a tag journaled absent before W3 |
