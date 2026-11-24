@@ -155,7 +155,7 @@ class Host:
     def disk(self, label, links, fs_label=None, serial_short=None):
         label = re.sub(r"[^a-z0-9]+", "-", label)
         self.sh(f"truncate -s 96M /var/lib/fbx-test/{label}.img")
-        loop = self.sh(f"losetup -f --show /var/lib/fbx-test/{label}.img").stdout.strip()
+        loop = self.sh(f"n=$(losetup -f) && {{ [ -e \"$n\" ] || mknod -m 0660 \"$n\" b 7 \"${{n#/dev/loop}}\"; }} && losetup --show \"$n\" /var/lib/fbx-test/{label}.img").stdout.strip()
         if not re.fullmatch(r"/dev/loop\d+", loop):
             fail(f"losetup gave {loop!r}")
         self.loops.append(loop)
