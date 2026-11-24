@@ -1277,7 +1277,8 @@
     const mine = s;
     if (s.funds !== f || f.w !== w || !tick.checked) return;
     await navigator.locks.request(LOCK, async () => {
-      if (s !== mine || s.funds !== f || s.leaving) return;
+      const open = () => s === mine && s.funds === f && !s.leaving && f.w === w && tick.checked;
+      if (!open()) return;
       const account = mine.account;
       if (readIntent(account)) return showIntent(f, "");
       if (readGen(account) !== w.g) {
