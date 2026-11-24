@@ -182,10 +182,15 @@ def node(box):
     if rc != 0:
         fail(f"the node play exited {rc}: {out[-1500:]}")
     box.put(f"{MOUNT}/bitcoin.conf", REGTEST_CONF, mode="0400", owner=NODE_USER)
+    started = time.monotonic()
     box.sh("systemctl restart bitcoind-testnet4")
+    restarted = time.monotonic() - started
     up = box.cli("-rpcwait", "-rpcwaittimeout=120", "getblockchaininfo", check=False)
     if up.returncode != 0 or json.loads(up.stdout).get("chain") != "regtest":
-        fail(f"the regtest node in place of testnet4 did not answer: {(up.stdout + up.stderr)[-500:]}")
+        said = box.sh(f"systemctl status bitcoind-testnet4 --no-pager -n 0 2>&1; journalctl -u bitcoind-testnet4 --no-pager -o short-monotonic -n 30 2>&1; "
+                      f"tail -n 60 {MOUNT}/regtest/debug.log 2>&1; tail -n 15 {MOUNT}/testnet4/debug.log 2>&1; cat /proc/pressure/io", check=False).stdout
+        fail(f"the regtest node in place of testnet4 did not answer within 120 s of a restart that took {restarted:.1f} s: "
+             f"{(up.stdout + up.stderr)[-300:]}\n{said[-6000:]}\nbuild machine /proc/pressure/io: {Path('/proc/pressure/io').read_text()}")
 
 
 def operators_wallet(box, passphrase):
