@@ -1,6 +1,7 @@
 import hashlib
 import io
 import json
+import os
 import re
 import secrets
 import sys
@@ -15,6 +16,7 @@ from playwright.sync_api import expect, sync_playwright
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import browser as b
 import custody_driver as cd
+import waits
 
 FUNDS = Path("/run/funds")
 HOST = "exchange"
@@ -168,23 +170,34 @@ def other_rails(t):
 
 def pending_address(t):
     ctx = t.browser.new_context(base_url=b.BASE, storage_state=t.ctx.storage_state())
+    seen = b.Run(t.browser, None)
+    b.WATCHED[:] = [t.run]
+    steps = []
     try:
+        ctx.on("request", seen.sent)
+        ctx.on("response", seen.answered)
+        ctx.on("requestfinished", seen.finished)
+        ctx.on("requestfailed", seen.failed)
         page = ctx.new_page()
         page.set_default_timeout(b.WAIT_MS)
         asked = []
         page.on("request", lambda r: asked.append(r.url) if "/v1/deposit-address" in r.url else None)
         page.clock.install()
+        steps.append(("page opened", time.monotonic(), None))
         page.goto("/")
         b.heading(page, "Trading")
         region = funds(page)
         expect(region.get_by_text(BEING_MADE, exact=True)).to_be_visible()
+        steps.append(("being made shown", time.monotonic(), page.evaluate("Date.now()")))
         if region.get_by_text(NOT_READY, exact=True).count():
             b.fail("the address is called not ready before 2 minutes")
         page.clock.run_for(ADDRESS_WAIT_MS - 10_000)
+        steps.append(("ran the clock 110 s", time.monotonic(), page.evaluate("Date.now()")))
         page.wait_for_timeout(500)
         if region.get_by_text(NOT_READY, exact=True).count():
             b.fail("the address is called not ready before 2 minutes passed on the page's clock")
         page.clock.run_for(15_000)
+        steps.append(("ran the clock 15 s more", time.monotonic(), page.evaluate("Date.now()")))
         expect(region.get_by_text(NOT_READY, exact=True)).to_be_visible()
         expect(region.get_by_text(BEING_MADE, exact=True)).to_be_visible()
         before = len(asked)
@@ -193,8 +206,26 @@ def pending_address(t):
             if time.monotonic() > deadline:
                 b.fail(f"the page stopped reading a pending address: {len(asked) - before} reads in 20 s after it said not ready")
             page.wait_for_timeout(200)
+    except BaseException:
+        pending_explain(ctx, seen, steps)
+        raise
     finally:
         ctx.close()
+
+
+def pending_explain(ctx, seen, steps):
+    now = time.monotonic()
+    start = steps[0][1] if steps else now
+    for what, at, clock in steps:
+        print(f"WAITED: {what} at {at - start:.1f} s real, page clock {clock}", flush=True)
+    for page in ctx.pages:
+        try:
+            print(f"WAITED: Funds shows {funds(page).inner_text(timeout=2000)!r} at page clock {page.evaluate('Date.now()')}", flush=True)
+        except Exception as e:
+            print(f"WAITED: Funds unreadable: {type(e).__name__}: {str(e)[:300]}", flush=True)
+    for r in sorted(seen.timeline.values(), key=lambda r: r["at"]):
+        if r["path"].startswith("/v1/"):
+            print(f"WAITED: at {r['at'] - start:.1f} s real: {waits.line(r, now)}", flush=True)
 
 
 def qr_matches(t):
@@ -1759,6 +1790,19 @@ CHECKS = [
 ]
 
 
+def chosen():
+    only = os.environ.get("FBX_FUNDS_CHECK")
+    if not only:
+        return CHECKS
+    picked = [c for c in CHECKS if c[0] == only]
+    if not picked:
+        b.fail(f"no funds check is named {only}")
+    repeat = int(os.environ.get("FBX_FUNDS_REPEAT", "1"))
+    if repeat < 1:
+        b.fail(f"FBX_FUNDS_REPEAT must be 1 or more, not {repeat}")
+    return picked * repeat
+
+
 def main():
     b.ready()
     with sync_playwright() as p:
@@ -1775,7 +1819,7 @@ def main():
         t = types.SimpleNamespace(browser=browser, run=run, ctx=ctx, page=page, failed=[], account=b.session(page)["account"], creds=creds, resuming=0,
                                   driver=cd.Driver(cd.CUSTODY_PORT, FUNDS, HOST),
                                   operator=cd.Driver(cd.OPERATOR_PORT, FUNDS, HOST, role="operator"))
-        for name, fn in CHECKS:
+        for name, fn in chosen():
             check(t, name, fn)
         ctx.close()
         browser.close()

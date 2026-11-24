@@ -151,7 +151,7 @@ def funds_fixture(tmp, prefix):
     return project, env, invites, funds
 
 
-def funds_page():
+def funds_page(only=None, repeat=1):
     with tempfile.TemporaryDirectory() as tmp:
         project, env, _, _ = funds_fixture(Path(tmp), "fbx-funds-page")
         rc = 1
@@ -161,8 +161,9 @@ def funds_page():
             if r.returncode != 0:
                 logs = compose(project, env, "logs", "--no-color", "--tail", "60", check=False, files=FUNDS_FILES).stdout
                 fail(f"the funds stack did not come up: {r.stderr[-2000:]}\n{logs[-4000:]}")
-            r = compose(project, env, "run", "--rm", "--no-deps", "-T", "page-test", check=False, timeout=1800, capture=False,
-                        files=FUNDS_FILES)
+            chosen = ["-e", f"FBX_FUNDS_CHECK={only}", "-e", f"FBX_FUNDS_REPEAT={repeat}"] if only else []
+            r = compose(project, env, "run", "--rm", "--no-deps", "-T", *chosen, "page-test", check=False, timeout=1800,
+                        capture=False, files=FUNDS_FILES)
             rc = r.returncode
             if rc != 0:
                 logs = compose(project, env, "logs", "--no-color", "--tail", "40", "exchange", "front", check=False,
@@ -176,10 +177,14 @@ def funds_page():
             fail(f"the funds browser run exited {rc}")
 
 
-def main():
+def tools():
     for tool in ("docker", "openssl"):
         if shutil.which(tool) is None:
             fail(f"{tool} is required")
+
+
+def main():
+    tools()
     project = f"fbx-page-{os.getpid()}"
     with tempfile.TemporaryDirectory() as tmp:
         secrets_dir, fixture = Path(tmp) / "secrets", Path(tmp) / "fixture"
@@ -224,4 +229,10 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if len(sys.argv) == 1:
+        main()
+    elif len(sys.argv) == 4 and sys.argv[1] == "funds-check":
+        tools()
+        funds_page(sys.argv[2], int(sys.argv[3]))
+    else:
+        fail("usage: page_e2e.py [funds-check NAME REPEAT]")
