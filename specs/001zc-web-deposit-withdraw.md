@@ -70,13 +70,16 @@ sends that CA as an intermediate, and the exchange refuses any intermediate as `
 |---|---|---|
 | `GET /v1/rails` (**new**, F2) | rails, minimum, live limits | 200 `{"rails":[{"asset","network","minimum","account_day_limit","exchange_day_limit"}]}`. Decimal strings in the asset's unit. The limits are the **asset's** limits in force: read from the writer's live `Ledgers::limits` (S27), shared by every rail of the asset, `null` when none. Gas rails are left out (`http.rs:5712`); a format-1 journal answers `[]` |
 | `GET /v1/deposit-address?asset=&network=` | the address | 200 `ready`/`pending` (S5, S20), 400 `rail`, 503 `records` |
-| `GET /v1/deposits`, `GET /v1/withdrawals` (`before`, `limit`) | history | 200; 400 `cursor`/`limit` |
-| `POST /v1/withdrawals` | request | 201 `{"id"}`, 200 repeat (S16), the 1o table, 429 `rate`, 503 `resuming` (S25) |
-| `DELETE /v1/withdrawals/{id}` | cancel | 200, 404 `withdrawal`, 409 `state`, 429, 503 |
+| `GET /v1/deposits`, `GET /v1/withdrawals` (`before`, `limit`) | history | 200; 400 `cursor`/`limit`. The withdrawals answer (**new**, build review 2) carries `"account"`, the account it lists, as `/v1/session` writes it (32 lower-case hex digits) |
+| `POST /v1/withdrawals` | request | 201 `{"id"}`, 200 repeat (S16), the 1o table, 429 `rate`, 503 `resuming` (S25). Optional `expect_account` (**new**, build review 2): 32 lower-case hex digits; 400 `expect_account` when malformed; 409 `account` when it is not the authenticated account, checked before the limiter and the writer, so nothing is written and no hold is made. Absent: as before (API-key clients) |
+| `DELETE /v1/withdrawals/{id}` | cancel | 200, 404 `withdrawal`, 409 `state`, 429, 503. Optional JSON body `{"expect_account"}` with the same rules (**new**, build review 2); an empty body is absent |
 | `GET /v1/balance` | balances | `btc_held` (S12) |
 
 All calls go through `request`, `handleRead` and `guarded` (`app.js:128`, `:594`, `:766`). So 401,
-403 `aal`, 429 back-off, the CSRF retry and stale-answer dropping are inherited.
+403 `aal`, 429 back-off, the CSRF retry and stale-answer dropping are inherited. The CSRF retry
+(`guarded`) resends only when the fresh `/v1/session` names the account the tab signed in as;
+otherwise it shows the sign-in screen with "your session ended; sign in again" and resends
+nothing (build review 2).
 
 ## 4. Screens and their exact words
 
@@ -204,6 +207,10 @@ current."
       (b) Else, if the counter is not `g`: send nothing; return to Review with "Your withdrawals
       changed; review again." (c) Else: draw a `client_id` (`drawId()`, `app.js:723`), store the
       intent, add 1 to the counter, send the body, and wait for step 5's settlement.
+      Every withdrawal POST and cancel the page sends adds `expect_account`, the account this tab
+      signed in as (not stored in the intent). A 409 `account` answer is a session change: the
+      intent is kept, nothing is cleared, and the page shows the sign-in screen with "your session
+      ended; sign in again". This closes the gap between step 2s's read and the request.
       **2s. Same account.** Under the lock, before a store or a resend, the page reads
       `/v1/session`. If its `account` is not the account this tab signed in as (another tab
       signed out and in as another account; the session cookie is shared), nothing is stored or
@@ -212,7 +219,9 @@ current."
    3. **Check** (under the lock). Read `/v1/session` (step 2s). Re-read the stored intent. If none, show "Nothing to check" and
       stop. Else resend exactly that body, the same `client_id` (S16), and wait for step 5.
    4. **Resolve** (under the lock; run by a history poll, a send's answer or a Check's answer). Add
-      1 to the counter, then clear the intent, only when (a) history lists the intent's `client_id`, or
+      1 to the counter, then clear the intent, only when (a) history lists the intent's `client_id`
+      and the history answer's `account` is the account this tab signed in as (any other account,
+      or none, is a session change as in step 5: nothing is cleared), or
       (b) the answer is to the step 2(c) send itself and is a 4xx other than 429. A Check's
       refusal, a 429, any 5xx and a lost answer never clear. A poll that sees the `client_id` queues this step.
       The counter goes first, so a tab that dies between the two writes leaves a changed counter
@@ -232,6 +241,11 @@ current."
       its history lists it, else the form.
    7. **Fail closed.** Without `navigator.locks` there is no withdrawal form: "This browser cannot
       make withdrawals safely here; use a current Chrome, Edge, Firefox or Safari."
+      A storage read that throws (the intent key or the counter) is its own failure, never "no
+      intent" or 0. Review, Send, Check, the render, a `storage` event, a history resolution and a
+      clear all stop on it: nothing is stored, sent, or cleared, and the block shows only "This
+      page cannot read its saved withdrawal, so it cannot tell whether one is waiting; reload to try
+      again." A clear whose read throws is not a clear.
    8. **Second guard.** Review first reads `/v1/withdrawals`. If a `requested`, `sending` or
       `in_flight` one has the same `to` and `amount`, the confirmation adds "You already have
       withdrawal 54 of 0.0003 BTC to this address. Send another?" This also covers a second
@@ -507,3 +521,11 @@ Round 2: 5 of 6 fixed; its finding 1 stayed open through the history clear (new 
 | 3 | High: another tab switches the shared session to another account | accept | Rule 5 step 2s: `/v1/session` under the lock before a store or resend; F4 check `a_session_switched_to_another_account_in_another_tab_sends_nothing` |
 | 4 | High: the clear's two writes can be cut between | accept | Rule 5 step 4: the counter first, then the intent; a failed write keeps "Check"; F4 check `a_counter_write_that_fails_at_a_clear_stops_a_waiting_confirmation` |
 | 5 | Medium: the lost-cancel check passes on a non-200 cancel | accept | The check needs the real answer 200 and `cancelled`; a separate 503 case is unknown and not resent |
+
+## 17. Build review 2 of F4 (Codex, `plan1zc-build-review3-codex.txt`; rulings `plan1zc-build-answers.md`, Review round 2)
+
+| # | Finding | Ruling | What changed |
+|---|---|---|---|
+| 1 | High: the session can switch after step 2s's read, and the CSRF retry resends under the new session | accept | Section 3: `expect_account` on the withdrawal POST and cancel, refused 409 `account` by the exchange before anything is written; the CSRF retry compares accounts; rule 5 step 2(c). fbx-api tests and the F4 check `a_session_switched_after_the_session_read_or_at_the_csrf_retry_makes_no_withdrawal` |
+| 2 | High: a storage read failure reads as no intent and counter 0 | accept | Rule 5 step 7: a read failure is its own state on every path; F4 check `a_storage_read_failure_keeps_the_intent_and_opens_no_form` |
+| 3 | High: a history answer of another account can clear the intent | accept | Section 3: the withdrawals answer carries `account`; rule 5 step 4(a) uses it only when it is the tab's account. fbx-api test and the F4 check `another_accounts_history_with_the_same_client_id_keeps_the_intent` |
