@@ -1170,6 +1170,7 @@
     let intent;
     try {
       intent = readIntent(s.account);
+      readGen(s.account);
     } catch (e) {
       if (!(e instanceof Unreadable)) throw e;
       return { view: "unread" };
