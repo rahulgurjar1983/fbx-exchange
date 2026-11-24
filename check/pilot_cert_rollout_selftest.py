@@ -161,7 +161,18 @@ FAKE_CURL = "#!/bin/sh\nprintf '{\"launch\":\"%s\"}\\n200' " + LAUNCH + "\n"
 WRITES = {"ansible.builtin.copy": ("file", "dest"), "ansible.builtin.template": ("file", "dest"), "ansible.builtin.file": ("file", "path"),
           "ansible.builtin.systemd_service": ("unit", "name"), "ansible.builtin.systemd": ("unit", "name"), "ansible.builtin.service": ("unit", "name")}
 READS = {"ansible.builtin.assert", "ansible.builtin.stat", "ansible.builtin.fail", "ansible.builtin.meta", "ansible.builtin.debug"}
-KEYWORDS = {"name", "when", "notify", "loop", "vars", "register", "changed_when", "failed_when", "tags", "become", "no_log", "listen", "check_mode"}
+KEYWORDS = {"name", "when", "notify", "loop", "vars", "register", "changed_when", "failed_when", "tags", "become", "no_log", "listen", "check_mode",
+            "environment", "delegate_to", "loop_control", "args", "until", "retries", "delay", "become_user"}
+PLAY_READS = READS | {"ansible.builtin.uri", "ansible.builtin.slurp", "ansible.builtin.getent", "ansible.builtin.find", "ansible.builtin.service_facts"}
+COMMAND_WRITES = {
+    "The data volume, opened once, is the volume by its serial and holds nothing, and the device that descriptor holds is formatted": [["filesystem", "the data volume"]],
+    "Bitcoin Core is installed only from a release with three good pinned signatures": [["tree", "/usr/local/bin/bitcoin*"]],
+    "The AWS CLI is installed for the custody unit and the wallet script": [["tree", "/usr/local/lib/fbx/aws-cli"]],
+    "Apply the sshd settings": [["unit", "ssh.service"]],
+    "Load the CloudWatch agent's configuration": [["tree", "/opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.d"]],
+    "The image is pulled by digest from ECR, the login kept in a throwaway directory": [["image", "the custody image, by digest"]],
+    "The CloudWatch agent takes the custody configuration": [["tree", "/opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.d"]],
+}
 results = []
 
 
@@ -749,6 +760,121 @@ def w6_scope(rig):
     return problems
 
 
+def play_vars(play_path, doc):
+    import jinja2
+    env = jinja2.Environment(undefined=jinja2.StrictUndefined)
+    env.filters["basename"] = os.path.basename
+    raw = {"playbook_dir": str(play_path.parent)}
+    for f in doc.get("vars_files", []):
+        raw.update(json.loads((play_path.parent / f).read_text()))
+    raw.update(doc.get("vars", {}))
+    return env, raw
+
+
+def render(env, raw, text, item=None):
+    values = dict(raw, **({"item": item} if item is not None else {}))
+    for _ in range(5):
+        if not isinstance(text, str) or "{{" not in text:
+            return text
+        text = env.from_string(text).render(values)
+    return text
+
+
+def play_writes(task, env, raw, problems):
+    name, module, t, _ = task
+    args = t.get(module) if module else None
+    if module in PLAY_READS:
+        return []
+    if module in ("ansible.builtin.command", "ansible.builtin.shell"):
+        if t.get("changed_when") is False:
+            return []
+        if name not in COMMAND_WRITES:
+            problems.append(f"the task {name!r} runs a command this check has no list of writes for, and it is not changed_when: false")
+            return []
+        return [list(o) for o in COMMAND_WRITES[name]]
+    if not isinstance(args, dict):
+        problems.append(f"the task {name!r} uses {module}, whose writes this check cannot list")
+        return []
+    items = [None]
+    if "loop" in t:
+        items = t["loop"] if isinstance(t["loop"], list) else render(env, raw, "{{ " + t["loop"].strip("{} ") + " | tojson }}")
+        if isinstance(items, str):
+            items = json.loads(items)
+    out = []
+    for item in items:
+        def r(v):
+            return render(env, raw, v, item)
+        if module == "ansible.builtin.apt":
+            if "deb" in args:
+                out.append(["package", r(args["deb"])])
+            names = args.get("name") or []
+            for n in [names] if isinstance(names, str) else names:
+                out.append(["package", r(n)])
+            if args.get("update_cache") and not names and "deb" not in args:
+                out.append(["apt-lists", "/var/lib/apt/lists"])
+        elif module in ("ansible.builtin.systemd_service", "ansible.builtin.systemd", "ansible.builtin.service"):
+            unit = r(args["name"])
+            out.append(["unit", unit if re.search(r"\.(service|timer|mount|socket)$", unit) else unit + ".service"])
+        elif module in ("ansible.builtin.copy", "ansible.builtin.template"):
+            dest = r(args["dest"])
+            out.append(["directory", dest.rstrip("/")] if dest.endswith("/") else ["file", dest])
+        elif module == "ansible.builtin.get_url":
+            out.append(["file", r(args["dest"])])
+        elif module == "ansible.builtin.unarchive":
+            out.append(["directory", r(args["dest"])])
+        elif module == "ansible.builtin.file":
+            out.append(["directory" if args.get("state") == "directory" else "file", r(args.get("path") or args.get("dest"))])
+        elif module in ("ansible.builtin.user", "ansible.builtin.group"):
+            out.append([module.rsplit(".", 1)[1], r(args["name"])])
+        else:
+            problems.append(f"the task {name!r} uses {module}, whose writes this check cannot list")
+    return out
+
+
+def play_scope(step, play):
+    problems = []
+    if shutil.which("ansible-playbook") is None:
+        return ["ansible-playbook is required"]
+    spec = importlib.util.spec_from_file_location("rollout_host", CERT / "rollout-host.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    manifest, reported = getattr(module, "MANIFEST", {}), getattr(module, "REPORTED", None)
+    if not isinstance(reported, dict) or step not in reported:
+        return [f"deploy/pilot-cert/rollout-host.py holds no REPORTED list for {step}: what its play leaves and the journal does not remove"]
+    journaled = {("unit", p) if k == "unit" else ("file", p) for k, p in manifest[step]["cert"]}
+    listed = {tuple(o) for o in reported[step]}
+    path = CERT / "ansible" / play
+    doc = yaml.safe_load(path.read_text())[0]
+    env, raw = play_vars(path, doc)
+    found = tasks_of(path, problems)
+    with tempfile.TemporaryDirectory() as tmp:
+        inv = Path(tmp) / "inventory"
+        inv.write_text("[cert_custody]\nlocalhost\n")
+        r = subprocess.run(["ansible-playbook", "--list-tasks", "-i", str(inv), str(path)], capture_output=True, text=True, timeout=300, check=False,
+                           env={"PATH": os.environ["PATH"], "HOME": tmp, "LANG": "C.UTF-8", "ANSIBLE_CONFIG": str(CERT / "ansible" / "ansible.cfg")})
+    if r.returncode != 0:
+        return problems + [f"ansible-playbook --list-tasks {play} exited {r.returncode}: {r.stderr[-300:]}"]
+    names = [l.strip().split("\tTAGS:")[0] for l in r.stdout.splitlines() if "\tTAGS:" in l and not l.strip().startswith("play #")]
+    parsed = [n for n, _, _, h in found if not h]
+    if names != parsed:
+        problems.append(f"the tasks this check read from {play} are not ansible-playbook's list: {parsed} against {names}")
+    objects = set()
+    for task in found:
+        for kind, target in play_writes(task, env, raw, problems):
+            objects.add(("file", target) if kind == "file" else (kind, target))
+    neither = sorted(objects - journaled - listed)
+    if neither:
+        problems.append(f"{play}, which {step} runs, writes {neither}, on neither {step}'s journal list nor its reported list")
+    both = sorted(journaled & listed)
+    if both:
+        problems.append(f"{both} are on both of {step}'s lists")
+    for label, side in (("journal", journaled), ("reported", listed)):
+        never = sorted(side - objects)
+        if never:
+            problems.append(f"{step}'s {label} list names {never}, which {play} never writes")
+    return problems
+
+
 def main():
     for tool in ("docker", "openssl", "ansible-playbook"):
         if shutil.which(tool) is None:
@@ -782,6 +908,8 @@ def main():
             check("S5.11i", "a_held_lock_or_a_change_between_read_and_write_stops_with_the_object_untouched", change_between_read_and_write, rig, before)
             check("S5.11j", "a_systemctl_answer_outside_the_pinned_pairs_is_refused", systemctl_pairs, rig, before)
             check("S5.11g", "clean_removes_the_backups_only_after_w10", clean_after_acceptance, rig)
+            check("S5.11k", "w4s_node_play_writes_only_journaled_or_reported_objects", play_scope, "W4", "node.yml")
+            check("S5.11l", "w10s_custody_play_writes_only_journaled_or_reported_objects", play_scope, "W10", "custody.yml")
     finally:
         if host is not None:
             host_play.docker("rm", "-f", "-v", host.name, check=False, timeout=300)
@@ -794,7 +922,7 @@ def main():
             print(f"FAIL {number} {name}: {'; '.join(problems)}")
         else:
             print(f"PASS {number} {name}")
-    if failed or len(results) != 11:
+    if failed or len(results) != 13:
         sys.exit(1)
 
 
