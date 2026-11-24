@@ -1,0 +1,396 @@
+import argparse
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import time
+from decimal import Decimal
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import fbx_request
+import pilot_custody_tls
+
+ROOT = Path(__file__).resolve().parent.parent
+CERT = ROOT / "deploy" / "pilot-cert"
+EVIDENCE = CERT / "evidence" / "testnet4-wallet.json"
+DOMAIN = "pilot.fbatchex.com"
+RAIL = "BTC/bitcoin-testnet4"
+WALLET = "fbx-pilot-testnet4"
+FUNDER = "fbx-smoke-funder"
+EXCHANGE_GROUP = "sg-0907e29bfc5fb2cbf"
+PRIVATE_IP = "172.31.33.120"
+MAINNET_INSTANCE = "i-011bee10bcf21df2a"
+DEPOSIT_SAT = 20000
+WITHDRAW_SAT = 12000
+FEE_CAP_SAT = 5000
+CREDIT_AFTER_SIXTH_S = 3600
+SEND_BOUND_S = 1800
+SIGN_PAGE_BOUND_S = 600
+EXCHANGE_LEASE_BOUND_S = 120
+CUSTODY_LEASE_BOUND_S = 60
+NODE_RECOVER_BOUND_S = 900
+POLL_S = 20
+NAMES = {
+    "E.1": "house_address_is_shown_and_journaled",
+    "E.2": "deposit_address_belongs_to_the_custody_wallet",
+    "E.3": "deposit_is_credited_at_6_confirmations_not_before",
+    "E.4": "withdrawal_reaches_completed_paying_exactly",
+    "E.5": "exchange_restart_keeps_one_credit",
+    "E.6": "custody_restart_keeps_one_broadcast",
+    "E.7": "node_restart_pages_and_recovers",
+    "E.8": "reconciliation_is_clean",
+    "E.9": "network_bounds_match_the_plan",
+    "E.10": "mainnet_node_untouched",
+}
+PROBES = {
+    "cert custody instance to 172.31.33.120:9443, custody leaf": "accepted",
+    "internet to the exchange's public address:9443": "no connection",
+    "internet to the exchange's public address:9444": "no connection",
+    "operator through ssh -L to loopback 9444, operator leaf": "accepted",
+    "cert custody instance to 172.31.33.120:9444, custody leaf": "no connection",
+    "exchange host to the cert custody instance": "refused",
+    "internet to the cert custody instance": "refused",
+}
+
+
+def sat(btc):
+    return int((Decimal(str(btc)) * 100_000_000).to_integral_value())
+
+
+def house(labelled, journaled):
+    if len(labelled) != 1:
+        return [f"{len(labelled)} house addresses"]
+    address = next(iter(labelled))
+    return [] if address == journaled else [f"the house address {address} is not the journaled {journaled}"]
+
+
+def deposit_ismine(info, address):
+    if info.get("address") != address or info.get("ismine") is not True:
+        return [f"{address} is not the custody wallet's (ismine {info.get('ismine')})"]
+    return []
+
+
+def credit(observations, sixth_at):
+    if not observations:
+        return ["no observation"]
+    base = observations[0]["balance"]
+    problems = []
+    for o in observations:
+        if o["confirmations"] < 6 and (o["credits"] or o["balance"] != base):
+            problems.append(f"credited or balance changed at {o['confirmations']} confirmations")
+            break
+    credited = [o for o in observations if o["credits"]]
+    if not credited:
+        return problems + ["not credited"]
+    if max(o["credits"] for o in observations) != 1:
+        problems.append(f"credited {max(o['credits'] for o in observations)} times")
+    if sixth_at is None or credited[0]["at"] - sixth_at > CREDIT_AFTER_SIXTH_S:
+        problems.append(f"credited {None if sixth_at is None else credited[0]['at'] - sixth_at} s after the 6th confirmation, not within {CREDIT_AFTER_SIXTH_S}")
+    return problems
+
+
+def withdrawal(states, started, tx, ismine, destination, pages, alarm_states):
+    done = [s for s in states if s["state"] == "completed" and s["at"] - started <= SEND_BOUND_S]
+    if not done:
+        signed_page = any(0 <= p["at"] - started <= SIGN_PAGE_BOUND_S and "sign" in p["text"] for p in pages if p["text"].startswith("page rail="))
+        if tx is None and signed_page and "ALARM" in alarm_states:
+            return ["sign failure paged, not sent"]
+        return ["not sent in 30 min"]
+    if tx is None:
+        return ["completed with no wallet transaction"]
+    problems = []
+    outputs = tx["decoded"]["vout"]
+    paid = sum(sat(o["value"]) for o in outputs if o["scriptPubKey"].get("address") == destination)
+    if paid != WITHDRAW_SAT:
+        problems.append(f"paid {paid} sat, not {WITHDRAW_SAT}")
+    fee = -sat(tx.get("fee", 0))
+    if fee > FEE_CAP_SAT or fee <= 0:
+        problems.append(f"a fee of {fee} sat, not 1 to {FEE_CAP_SAT}")
+    for o in outputs:
+        address = o["scriptPubKey"].get("address")
+        if address != destination and ismine.get(address) is not True:
+            problems.append(f"an output to {address}, which is not the custody wallet's")
+    return problems
+
+
+def lease_back(lines, after, first, bound):
+    gone = [t for t, text in lines if t >= after and text == first]
+    if not gone:
+        return [f"no '{first}' line after the restart"]
+    held = [t for t, text in lines if t >= gone[0] and text == "lease held"]
+    if not held or held[0] - gone[0] > bound:
+        return [f"no 'lease held' within {bound} s of '{first}'"]
+    return []
+
+
+def restart_credit(lines, after, credits):
+    problems = lease_back(lines, after, "lease lost", EXCHANGE_LEASE_BOUND_S)
+    return problems + ([] if credits == 1 else [f"{credits} credits"])
+
+
+def restart_send(lines, after, sends):
+    problems = lease_back(lines, after, "lease standby", CUSTODY_LEASE_BOUND_S)
+    return problems + ([] if sends == 1 else [f"{sends} sends"])
+
+
+def node_restart(lines, after, alarm_states, health):
+    if not any(t >= after and text.startswith("page rail=") and " cause=node " in f"{text} " for t, text in lines):
+        return ["no page"]
+    problems = [] if "ALARM" in alarm_states else ["the page alarm did not go to ALARM"]
+    if not any(h["at"] >= after and h["at"] - after <= NODE_RECOVER_BOUND_S and h["healthy"] == 1 for h in health):
+        problems.append(f"not healthy again within {NODE_RECOVER_BOUND_S} s")
+    return problems
+
+
+def reconciliation(differences, start, end, deposits, withdrawals, fees):
+    problems = [f"the reconciliation record shows {d}" for d in differences]
+    if end - start != deposits - withdrawals - fees:
+        problems.append(f"the wallet moved {end - start} sat, not deposits {deposits} - withdrawals {withdrawals} - fees {fees}")
+    return problems
+
+
+def network(probes, groups, cert_group):
+    problems = [f"{k}: {probes.get(k)}, not {v}" for k, v in PROBES.items() if probes.get(k) != v]
+    by_id = {g["GroupId"]: g for g in groups.get("SecurityGroups", [])}
+    if set(by_id) != {EXCHANGE_GROUP, cert_group}:
+        return problems + [f"described {sorted(by_id)}, not the exchange's and the cert custody group"]
+    if by_id[cert_group].get("IpPermissions"):
+        problems.append("the cert custody group has an ingress rule")
+    internal = [p for p in by_id[EXCHANGE_GROUP].get("IpPermissions", []) if p.get("FromPort") in (9443, 9444) or p.get("ToPort") in (9443, 9444)
+                or p.get("IpProtocol") == "-1"]
+    if len(internal) != 1:
+        problems.append(f"the exchange group has {len(internal)} rules reaching 9443 or 9444, not one")
+    for p in internal:
+        pairs = [u.get("GroupId") for u in p.get("UserIdGroupPairs", [])]
+        if (p.get("IpProtocol"), p.get("FromPort"), p.get("ToPort")) != ("tcp", 9443, 9443) or pairs != [cert_group] \
+                or p.get("IpRanges") or p.get("Ipv6Ranges") or p.get("PrefixListIds"):
+            ranges = [r.get("CidrIp") for r in p.get("IpRanges", [])]
+            problems.append(f"a rule {p.get('IpProtocol')} {p.get('FromPort')} from {ranges or pairs}, not tcp 9443 from the cert custody group alone")
+    return problems
+
+
+def mainnet(rc, output):
+    return [] if rc == 0 and any(line.startswith("PASS M.1") for line in output.splitlines()) else [f"M.1 exited {rc}: {output.strip()[-200:]}"]
+
+
+def line(number, problems):
+    return f"FAIL {number}: {'; '.join(problems)}" if problems else f"PASS {number} {NAMES[number]}"
+
+
+class Live:
+    def __init__(self, origin, config):
+        self.origin, self.config = origin, config
+        self.key = config / "pilot-cert-smoke-withdraw.key"
+        self.instance = self.out(["bash", str(CERT / "tf.sh"), "output", "-raw", "cert_custody_instance_id"])
+        if self.instance == MAINNET_INSTANCE or not re.fullmatch(r"i-[0-9a-f]{17}", self.instance):
+            raise RuntimeError(f"refused: the cert custody instance is {self.instance}")
+        self.exchange_ip = self.out(["bash", str(ROOT / "deploy" / "aws" / "pilot-tf.sh"), "output", "-raw", "exchange_public_ip"])
+        groups = self.aws("ec2", "describe-instances", "--instance-ids", self.instance, "--query", "Reservations[0].Instances[0].SecurityGroups")
+        if [g.get("GroupName") for g in groups or []] != ["fbx-pilot-cert-custody"]:
+            raise RuntimeError(f"the cert custody instance has the groups {groups}, not fbx-pilot-cert-custody alone")
+        self.cert_group = groups[0]["GroupId"]
+
+    def out(self, args, timeout=600, stdin=None):
+        r = subprocess.run(args, capture_output=True, text=True, timeout=timeout, check=False, input=stdin)
+        if r.returncode != 0:
+            raise RuntimeError(f"{' '.join(args[:4])} exited {r.returncode}: {r.stderr.strip()[-300:]}")
+        return r.stdout.strip()
+
+    def cert(self, command):
+        proxy = f"aws ssm start-session --region us-east-1 --target %h --document-name AWS-StartSSHSession --parameters portNumber=%p"
+        return self.out(["ssh", "-o", f"UserKnownHostsFile={self.config / 'pilot-cert-known_hosts'}", "-o", "StrictHostKeyChecking=yes",
+                         "-o", "BatchMode=yes", "-o", f"ProxyCommand={proxy}", "-i", str(self.config / "pilot-cert-ssh"),
+                         f"ubuntu@{self.instance}", command])
+
+    def exchange(self, command):
+        return self.out(["ssh", "-o", f"UserKnownHostsFile={self.config / 'pilot-exchange-known_hosts'}", "-o", "StrictHostKeyChecking=yes",
+                         "-o", "BatchMode=yes", "-i", str(self.config / "try-host-ssh"), f"admin@{self.exchange_ip}", command])
+
+    def cli(self, wallet, *args):
+        words = " ".join(f"'{a}'" for a in args)
+        return json.loads(self.cert(f"sudo -n -u bitcoin-testnet4 bitcoin-cli -testnet4 -rpccookiefile=/run/bitcoin-testnet4/rpc.cookie "
+                                    f"-rpcwallet={wallet} {words}") or "null")
+
+    def api(self, method, target, body=None):
+        raw = json.dumps(body).encode() if body is not None else b""
+        status, answer = fbx_request.signed(self.origin, str(self.key), method, target, raw)
+        if status != 200:
+            raise RuntimeError(f"{method} {target} answered {status}: {answer}")
+        return answer
+
+    def aws(self, *args):
+        return json.loads(self.out(["aws", "--region", "us-east-1", *args, "--output", "json"]) or "null")
+
+    def service_lines(self, since):
+        events = self.aws("logs", "filter-log-events", "--log-group-name", "fbx-pilot-cert-custody-service", "--start-time", str(int(since * 1000)))
+        return [(e["timestamp"] / 1000, e["message"].strip()) for e in events.get("events", [])]
+
+    def alarm_states(self, since):
+        history = self.aws("cloudwatch", "describe-alarm-history", "--alarm-name", "fbx-pilot-cert-page", "--history-item-type", "StateUpdate",
+                           "--start-date", time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(since)))
+        return [json.loads(h["HistoryData"])["newState"]["stateValue"] for h in history.get("AlarmHistoryItems", [])]
+
+    def health(self, since):
+        lines = self.cert("sudo -n cat /var/log/fbx-custody/health.jsonl")
+        return [h for h in map(json.loads, lines.splitlines()) if h.get("at", 0) >= since]
+
+    def credits(self, txid):
+        answer = self.api("GET", "/v1/deposits")
+        return sum(1 for d in answer.get("deposits", []) if d.get("txid") == txid)
+
+    def deposit_and_watch(self, address, restart_at_confirmations=None):
+        txid = self.cli(FUNDER, "-named", "sendtoaddress", f"address={address}", f"amount={Decimal(DEPOSIT_SAT) / 100_000_000}")
+        observations, sixth_at, restarted = [], None, None
+        deadline = time.time() + 6 * 3600
+        while time.time() < deadline:
+            confirmations = self.cli(FUNDER, "gettransaction", txid).get("confirmations", 0)
+            now = time.time()
+            if confirmations >= 6 and sixth_at is None:
+                sixth_at = now
+            if restart_at_confirmations and restarted is None and confirmations >= restart_at_confirmations:
+                restarted = time.time()
+                self.exchange("sudo -n systemctl restart fbx-pilot")
+            balance = self.api("GET", "/v1/balance").get("btc_available")
+            observations.append({"at": now, "confirmations": confirmations, "balance": balance, "credits": self.credits(txid)})
+            if sixth_at is not None and (observations[-1]["credits"] or now - sixth_at > CREDIT_AFTER_SIXTH_S):
+                break
+            time.sleep(POLL_S)
+        return txid, observations, sixth_at, restarted
+
+    def withdraw(self, destination, restart_after_prepared=False):
+        started = time.time()
+        made = self.api("POST", "/v1/withdrawals", {"asset": "BTC", "network": "bitcoin-testnet4", "to": destination,
+                                                     "amount": str(Decimal(WITHDRAW_SAT) / 100_000_000)})
+        states, restarted, txid = [], None, None
+        while time.time() - started <= SEND_BOUND_S:
+            answer = self.api("GET", f"/v1/withdrawals/{made['id']}")
+            states.append({"at": time.time(), "state": answer.get("state")})
+            if restart_after_prepared and restarted is None and answer.get("state") not in ("pending", None):
+                restarted = time.time()
+                self.cert("sudo -n systemctl restart fbx-custody")
+            sent = [a for a in answer.get("attempts", []) if a.get("txid")]
+            txid = sent[-1]["txid"] if sent else txid
+            if answer.get("state") == "completed":
+                break
+            time.sleep(POLL_S)
+        tx = self.cli(WALLET, "gettransaction", txid, "true", "true") if txid else None
+        return started, states, tx, restarted
+
+    def operator_answer(self):
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        tunnel = subprocess.Popen(["ssh", "-N", "-o", f"UserKnownHostsFile={self.config / 'pilot-exchange-known_hosts'}", "-o", "StrictHostKeyChecking=yes",
+                                   "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes", "-i", str(self.config / "try-host-ssh"),
+                                   "-L", f"127.0.0.1:{port}:127.0.0.1:9444", f"admin@{self.exchange_ip}"])
+        try:
+            deadline = time.time() + 30
+            while time.time() < deadline:
+                try:
+                    socket.create_connection(("127.0.0.1", port), timeout=2).close()
+                    break
+                except OSError:
+                    time.sleep(1)
+            leaf = {"pem": self.config / "pilot-cert-operator.pem", "key": self.config / "pilot-cert-operator.key"}
+            answer = pilot_custody_tls.ask(port, self.config / "pilot-cert-ca" / "server-ca.pem", leaf)
+        finally:
+            tunnel.kill()
+            tunnel.wait()
+        return "refused" if answer[0] == "refused" else "accepted"
+
+    def probes(self):
+        seen = {}
+        for port, name in ((9443, "internet to the exchange's public address:9443"), (9444, "internet to the exchange's public address:9444")):
+            try:
+                with socket.create_connection((self.exchange_ip, port), timeout=5):
+                    seen[name] = "connected"
+            except OSError:
+                seen[name] = "no connection"
+        code = self.cert(f"curl -s -o /dev/null -w '%{{http_code}}' --tlsv1.3 --cacert /etc/fbx-custody/tls/server-ca.pem "
+                         f"--cert /etc/fbx-custody/tls/client.pem --key /etc/fbx-custody/tls/client.key https://{PRIVATE_IP}:9443/internal/v1/journal || true")
+        seen["cert custody instance to 172.31.33.120:9443, custody leaf"] = "accepted" if code == "200" else f"answered {code}"
+        seen["operator through ssh -L to loopback 9444, operator leaf"] = self.operator_answer()
+        code = self.cert(f"curl -s -o /dev/null -w '%{{http_code}}' --connect-timeout 5 --tlsv1.3 --cacert /etc/fbx-custody/tls/server-ca.pem "
+                         f"--cert /etc/fbx-custody/tls/client.pem --key /etc/fbx-custody/tls/client.key https://{PRIVATE_IP}:9444/internal/v1/journal || true")
+        seen["cert custody instance to 172.31.33.120:9444, custody leaf"] = "no connection" if code == "000" else f"answered {code}"
+        private = self.aws("ec2", "describe-instances", "--instance-ids", self.instance, "--query", "Reservations[0].Instances[0].[PrivateIpAddress,PublicIpAddress]")
+        reach = self.exchange(f"timeout 5 bash -c '</dev/tcp/{private[0]}/22' && echo open || echo refused")
+        seen["exchange host to the cert custody instance"] = "refused" if reach.endswith("refused") else "open"
+        try:
+            with socket.create_connection((private[1], 22), timeout=5):
+                seen["internet to the cert custody instance"] = "open"
+        except OSError:
+            seen["internet to the cert custody instance"] = "refused"
+        return seen
+
+
+def smoke(live):
+    if not isinstance(json.loads(Path(live.reconciliation).read_text()), list):
+        raise RuntimeError(f"{live.reconciliation} is not a list of 3a-3 slice 4's reconciliation differences")
+    out = []
+    start_balance = sat(live.cli(WALLET, "getbalances")["mine"]["trusted"])
+    out.append(line("E.1", house(live.cli(WALLET, "getaddressesbylabel", "house"), json.loads(EVIDENCE.read_text())["house_address"])))
+    address = live.api("GET", f"/v1/deposit-address?rail={RAIL}").get("address")
+    out.append(line("E.2", deposit_ismine(live.cli(WALLET, "getaddressinfo", address), address)))
+    txid, observations, sixth_at, _ = live.deposit_and_watch(address)
+    out.append(line("E.3", credit(observations, sixth_at)))
+    destination = live.cli(FUNDER, "getnewaddress")
+    started, states, tx, _ = live.withdraw(destination)
+    ismine = {o["scriptPubKey"].get("address"): live.cli(WALLET, "getaddressinfo", o["scriptPubKey"]["address"]).get("ismine")
+              for o in (tx or {}).get("decoded", {}).get("vout", [])}
+    pages = [{"at": t, "text": text} for t, text in live.service_lines(started) if text.startswith("page rail=")]
+    out.append(line("E.4", withdrawal(states, started, tx, ismine, destination, pages, live.alarm_states(started))))
+    txid2, _, _, restarted = live.deposit_and_watch(address, restart_at_confirmations=3)
+    out.append(line("E.5", restart_credit(live.service_lines(restarted), restarted, live.credits(txid2))))
+    destination2 = live.cli(FUNDER, "getnewaddress")
+    _, _, tx2, restarted = live.withdraw(destination2, restart_after_prepared=True)
+    sends = len([t for t in live.cli(WALLET, "listtransactions", "*", "1000") if t.get("address") == destination2 and t.get("category") == "send"])
+    out.append(line("E.6", restart_send(live.service_lines(restarted), restarted, sends)))
+    restarted = time.time()
+    live.cert("sudo -n systemctl restart bitcoind-testnet4")
+    deadline = time.time() + NODE_RECOVER_BOUND_S
+    while time.time() < deadline and not any(h["healthy"] == 1 and h["at"] > restarted + 60 for h in live.health(restarted)):
+        time.sleep(POLL_S)
+    out.append(line("E.7", node_restart(live.service_lines(restarted), restarted, live.alarm_states(restarted), live.health(restarted))))
+    fees = sum(-sat(live.cli(WALLET, "gettransaction", t["txid"]).get("fee", 0)) for t in (tx, tx2) if t)
+    differences = json.loads(Path(live.reconciliation).read_text())
+    end_balance = sat(live.cli(WALLET, "getbalances")["mine"]["trusted"])
+    out.append(line("E.8", reconciliation(differences, start_balance, end_balance, 2 * DEPOSIT_SAT, 2 * WITHDRAW_SAT, fees)))
+    groups = live.aws("ec2", "describe-security-groups", "--group-ids", EXCHANGE_GROUP, live.cert_group)
+    out.append(line("E.9", network(live.probes(), groups, live.cert_group)))
+    m1 = subprocess.run([sys.executable, "-I", str(ROOT / "check" / "mainnet_node_readonly.py"), "--since", os.environ.get("FBX_W0_TIME", "")],
+                        capture_output=True, text=True, timeout=600, check=False)
+    out.append(line("E.10", mainnet(m1.returncode, m1.stdout + m1.stderr)))
+    return out
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("origin")
+    parser.add_argument("--reconciliation", required=True, help="3a-3 slice 4's reconciliation record's differences for the run, as a JSON list")
+    args = parser.parse_args()
+    for tool in ("ssh", "aws", "terraform", "bash"):
+        if shutil.which(tool) is None:
+            sys.exit(f"FAIL: {tool} is required")
+    if args.origin.rstrip("/") != f"https://{DOMAIN}":
+        sys.exit(f"FAIL: the smoke runs against https://{DOMAIN} alone, not {args.origin}")
+    if not os.environ.get("FBX_W0_TIME"):
+        sys.exit("FAIL: FBX_W0_TIME must be the rollout's W0 time, for M.1")
+    config = Path(os.environ.get("FBX_PILOT_CONFIG", Path.home() / ".config" / "fbx"))
+    try:
+        live = Live(args.origin.rstrip("/"), config)
+        live.reconciliation = args.reconciliation
+        lines = smoke(live)
+    except RuntimeError as e:
+        sys.exit(f"FAIL: {e}")
+    for text in lines:
+        print(text, flush=True)
+    sys.exit(0 if len(lines) == len(NAMES) and all(t.startswith("PASS") for t in lines) else 1)
+
+
+if __name__ == "__main__":
+    main()
