@@ -98,6 +98,8 @@
       ended,
       end,
       balanceAt: 0,
+      balanceGood: "",
+      balanceTimer: null,
       email: "",
       verification: null,
       csrf: null,
@@ -601,6 +603,7 @@
     screen("Trading",
       el("p", { text: `${m.market}: tick ${m.tick} USDT, lot ${m.lot} BTC, fee ${point(String(m.taker_fee_micros), 6)} USDT per fill, a seal every ${seconds(s.interval)}.` }),
       el("h3", { text: "Balances" }), balances,
+      el("p", { id: "balance-freshness", "aria-label": "Balance freshness" }),
       el("button", { type: "button", text: "Claim faucet", on: { click: () => once(faucet) } }),
       fundsPart(),
       el("h3", { text: "Order" }),
@@ -634,9 +637,22 @@
     mine.polling = true;
     try {
       for (let round = 0; round < 2; round += 1) {
-        const b = await request("GET", "/v1/balance");
-        if (s !== mine || !handleRead(b)) return;
+        let b;
+        try {
+          b = await request("GET", "/v1/balance");
+        } catch (e) {
+          staleBalance(mine);
+          throw e;
+        }
+        if (s !== mine) return;
+        if (!handleRead(b)) {
+          staleBalance(mine);
+          return;
+        }
         mine.balanceAt = Date.now();
+        mine.balanceGood = utcNow();
+        setText("balance-freshness", "");
+        armBalance(mine);
         for (const id of ["usdt_available", "usdt_reserved", "fee_reserved"]) setText(`b-${id}`, amounts.usdt(b.data[id]));
         for (const id of ["btc_available", "btc_reserved"]) setText(`b-${id}`, amounts.btc(b.data[id]));
         setText("b-btc_held", typeof b.data.btc_held === "string" ? b.data.btc_held : "?");
@@ -657,6 +673,16 @@
     } finally {
       mine.polling = false;
     }
+  }
+
+  function staleBalance(mine) {
+    if (s !== mine) return;
+    setText("balance-freshness", mine.balanceGood ? `Balances last updated ${mine.balanceGood} UTC; not current.` : "Balances are not current.");
+  }
+
+  function armBalance(mine) {
+    if (mine.balanceTimer) clearTimeout(mine.balanceTimer);
+    mine.balanceTimer = setTimeout(() => staleBalance(mine), FUNDS_STALE_MS);
   }
 
   function fundsPart() {
@@ -711,7 +737,10 @@
   function armStale(f) {
     if (f.staleTimer) clearTimeout(f.staleTimer);
     f.staleTimer = setTimeout(() => {
-      if (s.funds === f) setText("funds-stale", "Funds are not current.");
+      if (s.funds !== f) return;
+      setText("funds-stale", "Funds are not current.");
+      f.railsStale = true;
+      if (f.rails) renderLimits(f, supportedRail(f.rails));
     }, FUNDS_STALE_MS);
   }
 
@@ -759,7 +788,16 @@
   const supportedRail = (rails) => (rails || []).find((r) => r && r.asset === FUNDS_ASSET && r.network === FUNDS_NETWORK) || null;
 
   async function readFunds(mine, f) {
-    const r = await request("GET", "/v1/rails");
+    let r;
+    try {
+      r = await request("GET", "/v1/rails");
+    } catch (e) {
+      if (s === mine && s.funds === f) {
+        f.railsStale = true;
+        renderRails(f);
+      }
+      return false;
+    }
     if (s !== mine || s.funds !== f) return false;
     if (!fundsRead(r) || !Array.isArray(r.data.rails)) {
       f.railsStale = true;
