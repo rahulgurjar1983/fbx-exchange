@@ -210,14 +210,18 @@ class Exchange:
             time.sleep(0.2)
         fail(f"the {self.name} exchange did not print both listening lines in {START_BOUND_S} s: {''.join(self.errors)[-800:]}")
 
-    def journal(self, leaf):
+    def journal(self, leaf, required=True):
         deadline = time.monotonic() + START_BOUND_S
         answer = None
         while time.monotonic() < deadline:
             answer = ask(self.custody, self.tls["server_ca"], leaf)
             if answer[0] == 200:
                 return json.loads(answer[2])
+            if not required and refused(answer) and "ALERT" in str(answer[2]).upper():
+                return None
             time.sleep(0.5)
+        if not required:
+            return None
         fail(f"the {self.name} exchange's custody listener did not answer GET /internal/v1/journal with 200 in {START_BOUND_S} s: {answer}")
 
 
@@ -298,7 +302,7 @@ def main():
         operator = cert.leaf("operator", "operator-client")
         unlisted = cert.leaf("custody", "custody-unlisted")
         feed_url, feed_ca = feed(work)
-        tls = tls_dir(cert, work, "cert-tls", server, custody["printed"] or "0" * 64, operator["printed"] or "0" * 64)
+        tls = tls_dir(cert, work, "cert-tls", server, custody["printed"] or custody["spki"], operator["printed"] or operator["spki"])
         a = Exchange(exe, work, "cert-phase", feed_url, feed_ca, tls)
         a.serve()
         launch = a.journal(custody)
@@ -321,6 +325,12 @@ def main():
             answer = ask(port, tls["server_ca"], leaf)
             if not refused(answer):
                 c2.append(f"{what} got {answer[:2]}, not refused")
+        for leaf, other, what in ((operator, "custody-ca.pem", "the operator leaf"), (custody, "operator-ca.pem", "the custody leaf")):
+            crossed = run(["openssl", "verify", "-x509_strict", "-purpose", "sslclient", "-CAfile", str(tls["dir"] / other), str(leaf["pem"])], check_rc=False)
+            if crossed.returncode == 0:
+                c2.append(f"{what} verifies against {other}, so one CA signs both client roles")
+        if spki_of_cert(tls["dir"] / "custody-ca.pem") == spki_of_cert(tls["dir"] / "operator-ca.pem"):
+            c2.append("the custody and operator CAs share a key")
         check("C.2", "each_leaf_is_refused_on_the_other_listener", c2)
 
         c3 = []
@@ -390,8 +400,8 @@ def main():
         fresh_tls = tls_dir(fresh, work, "fresh-tls", fresh_server, f"{fresh_custody['spki']},{custody['spki']}", fresh_operator["spki"])
         b = Exchange(exe, work, "fresh", feed_url, feed_ca, fresh_tls)
         b.serve()
-        fresh_launch = b.journal(fresh_custody)
-        c7 = []
+        fresh_launch = b.journal(fresh_custody, required=False)
+        c7 = [] if fresh_launch is not None else ["the fresh exchange refused its own fresh custody leaf"]
         for leaf, what in ((custody, "the cert-phase custody leaf"), (unlisted, "the cert-phase unlisted leaf")):
             answer = ask(b.custody, fresh_tls["server_ca"], leaf)
             if not refused(answer):
@@ -428,7 +438,9 @@ def main():
                                   + f"FBX_CUSTODY_CERT={fresh_custody['pem']}\nFBX_CUSTODY_KEY={fresh_custody['key']}\n")
         journal_cert, journal_fresh = work / "journal-cert.json", work / "journal-fresh.json"
         journal_cert.write_text(json.dumps(launch))
-        journal_fresh.write_text(json.dumps(fresh_launch))
+        journal_fresh.write_text(json.dumps(fresh_launch or {}))
+        if fresh_launch is None:
+            c8.append("no fresh journal answer to compare")
         cert_wallet, fresh_wallet = FIXTURES / "pilot_cert_wallet_descriptors.json", FIXTURES / "pilot_fresh_wallet_descriptors.json"
         rc, said = gate(inventory, fresh_settings, fresh_wallet, journal_fresh)
         if rc != 0 or not said.startswith("PASS"):
