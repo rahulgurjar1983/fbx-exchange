@@ -358,10 +358,27 @@ fbx-exchange CI with `check/test_env.sh`).
 | C.2 | `each_leaf_is_refused_on_the_other_listener` | one CA for both |
 | C.3 | `an_unlisted_leaf_of_the_right_ca_is_refused` | the digest not printed |
 | C.4 | `a_group_readable_ca_or_key_stops_the_exchange` | the play writes 0440 |
-| C.5 | `the_custody_binary_trusts_only_the_server_ca` | one CA for both |
+| C.5 | `the_custody_binary_trusts_only_the_server_ca`: not built here; proposed for fbx-custody's CI, which already builds this exchange at a pinned commit (owner ruling pending) | one CA for both |
 | C.6 | `cert_ca_refuses_a_reused_key_and_prints_no_private_key` | no guard |
 | C.7 | `an_exchange_with_another_custody_ca_refuses_the_cert_phase_leaf` (the real leaf and CA of W6, against an exchange given a fresh CA) | the inventory's CA reused |
 | C.8 | `cert_artifacts_absent_refuses_each_listed_value` (settings that name the real cert-phase PEM files under new names with no hash text in them, a wallet holding the real public descriptors, a journal answering the real launch hash: each refused; fresh ones pass) | a string search passes the renamed PEM |
+
+Slice 3 as built (build 2). `deploy/pilot-cert/cert-ca.sh` takes `init` (three P-256 CAs in
+`${FBX_PILOT_CONFIG:-~/.config/fbx}/pilot-cert-ca`, 0700, keys 0600; never over an existing one),
+`sign server|custody|operator <csr> <out>`, `ca <role> <out>` and `inventory <out>`. It writes
+every certificate it hands out at 0400, the mode the hosts keep, so C.4's red is "cert-ca.sh
+writes 0440"; no play writes these files in slice 3. `check/cert_artifacts_absent.py` takes
+`--inventory`, `--settings` (KEY=VALUE files), `--descriptors` (a `listdescriptors false`
+answer) and `--journal` (a `GET /internal/v1/journal` answer). It hashes the SPKI of every
+certificate and private key in each file a setting names, reads every `*_LEAF_KEYS` list, computes
+each descriptor's BIP-380 checksum and refuses one that differs from the given one (spike 15:
+`getdescriptorinfo` gives `8fhd9pwu` for the BIP's example, as the script does), and compares the
+launch hash. A setting naming a file it cannot read is an unknown and fails. The inventory's keys
+are `spki_sha256`, `launch` and `descriptor_checksums`. **Stated limit:** the house address is not
+compared, since no mainnet setting names one. Offline, C.7's "real leaf and CA of W6" are the ones
+cert-ca.sh makes in the run, and C.8's wallets are the recorded `listdescriptors false` answers of
+two throwaway testnet4 wallets (spike 15, `check/fixtures/pilot_*_wallet_descriptors.json`),
+since the CI host has no Bitcoin Core outside the slice 2 container.
 
 **Slice 4: compose overlay.** K.1 `custody_overlay_keeps_plan_1x_settings_and_adds_both_listeners`
 (merged model; red: `!override` drops keys). K.2 `net_publishes_9443_on_the_private_address_and_9444_on_loopback_only`
