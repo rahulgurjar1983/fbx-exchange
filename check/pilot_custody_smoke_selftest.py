@@ -105,18 +105,27 @@ def e5(s, a, passed, p):
 
 
 def e6(s, a, passed, p):
-    states = [{"at": 1980, "state": "requested"}, {"at": 1985, "state": "sending"}, {"at": 2030, "state": "in_flight"}, {"at": 2400, "state": "completed"}]
+    if s.NAMES["E.6"] != "custody_restart_during_a_withdrawal_pays_once":
+        p.append(f"E.6 is named {s.NAMES['E.6']}, not custody_restart_during_a_withdrawal_pays_once")
+    b = a["broadcast_side"]
+    tx = b["txid"]
+    other = "ab" * 32
+    for views, want in (({tx: b["not_broadcast"]}, "before_broadcast"), ({tx: b["in_mempool"]}, "after_broadcast"), ({tx: b["mined"]}, "after_broadcast"),
+                        ({tx: b["not_broadcast"], other: b["mined"]}, "after_broadcast"), ({}, "unknown"),
+                        ({tx: {"mempool": [1, "error: timeout on transient error"], "wallet": b["not_broadcast"]["wallet"]}}, "unknown"),
+                        ({tx: {"mempool": b["not_broadcast"]["mempool"], "wallet": [18, "error code: -18\nerror message:\nRequested wallet does not exist"]}}, "unknown"),
+                        ({tx: {"mempool": b["not_broadcast"]["mempool"]}}, "unknown")):
+        got = s.broadcast_side(views)
+        if got != want:
+            p.append(f"the node answers {sorted(views)} give the side {got!r}, not {want!r}")
     lines = periodic(1000, 1990) + [(2000, "lease standby"), (2020, "lease held")] + periodic(2080, 2400)
-    expect(p, "E.6", s.line("E.6", s.restart_send(lines, 1990, 1, states)), passed["E.6"])
-    expect(p, "E.6", s.line("E.6", s.restart_send(lines, 1990, 2, states)), "FAIL E.6: 2 sends")
-    fast = [{"at": 1980, "state": "requested"}, {"at": 1981, "state": "in_flight"}, {"at": 1990, "state": "completed"}]
-    expect(p, "E.6", s.line("E.6", s.restart_send(lines, None, 1, fast)), "FAIL E.6: missed the prepared state")
-    after = [{"at": 1980, "state": "sending"}, {"at": 1985, "state": "completed"}]
-    expect(p, "E.6", s.line("E.6", s.restart_send(lines, 1990, 1, after)), "FAIL E.6: missed the prepared state")
-    early = [{"at": 1980, "state": "requested"}, {"at": 2030, "state": "sending"}]
-    expect(p, "E.6", s.line("E.6", s.restart_send(lines, 1990, 1, early)), "FAIL E.6: missed the prepared state")
+    for side in ("before_broadcast", "after_broadcast"):
+        expect(p, "E.6", s.line("E.6", s.restart_send(lines, 1990, 1, side), tested=side), f"{passed['E.6']} (tested: {side})")
+        expect(p, "E.6", s.line("E.6", s.restart_send(lines, 1990, 2, side), tested=side), "FAIL E.6: 2 sends")
+    expect(p, "E.6", s.line("E.6", s.restart_send(lines, 1990, 1, "unknown"), tested="unknown"), "FAIL E.6: the broadcast side is unknown")
+    expect(p, "E.6", s.line("E.6", s.restart_send(lines, None, 1, None), tested=None), "FAIL E.6: no restart during the withdrawal")
     late = periodic(1000, 2400) + [(1990 + s.CUSTODY_LEASE_BOUND_S + 5, "lease standby"), (1990 + s.CUSTODY_LEASE_BOUND_S + 10, "lease held")]
-    expect(p, "E.6", s.line("E.6", s.restart_send(sorted(late), 1990, 1, states)), "FAIL E.6")
+    expect(p, "E.6", s.line("E.6", s.restart_send(sorted(late), 1990, 1, "before_broadcast"), tested="before_broadcast"), "FAIL E.6")
 
 
 def e7(s, a, passed, p):
@@ -168,7 +177,9 @@ def e9(s, a, passed, p):
 
 
 def e10(s, a, passed, p):
-    expect(p, "E.10", s.line("E.10", s.mainnet(0, "PASS M.1 mainnet_node_never_targeted\n")), passed["E.10"])
+    if s.NAMES["E.10"] != "mainnet_instance_and_volumes_unchanged_and_node_syncing" or "untouched" in s.NAMES["E.10"]:
+        p.append(f"E.10 is named {s.NAMES['E.10']}, not mainnet_instance_and_volumes_unchanged_and_node_syncing")
+    expect(p, "E.10", s.line("E.10", s.mainnet(0, "PASS M.1 mainnet_instance_and_volumes_unchanged_and_node_syncing: AWS shows the instance and both volumes unchanged\n")), passed["E.10"])
     expect(p, "E.10", s.line("E.10", s.mainnet(1, "FAIL M.1: LaunchTime changed\n")), "FAIL E.10")
 
 

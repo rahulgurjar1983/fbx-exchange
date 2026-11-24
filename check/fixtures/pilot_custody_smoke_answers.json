@@ -1,5 +1,38 @@
 {
- "_source": "bitcoin-cli answers: a local Bitcoin Core 30.2 regtest node, wallets custody and funder (spike 16); security groups and the alarm: read-only describe-security-groups of sg-0907e29bfc5fb2cbf and sg-0ea24d29a70adb1f7 and describe-alarms of fbx-pilot-node-disk on 2026-11-24, the operator's /32 replaced by 192.0.2.1/32, the cert group (not yet made) as the mainnet custody group's empty shape under a placeholder id with the planned 9443 rule added, the alarm renamed to the page alarm; rail_state and deposits: the exchange's answer forms (internal_protocol.rs rail_state_answer, http.rs list_deposits) holding spike 16's house address and deposit txid, built by hand since no exchange ran with that wallet (build 2, review round 1)",
+ "_source": "bitcoin-cli answers: a local Bitcoin Core 30.2 regtest node, wallets custody and funder (spike 16); security groups and the alarm: read-only describe-security-groups of sg-0907e29bfc5fb2cbf and sg-0ea24d29a70adb1f7 and describe-alarms of fbx-pilot-node-disk on 2026-11-24, the operator's /32 replaced by 192.0.2.1/32, the cert group (not yet made) as the mainnet custody group's empty shape under a placeholder id with the planned 9443 rule added, the alarm renamed to the page alarm; rail_state and deposits: the exchange's answer forms (internal_protocol.rs rail_state_answer, http.rs list_deposits) holding spike 16's house address and deposit txid, built by hand since no exchange ran with that wallet (build 2, review round 1); broadcast_side: spike 18's bitcoin-cli exit codes and answers on a local Core 30.2 regtest node for one txid signed (walletprocesspsbt) and not broadcast, then in the mempool, then mined (review round 2)",
+ "broadcast_side": {
+  "in_mempool": {
+   "mempool": [
+    0,
+    "{\"vsize\": 141, \"weight\": 561, \"height\": 101}"
+   ],
+   "wallet": [
+    0,
+    "{\"amount\": 0.00000000, \"fee\": -0.00001410, \"confirmations\": 0}"
+   ]
+  },
+  "mined": {
+   "mempool": [
+    5,
+    "error code: -5\nerror message:\nTransaction not in mempool"
+   ],
+   "wallet": [
+    0,
+    "{\"amount\": 0.00000000, \"fee\": -0.00001410, \"confirmations\": 1}"
+   ]
+  },
+  "not_broadcast": {
+   "mempool": [
+    5,
+    "error code: -5\nerror message:\nTransaction not in mempool"
+   ],
+   "wallet": [
+    5,
+    "error code: -5\nerror message:\nInvalid or non-wallet transaction id"
+   ]
+  },
+  "txid": "356816886f0689d5c6c0e50655c9ad6e6e0ca301fff3492478cacdb812ff062f"
+ },
  "cert_group": "sg-0c0ffee0c0ffee000",
  "deposit_address": "bcrt1qvqn8ug34qzxgfl8dj5e0rd4n7cy4hlar74ntnt",
  "deposits": {

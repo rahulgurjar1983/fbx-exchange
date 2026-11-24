@@ -20,7 +20,10 @@ def main():
     now = datetime.fromisoformat(a["recorded_at"].replace("Z", "+00:00")).timestamp()
     first = a["filter_log_events"][0]["timestamp"] / 1000
     since = first - 600
-    passed = f"PASS M.1 {m.NAME}"
+    passed = ("PASS M.1 mainnet_instance_and_volumes_unchanged_and_node_syncing: in AWS's view i-011bee10bcf21df2a is running, launched before "
+              "the window, and both volumes keep their one attachment to it from before the window; the node's hourly measure line stayed "
+              "mainnet, synced and rising; both node alarms are OK; no step of this rollout targets these ids (pilot_cert_plan.py and play.sh "
+              "refuse them: T.6, N.4). A change that leaves the node running and syncing is not seen")
 
     def run(answers=None, at_since=since, at_now=now):
         answers = answers or a
