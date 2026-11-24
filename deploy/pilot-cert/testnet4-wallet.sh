@@ -164,7 +164,7 @@ restore() {
   local ciphertext="$1" identity="$2" record="$3"
   for tool in age bitcoind bitcoin-cli python3; do command -v "$tool" > /dev/null || stop "$tool is required"; done
   for path in "$ciphertext" "$identity" "$record"; do [ -f "$path" ] || stop "$path is missing"; done
-  local chain port
+  local port
   chain="$(json 'print(v["chain"])' < "$record")"
   [[ "$chain" =~ ^(testnet4|regtest)$ ]] || stop "the evidence's chain is '$chain', not testnet4 or regtest"
   port="$(python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
