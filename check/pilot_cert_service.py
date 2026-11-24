@@ -45,6 +45,8 @@ DISK_RUNTIME = "/var/lib/fbx-test/disk-runtime"
 SPY = "/var/lib/fbx-test/spy"
 SYNC_SPY = "/var/lib/fbx-test/sync-spy"
 SYNC_LOG = "/var/lib/fbx-test/sync.log"
+SWAP_FLAG = "/var/lib/fbx-test/swap-backup"
+BACKUP_ORIG = "/var/lib/fbx-test/backup.orig"
 MARKER = "/var/lib/fbx-test/restore-marker"
 DURING = "/var/lib/fbx-test/scan-during"
 RESTORED = "/var/lib/fbx-test/restore.json"
@@ -521,7 +523,7 @@ def restore_run(box, evidence, out, runtime=MEM):
 def s5_7(box, recipient):
     problems = []
     if recipient is None:
-        return ["age-keygen is not on the host, so no backup was made"], None
+        return ["age-keygen is not on the host, so no backup was made"], None, None
     head = box.sh(f"head -c 21 {BACKUP}; echo; stat -c '%a %U' {BACKUP}", check=False).stdout.splitlines()
     if head != ["age-encryption.org/v1", "400 root"]:
         problems.append(f"the backup begins and is held as {head}, not age-encryption.org/v1 at 400 root")
@@ -531,7 +533,9 @@ def s5_7(box, recipient):
     box.sh(f"cat > /usr/local/sbin/fbx-test-keysecrets", stdin=KEY_SECRETS)
     box.sh(f"age -d -i {AGE_KEY} {BACKUP} | python3 -I /usr/local/sbin/fbx-test-keysecrets > {SECRETS}")
     box.sh(f"cat > {SPY}/bitcoin-cli && chmod 755 {SPY}/bitcoin-cli", stdin=f"""#!/bin/sh
-case "$*" in *listdescriptors*) python3 -I /usr/local/sbin/fbx-test-keyscan {MARKER} {SECRETS} {DURING} ;; esac
+case "$*" in *listdescriptors*) python3 -I /usr/local/sbin/fbx-test-keyscan {MARKER} {SECRETS} {DURING}
+  if [ -e {SWAP_FLAG} ]; then rm -f {SWAP_FLAG}; cp -p {BACKUP} {BACKUP_ORIG}; chmod 0600 {BACKUP}; printf x >> {BACKUP}; chmod 0400 {BACKUP}; fi ;;
+esac
 exec /usr/local/bin/bitcoin-cli "$@"
 """)
     secrets_held = json.loads(box.sh(f"cat {SECRETS}").stdout)
@@ -587,19 +591,33 @@ exec /usr/local/bin/bitcoin-cli "$@"
         rc, out = restore_run(box, "/var/lib/fbx-test/evidence-case.json", "/var/lib/fbx-test/restore-case.json")
         if rc == 0 or said not in out or box.exists("/var/lib/fbx-test/restore-case.json"):
             problems.append(f"a restore against evidence naming {label} exited {rc}, not refused with {said!r} and no restore evidence: {out[-600:]}")
+    box.sh(f"rm -f {BACKUP_ORIG} && touch {SWAP_FLAG}")
+    rc, out = restore_run(box, EVIDENCE, "/var/lib/fbx-test/restore-swapped.json")
+    swapped = json.loads(box.sh("cat /var/lib/fbx-test/restore-swapped.json", check=False).stdout or "{}")
+    original = sha(box, BACKUP_ORIG)
+    if rc != 0 or not original or swapped.get("backup_sha256") != original or swapped.get("backup_sha256") == sha(box, BACKUP):
+        problems.append(f"with the on-disk backup replaced between the decrypt and the hash, the drill exited {rc} and its proof names "
+                        f"{swapped.get('backup_sha256')!r}, not the restored copy's {original!r}: {out[-400:]}")
+    box.sh(f"test -f {BACKUP_ORIG} && cp -p {BACKUP_ORIG} {BACKUP}", check=False)
     left = box.sh("grep -lx bitcoind /proc/[0-9]*/comm 2>/dev/null | wc -l", check=False).stdout.strip()
     if left != nodes:
         problems.append(f"{left} bitcoind processes run after the restore drills, not the {nodes} before them")
-    return problems, ({"backup_sha256": restored.get("backup_sha256"), "evidence_sha256": restored.get("evidence_sha256")} if not problems else None)
+    proof = {"backup_sha256": restored.get("backup_sha256"), "evidence_sha256": restored.get("evidence_sha256")} if not problems else None
+    return problems, proof, ({"backup_sha256": swapped.get("backup_sha256"), "evidence_sha256": swapped.get("evidence_sha256")} if original else None)
 
 
-def restore_gate(box, custody_image, journal, restore):
+def restore_gate(box, custody_image, journal, restore, swapped):
     problems = []
-    if restore is None:
+    if restore is None or swapped is None:
         return ["no restore evidence, so the custody play's gate was not tested"]
-    for label, given in (("no restore evidence", None), ("restore evidence of another backup", {**restore, "backup_sha256": "0" * 64}),
-                         ("restore evidence of another wallet evidence", {**restore, "evidence_sha256": "0" * 64})):
+    for label, given, replaced in (("no restore evidence", None, False), ("restore evidence of another backup", {**restore, "backup_sha256": "0" * 64}, False),
+                                   ("restore evidence of another wallet evidence", {**restore, "evidence_sha256": "0" * 64}, False),
+                                   ("the proof of a drill whose on-disk backup was replaced during it, against the replaced file", swapped, True)):
+        if replaced:
+            box.sh(f"cp -p {BACKUP} {BACKUP_ORIG} && chmod 0600 {BACKUP} && printf x >> {BACKUP} && chmod 0400 {BACKUP}")
         rc, out = custody_play(box, custody_image, journal, restore=given)
+        if replaced:
+            box.sh(f"cp -p {BACKUP_ORIG} {BACKUP}")
         made = box.sh(f"ls -d /etc/fbx-custody/service.env /etc/systemd/system/fbx-custody.service /usr/local/lib/fbx/custody-passphrase 2>/dev/null; "
                       f"getent passwd {USER}; getent group {AGENT}", check=False).stdout.strip()
         if rc == 0 or made:
@@ -1050,13 +1068,13 @@ def main():
             ready = peers_and_explorer(box)
             recipient = age_identity(box)
             s5_6(box, recipient, right)
-            s5_7_problems, restore = s5_7(box, recipient)
+            s5_7_problems, restore, swapped = s5_7(box, recipient)
             if wallet_info(box).get("unlocked_until") != 0:
                 drop_wallet(box)
                 operators_wallet(box, right)
             custody_tls(box, tlsd["server_ca"], custody)
             custody_image = load_image(box, image)
-            check("S5.7", "the_backup_restores_the_same_addresses", s5_7_problems + restore_gate(box, custody_image, journal, restore))
+            check("S5.7", "the_backup_restores_the_same_addresses", s5_7_problems + restore_gate(box, custody_image, journal, restore, swapped))
             offset = box.log_size()
             rc, out = custody_play(box, custody_image, journal, restore=restore)
             if rc != 0:
