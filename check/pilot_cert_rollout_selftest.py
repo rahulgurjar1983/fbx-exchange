@@ -775,10 +775,10 @@ def main():
             check("S5.11d", "after_a_crash_rollback_leaves_what_another_actor_made", crash_then_another_actor, rig, before)
             check("S5.11e", "rollback_stops_on_a_later_edit_and_touches_nothing_more", later_edit, rig, before)
             check("S5.11f", "a_forged_or_duplicated_journal_line_is_refused_by_line", forged_lines, rig, before)
-            check("S5.11g", "clean_removes_the_backups_only_after_w10", clean_after_acceptance, rig)
             check("S5.11h", "a_restored_line_skips_a_step_only_on_the_hosts_proof_and_no_w_step_follows_removed_backups", restored_proof, rig, before)
             check("S5.11i", "a_held_lock_or_a_change_between_read_and_write_stops_with_the_object_untouched", change_between_read_and_write, rig, before)
             check("S5.11j", "a_systemctl_answer_outside_the_pinned_pairs_is_refused", systemctl_pairs, rig, before)
+            check("S5.11g", "clean_removes_the_backups_only_after_w10", clean_after_acceptance, rig)
     finally:
         if host is not None:
             host_play.docker("rm", "-f", "-v", host.name, check=False, timeout=300)
