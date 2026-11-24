@@ -441,7 +441,7 @@ def crash_then_another_actor(rig, before):
     problems += [f"the stopped rollback changed {d}" for d in differences(during, state(rig.host))]
     if "/etc/fbx-custody/service.env" not in out + err or "fbx-custody-health.timer" not in out + err:
         problems.append(f"the rollback did not name the objects it could not account for: {(out + err)[-400:]}")
-    rig.host.sh("systemctl stop fbx-custody-health.timer && rm /etc/fbx-custody/service.env /etc/systemd/system/fbx-custody-health.service && systemctl daemon-reload")
+    rig.host.sh("systemctl stop fbx-custody-health.timer && rm -f /etc/fbx-custody/service.env /etc/systemd/system/fbx-custody-health.service && systemctl daemon-reload")
     rc, out, err = rig.run("cert3", "rollback")
     if rc != 0 or differences(before, state(rig.host)):
         problems.append(f"with the actor's objects gone the rollback exited {rc} or the host differs: {(out + err)[-400:]}")
@@ -475,12 +475,13 @@ def later_edit(rig, before):
 
 def forged_lines(rig, before):
     problems = []
-    rc, out, err = rig.run("cert5", "W10", COMMIT, DIGEST)
-    if rc != 0:
-        return [f"W10 exited {rc}: {(out + err)[-600:]}"]
+    for args in (("W5",), ("W10", COMMIT, DIGEST)):
+        rc, out, err = rig.run("cert5", *args)
+        if rc != 0:
+            return [f"{args[0]} exited {rc}: {(out + err)[-600:]}"]
     path = rig.journal("cert5")
     whole = path.read_text()
-    prior = next(json.loads(l) for l in whole.splitlines() if '"event":"prior"' in l)
+    prior = next(json.loads(l) for l in whole.splitlines() if '"step":"W10","event":"prior"' in l)
     duplicate = dict(prior, objects=[{"kind": "file", "path": VICTIM, "present": False}, {"kind": "unit", "path": VICTIM_UNIT, "exists": False, "enabled": "not-found", "active": "inactive"}])
     swapped = json.loads(json.dumps(prior))
     for o in swapped["objects"]:
