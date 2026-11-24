@@ -2233,7 +2233,7 @@ def recorder_sees(t, address, txid):
         page.close()
 
 
-def swapped_answer(t, page, name, match, what, wanted):
+def swapped_answer(t, page, name, match, what, wanted, shown, needles):
     own = t.ctx.cookies()
     try:
         b.until(page, f"window.__{name}Held > 0")
@@ -2243,9 +2243,13 @@ def swapped_answer(t, page, name, match, what, wanted):
         got = answer.value.json()
         if got.get("account") != t.b.account or not wanted(got):
             b.fail(f"the held {what} read was not answered for the other account: {got}")
-        expect(page.get_by_role("heading", name="Sign in", exact=True)).to_be_visible()
+        signed_out = page.get_by_role("heading", name="Sign in", exact=True)
+        leak = page.get_by_text(re.compile("|".join(re.escape(n) for n in needles)))
+        expect(signed_out.or_(leak).first).to_be_visible()
+        never_shown(shown, (recorded(page), page.locator("body").inner_text()), needles)
+        expect(signed_out).to_be_visible()
         expect(page.get_by_text("your session ended; sign in again", exact=True)).to_be_visible()
-        return recorded(page), page.locator("body").inner_text()
+        never_shown(shown, (recorded(page), page.locator("body").inner_text()), needles)
     finally:
         t.ctx.add_cookies(own)
 
@@ -2266,9 +2270,9 @@ def other_address_never_shown(t):
     page = recorded_page(t, ADDRESS_HOLD)
     try:
         page.goto("/")
-        seen = swapped_answer(t, page, "address", lambda u: "/v1/deposit-address?" in u, "deposit address",
-                              lambda got: got.get("state") == "ready" and got.get("address") == BOUND_B)
-        never_shown("the deposit address or its QR code", seen, [BOUND_B])
+        swapped_answer(t, page, "address", lambda u: "/v1/deposit-address?" in u, "deposit address",
+                       lambda got: got.get("state") == "ready" and got.get("address") == BOUND_B,
+                       "the deposit address or its QR code", [BOUND_B])
     finally:
         page.close()
         back_to_trading(t)
@@ -2283,9 +2287,9 @@ def other_rows_never_shown(t):
     page = recorded_page(t, DEPOSITS_HOLD)
     try:
         page.goto("/")
-        seen = swapped_answer(t, page, "deposits", lambda u: "/v1/deposits?" in u and "before=" not in u, "first deposits page",
-                              lambda got: {d.get("txid") for d in got.get("deposits", [])} >= set(theirs))
-        never_shown("a deposit row", seen, [f"Transaction {x}" for x in theirs])
+        swapped_answer(t, page, "deposits", lambda u: "/v1/deposits?" in u and "before=" not in u, "first deposits page",
+                       lambda got: {d.get("txid") for d in got.get("deposits", [])} >= set(theirs),
+                       "a deposit row", [f"Transaction {x}" for x in theirs])
     finally:
         page.close()
         back_to_trading(t)
@@ -2300,9 +2304,9 @@ def other_rows_never_shown(t):
         older.click()
         b.until(page, "window.__olderDepositsHeld > 0")
         page.route(first_page, lambda route: route.abort() if route.request.method == "GET" else route.continue_())
-        seen = swapped_answer(t, page, "olderDeposits", lambda u: "/v1/deposits?" in u and "before=" in u, "older deposits page",
-                              lambda got: older_b in {d.get("txid") for d in got.get("deposits", [])})
-        never_shown("an older deposit row", seen, [f"Transaction {older_b}"])
+        swapped_answer(t, page, "olderDeposits", lambda u: "/v1/deposits?" in u and "before=" in u, "older deposits page",
+                       lambda got: older_b in {d.get("txid") for d in got.get("deposits", [])},
+                       "an older deposit row", [f"Transaction {older_b}"])
     finally:
         page.unroute(first_page)
         page.close()
