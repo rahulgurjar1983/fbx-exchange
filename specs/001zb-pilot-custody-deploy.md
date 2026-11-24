@@ -8,7 +8,10 @@ rule, no record kind and no API route. Lines cited in fbx-exchange were read at 
 `/home/oem/claude/fbx-custody-svc3`) unless marked `main` (`0b77ed6`). Spike output is saved,
 timestamped and sanitized (no secrets, no email addresses, the operator's address replaced) in
 `/home/oem/claude/fbx-next/design-review-2026-11-18/plan1zb-spikes/` (called `spikes/` below).
-Only read-only AWS calls were made.
+Only read-only AWS calls were made. Build 3 (2026-11-24) added six accepted amendments: the
+pinned AWS CLI (fact 23), `docker run --init` and the leftover container cleared (fact 24), the
+journal hash read with the client leaf, the AWS CLI and wallet script moved into W4's node play,
+and the image's trust (fact 25).
 
 ## Why
 
@@ -51,6 +54,9 @@ a measured gate for each estimate.
 | 20 | Who may withdraw | config | `crates/fbx-api/src/http.rs:5672-5681`, `:2346-2360`, `:6127-6145` | a withdrawal needs a key with `withdraw` true, made through the page's `/v1/keys` from a session; `fbx-exchange key create` makes only `trade` or `read` (`main.rs:86-92`) |
 | 21 | A wallet's birth, and its backup through `age` | live (local 30.2, testnet4, `connect=0`; `age` v1.2.1, a throwaway spike tool) | `spikes/11-backup-to-age-and-restore.txt`, `spikes/11b-scan-positive-control.txt` | a fresh encrypted wallet reads `unlocked_until` 0, `txcount` 0, `birthtime` equal to the second before `createwallet`. `listdescriptors true \| age` exits 0 and leaves no `tprv` in any file of either datadir, the output folder or `/tmp`; the same scan finds a planted plaintext file. `importdescriptors` into a fresh blank wallet: 8 imported, public descriptors equal, the house address `ismine`, 20 receive addresses equal. The scan looks for the text form only (an unencrypted wallet's database held no `tprv` text either) |
 | 22 | Formatting through a held descriptor | live (local, the check image, loop devices) | `spikes/14-mkfs-blkid-through-fd.txt` | `blkid -p`, `lsblk` and `mkfs.ext4` take `/proc/self/fd/N` (rc 0; the descriptor's device gets the ext4); `udevadm info --name=/proc/self/fd/N` does not (`Unknown device`), `udevadm info` on `/sys/dev/block/$(stat -L -c '%Hr:%Lr' /proc/self/fd/N)` gives `ID_SERIAL_SHORT`. With the by-id link moved to another device after the open, `mkfs.ext4` through the descriptor formats the first device and leaves the link's new target blank |
+| 23 | An AWS CLI on the instance | live (build 3) | `spikes/20-aws-cli-pin.txt` | Ubuntu 24.04 has no `awscli` package. AWS CLI 2.40.0 (`awscli-exe-linux-x86_64-2.40.0.zip`, committed 2026-11-10) has SHA-256 `4a6d3415…e299e7`; its signature is good but AWS's key reads expired, so the SHA-256 pin is what the play checks |
+| 24 | The container's stop | live (build 3, the slice 5 test host) | `check/pilot_cert_service.py` runs | without `--init` the service, as PID 1, ignored `SIGTERM` and `systemctl stop` hung for the 60 s stop bound; with `--init` it stops at once. A killed run can leave a stopped `fbx-custody` container whose name blocks the next `docker run --name` |
+| 25 | The image's trust | config (fbx-custody 3a-3 "The image's trust", `f9a9903`) | spike 19 item 5 | the image holds no CA store; the node client trusts no TLS root and refuses a node URL that is not `http`; only the exchange client trusts `FBX_CUSTODY_CA` |
 
 ## 2. Build or buy
 
@@ -176,36 +182,41 @@ An hourly timer runs `node_measure.py` into `/var/log/fbx-node-testnet4/measure.
 
 **Dependencies, not built here:** fbx-custody slices 1-4 merged (main has only slice 5); the
 pilot-flag setting `FBX_BITCOIN_PILOT=1`, so the binary uses `connect_pilot`, opening the
-operator's encrypted wallet and creating none (fact 19; now in fbx-custody); the `lease held`
+operator's encrypted wallet and creating none (fact 19; now in fbx-custody); the image's trust
+(fact 25: no CA store in the image, so the node URL is `http` only); the `lease held`
 line, printed at least once a minute while held (fact 19; now in fbx-custody); a `Dockerfile` on fbx-exchange's pinned base images
 (`Dockerfile:1`, `:10`); the certification journal launched with plan 1z section 5's file (gap
 map item 9).
 
 **Image.** `deploy/pilot-cert/push-custody-image.sh <commit>` clones that commit into a fresh
 `mktemp -d`, builds, pushes `fbx-custody:<commit>` to the new `IMMUTABLE` repository `fbx-custody`
-and prints the digest, which is all the play takes.
+and prints the digest, the only image value the play takes.
 
 **Settings** (`/etc/fbx-custody/service.env`, root 0644, no secret): `FBX_CUSTODY_JOURNAL` (the
 launch hash from `GET journal`); `FBX_CUSTODY_INTERNAL_URL=https://172.31.33.120:9443`;
 `FBX_CUSTODY_CA=/etc/fbx-custody/tls/server-ca.pem` (the server CA alone); `FBX_CUSTODY_CERT`,
 `FBX_CUSTODY_KEY` (`client.pem`, `client.key` there); `FBX_CUSTODY_RAILS=BTC/bitcoin-testnet4`;
-`FBX_BITCOIN_RPC_URL=http://127.0.0.1:48332`; `FBX_BITCOIN_RPC_COOKIE=/run/bitcoin-testnet4/rpc.cookie`;
+`FBX_BITCOIN_RPC_URL=http://127.0.0.1:48332` (`http` only, fact 25); `FBX_BITCOIN_RPC_COOKIE=/run/bitcoin-testnet4/rpc.cookie`;
 `FBX_BITCOIN_WALLET=fbx-pilot-testnet4`; `FBX_BITCOIN_PASSPHRASE_FILE=/run/fbx-custody/passphrase`;
 `FBX_BITCOIN_PILOT=1` (3a-3's pilot flag: the service opens the operator's encrypted wallet and
 creates none); `FBX_BITCOIN_FEE_CAP=5000`; `FBX_CUSTODY_WATCH_BLOCKS=144`.
 
 **The unit** `fbx-custody.service` (`Requires=`/`After=` `docker.service`, `bitcoind-testnet4.service`):
-1. `ExecStartPre=` runs `install -d -o fbx-custody -g fbx-custody -m 0700 /run/fbx-custody` as
-   root (finding 6), then reads the SSM parameter into `/run/fbx-custody/passphrase` (0400).
+1. `ExecStartPre=` first removes a leftover `fbx-custody` container (fact 24; a container that
+   cannot be removed fails the start), then runs `install -d -o fbx-custody -g fbx-custody -m 0700
+   /run/fbx-custody` as root (finding 6), then reads the SSM parameter into
+   `/run/fbx-custody/passphrase` (0400) with the pinned AWS CLI that W4's node play installs at
+   `/usr/local/lib/fbx/aws-cli` (fact 23).
 2. While the service is not running it checks the passphrase: `walletpassphrase 1` from stdin,
    `walletlock`, `unlocked_until` 0. A wrong one fails the start, and the health alarm pages.
-3. `ExecStart=docker run --rm --name fbx-custody --network host --read-only --cap-drop ALL
+3. `ExecStart=docker run --rm --init --name fbx-custody --pull never --network host --read-only --cap-drop ALL
    --security-opt no-new-privileges --user <fbx-custody uid>:<gid> --group-add <bitcoin-testnet4 gid>
    --env-file /etc/fbx-custody/service.env` with read-only mounts of `/etc/fbx-custody/tls`,
    `/run/fbx-custody` and `/run/bitcoin-testnet4`, and the image `<registry>/fbx-custody@sha256:<digest>`.
    Its output is appended to `/var/log/fbx-custody/service.log`, shipped to
    `fbx-pilot-cert-custody-service` (kept 30 days).
-4. `ExecStopPost=` removes the passphrase file. `Restart=on-failure`, `RestartSec=30`.
+4. `ExecStopPost=` removes the passphrase file, then a leftover `fbx-custody` container (fact 24).
+   `Restart=on-failure`, `RestartSec=30`.
 
 Host network keeps the node's RPC on loopback (3a-3 refuses another host, `lib.rs:266-271`).
 
@@ -255,7 +266,9 @@ holding any `ANSIBLE_*` variable is refused (exit 2) before any call, and Ansibl
 | any | the cert custody instance | the exchange host, the internet | refused (no ingress) |
 
 **The wallet**, an operator step and never the service: `deploy/pilot-cert/testnet4-wallet.sh`,
-run on the cert custody instance once the node is synced. It journals each stage to
+run on the cert custody instance once the node is synced. W4's node play installs it (at
+`/usr/local/lib/fbx/testnet4-wallet.sh`) with the AWS CLI, since W7 runs before W10's custody
+play (ruling, build 3). It journals each stage to
 `/srv/bitcoin-testnet4/fbx-wallet-stages.jsonl` and to the rollout journal (finding 11):
 0. **intent**: the journal gets an intent line with the host's Unix time, before any wallet call.
 1. **created**: `bitcoin-cli -named -stdin createwallet wallet_name=fbx-pilot-testnet4
@@ -373,6 +386,7 @@ row per check family.
 | N.3 | `the_play_formats_only_the_volume_named_by_id` (two blank disks, one with the right by-id link; one disk with a file system; a missing link; two links: each refused before `mkfs`, except the one right case) | the play takes `/dev/sdf` |
 | N.4 | `the_play_refuses_the_mainnet_instance_id` (`play.sh` with `i-011bee10bcf21df2a`, a wrong tag, a wrong subnet: each refused before any session) | no guard |
 | N.5 | `a_second_run_changes_nothing` | not idempotent |
+| N.7 | `the_node_play_installs_the_pinned_aws_cli` (build 3 ruling: the AWS CLI 2.40.0 at `/usr/local/lib/fbx/aws-cli`, its zip checked by SHA-256, a zip of another SHA-256 refused before it is unpacked; the wallet script and Ubuntu's `age` package, which the same play installs, are proven by S5.6 and S5.7, which run them) | the custody play installs them (N.6 is as built: the play refuses a host whose metadata names another instance) |
 
 **Slice 3: CA and mutual TLS, with the real binaries** (`check/pilot_custody_tls.py`, in
 fbx-exchange CI with `check/test_env.sh`).
@@ -535,13 +549,13 @@ Code review round 1 (build 2), each with a self-test break:
 | W1 | `deploy/pilot-cert/tf.sh plan`, then `apply`: group, 9443 rule, role and profile, instance, data volume and attachment, ECR repository, two log groups, filters, six alarms | `check/pilot_cert_plan.py` passes; T.4 live; `plan -detailed-exitcode` exit 0 after | section 7 table |
 | W2 | `aws ssm put-parameter` of the passphrase | `describe-parameters`: version 1, `SecureString` | 0 |
 | W3 | `push-custody-image.sh <commit>` | the digest from `describe-images` | 0.02 |
-| W4 | `ls -l /dev/disk/by-id` read over Session Manager first, recorded (the device names the play's link rule accepts: the volume's link and any `_1` alias of the same device); then `play.sh` node part: volume by id (N.3), node, timer, agent | N.1-N.5; then the sync and gate S-1 | 0 |
+| W4 | `ls -l /dev/disk/by-id` read over Session Manager first, recorded (the device names the play's link rule accepts: the volume's link and any `_1` alias of the same device); then `play.sh` node part: volume by id (N.3), node, timer, agent, the AWS CLI 2.40.0 pinned by SHA-256 (fact 23) and the wallet script | N.1-N.7; then the sync and gate S-1 | 0 |
 | W5 | client and server keys made on each host; CSRs fetched; `cert-ca.sh` signs; certificates installed (finding 5) | SPKI digests journaled; each key 0400 on its host | 0 |
 | W6 | plan 1x's play with the custody overlay on the exchange host | K.1-K.3; then `curl --cert` from the cert custody instance gives 200 on `GET /internal/v1/journal`; certificate inventory written | 0 |
 | W7 | `testnet4-wallet.sh` stages 0-4 | the evidence file; one `house` label; `unlocked_until` 0; wallet fields added to the inventory | 0 |
 | W8 | stage 5, the restore drill (build machine) | descriptors and addresses equal | 0 |
 | W9 | `tf.sh` apply of the prune alarm with the birth height | plan check | 0.10 |
-| W10 | `play.sh` custody part with the digest; the house address call | `lease held` fresh; `fbx-pilot-cert-health` `OK` | 0 |
+| W10 | `play.sh <commit> custody sha256:<digest>`: it takes the journal's launch hash from the inventory file (`evidence/cert-artifacts.json`, `launch`), and the play asks `GET /internal/v1/journal` with the client leaf and stops before the unit unless the exchange answers that hash; the house address call | `lease held` fresh; `fbx-pilot-cert-health` `OK` | 0 |
 | W11 | the smoke twice, the breaks once before testers; then M.1 | every E line `PASS` | 0 |
 
 **Rollback, in this order**, each step doing nothing when its W step never began:
