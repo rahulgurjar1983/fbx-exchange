@@ -1180,6 +1180,7 @@
   function showIntent(f, note) {
     f.w = intentView(note);
     renderWithdraw(f);
+    return f.w.view === "intent" ? f.w.client_id : null;
   }
 
   function settle(mine, promise) {
@@ -1368,7 +1369,7 @@
       renderWithdraw(f);
       return;
     }
-    showIntent(f, "");
+    if (showIntent(f, "") !== id) return;
     const out = await settle(mine, guarded("POST", "/v1/withdrawals", { ...intent, expect_account: account }));
     await afterAnswer(mine, f, intent, out, true);
   }
@@ -1401,7 +1402,7 @@
       renderWithdraw(f);
       return;
     }
-    showIntent(f, "");
+    if (showIntent(f, "") !== intent.client_id) return;
     const out = await settle(mine, guarded("POST", "/v1/withdrawals", { ...intent, expect_account: mine.account }));
     await afterAnswer(mine, f, intent, out, false);
   }
