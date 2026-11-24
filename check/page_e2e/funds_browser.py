@@ -487,6 +487,7 @@ POST = b.BASE + "/v1/withdrawals"
 NO_STORE = {"Cache-Control": "no-store"}
 NO_LOCKS_SCRIPT = "delete Navigator.prototype.locks;"
 LIMIT_EMISSION_S = 12
+OLDER_ROWS = 11
 RESUMING_TRIES = 30
 RESUMING_WAIT_MS = 1000
 LIMIT_TOLERANCE_S = 48
@@ -2008,6 +2009,18 @@ GEN_FAILS = """(() => {
     return real.call(this, k);
   };
 })()"""
+OLDER_HOLD = """(() => {
+  const realFetch = window.fetch;
+  window.__olderHeld = 0;
+  window.__olderGate = new Promise((done) => { window.__releaseOlder = done; });
+  window.fetch = async (...args) => {
+    if (String(args[0]).includes("/v1/withdrawals?") && String(args[0]).includes("before=")) {
+      window.__olderHeld += 1;
+      await window.__olderGate;
+    }
+    return realFetch(...args);
+  };
+})()"""
 
 
 def sends_nothing_after(t, other, before, what):
@@ -2101,6 +2114,48 @@ def counter_unreadable(t):
     resolve_kept(t, DESTS[5], "0.0001")
 
 
+def older_other_account(t):
+    page = t.page
+    theirs = listed(t.b.page)
+    if not theirs:
+        b.fail("the other account has no withdrawals to list")
+    oldest_b = min(w["id"] for w in theirs)
+    newer = len([w for w in listed(page) if w["id"] > oldest_b])
+    for n in range(max(0, OLDER_ROWS - newer)):
+        pace(t, 1)
+        made = direct(page, {"to": DESTS[n % len(DESTS)], "amount": "0.0001", "client_id": 900_000 + n})
+        if made.status != 201:
+            b.fail(f"a withdrawal made to page the history answered {made.status}: {made.text()}")
+    page.reload()
+    b.heading(page, "Trading")
+    older = page.locator("#withdrawals-older")
+    expect(older).to_be_visible()
+    first = page.get_by_role("list", name="Withdrawals").get_by_role("listitem").count()
+    own = t.ctx.cookies()
+    first_page = re.compile(r".*/v1/withdrawals\?limit=\d+$")
+    try:
+        page.evaluate(OLDER_HOLD)
+        older.click()
+        b.until(page, "window.__olderHeld > 0")
+        page.route(first_page, lambda route: route.abort() if route.request.method == "GET" else route.continue_())
+        session_of(t, t.b.ctx.cookies())
+        with page.expect_response(lambda r: r.request.method == "GET" and "before=" in r.url and WITHDRAWALS.match(r.url)) as answer:
+            page.evaluate("window.__releaseOlder()")
+        got = answer.value.json()
+        if got.get("account") != t.b.account or not any(w["id"] < oldest_b + 1 for w in got.get("withdrawals", [])):
+            b.fail(f"the held older read was not answered with the other account's rows: {got}")
+        expect(page.get_by_role("heading", name="Sign in", exact=True).or_(wrow(page, oldest_b))).to_be_visible()
+        if wrow(page, oldest_b).count() or page.get_by_role("list", name="Withdrawals").get_by_role("listitem").count() > first:
+            b.fail(f"an older withdrawals answer of the other account was shown in this account's list (row {oldest_b})")
+        expect(page.get_by_role("heading", name="Sign in", exact=True)).to_be_visible()
+        expect(page.get_by_text("your session ended; sign in again", exact=True)).to_be_visible()
+    finally:
+        page.unroute(first_page)
+        t.ctx.add_cookies(own)
+        page.reload()
+        b.heading(page, "Trading")
+
+
 CHECKS = [
     ("deposit_block_says_testnet_coins_have_no_value_and_real_bitcoin_is_lost", deposit_block),
     ("other_btc_and_non_btc_rails_show_not_supported_and_ask_for_no_address", other_rails),
@@ -2157,6 +2212,7 @@ CHECKS = [
     ("sign_out_with_a_held_answer_releases_the_lock_for_other_tabs", sign_out_held),
     ("hostile_values_render_as_text_only", hostile),
     ("limit_after_a_cancel_paused_after_a_shortage_and_rate_show_their_words", limit_and_rate_and_paused),
+    ("an_older_withdrawals_page_of_another_account_is_not_shown", older_other_account),
 ]
 
 
