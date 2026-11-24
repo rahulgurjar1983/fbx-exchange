@@ -6,7 +6,11 @@ import sys
 import time
 from datetime import datetime, timezone
 
-NAME = "mainnet_node_never_targeted"
+NAME = "mainnet_instance_and_volumes_unchanged_and_node_syncing"
+PROVEN = (f"in AWS's view i-011bee10bcf21df2a is running, launched before the window, and both volumes keep their one attachment to it from "
+          f"before the window; the node's hourly measure line stayed mainnet, synced and rising; both node alarms are OK; no step of this "
+          f"rollout targets these ids (pilot_cert_plan.py and play.sh refuse them: T.6, N.4). A change that leaves the node running and "
+          f"syncing is not seen")
 ACCOUNT = "688090942172"
 REGION = "us-east-1"
 INSTANCE = "i-011bee10bcf21df2a"
@@ -104,7 +108,7 @@ def judge(described, volume_answer, events, alarm_answer, since, now):
 
 
 def line(problems):
-    return f"FAIL M.1: {'; '.join(problems)}" if problems else f"PASS M.1 {NAME}"
+    return f"FAIL M.1: {'; '.join(problems)}" if problems else f"PASS M.1 {NAME}: {PROVEN}"
 
 
 def aws(*args):
