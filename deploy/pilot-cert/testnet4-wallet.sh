@@ -148,6 +148,7 @@ with open(out + ".tmp", "w") as f:
   if ! journaled backed_up; then
     [ ! -e "$backup" ] && [ ! -L "$backup" ] || stop "a backup that the journal does not hold is at $backup; it is never overwritten"
     install -d -m 0700 "$(dirname "$backup")"
+    sync "$datadir"
     rm -f "$pending"
     trap '"${w[@]}" walletlock > /dev/null 2>&1' EXIT
     printf '%s\n' "$pass" | "${w[@]}" -stdinwalletpassphrase walletpassphrase 30 > /dev/null
@@ -157,6 +158,7 @@ with open(out + ".tmp", "w") as f:
     [ "$(head -c 21 "$pending")" = "age-encryption.org/v1" ] || stop "the backup does not begin age-encryption.org/v1"
     chmod 0400 "$pending"
     sync "$pending"
+    sync "$(dirname "$backup")"
     record "{\"stage\":\"backed_up\",\"sha256\":\"$(sha256sum "$pending" | cut -d' ' -f1)\",\"recipient\":\"$recipient\"}"
   fi
   [ "$(field backed_up recipient)" = "$recipient" ] || stop "the backup was made for the recipient $(field backed_up recipient), not $recipient"
