@@ -402,14 +402,14 @@ def aws_cli(host, first_ok):
         problems.append(f"files under {AWS_CLI} are not root's alone or are writable by others: {owners}")
     host.sh(f"python3 -I -c 'import sys, zipfile; z = zipfile.ZipFile(sys.argv[1], \"w\"); z.writestr(\"aws/install\", \"#!/bin/sh\\nexit 0\\n\"); z.close()' {OTHER_ZIP}")
     other_sha = host.sh(f"sha256sum {OTHER_ZIP}").stdout.split()[0]
-    before = host.sh(f"find {AWS_CLI} /var/cache/fbx -xdev -printf '%p %s %T@\\n' | sort | sha256sum").stdout
+    before = host.sh(f"{{ find {AWS_CLI} /var/cache/fbx -xdev -printf '%p %s %T@\\n' 2>&1 || true; }} | sort | sha256sum").stdout
     rc, out = host.play(volume(5), [INSTANCE], extra={"aws_cli_url": f"file://{OTHER_ZIP}"})
     if rc == 0:
         problems.append("the play exited 0 with an AWS CLI zip of another SHA-256")
     failed = failed_task(out)
     if failed is None or "pinned by SHA-256" not in failed or "AWS CLI" not in failed:
         problems.append(f"the play did not stop at the AWS CLI's SHA-256 check: {out[-800:]}")
-    if host.sh(f"find {AWS_CLI} /var/cache/fbx -xdev -printf '%p %s %T@\\n' | sort | sha256sum").stdout != before:
+    if host.sh(f"{{ find {AWS_CLI} /var/cache/fbx -xdev -printf '%p %s %T@\\n' 2>&1 || true; }} | sort | sha256sum").stdout != before:
         problems.append(f"a refused zip changed {AWS_CLI} or /var/cache/fbx")
     if host.sh(f"ls -d /var/cache/fbx/aws-cli-{other_sha}", check=False).returncode == 0:
         problems.append("a zip of another SHA-256 was unpacked")
