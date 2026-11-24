@@ -192,8 +192,9 @@ restore() {
   kind="$(stat -f -c %T "$work")"
   [[ "$kind" =~ ^(tmpfs|ramfs)$ ]] || stop "$work is on $kind, not memory-backed (tmpfs or ramfs)"
   bitcoind "-datadir=$work" "-chain=$chain" -connect=0 -listen=0 -server=1 "-rpcport=$port" -rpcbind=127.0.0.1 -rpcallowip=127.0.0.1 -daemonwait > /dev/null
+  install -m 0600 "$ciphertext" "$work/backup.age"
   "${rcli[@]}" -rpcwait -rpcwaittimeout=120 -named createwallet wallet_name=fbx-restore blank=true > /dev/null
-  age -d -i "$identity" "$ciphertext" | python3 -I -c 'import json, sys
+  age -d -i "$identity" "$work/backup.age" | python3 -I -c 'import json, sys
 requests = []
 for d in json.load(sys.stdin)["descriptors"]:
     r = {"desc": d["desc"], "timestamp": 0}
@@ -234,7 +235,7 @@ with open(out + ".tmp", "w") as f:
     json.dump(proof, f, indent=1, sort_keys=True)
     f.write("\n")
 os.replace(out + ".tmp", out)
-print("restore-verified: %d descriptors equal, the house address is the restored wallet'"'"'s, its receive addresses 0-19 equal the evidence'"'"'s in order; recorded %s" % (len(got), out))' "$record" "$ciphertext" "$out" "${rcli[@]}" -rpcwallet=fbx-restore ||
+print("restore-verified: %d descriptors equal, the house address is the restored wallet'"'"'s, its receive addresses 0-19 equal the evidence'"'"'s in order; recorded %s" % (len(got), out))' "$record" "$work/backup.age" "$out" "${rcli[@]}" -rpcwallet=fbx-restore ||
     stop "the restored wallet is not the live wallet"
 }
 
