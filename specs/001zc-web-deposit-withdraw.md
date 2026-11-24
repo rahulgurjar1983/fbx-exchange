@@ -1,10 +1,10 @@
 # Plan 1zc: deposit and withdrawal on the web page
 
-Status: draft plan, 2026-11-24, after Codex round 1 (section 13). Risk tier B: a page over existing
+Status: draft plan, 2026-11-24, after Codex rounds 1 and 2 (sections 13 and 14). Risk tier B: a page over existing
 money routes, plus one read route. Measured on fbx-exchange `origin/main` f53e9212. Spikes are in
 `~/claude/fbx-next/design-review-2026-11-18/plan1zc-spikes/`: `spike-answers.jsonl` (40 answers, no
 custody service), `spike-r1-run2-answers.jsonl` (57, with a custody driver), `spike-r1-run1-lease-expired.jsonl`,
-`qr-source-review-r1.txt`, `qr-browser-render.png`, and the scripts `spike1zc.py` and `spike1zc_r1.py`.
+`qr-source-review-r1.txt`, `qr-browser-render.png`, `lock-spike-answers.json` (with `lock-spike/`), and the scripts `spike1zc.py` and `spike1zc_r1.py`.
 
 ## 1. Goal
 
@@ -12,10 +12,8 @@ The first pilot is testnet only: BTC on testnet4, two invited testers, one of th
 On the existing page, with no command line, a tester sees their deposit address with its network
 and a QR code; sees a deposit pending with its confirmations, then credited; sees balances, with
 what is held; asks for a withdrawal to a testnet4 address and follows its state; and sees recent
-deposits and withdrawals.
-
-Trading on the page already exists. This plan closes plan 1l section 3 for the testnet pilot. 1l's
-pilot allowlist (spec 1m) is mainnet only and stays out (section 10).
+deposits and withdrawals. Trading on the page already exists. This plan closes plan 1l section 3
+for the testnet pilot; 1l's pilot allowlist (spec 1m) is mainnet only and stays out (section 10).
 
 ## 2. What the spikes showed
 
@@ -56,12 +54,11 @@ Probes for S1 to S11 and S15 are in `spike-answers.jsonl` (no custody service); 
 | S25 | Some writes made after a 12.5 s pause answered 503 `resuming` ("journaling the scheduled times missed while down"), 3 of 14 in run 2. The cause is not known. The page must treat it as "try again with the same id" | `cancel_after_prepared`, `withdraw_after_cancel_day_counts`, `withdraw_repeat_while_paused` (run 2) |
 | S26 | The driver's lease lasts 30 s; a driver must renew it before each call. In run 1 every call made after the lease ran out was 409 `lease` | `driver lease` `lease_ms` 30000; run 1 |
 | S27 | **Live limits are readable by no route.** `GET /internal/v1/journal` gives the launch's terms. `/v1/markets` `limits` are market limits. The live values are `Ledgers::limits` (`ledgers.rs:4310`, crate-private; no `Writer` accessor) and `daily` (`ledgers.rs:69`) | `internal_journal_limits`, `markets_limits`; code |
+| S28 | **Web Locks serialise tabs** (`lock-spike-answers.json`). Two tabs in Chromium 156, page script served from `'self'` under the front's real CSP, both secure contexts, no CSP violation. 20 rounds of two claims released at once: each time one stored an intent and the other waited until release, then saw that intent. A tab closed while holding releases the lock. A separate browser profile sees neither the lock nor the key | `all_rounds_one_stored_one_saw` true; `after_holder_tab_closed`; `other_context_sees_intent` null |
 
-A driver note: its client must not trust the CA that signed its own certificate. OpenSSL then
+Driver note: its client must not trust the CA that signed its own certificate. OpenSSL then
 sends that CA as an intermediate, and the exchange refuses any intermediate as `unknown ca`
-(`internal_tls.rs:155-159`). The fix is two CAs, one for the server and one for clients (run 0).
-
-Not reached for real: 409 `state` on cancel (the try got 503 `resuming`, S25; it is tested in
+(`internal_tls.rs:155-159`). The fix is two CAs, one for the server and one for clients (run 0). Not reached for real: 409 `state` on cancel (the try got 503 `resuming`, S25; it is tested in
 `tests/http.rs:8161`), 403 `frozen` (it needs a debt) and 503 `clock`.
 
 ## 3. Routes used
@@ -116,9 +113,10 @@ than shown." "Show older" follows `next`.
 
 **Withdraw block** ("Withdraw BTC on Bitcoin testnet4"):
 - Fields: "Address (Bitcoin testnet4)" and "Amount (BTC)".
-- Under them: "At least 0.0001 BTC. Your BTC limit is 0.0005 a day (UTC), over all BTC routes.
-  Cancelled withdrawals still count toward it. The exchange's own daily limit can refuse sooner.
-  No exchange fee; the exchange pays the network fee." The numbers come from `/v1/rails` (S13, S17).
+- Under them: "At least 0.0001 BTC. Your BTC limit is 0.0005 a day (UTC), over all BTC routes, as
+  of 14:02:31 UTC. Cancelled withdrawals still count toward it. The exchange's own daily limit can
+  refuse sooner. No exchange fee; the exchange pays the network fee." The numbers come from
+  `/v1/rails` (S13, S17). After a failed rails read the line ends "(not current)".
 - "Review" runs section 5's checks; a failed one is shown at its field and nothing is sent: "This is
   not a Bitcoin testnet4 address." / "This is a real-bitcoin address. Only testnet4 addresses are
   taken here." / "The amount must be a number of BTC with at most 8 decimal places." / "The amount
@@ -167,8 +165,8 @@ withdrawals; the cancel is not sent again."
 
 The faucet gains `faucet_empty`: "The faucet is empty; ask the operator." (S11)
 
-**Refresh.** Rails are read once at entry. The first pages of deposits and of withdrawals are read
-every 5 s, the address every 5 s while `pending`; balances keep the trading refresh, once a seal
+**Refresh.** Rails with their limits and the first pages of deposits and of withdrawals are read
+on one poll every 5 s, the address every 5 s while `pending`; balances keep the trading refresh, once a seal
 (`app.js:560`). Each read **replaces** the first page shown, so a changed or re-included entry shows
 as the newest answer says. Pages from "Show older" are dropped when the first page changes. A
 failed or 429 read keeps the last answer, adds "Funds last updated 14:02:31 UTC; retrying." and
@@ -189,18 +187,28 @@ current."
    balance is not current. Review also reads `/v1/balance` once more before showing the
    confirmation. A spend from another session can still win, and the server's `insufficient`
    (S23) then says so.
-5. **One intent, kept until known.** Review draws a `client_id` (`drawId()`, `app.js:723`). Before
-   sending, the page writes `{client_id, asset, network, to, amount}` to `localStorage` key
-   `fbx-withdrawal-intent` (not a secret; `localStorage` so every tab of the page sees it). It is cleared only once history holds that `client_id`,
-   or on a 4xx refusal. While it is stored there is no new Review, only "Check", which resends the
-   identical body: the exchange answers a repeat with the first id, even after a cancel, and never
-   makes a second withdrawal (S16). After a reload, and in any other
-   tab, the intent is read back with "Check": tabs share `localStorage`, where they did not share
-   `sessionStorage` (the spike's new tab read `null`, `browser` probe), and each tab reads the key
-   again on a `storage` event and before Review. As a second guard, in every tab Review first reads
-   `/v1/withdrawals`. If a `requested`, `sending` or `in_flight` one has
-   the same `to` and `amount`, the confirmation adds "You already have withdrawal 54 of 0.0003 BTC to
-   this address. Send another?" (question 1). Send and Check go through `once()` (`app.js:205`).
+5. **One intent, kept until known.**
+   - **Key.** `{client_id, asset, network, to, amount}` lives in `localStorage` under
+     `fbx-withdrawal-intent:<account id>` (from `/v1/session`; not a secret), so every tab of that
+     account sees it and another account does not.
+   - **Lock.** "Send withdrawal" and "Check" each run inside `navigator.locks.request(
+     "fbx-withdrawal", …)`. Under the lock the page re-reads the key just before storing and
+     sending. If an intent is already there, it sends nothing and shows that intent with "Check".
+     Otherwise it draws the `client_id` (`drawId()`, `app.js:723`), stores the intent, sends, and
+     releases only when the answer is in or lost. Two tabs therefore make one request (S28).
+   - **Fail closed.** Without `navigator.locks` there is no withdrawal form: "This browser cannot
+     make withdrawals safely here; use a current Chrome, Edge, Firefox or Safari." **Clearing.** The intent is cleared only when history lists its `client_id`, or when the first
+     send's own answer is a 4xx other than 429 (a refusal proves nothing was made). A Check's
+     refusal, a 429 and any 5xx never clear it.
+   - **While stored** there is no new Review, only "Check", which resends the identical body. The
+     exchange answers a repeat with the first id, even after a cancel, and never makes a second
+     withdrawal (S16). Each tab re-reads the key on a `storage` event and after a reload. **Sign-out**
+     keeps an unresolved intent; after sign-in the same account sees it with "Check".
+   - **Second guard.** Review first reads `/v1/withdrawals`. If a `requested`, `sending` or
+     `in_flight` one has the same `to` and `amount`, the confirmation adds "You already have
+     withdrawal 54 of 0.0003 BTC to this address. Send another?" This also covers a second browser
+     profile, which shares neither key nor lock (S28). Send and Check go through `once()`
+     (`app.js:205`).
 6. **Text only.** Every server value uses `textContent`. The QR code is an SVG of `rect` elements
    from `createElementNS`, with numeric `x`, `y`, `width`, `height` and fixed `fill` attributes. It
    has no `style` attribute, which the CSP's `default-src 'self'` would block. The CSP
@@ -209,8 +217,8 @@ current."
    deposits are never counted as available.
 8. **Copy is exact.** Copy writes the address string as received, with
    `navigator.clipboard.writeText`. A failure says "Copy failed; select the address and copy it."
-9. **Storage.** Nothing but the intent key goes to `localStorage`, `sessionStorage`, IndexedDB or cookies. Sign-out
-   clears the intent key.
+9. **Storage.** Nothing but the intent key goes to `localStorage`, `sessionStorage`, IndexedDB or
+   cookies. Sign-out clears the Funds part from the screen, never an unresolved intent (rule 5).
 
 ## 6. Build or buy (searched 2026-11-24)
 
@@ -228,31 +236,34 @@ current."
 - **The four hits, reviewed:** `Function\(` (1) is `QRUtil.getMaskFunction`, not a constructor;
   `src=` (1) and `style=` (2) are in `createImgTag`/`createTableTag`, HTML-string builders the page
   never calls (nor `createSvgTag` or `createDataURL`).
-- **Load and API.** One global, `qrcode`, plus an AMD/CommonJS guard; the page uses
-  `addData(text, 'Byte')`, `make()`, `getModuleCount()` and `isDark()`.
+- **Load and API.** One global, `qrcode` (plus an AMD/CommonJS guard); the page uses `addData(text,
+  'Byte')`, `make()`, `getModuleCount()`, `isDark()`.
 - **Decoded bytes** (run 2, `browser` and `qr_*` probes). In Chromium under the deployed CSP header
   (read back from the front), the SVG built as in rule 6 was screenshotted. `zxing-cpp` 3.1.1 and
   `zbarimg` 0.23.93 decoded it to `tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx`, byte for byte the
-  lower-case shown address (hex equal).
-  Round 0's upper-case result came from a script that up-cased into alphanumeric mode; the page
-  never does. The spike injected the library with `page.evaluate`; F3 loads the served file.
-- The file is committed as published, licence header kept, at `deploy/front/site/vendor/qrcode.js`.
-  A check pins its full sha256. Hand-rolling (Reed-Solomon, masks, versions) is about 1,000 lines
-  with no gain.
+  lower-case shown address (hex equal). Round 0's upper case came from a script that up-cased into
+  alphanumeric mode. The spike injected the library with `page.evaluate`; F3 loads the served file.
+- Committed as published, licence kept, at `deploy/front/site/vendor/qrcode.js`, its sha256 pinned
+  by a check. Hand-rolling (Reed-Solomon, masks, versions) is about 1,000 lines with no gain.
 
 **Address check: the exchange's refusal decides; the page adds a pre-check ported from the BIP-350
 reference decoder.**
-- Searched "javascript bitcoin address validation library bech32 testnet browser". Found
-  `bitcoin-address-validation` 4.0.0, `bitcoin-address-validator`, `wallet-address-validator` and
-  `bitcoinjs-lib` with `bech32`.
-- `bitcoin-address-validation` 4.0.0 is `type: module`, with three dependencies. Loading it needs
-  an import map, which the CSP blocks inline, or rewritten imports, which are no longer the pinned
-  file.
-- No library, and not the server's `require_network` (S8), can tell testnet4 from testnet3 or
-  signet: they share the `tb` prefix and versions 0x6f/0xc4. Section 4's confirmation says so.
-- The JS port follows `check/bech32_bip350.py`: about 60 lines, plus base58check with WebCrypto
-  SHA-256. It has hrp `tb` and versions 0x6f/0xc4 for testnet4, and refuses `bc`/`bcrt` with its
-  own message. It is tested against the BIP-173 and BIP-350 vectors through `window.fbxAddress`.
+Searched "javascript bitcoin address validation library bech32 testnet browser": found
+`bitcoin-address-validation` 4.0.0, `bitcoin-address-validator`, `wallet-address-validator` and
+`bitcoinjs-lib` with `bech32`. The first is `type: module` with three dependencies, so it needs an
+import map (blocked inline by the CSP) or rewritten imports (no longer the pinned file). No library,
+and not the server's `require_network` (S8), tells testnet4 from testnet3 or signet (shared `tb`,
+0x6f/0xc4); section 4's confirmation says so. The JS port follows `check/bech32_bip350.py` (about 60
+lines, plus base58check with WebCrypto SHA-256), refuses `bc`/`bcrt` with its own message, and is
+tested against the BIP-173 and BIP-350 vectors through `window.fbxAddress`.
+
+**Cross-tab lock: the Web Locks API (`navigator.locks`).** Searched "cross-tab mutex browser Web
+Locks API navigator.locks vs BroadcastChannel vs localStorage storage event lock". Web Locks is a
+W3C API, per origin, in every major browser since March 2022 (MDN). The browser releases the lock
+when its holder ends or its tab closes (S28). BroadcastChannel only carries messages: a lock built
+on it needs an election protocol by hand. A `storage`-event handshake is not atomic, and its
+fallback in `web-locks-polyfill` needs a timeout lease for crashed tabs. Both are hand-rolled and
+weaker, so neither is used, nor the polyfill: a browser without the API fails closed (rule 5).
 
 **QR decoding in the check: `zxing-cpp` 3.1.1**, added to `check/page_e2e/requirements.txt` by
 hash. The wheel is `zxing_cpp-3.1.1-cp312-abi3-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl`,
@@ -260,16 +271,14 @@ sha256 `9cf67341949946307d086b302cefd453fb47bc6d6ddc7d088839e9481982757b`. Pillo
 same way. The page-test image runs Python 3.12.3 (`page_test_python`). zbar was the alternative,
 but it is an apt package, not a hashed wheel.
 
-**The rails route** reads the writer's live limits through a new `Writer` accessor; there is
-nothing to buy.
+**The rails route** reads the writer's live limits through a new `Writer` accessor: nothing to buy.
 
 ## 7. How the browser checks reach real states
 
 `check/page_e2e.py` gains a second stack, `funds`, beside today's:
 - `FBX_LAUNCH_TERMS` is plan 1z's file with `BTC/bitcoin-testnet4` and fresh operator keys per run.
-- The custody listener is on: `FBX_CUSTODY_LISTEN`, `_CA` (the client CA) and `_LEAF_KEYS`, plus
-  `FBX_INTERNAL_CERT` and `_KEY` signed by a separate server CA (section 2's driver note). All are
-  made per run with `openssl`, as `feed_certificates` does.
+- The custody listener is on (`FBX_CUSTODY_LISTEN`, `_CA` the client CA, `_LEAF_KEYS`;
+  `FBX_INTERNAL_CERT`/`_KEY` from a separate server CA, section 2), made per run with `openssl`.
 - `check/page_e2e/custody_driver.py` is `spike1zc_r1.py`'s `Driver`, made a module; it renews the
   lease before every call (S26). Proven bodies, all real routes (`internal.rs:131-161`): `lease`,
   `address_requests`, `address` (S20); `pending` for deposits and attempts, `credit` with `identity`
@@ -277,20 +286,22 @@ nothing to buy.
   `send`, `tx`, `txid`, `network_fee`, `change`, `expiry` null), `sent`, `completed`, and `failed`
   with a `proof` naming another spender (S21, S22); `cut` then `reconcile` with `holdings` `"0"`,
   which pauses the asset (S23).
-- Every answer the browser sees is the real exchange's; the driver only plays custody.
-- Today's stack keeps its format-1 journal, so the faucet-based trading checks stay (S11).
+- Every answer the browser sees is the real exchange's; the driver only plays custody. Today's stack
+  keeps its format-1 journal, so the faucet-based trading checks stay (S11).
 
-Each check falls into one of three kinds, and the slices name the kind:
+Each check is one of these kinds, named in the slices:
 - **Page, no request.** The page refuses before sending. The check asserts that no request left,
   using `page.on("request")`.
 - **Page to server.** The real refusal comes through the form: `limit` by cancelling and asking
   again (S17), `paused` by a shortage (S23), `insufficient` by a second session spending between
-  Review and Send, `rate` by six calls, and `resuming` wherever it occurs (S25).
-- **Server only.** A test calls the API directly with the session: `address`, `amount` and `rail`
-  (the page's pre-checks block them), and 409 `client_id` (the page never reuses an id). These test
-  the server's answer, not the page.
-- **Wording only.** `frozen` and `clock` cannot be driven. Their route is fulfilled with the exact
-  server body (`http.rs:4431-4446`). This is recorded as a wording check, not a money check.
+  Review and Send, and `rate` by six calls.
+- **Server only.** Direct API calls with the session test the server's answer: `address`, `amount`
+  and `rail` (the pre-checks block them) and 409 `client_id` (the page never reuses an id).
+- **Wording and control flow only.** The route is fulfilled with the server's exact body. 503
+  `resuming` (S25) checks that it is unknown and that Check resolves it; its real trigger gets its
+  own test once the cause is known (open, linked to the closed flake issue #147, "a write after a
+  slow writer step is refused 503 resuming"). `frozen` and `clock` cannot be driven
+  (`http.rs:4431-4446`); theirs are wording checks, not money checks.
 
 ## 8. Slices, tests first
 
@@ -322,11 +333,11 @@ Each slice is a draft PR: plan, failing tests, code. Every touched test is red w
 - `deposit_address_waits_as_pending_then_says_the_service_may_be_stopped` (page clock + 2 min)
 - `the_served_qr_decodes_to_the_same_bytes_as_the_shown_and_copied_address` (zxing-cpp; exact
   bytes and case; under the deployed CSP with no CSP violation reported)
-- `pending_then_credited_updates_without_navigation_and_raises_btc_available`
-- `a_confirmation_count_change_shows_within_two_reads`
+- `pending_then_credited_updates_without_navigation_and_raises_btc_available`, `a_confirmation_count_change_shows_within_two_reads`
 - `a_removed_then_reincluded_deposit_shows_removed_then_pending` (the first page is replaced)
 - `suspense_shows_operator_review_and_is_not_available`, `deposit_history_follows_next_to_the_end`
-- `a_failed_funds_read_shows_last_updated_then_not_current_after_30_s`
+- `a_failed_funds_read_shows_last_updated_then_not_current_after_30_s`,
+  `a_limit_change_shows_without_navigation_and_a_failed_rails_read_marks_it_not_current`
 
 **F4 browser checks**, red with no form or history; the kind (section 7) in brackets:
 - [page] `address_checks_pass_the_bip173_and_bip350_vectors`, `a_mainnet_regtest_or_mistyped_address_sends_nothing`,
@@ -335,28 +346,31 @@ Each slice is a draft PR: plan, failing tests, code. Every touched test is red w
   `a_double_click_on_send_sends_one_request`, `while_an_intent_is_unresolved_no_new_review_is_offered`
 - `a_lost_send_survives_a_reload_and_check_makes_exactly_one_withdrawal` [page to server]
 - `a_second_tab_warns_of_a_live_withdrawal_with_the_same_address_and_amount` [page to server]
-- `requested_sending_sent_completed_update_without_navigation` (driver) [page to server]
+- [page to server] `requested_sending_sent_completed_update_without_navigation` (driver),
+  `failed_says_failed_and_the_hold_returns_and_claims_no_txid`
 - `completed_names_the_attempt_with_the_block_when_there_are_two_attempts` (driver: a `bump`)
   [page to server]
-- `failed_says_failed_and_the_hold_returns_and_claims_no_txid` [page to server]
 - `a_failure_reversal_shows_the_state_the_api_reports_and_the_hold_again` (F2a settles the state) [page to server]
-- `cancel_returns_the_hold_and_a_lost_cancel_is_not_resent` [page to server]
-- `limit_after_a_cancel_paused_after_a_shortage_and_rate_show_their_words` [page to server]
-- `insufficient_after_another_session_spends_shows_review_again` [page to server]
-- `resuming_is_treated_as_unknown_and_check_resolves_it` [page to server]
+- [page to server] `cancel_returns_the_hold_and_a_lost_cancel_is_not_resent`,
+  `limit_after_a_cancel_paused_after_a_shortage_and_rate_show_their_words`, `insufficient_after_another_session_spends_shows_review_again`
+- `resuming_is_treated_as_unknown_and_check_resolves_it` [wording and control flow]
+- [page to server] `two_confirmations_released_at_once_in_two_tabs_make_one_request`,
+  `a_429_or_5xx_check_keeps_the_intent_while_the_original_is_held`, and
+  `an_unresolved_intent_survives_sign_out_and_shows_only_to_its_account` (answer held after the
+  server took it; sign out, sign in as another account, then the first)
+- `no_withdrawal_form_without_web_locks` (`navigator.locks` deleted by an init script) [page]
 - `address_amount_rail_and_client_id_refusals_answer_as_spiked` [server only]
 - `frozen_and_clock_show_their_words` [wording only]
 - `hostile_values_render_as_text_only` [page]. For each input class it fulfils one value carrying
   markup and quotes: deposit address, destination `to`, txid, network id, asset, suspense reason,
   unknown state, refusal code. It asserts the literal text, no element created beyond the expected
   ones, no `on*`/`href`/`src` attribute, and an SVG holding only numeric `rect` elements.
-- `sign_out_clears_the_funds_part_and_the_intent_key` [page]. The README's row "The web page in a
+- `sign_out_clears_the_funds_part_but_keeps_an_unresolved_intent` [page]. The README's row "The web page in a
   browser" covers both stacks: no new row, no count.
 
 ## 9. What the deployed smoke gains (plan 1x, `check/pilot_smoke.py`)
 
-These are direct API calls with a smoke session, not page checks. They move no coins; real coin
-movement is 1zb's E.3 and E.4.
+Direct API calls with a smoke session, not page checks; no coins move (that is 1zb's E.3, E.4).
 
 | # | Check |
 |---|---|
@@ -376,16 +390,17 @@ field (S14), a confirmation target and email notices; tester funds (plan 1za); t
 
 ## 11. Owner questions, with defaults
 
-1. Settled by the overseer after round 1: the intent is kept in `localStorage`, shared by tabs and
-   cleared at sign-out, so a request still in flight in another tab also blocks a new Review. A
-   browser check opens a second tab while the first tab's request is held.
+1. Settled in round 2: the intent is kept in `localStorage` per account under a Web Lock and survives
+   sign-out (rule 5). Left open: a second browser profile shares neither, so only the history
+   guard covers it, and only once the server has taken the request. Accept for two testers?
+   Recommended default: yes.
 2. Add `GET /v1/rails` with live asset limits (S4, S27)? Recommended default: yes.
 3. Vendor `qrcode-generator` 2.0.4, pinned by sha256? Recommended default: yes.
 4. Should cancelled withdrawals keep counting toward the day limit (S17), or should a cancel return
    the allowance? Recommended default: keep it as it is; the page says so.
 5. Keep the limiter at 5 at once and 5 a minute, refusals counted (S10)? Recommended default: yes.
-6. Investigate 503 `resuming` on writes after a pause (S25) as a separate issue? Recommended default:
-   yes; the page already treats it as unknown.
+6. Reopen #147, or open a new issue, for 503 `resuming` on writes after a pause (S25)? Recommended
+   default: a new issue citing #147 and this plan's spike.
 
 ## 12. Done when
 
@@ -418,3 +433,16 @@ field (S14), a confirmation target and email notices; tester funds (plan 1za); t
 | 10 | Medium: unreachable refusals | accept | Section 7's four kinds; real `insufficient`, `limit`, `paused` paths spiked (S17, S23); `client_id` and 400s server-only; the smoke is marked as direct API calls |
 | 11 | Low: driver feasibility | accept | Bodies spiked (S18 to S26); a new slice F2a before F3 and F4; the failure reversal stays to F2a |
 | 12 | Low: injection coverage | accept | `hostile_values_render_as_text_only` covers each input class and the SVG |
+
+## 14. Review round 2 (Codex, `plan1zc-review2-codex.txt`; rulings `plan1zc-answers.md`, Round 2)
+
+Round 1: 11 of 12 fixed; finding 1 stayed open through sign-out (new finding 2). The intent moved
+to `localStorage` in 73c47c05.
+
+| # | Finding | Ruling | What changed |
+|---|---|---|---|
+| 1 | High: two tabs race to store and send | accept | Rule 5's Web Lock with a re-read under it; fail closed without the API; S28 spiked it; F4 two-tab check; section 6 lock line |
+| 2 | High: sign-out drops an unresolved intent | accept | Account-scoped key that survives sign-out; rule 9; F4 sign-out check across two accounts |
+| 3 | High: clearing on any 4xx | accept | Cleared only by history or the first send's non-429 4xx; a Check's refusal, 429 and 5xx never clear; F4 held-original check |
+| 4 | Medium: limits shown stale | accept | Limits on the 5 s poll with an "as of" time and "(not current)"; F3 limit-change check |
+| 5 | Medium: `resuming` test nondeterministic | accept | Wording and control-flow check on a fulfilled answer; the real trigger is open, linked to #147; question 6 |
