@@ -135,7 +135,7 @@ jobs:
         run: check/pilot_deploy.sh
       - name: the pilot's network and custody node deployment, offline, with a real Bitcoin Core (spec 1p slices 9a and 9b)
         run: check/pilot_node.sh
-      - name: the pilot's certification custody instance, offline (plan 1zb slices 1 and 2)
+      - name: the pilot's certification custody instance, offline, and its mutual TLS with the real exchange binary (plan 1zb slices 1 to 4)
         run: check/pilot_cert.sh
       - name: two checkouts' test environments run side by side
         run: check/test_env_parallel.sh

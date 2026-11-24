@@ -1,0 +1,72 @@
+{
+ "describe_alarms": [
+  {
+   "AlarmName": "fbx-pilot-node-disk",
+   "StateValue": "OK"
+  },
+  {
+   "AlarmName": "fbx-pilot-node-measure-missing",
+   "StateValue": "OK"
+  }
+ ],
+ "describe_instances": {
+  "InstanceId": "i-011bee10bcf21df2a",
+  "LaunchTime": "2026-11-16T12:36:18+00:00",
+  "State": {
+   "Code": 16,
+   "Name": "running"
+  }
+ },
+ "describe_volumes": [
+  {
+   "Attachments": [
+    {
+     "AttachTime": "2026-11-16T12:36:17+00:00",
+     "DeleteOnTermination": true,
+     "Device": "/dev/sda1",
+     "EbsCardIndex": 0,
+     "InstanceId": "i-011bee10bcf21df2a",
+     "State": "attached",
+     "VolumeId": "vol-0c6a3fa453d1ca42c"
+    }
+   ],
+   "State": "in-use",
+   "VolumeId": "vol-0c6a3fa453d1ca42c"
+  },
+  {
+   "Attachments": [
+    {
+     "AttachTime": "2026-11-16T12:36:44+00:00",
+     "DeleteOnTermination": false,
+     "Device": "/dev/sdf",
+     "EbsCardIndex": 0,
+     "InstanceId": "i-011bee10bcf21df2a",
+     "State": "attached",
+     "VolumeId": "vol-0f0ed20744403daa4"
+    }
+   ],
+   "State": "in-use",
+   "VolumeId": "vol-0f0ed20744403daa4"
+  }
+ ],
+ "filter_log_events": [
+  {
+   "message": "{\"blocks\": 977285, \"chain\": \"main\", \"du_bytes\": {\"blocks\": 157318971001, \"chainstate\": 11182243437, \"indexes\": 13431474400}, \"headers\": 977285, \"initialblockdownload\": false, \"pruned\": true, \"pruneheight\": 890229, \"size_on_disk\": 157162342395, \"time\": \"2026-11-23T23:00:11Z\", \"verificationprogress\": 1}",
+   "timestamp": 1795474816433
+  },
+  {
+   "message": "{\"blocks\": 977293, \"chain\": \"main\", \"du_bytes\": {\"blocks\": 157336797664, \"chainstate\": 11180779326, \"indexes\": 13431476463}, \"headers\": 977293, \"initialblockdownload\": false, \"pruned\": true, \"pruneheight\": 890229, \"size_on_disk\": 157180873911, \"time\": \"2026-11-24T00:00:11Z\", \"verificationprogress\": 1}",
+   "timestamp": 1795478416433
+  },
+  {
+   "message": "{\"blocks\": 977299, \"chain\": \"main\", \"du_bytes\": {\"blocks\": 157354624468, \"chainstate\": 11181994131, \"indexes\": 13431478268}, \"headers\": 977299, \"initialblockdownload\": false, \"pruned\": true, \"pruneheight\": 890229, \"size_on_disk\": 157192699210, \"time\": \"2026-11-24T01:00:11Z\", \"verificationprogress\": 1}",
+   "timestamp": 1795482016432
+  },
+  {
+   "message": "{\"blocks\": 977307, \"chain\": \"main\", \"du_bytes\": {\"blocks\": 157373499848, \"chainstate\": 11181780714, \"indexes\": 13431480331}, \"headers\": 977307, \"initialblockdownload\": false, \"pruned\": true, \"pruneheight\": 890229, \"size_on_disk\": 157214662175, \"time\": \"2026-11-24T02:00:11Z\", \"verificationprogress\": 1}",
+   "timestamp": 1795485616432
+  }
+ ],
+ "recorded_at": "2026-11-24T02:39:45Z",
+ "_source": "spike 17 (plan1zb-spikes/17-mainnet-readonly-answers.txt), read-only, us-east-1"
+}

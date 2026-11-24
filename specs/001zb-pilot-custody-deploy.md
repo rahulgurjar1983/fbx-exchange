@@ -155,12 +155,29 @@ An hourly timer runs `node_measure.py` into `/var/log/fbx-node-testnet4/measure.
   `main`, `initialblockdownload` false and `blocks` rising. Both node alarms must be `OK`. This
   shows the node kept running and syncing. It cannot see a restart shorter than an hour, which is
   why the two checks above make sure no step can reach the instance.
+  As built (build 2, review round 1): `--since` takes the W0 time (Unix seconds or UTC ISO). It
+  refuses credentials of any account but 688090942172 and makes four reads in `us-east-1`, each
+  exit status checked: `describe-instances` of the mainnet id, `describe-volumes` of both volumes,
+  `logs filter-log-events` on `fbx-pilot-node-measure` from an hour and a half before `--since`,
+  and `describe-alarms` of `fbx-pilot-node-disk` and `fbx-pilot-node-measure-missing`. Its rules,
+  each with a break in `check/mainnet_node_readonly_selftest.py`: the answer is the mainnet id and
+  `running`; `LaunchTime` is before `--since`; each volume has one attachment, to that id,
+  `attached`, with `AttachTime` before `--since`; no gap over 5,400 s between `--since`, the
+  measure lines and now; every line has `chain` `main` and `initialblockdownload` false; `blocks`
+  never falls and ends above where it began; both alarms are `OK`. Review round 2 narrowed what
+  it claims: its pass line says the instance and both volumes are unchanged in AWS's view, the node
+  ran and synced, and that no step of this rollout targets these ids (that last part is proven by
+  `pilot_cert_plan.py` and `play.sh`, T.6 and N.4, not by M.1's reads). It does not say the node is
+  untouched: a configuration change that leaves the node running and syncing is not seen. The
+  self-test's answers are spike 17's real read-only answers
+  (`check/fixtures/mainnet_node_readonly_answers.json`).
 
 ## 5. The custody service
 
-**Dependencies, not built here:** fbx-custody slices 1-4 merged (main has only slice 5); a
-pilot-flag setting so the binary uses `connect_pilot` (fact 19); a periodic `lease held` line,
-once a minute while held (fact 19); a `Dockerfile` on fbx-exchange's pinned base images
+**Dependencies, not built here:** fbx-custody slices 1-4 merged (main has only slice 5); the
+pilot-flag setting `FBX_BITCOIN_PILOT=1`, so the binary uses `connect_pilot`, opening the
+operator's encrypted wallet and creating none (fact 19; now in fbx-custody); the `lease held`
+line, printed at least once a minute while held (fact 19; now in fbx-custody); a `Dockerfile` on fbx-exchange's pinned base images
 (`Dockerfile:1`, `:10`); the certification journal launched with plan 1z section 5's file (gap
 map item 9).
 
@@ -173,8 +190,9 @@ launch hash from `GET journal`); `FBX_CUSTODY_INTERNAL_URL=https://172.31.33.120
 `FBX_CUSTODY_CA=/etc/fbx-custody/tls/server-ca.pem` (the server CA alone); `FBX_CUSTODY_CERT`,
 `FBX_CUSTODY_KEY` (`client.pem`, `client.key` there); `FBX_CUSTODY_RAILS=BTC/bitcoin-testnet4`;
 `FBX_BITCOIN_RPC_URL=http://127.0.0.1:48332`; `FBX_BITCOIN_RPC_COOKIE=/run/bitcoin-testnet4/rpc.cookie`;
-`FBX_BITCOIN_WALLET=fbx-pilot-testnet4`; `FBX_BITCOIN_PASSPHRASE_FILE=/run/fbx-custody/passphrase`
-with 3a-3's pilot flag; `FBX_BITCOIN_FEE_CAP=5000`; `FBX_CUSTODY_WATCH_BLOCKS=144`.
+`FBX_BITCOIN_WALLET=fbx-pilot-testnet4`; `FBX_BITCOIN_PASSPHRASE_FILE=/run/fbx-custody/passphrase`;
+`FBX_BITCOIN_PILOT=1` (3a-3's pilot flag: the service opens the operator's encrypted wallet and
+creates none); `FBX_BITCOIN_FEE_CAP=5000`; `FBX_CUSTODY_WATCH_BLOCKS=144`.
 
 **The unit** `fbx-custody.service` (`Requires=`/`After=` `docker.service`, `bitcoind-testnet4.service`):
 1. `ExecStartPre=` runs `install -d -o fbx-custody -g fbx-custody -m 0700 /run/fbx-custody` as
@@ -211,8 +229,23 @@ Host network keeps the node's RPC on loopback (3a-3 refuses another host, `lib.r
 **Exchange side.** A new overlay, `deploy/aws/compose.pilot-custody.yaml`, comes after plan 1x's
 six files. It adds `FBX_CUSTODY_LISTEN=0.0.0.0:9443`, `FBX_OPERATOR_LISTEN=0.0.0.0:9444`, both
 CAs, both leaf-key lists, `FBX_INTERNAL_CERT`, `FBX_INTERNAL_KEY`, `FBX_LAUNCH_TERMS` and the
-read-only `tls` mount. On `net` it publishes `${FBX_PRIVATE_IP}:9443:9443` and
-`127.0.0.1:9444:9444`.
+read-only `tls` mount (`/opt/fbx/state/secrets/tls` at `/run/fbx-tls`), and the terms file
+`/opt/fbx/state/secrets/launch-terms.json` read-only at `/run/fbx-launch/terms.json`. On `net` it
+publishes `${FBX_PRIVATE_IP}:9443:9443` and `127.0.0.1:9444:9444`. The unit takes the seventh file
+through a drop-in, `fbx-pilot.service.d/custody-listeners.conf`, as plan 1x's open-registration
+break does: plan 1x's play writes it, with `/opt/fbx/custody.env` (`FBX_PRIVATE_IP` and both
+leaf-key lists, public values), only when it is given `custody_listeners` (`private_ip`,
+`custody_leaf_keys`, `operator_leaf_keys`), and removes it otherwise, so R6's play without the
+overlay is that same play without the variable. It refuses `custody_listeners` with
+`invites_enforced=false`, since both drop-ins set `ExecStart`. W6's entry point is
+`deploy/aws/pilot-play.sh <commit> custody_leaf_keys=<hex>[,<hex>]... operator_leaf_keys=<hex>[,<hex>]...`
+(build 2, review round 1): both lists or neither, each of 64-hex SPKI digests; it takes
+`private_ip` from `describe-instances` of the one running exchange host and refuses one outside
+`172.31.0.0/16`; it refuses either list with `invites_enforced=false`; each refusal comes before
+any call. It follows `deploy/pilot-cert/play.sh`'s controlled environment: a caller environment
+holding any `ANSIBLE_*` variable is refused (exit 2) before any call, and Ansible runs under
+`env -i` with a fixed list of variables and `ANSIBLE_CONFIG` set to the new
+`deploy/aws/ansible/ansible.cfg` (host key checking and pipelining, which it used to export).
 
 | Port | On | From | Expected |
 |---|---|---|---|
@@ -350,10 +383,36 @@ fbx-exchange CI with `check/test_env.sh`).
 | C.2 | `each_leaf_is_refused_on_the_other_listener` | one CA for both |
 | C.3 | `an_unlisted_leaf_of_the_right_ca_is_refused` | the digest not printed |
 | C.4 | `a_group_readable_ca_or_key_stops_the_exchange` | the play writes 0440 |
-| C.5 | `the_custody_binary_trusts_only_the_server_ca` | one CA for both |
+| C.5 | `the_custody_binary_trusts_only_the_server_ca`: not built here; proposed for fbx-custody's CI, which already builds this exchange at a pinned commit (owner ruling pending) | one CA for both |
 | C.6 | `cert_ca_refuses_a_reused_key_and_prints_no_private_key` | no guard |
 | C.7 | `an_exchange_with_another_custody_ca_refuses_the_cert_phase_leaf` (the real leaf and CA of W6, against an exchange given a fresh CA) | the inventory's CA reused |
 | C.8 | `cert_artifacts_absent_refuses_each_listed_value` (settings that name the real cert-phase PEM files under new names with no hash text in them, a wallet holding the real public descriptors, a journal answering the real launch hash: each refused; fresh ones pass) | a string search passes the renamed PEM |
+
+Slice 3 as built (build 2). `deploy/pilot-cert/cert-ca.sh` takes `init` (three P-256 CAs in
+`${FBX_PILOT_CONFIG:-~/.config/fbx}/pilot-cert-ca`, 0700, keys 0600; never over an existing one),
+`sign server|custody|operator <csr> <out>`, `ca <role> <out>` and `inventory <out>`. It writes
+every certificate it hands out at 0400, the mode the hosts keep, so C.4's red is "cert-ca.sh
+writes 0440"; no play writes these files in slice 3. `check/cert_artifacts_absent.py` takes
+`--inventory`, `--settings` (KEY=VALUE files), `--descriptors` (a `listdescriptors false`
+answer) and `--journal` (a `GET /internal/v1/journal` answer). It hashes the SPKI of every
+certificate and private key in each file a setting names, reads every `*_LEAF_KEYS` list, computes
+each descriptor's BIP-380 checksum and refuses one that differs from the given one (spike 15:
+`getdescriptorinfo` gives `8fhd9pwu` for the BIP's example, as the script does), and compares the
+launch hash. A setting naming a file it cannot read is an unknown and fails. The inventory's keys
+are `spki_sha256`, `launch` and `descriptor_checksums`. Code review round 1 (build 2): a value
+naming a file, absolute or relative (relative to the settings file's folder), is read whatever its
+setting's name; certificates and private keys are parsed as PEM (any `PRIVATE KEY` label, and
+`PUBLIC KEY`) or as DER; a file that yields no key fails when its setting's name ends in `_CA`,
+`_CERT` or `_KEY` (the settings that must hold one), and a file under any other name that yields a
+key is compared too. The inventory must hold all three lists, each non-empty and well formed
+(`spki_sha256` and `launch` 64 hex digits, `descriptor_checksums` 8 BIP-380 checksum characters),
+else the gate fails before it compares. `check/cert_artifacts_absent_selftest.py` proves this
+offline with keys it makes (DER, relative paths, an encrypted key, an empty or partial
+inventory), with no exchange. **Stated limit:** the house address is not
+compared, since no mainnet setting names one. Offline, C.7's "real leaf and CA of W6" are the ones
+cert-ca.sh makes in the run, and C.8's wallets are the recorded `listdescriptors false` answers of
+two throwaway testnet4 wallets (spike 15, `check/fixtures/pilot_*_wallet_descriptors.json`),
+since the CI host has no Bitcoin Core outside the slice 2 container.
 
 **Slice 4: compose overlay.** K.1 `custody_overlay_keeps_plan_1x_settings_and_adds_both_listeners`
 (merged model; red: `!override` drops keys). K.2 `net_publishes_9443_on_the_private_address_and_9444_on_loopback_only`
@@ -389,11 +448,59 @@ in slice 7 before testers.
 | E.3 | `deposit_is_credited_at_6_confirmations_not_before` (20,000 sat; pending at 1-5 with the balance unchanged; credited once within 60 min of the 6th) | service stopped → `FAIL E.3: not credited` |
 | E.4 | `withdrawal_reaches_completed_paying_exactly` (a session-made withdraw key from the build machine's `/32`; 12,000 sat; pays exactly that, fee at most 5,000, change to the house) | fee cap 1 → `FAIL E.4: not sent in 30 min`; the operator changes the wallet's passphrase on the node while the service runs (`walletpassphrasechange`, both read from stdin), so the passphrase the service holds in memory is wrong at its next real signing call → within 10 minutes the service prints its `page` line for the failed signature, the page alarm goes to `ALARM` (read with `describe-alarms`), and nothing is sent → `FAIL E.4: sign failure paged, not sent`; the operator changes the passphrase back, the alarm returns to `OK`, then a full green run. Editing the runtime file would not do: the service read it at start, and a restart with a wrong file is refused by the pre-start check |
 | E.5 | `exchange_restart_keeps_one_credit` (`systemctl restart fbx-pilot` at 2-4 confirmations; `lease lost`, then `lease held` within 120 s; one credit) | any double or missing credit fails |
-| E.6 | `custody_restart_keeps_one_broadcast` (restart after `prepared`; `lease standby` then `lease held` within 60 s; one send) | `FAIL E.6: 2 sends` |
+| E.6 | `custody_restart_during_a_withdrawal_pays_once` (a custody restart while the withdrawal is `sending` ends in exactly one payment; the line says which side of the broadcast it tested; `lease standby` then `lease held` within 60 s) | `FAIL E.6: 2 sends` |
 | E.7 | `node_restart_pages_and_recovers` (a `cause=node` page and the page alarm; healthy again within 15 min) | `FAIL E.7: no page` |
 | E.8 | `reconciliation_is_clean` (3a-3 slice 4's record shows no difference; the wallet's change since the run's start equals deposits minus withdrawals minus fees, from `getbalances` and `gettransaction`) | an unjournaled send to the house → `FAIL E.8` |
 | E.9 | `network_bounds_match_the_plan` (section 5's port table from each source; both groups by `describe-security-groups`) | a rule tcp 9443 from the operator's `/32` → `FAIL E.9` |
-| E.10 | `mainnet_node_untouched` (M.1 over the whole rollout) | none needed |
+| E.10 | `mainnet_instance_and_volumes_unchanged_and_node_syncing` (M.1 over the whole rollout) | none needed |
+
+Slice 6 as built (build 2). Each E check is a judge in `check/pilot_custody_smoke.py` over the
+answers the live run gathers; `check/pilot_custody_smoke_selftest.py` runs every judge on recorded
+answers (spike 16: a local Core 30.2 regtest node's `getaddressesbylabel`, `getaddressinfo`,
+`gettransaction` and `getbalances`, and read-only `describe-security-groups` and
+`describe-alarms`, sanitized, in `check/fixtures/pilot_custody_smoke_answers.json`) and on each
+break, which must give its red line. The live run needs, besides the origin: `--reconciliation`
+(3a-3 slice 4's record's differences for the run, a JSON list, since that record's form is
+fbx-custody's), `FBX_W0_TIME` for M.1, the session-made withdraw key from S-5 at
+`~/.config/fbx/pilot-cert-smoke-withdraw.key` (the `fbx_request.py` key form), the operator leaf
+at `~/.config/fbx/pilot-cert-operator.pem` and `.key`, and slice 5's health lines at
+`/var/log/fbx-custody/health.jsonl`. It reads the cert custody group from the instance itself
+(exactly one group, `fbx-pilot-cert-custody`). Service lines and their times come from
+`logs filter-log-events` on `fbx-pilot-cert-custody-service`, and the page alarm's states from
+`describe-alarm-history`. **Port table change:** the custody leaf never leaves the cert custody
+instance, so E.9 tries it from there against `172.31.33.120:9444` and wants no connection (9444
+is published on loopback alone); its refusal on the operator listener is C.2's offline proof.
+Code review round 1 (build 2), each with a self-test break:
+- **E.1** reads the journaled house address from the running exchange: `GET
+  /internal/v1/rail_state?rail=BTC/bitcoin-testnet4` (its `house.address`), asked from the cert
+  custody instance with the custody leaf, since the operator listener has only its four `POST`
+  routes (`internal.rs:164-169`) and a `POST house_address` would write. No evidence file.
+- **E.3** needs the balance (`btc_available`, satoshis) to rise by exactly 20,000 at the credit,
+  and the credited record's `amount` to be 20,000 sat.
+- **E.6** (review round 2: the claim narrowed) proves that a custody restart during a withdrawal
+  ends in exactly one payment, not recovery at the prepared boundary: a deployed service has no
+  pause hook, so the smoke cannot hold it there. That boundary is proven in fbx-custody's
+  `kill_at_every_point_pays_once`. When the withdrawal's public state is `sending` (polled each
+  second), the smoke runs `systemctl stop fbx-custody` and waits until `systemctl is-active`
+  answers `inactive`. At that moment it reads the attempts' journaled txids
+  (`GET /internal/v1/withdrawals` on the custody listener) and asks the node about each:
+  `getmempoolentry`, and the wallet's `gettransaction`. Not found in both (RPC error -5) for every
+  txid is `before_broadcast`; found in either for any is `after_broadcast`; no journaled txid,
+  or any other answer, is unknown and fails `FAIL E.6: the broadcast side is unknown`. It then
+  starts the unit. Both sides pass when exactly one send results, and the line ends
+  `(tested: before_broadcast)` or `(tested: after_broadcast)`. A withdrawal never seen `sending`
+  fails `FAIL E.6: no restart during the withdrawal`. Review round 3 added three rules: once the unit is inactive the withdrawal's journaled state is read, and one already completed, failed or cancelled fails "the restart did not land during the withdrawal"; any unexpected node answer makes the side unknown even when another query found the transaction; the unit is started again in a `finally` path after any attempted stop, and the probe's failure is reported first.
+- **E.8** takes `--reconciliation` as `{"at": <Unix seconds>, "differences": [...]}` (until 3a-3
+  slice 4's record form is merged). The smoke reads it after the run's last transaction, waiting
+  at most 3,600 s for a record whose `at` is later than every run transaction's `time` and
+  `blocktime`; an older one fails.
+- **E.9** counts every exchange-group rule whose port interval holds 9443 or 9444, or whose
+  protocol is `-1`.
+- **E.5, E.6, E.7** measure from the restart: the first lease line and `lease held` within the
+  bound of the restart (E.6's restart is the unit's start after the stop), and E.7's `cause=node` page within 600 s of it. The periodic `lease held`
+  line before the loss never counts.
+
+**Not built here:** no live path of the smoke has run (slice 7).
 
 **Slice 7: apply and run** (section 7, by the main session, after the owner's yes to the spend).
 
