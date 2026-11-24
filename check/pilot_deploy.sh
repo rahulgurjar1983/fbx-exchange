@@ -272,8 +272,9 @@ if grep -q '^ansible-playbook ' "$fake/log"; then cat "$fake/log"; echo "FAIL: p
 play_args=("overlay=custody" "custody_leaf_keys=$custody" "operator_leaf_keys=$operator")
 playing > "$fake/out" 2>&1 || { cat "$fake/out"; echo "FAIL: pilot-play.sh refused overlay=custody with both leaf-key lists" >&2; exit 1; }
 line="$(grep '^ansible-playbook ' "$fake/log")"
-grep -qF -- " $copy/ansible/pilot-custody-overlay.yml " <<<"$line" && ! grep -qF pilot-site.yml <<<"$line" \
-  || { cat "$fake/log"; echo "FAIL: pilot-play.sh overlay=custody did not run deploy/aws/ansible/pilot-custody-overlay.yml alone" >&2; exit 1; }
+if ! grep -qF -- " $copy/ansible/pilot-custody-overlay.yml " <<<"$line" || grep -qF pilot-site.yml <<<"$line"; then
+  cat "$fake/log"; echo "FAIL: pilot-play.sh overlay=custody did not run deploy/aws/ansible/pilot-custody-overlay.yml alone" >&2; exit 1
+fi
 grep -qF -- "-e {\"custody_listeners\":{\"private_ip\":\"172.31.33.120\",\"custody_leaf_keys\":\"$custody\",\"operator_leaf_keys\":\"$operator\"}}" <<<"$line" \
   || { cat "$fake/log"; echo "FAIL: pilot-play.sh overlay=custody did not pass custody_listeners" >&2; exit 1; }
 [ -f "$aws/ansible/pilot-custody-overlay.yml" ] || { echo "FAIL: deploy/aws/ansible/pilot-custody-overlay.yml is missing" >&2; exit 1; }
