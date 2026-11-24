@@ -1240,6 +1240,7 @@
     for (const id of ["w-to-error", "w-amount-error", "w-note"]) setText(id, "");
     const still = () => s === mine && s.funds === f && f.w === start;
     if (readIntent(mine.account)) return showIntent(f, "");
+    const g = readGen(mine.account);
     const rail = supportedRail(f.rails);
     if (!rail) return;
     const kind = await addressKind(toText);
@@ -1273,7 +1274,9 @@
     if (!still()) return;
     if (!listed || !fundsRead(listed) || !Array.isArray(listed.data.withdrawals)) return setText("w-note", W_UNREAD);
     const live = listed.data.withdrawals.find((x) => x && LIVE.has(x.state) && x.to === to && amount(String(x.amount), 8) === sats);
-    f.w = { view: "confirm", to, amount: plain(sats), g: readGen(mine.account), typed: { to: toText, amount: amountText },
+    if (readIntent(mine.account)) return showIntent(f, "");
+    if (readGen(mine.account) !== g) return setText("w-note", W_CHANGED);
+    f.w = { view: "confirm", to, amount: plain(sats), g, typed: { to: toText, amount: amountText },
       live: live ? { id: String(live.id), amount: String(live.amount) } : null };
     renderWithdraw(f);
   }
