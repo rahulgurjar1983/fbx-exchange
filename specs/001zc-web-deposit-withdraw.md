@@ -1,10 +1,10 @@
 # Plan 1zc: deposit and withdrawal on the web page
 
-Status: draft plan, 2026-11-24, after Codex rounds 1 and 2 (sections 13 and 14). Risk tier B: a page over existing
+Status: draft plan, 2026-11-24, after Codex rounds 1 to 3 (sections 13 to 15). Risk tier B: a page over existing
 money routes, plus one read route. Measured on fbx-exchange `origin/main` f53e9212. Spikes are in
 `~/claude/fbx-next/design-review-2026-11-18/plan1zc-spikes/`: `spike-answers.jsonl` (40 answers, no
 custody service), `spike-r1-run2-answers.jsonl` (57, with a custody driver), `spike-r1-run1-lease-expired.jsonl`,
-`qr-source-review-r1.txt`, `qr-browser-render.png`, `lock-spike-answers.json` (with `lock-spike/`), and the scripts `spike1zc.py` and `spike1zc_r1.py`.
+`qr-source-review-r1.txt`, `qr-browser-render.png`, `lock-spike-answers.json` and `lock-spike-r3-answers.json` (with `lock-spike/`, `lock-spike-r3/`), and the scripts `spike1zc.py` and `spike1zc_r1.py`.
 
 ## 1. Goal
 
@@ -17,10 +17,9 @@ for the testnet pilot; 1l's pilot allowlist (spec 1m) is mainnet only and stays 
 
 ## 2. What the spikes showed
 
-Stack: page_e2e's Compose stack (real Kratos, the exchange image built from f53e9212), with
-`FBX_LAUNCH_TERMS` set to plan 1z section 5's file. That file has one rail, `BTC/bitcoin-testnet4`,
-with a minimum of 10,000 sat and day, exchange-day and net limits of 50,000 sat. The stack ran
-`FBX_BACKUP_POSITION=primary`.
+Stack: page_e2e's Compose stack (real Kratos, exchange image from f53e9212), `FBX_BACKUP_POSITION=primary`,
+`FBX_LAUNCH_TERMS` = plan 1z section 5's file: one rail, `BTC/bitcoin-testnet4`, minimum 10,000 sat,
+day, exchange-day and net limits 50,000 sat.
 
 Probes for S1 to S11 and S15 are in `spike-answers.jsonl` (no custody service); the rest are in
 `spike-r1-run2-answers.jsonl` (a driver playing custody over the real mTLS listener) unless marked run 1.
@@ -55,6 +54,7 @@ Probes for S1 to S11 and S15 are in `spike-answers.jsonl` (no custody service); 
 | S26 | The driver's lease lasts 30 s; a driver must renew it before each call. In run 1 every call made after the lease ran out was 409 `lease` | `driver lease` `lease_ms` 30000; run 1 |
 | S27 | **Live limits are readable by no route.** `GET /internal/v1/journal` gives the launch's terms. `/v1/markets` `limits` are market limits. The live values are `Ledgers::limits` (`ledgers.rs:4310`, crate-private; no `Writer` accessor) and `daily` (`ledgers.rs:69`) | `internal_journal_limits`, `markets_limits`; code |
 | S28 | **Web Locks serialise tabs** (`lock-spike-answers.json`). Two tabs in Chromium 156, page script served from `'self'` under the front's real CSP, both secure contexts, no CSP violation. 20 rounds of two claims released at once: each time one stored an intent and the other waited until release, then saw that intent. A tab closed while holding releases the lock. A separate browser profile sees neither the lock nor the key | `all_rounds_one_stored_one_saw` true; `after_holder_tab_closed`; `other_context_sees_intent` null |
+| S29 | **The counter stops the held-answer race** (`lock-spike-r3-answers.json`; same front, CSP and Chromium; the exchange is simulated in-page, so this tests the procedure, not the answers). Control, with clearing outside the lock and no counter: B sends a second withdrawal (2 sends). Clearing under the lock with B queued first: B sees the intent and shows Check. Clear queued first: B's counter is stale, so it returns to Review. Clearing outside the lock but with the counter: Review. Each is 1 send. A held answer with the session ended: the lock is released, the intent kept, and the waiting Check in tab B resends the same `client_id` | `control_clear_outside_lock_no_generation` sends 2; `rule_*` sends 1; `session_end_settles_lock` |
 
 Driver note: its client must not trust the CA that signed its own certificate. OpenSSL then
 sends that CA as an intermediate, and the exchange refuses any intermediate as `unknown ca`
@@ -111,8 +111,7 @@ Each entry shows its txid as text. Suspense reasons: `below_minimum` "below the 
 "the route was closed"; any other is shown as its code. `pending_more` adds "More pending deposits
 than shown." "Show older" follows `next`.
 
-**Withdraw block** ("Withdraw BTC on Bitcoin testnet4"):
-- Fields: "Address (Bitcoin testnet4)" and "Amount (BTC)".
+**Withdraw block** ("Withdraw BTC on Bitcoin testnet4"), fields "Address (Bitcoin testnet4)" and "Amount (BTC)":
 - Under them: "At least 0.0001 BTC. Your BTC limit is 0.0005 a day (UTC), over all BTC routes, as
   of 14:02:31 UTC. Cancelled withdrawals still count toward it. The exchange's own daily limit can
   refuse sooner. No exchange fee; the exchange pays the network fee." The numbers come from
@@ -159,9 +158,8 @@ destination, then:
 | `cancelled` | "Cancelled: the amount is back in your available balance." |
 | `failed` | "Failed. The held amount is back in your available balance." No txid is claimed (S14, S22) |
 
-Cancel answers: 200 "Withdrawal 54 cancelled."; 409 `state` "Too late to cancel: it is already
-being sent."; 404 "No such withdrawal."; a lost answer or 503 "Outcome unknown: reading your
-withdrawals; the cancel is not sent again."
+Cancel answers: 200 "Withdrawal 54 cancelled."; 409 `state` "Too late to cancel: it is already being
+sent."; 404 "No such withdrawal."; lost or 503 "Outcome unknown: reading your withdrawals; the cancel is not sent again."
 
 The faucet gains `faucet_empty`: "The faucet is empty; ask the operator." (S11)
 
@@ -187,28 +185,40 @@ current."
    balance is not current. Review also reads `/v1/balance` once more before showing the
    confirmation. A spend from another session can still win, and the server's `insufficient`
    (S23) then says so.
-5. **One intent, kept until known.**
-   - **Key.** `{client_id, asset, network, to, amount}` lives in `localStorage` under
-     `fbx-withdrawal-intent:<account id>` (from `/v1/session`; not a secret), so every tab of that
-     account sees it and another account does not.
-   - **Lock.** "Send withdrawal" and "Check" each run inside `navigator.locks.request(
-     "fbx-withdrawal", …)`. Under the lock the page re-reads the key just before storing and
-     sending. If an intent is already there, it sends nothing and shows that intent with "Check".
-     Otherwise it draws the `client_id` (`drawId()`, `app.js:723`), stores the intent, sends, and
-     releases only when the answer is in or lost. Two tabs therefore make one request (S28).
-   - **Fail closed.** Without `navigator.locks` there is no withdrawal form: "This browser cannot
-     make withdrawals safely here; use a current Chrome, Edge, Firefox or Safari." **Clearing.** The intent is cleared only when history lists its `client_id`, or when the first
-     send's own answer is a 4xx other than 429 (a refusal proves nothing was made). A Check's
-     refusal, a 429 and any 5xx never clear it.
-   - **While stored** there is no new Review, only "Check", which resends the identical body. The
-     exchange answers a repeat with the first id, even after a cancel, and never makes a second
-     withdrawal (S16). Each tab re-reads the key on a `storage` event and after a reload. **Sign-out**
-     keeps an unresolved intent; after sign-in the same account sees it with "Check".
-   - **Second guard.** Review first reads `/v1/withdrawals`. If a `requested`, `sending` or
-     `in_flight` one has the same `to` and `amount`, the confirmation adds "You already have
-     withdrawal 54 of 0.0003 BTC to this address. Send another?" This also covers a second browser
-     profile, which shares neither key nor lock (S28). Send and Check go through `once()`
-     (`app.js:205`).
+5. **One intent, kept until known.** Storage: `localStorage` holds, per account (id from
+   `/v1/session`), the intent `fbx-withdrawal-intent:<account>` = `{client_id, asset, network, to,
+   amount}` (not a secret) and the counter `fbx-withdrawal-gen:<account>`, an integer that starts
+   at 0. Every tab of that account sees both; another account sees neither. Lock: the Web Lock
+   `"fbx-withdrawal"` (S28). Only steps run under the lock change the key or the counter.
+   1. **Confirmation opens** (no lock). The confirmation records `g`, the counter's value now.
+   2. **Send** (under the lock). (a) If an intent is stored: send nothing; show it with "Check".
+      (b) Else, if the counter is not `g`: send nothing; return to Review with "Your withdrawals
+      changed; review again." (c) Else: draw a `client_id` (`drawId()`, `app.js:723`), store the
+      intent, add 1 to the counter, send the body, and wait for step 5's settlement.
+   3. **Check** (under the lock). Re-read the stored intent. If none, show "Nothing to check" and
+      stop. Else resend exactly that body, the same `client_id` (S16), and wait for step 5.
+   4. **Resolve** (under the lock; run by a history poll, a send's answer or a Check's answer). Clear
+      the intent and add 1 to the counter only when (a) history lists the intent's `client_id`, or
+      (b) the answer is to the step 2(c) send itself and is a 4xx other than 429. A Check's
+      refusal, a 429, any 5xx and a lost answer never clear. A poll that sees the `client_id` queues this step.
+   5. **Settlement.** A locked step ends, releasing the lock, when the first of these happens: its
+      answer arrives (then step 4's rules apply inside the same lock); the answer is lost; or the
+      session changes (sign-out, 401, another account). On a session change the request is
+      abandoned, the intent is kept, and the inherited `request` (`app.js:128`), which never
+      settles then, is raced against a session-change promise so the lock is still released.
+   6. **While an intent is stored** there is no Review, only "Check". Each tab re-reads the key on a
+      `storage` event and after a reload. Sign-out keeps it; the same account then sees "Check".
+   7. **Fail closed.** Without `navigator.locks` there is no withdrawal form: "This browser cannot
+      make withdrawals safely here; use a current Chrome, Edge, Firefox or Safari."
+   8. **Second guard.** Review first reads `/v1/withdrawals`. If a `requested`, `sending` or
+      `in_flight` one has the same `to` and `amount`, the confirmation adds "You already have
+      withdrawal 54 of 0.0003 BTC to this address. Send another?" This also covers a second
+      browser profile, which shares neither key nor lock (S28). Send and Check also go through
+      `once()` (`app.js:205`).
+
+   The counter stops this: A's answer is held, history sees A's `client_id` and clears, and B's
+   confirmation, opened before, waited for the lock. B's `g` is stale, so B sends nothing (2b); if B
+   locks before the clear, it finds the intent (2a). S29 shows both orders, and the race without it.
 6. **Text only.** Every server value uses `textContent`. The QR code is an SVG of `rect` elements
    from `createElementNS`, with numeric `x`, `y`, `width`, `height` and fixed `fill` attributes. It
    has no `style` attribute, which the CSP's `default-src 'self'` would block. The CSP
@@ -217,8 +227,7 @@ current."
    deposits are never counted as available.
 8. **Copy is exact.** Copy writes the address string as received, with
    `navigator.clipboard.writeText`. A failure says "Copy failed; select the address and copy it."
-9. **Storage.** Nothing but the intent key goes to `localStorage`, `sessionStorage`, IndexedDB or
-   cookies. Sign-out clears the Funds part from the screen, never an unresolved intent (rule 5).
+9. **Storage.** Only rule 5's two keys go to browser storage. Sign-out clears the Funds part from the screen, never an unresolved intent.
 
 ## 6. Build or buy (searched 2026-11-24)
 
@@ -267,9 +276,8 @@ weaker, so neither is used, nor the polyfill: a browser without the API fails cl
 
 **QR decoding in the check: `zxing-cpp` 3.1.1**, added to `check/page_e2e/requirements.txt` by
 hash. The wheel is `zxing_cpp-3.1.1-cp312-abi3-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl`,
-sha256 `9cf67341949946307d086b302cefd453fb47bc6d6ddc7d088839e9481982757b`. Pillow is pinned the
-same way. The page-test image runs Python 3.12.3 (`page_test_python`). zbar was the alternative,
-but it is an apt package, not a hashed wheel.
+sha256 `9cf67341949946307d086b302cefd453fb47bc6d6ddc7d088839e9481982757b`; Pillow pinned the same way;
+the page-test image runs Python 3.12.3 (`page_test_python`). zbar is an apt package, not a hashed wheel.
 
 **The rails route** reads the writer's live limits through a new `Writer` accessor: nothing to buy.
 
@@ -348,16 +356,18 @@ Each slice is a draft PR: plan, failing tests, code. Every touched test is red w
 - `a_second_tab_warns_of_a_live_withdrawal_with_the_same_address_and_amount` [page to server]
 - [page to server] `requested_sending_sent_completed_update_without_navigation` (driver),
   `failed_says_failed_and_the_hold_returns_and_claims_no_txid`
-- `completed_names_the_attempt_with_the_block_when_there_are_two_attempts` (driver: a `bump`)
-  [page to server]
+- `completed_names_the_attempt_with_the_block_when_there_are_two_attempts` (driver: a `bump`) [page to server]
 - `a_failure_reversal_shows_the_state_the_api_reports_and_the_hold_again` (F2a settles the state) [page to server]
 - [page to server] `cancel_returns_the_hold_and_a_lost_cancel_is_not_resent`,
   `limit_after_a_cancel_paused_after_a_shortage_and_rate_show_their_words`, `insufficient_after_another_session_spends_shows_review_again`
 - `resuming_is_treated_as_unknown_and_check_resolves_it` [wording and control flow]
-- [page to server] `two_confirmations_released_at_once_in_two_tabs_make_one_request`,
-  `a_429_or_5xx_check_keeps_the_intent_while_the_original_is_held`, and
-  `an_unresolved_intent_survives_sign_out_and_shows_only_to_its_account` (answer held after the
-  server took it; sign out, sign in as another account, then the first)
+- [page to server] **first check of F4**: `a_held_answer_then_history_clear_stops_a_waiting_confirmation`
+  (A's answer held after the server took it; history lists it; B waits; one withdrawal; S29 as a
+  real-exchange check), then `two_confirmations_released_at_once_in_two_tabs_make_one_request`,
+  `check_waits_while_the_original_send_holds_the_lock`,
+  `after_the_original_is_abandoned_check_gets_429_or_5xx_and_the_intent_stays` (abandoned by step 5's
+  lost-answer path), `sign_out_with_a_held_answer_releases_the_lock_for_other_tabs`, and
+  `an_unresolved_intent_survives_sign_out_and_shows_only_to_its_account`
 - `no_withdrawal_form_without_web_locks` (`navigator.locks` deleted by an init script) [page]
 - `address_amount_rail_and_client_id_refusals_answer_as_spiked` [server only]
 - `frozen_and_clock_show_their_words` [wording only]
@@ -446,3 +456,14 @@ to `localStorage` in 73c47c05.
 | 3 | High: clearing on any 4xx | accept | Cleared only by history or the first send's non-429 4xx; a Check's refusal, 429 and 5xx never clear; F4 held-original check |
 | 4 | Medium: limits shown stale | accept | Limits on the 5 s poll with an "as of" time and "(not current)"; F3 limit-change check |
 | 5 | Medium: `resuming` test nondeterministic | accept | Wording and control-flow check on a fulfilled answer; the real trigger is open, linked to #147; question 6 |
+
+## 15. Review round 3 (Codex, `plan1zc-review3-codex.txt`; rulings `plan1zc-answers.md`, Round 3)
+
+Round 2: 5 of 6 fixed; its finding 1 stayed open through the history clear (new finding 1).
+
+| # | Finding | Ruling | What changed |
+|---|---|---|---|
+| 1 | High: a clear races a waiting Send | accept | Rule 5 steps 1, 2(b) and 4: every clear runs under the lock, and the counter is bumped on each store and clear; a stale confirmation sends nothing. Spike S29; first F4 check |
+| 2 | High: Check could not resend | accept | Two locked branches: step 2 (Send refuses a stored intent) and step 3 (Check re-reads and resends it exactly) |
+| 3 | Medium: lock held after sign-out | accept | Step 5: the locked step settles on a session change (request abandoned, intent kept), raced against the never-settling `request`; S29's session case; F4 cross-tab sign-out check |
+| 4 | Medium: held-original Check test unreachable | accept | Split into `check_waits_while_the_original_send_holds_the_lock` and `after_the_original_is_abandoned_check_gets_429_or_5xx_and_the_intent_stays` |
