@@ -57,6 +57,7 @@ a measured gate for each estimate.
 | 23 | An AWS CLI on the instance | live (build 3) | `spikes/20-aws-cli-pin.txt` | Ubuntu 24.04 has no `awscli` package. AWS CLI 2.40.0 (`awscli-exe-linux-x86_64-2.40.0.zip`, committed 2026-11-10) has SHA-256 `4a6d3415…e299e7`; its signature is good but AWS's key reads expired, so the SHA-256 pin is what the play checks |
 | 24 | The container's stop | live (build 3, the slice 5 test host) | `check/pilot_cert_service.py` runs | without `--init` the service, as PID 1, ignored `SIGTERM` and `systemctl stop` hung for the 60 s stop bound; with `--init` it stops at once. A killed run can leave a stopped `fbx-custody` container whose name blocks the next `docker run --name` |
 | 25 | The image's trust | config (fbx-custody 3a-3 "The image's trust", `f9a9903`) | spike 19 item 5 | the image holds no CA store; the node client trusts no TLS root and refuses a node URL that is not `http`; only the exchange client trusts `FBX_CUSTODY_CA` |
+| 26 | The CloudWatch agent's user | config (the pinned agent package 1.300074.1b2005, build 3 p3) | `spikes/22-cloudwatch-agent-user.txt` | the package's `preinst` makes a system group `cwagent` only when `/etc/group` has none, then a system user `cwagent` in it; plan 1x's agent configuration sets `run_as_user` `cwagent` |
 
 ## 2. Build or buy
 
@@ -281,19 +282,27 @@ play (ruling, build 3). It journals each stage to
    straight into `age` over a pipe, so no plaintext is written to any disk. The script sets
    `set -o pipefail` and a `trap` that runs `walletlock` on any exit, opens the wallet with
    `-stdinwalletpassphrase walletpassphrase 30`, then runs `listdescriptors true 2>/dev/null | age
-   -r <recipient> -o /srv/bitcoin-testnet4/backup/descriptors.age`. Nothing is printed, and Session
+   -r <recipient> -o /srv/bitcoin-testnet4/backup/descriptors.age.new`; the journal line (the
+   ciphertext's SHA-256 and the recipient) is written next, and only then is the file renamed to
+   `descriptors.age` (code review round 1, build 3), so an existing backup is never replaced. Nothing is printed, and Session
    Manager keeps no transcript (fact 7). The ciphertext is fetched to
    `~/.config/fbx/pilot-cert-backup/`. Spike 11 ran exactly this. It exited 0, the wallet was
    locked again, and the output began `age-encryption.org/v1`. No file in either datadir, the
    output folder or `/tmp` held a `tprv` key; spike 11b's planted plaintext file was found by the
    same scan. The secret scan (S5.5) covers the backup path and `/tmp`.
 5. **restore-verified**: on the build machine, a throwaway testnet4 node with `connect=0` gets a
-   blank wallet. `listdescriptors` gives an object with a `descriptors` list, and
+   blank wallet. Its datadir is a fresh folder under `$XDG_RUNTIME_DIR` (else `/dev/shm`), and the
+   drill refuses to start unless that folder is on `tmpfs` or `ramfs` (`stat -f -c %T`), so the
+   unencrypted throwaway wallet never reaches a disk (code review round 1, build 3). `listdescriptors` gives an object with a `descriptors` list, and
    `importdescriptors` wants an array of requests, so one pipe does it in memory, with no file:
    `age -d`, then a filter that turns each entry into a request (`desc`, `timestamp` 0, and
    `active`, `internal` and `range` kept as given), then `bitcoin-cli -stdin importdescriptors`. The restored public descriptors, the house address (`ismine`)
-   and the first 20 receive addresses must equal the live wallet's. Spike 11 did this: 8
+   and the first 20 receive addresses must equal the live wallet's: indices 0-19 derived from the
+   restored active receive descriptor, as an ordered list, equal to the evidence's list. Spike 11 did this: 8
    descriptors imported, all `success`; descriptors equal; house `ismine` true; 20 addresses equal.
+   A verified drill writes the restore evidence (`stage` `restore-verified`, the wallet, the chain,
+   the ciphertext's SHA-256 and the wallet evidence's SHA-256) to the path it is given,
+   `deploy/pilot-cert/evidence/testnet4-restore.json`; a failed drill writes none.
 
 A rerun resumes at the first stage not journaled. It does so only if `listwalletdir` names the
 wallet and its public checksums equal the journaled ones. **An intent line with no `created` line**
@@ -302,6 +311,19 @@ encrypted (`unlocked_until` present), it has no transactions (`txcount` 0), and 
 not before the intent's time. Spike 11 read `unlocked_until` 0, `txcount` 0 and `birthtime` equal
 to the intent second on a fresh encrypted wallet. Anything else stops for the operator. W9 and W10
 wait for stage 5.
+
+**Resume checks the files too** (code review round 1, build 3). Every run, once `recorded` is
+journaled, needs the evidence's SHA-256 to equal the journaled one, and once `backed_up` is
+journaled, needs the backup's SHA-256 and the recipient to equal the journaled ones; anything else
+stops for the operator. A backup with no `backed_up` line is never overwritten: the run stops. A
+`descriptors.age.new` with no line is a crash before the journal and is made again; one whose
+SHA-256 the line holds is a crash after it and is renamed. **The W10 gate:** `play.sh`'s custody
+form refuses, before any call to the instance, unless the restore evidence names the wallet, its
+`backup_sha256` equals the fetched `~/.config/fbx/pilot-cert-backup/descriptors.age` and its
+`evidence_sha256` equals `deploy/pilot-cert/evidence/testnet4-wallet.json`; it passes both
+hashes to the play, which refuses before any change unless the host's stages file holds all five
+stages with those same hashes and the host's backup has that SHA-256. **Stated limit:** a `tmpfs`
+page may be swapped out; the build machine's swap is outside this plan.
 
 **House address.** On a test journal `house_address` is unsigned, through the operator listener
 (`internal.rs:164-169`, `:883-897`). The operator posts the `house` address through the forwarded
@@ -442,8 +464,8 @@ image, the local exchange test environment and a regtest node in place of testne
 | S5.3 | `passphrase_exists_only_while_the_service_runs` | no `ExecStopPost` |
 | S5.4 | `a_wrong_passphrase_fails_the_start` | no check before start |
 | S5.5 | `no_secret_in_argv_environ_inspect_logs_or_backup_output` (`check/pilot_secret_paths.py` extended with a seeded passphrase and private descriptor: `/proc/*/cmdline`, `/proc/*/environ`, `docker inspect`, the service log, `journalctl`, the play log, the wallet script's output, the backup folder and `/tmp`; it plants a known private descriptor first and must find it) | the passphrase as an env value; a `backupwallet` file |
-| S5.6 | `wallet_stages_resume_and_stop_as_stated` (killed after each stage, then rerun; intent without `created`: a fresh encrypted empty wallet is adopted, while one unencrypted, one with a transaction and one born before the intent each stop; changed checksums stop) | no stages |
-| S5.7 | `the_backup_restores_the_same_addresses` | no restore drill |
+| S5.6 | `wallet_stages_resume_and_stop_as_stated` (killed after each stage, then rerun; intent without `created`: a fresh encrypted empty wallet is adopted, while one unencrypted, one with a transaction and one born before the intent each stop; changed checksums stop; review round 1: the backup deleted, the backup changed, the evidence changed, an unjournaled backup, a kill on either side of the backup's journal line, and a rerun with another recipient) | no stages; no hash check on resume; the backup written before its line |
+| S5.7 | `the_backup_restores_the_same_addresses` (review round 1: no private key text or key bytes in any file a disk-backed file system took during or after the drill; a datadir not on `tmpfs` refused; evidence with duplicated, reordered or substituted addresses refused; the restore evidence written only on success; the custody play refuses restore evidence of another backup before any change) | no restore drill; the datadir in `/tmp`; ownership alone |
 | S5.8 | `health_is_zero_for_each_cause` (unit stopped; exchange gone; a stale lease line; node with `setnetworkactive false`; a stale tip from a stub explorer; a certificate 29 days from expiry) | `blocks = headers` alone |
 | S5.9 | `page_alarm_stays_ok_when_quiet_and_fires_on_a_page` (on mock data in `terraform test`, and live in slice 7) | missing data breaching |
 | S5.10 | `unlock_probe_fails_on_a_wrong_passphrase_and_leaves_the_wallet_locked` | no timer |
@@ -545,8 +567,12 @@ The unlock probe is `custody-passphrase probe`, every 15 minutes, writing
 `/var/log/fbx-custody/unlock.jsonl`. The CloudWatch agent's second configuration
 (`fbx-custody.json`, loaded with `append-config`) ships `service.log`, `health.jsonl` and
 `unlock.jsonl` to `fbx-pilot-cert-custody-service`, where the healthy, cert-days, unlock and page
-filters read; so `/var/log/fbx-custody` is 0755 and those files root 0644 (the agent runs as
-`cwagent`; S5.5 proves they hold no secret). S5.8 runs four throwaway regtest peers on loopback
+filters read; so `/var/log/fbx-custody` is 0750 `root:cwagent` and those files 0640 `root:cwagent`
+(ruling, build 3 review round 1: custody logs are not world-readable; the agent runs as `cwagent`,
+whose group the agent's package makes, fact 26; the play makes the group if it is missing, and the
+health and probe units write with `UMask=0027`). S5.9 proves the agent's user reads each file
+and another unprivileged user reads none; S5.5 proves they hold no secret. S5.8's "exchange gone"
+passes on a stale lease or a stopped unit and prints which it saw (ruling). S5.8 runs four throwaway regtest peers on loopback
 and a stub explorer; S5.9's offline half is the shipping configuration and the page filter's
 term on the service group (T.5 holds its missing-data rule); its live half stays in slice 7.
 
@@ -587,9 +613,9 @@ term on the service group (T.5 holds its missing-data rule); its live half stays
 | W5 | client and server keys made on each host; CSRs fetched; `cert-ca.sh` signs; certificates installed (finding 5) | SPKI digests journaled; each key 0400 on its host | 0 |
 | W6 | plan 1x's play with the custody overlay on the exchange host | K.1-K.3; then `curl --cert` from the cert custody instance gives 200 on `GET /internal/v1/journal`; certificate inventory written | 0 |
 | W7 | `testnet4-wallet.sh` stages 0-4 | the evidence file; one `house` label; `unlocked_until` 0; wallet fields added to the inventory | 0 |
-| W8 | stage 5, the restore drill (build machine) | descriptors and addresses equal | 0 |
+| W8 | stage 5, the restore drill (build machine), its datadir on `tmpfs` | descriptors and the ordered addresses equal; `evidence/testnet4-restore.json` written | 0 |
 | W9 | `tf.sh` apply of the prune alarm with the birth height | plan check | 0.10 |
-| W10 | `play.sh <commit> custody sha256:<digest>`: it takes the journal's launch hash from the inventory file (`evidence/cert-artifacts.json`, `launch`), and the play asks `GET /internal/v1/journal` with the client leaf and stops before the unit unless the exchange answers that hash; the house address call | `lease held` fresh; `fbx-pilot-cert-health` `OK` | 0 |
+| W10 | `play.sh <commit> custody sha256:<digest>`: it refuses without restore evidence for the fetched backup and the wallet evidence (stage 5), and the play refuses unless the host's stages file holds those hashes; it takes the journal's launch hash from the inventory file (`evidence/cert-artifacts.json`, `launch`), and the play asks `GET /internal/v1/journal` with the client leaf and stops before the unit unless the exchange answers that hash; the house address call | `lease held` fresh; `fbx-pilot-cert-health` `OK` | 0 |
 | W11 | the smoke twice, the breaks once before testers; then M.1 | every E line `PASS` | 0 |
 
 **Rollback, in this order**, each step doing nothing when its W step never began:
