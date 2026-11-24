@@ -231,7 +231,13 @@
         src: cloudwatch-custody.json.j2
         dest: /opt/aws/amazon-cloudwatch-agent/etc/fbx-custody.json
         mode: "0644"
-      notify: Append the CloudWatch agent's custody configuration
+      register: custody_agent_config
+
+    - name: The CloudWatch agent takes the custody configuration
+      ansible.builtin.command:
+        cmd: /opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl -a append-config -m ec2 -c file:/opt/aws/amazon-cloudwatch-agent/etc/fbx-custody.json -s
+      when: custody_agent_config.changed
+      tags: [cloudwatch]
 
     - name: The custody service runs at boot
       ansible.builtin.systemd_service:
@@ -249,11 +255,6 @@
       loop: [fbx-custody-health, fbx-custody-passphrase]
 
   handlers:
-    - name: Append the CloudWatch agent's custody configuration
-      ansible.builtin.command:
-        cmd: /opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl -a append-config -m ec2 -c file:/opt/aws/amazon-cloudwatch-agent/etc/fbx-custody.json -s
-      tags: [cloudwatch]
-
     - name: Restart fbx-custody
       ansible.builtin.systemd_service:
         name: fbx-custody
