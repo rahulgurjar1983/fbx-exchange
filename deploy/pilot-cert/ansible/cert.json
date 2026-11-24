@@ -24,6 +24,7 @@
   "pilot_account": "688090942172",
   "custody_explorer_url": "https://mempool.space/testnet4/api/blocks/tip/height",
   "custody_log_group": "fbx-pilot-cert-custody-service",
+  "cloudwatch_agent_group": "cwagent",
   "custody_shipped_logs": [
     "/var/log/fbx-custody/service.log",
     "/var/log/fbx-custody/health.jsonl",

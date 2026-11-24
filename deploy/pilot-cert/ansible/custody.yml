@@ -122,17 +122,29 @@
       loop:
         - { path: /etc/fbx-custody, mode: "0755" }
         - { path: /etc/fbx-custody/tls, mode: "0755" }
-        - { path: /var/log/fbx-custody, mode: "0755" }
         - { path: /usr/local/lib/fbx, mode: "0755" }
         - { path: /var/cache/fbx, mode: "0755" }
 
-    - name: The logs the CloudWatch agent ships hold public lines only (S5.5) and are readable by its user
+    - name: The CloudWatch agent's group (its package makes the same one when missing, fact 26)
+      ansible.builtin.group:
+        name: "{{ cloudwatch_agent_group }}"
+        system: true
+
+    - name: The custody logs' directory, read by the agent's group alone
+      ansible.builtin.file:
+        path: /var/log/fbx-custody
+        state: directory
+        owner: root
+        group: "{{ cloudwatch_agent_group }}"
+        mode: "0750"
+
+    - name: The logs the CloudWatch agent ships hold public lines only (S5.5) and are read by its group alone
       ansible.builtin.file:
         path: "{{ item }}"
         state: touch
         owner: root
-        group: root
-        mode: "0644"
+        group: "{{ cloudwatch_agent_group }}"
+        mode: "0640"
         access_time: preserve
         modification_time: preserve
       loop: "{{ custody_shipped_logs }}"
