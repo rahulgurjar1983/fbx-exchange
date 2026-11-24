@@ -1028,6 +1028,7 @@ def s5_5(box):
 
 
 def main():
+    host_play.fail = fail
     image = os.environ.get("FBX_CUSTODY_IMAGE")
     if not image:
         fail("FBX_CUSTODY_IMAGE is required: the fbx-custody service image, built with `docker build -t fbx-custody:<commit> <fbx-custody checkout>`")
