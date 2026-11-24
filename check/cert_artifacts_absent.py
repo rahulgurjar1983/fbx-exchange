@@ -6,15 +6,17 @@ import sys
 from pathlib import Path
 
 from cryptography import x509
+from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives import serialization
 
 INPUT_CHARSET = "0123456789()[],'/*abcdefgh@:$%{}IJKLMNOPQRSTUVWXYZ&+-.;<=>?!^_|~ijklmnopqrstuvwxyzABCDEFGH`#\"\\ "
 CHECKSUM_CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
 GENERATOR = [0xf5dee51989, 0xa9fdca3312, 0x1bab10e32d, 0x3706b1677a, 0x644d626ffd]
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
-CERT_BEGIN = b"-----BEGIN CERTIFICATE-----"
-KEY = re.compile(rb"-----BEGIN ([A-Z ]*)PRIVATE KEY-----")
+PEM_BLOCK = re.compile(rb"-----BEGIN ([A-Z0-9 ]+)-----")
 INVENTORY_KEYS = ("spki_sha256", "launch", "descriptor_checksums")
+INVENTORY_FORM = {"spki_sha256": HEX64, "launch": HEX64, "descriptor_checksums": re.compile(f"^[{CHECKSUM_CHARSET}]{{8}}$")}
+MUST_HOLD_KEY = re.compile(r"_(CA|CERT|KEY)$")
 
 
 def polymod(symbols):
@@ -55,6 +57,7 @@ def spki(public_key):
 def settings(paths):
     found = {}
     for path in paths:
+        base = Path(path).resolve().parent
         for number, line in enumerate(Path(path).read_text().splitlines(), 1):
             line = line.strip()
             if not line or line.startswith("#"):
@@ -62,25 +65,59 @@ def settings(paths):
             key, sep, value = line.partition("=")
             if not sep or not re.fullmatch(r"[A-Z_][A-Z0-9_]*", key):
                 raise ValueError(f"{path}:{number} is not KEY=VALUE")
-            found[key] = value.strip().strip('"')
+            found[key] = (value.strip().strip('"'), base)
     return found
+
+
+def pem_keys(block):
+    label = PEM_BLOCK.match(block).group(1)
+    if label == b"CERTIFICATE":
+        return [("a certificate", spki(c.public_key())) for c in x509.load_pem_x509_certificates(block)]
+    if label.endswith(b"PRIVATE KEY"):
+        return [("a private key", spki(serialization.load_pem_private_key(block, password=None).public_key()))]
+    if label == b"PUBLIC KEY":
+        return [("a public key", spki(serialization.load_pem_public_key(block)))]
+    return []
+
+
+def der_keys(data):
+    for what, load in (("a certificate", lambda: x509.load_der_x509_certificate(data).public_key()),
+                       ("a private key", lambda: serialization.load_der_private_key(data, password=None).public_key()),
+                       ("a public key", lambda: serialization.load_der_public_key(data))):
+        try:
+            return [(what, spki(load()))]
+        except (ValueError, TypeError, UnsupportedAlgorithm):
+            continue
+    return []
 
 
 def file_keys(key, path):
     data = Path(path).read_bytes()
     keys = []
-    if CERT_BEGIN in data:
-        for cert in x509.load_pem_x509_certificates(data):
-            keys.append((f"{key} {path}: a certificate", spki(cert.public_key())))
-    for match in KEY.finditer(data):
-        start = match.start()
-        end_marker = b"-----END " + match.group(1) + b"PRIVATE KEY-----"
-        end = data.find(end_marker, start)
+    for match in PEM_BLOCK.finditer(data):
+        end_marker = b"-----END " + match.group(1) + b"-----"
+        end = data.find(end_marker, match.start())
         if end < 0:
-            raise ValueError(f"{key} {path}: a private key with no end")
-        private = serialization.load_pem_private_key(data[start:end + len(end_marker)], password=None)
-        keys.append((f"{key} {path}: a private key", spki(private.public_key())))
+            raise ValueError(f"{key} {path}: a PEM {match.group(1).decode()} with no end")
+        try:
+            found = pem_keys(data[match.start():end + len(end_marker)])
+        except (ValueError, TypeError, UnsupportedAlgorithm) as e:
+            raise ValueError(f"{key} {path}: a PEM {match.group(1).decode()} that cannot be read: {e}") from e
+        keys += [(f"{key} {path}: {what}", digest) for what, digest in found]
+    if b"-----BEGIN " not in data:
+        keys += [(f"{key} {path}: {what} (DER)", digest) for what, digest in der_keys(data)]
     return keys
+
+
+def named_file(value, base, must):
+    if not value or "://" in value or "," in value:
+        return None
+    path = Path(value)
+    if not path.is_absolute():
+        if "/" not in value and not must and not path.suffix:
+            return None
+        path = base / path
+    return path
 
 
 def gate(inventory, setting_files, descriptors, journal):
@@ -90,7 +127,7 @@ def gate(inventory, setting_files, descriptors, journal):
         values = settings(setting_files)
     except (OSError, ValueError) as e:
         return [], [f"the settings: {e}"], compared
-    for key, value in sorted(values.items()):
+    for key, (value, base) in sorted(values.items()):
         if key.endswith("_LEAF_KEYS"):
             for entry in value.split(","):
                 if not HEX64.match(entry):
@@ -99,13 +136,22 @@ def gate(inventory, setting_files, descriptors, journal):
                 compared["spki_sha256"] += 1
                 if entry in listed["spki_sha256"]:
                     found.append(f"{key} lists the certification key {entry}")
-        if value.startswith("/"):
-            try:
-                pairs = file_keys(key, value)
-            except (OSError, ValueError) as e:
-                unknown.append(f"{key} names {value}, which cannot be read as PEM: {e}")
-                continue
-            for what, digest in pairs:
+            continue
+        must = MUST_HOLD_KEY.search(key) is not None
+        path = named_file(value, base, must)
+        if path is None or (not must and not path.is_file()):
+            if must:
+                unknown.append(f"{key} is {value!r}, which names no file, but a {key.rsplit('_', 1)[1]} setting must name one")
+            continue
+        try:
+            pairs = file_keys(key, path)
+        except (OSError, ValueError) as e:
+            unknown.append(f"{key} names {path}, which cannot be read: {e}")
+            continue
+        if not pairs and must:
+            unknown.append(f"{key} names {path}, which holds no certificate or key as PEM or DER")
+            continue
+        for what, digest in pairs:
                 compared["spki_sha256"] += 1
                 if digest in listed["spki_sha256"]:
                     found.append(f"{what} has the certification key {digest}")
@@ -133,11 +179,15 @@ def gate(inventory, setting_files, descriptors, journal):
 
 def load_inventory(path):
     inventory = json.loads(Path(path).read_text())
-    if not isinstance(inventory, dict) or set(inventory) - set(INVENTORY_KEYS) or "spki_sha256" not in inventory:
-        raise ValueError(f"{path} has the keys {sorted(inventory) if isinstance(inventory, dict) else type(inventory)}, not spki_sha256 and optionally launch and descriptor_checksums")
+    if not isinstance(inventory, dict) or set(inventory) != set(INVENTORY_KEYS):
+        raise ValueError(f"{path} has the keys {sorted(inventory) if isinstance(inventory, dict) else type(inventory)}, not spki_sha256, launch and descriptor_checksums")
     for key in INVENTORY_KEYS:
-        if not all(isinstance(v, str) and v for v in inventory.get(key) or []):
-            raise ValueError(f"{path} {key} holds a value that is not text")
+        values = inventory[key]
+        if not isinstance(values, list) or not values:
+            raise ValueError(f"{path} {key} is {values!r}, not a non-empty list")
+        for v in values:
+            if not isinstance(v, str) or not INVENTORY_FORM[key].match(v):
+                raise ValueError(f"{path} {key} holds {v!r}, not {'8 checksum characters' if key == 'descriptor_checksums' else '64 hex digits'}")
     return inventory
 
 
