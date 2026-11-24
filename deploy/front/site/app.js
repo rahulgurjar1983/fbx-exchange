@@ -816,6 +816,10 @@
       if (a.status === 400 && a.data && a.data.code === "rail") {
         f.address = { state: "closed" };
       } else if (fundsRead(a)) {
+        if (a.data.account !== mine.account) {
+          sessionEnded();
+          return false;
+        }
         f.address = a.data;
       } else {
         return false;
@@ -824,6 +828,10 @@
     }
     const d = await request("GET", `/v1/deposits?limit=${FUNDS_PAGE}`);
     if (s !== mine || s.funds !== f || !fundsRead(d)) return false;
+    if (d.data.account !== mine.account) {
+      sessionEnded();
+      return false;
+    }
     acceptDeposits(f, d.data);
     const w = await request("GET", `/v1/withdrawals?limit=${FUNDS_PAGE}`);
     if (s !== mine || s.funds !== f || !fundsRead(w) || !Array.isArray(w.data.withdrawals)) return false;
@@ -993,6 +1001,7 @@
       f.olderBusy = false;
     }
     if (s !== mine || s.funds !== f || f.firstKey !== key || f.next !== before || !fundsRead(r)) return;
+    if (r.data.account !== mine.account) return sessionEnded();
     f.older.push(...(Array.isArray(r.data.deposits) ? r.data.deposits : []));
     f.next = typeof r.data.next === "string" ? r.data.next : null;
     renderDeposits(f);
