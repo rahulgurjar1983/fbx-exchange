@@ -1122,6 +1122,17 @@ HOLD_STORAGE = """
 window.__storageHeld = [];
 window.addEventListener("storage", (e) => { e.stopImmediatePropagation(); window.__storageHeld.push(e.key); }, true);
 """
+GET_FAILS = """
+(() => {
+  const real = Storage.prototype.getItem;
+  window.__failGet = true;
+  Storage.prototype.getItem = function (k) {
+    if (window.__failGet && String(k).startsWith("fbx-withdrawal-")) throw new DOMException("the storage read failed", "SecurityError");
+    return real.call(this, k);
+  };
+})();
+"""
+UNREADABLE = "This page cannot read its saved withdrawal, so it cannot tell whether one is waiting; reload to try again."
 COUNTER_FAILS = """(key) => {
   const real = Storage.prototype.setItem;
   Storage.prototype.setItem = function (k, v) {
@@ -1402,6 +1413,66 @@ def switched_mid_send(t, how):
 def session_switch_mid_send(t):
     for how in ("before the post", "retry", "header"):
         switched_mid_send(t, how)
+
+
+def lost_intent(t, page, to, amount):
+    confirm(page, to, amount)
+    lose_before_server(page)
+    try:
+        b.write(page, send(page))
+        expect(says(page, unknown(amount, to))).to_be_visible()
+    finally:
+        page.unroute(WITHDRAWALS)
+    return intent(page, t.account)
+
+
+def read_withdrawals(page, n):
+    for _ in range(n):
+        with page.expect_request(lambda r: r.method == "GET" and WITHDRAWALS.match(r.url), timeout=b.WAIT_MS):
+            pass
+
+
+def storage_unreadable(t):
+    page = t.page
+    pace(t, 2)
+    before = len(posts(t))
+    stored = lost_intent(t, page, DESTS[3], "0.0001")
+    other = t.ctx.new_page()
+    try:
+        other.add_init_script(GET_FAILS)
+        other.goto("/")
+        b.heading(other, "Trading")
+        expect(says(other, UNREADABLE)).to_be_visible()
+        read_withdrawals(other, 2)
+        region = withdraw(other)
+        shown = (region.get_by_role("button").count(), region.get_by_label(TO_LABEL, exact=True).count(), says(other, UNREADABLE).count())
+        if shown != (0, 0, 1):
+            b.fail(f"a tab that cannot read storage showed {shown} buttons, address fields and unreadable lines, not only the unreadable line")
+    finally:
+        other.close()
+    if intent(page, t.account) != stored or len(posts(t)) != before + 1:
+        b.fail(f"a storage read failure changed the intent from {stored} to {intent(page, t.account)} or sent {len(posts(t)) - before - 1} more")
+    page.evaluate("() => {" + GET_FAILS + "window.__failGet = false; }")
+    try:
+        hold_answer(page)
+        b.write(page, check_button(page))
+        held_answer(page)
+        page.evaluate("window.__failGet = true")
+        release_answer(page)
+        expect(says(page, UNREADABLE)).to_be_visible()
+        page.evaluate("window.__failGet = false")
+        if intent(page, t.account) != stored:
+            b.fail(f"a clear whose storage read failed removed the intent {stored}")
+        if withdraw(page).get_by_role("button").count():
+            b.fail("a clear whose storage read failed opened the form or Check")
+    finally:
+        page.evaluate("window.__failGet = false")
+        release_answer(page)
+    page.reload()
+    b.heading(page, "Trading")
+    expect(withdraw(page).get_by_role("button", name="Review", exact=True).or_(withdraw(page).get_by_role("button", name="Done", exact=True))).to_be_visible(timeout=90_000)
+    if intent(page, t.account) is not None or len(by_client(page, stored["client_id"])) != 1:
+        b.fail(f"after the storage read came back the intent {stored} was not resolved to one withdrawal")
 
 
 def check_waits(t):
@@ -1889,6 +1960,7 @@ CHECKS = [
     ("after_the_original_is_abandoned_check_gets_429_or_5xx_and_the_intent_stays", abandoned_check_429),
     ("a_session_switched_to_another_account_in_another_tab_sends_nothing", session_switched),
     ("a_session_switched_after_the_session_read_or_at_the_csrf_retry_makes_no_withdrawal", session_switch_mid_send),
+    ("a_storage_read_failure_keeps_the_intent_and_opens_no_form", storage_unreadable),
     ("sign_out_clears_the_funds_part_but_keeps_an_unresolved_intent", sign_out_clears),
     ("an_unresolved_intent_survives_sign_out_and_shows_only_to_its_account", only_its_account),
     ("sign_out_with_a_held_answer_releases_the_lock_for_other_tabs", sign_out_held),
