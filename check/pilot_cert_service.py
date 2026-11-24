@@ -67,6 +67,8 @@ EXPLORER = r"""
 import http.server
 
 class Tip(http.server.BaseHTTPRequestHandler):
+    timeout = 5
+
     def do_GET(self):
         body = open("/etc/fbx-test/explorer-height", "rb").read()
         self.send_response(200 if self.path == "/testnet4/api/blocks/tip/height" else 404)
@@ -76,7 +78,7 @@ class Tip(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-http.server.HTTPServer(("127.0.0.1", 18480), Tip).serve_forever()
+http.server.ThreadingHTTPServer(("127.0.0.1", 18480), Tip).serve_forever()
 """
 NODE_FREE_BYTES = 256 * 1024 * 1024
 LEASE_BOUND_S = 90
