@@ -211,8 +211,16 @@ Host network keeps the node's RPC on loopback (3a-3 refuses another host, `lib.r
 **Exchange side.** A new overlay, `deploy/aws/compose.pilot-custody.yaml`, comes after plan 1x's
 six files. It adds `FBX_CUSTODY_LISTEN=0.0.0.0:9443`, `FBX_OPERATOR_LISTEN=0.0.0.0:9444`, both
 CAs, both leaf-key lists, `FBX_INTERNAL_CERT`, `FBX_INTERNAL_KEY`, `FBX_LAUNCH_TERMS` and the
-read-only `tls` mount. On `net` it publishes `${FBX_PRIVATE_IP}:9443:9443` and
-`127.0.0.1:9444:9444`.
+read-only `tls` mount (`/opt/fbx/state/secrets/tls` at `/run/fbx-tls`), and the terms file
+`/opt/fbx/state/secrets/launch-terms.json` read-only at `/run/fbx-launch/terms.json`. On `net` it
+publishes `${FBX_PRIVATE_IP}:9443:9443` and `127.0.0.1:9444:9444`. The unit takes the seventh file
+through a drop-in, `fbx-pilot.service.d/custody-listeners.conf`, as plan 1x's open-registration
+break does: plan 1x's play writes it, with `/opt/fbx/custody.env` (`FBX_PRIVATE_IP` and both
+leaf-key lists, public values), only when it is given `custody_listeners` (`private_ip`,
+`custody_leaf_keys`, `operator_leaf_keys`), and removes it otherwise, so R6's play without the
+overlay is that same play without the variable. It refuses `custody_listeners` with
+`invites_enforced=false`, since both drop-ins set `ExecStart`. `deploy/aws/pilot-play.sh` gains the
+variable in slice 7's W6 (not built in slice 4).
 
 | Port | On | From | Expected |
 |---|---|---|---|
