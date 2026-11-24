@@ -14,6 +14,9 @@ FUNDS_FILES = [*FILES, "-f", str(ROOT / "check" / "page_e2e.funds.compose.yaml")
 FUNDS_LIMIT_SATS = "50000"
 FUNDS_MINIMUM_SATS = "10000"
 FUNDS_CHANGED_DAY_SATS = "40000"
+FUNDS_WITHDRAW_DAY_SATS = "10000000"
+FUNDS_SMALL_DAY_SATS = "30000"
+FUNDS_WIDE_SATS = "100000000"
 FUNDS_RAILS = [{"minimum": FUNDS_MINIMUM_SATS, "rail": "BTC/bitcoin-regtest", "token": None},
                {"minimum": FUNDS_MINIMUM_SATS, "rail": "BTC/bitcoin-testnet4", "token": None},
                {"minimum": "1000000", "rail": "USDT/ethereum-sepolia", "token": "0x5fbdb2315678afecb367f032d93f642f64180aa3"}]
@@ -70,14 +73,14 @@ def operator_signature(key, message):
         return (Path(d) / "signature").read_bytes().hex()
 
 
-def limits_change(funds, body, keys):
+def limits_change(funds, body, keys, name, nonce, btc):
     limits = json.loads(json.dumps(body["limits"]))
-    limits["BTC"]["day"] = FUNDS_CHANGED_DAY_SATS
-    unsigned = {"limits": limits, "markets": body["markets"], "nonce": f"{1:032x}"}
+    limits["BTC"].update(btc)
+    unsigned = {"limits": limits, "markets": body["markets"], "nonce": f"{nonce:032x}"}
     message = LIMITS_CHANGED_TAG + json.dumps(unsigned, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
     operators = sorted(({"operator": public, "signature": operator_signature(key, message)} for public, key in keys),
                        key=lambda s: s["operator"])
-    private(funds / "limits-change.json", json.dumps({**unsigned, "operators": operators}))
+    private(funds / name, json.dumps({**unsigned, "operators": operators}))
 
 
 def funds_terms(funds):
@@ -94,7 +97,10 @@ def funds_terms(funds):
     keys = [(operator_key(funds / f"operator-{n}.pem"), funds / f"operator-{n}.pem") for n in (1, 2)]
     body["operators"] = sorted(public for public, _ in keys)
     private(funds / "terms.json", json.dumps(body))
-    limits_change(funds, body, keys)
+    limits_change(funds, body, keys, "limits-change.json", 1, {"day": FUNDS_CHANGED_DAY_SATS})
+    for nonce, day in ((2, FUNDS_WITHDRAW_DAY_SATS), (3, FUNDS_SMALL_DAY_SATS), (4, FUNDS_WITHDRAW_DAY_SATS)):
+        limits_change(funds, body, keys, f"limits-change-{nonce}.json", nonce,
+                      {"day": day, "exchange_day": FUNDS_WIDE_SATS, "net": FUNDS_WIDE_SATS})
 
 
 def custody_certificates(funds):

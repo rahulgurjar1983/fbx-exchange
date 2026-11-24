@@ -2,6 +2,7 @@ import hashlib
 import io
 import json
 import re
+import secrets
 import sys
 import time
 import types
@@ -49,7 +50,7 @@ CSP_WATCH = """
 
 
 def funds(page):
-    return page.get_by_role("region", name="Funds")
+    return page.get_by_role("region", name="Funds", exact=True)
 
 
 def deposits(page):
@@ -66,12 +67,27 @@ def check(t, name, fn):
     except SystemExit:
         t.failed.append(name)
         print(f"FAIL: {name}", flush=True)
+        explain(t)
         return
     except Exception as e:
         t.failed.append(name)
         print(f"FAIL: {name}: {type(e).__name__}: {str(e)[:1500]}", flush=True)
+        explain(t)
         return
     b.passed(name)
+
+
+def explain(t):
+    for n, ctx in enumerate(t.browser.contexts):
+        for page in ctx.pages:
+            try:
+                shown = page.locator("#withdraw").inner_text(timeout=2000) if page.locator("#withdraw").count() else page.locator("#app").inner_text(timeout=2000)[:300]
+                kept = page.evaluate("JSON.stringify(Object.entries(localStorage).filter(([k]) => k.startsWith('fbx-withdrawal-')))")
+            except Exception as e:
+                shown, kept = f"unreadable: {e}", ""
+            print(f"WAITED: context {n} page {page.url} shows {shown!r}; stored {kept}", flush=True)
+    answers = [a[:3] for a in t.run.answers if "/v1/withdrawals" in a[1] and a[0] != "GET"][-8:]
+    print(f"WAITED: the last withdrawal writes answered {answers}", flush=True)
 
 
 def driven(t, what, path, fields):
@@ -339,6 +355,1034 @@ def limit_change(t):
     same_page(page, "the failed rails read")
 
 
+DESTS = ["tb1qyysjzgfpyysjzgfpyysjzgfpyysjzgfprc3ews", "tb1qyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zjuhu9x",
+         "tb1qyv3jxgeryv3jxgeryv3jxgeryv3jxgernvka08", "tb1qysjzgfpyysjzgfpyysjzgfpyysjzgfpynu3cgm",
+         "tb1qy5jj2ff9y5jj2ff9y5jj2ff9y5jj2ff9jvsez6", "tb1qycnzvf3xycnzvf3xycnzvf3xycnzvf3xrgkufv",
+         "tb1qyunjwfe8yunjwfe8yunjwfe8yunjwfe8zchard", "tb1q9q5zs2pg9q5zs2pg9q5zs2pg9q5zs2pgdq9f85"]
+BOUND_B = "tb1q9y5jj2ff9y5jj2ff9y5jj2ff9y5jj2ffvsygd4"
+BOUND_C = "tb1q9g4z52329g4z52329g4z52329g4z5232a5zdxr"
+TESTNET_VECTORS = ["tb1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3q0sl5k7",
+                   "tb1qqqqqp399et2xygdj5xreqhjjvcmzhxw4aywxecjdzew6hylgvsesrxh6hy",
+                   "tb1pqqqqp399et2xygdj5xreqhjjvcmzhxw4aywxecjdzew6hylgvsesf3hn0c",
+                   "mipcBbFg9gMiCh81Kj8tqqdgoZub1ZJRfn", "2MzQwSSnBHWHqSAqtTVQ6v47XtaisrJa1Vc", *DESTS]
+MAINNET_VECTORS = ["BC1QW508D6QEJXTDG4Y5R3ZARVARY0C5XW7KV8F3T4",
+                   "bc1pw508d6qejxtdg4y5r3zarvary0c5xw7kw508d6qejxtdg4y5r3zarvary0c5xw7kt5nd6y", "BC1SW50QGDZ25J",
+                   "bc1zw508d6qejxtdg4y5r3zarvaryvaxxpcs", "bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqzk5jj0",
+                   "1BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN2", "3J98t1WpEZ73CNmQviecrnyiWrnqRhWNLy"]
+INVALID_VECTORS = ["tc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vq5zuyut",
+                   "bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqh2y7hd",
+                   "tb1z0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqglt7rf",
+                   "BC1S0XLXVLHEMJA6C4DQV22UAPCTQUPFHLXM9H8Z3K2E72Q4K9HCZ7VQ54WELL", "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kemeawh",
+                   "tb1q0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vq24jc47",
+                   "bc1p38j9r5y49hruaue7wxjce0updqjuyyx0kh56v8s25huc6995vvpql3jow4",
+                   "BC130XLXVLHEMJA6C4DQV22UAPCTQUPFHLXM9H8Z3K2E72Q4K9HCZ7VQ7ZWS8R", "bc1pw5dgrnzv",
+                   "bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7v8n0nx0muaewav253zgeav",
+                   "BC1QR508D6QEJXTDG4Y5R3ZARVARYV98GJ9P", "tb1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vq47Zagq",
+                   "bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7v07qwwzcrf",
+                   "tb1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vpggkg4j", "bc1gmk9yu",
+                   "tc1qw508d6qejxtdg4y5r3zarvary0c5xw7kg3g4ty", "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t5",
+                   "BC13W508D6QEJXTDG4Y5R3ZARVARY0C5XW7KN40WF2", "bc1rw5uspcuh",
+                   "bc10w508d6qejxtdg4y5r3zarvary0c5xw7kw508d6qejxtdg4y5r3zarvary0c5xw7kw5rljs90",
+                   "tb1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3q0sL5k7", "bc1zw508d6qejxtdg4y5r3zarvaryvqyzf3du",
+                   "tb1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3pjxtptv",
+                   "bcrt1qxvenxvenxvenxvenxvenxvenxvenxvenztev8a", "1BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN3", ""]
+WITHDRAW = "Withdraw BTC on Bitcoin testnet4"
+TO_LABEL = "Address (Bitcoin testnet4)"
+AMOUNT_LABEL = "Amount (BTC)"
+REAL = "This is a real-bitcoin address. Only testnet4 addresses are taken here."
+NOT_TESTNET4 = "This is not a Bitcoin testnet4 address."
+FORMAT = "The amount must be a number of BTC with at most 8 decimal places."
+BELOW = "The amount is below the minimum of 0.0001 BTC."
+STALE = "Your balance is not current; wait for it to update."
+NETWORKS = "This page cannot tell a testnet4 address from a testnet3 or signet one. Coins sent to the wrong test network are lost."
+TICK = "This address is from my testnet4 wallet"
+CHANGED = "Your withdrawals changed; review again."
+NOTHING = "Nothing to check"
+NO_LOCKS = "This browser cannot make withdrawals safely here; use a current Chrome, Edge, Firefox or Safari."
+REQUESTED = re.compile(r"^Withdrawal requested \(number \d+\)\.$")
+WORDS = {
+    "insufficient": "Not enough available BTC; your balance changed. Review again.",
+    "limit": "Over your BTC withdrawal limit for today (UTC), or the exchange's.",
+    "paused": "Withdrawals of BTC are paused by the exchange; try later.",
+    "frozen": "Your account is frozen; contact the operator.",
+    "clock": "Withdrawals are paused: the exchange's clock is not trusted.",
+    "rate": "Too many withdrawal requests; wait a minute.",
+}
+WITHDRAWALS = re.compile(r".*/v1/withdrawals(\?.*)?$")
+POST = b.BASE + "/v1/withdrawals"
+NO_STORE = {"Cache-Control": "no-store"}
+NO_LOCKS_SCRIPT = "delete Navigator.prototype.locks;"
+LIMIT_EMISSION_S = 12
+RESUMING_TRIES = 5
+LIMIT_TOLERANCE_S = 48
+SPENT = {}
+
+
+def spent(ctx):
+    SPENT.setdefault(id(ctx), []).append(time.monotonic())
+
+
+def pace(t, calls):
+    due = 0.0
+    for at in sorted(SPENT.get(id(t.ctx), [])):
+        due = max(due, at) + LIMIT_EMISSION_S
+    ready_at = due + LIMIT_EMISSION_S * (calls - 1) - LIMIT_TOLERANCE_S + 1
+    while time.monotonic() < ready_at:
+        t.page.wait_for_timeout(250)
+
+
+def unknown(amount, to):
+    return f"Your withdrawal may or may not have been taken: {amount} BTC to {to}."
+
+
+def confirmation(amount, to):
+    return f"Send {amount} BTC on Bitcoin testnet4 to {to}? Fee: none. This cannot be undone once it is sent."
+
+
+def withdraw(page):
+    return page.get_by_role("region", name="Withdraw")
+
+
+def says(page, text):
+    return withdraw(page).get_by_text(text, exact=True)
+
+
+def wrows(page):
+    return page.get_by_role("list", name="Withdrawals").get_by_role("listitem")
+
+
+def wrow(page, wid):
+    return wrows(page).filter(has_text=f"Withdrawal {wid}:")
+
+
+def review(page, to, amount):
+    region = withdraw(page)
+    done = region.get_by_role("button", name="Done", exact=True)
+    if done.count():
+        done.click()
+    region.get_by_label(TO_LABEL, exact=True).fill(to)
+    region.get_by_label(AMOUNT_LABEL, exact=True).fill(amount)
+    b.write(page, region.get_by_role("button", name="Review", exact=True))
+
+
+def confirm(page, to, amount):
+    review(page, to, amount)
+    expect(says(page, confirmation(amount, to))).to_be_visible()
+    expect(says(page, NETWORKS)).to_be_visible()
+    withdraw(page).get_by_label(TICK, exact=True).check()
+
+
+def send(page):
+    return withdraw(page).get_by_role("button", name="Send withdrawal", exact=True)
+
+
+def check_button(page):
+    return withdraw(page).get_by_role("button", name="Check", exact=True)
+
+
+def posts(t):
+    return [r for r in t.run.requests if r.method == "POST" and r.url == POST]
+
+
+def listed(page):
+    out, before = [], None
+    while True:
+        answer = page.request.get("/v1/withdrawals?limit=100" + (f"&before={before}" if before else ""))
+        if answer.status != 200:
+            b.fail(f"GET /v1/withdrawals answered {answer.status}: {answer.text()}")
+        v = answer.json()
+        out += v["withdrawals"]
+        if v.get("next") is None:
+            return out
+        before = v["next"]
+
+
+def by_client(page, client_id):
+    return [w for w in listed(page) if w["client_id"] == client_id]
+
+
+def intent(page, account):
+    raw = page.evaluate("(k) => localStorage.getItem(k)", f"fbx-withdrawal-intent:{account}")
+    return None if raw is None else json.loads(raw)
+
+
+def direct(page, body):
+    csrf = b.session(page)["csrf"]
+    spent(page.context)
+    return page.request.post("/v1/withdrawals", data=json.dumps({"asset": "BTC", "network": cd.NETWORK, **body}),
+                             headers={"Content-Type": "application/json", "Origin": b.BASE, "X-CSRF-Token": csrf})
+
+
+def direct_cancel(page, wid):
+    csrf = b.session(page)["csrf"]
+    spent(page.context)
+    return page.request.delete(f"/v1/withdrawals/{wid}", headers={"Origin": b.BASE, "X-CSRF-Token": csrf})
+
+
+def locks(page):
+    return page.evaluate("navigator.locks.query().then((q) => [q.held.length, q.pending.length])")
+
+
+def until_locks(page, held, pending):
+    deadline = time.monotonic() + 30
+    while locks(page) != [held, pending]:
+        if time.monotonic() > deadline:
+            b.fail(f"the withdrawal lock never reached {held} held and {pending} waiting: {locks(page)}")
+        page.wait_for_timeout(50)
+
+
+def until_waiting(page):
+    deadline = time.monotonic() + 30
+    while not (page.evaluate("document.getElementById('app').getAttribute('aria-busy')") == "true" and locks(page)[1] >= 1):
+        if time.monotonic() > deadline:
+            b.fail(f"the tab never waited for the withdrawal lock: {locks(page)}")
+        page.wait_for_timeout(50)
+
+
+def one_of(first, second):
+    deadline = time.monotonic() + 30
+    while not (first.count() or second.count()):
+        if time.monotonic() > deadline:
+            b.fail("neither tab showed the expected words within 30 s")
+        first.page.wait_for_timeout(50)
+
+
+def taken(t, page, button):
+    with page.expect_response(lambda r: r.url == POST and r.request.method == "POST") as answer:
+        b.write(page, button)
+    for _ in range(RESUMING_TRIES):
+        got = answer.value
+        if got.status != 503 or (got.json() or {}).get("code") != "resuming":
+            return got
+        t.resuming += 1
+        expect(check_button(page)).to_be_visible()
+        if page.context is t.ctx:
+            pace(t, 1)
+        with page.expect_response(lambda r: r.url == POST and r.request.method == "POST") as answer:
+            b.write(page, check_button(page))
+    b.fail(f"the exchange answered 503 resuming {RESUMING_TRIES} times in a row")
+
+
+def hold_answer(page):
+    page.evaluate("window.__holdKind('write')")
+
+
+def held_answer(page):
+    b.until(page, "window.__held > 0")
+    page.evaluate("window.__hold = null")
+
+
+def release_answer(page):
+    page.evaluate("window.__hold = null; window.__release()")
+
+
+def lose_before_server(page):
+    lost = []
+
+    def abort(route):
+        if route.request.method != "POST" or lost:
+            route.continue_()
+            return
+        lost.append(route.request.post_data)
+        route.abort()
+
+    page.route(WITHDRAWALS, abort)
+    return lost
+
+
+def burst_to_rate(page):
+    for _ in range(12):
+        if direct(page, {"to": DESTS[0], "amount": "0.000000001", "client_id": 1}).status == 429:
+            return
+    b.fail("twelve refused withdrawal calls in a row never reached 429 rate")
+
+
+def credit(t, account_to, sats, tag, height):
+    identity = {**cd.identity(sats, tag), "to": account_to}
+    driven(t, "credit", "/internal/v1/credit", {"rail": cd.RAIL, "identity": identity, "block": cd.block(tag, height)})
+
+
+def limits(t, name):
+    change = json.loads((FUNDS / name).read_text())
+    status, answer = t.operator.call("POST", "/operator/v1/limits_change", change)
+    if status != 200:
+        b.fail(f"the operator's {name} answered {status}: {answer}")
+
+
+def make_account(page):
+    email = f"page-{secrets.token_hex(6)}@example.test"
+    password = secrets.token_urlsafe(18)
+    page.get_by_role("button", name="Create an account").click()
+    b.heading(page, "Sign up")
+    page.get_by_label("Email").fill(email)
+    page.get_by_label("Password").fill(password)
+    page.get_by_role("button", name="Sign up").click()
+    b.heading(page, "Verify your email")
+    b.verify(page, b.mail_codes(email, 1)[-1])
+    b.sign_in(page, email, password)
+    b.heading(page, "Second factor")
+    secret = page.get_by_label("Authenticator secret").inner_text().strip()
+    step = b.step_after(0)
+    page.get_by_label("Code").fill(b.totp(secret, step))
+    page.get_by_role("button", name="Enrol").click()
+    b.heading(page, "Trading")
+    return {"email": email, "password": password, "secret": secret, "step": step}
+
+
+def sign_in_again(page, creds):
+    b.sign_in(page, creds["email"], creds["password"])
+    creds["step"] = b.second_factor(page, creds["secret"], creds["step"])
+
+
+def sign_out(page):
+    page.get_by_role("button", name="Sign out").click()
+    b.heading(page, "Sign in")
+
+
+def other_account(t, bound, sats, tag, height):
+    ctx, page = t.run.context()
+    page.goto("/")
+    b.heading(page, "Sign in")
+    creds = make_account(page)
+    account = b.session(page)["account"]
+    expect(funds(page).get_by_text(BEING_MADE, exact=True)).to_be_visible()
+    driven(t, "address bind", "/internal/v1/address", {"account": account, "rail": cd.RAIL, "address": bound})
+    expect(funds(page).get_by_label("Your deposit address", exact=True)).to_have_text(bound)
+    credit(t, bound, sats, tag, height)
+    expect(page.get_by_label("BTC available")).to_have_text(b.btc(sats))
+    return ctx, page, creds, account
+
+
+def withdrawals_ready(t):
+    page = t.page
+    limits(t, "limits-change-2.json")
+    expect(funds(page).get_by_label("Withdrawal limits")).to_have_text(limits_line("0.1"))
+    credit(t, cd.BOUND, 2_000_000, "f0", 200)
+    expect(page.get_by_label("BTC available")).to_have_text("0.02030000")
+    expect(withdraw(page).get_by_role("heading", name=WITHDRAW, exact=True)).to_be_visible()
+
+
+def address_vectors(t):
+    got = t.page.evaluate("(all) => Promise.all(all.map((a) => window.fbxAddress(a)))",
+                          [*TESTNET_VECTORS, *MAINNET_VECTORS, *INVALID_VECTORS])
+    want = ["testnet"] * len(TESTNET_VECTORS) + ["mainnet"] * len(MAINNET_VECTORS) + ["invalid"] * len(INVALID_VECTORS)
+    wrong = [(a, g, w) for a, g, w in zip([*TESTNET_VECTORS, *MAINNET_VECTORS, *INVALID_VECTORS], got, want) if g != w]
+    if wrong:
+        b.fail(f"the page's address check disagrees with the BIP-173/BIP-350 vectors: {wrong}")
+
+
+def server_refusals(t):
+    page = t.page
+    pace(t, 5)
+    cases = [("address", {"to": MAINNET_VECTORS[0].lower(), "amount": "0.0001", "client_id": 5101}, 400),
+             ("amount", {"to": DESTS[0], "amount": "0.000100001", "client_id": 5102}, 400),
+             ("rail", {"to": DESTS[0], "amount": "0.0001", "client_id": 5103, "network": "bitcoin"}, 400)]
+    for code, body, status in cases:
+        answer = direct(page, body)
+        if (answer.status, answer.json().get("code")) != (status, code):
+            b.fail(f"a withdrawal with a bad {code} answered {answer.status}: {answer.text()}")
+    first = direct(page, {"to": DESTS[0], "amount": "0.0001", "client_id": 5104})
+    clash = direct(page, {"to": DESTS[0], "amount": "0.0002", "client_id": 5104})
+    if first.status != 201 or (clash.status, clash.json().get("code")) != (409, "client_id"):
+        b.fail(f"a repeated client_id with another amount answered {first.status} then {clash.status}: {clash.text()}")
+    t.x = first.json()["id"]
+    before = len(posts(t))
+    for to, amount, words in ((cases[0][1]["to"], "0.0001", REAL), (DESTS[0], cases[1][1]["amount"], FORMAT)):
+        review(page, to, amount)
+        expect(says(page, words)).to_be_visible()
+    if len(posts(t)) != before:
+        b.fail("the page sent an address or amount the exchange refuses")
+
+
+def bad_addresses(t):
+    page = t.page
+    before = len(posts(t))
+    for to, words in ((MAINNET_VECTORS[0], REAL), (MAINNET_VECTORS[5], REAL), ("bcrt1qxvenxvenxvenxvenxvenxvenxvenxvenztev8a", NOT_TESTNET4),
+                      (DESTS[1][:-1] + ("q" if DESTS[1][-1] != "q" else "p"), NOT_TESTNET4)):
+        review(page, to, "0.0001")
+        expect(says(page, words)).to_be_visible()
+        expect(send(page)).to_have_count(0)
+    if len(posts(t)) != before:
+        b.fail("a refused address sent a withdrawal")
+
+
+def bad_amounts(t):
+    page = t.page
+    before = len(posts(t))
+    for amount, words in (("0.00009", BELOW), ("0.000100001", FORMAT), ("1e-4", FORMAT), ("-0.0001", FORMAT),
+                          ("1", "The amount is more than your available 0.0202 BTC.")):
+        review(page, DESTS[1], amount)
+        expect(says(page, words)).to_be_visible()
+        expect(send(page)).to_have_count(0)
+    if len(posts(t)) != before:
+        b.fail("a refused amount sent a withdrawal")
+
+
+def stale_balance(t):
+    page = t.page
+    before = len(posts(t))
+    balance = re.compile(r".*/v1/balance$")
+    page.route(balance, lambda route: route.fulfill(status=503, headers=NO_STORE, json={"code": "unavailable", "message": "unavailable"}))
+    try:
+        review(page, DESTS[1], "0.0001")
+        expect(says(page, STALE)).to_be_visible()
+        expect(send(page)).to_have_count(0)
+        good = last_good(t, balance)
+        while time.monotonic() - good < 11:
+            page.wait_for_timeout(200)
+        review(page, DESTS[1], "0.0001")
+        expect(says(page, STALE)).to_be_visible()
+        expect(send(page)).to_have_count(0)
+    finally:
+        with page.expect_response(lambda r: r.url == b.BASE + "/v1/balance" and r.status == 200):
+            page.unroute(balance)
+    review(page, DESTS[1], "0.0001")
+    expect(says(page, confirmation("0.0001", DESTS[1]))).to_be_visible()
+    withdraw(page).get_by_role("button", name="Edit", exact=True).click()
+    if len(posts(t)) != before:
+        b.fail("a stale or failed balance read let a withdrawal out")
+
+
+def tick_box(t):
+    page = t.page
+    before = len(posts(t))
+    review(page, DESTS[1], "0.0001")
+    expect(says(page, confirmation("0.0001", DESTS[1]))).to_be_visible()
+    expect(says(page, NETWORKS)).to_be_visible()
+    expect(send(page)).to_be_disabled()
+    send(page).click(force=True)
+    page.wait_for_timeout(300)
+    if len(posts(t)) != before:
+        b.fail("Send withdrawal sent before the testnet4 box was ticked")
+    withdraw(page).get_by_label(TICK, exact=True).check()
+    expect(send(page)).to_be_enabled()
+    withdraw(page).get_by_label(TICK, exact=True).uncheck()
+    expect(send(page)).to_be_disabled()
+    withdraw(page).get_by_role("button", name="Edit", exact=True).click()
+
+
+def edit_or_leave(t):
+    page = t.page
+    before = len(posts(t))
+    confirm(page, DESTS[1], "0.0001")
+    withdraw(page).get_by_role("button", name="Edit", exact=True).click()
+    expect(withdraw(page).get_by_role("button", name="Review", exact=True)).to_be_visible()
+    expect(send(page)).to_have_count(0)
+    confirm(page, DESTS[1], "0.0001")
+    page.reload()
+    b.heading(page, "Trading")
+    expect(withdraw(page).get_by_role("button", name="Review", exact=True)).to_be_visible()
+    expect(send(page)).to_have_count(0)
+    page.wait_for_timeout(500)
+    if len(posts(t)) != before:
+        b.fail("Edit or leaving the confirmation sent a withdrawal")
+
+
+def second_tab_warns(t):
+    other = t.ctx.new_page()
+    try:
+        other.goto("/")
+        b.heading(other, "Trading")
+        review(other, DESTS[0], "0.0001")
+        expect(says(other, f"You already have withdrawal {t.x} of 0.0001 BTC to this address. Send another?")).to_be_visible()
+        withdraw(other).get_by_role("button", name="Edit", exact=True).click()
+        review(other, DESTS[0], "0.0002")
+        expect(says(other, confirmation("0.0002", DESTS[0]))).to_be_visible()
+        expect(withdraw(other).get_by_text("You already have withdrawal", exact=False)).to_have_count(0)
+        withdraw(other).get_by_role("button", name="Edit", exact=True).click()
+    finally:
+        other.close()
+
+
+def states_update(t):
+    page = t.page
+    mark(page)
+    wid, txid = t.x, "d1" * 32
+    row = wrow(page, wid)
+    expect(row).to_contain_text(f"Withdrawal {wid}: 0.0001 BTC to {DESTS[0]}. Requested: waiting to be sent.")
+    expect(row.get_by_role("button", name="Cancel")).to_be_visible()
+    driven(t, "prepared", "/internal/v1/prepared", {"id": wid, "attempt": 1, "kind": "send", "tx": "aa", "txid": txid,
+                                                     "network_fee": "141", "change": 1, "expiry": None})
+    expect(row).to_contain_text("Being sent.")
+    expect(row.get_by_role("button", name="Cancel")).to_have_count(0)
+    driven(t, "sent", "/internal/v1/sent", {"id": wid, "attempt": 1, "txid": txid})
+    expect(row).to_contain_text(f"Sent: transaction {txid}, not yet confirmed.")
+    driven(t, "pending attempt", "/internal/v1/pending", {"rail": cd.RAIL, "deposits": [], "attempts": [{"id": wid, "attempt": 1, "confirmations": 1}]})
+    expect(row).to_contain_text(f"Sent: transaction {txid}, 1 confirmation.")
+    driven(t, "completed", "/internal/v1/completed", {"id": wid, "attempt": 1, "txid": txid, "block": cd.block("d2", 120), "network_fee": "141"})
+    expect(row).to_contain_text(f"Completed: transaction {txid}, in block 120.")
+    same_page(page, "the withdrawal's states")
+
+
+def double_click(t):
+    page = t.page
+    pace(t, 1)
+    before, listed_before = len(posts(t)), len(listed(page))
+    confirm(page, DESTS[2], "0.0001")
+    hold_answer(page)
+    send(page).dblclick()
+    held_answer(page)
+    release_answer(page)
+    expect(says(page, REQUESTED)).to_be_visible()
+    if len(posts(t)) - before != 1 or len(listed(page)) - listed_before != 1:
+        b.fail(f"a double click on Send sent {len(posts(t)) - before} requests and made {len(listed(page)) - listed_before} withdrawals, not one")
+    t.w1 = listed(page)[0]["id"]
+
+
+def failed(t):
+    page = t.page
+    wid, txid = t.w1, "e1" * 32
+    expect(wrow(page, wid)).to_contain_text("Requested: waiting to be sent.")
+    held = page.request.get("/v1/balance").json()["btc_held"]
+    driven(t, "prepared", "/internal/v1/prepared", {"id": wid, "attempt": 1, "kind": "send", "tx": "aa", "txid": txid,
+                                                     "network_fee": "141", "change": 1, "expiry": None})
+    driven(t, "sent", "/internal/v1/sent", {"id": wid, "attempt": 1, "txid": txid})
+    expect(wrow(page, wid)).to_contain_text(f"Sent: transaction {txid}")
+    driven(t, "failed", "/internal/v1/failed", {"id": wid, "network_fee": "0", "proof": [
+        {"attempt": 1, "spenders": [{"block": cd.block("e2", 121), "txid": "e3" * 32}]}]})
+    expect(wrow(page, wid)).to_contain_text("Failed. The held amount is back in your available balance.")
+    if txid in wrow(page, wid).inner_text() or "e3" * 32 in wrow(page, wid).inner_text():
+        b.fail("a failed withdrawal names a transaction")
+    t.held_after_failed = page.request.get("/v1/balance").json()["btc_held"]
+    if t.held_after_failed == held:
+        b.fail(f"the failed withdrawal's hold did not return: btc_held stayed {held}")
+    expect(page.get_by_label("BTC held for withdrawals")).to_have_text(t.held_after_failed)
+
+
+def reversal(t):
+    page = t.page
+    wid = t.w1
+    driven(t, "failure reversal", "/internal/v1/failure_reversed", {"id": wid, "occurrence": 1})
+    state = next(w for w in listed(page) if w["id"] == wid)["state"]
+    if state != "in_flight":
+        b.fail(f"the API reports the reversed withdrawal as {state}")
+    expect(wrow(page, wid)).to_contain_text(f"Sent: transaction {'e1' * 32}")
+    given = page.request.get("/v1/balance").json()["btc_held"]
+    if given == t.held_after_failed:
+        b.fail("the failure reversal did not take the hold again")
+    expect(page.get_by_label("BTC held for withdrawals")).to_have_text(given)
+
+
+def two_attempts(t):
+    page = t.page
+    pace(t, 1)
+    made = direct(page, {"to": DESTS[3], "amount": "0.0001", "client_id": 5201})
+    if made.status != 201:
+        b.fail(f"the withdrawal for the bump answered {made.status}: {made.text()}")
+    wid, first, second = made.json()["id"], "f1" * 32, "f2" * 32
+    driven(t, "prepared", "/internal/v1/prepared", {"id": wid, "attempt": 1, "kind": "send", "tx": "aa", "txid": first,
+                                                     "network_fee": "141", "change": 1, "expiry": None})
+    driven(t, "sent", "/internal/v1/sent", {"id": wid, "attempt": 1, "txid": first})
+    driven(t, "bump prepared", "/internal/v1/prepared", {"id": wid, "attempt": 2, "kind": "bump", "tx": "bb", "txid": second,
+                                                          "network_fee": "282", "change": 1, "expiry": None})
+    driven(t, "bump sent", "/internal/v1/sent", {"id": wid, "attempt": 2, "txid": second})
+    expect(wrow(page, wid)).to_contain_text(f"Sent: transaction {second}")
+    driven(t, "completed", "/internal/v1/completed", {"id": wid, "attempt": 1, "txid": first, "block": cd.block("f3", 122), "network_fee": "141"})
+    attempts = next(w for w in listed(page) if w["id"] == wid)["attempts"]
+    landed = [a["txid"] for a in attempts if a.get("block")]
+    if landed != [first]:
+        b.fail(f"the API's attempts after the first landed: {attempts}")
+    expect(wrow(page, wid)).to_contain_text(f"Completed: transaction {first}, in block 122.")
+    if second in wrow(page, wid).inner_text():
+        b.fail("the completed withdrawal names the attempt that did not land")
+
+
+def cancels(t):
+    page = t.page
+    pace(t, 4)
+    held = lambda: page.request.get("/v1/balance").json()["btc_held"]
+    confirm(page, DESTS[4], "0.0001")
+    taken(t, page, send(page))
+    expect(says(page, REQUESTED)).to_be_visible()
+    wid = listed(page)[0]["id"]
+    before = held()
+    b.write(page, wrow(page, wid).get_by_role("button", name="Cancel"))
+    expect(funds(page).get_by_text(f"Withdrawal {wid} cancelled.", exact=True)).to_be_visible()
+    expect(wrow(page, wid)).to_contain_text("Cancelled: the amount is back in your available balance.")
+    if held() == before:
+        b.fail("the cancel did not return the hold")
+    confirm(page, DESTS[5], "0.0001")
+    taken(t, page, send(page))
+    expect(says(page, REQUESTED)).to_be_visible()
+    lost_id = listed(page)[0]["id"]
+    cancel_path = re.compile(rf".*/v1/withdrawals/{lost_id}$")
+
+    def lose(route):
+        route.fetch()
+        route.abort()
+
+    page.route(cancel_path, lose)
+    try:
+        b.write(page, wrow(page, lost_id).get_by_role("button", name="Cancel"))
+        expect(funds(page).get_by_text("Outcome unknown: reading your withdrawals; the cancel is not sent again.", exact=True)).to_be_visible()
+        expect(wrow(page, lost_id)).to_contain_text("Cancelled: the amount is back in your available balance.")
+    finally:
+        page.unroute(cancel_path)
+    sent = [r for r in t.run.requests if r.method == "DELETE" and r.url == f"{b.BASE}/v1/withdrawals/{lost_id}"]
+    if len(sent) != 1:
+        b.fail(f"a lost cancel was sent {len(sent)} times, not once")
+
+
+def held_answer_clear(t):
+    page = t.page
+    pace(t, 1)
+    other = t.ctx.new_page()
+    try:
+        other.goto("/")
+        b.heading(other, "Trading")
+        before, made = len(posts(t)), len(listed(page))
+        confirm(other, DESTS[6], "0.0001")
+        confirm(page, DESTS[6], "0.0001")
+        hold_answer(page)
+        send(page).click()
+        held_answer(page)
+        mine = intent(page, t.account)
+        taken = by_client(page, mine["client_id"])
+        if len(taken) != 1:
+            b.fail(f"the held send's client_id {mine['client_id']} is listed {len(taken)} times")
+        expect(wrow(other, taken[0]["id"])).to_contain_text("Requested: waiting to be sent.")
+        send(other).click()
+        until_waiting(other)
+        release_answer(page)
+        expect(says(page, REQUESTED)).to_be_visible()
+        expect(says(other, CHANGED)).to_be_visible()
+        if len(posts(t)) - before != 1 or len(listed(page)) - made != 1:
+            b.fail(f"a held answer cleared by history with a waiting confirmation made {len(posts(t)) - before} requests and "
+                   f"{len(listed(page)) - made} withdrawals, not one")
+    finally:
+        other.close()
+
+
+def two_at_once(t):
+    page = t.page
+    pace(t, 1)
+    other = t.ctx.new_page()
+    holder = t.ctx.new_page()
+    try:
+        other.goto("/")
+        b.heading(other, "Trading")
+        holder.goto("/app.css")
+        before, made = len(posts(t)), len(listed(page))
+        confirm(page, DESTS[7], "0.0001")
+        confirm(other, DESTS[7], "0.0001")
+        holder.evaluate("() => { navigator.locks.request('fbx-withdrawal', () => new Promise((done) => { window.__unlock = done; })); }")
+        until_locks(holder, 1, 0)
+        send(page).click()
+        send(other).click()
+        until_locks(holder, 1, 2)
+        if len(posts(t)) != before:
+            b.fail("a Send went out while another holder had the withdrawal lock")
+        holder.evaluate("window.__unlock()")
+        until_locks(holder, 0, 0)
+        one_of(says(page, REQUESTED), says(other, REQUESTED))
+        one_of(says(page, CHANGED), says(other, CHANGED))
+        page.wait_for_timeout(500)
+        if len(posts(t)) - before != 1 or len(listed(page)) - made != 1:
+            b.fail(f"two confirmations released at once made {len(posts(t)) - before} requests and {len(listed(page)) - made} withdrawals, not one")
+    finally:
+        holder.close()
+        other.close()
+
+
+def check_waits(t):
+    page = t.page
+    pace(t, 2)
+    other = t.ctx.new_page()
+    try:
+        other.goto("/")
+        b.heading(other, "Trading")
+        before = len(posts(t))
+        confirm(page, DESTS[0], "0.0003")
+        hold_answer(page)
+        send(page).click()
+        held_answer(page)
+        expect(check_button(other)).to_be_visible()
+        expect(says(other, unknown("0.0003", DESTS[0]))).to_be_visible()
+        check_button(other).click()
+        until_waiting(other)
+        if len(posts(t)) - before != 1:
+            b.fail("a Check in another tab was sent while the original send held the lock")
+        release_answer(page)
+        expect(says(page, REQUESTED)).to_be_visible()
+        expect(says(other, NOTHING).or_(says(other, REQUESTED))).to_be_visible()
+        until_locks(other, 0, 0)
+        if len(posts(t)) - before != 1:
+            b.fail(f"the original send and a waiting Check sent {len(posts(t)) - before} requests, not one")
+    finally:
+        other.close()
+
+
+def resuming(t):
+    page = t.page
+    pace(t, 2)
+    made = len(listed(page))
+    state = {"answered": 0}
+
+    def resume(route):
+        if route.request.method != "POST" or state["answered"]:
+            route.continue_()
+            return
+        state["answered"] += 1
+        route.fulfill(status=503, headers=NO_STORE, json={"code": "resuming", "message": "journaling the scheduled times missed while down"})
+
+    page.route(WITHDRAWALS, resume)
+    try:
+        confirm(page, DESTS[1], "0.0002")
+        b.write(page, send(page))
+        expect(says(page, unknown("0.0002", DESTS[1]))).to_be_visible()
+        expect(check_button(page)).to_be_visible()
+        if intent(page, t.account) is None:
+            b.fail("503 resuming cleared the intent")
+    finally:
+        page.unroute(WITHDRAWALS)
+    stored = intent(page, t.account)
+    taken(t, page, check_button(page))
+    expect(says(page, REQUESTED)).to_be_visible()
+    bodies = [json.loads(r.post_data) for r in posts(t)[-2:]]
+    if bodies != [stored, stored] or len(by_client(page, stored["client_id"])) != 1 or len(listed(page)) - made != 1:
+        b.fail(f"Check after 503 resuming sent {bodies} for the intent {stored}")
+    expect(withdraw(page).get_by_role("button", name="Review", exact=True)).to_be_visible()
+
+
+def frozen_and_clock(t):
+    page = t.page
+    pace(t, 3)
+    made = len(listed(page))
+    answers = [(403, "frozen"), (503, "clock")]
+
+    def refuse(route):
+        if route.request.method != "POST" or not answers:
+            route.continue_()
+            return
+        status, code = answers.pop(0)
+        route.fulfill(status=status, headers=NO_STORE, json={"code": code, "message": code})
+
+    page.route(WITHDRAWALS, refuse)
+    try:
+        confirm(page, DESTS[2], "0.0002")
+        b.write(page, send(page))
+        expect(says(page, WORDS["frozen"])).to_be_visible()
+        if intent(page, t.account) is not None:
+            b.fail("403 frozen to the first send kept the intent")
+        confirm(page, DESTS[2], "0.0002")
+        b.write(page, send(page))
+        expect(says(page, WORDS["clock"])).to_be_visible()
+        expect(check_button(page)).to_be_visible()
+        if intent(page, t.account) is None:
+            b.fail("503 clock cleared the intent")
+    finally:
+        page.unroute(WITHDRAWALS)
+    taken(t, page, check_button(page))
+    expect(says(page, REQUESTED)).to_be_visible()
+    if len(listed(page)) - made != 1:
+        b.fail("frozen then clock then Check did not make exactly one withdrawal")
+
+
+def no_review_while_unresolved(t):
+    page = t.page
+    pace(t, 2)
+    made = len(listed(page))
+    lost = lose_before_server(page)
+    try:
+        confirm(page, DESTS[3], "0.0002")
+        b.write(page, send(page))
+        expect(says(page, unknown("0.0002", DESTS[3]))).to_be_visible()
+    finally:
+        page.unroute(WITHDRAWALS)
+    if len(lost) != 1:
+        b.fail(f"{len(lost)} sends were lost, not one")
+    for tab in (page, None):
+        if tab is None:
+            page.reload()
+            b.heading(page, "Trading")
+        expect(check_button(page)).to_be_visible()
+        expect(withdraw(page).get_by_role("button", name="Review", exact=True)).to_have_count(0)
+        expect(withdraw(page).get_by_label(TO_LABEL, exact=True)).to_have_count(0)
+    taken(t, page, check_button(page))
+    expect(says(page, REQUESTED)).to_be_visible()
+    expect(withdraw(page).get_by_role("button", name="Review", exact=True)).to_be_visible()
+    if len(listed(page)) - made != 1:
+        b.fail("the lost send and its Check did not make exactly one withdrawal")
+
+
+def reload_mid_send(t):
+    page = t.page
+    pace(t, 2)
+    made, before = len(listed(page)), len(posts(t))
+    confirm(page, DESTS[4], "0.0002")
+    hold_answer(page)
+    b.write(page, send(page))
+    held_answer(page)
+    stored = intent(page, t.account)
+    page.route(WITHDRAWALS, lambda route: route.abort() if route.request.method == "GET" else route.continue_())
+    try:
+        page.reload()
+        b.heading(page, "Trading")
+        expect(says(page, unknown("0.0002", DESTS[4]))).to_be_visible()
+        if intent(page, t.account) != stored:
+            b.fail("the intent changed across the reload")
+        answer = taken(t, page, check_button(page))
+        if answer.status not in (200, 201):
+            b.fail(f"Check after the reload answered {answer.status}: {answer.text()}")
+        checked = answer.json().get("id")
+    finally:
+        page.unroute(WITHDRAWALS)
+    expect(says(page, REQUESTED)).to_be_visible(timeout=90_000)
+    bodies = [json.loads(r.post_data) for r in posts(t)[before:]]
+    found = by_client(page, stored["client_id"])
+    if bodies != [stored, stored] or [w["id"] for w in found] != [checked] or len(listed(page)) - made != 1:
+        b.fail(f"a reload mid-send then Check sent {bodies}, got id {checked} and made {len(listed(page)) - made} withdrawals: {found}")
+
+
+def insufficient(t):
+    page = t.page
+    pace(t, 3)
+    before = len(posts(t))
+    confirm(page, DESTS[5], "0.0005")
+    available = int(page.request.get("/v1/balance").json()["btc_available"])
+    spend = available - 20000
+    outside = direct(page, {"to": DESTS[6], "amount": b.btc(spend), "client_id": 5301})
+    if outside.status != 201:
+        b.fail(f"the spend outside the page answered {outside.status}: {outside.text()}")
+    try:
+        b.write(page, send(page))
+        expect(says(page, WORDS["insufficient"])).to_be_visible()
+        expect(withdraw(page).get_by_role("button", name="Review", exact=True)).to_be_visible()
+        if intent(page, t.account) is not None:
+            b.fail("409 insufficient to the first send kept the intent")
+        if len(posts(t)) - before != 1:
+            b.fail("the refused send was sent more than once")
+    finally:
+        back = direct_cancel(page, outside.json()["id"])
+        if back.status != 200:
+            b.fail(f"cancelling the outside spend answered {back.status}: {back.text()}")
+
+
+def abandoned_check_429(t):
+    ctx, page, creds, account = other_account(t, BOUND_B, 50000, "b0", 210)
+    t.b = types.SimpleNamespace(ctx=ctx, page=page, creds=creds, account=account)
+    confirm(page, DESTS[0], "0.0001")
+    lost = lose_before_server(page)
+    try:
+        b.write(page, send(page))
+        expect(says(page, unknown("0.0001", DESTS[0]))).to_be_visible()
+    finally:
+        page.unroute(WITHDRAWALS)
+    stored = intent(page, account)
+    if len(lost) != 1 or stored is None:
+        b.fail(f"the abandoned send: {len(lost)} lost, intent {stored}")
+    burst_to_rate(page)
+    with page.expect_response(lambda r: r.url == POST and r.request.method == "POST") as answer:
+        b.write(page, check_button(page))
+    if answer.value.status != 429:
+        b.fail(f"the Check answered {answer.value.status}, not 429")
+    expect(says(page, WORDS["rate"])).to_be_visible()
+    expect(check_button(page)).to_be_visible()
+    if intent(page, account) != stored or listed(page):
+        b.fail("a Check refused with 429 changed the intent or made a withdrawal")
+
+
+def sign_out_clears(t):
+    page = t.page
+    pace(t, 1)
+    lost = lose_before_server(page)
+    try:
+        confirm(page, DESTS[7], "0.0002")
+        b.write(page, send(page))
+        expect(says(page, unknown("0.0002", DESTS[7]))).to_be_visible()
+    finally:
+        page.unroute(WITHDRAWALS)
+    t.kept = intent(page, t.account)
+    if len(lost) != 1 or t.kept is None:
+        b.fail("the send was not lost with its intent kept")
+    sign_out(page)
+    expect(funds(page)).to_have_count(0)
+    expect(page.get_by_text(WITHDRAW)).to_have_count(0)
+    if intent(page, t.account) != t.kept:
+        b.fail("sign-out dropped the unresolved intent")
+
+
+def only_its_account(t):
+    page = t.page
+    pace(t, 1)
+    sign_in_again(page, t.b.creds)
+    expect(withdraw(page).get_by_role("button", name="Review", exact=True)).to_be_visible()
+    expect(check_button(page)).to_have_count(0)
+    expect(says(page, unknown("0.0002", DESTS[7]))).to_have_count(0)
+    sign_out(page)
+    sign_in_again(page, t.creds)
+    expect(says(page, unknown("0.0002", DESTS[7]))).to_be_visible()
+    expect(check_button(page)).to_be_visible()
+    made = len(listed(page))
+    taken(t, page, check_button(page))
+    expect(says(page, REQUESTED)).to_be_visible()
+    if len(by_client(page, t.kept["client_id"])) != 1 or len(listed(page)) - made != 1:
+        b.fail("the kept intent's Check did not make exactly one withdrawal")
+
+
+def sign_out_held(t):
+    page = t.page
+    pace(t, 2)
+    other = t.ctx.new_page()
+    try:
+        other.goto("/")
+        b.heading(other, "Trading")
+        made, before = len(listed(page)), len(posts(t))
+        confirm(page, DESTS[1], "0.0003")
+        blind = lambda route: route.abort() if route.request.method == "GET" else route.continue_()
+        page.route(WITHDRAWALS, blind)
+        other.route(WITHDRAWALS, blind)
+        try:
+            hold_answer(page)
+            send(page).click()
+            held_answer(page)
+            stored = intent(page, t.account)
+            sign_out(page)
+            page.unroute(WITHDRAWALS)
+            until_locks(other, 0, 0)
+            b.heading(other, "Sign in")
+            sign_in_again(other, t.creds)
+            expect(says(other, unknown("0.0003", DESTS[1]))).to_be_visible()
+            answer = taken(t, other, check_button(other))
+        finally:
+            page.unroute(WITHDRAWALS)
+            other.unroute(WITHDRAWALS)
+        found = by_client(other, stored["client_id"])
+        if answer.status not in (200, 201) or answer.json().get("id") != (found[0]["id"] if len(found) == 1 else None):
+            b.fail(f"Check after sign-out answered {answer.status} {answer.text()}, not the one withdrawal {found}")
+        bodies = [json.loads(r.post_data) for r in posts(t)[before:]]
+        if bodies != [stored, stored] or len(listed(other)) - made != 1:
+            b.fail(f"sign-out with a held answer then Check sent {bodies} and made {len(listed(other)) - made} withdrawals")
+        expect(says(other, REQUESTED)).to_be_visible(timeout=90_000)
+        release_answer(page)
+    finally:
+        other.close()
+    page.reload()
+    b.heading(page, "Trading")
+
+
+def no_locks(t):
+    ctx = t.browser.new_context(base_url=b.BASE, storage_state=t.ctx.storage_state())
+    try:
+        ctx.add_init_script(NO_LOCKS_SCRIPT)
+        page = ctx.new_page()
+        page.set_default_timeout(b.WAIT_MS)
+        sent = []
+        page.on("request", lambda r: sent.append(r.url) if r.method == "POST" else None)
+        page.goto("/")
+        b.heading(page, "Trading")
+        expect(withdraw(page).get_by_role("heading", name=WITHDRAW, exact=True)).to_be_visible()
+        expect(says(page, NO_LOCKS)).to_be_visible()
+        expect(withdraw(page).get_by_label(TO_LABEL, exact=True)).to_have_count(0)
+        expect(withdraw(page).get_by_role("button")).to_have_count(0)
+        if sent:
+            b.fail(f"a page without Web Locks sent {sent}")
+    finally:
+        ctx.close()
+
+
+def hostile(t):
+    script = b.SCRIPT
+    pace(t, 1)
+    page = t.ctx.new_page()
+    try:
+        def rails(route):
+            route.fulfill(status=200, headers=NO_STORE, json={"rails": [
+                {"asset": "BTC", "network": cd.NETWORK, "minimum": "0.0001", "account_day_limit": "0.1", "exchange_day_limit": "1"},
+                {"asset": script, "network": script + '"', "minimum": "1", "account_day_limit": None, "exchange_day_limit": None}]})
+
+        def address(route):
+            route.fulfill(status=200, headers=NO_STORE, json={"state": "ready", "address": script})
+
+        def deposits_list(route):
+            route.fulfill(status=200, headers=NO_STORE, json={"pending": [], "pending_more": False, "next": None, "deposits": [
+                {"state": "suspense", "reason": script, "amount": "0.00005", "asset": "BTC", "txid": script, "block": None}]})
+
+        def withdrawals(route):
+            if route.request.method != "GET":
+                route.fulfill(status=409, headers=NO_STORE, json={"code": script, "message": script})
+                return
+            route.fulfill(status=200, headers=NO_STORE, json={"next": None, "withdrawals": [
+                {"id": 9001, "client_id": 1, "amount": "0.0001", "asset": "BTC", "network": cd.NETWORK, "to": script, "fee": "0",
+                 "state": "in_flight", "attempts": [{"attempt": 1, "txid": script, "confirmations": None, "block": None}]},
+                {"id": "../../v1/orders", "client_id": 2, "amount": script, "asset": "BTC", "network": cd.NETWORK, "to": script,
+                 "fee": "0", "state": "requested", "attempts": []},
+                {"id": 9002, "client_id": 3, "amount": "0.0001", "asset": "BTC", "network": cd.NETWORK, "to": DESTS[0], "fee": "0",
+                 "state": script, "attempts": []}]})
+
+        page.route(RAILS_READ, rails)
+        page.route(re.compile(r".*/v1/deposit-address\?.*"), address)
+        page.route(DEPOSITS_READ, deposits_list)
+        page.route(WITHDRAWALS, withdrawals)
+        page.goto("/")
+        b.heading(page, "Trading")
+        region = funds(page)
+        expect(region.get_by_text(f'{script} on {script}" is not supported on this page.', exact=True)).to_be_visible()
+        expect(region.get_by_label("Your deposit address", exact=True)).to_have_text(script)
+        expect(deposits(page).first).to_contain_text(f"not credited ({script}).")
+        expect(deposits(page).first).to_contain_text(f"Transaction {script}")
+        expect(wrow(page, 9001)).to_contain_text(f"to {script}. Sent: transaction {script}, not yet confirmed.")
+        expect(wrow(page, 9002)).to_contain_text(f"{script}.")
+        expect(wrows(page).filter(has_text="../")).to_have_count(0)
+        confirm(page, DESTS[0], "0.0001")
+        b.write(page, send(page))
+        expect(says(page, script)).to_be_visible()
+        shape = region.evaluate("""(root) => {
+          const bad = [...root.querySelectorAll('*')].filter((n) => [...n.attributes].some((a) => /^on/i.test(a.name) || a.name === 'href' || a.name === 'src'));
+          const svg = [...root.querySelectorAll('svg *')].every((n) => n.tagName === 'rect');
+          const rows = [...root.querySelectorAll('#withdrawals li *, #deposits li *')].every((n) => ['SPAN', 'BUTTON'].includes(n.tagName));
+          return [bad.length, svg, rows, root.querySelectorAll('img, script, iframe, a').length];
+        }""")
+        if shape != [0, True, True, 0] or page.evaluate("window.__pwned") is not None:
+            b.fail(f"hostile values made elements or ran: {shape}")
+    finally:
+        page.close()
+
+
+def limit_and_rate_and_paused(t):
+    ctx, page, creds, account = other_account(t, BOUND_C, 50000, "c0", 220)
+    try:
+        limits(t, "limits-change-3.json")
+        expect(funds(page).get_by_label("Withdrawal limits")).to_have_text(limits_line("0.0003"))
+        confirm(page, DESTS[1], "0.0003")
+        taken(t, page, send(page))
+        expect(says(page, REQUESTED)).to_be_visible()
+        wid = listed(page)[0]["id"]
+        b.write(page, wrow(page, wid).get_by_role("button", name="Cancel"))
+        expect(wrow(page, wid)).to_contain_text("Cancelled")
+        confirm(page, DESTS[1], "0.0001")
+        b.write(page, send(page))
+        expect(says(page, WORDS["limit"])).to_be_visible()
+        if intent(page, account) is not None:
+            b.fail("409 limit to the first send kept the intent")
+        limits(t, "limits-change-4.json")
+        expect(funds(page).get_by_label("Withdrawal limits")).to_have_text(limits_line("0.1"))
+        confirm(page, DESTS[1], "0.0001")
+        burst_to_rate(page)
+        b.write(page, send(page))
+        expect(says(page, WORDS["rate"])).to_be_visible()
+        expect(check_button(page)).to_be_visible()
+        if intent(page, account) is None:
+            b.fail("429 rate to the first send cleared the intent")
+    finally:
+        ctx.close()
+    status, cut = t.driver.fenced("/internal/v1/cut", {"asset": "BTC"})
+    if status != 200:
+        b.fail(f"the custody cut answered {status}: {cut}")
+    heights = [{"block": cd.block("c1", 230), "rail": rail} for rail in ("BTC/bitcoin-regtest", cd.RAIL)]
+    driven(t, "reconcile shortage", "/internal/v1/reconcile", {"asset": "BTC", "cut": {"gen": cut["cut"]["generation"], "seq": cut["cut"]["seq"]},
+                                                               "heights": heights, "holdings": "0", "final_unjournaled_in": [],
+                                                               "final_unjournaled_out": [], "foreign": []})
+    page = t.page
+    pace(t, 1)
+    confirm(page, DESTS[2], "0.0001")
+    b.write(page, send(page))
+    expect(says(page, WORDS["paused"])).to_be_visible()
+    expect(check_button(page)).to_be_visible()
+    if intent(page, t.account) is None:
+        b.fail("503 paused cleared the intent")
+
+
 CHECKS = [
     ("deposit_block_says_testnet_coins_have_no_value_and_real_bitcoin_is_lost", deposit_block),
     ("other_btc_and_non_btc_rails_show_not_supported_and_ask_for_no_address", other_rails),
@@ -354,6 +1398,36 @@ CHECKS = [
     ("held_btc_shows_as_given_and_nonzero_after_a_request", held),
     ("a_failed_funds_read_shows_last_updated_then_not_current_after_30_s", failed_read),
     ("a_limit_change_shows_without_navigation_and_a_failed_rails_read_marks_it_not_current", limit_change),
+    ("the_withdrawal_checks_start_with_funds_and_a_day_limit_of_0_1_btc", withdrawals_ready),
+    ("no_withdrawal_form_without_web_locks", no_locks),
+    ("address_checks_pass_the_bip173_and_bip350_vectors", address_vectors),
+    ("address_amount_rail_and_client_id_refusals_answer_as_spiked", server_refusals),
+    ("a_mainnet_regtest_or_mistyped_address_sends_nothing", bad_addresses),
+    ("below_minimum_finer_than_a_satoshi_or_above_available_sends_nothing", bad_amounts),
+    ("a_stale_or_failed_balance_read_disables_review", stale_balance),
+    ("send_stays_disabled_until_the_testnet4_box_is_ticked", tick_box),
+    ("edit_or_leaving_the_confirmation_sends_nothing", edit_or_leave),
+    ("a_second_tab_warns_of_a_live_withdrawal_with_the_same_address_and_amount", second_tab_warns),
+    ("requested_sending_sent_completed_update_without_navigation", states_update),
+    ("a_double_click_on_send_sends_one_request", double_click),
+    ("failed_says_failed_and_the_hold_returns_and_claims_no_txid", failed),
+    ("a_failure_reversal_shows_the_state_the_api_reports_and_the_hold_again", reversal),
+    ("completed_names_the_attempt_with_the_block_when_there_are_two_attempts", two_attempts),
+    ("cancel_returns_the_hold_and_a_lost_cancel_is_not_resent", cancels),
+    ("a_held_answer_then_history_clear_stops_a_waiting_confirmation", held_answer_clear),
+    ("two_confirmations_released_at_once_in_two_tabs_make_one_request", two_at_once),
+    ("check_waits_while_the_original_send_holds_the_lock", check_waits),
+    ("resuming_is_treated_as_unknown_and_check_resolves_it", resuming),
+    ("frozen_and_clock_show_their_words", frozen_and_clock),
+    ("while_an_intent_is_unresolved_no_new_review_is_offered", no_review_while_unresolved),
+    ("a_lost_send_survives_a_reload_and_check_makes_exactly_one_withdrawal", reload_mid_send),
+    ("insufficient_after_another_session_spends_shows_review_again", insufficient),
+    ("after_the_original_is_abandoned_check_gets_429_or_5xx_and_the_intent_stays", abandoned_check_429),
+    ("sign_out_clears_the_funds_part_but_keeps_an_unresolved_intent", sign_out_clears),
+    ("an_unresolved_intent_survives_sign_out_and_shows_only_to_its_account", only_its_account),
+    ("sign_out_with_a_held_answer_releases_the_lock_for_other_tabs", sign_out_held),
+    ("hostile_values_render_as_text_only", hostile),
+    ("limit_after_a_cancel_paused_after_a_shortage_and_rate_show_their_words", limit_and_rate_and_paused),
 ]
 
 
@@ -364,17 +1438,20 @@ def main():
         run = b.Run(browser, None)
         ctx, page = run.context()
         ctx.grant_permissions(["clipboard-read", "clipboard-write"], origin=b.BASE)
+        ctx.on("request", lambda r: spent(ctx) if r.method in ("POST", "DELETE") and r.url.startswith(POST) else None)
         ctx.add_init_script(CSP_WATCH)
         page.goto("/")
         b.heading(page, "Sign in")
-        b.next_account(page)
-        t = types.SimpleNamespace(browser=browser, run=run, ctx=ctx, page=page, failed=[], account=b.session(page)["account"],
+        creds = make_account(page)
+        expect(b.history_items(page, "Account opened")).to_have_count(1)
+        t = types.SimpleNamespace(browser=browser, run=run, ctx=ctx, page=page, failed=[], account=b.session(page)["account"], creds=creds, resuming=0,
                                   driver=cd.Driver(cd.CUSTODY_PORT, FUNDS, HOST),
                                   operator=cd.Driver(cd.OPERATOR_PORT, FUNDS, HOST, role="operator"))
         for name, fn in CHECKS:
             check(t, name, fn)
         ctx.close()
         browser.close()
+    print(f"PASS: the exchange answered 503 resuming {t.resuming} times; each was resent with the same client_id through Check (S25)", flush=True)
     if t.failed:
         b.fail(f"{len(t.failed)} funds checks failed: {', '.join(t.failed)}")
 
