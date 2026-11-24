@@ -190,13 +190,15 @@ current."
    confirmation. A spend from another session can still win, and the server's `insufficient`
    (S23) then says so.
 5. **One intent, kept until known.** Review draws a `client_id` (`drawId()`, `app.js:723`). Before
-   sending, the page writes `{client_id, asset, network, to, amount}` to `sessionStorage` key
-   `fbx-withdrawal-intent` (not a secret). It is cleared only once history holds that `client_id`,
+   sending, the page writes `{client_id, asset, network, to, amount}` to `localStorage` key
+   `fbx-withdrawal-intent` (not a secret; `localStorage` so every tab of the page sees it). It is cleared only once history holds that `client_id`,
    or on a 4xx refusal. While it is stored there is no new Review, only "Check", which resends the
    identical body: the exchange answers a repeat with the first id, even after a cancel, and never
-   makes a second withdrawal (S16). After a reload the intent is read back with "Check". A second
-   tab does not share `sessionStorage` (the spike's new tab read `null`, `browser` probe), so in
-   every tab Review first reads `/v1/withdrawals`. If a `requested`, `sending` or `in_flight` one has
+   makes a second withdrawal (S16). After a reload, and in any other
+   tab, the intent is read back with "Check": tabs share `localStorage`, where they did not share
+   `sessionStorage` (the spike's new tab read `null`, `browser` probe), and each tab reads the key
+   again on a `storage` event and before Review. As a second guard, in every tab Review first reads
+   `/v1/withdrawals`. If a `requested`, `sending` or `in_flight` one has
    the same `to` and `amount`, the confirmation adds "You already have withdrawal 54 of 0.0003 BTC to
    this address. Send another?" (question 1). Send and Check go through `once()` (`app.js:205`).
 6. **Text only.** Every server value uses `textContent`. The QR code is an SVG of `rect` elements
@@ -207,7 +209,7 @@ current."
    deposits are never counted as available.
 8. **Copy is exact.** Copy writes the address string as received, with
    `navigator.clipboard.writeText`. A failure says "Copy failed; select the address and copy it."
-9. **Storage.** Nothing else goes to `localStorage`, `sessionStorage`, IndexedDB or cookies. Sign-out
+9. **Storage.** Nothing but the intent key goes to `localStorage`, `sessionStorage`, IndexedDB or cookies. Sign-out
    clears the intent key.
 
 ## 6. Build or buy (searched 2026-11-24)
@@ -374,10 +376,9 @@ field (S14), a confirmation target and email notices; tester funds (plan 1za); t
 
 ## 11. Owner questions, with defaults
 
-1. A second tab cannot see another tab's `sessionStorage` intent (`browser` probe). Rule 5's
-   same-address-and-amount warning covers an accepted request. It does not cover one still in flight
-   in the other tab. Accept that gap for a pilot of two testers? Recommended default: yes. The
-   alternative is `localStorage`, shared by tabs; the ruling chose session storage.
+1. Settled by the overseer after round 1: the intent is kept in `localStorage`, shared by tabs and
+   cleared at sign-out, so a request still in flight in another tab also blocks a new Review. A
+   browser check opens a second tab while the first tab's request is held.
 2. Add `GET /v1/rails` with live asset limits (S4, S27)? Recommended default: yes.
 3. Vendor `qrcode-generator` 2.0.4, pinned by sha256? Recommended default: yes.
 4. Should cancelled withdrawals keep counting toward the day limit (S17), or should a cancel return
@@ -405,7 +406,7 @@ field (S14), a confirmation target and email notices; tester funds (plan 1za); t
 
 | # | Finding | Ruling | What changed |
 |---|---|---|---|
-| 1 | High: a reload forgets an in-flight withdrawal | accept | Rule 5: the intent is kept in `sessionStorage` until known; only "Check" while unresolved. S16 spiked the repeat. A second-tab warning; question 1 |
+| 1 | High: a reload forgets an in-flight withdrawal | accept | Rule 5: the intent is kept in `localStorage` (all tabs) until known; only "Check" while unresolved. S16 spiked the repeat. A second-tab warning as a second guard |
 | 2 | High: test networks look alike | part accept | Confirmation states the limit and needs the testnet4 tick box; the rehearsal's small first withdrawal. Rebut: operator-verified destinations are out of scope (section 10) |
 | 3 | High: rail scope | accept | Only `BTC/bitcoin-testnet4`; every other rail is "not supported"; F3 check with an unexpected BTC rail and a USDT rail |
 | 4 | Medium: units, freshness | accept | Rule 3 compares `BigInt` satoshis; held is shown as given; rule 4 freshness; F4 stale-read check; S12 measured nonzero |
