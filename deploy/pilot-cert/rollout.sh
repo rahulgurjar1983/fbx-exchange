@@ -394,7 +394,20 @@ PY
   exit "$rc"
 }
 
-r10() { host_rollback W10 cert; pass "fbx-custody, its timers and files are as journaled before W10"; }
+kept() {
+  python3 -I - "$here/rollout-host.py" "$1" <<'PY'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("rollout_host", sys.argv[1])
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+print("  kept, reported and not removed (plan 1zb section 7): " + "; ".join(f"{k} {p}" for k, p in m.REPORTED[sys.argv[2]]))
+PY
+}
+r10() {
+  host_rollback W10 cert
+  if began W10; then kept W10; fi
+  pass "fbx-custody, its timers and files are as journaled before W10"
+}
 r7() {
   if ! began W7 && ! began W8; then pass "W7 and W8 never began; no wallet"; return; fi
   echo "  kept: the wallet fbx-pilot-testnet4, its data volume, /srv/bitcoin-testnet4/backup, $config/pilot-cert-backup and deploy/pilot-cert/evidence/testnet4-*.json; never deleted by a script"
@@ -426,7 +439,7 @@ r5() {
 }
 r4() {
   host_rollback W4 cert
-  if began W4; then echo "  kept: the data volume's content, Bitcoin Core in /usr/local/bin, the AWS CLI in /usr/local/lib/fbx/aws-cli, the CloudWatch agent and age packages, the node's user and directories"; fi
+  if began W4; then kept W4; fi
   pass "the node's units and files are as journaled before W4"
 }
 rollback() {

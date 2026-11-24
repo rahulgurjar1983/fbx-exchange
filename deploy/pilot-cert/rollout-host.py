@@ -35,6 +35,23 @@ MANIFEST = {
                      ["file", "/etc/systemd/system/fbx-custody-passphrase.timer"], ["file", "/usr/local/lib/fbx/custody-passphrase"],
                      ["file", "/usr/local/lib/fbx/custody-health"], ["file", "/opt/aws/amazon-cloudwatch-agent/etc/fbx-custody.json"]]},
 }
+REPORTED = {
+    "W4": [["apt-lists", "/var/lib/apt/lists"], ["package", "age"], ["package", "chrony"], ["package", "e2fsprogs"], ["package", "gnupg"], ["package", "iproute2"],
+           ["package", "python3"], ["package", "unzip"], ["package", "util-linux"], ["package", "/var/cache/fbx/amazon-cloudwatch-agent.deb"],
+           ["user", "bitcoin-testnet4"], ["unit", "systemd-timesyncd.service"], ["unit", "ssh.service"], ["filesystem", "the data volume"],
+           ["directory", "/srv/bitcoin-testnet4"], ["file", "/srv/bitcoin-testnet4/bitcoin.conf"], ["directory", "/var/log/fbx-node-testnet4"],
+           ["directory", "/opt/fbx"], ["directory", "/opt/fbx/bitcoin-builders"], ["directory", "/usr/local/lib/fbx"], ["directory", "/var/cache/fbx"],
+           ["directory", "/var/cache/fbx/bitcoin-30.2"], ["file", "/var/cache/fbx/bitcoin-30.2/bitcoin-30.2-x86_64-linux-gnu.tar.gz"],
+           ["file", "/var/cache/fbx/bitcoin-30.2/SHA256SUMS"], ["file", "/var/cache/fbx/bitcoin-30.2/SHA256SUMS.asc"], ["tree", "/usr/local/bin/bitcoin*"],
+           ["file", "/var/cache/fbx/amazon-cloudwatch-agent.deb"], ["tree", "/opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.d"],
+           ["file", "/var/cache/fbx/awscli-exe-linux-x86_64-2.40.0.zip"],
+           ["directory", "/var/cache/fbx/aws-cli-4a6d34150060a6bc30160ef1f66e536db64674797bbb582044f93bb9c6e299e7"], ["tree", "/usr/local/lib/fbx/aws-cli"]],
+    "W10": [["package", "docker.io"], ["package", "python3"], ["unit", "docker.service"], ["user", "fbx-custody"], ["group", "cwagent"],
+            ["directory", "/etc/fbx-custody"], ["directory", "/etc/fbx-custody/tls"], ["directory", "/usr/local/lib/fbx"], ["directory", "/var/cache/fbx"],
+            ["directory", "/var/log/fbx-custody"], ["file", "/var/log/fbx-custody/service.log"], ["file", "/var/log/fbx-custody/health.jsonl"],
+            ["file", "/var/log/fbx-custody/unlock.jsonl"], ["image", "the custody image, by digest"], ["directory", "/opt/aws/amazon-cloudwatch-agent/etc"],
+            ["tree", "/opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.d"]],
+}
 UNDO = {"W4": "R4", "W5": "R5", "W6": "R6", "W10": "R10"}
 STEPS = {"W4", "W5", "W6", "W7", "W8", "W9", "W10", "R10", "R7", "R6", "R5", "R4", "clean"}
 EVENTS = {"begin": {"commit", "digest"}, "prior": {"host", "objects"}, "intent": {"makes"}, "result": {"host", "objects"}, "end": {"exit"},
