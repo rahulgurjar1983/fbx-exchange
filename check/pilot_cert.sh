@@ -100,13 +100,22 @@ trap 'rm -rf "$plain" "$fake"' EXIT
 mkdir -p "$fake/bin" "$fake/config"
 cat > "$fake/bin/terraform" <<'FAKE'
 #!/usr/bin/env bash
-printf 'terraform data=%s umask=%s %s\n' "${TF_DATA_DIR:-}" "$(umask)" "$*" >> "$FAKE_LOG"
+fake="$(cd "$(dirname "$0")/.." && pwd)"
+printf 'terraform data=%s umask=%s %s\n' "${TF_DATA_DIR:-}" "$(umask)" "$*" >> "$fake/log"
+printf 'terraform-env %s\n' "$(compgen -e | grep -vx 'PWD\|SHLVL\|_\|OLDPWD' | sort | tr '\n' ' ')" >> "$fake/log"
 all="$*"
 case "$all" in
   *" plan "*-out=*) echo "a saved plan" > "${all##*-out=}" ;;
   *" show -json "*)
-    if [ -n "${FAKE_TAMPER:-}" ]; then echo tampered >> "${all##* }"; fi
-    cat "${FAKE_SHOW:-/dev/null}"
+    file="${all##* }"
+    printf 'terraform-show %s\n' "$file" >> "$fake/log"
+    if [ -s "$fake/tamper" ]; then echo tampered >> "$file"; fi
+    if [ -s "$fake/swap" ]; then echo swapped > "$(cat "$fake/swap")"; fi
+    if [ -s "$fake/show" ]; then cat "$(cat "$fake/show")"; fi
+    ;;
+  *" apply "*)
+    file="${all##* }"
+    printf 'terraform-apply %s mode=%s bytes=%s\n' "$file" "$(stat -c %a "$(dirname "$file")")" "$(cat "$file")" >> "$fake/log"
     ;;
 esac
 FAKE
@@ -138,6 +147,7 @@ s.after("aws_volume_attachment.data", instance_id="i-011bee10bcf21df2a")(bad)
 json.dump(bad, open(f"{sys.argv[3]}/bad.json", "w"))
 PY
 as() { env PATH="$fake/bin:$PATH" FAKE_LOG="$fake/log" FAKE_ACCOUNT="$1" FBX_PILOT_CONFIG="$fake/config" "${@:2}"; }
+showing() { printf '%s' "$1" > "$fake/show"; printf '%s' "${2:-}" > "$fake/tamper"; printf '%s' "${3:-}" > "$fake/swap"; }
 saved="$fake/config/pilot-cert.plan"
 dsaved="$fake/config/pilot-cert-destroy.plan"
 ran() { grep -qxF "terraform data=$fake/config/pilot-cert-terraform umask=0077 -chdir=$module $1" "$fake/log"; }
@@ -149,8 +159,11 @@ if grep -v '^aws sts get-caller-identity ' "$fake/log" | grep -q .; then cat "$f
 as 688090942172 bash "$cert/tf.sh" plan
 as 688090942172 bash "$cert/tf.sh" plan -detailed-exitcode
 as 688090942172 bash "$cert/tf.sh" plan -destroy
-as 688090942172 env FAKE_SHOW="$fixture" bash "$cert/tf.sh" apply > "$fake/out"
-as 688090942172 env FAKE_SHOW="$fake/destroy.json" bash "$cert/tf.sh" apply -destroy >> "$fake/out"
+showing "$fixture"
+as 688090942172 bash "$cert/tf.sh" apply > "$fake/out"
+showing "$fake/destroy.json"
+as 688090942172 bash "$cert/tf.sh" apply -destroy >> "$fake/out"
+showing ""
 as 688090942172 bash "$cert/tf.sh" show -json
 as 688090942172 bash "$cert/tf.sh" output -raw data_volume_id
 as 688090942172 bash "$cert/tf.sh" state list
@@ -161,7 +174,7 @@ if [ "$(grep -c . <<<"$init")" -lt 10 ] || grep -qv "data=$fake/config/pilot-cer
   cat "$fake/log"; echo "FAIL: tf.sh did not initialise the pilot state bucket, owner-only, with its data in the config directory" >&2; exit 1
 fi
 for want in "plan -var-file=$fake/config/pilot-cert.tfvars -out=$saved" "plan -detailed-exitcode -var-file=$fake/config/pilot-cert.tfvars -out=$saved" \
-  "plan -destroy -var-file=$fake/config/pilot-cert.tfvars -out=$dsaved" "show -json $saved" "apply $saved" "show -json $dsaved" "apply $dsaved" \
+  "plan -destroy -var-file=$fake/config/pilot-cert.tfvars -out=$dsaved" "show -json $saved" \
   "output -raw data_volume_id" "state list" "state show aws_instance.cert_custody"; do
   ran "$want" || { cat "$fake/log"; echo "FAIL: tf.sh did not run terraform $want" >&2; exit 1; }
 done
@@ -174,9 +187,44 @@ for case in "bad|apply|a plan naming the mainnet instance" "fixture|apply -destr
   [ "$kind" = fixture ] && show="$fixture"
   [ "$kind" = tamper ] && { show="$fixture"; tamper=1; }
   read -r -a words <<<"$command"
-  if as 688090942172 env FAKE_SHOW="$show" FAKE_TAMPER="$tamper" bash "$cert/tf.sh" "${words[@]}" > "$fake/out" 2>&1; then cat "$fake/out"; echo "FAIL: tf.sh $command applied $what" >&2; exit 1; fi
-  if grep -q "^terraform .* apply " "$fake/log"; then cat "$fake/log"; echo "FAIL: tf.sh $command reached terraform apply with $what" >&2; exit 1; fi
+  showing "$show" "$tamper"
+  if as 688090942172 bash "$cert/tf.sh" "${words[@]}" > "$fake/out" 2>&1; then cat "$fake/out"; echo "FAIL: tf.sh $command applied $what" >&2; exit 1; fi
+  if grep -q "^terraform .* apply \|^terraform-apply " "$fake/log"; then cat "$fake/log"; echo "FAIL: tf.sh $command reached terraform apply with $what" >&2; exit 1; fi
 done
+showing ""
+as 688090942172 bash "$cert/tf.sh" plan
+as 688090942172 bash "$cert/tf.sh" plan -destroy
+for case in "apply|$saved|$fixture|PASS: the first apply plan" "apply -destroy|$dsaved|$fake/destroy.json|PASS: the destroy plan"; do
+  IFS='|' read -r command file show passed <<<"$case"
+  read -r -a words <<<"$command"
+  : > "$fake/log"
+  showing "$show" "" "$file"
+  as 688090942172 bash "$cert/tf.sh" "${words[@]}" > "$fake/out" 2>&1 || { cat "$fake/out" "$fake/log"; echo "FAIL: tf.sh $command refused a saved plan swapped after its private copy was made" >&2; exit 1; }
+  grep -q "^$passed" "$fake/out" || { cat "$fake/out"; echo "FAIL: tf.sh $command did not pass its copy through check/pilot_cert_plan.py" >&2; exit 1; }
+  shown="$(sed -n 's/^terraform-show //p' "$fake/log")"
+  applied="$(sed -n 's/^terraform-apply //p' "$fake/log")"
+  copy="${applied%% mode=*}"
+  { [ "$(grep -c . <<<"$shown")" = 1 ] && [ "$(grep -c . <<<"$applied")" = 1 ]; } || { cat "$fake/log"; echo "FAIL: tf.sh $command did not show once and apply once" >&2; exit 1; }
+  [ "$shown" = "$copy" ] || { cat "$fake/log"; echo "FAIL: tf.sh $command checked $shown but applied $copy" >&2; exit 1; }
+  [ "$copy" != "$file" ] && [ "$(dirname "$copy")" != "$(dirname "$file")" ] || { cat "$fake/log"; echo "FAIL: tf.sh $command checked and applied $file itself, not a private copy" >&2; exit 1; }
+  [ "$applied" = "$copy mode=700 bytes=a saved plan" ] || { cat "$fake/log"; echo "FAIL: tf.sh $command applied '$applied', not the saved plan's bytes from a 0700 directory" >&2; exit 1; }
+  [ ! -e "$copy" ] || { echo "FAIL: tf.sh $command left its private copy $copy" >&2; exit 1; }
+done
+showing ""
+for planted in "TF_CLI_ARGS=-target=aws_instance.cert_custody" "TF_CLI_ARGS_plan=-target=aws_instance.cert_custody" "TF_CLI_ARGS_apply=-auto-approve" "TF_CLI_ARGS_init=-upgrade"; do
+  : > "$fake/log"
+  set +e
+  as 688090942172 env "$planted" bash "$cert/tf.sh" plan > "$fake/out" 2>&1
+  rc=$?
+  set -e
+  { [ "$rc" = 2 ] && grep -qF "${planted%%=*}" "$fake/out"; } || { cat "$fake/out"; echo "FAIL: tf.sh with $planted in its environment exited $rc without naming it, not 2" >&2; exit 1; }
+  if grep -q . "$fake/log"; then cat "$fake/log"; echo "FAIL: tf.sh with $planted in its environment acted before it refused" >&2; exit 1; fi
+done
+: > "$fake/log"
+as 688090942172 env -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY -u AWS_SESSION_TOKEN -u AWS_REGION -u AWS_DEFAULT_REGION -u AWS_CONFIG_FILE -u AWS_SHARED_CREDENTIALS_FILE \
+  AWS_PROFILE=fbx-pilot TF_VAR_wallet_birth_height=1 TF_WORKSPACE=other TF_CLI_CONFIG_FILE=/dev/null TF_LOG=trace AWS_ENDPOINT_URL=http://127.0.0.1:1 FBX_PLANTED=1 bash "$cert/tf.sh" plan
+names="$(sed -n 's/^terraform-env //p' "$fake/log" | sort -u)"
+[ "$names" = "AWS_PROFILE HOME PATH TF_DATA_DIR TF_VAR_ssh_public_key " ] || { cat "$fake/log"; echo "FAIL: terraform ran with the environment '$names', not AWS_PROFILE HOME PATH TF_DATA_DIR TF_VAR_ssh_public_key alone" >&2; exit 1; }
 for extra in "apply -auto-approve" "apply other.plan" "apply -destroy other.plan" "show other.plan" "plan -out=elsewhere" "plan -target=aws_instance.cert_custody" "plan -destroy -detailed-exitcode -refresh=false" \
   "destroy" "import aws_instance.cert_custody i-011bee10bcf21df2a" "state mv aws_instance.cert_custody aws_instance.other" "state rm aws_ebs_volume.data" "state push x" "state pull" \
   "taint aws_instance.cert_custody" "untaint aws_instance.cert_custody" "refresh" "console" "workspace new other" "force-unlock 1" "output -raw a b" "state show" "init -upgrade" "version" ""; do
@@ -185,7 +233,7 @@ for extra in "apply -auto-approve" "apply other.plan" "apply -destroy other.plan
   if as 688090942172 bash "$cert/tf.sh" "${words[@]}" 2>/dev/null; then echo "FAIL: tf.sh $extra exited 0" >&2; exit 1; fi
   if grep -q "^terraform .* -chdir=$module [a-z]" "$fake/log" && grep "^terraform .* -chdir=$module [a-z]" "$fake/log" | grep -qv " init -input=false -reconfigure "; then cat "$fake/log"; echo "FAIL: tf.sh $extra reached terraform" >&2; exit 1; fi
 done
-echo "PASS: deploy/pilot-cert/tf.sh refuses another account before anything else; runs only init, plan to its saved file (or -destroy to its saved destroy file), apply of that file, show, output, state list and state show; applies only after check/pilot_cert_plan.py passes the exact saved file and its SHA-256 is unchanged; refuses import, state mv, state rm and every other command; keeps Terraform's data owner-only"
+echo "PASS: deploy/pilot-cert/tf.sh refuses another account before anything else; runs only init, plan to its saved file (or -destroy to its saved destroy file), apply of that file, show, output, state list and state show; refuses any TF_CLI_ARGS or TF_CLI_ARGS_* in its environment (exit 2) before anything runs and runs Terraform with a fixed environment; applies a private 0700 copy of the saved file only after check/pilot_cert_plan.py passes that same copy and its SHA-256 is unchanged, so a saved file swapped after the copy changes nothing; refuses import, state mv, state rm and every other command; keeps Terraform's data owner-only"
 
 ansible-playbook --syntax-check -i localhost, "$cert/ansible/node.yml" >/dev/null
 echo "PASS: ansible-playbook --syntax-check deploy/pilot-cert/ansible/node.yml"
@@ -201,10 +249,11 @@ dpkg-deb -x "$smp_deb" "$fake/smp"
 ln -s "$fake/smp/usr/local/sessionmanagerplugin/bin/session-manager-plugin" "$fake/bin/session-manager-plugin"
 cat > "$fake/bin/terraform" <<'FAKE'
 #!/usr/bin/env bash
-printf 'terraform %s\n' "$*" >> "$FAKE_LOG"
+fake="$(cd "$(dirname "$0")/.." && pwd)"
+printf 'terraform %s\n' "$*" >> "$fake/log"
 case "$*" in
   *" output -raw region") echo us-east-1 ;;
-  *" output -raw cert_custody_instance_id") echo "$FAKE_INSTANCE" ;;
+  *" output -raw cert_custody_instance_id") cat "$fake/instance" ;;
   *" output -raw data_volume_id") echo vol-0aaaaaaaaaaaaaaaa ;;
 esac
 FAKE
@@ -227,12 +276,16 @@ done
 FAKE
 cat > "$fake/bin/ansible-playbook" <<'FAKE'
 #!/usr/bin/env bash
-printf 'ansible-playbook %s\n' "$*" >> "$FAKE_LOG"
+fake="$(cd "$(dirname "$0")/.." && pwd)"
+printf 'ansible-playbook %s\n' "$*" >> "$fake/log"
+printf 'ansible-env %s\n' "$(compgen -e | grep -vx 'PWD\|SHLVL\|_\|OLDPWD' | sort | tr '\n' ' ')" >> "$fake/log"
+printf 'ansible-config %s\n' "${ANSIBLE_CONFIG:-}" >> "$fake/log"
 FAKE
 chmod +x "$fake/bin/"*
 ssh-keygen -q -t ed25519 -N '' -f "$fake/hostkey"
 mkdir -p "$fake/repo/deploy/pilot-cert/ansible" "$fake/repo/deploy/aws"
 cp "$cert/play.sh" "$cert/tf.sh" "$fake/repo/deploy/pilot-cert/"
+cp "$cert/ansible/ansible.cfg" "$fake/repo/deploy/pilot-cert/ansible/"
 cp "$root/deploy/aws/host-key.sh" "$fake/repo/deploy/aws/"
 touch "$fake/repo/deploy/pilot-cert/ansible/node.yml"
 git -C "$fake/repo" init -q
@@ -240,7 +293,8 @@ git -C "$fake/repo" add -A
 git -C "$fake/repo" -c user.name=check -c user.email=check@example.invalid commit -q -m copy
 commit="$(git -C "$fake/repo" rev-parse HEAD)"
 good="i-0123456789abcdef0 fbx-pilot-cert-custody subnet-037f5520da25bd279 running"
-playing() { env PATH="$fake/bin:$PATH" FAKE_LOG="$fake/log" FAKE_INSTANCE="$1" FAKE_DESCRIBE="$2" FAKE_HOST_PUB="$fake/hostkey.pub" FBX_PILOT_CONFIG="$fake/config" FBX_TRY_KEY_WAIT=5 FBX_TRY_KEY_EVERY=1 bash "$fake/repo/deploy/pilot-cert/play.sh" "$commit" "${@:3}"; }
+planted=()
+playing() { printf '%s\n' "$1" > "$fake/instance"; env "${planted[@]}" PATH="$fake/bin:$PATH" FAKE_LOG="$fake/log" FAKE_INSTANCE="$1" FAKE_DESCRIBE="$2" FAKE_HOST_PUB="$fake/hostkey.pub" FBX_PILOT_CONFIG="$fake/config" FBX_TRY_KEY_WAIT=5 FBX_TRY_KEY_EVERY=1 bash "$fake/repo/deploy/pilot-cert/play.sh" "$commit" "${@:3}"; }
 for case in "i-011bee10bcf21df2a|i-011bee10bcf21df2a fbx-pilot-custody subnet-0977919a4dcb0a936 running|is the mainnet node's instance" \
   "i-0123456789abcdef0|i-0123456789abcdef0 fbx-pilot-exchange subnet-037f5520da25bd279 running|is tagged Name=fbx-pilot-exchange, not fbx-pilot-cert-custody" \
   "i-0123456789abcdef0|i-0123456789abcdef0 fbx-pilot-cert-custody subnet-0977919a4dcb0a936 running|is in subnet-0977919a4dcb0a936, not the exchange host's subnet-037f5520da25bd279" \
@@ -260,6 +314,26 @@ grep -qxF "aws ec2 describe-instances --region us-east-1 --instance-ids i-012345
 grep -qF 'ProxyCommand=aws ssm start-session --region us-east-1 --target %h --document-name AWS-StartSSHSession' "$fake/log" || { cat "$fake/log"; echo "FAIL N.4: play.sh did not reach the instance through Session Manager" >&2; exit 1; }
 grep -qF '/deploy/pilot-cert/ansible/node.yml -e {"data_volume_id":"vol-0aaaaaaaaaaaaaaaa","cert_instance_id":"i-0123456789abcdef0"}' "$fake/log" \
   || { cat "$fake/log"; echo "FAIL N.4: play.sh did not pass the module's volume and instance to the play" >&2; exit 1; }
+grep -qxF "ansible-config $fake/repo/deploy/pilot-cert/ansible/ansible.cfg" "$fake/log" || { cat "$fake/log"; echo "FAIL N.4: play.sh did not pin ANSIBLE_CONFIG to the repo's deploy/pilot-cert/ansible/ansible.cfg" >&2; exit 1; }
+: > "$fake/log"
+planted=(-u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY -u AWS_SESSION_TOKEN -u AWS_REGION -u AWS_DEFAULT_REGION -u AWS_CONFIG_FILE -u AWS_SHARED_CREDENTIALS_FILE
+  AWS_PROFILE=fbx-pilot AWS_ENDPOINT_URL=http://127.0.0.1:1 PYTHONPATH=/nowhere FBX_PLANTED=1)
+playing i-0123456789abcdef0 "$good" > "$fake/out" 2>&1 || { cat "$fake/out" "$fake/log"; echo "FAIL N.4: play.sh refused the certification custody instance with a planted environment" >&2; exit 1; }
+planted=()
+names="$(sed -n 's/^ansible-env //p' "$fake/log")"
+want="ANSIBLE_CONFIG ANSIBLE_PRIVATE_KEY_FILE ANSIBLE_SSH_ARGS AWS_PROFILE HOME LANG PATH "
+[ "$names" = "$want" ] || { cat "$fake/log"; echo "FAIL N.4: ansible-playbook ran with the environment '$names', not $want alone" >&2; exit 1; }
+for variable in ANSIBLE_RUN_TAGS=timesync ANSIBLE_SKIP_TAGS=always ANSIBLE_CONFIG=/tmp/other.cfg ANSIBLE_INVENTORY=/tmp/other ANSIBLE_STRATEGY=debug; do
+  : > "$fake/log"
+  planted=("$variable")
+  set +e
+  playing i-0123456789abcdef0 "$good" > "$fake/out" 2>&1
+  rc=$?
+  set -e
+  planted=()
+  { [ "$rc" = 2 ] && grep -qF "${variable%%=*}" "$fake/out"; } || { cat "$fake/out"; echo "FAIL N.4: play.sh with $variable in its environment exited $rc without naming it, not 2" >&2; exit 1; }
+  if grep -q . "$fake/log"; then cat "$fake/log"; echo "FAIL N.4: play.sh with $variable in its environment acted before it refused" >&2; exit 1; fi
+done
 : > "$fake/log"
 playing i-0123456789abcdef0 "$good" --check > "$fake/out" 2>&1 || { cat "$fake/out" "$fake/log"; echo "FAIL N.4: play.sh refused --check" >&2; exit 1; }
 grep -q '^ansible-playbook .*"cert_instance_id":"i-0123456789abcdef0"} --check$' "$fake/log" || { cat "$fake/log"; echo "FAIL N.4: play.sh did not pass --check to the play" >&2; exit 1; }
@@ -273,7 +347,7 @@ for extra in "-e ansible_host=10.81.1.158" "--limit other" "--check --diff" "-e 
   { [ "$rc" = 2 ] && grep -qF "usage: deploy/pilot-cert/play.sh <commit> [--check]" "$fake/out"; } || { cat "$fake/out"; echo "FAIL N.4: play.sh $extra exited $rc without its usage, not 2" >&2; exit 1; }
   if grep -q . "$fake/log"; then cat "$fake/log"; echo "FAIL N.4: play.sh $extra acted before it refused the argument" >&2; exit 1; fi
 done
-echo "PASS N.4 the_play_refuses_the_mainnet_instance_id: play.sh refuses i-011bee10bcf21df2a by literal before any EC2 call, and an instance tagged otherwise, untagged or in another subnet before any session; the certification custody instance reaches the play with this module's volume and instance; play.sh takes no argument but --check (anything else: usage, exit 2, before any call)"
+echo "PASS N.4 the_play_refuses_the_mainnet_instance_id: play.sh refuses i-011bee10bcf21df2a by literal before any EC2 call, and an instance tagged otherwise, untagged or in another subnet before any session; the certification custody instance reaches the play with this module's volume and instance; play.sh takes no argument but --check (anything else: usage, exit 2, before any call); a caller environment holding any ANSIBLE_* variable is refused (exit 2) before any call; Ansible runs with a fixed environment and ANSIBLE_CONFIG pinned to the repo's ansible.cfg"
 
 python3 -I "$root/check/pilot_cert_play.py"
 

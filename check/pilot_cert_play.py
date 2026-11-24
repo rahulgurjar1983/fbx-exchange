@@ -177,14 +177,15 @@ class Host:
         r = self.sh(f"head -c 8M {loop} | sha256sum; blkid -p -o export {loop} || true")
         return r.stdout
 
-    def play(self, volume_id, attached, connect="0", imds=INSTANCE):
+    def play(self, volume_id, attached, connect="0", imds=INSTANCE, tags=None):
         self.sh("cat > /etc/fbx-test/attached", stdin=json.dumps(attached))
         self.sh("cat > /etc/fbx-test/imds-id", stdin=imds + "\n")
         extra = {"data_volume_id": volume_id, "cert_instance_id": INSTANCE}
         if connect is not None:
             extra["bitcoin_connect"] = connect
+        limit = ["--tags", tags] if tags else ["--skip-tags", "timesync,cloudwatch"]
         r = docker("exec", self.name, "ansible-playbook", "-i", "/etc/fbx-test/inventory", PLAY, "-e", json.dumps(extra),
-                   "--skip-tags", "timesync,cloudwatch", check=False, timeout=1800)
+                   *limit, check=False, timeout=1800)
         return r.returncode, r.stdout + r.stderr
 
     def detach(self):
@@ -255,12 +256,15 @@ def volume_cases(host):
 
 def metadata_refusal(host):
     problems = []
-    for label, answer in (("another instance", OTHER_INSTANCE), ("the mainnet instance", MAINNET_INSTANCE), ("an empty answer", "")):
-        rc, out = host.play(volume(5), [INSTANCE], imds=answer)
+    chrony = host.sh("sha256sum /etc/chrony/chrony.conf").stdout
+    for label, answer, tags in (("another instance", OTHER_INSTANCE, None), ("the mainnet instance", MAINNET_INSTANCE, None), ("an empty answer", "", None),
+                                ("another instance, a run limited to the timesync tag", OTHER_INSTANCE, "timesync")):
+        rc, out = host.play(volume(5), [INSTANCE], imds=answer, tags=tags)
         if rc == 0:
             problems.append(f"{label}: the play exited 0")
-        if "TASK [The package lists are fresh]" in out:
-            problems.append(f"{label}: the play went past the metadata check")
+        past = re.findall(r"^TASK \[(?!Gathering Facts\]|This host|The instance id the metadata gives\])[^]]*\]", out, re.M)
+        if past:
+            problems.append(f"{label}: the play went past the metadata check to {past}")
         if answer and f"names {answer}" not in out:
             problems.append(f"{label}: the play did not name {answer}: {out[-600:]}")
     for path in ("/etc/ssh/sshd_config.d/10-fbx.conf", f"/etc/systemd/system/bitcoind-testnet4.service"):
@@ -268,7 +272,46 @@ def metadata_refusal(host):
             problems.append(f"a refused play wrote {path}")
     if host.sh(f"id {USER}", check=False).returncode == 0:
         problems.append(f"a refused play made the user {USER}")
+    if host.sh("sha256sum /etc/chrony/chrony.conf").stdout != chrony:
+        problems.append("a refused play wrote /etc/chrony/chrony.conf")
     check("N.6", "the_play_refuses_a_host_whose_metadata_names_another_instance", problems)
+
+
+BLKID_SHIM = """#!/bin/sh
+set -eu
+if [ -f /etc/fbx-test/replace ]; then
+  read -r node major minor < /etc/fbx-test/replace
+  rm -f /etc/fbx-test/replace "$node"
+  mknod -m 0660 "$node" b "$major" "$minor"
+  echo "replaced $node with $major:$minor" >> /var/lib/fbx-test/replace.log
+fi
+exec /usr/sbin/blkid "$@"
+"""
+
+
+def replaced_node(host):
+    problems = []
+    v = volume(7)
+    right = host.disk("replaced-right", [f"disk/by-id/nvme-Amazon_Elastic_Block_Store_{serial(v)}"], serial_short=serial(v))
+    other = host.disk("replaced-other", [])
+    right_img, other_img = "/var/lib/fbx-test/replaced-right.img", "/var/lib/fbx-test/replaced-other.img"
+    right_number = host.sh(f"stat -c '%Hr %Lr' {right}").stdout.strip()
+    other_number = host.sh(f"stat -c '%Hr %Lr' {other}").stdout.strip()
+    other_before = host.sh(f"sha256sum {other_img}").stdout.split()[0]
+    host.sh("test -x /usr/sbin/blkid && cat > /usr/local/sbin/blkid && chmod 755 /usr/local/sbin/blkid && : > /var/lib/fbx-test/replace.log", stdin=BLKID_SHIM)
+    host.sh(f"echo '{right} {other_number}' > /etc/fbx-test/replace")
+    try:
+        rc, out = host.play(v, [INSTANCE])
+    finally:
+        host.sh(f"rm -f /usr/local/sbin/blkid /etc/fbx-test/replace {right} && mknod -m 0660 {right} b {right_number}")
+    if host.sh("cat /var/lib/fbx-test/replace.log").stdout.strip() != f"replaced {right} with {other_number.replace(' ', ':')}":
+        problems.append(f"the device node {right} was not replaced at the format task's first blkid, so nothing was tested: {out[-800:]}")
+    if host.sh(f"sha256sum {other_img}").stdout.split()[0] != other_before:
+        problems.append(f"{other}, whose device number the node {right} took after the serial check, was written: the play formatted a node it had not checked")
+    probe = host.sh(f"blkid -p -o export {right_img}", check=False).stdout
+    if "TYPE=ext4" not in probe or f"LABEL={LABEL}" not in probe:
+        problems.append(f"the device whose serial the play checked holds {probe!r}, not ext4 {LABEL}: {out[-800:]}")
+    check("N.3", "the_play_formats_the_device_it_checked_not_a_node_replaced_after_the_check", problems)
 
 
 def cli(host, *args, check=True):
@@ -368,6 +411,7 @@ def main():
             check("N.1", "node_listens_only_on_loopback_48332", ["the right volume case failed, so no node ran"])
             check("N.2", "cookie_is_group_readable_and_nothing_else_is", ["the right volume case failed, so no node ran"])
         second_run(host, ok)
+        replaced_node(host)
     finally:
         if host is not None:
             host.detach()
@@ -383,7 +427,8 @@ def main():
             print(f"FAIL {number} {name}: {'; '.join(problems)}")
         else:
             print(f"PASS {number} {name}")
-    if failed or len(results) != 5:
+    want = {"N.1", "N.2", "N.3", "N.5", "N.6"}
+    if failed or {number for number, _, _ in results} != want or len({name for _, name, _ in results}) != len(results):
         sys.exit(1)
 
 

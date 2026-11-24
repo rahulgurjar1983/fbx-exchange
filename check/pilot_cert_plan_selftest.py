@@ -57,20 +57,20 @@ STATE_INSTANCE = "i-0c0ffee0c0ffee0c0"
 STATE_VOLUME = "vol-0c0ffee0c0ffee0c0"
 
 
+STATE_IDS = {"aws_instance.cert_custody": STATE_INSTANCE, "aws_ebs_volume.data": STATE_VOLUME}
+
+
 def later(p):
-    p["prior_state"]["values"]["root_module"]["resources"] += [
-        {"address": "aws_instance.cert_custody", "mode": "managed", "type": "aws_instance", "name": "cert_custody",
-         "values": {"id": STATE_INSTANCE, "tags_all": {**OURS, "Name": "fbx-pilot-cert-custody"}}},
-        {"address": "aws_ebs_volume.data", "mode": "managed", "type": "aws_ebs_volume", "name": "data",
-         "values": {"id": STATE_VOLUME, "tags_all": {**OURS, "Name": "fbx-pilot-cert-data"}}},
-    ]
     for c in p["resource_changes"]:
         before = copy.deepcopy(c["change"]["after"])
+        before["id"] = STATE_IDS.get(c["address"], f"fbx-test-id-{c['address']}")
         if c["type"] in ("aws_iam_role_policy", "aws_iam_role_policy_attachment"):
             before["role"] = "fbx-pilot-cert-custody"
         if c["type"] == "aws_volume_attachment":
             before.update(instance_id=STATE_INSTANCE, volume_id=STATE_VOLUME)
         c["change"]["before"] = before
+        p["prior_state"]["values"]["root_module"]["resources"].append(
+            {"address": c["address"], "mode": "managed", "type": c["type"], "name": c["name"], "values": copy.deepcopy(before)})
 
 
 def as_destroy(p):
@@ -134,6 +134,19 @@ def main():
                                                          "aws_cloudwatch_log_metric_filter.page is not this module's own", []),
         "an attachment when the state's instance is not the module's own": (lambda p: (as_destroy(p), data_state(p, "aws_instance.cert_custody")["values"].update(tags_all={"Name": "other"})),
                                                                             "aws_volume_attachment.data is not this module's own", ["--destroy"]),
+        "a tagged prior object with no id": (lambda p: (later(p), change(p, "aws_ecr_repository.custody")["change"]["before"].pop("id"), acts("aws_ecr_repository.custody", ["update"])(p)),
+                                             "aws_ecr_repository.custody's prior identity is unknown", []),
+        "a tagged prior object at an address this state does not hold": (lambda p: (later(p), p["prior_state"]["values"]["root_module"]["resources"].remove(data_state(p, "aws_key_pair.cert_custody")),
+                                                                                  acts("aws_key_pair.cert_custody", ["update"])(p)),
+                                                                         "aws_key_pair.cert_custody's prior identity is unknown", []),
+        "a metric filter on its own log group with a foreign id": (foreign("aws_cloudwatch_log_metric_filter.page", ["update"], id="fbx-pilot-node-blocks"),
+                                                                   "aws_cloudwatch_log_metric_filter.page's prior id 'fbx-pilot-node-blocks' is not the id this state holds there", []),
+        "a metric filter on its own log group with no id": (lambda p: (later(p), change(p, "aws_cloudwatch_log_metric_filter.blocks")["change"]["before"].pop("id"), acts("aws_cloudwatch_log_metric_filter.blocks", ["update"])(p)),
+                                                            "aws_cloudwatch_log_metric_filter.blocks's prior identity is unknown", []),
+        "a role policy on its own role with a foreign id": (foreign("aws_iam_role_policy.cert_custody", ["update"], id="fbx-pilot-cert-custody:fbx-pilot-writer"),
+                                                            "aws_iam_role_policy.cert_custody's prior id 'fbx-pilot-cert-custody:fbx-pilot-writer' is not the id this state holds there", []),
+        "a role policy on its own role with no id, deleted": (lambda p: (as_destroy(p), change(p, "aws_iam_role_policy.cert_custody")["change"]["before"].pop("id")),
+                                                              "aws_iam_role_policy.cert_custody's prior identity is unknown", ["--destroy"]),
         "a plan that changes nothing": (lambda p: [c["change"].update(actions=["no-op"]) for c in p["resource_changes"]], "the plan changes no resource", []),
     }
     for name, (plant, expected, flags) in cases.items():
