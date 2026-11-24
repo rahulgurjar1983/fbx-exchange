@@ -350,6 +350,7 @@ done
 echo "PASS N.4 the_play_refuses_the_mainnet_instance_id: play.sh refuses i-011bee10bcf21df2a by literal before any EC2 call, and an instance tagged otherwise, untagged or in another subnet before any session; the certification custody instance reaches the play with this module's volume and instance; play.sh takes no argument but --check (anything else: usage, exit 2, before any call); a caller environment holding any ANSIBLE_* variable is refused (exit 2) before any call; Ansible runs with a fixed environment and ANSIBLE_CONFIG pinned to the repo's ansible.cfg"
 
 python3 -I "$root/check/pilot_cert_play.py"
+python3 -I "$root/check/pilot_custody_compose.py"
 
 shellcheck "$cert/tf.sh" "$cert/play.sh" "$root/check/pilot_cert.sh" "$root/check/pilot_cert/fence-init"
 echo "PASS: shellcheck deploy/pilot-cert/tf.sh deploy/pilot-cert/play.sh check/pilot_cert.sh check/pilot_cert/fence-init"
