@@ -54,6 +54,7 @@
   const LOCK = "fbx-withdrawal";
   const BALANCE_FRESH_MS = 10000;
   const LIVE = new Set(["requested", "sending", "in_flight"]);
+  const W_UNREADABLE = "This page cannot read its saved withdrawal, so it cannot tell whether one is waiting; reload to try again.";
   const NO_LOCKS = "This browser cannot make withdrawals safely here; use a current Chrome, Edge, Firefox or Safari.";
   const W_ADDRESS = {
     mainnet: "This is a real-bitcoin address. Only testnet4 addresses are taken here.",
@@ -718,7 +719,7 @@
       older: [], next: null, goodAt: "", interval: FUNDS_POLL_MS, polling: false, olderBusy: false, timer: null, staleTimer: null,
       w: null, wFirst: null, wKey: "", wOlder: [], wNext: null, wOlderBusy: false, resolving: false };
     s.funds = f;
-    f.w = lockable() ? (readIntent(s.account) ? intentView("") : formView("")) : { view: "nolocks" };
+    f.w = lockable() ? intentView("") : { view: "nolocks" };
     renderWithdraw(f);
     armStale(f);
     pollFunds();
@@ -1098,37 +1099,50 @@
     }
   }
 
+  class Unreadable extends Error {}
+
+  function stored(key) {
+    try {
+      return localStorage.getItem(key);
+    } catch (e) {
+      throw new Unreadable();
+    }
+  }
+
   function readIntent(account) {
+    const raw = stored(intentKey(account));
+    if (raw === null) return null;
     let v;
     try {
-      v = JSON.parse(localStorage.getItem(intentKey(account)));
+      v = JSON.parse(raw);
     } catch (e) {
-      return null;
+      throw new Unreadable();
     }
     if (!v || !Number.isSafeInteger(v.client_id) || v.client_id <= 0 || v.asset !== FUNDS_ASSET || v.network !== FUNDS_NETWORK
-      || typeof v.to !== "string" || typeof v.amount !== "string") return null;
+      || typeof v.to !== "string" || typeof v.amount !== "string") throw new Unreadable();
     return { client_id: v.client_id, asset: v.asset, network: v.network, to: v.to, amount: v.amount };
   }
 
   function readGen(account) {
-    try {
-      const n = Number(localStorage.getItem(genKey(account)));
-      return Number.isSafeInteger(n) && n >= 0 ? n : 0;
-    } catch (e) {
-      return 0;
-    }
+    const raw = stored(genKey(account));
+    if (raw === null) return 0;
+    const n = Number(raw);
+    if (raw === "" || !Number.isSafeInteger(n) || n < 0) throw new Unreadable();
+    return n;
   }
 
   function storeIntent(account, intent) {
+    const g = readGen(account);
     localStorage.setItem(intentKey(account), JSON.stringify(intent));
-    localStorage.setItem(genKey(account), String(readGen(account) + 1));
+    localStorage.setItem(genKey(account), String(g + 1));
   }
 
   function clearIntent(account, clientId) {
     const now = readIntent(account);
     if (!now || now.client_id !== clientId) return true;
+    const g = readGen(account);
     try {
-      localStorage.setItem(genKey(account), String(readGen(account) + 1));
+      localStorage.setItem(genKey(account), String(g + 1));
       localStorage.removeItem(intentKey(account));
     } catch (e) {
       return false;
@@ -1136,12 +1150,26 @@
     return true;
   }
 
+  function unread(f, e) {
+    if (!(e instanceof Unreadable)) throw e;
+    if (f && s.funds === f) {
+      f.w = { view: "unread" };
+      renderWithdraw(f);
+    }
+  }
+
   function formView(note, typed) {
     return { view: "form", note: note || "", to: (typed && typed.to) || "", amount: (typed && typed.amount) || "" };
   }
 
   function intentView(note) {
-    const intent = readIntent(s.account);
+    let intent;
+    try {
+      intent = readIntent(s.account);
+    } catch (e) {
+      if (!(e instanceof Unreadable)) throw e;
+      return { view: "unread" };
+    }
     return intent ? { view: "intent", note: note || "", client_id: intent.client_id } : formView(note);
   }
 
@@ -1165,6 +1193,10 @@
       box.replaceChildren(el("p", { text: NO_LOCKS }));
       return;
     }
+    if (w.view === "unread") {
+      box.replaceChildren(el("p", { text: W_UNREADABLE }));
+      return;
+    }
     if (w.view === "confirm") {
       const tick = el("input", { type: "checkbox", id: "w-tick", name: "w-tick" });
       const sendButton = el("button", { type: "button", text: "Send withdrawal", disabled: "", on: { click: () => once(() => sendWithdrawal(f, w, tick)) } });
@@ -1184,7 +1216,12 @@
       return;
     }
     if (w.view === "intent") {
-      const intent = readIntent(s.account);
+      let intent;
+      try {
+        intent = readIntent(s.account);
+      } catch (e) {
+        return unread(f, e);
+      }
       if (intent) {
         box.replaceChildren(el("p", { text: `Your withdrawal may or may not have been taken: ${intent.amount} BTC to ${intent.to}.` }),
           ...(w.note ? [el("p", { text: w.note })] : []),
@@ -1216,8 +1253,13 @@
   }
 
   function syncWithdraw(f) {
-    if (!f || s.funds !== f || !f.w || f.w.view === "nolocks" || f.w.view === "confirm") return;
-    const intent = readIntent(s.account);
+    if (!f || s.funds !== f || !f.w || f.w.view === "nolocks" || f.w.view === "unread" || f.w.view === "confirm") return;
+    let intent;
+    try {
+      intent = readIntent(s.account);
+    } catch (e) {
+      return unread(f, e);
+    }
     if (intent && (f.w.view !== "intent" || f.w.client_id !== intent.client_id)) {
       showIntent(f, "");
       return;
@@ -1230,6 +1272,14 @@
   }
 
   async function reviewWithdrawal(f) {
+    try {
+      await reviewing(f);
+    } catch (e) {
+      unread(f, e);
+    }
+  }
+
+  async function reviewing(f) {
     const mine = s;
     const start = f.w;
     if (s.funds !== f || !start || start.view !== "form") return;
@@ -1284,35 +1334,38 @@
   async function sendWithdrawal(f, w, tick) {
     const mine = s;
     if (s.funds !== f || f.w !== w || !tick.checked) return;
-    await navigator.locks.request(LOCK, async () => {
-      const open = () => s === mine && s.funds === f && !s.leaving && f.w === w && tick.checked;
-      if (!open()) return;
-      if (!(await sameAccount(mine)) || !open()) return;
-      const account = mine.account;
-      if (readIntent(account)) return showIntent(f, "");
-      if (readGen(account) !== w.g) {
-        f.w = formView(W_CHANGED, w.typed);
-        renderWithdraw(f);
-        return;
-      }
-      const id = drawId();
-      if (id === null) {
-        f.w = formView("no free withdrawal id could be drawn; try again", w.typed);
-        renderWithdraw(f);
-        return;
-      }
-      const intent = { client_id: id, asset: FUNDS_ASSET, network: FUNDS_NETWORK, to: w.to, amount: w.amount };
-      try {
-        storeIntent(account, intent);
-      } catch (e) {
-        f.w = { view: "nolocks" };
-        renderWithdraw(f);
-        return;
-      }
-      showIntent(f, "");
-      const out = await settle(mine, guarded("POST", "/v1/withdrawals", { ...intent, expect_account: account }));
-      await afterAnswer(mine, f, intent, out, true);
-    });
+    await navigator.locks.request(LOCK, () => sending(mine, f, w, tick).catch((e) => unread(f, e)));
+  }
+
+  async function sending(mine, f, w, tick) {
+    const open = () => s === mine && s.funds === f && !s.leaving && f.w === w && tick.checked;
+    if (!open()) return;
+    if (!(await sameAccount(mine)) || !open()) return;
+    const account = mine.account;
+    if (readIntent(account)) return showIntent(f, "");
+    if (readGen(account) !== w.g) {
+      f.w = formView(W_CHANGED, w.typed);
+      renderWithdraw(f);
+      return;
+    }
+    const id = drawId();
+    if (id === null) {
+      f.w = formView("no free withdrawal id could be drawn; try again", w.typed);
+      renderWithdraw(f);
+      return;
+    }
+    const intent = { client_id: id, asset: FUNDS_ASSET, network: FUNDS_NETWORK, to: w.to, amount: w.amount };
+    try {
+      storeIntent(account, intent);
+    } catch (e) {
+      if (e instanceof Unreadable) throw e;
+      f.w = { view: "nolocks" };
+      renderWithdraw(f);
+      return;
+    }
+    showIntent(f, "");
+    const out = await settle(mine, guarded("POST", "/v1/withdrawals", { ...intent, expect_account: account }));
+    await afterAnswer(mine, f, intent, out, true);
   }
 
   async function sameAccount(mine) {
@@ -1331,19 +1384,21 @@
 
   async function checkIntent(f) {
     const mine = s;
-    await navigator.locks.request(LOCK, async () => {
-      if (s !== mine || s.funds !== f || s.leaving) return;
-      if (!(await sameAccount(mine)) || s.funds !== f || s.leaving) return;
-      const intent = readIntent(mine.account);
-      if (!intent) {
-        f.w = formView(W_NOTHING);
-        renderWithdraw(f);
-        return;
-      }
-      showIntent(f, "");
-      const out = await settle(mine, guarded("POST", "/v1/withdrawals", { ...intent, expect_account: mine.account }));
-      await afterAnswer(mine, f, intent, out, false);
-    });
+    await navigator.locks.request(LOCK, () => checking(mine, f).catch((e) => unread(f, e)));
+  }
+
+  async function checking(mine, f) {
+    if (s !== mine || s.funds !== f || s.leaving) return;
+    if (!(await sameAccount(mine)) || s.funds !== f || s.leaving) return;
+    const intent = readIntent(mine.account);
+    if (!intent) {
+      f.w = formView(W_NOTHING);
+      renderWithdraw(f);
+      return;
+    }
+    showIntent(f, "");
+    const out = await settle(mine, guarded("POST", "/v1/withdrawals", { ...intent, expect_account: mine.account }));
+    await afterAnswer(mine, f, intent, out, false);
   }
 
   async function afterAnswer(mine, f, intent, out, first) {
@@ -1380,12 +1435,21 @@
   }
 
   function resolveFromHistory(mine, f) {
-    const intent = lockable() ? readIntent(mine.account) : null;
+    let intent = null;
+    try {
+      intent = lockable() ? readIntent(mine.account) : null;
+    } catch (e) {
+      return unread(f, e);
+    }
     if (!intent || f.resolving || !(f.wFirst || []).some((x) => x && x.client_id === intent.client_id)) return;
     f.resolving = true;
     navigator.locks.request(LOCK, async () => {
       if (s !== mine || s.funds !== f || s.leaving) return;
-      clearIntent(mine.account, intent.client_id);
+      try {
+        clearIntent(mine.account, intent.client_id);
+      } catch (e) {
+        return unread(f, e);
+      }
       syncWithdraw(f);
     }).catch(() => {}).finally(() => {
       f.resolving = false;
