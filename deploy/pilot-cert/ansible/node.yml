@@ -25,6 +25,7 @@
       register: imds_token
       check_mode: false
       changed_when: false
+      tags: [always]
 
     - name: The instance id the metadata gives
       ansible.builtin.uri:
@@ -36,6 +37,7 @@
       register: imds_id
       check_mode: false
       changed_when: false
+      tags: [always]
 
     - name: This host is the certification custody instance this module's Terraform output names, and not the mainnet node's
       ansible.builtin.assert:
@@ -46,6 +48,7 @@
           - imds_id.content | trim == cert_instance_id
           - imds_id.content | trim != mainnet_instance_id
         fail_msg: "refused before any change: this host's instance metadata names {{ imds_id.content | trim }}, the expected certification instance is {{ cert_instance_id }} (the outputs of deploy/pilot-cert/terraform, which deploy/pilot-cert/play.sh passes), and the mainnet instance {{ mainnet_instance_id }} is never a target"
+      tags: [always]
 
     - name: The package lists are fresh
       ansible.builtin.apt:

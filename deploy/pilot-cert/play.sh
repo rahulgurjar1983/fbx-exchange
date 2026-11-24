@@ -4,6 +4,11 @@ shopt -s inherit_errexit
 umask 077
 usage="usage: deploy/pilot-cert/play.sh <commit> [--check]"
 [ "$#" = 1 ] || { [ "$#" = 2 ] && [ "$2" = --check ]; } || { echo "$usage" >&2; exit 2; }
+for variable in $(compgen -e); do
+  case "$variable" in
+    ANSIBLE_*) echo "refused: $variable is set; play.sh takes no Ansible settings from the environment, unset it" >&2; exit 2 ;;
+  esac
+done
 for tool in ansible-playbook aws cut date git mktemp readlink sha256sum ssh tee terraform; do command -v "$tool" >/dev/null || { echo "$tool is required" >&2; exit 1; }; done
 smp_version=1.2.896.0
 smp_url="https://s3.amazonaws.com/session-manager-downloads/plugin/$smp_version/ubuntu_64bit/session-manager-plugin.deb"
@@ -18,6 +23,8 @@ commit="$1"
 shift
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 here="$(cd "$(dirname "$0")" && pwd)"
+cfg="$here/ansible/ansible.cfg"
+[ -f "$cfg" ] || { echo "$cfg is missing" >&2; exit 1; }
 pilot_account=688090942172
 mainnet_instance=i-011bee10bcf21df2a
 cert_name=fbx-pilot-cert-custody
@@ -45,9 +52,10 @@ FBX_TRY_SSH_PROXY="$proxy" "$root/deploy/aws/host-key.sh" "$instance" "$instance
 inventory="$(mktemp)"
 trap 'rm -f "$inventory"' EXIT
 printf '[cert_custody]\n%s ansible_user=ubuntu\n' "$instance" > "$inventory"
-export ANSIBLE_PRIVATE_KEY_FILE="$config/pilot-cert-ssh"
-export ANSIBLE_SSH_ARGS="-o UserKnownHostsFile=$known -o StrictHostKeyChecking=yes -o ControlMaster=auto -o ControlPersist=120s -o ProxyCommand=\"$proxy\""
-export ANSIBLE_PIPELINING=True
-export ANSIBLE_HOST_KEY_CHECKING=True
-ansible-playbook -i "$inventory" "$here/ansible/node.yml" -e "{\"data_volume_id\":\"$volume\",\"cert_instance_id\":\"$instance\"}" "$@" 2>&1 | tee "$config/pilot-cert-ansible-$(date -u +%Y%m%dT%H%M%SZ).log"
+play=(env -i PATH="$PATH" HOME="$HOME" LANG=C.UTF-8 ANSIBLE_CONFIG="$cfg" ANSIBLE_PRIVATE_KEY_FILE="$config/pilot-cert-ssh"
+  ANSIBLE_SSH_ARGS="-o UserKnownHostsFile=$known -o StrictHostKeyChecking=yes -o ControlMaster=auto -o ControlPersist=120s -o ProxyCommand=\"$proxy\"")
+for variable in AWS_PROFILE AWS_REGION AWS_DEFAULT_REGION AWS_CONFIG_FILE AWS_SHARED_CREDENTIALS_FILE AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN; do
+  [ -z "${!variable+set}" ] || play+=("$variable=${!variable}")
+done
+"${play[@]}" ansible-playbook -i "$inventory" "$here/ansible/node.yml" -e "{\"data_volume_id\":\"$volume\",\"cert_instance_id\":\"$instance\"}" "$@" 2>&1 | tee "$config/pilot-cert-ansible-$(date -u +%Y%m%dT%H%M%SZ).log"
 exit "${PIPESTATUS[0]}"
