@@ -123,7 +123,8 @@ than shown." "Show older" follows `next`.
   not a Bitcoin testnet4 address." / "This is a real-bitcoin address. Only testnet4 addresses are
   taken here." / "The amount must be a number of BTC with at most 8 decimal places." / "The amount
   is below the minimum of 0.0001 BTC." / "The amount is more than your available 0.0001 BTC." /
-  "Your balance is not current; wait for it to update." (rule 4)
+  "Your balance is not current; wait for it to update." (rule 4). A failed read of `/v1/withdrawals` for rule 8
+  sends nothing: "Your withdrawals could not be read; review again."
 - **Confirmation** replaces the form: "Send 0.0003 BTC on Bitcoin testnet4 to tb1p…? Fee: none.
   This cannot be undone once it is sent." Then: "This page cannot tell a testnet4 address from a
   testnet3 or signet one. Coins sent to the wrong test network are lost." A tick box, "This address
@@ -210,7 +211,12 @@ current."
       abandoned, the intent is kept, and the inherited `request` (`app.js:128`), which never
       settles then, is raced against a session-change promise so the lock is still released.
    6. **While an intent is stored** there is no Review, only "Check". Each tab re-reads the key on a
-      `storage` event and after a reload. Sign-out keeps it; the same account then sees "Check".
+      `storage` event and after a reload. Sign-out keeps it; the same account then sees "Check". A
+      confirmation already open in another tab stays open (a `storage` event can arrive after its
+      click); its Send then meets 2(a) or 2(b). A 2xx answer to Send or Check reads the first page of
+      `/v1/withdrawals` inside the same lock and clears by 4(a) when it lists the `client_id`; a tab
+      whose shown intent is cleared elsewhere shows "Withdrawal requested (number 54)." and "Done" when
+      its history lists it, else the form.
    7. **Fail closed.** Without `navigator.locks` there is no withdrawal form: "This browser cannot
       make withdrawals safely here; use a current Chrome, Edge, Firefox or Safari."
    8. **Second guard.** Review first reads `/v1/withdrawals`. If a `requested`, `sending` or
