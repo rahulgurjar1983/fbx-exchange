@@ -947,7 +947,7 @@ def two_attempts(t):
 
 def cancels(t):
     page = t.page
-    pace(t, 4)
+    pace(t, 5)
     held = lambda: page.request.get("/v1/balance").json()["btc_held"]
     confirm(page, DESTS[4], "0.0001")
     taken(t, page, send(page))
@@ -964,6 +964,18 @@ def cancels(t):
     requested(t, page)
     lost_id = listed(page)[0]["id"]
     cancel_path = re.compile(rf".*/v1/withdrawals/{lost_id}$")
+    outcome = funds(page).get_by_text("Outcome unknown: reading your withdrawals; the cancel is not sent again.", exact=True)
+    page.route(cancel_path, lambda route: route.fulfill(status=503, headers=NO_STORE, json={"code": "unavailable", "message": "unavailable"}))
+    try:
+        b.write(page, wrow(page, lost_id).get_by_role("button", name="Cancel"))
+        expect(outcome).to_be_visible()
+        state = next(w for w in listed(page) if w["id"] == lost_id)["state"]
+        if state != "requested":
+            b.fail(f"a cancel answered 503 left the withdrawal {state}, not requested")
+        expect(wrow(page, lost_id)).to_contain_text("Requested: waiting to be sent.")
+        expect(wrow(page, lost_id).get_by_role("button", name="Cancel")).to_be_visible()
+    finally:
+        page.unroute(cancel_path)
 
     fetched = []
 
@@ -974,17 +986,21 @@ def cancels(t):
     page.route(cancel_path, lose)
     try:
         b.write(page, wrow(page, lost_id).get_by_role("button", name="Cancel"))
-        expect(funds(page).get_by_text("Outcome unknown: reading your withdrawals; the cancel is not sent again.", exact=True)).to_be_visible()
+        deadline = time.monotonic() + 30
+        while not fetched:
+            if time.monotonic() > deadline:
+                b.fail("the second cancel never reached the exchange")
+            page.wait_for_timeout(50)
+        expect(outcome).to_be_visible()
         state = next(w for w in listed(page) if w["id"] == lost_id)["state"]
-        if (fetched, state) != ([200], "cancelled") and fetched[:1] == [200]:
-            b.fail(f"the lost cancel was answered {fetched} but the withdrawal is {state}")
-        words = "Cancelled: the amount is back in your available balance." if state == "cancelled" else "Requested: waiting to be sent."
-        expect(wrow(page, lost_id)).to_contain_text(words)
+        if (fetched, state) != ([200], "cancelled"):
+            b.fail(f"the lost cancel was answered {fetched} and the withdrawal is {state}, not [200] and cancelled")
+        expect(wrow(page, lost_id)).to_contain_text("Cancelled: the amount is back in your available balance.")
     finally:
         page.unroute(cancel_path)
     sent = [r for r in t.run.requests if r.method == "DELETE" and r.url == f"{b.BASE}/v1/withdrawals/{lost_id}"]
-    if len(sent) != 1:
-        b.fail(f"a lost cancel was sent {len(sent)} times, not once")
+    if len(sent) != 2:
+        b.fail(f"two cancel presses sent {len(sent)} cancels; an unknown or lost cancel is never sent again by the page")
 
 
 def held_answer_clear(t):
