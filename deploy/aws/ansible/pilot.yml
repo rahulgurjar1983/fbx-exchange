@@ -85,6 +85,7 @@
         - { src: "{{ aws }}/compose.cert.yaml", dest: compose.cert.yaml }
         - { src: "{{ aws }}/compose.pilot.yaml", dest: compose.pilot.yaml }
         - { src: "{{ aws }}/compose.pilot-identity.yaml", dest: compose.pilot-identity.yaml }
+        - { src: "{{ aws }}/compose.pilot-custody.yaml", dest: compose.pilot-custody.yaml }
       notify: Restart the stack
 
     - name: The pilot's site file
@@ -99,6 +100,51 @@
         src: "{{ aws }}/fbx-pilot.service"
         dest: /etc/systemd/system/fbx-pilot.service
         mode: "0644"
+      notify: Restart the stack
+
+    - name: The custody listeners' settings are well formed
+      ansible.builtin.assert:
+        that:
+          - invites_enforced | default(true) | bool
+          - custody_listeners.private_ip is string and custody_listeners.private_ip is match('^172[.]31[.]([0-9]{1,3}[.])[0-9]{1,3}$')
+          - custody_listeners.custody_leaf_keys is string and custody_listeners.custody_leaf_keys is match('^[0-9a-f]{64}(,[0-9a-f]{64})*$')
+          - custody_listeners.operator_leaf_keys is string and custody_listeners.operator_leaf_keys is match('^[0-9a-f]{64}(,[0-9a-f]{64})*$')
+        fail_msg: "custody_listeners needs private_ip (the exchange host's 172.31 address) and custody_leaf_keys and operator_leaf_keys (comma-separated SHA-256 hex), and refuses invites_enforced=false"
+        quiet: true
+      when: custody_listeners is defined
+
+    - name: The custody listeners' settings
+      ansible.builtin.copy:
+        dest: /opt/fbx/custody.env
+        content: |
+          FBX_PRIVATE_IP={{ custody_listeners.private_ip }}
+          FBX_CUSTODY_LEAF_KEYS={{ custody_listeners.custody_leaf_keys }}
+          FBX_OPERATOR_LEAF_KEYS={{ custody_listeners.operator_leaf_keys }}
+        mode: "0644"
+      when: custody_listeners is defined
+      notify: Restart the stack
+
+    - name: The custody overlay in the stack's unit
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/fbx-pilot.service.d/custody-listeners.conf
+        content: |
+          [Service]
+          EnvironmentFile=/opt/fbx/custody.env
+          ExecStart=
+          ExecStart=/usr/bin/docker compose -p fbx {{ custody_files }} up -d --no-build --remove-orphans
+          ExecStop=
+          ExecStop=/usr/bin/docker compose -p fbx {{ custody_files }} down
+        mode: "0644"
+      vars:
+        custody_files: "-f compose.yaml -f compose.identity.yaml -f compose.invites.yaml -f compose.cert.yaml -f compose.pilot.yaml -f compose.pilot-identity.yaml -f compose.pilot-custody.yaml"
+      when: custody_listeners is defined
+      notify: Restart the stack
+
+    - name: No custody overlay without custody_listeners
+      ansible.builtin.file:
+        path: /etc/systemd/system/fbx-pilot.service.d/custody-listeners.conf
+        state: absent
+      when: custody_listeners is not defined
       notify: Restart the stack
 
     - name: Containers the pilot stack does not run
