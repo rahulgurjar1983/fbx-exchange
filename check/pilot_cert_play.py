@@ -157,9 +157,9 @@ class Host:
             fail("the test's instance metadata answer did not start")
         self.sh("printf '[cert_custody]\\nlocalhost ansible_connection=local ansible_python_interpreter=/usr/bin/python3\\n' > /etc/fbx-test/inventory")
 
-    def disk(self, label, links, fs_label=None, serial_short=None):
+    def disk(self, label, links, fs_label=None, serial_short=None, size="96M"):
         label = re.sub(r"[^a-z0-9]+", "-", label)
-        self.sh(f"truncate -s 96M /var/lib/fbx-test/{label}.img")
+        self.sh(f"truncate -s {size} /var/lib/fbx-test/{label}.img")
         loop = self.sh(f"n=$(losetup -f) && {{ [ -e \"$n\" ] || mknod -m 0660 \"$n\" b 7 \"${{n#/dev/loop}}\"; }} && losetup --show \"$n\" /var/lib/fbx-test/{label}.img").stdout.strip()
         if not re.fullmatch(r"/dev/loop\d+", loop):
             fail(f"losetup gave {loop!r}")

@@ -61,6 +61,7 @@ class Tip(http.server.BaseHTTPRequestHandler):
 
 http.server.HTTPServer(("127.0.0.1", 18480), Tip).serve_forever()
 """
+NODE_FREE_BYTES = 256 * 1024 * 1024
 LEASE_BOUND_S = 90
 RESTART_S = 30
 BOUND_S = 120
@@ -199,11 +200,14 @@ def gateway(network):
 
 def node(box):
     v = host_play.volume(9)
-    box.host.disk("service-node", [f"disk/by-id/nvme-Amazon_Elastic_Block_Store_{host_play.serial(v)}"], serial_short=host_play.serial(v))
+    box.host.disk("service-node", [f"disk/by-id/nvme-Amazon_Elastic_Block_Store_{host_play.serial(v)}"], serial_short=host_play.serial(v), size="1G")
     rc, out = box.host.play(v, [host_play.INSTANCE])
     if rc != 0:
         fail(f"the node play exited {rc}: {out[-1500:]}")
     box.put(f"{MOUNT}/bitcoin.conf", REGTEST_CONF, mode="0400", owner=NODE_USER)
+    free = int(box.sh(f"df -B1 --output=avail {MOUNT} | tail -n 1").stdout)
+    if free < NODE_FREE_BYTES:
+        fail(f"{MOUNT} has {free} bytes free, under the {NODE_FREE_BYTES} a regtest start needs (Core's 50 MiB floor and a 16 MiB block file, spike 21)")
     started = time.monotonic()
     box.sh("systemctl restart bitcoind-testnet4")
     restarted = time.monotonic() - started
