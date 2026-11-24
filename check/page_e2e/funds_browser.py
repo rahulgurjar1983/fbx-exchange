@@ -2211,8 +2211,8 @@ CHECKS = [
     ("an_unresolved_intent_survives_sign_out_and_shows_only_to_its_account", only_its_account),
     ("sign_out_with_a_held_answer_releases_the_lock_for_other_tabs", sign_out_held),
     ("hostile_values_render_as_text_only", hostile),
-    ("limit_after_a_cancel_paused_after_a_shortage_and_rate_show_their_words", limit_and_rate_and_paused),
     ("an_older_withdrawals_page_of_another_account_is_not_shown", older_other_account),
+    ("limit_after_a_cancel_paused_after_a_shortage_and_rate_show_their_words", limit_and_rate_and_paused),
 ]
 
 
