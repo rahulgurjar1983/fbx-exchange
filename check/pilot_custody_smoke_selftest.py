@@ -9,10 +9,6 @@ ANSWERS = ROOT / "check" / "fixtures" / "pilot_custody_smoke_answers.json"
 results = []
 
 
-def check(number, name, problems):
-    results.append((number, name, problems))
-
-
 def expect(problems, number, got, want):
     if want.startswith("PASS"):
         if got != want:
@@ -21,47 +17,64 @@ def expect(problems, number, got, want):
         problems.append(f"the break gives {got!r}, not {want!r}")
 
 
-def main():
-    if not SMOKE.is_file():
-        sys.exit(f"FAIL: {SMOKE.relative_to(ROOT)} is missing")
-    sys.path.insert(0, str(ROOT / "check"))
-    import pilot_custody_smoke as s
+def periodic(start, end):
+    return [(t, "lease held") for t in range(start, end, 60)]
 
-    a = json.loads(ANSWERS.read_text())
-    passed = {n: f"PASS {n} {name}" for n, name in s.NAMES.items()}
 
-    p = []
+def e1(s, a, passed, p):
     labels = a["getaddressesbylabel_house"]
-    expect(p, "E.1", s.line("E.1", s.house(labels, a["house_address"])), passed["E.1"])
+    expect(p, "E.1", s.line("E.1", s.house(labels, a["rail_state"])), passed["E.1"])
     two = {**labels, a["deposit_address"]: {"purpose": "receive"}}
-    expect(p, "E.1", s.line("E.1", s.house(two, a["house_address"])), "FAIL E.1: 2 house addresses")
-    expect(p, "E.1", s.line("E.1", s.house(labels, a["deposit_address"])), "FAIL E.1")
-    check("E.1", s.NAMES["E.1"], p)
+    expect(p, "E.1", s.line("E.1", s.house(two, a["rail_state"])), "FAIL E.1: 2 house addresses")
+    other = copy.deepcopy(a["rail_state"])
+    other["house"]["address"] = a["deposit_address"]
+    expect(p, "E.1", s.line("E.1", s.house(labels, other)), "FAIL E.1")
+    unset = dict(a["rail_state"], house=None)
+    expect(p, "E.1", s.line("E.1", s.house(labels, unset)), "FAIL E.1: the running journal has no house address")
 
-    p = []
+
+def e2(s, a, passed, p):
     expect(p, "E.2", s.line("E.2", s.deposit_ismine(a["getaddressinfo_deposit_custody"], a["deposit_address"])), passed["E.2"])
     expect(p, "E.2", s.line("E.2", s.deposit_ismine(a["getaddressinfo_deposit_other_wallet"], a["deposit_address"])), "FAIL E.2")
-    check("E.2", s.NAMES["E.2"], p)
 
-    p = []
+
+def e3(s, a, passed, p):
     deposit = a["gettransaction_deposit"]
     if s.sat(deposit["amount"]) != s.DEPOSIT_SAT:
         p.append(f"the recorded deposit is {s.sat(deposit['amount'])} sat, not {s.DEPOSIT_SAT}")
-    base = "0.00000000"
-    good = [{"at": 600 * c, "confirmations": c, "balance": base, "credits": 0} for c in range(6)]
-    good += [{"at": 3600, "confirmations": 6, "balance": base, "credits": 0}, {"at": 3720, "confirmations": 6, "balance": "0.00020000", "credits": 1}]
+    records = s.deposit_records(a["deposits"], deposit["txid"])
+    if records != [s.DEPOSIT_SAT]:
+        p.append(f"the recorded deposits answer gives {records} for the deposit, not [{s.DEPOSIT_SAT}]")
+    suspense = copy.deepcopy(a["deposits"])
+    suspense["deposits"][0].update(state="suspense", reason="over_limit")
+    if s.deposit_records(suspense, deposit["txid"]) != []:
+        p.append("a suspense record counts as a credit")
+    base = "130000"
+    good = [{"at": 600 * c, "confirmations": c, "balance": base, "credits": 0, "amount": None} for c in range(6)]
+    good += [{"at": 3600, "confirmations": 6, "balance": base, "credits": 0, "amount": None},
+             {"at": 3720, "confirmations": 6, "balance": "150000", "credits": 1, "amount": s.DEPOSIT_SAT}]
     expect(p, "E.3", s.line("E.3", s.credit(good, 3600)), passed["E.3"])
-    stopped = [dict(o, balance=base, credits=0) for o in good] + [{"at": 3600 + s.CREDIT_AFTER_SIXTH_S + 1, "confirmations": 7, "balance": base, "credits": 0}]
+    stopped = [dict(o, balance=base, credits=0, amount=None) for o in good] + [
+        {"at": 3600 + s.CREDIT_AFTER_SIXTH_S + 1, "confirmations": 7, "balance": base, "credits": 0, "amount": None}]
     expect(p, "E.3", s.line("E.3", s.credit(stopped, 3600)), "FAIL E.3: not credited")
     early = copy.deepcopy(good)
-    early[3].update(balance="0.00020000", credits=1)
+    early[3].update(balance="150000", credits=1, amount=s.DEPOSIT_SAT)
     expect(p, "E.3", s.line("E.3", s.credit(early, 3600)), "FAIL E.3")
     late = copy.deepcopy(good)
     late[-1]["at"] = 3600 + s.CREDIT_AFTER_SIXTH_S + 1
     expect(p, "E.3", s.line("E.3", s.credit(late, 3600)), "FAIL E.3")
-    check("E.3", s.NAMES["E.3"], p)
+    short = copy.deepcopy(good)
+    short[-1]["balance"] = "149000"
+    expect(p, "E.3", s.line("E.3", s.credit(short, 3600)), "FAIL E.3: the balance rose 19000 sat at the credit, not 20000")
+    nothing = copy.deepcopy(good)
+    nothing[-1]["balance"] = base
+    expect(p, "E.3", s.line("E.3", s.credit(nothing, 3600)), "FAIL E.3: the balance rose 0 sat at the credit, not 20000")
+    wrong = copy.deepcopy(good)
+    wrong[-1]["amount"] = 19000
+    expect(p, "E.3", s.line("E.3", s.credit(wrong, 3600)), "FAIL E.3: the credited record is 19000 sat, not 20000")
 
-    p = []
+
+def e4(s, a, passed, p):
     tx = a["gettransaction_withdrawal"]
     states = [{"at": 60, "state": "pending"}, {"at": 900, "state": "completed"}]
     expect(p, "E.4", s.line("E.4", s.withdrawal(states, 0, tx, a["ismine"], a["destination"], [], ["OK"])), passed["E.4"])
@@ -74,63 +87,110 @@ def main():
     over = copy.deepcopy(tx)
     over["fee"] = -0.00005001
     expect(p, "E.4", s.line("E.4", s.withdrawal(states, 0, over, a["ismine"], a["destination"], [], ["OK"])), "FAIL E.4")
-    stray = dict(a["ismine"])
-    stray = {k: (v if k == a["destination"] else False) for k, v in stray.items()}
+    stray = {k: (v if k == a["destination"] else False) for k, v in a["ismine"].items()}
     expect(p, "E.4", s.line("E.4", s.withdrawal(states, 0, tx, stray, a["destination"], [], ["OK"])), "FAIL E.4")
-    check("E.4", s.NAMES["E.4"], p)
 
-    p = []
-    lines = [(100, "lease held"), (1000, "lease lost"), (1040, "lease held")]
+
+def e5(s, a, passed, p):
+    lines = periodic(100, 1000) + [(1000, "lease lost"), (1040, "lease held")] + periodic(1100, 1400)
     expect(p, "E.5", s.line("E.5", s.restart_credit(lines, 990, 1)), passed["E.5"])
     expect(p, "E.5", s.line("E.5", s.restart_credit(lines, 990, 2)), "FAIL E.5: 2 credits")
     expect(p, "E.5", s.line("E.5", s.restart_credit(lines, 990, 0)), "FAIL E.5: 0 credits")
-    expect(p, "E.5", s.line("E.5", s.restart_credit([(1000, "lease lost"), (1000 + s.EXCHANGE_LEASE_BOUND_S + 1, "lease held")], 990, 1)), "FAIL E.5")
-    check("E.5", s.NAMES["E.5"], p)
+    slow = [(1000, "lease lost"), (1000 + s.EXCHANGE_LEASE_BOUND_S + 1, "lease held")]
+    expect(p, "E.5", s.line("E.5", s.restart_credit(slow, 990, 1)), "FAIL E.5")
+    late = periodic(100, 2000) + [(990 + s.EXCHANGE_LEASE_BOUND_S + 30, "lease lost"), (990 + s.EXCHANGE_LEASE_BOUND_S + 40, "lease held")]
+    expect(p, "E.5", s.line("E.5", s.restart_credit(sorted(late), 990, 1)), "FAIL E.5")
+    never = periodic(100, 2000)
+    expect(p, "E.5", s.line("E.5", s.restart_credit(never, 990, 1)), "FAIL E.5")
 
-    p = []
-    lines = [(2000, "lease standby"), (2020, "lease held")]
-    expect(p, "E.6", s.line("E.6", s.restart_send(lines, 1990, 1)), passed["E.6"])
-    expect(p, "E.6", s.line("E.6", s.restart_send(lines, 1990, 2)), "FAIL E.6: 2 sends")
-    check("E.6", s.NAMES["E.6"], p)
 
-    p = []
+def e6(s, a, passed, p):
+    states = [{"at": 1980, "state": "requested"}, {"at": 1985, "state": "sending"}, {"at": 2030, "state": "in_flight"}, {"at": 2400, "state": "completed"}]
+    lines = periodic(1000, 1990) + [(2000, "lease standby"), (2020, "lease held")] + periodic(2080, 2400)
+    expect(p, "E.6", s.line("E.6", s.restart_send(lines, 1990, 1, states)), passed["E.6"])
+    expect(p, "E.6", s.line("E.6", s.restart_send(lines, 1990, 2, states)), "FAIL E.6: 2 sends")
+    fast = [{"at": 1980, "state": "requested"}, {"at": 1981, "state": "in_flight"}, {"at": 1990, "state": "completed"}]
+    expect(p, "E.6", s.line("E.6", s.restart_send(lines, None, 1, fast)), "FAIL E.6: missed the prepared state")
+    after = [{"at": 1980, "state": "sending"}, {"at": 1985, "state": "completed"}]
+    expect(p, "E.6", s.line("E.6", s.restart_send(lines, 1990, 1, after)), "FAIL E.6: missed the prepared state")
+    early = [{"at": 1980, "state": "requested"}, {"at": 2030, "state": "sending"}]
+    expect(p, "E.6", s.line("E.6", s.restart_send(lines, 1990, 1, early)), "FAIL E.6: missed the prepared state")
+    late = periodic(1000, 2400) + [(1990 + s.CUSTODY_LEASE_BOUND_S + 5, "lease standby"), (1990 + s.CUSTODY_LEASE_BOUND_S + 10, "lease held")]
+    expect(p, "E.6", s.line("E.6", s.restart_send(sorted(late), 1990, 1, states)), "FAIL E.6")
+
+
+def e7(s, a, passed, p):
     lines = [(3010, "page rail=BTC/bitcoin-testnet4 cause=node detail=getblockchaininfo: connection refused"), (3100, "lease held")]
     health = [{"at": 3060, "healthy": 0, "cause": "node"}, {"at": 3300, "healthy": 1, "cert_days": 360}]
     expect(p, "E.7", s.line("E.7", s.node_restart(lines, 3000, ["ALARM", "OK"], health)), passed["E.7"])
     expect(p, "E.7", s.line("E.7", s.node_restart([(3100, "lease held")], 3000, ["OK"], health)), "FAIL E.7: no page")
     expect(p, "E.7", s.line("E.7", s.node_restart(lines, 3000, ["ALARM"], health[:1])), "FAIL E.7")
-    check("E.7", s.NAMES["E.7"], p)
+    late = [(3000 + s.NODE_PAGE_BOUND_S + 1, "page rail=BTC/bitcoin-testnet4 cause=node detail=getblockchaininfo: connection refused")]
+    expect(p, "E.7", s.line("E.7", s.node_restart(late, 3000, ["ALARM", "OK"], health)), "FAIL E.7")
 
-    p = []
+
+def e8(s, a, passed, p):
+    tx = a["gettransaction_withdrawal"]
     end = s.sat(a["getbalances"]["mine"]["trusted"])
     fee = -s.sat(tx["fee"])
     start = end - (s.DEPOSIT_SAT - s.WITHDRAW_SAT - fee)
-    expect(p, "E.8", s.line("E.8", s.reconciliation([], start, end, s.DEPOSIT_SAT, s.WITHDRAW_SAT, fee)), passed["E.8"])
-    expect(p, "E.8", s.line("E.8", s.reconciliation([], start, end - 141, s.DEPOSIT_SAT, s.WITHDRAW_SAT, fee)), "FAIL E.8")
-    expect(p, "E.8", s.line("E.8", s.reconciliation([{"rail": "BTC/bitcoin-testnet4", "difference": "-141"}], start, end, s.DEPOSIT_SAT,
-                                                     s.WITHDRAW_SAT, fee)), "FAIL E.8")
-    check("E.8", s.NAMES["E.8"], p)
+    last = s.last_transaction_at([a["gettransaction_deposit"], tx])
+    if last != tx["blocktime"]:
+        p.append(f"the recorded transactions' last time is {last}, not the withdrawal's blocktime {tx['blocktime']}")
+    clean = {"at": last + 60, "differences": []}
+    expect(p, "E.8", s.line("E.8", s.reconciliation(clean, last, start, end, s.DEPOSIT_SAT, s.WITHDRAW_SAT, fee)), passed["E.8"])
+    expect(p, "E.8", s.line("E.8", s.reconciliation(clean, last, start, end - 141, s.DEPOSIT_SAT, s.WITHDRAW_SAT, fee)), "FAIL E.8")
+    shows = {"at": last + 60, "differences": [{"rail": "BTC/bitcoin-testnet4", "difference": "-141"}]}
+    expect(p, "E.8", s.line("E.8", s.reconciliation(shows, last, start, end, s.DEPOSIT_SAT, s.WITHDRAW_SAT, fee)), "FAIL E.8")
+    stale = {"at": last - 1, "differences": []}
+    expect(p, "E.8", s.line("E.8", s.reconciliation(stale, last, start, end, s.DEPOSIT_SAT, s.WITHDRAW_SAT, fee)),
+           f"FAIL E.8: the reconciliation record was made at {last - 1}, not after the run's last transaction at {last}")
+    expect(p, "E.8", s.line("E.8", s.reconciliation([], last, start, end, s.DEPOSIT_SAT, s.WITHDRAW_SAT, fee)), "FAIL E.8")
+    expect(p, "E.8", s.line("E.8", s.reconciliation({"differences": []}, last, start, end, s.DEPOSIT_SAT, s.WITHDRAW_SAT, fee)), "FAIL E.8")
 
-    p = []
+
+def e9(s, a, passed, p):
     groups, cert = a["describe_security_groups"], a["cert_group"]
     expect(p, "E.9", s.line("E.9", s.network(dict(s.PROBES), groups, cert)), passed["E.9"])
-    opened = copy.deepcopy(groups)
-    exchange = next(g for g in opened["SecurityGroups"] if g["GroupId"] == s.EXCHANGE_GROUP)
-    exchange["IpPermissions"].append({"IpProtocol": "tcp", "FromPort": 9443, "ToPort": 9443, "IpRanges": [{"CidrIp": "192.0.2.1/32"}],
-                                      "Ipv6Ranges": [], "PrefixListIds": [], "UserIdGroupPairs": []})
-    expect(p, "E.9", s.line("E.9", s.network(dict(s.PROBES), opened, cert)), "FAIL E.9")
+    for rule in ({"IpProtocol": "tcp", "FromPort": 9443, "ToPort": 9443, "IpRanges": [{"CidrIp": "192.0.2.1/32"}], "UserIdGroupPairs": []},
+                 {"IpProtocol": "tcp", "FromPort": 9000, "ToPort": 9999, "IpRanges": [], "UserIdGroupPairs": [{"GroupId": "sg-0aaaaaaaaaaaaaaaa"}]},
+                 {"IpProtocol": "6", "FromPort": 9444, "ToPort": 10000, "IpRanges": [{"CidrIp": "10.0.0.0/8"}], "UserIdGroupPairs": []},
+                 {"IpProtocol": "-1", "IpRanges": [], "UserIdGroupPairs": [{"GroupId": "sg-0aaaaaaaaaaaaaaaa"}]}):
+        opened = copy.deepcopy(groups)
+        exchange = next(g for g in opened["SecurityGroups"] if g["GroupId"] == s.EXCHANGE_GROUP)
+        exchange["IpPermissions"].append({"Ipv6Ranges": [], "PrefixListIds": [], **rule})
+        got = s.line("E.9", s.network(dict(s.PROBES), opened, cert))
+        if not got.startswith("FAIL E.9: the exchange group has 2 rules reaching 9443 or 9444, not one"):
+            p.append(f"the added rule {rule} gives {got!r}, not 'FAIL E.9: the exchange group has 2 rules reaching 9443 or 9444, not one'")
     reached = dict(s.PROBES)
     reached["internet to the exchange's public address:9443"] = "connected"
     expect(p, "E.9", s.line("E.9", s.network(reached, groups, cert)), "FAIL E.9")
-    check("E.9", s.NAMES["E.9"], p)
 
-    p = []
+
+def e10(s, a, passed, p):
     expect(p, "E.10", s.line("E.10", s.mainnet(0, "PASS M.1 mainnet_node_never_targeted\n")), passed["E.10"])
     expect(p, "E.10", s.line("E.10", s.mainnet(1, "FAIL M.1: LaunchTime changed\n")), "FAIL E.10")
-    check("E.10", s.NAMES["E.10"], p)
+
+
+def main():
+    if not SMOKE.is_file():
+        sys.exit(f"FAIL: {SMOKE.relative_to(ROOT)} is missing")
+    sys.path.insert(0, str(ROOT / "check"))
+    import pilot_custody_smoke as s
+
+    a = json.loads(ANSWERS.read_text())
+    passed = {n: f"PASS {n} {name}" for n, name in s.NAMES.items()}
+    for number, family in (("E.1", e1), ("E.2", e2), ("E.3", e3), ("E.4", e4), ("E.5", e5), ("E.6", e6), ("E.7", e7), ("E.8", e8),
+                           ("E.9", e9), ("E.10", e10)):
+        p = []
+        try:
+            family(s, a, passed, p)
+        except (AttributeError, KeyError, TypeError, ValueError) as e:
+            p.append(f"a judge could not take the answers: {type(e).__name__}: {e}")
+        results.append((number, s.NAMES[number], p))
 
     failed = 0
-    for number, name, problems in sorted(results, key=lambda r: int(r[0].split(".")[1])):
+    for number, name, problems in results:
         if problems:
             failed += 1
             print(f"FAIL {number} {name} self-test: {'; '.join(problems)}")
