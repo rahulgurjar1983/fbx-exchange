@@ -483,7 +483,7 @@ image, the local exchange test environment and a regtest node in place of testne
 | S5.8 | `health_is_zero_for_each_cause` (unit stopped; exchange gone; a stale lease line; node with `setnetworkactive false`; a stale tip from a stub explorer; a certificate 29 days from expiry) | `blocks = headers` alone |
 | S5.9 | `page_alarm_stays_ok_when_quiet_and_fires_on_a_page` (on mock data in `terraform test`, and live in slice 7) | missing data breaching |
 | S5.10 | `unlock_probe_fails_on_a_wrong_passphrase_and_leaves_the_wallet_locked` | no timer |
-| S5.11 | `rollback_touches_only_what_this_rollout_made` (`check/pilot_cert_rollout_selftest.py` on a container host: a unit, a file and a secret file present before W4 to W10 are left or restored byte for byte; a partial rerun does the same) | rollback by name |
+| S5.11 | `rollback_touches_only_what_this_rollout_made` (`check/pilot_cert_rollout_selftest.py` on a container host: a unit, a file and a secret file present before W4 to W10 are left or restored byte for byte; a partial rerun does the same; S5.11b-g: a cut journal, W6's play scope, a crash then another actor, a later edit, forged lines, `clean`, review round 3) | rollback by name; each round 3 rule removed alone |
 
 **Slice 6: the smoke** (`check/pilot_custody_smoke.py <origin>`, from the build machine). It uses
 plan 1x's smoke identities and a funder wallet `fbx-smoke-funder` on the testnet4 node (not
