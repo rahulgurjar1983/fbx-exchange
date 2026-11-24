@@ -228,6 +228,8 @@ def custody_play(box, custody_image, journal, check_mode=False):
 
 def s5_1(box, custody_image, offset):
     problems = []
+    if not box.lease_after(offset):
+        problems.append(f"no 'lease held' line in {LOG} within {LEASE_BOUND_S} s of the start: {box.tail()}")
     if box.active() != "active":
         problems.append(f"fbx-custody is {box.active()!r}, not active: {box.tail()}")
     unit = box.sh("systemctl cat fbx-custody", check=False).stdout
@@ -240,8 +242,6 @@ def s5_1(box, custody_image, offset):
         got = json.loads(inspect.stdout)[0]
         if got["Config"]["Image"] != custody_image or got["Image"] != custody_image.rsplit("@", 1)[1]:
             problems.append(f"the container runs {got['Config']['Image']} ({got['Image']}), not {custody_image}")
-    if not box.lease_after(offset):
-        problems.append(f"no 'lease held' line in {LOG} within {LEASE_BOUND_S} s of the start: {box.tail()}")
     check("S5.1", "the_unit_starts_the_image_by_digest_and_says_lease_held", problems)
 
 
@@ -274,9 +274,9 @@ def s5_2(box):
     pid = got["State"]["Pid"]
     status = box.sh(f"cat /proc/{pid}/status", check=False).stdout
     fields = dict(line.split(":", 1) for line in status.splitlines() if ":" in line)
-    if fields.get("Uid", "").split() != [uid] * 4 or fields.get("Gid", "").split() != [gid] * 4 or fields.get("Groups", "").split() != [node_gid]:
+    if fields.get("Uid", "").split() != [uid] * 4 or fields.get("Gid", "").split() != [gid] * 4 or sorted(fields.get("Groups", "").split()) != sorted([gid, node_gid]):
         problems.append(f"the service process has Uid {fields.get('Uid')}, Gid {fields.get('Gid')}, Groups {fields.get('Groups')}, "
-                        f"not {uid}, {gid} and [{node_gid}]")
+                        f"not {uid}, {gid} and its own group with {node_gid} alone")
     for path in (PASSPHRASE, COOKIE, f"{TLS_DIR}/client.key"):
         if box.sh(f"docker exec fbx-custody sh -c 'cat {path} > /dev/null'", check=False).returncode != 0:
             problems.append(f"the container user cannot read {path}")
