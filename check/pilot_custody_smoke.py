@@ -38,6 +38,8 @@ POLL_S = 20
 PREPARED_POLL_S = 1
 PREPARED = "sending"
 SIDES = ("before_broadcast", "after_broadcast")
+ENDED = ("completed", "failed", "cancelled")
+START = "sudo -n systemctl start fbx-custody"
 LISTENERS = (9443, 9444)
 NAMES = {
     "E.1": "house_address_is_shown_and_journaled",
@@ -168,17 +170,54 @@ def broadcast_side(views):
         if set(view) != {"mempool", "wallet"}:
             return "unknown"
         found += [seen(view["mempool"]), seen(view["wallet"])]
-    if True in found:
-        return "after_broadcast"
-    return "before_broadcast" if all(f is False for f in found) else "unknown"
+    if None in found:
+        return "unknown"
+    return "after_broadcast" if True in found else "before_broadcast"
 
 
-def restart_send(lines, restarted, sends, side):
-    if restarted is None:
+def restart_during(host, withdrawal_id):
+    probe = {"side": "unknown", "state": None, "restarted": None, "problems": []}
+    try:
+        host.cert("sudo -n systemctl stop fbx-custody")
+        unit = host.cert("systemctl is-active fbx-custody || true")
+        if unit != "inactive":
+            raise RuntimeError(f"fbx-custody is {unit!r} after the stop, not inactive")
+        listed = host.custody_get(f"/internal/v1/withdrawals?rail={RAIL.replace('/', '%2F')}")
+        mine = [w for w in listed.get("withdrawals", []) if w.get("id") == withdrawal_id]
+        if len(mine) != 1:
+            raise RuntimeError(f"the journal lists {len(mine)} withdrawals with the id {withdrawal_id}, not one")
+        probe["state"] = mine[0].get("state")
+        txids = [a["txid"] for a in mine[0].get("attempts", []) if re.fullmatch(r"[0-9a-f]{64}", str(a.get("txid")))]
+        views = {}
+        for txid in txids:
+            views[txid] = {}
+            for what, call in (("mempool", f"getmempoolentry {txid}"), ("wallet", f"-rpcwallet={WALLET} gettransaction {txid}")):
+                said = host.cert(f"out=$(sudo -n -u bitcoin-testnet4 bitcoin-cli -testnet4 -rpccookiefile=/run/bitcoin-testnet4/rpc.cookie {call} 2>&1); "
+                                 f"echo \"$?\"; printf '%s' \"$out\"")
+                rc, _, text = said.partition("\n")
+                views[txid][what] = (int(rc), text)
+        probe["side"] = broadcast_side(views)
+    except (RuntimeError, OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError) as e:
+        probe["problems"].append(f"the restart probe failed: {e}")
+    finally:
+        try:
+            host.cert(START)
+            probe["restarted"] = time.time()
+        except (RuntimeError, OSError, subprocess.SubprocessError) as e:
+            probe["problems"].append(f"fbx-custody did not start again: {e}")
+    return probe
+
+
+def restart_send(lines, sends, probe):
+    if probe is None:
         return ["no restart during the withdrawal"]
-    if side not in SIDES:
+    if probe["problems"]:
+        return list(probe["problems"])
+    if probe["state"] in ENDED:
+        return [f"the restart did not land during the withdrawal: it was {probe['state']} when fbx-custody stopped"]
+    if probe["side"] not in SIDES:
         return ["the broadcast side is unknown"]
-    problems = lease_back(lines, restarted, "lease standby", CUSTODY_LEASE_BOUND_S)
+    problems = lease_back(lines, probe["restarted"], "lease standby", CUSTODY_LEASE_BOUND_S)
     return problems + ([] if sends == 1 else [f"{sends} sends"])
 
 
@@ -340,39 +379,19 @@ class Live:
         started = time.time()
         made = self.api("POST", "/v1/withdrawals", {"asset": "BTC", "network": "bitcoin-testnet4", "to": destination,
                                                      "amount": str(Decimal(WITHDRAW_SAT) / 100_000_000)})
-        states, restarted, txid, side = [], None, None, None
+        states, probe, txid = [], None, None
         while time.time() - started <= SEND_BOUND_S:
             answer = self.api("GET", f"/v1/withdrawals/{made['id']}")
             states.append({"at": time.time(), "state": answer.get("state")})
-            if restart_after_prepared and restarted is None and answer.get("state") == PREPARED:
-                side = self.stopped_side(made["id"])
-                restarted = time.time()
-                self.cert("sudo -n systemctl start fbx-custody")
+            if restart_after_prepared and probe is None and answer.get("state") == PREPARED:
+                probe = restart_during(self, made["id"])
             sent = [a for a in answer.get("attempts", []) if a.get("txid")]
             txid = sent[-1]["txid"] if sent else txid
             if answer.get("state") == "completed":
                 break
-            time.sleep(PREPARED_POLL_S if restart_after_prepared and restarted is None else POLL_S)
+            time.sleep(PREPARED_POLL_S if restart_after_prepared and probe is None else POLL_S)
         tx = self.cli(WALLET, "gettransaction", txid, "true", "true") if txid else None
-        return started, states, tx, restarted, side
-
-    def stopped_side(self, withdrawal_id):
-        self.cert("sudo -n systemctl stop fbx-custody")
-        state = self.cert("systemctl is-active fbx-custody || true")
-        if state != "inactive":
-            raise RuntimeError(f"fbx-custody is {state!r} after the stop, not inactive")
-        listed = self.custody_get(f"/internal/v1/withdrawals?rail={RAIL.replace('/', '%2F')}")
-        mine = [w for w in listed.get("withdrawals", []) if w.get("id") == withdrawal_id]
-        txids = [a["txid"] for w in mine for a in w.get("attempts", []) if re.fullmatch(r"[0-9a-f]{64}", str(a.get("txid")))]
-        views = {}
-        for txid in txids:
-            views[txid] = {}
-            for what, call in (("mempool", f"getmempoolentry {txid}"), ("wallet", f"-rpcwallet={WALLET} gettransaction {txid}")):
-                said = self.cert(f"out=$(sudo -n -u bitcoin-testnet4 bitcoin-cli -testnet4 -rpccookiefile=/run/bitcoin-testnet4/rpc.cookie {call} 2>&1); "
-                                 f"echo \"$?\"; printf '%s' \"$out\"")
-                rc, _, text = said.partition("\n")
-                views[txid][what] = (int(rc), text)
-        return broadcast_side(views)
+        return started, states, tx, probe
 
     def reconciliation_after(self, last_at):
         deadline = time.time() + RECONCILE_BOUND_S
@@ -443,7 +462,7 @@ def smoke(live):
     txid, observations, sixth_at, _ = live.deposit_and_watch(address)
     out.append(line("E.3", credit(observations, sixth_at)))
     destination = live.cli(FUNDER, "getnewaddress")
-    started, states, tx, _, _ = live.withdraw(destination)
+    started, states, tx, _ = live.withdraw(destination)
     ismine = {o["scriptPubKey"].get("address"): live.cli(WALLET, "getaddressinfo", o["scriptPubKey"]["address"]).get("ismine")
               for o in (tx or {}).get("decoded", {}).get("vout", [])}
     pages = [{"at": t, "text": text} for t, text in live.service_lines(started) if text.startswith("page rail=")]
@@ -451,9 +470,10 @@ def smoke(live):
     txid2, _, _, restarted = live.deposit_and_watch(address, restart_at_confirmations=3)
     out.append(line("E.5", restart_credit(live.service_lines(restarted), restarted, live.credits(txid2)[0]) if restarted else ["no restart"]))
     destination2 = live.cli(FUNDER, "getnewaddress")
-    _, states2, tx2, restarted, side = live.withdraw(destination2, restart_after_prepared=True)
+    _, states2, tx2, probe = live.withdraw(destination2, restart_after_prepared=True)
     sends = len([t for t in live.cli(WALLET, "listtransactions", "*", "1000") if t.get("address") == destination2 and t.get("category") == "send"])
-    out.append(line("E.6", restart_send(live.service_lines(restarted if restarted else states2[0]["at"]), restarted, sends, side), tested=side))
+    lines6 = live.service_lines(probe["restarted"]) if probe and probe["restarted"] else []
+    out.append(line("E.6", restart_send(lines6, sends, probe), tested=probe and probe["side"]))
     restarted = time.time()
     live.cert("sudo -n systemctl restart bitcoind-testnet4")
     deadline = time.time() + NODE_RECOVER_BOUND_S
