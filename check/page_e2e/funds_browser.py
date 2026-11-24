@@ -1492,10 +1492,13 @@ def other_history_same_id(t):
     if made.status != 201:
         b.fail(f"the other account's withdrawal with the same client_id answered {made.status}: {made.text()}")
     own = t.ctx.cookies()
+    mine = "; ".join(f"{c['name']}={c['value']}" for c in own)
+    deposit_reads = re.compile(r".*/v1/deposit(s|-address)\?.*")
     seen = []
     watch = lambda r: seen.append(r) if r.request.method == "GET" and WITHDRAWALS.match(r.url) else None
     page.on("response", watch)
     try:
+        page.route(deposit_reads, lambda route: route.continue_(headers={**route.request.headers, "cookie": mine}))
         session_of(t, t.b.ctx.cookies())
         deadline = time.monotonic() + 30
         while not any(r.status == 200 and (v := r.json()).get("account") == t.b.account
@@ -1508,6 +1511,7 @@ def other_history_same_id(t):
         if intent(page, t.account) != stored:
             b.fail(f"another account's history with client_id {stored['client_id']} changed the intent to {intent(page, t.account)}")
     finally:
+        page.unroute(deposit_reads)
         page.remove_listener("response", watch)
         t.ctx.add_cookies(own)
         back = direct_cancel(t.b.page, made.json()["id"])
