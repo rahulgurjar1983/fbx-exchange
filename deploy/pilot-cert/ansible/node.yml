@@ -58,7 +58,7 @@
 
     - name: Packages
       ansible.builtin.apt:
-        name: [chrony, gnupg, python3, e2fsprogs, util-linux, iproute2, unzip]
+        name: [chrony, gnupg, python3, e2fsprogs, util-linux, iproute2, unzip, age]
         state: present
 
     - name: Services present
@@ -392,6 +392,14 @@
       ansible.builtin.command:
         argv: ["/var/cache/fbx/aws-cli-{{ aws_cli_sha256 }}/aws/install", -i, /usr/local/lib/fbx/aws-cli, -b, /usr/local/lib/fbx/aws-cli/bin]
         creates: /usr/local/lib/fbx/aws-cli/bin/aws
+
+    - name: The wallet script W7 runs (plan 1zb section 5, the wallet)
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../testnet4-wallet.sh"
+        dest: /usr/local/lib/fbx/testnet4-wallet.sh
+        owner: root
+        group: root
+        mode: "0755"
 
     - name: The node runs at boot
       ansible.builtin.systemd_service:
