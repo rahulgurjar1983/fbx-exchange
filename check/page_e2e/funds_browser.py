@@ -1450,7 +1450,8 @@ def storage_unreadable(t):
     page.evaluate("() => {" + GET_FAILS + "window.__failGet = false; }")
     try:
         hold_answer(page)
-        b.write(page, check_button(page))
+        with page.expect_response(lambda r: r.url == POST and r.request.method == "POST") as answer:
+            b.write(page, check_button(page))
         held_answer(page)
         page.evaluate("window.__failGet = true")
         release_answer(page)
@@ -1463,8 +1464,17 @@ def storage_unreadable(t):
     finally:
         page.evaluate("window.__failGet = false")
         release_answer(page)
+    got = answer.value
+    resumed = got.status == 503 and (got.json() or {}).get("code") == "resuming"
+    if got.status not in (200, 201) and not resumed:
+        b.fail(f"the held Check answered {got.status}: {got.text()}")
     page.reload()
     b.heading(page, "Trading")
+    if resumed:
+        t.resuming += 1
+        expect(check_button(page)).to_be_visible()
+        pace(t, 1)
+        taken(t, page, check_button(page))
     expect(withdraw(page).get_by_role("button", name="Review", exact=True).or_(withdraw(page).get_by_role("button", name="Done", exact=True))).to_be_visible(timeout=90_000)
     if intent(page, t.account) is not None or len(by_client(page, stored["client_id"])) != 1:
         b.fail(f"after the storage read came back the intent {stored} was not resolved to one withdrawal")
