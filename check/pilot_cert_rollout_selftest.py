@@ -531,6 +531,129 @@ def clean_after_acceptance(rig):
     return problems
 
 
+HOOK = r"""
+_classified = state_of
+
+
+def state_of(kind, path, data=False):
+    seen = _classified(kind, path, data)
+    flag = "/etc/fbx-test/hook-after-read"
+    if os.path.exists(flag) and open(flag).read().strip() == path:
+        os.unlink(flag)
+        with open(path, "a") as f:
+            f.write("FBX_ACTOR_BETWEEN_READ_AND_WRITE=1\n")
+    return seen
+"""
+LYING_SYSTEMCTL = """#!/bin/sh
+if [ -e /etc/fbx-test/systemctl-lies ] && [ "$1" = is-active ] && [ "$2" = fbx-pilot.service ]; then echo active; exit 1; fi
+exec /usr/bin/systemctl "$@"
+"""
+HOLDER = """import fcntl, os, time
+fd = os.open("/root/fbx-rollout.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+fcntl.flock(fd, fcntl.LOCK_EX)
+open("/run/fbx-test-lock-held", "w").write(str(os.getpid()))
+time.sleep(600)
+"""
+
+
+def restored_lines(rig, rollout):
+    return [l for l in rig.record(rollout) if l["event"] == "restored"]
+
+
+def restored_proof(rig, before):
+    problems = []
+    rc, out, err = rig.run("cert8", "W10", COMMIT, DIGEST)
+    if rc != 0:
+        return [f"W10 exited {rc}: {(out + err)[-600:]}"]
+    path = rig.journal("cert8")
+    whole = path.read_text()
+    during = state(rig.host)
+    forged = json.dumps({"rollout": "cert8", "step": "R10", "event": "restored", "host": "cert"}, separators=(",", ":"))
+    path.write_text(whole + forged + "\n")
+    n = len(whole.splitlines()) + 1
+    rc, out, err = rig.run("cert8", "rollback")
+    if rc == 0 or f"line {n}" not in out + err or "ssh " in rig.log():
+        problems.append(f"a rollback over a hand-made restored line with no time exited {rc}, did not name line {n} or reached a host: {(out + err)[-400:]}")
+    problems += [f"a rollback over a hand-made restored line with no time changed {d}" for d in differences(during, state(rig.host))]
+    wrong = json.dumps({"rollout": "cert8", "step": "R10", "event": "restored", "time": "2026-11-24T00:00:00Z", "host": "cert", "verified": "0" * 64, "removed": 0},
+                       separators=(",", ":"))
+    path.write_text(whole + wrong + "\n")
+    rc, out, err = rig.run("cert8", "rollback")
+    if rc != 0 or "by an earlier rollback" in out:
+        problems.append(f"a restored line with a wrong digest let the rollback skip R10 or the rollback exited {rc}: {(out + err)[-400:]}")
+    problems += [f"after a rollback over a restored line with a wrong digest {d}" for d in differences(before, state(rig.host))]
+    lines = restored_lines(rig, "cert8")
+    true = [l for l in lines if l.get("verified") != "0" * 64]
+    if len(true) != 1 or not re.fullmatch("[0-9a-f]{64}", str(true[0].get("verified"))) or true[0].get("removed") != 1:
+        problems.append(f"the rollback's restored line holds no host digest or no count of the one removed backup: {true}")
+    rc, out, err = rig.run("cert8", "rollback")
+    if rc != 0 or "by an earlier rollback" not in out or "ssh " in rig.log():
+        problems.append(f"a second rollback did not skip R10 on the host's own proof: exit {rc}: {(out + err)[-300:]}")
+    for args in (("W4", COMMIT), ("W10", COMMIT, DIGEST)):
+        rc, out, err = rig.run("cert8", *args)
+        if rc == 0 or "new rollout id" not in err or "play.sh" in rig.log() or "ssh " in rig.log():
+            problems.append(f"{args[0]} under a rollout id whose rollback removed a secret backup exited {rc}, reached a host or did not ask for a new rollout id: {(out + err)[-300:]}")
+    problems += [f"the refused W steps changed {d}" for d in differences(before, state(rig.host))]
+    for _ in range(2):
+        rc, out, err = rig.run("cert9", "W4", COMMIT)
+        if rc != 0:
+            return problems + [f"W4 exited {rc}: {(out + err)[-600:]}"]
+        rc, out, err = rig.run("cert9", "rollback")
+        if rc != 0:
+            problems.append(f"the rollback of W4 exited {rc}: {(out + err)[-400:]}")
+        problems += [f"after W4, its rollback, a W4 rerun and its rollback {d}" for d in differences(before, state(rig.host))]
+    return problems
+
+
+def change_between_read_and_write(rig, before):
+    problems = []
+    for args in (("W5",), ("W6", COMMIT)):
+        rc, out, err = rig.run("cert10", *args)
+        if rc != 0:
+            return [f"{args[0]} exited {rc}: {(out + err)[-600:]}"]
+    rig.host.sh("cat > /run/fbx-test-holder.py", stdin=HOLDER)
+    host_play.docker("exec", "-d", rig.host.name, "python3", "-I", "/run/fbx-test-holder.py")
+    rig.host.sh("for i in $(seq 1 100); do [ -e /run/fbx-test-lock-held ] && exit 0; sleep 0.1; done; exit 1")
+    during = state(rig.host)
+    rc, out, err = rig.run("cert10", "rollback")
+    rig.host.sh("kill \"$(cat /run/fbx-test-lock-held)\" && rm /run/fbx-test-lock-held")
+    if rc == 0 or "/root/fbx-rollout.lock" not in out + err:
+        problems.append(f"a rollback while another host call holds the lock exited {rc} or did not name the lock: {(out + err)[-400:]}")
+    problems += [f"a rollback while the lock was held changed {d}" for d in differences(during, state(rig.host))]
+    host_file = rig.repo / "deploy" / "pilot-cert" / "rollout-host.py"
+    real = host_file.read_text()
+    host_file.write_text(real + HOOK)
+    rig.host.sh("printf /opt/fbx/custody.env > /etc/fbx-test/hook-after-read")
+    rc, out, err = rig.run("cert10", "rollback")
+    host_file.write_text(real)
+    body = rig.host.sh("cat /opt/fbx/custody.env").stdout
+    if rig.host.sh("test -e /etc/fbx-test/hook-after-read", check=False).returncode == 0:
+        problems.append("the rollback never read /opt/fbx/custody.env, so no change between its read and its write was tested")
+    if rc == 0 or "FBX_ACTOR_BETWEEN_READ_AND_WRITE=1" not in body or "/opt/fbx/custody.env" not in out + err:
+        problems.append(f"a change made to custody.env after the rollback read it was overwritten, or the rollback exited {rc} or did not name it: {(out + err)[-400:]}")
+    rig.host.sh("sed -i '/^FBX_ACTOR_BETWEEN_READ_AND_WRITE=1$/d' /opt/fbx/custody.env")
+    rc, out, err = rig.run("cert10", "rollback")
+    if rc != 0 or differences(before, state(rig.host)):
+        problems.append(f"with the change undone the rollback exited {rc} or the host differs: {(out + err)[-400:]}")
+    return problems
+
+
+def systemctl_pairs(rig, before):
+    problems = []
+    rig.host.sh("cat > /usr/local/sbin/systemctl && chmod 0755 /usr/local/sbin/systemctl && touch /etc/fbx-test/systemctl-lies", stdin=LYING_SYSTEMCTL)
+    try:
+        rc, out, err = rig.run("cert11", "W6", COMMIT)
+    finally:
+        rig.host.sh("rm -f /usr/local/sbin/systemctl /etc/fbx-test/systemctl-lies")
+    priors = [l for l in rig.record("cert11") if l["event"] == "prior"]
+    if rc == 0 or priors or "pilot-play.sh" in rig.log() or "is-active" not in out + err:
+        problems.append(f"W6 with an is-active answer of 'active' and exit 1 exited {rc}, journaled {len(priors)} prior lines or ran the play: {(out + err)[-400:]}")
+    rc, out, err = rig.run("cert11", "rollback")
+    if rc != 0 or differences(before, state(rig.host)):
+        problems.append(f"the rollback of the refused W6 exited {rc} or the host differs: {(out + err)[-300:]}")
+    return problems
+
+
 def tasks_of(path, problems):
     found = []
     for play in yaml.safe_load(path.read_text()) or []:
@@ -653,6 +776,9 @@ def main():
             check("S5.11e", "rollback_stops_on_a_later_edit_and_touches_nothing_more", later_edit, rig, before)
             check("S5.11f", "a_forged_or_duplicated_journal_line_is_refused_by_line", forged_lines, rig, before)
             check("S5.11g", "clean_removes_the_backups_only_after_w10", clean_after_acceptance, rig)
+            check("S5.11h", "a_restored_line_skips_a_step_only_on_the_hosts_proof_and_no_w_step_follows_removed_backups", restored_proof, rig, before)
+            check("S5.11i", "a_held_lock_or_a_change_between_read_and_write_stops_with_the_object_untouched", change_between_read_and_write, rig, before)
+            check("S5.11j", "a_systemctl_answer_outside_the_pinned_pairs_is_refused", systemctl_pairs, rig, before)
     finally:
         if host is not None:
             host_play.docker("rm", "-f", "-v", host.name, check=False, timeout=300)
@@ -665,7 +791,7 @@ def main():
             print(f"FAIL {number} {name}: {'; '.join(problems)}")
         else:
             print(f"PASS {number} {name}")
-    if failed or len(results) != 8:
+    if failed or len(results) != 11:
         sys.exit(1)
 
 
