@@ -39,6 +39,7 @@ REGTEST_CONF = f"""chain=regtest
 server=1
 listen=0
 disablewallet=0
+blockfilterindex=1
 fallbackfee=0.0001
 rpccookieperms=group
 rpccookiefile={COOKIE}
