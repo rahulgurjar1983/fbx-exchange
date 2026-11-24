@@ -50,6 +50,7 @@ a measured gate for each estimate.
 | 19 | The custody binary and its node | config | fbx-custody `crates/fbx-custody-service/src/main.rs:93-115` | it calls `BitcoinNode::connect` (the test mode, which makes its own wallet); `connect_pilot` (`fbx-custody-node/src/lib.rs:520`) is not reachable from the binary, so an operator-made encrypted wallet is refused today. It prints a lease line only on a change of state (`main.rs:73-90`) |
 | 20 | Who may withdraw | config | `crates/fbx-api/src/http.rs:5672-5681`, `:2346-2360`, `:6127-6145` | a withdrawal needs a key with `withdraw` true, made through the page's `/v1/keys` from a session; `fbx-exchange key create` makes only `trade` or `read` (`main.rs:86-92`) |
 | 21 | A wallet's birth, and its backup through `age` | live (local 30.2, testnet4, `connect=0`; `age` v1.2.1, a throwaway spike tool) | `spikes/11-backup-to-age-and-restore.txt`, `spikes/11b-scan-positive-control.txt` | a fresh encrypted wallet reads `unlocked_until` 0, `txcount` 0, `birthtime` equal to the second before `createwallet`. `listdescriptors true \| age` exits 0 and leaves no `tprv` in any file of either datadir, the output folder or `/tmp`; the same scan finds a planted plaintext file. `importdescriptors` into a fresh blank wallet: 8 imported, public descriptors equal, the house address `ismine`, 20 receive addresses equal. The scan looks for the text form only (an unencrypted wallet's database held no `tprv` text either) |
+| 22 | Formatting through a held descriptor | live (local, the check image, loop devices) | `spikes/14-mkfs-blkid-through-fd.txt` | `blkid -p`, `lsblk` and `mkfs.ext4` take `/proc/self/fd/N` (rc 0; the descriptor's device gets the ext4); `udevadm info --name=/proc/self/fd/N` does not (`Unknown device`), `udevadm info` on `/sys/dev/block/$(stat -L -c '%Hr:%Lr' /proc/self/fd/N)` gives `ID_SERIAL_SHORT`. With the by-id link moved to another device after the open, `mkfs.ext4` through the descriptor formats the first device and leaves the link's new target blank |
 
 ## 2. Build or buy
 
@@ -119,11 +120,34 @@ An hourly timer runs `node_measure.py` into `/var/log/fbx-node-testnet4/measure.
   a resource change whose before or after holds `i-011bee10bcf21df2a`, `vol-0f0ed20744403daa4`,
   `vol-0c6a3fa453d1ca42c`, `sg-0ea24d29a70adb1f7`, `vpc-04009861869db1b8c`,
   `subnet-0977919a4dcb0a936` or the role or profile `fbx-pilot-custody`. It also fails on an
-  address outside the module's list, and on a first apply with any action but `create`.
+  address outside the module's list, and on a first apply with any action but `create`. Every
+  update or delete must show the prior object's real id, equal to the id this state holds at
+  that address, and that the object is this module's own: its `fbx-part=cert-custody` tag, or
+  for an untaggable resource its parent ids (the role name, this state's instance and volume,
+  its two log groups). A parent name alone never passes; a missing id, an id the state does not
+  hold there, or an address the state does not hold is an unknown identity, and fails. `tf.sh`
+  runs only `init`, `plan` (to its saved file, or `-destroy` to its saved destroy file), `apply`
+  of a saved file, `show`, `output`, `state list` and `state show`; never `import`, `state mv`
+  or `state rm`. It refuses (exit 2, before anything runs) a caller environment holding
+  `TF_CLI_ARGS` or any `TF_CLI_ARGS_*`, and runs Terraform under `env -i` with a fixed list of
+  variables. Its `apply` copies the saved file into a fresh owner-only (0700) directory, runs the
+  plan check on that copy, and applies that same copy if the check passes and the copy's SHA-256
+  is unchanged, so a saved file swapped after the copy changes nothing (code review round 1,
+  findings 2 and 4; round 2, findings 2, 4 and new 2).
 - **Every SSM target is checked by id.** `deploy/pilot-cert/play.sh` takes the instance id from
   this module's output alone. It refuses `i-011bee10bcf21df2a` by literal. It requires
   `describe-instances` to give the tag `Name=fbx-pilot-cert-custody` and the subnet
-  `subnet-037f5520da25bd279` before it opens a session. The exchange play keeps 1x's host.
+  `subnet-037f5520da25bd279` before it opens a session. It takes no argument but `--check`.
+  It refuses (exit 2, before anything runs) a caller environment holding any `ANSIBLE_*`
+  variable, and runs Ansible under `env -i` with a fixed list of variables and `ANSIBLE_CONFIG`
+  set to the repo's `deploy/pilot-cert/ansible/ansible.cfg`. The play's first tasks read the
+  host's own instance id from instance metadata (IMDSv2) and stop before any change unless it
+  is that id and not a mainnet id; they are tagged `always`, so a run limited by tags still
+  meets them. Its one formatting task opens the by-id link once on a file descriptor and does
+  the serial read (`udevadm info` on `/sys/dev/block/MAJOR:MINOR` of that descriptor), the
+  emptiness check (`blkid -p`, `lsblk`) and `mkfs.ext4` through `/proc/self/fd/N`, so a device
+  node replaced after the checks is never the one formatted (spike 14) (code review round 1,
+  findings 1 and 3; round 2, findings 1, 3 and new 1). The exchange play keeps 1x's host.
 - **M.1, read-only, before W1 and after W11.** `check/mainnet_node_readonly.py` uses AWS reads only,
   with no session to the instance. It compares `describe-instances` for `i-011bee10bcf21df2a` (state
   `running`, `LaunchTime` unchanged) and `describe-volumes` for both mainnet volumes (same
@@ -404,7 +428,7 @@ in slice 7 before testers.
 | W1 | `deploy/pilot-cert/tf.sh plan`, then `apply`: group, 9443 rule, role and profile, instance, data volume and attachment, ECR repository, two log groups, filters, six alarms | `check/pilot_cert_plan.py` passes; T.4 live; `plan -detailed-exitcode` exit 0 after | section 7 table |
 | W2 | `aws ssm put-parameter` of the passphrase | `describe-parameters`: version 1, `SecureString` | 0 |
 | W3 | `push-custody-image.sh <commit>` | the digest from `describe-images` | 0.02 |
-| W4 | `play.sh` node part: volume by id (N.3), node, timer, agent | N.1-N.5; then the sync and gate S-1 | 0 |
+| W4 | `ls -l /dev/disk/by-id` read over Session Manager first, recorded (the device names the play's link rule accepts: the volume's link and any `_1` alias of the same device); then `play.sh` node part: volume by id (N.3), node, timer, agent | N.1-N.5; then the sync and gate S-1 | 0 |
 | W5 | client and server keys made on each host; CSRs fetched; `cert-ca.sh` signs; certificates installed (finding 5) | SPKI digests journaled; each key 0400 on its host | 0 |
 | W6 | plan 1x's play with the custody overlay on the exchange host | K.1-K.3; then `curl --cert` from the cert custody instance gives 200 on `GET /internal/v1/journal`; certificate inventory written | 0 |
 | W7 | `testnet4-wallet.sh` stages 0-4 | the evidence file; one `house` label; `unlocked_until` 0; wallet fields added to the inventory | 0 |

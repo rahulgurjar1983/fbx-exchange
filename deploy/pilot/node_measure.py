@@ -27,6 +27,7 @@ def bytes_in(path):
 def main():
     parser = argparse.ArgumentParser(description="Append one JSON line measuring the node's sync and disk.")
     parser.add_argument("--datadir", required=True, type=Path)
+    parser.add_argument("--chaindir", type=Path, help="where blocks, chainstate and indexes are; the datadir on mainnet, <datadir>/testnet4 on testnet4")
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--cli", default="bitcoin-cli")
     parser.add_argument("--cli-arg", action="append", default=[])
@@ -38,7 +39,8 @@ def main():
     info = json.loads(r.stdout)
     line = {"time": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
     line.update({field: info.get(field) for field in FIELDS})
-    line["du_bytes"] = {name: bytes_in(args.datadir / name) for name in DIRECTORIES}
+    chaindir = args.chaindir or args.datadir
+    line["du_bytes"] = {name: bytes_in(chaindir / name) for name in DIRECTORIES}
     with open(args.out, "a") as f:
         f.write(json.dumps(line, sort_keys=True) + "\n")
         f.flush()
