@@ -19,6 +19,7 @@
     already_expired: "the order has already expired",
     changed_by_fill: "a fill changed the order first",
     faucet_used: "the faucet was already claimed today",
+    faucet_empty: "The faucet is empty; ask the operator.",
     outcome_pending: "a batch outcome is pending; try again in a moment",
   };
   const UNAVAILABLE = {
@@ -29,6 +30,27 @@
     stopped: "the exchange is not answering; try again shortly",
     unavailable: "the exchange is not answering; try again shortly",
   };
+
+  const FUNDS_ASSET = "BTC";
+  const FUNDS_NETWORK = "bitcoin-testnet4";
+  const FUNDS_POLL_MS = 5000;
+  const FUNDS_BACKOFF_MS = 60000;
+  const FUNDS_STALE_MS = 30000;
+  const ADDRESS_WAIT_MS = 120000;
+  const COPIED_MS = 2000;
+  const FUNDS_PAGE = 10;
+  const SVG = "http://www.w3.org/2000/svg";
+  const QR_CELL = 4;
+  const QR_MARGIN = 4;
+  const SUSPENSE = {
+    below_minimum: "below the minimum",
+    unassigned_address: "sent to an address that is not yours",
+    wrong_asset: "the wrong coin",
+    over_limit: "over the deposit limit",
+    unknown_origin: "from an unknown sender",
+    rail_stopped: "the route was closed",
+  };
+  const TESTNET_WARNING = "Testnet coins only. Testnet coins have no value. Send only BTC on the Bitcoin testnet4 network to this address. Real bitcoin sent here is lost.";
 
   const app = document.getElementById("app");
   app.setAttribute("aria-busy", "false");
@@ -57,8 +79,12 @@
       polling: false,
       writing: false,
       leaving: false,
+      funds: null,
     };
   }
+
+  const wordFor = (table, code) => (Object.hasOwn(table, code) ? table[code] : String(code));
+  const utcNow = () => new Date().toISOString().slice(11, 19);
 
   function el(tag, attrs, ...children) {
     const node = document.createElement(tag);
@@ -498,15 +524,18 @@
     await refresh();
     await readKeys(true);
     schedule();
+    startFunds();
   }
 
   function stop() {
     if (s.timer) clearTimeout(s.timer);
     s.timer = null;
+    stopFunds();
   }
 
   function schedule() {
-    stop();
+    if (s.timer) clearTimeout(s.timer);
+    s.timer = null;
     if (s.leaving) return;
     s.timer = setTimeout(async () => {
       await refresh();
@@ -523,7 +552,7 @@
     const m = s.market;
     const balances = el("dl", { "aria-label": "Balances" });
     for (const [name, id] of [["USDT available", "usdt_available"], ["USDT reserved", "usdt_reserved"],
-      ["BTC available", "btc_available"], ["BTC reserved", "btc_reserved"], ["Fee reserved", "fee_reserved"]]) {
+      ["BTC available", "btc_available"], ["BTC reserved", "btc_reserved"], ["BTC held for withdrawals", "btc_held"], ["Fee reserved", "fee_reserved"]]) {
       balances.append(el("dt", { text: name }), el("dd", { "aria-label": name, id: `b-${id}`, text: "…" }));
     }
     const sideSelect = el("select", { id: "side", name: "side" }, el("option", { value: "buy", text: "buy" }), el("option", { value: "sell", text: "sell" }));
@@ -532,6 +561,7 @@
       el("p", { text: `${m.market}: tick ${m.tick} USDT, lot ${m.lot} BTC, fee ${point(String(m.taker_fee_micros), 6)} USDT per fill, a seal every ${seconds(s.interval)}.` }),
       el("h3", { text: "Balances" }), balances,
       el("button", { type: "button", text: "Claim faucet", on: { click: () => once(faucet) } }),
+      fundsPart(),
       el("h3", { text: "Order" }),
       form(() => once(placeFromForm),
         el("p", {}, el("label", { for: "side", text: "Side" }), sideSelect),
@@ -567,6 +597,7 @@
         if (s !== mine || !handleRead(b)) return;
         for (const id of ["usdt_available", "usdt_reserved", "fee_reserved"]) setText(`b-${id}`, amounts.usdt(b.data[id]));
         for (const id of ["btc_available", "btc_reserved"]) setText(`b-${id}`, amounts.btc(b.data[id]));
+        setText("b-btc_held", typeof b.data.btc_held === "string" ? b.data.btc_held : "?");
         const o = await request("GET", "/v1/orders/open");
         if (s !== mine || !handleRead(o)) return;
         renderOrders(o.data.orders || []);
@@ -584,6 +615,287 @@
     } finally {
       mine.polling = false;
     }
+  }
+
+  function fundsPart() {
+    return el("section", { "aria-label": "Funds", id: "funds" },
+      el("h3", { text: "Funds" }),
+      el("div", { id: "funds-rails" }),
+      el("div", { id: "funds-blocks", hidden: "" },
+        el("section", { "aria-label": "Deposit" },
+          el("h4", { text: "Deposit BTC on Bitcoin testnet4" }),
+          el("p", { text: TESTNET_WARNING }),
+          el("div", { id: "deposit-address" })),
+        el("p", { id: "funds-limits", "aria-label": "Withdrawal limits" }),
+        el("section", { "aria-label": "Funds history" },
+          el("h4", { text: "Funds history" }),
+          el("p", { id: "pending-more" }),
+          el("ul", { id: "deposits", "aria-label": "Deposits" }),
+          el("button", { type: "button", id: "deposits-older", text: "Show older", hidden: "", on: { click: showOlder } }))),
+      el("p", { id: "funds-freshness", "aria-label": "Funds freshness" }),
+      el("p", { id: "funds-stale" }));
+  }
+
+  function startFunds() {
+    stopFunds();
+    if (s.leaving) return;
+    const f = { rails: null, railsAt: "", railsStale: false, address: null, shown: null, pendingSince: null, first: null, firstKey: "",
+      older: [], next: null, goodAt: "", interval: FUNDS_POLL_MS, polling: false, olderBusy: false, timer: null, staleTimer: null };
+    s.funds = f;
+    armStale(f);
+    pollFunds();
+  }
+
+  function stopFunds() {
+    const f = s.funds;
+    if (!f) return;
+    if (f.timer) clearTimeout(f.timer);
+    if (f.staleTimer) clearTimeout(f.staleTimer);
+    f.timer = null;
+    f.staleTimer = null;
+    s.funds = null;
+  }
+
+  function armStale(f) {
+    if (f.staleTimer) clearTimeout(f.staleTimer);
+    f.staleTimer = setTimeout(() => {
+      if (s.funds === f) setText("funds-stale", "Funds are not current.");
+    }, FUNDS_STALE_MS);
+  }
+
+  async function pollFunds() {
+    const mine = s;
+    const f = mine.funds;
+    if (!f || f.polling) return;
+    f.polling = true;
+    let good = false;
+    try {
+      good = await readFunds(mine, f);
+    } catch (e) {
+      good = false;
+    } finally {
+      f.polling = false;
+    }
+    if (s !== mine || s.funds !== f) return;
+    if (good === "closed") {
+      if (f.staleTimer) clearTimeout(f.staleTimer);
+      f.staleTimer = null;
+      setText("funds-freshness", "");
+      setText("funds-stale", "");
+      return;
+    }
+    if (good) {
+      f.goodAt = utcNow();
+      f.interval = FUNDS_POLL_MS;
+      setText("funds-freshness", "");
+      setText("funds-stale", "");
+      armStale(f);
+    } else {
+      f.interval = Math.min(FUNDS_BACKOFF_MS, f.interval * 2);
+      if (f.goodAt) setText("funds-freshness", `Funds last updated ${f.goodAt} UTC; retrying.`);
+    }
+    f.timer = setTimeout(pollFunds, f.interval);
+  }
+
+  function fundsRead(r) {
+    if (r.status === 200 && r.data && typeof r.data === "object") return true;
+    if (r.status === 401) sessionEnded();
+    else if (r.status === 403 && r.data && r.data.code === "aal") stepUp();
+    return false;
+  }
+
+  const supportedRail = (rails) => (rails || []).find((r) => r && r.asset === FUNDS_ASSET && r.network === FUNDS_NETWORK) || null;
+
+  async function readFunds(mine, f) {
+    const r = await request("GET", "/v1/rails");
+    if (s !== mine || s.funds !== f) return false;
+    if (!fundsRead(r) || !Array.isArray(r.data.rails)) {
+      f.railsStale = true;
+      renderRails(f);
+      return false;
+    }
+    f.rails = r.data.rails;
+    f.railsAt = utcNow();
+    f.railsStale = false;
+    renderRails(f);
+    if (!supportedRail(f.rails)) return "closed";
+    if (!f.address || f.address.state !== "ready") {
+      const a = await request("GET", `/v1/deposit-address?asset=${FUNDS_ASSET}&network=${FUNDS_NETWORK}`);
+      if (s !== mine || s.funds !== f) return false;
+      if (a.status === 400 && a.data && a.data.code === "rail") {
+        f.address = { state: "closed" };
+      } else if (fundsRead(a)) {
+        f.address = a.data;
+      } else {
+        return false;
+      }
+      renderAddress(f);
+    }
+    const d = await request("GET", `/v1/deposits?limit=${FUNDS_PAGE}`);
+    if (s !== mine || s.funds !== f || !fundsRead(d)) return false;
+    acceptDeposits(f, d.data);
+    return true;
+  }
+
+  function renderRails(f) {
+    const box = document.getElementById("funds-rails");
+    const blocks = document.getElementById("funds-blocks");
+    if (!box || !blocks) return;
+    if (f.rails === null) {
+      box.replaceChildren(el("p", { text: "Deposits and withdrawals could not be loaded; they will be tried again." }));
+      return;
+    }
+    const lines = f.rails.filter((r) => r !== supportedRail(f.rails))
+      .map((r) => el("p", { text: `${String(r && r.asset)} on ${String(r && r.network)} is not supported on this page.` }));
+    const rail = supportedRail(f.rails);
+    if (!rail) lines.unshift(el("p", { text: "Deposits and withdrawals are not open on this exchange." }));
+    box.replaceChildren(...lines);
+    blocks.hidden = !rail;
+    renderLimits(f, rail);
+  }
+
+  function renderLimits(f, rail) {
+    const line = document.getElementById("funds-limits");
+    if (!line || !rail) return;
+    const day = rail.account_day_limit;
+    const limit = day === null || day === undefined
+      ? `You have no BTC day limit, as of ${f.railsAt} UTC.`
+      : `Your BTC limit is ${String(day)} a day (UTC), over all BTC routes, as of ${f.railsAt} UTC. Cancelled withdrawals still count toward it.`;
+    line.textContent = `At least ${String(rail.minimum)} BTC. ${limit} The exchange's own daily limit can refuse sooner. No exchange fee; the exchange pays the network fee.${f.railsStale ? " (not current)" : ""}`;
+  }
+
+  function renderAddress(f) {
+    const box = document.getElementById("deposit-address");
+    if (!box) return;
+    const a = f.address || {};
+    if (a.state === "ready" && typeof a.address === "string") {
+      if (f.shown === a.address) return;
+      f.shown = a.address;
+      const address = a.address;
+      box.replaceChildren(
+        el("p", { text: "Your deposit address" }),
+        el("p", {}, el("code", { "aria-label": "Your deposit address", text: address })),
+        el("p", {}, el("button", { type: "button", text: "Copy address", on: { click: (e) => copyAddress(e.currentTarget, address) } })),
+        el("p", { id: "copy-result" }),
+        qrCode(address),
+        el("p", { text: "Credited after the network confirms it. The time varies; it can take an hour or more." }));
+      return;
+    }
+    f.shown = null;
+    if (a.state === "closed") {
+      f.pendingSince = null;
+      box.replaceChildren(el("p", { text: "This deposit route is closed." }));
+      return;
+    }
+    if (f.pendingSince === null) f.pendingSince = Date.now();
+    const lines = [el("p", { text: "Your deposit address is being made." })];
+    if (Date.now() - f.pendingSince >= ADDRESS_WAIT_MS) {
+      lines.push(el("p", { text: "Your deposit address is not ready yet. The deposit service may be stopped; tell the operator." }));
+    }
+    box.replaceChildren(...lines);
+  }
+
+  async function copyAddress(button, address) {
+    try {
+      await navigator.clipboard.writeText(address);
+    } catch (e) {
+      setText("copy-result", "Copy failed; select the address and copy it.");
+      return;
+    }
+    setText("copy-result", "");
+    button.textContent = "Copied";
+    setTimeout(() => {
+      button.textContent = "Copy address";
+    }, COPIED_MS);
+  }
+
+  function rect(x, y, size, fill) {
+    const node = document.createElementNS(SVG, "rect");
+    for (const [k, v] of [["x", x], ["y", y], ["width", size], ["height", size], ["fill", fill]]) node.setAttribute(k, String(v));
+    return node;
+  }
+
+  function qrCode(text) {
+    if (typeof qrcode !== "function") return el("p", { text: "The QR code could not be drawn; copy the address instead." });
+    const q = qrcode(0, "M");
+    q.addData(text, "Byte");
+    q.make();
+    const n = q.getModuleCount();
+    const size = (n + 2 * QR_MARGIN) * QR_CELL;
+    const svg = document.createElementNS(SVG, "svg");
+    for (const [k, v] of [["width", size], ["height", size], ["viewBox", `0 0 ${size} ${size}`], ["role", "img"], ["aria-label", "QR code of your deposit address"]]) {
+      svg.setAttribute(k, String(v));
+    }
+    svg.append(rect(0, 0, size, "#ffffff"));
+    for (let row = 0; row < n; row += 1) {
+      for (let col = 0; col < n; col += 1) {
+        if (q.isDark(row, col)) svg.append(rect((col + QR_MARGIN) * QR_CELL, (row + QR_MARGIN) * QR_CELL, QR_CELL, "#000000"));
+      }
+    }
+    return svg;
+  }
+
+  function acceptDeposits(f, data) {
+    const pending = Array.isArray(data.pending) ? data.pending : [];
+    const listed = Array.isArray(data.deposits) ? data.deposits : [];
+    const next = typeof data.next === "string" ? data.next : null;
+    const more = data.pending_more === true;
+    const key = JSON.stringify([pending, listed, next, more]);
+    if (key === f.firstKey) return;
+    f.firstKey = key;
+    f.first = { pending, listed, more };
+    f.older = [];
+    f.next = next;
+    renderDeposits(f);
+  }
+
+  function depositLine(d, pending) {
+    const amount = `${String(d.amount)} ${String(d.asset)}`;
+    let words;
+    if (pending) {
+      const n = d.confirmations;
+      words = `Pending: ${amount}, ${n === 1 ? "1 confirmation" : `${String(n)} confirmations`}. Not spendable yet.`;
+    } else if (d.state === "credited") {
+      words = `Credited: ${amount}, in block ${String(d.block && d.block.height)}.`;
+    } else if (d.state === "suspense") {
+      words = `Needs operator review: ${amount}, not credited (${wordFor(SUSPENSE, d.reason)}).`;
+    } else if (d.state === "removed") {
+      words = `Removed: ${amount}. The block was replaced; it may come back as pending.`;
+    } else {
+      words = `${String(d.state)}: ${amount}.`;
+    }
+    return el("li", {}, el("span", { text: words }), " ", el("span", { text: `Transaction ${String(d.txid)}` }));
+  }
+
+  function renderDeposits(f) {
+    const list = document.getElementById("deposits");
+    if (!list || !f.first) return;
+    list.replaceChildren(...f.first.pending.map((d) => depositLine(d, true)),
+      ...[...f.first.listed, ...f.older].map((d) => depositLine(d, false)));
+    setText("pending-more", f.first.more ? "More pending deposits than shown." : "");
+    const older = document.getElementById("deposits-older");
+    if (older) older.hidden = f.next === null;
+  }
+
+  async function showOlder() {
+    const mine = s;
+    const f = mine.funds;
+    if (!f || f.next === null || f.olderBusy) return;
+    const before = f.next;
+    const key = f.firstKey;
+    f.olderBusy = true;
+    let r;
+    try {
+      r = await request("GET", `/v1/deposits?limit=${FUNDS_PAGE}&before=${encodeURIComponent(before)}`);
+    } catch (e) {
+      return;
+    } finally {
+      f.olderBusy = false;
+    }
+    if (s !== mine || s.funds !== f || f.firstKey !== key || f.next !== before || !fundsRead(r)) return;
+    f.older.push(...(Array.isArray(r.data.deposits) ? r.data.deposits : []));
+    f.next = typeof r.data.next === "string" ? r.data.next : null;
+    renderDeposits(f);
   }
 
   function setText(id, text) {
