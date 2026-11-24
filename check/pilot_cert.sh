@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 shopt -s inherit_errexit
-for tool in terraform ansible-playbook shellcheck python3 git ssh-keygen curl dpkg-deb sha256sum docker; do
+for tool in terraform ansible-playbook shellcheck python3 git ssh-keygen curl dpkg-deb sha256sum docker openssl cargo; do
   command -v "$tool" >/dev/null || { echo "$tool is required" >&2; exit 1; }
 done
 root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -351,6 +351,7 @@ echo "PASS N.4 the_play_refuses_the_mainnet_instance_id: play.sh refuses i-011be
 
 python3 -I "$root/check/pilot_cert_play.py"
 python3 -I "$root/check/pilot_custody_compose.py"
+python3 -I "$root/check/pilot_custody_tls.py"
 
-shellcheck "$cert/tf.sh" "$cert/play.sh" "$root/check/pilot_cert.sh" "$root/check/pilot_cert/fence-init"
-echo "PASS: shellcheck deploy/pilot-cert/tf.sh deploy/pilot-cert/play.sh check/pilot_cert.sh check/pilot_cert/fence-init"
+shellcheck "$cert/tf.sh" "$cert/play.sh" "$cert/cert-ca.sh" "$root/check/pilot_cert.sh" "$root/check/pilot_cert/fence-init"
+echo "PASS: shellcheck deploy/pilot-cert/tf.sh deploy/pilot-cert/play.sh deploy/pilot-cert/cert-ca.sh check/pilot_cert.sh check/pilot_cert/fence-init"
