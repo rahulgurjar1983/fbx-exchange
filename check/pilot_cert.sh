@@ -424,11 +424,12 @@ done
 echo "PASS W10 play.sh custody: play.sh <commit> custody sha256:<digest> [--check] runs custody.yml alone with the module's instance, the image by digest under the module's ECR repository and the one launch hash of deploy/pilot-cert/evidence/cert-artifacts.json and the restore evidence's two hashes; a malformed digest or another argument is its usage (exit 2) before any call; an inventory without exactly one well-formed launch hash is refused before any session"
 
 python3 -I "$root/check/pilot_cert_play.py"
+python3 -I "$root/check/pilot_cert_rollout_selftest.py"
 python3 -I "$root/check/pilot_custody_compose.py"
 python3 -I "$root/check/cert_artifacts_absent_selftest.py"
 python3 -I "$root/check/pilot_custody_tls.py"
 python3 -I "$root/check/pilot_custody_smoke_selftest.py"
 python3 -I "$root/check/mainnet_node_readonly_selftest.py"
 
-shellcheck "$cert/tf.sh" "$cert/play.sh" "$cert/cert-ca.sh" "$cert/ansible/custody-passphrase" "$root/check/pilot_cert.sh" "$root/check/pilot_cert_service.sh" "$root/check/pilot_cert/fence-init"
-echo "PASS: shellcheck deploy/pilot-cert/tf.sh deploy/pilot-cert/play.sh deploy/pilot-cert/cert-ca.sh deploy/pilot-cert/ansible/custody-passphrase check/pilot_cert.sh check/pilot_cert_service.sh check/pilot_cert/fence-init"
+shellcheck "$cert/tf.sh" "$cert/play.sh" "$cert/cert-ca.sh" "$cert/rollout.sh" "$cert/ansible/custody-passphrase" "$root/check/pilot_cert.sh" "$root/check/pilot_cert_service.sh" "$root/check/pilot_cert/fence-init"
+echo "PASS: shellcheck deploy/pilot-cert/tf.sh deploy/pilot-cert/play.sh deploy/pilot-cert/cert-ca.sh deploy/pilot-cert/rollout.sh deploy/pilot-cert/ansible/custody-passphrase check/pilot_cert.sh check/pilot_cert_service.sh check/pilot_cert/fence-init"
