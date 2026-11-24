@@ -136,7 +136,7 @@ record = {"wallet": v["wallet_name"], "chain": chain, "birth_height": int(height
 with open(out + ".tmp", "w") as f:
     json.dump(record, f, indent=1, sort_keys=True)
     f.write("\n")' "${cli[@]}" "$("${cli[@]}" getblockchaininfo | json 'print(v["chain"])')" "$(field intent height)" "$house" "$(field created checksums)" "$evidence" "$receive_count"
-    chmod 0644 "$evidence.tmp"
+    chmod 0600 "$evidence.tmp"
     mv -f "$evidence.tmp" "$evidence"
     record "{\"stage\":\"recorded\",\"evidence_sha256\":\"$(sha256sum "$evidence" | cut -d' ' -f1)\"}"
     done_stages="$done_stages recorded"
@@ -164,7 +164,7 @@ restore() {
   local ciphertext="$1" identity="$2" record="$3"
   for tool in age bitcoind bitcoin-cli python3; do command -v "$tool" > /dev/null || stop "$tool is required"; done
   for path in "$ciphertext" "$identity" "$record"; do [ -f "$path" ] || stop "$path is missing"; done
-  local chain port work
+  local chain port
   chain="$(json 'print(v["chain"])' < "$record")"
   [[ "$chain" =~ ^(testnet4|regtest)$ ]] || stop "the evidence's chain is '$chain', not testnet4 or regtest"
   port="$(python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
