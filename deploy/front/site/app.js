@@ -1279,6 +1279,7 @@
     await navigator.locks.request(LOCK, async () => {
       const open = () => s === mine && s.funds === f && !s.leaving && f.w === w && tick.checked;
       if (!open()) return;
+      if (!(await sameAccount(mine)) || !open()) return;
       const account = mine.account;
       if (readIntent(account)) return showIntent(f, "");
       if (readGen(account) !== w.g) {
@@ -1306,10 +1307,25 @@
     });
   }
 
+  async function sameAccount(mine) {
+    const out = await settle(mine, request("GET", "/v1/session"));
+    if (s !== mine) return false;
+    if (out.kind !== "answer") {
+      unreachable();
+      return false;
+    }
+    const r = out.r;
+    if (r.status === 200 && r.data && r.data.account === mine.account) return true;
+    if (r.status === 200 || r.status === 401) sessionEnded();
+    else say(errorText(r));
+    return false;
+  }
+
   async function checkIntent(f) {
     const mine = s;
     await navigator.locks.request(LOCK, async () => {
       if (s !== mine || s.funds !== f || s.leaving) return;
+      if (!(await sameAccount(mine)) || s.funds !== f || s.leaving) return;
       const intent = readIntent(mine.account);
       if (!intent) {
         f.w = formView(W_NOTHING);
