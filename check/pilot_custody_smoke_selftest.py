@@ -104,28 +104,97 @@ def e5(s, a, passed, p):
     expect(p, "E.5", s.line("E.5", s.restart_credit(never, 990, 1)), "FAIL E.5")
 
 
+class Host:
+    def __init__(self, a, state="sending", answer="not_broadcast", fail_at=None, start_fails=False):
+        b = a["broadcast_side"]
+        self.txid, self.answers, self.answer = b["txid"], b, answer
+        self.state, self.fail_at, self.start_fails, self.calls = state, fail_at, start_fails, []
+
+    def cert(self, command):
+        self.calls.append(command)
+        if self.fail_at and self.fail_at in command:
+            raise RuntimeError(f"ssh exited 255 at {self.fail_at}")
+        if command == "sudo -n systemctl start fbx-custody" and self.start_fails:
+            raise RuntimeError("systemctl start exited 1")
+        if command.startswith("systemctl is-active"):
+            return "inactive"
+        for what, call in (("mempool", "getmempoolentry"), ("wallet", "gettransaction")):
+            if call in command:
+                rc, text = self.answers[self.answer][what] if isinstance(self.answer, str) else self.answer[what]
+                return f"{rc}\n{text}"
+        return ""
+
+    def custody_get(self, target):
+        self.calls.append(target)
+        if self.fail_at == "withdrawals":
+            raise ValueError("Expecting value: line 1 column 1 (char 0)")
+        return {"withdrawals": [{"id": 7, "state": self.state, "attempts": [{"attempt": 1, "txid": self.txid}]}]}
+
+
 def e6(s, a, passed, p):
     if s.NAMES["E.6"] != "custody_restart_during_a_withdrawal_pays_once":
         p.append(f"E.6 is named {s.NAMES['E.6']}, not custody_restart_during_a_withdrawal_pays_once")
     b = a["broadcast_side"]
     tx = b["txid"]
     other = "ab" * 32
+    timeout = [1, "error: timeout on transient error"]
     for views, want in (({tx: b["not_broadcast"]}, "before_broadcast"), ({tx: b["in_mempool"]}, "after_broadcast"), ({tx: b["mined"]}, "after_broadcast"),
                         ({tx: b["not_broadcast"], other: b["mined"]}, "after_broadcast"), ({}, "unknown"),
-                        ({tx: {"mempool": [1, "error: timeout on transient error"], "wallet": b["not_broadcast"]["wallet"]}}, "unknown"),
+                        ({tx: {"mempool": timeout, "wallet": b["not_broadcast"]["wallet"]}}, "unknown"),
                         ({tx: {"mempool": b["not_broadcast"]["mempool"], "wallet": [18, "error code: -18\nerror message:\nRequested wallet does not exist"]}}, "unknown"),
-                        ({tx: {"mempool": b["not_broadcast"]["mempool"]}}, "unknown")):
+                        ({tx: {"mempool": b["not_broadcast"]["mempool"]}}, "unknown"),
+                        ({tx: {"mempool": timeout, "wallet": b["mined"]["wallet"]}}, "unknown"),
+                        ({tx: b["mined"], other: {"mempool": timeout, "wallet": b["not_broadcast"]["wallet"]}}, "unknown")):
         got = s.broadcast_side(views)
         if got != want:
-            p.append(f"the node answers {sorted(views)} give the side {got!r}, not {want!r}")
+            p.append(f"the node answers {views} give the side {got!r}, not {want!r}")
     lines = periodic(1000, 1990) + [(2000, "lease standby"), (2020, "lease held")] + periodic(2080, 2400)
+
+    def probe(side, state="sending", problems=(), restarted=1990):
+        return {"side": side, "state": state, "restarted": restarted, "problems": list(problems)}
+
     for side in ("before_broadcast", "after_broadcast"):
-        expect(p, "E.6", s.line("E.6", s.restart_send(lines, 1990, 1, side), tested=side), f"{passed['E.6']} (tested: {side})")
-        expect(p, "E.6", s.line("E.6", s.restart_send(lines, 1990, 2, side), tested=side), "FAIL E.6: 2 sends")
-    expect(p, "E.6", s.line("E.6", s.restart_send(lines, 1990, 1, "unknown"), tested="unknown"), "FAIL E.6: the broadcast side is unknown")
-    expect(p, "E.6", s.line("E.6", s.restart_send(lines, None, 1, None), tested=None), "FAIL E.6: no restart during the withdrawal")
+        expect(p, "E.6", s.line("E.6", s.restart_send(lines, 1, probe(side)), tested=side), f"{passed['E.6']} (tested: {side})")
+        expect(p, "E.6", s.line("E.6", s.restart_send(lines, 2, probe(side)), tested=side), "FAIL E.6: 2 sends")
+    expect(p, "E.6", s.line("E.6", s.restart_send(lines, 1, probe("unknown")), tested="unknown"), "FAIL E.6: the broadcast side is unknown")
+    expect(p, "E.6", s.line("E.6", s.restart_send(lines, 1, None)), "FAIL E.6: no restart during the withdrawal")
+    for state in ("completed", "failed"):
+        expect(p, "E.6", s.line("E.6", s.restart_send(lines, 1, probe("after_broadcast", state=state)), tested="after_broadcast"),
+               f"FAIL E.6: the restart did not land during the withdrawal: it was {state} when fbx-custody stopped")
     late = periodic(1000, 2400) + [(1990 + s.CUSTODY_LEASE_BOUND_S + 5, "lease standby"), (1990 + s.CUSTODY_LEASE_BOUND_S + 10, "lease held")]
-    expect(p, "E.6", s.line("E.6", s.restart_send(sorted(late), 1990, 1, "before_broadcast"), tested="before_broadcast"), "FAIL E.6")
+    expect(p, "E.6", s.line("E.6", s.restart_send(sorted(late), 1, probe("before_broadcast")), tested="before_broadcast"), "FAIL E.6")
+
+    start = "sudo -n systemctl start fbx-custody"
+    host = Host(a)
+    got = s.restart_during(host, 7)
+    if (got["side"], got["state"], got["problems"]) != ("before_broadcast", "sending", []) or got["restarted"] is None or host.calls[-1] != start:
+        p.append(f"a clean probe gives {got}, calls {host.calls}")
+    host = Host(a, state="completed", answer="mined")
+    got = s.restart_during(host, 7)
+    said = s.line("E.6", s.restart_send(lines, 1, dict(got, restarted=1990)), tested=got["side"])
+    if said != "FAIL E.6: the restart did not land during the withdrawal: it was completed when fbx-custody stopped" or host.calls[-1] != start:
+        p.append(f"a withdrawal completed before the stop gives {said!r}, calls {host.calls}")
+    host = Host(a, answer={"mempool": timeout, "wallet": b["mined"]["wallet"]})
+    got = s.restart_during(host, 7)
+    if got["side"] != "unknown":
+        p.append(f"a timeout beside a found wallet transaction gives the side {got['side']!r}, not 'unknown'")
+    for fail_at in ("systemctl stop", "systemctl is-active", "withdrawals", "getmempoolentry", "gettransaction"):
+        host = Host(a, fail_at=fail_at)
+        try:
+            got = s.restart_during(host, 7)
+        except Exception as e:
+            p.append(f"a probe failure at {fail_at} raised {type(e).__name__}: {e}")
+            continue
+        said = s.line("E.6", s.restart_send(lines, 1, dict(got, restarted=got["restarted"] and 1990)), tested=got["side"])
+        if host.calls[-1] != start or got["restarted"] is None:
+            p.append(f"a probe failure at {fail_at} left fbx-custody stopped: calls {host.calls}")
+        if not said.startswith("FAIL E.6: the restart probe failed: "):
+            p.append(f"a probe failure at {fail_at} gives {said!r}, not the probe's failure")
+    host = Host(a, fail_at="getmempoolentry", start_fails=True)
+    got = s.restart_during(host, 7)
+    said = s.line("E.6", s.restart_send(lines, 1, got), tested=got["side"])
+    if not (said.startswith("FAIL E.6: the restart probe failed: ") and "fbx-custody did not start again: systemctl start exited 1" in said):
+        p.append(f"a probe failure and a failed start give {said!r}, not both failures, the probe's first")
 
 
 def e7(s, a, passed, p):
