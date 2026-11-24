@@ -1,0 +1,476 @@
+import json
+import os
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import pilot_cert_play as host_play
+import pilot_custody_tls as tls
+import pilot_secret_paths as secret_paths
+
+ROOT = Path(__file__).resolve().parent.parent
+CERT = ROOT / "deploy" / "pilot-cert"
+CUSTODY_PLAY = "/repo/deploy/pilot-cert/ansible/custody.yml"
+REGISTRY = "688090942172.dkr.ecr.us-east-1.amazonaws.com/fbx-custody"
+RAIL = "BTC/bitcoin-regtest"
+WALLET = "fbx-pilot-testnet4"
+INTERNAL_IP = "172.31.33.120"
+PARAMETER = "/fbx-pilot/cert/testnet4-wallet-passphrase"
+USER = "fbx-custody"
+NODE_USER = "bitcoin-testnet4"
+MOUNT = "/srv/bitcoin-testnet4"
+RUN_DIR = "/run/fbx-custody"
+PASSPHRASE = f"{RUN_DIR}/passphrase"
+COOKIE = "/run/bitcoin-testnet4/rpc.cookie"
+TLS_DIR = "/etc/fbx-custody/tls"
+LOG = "/var/log/fbx-custody/service.log"
+AWS_ZIP = "awscli-exe-linux-x86_64-2.40.0.zip"
+AWS_ZIP_URL = f"https://awscli.amazonaws.com/{AWS_ZIP}"
+LEASE_BOUND_S = 90
+RESTART_S = 30
+BOUND_S = 120
+REGTEST_CONF = f"""chain=regtest
+server=1
+listen=0
+disablewallet=0
+fallbackfee=0.0001
+rpccookieperms=group
+rpccookiefile={COOKIE}
+[regtest]
+rpcbind=127.0.0.1
+rpcallowip=127.0.0.1
+rpcport=48332
+"""
+FAKE_AWS = f"""#!/bin/sh
+echo "aws $*" >> /var/lib/fbx-test/aws.calls
+case "$*" in
+  'ec2 describe-volumes '*) cat /etc/fbx-test/attached ;;
+  'ssm get-parameter --region us-east-1 --name {PARAMETER} --with-decryption --query Parameter.Value --output text') cat /etc/fbx-test/ssm-answer ;;
+  'ecr get-login-password --region us-east-1') echo fbx-test-ecr-token ;;
+  *) echo "the test's aws does not answer $*" >&2; exit 2 ;;
+esac
+"""
+FORWARD = r"""
+import socket
+import sys
+import threading
+
+listen, target = sys.argv[1], (sys.argv[2], int(sys.argv[3]))
+
+
+def pipe(a, b):
+    try:
+        while True:
+            data = a.recv(65536)
+            if not data:
+                break
+            b.sendall(data)
+    except OSError:
+        pass
+    finally:
+        for s in (a, b):
+            try:
+                s.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+
+server = socket.create_server((listen, 9443))
+while True:
+    client, _ = server.accept()
+    upstream = socket.create_connection(target, timeout=10)
+    upstream.settimeout(None)
+    threading.Thread(target=pipe, args=(client, upstream), daemon=True).start()
+    threading.Thread(target=pipe, args=(upstream, client), daemon=True).start()
+"""
+results = []
+
+
+def fail(message):
+    print(f"FAIL: {message}", flush=True)
+    sys.exit(1)
+
+
+def check(number, name, problems):
+    results.append((number, name, problems))
+
+
+def operator_key(work, n):
+    key = work / f"operator-{n}.key"
+    subprocess.run(["openssl", "genpkey", "-algorithm", "ed25519", "-out", str(key)], check=True, capture_output=True)
+    der = subprocess.run(["openssl", "pkey", "-in", str(key), "-pubout", "-outform", "DER"], check=True, capture_output=True).stdout
+    return der[-32:].hex()
+
+
+def launch_terms(work):
+    path = work / "terms.json"
+    path.write_text(json.dumps({"operators": sorted(operator_key(work, n) for n in range(2)),
+                                "rails": [{"minimum": "10000", "rail": RAIL, "token": None}]}))
+    os.chmod(path, 0o600)
+    return path
+
+
+class Box:
+    def __init__(self, host):
+        self.host = host
+
+    def sh(self, script, check=True, timeout=600, stdin=None):
+        return self.host.sh(script, check=check, timeout=timeout, stdin=stdin)
+
+    def put(self, path, text, mode="0600", owner="root"):
+        self.sh(f"install -D -m {mode} -o {owner} -g {owner} /dev/stdin {path}", stdin=text)
+
+    def cli(self, *args, wallet=None, stdin=None, check=True):
+        target = f" -rpcwallet={wallet}" if wallet else ""
+        return self.sh(f"runuser -u {NODE_USER} -- /usr/local/bin/bitcoin-cli -datadir={MOUNT}{target} {' '.join(args)}", check=check,
+                       stdin=stdin, timeout=300)
+
+    def active(self):
+        return self.sh("systemctl is-active fbx-custody", check=False).stdout.strip()
+
+    def log_size(self):
+        r = self.sh(f"stat -c %s {LOG}", check=False)
+        return int(r.stdout.strip()) if r.returncode == 0 else 0
+
+    def lease_after(self, offset, bound=LEASE_BOUND_S):
+        deadline = time.monotonic() + bound
+        while time.monotonic() < deadline:
+            r = self.sh(f"tail -c +{offset + 1} {LOG} 2>/dev/null | grep -c '^lease held$' || true", check=False)
+            if r.stdout.strip() not in ("", "0"):
+                return True
+            time.sleep(1)
+        return False
+
+    def exists(self, path):
+        return self.sh(f"test -e {path}", check=False).returncode == 0
+
+    def unlocked_until(self):
+        r = self.cli("getwalletinfo", wallet=WALLET, check=False)
+        return json.loads(r.stdout).get("unlocked_until") if r.returncode == 0 else None
+
+    def tail(self, n=40):
+        return self.sh(f"tail -n {n} {LOG} 2>&1; journalctl -u fbx-custody --no-pager -n {n} 2>&1", check=False).stdout[-2000:]
+
+
+def gateway(network):
+    r = host_play.docker("network", "inspect", network, "--format", "{{(index .IPAM.Config 0).Gateway}}")
+    ip = r.stdout.strip()
+    if not re.fullmatch(r"\d+\.\d+\.\d+\.\d+", ip):
+        fail(f"the test network {network} has no gateway address: {ip!r}")
+    return ip
+
+
+def node(box):
+    v = host_play.volume(9)
+    box.host.disk("service-node", [f"disk/by-id/nvme-Amazon_Elastic_Block_Store_{host_play.serial(v)}"], serial_short=host_play.serial(v))
+    rc, out = box.host.play(v, [host_play.INSTANCE])
+    if rc != 0:
+        fail(f"the node play exited {rc}: {out[-1500:]}")
+    box.put(f"{MOUNT}/bitcoin.conf", REGTEST_CONF, mode="0400", owner=NODE_USER)
+    box.sh("systemctl restart bitcoind-testnet4")
+    up = box.cli("-rpcwait", "-rpcwaittimeout=120", "getblockchaininfo", check=False)
+    if up.returncode != 0 or json.loads(up.stdout).get("chain") != "regtest":
+        fail(f"the regtest node in place of testnet4 did not answer: {(up.stdout + up.stderr)[-500:]}")
+
+
+def operators_wallet(box, passphrase):
+    box.cli("-named", "-stdin", "createwallet", f"wallet_name={WALLET}", "descriptors=true", "load_on_startup=true",
+            stdin=f"passphrase={passphrase}\n")
+    house = box.cli("getnewaddress", "house", "bech32", wallet=WALLET).stdout.strip()
+    box.cli("generatetoaddress", "1", house)
+    if box.unlocked_until() != 0:
+        fail("the operator's wallet is not encrypted and locked")
+
+
+def custody_tls(box, cert, custody):
+    server_ca = cert.ca("server")
+    box.sh(f"install -d -m 0755 /etc/fbx-custody {TLS_DIR}")
+    for src, name in ((server_ca, "server-ca.pem"), (custody["pem"], "client.pem"), (custody["key"], "client.key")):
+        host_play.docker("cp", str(src), f"{box.host.name}:{TLS_DIR}/{name}")
+    box.sh(f"chown root:root {TLS_DIR}/* && chmod 0600 {TLS_DIR}/client.key && chmod 0644 {TLS_DIR}/*.pem")
+
+
+def load_image(box, image):
+    up = box.sh(f"for i in $(seq 1 {BOUND_S}); do systemctl is-active --quiet docker && docker info >/dev/null 2>&1 && exit 0; sleep 1; done; exit 1",
+                check=False, timeout=BOUND_S + 30)
+    if up.returncode != 0:
+        fail("Docker did not start in the test host")
+    saved = subprocess.Popen(["docker", "save", image], stdout=subprocess.PIPE)
+    loaded = subprocess.run(["docker", "exec", "-i", box.host.name, "docker", "load", "-q"], stdin=saved.stdout, capture_output=True, text=True,
+                            timeout=900, check=False)
+    saved.stdout.close()
+    if saved.wait(timeout=900) != 0 or loaded.returncode != 0:
+        fail(f"loading {image} into the test host failed: {loaded.stderr[-500:]}")
+    box.sh(f"docker tag {image} {REGISTRY}:test && docker rmi {image} >/dev/null")
+    digest = box.sh(f"docker image inspect --format '{{{{.Id}}}}' {REGISTRY}:test").stdout.strip()
+    repo = json.loads(box.sh(f"docker image inspect --format '{{{{json .RepoDigests}}}}' {REGISTRY}:test").stdout)
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest) or f"{REGISTRY}@{digest}" not in repo:
+        fail(f"the loaded image has the id {digest!r} and the digests {repo}, not one digest under {REGISTRY}")
+    return f"{REGISTRY}@{digest}"
+
+
+def custody_play(box, custody_image, journal, check_mode=False):
+    extra = {"cert_instance_id": host_play.INSTANCE, "custody_image": custody_image, "custody_journal": journal, "custody_rail": RAIL,
+             "custody_aws": "/usr/local/bin/aws"}
+    args = ["exec", box.host.name, "ansible-playbook", "-i", "/etc/fbx-test/inventory", CUSTODY_PLAY, "-e", json.dumps(extra)]
+    if check_mode:
+        args.append("--check")
+    r = host_play.docker(*args, check=False, timeout=1800)
+    out = r.stdout + r.stderr
+    box.sh("cat >> /var/lib/fbx-test/play.log", stdin=out)
+    return r.returncode, out
+
+
+def s5_1(box, custody_image, offset):
+    problems = []
+    if box.active() != "active":
+        problems.append(f"fbx-custody is {box.active()!r}, not active: {box.tail()}")
+    unit = box.sh("systemctl cat fbx-custody", check=False).stdout
+    if f" {custody_image}" not in unit or "--pull never" not in unit:
+        problems.append(f"the unit does not start {custody_image} by digest with --pull never")
+    inspect = box.sh("docker inspect fbx-custody", check=False)
+    if inspect.returncode != 0:
+        problems.append("no container fbx-custody runs")
+    else:
+        got = json.loads(inspect.stdout)[0]
+        if got["Config"]["Image"] != custody_image or got["Image"] != custody_image.rsplit("@", 1)[1]:
+            problems.append(f"the container runs {got['Config']['Image']} ({got['Image']}), not {custody_image}")
+    if not box.lease_after(offset):
+        problems.append(f"no 'lease held' line in {LOG} within {LEASE_BOUND_S} s of the start: {box.tail()}")
+    check("S5.1", "the_unit_starts_the_image_by_digest_and_says_lease_held", problems)
+
+
+def s5_2(box):
+    problems = []
+    ids = {}
+    for name in (USER, NODE_USER):
+        r = box.sh(f"getent passwd {name} | cut -d: -f3,4", check=False).stdout.strip()
+        ids[name] = r.split(":") if r else ["", ""]
+    uid, gid = ids[USER]
+    node_gid = ids[NODE_USER][1]
+    inspect = box.sh("docker inspect fbx-custody", check=False)
+    if inspect.returncode != 0 or not uid:
+        check("S5.2", "the_container_user_reads_the_passphrase_and_cookie_and_nothing_else", [f"no container or no user {USER}"])
+        return
+    got = json.loads(inspect.stdout)[0]
+    hc = got["HostConfig"]
+    if got["Config"]["User"] != f"{uid}:{gid}":
+        problems.append(f"docker inspect User is {got['Config']['User']!r}, not {uid}:{gid}")
+    if hc.get("GroupAdd") != [node_gid]:
+        problems.append(f"GroupAdd is {hc.get('GroupAdd')}, not [{node_gid}] ({NODE_USER})")
+    if not hc.get("ReadonlyRootfs") or hc.get("CapDrop") != ["ALL"] or "no-new-privileges" not in (hc.get("SecurityOpt") or []) \
+            or hc.get("NetworkMode") != "host":
+        problems.append(f"the container is not read-only, ALL capabilities dropped, no-new-privileges, host network: {hc.get('ReadonlyRootfs')} "
+                        f"{hc.get('CapDrop')} {hc.get('SecurityOpt')} {hc.get('NetworkMode')}")
+    mounts = sorted((m["Source"], m["Destination"], m["RW"]) for m in got["Mounts"])
+    want = sorted([(TLS_DIR, TLS_DIR, False), (RUN_DIR, RUN_DIR, False), ("/run/bitcoin-testnet4", "/run/bitcoin-testnet4", False)])
+    if mounts != want:
+        problems.append(f"the mounts are {mounts}, not {want}")
+    pid = got["State"]["Pid"]
+    status = box.sh(f"cat /proc/{pid}/status", check=False).stdout
+    fields = dict(line.split(":", 1) for line in status.splitlines() if ":" in line)
+    if fields.get("Uid", "").split() != [uid] * 4 or fields.get("Gid", "").split() != [gid] * 4 or fields.get("Groups", "").split() != [node_gid]:
+        problems.append(f"the service process has Uid {fields.get('Uid')}, Gid {fields.get('Gid')}, Groups {fields.get('Groups')}, "
+                        f"not {uid}, {gid} and [{node_gid}]")
+    for path in (PASSPHRASE, COOKIE, f"{TLS_DIR}/client.key"):
+        if box.sh(f"docker exec fbx-custody sh -c 'cat {path} > /dev/null'", check=False).returncode != 0:
+            problems.append(f"the container user cannot read {path}")
+    readable = box.sh(f"setpriv --reuid {uid} --regid {gid} --groups {node_gid} --inh-caps=-all --bounding-set=-all "
+                      f"find {RUN_DIR} /run/bitcoin-testnet4 {MOUNT} /etc/fbx-custody /root -type f -readable 2>/dev/null || true",
+                      check=False).stdout.split()
+    want = sorted([PASSPHRASE, COOKIE, f"{TLS_DIR}/client.key", f"{TLS_DIR}/client.pem", f"{TLS_DIR}/server-ca.pem", "/etc/fbx-custody/service.env"])
+    if sorted(readable) != want:
+        problems.append(f"the service's user and groups read {sorted(readable)}, not {want}")
+    modes = box.sh(f"stat -c '%n %a %U %G' {RUN_DIR} {PASSPHRASE} {TLS_DIR}/client.key", check=False).stdout.splitlines()
+    want = [f"{RUN_DIR} 700 {USER} {USER}", f"{PASSPHRASE} 400 {USER} {USER}", f"{TLS_DIR}/client.key 400 {USER} {USER}"]
+    if modes != want:
+        problems.append(f"the runtime directory, passphrase and client key are {modes}, not {want}")
+    check("S5.2", "the_container_user_reads_the_passphrase_and_cookie_and_nothing_else", problems)
+
+
+def s5_3(box):
+    problems = []
+    if not box.exists(PASSPHRASE):
+        problems.append(f"{PASSPHRASE} is missing while the service runs")
+    box.sh("systemctl stop fbx-custody", check=False)
+    if box.exists(PASSPHRASE):
+        problems.append(f"{PASSPHRASE} is still there after systemctl stop")
+    if box.sh("docker ps -aq --filter name=^fbx-custody$").stdout.strip():
+        problems.append("the container is still there after systemctl stop")
+    offset = box.log_size()
+    box.sh("systemctl start fbx-custody", check=False)
+    if not box.exists(PASSPHRASE) or not box.lease_after(offset):
+        problems.append(f"a start after the stop did not bring the passphrase back and say lease held: {box.tail()}")
+    killed = box.sh("docker kill fbx-custody", check=False).returncode == 0
+    deadline = time.monotonic() + RESTART_S - 5
+    seen = ""
+    while time.monotonic() < deadline:
+        seen = box.sh("systemctl show -p ActiveState -p SubState --value fbx-custody", check=False).stdout.split()
+        if seen == ["activating", "auto-restart"]:
+            break
+        time.sleep(0.5)
+    if not killed or seen != ["activating", "auto-restart"]:
+        problems.append(f"after the container was killed the unit is {seen}, not waiting to restart")
+    elif box.exists(PASSPHRASE):
+        problems.append(f"{PASSPHRASE} is there while the unit waits to restart after its container died")
+    offset = box.log_size()
+    if not box.lease_after(offset, RESTART_S + LEASE_BOUND_S):
+        problems.append(f"the unit did not restart and say lease held within {RESTART_S + LEASE_BOUND_S} s: {box.tail()}")
+    check("S5.3", "passphrase_exists_only_while_the_service_runs", problems)
+
+
+def s5_4(box, right, wrong):
+    problems = []
+    box.put("/etc/fbx-test/ssm-answer", wrong + "\n")
+    offset = box.log_size()
+    started = box.sh("systemctl restart fbx-custody", check=False).returncode
+    time.sleep(2)
+    if started == 0 or box.active() == "active":
+        problems.append(f"a start with a wrong passphrase exited {started} and the unit is {box.active()!r}")
+    if box.sh("docker ps -aq --filter name=^fbx-custody$").stdout.strip():
+        problems.append("a container runs although the passphrase is wrong")
+    if box.exists(PASSPHRASE):
+        problems.append(f"{PASSPHRASE} is left after the refused start")
+    if box.unlocked_until() != 0:
+        problems.append("the wallet is not locked after the refused start")
+    if box.sh(f"tail -c +{offset + 1} {LOG} | grep -c '^lease ' || true", check=False).stdout.strip() not in ("", "0"):
+        problems.append("the service said a lease line after a refused start")
+    box.put("/etc/fbx-test/ssm-answer", right + "\n")
+    offset = box.log_size()
+    box.sh("systemctl restart fbx-custody", check=False)
+    if not box.lease_after(offset):
+        problems.append(f"the right passphrase did not start the service again: {box.tail()}")
+    check("S5.4", "a_wrong_passphrase_fails_the_start", problems)
+
+
+def s5_5(box):
+    problems = []
+
+    def on_host(argv, program):
+        r = host_play.docker("exec", "-i", box.host.name, *argv, check=False, timeout=900, stdin=program)
+        return r.returncode, r.stdout + r.stderr
+
+    values = ["/etc/fbx-test/right-passphrase", "/etc/fbx-test/wrong-passphrase"]
+    files = ["/var/lib/fbx-test/play.log"]
+    box.cli("-named", "createwallet", "wallet_name=fbx-test-plant", "descriptors=true")
+    box.sh(f"runuser -u {NODE_USER} -- /usr/local/bin/bitcoin-cli -datadir={MOUNT} -rpcwallet=fbx-test-plant listdescriptors true > /tmp/fbx-planted-descriptor")
+    box.cli("unloadwallet", "fbx-test-plant")
+    planter = box.sh("setsid sh -c 'FBX_PLANTED=\"$(cat /etc/fbx-test/right-passphrase)\" exec sleep 600' > /dev/null 2>&1 < /dev/null & echo $!").stdout.strip()
+    rc, out = secret_paths.cert_host_scan(on_host, values, files)
+    if rc == 0 or "FOUND /tmp/fbx-planted-descriptor" not in out:
+        problems.append(f"the scan did not find the private descriptor planted in /tmp: {out[-800:]}")
+    if f"FOUND /proc/{planter}/environ" not in out:
+        problems.append(f"the scan did not find the passphrase planted in process {planter}'s environment: {out[-800:]}")
+    box.sh(f"kill {planter}; rm -f /tmp/fbx-planted-descriptor", check=False)
+    rc, out = secret_paths.cert_host_scan(on_host, values, files)
+    if rc != 0:
+        problems.append(f"the passphrase or a private key is in a place the service, the play or the logs wrote: {out[-1500:]}")
+    for group in secret_paths.CERT_HOST_REQUIRED + files:
+        if f"PASS {group}" not in out.splitlines():
+            problems.append(f"the scan did not read {group}")
+    if box.sh("grep -c . /etc/fbx-custody/service.env", check=False).returncode != 0 or \
+            box.sh("grep -qF -f /etc/fbx-test/right-passphrase /etc/fbx-custody/service.env", check=False).returncode == 0:
+        problems.append("/etc/fbx-custody/service.env is missing or holds the passphrase")
+    check("S5.5", "no_secret_in_argv_environ_inspect_logs_or_backup_output", problems)
+
+
+def main():
+    image = os.environ.get("FBX_CUSTODY_IMAGE")
+    if not image:
+        fail("FBX_CUSTODY_IMAGE is required: the fbx-custody service image, built with `docker build -t fbx-custody:<commit> <fbx-custody checkout>`")
+    for tool in ("docker", "cargo", "openssl"):
+        if shutil.which(tool) is None:
+            fail(f"{tool} is required")
+    if subprocess.run(["docker", "image", "inspect", image], capture_output=True, check=False).returncode != 0:
+        fail(f"FBX_CUSTODY_IMAGE names {image}, which this Docker does not hold")
+    for path in (CERT / "ansible" / "custody.yml", CERT / "cert-ca.sh"):
+        if not path.is_file():
+            fail(f"{path.relative_to(ROOT)} is missing")
+    exe = tls.exchange_binary()
+    run = f"fbx-test-{time.strftime('%Y%m%dt%H%M%Sz', time.gmtime())}-{secrets.token_hex(4)}"
+    network = f"{run}-net"
+    test_image = None
+    host = None
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            os.chmod(work, 0o700)
+            right, wrong = secrets.token_hex(32), secrets.token_hex(32)
+            cert = tls.Ca(work, "cert-ca")
+            cert.call("init")
+            server = cert.leaf("server", "internal")
+            custody = cert.leaf("custody", "custody-client")
+            operator = cert.leaf("operator", "operator-client")
+            feed_url, feed_ca = tls.feed(work)
+            tlsd = tls.tls_dir(cert, work, "cert-tls", server, custody["printed"] or custody["spki"], operator["printed"] or operator["spki"])
+            host_play.docker("network", "create", network)
+            test_image = host_play.build(run)
+            host = host_play.Host(run, test_image, ["--network", network, "--mount", "type=volume,dst=/var/lib/docker",
+                                                     "--mount", "type=volume,dst=/var/lib/containerd"])
+            gw = gateway(network)
+            exchange = tls.Exchange(exe, work, "cert-service", feed_url, feed_ca, tlsd)
+            exchange.env["FBX_CUSTODY_LISTEN"] = f"{gw}:0"
+            exchange.env["FBX_LAUNCH_TERMS"] = str(launch_terms(work))
+            exchange.serve()
+            deadline, answer = time.monotonic() + tls.START_BOUND_S, None
+            while time.monotonic() < deadline:
+                answer = tls.ask(exchange.custody, tlsd["server_ca"], custody, host=gw)
+                if answer[0] == 200:
+                    break
+                time.sleep(0.5)
+            if answer[0] != 200:
+                fail(f"the exchange's custody listener on {gw} did not answer GET journal: {answer}")
+            journal = json.loads(answer[2])["launch"]
+            host.seed()
+            box = Box(host)
+            box.sh("cat > /usr/local/bin/aws && chmod 755 /usr/local/bin/aws", stdin=FAKE_AWS)
+            box.put("/etc/fbx-test/ssm-answer", right + "\n")
+            box.put("/etc/fbx-test/right-passphrase", right + "\n")
+            box.put("/etc/fbx-test/wrong-passphrase", wrong + "\n")
+            host_play.docker("cp", "-L", str(host_play.fetch(AWS_ZIP_URL, AWS_ZIP)), f"{host.name}:/var/cache/fbx/{AWS_ZIP}")
+            box.sh(f"ip addr add {INTERNAL_IP}/32 dev lo && cat > /usr/local/sbin/fbx-test-forward", stdin=FORWARD)
+            host_play.docker("exec", "-d", host.name, "python3", "-I", "/usr/local/sbin/fbx-test-forward", INTERNAL_IP, gw, str(exchange.custody))
+            node(box)
+            operators_wallet(box, right)
+            custody_tls(box, cert, custody)
+            custody_image = load_image(box, image)
+            offset = box.log_size()
+            rc, out = custody_play(box, custody_image, journal)
+            if rc != 0:
+                fail(f"the custody play exited {rc}: {out[-2500:]}")
+            s5_1(box, custody_image, offset)
+            s5_2(box)
+            s5_3(box)
+            s5_4(box, right, wrong)
+            s5_5(box)
+    finally:
+        if host is not None:
+            host.sh("systemctl stop fbx-custody", check=False, timeout=300)
+            host.detach()
+        tls.undo_all()
+        names = host_play.docker("ps", "-aq", "--filter", f"name=^{run}-", check=False).stdout.split()
+        if names:
+            host_play.docker("rm", "-f", "-v", *names, check=False, timeout=300)
+        host_play.docker("network", "rm", network, check=False)
+        if test_image:
+            host_play.docker("image", "rm", test_image, check=False)
+    failed = 0
+    for number, name, problems in sorted(results):
+        if problems:
+            failed += 1
+            print(f"FAIL {number} {name}: {'; '.join(problems)}")
+        else:
+            print(f"PASS {number} {name}")
+    want = {"S5.1", "S5.2", "S5.3", "S5.4", "S5.5"}
+    if failed or {number for number, _, _ in results} != want:
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

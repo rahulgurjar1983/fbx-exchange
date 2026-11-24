@@ -255,6 +255,7 @@ case "$*" in
   *" output -raw region") echo us-east-1 ;;
   *" output -raw cert_custody_instance_id") cat "$fake/instance" ;;
   *" output -raw data_volume_id") echo vol-0aaaaaaaaaaaaaaaa ;;
+  *" output -raw custody_repository_url") echo 688090942172.dkr.ecr.us-east-1.amazonaws.com/fbx-custody ;;
 esac
 FAKE
 cat > "$fake/bin/aws" <<'FAKE'
@@ -287,7 +288,10 @@ mkdir -p "$fake/repo/deploy/pilot-cert/ansible" "$fake/repo/deploy/aws"
 cp "$cert/play.sh" "$cert/tf.sh" "$fake/repo/deploy/pilot-cert/"
 cp "$cert/ansible/ansible.cfg" "$fake/repo/deploy/pilot-cert/ansible/"
 cp "$root/deploy/aws/host-key.sh" "$fake/repo/deploy/aws/"
-touch "$fake/repo/deploy/pilot-cert/ansible/node.yml"
+touch "$fake/repo/deploy/pilot-cert/ansible/node.yml" "$fake/repo/deploy/pilot-cert/ansible/custody.yml"
+launch=1d2c3b4a1d2c3b4a1d2c3b4a1d2c3b4a1d2c3b4a1d2c3b4a1d2c3b4a1d2c3b4a
+mkdir -p "$fake/repo/deploy/pilot-cert/evidence"
+printf '{"spki_sha256": ["%s"], "launch": ["%s"], "descriptor_checksums": []}\n' "$(printf 'e%.0s' {1..64})" "$launch" > "$fake/repo/deploy/pilot-cert/evidence/cert-artifacts.json"
 git -C "$fake/repo" init -q
 git -C "$fake/repo" add -A
 git -C "$fake/repo" -c user.name=check -c user.email=check@example.invalid commit -q -m copy
@@ -349,6 +353,39 @@ for extra in "-e ansible_host=10.81.1.158" "--limit other" "--check --diff" "-e 
 done
 echo "PASS N.4 the_play_refuses_the_mainnet_instance_id: play.sh refuses i-011bee10bcf21df2a by literal before any EC2 call, and an instance tagged otherwise, untagged or in another subnet before any session; the certification custody instance reaches the play with this module's volume and instance; play.sh takes no argument but --check (anything else: usage, exit 2, before any call); a caller environment holding any ANSIBLE_* variable is refused (exit 2) before any call; Ansible runs with a fixed environment and ANSIBLE_CONFIG pinned to the repo's ansible.cfg"
 
+digest="sha256:$(printf 'a%.0s' {1..64})"
+image="688090942172.dkr.ecr.us-east-1.amazonaws.com/fbx-custody@$digest"
+for flags in "" "--check"; do
+  : > "$fake/log"
+  read -r -a words <<<"$flags"
+  playing i-0123456789abcdef0 "$good" custody "$digest" "${words[@]}" > "$fake/out" 2>&1 || { cat "$fake/out" "$fake/log"; echo "FAIL W10: play.sh custody $digest $flags refused the certification custody instance" >&2; exit 1; }
+  want="/deploy/pilot-cert/ansible/custody.yml -e {\"cert_instance_id\":\"i-0123456789abcdef0\",\"custody_image\":\"$image\",\"custody_journal\":\"$launch\"}"
+  line="$(grep '^ansible-playbook ' "$fake/log" || true)"
+  [ "$(grep -c . <<<"$line")" = 1 ] && [[ "$line" == *"$want${flags:+ $flags}" ]] \
+    || { cat "$fake/log"; echo "FAIL W10: play.sh custody $flags did not run custody.yml with the instance, the image by digest under the module's repository and the inventory's launch hash" >&2; exit 1; }
+  if grep -q '/deploy/pilot-cert/ansible/node.yml' "$fake/log"; then cat "$fake/log"; echo "FAIL W10: play.sh custody ran the node play" >&2; exit 1; fi
+done
+for extra in "custody" "custody sha256:abc" "custody $(printf 'a%.0s' {1..64})" "custody sha256:$(printf 'A%.0s' {1..64})" "custody $digest --diff" "custody $digest -e x=1" "node $digest"; do
+  : > "$fake/log"
+  read -r -a words <<<"$extra"
+  set +e
+  playing i-0123456789abcdef0 "$good" "${words[@]}" > "$fake/out" 2>&1
+  rc=$?
+  set -e
+  { [ "$rc" = 2 ] && grep -qF "usage: deploy/pilot-cert/play.sh <commit> [--check]" "$fake/out"; } || { cat "$fake/out"; echo "FAIL W10: play.sh $extra exited $rc without its usage, not 2" >&2; exit 1; }
+  if grep -q . "$fake/log"; then cat "$fake/log"; echo "FAIL W10: play.sh $extra acted before it refused the argument" >&2; exit 1; fi
+done
+for evidence in '{"launch": ["1d2c", "x"]}' '{"launch": []}' 'not json'; do
+  printf '%s\n' "$evidence" > "$fake/repo/deploy/pilot-cert/evidence/cert-artifacts.json"
+  git -C "$fake/repo" -c user.name=check -c user.email=check@example.invalid commit -q -a -m evidence
+  commit="$(git -C "$fake/repo" rev-parse HEAD)"
+  : > "$fake/log"
+  if playing i-0123456789abcdef0 "$good" custody "$digest" > "$fake/out" 2>&1; then cat "$fake/out"; echo "FAIL W10: play.sh custody went on with the inventory $evidence" >&2; exit 1; fi
+  grep -qF 'deploy/pilot-cert/evidence/cert-artifacts.json' "$fake/out" || { cat "$fake/out"; echo "FAIL W10: play.sh custody did not name the inventory it refused" >&2; exit 1; }
+  if grep -q '^ssh \|^ansible-playbook ' "$fake/log"; then cat "$fake/log"; echo "FAIL W10: play.sh custody opened a session with the inventory $evidence" >&2; exit 1; fi
+done
+echo "PASS W10 play.sh custody: play.sh <commit> custody sha256:<digest> [--check] runs custody.yml alone with the module's instance, the image by digest under the module's ECR repository and the one launch hash of deploy/pilot-cert/evidence/cert-artifacts.json; a malformed digest or another argument is its usage (exit 2) before any call; an inventory without exactly one well-formed launch hash is refused before any session"
+
 python3 -I "$root/check/pilot_cert_play.py"
 python3 -I "$root/check/pilot_custody_compose.py"
 python3 -I "$root/check/cert_artifacts_absent_selftest.py"
@@ -356,5 +393,5 @@ python3 -I "$root/check/pilot_custody_tls.py"
 python3 -I "$root/check/pilot_custody_smoke_selftest.py"
 python3 -I "$root/check/mainnet_node_readonly_selftest.py"
 
-shellcheck "$cert/tf.sh" "$cert/play.sh" "$cert/cert-ca.sh" "$root/check/pilot_cert.sh" "$root/check/pilot_cert/fence-init"
-echo "PASS: shellcheck deploy/pilot-cert/tf.sh deploy/pilot-cert/play.sh deploy/pilot-cert/cert-ca.sh check/pilot_cert.sh check/pilot_cert/fence-init"
+shellcheck "$cert/tf.sh" "$cert/play.sh" "$cert/cert-ca.sh" "$cert/ansible/custody-passphrase" "$root/check/pilot_cert.sh" "$root/check/pilot_cert_service.sh" "$root/check/pilot_cert/fence-init"
+echo "PASS: shellcheck deploy/pilot-cert/tf.sh deploy/pilot-cert/play.sh deploy/pilot-cert/cert-ca.sh deploy/pilot-cert/ansible/custody-passphrase check/pilot_cert.sh check/pilot_cert_service.sh check/pilot_cert/fence-init"
