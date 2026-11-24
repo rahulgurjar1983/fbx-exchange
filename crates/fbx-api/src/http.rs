@@ -5536,6 +5536,28 @@ fn withdrawal_error(code: &'static str) -> ApiError {
     ApiError::new(StatusCode::BAD_REQUEST, code, format!("invalid {code}"))
 }
 
+fn expected_account(body: &[u8], account: AccountId) -> Result<(), ApiError> {
+    let Ok(v) = serde_json::from_slice::<Value>(body) else {
+        return Ok(());
+    };
+    let Some(field) = v.get("expect_account") else {
+        return Ok(());
+    };
+    let named = field
+        .as_str()
+        .filter(|t| t.len() == 32 && t.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+        .and_then(|t| u128::from_str_radix(t, 16).ok())
+        .ok_or_else(|| withdrawal_error("expect_account"))?;
+    if named != account.get() {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "account",
+            "the request names another account",
+        ));
+    }
+    Ok(())
+}
+
 fn withdrawal_amount(raw: &str, precision: u32) -> Option<u128> {
     let (whole, fraction) = raw.split_once('.').unwrap_or((raw, ""));
     if whole.is_empty()
@@ -5679,6 +5701,9 @@ async fn cancel_withdrawal(
         Ok(account) => account,
         Err(e) => return st.error(e),
     };
+    if let Err(e) = expected_account(&body, account) {
+        return st.error(e);
+    }
     let admitted = {
         let limiter = st.withdrawal.lock().unwrap_or_else(PoisonError::into_inner);
         crate::sign_in::admitted(&limiter, &account)
@@ -5727,6 +5752,9 @@ async fn withdrawal(
         Ok(account) => account,
         Err(e) => return st.error(e),
     };
+    if let Err(e) = expected_account(&body, account) {
+        return st.error(e);
+    }
     let admitted = {
         let limiter = st.withdrawal.lock().unwrap_or_else(PoisonError::into_inner);
         crate::sign_in::admitted(&limiter, &account)

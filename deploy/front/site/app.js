@@ -1310,7 +1310,7 @@
         return;
       }
       showIntent(f, "");
-      const out = await settle(mine, guarded("POST", "/v1/withdrawals", intent));
+      const out = await settle(mine, guarded("POST", "/v1/withdrawals", { ...intent, expect_account: account }));
       await afterAnswer(mine, f, intent, out, true);
     });
   }
@@ -1341,7 +1341,7 @@
         return;
       }
       showIntent(f, "");
-      const out = await settle(mine, guarded("POST", "/v1/withdrawals", intent));
+      const out = await settle(mine, guarded("POST", "/v1/withdrawals", { ...intent, expect_account: mine.account }));
       await afterAnswer(mine, f, intent, out, false);
     });
   }
@@ -1366,7 +1366,7 @@
       }
       return showIntent(f, "");
     }
-    if (r.status === 401) return sessionEnded();
+    if (r.status === 401 || (r.status === 409 && code === "account")) return sessionEnded();
     if (r.status === 403 && code === "aal") return stepUp();
     const words = r.status === 429 ? W_REFUSALS.rate
       : typeof code === "string" ? wordFor(W_REFUSALS, code) : errorText(r);
@@ -1473,8 +1473,9 @@
   async function cancelWithdrawal(id) {
     const mine = s;
     if (!Number.isSafeInteger(id) || id <= 0) return;
-    const r = await guarded("DELETE", `/v1/withdrawals/${id}`);
+    const r = await guarded("DELETE", `/v1/withdrawals/${id}`, { expect_account: mine.account });
     if (s !== mine) return;
+    if (r && r.status === 409 && r.data && r.data.code === "account") return sessionEnded();
     if (r === null || r.status >= 500) setText("w-cancel", "Outcome unknown: reading your withdrawals; the cancel is not sent again.");
     else if (r.status === 200) setText("w-cancel", `Withdrawal ${id} cancelled.`);
     else if (r.status === 409 && r.data && r.data.code === "state") setText("w-cancel", "Too late to cancel: it is already being sent.");
@@ -1672,6 +1673,7 @@
   }
 
   async function guarded(method, path, body) {
+    const mine = s;
     let r;
     try {
       r = await write(method, path, body);
@@ -1683,6 +1685,10 @@
     try {
       const fresh = await request("GET", "/v1/session");
       if (fresh.status !== 200) return null;
+      if (!fresh.data || fresh.data.account !== mine.account) {
+        if (s === mine) sessionEnded();
+        return null;
+      }
       s.csrf = fresh.data.csrf;
       r = await write(method, path, body);
     } catch (e) {
