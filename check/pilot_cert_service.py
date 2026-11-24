@@ -438,7 +438,9 @@ def s5_6(box, recipient, right):
         lines = full.splitlines(keepends=True)
         for n in range(1, 4):
             box.put(STAGES, "".join(lines[:n]))
+            box.sh(f"rm -f {BACKUP}")
             resumed(f"killed after {ALL_STAGES[n - 1]}", "".join(lines[:n]))
+            lines = stage_lines(box).splitlines(keepends=True)
         box.put(STAGES, "".join(lines[:4]))
         box.sh(f"mv {BACKUP} {BACKUP_NEW}")
         resumed("killed before the backup's journal line (the new ciphertext at descriptors.age.new)", "".join(lines[:4]))
