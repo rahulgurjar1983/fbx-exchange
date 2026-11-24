@@ -201,8 +201,9 @@ def restart_during(host, withdrawal_id):
         probe["problems"].append(f"the restart probe failed: {e}")
     finally:
         try:
+            began = time.time()
             host.cert(START)
-            probe["restarted"] = time.time()
+            probe["restarted"] = began
         except (RuntimeError, OSError, subprocess.SubprocessError) as e:
             probe["problems"].append(f"fbx-custody did not start again: {e}")
     return probe
