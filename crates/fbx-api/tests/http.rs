@@ -11587,6 +11587,83 @@ async fn pending_replaces_a_report_without_writing_or_changing_balances() {
 }
 
 #[tokio::test]
+async fn deposit_address_answers_name_the_account_they_are_for() {
+    let p = parts().await;
+    let mut writer = custody_address_writer(&p).await;
+    writer
+        .request_address(A, "BTC/bitcoin-regtest")
+        .expect("ask");
+    writer
+        .address(
+            A,
+            "BTC/bitcoin-regtest",
+            "bcrt1qdepositaddressforaccountaaaaaaaaaa".to_owned(),
+            now_micros(),
+        )
+        .await
+        .expect("address");
+    let address = writer
+        .records()
+        .await
+        .expect("records")
+        .last()
+        .expect("record")
+        .clone();
+    archive_all(&mut writer).await;
+    let clock = Arc::new(SystemClock::with_health(HEALTHY));
+    let s = Box::pin(serve_writer(p, Arc::clone(&clock), config(), writer)).await;
+    let target = "/v1/deposit-address?asset=BTC&network=bitcoin-regtest";
+    let named = |account: AccountId| json!(format!("{:032x}", account.get()));
+    let key = s.key(A, Scope::Read, &[]).await;
+    let (status, answer) = s.call(&key, "GET", target, Value::Null).await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(
+        (answer["state"].as_str(), &answer["account"]),
+        (Some("pending"), &named(A)),
+        "{answer}"
+    );
+    s.app
+        .configure_backup("backup".to_owned())
+        .await
+        .expect("configuration");
+    assert!(
+        s.app
+            .verified_run(fbx_api::BackupPosition {
+                bucket: "backup".to_owned(),
+                checkpoint: Checkpoint::new(address.position, address.hash().expect("hash")),
+                verified_at: clock.now(),
+            })
+            .await
+            .expect("submission")
+    );
+    let (status, answer) = s.call(&key, "GET", target, Value::Null).await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(
+        (answer["state"].as_str(), &answer["account"]),
+        (Some("ready"), &named(A)),
+        "{answer}"
+    );
+}
+
+#[tokio::test]
+async fn deposits_history_names_the_account_on_the_first_and_older_pages() {
+    let (s, _clock) = served_deposit_writer().await;
+    let cursor = hex(&serde_json::to_vec(&(0u64, "")).expect("cursor"));
+    for account in [A, B] {
+        let key = s.key(account, Scope::Read, &[]).await;
+        for query in [String::new(), format!("?before={cursor}")] {
+            let (status, page) = pending_page(&s, &key, &query).await;
+            assert_eq!(status, 200, "{page}");
+            assert_eq!(
+                page["account"],
+                json!(format!("{:032x}", account.get())),
+                "{query}: {page}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn pending_expires_and_does_not_survive_restart() {
     let (s, clock) = served_deposit_writer().await;
     let key = s.key(A, Scope::Read, &[]).await;
