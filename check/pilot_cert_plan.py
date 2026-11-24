@@ -87,9 +87,19 @@ def state_id(plan, address):
     return None
 
 
+def prior_id(plan, address, before):
+    if not isinstance(before, dict):
+        return None, None
+    found = before.get("id")
+    held = state_values(plan, address)
+    if not isinstance(found, str) or not found or held is None or not isinstance(held.get("id"), str) or not held["id"]:
+        return None, None
+    return found, held["id"]
+
+
 def owned(plan, kind, before):
     if not isinstance(before, dict):
-        return None
+        return False
     if kind == "aws_cloudwatch_log_metric_filter":
         return before.get("log_group_name") in LOG_GROUPS
     if kind == "aws_iam_role_policy":
@@ -148,10 +158,13 @@ def problems(plan, destroy):
             continue
         acting.append(c)
         if "update" in actions or "delete" in actions:
-            mine = owned(plan, c.get("type", address.split(".")[0]), c.get("change", {}).get("before"))
-            if mine is None:
-                found.append(f"{address}'s prior identity is unknown, so it may not be updated or deleted")
-            elif not mine:
+            prior = c.get("change", {}).get("before")
+            seen, held = prior_id(plan, address, prior)
+            if seen is None:
+                found.append(f"{address}'s prior identity is unknown (no id in its prior object, or none this state holds at that address), so it may not be updated or deleted")
+            elif seen != held:
+                found.append(f"{address}'s prior id {seen!r} is not the id this state holds there ({held!r}), so it may not be updated or deleted")
+            elif not owned(plan, c.get("type", address.split(".")[0]), prior):
                 found.append(f"{address} is not this module's own (its prior tags or parent ids), so it may not be updated or deleted")
         if destroy:
             if actions != ["delete"]:
