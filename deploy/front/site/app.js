@@ -1537,6 +1537,7 @@
       f.wOlderBusy = false;
     }
     if (s !== mine || s.funds !== f || f.wKey !== key || f.wNext !== before || !fundsRead(r) || !Array.isArray(r.data.withdrawals)) return;
+    if (r.data.account !== mine.account) return sessionEnded();
     f.wOlder.push(...r.data.withdrawals.filter((x) => x && typeof x === "object" && Number.isSafeInteger(x.id) && x.id > 0));
     f.wNext = Number.isSafeInteger(r.data.next) && r.data.next > 0 ? r.data.next : null;
     renderWithdrawals(f);
