@@ -489,7 +489,7 @@ Code review round 1 (build 2), each with a self-test break:
   or any other answer, is unknown and fails `FAIL E.6: the broadcast side is unknown`. It then
   starts the unit. Both sides pass when exactly one send results, and the line ends
   `(tested: before_broadcast)` or `(tested: after_broadcast)`. A withdrawal never seen `sending`
-  fails `FAIL E.6: no restart during the withdrawal`.
+  fails `FAIL E.6: no restart during the withdrawal`. Review round 3 added three rules: once the unit is inactive the withdrawal's journaled state is read, and one already completed, failed or cancelled fails "the restart did not land during the withdrawal"; any unexpected node answer makes the side unknown even when another query found the transaction; the unit is started again in a `finally` path after any attempted stop, and the probe's failure is reported first.
 - **E.8** takes `--reconciliation` as `{"at": <Unix seconds>, "differences": [...]}` (until 3a-3
   slice 4's record form is merged). The smoke reads it after the run's last transaction, waiting
   at most 3,600 s for a record whose `at` is later than every run transaction's `time` and
