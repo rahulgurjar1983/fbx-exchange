@@ -3013,7 +3013,7 @@ async fn dispatch<C: Clock + 'static, F: Feed>(
             };
             let deposit = (status == StatusCode::OK).then_some((account, rail));
             let body = if status == StatusCode::OK {
-                json!({"state": "pending"})
+                json!({"state": "pending", "account": format!("{:032x}", account.get())})
             } else {
                 json!({"code": "rail"})
             };
@@ -3947,7 +3947,7 @@ fn release_ready<C: Clock + 'static, F: Feed>(
             && let Some((address, position)) = service.writer().deposit_address(account, &rail)
             && service.address_inside(position)
         {
-            answer.body = json!({"state": "ready", "address": address});
+            answer.body = json!({"state": "ready", "address": address, "account": format!("{:032x}", account.get())});
         }
         let _ = reply.send(Ok(answer));
     }
@@ -4277,13 +4277,13 @@ fn deposit_list(
                 })
             })
             .collect();
-        let mut body = json!({"pending": pending, "deposits": deposits, "next": next});
+        let mut body = json!({"pending": pending, "deposits": deposits, "next": next, "account": format!("{:032x}", account.get())});
         if pending_more {
             body["pending_more"] = json!(true);
         }
         body
     } else {
-        json!({"deposits": deposits, "next": next})
+        json!({"deposits": deposits, "next": next, "account": format!("{:032x}", account.get())})
     }
 }
 
