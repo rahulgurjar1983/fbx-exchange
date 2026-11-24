@@ -420,6 +420,25 @@ in slice 7 before testers.
 | E.9 | `network_bounds_match_the_plan` (section 5's port table from each source; both groups by `describe-security-groups`) | a rule tcp 9443 from the operator's `/32` → `FAIL E.9` |
 | E.10 | `mainnet_node_untouched` (M.1 over the whole rollout) | none needed |
 
+Slice 6 as built (build 2). Each E check is a judge in `check/pilot_custody_smoke.py` over the
+answers the live run gathers; `check/pilot_custody_smoke_selftest.py` runs every judge on recorded
+answers (spike 16: a local Core 30.2 regtest node's `getaddressesbylabel`, `getaddressinfo`,
+`gettransaction` and `getbalances`, and read-only `describe-security-groups` and
+`describe-alarms`, sanitized, in `check/fixtures/pilot_custody_smoke_answers.json`) and on each
+break, which must give its red line. The live run needs, besides the origin: `--reconciliation`
+(3a-3 slice 4's record's differences for the run, a JSON list, since that record's form is
+fbx-custody's), `FBX_W0_TIME` for M.1, the session-made withdraw key from S-5 at
+`~/.config/fbx/pilot-cert-smoke-withdraw.key` (the `fbx_request.py` key form), the operator leaf
+at `~/.config/fbx/pilot-cert-operator.pem` and `.key`, and slice 5's health lines at
+`/var/log/fbx-custody/health.jsonl`. It reads the cert custody group from the instance itself
+(exactly one group, `fbx-pilot-cert-custody`). Service lines and their times come from
+`logs filter-log-events` on `fbx-pilot-cert-custody-service`, and the page alarm's states from
+`describe-alarm-history`. **Port table change:** the custody leaf never leaves the cert custody
+instance, so E.9 tries it from there against `172.31.33.120:9444` and wants no connection (9444
+is published on loopback alone); its refusal on the operator listener is C.2's offline proof.
+**Not built here:** `check/mainnet_node_readonly.py` (M.1, section 4), which E.10 runs; and no
+live path of the smoke has run (slice 7).
+
 **Slice 7: apply and run** (section 7, by the main session, after the owner's yes to the spend).
 
 ## 7. AWS writes, rollout and rollback
