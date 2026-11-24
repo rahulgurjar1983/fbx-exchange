@@ -43,6 +43,8 @@ KEYS = "/var/lib/fbx-test/keys"
 SECRETS = f"{KEYS}/secrets.json"
 DISK_RUNTIME = "/var/lib/fbx-test/disk-runtime"
 SPY = "/var/lib/fbx-test/spy"
+SYNC_SPY = "/var/lib/fbx-test/sync-spy"
+SYNC_LOG = "/var/lib/fbx-test/sync.log"
 MARKER = "/var/lib/fbx-test/restore-marker"
 DURING = "/var/lib/fbx-test/scan-during"
 RESTORED = "/var/lib/fbx-test/restore.json"
@@ -290,8 +292,26 @@ def wallet_run(box, *args, env=""):
     return r.returncode, r.stdout
 
 
-def create_run(box, recipient):
-    return wallet_run(box, "create", "/usr/local/bin/aws", "us-east-1", PARAMETER, recipient)
+def create_run(box, recipient, env=""):
+    return wallet_run(box, "create", "/usr/local/bin/aws", "us-east-1", PARAMETER, recipient, env=env)
+
+
+def sync_order(box, recipient):
+    box.sh(f"install -d -m 0755 {SYNC_SPY} && rm -f {SYNC_LOG} && rm -rf {MOUNT}/backup && cat > {SYNC_SPY}/sync && chmod 755 {SYNC_SPY}/sync", stdin=f"""#!/bin/sh
+echo "sync $* lines=$(cat {STAGES} 2>/dev/null | wc -l)" >> {SYNC_LOG}
+exec /usr/bin/sync "$@"
+""")
+    rc, out = create_run(box, recipient, env=f"PATH={SYNC_SPY}:$PATH ")
+    log = box.sh(f"cat {SYNC_LOG}", check=False).stdout.splitlines()
+    problems = []
+    if rc != 0:
+        problems.append(f"the fresh run with the sync shim exited {rc}: {out[-600:]}")
+    want = [f"sync {MOUNT} lines=4", f"sync {BACKUP_NEW} lines=4", f"sync {MOUNT}/backup lines=4", f"sync {STAGES} lines=5", f"sync {MOUNT}/backup lines=5"]
+    at = [log.index(w) if w in log else -1 for w in want]
+    if -1 in at or at != sorted(at):
+        problems.append(f"the syncs ran as {log}, not the backup's folder made durable (its parent synced), descriptors.age.new synced, then its folder, "
+                        f"before the backed_up line, and the folder again after the rename ({want} in that order)")
+    return problems
 
 
 def sha(box, path):
@@ -369,6 +389,8 @@ def s5_6(box, recipient, right):
     if recipient is None:
         check("S5.6", "wallet_stages_resume_and_stop_as_stated", ["age-keygen is not on the host, so no backup recipient (the node play installs age)"])
         return
+    drop_wallet(box)
+    problems += sync_order(box, recipient)
     drop_wallet(box)
     rc, out = create_run(box, recipient)
     if rc != 0 or stage_names(box) != ALL_STAGES or wallet_info(box).get("unlocked_until") != 0:
