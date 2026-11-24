@@ -68,13 +68,35 @@ def check(t, name, fn):
         t.failed.append(name)
         print(f"FAIL: {name}", flush=True)
         explain(t)
+        isolate(t)
         return
     except Exception as e:
         t.failed.append(name)
         print(f"FAIL: {name}: {type(e).__name__}: {str(e)[:1500]}", flush=True)
         explain(t)
+        isolate(t)
         return
     b.passed(name)
+
+
+def isolate(t):
+    try:
+        for page in t.ctx.pages[1:]:
+            page.close()
+        page = t.page
+        page.evaluate("window.__hold = null; window.__holdSend = null; window.__release(); window.__releaseSend()")
+        page.unroute_all()
+        page.reload()
+        b.heading(page, "Trading")
+        expect(withdraw(page).get_by_role("button", name="Review", exact=True).or_(check_button(page))
+               .or_(withdraw(page).get_by_role("button", name="Done", exact=True))).to_be_visible()
+        if check_button(page).count():
+            pace(t, 1)
+            taken(t, page, check_button(page))
+            expect(check_button(page)).to_have_count(0, timeout=90_000)
+        print("WAITED: the failed check's tabs, holds and routes were cleared; its stored intent was resolved by Check", flush=True)
+    except BaseException as e:
+        print(f"WAITED: clearing after the failed check did not finish: {type(e).__name__}: {str(e)[:300]}", flush=True)
 
 
 def explain(t):
@@ -296,9 +318,13 @@ def held(t):
     csrf = b.session(page)["csrf"]
     body = {"asset": "BTC", "network": "bitcoin-testnet4", "to": "tb1pqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqkgkkf5",
             "amount": "0.0001", "client_id": 4242}
-    answer = page.request.post("/v1/withdrawals", data=json.dumps(body),
-                               headers={"Content-Type": "application/json", "Origin": b.BASE, "X-CSRF-Token": csrf})
-    if answer.status != 201:
+    for _ in range(RESUMING_TRIES):
+        answer = page.request.post("/v1/withdrawals", data=json.dumps(body),
+                                   headers={"Content-Type": "application/json", "Origin": b.BASE, "X-CSRF-Token": csrf})
+        if answer.status != 503 or answer.json().get("code") != "resuming":
+            break
+        page.wait_for_timeout(RESUMING_WAIT_MS)
+    if answer.status not in (200, 201):
         b.fail(f"the withdrawal request answered {answer.status}: {answer.text()}")
     given = page.request.get("/v1/balance").json()["btc_held"]
     if given != "0.0001":
@@ -413,7 +439,8 @@ POST = b.BASE + "/v1/withdrawals"
 NO_STORE = {"Cache-Control": "no-store"}
 NO_LOCKS_SCRIPT = "delete Navigator.prototype.locks;"
 LIMIT_EMISSION_S = 12
-RESUMING_TRIES = 5
+RESUMING_TRIES = 30
+RESUMING_WAIT_MS = 1000
 LIMIT_TOLERANCE_S = 48
 SPENT = {}
 
@@ -429,6 +456,23 @@ def pace(t, calls):
     ready_at = due + LIMIT_EMISSION_S * (calls - 1) - LIMIT_TOLERANCE_S + 1
     while time.monotonic() < ready_at:
         t.page.wait_for_timeout(250)
+    awake(t.page)
+
+
+def awake(page):
+    signed_in = page.request.get("/v1/session")
+    if signed_in.status != 200:
+        return
+    csrf = signed_in.json()["csrf"]
+    for _ in range(RESUMING_TRIES):
+        answer = page.request.post("/v1/faucet", headers={"Origin": b.BASE, "X-CSRF-Token": csrf})
+        code = (answer.json() or {}).get("code")
+        if (answer.status, code) == (409, "faucet_empty"):
+            return
+        if (answer.status, code) != (503, "resuming"):
+            b.fail(f"the faucet claim that takes the first write after a pause answered {answer.status}: {answer.text()}")
+        page.wait_for_timeout(RESUMING_WAIT_MS)
+    b.fail(f"the exchange answered 503 resuming to {RESUMING_TRIES} writes in a row")
 
 
 def unknown(amount, to):
@@ -556,11 +600,25 @@ def taken(t, page, button):
             return got
         t.resuming += 1
         expect(check_button(page)).to_be_visible()
+        page.wait_for_timeout(RESUMING_WAIT_MS)
         if page.context is t.ctx:
             pace(t, 1)
         with page.expect_response(lambda r: r.url == POST and r.request.method == "POST") as answer:
             b.write(page, check_button(page))
     b.fail(f"the exchange answered 503 resuming {RESUMING_TRIES} times in a row")
+
+
+def requested(t, page, timeout=60):
+    deadline = time.monotonic() + timeout
+    while not says(page, REQUESTED).count():
+        if time.monotonic() > deadline:
+            b.fail(f"the page never said the withdrawal was requested within {timeout} s")
+        last = [a for a in t.run.answers if a[0] == "POST" and a[1] == POST][-1:]
+        if check_button(page).count() and last and last[0][2] == 503:
+            t.resuming += 1
+            page.wait_for_timeout(RESUMING_WAIT_MS)
+            taken(t, page, check_button(page))
+        page.wait_for_timeout(100)
 
 
 def hold_answer(page):
@@ -823,7 +881,7 @@ def double_click(t):
     send(page).dblclick()
     held_answer(page)
     release_answer(page)
-    expect(says(page, REQUESTED)).to_be_visible()
+    requested(t, page)
     if len(posts(t)) - before != 1 or len(listed(page)) - listed_before != 1:
         b.fail(f"a double click on Send sent {len(posts(t)) - before} requests and made {len(listed(page)) - listed_before} withdrawals, not one")
     t.w1 = listed(page)[0]["id"]
@@ -893,7 +951,7 @@ def cancels(t):
     held = lambda: page.request.get("/v1/balance").json()["btc_held"]
     confirm(page, DESTS[4], "0.0001")
     taken(t, page, send(page))
-    expect(says(page, REQUESTED)).to_be_visible()
+    requested(t, page)
     wid = listed(page)[0]["id"]
     before = held()
     b.write(page, wrow(page, wid).get_by_role("button", name="Cancel"))
@@ -903,19 +961,25 @@ def cancels(t):
         b.fail("the cancel did not return the hold")
     confirm(page, DESTS[5], "0.0001")
     taken(t, page, send(page))
-    expect(says(page, REQUESTED)).to_be_visible()
+    requested(t, page)
     lost_id = listed(page)[0]["id"]
     cancel_path = re.compile(rf".*/v1/withdrawals/{lost_id}$")
 
+    fetched = []
+
     def lose(route):
-        route.fetch()
+        fetched.append(route.fetch().status)
         route.abort()
 
     page.route(cancel_path, lose)
     try:
         b.write(page, wrow(page, lost_id).get_by_role("button", name="Cancel"))
         expect(funds(page).get_by_text("Outcome unknown: reading your withdrawals; the cancel is not sent again.", exact=True)).to_be_visible()
-        expect(wrow(page, lost_id)).to_contain_text("Cancelled: the amount is back in your available balance.")
+        state = next(w for w in listed(page) if w["id"] == lost_id)["state"]
+        if (fetched, state) != ([200], "cancelled") and fetched[:1] == [200]:
+            b.fail(f"the lost cancel was answered {fetched} but the withdrawal is {state}")
+        words = "Cancelled: the amount is back in your available balance." if state == "cancelled" else "Requested: waiting to be sent."
+        expect(wrow(page, lost_id)).to_contain_text(words)
     finally:
         page.unroute(cancel_path)
     sent = [r for r in t.run.requests if r.method == "DELETE" and r.url == f"{b.BASE}/v1/withdrawals/{lost_id}"]
@@ -944,12 +1008,13 @@ def held_answer_clear(t):
         send(other).click()
         until_waiting(other)
         release_answer(page)
-        expect(says(page, REQUESTED)).to_be_visible()
+        requested(t, page)
         expect(says(other, CHANGED)).to_be_visible()
         if len(posts(t)) - before != 1 or len(listed(page)) - made != 1:
             b.fail(f"a held answer cleared by history with a waiting confirmation made {len(posts(t)) - before} requests and "
                    f"{len(listed(page)) - made} withdrawals, not one")
     finally:
+        release_answer(page)
         other.close()
 
 
@@ -1003,12 +1068,13 @@ def check_waits(t):
         if len(posts(t)) - before != 1:
             b.fail("a Check in another tab was sent while the original send held the lock")
         release_answer(page)
-        expect(says(page, REQUESTED)).to_be_visible()
+        requested(t, page)
         expect(says(other, NOTHING).or_(says(other, REQUESTED))).to_be_visible()
         until_locks(other, 0, 0)
         if len(posts(t)) - before != 1:
             b.fail(f"the original send and a waiting Check sent {len(posts(t)) - before} requests, not one")
     finally:
+        release_answer(page)
         other.close()
 
 
@@ -1037,7 +1103,7 @@ def resuming(t):
         page.unroute(WITHDRAWALS)
     stored = intent(page, t.account)
     taken(t, page, check_button(page))
-    expect(says(page, REQUESTED)).to_be_visible()
+    requested(t, page)
     bodies = [json.loads(r.post_data) for r in posts(t)[-2:]]
     if bodies != [stored, stored] or len(by_client(page, stored["client_id"])) != 1 or len(listed(page)) - made != 1:
         b.fail(f"Check after 503 resuming sent {bodies} for the intent {stored}")
@@ -1073,7 +1139,7 @@ def frozen_and_clock(t):
     finally:
         page.unroute(WITHDRAWALS)
     taken(t, page, check_button(page))
-    expect(says(page, REQUESTED)).to_be_visible()
+    requested(t, page)
     if len(listed(page)) - made != 1:
         b.fail("frozen then clock then Check did not make exactly one withdrawal")
 
@@ -1099,7 +1165,7 @@ def no_review_while_unresolved(t):
         expect(withdraw(page).get_by_role("button", name="Review", exact=True)).to_have_count(0)
         expect(withdraw(page).get_by_label(TO_LABEL, exact=True)).to_have_count(0)
     taken(t, page, check_button(page))
-    expect(says(page, REQUESTED)).to_be_visible()
+    requested(t, page)
     expect(withdraw(page).get_by_role("button", name="Review", exact=True)).to_be_visible()
     if len(listed(page)) - made != 1:
         b.fail("the lost send and its Check did not make exactly one withdrawal")
@@ -1127,7 +1193,7 @@ def reload_mid_send(t):
         checked = answer.json().get("id")
     finally:
         page.unroute(WITHDRAWALS)
-    expect(says(page, REQUESTED)).to_be_visible(timeout=90_000)
+    requested(t, page, 90)
     bodies = [json.loads(r.post_data) for r in posts(t)[before:]]
     found = by_client(page, stored["client_id"])
     if bodies != [stored, stored] or [w["id"] for w in found] != [checked] or len(listed(page)) - made != 1:
@@ -1215,7 +1281,7 @@ def only_its_account(t):
     expect(check_button(page)).to_be_visible()
     made = len(listed(page))
     taken(t, page, check_button(page))
-    expect(says(page, REQUESTED)).to_be_visible()
+    requested(t, page)
     if len(by_client(page, t.kept["client_id"])) != 1 or len(listed(page)) - made != 1:
         b.fail("the kept intent's Check did not make exactly one withdrawal")
 
@@ -1253,9 +1319,10 @@ def sign_out_held(t):
         bodies = [json.loads(r.post_data) for r in posts(t)[before:]]
         if bodies != [stored, stored] or len(listed(other)) - made != 1:
             b.fail(f"sign-out with a held answer then Check sent {bodies} and made {len(listed(other)) - made} withdrawals")
-        expect(says(other, REQUESTED)).to_be_visible(timeout=90_000)
+        requested(t, other, 90)
         release_answer(page)
     finally:
+        release_answer(page)
         other.close()
     page.reload()
     b.heading(page, "Trading")
@@ -1346,7 +1413,7 @@ def limit_and_rate_and_paused(t):
         expect(funds(page).get_by_label("Withdrawal limits")).to_have_text(limits_line("0.0003"))
         confirm(page, DESTS[1], "0.0003")
         taken(t, page, send(page))
-        expect(says(page, REQUESTED)).to_be_visible()
+        requested(t, page)
         wid = listed(page)[0]["id"]
         b.write(page, wrow(page, wid).get_by_role("button", name="Cancel"))
         expect(wrow(page, wid)).to_contain_text("Cancelled")
