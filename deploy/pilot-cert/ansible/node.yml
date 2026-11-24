@@ -175,7 +175,7 @@
       check_mode: false
       failed_when: attached.rc != 0 or (attached.stdout | from_json) != [cert_instance_id]
 
-    - name: The data volume, resolved once, is the volume by its serial and holds nothing, and that same device is formatted
+    - name: The data volume, opened once, is the volume by its serial and holds nothing, and the device that descriptor holds is formatted
       ansible.builtin.shell:
         executable: /bin/bash
         cmd: |
@@ -183,23 +183,28 @@
           refuse() { echo "refused before any mkfs: $*"; exit 3; }
           link="{{ node_device }}"
           want="{{ volume_serial }}"
-          dev="$(readlink -e -- "$link")" || refuse "$link is missing"
-          [ -b "$dev" ] || refuse "$link resolves to $dev, not a block device"
-          got="$(udevadm info --query=property --name="$dev" | sed -n 's/^ID_SERIAL_SHORT=//p')"
+          [ -e "$link" ] || refuse "$link is missing"
+          exec {held}<"$link"
+          fd="/proc/self/fd/$held"
+          [ -b "$fd" ] || refuse "$link opens $(readlink -- "$fd"), not a block device"
+          number="$(stat -L -c '%Hr:%Lr' "$fd")"
+          node="/sys/dev/block/$number"
+          dev="/dev/$(basename "$(readlink -e -- "$node")")"
+          got="$(udevadm info --query=property "$node" | sed -n 's/^ID_SERIAL_SHORT=//p')"
           [ "$got" = "$want" ] || refuse "$link resolves to $dev, whose serial is '$got', not $want"
-          sysfs="/sys/class/block/$(basename "$dev")/device/serial"
+          sysfs="$node/device/serial"
           if [ -e "$sysfs" ]; then
             [ "$(tr -d ' \n' < "$sysfs")" = "$want" ] || refuse "$dev's device serial in $sysfs is not $want"
           fi
           set +e
-          found="$(blkid -p -o export "$dev")"
+          found="$(blkid -p -o export "$fd")"
           probe=$?
           set -e
-          mounts="$(lsblk -n -o MOUNTPOINTS "$dev" | sed '/^[[:space:]]*$/d')"
+          mounts="$(lsblk -n -o MOUNTPOINTS "$fd" | sed '/^[[:space:]]*$/d')"
           if [ "$probe" = 2 ]; then
             [ -z "$mounts" ] || refuse "$dev holds nothing blkid knows but is mounted at $mounts"
             if [ "$FBX_CHECK" = True ]; then echo "would format $dev"; exit 0; fi
-            mkfs.ext4 -q -m 0 -L "{{ node_label }}" "$dev"
+            mkfs.ext4 -q -m 0 -L "{{ node_label }}" "$fd"
             echo "formatted $dev"
             exit 0
           fi
