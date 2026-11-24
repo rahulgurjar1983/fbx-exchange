@@ -1368,6 +1368,7 @@ def switched_mid_send(t, how):
         with page.expect_response(lambda r: r.url.endswith("/v1/session") or r.url == POST) as first:
             page.evaluate("window.__releaseSend()")
         first.value.finished()
+        page.unroute(POST)
         expect(page.get_by_role("heading", name="Sign in", exact=True)).to_be_visible()
         until_locks(page, 0, 0)
         sent = [(r.method, json.loads(r.post_data)) for r in posts(t)[before:]]
