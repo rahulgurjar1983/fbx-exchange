@@ -827,6 +827,10 @@
     acceptDeposits(f, d.data);
     const w = await request("GET", `/v1/withdrawals?limit=${FUNDS_PAGE}`);
     if (s !== mine || s.funds !== f || !fundsRead(w) || !Array.isArray(w.data.withdrawals)) return false;
+    if (w.data.account !== mine.account) {
+      sessionEnded();
+      return false;
+    }
     acceptWithdrawals(f, w.data);
     syncWithdraw(f);
     resolveFromHistory(mine, f);
@@ -1323,6 +1327,7 @@
     }
     if (!still()) return;
     if (!listed || !fundsRead(listed) || !Array.isArray(listed.data.withdrawals)) return setText("w-note", W_UNREAD);
+    if (listed.data.account !== mine.account) return sessionEnded();
     const live = listed.data.withdrawals.find((x) => x && LIVE.has(x.state) && x.to === to && amount(String(x.amount), 8) === sats);
     if (readIntent(mine.account)) return showIntent(f, "");
     if (readGen(mine.account) !== g) return setText("w-note", W_CHANGED);
@@ -1409,6 +1414,7 @@
     if (r.status === 200 || r.status === 201) {
       const h = await settle(mine, request("GET", `/v1/withdrawals?limit=${FUNDS_PAGE}`));
       if (h.kind === "ended" || s !== mine) return;
+      if (h.kind === "answer" && h.r.status === 200 && h.r.data && h.r.data.account !== mine.account) return sessionEnded();
       if (h.kind === "answer" && h.r.status === 200 && h.r.data && Array.isArray(h.r.data.withdrawals)) {
         if (s.funds === f) acceptWithdrawals(f, h.r.data);
         const found = h.r.data.withdrawals.find((x) => x && x.client_id === intent.client_id);

@@ -4191,7 +4191,7 @@ fn read_answer(
                 }).collect();
                 json!({"id": item.id, "client_id": item.client_id, "asset": asset, "network": network, "to": item.to, "amount": decimal(item.amount, scale), "fee": decimal(item.fee, scale), "state": state, "attempts": attempts})
             }).collect();
-            json!({"withdrawals": withdrawals, "next": next})
+            json!({"withdrawals": withdrawals, "next": next, "account": format!("{:032x}", account.get())})
         }
         Read::Open => json!({
             "orders": open.iter().map(|o| json!({
