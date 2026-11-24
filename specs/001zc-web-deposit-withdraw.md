@@ -194,17 +194,30 @@ current."
    amount}` (not a secret) and the counter `fbx-withdrawal-gen:<account>`, an integer that starts
    at 0. Every tab of that account sees both; another account sees neither. Lock: the Web Lock
    `"fbx-withdrawal"` (S28). Only steps run under the lock change the key or the counter.
-   1. **Confirmation opens** (no lock). The confirmation records `g`, the counter's value now.
-   2. **Send** (under the lock). (a) If an intent is stored: send nothing; show it with "Check".
+   1. **Confirmation opens** (no lock). Review records `g`, the counter's value, in the same step
+      that finds no stored intent, before it reads `/v1/withdrawals`. The confirmation opens only
+      if no intent is stored and the counter is still `g`; else Review shows "Your withdrawals
+      changed; review again." The confirmation keeps that `g`.
+   2. **Send** (under the lock). First, if this confirmation is no longer the open one (Edit, or
+      another view) or its tick-box is cleared, send nothing. Then read `/v1/session` (step 2s).
+      (a) If an intent is stored: send nothing; show it with "Check".
       (b) Else, if the counter is not `g`: send nothing; return to Review with "Your withdrawals
       changed; review again." (c) Else: draw a `client_id` (`drawId()`, `app.js:723`), store the
       intent, add 1 to the counter, send the body, and wait for step 5's settlement.
-   3. **Check** (under the lock). Re-read the stored intent. If none, show "Nothing to check" and
+      **2s. Same account.** Under the lock, before a store or a resend, the page reads
+      `/v1/session`. If its `account` is not the account this tab signed in as (another tab
+      signed out and in as another account; the session cookie is shared), nothing is stored or
+      sent, and the page shows the sign-in screen with "your session ended; sign in again". A
+      401 does the same. A lost or failed read sends nothing and keeps the view.
+   3. **Check** (under the lock). Read `/v1/session` (step 2s). Re-read the stored intent. If none, show "Nothing to check" and
       stop. Else resend exactly that body, the same `client_id` (S16), and wait for step 5.
-   4. **Resolve** (under the lock; run by a history poll, a send's answer or a Check's answer). Clear
-      the intent and add 1 to the counter only when (a) history lists the intent's `client_id`, or
+   4. **Resolve** (under the lock; run by a history poll, a send's answer or a Check's answer). Add
+      1 to the counter, then clear the intent, only when (a) history lists the intent's `client_id`, or
       (b) the answer is to the step 2(c) send itself and is a 4xx other than 429. A Check's
       refusal, a 429, any 5xx and a lost answer never clear. A poll that sees the `client_id` queues this step.
+      The counter goes first, so a tab that dies between the two writes leaves a changed counter
+      or the intent, never neither. A storage write that fails keeps the intent shown with
+      "Check" and never reopens the form.
    5. **Settlement.** A locked step ends, releasing the lock, when the first of these happens: its
       answer arrives (then step 4's rules apply inside the same lock); the answer is lost; or the
       session changes (sign-out, 401, another account). On a session change the request is
@@ -369,13 +382,19 @@ Each slice is a draft PR: plan, failing tests, code. Every touched test is red w
   `failed_says_failed_and_the_hold_returns_and_claims_no_txid`
 - `completed_names_the_attempt_with_the_block_when_there_are_two_attempts` (driver: a `bump`) [page to server]
 - `a_failure_reversal_shows_the_state_the_api_reports_and_the_hold_again` (F2a settles the state) [page to server]
-- [page to server] `cancel_returns_the_hold_and_a_lost_cancel_is_not_resent`,
+- [page to server] `cancel_returns_the_hold_and_a_lost_cancel_is_not_resent` (the lost cancel's real answer is
+  200 and the state `cancelled`; a cancel answered 503 is unknown, stays `requested` and is not
+  resent),
   `limit_after_a_cancel_paused_after_a_shortage_and_rate_show_their_words`, `insufficient_after_another_session_spends_shows_review_again`
 - `resuming_is_treated_as_unknown_and_check_resolves_it` [wording and control flow]
 - [page to server] **first check of F4**: `a_held_answer_then_history_clear_stops_a_waiting_confirmation`
   (A's answer held after the server took it; history lists it; B waits; one withdrawal; S29 as a
   real-exchange check), then `two_confirmations_released_at_once_in_two_tabs_make_one_request`,
   `check_waits_while_the_original_send_holds_the_lock`,
+  `a_send_waiting_for_the_lock_then_unticked_or_edited_sends_nothing` (step 2's first line),
+  `a_history_read_held_while_another_tab_sends_and_clears_sends_nothing` (step 1),
+  `a_session_switched_to_another_account_in_another_tab_sends_nothing` (step 2s),
+  `a_counter_write_that_fails_at_a_clear_stops_a_waiting_confirmation` (step 4's order),
   `after_the_original_is_abandoned_check_gets_429_or_5xx_and_the_intent_stays` (abandoned by step 5's
   lost-answer path), `sign_out_with_a_held_answer_releases_the_lock_for_other_tabs`, and
   `an_unresolved_intent_survives_sign_out_and_shows_only_to_its_account`
@@ -478,3 +497,13 @@ Round 2: 5 of 6 fixed; its finding 1 stayed open through the history clear (new 
 | 2 | High: Check could not resend | accept | Two locked branches: step 2 (Send refuses a stored intent) and step 3 (Check re-reads and resends it exactly) |
 | 3 | Medium: lock held after sign-out | accept | Step 5: the locked step settles on a session change (request abandoned, intent kept), raced against the never-settling `request`; S29's session case; F4 cross-tab sign-out check |
 | 4 | Medium: held-original Check test unreachable | accept | Split into `check_waits_while_the_original_send_holds_the_lock` and `after_the_original_is_abandoned_check_gets_429_or_5xx_and_the_intent_stays` |
+
+## 16. Build review 1 of F4 (Codex, `plan1zc-build-review2-codex.txt`; rulings `plan1zc-build-answers.md`)
+
+| # | Finding | Ruling | What changed |
+|---|---|---|---|
+| 1 | High: a Send waiting for the lock still sends after Edit or an untick | accept | Rule 5 step 2's first line; F4 check `a_send_waiting_for_the_lock_then_unticked_or_edited_sends_nothing` |
+| 2 | High: a withdrawal finished by another tab slips between the history read and `g` | accept | Rule 5 step 1: `g` is read before the history read and must hold at the confirmation and under the lock; F4 check `a_history_read_held_while_another_tab_sends_and_clears_sends_nothing` |
+| 3 | High: another tab switches the shared session to another account | accept | Rule 5 step 2s: `/v1/session` under the lock before a store or resend; F4 check `a_session_switched_to_another_account_in_another_tab_sends_nothing` |
+| 4 | High: the clear's two writes can be cut between | accept | Rule 5 step 4: the counter first, then the intent; a failed write keeps "Check"; F4 check `a_counter_write_that_fails_at_a_clear_stops_a_waiting_confirmation` |
+| 5 | Medium: the lost-cancel check passes on a non-200 cancel | accept | The check needs the real answer 200 and `cancelled`; a separate 503 case is unknown and not resent |
