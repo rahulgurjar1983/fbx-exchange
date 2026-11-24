@@ -1,0 +1,3896 @@
+{
+ "format_version": "1.2",
+ "terraform_version": "1.9.8",
+ "variables": {
+  "cert_custody_ami": {
+   "value": "ami-08b275ac6cc5dbefb"
+  },
+  "ssh_public_key": {
+   "value": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEexampleexampleexampleexampleexampleexample record"
+  },
+  "wallet_birth_height": {
+   "value": null
+  }
+ },
+ "planned_values": {
+  "outputs": {
+   "cert_custody_instance_id": {
+    "sensitive": false
+   },
+   "cert_custody_subnet_id": {
+    "sensitive": false,
+    "type": "string",
+    "value": "subnet-037f5520da25bd279"
+   },
+   "custody_repository_url": {
+    "sensitive": false
+   },
+   "data_volume_id": {
+    "sensitive": false
+   },
+   "region": {
+    "sensitive": false,
+    "type": "string",
+    "value": "us-east-1"
+   }
+  },
+  "root_module": {
+   "resources": [
+    {
+     "address": "aws_cloudwatch_log_group.measure",
+     "mode": "managed",
+     "type": "aws_cloudwatch_log_group",
+     "name": "measure",
+     "provider_name": "registry.terraform.io/hashicorp/aws",
+     "schema_version": 0,
+     "values": {
+      "kms_key_id": null,
+      "name": "fbx-pilot-cert-node-measure",
+      "region": "us-east-1",
+      "retention_in_days": 30,
+      "skip_destroy": false,
+      "tags": null,
+      "tags_all": {
+       "fbx-env": "pilot",
+       "fbx-part": "cert-custody"
+      }
+     },
+     "sensitive_values": {
+      "tags_all": {}
+     }
+    },
+    {
+     "address": "aws_cloudwatch_log_group.service",
+     "mode": "managed",
+     "type": "aws_cloudwatch_log_group",
+     "name": "service",
+     "provider_name": "registry.terraform.io/hashicorp/aws",
+     "schema_version": 0,
+     "values": {
+      "kms_key_id": null,
+      "name": "fbx-pilot-cert-custody-service",
+      "region": "us-east-1",
+      "retention_in_days": 30,
+      "skip_destroy": false,
+      "tags": null,
+      "tags_all": {
+       "fbx-env": "pilot",
+       "fbx-part": "cert-custody"
+      }
+     },
+     "sensitive_values": {
+      "tags_all": {}
+     }
+    },
+    {
+     "address": "aws_cloudwatch_log_metric_filter.blocks",
+     "mode": "managed",
+     "type": "aws_cloudwatch_log_metric_filter",
+     "name": "blocks",
+     "provider_name": "registry.terraform.io/hashicorp/aws",
+     "schema_version": 0,
+     "values": {
+      "log_group_name": "fbx-pilot-cert-node-measure",
+      "metric_transformation": [
+       {
+        "default_value": null,
+        "dimensions": null,
+        "name": "Blocks",
+        "namespace": "fbx-pilot/cert",
+        "unit": "None",
+        "value": "$.blocks"
+       }
+      ],
+      "name": "fbx-pilot-cert-node-blocks",
+      "pattern": "{ $.blocks >= 0 }",
+      "region": "us-east-1"
+     },
+     "sensitive_values": {
+      "metric_transformation": [
+       {}
+      ]
+     }
+    },
+    {
+     "address": "aws_cloudwatch_log_metric_filter.cert_days",
+     "mode": "managed",
+     "type": "aws_cloudwatch_log_metric_filter",
+     "name": "cert_days",
+     "provider_name": "registry.terraform.io/hashicorp/aws",
+     "schema_version": 0,
+     "values": {
+      "log_group_name": "fbx-pilot-cert-custody-service",
+      "metric_transformation": [
+       {
+        "default_value": null,
+        "dimensions": null,
+        "name": "CertDays",
+        "namespace": "fbx-pilot/cert",
+        "unit": "None",
+        "value": "$.cert_days"
+       }
+      ],
+      "name": "fbx-pilot-cert-cert-days",
+      "pattern": "{ $.cert_days >= 0 }",
+      "region": "us-east-1"
+     },
+     "sensitive_values": {
+      "metric_transformation": [
+       {}
+      ]
+     }
+    },
+    {
+     "address": "aws_cloudwatch_log_metric_filter.healthy",
+     "mode": "managed",
+     "type": "aws_cloudwatch_log_metric_filter",
+     "name": "healthy",
+     "provider_name": "registry.terraform.io/hashicorp/aws",
+     "schema_version": 0,
+     "values": {
+      "log_group_name": "fbx-pilot-cert-custody-service",
+      "metric_transformation": [
+       {
+        "default_value": null,
+        "dimensions": null,
+        "name": "Healthy",
+        "namespace": "fbx-pilot/cert",
+        "unit": "None",
+        "value": "1"
+       }
+      ],
+      "name": "fbx-pilot-cert-healthy",
+      "pattern": "{ $.healthy = 1 }",
+      "region": "us-east-1"
+     },
+     "sensitive_values": {
+      "metric_transformation": [
+       {}
+      ]
+     }
+    },
+    {
+     "address": "aws_cloudwatch_log_metric_filter.page",
+     "mode": "managed",
+     "type": "aws_cloudwatch_log_metric_filter",
+     "name": "page",
+     "provider_name": "registry.terraform.io/hashicorp/aws",
+     "schema_version": 0,
+     "values": {
+      "log_group_name": "fbx-pilot-cert-custody-service",
+      "metric_transformation": [
+       {
+        "default_value": null,
+        "dimensions": null,
+        "name": "Pages",
+        "namespace": "fbx-pilot/cert",
+        "unit": "None",
+        "value": "1"
+       }
+      ],
+      "name": "fbx-pilot-cert-page",
+      "pattern": "\"page rail=\"",
+      "region": "us-east-1"
+     },
+     "sensitive_values": {
+      "metric_transformation": [
+       {}
+      ]
+     }
+    },
+    {
+     "address": "aws_cloudwatch_log_metric_filter.prune_height",
+     "mode": "managed",
+     "type": "aws_cloudwatch_log_metric_filter",
+     "name": "prune_height",
+     "provider_name": "registry.terraform.io/hashicorp/aws",
+     "schema_version": 0,
+     "values": {
+      "log_group_name": "fbx-pilot-cert-node-measure",
+      "metric_transformation": [
+       {
+        "default_value": null,
+        "dimensions": null,
+        "name": "PruneHeight",
+        "namespace": "fbx-pilot/cert",
+        "unit": "None",
+        "value": "$.pruneheight"
+       }
+      ],
+      "name": "fbx-pilot-cert-node-prune-height",
+      "pattern": "{ $.pruneheight >= 0 }",
+      "region": "us-east-1"
+     },
+     "sensitive_values": {
+      "metric_transformation": [
+       {}
+      ]
+     }
+    },
+    {
+     "address": "aws_cloudwatch_log_metric_filter.unlock",
+     "mode": "managed",
+     "type": "aws_cloudwatch_log_metric_filter",
+     "name": "unlock",
+     "provider_name": "registry.terraform.io/hashicorp/aws",
+     "schema_version": 0,
+     "values": {
+      "log_group_name": "fbx-pilot-cert-custody-service",
+      "metric_transformation": [
+       {
+        "default_value": null,
+        "dimensions": null,
+        "name": "Unlock",
+        "namespace": "fbx-pilot/cert",
+        "unit": "None",
+        "value": "$.unlock"
+       }
+      ],
+      "name": "fbx-pilot-cert-unlock",
+      "pattern": "{ $.unlock >= 0 }",
+      "region": "us-east-1"
+     },
+     "sensitive_values": {
+      "metric_transformation": [
+       {}
+      ]
+     }
+    },
+    {
+     "address": "aws_cloudwatch_metric_alarm.cert_expiry",
+     "mode": "managed",
+     "type": "aws_cloudwatch_metric_alarm",
+     "name": "cert_expiry",
+     "provider_name": "registry.terraform.io/hashicorp/aws",
+     "schema_version": 1,
+     "values": {
+      "actions_enabled": true,
+      "alarm_actions": [
+       "arn:aws:sns:us-east-1:688090942172:fbx-pilot-node-alarms"
+      ],
+      "alarm_description": "page: a certification mutual TLS certificate has under 30 days left (plan 1zb section 5)",
+      "alarm_name": "fbx-pilot-cert-cert-expiry",
+      "comparison_operator": "LessThanThreshold",
+      "datapoints_to_alarm": null,
+      "dimensions": null,
+      "evaluation_criteria": [],
+      "evaluation_interval": null,
+      "evaluation_periods": 1,
+      "evaluation_window": [],
+      "extended_statistic": null,
+      "insufficient_data_actions": null,
+      "metric_name": "CertDays",
+      "metric_query": [],
+      "namespace": "fbx-pilot/cert",
+      "ok_actions": [
+       "arn:aws:sns:us-east-1:688090942172:fbx-pilot-node-alarms"
+      ],
+      "period": 300,
+      "region": "us-east-1",
+      "statistic": "Minimum",
+      "tags": null,
+      "tags_all": {
+       "fbx-env": "pilot",
+       "fbx-part": "cert-custody"
+      },
+      "threshold": 30,
+      "threshold_metric_id": null,
+      "treat_missing_data": "breaching",
+      "unit": null,
+      "warm_up_configuration": []
+     },
+     "sensitive_values": {
+      "alarm_actions": [
+       false
+      ],
+      "evaluation_criteria": [],
+      "evaluation_window": [],
+      "metric_query": [],
+      "ok_actions": [
+       false
+      ],
+      "tags_all": {},
+      "warm_up_configuration": []
+     }
+    },
+    {
+     "address": "aws_cloudwatch_metric_alarm.disk",
+     "mode": "managed",
+     "type": "aws_cloudwatch_metric_alarm",
+     "name": "disk",
+     "provider_name": "registry.terraform.io/hashicorp/aws",
+     "schema_version": 1,
+     "values": {
+      "actions_enabled": true,
+      "alarm_actions": [
+       "arn:aws:sns:us-east-1:688090942172:fbx-pilot-node-alarms"
+      ],
+      "alarm_description": "page: the certification data volume is at 70% or more (plan 1zb section 5)",
+      "alarm_name": "fbx-pilot-cert-disk",
+      "comparison_operator": "GreaterThanOrEqualToThreshold",
+      "datapoints_to_alarm": null,
+      "evaluation_criteria": [],
+      "evaluation_interval": null,
+      "evaluation_periods": 1,
+      "evaluation_window": [],
+      "extended_statistic": null,
+      "insufficient_data_actions": null,
+      "metric_name": "disk_used_percent",
+      "metric_query": [],
+      "namespace": "fbx-pilot/cert",
+      "ok_actions": [
+       "arn:aws:sns:us-east-1:688090942172:fbx-pilot-node-alarms"
+      ],
+      "period": 300,
+      "region": "us-east-1",
+      "statistic": "Maximum",
+      "tags": null,
+      "tags_all": {
+       "fbx-env": "pilot",
+       "fbx-part": "cert-custody"
+      },
+      "threshold": 70,
+      "threshold_metric_id": null,
+      "treat_missing_data": "breaching",
+      "unit": null,
+      "warm_up_configuration": []
+     },
+     "sensitive_values": {
+      "alarm_actions": [
+       false
+      ],
+      "dimensions": {},
+      "evaluation_criteria": [],
+      "evaluation_window": [],
+      "metric_query": [],
+      "ok_actions": [
+       false
+      ],
+      "tags_all": {},
+      "warm_up_configuration": []
+     }
+    },
+    {
+     "address": "aws_cloudwatch_metric_alarm.health",
+     "mode": "managed",
+     "type": "aws_cloudwatch_metric_alarm",
+     "name": "health",
+     "provider_name": "registry.terraform.io/hashicorp/aws",
+     "schema_version": 1,
+     "values": {
+      "actions_enabled": true,
+      "alarm_actions": [
+       "arn:aws:sns:us-east-1:688090942172:fbx-pilot-node-alarms"
+      ],
+      "alarm_description": "page: no healthy line from the certification custody host for five minutes (plan 1zb section 5)",
+      "alarm_name": "fbx-pilot-cert-health",
+      "comparison_operator": "LessThanThreshold",
+      "datapoints_to_alarm": null,
+      "dimensions": null,
+      "evaluation_criteria": [],
+      "evaluation_interval": null,
+      "evaluation_periods": 1,
+      "evaluation_window": [],
+      "extended_statistic": null,
+      "insufficient_data_actions": null,
+      "metric_name": "Healthy",
+      "metric_query": [],
+      "namespace": "fbx-pilot/cert",
+      "ok_actions": [
+       "arn:aws:sns:us-east-1:688090942172:fbx-pilot-node-alarms"
+      ],
+      "period": 300,
+      "region": "us-east-1",
+      "statistic": "Sum",
+      "tags": null,
+      "tags_all": {
+       "fbx-env": "pilot",
+       "fbx-part": "cert-custody"
+      },
+      "threshold": 1,
+      "threshold_metric_id": null,
+      "treat_missing_data": "breaching",
+      "unit": null,
+      "warm_up_configuration": []
+     },
+     "sensitive_values": {
+      "alarm_actions": [
+       false
+      ],
+      "evaluation_criteria": [],
+      "evaluation_window": [],
+      "metric_query": [],
+      "ok_actions": [
+       false
+      ],
+      "tags_all": {},
+      "warm_up_configuration": []
+     }
+    },
+    {
+     "address": "aws_cloudwatch_metric_alarm.measure_missing",
+     "mode": "managed",
+     "type": "aws_cloudwatch_metric_alarm",
+     "name": "measure_missing",
+     "provider_name": "registry.terraform.io/hashicorp/aws",
+     "schema_version": 1,
+     "values": {
+      "actions_enabled": true,
+      "alarm_actions": [
+       "arn:aws:sns:us-east-1:688090942172:fbx-pilot-node-alarms"
+      ],
+      "alarm_description": "page: no testnet4 node measurement line for two hours (plan 1zb section 5)",
+      "alarm_name": "fbx-pilot-cert-measure-missing",
+      "comparison_operator": "LessThanThreshold",
+      "datapoints_to_alarm": null,
+      "dimensions": null,
+      "evaluation_criteria": [],
+      "evaluation_interval": null,
+      "evaluation_periods": 2,
+      "evaluation_window": [],
+      "extended_statistic": null,
+      "insufficient_data_actions": null,
+      "metric_name": "Blocks",
+      "metric_query": [],
+      "namespace": "fbx-pilot/cert",
+      "ok_actions": [
+       "arn:aws:sns:us-east-1:688090942172:fbx-pilot-node-alarms"
+      ],
+      "period": 3600,
+      "region": "us-east-1",
+      "statistic": "SampleCount",
+      "tags": null,
+      "tags_all": {
+       "fbx-env": "pilot",
+       "fbx-part": "cert-custody"
+      },
+      "threshold": 1,
+      "threshold_metric_id": null,
+      "treat_missing_data": "breaching",
+      "unit": null,
+      "warm_up_configuration": []
+     },
+     "sensitive_values": {
+      "alarm_actions": [
+       false
+      ],
+      "evaluation_criteria": [],
+      "evaluation_window": [],
+      "metric_query": [],
+      "ok_actions": [
+       false
+      ],
+      "tags_all": {},
+      "warm_up_configuration": []
+     }
+    },
+    {
+     "address": "aws_cloudwatch_metric_alarm.page",
+     "mode": "managed",
+     "type": "aws_cloudwatch_metric_alarm",
+     "name": "page",
+     "provider_name": "registry.terraform.io/hashicorp/aws",
+     "schema_version": 1,
+     "values": {
+      "actions_enabled": true,
+      "alarm_actions": [
+       "arn:aws:sns:us-east-1:688090942172:fbx-pilot-node-alarms"
+      ],
+      "alarm_description": "page: the certification custody service printed a page line (plan 1zb section 5)",
+      "alarm_name": "fbx-pilot-cert-page",
+      "comparison_operator": "GreaterThanOrEqualToThreshold",
+      "datapoints_to_alarm": null,
+      "dimensions": null,
+      "evaluation_criteria": [],
+      "evaluation_interval": null,
+      "evaluation_periods": 1,
+      "evaluation_window": [],
+      "extended_statistic": null,
+      "insufficient_data_actions": null,
+      "metric_name": "Pages",
+      "metric_query": [],
+      "namespace": "fbx-pilot/cert",
+      "ok_actions": [
+       "arn:aws:sns:us-east-1:688090942172:fbx-pilot-node-alarms"
+      ],
+      "period": 300,
+      "region": "us-east-1",
+      "statistic": "Sum",
+      "tags": null,
+      "tags_all": {
+       "fbx-env": "pilot",
+       "fbx-part": "cert-custody"
+      },
+      "threshold": 1,
+      "threshold_metric_id": null,
+      "treat_missing_data": "notBreaching",
+      "unit": null,
+      "warm_up_configuration": []
+     },
+     "sensitive_values": {
+      "alarm_actions": [
+       false
+      ],
+      "evaluation_criteria": [],
+      "evaluation_window": [],
+      "metric_query": [],
+      "ok_actions": [
+       false
+      ],
+      "tags_all": {},
+      "warm_up_configuration": []
+     }
+    },
+    {
+     "address": "aws_cloudwatch_metric_alarm.unlock",
+     "mode": "managed",
+     "type": "aws_cloudwatch_metric_alarm",
+     "name": "unlock",
+     "provider_name": "registry.terraform.io/hashicorp/aws",
+     "schema_version": 1,
+     "values": {
+      "actions_enabled": true,
+      "alarm_actions": [
+       "arn:aws:sns:us-east-1:688090942172:fbx-pilot-node-alarms"
+      ],
+      "alarm_description": "page: the wallet passphrase did not open the testnet4 wallet, or no probe line for 30 minutes (plan 1zb section 5)",
+      "alarm_name": "fbx-pilot-cert-unlock",
+      "comparison_operator": "LessThanThreshold",
+      "datapoints_to_alarm": null,
+      "dimensions": null,
+      "evaluation_criteria": [],
+      "evaluation_interval": null,
+      "evaluation_periods": 1,
+      "evaluation_window": [],
+      "extended_statistic": null,
+      "insufficient_data_actions": null,
+      "metric_name": "Unlock",
+      "metric_query": [],
+      "namespace": "fbx-pilot/cert",
+      "ok_actions": [
+       "arn:aws:sns:us-east-1:688090942172:fbx-pilot-node-alarms"
+      ],
+      "period": 1800,
+      "region": "us-east-1",
+      "statistic": "Minimum",
+      "tags": null,
+      "tags_all": {
+       "fbx-env": "pilot",
+       "fbx-part": "cert-custody"
+      },
+      "threshold": 1,
+      "threshold_metric_id": null,
+      "treat_missing_data": "breaching",
+      "unit": null,
+      "warm_up_configuration": []
+     },
+     "sensitive_values": {
+      "alarm_actions": [
+       false
+      ],
+      "evaluation_criteria": [],
+      "evaluation_window": [],
+      "metric_query": [],
+      "ok_actions": [
+       false
+      ],
+      "tags_all": {},
+      "warm_up_configuration": []
+     }
+    },
+    {
+     "address": "aws_ebs_volume.data",
+     "mode": "managed",
+     "type": "aws_ebs_volume",
+     "name": "data",
+     "provider_name": "registry.terraform.io/hashicorp/aws",
+     "schema_version": 0,
+     "values": {
+      "availability_zone": "us-east-1d",
+      "encrypted": true,
+      "final_snapshot": false,
+      "multi_attach_enabled": null,
+      "outpost_arn": null,
+      "region": "us-east-1",
+      "size": 60,
+      "tags": {
+       "Name": "fbx-pilot-cert-data"
+      },
+      "tags_all": {
+       "Name": "fbx-pilot-cert-data",
+       "fbx-env": "pilot",
+       "fbx-part": "cert-custody"
+      },
+      "timeouts": null,
+      "type": "gp3",
+      "volume_initialization_rate": null
+     },
+     "sensitive_values": {
+      "tags": {},
+      "tags_all": {}
+     }
+    },
+    {
+     "address": "aws_ecr_repository.custody",
+     "mode": "managed",
+     "type": "aws_ecr_repository",
+     "name": "custody",
+     "provider_name": "registry.terraform.io/hashicorp/aws",
+     "schema_version": 0,
+     "values": {
+      "encryption_configuration": [],
+      "force_delete": false,
+      "image_scanning_configuration": [
+       {
+        "scan_on_push": true
+       }
+      ],
+      "image_tag_mutability": "IMMUTABLE",
+      "image_tag_mutability_exclusion_filter": [],
+      "name": "fbx-custody",
+      "region": "us-east-1",
+      "tags": null,
+      "tags_all": {
+       "fbx-env": "pilot",
+       "fbx-part": "cert-custody"
+      },
+      "timeouts": null
+     },
+     "sensitive_values": {
+      "encryption_configuration": [],
+      "image_scanning_configuration": [
+       {}
+      ],
+      "image_tag_mutability_exclusion_filter": [],
+      "tags_all": {}
+     }
+    },
+    {
+     "address": "aws_iam_instance_profile.cert_custody",
+     "mode": "managed",
+     "type": "aws_iam_instance_profile",
+     "name": "cert_custody",
+     "provider_name": "registry.terraform.io/hashicorp/aws",
+     "schema_version": 0,
+     "values": {
+      "name": "fbx-pilot-cert-custody",
+      "path": "/",
+      "role": "fbx-pilot-cert-custody",
+      "tags": null,
+      "tags_all": {
+       "fbx-env": "pilot",
+       "fbx-part": "cert-custody"
+      }
+     },
+     "sensitive_values": {
+      "tags_all": {}
+     }
+    },
+    {
+     "address": "aws_iam_role.cert_custody",
+     "mode": "managed",
+     "type": "aws_iam_role",
+     "name": "cert_custody",
+     "provider_name": "registry.terraform.io/hashicorp/aws",
+     "schema_version": 0,
+     "values": {
+      "assume_role_policy": "{\"Statement\":[{\"Action\":\"sts:AssumeRole\",\"Effect\":\"Allow\",\"Principal\":{\"Service\":\"ec2.amazonaws.com\"}}],\"Version\":\"2012-10-17\"}",
+      "description": null,
+      "force_detach_policies": false,
+      "max_session_duration": 3600,
+      "name": "fbx-pilot-cert-custody",
+      "path": "/",
+      "permissions_boundary": null,
+      "tags": null,
+      "tags_all": {
+       "fbx-env": "pilot",
+       "fbx-part": "cert-custody"
+      }
+     },
+     "sensitive_values": {
+      "inline_policy": [],
+      "managed_policy_arns": [],
+      "tags_all": {}
+     }
+    },
+    {
+     "address": "aws_iam_role_policy.cert_custody",
+     "mode": "managed",
+     "type": "aws_iam_role_policy",
+     "name": "cert_custody",
+     "provider_name": "registry.terraform.io/hashicorp/aws",
+     "schema_version": 0,
+     "values": {
+      "name": "fbx-pilot-cert-custody"
+     },
+     "sensitive_values": {}
+    },
+    {
+     "address": "aws_iam_role_policy_attachment.session_manager",
+     "mode": "managed",
+     "type": "aws_iam_role_policy_attachment",
+     "name": "session_manager",
+     "provider_name": "registry.terraform.io/hashicorp/aws",
+     "schema_version": 0,
+     "values": {
+      "policy_arn": "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore",
+      "role": "fbx-pilot-cert-custody"
+     },
+     "sensitive_values": {}
+    },
+    {
+     "address": "aws_instance.cert_custody",
+     "mode": "managed",
+     "type": "aws_instance",
+     "name": "cert_custody",
+     "provider_name": "registry.terraform.io/hashicorp/aws",
+     "schema_version": 2,
+     "values": {
+      "ami": "ami-08b275ac6cc5dbefb",
+      "associate_public_ip_address": true,
+      "credit_specification": [
+       {
+        "cpu_credits": "standard"
+       }
+      ],
+      "force_destroy": false,
+      "get_password_data": false,
+      "hibernation": null,
+      "iam_instance_profile": "fbx-pilot-cert-custody",
+      "instance_type": "t3a.small",
+      "key_name": "fbx-pilot-cert-custody",
+      "launch_template": [],
+      "metadata_options": [
+       {
+        "http_endpoint": "enabled",
+        "http_protocol_ipv6": "disabled",
+        "http_put_response_hop_limit": 1,
+        "http_tokens": "required",
+        "instance_metadata_tags": "disabled"
+       }
+      ],
+      "region": "us-east-1",
+      "root_block_device": [
+       {
+        "delete_on_termination": true,
+        "encrypted": true,
+        "tags": null,
+        "volume_size": 20,
+        "volume_type": "gp3"
+       }
+      ],
+      "source_dest_check": true,
+      "subnet_id": "subnet-037f5520da25bd279",
+      "tags": {
+       "Name": "fbx-pilot-cert-custody"
+      },
+      "tags_all": {
+       "Name": "fbx-pilot-cert-custody",
+       "fbx-env": "pilot",
+       "fbx-part": "cert-custody"
+      },
+      "timeouts": null,
+      "user_data": null,
+      "user_data_replace_on_change": false,
+      "volume_tags": null
+     },
+     "sensitive_values": {
+      "capacity_reservation_specification": [],
+      "cpu_options": [],
+      "credit_specification": [
+       {}
+      ],
+      "ebs_block_device": [],
+      "enclave_options": [],
+      "ephemeral_block_device": [],
+      "instance_market_options": [],
+      "ipv6_addresses": [],
+      "launch_template": [],
+      "maintenance_options": [],
+      "metadata_options": [
+       {}
+      ],
+      "network_interface": [],
+      "primary_network_interface": [],
+      "private_dns_name_options": [],
+      "root_block_device": [
+       {
+        "tags_all": {}
+       }
+      ],
+      "secondary_network_interface": [],
+      "secondary_private_ips": [],
+      "security_groups": [],
+      "tags": {},
+      "tags_all": {},
+      "vpc_security_group_ids": []
+     }
+    },
+    {
+     "address": "aws_key_pair.cert_custody",
+     "mode": "managed",
+     "type": "aws_key_pair",
+     "name": "cert_custody",
+     "provider_name": "registry.terraform.io/hashicorp/aws",
+     "schema_version": 1,
+     "values": {
+      "key_name": "fbx-pilot-cert-custody",
+      "public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEexampleexampleexampleexampleexampleexample record",
+      "region": "us-east-1",
+      "tags": null,
+      "tags_all": {
+       "fbx-env": "pilot",
+       "fbx-part": "cert-custody"
+      }
+     },
+     "sensitive_values": {
+      "tags_all": {}
+     }
+    },
+    {
+     "address": "aws_security_group.cert_custody",
+     "mode": "managed",
+     "type": "aws_security_group",
+     "name": "cert_custody",
+     "provider_name": "registry.terraform.io/hashicorp/aws",
+     "schema_version": 1,
+     "values": {
+      "description": "fbx pilot certification custody instance: nothing inbound; outbound to peers, AWS and the exchange",
+      "egress": [
+       {
+        "cidr_blocks": [
+         "0.0.0.0/0"
+        ],
+        "description": "outbound to everything",
+        "from_port": 0,
+        "ipv6_cidr_blocks": [],
+        "prefix_list_ids": [],
+        "protocol": "-1",
+        "security_groups": [],
+        "self": false,
+        "to_port": 0
+       }
+      ],
+      "ingress": [],
+      "name": "fbx-pilot-cert-custody",
+      "region": "us-east-1",
+      "revoke_rules_on_delete": false,
+      "tags": {
+       "Name": "fbx-pilot-cert-custody"
+      },
+      "tags_all": {
+       "Name": "fbx-pilot-cert-custody",
+       "fbx-env": "pilot",
+       "fbx-part": "cert-custody"
+      },
+      "timeouts": null,
+      "vpc_id": "vpc-01f81693281918aa1"
+     },
+     "sensitive_values": {
+      "egress": [
+       {
+        "cidr_blocks": [
+         false
+        ],
+        "ipv6_cidr_blocks": [],
+        "prefix_list_ids": [],
+        "security_groups": []
+       }
+      ],
+      "ingress": [],
+      "tags": {},
+      "tags_all": {}
+     }
+    },
+    {
+     "address": "aws_volume_attachment.data",
+     "mode": "managed",
+     "type": "aws_volume_attachment",
+     "name": "data",
+     "provider_name": "registry.terraform.io/hashicorp/aws",
+     "schema_version": 0,
+     "values": {
+      "device_name": "/dev/sdf",
+      "force_detach": null,
+      "region": "us-east-1",
+      "skip_destroy": null,
+      "stop_instance_before_detaching": null,
+      "timeouts": null
+     },
+     "sensitive_values": {}
+    },
+    {
+     "address": "aws_vpc_security_group_ingress_rule.exchange_custody",
+     "mode": "managed",
+     "type": "aws_vpc_security_group_ingress_rule",
+     "name": "exchange_custody",
+     "provider_name": "registry.terraform.io/hashicorp/aws",
+     "schema_version": 0,
+     "values": {
+      "cidr_ipv4": null,
+      "cidr_ipv6": null,
+      "description": "the certification custody service to the exchange's custody listener",
+      "from_port": 9443,
+      "ip_protocol": "tcp",
+      "prefix_list_id": null,
+      "region": "us-east-1",
+      "security_group_id": "sg-0907e29bfc5fb2cbf",
+      "tags": {
+       "Name": "fbx-pilot-cert-custody-to-exchange"
+      },
+      "tags_all": {
+       "Name": "fbx-pilot-cert-custody-to-exchange",
+       "fbx-env": "pilot",
+       "fbx-part": "cert-custody"
+      },
+      "to_port": 9443
+     },
+     "sensitive_values": {
+      "tags": {},
+      "tags_all": {}
+     }
+    }
+   ]
+  }
+ },
+ "resource_changes": [
+  {
+   "address": "aws_cloudwatch_log_group.measure",
+   "mode": "managed",
+   "type": "aws_cloudwatch_log_group",
+   "name": "measure",
+   "provider_name": "registry.terraform.io/hashicorp/aws",
+   "change": {
+    "actions": [
+     "create"
+    ],
+    "before": null,
+    "after": {
+     "kms_key_id": null,
+     "name": "fbx-pilot-cert-node-measure",
+     "region": "us-east-1",
+     "retention_in_days": 30,
+     "skip_destroy": false,
+     "tags": null,
+     "tags_all": {
+      "fbx-env": "pilot",
+      "fbx-part": "cert-custody"
+     }
+    },
+    "after_unknown": {
+     "arn": true,
+     "deletion_protection_enabled": true,
+     "id": true,
+     "log_group_class": true,
+     "name_prefix": true,
+     "tags_all": {}
+    },
+    "before_sensitive": false,
+    "after_sensitive": {
+     "tags_all": {}
+    }
+   }
+  },
+  {
+   "address": "aws_cloudwatch_log_group.service",
+   "mode": "managed",
+   "type": "aws_cloudwatch_log_group",
+   "name": "service",
+   "provider_name": "registry.terraform.io/hashicorp/aws",
+   "change": {
+    "actions": [
+     "create"
+    ],
+    "before": null,
+    "after": {
+     "kms_key_id": null,
+     "name": "fbx-pilot-cert-custody-service",
+     "region": "us-east-1",
+     "retention_in_days": 30,
+     "skip_destroy": false,
+     "tags": null,
+     "tags_all": {
+      "fbx-env": "pilot",
+      "fbx-part": "cert-custody"
+     }
+    },
+    "after_unknown": {
+     "arn": true,
+     "deletion_protection_enabled": true,
+     "id": true,
+     "log_group_class": true,
+     "name_prefix": true,
+     "tags_all": {}
+    },
+    "before_sensitive": false,
+    "after_sensitive": {
+     "tags_all": {}
+    }
+   }
+  },
+  {
+   "address": "aws_cloudwatch_log_metric_filter.blocks",
+   "mode": "managed",
+   "type": "aws_cloudwatch_log_metric_filter",
+   "name": "blocks",
+   "provider_name": "registry.terraform.io/hashicorp/aws",
+   "change": {
+    "actions": [
+     "create"
+    ],
+    "before": null,
+    "after": {
+     "log_group_name": "fbx-pilot-cert-node-measure",
+     "metric_transformation": [
+      {
+       "default_value": null,
+       "dimensions": null,
+       "name": "Blocks",
+       "namespace": "fbx-pilot/cert",
+       "unit": "None",
+       "value": "$.blocks"
+      }
+     ],
+     "name": "fbx-pilot-cert-node-blocks",
+     "pattern": "{ $.blocks >= 0 }",
+     "region": "us-east-1"
+    },
+    "after_unknown": {
+     "apply_on_transformed_logs": true,
+     "id": true,
+     "metric_transformation": [
+      {}
+     ]
+    },
+    "before_sensitive": false,
+    "after_sensitive": {
+     "metric_transformation": [
+      {}
+     ]
+    }
+   }
+  },
+  {
+   "address": "aws_cloudwatch_log_metric_filter.cert_days",
+   "mode": "managed",
+   "type": "aws_cloudwatch_log_metric_filter",
+   "name": "cert_days",
+   "provider_name": "registry.terraform.io/hashicorp/aws",
+   "change": {
+    "actions": [
+     "create"
+    ],
+    "before": null,
+    "after": {
+     "log_group_name": "fbx-pilot-cert-custody-service",
+     "metric_transformation": [
+      {
+       "default_value": null,
+       "dimensions": null,
+       "name": "CertDays",
+       "namespace": "fbx-pilot/cert",
+       "unit": "None",
+       "value": "$.cert_days"
+      }
+     ],
+     "name": "fbx-pilot-cert-cert-days",
+     "pattern": "{ $.cert_days >= 0 }",
+     "region": "us-east-1"
+    },
+    "after_unknown": {
+     "apply_on_transformed_logs": true,
+     "id": true,
+     "metric_transformation": [
+      {}
+     ]
+    },
+    "before_sensitive": false,
+    "after_sensitive": {
+     "metric_transformation": [
+      {}
+     ]
+    }
+   }
+  },
+  {
+   "address": "aws_cloudwatch_log_metric_filter.healthy",
+   "mode": "managed",
+   "type": "aws_cloudwatch_log_metric_filter",
+   "name": "healthy",
+   "provider_name": "registry.terraform.io/hashicorp/aws",
+   "change": {
+    "actions": [
+     "create"
+    ],
+    "before": null,
+    "after": {
+     "log_group_name": "fbx-pilot-cert-custody-service",
+     "metric_transformation": [
+      {
+       "default_value": null,
+       "dimensions": null,
+       "name": "Healthy",
+       "namespace": "fbx-pilot/cert",
+       "unit": "None",
+       "value": "1"
+      }
+     ],
+     "name": "fbx-pilot-cert-healthy",
+     "pattern": "{ $.healthy = 1 }",
+     "region": "us-east-1"
+    },
+    "after_unknown": {
+     "apply_on_transformed_logs": true,
+     "id": true,
+     "metric_transformation": [
+      {}
+     ]
+    },
+    "before_sensitive": false,
+    "after_sensitive": {
+     "metric_transformation": [
+      {}
+     ]
+    }
+   }
+  },
+  {
+   "address": "aws_cloudwatch_log_metric_filter.page",
+   "mode": "managed",
+   "type": "aws_cloudwatch_log_metric_filter",
+   "name": "page",
+   "provider_name": "registry.terraform.io/hashicorp/aws",
+   "change": {
+    "actions": [
+     "create"
+    ],
+    "before": null,
+    "after": {
+     "log_group_name": "fbx-pilot-cert-custody-service",
+     "metric_transformation": [
+      {
+       "default_value": null,
+       "dimensions": null,
+       "name": "Pages",
+       "namespace": "fbx-pilot/cert",
+       "unit": "None",
+       "value": "1"
+      }
+     ],
+     "name": "fbx-pilot-cert-page",
+     "pattern": "\"page rail=\"",
+     "region": "us-east-1"
+    },
+    "after_unknown": {
+     "apply_on_transformed_logs": true,
+     "id": true,
+     "metric_transformation": [
+      {}
+     ]
+    },
+    "before_sensitive": false,
+    "after_sensitive": {
+     "metric_transformation": [
+      {}
+     ]
+    }
+   }
+  },
+  {
+   "address": "aws_cloudwatch_log_metric_filter.prune_height",
+   "mode": "managed",
+   "type": "aws_cloudwatch_log_metric_filter",
+   "name": "prune_height",
+   "provider_name": "registry.terraform.io/hashicorp/aws",
+   "change": {
+    "actions": [
+     "create"
+    ],
+    "before": null,
+    "after": {
+     "log_group_name": "fbx-pilot-cert-node-measure",
+     "metric_transformation": [
+      {
+       "default_value": null,
+       "dimensions": null,
+       "name": "PruneHeight",
+       "namespace": "fbx-pilot/cert",
+       "unit": "None",
+       "value": "$.pruneheight"
+      }
+     ],
+     "name": "fbx-pilot-cert-node-prune-height",
+     "pattern": "{ $.pruneheight >= 0 }",
+     "region": "us-east-1"
+    },
+    "after_unknown": {
+     "apply_on_transformed_logs": true,
+     "id": true,
+     "metric_transformation": [
+      {}
+     ]
+    },
+    "before_sensitive": false,
+    "after_sensitive": {
+     "metric_transformation": [
+      {}
+     ]
+    }
+   }
+  },
+  {
+   "address": "aws_cloudwatch_log_metric_filter.unlock",
+   "mode": "managed",
+   "type": "aws_cloudwatch_log_metric_filter",
+   "name": "unlock",
+   "provider_name": "registry.terraform.io/hashicorp/aws",
+   "change": {
+    "actions": [
+     "create"
+    ],
+    "before": null,
+    "after": {
+     "log_group_name": "fbx-pilot-cert-custody-service",
+     "metric_transformation": [
+      {
+       "default_value": null,
+       "dimensions": null,
+       "name": "Unlock",
+       "namespace": "fbx-pilot/cert",
+       "unit": "None",
+       "value": "$.unlock"
+      }
+     ],
+     "name": "fbx-pilot-cert-unlock",
+     "pattern": "{ $.unlock >= 0 }",
+     "region": "us-east-1"
+    },
+    "after_unknown": {
+     "apply_on_transformed_logs": true,
+     "id": true,
+     "metric_transformation": [
+      {}
+     ]
+    },
+    "before_sensitive": false,
+    "after_sensitive": {
+     "metric_transformation": [
+      {}
+     ]
+    }
+   }
+  },
+  {
+   "address": "aws_cloudwatch_metric_alarm.cert_expiry",
+   "mode": "managed",
+   "type": "aws_cloudwatch_metric_alarm",
+   "name": "cert_expiry",
+   "provider_name": "registry.terraform.io/hashicorp/aws",
+   "change": {
+    "actions": [
+     "create"
+    ],
+    "before": null,
+    "after": {
+     "actions_enabled": true,
+     "alarm_actions": [
+      "arn:aws:sns:us-east-1:688090942172:fbx-pilot-node-alarms"
+     ],
+     "alarm_description": "page: a certification mutual TLS certificate has under 30 days left (plan 1zb section 5)",
+     "alarm_name": "fbx-pilot-cert-cert-expiry",
+     "comparison_operator": "LessThanThreshold",
+     "datapoints_to_alarm": null,
+     "dimensions": null,
+     "evaluation_criteria": [],
+     "evaluation_interval": null,
+     "evaluation_periods": 1,
+     "evaluation_window": [],
+     "extended_statistic": null,
+     "insufficient_data_actions": null,
+     "metric_name": "CertDays",
+     "metric_query": [],
+     "namespace": "fbx-pilot/cert",
+     "ok_actions": [
+      "arn:aws:sns:us-east-1:688090942172:fbx-pilot-node-alarms"
+     ],
+     "period": 300,
+     "region": "us-east-1",
+     "statistic": "Minimum",
+     "tags": null,
+     "tags_all": {
+      "fbx-env": "pilot",
+      "fbx-part": "cert-custody"
+     },
+     "threshold": 30,
+     "threshold_metric_id": null,
+     "treat_missing_data": "breaching",
+     "unit": null,
+     "warm_up_configuration": []
+    },
+    "after_unknown": {
+     "alarm_actions": [
+      false
+     ],
+     "arn": true,
+     "evaluate_low_sample_count_percentiles": true,
+     "evaluation_criteria": [],
+     "evaluation_window": [],
+     "id": true,
+     "metric_query": [],
+     "ok_actions": [
+      false
+     ],
+     "tags_all": {},
+     "warm_up_configuration": []
+    },
+    "before_sensitive": false,
+    "after_sensitive": {
+     "alarm_actions": [
+      false
+     ],
+     "evaluation_criteria": [],
+     "evaluation_window": [],
+     "metric_query": [],
+     "ok_actions": [
+      false
+     ],
+     "tags_all": {},
+     "warm_up_configuration": []
+    }
+   }
+  },
+  {
+   "address": "aws_cloudwatch_metric_alarm.disk",
+   "mode": "managed",
+   "type": "aws_cloudwatch_metric_alarm",
+   "name": "disk",
+   "provider_name": "registry.terraform.io/hashicorp/aws",
+   "change": {
+    "actions": [
+     "create"
+    ],
+    "before": null,
+    "after": {
+     "actions_enabled": true,
+     "alarm_actions": [
+      "arn:aws:sns:us-east-1:688090942172:fbx-pilot-node-alarms"
+     ],
+     "alarm_description": "page: the certification data volume is at 70% or more (plan 1zb section 5)",
+     "alarm_name": "fbx-pilot-cert-disk",
+     "comparison_operator": "GreaterThanOrEqualToThreshold",
+     "datapoints_to_alarm": null,
+     "evaluation_criteria": [],
+     "evaluation_interval": null,
+     "evaluation_periods": 1,
+     "evaluation_window": [],
+     "extended_statistic": null,
+     "insufficient_data_actions": null,
+     "metric_name": "disk_used_percent",
+     "metric_query": [],
+     "namespace": "fbx-pilot/cert",
+     "ok_actions": [
+      "arn:aws:sns:us-east-1:688090942172:fbx-pilot-node-alarms"
+     ],
+     "period": 300,
+     "region": "us-east-1",
+     "statistic": "Maximum",
+     "tags": null,
+     "tags_all": {
+      "fbx-env": "pilot",
+      "fbx-part": "cert-custody"
+     },
+     "threshold": 70,
+     "threshold_metric_id": null,
+     "treat_missing_data": "breaching",
+     "unit": null,
+     "warm_up_configuration": []
+    },
+    "after_unknown": {
+     "alarm_actions": [
+      false
+     ],
+     "arn": true,
+     "dimensions": true,
+     "evaluate_low_sample_count_percentiles": true,
+     "evaluation_criteria": [],
+     "evaluation_window": [],
+     "id": true,
+     "metric_query": [],
+     "ok_actions": [
+      false
+     ],
+     "tags_all": {},
+     "warm_up_configuration": []
+    },
+    "before_sensitive": false,
+    "after_sensitive": {
+     "alarm_actions": [
+      false
+     ],
+     "dimensions": {},
+     "evaluation_criteria": [],
+     "evaluation_window": [],
+     "metric_query": [],
+     "ok_actions": [
+      false
+     ],
+     "tags_all": {},
+     "warm_up_configuration": []
+    }
+   }
+  },
+  {
+   "address": "aws_cloudwatch_metric_alarm.health",
+   "mode": "managed",
+   "type": "aws_cloudwatch_metric_alarm",
+   "name": "health",
+   "provider_name": "registry.terraform.io/hashicorp/aws",
+   "change": {
+    "actions": [
+     "create"
+    ],
+    "before": null,
+    "after": {
+     "actions_enabled": true,
+     "alarm_actions": [
+      "arn:aws:sns:us-east-1:688090942172:fbx-pilot-node-alarms"
+     ],
+     "alarm_description": "page: no healthy line from the certification custody host for five minutes (plan 1zb section 5)",
+     "alarm_name": "fbx-pilot-cert-health",
+     "comparison_operator": "LessThanThreshold",
+     "datapoints_to_alarm": null,
+     "dimensions": null,
+     "evaluation_criteria": [],
+     "evaluation_interval": null,
+     "evaluation_periods": 1,
+     "evaluation_window": [],
+     "extended_statistic": null,
+     "insufficient_data_actions": null,
+     "metric_name": "Healthy",
+     "metric_query": [],
+     "namespace": "fbx-pilot/cert",
+     "ok_actions": [
+      "arn:aws:sns:us-east-1:688090942172:fbx-pilot-node-alarms"
+     ],
+     "period": 300,
+     "region": "us-east-1",
+     "statistic": "Sum",
+     "tags": null,
+     "tags_all": {
+      "fbx-env": "pilot",
+      "fbx-part": "cert-custody"
+     },
+     "threshold": 1,
+     "threshold_metric_id": null,
+     "treat_missing_data": "breaching",
+     "unit": null,
+     "warm_up_configuration": []
+    },
+    "after_unknown": {
+     "alarm_actions": [
+      false
+     ],
+     "arn": true,
+     "evaluate_low_sample_count_percentiles": true,
+     "evaluation_criteria": [],
+     "evaluation_window": [],
+     "id": true,
+     "metric_query": [],
+     "ok_actions": [
+      false
+     ],
+     "tags_all": {},
+     "warm_up_configuration": []
+    },
+    "before_sensitive": false,
+    "after_sensitive": {
+     "alarm_actions": [
+      false
+     ],
+     "evaluation_criteria": [],
+     "evaluation_window": [],
+     "metric_query": [],
+     "ok_actions": [
+      false
+     ],
+     "tags_all": {},
+     "warm_up_configuration": []
+    }
+   }
+  },
+  {
+   "address": "aws_cloudwatch_metric_alarm.measure_missing",
+   "mode": "managed",
+   "type": "aws_cloudwatch_metric_alarm",
+   "name": "measure_missing",
+   "provider_name": "registry.terraform.io/hashicorp/aws",
+   "change": {
+    "actions": [
+     "create"
+    ],
+    "before": null,
+    "after": {
+     "actions_enabled": true,
+     "alarm_actions": [
+      "arn:aws:sns:us-east-1:688090942172:fbx-pilot-node-alarms"
+     ],
+     "alarm_description": "page: no testnet4 node measurement line for two hours (plan 1zb section 5)",
+     "alarm_name": "fbx-pilot-cert-measure-missing",
+     "comparison_operator": "LessThanThreshold",
+     "datapoints_to_alarm": null,
+     "dimensions": null,
+     "evaluation_criteria": [],
+     "evaluation_interval": null,
+     "evaluation_periods": 2,
+     "evaluation_window": [],
+     "extended_statistic": null,
+     "insufficient_data_actions": null,
+     "metric_name": "Blocks",
+     "metric_query": [],
+     "namespace": "fbx-pilot/cert",
+     "ok_actions": [
+      "arn:aws:sns:us-east-1:688090942172:fbx-pilot-node-alarms"
+     ],
+     "period": 3600,
+     "region": "us-east-1",
+     "statistic": "SampleCount",
+     "tags": null,
+     "tags_all": {
+      "fbx-env": "pilot",
+      "fbx-part": "cert-custody"
+     },
+     "threshold": 1,
+     "threshold_metric_id": null,
+     "treat_missing_data": "breaching",
+     "unit": null,
+     "warm_up_configuration": []
+    },
+    "after_unknown": {
+     "alarm_actions": [
+      false
+     ],
+     "arn": true,
+     "evaluate_low_sample_count_percentiles": true,
+     "evaluation_criteria": [],
+     "evaluation_window": [],
+     "id": true,
+     "metric_query": [],
+     "ok_actions": [
+      false
+     ],
+     "tags_all": {},
+     "warm_up_configuration": []
+    },
+    "before_sensitive": false,
+    "after_sensitive": {
+     "alarm_actions": [
+      false
+     ],
+     "evaluation_criteria": [],
+     "evaluation_window": [],
+     "metric_query": [],
+     "ok_actions": [
+      false
+     ],
+     "tags_all": {},
+     "warm_up_configuration": []
+    }
+   }
+  },
+  {
+   "address": "aws_cloudwatch_metric_alarm.page",
+   "mode": "managed",
+   "type": "aws_cloudwatch_metric_alarm",
+   "name": "page",
+   "provider_name": "registry.terraform.io/hashicorp/aws",
+   "change": {
+    "actions": [
+     "create"
+    ],
+    "before": null,
+    "after": {
+     "actions_enabled": true,
+     "alarm_actions": [
+      "arn:aws:sns:us-east-1:688090942172:fbx-pilot-node-alarms"
+     ],
+     "alarm_description": "page: the certification custody service printed a page line (plan 1zb section 5)",
+     "alarm_name": "fbx-pilot-cert-page",
+     "comparison_operator": "GreaterThanOrEqualToThreshold",
+     "datapoints_to_alarm": null,
+     "dimensions": null,
+     "evaluation_criteria": [],
+     "evaluation_interval": null,
+     "evaluation_periods": 1,
+     "evaluation_window": [],
+     "extended_statistic": null,
+     "insufficient_data_actions": null,
+     "metric_name": "Pages",
+     "metric_query": [],
+     "namespace": "fbx-pilot/cert",
+     "ok_actions": [
+      "arn:aws:sns:us-east-1:688090942172:fbx-pilot-node-alarms"
+     ],
+     "period": 300,
+     "region": "us-east-1",
+     "statistic": "Sum",
+     "tags": null,
+     "tags_all": {
+      "fbx-env": "pilot",
+      "fbx-part": "cert-custody"
+     },
+     "threshold": 1,
+     "threshold_metric_id": null,
+     "treat_missing_data": "notBreaching",
+     "unit": null,
+     "warm_up_configuration": []
+    },
+    "after_unknown": {
+     "alarm_actions": [
+      false
+     ],
+     "arn": true,
+     "evaluate_low_sample_count_percentiles": true,
+     "evaluation_criteria": [],
+     "evaluation_window": [],
+     "id": true,
+     "metric_query": [],
+     "ok_actions": [
+      false
+     ],
+     "tags_all": {},
+     "warm_up_configuration": []
+    },
+    "before_sensitive": false,
+    "after_sensitive": {
+     "alarm_actions": [
+      false
+     ],
+     "evaluation_criteria": [],
+     "evaluation_window": [],
+     "metric_query": [],
+     "ok_actions": [
+      false
+     ],
+     "tags_all": {},
+     "warm_up_configuration": []
+    }
+   }
+  },
+  {
+   "address": "aws_cloudwatch_metric_alarm.unlock",
+   "mode": "managed",
+   "type": "aws_cloudwatch_metric_alarm",
+   "name": "unlock",
+   "provider_name": "registry.terraform.io/hashicorp/aws",
+   "change": {
+    "actions": [
+     "create"
+    ],
+    "before": null,
+    "after": {
+     "actions_enabled": true,
+     "alarm_actions": [
+      "arn:aws:sns:us-east-1:688090942172:fbx-pilot-node-alarms"
+     ],
+     "alarm_description": "page: the wallet passphrase did not open the testnet4 wallet, or no probe line for 30 minutes (plan 1zb section 5)",
+     "alarm_name": "fbx-pilot-cert-unlock",
+     "comparison_operator": "LessThanThreshold",
+     "datapoints_to_alarm": null,
+     "dimensions": null,
+     "evaluation_criteria": [],
+     "evaluation_interval": null,
+     "evaluation_periods": 1,
+     "evaluation_window": [],
+     "extended_statistic": null,
+     "insufficient_data_actions": null,
+     "metric_name": "Unlock",
+     "metric_query": [],
+     "namespace": "fbx-pilot/cert",
+     "ok_actions": [
+      "arn:aws:sns:us-east-1:688090942172:fbx-pilot-node-alarms"
+     ],
+     "period": 1800,
+     "region": "us-east-1",
+     "statistic": "Minimum",
+     "tags": null,
+     "tags_all": {
+      "fbx-env": "pilot",
+      "fbx-part": "cert-custody"
+     },
+     "threshold": 1,
+     "threshold_metric_id": null,
+     "treat_missing_data": "breaching",
+     "unit": null,
+     "warm_up_configuration": []
+    },
+    "after_unknown": {
+     "alarm_actions": [
+      false
+     ],
+     "arn": true,
+     "evaluate_low_sample_count_percentiles": true,
+     "evaluation_criteria": [],
+     "evaluation_window": [],
+     "id": true,
+     "metric_query": [],
+     "ok_actions": [
+      false
+     ],
+     "tags_all": {},
+     "warm_up_configuration": []
+    },
+    "before_sensitive": false,
+    "after_sensitive": {
+     "alarm_actions": [
+      false
+     ],
+     "evaluation_criteria": [],
+     "evaluation_window": [],
+     "metric_query": [],
+     "ok_actions": [
+      false
+     ],
+     "tags_all": {},
+     "warm_up_configuration": []
+    }
+   }
+  },
+  {
+   "address": "aws_ebs_volume.data",
+   "mode": "managed",
+   "type": "aws_ebs_volume",
+   "name": "data",
+   "provider_name": "registry.terraform.io/hashicorp/aws",
+   "change": {
+    "actions": [
+     "create"
+    ],
+    "before": null,
+    "after": {
+     "availability_zone": "us-east-1d",
+     "encrypted": true,
+     "final_snapshot": false,
+     "multi_attach_enabled": null,
+     "outpost_arn": null,
+     "region": "us-east-1",
+     "size": 60,
+     "tags": {
+      "Name": "fbx-pilot-cert-data"
+     },
+     "tags_all": {
+      "Name": "fbx-pilot-cert-data",
+      "fbx-env": "pilot",
+      "fbx-part": "cert-custody"
+     },
+     "timeouts": null,
+     "type": "gp3",
+     "volume_initialization_rate": null
+    },
+    "after_unknown": {
+     "arn": true,
+     "create_time": true,
+     "id": true,
+     "iops": true,
+     "kms_key_id": true,
+     "snapshot_id": true,
+     "tags": {},
+     "tags_all": {},
+     "throughput": true
+    },
+    "before_sensitive": false,
+    "after_sensitive": {
+     "tags": {},
+     "tags_all": {}
+    }
+   }
+  },
+  {
+   "address": "aws_ecr_repository.custody",
+   "mode": "managed",
+   "type": "aws_ecr_repository",
+   "name": "custody",
+   "provider_name": "registry.terraform.io/hashicorp/aws",
+   "change": {
+    "actions": [
+     "create"
+    ],
+    "before": null,
+    "after": {
+     "encryption_configuration": [],
+     "force_delete": false,
+     "image_scanning_configuration": [
+      {
+       "scan_on_push": true
+      }
+     ],
+     "image_tag_mutability": "IMMUTABLE",
+     "image_tag_mutability_exclusion_filter": [],
+     "name": "fbx-custody",
+     "region": "us-east-1",
+     "tags": null,
+     "tags_all": {
+      "fbx-env": "pilot",
+      "fbx-part": "cert-custody"
+     },
+     "timeouts": null
+    },
+    "after_unknown": {
+     "arn": true,
+     "encryption_configuration": [],
+     "id": true,
+     "image_scanning_configuration": [
+      {}
+     ],
+     "image_tag_mutability_exclusion_filter": [],
+     "registry_id": true,
+     "repository_url": true,
+     "tags_all": {}
+    },
+    "before_sensitive": false,
+    "after_sensitive": {
+     "encryption_configuration": [],
+     "image_scanning_configuration": [
+      {}
+     ],
+     "image_tag_mutability_exclusion_filter": [],
+     "tags_all": {}
+    }
+   }
+  },
+  {
+   "address": "aws_iam_instance_profile.cert_custody",
+   "mode": "managed",
+   "type": "aws_iam_instance_profile",
+   "name": "cert_custody",
+   "provider_name": "registry.terraform.io/hashicorp/aws",
+   "change": {
+    "actions": [
+     "create"
+    ],
+    "before": null,
+    "after": {
+     "name": "fbx-pilot-cert-custody",
+     "path": "/",
+     "role": "fbx-pilot-cert-custody",
+     "tags": null,
+     "tags_all": {
+      "fbx-env": "pilot",
+      "fbx-part": "cert-custody"
+     }
+    },
+    "after_unknown": {
+     "arn": true,
+     "create_date": true,
+     "id": true,
+     "name_prefix": true,
+     "tags_all": {},
+     "unique_id": true
+    },
+    "before_sensitive": false,
+    "after_sensitive": {
+     "tags_all": {}
+    }
+   }
+  },
+  {
+   "address": "aws_iam_role.cert_custody",
+   "mode": "managed",
+   "type": "aws_iam_role",
+   "name": "cert_custody",
+   "provider_name": "registry.terraform.io/hashicorp/aws",
+   "change": {
+    "actions": [
+     "create"
+    ],
+    "before": null,
+    "after": {
+     "assume_role_policy": "{\"Statement\":[{\"Action\":\"sts:AssumeRole\",\"Effect\":\"Allow\",\"Principal\":{\"Service\":\"ec2.amazonaws.com\"}}],\"Version\":\"2012-10-17\"}",
+     "description": null,
+     "force_detach_policies": false,
+     "max_session_duration": 3600,
+     "name": "fbx-pilot-cert-custody",
+     "path": "/",
+     "permissions_boundary": null,
+     "tags": null,
+     "tags_all": {
+      "fbx-env": "pilot",
+      "fbx-part": "cert-custody"
+     }
+    },
+    "after_unknown": {
+     "arn": true,
+     "create_date": true,
+     "id": true,
+     "inline_policy": true,
+     "managed_policy_arns": true,
+     "name_prefix": true,
+     "tags_all": {},
+     "unique_id": true
+    },
+    "before_sensitive": false,
+    "after_sensitive": {
+     "inline_policy": [],
+     "managed_policy_arns": [],
+     "tags_all": {}
+    }
+   }
+  },
+  {
+   "address": "aws_iam_role_policy.cert_custody",
+   "mode": "managed",
+   "type": "aws_iam_role_policy",
+   "name": "cert_custody",
+   "provider_name": "registry.terraform.io/hashicorp/aws",
+   "change": {
+    "actions": [
+     "create"
+    ],
+    "before": null,
+    "after": {
+     "name": "fbx-pilot-cert-custody"
+    },
+    "after_unknown": {
+     "id": true,
+     "name_prefix": true,
+     "policy": true,
+     "role": true
+    },
+    "before_sensitive": false,
+    "after_sensitive": {}
+   }
+  },
+  {
+   "address": "aws_iam_role_policy_attachment.session_manager",
+   "mode": "managed",
+   "type": "aws_iam_role_policy_attachment",
+   "name": "session_manager",
+   "provider_name": "registry.terraform.io/hashicorp/aws",
+   "change": {
+    "actions": [
+     "create"
+    ],
+    "before": null,
+    "after": {
+     "policy_arn": "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore",
+     "role": "fbx-pilot-cert-custody"
+    },
+    "after_unknown": {
+     "id": true
+    },
+    "before_sensitive": false,
+    "after_sensitive": {}
+   }
+  },
+  {
+   "address": "aws_instance.cert_custody",
+   "mode": "managed",
+   "type": "aws_instance",
+   "name": "cert_custody",
+   "provider_name": "registry.terraform.io/hashicorp/aws",
+   "change": {
+    "actions": [
+     "create"
+    ],
+    "before": null,
+    "after": {
+     "ami": "ami-08b275ac6cc5dbefb",
+     "associate_public_ip_address": true,
+     "credit_specification": [
+      {
+       "cpu_credits": "standard"
+      }
+     ],
+     "force_destroy": false,
+     "get_password_data": false,
+     "hibernation": null,
+     "iam_instance_profile": "fbx-pilot-cert-custody",
+     "instance_type": "t3a.small",
+     "key_name": "fbx-pilot-cert-custody",
+     "launch_template": [],
+     "metadata_options": [
+      {
+       "http_endpoint": "enabled",
+       "http_protocol_ipv6": "disabled",
+       "http_put_response_hop_limit": 1,
+       "http_tokens": "required",
+       "instance_metadata_tags": "disabled"
+      }
+     ],
+     "region": "us-east-1",
+     "root_block_device": [
+      {
+       "delete_on_termination": true,
+       "encrypted": true,
+       "tags": null,
+       "volume_size": 20,
+       "volume_type": "gp3"
+      }
+     ],
+     "source_dest_check": true,
+     "subnet_id": "subnet-037f5520da25bd279",
+     "tags": {
+      "Name": "fbx-pilot-cert-custody"
+     },
+     "tags_all": {
+      "Name": "fbx-pilot-cert-custody",
+      "fbx-env": "pilot",
+      "fbx-part": "cert-custody"
+     },
+     "timeouts": null,
+     "user_data": null,
+     "user_data_replace_on_change": false,
+     "volume_tags": null
+    },
+    "after_unknown": {
+     "arn": true,
+     "availability_zone": true,
+     "capacity_reservation_specification": true,
+     "cpu_options": true,
+     "credit_specification": [
+      {}
+     ],
+     "disable_api_stop": true,
+     "disable_api_termination": true,
+     "ebs_block_device": true,
+     "ebs_optimized": true,
+     "enable_primary_ipv6": true,
+     "enclave_options": true,
+     "ephemeral_block_device": true,
+     "host_id": true,
+     "host_resource_group_arn": true,
+     "id": true,
+     "instance_initiated_shutdown_behavior": true,
+     "instance_lifecycle": true,
+     "instance_market_options": true,
+     "instance_state": true,
+     "ipv6_address_count": true,
+     "ipv6_addresses": true,
+     "launch_template": [],
+     "maintenance_options": true,
+     "metadata_options": [
+      {}
+     ],
+     "monitoring": true,
+     "network_interface": true,
+     "outpost_arn": true,
+     "password_data": true,
+     "placement_group": true,
+     "placement_group_id": true,
+     "placement_partition_number": true,
+     "primary_network_interface": true,
+     "primary_network_interface_id": true,
+     "private_dns": true,
+     "private_dns_name_options": true,
+     "private_ip": true,
+     "public_dns": true,
+     "public_ip": true,
+     "root_block_device": [
+      {
+       "device_name": true,
+       "iops": true,
+       "kms_key_id": true,
+       "tags_all": true,
+       "throughput": true,
+       "volume_id": true
+      }
+     ],
+     "secondary_network_interface": true,
+     "secondary_private_ips": true,
+     "security_groups": true,
+     "spot_instance_request_id": true,
+     "tags": {},
+     "tags_all": {},
+     "tenancy": true,
+     "user_data_base64": true,
+     "vpc_security_group_ids": true
+    },
+    "before_sensitive": false,
+    "after_sensitive": {
+     "capacity_reservation_specification": [],
+     "cpu_options": [],
+     "credit_specification": [
+      {}
+     ],
+     "ebs_block_device": [],
+     "enclave_options": [],
+     "ephemeral_block_device": [],
+     "instance_market_options": [],
+     "ipv6_addresses": [],
+     "launch_template": [],
+     "maintenance_options": [],
+     "metadata_options": [
+      {}
+     ],
+     "network_interface": [],
+     "primary_network_interface": [],
+     "private_dns_name_options": [],
+     "root_block_device": [
+      {
+       "tags_all": {}
+      }
+     ],
+     "secondary_network_interface": [],
+     "secondary_private_ips": [],
+     "security_groups": [],
+     "tags": {},
+     "tags_all": {},
+     "vpc_security_group_ids": []
+    }
+   }
+  },
+  {
+   "address": "aws_key_pair.cert_custody",
+   "mode": "managed",
+   "type": "aws_key_pair",
+   "name": "cert_custody",
+   "provider_name": "registry.terraform.io/hashicorp/aws",
+   "change": {
+    "actions": [
+     "create"
+    ],
+    "before": null,
+    "after": {
+     "key_name": "fbx-pilot-cert-custody",
+     "public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEexampleexampleexampleexampleexampleexample record",
+     "region": "us-east-1",
+     "tags": null,
+     "tags_all": {
+      "fbx-env": "pilot",
+      "fbx-part": "cert-custody"
+     }
+    },
+    "after_unknown": {
+     "arn": true,
+     "fingerprint": true,
+     "id": true,
+     "key_name_prefix": true,
+     "key_pair_id": true,
+     "key_type": true,
+     "tags_all": {}
+    },
+    "before_sensitive": false,
+    "after_sensitive": {
+     "tags_all": {}
+    }
+   }
+  },
+  {
+   "address": "aws_security_group.cert_custody",
+   "mode": "managed",
+   "type": "aws_security_group",
+   "name": "cert_custody",
+   "provider_name": "registry.terraform.io/hashicorp/aws",
+   "change": {
+    "actions": [
+     "create"
+    ],
+    "before": null,
+    "after": {
+     "description": "fbx pilot certification custody instance: nothing inbound; outbound to peers, AWS and the exchange",
+     "egress": [
+      {
+       "cidr_blocks": [
+        "0.0.0.0/0"
+       ],
+       "description": "outbound to everything",
+       "from_port": 0,
+       "ipv6_cidr_blocks": [],
+       "prefix_list_ids": [],
+       "protocol": "-1",
+       "security_groups": [],
+       "self": false,
+       "to_port": 0
+      }
+     ],
+     "ingress": [],
+     "name": "fbx-pilot-cert-custody",
+     "region": "us-east-1",
+     "revoke_rules_on_delete": false,
+     "tags": {
+      "Name": "fbx-pilot-cert-custody"
+     },
+     "tags_all": {
+      "Name": "fbx-pilot-cert-custody",
+      "fbx-env": "pilot",
+      "fbx-part": "cert-custody"
+     },
+     "timeouts": null,
+     "vpc_id": "vpc-01f81693281918aa1"
+    },
+    "after_unknown": {
+     "arn": true,
+     "egress": [
+      {
+       "cidr_blocks": [
+        false
+       ],
+       "ipv6_cidr_blocks": [],
+       "prefix_list_ids": [],
+       "security_groups": []
+      }
+     ],
+     "id": true,
+     "ingress": [],
+     "name_prefix": true,
+     "owner_id": true,
+     "tags": {},
+     "tags_all": {}
+    },
+    "before_sensitive": false,
+    "after_sensitive": {
+     "egress": [
+      {
+       "cidr_blocks": [
+        false
+       ],
+       "ipv6_cidr_blocks": [],
+       "prefix_list_ids": [],
+       "security_groups": []
+      }
+     ],
+     "ingress": [],
+     "tags": {},
+     "tags_all": {}
+    }
+   }
+  },
+  {
+   "address": "aws_volume_attachment.data",
+   "mode": "managed",
+   "type": "aws_volume_attachment",
+   "name": "data",
+   "provider_name": "registry.terraform.io/hashicorp/aws",
+   "change": {
+    "actions": [
+     "create"
+    ],
+    "before": null,
+    "after": {
+     "device_name": "/dev/sdf",
+     "force_detach": null,
+     "region": "us-east-1",
+     "skip_destroy": null,
+     "stop_instance_before_detaching": null,
+     "timeouts": null
+    },
+    "after_unknown": {
+     "id": true,
+     "instance_id": true,
+     "volume_id": true
+    },
+    "before_sensitive": false,
+    "after_sensitive": {}
+   }
+  },
+  {
+   "address": "aws_vpc_security_group_ingress_rule.exchange_custody",
+   "mode": "managed",
+   "type": "aws_vpc_security_group_ingress_rule",
+   "name": "exchange_custody",
+   "provider_name": "registry.terraform.io/hashicorp/aws",
+   "change": {
+    "actions": [
+     "create"
+    ],
+    "before": null,
+    "after": {
+     "cidr_ipv4": null,
+     "cidr_ipv6": null,
+     "description": "the certification custody service to the exchange's custody listener",
+     "from_port": 9443,
+     "ip_protocol": "tcp",
+     "prefix_list_id": null,
+     "region": "us-east-1",
+     "security_group_id": "sg-0907e29bfc5fb2cbf",
+     "tags": {
+      "Name": "fbx-pilot-cert-custody-to-exchange"
+     },
+     "tags_all": {
+      "Name": "fbx-pilot-cert-custody-to-exchange",
+      "fbx-env": "pilot",
+      "fbx-part": "cert-custody"
+     },
+     "to_port": 9443
+    },
+    "after_unknown": {
+     "arn": true,
+     "id": true,
+     "referenced_security_group_id": true,
+     "security_group_rule_id": true,
+     "tags": {},
+     "tags_all": {}
+    },
+    "before_sensitive": false,
+    "after_sensitive": {
+     "tags": {},
+     "tags_all": {}
+    }
+   }
+  }
+ ],
+ "output_changes": {
+  "cert_custody_instance_id": {
+   "actions": [
+    "create"
+   ],
+   "before": null,
+   "after_unknown": true,
+   "before_sensitive": false,
+   "after_sensitive": false
+  },
+  "cert_custody_subnet_id": {
+   "actions": [
+    "create"
+   ],
+   "before": null,
+   "after": "subnet-037f5520da25bd279",
+   "after_unknown": false,
+   "before_sensitive": false,
+   "after_sensitive": false
+  },
+  "custody_repository_url": {
+   "actions": [
+    "create"
+   ],
+   "before": null,
+   "after_unknown": true,
+   "before_sensitive": false,
+   "after_sensitive": false
+  },
+  "data_volume_id": {
+   "actions": [
+    "create"
+   ],
+   "before": null,
+   "after_unknown": true,
+   "before_sensitive": false,
+   "after_sensitive": false
+  },
+  "region": {
+   "actions": [
+    "create"
+   ],
+   "before": null,
+   "after": "us-east-1",
+   "after_unknown": false,
+   "before_sensitive": false,
+   "after_sensitive": false
+  }
+ },
+ "prior_state": {
+  "format_version": "1.0",
+  "terraform_version": "1.9.8",
+  "values": {
+   "outputs": {
+    "cert_custody_subnet_id": {
+     "sensitive": false,
+     "value": "subnet-037f5520da25bd279",
+     "type": "string"
+    },
+    "region": {
+     "sensitive": false,
+     "value": "us-east-1",
+     "type": "string"
+    }
+   },
+   "root_module": {
+    "resources": [
+     {
+      "address": "data.aws_caller_identity.current",
+      "mode": "data",
+      "type": "aws_caller_identity",
+      "name": "current",
+      "provider_name": "registry.terraform.io/hashicorp/aws",
+      "schema_version": 0,
+      "values": {
+       "account_id": "688090942172",
+       "arn": "arn:aws:sts::688090942172:assumed-role/OrganizationAccountAccessRole/fbx-pilot-deploy",
+       "id": "688090942172",
+       "user_id": "AROA2ANLKRLOPW5HC3OXU:fbx-pilot-deploy"
+      },
+      "sensitive_values": {}
+     },
+     {
+      "address": "data.aws_security_group.exchange",
+      "mode": "data",
+      "type": "aws_security_group",
+      "name": "exchange",
+      "provider_name": "registry.terraform.io/hashicorp/aws",
+      "schema_version": 0,
+      "values": {
+       "arn": "arn:aws:ec2:us-east-1:688090942172:security-group/sg-0907e29bfc5fb2cbf",
+       "description": "fbx pilot exchange: HTTPS and the ACME challenge to all, SSH from the operator",
+       "filter": null,
+       "id": "sg-0907e29bfc5fb2cbf",
+       "name": "fbx-pilot-exchange",
+       "region": "us-east-1",
+       "tags": {
+        "fbx-env": "pilot",
+        "fbx-part": "records"
+       },
+       "timeouts": null,
+       "vpc_id": "vpc-01f81693281918aa1"
+      },
+      "sensitive_values": {
+       "tags": {}
+      }
+     },
+     {
+      "address": "data.aws_sns_topic.alarms",
+      "mode": "data",
+      "type": "aws_sns_topic",
+      "name": "alarms",
+      "provider_name": "registry.terraform.io/hashicorp/aws",
+      "schema_version": 0,
+      "values": {
+       "arn": "arn:aws:sns:us-east-1:688090942172:fbx-pilot-node-alarms",
+       "id": "arn:aws:sns:us-east-1:688090942172:fbx-pilot-node-alarms",
+       "name": "fbx-pilot-node-alarms",
+       "region": "us-east-1",
+       "tags": {
+        "fbx-env": "pilot"
+       }
+      },
+      "sensitive_values": {
+       "tags": {}
+      }
+     },
+     {
+      "address": "data.aws_subnet.exchange",
+      "mode": "data",
+      "type": "aws_subnet",
+      "name": "exchange",
+      "provider_name": "registry.terraform.io/hashicorp/aws",
+      "schema_version": 0,
+      "values": {
+       "arn": "arn:aws:ec2:us-east-1:688090942172:subnet/subnet-037f5520da25bd279",
+       "assign_ipv6_address_on_creation": false,
+       "availability_zone": "us-east-1d",
+       "availability_zone_id": "use1-az6",
+       "available_ip_address_count": 4090,
+       "cidr_block": "172.31.32.0/20",
+       "customer_owned_ipv4_pool": "",
+       "default_for_az": true,
+       "enable_dns64": false,
+       "enable_lni_at_device_index": 0,
+       "enable_resource_name_dns_a_record_on_launch": false,
+       "enable_resource_name_dns_aaaa_record_on_launch": false,
+       "filter": null,
+       "id": "subnet-037f5520da25bd279",
+       "ipv6_cidr_block": "",
+       "ipv6_cidr_block_association_id": "",
+       "ipv6_native": false,
+       "map_customer_owned_ip_on_launch": false,
+       "map_public_ip_on_launch": true,
+       "outpost_arn": "",
+       "owner_id": "688090942172",
+       "private_dns_hostname_type_on_launch": "ip-name",
+       "region": "us-east-1",
+       "state": "available",
+       "tags": {},
+       "timeouts": null,
+       "vpc_id": "vpc-01f81693281918aa1"
+      },
+      "sensitive_values": {
+       "tags": {}
+      }
+     }
+    ]
+   }
+  }
+ },
+ "configuration": {
+  "provider_config": {
+   "aws": {
+    "name": "aws",
+    "full_name": "registry.terraform.io/hashicorp/aws",
+    "version_constraint": "~> 6.0",
+    "expressions": {
+     "allowed_account_ids": {
+      "constant_value": [
+       "688090942172"
+      ]
+     },
+     "default_tags": [
+      {
+       "tags": {
+        "constant_value": {
+         "fbx-env": "pilot",
+         "fbx-part": "cert-custody"
+        }
+       }
+      }
+     ],
+     "region": {
+      "constant_value": "us-east-1"
+     }
+    }
+   }
+  },
+  "root_module": {
+   "outputs": {
+    "cert_custody_instance_id": {
+     "expression": {
+      "references": [
+       "aws_instance.cert_custody.id",
+       "aws_instance.cert_custody"
+      ]
+     }
+    },
+    "cert_custody_subnet_id": {
+     "expression": {
+      "references": [
+       "aws_instance.cert_custody.subnet_id",
+       "aws_instance.cert_custody"
+      ]
+     }
+    },
+    "custody_repository_url": {
+     "expression": {
+      "references": [
+       "aws_ecr_repository.custody.repository_url",
+       "aws_ecr_repository.custody"
+      ]
+     }
+    },
+    "data_volume_id": {
+     "expression": {
+      "references": [
+       "aws_ebs_volume.data.id",
+       "aws_ebs_volume.data"
+      ]
+     }
+    },
+    "region": {
+     "expression": {
+      "references": [
+       "local.region"
+      ]
+     }
+    }
+   },
+   "resources": [
+    {
+     "address": "aws_cloudwatch_log_group.measure",
+     "mode": "managed",
+     "type": "aws_cloudwatch_log_group",
+     "name": "measure",
+     "provider_config_key": "aws",
+     "expressions": {
+      "name": {
+       "constant_value": "fbx-pilot-cert-node-measure"
+      },
+      "retention_in_days": {
+       "constant_value": 30
+      }
+     },
+     "schema_version": 0
+    },
+    {
+     "address": "aws_cloudwatch_log_group.service",
+     "mode": "managed",
+     "type": "aws_cloudwatch_log_group",
+     "name": "service",
+     "provider_config_key": "aws",
+     "expressions": {
+      "name": {
+       "constant_value": "fbx-pilot-cert-custody-service"
+      },
+      "retention_in_days": {
+       "constant_value": 30
+      }
+     },
+     "schema_version": 0
+    },
+    {
+     "address": "aws_cloudwatch_log_metric_filter.blocks",
+     "mode": "managed",
+     "type": "aws_cloudwatch_log_metric_filter",
+     "name": "blocks",
+     "provider_config_key": "aws",
+     "expressions": {
+      "log_group_name": {
+       "references": [
+        "aws_cloudwatch_log_group.measure.name",
+        "aws_cloudwatch_log_group.measure"
+       ]
+      },
+      "metric_transformation": [
+       {
+        "name": {
+         "constant_value": "Blocks"
+        },
+        "namespace": {
+         "references": [
+          "local.cert_namespace"
+         ]
+        },
+        "value": {
+         "constant_value": "$.blocks"
+        }
+       }
+      ],
+      "name": {
+       "constant_value": "fbx-pilot-cert-node-blocks"
+      },
+      "pattern": {
+       "constant_value": "{ $.blocks >= 0 }"
+      }
+     },
+     "schema_version": 0
+    },
+    {
+     "address": "aws_cloudwatch_log_metric_filter.cert_days",
+     "mode": "managed",
+     "type": "aws_cloudwatch_log_metric_filter",
+     "name": "cert_days",
+     "provider_config_key": "aws",
+     "expressions": {
+      "log_group_name": {
+       "references": [
+        "aws_cloudwatch_log_group.service.name",
+        "aws_cloudwatch_log_group.service"
+       ]
+      },
+      "metric_transformation": [
+       {
+        "name": {
+         "constant_value": "CertDays"
+        },
+        "namespace": {
+         "references": [
+          "local.cert_namespace"
+         ]
+        },
+        "value": {
+         "constant_value": "$.cert_days"
+        }
+       }
+      ],
+      "name": {
+       "constant_value": "fbx-pilot-cert-cert-days"
+      },
+      "pattern": {
+       "constant_value": "{ $.cert_days >= 0 }"
+      }
+     },
+     "schema_version": 0
+    },
+    {
+     "address": "aws_cloudwatch_log_metric_filter.healthy",
+     "mode": "managed",
+     "type": "aws_cloudwatch_log_metric_filter",
+     "name": "healthy",
+     "provider_config_key": "aws",
+     "expressions": {
+      "log_group_name": {
+       "references": [
+        "aws_cloudwatch_log_group.service.name",
+        "aws_cloudwatch_log_group.service"
+       ]
+      },
+      "metric_transformation": [
+       {
+        "name": {
+         "constant_value": "Healthy"
+        },
+        "namespace": {
+         "references": [
+          "local.cert_namespace"
+         ]
+        },
+        "value": {
+         "constant_value": "1"
+        }
+       }
+      ],
+      "name": {
+       "constant_value": "fbx-pilot-cert-healthy"
+      },
+      "pattern": {
+       "constant_value": "{ $.healthy = 1 }"
+      }
+     },
+     "schema_version": 0
+    },
+    {
+     "address": "aws_cloudwatch_log_metric_filter.page",
+     "mode": "managed",
+     "type": "aws_cloudwatch_log_metric_filter",
+     "name": "page",
+     "provider_config_key": "aws",
+     "expressions": {
+      "log_group_name": {
+       "references": [
+        "aws_cloudwatch_log_group.service.name",
+        "aws_cloudwatch_log_group.service"
+       ]
+      },
+      "metric_transformation": [
+       {
+        "name": {
+         "constant_value": "Pages"
+        },
+        "namespace": {
+         "references": [
+          "local.cert_namespace"
+         ]
+        },
+        "value": {
+         "constant_value": "1"
+        }
+       }
+      ],
+      "name": {
+       "constant_value": "fbx-pilot-cert-page"
+      },
+      "pattern": {
+       "constant_value": "\"page rail=\""
+      }
+     },
+     "schema_version": 0
+    },
+    {
+     "address": "aws_cloudwatch_log_metric_filter.prune_height",
+     "mode": "managed",
+     "type": "aws_cloudwatch_log_metric_filter",
+     "name": "prune_height",
+     "provider_config_key": "aws",
+     "expressions": {
+      "log_group_name": {
+       "references": [
+        "aws_cloudwatch_log_group.measure.name",
+        "aws_cloudwatch_log_group.measure"
+       ]
+      },
+      "metric_transformation": [
+       {
+        "name": {
+         "constant_value": "PruneHeight"
+        },
+        "namespace": {
+         "references": [
+          "local.cert_namespace"
+         ]
+        },
+        "value": {
+         "constant_value": "$.pruneheight"
+        }
+       }
+      ],
+      "name": {
+       "constant_value": "fbx-pilot-cert-node-prune-height"
+      },
+      "pattern": {
+       "constant_value": "{ $.pruneheight >= 0 }"
+      }
+     },
+     "schema_version": 0
+    },
+    {
+     "address": "aws_cloudwatch_log_metric_filter.unlock",
+     "mode": "managed",
+     "type": "aws_cloudwatch_log_metric_filter",
+     "name": "unlock",
+     "provider_config_key": "aws",
+     "expressions": {
+      "log_group_name": {
+       "references": [
+        "aws_cloudwatch_log_group.service.name",
+        "aws_cloudwatch_log_group.service"
+       ]
+      },
+      "metric_transformation": [
+       {
+        "name": {
+         "constant_value": "Unlock"
+        },
+        "namespace": {
+         "references": [
+          "local.cert_namespace"
+         ]
+        },
+        "value": {
+         "constant_value": "$.unlock"
+        }
+       }
+      ],
+      "name": {
+       "constant_value": "fbx-pilot-cert-unlock"
+      },
+      "pattern": {
+       "constant_value": "{ $.unlock >= 0 }"
+      }
+     },
+     "schema_version": 0
+    },
+    {
+     "address": "aws_cloudwatch_metric_alarm.cert_expiry",
+     "mode": "managed",
+     "type": "aws_cloudwatch_metric_alarm",
+     "name": "cert_expiry",
+     "provider_config_key": "aws",
+     "expressions": {
+      "alarm_actions": {
+       "references": [
+        "local.alarm_topic"
+       ]
+      },
+      "alarm_description": {
+       "constant_value": "page: a certification mutual TLS certificate has under 30 days left (plan 1zb section 5)"
+      },
+      "alarm_name": {
+       "constant_value": "fbx-pilot-cert-cert-expiry"
+      },
+      "comparison_operator": {
+       "constant_value": "LessThanThreshold"
+      },
+      "evaluation_periods": {
+       "constant_value": 1
+      },
+      "metric_name": {
+       "references": [
+        "aws_cloudwatch_log_metric_filter.cert_days.metric_transformation[0].name",
+        "aws_cloudwatch_log_metric_filter.cert_days.metric_transformation[0]",
+        "aws_cloudwatch_log_metric_filter.cert_days.metric_transformation",
+        "aws_cloudwatch_log_metric_filter.cert_days"
+       ]
+      },
+      "namespace": {
+       "references": [
+        "local.cert_namespace"
+       ]
+      },
+      "ok_actions": {
+       "references": [
+        "local.alarm_topic"
+       ]
+      },
+      "period": {
+       "constant_value": 300
+      },
+      "statistic": {
+       "constant_value": "Minimum"
+      },
+      "threshold": {
+       "constant_value": 30
+      },
+      "treat_missing_data": {
+       "constant_value": "breaching"
+      }
+     },
+     "schema_version": 1
+    },
+    {
+     "address": "aws_cloudwatch_metric_alarm.disk",
+     "mode": "managed",
+     "type": "aws_cloudwatch_metric_alarm",
+     "name": "disk",
+     "provider_config_key": "aws",
+     "expressions": {
+      "alarm_actions": {
+       "references": [
+        "local.alarm_topic"
+       ]
+      },
+      "alarm_description": {
+       "constant_value": "page: the certification data volume is at 70% or more (plan 1zb section 5)"
+      },
+      "alarm_name": {
+       "constant_value": "fbx-pilot-cert-disk"
+      },
+      "comparison_operator": {
+       "constant_value": "GreaterThanOrEqualToThreshold"
+      },
+      "dimensions": {
+       "references": [
+        "aws_instance.cert_custody.id",
+        "aws_instance.cert_custody",
+        "local.node_mount"
+       ]
+      },
+      "evaluation_periods": {
+       "constant_value": 1
+      },
+      "metric_name": {
+       "constant_value": "disk_used_percent"
+      },
+      "namespace": {
+       "references": [
+        "local.cert_namespace"
+       ]
+      },
+      "ok_actions": {
+       "references": [
+        "local.alarm_topic"
+       ]
+      },
+      "period": {
+       "constant_value": 300
+      },
+      "statistic": {
+       "constant_value": "Maximum"
+      },
+      "threshold": {
+       "constant_value": 70
+      },
+      "treat_missing_data": {
+       "constant_value": "breaching"
+      }
+     },
+     "schema_version": 1
+    },
+    {
+     "address": "aws_cloudwatch_metric_alarm.health",
+     "mode": "managed",
+     "type": "aws_cloudwatch_metric_alarm",
+     "name": "health",
+     "provider_config_key": "aws",
+     "expressions": {
+      "alarm_actions": {
+       "references": [
+        "local.alarm_topic"
+       ]
+      },
+      "alarm_description": {
+       "constant_value": "page: no healthy line from the certification custody host for five minutes (plan 1zb section 5)"
+      },
+      "alarm_name": {
+       "constant_value": "fbx-pilot-cert-health"
+      },
+      "comparison_operator": {
+       "constant_value": "LessThanThreshold"
+      },
+      "evaluation_periods": {
+       "constant_value": 1
+      },
+      "metric_name": {
+       "references": [
+        "aws_cloudwatch_log_metric_filter.healthy.metric_transformation[0].name",
+        "aws_cloudwatch_log_metric_filter.healthy.metric_transformation[0]",
+        "aws_cloudwatch_log_metric_filter.healthy.metric_transformation",
+        "aws_cloudwatch_log_metric_filter.healthy"
+       ]
+      },
+      "namespace": {
+       "references": [
+        "local.cert_namespace"
+       ]
+      },
+      "ok_actions": {
+       "references": [
+        "local.alarm_topic"
+       ]
+      },
+      "period": {
+       "constant_value": 300
+      },
+      "statistic": {
+       "constant_value": "Sum"
+      },
+      "threshold": {
+       "constant_value": 1
+      },
+      "treat_missing_data": {
+       "constant_value": "breaching"
+      }
+     },
+     "schema_version": 1
+    },
+    {
+     "address": "aws_cloudwatch_metric_alarm.measure_missing",
+     "mode": "managed",
+     "type": "aws_cloudwatch_metric_alarm",
+     "name": "measure_missing",
+     "provider_config_key": "aws",
+     "expressions": {
+      "alarm_actions": {
+       "references": [
+        "local.alarm_topic"
+       ]
+      },
+      "alarm_description": {
+       "constant_value": "page: no testnet4 node measurement line for two hours (plan 1zb section 5)"
+      },
+      "alarm_name": {
+       "constant_value": "fbx-pilot-cert-measure-missing"
+      },
+      "comparison_operator": {
+       "constant_value": "LessThanThreshold"
+      },
+      "evaluation_periods": {
+       "constant_value": 2
+      },
+      "metric_name": {
+       "references": [
+        "aws_cloudwatch_log_metric_filter.blocks.metric_transformation[0].name",
+        "aws_cloudwatch_log_metric_filter.blocks.metric_transformation[0]",
+        "aws_cloudwatch_log_metric_filter.blocks.metric_transformation",
+        "aws_cloudwatch_log_metric_filter.blocks"
+       ]
+      },
+      "namespace": {
+       "references": [
+        "local.cert_namespace"
+       ]
+      },
+      "ok_actions": {
+       "references": [
+        "local.alarm_topic"
+       ]
+      },
+      "period": {
+       "constant_value": 3600
+      },
+      "statistic": {
+       "constant_value": "SampleCount"
+      },
+      "threshold": {
+       "constant_value": 1
+      },
+      "treat_missing_data": {
+       "constant_value": "breaching"
+      }
+     },
+     "schema_version": 1
+    },
+    {
+     "address": "aws_cloudwatch_metric_alarm.page",
+     "mode": "managed",
+     "type": "aws_cloudwatch_metric_alarm",
+     "name": "page",
+     "provider_config_key": "aws",
+     "expressions": {
+      "alarm_actions": {
+       "references": [
+        "local.alarm_topic"
+       ]
+      },
+      "alarm_description": {
+       "constant_value": "page: the certification custody service printed a page line (plan 1zb section 5)"
+      },
+      "alarm_name": {
+       "constant_value": "fbx-pilot-cert-page"
+      },
+      "comparison_operator": {
+       "constant_value": "GreaterThanOrEqualToThreshold"
+      },
+      "evaluation_periods": {
+       "constant_value": 1
+      },
+      "metric_name": {
+       "references": [
+        "aws_cloudwatch_log_metric_filter.page.metric_transformation[0].name",
+        "aws_cloudwatch_log_metric_filter.page.metric_transformation[0]",
+        "aws_cloudwatch_log_metric_filter.page.metric_transformation",
+        "aws_cloudwatch_log_metric_filter.page"
+       ]
+      },
+      "namespace": {
+       "references": [
+        "local.cert_namespace"
+       ]
+      },
+      "ok_actions": {
+       "references": [
+        "local.alarm_topic"
+       ]
+      },
+      "period": {
+       "constant_value": 300
+      },
+      "statistic": {
+       "constant_value": "Sum"
+      },
+      "threshold": {
+       "constant_value": 1
+      },
+      "treat_missing_data": {
+       "constant_value": "notBreaching"
+      }
+     },
+     "schema_version": 1
+    },
+    {
+     "address": "aws_cloudwatch_metric_alarm.prune",
+     "mode": "managed",
+     "type": "aws_cloudwatch_metric_alarm",
+     "name": "prune",
+     "provider_config_key": "aws",
+     "expressions": {
+      "alarm_actions": {
+       "references": [
+        "local.alarm_topic"
+       ]
+      },
+      "alarm_description": {
+       "references": [
+        "local.prune_margin_blocks"
+       ]
+      },
+      "alarm_name": {
+       "constant_value": "fbx-pilot-cert-prune"
+      },
+      "comparison_operator": {
+       "constant_value": "GreaterThanOrEqualToThreshold"
+      },
+      "evaluation_periods": {
+       "constant_value": 1
+      },
+      "metric_name": {
+       "references": [
+        "aws_cloudwatch_log_metric_filter.prune_height.metric_transformation[0].name",
+        "aws_cloudwatch_log_metric_filter.prune_height.metric_transformation[0]",
+        "aws_cloudwatch_log_metric_filter.prune_height.metric_transformation",
+        "aws_cloudwatch_log_metric_filter.prune_height"
+       ]
+      },
+      "namespace": {
+       "references": [
+        "local.cert_namespace"
+       ]
+      },
+      "ok_actions": {
+       "references": [
+        "local.alarm_topic"
+       ]
+      },
+      "period": {
+       "constant_value": 3600
+      },
+      "statistic": {
+       "constant_value": "Maximum"
+      },
+      "threshold": {
+       "references": [
+        "var.wallet_birth_height",
+        "local.prune_margin_blocks"
+       ]
+      },
+      "treat_missing_data": {
+       "constant_value": "breaching"
+      }
+     },
+     "schema_version": 1,
+     "count_expression": {
+      "references": [
+       "var.wallet_birth_height"
+      ]
+     }
+    },
+    {
+     "address": "aws_cloudwatch_metric_alarm.unlock",
+     "mode": "managed",
+     "type": "aws_cloudwatch_metric_alarm",
+     "name": "unlock",
+     "provider_config_key": "aws",
+     "expressions": {
+      "alarm_actions": {
+       "references": [
+        "local.alarm_topic"
+       ]
+      },
+      "alarm_description": {
+       "constant_value": "page: the wallet passphrase did not open the testnet4 wallet, or no probe line for 30 minutes (plan 1zb section 5)"
+      },
+      "alarm_name": {
+       "constant_value": "fbx-pilot-cert-unlock"
+      },
+      "comparison_operator": {
+       "constant_value": "LessThanThreshold"
+      },
+      "evaluation_periods": {
+       "constant_value": 1
+      },
+      "metric_name": {
+       "references": [
+        "aws_cloudwatch_log_metric_filter.unlock.metric_transformation[0].name",
+        "aws_cloudwatch_log_metric_filter.unlock.metric_transformation[0]",
+        "aws_cloudwatch_log_metric_filter.unlock.metric_transformation",
+        "aws_cloudwatch_log_metric_filter.unlock"
+       ]
+      },
+      "namespace": {
+       "references": [
+        "local.cert_namespace"
+       ]
+      },
+      "ok_actions": {
+       "references": [
+        "local.alarm_topic"
+       ]
+      },
+      "period": {
+       "constant_value": 1800
+      },
+      "statistic": {
+       "constant_value": "Minimum"
+      },
+      "threshold": {
+       "constant_value": 1
+      },
+      "treat_missing_data": {
+       "constant_value": "breaching"
+      }
+     },
+     "schema_version": 1
+    },
+    {
+     "address": "aws_ebs_volume.data",
+     "mode": "managed",
+     "type": "aws_ebs_volume",
+     "name": "data",
+     "provider_config_key": "aws",
+     "expressions": {
+      "availability_zone": {
+       "references": [
+        "data.aws_subnet.exchange.availability_zone",
+        "data.aws_subnet.exchange"
+       ]
+      },
+      "encrypted": {
+       "constant_value": true
+      },
+      "size": {
+       "constant_value": 60
+      },
+      "tags": {
+       "constant_value": {
+        "Name": "fbx-pilot-cert-data"
+       }
+      },
+      "type": {
+       "constant_value": "gp3"
+      }
+     },
+     "schema_version": 0
+    },
+    {
+     "address": "aws_ecr_repository.custody",
+     "mode": "managed",
+     "type": "aws_ecr_repository",
+     "name": "custody",
+     "provider_config_key": "aws",
+     "expressions": {
+      "force_delete": {
+       "constant_value": false
+      },
+      "image_scanning_configuration": [
+       {
+        "scan_on_push": {
+         "constant_value": true
+        }
+       }
+      ],
+      "image_tag_mutability": {
+       "constant_value": "IMMUTABLE"
+      },
+      "name": {
+       "constant_value": "fbx-custody"
+      }
+     },
+     "schema_version": 0
+    },
+    {
+     "address": "aws_iam_instance_profile.cert_custody",
+     "mode": "managed",
+     "type": "aws_iam_instance_profile",
+     "name": "cert_custody",
+     "provider_config_key": "aws",
+     "expressions": {
+      "name": {
+       "constant_value": "fbx-pilot-cert-custody"
+      },
+      "role": {
+       "references": [
+        "aws_iam_role.cert_custody.name",
+        "aws_iam_role.cert_custody"
+       ]
+      }
+     },
+     "schema_version": 0
+    },
+    {
+     "address": "aws_iam_role.cert_custody",
+     "mode": "managed",
+     "type": "aws_iam_role",
+     "name": "cert_custody",
+     "provider_config_key": "aws",
+     "expressions": {
+      "assume_role_policy": {},
+      "name": {
+       "constant_value": "fbx-pilot-cert-custody"
+      }
+     },
+     "schema_version": 0
+    },
+    {
+     "address": "aws_iam_role_policy.cert_custody",
+     "mode": "managed",
+     "type": "aws_iam_role_policy",
+     "name": "cert_custody",
+     "provider_config_key": "aws",
+     "expressions": {
+      "name": {
+       "constant_value": "fbx-pilot-cert-custody"
+      },
+      "policy": {
+       "references": [
+        "aws_ecr_repository.custody.arn",
+        "aws_ecr_repository.custody",
+        "local.passphrase_arn",
+        "aws_cloudwatch_log_group.measure.arn",
+        "aws_cloudwatch_log_group.measure",
+        "aws_cloudwatch_log_group.service.arn",
+        "aws_cloudwatch_log_group.service",
+        "local.cert_namespace"
+       ]
+      },
+      "role": {
+       "references": [
+        "aws_iam_role.cert_custody.id",
+        "aws_iam_role.cert_custody"
+       ]
+      }
+     },
+     "schema_version": 0
+    },
+    {
+     "address": "aws_iam_role_policy_attachment.session_manager",
+     "mode": "managed",
+     "type": "aws_iam_role_policy_attachment",
+     "name": "session_manager",
+     "provider_config_key": "aws",
+     "expressions": {
+      "policy_arn": {
+       "constant_value": "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore"
+      },
+      "role": {
+       "references": [
+        "aws_iam_role.cert_custody.name",
+        "aws_iam_role.cert_custody"
+       ]
+      }
+     },
+     "schema_version": 0
+    },
+    {
+     "address": "aws_instance.cert_custody",
+     "mode": "managed",
+     "type": "aws_instance",
+     "name": "cert_custody",
+     "provider_config_key": "aws",
+     "expressions": {
+      "ami": {
+       "references": [
+        "var.cert_custody_ami"
+       ]
+      },
+      "associate_public_ip_address": {
+       "constant_value": true
+      },
+      "credit_specification": [
+       {
+        "cpu_credits": {
+         "constant_value": "standard"
+        }
+       }
+      ],
+      "iam_instance_profile": {
+       "references": [
+        "aws_iam_instance_profile.cert_custody.name",
+        "aws_iam_instance_profile.cert_custody"
+       ]
+      },
+      "instance_type": {
+       "constant_value": "t3a.small"
+      },
+      "key_name": {
+       "references": [
+        "aws_key_pair.cert_custody.key_name",
+        "aws_key_pair.cert_custody"
+       ]
+      },
+      "metadata_options": [
+       {
+        "http_endpoint": {
+         "constant_value": "enabled"
+        },
+        "http_put_response_hop_limit": {
+         "constant_value": 1
+        },
+        "http_tokens": {
+         "constant_value": "required"
+        },
+        "instance_metadata_tags": {
+         "constant_value": "disabled"
+        }
+       }
+      ],
+      "root_block_device": [
+       {
+        "delete_on_termination": {
+         "constant_value": true
+        },
+        "encrypted": {
+         "constant_value": true
+        },
+        "volume_size": {
+         "constant_value": 20
+        },
+        "volume_type": {
+         "constant_value": "gp3"
+        }
+       }
+      ],
+      "subnet_id": {
+       "references": [
+        "data.aws_subnet.exchange.id",
+        "data.aws_subnet.exchange"
+       ]
+      },
+      "tags": {
+       "constant_value": {
+        "Name": "fbx-pilot-cert-custody"
+       }
+      },
+      "vpc_security_group_ids": {
+       "references": [
+        "aws_security_group.cert_custody.id",
+        "aws_security_group.cert_custody"
+       ]
+      }
+     },
+     "schema_version": 2
+    },
+    {
+     "address": "aws_key_pair.cert_custody",
+     "mode": "managed",
+     "type": "aws_key_pair",
+     "name": "cert_custody",
+     "provider_config_key": "aws",
+     "expressions": {
+      "key_name": {
+       "constant_value": "fbx-pilot-cert-custody"
+      },
+      "public_key": {
+       "references": [
+        "var.ssh_public_key"
+       ]
+      }
+     },
+     "schema_version": 1
+    },
+    {
+     "address": "aws_security_group.cert_custody",
+     "mode": "managed",
+     "type": "aws_security_group",
+     "name": "cert_custody",
+     "provider_config_key": "aws",
+     "expressions": {
+      "description": {
+       "constant_value": "fbx pilot certification custody instance: nothing inbound; outbound to peers, AWS and the exchange"
+      },
+      "egress": {
+       "constant_value": [
+        {
+         "cidr_blocks": [
+          "0.0.0.0/0"
+         ],
+         "description": "outbound to everything",
+         "from_port": 0,
+         "ipv6_cidr_blocks": null,
+         "prefix_list_ids": null,
+         "protocol": "-1",
+         "security_groups": null,
+         "self": null,
+         "to_port": 0
+        }
+       ]
+      },
+      "ingress": {
+       "constant_value": []
+      },
+      "name": {
+       "constant_value": "fbx-pilot-cert-custody"
+      },
+      "tags": {
+       "constant_value": {
+        "Name": "fbx-pilot-cert-custody"
+       }
+      },
+      "vpc_id": {
+       "references": [
+        "data.aws_subnet.exchange.vpc_id",
+        "data.aws_subnet.exchange"
+       ]
+      }
+     },
+     "schema_version": 1
+    },
+    {
+     "address": "aws_volume_attachment.data",
+     "mode": "managed",
+     "type": "aws_volume_attachment",
+     "name": "data",
+     "provider_config_key": "aws",
+     "expressions": {
+      "device_name": {
+       "constant_value": "/dev/sdf"
+      },
+      "instance_id": {
+       "references": [
+        "aws_instance.cert_custody.id",
+        "aws_instance.cert_custody"
+       ]
+      },
+      "volume_id": {
+       "references": [
+        "aws_ebs_volume.data.id",
+        "aws_ebs_volume.data"
+       ]
+      }
+     },
+     "schema_version": 0
+    },
+    {
+     "address": "aws_vpc_security_group_ingress_rule.exchange_custody",
+     "mode": "managed",
+     "type": "aws_vpc_security_group_ingress_rule",
+     "name": "exchange_custody",
+     "provider_config_key": "aws",
+     "expressions": {
+      "description": {
+       "constant_value": "the certification custody service to the exchange's custody listener"
+      },
+      "from_port": {
+       "references": [
+        "local.custody_port"
+       ]
+      },
+      "ip_protocol": {
+       "constant_value": "tcp"
+      },
+      "referenced_security_group_id": {
+       "references": [
+        "aws_security_group.cert_custody.id",
+        "aws_security_group.cert_custody"
+       ]
+      },
+      "security_group_id": {
+       "references": [
+        "data.aws_security_group.exchange.id",
+        "data.aws_security_group.exchange"
+       ]
+      },
+      "tags": {
+       "constant_value": {
+        "Name": "fbx-pilot-cert-custody-to-exchange"
+       }
+      },
+      "to_port": {
+       "references": [
+        "local.custody_port"
+       ]
+      }
+     },
+     "schema_version": 0
+    },
+    {
+     "address": "data.aws_caller_identity.current",
+     "mode": "data",
+     "type": "aws_caller_identity",
+     "name": "current",
+     "provider_config_key": "aws",
+     "schema_version": 0
+    },
+    {
+     "address": "data.aws_security_group.exchange",
+     "mode": "data",
+     "type": "aws_security_group",
+     "name": "exchange",
+     "provider_config_key": "aws",
+     "expressions": {
+      "name": {
+       "constant_value": "fbx-pilot-exchange"
+      },
+      "vpc_id": {
+       "references": [
+        "data.aws_subnet.exchange.vpc_id",
+        "data.aws_subnet.exchange"
+       ]
+      }
+     },
+     "schema_version": 0
+    },
+    {
+     "address": "data.aws_sns_topic.alarms",
+     "mode": "data",
+     "type": "aws_sns_topic",
+     "name": "alarms",
+     "provider_config_key": "aws",
+     "expressions": {
+      "name": {
+       "constant_value": "fbx-pilot-node-alarms"
+      }
+     },
+     "schema_version": 0
+    },
+    {
+     "address": "data.aws_subnet.exchange",
+     "mode": "data",
+     "type": "aws_subnet",
+     "name": "exchange",
+     "provider_config_key": "aws",
+     "expressions": {
+      "id": {
+       "references": [
+        "local.exchange_subnet_id"
+       ]
+      }
+     },
+     "schema_version": 0
+    }
+   ],
+   "variables": {
+    "cert_custody_ami": {
+     "default": "ami-08b275ac6cc5dbefb"
+    },
+    "ssh_public_key": {},
+    "wallet_birth_height": {
+     "default": null
+    }
+   }
+  }
+ },
+ "relevant_attributes": [
+  {
+   "resource": "aws_iam_role.cert_custody",
+   "attribute": [
+    "id"
+   ]
+  },
+  {
+   "resource": "aws_cloudwatch_log_metric_filter.cert_days",
+   "attribute": [
+    "metric_transformation",
+    0,
+    "name"
+   ]
+  },
+  {
+   "resource": "aws_iam_instance_profile.cert_custody",
+   "attribute": [
+    "name"
+   ]
+  },
+  {
+   "resource": "aws_instance.cert_custody",
+   "attribute": [
+    "id"
+   ]
+  },
+  {
+   "resource": "aws_ebs_volume.data",
+   "attribute": [
+    "id"
+   ]
+  },
+  {
+   "resource": "aws_ecr_repository.custody",
+   "attribute": [
+    "repository_url"
+   ]
+  },
+  {
+   "resource": "aws_cloudwatch_log_group.measure",
+   "attribute": [
+    "name"
+   ]
+  },
+  {
+   "resource": "aws_iam_role.cert_custody",
+   "attribute": [
+    "name"
+   ]
+  },
+  {
+   "resource": "data.aws_sns_topic.alarms",
+   "attribute": [
+    "arn"
+   ]
+  },
+  {
+   "resource": "aws_cloudwatch_log_metric_filter.unlock",
+   "attribute": [
+    "metric_transformation",
+    0,
+    "name"
+   ]
+  },
+  {
+   "resource": "data.aws_subnet.exchange",
+   "attribute": [
+    "vpc_id"
+   ]
+  },
+  {
+   "resource": "aws_key_pair.cert_custody",
+   "attribute": [
+    "key_name"
+   ]
+  },
+  {
+   "resource": "aws_cloudwatch_log_group.service",
+   "attribute": [
+    "name"
+   ]
+  },
+  {
+   "resource": "aws_cloudwatch_log_metric_filter.healthy",
+   "attribute": [
+    "metric_transformation",
+    0,
+    "name"
+   ]
+  },
+  {
+   "resource": "data.aws_subnet.exchange",
+   "attribute": [
+    "id"
+   ]
+  },
+  {
+   "resource": "aws_instance.cert_custody",
+   "attribute": [
+    "subnet_id"
+   ]
+  },
+  {
+   "resource": "aws_ecr_repository.custody",
+   "attribute": [
+    "arn"
+   ]
+  },
+  {
+   "resource": "aws_cloudwatch_log_metric_filter.blocks",
+   "attribute": [
+    "metric_transformation",
+    0,
+    "name"
+   ]
+  },
+  {
+   "resource": "aws_cloudwatch_log_metric_filter.page",
+   "attribute": [
+    "metric_transformation",
+    0,
+    "name"
+   ]
+  },
+  {
+   "resource": "data.aws_subnet.exchange",
+   "attribute": [
+    "availability_zone"
+   ]
+  },
+  {
+   "resource": "aws_security_group.cert_custody",
+   "attribute": [
+    "id"
+   ]
+  },
+  {
+   "resource": "data.aws_security_group.exchange",
+   "attribute": [
+    "id"
+   ]
+  },
+  {
+   "resource": "aws_cloudwatch_log_group.measure",
+   "attribute": [
+    "arn"
+   ]
+  },
+  {
+   "resource": "aws_cloudwatch_log_group.service",
+   "attribute": [
+    "arn"
+   ]
+  }
+ ],
+ "checks": [
+  {
+   "address": {
+    "kind": "resource",
+    "mode": "data",
+    "name": "current",
+    "to_display": "data.aws_caller_identity.current",
+    "type": "aws_caller_identity"
+   },
+   "status": "pass",
+   "instances": [
+    {
+     "address": {
+      "to_display": "data.aws_caller_identity.current"
+     },
+     "status": "pass"
+    }
+   ]
+  },
+  {
+   "address": {
+    "kind": "resource",
+    "mode": "data",
+    "name": "exchange",
+    "to_display": "data.aws_subnet.exchange",
+    "type": "aws_subnet"
+   },
+   "status": "pass",
+   "instances": [
+    {
+     "address": {
+      "to_display": "data.aws_subnet.exchange"
+     },
+     "status": "pass"
+    }
+   ]
+  },
+  {
+   "address": {
+    "kind": "var",
+    "name": "ssh_public_key",
+    "to_display": "var.ssh_public_key"
+   },
+   "status": "pass",
+   "instances": [
+    {
+     "address": {
+      "to_display": "var.ssh_public_key"
+     },
+     "status": "pass"
+    }
+   ]
+  },
+  {
+   "address": {
+    "kind": "var",
+    "name": "wallet_birth_height",
+    "to_display": "var.wallet_birth_height"
+   },
+   "status": "pass",
+   "instances": [
+    {
+     "address": {
+      "to_display": "var.wallet_birth_height"
+     },
+     "status": "pass"
+    }
+   ]
+  }
+ ],
+ "timestamp": "2026-11-23T21:30:37Z",
+ "applyable": true,
+ "complete": true,
+ "errored": false
+}

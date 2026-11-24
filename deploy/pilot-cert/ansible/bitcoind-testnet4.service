@@ -1,0 +1,26 @@
+[Unit]
+Description=Bitcoin Core, the fbx pilot's pruned testnet4 node for the certification phase
+RequiresMountsFor=/srv/bitcoin-testnet4
+After=network-online.target chrony.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=bitcoin-testnet4
+Group=bitcoin-testnet4
+ExecStart=/usr/local/bin/bitcoind -datadir=/srv/bitcoin-testnet4 -conf=/srv/bitcoin-testnet4/bitcoin.conf
+RuntimeDirectory=bitcoin-testnet4
+RuntimeDirectoryMode=0750
+Restart=on-failure
+RestartSec=30
+TimeoutStopSec=600
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=full
+ProtectHome=true
+MemoryDenyWriteExecute=true
+
+[Install]
+WantedBy=multi-user.target
