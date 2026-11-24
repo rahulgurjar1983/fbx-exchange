@@ -188,8 +188,7 @@ def operators_wallet(box, passphrase):
         fail("the operator's wallet is not encrypted and locked")
 
 
-def custody_tls(box, cert, custody):
-    server_ca = cert.ca("server")
+def custody_tls(box, server_ca, custody):
     box.sh(f"install -d -m 0755 /etc/fbx-custody {TLS_DIR}")
     for src, name in ((server_ca, "server-ca.pem"), (custody["pem"], "client.pem"), (custody["key"], "client.key")):
         host_play.docker("cp", str(src), f"{box.host.name}:{TLS_DIR}/{name}")
@@ -438,7 +437,7 @@ def main():
             host_play.docker("exec", "-d", host.name, "python3", "-I", "/usr/local/sbin/fbx-test-forward", INTERNAL_IP, gw, str(exchange.custody))
             node(box)
             operators_wallet(box, right)
-            custody_tls(box, cert, custody)
+            custody_tls(box, tlsd["server_ca"], custody)
             custody_image = load_image(box, image)
             offset = box.log_size()
             rc, out = custody_play(box, custody_image, journal)
