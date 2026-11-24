@@ -51,7 +51,7 @@
 
     - name: Packages
       ansible.builtin.apt:
-        name: [docker.io, unzip, python3]
+        name: [docker.io, python3]
         state: present
         update_cache: true
         cache_valid_time: 86400
@@ -132,24 +132,15 @@
       changed_when: false
       failed_when: journal.status != 200 or (journal.content | from_json).launch != custody_journal
 
-    - name: The AWS CLI, pinned by SHA-256
-      ansible.builtin.get_url:
-        url: "{{ aws_cli_url }}"
-        dest: "/var/cache/fbx/{{ aws_cli_url | basename }}"
-        checksum: "sha256:{{ aws_cli_sha256 }}"
-        mode: "0644"
+    - name: The AWS CLI that W4's node play installed
+      ansible.builtin.stat:
+        path: "{{ custody_aws }}"
+      register: aws_cli
 
-    - name: The AWS CLI is unpacked
-      ansible.builtin.unarchive:
-        src: "/var/cache/fbx/{{ aws_cli_url | basename }}"
-        dest: /var/cache/fbx
-        remote_src: true
-        creates: /var/cache/fbx/aws/install
-
-    - name: The AWS CLI is installed for the custody unit alone
-      ansible.builtin.command:
-        argv: [/var/cache/fbx/aws/install, -i, /usr/local/lib/fbx/aws-cli, -b, /usr/local/lib/fbx/aws-cli/bin]
-        creates: /usr/local/lib/fbx/aws-cli/bin/aws
+    - name: The AWS CLI is there
+      ansible.builtin.assert:
+        that: aws_cli.stat.exists and aws_cli.stat.executable
+        fail_msg: "refused: {{ custody_aws }} is missing; W4's node play installs the AWS CLI"
 
     - name: The image, by digest, is on this host
       ansible.builtin.command:
