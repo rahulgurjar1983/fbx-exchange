@@ -154,8 +154,9 @@ class Box:
         r = self.cli("getwalletinfo", wallet=WALLET, check=False)
         return json.loads(r.stdout).get("unlocked_until") if r.returncode == 0 else None
 
-    def tail(self, n=40):
-        return self.sh(f"tail -n {n} {LOG} 2>&1; journalctl -u fbx-custody --no-pager -n {n} 2>&1", check=False).stdout[-2000:]
+    def tail(self):
+        said = self.sh(f"tail -n 12 {LOG} 2>&1", check=False).stdout[-1500:]
+        return said + self.sh("journalctl -u fbx-custody --no-pager -o cat -n 8 2>&1", check=False).stdout[-800:]
 
 
 def gateway(network):
