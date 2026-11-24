@@ -34,22 +34,20 @@ chmod 600 "$record"
 
 tls=/etc/fbx-custody/tls
 xtls=/opt/fbx/state/secrets/tls
-python3 -I - "$record" "$id" <<'PY' || exit 1
-import json, sys
-path, rollout = sys.argv[1:3]
+python3 -I - "$here/rollout-host.py" "$record" "$id" <<'PY' || exit 1
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("rollout_host", sys.argv[1])
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+path, rollout = sys.argv[2:4]
 try:
     text = open(path).read()
 except OSError as e:
     sys.exit(f"FAIL: {path} cannot be read ({e}); the journal cannot say what this rollout did; stopped for the operator")
-for n, line in enumerate(text.split("\n"), 1):
-    if line == "" and n == len(text.split("\n")):
-        continue
-    try:
-        v = json.loads(line)
-    except ValueError:
-        v = None
-    if not isinstance(v, dict) or v.get("rollout") != rollout or not isinstance(v.get("step"), str) or not isinstance(v.get("event"), str):
-        sys.exit(f"FAIL: line {n} of {path} is not a whole record of rollout {rollout}; the journal cannot say what this rollout did; stopped for the operator")
+try:
+    m.validate(text, rollout)
+except m.Stop as e:
+    sys.exit(f"FAIL: {path}: {e}; the journal cannot say what this rollout did; stopped for the operator")
 PY
 manifest() {
   python3 -I - "$here/rollout-host.py" "$@" <<'PY'
@@ -167,19 +165,22 @@ outcome() {
   return "$rc"
 }
 host_rollback() {
-  local s="$1" host="$2" out rc=0
+  local s="$1" host="$2" out rc=0 proof verified removed
   if ! query "$s" prior objects "$host" >/dev/null; then echo "  $s: no prior state journaled on the $host host; it wrote nothing there"; return 0; fi
-  if python3 -I - "$record" "$s" "$step" "$host" <<'PY'
-import json, sys
-path, s, r, host = sys.argv[1:5]
-begun = restored = -1
-for n, line in enumerate(filter(None, open(path).read().split("\n"))):
-    v = json.loads(line)
-    if v.get("step") == s and v.get("event") == "begin":
-        begun = n
-    if v.get("step") == r and v.get("event") == "restored" and v.get("host") == host:
-        restored = n
-sys.exit(0 if restored > begun else 1)
+  if python3 -I - "$here/rollout-host.py" "$record" "$id" "$s" "$step" "$host" <<'PY'
+import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location("rollout_host", sys.argv[1])
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+path, rollout, s, r, host = sys.argv[2:7]
+lines = [json.loads(line) for line in open(path).read().split("\n") if line]
+prior = next(v for v in lines if v["event"] == "prior" and v["step"] == s and v["host"] == host)
+last = max((n for n, v in enumerate(lines) if v["step"] == r and v["event"] == "restored" and v["host"] == host), default=-1)
+if last < 0 or any(v["step"] == s for v in lines[last + 1:]):
+    sys.exit(1)
+if lines[last]["verified"] != m.proof(rollout, s, host, prior["objects"]):
+    print(f"  line {last + 1} says {r} restored the {host} host, but its digest is not the host's proof over {s}'s prior state; the host is asked again")
+    sys.exit(1)
 PY
   then
     echo "  $s: the $host host was verified back to its state before $s by an earlier rollback, and $s has not run since"
@@ -198,7 +199,13 @@ for d in v.get("done", []):
 for u in v.get("unclear", []):
     print("  stopped for the operator: " + u, file=sys.stderr)' "$out"
   if [ "$rc" != 0 ]; then refuse "the $host host is not back to its state before $s" || return 1; fi
-  note "$step" restored ",\"host\":\"$host\""
+  proof="$(python3 -I -c 'import json, re, sys
+v = json.loads(sys.argv[1])
+if not isinstance(v.get("verified"), str) or not re.fullmatch("[0-9a-f]{64}", v["verified"]) or type(v.get("removed")) is not int or v["removed"] < 0:
+    sys.exit(1)
+print(v["verified"], v["removed"])' "$out")" || { refuse "the $host host's answer holds no verification digest; $s is not journaled as restored there" || return 1; }
+  read -r verified removed <<<"$proof"
+  note "$step" restored ",\"host\":\"$host\",\"verified\":\"$verified\",\"removed\":$removed"
 }
 
 spki_of_csr() { openssl req -in "$1" -noout -pubkey | openssl pkey -pubin -outform DER | sha256sum | cut -d' ' -f1; }
@@ -358,6 +365,15 @@ run() {
     W4 | W6) extra=",\"commit\":\"$1\"" ;;
     W10) extra=",\"commit\":\"$1\",\"digest\":\"$2\"" ;;
   esac
+  python3 -I - "$record" "$step" <<'PY' || exit 1
+import json, sys
+path, step = sys.argv[1:3]
+lines = [json.loads(line) for line in open(path).read().split("\n") if line]
+gone = [n for n, v in enumerate(lines, 1) if (v["event"] == "restored" and v["removed"] > 0) or (v["event"] == "clean" and v["exit"] == 0)]
+if gone:
+    sys.exit(f"FAIL {step}: line {gone[0]} of {path} says a rollback or clean removed this rollout's secret backups, so its prior lines name backups that are gone; "
+             "nothing done; start a new rollout id")
+PY
   note "$step" begin "$extra"
   set +e
   if [ -n "$(manifest "$step")" ]; then

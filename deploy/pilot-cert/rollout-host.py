@@ -1,6 +1,7 @@
 import base64
 import binascii
 import errno
+import fcntl
 import grp
 import hashlib
 import json
@@ -12,6 +13,7 @@ import subprocess
 import sys
 
 BACKUPS = "/root/fbx-rollout"
+LOCK = "/root/fbx-rollout.lock"
 TLS = "/etc/fbx-custody/tls"
 XTLS = "/opt/fbx/state/secrets/tls"
 MANIFEST = {
@@ -37,8 +39,8 @@ UNDO = {"W4": "R4", "W5": "R5", "W6": "R6", "W10": "R10"}
 STEPS = {"W4", "W5", "W6", "W7", "W8", "W9", "W10", "R10", "R7", "R6", "R5", "R4", "clean"}
 EVENTS = {"begin": {"commit", "digest"}, "prior": {"host", "objects"}, "intent": {"makes"}, "result": {"host", "objects"}, "end": {"exit"},
           "disks": {"by_id"}, "key": {"host", "path", "key_sha256"}, "ca": {"made"}, "leaf": {"host", "role", "spki_sha256"}, "operator": {"key", "pem"},
-          "inventory": {"launch"}, "fetched": {"backup_sha256", "evidence_sha256"}, "rollback": {"exit"}, "clean": {"exit"}, "restored": {"host"}}
-REQUIRED = {"restored": {"host"}, "prior": {"host", "objects"}, "result": {"host", "objects"}, "end": {"exit"}, "rollback": {"exit"}, "intent": {"makes"}}
+          "inventory": {"launch"}, "fetched": {"backup_sha256", "evidence_sha256"}, "rollback": {"exit"}, "clean": {"exit"}, "restored": {"host", "verified", "removed"}}
+REQUIRED = {"restored": {"host", "verified", "removed"}, "prior": {"host", "objects"}, "result": {"host", "objects"}, "end": {"exit"}, "rollback": {"exit"}, "intent": {"makes"}}
 ROLLOUT = re.compile(r"[a-z0-9][a-z0-9-]{0,39}")
 TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
 HEX = re.compile(r"[0-9a-f]{64}")
@@ -46,6 +48,9 @@ NAME = re.compile(r"[a-z_][a-z0-9_-]{0,31}")
 MODE = re.compile(r"0[0-7]{3}")
 WORD = re.compile(r"[a-z-]{1,40}")
 TEXT = re.compile(r"[\x20-\x7e]{0,8192}")
+ENABLED = {"enabled": 0, "enabled-runtime": 0, "alias": 0, "static": 0, "indirect": 0, "generated": 0, "transient": 0,
+           "disabled": 1, "masked": 1, "masked-runtime": 1, "linked": 1, "linked-runtime": 1}
+ACTIVE = {"active": 0, "reloading": 0, "inactive": 3, "failed": 3, "activating": 3, "deactivating": 3}
 
 
 class Stop(Exception):
@@ -71,10 +76,16 @@ def unit_state(name):
     if load.returncode != 0:
         raise Stop(f"systemctl show {name} exited {load.returncode}: {load.stderr.strip()}")
     exists = load.stdout.strip() not in ("not-found", "")
-    enabled = systemctl("is-enabled", name).stdout.strip() if exists else "not-found"
-    active = systemctl("is-active", name).stdout.strip()
-    if not WORD.fullmatch(enabled) or not WORD.fullmatch(active):
-        raise Stop(f"systemctl gave {name} the states {enabled!r} and {active!r}")
+    enabled = "not-found"
+    if exists:
+        r = systemctl("is-enabled", name)
+        enabled = r.stdout.strip()
+        if ENABLED.get(enabled) != r.returncode:
+            raise Stop(f"systemctl is-enabled {name} answered {enabled!r} with exit {r.returncode}, not a pair of fact 28; refused")
+    r = systemctl("is-active", name)
+    active = r.stdout.strip()
+    if ACTIVE.get(active) != r.returncode and not (not exists and (active, r.returncode) == ("inactive", 4)):
+        raise Stop(f"systemctl is-active {name} answered {active!r} with exit {r.returncode}, not a pair of fact 28; refused")
     return {"exists": exists, "enabled": enabled, "active": active}
 
 
@@ -103,27 +114,36 @@ def parent(path):
     return fd, parts[-1]
 
 
+def read_at(fd, name, path, data=False):
+    try:
+        st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return {"present": False}
+    if not stat.S_ISREG(st.st_mode):
+        raise Stop(f"{path} is not a regular file; the rollout journals regular files alone")
+    ffd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd)
+    with os.fdopen(ffd, "rb") as f:
+        body = f.read()
+    out = {"present": True, "mode": f"{stat.S_IMODE(st.st_mode):04o}", "owner": pwd.getpwuid(st.st_uid).pw_name,
+           "group": grp.getgrgid(st.st_gid).gr_name, "sha256": sha(body)}
+    if data:
+        out["data"] = body
+    return out
+
+
 def file_state(path, data=False):
     fd, name = parent(path)
     if fd is None:
         return {"present": False}
     try:
-        try:
-            st = os.stat(name, dir_fd=fd, follow_symlinks=False)
-        except FileNotFoundError:
-            return {"present": False}
-        if not stat.S_ISREG(st.st_mode):
-            raise Stop(f"{path} is not a regular file; the rollout journals regular files alone")
-        ffd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd)
-        with os.fdopen(ffd, "rb") as f:
-            body = f.read()
-        out = {"present": True, "mode": f"{stat.S_IMODE(st.st_mode):04o}", "owner": pwd.getpwuid(st.st_uid).pw_name,
-               "group": grp.getgrgid(st.st_gid).gr_name, "sha256": sha(body)}
-        if data:
-            out["data"] = body
-        return out
+        return read_at(fd, name, path, data)
     finally:
         os.close(fd)
+
+
+def unchanged(kind, path, seen, read):
+    if not same(kind, seen, read):
+        raise Stop(f"{path} changed after the rollback read it (then {shown(read)}, now {shown(seen)}); left as it is, stopped for the operator")
 
 
 def backup_path(rollout, step, n, path):
@@ -237,6 +257,12 @@ def validate(text, rollout):
             if key in ("exit",):
                 if not isinstance(value, int) or isinstance(value, bool):
                     raise Stop(f"refused: line {n} of the journal holds a {key} that is not a number")
+            elif key == "removed":
+                if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+                    raise Stop(f"refused: line {n} of the journal holds a malformed {key}")
+            elif key == "verified":
+                if not isinstance(value, str) or not HEX.fullmatch(value):
+                    raise Stop(f"refused: line {n} of the journal holds a malformed {key}")
             elif key == "made":
                 if value is not True:
                     raise Stop(f"refused: line {n} of the journal holds a malformed {key}")
@@ -255,6 +281,10 @@ def validate(text, rollout):
                 if (step, host) in seen:
                     raise Stop(f"refused: line {n} of the journal is a second prior line for {step} on the {host} host (the first is line {seen[(step, host)]})")
                 seen[(step, host)] = n
+        if event == "restored":
+            w = next((s for s, r in UNDO.items() if r == v["step"]), None)
+            if w is None or v["host"] not in MANIFEST[w]:
+                raise Stop(f"refused: line {n} of the journal is a restored line for {v['step']} on the {v['host']} host, which no step journals")
         if event == "intent":
             if v["makes"] != [[h, k, p] for h, objects in MANIFEST.get(v["step"], {}).items() for k, p in objects]:
                 raise Stop(f"refused: line {n} of the journal is an intent line that does not name {v['step']}'s fixed list")
@@ -268,6 +298,17 @@ def same(kind, now, then):
     if not then["present"]:
         return not now["present"]
     return now["present"] and all(now[k] == then[k] for k in ("sha256", "mode", "owner", "group"))
+
+
+def view(o):
+    if o["kind"] == "unit":
+        return {"kind": o["kind"], "path": o["path"], "exists": o["exists"], **({"enabled": o["enabled"]} if o["exists"] else {}), "running": running(o)}
+    keys = ("sha256", "mode", "owner", "group") if o["present"] else ()
+    return {"kind": o["kind"], "path": o["path"], "present": o["present"], **{k: o[k] for k in keys}}
+
+
+def proof(rollout, step, host, objects):
+    return sha(json.dumps({"rollout": rollout, "step": step, "host": host, "objects": [view(o) for o in objects]}, sort_keys=True, separators=(",", ":")).encode())
 
 
 def shown(o):
@@ -302,9 +343,10 @@ def ready(path):
     raise Stop(f"{path}.fbx-rollout exists (a planted or leftover file); refused, nothing written through it")
 
 
-def write(path, data, prior):
+def write(path, data, prior, read):
     fd, name = ready(path)
     try:
+        unchanged(prior["kind"], path, read_at(fd, name, path), read)
         tmp = f"{name}.fbx-rollout"
         try:
             tfd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd)
@@ -322,11 +364,13 @@ def write(path, data, prior):
         os.close(fd)
 
 
-def remove(path):
+def remove(kind, path, read):
     fd, name = parent(path)
     if fd is None:
+        unchanged(kind, path, {"present": False}, read)
         return
     try:
+        unchanged(kind, path, read_at(fd, name, path), read)
         os.unlink(name, dir_fd=fd)
         os.fsync(fd)
     finally:
@@ -334,6 +378,7 @@ def remove(path):
 
 
 def drop_backups(rollout, steps, host, done):
+    removed = 0
     for step in steps:
         for n, (kind, path) in enumerate(MANIFEST[step].get(host, [])):
             if kind != "secret":
@@ -346,6 +391,7 @@ def drop_backups(rollout, steps, host, done):
                 os.unlink(name, dir_fd=fd)
                 os.fsync(fd)
                 done.append(f"removed the backup {copy}")
+                removed += 1
             except FileNotFoundError:
                 pass
             finally:
@@ -358,6 +404,7 @@ def drop_backups(rollout, steps, host, done):
             except OSError as e:
                 if e.errno != errno.ENOTEMPTY:
                     raise
+    return removed
 
 
 def rollback(rollout, step, host, journal):
@@ -402,6 +449,7 @@ def rollback(rollout, step, host, journal):
             if i not in put_back:
                 continue
             o, n = prior[i], now[i]
+            unchanged("unit", o["path"], unit_state(o["path"]), n)
             if running(n) and not running(o):
                 must("stop", o["path"])
                 done.append(f"stopped {o['path']}")
@@ -415,10 +463,10 @@ def rollback(rollout, step, host, journal):
                 continue
             changed = True
             if not o["present"]:
-                remove(o["path"])
+                remove(o["kind"], o["path"], now[i])
                 done.append(f"removed {o['path']}")
             else:
-                write(o["path"], bodies[i], o)
+                write(o["path"], bodies[i], o, now[i])
                 done.append(f"restored {o['path']}")
         if units:
             must("daemon-reload")
@@ -433,20 +481,39 @@ def rollback(rollout, step, host, journal):
             if running(o) and (changed or owed or not running(n)):
                 must("restart", o["path"])
                 done.append(f"restarted {o['path']}")
-        left = [f"{o['path']} is {shown(n)}, not as journaled before {step} ({shown(o)})"
-                for o, n in ((o, state_of(o["kind"], o["path"])) for o in prior) if not same(o["kind"], n, o)]
+        finals = [state_of(o["kind"], o["path"]) for o in prior]
+        left = [f"{o['path']} is {shown(n)}, not as journaled before {step} ({shown(o)})" for o, n in zip(prior, finals) if not same(o["kind"], n, o)]
         if left:
             return {"done": done, "unclear": left}
-        drop_backups(rollout, [step], host, done)
-        return {"done": done, "unclear": []}
+        removed = drop_backups(rollout, [step], host, done)
+        return {"done": done, "unclear": [], "verified": proof(rollout, step, host, finals), "removed": removed}
     except Stop as e:
         return {"done": done, "unclear": [str(e), f"{step} on this host is not restored"]}
+
+
+def lock():
+    fd = os.open("/root", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        lfd = os.open(os.path.basename(LOCK), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600, dir_fd=fd)
+    except OSError as e:
+        raise SystemExit(f"refused: {LOCK} cannot be opened without following a link ({e}); nothing read or changed")
+    finally:
+        os.close(fd)
+    st = os.fstat(lfd)
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or stat.S_IMODE(st.st_mode) & 0o077:
+        raise SystemExit(f"refused: {LOCK} is not a regular file of root's alone; nothing read or changed")
+    try:
+        fcntl.flock(lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise SystemExit(f"refused: another rollout's host call holds {LOCK}; nothing read or changed")
+    return lfd
 
 
 def main(request):
     if os.geteuid() != 0:
         raise SystemExit("the rollout's host part runs as root")
     os.umask(0o077)
+    lock()
     mode, rollout, host = request.get("mode"), request.get("rollout"), request.get("host")
     if not isinstance(rollout, str) or not ROLLOUT.fullmatch(rollout) or host not in ("cert", "exchange"):
         raise SystemExit("refused: the request names no well-formed rollout id and host")
