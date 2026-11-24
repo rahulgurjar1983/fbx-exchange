@@ -1070,6 +1070,13 @@ HOLD_STORAGE = """
 window.__storageHeld = [];
 window.addEventListener("storage", (e) => { e.stopImmediatePropagation(); window.__storageHeld.push(e.key); }, true);
 """
+COUNTER_FAILS = """(key) => {
+  const real = Storage.prototype.setItem;
+  Storage.prototype.setItem = function (k, v) {
+    if (k === key) throw new DOMException("the counter write failed", "QuotaExceededError");
+    return real.call(this, k, v);
+  };
+}"""
 
 
 def waiting_then_undone(t):
@@ -1166,6 +1173,53 @@ def held_history_read(t):
             except Exception:
                 pass
         other.close()
+
+
+def counter_write_fails(t):
+    page = t.page
+    pace(t, 3)
+    other = t.ctx.new_page()
+    counter = f"fbx-withdrawal-gen:{t.account}"
+    try:
+        other.goto("/")
+        b.heading(other, "Trading")
+        before, made = len(posts(t)), len(listed(page))
+        confirm(other, DESTS[5], "0.0002")
+        page.evaluate(COUNTER_FAILS, counter)
+        confirm(page, DESTS[5], "0.0002")
+        b.write(page, send(page))
+        b.settled(page)
+        stored = intent(page, t.account)
+        if stored is None or len(posts(t)) != before:
+            b.fail(f"a failed counter write at the store sent {len(posts(t)) - before} requests and kept {stored}")
+        page.reload()
+        b.heading(page, "Trading")
+        page.evaluate(COUNTER_FAILS, counter)
+        answer = taken(t, page, check_button(page))
+        if answer.status not in (200, 201):
+            b.fail(f"the Check answered {answer.status}: {answer.text()}")
+        deadline = time.monotonic() + 30
+        while not by_client(page, stored["client_id"]):
+            if time.monotonic() > deadline:
+                b.fail("the Check's withdrawal never showed in the history")
+            page.wait_for_timeout(100)
+        until_locks(page, 0, 0)
+        b.settled(page)
+        expect(withdraw(page).get_by_role("button", name="Review", exact=True)).to_have_count(0)
+        b.write(other, send(other))
+        one_of(says(other, REQUESTED), check_button(other).or_(says(other, CHANGED)))
+        until_locks(other, 0, 0)
+        page.wait_for_timeout(500)
+        if len(posts(t)) - before != 1 or len(listed(page)) - made != 1:
+            b.fail(f"a counter write that failed at the clear let a waiting confirmation through: {len(posts(t)) - before} requests and "
+                   f"{len(listed(page)) - made} withdrawals, not one")
+    finally:
+        other.close()
+        page.reload()
+        b.heading(page, "Trading")
+    if check_button(page).count():
+        taken(t, page, check_button(page))
+        expect(check_button(page)).to_have_count(0, timeout=90_000)
 
 
 def session_switched(t):
@@ -1682,6 +1736,7 @@ CHECKS = [
     ("two_confirmations_released_at_once_in_two_tabs_make_one_request", two_at_once),
     ("a_send_waiting_for_the_lock_then_unticked_or_edited_sends_nothing", waiting_then_undone),
     ("a_history_read_held_while_another_tab_sends_and_clears_sends_nothing", held_history_read),
+    ("a_counter_write_that_fails_at_a_clear_stops_a_waiting_confirmation", counter_write_fails),
     ("check_waits_while_the_original_send_holds_the_lock", check_waits),
     ("resuming_is_treated_as_unknown_and_check_resolves_it", resuming),
     ("frozen_and_clock_show_their_words", frozen_and_clock),
