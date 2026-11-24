@@ -32,6 +32,13 @@ TLS_DIR = "/etc/fbx-custody/tls"
 LOG = "/var/log/fbx-custody/service.log"
 AWS_ZIP = "awscli-exe-linux-x86_64-2.40.0.zip"
 AWS_ZIP_URL = f"https://awscli.amazonaws.com/{AWS_ZIP}"
+WALLET_SH = "/usr/local/lib/fbx/testnet4-wallet.sh"
+STAGES = f"{MOUNT}/fbx-wallet-stages.jsonl"
+EVIDENCE = f"{MOUNT}/fbx-wallet-evidence.json"
+BACKUP = f"{MOUNT}/backup/descriptors.age"
+WALLET_LOG = "/var/lib/fbx-test/wallet.log"
+AGE_KEY = "/root/fbx-test-age.key"
+ALL_STAGES = ["intent", "created", "labelled", "recorded", "backed_up"]
 LEASE_BOUND_S = 90
 RESTART_S = 30
 BOUND_S = 120
@@ -188,6 +195,176 @@ def operators_wallet(box, passphrase):
         fail("the operator's wallet gave no house address")
     if box.unlocked_until() != 0:
         fail("the operator's wallet is not encrypted and locked")
+
+
+def wallet_run(box, *args):
+    r = box.sh(f"{WALLET_SH} {' '.join(args)} 2>&1 | tee -a {WALLET_LOG}", check=False, timeout=900)
+    return r.returncode, r.stdout
+
+
+def create_run(box, recipient):
+    return wallet_run(box, "create", "/usr/local/bin/aws", "us-east-1", PARAMETER, recipient)
+
+
+def stage_lines(box):
+    r = box.sh(f"cat {STAGES}", check=False)
+    return r.stdout if r.returncode == 0 else ""
+
+
+def stage_names(box):
+    names = []
+    for line in stage_lines(box).splitlines():
+        try:
+            names.append(json.loads(line)["stage"])
+        except (ValueError, KeyError, TypeError):
+            names.append(f"unreadable {line[:80]!r}")
+    return names
+
+
+def drop_wallet(box):
+    box.cli("unloadwallet", WALLET, check=False)
+    box.sh(f"rm -rf {MOUNT}/regtest/wallets/{WALLET} {STAGES} {EVIDENCE} {BACKUP}")
+
+
+def write_intent(box, at):
+    height = box.cli("getblockcount").stdout.strip()
+    box.put(STAGES, json.dumps({"stage": "intent", "time": at, "height": int(height)}) + "\n")
+
+
+def next_second(box):
+    now = int(box.sh("date +%s").stdout)
+    box.sh(f"until [ \"$(date +%s)\" -gt {now} ]; do sleep 0.1; done")
+    return now
+
+
+def make_wallet(box, passphrase=None):
+    if passphrase is None:
+        box.cli("-named", "createwallet", f"wallet_name={WALLET}", "descriptors=true", "load_on_startup=true")
+    else:
+        box.cli("-named", "-stdin", "createwallet", f"wallet_name={WALLET}", "descriptors=true", "load_on_startup=true",
+                stdin=f"passphrase={passphrase}\n")
+
+
+def wallet_info(box):
+    r = box.cli("getwalletinfo", wallet=WALLET, check=False)
+    return json.loads(r.stdout) if r.returncode == 0 else {}
+
+
+def house_addresses(box):
+    r = box.cli("getaddressesbylabel", "house", wallet=WALLET, check=False)
+    return sorted(json.loads(r.stdout)) if r.returncode == 0 else []
+
+
+def age_identity(box):
+    made = box.sh(f"rm -f {AGE_KEY} && age-keygen -o {AGE_KEY} 2>/dev/null && age-keygen -y {AGE_KEY}", check=False)
+    recipient = made.stdout.strip()
+    return recipient if made.returncode == 0 and recipient.startswith("age1") else None
+
+
+def s5_6(box, recipient, right):
+    problems = []
+    if recipient is None:
+        check("S5.6", "wallet_stages_resume_and_stop_as_stated", ["age-keygen is not on the host, so no backup recipient (the node play installs age)"])
+        return
+    drop_wallet(box)
+    rc, out = create_run(box, recipient)
+    if rc != 0 or stage_names(box) != ALL_STAGES or wallet_info(box).get("unlocked_until") != 0:
+        problems.append(f"a fresh run exited {rc} with the stages {stage_names(box)} and the wallet {wallet_info(box)}: {out[-600:]}")
+
+    def unencrypted():
+        write_intent(box, next_second(box))
+        make_wallet(box)
+
+    def with_a_transaction():
+        write_intent(box, next_second(box))
+        make_wallet(box, right)
+        address = box.cli("getnewaddress", wallet=WALLET).stdout.strip()
+        box.cli("generatetoaddress", "1", address)
+
+    def born_before():
+        make_wallet(box, right)
+        write_intent(box, int(wallet_info(box).get("birthtime", 0)) + 5)
+
+    def fresh_encrypted():
+        write_intent(box, next_second(box))
+        make_wallet(box, right)
+
+    for label, make, adopted in (("an unencrypted wallet", unencrypted, False), ("a wallet with a transaction", with_a_transaction, False),
+                                 ("a wallet born before the intent", born_before, False), ("a fresh encrypted empty wallet", fresh_encrypted, True)):
+        drop_wallet(box)
+        make()
+        before = stage_lines(box)
+        rc, out = create_run(box, recipient)
+        if adopted:
+            if rc != 0 or stage_names(box) != ALL_STAGES or "adopted the wallet" not in out or not stage_lines(box).startswith(before):
+                problems.append(f"intent without created, {label}: exited {rc}, stages {stage_names(box)}, not adopted and completed: {out[-600:]}")
+        elif rc == 0 or "stopped for the operator" not in out or stage_lines(box) != before:
+            problems.append(f"intent without created, {label}: exited {rc} with the stages {stage_names(box)}, not a stop that leaves the intent alone: {out[-600:]}")
+    full = stage_lines(box)
+    evidence = box.sh(f"cat {EVIDENCE}", check=False).stdout
+    backup = box.sh(f"sha256sum {BACKUP}", check=False).stdout
+    house = house_addresses(box)
+    if len(full.splitlines()) != 5 or len(house) != 1:
+        problems.append(f"the adopted wallet has {len(full.splitlines())} stage lines and the house addresses {house}, so no resume was tested")
+    else:
+        for n in range(1, 5):
+            box.put(STAGES, "".join(full.splitlines(keepends=True)[:n]))
+            rc, out = create_run(box, recipient)
+            got = stage_lines(box)
+            if rc != 0 or stage_names(box) != ALL_STAGES or not got.startswith("".join(full.splitlines(keepends=True)[:n])):
+                problems.append(f"killed after {ALL_STAGES[n - 1]}: the rerun exited {rc} with the stages {stage_names(box)}: {out[-600:]}")
+            lines = got.splitlines()
+            if house_addresses(box) != house or len(lines) < 3 or json.loads(lines[2]).get("house") != house[0]:
+                problems.append(f"killed after {ALL_STAGES[n - 1]}: the house addresses are {house_addresses(box)}, not {house}")
+            if box.sh(f"cat {EVIDENCE}", check=False).stdout != evidence:
+                problems.append(f"killed after {ALL_STAGES[n - 1]}: the evidence changed")
+            if wallet_info(box).get("unlocked_until") != 0:
+                problems.append(f"killed after {ALL_STAGES[n - 1]}: the wallet is not locked after the rerun")
+        box.put(STAGES, full)
+        backup = box.sh(f"sha256sum {BACKUP}", check=False).stdout
+        rc, out = create_run(box, recipient)
+        if rc != 0 or stage_lines(box) != full or box.sh(f"sha256sum {BACKUP}", check=False).stdout != backup:
+            problems.append(f"a rerun after every stage exited {rc} or changed the stages or the backup: {out[-600:]}")
+        created = json.loads(full.splitlines()[1])
+        changed = full.splitlines(keepends=True)
+        changed[1] = json.dumps({**created, "checksums": ["qqqqqqqq"] + created["checksums"][1:]}) + "\n"
+        box.put(STAGES, "".join(changed[:2]))
+        rc, out = create_run(box, recipient)
+        if rc == 0 or "checksums differ" not in out or house_addresses(box) != house:
+            problems.append(f"changed checksums: the rerun exited {rc}, not a stop: {out[-600:]}")
+        box.put(STAGES, full)
+    check("S5.6", "wallet_stages_resume_and_stop_as_stated", problems)
+
+
+def s5_7(box, recipient):
+    problems = []
+    if recipient is None:
+        check("S5.7", "the_backup_restores_the_same_addresses", ["age-keygen is not on the host, so no backup was made"])
+        return
+    head = box.sh(f"head -c 21 {BACKUP}; echo; stat -c '%a %U' {BACKUP}", check=False).stdout.splitlines()
+    if head != ["age-encryption.org/v1", "400 root"]:
+        problems.append(f"the backup begins and is held as {head}, not age-encryption.org/v1 at 400 root")
+    rc, out = wallet_run(box, "restore", BACKUP, AGE_KEY, EVIDENCE)
+    if rc != 0 or "restore-verified: " not in out:
+        problems.append(f"the restore drill exited {rc}: {out[-800:]}")
+    record = json.loads(box.sh(f"cat {EVIDENCE}", check=False).stdout or "{}")
+    if [record.get("house_address")] != house_addresses(box) or len(record.get("receive_addresses", [])) != 20:
+        problems.append(f"the evidence names the house {record.get('house_address')} and {len(record.get('receive_addresses', []))} receive addresses, "
+                        f"not the live wallet's house {house_addresses(box)} and 20")
+    for address in record.get("receive_addresses", [])[:1] + record.get("receive_addresses", [])[-1:]:
+        if json.loads(box.cli("getaddressinfo", address, wallet=WALLET).stdout).get("ismine") is not True:
+            problems.append(f"the live wallet does not own the recorded receive address {address}")
+    box.cli("-named", "createwallet", "wallet_name=fbx-test-other", "descriptors=true")
+    other = box.cli("getnewaddress", wallet="fbx-test-other").stdout.strip()
+    box.cli("unloadwallet", "fbx-test-other")
+    box.put("/var/lib/fbx-test/evidence-other.json", json.dumps({**record, "house_address": other}))
+    rc, out = wallet_run(box, "restore", BACKUP, AGE_KEY, "/var/lib/fbx-test/evidence-other.json")
+    if rc == 0 or f"does not own {other}" not in out:
+        problems.append(f"a restore against evidence naming another wallet's address exited {rc}: {out[-600:]}")
+    left = box.sh("grep -lx bitcoind /proc/[0-9]*/comm 2>/dev/null | wc -l", check=False).stdout.strip()
+    if left != "1":
+        problems.append(f"{left} bitcoind processes run after the restore drills, not the node alone")
+    check("S5.7", "the_backup_restores_the_same_addresses", problems)
 
 
 def custody_tls(box, server_ca, custody):
@@ -358,21 +535,22 @@ def s5_5(box):
         return r.returncode, r.stdout + r.stderr
 
     values = ["/etc/fbx-test/right-passphrase", "/etc/fbx-test/wrong-passphrase"]
-    files = ["/var/lib/fbx-test/play.log"]
+    files = ["/var/lib/fbx-test/play.log", WALLET_LOG]
+    trees = [f"{MOUNT}/backup"]
     box.cli("-named", "createwallet", "wallet_name=fbx-test-plant", "descriptors=true")
     box.sh(f"runuser -u {NODE_USER} -- /usr/local/bin/bitcoin-cli -datadir={MOUNT} -rpcwallet=fbx-test-plant listdescriptors true > /tmp/fbx-planted-descriptor")
     box.cli("unloadwallet", "fbx-test-plant")
     planter = box.sh("setsid sh -c 'FBX_PLANTED=\"$(cat /etc/fbx-test/right-passphrase)\" exec sleep 600' > /dev/null 2>&1 < /dev/null & echo $!").stdout.strip()
-    rc, out = secret_paths.cert_host_scan(on_host, values, files)
+    rc, out = secret_paths.cert_host_scan(on_host, values, files, trees)
     if rc == 0 or "FOUND /tmp/fbx-planted-descriptor" not in out:
         problems.append(f"the scan did not find the private descriptor planted in /tmp: {out[-800:]}")
     if f"FOUND /proc/{planter}/environ" not in out:
         problems.append(f"the scan did not find the passphrase planted in process {planter}'s environment: {out[-800:]}")
     box.sh(f"kill {planter}; rm -f /tmp/fbx-planted-descriptor", check=False)
-    rc, out = secret_paths.cert_host_scan(on_host, values, files)
+    rc, out = secret_paths.cert_host_scan(on_host, values, files, trees)
     if rc != 0:
         problems.append(f"the passphrase or a private key is in a place the service, the play or the logs wrote: {out[-1500:]}")
-    for group in secret_paths.CERT_HOST_REQUIRED + files:
+    for group in secret_paths.CERT_HOST_REQUIRED + files + trees:
         if f"PASS {group}" not in out.splitlines():
             problems.append(f"the scan did not read {group}")
     if box.sh("grep -c . /etc/fbx-custody/service.env", check=False).returncode != 0 or \
@@ -438,7 +616,12 @@ def main():
             box.sh(f"ip addr add {INTERNAL_IP}/32 dev lo && cat > /usr/local/sbin/fbx-test-forward", stdin=FORWARD)
             host_play.docker("exec", "-d", host.name, "python3", "-I", "/usr/local/sbin/fbx-test-forward", INTERNAL_IP, gw, str(exchange.custody))
             node(box)
-            operators_wallet(box, right)
+            recipient = age_identity(box)
+            s5_6(box, recipient, right)
+            s5_7(box, recipient)
+            if wallet_info(box).get("unlocked_until") != 0:
+                drop_wallet(box)
+                operators_wallet(box, right)
             custody_tls(box, tlsd["server_ca"], custody)
             custody_image = load_image(box, image)
             offset = box.log_size()
@@ -468,7 +651,7 @@ def main():
             print(f"FAIL {number} {name}: {'; '.join(problems)}")
         else:
             print(f"PASS {number} {name}")
-    want = {"S5.1", "S5.2", "S5.3", "S5.4", "S5.5"}
+    want = {"S5.1", "S5.2", "S5.3", "S5.4", "S5.5", "S5.6", "S5.7"}
     if failed or {number for number, _, _ in results} != want:
         sys.exit(1)
 
