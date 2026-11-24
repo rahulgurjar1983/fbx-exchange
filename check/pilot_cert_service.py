@@ -39,6 +39,28 @@ BACKUP = f"{MOUNT}/backup/descriptors.age"
 WALLET_LOG = "/var/lib/fbx-test/wallet.log"
 AGE_KEY = "/root/fbx-test-age.key"
 ALL_STAGES = ["intent", "created", "labelled", "recorded", "backed_up"]
+HEALTH = "/var/log/fbx-custody/health.jsonl"
+UNLOCK = "/var/log/fbx-custody/unlock.jsonl"
+CW_CUSTODY = "/opt/aws/amazon-cloudwatch-agent/etc/fbx-custody.json"
+SERVICE_GROUP = "fbx-pilot-cert-custody-service"
+EXPLORER_PORT = 18480
+EXPLORER_URL = f"http://127.0.0.1:{EXPLORER_PORT}/testnet4/api/blocks/tip/height"
+PEER_PORTS = [18444 + 2 * i for i in range(1, 5)]
+EXPLORER = r"""
+import http.server
+
+class Tip(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = open("/etc/fbx-test/explorer-height", "rb").read()
+        self.send_response(200 if self.path == "/testnet4/api/blocks/tip/height" else 404)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+http.server.HTTPServer(("127.0.0.1", 18480), Tip).serve_forever()
+"""
 LEASE_BOUND_S = 90
 RESTART_S = 30
 BOUND_S = 120
@@ -349,6 +371,7 @@ def s5_7(box, recipient):
     head = box.sh(f"head -c 21 {BACKUP}; echo; stat -c '%a %U' {BACKUP}", check=False).stdout.splitlines()
     if head != ["age-encryption.org/v1", "400 root"]:
         problems.append(f"the backup begins and is held as {head}, not age-encryption.org/v1 at 400 root")
+    nodes = box.sh("grep -lx bitcoind /proc/[0-9]*/comm 2>/dev/null | wc -l", check=False).stdout.strip()
     rc, out = wallet_run(box, "restore", BACKUP, AGE_KEY, EVIDENCE)
     if rc != 0 or "restore-verified: " not in out:
         problems.append(f"the restore drill exited {rc}: {out[-800:]}")
@@ -367,8 +390,8 @@ def s5_7(box, recipient):
     if rc == 0 or f"does not own {other}" not in out:
         problems.append(f"a restore against evidence naming another wallet's address exited {rc}: {out[-600:]}")
     left = box.sh("grep -lx bitcoind /proc/[0-9]*/comm 2>/dev/null | wc -l", check=False).stdout.strip()
-    if left != "1":
-        problems.append(f"{left} bitcoind processes run after the restore drills, not the node alone")
+    if left != nodes:
+        problems.append(f"{left} bitcoind processes run after the restore drills, not the {nodes} before them")
     check("S5.7", "the_backup_restores_the_same_addresses", problems)
 
 
@@ -400,14 +423,191 @@ def load_image(box, image):
 
 def custody_play(box, custody_image, journal, check_mode=False):
     extra = {"cert_instance_id": host_play.INSTANCE, "custody_image": custody_image, "custody_journal": journal, "custody_rail": RAIL,
-             "custody_aws": "/usr/local/bin/aws"}
-    args = ["exec", box.host.name, "ansible-playbook", "-i", "/etc/fbx-test/inventory", CUSTODY_PLAY, "-e", json.dumps(extra)]
+             "custody_aws": "/usr/local/bin/aws", "custody_explorer_url": EXPLORER_URL}
+    args = ["exec", box.host.name, "ansible-playbook", "-i", "/etc/fbx-test/inventory", CUSTODY_PLAY, "-e", json.dumps(extra), "--skip-tags", "cloudwatch"]
     if check_mode:
         args.append("--check")
     r = host_play.docker(*args, check=False, timeout=1800)
     out = r.stdout + r.stderr
     box.sh("cat >> /var/lib/fbx-test/play.log", stdin=out)
     return r.returncode, out
+
+
+def peers_and_explorer(box):
+    for n, port in enumerate(PEER_PORTS, 1):
+        box.sh(f"install -d -o {NODE_USER} -g {NODE_USER} -m 0700 /var/lib/fbx-test/peer{n} && runuser -u {NODE_USER} -- /usr/local/bin/bitcoind -regtest "
+               f"-datadir=/var/lib/fbx-test/peer{n} -port={port} -rpcport={port + 1} -bind=127.0.0.1 -listen=1 -disablewallet -daemonwait > /dev/null")
+        box.cli("addnode", f"127.0.0.1:{port}", "add")
+    box.cli("-named", "createwallet", "wallet_name=fbx-test-miner", "descriptors=true")
+    miner = box.cli("getnewaddress", wallet="fbx-test-miner").stdout.strip()
+    box.cli("generatetoaddress", "1", miner)
+    box.sh("cat > /usr/local/sbin/fbx-test-explorer", stdin=EXPLORER)
+    set_explorer(box, 0)
+    host_play.docker("exec", "-d", box.host.name, "python3", "-I", "/usr/local/sbin/fbx-test-explorer")
+    deadline = time.monotonic() + BOUND_S
+    while time.monotonic() < deadline:
+        if json.loads(box.cli("getnetworkinfo").stdout).get("connections", 0) >= 4 and \
+                box.sh(f"python3 -I -c \"import urllib.request as u; u.urlopen('{EXPLORER_URL}', timeout=2)\"", check=False).returncode == 0:
+            return True
+        time.sleep(1)
+    return False
+
+
+def set_explorer(box, ahead):
+    height = int(box.cli("getblockcount").stdout.strip())
+    box.put("/etc/fbx-test/explorer-height", f"{height + ahead}\n", mode="0644")
+
+
+def health(box):
+    box.sh("systemctl start fbx-custody-health.service", check=False)
+    line = box.sh(f"tail -n 1 {HEALTH}", check=False).stdout.strip()
+    try:
+        return json.loads(line)
+    except ValueError:
+        return {"unreadable": line[:200]}
+
+
+def health_until(box, cause, bound):
+    deadline = time.monotonic() + bound
+    got = {}
+    while time.monotonic() < deadline:
+        got = health(box)
+        if got.get("healthy") == 0 and got.get("cause") in cause:
+            return got
+        time.sleep(5)
+    return got
+
+
+def forwarder_pids(box):
+    return box.sh("for p in /proc/[0-9]*; do tr '\\0' ' ' < $p/cmdline 2>/dev/null | grep -q '^python3 -I /usr/local/sbin/fbx-test-forward ' && echo ${p#/proc/}; done; true",
+                  check=False).stdout.split()
+
+
+def s5_8(box, ready, exchange_port, gw, work):
+    problems = []
+    if not ready:
+        check("S5.8", "health_is_zero_for_each_cause", ["the four peers and the explorer stub did not come up, so no health was tested"])
+        return
+    got = health(box)
+    if got.get("healthy") != 1 or not isinstance(got.get("cert_days"), int) or got["cert_days"] < 300:
+        problems.append(f"a healthy host gives {got}, not healthy 1 with about a year of cert_days")
+    box.sh("systemctl stop fbx-custody", check=False)
+    got = health(box)
+    if got.get("healthy") != 0 or got.get("cause") != "unit":
+        problems.append(f"the unit stopped gives {got}, not cause unit")
+    offset = box.log_size()
+    box.sh("systemctl start fbx-custody", check=False)
+    if not box.lease_after(offset):
+        problems.append(f"the service did not hold the lease again after its start: {box.tail()}")
+    for pid in forwarder_pids(box):
+        box.sh(f"kill {pid}", check=False)
+    got = health_until(box, ("lease", "unit"), LEASE_BOUND_S + 60)
+    if got.get("healthy") != 0 or got.get("cause") not in ("lease", "unit"):
+        problems.append(f"the exchange gone gives {got} within {LEASE_BOUND_S + 60} s, not healthy 0 for the lease")
+    host_play.docker("exec", "-d", box.host.name, "python3", "-I", "/usr/local/sbin/fbx-test-forward", INTERNAL_IP, gw, str(exchange_port))
+    offset = box.log_size()
+    if box.active() != "active":
+        box.sh("systemctl restart fbx-custody", check=False)
+    if not box.lease_after(offset, RESTART_S + LEASE_BOUND_S):
+        problems.append(f"the service did not hold the lease again once the exchange was back: {box.tail()}")
+    paused = box.sh("docker pause fbx-custody", check=False).returncode == 0
+    try:
+        got = health_until(box, ("lease",), LEASE_BOUND_S + 30)
+    finally:
+        box.sh("docker unpause fbx-custody", check=False)
+    if not paused or got.get("cause") != "lease":
+        problems.append(f"a stale lease line (the container paused) gives {got}, not cause lease")
+    offset = box.log_size()
+    if not box.lease_after(offset):
+        problems.append(f"the service did not say lease held after its pause: {box.tail()}")
+    box.cli("setnetworkactive", "false")
+    got = health(box)
+    box.cli("setnetworkactive", "true")
+    if got.get("cause") != "peers":
+        problems.append(f"the node with setnetworkactive false gives {got}, not cause peers")
+    deadline = time.monotonic() + BOUND_S
+    while time.monotonic() < deadline and json.loads(box.cli("getnetworkinfo").stdout).get("connections", 0) < 4:
+        for port in PEER_PORTS:
+            box.cli("addnode", f"127.0.0.1:{port}", "onetry", check=False)
+        time.sleep(2)
+    set_explorer(box, 3)
+    got = health(box)
+    set_explorer(box, 0)
+    if got.get("cause") != "tip":
+        problems.append(f"an explorer 3 blocks ahead gives {got}, not cause tip")
+    near = work / "near-expiry.pem"
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", str(work / "near-expiry.key"),
+                    "-out", str(near), "-days", "29", "-subj", "/CN=fbx-test-near-expiry"], check=True, capture_output=True)
+    box.sh(f"cp -p {TLS_DIR}/client.pem /var/lib/fbx-test/client.pem.kept")
+    host_play.docker("cp", str(near), f"{box.host.name}:{TLS_DIR}/client.pem")
+    try:
+        got = health(box)
+    finally:
+        box.sh(f"cp -p /var/lib/fbx-test/client.pem.kept {TLS_DIR}/client.pem")
+    if got.get("cause") != "cert" or got.get("cert_days") not in (28, 29):
+        problems.append(f"a client certificate 29 days from expiry gives {got}, not cause cert with cert_days 28 or 29")
+    got = health(box)
+    if got.get("healthy") != 1:
+        problems.append(f"the host restored gives {got}, not healthy 1")
+    timers = box.sh("systemctl is-enabled fbx-custody-health.timer; systemctl is-active fbx-custody-health.timer; "
+                    "systemctl show -p TimersMonotonic --value fbx-custody-health.timer", check=False).stdout
+    if not timers.startswith("enabled\nactive\n") or "OnUnitActiveUSec=1min" not in timers.replace(" ", ""):
+        problems.append(f"fbx-custody-health.timer is not enabled, active and every minute: {timers!r}")
+    check("S5.8", "health_is_zero_for_each_cause", problems)
+
+
+def s5_9(box):
+    problems = []
+    try:
+        shipped = json.loads(box.sh(f"cat {CW_CUSTODY}", check=False).stdout)["logs"]["logs_collected"]["files"]["collect_list"]
+    except (ValueError, KeyError, TypeError):
+        shipped = []
+    got = sorted((x.get("file_path"), x.get("log_group_name"), x.get("log_stream_name")) for x in shipped)
+    want = sorted((path, SERVICE_GROUP, "{instance_id}") for path in (LOG, HEALTH, UNLOCK))
+    if got != want:
+        problems.append(f"the CloudWatch agent's custody configuration ships {got}, not {want}")
+    modes = box.sh(f"stat -c '%n %a %U' /var/log/fbx-custody {LOG} {HEALTH} {UNLOCK}", check=False).stdout.splitlines()
+    want_modes = [f"/var/log/fbx-custody 755 root", f"{LOG} 644 root", f"{HEALTH} 644 root", f"{UNLOCK} 644 root"]
+    if modes != want_modes:
+        problems.append(f"the shipped logs are {modes}, not {want_modes}, which the agent's own user can read")
+    tf = (ROOT / "deploy" / "pilot-cert" / "terraform" / "alarms.tf").read_text()
+    page = re.search(r'resource "aws_cloudwatch_log_metric_filter" "page" \{(.*?)\n\}', tf, re.S)
+    if not page or r'pattern        = "\"page rail=\""' not in page.group(1) or "aws_cloudwatch_log_group.service.name" not in page.group(1):
+        problems.append("the page metric filter is not the term \"page rail=\" on the service log group")
+    quiet = box.sh(f"grep -v '^page rail=' {LOG} | grep -c 'page rail=' || true", check=False).stdout.strip()
+    if quiet not in ("", "0"):
+        problems.append(f"{quiet} service lines hold the term page rail= other than at their start")
+    check("S5.9", "page_alarm_stays_ok_when_quiet_and_fires_on_a_page", problems)
+
+
+def s5_10(box, wrong):
+    problems = []
+
+    def probe():
+        rc = box.sh("systemctl start fbx-custody-passphrase.service", check=False).returncode
+        line = box.sh(f"tail -n 1 {UNLOCK}", check=False).stdout.strip()
+        try:
+            return rc, json.loads(line)
+        except ValueError:
+            return rc, {"unreadable": line[:200]}
+
+    rc, got = probe()
+    if got.get("unlock") != 1 or box.unlocked_until() != 0:
+        problems.append(f"the probe with the right passphrase exited {rc} and wrote {got}, the wallet unlocked_until {box.unlocked_until()}")
+    box.sh(f"cp -p {PASSPHRASE} /var/lib/fbx-test/passphrase.kept && install -m 0400 -o {USER} -g {USER} /etc/fbx-test/wrong-passphrase {PASSPHRASE}")
+    try:
+        rc, got = probe()
+    finally:
+        box.sh(f"cp -p /var/lib/fbx-test/passphrase.kept {PASSPHRASE} && rm -f /var/lib/fbx-test/passphrase.kept")
+    if rc == 0 or got.get("unlock") != 0:
+        problems.append(f"the probe with a wrong passphrase exited {rc} and wrote {got}, not a failure with unlock 0")
+    if box.unlocked_until() != 0:
+        problems.append("the wallet is not locked after the wrong probe")
+    timers = box.sh("systemctl is-enabled fbx-custody-passphrase.timer; systemctl is-active fbx-custody-passphrase.timer; "
+                    "systemctl show -p TimersMonotonic --value fbx-custody-passphrase.timer", check=False).stdout
+    if not timers.startswith("enabled\nactive\n") or "OnUnitActiveUSec=15min" not in timers.replace(" ", ""):
+        problems.append(f"fbx-custody-passphrase.timer is not enabled, active and every 15 minutes: {timers!r}")
+    check("S5.10", "unlock_probe_fails_on_a_wrong_passphrase_and_leaves_the_wallet_locked", problems)
 
 
 def s5_1(box, custody_image, offset):
@@ -621,6 +821,7 @@ def main():
             box.sh(f"ip addr add {INTERNAL_IP}/32 dev lo && cat > /usr/local/sbin/fbx-test-forward", stdin=FORWARD)
             host_play.docker("exec", "-d", host.name, "python3", "-I", "/usr/local/sbin/fbx-test-forward", INTERNAL_IP, gw, str(exchange.custody))
             node(box)
+            ready = peers_and_explorer(box)
             recipient = age_identity(box)
             s5_6(box, recipient, right)
             s5_7(box, recipient)
@@ -638,6 +839,9 @@ def main():
             s5_3(box)
             s5_4(box, right, wrong)
             s5_5(box)
+            s5_8(box, ready, exchange.custody, gw, work)
+            s5_9(box)
+            s5_10(box, wrong)
     finally:
         if host is not None:
             host.sh("systemctl stop fbx-custody", check=False, timeout=300)
@@ -650,13 +854,13 @@ def main():
         if test_image:
             host_play.docker("image", "rm", test_image, check=False)
     failed = 0
-    for number, name, problems in sorted(results):
+    for number, name, problems in sorted(results, key=lambda r: [int(x) for x in r[0].removeprefix("S").split(".")]):
         if problems:
             failed += 1
             print(f"FAIL {number} {name}: {'; '.join(problems)}")
         else:
             print(f"PASS {number} {name}")
-    want = {"S5.1", "S5.2", "S5.3", "S5.4", "S5.5", "S5.6", "S5.7"}
+    want = {"S5.1", "S5.2", "S5.3", "S5.4", "S5.5", "S5.6", "S5.7", "S5.8", "S5.9", "S5.10"}
     if failed or {number for number, _, _ in results} != want:
         sys.exit(1)
 
