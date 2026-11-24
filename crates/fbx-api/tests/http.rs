@@ -8196,6 +8196,90 @@ async fn withdrawal_repeat_returns_the_same_id_and_conflict_writes_nothing() {
 }
 
 #[tokio::test]
+async fn withdrawal_expect_account_refuses_another_account_and_takes_its_own() {
+    let s = funded_withdrawal_server().await;
+    let key = s.withdraw_key(A, &["127.0.0.1/32"]).await;
+    let read = s.key(A, Scope::Read, &[]).await;
+    let before = s.app.journal_head().await.expect("head");
+    let mut body = withdrawal("0.001");
+    body["expect_account"] = json!(format!("{:032x}", B.get()));
+    let (status, refused) = s.call(&key, "POST", "/v1/withdrawals", body).await;
+    assert_eq!(
+        (status, refused["code"].as_str()),
+        (409, Some("account")),
+        "{refused}"
+    );
+    assert_eq!(s.app.journal_head().await.expect("head"), before);
+    let (status, balance) = s.call(&read, "GET", "/v1/balance", Value::Null).await;
+    assert_eq!(status, 200, "{balance}");
+    assert_eq!(balance["btc_held"], "0");
+    let (status, list) = s.call(&read, "GET", "/v1/withdrawals", Value::Null).await;
+    assert_eq!(status, 200, "{list}");
+    assert_eq!(list["withdrawals"], json!([]));
+    for bad in [
+        json!("1"),
+        json!(1),
+        json!("0000000000000000000000000000000A"),
+    ] {
+        let mut body = withdrawal("0.001");
+        body["expect_account"] = bad.clone();
+        let (status, refused) = s.call(&key, "POST", "/v1/withdrawals", body).await;
+        assert_eq!(
+            (status, refused["code"].as_str()),
+            (400, Some("expect_account")),
+            "{bad}: {refused}"
+        );
+    }
+    assert_eq!(s.app.journal_head().await.expect("head"), before);
+    let mut body = withdrawal("0.001");
+    body["expect_account"] = json!(format!("{:032x}", A.get()));
+    let (status, created) = s.call(&key, "POST", "/v1/withdrawals", body).await;
+    assert_eq!(status, 201, "{created}");
+    let target = format!("/v1/withdrawals/{}", created["id"]);
+    let (status, cancelled) = s
+        .call(
+            &key,
+            "DELETE",
+            &target,
+            json!({"expect_account": format!("{:032x}", A.get())}),
+        )
+        .await;
+    assert_eq!(status, 200, "{cancelled}");
+}
+
+#[tokio::test]
+async fn withdrawal_cancel_with_another_expect_account_is_refused_and_keeps_it_requested() {
+    let s = funded_withdrawal_server().await;
+    let key = s.withdraw_key(A, &["127.0.0.1/32"]).await;
+    let read = s.key(A, Scope::Read, &[]).await;
+    let (status, created) = s
+        .call(&key, "POST", "/v1/withdrawals", withdrawal("0.001"))
+        .await;
+    assert_eq!(status, 201, "{created}");
+    let target = format!("/v1/withdrawals/{}", created["id"]);
+    let before = s.app.journal_head().await.expect("head");
+    let (status, refused) = s
+        .call(
+            &key,
+            "DELETE",
+            &target,
+            json!({"expect_account": format!("{:032x}", B.get())}),
+        )
+        .await;
+    assert_eq!(
+        (status, refused["code"].as_str()),
+        (409, Some("account")),
+        "{refused}"
+    );
+    assert_eq!(s.app.journal_head().await.expect("head"), before);
+    let (status, list) = s.call(&read, "GET", "/v1/withdrawals", Value::Null).await;
+    assert_eq!(status, 200, "{list}");
+    assert_eq!(list["withdrawals"][0]["state"], "requested", "{list}");
+    let (status, cancelled) = s.call(&key, "DELETE", &target, Value::Null).await;
+    assert_eq!(status, 200, "{cancelled}");
+}
+
+#[tokio::test]
 async fn withdrawal_answer_waits_until_the_balance_is_archived() {
     let s = funded_withdrawal_server().await;
     let key = s.withdraw_key(A, &["127.0.0.1/32"]).await;

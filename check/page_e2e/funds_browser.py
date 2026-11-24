@@ -598,6 +598,10 @@ def intent(page, account):
     return None if raw is None else json.loads(raw)
 
 
+def bound(stored, account):
+    return {**stored, "expect_account": account}
+
+
 def direct(page, body):
     csrf = b.session(page)["csrf"]
     spent(page.context)
@@ -1315,6 +1319,91 @@ def session_switched(t):
         b.heading(page, "Trading")
 
 
+def switch_to_b(t, other):
+    sign_out(other)
+    sign_in_again(other, t.b.creds)
+    b.heading(other, "Trading")
+    if b.session(other)["account"] != t.b.account:
+        b.fail("the second tab did not sign in as the other account")
+
+
+def btc_of(page):
+    return {k: v for k, v in page.request.get("/v1/balance").json().items() if k.startswith("btc_")}
+
+
+def switched_mid_send(t, how):
+    page = t.page
+    pace(t, 2)
+    other = t.ctx.new_page()
+    reads = re.compile(r".*/v1/.*")
+    blind = lambda route: route.abort() if route.request.method == "GET" and not route.request.url.endswith("/v1/session") else route.continue_()
+    csrf_fail = lambda route: route.fulfill(status=403, content_type="application/json", body=json.dumps({"code": "csrf", "message": "csrf"}))
+    try:
+        other.goto("/")
+        b.heading(other, "Trading")
+        before, made_a = len(posts(t)), len(listed(page))
+        confirm(page, DESTS[2], "0.0002")
+        page.evaluate("window.__holdSendKind('write')")
+        send(page).click()
+        b.until(page, "window.__sendHeld > 0")
+        stored = intent(page, t.account)
+        if how == "retry":
+            page.route(POST, csrf_fail)
+            page.evaluate("(() => { const go = window.__releaseSend; window.__holdSendKind('session'); go(); })()")
+            b.until(page, "window.__sendHeld > 0")
+            page.unroute(POST)
+        page.route(reads, blind)
+        switch_to_b(t, other)
+        page.unroute(reads)
+        balance_b, made_b = btc_of(other), len(listed(other))
+        if how == "header":
+            fresh = b.session(other)["csrf"]
+            page.route(POST, lambda route: route.continue_(headers={**route.request.all_headers(), "x-csrf-token": fresh}))
+        with page.expect_response(lambda r: r.url.endswith("/v1/session") or r.url == POST) as first:
+            page.evaluate("window.__releaseSend()")
+        first.value.finished()
+        expect(page.get_by_role("heading", name="Sign in", exact=True)).to_be_visible()
+        until_locks(other, 0, 0)
+        sent = [(r.method, json.loads(r.post_data)) for r in posts(t)[before:]]
+        answers = [a[2] for a in t.run.answers if a[0] == "POST" and a[1] == POST][-len(sent):] if sent else []
+        after_b, now_b = btc_of(other), len(listed(other))
+        want = [("POST", bound(stored, t.account))]
+        if how == "header" and answers != [409]:
+            b.fail(f"a withdrawal sent with the other account's session and its own expect_account answered {answers}, not 409 account")
+        if sent != want or after_b != balance_b or now_b != made_b:
+            b.fail(f"a session switched {how} sent {sent} (want {want}), and the other account's balance went from {balance_b} to {after_b} "
+                   f"and its withdrawals from {made_b} to {now_b}")
+        expect(page.get_by_text("your session ended; sign in again", exact=True)).to_be_visible()
+        if intent(page, t.account) != stored:
+            b.fail(f"a session switched {how} changed the intent from {stored} to {intent(page, t.account)}")
+        sign_out(other)
+        sign_in_again(page, t.creds)
+        b.heading(page, "Trading")
+        if len(listed(page)) != made_a:
+            b.fail(f"a session switched {how} made a withdrawal under the signed-in account")
+        expect(check_button(page)).to_be_visible()
+        pace(t, 1)
+        taken(t, page, check_button(page))
+        expect(check_button(page)).to_have_count(0, timeout=90_000)
+    finally:
+        page.unroute(reads)
+        page.unroute(POST)
+        page.evaluate("window.__holdSend = null; window.__releaseSend()")
+        if other.get_by_role("heading", name="Trading", exact=True).count():
+            sign_out(other)
+        other.close()
+        if not page.get_by_role("heading", name="Trading", exact=True).count():
+            page.reload()
+            if page.get_by_role("heading", name="Sign in", exact=True).count():
+                sign_in_again(page, t.creds)
+            b.heading(page, "Trading")
+
+
+def session_switch_mid_send(t):
+    for how in ("before the post", "retry", "header"):
+        switched_mid_send(t, how)
+
+
 def check_waits(t):
     page = t.page
     pace(t, 2)
@@ -1371,7 +1460,7 @@ def resuming(t):
     taken(t, page, check_button(page))
     requested(t, page)
     bodies = [json.loads(r.post_data) for r in posts(t)[-2:]]
-    if bodies != [stored, stored] or len(by_client(page, stored["client_id"])) != 1 or len(listed(page)) - made != 1:
+    if bodies != [bound(stored, t.account)] * 2 or len(by_client(page, stored["client_id"])) != 1 or len(listed(page)) - made != 1:
         b.fail(f"Check after 503 resuming sent {bodies} for the intent {stored}")
     expect(withdraw(page).get_by_role("button", name="Review", exact=True)).to_be_visible()
 
@@ -1462,7 +1551,7 @@ def reload_mid_send(t):
     requested(t, page, 90)
     bodies = [json.loads(r.post_data) for r in posts(t)[before:]]
     found = by_client(page, stored["client_id"])
-    if bodies != [stored, stored] or [w["id"] for w in found] != [checked] or len(listed(page)) - made != 1:
+    if bodies != [bound(stored, t.account)] * 2 or [w["id"] for w in found] != [checked] or len(listed(page)) - made != 1:
         b.fail(f"a reload mid-send then Check sent {bodies}, got id {checked} and made {len(listed(page)) - made} withdrawals: {found}")
 
 
@@ -1583,7 +1672,7 @@ def sign_out_held(t):
         if answer.status not in (200, 201) or answer.json().get("id") != (found[0]["id"] if len(found) == 1 else None):
             b.fail(f"Check after sign-out answered {answer.status} {answer.text()}, not the one withdrawal {found}")
         bodies = [json.loads(r.post_data) for r in posts(t)[before:]]
-        if bodies != [stored, stored] or len(listed(other)) - made != 1:
+        if bodies != [bound(stored, t.account)] * 2 or len(listed(other)) - made != 1:
             b.fail(f"sign-out with a held answer then Check sent {bodies} and made {len(listed(other)) - made} withdrawals")
         requested(t, other, 90)
         release_answer(page)
@@ -1799,6 +1888,7 @@ CHECKS = [
     ("insufficient_after_another_session_spends_shows_review_again", insufficient),
     ("after_the_original_is_abandoned_check_gets_429_or_5xx_and_the_intent_stays", abandoned_check_429),
     ("a_session_switched_to_another_account_in_another_tab_sends_nothing", session_switched),
+    ("a_session_switched_after_the_session_read_or_at_the_csrf_retry_makes_no_withdrawal", session_switch_mid_send),
     ("sign_out_clears_the_funds_part_but_keeps_an_unresolved_intent", sign_out_clears),
     ("an_unresolved_intent_survives_sign_out_and_shows_only_to_its_account", only_its_account),
     ("sign_out_with_a_held_answer_releases_the_lock_for_other_tabs", sign_out_held),
@@ -1811,9 +1901,11 @@ def chosen():
     only = os.environ.get("FBX_FUNDS_CHECK")
     if not only:
         return CHECKS
-    picked = [c for c in CHECKS if c[0] == only]
-    if not picked:
-        b.fail(f"no funds check is named {only}")
+    names = only.split(",")
+    missing = [n for n in names if n not in dict(CHECKS)]
+    if missing:
+        b.fail(f"no funds check is named {', '.join(missing)}")
+    picked = [c for c in CHECKS if c[0] in names]
     repeat = int(os.environ.get("FBX_FUNDS_REPEAT", "1"))
     if repeat < 1:
         b.fail(f"FBX_FUNDS_REPEAT must be 1 or more, not {repeat}")
