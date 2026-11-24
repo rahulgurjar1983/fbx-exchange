@@ -36,6 +36,17 @@ WALLET_SH = "/usr/local/lib/fbx/testnet4-wallet.sh"
 STAGES = f"{MOUNT}/fbx-wallet-stages.jsonl"
 EVIDENCE = f"{MOUNT}/fbx-wallet-evidence.json"
 BACKUP = f"{MOUNT}/backup/descriptors.age"
+BACKUP_NEW = f"{BACKUP}.new"
+OTHER_AGE_KEY = "/root/fbx-test-age-other.key"
+MEM = "/var/lib/fbx-test/mem"
+KEYS = "/var/lib/fbx-test/keys"
+SECRETS = f"{KEYS}/secrets.json"
+DISK_RUNTIME = "/var/lib/fbx-test/disk-runtime"
+SPY = "/var/lib/fbx-test/spy"
+MARKER = "/var/lib/fbx-test/restore-marker"
+DURING = "/var/lib/fbx-test/scan-during"
+RESTORED = "/var/lib/fbx-test/restore.json"
+AGENT = "cwagent"
 WALLET_LOG = "/var/lib/fbx-test/wallet.log"
 AGE_KEY = "/root/fbx-test-age.key"
 ALL_STAGES = ["intent", "created", "labelled", "recorded", "backed_up"]
@@ -120,7 +131,53 @@ while True:
     threading.Thread(target=pipe, args=(client, upstream), daemon=True).start()
     threading.Thread(target=pipe, args=(upstream, client), daemon=True).start()
 """
+KEY_SECRETS = r"""
+import json, re, sys
+ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+texts = sorted(set(re.findall("tprv[1-9A-HJ-NP-Za-km-z]{100,112}", sys.stdin.read())))
+raw = []
+for t in texts:
+    n = 0
+    for c in t:
+        n = n * 58 + ALPHABET.index(c)
+    b = n.to_bytes(82, "big")
+    raw.append(b[46:78].hex())
+json.dump({"text": texts, "raw": raw}, sys.stdout)
+"""
+KEY_SCAN = r"""
+import json, os, sys
+marker, secrets_path, out = sys.argv[1:4]
+since = os.stat(marker).st_mtime
+want = json.load(open(secrets_path))
+needles = [t.encode() for t in want["text"]] + [bytes.fromhex(h) for h in want["raw"]]
+MEMORY = {"tmpfs", "ramfs", "proc", "sysfs", "devtmpfs", "devpts", "mqueue", "cgroup", "cgroup2", "securityfs", "debugfs", "tracefs",
+          "fusectl", "configfs", "pstore", "bpf", "hugetlbfs", "autofs", "binfmt_misc", "nsfs", "efivarfs"}
+mounts = {}
+for line in open("/proc/self/mountinfo"):
+    left, right = line.split(" - ", 1)
+    mounts[left.split()[4].replace("\040", " ")] = right.split()[0]
+disk = sorted(m for m, kind in mounts.items() if kind not in MEMORY)
+found, scanned = [], 0
+for top in disk:
+    for here, dirs, files in os.walk(top):
+        dirs[:] = [d for d in dirs if os.path.join(here, d) not in mounts]
+        for name in files:
+            path = os.path.join(here, name)
+            try:
+                st = os.lstat(path)
+                if not os.path.isfile(path) or os.path.islink(path) or max(st.st_mtime, st.st_ctime) < since:
+                    continue
+                data = open(path, "rb").read()
+            except OSError:
+                continue
+            scanned += 1
+            if any(n in data for n in needles):
+                found.append(path)
+with open(out, "a") as f:
+    f.write(json.dumps({"disk": disk, "scanned": scanned, "found": sorted(set(found)), "needles": len(needles)}) + "\n")
+"""
 results = []
+notes = {}
 
 
 def fail(message):
@@ -228,13 +285,28 @@ def operators_wallet(box, passphrase):
         fail("the operator's wallet is not encrypted and locked")
 
 
-def wallet_run(box, *args):
-    r = box.sh(f"{WALLET_SH} {' '.join(args)} 2>&1 | tee -a {WALLET_LOG}", check=False, timeout=900)
+def wallet_run(box, *args, env=""):
+    r = box.sh(f"{env}{WALLET_SH} {' '.join(args)} 2>&1 | tee -a {WALLET_LOG}", check=False, timeout=900)
     return r.returncode, r.stdout
 
 
 def create_run(box, recipient):
     return wallet_run(box, "create", "/usr/local/bin/aws", "us-east-1", PARAMETER, recipient)
+
+
+def sha(box, path):
+    return box.sh(f"sha256sum {path} 2>/dev/null | cut -d' ' -f1", check=False).stdout.strip()
+
+
+def journaled_backup(box):
+    for line in stage_lines(box).splitlines():
+        try:
+            v = json.loads(line)
+        except ValueError:
+            continue
+        if v.get("stage") == "backed_up":
+            return v.get("sha256")
+    return None
 
 
 def stage_lines(box):
@@ -286,8 +358,8 @@ def house_addresses(box):
     return sorted(json.loads(r.stdout)) if r.returncode == 0 else []
 
 
-def age_identity(box):
-    made = box.sh(f"rm -f {AGE_KEY} && age-keygen -o {AGE_KEY} 2>/dev/null && age-keygen -y {AGE_KEY}", check=False)
+def age_identity(box, key=AGE_KEY):
+    made = box.sh(f"rm -f {key} && age-keygen -o {key} 2>/dev/null && age-keygen -y {key}", check=False)
     recipient = made.stdout.strip()
     return recipient if made.returncode == 0 and recipient.startswith("age1") else None
 
@@ -333,53 +405,142 @@ def s5_6(box, recipient, right):
             problems.append(f"intent without created, {label}: exited {rc} with the stages {stage_names(box)}, not a stop that leaves the intent alone: {out[-600:]}")
     full = stage_lines(box)
     evidence = box.sh(f"cat {EVIDENCE}", check=False).stdout
-    backup = box.sh(f"sha256sum {BACKUP}", check=False).stdout
     house = house_addresses(box)
-    if len(full.splitlines()) != 5 or len(house) != 1:
+    other = age_identity(box, OTHER_AGE_KEY)
+
+    def resumed(label, kept):
+        rc, out = create_run(box, recipient)
+        got = stage_lines(box)
+        if rc != 0 or stage_names(box) != ALL_STAGES or not got.startswith(kept):
+            problems.append(f"{label}: the rerun exited {rc} with the stages {stage_names(box)}: {out[-600:]}")
+        lines = got.splitlines()
+        if house_addresses(box) != house or len(lines) < 3 or json.loads(lines[2]).get("house") != house[0]:
+            problems.append(f"{label}: the house addresses are {house_addresses(box)}, not {house}")
+        if box.sh(f"cat {EVIDENCE}", check=False).stdout != evidence:
+            problems.append(f"{label}: the evidence changed")
+        if wallet_info(box).get("unlocked_until") != 0:
+            problems.append(f"{label}: the wallet is not locked after the rerun")
+        if box.exists(BACKUP_NEW) or not sha(box, BACKUP) or sha(box, BACKUP) != journaled_backup(box):
+            problems.append(f"{label}: the backup's SHA-256 {sha(box, BACKUP)!r} is not the journaled {journaled_backup(box)!r}, "
+                            f"or {BACKUP_NEW} is left: {out[-400:]}")
+
+    def stops(label, why):
+        before, held, pending = stage_lines(box), sha(box, BACKUP), sha(box, BACKUP_NEW)
+        rc, out = create_run(box, why)
+        if rc == 0 or "stopped for the operator" not in out:
+            problems.append(f"{label}: the rerun exited {rc}, not a stop for the operator: {out[-600:]}")
+        if stage_lines(box) != before or sha(box, BACKUP) != held or sha(box, BACKUP_NEW) != pending:
+            problems.append(f"{label}: the stop changed the stages or the backup files")
+
+    if len(full.splitlines()) != 5 or len(house) != 1 or other is None:
         problems.append(f"the adopted wallet has {len(full.splitlines())} stage lines and the house addresses {house}, so no resume was tested")
     else:
-        for n in range(1, 5):
-            box.put(STAGES, "".join(full.splitlines(keepends=True)[:n]))
-            rc, out = create_run(box, recipient)
-            got = stage_lines(box)
-            if rc != 0 or stage_names(box) != ALL_STAGES or not got.startswith("".join(full.splitlines(keepends=True)[:n])):
-                problems.append(f"killed after {ALL_STAGES[n - 1]}: the rerun exited {rc} with the stages {stage_names(box)}: {out[-600:]}")
-            lines = got.splitlines()
-            if house_addresses(box) != house or len(lines) < 3 or json.loads(lines[2]).get("house") != house[0]:
-                problems.append(f"killed after {ALL_STAGES[n - 1]}: the house addresses are {house_addresses(box)}, not {house}")
-            if box.sh(f"cat {EVIDENCE}", check=False).stdout != evidence:
-                problems.append(f"killed after {ALL_STAGES[n - 1]}: the evidence changed")
-            if wallet_info(box).get("unlocked_until") != 0:
-                problems.append(f"killed after {ALL_STAGES[n - 1]}: the wallet is not locked after the rerun")
-        box.put(STAGES, full)
-        backup = box.sh(f"sha256sum {BACKUP}", check=False).stdout
+        lines = full.splitlines(keepends=True)
+        for n in range(1, 4):
+            box.put(STAGES, "".join(lines[:n]))
+            resumed(f"killed after {ALL_STAGES[n - 1]}", "".join(lines[:n]))
+        box.put(STAGES, "".join(lines[:4]))
+        box.sh(f"mv {BACKUP} {BACKUP_NEW}")
+        resumed("killed before the backup's journal line (the new ciphertext at descriptors.age.new)", "".join(lines[:4]))
+        full = stage_lines(box)
+        lines = full.splitlines(keepends=True)
+        backup = sha(box, BACKUP)
         rc, out = create_run(box, recipient)
-        if rc != 0 or stage_lines(box) != full or box.sh(f"sha256sum {BACKUP}", check=False).stdout != backup:
+        if rc != 0 or stage_lines(box) != full or sha(box, BACKUP) != backup:
             problems.append(f"a rerun after every stage exited {rc} or changed the stages or the backup: {out[-600:]}")
-        created = json.loads(full.splitlines()[1])
-        changed = full.splitlines(keepends=True)
+        box.sh(f"mv {BACKUP} {BACKUP_NEW}")
+        stops("killed after the backup's journal line, rerun with another recipient", other)
+        resumed("killed after the backup's journal line, before its rename", full)
+        if sha(box, BACKUP) != backup:
+            problems.append("killed after the backup's journal line: the rerun made a new backup, not the journaled one renamed")
+        stops("a rerun with another recipient", other)
+        box.put(STAGES, "".join(lines[:4]))
+        stops("a backup the journal does not hold", recipient)
+        box.put(STAGES, full)
+        box.sh(f"mv {BACKUP} /var/lib/fbx-test/backup.kept")
+        stops("the backup deleted", recipient)
+        box.sh(f"mv /var/lib/fbx-test/backup.kept {BACKUP}")
+        box.sh(f"cp -p {BACKUP} /var/lib/fbx-test/backup.kept && printf x >> {BACKUP}")
+        stops("the backup changed", recipient)
+        box.sh(f"cp -p /var/lib/fbx-test/backup.kept {BACKUP} && rm -f /var/lib/fbx-test/backup.kept")
+        box.sh(f"cp -p {EVIDENCE} /var/lib/fbx-test/evidence.kept && printf ' ' >> {EVIDENCE}")
+        stops("the evidence changed", recipient)
+        box.sh(f"cp -p /var/lib/fbx-test/evidence.kept {EVIDENCE} && rm -f /var/lib/fbx-test/evidence.kept")
+        created = json.loads(lines[1])
+        changed = list(lines)
         changed[1] = json.dumps({**created, "checksums": ["qqqqqqqq"] + created["checksums"][1:]}) + "\n"
         box.put(STAGES, "".join(changed[:2]))
         rc, out = create_run(box, recipient)
         if rc == 0 or "checksums differ" not in out or house_addresses(box) != house:
             problems.append(f"changed checksums: the rerun exited {rc}, not a stop: {out[-600:]}")
         box.put(STAGES, full)
+        if sha(box, BACKUP) != backup or box.sh(f"cat {EVIDENCE}", check=False).stdout != evidence:
+            problems.append("the backup or the evidence is not the journaled one after the resume cases")
     check("S5.6", "wallet_stages_resume_and_stop_as_stated", problems)
+
+
+def scans(box):
+    r = box.sh(f"cat {DURING}", check=False)
+    return [json.loads(line) for line in r.stdout.splitlines()] if r.returncode == 0 else []
+
+
+def scan_after(box):
+    box.sh(f"rm -f {DURING}.after && python3 -I /usr/local/sbin/fbx-test-keyscan {MARKER} {SECRETS} {DURING}.after", check=False)
+    r = box.sh(f"cat {DURING}.after", check=False)
+    return json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else {}
+
+
+def restore_run(box, evidence, out, runtime=MEM):
+    return wallet_run(box, "restore", BACKUP, AGE_KEY, evidence, out, env=f"XDG_RUNTIME_DIR={runtime} PATH={SPY}:$PATH ")
 
 
 def s5_7(box, recipient):
     problems = []
     if recipient is None:
-        check("S5.7", "the_backup_restores_the_same_addresses", ["age-keygen is not on the host, so no backup was made"])
-        return
+        return ["age-keygen is not on the host, so no backup was made"], None
     head = box.sh(f"head -c 21 {BACKUP}; echo; stat -c '%a %U' {BACKUP}", check=False).stdout.splitlines()
     if head != ["age-encryption.org/v1", "400 root"]:
         problems.append(f"the backup begins and is held as {head}, not age-encryption.org/v1 at 400 root")
+    box.sh(f"mkdir -p {MEM} {KEYS} {SPY} {DISK_RUNTIME} && mountpoint -q {MEM} || mount -t tmpfs -o size=512m,mode=0700 tmpfs {MEM}")
+    box.sh(f"mountpoint -q {KEYS} || mount -t tmpfs -o size=1m,mode=0700 tmpfs {KEYS}")
+    box.sh("cat > /usr/local/sbin/fbx-test-keyscan", stdin=KEY_SCAN)
+    box.sh(f"cat > /usr/local/sbin/fbx-test-keysecrets", stdin=KEY_SECRETS)
+    box.sh(f"age -d -i {AGE_KEY} {BACKUP} | python3 -I /usr/local/sbin/fbx-test-keysecrets > {SECRETS}")
+    box.sh(f"cat > {SPY}/bitcoin-cli && chmod 755 {SPY}/bitcoin-cli", stdin=f"""#!/bin/sh
+case "$*" in *listdescriptors*) python3 -I /usr/local/sbin/fbx-test-keyscan {MARKER} {SECRETS} {DURING} ;; esac
+exec /usr/local/bin/bitcoin-cli "$@"
+""")
+    secrets_held = json.loads(box.sh(f"cat {SECRETS}").stdout)
+    if not secrets_held["raw"] or len(secrets_held["raw"]) != len(secrets_held["text"]):
+        problems.append(f"the backup gave {len(secrets_held['text'])} private keys to look for, so no key scan could run")
+    box.sh(f"rm -f {DURING} {RESTORED} && touch {MARKER} && sleep 1.1")
+    box.sh(f"python3 -I -c 'import sys; open(sys.argv[2], \"wb\").write(bytes.fromhex(sys.argv[1]))' {secrets_held['raw'][0] if secrets_held['raw'] else '00'} "
+           f"/var/lib/fbx-test/planted-key")
+    planted = scan_after(box)
+    box.sh("rm -f /var/lib/fbx-test/planted-key")
+    if "/var/lib/fbx-test/planted-key" not in planted.get("found", []):
+        problems.append(f"the key scan did not find the private key bytes planted on a disk-backed path: {planted}")
+    box.sh(f"rm -f {DURING} && touch {MARKER} && sleep 1.1")
     nodes = box.sh("grep -lx bitcoind /proc/[0-9]*/comm 2>/dev/null | wc -l", check=False).stdout.strip()
-    rc, out = wallet_run(box, "restore", BACKUP, AGE_KEY, EVIDENCE)
+    rc, out = restore_run(box, EVIDENCE, RESTORED, runtime=DISK_RUNTIME)
+    if rc == 0 or "not memory-backed" not in out or box.sh(f"ls -A {DISK_RUNTIME}").stdout.strip() or box.exists(RESTORED):
+        problems.append(f"a restore whose datadir would be on a disk ({DISK_RUNTIME}) exited {rc}, not a refusal before any node: {out[-500:]}")
+    rc, out = restore_run(box, EVIDENCE, RESTORED)
     if rc != 0 or "restore-verified: " not in out:
         problems.append(f"the restore drill exited {rc}: {out[-800:]}")
+    during = scans(box)
+    if not during or any(not x.get("scanned") for x in during):
+        problems.append(f"no key scan ran while the drill's node held the restored wallet: {during}")
+    elif any(x["found"] for x in during):
+        problems.append(f"while the drill ran, private key text or bytes were on disk-backed paths: {sorted({p for x in during for p in x['found']})}")
+    after = scan_after(box)
+    if not after or after.get("found") or box.sh(f"ls -A {MEM}").stdout.strip():
+        problems.append(f"after the drill, private key text or bytes are on disk-backed paths, or its datadir is left: {after} {box.sh(f'ls -A {MEM}').stdout!r}")
     record = json.loads(box.sh(f"cat {EVIDENCE}", check=False).stdout or "{}")
+    restored = json.loads(box.sh(f"cat {RESTORED}", check=False).stdout or "{}")
+    want = {"stage": "restore-verified", "wallet": WALLET, "chain": "regtest", "backup_sha256": sha(box, BACKUP), "evidence_sha256": sha(box, EVIDENCE)}
+    if {k: restored.get(k) for k in want} != want:
+        problems.append(f"the restore evidence is {restored}, not {want}")
     if [record.get("house_address")] != house_addresses(box) or len(record.get("receive_addresses", [])) != 20:
         problems.append(f"the evidence names the house {record.get('house_address')} and {len(record.get('receive_addresses', []))} receive addresses, "
                         f"not the live wallet's house {house_addresses(box)} and 20")
@@ -389,14 +550,37 @@ def s5_7(box, recipient):
     box.cli("-named", "createwallet", "wallet_name=fbx-test-other", "descriptors=true")
     other = box.cli("getnewaddress", wallet="fbx-test-other").stdout.strip()
     box.cli("unloadwallet", "fbx-test-other")
-    box.put("/var/lib/fbx-test/evidence-other.json", json.dumps({**record, "house_address": other}))
-    rc, out = wallet_run(box, "restore", BACKUP, AGE_KEY, "/var/lib/fbx-test/evidence-other.json")
-    if rc == 0 or f"does not own {other}" not in out:
-        problems.append(f"a restore against evidence naming another wallet's address exited {rc}: {out[-600:]}")
+    receive = [d["desc"] for d in json.loads(box.cli("listdescriptors", "false", wallet=WALLET).stdout)["descriptors"]
+               if d.get("active") and not d.get("internal") and d["desc"].startswith("wpkh(")]
+    later = json.loads(box.cli("deriveaddresses", f"'{receive[0]}'", "'[25,25]'").stdout)[0] if len(receive) == 1 else other
+    addresses = record.get("receive_addresses", [""] * 20)
+    for label, changed, said in (
+            ("another wallet's house address", {"house_address": other}, f"does not own {other}"),
+            ("the first receive address 20 times", {"receive_addresses": addresses[:1] * 20}, "receive addresses 0-19 differ"),
+            ("the first two receive addresses swapped", {"receive_addresses": addresses[1:2] + addresses[:1] + addresses[2:]}, "receive addresses 0-19 differ"),
+            ("receive address 5 replaced by the wallet's own address 25", {"receive_addresses": addresses[:5] + [later] + addresses[6:]}, "receive addresses 0-19 differ")):
+        box.put("/var/lib/fbx-test/evidence-case.json", json.dumps({**record, **changed}))
+        rc, out = restore_run(box, "/var/lib/fbx-test/evidence-case.json", "/var/lib/fbx-test/restore-case.json")
+        if rc == 0 or said not in out or box.exists("/var/lib/fbx-test/restore-case.json"):
+            problems.append(f"a restore against evidence naming {label} exited {rc}, not refused with {said!r} and no restore evidence: {out[-600:]}")
     left = box.sh("grep -lx bitcoind /proc/[0-9]*/comm 2>/dev/null | wc -l", check=False).stdout.strip()
     if left != nodes:
         problems.append(f"{left} bitcoind processes run after the restore drills, not the {nodes} before them")
-    check("S5.7", "the_backup_restores_the_same_addresses", problems)
+    return problems, ({"backup_sha256": restored.get("backup_sha256"), "evidence_sha256": restored.get("evidence_sha256")} if not problems else None)
+
+
+def restore_gate(box, custody_image, journal, restore):
+    problems = []
+    if restore is None:
+        return ["no restore evidence, so the custody play's gate was not tested"]
+    for label, given in (("no restore evidence", None), ("restore evidence of another backup", {**restore, "backup_sha256": "0" * 64}),
+                         ("restore evidence of another wallet evidence", {**restore, "evidence_sha256": "0" * 64})):
+        rc, out = custody_play(box, custody_image, journal, restore=given)
+        made = box.sh(f"ls -d /etc/fbx-custody/service.env /etc/systemd/system/fbx-custody.service /usr/local/lib/fbx/custody-passphrase 2>/dev/null; "
+                      f"getent passwd {USER}; getent group {AGENT}", check=False).stdout.strip()
+        if rc == 0 or made:
+            problems.append(f"the custody play with {label} exited {rc} and made {made!r}, not a refusal before any change: {out[-600:]}")
+    return problems
 
 
 def custody_tls(box, server_ca, custody):
@@ -425,9 +609,11 @@ def load_image(box, image):
     return f"{REGISTRY}@{digest}"
 
 
-def custody_play(box, custody_image, journal, check_mode=False):
+def custody_play(box, custody_image, journal, check_mode=False, restore=None):
     extra = {"cert_instance_id": host_play.INSTANCE, "custody_image": custody_image, "custody_journal": journal, "custody_rail": RAIL,
              "custody_aws": "/usr/local/bin/aws", "custody_explorer_url": EXPLORER_URL}
+    if restore is not None:
+        extra["custody_restore"] = restore
     args = ["exec", box.host.name, "ansible-playbook", "-i", "/etc/fbx-test/inventory", CUSTODY_PLAY, "-e", json.dumps(extra), "--skip-tags", "cloudwatch"]
     if check_mode:
         args.append("--check")
@@ -508,6 +694,8 @@ def s5_8(box, ready, exchange_port, gw, work):
     got = health_until(box, ("lease", "unit"), LEASE_BOUND_S + 60)
     if got.get("healthy") != 0 or got.get("cause") not in ("lease", "unit"):
         problems.append(f"the exchange gone gives {got} within {LEASE_BOUND_S + 60} s, not healthy 0 for the lease")
+    else:
+        notes["S5.8"] = "exchange gone: saw " + ("a stale lease (cause lease)" if got["cause"] == "lease" else "a stopped unit (cause unit)")
     host_play.docker("exec", "-d", box.host.name, "python3", "-I", "/usr/local/sbin/fbx-test-forward", INTERNAL_IP, gw, str(exchange_port))
     offset = box.log_size()
     if box.active() != "active":
@@ -570,10 +758,20 @@ def s5_9(box):
     want = sorted((path, SERVICE_GROUP, "{instance_id}") for path in (LOG, HEALTH, UNLOCK))
     if got != want:
         problems.append(f"the CloudWatch agent's custody configuration ships {got}, not {want}")
-    modes = box.sh(f"stat -c '%n %a %U' /var/log/fbx-custody {LOG} {HEALTH} {UNLOCK}", check=False).stdout.splitlines()
-    want_modes = [f"/var/log/fbx-custody 755 root", f"{LOG} 644 root", f"{HEALTH} 644 root", f"{UNLOCK} 644 root"]
+    modes = box.sh(f"stat -c '%n %a %U %G' /var/log/fbx-custody {LOG} {HEALTH} {UNLOCK}", check=False).stdout.splitlines()
+    want_modes = [f"/var/log/fbx-custody 750 root {AGENT}", f"{LOG} 640 root {AGENT}", f"{HEALTH} 640 root {AGENT}", f"{UNLOCK} 640 root {AGENT}"]
     if modes != want_modes:
-        problems.append(f"the shipped logs are {modes}, not {want_modes}, which the agent's own user can read")
+        problems.append(f"the shipped logs are {modes}, not {want_modes}: the agent's group reads them, nobody else")
+    if box.sh(f"getent group {AGENT}", check=False).returncode != 0:
+        problems.append(f"the custody play left no group {AGENT}, the CloudWatch agent's")
+    else:
+        box.sh(f"id {AGENT} > /dev/null 2>&1 || useradd -r -M {AGENT} -d /home/{AGENT} -g {AGENT} -s /usr/sbin/nologin")
+        box.sh("id fbx-test-other > /dev/null 2>&1 || useradd -r -M fbx-test-other -s /usr/sbin/nologin")
+        for path in (LOG, HEALTH, UNLOCK):
+            if box.sh(f"setpriv --reuid {AGENT} --regid {AGENT} --init-groups cat {path} > /dev/null", check=False).returncode != 0:
+                problems.append(f"the agent's user {AGENT} cannot read {path}")
+            if box.sh(f"setpriv --reuid fbx-test-other --regid fbx-test-other --init-groups cat {path} > /dev/null 2>&1", check=False).returncode == 0:
+                problems.append(f"another unprivileged user reads {path}")
     tf = (ROOT / "deploy" / "pilot-cert" / "terraform" / "alarms.tf").read_text()
     page = re.search(r'resource "aws_cloudwatch_log_metric_filter" "page" \{(.*?)\n\}', tf, re.S)
     if not page or r'pattern        = "\"page rail=\""' not in page.group(1) or "aws_cloudwatch_log_group.service.name" not in page.group(1):
@@ -828,14 +1026,15 @@ def main():
             ready = peers_and_explorer(box)
             recipient = age_identity(box)
             s5_6(box, recipient, right)
-            s5_7(box, recipient)
+            s5_7_problems, restore = s5_7(box, recipient)
             if wallet_info(box).get("unlocked_until") != 0:
                 drop_wallet(box)
                 operators_wallet(box, right)
             custody_tls(box, tlsd["server_ca"], custody)
             custody_image = load_image(box, image)
+            check("S5.7", "the_backup_restores_the_same_addresses", s5_7_problems + restore_gate(box, custody_image, journal, restore))
             offset = box.log_size()
-            rc, out = custody_play(box, custody_image, journal)
+            rc, out = custody_play(box, custody_image, journal, restore=restore)
             if rc != 0:
                 fail(f"the custody play exited {rc}: {out[-2500:]}")
             s5_1(box, custody_image, offset)
@@ -863,7 +1062,7 @@ def main():
             failed += 1
             print(f"FAIL {number} {name}: {'; '.join(problems)}")
         else:
-            print(f"PASS {number} {name}")
+            print(f"PASS {number} {name}" + (f" ({notes[number]})" if number in notes else ""))
     want = {"S5.1", "S5.2", "S5.3", "S5.4", "S5.5", "S5.6", "S5.7", "S5.8", "S5.9", "S5.10"}
     if failed or {number for number, _, _ in results} != want:
         sys.exit(1)

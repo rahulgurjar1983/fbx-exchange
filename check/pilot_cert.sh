@@ -292,6 +292,13 @@ touch "$fake/repo/deploy/pilot-cert/ansible/node.yml" "$fake/repo/deploy/pilot-c
 launch=1d2c3b4a1d2c3b4a1d2c3b4a1d2c3b4a1d2c3b4a1d2c3b4a1d2c3b4a1d2c3b4a
 mkdir -p "$fake/repo/deploy/pilot-cert/evidence"
 printf '{"spki_sha256": ["%s"], "launch": ["%s"], "descriptor_checksums": []}\n' "$(printf 'e%.0s' {1..64})" "$launch" > "$fake/repo/deploy/pilot-cert/evidence/cert-artifacts.json"
+mkdir -p "$fake/config/pilot-cert-backup"
+printf 'age-encryption.org/v1\nthe check'"'"'s backup\n' > "$fake/config/pilot-cert-backup/descriptors.age"
+printf '{"wallet": "fbx-pilot-testnet4", "chain": "testnet4", "house_address": "tb1qcheck"}\n' > "$fake/repo/deploy/pilot-cert/evidence/testnet4-wallet.json"
+backup_sha="$(sha256sum "$fake/config/pilot-cert-backup/descriptors.age" | cut -d' ' -f1)"
+evidence_sha="$(sha256sum "$fake/repo/deploy/pilot-cert/evidence/testnet4-wallet.json" | cut -d' ' -f1)"
+restored() { printf '{"stage": "%s", "wallet": "%s", "chain": "testnet4", "backup_sha256": "%s", "evidence_sha256": "%s"}\n' "$@" > "$fake/repo/deploy/pilot-cert/evidence/testnet4-restore.json"; }
+restored restore-verified fbx-pilot-testnet4 "$backup_sha" "$evidence_sha"
 git -C "$fake/repo" init -q
 git -C "$fake/repo" add -A
 git -C "$fake/repo" -c user.name=check -c user.email=check@example.invalid commit -q -m copy
@@ -359,7 +366,7 @@ for flags in "" "--check"; do
   : > "$fake/log"
   read -r -a words <<<"$flags"
   playing i-0123456789abcdef0 "$good" custody "$digest" "${words[@]}" > "$fake/out" 2>&1 || { cat "$fake/out" "$fake/log"; echo "FAIL W10: play.sh custody $digest $flags refused the certification custody instance" >&2; exit 1; }
-  want="/deploy/pilot-cert/ansible/custody.yml -e {\"cert_instance_id\":\"i-0123456789abcdef0\",\"custody_image\":\"$image\",\"custody_journal\":\"$launch\"}"
+  want="/deploy/pilot-cert/ansible/custody.yml -e {\"cert_instance_id\":\"i-0123456789abcdef0\",\"custody_image\":\"$image\",\"custody_journal\":\"$launch\",\"custody_restore\":{\"backup_sha256\":\"$backup_sha\",\"evidence_sha256\":\"$evidence_sha\"}}"
   line="$(grep '^ansible-playbook ' "$fake/log" || true)"
   [ "$(grep -c . <<<"$line")" = 1 ] && [[ "$line" == *"$want${flags:+ $flags}" ]] \
     || { cat "$fake/log"; echo "FAIL W10: play.sh custody $flags did not run custody.yml with the instance, the image by digest under the module's repository and the inventory's launch hash" >&2; exit 1; }
@@ -375,6 +382,36 @@ for extra in "custody" "custody sha256:abc" "custody $(printf 'a%.0s' {1..64})" 
   { [ "$rc" = 2 ] && grep -qF "usage: deploy/pilot-cert/play.sh <commit> [--check]" "$fake/out"; } || { cat "$fake/out"; echo "FAIL W10: play.sh $extra exited $rc without its usage, not 2" >&2; exit 1; }
   if grep -q . "$fake/log"; then cat "$fake/log"; echo "FAIL W10: play.sh $extra acted before it refused the argument" >&2; exit 1; fi
 done
+recommit() { git -C "$fake/repo" add -A && git -C "$fake/repo" -c user.name=check -c user.email=check@example.invalid commit -q -m "$1" && commit="$(git -C "$fake/repo" rev-parse HEAD)"; }
+refused_restore() {
+  : > "$fake/log"
+  if playing i-0123456789abcdef0 "$good" custody "$digest" > "$fake/out" 2>&1; then cat "$fake/out"; echo "FAIL W10: play.sh custody went on with $1" >&2; exit 1; fi
+  grep -qF "$2" "$fake/out" || { cat "$fake/out"; echo "FAIL W10: play.sh custody with $1 did not say $2" >&2; exit 1; }
+  if grep -q '^ssh \|^ansible-playbook \|^aws ssm \|^aws ec2 ' "$fake/log"; then cat "$fake/log"; echo "FAIL W10: play.sh custody with $1 called the instance or EC2" >&2; exit 1; fi
+}
+rm "$fake/repo/deploy/pilot-cert/evidence/testnet4-restore.json"
+recommit "before the drill"
+refused_restore "no restore evidence (before the drill)" "deploy/pilot-cert/evidence/testnet4-restore.json"
+restored restore-verified fbx-pilot-testnet4 "$(printf 'b%.0s' {1..64})" "$evidence_sha"
+recommit "another backup"
+refused_restore "restore evidence for another backup" "is not the SHA-256 of $fake/config/pilot-cert-backup/descriptors.age"
+restored restore-verified fbx-pilot-testnet4 "$backup_sha" "$(printf 'c%.0s' {1..64})"
+recommit "another wallet evidence"
+refused_restore "restore evidence for another wallet evidence" "is not the SHA-256 of deploy/pilot-cert/evidence/testnet4-wallet.json"
+restored recorded fbx-pilot-testnet4 "$backup_sha" "$evidence_sha"
+recommit "not verified"
+refused_restore "restore evidence of another stage" "deploy/pilot-cert/evidence/testnet4-restore.json"
+restored restore-verified fbx-other "$backup_sha" "$evidence_sha"
+recommit "another wallet"
+refused_restore "restore evidence of another wallet" "deploy/pilot-cert/evidence/testnet4-restore.json"
+restored restore-verified fbx-pilot-testnet4 "$backup_sha" "$evidence_sha"
+recommit "verified"
+mv "$fake/config/pilot-cert-backup/descriptors.age" "$fake/config/pilot-cert-backup/descriptors.age.kept"
+refused_restore "no fetched backup" "$fake/config/pilot-cert-backup/descriptors.age"
+mv "$fake/config/pilot-cert-backup/descriptors.age.kept" "$fake/config/pilot-cert-backup/descriptors.age"
+: > "$fake/log"
+playing i-0123456789abcdef0 "$good" custody "$digest" > "$fake/out" 2>&1 || { cat "$fake/out" "$fake/log"; echo "FAIL W10: play.sh custody refused after a verified drill" >&2; exit 1; }
+echo "PASS W10 waits for stage 5: play.sh custody refuses before any EC2 call or session with no restore evidence, restore evidence of another stage or wallet, or whose backup or wallet evidence SHA-256 differs from the fetched backup and deploy/pilot-cert/evidence/testnet4-wallet.json, or with no fetched backup; it goes on after a verified drill and passes both hashes to the play"
 for evidence in '{"launch": ["1d2c", "x"]}' '{"launch": []}' 'not json'; do
   printf '%s\n' "$evidence" > "$fake/repo/deploy/pilot-cert/evidence/cert-artifacts.json"
   git -C "$fake/repo" -c user.name=check -c user.email=check@example.invalid commit -q -a -m evidence
@@ -384,7 +421,7 @@ for evidence in '{"launch": ["1d2c", "x"]}' '{"launch": []}' 'not json'; do
   grep -qF 'deploy/pilot-cert/evidence/cert-artifacts.json' "$fake/out" || { cat "$fake/out"; echo "FAIL W10: play.sh custody did not name the inventory it refused" >&2; exit 1; }
   if grep -q '^ssh \|^ansible-playbook ' "$fake/log"; then cat "$fake/log"; echo "FAIL W10: play.sh custody opened a session with the inventory $evidence" >&2; exit 1; fi
 done
-echo "PASS W10 play.sh custody: play.sh <commit> custody sha256:<digest> [--check] runs custody.yml alone with the module's instance, the image by digest under the module's ECR repository and the one launch hash of deploy/pilot-cert/evidence/cert-artifacts.json; a malformed digest or another argument is its usage (exit 2) before any call; an inventory without exactly one well-formed launch hash is refused before any session"
+echo "PASS W10 play.sh custody: play.sh <commit> custody sha256:<digest> [--check] runs custody.yml alone with the module's instance, the image by digest under the module's ECR repository and the one launch hash of deploy/pilot-cert/evidence/cert-artifacts.json and the restore evidence's two hashes; a malformed digest or another argument is its usage (exit 2) before any call; an inventory without exactly one well-formed launch hash is refused before any session"
 
 python3 -I "$root/check/pilot_cert_play.py"
 python3 -I "$root/check/pilot_custody_compose.py"
