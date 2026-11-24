@@ -351,6 +351,7 @@ echo "PASS N.4 the_play_refuses_the_mainnet_instance_id: play.sh refuses i-011be
 
 python3 -I "$root/check/pilot_cert_play.py"
 python3 -I "$root/check/pilot_custody_compose.py"
+python3 -I "$root/check/cert_artifacts_absent_selftest.py"
 python3 -I "$root/check/pilot_custody_tls.py"
 python3 -I "$root/check/pilot_custody_smoke_selftest.py"
 
