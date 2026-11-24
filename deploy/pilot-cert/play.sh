@@ -51,6 +51,22 @@ if not isinstance(launch, list) or len(launch) != 1 or not isinstance(launch[0],
 print(launch[0])' "$evidence" 2>/dev/null)" || { echo "refused: deploy/pilot-cert/evidence/cert-artifacts.json does not hold exactly one launch hash of 64 hex digits (W6 writes it)" >&2; exit 1; }
 fi
 config="${FBX_PILOT_CONFIG:-$HOME/.config/fbx}"
+if [ "$part" = custody ]; then
+  backup="$config/pilot-cert-backup/descriptors.age"
+  [ -f "$backup" ] || { echo "refused: the fetched backup $backup is missing (W7)" >&2; exit 1; }
+  [ -f "$here/evidence/testnet4-wallet.json" ] || { echo "refused: deploy/pilot-cert/evidence/testnet4-wallet.json is missing (W7)" >&2; exit 1; }
+  restore="$(python3 -I -c 'import json, re, sys
+v = json.load(open(sys.argv[1]))
+if v.get("stage") != "restore-verified" or v.get("wallet") != "fbx-pilot-testnet4":
+    sys.exit(1)
+for k in ("backup_sha256", "evidence_sha256"):
+    if not isinstance(v.get(k), str) or not re.fullmatch("[0-9a-f]{64}", v[k]):
+        sys.exit(1)
+print(v["backup_sha256"], v["evidence_sha256"])' "$here/evidence/testnet4-restore.json" 2>/dev/null)" || { echo "refused: deploy/pilot-cert/evidence/testnet4-restore.json is not a restore-verified record of the wallet fbx-pilot-testnet4 with both hashes; W10 waits for stage 5, the restore drill (W8)" >&2; exit 1; }
+  read -r restore_backup restore_evidence <<<"$restore"
+  [ "$(sha256sum "$backup" | cut -d' ' -f1)" = "$restore_backup" ] || { echo "refused: the restore evidence's backup_sha256 $restore_backup is not the SHA-256 of $backup; run the drill on this backup" >&2; exit 1; }
+  [ "$(sha256sum "$here/evidence/testnet4-wallet.json" | cut -d' ' -f1)" = "$restore_evidence" ] || { echo "refused: the restore evidence's evidence_sha256 $restore_evidence is not the SHA-256 of deploy/pilot-cert/evidence/testnet4-wallet.json" >&2; exit 1; }
+fi
 region="$(bash "$here/tf.sh" output -raw region)"
 instance="$(bash "$here/tf.sh" output -raw cert_custody_instance_id)"
 volume="$(bash "$here/tf.sh" output -raw data_volume_id)"
@@ -80,7 +96,7 @@ for variable in AWS_PROFILE AWS_REGION AWS_DEFAULT_REGION AWS_CONFIG_FILE AWS_SH
 done
 if [ "$part" = custody ]; then
   playbook="$here/ansible/custody.yml"
-  extra="{\"cert_instance_id\":\"$instance\",\"custody_image\":\"$repository@$digest\",\"custody_journal\":\"$journal\"}"
+  extra="{\"cert_instance_id\":\"$instance\",\"custody_image\":\"$repository@$digest\",\"custody_journal\":\"$journal\",\"custody_restore\":{\"backup_sha256\":\"$restore_backup\",\"evidence_sha256\":\"$restore_evidence\"}}"
 else
   playbook="$here/ansible/node.yml"
   extra="{\"data_volume_id\":\"$volume\",\"cert_instance_id\":\"$instance\"}"

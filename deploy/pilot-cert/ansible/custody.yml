@@ -44,6 +44,43 @@
         fail_msg: "refused before any change: this host's instance metadata names {{ imds_id.content | trim }}, the expected certification instance is {{ cert_instance_id }}, the mainnet instance {{ mainnet_instance_id }} is never a target; the image must be {{ pilot_account }}.dkr.ecr.{{ aws_region }}.amazonaws.com/fbx-custody@sha256:<digest> and the journal 64 hex digits"
       tags: [always]
 
+    - name: The restore drill's hashes are given (W10 waits for stage 5)
+      ansible.builtin.assert:
+        that:
+          - custody_restore is defined
+          - custody_restore is mapping
+          - custody_restore.backup_sha256 | default('') is match('^[0-9a-f]{64}$')
+          - custody_restore.evidence_sha256 | default('') is match('^[0-9a-f]{64}$')
+        fail_msg: "refused before any change: custody_restore must give the restore drill's backup_sha256 and evidence_sha256 (play.sh takes them from deploy/pilot-cert/evidence/testnet4-restore.json)"
+      tags: [always]
+
+    - name: This host's wallet stages
+      ansible.builtin.slurp:
+        src: "{{ node_mount }}/fbx-wallet-stages.jsonl"
+      register: wallet_stages
+      tags: [always]
+
+    - name: This host's wallet backup
+      ansible.builtin.stat:
+        path: "{{ node_mount }}/backup/descriptors.age"
+        follow: false
+        checksum_algorithm: sha256
+      register: wallet_backup
+      tags: [always]
+
+    - name: This host's wallet stages hold all five with the restore drill's hashes, and its backup has that SHA-256
+      vars:
+        stages: "{{ (wallet_stages.content | b64decode).splitlines() | map('from_json') | list }}"
+      ansible.builtin.assert:
+        that:
+          - stages | map(attribute='stage') | list == ['intent', 'created', 'labelled', 'recorded', 'backed_up']
+          - stages[3].evidence_sha256 == custody_restore.evidence_sha256
+          - stages[4].sha256 == custody_restore.backup_sha256
+          - wallet_backup.stat.exists and wallet_backup.stat.isreg
+          - wallet_backup.stat.checksum == custody_restore.backup_sha256
+        fail_msg: "refused before any change: this host's wallet stages or backup are not the ones the restore drill verified (backup {{ custody_restore.backup_sha256 }}, evidence {{ custody_restore.evidence_sha256 }})"
+      tags: [always]
+
     - name: The node's user, whose group reads the cookie, is there (the node play made it)
       ansible.builtin.getent:
         database: group

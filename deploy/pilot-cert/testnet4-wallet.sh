@@ -3,12 +3,13 @@ set -euo pipefail
 shopt -s inherit_errexit
 umask 077
 usage="usage: testnet4-wallet.sh create <aws> <region> <parameter> <age recipient>
-       testnet4-wallet.sh restore <descriptors.age> <age identity> <evidence.json>"
+       testnet4-wallet.sh restore <descriptors.age> <age identity> <evidence.json> <restore.json>"
 wallet=fbx-pilot-testnet4
 datadir=/srv/bitcoin-testnet4
 stages="$datadir/fbx-wallet-stages.jsonl"
 evidence="$datadir/fbx-wallet-evidence.json"
 backup="$datadir/backup/descriptors.age"
+pending="$backup.new"
 receive_count=20
 
 stop() {
@@ -141,36 +142,53 @@ with open(out + ".tmp", "w") as f:
     record "{\"stage\":\"recorded\",\"evidence_sha256\":\"$(sha256sum "$evidence" | cut -d' ' -f1)\"}"
     done_stages="$done_stages recorded"
   fi
+  [ -f "$evidence" ] && [ ! -L "$evidence" ] || stop "the journaled evidence $evidence is missing"
+  [ "$(sha256sum "$evidence" | cut -d' ' -f1)" = "$(field recorded evidence_sha256)" ] || stop "the evidence $evidence differs from its journaled SHA-256"
 
   if ! journaled backed_up; then
+    [ ! -e "$backup" ] && [ ! -L "$backup" ] || stop "a backup that the journal does not hold is at $backup; it is never overwritten"
     install -d -m 0700 "$(dirname "$backup")"
-    local tmp
-    tmp="$(mktemp "$(dirname "$backup")/.descriptors.XXXXXX")"
-    trap '"${w[@]}" walletlock > /dev/null 2>&1; rm -f "$tmp"' EXIT
+    rm -f "$pending"
+    trap '"${w[@]}" walletlock > /dev/null 2>&1' EXIT
     printf '%s\n' "$pass" | "${w[@]}" -stdinwalletpassphrase walletpassphrase 30 > /dev/null
-    "${w[@]}" listdescriptors true 2> /dev/null | age -r "$recipient" -o "$tmp"
+    "${w[@]}" listdescriptors true 2> /dev/null | age -r "$recipient" -o "$pending"
     "${w[@]}" walletlock > /dev/null
-    [ "$(head -c 21 "$tmp")" = "age-encryption.org/v1" ] || stop "the backup does not begin age-encryption.org/v1"
-    chmod 0400 "$tmp"
-    mv -f "$tmp" "$backup"
     trap - EXIT
-    record "{\"stage\":\"backed_up\",\"sha256\":\"$(sha256sum "$backup" | cut -d' ' -f1)\"}"
+    [ "$(head -c 21 "$pending")" = "age-encryption.org/v1" ] || stop "the backup does not begin age-encryption.org/v1"
+    chmod 0400 "$pending"
+    sync "$pending"
+    record "{\"stage\":\"backed_up\",\"sha256\":\"$(sha256sum "$pending" | cut -d' ' -f1)\",\"recipient\":\"$recipient\"}"
   fi
+  [ "$(field backed_up recipient)" = "$recipient" ] || stop "the backup was made for the recipient $(field backed_up recipient), not $recipient"
+  local want
+  want="$(field backed_up sha256)"
+  if [ ! -e "$backup" ] && [ ! -L "$backup" ] && [ -f "$pending" ] && [ ! -L "$pending" ] && [ "$(sha256sum "$pending" | cut -d' ' -f1)" = "$want" ]; then
+    mv "$pending" "$backup"
+    sync "$(dirname "$backup")"
+  fi
+  [ -f "$backup" ] && [ ! -L "$backup" ] || stop "the journaled backup $backup is missing"
+  [ "$(sha256sum "$backup" | cut -d' ' -f1)" = "$want" ] || stop "the backup $backup differs from its journaled SHA-256"
   [ "$("${w[@]}" getwalletinfo | json 'print(v.get("unlocked_until"))')" = 0 ] || stop "the wallet is not locked at the end"
   echo "the wallet $wallet is created, labelled, recorded and backed up, and locked"
 }
 
 restore() {
-  local ciphertext="$1" identity="$2" record="$3"
-  for tool in age bitcoind bitcoin-cli python3; do command -v "$tool" > /dev/null || stop "$tool is required"; done
+  local ciphertext="$1" identity="$2" record="$3" out="$4"
+  for tool in age bitcoind bitcoin-cli python3 sha256sum stat; do command -v "$tool" > /dev/null || stop "$tool is required"; done
   for path in "$ciphertext" "$identity" "$record"; do [ -f "$path" ] || stop "$path is missing"; done
-  local port
+  local port memory kind
   chain="$(json 'print(v["chain"])' < "$record")"
   [[ "$chain" =~ ^(testnet4|regtest)$ ]] || stop "the evidence's chain is '$chain', not testnet4 or regtest"
+  memory="${XDG_RUNTIME_DIR:-/dev/shm}"
+  [ -d "$memory" ] || stop "the memory folder $memory is missing; set XDG_RUNTIME_DIR to a tmpfs folder"
+  kind="$(stat -f -c %T "$memory")"
+  [[ "$kind" =~ ^(tmpfs|ramfs)$ ]] || stop "$memory is on $kind, not memory-backed (tmpfs or ramfs); the throwaway wallet must not reach a disk"
   port="$(python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
-  work="$(mktemp -d)"
+  work="$(mktemp -d -p "$memory" fbx-restore.XXXXXX)"
   rcli=(bitcoin-cli "-datadir=$work" "-chain=$chain" "-rpcport=$port")
   trap '"${rcli[@]}" stop > /dev/null 2>&1; for _ in $(seq 1 60); do [ -e "$work/bitcoind.pid" ] || [ -e "$work/$chain/bitcoind.pid" ] || break; sleep 1; done; rm -rf "$work"' EXIT
+  kind="$(stat -f -c %T "$work")"
+  [[ "$kind" =~ ^(tmpfs|ramfs)$ ]] || stop "$work is on $kind, not memory-backed (tmpfs or ramfs)"
   bitcoind "-datadir=$work" "-chain=$chain" -connect=0 -listen=0 -server=1 "-rpcport=$port" -rpcbind=127.0.0.1 -rpcallowip=127.0.0.1 -daemonwait > /dev/null
   "${rcli[@]}" -rpcwait -rpcwaittimeout=120 -named createwallet wallet_name=fbx-restore blank=true > /dev/null
   age -d -i "$identity" "$ciphertext" | python3 -I -c 'import json, sys
@@ -188,19 +206,33 @@ if not v or not all(r.get("success") for r in v):
 print("imported %d descriptors" % len(v))' || stop "the backup did not import"
   local public
   public="$("${rcli[@]}" -rpcwallet=fbx-restore listdescriptors false)"
-  printf '%s' "$public" | python3 -I -c 'import json, subprocess, sys
-got = sorted(d["desc"] for d in json.load(sys.stdin)["descriptors"])
-record = json.load(open(sys.argv[1]))
-cli = sys.argv[2:]
+  printf '%s' "$public" | python3 -I -c 'import hashlib, json, os, subprocess, sys
+descriptors = json.load(sys.stdin)["descriptors"]
+got = sorted(d["desc"] for d in descriptors)
+evidence, ciphertext, out = sys.argv[1:4]
+raw = open(evidence, "rb").read()
+record = json.loads(raw)
+cli = sys.argv[4:]
 if got != record["descriptors"]:
     sys.exit("the restored public descriptors differ from the live wallet")
-for address in [record["house_address"]] + record["receive_addresses"]:
-    info = json.loads(subprocess.run(cli + ["getaddressinfo", address], capture_output=True, text=True, check=True).stdout)
-    if info.get("ismine") is not True:
-        sys.exit("the restored wallet does not own " + address)
-if len(record["receive_addresses"]) != 20:
-    sys.exit("the evidence holds %d receive addresses, not 20" % len(record["receive_addresses"]))
-print("restore-verified: %d descriptors equal, the house address and 20 receive addresses are the restored wallet" % len(got))' "$record" "${rcli[@]}" -rpcwallet=fbx-restore ||
+info = json.loads(subprocess.run(cli + ["getaddressinfo", record["house_address"]], capture_output=True, text=True, check=True).stdout)
+if info.get("ismine") is not True:
+    sys.exit("the restored wallet does not own " + record["house_address"])
+receive = [d["desc"] for d in descriptors if d.get("active") and not d.get("internal") and d["desc"].startswith("wpkh(")]
+if len(receive) != 1:
+    sys.exit("the restored wallet has %d active bech32 receive descriptors, not 1" % len(receive))
+derived = json.loads(subprocess.run(cli + ["deriveaddresses", receive[0], "[0,19]"], capture_output=True, text=True, check=True).stdout)
+if len(derived) != 20 or derived != record["receive_addresses"]:
+    sys.exit("the restored wallet'"'"'s receive addresses 0-19 differ from the evidence'"'"'s ordered list")
+proof = {"stage": "restore-verified", "wallet": record["wallet"], "chain": record["chain"],
+         "backup_sha256": hashlib.sha256(open(ciphertext, "rb").read()).hexdigest(),
+         "evidence_sha256": hashlib.sha256(raw).hexdigest(), "descriptor_checksums": record["descriptor_checksums"],
+         "house_address": record["house_address"]}
+with open(out + ".tmp", "w") as f:
+    json.dump(proof, f, indent=1, sort_keys=True)
+    f.write("\n")
+os.replace(out + ".tmp", out)
+print("restore-verified: %d descriptors equal, the house address is the restored wallet'"'"'s, its receive addresses 0-19 equal the evidence'"'"'s in order; recorded %s" % (len(got), out))' "$record" "$ciphertext" "$out" "${rcli[@]}" -rpcwallet=fbx-restore ||
     stop "the restored wallet is not the live wallet"
 }
 
@@ -211,8 +243,8 @@ case "${1:-}" in
     create "$2" "$3" "$4" "$5"
     ;;
   restore)
-    [ "$#" = 4 ] || { echo "$usage" >&2; exit 2; }
-    restore "$2" "$3" "$4"
+    [ "$#" = 5 ] || { echo "$usage" >&2; exit 2; }
+    restore "$2" "$3" "$4" "$5"
     ;;
   *) echo "$usage" >&2; exit 2 ;;
 esac
