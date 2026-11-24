@@ -1330,29 +1330,25 @@ def session_switched(t):
         b.heading(page, "Trading")
 
 
-def switch_to_b(t, other):
-    sign_out(other)
-    sign_in_again(other, t.b.creds)
-    b.heading(other, "Trading")
-    if b.session(other)["account"] != t.b.account:
-        b.fail("the second tab did not sign in as the other account")
-
-
 def btc_of(page):
     return {k: v for k, v in page.request.get("/v1/balance").json().items() if k.startswith("btc_")}
+
+
+def session_of(t, cookies):
+    names = sorted(c["name"] for c in t.ctx.cookies())
+    if names != sorted(c["name"] for c in cookies):
+        b.fail(f"the session cookies {names} are not the ones being swapped in {sorted(c['name'] for c in cookies)}")
+    t.ctx.add_cookies(cookies)
 
 
 def switched_mid_send(t, how):
     page = t.page
     pace(t, 2)
-    other = t.ctx.new_page()
-    reads = re.compile(r".*/v1/.*")
-    blind = lambda route: route.abort() if route.request.method == "GET" and not route.request.url.endswith("/v1/session") else route.continue_()
     csrf_fail = lambda route: route.fulfill(status=403, content_type="application/json", body=json.dumps({"code": "csrf", "message": "csrf"}))
+    own = t.ctx.cookies()
     try:
-        other.goto("/")
-        b.heading(other, "Trading")
         before, made_a = len(posts(t)), len(listed(page))
+        balance_b, made_b = btc_of(t.b.page), len(listed(t.b.page))
         confirm(page, DESTS[2], "0.0002")
         page.evaluate("window.__holdSendKind('write')")
         send(page).click()
@@ -1363,21 +1359,20 @@ def switched_mid_send(t, how):
             page.evaluate("(() => { const go = window.__releaseSend; window.__holdSendKind('session'); go(); })()")
             b.until(page, "window.__sendHeld > 0")
             page.unroute(POST)
-        page.route(reads, blind)
-        switch_to_b(t, other)
-        page.unroute(reads)
-        balance_b, made_b = btc_of(other), len(listed(other))
+        session_of(t, t.b.ctx.cookies())
+        if b.session(page)["account"] != t.b.account:
+            b.fail("the shared session did not switch to the other account")
         if how == "header":
-            fresh = b.session(other)["csrf"]
+            fresh = b.session(page)["csrf"]
             page.route(POST, lambda route: route.continue_(headers={**route.request.all_headers(), "x-csrf-token": fresh}))
         with page.expect_response(lambda r: r.url.endswith("/v1/session") or r.url == POST) as first:
             page.evaluate("window.__releaseSend()")
         first.value.finished()
         expect(page.get_by_role("heading", name="Sign in", exact=True)).to_be_visible()
-        until_locks(other, 0, 0)
+        until_locks(page, 0, 0)
         sent = [(r.method, json.loads(r.post_data)) for r in posts(t)[before:]]
         answers = [a[2] for a in t.run.answers if a[0] == "POST" and a[1] == POST][-len(sent):] if sent else []
-        after_b, now_b = btc_of(other), len(listed(other))
+        after_b, now_b = btc_of(t.b.page), len(listed(t.b.page))
         want = [("POST", bound(stored, t.account))]
         if how == "header" and answers != [409]:
             b.fail(f"a withdrawal sent with the other account's session and its own expect_account answered {answers}, not 409 account")
@@ -1387,8 +1382,8 @@ def switched_mid_send(t, how):
         expect(page.get_by_text("your session ended; sign in again", exact=True)).to_be_visible()
         if intent(page, t.account) != stored:
             b.fail(f"a session switched {how} changed the intent from {stored} to {intent(page, t.account)}")
-        sign_out(other)
-        sign_in_again(page, t.creds)
+        session_of(t, own)
+        page.reload()
         b.heading(page, "Trading")
         if len(listed(page)) != made_a:
             b.fail(f"a session switched {how} made a withdrawal under the signed-in account")
@@ -1397,16 +1392,11 @@ def switched_mid_send(t, how):
         taken(t, page, check_button(page))
         expect(check_button(page)).to_have_count(0, timeout=90_000)
     finally:
-        page.unroute(reads)
         page.unroute(POST)
         page.evaluate("window.__holdSend = null; window.__releaseSend()")
-        if other.get_by_role("heading", name="Trading", exact=True).count():
-            sign_out(other)
-        other.close()
+        t.ctx.add_cookies(own)
         if not page.get_by_role("heading", name="Trading", exact=True).count():
             page.reload()
-            if page.get_by_role("heading", name="Sign in", exact=True).count():
-                sign_in_again(page, t.creds)
             b.heading(page, "Trading")
 
 
@@ -1482,39 +1472,36 @@ def storage_unreadable(t):
 
 def other_history_same_id(t):
     page = t.page
-    pace(t, 2)
+    pace(t, 1)
     stored = lost_intent(t, page, DESTS[4], "0.0001")
-    other = t.ctx.new_page()
-    made = None
-    reads = re.compile(r".*/v1/.*")
-    blind = lambda route: route.abort() if route.request.method == "GET" and not route.request.url.endswith("/v1/session") else route.continue_()
+    theirs = types.SimpleNamespace(ctx=t.b.ctx, page=t.b.page)
+    pace(theirs, 2)
+    made = direct(t.b.page, {"to": DESTS[5], "amount": "0.0001", "client_id": stored["client_id"]})
+    if made.status != 201:
+        b.fail(f"the other account's withdrawal with the same client_id answered {made.status}: {made.text()}")
+    own = t.ctx.cookies()
+    seen = []
+    watch = lambda r: seen.append(r) if r.request.method == "GET" and WITHDRAWALS.match(r.url) else None
+    page.on("response", watch)
     try:
-        other.goto("/")
-        b.heading(other, "Trading")
-        page.route(reads, blind)
-        try:
-            switch_to_b(t, other)
-        finally:
-            page.unroute(reads)
-        made = direct(other, {"to": DESTS[5], "amount": "0.0001", "client_id": stored["client_id"]})
-        if made.status != 201:
-            b.fail(f"the other account's withdrawal with the same client_id answered {made.status}: {made.text()}")
-        if page.get_by_role("heading", name="Trading", exact=True).count():
-            read_withdrawals(page, 2)
+        session_of(t, t.b.ctx.cookies())
+        deadline = time.monotonic() + 30
+        while not any(r.status == 200 and (v := r.json()).get("account") == t.b.account
+                      and any(w.get("client_id") == stored["client_id"] for w in v.get("withdrawals", [])) for r in seen):
+            if time.monotonic() > deadline:
+                b.fail(f"the page read no withdrawals history of the other account with client_id {stored['client_id']}: "
+                       f"{[r.status for r in seen]}")
+            page.wait_for_timeout(50)
         expect(page.get_by_role("heading", name="Sign in", exact=True)).to_be_visible()
         if intent(page, t.account) != stored:
             b.fail(f"another account's history with client_id {stored['client_id']} changed the intent to {intent(page, t.account)}")
     finally:
-        if made is not None and made.status == 201:
-            back = direct_cancel(other, made.json()["id"])
-            if back.status != 200:
-                b.fail(f"cancelling the other account's withdrawal answered {back.status}: {back.text()}")
-        if other.get_by_role("heading", name="Trading", exact=True).count():
-            sign_out(other)
-        other.close()
+        page.remove_listener("response", watch)
+        t.ctx.add_cookies(own)
+        back = direct_cancel(t.b.page, made.json()["id"])
+        if back.status != 200:
+            b.fail(f"cancelling the other account's withdrawal answered {back.status}: {back.text()}")
     page.reload()
-    if page.get_by_role("heading", name="Sign in", exact=True).count():
-        sign_in_again(page, t.creds)
     b.heading(page, "Trading")
     expect(says(page, unknown("0.0001", DESTS[4]))).to_be_visible()
     pace(t, 1)
