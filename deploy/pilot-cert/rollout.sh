@@ -2,8 +2,8 @@
 set -euo pipefail
 shopt -s inherit_errexit
 umask 077
-for tool in aws base64 cut date grep mktemp openssl python3 sha256sum ssh stat; do command -v "$tool" >/dev/null || { echo "$tool is required" >&2; exit 1; }; done
-usage="usage: deploy/pilot-cert/rollout.sh <rollout id> W4 <commit> | W5 | W6 <commit> | W7 | W8 | W9 | W10 <commit> sha256:<digest> | rollback"
+for tool in aws base64 cut date grep mktemp openssl python3 sha256sum ssh stat sync; do command -v "$tool" >/dev/null || { echo "$tool is required" >&2; exit 1; }; done
+usage="usage: deploy/pilot-cert/rollout.sh <rollout id> W4 <commit> | W5 | W6 <commit> | W7 | W8 | W9 | W10 <commit> sha256:<digest> | rollback | clean"
 id="${1:?$usage}"
 step="${2:?$usage}"
 shift 2
@@ -11,7 +11,7 @@ shift 2
 case "$step" in
   W4 | W6) [ "$#" = 1 ] && [[ "$1" =~ ^[0-9a-f]{40}$ ]] || { echo "$usage" >&2; exit 2; } ;;
   W10) [ "$#" = 2 ] && [[ "$1" =~ ^[0-9a-f]{40}$ ]] && [[ "$2" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "$usage" >&2; exit 2; } ;;
-  W5 | W7 | W8 | W9 | rollback) [ "$#" = 0 ] || { echo "$usage" >&2; exit 2; } ;;
+  W5 | W7 | W8 | W9 | rollback | clean) [ "$#" = 0 ] || { echo "$usage" >&2; exit 2; } ;;
   W0 | W1 | W2 | W3 | W11) echo "$step is not this script's: it covers W4-W10 and their rollback R10-R4; plan 1zb section 7 runs $step by hand until slice 7" >&2; exit 2 ;;
   *) echo "$usage" >&2; exit 2 ;;
 esac
@@ -34,39 +34,41 @@ chmod 600 "$record"
 
 tls=/etc/fbx-custody/tls
 xtls=/opt/fbx/state/secrets/tls
+python3 -I - "$record" "$id" <<'PY' || exit 1
+import json, sys
+path, rollout = sys.argv[1:3]
+try:
+    text = open(path).read()
+except OSError as e:
+    sys.exit(f"FAIL: {path} cannot be read ({e}); the journal cannot say what this rollout did; stopped for the operator")
+for n, line in enumerate(text.split("\n"), 1):
+    if line == "" and n == len(text.split("\n")):
+        continue
+    try:
+        v = json.loads(line)
+    except ValueError:
+        v = None
+    if not isinstance(v, dict) or v.get("rollout") != rollout or not isinstance(v.get("step"), str) or not isinstance(v.get("event"), str):
+        sys.exit(f"FAIL: line {n} of {path} is not a whole record of rollout {rollout}; the journal cannot say what this rollout did; stopped for the operator")
+PY
 manifest() {
-  case "$1" in
-    W4)
-      printf 'cert\tunit\t%s\n' fbx-node-measure-testnet4.timer bitcoind-testnet4.service 'srv-bitcoin\x2dtestnet4.mount' chrony.service amazon-cloudwatch-agent.service
-      printf 'cert\tfile\t%s\n' /etc/chrony/chrony.conf /etc/ssh/sshd_config.d/10-fbx.conf '/etc/systemd/system/srv-bitcoin\x2dtestnet4.mount' \
-        /etc/systemd/system/bitcoind-testnet4.service /etc/systemd/system/fbx-node-measure-testnet4.service /etc/systemd/system/fbx-node-measure-testnet4.timer \
-        /opt/fbx/verify.py /opt/fbx/bitcoin_install.py /usr/local/lib/fbx/node_measure.py /usr/local/lib/fbx/testnet4-wallet.sh \
-        /opt/aws/amazon-cloudwatch-agent/etc/fbx-node.json
-      ;;
-    W5)
-      printf 'cert\tsecret\t%s\n' "$tls/client.key"
-      printf 'cert\tfile\t%s\n' "$tls/client.pem" "$tls/server-ca.pem"
-      printf 'exchange\tsecret\t%s\n' "$xtls/internal.key"
-      printf 'exchange\tfile\t%s\n' "$xtls/internal.pem" "$xtls/custody-ca.pem" "$xtls/operator-ca.pem"
-      ;;
-    W6)
-      printf 'exchange\tunit\t%s\n' fbx-pilot.service
-      printf 'exchange\tsecret\t%s\n' "$xtls/internal.key"
-      printf 'exchange\tfile\t%s\n' /opt/fbx/custody.env /etc/systemd/system/fbx-pilot.service.d/custody-listeners.conf /opt/fbx/deploy/compose.pilot-custody.yaml \
-        "$xtls/internal.pem" "$xtls/custody-ca.pem" "$xtls/operator-ca.pem"
-      ;;
-    W10)
-      printf 'cert\tunit\t%s\n' fbx-custody-health.timer fbx-custody-passphrase.timer fbx-custody.service
-      printf 'cert\tsecret\t%s\n' "$tls/client.key"
-      printf 'cert\tfile\t%s\n' "$tls/client.pem" "$tls/server-ca.pem" /etc/fbx-custody/service.env /etc/systemd/system/fbx-custody.service \
-        /etc/systemd/system/fbx-custody-health.service /etc/systemd/system/fbx-custody-health.timer \
-        /etc/systemd/system/fbx-custody-passphrase.service /etc/systemd/system/fbx-custody-passphrase.timer \
-        /usr/local/lib/fbx/custody-passphrase /usr/local/lib/fbx/custody-health /opt/aws/amazon-cloudwatch-agent/etc/fbx-custody.json
-      ;;
-  esac
+  python3 -I - "$here/rollout-host.py" "$@" <<'PY'
+import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location("rollout_host", sys.argv[1])
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+step = m.MANIFEST.get(sys.argv[2], {})
+if len(sys.argv) == 3:
+    print(" ".join(step))
+else:
+    print(json.dumps([[k, p] for k, p in step.get(sys.argv[3], [])]) if sys.argv[3] != "all" else json.dumps([[h, k, p] for h, o in step.items() for k, p in o]))
+PY
 }
 
-note() { printf '{"rollout":"%s","step":"%s","event":"%s","time":"%s"%s}\n' "$id" "$1" "$2" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${3:-}" >> "$record"; }
+note() {
+  printf '{"rollout":"%s","step":"%s","event":"%s","time":"%s"%s}\n' "$id" "$1" "$2" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${3:-}" >> "$record"
+  sync "$record" "$config"
+}
 began() { grep -qF "\"step\":\"$1\",\"event\":\"begin\"" "$record"; }
 query() {
   python3 -I - "$record" "$@" <<'PY'
@@ -124,39 +126,79 @@ on() {
   esac
 }
 host_py() {
-  local host="$1" request="$2"
-  { cat "$here/rollout-host.py"; printf '\nmain(json.loads(%s))\n' "$(python3 -I -c 'import sys; print(repr(sys.argv[1]))' "$request")"; } | on "$host" sudo -n python3 -I -
+  local host="$1" request="$2" journal="${3:-}"
+  {
+    cat "$here/rollout-host.py"
+    python3 -I -c 'import json, sys
+r = json.loads(sys.argv[1])
+if len(sys.argv) > 2:
+    r["journal"] = open(sys.argv[2]).read()
+print("\nmain(json.loads(%r))" % json.dumps(r))' "$request" ${journal:+"$journal"}
+  } | on "$host" sudo -n python3 -I -
+}
+objects_are() {
+  python3 -I -c 'import json, sys
+v = json.loads(sys.argv[1])
+if not isinstance(v, list) or [[o.get("kind"), o.get("path")] for o in v] != json.loads(sys.argv[2]):
+    sys.exit("the host answered for other objects than the step names")
+print(json.dumps(v, sort_keys=True, separators=(",", ":")))' "$1" "$2"
 }
 snapshot() {
-  local s="$1" host objects out
-  for host in $(manifest "$s" | cut -f1 | sort -u); do
-    if query "$s" prior objects "$host" >/dev/null 2>&1; then continue; fi
-    objects="$(manifest "$s" | python3 -I -c 'import json, sys
-h = sys.argv[1]
-print(json.dumps([[k, p] for line in sys.stdin for hh, k, p in [line.rstrip("\n").split("\t")] if hh == h]))' "$host")"
-    out="$(host_py "$host" "{\"mode\":\"snapshot\",\"rollout\":\"$id\",\"step\":\"$s\",\"objects\":$objects}")" || refuse "could not read the prior state on the $host host; nothing written"
-    out="$(python3 -I -c 'import json, sys
-v = json.loads(sys.argv[1])
-want = json.loads(sys.argv[2])
-if not isinstance(v, list) or [[o.get("kind"), o.get("path")] for o in v] != want:
-    sys.exit("the host answered for other objects than the step names")
-print(json.dumps(v, sort_keys=True, separators=(",", ":")))' "$out" "$objects")" || refuse "the $host host's prior state is not the step's objects"
+  local s="$1" host out
+  for host in $(manifest "$s"); do
+    if query "$s" prior objects "$host" >/dev/null; then continue; fi
+    out="$(host_py "$host" "{\"mode\":\"snapshot\",\"rollout\":\"$id\",\"step\":\"$s\",\"host\":\"$host\"}")" || refuse "could not read the prior state on the $host host; nothing written"
+    out="$(objects_are "$out" "$(manifest "$s" "$host")")" || refuse "the $host host's prior state is not the step's objects"
     note "$s" prior ",\"host\":\"$host\",\"objects\":$out"
   done
-  note "$s" intent ",\"makes\":$(manifest "$s" | python3 -I -c 'import json, sys; print(json.dumps([l.rstrip("\n").split("\t") for l in sys.stdin]))')"
+  note "$s" intent ",\"makes\":$(manifest "$s" all)"
+}
+outcome() {
+  local s="$1" host out rc=0
+  for host in $(manifest "$s"); do
+    query "$s" prior objects "$host" >/dev/null || continue
+    if out="$(host_py "$host" "{\"mode\":\"result\",\"rollout\":\"$id\",\"step\":\"$s\",\"host\":\"$host\"}")" && out="$(objects_are "$out" "$(manifest "$s" "$host")")"; then
+      note "$s" result ",\"host\":\"$host\",\"objects\":$out"
+    else
+      echo "FAIL $s: could not read the state $s left on the $host host; a rollback stops on every object that differs from its prior" >&2
+      rc=1
+    fi
+  done
+  return "$rc"
 }
 host_rollback() {
-  local s="$1" host="$2" prior out rc=0
-  if ! prior="$(query "$s" prior objects "$host" 2>/dev/null)"; then echo "  $s: no prior state journaled on the $host host; it wrote nothing there"; return 0; fi
-  if ! grep -qF "\"step\":\"$s\",\"event\":\"end\"" "$record"; then echo "  $s began and has no end line: a crash mid-write; every object it may touch is journaled, so each goes back to its prior state"; fi
-  out="$(host_py "$host" "{\"mode\":\"rollback\",\"prior\":$prior}")" || rc=$?
+  local s="$1" host="$2" out rc=0
+  if ! query "$s" prior objects "$host" >/dev/null; then echo "  $s: no prior state journaled on the $host host; it wrote nothing there"; return 0; fi
+  if python3 -I - "$record" "$s" "$step" "$host" <<'PY'
+import json, sys
+path, s, r, host = sys.argv[1:5]
+begun = restored = -1
+for n, line in enumerate(filter(None, open(path).read().split("\n"))):
+    v = json.loads(line)
+    if v.get("step") == s and v.get("event") == "begin":
+        begun = n
+    if v.get("step") == r and v.get("event") == "restored" and v.get("host") == host:
+        restored = n
+sys.exit(0 if restored > begun else 1)
+PY
+  then
+    echo "  $s: the $host host was verified back to its state before $s by an earlier rollback, and $s has not run since"
+    return 0
+  fi
+  if ! grep -qF "\"step\":\"$s\",\"event\":\"result\"" "$record"; then echo "  $s began and has no result line: a crash inside it; an object that differs from its prior stops for the operator"; fi
+  out="$(host_py "$host" "{\"mode\":\"rollback\",\"rollout\":\"$id\",\"step\":\"$s\",\"host\":\"$host\"}" "$record")" || rc=$?
   python3 -I -c 'import json, sys
-v = json.loads(sys.argv[1] or "{}")
+try:
+    v = json.loads(sys.argv[1])
+except ValueError:
+    print("  the host answered: " + sys.argv[1][-800:], file=sys.stderr)
+    sys.exit(0)
 for d in v.get("done", []):
     print("  " + d)
 for u in v.get("unclear", []):
-    print("  stopped for the operator: " + u, file=sys.stderr)' "$out" || true
-  [ "$rc" = 0 ] || refuse "the $host host is not back to its state before $s"
+    print("  stopped for the operator: " + u, file=sys.stderr)' "$out"
+  if [ "$rc" != 0 ]; then refuse "the $host host is not back to its state before $s" || return 1; fi
+  note "$step" restored ",\"host\":\"$host\""
 }
 
 spki_of_csr() { openssl req -in "$1" -noout -pubkey | openssl pkey -pubin -outform DER | sha256sum | cut -d' ' -f1; }
@@ -247,7 +289,7 @@ w6() {
   local commit="$1" custody operator work code launch
   custody="$(query W5 leaf spki_sha256 cert)" || refuse "W5 journaled no custody leaf"
   operator="$(query W5 leaf spki_sha256 local)" || refuse "W5 journaled no operator leaf"
-  FBX_PILOT_DOMAIN="$domain" FBX_PILOT_PHASE=certification bash "$root/deploy/aws/pilot-play.sh" "$commit" "custody_leaf_keys=$custody" "operator_leaf_keys=$operator"
+  FBX_PILOT_DOMAIN="$domain" FBX_PILOT_PHASE=certification bash "$root/deploy/aws/pilot-play.sh" "$commit" overlay=custody "custody_leaf_keys=$custody" "operator_leaf_keys=$operator"
   work="$(mktemp -d)"
   code="$(on cert sudo -n curl -sS -o /dev/stdout -w '\n%{http_code}' --cert "$tls/client.pem" --key "$tls/client.key" --cacert "$tls/server-ca.pem" \
     "https://$server_ip:9443/internal/v1/journal")" || { rm -rf "$work"; refuse "the custody listener did not answer the custody leaf"; }
@@ -310,7 +352,7 @@ w10() {
 }
 
 run() {
-  local fn="$1" rc=0 extra=""
+  local fn="$1" rc=0 made=0 extra=""
   shift
   case "$step" in
     W4 | W6) extra=",\"commit\":\"$1\"" ;;
@@ -318,12 +360,19 @@ run() {
   esac
   note "$step" begin "$extra"
   set +e
-  (
-    set -e
-    if [ -n "$(manifest "$step")" ]; then snapshot "$step"; fi
-    "$fn" "$@"
-  )
-  rc=$?
+  if [ -n "$(manifest "$step")" ]; then
+    ( set -e; snapshot "$step" )
+    rc=$?
+  fi
+  if [ "$rc" = 0 ]; then
+    ( set -e; "$fn" "$@" )
+    rc=$?
+    if [ -n "$(manifest "$step")" ]; then
+      ( set -e; outcome "$step" )
+      made=$?
+      [ "$rc" != 0 ] || rc="$made"
+    fi
+  fi
   set -e
   note "$step" end ",\"exit\":$rc"
   exit "$rc"
@@ -338,7 +387,7 @@ r7() {
 r6() {
   host_rollback W6 exchange
   if [ -e "$here/evidence/cert-artifacts.json" ]; then echo "  kept: deploy/pilot-cert/evidence/cert-artifacts.json (the inventory C.8 reads)"; fi
-  pass "the exchange's custody overlay and its files are as journaled before W6"
+  pass "the exchange's custody overlay files and fbx-pilot.service are as journaled before W6"
 }
 r5() {
   local key pem rc=0
@@ -347,6 +396,11 @@ r5() {
   if grep -qF '"step":"W5","event":"operator"' "$record"; then
     key="$(query W5 operator key)"
     pem="$(query W5 operator pem)"
+    if [ "$key" != "$config/pilot-cert-operator.key" ] || [ "$pem" != "$config/pilot-cert-operator.pem" ]; then
+      refuse "the journal's operator line names $key and $pem, not $config/pilot-cert-operator.key and .pem; nothing removed"
+    fi
+    key="$config/pilot-cert-operator.key"
+    pem="$config/pilot-cert-operator.pem"
     rm -f "$key" "$pem"
     echo "  removed $key and $pem, the operator leaf W5 made"
   fi
@@ -374,6 +428,28 @@ rollback() {
   exit "$failed"
 }
 
+clean() {
+  local host out failed=0
+  python3 -I - "$record" <<'PY' || { echo "FAIL clean: W10 has not ended 0 in this rollout; the backups stay until W10 is accepted" >&2; exit 1; }
+import json, sys
+sys.exit(0 if any(v.get("step") == "W10" and v.get("event") == "end" and v.get("exit") == 0 for v in map(json.loads, filter(None, open(sys.argv[1]).read().split("\n")))) else 1)
+PY
+  for host in cert exchange; do
+    grep -F '"event":"prior"' "$record" | grep -qF "\"host\":\"$host\"" || continue
+    if out="$(host_py "$host" "{\"mode\":\"clean\",\"rollout\":\"$id\",\"host\":\"$host\"}")"; then
+      python3 -I -c 'import json, sys
+for d in json.loads(sys.argv[1]).get("done", []):
+    print("  " + d)' "$out"
+    else
+      echo "FAIL clean: the $host host's backups of rollout $id were not removed" >&2
+      failed=1
+    fi
+  done
+  note clean clean ",\"exit\":$failed"
+  [ "$failed" = 0 ] || exit 1
+  echo "PASS clean: the secret backups of rollout $id are removed from every host it journaled"
+}
+
 case "$step" in
   W4) run w4 "$@" ;;
   W5) run w5 ;;
@@ -383,4 +459,5 @@ case "$step" in
   W9) run w9 ;;
   W10) run w10 "$@" ;;
   rollback) rollback ;;
+  clean) clean ;;
 esac
