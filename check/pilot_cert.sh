@@ -354,6 +354,7 @@ python3 -I "$root/check/pilot_custody_compose.py"
 python3 -I "$root/check/cert_artifacts_absent_selftest.py"
 python3 -I "$root/check/pilot_custody_tls.py"
 python3 -I "$root/check/pilot_custody_smoke_selftest.py"
+python3 -I "$root/check/mainnet_node_readonly_selftest.py"
 
 shellcheck "$cert/tf.sh" "$cert/play.sh" "$cert/cert-ca.sh" "$root/check/pilot_cert.sh" "$root/check/pilot_cert/fence-init"
 echo "PASS: shellcheck deploy/pilot-cert/tf.sh deploy/pilot-cert/play.sh deploy/pilot-cert/cert-ca.sh check/pilot_cert.sh check/pilot_cert/fence-init"

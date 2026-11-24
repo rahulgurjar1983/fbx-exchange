@@ -1,0 +1,100 @@
+import copy
+import json
+import sys
+from datetime import datetime
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+CHECK = ROOT / "check" / "mainnet_node_readonly.py"
+ANSWERS = ROOT / "check" / "fixtures" / "mainnet_node_readonly_answers.json"
+results = []
+
+
+def main():
+    if not CHECK.is_file():
+        sys.exit(f"FAIL: {CHECK.relative_to(ROOT)} is missing")
+    sys.path.insert(0, str(ROOT / "check"))
+    import mainnet_node_readonly as m
+
+    a = json.loads(ANSWERS.read_text())
+    now = datetime.fromisoformat(a["recorded_at"].replace("Z", "+00:00")).timestamp()
+    first = a["filter_log_events"][0]["timestamp"] / 1000
+    since = first - 600
+    passed = f"PASS M.1 {m.NAME}"
+
+    def run(answers=None, at_since=since, at_now=now):
+        answers = answers or a
+        return m.line(m.judge(answers["describe_instances"], answers["describe_volumes"], answers["filter_log_events"],
+                              answers["describe_alarms"], at_since, at_now))
+
+    def changed(edit):
+        answers = copy.deepcopy(a)
+        edit(answers)
+        return run(answers)
+
+    def event(answers, index, **fields):
+        body = json.loads(answers["filter_log_events"][index]["message"])
+        body.update(fields)
+        answers["filter_log_events"][index]["message"] = json.dumps(body)
+
+    def volume(answers, volume_id):
+        return next(v for v in answers["describe_volumes"] if v["VolumeId"] == volume_id)
+
+    launched = datetime.fromisoformat(a["describe_instances"]["LaunchTime"]).timestamp()
+    breaks = {
+        "the_answer_is_the_running_mainnet_instance": [
+            ("another instance's answer", changed(lambda x: x["describe_instances"].update(InstanceId="i-0123456789abcdef0"))),
+            ("a stopped instance", changed(lambda x: x["describe_instances"]["State"].update(Name="stopped"))),
+        ],
+        "launch_time_is_before_the_window": [
+            ("a launch after --since", run(at_since=launched - 1)),
+        ],
+        "both_volumes_keep_their_one_attachment": [
+            ("a volume attached after --since", changed(lambda x: volume(x, m.VOLUMES[0])["Attachments"][0].update(AttachTime="2026-11-24T00:00:00+00:00"))),
+            ("a detached volume", changed(lambda x: volume(x, m.VOLUMES[1])["Attachments"][0].update(State="detached"))),
+            ("a volume on another instance", changed(lambda x: volume(x, m.VOLUMES[1])["Attachments"][0].update(InstanceId="i-0123456789abcdef0"))),
+            ("a volume with two attachments", changed(lambda x: volume(x, m.VOLUMES[0])["Attachments"].append(dict(volume(x, m.VOLUMES[0])["Attachments"][0])))),
+            ("a volume missing from the answer", changed(lambda x: x.update(describe_volumes=[volume(x, m.VOLUMES[0])]))),
+        ],
+        "an_hourly_measure_line_across_the_window": [
+            ("a missing hour", changed(lambda x: x["filter_log_events"].pop(1) and x["filter_log_events"].pop(1))),
+            ("no line near the end", run(at_now=now + m.MEASURE_GAP_S)),
+            ("no line near the start", run(at_since=first - m.MEASURE_GAP_S - 1)),
+            ("no lines", changed(lambda x: x.update(filter_log_events=[]))),
+            ("a line that is not JSON", changed(lambda x: x["filter_log_events"][2].update(message="not json"))),
+        ],
+        "every_line_is_mainnet_and_synced": [
+            ("a testnet4 line", changed(lambda x: event(x, 1, chain="testnet4"))),
+            ("a line in initial block download", changed(lambda x: event(x, 2, initialblockdownload=True))),
+        ],
+        "blocks_rise": [
+            ("blocks falling", changed(lambda x: event(x, 2, blocks=977000))),
+            ("blocks standing still", changed(lambda x: [event(x, i, blocks=977285) for i in range(len(x["filter_log_events"]))])),
+        ],
+        "both_node_alarms_are_ok": [
+            ("an alarm in ALARM", changed(lambda x: x["describe_alarms"][0].update(StateValue="ALARM"))),
+            ("an alarm missing", changed(lambda x: x.update(describe_alarms=x["describe_alarms"][1:]))),
+            ("an alarm with no data", changed(lambda x: x["describe_alarms"][1].update(StateValue="INSUFFICIENT_DATA"))),
+        ],
+    }
+    got = run()
+    results.append(("recorded_answers_pass", [] if got == passed else [f"spike 17's answers give {got!r}, not {passed!r}"]))
+    for name, cases in breaks.items():
+        problems = [f"{what} gives {said!r}, not a FAIL M.1 line" for what, said in cases if not said.startswith("FAIL M.1: ")]
+        results.append((name, problems))
+    if m.parse_time("2026-11-23T18:00:00Z") != m.parse_time("1795456800"):
+        results.append(("since_takes_iso_or_unix", ["--since 2026-11-23T18:00:00Z and 1795456800 differ"]))
+
+    failed = 0
+    for name, problems in results:
+        if problems:
+            failed += 1
+            print(f"FAIL M.1 {name} self-test: {'; '.join(problems)}")
+        else:
+            print(f"PASS M.1 {name} self-test")
+    if failed:
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
