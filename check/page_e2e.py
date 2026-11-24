@@ -88,6 +88,9 @@ def main():
             fail(f"the stack was not taken down: {down.stderr[-2000:]}")
         if rc != 0:
             fail(f"the browser run exited {rc}")
+    funds = subprocess.run([sys.executable, "-I", str(ROOT / "check" / "page_e2e" / "custody_driver_selftest.py")], timeout=3600)
+    if funds.returncode != 0:
+        fail(f"the funds stack's custody driver self-test exited {funds.returncode}")
 
 
 if __name__ == "__main__":
