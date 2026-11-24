@@ -169,6 +169,28 @@ def e6(s, a, passed, p):
     got = s.restart_during(host, 7)
     if (got["side"], got["state"], got["problems"]) != ("before_broadcast", "sending", []) or got["restarted"] is None or host.calls[-1] != start:
         p.append(f"a clean probe gives {got}, calls {host.calls}")
+    class Ticks:
+        def __init__(self):
+            self.n = 0
+
+        def time(self):
+            self.n += 1
+            return self.n
+
+    class Timed(Host):
+        def cert(self, command):
+            if command == start:
+                self.started = s.time.time()
+            return super().cert(command)
+
+    real, s.time = s.time, Ticks()
+    try:
+        host = Timed(a)
+        got = s.restart_during(host, 7)
+    finally:
+        s.time = real
+    if got["restarted"] is None or got["restarted"] > host.started:
+        p.append(f"the restart time {got['restarted']} is after the start call {host.started}: lease lines of the start would be missed")
     host = Host(a, state="completed", answer="mined")
     got = s.restart_during(host, 7)
     said = s.line("E.6", s.restart_send(lines, 1, dict(got, restarted=1990)), tested=got["side"])
