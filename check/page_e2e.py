@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import shutil
@@ -9,6 +10,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 FILES = ["-f", str(ROOT / "deploy" / "compose.yaml"), "-f", str(ROOT / "deploy" / "compose.identity.yaml"),
          "-f", str(ROOT / "check" / "smoke.compose.yaml"), "-f", str(ROOT / "check" / "page_e2e.compose.yaml")]
+FUNDS_FILES = [*FILES, "-f", str(ROOT / "check" / "page_e2e.funds.compose.yaml")]
+FUNDS_LIMIT_SATS = "50000"
+FUNDS_MINIMUM_SATS = "10000"
 
 
 def fail(message):
@@ -45,6 +49,71 @@ def feed_certificates(fixture):
             "-out", str(cert), "-days", "2", "-extfile", str(ext))
     for path in (ca, key, cert):
         os.chmod(path, 0o600)
+
+
+def operator_key():
+    with tempfile.TemporaryDirectory() as d:
+        key = Path(d) / "operator.pem"
+        openssl("genpkey", "-algorithm", "ed25519", "-out", str(key))
+        der = subprocess.run(["openssl", "pkey", "-in", str(key), "-pubout", "-outform", "DER"], capture_output=True,
+                             timeout=60, check=True).stdout
+        return der[-32:].hex()
+
+
+def funds_terms(path):
+    unlimited = {"day": None, "exchange_day": None, "net": None}
+    btc = {"day": FUNDS_LIMIT_SATS, "exchange_day": FUNDS_LIMIT_SATS, "net": FUNDS_LIMIT_SATS}
+    body = {"limits": {"BTC": {"ceiling": "2100000000000000", **btc},
+                       "ETH": {"ceiling": "1000000000000000000000000000", **unlimited},
+                       "TRX": {"ceiling": "1000000000000000000", **unlimited},
+                       "USDT": {"ceiling": "1000000000000000000", "day": "50000000", "exchange_day": "50000000", "net": "50000000"}},
+            "markets": {"BTC-USDT": {"max_lots": 10000, "max_open": 200, "max_price": 10000000000, "max_value": "1000000000000",
+                                     "min_price": 1}},
+            "operators": sorted([operator_key(), operator_key()]),
+            "rails": [{"minimum": FUNDS_MINIMUM_SATS, "rail": "BTC/bitcoin-testnet4", "token": None}]}
+    private(path, json.dumps(body))
+
+
+def custody_certificates(funds):
+    for ca in ("ca", "client-ca"):
+        openssl("req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", str(funds / f"{ca}.key"),
+                "-out", str(funds / f"{ca}.pem"), "-days", "2", "-subj", f"/CN=fbx page check custody {ca}",
+                "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign")
+    for name, usage, names, ca in (("server", "serverAuth", "IP:127.0.0.1,DNS:localhost,DNS:exchange", "ca"),
+                                   ("client", "clientAuth", "DNS:custody", "client-ca")):
+        (funds / f"{name}.ext").write_text(f"subjectAltName={names}\nbasicConstraints=critical,CA:FALSE\nextendedKeyUsage={usage}\n")
+        openssl("req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", str(funds / f"{name}.key"),
+                "-out", str(funds / f"{name}.csr"), "-subj", f"/CN={name}")
+        openssl("x509", "-req", "-in", str(funds / f"{name}.csr"), "-CA", str(funds / f"{ca}.pem"), "-CAkey", str(funds / f"{ca}.key"),
+                "-CAcreateserial", "-out", str(funds / f"{name}.pem"), "-days", "2", "-extfile", str(funds / f"{name}.ext"))
+    public = subprocess.run(["openssl", "x509", "-in", str(funds / "client.pem"), "-pubkey", "-noout"], capture_output=True,
+                            timeout=60, check=True).stdout
+    der = subprocess.run(["openssl", "pkey", "-pubin", "-outform", "DER"], input=public, capture_output=True, timeout=60,
+                         check=True).stdout
+    for path in funds.iterdir():
+        os.chmod(path, 0o600)
+    return hashlib.sha256(der).hexdigest()
+
+
+def funds_fixture(tmp, prefix):
+    for tool in ("docker", "openssl"):
+        if shutil.which(tool) is None:
+            fail(f"{tool} is required")
+    project = f"{prefix}-{os.getpid()}"
+    secrets_dir, fixture, funds = tmp / "secrets", tmp / "fixture", tmp / "funds"
+    fixture.mkdir(mode=0o700)
+    funds.mkdir(mode=0o700)
+    subprocess.run([str(ROOT / "deploy" / "make-secrets.sh"), str(secrets_dir)], check=True, capture_output=True)
+    feed_certificates(fixture)
+    funds_terms(funds / "terms.json")
+    spki = custody_certificates(funds)
+    invites = tmp / "invites"
+    private(invites, "")
+    env = {**os.environ, "FBX_SECRETS": str(secrets_dir), "FBX_ENVIRONMENT": "local",
+           "FBX_UID": str(os.getuid()), "FBX_GID": str(os.getgid()), "FBX_PORT": "", "FBX_MAIL_PORT": "",
+           "FBX_TAG": project, "FBX_PAGE_FIXTURE": str(fixture), "FBX_FUNDS_FIXTURE": str(funds),
+           "FBX_CUSTODY_LEAF_KEYS": spki, "FBX_SMOKE_CHRONYC": str(ROOT / "check" / "fixtures" / "trusted-chronyc")}
+    return project, env, invites, funds
 
 
 def main():
