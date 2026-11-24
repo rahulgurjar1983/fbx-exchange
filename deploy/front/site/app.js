@@ -1126,9 +1126,14 @@
 
   function clearIntent(account, clientId) {
     const now = readIntent(account);
-    if (!now || now.client_id !== clientId) return;
-    localStorage.removeItem(intentKey(account));
-    localStorage.setItem(genKey(account), String(readGen(account) + 1));
+    if (!now || now.client_id !== clientId) return true;
+    try {
+      localStorage.setItem(genKey(account), String(readGen(account) + 1));
+      localStorage.removeItem(intentKey(account));
+    } catch (e) {
+      return false;
+    }
+    return true;
   }
 
   function formView(note, typed) {
@@ -1350,7 +1355,7 @@
         if (s.funds === f) acceptWithdrawals(f, h.r.data);
         const found = h.r.data.withdrawals.find((x) => x && x.client_id === intent.client_id);
         if (found) {
-          clearIntent(mine.account, intent.client_id);
+          if (!clearIntent(mine.account, intent.client_id)) return showIntent(f, "");
           f.w = formView(`Withdrawal requested (number ${String(found.id)}).`);
           renderWithdraw(f);
           return;
@@ -1363,7 +1368,7 @@
     const words = r.status === 429 ? W_REFUSALS.rate
       : typeof code === "string" ? wordFor(W_REFUSALS, code) : errorText(r);
     if (first && r.status >= 400 && r.status < 500 && r.status !== 429) {
-      clearIntent(mine.account, intent.client_id);
+      if (!clearIntent(mine.account, intent.client_id)) return showIntent(f, words);
       f.w = formView(words, intent);
       renderWithdraw(f);
       return;
