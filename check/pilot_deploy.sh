@@ -113,6 +113,7 @@ case "$*" in
   "sts get-caller-identity --query Account --output text") echo "$FAKE_ACCOUNT" ;;
   "ec2 describe-instances "*"--filters"*) echo i-0123456789abcdef0 ;;
   "ec2 describe-instances "*"PublicIpAddress"*) echo 192.0.2.10 ;;
+  "ec2 describe-instances "*"PrivateIpAddress"*) echo "${FAKE_PRIVATE_IP:-172.31.33.120}" ;;
   "ecr get-login-password "*) echo token ;;
   "ecr describe-images "*"--query"*) echo sha256:0000000000000000000000000000000000000000000000000000000000000000 ;;
   "ecr describe-images "*) exit 254 ;;
@@ -127,6 +128,14 @@ printf '%s %s\n' "$(basename "$0")" "$*" >> "$FAKE_LOG"
 exit 0
 FAKE
 done
+cat > "$fake/bin/ansible-playbook" <<'FAKE'
+#!/usr/bin/env bash
+fake="$(cd "$(dirname "$0")/.." && pwd)"
+printf 'ansible-playbook %s\n' "$*" >> "$fake/log"
+printf 'ansible-env %s\n' "$(compgen -e | grep -vx 'PWD\|SHLVL\|_\|OLDPWD' | sort | tr '\n' ' ')" >> "$fake/log"
+printf 'ansible-config %s\n' "${ANSIBLE_CONFIG:-}" >> "$fake/log"
+printf 'ansible-ssh-args %s\n' "${ANSIBLE_SSH_ARGS:-}" >> "$fake/log"
+FAKE
 chmod +x "$fake/bin/"*
 echo 192.0.2.1/32 > "$fake/config/try-host-operator-cidr"
 echo ssh-ed25519 > "$fake/config/try-host-ssh.pub"
@@ -139,6 +148,7 @@ as() { env PATH="$fake/bin:$PATH" FAKE_LOG="$fake/log" FAKE_ACCOUNT="$1" FAKE_HO
 mkdir -p "$fake/repo/deploy/aws/ansible"
 cp "$aws/pilot-tf.sh" "$aws/pilot-play.sh" "$aws/push-images.sh" "$aws/host-key.sh" "$aws/pilot-iam-check.sh" "$fake/repo/deploy/aws/"
 touch "$fake/repo/deploy/aws/ansible/pilot-site.yml" "$fake/repo/deploy/compose.yaml"
+if [ -f "$aws/ansible/ansible.cfg" ]; then cp "$aws/ansible/ansible.cfg" "$fake/repo/deploy/aws/ansible/"; fi
 git -C "$fake/repo" init -q
 git -C "$fake/repo" add -A
 git -C "$fake/repo" -c user.name=check -c user.email=check@example.invalid commit -q -m copy
@@ -208,6 +218,58 @@ for refused in phase=production smtp_file=/tmp/x invites_enforced; do
 done
 echo "PASS: pilot-play.sh passes only the four break variables, invites_enforced, totp_enabled, seal_interval_ms and session_lifespan, and refuses any other before the play"
 echo "PASS: pilot-play.sh pins each image by digest from the pilot account's registry in us-east-1, which it reads from terraform output, with the phase, the test bucket and the build machine's invite and SMTP files"
+
+playing() { as 688090942172 env "$@" FBX_PILOT_DOMAIN=pilot.example.invalid FBX_PILOT_PHASE=certification bash "$copy/pilot-play.sh" "$commit" "${play_args[@]}"; }
+for variable in ANSIBLE_RUN_TAGS=timesync ANSIBLE_SKIP_TAGS=always ANSIBLE_CONFIG=/tmp/other.cfg ANSIBLE_INVENTORY=/tmp/other ANSIBLE_STRATEGY=debug; do
+  : > "$fake/log"
+  play_args=()
+  set +e
+  playing "$variable" > "$fake/out" 2>&1
+  rc=$?
+  set -e
+  { [ "$rc" = 2 ] && grep -qF "${variable%%=*}" "$fake/out"; } || { cat "$fake/out"; echo "FAIL: pilot-play.sh with $variable in its environment exited $rc without naming it, not 2" >&2; exit 1; }
+  if grep -q . "$fake/log"; then cat "$fake/log"; echo "FAIL: pilot-play.sh with $variable in its environment acted before it refused" >&2; exit 1; fi
+done
+: > "$fake/log"
+play_args=()
+playing -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY -u AWS_SESSION_TOKEN -u AWS_REGION -u AWS_DEFAULT_REGION -u AWS_CONFIG_FILE -u AWS_SHARED_CREDENTIALS_FILE \
+  AWS_PROFILE=fbx-pilot AWS_ENDPOINT_URL=http://127.0.0.1:1 PYTHONPATH=/nowhere FBX_PLANTED=1 > "$fake/out" 2>&1 || { cat "$fake/out"; echo "FAIL: pilot-play.sh refused a run with a planted environment" >&2; exit 1; }
+names="$(sed -n 's/^ansible-env //p' "$fake/log")"
+want="ANSIBLE_CONFIG ANSIBLE_PRIVATE_KEY_FILE ANSIBLE_SSH_ARGS AWS_PROFILE HOME LANG PATH "
+[ "$names" = "$want" ] || { cat "$fake/log"; echo "FAIL: ansible-playbook ran with the environment '$names', not $want alone" >&2; exit 1; }
+grep -qxF "ansible-config $copy/ansible/ansible.cfg" "$fake/log" && [ -f "$copy/ansible/ansible.cfg" ] || { cat "$fake/log"; echo "FAIL: pilot-play.sh did not pin ANSIBLE_CONFIG to the repo's deploy/aws/ansible/ansible.cfg" >&2; exit 1; }
+for want in "host_key_checking = True" "pipelining = True"; do
+  grep -qxF "$want" "$copy/ansible/ansible.cfg" || { echo "FAIL: deploy/aws/ansible/ansible.cfg lacks $want" >&2; exit 1; }
+done
+grep -q "^ansible-ssh-args -o UserKnownHostsFile=$fake/config/pilot-known_hosts -o StrictHostKeyChecking=yes " "$fake/log" || { cat "$fake/log"; echo "FAIL: pilot-play.sh did not pass its known hosts file and strict host key checking" >&2; exit 1; }
+if grep -q '^ansible-playbook .*custody_listeners' "$fake/log"; then cat "$fake/log"; echo "FAIL: pilot-play.sh passed custody_listeners with no leaf keys" >&2; exit 1; fi
+echo "PASS: pilot-play.sh refuses a caller environment holding any ANSIBLE_* variable (exit 2) before any call, and runs Ansible with a fixed environment and ANSIBLE_CONFIG pinned to deploy/aws/ansible/ansible.cfg, which holds host key checking and pipelining"
+
+custody="$(printf 'a%.0s' {1..64}),$(printf 'b%.0s' {1..64})"
+operator="$(printf 'c%.0s' {1..64})"
+: > "$fake/log"
+play_args=("custody_leaf_keys=$custody" "operator_leaf_keys=$operator")
+playing > "$fake/out" 2>&1 || { cat "$fake/out"; echo "FAIL: pilot-play.sh refused both leaf-key lists" >&2; exit 1; }
+grep -qxF "aws ec2 describe-instances --region us-east-1 --instance-ids i-0123456789abcdef0 --query Reservations[0].Instances[0].PrivateIpAddress --output text" "$fake/log" \
+  || { cat "$fake/log"; echo "FAIL: pilot-play.sh did not read the exchange host's private address from EC2" >&2; exit 1; }
+grep '^ansible-playbook ' "$fake/log" | grep -qF -- "-e {\"custody_listeners\":{\"private_ip\":\"172.31.33.120\",\"custody_leaf_keys\":\"$custody\",\"operator_leaf_keys\":\"$operator\"}}" \
+  || { cat "$fake/log"; echo "FAIL: pilot-play.sh did not pass custody_listeners with the host's private address and both lists" >&2; exit 1; }
+for refused in "custody_leaf_keys=$custody" "operator_leaf_keys=$operator" "custody_leaf_keys=${custody:1} operator_leaf_keys=$operator" \
+  "custody_leaf_keys=${custody^^} operator_leaf_keys=$operator" "custody_leaf_keys=$custody, operator_leaf_keys=$operator" \
+  "custody_leaf_keys=$custody operator_leaf_keys=$operator invites_enforced=false" "invites_enforced=false custody_leaf_keys=$custody operator_leaf_keys=$operator" \
+  "custody_leaf_keys=$custody custody_leaf_keys=$custody operator_leaf_keys=$operator" "custody_listeners={} custody_leaf_keys=$custody operator_leaf_keys=$operator"; do
+  : > "$fake/log"
+  read -r -a play_args <<<"$refused"
+  if playing > "$fake/out" 2>&1; then cat "$fake/log"; echo "FAIL: pilot-play.sh accepted $refused" >&2; exit 1; fi
+  if grep -q . "$fake/log"; then cat "$fake/log"; echo "FAIL: pilot-play.sh acted before it refused $refused" >&2; exit 1; fi
+done
+: > "$fake/log"
+play_args=("custody_leaf_keys=$custody" "operator_leaf_keys=$operator")
+if playing FAKE_PRIVATE_IP=10.81.1.158 > "$fake/out" 2>&1; then cat "$fake/log"; echo "FAIL: pilot-play.sh accepted an exchange host private address outside 172.31.0.0/16" >&2; exit 1; fi
+grep -qF "10.81.1.158" "$fake/out" || { cat "$fake/out"; echo "FAIL: pilot-play.sh did not name the refused private address" >&2; exit 1; }
+if grep -q '^ansible-playbook ' "$fake/log"; then cat "$fake/log"; echo "FAIL: pilot-play.sh ran the play with a private address outside 172.31.0.0/16" >&2; exit 1; fi
+play_args=()
+echo "PASS: pilot-play.sh is W6's entry: custody_leaf_keys and operator_leaf_keys together, each 64-hex digests, become custody_listeners with the exchange host's private address from EC2; one list alone, a malformed list, a repeat, invites_enforced=false or a raw custody_listeners is refused before any call, and an address outside 172.31.0.0/16 before the play"
 
 : > "$fake/log"
 as 688090942172 bash "$copy/push-images.sh" "$commit" pilot > "$fake/out"

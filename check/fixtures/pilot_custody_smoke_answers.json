@@ -1,0 +1,364 @@
+{
+ "_source": "bitcoin-cli answers: a local Bitcoin Core 30.2 regtest node, wallets custody and funder (spike 16); security groups and the alarm: read-only describe-security-groups of sg-0907e29bfc5fb2cbf and sg-0ea24d29a70adb1f7 and describe-alarms of fbx-pilot-node-disk on 2026-11-24, the operator's /32 replaced by 192.0.2.1/32, the cert group (not yet made) as the mainnet custody group's empty shape under a placeholder id with the planned 9443 rule added, the alarm renamed to the page alarm; rail_state and deposits: the exchange's answer forms (internal_protocol.rs rail_state_answer, http.rs list_deposits) holding spike 16's house address and deposit txid, built by hand since no exchange ran with that wallet (build 2, review round 1); broadcast_side: spike 18's bitcoin-cli exit codes and answers on a local Core 30.2 regtest node for one txid signed (walletprocesspsbt) and not broadcast, then in the mempool, then mined (review round 2)",
+ "broadcast_side": {
+  "in_mempool": {
+   "mempool": [
+    0,
+    "{\"vsize\": 141, \"weight\": 561, \"height\": 101}"
+   ],
+   "wallet": [
+    0,
+    "{\"amount\": 0.00000000, \"fee\": -0.00001410, \"confirmations\": 0}"
+   ]
+  },
+  "mined": {
+   "mempool": [
+    5,
+    "error code: -5\nerror message:\nTransaction not in mempool"
+   ],
+   "wallet": [
+    0,
+    "{\"amount\": 0.00000000, \"fee\": -0.00001410, \"confirmations\": 1}"
+   ]
+  },
+  "not_broadcast": {
+   "mempool": [
+    5,
+    "error code: -5\nerror message:\nTransaction not in mempool"
+   ],
+   "wallet": [
+    5,
+    "error code: -5\nerror message:\nInvalid or non-wallet transaction id"
+   ]
+  },
+  "txid": "356816886f0689d5c6c0e50655c9ad6e6e0ca301fff3492478cacdb812ff062f"
+ },
+ "cert_group": "sg-0c0ffee0c0ffee000",
+ "deposit_address": "bcrt1qvqn8ug34qzxgfl8dj5e0rd4n7cy4hlar74ntnt",
+ "deposits": {
+  "deposits": [
+   {
+    "amount": "0.00020000",
+    "asset": "BTC",
+    "block": {
+     "hash": "758b1fae94066cbd2263a732174925debbac1e41b2efdbee8f10de05db1319f7",
+     "height": 102
+    },
+    "k": 1,
+    "network": "bitcoin-testnet4",
+    "reason": null,
+    "state": "credited",
+    "txid": "1dd7eea05a6f42892d5b699d2fcc4536cdf6a7922c157b756def9c940a6ff234"
+   }
+  ],
+  "next": null,
+  "pending": []
+ },
+ "describe_security_groups": {
+  "SecurityGroups": [
+   {
+    "Description": "fbx pilot exchange: HTTPS and the ACME challenge to all, SSH from the operator",
+    "GroupId": "sg-0907e29bfc5fb2cbf",
+    "GroupName": "fbx-pilot-exchange",
+    "IpPermissions": [
+     {
+      "FromPort": 80,
+      "IpProtocol": "tcp",
+      "IpRanges": [
+       {
+        "CidrIp": "0.0.0.0/0"
+       }
+      ],
+      "Ipv6Ranges": [],
+      "PrefixListIds": [],
+      "ToPort": 80,
+      "UserIdGroupPairs": []
+     },
+     {
+      "FromPort": 22,
+      "IpProtocol": "tcp",
+      "IpRanges": [
+       {
+        "CidrIp": "192.0.2.1/32"
+       }
+      ],
+      "Ipv6Ranges": [],
+      "PrefixListIds": [],
+      "ToPort": 22,
+      "UserIdGroupPairs": []
+     },
+     {
+      "FromPort": 443,
+      "IpProtocol": "tcp",
+      "IpRanges": [
+       {
+        "CidrIp": "0.0.0.0/0"
+       }
+      ],
+      "Ipv6Ranges": [],
+      "PrefixListIds": [],
+      "ToPort": 443,
+      "UserIdGroupPairs": []
+     },
+     {
+      "FromPort": 9443,
+      "IpProtocol": "tcp",
+      "IpRanges": [],
+      "Ipv6Ranges": [],
+      "PrefixListIds": [],
+      "ToPort": 9443,
+      "UserIdGroupPairs": [
+       {
+        "GroupId": "sg-0c0ffee0c0ffee000",
+        "UserId": "688090942172"
+       }
+      ]
+     }
+    ],
+    "IpPermissionsEgress": [
+     {
+      "IpProtocol": "-1",
+      "IpRanges": [
+       {
+        "CidrIp": "0.0.0.0/0"
+       }
+      ],
+      "Ipv6Ranges": [],
+      "PrefixListIds": [],
+      "UserIdGroupPairs": []
+     }
+    ],
+    "OwnerId": "688090942172",
+    "SecurityGroupArn": "arn:aws:ec2:us-east-1:688090942172:security-group/sg-0907e29bfc5fb2cbf",
+    "Tags": [
+     {
+      "Key": "fbx-env",
+      "Value": "pilot"
+     },
+     {
+      "Key": "fbx-part",
+      "Value": "records"
+     }
+    ],
+    "VpcId": "vpc-01f81693281918aa1"
+   },
+   {
+    "GroupId": "sg-0c0ffee0c0ffee000",
+    "GroupName": "fbx-pilot-cert-custody",
+    "IpPermissions": [],
+    "IpPermissionsEgress": [
+     {
+      "IpProtocol": "-1",
+      "IpRanges": [
+       {
+        "CidrIp": "0.0.0.0/0",
+        "Description": "outbound to everything"
+       }
+      ],
+      "Ipv6Ranges": [],
+      "PrefixListIds": [],
+      "UserIdGroupPairs": []
+     }
+    ],
+    "OwnerId": "688090942172",
+    "SecurityGroupArn": "arn:aws:ec2:us-east-1:688090942172:security-group/sg-0ea24d29a70adb1f7",
+    "Tags": [
+     {
+      "Key": "Name",
+      "Value": "fbx-pilot-cert-custody"
+     }
+    ],
+    "VpcId": "vpc-04009861869db1b8c"
+   }
+  ]
+ },
+ "destination": "bcrt1qxd2q52u7q8w4dxpzcvywzggpdslz5yl2pq5t0z",
+ "getaddressesbylabel_house": {
+  "bcrt1qjnqjwy9grg4yv8t3nr4qhpuwyw9d5ezjvxmz0z": {
+   "purpose": "receive"
+  }
+ },
+ "getaddressinfo_deposit_custody": {
+  "address": "bcrt1qvqn8ug34qzxgfl8dj5e0rd4n7cy4hlar74ntnt",
+  "desc": "wpkh([30672282/84h/1h/0h/0/1]0364f7ad6cdbf2d60e6802b2070ea59f09f9b9c119eddaf6ddefa970efd41c7ac6)#nxxstyvg",
+  "hdkeypath": "m/84h/1h/0h/0/1",
+  "hdmasterfingerprint": "30672282",
+  "hdseedid": "0000000000000000000000000000000000000000",
+  "ischange": false,
+  "ismine": true,
+  "isscript": false,
+  "iswatchonly": false,
+  "iswitness": true,
+  "labels": [
+   "deposit"
+  ],
+  "parent_desc": "wpkh([30672282/84h/1h/0h]tpubDDuHxRwHHAfDX6sWaxzBUQ5x5gbesDfDpLnzQQU67xtD2ah83iTkK9ofaipppyx7izK4AtyEXjNjyqP6z79BobNmF58YBtf7VzBbaEn1dGt/0/*)#k2wldlwx",
+  "pubkey": "0364f7ad6cdbf2d60e6802b2070ea59f09f9b9c119eddaf6ddefa970efd41c7ac6",
+  "scriptPubKey": "001460267e2235008c84fced9532f1b6b3f6095bffa3",
+  "solvable": true,
+  "timestamp": 1795483833,
+  "witness_program": "60267e2235008c84fced9532f1b6b3f6095bffa3",
+  "witness_version": 0
+ },
+ "getaddressinfo_deposit_other_wallet": {
+  "address": "bcrt1qvqn8ug34qzxgfl8dj5e0rd4n7cy4hlar74ntnt",
+  "ischange": false,
+  "ismine": false,
+  "isscript": false,
+  "iswatchonly": false,
+  "iswitness": true,
+  "labels": [],
+  "scriptPubKey": "001460267e2235008c84fced9532f1b6b3f6095bffa3",
+  "solvable": false,
+  "witness_program": "60267e2235008c84fced9532f1b6b3f6095bffa3",
+  "witness_version": 0
+ },
+ "getbalances": {
+  "lastprocessedblock": {
+   "hash": "7b7b55994653078ccd9427f6acfd0a6fb8b2b49866638d88e051c204edc2879d",
+   "height": 108
+  },
+  "mine": {
+   "immature": 0.0,
+   "trusted": 6.59e-05,
+   "untrusted_pending": 0.0
+  }
+ },
+ "gettransaction_deposit": {
+  "amount": 0.0002,
+  "bip125-replaceable": "no",
+  "blockhash": "758b1fae94066cbd2263a732174925debbac1e41b2efdbee8f10de05db1319f7",
+  "blockheight": 102,
+  "blockindex": 1,
+  "blocktime": 1795483896,
+  "confirmations": 7,
+  "details": [
+   {
+    "abandoned": false,
+    "address": "bcrt1qvqn8ug34qzxgfl8dj5e0rd4n7cy4hlar74ntnt",
+    "amount": 0.0002,
+    "category": "receive",
+    "label": "deposit",
+    "parent_descs": [
+     "wpkh([30672282/84h/1h/0h]tpubDDuHxRwHHAfDX6sWaxzBUQ5x5gbesDfDpLnzQQU67xtD2ah83iTkK9ofaipppyx7izK4AtyEXjNjyqP6z79BobNmF58YBtf7VzBbaEn1dGt/0/*)#k2wldlwx"
+    ],
+    "vout": 1
+   }
+  ],
+  "hex": "02000000000101f66d3426df327e51303b3482be0f3f3fff7b283ca944e8bf4befa1e3dc9655700000000000fdffffff025e9e052a0100000016001429289b3826202e3e91ea1465d39ec6a79652bb2b204e00000000000016001460267e2235008c84fced9532f1b6b3f6095bffa30247304402203ede70f4e9cb6eb0b6b5f18568a2570681c84fe9302869dad53b2d4d02bce9d202200e60829daef5e9fb89e96904cf8e9cb8d78844f69147bc53b9757cbf59052d0b0121031f3a6477bcb696ede8559c48434ed45fee6c041a1c04451aff707adfa0cab0c765000000",
+  "lastprocessedblock": {
+   "hash": "7b7b55994653078ccd9427f6acfd0a6fb8b2b49866638d88e051c204edc2879d",
+   "height": 108
+  },
+  "mempoolconflicts": [],
+  "time": 1795483896,
+  "timereceived": 1795483896,
+  "txid": "1dd7eea05a6f42892d5b699d2fcc4536cdf6a7922c157b756def9c940a6ff234",
+  "walletconflicts": [],
+  "wtxid": "f48f61a5441317c61865a302a32ce1508b2467c6676b680396d909365853a688"
+ },
+ "gettransaction_withdrawal": {
+  "amount": -0.00012,
+  "bip125-replaceable": "no",
+  "blockhash": "7b7b55994653078ccd9427f6acfd0a6fb8b2b49866638d88e051c204edc2879d",
+  "blockheight": 108,
+  "blockindex": 1,
+  "blocktime": 1795483899,
+  "confirmations": 1,
+  "decoded": {
+   "hash": "3fb9ec4ff045a67c246522f855a87c8e2825fae53e4f0e3a1bbe8332c14f0de2",
+   "locktime": 107,
+   "size": 222,
+   "txid": "77582dd216287d452b3d932617b881658fe38daaf5caf239f6b4e987fb1aa44c",
+   "version": 2,
+   "vin": [
+    {
+     "scriptSig": {
+      "asm": "",
+      "hex": ""
+     },
+     "sequence": 4294967293,
+     "txid": "1dd7eea05a6f42892d5b699d2fcc4536cdf6a7922c157b756def9c940a6ff234",
+     "txinwitness": [
+      "30440220469feaecb4f96568d38ca19cf9f689db3287e163faf95f1c75fd200e76a51f4e022063c79f143ae383de769556578cbf2870ab1401cf5086edb0c256a01ca054ce1b01",
+      "0364f7ad6cdbf2d60e6802b2070ea59f09f9b9c119eddaf6ddefa970efd41c7ac6"
+     ],
+     "vout": 1
+    }
+   ],
+   "vout": [
+    {
+     "n": 0,
+     "scriptPubKey": {
+      "address": "bcrt1qyfkgfrffzfnalyy7yv790l2nzcxmrgpwxn345c",
+      "asm": "0 226c848d291267df909e233c57fd53160db1a02e",
+      "desc": "addr(bcrt1qyfkgfrffzfnalyy7yv790l2nzcxmrgpwxn345c)#dk6vrdx5",
+      "hex": "0014226c848d291267df909e233c57fd53160db1a02e",
+      "type": "witness_v0_keyhash"
+     },
+     "value": 6.59e-05
+    },
+    {
+     "n": 1,
+     "scriptPubKey": {
+      "address": "bcrt1qxd2q52u7q8w4dxpzcvywzggpdslz5yl2pq5t0z",
+      "asm": "0 33540a2b9e01dd569822c308e121016c3e2a13ea",
+      "desc": "addr(bcrt1qxd2q52u7q8w4dxpzcvywzggpdslz5yl2pq5t0z)#nt02ktt0",
+      "hex": "001433540a2b9e01dd569822c308e121016c3e2a13ea",
+      "type": "witness_v0_keyhash"
+     },
+     "value": 0.00012
+    }
+   ],
+   "vsize": 141,
+   "weight": 561
+  },
+  "details": [
+   {
+    "abandoned": false,
+    "address": "bcrt1qxd2q52u7q8w4dxpzcvywzggpdslz5yl2pq5t0z",
+    "amount": -0.00012,
+    "category": "send",
+    "fee": -1.41e-05,
+    "vout": 1
+   }
+  ],
+  "fee": -1.41e-05,
+  "hex": "0200000000010134f26f0a949cef6d757b152c92a7f6cd3645cc2f9d695b2d89426f5aa0eed71d0100000000fdffffff02be19000000000000160014226c848d291267df909e233c57fd53160db1a02ee02e00000000000016001433540a2b9e01dd569822c308e121016c3e2a13ea024730440220469feaecb4f96568d38ca19cf9f689db3287e163faf95f1c75fd200e76a51f4e022063c79f143ae383de769556578cbf2870ab1401cf5086edb0c256a01ca054ce1b01210364f7ad6cdbf2d60e6802b2070ea59f09f9b9c119eddaf6ddefa970efd41c7ac66b000000",
+  "lastprocessedblock": {
+   "hash": "7b7b55994653078ccd9427f6acfd0a6fb8b2b49866638d88e051c204edc2879d",
+   "height": 108
+  },
+  "mempoolconflicts": [],
+  "time": 1795483899,
+  "timereceived": 1795483899,
+  "txid": "77582dd216287d452b3d932617b881658fe38daaf5caf239f6b4e987fb1aa44c",
+  "walletconflicts": [],
+  "wtxid": "3fb9ec4ff045a67c246522f855a87c8e2825fae53e4f0e3a1bbe8332c14f0de2"
+ },
+ "house_address": "bcrt1qjnqjwy9grg4yv8t3nr4qhpuwyw9d5ezjvxmz0z",
+ "ismine": {
+  "bcrt1qxd2q52u7q8w4dxpzcvywzggpdslz5yl2pq5t0z": false,
+  "bcrt1qyfkgfrffzfnalyy7yv790l2nzcxmrgpwxn345c": true
+ },
+ "page_alarm": {
+  "AlarmName": "fbx-pilot-cert-page",
+  "StateReason": "Threshold Crossed: 1 datapoint [0.005784015299984628 (16/11/26 12:40:00)] was not greater than or equal to the threshold (70.0).",
+  "StateUpdatedTimestamp": "2026-11-16T23:45:15.564000+11:00",
+  "StateValue": "OK",
+  "TreatMissingData": "notBreaching"
+ },
+ "rail_state": {
+  "closing": false,
+  "funding_stop": false,
+  "house": {
+   "address": "bcrt1qjnqjwy9grg4yv8t3nr4qhpuwyw9d5ezjvxmz0z",
+   "position": {
+    "generation": "0000000000000000000000000000002a",
+    "seq": 3
+   }
+  },
+  "paused": [],
+  "wallets": []
+ }
+}
