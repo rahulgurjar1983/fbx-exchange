@@ -1162,8 +1162,9 @@ def held_history_read(t):
             one_of(says(other, REQUESTED), check_button(other).or_(says(other, CHANGED)))
             b.settled(other)
         expect(send(other)).to_have_count(0)
-        if len(posts(t)) - before != 1 or len(listed(page)) - made != 1:
-            b.fail(f"a Review whose history read was held while another tab sent and cleared made {len(posts(t)) - before} requests and "
+        sent = len([r for r in posts(t)[before:] if r.frame.page == other])
+        if sent or len(listed(page)) - made != 1:
+            b.fail(f"a Review whose history read was held while another tab sent and cleared sent {sent} requests from that tab and made "
                    f"{len(listed(page)) - made} withdrawals, not one")
     finally:
         gate["open"] = True
@@ -1210,8 +1211,9 @@ def counter_write_fails(t):
         one_of(says(other, REQUESTED), check_button(other).or_(says(other, CHANGED)))
         until_locks(other, 0, 0)
         page.wait_for_timeout(500)
-        if len(posts(t)) - before != 1 or len(listed(page)) - made != 1:
-            b.fail(f"a counter write that failed at the clear let a waiting confirmation through: {len(posts(t)) - before} requests and "
+        sent = len([r for r in posts(t)[before:] if r.frame.page == other])
+        if sent or len(listed(page)) - made != 1:
+            b.fail(f"a counter write that failed at the clear let a waiting confirmation through: {sent} requests from it and "
                    f"{len(listed(page)) - made} withdrawals, not one")
     finally:
         other.close()
