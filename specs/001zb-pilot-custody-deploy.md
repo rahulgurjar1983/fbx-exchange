@@ -322,8 +322,21 @@ form refuses, before any call to the instance, unless the restore evidence names
 `backup_sha256` equals the fetched `~/.config/fbx/pilot-cert-backup/descriptors.age` and its
 `evidence_sha256` equals `deploy/pilot-cert/evidence/testnet4-wallet.json`; it passes both
 hashes to the play, which refuses before any change unless the host's stages file holds all five
-stages with those same hashes and the host's backup has that SHA-256. **Stated limit:** a `tmpfs`
-page may be swapped out; the build machine's swap is outside this plan.
+stages with those same hashes and the host's backup has that SHA-256. The gate stops a forgotten
+or stale drill (a drill of another backup, another wallet evidence or another wallet, or none);
+it does not stop a forged record. **Stated limit** (code review round 2, build 3): the restore
+evidence is a plain JSON file of public hashes, so whoever can write it, the operator, could write
+it without a drill, as the operator could also skip the gate; an authenticated attestation needs a
+signing set-up this testnet-only pilot does not have. **Swap and core dumps** (code review round
+2): the drill sets `ulimit -c 0` and checks it reads 0 before it decrypts, and refuses unless
+`/proc/swaps` lists no device or the memory folder's mount carries `noswap` (spike 23: Linux 7.0's
+`tmpfs` takes `noswap` inside the check's container). On a build machine with swap the operator
+mounts one first: `sudo mount -t tmpfs -o noswap,size=512m,mode=0700,uid=$(id -u) tmpfs <dir>`,
+then runs W8 with `XDG_RUNTIME_DIR=<dir>`. The drill copies the ciphertext once into its memory
+folder (0600) and decrypts and hashes that same copy, so the proof names the bytes restored.
+**Durable backup:** the backup's folder is made, then its parent synced; `descriptors.age.new` is
+synced, then the folder, and only then is `backed_up` journaled; the folder is synced again after
+the rename.
 
 **House address.** On a test journal `house_address` is unsigned, through the operator listener
 (`internal.rs:164-169`, `:883-897`). The operator posts the `house` address through the forwarded
