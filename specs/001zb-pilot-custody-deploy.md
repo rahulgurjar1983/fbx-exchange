@@ -164,8 +164,13 @@ An hourly timer runs `node_measure.py` into `/var/log/fbx-node-testnet4/measure.
   `running`; `LaunchTime` is before `--since`; each volume has one attachment, to that id,
   `attached`, with `AttachTime` before `--since`; no gap over 5,400 s between `--since`, the
   measure lines and now; every line has `chain` `main` and `initialblockdownload` false; `blocks`
-  never falls and ends above where it began; both alarms are `OK`. The self-test's answers are spike
-  17's real read-only answers (`check/fixtures/mainnet_node_readonly_answers.json`).
+  never falls and ends above where it began; both alarms are `OK`. Review round 2 narrowed what
+  it claims: its pass line says the instance and both volumes are unchanged in AWS's view, the node
+  ran and synced, and that no step of this rollout targets these ids (that last part is proven by
+  `pilot_cert_plan.py` and `play.sh`, T.6 and N.4, not by M.1's reads). It does not say the node is
+  untouched: a configuration change that leaves the node running and syncing is not seen. The
+  self-test's answers are spike 17's real read-only answers
+  (`check/fixtures/mainnet_node_readonly_answers.json`).
 
 ## 5. The custody service
 
@@ -443,11 +448,11 @@ in slice 7 before testers.
 | E.3 | `deposit_is_credited_at_6_confirmations_not_before` (20,000 sat; pending at 1-5 with the balance unchanged; credited once within 60 min of the 6th) | service stopped → `FAIL E.3: not credited` |
 | E.4 | `withdrawal_reaches_completed_paying_exactly` (a session-made withdraw key from the build machine's `/32`; 12,000 sat; pays exactly that, fee at most 5,000, change to the house) | fee cap 1 → `FAIL E.4: not sent in 30 min`; the operator changes the wallet's passphrase on the node while the service runs (`walletpassphrasechange`, both read from stdin), so the passphrase the service holds in memory is wrong at its next real signing call → within 10 minutes the service prints its `page` line for the failed signature, the page alarm goes to `ALARM` (read with `describe-alarms`), and nothing is sent → `FAIL E.4: sign failure paged, not sent`; the operator changes the passphrase back, the alarm returns to `OK`, then a full green run. Editing the runtime file would not do: the service read it at start, and a restart with a wrong file is refused by the pre-start check |
 | E.5 | `exchange_restart_keeps_one_credit` (`systemctl restart fbx-pilot` at 2-4 confirmations; `lease lost`, then `lease held` within 120 s; one credit) | any double or missing credit fails |
-| E.6 | `custody_restart_keeps_one_broadcast` (restart after `prepared`; `lease standby` then `lease held` within 60 s; one send) | `FAIL E.6: 2 sends` |
+| E.6 | `custody_restart_during_a_withdrawal_pays_once` (a custody restart while the withdrawal is `sending` ends in exactly one payment; the line says which side of the broadcast it tested; `lease standby` then `lease held` within 60 s) | `FAIL E.6: 2 sends` |
 | E.7 | `node_restart_pages_and_recovers` (a `cause=node` page and the page alarm; healthy again within 15 min) | `FAIL E.7: no page` |
 | E.8 | `reconciliation_is_clean` (3a-3 slice 4's record shows no difference; the wallet's change since the run's start equals deposits minus withdrawals minus fees, from `getbalances` and `gettransaction`) | an unjournaled send to the house → `FAIL E.8` |
 | E.9 | `network_bounds_match_the_plan` (section 5's port table from each source; both groups by `describe-security-groups`) | a rule tcp 9443 from the operator's `/32` → `FAIL E.9` |
-| E.10 | `mainnet_node_untouched` (M.1 over the whole rollout) | none needed |
+| E.10 | `mainnet_instance_and_volumes_unchanged_and_node_syncing` (M.1 over the whole rollout) | none needed |
 
 Slice 6 as built (build 2). Each E check is a judge in `check/pilot_custody_smoke.py` over the
 answers the live run gathers; `check/pilot_custody_smoke_selftest.py` runs every judge on recorded
@@ -472,9 +477,19 @@ Code review round 1 (build 2), each with a self-test break:
   routes (`internal.rs:164-169`) and a `POST house_address` would write. No evidence file.
 - **E.3** needs the balance (`btc_available`, satoshis) to rise by exactly 20,000 at the credit,
   and the credited record's `amount` to be 20,000 sat.
-- **E.6** restarts custody only when the withdrawal's public state is `sending` (an attempt
-  prepared, not sent); a withdrawal seen `in_flight`, `completed` or `failed` before that fails
-  `FAIL E.6: missed the prepared state`. Its poll is 1 s.
+- **E.6** (review round 2: the claim narrowed) proves that a custody restart during a withdrawal
+  ends in exactly one payment, not recovery at the prepared boundary: a deployed service has no
+  pause hook, so the smoke cannot hold it there. That boundary is proven in fbx-custody's
+  `kill_at_every_point_pays_once`. When the withdrawal's public state is `sending` (polled each
+  second), the smoke runs `systemctl stop fbx-custody` and waits until `systemctl is-active`
+  answers `inactive`. At that moment it reads the attempts' journaled txids
+  (`GET /internal/v1/withdrawals` on the custody listener) and asks the node about each:
+  `getmempoolentry`, and the wallet's `gettransaction`. Not found in both (RPC error -5) for every
+  txid is `before_broadcast`; found in either for any is `after_broadcast`; no journaled txid,
+  or any other answer, is unknown and fails `FAIL E.6: the broadcast side is unknown`. It then
+  starts the unit. Both sides pass when exactly one send results, and the line ends
+  `(tested: before_broadcast)` or `(tested: after_broadcast)`. A withdrawal never seen `sending`
+  fails `FAIL E.6: no restart during the withdrawal`.
 - **E.8** takes `--reconciliation` as `{"at": <Unix seconds>, "differences": [...]}` (until 3a-3
   slice 4's record form is merged). The smoke reads it after the run's last transaction, waiting
   at most 3,600 s for a record whose `at` is later than every run transaction's `time` and
@@ -482,7 +497,7 @@ Code review round 1 (build 2), each with a self-test break:
 - **E.9** counts every exchange-group rule whose port interval holds 9443 or 9444, or whose
   protocol is `-1`.
 - **E.5, E.6, E.7** measure from the restart: the first lease line and `lease held` within the
-  bound of the restart, and E.7's `cause=node` page within 600 s of it. The periodic `lease held`
+  bound of the restart (E.6's restart is the unit's start after the stop), and E.7's `cause=node` page within 600 s of it. The periodic `lease held`
   line before the loss never counts.
 
 **Not built here:** no live path of the smoke has run (slice 7).
