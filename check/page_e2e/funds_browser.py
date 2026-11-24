@@ -1475,6 +1475,50 @@ def storage_unreadable(t):
         b.fail(f"after the storage read came back the intent {stored} was not resolved to one withdrawal")
 
 
+def other_history_same_id(t):
+    page = t.page
+    pace(t, 2)
+    stored = lost_intent(t, page, DESTS[4], "0.0001")
+    other = t.ctx.new_page()
+    made = None
+    reads = re.compile(r".*/v1/.*")
+    blind = lambda route: route.abort() if route.request.method == "GET" and not route.request.url.endswith("/v1/session") else route.continue_()
+    try:
+        other.goto("/")
+        b.heading(other, "Trading")
+        page.route(reads, blind)
+        try:
+            switch_to_b(t, other)
+        finally:
+            page.unroute(reads)
+        made = direct(other, {"to": DESTS[5], "amount": "0.0001", "client_id": stored["client_id"]})
+        if made.status != 201:
+            b.fail(f"the other account's withdrawal with the same client_id answered {made.status}: {made.text()}")
+        if page.get_by_role("heading", name="Trading", exact=True).count():
+            read_withdrawals(page, 2)
+        expect(page.get_by_role("heading", name="Sign in", exact=True)).to_be_visible()
+        if intent(page, t.account) != stored:
+            b.fail(f"another account's history with client_id {stored['client_id']} changed the intent to {intent(page, t.account)}")
+    finally:
+        if made is not None and made.status == 201:
+            back = direct_cancel(other, made.json()["id"])
+            if back.status != 200:
+                b.fail(f"cancelling the other account's withdrawal answered {back.status}: {back.text()}")
+        if other.get_by_role("heading", name="Trading", exact=True).count():
+            sign_out(other)
+        other.close()
+    page.reload()
+    if page.get_by_role("heading", name="Sign in", exact=True).count():
+        sign_in_again(page, t.creds)
+    b.heading(page, "Trading")
+    expect(says(page, unknown("0.0001", DESTS[4]))).to_be_visible()
+    pace(t, 1)
+    taken(t, page, check_button(page))
+    expect(check_button(page)).to_have_count(0, timeout=90_000)
+    if len(by_client(page, stored["client_id"])) != 1:
+        b.fail(f"Check after the other account's history did not make one withdrawal for {stored['client_id']}")
+
+
 def check_waits(t):
     page = t.page
     pace(t, 2)
@@ -1961,6 +2005,7 @@ CHECKS = [
     ("a_session_switched_to_another_account_in_another_tab_sends_nothing", session_switched),
     ("a_session_switched_after_the_session_read_or_at_the_csrf_retry_makes_no_withdrawal", session_switch_mid_send),
     ("a_storage_read_failure_keeps_the_intent_and_opens_no_form", storage_unreadable),
+    ("another_accounts_history_with_the_same_client_id_keeps_the_intent", other_history_same_id),
     ("sign_out_clears_the_funds_part_but_keeps_an_unresolved_intent", sign_out_clears),
     ("an_unresolved_intent_survives_sign_out_and_shows_only_to_its_account", only_its_account),
     ("sign_out_with_a_held_answer_releases_the_lock_for_other_tabs", sign_out_held),

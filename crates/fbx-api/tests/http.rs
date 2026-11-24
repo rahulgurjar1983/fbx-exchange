@@ -8280,6 +8280,19 @@ async fn withdrawal_cancel_with_another_expect_account_is_refused_and_keeps_it_r
 }
 
 #[tokio::test]
+async fn withdrawals_history_names_the_account_it_lists() {
+    let s = funded_withdrawal_server().await;
+    let read = s.key(A, Scope::Read, &[]).await;
+    let (status, list) = s.call(&read, "GET", "/v1/withdrawals", Value::Null).await;
+    assert_eq!(status, 200, "{list}");
+    assert_eq!(
+        list["account"],
+        json!(format!("{:032x}", A.get())),
+        "{list}"
+    );
+}
+
+#[tokio::test]
 async fn withdrawal_answer_waits_until_the_balance_is_archived() {
     let s = funded_withdrawal_server().await;
     let key = s.withdraw_key(A, &["127.0.0.1/32"]).await;
