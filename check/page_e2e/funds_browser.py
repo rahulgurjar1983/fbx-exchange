@@ -1450,6 +1450,43 @@ def limit_and_rate_and_paused(t):
         b.fail("503 paused cleared the intent")
 
 
+BALANCE_READ = re.compile(r".*/v1/balance$")
+BALANCE_FAIL = re.compile(r"^Balances last updated \d\d:\d\d:\d\d UTC; not current\.$")
+
+
+def balance_stale(t):
+    page = t.page
+    line = page.get_by_label("Balance freshness", exact=True)
+    expect(line).to_have_text("")
+    page.route(BALANCE_READ, lambda route: route.abort())
+    try:
+        start = reads(t, DEPOSITS_READ)
+        expect(line).to_have_text(BALANCE_FAIL)
+        deadline = time.monotonic() + 30
+        while reads(t, DEPOSITS_READ) < start + 2:
+            if time.monotonic() > deadline:
+                b.fail("the funds reads stopped while balance reads failed")
+            page.wait_for_timeout(100)
+        expect(funds(page).get_by_label("Funds freshness")).to_have_text("")
+        expect(line).to_have_text(BALANCE_FAIL)
+    finally:
+        with page.expect_response(lambda r: r.url == b.BASE + "/v1/balance" and r.status == 200):
+            page.unroute(BALANCE_READ)
+    expect(line).to_have_text("")
+
+
+def rails_aborted(t):
+    page = t.page
+    line = funds(page).get_by_label("Withdrawal limits")
+    expect(line).to_have_text(limits_line("0.0004"))
+    page.route(RAILS_READ, lambda route: route.abort())
+    try:
+        expect(line).to_have_text(re.compile(r"Your BTC limit is 0\.0004 a day .* \(not current\)$"))
+    finally:
+        page.unroute(RAILS_READ)
+    expect(line).to_have_text(limits_line("0.0004"), timeout=90_000)
+
+
 CHECKS = [
     ("deposit_block_says_testnet_coins_have_no_value_and_real_bitcoin_is_lost", deposit_block),
     ("other_btc_and_non_btc_rails_show_not_supported_and_ask_for_no_address", other_rails),
@@ -1465,6 +1502,8 @@ CHECKS = [
     ("held_btc_shows_as_given_and_nonzero_after_a_request", held),
     ("a_failed_funds_read_shows_last_updated_then_not_current_after_30_s", failed_read),
     ("a_limit_change_shows_without_navigation_and_a_failed_rails_read_marks_it_not_current", limit_change),
+    ("a_failed_balance_read_marks_balances_not_current_while_funds_reads_succeed", balance_stale),
+    ("an_aborted_rails_read_marks_the_limit_line_not_current", rails_aborted),
     ("the_withdrawal_checks_start_with_funds_and_a_day_limit_of_0_1_btc", withdrawals_ready),
     ("no_withdrawal_form_without_web_locks", no_locks),
     ("address_checks_pass_the_bip173_and_bip350_vectors", address_vectors),
