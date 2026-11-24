@@ -182,8 +182,8 @@ def node(box):
 def operators_wallet(box, passphrase):
     box.cli("-named", "-stdin", "createwallet", f"wallet_name={WALLET}", "descriptors=true", "load_on_startup=true",
             stdin=f"passphrase={passphrase}\n")
-    house = box.cli("getnewaddress", "house", "bech32", wallet=WALLET).stdout.strip()
-    box.cli("generatetoaddress", "1", house)
+    if not box.cli("getnewaddress", "house", "bech32", wallet=WALLET).stdout.strip():
+        fail("the operator's wallet gave no house address")
     if box.unlocked_until() != 0:
         fail("the operator's wallet is not encrypted and locked")
 
