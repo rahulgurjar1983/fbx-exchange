@@ -712,13 +712,25 @@ def set_explorer(box, ahead):
     box.put("/etc/fbx-test/explorer-height", f"{height + ahead}\n", mode="0644")
 
 
+def box_clock(box):
+    return float(box.sh("date +%s.%N").stdout.strip())
+
+
 def health(box):
-    box.sh("systemctl start fbx-custody-health.service", check=False)
+    fresh = int(box_clock(box)) + 1
+    while box_clock(box) < fresh:
+        time.sleep(0.1)
+    started = box.sh("systemctl reset-failed fbx-custody-health.service && systemctl start fbx-custody-health.service", check=False)
+    if started.returncode != 0:
+        return {"start": started.returncode, "detail": (started.stdout + started.stderr).strip()[-200:]}
     line = box.sh(f"tail -n 1 {HEALTH}", check=False).stdout.strip()
     try:
-        return json.loads(line)
+        got = json.loads(line)
     except ValueError:
         return {"unreadable": line[:200]}
+    if not isinstance(got.get("time"), int) or got["time"] < fresh:
+        return {"stale": got, "detail": f"the last health line is not stamped at or after {fresh}, the second after this call began"}
+    return got
 
 
 def health_until(box, cause, bound):
