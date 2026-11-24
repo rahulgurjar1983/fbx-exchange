@@ -516,6 +516,40 @@ Code review round 1 (build 2), each with a self-test break:
 
 **Not built here:** no live path of the smoke has run (slice 7).
 
+**Slice 5 as built (build 3, steps 2 and 3).** `testnet4-wallet.sh create <aws> <region>
+<parameter> <age recipient>` runs as root on the instance; `restore <descriptors.age> <age
+identity> <evidence.json>` runs on the build machine. The stages file holds one JSON line per
+stage (`intent` with the host's time and tip height, `created` with the sorted public checksums,
+`labelled` with the house address, `recorded` with the evidence's SHA-256, `backed_up` with the
+ciphertext's SHA-256); a file that is not a prefix of those five in order stops the run. After
+the intent line the script waits for the next second before `createwallet`, so a fresh wallet's
+`birthtime` is never before the intent. A rerun of `labelled` reuses a single existing `house`
+label and stops on two. The evidence (`/srv/bitcoin-testnet4/fbx-wallet-evidence.json`, root
+0600, since the node's group may read the cookie alone) holds the chain, the birth height (the
+intent's height), the checksums, the public descriptors, the house address and the first 20
+receive addresses of the active `wpkh` descriptor; the operator fetches it into
+`deploy/pilot-cert/evidence/testnet4-wallet.json`. The restore drill starts its own throwaway
+node with `-connect=0` on a free loopback port in a `mktemp -d` datadir it removes, imports with
+the in-memory filter, and requires the public descriptors equal and the house and all 20
+addresses `ismine`. `age` on the instance is Ubuntu 24.04's `age` package, installed by W4's
+node play. S5.6 kills by journal: for each stage the stages file is cut back to the lines before
+it while that stage's effects are kept (the worst crash), and the rerun must end with the same
+house address, evidence and a locked wallet.
+
+Health (`/usr/local/lib/fbx/custody-health`, every minute) judges in this order and writes the
+first failing `cause`: `unit`, `lease` (no `lease held` line in `docker logs --since 90s
+fbx-custody`, Docker's own timestamps, since the service log has none), `peers`, `sync`,
+`explorer` (unreachable or not a number), `tip`, `stale_tip`, `cert` (`cert_days`, the smaller
+of the client certificate's and the server CA's whole days left, is in every line it can read).
+The unlock probe is `custody-passphrase probe`, every 15 minutes, writing
+`/var/log/fbx-custody/unlock.jsonl`. The CloudWatch agent's second configuration
+(`fbx-custody.json`, loaded with `append-config`) ships `service.log`, `health.jsonl` and
+`unlock.jsonl` to `fbx-pilot-cert-custody-service`, where the healthy, cert-days, unlock and page
+filters read; so `/var/log/fbx-custody` is 0755 and those files root 0644 (the agent runs as
+`cwagent`; S5.5 proves they hold no secret). S5.8 runs four throwaway regtest peers on loopback
+and a stub explorer; S5.9's offline half is the shipping configuration and the page filter's
+term on the service group (T.5 holds its missing-data rule); its live half stays in slice 7.
+
 **Slice 7: apply and run** (section 7, by the main session, after the owner's yes to the spend).
 
 ## 7. AWS writes, rollout and rollback
