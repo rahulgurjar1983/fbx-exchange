@@ -5,12 +5,22 @@ services:
       FBX_CUSTODY_LISTEN: 0.0.0.0:9443
       FBX_CUSTODY_CA: /run/fbx-tls/client-ca.pem
       FBX_CUSTODY_LEAF_KEYS: ${FBX_CUSTODY_LEAF_KEYS:?FBX_CUSTODY_LEAF_KEYS must be the custody client's SPKI sha256}
+      FBX_OPERATOR_LISTEN: 0.0.0.0:9444
+      FBX_OPERATOR_CA: /run/fbx-tls/operator-ca.pem
+      FBX_OPERATOR_LEAF_KEYS: ${FBX_OPERATOR_LEAF_KEYS:?FBX_OPERATOR_LEAF_KEYS must be the operator client's SPKI sha256}
       FBX_INTERNAL_CERT: /run/fbx-tls/server.pem
       FBX_INTERNAL_KEY: /run/fbx-tls/server.key
     volumes:
       - ${FBX_FUNDS_FIXTURE:?FBX_FUNDS_FIXTURE must name the funds stack's fixture directory}/terms.json:/run/fbx-terms/terms.json:ro
       - ${FBX_FUNDS_FIXTURE}/client-ca.pem:/run/fbx-tls/client-ca.pem:ro
+      - ${FBX_FUNDS_FIXTURE}/operator-ca.pem:/run/fbx-tls/operator-ca.pem:ro
       - ${FBX_FUNDS_FIXTURE}/server.pem:/run/fbx-tls/server.pem:ro
       - ${FBX_FUNDS_FIXTURE}/server.key:/run/fbx-tls/server.key:ro
     ports:
       - "127.0.0.1::9443"
+      - "127.0.0.1::9444"
+
+  page-test:
+    entrypoint: ["python3", "-I", "-u", "/test/funds_browser.py"]
+    volumes:
+      - ${FBX_FUNDS_FIXTURE}:/run/funds:ro

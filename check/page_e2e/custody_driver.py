@@ -1,27 +1,19 @@
 import json
 import ssl
-import subprocess
 import sys
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-import page_e2e
-
 RAIL = "BTC/bitcoin-testnet4"
 NETWORK = "bitcoin-testnet4"
 HOLDER = "00000000000000000000000000000001"
 BOUND = "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx"
 CUSTODY_PORT = 9443
+OPERATOR_PORT = 9444
 CALL_TIMEOUT_S = 30
 POLL_S = 1
-
-
-def compose(project, env, *args, timeout=600):
-    return subprocess.run(["docker", "compose", "-p", project, *page_e2e.FUNDS_FILES, *args], env=env, capture_output=True,
-                          text=True, timeout=timeout, check=False)
 
 
 def pause():
@@ -37,9 +29,9 @@ def block(prefix, height):
 
 
 class Driver:
-    def __init__(self, port, funds, host):
+    def __init__(self, port, funds, host, role="client"):
         self.ctx = ssl.create_default_context(cafile=str(Path(funds) / "ca.pem"))
-        self.ctx.load_cert_chain(str(Path(funds) / "client.pem"), str(Path(funds) / "client.key"))
+        self.ctx.load_cert_chain(str(Path(funds) / f"{role}.pem"), str(Path(funds) / f"{role}.key"))
         self.base = f"https://{host}:{port}"
         self.token = None
 

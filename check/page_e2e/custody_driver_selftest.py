@@ -1,3 +1,4 @@
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -16,7 +17,8 @@ ADDRESS_READS = 20
 
 class FundsStack(pil.Stack):
     def compose(self, *args, timeout=600):
-        return cd.compose(self.project, self.env, *args, timeout=timeout)
+        return subprocess.run(["docker", "compose", "-p", self.project, *page_e2e.FUNDS_FILES, *args], env=self.env,
+                              capture_output=True, text=True, timeout=timeout, check=False)
 
 
 def expect(problems, what, got, want):
