@@ -16,7 +16,6 @@ import pilot_custody_tls
 
 ROOT = Path(__file__).resolve().parent.parent
 CERT = ROOT / "deploy" / "pilot-cert"
-EVIDENCE = CERT / "evidence" / "testnet4-wallet.json"
 DOMAIN = "pilot.fbatchex.com"
 RAIL = "BTC/bitcoin-testnet4"
 WALLET = "fbx-pilot-testnet4"
@@ -33,7 +32,13 @@ SIGN_PAGE_BOUND_S = 600
 EXCHANGE_LEASE_BOUND_S = 120
 CUSTODY_LEASE_BOUND_S = 60
 NODE_RECOVER_BOUND_S = 900
+NODE_PAGE_BOUND_S = 600
+RECONCILE_BOUND_S = 3600
 POLL_S = 20
+PREPARED_POLL_S = 1
+PREPARED = "sending"
+PAST_PREPARED = ("in_flight", "completed", "failed")
+LISTENERS = (9443, 9444)
 NAMES = {
     "E.1": "house_address_is_shown_and_journaled",
     "E.2": "deposit_address_belongs_to_the_custody_wallet",
@@ -61,10 +66,13 @@ def sat(btc):
     return int((Decimal(str(btc)) * 100_000_000).to_integral_value())
 
 
-def house(labelled, journaled):
+def house(labelled, rail_state):
     if len(labelled) != 1:
         return [f"{len(labelled)} house addresses"]
     address = next(iter(labelled))
+    journaled = (rail_state.get("house") or {}).get("address") if isinstance(rail_state, dict) else None
+    if not journaled:
+        return ["the running journal has no house address"]
     return [] if address == journaled else [f"the house address {address} is not the journaled {journaled}"]
 
 
@@ -72,6 +80,10 @@ def deposit_ismine(info, address):
     if info.get("address") != address or info.get("ismine") is not True:
         return [f"{address} is not the custody wallet's (ismine {info.get('ismine')})"]
     return []
+
+
+def deposit_records(answer, txid):
+    return [sat(d["amount"]) for d in answer.get("deposits", []) if d.get("txid") == txid and d.get("state") == "credited"]
 
 
 def credit(observations, sixth_at):
@@ -90,6 +102,11 @@ def credit(observations, sixth_at):
         problems.append(f"credited {max(o['credits'] for o in observations)} times")
     if sixth_at is None or credited[0]["at"] - sixth_at > CREDIT_AFTER_SIXTH_S:
         problems.append(f"credited {None if sixth_at is None else credited[0]['at'] - sixth_at} s after the 6th confirmation, not within {CREDIT_AFTER_SIXTH_S}")
+    rose = int(credited[0]["balance"]) - int(base)
+    if rose != DEPOSIT_SAT:
+        problems.append(f"the balance rose {rose} sat at the credit, not {DEPOSIT_SAT}")
+    if credited[0].get("amount") != DEPOSIT_SAT:
+        problems.append(f"the credited record is {credited[0].get('amount')} sat, not {DEPOSIT_SAT}")
     return problems
 
 
@@ -117,13 +134,15 @@ def withdrawal(states, started, tx, ismine, destination, pages, alarm_states):
     return problems
 
 
-def lease_back(lines, after, first, bound):
-    gone = [t for t, text in lines if t >= after and text == first]
+def lease_back(lines, restarted, first, bound):
+    gone = [t for t, text in lines if t >= restarted and text == first]
     if not gone:
         return [f"no '{first}' line after the restart"]
+    if gone[0] - restarted > bound:
+        return [f"'{first}' came {gone[0] - restarted} s after the restart, not within {bound}"]
     held = [t for t, text in lines if t >= gone[0] and text == "lease held"]
-    if not held or held[0] - gone[0] > bound:
-        return [f"no 'lease held' within {bound} s of '{first}'"]
+    if not held or held[0] - restarted > bound:
+        return [f"no 'lease held' within {bound} s of the restart, after '{first}'"]
     return []
 
 
@@ -132,25 +151,51 @@ def restart_credit(lines, after, credits):
     return problems + ([] if credits == 1 else [f"{credits} credits"])
 
 
-def restart_send(lines, after, sends):
-    problems = lease_back(lines, after, "lease standby", CUSTODY_LEASE_BOUND_S)
+def restart_send(lines, restarted, sends, states):
+    before = [s["state"] for s in states if restarted is not None and s["at"] <= restarted]
+    if restarted is None or not before or before[-1] != PREPARED or any(s in PAST_PREPARED for s in before):
+        return ["missed the prepared state"]
+    problems = lease_back(lines, restarted, "lease standby", CUSTODY_LEASE_BOUND_S)
     return problems + ([] if sends == 1 else [f"{sends} sends"])
 
 
 def node_restart(lines, after, alarm_states, health):
-    if not any(t >= after and text.startswith("page rail=") and " cause=node " in f"{text} " for t, text in lines):
+    pages = [t for t, text in lines if t >= after and text.startswith("page rail=") and " cause=node " in f"{text} "]
+    if not pages:
         return ["no page"]
+    if pages[0] - after > NODE_PAGE_BOUND_S:
+        return [f"the node page came {pages[0] - after} s after the restart, not within {NODE_PAGE_BOUND_S}"]
     problems = [] if "ALARM" in alarm_states else ["the page alarm did not go to ALARM"]
     if not any(h["at"] >= after and h["at"] - after <= NODE_RECOVER_BOUND_S and h["healthy"] == 1 for h in health):
         problems.append(f"not healthy again within {NODE_RECOVER_BOUND_S} s")
     return problems
 
 
-def reconciliation(differences, start, end, deposits, withdrawals, fees):
-    problems = [f"the reconciliation record shows {d}" for d in differences]
+def last_transaction_at(transactions):
+    return max(max(t.get("time", 0), t.get("blocktime", 0)) for t in transactions)
+
+
+def reconciliation(record, last_at, start, end, deposits, withdrawals, fees):
+    if not isinstance(record, dict) or not isinstance(record.get("at"), (int, float)) or not isinstance(record.get("differences"), list):
+        return [f"the reconciliation record is not {{\"at\": <Unix seconds>, \"differences\": [...]}}: {str(record)[:120]}"]
+    if record["at"] <= last_at:
+        return [f"the reconciliation record was made at {record['at']}, not after the run's last transaction at {last_at}"]
+    problems = [f"the reconciliation record shows {d}" for d in record["differences"]]
     if end - start != deposits - withdrawals - fees:
         problems.append(f"the wallet moved {end - start} sat, not deposits {deposits} - withdrawals {withdrawals} - fees {fees}")
     return problems
+
+
+def reaches(rule):
+    protocol = str(rule.get("IpProtocol"))
+    if protocol == "-1":
+        return True
+    if protocol not in ("tcp", "6"):
+        return False
+    low, high = rule.get("FromPort"), rule.get("ToPort")
+    if not isinstance(low, int) or not isinstance(high, int):
+        return True
+    return any(low <= port <= high for port in LISTENERS)
 
 
 def network(probes, groups, cert_group):
@@ -160,8 +205,7 @@ def network(probes, groups, cert_group):
         return problems + [f"described {sorted(by_id)}, not the exchange's and the cert custody group"]
     if by_id[cert_group].get("IpPermissions"):
         problems.append("the cert custody group has an ingress rule")
-    internal = [p for p in by_id[EXCHANGE_GROUP].get("IpPermissions", []) if p.get("FromPort") in (9443, 9444) or p.get("ToPort") in (9443, 9444)
-                or p.get("IpProtocol") == "-1"]
+    internal = [p for p in by_id[EXCHANGE_GROUP].get("IpPermissions", []) if reaches(p)]
     if len(internal) != 1:
         problems.append(f"the exchange group has {len(internal)} rules reaching 9443 or 9444, not one")
     for p in internal:
@@ -239,8 +283,13 @@ class Live:
         return [h for h in map(json.loads, lines.splitlines()) if h.get("at", 0) >= since]
 
     def credits(self, txid):
-        answer = self.api("GET", "/v1/deposits")
-        return sum(1 for d in answer.get("deposits", []) if d.get("txid") == txid)
+        records = deposit_records(self.api("GET", "/v1/deposits"), txid)
+        return len(records), (records[0] if len(records) == 1 else None)
+
+    def custody_get(self, target):
+        body = self.cert(f"curl -sS --fail-with-body --tlsv1.3 --cacert /etc/fbx-custody/tls/server-ca.pem "
+                         f"--cert /etc/fbx-custody/tls/client.pem --key /etc/fbx-custody/tls/client.key 'https://{PRIVATE_IP}:9443{target}'")
+        return json.loads(body)
 
     def deposit_and_watch(self, address, restart_at_confirmations=None):
         txid = self.cli(FUNDER, "-named", "sendtoaddress", f"address={address}", f"amount={Decimal(DEPOSIT_SAT) / 100_000_000}")
@@ -255,7 +304,8 @@ class Live:
                 restarted = time.time()
                 self.exchange("sudo -n systemctl restart fbx-pilot")
             balance = self.api("GET", "/v1/balance").get("btc_available")
-            observations.append({"at": now, "confirmations": confirmations, "balance": balance, "credits": self.credits(txid)})
+            credits, amount = self.credits(txid)
+            observations.append({"at": now, "confirmations": confirmations, "balance": balance, "credits": credits, "amount": amount})
             if sixth_at is not None and (observations[-1]["credits"] or now - sixth_at > CREDIT_AFTER_SIXTH_S):
                 break
             time.sleep(POLL_S)
@@ -269,16 +319,28 @@ class Live:
         while time.time() - started <= SEND_BOUND_S:
             answer = self.api("GET", f"/v1/withdrawals/{made['id']}")
             states.append({"at": time.time(), "state": answer.get("state")})
-            if restart_after_prepared and restarted is None and answer.get("state") not in ("pending", None):
+            if restart_after_prepared and restarted is None and answer.get("state") == PREPARED:
                 restarted = time.time()
                 self.cert("sudo -n systemctl restart fbx-custody")
             sent = [a for a in answer.get("attempts", []) if a.get("txid")]
             txid = sent[-1]["txid"] if sent else txid
             if answer.get("state") == "completed":
                 break
-            time.sleep(POLL_S)
+            time.sleep(PREPARED_POLL_S if restart_after_prepared and restarted is None else POLL_S)
         tx = self.cli(WALLET, "gettransaction", txid, "true", "true") if txid else None
         return started, states, tx, restarted
+
+    def reconciliation_after(self, last_at):
+        deadline = time.time() + RECONCILE_BOUND_S
+        while True:
+            try:
+                record = json.loads(Path(self.reconciliation).read_text())
+            except (OSError, ValueError):
+                record = None
+            fresh = isinstance(record, dict) and isinstance(record.get("at"), (int, float)) and record["at"] > last_at
+            if fresh or time.time() >= deadline:
+                return record
+            time.sleep(POLL_S)
 
     def operator_answer(self):
         with socket.socket() as s:
@@ -329,11 +391,9 @@ class Live:
 
 
 def smoke(live):
-    if not isinstance(json.loads(Path(live.reconciliation).read_text()), list):
-        raise RuntimeError(f"{live.reconciliation} is not a list of 3a-3 slice 4's reconciliation differences")
     out = []
     start_balance = sat(live.cli(WALLET, "getbalances")["mine"]["trusted"])
-    out.append(line("E.1", house(live.cli(WALLET, "getaddressesbylabel", "house"), json.loads(EVIDENCE.read_text())["house_address"])))
+    out.append(line("E.1", house(live.cli(WALLET, "getaddressesbylabel", "house"), live.custody_get(f"/internal/v1/rail_state?rail={RAIL.replace('/', '%2F')}"))))
     address = live.api("GET", f"/v1/deposit-address?rail={RAIL}").get("address")
     out.append(line("E.2", deposit_ismine(live.cli(WALLET, "getaddressinfo", address), address)))
     txid, observations, sixth_at, _ = live.deposit_and_watch(address)
@@ -345,21 +405,23 @@ def smoke(live):
     pages = [{"at": t, "text": text} for t, text in live.service_lines(started) if text.startswith("page rail=")]
     out.append(line("E.4", withdrawal(states, started, tx, ismine, destination, pages, live.alarm_states(started))))
     txid2, _, _, restarted = live.deposit_and_watch(address, restart_at_confirmations=3)
-    out.append(line("E.5", restart_credit(live.service_lines(restarted), restarted, live.credits(txid2))))
+    out.append(line("E.5", restart_credit(live.service_lines(restarted), restarted, live.credits(txid2)[0]) if restarted else ["no restart"]))
     destination2 = live.cli(FUNDER, "getnewaddress")
-    _, _, tx2, restarted = live.withdraw(destination2, restart_after_prepared=True)
+    _, states2, tx2, restarted = live.withdraw(destination2, restart_after_prepared=True)
     sends = len([t for t in live.cli(WALLET, "listtransactions", "*", "1000") if t.get("address") == destination2 and t.get("category") == "send"])
-    out.append(line("E.6", restart_send(live.service_lines(restarted), restarted, sends)))
+    out.append(line("E.6", restart_send(live.service_lines(restarted if restarted else states2[0]["at"]), restarted, sends, states2)))
     restarted = time.time()
     live.cert("sudo -n systemctl restart bitcoind-testnet4")
     deadline = time.time() + NODE_RECOVER_BOUND_S
     while time.time() < deadline and not any(h["healthy"] == 1 and h["at"] > restarted + 60 for h in live.health(restarted)):
         time.sleep(POLL_S)
     out.append(line("E.7", node_restart(live.service_lines(restarted), restarted, live.alarm_states(restarted), live.health(restarted))))
-    fees = sum(-sat(live.cli(WALLET, "gettransaction", t["txid"]).get("fee", 0)) for t in (tx, tx2) if t)
-    differences = json.loads(Path(live.reconciliation).read_text())
+    run_txs = [live.cli(WALLET, "gettransaction", t) for t in (txid, txid2)] + [t for t in (tx, tx2) if t]
+    fees = sum(-sat(t.get("fee", 0)) for t in (tx, tx2) if t)
+    last_at = last_transaction_at(run_txs)
+    record = live.reconciliation_after(last_at)
     end_balance = sat(live.cli(WALLET, "getbalances")["mine"]["trusted"])
-    out.append(line("E.8", reconciliation(differences, start_balance, end_balance, 2 * DEPOSIT_SAT, 2 * WITHDRAW_SAT, fees)))
+    out.append(line("E.8", reconciliation(record, last_at, start_balance, end_balance, 2 * DEPOSIT_SAT, 2 * WITHDRAW_SAT, fees)))
     groups = live.aws("ec2", "describe-security-groups", "--group-ids", EXCHANGE_GROUP, live.cert_group)
     out.append(line("E.9", network(live.probes(), groups, live.cert_group)))
     m1 = subprocess.run([sys.executable, "-I", str(ROOT / "check" / "mainnet_node_readonly.py"), "--since", os.environ.get("FBX_W0_TIME", "")],
@@ -371,7 +433,8 @@ def smoke(live):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("origin")
-    parser.add_argument("--reconciliation", required=True, help="3a-3 slice 4's reconciliation record's differences for the run, as a JSON list")
+    parser.add_argument("--reconciliation", required=True,
+                        help="3a-3 slice 4's reconciliation record for the run, as {\"at\": <Unix seconds>, \"differences\": [...]}, written after the run's last transaction")
     args = parser.parse_args()
     for tool in ("ssh", "aws", "terraform", "bash"):
         if shutil.which(tool) is None:
