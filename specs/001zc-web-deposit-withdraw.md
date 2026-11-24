@@ -69,8 +69,8 @@ sends that CA as an intermediate, and the exchange refuses any intermediate as `
 | Route | Use | Answers the page handles |
 |---|---|---|
 | `GET /v1/rails` (**new**, F2) | rails, minimum, live limits | 200 `{"rails":[{"asset","network","minimum","account_day_limit","exchange_day_limit"}]}`. Decimal strings in the asset's unit. The limits are the **asset's** limits in force: read from the writer's live `Ledgers::limits` (S27), shared by every rail of the asset, `null` when none. Gas rails are left out (`http.rs:5712`); a format-1 journal answers `[]` |
-| `GET /v1/deposit-address?asset=&network=` | the address | 200 `ready`/`pending` (S5, S20), 400 `rail`, 503 `records` |
-| `GET /v1/deposits`, `GET /v1/withdrawals` (`before`, `limit`) | history | 200; 400 `cursor`/`limit`. The withdrawals answer (**new**, build review 2) carries `"account"`, the account it lists, as `/v1/session` writes it (32 lower-case hex digits) |
+| `GET /v1/deposit-address?asset=&network=` | the address | 200 `ready`/`pending` (S5, S20), 400 `rail`, 503 `records`. Both 200 answers (**new**, build review 3b) carry `"account"`, the account the address is for, written as `/v1/session` writes it |
+| `GET /v1/deposits`, `GET /v1/withdrawals` (`before`, `limit`) | history | 200; 400 `cursor`/`limit`. The withdrawals answer (**new**, build review 2) and the deposits answer, first and older pages (**new**, build review 3b), carry `"account"`, the account they list, as `/v1/session` writes it (32 lower-case hex digits) |
 | `POST /v1/withdrawals` | request | 201 `{"id"}`, 200 repeat (S16), the 1o table, 429 `rate`, 503 `resuming` (S25). Optional `expect_account` (**new**, build review 2): 32 lower-case hex digits; 400 `expect_account` when malformed; 409 `account` when it is not the authenticated account, checked before the limiter and the writer, so nothing is written and no hold is made. Absent: as before (API-key clients) |
 | `DELETE /v1/withdrawals/{id}` | cancel | 200, 404 `withdrawal`, 409 `state`, 429, 503. Optional JSON body `{"expect_account"}` with the same rules (**new**, build review 2); an empty body is absent |
 | `GET /v1/balance` | balances | `btc_held` (S12) |
@@ -80,6 +80,25 @@ All calls go through `request`, `handleRead` and `guarded` (`app.js:128`, `:594`
 (`guarded`) resends only when the fresh `/v1/session` names the account the tab signed in as;
 otherwise it shows the sign-in screen with "your session ended; sign in again" and resends
 nothing (build review 2).
+
+**Deposit answers are bound to their account** (build review 3b, the account audit). The session
+cookie is shared by every tab, so another tab can switch it to account B while account A's page
+is open. On every path that reads them (the first read, the 5 s funds poll, the wait for a
+`pending` address, "Show older"), the page compares a deposit-address or deposits answer's
+`account` with the account this tab signed in as before it uses the answer. Only an equal answer
+is shown or kept: the address, its QR code and the deposit rows. Any other value, or none, is a
+session change, the same state as for a withdrawals answer of another account: nothing from that
+answer is shown or kept, the address and the QR code leave the screen with the rest of the Trading
+screen, and the page shows the sign-in screen with "your session ended; sign in again". F4 checks
+`another_accounts_deposit_address_never_shows_on_this_page` and
+`another_accounts_deposit_rows_never_show_on_this_page`.
+
+**Known limit: answers that carry no account.** `/v1/balance`, `/v1/orders/open`, `/v1/history`,
+`/v1/keys` and `/v1/rails` (its `account_day_limit` is per account) name no account, so the page
+cannot compare them. After another tab switches the session, they can show the other account's
+values for at most one poll, until the next withdrawals or deposits read (the funds poll, every
+5 s) ends the session. This plan does not
+fix them; `/v1/markets` is not per account.
 
 ## 4. Screens and their exact words
 
@@ -101,6 +120,8 @@ Without testnet4: "Deposits and withdrawals are not open on this exchange." A fa
   ("Copied" for 2 s after), a QR code of exactly that text (section 6), and "Credited after the
   network confirms it. The time varies; it can take an hour or more."
 - 400 `rail`: "This deposit route is closed."
+- An address answer of another account is never shown (section 3, deposit answers are bound to
+  their account).
 
 **Funds history: deposits.** Pending entries come first, then the rest:
 
@@ -518,7 +539,7 @@ Round 2: 5 of 6 fixed; its finding 1 stayed open through the history clear (new 
 |---|---|---|---|
 | 1 | High: a Send waiting for the lock still sends after Edit or an untick | accept | Rule 5 step 2's first line; F4 check `a_send_waiting_for_the_lock_then_unticked_or_edited_sends_nothing` |
 | 2 | High: a withdrawal finished by another tab slips between the history read and `g` | accept | Rule 5 step 1: `g` is read before the history read and must hold at the confirmation and under the lock; F4 check `a_history_read_held_while_another_tab_sends_and_clears_sends_nothing` |
-| 3 | High: another tab switches the shared session to another account | accept | Rule 5 step 2s: `/v1/session` under the lock before a store or resend; F4 check `a_session_switched_to_another_account_in_another_tab_sends_nothing` |
+| 3 | High: another tab switches the shared session to another account | accept | Rule 5 step 2s: `/v1/session` under the lock before a store or resend; F4 check `a_session_switched_to_another_account_in_another_tab_sends_nothing`. Build review 3b (account audit): the same switch could show B's deposit address on A's page for one poll, so the deposit-address and deposits answers carry `account` and the page shows them only for its own account (section 3); fbx-api tests and the F4 checks `another_accounts_deposit_address_never_shows_on_this_page`, `another_accounts_deposit_rows_never_show_on_this_page` |
 | 4 | High: the clear's two writes can be cut between | accept | Rule 5 step 4: the counter first, then the intent; a failed write keeps "Check"; F4 check `a_counter_write_that_fails_at_a_clear_stops_a_waiting_confirmation` |
 | 5 | Medium: the lost-cancel check passes on a non-200 cancel | accept | The check needs the real answer 200 and `cancelled`; a separate 503 case is unknown and not resent |
 
