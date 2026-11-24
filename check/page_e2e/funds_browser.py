@@ -1066,6 +1066,10 @@ def two_at_once(t):
 
 
 LOCK_HOLD = "() => { navigator.locks.request('fbx-withdrawal', () => new Promise((done) => { window.__unlock = done; })); }"
+HOLD_STORAGE = """
+window.__storageHeld = [];
+window.addEventListener("storage", (e) => { e.stopImmediatePropagation(); window.__storageHeld.push(e.key); }, true);
+"""
 
 
 def waiting_then_undone(t):
@@ -1098,6 +1102,70 @@ def waiting_then_undone(t):
             expect(withdraw(page).get_by_role("button", name="Review", exact=True)).to_be_visible()
     finally:
         holder.close()
+
+
+def held_history_read(t):
+    page = t.page
+    pace(t, 2)
+    other = t.ctx.new_page()
+    other.add_init_script(HOLD_STORAGE)
+    held, gate = [], {"open": False}
+
+    def hold(route):
+        if route.request.method != "GET" or gate["open"]:
+            route.continue_()
+            return
+        held.append((route, route.fetch()))
+
+    def until_held(n, what):
+        deadline = time.monotonic() + 30
+        while len(held) < n:
+            if time.monotonic() > deadline:
+                b.fail(f"the second tab's {what} read of its withdrawals was not held: {len(held)} held")
+            other.wait_for_timeout(50)
+
+    try:
+        other.goto("/")
+        b.heading(other, "Trading")
+        before, made = len(posts(t)), len(listed(page))
+        confirm(page, DESTS[6], "0.0002")
+        other.route(WITHDRAWALS, hold)
+        until_held(1, "poll")
+        b.settled(other)
+        withdraw(other).get_by_label(TO_LABEL, exact=True).fill(DESTS[6])
+        withdraw(other).get_by_label(AMOUNT_LABEL, exact=True).fill("0.0002")
+        withdraw(other).get_by_role("button", name="Review", exact=True).click()
+        until_held(2, "Review")
+        taken(t, page, send(page))
+        requested(t, page)
+        if intent(page, t.account) is not None:
+            b.fail("the first tab's withdrawal was not cleared")
+        gate["open"] = True
+        for route, answer in held:
+            try:
+                route.fulfill(response=answer)
+            except Exception:
+                pass
+        other.unroute(WITHDRAWALS)
+        shown = says(other, confirmation("0.0002", DESTS[6]))
+        one_of(says(other, CHANGED), shown)
+        if shown.count():
+            withdraw(other).get_by_label(TICK, exact=True).check()
+            send(other).click()
+            one_of(says(other, REQUESTED), check_button(other).or_(says(other, CHANGED)))
+            b.settled(other)
+        expect(send(other)).to_have_count(0)
+        if len(posts(t)) - before != 1 or len(listed(page)) - made != 1:
+            b.fail(f"a Review whose history read was held while another tab sent and cleared made {len(posts(t)) - before} requests and "
+                   f"{len(listed(page)) - made} withdrawals, not one")
+    finally:
+        gate["open"] = True
+        for route, answer in held:
+            try:
+                route.fulfill(response=answer)
+            except Exception:
+                pass
+        other.close()
 
 
 def check_waits(t):
@@ -1574,6 +1642,7 @@ CHECKS = [
     ("a_held_answer_then_history_clear_stops_a_waiting_confirmation", held_answer_clear),
     ("two_confirmations_released_at_once_in_two_tabs_make_one_request", two_at_once),
     ("a_send_waiting_for_the_lock_then_unticked_or_edited_sends_nothing", waiting_then_undone),
+    ("a_history_read_held_while_another_tab_sends_and_clears_sends_nothing", held_history_read),
     ("check_waits_while_the_original_send_holds_the_lock", check_waits),
     ("resuming_is_treated_as_unknown_and_check_resolves_it", resuming),
     ("frozen_and_clock_show_their_words", frozen_and_clock),
