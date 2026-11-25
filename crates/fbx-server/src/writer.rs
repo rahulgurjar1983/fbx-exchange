@@ -1853,6 +1853,13 @@ impl Writer {
             .map_or(0, |l| l.held(account, asset))
     }
 
+    /// The asset's business limits in force (record format 2, section 2): the launch's, or the
+    /// latest `limits_changed`. `None` on a journal with no custody terms.
+    #[must_use]
+    pub fn asset_limits(&self, asset: Asset) -> Option<fbx_journal::AssetLimits> {
+        self.book.ledgers.as_ref().map(|l| l.limits().get(asset))
+    }
+
     /// Whether withdrawals and credits of the asset are paused: its latest reconciliation
     /// showed a shortage (record format 2, section 4, "Pause and page").
     #[must_use]

@@ -55,6 +55,9 @@ Probes for S1 to S11 and S15 are in `spike-answers.jsonl` (no custody service); 
 | S27 | **Live limits are readable by no route.** `GET /internal/v1/journal` gives the launch's terms. `/v1/markets` `limits` are market limits. The live values are `Ledgers::limits` (`ledgers.rs:4310`, crate-private; no `Writer` accessor) and `daily` (`ledgers.rs:69`) | `internal_journal_limits`, `markets_limits`; code |
 | S28 | **Web Locks serialise tabs** (`lock-spike-answers.json`). Two tabs in Chromium 156, page script served from `'self'` under the front's real CSP, both secure contexts, no CSP violation. 20 rounds of two claims released at once: each time one stored an intent and the other waited until release, then saw that intent. A tab closed while holding releases the lock. A separate browser profile sees neither the lock nor the key | `all_rounds_one_stored_one_saw` true; `after_holder_tab_closed`; `other_context_sees_intent` null |
 | S29 | **The counter stops the held-answer race** (`lock-spike-r3-answers.json`; same front, CSP and Chromium; the exchange is simulated in-page, so this tests the procedure, not the answers). Control, with clearing outside the lock and no counter: B sends a second withdrawal (2 sends). Clearing under the lock with B queued first: B sees the intent and shows Check. Clear queued first: B's counter is stale, so it returns to Review. Clearing outside the lock but with the counter: Review. Each is 1 send. A held answer with the session ended: the lock is released, the intent kept, and the waiting Check in tab B resends the same `client_id` | `control_clear_outside_lock_no_generation` sends 2; `rule_*` sends 1; `session_end_settles_lock` |
+| S30 | **F2a settles the failure reversal** (`f2a-selftest-answers.txt`, the self-test's real answers). `POST /internal/v1/failure_reversed` `{id, occurrence: 1}` on a `failed` withdrawal answers 200; the withdrawal is `in_flight` again and its hold is taken again (available 30000 → 20000, held 0 → 0.0001). Pending deposits are listed in `/v1/deposits` under `pending` (txid, confirmations, amount), apart from `deposits` | `python3 -I check/page_e2e/custody_driver_selftest.py` |
+| S31 | **F3's funds stack** (`f3-spike-answers.jsonl`). A launch with `BTC/bitcoin-regtest`, `BTC/bitcoin-testnet4` and `USDT/ethereum-sepolia` starts; `/v1/rails` lists all three. The operator listener needs its own CA: with the custody CA the exchange stops, "FBX_OPERATOR_CA and FBX_CUSTODY_CA contain the same public key". `POST /operator/v1/limits_change`, signed by both launch operators over `fbx-limits-changed-v1` and the canonical body, answers 200, and the next `/v1/rails` shows BTC `account_day_limit` `"0.0004"` | `rails_three`, `operator_limits_change`, `rails_after_change` |
+| S32 | **A removed deposit re-included.** After `removed`, a `pending` report of the same identity lists it under `pending` while the `removed` entry stays; a second `credit` makes the one entry `credited` again in the new block. `limit=2` pages follow `next` | `deposits_after_removed`, `deposits_after_reincluded`, `deposits_after_credit_again`, `deposits_limit_2_next` |
 
 Driver note: its client must not trust the CA that signed its own certificate. OpenSSL then
 sends that CA as an intermediate, and the exchange refuses any intermediate as `unknown ca`
@@ -66,14 +69,36 @@ sends that CA as an intermediate, and the exchange refuses any intermediate as `
 | Route | Use | Answers the page handles |
 |---|---|---|
 | `GET /v1/rails` (**new**, F2) | rails, minimum, live limits | 200 `{"rails":[{"asset","network","minimum","account_day_limit","exchange_day_limit"}]}`. Decimal strings in the asset's unit. The limits are the **asset's** limits in force: read from the writer's live `Ledgers::limits` (S27), shared by every rail of the asset, `null` when none. Gas rails are left out (`http.rs:5712`); a format-1 journal answers `[]` |
-| `GET /v1/deposit-address?asset=&network=` | the address | 200 `ready`/`pending` (S5, S20), 400 `rail`, 503 `records` |
-| `GET /v1/deposits`, `GET /v1/withdrawals` (`before`, `limit`) | history | 200; 400 `cursor`/`limit` |
-| `POST /v1/withdrawals` | request | 201 `{"id"}`, 200 repeat (S16), the 1o table, 429 `rate`, 503 `resuming` (S25) |
-| `DELETE /v1/withdrawals/{id}` | cancel | 200, 404 `withdrawal`, 409 `state`, 429, 503 |
+| `GET /v1/deposit-address?asset=&network=` | the address | 200 `ready`/`pending` (S5, S20), 400 `rail`, 503 `records`. Both 200 answers (**new**, build review 3b) carry `"account"`, the account the address is for, written as `/v1/session` writes it |
+| `GET /v1/deposits`, `GET /v1/withdrawals` (`before`, `limit`) | history | 200; 400 `cursor`/`limit`. The withdrawals answer (**new**, build review 2) and the deposits answer, first and older pages (**new**, build review 3b), carry `"account"`, the account they list, as `/v1/session` writes it (32 lower-case hex digits) |
+| `POST /v1/withdrawals` | request | 201 `{"id"}`, 200 repeat (S16), the 1o table, 429 `rate`, 503 `resuming` (S25). Optional `expect_account` (**new**, build review 2): 32 lower-case hex digits; 400 `expect_account` when malformed; 409 `account` when it is not the authenticated account, checked before the limiter and the writer, so nothing is written and no hold is made. Absent: as before (API-key clients) |
+| `DELETE /v1/withdrawals/{id}` | cancel | 200, 404 `withdrawal`, 409 `state`, 429, 503. Optional JSON body `{"expect_account"}` with the same rules (**new**, build review 2); an empty body is absent |
 | `GET /v1/balance` | balances | `btc_held` (S12) |
 
 All calls go through `request`, `handleRead` and `guarded` (`app.js:128`, `:594`, `:766`). So 401,
-403 `aal`, 429 back-off, the CSRF retry and stale-answer dropping are inherited.
+403 `aal`, 429 back-off, the CSRF retry and stale-answer dropping are inherited. The CSRF retry
+(`guarded`) resends only when the fresh `/v1/session` names the account the tab signed in as;
+otherwise it shows the sign-in screen with "your session ended; sign in again" and resends
+nothing (build review 2).
+
+**Deposit answers are bound to their account** (build review 3b, the account audit). The session
+cookie is shared by every tab, so another tab can switch it to account B while account A's page
+is open. On every path that reads them (the first read, the 5 s funds poll, the wait for a
+`pending` address, "Show older"), the page compares a deposit-address or deposits answer's
+`account` with the account this tab signed in as before it uses the answer. Only an equal answer
+is shown or kept: the address, its QR code and the deposit rows. Any other value, or none, is a
+session change, the same state as for a withdrawals answer of another account: nothing from that
+answer is shown or kept, the address and the QR code leave the screen with the rest of the Trading
+screen, and the page shows the sign-in screen with "your session ended; sign in again". F4 checks
+`another_accounts_deposit_address_never_shows_on_this_page` and
+`another_accounts_deposit_rows_never_show_on_this_page`.
+
+**Known limit: answers that carry no account.** `/v1/balance`, `/v1/orders/open`, `/v1/history`,
+`/v1/keys` and `/v1/rails` (its `account_day_limit` is per account) name no account, so the page
+cannot compare them. After another tab switches the session, they can show the other account's
+values for at most one poll, until the next withdrawals or deposits read (the funds poll, every
+5 s) ends the session. This plan does not
+fix them; `/v1/markets` is not per account.
 
 ## 4. Screens and their exact words
 
@@ -95,6 +120,8 @@ Without testnet4: "Deposits and withdrawals are not open on this exchange." A fa
   ("Copied" for 2 s after), a QR code of exactly that text (section 6), and "Credited after the
   network confirms it. The time varies; it can take an hour or more."
 - 400 `rail`: "This deposit route is closed."
+- An address answer of another account is never shown (section 3, deposit answers are bound to
+  their account).
 
 **Funds history: deposits.** Pending entries come first, then the rest:
 
@@ -120,7 +147,8 @@ than shown." "Show older" follows `next`.
   not a Bitcoin testnet4 address." / "This is a real-bitcoin address. Only testnet4 addresses are
   taken here." / "The amount must be a number of BTC with at most 8 decimal places." / "The amount
   is below the minimum of 0.0001 BTC." / "The amount is more than your available 0.0001 BTC." /
-  "Your balance is not current; wait for it to update." (rule 4)
+  "Your balance is not current; wait for it to update." (rule 4). A failed read of `/v1/withdrawals` for rule 8
+  sends nothing: "Your withdrawals could not be read; review again."
 - **Confirmation** replaces the form: "Send 0.0003 BTC on Bitcoin testnet4 to tb1p…? Fee: none.
   This cannot be undone once it is sent." Then: "This page cannot tell a testnet4 address from a
   testnet3 or signet one. Coins sent to the wrong test network are lost." A tick box, "This address
@@ -164,7 +192,7 @@ sent."; 404 "No such withdrawal."; lost or 503 "Outcome unknown: reading your wi
 The faucet gains `faucet_empty`: "The faucet is empty; ask the operator." (S11)
 
 **Refresh.** Rails with their limits and the first pages of deposits and of withdrawals are read
-on one poll every 5 s, the address every 5 s while `pending`; balances keep the trading refresh, once a seal
+on one poll every 5 s (when the rails list has no `BTC/bitcoin-testnet4`, the page reads them once per load and stops), the address every 5 s while `pending`; pages hold 10 deposits; balances keep the trading refresh, once a seal
 (`app.js:560`). Each read **replaces** the first page shown, so a changed or re-included entry shows
 as the newest answer says. Pages from "Show older" are dropped when the first page changes. A
 failed or 429 read keeps the last answer, adds "Funds last updated 14:02:31 UTC; retrying." and
@@ -190,26 +218,55 @@ current."
    amount}` (not a secret) and the counter `fbx-withdrawal-gen:<account>`, an integer that starts
    at 0. Every tab of that account sees both; another account sees neither. Lock: the Web Lock
    `"fbx-withdrawal"` (S28). Only steps run under the lock change the key or the counter.
-   1. **Confirmation opens** (no lock). The confirmation records `g`, the counter's value now.
-   2. **Send** (under the lock). (a) If an intent is stored: send nothing; show it with "Check".
+   1. **Confirmation opens** (no lock). Review records `g`, the counter's value, in the same step
+      that finds no stored intent, before it reads `/v1/withdrawals`. The confirmation opens only
+      if no intent is stored and the counter is still `g`; else Review shows "Your withdrawals
+      changed; review again." The confirmation keeps that `g`.
+   2. **Send** (under the lock). First, if this confirmation is no longer the open one (Edit, or
+      another view) or its tick-box is cleared, send nothing. Then read `/v1/session` (step 2s).
+      (a) If an intent is stored: send nothing; show it with "Check".
       (b) Else, if the counter is not `g`: send nothing; return to Review with "Your withdrawals
       changed; review again." (c) Else: draw a `client_id` (`drawId()`, `app.js:723`), store the
       intent, add 1 to the counter, send the body, and wait for step 5's settlement.
-   3. **Check** (under the lock). Re-read the stored intent. If none, show "Nothing to check" and
+      Every withdrawal POST and cancel the page sends adds `expect_account`, the account this tab
+      signed in as (not stored in the intent). A 409 `account` answer is a session change: the
+      intent is kept, nothing is cleared, and the page shows the sign-in screen with "your session
+      ended; sign in again". This closes the gap between step 2s's read and the request.
+      **2s. Same account.** Under the lock, before a store or a resend, the page reads
+      `/v1/session`. If its `account` is not the account this tab signed in as (another tab
+      signed out and in as another account; the session cookie is shared), nothing is stored or
+      sent, and the page shows the sign-in screen with "your session ended; sign in again". A
+      401 does the same. A lost or failed read sends nothing and keeps the view.
+   3. **Check** (under the lock). Read `/v1/session` (step 2s). Re-read the stored intent. If none, show "Nothing to check" and
       stop. Else resend exactly that body, the same `client_id` (S16), and wait for step 5.
-   4. **Resolve** (under the lock; run by a history poll, a send's answer or a Check's answer). Clear
-      the intent and add 1 to the counter only when (a) history lists the intent's `client_id`, or
+   4. **Resolve** (under the lock; run by a history poll, a send's answer or a Check's answer). Add
+      1 to the counter, then clear the intent, only when (a) history lists the intent's `client_id`
+      and the history answer's `account` is the account this tab signed in as (any other account,
+      or none, is a session change as in step 5: nothing is cleared), or
       (b) the answer is to the step 2(c) send itself and is a 4xx other than 429. A Check's
       refusal, a 429, any 5xx and a lost answer never clear. A poll that sees the `client_id` queues this step.
+      The counter goes first, so a tab that dies between the two writes leaves a changed counter
+      or the intent, never neither. A storage write that fails keeps the intent shown with
+      "Check" and never reopens the form.
    5. **Settlement.** A locked step ends, releasing the lock, when the first of these happens: its
       answer arrives (then step 4's rules apply inside the same lock); the answer is lost; or the
       session changes (sign-out, 401, another account). On a session change the request is
       abandoned, the intent is kept, and the inherited `request` (`app.js:128`), which never
       settles then, is raced against a session-change promise so the lock is still released.
    6. **While an intent is stored** there is no Review, only "Check". Each tab re-reads the key on a
-      `storage` event and after a reload. Sign-out keeps it; the same account then sees "Check".
+      `storage` event and after a reload. Sign-out keeps it; the same account then sees "Check". A
+      confirmation already open in another tab stays open (a `storage` event can arrive after its
+      click); its Send then meets 2(a) or 2(b). A 2xx answer to Send or Check reads the first page of
+      `/v1/withdrawals` inside the same lock and clears by 4(a) when it lists the `client_id`; a tab
+      whose shown intent is cleared elsewhere shows "Withdrawal requested (number 54)." and "Done" when
+      its history lists it, else the form.
    7. **Fail closed.** Without `navigator.locks` there is no withdrawal form: "This browser cannot
       make withdrawals safely here; use a current Chrome, Edge, Firefox or Safari."
+      A storage read that throws (the intent key or the counter) is its own failure, never "no
+      intent" or 0. Review, Send, Check, the render, a `storage` event, a history resolution and a
+      clear all stop on it: nothing is stored, sent, or cleared, and the block shows only "This
+      page cannot read its saved withdrawal, so it cannot tell whether one is waiting; reload to try
+      again." A clear whose read throws is not a clear.
    8. **Second guard.** Review first reads `/v1/withdrawals`. If a `requested`, `sending` or
       `in_flight` one has the same `to` and `amount`, the confirmation adds "You already have
       withdrawal 54 of 0.0003 BTC to this address. Send another?" This also covers a second
@@ -294,6 +351,8 @@ the page-test image runs Python 3.12.3 (`page_test_python`). zbar is an apt pack
   `send`, `tx`, `txid`, `network_fee`, `change`, `expiry` null), `sent`, `completed`, and `failed`
   with a `proof` naming another spender (S21, S22); `cut` then `reconcile` with `holdings` `"0"`,
   which pauses the asset (S23).
+- The launch also lists `BTC/bitcoin-regtest` and `USDT/ethereum-sepolia` (S31), and an operator listener
+  with its own CA takes a limits change signed by the launch's two operator keys, kept per run (S31).
 - Every answer the browser sees is the real exchange's; the driver only plays custody. Today's stack
   keeps its format-1 journal, so the faucet-based trading checks stay (S11).
 
@@ -318,7 +377,7 @@ Each slice is a draft PR: plan, failing tests, code. Every touched test is red w
 | Slice | Builds |
 |---|---|
 | F1 | this plan |
-| F2a | **the driver spike slice**: `custody_driver.py`, the funds stack, and a self-test that drives one deposit to credited and one withdrawal each to completed, to failed, and to a failure reversal (`failure_reversed`, not yet spiked). The page is not touched. F3 and F4 acceptance checks are fixed only after F2a's answers are saved |
+| F2a | **the driver spike slice**: `custody_driver.py`, the funds stack, and a self-test that drives one deposit to credited and one withdrawal each to completed, to failed, and to a failure reversal (`failure_reversed`; S30: `in_flight` again, hold retaken). The page is not touched. F3 and F4 acceptance checks are fixed only after F2a's answers are saved |
 | F2 | `GET /v1/rails` |
 | F3 | deposit block, QR, held balance, deposit history, refresh |
 | F4 | withdraw block, confirmation, intent, history, cancel, refusal words |
@@ -358,13 +417,19 @@ Each slice is a draft PR: plan, failing tests, code. Every touched test is red w
   `failed_says_failed_and_the_hold_returns_and_claims_no_txid`
 - `completed_names_the_attempt_with_the_block_when_there_are_two_attempts` (driver: a `bump`) [page to server]
 - `a_failure_reversal_shows_the_state_the_api_reports_and_the_hold_again` (F2a settles the state) [page to server]
-- [page to server] `cancel_returns_the_hold_and_a_lost_cancel_is_not_resent`,
+- [page to server] `cancel_returns_the_hold_and_a_lost_cancel_is_not_resent` (the lost cancel's real answer is
+  200 and the state `cancelled`; a cancel answered 503 is unknown, stays `requested` and is not
+  resent),
   `limit_after_a_cancel_paused_after_a_shortage_and_rate_show_their_words`, `insufficient_after_another_session_spends_shows_review_again`
 - `resuming_is_treated_as_unknown_and_check_resolves_it` [wording and control flow]
 - [page to server] **first check of F4**: `a_held_answer_then_history_clear_stops_a_waiting_confirmation`
   (A's answer held after the server took it; history lists it; B waits; one withdrawal; S29 as a
   real-exchange check), then `two_confirmations_released_at_once_in_two_tabs_make_one_request`,
   `check_waits_while_the_original_send_holds_the_lock`,
+  `a_send_waiting_for_the_lock_then_unticked_or_edited_sends_nothing` (step 2's first line),
+  `a_history_read_held_while_another_tab_sends_and_clears_sends_nothing` (step 1),
+  `a_session_switched_to_another_account_in_another_tab_sends_nothing` (step 2s),
+  `a_counter_write_that_fails_at_a_clear_stops_a_waiting_confirmation` (step 4's order),
   `after_the_original_is_abandoned_check_gets_429_or_5xx_and_the_intent_stays` (abandoned by step 5's
   lost-answer path), `sign_out_with_a_held_answer_releases_the_lock_for_other_tabs`, and
   `an_unresolved_intent_survives_sign_out_and_shows_only_to_its_account`
@@ -467,3 +532,21 @@ Round 2: 5 of 6 fixed; its finding 1 stayed open through the history clear (new 
 | 2 | High: Check could not resend | accept | Two locked branches: step 2 (Send refuses a stored intent) and step 3 (Check re-reads and resends it exactly) |
 | 3 | Medium: lock held after sign-out | accept | Step 5: the locked step settles on a session change (request abandoned, intent kept), raced against the never-settling `request`; S29's session case; F4 cross-tab sign-out check |
 | 4 | Medium: held-original Check test unreachable | accept | Split into `check_waits_while_the_original_send_holds_the_lock` and `after_the_original_is_abandoned_check_gets_429_or_5xx_and_the_intent_stays` |
+
+## 16. Build review 1 of F4 (Codex, `plan1zc-build-review2-codex.txt`; rulings `plan1zc-build-answers.md`)
+
+| # | Finding | Ruling | What changed |
+|---|---|---|---|
+| 1 | High: a Send waiting for the lock still sends after Edit or an untick | accept | Rule 5 step 2's first line; F4 check `a_send_waiting_for_the_lock_then_unticked_or_edited_sends_nothing` |
+| 2 | High: a withdrawal finished by another tab slips between the history read and `g` | accept | Rule 5 step 1: `g` is read before the history read and must hold at the confirmation and under the lock; F4 check `a_history_read_held_while_another_tab_sends_and_clears_sends_nothing` |
+| 3 | High: another tab switches the shared session to another account | accept | Rule 5 step 2s: `/v1/session` under the lock before a store or resend; F4 check `a_session_switched_to_another_account_in_another_tab_sends_nothing`. Build review 3b (account audit): the same switch could show B's deposit address on A's page for one poll, so the deposit-address and deposits answers carry `account` and the page shows them only for its own account (section 3); fbx-api tests and the F4 checks `another_accounts_deposit_address_never_shows_on_this_page`, `another_accounts_deposit_rows_never_show_on_this_page` |
+| 4 | High: the clear's two writes can be cut between | accept | Rule 5 step 4: the counter first, then the intent; a failed write keeps "Check"; F4 check `a_counter_write_that_fails_at_a_clear_stops_a_waiting_confirmation` |
+| 5 | Medium: the lost-cancel check passes on a non-200 cancel | accept | The check needs the real answer 200 and `cancelled`; a separate 503 case is unknown and not resent |
+
+## 17. Build review 2 of F4 (Codex, `plan1zc-build-review3-codex.txt`; rulings `plan1zc-build-answers.md`, Review round 2)
+
+| # | Finding | Ruling | What changed |
+|---|---|---|---|
+| 1 | High: the session can switch after step 2s's read, and the CSRF retry resends under the new session | accept | Section 3: `expect_account` on the withdrawal POST and cancel, refused 409 `account` by the exchange before anything is written; the CSRF retry compares accounts; rule 5 step 2(c). fbx-api tests and the F4 check `a_session_switched_after_the_session_read_or_at_the_csrf_retry_makes_no_withdrawal` |
+| 2 | High: a storage read failure reads as no intent and counter 0 | accept | Rule 5 step 7: a read failure is its own state on every path; F4 check `a_storage_read_failure_keeps_the_intent_and_opens_no_form` |
+| 3 | High: a history answer of another account can clear the intent | accept | Section 3: the withdrawals answer carries `account`; rule 5 step 4(a) uses it only when it is the tab's account. fbx-api test and the F4 check `another_accounts_history_with_the_same_client_id_keeps_the_intent` |
