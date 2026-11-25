@@ -619,9 +619,15 @@ class Stub(http.server.BaseHTTPRequestHandler):
         self.refuse(404, "withdrawal")
 
 
+class StubServer(http.server.ThreadingHTTPServer):
+    def handle_error(self, request, client_address):
+        if not isinstance(sys.exc_info()[1], (BrokenPipeError, ConnectionResetError)):
+            super().handle_error(request, client_address)
+
+
 @contextlib.contextmanager
 def stub(handler=Stub, host=None, **scenario):
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    server = StubServer(("127.0.0.1", 0), handler)
     server.host = host or StubHost(**scenario)
     server.host.origin = f"http://127.0.0.1:{server.server_address[1]}"
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -747,7 +753,7 @@ def withdrawal_check():
     for case, scenario in (("an accepted mainnet address", {"accept_mainnet": True}),
                            ("an accepted unfunded amount", {"accept_unfunded": True}),
                            ("a mainnet address taken with its answer lost, listed on the second page",
-                            {"accept_mainnet": True, "drop_after_take": True, "newer_after_take": 60})):
+                            {"accept_mainnet": True, "drop_after_take": True, "newer_after_take": 120})):
         with stub(**scenario) as (origin, host):
             got = called(m.withdrawal_problems, session(m, origin), origin)
             taken = [w for w in host.made if w["client_id"] in {p.get("client_id") for p in host.posts}]
