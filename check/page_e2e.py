@@ -62,9 +62,9 @@ def feed_certificates(fixture):
 STORES = {"postgres": "/var/lib/postgresql/data", "minio": "/data"}
 
 
-def stores_in_memory(project, env):
+def stores_in_memory(project, env, files=FILES):
     for service, path in STORES.items():
-        r = compose(project, env, "exec", "-T", service, "cat", "/proc/mounts", check=False, timeout=60)
+        r = compose(project, env, "exec", "-T", service, "cat", "/proc/mounts", check=False, timeout=60, files=files)
         if r.returncode != 0:
             fail(f"the {service} container's mounts could not be read: {r.stderr[-1000:]}")
         kinds = [fields[2] for fields in (line.split() for line in r.stdout.splitlines())
@@ -176,6 +176,7 @@ def funds_page(only=None, repeat=1):
             if r.returncode != 0:
                 logs = compose(project, env, "logs", "--no-color", "--tail", "60", check=False, files=FUNDS_FILES).stdout
                 fail(f"the funds stack did not come up: {r.stderr[-2000:]}\n{logs[-4000:]}")
+            stores_in_memory(project, env, files=FUNDS_FILES)
             chosen = ["-e", f"FBX_FUNDS_CHECK={only}", "-e", f"FBX_FUNDS_REPEAT={repeat}"] if only else []
             r = compose(project, env, "run", "--rm", "--no-deps", "-T", *chosen, "page-test", check=False, timeout=1800,
                         capture=False, files=FUNDS_FILES)
