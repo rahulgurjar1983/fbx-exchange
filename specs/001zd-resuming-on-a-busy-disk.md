@@ -1,7 +1,7 @@
 # Plan 1zd: 503 resuming on a busy disk (issue #198)
 
-Status: draft plan, 2026-11-25, not yet reviewed. Risk tier: A for part 2 (the clock check guards
-every seal's time and the lease budget), C for part 1 (check stacks only). Measured on
+Status: draft plan, 2026-11-25, after Codex review round 1 (section 13). Risk tier C: check
+stacks only; no product code changes. Measured on
 fbx-exchange `main` dc3e265d. Evidence is in `~/claude/fbx-next/design-review-2026-11-18/`:
 `issue198-repro.txt` (this plan's reproduction, four runs), `plan1zc-build3-page-e2e-run1.txt`,
 `-run2.txt`, `plan1zc-build3-r2-diagnosis.txt`, `plan1zc-build3-r2-funds-page-run2-198.log`,
@@ -11,7 +11,7 @@ fbx-exchange `main` dc3e265d. Evidence is in `~/claude/fbx-next/design-review-20
 
 The page checks stop failing on 503 `resuming` when other builders load the box. The exchange
 answers `resuming` only when its writer is truly behind its schedule. The clock rule (spec 1
-Records 7) keeps its full strength.
+Records 7) is not touched.
 
 ## 2. What the code does (proven by reading it)
 
@@ -36,7 +36,8 @@ Kratos and the page), the funds-page images retagged, 1,000 ms seals. A driver s
 order every 0.25 s and a cancel-all every tenth write for 300 s: 60 s as found, 150 s with added
 load, then the rest. Added load: `cpu` is four `yes > /dev/null`; `io` is a loop of 1 GiB `dd ...
 conv=fsync` on `/`, a 500 GB laptop HDD (`/sys/block/sda/queue/rotational` = 1). The rest of the box
-already ran at 24-67% IO pressure. One run per arm.
+already ran at 24-67% IO pressure (avg10 at each stack-up), and that pressure varied between runs. One
+run per arm, not interleaved.
 
 | Run | `resuming` (as found / load / after) | Longest run of `resuming` | `seal_skipped` late / records / clock | `chrony_read_failed` |
 |---|---|---|---|---|
@@ -52,24 +53,24 @@ any run.
 
 ## 4. Cause
 
-**Proven (code plus measurement).** The long `resuming` windows are writer turns longer than the
-seal interval (C1-C3). They come from the journal database's and the bucket's writes waiting
-behind other writes on the same disk: disk load alone gives them, and moving that data to tmpfs
-removes them under the same CPU and disk load. On this box the other builders' Docker stacks and
-builds supply that disk load.
+**Proven by code.** A long `resuming` window is a run of writer turns longer than the seal
+interval (C1-C3). Anything that slows a turn makes one: a journal commit, a bucket write, or the
+seal's inline clock read (C7).
 
-**Proven not the cause here.** The clock read. With disk load alone there were 58 s windows and
-no clock read failed. The one `chrony_read_failed` came at the moment load started. It was the
-same stall hitting a spawn inside the container. Its journaled fault lasted 3.3 s only because the
-writer was stalled (C9).
+**Strong preliminary evidence (section 3).** On this box the long windows come from disk
+contention: the journal database's and the bucket's writes wait behind other writes on the same
+HDD. Disk load alone gave 58 s windows with no failed clock read. The same CPU and disk load with
+both stores on tmpfs gave none. This is one run per arm, with background pressure that varied, so
+it is not a proof.
 
-**Proven by code, but not measured as a cause.** The seal's inline spawn (C7) is on the writer's
-turn. On a 500 ms interval (the pilot, C11) one slow spawn uses up the interval. It is a real
-cause of `resuming`, but a second-order one.
+**What it does not show.** It does not separate the database from MinIO: both moved to tmpfs
+together. It does not rule out a contribution from slow but successful inline clock reads (C7):
+those are not logged, and the host-side spawn timing is not the timing inside the container. The
+one `chrony_read_failed` came at the moment load started; its journaled fault lasted 3.3 s because
+the writer was stalled (C9).
 
 **Still a guess.** Whether the pilot host's disk ever stalls this way. Its journal is on its own
-EBS volume, which no other builder shares. It gets stalls only from the host itself: image pulls,
-logs, a full disk.
+EBS volume, which no other builder shares; section 8 lists what the pilot must measure.
 
 ## 5. Why the clock check exists (what must not weaken)
 
@@ -89,123 +90,108 @@ logs, a full disk.
 - **Record format 2, section 2** (C10): a confirmation stamp may be no older than 500 ms at its
   commit.
 
-Part 1 does not touch any of these. Part 2 keeps them all, with one stated change of wording.
+This plan touches none of these.
 
 ## 6. Options
 
-**Part 1: the checks' stacks.**
-
-- **A. The page-check stack keeps the journal database and MinIO data on tmpfs (recommended).**
+- **A. The page-check stack keeps the journal database and MinIO data on tmpfs (chosen).**
   `check/page_e2e.compose.yaml` overrides `postgres` and `minio`: `volumes: !override []` and a
-  tmpfs at `/var/lib/postgresql/data` and `/data` (sized, as `check/test_env.sh:56` sizes the test
-  database's at 1 GiB). This is what `check/test_env.sh` already does for the cargo test database
-  (`check/test_db_volume_selftest.sh` holds it there). Measured: 0 `resuming` under the load that
-  gave 58 s windows. `check/docker_smoke.sh` keeps disk volumes: it is the prod-like smoke, and its
-  restart and install steps need a database that outlives a container.
+  1 GiB tmpfs at `/var/lib/postgresql/data` and at `/data`, as `check/test_env.sh:56` keeps the
+  cargo tests' database on a 1 GiB tmpfs. MinIO runs as the secrets' owner, so its tmpfs is mode
+  1777 (measured: it starts and serves in section 3's tmpfs run). Kratos's database lives in the
+  same `postgres` service (`deploy/compose.identity.yaml:2-7`), so it moves too.
 - **B. Leave the stacks, make the checks wait longer.** Rejected. The page already resends
   `resuming` (plan 1zc S25). A check that waits out 58 s windows hides a slow writer instead of
   testing the page.
 
-**Part 2: the clock read on the writer's turn.**
+**Coverage boundary of A.** No page check needs PostgreSQL or MinIO data to survive a container
+restart, or asserts real fsync durability: `recovery_and_throttling`
+(`check/page_e2e/browser.py:585`) injects an `off_chain` HTTP answer, and the harness takes the
+stack down at its end (`check/page_e2e.py:86`). So tmpfs keeps every page check's purpose. It does
+remove the page checks' incidental coverage of disk latency, full disks and persistence faults.
+`check/docker_smoke.sh` stays on disk volumes, but it does not cover every such fault either; a
+disk-backed restart or fault-injection check is its own plan if those faults are wanted.
 
-- **C. The seal decides on the follower's reading, with a stated age (recommended, after part
-  1).** The seal stops spawning and takes `clock.reading()`. It trusts the reading only if its read
-  began no more than `SEAL_READING_AGE` before the seal's decision. That is `CHRONY_EVERY +
-  CHRONY_READ_BOUND` = 700 ms, in `fbx-budget`: a healthy follower always has a reading that young.
-  An older reading skips the seal as `clock`, as a failed read does today. The seal path's budget
-  becomes `[COMMIT]`. Records 7's "reads the error before every seal" becomes "decides on a reading
-  begun at most 700 ms before the seal". Why this keeps the rule: chrony's error bound grows only
-  by its dispersion rate between updates, microseconds a second for a disciplined clock, so 0.7 s
-  is far inside the 1 ms bound. The confirmation stamp (C10) already trusts the cached reading in
-  the same way.
-- **D. Read chronyd's command port in-process instead of spawning `chronyc`.** One UDP `tracking`
-  request and reply, under the same 500 ms bound, with no `exec`. This makes the follower cheap, but
-  it needs a fake command server in place of `trusted-chronyc` in every stack and test. Later, and
-  only if the pilot shows follower faults.
-- **E. A larger read bound.** Rejected. It lengthens the lease budget's seal path and every
-  stamp's age. With the read still inline it makes the writer later, not earlier.
-- **F. A request that finds the writer `Behind` catches up itself.** Not in this plan. Issue #147
-  kept `resuming` as honest back-pressure. Catching up would turn it into silent `late` skips while
-  requests keep coming.
-- **G. Read the kernel's time status (`adjtimex(2)`, no modes).** chronyd sets `maxerror`,
-  `esterror` and `STA_UNSYNC` when it disciplines the clock (Linux clears `STA_UNSYNC` only with
-  `rtcsync`, which the pilot host sets). The local chronyd runs with `-x` and never touches the
-  kernel, and `maxerror` is not chrony's tracking bound. It needs a spike before any plan uses it.
-
-**What a pilot host on t3/t3a sees.** Both are burstable. When CPU credits run out, each vCPU drops
-to its baseline share. Then every spawn, and every commit's CPU, slows. The journal is on the
-host's own EBS volume, so other builders cannot stall it, but the host's own image pulls and logs
-can. With a 500 ms interval, C7's inline spawn alone can make one seal late. After C, a slow
-follower shows as 503 `clock` and `seal_skipped` `clock`, which the page and the on-call page
-already handle. Measuring the pilot's own turn times is the pilot smoke's job (section 10, question
-3).
+**Not done, and why: the seal's inline clock read.** A first draft moved the seal's clock read off
+the writer's turn onto the follower's cached reading, aged at most 700 ms. Review round 1 showed
+that this weakens Records 7 (finding 1: a reading near the 1 ms bound, a lost sync or a leap
+announcement can begin after the cached read, which the per-seal read would catch). It showed too
+that 700 ms does not hold when two healthy reads are slow in a row (finding 2), and that the lease
+paths were not fully audited (finding 6: the `request` path holds `CHRONY` too). The per-seal check
+stays as it is. Reading chronyd's socket in-process, a larger read bound and `adjtimex(2)` are not
+taken up either.
 
 ## 7. Recommendation
 
-1. Part 1, option A now: it ends the repeated page-check failures with a check-stack change only,
-   and the reproduction shows it does.
-2. Part 2, option C as the next slice, after review: it takes the only spawn off the writer's
-   turn, matters most at the pilot's 500 ms interval, and keeps every guarantee in section 5, with a
-   stated age.
-3. D waits on pilot evidence. E and B are rejected. F stays out. G waits on a spike.
+Option A only. It ends the repeated page-check failures with a check-stack change, and the
+reproduction is strong preliminary evidence that it does. The load experiment is kept as a
+repeatable script (`~/claude/fbx-next/design-review-2026-11-18/issue198-experiment/`, with a README): an
+experiment, not a gate.
 
-## 8. Build or buy (searched 2026-11-25)
+## 8. What the pilot must measure (follow-up for the go-live slice, not built here)
 
-- **Part 1** uses Compose's own `tmpfs` and `!override`, already used in this repo
-  (`deploy/aws/compose.pilot.yaml:40`, `deploy/compose.yaml` `tmpfs: [/tmp]`). Nothing to buy.
-- **`chrony-candm`** (crates.io, from Amazon; 0.1.2, Feb 2024, docs.rs shows 0.1.3) is a Rust client
-  for chronyd's command protocol, with `RequestBody::Tracking` and an async client. It fits D
-  exactly, but it is **GPL-2.0**, and `deny.toml`'s `[licenses] allow` lists only permissive
-  licences, so `cargo deny` refuses it.
-- **chrony's packet format** is defined in `candm.h` (default port 323). A hand-written client for
-  one request and one reply would have to work from the documented layout, not from copied GPL
-  code.
-- **`chronyc -c tracking`** is chrony's documented machine-readable output. C keeps it.
-- **Kernel `adjtimex(2)`** is standard and needs only `libc`/`nix`; see G.
-- Monitoring agents (Telegraf's chrony input, the Go `chrony_exporter`) either run `chronyc` or
-  speak the same socket. None is a Rust library.
+The pilot runs 500 ms seals on a burstable `t3.small` with its journal on the host's EBS volume
+(C11). Before its result is used to judge any writer change, it should record:
 
-## 9. Slices, checks first (each red before its code)
+| What | How | Pages when (proposed, from `fbx-budget`) |
+|---|---|---|
+| Writer turn duration | per seal, or the max per minute | a turn over the seal interval (500 ms) more than 5 times in a minute |
+| Journal commit duration | per commit, max per minute | over `STATEMENT_BOUND` / 2 (1,250 ms) |
+| Bucket write duration | per put, max per minute | over half of `bucket_put(lease)` |
+| Clock read duration and failures | inline and follower, max per minute | over `CHRONY_READ_BOUND` / 2 (250 ms), or any `chrony_read_failed` |
+| Skipped seals by reason | `seal_skipped` `late`, `records`, `clock` per minute | any `records` or `clock`; `late` above 1 a minute |
+| EBS | CloudWatch `VolumeQueueLength`, `VolumeTotalWriteTime` / `VolumeWriteOps`, `BurstBalance` or the instance's `EBSIOBalance%` (names to be confirmed in that slice) | queue length above 1 for 5 minutes; write latency above 50 ms |
+| CPU credits | `CPUCreditBalance`, `CPUSurplusCreditsCharged` | balance under 20% of its maximum |
+| Disk space | host `df` of the journal's volume | under 20% free |
 
-Slice 1 is this plan only. Each later slice commits its failing checks first, then the change.
+The thresholds are proposals, to be set in that slice with a baseline under representative load.
 
-**Slice 2 (part 1).**
+## 9. Build or buy (searched 2026-11-25)
+
+- Option A uses Compose's own `tmpfs` and `!override`, already used in this repo
+  (`deploy/aws/compose.pilot.yaml:40`; `deploy/compose.yaml` `tmpfs: [/tmp]`). Nothing to buy.
+- For the clock read (not done, section 6): `chrony-candm` (crates.io, from Amazon, 0.1.2) is a
+  Rust client for chronyd's command protocol, but it is GPL-2.0, which `deny.toml`'s
+  `[licenses] allow` refuses. `chronyc -c tracking` stays chrony's documented interface.
+
+## 10. Slices, checks first (each red before its code)
+
+Slice 1 is this plan only. Slice 2 commits its failing check, then the change.
 
 | # | Check | Red today because |
 |---|---|---|
-| 9.1 | `check/page_e2e_volumes_selftest.sh`: `docker compose ... config --format json` for page_e2e's files gives `postgres` a tmpfs at `/var/lib/postgresql/data` and `minio` one at `/data`, and neither a named volume. It runs with no Docker daemon needed (`config` only) and is added to CI's selftest step | both services mount named volumes |
-| 9.2 | The proof run (not CI): `issue198-repro.txt`'s `run.sh`, moved to `check/resuming_under_disk_load.sh`, run with `LOAD=both` on the page_e2e files. Phase B shows 0 `resuming`, 0 `seal_skipped` `late` and 0 `records`. It fails hard if `yes`, `dd` or Docker is missing | on `main` the same run gave 19 `resuming` and 111 `late` |
+| 10.1 | `check/page_e2e.py`, once the stack is up and before the browser runs: from inside the running `postgres` and `minio` containers it reads `/proc/mounts` and requires a `tmpfs` mount at `/var/lib/postgresql/data` and at `/data`. It fails by name if the container or `cat` is missing, and prints `PASS: the page check's journal database and MinIO keep their data in memory (tmpfs)` | both directories are named volumes on the disk, so the mount lines say `ext4` |
 
-**Slice 3 (part 2, option C).**
+The README's existing row for the page check (`python3 -I check/page_e2e.py ...`, every line
+`PASS`) covers it; no new row.
 
-| # | Check | Red today because |
-|---|---|---|
-| 9.3 | `a_seal_takes_no_clock_read_on_the_writer_turn` (`crates/fbx-api/tests/service.rs`): a chronyc-fed `SystemClock` whose stub counts its runs, tokio's paused clock, no follower, ten seals due: 0 runs during the service's turns | `seal` spawns once per seal (C7): 10 |
-| 9.4 | `a_seal_on_a_reading_older_than_its_age_is_skipped_as_clock`: one synchronised reading, then the paused clock moved by `SEAL_READING_AGE` + 1 ms; the due time is journaled `seal_skipped` `clock`, with no `seal` | `SEAL_READING_AGE` does not exist (does not compile) |
-| 9.5 | `a_seal_on_a_reading_inside_its_age_seals`: the same at `SEAL_READING_AGE` - 1 ms; a `seal` is written | does not compile |
-| 9.6 | `a_slow_clock_read_never_makes_a_write_resuming` (`tests/binary.rs`): the stub `chronyc` sleeps 450 ms (inside the bound), 500 ms seals; 20 faucet claims over 10 s answer 200, none `resuming`. Load can only add `clock` faults, which are counted, not failed on | each seal's turn spends 450 ms in the spawn |
-| 9.7 | `the_seal_path_budget_has_no_chrony_read` (`fbx-budget`): `PATHS`' `seal` is `[COMMIT]` | it is `[COMMIT, CHRONY]` |
-
-## 10. Owner questions, with defaults
+## 11. Owner questions, with defaults
 
 1. Page checks keep the journal and MinIO data on tmpfs, while `docker_smoke.sh` keeps disk?
    Default: yes, as `test_env.sh` already does for cargo tests.
-2. May a seal decide on a clock reading begun up to 700 ms before it, instead of a read at the
-   seal? Default: yes, with the age in `fbx-budget` and spec 1 Records 7 reworded.
-3. Should the pilot smoke journal the writer's turn times so the pilot's own `resuming` risk is
-   measured, not guessed? Default: yes, in plan 1x's smoke.
-4. May the exchange take a GPL-2.0 dependency (`chrony-candm`) if option D is ever needed?
-   Default: no.
+2. Should the go-live slice add section 8's measurements and alarms? Default: yes.
 
-## 11. Out of scope
+## 12. Out of scope
 
-The writer's own speed on a slow disk (a product question only if the pilot shows it); issue #196
+The seal's inline clock read and any other writer change (section 6); the funds page check's
+stack, which is not on `main` yet and inherits this overlay if it uses page_e2e's files; issue #196
 (the cancel check); fbx-custody #24's harness (its `records_unavailable` is the same disk stall,
 and option A's pattern may fit its stack too); the `resuming` message text ("journaling the
 scheduled times missed while down"), which reads as a restart while the writer is only behind.
 
-## 12. Done when
+## 13. Done when
 
-Slice 2's selftest is red on `main` and green after it. The proof run shows 0 `resuming` in phase
-B. Slice 3's checks are red on `main` and green after it. CI is green. Spec 1 Records 7 names the
-age.
+Slice 2's check is red on `main` and green after it; a whole `check/page_e2e.py` run is green;
+CI is green.
+
+## 14. Review round 1 (Codex, `plan1zd-review1-codex.txt`; rulings `plan1zd-answers.md`)
+
+| # | Finding | Ruling |
+|---|---|---|
+| 1 | A cached clock reading weakens Records 7 | Accepted: the clock change is dropped (section 6) |
+| 2 | 700 ms does not hold with two slow reads | Accepted: dropped with it |
+| 3 | The experiment is preliminary, not proof | Accepted: section 4 reworded, with what it does not show |
+| 4 | The tmpfs trade-off is narrower than stated | Accepted: coverage boundary in section 6 |
+| 5 | The checks proved shape, not outcome | Accepted: the check reads the running containers' mounts (10.1); the load run is an experiment |
+| 6 | The lease paths were not fully audited | Accepted: dropped with the clock change |
+| 7 | The pilot has no measurement plan | Accepted in a small form: section 8, a follow-up |
