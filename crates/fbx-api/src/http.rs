@@ -1228,6 +1228,7 @@ enum Read {
     Deposits(Option<(u64, String)>, usize),
     Open,
     DepositAddress(String),
+    Rails,
 }
 
 enum CreationError {
@@ -2322,6 +2323,7 @@ impl App {
             .route("/v1/backup-position", get(backup_position))
             .route("/v1/balance", get(balance))
             .route("/v1/deposit-address", get(deposit_address))
+            .route("/v1/rails", get(rails))
             .route("/v1/deposits", get(list_deposits))
             .route("/v1/withdrawals", post(withdrawal).get(list_withdrawals))
             .route(
@@ -3011,7 +3013,7 @@ async fn dispatch<C: Clock + 'static, F: Feed>(
             };
             let deposit = (status == StatusCode::OK).then_some((account, rail));
             let body = if status == StatusCode::OK {
-                json!({"state": "pending"})
+                json!({"state": "pending", "account": format!("{:032x}", account.get())})
             } else {
                 json!({"code": "rail"})
             };
@@ -3945,7 +3947,7 @@ fn release_ready<C: Clock + 'static, F: Feed>(
             && let Some((address, position)) = service.writer().deposit_address(account, &rail)
             && service.address_inside(position)
         {
-            answer.body = json!({"state": "ready", "address": address});
+            answer.body = json!({"state": "ready", "address": address, "account": format!("{:032x}", account.get())});
         }
         let _ = reply.send(Ok(answer));
     }
@@ -4110,6 +4112,29 @@ fn pending_for_read<C: Clock + 'static, F: Feed>(
     }
 }
 
+fn rails_answer(writer: &Writer) -> Value {
+    let rails: Vec<_> = writer
+        .custody_rails()
+        .iter()
+        .filter_map(|rail| {
+            let (asset, scale) = match rail.asset() {
+                "BTC" => (Asset::Btc, 8),
+                "USDT" => (Asset::Usdt, 6),
+                _ => return None,
+            };
+            let limits = writer.asset_limits(asset)?;
+            Some(json!({
+                "asset": rail.asset(),
+                "network": rail.network(),
+                "minimum": decimal(rail.minimum, scale),
+                "account_day_limit": limits.day.map(|d| decimal(d, scale)),
+                "exchange_day_limit": limits.exchange_day.map(|d| decimal(d, scale)),
+            }))
+        })
+        .collect();
+    json!({ "rails": rails })
+}
+
 fn read_answer(
     writer: &Writer,
     account: AccountId,
@@ -4134,6 +4159,7 @@ fn read_answer(
             })
         }
         Read::DepositAddress(_) => unreachable!(),
+        Read::Rails => rails_answer(writer),
         Read::Deposits(before, limit) => {
             deposit_list(writer, account, before.as_ref(), *limit, pending)
         }
@@ -4165,7 +4191,7 @@ fn read_answer(
                 }).collect();
                 json!({"id": item.id, "client_id": item.client_id, "asset": asset, "network": network, "to": item.to, "amount": decimal(item.amount, scale), "fee": decimal(item.fee, scale), "state": state, "attempts": attempts})
             }).collect();
-            json!({"withdrawals": withdrawals, "next": next})
+            json!({"withdrawals": withdrawals, "next": next, "account": format!("{:032x}", account.get())})
         }
         Read::Open => json!({
             "orders": open.iter().map(|o| json!({
@@ -4251,13 +4277,13 @@ fn deposit_list(
                 })
             })
             .collect();
-        let mut body = json!({"pending": pending, "deposits": deposits, "next": next});
+        let mut body = json!({"pending": pending, "deposits": deposits, "next": next, "account": format!("{:032x}", account.get())});
         if pending_more {
             body["pending_more"] = json!(true);
         }
         body
     } else {
-        json!({"deposits": deposits, "next": next})
+        json!({"deposits": deposits, "next": next, "account": format!("{:032x}", account.get())})
     }
 }
 
@@ -5334,6 +5360,23 @@ async fn deposit_address(
     .await
 }
 
+async fn rails(
+    State(st): Shared,
+    ConnectInfo(peer): Peer,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    match st
+        .auth(&method, &uri, &headers, &body, peer, Scope::Read)
+        .await
+    {
+        Ok(account) => read(&st, account, Read::Rails).await,
+        Err(e) => st.error(e),
+    }
+}
+
 async fn balance(
     State(st): Shared,
     ConnectInfo(peer): Peer,
@@ -5493,6 +5536,28 @@ fn withdrawal_error(code: &'static str) -> ApiError {
     ApiError::new(StatusCode::BAD_REQUEST, code, format!("invalid {code}"))
 }
 
+fn expected_account(body: &[u8], account: AccountId) -> Result<(), ApiError> {
+    let Ok(v) = serde_json::from_slice::<Value>(body) else {
+        return Ok(());
+    };
+    let Some(field) = v.get("expect_account") else {
+        return Ok(());
+    };
+    let named = field
+        .as_str()
+        .filter(|t| t.len() == 32 && t.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+        .and_then(|t| u128::from_str_radix(t, 16).ok())
+        .ok_or_else(|| withdrawal_error("expect_account"))?;
+    if named != account.get() {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "account",
+            "the request names another account",
+        ));
+    }
+    Ok(())
+}
+
 fn withdrawal_amount(raw: &str, precision: u32) -> Option<u128> {
     let (whole, fraction) = raw.split_once('.').unwrap_or((raw, ""));
     if whole.is_empty()
@@ -5636,6 +5701,9 @@ async fn cancel_withdrawal(
         Ok(account) => account,
         Err(e) => return st.error(e),
     };
+    if let Err(e) = expected_account(&body, account) {
+        return st.error(e);
+    }
     let admitted = {
         let limiter = st.withdrawal.lock().unwrap_or_else(PoisonError::into_inner);
         crate::sign_in::admitted(&limiter, &account)
@@ -5684,6 +5752,9 @@ async fn withdrawal(
         Ok(account) => account,
         Err(e) => return st.error(e),
     };
+    if let Err(e) = expected_account(&body, account) {
+        return st.error(e);
+    }
     let admitted = {
         let limiter = st.withdrawal.lock().unwrap_or_else(PoisonError::into_inner);
         crate::sign_in::admitted(&limiter, &account)

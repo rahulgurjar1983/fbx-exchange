@@ -19,6 +19,7 @@
     already_expired: "the order has already expired",
     changed_by_fill: "a fill changed the order first",
     faucet_used: "the faucet was already claimed today",
+    faucet_empty: "The faucet is empty; ask the operator.",
     outcome_pending: "a batch outcome is pending; try again in a moment",
   };
   const UNAVAILABLE = {
@@ -30,6 +31,56 @@
     unavailable: "the exchange is not answering; try again shortly",
   };
 
+  const FUNDS_ASSET = "BTC";
+  const FUNDS_NETWORK = "bitcoin-testnet4";
+  const FUNDS_POLL_MS = 5000;
+  const FUNDS_BACKOFF_MS = 60000;
+  const FUNDS_STALE_MS = 30000;
+  const ADDRESS_WAIT_MS = 120000;
+  const COPIED_MS = 2000;
+  const FUNDS_PAGE = 10;
+  const SVG = "http://www.w3.org/2000/svg";
+  const QR_CELL = 4;
+  const QR_MARGIN = 4;
+  const SUSPENSE = {
+    below_minimum: "below the minimum",
+    unassigned_address: "sent to an address that is not yours",
+    wrong_asset: "the wrong coin",
+    over_limit: "over the deposit limit",
+    unknown_origin: "from an unknown sender",
+    rail_stopped: "the route was closed",
+  };
+  const TESTNET_WARNING = "Testnet coins only. Testnet coins have no value. Send only BTC on the Bitcoin testnet4 network to this address. Real bitcoin sent here is lost.";
+  const LOCK = "fbx-withdrawal";
+  const BALANCE_FRESH_MS = 10000;
+  const LIVE = new Set(["requested", "sending", "in_flight"]);
+  const W_UNREADABLE = "This page cannot read its saved withdrawal, so it cannot tell whether one is waiting; reload to try again.";
+  const NO_LOCKS = "This browser cannot make withdrawals safely here; use a current Chrome, Edge, Firefox or Safari.";
+  const W_ADDRESS = {
+    mainnet: "This is a real-bitcoin address. Only testnet4 addresses are taken here.",
+    invalid: "This is not a Bitcoin testnet4 address.",
+  };
+  const W_FORMAT = "The amount must be a number of BTC with at most 8 decimal places.";
+  const W_STALE = "Your balance is not current; wait for it to update.";
+  const W_CHANGED = "Your withdrawals changed; review again.";
+  const W_UNREAD = "Your withdrawals could not be read; review again.";
+  const W_NOTHING = "Nothing to check";
+  const W_NETWORKS = "This page cannot tell a testnet4 address from a testnet3 or signet one. Coins sent to the wrong test network are lost.";
+  const W_REFUSALS = {
+    address: "The exchange refused this address for Bitcoin testnet4.",
+    amount: "The exchange refused this amount: it must be at least the minimum and whole satoshis.",
+    insufficient: "Not enough available BTC; your balance changed. Review again.",
+    limit: "Over your BTC withdrawal limit for today (UTC), or the exchange's.",
+    paused: "Withdrawals of BTC are paused by the exchange; try later.",
+    frozen: "Your account is frozen; contact the operator.",
+    clock: "Withdrawals are paused: the exchange's clock is not trusted.",
+    client_id: "This request clashed with an earlier one; start again.",
+    rail: "This withdrawal route is closed.",
+    rate: "Too many withdrawal requests; wait a minute.",
+  };
+  const BECH32 = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+  const BASE58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+
   const app = document.getElementById("app");
   app.setAttribute("aria-busy", "false");
   const showBusy = () => app.setAttribute("aria-busy", String(Boolean(s.writing || s.leaving)));
@@ -40,7 +91,16 @@
   let s = fresh();
 
   function fresh() {
+    let end = null;
+    const ended = new Promise((done) => {
+      end = done;
+    });
     return {
+      ended,
+      end,
+      balanceAt: 0,
+      balanceGood: "",
+      balanceTimer: null,
       email: "",
       verification: null,
       csrf: null,
@@ -57,8 +117,12 @@
       polling: false,
       writing: false,
       leaving: false,
+      funds: null,
     };
   }
+
+  const wordFor = (table, code) => (Object.hasOwn(table, code) ? table[code] : String(code));
+  const utcNow = () => new Date().toISOString().slice(11, 19);
 
   function el(tag, attrs, ...children) {
     const node = document.createElement(tag);
@@ -223,9 +287,15 @@
     say("the exchange is not answering; try again shortly");
   }
 
+  function renew() {
+    const old = s;
+    s = fresh();
+    old.end();
+  }
+
   async function boot() {
     stop();
-    s = fresh();
+    renew();
     showBusy();
     let w;
     try {
@@ -378,7 +448,7 @@
 
   function sessionEnded() {
     stop();
-    s = fresh();
+    renew();
     showBusy();
     showSignIn();
     say("your session ended; sign in again");
@@ -498,15 +568,18 @@
     await refresh();
     await readKeys(true);
     schedule();
+    startFunds();
   }
 
   function stop() {
     if (s.timer) clearTimeout(s.timer);
     s.timer = null;
+    stopFunds();
   }
 
   function schedule() {
-    stop();
+    if (s.timer) clearTimeout(s.timer);
+    s.timer = null;
     if (s.leaving) return;
     s.timer = setTimeout(async () => {
       await refresh();
@@ -523,7 +596,7 @@
     const m = s.market;
     const balances = el("dl", { "aria-label": "Balances" });
     for (const [name, id] of [["USDT available", "usdt_available"], ["USDT reserved", "usdt_reserved"],
-      ["BTC available", "btc_available"], ["BTC reserved", "btc_reserved"], ["Fee reserved", "fee_reserved"]]) {
+      ["BTC available", "btc_available"], ["BTC reserved", "btc_reserved"], ["BTC held for withdrawals", "btc_held"], ["Fee reserved", "fee_reserved"]]) {
       balances.append(el("dt", { text: name }), el("dd", { "aria-label": name, id: `b-${id}`, text: "…" }));
     }
     const sideSelect = el("select", { id: "side", name: "side" }, el("option", { value: "buy", text: "buy" }), el("option", { value: "sell", text: "sell" }));
@@ -531,7 +604,9 @@
     screen("Trading",
       el("p", { text: `${m.market}: tick ${m.tick} USDT, lot ${m.lot} BTC, fee ${point(String(m.taker_fee_micros), 6)} USDT per fill, a seal every ${seconds(s.interval)}.` }),
       el("h3", { text: "Balances" }), balances,
+      el("p", { id: "balance-freshness", "aria-label": "Balance freshness" }),
       el("button", { type: "button", text: "Claim faucet", on: { click: () => once(faucet) } }),
+      fundsPart(),
       el("h3", { text: "Order" }),
       form(() => once(placeFromForm),
         el("p", {}, el("label", { for: "side", text: "Side" }), sideSelect),
@@ -563,10 +638,25 @@
     mine.polling = true;
     try {
       for (let round = 0; round < 2; round += 1) {
-        const b = await request("GET", "/v1/balance");
-        if (s !== mine || !handleRead(b)) return;
+        let b;
+        try {
+          b = await request("GET", "/v1/balance");
+        } catch (e) {
+          staleBalance(mine);
+          throw e;
+        }
+        if (s !== mine) return;
+        if (!handleRead(b)) {
+          staleBalance(mine);
+          return;
+        }
+        mine.balanceAt = Date.now();
+        mine.balanceGood = utcNow();
+        setText("balance-freshness", "");
+        armBalance(mine);
         for (const id of ["usdt_available", "usdt_reserved", "fee_reserved"]) setText(`b-${id}`, amounts.usdt(b.data[id]));
         for (const id of ["btc_available", "btc_reserved"]) setText(`b-${id}`, amounts.btc(b.data[id]));
+        setText("b-btc_held", typeof b.data.btc_held === "string" ? b.data.btc_held : "?");
         const o = await request("GET", "/v1/orders/open");
         if (s !== mine || !handleRead(o)) return;
         renderOrders(o.data.orders || []);
@@ -585,6 +675,907 @@
       mine.polling = false;
     }
   }
+
+  function staleBalance(mine) {
+    if (s !== mine) return;
+    setText("balance-freshness", mine.balanceGood ? `Balances last updated ${mine.balanceGood} UTC; not current.` : "Balances are not current.");
+  }
+
+  function armBalance(mine) {
+    if (mine.balanceTimer) clearTimeout(mine.balanceTimer);
+    mine.balanceTimer = setTimeout(() => staleBalance(mine), FUNDS_STALE_MS);
+  }
+
+  function fundsPart() {
+    return el("section", { "aria-label": "Funds", id: "funds" },
+      el("h3", { text: "Funds" }),
+      el("div", { id: "funds-rails" }),
+      el("div", { id: "funds-blocks", hidden: "" },
+        el("section", { "aria-label": "Deposit" },
+          el("h4", { text: "Deposit BTC on Bitcoin testnet4" }),
+          el("p", { text: TESTNET_WARNING }),
+          el("div", { id: "deposit-address" })),
+        el("section", { "aria-label": "Withdraw" },
+          el("h4", { text: "Withdraw BTC on Bitcoin testnet4" }),
+          el("p", { text: "Testnet coins only. Testnet coins have no value." }),
+          el("div", { id: "withdraw" }),
+          el("p", { id: "funds-limits", "aria-label": "Withdrawal limits" })),
+        el("section", { "aria-label": "Funds history" },
+          el("h4", { text: "Funds history" }),
+          el("p", { id: "pending-more" }),
+          el("ul", { id: "deposits", "aria-label": "Deposits" }),
+          el("button", { type: "button", id: "deposits-older", text: "Show older", hidden: "", on: { click: showOlder } }),
+          el("p", { id: "w-cancel" }),
+          el("ul", { id: "withdrawals", "aria-label": "Withdrawals" }),
+          el("button", { type: "button", id: "withdrawals-older", text: "Show older", hidden: "", on: { click: showOlderWithdrawals } }))),
+      el("p", { id: "funds-freshness", "aria-label": "Funds freshness" }),
+      el("p", { id: "funds-stale" }));
+  }
+
+  function startFunds() {
+    stopFunds();
+    if (s.leaving) return;
+    const f = { rails: null, railsAt: "", railsStale: false, address: null, shown: null, pendingSince: null, first: null, firstKey: "",
+      older: [], next: null, goodAt: "", interval: FUNDS_POLL_MS, polling: false, olderBusy: false, timer: null, staleTimer: null,
+      w: null, wFirst: null, wKey: "", wOlder: [], wNext: null, wOlderBusy: false, resolving: false };
+    s.funds = f;
+    f.w = lockable() ? intentView("") : { view: "nolocks" };
+    renderWithdraw(f);
+    armStale(f);
+    pollFunds();
+  }
+
+  function stopFunds() {
+    const f = s.funds;
+    if (!f) return;
+    if (f.timer) clearTimeout(f.timer);
+    if (f.staleTimer) clearTimeout(f.staleTimer);
+    f.timer = null;
+    f.staleTimer = null;
+    s.funds = null;
+  }
+
+  function armStale(f) {
+    if (f.staleTimer) clearTimeout(f.staleTimer);
+    f.staleTimer = setTimeout(() => {
+      if (s.funds !== f) return;
+      setText("funds-stale", "Funds are not current.");
+      f.railsStale = true;
+      if (f.rails) renderLimits(f, supportedRail(f.rails));
+    }, FUNDS_STALE_MS);
+  }
+
+  async function pollFunds() {
+    const mine = s;
+    const f = mine.funds;
+    if (!f || f.polling) return;
+    f.polling = true;
+    let good = false;
+    try {
+      good = await readFunds(mine, f);
+    } catch (e) {
+      good = false;
+    } finally {
+      f.polling = false;
+    }
+    if (s !== mine || s.funds !== f) return;
+    if (good === "closed") {
+      if (f.staleTimer) clearTimeout(f.staleTimer);
+      f.staleTimer = null;
+      setText("funds-freshness", "");
+      setText("funds-stale", "");
+      return;
+    }
+    if (good) {
+      f.goodAt = utcNow();
+      f.interval = FUNDS_POLL_MS;
+      setText("funds-freshness", "");
+      setText("funds-stale", "");
+      armStale(f);
+    } else {
+      f.interval = Math.min(FUNDS_BACKOFF_MS, f.interval * 2);
+      if (f.goodAt) setText("funds-freshness", `Funds last updated ${f.goodAt} UTC; retrying.`);
+    }
+    f.timer = setTimeout(pollFunds, f.interval);
+  }
+
+  function fundsRead(r) {
+    if (r.status === 200 && r.data && typeof r.data === "object") return true;
+    if (r.status === 401) sessionEnded();
+    else if (r.status === 403 && r.data && r.data.code === "aal") stepUp();
+    return false;
+  }
+
+  const supportedRail = (rails) => (rails || []).find((r) => r && r.asset === FUNDS_ASSET && r.network === FUNDS_NETWORK) || null;
+
+  async function readFunds(mine, f) {
+    let r;
+    try {
+      r = await request("GET", "/v1/rails");
+    } catch (e) {
+      if (s === mine && s.funds === f) {
+        f.railsStale = true;
+        renderRails(f);
+      }
+      return false;
+    }
+    if (s !== mine || s.funds !== f) return false;
+    if (!fundsRead(r) || !Array.isArray(r.data.rails)) {
+      f.railsStale = true;
+      renderRails(f);
+      return false;
+    }
+    f.rails = r.data.rails;
+    f.railsAt = utcNow();
+    f.railsStale = false;
+    renderRails(f);
+    if (!supportedRail(f.rails)) return "closed";
+    if (!f.address || f.address.state !== "ready") {
+      const a = await request("GET", `/v1/deposit-address?asset=${FUNDS_ASSET}&network=${FUNDS_NETWORK}`);
+      if (s !== mine || s.funds !== f) return false;
+      if (a.status === 400 && a.data && a.data.code === "rail") {
+        f.address = { state: "closed" };
+      } else if (fundsRead(a)) {
+        if (a.data.account !== mine.account) {
+          sessionEnded();
+          return false;
+        }
+        f.address = a.data;
+      } else {
+        return false;
+      }
+      renderAddress(f);
+    }
+    const d = await request("GET", `/v1/deposits?limit=${FUNDS_PAGE}`);
+    if (s !== mine || s.funds !== f || !fundsRead(d)) return false;
+    if (d.data.account !== mine.account) {
+      sessionEnded();
+      return false;
+    }
+    acceptDeposits(f, d.data);
+    const w = await request("GET", `/v1/withdrawals?limit=${FUNDS_PAGE}`);
+    if (s !== mine || s.funds !== f || !fundsRead(w) || !Array.isArray(w.data.withdrawals)) return false;
+    if (w.data.account !== mine.account) {
+      sessionEnded();
+      return false;
+    }
+    acceptWithdrawals(f, w.data);
+    syncWithdraw(f);
+    resolveFromHistory(mine, f);
+    return true;
+  }
+
+  function renderRails(f) {
+    const box = document.getElementById("funds-rails");
+    const blocks = document.getElementById("funds-blocks");
+    if (!box || !blocks) return;
+    if (f.rails === null) {
+      box.replaceChildren(el("p", { text: "Deposits and withdrawals could not be loaded; they will be tried again." }));
+      return;
+    }
+    const lines = f.rails.filter((r) => r !== supportedRail(f.rails))
+      .map((r) => el("p", { text: `${String(r && r.asset)} on ${String(r && r.network)} is not supported on this page.` }));
+    const rail = supportedRail(f.rails);
+    if (!rail) lines.unshift(el("p", { text: "Deposits and withdrawals are not open on this exchange." }));
+    box.replaceChildren(...lines);
+    blocks.hidden = !rail;
+    renderLimits(f, rail);
+  }
+
+  function renderLimits(f, rail) {
+    const line = document.getElementById("funds-limits");
+    if (!line || !rail) return;
+    const day = rail.account_day_limit;
+    const limit = day === null || day === undefined
+      ? `You have no BTC day limit, as of ${f.railsAt} UTC.`
+      : `Your BTC limit is ${String(day)} a day (UTC), over all BTC routes, as of ${f.railsAt} UTC. Cancelled withdrawals still count toward it.`;
+    line.textContent = `At least ${String(rail.minimum)} BTC. ${limit} The exchange's own daily limit can refuse sooner. No exchange fee; the exchange pays the network fee.${f.railsStale ? " (not current)" : ""}`;
+  }
+
+  function renderAddress(f) {
+    const box = document.getElementById("deposit-address");
+    if (!box) return;
+    const a = f.address || {};
+    if (a.state === "ready" && typeof a.address === "string") {
+      if (f.shown === a.address) return;
+      f.shown = a.address;
+      const address = a.address;
+      box.replaceChildren(
+        el("p", { text: "Your deposit address" }),
+        el("p", {}, el("code", { "aria-label": "Your deposit address", text: address })),
+        el("p", {}, el("button", { type: "button", text: "Copy address", on: { click: (e) => copyAddress(e.currentTarget, address) } })),
+        el("p", { id: "copy-result" }),
+        qrCode(address),
+        el("p", { text: "Credited after the network confirms it. The time varies; it can take an hour or more." }));
+      return;
+    }
+    f.shown = null;
+    if (a.state === "closed") {
+      f.pendingSince = null;
+      box.replaceChildren(el("p", { text: "This deposit route is closed." }));
+      return;
+    }
+    if (f.pendingSince === null) f.pendingSince = Date.now();
+    const lines = [el("p", { text: "Your deposit address is being made." })];
+    if (Date.now() - f.pendingSince >= ADDRESS_WAIT_MS) {
+      lines.push(el("p", { text: "Your deposit address is not ready yet. The deposit service may be stopped; tell the operator." }));
+    }
+    box.replaceChildren(...lines);
+  }
+
+  async function copyAddress(button, address) {
+    try {
+      await navigator.clipboard.writeText(address);
+    } catch (e) {
+      setText("copy-result", "Copy failed; select the address and copy it.");
+      return;
+    }
+    setText("copy-result", "");
+    button.textContent = "Copied";
+    setTimeout(() => {
+      button.textContent = "Copy address";
+    }, COPIED_MS);
+  }
+
+  function rect(x, y, size, fill) {
+    const node = document.createElementNS(SVG, "rect");
+    for (const [k, v] of [["x", x], ["y", y], ["width", size], ["height", size], ["fill", fill]]) node.setAttribute(k, String(v));
+    return node;
+  }
+
+  function qrCode(text) {
+    if (typeof qrcode !== "function") return el("p", { text: "The QR code could not be drawn; copy the address instead." });
+    const q = qrcode(0, "M");
+    q.addData(text, "Byte");
+    q.make();
+    const n = q.getModuleCount();
+    const size = (n + 2 * QR_MARGIN) * QR_CELL;
+    const svg = document.createElementNS(SVG, "svg");
+    for (const [k, v] of [["width", size], ["height", size], ["viewBox", `0 0 ${size} ${size}`], ["role", "img"], ["aria-label", "QR code of your deposit address"]]) {
+      svg.setAttribute(k, String(v));
+    }
+    svg.append(rect(0, 0, size, "#ffffff"));
+    for (let row = 0; row < n; row += 1) {
+      for (let col = 0; col < n; col += 1) {
+        if (q.isDark(row, col)) svg.append(rect((col + QR_MARGIN) * QR_CELL, (row + QR_MARGIN) * QR_CELL, QR_CELL, "#000000"));
+      }
+    }
+    return svg;
+  }
+
+  function acceptDeposits(f, data) {
+    const pending = Array.isArray(data.pending) ? data.pending : [];
+    const listed = Array.isArray(data.deposits) ? data.deposits : [];
+    const next = typeof data.next === "string" ? data.next : null;
+    const more = data.pending_more === true;
+    const key = JSON.stringify([pending, listed, next, more]);
+    if (key === f.firstKey) return;
+    f.firstKey = key;
+    f.first = { pending, listed, more };
+    f.older = [];
+    f.next = next;
+    renderDeposits(f);
+  }
+
+  function depositLine(d, pending) {
+    const amount = `${String(d.amount)} ${String(d.asset)}`;
+    let words;
+    if (pending) {
+      const n = d.confirmations;
+      words = `Pending: ${amount}, ${n === 1 ? "1 confirmation" : `${String(n)} confirmations`}. Not spendable yet.`;
+    } else if (d.state === "credited") {
+      words = `Credited: ${amount}, in block ${String(d.block && d.block.height)}.`;
+    } else if (d.state === "suspense") {
+      words = `Needs operator review: ${amount}, not credited (${wordFor(SUSPENSE, d.reason)}).`;
+    } else if (d.state === "removed") {
+      words = `Removed: ${amount}. The block was replaced; it may come back as pending.`;
+    } else {
+      words = `${String(d.state)}: ${amount}.`;
+    }
+    return el("li", {}, el("span", { text: words }), " ", el("span", { text: `Transaction ${String(d.txid)}` }));
+  }
+
+  function renderDeposits(f) {
+    const list = document.getElementById("deposits");
+    if (!list || !f.first) return;
+    list.replaceChildren(...f.first.pending.map((d) => depositLine(d, true)),
+      ...[...f.first.listed, ...f.older].map((d) => depositLine(d, false)));
+    setText("pending-more", f.first.more ? "More pending deposits than shown." : "");
+    const older = document.getElementById("deposits-older");
+    if (older) older.hidden = f.next === null;
+  }
+
+  async function showOlder() {
+    const mine = s;
+    const f = mine.funds;
+    if (!f || f.next === null || f.olderBusy) return;
+    const before = f.next;
+    const key = f.firstKey;
+    f.olderBusy = true;
+    let r;
+    try {
+      r = await request("GET", `/v1/deposits?limit=${FUNDS_PAGE}&before=${encodeURIComponent(before)}`);
+    } catch (e) {
+      return;
+    } finally {
+      f.olderBusy = false;
+    }
+    if (s !== mine || s.funds !== f || f.firstKey !== key || f.next !== before || !fundsRead(r)) return;
+    if (r.data.account !== mine.account) return sessionEnded();
+    f.older.push(...(Array.isArray(r.data.deposits) ? r.data.deposits : []));
+    f.next = typeof r.data.next === "string" ? r.data.next : null;
+    renderDeposits(f);
+  }
+
+  function polymod(values) {
+    const generator = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3];
+    let chk = 1;
+    for (const v of values) {
+      const top = chk >>> 25;
+      chk = (((chk & 0x1ffffff) << 5) ^ v) >>> 0;
+      for (let i = 0; i < 5; i += 1) {
+        if ((top >>> i) & 1) chk = (chk ^ generator[i]) >>> 0;
+      }
+    }
+    return chk;
+  }
+
+  function eightBits(data) {
+    let acc = 0;
+    let n = 0;
+    const out = [];
+    for (const v of data) {
+      acc = ((acc << 5) | v) & 0xfff;
+      n += 5;
+      while (n >= 8) {
+        n -= 8;
+        out.push((acc >> n) & 0xff);
+      }
+    }
+    if (n >= 5 || ((acc << (8 - n)) & 0xff)) return null;
+    return out;
+  }
+
+  function segwit(hrp, text) {
+    if ([...text].some((c) => c.charCodeAt(0) < 33 || c.charCodeAt(0) > 126)) return false;
+    if (text.toLowerCase() !== text && text.toUpperCase() !== text) return false;
+    const bech = text.toLowerCase();
+    const pos = bech.lastIndexOf("1");
+    if (pos < 1 || pos + 7 > bech.length || bech.length > 90 || bech.slice(0, pos) !== hrp) return false;
+    const data = [];
+    for (const c of bech.slice(pos + 1)) {
+      const d = BECH32.indexOf(c);
+      if (d < 0) return false;
+      data.push(d);
+    }
+    const codes = [...hrp].map((c) => c.charCodeAt(0));
+    const check = polymod([...codes.map((c) => c >> 5), 0, ...codes.map((c) => c & 31), ...data]);
+    const spec = check === 1 ? "bech32" : check === 0x2bc830a3 ? "bech32m" : null;
+    const values = data.slice(0, -6);
+    if (spec === null || values.length < 1) return false;
+    const version = values[0];
+    const program = eightBits(values.slice(1));
+    if (program === null || program.length < 2 || program.length > 40 || version > 16) return false;
+    if (version === 0 && program.length !== 20 && program.length !== 32) return false;
+    return (version === 0) === (spec === "bech32");
+  }
+
+  async function base58Version(text) {
+    if (!/^[1-9A-HJ-NP-Za-km-z]{20,40}$/.test(text)) return null;
+    let n = 0n;
+    for (const c of text) n = n * 58n + BigInt(BASE58.indexOf(c));
+    const bytes = [];
+    while (n > 0n) {
+      bytes.unshift(Number(n & 0xffn));
+      n >>= 8n;
+    }
+    for (const c of text) {
+      if (c !== "1") break;
+      bytes.unshift(0);
+    }
+    if (bytes.length !== 25) return null;
+    const raw = new Uint8Array(bytes);
+    const once1 = await crypto.subtle.digest("SHA-256", raw.slice(0, 21));
+    const twice = new Uint8Array(await crypto.subtle.digest("SHA-256", once1));
+    for (let i = 0; i < 4; i += 1) {
+      if (twice[i] !== raw[21 + i]) return null;
+    }
+    return raw[0];
+  }
+
+  async function addressKind(text) {
+    if (typeof text !== "string") return "invalid";
+    const lower = text.toLowerCase();
+    if (lower.startsWith("tb1")) return segwit("tb", text) ? "testnet" : "invalid";
+    if (lower.startsWith("bc1")) return segwit("bc", text) ? "mainnet" : "invalid";
+    let version = null;
+    try {
+      version = await base58Version(text);
+    } catch (e) {
+      version = null;
+    }
+    if (version === 0x6f || version === 0xc4) return "testnet";
+    if (version === 0x00 || version === 0x05) return "mainnet";
+    return "invalid";
+  }
+  window.fbxAddress = addressKind;
+
+  const plain = (sats) => point(sats.toString(), 8).replace(/\.?0+$/, "");
+  const intentKey = (account) => `fbx-withdrawal-intent:${account}`;
+  const genKey = (account) => `fbx-withdrawal-gen:${account}`;
+
+  function lockable() {
+    try {
+      return Boolean(navigator.locks && typeof navigator.locks.request === "function" && window.localStorage);
+    } catch (e) {
+      return false;
+    }
+  }
+
+  class Unreadable extends Error {}
+
+  function stored(key) {
+    try {
+      return localStorage.getItem(key);
+    } catch (e) {
+      throw new Unreadable();
+    }
+  }
+
+  function readIntent(account) {
+    const raw = stored(intentKey(account));
+    if (raw === null) return null;
+    let v;
+    try {
+      v = JSON.parse(raw);
+    } catch (e) {
+      throw new Unreadable();
+    }
+    if (!v || !Number.isSafeInteger(v.client_id) || v.client_id <= 0 || v.asset !== FUNDS_ASSET || v.network !== FUNDS_NETWORK
+      || typeof v.to !== "string" || typeof v.amount !== "string") throw new Unreadable();
+    return { client_id: v.client_id, asset: v.asset, network: v.network, to: v.to, amount: v.amount };
+  }
+
+  function readGen(account) {
+    const raw = stored(genKey(account));
+    if (raw === null) return 0;
+    const n = Number(raw);
+    if (raw === "" || !Number.isSafeInteger(n) || n < 0) throw new Unreadable();
+    return n;
+  }
+
+  function storeIntent(account, intent) {
+    const g = readGen(account);
+    localStorage.setItem(intentKey(account), JSON.stringify(intent));
+    localStorage.setItem(genKey(account), String(g + 1));
+  }
+
+  function clearIntent(account, clientId) {
+    const now = readIntent(account);
+    if (!now || now.client_id !== clientId) return true;
+    const g = readGen(account);
+    try {
+      localStorage.setItem(genKey(account), String(g + 1));
+      localStorage.removeItem(intentKey(account));
+    } catch (e) {
+      return false;
+    }
+    return true;
+  }
+
+  function unread(f, e) {
+    if (!(e instanceof Unreadable)) throw e;
+    if (f && s.funds === f) {
+      f.w = { view: "unread" };
+      renderWithdraw(f);
+    }
+  }
+
+  function formView(note, typed) {
+    return { view: "form", note: note || "", to: (typed && typed.to) || "", amount: (typed && typed.amount) || "" };
+  }
+
+  function intentView(note) {
+    let intent;
+    try {
+      intent = readIntent(s.account);
+      readGen(s.account);
+    } catch (e) {
+      if (!(e instanceof Unreadable)) throw e;
+      return { view: "unread" };
+    }
+    return intent ? { view: "intent", note: note || "", client_id: intent.client_id } : formView(note);
+  }
+
+  function showIntent(f, note) {
+    f.w = intentView(note);
+    renderWithdraw(f);
+    return f.w.view === "intent" ? f.w.client_id : null;
+  }
+
+  function settle(mine, promise) {
+    return Promise.race([
+      promise.then((r) => (r === null ? { kind: "lost" } : { kind: "answer", r }), () => ({ kind: "lost" })),
+      mine.ended.then(() => ({ kind: "ended" })),
+    ]);
+  }
+
+  function renderWithdraw(f) {
+    const box = document.getElementById("withdraw");
+    if (!box || s.funds !== f || !f.w) return;
+    const w = f.w;
+    if (w.view === "nolocks") {
+      box.replaceChildren(el("p", { text: NO_LOCKS }));
+      return;
+    }
+    if (w.view === "unread") {
+      box.replaceChildren(el("p", { text: W_UNREADABLE }));
+      return;
+    }
+    if (w.view === "confirm") {
+      const tick = el("input", { type: "checkbox", id: "w-tick", name: "w-tick" });
+      const sendButton = el("button", { type: "button", text: "Send withdrawal", disabled: "", on: { click: () => once(() => sendWithdrawal(f, w, tick)) } });
+      tick.addEventListener("change", () => {
+        sendButton.disabled = !tick.checked;
+      });
+      const lines = [el("p", { text: `Send ${w.amount} BTC on Bitcoin testnet4 to ${w.to}? Fee: none. This cannot be undone once it is sent.` }),
+        el("p", { text: W_NETWORKS })];
+      if (w.live) lines.push(el("p", { text: `You already have withdrawal ${w.live.id} of ${w.live.amount} BTC to this address. Send another?` }));
+      box.replaceChildren(...lines,
+        el("p", {}, tick, el("label", { for: "w-tick", text: "This address is from my testnet4 wallet" })),
+        el("p", {}, sendButton, " ", el("button", { type: "button", text: "Edit", on: { click: () => {
+          if (f.w !== w) return;
+          f.w = formView("", w.typed);
+          renderWithdraw(f);
+        } } })));
+      return;
+    }
+    if (w.view === "intent") {
+      let intent;
+      try {
+        intent = readIntent(s.account);
+      } catch (e) {
+        return unread(f, e);
+      }
+      if (intent) {
+        box.replaceChildren(el("p", { text: `Your withdrawal may or may not have been taken: ${intent.amount} BTC to ${intent.to}.` }),
+          ...(w.note ? [el("p", { text: w.note })] : []),
+          el("p", {}, el("button", { type: "button", text: "Check", on: { click: () => once(() => checkIntent(f)) } })));
+        return;
+      }
+      f.w = formView(w.note);
+    }
+    if (f.w.view === "resolved") {
+      box.replaceChildren(el("p", { text: f.w.text }),
+        el("p", {}, el("button", { type: "button", text: "Done", on: { click: () => {
+          f.w = formView("");
+          renderWithdraw(f);
+        } } })));
+      return;
+    }
+    const v = f.w;
+    const to = el("input", { id: "w-to", name: "w-to", type: "text", autocomplete: "off", spellcheck: "false" });
+    const sum = el("input", { id: "w-amount", name: "w-amount", type: "text", inputmode: "decimal", autocomplete: "off" });
+    to.value = v.to;
+    sum.value = v.amount;
+    box.replaceChildren(form(() => once(() => reviewWithdrawal(f)),
+      el("p", {}, el("label", { for: "w-to", text: "Address (Bitcoin testnet4)" }), to),
+      el("p", { id: "w-to-error" }),
+      el("p", {}, el("label", { for: "w-amount", text: "Amount (BTC)" }), sum),
+      el("p", { id: "w-amount-error" }),
+      el("button", { type: "submit", text: "Review" })),
+    el("p", { id: "w-note", text: v.note }));
+  }
+
+  function syncWithdraw(f) {
+    if (!f || s.funds !== f || !f.w || f.w.view === "nolocks" || f.w.view === "unread" || f.w.view === "confirm") return;
+    let intent;
+    try {
+      intent = readIntent(s.account);
+    } catch (e) {
+      return unread(f, e);
+    }
+    if (intent && (f.w.view !== "intent" || f.w.client_id !== intent.client_id)) {
+      showIntent(f, "");
+      return;
+    }
+    if (!intent && f.w.view === "intent") {
+      const found = (f.wFirst || []).find((x) => x && x.client_id === f.w.client_id && Number.isSafeInteger(x.id));
+      f.w = found ? { view: "resolved", text: `Withdrawal requested (number ${found.id}).` } : formView("");
+      renderWithdraw(f);
+    }
+  }
+
+  async function reviewWithdrawal(f) {
+    try {
+      await reviewing(f);
+    } catch (e) {
+      unread(f, e);
+    }
+  }
+
+  async function reviewing(f) {
+    const mine = s;
+    const start = f.w;
+    if (s.funds !== f || !start || start.view !== "form") return;
+    const toText = value("w-to").trim();
+    const amountText = value("w-amount").trim();
+    start.to = toText;
+    start.amount = amountText;
+    for (const id of ["w-to-error", "w-amount-error", "w-note"]) setText(id, "");
+    const still = () => s === mine && s.funds === f && f.w === start;
+    if (readIntent(mine.account)) return showIntent(f, "");
+    const g = readGen(mine.account);
+    const rail = supportedRail(f.rails);
+    if (!rail) return;
+    const kind = await addressKind(toText);
+    if (!still()) return;
+    if (kind !== "testnet") return setText("w-to-error", W_ADDRESS[kind] || W_ADDRESS.invalid);
+    const to = /^tb1/i.test(toText) ? toText.toLowerCase() : toText;
+    const sats = amount(amountText, 8);
+    if (sats === null) return setText("w-amount-error", W_FORMAT);
+    const minimum = amount(String(rail.minimum), 8);
+    if (minimum !== null && sats < minimum) return setText("w-amount-error", `The amount is below the minimum of ${String(rail.minimum)} BTC.`);
+    if (Date.now() - mine.balanceAt > BALANCE_FRESH_MS) return setText("w-amount-error", W_STALE);
+    let balance = null;
+    try {
+      balance = await request("GET", "/v1/balance");
+    } catch (e) {
+      balance = null;
+    }
+    if (!still()) return;
+    if (!balance || !fundsRead(balance) || typeof balance.data.btc_available !== "string" || !/^\d+$/.test(balance.data.btc_available)) {
+      return setText("w-amount-error", W_STALE);
+    }
+    mine.balanceAt = Date.now();
+    const available = BigInt(balance.data.btc_available);
+    if (sats > available) return setText("w-amount-error", `The amount is more than your available ${plain(available)} BTC.`);
+    let listed = null;
+    try {
+      listed = await request("GET", `/v1/withdrawals?limit=${FUNDS_PAGE}`);
+    } catch (e) {
+      listed = null;
+    }
+    if (!still()) return;
+    if (!listed || !fundsRead(listed) || !Array.isArray(listed.data.withdrawals)) return setText("w-note", W_UNREAD);
+    if (listed.data.account !== mine.account) return sessionEnded();
+    const live = listed.data.withdrawals.find((x) => x && LIVE.has(x.state) && x.to === to && amount(String(x.amount), 8) === sats);
+    if (readIntent(mine.account)) return showIntent(f, "");
+    if (readGen(mine.account) !== g) return setText("w-note", W_CHANGED);
+    f.w = { view: "confirm", to, amount: plain(sats), g, typed: { to: toText, amount: amountText },
+      live: live ? { id: String(live.id), amount: String(live.amount) } : null };
+    renderWithdraw(f);
+  }
+
+  async function sendWithdrawal(f, w, tick) {
+    const mine = s;
+    if (s.funds !== f || f.w !== w || !tick.checked) return;
+    await navigator.locks.request(LOCK, () => sending(mine, f, w, tick).catch((e) => unread(f, e)));
+  }
+
+  async function sending(mine, f, w, tick) {
+    const open = () => s === mine && s.funds === f && !s.leaving && f.w === w && tick.checked;
+    if (!open()) return;
+    if (!(await sameAccount(mine)) || !open()) return;
+    const account = mine.account;
+    if (readIntent(account)) return showIntent(f, "");
+    if (readGen(account) !== w.g) {
+      f.w = formView(W_CHANGED, w.typed);
+      renderWithdraw(f);
+      return;
+    }
+    const id = drawId();
+    if (id === null) {
+      f.w = formView("no free withdrawal id could be drawn; try again", w.typed);
+      renderWithdraw(f);
+      return;
+    }
+    const intent = { client_id: id, asset: FUNDS_ASSET, network: FUNDS_NETWORK, to: w.to, amount: w.amount };
+    try {
+      storeIntent(account, intent);
+    } catch (e) {
+      if (e instanceof Unreadable) throw e;
+      f.w = { view: "nolocks" };
+      renderWithdraw(f);
+      return;
+    }
+    if (showIntent(f, "") !== id) return;
+    const out = await settle(mine, guarded("POST", "/v1/withdrawals", { ...intent, expect_account: account }));
+    await afterAnswer(mine, f, intent, out, true);
+  }
+
+  async function sameAccount(mine) {
+    const out = await settle(mine, request("GET", "/v1/session"));
+    if (s !== mine) return false;
+    if (out.kind !== "answer") {
+      unreachable();
+      return false;
+    }
+    const r = out.r;
+    if (r.status === 200 && r.data && r.data.account === mine.account) return true;
+    if (r.status === 200 || r.status === 401) sessionEnded();
+    else say(errorText(r));
+    return false;
+  }
+
+  async function checkIntent(f) {
+    const mine = s;
+    await navigator.locks.request(LOCK, () => checking(mine, f).catch((e) => unread(f, e)));
+  }
+
+  async function checking(mine, f) {
+    if (s !== mine || s.funds !== f || s.leaving) return;
+    if (!(await sameAccount(mine)) || s.funds !== f || s.leaving) return;
+    const intent = readIntent(mine.account);
+    if (!intent) {
+      f.w = formView(W_NOTHING);
+      renderWithdraw(f);
+      return;
+    }
+    if (showIntent(f, "") !== intent.client_id) return;
+    const out = await settle(mine, guarded("POST", "/v1/withdrawals", { ...intent, expect_account: mine.account }));
+    await afterAnswer(mine, f, intent, out, false);
+  }
+
+  async function afterAnswer(mine, f, intent, out, first) {
+    if (out.kind === "ended" || s !== mine) return;
+    if (out.kind === "lost") return showIntent(f, "");
+    const r = out.r;
+    const code = r.data && r.data.code;
+    if (r.status === 200 || r.status === 201) {
+      const h = await settle(mine, request("GET", `/v1/withdrawals?limit=${FUNDS_PAGE}`));
+      if (h.kind === "ended" || s !== mine) return;
+      if (h.kind === "answer" && h.r.status === 200 && h.r.data && h.r.data.account !== mine.account) return sessionEnded();
+      if (h.kind === "answer" && h.r.status === 200 && h.r.data && Array.isArray(h.r.data.withdrawals)) {
+        if (s.funds === f) acceptWithdrawals(f, h.r.data);
+        const found = h.r.data.withdrawals.find((x) => x && x.client_id === intent.client_id);
+        if (found) {
+          if (!clearIntent(mine.account, intent.client_id)) return showIntent(f, "");
+          f.w = formView(`Withdrawal requested (number ${String(found.id)}).`);
+          renderWithdraw(f);
+          return;
+        }
+      }
+      return showIntent(f, "");
+    }
+    if (r.status === 401 || (r.status === 409 && code === "account")) return sessionEnded();
+    if (r.status === 403 && code === "aal") return stepUp();
+    const words = r.status === 429 ? W_REFUSALS.rate
+      : typeof code === "string" ? wordFor(W_REFUSALS, code) : errorText(r);
+    if (first && r.status >= 400 && r.status < 500 && r.status !== 429) {
+      if (!clearIntent(mine.account, intent.client_id)) return showIntent(f, words);
+      f.w = formView(words, intent);
+      renderWithdraw(f);
+      return;
+    }
+    showIntent(f, r.status >= 500 && !Object.hasOwn(W_REFUSALS, code) ? "" : words);
+  }
+
+  function resolveFromHistory(mine, f) {
+    let intent = null;
+    try {
+      intent = lockable() ? readIntent(mine.account) : null;
+    } catch (e) {
+      return unread(f, e);
+    }
+    if (!intent || f.resolving || !(f.wFirst || []).some((x) => x && x.client_id === intent.client_id)) return;
+    f.resolving = true;
+    navigator.locks.request(LOCK, async () => {
+      if (s !== mine || s.funds !== f || s.leaving) return;
+      try {
+        clearIntent(mine.account, intent.client_id);
+      } catch (e) {
+        return unread(f, e);
+      }
+      syncWithdraw(f);
+    }).catch(() => {}).finally(() => {
+      f.resolving = false;
+    });
+  }
+
+  function acceptWithdrawals(f, data) {
+    const listed = data.withdrawals.filter((x) => x && typeof x === "object" && Number.isSafeInteger(x.id) && x.id > 0);
+    const next = Number.isSafeInteger(data.next) && data.next > 0 ? data.next : null;
+    f.wFirst = listed;
+    const key = JSON.stringify([listed, next]);
+    if (key === f.wKey) return;
+    f.wKey = key;
+    f.wOlder = [];
+    f.wNext = next;
+    renderWithdrawals(f);
+  }
+
+  function attemptsOf(x) {
+    return (Array.isArray(x.attempts) ? x.attempts : []).filter((a) => a && typeof a === "object");
+  }
+
+  function withdrawalWords(x) {
+    switch (x.state) {
+      case "requested":
+        return "Requested: waiting to be sent.";
+      case "sending":
+        return "Being sent.";
+      case "in_flight": {
+        const sent = attemptsOf(x).filter((a) => a.txid !== null && a.txid !== undefined)
+          .sort((a, b) => Number(b.attempt) - Number(a.attempt))[0];
+        if (!sent) return "Being sent.";
+        const n = sent.confirmations;
+        const count = n === null || n === undefined ? "not yet confirmed" : n === 1 ? "1 confirmation" : `${String(n)} confirmations`;
+        return `Sent: transaction ${String(sent.txid)}, ${count}.`;
+      }
+      case "completed": {
+        const landed = attemptsOf(x).find((a) => a.block && typeof a.block === "object");
+        return landed ? `Completed: transaction ${String(landed.txid)}, in block ${String(landed.block.height)}.` : "Completed.";
+      }
+      case "cancelled":
+        return "Cancelled: the amount is back in your available balance.";
+      case "failed":
+        return "Failed. The held amount is back in your available balance.";
+      default:
+        return `${String(x.state)}.`;
+    }
+  }
+
+  function withdrawalLine(x) {
+    const li = el("li", {}, el("span", { text: `Withdrawal ${x.id}: ${String(x.amount)} ${String(x.asset)} to ${String(x.to)}. ${withdrawalWords(x)}` }));
+    if (x.state === "requested") li.append(" ", el("button", { type: "button", text: "Cancel", on: { click: () => once(() => cancelWithdrawal(x.id)) } }));
+    return li;
+  }
+
+  function renderWithdrawals(f) {
+    const list = document.getElementById("withdrawals");
+    if (!list || !f.wFirst || s.funds !== f) return;
+    list.replaceChildren(...[...f.wFirst, ...f.wOlder].map(withdrawalLine));
+    const older = document.getElementById("withdrawals-older");
+    if (older) older.hidden = f.wNext === null;
+  }
+
+  async function showOlderWithdrawals() {
+    const mine = s;
+    const f = mine.funds;
+    if (!f || f.wNext === null || f.wOlderBusy) return;
+    const before = f.wNext;
+    const key = f.wKey;
+    f.wOlderBusy = true;
+    let r;
+    try {
+      r = await request("GET", `/v1/withdrawals?limit=${FUNDS_PAGE}&before=${before}`);
+    } catch (e) {
+      return;
+    } finally {
+      f.wOlderBusy = false;
+    }
+    if (s !== mine || s.funds !== f || f.wKey !== key || f.wNext !== before || !fundsRead(r) || !Array.isArray(r.data.withdrawals)) return;
+    if (r.data.account !== mine.account) return sessionEnded();
+    f.wOlder.push(...r.data.withdrawals.filter((x) => x && typeof x === "object" && Number.isSafeInteger(x.id) && x.id > 0));
+    f.wNext = Number.isSafeInteger(r.data.next) && r.data.next > 0 ? r.data.next : null;
+    renderWithdrawals(f);
+  }
+
+  async function cancelWithdrawal(id) {
+    const mine = s;
+    if (!Number.isSafeInteger(id) || id <= 0) return;
+    const r = await guarded("DELETE", `/v1/withdrawals/${id}`, { expect_account: mine.account });
+    if (s !== mine) return;
+    if (r && r.status === 409 && r.data && r.data.code === "account") return sessionEnded();
+    if (r === null || r.status >= 500) setText("w-cancel", "Outcome unknown: reading your withdrawals; the cancel is not sent again.");
+    else if (r.status === 200) setText("w-cancel", `Withdrawal ${id} cancelled.`);
+    else if (r.status === 409 && r.data && r.data.code === "state") setText("w-cancel", "Too late to cancel: it is already being sent.");
+    else if (r.status === 404) setText("w-cancel", "No such withdrawal.");
+    else if (r.status === 429) setText("w-cancel", W_REFUSALS.rate);
+    else return afterWriteError(r);
+    const f = mine.funds;
+    if (f && !f.polling) {
+      if (f.timer) clearTimeout(f.timer);
+      pollFunds();
+    }
+    await refresh();
+  }
+
+  window.addEventListener("storage", (e) => {
+    if (e.key !== null && !String(e.key).startsWith("fbx-withdrawal-")) return;
+    syncWithdraw(s.funds);
+  });
 
   function setText(id, text) {
     const node = document.getElementById(id);
@@ -764,6 +1755,7 @@
   }
 
   async function guarded(method, path, body) {
+    const mine = s;
     let r;
     try {
       r = await write(method, path, body);
@@ -775,6 +1767,10 @@
     try {
       const fresh = await request("GET", "/v1/session");
       if (fresh.status !== 200) return null;
+      if (!fresh.data || fresh.data.account !== mine.account) {
+        if (s === mine) sessionEnded();
+        return null;
+      }
       s.csrf = fresh.data.csrf;
       r = await write(method, path, body);
     } catch (e) {
@@ -921,6 +1917,7 @@
     stop();
     const attempt = {};
     s.leaving = attempt;
+    s.end();
     showBusy();
     try {
       const start = await kratos("GET", "/self-service/logout/browser", undefined, attempt);
@@ -932,7 +1929,7 @@
       return;
     }
     stop();
-    s = fresh();
+    renew();
     showBusy();
     connection.textContent = "";
     showSignIn();
@@ -942,7 +1939,7 @@
   window.addEventListener("pageshow", (e) => {
     if (!e.persisted) return;
     stop();
-    s = fresh();
+    renew();
     showBusy();
     app.replaceChildren();
     say("");

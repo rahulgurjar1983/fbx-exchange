@@ -6236,6 +6236,284 @@ async fn deposit_address_refuses_unknown_and_gas_rails() {
     }
 }
 
+async fn rails_of(s: &Server, nonce: u64) -> (u16, Value) {
+    let key = s.key(A, Scope::Read, &[]).await;
+    s.signed(&key, nonce, "GET", "/v1/rails", &Value::Null)
+        .await
+}
+
+async fn served_rails(writer: Writer, p: Parts) -> Server {
+    Box::pin(serve_writer(
+        p,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        config(),
+        writer,
+    ))
+    .await
+}
+
+fn rail_row(asset: &str, network: &str, minimum: &str, day: &str, exchange: Option<&str>) -> Value {
+    json!({
+        "asset": asset,
+        "network": network,
+        "minimum": minimum,
+        "account_day_limit": day,
+        "exchange_day_limit": exchange,
+    })
+}
+
+fn asset_limits_change_call(nonce: u128, asset: Asset, limits: fbx_journal::AssetLimits) -> Value {
+    let event = CustodyEvent::LimitsChanged {
+        limits: Box::new(Limits::certification().with(asset, limits)),
+        nonce,
+        operators: [BLANK_OPERATOR_SIGNATURE; 2],
+    };
+    let operators = signed_operators(&event);
+    let Value::Object(mut text) = json!({
+        "BTC": {"ceiling": "2100000000000000", "day": "5000000", "exchange_day": null, "net": null},
+        "ETH": {"ceiling": "1000000000000000000000000000", "day": null, "exchange_day": null, "net": null},
+        "TRX": {"ceiling": "1000000000000000000", "day": null, "exchange_day": null, "net": null},
+        "USDT": {"ceiling": "1000000000000000000", "day": "5000000000", "exchange_day": null, "net": null},
+    }) else {
+        unreachable!()
+    };
+    let id = match asset {
+        Asset::Btc => "BTC",
+        Asset::Eth => "ETH",
+        Asset::Trx => "TRX",
+        Asset::Usdt => "USDT",
+    };
+    let unit = |v: Option<u128>| v.map_or(Value::Null, |v| json!(v.to_string()));
+    text.insert(
+        id.to_owned(),
+        json!({
+            "ceiling": limits.ceiling.to_string(),
+            "day": unit(limits.day),
+            "exchange_day": unit(limits.exchange_day),
+            "net": unit(limits.net),
+        }),
+    );
+    let markets = MarketLimits::certification();
+    json!({
+        "limits": text,
+        "markets": {
+            "BTC-USDT": {
+                "max_lots": markets.max_lots,
+                "max_open": markets.max_open,
+                "max_price": markets.max_price,
+                "max_value": markets.max_value.to_string(),
+                "min_price": markets.min_price,
+            },
+        },
+        "nonce": format!("{nonce:032x}"),
+        "operators": operators,
+    })
+}
+
+#[tokio::test]
+async fn rails_route_lists_each_user_rail_with_minimum_and_live_asset_limits() {
+    let p = parts().await;
+    let writer = custody_writer_with_extra_rails(&p, true).await;
+    let s = served_rails(writer, p).await;
+    let (status, v) = rails_of(&s, 1).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(
+        v["rails"],
+        json!([
+            rail_row("BTC", "bitcoin-regtest", "0.0001", "0.05", None),
+            rail_row("USDT", "ethereum-anvil", "1", "5000", None),
+            rail_row("USDT", "tron-nile", "1", "5000", None),
+        ]),
+        "{v}"
+    );
+    let mut keys: Vec<_> = v.as_object().expect("an object").keys().cloned().collect();
+    keys.sort();
+    assert_eq!(
+        keys,
+        ["generation", "rails", "watermark"],
+        "no operator-only data: {v}"
+    );
+}
+
+#[tokio::test]
+async fn rails_route_shows_a_changed_limit_after_limits_changed() {
+    let p = parts().await;
+    let mut writer = custody_address_writer(&p).await;
+    archive_all(&mut writer).await;
+    let s = served_rails(writer, p).await;
+    let (status, before) = rails_of(&s, 1).await;
+    assert_eq!(status, 200, "{before}");
+    assert_eq!(
+        before["rails"],
+        json!([rail_row("BTC", "bitcoin-regtest", "0.0001", "0.05", None)]),
+        "{before}"
+    );
+    let operator = || fbx_api::internal::operator_api(s.app.service_handle());
+    let changed = fbx_journal::AssetLimits {
+        ceiling: 2_100_000_000_000_000,
+        day: Some(40_000),
+        exchange_day: Some(90_000),
+        net: None,
+    };
+    let (status, first) = post_json(
+        operator(),
+        "/operator/v1/limits_change",
+        asset_limits_change_call(3, Asset::Btc, changed),
+    )
+    .await;
+    assert_eq!(status, 200, "{first}");
+    let (status, after) = rails_of(&s, 2).await;
+    assert_eq!(status, 200, "{after}");
+    assert_eq!(
+        after["rails"],
+        json!([rail_row(
+            "BTC",
+            "bitcoin-regtest",
+            "0.0001",
+            "0.0004",
+            Some("0.0009")
+        )]),
+        "the live limits, not the launch's: {after}"
+    );
+}
+
+#[tokio::test]
+async fn rails_route_gives_two_rails_of_one_asset_the_same_asset_limit() {
+    let p = parts().await;
+    let mut writer = custody_writer_with_extra_rails(&p, true).await;
+    archive_all(&mut writer).await;
+    let s = served_rails(writer, p).await;
+    let operator = || fbx_api::internal::operator_api(s.app.service_handle());
+    let changed = fbx_journal::AssetLimits {
+        ceiling: 1_000_000_000_000_000_000,
+        day: Some(1_250_000),
+        exchange_day: Some(7_500_000),
+        net: None,
+    };
+    let (status, first) = post_json(
+        operator(),
+        "/operator/v1/limits_change",
+        asset_limits_change_call(4, Asset::Usdt, changed),
+    )
+    .await;
+    assert_eq!(status, 200, "{first}");
+    let (status, v) = rails_of(&s, 1).await;
+    assert_eq!(status, 200, "{v}");
+    let usdt: Vec<_> = v["rails"]
+        .as_array()
+        .expect("rails")
+        .iter()
+        .filter(|r| r["asset"] == "USDT")
+        .map(|r| {
+            (
+                r["network"].clone(),
+                r["account_day_limit"].clone(),
+                r["exchange_day_limit"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        usdt,
+        [
+            (json!("ethereum-anvil"), json!("1.25"), json!("7.5")),
+            (json!("tron-nile"), json!("1.25"), json!("7.5")),
+        ],
+        "{v}"
+    );
+}
+
+#[tokio::test]
+async fn rails_route_leaves_out_gas_rails() {
+    let p = parts().await;
+    let writer = custody_writer_with_extra_rails(&p, true).await;
+    let s = served_rails(writer, p).await;
+    let (status, v) = rails_of(&s, 1).await;
+    assert_eq!(status, 200, "{v}");
+    let ids: Vec<_> = v["rails"]
+        .as_array()
+        .expect("rails")
+        .iter()
+        .map(|r| {
+            format!(
+                "{}/{}",
+                r["asset"].as_str().unwrap_or(""),
+                r["network"].as_str().unwrap_or("")
+            )
+        })
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            "BTC/bitcoin-regtest",
+            "USDT/ethereum-anvil",
+            "USDT/tron-nile"
+        ],
+        "ETH/ethereum-anvil is a gas rail: {v}"
+    );
+}
+
+#[tokio::test]
+async fn rails_route_is_empty_on_a_format_1_journal() {
+    let s = server().await;
+    s.app.open_account(A).await.expect("provisioned");
+    let (status, v) = rails_of(&s, 1).await;
+    assert_eq!((status, v["rails"].clone()), (200, json!([])), "{v}");
+}
+
+#[tokio::test]
+async fn rails_route_needs_an_aal2_session_or_a_read_key() {
+    let sessions: Sessions = Arc::default();
+    for (cookie, level) in [("aal1", "aal1"), ("aal2", "aal2")] {
+        sessions.lock().expect("sessions").insert(
+            format!("ory_kratos_session={cookie}"),
+            kratos_session(cookie, IDENTITY_X, level, true, true),
+        );
+    }
+    let kratos = kratos_whoami(Arc::clone(&sessions)).await;
+    let p = parts().await;
+    let writer = custody_address_writer(&p).await;
+    let s = Box::pin(serve_writer(
+        p,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        session_config(&kratos, None),
+        writer,
+    ))
+    .await;
+    let (status, v, _) = s
+        .with_cookie(
+            "ory_kratos_session=aal1",
+            "GET",
+            "/v1/rails",
+            &[],
+            &Value::Null,
+        )
+        .await;
+    assert_eq!((status, v["code"].as_str()), (403, Some("aal")), "{v}");
+    let (status, v, _) = s
+        .with_cookie(
+            "ory_kratos_session=aal2",
+            "GET",
+            "/v1/rails",
+            &[],
+            &Value::Null,
+        )
+        .await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["rails"][0]["network"], "bitcoin-regtest", "{v}");
+    let (status, v, _) = s
+        .with_cookie(
+            "ory_kratos_session=none",
+            "GET",
+            "/v1/rails",
+            &[],
+            &Value::Null,
+        )
+        .await;
+    assert_eq!(status, 401, "{v}");
+    let (status, v) = rails_of(&s, 1).await;
+    assert_eq!(status, 200, "a read key: {v}");
+}
+
 async fn custody_address_writer(p: &Parts) -> Writer {
     custody_writer_with_extra_rails(p, false).await
 }
@@ -7915,6 +8193,103 @@ async fn withdrawal_repeat_returns_the_same_id_and_conflict_writes_nothing() {
     let (status, balance) = s.call(&read, "GET", "/v1/balance", Value::Null).await;
     assert_eq!(status, 200, "{balance}");
     assert_eq!(balance["btc_held"], "0.001");
+}
+
+#[tokio::test]
+async fn withdrawal_expect_account_refuses_another_account_and_takes_its_own() {
+    let s = funded_withdrawal_server().await;
+    let key = s.withdraw_key(A, &["127.0.0.1/32"]).await;
+    let read = s.key(A, Scope::Read, &[]).await;
+    let before = s.app.journal_head().await.expect("head");
+    let mut body = withdrawal("0.001");
+    body["expect_account"] = json!(format!("{:032x}", B.get()));
+    let (status, refused) = s.call(&key, "POST", "/v1/withdrawals", body).await;
+    assert_eq!(
+        (status, refused["code"].as_str()),
+        (409, Some("account")),
+        "{refused}"
+    );
+    assert_eq!(s.app.journal_head().await.expect("head"), before);
+    let (status, balance) = s.call(&read, "GET", "/v1/balance", Value::Null).await;
+    assert_eq!(status, 200, "{balance}");
+    assert_eq!(balance["btc_held"], "0");
+    let (status, list) = s.call(&read, "GET", "/v1/withdrawals", Value::Null).await;
+    assert_eq!(status, 200, "{list}");
+    assert_eq!(list["withdrawals"], json!([]));
+    for bad in [
+        json!("1"),
+        json!(1),
+        json!("0000000000000000000000000000000A"),
+    ] {
+        let mut body = withdrawal("0.001");
+        body["expect_account"] = bad.clone();
+        let (status, refused) = s.call(&key, "POST", "/v1/withdrawals", body).await;
+        assert_eq!(
+            (status, refused["code"].as_str()),
+            (400, Some("expect_account")),
+            "{bad}: {refused}"
+        );
+    }
+    assert_eq!(s.app.journal_head().await.expect("head"), before);
+    let mut body = withdrawal("0.001");
+    body["expect_account"] = json!(format!("{:032x}", A.get()));
+    let (status, created) = s.call(&key, "POST", "/v1/withdrawals", body).await;
+    assert_eq!(status, 201, "{created}");
+    let target = format!("/v1/withdrawals/{}", created["id"]);
+    let (status, cancelled) = s
+        .call(
+            &key,
+            "DELETE",
+            &target,
+            json!({"expect_account": format!("{:032x}", A.get())}),
+        )
+        .await;
+    assert_eq!(status, 200, "{cancelled}");
+}
+
+#[tokio::test]
+async fn withdrawal_cancel_with_another_expect_account_is_refused_and_keeps_it_requested() {
+    let s = funded_withdrawal_server().await;
+    let key = s.withdraw_key(A, &["127.0.0.1/32"]).await;
+    let read = s.key(A, Scope::Read, &[]).await;
+    let (status, created) = s
+        .call(&key, "POST", "/v1/withdrawals", withdrawal("0.001"))
+        .await;
+    assert_eq!(status, 201, "{created}");
+    let target = format!("/v1/withdrawals/{}", created["id"]);
+    let before = s.app.journal_head().await.expect("head");
+    let (status, refused) = s
+        .call(
+            &key,
+            "DELETE",
+            &target,
+            json!({"expect_account": format!("{:032x}", B.get())}),
+        )
+        .await;
+    assert_eq!(
+        (status, refused["code"].as_str()),
+        (409, Some("account")),
+        "{refused}"
+    );
+    assert_eq!(s.app.journal_head().await.expect("head"), before);
+    let (status, list) = s.call(&read, "GET", "/v1/withdrawals", Value::Null).await;
+    assert_eq!(status, 200, "{list}");
+    assert_eq!(list["withdrawals"][0]["state"], "requested", "{list}");
+    let (status, cancelled) = s.call(&key, "DELETE", &target, Value::Null).await;
+    assert_eq!(status, 200, "{cancelled}");
+}
+
+#[tokio::test]
+async fn withdrawals_history_names_the_account_it_lists() {
+    let s = funded_withdrawal_server().await;
+    let read = s.key(A, Scope::Read, &[]).await;
+    let (status, list) = s.call(&read, "GET", "/v1/withdrawals", Value::Null).await;
+    assert_eq!(status, 200, "{list}");
+    assert_eq!(
+        list["account"],
+        json!(format!("{:032x}", A.get())),
+        "{list}"
+    );
 }
 
 #[tokio::test]
@@ -11209,6 +11584,83 @@ async fn pending_replaces_a_report_without_writing_or_changing_balances() {
     assert_eq!(status, 200, "{later}");
     assert!(later.get("pending").is_none(), "{later}");
     assert!(later.get("pending_more").is_none(), "{later}");
+}
+
+#[tokio::test]
+async fn deposit_address_answers_name_the_account_they_are_for() {
+    let p = parts().await;
+    let mut writer = custody_address_writer(&p).await;
+    writer
+        .request_address(A, "BTC/bitcoin-regtest")
+        .expect("ask");
+    writer
+        .address(
+            A,
+            "BTC/bitcoin-regtest",
+            "bcrt1qdepositaddressforaccountaaaaaaaaaa".to_owned(),
+            now_micros(),
+        )
+        .await
+        .expect("address");
+    let address = writer
+        .records()
+        .await
+        .expect("records")
+        .last()
+        .expect("record")
+        .clone();
+    archive_all(&mut writer).await;
+    let clock = Arc::new(SystemClock::with_health(HEALTHY));
+    let s = Box::pin(serve_writer(p, Arc::clone(&clock), config(), writer)).await;
+    let target = "/v1/deposit-address?asset=BTC&network=bitcoin-regtest";
+    let named = |account: AccountId| json!(format!("{:032x}", account.get()));
+    let key = s.key(A, Scope::Read, &[]).await;
+    let (status, answer) = s.call(&key, "GET", target, Value::Null).await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(
+        (answer["state"].as_str(), &answer["account"]),
+        (Some("pending"), &named(A)),
+        "{answer}"
+    );
+    s.app
+        .configure_backup("backup".to_owned())
+        .await
+        .expect("configuration");
+    assert!(
+        s.app
+            .verified_run(fbx_api::BackupPosition {
+                bucket: "backup".to_owned(),
+                checkpoint: Checkpoint::new(address.position, address.hash().expect("hash")),
+                verified_at: clock.now(),
+            })
+            .await
+            .expect("submission")
+    );
+    let (status, answer) = s.call(&key, "GET", target, Value::Null).await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(
+        (answer["state"].as_str(), &answer["account"]),
+        (Some("ready"), &named(A)),
+        "{answer}"
+    );
+}
+
+#[tokio::test]
+async fn deposits_history_names_the_account_on_the_first_and_older_pages() {
+    let (s, _clock) = served_deposit_writer().await;
+    let cursor = hex(&serde_json::to_vec(&(0u64, "")).expect("cursor"));
+    for account in [A, B] {
+        let key = s.key(account, Scope::Read, &[]).await;
+        for query in [String::new(), format!("?before={cursor}")] {
+            let (status, page) = pending_page(&s, &key, &query).await;
+            assert_eq!(status, 200, "{page}");
+            assert_eq!(
+                page["account"],
+                json!(format!("{:032x}", account.get())),
+                "{query}: {page}"
+            );
+        }
+    }
 }
 
 #[tokio::test]
