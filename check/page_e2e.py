@@ -47,6 +47,21 @@ def feed_certificates(fixture):
         os.chmod(path, 0o600)
 
 
+STORES = {"postgres": "/var/lib/postgresql/data", "minio": "/data"}
+
+
+def stores_in_memory(project, env):
+    for service, path in STORES.items():
+        r = compose(project, env, "exec", "-T", service, "cat", "/proc/mounts", check=False, timeout=60)
+        if r.returncode != 0:
+            fail(f"the {service} container's mounts could not be read: {r.stderr[-1000:]}")
+        kinds = [fields[2] for fields in (line.split() for line in r.stdout.splitlines())
+                 if len(fields) > 2 and fields[1] == path]
+        if kinds != ["tmpfs"]:
+            fail(f"the page check's {service} keeps {path} on {kinds or 'no mount'}, not a tmpfs (plan 1zd)")
+    print("PASS: the page check's journal database and MinIO keep their data in memory (tmpfs)", flush=True)
+
+
 def main():
     for tool in ("docker", "openssl"):
         if shutil.which(tool) is None:
@@ -68,6 +83,7 @@ def main():
             if r.returncode != 0:
                 logs = compose(project, env, "logs", "--no-color", "--tail", "60", check=False).stdout
                 fail(f"the stack did not come up: {r.stderr[-2000:]}\n{logs[-4000:]}")
+            stores_in_memory(project, env)
             r = compose(project, env, "exec", "-T", "exchange", "fbx-exchange", "key", "create", "--account", "new",
                         "--scope", "trade", check=False, timeout=120)
             if r.returncode != 0:
