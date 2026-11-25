@@ -225,14 +225,14 @@ class Exchange:
         fail(f"the {self.name} exchange's custody listener did not answer GET /internal/v1/journal with 200 in {START_BOUND_S} s: {answer}")
 
 
-def ask(port, server_ca, leaf, path="/internal/v1/journal"):
+def ask(port, server_ca, leaf, path="/internal/v1/journal", host="127.0.0.1"):
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     context.minimum_version = ssl.TLSVersion.TLSv1_3
     context.load_verify_locations(server_ca)
     if leaf is not None:
         context.load_cert_chain(leaf["pem"], leaf["key"])
     try:
-        with socket.create_connection(("127.0.0.1", port), timeout=TLS_BOUND_S) as raw:
+        with socket.create_connection((host, port), timeout=TLS_BOUND_S) as raw:
             with context.wrap_socket(raw, server_hostname="127.0.0.1") as tls:
                 tls.sendall(f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n".encode())
                 data = b""

@@ -1,5 +1,6 @@
 import base64
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -38,6 +39,98 @@ if [ -r /opt/fbx/host.env ] && [ -d /opt/fbx/deploy ]; then
 fi
 journalctl -u fbx-pilot --no-pager 2>&1 | out "journalctl -u fbx-pilot"
 """
+
+
+CERT_HOST_SCAN = r"""
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+PRIVATE = re.compile(rb"[tx]prv[1-9A-HJ-NP-Za-km-z]{100,112}")
+args = json.loads(sys.argv[1])
+values = []
+for name in args["values"]:
+    value = Path(name).read_bytes().rstrip(b"\n")
+    if len(value) < 16:
+        print(f"FOUND {name} holds no value to look for")
+        sys.exit(1)
+    values.append(value)
+groups = {}
+found = 0
+
+
+def run(*argv):
+    r = subprocess.run(argv, capture_output=True, timeout=600, check=False)
+    if r.returncode != 0:
+        return None
+    return r.stdout + r.stderr
+
+
+def look(group, label, data):
+    global found
+    if data is None:
+        groups.setdefault(group, None)
+        return
+    if any(v in data for v in values) or PRIVATE.search(data):
+        found += 1
+        print(f"FOUND {label}")
+        groups[group] = False
+    elif groups.get(group) is None:
+        groups[group] = True
+
+
+me = {str(os.getpid()), str(os.getppid())}
+for p in Path("/proc").iterdir():
+    if not p.name.isdigit() or p.name in me:
+        continue
+    for part in ("cmdline", "environ"):
+        try:
+            look(f"/proc/*/{part}", f"/proc/{p.name}/{part}", (p / part).read_bytes())
+        except OSError:
+            pass
+names = run("docker", "ps", "-a", "--format", "{{.Names}}")
+if names is None:
+    groups["docker ps"] = None
+for name in (names or b"").decode().split():
+    look(f"docker inspect {name}", f"docker inspect {name}", run("docker", "inspect", name))
+    look(f"docker logs {name}", f"docker logs {name}", run("docker", "logs", name))
+look("journalctl", "journalctl", run("journalctl", "--no-pager", "-o", "cat"))
+for name in args["files"]:
+    path = Path(name)
+    look(name, name, path.read_bytes() if path.is_file() else None)
+for name in args["trees"]:
+    top = Path(name)
+    if not top.is_dir():
+        groups[name] = None
+        continue
+    groups.setdefault(name, True)
+    for path in sorted(top.rglob("*")):
+        if path.is_file() and not path.is_symlink():
+            try:
+                look(name, str(path), path.read_bytes())
+            except OSError:
+                groups[name] = None
+for group in args["required"]:
+    groups.setdefault(group, None)
+for group, clean in sorted(groups.items()):
+    if clean is None:
+        found += 1
+        print(f"FOUND {group} could not be read")
+    elif clean:
+        print(f"PASS {group}")
+sys.exit(1 if found else 0)
+"""
+CERT_HOST_REQUIRED = ["/proc/*/cmdline", "/proc/*/environ", "docker inspect fbx-custody", "docker logs fbx-custody", "journalctl",
+                      "/var/log/fbx-custody/service.log", "/tmp", "/var/tmp"]
+
+
+def cert_host_scan(on_host, values, files=(), trees=()):
+    spec = {"values": list(values), "files": ["/var/log/fbx-custody/service.log", *files], "trees": ["/tmp", "/var/tmp", *trees],
+            "required": CERT_HOST_REQUIRED + list(files) + list(trees)}
+    return on_host(["python3", "-I", "-", json.dumps(spec)], CERT_HOST_SCAN)
 
 
 def fail(message):

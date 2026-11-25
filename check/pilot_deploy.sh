@@ -147,7 +147,7 @@ as() { env PATH="$fake/bin:$PATH" FAKE_LOG="$fake/log" FAKE_ACCOUNT="$1" FAKE_HO
 
 mkdir -p "$fake/repo/deploy/aws/ansible"
 cp "$aws/pilot-tf.sh" "$aws/pilot-play.sh" "$aws/push-images.sh" "$aws/host-key.sh" "$aws/pilot-iam-check.sh" "$fake/repo/deploy/aws/"
-touch "$fake/repo/deploy/aws/ansible/pilot-site.yml" "$fake/repo/deploy/compose.yaml"
+touch "$fake/repo/deploy/aws/ansible/pilot-site.yml" "$fake/repo/deploy/aws/ansible/pilot-custody-overlay.yml" "$fake/repo/deploy/compose.yaml"
 if [ -f "$aws/ansible/ansible.cfg" ]; then cp "$aws/ansible/ansible.cfg" "$fake/repo/deploy/aws/ansible/"; fi
 git -C "$fake/repo" init -q
 git -C "$fake/repo" add -A
@@ -268,7 +268,24 @@ play_args=("custody_leaf_keys=$custody" "operator_leaf_keys=$operator")
 if playing FAKE_PRIVATE_IP=10.81.1.158 > "$fake/out" 2>&1; then cat "$fake/log"; echo "FAIL: pilot-play.sh accepted an exchange host private address outside 172.31.0.0/16" >&2; exit 1; fi
 grep -qF "10.81.1.158" "$fake/out" || { cat "$fake/out"; echo "FAIL: pilot-play.sh did not name the refused private address" >&2; exit 1; }
 if grep -q '^ansible-playbook ' "$fake/log"; then cat "$fake/log"; echo "FAIL: pilot-play.sh ran the play with a private address outside 172.31.0.0/16" >&2; exit 1; fi
+: > "$fake/log"
+play_args=("overlay=custody" "custody_leaf_keys=$custody" "operator_leaf_keys=$operator")
+playing > "$fake/out" 2>&1 || { cat "$fake/out"; echo "FAIL: pilot-play.sh refused overlay=custody with both leaf-key lists" >&2; exit 1; }
+line="$(grep '^ansible-playbook ' "$fake/log")"
+if ! grep -qF -- " $copy/ansible/pilot-custody-overlay.yml " <<<"$line" || grep -qF pilot-site.yml <<<"$line"; then
+  cat "$fake/log"; echo "FAIL: pilot-play.sh overlay=custody did not run deploy/aws/ansible/pilot-custody-overlay.yml alone" >&2; exit 1
+fi
+grep -qF -- "-e {\"custody_listeners\":{\"private_ip\":\"172.31.33.120\",\"custody_leaf_keys\":\"$custody\",\"operator_leaf_keys\":\"$operator\"}}" <<<"$line" \
+  || { cat "$fake/log"; echo "FAIL: pilot-play.sh overlay=custody did not pass custody_listeners" >&2; exit 1; }
+[ -f "$aws/ansible/pilot-custody-overlay.yml" ] || { echo "FAIL: deploy/aws/ansible/pilot-custody-overlay.yml is missing" >&2; exit 1; }
+for refused in "overlay=custody" "overlay=other custody_leaf_keys=$custody operator_leaf_keys=$operator" "overlay=custody overlay=custody custody_leaf_keys=$custody operator_leaf_keys=$operator"; do
+  : > "$fake/log"
+  read -r -a play_args <<<"$refused"
+  if playing > "$fake/out" 2>&1; then cat "$fake/log"; echo "FAIL: pilot-play.sh accepted $refused" >&2; exit 1; fi
+  if grep -q . "$fake/log"; then cat "$fake/log"; echo "FAIL: pilot-play.sh acted before it refused $refused" >&2; exit 1; fi
+done
 play_args=()
+echo "PASS: pilot-play.sh overlay=custody runs deploy/aws/ansible/pilot-custody-overlay.yml alone with custody_listeners (W6); overlay=custody without both lists, another overlay or a repeat is refused before any call"
 echo "PASS: pilot-play.sh is W6's entry: custody_leaf_keys and operator_leaf_keys together, each 64-hex digests, become custody_listeners with the exchange host's private address from EC2; one list alone, a malformed list, a repeat, invites_enforced=false or a raw custody_listeners is refused before any call, and an address outside 172.31.0.0/16 before the play"
 
 : > "$fake/log"

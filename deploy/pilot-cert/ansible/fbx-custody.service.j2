@@ -1,0 +1,27 @@
+[Unit]
+Description=The fbx pilot's custody service for the certification phase
+Requires=docker.service bitcoind-testnet4.service
+After=docker.service bitcoind-testnet4.service network-online.target chrony.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStartPre=/usr/local/lib/fbx/custody-passphrase clear
+ExecStartPre=/usr/bin/install -d -o {{ custody_user }} -g {{ custody_user }} -m 0700 /run/fbx-custody
+ExecStartPre=/usr/local/lib/fbx/custody-passphrase fetch {{ custody_aws }} {{ aws_region }} {{ custody_passphrase_parameter }} {{ custody_user }}
+ExecStartPre=/usr/local/lib/fbx/custody-passphrase check {{ node_rpc_port }} /run/{{ node_user }}/rpc.cookie {{ custody_wallet }}
+ExecStart=/usr/bin/docker run --rm --init --name fbx-custody --pull never --network host --read-only --cap-drop ALL --security-opt no-new-privileges --ulimit core=0 --user {{ custody_uid }}:{{ custody_gid }} --group-add {{ node_gid }} --env-file /etc/fbx-custody/service.env -v /etc/fbx-custody/tls:/etc/fbx-custody/tls:ro -v /run/fbx-custody:/run/fbx-custody:ro -v /run/{{ node_user }}:/run/{{ node_user }}:ro {{ custody_image }}
+ExecStopPost=/usr/bin/rm -f /run/fbx-custody/passphrase
+ExecStopPost=/usr/local/lib/fbx/custody-passphrase clear
+StandardOutput=append:/var/log/fbx-custody/service.log
+StandardError=append:/var/log/fbx-custody/service.log
+Restart=on-failure
+RestartSec=30
+KillMode=mixed
+SuccessExitStatus=143
+TimeoutStopSec=60
+LimitCORE=0
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

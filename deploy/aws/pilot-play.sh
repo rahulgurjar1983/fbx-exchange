@@ -7,12 +7,13 @@ for variable in $(compgen -e); do
   esac
 done
 for tool in ansible-playbook aws cat date git mktemp ssh tee terraform wc; do command -v "$tool" >/dev/null || { echo "$tool is required" >&2; exit 1; }; done
-commit="${1:?usage: deploy/aws/pilot-play.sh <commit> [invites_enforced|totp_enabled|seal_interval_ms|session_lifespan=<value>]... [custody_leaf_keys=<hex>[,<hex>]... operator_leaf_keys=<hex>[,<hex>]...]}"
+commit="${1:?usage: deploy/aws/pilot-play.sh <commit> [invites_enforced|totp_enabled|seal_interval_ms|session_lifespan=<value>]... [[overlay=custody] custody_leaf_keys=<hex>[,<hex>]... operator_leaf_keys=<hex>[,<hex>]...]}"
 shift
 breaks=()
 custody_keys=""
 operator_keys=""
 invites_off=false
+playbook=pilot-site.yml
 leaf_keys='^[0-9a-f]{64}(,[0-9a-f]{64})*$'
 for setting in "$@"; do
   case "$setting" in
@@ -28,11 +29,16 @@ for setting in "$@"; do
       fi
       continue
       ;;
+    overlay=custody)
+      [ "$playbook" = pilot-site.yml ] || { echo "overlay=custody is given twice" >&2; exit 1; }
+      playbook=pilot-custody-overlay.yml
+      continue
+      ;;
     invites_enforced=false) invites_off=true ;;
     invites_enforced=true | totp_enabled=true | totp_enabled=false) ;;
     seal_interval_ms=[1-9]*) [[ "$setting" =~ ^seal_interval_ms=[1-9][0-9]*$ ]] || { echo "seal_interval_ms takes a whole number" >&2; exit 1; } ;;
     session_lifespan=[1-9]*) [[ "$setting" =~ ^session_lifespan=[1-9][0-9]*[mh]$ ]] || { echo "session_lifespan takes minutes or hours, as 2m or 24h" >&2; exit 1; } ;;
-    *) echo "pilot-play.sh takes only invites_enforced, totp_enabled, seal_interval_ms, session_lifespan, custody_leaf_keys and operator_leaf_keys after the commit, not $setting" >&2; exit 1 ;;
+    *) echo "pilot-play.sh takes only invites_enforced, totp_enabled, seal_interval_ms, session_lifespan, overlay=custody, custody_leaf_keys and operator_leaf_keys after the commit, not $setting" >&2; exit 1 ;;
   esac
   breaks+=(-e "$setting")
 done
@@ -40,6 +46,7 @@ if [ -n "$custody_keys$operator_keys" ]; then
   [ -n "$custody_keys" ] && [ -n "$operator_keys" ] || { echo "custody_leaf_keys and operator_leaf_keys come together: the custody overlay needs both listeners' lists" >&2; exit 1; }
   [ "$invites_off" = false ] || { echo "custody_leaf_keys refuses invites_enforced=false: both drop-ins set the unit's ExecStart" >&2; exit 1; }
 fi
+if [ "$playbook" != pilot-site.yml ] && [ -z "$custody_keys" ]; then echo "overlay=custody needs custody_leaf_keys and operator_leaf_keys" >&2; exit 1; fi
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 pilot_account=688090942172
 account="$(aws sts get-caller-identity --query Account --output text)"
@@ -102,6 +109,6 @@ play=(env -i PATH="$PATH" HOME="$HOME" LANG=C.UTF-8 ANSIBLE_CONFIG="$cfg" ANSIBL
 for variable in AWS_PROFILE AWS_REGION AWS_DEFAULT_REGION AWS_CONFIG_FILE AWS_SHARED_CREDENTIALS_FILE AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN; do
   [ -z "${!variable+set}" ] || play+=("$variable=${!variable}")
 done
-"${play[@]}" ansible-playbook -i "$inventory" "$here/ansible/pilot-site.yml" "${breaks[@]}" "${custody[@]}" \
+"${play[@]}" ansible-playbook -i "$inventory" "$here/ansible/$playbook" "${breaks[@]}" "${custody[@]}" \
   -e "{\"images\":$images,\"registry\":\"$registry\",\"primary_bucket\":\"$primary_bucket\",\"backup_bucket\":\"$backup_bucket\",\"primary_region\":\"$primary_region\",\"backup_region\":\"$backup_region\",\"aws_account_id\":\"$pilot_account\",\"pilot_domain\":\"$domain\",\"phase\":\"$phase\",\"test_bucket\":\"$test_bucket\",\"invites_file\":\"$config/pilot-invites\",\"smtp_file\":\"$config/pilot-ses-smtp.yml\"}" 2>&1 | tee "$config/pilot-ansible-$(date -u +%Y%m%dT%H%M%SZ).log"
 exit "${PIPESTATUS[0]}"
