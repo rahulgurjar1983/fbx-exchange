@@ -651,11 +651,13 @@ and end in `~/.config/fbx/pilot-rollout-<id>.jsonl`, and its `rollback` reads on
     FBX_PILOT_PHASE=certification deploy/aws/pilot-play.sh <commit>` again. Gate: `changed=0`.
 11. **Expiry run, before testers.** `deploy/aws/pilot-play.sh <commit> session_lifespan=2m`, then
     `python3 -I check/pilot_smoke.py https://pilot.fbatchex.com --lifespan 2m`. Gate: sixteen `PASS`
-    lines, exit 0. 5.14-5.17 (spec 1zc section 9) check `/v1/rails` against the host's
-    `/opt/fbx/state/secrets/launch-terms.json`, a ready testnet4 deposit address within 120 s (the
-    custody service must run, spec 1zb), the refusals of a mainnet address and an unfunded amount,
-    and the pinned `/vendor/qrcode.js` under the page's CSP. No coins move. Its first mail settles spikes 1 and 4: save the stored
-    object's headers.
+    lines, exit 0. 5.14-5.17 (spec 1zc section 9) check `/v1/rails` and the host's
+    `/opt/fbx/state/secrets/launch-terms.json` against the values the smoke pins from spec 1zc, a
+    ready testnet4 deposit address within 120 s (the custody service must run, spec 1zb), the
+    refusals of a mainnet address and an unfunded amount from the smoke account, which must hold
+    no BTC, and the pinned `/vendor/qrcode.js` under the page's CSP. A `FAIL 5.16` naming an
+    unresolved withdrawal means a request was taken: cancel it before testers. Its first mail
+    settles spikes 1 and 4: save the stored object's headers.
 12. **Breaks, one at a time** (spec 1x slice 5 table). Each break, its expected red line, its
     restore, then a full green run. The play breaks are
     `pilot-play.sh <commit> invites_enforced=false`, `totp_enabled=false`,
