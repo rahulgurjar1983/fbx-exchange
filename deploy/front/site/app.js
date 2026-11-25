@@ -35,6 +35,7 @@
   const FUNDS_NETWORK = "bitcoin-testnet4";
   const FUNDS_POLL_MS = 5000;
   const FUNDS_BACKOFF_MS = 60000;
+  const READ_BACKOFF_MS = 60000;
   const FUNDS_STALE_MS = 30000;
   const ADDRESS_WAIT_MS = 120000;
   const COPIED_MS = 2000;
@@ -113,6 +114,7 @@
       byClient: new Map(),
       pending: new Map(),
       timer: null,
+      keysTimer: null,
       interval: 1000,
       polling: false,
       writing: false,
@@ -521,10 +523,28 @@
     }
   }
 
+  function backOff(wait) {
+    return Math.min(READ_BACKOFF_MS, wait * 2);
+  }
+
+  async function startRead(path) {
+    const mine = s;
+    let wait = mine.interval;
+    for (;;) {
+      if (s !== mine || mine.leaving) return dropped();
+      const r = await request("GET", path);
+      if (s !== mine || mine.leaving) return dropped();
+      if (r.status !== 429) return r;
+      wait = backOff(wait);
+      say(errorText(r));
+      await new Promise((done) => setTimeout(done, wait));
+    }
+  }
+
   async function readSession() {
     const mine = s;
     for (let i = 0; i < 60; i += 1) {
-      const r = await request("GET", "/v1/session");
+      const r = await startRead("/v1/session");
       if (s !== mine) return false;
       if (r.status === 200) {
         s.csrf = r.data.csrf;
@@ -555,7 +575,7 @@
     stop();
     try {
       if (!(await readSession())) return;
-      const m = await request("GET", "/v1/markets");
+      const m = await startRead("/v1/markets");
       if (m.status !== 200) return say(errorText(m));
       s.market = m.data;
       s.interval = Math.max(1000, Number(m.data.seal_interval_ms) || 1000);
@@ -574,6 +594,8 @@
   function stop() {
     if (s.timer) clearTimeout(s.timer);
     s.timer = null;
+    if (s.keysTimer) clearTimeout(s.keysTimer);
+    s.keysTimer = null;
     stopFunds();
   }
 
@@ -1589,7 +1611,7 @@
     } else if (r.status === 403 && r.data && r.data.code === "aal") {
       stepUp();
     } else if (r.status === 429) {
-      s.interval = Math.min(60000, s.interval * 2);
+      s.interval = backOff(s.interval);
       connection.textContent = "too many requests; reading less often";
     } else {
       connection.textContent = errorText(r);
@@ -1784,6 +1806,8 @@
 
   async function readKeys(keepNew) {
     const mine = s;
+    if (mine.keysTimer) clearTimeout(mine.keysTimer);
+    mine.keysTimer = null;
     if (!keepNew) document.getElementById("new-key")?.replaceChildren();
     let r;
     try {
@@ -1792,7 +1816,17 @@
       if (s === mine) say("the keys could not be read; refresh to try again");
       return;
     }
-    if (s !== mine || !handleRead(r)) return;
+    if (s !== mine) return;
+    if (!handleRead(r)) {
+      if (r.status === 429 && !mine.leaving) {
+        if (mine.keysTimer) clearTimeout(mine.keysTimer);
+        mine.keysTimer = setTimeout(() => {
+          mine.keysTimer = null;
+          if (s === mine && !mine.leaving) readKeys(true);
+        }, mine.interval);
+      }
+      return;
+    }
     renderKeys(Array.isArray(r.data && r.data.keys) ? r.data.keys : []);
   }
 

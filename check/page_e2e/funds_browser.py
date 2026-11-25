@@ -64,6 +64,7 @@ def deposit(page, txid):
 
 
 def check(t, name, fn):
+    t.began = time.monotonic()
     try:
         fn(t)
     except SystemExit:
@@ -112,6 +113,7 @@ def explain(t):
             print(f"WAITED: context {n} page {page.url} shows {shown!r}; stored {kept}", flush=True)
     answers = [a[:3] for a in t.run.answers if "/v1/withdrawals" in a[1] and a[0] != "GET"][-8:]
     print(f"WAITED: the last withdrawal writes answered {answers}", flush=True)
+    busiest(t)
 
 
 def driven(t, what, path, fields):
@@ -493,9 +495,12 @@ RESUMING_WAIT_MS = 1000
 LIMIT_TOLERANCE_S = 48
 ACCOUNT_RATE = 20
 PAGE_SHARE = 4
+PAGE_LOAD = 11
 SIGN_IN_BOUND_S = 6
 SPENT = {}
 SENT = {}
+TABS = {}
+STARTS = {}
 
 
 def spent(ctx):
@@ -512,14 +517,49 @@ def pace(t, calls):
     return awake(t)
 
 
+def tab(page):
+    labels = TABS.setdefault(id(page.context), {})
+    if id(page) not in labels:
+        labels[id(page)] = f"tab {len(labels)}"
+    return labels[id(page)]
+
+
 def logged(ctx):
     log = SENT.setdefault(id(ctx), [])
     marks = {}
+    watched = set()
+
+    def who(r):
+        try:
+            return tab(r.frame.page)
+        except Exception:
+            return "worker"
+
+    def watch(page):
+        if id(page) in watched:
+            return page
+        watched.add(id(page))
+        tab(page)
+        for name in ("goto", "reload"):
+            def nav(*args, _real=getattr(page, name), _name=name, **kwargs):
+                to = args[0] if args else kwargs.get("url")
+                app = page.url == b.BASE + "/" if _name == "reload" else to in ("/", b.BASE + "/")
+                if app:
+                    room(ctx, page, PAGE_LOAD, f"page {_name}", but=page)
+                    STARTS[id(page)] = len(log)
+                return _real(*args, **kwargs)
+            setattr(page, name, nav)
+        return page
 
     def sent(r):
         if "/v1/" in r.url:
-            marks[id(r)] = [time.monotonic(), None]
+            marks[id(r)] = [time.monotonic(), None, f"{r.method} {r.url.removeprefix(b.BASE)}", who(r), None]
             log.append(marks[id(r)])
+
+    def answered(r):
+        mark = marks.get(id(r.request))
+        if mark is not None:
+            mark[4] = r.status
 
     def done(r):
         mark = marks.pop(id(r), None)
@@ -527,24 +567,44 @@ def logged(ctx):
             mark[1] = time.monotonic()
 
     ctx.on("request", sent)
+    ctx.on("response", answered)
     ctx.on("requestfinished", done)
     ctx.on("requestfailed", done)
+    ctx.on("page", watch)
+    for page in ctx.pages:
+        watch(page)
+    ctx.new_page = lambda *args, _real=ctx.new_page, **kwargs: watch(_real(*args, **kwargs))
     api = ctx.request
     for name in ("get", "post", "delete"):
-        def call(url, *args, _real=getattr(api, name), **kwargs):
-            mark = [time.monotonic(), None]
+        def call(url, *args, _real=getattr(api, name), _name=name, **kwargs):
+            mark = [time.monotonic(), None, f"{_name.upper()} {url}", "harness", None]
             log.append(mark)
             try:
-                return _real(url, *args, **kwargs)
+                answer = _real(url, *args, **kwargs)
+                mark[4] = answer.status
+                return answer
             finally:
                 mark[1] = time.monotonic()
         setattr(api, name, call)
 
 
+def busiest(t):
+    log = [e for e in SENT.get(id(t.ctx), []) if e[0] >= t.began]
+    if not log:
+        return
+    best = max(range(len(log)), key=lambda i: len([e for e in log if log[i][0] <= e[0] < log[i][0] + 1]))
+    window = [e for e in log if log[best][0] <= e[0] < log[best][0] + 1]
+    print(f"WAITED: the account's busiest second in this check sent {len(window)} /v1 requests, "
+          f"{len([e for e in log if e[4] == 429])} of the check's {len(log)} were answered 429:", flush=True)
+    for at, finished, what, source, status in window:
+        took = "unanswered" if finished is None else f"{finished - at:.3f} s"
+        print(f"WAITED:   +{at - log[best][0]:.3f} s {source} {what} -> {status} ({took})", flush=True)
+
+
 def lately(ctx):
     now = time.monotonic()
     n = 0
-    for at, done in reversed(SENT.get(id(ctx), [])):
+    for at, done, *_ in reversed(SENT.get(id(ctx), [])):
         if at < now - 1 - SIGN_IN_BOUND_S:
             break
         if done is None or done > now - 1:
@@ -552,23 +612,49 @@ def lately(ctx):
     return n
 
 
-def app_pages(ctx):
-    return len([p for p in ctx.pages if p.url == b.BASE + "/"])
+def app_pages(ctx, but=None):
+    return [p for p in ctx.pages if p is not but and p.url == b.BASE + "/"]
+
+
+def screen_of(page):
+    try:
+        return page.evaluate("document.querySelector('#app > section > h2')?.textContent ?? ''")
+    except Exception:
+        return ""
+
+
+def starting(ctx, page):
+    if id(page) not in STARTS or screen_of(page) not in ("", "Trading"):
+        return 0
+    mine = [e for e in SENT.get(id(ctx), [])[STARTS[id(page)]:] if e[3] == tab(page)]
+    if any(what.startswith("GET /v1/withdrawals") and finished is not None or what == "GET /v1/session" and status not in (None, 200)
+           for _, finished, what, _, status in mine):
+        return 0
+    return PAGE_LOAD - len(mine)
+
+
+def owed(ctx, but=None):
+    return sum(max(PAGE_SHARE, starting(ctx, p)) for p in app_pages(ctx, but))
+
+
+def room(ctx, waiter, calls, what, but=None):
+    deadline = time.monotonic() + b.WAIT_MS / 1000
+    while ACCOUNT_RATE - lately(ctx) - owed(ctx, but) < calls:
+        if time.monotonic() > deadline:
+            b.fail(f"harness fault: within {b.WAIT_MS // 1000} s the account's last second never left room for the {calls} reads of "
+                   f"a {what} under its {ACCOUNT_RATE} a second limiter: {lately(ctx)} requests, {len(app_pages(ctx, but))} other open "
+                   f"pages owing {owed(ctx, but)}")
+        waiter.wait_for_timeout(50)
 
 
 def until_room(t, calls):
-    deadline = time.monotonic() + b.WAIT_MS / 1000
-    while ACCOUNT_RATE - lately(t.ctx) - PAGE_SHARE * app_pages(t.ctx) < calls:
-        if time.monotonic() > deadline:
-            b.fail(f"harness fault: within {b.WAIT_MS // 1000} s the account's last second never left room for {calls} set-up calls "
-                   f"under its {ACCOUNT_RATE} a second limiter: {lately(t.ctx)} requests, {app_pages(t.ctx)} open pages")
-        t.page.wait_for_timeout(50)
+    room(t.ctx, t.page, calls, "set-up call")
 
 
 def not_rate(t, answer, what):
     if answer.status == 429 and (answer.json() or {}).get("code") == "rate":
         b.fail(f"harness fault: the set-up {what} met the account's {ACCOUNT_RATE} a second limiter after the harness counted "
-               f"{lately(t.ctx)} requests in the last second and {app_pages(t.ctx)} open pages: {answer.text()}")
+               f"{lately(t.ctx)} requests in the last second and {len(app_pages(t.ctx))} open pages: {answer.text()}")
 
 
 def awake(t):
@@ -2028,6 +2114,167 @@ def claim_after_a_read_burst(t):
         b.fail(f"the set-up claim after the read burst answered {None if got is None else (got.status, got.text())}, not 409 faucet_empty")
 
 
+def tab_after_a_read_burst(t):
+    holder = t.ctx.new_page()
+    tab = t.ctx.new_page()
+    tab.set_default_timeout(b.WAIT_MS)
+    seen = []
+    tab.on("response", lambda r: seen.append((r.request.method, r.url.removeprefix(b.BASE), r.status)) if "/v1/" in r.url else None)
+    try:
+        holder.goto("/app.css")
+        refused = holder.evaluate(READ_FLOOD, READ_FLOOD_MS)
+        if refused.get("message") != "over 20 requests a second":
+            b.fail(f"the read burst met another refusal than the account's 20 a second limiter: {refused}")
+        holder.close()
+        with tab.expect_response(lambda r: r.request.method == "GET" and WITHDRAWALS.match(r.url)):
+            tab.goto("/")
+        b.heading(tab, "Trading")
+        start = list(seen)
+    finally:
+        if not holder.is_closed():
+            holder.close()
+        tab.close()
+    if any(status == 429 for _, _, status in start):
+        b.fail(f"the tab opened after the read burst met the account's limiter during its start: {start}")
+    if len(start) > PAGE_LOAD:
+        b.fail(f"a page start sent {len(start)} /v1 reads, more than the {PAGE_LOAD} the harness makes room for: {start}")
+
+
+START_READS = ["/v1/session", "/v1/markets", "/v1/balance", "/v1/orders/open", "/v1/history", "/v1/keys", "/v1/rails",
+               "/v1/deposit-address", "/v1/deposits", "/v1/withdrawals"]
+FIRST_BACKOFF_S = 2
+
+
+def start_read_refused(t, path):
+    read = re.compile(re.escape(b.BASE + path) + r"(\?.*)?$")
+    seen = []
+
+    def refuse_once(route):
+        if route.request.method == "GET" and not seen:
+            seen.append((time.monotonic(), 429))
+            route.fulfill(status=429, headers=NO_STORE, json={"code": "rate", "message": "over 20 requests a second"})
+        else:
+            route.continue_()
+
+    tab = t.ctx.new_page()
+    tab.set_default_timeout(b.WAIT_MS)
+    tab.on("response", lambda r: seen.append((time.monotonic(), r.status))
+           if seen and r.status != 429 and r.request.method == "GET" and read.match(r.url) else None)
+    tab.route(read, refuse_once)
+    try:
+        tab.goto("/")
+        b.heading(tab, "Trading")
+        deadline = time.monotonic() + b.WAIT_MS / 1000
+        while not any(status == 200 for _, status in seen[1:]):
+            if time.monotonic() > deadline:
+                b.fail(f"after a 429 on its start read {path} the page did not read it again within {b.WAIT_MS // 1000} s: {seen}")
+            tab.wait_for_timeout(100)
+        gap = seen[1][0] - seen[0][0]
+        if gap < FIRST_BACKOFF_S - 0.1:
+            b.fail(f"after a 429 on its start read {path} the page read it again {gap:.2f} s later, not after backing off {FIRST_BACKOFF_S} s")
+        expect(b.status_line(tab)).not_to_contain_text("too many requests")
+        expect(tab.locator("#connection")).not_to_contain_text("too many requests")
+    finally:
+        tab.close()
+
+
+def start_reads_refused(t):
+    for path in START_READS:
+        start_read_refused(t, path)
+
+
+SESSION_READ = re.compile(re.escape(b.BASE) + r"/v1/session$")
+KEYS_READ = re.compile(re.escape(b.BASE) + r"/v1/keys$")
+REFUSED = {"code": "rate", "message": "over 20 requests a second"}
+KEYS_CLICKS = 3
+KEYS_RETRIES = 3
+
+
+def retry_after_switch(t):
+    ctx = t.browser.new_context(base_url=b.BASE)
+    try:
+        page = ctx.new_page()
+        page.set_default_timeout(b.WAIT_MS)
+        page.goto("/")
+        sign_in_again(page, t.creds)
+        state = {"off_chain": False, "refused": None}
+        sessions = []
+        page.on("request", lambda r: sessions.append(time.monotonic()) if r.method == "GET" and SESSION_READ.match(r.url) else None)
+
+        def off_chain(route):
+            if route.request.method == "GET" and not state["off_chain"]:
+                state["off_chain"] = True
+                route.fulfill(status=409, headers=NO_STORE, json={"code": "off_chain", "message": "that position is not on the active chain"})
+            else:
+                route.continue_()
+
+        def refuse(route):
+            if route.request.method == "GET" and state["off_chain"]:
+                state["refused"] = state["refused"] or time.monotonic()
+                route.fulfill(status=429, headers=NO_STORE, json=REFUSED)
+            else:
+                route.continue_()
+
+        page.route(SESSION_READ, refuse)
+        page.route(b.HISTORY, off_chain)
+        deadline = time.monotonic() + b.WAIT_MS / 1000
+        while state["refused"] is None:
+            if time.monotonic() > deadline:
+                b.fail("after an off_chain history answer the page sent no session read to refuse")
+            page.wait_for_timeout(50)
+        expect(b.status_line(page)).to_have_text("too many requests; wait a moment")
+        page.get_by_role("button", name="Sign out").click()
+        b.heading(page, "Sign in")
+        page.unroute(SESSION_READ)
+        page.unroute(b.HISTORY)
+        mark = len(sessions)
+        sign_in_again(page, t.b.creds)
+        expect(funds(page).get_by_label("Your deposit address", exact=True)).to_have_text(BOUND_B)
+        expect(page.get_by_label("BTC available")).not_to_have_text("…")
+        expect(b.status_line(page)).not_to_contain_text("too many requests")
+        expect(b.status_line(page)).not_to_contain_text("records were recovered")
+        quiet = state["refused"] + 2 * FIRST_BACKOFF_S
+        while time.monotonic() < quiet:
+            page.wait_for_timeout(100)
+        expect(funds(page).get_by_label("Your deposit address", exact=True)).to_have_text(BOUND_B)
+        if len(sessions) - mark != 1:
+            b.fail(f"after sign-out and sign-in as another account the page sent {len(sessions) - mark} session reads, not only the new "
+                   f"session's one: the old start read's retry went out under the new session")
+    finally:
+        ctx.close()
+
+
+def keys_retries_kept_to_one(t):
+    tab = t.ctx.new_page()
+    tab.set_default_timeout(b.WAIT_MS)
+    reads = []
+    tab.on("request", lambda r: reads.append(time.monotonic()) if r.method == "GET" and KEYS_READ.match(r.url) else None)
+    tab.route(KEYS_READ, lambda route: route.fulfill(status=429, headers=NO_STORE, json=REFUSED))
+    try:
+        tab.goto("/")
+        b.heading(tab, "Trading")
+        refresh = tab.get_by_role("button", name="Refresh keys")
+        for _ in range(KEYS_CLICKS):
+            with tab.expect_response(lambda r: r.request.method == "GET" and KEYS_READ.match(r.url)):
+                with tab.expect_response(lambda r: r.request.method == "GET" and r.url.endswith("/v1/balance") and r.status == 200):
+                    pass
+                refresh.click()
+        clicked = len(reads)
+        deadline = time.monotonic() + b.WAIT_MS / 1000
+        while len(reads) < clicked + KEYS_RETRIES:
+            if time.monotonic() > deadline:
+                b.fail(f"under sustained 429 the keys read was retried {len(reads) - clicked} times in {b.WAIT_MS // 1000} s")
+            tab.wait_for_timeout(100)
+        retries = reads[clicked - 1:clicked + KEYS_RETRIES]
+        gaps = [round(later - earlier, 2) for earlier, later in zip(retries, retries[1:])]
+        if min(gaps) < FIRST_BACKOFF_S - 0.1:
+            b.fail(f"after {KEYS_CLICKS} Refresh keys clicks under sustained 429 the keys reads came {gaps} s apart: more than one retry "
+                   f"was pending, not one backing off at least {FIRST_BACKOFF_S} s a step")
+    finally:
+        tab.unroute(KEYS_READ)
+        tab.close()
+
+
 BALANCE_READ = re.compile(r".*/v1/balance$")
 BALANCE_FAIL = re.compile(r"^Balances last updated \d\d:\d\d:\d\d UTC; not current\.$")
 
@@ -2383,6 +2630,15 @@ def other_address_never_shown(t):
     recorder_sees(t, cd.BOUND, "f0" * 32)
 
 
+def two_accounts_alone(t):
+    driven(t, "address bind", "/internal/v1/address", {"account": t.account, "rail": cd.RAIL, "address": cd.BOUND})
+    expect(funds(t.page).get_by_label("Your deposit address", exact=True)).to_have_text(cd.BOUND)
+    credit(t, cd.BOUND, 2_000_000, "f0", 200)
+    expect(deposit(t.page, "f0" * 32)).to_have_count(1)
+    ctx, page, creds, account = other_account(t, BOUND_B, 50000, "b0", 210)
+    t.b = types.SimpleNamespace(ctx=ctx, page=page, creds=creds, account=account)
+
+
 def other_rows_never_shown(t):
     older_b = "b5" * 32
     credit(t, BOUND_B, 5000, "b5", 50)
@@ -2478,7 +2734,18 @@ CHECKS = [
     ("another_accounts_deposit_rows_never_show_on_this_page", other_rows_never_shown),
     ("limit_after_a_cancel_paused_after_a_shortage_and_rate_show_their_words", limit_and_rate_and_paused),
     ("a_set_up_claim_after_a_read_burst_over_20_a_second_is_answered_not_refused", claim_after_a_read_burst),
+    ("a_tab_opened_after_a_read_burst_over_20_a_second_starts_without_a_429", tab_after_a_read_burst),
+    ("a_429_on_each_start_read_in_turn_still_reaches_trading_by_itself_within_the_back_off", start_reads_refused),
+    ("a_start_read_retry_after_sign_out_and_sign_in_as_another_account_sends_nothing_and_shows_the_new_account", retry_after_switch),
+    ("refresh_keys_clicks_under_sustained_429_keep_one_retry_backing_off", keys_retries_kept_to_one),
 ]
+
+
+ALONE = {
+    "another_accounts_deposit_address_never_shows_on_this_page": two_accounts_alone,
+    "another_accounts_deposit_rows_never_show_on_this_page": two_accounts_alone,
+    "a_start_read_retry_after_sign_out_and_sign_in_as_another_account_sends_nothing_and_shows_the_new_account": two_accounts_alone,
+}
 
 
 def chosen():
@@ -2513,7 +2780,11 @@ def main():
         t = types.SimpleNamespace(browser=browser, run=run, ctx=ctx, page=page, failed=[], account=b.session(page)["account"], creds=creds, resuming=0,
                                   driver=cd.Driver(cd.CUSTODY_PORT, FUNDS, HOST),
                                   operator=cd.Driver(cd.OPERATOR_PORT, FUNDS, HOST, role="operator"))
-        for name, fn in chosen():
+        picked = chosen()
+        if os.environ.get("FBX_FUNDS_CHECK"):
+            for set_up in dict.fromkeys(ALONE[n] for n, _ in picked if n in ALONE):
+                set_up(t)
+        for name, fn in picked:
             check(t, name, fn)
         ctx.close()
         browser.close()

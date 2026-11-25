@@ -1,4 +1,12 @@
 services:
+  postgres:
+    volumes: !override []
+    tmpfs: ["/var/lib/postgresql/data:size=1g"]
+
+  minio:
+    volumes: !override []
+    tmpfs: ["/data:size=1g,mode=1777"]
+
   exchange:
     environment:
       FBX_FEED_URL: https://page-feed:8443/products/BTC-USDT/book?level=1
