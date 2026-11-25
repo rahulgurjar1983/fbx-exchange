@@ -1,0 +1,92 @@
+#!/usr/bin/env python3
+import calendar
+import json
+import subprocess
+import sys
+import time
+import urllib.request
+
+LEASE_S = 90
+PEERS = 4
+TIP_BLOCKS = 2
+HEADER_S = 5400
+CERT_DAYS = 30
+CERTS = ["/etc/fbx-custody/tls/client.pem", "/etc/fbx-custody/tls/server-ca.pem"]
+OUT = "/var/log/fbx-custody/health.jsonl"
+
+
+class Unhealthy(Exception):
+    def __init__(self, cause, detail):
+        super().__init__(detail)
+        self.cause, self.detail = cause, detail
+
+
+def run(argv, timeout=30):
+    return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False)
+
+
+def node(cli, *args):
+    r = run([*cli, *args])
+    if r.returncode != 0:
+        raise Unhealthy("node", f"bitcoin-cli {args[0]} exited {r.returncode}: {r.stderr.strip()[-200:]}")
+    return json.loads(r.stdout)
+
+
+def cert_days(now):
+    days = []
+    for path in CERTS:
+        r = run(["openssl", "x509", "-in", path, "-noout", "-enddate"])
+        if r.returncode != 0 or not r.stdout.startswith("notAfter="):
+            raise Unhealthy("cert", f"{path} cannot be read as a certificate")
+        end = calendar.timegm(time.strptime(r.stdout.strip().removeprefix("notAfter="), "%b %d %H:%M:%S %Y %Z"))
+        days.append(int((end - now) // 86400))
+    return min(days)
+
+
+def judge(explorer, cli, now):
+    if run(["systemctl", "is-active", "--quiet", "fbx-custody"]).returncode != 0:
+        raise Unhealthy("unit", "fbx-custody is not active")
+    logs = run(["docker", "logs", "--since", f"{LEASE_S}s", "fbx-custody"])
+    if logs.returncode != 0 or "lease held" not in (logs.stdout + logs.stderr).splitlines():
+        raise Unhealthy("lease", f"no lease held line in the last {LEASE_S} s")
+    network = node(cli, "getnetworkinfo")
+    if network.get("connections", 0) < PEERS:
+        raise Unhealthy("peers", f"{network.get('connections')} connections, under {PEERS}")
+    chain = node(cli, "getblockchaininfo")
+    if chain.get("blocks") != chain.get("headers"):
+        raise Unhealthy("sync", f"blocks {chain.get('blocks')}, headers {chain.get('headers')}")
+    try:
+        with urllib.request.urlopen(explorer, timeout=10) as r:
+            tip = int(r.read().decode().strip())
+    except (OSError, ValueError) as e:
+        raise Unhealthy("explorer", f"{explorer}: {e}") from None
+    if abs(tip - chain["blocks"]) > TIP_BLOCKS:
+        raise Unhealthy("tip", f"the node is at {chain['blocks']}, the explorer at {tip}")
+    header = node(cli, "getblockheader", chain["bestblockhash"])
+    if now - header["time"] >= HEADER_S:
+        raise Unhealthy("stale_tip", f"the tip's header time is {now - header['time']} s old")
+
+
+def main():
+    if len(sys.argv) != 4:
+        sys.exit("usage: custody-health <explorer tip height url> <rpc port> <rpc cookie>")
+    explorer, port, cookie = sys.argv[1:]
+    cli = ["/usr/local/bin/bitcoin-cli", "-rpcconnect=127.0.0.1", f"-rpcport={port}", f"-rpccookiefile={cookie}"]
+    now = int(time.time())
+    line = {"time": now}
+    try:
+        line["cert_days"] = cert_days(now)
+        judge(explorer, cli, now)
+        if line["cert_days"] <= CERT_DAYS:
+            raise Unhealthy("cert", f"a certificate has {line['cert_days']} days left")
+        line["healthy"] = 1
+    except Unhealthy as e:
+        line.update({"healthy": 0, "cause": e.cause, "detail": e.detail})
+    except (OSError, ValueError, KeyError, subprocess.TimeoutExpired) as e:
+        line.update({"healthy": 0, "cause": "check", "detail": f"{type(e).__name__}: {e}"[:300]})
+    with open(OUT, "a") as f:
+        f.write(json.dumps(line, sort_keys=True) + "\n")
+
+
+if __name__ == "__main__":
+    main()

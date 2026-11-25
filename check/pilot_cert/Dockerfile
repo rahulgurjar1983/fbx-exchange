@@ -6,7 +6,7 @@ RUN apt-get -qq -o Acquire::Retries=5 update \
  && ! grep -q 'archive.ubuntu.com\|security.ubuntu.com' /etc/apt/sources.list.d/ubuntu.sources \
  && apt-get -qq -o Acquire::Retries=5 update \
  && DEBIAN_FRONTEND=noninteractive apt-get -qq -o Acquire::Retries=5 install -y --no-install-recommends \
-    systemd systemd-sysv dbus udev python3 python3-apt python3-venv e2fsprogs util-linux iproute2 openssh-server sudo gnupg chrony \
+    systemd systemd-sysv dbus udev python3 python3-apt python3-venv e2fsprogs util-linux iproute2 openssh-server sudo gnupg chrony docker.io unzip \
  && rm -rf /var/lib/apt/lists/*
 COPY --from=requirements ci-deploy-requirements.txt /tmp/requirements.txt
 RUN python3 -m venv /opt/ansible && /opt/ansible/bin/pip install --no-cache-dir --require-hashes --only-binary=:all: -r /tmp/requirements.txt

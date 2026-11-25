@@ -1,0 +1,82 @@
+- name: The custody overlay alone on the fbx pilot exchange host (plan 1zb W6)
+  hosts: pilot
+  become: true
+  force_handlers: true
+  vars:
+    aws: "{{ playbook_dir }}/.."
+  tasks:
+    - name: The overlay comes with custody_listeners
+      ansible.builtin.assert:
+        that:
+          - custody_listeners is defined
+        fail_msg: "the custody overlay play needs custody_listeners"
+        quiet: true
+
+    - name: Plan 1x's stack unit and drop-in directory
+      ansible.builtin.stat:
+        path: "{{ item }}"
+        follow: false
+      loop:
+        - /etc/systemd/system/fbx-pilot.service
+        - /etc/systemd/system/fbx-pilot.service.d
+      register: stack
+
+    - name: Plan 1x's play ran on this host
+      ansible.builtin.assert:
+        that:
+          - stack.results[0].stat.exists and stack.results[0].stat.isreg
+          - stack.results[1].stat.exists and stack.results[1].stat.isdir and not stack.results[1].stat.islnk
+        fail_msg: "fbx-pilot.service or its drop-in directory is missing: run plan 1x's play first; the overlay makes neither"
+        quiet: true
+
+    - name: The custody listeners' settings are well formed
+      ansible.builtin.assert:
+        that:
+          - invites_enforced | default(true) | bool
+          - custody_listeners.private_ip is string and custody_listeners.private_ip is match('^172[.]31[.]([0-9]{1,3}[.])[0-9]{1,3}$')
+          - custody_listeners.custody_leaf_keys is string and custody_listeners.custody_leaf_keys is match('^[0-9a-f]{64}(,[0-9a-f]{64})*$')
+          - custody_listeners.operator_leaf_keys is string and custody_listeners.operator_leaf_keys is match('^[0-9a-f]{64}(,[0-9a-f]{64})*$')
+        fail_msg: "custody_listeners needs private_ip (the exchange host's 172.31 address) and custody_leaf_keys and operator_leaf_keys (comma-separated SHA-256 hex), and refuses invites_enforced=false"
+        quiet: true
+      when: custody_listeners is defined
+
+    - name: The custody overlay's compose file
+      ansible.builtin.copy:
+        src: "{{ aws }}/compose.pilot-custody.yaml"
+        dest: /opt/fbx/deploy/compose.pilot-custody.yaml
+        mode: "0644"
+      notify: Restart the stack
+
+    - name: The custody listeners' settings
+      ansible.builtin.copy:
+        dest: /opt/fbx/custody.env
+        content: |
+          FBX_PRIVATE_IP={{ custody_listeners.private_ip }}
+          FBX_CUSTODY_LEAF_KEYS={{ custody_listeners.custody_leaf_keys }}
+          FBX_OPERATOR_LEAF_KEYS={{ custody_listeners.operator_leaf_keys }}
+        mode: "0644"
+      when: custody_listeners is defined
+      notify: Restart the stack
+
+    - name: The custody overlay in the stack's unit
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/fbx-pilot.service.d/custody-listeners.conf
+        content: |
+          [Service]
+          EnvironmentFile=/opt/fbx/custody.env
+          ExecStart=
+          ExecStart=/usr/bin/docker compose -p fbx {{ custody_files }} up -d --no-build --remove-orphans
+          ExecStop=
+          ExecStop=/usr/bin/docker compose -p fbx {{ custody_files }} down
+        mode: "0644"
+      vars:
+        custody_files: "-f compose.yaml -f compose.identity.yaml -f compose.invites.yaml -f compose.cert.yaml -f compose.pilot.yaml -f compose.pilot-identity.yaml -f compose.pilot-custody.yaml"
+      when: custody_listeners is defined
+      notify: Restart the stack
+
+  handlers:
+    - name: Restart the stack
+      ansible.builtin.systemd_service:
+        name: fbx-pilot
+        state: restarted
+        daemon_reload: true

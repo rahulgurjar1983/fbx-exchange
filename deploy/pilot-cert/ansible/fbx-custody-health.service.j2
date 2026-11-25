@@ -1,0 +1,8 @@
+[Unit]
+Description=The certification custody host's health line (plan 1zb section 5)
+After=fbx-custody.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /usr/local/lib/fbx/custody-health {{ custody_explorer_url }} {{ node_rpc_port }} /run/{{ node_user }}/rpc.cookie
+UMask=0027

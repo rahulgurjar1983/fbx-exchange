@@ -1,0 +1,8 @@
+[Unit]
+Description=The certification custody wallet's unlock probe (plan 1zb section 5, signing readiness)
+After=fbx-custody.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/fbx/custody-passphrase probe {{ node_rpc_port }} /run/{{ node_user }}/rpc.cookie {{ custody_wallet }}
+UMask=0027
