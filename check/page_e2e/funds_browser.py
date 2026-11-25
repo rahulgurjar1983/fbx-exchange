@@ -1929,6 +1929,36 @@ def limit_and_rate_and_paused(t):
         b.fail("503 paused cleared the intent")
 
 
+READ_FLOOD = """(ms) => new Promise((drained) => {
+  const end = Date.now() + ms;
+  const tick = setInterval(() => {
+    if (Date.now() > end) {
+      clearInterval(tick);
+      return drained({ message: "no 429 within the burst" });
+    }
+    fetch("/v1/balance", { credentials: "same-origin", cache: "no-store" }).then(async (r) => {
+      if (r.status === 429) drained(await r.json());
+    }, () => {});
+  }, 20);
+})"""
+READ_FLOOD_MS = 2000
+
+
+def claim_after_a_read_burst(t):
+    pace(t, 1)
+    holder = t.ctx.new_page()
+    try:
+        holder.goto("/app.css")
+        refused = holder.evaluate(READ_FLOOD, READ_FLOOD_MS)
+        if refused.get("message") != "over 20 requests a second":
+            b.fail(f"the read burst met another refusal than the account's 20 a second limiter: {refused}")
+        got = pace(t, 1)
+    finally:
+        holder.close()
+    if got is None or (got.status, (got.json() or {}).get("code")) != (409, "faucet_empty"):
+        b.fail(f"the set-up claim after the read burst answered {None if got is None else (got.status, got.text())}, not 409 faucet_empty")
+
+
 BALANCE_READ = re.compile(r".*/v1/balance$")
 BALANCE_FAIL = re.compile(r"^Balances last updated \d\d:\d\d:\d\d UTC; not current\.$")
 
@@ -2378,6 +2408,7 @@ CHECKS = [
     ("another_accounts_deposit_address_never_shows_on_this_page", other_address_never_shown),
     ("another_accounts_deposit_rows_never_show_on_this_page", other_rows_never_shown),
     ("limit_after_a_cancel_paused_after_a_shortage_and_rate_show_their_words", limit_and_rate_and_paused),
+    ("a_set_up_claim_after_a_read_burst_over_20_a_second_is_answered_not_refused", claim_after_a_read_burst),
 ]
 
 
