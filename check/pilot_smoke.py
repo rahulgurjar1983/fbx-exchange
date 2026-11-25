@@ -1,6 +1,7 @@
 import argparse
 import email
 import email.policy
+import hashlib
 import json
 import os
 import re
@@ -11,10 +12,13 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import bech32_bip350
 import kratos_flows as k
 import try_host
 
@@ -29,6 +33,18 @@ OUTSIDE_PORTS = {22, 80, 443}
 CODE_WAIT_S = 120
 FILL_WAIT_S = 60
 EXPIRY_WAIT_S = 150
+ADDRESS_WAIT_S = 120
+ADDRESS_POLL_S = 5
+PILOT_RAIL = "BTC/bitcoin-testnet4"
+TERMS_FILE = "/opt/fbx/state/secrets/launch-terms.json"
+SCALES = {"BTC": 8, "USDT": 6}
+TESTNET4_TO = "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx"
+MAINNET_TO = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4"
+QR_PATH = "/vendor/qrcode.js"
+QR_SHA256 = "79ec86f82856005b1c887905cfccfcfbec3821ca61c7fd5a952faa5f778f791c"
+FUNDS_CHECKS = (("5.14", "rails_route_answers_exactly_the_pilot_rail_and_its_live_limits"),
+                ("5.15", "a_smoke_session_gets_a_ready_testnet4_address_within_120_s"),
+                ("5.16", "session_withdrawals_refuse_a_mainnet_address_and_an_unfunded_amount"))
 results = []
 
 
@@ -195,6 +211,149 @@ def sign_in(auth, address, password, secret, after):
         k.submit(c, "login", flow, {"method": "totp", "totp_code": k.totp(secret, k.step_after(after))})
         status, answer = c.call("GET", "/sessions/whoami")
     return c, status, answer
+
+
+def decimal_units(units, scale):
+    digits = str(int(units)).rjust(scale + 1, "0")
+    whole, fraction = digits[:-scale], digits[-scale:].rstrip("0")
+    return f"{whole}.{fraction}" if fraction else whole
+
+
+def pilot_rails(terms):
+    rails = []
+    for rail in terms.get("rails", []):
+        asset, _, network = str(rail.get("rail", "")).partition("/")
+        if asset not in SCALES:
+            continue
+        limits = terms.get("limits", {}).get(asset) or {}
+        rails.append({"asset": asset, "network": network, "minimum": decimal_units(rail["minimum"], SCALES[asset]),
+                      **{key: None if limits.get(field) is None else decimal_units(limits[field], SCALES[asset])
+                         for key, field in (("account_day_limit", "day"), ("exchange_day_limit", "exchange_day"))}})
+    return rails
+
+
+def session_account(v1):
+    status, answer = v1.call("GET", "/v1/session")
+    return answer.get("account") if status == 200 and isinstance(answer, dict) else None
+
+
+def rails_problems(client, origin, terms):
+    if not isinstance(terms.get("limits"), dict):
+        return ["the host's terms file carries no limits"]
+    want = pilot_rails(terms)
+    if [f"{r['asset']}/{r['network']}" for r in want] != [PILOT_RAIL]:
+        return [f"the host's terms list {[r['asset'] + '/' + r['network'] for r in want]}, not {PILOT_RAIL} alone"]
+    status, answer = k.Client(origin, client.jar).call("GET", "/v1/rails")
+    rails = answer.get("rails") if status == 200 and isinstance(answer, dict) else None
+    if not isinstance(rails, list) or not all(isinstance(r, dict) for r in rails):
+        return [f"/v1/rails answered {status} with no rails list"]
+    problems = []
+    listed = [f"{r.get('asset')}/{r.get('network')}" for r in rails]
+    if listed != [PILOT_RAIL]:
+        problems.append(f"/v1/rails lists {listed}, not {PILOT_RAIL} alone")
+    for rail in rails:
+        if f"{rail.get('asset')}/{rail.get('network')}" == PILOT_RAIL and rail != want[0]:
+            problems.append(f"{PILOT_RAIL} answers minimum {rail.get('minimum')}, account day {rail.get('account_day_limit')} and exchange day "
+                            f"{rail.get('exchange_day_limit')}, not the terms' {want[0]['minimum']}, {want[0]['account_day_limit']} and "
+                            f"{want[0]['exchange_day_limit']}")
+    return problems
+
+
+def testnet4_address(text):
+    if not isinstance(text, str):
+        return False
+    version, program = bech32_bip350.decode("tb", text)
+    return version is not None and bech32_bip350.encode("tb", version, program) == text
+
+
+def address_problems(client, origin):
+    v1 = k.Client(origin, client.jar)
+    account = session_account(v1)
+    if account is None:
+        return ["the smoke session names no account"]
+    deadline = time.monotonic() + ADDRESS_WAIT_S
+    while True:
+        status, answer = v1.call("GET", "/v1/deposit-address?asset=BTC&network=bitcoin-testnet4")
+        if status != 200 or not isinstance(answer, dict):
+            return [f"the deposit address answered {status}"]
+        if answer.get("account") != account:
+            return ["a deposit-address answer names another account than the session's"]
+        if answer.get("state") == "ready":
+            break
+        if time.monotonic() >= deadline:
+            return [f"no ready address within {ADDRESS_WAIT_S} s: the state is {answer.get('state')}"]
+        time.sleep(ADDRESS_POLL_S)
+    if not testnet4_address(answer.get("address")):
+        return ["the ready address is not a Bitcoin testnet4 address"]
+    return []
+
+
+def withdrawal_problems(client, origin, terms):
+    v1 = k.Client(origin, client.jar)
+    account = session_account(v1)
+    if account is None:
+        return ["the smoke session names no account"]
+    minimum = next((rail.get("minimum") for rail in terms.get("rails", []) if rail.get("rail") == PILOT_RAIL), None)
+    if not (isinstance(minimum, str) and minimum.isdigit()):
+        return [f"the host's terms give no minimum for {PILOT_RAIL}"]
+    status, balance = v1.call("GET", "/v1/balance")
+    available = balance.get("btc_available") if status == 200 and isinstance(balance, dict) else None
+    if not (isinstance(available, str) and available.isdigit()):
+        return [f"the balance answered {status} with no BTC available"]
+    problems, ids = [], []
+    for what, to, units, want in (("a mainnet address", MAINNET_TO, int(minimum), (400, "address")),
+                                  ("an unfunded amount", TESTNET4_TO, int(available) + int(minimum), (409, "insufficient"))):
+        client_id = secrets.randbelow(2 ** 53 - 1) + 1
+        ids.append(client_id)
+        status, answer = session_write(client, origin, "POST", "/v1/withdrawals",
+                                       {"asset": "BTC", "network": "bitcoin-testnet4", "to": to, "amount": decimal_units(units, 8),
+                                        "client_id": client_id, "expect_account": account})
+        got = (status, answer.get("code") if isinstance(answer, dict) else None)
+        if got != want:
+            problems.append(f"{what} answered {got[0]} {got[1]}, not {want[0]} {want[1]}")
+        if status in (200, 201) and isinstance(answer, dict) and "id" in answer:
+            cancelled, _ = session_write(client, origin, "DELETE", f"/v1/withdrawals/{answer['id']}", {"expect_account": account})
+            if cancelled != 200:
+                problems.append(f"the cancel of the accepted withdrawal {answer['id']} answered {cancelled}")
+    status, history = v1.call("GET", "/v1/withdrawals")
+    if status != 200 or not isinstance(history, dict):
+        problems.append(f"/v1/withdrawals answered {status}")
+    elif history.get("account") != account:
+        problems.append("/v1/withdrawals names another account than the session's")
+    elif any(isinstance(w, dict) and w.get("client_id") in ids for w in history.get("withdrawals") or []):
+        problems.append("/v1/withdrawals lists a request the smoke expected refused")
+    return problems
+
+
+def fetch(origin, path):
+    try:
+        r = urllib.request.build_opener(k.NoRedirect()).open(urllib.request.Request(origin + path, method="GET"), timeout=30)
+    except urllib.error.HTTPError as e:
+        r = e
+    return r.status, r.headers.get("Content-Security-Policy"), r.read()
+
+
+def pilot_csp():
+    found = re.findall(r'Content-Security-Policy "([^"]+)"', (AWS / "Caddyfile.pilot.j2").read_text())
+    return found[0] if len(found) == 1 else None
+
+
+def qr_problems(origin):
+    want = pilot_csp()
+    if want is None:
+        return ["deploy/aws/Caddyfile.pilot.j2 does not set exactly one CSP"]
+    page_status, page_csp, _ = fetch(origin, "/")
+    status, csp, body = fetch(origin, QR_PATH)
+    problems = []
+    if page_status != 200:
+        problems.append(f"/ answered {page_status}")
+    if status != 200:
+        problems.append(f"{QR_PATH} answered {status}")
+    elif hashlib.sha256(body).hexdigest() != QR_SHA256:
+        problems.append(f"{QR_PATH} has sha256 {hashlib.sha256(body).hexdigest()}, not the pinned {QR_SHA256}")
+    if csp != page_csp or csp != want:
+        problems.append(f"{QR_PATH} is served under the CSP {csp!r}, the page under {page_csp!r}, not both under Caddyfile.pilot.j2's")
+    return problems
 
 
 def smoke(pilot, run, phase, lifespan, skip_cleanup):
@@ -370,6 +529,20 @@ def smoke(pilot, run, phase, lifespan, skip_cleanup):
         else:
             problems = [] if status != 404 else ["the faucet route is absent under certification"]
         check("5.13", "faucet_route_follows_the_phase", problems)
+
+        try:
+            terms = json.loads(pilot.ssh(f"sudo -n cat {TERMS_FILE}").stdout)
+        except ValueError:
+            terms = {}
+        holder = users[a].get("client")
+        if holder is None:
+            for number, name in FUNDS_CHECKS:
+                check(number, name, ["5.4 left no session for a"])
+        else:
+            check(*FUNDS_CHECKS[0], rails_problems(holder, pilot.origin, terms))
+            check(*FUNDS_CHECKS[1], address_problems(holder, pilot.origin))
+            check(*FUNDS_CHECKS[2], withdrawal_problems(holder, pilot.origin, terms))
+        check("5.17", "the_page_serves_the_pinned_qr_file_under_the_same_csp", qr_problems(pilot.origin))
     finally:
         for user in users.values():
             if "client" in user:
@@ -406,7 +579,7 @@ def main():
         print(f"FAIL: {e}")
         sys.exit(1)
     failed = [n for n, _, p in results if p]
-    sys.exit(1 if failed or len(results) != 12 else 0)
+    sys.exit(1 if failed or len(results) != 16 else 0)
 
 
 if __name__ == "__main__":
