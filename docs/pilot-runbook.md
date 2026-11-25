@@ -650,15 +650,21 @@ and end in `~/.config/fbx/pilot-rollout-<id>.jsonl`, and its `rollback` reads on
     answers 200 with a verified certificate`. Then `FBX_PILOT_DOMAIN=pilot.fbatchex.com
     FBX_PILOT_PHASE=certification deploy/aws/pilot-play.sh <commit>` again. Gate: `changed=0`.
 11. **Expiry run, before testers.** `deploy/aws/pilot-play.sh <commit> session_lifespan=2m`, then
-    `python3 -I check/pilot_smoke.py https://pilot.fbatchex.com --lifespan 2m`. Gate: twelve `PASS`
-    lines, exit 0. Its first mail settles spikes 1 and 4: save the stored object's headers.
+    `python3 -I check/pilot_smoke.py https://pilot.fbatchex.com --lifespan 2m`. Gate: sixteen `PASS`
+    lines, exit 0. 5.14-5.17 (spec 1zc section 9) check `/v1/rails` and the host's
+    `/opt/fbx/state/secrets/launch-terms.json` against the values the smoke pins from spec 1zc, a
+    ready testnet4 deposit address within 120 s (the custody service must run, spec 1zb), the
+    refusals of a mainnet address and an unfunded amount from the smoke account, which must hold
+    no BTC, and the pinned `/vendor/qrcode.js` under the page's CSP. A `FAIL 5.16` naming an
+    unresolved withdrawal means a request was taken: cancel it before testers. Its first mail
+    settles spikes 1 and 4: save the stored object's headers.
 12. **Breaks, one at a time** (spec 1x slice 5 table). Each break, its expected red line, its
     restore, then a full green run. The play breaks are
     `pilot-play.sh <commit> invites_enforced=false`, `totp_enabled=false`,
     `seal_interval_ms=600000` and `session_lifespan=24h` (with `--lifespan 2m`); 5.12's is
     `pilot_smoke.py ... --skip-cleanup`; 5.13's is `pilot_smoke.py ... --phase production`.
 13. **Back to 24 hours.** `deploy/aws/pilot-play.sh <commit>`, then
-    `python3 -I check/pilot_smoke.py https://pilot.fbatchex.com` twice. Gate: each run twelve `PASS`
+    `python3 -I check/pilot_smoke.py https://pilot.fbatchex.com` twice. Gate: each run sixteen `PASS`
     lines, exit 0.
 14. **Leaks and records.** `python3 -I check/pilot_secret_paths.py`. Gate: every line `PASS`.
     `aws s3api list-object-versions --bucket fbx-pilot-records-primary-688090942172-us-east-1-an

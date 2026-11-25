@@ -515,7 +515,7 @@ output amends this plan.
 | 5 | The name and certificate work | `curl -sS -o /dev/null -w '%{http_code} %{ssl_verify_result}' https://pilot.fbatchex.com/` | `200 0` |
 | 6 | The phase is certification | `ssh … cat /opt/fbx/phase` and the exchange's `FBX_ENVIRONMENT`, `FBX_BACKUP_POSITION`, `FBX_BUCKET` | `certification`, `certification`, `primary`, the test bucket |
 | 7 | Cross writes are denied | check 4.7 | every decision `explicitDeny` |
-| 8 | Invited humans can use it, every run | `python3 -I check/pilot_smoke.py https://pilot.fbatchex.com` twice in a row | each run: twelve `PASS` (5.1-5.7, 5.9-5.13), exit 0 |
+| 8 | Invited humans can use it, every run | `python3 -I check/pilot_smoke.py https://pilot.fbatchex.com` twice in a row | each run: sixteen `PASS` (5.1-5.7, 5.9-5.17; 5.14-5.17 are plan 1zc section 9), exit 0 |
 | 9 | The record bucket is untouched | `aws --profile fbx-pilot s3api list-object-versions --bucket fbx-pilot-records-primary-688090942172-us-east-1-an --query 'length(Versions[] \|\| \`[]\`)'` | `0`, as on 2026-11-23 |
 | 10 | No secret leaked | `python3 -I check/pilot_secret_paths.py` | every line `PASS` |
 | 11 | Memory fits | spike 3's log | under the headroom line, no OOM |
