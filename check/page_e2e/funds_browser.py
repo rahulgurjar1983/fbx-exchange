@@ -499,6 +499,8 @@ PAGE_LOAD = 11
 SIGN_IN_BOUND_S = 6
 SPENT = {}
 SENT = {}
+TABS = {}
+STARTS = {}
 
 
 def spent(ctx):
@@ -515,19 +517,39 @@ def pace(t, calls):
     return awake(t)
 
 
+def tab(page):
+    labels = TABS.setdefault(id(page.context), {})
+    if id(page) not in labels:
+        labels[id(page)] = f"tab {len(labels)}"
+    return labels[id(page)]
+
+
 def logged(ctx):
     log = SENT.setdefault(id(ctx), [])
     marks = {}
-    labels = {}
+    watched = set()
 
     def who(r):
         try:
-            page = r.frame.page
+            return tab(r.frame.page)
         except Exception:
             return "worker"
-        if id(page) not in labels:
-            labels[id(page)] = f"tab {len(labels)}"
-        return labels[id(page)]
+
+    def watch(page):
+        if id(page) in watched:
+            return page
+        watched.add(id(page))
+        tab(page)
+        for name in ("goto", "reload"):
+            def nav(*args, _real=getattr(page, name), _name=name, **kwargs):
+                to = args[0] if args else kwargs.get("url")
+                app = page.url == b.BASE + "/" if _name == "reload" else to in ("/", b.BASE + "/")
+                if app:
+                    room(ctx, page, PAGE_LOAD, f"page {_name}", but=page)
+                    STARTS[id(page)] = len(log)
+                return _real(*args, **kwargs)
+            setattr(page, name, nav)
+        return page
 
     def sent(r):
         if "/v1/" in r.url:
@@ -548,6 +570,10 @@ def logged(ctx):
     ctx.on("response", answered)
     ctx.on("requestfinished", done)
     ctx.on("requestfailed", done)
+    ctx.on("page", watch)
+    for page in ctx.pages:
+        watch(page)
+    ctx.new_page = lambda *args, _real=ctx.new_page, **kwargs: watch(_real(*args, **kwargs))
     api = ctx.request
     for name in ("get", "post", "delete"):
         def call(url, *args, _real=getattr(api, name), _name=name, **kwargs):
@@ -586,23 +612,49 @@ def lately(ctx):
     return n
 
 
-def app_pages(ctx):
-    return len([p for p in ctx.pages if p.url == b.BASE + "/"])
+def app_pages(ctx, but=None):
+    return [p for p in ctx.pages if p is not but and p.url == b.BASE + "/"]
+
+
+def screen_of(page):
+    try:
+        return page.evaluate("document.querySelector('#app > section > h2')?.textContent ?? ''")
+    except Exception:
+        return ""
+
+
+def starting(ctx, page):
+    if id(page) not in STARTS or screen_of(page) not in ("", "Trading"):
+        return 0
+    mine = [e for e in SENT.get(id(ctx), [])[STARTS[id(page)]:] if e[3] == tab(page)]
+    if any(what.startswith("GET /v1/withdrawals") and finished is not None or what == "GET /v1/session" and status not in (None, 200)
+           for _, finished, what, _, status in mine):
+        return 0
+    return PAGE_LOAD - len(mine)
+
+
+def owed(ctx, but=None):
+    return sum(max(PAGE_SHARE, starting(ctx, p)) for p in app_pages(ctx, but))
+
+
+def room(ctx, waiter, calls, what, but=None):
+    deadline = time.monotonic() + b.WAIT_MS / 1000
+    while ACCOUNT_RATE - lately(ctx) - owed(ctx, but) < calls:
+        if time.monotonic() > deadline:
+            b.fail(f"harness fault: within {b.WAIT_MS // 1000} s the account's last second never left room for the {calls} reads of "
+                   f"a {what} under its {ACCOUNT_RATE} a second limiter: {lately(ctx)} requests, {len(app_pages(ctx, but))} other open "
+                   f"pages owing {owed(ctx, but)}")
+        waiter.wait_for_timeout(50)
 
 
 def until_room(t, calls):
-    deadline = time.monotonic() + b.WAIT_MS / 1000
-    while ACCOUNT_RATE - lately(t.ctx) - PAGE_SHARE * app_pages(t.ctx) < calls:
-        if time.monotonic() > deadline:
-            b.fail(f"harness fault: within {b.WAIT_MS // 1000} s the account's last second never left room for {calls} set-up calls "
-                   f"under its {ACCOUNT_RATE} a second limiter: {lately(t.ctx)} requests, {app_pages(t.ctx)} open pages")
-        t.page.wait_for_timeout(50)
+    room(t.ctx, t.page, calls, "set-up call")
 
 
 def not_rate(t, answer, what):
     if answer.status == 429 and (answer.json() or {}).get("code") == "rate":
         b.fail(f"harness fault: the set-up {what} met the account's {ACCOUNT_RATE} a second limiter after the harness counted "
-               f"{lately(t.ctx)} requests in the last second and {app_pages(t.ctx)} open pages: {answer.text()}")
+               f"{lately(t.ctx)} requests in the last second and {len(app_pages(t.ctx))} open pages: {answer.text()}")
 
 
 def awake(t):
