@@ -2183,6 +2183,98 @@ def start_reads_refused(t):
         start_read_refused(t, path)
 
 
+SESSION_READ = re.compile(re.escape(b.BASE) + r"/v1/session$")
+KEYS_READ = re.compile(re.escape(b.BASE) + r"/v1/keys$")
+REFUSED = {"code": "rate", "message": "over 20 requests a second"}
+KEYS_CLICKS = 3
+KEYS_RETRIES = 3
+
+
+def retry_after_switch(t):
+    ctx = t.browser.new_context(base_url=b.BASE)
+    try:
+        page = ctx.new_page()
+        page.set_default_timeout(b.WAIT_MS)
+        page.goto("/")
+        sign_in_again(page, t.creds)
+        state = {"off_chain": False, "refused": None}
+        sessions = []
+        page.on("request", lambda r: sessions.append(time.monotonic()) if r.method == "GET" and SESSION_READ.match(r.url) else None)
+
+        def off_chain(route):
+            if route.request.method == "GET" and not state["off_chain"]:
+                state["off_chain"] = True
+                route.fulfill(status=409, headers=NO_STORE, json={"code": "off_chain", "message": "that position is not on the active chain"})
+            else:
+                route.continue_()
+
+        def refuse(route):
+            if route.request.method == "GET" and state["off_chain"]:
+                state["refused"] = state["refused"] or time.monotonic()
+                route.fulfill(status=429, headers=NO_STORE, json=REFUSED)
+            else:
+                route.continue_()
+
+        page.route(SESSION_READ, refuse)
+        page.route(b.HISTORY, off_chain)
+        deadline = time.monotonic() + b.WAIT_MS / 1000
+        while state["refused"] is None:
+            if time.monotonic() > deadline:
+                b.fail("after an off_chain history answer the page sent no session read to refuse")
+            page.wait_for_timeout(50)
+        expect(b.status_line(page)).to_have_text("too many requests; wait a moment")
+        page.get_by_role("button", name="Sign out").click()
+        b.heading(page, "Sign in")
+        page.unroute(SESSION_READ)
+        page.unroute(b.HISTORY)
+        mark = len(sessions)
+        sign_in_again(page, t.b.creds)
+        expect(funds(page).get_by_label("Your deposit address", exact=True)).to_have_text(BOUND_B)
+        expect(page.get_by_label("BTC available")).not_to_have_text("…")
+        expect(b.status_line(page)).not_to_contain_text("too many requests")
+        expect(b.status_line(page)).not_to_contain_text("records were recovered")
+        quiet = state["refused"] + 2 * FIRST_BACKOFF_S
+        while time.monotonic() < quiet:
+            page.wait_for_timeout(100)
+        expect(funds(page).get_by_label("Your deposit address", exact=True)).to_have_text(BOUND_B)
+        if len(sessions) - mark != 1:
+            b.fail(f"after sign-out and sign-in as another account the page sent {len(sessions) - mark} session reads, not only the new "
+                   f"session's one: the old start read's retry went out under the new session")
+    finally:
+        ctx.close()
+
+
+def keys_retries_kept_to_one(t):
+    tab = t.ctx.new_page()
+    tab.set_default_timeout(b.WAIT_MS)
+    reads = []
+    tab.on("request", lambda r: reads.append(time.monotonic()) if r.method == "GET" and KEYS_READ.match(r.url) else None)
+    tab.route(KEYS_READ, lambda route: route.fulfill(status=429, headers=NO_STORE, json=REFUSED))
+    try:
+        tab.goto("/")
+        b.heading(tab, "Trading")
+        refresh = tab.get_by_role("button", name="Refresh keys")
+        for _ in range(KEYS_CLICKS):
+            with tab.expect_response(lambda r: r.request.method == "GET" and KEYS_READ.match(r.url)):
+                with tab.expect_response(lambda r: r.request.method == "GET" and r.url.endswith("/v1/balance") and r.status == 200):
+                    pass
+                refresh.click()
+        clicked = len(reads)
+        deadline = time.monotonic() + b.WAIT_MS / 1000
+        while len(reads) < clicked + KEYS_RETRIES:
+            if time.monotonic() > deadline:
+                b.fail(f"under sustained 429 the keys read was retried {len(reads) - clicked} times in {b.WAIT_MS // 1000} s")
+            tab.wait_for_timeout(100)
+        retries = reads[clicked - 1:clicked + KEYS_RETRIES]
+        gaps = [round(later - earlier, 2) for earlier, later in zip(retries, retries[1:])]
+        if min(gaps) < FIRST_BACKOFF_S - 0.1:
+            b.fail(f"after {KEYS_CLICKS} Refresh keys clicks under sustained 429 the keys reads came {gaps} s apart: more than one retry "
+                   f"was pending, not one backing off at least {FIRST_BACKOFF_S} s a step")
+    finally:
+        tab.unroute(KEYS_READ)
+        tab.close()
+
+
 BALANCE_READ = re.compile(r".*/v1/balance$")
 BALANCE_FAIL = re.compile(r"^Balances last updated \d\d:\d\d:\d\d UTC; not current\.$")
 
@@ -2644,12 +2736,15 @@ CHECKS = [
     ("a_set_up_claim_after_a_read_burst_over_20_a_second_is_answered_not_refused", claim_after_a_read_burst),
     ("a_tab_opened_after_a_read_burst_over_20_a_second_starts_without_a_429", tab_after_a_read_burst),
     ("a_429_on_each_start_read_in_turn_still_reaches_trading_by_itself_within_the_back_off", start_reads_refused),
+    ("a_start_read_retry_after_sign_out_and_sign_in_as_another_account_sends_nothing_and_shows_the_new_account", retry_after_switch),
+    ("refresh_keys_clicks_under_sustained_429_keep_one_retry_backing_off", keys_retries_kept_to_one),
 ]
 
 
 ALONE = {
     "another_accounts_deposit_address_never_shows_on_this_page": two_accounts_alone,
     "another_accounts_deposit_rows_never_show_on_this_page": two_accounts_alone,
+    "a_start_read_retry_after_sign_out_and_sign_in_as_another_account_sends_nothing_and_shows_the_new_account": two_accounts_alone,
 }
 
 
