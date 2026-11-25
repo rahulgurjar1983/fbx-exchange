@@ -1,14 +1,19 @@
 import base64
+import contextlib
+import decimal
 import hashlib
+import http.server
 import importlib.util
 import json
 import os
+import re
 import secrets
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import urllib.parse
 from pathlib import Path
 
@@ -449,8 +454,266 @@ def play_ships_scripts():
     check("5.0i", "play_ships_the_smoke_and_reset_scripts_to_the_host", problems)
 
 
+ACCOUNT = "0123456789abcdef0123456789abcdef"
+OTHER_ACCOUNT = "fedcba9876543210fedcba9876543210"
+CSRF = "csrf-selftest"
+TESTNET4 = "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx"
+MAINNET = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4"
+SITE = ROOT / "deploy" / "front" / "site"
+GENERATION = "3d3c734b3f46c707dd2fe9226d1e3cfc"
+TERMS = {"limits": {"BTC": {"ceiling": "2100000000000000", "day": "50000", "exchange_day": "50000", "net": "50000"},
+                    "ETH": {"ceiling": "1000000000000000000000000000", "day": None, "exchange_day": None, "net": None},
+                    "TRX": {"ceiling": "1000000000000000000", "day": None, "exchange_day": None, "net": None},
+                    "USDT": {"ceiling": "1000000000000000000", "day": "50000000", "exchange_day": "50000000", "net": "50000000"}},
+         "markets": {"BTC-USDT": {"max_lots": 10000, "max_open": 200, "max_price": 10000000000, "max_value": "1000000000000", "min_price": 1}},
+         "operators": ["a" * 64, "b" * 64],
+         "rails": [{"minimum": "10000", "rail": "BTC/bitcoin-testnet4", "token": None}]}
+TESTNET4_RAIL = {"account_day_limit": "0.0005", "asset": "BTC", "exchange_day_limit": "0.0005", "minimum": "0.0001", "network": "bitcoin-testnet4"}
+REGTEST_RAIL = {**TESTNET4_RAIL, "network": "bitcoin-regtest"}
+SEPOLIA_RAIL = {"account_day_limit": "50", "asset": "USDT", "exchange_day_limit": "50", "minimum": "1", "network": "ethereum-sepolia"}
+
+
+def pilot_csp():
+    found = re.findall(r'Content-Security-Policy "([^"]+)"', (AWS / "Caddyfile.pilot.j2").read_text())
+    if len(found) != 1:
+        fail(f"deploy/aws/Caddyfile.pilot.j2 sets {len(found)} CSPs, not one")
+    return found[0]
+
+
+class StubHost:
+    def __init__(self, **scenario):
+        self.rails = scenario.get("rails", [TESTNET4_RAIL])
+        self.addresses = scenario.get("addresses", [{"state": "pending"}, {"state": "pending"}, {"state": "ready", "address": TESTNET4}])
+        self.address_account = scenario.get("address_account", ACCOUNT)
+        self.available = scenario.get("available", "0")
+        self.accept_mainnet = scenario.get("accept_mainnet", False)
+        self.accept_unfunded = scenario.get("accept_unfunded", False)
+        self.history_account = scenario.get("history_account", ACCOUNT)
+        self.qr_extra = scenario.get("qr_extra", b"")
+        self.qr_csp = scenario.get("qr_csp")
+        self.page_csp = scenario.get("page_csp")
+        self.address_reads, self.posts, self.deletes, self.made = 0, [], [], []
+        self.origin = None
+
+
+class Stub(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def send(self, status, body=None, raw=None, headers=None):
+        data = raw if raw is not None else json.dumps(body).encode()
+        self.send_response(status)
+        for name, value in (headers or {"Content-Type": "application/json"}).items():
+            self.send_header(name, value)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def refuse(self, status, code):
+        self.send(status, {"code": code, "message": code, "generation": GENERATION, "watermark": {"gen": GENERATION, "seq": 67}})
+
+    def page(self, name, extra, csp):
+        self.send(200, raw=(SITE / name).read_bytes() + extra,
+                  headers={"Content-Type": "text/javascript" if name.endswith(".js") else "text/html",
+                           "Content-Security-Policy": csp or pilot_csp(), "X-Content-Type-Options": "nosniff"})
+
+    def do_GET(self):
+        h = self.server.host
+        path, _, query = self.path.partition("?")
+        if path == "/":
+            return self.page("index.html", b"", h.page_csp)
+        if path == "/vendor/qrcode.js":
+            return self.page("vendor/qrcode.js", h.qr_extra, h.qr_csp or h.page_csp)
+        if path == "/v1/session":
+            return self.send(200, {"account": ACCOUNT, "csrf": CSRF, "generation": GENERATION})
+        if path == "/v1/rails":
+            return self.send(200, {"generation": GENERATION, "rails": h.rails, "watermark": {"gen": GENERATION, "seq": 13}})
+        if path == "/v1/deposit-address":
+            if urllib.parse.parse_qs(query) != {"asset": ["BTC"], "network": ["bitcoin-testnet4"]}:
+                return self.refuse(400, "rail")
+            answer = h.addresses[min(h.address_reads, len(h.addresses) - 1)]
+            h.address_reads += 1
+            return self.send(200, {**answer, "account": h.address_account, "generation": GENERATION})
+        if path == "/v1/balance":
+            return self.send(200, {"btc_available": h.available, "btc_held": "0", "usdt_available": "0"})
+        if path == "/v1/withdrawals":
+            return self.send(200, {"withdrawals": h.made, "next": None, "account": h.history_account})
+        self.refuse(404, "not_found")
+
+    def written(self):
+        h = self.server.host
+        raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        if self.headers.get("Origin") != h.origin or self.headers.get("X-CSRF-Token") != CSRF:
+            self.refuse(403, "csrf")
+            return h, None
+        return h, json.loads(raw) if raw else {}
+
+    def do_POST(self):
+        h, body = self.written()
+        if body is None:
+            return
+        if self.path != "/v1/withdrawals":
+            return self.refuse(404, "not_found")
+        h.posts.append(body)
+        if "expect_account" in body and body["expect_account"] != ACCOUNT:
+            return self.refuse(409, "account")
+        if (body.get("asset"), body.get("network")) != ("BTC", "bitcoin-testnet4"):
+            return self.refuse(400, "rail")
+        mainnet = not str(body.get("to", "")).startswith("tb1")
+        if mainnet and not h.accept_mainnet:
+            return self.refuse(400, "address")
+        sats = int(decimal.Decimal(str(body.get("amount", "0"))) * 100_000_000)
+        if sats > int(h.available) and not h.accept_unfunded and not mainnet:
+            return self.refuse(409, "insufficient")
+        h.made.append({"id": len(h.made) + 1, "client_id": body.get("client_id"), "asset": "BTC", "network": "bitcoin-testnet4",
+                       "to": body.get("to"), "amount": body.get("amount"), "fee": "0", "state": "requested", "attempts": []})
+        self.send(201, {"id": len(h.made)})
+
+    def do_DELETE(self):
+        h, body = self.written()
+        if body is None:
+            return
+        h.deletes.append((self.path, body))
+        for item in h.made:
+            if self.path == f"/v1/withdrawals/{item['id']}" and body.get("expect_account") == ACCOUNT:
+                item["state"] = "cancelled"
+                return self.send(200, {"id": item["id"], "state": "cancelled"})
+        self.refuse(404, "withdrawal")
+
+
+@contextlib.contextmanager
+def stub(**scenario):
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Stub)
+    server.host = StubHost(**scenario)
+    server.host.origin = f"http://127.0.0.1:{server.server_address[1]}"
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield server.host.origin, server.host
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=30)
+
+
+def funds_module(number, name, function):
+    m = smoke_module()
+    if m is None:
+        check(number, name, [f"{SMOKE.relative_to(ROOT)} does not exist"])
+        return None
+    if not callable(getattr(m, function, None)):
+        check(number, name, [f"{SMOKE.relative_to(ROOT)} has no {function}"])
+        return None
+    m.ADDRESS_WAIT_S, m.ADDRESS_POLL_S = 4, 0.5
+    return m
+
+
+def session(m, origin):
+    return m.k.Client(origin + "/auth")
+
+
+def rails_check():
+    number, name = "5.0j", "smoke_rails_check_passes_the_pilot_rail_and_fails_another_rail_or_other_limits"
+    m = funds_module(number, name, "rails_problems")
+    if m is None:
+        return
+    problems = []
+    with stub() as (origin, _):
+        got = m.rails_problems(session(m, origin), origin, TERMS)
+        if got:
+            problems.append(f"the recorded pilot answer gives {got}")
+    for case, scenario in (("the three rails of S31", {"rails": [REGTEST_RAIL, TESTNET4_RAIL, SEPOLIA_RAIL]}),
+                           ("a USDT rail beside testnet4", {"rails": [TESTNET4_RAIL, SEPOLIA_RAIL]}),
+                           ("no rail", {"rails": []}),
+                           ("an account day limit of 0.0004", {"rails": [{**TESTNET4_RAIL, "account_day_limit": "0.0004"}]}),
+                           ("no exchange day limit", {"rails": [{**TESTNET4_RAIL, "exchange_day_limit": None}]}),
+                           ("a minimum of 0.0002", {"rails": [{**TESTNET4_RAIL, "minimum": "0.0002"}]})):
+        with stub(**scenario) as (origin, _):
+            if not m.rails_problems(session(m, origin), origin, TERMS):
+                problems.append(f"{case} passed")
+    with stub() as (origin, _):
+        changed = json.loads(json.dumps(TERMS))
+        changed["limits"]["BTC"]["day"] = "40000"
+        if not m.rails_problems(session(m, origin), origin, changed):
+            problems.append("an answer of 0.0005 passed against terms of 40,000 satoshis a day")
+    check(number, name, problems)
+
+
+def address_check():
+    number, name = "5.0k", "smoke_address_check_waits_for_ready_and_fails_a_never_ready_other_account_or_mainnet_address"
+    m = funds_module(number, name, "address_problems")
+    if m is None:
+        return
+    problems = []
+    with stub() as (origin, host):
+        got = m.address_problems(session(m, origin), origin)
+        if got or host.address_reads != 3:
+            problems.append(f"pending twice then ready gives {got} after {host.address_reads} reads, not none after 3")
+    for case, scenario in (("an address that stays pending", {"addresses": [{"state": "pending"}]}),
+                           ("another account's address", {"address_account": OTHER_ACCOUNT}),
+                           ("an answer with no account", {"address_account": None}),
+                           ("a mainnet address", {"addresses": [{"state": "ready", "address": MAINNET}]}),
+                           ("a mistyped testnet4 address", {"addresses": [{"state": "ready", "address": TESTNET4[:-1] + "y"}]})):
+        with stub(**scenario) as (origin, _):
+            if not m.address_problems(session(m, origin), origin):
+                problems.append(f"{case} passed")
+    check(number, name, problems)
+
+
+def withdrawal_check():
+    number, name = "5.0l", "smoke_withdrawal_check_sends_expect_account_and_fails_an_accepted_mainnet_address_or_unfunded_amount"
+    m = funds_module(number, name, "withdrawal_problems")
+    if m is None:
+        return
+    problems = []
+    for available in ("0", "12345"):
+        with stub(available=available) as (origin, host):
+            got = m.withdrawal_problems(session(m, origin), origin, TERMS)
+            if got:
+                problems.append(f"the refusing exchange with {available} sat available gives {got}")
+            if len(host.posts) != 2 or any(p.get("expect_account") != ACCOUNT for p in host.posts):
+                problems.append(f"the POSTs were {host.posts}, not two each naming the session's account")
+            elif host.posts[0].get("to") != MAINNET or host.posts[0].get("amount") != "0.0001":
+                problems.append(f"the first POST was {host.posts[0]}, not the minimum to a mainnet address")
+            elif decimal.Decimal(host.posts[1]["amount"]) * 100_000_000 != int(available) + 10000 or not host.posts[1]["to"].startswith("tb1"):
+                problems.append(f"the second POST was {host.posts[1]}, not available plus the minimum to a testnet4 address")
+            elif len({p.get("client_id") for p in host.posts}) != 2:
+                problems.append("the two POSTs share a client_id")
+    for case, scenario in (("an accepted mainnet address", {"accept_mainnet": True}),
+                           ("an accepted unfunded amount", {"accept_unfunded": True})):
+        with stub(**scenario) as (origin, host):
+            if not m.withdrawal_problems(session(m, origin), origin, TERMS):
+                problems.append(f"{case} passed")
+            if [p for p, b in host.deletes if b.get("expect_account") == ACCOUNT] != [f"/v1/withdrawals/{i['id']}" for i in host.made]:
+                problems.append(f"after {case} the smoke did not cancel it with expect_account: {host.deletes}")
+    with stub(history_account=OTHER_ACCOUNT) as (origin, _):
+        if not m.withdrawal_problems(session(m, origin), origin, TERMS):
+            problems.append("a withdrawals answer of another account passed")
+    check(number, name, problems)
+
+
+def qr_check():
+    number, name = "5.0m", "smoke_qr_check_passes_the_pinned_file_and_fails_another_hash_or_csp"
+    m = funds_module(number, name, "qr_problems")
+    if m is None:
+        return
+    problems = []
+    with stub() as (origin, _):
+        got = m.qr_problems(origin)
+        if got:
+            problems.append(f"the repository's site gives {got}")
+    other = pilot_csp().replace("default-src 'self'", "default-src 'self' 'unsafe-inline'")
+    for case, scenario in (("a QR file with one more byte", {"qr_extra": b"\n"}),
+                           ("a QR file under another CSP", {"qr_csp": other}),
+                           ("a page and QR file both under another CSP", {"page_csp": other})):
+        with stub(**scenario) as (origin, _):
+            if not m.qr_problems(origin):
+                problems.append(f"{case} passed")
+    check(number, name, problems)
+
+
 CHECKS = [derivation_steps, derivation_file, key_script, run_ids_and_addresses, parsing, scripts_refuse, cleanup_allow_list,
-          play_ships_scripts]
+          play_ships_scripts, rails_check, address_check, withdrawal_check, qr_check]
 
 
 def main():
