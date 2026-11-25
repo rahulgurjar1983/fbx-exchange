@@ -64,6 +64,7 @@ def deposit(page, txid):
 
 
 def check(t, name, fn):
+    t.began = time.monotonic()
     try:
         fn(t)
     except SystemExit:
@@ -112,6 +113,7 @@ def explain(t):
             print(f"WAITED: context {n} page {page.url} shows {shown!r}; stored {kept}", flush=True)
     answers = [a[:3] for a in t.run.answers if "/v1/withdrawals" in a[1] and a[0] != "GET"][-8:]
     print(f"WAITED: the last withdrawal writes answered {answers}", flush=True)
+    busiest(t)
 
 
 def driven(t, what, path, fields):
@@ -515,11 +517,26 @@ def pace(t, calls):
 def logged(ctx):
     log = SENT.setdefault(id(ctx), [])
     marks = {}
+    labels = {}
+
+    def who(r):
+        try:
+            page = r.frame.page
+        except Exception:
+            return "worker"
+        if id(page) not in labels:
+            labels[id(page)] = f"tab {len(labels)}"
+        return labels[id(page)]
 
     def sent(r):
         if "/v1/" in r.url:
-            marks[id(r)] = [time.monotonic(), None]
+            marks[id(r)] = [time.monotonic(), None, f"{r.method} {r.url.removeprefix(b.BASE)}", who(r), None]
             log.append(marks[id(r)])
+
+    def answered(r):
+        mark = marks.get(id(r.request))
+        if mark is not None:
+            mark[4] = r.status
 
     def done(r):
         mark = marks.pop(id(r), None)
@@ -527,24 +544,40 @@ def logged(ctx):
             mark[1] = time.monotonic()
 
     ctx.on("request", sent)
+    ctx.on("response", answered)
     ctx.on("requestfinished", done)
     ctx.on("requestfailed", done)
     api = ctx.request
     for name in ("get", "post", "delete"):
-        def call(url, *args, _real=getattr(api, name), **kwargs):
-            mark = [time.monotonic(), None]
+        def call(url, *args, _real=getattr(api, name), _name=name, **kwargs):
+            mark = [time.monotonic(), None, f"{_name.upper()} {url}", "harness", None]
             log.append(mark)
             try:
-                return _real(url, *args, **kwargs)
+                answer = _real(url, *args, **kwargs)
+                mark[4] = answer.status
+                return answer
             finally:
                 mark[1] = time.monotonic()
         setattr(api, name, call)
 
 
+def busiest(t):
+    log = [e for e in SENT.get(id(t.ctx), []) if e[0] >= t.began]
+    if not log:
+        return
+    best = max(range(len(log)), key=lambda i: len([e for e in log if log[i][0] <= e[0] < log[i][0] + 1]))
+    window = [e for e in log if log[best][0] <= e[0] < log[best][0] + 1]
+    print(f"WAITED: the account's busiest second in this check sent {len(window)} /v1 requests, "
+          f"{len([e for e in log if e[4] == 429])} of the check's {len(log)} were answered 429:", flush=True)
+    for at, finished, what, source, status in window:
+        took = "unanswered" if finished is None else f"{finished - at:.3f} s"
+        print(f"WAITED:   +{at - log[best][0]:.3f} s {source} {what} -> {status} ({took})", flush=True)
+
+
 def lately(ctx):
     now = time.monotonic()
     n = 0
-    for at, done in reversed(SENT.get(id(ctx), [])):
+    for at, done, *_ in reversed(SENT.get(id(ctx), [])):
         if at < now - 1 - SIGN_IN_BOUND_S:
             break
         if done is None or done > now - 1:
@@ -2383,6 +2416,15 @@ def other_address_never_shown(t):
     recorder_sees(t, cd.BOUND, "f0" * 32)
 
 
+def two_accounts_alone(t):
+    driven(t, "address bind", "/internal/v1/address", {"account": t.account, "rail": cd.RAIL, "address": cd.BOUND})
+    expect(funds(t.page).get_by_label("Your deposit address", exact=True)).to_have_text(cd.BOUND)
+    credit(t, cd.BOUND, 2_000_000, "f0", 200)
+    expect(deposit(t.page, "f0" * 32)).to_have_count(1)
+    ctx, page, creds, account = other_account(t, BOUND_B, 50000, "b0", 210)
+    t.b = types.SimpleNamespace(ctx=ctx, page=page, creds=creds, account=account)
+
+
 def other_rows_never_shown(t):
     older_b = "b5" * 32
     credit(t, BOUND_B, 5000, "b5", 50)
@@ -2481,6 +2523,12 @@ CHECKS = [
 ]
 
 
+ALONE = {
+    "another_accounts_deposit_address_never_shows_on_this_page": two_accounts_alone,
+    "another_accounts_deposit_rows_never_show_on_this_page": two_accounts_alone,
+}
+
+
 def chosen():
     only = os.environ.get("FBX_FUNDS_CHECK")
     if not only:
@@ -2513,7 +2561,11 @@ def main():
         t = types.SimpleNamespace(browser=browser, run=run, ctx=ctx, page=page, failed=[], account=b.session(page)["account"], creds=creds, resuming=0,
                                   driver=cd.Driver(cd.CUSTODY_PORT, FUNDS, HOST),
                                   operator=cd.Driver(cd.OPERATOR_PORT, FUNDS, HOST, role="operator"))
-        for name, fn in chosen():
+        picked = chosen()
+        if os.environ.get("FBX_FUNDS_CHECK"):
+            for set_up in dict.fromkeys(ALONE[n] for n, _ in picked if n in ALONE):
+                set_up(t)
+        for name, fn in picked:
             check(t, name, fn)
         ctx.close()
         browser.close()
