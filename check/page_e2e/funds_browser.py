@@ -495,6 +495,7 @@ RESUMING_WAIT_MS = 1000
 LIMIT_TOLERANCE_S = 48
 ACCOUNT_RATE = 20
 PAGE_SHARE = 4
+PAGE_LOAD = 11
 SIGN_IN_BOUND_S = 6
 SPENT = {}
 SENT = {}
@@ -2061,6 +2062,32 @@ def claim_after_a_read_burst(t):
         b.fail(f"the set-up claim after the read burst answered {None if got is None else (got.status, got.text())}, not 409 faucet_empty")
 
 
+def tab_after_a_read_burst(t):
+    holder = t.ctx.new_page()
+    tab = t.ctx.new_page()
+    tab.set_default_timeout(b.WAIT_MS)
+    seen = []
+    tab.on("response", lambda r: seen.append((r.request.method, r.url.removeprefix(b.BASE), r.status)) if "/v1/" in r.url else None)
+    try:
+        holder.goto("/app.css")
+        refused = holder.evaluate(READ_FLOOD, READ_FLOOD_MS)
+        if refused.get("message") != "over 20 requests a second":
+            b.fail(f"the read burst met another refusal than the account's 20 a second limiter: {refused}")
+        holder.close()
+        with tab.expect_response(lambda r: r.request.method == "GET" and WITHDRAWALS.match(r.url)):
+            tab.goto("/")
+        b.heading(tab, "Trading")
+        start = list(seen)
+    finally:
+        if not holder.is_closed():
+            holder.close()
+        tab.close()
+    if any(status == 429 for _, _, status in start):
+        b.fail(f"the tab opened after the read burst met the account's limiter during its start: {start}")
+    if len(start) > PAGE_LOAD:
+        b.fail(f"a page start sent {len(start)} /v1 reads, more than the {PAGE_LOAD} the harness makes room for: {start}")
+
+
 BALANCE_READ = re.compile(r".*/v1/balance$")
 BALANCE_FAIL = re.compile(r"^Balances last updated \d\d:\d\d:\d\d UTC; not current\.$")
 
@@ -2520,6 +2547,7 @@ CHECKS = [
     ("another_accounts_deposit_rows_never_show_on_this_page", other_rows_never_shown),
     ("limit_after_a_cancel_paused_after_a_shortage_and_rate_show_their_words", limit_and_rate_and_paused),
     ("a_set_up_claim_after_a_read_burst_over_20_a_second_is_answered_not_refused", claim_after_a_read_burst),
+    ("a_tab_opened_after_a_read_burst_over_20_a_second_starts_without_a_429", tab_after_a_read_burst),
 ]
 
 
