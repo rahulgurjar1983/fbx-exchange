@@ -500,6 +500,8 @@ class StubHost:
         self.cancel_fails = scenario.get("cancel_fails", False)
         self.history_account = scenario.get("history_account", ACCOUNT)
         self.history_body = scenario.get("history_body")
+        self.history_drops = scenario.get("history_drops", False)
+        self.address_drip = scenario.get("address_drip", 0)
         self.qr_extra = scenario.get("qr_extra", b"")
         self.qr_csp = scenario.get("qr_csp")
         self.page_csp = scenario.get("page_csp")
@@ -537,6 +539,9 @@ class Stub(http.server.BaseHTTPRequestHandler):
     def history(self, query):
         h = self.server.host
         h.history_reads.append(query)
+        if h.history_drops:
+            self.close_connection = True
+            return
         if h.history_body is not None:
             return self.send(200, h.history_body)
         q = urllib.parse.parse_qs(query)
@@ -565,6 +570,17 @@ class Stub(http.server.BaseHTTPRequestHandler):
             h.address_reads += 1
             if delay:
                 threading.Event().wait(delay)
+            if h.address_drip:
+                data = json.dumps({**answer, "account": h.address_account, "generation": GENERATION}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                for n in range(len(data)):
+                    self.wfile.write(data[n:n + 1])
+                    self.wfile.flush()
+                    threading.Event().wait(h.address_drip / len(data))
+                return
             return self.send(200, {**answer, "account": h.address_account, "generation": GENERATION})
         if path == "/v1/balance":
             return self.send(200, {"btc_available": h.available, "btc_held": h.held, "usdt_available": "0"})
@@ -712,6 +728,8 @@ def address_check():
     for case, scenario in (("an address that stays pending", {"addresses": [{"state": "pending"}]}),
                            ("a ready answer that comes after the deadline",
                             {"addresses": [{"state": "pending"}, {"state": "ready", "address": TESTNET4}], "address_delays": {1: 5}}),
+                           ("a ready answer whose bytes drip past the deadline",
+                            {"addresses": [{"state": "ready", "address": TESTNET4}], "address_drip": 9}),
                            ("another account's address", {"address_account": OTHER_ACCOUNT}),
                            ("an answer with no account", {"address_account": None}),
                            ("a mainnet address", {"addresses": [{"state": "ready", "address": MAINNET}]}),
@@ -767,6 +785,15 @@ def withdrawal_check():
         got = called(m.withdrawal_problems, session(m, origin), origin)
         if not any("unresolved" in p and str(host.made[0]["id"]) in p for p in got):
             problems.append(f"a cancel that fails gives {got}, not the withdrawal unresolved by id")
+    with stub(accept_mainnet=True, history_drops=True) as (origin, host):
+        try:
+            got = called(m.withdrawal_problems, session(m, origin), origin)
+        except Exception as e:
+            got = []
+            problems.append(f"a history read with no answer raised {type(e).__name__} out of the check")
+        sent = [p.get("client_id") for p in host.posts]
+        if not any("unresolved" in p and all(str(c) in p for c in sent) for p in got):
+            problems.append(f"a history read with no answer gives {got}, not the client_ids {sent} unresolved")
     for case, body in (("no withdrawals field", {"next": None, "account": ACCOUNT}),
                        ("a null withdrawals field", {"withdrawals": None, "next": None, "account": ACCOUNT}),
                        ("a record that is not an object", {"withdrawals": ["x"], "next": None, "account": ACCOUNT}),
