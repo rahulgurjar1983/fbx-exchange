@@ -491,7 +491,11 @@ OLDER_ROWS = 11
 RESUMING_TRIES = 30
 RESUMING_WAIT_MS = 1000
 LIMIT_TOLERANCE_S = 48
+ACCOUNT_RATE = 20
+PAGE_SHARE = 4
+SIGN_IN_BOUND_S = 6
 SPENT = {}
+SENT = {}
 
 
 def spent(ctx):
@@ -505,19 +509,83 @@ def pace(t, calls):
     ready_at = due + LIMIT_EMISSION_S * (calls - 1) - LIMIT_TOLERANCE_S + 1
     while time.monotonic() < ready_at:
         t.page.wait_for_timeout(250)
-    awake(t.page)
+    return awake(t)
 
 
-def awake(page):
+def logged(ctx):
+    log = SENT.setdefault(id(ctx), [])
+    marks = {}
+
+    def sent(r):
+        if "/v1/" in r.url:
+            marks[id(r)] = [time.monotonic(), None]
+            log.append(marks[id(r)])
+
+    def done(r):
+        mark = marks.pop(id(r), None)
+        if mark is not None:
+            mark[1] = time.monotonic()
+
+    ctx.on("request", sent)
+    ctx.on("requestfinished", done)
+    ctx.on("requestfailed", done)
+    api = ctx.request
+    for name in ("get", "post", "delete"):
+        def call(url, *args, _real=getattr(api, name), **kwargs):
+            mark = [time.monotonic(), None]
+            log.append(mark)
+            try:
+                return _real(url, *args, **kwargs)
+            finally:
+                mark[1] = time.monotonic()
+        setattr(api, name, call)
+
+
+def lately(ctx):
+    now = time.monotonic()
+    n = 0
+    for at, done in reversed(SENT.get(id(ctx), [])):
+        if at < now - 1 - SIGN_IN_BOUND_S:
+            break
+        if done is None or done > now - 1:
+            n += 1
+    return n
+
+
+def app_pages(ctx):
+    return len([p for p in ctx.pages if p.url == b.BASE + "/"])
+
+
+def until_room(t, calls):
+    deadline = time.monotonic() + b.WAIT_MS / 1000
+    while ACCOUNT_RATE - lately(t.ctx) - PAGE_SHARE * app_pages(t.ctx) < calls:
+        if time.monotonic() > deadline:
+            b.fail(f"harness fault: within {b.WAIT_MS // 1000} s the account's last second never left room for {calls} set-up calls "
+                   f"under its {ACCOUNT_RATE} a second limiter: {lately(t.ctx)} requests, {app_pages(t.ctx)} open pages")
+        t.page.wait_for_timeout(50)
+
+
+def not_rate(t, answer, what):
+    if answer.status == 429 and (answer.json() or {}).get("code") == "rate":
+        b.fail(f"harness fault: the set-up {what} met the account's {ACCOUNT_RATE} a second limiter after the harness counted "
+               f"{lately(t.ctx)} requests in the last second and {app_pages(t.ctx)} open pages: {answer.text()}")
+
+
+def awake(t):
+    page = t.page
+    until_room(t, 2)
     signed_in = page.request.get("/v1/session")
+    not_rate(t, signed_in, "session read")
     if signed_in.status != 200:
-        return
+        return None
     csrf = signed_in.json()["csrf"]
     for _ in range(RESUMING_TRIES):
+        until_room(t, 1)
         answer = page.request.post("/v1/faucet", headers={"Origin": b.BASE, "X-CSRF-Token": csrf})
+        not_rate(t, answer, "faucet claim")
         code = (answer.json() or {}).get("code")
         if (answer.status, code) == (409, "faucet_empty"):
-            return
+            return answer
         if (answer.status, code) != (503, "resuming"):
             b.fail(f"the faucet claim that takes the first write after a pause answered {answer.status}: {answer.text()}")
         page.wait_for_timeout(RESUMING_WAIT_MS)
@@ -752,6 +820,7 @@ def sign_out(page):
 
 def other_account(t, bound, sats, tag, height):
     ctx, page = t.run.context()
+    logged(ctx)
     page.goto("/")
     b.heading(page, "Sign in")
     creds = make_account(page)
@@ -2433,6 +2502,7 @@ def main():
         browser = p.chromium.launch()
         run = b.Run(browser, None)
         ctx, page = run.context()
+        logged(ctx)
         ctx.grant_permissions(["clipboard-read", "clipboard-write"], origin=b.BASE)
         ctx.on("request", lambda r: spent(ctx) if r.method in ("POST", "DELETE") and r.url.startswith(POST) else None)
         ctx.add_init_script(CSP_WATCH)
