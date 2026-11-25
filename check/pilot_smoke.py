@@ -11,6 +11,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -260,15 +261,30 @@ def testnet4_address(text):
 
 def read_within(origin, jar, path, timeout):
     opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar), k.NoRedirect())
+    box = []
+
+    def read():
+        try:
+            try:
+                r = opener.open(urllib.request.Request(origin + path, headers={"Accept": "application/json"}), timeout=timeout)
+            except urllib.error.HTTPError as e:
+                r = e
+            box.append((r.status, r.read()))
+        except OSError as e:
+            box.append(e)
+
+    reader = threading.Thread(target=read, daemon=True)
+    reader.start()
+    reader.join(timeout)
+    if reader.is_alive() or not box:
+        raise TimeoutError(f"{path} gave no whole answer within {timeout:.1f} s")
+    if isinstance(box[0], OSError):
+        raise box[0]
+    status, raw = box[0]
     try:
-        r = opener.open(urllib.request.Request(origin + path, headers={"Accept": "application/json"}), timeout=timeout)
-    except urllib.error.HTTPError as e:
-        r = e
-    raw = r.read()
-    try:
-        return r.status, json.loads(raw)
+        return status, json.loads(raw)
     except ValueError:
-        return r.status, None
+        return status, None
 
 
 def address_problems(client, origin):
@@ -325,7 +341,10 @@ def withdrawal_history(v1, account):
 
 def reconciled(client, origin, account, sent):
     v1 = k.Client(origin, client.jar)
-    items, error = withdrawal_history(v1, account)
+    try:
+        items, error = withdrawal_history(v1, account)
+    except OSError as e:
+        items, error = None, f"/v1/withdrawals had no answer ({type(e).__name__})"
     if error:
         return [f"{error}, so the client_ids {sent} are unresolved"]
     taken = [w for w in items if w["client_id"] in sent]
@@ -337,7 +356,10 @@ def reconciled(client, origin, account, sent):
             except OSError as e:
                 problems.append(f"the cancel of withdrawal {item['id']} had no answer: {type(e).__name__}")
     if taken:
-        items, error = withdrawal_history(v1, account)
+        try:
+            items, error = withdrawal_history(v1, account)
+        except OSError as e:
+            items, error = None, f"/v1/withdrawals had no answer ({type(e).__name__})"
         if error:
             return problems + [f"{error}, so withdrawals {[w['id'] for w in taken]} are unresolved"]
         states = {w["id"]: w["state"] for w in items}
