@@ -2140,6 +2140,49 @@ def tab_after_a_read_burst(t):
         b.fail(f"a page start sent {len(start)} /v1 reads, more than the {PAGE_LOAD} the harness makes room for: {start}")
 
 
+START_READS = ["/v1/session", "/v1/markets", "/v1/balance", "/v1/orders/open", "/v1/history", "/v1/keys", "/v1/rails",
+               "/v1/deposit-address", "/v1/deposits", "/v1/withdrawals"]
+FIRST_BACKOFF_S = 2
+
+
+def start_read_refused(t, path):
+    read = re.compile(re.escape(b.BASE + path) + r"(\?.*)?$")
+    seen = []
+
+    def refuse_once(route):
+        if route.request.method == "GET" and not seen:
+            seen.append((time.monotonic(), 429))
+            route.fulfill(status=429, headers=NO_STORE, json={"code": "rate", "message": "over 20 requests a second"})
+        else:
+            route.continue_()
+
+    tab = t.ctx.new_page()
+    tab.set_default_timeout(b.WAIT_MS)
+    tab.on("response", lambda r: seen.append((time.monotonic(), r.status))
+           if seen and r.status != 429 and r.request.method == "GET" and read.match(r.url) else None)
+    tab.route(read, refuse_once)
+    try:
+        tab.goto("/")
+        b.heading(tab, "Trading")
+        deadline = time.monotonic() + b.WAIT_MS / 1000
+        while not any(status == 200 for _, status in seen[1:]):
+            if time.monotonic() > deadline:
+                b.fail(f"after a 429 on its start read {path} the page did not read it again within {b.WAIT_MS // 1000} s: {seen}")
+            tab.wait_for_timeout(100)
+        gap = seen[1][0] - seen[0][0]
+        if gap < FIRST_BACKOFF_S - 0.1:
+            b.fail(f"after a 429 on its start read {path} the page read it again {gap:.2f} s later, not after backing off {FIRST_BACKOFF_S} s")
+        expect(b.status_line(tab)).not_to_contain_text("too many requests")
+        expect(tab.locator("#connection")).not_to_contain_text("too many requests")
+    finally:
+        tab.close()
+
+
+def start_reads_refused(t):
+    for path in START_READS:
+        start_read_refused(t, path)
+
+
 BALANCE_READ = re.compile(r".*/v1/balance$")
 BALANCE_FAIL = re.compile(r"^Balances last updated \d\d:\d\d:\d\d UTC; not current\.$")
 
@@ -2600,6 +2643,7 @@ CHECKS = [
     ("limit_after_a_cancel_paused_after_a_shortage_and_rate_show_their_words", limit_and_rate_and_paused),
     ("a_set_up_claim_after_a_read_burst_over_20_a_second_is_answered_not_refused", claim_after_a_read_burst),
     ("a_tab_opened_after_a_read_burst_over_20_a_second_starts_without_a_429", tab_after_a_read_burst),
+    ("a_429_on_each_start_read_in_turn_still_reaches_trading_by_itself_within_the_back_off", start_reads_refused),
 ]
 
 
