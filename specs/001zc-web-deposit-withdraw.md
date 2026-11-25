@@ -450,15 +450,22 @@ They run after 5.13 with `a`'s session; the account is the one `/v1/session` nam
 
 | # | Check | Red on (self-test, stub host) |
 |---|---|---|
-| 5.14 | `rails_route_answers_exactly_the_pilot_rail_and_its_live_limits`: `/v1/rails` lists `BTC/bitcoin-testnet4` alone, and its `minimum`, `account_day_limit` and `exchange_day_limit` equal the host's terms file (`/opt/fbx/state/secrets/launch-terms.json`, plan 1z section 5) in decimal BTC | another rail listed; limits that differ from the file |
-| 5.15 | `a_smoke_session_gets_a_ready_testnet4_address_within_120_s` (the custody service runs, plan 1zb): reads every 5 s; each answer's `account` is the session's; the `ready` address decodes as a `tb` segwit address | never `ready`; another account; a mainnet address |
-| 5.16 | `session_withdrawals_refuse_a_mainnet_address_and_an_unfunded_amount`: 400 `address`, then 409 `insufficient` for available plus the minimum; each POST carries `expect_account`; `/v1/withdrawals` (its `account` the session's) then lists neither `client_id` | either accepted; no `expect_account` |
+| 5.14 | `rails_route_answers_exactly_the_pilot_rail_and_its_live_limits`: `/v1/rails` equals the smoke's pins, `BTC/bitcoin-testnet4` alone with `minimum` `0.0001` (10,000 sat), `account_day_limit` and `exchange_day_limit` `0.0005` (50,000 sat): section 2 and plan 1z section 5. A separate line compares the host's terms file (`/opt/fbx/state/secrets/launch-terms.json`) with plan 1z section 5's `rails` and `BTC` limits | another rail listed; limits other than the pins; a terms file other than the pins, even when the route agrees with it |
+| 5.15 | `a_smoke_session_gets_a_ready_testnet4_address_within_120_s` (the custody service runs, plan 1zb): one monotonic 120 s deadline, checked before each read and after each answer; each read's timeout and each 5 s sleep are cut to the time left; each answer's `account` is the session's; the `ready` address decodes as a `tb` segwit address | never `ready`; `ready` after the deadline; another account; a mainnet address |
+| 5.16 | `session_withdrawals_refuse_a_mainnet_address_and_an_unfunded_amount`: first `/v1/balance` must show `btc_available` `"0"` and `btc_held` `"0"`, else the check fails by name and sends nothing, so no coin can move whatever the answers. Then 400 `address` and 409 `insufficient`, each for the minimum, each with `expect_account` and a `client_id` recorded before it is sent. Last, on every path (a timeout, an odd answer, a failed session read), the history is read to its end by `next`: it must be a list of well-formed records naming the session's account. A listed recorded `client_id` is cancelled and must reach `cancelled`, `failed` or `completed`; else it is reported unresolved by id | a funded account; either request accepted, or one that times out after it was taken; no `expect_account`; a malformed or other account's history |
 | 5.17 | `the_page_serves_the_pinned_qr_file_under_the_same_csp`: `/vendor/qrcode.js` is 200 with section 6's SHA-256, and its CSP equals `/`'s and `deploy/aws/Caddyfile.pilot.j2`'s | another hash; another CSP |
 
-**Live limits.** No route but `/v1/rails` reads the live limits (S27), so the smoke's expected
-values are the host's terms file. The pilot makes no limits change; after a signed
-`limits_changed`, 5.14 is red until this plan names the new values. The smoke then gives sixteen
-`PASS` (plan 1x Done-when 8 and the runbook say so).
+**Pinned limits.** No route but `/v1/rails` reads the live limits (S27), and the host's file could
+be wrong in the same way as the route, so the expected values are pinned in the smoke from this
+plan. An approved limits change updates the pins, this section and plan 1z section 5 in the same
+PR. Switching custody's withdrawal processing off for the smoke is not done: the smoke runs
+against the host as testers use it, and an unfunded account with a mainnet address on the
+testnet4 rail cannot be paid.
+
+**Self-test.** `check/pilot_smoke_selftest.py` runs each check against a local stub host, and
+also runs the whole `smoke()` against a stub of Kratos, the API, the page, SSH and AWS: it must
+print the sixteen numbered checks and exit 0, and exit 1 with one bad answer for each of 5.14 to
+5.17. The smoke gives sixteen `PASS` (plan 1x Done-when 8 and the runbook say so).
 
 **Hand-off to plan 1zb (accepted, 2026-11-24):** E.4 makes its withdrawal with a smoke session, as
 testers will (S2), not with a withdraw key (#190). The change belongs to plan 1zb, not this plan.
