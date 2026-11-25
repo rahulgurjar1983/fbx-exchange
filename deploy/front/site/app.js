@@ -114,6 +114,7 @@
       byClient: new Map(),
       pending: new Map(),
       timer: null,
+      keysTimer: null,
       interval: 1000,
       polling: false,
       writing: false,
@@ -530,8 +531,10 @@
     const mine = s;
     let wait = mine.interval;
     for (;;) {
+      if (s !== mine || mine.leaving) return dropped();
       const r = await request("GET", path);
-      if (s !== mine || r.status !== 429) return r;
+      if (s !== mine || mine.leaving) return dropped();
+      if (r.status !== 429) return r;
       wait = backOff(wait);
       say(errorText(r));
       await new Promise((done) => setTimeout(done, wait));
@@ -591,6 +594,8 @@
   function stop() {
     if (s.timer) clearTimeout(s.timer);
     s.timer = null;
+    if (s.keysTimer) clearTimeout(s.keysTimer);
+    s.keysTimer = null;
     stopFunds();
   }
 
@@ -1801,6 +1806,8 @@
 
   async function readKeys(keepNew) {
     const mine = s;
+    if (mine.keysTimer) clearTimeout(mine.keysTimer);
+    mine.keysTimer = null;
     if (!keepNew) document.getElementById("new-key")?.replaceChildren();
     let r;
     try {
@@ -1811,7 +1818,13 @@
     }
     if (s !== mine) return;
     if (!handleRead(r)) {
-      if (r.status === 429) setTimeout(() => s === mine && readKeys(true), s.interval);
+      if (r.status === 429 && !mine.leaving) {
+        if (mine.keysTimer) clearTimeout(mine.keysTimer);
+        mine.keysTimer = setTimeout(() => {
+          mine.keysTimer = null;
+          if (s === mine && !mine.leaving) readKeys(true);
+        }, mine.interval);
+      }
       return;
     }
     renderKeys(Array.isArray(r.data && r.data.keys) ? r.data.keys : []);
