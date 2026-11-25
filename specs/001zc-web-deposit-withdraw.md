@@ -446,13 +446,19 @@ Each slice is a draft PR: plan, failing tests, code. Every touched test is red w
 ## 9. What the deployed smoke gains (plan 1x, `check/pilot_smoke.py`)
 
 Direct API calls with a smoke session, not page checks; no coins move (that is 1zb's E.3, E.4).
+They run after 5.13 with `a`'s session; the account is the one `/v1/session` names.
 
-| # | Check |
-|---|---|
-| 5.14 | `rails_route_answers_exactly_the_pilot_rail_and_its_live_limits` |
-| 5.15 | `a_smoke_session_gets_a_ready_testnet4_address_within_120_s` (the custody service runs, plan 1zb) |
-| 5.16 | `session_withdrawals_refuse_a_mainnet_address_and_an_unfunded_amount` (400 `address`, 409 `insufficient`) |
-| 5.17 | `the_page_serves_the_pinned_qr_file_under_the_same_csp` |
+| # | Check | Red on (self-test, stub host) |
+|---|---|---|
+| 5.14 | `rails_route_answers_exactly_the_pilot_rail_and_its_live_limits`: `/v1/rails` lists `BTC/bitcoin-testnet4` alone, and its `minimum`, `account_day_limit` and `exchange_day_limit` equal the host's terms file (`/opt/fbx/state/secrets/launch-terms.json`, plan 1z section 5) in decimal BTC | another rail listed; limits that differ from the file |
+| 5.15 | `a_smoke_session_gets_a_ready_testnet4_address_within_120_s` (the custody service runs, plan 1zb): reads every 5 s; each answer's `account` is the session's; the `ready` address decodes as a `tb` segwit address | never `ready`; another account; a mainnet address |
+| 5.16 | `session_withdrawals_refuse_a_mainnet_address_and_an_unfunded_amount`: 400 `address`, then 409 `insufficient` for available plus the minimum; each POST carries `expect_account`; `/v1/withdrawals` (its `account` the session's) then lists neither `client_id` | either accepted; no `expect_account` |
+| 5.17 | `the_page_serves_the_pinned_qr_file_under_the_same_csp`: `/vendor/qrcode.js` is 200 with section 6's SHA-256, and its CSP equals `/`'s and `deploy/aws/Caddyfile.pilot.j2`'s | another hash; another CSP |
+
+**Live limits.** No route but `/v1/rails` reads the live limits (S27), so the smoke's expected
+values are the host's terms file. The pilot makes no limits change; after a signed
+`limits_changed`, 5.14 is red until this plan names the new values. The smoke then gives sixteen
+`PASS` (plan 1x Done-when 8 and the runbook say so).
 
 **Hand-off to plan 1zb (accepted, 2026-11-24):** E.4 makes its withdrawal with a smoke session, as
 testers will (S2), not with a withdraw key (#190). The change belongs to plan 1zb, not this plan.
