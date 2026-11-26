@@ -36,6 +36,7 @@ def main():
         "a trailing comment after the brace": 'resource "aws_security_group" "g" { # the exchange group\n  description = "the exchange\'s"\n}\n',
         "a trailing comment after the description": 'resource "aws_security_group" "g" {\n  description = "the exchange\'s" # note\n}\n',
         "an indented declaration": '  resource "aws_security_group_rule" "r" {\n  description = "the exchange\'s"\n}\n',
+        "a declaration with unquoted labels": 'resource aws_security_group g {\n  description = "the exchange\'s"\n}\n',
         "a declaration with no space before its brace": 'resource "aws_vpc_security_group_ingress_rule" "r"{\n  description = "the exchange\'s"\n}\n',
     }
     with tempfile.TemporaryDirectory() as tmp:
