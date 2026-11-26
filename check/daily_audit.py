@@ -252,8 +252,8 @@ class GitHub:
             url = next((m.group(1) for m in re.finditer(r'<([^>]+)>;\s*rel="next"', link)), None)
         return found
 
-    def report(self, existing, key, body):
-        title = PREFIX + key
+    def report(self, existing, key, body, prefix=PREFIX):
+        title = prefix + key
         seen = existing.get(title, [])
         opened = [n for n, state in seen if state == "open"]
         closed = [n for n, state in seen if state != "open"]

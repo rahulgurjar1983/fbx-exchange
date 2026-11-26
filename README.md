@@ -153,7 +153,7 @@ graph LR
       style 27 fill:#ffffff,stroke:#444444,color:#444444
       28["<div style='font-weight: bold'>Clock</div><div style='font-size: 70%; margin-top: 0px'>[Container: chrony]</div><div style='font-size: 80%; margin-top:10px'>chronyd: measures the clock<br />and reports its error; it<br />does not set it</div>"]
       style 28 fill:#ffffff,stroke:#444444,color:#444444
-      29["<div style='font-weight: bold'>CI</div><div style='font-size: 70%; margin-top: 0px'>[Container: GitHub Actions]</div><div style='font-size: 80%; margin-top:10px'>Format, lints, tests against<br />real PostgreSQL and MinIO,<br />spec checks, and the Docker<br />smoke on each push; the daily<br />dependency audit on the DL380<br />runner, one issue per<br />advisory</div>"]
+      29["<div style='font-weight: bold'>CI</div><div style='font-size: 70%; margin-top: 0px'>[Container: GitHub Actions]</div><div style='font-size: 80%; margin-top:10px'>Format, lints, tests against<br />real PostgreSQL and MinIO,<br />spec checks, and the Docker<br />smoke and a seeded journal<br />fuzz smoke on each push; the<br />daily dependency audit and<br />journal fuzzing on the DL380<br />runner, one issue per<br />advisory or crash</div>"]
       style 29 fill:#ffffff,stroke:#444444,color:#444444
     end
 
@@ -439,7 +439,7 @@ graph LR
 | Identity | Container | Ory Kratos v26.2.0, in the local stack only until spec 2: sign-up with a verified email, password and TOTP; headless, on private networks | Gives no session until the email is verified; Asks for TOTP once an identity has it; Keeps its ports off every network but the one it shares with the exchange (and the front in its namespace) |
 | Mail sink | Container | Mailpit: holds the local stack's emails, such as verification codes, for the developer and the tests | Holds every email the local stack sends, and sends nothing on |
 | Clock | Container | chronyd: measures the clock and reports its error; it does not set it | Selects a trusted source from its configured NTP servers; Reports its error bound truthfully |
-| CI | Container | Format, lints, tests against real PostgreSQL and MinIO, spec checks, and the Docker smoke on each push; the daily dependency audit on the DL380 runner, one issue per advisory | Runs every check on every pull request, against real PostgreSQL and MinIO; Fails hard when a tool is missing |
+| CI | Container | Format, lints, tests against real PostgreSQL and MinIO, spec checks, and the Docker smoke and a seeded journal fuzz smoke on each push; the daily dependency audit and journal fuzzing on the DL380 runner, one issue per advisory or crash | Runs every check on every pull request, against real PostgreSQL and MinIO; Fails hard when a tool is missing |
 <!-- [[[end]]] -->
 
 <!-- [[[cog import repodocs; cog.out(repodocs.raci()) ]]] -->
@@ -489,6 +489,8 @@ each test binary and how many tests passed.
 | Clippy refuses a sleep with no `#[expect]` and a bad `#[expect]` | `check/sleep_lint_selftest.sh` | `PASS` |
 | The test inventory itself | `python3 check/test_inventory_selftest.py` | `PASS` |
 | CI jobs run on the fleet and scheduled suites on the DL380s, actions pinned | `python3 check/ci_jobs.py && python3 check/ci_jobs_selftest.py` | two `PASS` lines |
+| The journal fuzz targets (plan 1zf): they build, replay every committed regression input, and run seeded from a corpus the crate's own encoder writes, with no crash, hang or limit | `python3 -I check/fuzz_journal.py smoke` (Rust `nightly-2026-08-04`, cargo-fuzz 0.13.2) | `PASS` lines, last `PASS: the journal fuzz smoke` |
+| The journal fuzz run and its filing (plan 1zf): signatures from recorded libFuzzer reports, one issue per target and stack signature against a stand-in GitHub, and its workflow's pins and permissions | `python3 -I check/fuzz_journal_selftest.py` | `PASS` |
 | The daily dependency audit (plan 1ze): its scan and issue filing on recorded `cargo audit` and `cargo deny` output against a stand-in GitHub, one issue per advisory, a fetch failure its own issue, and its workflow's pins and permissions | `python3 -I check/daily_audit_selftest.py` | `PASS` |
 | The test environment | `check/test_env_parallel.sh && check/test_db_volume_selftest.sh && check/ci_minio_stop_selftest.sh && python3 check/pg_ready.py` | every line `PASS` |
 | The test MinIO keeps a new bucket's Object Lock while buckets are listed, and CI builds only the patched MinIO (#179) | `check/minio_lock_race.sh && check/minio_lock_race_selftest.sh && check/ci_minio_build_selftest.sh` | three `PASS` lines |

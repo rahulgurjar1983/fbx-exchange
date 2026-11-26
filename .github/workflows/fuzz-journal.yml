@@ -1,0 +1,76 @@
+name: fuzz-journal
+
+on:
+  schedule:
+    - cron: "23 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fuzz-journal
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash --noprofile --norc check/ci_step_shell.sh {0}
+
+env:
+  FUZZ_NIGHTLY: nightly-2026-08-04
+  CARGO_FUZZ_VERSION: 0.13.2
+
+jobs:
+  fuzz-journal:
+    if: github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, dl380]
+    timeout-minutes: 330
+    outputs:
+      outcome: ${{ steps.run.outputs.outcome }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - name: this repo's own Rust, Cargo and tool homes on the box (spec 1f)
+        run: |
+          echo "CARGO_HOME=$HOME/.cache/fbx-ci/cargo" >> "$GITHUB_ENV"
+          echo "RUSTUP_HOME=$HOME/.cache/fbx-ci/rustup" >> "$GITHUB_ENV"
+          echo "$HOME/.cache/fbx-ci/cargo/bin" >> "$GITHUB_PATH"
+      - name: remove what an earlier cancelled run of this repo left (spec 1f)
+        run: check/ci_cleanup.sh
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: ${{ env.FUZZ_NIGHTLY }}
+      - name: cargo-fuzz, pinned (plan 1zf)
+        run: cargo "+$FUZZ_NIGHTLY" install cargo-fuzz --version "$CARGO_FUZZ_VERSION" --locked
+      - name: four hours per journal target on the corpus kept on the data disk, then minimise (plan 1zf)
+        id: run
+        run: |
+          python3 -I check/fuzz_journal.py run "$RUNNER_TEMP/fuzz-journal-outcome.json"
+          echo "outcome=$(cat "$RUNNER_TEMP/fuzz-journal-outcome.json")" >> "$GITHUB_OUTPUT"
+        env:
+          FBX_FUZZ_HOME: /srv/data/fbx-fuzz
+      - name: no crash, hang or limit (plan 1zf)
+        run: python3 -I check/fuzz_journal.py verdict "$RUNNER_TEMP/fuzz-journal-outcome.json"
+      - name: remove what this run started, even when it was cancelled (spec 1f)
+        if: always()
+        run: check/ci_cleanup.sh
+
+  fuzz-journal-file:
+    needs: fuzz-journal
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
+    runs-on: [self-hosted, dl380]
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - name: one issue per target and stack signature, a comment when found again (plan 1zf)
+        run: python3 -I check/fuzz_journal.py file
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          FBX_FUZZ_OUTCOME: ${{ needs.fuzz-journal.outputs.outcome }}
+          FBX_FUZZ_RUN_RESULT: ${{ needs.fuzz-journal.result }}
