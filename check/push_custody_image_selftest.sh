@@ -40,7 +40,7 @@ printf 'FROM scratch\nUSER 65532\n' > "$repo/Dockerfile"
 git -C "$repo" -c user.name=check -c user.email=check@example.invalid commit -q -a -m two
 registry=688090942172.dkr.ecr.us-east-1.amazonaws.com
 digest="sha256:$(printf 'd%.0s' {1..64})"
-run() { env -i PATH="$fake/bin:$PATH" HOME="$fake/home" FAKE_LOG="$fake/log" FAKE_ACCOUNT="${account:-688090942172}" FAKE_DIGEST="${answer:-$digest}" FAKE_PRESENT="$fake/present" bash "$script" "$@"; }
+run() { env -i PATH="$fake/bin:$PATH" HOME="$fake/home" FAKE_LOG="$fake/log" FAKE_ACCOUNT="${account:-688090942172}" FAKE_DIGEST="${answer-$digest}" FAKE_PRESENT="$fake/present" bash "$script" "$@"; }
 fail() { cat "$fake/log" "$fake/out" 2>/dev/null; echo "FAIL W3 push_custody_image_pushes_one_digest_and_refuses_like_push_images: $1" >&2; exit 1; }
 
 : > "$fake/log"; : > "$fake/present"
