@@ -459,6 +459,7 @@ python3 -I "$root/check/sg_descriptions_selftest.py"
 python3 -I "$root/check/iam_param_reads_selftest.py"
 bash "$root/check/push_custody_image_selftest.sh"
 python3 -I "$root/check/s1_gate_selftest.py"
+python3 -I "$root/check/plan_w1_kinds.py"
 
 shellcheck "$cert/tf.sh" "$cert/push-custody-image.sh" "$root/check/push_custody_image_selftest.sh" "$cert/play.sh" "$cert/cert-ca.sh" "$cert/rollout.sh" "$cert/ansible/custody-passphrase" "$root/check/pilot_cert.sh" "$root/check/pilot_cert_service.sh" "$root/check/pilot_cert/fence-init"
 echo "PASS: shellcheck deploy/pilot-cert/tf.sh deploy/pilot-cert/push-custody-image.sh check/push_custody_image_selftest.sh deploy/pilot-cert/play.sh deploy/pilot-cert/cert-ca.sh deploy/pilot-cert/rollout.sh deploy/pilot-cert/ansible/custody-passphrase check/pilot_cert.sh check/pilot_cert_service.sh check/pilot_cert/fence-init"
