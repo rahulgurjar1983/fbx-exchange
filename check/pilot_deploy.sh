@@ -154,6 +154,8 @@ git -C "$fake/repo" init -q
 git -C "$fake/repo" add -A
 git -C "$fake/repo" -c user.name=check -c user.email=check@example.invalid commit -q -m copy
 commit="$(git -C "$fake/repo" rev-parse HEAD)"
+git -C "$fake/repo" remote add origin https://github.com/rahulgurjar1983/fbx-exchange.git
+git -C "$fake/repo" update-ref refs/remotes/origin/main "$commit"
 copy="$fake/repo/deploy/aws"
 
 for run in "pilot-tf.sh plan" "pilot-play.sh $commit" "push-images.sh $commit pilot"; do

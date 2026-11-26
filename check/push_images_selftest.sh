@@ -51,9 +51,11 @@ git -C "$fake/repo" init -q
 git -C "$fake/repo" add -A
 git -C "$fake/repo" -c user.name=check -c user.email=check@example.invalid commit -q -m copy
 commit="$(git -C "$fake/repo" rev-parse HEAD)"
+git -C "$fake/repo" remote add origin https://github.com/rahulgurjar1983/fbx-exchange.git
+git -C "$fake/repo" update-ref refs/remotes/origin/main "$commit"
 other="$(printf 'e%.0s' {1..40})"
 registry=688090942172.dkr.ecr.us-east-1.amazonaws.com
-run() { env -i PATH="$fake/bin:$PATH" HOME="$fake/home" FAKE_LOG="$fake/log" FAKE_STORE="$fake/store" FAKE_BUILT="$fake/built" FAKE_ECR_ERROR="${ecr_error:-}" bash "$fake/repo/deploy/aws/push-images.sh" "$commit" pilot; }
+run() { env -i PATH="$fake/bin:$PATH" HOME="$fake/home" FAKE_LOG="$fake/log" FAKE_STORE="$fake/store" FAKE_BUILT="$fake/built" FAKE_ECR_ERROR="${ecr_error:-}" bash "$fake/repo/deploy/aws/push-images.sh" "${pushed:-$commit}" pilot; }
 fail() { cat "$fake/log" "$fake/out" 2>/dev/null; echo "FAIL $name: $1" >&2; exit 1; }
 digest_of() { echo "sha256:$(printf '%s' "fbx-$1" | sha256sum | cut -c1-64)"; }
 
@@ -91,4 +93,31 @@ rm -f "$fake/store/"*
 if ecr_error=AccessDeniedException run > "$fake/out" 2>&1; then fail "it went on when describe-images failed with AccessDeniedException"; fi
 if grep -q '^docker push \|^docker tag ' "$fake/log"; then fail "it pushed when describe-images failed with AccessDeniedException, not ImageNotFoundException"; fi
 if grep -q '^fbx-[a-z]* ' "$fake/out"; then fail "it printed an image line when describe-images failed"; fi
+provenance() {
+  : > "$fake/log"
+  if run > "$fake/out" 2>&1; then fail "it ran with $1"; fi
+  if grep -v '^docker compose version$' "$fake/log" | grep -q '^docker \|^aws ecr '; then fail "it reached Docker or ECR with $1"; fi
+  grep -qF "$2" "$fake/out" || fail "with $1 it did not say '$2': $(tail -n 1 "$fake/out")"
+}
+rm -f "$fake/store/"*
+for url in https://github.com/someone/fbx-exchange.git https://github.com/rahulgurjar1983/fbx-custody.git https://github.com/rahulgurjar1983/fbx-exchange.git.evil; do
+  git -C "$fake/repo" remote set-url origin "$url"
+  provenance "origin $url" "not fbx-exchange"
+done
+git -C "$fake/repo" remote remove origin
+provenance "no origin" "not fbx-exchange"
+git -C "$fake/repo" remote add origin git@github.com:rahulgurjar1983/fbx-exchange.git
+git -C "$fake/repo" update-ref refs/remotes/origin/main "$commit"
+touch "$fake/repo/untracked"
+provenance "an untracked file in the checkout" "not clean"
+rm "$fake/repo/untracked"
+echo changed >> "$fake/repo/deploy/compose.yaml"
+provenance "a changed file in the checkout" "not clean"
+git -C "$fake/repo" checkout -q -- deploy/compose.yaml
+git -C "$fake/repo" -c user.name=check -c user.email=check@example.invalid commit -q --allow-empty -m local
+pushed="$(git -C "$fake/repo" rev-parse HEAD)" provenance "a commit not on origin/main" "origin/main"
+git -C "$fake/repo" reset -q --hard "$commit"
+: > "$fake/log"
+run > "$fake/out" 2>&1 || fail "it refused origin git@github.com:rahulgurjar1983/fbx-exchange.git with the commit on origin/main: $(tail -n 1 "$fake/out")"
+echo "PASS push_images_builds_only_a_clean_fbx_exchange_commit_on_origin_main: deploy/aws/push-images.sh refuses an origin not github.com/rahulgurjar1983/fbx-exchange (or none), a dirty tree and a commit not on origin/main before Docker or ECR, and takes the ssh origin form"
 echo "PASS $name: deploy/aws/push-images.sh builds the four images with org.opencontainers.image.revision=<commit> through a Compose file of its own; a tag already in ECR is pulled by describe-images's digest and taken only when its label is the commit (another commit's, an empty or a short label is refused with no push and no image line); a describe-images error other than ImageNotFoundException stops it"
