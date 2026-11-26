@@ -111,6 +111,18 @@ resource "aws_iam_role_policy" "cert_custody" {
         Resource = [local.passphrase_arn]
       },
       {
+        Sid         = "NoOtherParameter"
+        Effect      = "Deny"
+        Action      = ["ssm:GetParameter", "ssm:GetParameters", "ssm:GetParametersByPath", "ssm:GetParameterHistory"]
+        NotResource = [local.passphrase_arn]
+      },
+      {
+        Sid      = "NoParameterList"
+        Effect   = "Deny"
+        Action   = "ssm:DescribeParameters"
+        Resource = "*"
+      },
+      {
         Sid      = "CertLogs"
         Effect   = "Allow"
         Action   = ["logs:CreateLogStream", "logs:PutLogEvents", "logs:DescribeLogStreams"]

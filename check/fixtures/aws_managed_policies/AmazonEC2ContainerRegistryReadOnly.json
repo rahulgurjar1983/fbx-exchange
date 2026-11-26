@@ -1,0 +1,29 @@
+{
+  "arn": "arn:aws:iam::aws:policy/AmazonEC2ContainerRegistryReadOnly",
+  "version_id": "v3",
+  "read_at": "2026-11-26T07:38:59Z",
+  "read_by": "aws iam get-policy-version (read-only, AWS_PROFILE=fbx-pilot); plan 1zb build 4",
+  "document": {
+    "Version": "2012-10-17",
+    "Statement": [
+      {
+        "Effect": "Allow",
+        "Action": [
+          "ecr:GetAuthorizationToken",
+          "ecr:BatchCheckLayerAvailability",
+          "ecr:GetDownloadUrlForLayer",
+          "ecr:GetRepositoryPolicy",
+          "ecr:DescribeRepositories",
+          "ecr:ListImages",
+          "ecr:DescribeImages",
+          "ecr:BatchGetImage",
+          "ecr:GetLifecyclePolicy",
+          "ecr:GetLifecyclePolicyPreview",
+          "ecr:ListTagsForResource",
+          "ecr:DescribeImageScanFindings"
+        ],
+        "Resource": "*"
+      }
+    ]
+  }
+}
