@@ -8,7 +8,8 @@ rule, no record kind and no API route. Lines cited in fbx-exchange were read at 
 `/home/oem/claude/fbx-custody-svc3`) unless marked `main` (`0b77ed6`). Spike output is saved,
 timestamped and sanitized (no secrets, no email addresses, the operator's address replaced) in
 `/home/oem/claude/fbx-next/design-review-2026-11-18/plan1zb-spikes/` (called `spikes/` below).
-Only read-only AWS calls were made. Build 3 (2026-11-24) added six accepted amendments: the
+Only read-only AWS calls were made. Build 4 (2026-11-26) amends the plan from rollout c1-20261126's
+seven findings (facts 29-32, sections 2-8, "Slice 7, rollout findings"). Build 3 (2026-11-24) added six accepted amendments: the
 pinned AWS CLI (fact 23), `docker run --init` and the leftover container cleared (fact 24), the
 journal hash read with the client leaf, the AWS CLI and wallet script moved into W4's node play,
 and the image's trust (fact 25).
@@ -60,6 +61,10 @@ a measured gate for each estimate.
 | 26 | The CloudWatch agent's user | config (the pinned agent package 1.300074.1b2005, build 3 p3) | `spikes/22-cloudwatch-agent-user.txt` | the package's `preinst` makes a system group `cwagent` only when `/etc/group` has none, then a system user `cwagent` in it; plan 1x's agent configuration sets `run_as_user` `cwagent` |
 | 27 | Rollback's tools | live (build 3 r3, coreutils 9.4, the slice 5 test host, Ansible core 2.21.2) | `spikes/24-rollback-tools.txt` | `sync FILE DIR` opens each and calls `fsync` on it, a directory included. `systemctl restart` of an active unit with `RefuseManualStart=yes` is refused (non-zero) and leaves it active. `ansible-playbook --list-tasks` prints one `<name>\tTAGS:` line per task |
 | 28 | `systemctl` state words and exits | live (build 3 r4, systemd 255.4-1ubuntu8.18, the slice 5 test host) | `spikes/25-systemctl-states.txt` | `is-enabled`: `enabled`, `enabled-runtime`, `alias`, `static`, `indirect` exit 0; `disabled`, `masked`, `linked` exit 1; a unit not found prints `not-found`, exit 4. `is-active`: `active` exit 0; `inactive`, `failed`, `activating`, `deactivating` exit 3; a unit not found prints `inactive`, exit 4. The rollout accepts these pairs and the man page's other documented ones (`generated`, `transient` 0; `masked-runtime`, `linked-runtime` 1; `reloading` 0) alone |
+| 29 | EC2's description characters | live (rollout c1-20261126 W1) and config | `spikes/26-ec2-description-characters.txt` | EC2 refused the 9443 rule's description (an apostrophe): "strings less than 256 characters from the following set: a-zA-Z0-9. _-:/()#,@[]+=&;{}!$*". The [CreateSecurityGroup reference](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_CreateSecurityGroup.html) states the same for `GroupDescription` ("Up to 255 characters", "a-z, A-Z, 0-9, spaces, and ._-:/()#,@[]+=&;{}!$*"); the [VPC guide's rule line](https://docs.aws.amazon.com/vpc/latest/userguide/security-group-rules.html) omits `&`. The check takes EC2's live set |
+| 30 | What `AmazonSSMManagedInstanceCore` grants | live (read-only, 2026-11-26) | `spikes/27-ssm-managed-instance-core-v2.txt` | default version `v2`: `ssm:GetParameter` and `ssm:GetParameters` on `*` beside the agent's other calls, `ssmmessages:*Channel` and `ec2messages:*`; W1's live T.4 found `GetParameter` on `/fbx-pilot/hot/*` allowed through it |
+| 31 | Terraform's variable prompt | live (Terraform 1.9.8) | `spikes/28-terraform-input-prompt.txt` | with a variable missing, `plan` on an open stdin waits at `Enter a value:` (the check's timeout, exit 124); `-input=false` exits 1 at once with "No value for required variable" |
+| 32 | A memory sampler on the instance | config (Ubuntu's noble cloud image manifest) and live (sysstat 12.6.1, this box) | `spikes/29-s1-sampler-sysstat.txt` | the image ships sysstat 12.6.1; `sadc -S XALL 5` then `sadf -j … -- -r -W -q ALL -F MOUNT` gives, every 5 s, `MemAvailable` (`memory.avail`, kB), `pswpin`, memory pressure and each mount's `%fsused`. It holds no OOM kill and no CPU credit |
 
 ## 2. Build or buy
 
@@ -80,6 +85,16 @@ small deployment", "AWS VPC peering pricing data transfer same availability zone
 | Rollback | CloudFormation or CDK rollback (own stacks only); tags | **plan 1x's journal** | 1x's code review searched this; the same reasons hold |
 
 Hand-rolled: the plan check, the rollout journal (1x's), health, the inventory and the smoke.
+
+**Build 4 (rollout c1-20261126 findings), searched 2026-11-26:** "offline IAM policy evaluation
+simulator library python explicit deny NotResource" found AWS's `simulate-principal-policy` and
+`simulate-custom-policy` (online, used live by T.4 at W1) and the Rust crate `aws-iam`'s
+`offline_eval`, which calls itself simplistic; no Python evaluator. So T.4b's evaluator is
+hand-rolled and small: `Allow`/`Deny`, `Action`/`NotAction`, `Resource`/`NotResource` with `*` and
+`?`, deny wins, and any matching statement with a `Condition` is a refusal ("cannot judge"), never
+a guess. "EC2 security group rule description allowed characters" found EC2's own set (fact 29); no
+linter checks it, so the description check is a short scan. The S-1 sampler is sysstat, already on
+the image (fact 32), not new code; only its judge is ours.
 
 ## 3. The certification custody instance
 
@@ -104,7 +119,7 @@ slow sync never buys surplus credits (US$0.05 per vCPU-hour, fact 10).
 | Data volume | `fbx-pilot-cert-data`, 60 GiB gp3, encrypted, same zone, attached as `/dev/sdf`. Resolved only as `/dev/disk/by-id/nvme-Amazon_Elastic_Block_Store_<volume id without the dash>` from this module's Terraform output. Immediately before any `mkfs`, the play checks four things and fails closed on any miss or on two matches: the link exists and is the one match; `describe-volumes` shows that id attached to this instance; `blkid` finds no file system; `lsblk` shows no mount (finding 2) |
 | Security group | `fbx-pilot-cert-custody`: no ingress; all egress |
 | Exchange rule | tcp 9443 into `sg-0907e29bfc5fb2cbf` from the group `fbx-pilot-cert-custody` only |
-| Role | `fbx-pilot-cert-custody`: `AmazonSSMManagedInstanceCore`; ECR pull on `fbx-custody` only; `ssm:GetParameter` on `/fbx-pilot/cert/testnet4-wallet-passphrase` only; logs on its two groups; metrics in `fbx-pilot/cert` only |
+| Role | `fbx-pilot-cert-custody`: `AmazonSSMManagedInstanceCore`; ECR pull on `fbx-custody` only; `ssm:GetParameter` on `/fbx-pilot/cert/testnet4-wallet-passphrase` only; logs on its two groups; metrics in `fbx-pilot/cert` only. **Build 4 ruling (finding 3):** the managed policy grants `ssm:GetParameter` and `GetParameters` on `*` (fact 30), so the role's own policy holds one explicit `Deny` of `ssm:GetParameter`, `GetParameters`, `GetParametersByPath` and `GetParameterHistory` with `NotResource` the passphrase's ARN alone, and of `ssm:DescribeParameters` (it takes no parameter ARN) on `*`. The managed policy stays, so Session Manager is unchanged; the deny is what an offline check can prove (T.4b) |
 | Admin | Session Manager only; `sshd` listens on loopback, reached by `AWS-StartSSHSession` (`deploy/pilot/play.sh`'s pattern) |
 
 **The node.** User `bitcoin-testnet4`; datadir `/srv/bitcoin-testnet4` on the data volume (0750,
@@ -136,7 +151,8 @@ An hourly timer runs `node_measure.py` into `/var/log/fbx-node-testnet4/measure.
   its two log groups). A parent name alone never passes; a missing id, an id the state does not
   hold there, or an address the state does not hold is an unknown identity, and fails. `tf.sh`
   runs only `init`, `plan` (to its saved file, or `-destroy` to its saved destroy file), `apply`
-  of a saved file, `show`, `output`, `state list` and `state show`; never `import`, `state mv`
+  of a saved file, `show`, `output`, `state list` and `state show` (build 4: `plan` and `apply` with
+  `-input=false`, so a missing variable fails at once, fact 31); never `import`, `state mv`
   or `state rm`. It refuses (exit 2, before anything runs) a caller environment holding
   `TF_CLI_ARGS` or any `TF_CLI_ARGS_*`, and runs Terraform under `env -i` with a fixed list of
   variables. Its `apply` copies the saved file into a fresh owner-only (0700) directory, runs the
@@ -180,6 +196,11 @@ An hourly timer runs `node_measure.py` into `/var/log/fbx-node-testnet4/measure.
   untouched: a configuration change that leaves the node running and syncing is not seen. The
   self-test's answers are spike 17's real read-only answers
   (`check/fixtures/mainnet_node_readonly_answers.json`).
+  **Build 4 (finding 1): the W0 baseline is a window before W0.** At W0, `--since <W0>` judges an
+  empty window and fails by construction (rollout c1-20261126). The baseline is `--baseline <W0>`:
+  the window is the **3 h before W0** (10,800 s, so the hourly line lands in it two or three times
+  and "rising" has two points), every rule as above with that start. After W11, M.1 is
+  `--since <W0>`, unchanged. `--since` and `--baseline` are one or the other, never both.
 
 ## 5. The custody service
 
@@ -191,9 +212,13 @@ line, printed at least once a minute while held (fact 19; now in fbx-custody); a
 (`Dockerfile:1`, `:10`); the certification journal launched with plan 1z section 5's file (gap
 map item 9).
 
-**Image.** `deploy/pilot-cert/push-custody-image.sh <commit>` clones that commit into a fresh
-`mktemp -d`, builds, pushes `fbx-custody:<commit>` to the new `IMMUTABLE` repository `fbx-custody`
-and prints the digest, the only image value the play takes.
+**Image.** `deploy/pilot-cert/push-custody-image.sh <fbx-custody checkout> <commit>` (build 4:
+the checkout is named, since the image is built from fbx-custody, not this repo) refuses any
+account but 688090942172 before anything else, as `deploy/aws/push-images.sh pilot` does, puts that
+commit into a fresh detached worktree under `mktemp -d`, builds it with fbx-custody's own
+`Dockerfile`, pushes `fbx-custody:<commit>` to the new `IMMUTABLE` repository `fbx-custody` in
+us-east-1 (a tag already there is not pushed again) and prints the digest from `describe-images`,
+the only image value the play takes; an answer that is not `sha256:` and 64 hex digits fails.
 
 **Settings** (`/etc/fbx-custody/service.env`, root 0644, no secret): `FBX_CUSTODY_JOURNAL` (the
 launch hash from `GET journal`); `FBX_CUSTODY_INTERNAL_URL=https://172.31.33.120:9443`;
@@ -595,9 +620,27 @@ term on the service group (T.5 holds its missing-data rule); its live half stays
 
 **Slice 7: apply and run** (section 7, by the main session, after the owner's yes to the spend).
 
+**Slice 7, rollout findings (build 4, rollout c1-20261126 stopped at W1).** Seven findings, each a
+failing check then its code:
+
+| # | Check | Red how |
+|---|---|---|
+| M.1b | `baseline_window_is_the_3_h_before_w0` (`check/mainnet_node_readonly_selftest.py`: the recorded answers judged with `--baseline` just after the last line pass; the same instant as `--since` fails as at W0) | no `--baseline` |
+| T.7 | `every_security_group_description_is_in_ec2s_set` (`check/sg_descriptions.py` over every `.tf` under `deploy/`: each group's, nested rule's and rule resource's `description` is a literal string of at most 255 characters from fact 29's set; its self-test plants an apostrophe, 256 characters, a non-literal and a Unicode dash) | main.tf's apostrophe |
+| T.4b | `cert_role_reads_only_its_own_parameter_with_the_managed_policy` (`check/iam_param_reads.py`: every role in the module's `terraform test` state, with every inline policy, attachment and inline block bound to it, the managed policy's pinned `v2` document from `check/fixtures/aws_managed_policies/`, evaluated for `ssm:GetParameter`, `GetParameters`, `GetParametersByPath`, `GetParameterHistory` and `DescribeParameters` on the passphrase, `/fbx-pilot/hot/…`, a sibling, a prefix, a path and another region: only `GetParameter`/`GetParameters` on the passphrase allowed; an attached policy with no pinned copy, or a matching statement with a `Condition`, is a refusal. `--live` with credentials also fails if AWS's default version or document differs from the pin) | no deny |
+| W3 | `push_custody_image_pushes_one_digest_and_refuses_like_push_images` (`check/push_custody_image_selftest.sh`: another account refused before any call; a missing checkout, a non-commit or another argument count is usage; the build runs in a fresh worktree at the commit; a present tag is not pushed again; the printed digest is `describe-images`'s and a missing one fails) | no script |
+| S-1 | `s1_gate_judges_sysstats_samples` (`check/s1_gate_selftest.py` on a real 5 s `sadf -j` recording: passes; a 16 s gap, 299 MiB, a swap-in, 61% used, the mount missing, an OOM line in the kernel log, no samples: each fails) | no judge |
+| I.1 | `a_missing_variable_fails_at_once` (`check/pilot_cert.sh` and `check/pilot_deploy.sh`: `tf.sh plan` and `pilot-tf.sh plan` through a terraform shim that runs the real Terraform on a module with a variable left unset, stdin an open pipe, exit non-zero inside 60 s; and every `plan`/`apply` they run carries `-input=false`), and `check/runbook_tfvars.py`: every variable with no default is set by the wrapper or listed in the runbook's tfvars block | the prompt waits (exit 124); `exchange_ami` not listed |
+| P.1 | `the_plan_names_every_resource_kind_w1_makes` (`check/plan_w1_kinds.py`: section 7's W1 row and section 3 name each resource kind of `deploy/pilot-cert/terraform`, and `pilot_cert_plan.py`'s list equals the module's addresses) | no "key pair" |
+
 ## 7. AWS writes, rollout and rollback
 
-**No spending write before the owner's yes** (owner question 1). `deploy/pilot-cert/rollout.sh
+**No spending write before the owner's yes** (owner question 1).
+
+**Inputs (build 4, finding 6).** `~/.config/fbx/pilot-cert.tfvars` exists (empty before W9;
+`wallet_birth_height` from W9); `~/.config/fbx/pilot-cert-ssh.pub` gives `ssh_public_key` (`tf.sh`
+sets it); `cert_custody_ami` has its default. No other variable lacks a default, and
+`check/runbook_tfvars.py` keeps it so. `tf.sh` runs `plan` and `apply` with `-input=false`. `deploy/pilot-cert/rollout.sh
 <rollout id> <step>` follows plan 1x's code-review rules:
 - **Journal first.** Before each write it appends to `~/.config/fbx/pilot-cert-rollout-<id>.jsonl`
   (0600, no secrets) the **prior state** of every object the step may touch: absent, or present.
@@ -687,11 +730,11 @@ term on the service group (T.5 holds its missing-data rule); its live half stays
 
 | Step | Write | Gate before the next | Monthly cost |
 |---|---|---|---|
-| W0 | none: M.1 baseline; the owner's yes recorded | journal line | 0 |
-| W1 | `deploy/pilot-cert/tf.sh plan`, then `apply`: group, 9443 rule, role and profile, instance, data volume and attachment, ECR repository, two log groups, filters, six alarms | `check/pilot_cert_plan.py` passes; T.4 live; `plan -detailed-exitcode` exit 0 after | section 7 table |
+| W0 | none: M.1 baseline, `mainnet_node_readonly.py --baseline <W0>` (the 3 h before W0, section 4); the owner's yes recorded | journal line | 0 |
+| W1 | `deploy/pilot-cert/tf.sh plan`, then `apply`: group, 9443 rule, role and profile, instance, data volume and attachment, ECR repository, two log groups, filters, six alarms | `check/pilot_cert_plan.py` passes; `iam_param_reads.py --live` (the pin is AWS's default version); T.4 live; `plan -detailed-exitcode` exit 0 after | section 7 table |
 | W2 | `aws ssm put-parameter` of the passphrase | `describe-parameters`: version 1, `SecureString` | 0 |
-| W3 | `push-custody-image.sh <commit>` | the digest from `describe-images` | 0.02 |
-| W4 | `ls -l /dev/disk/by-id` read over Session Manager first, recorded (the device names the play's link rule accepts: the volume's link and any `_1` alias of the same device); then `play.sh` node part: volume by id (N.3), node, timer, agent, the AWS CLI 2.40.0 pinned by SHA-256 (fact 23) and the wallet script | N.1-N.7; then the sync and gate S-1 | 0 |
+| W3 | `push-custody-image.sh <fbx-custody checkout> <commit>` | the digest from `describe-images` | 0.02 |
+| W4 | `ls -l /dev/disk/by-id` read over Session Manager first, recorded (the device names the play's link rule accepts: the volume's link and any `_1` alias of the same device); S-1's sampler started before the node (section 8); then `play.sh` node part: volume by id (N.3), node, timer, agent, the AWS CLI 2.40.0 pinned by SHA-256 (fact 23) and the wallet script | N.1-N.7; then the sync and gate S-1 | 0 |
 | W5 | client and server keys made on each host; CSRs fetched; `cert-ca.sh` signs; certificates installed (finding 5) | SPKI digests journaled; each key 0400 on its host | 0 |
 | W6 | the custody overlay play alone on the exchange host (`pilot-play.sh <commit> overlay=custody …`) | K.1-K.3; then `curl --cert` from the cert custody instance gives 200 on `GET /internal/v1/journal`; certificate inventory written | 0 |
 | W7 | `testnet4-wallet.sh` stages 0-4 | the evidence file; one `house` label; `unlocked_until` 0; wallet fields added to the inventory | 0 |
@@ -740,7 +783,20 @@ inbound traffic has no charge (no NAT gateway in this path).
    Pass: every `MemAvailable` sample at least 300 MiB, and **no gap over 15 s between samples** (a
    missing sample fails, round 2 new 2); no OOM kill; no swap-in; the data
    volume at most 60% used once synced; CPU credit balance above 0 at the end. The sync's time and
-   bytes are recorded. A miss stops W5. The owner then decides on a 4 GiB type (`t3.medium`, US$0.0416/h, fact 10) or a larger volume,
+   bytes are recorded.
+   **As built (build 4, finding 5): the sampler is sysstat** (fact 32), already on the image, so
+   no new code runs on the host. Before the node starts, over Session Manager:
+   `sudo systemd-run --unit fbx-s1-sadc /usr/lib/sysstat/sadc -S XALL 5 /var/tmp/fbx-s1.sa` (every
+   5 s: `MemAvailable`, swap paging, memory pressure, each mount's use). At the end:
+   `sudo systemctl stop fbx-s1-sadc`, `sadf -j /var/tmp/fbx-s1.sa -- -r -W -q ALL -F MOUNT >
+   s1.json` and `journalctl -k -o short-iso --since <start> > s1-kernel.txt`, both fetched, then
+   `python3 -I check/s1_gate.py s1.json s1-kernel.txt --mount /srv/bitcoin-testnet4`. The judge
+   fails on any interval but 5 s, a gap over 15 s (a sadc restart included), a `memory.avail`
+   under 300 MiB, any `pswpin` above 0, the mount missing from a sample or above 60% in the last,
+   an OOM line (`Out of memory` or `oom-kill`) in the kernel log, or no samples. `vmstat 1` and
+   the 10-minute `df`/`du` are replaced by these samples (swap-in is `pswpin`; `df` is `%fsused`
+   every 5 s). Stays by hand: the CPU credit balance (`AWS/EC2` `CPUCreditBalance`, read-only),
+   the sync's time and bytes. A miss stops W5. The owner then decides on a 4 GiB type (`t3.medium`, US$0.0416/h, fact 10) or a larger volume,
    and sections 3 and 7 are amended from the log.
 2. **S-2 the passphrase write** (W2) reads `file:///dev/stdin`. Afterwards it appears in no shell
    history, CLI log or `ps`. The role reads it with `aws/ssm` and no KMS grant of its own.
