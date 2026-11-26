@@ -18,6 +18,7 @@ VOLUMES = ("vol-0f0ed20744403daa4", "vol-0c6a3fa453d1ca42c")
 MEASURE_GROUP = "fbx-pilot-node-measure"
 ALARMS = ("fbx-pilot-node-disk", "fbx-pilot-node-measure-missing")
 MEASURE_GAP_S = 5400
+BASELINE_S = 10800
 
 
 def parse_time(text):
@@ -28,6 +29,19 @@ def parse_time(text):
     if moment.tzinfo is None:
         raise ValueError(f"{text} has no time zone")
     return moment.timestamp()
+
+
+def window(since=None, baseline=None):
+    if (since is None) == (baseline is None):
+        raise ValueError("give --since <W0> (after the rollout) or --baseline <W0> (at W0: the 3 h before it), one of them")
+    if baseline is not None:
+        w0 = parse_time(baseline)
+        return w0 - BASELINE_S, w0
+    return parse_time(since), None
+
+
+def window_start(since=None, baseline=None):
+    return window(since=since, baseline=baseline)[0]
 
 
 def instance(answer, since):
@@ -69,7 +83,7 @@ def measure(events, since, now):
             return [f"a measure event is not a JSON line: {str(e)[:120]}"]
         lines.append((e["timestamp"] / 1000, body))
     lines.sort(key=lambda pair: pair[0])
-    inside = [(t, body) for t, body in lines if t >= since]
+    inside = [(t, body) for t, body in lines if since <= t <= now]
     if not inside:
         return [f"no {MEASURE_GROUP} line since the window's start"]
     problems = []
@@ -120,14 +134,16 @@ def aws(*args):
 
 def main():
     parser = argparse.ArgumentParser(description="M.1 (plan 1zb section 4): AWS reads alone show the mainnet node kept running and syncing since --since.")
-    parser.add_argument("--since", required=True, help="the rollout's W0 time, Unix seconds or UTC ISO 8601")
+    choice = parser.add_mutually_exclusive_group(required=True)
+    choice.add_argument("--since", help="after the rollout: the window from W0 to now; W0 in Unix seconds or UTC ISO 8601")
+    choice.add_argument("--baseline", help=f"at W0: the window of the {BASELINE_S} s before W0 to now; W0 in Unix seconds or UTC ISO 8601")
     args = parser.parse_args()
     if shutil.which("aws") is None:
         sys.exit("FAIL M.1: aws is required")
     try:
-        since = parse_time(args.since)
+        since, end = window(since=args.since, baseline=args.baseline)
     except ValueError as e:
-        sys.exit(f"FAIL M.1: --since {args.since!r}: {e}")
+        sys.exit(f"FAIL M.1: --since {args.since!r} --baseline {args.baseline!r}: {e}")
     try:
         account = aws("sts", "get-caller-identity", "--query", "Account")
         if account != ACCOUNT:
@@ -136,12 +152,12 @@ def main():
                         "--query", "Reservations[0].Instances[0].{InstanceId:InstanceId,State:State,LaunchTime:LaunchTime}")
         volume_answer = aws("ec2", "describe-volumes", "--volume-ids", *VOLUMES,
                             "--query", "Volumes[].{VolumeId:VolumeId,State:State,Attachments:Attachments}")
-        events = aws("logs", "filter-log-events", "--log-group-name", MEASURE_GROUP, "--start-time", str(int((since - MEASURE_GAP_S) * 1000)),
+        events = aws("logs", "filter-log-events", "--log-group-name", MEASURE_GROUP, "--start-time", str(int((since - MEASURE_GAP_S) * 1000)), *(["--end-time", str(int(end * 1000))] if end is not None else []),
                      "--query", "events[].{timestamp:timestamp,message:message}")
         alarm_answer = aws("cloudwatch", "describe-alarms", "--alarm-names", *ALARMS, "--query", "MetricAlarms[].{AlarmName:AlarmName,StateValue:StateValue}")
     except (RuntimeError, ValueError, subprocess.SubprocessError) as e:
         sys.exit(f"FAIL M.1: {e}")
-    said = line(judge(described, volume_answer, events, alarm_answer, since, time.time()))
+    said = line(judge(described, volume_answer, events, alarm_answer, since, end if end is not None else time.time()))
     print(said)
     sys.exit(0 if said.startswith("PASS") else 1)
 

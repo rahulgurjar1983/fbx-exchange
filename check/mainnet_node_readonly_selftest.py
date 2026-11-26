@@ -1,6 +1,8 @@
 import copy
 import json
+import subprocess
 import sys
+import tempfile
 from datetime import datetime
 from pathlib import Path
 
@@ -8,6 +10,17 @@ ROOT = Path(__file__).resolve().parent.parent
 CHECK = ROOT / "check" / "mainnet_node_readonly.py"
 ANSWERS = ROOT / "check" / "fixtures" / "mainnet_node_readonly_answers.json"
 results = []
+FAKE_AWS = r"""#!/bin/sh
+echo "aws $*" >> "$FAKE/log"
+case "$*" in
+  *"sts get-caller-identity"*) echo '"688090942172"' ;;
+  *"ec2 describe-instances"*) cat "$FAKE/describe_instances.json" ;;
+  *"ec2 describe-volumes"*) cat "$FAKE/describe_volumes.json" ;;
+  *"logs filter-log-events"*) cat "$FAKE/filter_log_events.json" ;;
+  *"cloudwatch describe-alarms"*) cat "$FAKE/describe_alarms.json" ;;
+  *) exit 2 ;;
+esac
+"""
 
 
 def main():
@@ -87,6 +100,69 @@ def main():
         results.append((name, problems))
     if m.parse_time("2026-11-23T18:00:00Z") != m.parse_time("1795456800"):
         results.append(("since_takes_iso_or_unix", ["--since 2026-11-23T18:00:00Z and 1795456800 differ"]))
+
+    baseline = []
+    w0 = int(a["filter_log_events"][-1]["timestamp"] / 1000) + 60
+    start = getattr(m, "window_start", None)
+    if start is None:
+        baseline.append("mainnet_node_readonly.py has no window_start: --baseline <W0> is not built")
+    else:
+        if start(baseline=str(int(w0))) != w0 - 10800:
+            baseline.append(f"--baseline {int(w0)} starts at {start(baseline=str(int(w0)))}, not the 3 h (10800 s) before W0")
+        said = run(at_since=start(baseline=str(int(w0))), at_now=w0)
+        if said != passed:
+            baseline.append(f"the recorded answers judged as a baseline just after the last line give {said!r}, not the PASS line")
+        said = run(at_since=start(since=str(int(w0))), at_now=w0)
+        if not said.startswith("FAIL M.1: no fbx-pilot-node-measure line since the window's start"):
+            baseline.append(f"--since W0 at W0 gives {said!r}, not the empty-window FAIL the rollout saw")
+        for kwargs in ({}, {"since": "1", "baseline": "1"}):
+            try:
+                start(**kwargs)
+                baseline.append(f"window_start({kwargs}) did not refuse: --since and --baseline are one or the other")
+            except ValueError:
+                pass
+    for argv in (["--baseline", "2026-11-26T06:59:16Z", "--since", "2026-11-26T06:59:16Z"], []):
+        r = subprocess.run([sys.executable, "-I", str(CHECK), *argv], capture_output=True, text=True, timeout=60, env={"PATH": "/nonexistent"})
+        if r.returncode == 0 or "--since" not in r.stderr or "--baseline" not in r.stderr:
+            baseline.append(f"mainnet_node_readonly.py {' '.join(argv) or '(no window)'} exited {r.returncode} without naming --since and --baseline: {r.stderr.strip()[-200:]}")
+    results.append(("baseline_window_is_the_3_h_before_w0", baseline))
+
+    ends = []
+    window = getattr(m, "window", None)
+    if window is None:
+        ends.append("mainnet_node_readonly.py has no window(): the baseline's end is not W0")
+    else:
+        mid = int(a["filter_log_events"][2]["timestamp"] / 1000) + 60
+        if window(baseline=str(mid)) != (mid - 10800, mid):
+            ends.append(f"window(baseline={mid}) is {window(baseline=str(mid))}, not ({mid - 10800}, {mid})")
+        if window(since=str(mid))[1] is not None:
+            ends.append("window(since=...) has an end; after W11 the window runs to now")
+        later = copy.deepcopy(a)
+        event(later, 3, blocks=977000)
+        start_, end_ = window(baseline=str(mid))
+        said = m.line(m.judge(later["describe_instances"], later["describe_volumes"], later["filter_log_events"], later["describe_alarms"], start_, end_))
+        if said != passed:
+            ends.append(f"a falling line after W0 changed the baseline's verdict: {said!r}")
+        late = m.line(m.judge(a["describe_instances"], a["describe_volumes"], a["filter_log_events"][:1] + a["filter_log_events"][3:], a["describe_alarms"],
+                              *window(baseline=str(mid))))
+        if not late.startswith("FAIL M.1"):
+            ends.append(f"a baseline whose lines before W0 are too few passed on a line after W0: {late!r}")
+    with tempfile.TemporaryDirectory() as tmp:
+        fake = Path(tmp)
+        for key in ("describe_instances", "describe_volumes", "filter_log_events", "describe_alarms"):
+            (fake / f"{key}.json").write_text(json.dumps(a[key]))
+        (fake / "aws").write_text(FAKE_AWS)
+        (fake / "aws").chmod(0o755)
+        w0 = int(a["filter_log_events"][-1]["timestamp"] / 1000) + 60
+        r = subprocess.run([sys.executable, "-I", str(CHECK), "--baseline", str(w0)], capture_output=True, text=True, timeout=60,
+                           env={"PATH": f"{fake}:/usr/bin:/bin", "FAKE": str(fake)})
+        asked = (fake / "log").read_text() if (fake / "log").exists() else ""
+        want = f"--start-time {(w0 - 10800 - 5400) * 1000} --end-time {w0 * 1000}"
+        if r.returncode != 0 or r.stdout.strip() != passed:
+            ends.append(f"mainnet_node_readonly.py --baseline {w0} on the recorded answers exited {r.returncode}: {(r.stdout + r.stderr).strip()[-300:]}")
+        if want not in asked:
+            ends.append(f"--baseline {w0} did not ask filter-log-events for {want}: {asked.strip()[-400:]}")
+    results.append(("baseline_window_ends_at_w0_through_the_cli", ends))
 
     failed = 0
     for name, problems in results:

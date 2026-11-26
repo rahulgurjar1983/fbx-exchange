@@ -89,6 +89,7 @@ python3 -I "$root/check/pilot_smoke_selftest.py"
 python3 -I "$root/check/pilot_secret_paths_selftest.py"
 python3 -I "$root/check/pilot_rollout_selftest.py"
 python3 -I "$root/check/pilot_invite_switch.py"
+bash "$root/check/push_images_selftest.sh"
 
 fake="$(mktemp -d)"
 trap 'rm -rf "$plain" "$each" "$fake"' EXIT
@@ -116,7 +117,7 @@ case "$*" in
   "ec2 describe-instances "*"PrivateIpAddress"*) echo "${FAKE_PRIVATE_IP:-172.31.33.120}" ;;
   "ecr get-login-password "*) echo token ;;
   "ecr describe-images "*"--query"*) echo sha256:0000000000000000000000000000000000000000000000000000000000000000 ;;
-  "ecr describe-images "*) exit 254 ;;
+  "ecr describe-images "*) echo "An error occurred (ImageNotFoundException) when calling the DescribeImages operation" >&2; exit 254 ;;
 esac
 FAKE
 for tool in ansible-playbook docker ssh-keyscan; do
@@ -153,6 +154,8 @@ git -C "$fake/repo" init -q
 git -C "$fake/repo" add -A
 git -C "$fake/repo" -c user.name=check -c user.email=check@example.invalid commit -q -m copy
 commit="$(git -C "$fake/repo" rev-parse HEAD)"
+git -C "$fake/repo" remote add origin https://github.com/rahulgurjar1983/fbx-exchange.git
+git -C "$fake/repo" update-ref refs/remotes/origin/main "$commit"
 copy="$fake/repo/deploy/aws"
 
 for run in "pilot-tf.sh plan" "pilot-play.sh $commit" "push-images.sh $commit pilot"; do
@@ -174,16 +177,42 @@ init="$(grep '^terraform ' "$fake/log" | grep ' init ')"
 if [ "$(grep -c . <<<"$init")" != 4 ] || grep -qv "^terraform data=$fake/config/pilot-records-terraform umask=0077 -chdir=$copy/terraform/pilot init -input=false -reconfigure -backend-config=bucket=fbx-pilot-tfstate-688090942172\$" <<<"$init"; then
   cat "$fake/log"; echo "FAIL: pilot-tf.sh did not initialise the pilot account's state bucket, owner-only, with its data in the config directory" >&2; exit 1
 fi
-for want in "plan -var-file=$fake/config/pilot.tfvars -out=$fake/config/pilot.plan" "apply $fake/config/pilot.plan" "show $fake/config/pilot.plan" "show -json $fake/config/pilot.plan"; do
+"${wrapper[@]}" destroy
+for want in "plan -input=false -var-file=$fake/config/pilot.tfvars -out=$fake/config/pilot.plan" "apply -input=false $fake/config/pilot.plan" "show $fake/config/pilot.plan" "show -json $fake/config/pilot.plan" "destroy -input=false"; do
   grep -qxF "terraform data=$fake/config/pilot-records-terraform umask=0077 -chdir=$copy/terraform/pilot $want" "$fake/log" \
     || { cat "$fake/log"; echo "FAIL: pilot-tf.sh did not run terraform $want" >&2; exit 1; }
 done
-for extra in "apply -auto-approve" "apply -json" "apply other.plan" "show other.plan" "show -json other.plan" "plan -out=elsewhere"; do
+for extra in "apply -auto-approve" "apply -json" "apply other.plan" "show other.plan" "show -json other.plan" "plan -out=elsewhere" "plan -input=true" "plan -detailed-exitcode -input=true" "plan -input" "destroy -input=true" "destroy -input" "state list -input=true"; do
   : > "$fake/log"
   read -r -a words <<<"$extra"
   if "${wrapper[@]}" "${words[@]}" 2>/dev/null; then echo "FAIL: pilot-tf.sh $extra exited 0" >&2; exit 1; fi
-  if grep -q "^terraform .* -chdir=$copy/terraform/pilot \(apply\|show\|plan\) " "$fake/log"; then cat "$fake/log"; echo "FAIL: pilot-tf.sh $extra reached terraform" >&2; exit 1; fi
+  if grep -q "^terraform .* -chdir=$copy/terraform/pilot \(apply\|show\|plan\|destroy\|state\) " "$fake/log"; then cat "$fake/log"; echo "FAIL: pilot-tf.sh $extra reached terraform" >&2; exit 1; fi
 done
+real_tf="$(command -v terraform)"
+mkdir -p "$fake/toy" "$fake/shim"
+printf 'variable "exchange_ami" {\n  type = string\n}\n' > "$fake/toy/main.tf"
+cat > "$fake/shim/terraform" <<SHIM
+#!/usr/bin/env bash
+case " \$* " in *" init "*) exit 0 ;; esac
+args=()
+for a in "\$@"; do case "\$a" in -chdir=*) args+=("-chdir=$fake/toy") ;; *) args+=("\$a") ;; esac; done
+exec "$real_tf" "\${args[@]}"
+SHIM
+chmod +x "$fake/shim/terraform"
+mkfifo -m 0600 "$fake/stdin"
+exec 3<>"$fake/stdin"
+set +e
+env PATH="$fake/shim:$fake/bin:$PATH" FAKE_LOG="$fake/log" FAKE_ACCOUNT=688090942172 FBX_PILOT_CONFIG="$fake/config" timeout -k 5 60 bash "$copy/pilot-tf.sh" plan -detailed-exitcode <&3 > "$fake/out" 2>&1
+rc=$?
+set -e
+exec 3>&-
+for proc in /proc/[0-9]*; do
+  if [ "$(cat "$proc/comm" 2>/dev/null)" = terraform ] && tr '\0' ' ' < "$proc/cmdline" 2>/dev/null | grep -qF -- "-chdir=$fake/toy "; then kill -9 "${proc#/proc/}" 2>/dev/null || true; fi
+done
+{ [ "$rc" != 0 ] && [ "$rc" != 124 ] && [ "$rc" != 137 ] && grep -q "No value for required variable" "$fake/out"; } \
+  || { cat "$fake/out"; echo "FAIL I.1 a_missing_variable_fails_at_once: pilot-tf.sh plan -detailed-exitcode with exchange_ami unset and stdin open exited $rc, not at once with Terraform's 'No value for required variable' (124 or 137: it waited at the prompt, issue #203)" >&2; exit 1; }
+echo "PASS I.1 a_missing_variable_fails_at_once: pilot-tf.sh plan -detailed-exitcode (W2's gate), through the real Terraform with exchange_ami unset and stdin an open pipe, exits $rc inside 60 s with 'No value for required variable'; plan, apply and destroy carry -input=false"
+python3 -I "$root/check/runbook_tfvars.py"
 echo "PASS: pilot-tf.sh keeps the state in the pilot account's bucket, plans into its saved plan with the owner's tfvars, applies and shows only that plan, refuses any other plan file, and keeps Terraform's data owner-only in the config directory"
 
 : > "$fake/log"
@@ -332,7 +361,9 @@ grep -q '^FAIL 4.8 certification_role_pulls_only_the_pilot_repositories: .*fbx-o
 if as 361248982964 bash "$copy/pilot-iam-check.sh" > "$fake/out" 2>&1; then echo "FAIL: pilot-iam-check.sh ran with another account's credentials" >&2; exit 1; fi
 echo "PASS: pilot-iam-check.sh passes only when both cross writes are explicitly denied with each bucket's policy and the certification role pulls the four repositories alone, and names what failed"
 
-shellcheck "$aws/pilot-tf.sh" "$aws/pilot-play.sh" "$aws/push-images.sh" "$aws/pilot-iam-check.sh" "$aws/ses-smtp-key.sh" "$aws/pilot-rollout.sh" "$root/check/pilot_deploy.sh"
+python3 -I "$root/check/iam_param_reads.py" "$module"
+
+shellcheck "$aws/pilot-tf.sh" "$aws/pilot-play.sh" "$aws/push-images.sh" "$aws/pilot-iam-check.sh" "$aws/ses-smtp-key.sh" "$aws/pilot-rollout.sh" "$root/check/pilot_deploy.sh" "$root/check/push_images_selftest.sh"
 shellcheck -e SC2034 "$aws/pilot-kratos-admin.sh"
 shellcheck -e SC1091,SC2154 "$aws/pilot-smoke-invite.sh" "$aws/pilot-smoke-cleanup.sh" "$aws/pilot-reset-identity.sh"
-echo "PASS: shellcheck pilot-tf.sh pilot-play.sh push-images.sh pilot-iam-check.sh ses-smtp-key.sh pilot-rollout.sh pilot_deploy.sh, and the host's pilot-kratos-admin.sh, pilot-smoke-invite.sh, pilot-smoke-cleanup.sh and pilot-reset-identity.sh"
+echo "PASS: shellcheck pilot-tf.sh pilot-play.sh push-images.sh pilot-iam-check.sh ses-smtp-key.sh pilot-rollout.sh pilot_deploy.sh push_images_selftest.sh, and the host's pilot-kratos-admin.sh, pilot-smoke-invite.sh, pilot-smoke-cleanup.sh and pilot-reset-identity.sh"

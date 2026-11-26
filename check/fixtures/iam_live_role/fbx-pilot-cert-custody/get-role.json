@@ -1,0 +1,36 @@
+{
+    "Role": {
+        "Path": "/",
+        "RoleName": "fbx-pilot-cert-custody",
+        "RoleId": "AROA2ANLKRLOKREZ27RXQ",
+        "Arn": "arn:aws:iam::688090942172:role/fbx-pilot-cert-custody",
+        "CreateDate": "2026-11-26T07:03:54+00:00",
+        "AssumeRolePolicyDocument": {
+            "Version": "2012-10-17",
+            "Statement": [
+                {
+                    "Effect": "Allow",
+                    "Principal": {
+                        "Service": "ec2.amazonaws.com"
+                    },
+                    "Action": "sts:AssumeRole"
+                }
+            ]
+        },
+        "MaxSessionDuration": 3600,
+        "Tags": [
+            {
+                "Key": "fbx-env",
+                "Value": "pilot"
+            },
+            {
+                "Key": "fbx-part",
+                "Value": "cert-custody"
+            }
+        ],
+        "RoleLastUsed": {
+            "LastUsedDate": "2026-11-26T08:32:53+00:00",
+            "Region": "us-east-1"
+        }
+    }
+}

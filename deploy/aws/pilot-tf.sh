@@ -17,17 +17,19 @@ export TF_DATA_DIR="$config/pilot-records-terraform"
 for arg in "$@"; do
   case "$arg" in
     -out | -out=*) echo "pilot-tf.sh writes the plan to $saved itself; drop $arg" >&2; exit 1 ;;
+    -input | -input=* | --input | --input=*) echo "pilot-tf.sh runs Terraform with -input=false itself; drop $arg" >&2; exit 1 ;;
   esac
 done
 umask 077
 module="$here/terraform/pilot"
 terraform -chdir="$module" init -input=false -reconfigure -backend-config="bucket=fbx-pilot-tfstate-$pilot_account" >/dev/null
 case "${1:-}" in
-  plan) exec terraform -chdir="$module" "$@" -var-file="$vars" -out="$saved" ;;
+  plan) exec terraform -chdir="$module" plan -input=false "${@:2}" -var-file="$vars" -out="$saved" ;;
   apply)
     [ "$#" = 1 ] || { echo "pilot-tf.sh apply takes no arguments; it reads $saved" >&2; exit 1; }
-    exec terraform -chdir="$module" apply "$saved"
+    exec terraform -chdir="$module" apply -input=false "$saved"
     ;;
+  destroy) exec terraform -chdir="$module" destroy -input=false "${@:2}" ;;
   show)
     [ "$#" = 1 ] && exec terraform -chdir="$module" show "$saved"
     [ "$#" = 2 ] && [ "$2" = -json ] && exec terraform -chdir="$module" show -json "$saved"

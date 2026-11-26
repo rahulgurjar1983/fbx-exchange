@@ -57,7 +57,7 @@ resource "aws_security_group" "cert_custody" {
 
 resource "aws_vpc_security_group_ingress_rule" "exchange_custody" {
   security_group_id            = data.aws_security_group.exchange.id
-  description                  = "the certification custody service to the exchange's custody listener"
+  description                  = "the certification custody service to the custody listener of the exchange"
   ip_protocol                  = "tcp"
   from_port                    = local.custody_port
   to_port                      = local.custody_port
@@ -109,6 +109,18 @@ resource "aws_iam_role_policy" "cert_custody" {
         Effect   = "Allow"
         Action   = "ssm:GetParameter"
         Resource = [local.passphrase_arn]
+      },
+      {
+        Sid         = "NoOtherParameter"
+        Effect      = "Deny"
+        Action      = ["ssm:GetParameter", "ssm:GetParameters", "ssm:GetParametersByPath", "ssm:GetParameterHistory"]
+        NotResource = [local.passphrase_arn]
+      },
+      {
+        Sid      = "NoParameterList"
+        Effect   = "Deny"
+        Action   = "ssm:DescribeParameters"
+        Resource = "*"
       },
       {
         Sid      = "CertLogs"

@@ -139,7 +139,7 @@ run "cert_role_pulls_only_fbx_custody_and_reads_only_its_passphrase" {
   command = apply
   assert {
     condition = toset(flatten([
-      for statement in jsondecode(aws_iam_role_policy.cert_custody.policy).Statement : statement.Action
+      for statement in jsondecode(aws_iam_role_policy.cert_custody.policy).Statement : statement.Action if statement.Effect == "Allow"
       ])) == toset([
       "ecr:GetAuthorizationToken", "ecr:BatchGetImage", "ecr:GetDownloadUrlForLayer", "ecr:BatchCheckLayerAvailability",
       "ssm:GetParameter", "logs:CreateLogStream", "logs:PutLogEvents", "logs:DescribeLogStreams", "cloudwatch:PutMetricData",
@@ -148,8 +148,8 @@ run "cert_role_pulls_only_fbx_custody_and_reads_only_its_passphrase" {
   }
   assert {
     condition = alltrue([
-      for statement in jsondecode(aws_iam_role_policy.cert_custody.policy).Statement : statement.Effect == "Allow" && (
-        contains(flatten([statement.Action]), "ecr:BatchGetImage") ? flatten([statement.Resource]) == ["arn:aws:ecr:us-east-1:688090942172:repository/fbx-custody"] : true
+      for statement in jsondecode(aws_iam_role_policy.cert_custody.policy).Statement : contains(["Allow", "Deny"], statement.Effect) && (
+        statement.Effect == "Allow" && contains(flatten([statement.Action]), "ecr:BatchGetImage") ? flatten([try(statement.Resource, [])]) == ["arn:aws:ecr:us-east-1:688090942172:repository/fbx-custody"] : true
       )
     ])
     error_message = "the certification custody role may pull from a repository other than fbx-custody."
@@ -157,16 +157,37 @@ run "cert_role_pulls_only_fbx_custody_and_reads_only_its_passphrase" {
   assert {
     condition = alltrue([
       for statement in jsondecode(aws_iam_role_policy.cert_custody.policy).Statement :
-      contains(flatten([statement.Action]), "ssm:GetParameter") ? flatten([statement.Resource]) == ["arn:aws:ssm:us-east-1:688090942172:parameter/fbx-pilot/cert/testnet4-wallet-passphrase"] : true
+      statement.Effect != "Allow" || !contains(flatten([statement.Action]), "ssm:GetParameter") || flatten([try(statement.Resource, [])]) == ["arn:aws:ssm:us-east-1:688090942172:parameter/fbx-pilot/cert/testnet4-wallet-passphrase"]
     ])
     error_message = "the certification custody role may read a parameter other than its wallet passphrase."
   }
   assert {
     condition = alltrue([
       for statement in jsondecode(aws_iam_role_policy.cert_custody.policy).Statement :
-      flatten([statement.Resource]) != ["*"] || contains(["ecr:GetAuthorizationToken", "cloudwatch:PutMetricData"], statement.Action)
+      statement.Effect != "Allow" || flatten([try(statement.Resource, [])]) != ["*"] || contains(["ecr:GetAuthorizationToken", "cloudwatch:PutMetricData"], statement.Action)
     ])
     error_message = "the certification custody role holds a wildcard resource other than the ECR token and the namespaced metrics."
+  }
+  assert {
+    condition = [
+      for statement in jsondecode(aws_iam_role_policy.cert_custody.policy).Statement : {
+        actions      = toset(flatten([statement.Action]))
+        resource     = try(flatten([statement.Resource]), null)
+        not_resource = try(flatten([statement.NotResource]), null)
+      } if statement.Effect == "Deny"
+      ] == [
+      {
+        actions      = toset(["ssm:GetParameter", "ssm:GetParameters", "ssm:GetParametersByPath", "ssm:GetParameterHistory"])
+        resource     = null
+        not_resource = ["arn:aws:ssm:us-east-1:688090942172:parameter/fbx-pilot/cert/testnet4-wallet-passphrase"]
+      },
+      {
+        actions      = toset(["ssm:DescribeParameters"])
+        resource     = ["*"]
+        not_resource = null
+      },
+    ]
+    error_message = "the certification custody role lacks plan 1zb build 4's deny: every parameter read but its passphrase's, and DescribeParameters, against AmazonSSMManagedInstanceCore's ssm:GetParameter on *."
   }
   assert {
     condition = alltrue([
@@ -178,7 +199,7 @@ run "cert_role_pulls_only_fbx_custody_and_reads_only_its_passphrase" {
   assert {
     condition = alltrue([
       for statement in jsondecode(aws_iam_role_policy.cert_custody.policy).Statement :
-      !startswith(join(",", flatten([statement.Action])), "logs:") || toset(flatten([statement.Resource])) == toset([
+      !startswith(join(",", flatten([statement.Action])), "logs:") || toset(flatten([try(statement.Resource, [])])) == toset([
         "arn:aws:logs:us-east-1:688090942172:log-group:fbx-pilot-cert-node-measure:*",
         "arn:aws:logs:us-east-1:688090942172:log-group:fbx-pilot-cert-custody-service:*",
       ])
