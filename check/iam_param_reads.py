@@ -30,6 +30,8 @@ class CannotJudge(Exception):
 
 
 UNKNOWN = "(known after apply)"
+UNSET = "(computed, not in the module's source)"
+ROLE_SETS = ("inline_policy", "managed_policy_arns")
 
 
 def listed(value):
@@ -160,6 +162,7 @@ def role_documents(state, role):
     for key in ("inline_policy", "managed_policy_arns"):
         if values.get(key) == UNKNOWN:
             raise CannotJudge(f"{role['address']}'s {key} is known only after apply")
+    values = {k: ([] if v == UNSET else v) for k, v in values.items()}
     field, inline_kind, attach_kind = PRINCIPALS[role["type"]]
     keys = {values.get("name"), values.get("id"), values.get("arn")} - {None}
     customer = {r["values"].get("arn"): r for r in state["resources"] if r["type"] == "aws_iam_policy"}
@@ -213,7 +216,7 @@ def module_sets(states, name):
         if len(roles) != 1:
             continue
         values = roles[0]["values"]
-        if UNKNOWN in (values.get("inline_policy"), values.get("managed_policy_arns")):
+        if any(values.get(k) in (UNKNOWN, UNSET) for k in ROLE_SETS):
             continue
         keys = {values.get("name"), values.get("id"), values.get("arn")} - {None}
         inline = {r["values"].get("name"): r["values"].get("policy") for r in resources if r["type"] == "aws_iam_role_policy" and r["values"].get("role") in keys}
@@ -306,17 +309,19 @@ def module_states(module):
         r = subprocess.run(["terraform", f"-chdir={module}", *args], capture_output=True, text=True, timeout=900, env=env, check=False)
         if r.returncode != 0:
             sys.exit(f"FAIL T.4b: terraform {args[0]} in {module} exited {r.returncode}: {(r.stdout + r.stderr)[-600:]}")
+    source = "\n".join(f.read_text() for f in sorted(module.glob("*.tf")))
+    unset = tuple(k for k in ROLE_SETS if not re.search(rf"\b{k}\b", source))
     states = []
     for line in r.stdout.splitlines():
         message = json.loads(line)
         if message.get("type") == "test_state":
             states.append({"resources": message["test_state"].get("root_module", {}).get("resources", [])})
         elif message.get("type") == "test_plan":
-            states.append({"resources": planned(message["test_plan"])})
+            states.append({"resources": planned(message["test_plan"], unset)})
     return states
 
 
-def planned(plan):
+def planned(plan, unset=()):
     resources = []
     for change in plan.get("resource_changes", []):
         if change.get("mode") != "managed" or change["change"]["actions"] == ["delete"]:
@@ -329,7 +334,7 @@ def planned(plan):
         if change["type"] == "aws_iam_role":
             for key in ("inline_policy", "managed_policy_arns"):
                 if unknown.get(key):
-                    values[key] = UNKNOWN
+                    values[key] = UNSET if key in unset else UNKNOWN
         resources.append({"address": change["address"], "type": change["type"], "mode": "managed", "values": values})
     return resources
 
