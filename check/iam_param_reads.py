@@ -324,7 +324,7 @@ def module_states(module):
 
 
 def unset_fields(module):
-    source = "\n".join(f.read_text() for f in sorted(module.glob("*.tf")))
+    source = "\n".join(f.read_text() for f in sorted([*module.rglob("*.tf"), *module.rglob("*.tf.json")]) if f.is_file())
     return tuple(k for k in ROLE_SETS if not re.search(rf"\b{k}\b", source))
 
 
