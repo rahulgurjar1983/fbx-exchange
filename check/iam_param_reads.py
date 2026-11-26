@@ -185,6 +185,80 @@ def role_documents(state, role):
     return docs
 
 
+def judge_role(name, docs):
+    own = MAY_READ.get(name)
+    wrong = []
+    for action in READS:
+        wrong += leaks(docs, action, own)
+    for action in LISTS:
+        wrong += leaks(docs, action, None)
+    if own:
+        got = decide(docs, "ssm:GetParameter", own)
+        if got != "allowed":
+            wrong.append(f"ssm:GetParameter on {own} is {got}, not allowed")
+        for action in READS[2:]:
+            if decide(docs, action, own) == "allowed":
+                wrong.append(f"{action} on {own} is allowed")
+    return wrong
+
+
+def module_sets(states, name):
+    sets = []
+    for state in states:
+        resources = [r for r in state["resources"] if r.get("mode") == "managed"]
+        roles = [r for r in resources if r["type"] == "aws_iam_role" and r["values"].get("name") == name]
+        if len(roles) != 1:
+            continue
+        values = roles[0]["values"]
+        keys = {values.get("name"), values.get("id"), values.get("arn")} - {None}
+        inline = {r["values"].get("name"): r["values"].get("policy") for r in resources if r["type"] == "aws_iam_role_policy" and r["values"].get("role") in keys}
+        inline |= {b.get("name"): b.get("policy") for b in values.get("inline_policy") or [] if b.get("policy")}
+        attached = {r["values"].get("policy_arn") for r in resources if r["type"] == "aws_iam_role_policy_attachment" and r["values"].get("role") in keys}
+        attached |= set(values.get("managed_policy_arns") or [])
+        if UNKNOWN in attached or UNKNOWN in inline.values() or None in inline:
+            continue
+        found = (sorted(attached), {n: json.loads(d) for n, d in inline.items()})
+        if found not in sets:
+            sets.append(found)
+    return sets
+
+
+def live_role(name, states):
+    expected = module_sets(states, name)
+    if not expected:
+        print(f"FAIL T.4b live-role {name}: the module's terraform test states hold no role {name} whose policies are all known")
+        return False
+    role = json.loads(aws("iam", "get-role", "--role-name", name, "--output", "json"))["Role"]
+    attached = sorted(p["PolicyArn"] for p in json.loads(aws("iam", "list-attached-role-policies", "--role-name", name, "--output", "json"))["AttachedPolicies"])
+    names = json.loads(aws("iam", "list-role-policies", "--role-name", name, "--output", "json"))["PolicyNames"]
+    inline = {n: json.loads(aws("iam", "get-role-policy", "--role-name", name, "--policy-name", n, "--output", "json"))["PolicyDocument"] for n in names}
+    problems = []
+    if role.get("PermissionsBoundary"):
+        problems.append(f"it has a permissions boundary ({role['PermissionsBoundary'].get('PermissionsBoundaryArn')}), which this check does not model")
+    if (attached, inline) not in expected:
+        want = expected[0]
+        problems.append(f"the deployed policy set differs from the module's: attached {attached}, the module {want[0]}; inline {sorted(inline)}, the module {sorted(want[1])}"
+                        f"{'' if sorted(inline) != sorted(want[1]) else '; documents that differ: ' + ', '.join(n for n in sorted(inline) if inline[n] != want[1][n])}")
+    docs = [(f"live inline {n}", d) for n, d in sorted(inline.items())]
+    for arn in attached:
+        pin = pinned(arn)
+        if pin is None:
+            problems.append(f"it attaches {arn}, which has no pinned copy in {PINS.relative_to(ROOT)}")
+            continue
+        docs.append((f"live {arn} {pin['version_id']}", pin["document"]))
+    try:
+        problems += judge_role(name, docs)
+    except CannotJudge as e:
+        problems.append(f"cannot judge: {e}")
+    sources = ", ".join(s for s, _ in docs) or "no policy"
+    if problems:
+        print(f"FAIL T.4b live-role {name} ({sources}): {'; '.join(problems)}")
+        return False
+    own = MAY_READ.get(name)
+    print(f"PASS T.4b live-role {name}: the deployed role's policies are the module's ({sources}), no permissions boundary; {'reads ' + own + ' alone' if own else 'reads no parameter'}")
+    return True
+
+
 def judge_state(state):
     passed, failed = [], []
     resources = [r for r in state["resources"] if r.get("mode") == "managed"]
@@ -207,18 +281,7 @@ def judge_state(state):
         own = MAY_READ.get(name)
         try:
             docs = role_documents(state, role)
-            wrong = []
-            for action in READS:
-                wrong += leaks(docs, action, own)
-            for action in LISTS:
-                wrong += leaks(docs, action, None)
-            if own:
-                got = decide(docs, "ssm:GetParameter", own)
-                if got != "allowed":
-                    wrong.append(f"ssm:GetParameter on {own} is {got}, not allowed")
-                for action in READS[2:]:
-                    if decide(docs, action, own) == "allowed":
-                        wrong.append(f"{action} on {own} is allowed")
+            wrong = judge_role(name, docs)
         except CannotJudge as e:
             failed.append(f"{name}: cannot judge: {e}")
             continue
@@ -293,13 +356,17 @@ def live():
 def main():
     parser = argparse.ArgumentParser(description="T.4b (plan 1zb): every role's whole policy set, managed policies by their pinned documents, reads only the parameter it may.")
     parser.add_argument("--live", action="store_true", help="first prove each pinned managed policy is AWS's default version (read-only calls)")
+    parser.add_argument("--live-role", action="append", default=[], metavar="NAME",
+                        help="also judge the deployed role NAME (read-only get-role, list-attached-role-policies, list-role-policies, get-role-policy): its policies must be the module's; implies --live")
     parser.add_argument("modules", nargs="+")
     args = parser.parse_args()
-    if args.live:
+    if args.live or args.live_role:
         live()
     failed_any = False
+    every = []
     for module in args.modules:
         states = module_states(Path(module).resolve())
+        every += states
         if not states:
             sys.exit(f"FAIL T.4b: terraform test in {module} gave no state")
         lines, failed = set(), set()
@@ -313,6 +380,9 @@ def main():
             failed_any = True
         else:
             print(f"PASS T.4b {module}: {len(states)} terraform test states; " + "; ".join(sorted(lines)))
+    for name in args.live_role:
+        if not live_role(name, every):
+            failed_any = True
     sys.exit(1 if failed_any else 0)
 
 
