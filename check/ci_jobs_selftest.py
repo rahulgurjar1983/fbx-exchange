@@ -16,16 +16,16 @@ defaults:
     shell: {SHELL}
 jobs:
   check:
-    runs-on: [self-hosted, fbx-heavy]
+    runs-on: [self-hosted, dl380]
     steps:
       - uses: actions/checkout@{PIN}
       - run: true
 """
 
 PLANTS = {
-    "a hosted runner": GOOD.replace("[self-hosted, fbx-heavy]", "ubuntu-24.04"),
-    "the fleet without its label": GOOD.replace("[self-hosted, fbx-heavy]", "[self-hosted]"),
-    "no runs-on": GOOD.replace("    runs-on: [self-hosted, fbx-heavy]\n", ""),
+    "a hosted runner": GOOD.replace("[self-hosted, dl380]", "ubuntu-24.04"),
+    "the fleet without its label": GOOD.replace("[self-hosted, dl380]", "[self-hosted]"),
+    "no runs-on": GOOD.replace("    runs-on: [self-hosted, dl380]\n", ""),
     "setup-python": GOOD + f"      - uses: actions/setup-python@{PIN}\n",
     "setup-go": GOOD + f"      - uses: actions/setup-go@{PIN}\n",
     "actions/cache": GOOD + f"      - uses: actions/cache@{PIN}\n",
@@ -110,7 +110,7 @@ def main():
         if good_tree.returncode != 0:
             fails += 1
             print(f"FAIL a fleet tree with pinned images and a clean composite action is refused: {good_tree.stdout}{good_tree.stderr}")
-        hidden = run_tree(GOOD.replace("[self-hosted, fbx-heavy]", "ubuntu-24.04"), None, "yaml", tmp)
+        hidden = run_tree(GOOD.replace("[self-hosted, dl380]", "ubuntu-24.04"), None, "yaml", tmp)
         if hidden.returncode == 0:
             fails += 1
             print("FAIL a hosted job in a .yaml workflow is taken")
