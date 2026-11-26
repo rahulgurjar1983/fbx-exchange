@@ -22,6 +22,7 @@ env:
 
 jobs:
   daily-audit:
+    if: github.ref == 'refs/heads/main'
     runs-on: [self-hosted, dl380]
     timeout-minutes: 30
     outputs:
@@ -56,7 +57,7 @@ jobs:
 
   daily-audit-file:
     needs: daily-audit
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
     runs-on: [self-hosted, dl380]
     timeout-minutes: 10
     permissions:

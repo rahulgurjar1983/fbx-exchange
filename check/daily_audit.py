@@ -31,6 +31,12 @@ def need_env(name):
     return value
 
 
+def need_main():
+    ref = os.environ.get("GITHUB_REF", "")
+    if ref != "refs/heads/main":
+        raise Hard(f"GITHUB_REF is {ref!r}, not refs/heads/main: the daily audit files only for main")
+
+
 def cargo(args):
     try:
         return subprocess.run(["cargo", *args], capture_output=True, text=True)
@@ -125,6 +131,7 @@ def deny_findings(stderr, findings):
 
 
 def scan(out):
+    need_main()
     audit_version = need_env("CARGO_AUDIT_VERSION")
     deny_version = need_env("CARGO_DENY_VERSION")
     commit = checked(HEX40, need_env("GITHUB_SHA"), "commit")
@@ -234,26 +241,34 @@ class GitHub:
         except (urllib.error.URLError, OSError, ValueError) as e:
             raise Hard(f"GitHub could not be asked {method} {path}: {type(e).__name__}") from e
 
-    def open_issues(self):
-        url = f"{self.api}/repos/{self.repo}/issues?state=open&per_page=100"
+    def issues(self):
+        url = f"{self.api}/repos/{self.repo}/issues?state=all&per_page=100"
         found = {}
         while url:
             page, link = self.call("GET", url)
             for issue in page:
                 if "pull_request" not in issue:
-                    found.setdefault(issue["title"], []).append(issue["number"])
+                    found.setdefault(issue["title"], []).append((issue["number"], issue["state"]))
             url = next((m.group(1) for m in re.finditer(r'<([^>]+)>;\s*rel="next"', link)), None)
-        return {title: min(numbers) for title, numbers in found.items()}
+        return found
 
     def report(self, existing, key, body):
         title = PREFIX + key
-        number = existing.get(title)
-        if number is None:
+        seen = existing.get(title, [])
+        opened = [n for n, state in seen if state == "open"]
+        closed = [n for n, state in seen if state != "open"]
+        if opened:
+            number = min(opened)
+        elif closed:
+            number = max(closed)
+            self.call("PATCH", f"{self.api}/repos/{self.repo}/issues/{number}", {"state": "open"})
+            print(f"reopened #{number}: {title}")
+        else:
             made, _ = self.call("POST", f"{self.api}/repos/{self.repo}/issues", {"title": title, "body": body})
             print(f"opened #{made['number']}: {title}")
-        else:
-            self.call("POST", f"{self.api}/repos/{self.repo}/issues/{number}/comments", {"body": "Found again.\n\n" + body})
-            print(f"commented on #{number}: {title}")
+            return
+        self.call("POST", f"{self.api}/repos/{self.repo}/issues/{number}/comments", {"body": "Found again.\n\n" + body})
+        print(f"commented on #{number}: {title}")
 
 
 def facts(o, run):
@@ -262,6 +277,7 @@ def facts(o, run):
 
 
 def file():
+    need_main()
     gh = GitHub()
     run = f"{need_env('GITHUB_SERVER_URL').rstrip('/')}/{gh.repo}/actions/runs/{need_env('GITHUB_RUN_ID')}"
     text = os.environ.get("FBX_AUDIT_OUTCOME", "")
@@ -284,7 +300,7 @@ def file():
                 *facts(o, run),
             ])))
         for f in o["findings"]:
-            advisory = [f"- Advisory: {f['key']}, https://rustsec.org/advisories/{f['key']}"] if ID.fullmatch(f["key"]) else [f"- Finding: {f['key']}"]
+            advisory = [f"- Advisory: {f['key']}, https://rustsec.org/advisories/{f['key']}"] if f["key"].startswith("RUSTSEC-") else [f"- Advisory: {f['key']}"] if ID.fullmatch(f["key"]) else [f"- Finding: {f['key']}"]
             reports.append((f["key"], "\n".join([
                 f"The daily audit found {f['key']} on the default branch.",
                 "",
@@ -298,7 +314,7 @@ def file():
     if not reports:
         print("PASS: nothing to file")
         return 0
-    existing = gh.open_issues()
+    existing = gh.issues()
     for key, body in reports:
         gh.report(existing, key, body)
     print(f"PASS: filed {len(reports)} report(s)")
