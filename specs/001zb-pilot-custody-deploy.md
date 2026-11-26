@@ -92,7 +92,16 @@ simulator library python explicit deny NotResource" found AWS's `simulate-princi
 `offline_eval`, which calls itself simplistic; no Python evaluator. So T.4b's evaluator is
 hand-rolled and small: `Allow`/`Deny`, `Action`/`NotAction`, `Resource`/`NotResource` with `*` and
 `?`, deny wins, and any matching statement with a `Condition` is a refusal ("cannot judge"), never
-a guess. "EC2 security group rule description allowed characters" found EC2's own set (fact 29); no
+a guess. Review round 1 (findings 2, 3): the evaluator reasons over patterns, not sample ARNs:
+every Allow of a parameter-read action must have its resource patterns, after explicit Denies,
+inside the role's own parameter ARN; a NotAction or NotResource Allow on these actions, a Deny
+it cannot prove covers an Allow, or a matching `Condition` fails closed. **Limits:** offline it
+judges the policies in the module's `terraform test` state and the pinned managed policies;
+`--live-role <name>` at W1 (read-only `list-attached-role-policies`, `list-role-policies`,
+`get-role-policy`, `get-role`) fails if the deployed role's set differs from that and judges the
+live set with the same code, and fails on any permissions boundary. Out of scope, stated:
+SCPs (single account, no organization policy applies to it) and resource policies (SSM
+parameters have none). "EC2 security group rule description allowed characters" found EC2's own set (fact 29); no
 linter checks it, so the description check is a short scan. The S-1 sampler is sysstat, already on
 the image (fact 32), not new code; only its judge is ours.
 
@@ -202,6 +211,8 @@ An hourly timer runs `node_measure.py` into `/var/log/fbx-node-testnet4/measure.
   the window is the **3 h before W0** (10,800 s, so the hourly line lands in it two or three times
   and "rising" has two points), every rule as above with that start. After W11, M.1 is
   `--since <W0>`, unchanged. `--since` and `--baseline` are one or the other, never both.
+  Review round 1 (finding 5): the baseline window **ends at W0**: the log read stops at W0, lines
+  after W0 are not counted, and the last gap is judged against W0, not against now.
 
 ## 5. The custody service
 
@@ -220,6 +231,13 @@ commit into a fresh detached worktree under `mktemp -d`, builds it with fbx-cust
 `Dockerfile`, pushes `fbx-custody:<commit>` to the new `IMMUTABLE` repository `fbx-custody` in
 us-east-1 (a tag already there is not pushed again) and prints the digest from `describe-images`,
 the only image value the play takes; an answer that is not `sha256:` and 64 hex digits fails.
+Review round 1 (finding 1): the checkout must be fbx-custody (its `origin` is
+`github.com/rahulgurjar1983/fbx-custody`), clean, and the commit on its `origin/main` (the
+operator fetches first; the script does not). The image carries the label
+`org.opencontainers.image.revision=<commit>`. A tag already in ECR is accepted only when the
+pulled image's revision label is that commit and its digest is the one `describe-images` gives;
+otherwise the script refuses, never overwrites, never prints it. `deploy/aws/push-images.sh` has
+the same hole (an existing tag is taken as is); it is reported, not changed here.
 
 **Settings** (`/etc/fbx-custody/service.env`, root 0644, no secret): `FBX_CUSTODY_JOURNAL` (the
 launch hash from `GET journal`); `FBX_CUSTODY_INTERNAL_URL=https://172.31.33.120:9443`;
@@ -641,7 +659,9 @@ failing check then its code:
 **Inputs (build 4, finding 6).** `~/.config/fbx/pilot-cert.tfvars` exists (empty before W9;
 `wallet_birth_height` from W9); `~/.config/fbx/pilot-cert-ssh.pub` gives `ssh_public_key` (`tf.sh`
 sets it); `cert_custody_ami` has its default. No other variable lacks a default, and
-`check/runbook_tfvars.py` keeps it so. `tf.sh` runs `plan` and `apply` with `-input=false`. `deploy/pilot-cert/rollout.sh
+`check/runbook_tfvars.py` keeps it so. `tf.sh` runs `plan` and `apply` with `-input=false`, and
+refuses a caller argument that names `-input` (review round 1, finding 7; `pilot-tf.sh` too, and
+`deploy/pilot/tf.sh` passes `-input=false` the same way). `deploy/pilot-cert/rollout.sh
 <rollout id> <step>` follows plan 1x's code-review rules:
 - **Journal first.** Before each write it appends to `~/.config/fbx/pilot-cert-rollout-<id>.jsonl`
   (0600, no secrets) the **prior state** of every object the step may touch: absent, or present.
@@ -795,7 +815,11 @@ inbound traffic has no charge (no NAT gateway in this path).
    fails on any interval but 5 s, a gap over 15 s (a sadc restart included), a `memory.avail`
    under 300 MiB, any `pswpin` above 0, the mount missing from a sample or above 60% in the last,
    an OOM line (`Out of memory` or `oom-kill`) in the kernel log, or no samples. `vmstat 1` and
-   the 10-minute `df`/`du` are replaced by these samples (swap-in is `pswpin`; `df` is `%fsused`
+   the 10-minute `df`/`du` are replaced by these samples. Review round 1 (finding 4): the judge also
+   takes `--sync-start` and `--sync-end` (the tip reached, from the node's measure line), and fails
+   unless the samples run from at or before the start to at least an hour after the end with no
+   gap, and the kernel log's first and last lines lie at or before the start and at or after that
+   hour (swap-in is `pswpin`; `df` is `%fsused`
    every 5 s). Stays by hand: the CPU credit balance (`AWS/EC2` `CPUCreditBalance`, read-only),
    the sync's time and bytes. A miss stops W5. The owner then decides on a 4 GiB type (`t3.medium`, US$0.0416/h, fact 10) or a larger volume,
    and sections 3 and 7 are amended from the log.
