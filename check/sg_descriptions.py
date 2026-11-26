@@ -7,7 +7,8 @@ KINDS = ("aws_security_group", "aws_default_security_group", "aws_security_group
          "aws_vpc_security_group_egress_rule")
 ALLOWED = re.compile(r"[a-zA-Z0-9 ._\-:/()#,@\[\]+=&;{}!$*]*")
 LIMIT = 255
-RESOURCE = re.compile(r'^resource\s+"([a-z0-9_]+)"\s+"([A-Za-z0-9_-]+)"\s*\{\s*$')
+RESOURCE = re.compile(r'^\s*resource\s+"([a-z0-9_]+)"\s+"([A-Za-z0-9_-]+)"\s*\{(.*)$')
+DECLARED = re.compile(r'resource\s*"(' + "|".join(KINDS) + r')"')
 BLOCK = re.compile(r"^\s*([a-z_]+)\s*\{\s*$")
 DESCRIPTION = re.compile(r"^\s*description\s*=\s*(.*?)\s*$")
 LITERAL = re.compile(r'"((?:[^"\\]|\\.)*)"')
@@ -27,6 +28,20 @@ def depth_change(line):
         elif not quoted and c == "}":
             change -= 1
     return change
+
+
+def uncommented(line):
+    quoted, escaped = False, False
+    for i, c in enumerate(line):
+        if escaped:
+            escaped = False
+        elif c == "\\":
+            escaped = True
+        elif c == '"':
+            quoted = not quoted
+        elif not quoted and (c == "#" or line.startswith("//", i)):
+            return line[:i].rstrip()
+    return line
 
 
 def judge(value):
@@ -55,11 +70,16 @@ def scan(base):
             shown = path.relative_to(ROOT)
         except ValueError:
             shown = path
-        resource, depth, nested = None, 0, []
-        for line in path.read_text().splitlines():
+        resource, depth, nested, parsed = None, 0, [], 0
+        text = path.read_text()
+        for line in (uncommented(raw) for raw in text.splitlines()):
             if resource is None:
                 m = RESOURCE.match(line)
                 if m and m.group(1) in KINDS:
+                    parsed += 1
+                    if m.group(3).strip():
+                        refused.append(f"{shown} {m.group(1)}.{m.group(2)}: a one-line block, which this scan does not read; write it over lines")
+                        continue
                     resource, depth, nested = f"{m.group(1)}.{m.group(2)}", 1, []
                 continue
             if depth == 1 and not nested and (d := DESCRIPTION.match(line)):
@@ -80,6 +100,9 @@ def scan(base):
             depth += change
             if depth <= 0:
                 resource = None
+        declared = len(DECLARED.findall(text))
+        if declared != parsed:
+            refused.append(f"{shown}: {declared} security group or rule declarations, {parsed} read; the scan cannot judge the rest")
     return found, refused
 
 
