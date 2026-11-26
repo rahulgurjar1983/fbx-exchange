@@ -228,7 +228,7 @@ names="$(sed -n 's/^terraform-env //p' "$fake/log" | sort -u)"
 [ "$names" = "AWS_PROFILE HOME PATH TF_DATA_DIR TF_VAR_ssh_public_key " ] || { cat "$fake/log"; echo "FAIL: terraform ran with the environment '$names', not AWS_PROFILE HOME PATH TF_DATA_DIR TF_VAR_ssh_public_key alone" >&2; exit 1; }
 for extra in "apply -auto-approve" "apply other.plan" "apply -destroy other.plan" "show other.plan" "plan -out=elsewhere" "plan -target=aws_instance.cert_custody" "plan -destroy -detailed-exitcode -refresh=false" \
   "destroy" "import aws_instance.cert_custody i-011bee10bcf21df2a" "state mv aws_instance.cert_custody aws_instance.other" "state rm aws_ebs_volume.data" "state push x" "state pull" \
-  "taint aws_instance.cert_custody" "untaint aws_instance.cert_custody" "refresh" "console" "workspace new other" "force-unlock 1" "output -raw a b" "state show" "init -upgrade" "version" ""; do
+  "plan -input=true" "plan -detailed-exitcode -input=true" "apply -input=true" "plan -destroy -input=true" "taint aws_instance.cert_custody" "untaint aws_instance.cert_custody" "refresh" "console" "workspace new other" "force-unlock 1" "output -raw a b" "state show" "init -upgrade" "version" ""; do
   : > "$fake/log"
   read -r -a words <<<"$extra"
   if as 688090942172 bash "$cert/tf.sh" "${words[@]}" 2>/dev/null; then echo "FAIL: tf.sh $extra exited 0" >&2; exit 1; fi

@@ -179,11 +179,11 @@ for want in "plan -input=false -var-file=$fake/config/pilot.tfvars -out=$fake/co
   grep -qxF "terraform data=$fake/config/pilot-records-terraform umask=0077 -chdir=$copy/terraform/pilot $want" "$fake/log" \
     || { cat "$fake/log"; echo "FAIL: pilot-tf.sh did not run terraform $want" >&2; exit 1; }
 done
-for extra in "apply -auto-approve" "apply -json" "apply other.plan" "show other.plan" "show -json other.plan" "plan -out=elsewhere"; do
+for extra in "apply -auto-approve" "apply -json" "apply other.plan" "show other.plan" "show -json other.plan" "plan -out=elsewhere" "plan -input=true" "plan -detailed-exitcode -input=true" "plan -input" "destroy -input=true" "destroy -input" "state list -input=true"; do
   : > "$fake/log"
   read -r -a words <<<"$extra"
   if "${wrapper[@]}" "${words[@]}" 2>/dev/null; then echo "FAIL: pilot-tf.sh $extra exited 0" >&2; exit 1; fi
-  if grep -q "^terraform .* -chdir=$copy/terraform/pilot \(apply\|show\|plan\) " "$fake/log"; then cat "$fake/log"; echo "FAIL: pilot-tf.sh $extra reached terraform" >&2; exit 1; fi
+  if grep -q "^terraform .* -chdir=$copy/terraform/pilot \(apply\|show\|plan\|destroy\|state\) " "$fake/log"; then cat "$fake/log"; echo "FAIL: pilot-tf.sh $extra reached terraform" >&2; exit 1; fi
 done
 real_tf="$(command -v terraform)"
 mkdir -p "$fake/toy" "$fake/shim"

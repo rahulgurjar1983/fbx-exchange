@@ -171,11 +171,11 @@ init="$(grep '^terraform ' "$fake/log" | grep ' init ')"
 if [ "$(grep -c . <<<"$init")" != 3 ] || grep -qv "data=$fake/config/pilot-node-terraform umask=0077 -chdir=$module init -input=false -reconfigure -backend-config=bucket=fbx-pilot-tfstate-688090942172\$" <<<"$init"; then
   cat "$fake/log"; echo "FAIL: tf.sh did not initialise the pilot state bucket, owner-only, with its data in the config directory" >&2; exit 1
 fi
-for want in "plan -var-file=$fake/config/pilot-node.tfvars -out=$fake/config/pilot-node.plan" "apply $fake/config/pilot-node.plan" "show -json $fake/config/pilot-node.plan"; do
+for want in "plan -input=false -var-file=$fake/config/pilot-node.tfvars -out=$fake/config/pilot-node.plan" "apply -input=false $fake/config/pilot-node.plan" "show -json $fake/config/pilot-node.plan"; do
   grep -qxF "terraform data=$fake/config/pilot-node-terraform umask=0077 -chdir=$module $want" "$fake/log" \
     || { cat "$fake/log"; echo "FAIL: tf.sh did not run terraform $want" >&2; exit 1; }
 done
-for extra in "apply -auto-approve" "apply other.plan" "show other.plan" "plan -out=elsewhere" "destroy"; do
+for extra in "apply -auto-approve" "apply other.plan" "show other.plan" "plan -out=elsewhere" "destroy" "plan -input=true" "plan -detailed-exitcode -input=true" "plan -input" "state list -input=true"; do
   : > "$fake/log"
   read -r -a words <<<"$extra"
   if as 688090942172 bash "$pilot/tf.sh" "${words[@]}" 2>/dev/null; then echo "FAIL: tf.sh $extra exited 0" >&2; exit 1; fi
