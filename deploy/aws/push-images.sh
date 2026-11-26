@@ -17,6 +17,11 @@ case "${2:-try}" in
 esac
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 commit="$(git -C "$root" rev-parse --verify "$commit^{commit}")"
+origin="$(git -C "$root" remote get-url origin 2>/dev/null)" || origin=""
+[[ "$origin" =~ ^(https://github\.com/|git@github\.com:|ssh://git@github\.com/)rahulgurjar1983/fbx-exchange(\.git)?$ ]] || { echo "$root's origin is '$origin', not fbx-exchange (github.com/rahulgurjar1983/fbx-exchange)" >&2; exit 1; }
+dirty="$(git -C "$root" status --porcelain --untracked-files=normal)"
+[ -z "$dirty" ] || { echo "$root is not clean; commit or remove: $(head -n 3 <<<"$dirty" | tr '\n' ' ')" >&2; exit 1; }
+git -C "$root" merge-base --is-ancestor "$commit" refs/remotes/origin/main 2>/dev/null || { echo "$commit is not on $root's origin/main; fetch first, and push only what main holds" >&2; exit 1; }
 registry="$account.dkr.ecr.$region.amazonaws.com"
 work="$(mktemp -d)"
 cleanup() {
