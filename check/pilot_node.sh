@@ -25,6 +25,8 @@ runs="$(grep -c '^  run "[a-z0-9_]*"\.\.\. pass$' <<<"$log" || true)"
 [ "$declared" -gt 0 ] && [ "$runs" = "$declared" ] || { echo "FAIL: terraform test passed $runs of $declared declared runs" >&2; exit 1; }
 echo "PASS: terraform test, every one of $runs runs passed offline on mock providers"
 
+python3 -I "$root/check/iam_param_reads.py" "$module"
+
 rendered="$(mktemp -d)"
 trap 'rm -rf "$rendered"' EXIT
 ANSIBLE_LOCALHOST_WARNING=False ANSIBLE_INVENTORY_UNPARSED_WARNING=False ansible localhost -i localhost, -c local -m ansible.builtin.template \
