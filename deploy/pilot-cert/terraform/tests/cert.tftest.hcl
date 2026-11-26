@@ -171,23 +171,29 @@ run "cert_role_pulls_only_fbx_custody_and_reads_only_its_passphrase" {
   assert {
     condition = [
       for statement in jsondecode(aws_iam_role_policy.cert_custody.policy).Statement : {
-        actions      = toset(flatten([statement.Action]))
+        actions      = toset(flatten([try(statement.Action, [])]))
         resource     = try(flatten([statement.Resource]), null)
         not_resource = try(flatten([statement.NotResource]), null)
+        not_action   = try(statement.NotAction, null)
+        condition    = try(statement.Condition, null)
       } if statement.Effect == "Deny"
       ] == [
       {
         actions      = toset(["ssm:GetParameter", "ssm:GetParameters", "ssm:GetParametersByPath", "ssm:GetParameterHistory"])
         resource     = null
         not_resource = ["arn:aws:ssm:us-east-1:688090942172:parameter/fbx-pilot/cert/testnet4-wallet-passphrase"]
+        not_action   = null
+        condition    = null
       },
       {
         actions      = toset(["ssm:DescribeParameters"])
         resource     = ["*"]
         not_resource = null
+        not_action   = null
+        condition    = null
       },
     ]
-    error_message = "the certification custody role lacks plan 1zb build 4's deny: every parameter read but its passphrase's, and DescribeParameters, against AmazonSSMManagedInstanceCore's ssm:GetParameter on *."
+    error_message = "the certification custody role lacks plan 1zb build 4's deny: every parameter read but its passphrase's, and DescribeParameters, with no NotAction or Condition, against AmazonSSMManagedInstanceCore's ssm:GetParameter on *."
   }
   assert {
     condition = alltrue([

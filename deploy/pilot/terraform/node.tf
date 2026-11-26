@@ -62,6 +62,28 @@ resource "aws_iam_role_policy" "node_metrics" {
   })
 }
 
+resource "aws_iam_role_policy" "no_parameter_reads" {
+  name = "fbx-pilot-node-no-parameter-reads"
+  role = aws_iam_role.custody.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Sid      = "NoParameter"
+        Effect   = "Deny"
+        Action   = ["ssm:GetParameter", "ssm:GetParameters", "ssm:GetParametersByPath", "ssm:GetParameterHistory"]
+        Resource = "*"
+      },
+      {
+        Sid      = "NoParameterList"
+        Effect   = "Deny"
+        Action   = "ssm:DescribeParameters"
+        Resource = "*"
+      },
+    ]
+  })
+}
+
 resource "aws_iam_instance_profile" "custody" {
   name = "fbx-pilot-custody"
   role = aws_iam_role.custody.name

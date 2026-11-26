@@ -459,7 +459,7 @@ row per check family.
 | T.1 | `cert_instance_is_t3a_small_standard_credits_no_ingress_in_the_exchange_subnet` | no module |
 | T.2 | `cert_data_volume_is_its_own_encrypted_gp3_in_the_same_zone` | no volume |
 | T.3 | `exchange_accepts_9443_only_from_the_cert_custody_group` | no rule |
-| T.4 | `cert_role_pulls_only_fbx_custody_and_reads_only_its_passphrase` (live at W1: `simulate-principal-policy` allowed on those two, denied on another repository and on `/fbx-pilot/hot/*`) | no grant |
+| T.4 | `cert_role_pulls_only_fbx_custody_and_reads_only_its_passphrase` (offline: the role's Deny statements are exactly the four parameter reads with `NotResource` the passphrase alone and `ssm:DescribeParameters` on `*`, with no `NotAction` and no `Condition`, so dropping any of the five actions fails even where the managed policy grants it nothing today (PR #209 review round 1); live at W1: `simulate-principal-policy` allowed on those two, denied on another repository and on `/fbx-pilot/hot/*`) | no grant |
 | T.5 | `page_alarm_ignores_missing_data_and_the_others_breach` | all breaching |
 | T.6 | `cert_plan_check_refuses_every_mainnet_id_and_an_unlisted_address` (recorded plans naming each mainnet id, and an update on a first apply) | no script |
 
