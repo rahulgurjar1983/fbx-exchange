@@ -758,7 +758,7 @@ async fn key(args: &[&str]) -> Result<(), String> {
             scope,
             ranges,
         } => {
-            let account = account.unwrap_or_else(|| rand::rng().random::<[u8; 16]>());
+            let account = account_or_new(account, || rand::rng().random());
             let (id, secret) = keys
                 .create_active(AccountId::new(u128::from_be_bytes(account)), scope, &ranges)
                 .await
@@ -784,6 +784,12 @@ async fn key(args: &[&str]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// The account a created key belongs to: `account` if given, else a new random id outside
+/// `ff`, the ledgers' prefix (spec 1b section 1).
+fn account_or_new(account: Option<[u8; 16]>, draw: impl FnMut() -> u128) -> [u8; 16] {
+    account.unwrap_or_else(|| fbx_api::keys::outside_ledgers(draw).to_be_bytes())
 }
 
 async fn install() -> Result<(), String> {
