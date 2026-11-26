@@ -54,6 +54,63 @@ PLANTS = {
     "a job-level working directory": GOOD.replace("    steps:\n", "    defaults:\n      run:\n        working-directory: crates\n    steps:\n"),
 }
 
+SCHEDULED = f"""
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: daily-audit
+  cancel-in-progress: false
+defaults:
+  run:
+    shell: {SHELL}
+jobs:
+  scan:
+    runs-on: [self-hosted, dl380]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@{PIN}
+      - run: true
+  file:
+    runs-on: [self-hosted, dl380]
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@{PIN}
+      - run: python3 -I check/daily_audit.py file
+"""
+
+SCHEDULED_PLANTS = {
+    "a pull request workflow on the DL380s": GOOD.replace("[self-hosted, fbx-heavy]", "[self-hosted, dl380]"),
+    "a scheduled workflow that also runs on push": SCHEDULED.replace("  workflow_dispatch:\n", "  workflow_dispatch:\n  push:\n"),
+    "a scheduled workflow on the fleet label": SCHEDULED.replace("[self-hosted, dl380]", "[self-hosted, fbx-heavy]"),
+    "a scheduled workflow on a hosted runner": SCHEDULED.replace("[self-hosted, dl380]", "ubuntu-24.04", 1),
+    "a scheduled workflow with no concurrency group": SCHEDULED.replace("concurrency:\n  group: daily-audit\n  cancel-in-progress: false\n", ""),
+    "a scheduled job with no timeout": SCHEDULED.replace("    timeout-minutes: 30\n", ""),
+    "a scheduled job with a timeout of zero": SCHEDULED.replace("timeout-minutes: 30", "timeout-minutes: 0"),
+    "a scheduled workflow with no top permissions": SCHEDULED.replace("permissions:\n  contents: read\nconcurrency", "concurrency"),
+    "a scheduled workflow with write at the top": SCHEDULED.replace("permissions:\n  contents: read\nconcurrency", "permissions:\n  contents: read\n  issues: write\nconcurrency"),
+    "a scheduled job asking for contents: write": SCHEDULED.replace("      contents: read\n      issues: write\n", "      contents: write\n      issues: write\n"),
+    "a scheduled job asking for pull requests": SCHEDULED.replace("      issues: write\n", "      issues: write\n      pull-requests: write\n"),
+    "a scheduled job with write-all": SCHEDULED.replace("    permissions:\n      contents: read\n      issues: write\n", "    permissions: write-all\n"),
+    "a schedule entry with a time zone": SCHEDULED.replace('    - cron: "17 3 * * *"\n', '    - cron: "17 3 * * *"\n      timezone: Asia/Kolkata\n'),
+    "a schedule with no entries": SCHEDULED.replace('  schedule:\n    - cron: "17 3 * * *"\n', "  schedule: []\n"),
+    "two filing jobs, each running only the filing line": SCHEDULED + SCHEDULED[SCHEDULED.index("  file:\n"):].replace("  file:\n", "  file-again:\n", 1),
+    "two jobs with issues: write": SCHEDULED.replace("    timeout-minutes: 30\n", "    timeout-minutes: 30\n    permissions:\n      issues: write\n"),
+    "the writer job also runs the clean-up": SCHEDULED + "      - run: check/ci_cleanup.sh\n",
+    "the writer job runs more than the filing line": SCHEDULED.replace("      - run: python3 -I check/daily_audit.py file\n", "      - run: python3 -I check/daily_audit.py file && cargo test\n"),
+    "the writer job uses another action": SCHEDULED + "      - uses: taiki-e/install-action@" + PIN + "\n",
+    "the writer job checks out an action by tag": SCHEDULED.replace("    steps:\n      - uses: actions/checkout@" + PIN + "\n      - run: python3", "    steps:\n      - uses: actions/checkout@v6\n      - run: python3"),
+    "the writer job in a container": SCHEDULED.replace("    timeout-minutes: 10\n", "    timeout-minutes: 10\n    container: alpine@sha256:" + "a" * 64 + "\n"),
+    "the writer job with a service": SCHEDULED.replace("    timeout-minutes: 10\n", "    timeout-minutes: 10\n    services:\n      db:\n        image: postgres@sha256:" + "b" * 64 + "\n"),
+    "a dispatch-only workflow on the DL380s": SCHEDULED.replace('  schedule:\n    - cron: "17 3 * * *"\n', ""),
+}
+
 COMPOSITE_GOOD = f"""
 runs:
   using: composite
@@ -110,6 +167,15 @@ def main():
         if good_tree.returncode != 0:
             fails += 1
             print(f"FAIL a fleet tree with pinned images and a clean composite action is refused: {good_tree.stdout}{good_tree.stderr}")
+        scheduled = run(SCHEDULED, tmp, "scheduled")
+        if scheduled.returncode != 0:
+            fails += 1
+            print(f"FAIL a scheduled workflow on the DL380s is refused: {scheduled.stdout}{scheduled.stderr}")
+        for i, (what, text) in enumerate(SCHEDULED_PLANTS.items()):
+            r = run(text, tmp, f"scheduled{i}")
+            if r.returncode == 0:
+                fails += 1
+                print(f"FAIL {what} is taken")
         hidden = run_tree(GOOD.replace("[self-hosted, fbx-heavy]", "ubuntu-24.04"), None, "yaml", tmp)
         if hidden.returncode == 0:
             fails += 1
@@ -121,8 +187,8 @@ def main():
                 print(f"FAIL {what} is taken")
     if fails:
         sys.exit(f"{fails} failed")
-    total = len(PLANTS) + len(COMPOSITE_PLANTS) + 1
-    print(f"PASS: the CI job check refuses {total} planted workflows and actions and passes two fleet trees")
+    total = len(PLANTS) + len(SCHEDULED_PLANTS) + len(COMPOSITE_PLANTS) + 1
+    print(f"PASS: the CI job check refuses {total} planted workflows and actions and passes two fleet trees and a scheduled DL380 workflow")
 
 
 if __name__ == "__main__":

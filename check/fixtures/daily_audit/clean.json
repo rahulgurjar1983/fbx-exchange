@@ -1,0 +1,74 @@
+{
+ "calls": [
+  {
+   "argv": [
+    "audit",
+    "--version"
+   ],
+   "exit": 0,
+   "stdout": "cargo-audit-audit 0.22.2\n",
+   "stderr": ""
+  },
+  {
+   "argv": [
+    "deny",
+    "--version"
+   ],
+   "exit": 0,
+   "stdout": "cargo-deny 0.20.2\n",
+   "stderr": ""
+  },
+  {
+   "argv": [
+    "audit",
+    "--json",
+    "--db",
+    "{tmp}/advisory-db",
+    "--file",
+    "{tmp}/empty.lock"
+   ],
+   "exit": 0,
+   "stdout": "{\"database\":{\"advisory-count\":1568,\"last-commit\":\"c9f6c91a44dbad9d71742329e9df061279f9c4be\",\"last-updated\":\"2026-11-26T09:08:07+01:00\"},\"lockfile\":{\"dependency-count\":0},\"settings\":{\"target_arch\":[],\"target_os\":[],\"severity\":null,\"ignore\":[],\"informational_warnings\":[\"unmaintained\",\"unsound\",\"notice\"]},\"vulnerabilities\":{\"found\":false,\"count\":0,\"list\":[]},\"warnings\":{}}\n",
+   "stderr": ""
+  },
+  {
+   "argv": [
+    "deny",
+    "--format",
+    "json",
+    "fetch",
+    "db",
+    "index"
+   ],
+   "exit": 0,
+   "stdout": "",
+   "stderr": ""
+  },
+  {
+   "argv": [
+    "audit",
+    "--json",
+    "--deny",
+    "warnings",
+    "--no-fetch",
+    "--db",
+    "{tmp}/advisory-db"
+   ],
+   "exit": 0,
+   "stdout": "{\"database\":{\"advisory-count\":1568,\"last-commit\":null,\"last-updated\":null},\"lockfile\":{\"dependency-count\":369},\"settings\":{\"target_arch\":[],\"target_os\":[],\"severity\":null,\"ignore\":[],\"informational_warnings\":[\"unmaintained\",\"unsound\",\"notice\"]},\"vulnerabilities\":{\"found\":false,\"count\":0,\"list\":[]},\"warnings\":{}}\n",
+   "stderr": ""
+  },
+  {
+   "argv": [
+    "deny",
+    "--format",
+    "json",
+    "--offline",
+    "check"
+   ],
+   "exit": 0,
+   "stdout": "",
+   "stderr": "{\"fields\":{\"advisories\":{\"errors\":0,\"helps\":0,\"notes\":0,\"warnings\":0},\"bans\":{\"errors\":0,\"helps\":0,\"notes\":8,\"warnings\":0},\"licenses\":{\"errors\":0,\"helps\":276,\"notes\":8,\"warnings\":0},\"sources\":{\"errors\":0,\"helps\":0,\"notes\":0,\"warnings\":0}},\"type\":\"summary\"}\n"
+  }
+ ]
+}

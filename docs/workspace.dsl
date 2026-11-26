@@ -107,9 +107,9 @@ workspace "fbx-exchange" "A frequent batch auction exchange: matching, API, reco
                     "compose" "chrony"
                 }
             }
-            ci = container "CI" "Format, lints, tests against real PostgreSQL and MinIO, spec checks, and the Docker smoke" "GitHub Actions" {
+            ci = container "CI" "Format, lints, tests against real PostgreSQL and MinIO, spec checks, and the Docker smoke on each push; the daily dependency audit on the DL380 runner, one issue per advisory" "GitHub Actions" {
                 properties {
-                    "ci" "check, docker-smoke"
+                    "ci" "check, docker-smoke, daily-audit, daily-audit-file"
                 }
                 testdb = component "fbx-test-db" "The tests' databases, each dropped when its test ends, so the test server's data fits in memory" "Rust" {
                     properties {

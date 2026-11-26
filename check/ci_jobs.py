@@ -10,6 +10,10 @@ except ImportError:
 
 ROOT = Path(__file__).resolve().parent.parent
 FLEET = ["self-hosted", "fbx-heavy"]
+SCHEDULED = ["self-hosted", "dl380"]
+SCHEDULED_TRIGGERS = {"schedule", "workflow_dispatch"}
+JOB_GRANTS = {("contents", "read"), ("issues", "write")}
+FILING_RUN = "python3 -I check/daily_audit.py file"
 SHA = re.compile(r"[0-9a-f]{40}")
 DIGEST = re.compile(r"@sha256:[0-9a-f]{64}")
 STEP_SHELL = "bash --noprofile --norc check/ci_step_shell.sh {0}"
@@ -77,6 +81,64 @@ def shell_problems(job, steps, where):
     return found
 
 
+def triggers(workflow):
+    on = workflow.get("on", workflow.get(True)) if isinstance(workflow, dict) else None
+    if isinstance(on, str):
+        return {on: None}
+    if isinstance(on, list):
+        return {str(t): None for t in on}
+    return on if isinstance(on, dict) else {}
+
+
+def writer_problems(job, where):
+    found = []
+    for key in ("container", "services"):
+        if key in job:
+            found.append(f"{where}: the job that files issues has a {key}")
+    for step in job.get("steps") or []:
+        if not isinstance(step, dict):
+            found.append(f"{where}: step {step!r} is not a mapping")
+            continue
+        uses = str(step.get("uses", ""))
+        if "uses" in step and uses.partition("@")[0] != "actions/checkout":
+            found.append(f"{where}: the job that files issues uses {uses}; only actions/checkout is allowed there")
+        if "run" in step and str(step["run"]).strip() != FILING_RUN:
+            found.append(f"{where}: the job that files issues runs {str(step['run']).strip()!r}; only {FILING_RUN!r} is allowed there")
+    return found
+
+
+def scheduled_problems(workflow, on, name):
+    found = []
+    entries = on.get("schedule")
+    if not isinstance(entries, list) or not entries:
+        found.append(f"{name}: a workflow on {SCHEDULED!r} needs a schedule")
+    else:
+        for entry in entries:
+            if not isinstance(entry, dict) or set(entry) != {"cron"} or not isinstance(entry["cron"], str):
+                found.append(f"{name}: schedule entry {entry!r} is not a cron line alone, which GitHub runs in UTC")
+    if workflow.get("permissions") != {"contents": "read"}:
+        found.append(f"{name}: top permissions are {workflow.get('permissions')!r}, not contents: read")
+    concurrency = workflow.get("concurrency")
+    group = concurrency.get("group") if isinstance(concurrency, dict) else concurrency
+    if not isinstance(group, str) or not group:
+        found.append(f"{name}: a scheduled workflow needs a concurrency group, so its runs queue")
+    writers = []
+    for job_id, job in (workflow.get("jobs") or {}).items():
+        where = f"{name} job {job_id}"
+        timeout = job.get("timeout-minutes") if isinstance(job, dict) else None
+        if not isinstance(timeout, int) or isinstance(timeout, bool) or timeout <= 0:
+            found.append(f"{where}: timeout-minutes is {timeout!r}, not a positive number")
+        grants = job.get("permissions") if isinstance(job, dict) else None
+        if grants is not None and (not isinstance(grants, dict) or not set(grants.items()) <= JOB_GRANTS):
+            found.append(f"{where}: permissions {grants!r} ask for more than contents: read and issues: write")
+        if isinstance(grants, dict) and grants.get("issues") == "write":
+            writers.append(job_id)
+            found += writer_problems(job, where)
+    if len(writers) > 1:
+        found.append(f"{name}: jobs {writers} all have issues: write; at most one job may file issues")
+    return found
+
+
 def workflow_problems(workflow, name):
     jobs = workflow.get("jobs") if isinstance(workflow, dict) else None
     if not isinstance(jobs, dict) or not jobs:
@@ -88,10 +150,15 @@ def workflow_problems(workflow, name):
     if "working-directory" in top:
         found.append(f"{name}: defaults.run.working-directory moves {STEP_SHELL!r} off the checkout")
     found += knob_problems(workflow, name)
+    on = triggers(workflow)
+    scheduled = bool(on) and set(on) <= SCHEDULED_TRIGGERS
+    labels = SCHEDULED if scheduled else FLEET
+    if scheduled:
+        found += scheduled_problems(workflow, on, name)
     for job_id, job in jobs.items():
         where = f"{name} job {job_id}"
-        if job.get("runs-on") != FLEET:
-            found.append(f"{where}: runs on {job.get('runs-on')!r}, not {FLEET!r}")
+        if job.get("runs-on") != labels:
+            found.append(f"{where}: runs on {job.get('runs-on')!r}, not {labels!r}")
         container = job.get("container")
         if container is not None:
             found += image_problems(container.get("image") if isinstance(container, dict) else container, f"{where} container")
@@ -147,7 +214,7 @@ def main():
     if fails:
         sys.exit(f"{len(fails)} failed")
     print(
-        f"PASS: every job in {len(workflows)} workflow file(s) runs on the fleet and every workflow run step in {STEP_SHELL!r}, and no step there or in "
+        f"PASS: every job in {len(workflows)} workflow file(s) runs on the fleet, or on {SCHEDULED!r} with a schedule, a queue, time limits and least permissions, and every workflow run step in {STEP_SHELL!r}, and no step there or in "
         f"{len(actions)} local action(s) uses a setup or cache action or an unpinned action, and every step, service and job image is pinned"
     )
 
