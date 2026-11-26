@@ -52,7 +52,8 @@ def main():
         return edit
 
     breaks = [
-        ("a 16 s gap", changed(stat(2, timestamp__time="07:17:45")), None, "gap"),
+        ("a 16 s gap", changed(lambda d: [stat(i, timestamp__time=f"07:17:{s}")(d) for i, s in ((2, 45), (3, 50))]), None, "gap of 16 s"),
+        ("a 15 s gap is the bound", changed(lambda d: [stat(i, timestamp__time=f"07:17:{s}")(d) for i, s in ((2, 44), (3, 49))]), None, None),
         ("299 MiB available", changed(stat(1, memory__avail=299 * 1024)), None, "MemAvailable"),
         ("a swap-in", changed(stat(3, **{"swap-pages__pswpin": 0.2})), None, "swap-in"),
         ("the data volume at 61% at the end", changed(lambda d: next(f for f in stats(d)[-1]["filesystems"] if f["mountpoint"] == MOUNT).update({"%fsused": 61.0})), None, "61"),
@@ -66,6 +67,10 @@ def main():
     ]
     for what, data, kernel, says in breaks:
         rc, said = judge(data, kernel if kernel is not None else KERNEL_QUIET)
+        if says is None:
+            if rc != 0:
+                problems.append(f"{what}: exit {rc} {said[-200:]!r}, not a PASS")
+            continue
         if rc == 0 or not said.startswith("FAIL S-1") or says not in said:
             problems.append(f"{what} gave exit {rc} {said[-200:]!r}, not a FAIL S-1 naming {says!r}")
     rc, said = judge(None, raw="not json")
@@ -78,7 +83,7 @@ def main():
     if problems:
         print(f"FAIL S-1 {NAME}: {'; '.join(problems)}")
         sys.exit(1)
-    print(f"PASS S-1 {NAME}: check/s1_gate.py passes sysstat 12.6.1's real 5 s recording (spike 29) and fails on: {', '.join(b[0] for b in breaks)}, "
+    print(f"PASS S-1 {NAME}: check/s1_gate.py passes sysstat 12.6.1's real 5 s recording (spike 29) and fails on: {', '.join(b[0] for b in breaks if b[3])} (and passes {', '.join(b[0] for b in breaks if not b[3])}), "
           f"a file that is not sadf's JSON, a mount no sample holds")
 
 
