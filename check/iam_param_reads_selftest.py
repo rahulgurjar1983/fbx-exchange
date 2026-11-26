@@ -214,6 +214,14 @@ def main():
             (source / "main.tf").write_text('resource "aws_iam_role" "r" {\n  name = "fbx-check-other"\n}\n')
             if m.unset_fields(source) != both:
                 problems.append(f"{UNSET_SET}: the source scan of a module naming neither field gave {m.unset_fields(source)}, not {both}")
+            (source / "role.tf.json").write_text(json.dumps({"resource": {"aws_iam_role": {"j": {"name": "fbx-check-json", "managed_policy_arns": "${var.arns}"}}}}))
+            if m.unset_fields(source) != ("inline_policy",):
+                problems.append(f"{UNSET_SET}: the source scan of a module naming managed_policy_arns only in role.tf.json gave {m.unset_fields(source)}, not ('inline_policy',)")
+            (source / "role.tf.json").unlink()
+            (source / "modules" / "role").mkdir(parents=True)
+            (source / "modules" / "role" / "main.tf").write_text('resource "aws_iam_role" "c" {\n  name = "fbx-check-child"\n  inline_policy {\n    name = "c"\n  }\n}\n')
+            if m.unset_fields(source) != ("managed_policy_arns",):
+                problems.append(f"{UNSET_SET}: the source scan of a module naming inline_policy only in a child directory's .tf gave {m.unset_fields(source)}, not ('managed_policy_arns',)")
 
     with tempfile.TemporaryDirectory() as tmp:
         fake = Path(tmp)
@@ -303,7 +311,7 @@ def main():
     print(f"PASS T.4b {UNKNOWN_SET}: a planned role whose inline_policy and managed_policy_arns are known only after apply cannot be judged offline and is left out of --live-role's comparison")
     print(f"PASS T.4b {UNSET_SET}: a planned role whose policy fields the module's source never names fails, named, with a bound inline policy or an attached "
           f"AmazonSSMManagedInstanceCore and no deny, and passes with only the module's deny-covered policies; a field the source names and the plan leaves unknown "
-          f"cannot be judged; the source scan of a module naming managed_policy_arns alone leaves it unknown")
+          f"cannot be judged; the source scan of a module naming managed_policy_arns alone leaves it unknown, named in a .tf.json file or a child directory's .tf too")
     print(f"PASS T.4b {SCOPE}: that pass says it judged only the module's own resources and that --live-role {ROLE} judges the deployed role; a role with its fields set does not")
     print(f"PASS T.4b {CONTAINED}: no sample ARNs: an Allow on parameter/secret, a deny with a narrow exception, ssm:* on a path, Resource * behind denies of the old probes' paths, "
           f"a deny behind a Condition each fail with a witness ARN; an Allow with NotResource or NotAction, and a deny it cannot prove covers an Allow, fail closed; a path allowed and denied passes")
