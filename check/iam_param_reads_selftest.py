@@ -18,6 +18,8 @@ case "$*" in
   "sts get-caller-identity --query Account --output text") echo "${FAKE_ACCOUNT:-688090942172}" ;;
   "iam get-policy --policy-arn arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore --query Policy.DefaultVersionId --output text") echo "$FAKE_VERSION" ;;
   "iam get-policy-version --policy-arn arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore --version-id "*" --query PolicyVersion.Document --output json") cat "$FAKE_DOCUMENT" ;;
+  "iam get-policy --policy-arn arn:aws:iam::aws:policy/"*" --query Policy.DefaultVersionId --output text") name="${4##*/}"; cat "$FAKE_PINS/$name.version" ;;
+  "iam get-policy-version --policy-arn arn:aws:iam::aws:policy/"*" --version-id "*" --query PolicyVersion.Document --output json") name="${4##*/}"; cat "$FAKE_PINS/$name.document" ;;
   *) echo "fake aws: unexpected $*" >&2; exit 2 ;;
 esac
 """
@@ -117,6 +119,10 @@ def main():
         fake = Path(tmp)
         (fake / "aws").write_text(FAKE_AWS)
         (fake / "aws").chmod(0o755)
+        for path in PIN.parent.glob("*.json"):
+            other_pin = json.loads(path.read_text())
+            (fake / f"{path.stem}.version").write_text(other_pin["version_id"] + "\n")
+            (fake / f"{path.stem}.document").write_text(json.dumps(other_pin["document"]))
         same = fake / "same.json"
         same.write_text(json.dumps(pin["document"]))
         other = fake / "other.json"
@@ -126,7 +132,7 @@ def main():
 
         def live(version, document, account="688090942172"):
             env = {"PATH": f"{fake}:{os.environ['PATH']}", "HOME": os.environ.get("HOME", "/"), "FAKE_VERSION": version, "FAKE_DOCUMENT": str(document),
-                   "FAKE_ACCOUNT": account}
+                   "FAKE_ACCOUNT": account, "FAKE_PINS": str(fake)}
             return subprocess.run([sys.executable, "-I", str(CHECK), "--live", str(MODULE)], capture_output=True, text=True, timeout=600, env=env, check=False)
 
         r = live("v2", same)
@@ -144,7 +150,7 @@ def main():
     print(f"PASS T.4b {NAME}: the module's terraform test state, with every policy bound to each role and the pinned AmazonSSMManagedInstanceCore v2, lets "
           f"{ROLE} read its passphrase alone; refused: no deny, a deny sparing the cert path or covering its own, a deny without GetParameters, a Condition, "
           f"a path grant, a policy variable, an unpinned managed policy, an inline_policy block, a foreign managed_policy_arns entry, an unknown IAM kind, "
-          f"a NotAction customer policy, the grant on another role; --live fails on a newer default version, another document or another account")
+          f"a NotAction customer policy, a policy bound to a role the state lacks; --live fails on a newer default version, another document or another account")
 
 
 if __name__ == "__main__":
