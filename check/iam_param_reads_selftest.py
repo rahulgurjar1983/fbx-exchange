@@ -15,6 +15,8 @@ CONTAINED = "param_reads_are_contained_by_pattern"
 PARAM = "arn:aws:ssm:us-east-1:688090942172:parameter"
 LIVE_ROLE = "live_role_is_the_module_role"
 UNKNOWN_SET = "an_unknown_policy_set_is_never_empty"
+UNSET_SET = "a_computed_policy_set_is_judged_by_the_policies_bound_to_the_role"
+SCOPE = "an_offline_pass_on_a_computed_policy_set_names_its_scope"
 ROLE = "fbx-pilot-cert-custody"
 RECORDED = ROOT / "check" / "fixtures" / "iam_live_role" / ROLE
 OWN = "arn:aws:ssm:us-east-1:688090942172:parameter/fbx-pilot/cert/testnet4-wallet-passphrase"
@@ -168,6 +170,50 @@ def main():
     passed, got = m.judge_state(clean)
     if got or not any(line.startswith("fbx-check-other: reads no parameter") for line in passed):
         problems.append(f"{CONTAINED}: an Allow on a path that a deny of the same path covers gave passes {passed} and failures {got}, not a pass")
+    if any("judged only the module's own resources" in line for line in passed):
+        problems.append(f"{SCOPE}: a role whose policy fields are set gave a pass naming the computed scope: {passed}")
+
+    def plan_of(role, *changes):
+        return {"resource_changes": [{"address": "aws_iam_role.r", "type": "aws_iam_role", "mode": "managed", "change": {
+            "actions": ["create"], "after": {"name": role}, "after_unknown": {"inline_policy": True, "managed_policy_arns": True, "arn": True, "id": True}}},
+            *({"address": a, "type": t, "mode": "managed", "change": {"actions": ["create"], "after": after, "after_unknown": {"id": True}}} for a, t, after in changes)]}
+
+    both = ("inline_policy", "managed_policy_arns")
+    grant = json.dumps({"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Action": "ssm:GetParameter", "Resource": f"{PARAM}/*"}]})
+    for what, change in (("a bound aws_iam_role_policy allowing ssm:GetParameter", ("aws_iam_role_policy.r", "aws_iam_role_policy", {"role": "fbx-check-other", "name": "r", "policy": grant})),
+                         ("a bound aws_iam_role_policy_attachment of AmazonSSMManagedInstanceCore", ("aws_iam_role_policy_attachment.r", "aws_iam_role_policy_attachment",
+                                                                                                    {"role": "fbx-check-other", "policy_arn": pin["arn"]}))):
+        passed, got = m.judge_state({"resources": m.planned(plan_of("fbx-check-other", change), both)})
+        if passed or not any(g.startswith("fbx-check-other (") and "ssm:GetParameter on" in g and "is allowed" in g for g in got):
+            problems.append(f"{UNSET_SET}: a planned role with both policy fields computed and {what}, no deny, gave passes {passed} and failures {got}, not a failure naming fbx-check-other")
+    own_policies = (("aws_iam_role_policy.cert_custody", "aws_iam_role_policy", {"role": ROLE, "name": "cert-custody", "policy": json.dumps(policy(state))}),
+                    ("aws_iam_role_policy_attachment.session_manager", "aws_iam_role_policy_attachment", {"role": ROLE, "policy_arn": pin["arn"]}))
+    passed, got = m.judge_state({"resources": m.planned(plan_of(ROLE, *own_policies), both)})
+    line = next((p for p in passed if p.startswith(f"{ROLE}: reads {OWN} alone")), None)
+    if got or line is None:
+        problems.append(f"{UNSET_SET}: a planned role with both policy fields computed and only the module's deny-covered policies gave passes {passed} and failures {got}, not a pass")
+    elif "judged only the module's own resources" not in line or f"--live-role {ROLE} judges the deployed role" not in line:
+        problems.append(f"{SCOPE}: the pass on a computed policy set reads {line!r}, without saying it judged only the module's own resources and that --live-role {ROLE} judges the deployed role")
+    for named in both:
+        passed, got = m.judge_state({"resources": m.planned(plan_of(ROLE, *own_policies), tuple(k for k in both if k != named))})
+        if passed or not any(g.startswith(f"{ROLE}: cannot judge") and f"{named} is known only after apply" in g for g in got):
+            problems.append(f"{UNSET_SET}: a planned role whose {named}, named by the module's source, is unknown gave passes {passed} and failures {got}, not 'cannot judge: ... {named} is known only after apply'")
+    if not callable(getattr(m, "unset_fields", None)):
+        problems.append(f"{UNSET_SET}: {CHECK.relative_to(ROOT)} has no unset_fields(module), the source scan module_states uses")
+    else:
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp)
+            (source / "main.tf").write_text('resource "aws_iam_role" "r" {\n  name                = "fbx-check-other"\n  managed_policy_arns = []\n}\n')
+            got = m.unset_fields(source)
+            if got != ("inline_policy",):
+                problems.append(f"{UNSET_SET}: the source scan of a module naming managed_policy_arns only gave {got}, not ('inline_policy',)")
+            values = m.planned(plan_of(ROLE), got)[0]["values"]
+            if values.get("managed_policy_arns") != m.UNKNOWN or values.get("inline_policy") != m.UNSET:
+                problems.append(f"{UNSET_SET}: with that scan a planned role's managed_policy_arns is {values.get('managed_policy_arns')!r} and inline_policy {values.get('inline_policy')!r}, "
+                                f"not unknown and computed")
+            (source / "main.tf").write_text('resource "aws_iam_role" "r" {\n  name = "fbx-check-other"\n}\n')
+            if m.unset_fields(source) != both:
+                problems.append(f"{UNSET_SET}: the source scan of a module naming neither field gave {m.unset_fields(source)}, not {both}")
 
     with tempfile.TemporaryDirectory() as tmp:
         fake = Path(tmp)
@@ -255,6 +301,10 @@ def main():
     print(f"PASS T.4b {LIVE_ROLE}: --live-role on the recorded IAM answers of {ROLE} (2026-11-26) fails: the rollout's role differs from the module and reads hot/*; "
           f"the module's own set passes; a permissions boundary, an extra attached or inline policy, no attached policy, a role the module lacks and another account each fail")
     print(f"PASS T.4b {UNKNOWN_SET}: a planned role whose inline_policy and managed_policy_arns are known only after apply cannot be judged offline and is left out of --live-role's comparison")
+    print(f"PASS T.4b {UNSET_SET}: a planned role whose policy fields the module's source never names fails, named, with a bound inline policy or an attached "
+          f"AmazonSSMManagedInstanceCore and no deny, and passes with only the module's deny-covered policies; a field the source names and the plan leaves unknown "
+          f"cannot be judged; the source scan of a module naming managed_policy_arns alone leaves it unknown")
+    print(f"PASS T.4b {SCOPE}: that pass says it judged only the module's own resources and that --live-role {ROLE} judges the deployed role; a role with its fields set does not")
     print(f"PASS T.4b {CONTAINED}: no sample ARNs: an Allow on parameter/secret, a deny with a narrow exception, ssm:* on a path, Resource * behind denies of the old probes' paths, "
           f"a deny behind a Condition each fail with a witness ARN; an Allow with NotResource or NotAction, and a deny it cannot prove covers an Allow, fail closed; a path allowed and denied passes")
 
