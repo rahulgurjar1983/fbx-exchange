@@ -8,7 +8,7 @@ KINDS = ("aws_security_group", "aws_default_security_group", "aws_security_group
 ALLOWED = re.compile(r"[a-zA-Z0-9 ._\-:/()#,@\[\]+=&;{}!$*]*")
 LIMIT = 255
 RESOURCE = re.compile(r'^\s*resource\s+"([a-z0-9_]+)"\s+"([A-Za-z0-9_-]+)"\s*\{(.*)$')
-DECLARED = re.compile(r'resource\s*"(' + "|".join(KINDS) + r')"')
+DECLARED = re.compile(r'resource\s*"?(' + "|".join(KINDS) + r')\b')
 BLOCK = re.compile(r"^\s*([a-z_]+)\s*\{\s*$")
 DESCRIPTION = re.compile(r"^\s*description\s*=\s*(.*?)\s*$")
 LITERAL = re.compile(r'"((?:[^"\\]|\\.)*)"')
