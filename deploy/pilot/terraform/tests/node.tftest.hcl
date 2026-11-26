@@ -179,6 +179,36 @@ run "the_custody_instance_reaches_out_only_through_session_manager_and_egress" {
     condition     = jsondecode(aws_iam_role.custody.assume_role_policy).Statement[0].Principal == { Service = "ec2.amazonaws.com" } && length(jsondecode(aws_iam_role.custody.assume_role_policy).Statement) == 1
     error_message = "something other than EC2 may assume the custody role."
   }
+  assert {
+    condition = aws_iam_role_policy.no_parameter_reads.role == aws_iam_role.custody.id && [
+      for statement in jsondecode(aws_iam_role_policy.no_parameter_reads.policy).Statement : {
+        effect       = statement.Effect
+        actions      = toset(flatten([try(statement.Action, [])]))
+        resource     = try(flatten([statement.Resource]), null)
+        not_action   = try(statement.NotAction, null)
+        not_resource = try(statement.NotResource, null)
+        condition    = try(statement.Condition, null)
+      }
+      ] == [
+      {
+        effect       = "Deny"
+        actions      = toset(["ssm:GetParameter", "ssm:GetParameters", "ssm:GetParametersByPath", "ssm:GetParameterHistory"])
+        resource     = ["*"]
+        not_action   = null
+        not_resource = null
+        condition    = null
+      },
+      {
+        effect       = "Deny"
+        actions      = toset(["ssm:DescribeParameters"])
+        resource     = ["*"]
+        not_action   = null
+        not_resource = null
+        condition    = null
+      },
+    ]
+    error_message = "the custody role lacks plan 1p section 5's deny: every parameter read and DescribeParameters on every parameter, with no NotAction, NotResource or Condition."
+  }
 }
 
 run "the_custody_instance_requires_imdsv2" {
