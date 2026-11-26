@@ -14,7 +14,8 @@ advisory opens one GitHub issue the same day. The run never blocks a pull reques
 
 ## 2. Rules (rulings 6, 7, 8)
 
-1. One open issue per advisory id. Found again: a comment on that issue, never a second issue.
+1. One issue per advisory id. Found again: a comment on that issue, never a second issue. If
+   that issue was closed by hand and the advisory is still found, it is reopened and commented on.
 2. A failed advisory database fetch is its own failure and its own issue, never a pass.
 3. A run that cannot finish (a missing tool, a wrong tool version, output it cannot read) fails
    hard and files its own issue.
@@ -23,6 +24,8 @@ advisory opens one GitHub issue the same day. The run never blocks a pull reques
 5. `runs-on: [self-hosted, dl380]`, `timeout-minutes` on each job, one concurrency group, cron in
    UTC, also `workflow_dispatch`. Permissions: `contents: read`; `issues: write` on the filing job
    alone. No secret but the workflow's own token.
+6. Both jobs run only for `refs/heads/main`: issues say "the default branch", so a hand run on
+   another branch fails hard and files nothing (review round 1, finding 1).
 
 ## 3. Existing tools considered (searched 2026-11-27)
 
@@ -69,16 +72,23 @@ are rewritten to `/work`; nothing else is changed, except where a case says so.
   job on any finding or fetch failure, so the run shows red.
 - **`daily-audit-file`** (`contents: read`, `issues: write`, 10 minutes, `needs: daily-audit`,
   runs unless cancelled). `python3 -I check/daily_audit.py file` reads the outcome. Each key has
-  one title, `daily audit: <key>`. It lists every open issue (all pages), and for an exact title
-  comments on it, else opens one. Keys: each advisory id, `advisory-database-fetch-failed`, and
-  `audit-run-failed` when the scan job left no outcome. Any refused GitHub call is exit 1 with
-  its status. An issue closed by hand and found again opens a new issue.
+  one title, `daily audit: <key>`. It lists every issue, open and closed (`state=all`, all pages).
+  For an exact title it comments on the open issue; if there is only a closed one, it reopens the
+  newest and comments; else it opens one. A closed issue whose key is not reported is left alone.
+  Keys: each advisory id, `advisory-database-fetch-failed`, and `audit-run-failed` when the scan
+  job left no outcome. Any refused GitHub call is exit 1 with its status. Only a `RUSTSEC-` id
+  gets a rustsec.org link.
+- Both jobs carry `if: github.ref == 'refs/heads/main'`, and `scan` and `file` fail hard on any
+  other `GITHUB_REF`.
 
 Cron `17 3 * * *` (UTC). Concurrency group `daily-audit`, not cancelled in progress: runs queue.
 `check/ci_jobs.py` learns the second runner kind: a workflow whose only triggers are `schedule`
 and `workflow_dispatch` runs on `[self-hosted, dl380]`, has `contents: read` at the top, a
 concurrency group, `timeout-minutes` on every job, schedule entries of `cron` alone, and job
-permissions that add at most `issues: write`. Push and pull-request workflows stay on the fleet.
+permissions that add at most `issues: write`. At most one job per scheduled workflow has
+`issues: write`; its steps are only a pinned `actions/checkout` and the one run line
+`python3 -I check/daily_audit.py file`, with no container or services. Push and pull-request
+workflows stay on the fleet.
 
 The workflow itself is not run by this plan; its first run is the scheduled one after merge,
 once `dl380` is registered.
@@ -94,7 +104,7 @@ local stand-in for the GitHub issues API. `python3 check/ci_jobs_selftest.py` (J
 | D1 | Recorded S3 and S6 output: two findings, RUSTSEC-2021-0003 smallvec 1.6.0 and RUSTSEC-2021-0139 ansi_term 0.12.1, each found by both tools; filing opens exactly two issues | No merge by id: four issues |
 | D2 | Each issue body names the id, crate, version, commit, database commit and both tool versions, and no line of the tools' output (no advisory description, no stderr) | The body pastes the tool output |
 | D3 | Filing the same outcome again adds one comment to each issue and opens none | Always open a new issue |
-| D4 | An open issue with a different title that contains the id, and an open pull request with the exact title, are not reused | Substring match; pull requests counted |
+| D4 | An open issue with a different title that contains the id, and an open pull request with the exact title, are not reused. A closed issue with the exact title, found again, is reopened with one comment and no second issue; a closed one not found again is untouched | Substring match; pull requests counted; open issues listed only |
 | D5 | The matching issue is on the second page of open issues: commented, not duplicated | First page only |
 | D6 | cargo-audit's fetch fails (S2), or cargo-deny's (S5): the outcome is `fetch_failed`, no audit command runs, `verdict` exits 1, filing opens `daily audit: advisory-database-fetch-failed`, and a second run comments on it | A fetch error read as a clean audit |
 | D7 | No `cargo-audit` on `PATH`, no `cargo-deny`, or a version not the pinned one: `scan` exits 2 naming it and writes nothing; filing with no outcome opens `daily audit: audit-run-failed` | Skip the missing tool |
@@ -102,10 +112,13 @@ local stand-in for the GitHub issues API. `python3 check/ci_jobs_selftest.py` (J
 | D9 | Clean recorded output (S7): `verdict` exits 0 and filing opens nothing | Always file |
 | D10 | GitHub refuses the create (403): `file` exits 1 and names the status | Ignore the status |
 | D11 | The token is sent only in the `Authorization` header, never in a URL or body | Token in the query |
-| D12 | The workflow installs the cargo-audit and cargo-deny versions `ci.yml` installs, and only `daily-audit-file` has `issues: write` | Drifted pins; write on the scan job |
+| D12 | The workflow installs the cargo-audit and cargo-deny versions `ci.yml` installs, only `daily-audit-file` has `issues: write`, and both jobs run only on `refs/heads/main` | Drifted pins; write on the scan job; no branch `if` |
+| D13 | `scan` and `file` with `GITHUB_REF` another branch, or unset: exit non-zero, nothing written, no GitHub call | No branch check |
+| D14 | A finding keyed by a non-RUSTSEC id (GHSA-...) names it with no rustsec.org link; a RUSTSEC id keeps its link | Link every id |
 | J1 | A schedule-only workflow on `[self-hosted, dl380]` with section 5's settings passes | Fleet label only |
 | J2 | A `pull_request` or `push` workflow on `dl380`, and a scheduled one on the fleet label, fail | Any label anywhere |
 | J3 | A scheduled workflow without a concurrency group, a job without `timeout-minutes`, top permissions other than `contents: read`, a job asking for more than `issues: write`, or a schedule entry with a key besides `cron`, fails | No scheduled-workflow rules |
+| J4 | Two jobs with `issues: write`, or the writer job running another command, another action, `ci_cleanup.sh`, a container or a service, fails | Any job may write |
 
 Each D and J row's red output is in `~/claude/fbx-next/design-review-2026-11-18/suite-audit-red.txt`
 (before the code) and `suite-audit-wrong-builds.txt` (one wrong build per row group).
@@ -115,3 +128,6 @@ Each D and J row's red output is in `~/claude/fbx-next/design-review-2026-11-18/
 - The daily check that a scheduled run is missing (ruling 7) is its own plan, for all suites.
 - No upgrade listing (ruling 6 dropped it).
 - Registering the `dl380` runner, and the first live run.
+- Limit: both jobs run on `dl380`. If that runner is offline, nothing runs and nothing is filed;
+  GitHub-hosted runners are not available to this account (billing). The remedy is the
+  proposal's missed-run check above, its own later item (review round 1, finding 3).
