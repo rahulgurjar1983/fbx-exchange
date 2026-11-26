@@ -294,10 +294,13 @@ def judge_state(state):
             failed.append(f"{name}: cannot judge: {e}")
             continue
         sources = ", ".join(s for s, _ in docs) or "no policy"
+        computed = [k for k in ROLE_SETS if role["values"].get(k) == UNSET]
+        scope = (f"; judged only the module's own resources ({' and '.join(computed)} computed, not set by the module); "
+                 f"--live-role {name} judges the deployed role") if computed else ""
         if wrong:
             failed.append(f"{name} ({sources}): {'; '.join(wrong)}")
         else:
-            passed.append(f"{name}: {'reads ' + own + ' alone' if own else 'reads no parameter'} ({sources})")
+            passed.append(f"{name}: {'reads ' + own + ' alone' if own else 'reads no parameter'} ({sources}){scope}")
     return passed, failed
 
 
@@ -309,8 +312,7 @@ def module_states(module):
         r = subprocess.run(["terraform", f"-chdir={module}", *args], capture_output=True, text=True, timeout=900, env=env, check=False)
         if r.returncode != 0:
             sys.exit(f"FAIL T.4b: terraform {args[0]} in {module} exited {r.returncode}: {(r.stdout + r.stderr)[-600:]}")
-    source = "\n".join(f.read_text() for f in sorted(module.glob("*.tf")))
-    unset = tuple(k for k in ROLE_SETS if not re.search(rf"\b{k}\b", source))
+    unset = unset_fields(module)
     states = []
     for line in r.stdout.splitlines():
         message = json.loads(line)
@@ -319,6 +321,11 @@ def module_states(module):
         elif message.get("type") == "test_plan":
             states.append({"resources": planned(message["test_plan"], unset)})
     return states
+
+
+def unset_fields(module):
+    source = "\n".join(f.read_text() for f in sorted(module.glob("*.tf")))
+    return tuple(k for k in ROLE_SETS if not re.search(rf"\b{k}\b", source))
 
 
 def planned(plan, unset=()):
