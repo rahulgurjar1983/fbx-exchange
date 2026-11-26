@@ -14,6 +14,7 @@ NAME = "cert_role_reads_only_its_own_parameter_with_the_managed_policy"
 CONTAINED = "param_reads_are_contained_by_pattern"
 PARAM = "arn:aws:ssm:us-east-1:688090942172:parameter"
 LIVE_ROLE = "live_role_is_the_module_role"
+UNKNOWN_SET = "an_unknown_policy_set_is_never_empty"
 ROLE = "fbx-pilot-cert-custody"
 RECORDED = ROOT / "check" / "fixtures" / "iam_live_role" / ROLE
 OWN = "arn:aws:ssm:us-east-1:688090942172:parameter/fbx-pilot/cert/testnet4-wallet-passphrase"
@@ -154,6 +155,14 @@ def main():
     contained("a deny behind a Condition", other_role(
         {"Effect": "Allow", "Action": "ssm:GetParameter", "Resource": f"{PARAM}/app"},
         {"Effect": "Deny", "Action": "ssm:GetParameter", "Resource": f"{PARAM}/app", "Condition": {"Bool": {"aws:SecureTransport": "false"}}}), f"on {PARAM}/app is allowed")
+    unknown_plan = {"resource_changes": [{"address": "aws_iam_role.cert_custody", "type": "aws_iam_role", "mode": "managed", "change": {
+        "actions": ["create"], "after": {"name": ROLE}, "after_unknown": {"inline_policy": True, "managed_policy_arns": True, "arn": True, "id": True}}}]}
+    planned_state = {"resources": m.planned(unknown_plan)}
+    _, got = m.judge_state(planned_state)
+    if not any("cannot judge" in g and "known only after apply" in g for g in got):
+        problems.append(f"{UNKNOWN_SET}: a planned role with inline_policy and managed_policy_arns unknown gave {got}, not 'cannot judge ... known only after apply'")
+    if m.module_sets([planned_state], ROLE):
+        problems.append(f"{UNKNOWN_SET}: a planned role with both policy fields unknown was taken for the live comparison as {m.module_sets([planned_state], ROLE)}")
     clean = other_role({"Effect": "Allow", "Action": "ssm:GetParameter", "Resource": f"{PARAM}/app/*"},
                        {"Effect": "Deny", "Action": "ssm:GetParameter*", "Resource": f"{PARAM}/app/*"})
     passed, got = m.judge_state(clean)
@@ -245,6 +254,7 @@ def main():
           f"a NotAction customer policy, a policy bound to a role the state lacks; --live fails on a newer default version, another document or another account")
     print(f"PASS T.4b {LIVE_ROLE}: --live-role on the recorded IAM answers of {ROLE} (2026-11-26) fails: the rollout's role differs from the module and reads hot/*; "
           f"the module's own set passes; a permissions boundary, an extra attached or inline policy, no attached policy, a role the module lacks and another account each fail")
+    print(f"PASS T.4b {UNKNOWN_SET}: a planned role whose inline_policy and managed_policy_arns are known only after apply cannot be judged offline and is left out of --live-role's comparison")
     print(f"PASS T.4b {CONTAINED}: no sample ARNs: an Allow on parameter/secret, a deny with a narrow exception, ssm:* on a path, Resource * behind denies of the old probes' paths, "
           f"a deny behind a Condition each fail with a witness ARN; an Allow with NotResource or NotAction, and a deny it cannot prove covers an Allow, fail closed; a path allowed and denied passes")
 
