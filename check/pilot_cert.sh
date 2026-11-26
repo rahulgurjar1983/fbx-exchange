@@ -173,8 +173,8 @@ init="$(grep '^terraform ' "$fake/log" | grep ' init ')"
 if [ "$(grep -c . <<<"$init")" -lt 10 ] || grep -qv "data=$fake/config/pilot-cert-terraform umask=0077 -chdir=$module init -input=false -reconfigure -backend-config=bucket=fbx-pilot-tfstate-688090942172\$" <<<"$init"; then
   cat "$fake/log"; echo "FAIL: tf.sh did not initialise the pilot state bucket, owner-only, with its data in the config directory" >&2; exit 1
 fi
-for want in "plan -var-file=$fake/config/pilot-cert.tfvars -out=$saved" "plan -detailed-exitcode -var-file=$fake/config/pilot-cert.tfvars -out=$saved" \
-  "plan -destroy -var-file=$fake/config/pilot-cert.tfvars -out=$dsaved" "show -json $saved" \
+for want in "plan -input=false -var-file=$fake/config/pilot-cert.tfvars -out=$saved" "plan -input=false -detailed-exitcode -var-file=$fake/config/pilot-cert.tfvars -out=$saved" \
+  "plan -destroy -input=false -var-file=$fake/config/pilot-cert.tfvars -out=$dsaved" "show -json $saved" \
   "output -raw data_volume_id" "state list" "state show aws_instance.cert_custody"; do
   ran "$want" || { cat "$fake/log"; echo "FAIL: tf.sh did not run terraform $want" >&2; exit 1; }
 done
@@ -206,6 +206,7 @@ for case in "apply|$saved|$fixture|PASS: the first apply plan" "apply -destroy|$
   copy="${applied%% mode=*}"
   { [ "$(grep -c . <<<"$shown")" = 1 ] && [ "$(grep -c . <<<"$applied")" = 1 ]; } || { cat "$fake/log"; echo "FAIL: tf.sh $command did not show once and apply once" >&2; exit 1; }
   [ "$shown" = "$copy" ] || { cat "$fake/log"; echo "FAIL: tf.sh $command checked $shown but applied $copy" >&2; exit 1; }
+  ran "apply -input=false $copy" || { cat "$fake/log"; echo "FAIL I.1: tf.sh $command did not run terraform apply -input=false on its copy" >&2; exit 1; }
   [ "$copy" != "$file" ] && [ "$(dirname "$copy")" != "$(dirname "$file")" ] || { cat "$fake/log"; echo "FAIL: tf.sh $command checked and applied $file itself, not a private copy" >&2; exit 1; }
   [ "$applied" = "$copy mode=700 bytes=a saved plan" ] || { cat "$fake/log"; echo "FAIL: tf.sh $command applied '$applied', not the saved plan's bytes from a 0700 directory" >&2; exit 1; }
   [ ! -e "$copy" ] || { echo "FAIL: tf.sh $command left its private copy $copy" >&2; exit 1; }
@@ -233,6 +234,30 @@ for extra in "apply -auto-approve" "apply other.plan" "apply -destroy other.plan
   if as 688090942172 bash "$cert/tf.sh" "${words[@]}" 2>/dev/null; then echo "FAIL: tf.sh $extra exited 0" >&2; exit 1; fi
   if grep -q "^terraform .* -chdir=$module [a-z]" "$fake/log" && grep "^terraform .* -chdir=$module [a-z]" "$fake/log" | grep -qv " init -input=false -reconfigure "; then cat "$fake/log"; echo "FAIL: tf.sh $extra reached terraform" >&2; exit 1; fi
 done
+real_tf="$(command -v terraform)"
+mkdir -p "$fake/toy" "$fake/shim"
+printf 'variable "missing" {\n  type = string\n}\n' > "$fake/toy/main.tf"
+cat > "$fake/shim/terraform" <<SHIM
+#!/usr/bin/env bash
+case " \$* " in *" init "*) exit 0 ;; esac
+args=()
+for a in "\$@"; do case "\$a" in -chdir=*) args+=("-chdir=$fake/toy") ;; *) args+=("\$a") ;; esac; done
+exec "$real_tf" "\${args[@]}"
+SHIM
+chmod +x "$fake/shim/terraform"
+mkfifo -m 0600 "$fake/stdin"
+exec 3<>"$fake/stdin"
+set +e
+env PATH="$fake/shim:$fake/bin:$PATH" FAKE_LOG="$fake/log" FAKE_ACCOUNT=688090942172 FBX_PILOT_CONFIG="$fake/config" timeout -k 5 60 bash "$cert/tf.sh" plan <&3 > "$fake/out" 2>&1
+rc=$?
+set -e
+exec 3>&-
+for proc in /proc/[0-9]*; do
+  if [ "$(cat "$proc/comm" 2>/dev/null)" = terraform ] && tr '\0' ' ' < "$proc/cmdline" 2>/dev/null | grep -qF -- "-chdir=$fake/toy "; then kill -9 "${proc#/proc/}" 2>/dev/null || true; fi
+done
+{ [ "$rc" != 0 ] && [ "$rc" != 124 ] && [ "$rc" != 137 ] && grep -q "No value for required variable" "$fake/out"; } \
+  || { cat "$fake/out"; echo "FAIL I.1 a_missing_variable_fails_at_once: tf.sh plan with a variable unset and stdin open exited $rc, not at once with Terraform's 'No value for required variable' (124 or 137: it waited at the prompt)" >&2; exit 1; }
+echo "PASS I.1 a_missing_variable_fails_at_once: tf.sh plan, through the real Terraform on a module with a variable unset and stdin an open pipe, exits $rc inside 60 s with 'No value for required variable'; every plan and apply it runs carries -input=false"
 echo "PASS: deploy/pilot-cert/tf.sh refuses another account before anything else; runs only init, plan to its saved file (or -destroy to its saved destroy file), apply of that file, show, output, state list and state show; refuses any TF_CLI_ARGS or TF_CLI_ARGS_* in its environment (exit 2) before anything runs and runs Terraform with a fixed environment; applies a private 0700 copy of the saved file only after check/pilot_cert_plan.py passes that same copy and its SHA-256 is unchanged, so a saved file swapped after the copy changes nothing; refuses import, state mv, state rm and every other command; keeps Terraform's data owner-only"
 
 ansible-playbook --syntax-check -i localhost, "$cert/ansible/node.yml" >/dev/null

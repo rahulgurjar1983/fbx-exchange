@@ -174,7 +174,8 @@ init="$(grep '^terraform ' "$fake/log" | grep ' init ')"
 if [ "$(grep -c . <<<"$init")" != 4 ] || grep -qv "^terraform data=$fake/config/pilot-records-terraform umask=0077 -chdir=$copy/terraform/pilot init -input=false -reconfigure -backend-config=bucket=fbx-pilot-tfstate-688090942172\$" <<<"$init"; then
   cat "$fake/log"; echo "FAIL: pilot-tf.sh did not initialise the pilot account's state bucket, owner-only, with its data in the config directory" >&2; exit 1
 fi
-for want in "plan -var-file=$fake/config/pilot.tfvars -out=$fake/config/pilot.plan" "apply $fake/config/pilot.plan" "show $fake/config/pilot.plan" "show -json $fake/config/pilot.plan"; do
+"${wrapper[@]}" destroy
+for want in "plan -input=false -var-file=$fake/config/pilot.tfvars -out=$fake/config/pilot.plan" "apply -input=false $fake/config/pilot.plan" "show $fake/config/pilot.plan" "show -json $fake/config/pilot.plan" "destroy -input=false"; do
   grep -qxF "terraform data=$fake/config/pilot-records-terraform umask=0077 -chdir=$copy/terraform/pilot $want" "$fake/log" \
     || { cat "$fake/log"; echo "FAIL: pilot-tf.sh did not run terraform $want" >&2; exit 1; }
 done
@@ -184,6 +185,31 @@ for extra in "apply -auto-approve" "apply -json" "apply other.plan" "show other.
   if "${wrapper[@]}" "${words[@]}" 2>/dev/null; then echo "FAIL: pilot-tf.sh $extra exited 0" >&2; exit 1; fi
   if grep -q "^terraform .* -chdir=$copy/terraform/pilot \(apply\|show\|plan\) " "$fake/log"; then cat "$fake/log"; echo "FAIL: pilot-tf.sh $extra reached terraform" >&2; exit 1; fi
 done
+real_tf="$(command -v terraform)"
+mkdir -p "$fake/toy" "$fake/shim"
+printf 'variable "exchange_ami" {\n  type = string\n}\n' > "$fake/toy/main.tf"
+cat > "$fake/shim/terraform" <<SHIM
+#!/usr/bin/env bash
+case " \$* " in *" init "*) exit 0 ;; esac
+args=()
+for a in "\$@"; do case "\$a" in -chdir=*) args+=("-chdir=$fake/toy") ;; *) args+=("\$a") ;; esac; done
+exec "$real_tf" "\${args[@]}"
+SHIM
+chmod +x "$fake/shim/terraform"
+mkfifo -m 0600 "$fake/stdin"
+exec 3<>"$fake/stdin"
+set +e
+env PATH="$fake/shim:$fake/bin:$PATH" FAKE_LOG="$fake/log" FAKE_ACCOUNT=688090942172 FBX_PILOT_CONFIG="$fake/config" timeout -k 5 60 bash "$copy/pilot-tf.sh" plan -detailed-exitcode <&3 > "$fake/out" 2>&1
+rc=$?
+set -e
+exec 3>&-
+for proc in /proc/[0-9]*; do
+  if [ "$(cat "$proc/comm" 2>/dev/null)" = terraform ] && tr '\0' ' ' < "$proc/cmdline" 2>/dev/null | grep -qF -- "-chdir=$fake/toy "; then kill -9 "${proc#/proc/}" 2>/dev/null || true; fi
+done
+{ [ "$rc" != 0 ] && [ "$rc" != 124 ] && [ "$rc" != 137 ] && grep -q "No value for required variable" "$fake/out"; } \
+  || { cat "$fake/out"; echo "FAIL I.1 a_missing_variable_fails_at_once: pilot-tf.sh plan -detailed-exitcode with exchange_ami unset and stdin open exited $rc, not at once with Terraform's 'No value for required variable' (124 or 137: it waited at the prompt, issue #203)" >&2; exit 1; }
+echo "PASS I.1 a_missing_variable_fails_at_once: pilot-tf.sh plan -detailed-exitcode (W2's gate), through the real Terraform with exchange_ami unset and stdin an open pipe, exits $rc inside 60 s with 'No value for required variable'; plan, apply and destroy carry -input=false"
+python3 -I "$root/check/runbook_tfvars.py"
 echo "PASS: pilot-tf.sh keeps the state in the pilot account's bucket, plans into its saved plan with the owner's tfvars, applies and shows only that plan, refuses any other plan file, and keeps Terraform's data owner-only in the config directory"
 
 : > "$fake/log"
