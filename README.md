@@ -488,7 +488,8 @@ each test binary and how many tests passed.
 | Timings come from the budget | `python3 check/timing_literals.py && check/timing_literals_selftest.sh` | two `PASS` lines |
 | Clippy refuses a sleep with no `#[expect]` and a bad `#[expect]` | `check/sleep_lint_selftest.sh` | `PASS` |
 | The test inventory itself | `python3 check/test_inventory_selftest.py` | `PASS` |
-| CI jobs run on the fleet, actions pinned | `python3 check/ci_jobs.py && python3 check/ci_jobs_selftest.py` | two `PASS` lines |
+| CI jobs run on the fleet and scheduled suites on the DL380s, actions pinned | `python3 check/ci_jobs.py && python3 check/ci_jobs_selftest.py` | two `PASS` lines |
+| The daily dependency audit (plan 1ze): its scan and issue filing on recorded `cargo audit` and `cargo deny` output against a stand-in GitHub, one issue per advisory, a fetch failure its own issue, and its workflow's pins and permissions | `python3 -I check/daily_audit_selftest.py` | `PASS` |
 | The test environment | `check/test_env_parallel.sh && check/test_db_volume_selftest.sh && check/ci_minio_stop_selftest.sh && python3 check/pg_ready.py` | every line `PASS` |
 | The test MinIO keeps a new bucket's Object Lock while buckets are listed, and CI builds only the patched MinIO (#179) | `check/minio_lock_race.sh && check/minio_lock_race_selftest.sh && check/ci_minio_build_selftest.sh` | three `PASS` lines |
 | CI's clean-up stops an earlier job's leftovers and says why Docker refused | `check/ci_leftover_stop_selftest.sh && check/ci_cleanup_selftest.sh` | two `PASS` lines |
