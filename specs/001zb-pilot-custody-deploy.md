@@ -65,6 +65,7 @@ a measured gate for each estimate.
 | 30 | What `AmazonSSMManagedInstanceCore` grants | live (read-only, 2026-11-26) | `spikes/27-ssm-managed-instance-core-v2.txt` | default version `v2`: `ssm:GetParameter` and `ssm:GetParameters` on `*` beside the agent's other calls, `ssmmessages:*Channel` and `ec2messages:*`; W1's live T.4 found `GetParameter` on `/fbx-pilot/hot/*` allowed through it |
 | 31 | Terraform's variable prompt | live (Terraform 1.9.8) | `spikes/28-terraform-input-prompt.txt` | with a variable missing, `plan` on an open stdin waits at `Enter a value:` (the check's timeout, exit 124); `-input=false` exits 1 at once with "No value for required variable" |
 | 32 | A memory sampler on the instance | config (Ubuntu's noble cloud image manifest) and live (sysstat 12.6.1, this box) | `spikes/29-s1-sampler-sysstat.txt` | the image ships sysstat 12.6.1; `sadc -S XALL 5` then `sadf -j … -- -r -W -q ALL -F MOUNT` gives, every 5 s, `MemAvailable` (`memory.avail`, kB), `pswpin`, memory pressure and each mount's `%fsused`. It holds no OOM kill and no CPU credit |
+| 33 | A marker line in the kernel log | live (systemd 255, fleet box m93p-2) | `spikes/30-kmsg-marker-in-journalctl-k.txt` | a root write to `/dev/kmsg` shows in `journalctl -k` (`_TRANSPORT=kernel`); systemd 255's `short-iso` prints the offset as `+HH:MM` |
 
 ## 2. Build or buy
 
@@ -237,7 +238,11 @@ operator fetches first; the script does not). The image carries the label
 `org.opencontainers.image.revision=<commit>`. A tag already in ECR is accepted only when the
 pulled image's revision label is that commit and its digest is the one `describe-images` gives;
 otherwise the script refuses, never overwrites, never prints it. `deploy/aws/push-images.sh` has
-the same hole (an existing tag is taken as is); it is reported, not changed here.
+the same hole (an existing tag is taken as is). Ruling (r1b): the same rule applies there in this
+PR, with its own failing check: its build adds the revision label to the four images through a
+Compose file under its `mktemp -d`, and a tag already in ECR is pulled by its `describe-images`
+digest and accepted only when its label is the commit. A tag found absent is told from a failed
+read by `ImageNotFoundException`; any other error of `describe-images` stops the script.
 
 **Settings** (`/etc/fbx-custody/service.env`, root 0644, no secret): `FBX_CUSTODY_JOURNAL` (the
 launch hash from `GET journal`); `FBX_CUSTODY_INTERNAL_URL=https://172.31.33.120:9443`;
@@ -650,6 +655,10 @@ failing check then its code:
 | W3 | `push_custody_image_pushes_one_digest_and_refuses_like_push_images` (`check/push_custody_image_selftest.sh`: another account refused before any call; a missing checkout, a non-commit or another argument count is usage; the build runs in a fresh worktree at the commit; a present tag is not pushed again; the printed digest is `describe-images`'s and a missing one fails) | no script |
 | S-1 | `s1_gate_judges_sysstats_samples` (`check/s1_gate_selftest.py` on a real 5 s `sadf -j` recording: passes; a 16 s gap, 299 MiB, a swap-in, 61% used, the mount missing, an OOM line in the kernel log, no samples: each fails) | no judge |
 | I.1 | `a_missing_variable_fails_at_once` (`check/pilot_cert.sh` and `check/pilot_deploy.sh`: `tf.sh plan` and `pilot-tf.sh plan` through a terraform shim that runs the real Terraform on a module with a variable left unset, stdin an open pipe, exit non-zero inside 60 s; and every `plan`/`apply` they run carries `-input=false`), and `check/runbook_tfvars.py`: every variable with no default is set by the wrapper or listed in the runbook's tfvars block | the prompt waits (exit 124); `exchange_ami` not listed |
+| T.4b r1 | `param_reads_are_contained_by_pattern` (`check/iam_param_reads_selftest.py`: no sample ARNs; an Allow of a read on `parameter/secret`, a deny with a narrow exception, `ssm:*`, `Resource` `*` each fail with a witness ARN, a `NotAction` or `NotResource` Allow fails closed, a deny it cannot prove covers an Allow fails closed) | the seven probes |
+| T.4b live | `live_role_is_the_module_role` (`check/iam_param_reads_selftest.py` on the recorded IAM answers of `fbx-pilot-cert-custody`, 2026-11-26: the rollout's role, without the deny, differs from the module and fails; the module's own set passes; an extra attachment, an extra inline policy, a permissions boundary each fail) | no `--live-role` |
+| W3 r1 | `an_existing_tag_is_taken_only_with_its_commits_label` (`check/push_custody_image_selftest.sh`: an origin not fbx-custody, a dirty tree, a commit not on `origin/main` refused before Docker; a tag in ECR whose label is another commit, or no label, refused with no image line; a failed `describe-images` stops; the build carries the label) and the same for `push-images.sh` in `check/pilot_deploy.sh` | the tag taken as is |
+| S-1 r1 | `s1_covers_the_sync_and_the_hour_after` (`check/s1_gate_selftest.py`: samples that start after `--sync-start` or end before the hour after `--sync-end`, one good sample, an empty kernel log, one that starts after the start or ends before the hour, an end before the start: each fails) | no coverage |
 | P.1 | `the_plan_names_every_resource_kind_w1_makes` (`check/plan_w1_kinds.py`: section 7's W1 row and section 3 name each resource kind of `deploy/pilot-cert/terraform`, and `pilot_cert_plan.py`'s list equals the module's addresses) | no "key pair" |
 
 ## 7. AWS writes, rollout and rollback
@@ -752,7 +761,7 @@ refuses a caller argument that names `-input` (review round 1, finding 7; `pilot
 | Step | Write | Gate before the next | Monthly cost |
 |---|---|---|---|
 | W0 | none: M.1 baseline, `mainnet_node_readonly.py --baseline <W0>` (the 3 h before W0, section 4); the owner's yes recorded | journal line | 0 |
-| W1 | `deploy/pilot-cert/tf.sh plan`, then `apply`: group, 9443 rule, role and profile, key pair, instance, data volume and attachment, ECR repository, two log groups, filters, six alarms | `check/pilot_cert_plan.py` passes; `iam_param_reads.py --live` (the pin is AWS's default version); T.4 live; `plan -detailed-exitcode` exit 0 after | section 7 table |
+| W1 | `deploy/pilot-cert/tf.sh plan`, then `apply`: group, 9443 rule, role and profile, key pair, instance, data volume and attachment, ECR repository, two log groups, filters, six alarms | `check/pilot_cert_plan.py` passes; `python3 -I check/iam_param_reads.py --live --live-role fbx-pilot-cert-custody deploy/pilot-cert/terraform` (the pin is AWS's default version; the deployed role's policies are the module's and pass); T.4 live; `plan -detailed-exitcode` exit 0 after | section 7 table |
 | W2 | `aws ssm put-parameter` of the passphrase | `describe-parameters`: version 1, `SecureString` | 0 |
 | W3 | `push-custody-image.sh <fbx-custody checkout> <commit>` | the digest from `describe-images` | 0.02 |
 | W4 | `ls -l /dev/disk/by-id` read over Session Manager first, recorded (the device names the play's link rule accepts: the volume's link and any `_1` alias of the same device); S-1's sampler started before the node (section 8); then `play.sh` node part: volume by id (N.3), node, timer, agent, the AWS CLI 2.40.0 pinned by SHA-256 (fact 23) and the wallet script | N.1-N.7; then the sync and gate S-1 | 0 |
@@ -810,8 +819,11 @@ inbound traffic has no charge (no NAT gateway in this path).
    `sudo systemd-run --unit fbx-s1-sadc /usr/lib/sysstat/sadc -S XALL 5 /var/tmp/fbx-s1.sa` (every
    5 s: `MemAvailable`, swap paging, memory pressure, each mount's use). At the end:
    `sudo systemctl stop fbx-s1-sadc`, `sadf -j /var/tmp/fbx-s1.sa -- -r -W -q ALL -F MOUNT >
-   s1.json` and `journalctl -k -o short-iso --since <start> > s1-kernel.txt`, both fetched, then
-   `python3 -I check/s1_gate.py s1.json s1-kernel.txt --mount /srv/bitcoin-testnet4`. The judge
+   s1.json` and `journalctl -k -b -o short-iso > s1-kernel.txt`, both fetched, then
+   `python3 -I check/s1_gate.py s1.json s1-kernel.txt --mount /srv/bitcoin-testnet4 --sync-start
+   <start> --sync-end <tip reached>` (UTC, `YYYY-MM-DDTHH:MM:SSZ`). An hour after the tip, before
+   `systemctl stop`, `sudo sh -c 'echo fbx-s1-end > /dev/kmsg'` puts a line in the kernel log
+   (fact 33), so its last line lies past the hour; `-b` starts it at boot, before the node. The judge
    fails on any interval but 5 s, a gap over 15 s (a sadc restart included), a `memory.avail`
    under 300 MiB, any `pswpin` above 0, the mount missing from a sample or above 60% in the last,
    an OOM line (`Out of memory` or `oom-kill`) in the kernel log, or no samples. `vmstat 1` and
