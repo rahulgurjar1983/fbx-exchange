@@ -157,6 +157,9 @@ def pinned(arn):
 
 def role_documents(state, role):
     values = role["values"]
+    for key in ("inline_policy", "managed_policy_arns"):
+        if values.get(key) == UNKNOWN:
+            raise CannotJudge(f"{role['address']}'s {key} is known only after apply")
     field, inline_kind, attach_kind = PRINCIPALS[role["type"]]
     keys = {values.get("name"), values.get("id"), values.get("arn")} - {None}
     customer = {r["values"].get("arn"): r for r in state["resources"] if r["type"] == "aws_iam_policy"}
@@ -210,6 +213,8 @@ def module_sets(states, name):
         if len(roles) != 1:
             continue
         values = roles[0]["values"]
+        if UNKNOWN in (values.get("inline_policy"), values.get("managed_policy_arns")):
+            continue
         keys = {values.get("name"), values.get("id"), values.get("arn")} - {None}
         inline = {r["values"].get("name"): r["values"].get("policy") for r in resources if r["type"] == "aws_iam_role_policy" and r["values"].get("role") in keys}
         inline |= {b.get("name"): b.get("policy") for b in values.get("inline_policy") or [] if b.get("policy")}
@@ -324,7 +329,7 @@ def planned(plan):
         if change["type"] == "aws_iam_role":
             for key in ("inline_policy", "managed_policy_arns"):
                 if unknown.get(key):
-                    values[key] = []
+                    values[key] = UNKNOWN
         resources.append({"address": change["address"], "type": change["type"], "mode": "managed", "values": values})
     return resources
 
