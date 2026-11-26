@@ -1,0 +1,351 @@
+{
+ "sysstat": {
+  "hosts": [
+   {
+    "nodename": "recorded-host",
+    "sysname": "Linux",
+    "release": "7.0.0-43-generic",
+    "machine": "x86_64",
+    "number-of-cpus": 4,
+    "file-date": "2026-11-26",
+    "file-utc-time": "07:17:19",
+    "timezone": "AEST",
+    "statistics": [
+     {
+      "timestamp": {
+       "date": "2026-11-26",
+       "time": "07:17:24",
+       "utc": 1,
+       "interval": 5
+      },
+      "swap-pages": {
+       "pswpin": 0.0,
+       "pswpout": 0.0
+      },
+      "memory": {
+       "memfree": 3591624,
+       "avail": 14092784,
+       "memused": 1223444,
+       "memused-percent": 7.52,
+       "buffers": 1000572,
+       "cached": 7271292,
+       "commit": 12219584,
+       "commit-percent": 66.56,
+       "active": 5818452,
+       "inactive": 3374228,
+       "dirty": 408
+      },
+      "queue": {
+       "runq-sz": 0,
+       "plist-sz": 855,
+       "ldavg-1": 0.06,
+       "ldavg-5": 0.31,
+       "ldavg-15": 0.38,
+       "blocked": 0
+      },
+      "filesystems": [
+       {
+        "mountpoint": "/",
+        "MBfsfree": 100759,
+        "MBfsused": 367090,
+        "%fsused": 78.46,
+        "%ufsused": 83.56,
+        "Ifree": 20987538,
+        "Iused": 9511278,
+        "%Iused": 31.19
+       },
+       {
+        "mountpoint": "/boot/efi",
+        "MBfsfree": 506,
+        "MBfsused": 6,
+        "%fsused": 1.2,
+        "%ufsused": 1.2,
+        "Ifree": 0,
+        "Iused": 0,
+        "%Iused": 0.0
+       }
+      ],
+      "psi": {
+       "psi-cpu": {
+        "some_avg10": 0.0,
+        "some_avg60": 0.04,
+        "some_avg300": 0.07,
+        "some_avg": 0.23
+       },
+       "psi-io": {
+        "some_avg10": 0.06,
+        "some_avg60": 0.97,
+        "some_avg300": 3.23,
+        "some_avg": 0.0,
+        "full_avg10": 0.05,
+        "full_avg60": 0.93,
+        "full_avg300": 3.14,
+        "full_avg": 0.0
+       },
+       "psi-mem": {
+        "some_avg10": 0.0,
+        "some_avg60": 0.0,
+        "some_avg300": 0.05,
+        "some_avg": 0.0,
+        "full_avg10": 0.0,
+        "full_avg60": 0.0,
+        "full_avg300": 0.05,
+        "full_avg": 0.0
+       }
+      }
+     },
+     {
+      "timestamp": {
+       "date": "2026-11-26",
+       "time": "07:17:29",
+       "utc": 1,
+       "interval": 5
+      },
+      "swap-pages": {
+       "pswpin": 0.0,
+       "pswpout": 0.0
+      },
+      "memory": {
+       "memfree": 3590960,
+       "avail": 14092136,
+       "memused": 1223552,
+       "memused-percent": 7.52,
+       "buffers": 1000580,
+       "cached": 7271840,
+       "commit": 12220956,
+       "commit-percent": 66.57,
+       "active": 5822660,
+       "inactive": 3374244,
+       "dirty": 300
+      },
+      "queue": {
+       "runq-sz": 0,
+       "plist-sz": 855,
+       "ldavg-1": 0.05,
+       "ldavg-5": 0.31,
+       "ldavg-15": 0.38,
+       "blocked": 0
+      },
+      "filesystems": [
+       {
+        "mountpoint": "/",
+        "MBfsfree": 100759,
+        "MBfsused": 367090,
+        "%fsused": 78.46,
+        "%ufsused": 83.56,
+        "Ifree": 20987538,
+        "Iused": 9511278,
+        "%Iused": 31.19
+       },
+       {
+        "mountpoint": "/boot/efi",
+        "MBfsfree": 506,
+        "MBfsused": 6,
+        "%fsused": 1.2,
+        "%ufsused": 1.2,
+        "Ifree": 0,
+        "Iused": 0,
+        "%Iused": 0.0
+       }
+      ],
+      "psi": {
+       "psi-cpu": {
+        "some_avg10": 0.0,
+        "some_avg60": 0.03,
+        "some_avg300": 0.06,
+        "some_avg": 0.24
+       },
+       "psi-io": {
+        "some_avg10": 0.03,
+        "some_avg60": 0.88,
+        "some_avg300": 3.16,
+        "some_avg": 0.07,
+        "full_avg10": 0.03,
+        "full_avg60": 0.85,
+        "full_avg300": 3.07,
+        "full_avg": 0.07
+       },
+       "psi-mem": {
+        "some_avg10": 0.0,
+        "some_avg60": 0.0,
+        "some_avg300": 0.05,
+        "some_avg": 0.0,
+        "full_avg10": 0.0,
+        "full_avg60": 0.0,
+        "full_avg300": 0.05,
+        "full_avg": 0.0
+       }
+      }
+     },
+     {
+      "timestamp": {
+       "date": "2026-11-26",
+       "time": "07:17:34",
+       "utc": 1,
+       "interval": 5
+      },
+      "swap-pages": {
+       "pswpin": 0.0,
+       "pswpout": 0.0
+      },
+      "memory": {
+       "memfree": 3588744,
+       "avail": 14089924,
+       "memused": 1226296,
+       "memused-percent": 7.54,
+       "buffers": 1000588,
+       "cached": 7271304,
+       "commit": 12219608,
+       "commit-percent": 66.56,
+       "active": 5826572,
+       "inactive": 3374248,
+       "dirty": 204
+      },
+      "queue": {
+       "runq-sz": 0,
+       "plist-sz": 855,
+       "ldavg-1": 0.05,
+       "ldavg-5": 0.3,
+       "ldavg-15": 0.38,
+       "blocked": 0
+      },
+      "filesystems": [
+       {
+        "mountpoint": "/",
+        "MBfsfree": 100759,
+        "MBfsused": 367090,
+        "%fsused": 78.46,
+        "%ufsused": 83.56,
+        "Ifree": 20987538,
+        "Iused": 9511278,
+        "%Iused": 31.19
+       },
+       {
+        "mountpoint": "/boot/efi",
+        "MBfsfree": 506,
+        "MBfsused": 6,
+        "%fsused": 1.2,
+        "%ufsused": 1.2,
+        "Ifree": 0,
+        "Iused": 0,
+        "%Iused": 0.0
+       }
+      ],
+      "psi": {
+       "psi-cpu": {
+        "some_avg10": 0.0,
+        "some_avg60": 0.03,
+        "some_avg300": 0.06,
+        "some_avg": 0.22
+       },
+       "psi-io": {
+        "some_avg10": 0.02,
+        "some_avg60": 0.82,
+        "some_avg300": 3.12,
+        "some_avg": 0.33,
+        "full_avg10": 0.02,
+        "full_avg60": 0.79,
+        "full_avg300": 3.03,
+        "full_avg": 0.32
+       },
+       "psi-mem": {
+        "some_avg10": 0.0,
+        "some_avg60": 0.0,
+        "some_avg300": 0.05,
+        "some_avg": 0.0,
+        "full_avg10": 0.0,
+        "full_avg60": 0.0,
+        "full_avg300": 0.05,
+        "full_avg": 0.0
+       }
+      }
+     },
+     {
+      "timestamp": {
+       "date": "2026-11-26",
+       "time": "07:17:39",
+       "utc": 1,
+       "interval": 5
+      },
+      "swap-pages": {
+       "pswpin": 0.0,
+       "pswpout": 0.0
+      },
+      "memory": {
+       "memfree": 3582040,
+       "avail": 14083244,
+       "memused": 1232952,
+       "memused-percent": 7.58,
+       "buffers": 1000596,
+       "cached": 7271344,
+       "commit": 12236008,
+       "commit-percent": 66.65,
+       "active": 5832504,
+       "inactive": 3374272,
+       "dirty": 236
+      },
+      "queue": {
+       "runq-sz": 0,
+       "plist-sz": 856,
+       "ldavg-1": 0.04,
+       "ldavg-5": 0.3,
+       "ldavg-15": 0.38,
+       "blocked": 0
+      },
+      "filesystems": [
+       {
+        "mountpoint": "/",
+        "MBfsfree": 100759,
+        "MBfsused": 367090,
+        "%fsused": 78.46,
+        "%ufsused": 83.56,
+        "Ifree": 20987538,
+        "Iused": 9511278,
+        "%Iused": 31.19
+       },
+       {
+        "mountpoint": "/boot/efi",
+        "MBfsfree": 506,
+        "MBfsused": 6,
+        "%fsused": 1.2,
+        "%ufsused": 1.2,
+        "Ifree": 0,
+        "Iused": 0,
+        "%Iused": 0.0
+       }
+      ],
+      "psi": {
+       "psi-cpu": {
+        "some_avg10": 0.0,
+        "some_avg60": 0.03,
+        "some_avg300": 0.06,
+        "some_avg": 0.19
+       },
+       "psi-io": {
+        "some_avg10": 0.01,
+        "some_avg60": 0.74,
+        "some_avg300": 3.05,
+        "some_avg": 0.22,
+        "full_avg10": 0.01,
+        "full_avg60": 0.71,
+        "full_avg300": 2.97,
+        "full_avg": 0.2
+       },
+       "psi-mem": {
+        "some_avg10": 0.0,
+        "some_avg60": 0.0,
+        "some_avg300": 0.05,
+        "some_avg": 0.0,
+        "full_avg10": 0.0,
+        "full_avg60": 0.0,
+        "full_avg300": 0.05,
+        "full_avg": 0.0
+       }
+      }
+     }
+    ],
+    "restarts": []
+   }
+  ]
+ }
+}
