@@ -11,6 +11,8 @@ CHECK = ROOT / "check" / "iam_param_reads.py"
 MODULE = ROOT / "deploy" / "pilot-cert" / "terraform"
 PIN = ROOT / "check" / "fixtures" / "aws_managed_policies" / "AmazonSSMManagedInstanceCore.json"
 NAME = "cert_role_reads_only_its_own_parameter_with_the_managed_policy"
+CONTAINED = "param_reads_are_contained_by_pattern"
+PARAM = "arn:aws:ssm:us-east-1:688090942172:parameter"
 ROLE = "fbx-pilot-cert-custody"
 OWN = "arn:aws:ssm:us-east-1:688090942172:parameter/fbx-pilot/cert/testnet4-wallet-passphrase"
 FAKE_AWS = r"""#!/usr/bin/env bash
@@ -104,9 +106,9 @@ def main():
                                       {"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "NotAction": "ec2:*", "Resource": "*"}]})}})
     customer["resources"].append({"address": "aws_iam_role_policy_attachment.extra", "type": "aws_iam_role_policy_attachment", "mode": "managed",
                                   "values": {"role": ROLE, "policy_arn": "arn:aws:iam::688090942172:policy/extra"}})
-    refused("a customer policy with NotAction attached", customer, f"ssm:GetParameterHistory on {OWN} is allowed")
+    refused("a customer policy with NotAction attached", customer, "NotAction")
     nodeny = with_policy(customer, lambda d: d.update(Statement=[s for s in d["Statement"] if s.get("Effect") != "Deny"]))
-    refused("that customer policy without the deny", nodeny, "ssm:DescribeParameters on * is allowed")
+    refused("that customer policy without the deny", nodeny, "NotAction")
     by_name = copy.deepcopy(state)
     resource(by_name, "aws_iam_role_policy.cert_custody")["values"]["role"] = ROLE
     if m.judge_state(by_name)[1]:
@@ -114,6 +116,43 @@ def main():
     stray = copy.deepcopy(state)
     resource(stray, "aws_iam_role_policy.cert_custody")["values"]["role"] = "someone-else"
     refused("its policy bound to a role this state does not hold", stray, "binds no role in this state")
+
+    def other_role(*statements):
+        changed = copy.deepcopy(state)
+        changed["resources"].append({"address": "aws_iam_role.other", "type": "aws_iam_role", "mode": "managed",
+                                     "values": {"name": "fbx-check-other", "id": "fbx-check-other", "arn": "arn:aws:iam::688090942172:role/fbx-check-other"}})
+        changed["resources"].append({"address": "aws_iam_role_policy.other", "type": "aws_iam_role_policy", "mode": "managed",
+                                     "values": {"role": "fbx-check-other", "name": "other", "policy": json.dumps({"Version": "2012-10-17", "Statement": list(statements)})}})
+        return changed
+
+    def contained(what, changed, says):
+        _, got = m.judge_state(changed)
+        if not any(says in g for g in got):
+            problems.append(f"{CONTAINED}: {what} gave {got}, not a failure saying {says!r}")
+
+    contained("an inline Allow of ssm:GetParameter on parameter/secret", other_role({"Effect": "Allow", "Action": "ssm:GetParameter", "Resource": f"{PARAM}/secret"}),
+              f"ssm:GetParameter on {PARAM}/secret is allowed")
+    contained("a deny with a narrow exception", with_policy(state, lambda d: deny(d).update(NotResource=[OWN, f"{PARAM}/secret"])),
+              f"on {PARAM}/secret is allowed")
+    contained("an Allow of ssm:* on a path", other_role({"Effect": "Allow", "Action": "ssm:*", "Resource": f"{PARAM}/app/*"}), f"on {PARAM}/app/")
+    contained("an Allow of ssm:GetParameters on * behind denies of the old probes' paths", other_role(
+        {"Effect": "Allow", "Action": "ssm:GetParameters", "Resource": "*"},
+        {"Effect": "Deny", "Action": "ssm:*", "Resource": ["arn:aws:ssm:*:*:parameter/fbx-pilot/*", "arn:aws:ssm:*:*:parameter/fbx-pilot", f"{PARAM}/other"]}),
+        "ssm:GetParameters on")
+    contained("an Allow with NotResource", with_policy(state, lambda d: d["Statement"].append(
+        {"Effect": "Allow", "Action": "ssm:GetParameter", "NotResource": f"{PARAM}/fbx-pilot/hot/*"})), "NotResource")
+    contained("an Allow with NotAction", other_role({"Effect": "Allow", "NotAction": "s3:*", "Resource": f"{PARAM}/app"}), "NotAction")
+    contained("a deny it cannot prove covers the Allow", other_role(
+        {"Effect": "Allow", "Action": "ssm:GetParameter", "Resource": f"{PARAM}/a*b"},
+        {"Effect": "Deny", "Action": "ssm:GetParameter", "Resource": f"{PARAM}/*b"}), "cannot prove")
+    contained("a deny behind a Condition", other_role(
+        {"Effect": "Allow", "Action": "ssm:GetParameter", "Resource": f"{PARAM}/app"},
+        {"Effect": "Deny", "Action": "ssm:GetParameter", "Resource": f"{PARAM}/app", "Condition": {"Bool": {"aws:SecureTransport": "false"}}}), f"on {PARAM}/app is allowed")
+    clean = other_role({"Effect": "Allow", "Action": "ssm:GetParameter", "Resource": f"{PARAM}/app/*"},
+                       {"Effect": "Deny", "Action": "ssm:GetParameter*", "Resource": f"{PARAM}/app/*"})
+    passed, got = m.judge_state(clean)
+    if got or not any(line.startswith("fbx-check-other: reads no parameter") for line in passed):
+        problems.append(f"{CONTAINED}: an Allow on a path that a deny of the same path covers gave passes {passed} and failures {got}, not a pass")
 
     with tempfile.TemporaryDirectory() as tmp:
         fake = Path(tmp)
@@ -151,6 +190,8 @@ def main():
           f"{ROLE} read its passphrase alone; refused: no deny, a deny sparing the cert path or covering its own, a deny without GetParameters, a Condition, "
           f"a path grant, a policy variable, an unpinned managed policy, an inline_policy block, a foreign managed_policy_arns entry, an unknown IAM kind, "
           f"a NotAction customer policy, a policy bound to a role the state lacks; --live fails on a newer default version, another document or another account")
+    print(f"PASS T.4b {CONTAINED}: no sample ARNs: an Allow on parameter/secret, a deny with a narrow exception, ssm:* on a path, Resource * behind denies of the old probes' paths, "
+          f"a deny behind a Condition each fail with a witness ARN; an Allow with NotResource or NotAction, and a deny it cannot prove covers an Allow, fail closed; a path allowed and denied passes")
 
 
 if __name__ == "__main__":
