@@ -102,16 +102,17 @@ class GitHub:
                     return
                 u = urlsplit(self.path)
                 q = parse_qs(u.query)
-                if u.path != f"/repos/{REPO}/issues" or q.get("state") != ["open"]:
+                state = q.get("state", ["open"])[0]
+                if u.path != f"/repos/{REPO}/issues" or state not in ("open", "all"):
                     return self.answer(404, {"message": "Not Found"})
                 per = int(q.get("per_page", ["30"])[0])
                 page = int(q.get("page", ["1"])[0])
                 with gh.lock:
-                    open_ = [{k: v for k, v in i.items() if k != "comments"} for i in gh.issues if i["state"] == "open"]
+                    open_ = [{k: v for k, v in i.items() if k != "comments"} for i in gh.issues if state == "all" or i["state"] == "open"]
                 chunk = open_[(page - 1) * per : page * per]
                 headers = {}
                 if page * per < len(open_):
-                    headers["Link"] = f'<{gh.url}/repos/{REPO}/issues?state=open&per_page={per}&page={page + 1}>; rel="next"'
+                    headers["Link"] = f'<{gh.url}/repos/{REPO}/issues?state={state}&per_page={per}&page={page + 1}>; rel="next"'
                 self.answer(200, chunk, headers)
 
             def do_POST(self):
@@ -135,6 +136,22 @@ class GitHub:
                             return self.answer(404, {"message": "Not Found"})
                         match[0]["comments"].append(data["body"])
                     return self.answer(201, {"id": 1})
+                self.answer(404, {"message": "Not Found"})
+
+            def do_PATCH(self):
+                body = self.rfile.read(int(self.headers.get("Content-Length", "0"))).decode()
+                self.record(body)
+                if not self.authorized():
+                    return
+                data = json.loads(body)
+                parts = urlsplit(self.path).path.strip("/").split("/")
+                if len(parts) == 5 and parts[:4] == ["repos", *REPO.split("/"), "issues"] and set(data) == {"state"}:
+                    with gh.lock:
+                        match = [i for i in gh.issues if str(i["number"]) == parts[4]]
+                        if not match:
+                            return self.answer(404, {"message": "Not Found"})
+                        match[0]["state"] = data["state"]
+                    return self.answer(200, {"number": match[0]["number"]})
                 self.answer(404, {"message": "Not Found"})
 
         return H
@@ -176,6 +193,7 @@ class Box:
             "CARGO_AUDIT_VERSION": "0.22.2",
             "CARGO_DENY_VERSION": "0.20.2",
             "GITHUB_SHA": SHA,
+            "GITHUB_REF": "refs/heads/main",
             "RUNNER_TEMP": str(self.dir),
         }
         env.update(extra)
@@ -194,7 +212,7 @@ def verdict(outcome):
     return subprocess.run([sys.executable, "-I", str(SCRIPT), "verdict", str(outcome)], capture_output=True, text=True, env={"PATH": "/usr/bin:/bin"})
 
 
-def file(gh, outcome_text, result="success"):
+def file(gh, outcome_text, result="success", ref="refs/heads/main"):
     env = {
         "PATH": "/usr/bin:/bin",
         "GITHUB_TOKEN": TOKEN,
@@ -205,7 +223,9 @@ def file(gh, outcome_text, result="success"):
         "GITHUB_SHA": SHA,
         "FBX_AUDIT_OUTCOME": outcome_text,
         "FBX_AUDIT_SCAN_RESULT": result,
+        "GITHUB_REF": ref,
     }
+    env = {k: v for k, v in env.items() if v is not None}
     return subprocess.run([sys.executable, "-I", str(SCRIPT), "file"], capture_output=True, text=True, env=env)
 
 
@@ -245,18 +265,17 @@ def main():
         gh = GitHub()
         gh.add("RUSTSEC-2021-0003 is it real?")
         gh.add("daily audit: RUSTSEC-2021-0003", pull_request=True)
-        gh.add("daily audit: RUSTSEC-2021-0003", state="closed")
         r = file(gh, outcome)
         made = [i for i in gh.issues if i["title"].startswith("daily audit: RUSTSEC") and "pull_request" not in i and i["state"] == "open"]
         claim("D1 two issues", r.returncode == 0 and sorted(i["title"] for i in made) == ["daily audit: RUSTSEC-2021-0003", "daily audit: RUSTSEC-2021-0139"], f"{out(r)}; open issues {[i['title'] for i in made]}")
-        claim("D4 not reused", gh.issues[0]["comments"] == [] and gh.issues[1]["comments"] == [] and gh.issues[2]["comments"] == [], "a different-title issue, a pull request or a closed issue was commented on")
+        claim("D4 not reused", gh.issues[0]["comments"] == [] and gh.issues[1]["comments"] == [], "a different-title issue or a pull request was commented on")
         raw = json.loads((FIXTURES / "found.json").read_text())["calls"]
         lines = {line.strip() for c in raw for text in (c["stdout"], c["stderr"]) for line in text.splitlines() if len(line.strip()) > 30}
         for issue in made:
             body = issue["body"]
             key = issue["title"].removeprefix("daily audit: ")
             crate = {"RUSTSEC-2021-0003": "smallvec 1.6.0", "RUSTSEC-2021-0139": "ansi_term 0.12.1"}[key]
-            need = [key, crate, SHA, DB, "cargo-audit 0.22.2", "cargo-deny 0.20.2"]
+            need = [key, crate, SHA, DB, "cargo-audit 0.22.2", "cargo-deny 0.20.2", f"https://rustsec.org/advisories/{key}"]
             claim(f"D2 {key} names", all(n in body for n in need), f"body misses {[n for n in need if n not in body]}")
             claim(f"D2 {key} no raw output", not any(line in body for line in lines) and "Buffer overflow" not in body and "{" not in body, "the body carries tool output")
         n_before = len(gh.issues)
@@ -264,6 +283,29 @@ def main():
         claim("D3 found again", r.returncode == 0 and len(gh.issues) == n_before and all(len(i["comments"]) == 1 for i in made), f"{out(r)}; issues {n_before}->{len(gh.issues)}, comments {[len(i['comments']) for i in made]}")
         claim("D3 comment names", all(SHA in i["comments"][0] and DB in i["comments"][0] for i in made if i["comments"]), "a comment misses the commit or database commit")
         claim("D11 token", all(TOKEN not in q["path"] and TOKEN not in q["body"] and q["auth"] == f"Bearer {TOKEN}" for q in gh.requests), "the token left the Authorization header")
+
+        gh3 = GitHub()
+        closed_found = gh3.add("daily audit: RUSTSEC-2021-0003", state="closed")
+        closed_gone = gh3.add("daily audit: RUSTSEC-2020-0071", state="closed")
+        r = file(gh3, outcome)
+        copies = gh3.by_title("daily audit: RUSTSEC-2021-0003")
+        claim("D4 closed and found", r.returncode == 0 and len(copies) == 1 and closed_found["state"] == "open" and len(closed_found["comments"]) == 1 and "Found again" in closed_found["comments"][0], f"{out(r)}; copies {len(copies)}, state {closed_found['state']}, comments {len(closed_found['comments'])}")
+        claim("D4 closed and not found", closed_gone["state"] == "closed" and closed_gone["comments"] == [], f"state {closed_gone['state']}, comments {closed_gone['comments']}")
+
+        ghsa = outcome.replace("RUSTSEC-2021-0003", "GHSA-43w2-9j62-hq99")
+        gh4 = GitHub()
+        r = file(gh4, ghsa)
+        g_issue = gh4.by_title("daily audit: GHSA-43w2-9j62-hq99")
+        r_issue = gh4.by_title("daily audit: RUSTSEC-2021-0139")
+        claim("D14 link", r.returncode == 0 and len(g_issue) == 1 and "GHSA-43w2-9j62-hq99" in g_issue[0]["body"] and "rustsec.org" not in g_issue[0]["body"] and len(r_issue) == 1 and "https://rustsec.org/advisories/RUSTSEC-2021-0139" in r_issue[0]["body"], f"{out(r)}; bodies {[i['body'] for i in g_issue]}")
+
+        for ref in ("refs/heads/feat/x", None):
+            box = Box(tmp, f"ref-{ref is None}").use("found")
+            r = box.scan(GITHUB_REF=ref)
+            claim(f"D13 scan on {ref}", r.returncode != 0 and not box.outcome.exists() and box.calls() == [] and "GITHUB_REF" in r.stderr, f"{out(r)}; calls {box.calls()}")
+            g = GitHub()
+            r = file(g, outcome, ref=ref)
+            claim(f"D13 file on {ref}", r.returncode != 0 and g.requests == [] and "GITHUB_REF" in r.stderr, f"{out(r)}; requests {len(g.requests)}")
 
         gh2 = GitHub()
         for k in range(101):
@@ -363,6 +405,8 @@ def main():
         claim("D12 writers", writers == ["daily-audit-file"] and wf.get("permissions") == {"contents": "read"}, f"issues: write on {writers}, top permissions {wf.get('permissions')}")
         filing = jobs.get("daily-audit-file", {})
         claim("D12 filing runs", filing.get("needs") == "daily-audit" and "!cancelled()" in str(filing.get("if")), f"needs {filing.get('needs')}, if {filing.get('if')}")
+        main_only = {j: "github.ref == 'refs/heads/main'" in str(spec.get("if")) for j, spec in jobs.items()}
+        claim("D12 main only", main_only == {"daily-audit": True, "daily-audit-file": True}, f"jobs gated on main {main_only}")
         triggers = wf.get("on", wf.get(True, {}))
         claim("D12 triggers", sorted(triggers) == ["schedule", "workflow_dispatch"], f"triggers {triggers}")
 
