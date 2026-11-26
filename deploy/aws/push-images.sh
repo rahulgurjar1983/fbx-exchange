@@ -28,17 +28,32 @@ git -C "$root" worktree add --detach "$work/src" "$commit" >/dev/null
 export DOCKER_CONFIG="$work/docker"
 mkdir -p "$DOCKER_CONFIG"
 aws ecr get-login-password --region "$region" | docker login --username AWS --password-stdin "$registry" >/dev/null
+labels="$work/labels.yaml"
+{
+  echo "services:"
+  for built in minio chrony install front; do
+    printf '  %s:\n    build:\n      labels:\n        org.opencontainers.image.revision: "%s"\n' "$built" "$commit"
+  done
+} > "$labels"
 FBX_TAG="$commit" FBX_ENVIRONMENT=certification FBX_UID=65532 FBX_GID=65532 \
-  docker compose -p "fbx-push-${commit:0:12}" -f "$work/src/deploy/compose.yaml" build minio chrony install front
+  docker compose -p "fbx-push-${commit:0:12}" -f "$work/src/deploy/compose.yaml" -f "$labels" build minio chrony install front
 for service in exchange minio chrony front; do
   image="fbx-$service:$commit"
   target="$registry/fbx-$service:$commit"
-  if aws ecr describe-images --region "$region" --repository-name "fbx-$service" --image-ids "imageTag=$commit" >/dev/null 2>&1; then
-    echo "fbx-$service:$commit is already in ECR; tags are immutable"
-  else
+  if found="$(aws ecr describe-images --region "$region" --repository-name "fbx-$service" --image-ids "imageTag=$commit" 2>&1 >/dev/null)"; then
+    digest="$(aws ecr describe-images --region "$region" --repository-name "fbx-$service" --image-ids "imageTag=$commit" --query 'imageDetails[0].imageDigest' --output text)"
+    [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "describe-images gave '$digest' for $target, not sha256 and 64 hex digits" >&2; exit 1; }
+    docker pull -q "$registry/fbx-$service@$digest" >/dev/null
+    label="$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$registry/fbx-$service@$digest")"
+    [ "$label" = "$commit" ] || { echo "$target is already in ECR (tags are immutable) but its image's revision label is '$label', not $commit; it is not this commit's build: refused" >&2; exit 1; }
+    echo "fbx-$service:$commit is already in ECR with the revision label $commit; tags are immutable"
+  elif grep -qF ImageNotFoundException <<<"$found"; then
     docker tag "$image" "$target"
     docker push -q "$target" >/dev/null
+    digest="$(aws ecr describe-images --region "$region" --repository-name "fbx-$service" --image-ids "imageTag=$commit" --query 'imageDetails[0].imageDigest' --output text)"
+  else
+    echo "describe-images for $target failed: $found" >&2
+    exit 1
   fi
-  digest="$(aws ecr describe-images --region "$region" --repository-name "fbx-$service" --image-ids "imageTag=$commit" --query 'imageDetails[0].imageDigest' --output text)"
   echo "fbx-$service $registry/fbx-$service@$digest"
 done
