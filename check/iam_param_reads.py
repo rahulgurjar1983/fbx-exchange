@@ -1,7 +1,7 @@
 import argparse
-import fnmatch
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -15,7 +15,7 @@ PARAMETER = f"arn:aws:ssm:{REGION}:{ACCOUNT}:parameter"
 MAY_READ = {"fbx-pilot-cert-custody": f"{PARAMETER}/fbx-pilot/cert/testnet4-wallet-passphrase"}
 READS = ("ssm:GetParameter", "ssm:GetParameters", "ssm:GetParametersByPath", "ssm:GetParameterHistory")
 LISTS = ("ssm:DescribeParameters",)
-PROBES = (f"{PARAMETER}/fbx-pilot/hot/testnet4-wallet-passphrase", f"{PARAMETER}/fbx-pilot/cert/other", f"{PARAMETER}/fbx-pilot/cert/testnet4-wallet-passphrase-old",
+WITNESSES = (f"{PARAMETER}/fbx-pilot/hot/testnet4-wallet-passphrase", f"{PARAMETER}/fbx-pilot/cert/other", f"{PARAMETER}/fbx-pilot/cert/testnet4-wallet-passphrase-old",
           f"{PARAMETER}/fbx-pilot/cert", f"{PARAMETER}/fbx-pilot", f"{PARAMETER}/other",
           f"arn:aws:ssm:us-west-2:{ACCOUNT}:parameter/fbx-pilot/cert/testnet4-wallet-passphrase")
 KNOWN = {"aws_iam_role", "aws_iam_role_policy", "aws_iam_role_policy_attachment", "aws_iam_policy", "aws_iam_instance_profile", "aws_iam_user",
@@ -36,21 +36,96 @@ def listed(value):
     return value if isinstance(value, list) else [value]
 
 
+WILD = re.compile(r"[*?]")
+
+
+def glob(pattern, fold):
+    if "${" in pattern:
+        raise CannotJudge(f"the pattern {pattern!r} holds a policy variable")
+    body = "".join(".*" if c == "*" else "." if c == "?" else re.escape(c) for c in pattern)
+    return re.compile(body, re.DOTALL | (re.IGNORECASE if fold else 0))
+
+
 def matches(patterns, value, fold):
-    for p in listed(patterns):
-        if "${" in p:
-            raise CannotJudge(f"the pattern {p!r} holds a policy variable")
-        if fnmatch.fnmatchcase(value.lower() if fold else value, p.lower() if fold else p):
-            return True
-    return False
+    return any(glob(p, fold).fullmatch(value) for p in listed(patterns))
 
 
-def applies(statement, action, resource):
+def instance(pattern):
+    return pattern.replace("*", "x").replace("?", "x")
+
+
+def prefix(pattern):
+    m = WILD.search(pattern)
+    return pattern if m is None else pattern[:m.start()]
+
+
+def contains(outer, inner):
+    if outer == "*" or outer == inner:
+        return True
+    return outer.endswith("*") and not WILD.search(outer[:-1]) and prefix(inner).startswith(outer[:-1])
+
+
+def shape(statement):
     if ("Action" in statement) == ("NotAction" in statement) or ("Resource" in statement) == ("NotResource" in statement):
         raise CannotJudge(f"a statement without exactly one of Action/NotAction and Resource/NotResource: {statement}")
     if "Principal" in statement or "NotPrincipal" in statement:
         raise CannotJudge(f"an identity policy statement with a principal: {statement}")
-    hit = matches(statement["Action"], action, True) if "Action" in statement else not matches(statement["NotAction"], action, True)
+    if statement.get("Effect") not in ("Allow", "Deny"):
+        raise CannotJudge(f"a statement whose Effect is {statement.get('Effect')!r}")
+    for key in ("Resource", "NotResource"):
+        for p in listed(statement.get(key, [])):
+            glob(p, False)
+
+
+def acts(statement, action):
+    if "Action" in statement:
+        return matches(statement["Action"], action, True)
+    return not matches(statement["NotAction"], action, True)
+
+
+def covered(deny, resource):
+    if "Resource" in deny:
+        return matches(deny["Resource"], resource, False)
+    return not matches(deny["NotResource"], resource, False)
+
+
+def leaks(documents, action, own):
+    allows, denies = [], []
+    for source, doc in documents:
+        for statement in listed(doc.get("Statement", [])):
+            shape(statement)
+            if not acts(statement, action):
+                continue
+            if statement["Effect"] == "Deny":
+                if "Condition" not in statement:
+                    denies.append(statement)
+                continue
+            for key in ("NotAction", "NotResource", "Condition"):
+                if key in statement:
+                    raise CannotJudge(f"{source} has an Allow with {key} that applies to {action}, which this check does not model: {statement}")
+            allows.append((source, statement))
+    found = []
+    for source, statement in allows:
+        for allowed in listed(statement["Resource"]):
+            candidates = [*(("*",) if action in LISTS else WITNESSES), instance(allowed)]
+            candidates += [instance(p) for d in denies for p in listed(d.get("Resource", d.get("NotResource")))]
+            witness = next((c for c in candidates if c != own and glob(allowed, False).fullmatch(c) and not any(covered(d, c) for d in denies)), None)
+            if witness is not None:
+                found.append(f"{action} on {witness} is allowed ({source}: {allowed})")
+                continue
+            if not WILD.search(allowed):
+                continue
+            if any("NotResource" in d and not any(WILD.search(p) for p in listed(d["NotResource"])) for d in denies):
+                continue
+            if any("Resource" in d and any(contains(p, allowed) for p in listed(d["Resource"])) for d in denies):
+                continue
+            raise CannotJudge(f"cannot prove the denies cover {action} on {allowed} ({source})")
+    return found
+
+
+def applies(statement, action, resource):
+    shape(statement)
+    hit = acts(statement, action)
     if hit:
         hit = matches(statement["Resource"], resource, False) if "Resource" in statement else not matches(statement["NotResource"], resource, False)
     if hit and "Condition" in statement:
@@ -134,13 +209,9 @@ def judge_state(state):
             docs = role_documents(state, role)
             wrong = []
             for action in READS:
-                for resource in PROBES:
-                    got = decide(docs, action, resource)
-                    if got == "allowed":
-                        wrong.append(f"{action} on {resource} is allowed")
+                wrong += leaks(docs, action, own)
             for action in LISTS:
-                if decide(docs, action, "*") == "allowed":
-                    wrong.append(f"{action} on * is allowed")
+                wrong += leaks(docs, action, None)
             if own:
                 got = decide(docs, "ssm:GetParameter", own)
                 if got != "allowed":
