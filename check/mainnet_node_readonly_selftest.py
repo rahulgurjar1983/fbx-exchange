@@ -90,7 +90,7 @@ def main():
         results.append(("since_takes_iso_or_unix", ["--since 2026-11-23T18:00:00Z and 1795456800 differ"]))
 
     baseline = []
-    w0 = a["filter_log_events"][-1]["timestamp"] / 1000 + 60
+    w0 = int(a["filter_log_events"][-1]["timestamp"] / 1000) + 60
     start = getattr(m, "window_start", None)
     if start is None:
         baseline.append("mainnet_node_readonly.py has no window_start: --baseline <W0> is not built")
