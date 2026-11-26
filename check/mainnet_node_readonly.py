@@ -18,6 +18,7 @@ VOLUMES = ("vol-0f0ed20744403daa4", "vol-0c6a3fa453d1ca42c")
 MEASURE_GROUP = "fbx-pilot-node-measure"
 ALARMS = ("fbx-pilot-node-disk", "fbx-pilot-node-measure-missing")
 MEASURE_GAP_S = 5400
+BASELINE_S = 10800
 
 
 def parse_time(text):
@@ -28,6 +29,14 @@ def parse_time(text):
     if moment.tzinfo is None:
         raise ValueError(f"{text} has no time zone")
     return moment.timestamp()
+
+
+def window_start(since=None, baseline=None):
+    if (since is None) == (baseline is None):
+        raise ValueError("give --since <W0> (after the rollout) or --baseline <W0> (at W0: the 3 h before it), one of them")
+    if baseline is not None:
+        return parse_time(baseline) - BASELINE_S
+    return parse_time(since)
 
 
 def instance(answer, since):
@@ -120,14 +129,16 @@ def aws(*args):
 
 def main():
     parser = argparse.ArgumentParser(description="M.1 (plan 1zb section 4): AWS reads alone show the mainnet node kept running and syncing since --since.")
-    parser.add_argument("--since", required=True, help="the rollout's W0 time, Unix seconds or UTC ISO 8601")
+    window = parser.add_mutually_exclusive_group(required=True)
+    window.add_argument("--since", help="after the rollout: the window from W0 to now; W0 in Unix seconds or UTC ISO 8601")
+    window.add_argument("--baseline", help=f"at W0: the window of the {BASELINE_S} s before W0 to now; W0 in Unix seconds or UTC ISO 8601")
     args = parser.parse_args()
     if shutil.which("aws") is None:
         sys.exit("FAIL M.1: aws is required")
     try:
-        since = parse_time(args.since)
+        since = window_start(since=args.since, baseline=args.baseline)
     except ValueError as e:
-        sys.exit(f"FAIL M.1: --since {args.since!r}: {e}")
+        sys.exit(f"FAIL M.1: --since {args.since!r} --baseline {args.baseline!r}: {e}")
     try:
         account = aws("sts", "get-caller-identity", "--query", "Account")
         if account != ACCOUNT:
