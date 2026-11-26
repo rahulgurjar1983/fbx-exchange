@@ -13,7 +13,9 @@ PIN = ROOT / "check" / "fixtures" / "aws_managed_policies" / "AmazonSSMManagedIn
 NAME = "cert_role_reads_only_its_own_parameter_with_the_managed_policy"
 CONTAINED = "param_reads_are_contained_by_pattern"
 PARAM = "arn:aws:ssm:us-east-1:688090942172:parameter"
+LIVE_ROLE = "live_role_is_the_module_role"
 ROLE = "fbx-pilot-cert-custody"
+RECORDED = ROOT / "check" / "fixtures" / "iam_live_role" / ROLE
 OWN = "arn:aws:ssm:us-east-1:688090942172:parameter/fbx-pilot/cert/testnet4-wallet-passphrase"
 FAKE_AWS = r"""#!/usr/bin/env bash
 case "$*" in
@@ -22,6 +24,10 @@ case "$*" in
   "iam get-policy-version --policy-arn arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore --version-id "*" --query PolicyVersion.Document --output json") cat "$FAKE_DOCUMENT" ;;
   "iam get-policy --policy-arn arn:aws:iam::aws:policy/"*" --query Policy.DefaultVersionId --output text") name="${4##*/}"; cat "$FAKE_PINS/$name.version" ;;
   "iam get-policy-version --policy-arn arn:aws:iam::aws:policy/"*" --version-id "*" --query PolicyVersion.Document --output json") name="${4##*/}"; cat "$FAKE_PINS/$name.document" ;;
+  "iam get-role --role-name "*" --output json") [ "$4" = "$FAKE_ROLE" ] || { echo "An error occurred (NoSuchEntity) when calling the GetRole operation" >&2; exit 254; }; cat "$FAKE_LIVE/get-role.json" ;;
+  "iam list-attached-role-policies --role-name $FAKE_ROLE --output json") cat "$FAKE_LIVE/list-attached-role-policies.json" ;;
+  "iam list-role-policies --role-name $FAKE_ROLE --output json") cat "$FAKE_LIVE/list-role-policies.json" ;;
+  "iam get-role-policy --role-name $FAKE_ROLE --policy-name "*" --output json") cat "$FAKE_LIVE/get-role-policy-$6.json" ;;
   *) echo "fake aws: unexpected $*" >&2; exit 2 ;;
 esac
 """
@@ -169,10 +175,11 @@ def main():
         doc["Statement"][0]["Action"].append("ssm:GetParametersByPath")
         other.write_text(json.dumps(doc))
 
-        def live(version, document, account="688090942172"):
+        def live(version, document, account="688090942172", role=None, answers=None, name=ROLE):
             env = {"PATH": f"{fake}:{os.environ['PATH']}", "HOME": os.environ.get("HOME", "/"), "FAKE_VERSION": version, "FAKE_DOCUMENT": str(document),
-                   "FAKE_ACCOUNT": account, "FAKE_PINS": str(fake)}
-            return subprocess.run([sys.executable, "-I", str(CHECK), "--live", str(MODULE)], capture_output=True, text=True, timeout=600, env=env, check=False)
+                   "FAKE_ACCOUNT": account, "FAKE_PINS": str(fake), "FAKE_ROLE": name, "FAKE_LIVE": str(answers or RECORDED)}
+            extra = ["--live-role", role] if role else []
+            return subprocess.run([sys.executable, "-I", str(CHECK), "--live", *extra, str(MODULE)], capture_output=True, text=True, timeout=900, env=env, check=False)
 
         r = live("v2", same)
         if r.returncode != 0 or "PASS T.4b live" not in r.stdout:
@@ -183,6 +190,52 @@ def main():
             if r.returncode == 0 or says not in r.stdout + r.stderr:
                 problems.append(f"--live with {what} exited {r.returncode} without saying {says!r}: {(r.stdout + r.stderr)[-300:]}")
 
+        def answers(edit):
+            folder = Path(tempfile.mkdtemp(dir=tmp))
+            for f in RECORDED.glob("*.json"):
+                (folder / f.name).write_text(f.read_text())
+            module_doc = policy(state)
+            body = json.loads((folder / f"get-role-policy-{ROLE}.json").read_text())
+            body["PolicyDocument"] = module_doc
+            (folder / f"get-role-policy-{ROLE}.json").write_text(json.dumps(body))
+            edit(folder)
+            return folder
+
+        def edit_json(folder, name, change):
+            body = json.loads((folder / name).read_text())
+            change(body)
+            (folder / name).write_text(json.dumps(body))
+
+        if not (RECORDED / "get-role.json").is_file():
+            problems.append(f"{LIVE_ROLE}: the recorded answers {RECORDED.relative_to(ROOT)} are missing")
+        else:
+            r = live("v2", same, role=ROLE)
+            said = r.stdout + r.stderr
+            if r.returncode == 0 or "differs" not in said or "parameter/fbx-pilot/hot/testnet4-wallet-passphrase is allowed" not in said:
+                problems.append(f"{LIVE_ROLE}: the recorded role of rollout c1-20261126 (no deny) gave exit {r.returncode} without saying it differs and reads hot/*: {said[-500:]}")
+            r = live("v2", same, role=ROLE, answers=answers(lambda f: None))
+            if r.returncode != 0 or f"PASS T.4b live-role {ROLE}" not in r.stdout:
+                problems.append(f"{LIVE_ROLE}: the module's own policies, live, gave exit {r.returncode}: {(r.stdout + r.stderr)[-500:]}")
+            for what, edit, says in (
+                ("a permissions boundary", lambda f: edit_json(f, "get-role.json", lambda b: b["Role"].update(PermissionsBoundary={
+                    "PermissionsBoundaryType": "Policy", "PermissionsBoundaryArn": "arn:aws:iam::688090942172:policy/boundary"})), "permissions boundary"),
+                ("an extra attached policy", lambda f: edit_json(f, "list-attached-role-policies.json", lambda b: b["AttachedPolicies"].append(
+                    {"PolicyName": "AmazonEC2ContainerRegistryReadOnly", "PolicyArn": "arn:aws:iam::aws:policy/AmazonEC2ContainerRegistryReadOnly"})), "differs"),
+                ("an extra inline policy", lambda f: (edit_json(f, "list-role-policies.json", lambda b: b["PolicyNames"].append("extra")),
+                                                      (f / "get-role-policy-extra.json").write_text(json.dumps({"RoleName": ROLE, "PolicyName": "extra", "PolicyDocument": {
+                                                          "Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Action": "s3:GetObject", "Resource": "*"}]}}))), "differs"),
+                ("no attached policy", lambda f: edit_json(f, "list-attached-role-policies.json", lambda b: b.update(AttachedPolicies=[])), "differs"),
+            ):
+                r = live("v2", same, role=ROLE, answers=answers(edit))
+                if r.returncode == 0 or says not in r.stdout + r.stderr:
+                    problems.append(f"{LIVE_ROLE}: {what} gave exit {r.returncode} without saying {says!r}: {(r.stdout + r.stderr)[-300:]}")
+            r = live("v2", same, role="fbx-nobody", answers=answers(lambda f: None), name="fbx-nobody")
+            if r.returncode == 0 or "fbx-nobody" not in r.stdout + r.stderr:
+                problems.append(f"{LIVE_ROLE}: a role the module does not hold gave exit {r.returncode}: {(r.stdout + r.stderr)[-300:]}")
+            r = live("v2", same, account="123456789012", role=ROLE, answers=answers(lambda f: None))
+            if r.returncode == 0 or "not the pilot's" not in r.stdout + r.stderr:
+                problems.append(f"{LIVE_ROLE}: another account's credentials gave exit {r.returncode}: {(r.stdout + r.stderr)[-300:]}")
+
     if problems:
         print(f"FAIL T.4b {NAME}: {'; '.join(problems)}")
         sys.exit(1)
@@ -190,6 +243,8 @@ def main():
           f"{ROLE} read its passphrase alone; refused: no deny, a deny sparing the cert path or covering its own, a deny without GetParameters, a Condition, "
           f"a path grant, a policy variable, an unpinned managed policy, an inline_policy block, a foreign managed_policy_arns entry, an unknown IAM kind, "
           f"a NotAction customer policy, a policy bound to a role the state lacks; --live fails on a newer default version, another document or another account")
+    print(f"PASS T.4b {LIVE_ROLE}: --live-role on the recorded IAM answers of {ROLE} (2026-11-26) fails: the rollout's role differs from the module and reads hot/*; "
+          f"the module's own set passes; a permissions boundary, an extra attached or inline policy, no attached policy, a role the module lacks and another account each fail")
     print(f"PASS T.4b {CONTAINED}: no sample ARNs: an Allow on parameter/secret, a deny with a narrow exception, ssm:* on a path, Resource * behind denies of the old probes' paths, "
           f"a deny behind a Condition each fail with a witness ARN; an Allow with NotResource or NotAction, and a deny it cannot prove covers an Allow, fail closed; a path allowed and denied passes")
 

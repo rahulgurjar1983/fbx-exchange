@@ -1,0 +1,4 @@
+{
+  "read_at": "2026-11-26T08:45:50Z",
+  "read_by": "aws iam get-role, list-attached-role-policies, list-role-policies, get-role-policy --output json (read-only, AWS_PROFILE=fbx-pilot); the role rollout c1-20261126 made at W1, before the deny"
+}
