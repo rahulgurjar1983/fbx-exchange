@@ -332,6 +332,9 @@ grep -q '^FAIL 4.8 certification_role_pulls_only_the_pilot_repositories: .*fbx-o
 if as 361248982964 bash "$copy/pilot-iam-check.sh" > "$fake/out" 2>&1; then echo "FAIL: pilot-iam-check.sh ran with another account's credentials" >&2; exit 1; fi
 echo "PASS: pilot-iam-check.sh passes only when both cross writes are explicitly denied with each bucket's policy and the certification role pulls the four repositories alone, and names what failed"
 
+"${offline[@]}" terraform -chdir="$aws/terraform" init -backend=false -input=false -lockfile=readonly -no-color >/dev/null
+python3 -I "$root/check/iam_param_reads.py" "$module" "$aws/terraform"
+
 shellcheck "$aws/pilot-tf.sh" "$aws/pilot-play.sh" "$aws/push-images.sh" "$aws/pilot-iam-check.sh" "$aws/ses-smtp-key.sh" "$aws/pilot-rollout.sh" "$root/check/pilot_deploy.sh"
 shellcheck -e SC2034 "$aws/pilot-kratos-admin.sh"
 shellcheck -e SC1091,SC2154 "$aws/pilot-smoke-invite.sh" "$aws/pilot-smoke-cleanup.sh" "$aws/pilot-reset-identity.sh"
