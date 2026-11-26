@@ -32,6 +32,11 @@ def main():
         "a non-literal": 'resource "aws_vpc_security_group_egress_rule" "r" {\n  description = local.text\n}\n',
         "a Unicode dash in a nested ingress block": 'resource "aws_security_group" "g" {\n  description = "ok"\n  ingress {\n    description = "a – b"\n  }\n}\n',
         "a heredoc": 'resource "aws_security_group" "g" {\n  description = <<EOT\nx\nEOT\n}\n',
+        "a one-line block (review round 1)": 'resource "aws_security_group" "g" { description = "the exchange\'s" }\n',
+        "a trailing comment after the brace": 'resource "aws_security_group" "g" { # the exchange group\n  description = "the exchange\'s"\n}\n',
+        "a trailing comment after the description": 'resource "aws_security_group" "g" {\n  description = "the exchange\'s" # note\n}\n',
+        "an indented declaration": '  resource "aws_security_group_rule" "r" {\n  description = "the exchange\'s"\n}\n',
+        "a declaration with no space before its brace": 'resource "aws_vpc_security_group_ingress_rule" "r"{\n  description = "the exchange\'s"\n}\n',
     }
     with tempfile.TemporaryDirectory() as tmp:
         base = Path(tmp)
