@@ -10,6 +10,7 @@ LIMIT = 255
 RESOURCE = re.compile(r'^\s*resource\s+"([a-z0-9_]+)"\s+"([A-Za-z0-9_-]+)"\s*\{(.*)$')
 DECLARED = re.compile(r'resource\s*"?(' + "|".join(KINDS) + r')\b')
 BLOCK = re.compile(r"^\s*([a-z_]+)\s*\{\s*$")
+INLINE_BLOCK = re.compile(r'^\s*(dynamic\s+"[^"]*"|[a-z_]+)\s*\{\s*\S')
 DESCRIPTION = re.compile(r"^\s*description\s*=\s*(.*?)\s*$")
 LITERAL = re.compile(r'"((?:[^"\\]|\\.)*)"')
 
@@ -82,6 +83,8 @@ def scan(base):
                         continue
                     resource, depth, nested = f"{m.group(1)}.{m.group(2)}", 1, []
                 continue
+            if (inline := INLINE_BLOCK.match(line)):
+                refused.append(f"{shown} {resource}: a nested {inline.group(1)} block on one line, which this scan does not read; write it over lines")
             if depth == 1 and not nested and (d := DESCRIPTION.match(line)):
                 where = f"{shown} {resource}"
             elif depth >= 2 and (d := DESCRIPTION.match(line)):
