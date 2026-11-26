@@ -78,8 +78,8 @@ def main():
             "ssm:GetParameters on arn:aws:ssm:us-east-1:688090942172:parameter/fbx-pilot/hot/testnet4-wallet-passphrase is allowed")
     refused("an allow of ssm:Get* behind a Condition", with_policy(state, lambda d: d["Statement"].append(
         {"Effect": "Allow", "Action": "ssm:Get*", "Resource": "*", "Condition": {"StringEquals": {"aws:RequestedRegion": "us-east-1"}}})), "cannot judge")
-    refused("an allow of ssm:GetParametersByPath on a path", with_policy(state, lambda d: d["Statement"].append(
-        {"Effect": "Allow", "Action": "ssm:GetParametersByPath", "Resource": "arn:aws:ssm:*:*:parameter/fbx-pilot"})), "ssm:GetParametersByPath on arn:aws:ssm:us-east-1:688090942172:parameter/fbx-pilot is allowed")
+    refused("an allow of ssm:GetParametersByPath that the deny spares", with_policy(state, lambda d: d["Statement"].append(
+        {"Effect": "Allow", "Action": "ssm:GetParametersByPath", "Resource": "arn:aws:ssm:*:*:parameter/fbx-pilot/cert/*"})), f"ssm:GetParametersByPath on {OWN} is allowed")
     refused("a resource with a policy variable", with_policy(state, lambda d: d["Statement"].append(
         {"Effect": "Allow", "Action": "ssm:GetParameter", "Resource": "arn:aws:ssm:us-east-1:688090942172:parameter/${aws:username}"})), "cannot judge")
     unpinned = copy.deepcopy(state)
@@ -102,7 +102,9 @@ def main():
                                       {"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "NotAction": "ec2:*", "Resource": "*"}]})}})
     customer["resources"].append({"address": "aws_iam_role_policy_attachment.extra", "type": "aws_iam_role_policy_attachment", "mode": "managed",
                                   "values": {"role": ROLE, "policy_arn": "arn:aws:iam::688090942172:policy/extra"}})
-    refused("a customer policy with NotAction attached", customer, "ssm:DescribeParameters on * is allowed")
+    refused("a customer policy with NotAction attached", customer, f"ssm:GetParameterHistory on {OWN} is allowed")
+    nodeny = with_policy(customer, lambda d: d.update(Statement=[s for s in d["Statement"] if s.get("Effect") != "Deny"]))
+    refused("that customer policy without the deny", nodeny, "ssm:DescribeParameters on * is allowed")
     by_name = copy.deepcopy(state)
     resource(by_name, "aws_iam_role_policy.cert_custody")["values"]["role"] = ROLE
     if m.judge_state(by_name)[1]:
