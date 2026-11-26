@@ -36,8 +36,8 @@ sha() { sha256sum "$1" | cut -d' ' -f1; }
 case "$1" in
   init) exit 0 ;;
   plan)
-    if [ "${2:-}" = -destroy ]; then tf plan -destroy -var-file="$vars" -out="$destroy_saved"; exit; fi
-    tf "$@" -var-file="$vars" -out="$saved"
+    if [ "${2:-}" = -destroy ]; then tf plan -destroy -input=false -var-file="$vars" -out="$destroy_saved"; exit; fi
+    tf plan -input=false "${@:2}" -var-file="$vars" -out="$saved"
     exit
     ;;
   apply)
@@ -57,7 +57,7 @@ case "$1" in
     tf show -json "$copy" > "$private/plan.json"
     python3 -I "$check" "${flags[@]}" "$private/plan.json"
     [ "$(sha "$copy")" = "$before" ] || { echo "refused: the private copy of $file changed while it was checked" >&2; exit 1; }
-    tf apply "$copy"
+    tf apply -input=false "$copy"
     exit
     ;;
   show)

@@ -85,9 +85,17 @@ directory `/opt/fbx/state/verifier`:
 - `$HOME/.config/fbx/pilot.tfvars`, outside the repository, holding the owner's values. Never commit it:
 
   ```hcl
-  alert_email = "<the owner's paging address>"
-  budget_usd  = "<the approved monthly AWS spend in USD>"
+  alert_email      = "<the owner's paging address>"
+  budget_usd       = "<the approved monthly AWS spend in USD>"
+  exchange_ami     = "<the Debian AMI in us-east-1, below>"
+  phase            = "certification"
+  tester_addresses = ["<each tester's address>"]
   ```
+
+  Every variable of `deploy/aws/terraform/pilot` without a default is here, or set by
+  `pilot-tf.sh` (`operator_cidr`, `ssh_public_key`), and `check/runbook_tfvars.py` keeps it so.
+  `pilot-tf.sh` runs `plan`, `apply` and `destroy` with `-input=false`, so a missing one fails at
+  once with "No value for required variable" (issue #203), never a prompt.
 
 - A management-account sign-in with MFA for `fbx-pilot-operator`. The role trusts account
   361248982964 only with MFA. A role session of `OrganizationAccountAccessRole` carries no MFA, so it
@@ -617,7 +625,7 @@ and end in `~/.config/fbx/pilot-rollout-<id>.jsonl`, and its `rollback` reads on
 **Owner inputs, before step 1.**
 
 - `~/.config/fbx/pilot.tfvars` gains `phase = "certification"` and `tester_addresses = [...]`,
-  beside `alert_email` and `budget_usd`.
+  beside `alert_email`, `budget_usd` and `exchange_ami` (W2's gate plans with the file alone).
 - `~/.config/fbx/pilot-invites` lists the testers, one address a line, and nothing else.
 - The budget ruling of spec 1x section 13 question 7.
 - `AWS_PROFILE=default` works for the management account 361248982964; W3 and R3 write the one NS
