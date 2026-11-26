@@ -1,5 +1,6 @@
 import copy
 import json
+import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -87,6 +88,32 @@ def main():
         results.append((name, problems))
     if m.parse_time("2026-11-23T18:00:00Z") != m.parse_time("1795456800"):
         results.append(("since_takes_iso_or_unix", ["--since 2026-11-23T18:00:00Z and 1795456800 differ"]))
+
+    baseline = []
+    w0 = a["filter_log_events"][-1]["timestamp"] / 1000 + 60
+    start = getattr(m, "window_start", None)
+    if start is None:
+        baseline.append("mainnet_node_readonly.py has no window_start: --baseline <W0> is not built")
+    else:
+        if start(baseline=str(int(w0))) != w0 - 10800:
+            baseline.append(f"--baseline {int(w0)} starts at {start(baseline=str(int(w0)))}, not the 3 h (10800 s) before W0")
+        said = run(at_since=start(baseline=str(int(w0))), at_now=w0)
+        if said != passed:
+            baseline.append(f"the recorded answers judged as a baseline just after the last line give {said!r}, not the PASS line")
+        said = run(at_since=start(since=str(int(w0))), at_now=w0)
+        if not said.startswith("FAIL M.1: no fbx-pilot-node-measure line since the window's start"):
+            baseline.append(f"--since W0 at W0 gives {said!r}, not the empty-window FAIL the rollout saw")
+        for kwargs in ({}, {"since": "1", "baseline": "1"}):
+            try:
+                start(**kwargs)
+                baseline.append(f"window_start({kwargs}) did not refuse: --since and --baseline are one or the other")
+            except ValueError:
+                pass
+    for argv in (["--baseline", "2026-11-26T06:59:16Z", "--since", "2026-11-26T06:59:16Z"], []):
+        r = subprocess.run([sys.executable, "-I", str(CHECK), *argv], capture_output=True, text=True, timeout=60, env={"PATH": "/nonexistent"})
+        if r.returncode == 0 or "--since" not in r.stderr or "--baseline" not in r.stderr:
+            baseline.append(f"mainnet_node_readonly.py {' '.join(argv) or '(no window)'} exited {r.returncode} without naming --since and --baseline: {r.stderr.strip()[-200:]}")
+    results.append(("baseline_window_is_the_3_h_before_w0", baseline))
 
     failed = 0
     for name, problems in results:
