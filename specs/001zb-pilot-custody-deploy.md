@@ -121,6 +121,7 @@ slow sync never buys surplus credits (US$0.05 per vCPU-hour, fact 10).
 | Exchange rule | tcp 9443 into `sg-0907e29bfc5fb2cbf` from the group `fbx-pilot-cert-custody` only |
 | Role | `fbx-pilot-cert-custody`: `AmazonSSMManagedInstanceCore`; ECR pull on `fbx-custody` only; `ssm:GetParameter` on `/fbx-pilot/cert/testnet4-wallet-passphrase` only; logs on its two groups; metrics in `fbx-pilot/cert` only. **Build 4 ruling (finding 3):** the managed policy grants `ssm:GetParameter` and `GetParameters` on `*` (fact 30), so the role's own policy holds one explicit `Deny` of `ssm:GetParameter`, `GetParameters`, `GetParametersByPath` and `GetParameterHistory` with `NotResource` the passphrase's ARN alone, and of `ssm:DescribeParameters` (it takes no parameter ARN) on `*`. The managed policy stays, so Session Manager is unchanged; the deny is what an offline check can prove (T.4b) |
 | Admin | Session Manager only; `sshd` listens on loopback, reached by `AWS-StartSSHSession` (`deploy/pilot/play.sh`'s pattern) |
+| Key pair | `fbx-pilot-cert-custody` (`aws_key_pair`), the operator's Ed25519 public key from `~/.config/fbx/pilot-cert-ssh.pub`, the instance's `key_name`: the SSH over Session Manager logs in with it. Build 4 (finding 7): the module and `pilot_cert_plan.py`'s list always held it; sections 3 and 7 did not, and now do (P.1) |
 
 **The node.** User `bitcoin-testnet4`; datadir `/srv/bitcoin-testnet4` on the data volume (0750,
 group `bitcoin-testnet4`), mounted `noatime,nodev,nosuid,noexec`. Configuration: `chain=testnet4`,
@@ -731,7 +732,7 @@ sets it); `cert_custody_ami` has its default. No other variable lacks a default,
 | Step | Write | Gate before the next | Monthly cost |
 |---|---|---|---|
 | W0 | none: M.1 baseline, `mainnet_node_readonly.py --baseline <W0>` (the 3 h before W0, section 4); the owner's yes recorded | journal line | 0 |
-| W1 | `deploy/pilot-cert/tf.sh plan`, then `apply`: group, 9443 rule, role and profile, instance, data volume and attachment, ECR repository, two log groups, filters, six alarms | `check/pilot_cert_plan.py` passes; `iam_param_reads.py --live` (the pin is AWS's default version); T.4 live; `plan -detailed-exitcode` exit 0 after | section 7 table |
+| W1 | `deploy/pilot-cert/tf.sh plan`, then `apply`: group, 9443 rule, role and profile, key pair, instance, data volume and attachment, ECR repository, two log groups, filters, six alarms | `check/pilot_cert_plan.py` passes; `iam_param_reads.py --live` (the pin is AWS's default version); T.4 live; `plan -detailed-exitcode` exit 0 after | section 7 table |
 | W2 | `aws ssm put-parameter` of the passphrase | `describe-parameters`: version 1, `SecureString` | 0 |
 | W3 | `push-custody-image.sh <fbx-custody checkout> <commit>` | the digest from `describe-images` | 0.02 |
 | W4 | `ls -l /dev/disk/by-id` read over Session Manager first, recorded (the device names the play's link rule accepts: the volume's link and any `_1` alias of the same device); S-1's sampler started before the node (section 8); then `play.sh` node part: volume by id (N.3), node, timer, agent, the AWS CLI 2.40.0 pinned by SHA-256 (fact 23) and the wallet script | N.1-N.7; then the sync and gate S-1 | 0 |
