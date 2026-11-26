@@ -1,0 +1,53 @@
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.40s
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.04s
+     Running `fuzz/target/x86_64-unknown-linux-gnu/release/record_line -artifact_prefix=fuzz/artifacts/record_line/ -timeout=10 -rss_limit_mb=2048 -malloc_limit_mb=512 fuzz/regressions/record_line/w3-hang`
+INFO: Running with entropic power schedule (0xFF, 100).
+INFO: Seed: 260000869
+INFO: Loaded 1 modules   (56354 inline 8-bit counters): 56354 [0x5ecd719297e0, 0x5ecd71937402), 
+INFO: Loaded 1 PC tables (56354 PCs): 56354 [0x5ecd71937408,0x5ecd71a13628), 
+fuzz/target/x86_64-unknown-linux-gnu/release/record_line: Running 1 inputs 1 time(s) each.
+Running: fuzz/regressions/record_line/w3-hang
+ALARM: working on the last Unit for 11 seconds
+       and the timeout value is 10 (use -timeout=N to change)
+==1493619== ERROR: libFuzzer: timeout after 11 seconds
+    #0 0x5ecd71473081 in __sanitizer_print_stack_trace ??:?
+    #1 0x5ecd715192fd in fuzzer::PrintStackTrace() /cargo/registry/src/index.crates.io-1949cf8c6b5b557f/libfuzzer-sys-0.4.13/libfuzzer/FuzzerUtil.cpp:210
+    #2 0x5ecd715a0d67 in fuzzer::Fuzzer::AlarmCallback() /cargo/registry/src/index.crates.io-1949cf8c6b5b557f/libfuzzer-sys-0.4.13/libfuzzer/FuzzerLoop.cpp:304
+    #3 0x5ecd715a0d67 in fuzzer::Fuzzer::AlarmCallback() /cargo/registry/src/index.crates.io-1949cf8c6b5b557f/libfuzzer-sys-0.4.13/libfuzzer/FuzzerLoop.cpp:278
+    #4 0x773a8da4532f in __GI___sigaction :?
+    #5 0x5ecd7150eded in __sanitizer_cov_trace_const_cmp8 /cargo/registry/src/index.crates.io-1949cf8c6b5b557f/libfuzzer-sys-0.4.13/libfuzzer/FuzzerTracePC.cpp:498
+    #6 0x5ecd71764815 in <fbx_journal::record::Record>::parse_line /work/crates/fbx-journal/src/record.rs:1110
+    #7 0x5ecd714a5891 in record_line::_::__libfuzzer_sys_run /work/fuzz/fuzz_targets/record_line.rs:10
+    #8 0x5ecd714c6a25 in rust_fuzzer_test_input /cargo/registry/src/index.crates.io-1949cf8c6b5b557f/libfuzzer-sys-0.4.13/src/lib.rs:276
+    #9 0x5ecd714c8634 in std::panicking::catch_unwind::do_call::<libfuzzer_sys::test_input_wrap::{closure#0}, i32> /cargo/registry/src/index.crates.io-1949cf8c6b5b557f/libfuzzer-sys-0.4.13/src/lib.rs:62
+    #10 0x5ecd714c8634 in do_call<libfuzzer_sys::test_input_wrap::{closure_env#0}, i32> /rustc/504869653f510b279c542e65ccd1ea9710c119ba/library/std/src/panicking.rs:576
+    #11 0x5ecd714c926b in __rust_try libfuzzer_sys.e940b4ea9ce7846e-cgu.0:?
+    #12 0x5ecd714c7d2d in LLVMFuzzerTestOneInput /rustc/504869653f510b279c542e65ccd1ea9710c119ba/library/std/src/panicking.rs:544
+    #13 0x5ecd714c7d2d in catch_unwind<libfuzzer_sys::test_input_wrap::{closure_env#0}, i32> /rustc/504869653f510b279c542e65ccd1ea9710c119ba/library/std/src/panic.rs:359
+    #14 0x5ecd714c7d2d in test_input_wrap /cargo/registry/src/index.crates.io-1949cf8c6b5b557f/libfuzzer-sys-0.4.13/src/lib.rs:60
+    #15 0x5ecd715a151f in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /cargo/registry/src/index.crates.io-1949cf8c6b5b557f/libfuzzer-sys-0.4.13/libfuzzer/FuzzerLoop.cpp:619
+    #16 0x5ecd714e5b7c in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /cargo/registry/src/index.crates.io-1949cf8c6b5b557f/libfuzzer-sys-0.4.13/libfuzzer/FuzzerDriver.cpp:335 (discriminator 2)
+    #17 0x5ecd714fbfb8 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /cargo/registry/src/index.crates.io-1949cf8c6b5b557f/libfuzzer-sys-0.4.13/libfuzzer/FuzzerDriver.cpp:871 (discriminator 1)
+    #18 0x5ecd714c9326 in main /cargo/registry/src/index.crates.io-1949cf8c6b5b557f/libfuzzer-sys-0.4.13/libfuzzer/FuzzerMain.cpp:20
+    #19 0x773a8da2a1c9 in __libc_start_call_main csu/../sysdeps/x86/libc-start.c:58
+    #20 0x773a8da2a28a in __libc_start_main_impl csu/../csu/libc-start.c:360
+    #21 0x5ecd713dcf24 in _start ??:?
+
+SUMMARY: libFuzzer: timeout
+────────────────────────────────────────────────────────────────────────────────
+
+Error: Fuzz target exited with exit status: 70
+
+Stack backtrace:
+   0: anyhow::error::<impl anyhow::Error>::msg
+   1: cargo_fuzz::project::FuzzProject::exec_fuzz
+   2: cargo_fuzz::main
+   3: std::sys::backtrace::__rust_begin_short_backtrace
+   4: std::rt::lang_start::{{closure}}
+   5: std::rt::lang_start_internal
+   6: main
+   7: __libc_start_call_main
+             at ./csu/../sysdeps/nptl/libc_start_call_main.h:58:16
+   8: __libc_start_main_impl
+             at ./csu/../csu/libc-start.c:360:3
+   9: _start

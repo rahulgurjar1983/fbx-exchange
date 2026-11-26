@@ -1,0 +1,253 @@
+import json
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
+sys.path.insert(0, str(HERE))
+
+import daily_audit_selftest as audit
+import fuzz_journal
+import yaml
+
+SCRIPT = HERE / "fuzz_journal.py"
+FIXTURES = HERE / "fixtures" / "fuzz_journal"
+WORKFLOW = ROOT / ".github" / "workflows" / "fuzz-journal.yml"
+CI = ROOT / ".github" / "workflows" / "ci.yml"
+SHA = "349184bf" + "0" * 32
+TOKEN = audit.TOKEN
+REPO = audit.REPO
+MARKER = "SECRET-INPUT-BYTES-0123"
+
+FAKE_CARGO = """#!{python} -I
+import json, os, re, sys
+from pathlib import Path
+args = sys.argv[1:]
+with open(os.environ["FAKE_LOG"], "a") as log:
+    log.write(json.dumps(args) + "\\n")
+if args[:1] != ["+" + os.environ["FAKE_NIGHTLY"]]:
+    print("no such toolchain", file=sys.stderr)
+    sys.exit(1)
+args = args[1:]
+if args == ["fuzz", "--version"]:
+    print("cargo-fuzz " + os.environ["FAKE_CARGO_FUZZ"])
+    sys.exit(0)
+if args[:2] == ["fuzz", "build"]:
+    sys.exit(0)
+if args[:1] == ["run"] and "seed_corpus" in args:
+    out = Path(args[-1])
+    for t in ("record_line", "segment_bytes", "chain_replay"):
+        (out / t).mkdir(parents=True, exist_ok=True)
+        (out / t / "seed").write_text("seed")
+    (out / "journal.dict").write_text('"x"\\n')
+    sys.exit(0)
+if args[:2] in (["fuzz", "run"], ["fuzz", "cmin"], ["fuzz", "tmin"]):
+    target = args[6]
+    crash = os.environ.get("FAKE_CRASH_TARGET")
+    if args[1] == "cmin":
+        sys.exit(0)
+    if args[1] == "tmin":
+        out = next(a.split("=", 1)[1] for a in args if a.startswith("-exact_artifact_path="))
+        Path(out).write_text(os.environ["FAKE_MARKER"])
+        sys.exit(0)
+    prefix = next((a.split("=", 1)[1] for a in args if a.startswith("-artifact_prefix=")), None)
+    if prefix is not None:
+        if target == crash:
+            Path(prefix, "crash-" + "a" * 40).write_text(os.environ["FAKE_MARKER"])
+        sys.exit(0)
+    sys.stderr.write(Path(os.environ["FAKE_REPORT"]).read_text())
+    sys.exit(1)
+print("unexpected cargo call: " + " ".join(args), file=sys.stderr)
+sys.exit(99)
+"""
+
+
+def report(name):
+    return (FIXTURES / f"{name}.log").read_text()
+
+
+def rebuilt(text):
+    text = re.sub(r"0x[0-9a-f]{6,16}", lambda m: "0x" + "%x" % (int(m.group(0), 16) ^ 0x5a5a), text)
+    text = re.sub(r"::h[0-9a-f]{16}", "::h0123456789abcdef", text)
+    return re.sub(r"\.rs:\d+(:\d+)?", ".rs:9999:1", text)
+
+
+class Box:
+    def __init__(self, tmp, name):
+        self.dir = Path(tmp) / name
+        self.bin = self.dir / "bin"
+        self.bin.mkdir(parents=True)
+        self.home = self.dir / "srv-data"
+        self.home.mkdir()
+        self.log = self.dir / "calls.log"
+        self.log.write_text("")
+        self.outcome = self.dir / "outcome.json"
+        self.attempt = 1
+        cargo = self.bin / "cargo"
+        cargo.write_text(FAKE_CARGO.format(python=sys.executable))
+        cargo.chmod(0o755)
+        (self.bin / "addr2line").write_text("#!/bin/sh\nexit 0\n")
+        (self.bin / "addr2line").chmod(0o755)
+
+    def env(self, **extra):
+        env = {
+            "PATH": str(self.bin),
+            "FAKE_LOG": str(self.log),
+            "FAKE_NIGHTLY": fuzz_journal.NIGHTLY,
+            "FAKE_CARGO_FUZZ": fuzz_journal.CARGO_FUZZ,
+            "FAKE_REPORT": str(FIXTURES / "w1-panic.log"),
+            "FAKE_MARKER": MARKER,
+            "FBX_FUZZ_HOME": str(self.home),
+            "GITHUB_SHA": SHA,
+            "GITHUB_RUN_ID": "777",
+            "GITHUB_RUN_ATTEMPT": str(self.attempt),
+            "GITHUB_REF": "refs/heads/main",
+        }
+        self.attempt += 1
+        env.update(extra)
+        return {k: v for k, v in env.items() if v is not None}
+
+    def run(self, *args, **extra):
+        if self.outcome.exists():
+            self.outcome.unlink()
+        return subprocess.run([sys.executable, "-I", str(SCRIPT), *args], capture_output=True, text=True, env=self.env(**extra), cwd=self.dir)
+
+    def calls(self):
+        return [json.loads(line) for line in self.log.read_text().splitlines()]
+
+
+def file(gh, outcome_text, result="success", ref="refs/heads/main"):
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "GITHUB_TOKEN": TOKEN,
+        "GITHUB_REPOSITORY": REPO,
+        "GITHUB_API_URL": gh.url,
+        "GITHUB_SERVER_URL": "https://github.com",
+        "GITHUB_RUN_ID": "777",
+        "GITHUB_SHA": SHA,
+        "FBX_FUZZ_OUTCOME": outcome_text,
+        "FBX_FUZZ_RUN_RESULT": result,
+        "GITHUB_REF": ref,
+    }
+    env = {k: v for k, v in env.items() if v is not None}
+    return subprocess.run([sys.executable, "-I", str(SCRIPT), "file"], capture_output=True, text=True, env=env)
+
+
+def crash(target="record_line", kind="panic", sig="0123456789ab", minimised=True):
+    path = f"/srv/data/fbx-fuzz/journal/{target}/crashes/{SHA}-777-1/crash-{'a' * 40}"
+    small = f"/srv/data/fbx-fuzz/journal/{target}/crashes/{SHA}-777-1/work/minimized-crash-{'a' * 40}"
+    return {"target": target, "kind": kind, "signature": sig, "input": path, "minimised": small if minimised else None, "reproduced": True}
+
+
+def outcome(*crashes):
+    return json.dumps({"commit": SHA, "toolchain": fuzz_journal.NIGHTLY, "cargo_fuzz": fuzz_journal.CARGO_FUZZ, "crashes": list(crashes)})
+
+
+def out(r):
+    return f"exit {r.returncode}: {(r.stdout + r.stderr).strip()[-600:]}"
+
+
+def main():
+    fails = []
+    passes = 0
+
+    def claim(row, ok, why):
+        nonlocal passes
+        if ok:
+            passes += 1
+        else:
+            fails.append(f"{row}: {why}")
+
+    sig = fuzz_journal.signature
+    w1 = sig("crash", report("w1-panic"))
+    w1_other_input = sig("crash", report("w1-panic").replace("crash-", "crash-other-input-"))
+    w5 = sig("crash", report("w5-chain"))
+    claim("S1", w1 == w1_other_input and w1 != w5, f"W1 {w1}, W1 other input {w1_other_input}, W5 {w5}")
+    claim("S1b", sig("crash", report("w6-replay")) not in (w1, w5), "W6 shares a signature")
+    for name in ("w1-panic", "w2-oom", "w3-timeout", "w5-chain", "w6-replay"):
+        kind = "timeout" if name == "w3-timeout" else "crash"
+        claim(f"S2 {name}", sig(kind, report(name)) == sig(kind, rebuilt(report(name))), "a rebuilt binary changes the signature")
+        claim(f"S2b {name}", sig(kind, report(name)) != sig(kind, ""), "the signature names no function")
+    kinds = {name: sig(kind, report(name))[0] for name, kind in (("w1-panic", "crash"), ("w2-oom", "crash"), ("w3-timeout", "timeout"), ("w5-chain", "crash"))}
+    claim("S3", kinds == {"w1-panic": "panic", "w2-oom": "oom", "w3-timeout": "timeout", "w5-chain": "panic"}, f"kinds {kinds}")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        gh = audit.GitHub()
+        r = file(gh, outcome(crash(), crash()))
+        made = gh.by_title("fuzz journal: record_line panic 0123456789ab")
+        claim("S5 open", r.returncode == 0 and len(made) == 1 and len(gh.issues) == 1, out(r))
+        body = made[0]["body"] if made else ""
+        need = [SHA, fuzz_journal.NIGHTLY, f"cargo-fuzz {fuzz_journal.CARGO_FUZZ}", "record_line", "panic", "0123456789ab", f"/srv/data/fbx-fuzz/journal/record_line/crashes/{SHA}-777-1/work/minimized-crash-", f"cargo +{fuzz_journal.NIGHTLY} fuzz run --fuzz-dir fuzz record_line /srv/data/"]
+        claim("S4 facts", all(n in body for n in need), f"missing {[n for n in need if n not in body]}")
+        leaked = [line for line in report("w1-panic").splitlines() if len(line.strip()) > 20 and line.strip() in body]
+        claim("S4 no report", not leaked and MARKER not in body, f"body carries {leaked[:2]}")
+        r = file(gh, outcome(crash()))
+        claim("S5 again", r.returncode == 0 and len(gh.issues) == 1 and len(made[0]["comments"]) == 1, out(r))
+        made[0]["state"] = "closed"
+        r = file(gh, outcome(crash()))
+        claim("S5 reopen", r.returncode == 0 and len(gh.issues) == 1 and made[0]["state"] == "open" and len(made[0]["comments"]) == 2, out(r))
+        r = file(gh, outcome(crash(sig="ba9876543210")))
+        claim("S5 other stack", r.returncode == 0 and len(gh.issues) == 2, out(r))
+        r = file(gh, "", result="failure")
+        claim("S6 no outcome", r.returncode == 0 and len(gh.by_title("fuzz journal: fuzz-run-failed")) == 1, out(r))
+        before = len(gh.requests)
+        r = file(gh, outcome(crash()), ref="refs/heads/feature")
+        claim("S7 file", r.returncode != 0 and len(gh.requests) == before, out(r))
+        r = file(gh, outcome(crash() | {"input": "/srv/data/../../etc/passwd"}))
+        claim("S4 path", r.returncode != 0, out(r))
+
+        box = Box(tmp, "run")
+        r = box.run("run", str(box.outcome), FAKE_CRASH_TARGET="record_line")
+        o = json.loads(box.outcome.read_text()) if box.outcome.exists() else {}
+        got = o.get("crashes", [])
+        claim("S6 run", r.returncode == 0 and len(got) == 1 and got[0]["kind"] == "panic" and got[0]["signature"] == w1[1] and got[0]["minimised"] and got[0]["reproduced"], out(r))
+        calls = box.calls()
+        ran = [c for c in calls if c[1:3] == ["fuzz", "run"] and any(a.startswith("-max_total_time=") for a in c)]
+        claim("S6 time box", len(ran) == 3 and all(f"-max_total_time={fuzz_journal.TIME_BOX}" in c and f"-fork={fuzz_journal.FORKS}" in c for c in ran), f"{len(ran)} long runs")
+        corpus = [c for c in ran if str(box.home / "journal" / c[7] / "corpus") in c]
+        claim("S6 corpus", len(corpus) == 3, "a long run not on the data disk's corpus")
+        claim("S6 cmin", len([c for c in calls if c[1:3] == ["fuzz", "cmin"]]) == 3, "a corpus not minimised")
+        claim("S6 no bytes", MARKER not in box.outcome.read_text() if box.outcome.exists() else False, "the outcome carries input bytes")
+        v = subprocess.run([sys.executable, "-I", str(SCRIPT), "verdict", str(box.outcome)], capture_output=True, text=True)
+        claim("S6 verdict", v.returncode == 1 and "record_line panic" in v.stdout, out(v))
+        r = box.run("run", str(box.outcome))
+        v = subprocess.run([sys.executable, "-I", str(SCRIPT), "verdict", str(box.outcome)], capture_output=True, text=True)
+        claim("S6 clean", r.returncode == 0 and v.returncode == 0, out(r) + out(v))
+        for what, extra in (("no FBX_FUZZ_HOME", {"FBX_FUZZ_HOME": None}), ("a missing FBX_FUZZ_HOME", {"FBX_FUZZ_HOME": str(box.dir / "absent")}), ("cargo-fuzz 0.13.1", {"FAKE_CARGO_FUZZ": "0.13.1"}), ("no nightly", {"FAKE_NIGHTLY": "nightly-2000-01-01"})):
+            r = box.run("run", str(box.outcome), **extra)
+            claim(f"S6 {what}", r.returncode == 2 and not box.outcome.exists(), out(r))
+        r = box.run("run", str(box.outcome), GITHUB_RUN_ATTEMPT="2")
+        claim("S6 same attempt", r.returncode == 2 and not box.outcome.exists(), out(r))
+        r = box.run("run", str(box.outcome), GITHUB_REF="refs/heads/feature")
+        claim("S7 run", r.returncode != 0 and not box.outcome.exists(), out(r))
+        smoke = Box(tmp, "smoke")
+        r = smoke.run("smoke", FAKE_CARGO_FUZZ="0.13.1")
+        claim("F8 cargo-fuzz", r.returncode == 2 and "cargo-fuzz 0.13.1" in r.stderr, out(r))
+        r = smoke.run("smoke", FAKE_NIGHTLY="nightly-2000-01-01")
+        claim("F8 nightly", r.returncode == 2, out(r))
+
+    wf = yaml.safe_load(WORKFLOW.read_text())
+    ci = yaml.safe_load(CI.read_text())
+    jobs = wf["jobs"]
+    pins = (wf["env"]["FUZZ_NIGHTLY"], wf["env"]["CARGO_FUZZ_VERSION"], ci["jobs"]["fuzz-smoke"]["env"]["FUZZ_NIGHTLY"], ci["jobs"]["fuzz-smoke"]["env"]["CARGO_FUZZ_VERSION"])
+    udeps = [s["with"]["toolchain"] for s in ci["jobs"]["check"]["steps"] if "rust-toolchain" in str(s.get("uses", "")) and "nightly" in s["with"]["toolchain"]]
+    claim("S8 pins", pins == (fuzz_journal.NIGHTLY, fuzz_journal.CARGO_FUZZ) * 2 and udeps == [fuzz_journal.NIGHTLY], f"pins {pins}, check job nightly {udeps}")
+    writers = [j for j, job in jobs.items() if (job.get("permissions") or {}).get("issues") == "write"]
+    claim("S8 writer", writers == ["fuzz-journal-file"], f"writers {writers}")
+    claim("S8 main", all("github.ref == 'refs/heads/main'" in str(job.get("if", "")) for job in jobs.values()), "a job without the main-only if")
+    claim("S8 time box", jobs["fuzz-journal"]["timeout-minutes"] * 60 >= fuzz_journal.TIME_BOX + 3600, f"timeout {jobs['fuzz-journal']['timeout-minutes']} min for a {fuzz_journal.TIME_BOX} s box")
+    home = [s.get("env", {}).get("FBX_FUZZ_HOME") for s in jobs["fuzz-journal"]["steps"] if "fuzz_journal.py run" in str(s.get("run", ""))]
+    claim("S8 home", home == ["/srv/data/fbx-fuzz"], f"FBX_FUZZ_HOME {home}")
+
+    if fails:
+        for f in fails:
+            print(f"FAIL {f}")
+        sys.exit(f"{len(fails)} failed, {passes} passed")
+    print(f"PASS: the journal fuzz run, its signatures and its filing hold on recorded libFuzzer reports and a stand-in GitHub ({passes} claims)")
+
+
+if __name__ == "__main__":
+    main()

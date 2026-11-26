@@ -1,0 +1,110 @@
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.04s
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.04s
+     Running `fuzz/target/x86_64-unknown-linux-gnu/release/segment_bytes -artifact_prefix=fuzz/artifacts/segment_bytes/ -timeout=10 -rss_limit_mb=2048 -malloc_limit_mb=512 fuzz/regressions/segment_bytes/w5-dropped-hash-check`
+INFO: Running with entropic power schedule (0xFF, 100).
+INFO: Seed: 642341706
+INFO: Loaded 1 modules   (56802 inline 8-bit counters): 56802 [0x5e467750dac0, 0x5e467751b8a2), 
+INFO: Loaded 1 PC tables (56802 PCs): 56802 [0x5e467751b8a8,0x5e46775f96c8), 
+fuzz/target/x86_64-unknown-linux-gnu/release/segment_bytes: Running 1 inputs 1 time(s) each.
+Running: fuzz/regressions/segment_bytes/w5-dropped-hash-check
+
+thread '<unnamed>' (1495112) panicked at fuzz_targets/segment_bytes.rs:61:13:
+assertion `left == right` failed: record 1 names the hash of the line before
+  left: RecordHash([126, 240, 8, 163, 16, 176, 180, 211, 213, 211, 86, 93, 232, 180, 112, 16, 82, 154, 138, 142, 60, 56, 154, 186, 248, 79, 210, 86, 132, 218, 104, 160])
+ right: RecordHash([126, 240, 8, 163, 16, 176, 180, 211, 213, 211, 86, 93, 232, 180, 112, 16, 82, 154, 138, 142, 60, 56, 191, 137, 170, 79, 210, 86, 132, 218, 104, 160])
+stack backtrace:
+   0: __rustc::rust_begin_unwind
+             at /rustc/504869653f510b279c542e65ccd1ea9710c119ba/library/std/src/panicking.rs:679:5
+   1: core::panicking::panic_fmt
+             at /rustc/504869653f510b279c542e65ccd1ea9710c119ba/library/core/src/panicking.rs:80:14
+   2: core::panicking::assert_failed_inner
+             at /rustc/504869653f510b279c542e65ccd1ea9710c119ba/library/core/src/panicking.rs:447:23
+   3: core::panicking::assert_failed::<fbx_journal::hash::RecordHash, fbx_journal::hash::RecordHash>
+             at /rustc/504869653f510b279c542e65ccd1ea9710c119ba/library/core/src/panicking.rs:407:5
+   4: __libfuzzer_sys_run
+             at ./fuzz/fuzz_targets/segment_bytes.rs:61:13
+   5: rust_fuzzer_test_input
+             at /cargo/registry/src/index.crates.io-1949cf8c6b5b557f/libfuzzer-sys-0.4.13/src/lib.rs:276:60
+   6: {closure#0}
+             at /cargo/registry/src/index.crates.io-1949cf8c6b5b557f/libfuzzer-sys-0.4.13/src/lib.rs:62:9
+   7: do_call<libfuzzer_sys::test_input_wrap::{closure_env#0}, i32>
+             at /rustc/504869653f510b279c542e65ccd1ea9710c119ba/library/std/src/panicking.rs:576:43
+   8: __rust_try
+   9: catch_unwind<i32, libfuzzer_sys::test_input_wrap::{closure_env#0}>
+             at /rustc/504869653f510b279c542e65ccd1ea9710c119ba/library/std/src/panicking.rs:544:19
+  10: catch_unwind<libfuzzer_sys::test_input_wrap::{closure_env#0}, i32>
+             at /rustc/504869653f510b279c542e65ccd1ea9710c119ba/library/std/src/panic.rs:359:14
+  11: test_input_wrap
+             at /cargo/registry/src/index.crates.io-1949cf8c6b5b557f/libfuzzer-sys-0.4.13/src/lib.rs:60:22
+  12: _ZN6fuzzer6Fuzzer15ExecuteCallbackEPKhm
+             at /cargo/registry/src/index.crates.io-1949cf8c6b5b557f/libfuzzer-sys-0.4.13/libfuzzer/FuzzerLoop.cpp:619:15
+  13: _ZN6fuzzer10RunOneTestEPNS_6FuzzerEPKcm
+             at /cargo/registry/src/index.crates.io-1949cf8c6b5b557f/libfuzzer-sys-0.4.13/libfuzzer/FuzzerDriver.cpp:335:21
+  14: _ZN6fuzzer12FuzzerDriverEPiPPPcPFiPKhmE
+             at /cargo/registry/src/index.crates.io-1949cf8c6b5b557f/libfuzzer-sys-0.4.13/libfuzzer/FuzzerDriver.cpp:871:19
+  15: main
+             at /cargo/registry/src/index.crates.io-1949cf8c6b5b557f/libfuzzer-sys-0.4.13/libfuzzer/FuzzerMain.cpp:20:30
+  16: __libc_start_call_main
+             at ./csu/../sysdeps/nptl/libc_start_call_main.h:58:16
+  17: __libc_start_main_impl
+             at ./csu/../csu/libc-start.c:360:3
+  18: _start
+note: Some details are omitted, run with `RUST_BACKTRACE=full` for a verbose backtrace.
+==1495112== ERROR: libFuzzer: deadly signal
+    #0 0x5e46770596b1 in __sanitizer_print_stack_trace ??:?
+    #1 0x5e46770f5e9d in fuzzer::PrintStackTrace() /cargo/registry/src/index.crates.io-1949cf8c6b5b557f/libfuzzer-sys-0.4.13/libfuzzer/FuzzerUtil.cpp:210
+    #2 0x5e467717d205 in fuzzer::Fuzzer::CrashCallback() /cargo/registry/src/index.crates.io-1949cf8c6b5b557f/libfuzzer-sys-0.4.13/libfuzzer/FuzzerLoop.cpp:231
+    #3 0x5e467717d205 in fuzzer::Fuzzer::CrashCallback() /cargo/registry/src/index.crates.io-1949cf8c6b5b557f/libfuzzer-sys-0.4.13/libfuzzer/FuzzerLoop.cpp:226
+    #4 0x728cc0e4532f in __GI___sigaction :?
+    #5 0x728cc0e9ebeb in __pthread_kill_implementation nptl/./nptl/pthread_kill.c:43 (discriminator 1)
+    #6 0x728cc0e9ebeb in __pthread_kill_internal nptl/./nptl/pthread_kill.c:78 (discriminator 1)
+    #7 0x728cc0e9ebeb in __GI___pthread_kill nptl/./nptl/pthread_kill.c:89 (discriminator 1)
+    #8 0x728cc0e4527d in __GI_raise signal/../sysdeps/posix/raise.c:26 (discriminator 1)
+    #9 0x728cc0e288fe in __GI_abort stdlib/./stdlib/abort.c:79
+    #10 0x5e467749f329 in std::sys::pal::unix::abort_internal /rustc/504869653f510b279c542e65ccd1ea9710c119ba/library/std/src/sys/pal/unix/mod.rs:300
+    #11 0x5e467749df98 in std::process::abort /rustc/504869653f510b279c542e65ccd1ea9710c119ba/library/std/src/process.rs:2638
+    #12 0x5e46770a5644 in libfuzzer_sys::initialize::{closure#0} /cargo/registry/src/index.crates.io-1949cf8c6b5b557f/libfuzzer-sys-0.4.13/src/lib.rs:94
+    #13 0x5e467749e221 in <alloc::boxed::Box<dyn for<'a, 'b> core::ops::function::Fn<(&'a std::panic::PanicHookInfo<'b>,), Output = ()> + core::marker::Sync + core::marker::Send> as core::ops::function::Fn<(&std::panic::PanicHookInfo,)>>::call /rustc/504869653f510b279c542e65ccd1ea9710c119ba/library/alloc/src/boxed.rs:2332
+    #14 0x5e467749e221 in std::panicking::panic_with_hook /rustc/504869653f510b279c542e65ccd1ea9710c119ba/library/std/src/panicking.rs:823
+    #15 0x5e467748c1b1 in std::panicking::panic_handler::{closure#0} /rustc/504869653f510b279c542e65ccd1ea9710c119ba/library/std/src/panicking.rs:688
+    #16 0x5e4677485ae8 in std::sys::backtrace::__rust_end_short_backtrace::<std::panicking::panic_handler::{closure#0}, !> /rustc/504869653f510b279c542e65ccd1ea9710c119ba/library/std/src/sys/backtrace.rs:182
+    #17 0x5e467748c8ac in __rustc::rust_begin_unwind /rustc/504869653f510b279c542e65ccd1ea9710c119ba/library/std/src/panicking.rs:679
+    #18 0x5e46774b3ddb in core::panicking::panic_fmt /rustc/504869653f510b279c542e65ccd1ea9710c119ba/library/core/src/panicking.rs:80
+    #19 0x5e46774b3cf2 in core::panicking::assert_failed_inner /rustc/504869653f510b279c542e65ccd1ea9710c119ba/library/core/src/panicking.rs:447
+    #20 0x5e467708e2df in core::panicking::assert_failed::<fbx_journal::hash::RecordHash, fbx_journal::hash::RecordHash> /rustc/504869653f510b279c542e65ccd1ea9710c119ba/library/core/src/panicking.rs:407
+    #21 0x5e467709d8ec in segment_bytes::_::__libfuzzer_sys_run /work/fuzz/fuzz_targets/segment_bytes.rs:61
+    #22 0x5e46770a35c5 in rust_fuzzer_test_input /cargo/registry/src/index.crates.io-1949cf8c6b5b557f/libfuzzer-sys-0.4.13/src/lib.rs:276
+    #23 0x5e46770a51d4 in std::panicking::catch_unwind::do_call::<libfuzzer_sys::test_input_wrap::{closure#0}, i32> /cargo/registry/src/index.crates.io-1949cf8c6b5b557f/libfuzzer-sys-0.4.13/src/lib.rs:62
+    #24 0x5e46770a51d4 in do_call<libfuzzer_sys::test_input_wrap::{closure_env#0}, i32> /rustc/504869653f510b279c542e65ccd1ea9710c119ba/library/std/src/panicking.rs:576
+    #25 0x5e46770a5e0b in __rust_try libfuzzer_sys.e940b4ea9ce7846e-cgu.0:?
+    #26 0x5e46770a48cd in LLVMFuzzerTestOneInput /rustc/504869653f510b279c542e65ccd1ea9710c119ba/library/std/src/panicking.rs:544
+    #27 0x5e46770a48cd in catch_unwind<libfuzzer_sys::test_input_wrap::{closure_env#0}, i32> /rustc/504869653f510b279c542e65ccd1ea9710c119ba/library/std/src/panic.rs:359
+    #28 0x5e46770a48cd in test_input_wrap /cargo/registry/src/index.crates.io-1949cf8c6b5b557f/libfuzzer-sys-0.4.13/src/lib.rs:60
+    #29 0x5e467717e0bf in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /cargo/registry/src/index.crates.io-1949cf8c6b5b557f/libfuzzer-sys-0.4.13/libfuzzer/FuzzerLoop.cpp:619
+    #30 0x5e46770c271c in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /cargo/registry/src/index.crates.io-1949cf8c6b5b557f/libfuzzer-sys-0.4.13/libfuzzer/FuzzerDriver.cpp:335 (discriminator 2)
+    #31 0x5e46770d8b58 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /cargo/registry/src/index.crates.io-1949cf8c6b5b557f/libfuzzer-sys-0.4.13/libfuzzer/FuzzerDriver.cpp:871 (discriminator 1)
+    #32 0x5e46770a5ec6 in main /cargo/registry/src/index.crates.io-1949cf8c6b5b557f/libfuzzer-sys-0.4.13/libfuzzer/FuzzerMain.cpp:20
+    #33 0x728cc0e2a1c9 in __libc_start_call_main csu/../sysdeps/x86/libc-start.c:58
+    #34 0x728cc0e2a28a in __libc_start_main_impl csu/../csu/libc-start.c:360
+    #35 0x5e4676fc3554 in _start ??:?
+
+NOTE: libFuzzer has rudimentary signal handlers.
+      Combine libFuzzer with AddressSanitizer or similar for better crash reports.
+SUMMARY: libFuzzer: deadly signal
+────────────────────────────────────────────────────────────────────────────────
+
+Error: Fuzz target exited with exit status: 77
+
+Stack backtrace:
+   0: anyhow::error::<impl anyhow::Error>::msg
+   1: cargo_fuzz::project::FuzzProject::exec_fuzz
+   2: cargo_fuzz::main
+   3: std::sys::backtrace::__rust_begin_short_backtrace
+   4: std::rt::lang_start::{{closure}}
+   5: std::rt::lang_start_internal
+   6: main
+   7: __libc_start_call_main
+             at ./csu/../sysdeps/nptl/libc_start_call_main.h:58:16
+   8: __libc_start_main_impl
+             at ./csu/../csu/libc-start.c:360:3
+   9: _start
