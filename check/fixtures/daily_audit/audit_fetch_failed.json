@@ -1,0 +1,35 @@
+{
+ "calls": [
+  {
+   "argv": [
+    "audit",
+    "--version"
+   ],
+   "exit": 0,
+   "stdout": "cargo-audit-audit 0.22.2\n",
+   "stderr": ""
+  },
+  {
+   "argv": [
+    "deny",
+    "--version"
+   ],
+   "exit": 0,
+   "stdout": "cargo-deny 0.20.2\n",
+   "stderr": ""
+  },
+  {
+   "argv": [
+    "audit",
+    "--json",
+    "--db",
+    "{tmp}/advisory-db",
+    "--file",
+    "{tmp}/empty.lock"
+   ],
+   "exit": 1,
+   "stdout": "",
+   "stderr": "error: couldn't fetch advisory database: git operation failed: An IO error occurred when talking to the server\nCaused by:\n  -> An IO error occurred when talking to the server\n  -> error sending request for url (https://fetch-fails.invalid/advisory-db/info/refs?service=git-upload-pack)\n"
+  }
+ ]
+}

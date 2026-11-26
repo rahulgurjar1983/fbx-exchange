@@ -1,0 +1,48 @@
+{
+ "calls": [
+  {
+   "argv": [
+    "audit",
+    "--version"
+   ],
+   "exit": 0,
+   "stdout": "cargo-audit-audit 0.22.2\n",
+   "stderr": ""
+  },
+  {
+   "argv": [
+    "deny",
+    "--version"
+   ],
+   "exit": 0,
+   "stdout": "cargo-deny 0.20.2\n",
+   "stderr": ""
+  },
+  {
+   "argv": [
+    "audit",
+    "--json",
+    "--db",
+    "{tmp}/advisory-db",
+    "--file",
+    "{tmp}/empty.lock"
+   ],
+   "exit": 0,
+   "stdout": "{\"database\":{\"advisory-count\":1568,\"last-commit\":\"c9f6c91a44dbad9d71742329e9df061279f9c4be\",\"last-updated\":\"2026-11-26T09:08:07+01:00\"},\"lockfile\":{\"dependency-count\":0},\"settings\":{\"target_arch\":[],\"target_os\":[],\"severity\":null,\"ignore\":[],\"informational_warnings\":[\"unmaintained\",\"unsound\",\"notice\"]},\"vulnerabilities\":{\"found\":false,\"count\":0,\"list\":[]},\"warnings\":{}}\n",
+   "stderr": ""
+  },
+  {
+   "argv": [
+    "deny",
+    "--format",
+    "json",
+    "fetch",
+    "db",
+    "index"
+   ],
+   "exit": 1,
+   "stdout": "",
+   "stderr": "{\"fields\":{\"level\":\"ERROR\",\"message\":\"failed to fetch database: failed to fetch advisory database https://fetch-fails.invalid/advisory-db with cli: failed to clone: [\\\"clone\\\", \\\"--depth=1\\\", \\\"--branch\\\", \\\"main\\\", \\\"https://fetch-fails.invalid/advisory-db\\\", \\\"/work/deny-bad-db/advisory-db-edf5460551d620b5\\\"]\\nCloning into '/work/deny-bad-db/advisory-db-edf5460551d620b5'...\\nfatal: unable to access 'https://fetch-fails.invalid/advisory-db/': Could not resolve host: fetch-fails.invalid\\n\",\"timestamp\":\"2026-11-26T19:07:26.898926743Z\"},\"type\":\"log\"}\n"
+  }
+ ]
+}
