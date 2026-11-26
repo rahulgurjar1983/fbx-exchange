@@ -1687,6 +1687,23 @@ mod tests {
     use super::{CHRONY_EVERY, READING_MAX_AGE, connect, lease_ms, take_fetch};
 
     #[test]
+    fn key_create_new_draws_again_while_the_account_starts_with_ff() {
+        let mut draws = [0xff01_u128 << 112, u128::MAX, 0xfe_u128 << 120, 7].into_iter();
+        assert_eq!(
+            super::account_or_new(None, || draws.next().expect("a draw")),
+            (0xfe_u128 << 120).to_be_bytes(),
+            "the first draw outside ff is the new account"
+        );
+        assert_eq!(draws.next(), Some(7), "no draw after the first outside ff");
+        let given = [0xff; 16];
+        assert_eq!(
+            super::account_or_new(Some(given), || panic!("a given account draws nothing")),
+            given,
+            "a given account is kept as given"
+        );
+    }
+
+    #[test]
     fn pilot_refuses_missing_or_suspended_versioning() {
         use aws_sdk_s3::types::BucketVersioningStatus;
         assert!(super::pilot_versioning_valid(Some(
