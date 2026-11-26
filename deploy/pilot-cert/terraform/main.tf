@@ -57,7 +57,7 @@ resource "aws_security_group" "cert_custody" {
 
 resource "aws_vpc_security_group_ingress_rule" "exchange_custody" {
   security_group_id            = data.aws_security_group.exchange.id
-  description                  = "the certification custody service to the exchange's custody listener"
+  description                  = "the certification custody service to the custody listener of the exchange"
   ip_protocol                  = "tcp"
   from_port                    = local.custody_port
   to_port                      = local.custody_port
