@@ -15,7 +15,8 @@ case "$*" in
   "sts get-caller-identity --query Account --output text") echo "$FAKE_ACCOUNT" ;;
   "ecr get-login-password --region "*) echo not-a-real-password ;;
   "ecr describe-images "*"--query imageDetails[0].imageDigest --output text") echo "$FAKE_DIGEST" ;;
-  "ecr describe-images "*) [ -s "$FAKE_PRESENT" ] || { echo "ImageNotFoundException" >&2; exit 254; } ;;
+  "ecr describe-images "*) [ -z "${FAKE_ECR_ERROR:-}" ] || { echo "An error occurred ($FAKE_ECR_ERROR) when calling the DescribeImages operation" >&2; exit 254; }
+    [ -s "$FAKE_PRESENT" ] || { echo "An error occurred (ImageNotFoundException) when calling the DescribeImages operation" >&2; exit 254; } ;;
   *) echo "fake aws: unexpected $*" >&2; exit 2 ;;
 esac
 FAKE
@@ -25,8 +26,11 @@ printf 'docker %s\n' "$*" >> "$FAKE_LOG"
 printf 'docker-config %s\n' "${DOCKER_CONFIG:-}" >> "$FAKE_LOG"
 case "$1" in
   login) cat > /dev/null ;;
-  build) printf 'docker-build-head %s\n' "$(git -C "${!#}" rev-parse HEAD)" >> "$FAKE_LOG"; printf 'docker-build-dockerfile %s\n' "$(test -f "${!#}/Dockerfile" && echo yes)" >> "$FAKE_LOG" ;;
-  push) echo "$2" > "$FAKE_PRESENT" ;;
+  build) printf 'docker-build-head %s\n' "$(git -C "${!#}" rev-parse HEAD)" >> "$FAKE_LOG"; printf 'docker-build-dockerfile %s\n' "$(test -f "${!#}/Dockerfile" && echo yes)" >> "$FAKE_LOG"
+    label=""; prev=""; for a in "$@"; do [ "$prev" = --label ] && case "$a" in org.opencontainers.image.revision=*) label="${a#*=}" ;; esac; prev="$a"; done
+    echo "label=$label" > "$FAKE_BUILT" ;;
+  push) cp "$FAKE_BUILT" "$FAKE_PRESENT" ;;
+  image) [ "$2" = inspect ] && sed -n 's/^label=//p' "$FAKE_PRESENT" ;;
 esac
 FAKE
 chmod +x "$fake/bin/"*
@@ -38,9 +42,16 @@ git -C "$repo" -c user.name=check -c user.email=check@example.invalid commit -q 
 first="$(git -C "$repo" rev-parse HEAD)"
 printf 'FROM scratch\nUSER 65532\n' > "$repo/Dockerfile"
 git -C "$repo" -c user.name=check -c user.email=check@example.invalid commit -q -a -m two
+second="$(git -C "$repo" rev-parse HEAD)"
+git -C "$repo" remote add origin https://github.com/rahulgurjar1983/fbx-custody.git
+git -C "$repo" update-ref refs/remotes/origin/main "$second"
+printf 'FROM scratch\nUSER 65533\n' > "$repo/Dockerfile"
+git -C "$repo" -c user.name=check -c user.email=check@example.invalid commit -q -a -m local
+unmerged="$(git -C "$repo" rev-parse HEAD)"
+git -C "$repo" reset -q --hard "$second"
 registry=688090942172.dkr.ecr.us-east-1.amazonaws.com
 digest="sha256:$(printf 'd%.0s' {1..64})"
-run() { env -i PATH="$fake/bin:$PATH" HOME="$fake/home" FAKE_LOG="$fake/log" FAKE_ACCOUNT="${account:-688090942172}" FAKE_DIGEST="${answer-$digest}" FAKE_PRESENT="$fake/present" bash "$script" "$@"; }
+run() { env -i PATH="$fake/bin:$PATH" HOME="$fake/home" FAKE_LOG="$fake/log" FAKE_ACCOUNT="${account:-688090942172}" FAKE_DIGEST="${answer-$digest}" FAKE_PRESENT="$fake/present" FAKE_BUILT="$fake/built" FAKE_ECR_ERROR="${ecr_error:-}" bash "$script" "$@"; }
 fail() { cat "$fake/log" "$fake/out" 2>/dev/null; echo "FAIL W3 push_custody_image_pushes_one_digest_and_refuses_like_push_images: $1" >&2; exit 1; }
 
 : > "$fake/log"; : > "$fake/present"
@@ -65,6 +76,7 @@ done
 run "$repo" "${first:0:12}" > "$fake/out" 2>&1 || fail "it refused a commit of the checkout"
 grep -qxF "docker login --username AWS --password-stdin $registry" "$fake/log" || fail "it did not log in to $registry"
 grep -qE "^docker build .*-t fbx-custody:$first [^ ]+$" "$fake/log" || fail "it did not build fbx-custody:<the full commit>"
+grep -qE "^docker build .*--label org.opencontainers.image.revision=$first( |$)" "$fake/log" || fail "it did not build with the label org.opencontainers.image.revision=$first"
 grep -qxF "docker-build-head $first" "$fake/log" || fail "it did not build from a worktree at $first"
 grep -qxF "docker-build-dockerfile yes" "$fake/log" || fail "it did not build with fbx-custody's own Dockerfile"
 grep -qxF "docker tag fbx-custody:$first $registry/fbx-custody:$first" "$fake/log" || fail "it did not tag the image for $registry"
@@ -83,10 +95,55 @@ context="$(sed -n 's/^docker build .* \([^ ]*\)$/\1/p' "$fake/log")"
 run "$repo" "$first" > "$fake/out" 2>&1 || fail "it refused a commit whose tag is already in ECR"
 if grep -q '^docker push ' "$fake/log"; then fail "it pushed a tag already in ECR (tags are immutable)"; fi
 [ "$(tail -n 1 "$fake/out")" = "fbx-custody $registry/fbx-custody@$digest" ] || fail "it did not print the digest of the tag already in ECR"
+grep -qxF "docker pull -q $registry/fbx-custody@$digest" "$fake/log" || fail "it did not pull the tag already in ECR by describe-images's digest"
+grep -qE "^docker image inspect .*org\.opencontainers\.image\.revision.* $registry/fbx-custody@$digest$" "$fake/log" || fail "it did not read the revision label of $registry/fbx-custody@$digest"
+
+for stored in "label=$second" "label=" "label=${first:0:12}"; do
+  : > "$fake/log"; echo "$stored" > "$fake/present"
+  if run "$repo" "$first" > "$fake/out" 2>&1; then fail "it took a tag already in ECR whose image says '$stored', not label=$first"; fi
+  if grep -q '^docker push \|^docker tag ' "$fake/log"; then fail "it pushed or tagged over a tag in ECR whose image says '$stored'"; fi
+  if grep -q '^fbx-custody ' "$fake/out"; then fail "it printed an image line for a tag whose image says '$stored'"; fi
+  grep -qF "revision label" "$fake/out" || fail "it did not say the revision label of the image in ECR is wrong ('$stored')"
+done
+
+: > "$fake/log"; : > "$fake/present"
+if ecr_error=AccessDeniedException run "$repo" "$first" > "$fake/out" 2>&1; then fail "it went on when describe-images failed with AccessDeniedException"; fi
+if grep -q '^docker push \|^docker tag ' "$fake/log"; then fail "it pushed when describe-images failed with AccessDeniedException, not ImageNotFoundException"; fi
+if grep -q '^fbx-custody ' "$fake/out"; then fail "it printed an image line when describe-images failed"; fi
+
+provenance() {
+  : > "$fake/log"; : > "$fake/present"
+  if run "$repo" "$2" > "$fake/out" 2>&1; then fail "it ran with $1"; fi
+  if grep -q '^docker \|^aws ecr ' "$fake/log"; then fail "it reached Docker or ECR with $1"; fi
+  grep -qF "$3" "$fake/out" || fail "with $1 it did not say '$3': $(tail -n 1 "$fake/out")"
+}
+provenance "a commit not on origin/main" "$unmerged" "origin/main"
+for url in https://github.com/someone/fbx-custody.git https://github.com/rahulgurjar1983/fbx-exchange.git https://github.com/rahulgurjar1983/fbx-custody.git.evil git@example.invalid:rahulgurjar1983/fbx-custody.git; do
+  git -C "$repo" remote set-url origin "$url"
+  provenance "origin $url" "$first" "not fbx-custody"
+done
+git -C "$repo" remote remove origin
+provenance "no origin" "$first" "not fbx-custody"
+for url in git@github.com:rahulgurjar1983/fbx-custody.git https://github.com/rahulgurjar1983/fbx-custody; do
+  git -C "$repo" remote add origin "$url"
+  git -C "$repo" update-ref refs/remotes/origin/main "$second"
+  : > "$fake/log"; : > "$fake/present"
+  run "$repo" "$first" > "$fake/out" 2>&1 || fail "it refused origin $url: $(tail -n 1 "$fake/out")"
+  git -C "$repo" remote remove origin
+done
+git -C "$repo" remote add origin https://github.com/rahulgurjar1983/fbx-custody.git
+git -C "$repo" update-ref refs/remotes/origin/main "$second"
+touch "$repo/untracked"
+provenance "an untracked file in the checkout" "$first" "not clean"
+rm "$repo/untracked"
+printf 'FROM scratch\nUSER 1\n' > "$repo/Dockerfile"
+provenance "a changed file in the checkout" "$first" "not clean"
+git -C "$repo" checkout -q -- Dockerfile
 
 for bad in None "" "sha256:abc" "sha256:$(printf 'D%.0s' {1..64})"; do
   : > "$fake/log"; : > "$fake/present"
   if answer="$bad" run "$repo" "$first" > "$fake/out" 2>&1; then fail "it passed a describe-images digest '$bad'"; fi
   if grep -q '^fbx-custody ' "$fake/out"; then fail "it printed an image line for a digest '$bad'"; fi
 done
+echo "PASS W3 an_existing_tag_is_taken_only_with_its_commits_label: deploy/pilot-cert/push-custody-image.sh builds with org.opencontainers.image.revision=<commit>; a tag already in ECR is pulled by describe-images's digest and taken only when its label is the commit (another commit's, an empty or a short label is refused with no push and no image line); a describe-images error other than ImageNotFoundException stops it; an origin not github.com/rahulgurjar1983/fbx-custody (or none), a dirty tree or a commit not on origin/main is refused before Docker or ECR"
 echo "PASS W3 push_custody_image_pushes_one_digest_and_refuses_like_push_images: deploy/pilot-cert/push-custody-image.sh refuses another account before any call, prints its usage for any argument count but two before any call, refuses a missing checkout, a folder that is no repository and a name that is no commit before Docker or ECR; builds fbx-custody:<full commit> from a fresh worktree with fbx-custody's own Dockerfile under a private DOCKER_CONFIG, pushes it to the pilot's registry in us-east-1 unless the tag is there, prints describe-images's digest and fails on one that is not sha256 and 64 hex digits; leaves no worktree"

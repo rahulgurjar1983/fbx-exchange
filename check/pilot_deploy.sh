@@ -89,6 +89,7 @@ python3 -I "$root/check/pilot_smoke_selftest.py"
 python3 -I "$root/check/pilot_secret_paths_selftest.py"
 python3 -I "$root/check/pilot_rollout_selftest.py"
 python3 -I "$root/check/pilot_invite_switch.py"
+bash "$root/check/push_images_selftest.sh"
 
 fake="$(mktemp -d)"
 trap 'rm -rf "$plain" "$each" "$fake"' EXIT
@@ -116,7 +117,7 @@ case "$*" in
   "ec2 describe-instances "*"PrivateIpAddress"*) echo "${FAKE_PRIVATE_IP:-172.31.33.120}" ;;
   "ecr get-login-password "*) echo token ;;
   "ecr describe-images "*"--query"*) echo sha256:0000000000000000000000000000000000000000000000000000000000000000 ;;
-  "ecr describe-images "*) exit 254 ;;
+  "ecr describe-images "*) echo "An error occurred (ImageNotFoundException) when calling the DescribeImages operation" >&2; exit 254 ;;
 esac
 FAKE
 for tool in ansible-playbook docker ssh-keyscan; do
@@ -360,7 +361,7 @@ echo "PASS: pilot-iam-check.sh passes only when both cross writes are explicitly
 
 python3 -I "$root/check/iam_param_reads.py" "$module"
 
-shellcheck "$aws/pilot-tf.sh" "$aws/pilot-play.sh" "$aws/push-images.sh" "$aws/pilot-iam-check.sh" "$aws/ses-smtp-key.sh" "$aws/pilot-rollout.sh" "$root/check/pilot_deploy.sh"
+shellcheck "$aws/pilot-tf.sh" "$aws/pilot-play.sh" "$aws/push-images.sh" "$aws/pilot-iam-check.sh" "$aws/ses-smtp-key.sh" "$aws/pilot-rollout.sh" "$root/check/pilot_deploy.sh" "$root/check/push_images_selftest.sh"
 shellcheck -e SC2034 "$aws/pilot-kratos-admin.sh"
 shellcheck -e SC1091,SC2154 "$aws/pilot-smoke-invite.sh" "$aws/pilot-smoke-cleanup.sh" "$aws/pilot-reset-identity.sh"
-echo "PASS: shellcheck pilot-tf.sh pilot-play.sh push-images.sh pilot-iam-check.sh ses-smtp-key.sh pilot-rollout.sh pilot_deploy.sh, and the host's pilot-kratos-admin.sh, pilot-smoke-invite.sh, pilot-smoke-cleanup.sh and pilot-reset-identity.sh"
+echo "PASS: shellcheck pilot-tf.sh pilot-play.sh push-images.sh pilot-iam-check.sh ses-smtp-key.sh pilot-rollout.sh pilot_deploy.sh push_images_selftest.sh, and the host's pilot-kratos-admin.sh, pilot-smoke-invite.sh, pilot-smoke-cleanup.sh and pilot-reset-identity.sh"
