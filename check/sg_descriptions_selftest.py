@@ -24,7 +24,7 @@ def main():
         if not any(f.startswith(where + ":") for f in found):
             problems.append(f"the scan did not read {where}'s description")
 
-    good = 'resource "aws_security_group" "g" {\n  name = "g"\n  description = "fbx: a-z A-Z 0-9 ._-:/()#,@[]+=&;{}!$*"\n  egress {\n    description = "out"\n  }\n}\n'
+    good = 'resource "aws_security_group" "g" {\n  name = "g"\n  tags = { Name = "g" }\n  description = "fbx: a-z A-Z 0-9 ._-:/()#,@[]+=&;{}!$*"\n  egress {\n    description = "out"\n  }\n}\n'
     planted = {
         "an apostrophe in a rule (rollout c1-20261126 W1)": 'resource "aws_vpc_security_group_ingress_rule" "r" {\n  description = "the exchange\'s custody listener"\n}\n',
         "256 characters on a group": 'resource "aws_security_group" "g" {\n  description = "' + "a" * 256 + '"\n}\n',
@@ -37,6 +37,9 @@ def main():
         "a trailing comment after the description": 'resource "aws_security_group" "g" {\n  description = "the exchange\'s" # note\n}\n',
         "an indented declaration": '  resource "aws_security_group_rule" "r" {\n  description = "the exchange\'s"\n}\n',
         "a declaration with unquoted labels": 'resource aws_security_group g {\n  description = "the exchange\'s"\n}\n',
+        "a one-line nested ingress block (review round 2)": 'resource "aws_security_group" "g" {\n  description = "ok"\n  ingress { description = "bad?" }\n}\n',
+        "a one-line nested block with an allowed description": 'resource "aws_security_group" "g" {\n  description = "ok"\n  egress { description = "out" }\n}\n',
+        "a one-line dynamic block": 'resource "aws_security_group" "g" {\n  description = "ok"\n  dynamic "ingress" { for_each = [] }\n}\n',
         "a declaration with no space before its brace": 'resource "aws_vpc_security_group_ingress_rule" "r"{\n  description = "the exchange\'s"\n}\n',
     }
     with tempfile.TemporaryDirectory() as tmp:
