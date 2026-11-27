@@ -446,7 +446,10 @@ Each slice is a draft PR: plan, failing tests, code. Every touched test is red w
 ## 9. What the deployed smoke gains (plan 1x, `check/pilot_smoke.py`)
 
 Direct API calls with a smoke session, not page checks; no coins move (that is 1zb's E.3, E.4).
-They run after 5.13 with `a`'s session; the account is the one `/v1/session` names.
+5.14 to 5.16 run after 5.4 and before 5.5, with `a`'s session; the account is the one
+`/v1/session` names. 5.5 takes faucet coins for `a` and `b` and trades, so after it no smoke
+account is unfunded and 5.16 could not pass (amended 2026-11-27, issue #214 item 2: the first text
+ran them after 5.13). 5.17 reads no account and runs after 5.13.
 
 | # | Check | Red on (self-test, stub host) |
 |---|---|---|
@@ -463,7 +466,10 @@ against the host as testers use it, and an unfunded account with a mainnet addre
 testnet4 rail cannot be paid.
 
 **Self-test.** `check/pilot_smoke_selftest.py` runs each check against a local stub host, and
-also runs the whole `smoke()` against a stub of Kratos, the API, the page, SSH and AWS: it must
+also runs the whole `smoke()` against a stub of Kratos, the API, the page, SSH and AWS. That stub
+keeps each account's balance as the exchange does: the faucet credits the session's account, a
+fill moves both accounts' balances, and `/v1/balance` and the withdrawal refusals read the
+session's account, so a run that reaches 5.16 after `a` took faucet coins fails 5.16. It must
 print the sixteen numbered checks and exit 0, and exit 1 with one bad answer for each of 5.14 to
 5.17. The smoke gives sixteen `PASS` (plan 1x Done-when 8 and the runbook say so).
 

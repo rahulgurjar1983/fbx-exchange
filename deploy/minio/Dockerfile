@@ -12,11 +12,11 @@ RUN git clone --quiet --depth 1 --branch "$MC_RELEASE" https://github.com/minio/
 
 FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2
 ARG DEBIAN_SNAPSHOT
-COPY --from=snapshot apt-snapshot /usr/local/sbin/apt-snapshot
+COPY --from=snapshot --chmod=755 apt-snapshot /usr/local/sbin/apt-snapshot
 RUN apt-snapshot curl && mkdir /data && chown 1000:1000 /data
 COPY --from=build /minio-server /usr/local/bin/minio
 COPY --from=build /mc-client /usr/local/bin/mc
-COPY journal-policy.json /etc/fbx/journal-policy.json
+COPY --chmod=u=rwX,go=rX journal-policy.json /etc/fbx/journal-policy.json
 COPY --chmod=755 storage-setup.sh /usr/local/bin/fbx-storage-setup
 USER 1000:1000
 ENV MC_CONFIG_DIR=/tmp/mc
