@@ -16,16 +16,17 @@ defaults:
     shell: {SHELL}
 jobs:
   check:
-    runs-on: [self-hosted, fbx-heavy]
+    runs-on: [self-hosted, dl380]
     steps:
       - uses: actions/checkout@{PIN}
       - run: true
 """
 
 PLANTS = {
-    "a hosted runner": GOOD.replace("[self-hosted, fbx-heavy]", "ubuntu-24.04"),
-    "the fleet without its label": GOOD.replace("[self-hosted, fbx-heavy]", "[self-hosted]"),
-    "no runs-on": GOOD.replace("    runs-on: [self-hosted, fbx-heavy]\n", ""),
+    "a hosted runner": GOOD.replace("[self-hosted, dl380]", "ubuntu-24.04"),
+    "the fleet without its label": GOOD.replace("[self-hosted, dl380]", "[self-hosted]"),
+    "no runs-on": GOOD.replace("    runs-on: [self-hosted, dl380]\n", ""),
+    "a pull request workflow on the m93p label": GOOD.replace("[self-hosted, dl380]", "[self-hosted, fbx-heavy]"),
     "setup-python": GOOD + f"      - uses: actions/setup-python@{PIN}\n",
     "setup-go": GOOD + f"      - uses: actions/setup-go@{PIN}\n",
     "actions/cache": GOOD + f"      - uses: actions/cache@{PIN}\n",
@@ -86,9 +87,8 @@ jobs:
 """
 
 SCHEDULED_PLANTS = {
-    "a pull request workflow on the DL380s": GOOD.replace("[self-hosted, fbx-heavy]", "[self-hosted, dl380]"),
     "a scheduled workflow that also runs on push": SCHEDULED.replace("  workflow_dispatch:\n", "  workflow_dispatch:\n  push:\n"),
-    "a scheduled workflow on the fleet label": SCHEDULED.replace("[self-hosted, dl380]", "[self-hosted, fbx-heavy]"),
+    "a scheduled workflow on the m93p label": SCHEDULED.replace("[self-hosted, dl380]", "[self-hosted, fbx-heavy]"),
     "a scheduled workflow on a hosted runner": SCHEDULED.replace("[self-hosted, dl380]", "ubuntu-24.04", 1),
     "a scheduled workflow with no concurrency group": SCHEDULED.replace("concurrency:\n  group: daily-audit\n  cancel-in-progress: false\n", ""),
     "a scheduled job with no timeout": SCHEDULED.replace("    timeout-minutes: 30\n", ""),
@@ -184,7 +184,7 @@ def main():
         if fuzz.returncode != 0:
             fails += 1
             print(f"FAIL a scheduled workflow whose writer job files fuzz crashes is refused: {fuzz.stdout}{fuzz.stderr}")
-        hidden = run_tree(GOOD.replace("[self-hosted, fbx-heavy]", "ubuntu-24.04"), None, "yaml", tmp)
+        hidden = run_tree(GOOD.replace("[self-hosted, dl380]", "ubuntu-24.04"), None, "yaml", tmp)
         if hidden.returncode == 0:
             fails += 1
             print("FAIL a hosted job in a .yaml workflow is taken")

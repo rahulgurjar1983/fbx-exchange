@@ -758,7 +758,7 @@ async fn key(args: &[&str]) -> Result<(), String> {
             scope,
             ranges,
         } => {
-            let account = account.unwrap_or_else(|| rand::rng().random::<[u8; 16]>());
+            let account = account_or_new(account, || rand::rng().random());
             let (id, secret) = keys
                 .create_active(AccountId::new(u128::from_be_bytes(account)), scope, &ranges)
                 .await
@@ -784,6 +784,12 @@ async fn key(args: &[&str]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// The account a created key belongs to: `account` if given, else a new random id outside
+/// `ff`, the ledgers' prefix (spec 1b section 1).
+fn account_or_new(account: Option<[u8; 16]>, draw: impl FnMut() -> u128) -> [u8; 16] {
+    account.unwrap_or_else(|| fbx_api::keys::outside_ledgers(draw).to_be_bytes())
 }
 
 async fn install() -> Result<(), String> {
@@ -1685,6 +1691,23 @@ async fn s3_client(path_style: bool, lease: Duration) -> aws_sdk_s3::Client {
 #[cfg(test)]
 mod tests {
     use super::{CHRONY_EVERY, READING_MAX_AGE, connect, lease_ms, take_fetch};
+
+    #[test]
+    fn key_create_new_draws_again_while_the_account_starts_with_ff() {
+        let mut draws = [0xff01_u128 << 112, u128::MAX, 0xfe_u128 << 120, 7].into_iter();
+        assert_eq!(
+            super::account_or_new(None, || draws.next().expect("a draw")),
+            (0xfe_u128 << 120).to_be_bytes(),
+            "the first draw outside ff is the new account"
+        );
+        assert_eq!(draws.next(), Some(7), "no draw after the first outside ff");
+        let given = [0xff; 16];
+        assert_eq!(
+            super::account_or_new(Some(given), || panic!("a given account draws nothing")),
+            given,
+            "a given account is kept as given"
+        );
+    }
 
     #[test]
     fn pilot_refuses_missing_or_suspended_versioning() {

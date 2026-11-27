@@ -9,8 +9,7 @@ except ImportError:
     sys.exit("FAIL: PyYAML is required (pip install PyYAML==6.0.3)")
 
 ROOT = Path(__file__).resolve().parent.parent
-FLEET = ["self-hosted", "fbx-heavy"]
-SCHEDULED = ["self-hosted", "dl380"]
+FLEET = ["self-hosted", "dl380"]
 SCHEDULED_TRIGGERS = {"schedule", "workflow_dispatch"}
 JOB_GRANTS = {("contents", "read"), ("issues", "write")}
 FILING_RUNS = ("python3 -I check/daily_audit.py file", "python3 -I check/fuzz_journal.py file")
@@ -111,7 +110,7 @@ def scheduled_problems(workflow, on, name):
     found = []
     entries = on.get("schedule")
     if not isinstance(entries, list) or not entries:
-        found.append(f"{name}: a workflow on {SCHEDULED!r} needs a schedule")
+        found.append(f"{name}: a scheduled workflow on {FLEET!r} needs a schedule")
     else:
         for entry in entries:
             if not isinstance(entry, dict) or set(entry) != {"cron"} or not isinstance(entry["cron"], str):
@@ -152,13 +151,14 @@ def workflow_problems(workflow, name):
     found += knob_problems(workflow, name)
     on = triggers(workflow)
     scheduled = bool(on) and set(on) <= SCHEDULED_TRIGGERS
-    labels = SCHEDULED if scheduled else FLEET
+    if "schedule" in on and not scheduled:
+        found.append(f"{name}: a scheduled workflow also runs on {sorted(set(on) - SCHEDULED_TRIGGERS)!r}; it may run only on {sorted(SCHEDULED_TRIGGERS)!r}")
     if scheduled:
         found += scheduled_problems(workflow, on, name)
     for job_id, job in jobs.items():
         where = f"{name} job {job_id}"
-        if job.get("runs-on") != labels:
-            found.append(f"{where}: runs on {job.get('runs-on')!r}, not {labels!r}")
+        if job.get("runs-on") != FLEET:
+            found.append(f"{where}: runs on {job.get('runs-on')!r}, not {FLEET!r}")
         container = job.get("container")
         if container is not None:
             found += image_problems(container.get("image") if isinstance(container, dict) else container, f"{where} container")
@@ -214,7 +214,7 @@ def main():
     if fails:
         sys.exit(f"{len(fails)} failed")
     print(
-        f"PASS: every job in {len(workflows)} workflow file(s) runs on the fleet, or on {SCHEDULED!r} with a schedule, a queue, time limits and least permissions, and every workflow run step in {STEP_SHELL!r}, and no step there or in "
+        f"PASS: every job in {len(workflows)} workflow file(s) runs on {FLEET!r}, a scheduled one with a schedule, a queue, time limits and least permissions, and every workflow run step in {STEP_SHELL!r}, and no step there or in "
         f"{len(actions)} local action(s) uses a setup or cache action or an unpinned action, and every step, service and job image is pinned"
     )
 

@@ -744,7 +744,11 @@ struct Claimant {
 }
 
 async fn new_key(l: &Launched) -> Claimant {
-    let (key, out) = made_key(&l.x, &["create", "--account", "new", "--scope", "trade"]).await;
+    key_on(l, "new").await
+}
+
+async fn key_on(l: &Launched, account: &str) -> Claimant {
+    let (key, out) = made_key(&l.x, &["create", "--account", account, "--scope", "trade"]).await;
     let line: Value = serde_json::from_slice(&out.stdout).expect("one JSON line");
     let account = u128::from_str_radix(line["account"].as_str().expect("an account"), 16)
         .expect("a hex account");
@@ -812,6 +816,10 @@ fn house(records: &[Record], asset: Asset) -> Option<i128> {
         }
         _ => None,
     })
+}
+
+fn named(records: &[Record]) -> Vec<&Record> {
+    records.iter().filter(|r| r.account.is_some()).collect()
 }
 
 fn credited(records: &[Record], claimant: &Claimant) -> Vec<(Asset, u64)> {
@@ -914,6 +922,63 @@ async fn a_funded_claim_on_a_rails_journal_credits_both_assets_as_on_main() {
         (409, Some("faucet_empty")),
         "{answer}"
     );
+}
+
+#[tokio::test]
+async fn a_claim_on_an_ff_account_is_refused_ledger_id_and_the_houses_pay_nothing() {
+    let k = keys([79, 80]);
+    let mut l = launched(&regtest_terms(&k)).await;
+    for (nonce, asset, amount) in [
+        (1, (Asset::Btc, "BTC"), BTC_FAUCET),
+        (2, (Asset::Usdt, "USDT"), USDT_FAUCET),
+    ] {
+        let (status, answer) = l
+            .adjust(house_adjust(
+                &k,
+                asset,
+                amount,
+                (AdjustReason::Gain, "gain"),
+                nonce,
+            ))
+            .await;
+        assert_eq!(status, 200, "a signed gain is taken: {answer}");
+    }
+    let before = l.x.records().await;
+    let ff = key_on(&l, "ff000000000000000000000000000001").await;
+    assert!(
+        fbx_journal::is_ledger(ff.account),
+        "the key's account starts with ff"
+    );
+    let (status, answer) = claim(&mut l, &ff, 1).await;
+    assert_eq!(
+        (status, answer["code"].as_str()),
+        (409, Some("ledger_id")),
+        "{answer}"
+    );
+    let after = l.x.records().await;
+    assert_eq!(
+        named(&after),
+        named(&before),
+        "the refusal writes no record that names an account"
+    );
+    assert!(
+        after.iter().all(|r| r.account != Some(ff.account)),
+        "no record names the ff account"
+    );
+    for asset in [Asset::Btc, Asset::Usdt] {
+        assert_eq!(
+            house(&after, asset),
+            house(&before, asset),
+            "the {asset:?} house pays nothing"
+        );
+    }
+    let user = new_key(&l).await;
+    assert!(
+        !fbx_journal::is_ledger(user.account),
+        "a new account is outside ff"
+    );
+    let (status, answer) = claim(&mut l, &user, 1).await;
+    assert_eq!(status, 200, "the houses still hold one claim: {answer}");
 }
 
 #[tokio::test]

@@ -20,6 +20,7 @@ op="$(cut -d' ' -f2 <<<"$*")"
 if [ -e "$FAKE/fail-$op" ]; then denied AccessDenied "$op" "Access Denied"; fi
 arg() { sed -nE "s/.*--$1 ([^ ]+).*/\1/p" <<<"$*"; }
 case "$*" in
+  "ec2 describe-instances --region us-east-1 --filters Name=tag:Name,Values=fbx-pilot-exchange Name=instance-state-name,Values=running --query Reservations[].Instances[].InstanceId --output text") echo i-0123456789abcdef0 ;;
   "sts get-caller-identity --query Account --output text") if [ "${AWS_PROFILE:-}" = default ]; then echo 361248982964; else cat "$FAKE/account"; fi ;;
   "ecr "*) repo="$(arg repository-name "$*")"
     held=no; if [ -e "$FAKE/images" ] && [ ! -e "$FAKE/gone-$repo" ]; then held=yes; fi
@@ -82,6 +83,7 @@ case "$(basename "$0") $*" in
     if [ "$name" != MISSING ]; then printf '    id                          = "%s"\n' "$name"; fi
     printf '}\n' ;;
   "pilot-tf.sh plan -detailed-exitcode") exit "$(cat "$FAKE/plan-exit" 2>/dev/null || echo 0)" ;;
+  "host-key.sh "*) [ ! -e "$FAKE/fail-host-key" ] || exit 1 ;;
   "ses-smtp-key.sh ") [ ! -e "$FAKE/crash-before-create" ] || exit 1
     if [ -e "$FAKE/other-key" ]; then echo AKIAOTHER00000000001 >> "$FAKE/keys"; fi
     n=$(( $(cat "$FAKE/created" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$FAKE/created"
@@ -102,7 +104,18 @@ case "$*" in
   *) cat "$FAKE/a-record" 2>/dev/null || true ;;
 esac
 """,
-    "curl": "#!/usr/bin/env bash\nprintf 'curl %s\\n' \"$*\" >> \"$FAKE/log\"\nprintf '200 0'\n",
+    "date": r"""#!/usr/bin/env bash
+if [ "$*" = +%s ] && [ -e "$FAKE/clock" ]; then n="$(cat "$FAKE/clock")"; echo $(( n + 1 )) > "$FAKE/clock"; echo "$n"; exit 0; fi
+PATH="${PATH#*:}" exec date "$@"
+""",
+    "curl": r"""#!/usr/bin/env bash
+printf 'curl %s\n' "$*" >> "$FAKE/log"
+if [ -e "$FAKE/exchange-down" ] && [ "${!#}" = https://pilot.fbatchex.com/v1/markets ]; then printf '502 0'; exit 0; fi
+if [ -e "$FAKE/curl-never" ]; then printf '000 0'; echo "curl: (35) tlsv1 alert internal error" >&2; exit 35; fi
+left="$(cat "$FAKE/curl-fails" 2>/dev/null || echo 0)"
+if [ "$left" -gt 0 ]; then echo $(( left - 1 )) > "$FAKE/curl-fails"; printf '000 0'; echo "curl: (35) tlsv1 alert internal error" >&2; exit 35; fi
+printf '200 0'
+""",
     "ssh": r"""#!/usr/bin/env bash
 printf 'ssh %s\n' "$*" >> "$FAKE/log"
 case "$*" in
@@ -139,7 +152,7 @@ class Rig:
         if SCRIPT.is_file():
             shutil.copy(SCRIPT, self.repo / "pilot-rollout.sh")
         shutil.copy(AWS / "terraform" / "pilot" / "stack.tf", self.repo / "terraform" / "pilot" / "stack.tf")
-        for name in ("pilot-tf.sh", "push-images.sh", "ses-smtp-key.sh", "pilot-iam-check.sh", "pilot-play.sh"):
+        for name in ("pilot-tf.sh", "push-images.sh", "ses-smtp-key.sh", "pilot-iam-check.sh", "pilot-play.sh", "host-key.sh"):
             (self.repo / name).write_text(STUB)
         (self.bin / "aws").write_text(FAKE_AWS)
         for name, text in FAKE_TOOLS.items():
@@ -578,13 +591,102 @@ def r4_needs_this_stacks_state(rig):
     check("B.10", "r4_stops_on_a_bucket_absent_from_this_stacks_state", problems)
 
 
+def w8_pins_the_host_key_before_its_first_ssh(rig):
+    problems = []
+    rc, _, err = rig.run("key", "W8", COMMIT)
+    log = rig.log().splitlines()
+    pin = f"host-key.sh 192.0.2.10 i-0123456789abcdef0 {rig.config}/pilot-exchange-known_hosts us-east-1 phase= domain="
+    pinned = [i for i, l in enumerate(log) if l == pin]
+    ssh = [i for i, l in enumerate(log) if l.startswith("ssh ")]
+    if rc != 0 or not pinned or not ssh or pinned[0] > ssh[0]:
+        problems.append(f"W8 did not run host-key.sh with pilot-play.sh's arguments before its first ssh: {rc} {err[-200:]} {log}")
+    (rig.fake / "fail-host-key").touch()
+    rc, _, _ = rig.run("nokey", "W8", COMMIT)
+    if rc == 0 or any(l.startswith("ssh ") for l in rig.log().splitlines()) or "pilot-play.sh" in rig.log():
+        problems.append(f"W8 went on to ssh or the play when host-key.sh failed: {rc}")
+    if any(l["event"] == "begin" for l in rig.record("nokey")):
+        problems.append("W8 began when host-key.sh failed")
+    (rig.fake / "fail-host-key").unlink()
+    check("B.11", "w8_pins_the_host_key_before_its_first_ssh", problems)
+
+
+def w8_waits_for_the_front_within_a_bound(rig):
+    problems = []
+    (rig.fake / "curl-fails").write_text("2\n")
+    os.environ["FBX_PILOT_READY_EVERY"] = "0"
+    try:
+        rc, _, err = rig.run("slow", "W8", COMMIT)
+        curls = [l for l in rig.log().splitlines() if l.startswith("curl ") and l.endswith(" https://pilot.fbatchex.com/")]
+        if rc != 0 or len(curls) != 3:
+            problems.append(f"W8 did not poll the front until it answered 200 0: exit {rc}, {len(curls)} curl calls, {err[-200:]}")
+        (rig.fake / "curl-never").touch()
+        os.environ["FBX_PILOT_READY_WAIT"] = "1"
+        rc, _, err = rig.run("never", "W8", COMMIT)
+        curls = [l for l in rig.log().splitlines() if l.startswith("curl ")]
+        if rc == 0 or len(curls) < 2 or "000 0" not in err or "within 1 s" not in err:
+            problems.append(f"W8 did not retry, then fail naming the last answer and its bound: exit {rc}, {len(curls)} curl calls, {err[-200:]}")
+    finally:
+        os.environ.pop("FBX_PILOT_READY_EVERY", None)
+        os.environ.pop("FBX_PILOT_READY_WAIT", None)
+        (rig.fake / "curl-never").unlink(missing_ok=True)
+    check("B.12", "w8_waits_for_the_front_within_a_bound", problems)
+
+
+def w8_needs_the_exchange_behind_the_front(rig):
+    problems = []
+    (rig.fake / "exchange-down").touch()
+    os.environ["FBX_PILOT_READY_EVERY"] = "0"
+    os.environ["FBX_PILOT_READY_WAIT"] = "1"
+    try:
+        rc, _, err = rig.run("down", "W8", COMMIT)
+        urls = [l.split()[-1] for l in rig.log().splitlines() if l.startswith("curl ")]
+        if rc == 0:
+            problems.append("W8 passed while / answered 200 0 and /v1/markets, the route to the exchange, answered 502")
+        if "https://pilot.fbatchex.com/v1/markets" not in urls:
+            problems.append(f"W8 never asked https://pilot.fbatchex.com/v1/markets: {urls}")
+        if "https://pilot.fbatchex.com/v1/markets gives 502 0" not in err or "within 1 s" not in err:
+            problems.append(f"W8 did not fail naming /v1/markets, its last answer and its bound: {err[-300:]}")
+        (rig.fake / "exchange-down").unlink()
+        rc, _, err = rig.run("up", "W8", COMMIT)
+        urls = [l.split()[-1] for l in rig.log().splitlines() if l.startswith("curl ")]
+        if rc != 0 or "https://pilot.fbatchex.com/v1/markets" not in urls:
+            problems.append(f"W8 did not pass once /v1/markets answered 200 0: exit {rc}, {urls}, {err[-200:]}")
+    finally:
+        os.environ.pop("FBX_PILOT_READY_EVERY", None)
+        os.environ.pop("FBX_PILOT_READY_WAIT", None)
+    check("B.13", "w8_needs_the_exchange_behind_the_front", problems)
+
+
+def w8_gives_both_routes_one_bound(rig):
+    problems = []
+    (rig.fake / "clock").write_text("1000\n")
+    (rig.fake / "curl-fails").write_text("2\n")
+    (rig.fake / "exchange-down").touch()
+    os.environ["FBX_PILOT_READY_EVERY"] = "0"
+    os.environ["FBX_PILOT_READY_WAIT"] = "4"
+    try:
+        rc, _, err = rig.run("bound", "W8", COMMIT)
+        urls = [l.split()[-1] for l in rig.log().splitlines() if l.startswith("curl ")]
+        front = urls.count("https://pilot.fbatchex.com/")
+        markets = urls.count("https://pilot.fbatchex.com/v1/markets")
+        if rc == 0 or front != 3 or markets != 2:
+            problems.append(f"with a clock that ticks 1 s a read and a 4 s bound, / answering on its third poll and /v1/markets never, "
+                            f"W8 should poll / 3 times and /v1/markets 2 times and fail: exit {rc}, / {front}, /v1/markets {markets}, {err[-200:]}")
+    finally:
+        os.environ.pop("FBX_PILOT_READY_EVERY", None)
+        os.environ.pop("FBX_PILOT_READY_WAIT", None)
+    check("B.14", "w8_gives_both_routes_one_bound", problems)
+
+
 def main():
     for tool in ("bash", "awk", "sed", "paste", "python3", "sha256sum"):
         if shutil.which(tool) is None:
             sys.exit(f"FAIL: {tool} is required")
-    for test in (steps_record_begin_and_end, w8_records_the_host_first, rollback_follows_the_record, locked_versions_stop_r4,
-                 r4_keeps_a_bucket_from_before, r3_restores_only_its_own, failures_fail, w6_key_journal, rule_set_restore,
-                 r4_needs_this_stacks_state):
+    tests = (steps_record_begin_and_end, w8_records_the_host_first, rollback_follows_the_record, locked_versions_stop_r4,
+             r4_keeps_a_bucket_from_before, r3_restores_only_its_own, failures_fail, w6_key_journal, rule_set_restore,
+             r4_needs_this_stacks_state, w8_pins_the_host_key_before_its_first_ssh, w8_waits_for_the_front_within_a_bound,
+             w8_needs_the_exchange_behind_the_front, w8_gives_both_routes_one_bound)
+    for test in tests:
         with tempfile.TemporaryDirectory() as tmp:
             test(Rig(Path(tmp)))
     failed = 0
@@ -594,7 +696,7 @@ def main():
             print(f"FAIL {number} {name}: {'; '.join(problems)}")
         else:
             print(f"PASS {number} {name}")
-    sys.exit(1 if failed or len(results) != 10 else 0)
+    sys.exit(1 if failed or len(results) != len(tests) else 0)
 
 
 if __name__ == "__main__":

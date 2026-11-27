@@ -88,7 +88,8 @@ concurrency group, `timeout-minutes` on every job, schedule entries of `cron` al
 permissions that add at most `issues: write`. At most one job per scheduled workflow has
 `issues: write`; its steps are only a pinned `actions/checkout` and the one run line
 `python3 -I check/daily_audit.py file`, with no container or services. Push and pull-request
-workflows stay on the fleet.
+workflows run on the same label since 2026-11-27, when CI moved to the DL380s; the
+scheduled-workflow rules above still apply only to scheduled workflows.
 
 The workflow itself is not run by this plan; its first run is the scheduled one after merge,
 once `dl380` is registered.
@@ -116,7 +117,7 @@ local stand-in for the GitHub issues API. `python3 check/ci_jobs_selftest.py` (J
 | D13 | `scan` and `file` with `GITHUB_REF` another branch, or unset: exit non-zero, nothing written, no GitHub call | No branch check |
 | D14 | A finding keyed by a non-RUSTSEC id (GHSA-...) names it with no rustsec.org link; a RUSTSEC id keeps its link | Link every id |
 | J1 | A schedule-only workflow on `[self-hosted, dl380]` with section 5's settings passes | Fleet label only |
-| J2 | A `pull_request` or `push` workflow on `dl380`, and a scheduled one on the fleet label, fail | Any label anywhere |
+| J2 | A `pull_request` or `push` workflow, or a scheduled one, on the m93p label `fbx-heavy` fails (2026-11-27: CI moved to `dl380`) | Any label anywhere |
 | J3 | A scheduled workflow without a concurrency group, a job without `timeout-minutes`, top permissions other than `contents: read`, a job asking for more than `issues: write`, or a schedule entry with a key besides `cron`, fails | No scheduled-workflow rules |
 | J4 | Two jobs with `issues: write`, or the writer job running another command, another action, `ci_cleanup.sh`, a container or a service, fails | Any job may write |
 

@@ -16,8 +16,9 @@ is no way to get an API key outside the tests.
 `fbx-exchange key create --account new|<32 hex> --scope trade|read [--range <CIDR>]...` makes a key
 in the key store and prints, on standard output, one JSON line:
 `{"account":"<32 hex>","id":"<32 hex>","scope":"trade","secret":"<64 hex>"}`. The secret is shown
-this once. `new` draws a random account id. Without `--range` the key's address list is empty,
-which the server reads as any address.
+this once. `new` draws a random account id, and draws again while the id starts with `ff`,
+the ledgers' prefix, which record format 2 refuses to open (spec 1c section 3). Without
+`--range` the key's address list is empty, which the server reads as any address.
 
 - It needs `FBX_KEYS_URL`, `FBX_MASTER_KEY_FILE` and `FBX_ENVIRONMENT`, read as the server reads
   them, and nothing else.
