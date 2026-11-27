@@ -1,4 +1,5 @@
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -345,6 +346,31 @@ def main():
         (nxt / "half").write_text("half")
         r = cut.run("run", str(cut.outcome))
         claim("S9 repair", r.returncode == 0 and corpora(cut.home)["record_line"] == ["kept"] and corpora(cut.home)["segment_bytes"] == [] and not beside(cut.home), out(r) + f" corpora {corpora(cut.home)}, beside {beside(cut.home)}")
+
+        keep = Box(tmp, "keep")
+        old_runs = keep.home / "journal" / "record_line" / "crashes"
+        for i in range(16):
+            d = old_runs / f"{'b' * 40}-{i}-1"
+            (d / "work").mkdir(parents=True)
+            (d / "work" / "fuzz.log").write_text("log")
+            os.utime(d, (1_700_000_000 + i * 86400, 1_700_000_000 + i * 86400))
+        r = keep.run("run", str(keep.outcome))
+        seeds = keep.home / "journal" / "seeds"
+        claim("S12 seeds after run", r.returncode == 0 and not (seeds.exists() and any(seeds.iterdir())), out(r) + f" seeds {sorted(p.name for p in seeds.glob('*'))}")
+        (seeds / "cut-off-run" / "record_line").mkdir(parents=True)
+        (seeds / "cut-off-run" / "record_line" / "seed").write_text("seed")
+        m = keep.minimise()
+        kept_runs = sorted(p.name for p in old_runs.iterdir())
+        claim("S12 seeds left before", m.returncode == 0 and not (seeds.exists() and any(seeds.iterdir())), out(m) + f" seeds {sorted(p.name for p in seeds.glob('*'))}")
+        claim("S12 keep 14", const("KEEP_RUNS") == 14 and len(kept_runs) == 14 and f"{SHA}-777-{keep.attempt - 1}" in kept_runs and f"{'b' * 40}-0-1" not in kept_runs and f"{'b' * 40}-2-1" in kept_runs, f"kept {kept_runs}")
+        big = Box(tmp, "big")
+        r = big.run("run", str(big.outcome))
+        with open(big.home / "big", "wb") as f:
+            f.truncate(21 * 2**30)
+        m = big.minimise()
+        o = json.loads(big.outcome.read_text()) if big.outcome.exists() else {}
+        v = subprocess.run([sys.executable, "-I", str(SCRIPT), "verdict", str(big.outcome)], capture_output=True, text=True)
+        claim("S12 cap", const("HOME_CAP_BYTES") == 20 * 2**30 and o.get("home_bytes", 0) > 21 * 2**30 - 1 and any("over its cap of 21474836480" in f for f in o.get("failures", [])) and v.returncode == 1, out(m) + out(v) + f" home_bytes {o.get('home_bytes')}")
 
         many = Box(tmp, "many")
         r = many.run("run", str(many.outcome), FAKE_CRASH_TARGET="record_line", FAKE_CRASHES="40")
