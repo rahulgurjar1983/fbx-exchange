@@ -89,12 +89,12 @@ the crate forbids `unsafe`, its dependencies do not).
 corpus to a new temporary directory, replays every file under `fuzz/regressions/<target>/`, then
 runs each target from an empty corpus plus the seeds with `-seed=1` and a fixed `-runs`
 (record_line 20,000, segment_bytes 5,000, chain_replay 500) and the limits above. A crash, a
-timeout or a limit fails it. It is a new job `fuzz-smoke` in `ci.yml`, on the fleet label: the
-build alone takes 1 min 53 s with three jobs on this 4-core box (`cargo +nightly-2026-08-04 fuzz
+timeout or a limit fails it. It is a new job `fuzz-smoke` in `ci.yml`, on `[self-hosted, dl380]`
+like every job since plan 1f moved CI to the DL380 (PR #215): the build alone takes 1 min 53 s with three jobs on this 4-core box (`cargo +nightly-2026-08-04 fuzz
 build --fuzz-dir fuzz` after a clean target), so inside the `check` job it would add more than
-the three minutes allowed; as its own job it runs beside `check` on the second runner. Two
-runners carry `fbx-heavy` today (`gh api repos/rahulgurjar1983/fbx-exchange/actions/runners`).
-A push or pull-request job may not use `dl380` (`check/ci_jobs.py`, plan 1ze rule J2).
+the three minutes allowed; as its own job it runs beside `check` on another `dl380` runner
+(`gh api repos/rahulgurjar1983/fbx-exchange/actions/runners`). No job may use the m93p label
+`fbx-heavy` (`check/ci_jobs.py`, plan 1ze rule J2).
 
 ### Scheduled run
 
