@@ -3,6 +3,8 @@
 Status: plan, draft 6, 2026-11-23, after Codex review rounds 1 (13 findings), 2 (4 partly fixed, 3
 new), 3 (3 new) and 4 (1 partly fixed, 2 new), all taken; section 11. Round 4 was the last. Draft 6
 records the owner's three rulings and what the build of slices 5 and 7 needed (section 14).
+Plan 1zb build 5 (2026-11-28) adds W10, the relaunch with the rail terms, and moves
+`FBX_LAUNCH_TERMS` into this plan's base stack (plan 1zb section 16).
 Gap map item 5 (spec 1p slice 9d plus the host parts of spec 1l). It changes no market rule, no
 record kind and no API route. Every line cited was read at `8a996579` (main). Spike output is saved,
 sanitized and timestamped, in `/home/oem/claude/fbx-next/design-review-2026-11-18/plan1x-spikes/`
@@ -267,6 +269,12 @@ gives 403 until the TOTP step makes it `aal2`.
   - **wipe**: `deploy/aws/pilot-wipe.sh` stops the unit, then removes the volume and
     `/opt/fbx/state` in one step, and fails unless `docker volume inspect fbx_postgres` fails and
     `/opt/fbx/state` is gone. The next play makes new secrets for new databases. Check 3.7.
+  - **relaunch** (plan 1zb build 5, W10 below): the wipe, then the play, which in the
+    certification phase copies `~/.config/fbx/pilot-launch-terms.json` to
+    `/opt/fbx/state/secrets/launch-terms.json` (0400 `fbx`) and sets `FBX_LAUNCH_TERMS` in
+    `compose.pilot.yaml`. The play refuses a host that holds `master_key` and no terms file, so it
+    never restarts a format-1 journal with the terms (`launch_terms.rs:157-160`). Checks L.1, L.2
+    and L.4 in plan 1zb section 16.4. A wipe removes every identity, account, balance and key.
 - **Disclosure.** The page text in section 3, checked by 2.6.
 
 ## 7. AWS writes, gates and rollback
@@ -284,6 +292,7 @@ Each step runs only when the gate before it passes. Rollback is the R list below
 | W7 | the denied-write simulation (check 4.7), the ECR pulls (check 4.8) and each writer role's own write (check 4.9) | every cross write `explicitDeny`; each role's `s3:PutObject` and `s3:PutObjectRetention` on its own bucket `allowed` | US$0.00 | none |
 | W8 | `pilot-play.sh <commit>` with `phase=certification`, `FBX_PILOT_DOMAIN=pilot.fbatchex.com`; before its first SSH read W8 pins the host key with `host-key.sh`, with the arguments `pilot-play.sh` uses | `dig +short pilot.fbatchex.com` equals the Elastic IP **before** the play starts Caddy; then `curl` is polled until both `https://pilot.fbatchex.com/` and `https://pilot.fbatchex.com/v1/markets` give `200` with `ssl_verify_result` 0, within a bound (`FBX_PILOT_READY_WAIT`, 300 s), and W8 fails naming the route that has not answered and its last answer when the bound runs out. Then W8 asks `/v1/markets` again once more than `fbx_budget::RECORDS_OUTAGE` (read from `crates/fbx-budget/src/lib.rs`) has passed since its first 200 (waiting at the same interval; the wait is that window plus under a second, so it needs no bound of its own), and fails unless that answer is `200 0`: the exchange answers 200 until its oldest unarchived record is older than that window, so a 200 inside it proves nothing about the records (rollout p1-20261126: 200 at +2 s, 503 from +5 s). `/` alone is not enough: the front's file server answers it while the exchange behind it crash-loops (the front shares the `net` container's network, and `depends_on: service_started` holds during a crash loop); `/v1/markets` is the route the reverse proxy sends to the exchange that needs no session (spec 1, and 1p's external check) | US$0.00 | R1 |
 | W9 | Caddy asks Let's Encrypt for a certificate (inside W8) | as W8 | US$0.00 | none |
+| W10 | plan 1zb build 5's relaunch: refuse unless every Kratos identity is a smoke one; journal the old journal's seq 1 and last seq (read only); `pilot-wipe.sh`; `pilot-play.sh <commit>` with the terms file and no `session_lifespan` | `/v1/markets` 200; `/v1/rails` equals plan 1z section 5's rail and limits; `check/pilot_launch_terms.py --host` finds a format-2 launch at seq 1 equal to the file; Kratos lifespan `24h` | US$0.00 | none: the old journal is gone by design; a failed W10 is run again |
 
 **Image file modes (finding of rollout p1-20261126, 2026-11-27).** `pilot-rollout.sh` runs under
 `umask 077`, and W1's `push-images.sh` made its clean checkout under it: git wrote `fbx-chronyc`
