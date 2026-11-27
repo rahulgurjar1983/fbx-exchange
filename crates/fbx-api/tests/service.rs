@@ -627,13 +627,21 @@ async fn a_failing_archive_and_snapshot_are_logged_once_with_their_cause_and_onc
     let status = r.service.status();
     assert!(status.archive_error.is_some(), "{status:?}");
     assert!(status.snapshot_error.is_some(), "{status:?}");
-    for what in ["archive", "snapshot"] {
+    for (what, error) in [
+        ("archive", status.archive_error.clone()),
+        ("snapshot", status.snapshot_error.clone()),
+    ] {
         let failed: Vec<&String> = seen
             .iter()
             .filter(|l| l.starts_with(&format!("records {what} failed: ")))
             .collect();
-        assert_eq!(failed.len(), 1, "{what}: {seen:?}");
-        assert!(failed[0].contains("NoSuchBucket"), "{what}: {seen:?}");
+        let error = error.expect("an error");
+        assert_eq!(
+            failed,
+            [&format!("records {what} failed: {error}")],
+            "{seen:?}"
+        );
+        assert!(error.starts_with("storage: "), "{error}");
     }
     let secret = env("FBX_TEST_S3_SECRET_KEY");
     assert!(
