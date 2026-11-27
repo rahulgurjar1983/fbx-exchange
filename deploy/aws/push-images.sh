@@ -29,6 +29,7 @@ cleanup() {
   rm -rf "$work"
 }
 trap cleanup EXIT
+umask 022
 git -C "$root" worktree add --detach "$work/src" "$commit" >/dev/null
 export DOCKER_CONFIG="$work/docker"
 mkdir -p "$DOCKER_CONFIG"
@@ -42,6 +43,20 @@ labels="$work/labels.yaml"
 } > "$labels"
 FBX_TAG="$commit" FBX_ENVIRONMENT=certification FBX_UID=65532 FBX_GID=65532 \
   docker compose -p "fbx-push-${commit:0:12}" -f "$work/src/deploy/compose.yaml" -f "$labels" build minio chrony install front
+probe() {
+  case "$1" in
+    exchange) echo 'test -x /usr/local/bin/fbx-exchange && FBX_CHRONY_HOST=127.0.0.1 FBX_CHRONY_PORT=323 /usr/local/bin/fbx-chronyc -v' ;;
+    minio) echo 'minio --version && mc --version && test -x /usr/local/bin/fbx-storage-setup && cat /etc/fbx/journal-policy.json' ;;
+    chrony) echo 'chronyd -p -f /etc/chrony/chrony.conf' ;;
+    front) echo 'caddy adapt --config /etc/caddy/Caddyfile --adapter caddyfile && ! find /srv/site ! -readable -o -type d ! -executable | grep . >&2' ;;
+  esac
+}
+for service in exchange minio chrony front; do
+  if ! why="$(docker run --rm --network none --entrypoint sh "fbx-$service:$commit" -c "$(probe "$service")" 2>&1 >/dev/null)"; then
+    echo "fbx-$service:$commit does not run its own files as the image's user: $why; refused, nothing pushed" >&2
+    exit 1
+  fi
+done
 for service in exchange minio chrony front; do
   image="fbx-$service:$commit"
   target="$registry/fbx-$service:$commit"
