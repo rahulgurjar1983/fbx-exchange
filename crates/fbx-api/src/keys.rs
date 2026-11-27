@@ -1498,7 +1498,7 @@ impl Keys {
 
 /// The first id `draw` gives that does not start with `ff`, the ledgers' prefix under record
 /// format 2 (spec 1c section 3).
-fn outside_ledgers(mut draw: impl FnMut() -> u128) -> u128 {
+pub fn outside_ledgers(mut draw: impl FnMut() -> u128) -> u128 {
     loop {
         let id = draw();
         if !fbx_journal::is_ledger(AccountId::new(id)) {

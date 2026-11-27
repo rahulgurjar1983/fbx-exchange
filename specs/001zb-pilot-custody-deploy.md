@@ -659,6 +659,7 @@ failing check then its code:
 | T.4b live | `live_role_is_the_module_role` (`check/iam_param_reads_selftest.py` on the recorded IAM answers of `fbx-pilot-cert-custody`, 2026-11-26: the rollout's role, without the deny, differs from the module and fails; the module's own set passes; an extra attachment, an extra inline policy, a permissions boundary each fail) | no `--live-role` |
 | W3 r1 | `an_existing_tag_is_taken_only_with_its_commits_label` (`check/push_custody_image_selftest.sh`: an origin not fbx-custody, a dirty tree, a commit not on `origin/main` refused before Docker; a tag in ECR whose label is another commit, or no label, refused with no image line; a failed `describe-images` stops; the build carries the label) and the same for `push-images.sh` in `check/pilot_deploy.sh` | the tag taken as is |
 | S-1 r1 | `s1_covers_the_sync_and_the_hour_after` (`check/s1_gate_selftest.py`: samples that start after `--sync-start` or end before the hour after `--sync-end`, one good sample, an empty kernel log, one that starts after the start or ends before the hour, an end before the start: each fails) | no coverage |
+| S-1 r2 | `s1_judges_the_mount_from_the_nodes_start` (`check/s1_gate_selftest.py`: samples before `--sync-start` without the mount pass; a sample at or after `--sync-start` without it fails; samples that start after `--sync-start` still fail; a gap before the start still fails) | the mount required in every sample |
 | P.1 | `the_plan_names_every_resource_kind_w1_makes` (`check/plan_w1_kinds.py`: section 7's W1 row and section 3 name each resource kind of `deploy/pilot-cert/terraform`, and `pilot_cert_plan.py`'s list equals the module's addresses) | no "key pair" |
 
 ## 7. AWS writes, rollout and rollback
@@ -832,7 +833,13 @@ inbound traffic has no charge (no NAT gateway in this path).
    unless the samples run from at or before the start to at least an hour after the end with no
    gap, and the kernel log's first and last lines lie at or before the start and at or after that
    hour (swap-in is `pswpin`; `df` is `%fsused`
-   every 5 s). Stays by hand: the CPU credit balance (`AWS/EC2` `CPUCreditBalance`, read-only),
+   every 5 s). Rollout c1-20261126 (finding: 63 samples, 15:09:31Z-15:14:41Z, before
+   the W4 play mounted the volume, failed the judge, `rollout-1zb-c1-20261126.txt`): the sampler
+   still starts before the node so the whole sync is covered, and the judge applies the mount
+   rule (the node's data) only to samples at or after `--sync-start`, the node's recorded start
+   (bitcoind's start in its log). Before it, samples must exist with no gap, in UTC, every 5 s,
+   with `memory.avail` at least 300 MiB and no swap-in; a sample at or after the start without the
+   mount still fails. Stays by hand: the CPU credit balance (`AWS/EC2` `CPUCreditBalance`, read-only),
    the sync's time and bytes. A miss stops W5. The owner then decides on a 4 GiB type (`t3.medium`, US$0.0416/h, fact 10) or a larger volume,
    and sections 3 and 7 are amended from the log.
 2. **S-2 the passphrase write** (W2) reads `file:///dev/stdin`. Afterwards it appears in no shell
