@@ -61,9 +61,12 @@ not the simulator's: with the band 0 to 2, 0, 1 and 2 days are `allowed` and -1,
 36500 are `implicitDeny` (`aws iam simulate-custom-policy`, 2026-11-27, `retention-p2-spike.txt`).
 
 **Retention per phase.** The rule above is production's, and configuration cannot lower it.
-`FBX_RETENTION_DAYS` is read by `install` (the bucket's default) and by the server (each record's
-lock) through one check. In production it must be 2557, the bucket default below; any other value
-stops `install` and the server at start, before they connect, with the message
+`FBX_RETENTION_DAYS` is read by `install` (the bucket's default), by the server (each record's
+lock) and by the test fixture `fbx-recover-at` (the span its walk of the bucket checks) through one
+check, `fbx_api::retention::retention_for`, with `FBX_ENVIRONMENT`. No other binary builds a store
+that locks or checks a record: `check-records` only lists and reads, and the verifier crate takes
+its span from its caller. In production it must be 2557, the bucket default below; any other value
+stops `install`, the server and `fbx-recover-at` at start, before they connect, with the message
 `FBX_RETENTION_DAYS must be 2557 in production` on stderr, and each segment and snapshot is
 locked for `RECORD_RETENTION` (2555 days). In certification and local stacks (the try host is one)
 each segment and snapshot is locked for `FBX_RETENTION_DAYS` days after the later of its last
@@ -76,7 +79,9 @@ test bucket's 1 day (spec 1x section 3) and short certification retention (this 
 but not the writer's own span outside production; this paragraph chooses it. Tests: a
 certification server with `FBX_RETENTION_DAYS=1` stores a launch segment locked about a day; a
 production server with any other value than 2557 stops before it connects; the production span
-is `RECORD_RETENTION`.
+is `RECORD_RETENTION`. A production `fbx-recover-at` with 2557 walks segments locked for
+`RECORD_RETENTION` clean and still reports a segment locked a day as a breach; with any other
+value, or none, it refuses before it connects; certification with 1 recovers as before.
 
 A failed archive or snapshot is logged once on stderr when its error changes, with the error's
 text (the S3 or journal cause), and once when it works again. The text is the one
