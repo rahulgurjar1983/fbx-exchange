@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -21,6 +22,8 @@ FUNDS_RAILS = [{"minimum": FUNDS_MINIMUM_SATS, "rail": "BTC/bitcoin-regtest", "t
                {"minimum": FUNDS_MINIMUM_SATS, "rail": "BTC/bitcoin-testnet4", "token": None},
                {"minimum": "1000000", "rail": "USDT/ethereum-sepolia", "token": "0x5fbdb2315678afecb367f032d93f642f64180aa3"}]
 LIMITS_CHANGED_TAG = b"fbx-limits-changed-v1"
+INVITE_FILES = [*FILES, "-f", str(ROOT / "deploy" / "compose.invites.yaml"), "-f", str(ROOT / "check" / "page_e2e.invites.compose.yaml")]
+PILOT_SEAL_INTERVAL_MS = "500"
 
 
 def fail(message):
@@ -193,6 +196,88 @@ def funds_page(only=None, repeat=1):
             fail(f"the funds browser run exited {rc}")
 
 
+def variants(path, name):
+    found = re.search(r"pub enum " + name + r" \{(.*?)\n\}", path.read_text(), re.S)
+    if not found:
+        fail(f"{path.relative_to(ROOT)} has no pub enum {name}")
+    names = re.findall(r"^    ([A-Z]\w*)\b", re.sub(r"///[^\n]*", "", found.group(1)), re.M)
+    if not names:
+        fail(f"{path.relative_to(ROOT)} enum {name} lists no variant")
+    return names
+
+
+def arms(path, start, arm):
+    text = path.read_text()
+    found = re.search(start, text, re.S)
+    if not found:
+        fail(f"{path.relative_to(ROOT)} has no {start!r}")
+    body = found.group(1)
+    if re.search(r"=>\s*[^\s(\"]", body) or "_ =>" in body:
+        fail(f"{path.relative_to(ROOT)} maps a code other than as a plain string arm in {start!r}")
+    return dict(re.findall(arm, body))
+
+
+def refusal_codes():
+    crates = ROOT / "crates"
+    http = crates / "fbx-api" / "src" / "http.rs"
+    named = arms(crates / "fbx-journal" / "src" / "kinds.rs",
+                 r"pub fn reject_name\(reason: Reject\) -> &'static str \{\s*match reason \{(.*?)\n    \}",
+                 r'Reject::(\w+) => "([a-z_]+)"')
+    typed = arms(http, r"Refusal::Typed\(reason\) => \{\s*let \(status, code\) = match reason \{(.*?)\n\s*\};",
+                 r'fbx_server::Reason::(\w+) => \(StatusCode::\w+, "([a-z_]+)"\)')
+    for got, path, name in ((named, crates / "fbx-core" / "src" / "engine.rs", "Reject"),
+                            (typed, crates / "fbx-server" / "src" / "error.rs", "Reason")):
+        missing = [v for v in variants(path, name) if v not in got]
+        if missing or not got:
+            fail(f"the page check could not read a code for every {name} variant: missing {missing}")
+    withdrawal = sorted(set(re.findall(r'withdrawal_error\("([a-z_]+)"\)', http.read_text())))
+    if not withdrawal:
+        fail("http.rs names no withdrawal_error code")
+    return {"order": sorted(set(named.values()) | set(typed.values())),
+            "funds": sorted(set(typed.values()) | set(withdrawal))}
+
+
+def invited_page():
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        project = f"fbx-invite-page-{os.getpid()}"
+        secrets_dir, fixture, invites_dir = tmp / "secrets", tmp / "fixture", tmp / "invites"
+        for d in (fixture, invites_dir):
+            d.mkdir(mode=0o700)
+        subprocess.run([str(ROOT / "deploy" / "make-secrets.sh"), str(secrets_dir)], check=True, capture_output=True)
+        feed_certificates(fixture)
+        private(fixture / "seller.json", "{}")
+        invited = f"invited-{os.urandom(6).hex()}@example.test"
+        private(invites_dir / "invites", invited + "\n")
+        env = {**os.environ, "FBX_SECRETS": str(secrets_dir), "FBX_ENVIRONMENT": "local",
+               "FBX_UID": str(os.getuid()), "FBX_GID": str(os.getgid()), "FBX_PORT": "", "FBX_MAIL_PORT": "",
+               "FBX_TAG": project, "FBX_PAGE_FIXTURE": str(fixture), "FBX_INVITES_DIR": str(invites_dir),
+               "FBX_SEAL_INTERVAL_MS": PILOT_SEAL_INTERVAL_MS,
+               "FBX_SMOKE_CHRONYC": str(ROOT / "check" / "fixtures" / "trusted-chronyc")}
+        rc = 1
+        try:
+            r = compose(project, env, "up", "-d", "--wait", "--quiet-pull", "--build", "front", "page-origin", "mailpit",
+                        check=False, timeout=2400, files=INVITE_FILES)
+            if r.returncode != 0:
+                logs = compose(project, env, "logs", "--no-color", "--tail", "60", check=False, files=INVITE_FILES).stdout
+                fail(f"the invite stack did not come up: {r.stderr[-2000:]}\n{logs[-4000:]}")
+            stores_in_memory(project, env, files=INVITE_FILES)
+            r = compose(project, env, "run", "--rm", "--no-deps", "-T", "-e", f"FBX_INVITED={invited}",
+                        "-e", f"FBX_SEAL_INTERVAL_MS={PILOT_SEAL_INTERVAL_MS}", "page-test", check=False, timeout=1800,
+                        capture=False, files=INVITE_FILES)
+            rc = r.returncode
+            if rc != 0:
+                logs = compose(project, env, "logs", "--no-color", "--tail", "40", "exchange", "front", check=False,
+                               files=INVITE_FILES).stdout
+                print(logs[-4000:], file=sys.stderr)
+        finally:
+            down = compose(project, env, "down", "-v", "--remove-orphans", "--timeout", "5", check=False, files=INVITE_FILES)
+        if down.returncode != 0:
+            fail(f"the invite stack was not taken down: {down.stderr[-2000:]}")
+        if rc != 0:
+            fail(f"the invite browser run exited {rc}")
+
+
 def tools():
     for tool in ("docker", "openssl"):
         if shutil.which(tool) is None:
@@ -201,6 +286,7 @@ def tools():
 
 def main():
     tools()
+    codes = refusal_codes()
     project = f"fbx-page-{os.getpid()}"
     with tempfile.TemporaryDirectory() as tmp:
         secrets_dir, fixture = Path(tmp) / "secrets", Path(tmp) / "fixture"
@@ -227,8 +313,8 @@ def main():
             if set(json.loads(line)) != {"account", "id", "scope", "secret"}:
                 fail("the key command printed something other than one key line")
             private(fixture / "seller.json", line)
-            r = compose(project, env, "run", "--rm", "--no-deps", "-T", "page-test", check=False, timeout=1800,
-                        capture=False)
+            r = compose(project, env, "run", "--rm", "--no-deps", "-T", "-e", f"FBX_REFUSAL_CODES={json.dumps(codes)}",
+                        "page-test", check=False, timeout=1800, capture=False)
             rc = r.returncode
             if rc != 0:
                 logs = compose(project, env, "logs", "--no-color", "--tail", "40", "exchange", "front", check=False).stdout
@@ -239,6 +325,7 @@ def main():
             fail(f"the stack was not taken down: {down.stderr[-2000:]}")
         if rc != 0:
             fail(f"the browser run exited {rc}")
+    invited_page()
     funds_page()
     funds = subprocess.run([sys.executable, "-I", str(ROOT / "check" / "page_e2e" / "custody_driver_selftest.py")], timeout=3600)
     if funds.returncode != 0:
@@ -248,8 +335,11 @@ def main():
 if __name__ == "__main__":
     if len(sys.argv) == 1:
         main()
+    elif sys.argv[1:] == ["invite-check"]:
+        tools()
+        invited_page()
     elif len(sys.argv) == 4 and sys.argv[1] == "funds-check":
         tools()
         funds_page(sys.argv[2], int(sys.argv[3]))
     else:
-        fail("usage: page_e2e.py [funds-check NAME REPEAT]")
+        fail("usage: page_e2e.py [invite-check | funds-check NAME REPEAT]")
