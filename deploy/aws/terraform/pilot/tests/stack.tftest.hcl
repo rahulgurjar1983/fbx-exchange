@@ -223,6 +223,53 @@ run "ses_bounces_and_complaints_reach_the_alerts_topic" {
   }
 }
 
+run "the_certification_writer_locks_records_only_in_the_compliance_band" {
+  command = plan
+  assert {
+    condition = (
+      anytrue([
+        for statement in jsondecode(aws_iam_role_policy.cert_writer.policy).Statement :
+        statement.Effect == "Allow" && contains(flatten([statement.Action]), "s3:PutObjectRetention")
+      ]) &&
+      alltrue([
+        for statement in jsondecode(aws_iam_role_policy.cert_writer.policy).Statement :
+        jsonencode(try(statement.Condition, null)) == jsonencode({
+          Null                     = { "s3:object-lock-event-hold" = "true" }
+          NumericGreaterThanEquals = { "s3:object-lock-remaining-retention-days" = tostring(floor(tonumber(replace(regex("pub const RECORD_RETENTION: Duration = ms\\(([0-9_]+)\\);", file("../../../../crates/fbx-budget/src/lib.rs"))[0], "_", "")) / 86400000) - 1) }
+          NumericLessThanEquals    = { "s3:object-lock-remaining-retention-days" = tostring(floor(tonumber(replace(regex("pub const RECORD_RETENTION: Duration = ms\\(([0-9_]+)\\);", file("../../../../crates/fbx-budget/src/lib.rs"))[0], "_", "")) / 86400000) + 1) }
+          StringEquals             = { "s3:object-lock-mode" = "COMPLIANCE" }
+        })
+        if statement.Effect == "Allow" && contains(flatten([statement.Action]), "s3:PutObjectRetention")
+      ])
+    )
+    error_message = "the certification writer cannot set a COMPLIANCE lock inside the 2554-2556 day band without an event hold, or may set another."
+  }
+  assert {
+    condition = alltrue([
+      for statement in jsondecode(aws_iam_role_policy.cert_writer.policy).Statement :
+      !strcontains(jsonencode(try(statement.Condition, {})), "s3:ObjectCreationOperation")
+      if contains(flatten([statement.Action]), "s3:PutObjectRetention")
+    ])
+    error_message = "a statement on s3:PutObjectRetention uses s3:ObjectCreationOperation, which AWS lists for s3:PutObject only, so it never matches."
+  }
+  assert {
+    condition = (
+      alltrue([
+        for statement in jsondecode(aws_iam_role_policy.cert_writer.policy).Statement :
+        try(statement.Condition, null) == null
+        if statement.Effect == "Allow" && contains(flatten([statement.Action]), "s3:PutObject")
+      ]) &&
+      alltrue(flatten([
+        for statement in jsondecode(aws_iam_role_policy.cert_writer.policy).Statement : statement.Effect == "Allow" ? [
+          for action in flatten([statement.Action]) :
+          contains(["s3:PutObject", "s3:PutObjectRetention"], action) || !startswith(action, "s3:Put")
+        ] : []
+      ]))
+    )
+    error_message = "the certification writer cannot create a plain object, or can change holds or bucket settings."
+  }
+}
+
 run "certification_role_pulls_only_the_pilot_repositories" {
   command = plan
   assert {
