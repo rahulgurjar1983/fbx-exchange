@@ -177,7 +177,7 @@ def phase_from_host_env(models):
     problems = []
     for phase, m in models.items():
         want = PHASES[phase]
-        for service, keys in (("exchange", ["FBX_ENVIRONMENT", "FBX_BACKUP_POSITION"]),
+        for service, keys in (("exchange", ["FBX_ENVIRONMENT", "FBX_BACKUP_POSITION", "FBX_RETENTION_DAYS"]),
                               ("install", ["FBX_ENVIRONMENT", "FBX_RETENTION_DAYS"])):
             env = m["services"][service].get("environment") or {}
             for key in keys:

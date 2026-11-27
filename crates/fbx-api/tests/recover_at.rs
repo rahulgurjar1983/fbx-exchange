@@ -410,10 +410,14 @@ impl Journal {
     }
 
     async fn writer(&self) -> Writer {
+        self.writer_on(self.store()).await
+    }
+
+    async fn writer_on(&self, store: SegmentStore) -> Writer {
         let db = JournalDb::connect(&self.url, "the test's writer", LEASE)
             .await
             .expect("the lease is free");
-        Writer::start(db, self.store(), fresh_generation(), now(), 900)
+        Writer::start(db, store, fresh_generation(), now(), 900)
             .await
             .expect("the writer starts")
     }
@@ -572,6 +576,8 @@ impl Journal {
             ("FBX_JOURNAL_URL", self.url.clone()),
             ("FBX_ADMIN_URL", self.admin.clone()),
             ("FBX_BUCKET", self.bucket.clone()),
+            ("FBX_ENVIRONMENT", "certification".to_owned()),
+            ("FBX_RETENTION_DAYS", "1".to_owned()),
             ("FBX_S3_PATH_STYLE", "1".to_owned()),
             ("AWS_ENDPOINT_URL", env("FBX_TEST_S3_ENDPOINT")),
             ("AWS_ACCESS_KEY_ID", env("FBX_TEST_S3_ACCESS_KEY")),
@@ -600,6 +606,7 @@ impl Journal {
             ("FBX_MASTER_KEY_FILE", path(&master)),
             ("FBX_BUCKET", self.bucket.clone()),
             ("FBX_ENVIRONMENT", "certification".to_owned()),
+            ("FBX_RETENTION_DAYS", "1".to_owned()),
             ("FBX_LISTEN", "127.0.0.1:0".to_owned()),
             ("FBX_SEAL_INTERVAL_MS", "1000".to_owned()),
             ("FBX_BACKUP_POSITION", mode.setting().to_owned()),
@@ -1317,6 +1324,19 @@ async fn the_fixture_says_it_is_not_a_recovery_procedure() {
     let refused = run(&missing, &cut_at(end.position.seq(), fresh_generation())).await;
     refused.says_it_is_a_fixture();
     refused.refused("FBX_BUCKET");
+    for (days, naming) in [
+        (None, "FBX_RETENTION_DAYS must be set"),
+        (Some("0"), "FBX_RETENTION_DAYS must be at least 1"),
+    ] {
+        let mut settings = j.fixture_settings(Some(Mode::Primary));
+        settings.retain(|(name, _)| name != "FBX_RETENTION_DAYS");
+        if let Some(days) = days {
+            settings.push(("FBX_RETENTION_DAYS".to_owned(), days.to_owned()));
+        }
+        run(&settings, &cut_at(end.position.seq(), fresh_generation()))
+            .await
+            .refused(naming);
+    }
     let done = j
         .fixture(
             Mode::Primary,
@@ -1736,6 +1756,143 @@ async fn a_used_generation_is_refused_before_any_change() {
     let mut x = j.exchange(Mode::Primary).await;
     x.serving().await;
     x.stop().await;
+}
+
+fn in_phase(
+    settings: &[(String, String)],
+    environment: Option<&str>,
+    days: Option<&str>,
+) -> Vec<(String, String)> {
+    let mut settings: Vec<(String, String)> = settings
+        .iter()
+        .filter(|(name, _)| name != "FBX_ENVIRONMENT" && name != "FBX_RETENTION_DAYS")
+        .cloned()
+        .collect();
+    for (name, value) in [
+        ("FBX_ENVIRONMENT", environment),
+        ("FBX_RETENTION_DAYS", days),
+    ] {
+        if let Some(value) = value {
+            settings.push((name.to_owned(), value.to_owned()));
+        }
+    }
+    settings
+}
+
+fn unreachable_databases(settings: &[(String, String)]) -> Vec<(String, String)> {
+    settings
+        .iter()
+        .map(|(name, value)| match name.as_str() {
+            "FBX_JOURNAL_URL" | "FBX_ADMIN_URL" => (
+                name.clone(),
+                "postgres://unused@127.0.0.1:1/unused".to_owned(),
+            ),
+            _ => (name.clone(), value.clone()),
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_production_recovery_checks_each_record_against_the_rule_and_certification_against_its_days()
+ {
+    let (j, end) = one_stored_segment().await;
+    let g = fresh_generation();
+    let report = run(
+        &in_phase(
+            &j.fixture_settings(Some(Mode::Primary)),
+            Some("production"),
+            Some("2557"),
+        ),
+        &cut_at(end.position.seq(), g),
+    )
+    .await
+    .report();
+    assert_eq!(report["generation"], hex_generation(g), "{report}");
+    recovery_is_the_record_after(&j, end, g).await;
+
+    let short = journal().await;
+    let mut writer = short
+        .writer_on(short.store().with_retention(fbx_budget::RETENTION_DAY))
+        .await;
+    house_on(&mut writer, 1).await;
+    let short_end = archive(&mut writer).await;
+    writer
+        .release()
+        .await
+        .expect("the writer gives its lease back");
+    let before = short.contents().await;
+    run(
+        &in_phase(
+            &short.fixture_settings(Some(Mode::Primary)),
+            Some("production"),
+            Some("2557"),
+        ),
+        &cut_at(short_end.position.seq(), fresh_generation()),
+    )
+    .await
+    .refused("inadequate retention");
+    assert_eq!(
+        short.contents().await,
+        before,
+        "a production walk over a segment locked a day refuses and changes nothing"
+    );
+    let g = fresh_generation();
+    run(
+        &in_phase(
+            &short.fixture_settings(Some(Mode::Primary)),
+            Some("certification"),
+            Some("1"),
+        ),
+        &cut_at(short_end.position.seq(), g),
+    )
+    .await
+    .report();
+    recovery_is_the_record_after(&short, short_end, g).await;
+}
+
+#[tokio::test]
+async fn a_production_recovery_refuses_any_retention_but_2557_before_it_connects() {
+    let (j, end) = one_stored_segment().await;
+    let before = j.contents().await;
+    let args = cut_at(end.position.seq(), fresh_generation());
+    let cases = [
+        (Some("production"), None, "FBX_RETENTION_DAYS must be set"),
+        (
+            Some("production"),
+            Some("1"),
+            "FBX_RETENTION_DAYS must be 2557 in production, not 1",
+        ),
+        (
+            Some("production"),
+            Some("2555"),
+            "FBX_RETENTION_DAYS must be 2557 in production, not 2555",
+        ),
+        (
+            Some("production"),
+            Some("2556"),
+            "FBX_RETENTION_DAYS must be 2557 in production, not 2556",
+        ),
+        (
+            Some("production"),
+            Some("2558"),
+            "FBX_RETENTION_DAYS must be 2557 in production, not 2558",
+        ),
+        (None, Some("2557"), "FBX_ENVIRONMENT must be set"),
+        (
+            Some("prod"),
+            Some("2557"),
+            "FBX_ENVIRONMENT must be local, certification or production",
+        ),
+    ];
+    for (environment, days, naming) in cases {
+        let settings = in_phase(&j.fixture_settings(Some(Mode::Primary)), environment, days);
+        run(&settings, &args).await.refused(naming);
+        run(&unreachable_databases(&settings), &args)
+            .await
+            .refused(naming);
+    }
+    assert_eq!(j.contents().await, before, "a refusal changes nothing");
+    assert!(j.lease_free().await, "no refusal took the lease");
 }
 
 #[tokio::test]
@@ -2363,6 +2520,8 @@ async fn a_non_unicode_argument_exits_2() {
                 ("FBX_JOURNAL_URL", "postgres://unused@127.0.0.1:1/unused"),
                 ("FBX_ADMIN_URL", "postgres://unused@127.0.0.1:1/unused"),
                 ("FBX_BUCKET", "unused"),
+                ("FBX_ENVIRONMENT", "certification"),
+                ("FBX_RETENTION_DAYS", "1"),
             ])
             .arg("--at")
             .arg(std::ffi::OsString::from_vec(vec![b'1', 0xff]))

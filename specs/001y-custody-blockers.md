@@ -102,7 +102,7 @@ never holds this binary.
 
 ```
 fbx-recover-at --at <seq> --generation <32 hex> [--verified <gen>:<seq>:<hash>]
-  env FBX_JOURNAL_URL, FBX_ADMIN_URL, FBX_BUCKET, FBX_BACKUP_POSITION (and the store's AWS settings, as fbx-exchange reads them)
+  env FBX_JOURNAL_URL, FBX_ADMIN_URL, FBX_BUCKET, FBX_BACKUP_POSITION, FBX_ENVIRONMENT, FBX_RETENTION_DAYS (spec 1n, "Retention per phase"; and the store's AWS settings, as fbx-exchange reads them)
   test seams: FBX_RECOVER_AT_STOP (a stop point), FBX_RECOVER_AT_BOUND_MS (the sessions' bound)
 stdout, one JSON line: {"parent":{"gen","seq","hash"},"generation","recovery_seq","orphaned":[{"gen","first"}]}
 exit 0: recovered, lease released
