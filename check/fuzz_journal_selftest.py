@@ -3,6 +3,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -56,8 +57,11 @@ if args[:2] in (["fuzz", "run"], ["fuzz", "cmin"], ["fuzz", "tmin"]):
     prefix = next((a.split("=", 1)[1] for a in args if a.startswith("-artifact_prefix=")), None)
     if prefix is not None:
         if target == crash:
-            Path(prefix, "crash-" + "a" * 40).write_text(os.environ["FAKE_MARKER"])
+            for i in range(int(os.environ.get("FAKE_CRASHES", "1"))):
+                Path(prefix, "crash-" + ("a" * 40 if i == 0 else "%040x" % i)).write_text(os.environ["FAKE_MARKER"])
         sys.exit(1 if target == os.environ.get("FAKE_FAIL_TARGET") else 0)
+    if os.environ.get("FAKE_DISTINCT"):
+        sys.stderr.write("    #0 0x1 in fbx_journal::distinct_" + Path(args[7]).name.replace("-", "_") + "\\n")
     sys.stderr.write(Path(os.environ["FAKE_REPORT"]).read_text())
     sys.exit(1)
 print("unexpected cargo call: " + " ".join(args), file=sys.stderr)
@@ -115,6 +119,11 @@ class Box:
             self.outcome.unlink()
         return subprocess.run([sys.executable, "-I", str(SCRIPT), *args], capture_output=True, text=True, env=self.env(**extra), cwd=self.dir)
 
+    def minimise(self, **extra):
+        env = self.env(**extra)
+        self.attempt -= 1
+        return subprocess.run([sys.executable, "-I", str(SCRIPT), "minimise", str(self.outcome)], capture_output=True, text=True, env=env, cwd=self.dir)
+
     def calls(self):
         return [json.loads(line) for line in self.log.read_text().splitlines()]
 
@@ -143,7 +152,19 @@ def crash(target="record_line", kind="panic", sig="0123456789ab", minimised=True
 
 
 def outcome(*crashes, failures=()):
-    return json.dumps({"commit": SHA, "toolchain": fuzz_journal.NIGHTLY, "cargo_fuzz": fuzz_journal.CARGO_FUZZ, "crashes": list(crashes), "failures": list(failures)})
+    return json.dumps({"commit": SHA, "toolchain": fuzz_journal.NIGHTLY, "cargo_fuzz": fuzz_journal.CARGO_FUZZ, "crashes": list(crashes), "failures": list(failures), "unreplayed": []})
+
+
+def const(name):
+    return getattr(fuzz_journal, name, None)
+
+
+def tmin_calls(calls):
+    return [c for c in calls if c[1:3] == ["fuzz", "tmin"]]
+
+
+def replays(calls):
+    return [c for c in calls if c[1:3] == ["fuzz", "run"] and "/crashes/" in c[8] and not any(a.startswith("-artifact_prefix=") for a in c)]
 
 
 def out(r):
@@ -207,9 +228,12 @@ def main():
 
         box = Box(tmp, "run")
         r = box.run("run", str(box.outcome), FAKE_CRASH_TARGET="record_line")
+        early = json.loads(box.outcome.read_text()) if box.outcome.exists() else {}
+        claim("S11 outcome first", len(early.get("crashes", [])) == 1 and not [c for c in box.calls() if c[1:3] in (["fuzz", "cmin"], ["fuzz", "tmin"])], out(r) + f" outcome {early}")
+        m = box.minimise()
         o = json.loads(box.outcome.read_text()) if box.outcome.exists() else {}
         got = o.get("crashes", [])
-        claim("S6 run", r.returncode == 0 and len(got) == 1 and got[0]["kind"] == "panic" and got[0]["signature"] == w1[1] and got[0]["minimised"] and got[0]["reproduced"], out(r))
+        claim("S6 run", r.returncode == 0 and m.returncode == 0 and len(got) == 1 and got[0]["kind"] == "panic" and got[0]["signature"] == w1[1] and got[0]["minimised"] and got[0]["reproduced"], out(r) + out(m))
         calls = box.calls()
         ran = [c for c in calls if c[1:3] == ["fuzz", "run"] and any(a.startswith("-max_total_time=") for a in c)]
         claim("S6 time box", len(ran) == 3 and all(f"-max_total_time={fuzz_journal.TIME_BOX}" in c and f"-fork={fuzz_journal.FORKS}" in c for c in ran), f"{len(ran)} long runs")
@@ -227,8 +251,38 @@ def main():
         v = subprocess.run([sys.executable, "-I", str(SCRIPT), "verdict", str(box.outcome)], capture_output=True, text=True)
         claim("S10 verdict", v.returncode == 1 and "record_line panic" in v.stdout and "segment_bytes" in v.stdout, out(v))
         r = box.run("run", str(box.outcome))
+        m = box.minimise()
         v = subprocess.run([sys.executable, "-I", str(SCRIPT), "verdict", str(box.outcome)], capture_output=True, text=True)
-        claim("S6 clean", r.returncode == 0 and v.returncode == 0, out(r) + out(v))
+        claim("S6 clean", r.returncode == 0 and m.returncode == 0 and v.returncode == 0, out(r) + out(m) + out(v))
+
+        many = Box(tmp, "many")
+        r = many.run("run", str(many.outcome), FAKE_CRASH_TARGET="record_line", FAKE_CRASHES="40")
+        o = json.loads(many.outcome.read_text()) if many.outcome.exists() else {}
+        cap = const("REPLAY_FILES")
+        claim("S11 replay cap", cap == 30 and len(replays(many.calls())) == cap and len(o.get("crashes", [])) == cap and len(o.get("unreplayed", [])) == 10 and any("not replayed" in f for f in o.get("failures", [])), out(r) + f" {len(replays(many.calls()))} replays, outcome keys {sorted(o)}")
+        m = many.minimise()
+        claim("S11 one tmin per signature", m.returncode == 0 and len(tmin_calls(many.calls())) == 1, out(m) + f" {len(tmin_calls(many.calls()))} tmin calls")
+        distinct = Box(tmp, "distinct")
+        r = distinct.run("run", str(distinct.outcome), FAKE_CRASH_TARGET="record_line", FAKE_CRASHES="8", FAKE_DISTINCT="1")
+        m = distinct.minimise()
+        o = json.loads(distinct.outcome.read_text()) if distinct.outcome.exists() else {}
+        got = o.get("crashes", [])
+        t = tmin_calls(distinct.calls())
+        limits = [int(a.split("=", 1)[1]) for c in t for a in c if a.startswith("-max_total_time=")]
+        claim("S11 tmin cap", const("TMIN_FILES") == 6 and len({c["signature"] for c in got}) == 8 and len(t) == 6 and len(limits) == 6 and max(limits) <= const("TMIN_SECONDS") == 150 and len([c for c in got if c["minimised"] is None]) == 2, out(r) + out(m) + f" {len(t)} tmin calls, limits {limits}")
+
+        pidfile = Path(tmp) / "child.pid"
+        started = time.monotonic()
+        try:
+            res = fuzz_journal.bounded(["sh", "-c", f"sleep 60 & echo $! > {pidfile}; wait"], 1)
+            killed = res.returncode is None
+        except AttributeError as e:
+            killed = False
+            res = e
+        took = time.monotonic() - started
+        child = int(pidfile.read_text()) if pidfile.exists() else None
+        alive = child is not None and Path(f"/proc/{child}").exists() and "Z" not in (Path(f"/proc/{child}/stat").read_text().split()[2:3] or ["Z"])
+        claim("S11 deadline kills the group", killed and took < 10 and child is not None and not alive, f"{res!r} after {took:.1f} s, child {child} alive {alive}")
         for what, extra in (("no FBX_FUZZ_HOME", {"FBX_FUZZ_HOME": None}), ("a missing FBX_FUZZ_HOME", {"FBX_FUZZ_HOME": str(box.dir / "absent")}), ("cargo-fuzz 0.13.1", {"FAKE_CARGO_FUZZ": "0.13.1"}), ("no nightly", {"FAKE_NIGHTLY": "nightly-2000-01-01"})):
             r = box.run("run", str(box.outcome), **extra)
             claim(f"S6 {what}", r.returncode == 2 and not box.outcome.exists(), out(r))
@@ -252,8 +306,26 @@ def main():
     claim("S8 writer", writers == ["fuzz-journal-file"], f"writers {writers}")
     claim("S8 main", all("github.ref == 'refs/heads/main'" in str(job.get("if", "")) for job in jobs.values()), "a job without the main-only if")
     claim("S8 time box", jobs["fuzz-journal"]["timeout-minutes"] * 60 >= fuzz_journal.TIME_BOX + 3600, f"timeout {jobs['fuzz-journal']['timeout-minutes']} min for a {fuzz_journal.TIME_BOX} s box")
+    fj = jobs["fuzz-journal"]
+    steps = fj["steps"]
+    limits = [s.get("timeout-minutes") for s in steps]
+    run_step = [s for s in steps if "fuzz_journal.py run " in str(s.get("run", ""))]
+    min_step = [s for s in steps if "fuzz_journal.py minimise " in str(s.get("run", ""))]
+    names = ("BUILD_SECONDS", "TIME_BOX", "FUZZ_GRACE", "REPLAY_FILES", "REPLAY_SECONDS", "RUN_SECONDS", "CMIN_SECONDS", "TMIN_FILES", "TMIN_SECONDS", "TIDY_SECONDS", "MINIMISE_SECONDS", "MARGIN_SECONDS")
+    c = {n: const(n) for n in names}
+    ok = all(isinstance(v, int) for v in c.values()) and all(isinstance(v, int) and not isinstance(v, bool) and v > 0 for v in limits) and len(run_step) == 1 and len(min_step) == 1
+    if ok:
+        ok = (c["RUN_SECONDS"] == c["BUILD_SECONDS"] + c["TIME_BOX"] + c["FUZZ_GRACE"] + c["REPLAY_FILES"] * c["REPLAY_SECONDS"]
+              and c["MINIMISE_SECONDS"] == len(fuzz_journal.TARGETS) * c["CMIN_SECONDS"] + c["TMIN_FILES"] * c["TMIN_SECONDS"] + c["TIDY_SECONDS"]
+              and run_step[0]["timeout-minutes"] * 60 >= c["RUN_SECONDS"]
+              and min_step[0]["timeout-minutes"] * 60 >= c["MINIMISE_SECONDS"]
+              and sum(limits) * 60 + c["MARGIN_SECONDS"] <= fj["timeout-minutes"] * 60)
+    claim("S11 budget", ok, f"constants {c}, step limits {limits}, job {fj['timeout-minutes']} min")
+    claim("S11 output", fj.get("outputs", {}).get("outcome") == "${{ steps.minimise.outputs.outcome || steps.run.outputs.outcome }}", f"outputs {fj.get('outputs')}")
     home = [s.get("env", {}).get("FBX_FUZZ_HOME") for s in jobs["fuzz-journal"]["steps"] if "fuzz_journal.py run" in str(s.get("run", ""))]
     claim("S8 home", home == ["/srv/data/fbx-fuzz"], f"FBX_FUZZ_HOME {home}")
+    home = [s.get("env", {}).get("FBX_FUZZ_HOME") for s in steps if "fuzz_journal.py minimise " in str(s.get("run", ""))]
+    claim("S8 home minimise", home == ["/srv/data/fbx-fuzz"], f"FBX_FUZZ_HOME {home}")
 
     if fails:
         for f in fails:
