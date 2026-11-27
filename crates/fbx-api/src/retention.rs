@@ -51,8 +51,9 @@ impl std::fmt::Display for RetentionRefused {
 
 impl std::error::Error for RetentionRefused {}
 
-/// The retention `value` (`FBX_RETENTION_DAYS`) gives in `environment` (`FBX_ENVIRONMENT`):
-/// production takes only [`PRODUCTION_RETENTION_DAYS`] and locks and checks each record for
+/// The retention `value` (`FBX_RETENTION_DAYS`) gives in `environment` (`FBX_ENVIRONMENT`).
+///
+/// Production takes only [`PRODUCTION_RETENTION_DAYS`] and locks and checks each record for
 /// `RECORD_RETENTION`; any other phase locks and checks each record for the days given.
 ///
 /// # Errors

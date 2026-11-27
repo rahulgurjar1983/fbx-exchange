@@ -115,8 +115,8 @@ use fbx_api::http::{
 use fbx_api::keys::{Fence, Keys, MasterKey, Scope};
 use fbx_api::launch_terms;
 #[cfg(test)]
-use fbx_api::retention::RetentionRefused;
-use fbx_api::retention::{PRODUCTION_RETENTION_DAYS, Retention, environment_named, retention_for};
+use fbx_api::retention::{PRODUCTION_RETENTION_DAYS, RetentionRefused};
+use fbx_api::retention::{Retention, environment_named, retention_for};
 use fbx_api::signing::hex;
 use fbx_api::{
     BackupSource, COINBASE_BOOK, ChronyError, Clock, ClockHealth, Coinbase, FeedError, FixedFeed,
