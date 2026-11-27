@@ -8,7 +8,8 @@ rule, no record kind and no API route. Lines cited in fbx-exchange were read at 
 `/home/oem/claude/fbx-custody-svc3`) unless marked `main` (`0b77ed6`). Spike output is saved,
 timestamped and sanitized (no secrets, no email addresses, the operator's address replaced) in
 `/home/oem/claude/fbx-next/design-review-2026-11-18/plan1zb-spikes/` (called `spikes/` below).
-Only read-only AWS calls were made. Build 4 (2026-11-26) amends the plan from rollout c1-20261126's
+Only read-only AWS calls were made. Build 5 (2026-11-28) plans the steps from rollout
+c1-20261126's stop at W6 to W11 (section 16). Build 4 (2026-11-26) amends the plan from rollout c1-20261126's
 seven findings (facts 29-32, sections 2-8, "Slice 7, rollout findings"). Build 3 (2026-11-24) added six accepted amendments: the
 pinned AWS CLI (fact 23), `docker run --init` and the leftover container cleared (fact 24), the
 journal hash read with the client leaf, the AWS CLI and wallet script moved into W4's node play,
@@ -279,7 +280,8 @@ Host network keeps the node's RPC on loopback (3a-3 refuses another host, `lib.r
 | Wallet passphrase | `openssl rand -hex 32` on the build machine, piped to `aws ssm put-parameter --type SecureString --value file:///dev/stdin` (spike S-2) | SSM `/fbx-pilot/cert/testnet4-wallet-passphrase`; `/run/fbx-custody/passphrase` while running | 0400 `fbx-custody` |
 | Custody client key | `openssl genpkey` P-256 on the cert custody instance; only the CSR leaves | `/etc/fbx-custody/tls/client.key` | 0400 `fbx-custody` |
 | Server key | on the exchange host; only the CSR leaves | `/opt/fbx/state/secrets/tls/internal.key` | 0400 `fbx` (fact 17) |
-| Server cert, custody CA, operator CA, exchange side | the build machine | `/opt/fbx/state/secrets/tls/` | 0400 `fbx` (the exchange refuses group bits even on a CA) |
+| Server cert, custody CA, operator CA, exchange side | the build machine | `/opt/fbx/state/secrets/tls/` | 0400 `fbx` (the exchange refuses group bits even on a CA); W5's gate reads all of them (build 5, T5.1) |
+| Launch terms | `deploy/aws/launch-terms.sh` on the build machine, public keys only (build 5) | `/opt/fbx/state/secrets/launch-terms.json`, written by plan 1x's play | 0400 `fbx` |
 | Server CA, client cert, custody side | the build machine | `/etc/fbx-custody/tls/` | 0444 root |
 | CA keys (server, custody, operator) | `deploy/pilot-cert/cert-ca.sh` | `~/.config/fbx/pilot-cert-ca/` (0700), keys 0600 | owner |
 | Operator client key | the build machine | `~/.config/fbx/pilot-cert-operator.key` | 0600 |
@@ -291,9 +293,9 @@ Host network keeps the node's RPC on loopback (3a-3 refuses another host, `lib.r
 
 **Exchange side.** A new overlay, `deploy/aws/compose.pilot-custody.yaml`, comes after plan 1x's
 six files. It adds `FBX_CUSTODY_LISTEN=0.0.0.0:9443`, `FBX_OPERATOR_LISTEN=0.0.0.0:9444`, both
-CAs, both leaf-key lists, `FBX_INTERNAL_CERT`, `FBX_INTERNAL_KEY`, `FBX_LAUNCH_TERMS` and the
-read-only `tls` mount (`/opt/fbx/state/secrets/tls` at `/run/fbx-tls`), and the terms file
-`/opt/fbx/state/secrets/launch-terms.json` read-only at `/run/fbx-launch/terms.json`. On `net` it
+CAs, both leaf-key lists, `FBX_INTERNAL_CERT`, `FBX_INTERNAL_KEY` and the
+read-only `tls` mount (`/opt/fbx/state/secrets/tls` at `/run/fbx-tls`). Build 5: `FBX_LAUNCH_TERMS`
+and the terms file move to plan 1x's base stack (section 16.2, gap 1). On `net` it
 publishes `${FBX_PRIVATE_IP}:9443:9443` and `127.0.0.1:9444:9444`. The unit takes the seventh file
 through a drop-in, `fbx-pilot.service.d/custody-listeners.conf`, as plan 1x's open-registration
 break does: plan 1x's play writes it, with `/opt/fbx/custody.env` (`FBX_PRIVATE_IP` and both
@@ -774,6 +776,9 @@ refuses a caller argument that names `-input` (review round 1, finding 7; `pilot
 | W10 | `play.sh <commit> custody sha256:<digest>`: it refuses without restore evidence for the fetched backup and the wallet evidence (stage 5), and the play refuses unless the host's stages file holds those hashes; it takes the journal's launch hash from the inventory file (`evidence/cert-artifacts.json`, `launch`), and the play asks `GET /internal/v1/journal` with the client leaf and stops before the unit unless the exchange answers that hash; the house address call | `lease held` fresh; `fbx-pilot-cert-health` `OK` | 0 |
 | W11 | the smoke twice, the breaks once before testers; then M.1 | every E line `PASS` | 0 |
 
+**Build 5:** the order from W5 to W11 is section 16.3's table, which adds plan 1x's relaunch,
+W5 again, W7a, W10a and W10b to these rows.
+
 **Rollback, in this order**, each step doing nothing when its W step never began:
 
 | Step | Undoes | Undo |
@@ -877,7 +882,8 @@ management relay and 1p's operator path (this phase uses plan 1x's SSH exception
    withdrawn? Default: yes, after one last backup.
 7. Fee cap on testnet4 `FBX_BITCOIN_FEE_CAP=5000` sat? Default: yes.
 8. The rails journal replaces plan 1x's no-rail certification journal before testers are invited
-   (plan 1x's wipe path)? Default: yes.
+   (plan 1x's wipe path)? Default: yes. Build 5 makes it a step (section 16.3, plan 1x W10);
+   questions 9 to 12 are in section 16.5.
 
 ## 11. Done when
 
@@ -939,3 +945,254 @@ management relay and 1p's operator path (this phase uses plan 1x's SSH exception
 | Finding | What changed |
 |---|---|
 | 7 the wrong-passphrase break could not reach a signing call, and no alarm was read | the break changes the wallet's passphrase on the node under the running service, and E.4 reads the page alarm as well as the line (section 6) |
+
+## 16. Build 5: from W5 to W11 (rollout c1-20261126 gaps, 2026-11-28)
+
+Rollout c1-20261126 passed W0 to W5 and stopped before W6
+(`/home/oem/claude/fbx-next/design-review-2026-11-18/rollout-1zb-c1-20261126.txt`, section
+"RESUME 2026-11-28, W5-W11"). This section names every step from that live state to W11 `PASS`.
+Lines are read at `17d329f8`, the commit on the exchange host. New spikes are in `spikes/`, files
+`32-build5-*.txt`. A claim marked **OPEN** is not proven; a builder settles it first.
+
+### 16.1 Facts read for this build
+
+| # | Question | Evidence | Answer |
+|---|---|---|---|
+| 34 | What the terms file holds | plan 1z section 5; `check/pilot_smoke.py:40-46` | two operator Ed25519 public keys, the one rail `BTC/bitcoin-testnet4` and fixed limits. **No wallet value**: the house address is posted later, unsigned, through the operator listener (section 5, "House address") |
+| 35 | Terms on a journal launched without them | `crates/fbx-api/src/launch_terms.rs:157-160` | exit 2, "needs an empty journal: this one was launched at record format 1" |
+| 36 | Terms and the listeners | `crates/fbx-api/src/main.rs:39`, `:1241-1277` | the setting is read on its own; it needs no custody listener |
+| 37 | The terms file's mode | `launch_terms.rs:77-101`; `deploy/compose.yaml:16` | a regular file, owned by the process's uid, no group or other bits. The exchange runs as `FBX_UID`, the host's `fbx` user |
+| 38 | The TLS files' mode | `crates/fbx-api/src/internal_tls.rs:13-18` | any group or other bit is refused. The owner is not checked, but only the owner can read a 0400 file, so it must be `fbx` |
+| 39 | What W5 wrote | `deploy/pilot-cert/rollout.sh` `leaf` and `ca_to` (`install -m 0444 -o root -g root`); the W5 gate in the evidence file | exchange: `custody-ca.pem`, `operator-ca.pem`, `internal.pem` 0444 root; `internal.key` 0400 `fbx`. W5's own gate checks only the two keys |
+| 40 | What the wipe removes | `deploy/aws/pilot-wipe.sh`; `deploy/compose.identity.yaml` (database `kratos` in the same server); `deploy/make-secrets.sh` (`journal` and `identity` databases) | the volume `fbx_postgres`, so the journal, the key store (accounts tied to identities, API keys) and every Kratos identity and session; and `/opt/fbx/state`, so every secret, W5's TLS files included. The phase marker `/opt/fbx/phase` and `/opt/fbx/caddy` stay. The next play makes new secrets (`deploy/aws/ansible/pilot-phase.yml:88-102`) and copies the SMTP file again |
+| 41 | Can a new journal reuse the test bucket | `crates/fbx-api/src/main.rs:55`, `:1299`; `crates/fbx-journal/src/segment.rs:39-42`; `crates/fbx-io/src/store.rs:164-197`; `deploy/aws/terraform/pilot/stack.tf:172-196` | **yes, as it is**. Each launch draws a random 128-bit generation, and every segment and snapshot key starts with it, so a new journal never writes a key the old one holds. A put is create-only; a key with other bytes would be an integrity breach, which this rules out. `git grep -n "\.snapshots()" -- 'crates/*/src'` finds no caller, so a start lists no old object. The old objects keep their 1-day lock and expire by the bucket's rule (current versions at 2 days, then noncurrent ones 1 day later) |
+| 42 | The faucet before and after the terms | `crates/fbx-server/src/book.rs:1899-1935`, `:347`, `:357-372`; `crates/fbx-core/src/engine.rs:10-13`, `:524-547` | without terms (today) `ledgers` is `None`, so a claim mints 0.1 BTC and 10,000 USDT, once per account per UTC day. With terms it pays from the houses and answers `faucet_empty` unless both cover 0.1 BTC and 10,000 USDT |
+| 43 | Public testnet4 faucets | web search 2026-11-28 ("bitcoin testnet4 faucet amount per request tBTC"): vendor and blog pages name mempool.space's testnet4 faucet and coinfaucet.eu with amounts from 0.00001 to 0.01 tBTC a request, rate-limited | **OPEN**: no faucet page was read. 0.1 tBTC per claim (plan 1za option (a)) is far above what one request gives |
+| 44 | How a reconciliation ends | fbx-custody `2d534ab` (the W3 image), `crates/fbx-custody-service/src/main.rs:75-79`; its plan 3a-3 lines 1322-1336; fbx-exchange `crates/fbx-journal/src/custody_kinds.rs:519-531` | the service posts `reconcile` once a minute. The exchange journals a `reconciliation` record with `asset`, `cut` and `difference`. The service prints only pages, so a clean run leaves no line. No `GET` route answers the record (`crates/fbx-api/src/internal.rs:136-161`); the journal table has `kind` and `line` (`crates/fbx-io/src/db.rs:679`, `:886`) |
+| 45 | The pilot caps against the smoke | plan 1z section 5; `custody.rs:118-129`; spec 1c section 3, "Net deposits"; `check/pilot_custody_smoke.py:26-27` | `day` 50,000 sat is per account per UTC day of withdrawals, `exchange_day` 50,000 for all accounts, `net` 50,000 the exchange-wide net deposits since launch. One smoke run deposits 20,000, withdraws 12,000, deposits 20,000, withdraws 12,000 (`check/pilot_custody_smoke.py:458-475`): N goes 0, 20,000, 8,000, 28,000, 16,000. Run 2 ends at 32,000, so the third run's first deposit makes 52,000, which is `over_limit` suspense, and E.3 fails |
+| 46 | Docker's tmpfs and swap | `spikes/32-build5-a-…`, `-b-…`, `-c-…` (Docker 29.10.1, Linux 7.0) | `--tmpfs …:noswap` is refused ("invalid tmpfs option"). `--memory 1g --memory-swap 1g` gives the container `memory.swap.max` 0. Under it a 120 MiB write to a tmpfs in a 64 MiB container is killed (`oom_kill 1`, `memory.swap.current` 0); without it the same write puts 61 MB in swap. A container with `SYS_ADMIN` can mount its own `noswap` tmpfs |
+| 47 | An Ed25519 public key as 64 hex | `spikes/32-build5-d-…` (OpenSSL 3.6.2); `check/page_e2e.py:77-81` | the last 32 bytes of `openssl pkey -pubout -outform DER` (44 bytes), as `page_e2e.py` does |
+| 48 | The session lifespan | `docs/pilot-runbook.md` step 13; `deploy/aws/kratos.pilot.yml.j2:66` | step 13, `pilot-play.sh <commit>` with no `session_lifespan`, puts it back to `24h` (the template's default). The host is at `2m` today because the operator stopped at step 11 |
+| 49 | A plain play after W6 | `deploy/aws/ansible/pilot.yml:143-148` | a play without `custody_listeners` removes `custody-listeners.conf` and restarts the stack: the listeners go |
+| 50 | Who pays a withdrawal's network fee | spec 1c section 4, "Money moves"; `check/pilot_custody_smoke.py:465`, `:473` | the house pays it from the custody wallet. The smoke's withdrawals go back to the funder |
+
+### 16.2 The decisions, gap by gap
+
+**Gap 1: the terms file and the journal.**
+- **Decision.** Relaunch the certification journal with the terms: plan 1x's wipe, then plan
+  1x's play, which now writes the terms file. This happens before any tester is invited.
+- **Where the content comes from.** The builder's `deploy/aws/launch-terms.sh <key 1> <key 2>`
+  writes plan 1z section 5's file to `~/.config/fbx/pilot-launch-terms.json` (0600) with the two
+  operator public keys, rising (fact 47). It takes the keys as 64 hex. Nothing else varies.
+- **No cycle.** The file holds no wallet value (fact 34), so it needs nothing from W7. The order
+  is: terms, relaunch, W5 again, W6, W7. W7 still follows W6, which writes the inventory with the
+  new launch hash.
+- **The terms move from the custody overlay to plan 1x's base stack.** The two
+  `FBX_LAUNCH_TERMS` lines leave `deploy/aws/compose.pilot-custody.yaml` and go into
+  `deploy/aws/compose.pilot.yaml` (certification only). So the first start after the wipe already
+  launches at format 2 (fact 36), and W6 adds only the listeners.
+- **The play's rule.** It runs first in the play, before `make-secrets.sh` (review finding).
+  When the build machine holds `~/.config/fbx/pilot-launch-terms.json`, the play copies it to
+  `/opt/fbx/state/secrets/launch-terms.json` (0400 `fbx`) in the certification phase. It
+  **refuses before any change** on a host whose `/opt/fbx/state/secrets/master_key` exists while
+  the host's terms file is absent ("this journal was launched without terms: wipe it first"), and
+  when the host's file differs. With no file on the build machine, the play leaves the terms out
+  and the host stays at format 1: that is the trading-only path (16.6). So a play never restarts
+  a format-1 journal with the terms (fact 35), and the first play after a wipe launches with them.
+- **Every play after W6 keeps the listeners** (fact 49). Runbook steps 11 to 13 pass
+  `custody_leaf_keys=… operator_leaf_keys=…` from W5's journal. `pilot-play.sh` refuses a play
+  without them on a host that has `custody-listeners.conf` (check P.2).
+- **Bucket.** Reused as it is: no new prefix and no new generation setting (fact 41).
+- **Rejected.** (a) Upgrading the format-1 journal: plan 1z refuses it on purpose (its section 3
+  table), and changing that is a tier A rule change. (b) Dropping only the `journal` database:
+  accounts in the key store would point at a journal that never saw them; no script or check does
+  it, and plan 1x keeps "restart or wipe, never mixed". (c) Keeping the terms in the overlay and
+  stopping the stack between the play and W6: a race with the first start.
+
+**Gap 2: the exchange-side TLS modes.**
+- **Decision.** `rollout.sh`'s `leaf` and `ca_to` take the mode and owner per host: the exchange
+  gets 0400 owned by the owner of `/opt/fbx/state/secrets` (as `internal.key` already is). The
+  custody side stays as section 5's table says.
+- **The W5 gate.** It reads all five exchange files and all three custody files and fails on any
+  mode or owner other than the table's. Today it reads only the two keys (fact 39).
+- **Live fix.** The wipe removes today's files (fact 40), so W5 runs again after the relaunch.
+  It makes a new server key, since a key is reused only when this rollout journaled its SHA-256
+  and the file is there. The custody leaf and both CAs do not change. W5 takes no commit, and a
+  rerun keeps the first prior line (section 6, S5.11).
+
+**Gap 3: W7 and W8 on a build machine with no sudo.**
+- **What the drill checks** (`deploy/pilot-cert/testnet4-wallet.sh` `restore`): the memory folder
+  is `tmpfs` or `ramfs`; the core limit is 0; and, when `/proc/swaps` lists a device, the folder's
+  mount carries `noswap`. `/dev/shm` here is `tmpfs` without `noswap` and this box has a swap
+  file, so the drill refuses it. That is right: fact 46's control run shows a tmpfs's pages reach
+  swap.
+- **Decision.** Run the drill, and `age-keygen`, in a pinned container on the build machine:
+  `deploy/pilot-cert/drill.sh keygen|restore`. The image is Ubuntu 24.04 by digest, Bitcoin Core
+  30.2 from the 9b installer's pins (`deploy/pilot/bitcoin_install.py`) and Ubuntu's `age` (the
+  instance's package). It runs with `--network none --memory 1g --memory-swap 1g --ulimit core=0`,
+  a `--tmpfs` memory folder, the ciphertext, identity and evidence read-only, and the output folder
+  alone writable.
+- **The drill's new proof.** `restore` accepts swap when its own cgroup's `memory.swap.max` reads 0.
+  This is stronger than `noswap`: it keeps the decrypted keys off swap in `age`, Python and
+  `bitcoind` too, not only in the folder (fact 46).
+- **Owner.** The build machine's user is in the `docker` group, which is root on this box in
+  effect; the plan states it. Nobody needs sudo.
+- **Rejected.** (a) The owner runs `sudo mount … noswap` before each drill: it works, but it needs
+  the owner each time. (b) The DL380 servers: they run every PR's CI jobs as the same user, so the
+  wallet's backup identity would sit on a machine that runs unreviewed code. (c) `swapoff` here:
+  it needs sudo, and the memory notes record thrashing without swap.
+
+**Gap 4: what W11 needs.**
+- **The reconciliation record.** Slices 1 to 4 of 3a-3 are merged in fbx-custody (#23) and are in
+  the deployed image, but the record lives only in the journal (fact 44). Decision: the builder's
+  `check/pilot_reconciliation.py` reads the newest `reconciliation` line for BTC over SSH, with a
+  read-only transaction (`docker exec` of `psql` on `journal`, as `pilot-reset-identity.sh:21`
+  reads `identity`). It turns that line into `{"at", "differences"}`, where `differences` is
+  empty when `difference` is `0`. The smoke calls it in place of a file. Rejected: a new `GET`
+  route, a product change for a read the smoke alone needs.
+- **The withdraw key.** `check/pilot_custody_smoke.py enrol` makes one persistent custody-smoke
+  identity: an invited `smoke-custody-<id>@pilot.fbatchex.com` address, registered and verified
+  through `kratos_flows.py` as `pilot_smoke.py` does, and TOTP enrolled. It then makes the
+  session key with `withdraw` true and the build machine's `/32` (spike S-5, still **OPEN**). The
+  key, password and TOTP secret go to `~/.config/fbx/pilot-cert-smoke-*` (0600). It runs after
+  the relaunch, because the wipe removes identities and keys (fact 40).
+- **The funder.** `testnet4-wallet.sh funder` makes `fbx-smoke-funder` (not encrypted, never the
+  custody wallet) and prints one receive address. The operator fills it from public faucets: a web
+  form, by hand. The smoke's withdrawals come back to it (fact 50), so per run it spends only its
+  two send fees. The gate is a trusted balance of at least 150,000 sat: 50,000 for the house
+  (below), 40,000 for one run's deposits, and 60,000 for the send fees of 6 runs at the
+  5,000 cap. That is 0.0015 tBTC, a few faucet requests (fact 43, **OPEN**).
+- **The house pays the network fees** (fact 50). W10c sends 50,000 sat from the funder to the
+  house address (journaled as `house_funded`, outside N), enough for 10 withdrawals at the fee
+  cap. Gate: the house balance on `GET rail_state` or the journal's `house_funded` line, read
+  only.
+- **The caps** (fact 45). Decision: the smoke withdraws what it deposits (20,000 sat each, so
+  `WITHDRAW_SAT` becomes 20,000), and each run puts N back where it began. One full run uses
+  40,000 of the account's 50,000 `day`, so one run per UTC day. Before each run, the smoke counts
+  N and the day's withdrawals from its own earlier runs in the rollout journal: before testers
+  only the smoke moves BTC N. It refuses a run that would pass a cap. E.3's break (service
+  stopped) still credits its deposit later; the count includes it. Rejected: raising the caps by
+  `limits_change` for the smoke (two owner signatures twice, and the live caps are what 5.14
+  pins).
+
+**Gap 4, review finding: the guard on testers.** L.4 stops 1x W10 when a tester identity exists.
+After trading-only invites (16.6) the owner overrides it with `testers_told=yes`, which the
+rollout journals beside the identity count; without it the step stops.
+
+**Gap 5: the exchange's own faucet.**
+- **What funds it.** After the relaunch, the houses (fact 42). Plan 1za option (a) funds the BTC
+  house by a real deposit to the house address and the USDT house by one `gain` signed by both
+  operators. Each claim takes 0.1 tBTC from the house, and `pilot_smoke.py` 5.5 claims twice a run.
+- **Can a tester get test coins?** USDT and BTC only together, and only while the BTC house holds
+  0.1 tBTC a claim. Public faucets give far less a request (fact 43, **OPEN**). So in practice a
+  tester gets **no** faucet coins on the rails journal unless the owner finds tBTC in bulk.
+  Testers can still get BTC by a real deposit from a public faucet, which is the pilot's point.
+- **Decision for this plan.** W11 does not use the faucet: no E check claims. Inviting testers
+  for trading on the rails journal waits on the owner's plan 1za choice (owner question 11), and
+  1x runbook step 11's 5.5 cannot pass on it until then. Recommended: plan 1za option (b), a
+  versioned faucet that credits only the unrailed asset (USDT) on test journals, with BTC by real
+  deposits.
+
+### 16.3 The new step order
+
+The rollout id stays `c1-20261126`; plan 1x's stays `p1-20261126`. "Commit C" is the merge of
+build 5's slices.
+
+| Step | Write | Gate before the next | Monthly cost |
+|---|---|---|---|
+| B | build 5's slices (16.4) merged; CI green on C | every check below `PASS` in CI | 0 |
+| O | owner: two operator public keys (question 9); then `launch-terms.sh` writes the terms file | the file decodes: `python3 -I check/pilot_launch_terms.py --file ~/.config/fbx/pilot-launch-terms.json` | 0 |
+| 1x W1 | `pilot-rollout.sh p1-20261126 W1 C` | four digests | about 0.03 (one more image set) |
+| 1x W10 (new) | relaunch: refuse unless every Kratos identity is a smoke one (or the owner's `testers_told=yes`); journal the old journal's seq 1 and last seq (read only); `pilot-wipe.sh`; `pilot-play.sh C` (terms in, lifespan `24h`) | `/v1/markets` 200, and again after `RECORDS_OUTAGE`, as W8 asks; `/v1/rails` equals the pins (5.14's judge); `check/pilot_launch_terms.py --host` reads seq 1 and finds a format-2 launch equal to the file; Kratos `session.lifespan` `24h` | 0 |
+| W5 (again) | `rollout.sh c1-20261126 W5` at C | all eight files at section 5's mode and owner | 0 |
+| W6 | `rollout.sh c1-20261126 W6 C`: the overlay alone | as before, plus `GET journal`'s `rails`, `limits` and `markets` equal the file (plan 1z section 7); `mainnet` false | 0 |
+| W7a (new) | `drill.sh keygen` writes `~/.config/fbx/pilot-cert-age.key` (0600) and `.pub` | both there; `.pub` is the key's recipient; neither existed before | 0 |
+| W7 | as before | as before | 0 |
+| W8 | `drill.sh restore` (16.2, gap 3) | as before | 0 |
+| W9, W10 | as before; W10 posts the house address | as before | as before |
+| W10a (new) | `testnet4-wallet.sh funder`; operator fills it from public faucets | funder trusted balance at least 250,000 sat | 0 |
+| W10b (new) | `pilot_custody_smoke.py enrol` | the key answers `GET /v1/balance` 200 from the `/32`; files 0600 | 0 |
+| W10c (new) | 50,000 sat from the funder to the house address | 6 confirmations; `house_funded` 50,000 in the journal | 0 |
+| W11 | the smoke, one run a UTC day: run 1; the breaks with their green runs; run 2; then M.1 | every E line `PASS` in two full runs; each break's red line | 0 |
+| 1x 11-13 | expiry run, breaks, back to `24h`, each play with both leaf-key lists (fact 49) | 16 `PASS`, which needs owner question 11 for 5.5 | 0 |
+| 1x 15 | testers told | after 1x step 13 | 0 |
+
+**Rollback rows.**
+
+| Step | Undoes | Undo |
+|---|---|---|
+| R-1x W10 | the relaunch | none: the old format-1 journal is gone, by design. A failed relaunch is run again (wipe, then play); its only inputs are C and the terms file. Before testers it costs nothing |
+| R5 (again) | the second W5 | as R5; the first W5's prior lines stay the ones it restores to |
+| R6 | W6 | as before. The terms stay: they are plan 1x's now |
+| R7a | W7a | none by script: the age key is the backup's identity and is kept and reported, as R7 keeps the wallet |
+| R10a | W10a | the funder wallet is kept and reported (it holds faucet coins) |
+| R10c | W10c | none: the house's coins stay; reported |
+| R10b | W10b | `pilot-reset-identity.sh abandon` of the custody-smoke address, then its local files removed |
+
+### 16.4 What the builder builds
+
+Each row is a failing check first, then its code.
+
+| # | Check | Red how |
+|---|---|---|
+| L.1 | `launch_terms_sh_writes_plan_1z_section_5s_file` (`check/pilot_deploy.sh`: two keys made by OpenSSL, in either order; the output equals plan 1z section 5's file with the keys rising, mode 0600; a key not 64 hex or two equal keys refused; and the real binary launches an empty test journal with it, through `check/test_env.sh`) | no script |
+| L.2 | `the_play_installs_the_terms_and_refuses_a_journal_launched_without_them` (`check/pilot_play.py` in its container: a fresh host gets the file 0400 `fbx` and the exchange's `FBX_LAUNCH_TERMS`; a host with `master_key` and no terms file is refused before any change; a host whose file differs is refused; after `pilot-wipe.sh` the play passes) | the overlay alone mounts the file |
+| L.3 | K.1 changed: `the_custody_overlay_adds_only_the_listeners` (no `FBX_LAUNCH_TERMS` in the overlay; the merged model still has it, from the base) | the overlay keeps the two lines |
+| L.4 | `relaunch_refuses_a_host_with_a_tester_identity` (`check/pilot_rollout_selftest.py`: an identity that is not `smoke-*` stops 1x W10 before the wipe unless `testers_told=yes`, which is journaled; the journal's head is journaled first) | no guard |
+| L.6 | `the_terms_rule_runs_before_make_secrets` (`check/pilot_play.py`: on a fresh host with a terms file, the refusal check reads no `master_key` the same play made) | the rule after `make-secrets.sh` |
+| L.5 | `pilot_launch_terms_reads_seq_1_and_compares` (`check/pilot_launch_terms_selftest.py` on recorded lines: a format-2 launch equal to the file passes; a format-1 launch, other keys, other limits each fail) | no judge |
+| T5.1 | `w5_installs_exchange_files_0400_fbx_and_its_gate_reads_all_eight` (`check/pilot_cert_rollout_selftest.py`) | `install -m 0444 -o root` |
+| D.1 | `drill_container_has_no_swap_and_no_network` (`check/pilot_cert_drill.sh`: the host must have swap active, else the check fails, never skips; inside, `memory.swap.max` 0, no interface but `lo`, `ulimit -c` 0; a planted write beyond the memory limit is killed and `memory.swap.current` stays 0) | `--memory-swap` left out |
+| P.2 | `a_play_without_the_leaf_keys_keeps_the_custody_listeners` (`check/pilot_deploy.sh`: `pilot-play.sh` on a host with `custody-listeners.conf` and no keys is refused before Ansible) | the drop-in removed (fact 49) |
+| D.2 | S5.7 extended: `restore_accepts_swap_max_0_and_refuses_swap_max_max` (with swap active: a cgroup with `memory.swap.max` 0 passes, `max` is refused before any node) | the `noswap` rule alone |
+| D.3 | `drill_keygen_never_overwrites_and_writes_0600` | no `keygen` |
+| F.1 | `funder_is_unencrypted_and_never_the_custody_wallet` (in the slice 5 container: `funder` makes `fbx-smoke-funder`, a rerun reuses it, a wallet named `fbx-pilot-testnet4` is refused) | no subcommand |
+| R.1 | `reconciliation_reader_maps_the_newest_btc_record` (recorded `reconciliation` lines: difference `0` gives no differences; another gives one; no record, or only one older than the run, fails; the SQL runs in a read-only transaction) | no reader |
+| K.4 | `enrol_makes_one_withdraw_key_bound_to_the_32` (on the local identity stack, as `pilot_identity_local.py`; settles S-5's bodies first) | no `enrol` |
+| E.11 | `smoke_runs_inside_the_caps` (`pilot_custody_smoke_selftest.py`: with earlier runs that leave N or the day's withdrawals too high, the run is refused before any send; withdrawals equal deposits; a house below 2 x 5,000 is refused) | `WITHDRAW_SAT` 12,000 and no count |
+| S.1 | `check/pilot_smoke.py`'s terms read: a missing terms file is `FAIL 5.14` and every later check still runs (`pilot_smoke_selftest.py`, the `cat` exiting 1) | the read aborts the run (rollout p1-20261126, 2026-11-27) |
+| S.2 | `pilot_smoke.py --trading-only` (16.6): 5.14-5.16 replaced by one check that `/v1/rails` answers no rail; the count is 14; refused once the host has a terms file | no flag |
+
+Owner-only: question 9 (the keys), the funder's faucet requests if a site needs a personal
+login, and questions 10 and 11.
+
+### 16.5 For the owner (each with a recommended default)
+
+9. Which two Ed25519 keys sign this testnet journal (plan 1z question 1)? Default: two fresh
+   OpenSSL keys on your two devices. You send me only the two public keys (64 hex each); they
+   later sign the USDT `gain` and any `limits_change`.
+10. Wipe the pilot host's journal, identities and keys and relaunch with the terms, before any
+    tester is invited (question 8)? Default: yes. Nothing of value is lost today.
+11. How testers get coins on the rails journal (plan 1za question 1)? Default: option (b), a
+    versioned faucet that pays USDT only on test journals, with BTC by real deposits from public
+    faucets. Option (a) needs 0.1 tBTC in the house per claim, which public faucets do not give.
+12. Run the drill in a container under the `docker` group, which is root on this box in effect?
+    Default: yes.
+
+### 16.6 Trading-only first
+
+**Works for an invited tester today** (format-1 journal, invites enforced, rollout p1-20261126):
+- Sign-up by invitation with the SES code, and sign-in with password and TOTP: 5.1 to 5.4 `PASS`
+  live on 2026-11-27.
+- The faucet: on this journal a claim mints 0.1 BTC and 10,000 USDT, once per UTC day (fact 42).
+  From the code; **not run live** (5.5 never ran).
+- Orders and fills: `/v1/markets` answers 200 (16 of 16, 2026-11-27); a live order **not run**.
+
+**Does not work:** deposits and withdrawals. No custody runs, and the journal has no rail.
+
+**Before inviting:**
+1. Session lifespan back to `24h`: 1x runbook step 13 (`pilot-play.sh <commit>`; fact 48), with
+   no terms file on the build machine, so the play keeps the format-1 journal (16.2, gap 1).
+2. A green trading smoke. Today the smoke aborts at the terms read (S.1), so S.1 and S.2 must
+   land first. Then `pilot_smoke.py --trading-only` twice, 14 `PASS`, and the 1x breaks.
+3. The testers are told that the journal will be wiped once, before deposits open.
+
+**What the later wipe costs them** (fact 40): their identities and sessions, their accounts,
+balances, open orders, history and API keys. They register again with the same invited address
+(the invite list comes from `~/.config/fbx/pilot-invites`) and enrol TOTP again. Their records
+stay in the test bucket until it expires them. On the rails journal the faucet is empty until
+owner question 11 is done, so trading pauses until then.
+
+**Cost of trading first:** two smoke checks to build (S.1, S.2), a second smoke cycle, and one
+tester-visible reset. **Recommended:** invite for trading only if the custody steps will take
+more than a few days; otherwise go straight to the relaunch.

@@ -651,12 +651,19 @@ and end in `~/.config/fbx/pilot-rollout-<id>.jsonl`, and its `rollback` reads on
    `~/.config/fbx/pilot-ses-smtp.yml` holds a key another rollout made: rotate or remove it first.
    It also stops, saying `ownership unclear`, if an earlier W6 died while making a key and IAM
    now holds a key nobody journaled: find out whose it is before you delete it.
-9. **W7.** `deploy/aws/pilot-rollout.sh <id> W7`. Gate: eight `PASS` lines (4.7 three
-   `explicitDeny`, 4.8 four `allowed` and one `implicitDeny`), then `PASS W7`.
+9. **W7.** `deploy/aws/pilot-rollout.sh <id> W7`. Gate: twelve `PASS` lines (4.7 three
+   `explicitDeny`, 4.9 four `allowed`, 4.8 four `allowed` and one `implicitDeny`), then `PASS W7`.
 10. **W8 and W9.** Start spike 3's memory log on the host, then
     `deploy/aws/pilot-rollout.sh <id> W8 <commit>`. Gate: `PASS W8: https://pilot.fbatchex.com/
     answers 200 with a verified certificate`. Then `FBX_PILOT_DOMAIN=pilot.fbatchex.com
     FBX_PILOT_PHASE=certification deploy/aws/pilot-play.sh <commit>` again. Gate: `changed=0`.
+10a. **W10, the rails relaunch** (spec 1zb section 16). Only before testers. Make the terms file
+    with `deploy/aws/launch-terms.sh <key 1> <key 2>` (the owner's two operator public keys), then
+    `deploy/aws/pilot-rollout.sh <id> W10 <commit>`. Gate: `PASS W10`: a format-2 launch with the
+    terms. Then spec 1zb's W5 again, W6, W7a, W7 to W10, W10a, W10b, W10c and W11 (its section
+    16.3) before step 11. From W6 on, every play in steps 11 to 13 passes `custody_leaf_keys=…
+    operator_leaf_keys=…`, or the listeners go. A stop after step 11 leaves the lifespan at `2m`:
+    run step 13 before you leave the host.
 11. **Expiry run, before testers.** `deploy/aws/pilot-play.sh <commit> session_lifespan=2m`, then
     `python3 -I check/pilot_smoke.py https://pilot.fbatchex.com --lifespan 2m`. Gate: sixteen `PASS`
     lines, exit 0. 5.14-5.17 (spec 1zc section 9) check `/v1/rails` and the host's
