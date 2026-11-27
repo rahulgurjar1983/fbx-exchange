@@ -5343,12 +5343,7 @@ async fn an_account_over_the_key_management_limit_is_refused_429_on_every_key_ro
     assert_eq!(status, 201, "{made}");
     let target = format!("/v1/keys/{}", made["key_id"].as_str().expect("id"));
     let before = p.list().await;
-    let db = connect(&p.s.parts.journal_admin).await;
-    let head: i64 = db
-        .query_one("SELECT max(seq) FROM journal", &[])
-        .await
-        .expect("head")
-        .get(0);
+    let written = requested(&p.s).await;
     for (method, path, body) in [
         ("POST", "/v1/keys".to_owned(), production_form()),
         (
@@ -5367,12 +5362,7 @@ async fn an_account_over_the_key_management_limit_is_refused_429_on_every_key_ro
         assert_eq!(body["message"], "over the key_management limit");
     }
     assert_eq!(p.list().await, before);
-    let after: i64 = db
-        .query_one("SELECT max(seq) FROM journal", &[])
-        .await
-        .expect("head")
-        .get(0);
-    assert_eq!(head, after);
+    assert_eq!(requested(&p.s).await, written);
 }
 
 #[tokio::test]
@@ -7206,7 +7196,7 @@ async fn asking_twice_queues_once_without_journaling() {
     .await
     .expect("the service starts");
     until_archived(&s).await;
-    let before = s.app.journal_head().await.expect("head");
+    let before = requested(&s).await;
     for nonce in 1..=2 {
         let (status, answer) = s
             .signed(
@@ -7226,7 +7216,7 @@ async fn asking_twice_queues_once_without_journaling() {
             .expect("requests"),
         vec![A]
     );
-    assert_eq!(s.app.journal_head().await.expect("head"), before);
+    assert_eq!(requested(&s).await, before);
 }
 
 #[tokio::test]
@@ -7886,16 +7876,16 @@ async fn withdrawal_request_route_refusals_leave_the_journal_unchanged() {
     amount_client["client_id"] = json!(0);
     cases.push(("amount before client id", amount_client, "amount"));
     for (name, body, code) in cases {
-        let before = s.app.journal_head().await.expect("head");
+        let before = requested(&s).await;
         let (status, answer) = s.call(&key, "POST", "/v1/withdrawals", body).await;
         assert_eq!(
             (status, answer["code"].as_str()),
             (400, Some(code)),
             "{name}: {answer}"
         );
-        assert_eq!(s.app.journal_head().await.expect("head"), before, "{name}");
+        assert_eq!(requested(&s).await, before, "{name}");
     }
-    let before = s.app.journal_head().await.expect("head");
+    let before = requested(&s).await;
     let (status, answer) = s
         .call(&key, "POST", "/v1/withdrawals", withdrawal("2"))
         .await;
@@ -7904,11 +7894,7 @@ async fn withdrawal_request_route_refusals_leave_the_journal_unchanged() {
         (409, Some("insufficient")),
         "insufficient: {answer}"
     );
-    assert_eq!(
-        s.app.journal_head().await.expect("head"),
-        before,
-        "insufficient"
-    );
+    assert_eq!(requested(&s).await, before, "insufficient");
 }
 
 #[tokio::test]
@@ -7922,10 +7908,10 @@ async fn withdrawal_repeat_and_limit_refusal_after_daily_limit_is_spent() {
     )
     .await;
     assert_eq!(status, 201, "{first}");
-    let before = s.app.journal_head().await.expect("head");
+    let before = requested(&s).await;
     let (status, repeat) = s.call(&key, "POST", "/v1/withdrawals", first_body).await;
     assert_eq!((status, &repeat["id"]), (200, &first["id"]));
-    assert_eq!(s.app.journal_head().await.expect("head"), before);
+    assert_eq!(requested(&s).await, before);
     let mut next = withdrawal("0.001");
     next["client_id"] = json!(2);
     let (status, answer) = s.call(&key, "POST", "/v1/withdrawals", next).await;
@@ -7934,7 +7920,7 @@ async fn withdrawal_repeat_and_limit_refusal_after_daily_limit_is_spent() {
         (409, Some("limit")),
         "{answer}"
     );
-    assert_eq!(s.app.journal_head().await.expect("head"), before);
+    assert_eq!(requested(&s).await, before);
     let earlier = clock
         .now()
         .get()
@@ -7949,7 +7935,7 @@ async fn withdrawal_repeat_and_limit_refusal_after_daily_limit_is_spent() {
         (503, Some("clock")),
         "{answer}"
     );
-    assert_eq!(s.app.journal_head().await.expect("head"), before);
+    assert_eq!(requested(&s).await, before);
 }
 
 #[tokio::test]
@@ -7973,7 +7959,7 @@ async fn withdrawal_clock_precedes_a_spent_earlier_day_limit() {
     )
     .await;
     assert_eq!(status, 201, "{second}");
-    let before = s.app.journal_head().await.expect("head");
+    let before = requested(&s).await;
     clock.set_now(UtcMicros::new(earlier));
     let mut body = withdrawal("0.0001");
     body["client_id"] = json!(2);
@@ -7983,7 +7969,7 @@ async fn withdrawal_clock_precedes_a_spent_earlier_day_limit() {
         (503, Some("clock")),
         "{answer}"
     );
-    assert_eq!(s.app.journal_head().await.expect("head"), before);
+    assert_eq!(requested(&s).await, before);
 }
 
 #[tokio::test]
@@ -8036,14 +8022,14 @@ async fn the_withdrawal_limit_refills_on_the_service_clock() {
     };
     let (status, first) = ticking(&clock, s.call(&key, "POST", "/v1/withdrawals", body(1))).await;
     assert_eq!(status, 201, "{first}");
-    let before = s.app.journal_head().await.expect("head");
+    let before = requested(&s).await;
     let (status, answer) = s.call(&key, "POST", "/v1/withdrawals", body(2)).await;
     assert_eq!(
         (status, answer["code"].as_str()),
         (429, Some("rate")),
         "on a still service clock the burst of one is spent: {answer}"
     );
-    assert_eq!(s.app.journal_head().await.expect("head"), before);
+    assert_eq!(requested(&s).await, before);
     clock.advance(fbx_budget::WITHDRAWAL_WINDOW);
     s.app
         .journal_head()
@@ -8157,7 +8143,7 @@ async fn withdrawal_repeat_returns_the_same_id_and_conflict_writes_nothing() {
         .call(&key, "POST", "/v1/withdrawals", withdrawal("0.001"))
         .await;
     assert_eq!(status, 201, "{first}");
-    let before = s.app.journal_head().await.expect("head");
+    let before = requested(&s).await;
     let (status, repeat) = s
         .call(&key, "POST", "/v1/withdrawals", withdrawal("0.001"))
         .await;
@@ -8189,7 +8175,7 @@ async fn withdrawal_repeat_returns_the_same_id_and_conflict_writes_nothing() {
         "{conflict}"
     );
 
-    assert_eq!(s.app.journal_head().await.expect("head"), before);
+    assert_eq!(requested(&s).await, before);
     let (status, balance) = s.call(&read, "GET", "/v1/balance", Value::Null).await;
     assert_eq!(status, 200, "{balance}");
     assert_eq!(balance["btc_held"], "0.001");
@@ -8200,7 +8186,7 @@ async fn withdrawal_expect_account_refuses_another_account_and_takes_its_own() {
     let s = funded_withdrawal_server().await;
     let key = s.withdraw_key(A, &["127.0.0.1/32"]).await;
     let read = s.key(A, Scope::Read, &[]).await;
-    let before = s.app.journal_head().await.expect("head");
+    let before = requested(&s).await;
     let mut body = withdrawal("0.001");
     body["expect_account"] = json!(format!("{:032x}", B.get()));
     let (status, refused) = s.call(&key, "POST", "/v1/withdrawals", body).await;
@@ -8209,7 +8195,7 @@ async fn withdrawal_expect_account_refuses_another_account_and_takes_its_own() {
         (409, Some("account")),
         "{refused}"
     );
-    assert_eq!(s.app.journal_head().await.expect("head"), before);
+    assert_eq!(requested(&s).await, before);
     let (status, balance) = s.call(&read, "GET", "/v1/balance", Value::Null).await;
     assert_eq!(status, 200, "{balance}");
     assert_eq!(balance["btc_held"], "0");
@@ -8230,7 +8216,7 @@ async fn withdrawal_expect_account_refuses_another_account_and_takes_its_own() {
             "{bad}: {refused}"
         );
     }
-    assert_eq!(s.app.journal_head().await.expect("head"), before);
+    assert_eq!(requested(&s).await, before);
     let mut body = withdrawal("0.001");
     body["expect_account"] = json!(format!("{:032x}", A.get()));
     let (status, created) = s.call(&key, "POST", "/v1/withdrawals", body).await;
@@ -8257,7 +8243,7 @@ async fn withdrawal_cancel_with_another_expect_account_is_refused_and_keeps_it_r
         .await;
     assert_eq!(status, 201, "{created}");
     let target = format!("/v1/withdrawals/{}", created["id"]);
-    let before = s.app.journal_head().await.expect("head");
+    let before = requested(&s).await;
     let (status, refused) = s
         .call(
             &key,
@@ -8271,7 +8257,7 @@ async fn withdrawal_cancel_with_another_expect_account_is_refused_and_keeps_it_r
         (409, Some("account")),
         "{refused}"
     );
-    assert_eq!(s.app.journal_head().await.expect("head"), before);
+    assert_eq!(requested(&s).await, before);
     let (status, list) = s.call(&read, "GET", "/v1/withdrawals", Value::Null).await;
     assert_eq!(status, 200, "{list}");
     assert_eq!(list["withdrawals"][0]["state"], "requested", "{list}");
@@ -8738,7 +8724,7 @@ async fn a_write_waits_for_the_head_left_by_its_whole_call() {
     .await;
     let token = s.app.custody_lease(1).await.expect("grant");
     s.parts.cut.cut();
-    let old_head = s.app.journal_head().await.expect("head");
+    let old = requested(&s).await.len();
     let handle = s.app.service_handle();
     let first = tokio::spawn(async move {
         handle
@@ -8752,7 +8738,7 @@ async fn a_write_waits_for_the_head_left_by_its_whole_call() {
             .await
     });
     until("address written", || async {
-        (s.app.journal_head().await.ok()?.seq() > old_head.seq()).then_some((200, Value::Null))
+        (requested(&s).await.len() > old).then_some((200, Value::Null))
     })
     .await;
     assert!(!first.is_finished());
@@ -8915,6 +8901,7 @@ async fn writer_refusals_and_unavailable_records_have_distinct_answers() {
     assert_eq!(status, 200, "{lease}");
     let token = lease["token"].as_i64().expect("token");
     let refused_head = s.app.journal_head().await.expect("head");
+    let written = requested(&s).await;
     let (status, refused) = post_json(
         custody(),
         "/internal/v1/address",
@@ -8930,11 +8917,7 @@ async fn writer_refusals_and_unavailable_records_have_distinct_answers() {
     assert_eq!(status, 409, "{refused}");
     assert_eq!(refused["code"], "refused", "{refused}");
     assert!(refused["reason"].is_string(), "{refused}");
-    assert_eq!(
-        s.app.journal_head().await.expect("head"),
-        refused_head,
-        "a refusal writes nothing"
-    );
+    assert_eq!(requested(&s).await, written, "a refusal writes nothing");
     let (status, house) = post_json(
         operator(),
         "/operator/v1/house_address",
@@ -9097,13 +9080,13 @@ async fn house_address_and_suspense_credit_repeat_their_first_positions() {
     let (status, first) = post_json(operator(), "/operator/v1/house_address", house.clone()).await;
     assert_eq!(status, 200, "{first}");
     assert_eq!(first["first"], true, "{first}");
-    let head = s.app.journal_head().await.expect("head");
+    let head = requested(&s).await;
     let (status, repeat) = post_json(operator(), "/operator/v1/house_address", house).await;
     assert_eq!(status, 200, "{repeat}");
     assert_eq!(repeat["first"], false, "{repeat}");
     assert_eq!(repeat["position"], first["position"], "{repeat}");
     assert_eq!(
-        s.app.journal_head().await.expect("head"),
+        requested(&s).await,
         head,
         "a house_address repeat writes nothing"
     );
@@ -9118,13 +9101,13 @@ async fn house_address_and_suspense_credit_repeat_their_first_positions() {
         post_json(operator(), "/operator/v1/suspense_credit", credit.clone()).await;
     assert_eq!(status, 200, "{first}");
     assert_eq!(first["first"], true, "{first}");
-    let head = s.app.journal_head().await.expect("head");
+    let head = requested(&s).await;
     let (status, repeat) = post_json(operator(), "/operator/v1/suspense_credit", credit).await;
     assert_eq!(status, 200, "{repeat}");
     assert_eq!(repeat["first"], false, "{repeat}");
     assert_eq!(repeat["position"], first["position"], "{repeat}");
     assert_eq!(
-        s.app.journal_head().await.expect("head"),
+        requested(&s).await,
         head,
         "a suspense_credit repeat writes nothing"
     );
@@ -9147,7 +9130,7 @@ async fn house_adjust_and_limits_change_refuse_reused_nonces() {
     let (status, first) = post_json(operator(), "/operator/v1/house_adjust", adjust.clone()).await;
     assert_eq!(status, 200, "{first}");
     assert_eq!(first["first"], true, "{first}");
-    let head = s.app.journal_head().await.expect("head");
+    let head = requested(&s).await;
     let (status, reused) = post_json(operator(), "/operator/v1/house_adjust", adjust).await;
     assert_eq!(status, 409, "{reused}");
     assert_eq!(reused["code"], "refused", "{reused}");
@@ -9157,16 +9140,12 @@ async fn house_adjust_and_limits_change_refuse_reused_nonces() {
             .is_some_and(|reason| reason.contains("nonce")),
         "{reused}"
     );
-    assert_eq!(
-        s.app.journal_head().await.expect("head"),
-        head,
-        "a reused nonce writes nothing"
-    );
+    assert_eq!(requested(&s).await, head, "a reused nonce writes nothing");
     let change = limits_change_call(2);
     let (status, first) = post_json(operator(), "/operator/v1/limits_change", change.clone()).await;
     assert_eq!(status, 200, "{first}");
     assert_eq!(first["first"], true, "{first}");
-    let head = s.app.journal_head().await.expect("head");
+    let head = requested(&s).await;
     let (status, reused) = post_json(operator(), "/operator/v1/limits_change", change).await;
     assert_eq!(status, 409, "{reused}");
     assert_eq!(reused["code"], "refused", "{reused}");
@@ -9176,11 +9155,7 @@ async fn house_adjust_and_limits_change_refuse_reused_nonces() {
             .is_some_and(|reason| reason.contains("nonce")),
         "{reused}"
     );
-    assert_eq!(
-        s.app.journal_head().await.expect("head"),
-        head,
-        "a reused nonce writes nothing"
-    );
+    assert_eq!(requested(&s).await, head, "a reused nonce writes nothing");
 }
 
 #[tokio::test]
@@ -9238,7 +9213,7 @@ async fn operator_calls_reject_bad_fields_and_do_not_require_a_custody_lease() {
         ),
         ("/operator/v1/limits_change", limits_change_call(4), "nonce"),
     ];
-    let head = s.app.journal_head().await.expect("head");
+    let head = requested(&s).await;
     for (route, body, required) in &calls {
         for field in ["holder", "token", "extra"] {
             let value = if field == "holder" {
@@ -9263,7 +9238,7 @@ async fn operator_calls_reject_bad_fields_and_do_not_require_a_custody_lease() {
         );
     }
     assert_eq!(
-        s.app.journal_head().await.expect("head"),
+        requested(&s).await,
         head,
         "malformed operator calls write nothing"
     );
@@ -9408,7 +9383,7 @@ async fn lease_takeover_and_restart_are_visible_over_http() {
     drop(app);
     let clock2 = Arc::new(ManualClock::new(now_micros(), HEALTHY));
     let s = restart_into_a_fresh_writer(parts, Arc::clone(&clock2)).await;
-    let head = s.app.journal_head().await.expect("head");
+    let head = requested(&s).await;
     let custody = || fbx_api::internal::custody_api(s.app.service_handle());
     let (status, contested) =
         post_json(custody(), "/internal/v1/lease", json!({"holder": holder2})).await;
@@ -9444,12 +9419,8 @@ async fn lease_takeover_and_restart_are_visible_over_http() {
         (409, Some("lease")),
         "{stale}"
     );
-    assert_eq!(
-        s.app.journal_head().await.expect("head"),
-        head,
-        "lease calls write no record"
-    );
-    fence_and_keep_the_row(&s, holder1, holder2, takeover_token, head).await;
+    assert_eq!(requested(&s).await, head, "lease calls write no record");
+    fence_and_keep_the_row(&s, holder1, holder2, takeover_token, &head).await;
 }
 
 async fn restart_into_a_fresh_writer(parts: Parts, clock: Arc<ManualClock>) -> Server {
@@ -9513,7 +9484,7 @@ async fn fence_and_keep_the_row(
     holder1: &str,
     holder2: &str,
     takeover_token: i64,
-    head: Position,
+    head: &[Record],
 ) {
     let custody = || fbx_api::internal::custody_api(s.app.service_handle());
     connect(&s.parts.journal_admin)
@@ -9546,17 +9517,7 @@ async fn fence_and_keep_the_row(
         holder2,
         "the fenced writer changed no row"
     );
-    let seq: Option<i64> = connect(&s.parts.journal_admin)
-        .await
-        .query_one("SELECT max(seq) FROM journal", &[])
-        .await
-        .expect("records")
-        .get(0);
-    assert_eq!(
-        u64::try_from(seq.expect("records")).expect("seq"),
-        head.seq(),
-        "lease calls write no record"
-    );
+    assert_eq!(requested(s).await, head, "lease calls write no record");
 }
 
 #[tokio::test]
@@ -9734,7 +9695,7 @@ async fn primary_verified_run_tracks_the_acknowledged_checkpoint() {
     assert_eq!(before["generation"], s.generation.as_str(), "{before}");
     assert_eq!(before["verified_at"], time_text(clock.now()), "{before}");
     let token = s.app.custody_lease(1).await.expect("grant");
-    let before_write = s.app.journal_head().await.expect("head");
+    let before_write = requested(&s).await.len();
     let write = tokio::spawn({
         let service = s.app.service_handle();
         async move {
@@ -9753,7 +9714,7 @@ async fn primary_verified_run_tracks_the_acknowledged_checkpoint() {
         }
     });
     until("the address is written", || async {
-        (s.app.journal_head().await.ok()?.seq() > before_write.seq()).then_some((200, Value::Null))
+        (requested(&s).await.len() > before_write).then_some((200, Value::Null))
     })
     .await;
     clock.advance(fbx_budget::ARCHIVE_EVERY);
@@ -10965,16 +10926,12 @@ async fn address_requests_and_address_round_trip_and_repeat() {
         json!({"accounts": [format!("{:032x}", C.get())]}),
         "{remaining}"
     );
-    let unchanged = s.app.journal_head().await.expect("head");
+    let unchanged = requested(&s).await;
     let (status, repeat) = post_json(custody(), "/internal/v1/address", body).await;
     assert_eq!(status, 200, "{repeat}");
     assert_eq!(repeat["first"], false, "{repeat}");
     assert_eq!(repeat["position"], first["position"], "{repeat}");
-    assert_eq!(
-        s.app.journal_head().await.expect("head"),
-        unchanged,
-        "a repeat writes nothing"
-    );
+    assert_eq!(requested(&s).await, unchanged, "a repeat writes nothing");
 }
 
 type CreditCase = (
@@ -11095,7 +11052,7 @@ async fn credit_returns_the_disposition_and_live_occurrence() {
         answers.push((name, answer));
     }
     let credited = &answers[0].1;
-    let head = s.app.journal_head().await.expect("head");
+    let head = requested(&s).await;
     let (status, repeat) = post_json(
         custody(),
         "/internal/v1/credit",
@@ -11113,11 +11070,7 @@ async fn credit_returns_the_disposition_and_live_occurrence() {
     assert_eq!(repeat["position"], credited["position"], "{repeat}");
     assert_eq!(repeat["kind"], "credited", "{repeat}");
     assert_eq!(repeat["occurrence"], 1, "{repeat}");
-    assert_eq!(
-        s.app.journal_head().await.expect("head"),
-        head,
-        "a repeat writes nothing"
-    );
+    assert_eq!(requested(&s).await, head, "a repeat writes nothing");
 }
 
 #[tokio::test]
@@ -11174,16 +11127,12 @@ async fn removed_returns_its_first_record_on_repeat() {
             > credited["position"]["seq"].as_u64().expect("seq"),
         "{first}"
     );
-    let head = s.app.journal_head().await.expect("head");
+    let head = requested(&s).await;
     let (status, repeat) = post_json(custody(), "/internal/v1/removed", body).await;
     assert_eq!(status, 200, "{repeat}");
     assert_eq!(repeat["first"], false, "{repeat}");
     assert_eq!(repeat["position"], first["position"], "{repeat}");
-    assert_eq!(
-        s.app.journal_head().await.expect("head"),
-        head,
-        "a repeat writes nothing"
-    );
+    assert_eq!(requested(&s).await, head, "a repeat writes nothing");
 }
 
 async fn served_deposit_writer() -> (Server, Arc<ManualClock>) {
@@ -11227,7 +11176,7 @@ async fn unleased_and_malformed_deposit_writes_leave_the_head(
     block: &Value,
 ) {
     let custody = || fbx_api::internal::custody_api(s.app.service_handle());
-    let head = s.app.journal_head().await.expect("head");
+    let head = requested(s).await;
     let unheld = token.checked_add(1).expect("token");
     let (status, stale) = post_json(
         custody(),
@@ -11246,11 +11195,7 @@ async fn unleased_and_malformed_deposit_writes_leave_the_head(
         (409, Some("lease")),
         "{stale}"
     );
-    assert_eq!(
-        s.app.journal_head().await.expect("head"),
-        head,
-        "an unheld lease writes nothing"
-    );
+    assert_eq!(requested(s).await, head, "an unheld lease writes nothing");
     let (status, malformed) = post_json(
         custody(),
         "/internal/v1/credit",
@@ -11269,7 +11214,7 @@ async fn unleased_and_malformed_deposit_writes_leave_the_head(
         (400, Some("malformed")),
         "{malformed}"
     );
-    assert_eq!(s.app.journal_head().await.expect("head"), head);
+    assert_eq!(requested(s).await, head);
 }
 
 async fn an_expired_lease_and_an_unknown_occurrence_leave_the_head(
@@ -11279,7 +11224,7 @@ async fn an_expired_lease_and_an_unknown_occurrence_leave_the_head(
     identity: &Value,
 ) {
     let custody = || fbx_api::internal::custody_api(s.app.service_handle());
-    let head = s.app.journal_head().await.expect("head");
+    let head = requested(s).await;
     let (status, expired) = post_json(
         custody(),
         "/internal/v1/removed",
@@ -11296,11 +11241,7 @@ async fn an_expired_lease_and_an_unknown_occurrence_leave_the_head(
         (409, Some("lease")),
         "{expired}"
     );
-    assert_eq!(
-        s.app.journal_head().await.expect("head"),
-        head,
-        "an expired pair writes nothing"
-    );
+    assert_eq!(requested(s).await, head, "an expired pair writes nothing");
     let (status, renewed) =
         post_json(custody(), "/internal/v1/lease", json!({"holder": holder})).await;
     assert_eq!(status, 200, "{renewed}");
@@ -11321,11 +11262,7 @@ async fn an_expired_lease_and_an_unknown_occurrence_leave_the_head(
         (409, Some("refused")),
         "{refused}"
     );
-    assert_eq!(
-        s.app.journal_head().await.expect("head"),
-        head,
-        "a refusal writes nothing"
-    );
+    assert_eq!(requested(s).await, head, "a refusal writes nothing");
 }
 
 #[tokio::test]
@@ -11354,7 +11291,7 @@ async fn deposit_writes_require_a_live_lease_and_wait_for_archive() {
         "block": block,
     });
     s.parts.cut.cut();
-    let before_write = s.app.journal_head().await.expect("head");
+    let before_write = requested(&s).await.len();
     let write = tokio::spawn({
         let service = s.app.service_handle();
         async move {
@@ -11367,7 +11304,7 @@ async fn deposit_writes_require_a_live_lease_and_wait_for_archive() {
         }
     });
     until("the credit is written", || async {
-        (s.app.journal_head().await.ok()?.seq() > before_write.seq()).then_some((200, Value::Null))
+        (requested(&s).await.len() > before_write).then_some((200, Value::Null))
     })
     .await;
     assert!(!write.is_finished(), "the answer waited for the archive");
@@ -11486,7 +11423,7 @@ async fn pending_replaces_a_report_without_writing_or_changing_balances() {
     let rail = "BTC/bitcoin-regtest";
     let bound = "bcrt1qdepositaddressforaccountaaaaaaaaaa";
     let txid = |n: u8| format!("{n:02x}").repeat(32);
-    let head = s.app.journal_head().await.expect("head");
+    let head = requested(&s).await;
     let (status, balance) = s.call(&key, "GET", "/v1/balance", Value::Null).await;
     assert_eq!(status, 200, "{balance}");
     let unheld = token.checked_add(1).expect("token");
@@ -11520,14 +11457,14 @@ async fn pending_replaces_a_report_without_writing_or_changing_balances() {
     )
     .await;
     assert_eq!((status, &answer), (200, &json!({})), "{answer}");
-    assert_eq!(
-        s.app.journal_head().await.expect("head"),
-        head,
-        "a report journals nothing"
-    );
+    assert_eq!(requested(&s).await, head, "a report journals nothing");
     let (status, after) = s.call(&key, "GET", "/v1/balance", Value::Null).await;
     assert_eq!(status, 200, "{after}");
-    assert_eq!(after, balance, "a report changes no balance");
+    assert_eq!(
+        amounts(&after),
+        amounts(&balance),
+        "a report changes no balance"
+    );
     let (status, page) = pending_page(&s, &key, "").await;
     assert_eq!(status, 200, "{page}");
     assert_eq!(page["pending"], expected, "{page}");
@@ -11570,11 +11507,7 @@ async fn pending_replaces_a_report_without_writing_or_changing_balances() {
             .any(|entry| entry["txid"] == json!(txid(111))),
         "the first report is replaced: {page}"
     );
-    assert_eq!(
-        s.app.journal_head().await.expect("head"),
-        head,
-        "a replacement journals nothing"
-    );
+    assert_eq!(requested(&s).await, head, "a replacement journals nothing");
     let cursor = hex(&serde_json::to_vec(&(0u64, "")).expect("cursor"));
     let (status, later) = pending_page(&s, &key, &format!("?before={cursor}")).await;
     assert_eq!(status, 200, "{later}");
@@ -11734,7 +11667,7 @@ async fn pending_rejects_more_than_one_thousand_entries_per_array() {
     let (holder, token) = leased_holder(&s).await;
     let rail = "BTC/bitcoin-regtest";
     let bound = "bcrt1qdepositaddressforaccountaaaaaaaaaa";
-    let head = s.app.journal_head().await.expect("head");
+    let head = requested(&s).await;
     let one = json!({"identity": transfer_identity(bound, 10_000, 1, None), "confirmations": 0});
     let attempt = json!({"id": 1, "attempt": 1, "confirmations": 0});
     let (status, answer) = report_pending(
@@ -11765,11 +11698,7 @@ async fn pending_rejects_more_than_one_thousand_entries_per_array() {
         (400, Some("malformed")),
         "{answer}"
     );
-    assert_eq!(
-        s.app.journal_head().await.expect("head"),
-        head,
-        "a refused report writes nothing"
-    );
+    assert_eq!(requested(&s).await, head, "a refused report writes nothing");
     let key = s.key(A, Scope::Read, &[]).await;
     let (status, page) = pending_page(&s, &key, "").await;
     assert_eq!(status, 200, "{page}");
@@ -11789,7 +11718,7 @@ async fn pending_rejects_more_than_one_thousand_entries_per_array() {
     .await;
     assert_eq!((status, &answer), (200, &json!({})), "{answer}");
     assert_eq!(
-        s.app.journal_head().await.expect("head"),
+        requested(&s).await,
         head,
         "an accepted report writes nothing"
     );
@@ -12954,7 +12883,7 @@ async fn assert_first_write(s: &Server, answer: &Value) {
     );
     assert_eq!(
         answer["position"]["seq"],
-        json!(s.app.journal_head().await.expect("head").seq()),
+        json!(last_requested(s).await.seq()),
         "{answer}"
     );
     assert_eq!(
@@ -13017,7 +12946,7 @@ async fn withdrawals_and_watch_expose_the_writer_views() {
     let attempt = watch_attempt(expiry);
     let watch_body = expected_watch_body(bound, house, id, cancelled, &attempt);
     let listed_body = expected_listed_body(to, id, &attempt);
-    let head = s.app.journal_head().await.expect("head");
+    let head = requested(&s).await;
     let (status, watch) = get_json(custody(), "/internal/v1/watch?rail=BTC/bitcoin-regtest").await;
     assert_eq!(status, 200, "{watch}");
     assert_eq!(watch, watch_body);
@@ -13046,11 +12975,7 @@ async fn withdrawals_and_watch_expose_the_writer_views() {
             "{label}: {answer}"
         );
     }
-    assert_eq!(
-        s.app.journal_head().await.expect("head"),
-        head,
-        "reads write nothing"
-    );
+    assert_eq!(requested(&s).await, head, "reads write nothing");
 }
 
 #[tokio::test]
@@ -13072,7 +12997,7 @@ async fn prepared_and_sent_repeat_their_first_positions() {
     let (status, first) = post_json(custody(), "/internal/v1/prepared", prepared.clone()).await;
     assert_eq!(status, 200, "{first}");
     assert_first_write(&s, &first).await;
-    let written = s.app.journal_head().await.expect("head");
+    let written = requested(&s).await;
     let (status, repeat) = post_json(custody(), "/internal/v1/prepared", prepared).await;
     assert_eq!(status, 200, "{repeat}");
     assert_eq!(
@@ -13081,7 +13006,7 @@ async fn prepared_and_sent_repeat_their_first_positions() {
         "{repeat}"
     );
     assert_eq!(
-        s.app.journal_head().await.expect("head"),
+        requested(&s).await,
         written,
         "a prepared repeat writes nothing"
     );
@@ -13089,7 +13014,7 @@ async fn prepared_and_sent_repeat_their_first_positions() {
     let (status, first_sent) = post_json(custody(), "/internal/v1/sent", sent.clone()).await;
     assert_eq!(status, 200, "{first_sent}");
     assert_first_write(&s, &first_sent).await;
-    let written = s.app.journal_head().await.expect("head");
+    let written = requested(&s).await;
     let (status, repeat) = post_json(custody(), "/internal/v1/sent", sent.clone()).await;
     assert_eq!(status, 200, "{repeat}");
     assert_eq!(
@@ -13097,11 +13022,7 @@ async fn prepared_and_sent_repeat_their_first_positions() {
         json!({"position": first_sent["position"].clone(), "first": false}),
         "{repeat}"
     );
-    assert_eq!(
-        s.app.journal_head().await.expect("head"),
-        written,
-        "a sent repeat writes nothing"
-    );
+    assert_eq!(requested(&s).await, written, "a sent repeat writes nothing");
     let mut extra = prepared_call(holder, token, id);
     extra["tx"] = json!("bb");
     extra["txid"] = json!(hex32(5));
@@ -13121,7 +13042,7 @@ async fn prepared_and_sent_repeat_their_first_positions() {
         "{malformed}"
     );
     assert_eq!(
-        s.app.journal_head().await.expect("head"),
+        requested(&s).await,
         written,
         "malformed calls write nothing"
     );
@@ -13150,7 +13071,7 @@ async fn each_broadcast_writes_a_record_and_reports_first() {
     .await;
     assert_eq!(status, 200, "{prepared}");
     let db = connect(&s.parts.journal_admin).await;
-    let mut head = s.app.journal_head().await.expect("head");
+    let mut head = last_requested(&s).await;
     for (result, reason) in [
         ("broadcast", Value::Null),
         ("broadcast", Value::Null),
@@ -13170,7 +13091,7 @@ async fn each_broadcast_writes_a_record_and_reports_first() {
         );
         let seq = answer["position"]["seq"].as_u64().expect("seq");
         assert!(seq > head.seq(), "each broadcast writes a record: {answer}");
-        let after = s.app.journal_head().await.expect("head");
+        let after = last_requested(&s).await;
         assert_eq!(seq, after.seq(), "the answer is the head it left: {answer}");
         head = after;
     }
@@ -13196,11 +13117,7 @@ async fn each_broadcast_writes_a_record_and_reports_first() {
         (409, Some("refused")),
         "{refused}"
     );
-    assert_eq!(
-        s.app.journal_head().await.expect("head"),
-        head,
-        "a refused broadcast writes nothing"
-    );
+    assert_head(&s, head, "a refused broadcast writes nothing").await;
     let mut extra = broadcast_call(holder, token, id, 1, "broadcast", &Value::Null);
     extra["extra"] = json!(1);
     let (status, malformed) = post_json(custody(), "/internal/v1/broadcast", extra).await;
@@ -13209,7 +13126,7 @@ async fn each_broadcast_writes_a_record_and_reports_first() {
         (400, Some("malformed")),
         "{malformed}"
     );
-    assert_eq!(s.app.journal_head().await.expect("head"), head);
+    assert_head(&s, head, "a malformed broadcast writes nothing").await;
 }
 
 #[tokio::test]
@@ -13241,7 +13158,7 @@ async fn withdrawal_writes_are_fenced_and_archive_gated() {
     let broadcast = broadcast_call(holder, token, id, 1, "broadcast", &Value::Null);
     let sent = sent_call(holder, token, id);
     let unheld = token.checked_add(1).expect("token");
-    let head = s.app.journal_head().await.expect("head");
+    let head = requested(&s).await;
     for (route, body) in [
         ("prepared", &prepared),
         ("broadcast", &broadcast),
@@ -13256,11 +13173,7 @@ async fn withdrawal_writes_are_fenced_and_archive_gated() {
             "{route} without the lease: {answer}"
         );
     }
-    assert_eq!(
-        s.app.journal_head().await.expect("head"),
-        head,
-        "an unheld lease writes nothing"
-    );
+    assert_eq!(requested(&s).await, head, "an unheld lease writes nothing");
     let mut extra = prepared.clone();
     extra["extra"] = json!(1);
     let (status, malformed) = post_json(custody(), "/internal/v1/prepared", extra).await;
@@ -13269,9 +13182,9 @@ async fn withdrawal_writes_are_fenced_and_archive_gated() {
         (400, Some("malformed")),
         "{malformed}"
     );
-    assert_eq!(s.app.journal_head().await.expect("head"), head);
+    assert_eq!(requested(&s).await, head);
     s.parts.cut.cut();
-    let before_write = s.app.journal_head().await.expect("head");
+    let before_write = requested(&s).await.len();
     let write = tokio::spawn({
         let service = s.app.service_handle();
         let body = prepared.clone();
@@ -13285,7 +13198,7 @@ async fn withdrawal_writes_are_fenced_and_archive_gated() {
         }
     });
     until("the prepared attempt is written", || async {
-        (s.app.journal_head().await.ok()?.seq() > before_write.seq()).then_some((200, Value::Null))
+        (requested(&s).await.len() > before_write).then_some((200, Value::Null))
     })
     .await;
     assert!(!write.is_finished(), "the answer waited for the archive");
@@ -13295,18 +13208,14 @@ async fn withdrawal_writes_are_fenced_and_archive_gated() {
     assert_eq!(status, 200, "{first}");
     assert_first_write(&s, &first).await;
     clock.advance(Duration::from_secs(2));
-    let head = s.app.journal_head().await.expect("head");
+    let head = requested(&s).await;
     let (status, expired) = post_json(custody(), "/internal/v1/sent", sent).await;
     assert_eq!(
         (status, expired["code"].as_str()),
         (409, Some("lease")),
         "{expired}"
     );
-    assert_eq!(
-        s.app.journal_head().await.expect("head"),
-        head,
-        "an expired pair writes nothing"
-    );
+    assert_eq!(requested(&s).await, head, "an expired pair writes nothing");
 }
 
 fn completed_call(
@@ -13529,8 +13438,26 @@ async fn journal_head(s: &Server) -> fbx_journal::Position {
     s.app.journal_head().await.expect("head")
 }
 
+/// The records written on request after `head`; the service's own schedule writes the rest.
+async fn requested_after(s: &Server, head: fbx_journal::Position) -> Vec<Record> {
+    requested(s)
+        .await
+        .into_iter()
+        .filter(|r| r.position.seq() > head.seq())
+        .collect()
+}
+
+/// The position of the last record written on request.
+async fn last_requested(s: &Server) -> fbx_journal::Position {
+    requested(s)
+        .await
+        .last()
+        .expect("a requested record")
+        .position
+}
+
 async fn assert_head(s: &Server, head: fbx_journal::Position, what: &str) {
-    assert_eq!(journal_head(s).await, head, "{what}");
+    assert_eq!(requested_after(s, head).await, Vec::new(), "{what}");
 }
 
 #[tokio::test]
@@ -13580,7 +13507,7 @@ async fn completion_answers_the_live_occurrence() {
     assert_eq!(records.len(), 1, "one completion");
     assert_eq!(answered_seq(&first), records[0].0, "{first}");
     assert_eq!(records[0].1, 1, "{first}");
-    let head = s.app.journal_head().await.expect("head");
+    let head = requested(&s).await;
     let (status, repeat) = post_json(custody(), "/internal/v1/completed", completion.clone()).await;
     assert_eq!(status, 200, "{repeat}");
     assert_eq!(
@@ -13593,7 +13520,7 @@ async fn completion_answers_the_live_occurrence() {
         "{repeat}"
     );
     assert_eq!(
-        s.app.journal_head().await.expect("head"),
+        requested(&s).await,
         head,
         "a completion repeat writes nothing"
     );
@@ -13616,7 +13543,7 @@ async fn completion_answers_the_live_occurrence() {
         vec![(records[0].0, 1), (answered_seq(&second), 2)],
         "a new occurrence after the reopening, the live one"
     );
-    let head = s.app.journal_head().await.expect("head");
+    let head = requested(&s).await;
     let (status, repeat) = post_json(custody(), "/internal/v1/completed", completion).await;
     assert_eq!(status, 200, "{repeat}");
     assert_eq!(
@@ -13629,7 +13556,7 @@ async fn completion_answers_the_live_occurrence() {
         "{repeat}"
     );
     assert_eq!(
-        s.app.journal_head().await.expect("head"),
+        requested(&s).await,
         head,
         "a repeat of the live completion writes nothing"
     );
@@ -14387,7 +14314,7 @@ async fn a_second_cut_replaces_the_first(
     assert_eq!(done["difference"], "0", "{done}");
     assert_eq!(
         done["position"]["seq"],
-        json!(journal_head(s).await.seq()),
+        json!(last_requested(s).await.seq()),
         "{done}"
     );
 }
@@ -14649,8 +14576,8 @@ async fn repeats_answer_their_first_records_after_restore(s: &Server, cases: &[F
             case.label
         );
         assert_eq!(
-            journal_head(s).await,
-            head,
+            requested_after(s, head).await,
+            Vec::new(),
             "{}: a repeat writes nothing",
             case.label
         );
@@ -17383,7 +17310,7 @@ async fn kind_at(s: &Server, at: Position) -> String {
 
 /// Sends the call with the archive cut: its answer is held after its record is committed and
 /// released once the archive is back and acknowledges the head the call left. Answers the
-/// answer, the head before the call and the head it left.
+/// answer, the head before the call and the position of the last record it wrote.
 async fn held_until_archived(
     s: &Server,
     clock: &Arc<ManualClock>,
@@ -17393,6 +17320,7 @@ async fn held_until_archived(
 ) -> ((u16, Value), Position, Position) {
     archived_to_the_head(s, clock).await;
     let before = journal_head(s).await;
+    let written = requested(s).await.len();
     s.parts.cut.cut();
     let committing = format!("{path} commits its record");
     let mut call = std::pin::pin!(internal_call(router, "POST", path, Some(body)));
@@ -17400,10 +17328,10 @@ async fn held_until_archived(
         biased;
         answer = &mut call => panic!("{path}: answered before its record was archived: {answer:?}"),
         _ = until(&committing, || async {
-            (journal_head(s).await.seq() > before.seq()).then_some((200, Value::Null))
+            (requested(s).await.len() > written).then_some((200, Value::Null))
         }) => {}
     }
-    let left = journal_head(s).await;
+    let left = last_requested(s).await;
     assert!(
         poll_once(&mut call).await.is_none(),
         "{path}: answered while the archive was cut"
@@ -17535,7 +17463,7 @@ async fn a_second_cut_allocates_a_new_pair(
             .await;
             assert_eq!((status, &moved["first"]), (200, &json!(true)), "{moved}");
             assert!(
-                journal_head(s).await.seq() > head.seq(),
+                !requested_after(s, head).await.is_empty(),
                 "the cursor journals"
             );
         }
@@ -17790,6 +17718,16 @@ async fn journal_records(admin: &Client) -> Vec<Record> {
         .iter()
         .map(|row| Record::parse_line(row.get(0)).expect("a record"))
         .collect()
+}
+
+/// A balance answer's amounts: everything but the watermark, which moves as the schedule's
+/// records are archived.
+fn amounts(balance: &Value) -> Value {
+    let mut amounts = balance.clone();
+    if let Some(fields) = amounts.as_object_mut() {
+        fields.remove("watermark");
+    }
+    amounts
 }
 
 fn scheduled(record: &Record) -> bool {
