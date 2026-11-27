@@ -272,15 +272,32 @@ Each step runs only when the gate before it passes. Rollback is the R list below
 
 | Step | Write | Gate before the next step | Monthly cost | Rollback |
 |---|---|---|---|---|
-| W1 | `push-images.sh <commit> pilot` | four digests from `aws ecr describe-images` | about US$0.03 a commit (1n section 5) | R6 |
+| W1 | `push-images.sh <commit> pilot` (builds from a checkout it makes under `umask 022`; every `COPY` from a build context sets `--chmod`; before any push it runs each image as its own user and refuses all four unless that user runs its helpers, see "Image file modes" below) | four digests from `aws ecr describe-images` | about US$0.03 a commit (1n section 5) | R6 |
 | W2 | `pilot-tf.sh plan`, then `apply`: zone, records, SES identity, MAIL FROM, receipt rule and buckets, SNS, SES user, tester identities, test bucket, certification role. Before the apply, once per rollout, W2 journals whether `head-bucket` finds the test bucket and the mail bucket, and the active receipt rule set's name (or `None`) | `plan -detailed-exitcode` exits 0, and `terraform output` names the two buckets W2 journaled | zone US$0.50; mail under US$0.01 (fact 17); test bucket under US$0.01 | R4, then R5 |
 | W3 | NS record `pilot.fbatchex.com` in 361248982964. Before the `UPSERT`, once per rollout, W3 journals the parent's NS record as it was (or none); then, before every `UPSERT`, the exact record it is about to write, so a retry with other name servers keeps the earlier one | `dig +short NS pilot.fbatchex.com @1.1.1.1` names the new zone's servers | US$0.00 | R3 |
 | W4 | none (SES checks) | `aws sesv2 get-email-identity --email-identity pilot.fbatchex.com`: `VerifiedForSendingStatus` true, DKIM `SUCCESS`, MAIL FROM `SUCCESS`; `aws ses describe-active-receipt-rule-set` names the rule | US$0.00 | none |
 | W5 | testers click the SES verification mail | `aws sesv2 get-email-identity` for each: verified | US$0.00 | R5 (the identities are in Terraform) |
 | W6 | SMTP key (section 5, steps 1-2). Before the create call W6 journals an `intent` line with the SHA-256 of every key the user holds (the snapshot); after it, a `key` line with the `key_sha256` that `ses-smtp-key.sh` printed for this call's own `create-access-key` answer, even when the script then fails. Only hashes are journaled (the leak check looks for the id in every file under `~/.config/fbx/`). A key that merely appears in IAM is never claimed. An `intent` with no `key` line, while IAM holds a key that is neither in its snapshot nor journaled, means a create may have finished unrecorded: W6 **stops** for the operator and makes no key. A rerun whose SMTP file holds a journaled key that `list-access-keys` still lists `Active` makes no new key; an SMTP file holding a key this rollout did not make stops W6 for the operator | the derived file exists, 0600, and holds a journaled key | US$0.00 | R2 |
 | W7 | the denied-write simulation (check 4.7) | every `EvalDecision` is `explicitDeny` | US$0.00 | none |
-| W8 | `pilot-play.sh <commit>` with `phase=certification`, `FBX_PILOT_DOMAIN=pilot.fbatchex.com` | `dig +short pilot.fbatchex.com` equals the Elastic IP **before** the play starts Caddy; then `curl` gives `200` with `ssl_verify_result` 0 | US$0.00 | R1 |
+| W8 | `pilot-play.sh <commit>` with `phase=certification`, `FBX_PILOT_DOMAIN=pilot.fbatchex.com`; before its first SSH read W8 pins the host key with `host-key.sh`, with the arguments `pilot-play.sh` uses | `dig +short pilot.fbatchex.com` equals the Elastic IP **before** the play starts Caddy; then `curl` is polled until it gives `200` with `ssl_verify_result` 0, within a bound (`FBX_PILOT_READY_WAIT`, 300 s), and W8 fails with the last answer when the bound runs out | US$0.00 | R1 |
 | W9 | Caddy asks Let's Encrypt for a certificate (inside W8) | as W8 | US$0.00 | none |
+
+**Image file modes (finding of rollout p1-20261126, 2026-11-27).** `pilot-rollout.sh` runs under
+`umask 077`, and W1's `push-images.sh` made its clean checkout under it: git wrote `fbx-chronyc`
+as 0700, `COPY` kept that mode, and user 65532 could not run it, so the exchange crash-looped
+(`chronyc did not run: Permission denied`). The same umask left `chrony.conf`, the Caddyfile, the
+page files and `journal-policy.json` unreadable by their images' users. Evidence and the local
+rebuild under 077 and 022: `fbx-next/design-review-2026-11-18/image-mode-cause.txt`. Three
+guards, each with its own check in `check/pilot_deploy.sh`: (1) every `COPY` from a build context
+in the four Dockerfiles sets `--chmod`; (2) `push-images.sh` makes its checkout under `umask 022`;
+(3) before any push it runs each built image as the image's own user (fbx-exchange: `fbx-chronyc
+-v` runs; fbx-chrony: `chronyd -p` reads its config; fbx-front: `caddy adapt` reads the Caddyfile
+and every page file is readable; fbx-minio: `minio`, `mc` and the storage script run or are
+executable, the policy is readable) and refuses all four if one fails. The custody image is not
+exposed: its last stage copies only the binary its build stage compiled. Build or buy: searched
+for a tool that tests an image's files and commands; GoogleContainerTools container-structure-test
+does it, but it would be a new pinned binary on the operator's box and in CI, and its command tests
+are a `docker run` as the image's user, which the script already does with Docker alone.
 
 **The rollout record.** `deploy/aws/pilot-rollout.sh <rollout id> <step>` runs each W step and
 appends one JSON line to `~/.config/fbx/pilot-rollout-<rollout id>.jsonl` (0600, outside the
