@@ -45,7 +45,7 @@ esac
 FAKE
 chmod +x "$fake/bin/"*
 mkdir -p "$fake/repo/deploy/aws"
-cp "$script" "$fake/repo/deploy/aws/"
+cp "$script" "$root/deploy/aws/Caddyfile.pilot.j2" "$fake/repo/deploy/aws/"
 touch "$fake/repo/deploy/compose.yaml"
 git -C "$fake/repo" init -q
 git -C "$fake/repo" add -A
@@ -146,11 +146,17 @@ exec "$REAL_DOCKER" "${args[@]}"
 FAKE
 chmod +x "$real/bin/docker"
 base=debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2
+caddy="$(sed -n 's/^COPY --from=\(caddy:[^ ]*\) .*/\1/p' "$root/deploy/front/Dockerfile")"
+[ -n "$caddy" ] || { echo "FAIL $modes: deploy/front/Dockerfile names no caddy image" >&2; exit 1; }
 fixture() {
-  local chronyc_copy="$1" repo="$real/repo"
+  local chronyc_copy="$1" exchange_copy="${2:-COPY --chmod=755 exchange /usr/local/bin/fbx-exchange}" repo="$real/repo"
   rm -rf "$repo"
   mkdir -p "$repo/deploy/aws" "$repo/deploy/exchange" "$repo/deploy/minio" "$repo/deploy/chrony" "$repo/deploy/front/site/vendor"
   cp "$script" "$repo/deploy/aws/"
+  if [ -n "${3:-}" ]; then printf '%s\n' "$3" > "$repo/deploy/aws/Caddyfile.pilot.j2"; else cp "$root/deploy/aws/Caddyfile.pilot.j2" "$repo/deploy/aws/"; fi
+  cp "$root/deploy/aws/Caddyfile.cert" "$repo/deploy/aws/"
+  printf '#!/bin/sh\necho "fbx-exchange: usage: fbx-exchange [install | check-feed | key create | key revoke | check-records [<generation>:<seq> ...]]" >&2\nexit 1\n' > "$repo/deploy/exchange/exchange"
+  printf '#!/nonexistent/sh\nexit 0\n' > "$repo/deploy/exchange/broken"
   cp "$root/deploy/fbx-chronyc" "$repo/deploy/exchange/fbx-chronyc"
   printf '#!/bin/sh\nexit 0\n' > "$repo/deploy/exchange/stub"
   cat > "$repo/deploy/chrony/stub" <<'STUB'
@@ -159,15 +165,15 @@ exec cat "$3"
 STUB
   cp "$repo/deploy/chrony/stub" "$repo/deploy/front/stub"
   printf '#!/bin/sh\nexit 0\n' > "$repo/deploy/minio/stub"
-  chmod 755 "$repo/deploy/exchange/fbx-chronyc" "$repo/deploy/exchange/stub" "$repo/deploy/chrony/stub" "$repo/deploy/front/stub" "$repo/deploy/minio/stub"
+  chmod 755 "$repo/deploy/exchange/fbx-chronyc" "$repo/deploy/exchange/exchange" "$repo/deploy/exchange/broken" "$repo/deploy/exchange/stub" "$repo/deploy/chrony/stub" "$repo/deploy/front/stub" "$repo/deploy/minio/stub"
   echo 'port 0' > "$repo/deploy/chrony/chrony.conf"
   echo ':80' > "$repo/deploy/front/Caddyfile"
   echo page > "$repo/deploy/front/site/index.html"
   echo code > "$repo/deploy/front/site/vendor/qrcode.js"
   echo '{}' > "$repo/deploy/minio/journal-policy.json"
-  printf 'FROM %s\nCOPY --chmod=755 stub /usr/local/bin/fbx-exchange\nCOPY --chmod=755 stub /usr/bin/chronyc\n%s\nUSER 65532:65532\n' "$base" "$chronyc_copy" > "$repo/deploy/exchange/Dockerfile"
+  printf 'FROM %s\n%s\nCOPY --chmod=755 stub /usr/bin/chronyc\n%s\nUSER 65532:65532\n' "$base" "$exchange_copy" "$chronyc_copy" > "$repo/deploy/exchange/Dockerfile"
   printf 'FROM %s\nCOPY --chmod=755 stub /usr/sbin/chronyd\nCOPY chrony.conf /etc/chrony/chrony.conf\nUSER 65532:65532\n' "$base" > "$repo/deploy/chrony/Dockerfile"
-  printf 'FROM %s\nCOPY --chmod=755 stub /usr/bin/caddy\nCOPY Caddyfile /etc/caddy/Caddyfile\nCOPY site /srv/site\nUSER 65532:65532\n' "$base" > "$repo/deploy/front/Dockerfile"
+  printf 'FROM %s\nCOPY --from=%s /usr/bin/caddy /usr/bin/caddy.pinned\nRUN cp /usr/bin/caddy.pinned /usr/bin/caddy && rm /usr/bin/caddy.pinned\nCOPY Caddyfile /etc/caddy/Caddyfile\nCOPY site /srv/site\nUSER 65532:65532\n' "$base" "$caddy" > "$repo/deploy/front/Dockerfile"
   printf 'FROM %s\nCOPY --chmod=755 stub /usr/local/bin/minio\nCOPY --chmod=755 stub /usr/local/bin/mc\nCOPY --chmod=755 stub /usr/local/bin/fbx-storage-setup\nCOPY journal-policy.json /etc/fbx/journal-policy.json\nUSER 65532:65532\n' "$base" > "$repo/deploy/minio/Dockerfile"
   cat > "$repo/deploy/compose.yaml" <<'COMPOSE'
 services:
@@ -242,7 +248,8 @@ if grep -q '^docker push \|^docker tag ' "$fake/log"; then held_fail "it pushed 
 if grep -q '^fbx-[a-z]* ' "$fake/out"; then held_fail "it printed an image line when the fbx-exchange already in ECR cannot run fbx-chronyc"; fi
 [ "$("$real_docker" run --rm --user 0 --entrypoint stat fake-ecr/fbx-exchange:held -c %a /usr/local/bin/fbx-chronyc)" = 700 ] || held_fail "the planted registry fbx-exchange's fbx-chronyc is not mode 700"
 grep -qF "$registry/fbx-exchange@$(digest_of exchange)" "$fake/out" || held_fail "its refusal did not name the registry's fbx-exchange by digest"
-grep -qF "immutable" "$fake/out" && grep -qF "new commit" "$fake/out" || held_fail "its refusal did not say the tag is immutable and a new commit is needed"
+grep -qF "immutable" "$fake/out" || held_fail "its refusal did not say the tag is immutable"
+grep -qF "new commit" "$fake/out" || held_fail "its refusal did not say a new commit is needed"
 
 rm -f "$fake/store/"*
 held 's|^$||'
@@ -254,3 +261,43 @@ for service in exchange minio chrony front; do
   grep -qxF "fbx-$service $registry/fbx-$service@$(digest_of "$service")" "$fake/out" || held_fail "it did not print the registry's fbx-$service digest"
 done
 echo "PASS $held_check: for a tag already in ECR deploy/aws/push-images.sh runs the check on the registry's image by the digest it prints, not on its own build; one whose fbx-chronyc is mode 700 is refused before any push or image line (the other three absent from ECR are not pushed either), naming the digest and saying the tag is immutable and a new commit is needed; sound registry images are taken"
+
+runtime=push_images_runs_each_image_as_the_compose_files_do
+runtime_fail() { cat "$fake/log" "$fake/out" 2>/dev/null; echo "FAIL $runtime: $1" >&2; exit 1; }
+refused_naming() {
+  if run_under 022 > "$fake/out" 2>&1; then runtime_fail "it took $2"; fi
+  if grep -q '^docker push \|^docker tag ' "$fake/log"; then runtime_fail "it pushed or tagged an image with $2"; fi
+  if grep -q '^fbx-[a-z]* ' "$fake/out"; then runtime_fail "it printed an image line with $2"; fi
+  grep -qF "fbx-$1:$fixture_commit" "$fake/out" || runtime_fail "it did not name fbx-$1 when refusing $2"
+}
+
+rm -f "$fake/store/"*
+fixture 'COPY --chown=65532:65532 --chmod=750 fbx-chronyc /usr/local/bin/fbx-chronyc'
+: > "$fake/log"
+refused_naming exchange "an fbx-exchange whose fbx-chronyc is 0750 and owned by 65532, which the host's fbx user, not 65532 and not in its group, cannot run"
+[ "$("$real_docker" run --rm --user 0 --entrypoint stat "fbx-exchange:$fixture_commit" -c '%a %u:%g' /usr/local/bin/fbx-chronyc)" = "750 65532:65532" ] || runtime_fail "the planted fbx-chronyc is not 0750 owned by 65532"
+
+rm -f "$fake/store/"*
+fixture 'COPY --chmod=755 fbx-chronyc /usr/local/bin/fbx-chronyc' 'COPY --chmod=755 broken /usr/local/bin/fbx-exchange'
+: > "$fake/log"
+refused_naming exchange "an fbx-exchange whose binary is executable but does not run"
+
+rm -f "$fake/store/"*
+fixture 'COPY --chmod=755 fbx-chronyc /usr/local/bin/fbx-chronyc' '' "$(printf 'https://{{ pilot_domain }} {\n\tnot_a_caddy_directive\n}')"
+: > "$fake/log"
+refused_naming front "an fbx-front that adapts its own Caddyfile but not the commit's deploy/aws/Caddyfile.pilot.j2, which the pilot host mounts"
+
+rm -f "$fake/store/"*
+fixture 'COPY --chmod=755 fbx-chronyc /usr/local/bin/fbx-chronyc'
+: > "$fake/log"
+run_under 022 > "$fake/out" 2>&1 || runtime_fail "it refused sound images with the real deploy/aws/Caddyfile.pilot.j2: $(tail -n 3 "$fake/out")"
+exchange_run="$(grep "^docker run .* fbx-exchange:$fixture_commit -c " "$fake/log")" || runtime_fail "it did not run fbx-exchange"
+for flag in "--user 64999:64999" "--read-only" "--tmpfs /tmp" "--cap-drop ALL" "--security-opt no-new-privileges:true"; do
+  grep -qF -- " $flag " <<<"$exchange_run" || runtime_fail "it ran fbx-exchange without $flag, which the compose files set: $exchange_run"
+done
+front_run="$(grep "^docker run .* fbx-front:$fixture_commit -c " "$fake/log")" || runtime_fail "it did not run fbx-front"
+for flag in "--read-only" "--cap-drop ALL" "--security-opt no-new-privileges:true" "--tmpfs /data" "--tmpfs /config" ":/etc/caddy/Caddyfile:ro"; do
+  grep -qF -- "$flag" <<<"$front_run" || runtime_fail "it ran fbx-front without $flag, which the pilot's compose files set: $front_run"
+done
+if grep -qF -- "--user" <<<"$front_run"; then runtime_fail "it ran fbx-front as another user than the image's, which the compose files keep: $front_run"; fi
+echo "PASS $runtime: deploy/aws/push-images.sh runs fbx-exchange as uid 64999 (the host's fbx user stands in: not root, not 65532, not in its group) read-only with no capabilities and refuses one whose fbx-chronyc is 0750 owned by 65532 or whose binary does not run (it needs fbx-exchange's usage line); it adapts the commit's deploy/aws/Caddyfile.pilot.j2 mounted read-only in fbx-front as the image's user and refuses one Caddy rejects; sound images built with the real Caddy and the real template are pushed"
