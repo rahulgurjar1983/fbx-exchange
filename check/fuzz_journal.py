@@ -38,6 +38,8 @@ TMIN_SLACK = 15
 TIDY_SECONDS = 300
 MINIMISE_SECONDS = len(SMOKE_RUNS) * CMIN_SECONDS + TMIN_FILES * TMIN_SECONDS + TIDY_SECONDS
 MARGIN_SECONDS = 1200
+KEEP_RUNS = 14
+HOME_CAP_BYTES = 20 * 2**30
 PREFIX = "fuzz journal: "
 RUN_KEY = "fuzz-run-failed"
 KINDS = ("crash", "timeout", "oom", "leak", "slow-unit")
@@ -218,41 +220,50 @@ def run(out):
     stamp = f"{commit}-{run_id}-{attempt}"
     home = need_home()
     need_tools()
-    seeds = home / "journal" / "seeds" / stamp
-    shutil.rmtree(seeds, ignore_errors=True)
-    build_and_seed(seeds, time.monotonic() + BUILD_SECONDS)
-    procs = {}
     for target in TARGETS:
-        base = home / "journal" / target
-        corpus = base / "corpus"
-        crashes = base / "crashes" / stamp
+        crashes = home / "journal" / target / "crashes" / stamp
         if crashes.exists():
             raise Hard(f"{crashes} exists already: each run keeps its own crashes")
-        repair(corpus)
-        corpus.mkdir(parents=True, exist_ok=True)
-        (crashes / "work").mkdir(parents=True)
-        log = open(crashes / "work" / "fuzz.log", "w")
-        try:
-            p = subprocess.Popen(["cargo", f"+{NIGHTLY}", *fuzz_args("run", target, str(corpus), str(seeds / target), "--", f"-fork={FORKS}", "-ignore_crashes=1", "-ignore_timeouts=1", "-ignore_ooms=1", f"-max_total_time={TIME_BOX}", *LIMITS, *dictionary(target, seeds), f"-artifact_prefix={crashes}/")], cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
-        except OSError as e:
-            raise Hard(f"cargo fuzz run {target} could not start: {e}") from e
-        procs[target] = (p, crashes, log)
-    end = time.monotonic() + TIME_BOX + FUZZ_GRACE
-    failed = []
-    found = []
-    for target, (p, crashes, log) in procs.items():
-        try:
-            code = p.wait(timeout=left(end))
-        except subprocess.TimeoutExpired:
-            kill_group(p)
-            p.wait()
-            code = None
-            failed.append(f"{target} ran past its {TIME_BOX + FUZZ_GRACE} s budget and was stopped")
-        log.close()
-        mine = sorted(a for a in crashes.iterdir() if a.is_file() and artifact_kind(a))
-        if code not in (0, None) and not mine:
-            failed.append(f"{target} (exit {code})")
-        found += [(target, a) for a in mine]
+    seeds = home / "journal" / "seeds" / stamp
+    shutil.rmtree(seeds, ignore_errors=True)
+    procs = {}
+    try:
+        build_and_seed(seeds, time.monotonic() + BUILD_SECONDS)
+        for target in TARGETS:
+            base = home / "journal" / target
+            corpus = base / "corpus"
+            crashes = base / "crashes" / stamp
+            repair(corpus)
+            corpus.mkdir(parents=True, exist_ok=True)
+            (crashes / "work").mkdir(parents=True)
+            log = open(crashes / "work" / "fuzz.log", "w")
+            try:
+                p = subprocess.Popen(["cargo", f"+{NIGHTLY}", *fuzz_args("run", target, str(corpus), str(seeds / target), "--", f"-fork={FORKS}", "-ignore_crashes=1", "-ignore_timeouts=1", "-ignore_ooms=1", f"-max_total_time={TIME_BOX}", *LIMITS, *dictionary(target, seeds), f"-artifact_prefix={crashes}/")], cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+            except OSError as e:
+                raise Hard(f"cargo fuzz run {target} could not start: {e}") from e
+            procs[target] = (p, crashes, log)
+        end = time.monotonic() + TIME_BOX + FUZZ_GRACE
+        failed = []
+        found = []
+        for target, (p, crashes, log) in procs.items():
+            try:
+                code = p.wait(timeout=left(end))
+            except subprocess.TimeoutExpired:
+                kill_group(p)
+                p.wait()
+                code = None
+                failed.append(f"{target} ran past its {TIME_BOX + FUZZ_GRACE} s budget and was stopped")
+            log.close()
+            mine = sorted(a for a in crashes.iterdir() if a.is_file() and artifact_kind(a))
+            if code not in (0, None) and not mine:
+                failed.append(f"{target} (exit {code})")
+            found += [(target, a) for a in mine]
+    finally:
+        for p, _, _ in procs.values():
+            if p.poll() is None:
+                kill_group(p)
+                p.wait()
+        shutil.rmtree(seeds, ignore_errors=True)
     crashes_found = []
     unreplayed = []
     end = time.monotonic() + REPLAY_FILES * REPLAY_SECONDS
@@ -347,9 +358,26 @@ def minimise(out):
         tmin = cargo_within(fuzz_args("tmin", c["target"], str(artifact), "-r", str(TMIN_RUNS), "--", *LIMITS, f"-max_total_time={int(seconds) - TMIN_SLACK}", f"-exact_artifact_path={small}"), seconds, quiet=True)
         if tmin.returncode == 0 and small.is_file():
             c["minimised"] = str(small)
+    shutil.rmtree(home / "journal" / "seeds", ignore_errors=True)
+    for target in TARGETS:
+        runs = home / "journal" / target / "crashes"
+        if runs.is_dir():
+            for old in sorted((d for d in runs.iterdir() if d.is_dir()), key=lambda d: d.stat().st_mtime, reverse=True)[KEEP_RUNS:]:
+                shutil.rmtree(old)
+    o["home_bytes"] = home_bytes(home)
+    if o["home_bytes"] > HOME_CAP_BYTES:
+        failed.append(f"the fuzz home holds {o['home_bytes']} bytes, over its cap of {HOME_CAP_BYTES}")
     o["failures"] = failed
     Path(out).write_text(json.dumps(o, sort_keys=True))
     return o
+
+
+def home_bytes(home):
+    total = 0
+    for top, _, files in os.walk(home):
+        for name in files:
+            total += os.lstat(os.path.join(top, name)).st_size
+    return total
 
 
 def checked_path(value, what):
