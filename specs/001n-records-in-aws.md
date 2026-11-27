@@ -38,8 +38,13 @@ The writer's own grant. A put that carries a lock needs `s3:PutObject` and
 `s3:PutObjectRetention` (AWS "Required permissions for Amazon S3 API operations", PutObject row).
 The writer roles (`fbx-pilot-writer` on the primary bucket, `fbx-pilot-cert-writer` on the test
 bucket) allow `s3:PutObjectRetention` only when `s3:object-lock-mode` is `COMPLIANCE`,
-`s3:object-lock-remaining-retention-days` is from the floor (2554) to the ceiling (2556, one day
-over the rule), and `s3:object-lock-event-hold` is absent. No other condition is used: the
+`s3:object-lock-remaining-retention-days` is inside the role's band, and
+`s3:object-lock-event-hold` is absent. Each band is its phase's retention less one day to one day
+over it, so a put passes whether S3 rounds the remaining days up or down: `fbx-pilot-writer` from
+the floor (2554) to the ceiling (2556, one day over the rule); `fbx-pilot-cert-writer` from 0 to
+2, around the certification retention of 1 day (section "Retention per phase"). A Terraform test
+refuses a certification band whose ceiling reaches a year, so the test bucket never takes a
+multi-year lock. No other condition is used: the
 Service Authorization Reference lists `s3:ObjectCreationOperation` for `s3:PutObject` only, so a
 grant on it never matches `s3:PutObjectRetention`, and the 2026-11-27 rollout's writer was
 refused every put (`AccessDenied ... s3:PutObjectRetention`, spike in
@@ -48,7 +53,30 @@ the role can also extend an existing record's lock, within the same band. Compli
 a shorter date or another mode, so no record becomes deletable earlier. A Terraform test asserts
 this grant on both roles and refuses `s3:ObjectCreationOperation` on any statement that names
 `s3:PutObjectRetention`. The live gate W7 (spec 1x check 4.9) simulates both actions for each
-role on its own bucket, with the bucket policy and the keys the writer sends, and wants `allowed`.
+role on its own bucket, with the bucket policy and the keys the writer sends in that role's phase
+(2555 remaining days for `fbx-pilot-writer`, 1 for `fbx-pilot-cert-writer`), and wants `allowed`.
+The simulator takes the remaining days as given and does not derive them from the retain-until
+date (a put with the date alone is `implicitDeny`), so the band's rounding margin is the plan's,
+not the simulator's: with the band 0 to 2, 0, 1 and 2 days are `allowed` and -1, 3, 2555 and
+36500 are `implicitDeny` (`aws iam simulate-custom-policy`, 2026-11-27, `retention-p2-spike.txt`).
+
+**Retention per phase.** The rule above is production's, and configuration cannot lower it.
+`FBX_RETENTION_DAYS` is read by `install` (the bucket's default) and by the server (each record's
+lock) through one check. In production it must be 2557, the bucket default below; any other value
+stops `install` and the server at start, before they connect, with the message
+`FBX_RETENTION_DAYS must be 2557 in production` on stderr, and each segment and snapshot is
+locked for `RECORD_RETENTION` (2555 days). In certification and local stacks (the try host is one)
+each segment and snapshot is locked for `FBX_RETENTION_DAYS` days after the later of its last
+record and the put (1 day on the certification host, spec 1x section 3), and an identical retry
+and the archive's walk check that same span. So a certification record can be deleted a day after
+its put and the test bucket can be emptied at rollback step R4 (spec 1x section 7). Before this
+plan the server read no retention setting and locked every record for 2555 days in every phase,
+so a certification host would have locked the test bucket until about 2033. The plans named the
+test bucket's 1 day (spec 1x section 3) and short certification retention (this section, startup)
+but not the writer's own span outside production; this paragraph chooses it. Tests: a
+certification server with `FBX_RETENTION_DAYS=1` stores a launch segment locked about a day; a
+production server with any other value than 2557 stops before it connects; the production span
+is `RECORD_RETENTION`.
 
 A failed archive or snapshot is logged once on stderr when its error changes, with the error's
 text (the S3 or journal cause), and once when it works again. The text is the one
@@ -414,7 +442,7 @@ otherwise run locally. Each row names the slice that proves it.
     checkpoint beyond a proposed cut refuses recovery.
 11. **Separate privileges (6b, 6c; AWS).** Verifier reads but cannot mutate either bucket; writer
     cannot delete, change policy, write backup, shorten retention or change holds; it extends a lock
-    only within the 2554-2556 day band. Only the
+    only within its phase's band (2554-2556 days in production, 0-2 in certification). Only the
     designated operator manages holds. Listener CAs cannot cross roles.
 12. **Hourly audit (6a; no AWS).** Page bounded version listings in both buckets and find missing
     replicas, unexpected versions and delete markers, applying the replacement exception. Failed

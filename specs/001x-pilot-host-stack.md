@@ -77,7 +77,10 @@ rail-bearing launch (gap map items 3, 6 and 9).
 **Phase settings.** Ansible's variable `phase` (`certification` or `production`, no default) sets
 `FBX_ENVIRONMENT`, `FBX_RETENTION_DAYS` (1 or 2,557), `FBX_BACKUP_POSITION` (`primary` only in
 certification) and `FBX_RECORDS_BUCKET` in `host.env`. The compose files read them; nothing in a
-file fixes `production` any more.
+file fixes `production` any more. Both `install` and the exchange get `FBX_RETENTION_DAYS`: install
+sets the bucket default from it and the exchange locks each record for it in certification (spec
+1n, "Retention per phase"); in production the exchange refuses any value but 2,557 and locks each
+record for 2,555 days. Check 1.6 fails if the merged stack's exchange lacks it.
 
 **Test bucket.** `fbx-pilot-test-records-688090942172-us-east-1-an`: Object Lock `COMPLIANCE`, 1
 day (what `install` checks, fact 15), versioned, not replicated, `force_destroy = false`.
@@ -389,7 +392,7 @@ Each slice is two commits: the failing checks, then the code. Each check is name
 | 1.3 | `pilot_net_joins_identity_admin_and_no_kratos_port_is_published` | `net` on two networks |
 | 1.4 | `pilot_kratos_alone_reaches_mail_out` | no `mail-out` |
 | 1.5 | `pilot_unit_merges_the_six_files_in_order` | the unit names three |
-| 1.6 | `pilot_phase_settings_come_from_host_env` | `production` fixed (fact 14) |
+| 1.6 | `pilot_phase_settings_come_from_host_env` (the exchange's `FBX_ENVIRONMENT`, `FBX_BACKUP_POSITION` and `FBX_RETENTION_DAYS`, install's `FBX_ENVIRONMENT` and `FBX_RETENTION_DAYS`) | `production` fixed (fact 14); the exchange without `FBX_RETENTION_DAYS` |
 
 **Slice 2: Kratos, Caddy and page, behaviour against real binaries.**
 
@@ -428,7 +431,7 @@ inside it, the play's secret and invite tasks only).
 | 4.6 | `ses_bounces_and_complaints_reach_the_alerts_topic` | no topic |
 | 4.7 | `both_cross_writes_are_denied` (live, before either journal starts: `simulate-principal-policy` of `s3:PutObject` for each role on the other's buckets, with each bucket policy) | no deny |
 | 4.8 | `certification_role_pulls_only_the_pilot_repositories` (mock plan; live: `simulate-principal-policy` of `ecr:BatchGetImage` on the four repositories allowed and on another repository denied) | no ECR grant |
-| 4.9 | `each_writer_role_writes_its_own_bucket` (live: `simulate-principal-policy` of `s3:PutObject` and `s3:PutObjectRetention` for `fbx-pilot-cert-writer` on the test bucket and `fbx-pilot-writer` on the primary bucket, with the bucket policy and the writer's keys: `s3:object-lock-mode` `COMPLIANCE`, `s3:object-lock-remaining-retention-days` from `RECORD_RETENTION`, the retain-until date, `s3:if-none-match` `*`, `aws:SecureTransport` true) | a retention grant under `s3:ObjectCreationOperation` |
+| 4.9 | `each_writer_role_writes_its_own_bucket` (live: `simulate-principal-policy` of `s3:PutObject` and `s3:PutObjectRetention` for `fbx-pilot-cert-writer` on the test bucket and `fbx-pilot-writer` on the primary bucket, with the bucket policy and the writer's keys: `s3:object-lock-mode` `COMPLIANCE`, `s3:object-lock-remaining-retention-days` and the retain-until date of the role's phase (`fbx-pilot-writer`: `RECORD_RETENTION`, 2,555 days; `fbx-pilot-cert-writer`: the test bucket's 1 day, `test_retention_days` in `stack.tf`), `s3:if-none-match` `*`, `aws:SecureTransport` true) | a retention grant under `s3:ObjectCreationOperation` |
 
 **Slice 5: the smoke from outside** (`check/pilot_smoke.py <origin>`, from the build machine).
 Only non-destructive checks run here, so the host's final state is green. Each check has a
