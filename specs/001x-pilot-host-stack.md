@@ -272,7 +272,7 @@ Each step runs only when the gate before it passes. Rollback is the R list below
 
 | Step | Write | Gate before the next step | Monthly cost | Rollback |
 |---|---|---|---|---|
-| W1 | `push-images.sh <commit> pilot` (builds from a checkout it makes under `umask 022`; every `COPY` from a build context sets `--chmod`; before any push it runs each image as its own user and refuses all four unless that user runs its helpers, see "Image file modes" below) | four digests from `aws ecr describe-images` | about US$0.03 a commit (1n section 5) | R6 |
+| W1 | `push-images.sh <commit> pilot` (builds from a checkout it makes under `umask 022`; every `COPY` from a build context sets `--chmod`; before any push it runs each image that W8 would deploy (the local build, or for a tag already in ECR the registry's image by its digest) and refuses all four unless each runs its helpers, see "Image file modes" below) | four digests from `aws ecr describe-images` | about US$0.03 a commit (1n section 5) | R6 |
 | W2 | `pilot-tf.sh plan`, then `apply`: zone, records, SES identity, MAIL FROM, receipt rule and buckets, SNS, SES user, tester identities, test bucket, certification role. Before the apply, once per rollout, W2 journals whether `head-bucket` finds the test bucket and the mail bucket, and the active receipt rule set's name (or `None`) | `plan -detailed-exitcode` exits 0, and `terraform output` names the two buckets W2 journaled | zone US$0.50; mail under US$0.01 (fact 17); test bucket under US$0.01 | R4, then R5 |
 | W3 | NS record `pilot.fbatchex.com` in 361248982964. Before the `UPSERT`, once per rollout, W3 journals the parent's NS record as it was (or none); then, before every `UPSERT`, the exact record it is about to write, so a retry with other name servers keeps the earlier one | `dig +short NS pilot.fbatchex.com @1.1.1.1` names the new zone's servers | US$0.00 | R3 |
 | W4 | none (SES checks) | `aws sesv2 get-email-identity --email-identity pilot.fbatchex.com`: `VerifiedForSendingStatus` true, DKIM `SUCCESS`, MAIL FROM `SUCCESS`; `aws ses describe-active-receipt-rule-set` names the rule | US$0.00 | none |
@@ -290,10 +290,13 @@ page files and `journal-policy.json` unreadable by their images' users. Evidence
 rebuild under 077 and 022: `fbx-next/design-review-2026-11-18/image-mode-cause.txt`. Three
 guards, each with its own check in `check/pilot_deploy.sh`: (1) every `COPY` from a build context
 in the four Dockerfiles sets `--chmod`; (2) `push-images.sh` makes its checkout under `umask 022`;
-(3) before any push it runs each built image as the image's own user (fbx-exchange: `fbx-chronyc
+(3) before any push or digest line it runs each image that W8 would deploy as the image's own user (fbx-exchange: `fbx-chronyc
 -v` runs; fbx-chrony: `chronyd -p` reads its config; fbx-front: `caddy adapt` reads the Caddyfile
 and every page file is readable; fbx-minio: `minio`, `mc` and the storage script run or are
-executable, the policy is readable) and refuses all four if one fails. The custody image is not
+executable, the policy is readable) and refuses all four if one fails. ECR tags are immutable, so for a tag already in ECR the image
+W8 deploys is the registry's, not the local build: the script pulls it by the digest it would print,
+checks its revision label, and runs the same check on it; a registry image that fails is refused
+with the advice that its tag cannot be replaced and the fix needs a new commit. The custody image is not
 exposed: its last stage copies only the binary its build stage compiled. Build or buy: searched
 for a tool that tests an image's files and commands; GoogleContainerTools container-structure-test
 does it, but it would be a new pinned binary on the operator's box and in CI, and its command tests
