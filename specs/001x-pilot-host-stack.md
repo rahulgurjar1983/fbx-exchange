@@ -290,10 +290,17 @@ page files and `journal-policy.json` unreadable by their images' users. Evidence
 rebuild under 077 and 022: `fbx-next/design-review-2026-11-18/image-mode-cause.txt`. Three
 guards, each with its own check in `check/pilot_deploy.sh`: (1) every `COPY` from a build context
 in the four Dockerfiles sets `--chmod`; (2) `push-images.sh` makes its checkout under `umask 022`;
-(3) before any push or digest line it runs each image that W8 would deploy as the image's own user (fbx-exchange: `fbx-chronyc
--v` runs; fbx-chrony: `chronyd -p` reads its config; fbx-front: `caddy adapt` reads the Caddyfile
-and every page file is readable; fbx-minio: `minio`, `mc` and the storage script run or are
-executable, the policy is readable) and refuses all four if one fails. ECR tags are immutable, so for a tag already in ECR the image
+(3) before any push or digest line it runs each image that W8 would deploy the way the compose
+files run it, and checks only what that run can prove:
+
+| Image | Run as in the compose files | What the check runs | Not mirrored |
+|---|---|---|---|
+| fbx-exchange (`exchange`, `install`) | `--user 64999:64999` for `${FBX_UID}:${FBX_GID}`, the host's `fbx` system user: not root, not the image's `65532`, not in its group, so a file only owner or group can use fails as it would on the host; `--read-only`, `--tmpfs /tmp`, `--cap-drop ALL`, `no-new-privileges` | the real `fbx-exchange --help`: the binary takes no `--help` or `--version`, so any argument it does not know prints its usage line and exits 1 before it reads a setting (`crates/fbx-api/src/main.rs`, `main`); the check needs that usage line. Then `fbx-chronyc -v` | the host's real uid (made by Ansible, unknown before the host exists); the server start, which needs the database, the bucket and the secrets |
+| fbx-front (`front`, and `net` with `sleep`) | the image's user 65532, `--read-only`, `--cap-drop ALL`, `no-new-privileges`, tmpfs on `/data` and `/config`, and the Caddyfile the host mounts read-only at `/etc/caddy/Caddyfile`: for `pilot`, `deploy/aws/Caddyfile.pilot.j2` from the commit's checkout with `pilot_domain` set to `pilot.fbatchex.com`, mode 0644 as Ansible writes it; for `try`, `deploy/aws/Caddyfile.cert` | `caddy adapt` on that file, and every page file readable, every folder traversable | Caddy's `run` (ports, the certificate); the host folders under `/opt/fbx/caddy` that the host binds on `/data` and `/config` |
+| fbx-minio (try host and local only: the pilot puts `minio` and `storage` in the `local-store` profile) | the image's user, `--cap-drop ALL`, `no-new-privileges`, not read-only (as the compose file) | `minio --version`, `mc --version`, the storage script executable, the policy readable | the storage script's run, which needs MinIO |
+| fbx-chrony (local only: `compose.cert.yaml` puts it in the `local-clock` profile; hosts run chrony themselves) | the image's user, `--cap-drop ALL`, `no-new-privileges` | `chronyd -p` reads its config | the daemon's run |
+
+It refuses all four if one fails. ECR tags are immutable, so for a tag already in ECR the image
 W8 deploys is the registry's, not the local build: the script pulls it by the digest it would print,
 checks its revision label, and runs the same check on it; a registry image that fails is refused
 with the advice that its tag cannot be replaced and the fix needs a new commit. The custody image is not
