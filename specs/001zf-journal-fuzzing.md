@@ -3,7 +3,7 @@
 Status: draft plan, 2026-11-27. Risk tier A: the targets read regulator-grade records; no product
 code changes. Source: `~/claude/fbx-next/dl380-usb/nightly-suites-proposal.md`, suite 2a, with
 Codex rulings 3, 7 and 8 and the owner's decisions of 2026-11-27 (servers may run all day).
-Stacked on plan 1ze (PR #210): it reuses that plan's issue filing and its `check/ci_jobs.py` rules
+Builds on plan 1ze (#210, merged): it reuses that plan's issue filing and its `check/ci_jobs.py` rules
 for scheduled DL380 workflows. Measured on this branch with Rust `nightly-2026-08-04` (the nightly
 `ci.yml` already pins for cargo-udeps) and cargo-fuzz 0.13.2.
 
