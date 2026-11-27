@@ -156,6 +156,7 @@ services:
       <<: *store
       AWS_ACCESS_KEY_ID: fbx-exchange
       FBX_ENVIRONMENT: ${FBX_ENVIRONMENT:?FBX_ENVIRONMENT must be local, certification or production}
+      FBX_RETENTION_DAYS: ${FBX_RETENTION_DAYS:-1}
       FBX_LISTEN: 127.0.0.1:8080
       FBX_SEAL_INTERVAL_MS: ${FBX_SEAL_INTERVAL_MS:-1000}
       FBX_MASTER_KEY_FILE: /run/fbx-secrets/master_key

@@ -17,6 +17,11 @@
 //!   `FBX_BACKUP_POSITION=verifier`.
 //! - `FBX_ENVIRONMENT`: `local` (a developer's or a PR's stack), `certification` or
 //!   `production`. Only production lacks the faucet (spec 1 rule 16).
+//! - `FBX_RETENTION_DAYS`: the records retention in days, the one `install` gives the bucket.
+//!   In production it must be 2557 and each segment and snapshot is locked for
+//!   `RECORD_RETENTION` (2555 days); any other value stops the start before anything connects.
+//!   Elsewhere each one is locked for these days after the later of its last record and the put
+//!   (spec 1n, "Retention per phase").
 //! - `FBX_LISTEN`: the address to serve on. It must be a loopback address: the API is plain
 //!   HTTP and a front on the same machine terminates TLS (spec 1 part 2, Transport). Serve
 //!   mode prints one `listening <SETTING> <address>` line per listener once every bind has
@@ -80,7 +85,8 @@
 //! migrations not yet applied, makes the writer role or brings the one it made before up to date
 //! (its password included), and makes the bucket with S3 Object Lock in compliance mode. It
 //! refuses a writer role it did not make, an existing bucket whose default retention is not
-//! compliance for the days given, and a bucket it cannot read. It reads `FBX_ADMIN_URL` (the journal database as its owner),
+//! compliance for the days given, a production retention other than 2557 days, and a bucket it
+//! cannot read. It reads `FBX_ADMIN_URL` (the journal database as its owner),
 //! `FBX_WRITER_ROLE`, `FBX_WRITER_PASSWORD_FILE`, `FBX_BUCKET` and `FBX_RETENTION_DAYS`, with
 //! `FBX_S3_PATH_STYLE` and the AWS SDK's own settings as above.
 //!
@@ -169,6 +175,7 @@ struct Settings {
     keys_url: String,
     master: MasterKey,
     bucket: String,
+    retention: Retention,
     faucet: bool,
     make_keys: bool,
     listen: SocketAddr,
@@ -351,6 +358,65 @@ fn environment() -> Result<String, String> {
     Ok(value)
 }
 
+/// The records retention `FBX_RETENTION_DAYS` gives: the default `install` sets on the bucket and
+/// the lock the writer puts on each segment and snapshot (spec 1n, "Retention per phase").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Retention {
+    bucket_days: i32,
+    record: Duration,
+}
+
+/// Why `FBX_RETENTION_DAYS` stops `install` or the server at start.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RetentionRefused {
+    NotANumber(String),
+    BelowOneDay,
+    NotProduction(i32),
+}
+
+impl std::fmt::Display for RetentionRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotANumber(value) => write!(f, "FBX_RETENTION_DAYS is not a number: {value:?}"),
+            Self::BelowOneDay => f.write_str("FBX_RETENTION_DAYS must be at least 1"),
+            Self::NotProduction(days) => write!(
+                f,
+                "FBX_RETENTION_DAYS must be {PRODUCTION_RETENTION_DAYS} in production, not {days}: \
+                 the bucket keeps that default and each record is locked for RECORD_RETENTION, \
+                 {} days (spec 1 Records 3, spec 1n)",
+                fbx_budget::RECORD_RETENTION.as_secs() / fbx_budget::RETENTION_DAY.as_secs()
+            ),
+        }
+    }
+}
+
+fn retention_for(environment: &str, value: &str) -> Result<Retention, RetentionRefused> {
+    let days: i32 = value
+        .parse()
+        .map_err(|_e| RetentionRefused::NotANumber(value.to_owned()))?;
+    let count = u32::try_from(days)
+        .ok()
+        .filter(|d| *d >= 1)
+        .ok_or(RetentionRefused::BelowOneDay)?;
+    if environment == "production" {
+        if days != PRODUCTION_RETENTION_DAYS {
+            return Err(RetentionRefused::NotProduction(days));
+        }
+        return Ok(Retention {
+            bucket_days: days,
+            record: fbx_budget::RECORD_RETENTION,
+        });
+    }
+    Ok(Retention {
+        bucket_days: days,
+        record: fbx_budget::RETENTION_DAY.saturating_mul(count),
+    })
+}
+
+fn retention(environment: &str) -> Result<Retention, String> {
+    retention_for(environment, &required("FBX_RETENTION_DAYS")?).map_err(|e| e.to_string())
+}
+
 fn flag(name: &str) -> Result<bool, String> {
     match optional(name, "0")?.as_str() {
         "0" => Ok(false),
@@ -445,7 +511,9 @@ impl Settings {
                     .to_owned(),
             );
         }
-        let production = environment()? == "production";
+        let environment = environment()?;
+        let production = environment == "production";
+        let retention = retention(&environment)?;
         let listen = required("FBX_LISTEN")?;
         let public: SocketAddr = listen
             .parse()
@@ -463,6 +531,7 @@ impl Settings {
             keys_url,
             master,
             bucket: required("FBX_BUCKET")?,
+            retention,
             faucet: !production,
             make_keys: !production,
             listen: public,
@@ -804,16 +873,7 @@ async fn install() -> Result<(), String> {
         return Err("FBX_WRITER_PASSWORD_FILE is empty".to_owned());
     }
     let bucket = required("FBX_BUCKET")?;
-    let days: i32 = number("FBX_RETENTION_DAYS", &required("FBX_RETENTION_DAYS")?)?;
-    if days < 1 {
-        return Err("FBX_RETENTION_DAYS must be at least 1".to_owned());
-    }
-    if environment()? == "production" && days < PRODUCTION_RETENTION_DAYS {
-        return Err(format!(
-            "FBX_RETENTION_DAYS must be at least {PRODUCTION_RETENTION_DAYS} in production: \
-             records are kept 7 years (spec 1 Records 3)"
-        ));
-    }
+    let days = retention(&environment()?)?.bucket_days;
     let path_style = flag("FBX_S3_PATH_STYLE")?;
     let mut watched = tokio::task::JoinSet::new();
     let mut admin = connect(&admin_url, "FBX_ADMIN_URL", &mut watched).await?;
@@ -1155,7 +1215,9 @@ async fn archive_store(s: &Settings) -> Result<SegmentStore, String> {
     } else {
         s3_client(s.path_style, s.lease).await
     };
-    Ok(SegmentStore::new(s3, &s.bucket).with_body_limit(bucket_attempt(s.lease)))
+    Ok(SegmentStore::new(s3, &s.bucket)
+        .with_body_limit(bucket_attempt(s.lease))
+        .with_retention(s.retention.record))
 }
 
 fn pilot_identity(

@@ -14,7 +14,10 @@ budget="$(cd "$(dirname "$0")/../.." && pwd)/crates/fbx-budget/src/lib.rs"
 retention_ms="$(sed -nE 's/^pub const RECORD_RETENTION: Duration = ms\(([0-9_]+)\);$/\1/p' "$budget" | tr -d _)"
 [[ "$retention_ms" =~ ^[0-9]+$ ]] || { echo "$budget holds no RECORD_RETENTION in ms" >&2; exit 1; }
 retention_days=$(( retention_ms / 86400000 ))
-retain_until="$(date -u -d "+$retention_days days" +%Y-%m-%dT%H:%M:%SZ)"
+stack="$(cd "$(dirname "$0")" && pwd)/terraform/pilot/stack.tf"
+[ -r "$stack" ] || { echo "$stack is required: it holds test_retention_days, the retention the certification writer asks for" >&2; exit 1; }
+cert_days="$(sed -nE 's/^  test_retention_days += ([0-9]+)$/\1/p' "$stack")"
+[[ "$cert_days" =~ ^[0-9]+$ ]] || { echo "$stack holds no test_retention_days" >&2; exit 1; }
 role() { printf 'arn:aws:iam::%s:role/%s' "$pilot_account" "$1"; }
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
@@ -38,13 +41,14 @@ for pair in "fbx-pilot-cert-writer $primary" "fbx-pilot-cert-writer $backup" "fb
   decide 4.7 both_cross_writes_are_denied "$principal" s3:PutObject "arn:aws:s3:::$bucket/fbx-pilot-iam-check" explicitDeny \
     --resource-policy "file://$work/$bucket.json"
 done
-for pair in "fbx-pilot-cert-writer $test_bucket" "fbx-pilot-writer $primary"; do
-  read -r principal bucket <<<"$pair"
+for pair in "fbx-pilot-cert-writer $test_bucket $cert_days" "fbx-pilot-writer $primary $retention_days"; do
+  read -r principal bucket days <<<"$pair"
+  retain_until="$(date -u -d "+$days days" +%Y-%m-%dT%H:%M:%SZ)"
   for action in s3:PutObject s3:PutObjectRetention; do
     decide 4.9 each_writer_role_writes_its_own_bucket "$principal" "$action" "arn:aws:s3:::$bucket/fbx-pilot-iam-check" allowed \
       --resource-policy "file://$work/$bucket.json" --context-entries \
       "ContextKeyName=s3:object-lock-mode,ContextKeyValues=COMPLIANCE,ContextKeyType=string" \
-      "ContextKeyName=s3:object-lock-remaining-retention-days,ContextKeyValues=$retention_days,ContextKeyType=numeric" \
+      "ContextKeyName=s3:object-lock-remaining-retention-days,ContextKeyValues=$days,ContextKeyType=numeric" \
       "ContextKeyName=s3:object-lock-retain-until-date,ContextKeyValues=$retain_until,ContextKeyType=date" \
       "ContextKeyName=s3:if-none-match,ContextKeyValues=*,ContextKeyType=string" \
       "ContextKeyName=aws:SecureTransport,ContextKeyValues=true,ContextKeyType=boolean"
