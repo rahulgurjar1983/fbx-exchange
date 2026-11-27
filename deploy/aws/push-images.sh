@@ -29,6 +29,7 @@ cleanup() {
   rm -rf "$work"
 }
 trap cleanup EXIT
+umask 022
 git -C "$root" worktree add --detach "$work/src" "$commit" >/dev/null
 export DOCKER_CONFIG="$work/docker"
 mkdir -p "$DOCKER_CONFIG"
@@ -42,8 +43,31 @@ labels="$work/labels.yaml"
 } > "$labels"
 FBX_TAG="$commit" FBX_ENVIRONMENT=certification FBX_UID=65532 FBX_GID=65532 \
   docker compose -p "fbx-push-${commit:0:12}" -f "$work/src/deploy/compose.yaml" -f "$labels" build minio chrony install front
+site="$work/Caddyfile"
+case "$region" in
+  us-east-1) sed 's/{{ pilot_domain }}/pilot.fbatchex.com/g' "$work/src/deploy/aws/Caddyfile.pilot.j2" > "$site" ;;
+  *) cp "$work/src/deploy/aws/Caddyfile.cert" "$site" ;;
+esac
+! grep -qF '{{' "$site" || { echo "the host's Caddyfile still holds a template field after rendering: $(grep -F '{{' "$site" | head -n 1)" >&2; exit 1; }
+chmod 0644 "$site"
+runs_as_deployed() {
+  local flags=(--rm --network none --cap-drop ALL --security-opt no-new-privileges:true) script
+  case "$1" in
+    exchange)
+      flags+=(--user 64999:64999 --read-only --tmpfs /tmp)
+      script='/usr/local/bin/fbx-exchange --help 2>&1 | grep -qF "usage: fbx-exchange [" || { /usr/local/bin/fbx-exchange --help; echo "fbx-exchange --help did not print its usage" >&2; exit 1; }; FBX_CHRONY_HOST=127.0.0.1 FBX_CHRONY_PORT=323 /usr/local/bin/fbx-chronyc -v'
+      ;;
+    minio) script='minio --version && mc --version && test -x /usr/local/bin/fbx-storage-setup && cat /etc/fbx/journal-policy.json' ;;
+    chrony) script='chronyd -p -f /etc/chrony/chrony.conf' ;;
+    front)
+      flags+=(--read-only --tmpfs /data --tmpfs /config -v "$site:/etc/caddy/Caddyfile:ro")
+      script='caddy adapt --config /etc/caddy/Caddyfile --adapter caddyfile && ! find /srv/site ! -readable -o -type d ! -executable | grep . >&2'
+      ;;
+  esac
+  docker run "${flags[@]}" --entrypoint sh "$2" -c "$script"
+}
+declare -A deploy
 for service in exchange minio chrony front; do
-  image="fbx-$service:$commit"
   target="$registry/fbx-$service:$commit"
   if found="$(aws ecr describe-images --region "$region" --repository-name "fbx-$service" --image-ids "imageTag=$commit" 2>&1 >/dev/null)"; then
     digest="$(aws ecr describe-images --region "$region" --repository-name "fbx-$service" --image-ids "imageTag=$commit" --query 'imageDetails[0].imageDigest' --output text)"
@@ -51,14 +75,33 @@ for service in exchange minio chrony front; do
     docker pull -q "$registry/fbx-$service@$digest" >/dev/null
     label="$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$registry/fbx-$service@$digest")"
     [ "$label" = "$commit" ] || { echo "$target is already in ECR (tags are immutable) but its image's revision label is '$label', not $commit; it is not this commit's build: refused" >&2; exit 1; }
-    echo "fbx-$service:$commit is already in ECR with the revision label $commit; tags are immutable"
+    deploy[$service]="$registry/fbx-$service@$digest"
   elif grep -qF ImageNotFoundException <<<"$found"; then
-    docker tag "$image" "$target"
-    docker push -q "$target" >/dev/null
-    digest="$(aws ecr describe-images --region "$region" --repository-name "fbx-$service" --image-ids "imageTag=$commit" --query 'imageDetails[0].imageDigest' --output text)"
+    deploy[$service]="fbx-$service:$commit"
   else
     echo "describe-images for $target failed: $found" >&2
     exit 1
+  fi
+done
+for service in exchange minio chrony front; do
+  if ! why="$(runs_as_deployed "$service" "${deploy[$service]}" 2>&1 >/dev/null)"; then
+    why="${why//$'\n'/; }"
+    if [ "${deploy[$service]}" = "fbx-$service:$commit" ]; then
+      echo "fbx-$service:$commit does not run its own files as the compose files run it: $why; refused, nothing pushed" >&2
+    else
+      echo "${deploy[$service]}, already in ECR as fbx-$service:$commit and the image W8 would deploy, does not run its own files as the compose files run it: $why; ECR tags are immutable, so this commit's image cannot be replaced: fix the build and push a new commit; refused, nothing pushed" >&2
+    fi
+    exit 1
+  fi
+done
+for service in exchange minio chrony front; do
+  if [ "${deploy[$service]}" = "fbx-$service:$commit" ]; then
+    docker tag "fbx-$service:$commit" "$registry/fbx-$service:$commit"
+    docker push -q "$registry/fbx-$service:$commit" >/dev/null
+    digest="$(aws ecr describe-images --region "$region" --repository-name "fbx-$service" --image-ids "imageTag=$commit" --query 'imageDetails[0].imageDigest' --output text)"
+  else
+    digest="${deploy[$service]#*@}"
+    echo "fbx-$service:$commit is already in ECR with the revision label $commit; tags are immutable"
   fi
   echo "fbx-$service $registry/fbx-$service@$digest"
 done

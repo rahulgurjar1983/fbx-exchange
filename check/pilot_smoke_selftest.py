@@ -508,6 +508,9 @@ class StubHost:
         self.address_reads, self.posts, self.deletes, self.made, self.history_reads = 0, [], [], [], []
         self.origin = None
 
+    def funds(self, account):
+        return {"btc_available": self.available, "btc_held": self.held, "usdt_available": "0"}
+
     def withdrawal(self, body, state):
         item = {"id": max([w["id"] for w in self.made], default=0) + 1, "client_id": body.get("client_id"), "asset": "BTC",
                 "network": "bitcoin-testnet4", "to": body.get("to"), "amount": body.get("amount"), "fee": "0", "state": state, "attempts": []}
@@ -527,6 +530,9 @@ class Stub(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
+
+    def account(self):
+        return ACCOUNT
 
     def refuse(self, status, code):
         self.send(status, {"code": code, "message": code, "generation": GENERATION, "watermark": {"gen": GENERATION, "seq": 67}})
@@ -583,7 +589,7 @@ class Stub(http.server.BaseHTTPRequestHandler):
                 return
             return self.send(200, {**answer, "account": h.address_account, "generation": GENERATION})
         if path == "/v1/balance":
-            return self.send(200, {"btc_available": h.available, "btc_held": h.held, "usdt_available": "0"})
+            return self.send(200, h.funds(self.account()))
         if path == "/v1/withdrawals":
             return self.history(query)
         self.refuse(404, "not_found")
@@ -611,7 +617,7 @@ class Stub(http.server.BaseHTTPRequestHandler):
         if mainnet and not h.accept_mainnet:
             return self.refuse(400, "address")
         sats = int(decimal.Decimal(str(body.get("amount", "0"))) * 100_000_000)
-        if sats > int(h.available) and not h.accept_unfunded and not mainnet:
+        if sats > int(h.funds(self.account())["btc_available"]) and not h.accept_unfunded and not mainnet:
             return self.refuse(409, "insufficient")
         item = h.withdrawal(body, "requested")
         for n in range(h.newer_after_take):
@@ -827,6 +833,7 @@ def qr_check():
 
 
 SECRET = "JBSWY3DPEHPK3PXP"
+BTC_FAUCET_SATS, USDT_FAUCET_MICROS, LOT_SATS = 10_000_000, 10_000_000_000, 10_000
 SMOKE_NUMBERS = ["5.1", "5.2", "5.3", "5.4", "5.5", "5.6", "5.7", "5.9", "5.10", "5.11", "5.12", "5.13", "5.14", "5.15", "5.16", "5.17"]
 
 
@@ -834,7 +841,21 @@ class SmokeHost(StubHost):
     def __init__(self, **scenario):
         super().__init__(**scenario)
         self.invited, self.identities, self.sessions, self.flows, self.codes, self.orders = set(), {}, {}, {}, {}, []
+        self.balances = {}
         self.lock = threading.Lock()
+
+    def funds(self, account):
+        return dict(self.balances.setdefault(account, super().funds(account)))
+
+    def credit(self, account, asset, units):
+        held = self.balances.setdefault(account, super().funds(account))
+        held[f"{asset}_available"] = str(int(held[f"{asset}_available"]) + units)
+
+    def fill(self):
+        sell, buy = (next(o for o in self.orders if o["side"] == side) for side in ("sell", "buy"))
+        for order, sign in ((sell, -1), (buy, 1)):
+            self.credit(order["account"], "btc", sign * LOT_SATS)
+            self.credit(order["account"], "usdt", -sign * sell["price"] * LOT_SATS // 100)
 
     def flow(self, kind, email=None, fid=None):
         fid = fid or secrets.token_hex(16)
@@ -851,6 +872,10 @@ class SmokeHost(StubHost):
 
 
 class SmokeStub(Stub):
+    def account(self):
+        s = self.session()
+        return None if s is None else self.server.host.identities[s["email"]]["account"]
+
     def session(self):
         h = self.server.host
         cookie = re.search(r"ory_kratos_session=([0-9a-f]+)", self.headers.get("Cookie") or "")
@@ -936,8 +961,12 @@ class SmokeStub(Stub):
                 if body is None:
                     return
                 if path == "/v1/orders":
-                    h.orders.append(body)
+                    h.orders.append({**body, "account": self.account()})
+                    if len(h.orders) == 2:
+                        h.fill()
                     return self.send(200, {"reply": "accepted"})
+                h.credit(self.account(), "btc", BTC_FAUCET_SATS)
+                h.credit(self.account(), "usdt", USDT_FAUCET_MICROS)
                 return self.send(200, {})
         return super().do_POST()
 
