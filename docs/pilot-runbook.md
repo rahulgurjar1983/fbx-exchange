@@ -660,8 +660,10 @@ and end in `~/.config/fbx/pilot-rollout-<id>.jsonl`, and its `rollback` reads on
 10a. **W10, the rails relaunch** (spec 1zb section 16). Only before testers. Make the terms file
     with `deploy/aws/launch-terms.sh <key 1> <key 2>` (the owner's two operator public keys), then
     `deploy/aws/pilot-rollout.sh <id> W10 <commit>`. Gate: `PASS W10`: a format-2 launch with the
-    terms. Then spec 1zb's W5 again, W6 to W10, W10a and W10b (its section 16.3) before step 11.
-    A stop at any step after 11 leaves the lifespan at `2m`: run step 13 before you leave the host.
+    terms. Then spec 1zb's W5 again, W6, W7a, W7 to W10, W10a, W10b, W10c and W11 (its section
+    16.3) before step 11. From W6 on, every play in steps 11 to 13 passes `custody_leaf_keys=…
+    operator_leaf_keys=…`, or the listeners go. A stop after step 11 leaves the lifespan at `2m`:
+    run step 13 before you leave the host.
 11. **Expiry run, before testers.** `deploy/aws/pilot-play.sh <commit> session_lifespan=2m`, then
     `python3 -I check/pilot_smoke.py https://pilot.fbatchex.com --lifespan 2m`. Gate: sixteen `PASS`
     lines, exit 0. 5.14-5.17 (spec 1zc section 9) check `/v1/rails` and the host's
