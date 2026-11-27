@@ -83,13 +83,16 @@ def judge(data, kernel, mount, start, end):
                 continue
             if stamp.get("interval") != INTERVAL_S:
                 problems.append(f"sample {i} has interval {stamp.get('interval')} s, not sadc's {INTERVAL_S} s")
-            times.append(datetime.strptime(f"{stamp['date']} {stamp['time']}", "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc).timestamp())
+            when = datetime.strptime(f"{stamp['date']} {stamp['time']}", "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc).timestamp()
+            times.append(when)
             avail = s["memory"]["avail"]
             low = avail if low is None else min(low, avail)
             if avail < FLOOR_KIB:
                 problems.append(f"sample {i} at {stamp['time']}Z has MemAvailable {avail} kB, under {FLOOR_KIB} kB (300 MiB)")
             if s["swap-pages"]["pswpin"] > 0:
                 problems.append(f"sample {i} at {stamp['time']}Z has a swap-in ({s['swap-pages']['pswpin']} pages/s)")
+            if when < start:
+                continue
             fs = [f for f in s.get("filesystems") or [] if f.get("mountpoint") == mount]
             if len(fs) != 1:
                 problems.append(f"sample {i} at {stamp['time']}Z holds {len(fs)} entries for {mount}, not one")
@@ -98,8 +101,8 @@ def judge(data, kernel, mount, start, end):
         except (KeyError, TypeError, ValueError) as e:
             problems.append(f"sample {i} lacks a field: {type(e).__name__} {e} (memory.avail, swap-pages.pswpin, filesystems, timestamp)")
     gaps = [(b - a, a) for a, b in zip(times, times[1:]) if b - a > GAP_S or b <= a]
-    for size, start in gaps[:3]:
-        problems.append(f"a gap of {int(size)} s between samples from {datetime.fromtimestamp(start, timezone.utc):%H:%M:%S}Z, over {GAP_S} s")
+    for size, since in gaps[:3]:
+        problems.append(f"a gap of {int(size)} s between samples from {datetime.fromtimestamp(since, timezone.utc):%H:%M:%S}Z, over {GAP_S} s")
     if last_used is not None and last_used > FULL_PERCENT:
         problems.append(f"{mount} is {last_used}% used in the last sample, over {FULL_PERCENT:g}%")
     problems += coverage(times, kernel, start, end)
@@ -111,7 +114,7 @@ def judge(data, kernel, mount, start, end):
     if times:
         summary = (f"{len(samples)} samples every {INTERVAL_S} s from {stamp_of(times[0])} to {stamp_of(times[-1])}, covering the sync "
                    f"{stamp_of(start)} to {stamp_of(end)} and the hour after, the kernel log over the same span, no gap over {GAP_S} s, MemAvailable at least {low} kB, no swap-in, "
-                   f"{mount} {last_used}% used at the end, no OOM line in the kernel log")
+                   f"{mount} in every sample from {stamp_of(start)} and {last_used}% used at the end, no OOM line in the kernel log")
     return problems, summary
 
 
