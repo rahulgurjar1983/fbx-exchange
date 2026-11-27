@@ -488,6 +488,19 @@ def smoke(pilot, run, phase, lifespan, skip_cleanup):
             user["client"] = c
         check("5.4", "users_enrol_totp_and_sign_in_with_password_and_totp", problems)
 
+        try:
+            terms = json.loads(pilot.ssh(f"sudo -n cat {TERMS_FILE}").stdout)
+        except ValueError:
+            terms = {}
+        holder = users[a].get("client")
+        if holder is None:
+            for number, name in FUNDS_CHECKS:
+                check(number, name, ["5.4 left no session for a"])
+        else:
+            check(*FUNDS_CHECKS[0], rails_problems(holder, pilot.origin, terms))
+            check(*FUNDS_CHECKS[1], address_problems(holder, pilot.origin))
+            check(*FUNDS_CHECKS[2], withdrawal_problems(holder, pilot.origin))
+
         problems = []
         if all("client" in u for u in users.values()):
             for user in users.values():
@@ -599,18 +612,6 @@ def smoke(pilot, run, phase, lifespan, skip_cleanup):
             problems = [] if status != 404 else ["the faucet route is absent under certification"]
         check("5.13", "faucet_route_follows_the_phase", problems)
 
-        try:
-            terms = json.loads(pilot.ssh(f"sudo -n cat {TERMS_FILE}").stdout)
-        except ValueError:
-            terms = {}
-        holder = users[a].get("client")
-        if holder is None:
-            for number, name in FUNDS_CHECKS:
-                check(number, name, ["5.4 left no session for a"])
-        else:
-            check(*FUNDS_CHECKS[0], rails_problems(holder, pilot.origin, terms))
-            check(*FUNDS_CHECKS[1], address_problems(holder, pilot.origin))
-            check(*FUNDS_CHECKS[2], withdrawal_problems(holder, pilot.origin))
         check("5.17", "the_page_serves_the_pinned_qr_file_under_the_same_csp", qr_problems(pilot.origin))
     finally:
         for user in users.values():
