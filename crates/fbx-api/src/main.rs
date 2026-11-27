@@ -114,6 +114,9 @@ use fbx_api::http::{
 };
 use fbx_api::keys::{Fence, Keys, MasterKey, Scope};
 use fbx_api::launch_terms;
+#[cfg(test)]
+use fbx_api::retention::RetentionRefused;
+use fbx_api::retention::{PRODUCTION_RETENTION_DAYS, Retention, environment_named, retention_for};
 use fbx_api::signing::hex;
 use fbx_api::{
     BackupSource, COINBASE_BOOK, ChronyError, Clock, ClockHealth, Coinbase, FeedError, FixedFeed,
@@ -138,7 +141,6 @@ const FEED_EVERY: Duration = fbx_budget::FEED_EVERY;
 const LAUNCH_WAIT_LOG: Duration = fbx_budget::TRUST_WAIT_LOG;
 const CHECK_FEED_NOT_USABLE: u8 = 2;
 const CHECK_FEED_NO_QUOTE: u8 = 3;
-const PRODUCTION_RETENTION_DAYS: i32 = 2557;
 const CHECK_RECORDS_SETUP: u8 = 2;
 const LAUNCH_TERMS_REFUSED: u8 = 2;
 
@@ -349,68 +351,7 @@ fn kratos() -> Result<Option<(Kratos, SessionConfig)>, String> {
 }
 
 fn environment() -> Result<String, String> {
-    let value = required("FBX_ENVIRONMENT")?;
-    if !["local", "certification", "production"].contains(&value.as_str()) {
-        return Err(format!(
-            "FBX_ENVIRONMENT must be local, certification or production, not {value:?}"
-        ));
-    }
-    Ok(value)
-}
-
-/// The records retention `FBX_RETENTION_DAYS` gives: the default `install` sets on the bucket and
-/// the lock the writer puts on each segment and snapshot (spec 1n, "Retention per phase").
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Retention {
-    bucket_days: i32,
-    record: Duration,
-}
-
-/// Why `FBX_RETENTION_DAYS` stops `install` or the server at start.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum RetentionRefused {
-    NotANumber(String),
-    BelowOneDay,
-    NotProduction(i32),
-}
-
-impl std::fmt::Display for RetentionRefused {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::NotANumber(value) => write!(f, "FBX_RETENTION_DAYS is not a number: {value:?}"),
-            Self::BelowOneDay => f.write_str("FBX_RETENTION_DAYS must be at least 1"),
-            Self::NotProduction(days) => write!(
-                f,
-                "FBX_RETENTION_DAYS must be {PRODUCTION_RETENTION_DAYS} in production, not {days}: \
-                 the bucket keeps that default and each record is locked for RECORD_RETENTION, \
-                 {} days (spec 1 Records 3, spec 1n)",
-                fbx_budget::RECORD_RETENTION.as_secs() / fbx_budget::RETENTION_DAY.as_secs()
-            ),
-        }
-    }
-}
-
-fn retention_for(environment: &str, value: &str) -> Result<Retention, RetentionRefused> {
-    let days: i32 = value
-        .parse()
-        .map_err(|_e| RetentionRefused::NotANumber(value.to_owned()))?;
-    let count = u32::try_from(days)
-        .ok()
-        .filter(|d| *d >= 1)
-        .ok_or(RetentionRefused::BelowOneDay)?;
-    if environment == "production" {
-        if days != PRODUCTION_RETENTION_DAYS {
-            return Err(RetentionRefused::NotProduction(days));
-        }
-        return Ok(Retention {
-            bucket_days: days,
-            record: fbx_budget::RECORD_RETENTION,
-        });
-    }
-    Ok(Retention {
-        bucket_days: days,
-        record: fbx_budget::RETENTION_DAY.saturating_mul(count),
-    })
+    environment_named(required("FBX_ENVIRONMENT")?)
 }
 
 fn retention(environment: &str) -> Result<Retention, String> {

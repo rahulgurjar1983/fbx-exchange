@@ -6,9 +6,10 @@
 //!
 //! `fbx-recover-at --at <seq> --generation <32 hex> [--verified <gen>:<seq>:<hash>]` reads
 //! `FBX_JOURNAL_URL`, `FBX_ADMIN_URL`, `FBX_BUCKET`, `FBX_BACKUP_POSITION` (`verifier`, the
-//! default, or `primary`), `FBX_RETENTION_DAYS` (the retention a certification or local
-//! exchange locks each record for, which the walk of the bucket checks; at least 1),
-//! `FBX_S3_PATH_STYLE` and the AWS SDK's own settings, as `fbx-exchange` reads them. It refuses two URLs that name different databases. Under the writer lease it
+//! default, or `primary`), `FBX_ENVIRONMENT` and `FBX_RETENTION_DAYS` (the span the walk of the
+//! bucket checks each record's lock for, through `fbx_api::retention::retention_for` as install
+//! and the server read it: `RECORD_RETENTION` in production, which refuses any value but 2557
+//! before it connects, else the days given), `FBX_S3_PATH_STYLE` and the AWS SDK's own settings, as `fbx-exchange` reads them. It refuses two URLs that name different databases. Under the writer lease it
 //! finds the floor the exchange's own `verified_run` would answer, checks the cut against the segments the bucket holds, and in one transaction deletes
 //! the journal and segment rows past the cut and appends the recovery record of a new
 //! generation. It prints one JSON line on standard output and exits 0 when the recovery is
@@ -25,6 +26,7 @@ use std::time::Duration;
 
 use aws_config::BehaviorVersion;
 use fbx_api::recover_at::orphans;
+use fbx_api::retention::{environment_named, retention_for};
 use fbx_api::{BackupPosition, VerifiedRun};
 use fbx_io::{Archiver, IoError, JournalDb, SegmentStore, is_mainnet};
 use fbx_journal::{
@@ -156,16 +158,10 @@ fn required(name: &str) -> Result<String, Failure> {
 }
 
 fn retention() -> Result<Duration, Failure> {
-    let days = required("FBX_RETENTION_DAYS")?;
-    days.parse::<u32>()
-        .ok()
-        .filter(|d| *d >= 1)
-        .map(|d| fbx_budget::RETENTION_DAY.saturating_mul(d))
-        .ok_or_else(|| {
-            refused(format!(
-                "FBX_RETENTION_DAYS must be at least 1, a whole number of days, not {days:?}"
-            ))
-        })
+    let environment = environment_named(required("FBX_ENVIRONMENT")?).map_err(refused)?;
+    retention_for(&environment, &required("FBX_RETENTION_DAYS")?)
+        .map(|r| r.record)
+        .map_err(|e| refused(e.to_string()))
 }
 
 fn generation_arg(name: &str, text: &str) -> Result<Generation, Failure> {
