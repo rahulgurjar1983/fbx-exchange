@@ -16,6 +16,10 @@ services:
     depends_on:
       page-feed: { condition: service_healthy }
 
+  mailpit:
+    environment:
+      MP_USE_MESSAGE_DATES: "true"
+
   page-feed:
     image: fbx-page-test:${FBX_TAG:-local}
     build:
