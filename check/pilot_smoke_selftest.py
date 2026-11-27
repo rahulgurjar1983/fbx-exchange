@@ -475,6 +475,7 @@ TERMS = {"limits": {"BTC": {"ceiling": "2100000000000000", "day": "50000", "exch
 TESTNET4_RAIL = {"account_day_limit": "0.0005", "asset": "BTC", "exchange_day_limit": "0.0005", "minimum": "0.0001", "network": "bitcoin-testnet4"}
 REGTEST_RAIL = {**TESTNET4_RAIL, "network": "bitcoin-regtest"}
 SEPOLIA_RAIL = {"account_day_limit": "50", "asset": "USDT", "exchange_day_limit": "50", "minimum": "1", "network": "ethereum-sepolia"}
+TERMS_FILE = "/opt/fbx/state/secrets/launch-terms.json"
 STATES = ("requested", "sending", "in_flight", "completed", "cancelled", "failed")
 
 
@@ -842,6 +843,9 @@ class SmokeHost(StubHost):
         super().__init__(**scenario)
         self.invited, self.identities, self.sessions, self.flows, self.codes, self.orders = set(), {}, {}, {}, {}, []
         self.balances = {}
+        self.terms_missing = scenario.get("terms_missing", False)
+        self.ssh_down_at = scenario.get("ssh_down_at")
+        self.down = False
         self.lock = threading.Lock()
 
     def funds(self, account):
@@ -978,8 +982,9 @@ class SmokeStub(Stub):
 
 
 class FakePilot:
-    def __init__(self, origin, host):
+    def __init__(self, m, origin, host):
         self.origin, self.auth, self.ip, self.mail_bucket, self.host, self.mails = origin, origin + "/auth", "192.0.2.1", "stub", host, 0
+        self.m, self.config = m, Path("/nonexistent/fbx-config")
 
     def tf(self, *args):
         return "i-0123456789abcdef0\n"
@@ -992,7 +997,21 @@ class FakePilot:
         raise RuntimeError(f"aws {' '.join(args[:2])} is not on the stub")
 
     def ssh(self, command, check=True):
+        rc, out, err = self.answer(command)
+        saved = self.m.subprocess
+        self.m.subprocess = types.SimpleNamespace(run=lambda argv, **kw: subprocess.CompletedProcess(argv, rc, out, err))
+        try:
+            return self.m.Pilot.ssh(self, command, check)
+        finally:
+            self.m.subprocess = saved
+
+    def answer(self, command):
         h, words = self.host, command.split()
+        h.down = h.down or (h.ssh_down_at is not None and h.ssh_down_at in command)
+        if h.down:
+            return 255, "", f"ssh: connect to host {self.ip} port 22: Connection timed out\r\n"
+        if "launch-terms.json" in command and h.terms_missing:
+            return 1, "", f"cat: {TERMS_FILE}: No such file or directory\n"
         if "pilot-smoke-invite.sh" in command:
             h.invited |= {f"smoke-{words[-1]}-{side}@{DOMAIN}" for side in "ab"}
             out = ""
@@ -1017,7 +1036,7 @@ class FakePilot:
             out = ""
         else:
             raise RuntimeError(f"the stub host has no answer for {words[:3]}")
-        return subprocess.CompletedProcess(command, 0, out, "")
+        return 0, out, ""
 
     def code(self, address, since, seen=()):
         self.mails += 1
@@ -1045,7 +1064,7 @@ def smoke_run_check():
         with stub(SmokeStub, SmokeHost(**scenario)) as (origin, host):
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
-                exit_code = m.run_smoke(FakePilot(origin, host), "20261125t000000z-0123abcd", "certification", "24h", False)
+                exit_code = m.run_smoke(FakePilot(m, origin, host), "20261125t000000z-0123abcd", "certification", "24h", False)
         lines = [re.match(r"(PASS|FAIL) (5\.[0-9]+) ", l) for l in out.getvalue().splitlines()]
         seen = [(l.group(2), l.group(1)) for l in lines if l]
         failed = sorted({n for n, verdict in seen if verdict == "FAIL"}, key=SMOKE_NUMBERS.index)
@@ -1058,8 +1077,50 @@ def smoke_run_check():
     check(number, name, problems)
 
 
+def smoke_run(m, scenario):
+    with stub(SmokeStub, SmokeHost(**scenario)) as (origin, host):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            exit_code = m.run_smoke(FakePilot(m, origin, host), "20261125t000000z-0123abcd", "certification", "24h", False)
+    lines = out.getvalue().splitlines()
+    numbered = [(hit.group(2), hit.group(1), line) for line in lines for hit in [re.match(r"(PASS|FAIL) (5\.[0-9]+) ", line)] if hit]
+    return exit_code, lines, numbered
+
+
+def smoke_run_terms_check():
+    number, name = "5.0o", "smoke_run_fails_5_14_alone_on_a_missing_terms_file_and_stops_the_run_only_when_ssh_cannot_reach_the_host"
+    m = funds_module(number, name, "run_smoke")
+    if m is None:
+        return
+    m.socket = types.SimpleNamespace(create_connection=refused)
+    m.try_host.coinbase_ticks = lambda: 9_000_000
+    m.k.step_after = lambda after: int(after) + 1
+    problems = []
+    exit_code, lines, numbered = smoke_run(m, {"terms_missing": True})
+    failed = [n for n, verdict, _ in numbered if verdict == "FAIL"]
+    stops = [l for l in lines if l.startswith("FAIL: ")]
+    if sorted(n for n, _, _ in numbered) != sorted(SMOKE_NUMBERS):
+        problems.append(f"with no terms file the run printed {[n for n, _, _ in numbered]}, not each of the sixteen once: {stops}")
+    if failed != ["5.14"] or exit_code != 1:
+        problems.append(f"with no terms file the run failed {failed} and exited {exit_code}, not 5.14 alone and 1")
+    named = [l for n, verdict, l in numbered if n == "5.14" and verdict == "FAIL"]
+    if not named or TERMS_FILE not in named[0] or "No such file or directory" not in named[0]:
+        problems.append(f"with no terms file 5.14 printed {named}, not a FAIL naming {TERMS_FILE} and the cat error")
+    if stops:
+        problems.append(f"with no terms file the run printed the whole-run stop {stops}")
+    exit_code, lines, numbered = smoke_run(m, {"ssh_down_at": "launch-terms.json"})
+    stops = [l for l in lines if l.startswith("FAIL: ")]
+    if numbered != [(n, "PASS", l) for n, _, l in numbered] or [n for n, _, _ in numbered] != SMOKE_NUMBERS[:4] or exit_code != 1:
+        problems.append(f"with SSH gone at the terms read the run printed {[(n, v) for n, v, _ in numbered]} and exited {exit_code}, "
+                        f"not 5.1 to 5.4 passed, nothing after and 1")
+    if len(stops) != 1 or not stops[0].startswith("FAIL: ssh could not reach the host 192.0.2.1") or TERMS_FILE in stops[0]:
+        problems.append(f"with SSH gone the run printed {stops}, not one stop line saying ssh could not reach the host")
+    check(number, name, problems)
+
+
 CHECKS = [derivation_steps, derivation_file, key_script, run_ids_and_addresses, parsing, scripts_refuse, cleanup_allow_list,
-          play_ships_scripts, rails_check, address_check, withdrawal_check, qr_check, smoke_run_check]
+          play_ships_scripts, rails_check, address_check, withdrawal_check, qr_check, smoke_run_check,
+          smoke_run_terms_check]
 
 def main():
     for tool in ("openssl", "bash"):
