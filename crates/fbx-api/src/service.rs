@@ -96,6 +96,30 @@ fn custody_failure(error: &WriterError) -> CustodyError {
     }
 }
 
+#[derive(Clone)]
+struct Report(Arc<dyn Fn(&str) + Send + Sync>);
+
+impl std::fmt::Debug for Report {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Report")
+    }
+}
+
+fn report_change(
+    report: &(dyn Fn(&str) + Send + Sync),
+    what: &str,
+    before: Option<&str>,
+    now: Option<&str>,
+) {
+    match (before, now) {
+        (_, Some(error)) if before != Some(error) => {
+            report(&format!("records {what} failed: {error}"));
+        }
+        (Some(_), None) => report(&format!("records {what} works again")),
+        _ => {}
+    }
+}
+
 /// What the on-call needs to see: the last archive and snapshot failures, each cleared by the
 /// next success (spec 1 Records 3).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -232,6 +256,7 @@ pub struct Service<C, F> {
     next_seal: Option<u64>,
     spans: Vec<Span>,
     status: Status,
+    report: Report,
     next_snapshot: Option<u64>,
     snapshot_retry: Option<Duration>,
     next_sample: Option<Duration>,
@@ -308,6 +333,7 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
             next_seal,
             spans: Vec::new(),
             status: Status::default(),
+            report: Report(Arc::new(|line: &str| eprintln!("fbx-exchange: {line}"))),
             next_snapshot: None,
             snapshot_retry: None,
             next_sample: None,
@@ -1460,6 +1486,13 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
         self.status.clone()
     }
 
+    /// Sends each status line to `report` instead of stderr: a failing archive or snapshot once
+    /// when it starts failing or its error changes, with the error, and once when it works again
+    /// (spec 1n).
+    pub fn set_report(&mut self, report: impl Fn(&str) + Send + Sync + 'static) {
+        self.report = Report(Arc::new(report));
+    }
+
     /// Checks that `rail` is one of the journal's rails: a request names only those (record
     /// format 2, section 4, "Rail id"; spec 1o section 3, "Shape"). A journal with no rails, a
     /// format-1 one or a format-2 one whose `rails` is empty (the local faucet journal), has no
@@ -1902,14 +1935,14 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
         match self.writer.snapshot(at).await {
             Ok(_) => {
                 self.wrote();
-                self.status.snapshot_error = None;
+                self.note_snapshot(None);
                 self.snapshot_retry = None;
                 self.next_snapshot = Some(next_multiple(now, snapshot_every()));
                 Ok(())
             }
             Err(e) if self.writer.is_stopped() => Err(e),
             Err(e) => {
-                self.status.snapshot_error = Some(e.to_string());
+                self.note_snapshot(Some(e.to_string()));
                 self.snapshot_retry = r.mono.checked_add(SNAPSHOT_RETRY);
                 Ok(())
             }
@@ -1932,14 +1965,34 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
         match result {
             Err(e) if self.writer.is_stopped() => Err(e),
             Err(e) => {
-                self.status.archive_error = Some(e.to_string());
+                self.note_archive(Some(e.to_string()));
                 Ok(())
             }
             Ok(_) => {
-                self.status.archive_error = None;
+                self.note_archive(None);
                 Ok(())
             }
         }
+    }
+
+    fn note_archive(&mut self, now: Option<String>) {
+        report_change(
+            &*self.report.0,
+            "archive",
+            self.status.archive_error.as_deref(),
+            now.as_deref(),
+        );
+        self.status.archive_error = now;
+    }
+
+    fn note_snapshot(&mut self, now: Option<String>) {
+        report_change(
+            &*self.report.0,
+            "snapshot",
+            self.status.snapshot_error.as_deref(),
+            now.as_deref(),
+        );
+        self.status.snapshot_error = now;
     }
 
     fn archived(&mut self, done: u64) {
