@@ -1750,8 +1750,15 @@ fn balance(asset: Asset, available: i128) -> Body {
 }
 
 /// A format-2 journal of 2,500 clock samples, then balances of two accounts in BTC and USDT,
-/// interleaved, each sample's `error_ns` its sequence number.
+/// interleaved, each sample's `error_ns` its sequence number. The writer that appends it holds
+/// the lease as the server's writer does: it renews the lease before each chunk it commits.
 async fn restore_journal(db: &Db) -> (JournalDb, Vec<Record>) {
+    restore_journal_on_a_slow_box(db, Duration::ZERO).await
+}
+
+/// [`restore_journal`] with the lease clock moved on by `between` after each chunk, as a slow,
+/// busy box spends time between the chunks.
+async fn restore_journal_on_a_slow_box(db: &Db, between: Duration) -> (JournalDb, Vec<Record>) {
     let (mut chain, launch) =
         Chain::launch_format_2(G1, UtcMicros::new(T0), 2, custody()).expect("launch");
     let mut all = vec![launch];
@@ -1786,11 +1793,31 @@ async fn restore_journal(db: &Db) -> (JournalDb, Vec<Record>) {
                 .expect("a balance"),
         );
     }
-    let mut w = writer(db, "w", SHORT).await;
+    let mut w = writer(db, "w", MAX_LEASE).await;
     for chunk in all.chunks(500) {
+        w.renew()
+            .await
+            .expect("renewed before each chunk, as the writer checks its lease before a commit");
         w.append(chunk).await.expect("appended");
+        if !between.is_zero() {
+            advance_lease_clock(&db.admin_url, between).await;
+        }
     }
     (w, all)
+}
+
+#[tokio::test]
+async fn the_restore_journal_is_written_whole_however_long_the_box_takes_between_chunks() {
+    let db = fresh().await;
+    let (mut w, all) = restore_journal_on_a_slow_box(&db, MAX_LEASE / 2).await;
+    assert_eq!(
+        w.tail().await.expect("tail").map(|c| c.position.seq()),
+        all.last().map(|r| r.position.seq()),
+        "every chunk appended"
+    );
+    w.renew()
+        .await
+        .expect("the setup's writer still holds its lease");
 }
 
 fn seqs(records: &[Record]) -> Vec<u64> {
