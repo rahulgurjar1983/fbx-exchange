@@ -228,6 +228,7 @@ def run(out):
         crashes = base / "crashes" / stamp
         if crashes.exists():
             raise Hard(f"{crashes} exists already: each run keeps its own crashes")
+        repair(corpus)
         corpus.mkdir(parents=True, exist_ok=True)
         (crashes / "work").mkdir(parents=True)
         log = open(crashes / "work" / "fuzz.log", "w")
@@ -280,6 +281,50 @@ def run(out):
     return outcome
 
 
+def repair(corpus):
+    prev = corpus.with_name("corpus.prev")
+    if not corpus.exists() and prev.is_dir():
+        prev.rename(corpus)
+    if corpus.is_dir():
+        shutil.rmtree(prev, ignore_errors=True)
+    shutil.rmtree(corpus.with_name("corpus.next"), ignore_errors=True)
+
+
+def minimise_corpus(corpus, target, deadline):
+    repair(corpus)
+    nxt = corpus.with_name("corpus.next")
+    prev = corpus.with_name("corpus.prev")
+    nxt.mkdir()
+    why = None
+    r = cargo_within(fuzz_args("run", target, str(nxt), str(corpus), "--", "-merge=1", *LIMITS), left(deadline), quiet=True)
+    if r.returncode != 0:
+        why = f"the merge exited {r.returncode}" if r.returncode is not None else f"the merge ran past the {CMIN_SECONDS} s budget"
+    elif not any(nxt.iterdir()):
+        why = "the merge wrote no file"
+    else:
+        found = sorted(str(x) for x in (REGRESSIONS / target).glob("*") if x.is_file())
+        if found:
+            r = cargo_within(fuzz_args("run", target, *found, "--", *LIMITS), left(deadline), quiet=True)
+            if r.returncode != 0:
+                why = f"a regression input does not replay clean (exit {r.returncode})"
+        if why is None:
+            r = cargo_within(fuzz_args("run", target, str(nxt), "--", "-runs=0", *LIMITS), left(deadline), quiet=True)
+            if r.returncode != 0:
+                why = f"the merged corpus does not replay clean (exit {r.returncode})"
+    if why is None:
+        corpus.rename(prev)
+        try:
+            nxt.rename(corpus)
+        except OSError as e:
+            prev.rename(corpus)
+            why = f"the swap failed ({e.strerror})"
+    if why is not None:
+        shutil.rmtree(nxt, ignore_errors=True)
+        return [f"{target} corpus not minimised: {why}; the corpus is kept"]
+    shutil.rmtree(prev)
+    return []
+
+
 def minimise(out):
     daily_audit.need_main()
     home = need_home()
@@ -287,9 +332,7 @@ def minimise(out):
     o = load_outcome(Path(out).read_text())
     failed = list(o["failures"])
     for target in TARGETS:
-        r = cargo_within(fuzz_args("cmin", target, str(home / "journal" / target / "corpus"), "--", *LIMITS), CMIN_SECONDS, quiet=True)
-        if r.returncode != 0:
-            failed.append(f"{target} corpus minimisation (exit {r.returncode})" if r.returncode is not None else f"{target} corpus minimisation past its {CMIN_SECONDS} s budget")
+        failed += minimise_corpus(home / "journal" / target / "corpus", target, time.monotonic() + CMIN_SECONDS)
     seen = set()
     end = time.monotonic() + TMIN_FILES * TMIN_SECONDS
     for c in o["crashes"]:

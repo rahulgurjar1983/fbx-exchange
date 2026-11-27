@@ -207,6 +207,8 @@ jobs:
         run: cargo "+$FUZZ_NIGHTLY" install cargo-fuzz --version "$CARGO_FUZZ_VERSION" --locked
       - name: the journal fuzz targets build, replay their regression inputs and run seeded (plan 1zf)
         run: python3 -I check/fuzz_journal.py smoke
+      - name: the corpus is minimised beside itself on another filesystem, with the real cargo-fuzz (plan 1zf)
+        run: python3 -I check/fuzz_journal_selftest.py real
       - name: remove what this run started, even when it was cancelled (spec 1f)
         if: always()
         run: check/ci_cleanup.sh
