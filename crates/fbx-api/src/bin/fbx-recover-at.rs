@@ -6,8 +6,10 @@
 //!
 //! `fbx-recover-at --at <seq> --generation <32 hex> [--verified <gen>:<seq>:<hash>]` reads
 //! `FBX_JOURNAL_URL`, `FBX_ADMIN_URL`, `FBX_BUCKET`, `FBX_BACKUP_POSITION` (`verifier`, the
-//! default, or `primary`), `FBX_S3_PATH_STYLE` and the AWS SDK's own settings, as `fbx-exchange`
-//! reads them. It refuses two URLs that name different databases. Under the writer lease it
+//! default, or `primary`), `FBX_ENVIRONMENT` and `FBX_RETENTION_DAYS` (the span the walk of the
+//! bucket checks each record's lock for, through `fbx_api::retention::retention_for` as install
+//! and the server read it: `RECORD_RETENTION` in production, which refuses any value but 2557
+//! before it connects, else the days given), `FBX_S3_PATH_STYLE` and the AWS SDK's own settings, as `fbx-exchange` reads them. It refuses two URLs that name different databases. Under the writer lease it
 //! finds the floor the exchange's own `verified_run` would answer, checks the cut against the segments the bucket holds, and in one transaction deletes
 //! the journal and segment rows past the cut and appends the recovery record of a new
 //! generation. It prints one JSON line on standard output and exits 0 when the recovery is
@@ -24,6 +26,7 @@ use std::time::Duration;
 
 use aws_config::BehaviorVersion;
 use fbx_api::recover_at::orphans;
+use fbx_api::retention::{environment_named, retention_for};
 use fbx_api::{BackupPosition, VerifiedRun};
 use fbx_io::{Archiver, IoError, JournalDb, SegmentStore, is_mainnet};
 use fbx_journal::{
@@ -132,6 +135,7 @@ struct Settings {
     journal_url: String,
     admin_url: String,
     bucket: String,
+    retention: Duration,
     path_style: bool,
     bound: Duration,
     at: u64,
@@ -151,6 +155,13 @@ fn setting(name: &str) -> Result<Option<String>, Failure> {
 
 fn required(name: &str) -> Result<String, Failure> {
     setting(name)?.ok_or_else(|| refused(format!("{name} must be set")))
+}
+
+fn retention() -> Result<Duration, Failure> {
+    let environment = environment_named(required("FBX_ENVIRONMENT")?).map_err(refused)?;
+    retention_for(&environment, &required("FBX_RETENTION_DAYS")?)
+        .map(|r| r.record)
+        .map_err(|e| refused(e.to_string()))
 }
 
 fn generation_arg(name: &str, text: &str) -> Result<Generation, Failure> {
@@ -183,6 +194,7 @@ impl Settings {
         let journal_url = required("FBX_JOURNAL_URL")?;
         let admin_url = required("FBX_ADMIN_URL")?;
         let bucket = required("FBX_BUCKET")?;
+        let retention = retention()?;
         let path_style = match setting("FBX_S3_PATH_STYLE")?.as_deref() {
             None | Some("0") => false,
             Some("1") => true,
@@ -265,6 +277,7 @@ impl Settings {
             journal_url,
             admin_url,
             bucket,
+            retention,
             path_style,
             bound,
             at,
@@ -497,7 +510,8 @@ async fn run() -> Result<Report, Failure> {
         ));
     }
     let store = SegmentStore::new(s3_client(s.path_style).await, &s.bucket)
-        .with_body_limit(fbx_budget::bucket_attempt(BUCKET_LEASE));
+        .with_body_limit(fbx_budget::bucket_attempt(BUCKET_LEASE))
+        .with_retention(s.retention);
     let mut db = match JournalDb::connect(&s.journal_url, HOLDER, LEASE).await {
         Ok(db) => db,
         Err(e) if e.is_held() => {

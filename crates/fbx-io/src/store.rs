@@ -30,6 +30,7 @@ pub struct SegmentStore {
     body_limit: Option<std::time::Duration>,
     trace: Option<Trace>,
     clock: fn() -> UtcMicros,
+    retention: std::time::Duration,
 }
 
 impl SegmentStore {
@@ -42,7 +43,17 @@ impl SegmentStore {
             body_limit: None,
             trace: None,
             clock: system_now,
+            retention: fbx_budget::RECORD_RETENTION,
         }
+    }
+
+    /// The same store, locking each put for `retention` instead of `RECORD_RETENTION` and
+    /// confirming an existing object against it: the configured retention of a certification or
+    /// local stack (spec 1n, "Retention per phase"). Production keeps `RECORD_RETENTION`.
+    #[must_use]
+    pub const fn with_retention(mut self, retention: std::time::Duration) -> Self {
+        self.retention = retention;
+        self
     }
 
     /// The same store, reading the time of each put from `clock` instead of the system clock.
@@ -81,9 +92,10 @@ impl SegmentStore {
         self
     }
 
-    /// Creates the segment with compliance retention until `RECORD_RETENTION` after the later of
-    /// its last record and now, or confirms identical bytes retained at least until
-    /// `RECORD_RETENTION` after its last record.
+    /// Creates the segment with compliance retention until the store's retention
+    /// (`RECORD_RETENTION` unless [`SegmentStore::with_retention`] gives another) after the later
+    /// of its last record and now, or confirms identical bytes retained at least until that
+    /// retention after its last record.
     ///
     /// # Errors
     ///
@@ -150,8 +162,8 @@ impl SegmentStore {
     }
 
     async fn put_once(&self, key: &str, bytes: &[u8], last: UtcMicros) -> Result<Put, IoError> {
-        let seconds = retention_deadline(last)?;
-        let requested = retention_deadline(last.max((self.clock)()))?;
+        let seconds = retention_deadline(last, self.retention)?;
+        let requested = retention_deadline(last.max((self.clock)()), self.retention)?;
         let deadline = aws_sdk_s3::primitives::DateTime::from_secs(requested);
         let sent = self
             .client
@@ -194,7 +206,7 @@ impl SegmentStore {
         let key = segment.key().to_string();
         let records = Segment::parse(&segment.key(), segment.bytes())?;
         let last = records.last().ok_or(IoError::invalid("empty segment"))?;
-        let seconds = retention_deadline(last.time)?;
+        let seconds = retention_deadline(last.time, self.retention)?;
         match Box::pin(self.get_with_retention(&key)).await? {
             Some((bytes, mode, until)) if bytes == segment.bytes() => {
                 if mode != Some(ObjectLockMode::Compliance)
@@ -309,12 +321,10 @@ fn system_now() -> UtcMicros {
     UtcMicros::new(micros)
 }
 
-fn retention_deadline(last: UtcMicros) -> Result<i64, IoError> {
+fn retention_deadline(last: UtcMicros, retention: std::time::Duration) -> Result<i64, IoError> {
     let micros = last
         .get()
-        .checked_add(
-            u64::try_from(fbx_budget::RECORD_RETENTION.as_micros()).map_err(IoError::storage)?,
-        )
+        .checked_add(u64::try_from(retention.as_micros()).map_err(IoError::storage)?)
         .ok_or(IoError::invalid("retention deadline overflow"))?;
     let seconds = micros
         .checked_add(999_999)
