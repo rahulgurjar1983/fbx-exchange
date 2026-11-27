@@ -1,5 +1,6 @@
 import json
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -49,6 +50,16 @@ if args[:2] in (["fuzz", "run"], ["fuzz", "cmin"], ["fuzz", "tmin"]):
     target = args[6]
     crash = os.environ.get("FAKE_CRASH_TARGET")
     if args[1] == "cmin":
+        sys.exit(0)
+    if args[1] == "run" and "-merge=1" in args:
+        if os.environ.get("FAKE_MERGE_EXIT"):
+            sys.exit(int(os.environ["FAKE_MERGE_EXIT"]))
+        if not os.environ.get("FAKE_MERGE_EMPTY"):
+            Path(args[7], "merged").write_text("merged")
+        sys.exit(0)
+    if args[1] == "run" and "-runs=0" in args:
+        sys.exit(int(os.environ.get("FAKE_NEXT_REPLAY_EXIT", "0")))
+    if args[1] == "run" and "/fuzz/regressions/" in args[7]:
         sys.exit(0)
     if args[1] == "tmin":
         out = next(a.split("=", 1)[1] for a in args if a.startswith("-exact_artifact_path="))
@@ -153,6 +164,49 @@ def crash(target="record_line", kind="panic", sig="0123456789ab", minimised=True
 
 def outcome(*crashes, failures=()):
     return json.dumps({"commit": SHA, "toolchain": fuzz_journal.NIGHTLY, "cargo_fuzz": fuzz_journal.CARGO_FUZZ, "crashes": list(crashes), "failures": list(failures), "unreplayed": []})
+
+
+def corpora(home):
+    return {t: sorted(p.name for p in (home / "journal" / t / "corpus").glob("*")) for t in fuzz_journal.TARGETS}
+
+
+def beside(home):
+    return sorted(p.name for t in fuzz_journal.TARGETS for p in (home / "journal" / t).glob("corpus.*"))
+
+
+def plant_old(home):
+    for t in fuzz_journal.TARGETS:
+        (home / "journal" / t / "corpus" / "old").write_text("old")
+
+
+def real():
+    try:
+        fuzz_journal.need_tools()
+    except fuzz_journal.Hard as e:
+        sys.exit(f"FAIL F9: {e}")
+    shm = Path("/dev/shm")
+    if not shm.is_dir() or shm.stat().st_dev == ROOT.stat().st_dev:
+        sys.exit("FAIL F9: /dev/shm must be a directory on another filesystem than the checkout")
+    fails = []
+    with tempfile.TemporaryDirectory(prefix="fuzz-cmin-real-", dir=shm) as tmp:
+        tmp = Path(tmp)
+        fuzz_journal.build_and_seed(tmp / "seeds")
+        corpus = tmp / "journal" / "record_line" / "corpus"
+        shutil.copytree(tmp / "seeds" / "record_line", corpus)
+        before = len(list(corpus.iterdir()))
+        try:
+            failures = fuzz_journal.minimise_corpus(corpus, "record_line", time.monotonic() + fuzz_journal.CMIN_SECONDS)
+        except AttributeError as e:
+            failures = [repr(e)]
+        after = len(list(corpus.iterdir())) if corpus.is_dir() else 0
+        left_beside = sorted(p.name for p in corpus.parent.iterdir() if p.name != "corpus")
+        if failures or not 0 < after < before or corpus.stat().st_dev != shm.stat().st_dev or left_beside:
+            fails.append(f"F9: failures {failures}, files {before} -> {after}, beside the corpus {left_beside}")
+    if fails:
+        for f in fails:
+            print(f"FAIL {f}")
+        sys.exit(1)
+    print(f"PASS F9: the real cargo-fuzz {fuzz_journal.CARGO_FUZZ} minimised a record_line corpus on /dev/shm ({before} -> {after} files) with the checkout on another filesystem")
 
 
 def const(name):
@@ -267,6 +321,31 @@ def main():
         v = subprocess.run([sys.executable, "-I", str(SCRIPT), "verdict", str(box.outcome)], capture_output=True, text=True)
         claim("S6 clean", r.returncode == 0 and m.returncode == 0 and v.returncode == 0, out(r) + out(m) + out(v))
 
+        swap = Box(tmp, "swap")
+        r = swap.run("run", str(swap.outcome))
+        plant_old(swap.home)
+        m = swap.minimise()
+        merges = [c for c in swap.calls() if c[1:3] == ["fuzz", "run"] and "-merge=1" in c]
+        claim("S9 swap", r.returncode == 0 and m.returncode == 0 and corpora(swap.home) == {t: ["merged"] for t in fuzz_journal.TARGETS} and not beside(swap.home), out(m) + f" corpora {corpora(swap.home)}, beside {beside(swap.home)}")
+        claim("S9 beside", len(merges) == 3 and all(c[8] == str(swap.home / "journal" / c[7] / "corpus.next") and c[9] == str(swap.home / "journal" / c[7] / "corpus") for c in merges) and not [c for c in swap.calls() if c[1:3] == ["fuzz", "cmin"]], f"merges {merges[:1]}")
+        for what, extra in (("merge exit 1", {"FAKE_MERGE_EXIT": "1"}), ("empty merge", {"FAKE_MERGE_EMPTY": "1"}), ("corpus.next does not replay", {"FAKE_NEXT_REPLAY_EXIT": "1"})):
+            kept = Box(tmp, "kept-" + what.replace(" ", "-").replace(".", "-"))
+            r = kept.run("run", str(kept.outcome))
+            plant_old(kept.home)
+            m = kept.minimise(**extra)
+            o = json.loads(kept.outcome.read_text()) if kept.outcome.exists() else {}
+            v = subprocess.run([sys.executable, "-I", str(SCRIPT), "verdict", str(kept.outcome)], capture_output=True, text=True)
+            claim(f"S9 {what}", m.returncode == 0 and corpora(kept.home) == {t: ["old"] for t in fuzz_journal.TARGETS} and not beside(kept.home) and len([f for f in o.get("failures", []) if "corpus" in f]) == 3 and v.returncode == 1, out(m) + f" corpora {corpora(kept.home)}, beside {beside(kept.home)}, failures {o.get('failures')}")
+        cut = Box(tmp, "cut")
+        prev = cut.home / "journal" / "record_line" / "corpus.prev"
+        prev.mkdir(parents=True)
+        (prev / "kept").write_text("kept")
+        nxt = cut.home / "journal" / "segment_bytes" / "corpus.next"
+        nxt.mkdir(parents=True)
+        (nxt / "half").write_text("half")
+        r = cut.run("run", str(cut.outcome))
+        claim("S9 repair", r.returncode == 0 and corpora(cut.home)["record_line"] == ["kept"] and corpora(cut.home)["segment_bytes"] == [] and not beside(cut.home), out(r) + f" corpora {corpora(cut.home)}, beside {beside(cut.home)}")
+
         many = Box(tmp, "many")
         r = many.run("run", str(many.outcome), FAKE_CRASH_TARGET="record_line", FAKE_CRASHES="40")
         o = json.loads(many.outcome.read_text()) if many.outcome.exists() else {}
@@ -347,4 +426,9 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:] == ["real"]:
+        real()
+    elif sys.argv[1:]:
+        sys.exit("usage: fuzz_journal_selftest.py [real]")
+    else:
+        main()
