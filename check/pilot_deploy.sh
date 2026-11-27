@@ -181,7 +181,7 @@ cp "$fake/host_key_line" "$fake/config/pilot-exchange-known_hosts"
 as() { env PATH="$fake/bin:$PATH" FAKE_LOG="$fake/log" FAKE_ACCOUNT="$1" FAKE_HOST_KEY="$fake/host_key_line" FBX_PILOT_CONFIG="$fake/config" "${@:2}"; }
 
 mkdir -p "$fake/repo/deploy/aws/ansible"
-cp "$aws/pilot-tf.sh" "$aws/pilot-play.sh" "$aws/push-images.sh" "$aws/host-key.sh" "$aws/pilot-iam-check.sh" "$fake/repo/deploy/aws/"
+cp "$aws/pilot-tf.sh" "$aws/pilot-play.sh" "$aws/push-images.sh" "$aws/host-key.sh" "$aws/pilot-iam-check.sh" "$aws/Caddyfile.pilot.j2" "$fake/repo/deploy/aws/"
 touch "$fake/repo/deploy/aws/ansible/pilot-site.yml" "$fake/repo/deploy/aws/ansible/pilot-custody-overlay.yml" "$fake/repo/deploy/compose.yaml"
 if [ -f "$aws/ansible/ansible.cfg" ]; then cp "$aws/ansible/ansible.cfg" "$fake/repo/deploy/aws/ansible/"; fi
 git -C "$fake/repo" init -q
