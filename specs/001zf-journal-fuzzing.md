@@ -57,7 +57,17 @@ the crate forbids `unsafe`, its dependencies do not).
 
 - `fuzz/`: its own Cargo workspace (`[workspace]` in `fuzz/Cargo.toml`) with its own
   `fuzz/Cargo.lock`, so `cargo build --workspace`, clippy, `cargo deny` and `cargo audit` at the
-  root never see it; the root `members = ["crates/*"]` does not name it.
+  root never see it; the root `members = ["crates/*"]` does not name it. So the `fuzz-smoke` job
+  runs both on it too (review round 1, finding 5), at the `check` job's pins (cargo-audit 0.22.2,
+  cargo-deny 0.20.2): `cargo audit --deny warnings --file fuzz/Cargo.lock` and
+  `cargo deny --manifest-path fuzz/Cargo.toml check` with the root `deny.toml`. Measured
+  2026-11-27: audit exit 0 (80 crates); deny exit 4, `libfuzzer-sys` 0.4.13 is
+  `(MIT OR Apache-2.0) AND NCSA` and NCSA was not allowed. NCSA is LLVM's old licence, for the
+  libFuzzer sources the crate bundles, OSI approved; `deny.toml` allows it for `libfuzzer-sys`
+  alone (an exception, not the global list), with `unused-license-exception = "allow"` so the
+  root check, which never sees the crate, stays free of warnings. Then deny exits 0 on both. The
+  daily audit's `scan` is not extended: it would take two more tool calls and their findings per
+  workspace, not one line; that is later work (section 9).
 - `fuzz/fuzz_targets/`: the three targets. `fuzz/src/lib.rs`: the plan type and writer the
   chain target and the seeds share.
 - `fuzz/src/bin/seed_corpus.rs`: writes the seed corpus at run time from the crate's own
@@ -229,6 +239,7 @@ days ("Each job in a workflow can run for up to 5 days of execution time", docs.
 | S10 | A run with a crash in `record_line` while `segment_bytes` exits non-zero with no crash file: the outcome holds the crash and a failure line, `verdict` exit 1 naming both; filing with `fuzz-run-failed` already open comments on it and still opens the crash's own issue | Failures raised before the outcome is written |
 | S11 | The budget sum above, from the code's constants and the workflow file; `run` writes the outcome with no `cmin` or `tmin` call; 40 crash files give 30 replays and 10 named unreplayed with a failure line; 8 signatures give 6 `tmin` calls, each `-max_total_time` at most 150, the rest with `minimised` empty; a deadline kills the call's whole process group | Minimisation inside `run`, no caps |
 | S12 | Stand-in `cargo`: after `run` no seeds directory is left; `minimise` removes a seeds directory left by an earlier run, keeps the newest 14 of 17 crash run directories (this run's among them), and with a 21 GiB sparse file in the home writes `home_bytes` above the cap and the failure line, `verdict` exit 1 | Seeds and logs never removed; no cap |
+| S13 | `ci.yml`'s `fuzz-smoke` installs cargo-audit and cargo-deny at the `check` job's pins and runs `cargo audit --deny warnings --file fuzz/Cargo.lock`, `cargo deny --manifest-path fuzz/Cargo.toml check` and F9 | Fuzz dependencies outside audit and deny |
 | S9 | Stand-in `cargo`: `minimise` merges each target into `corpus.next` beside its corpus and makes no `cmin` call; the merged files replace the corpus and nothing is left beside it; a merge that exits 1, a merge that writes nothing, or a `corpus.next` that does not replay keeps the corpus file for file, with a failure line and `verdict` exit 1; a swap cut off after its first rename is repaired by the next `run` | `cargo fuzz cmin` on the stored corpus |
 | F9 | `python3 -I check/fuzz_journal_selftest.py real`, in the `fuzz-smoke` job: the real cargo-fuzz on a `record_line` corpus on `/dev/shm` while the checkout is on another filesystem (else exit 1): the corpus is minimised in place, fewer files, still on `/dev/shm`, nothing left beside it, no failure line | `cargo fuzz cmin` (exit 1, cross-device link) |
 | S8 | The workflow and `ci.yml` pin the same nightly and cargo-fuzz; only the file job has `issues: write`; both jobs main only | Drifted pins |
@@ -259,3 +270,5 @@ find its planted fault is not a check: the target is fixed, not the fault.
 - `fbx-verifier`'s own reader, fbx-api requests (2b), and clearing (2c): their own plans.
 - Registering `/srv/data/fbx-fuzz` on the runner, and the first scheduled run.
 - The missed-run check of ruling 7 (plan 1ze, section 7).
+- The daily audit's scan over `fuzz/Cargo.lock` (review round 1, finding 5): the per-push
+  `fuzz-smoke` job covers it until then.
