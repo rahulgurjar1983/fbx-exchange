@@ -132,11 +132,17 @@ mkdir -p "$real/bin"
 cat > "$real/bin/docker" <<'FAKE'
 #!/usr/bin/env bash
 printf 'docker %s\n' "$*" >> "$FAKE_LOG"
+args=()
+for a in "$@"; do
+  if [[ "$a" =~ ^$FAKE_REGISTRY/(fbx-[a-z]+)@sha256:[0-9a-f]{64}$ ]]; then a="fake-ecr/${BASH_REMATCH[1]}:held"; fi
+  args+=("$a")
+done
 case "$1" in
   login) cat > /dev/null; exit 0 ;;
   push) exit 0 ;;
+  pull) exec "$REAL_DOCKER" image inspect "${args[-1]}" > /dev/null ;;
 esac
-exec "$REAL_DOCKER" "$@"
+exec "$REAL_DOCKER" "${args[@]}"
 FAKE
 chmod +x "$real/bin/docker"
 base=debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2
@@ -187,7 +193,7 @@ COMPOSE
   for service in exchange minio chrony front; do built+=("fbx-$service:$fixture_commit" "$registry/fbx-$service:$fixture_commit"); done
 }
 run_under() {
-  ( umask "$1"; env -i PATH="$real/bin:$fake/bin:$PATH" HOME="$fake/home" REAL_DOCKER="$real_docker" FAKE_LOG="$fake/log" FAKE_STORE="$fake/store" FAKE_BUILT="$fake/built" FAKE_ECR_ERROR= bash "$real/repo/deploy/aws/push-images.sh" "$fixture_commit" pilot )
+  ( umask "$1"; env -i PATH="$real/bin:$fake/bin:$PATH" HOME="$fake/home" REAL_DOCKER="$real_docker" FAKE_REGISTRY="$registry" FAKE_LOG="$fake/log" FAKE_STORE="$fake/store" FAKE_BUILT="$fake/built" FAKE_ECR_ERROR= bash "$real/repo/deploy/aws/push-images.sh" "$fixture_commit" pilot )
 }
 real_fail() { cat "$fake/log" "$fake/out" 2>/dev/null; echo "FAIL $modes: $1" >&2; exit 1; }
 mode_in() { "$real_docker" run --rm --user 0 --entrypoint stat "fbx-$1:$fixture_commit" -c %a "$2"; }
@@ -212,3 +218,39 @@ for service in exchange minio chrony front; do
   grep -qxF "docker push -q $registry/fbx-$service:$fixture_commit" "$fake/log" || real_fail "under umask 077 it did not push fbx-$service"
 done
 echo "PASS $modes: deploy/aws/push-images.sh runs each built image as its own user before any push and refuses all four, naming the image, when fbx-exchange's user cannot run fbx-chronyc (no tag, no push, no image line); run under umask 077 it still builds files at git's modes (fbx-chronyc 755, chrony.conf 644, a site folder 755) and pushes"
+
+held_check=push_images_checks_the_registrys_image_for_a_tag_already_in_ecr
+held() {
+  local service file
+  for service in exchange minio chrony front; do
+    file="$real/held-$service.Dockerfile"
+    sed "$1" "$real/repo/deploy/$service/Dockerfile" > "$file"
+    "$real_docker" build -q --label "org.opencontainers.image.revision=$fixture_commit" -t "fake-ecr/fbx-$service:held" -f "$file" "$real/repo/deploy/$service" >/dev/null
+    echo "label=$fixture_commit" > "$fake/store/fbx-$service"
+  done
+  built+=(fake-ecr/fbx-exchange:held fake-ecr/fbx-minio:held fake-ecr/fbx-chrony:held fake-ecr/fbx-front:held)
+}
+held_fail() { cat "$fake/log" "$fake/out" 2>/dev/null; echo "FAIL $held_check: $1" >&2; exit 1; }
+
+rm -f "$fake/store/"*
+fixture 'COPY --chmod=755 fbx-chronyc /usr/local/bin/fbx-chronyc'
+held 's|^COPY .*fbx-chronyc.*$|COPY --chmod=700 fbx-chronyc /usr/local/bin/fbx-chronyc|'
+rm -f "$fake/store/fbx-minio" "$fake/store/fbx-chrony" "$fake/store/fbx-front"
+: > "$fake/log"
+if run_under 022 > "$fake/out" 2>&1; then held_fail "it took fbx-exchange:$fixture_commit already in ECR whose fbx-chronyc is mode 700, though its own build is sound"; fi
+if grep -q '^docker push \|^docker tag ' "$fake/log"; then held_fail "it pushed or tagged an image when the fbx-exchange already in ECR cannot run fbx-chronyc"; fi
+if grep -q '^fbx-[a-z]* ' "$fake/out"; then held_fail "it printed an image line when the fbx-exchange already in ECR cannot run fbx-chronyc"; fi
+[ "$("$real_docker" run --rm --user 0 --entrypoint stat fake-ecr/fbx-exchange:held -c %a /usr/local/bin/fbx-chronyc)" = 700 ] || held_fail "the planted registry fbx-exchange's fbx-chronyc is not mode 700"
+grep -qF "$registry/fbx-exchange@$(digest_of exchange)" "$fake/out" || held_fail "its refusal did not name the registry's fbx-exchange by digest"
+grep -qF "immutable" "$fake/out" && grep -qF "new commit" "$fake/out" || held_fail "its refusal did not say the tag is immutable and a new commit is needed"
+
+rm -f "$fake/store/"*
+held 's|^$||'
+: > "$fake/log"
+run_under 022 > "$fake/out" 2>&1 || held_fail "it refused sound images already in ECR with the commit's label: $(tail -n 3 "$fake/out")"
+if grep -q '^docker push \|^docker tag ' "$fake/log"; then held_fail "it pushed or tagged a tag already in ECR"; fi
+for service in exchange minio chrony front; do
+  grep -q "^docker run .* $registry/fbx-$service@$(digest_of "$service") " "$fake/log" || held_fail "it did not run its check on the registry's fbx-$service by digest"
+  grep -qxF "fbx-$service $registry/fbx-$service@$(digest_of "$service")" "$fake/out" || held_fail "it did not print the registry's fbx-$service digest"
+done
+echo "PASS $held_check: for a tag already in ECR deploy/aws/push-images.sh runs the check on the registry's image by the digest it prints, not on its own build; one whose fbx-chronyc is mode 700 is refused before any push or image line (the other three absent from ECR are not pushed either), naming the digest and saying the tag is immutable and a new commit is needed; sound registry images are taken"
