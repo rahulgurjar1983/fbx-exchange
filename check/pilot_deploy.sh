@@ -90,6 +90,34 @@ python3 -I "$root/check/pilot_secret_paths_selftest.py"
 python3 -I "$root/check/pilot_rollout_selftest.py"
 python3 -I "$root/check/pilot_invite_switch.py"
 bash "$root/check/push_images_selftest.sh"
+python3 -I - "$root" <<'PY'
+import pathlib
+import re
+import sys
+
+root = pathlib.Path(sys.argv[1])
+unset = []
+for name in ("Dockerfile", "deploy/minio/Dockerfile", "deploy/chrony/Dockerfile", "deploy/front/Dockerfile"):
+    stages = set()
+    for number, line in enumerate((root / name).read_text().splitlines(), 1):
+        words = line.split()
+        if not words:
+            continue
+        if words[0].upper() == "FROM" and len(words) >= 4 and words[-2].upper() == "AS":
+            stages.add(words[-1])
+        if words[0].upper() not in ("COPY", "ADD"):
+            continue
+        flags = dict(re.findall(r"--([a-z-]+)=(\S+)", line))
+        source = flags.get("from")
+        if source in stages or (source and "@sha256:" in source):
+            continue
+        if "chmod" not in flags:
+            unset.append(f"{name}:{number}: {line.strip()}")
+if unset:
+    print("FAIL: these COPY lines take a file from a build context without --chmod, so its mode is the builder's umask:", *unset, sep="\n  ", file=sys.stderr)
+    sys.exit(1)
+print("PASS: every COPY from a build context in the four pushed images' Dockerfiles sets its mode with --chmod (a stage's or a pinned image's files keep theirs)")
+PY
 
 fake="$(mktemp -d)"
 trap 'rm -rf "$plain" "$each" "$fake"' EXIT
