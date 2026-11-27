@@ -2364,6 +2364,7 @@ async fn a_non_unicode_argument_exits_2() {
                 ("FBX_JOURNAL_URL", "postgres://unused@127.0.0.1:1/unused"),
                 ("FBX_ADMIN_URL", "postgres://unused@127.0.0.1:1/unused"),
                 ("FBX_BUCKET", "unused"),
+                ("FBX_RETENTION_DAYS", "1"),
             ])
             .arg("--at")
             .arg(std::ffi::OsString::from_vec(vec![b'1', 0xff]))
