@@ -19,11 +19,16 @@ locals {
         Resource = [local.test_objects]
       },
       {
-        Sid       = "RetainAtCreation"
-        Effect    = "Allow"
-        Action    = ["s3:PutObjectRetention"]
-        Resource  = [local.test_objects]
-        Condition = { Bool = { "s3:ObjectCreationOperation" = "true" } }
+        Sid      = "LockInTheRetentionBand"
+        Effect   = "Allow"
+        Action   = ["s3:PutObjectRetention"]
+        Resource = [local.test_objects]
+        Condition = {
+          StringEquals             = { "s3:object-lock-mode" = "COMPLIANCE" }
+          NumericGreaterThanEquals = { "s3:object-lock-remaining-retention-days" = tostring(local.put_retention_floor) }
+          NumericLessThanEquals    = { "s3:object-lock-remaining-retention-days" = tostring(local.put_retention_ceiling) }
+          Null                     = { "s3:object-lock-event-hold" = "true" }
+        }
       },
       {
         Sid      = "ReadTest"

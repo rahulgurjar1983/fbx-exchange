@@ -32,6 +32,7 @@ locals {
   record_retention_days  = 2555
   default_retention_days = local.record_retention_days + 2
   put_retention_floor    = local.record_retention_days - 1
+  put_retention_ceiling  = local.record_retention_days + 1
   replication_minutes    = 15
   rule_id                = "pilot-records"
   replication_events     = ["s3:Replication:OperationFailedReplication", "s3:Replication:OperationMissedThreshold"]
@@ -91,11 +92,16 @@ locals {
         Resource = [local.primary_objects]
       },
       {
-        Sid       = "RetainAtCreation"
-        Effect    = "Allow"
-        Action    = ["s3:PutObjectRetention"]
-        Resource  = [local.primary_objects]
-        Condition = { Bool = { "s3:ObjectCreationOperation" = "true" } }
+        Sid      = "LockInTheRetentionBand"
+        Effect   = "Allow"
+        Action   = ["s3:PutObjectRetention"]
+        Resource = [local.primary_objects]
+        Condition = {
+          StringEquals             = { "s3:object-lock-mode" = "COMPLIANCE" }
+          NumericGreaterThanEquals = { "s3:object-lock-remaining-retention-days" = tostring(local.put_retention_floor) }
+          NumericLessThanEquals    = { "s3:object-lock-remaining-retention-days" = tostring(local.put_retention_ceiling) }
+          Null                     = { "s3:object-lock-event-hold" = "true" }
+        }
       },
       {
         Sid      = "ReadPrimary"
