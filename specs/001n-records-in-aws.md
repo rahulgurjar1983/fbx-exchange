@@ -16,7 +16,8 @@ spec 1 Records 6 and 8.
 The writer sets explicit compliance retention on each segment and snapshot through at least
 seven years after its last record. Replication preserves retention and legal holds. A separate
 operator role applies and releases holds; a hold lasts until released. The writer and verifier
-cannot delete versions or markers, change bucket policy, or alter retention or holds after create.
+cannot delete versions or markers, change bucket policy, shorten retention, or change holds; the
+writer can only extend a lock, within the band below.
 Require `If-None-Match: *` and deny deletes. `SegmentStore` supplies the checksum and create-only
 condition. An identical retry succeeds only after bytes and retention are checked; different bytes
 or inadequate retention are an integrity breach. A separate replication role writes only replicas
@@ -32,6 +33,26 @@ the floor. It uses `NumericLessThanIfExists`, so an absent key is denied as well
 refuses any put that sets an event hold (`s3:object-lock-event-hold` is `ON`). Every `s3:`
 condition key the module uses must appear in the AWS Service Authorization Reference for S3. A
 Terraform test checks each one against an allow-list copied from it, so an invented key fails.
+
+The writer's own grant. A put that carries a lock needs `s3:PutObject` and
+`s3:PutObjectRetention` (AWS "Required permissions for Amazon S3 API operations", PutObject row).
+The writer roles (`fbx-pilot-writer` on the primary bucket, `fbx-pilot-cert-writer` on the test
+bucket) allow `s3:PutObjectRetention` only when `s3:object-lock-mode` is `COMPLIANCE`,
+`s3:object-lock-remaining-retention-days` is from the floor (2554) to the ceiling (2556, one day
+over the rule), and `s3:object-lock-event-hold` is absent. No other condition is used: the
+Service Authorization Reference lists `s3:ObjectCreationOperation` for `s3:PutObject` only, so a
+grant on it never matches `s3:PutObjectRetention`, and the 2026-11-27 rollout's writer was
+refused every put (`AccessDenied ... s3:PutObjectRetention`, spike in
+`rollout-1x-retention-spike.txt`). No key tells a creating put from a later retention call, so
+the role can also extend an existing record's lock, within the same band. Compliance mode refuses
+a shorter date or another mode, so no record becomes deletable earlier. A Terraform test asserts
+this grant on both roles and refuses `s3:ObjectCreationOperation` on any statement that names
+`s3:PutObjectRetention`. The live gate W7 (spec 1x check 4.9) simulates both actions for each
+role on its own bucket, with the bucket policy and the keys the writer sends, and wants `allowed`.
+
+A failed archive or snapshot is logged once on stderr when its error changes, with the error's
+text (the S3 or journal cause), and once when it works again. The text is the one
+`Service::status` holds; it names the action, the key and the role, never a credential.
 
 The floor is one day under the exchange's own retention, not the bucket default. `fbx-io` sets the
 retain-until date to the later of the segment's last record and the writer's clock at the put,
@@ -392,7 +413,8 @@ otherwise run locally. Each row names the slice that proves it.
     Custody stops while isolated and resumes only on a fresh new-chain position. A surviving valid
     checkpoint beyond a proposed cut refuses recovery.
 11. **Separate privileges (6b, 6c; AWS).** Verifier reads but cannot mutate either bucket; writer
-    cannot delete, change policy, write backup, or alter retention and holds after creation. Only the
+    cannot delete, change policy, write backup, shorten retention or change holds; it extends a lock
+    only within the 2554-2556 day band. Only the
     designated operator manages holds. Listener CAs cannot cross roles.
 12. **Hourly audit (6a; no AWS).** Page bounded version listings in both buckets and find missing
     replicas, unexpected versions and delete markers, applying the replacement exception. Failed
