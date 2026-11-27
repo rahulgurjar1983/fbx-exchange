@@ -17,6 +17,11 @@
 //!   `FBX_BACKUP_POSITION=verifier`.
 //! - `FBX_ENVIRONMENT`: `local` (a developer's or a PR's stack), `certification` or
 //!   `production`. Only production lacks the faucet (spec 1 rule 16).
+//! - `FBX_RETENTION_DAYS`: the records retention in days, the one `install` gives the bucket.
+//!   In production it must be 2557 and each segment and snapshot is locked for
+//!   `RECORD_RETENTION` (2555 days); any other value stops the start before anything connects.
+//!   Elsewhere each one is locked for these days after the later of its last record and the put
+//!   (spec 1n, "Retention per phase").
 //! - `FBX_LISTEN`: the address to serve on. It must be a loopback address: the API is plain
 //!   HTTP and a front on the same machine terminates TLS (spec 1 part 2, Transport). Serve
 //!   mode prints one `listening <SETTING> <address>` line per listener once every bind has
@@ -80,7 +85,8 @@
 //! migrations not yet applied, makes the writer role or brings the one it made before up to date
 //! (its password included), and makes the bucket with S3 Object Lock in compliance mode. It
 //! refuses a writer role it did not make, an existing bucket whose default retention is not
-//! compliance for the days given, and a bucket it cannot read. It reads `FBX_ADMIN_URL` (the journal database as its owner),
+//! compliance for the days given, a production retention other than 2557 days, and a bucket it
+//! cannot read. It reads `FBX_ADMIN_URL` (the journal database as its owner),
 //! `FBX_WRITER_ROLE`, `FBX_WRITER_PASSWORD_FILE`, `FBX_BUCKET` and `FBX_RETENTION_DAYS`, with
 //! `FBX_S3_PATH_STYLE` and the AWS SDK's own settings as above.
 //!
@@ -108,6 +114,9 @@ use fbx_api::http::{
 };
 use fbx_api::keys::{Fence, Keys, MasterKey, Scope};
 use fbx_api::launch_terms;
+#[cfg(test)]
+use fbx_api::retention::{PRODUCTION_RETENTION_DAYS, RetentionRefused};
+use fbx_api::retention::{Retention, environment_named, retention_for};
 use fbx_api::signing::hex;
 use fbx_api::{
     BackupSource, COINBASE_BOOK, ChronyError, Clock, ClockHealth, Coinbase, FeedError, FixedFeed,
@@ -132,7 +141,6 @@ const FEED_EVERY: Duration = fbx_budget::FEED_EVERY;
 const LAUNCH_WAIT_LOG: Duration = fbx_budget::TRUST_WAIT_LOG;
 const CHECK_FEED_NOT_USABLE: u8 = 2;
 const CHECK_FEED_NO_QUOTE: u8 = 3;
-const PRODUCTION_RETENTION_DAYS: i32 = 2557;
 const CHECK_RECORDS_SETUP: u8 = 2;
 const LAUNCH_TERMS_REFUSED: u8 = 2;
 
@@ -169,6 +177,7 @@ struct Settings {
     keys_url: String,
     master: MasterKey,
     bucket: String,
+    retention: Retention,
     faucet: bool,
     make_keys: bool,
     listen: SocketAddr,
@@ -342,13 +351,11 @@ fn kratos() -> Result<Option<(Kratos, SessionConfig)>, String> {
 }
 
 fn environment() -> Result<String, String> {
-    let value = required("FBX_ENVIRONMENT")?;
-    if !["local", "certification", "production"].contains(&value.as_str()) {
-        return Err(format!(
-            "FBX_ENVIRONMENT must be local, certification or production, not {value:?}"
-        ));
-    }
-    Ok(value)
+    environment_named(required("FBX_ENVIRONMENT")?)
+}
+
+fn retention(environment: &str) -> Result<Retention, String> {
+    retention_for(environment, &required("FBX_RETENTION_DAYS")?).map_err(|e| e.to_string())
 }
 
 fn flag(name: &str) -> Result<bool, String> {
@@ -445,7 +452,9 @@ impl Settings {
                     .to_owned(),
             );
         }
-        let production = environment()? == "production";
+        let environment = environment()?;
+        let production = environment == "production";
+        let retention = retention(&environment)?;
         let listen = required("FBX_LISTEN")?;
         let public: SocketAddr = listen
             .parse()
@@ -463,6 +472,7 @@ impl Settings {
             keys_url,
             master,
             bucket: required("FBX_BUCKET")?,
+            retention,
             faucet: !production,
             make_keys: !production,
             listen: public,
@@ -804,16 +814,7 @@ async fn install() -> Result<(), String> {
         return Err("FBX_WRITER_PASSWORD_FILE is empty".to_owned());
     }
     let bucket = required("FBX_BUCKET")?;
-    let days: i32 = number("FBX_RETENTION_DAYS", &required("FBX_RETENTION_DAYS")?)?;
-    if days < 1 {
-        return Err("FBX_RETENTION_DAYS must be at least 1".to_owned());
-    }
-    if environment()? == "production" && days < PRODUCTION_RETENTION_DAYS {
-        return Err(format!(
-            "FBX_RETENTION_DAYS must be at least {PRODUCTION_RETENTION_DAYS} in production: \
-             records are kept 7 years (spec 1 Records 3)"
-        ));
-    }
+    let days = retention(&environment()?)?.bucket_days;
     let path_style = flag("FBX_S3_PATH_STYLE")?;
     let mut watched = tokio::task::JoinSet::new();
     let mut admin = connect(&admin_url, "FBX_ADMIN_URL", &mut watched).await?;
@@ -1155,7 +1156,9 @@ async fn archive_store(s: &Settings) -> Result<SegmentStore, String> {
     } else {
         s3_client(s.path_style, s.lease).await
     };
-    Ok(SegmentStore::new(s3, &s.bucket).with_body_limit(bucket_attempt(s.lease)))
+    Ok(SegmentStore::new(s3, &s.bucket)
+        .with_body_limit(bucket_attempt(s.lease))
+        .with_retention(s.retention.record))
 }
 
 fn pilot_identity(
@@ -1707,6 +1710,52 @@ mod tests {
             given,
             "a given account is kept as given"
         );
+    }
+
+    #[test]
+    fn production_locks_each_record_for_the_rule_and_other_phases_for_the_days_given() {
+        use super::{Retention, RetentionRefused, retention_for};
+        assert_eq!(
+            retention_for("production", "2557"),
+            Ok(Retention {
+                bucket_days: 2557,
+                record: fbx_budget::RECORD_RETENTION,
+            })
+        );
+        for days in ["1", "2554", "2555", "2556", "2558", "36500"] {
+            assert_eq!(
+                retention_for("production", days),
+                Err(RetentionRefused::NotProduction(
+                    days.parse().expect("a number")
+                )),
+                "production with {days}"
+            );
+        }
+        for phase in ["certification", "local"] {
+            for days in [1, 3, 2557] {
+                assert_eq!(
+                    retention_for(phase, &days.to_string()),
+                    Ok(Retention {
+                        bucket_days: days,
+                        record: fbx_budget::RETENTION_DAY
+                            * u32::try_from(days).expect("a positive count"),
+                    }),
+                    "{phase} with {days}"
+                );
+            }
+            assert_eq!(
+                retention_for(phase, "0"),
+                Err(RetentionRefused::BelowOneDay)
+            );
+            assert_eq!(
+                retention_for(phase, "-1"),
+                Err(RetentionRefused::BelowOneDay)
+            );
+            assert_eq!(
+                retention_for(phase, "a week"),
+                Err(RetentionRefused::NotANumber("a week".to_owned()))
+            );
+        }
     }
 
     #[test]

@@ -197,7 +197,9 @@ if docker volume inspect fbx_postgres >/dev/null 2>&1; then echo fbx_postgres=tr
 HOST
 }
 w8() {
-  local commit="${1:?W8 needs the commit}" ip got answer wait_s every end url
+  local commit="${1:?W8 needs the commit}" ip got answer wait_s every end url outage_ms first budget="$here/../../crates/fbx-budget/src/lib.rs"
+  outage_ms="$(sed -nE 's/^pub const RECORDS_OUTAGE: Duration = ms\(([0-9_]+)\);$/\1/p' "$budget" | tr -d _)"
+  [[ "$outage_ms" =~ ^[0-9]+$ ]] || refuse "$budget holds no RECORDS_OUTAGE in ms; W8 cannot tell how long the exchange answers before its records check"
   ip="$(tf output -raw exchange_public_ip)"
   got="$(dig +short "$domain" @1.1.1.1)"
   [ "$got" = "$ip" ] || refuse "$domain resolves to [$got], not the Elastic IP; the play would start Caddy before its name works"
@@ -212,7 +214,11 @@ w8() {
       sleep "$every"
     done
   done
-  pass "https://$domain/ and https://$domain/v1/markets, through the front to the exchange, answer 200 with a verified certificate"
+  first="$(date +%s)"
+  while [ "$(date +%s)" -le $(( first + (outage_ms + 999) / 1000 )) ]; do sleep "$every"; done
+  answer="$(curl -sS --max-time 20 -o /dev/null -w '%{http_code} %{ssl_verify_result}' "https://$domain/v1/markets")" || true
+  [ "$answer" = "200 0" ] || refuse "https://$domain/v1/markets gives $answer, not 200 0, more than RECORDS_OUTAGE ($outage_ms ms) after it first answered 200 0: the exchange cannot archive its records"
+  pass "https://$domain/ and https://$domain/v1/markets, through the front to the exchange, answer 200 with a verified certificate, and /v1/markets still does after RECORDS_OUTAGE ($outage_ms ms)"
 }
 
 run() {
@@ -227,8 +233,10 @@ run() {
     instance="$(aws ec2 describe-instances --region us-east-1 --filters Name=tag:Name,Values=fbx-pilot-exchange Name=instance-state-name,Values=running --query 'Reservations[].Instances[].InstanceId' --output text)"
     [[ "$instance" =~ ^i-[0-9a-f]+$ ]] || { echo "FAIL W8: not one running exchange host: $instance" >&2; exit 1; }
     bash "$here/host-key.sh" "$(tf output -raw exchange_public_ip)" "$instance" "$config/pilot-exchange-known_hosts" us-east-1 || { echo "FAIL W8: host-key.sh could not pin the exchange host's key" >&2; exit 1; }
-    state="$(host_state)" || { echo "FAIL W8: could not read the host's state before the play" >&2; exit 1; }
-    note W8 host ",\"phase_marker\":$(sed -n 's|^/opt/fbx/phase=||p' <<<"$state"),\"state_dir\":$(sed -n 's|^/opt/fbx/state=||p' <<<"$state"),\"postgres_volume\":$(sed -n 's|^fbx_postgres=||p' <<<"$state")"
+    if ! has W8 host; then
+      state="$(host_state)" || { echo "FAIL W8: could not read the host's state before the play" >&2; exit 1; }
+      note W8 host ",\"phase_marker\":$(sed -n 's|^/opt/fbx/phase=||p' <<<"$state"),\"state_dir\":$(sed -n 's|^/opt/fbx/state=||p' <<<"$state"),\"postgres_volume\":$(sed -n 's|^fbx_postgres=||p' <<<"$state")"
+    fi
   fi
   note "$step" begin "$extra"
   set +e

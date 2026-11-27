@@ -80,11 +80,14 @@ jobs:
             -c "ALTER SYSTEM SET fsync = off" \
             -c "ALTER SYSTEM SET synchronous_commit = off" \
             -c "ALTER SYSTEM SET full_page_writes = off" \
+            -c "ALTER SYSTEM SET log_line_prefix = '%m [%p] %d %u '" \
             -c "SELECT pg_reload_conf()"
           for setting in fsync synchronous_commit full_page_writes; do
             got="$(docker exec "${{ job.services.postgres.id }}" psql -U postgres -tAc "SHOW $setting")"
             [ "$got" = off ] || { echo "$setting is $got, not off" >&2; exit 1; }
           done
+          got="$(docker exec "${{ job.services.postgres.id }}" psql -U postgres -tAc "SHOW log_line_prefix")"
+          [ "$got" = '%m [%p] %d %u ' ] || { echo "log_line_prefix is '$got', so the server log cannot name a session's database" >&2; exit 1; }
       - name: start MinIO
         run: |
           mkdir -p /dev/shm/minio-data

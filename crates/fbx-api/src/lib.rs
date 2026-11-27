@@ -15,6 +15,7 @@ pub mod launch_terms;
 #[cfg(feature = "test-util")]
 pub mod recover_at;
 mod reference;
+pub mod retention;
 mod service;
 mod sign_in;
 pub mod signing;

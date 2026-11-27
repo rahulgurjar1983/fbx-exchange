@@ -613,6 +613,58 @@ async fn the_status_names_a_failing_archive_and_snapshot_until_they_work() {
     assert_eq!(status.snapshot_error, None);
 }
 
+#[tokio::test]
+async fn a_failing_archive_and_snapshot_are_logged_once_with_their_cause_and_once_when_they_work() {
+    let w = world(false).await;
+    let mut r = run(&w, T0 + 60 * MINUTE - SECOND).await;
+    let lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let sink = Arc::clone(&lines);
+    r.service
+        .set_report(move |line| sink.lock().expect("the lines").push(line.to_owned()));
+    r.advance(Duration::from_millis(1_500)).await;
+    r.advance(Duration::from_secs(4)).await;
+    let seen = lines.lock().expect("the lines").clone();
+    let status = r.service.status();
+    assert!(status.archive_error.is_some(), "{status:?}");
+    assert!(status.snapshot_error.is_some(), "{status:?}");
+    for (what, error) in [
+        ("archive", status.archive_error.clone()),
+        ("snapshot", status.snapshot_error.clone()),
+    ] {
+        let failed: Vec<&String> = seen
+            .iter()
+            .filter(|l| l.starts_with(&format!("records {what} failed: ")))
+            .collect();
+        let error = error.expect("an error");
+        assert_eq!(
+            failed,
+            [&format!("records {what} failed: {error}")],
+            "{seen:?}"
+        );
+        assert!(error.starts_with("storage: "), "{error}");
+    }
+    let secret = env("FBX_TEST_S3_SECRET_KEY");
+    assert!(
+        seen.iter()
+            .all(|l| !l.contains(&secret) && !l.contains(&w.writer_url)),
+        "a line holds a credential"
+    );
+    make_bucket(&w.s3, &w.bucket).await;
+    r.advance(Duration::from_secs(61)).await;
+    let seen = lines.lock().expect("the lines").clone();
+    for what in ["archive", "snapshot"] {
+        let failed = seen
+            .iter()
+            .filter(|l| l.starts_with(&format!("records {what} failed: ")))
+            .count();
+        let again = seen
+            .iter()
+            .filter(|l| *l == &format!("records {what} works again"))
+            .count();
+        assert_eq!((failed, again), (1, 1), "{what}: {seen:?}");
+    }
+}
+
 const UNSYNCED: ClockHealth = ClockHealth {
     offset_ns: 0,
     error_ns: 0,

@@ -325,6 +325,7 @@ async fn exchange_with_keys(
         ("FBX_MASTER_KEY_FILE", path(&master)),
         ("FBX_BUCKET", bucket),
         ("FBX_ENVIRONMENT", "certification".to_owned()),
+        ("FBX_RETENTION_DAYS", "1".to_owned()),
         ("FBX_LISTEN", "127.0.0.1:0".to_owned()),
         ("FBX_SEAL_INTERVAL_MS", "1000".to_owned()),
         ("FBX_BACKUP_POSITION", "primary".to_owned()),
@@ -1223,8 +1224,9 @@ async fn the_environment_must_be_named_and_certification_and_local_have_the_fauc
     assert_eq!(local.post_faucet().await, Some(401), "local has the faucet");
 }
 
-const PILOT: [(&str, &str); 6] = [
+const PILOT: [(&str, &str); 7] = [
     ("FBX_ENVIRONMENT", "production"),
+    ("FBX_RETENTION_DAYS", "2557"),
     ("FBX_BACKUP_BUCKET", "fbx-pilot-backup"),
     ("FBX_PRIMARY_REGION", "us-east-1"),
     ("FBX_BACKUP_REGION", "us-west-2"),
@@ -1242,6 +1244,85 @@ async fn production_stops_naming_each_missing_pilot_setting() {
             "production without {missing}: {stderr}"
         );
     }
+}
+
+#[tokio::test]
+async fn production_refuses_any_retention_but_2557_before_it_connects() {
+    for days in ["1", "2555", "2556", "2558"] {
+        let mut overrides = PILOT.to_vec();
+        overrides.push(("FBX_RETENTION_DAYS", days));
+        let mut x = exchange_with(SYNCED, &overrides).await;
+        let stderr = x.exit().await;
+        assert!(
+            stderr.contains("FBX_RETENTION_DAYS must be 2557 in production"),
+            "production with FBX_RETENTION_DAYS={days}: {stderr}"
+        );
+        assert!(
+            !stderr.contains("pilot requires"),
+            "production with FBX_RETENTION_DAYS={days} reached the bucket checks: {stderr}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_server_needs_a_retention_of_at_least_a_day() {
+    let mut missing = exchange_without(SYNCED, &[], &["FBX_RETENTION_DAYS"]).await;
+    let stderr = missing.exit().await;
+    assert!(
+        stderr.contains("FBX_RETENTION_DAYS must be set"),
+        "{stderr}"
+    );
+    for (days, refusal) in [
+        ("0", "FBX_RETENTION_DAYS must be at least 1"),
+        ("a week", "FBX_RETENTION_DAYS is not a number"),
+    ] {
+        let mut x = exchange_with(SYNCED, &[("FBX_RETENTION_DAYS", days)]).await;
+        let stderr = x.exit().await;
+        assert!(stderr.contains(refusal), "{days:?}: {stderr}");
+    }
+}
+
+fn unix_now() -> i64 {
+    i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("a clock after the epoch")
+            .as_secs(),
+    )
+    .expect("a time in range")
+}
+
+#[tokio::test]
+async fn a_certification_server_locks_each_record_for_its_configured_days_and_starts_again_on_them()
+{
+    let before = unix_now();
+    let mut x = exchange(SYNCED).await;
+    x.serving().await;
+    let acknowledged = launch_archived(&mut x).await;
+    let after = unix_now();
+    let (generation, _) = acknowledged.split_once(':').expect("gen:seq");
+    let launch = format!("{generation}/{:020}", 1);
+    let retention = s3()
+        .get_object_retention()
+        .bucket(bucket_of(&x))
+        .key(&launch)
+        .send()
+        .await
+        .expect("the launch segment's retention");
+    let retention = retention.retention().expect("an object retention");
+    assert_eq!(retention.mode(), Some(&ObjectLockRetentionMode::Compliance));
+    let until = retention
+        .retain_until_date()
+        .expect("a retain-until date")
+        .secs();
+    let day = i64::try_from(fbx_budget::RETENTION_DAY.as_secs()).expect("a day in range");
+    assert!(
+        until >= before + day - 60 && until <= after + day + 60,
+        "FBX_RETENTION_DAYS=1 in certification: {launch} is locked until {until}, not about a day after its put ({before}..{after})"
+    );
+    x.child.kill().await.expect("the first process stops");
+    x.start_again(SYNCED).await;
+    x.serving_after_a_killed_writer().await;
 }
 
 type Case<'a> = (&'a str, Vec<(&'a str, &'a str)>, &'a [&'a str]);
@@ -2183,6 +2264,22 @@ async fn install_refuses_a_production_retention_under_seven_years() {
     .await;
     assert!(!out.status.success(), "production kept for under 7 years");
     assert!(stderr(&out).contains("2557"), "{}", stderr(&out));
+    let out = install_command_with(
+        &admin_url,
+        &role,
+        &password,
+        &bucket,
+        &[
+            ("FBX_ENVIRONMENT", "production"),
+            ("FBX_RETENTION_DAYS", "2558"),
+        ],
+    )
+    .await;
+    assert!(
+        stderr(&out).contains("FBX_RETENTION_DAYS must be 2557 in production"),
+        "{}",
+        stderr(&out)
+    );
 }
 
 #[tokio::test]

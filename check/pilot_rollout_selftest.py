@@ -1,4 +1,5 @@
 import json
+import re
 import os
 import shutil
 import stat
@@ -111,6 +112,11 @@ PATH="${PATH#*:}" exec date "$@"
     "curl": r"""#!/usr/bin/env bash
 printf 'curl %s\n' "$*" >> "$FAKE/log"
 if [ -e "$FAKE/exchange-down" ] && [ "${!#}" = https://pilot.fbatchex.com/v1/markets ]; then printf '502 0'; exit 0; fi
+if [ -e "$FAKE/records-out-after" ] && [ "${!#}" = https://pilot.fbatchex.com/v1/markets ]; then
+  left="$(cat "$FAKE/records-out-after")"
+  if [ "$left" -le 0 ]; then printf '503 0'; exit 0; fi
+  echo $(( left - 1 )) > "$FAKE/records-out-after"
+fi
 if [ -e "$FAKE/curl-never" ]; then printf '000 0'; echo "curl: (35) tlsv1 alert internal error" >&2; exit 35; fi
 left="$(cat "$FAKE/curl-fails" 2>/dev/null || echo 0)"
 if [ "$left" -gt 0 ]; then echo $(( left - 1 )) > "$FAKE/curl-fails"; printf '000 0'; echo "curl: (35) tlsv1 alert internal error" >&2; exit 35; fi
@@ -151,6 +157,9 @@ class Rig:
             d.mkdir(parents=True)
         if SCRIPT.is_file():
             shutil.copy(SCRIPT, self.repo / "pilot-rollout.sh")
+        budget = tmp / "repo" / "crates" / "fbx-budget" / "src"
+        budget.mkdir(parents=True)
+        shutil.copy(ROOT / "crates" / "fbx-budget" / "src" / "lib.rs", budget / "lib.rs")
         shutil.copy(AWS / "terraform" / "pilot" / "stack.tf", self.repo / "terraform" / "pilot" / "stack.tf")
         for name in ("pilot-tf.sh", "push-images.sh", "ses-smtp-key.sh", "pilot-iam-check.sh", "pilot-play.sh", "host-key.sh"):
             (self.repo / name).write_text(STUB)
@@ -678,6 +687,48 @@ def w8_gives_both_routes_one_bound(rig):
     check("B.14", "w8_gives_both_routes_one_bound", problems)
 
 
+def w8_holds_past_the_records_outage_window(rig):
+    problems = []
+    outage_ms = int(re.search(r"pub const RECORDS_OUTAGE: Duration = ms\(([0-9_]+)\);",
+                              (ROOT / "crates" / "fbx-budget" / "src" / "lib.rs").read_text())[1].replace("_", ""))
+    (rig.fake / "clock").write_text("1000\n")
+    (rig.fake / "records-out-after").write_text("1\n")
+    os.environ["FBX_PILOT_READY_EVERY"] = "0"
+    try:
+        rc, _, err = rig.run("out", "W8", COMMIT)
+        markets = [l for l in rig.log().splitlines() if l.startswith("curl ") and l.endswith(" https://pilot.fbatchex.com/v1/markets")]
+        if rc == 0 or len(markets) != 2 or "https://pilot.fbatchex.com/v1/markets gives 503 0" not in err \
+                or f"{outage_ms} ms" not in err:
+            problems.append(f"/v1/markets answered 200 0, then 503 0 after the records window: W8 should ask twice and fail naming "
+                            f"503 0 and RECORDS_OUTAGE ({outage_ms} ms): exit {rc}, {len(markets)} asks, {err[-300:]}")
+        (rig.fake / "records-out-after").unlink()
+        (rig.fake / "clock").write_text("1000\n")
+        (rig.fake / "log").write_text("")
+        rc, out, err = rig.run("held", "W8", COMMIT)
+        lines = rig.log().splitlines()
+        asks = [i for i, l in enumerate(lines) if l.startswith("curl ") and l.endswith(" https://pilot.fbatchex.com/v1/markets")]
+        if rc != 0 or len(asks) != 2:
+            problems.append(f"with /v1/markets answering 200 0 throughout W8 should ask it twice and pass: exit {rc}, {len(asks)} asks, {err[-300:]}")
+    finally:
+        os.environ.pop("FBX_PILOT_READY_EVERY", None)
+    check("B.15", "w8_holds_past_the_records_outage_window", problems)
+
+
+def w8_keeps_the_first_host_record(rig):
+    problems = []
+    rc, _, err = rig.run("again", "W8", COMMIT)
+    (rig.fake / "host-state").touch()
+    (rig.fake / "host-volume").touch()
+    rc2, _, err2 = rig.run("again", "W8", COMMIT)
+    host = [l for l in rig.record("again") if l["step"] == "W8" and l["event"] == "host"]
+    if rc != 0 or rc2 != 0 or len(host) != 1 or host[0].get("state_dir") is not False or host[0].get("postgres_volume") is not False:
+        problems.append(f"a second W8 recorded the host again, so R1 would read the state the first W8 made: {rc} {rc2} {host} {err2[-200:]}")
+    rc, _, err = rig.run("again", "rollback")
+    if "R1: host state existed" in err or "pilot-wipe.sh" not in rig.log():
+        problems.append(f"R1 did not wipe the host the rollout's first W8 found empty: {rc} {err[-300:]}")
+    check("B.16", "w8_keeps_the_first_host_record", problems)
+
+
 def main():
     for tool in ("bash", "awk", "sed", "paste", "python3", "sha256sum"):
         if shutil.which(tool) is None:
@@ -685,7 +736,8 @@ def main():
     tests = (steps_record_begin_and_end, w8_records_the_host_first, rollback_follows_the_record, locked_versions_stop_r4,
              r4_keeps_a_bucket_from_before, r3_restores_only_its_own, failures_fail, w6_key_journal, rule_set_restore,
              r4_needs_this_stacks_state, w8_pins_the_host_key_before_its_first_ssh, w8_waits_for_the_front_within_a_bound,
-             w8_needs_the_exchange_behind_the_front, w8_gives_both_routes_one_bound)
+             w8_needs_the_exchange_behind_the_front, w8_gives_both_routes_one_bound,
+             w8_holds_past_the_records_outage_window, w8_keeps_the_first_host_record)
     for test in tests:
         with tempfile.TemporaryDirectory() as tmp:
             test(Rig(Path(tmp)))

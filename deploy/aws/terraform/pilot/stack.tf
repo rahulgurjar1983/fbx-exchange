@@ -9,6 +9,10 @@ locals {
   receipt_rule_set = "fbx-pilot"
   receipt_rule     = "store-pilot-mail"
 
+  test_retention_days        = 1
+  test_put_retention_floor   = local.test_retention_days - 1
+  test_put_retention_ceiling = local.test_retention_days + 1
+
   cert_writer_policy = {
     Version = "2012-10-17"
     Statement = concat([
@@ -19,11 +23,16 @@ locals {
         Resource = [local.test_objects]
       },
       {
-        Sid       = "RetainAtCreation"
-        Effect    = "Allow"
-        Action    = ["s3:PutObjectRetention"]
-        Resource  = [local.test_objects]
-        Condition = { Bool = { "s3:ObjectCreationOperation" = "true" } }
+        Sid      = "LockInTheRetentionBand"
+        Effect   = "Allow"
+        Action   = ["s3:PutObjectRetention"]
+        Resource = [local.test_objects]
+        Condition = {
+          StringEquals             = { "s3:object-lock-mode" = "COMPLIANCE" }
+          NumericGreaterThanEquals = { "s3:object-lock-remaining-retention-days" = tostring(local.test_put_retention_floor) }
+          NumericLessThanEquals    = { "s3:object-lock-remaining-retention-days" = tostring(local.test_put_retention_ceiling) }
+          Null                     = { "s3:object-lock-event-hold" = "true" }
+        }
       },
       {
         Sid      = "ReadTest"
@@ -154,7 +163,7 @@ resource "aws_s3_bucket_object_lock_configuration" "test" {
   rule {
     default_retention {
       mode = "COMPLIANCE"
-      days = 1
+      days = local.test_retention_days
     }
   }
   depends_on = [aws_s3_bucket_versioning.test]

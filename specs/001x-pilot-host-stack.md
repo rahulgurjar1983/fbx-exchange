@@ -77,7 +77,10 @@ rail-bearing launch (gap map items 3, 6 and 9).
 **Phase settings.** Ansible's variable `phase` (`certification` or `production`, no default) sets
 `FBX_ENVIRONMENT`, `FBX_RETENTION_DAYS` (1 or 2,557), `FBX_BACKUP_POSITION` (`primary` only in
 certification) and `FBX_RECORDS_BUCKET` in `host.env`. The compose files read them; nothing in a
-file fixes `production` any more.
+file fixes `production` any more. Both `install` and the exchange get `FBX_RETENTION_DAYS`: install
+sets the bucket default from it and the exchange locks each record for it in certification (spec
+1n, "Retention per phase"); in production the exchange refuses any value but 2,557 and locks each
+record for 2,555 days. Check 1.6 fails if the merged stack's exchange lacks it.
 
 **Test bucket.** `fbx-pilot-test-records-688090942172-us-east-1-an`: Object Lock `COMPLIANCE`, 1
 day (what `install` checks, fact 15), versioned, not replicated, `force_destroy = false`.
@@ -278,8 +281,8 @@ Each step runs only when the gate before it passes. Rollback is the R list below
 | W4 | none (SES checks) | `aws sesv2 get-email-identity --email-identity pilot.fbatchex.com`: `VerifiedForSendingStatus` true, DKIM `SUCCESS`, MAIL FROM `SUCCESS`; `aws ses describe-active-receipt-rule-set` names the rule | US$0.00 | none |
 | W5 | testers click the SES verification mail | `aws sesv2 get-email-identity` for each: verified | US$0.00 | R5 (the identities are in Terraform) |
 | W6 | SMTP key (section 5, steps 1-2). Before the create call W6 journals an `intent` line with the SHA-256 of every key the user holds (the snapshot); after it, a `key` line with the `key_sha256` that `ses-smtp-key.sh` printed for this call's own `create-access-key` answer, even when the script then fails. Only hashes are journaled (the leak check looks for the id in every file under `~/.config/fbx/`). A key that merely appears in IAM is never claimed. An `intent` with no `key` line, while IAM holds a key that is neither in its snapshot nor journaled, means a create may have finished unrecorded: W6 **stops** for the operator and makes no key. A rerun whose SMTP file holds a journaled key that `list-access-keys` still lists `Active` makes no new key; an SMTP file holding a key this rollout did not make stops W6 for the operator | the derived file exists, 0600, and holds a journaled key | US$0.00 | R2 |
-| W7 | the denied-write simulation (check 4.7) | every `EvalDecision` is `explicitDeny` | US$0.00 | none |
-| W8 | `pilot-play.sh <commit>` with `phase=certification`, `FBX_PILOT_DOMAIN=pilot.fbatchex.com`; before its first SSH read W8 pins the host key with `host-key.sh`, with the arguments `pilot-play.sh` uses | `dig +short pilot.fbatchex.com` equals the Elastic IP **before** the play starts Caddy; then `curl` is polled until both `https://pilot.fbatchex.com/` and `https://pilot.fbatchex.com/v1/markets` give `200` with `ssl_verify_result` 0, within a bound (`FBX_PILOT_READY_WAIT`, 300 s), and W8 fails naming the route that has not answered and its last answer when the bound runs out. `/` alone is not enough: the front's file server answers it while the exchange behind it crash-loops (the front shares the `net` container's network, and `depends_on: service_started` holds during a crash loop); `/v1/markets` is the route the reverse proxy sends to the exchange that needs no session (spec 1, and 1p's external check) | US$0.00 | R1 |
+| W7 | the denied-write simulation (check 4.7), the ECR pulls (check 4.8) and each writer role's own write (check 4.9) | every cross write `explicitDeny`; each role's `s3:PutObject` and `s3:PutObjectRetention` on its own bucket `allowed` | US$0.00 | none |
+| W8 | `pilot-play.sh <commit>` with `phase=certification`, `FBX_PILOT_DOMAIN=pilot.fbatchex.com`; before its first SSH read W8 pins the host key with `host-key.sh`, with the arguments `pilot-play.sh` uses | `dig +short pilot.fbatchex.com` equals the Elastic IP **before** the play starts Caddy; then `curl` is polled until both `https://pilot.fbatchex.com/` and `https://pilot.fbatchex.com/v1/markets` give `200` with `ssl_verify_result` 0, within a bound (`FBX_PILOT_READY_WAIT`, 300 s), and W8 fails naming the route that has not answered and its last answer when the bound runs out. Then W8 asks `/v1/markets` again once more than `fbx_budget::RECORDS_OUTAGE` (read from `crates/fbx-budget/src/lib.rs`) has passed since its first 200 (waiting at the same interval; the wait is that window plus under a second, so it needs no bound of its own), and fails unless that answer is `200 0`: the exchange answers 200 until its oldest unarchived record is older than that window, so a 200 inside it proves nothing about the records (rollout p1-20261126: 200 at +2 s, 503 from +5 s). `/` alone is not enough: the front's file server answers it while the exchange behind it crash-loops (the front shares the `net` container's network, and `depends_on: service_started` holds during a crash loop); `/v1/markets` is the route the reverse proxy sends to the exchange that needs no session (spec 1, and 1p's external check) | US$0.00 | R1 |
 | W9 | Caddy asks Let's Encrypt for a certificate (inside W8) | as W8 | US$0.00 | none |
 
 **Image file modes (finding of rollout p1-20261126, 2026-11-27).** `pilot-rollout.sh` runs under
@@ -312,7 +315,8 @@ are a `docker run` as the image's user, which the script already does with Docke
 **The rollout record.** `deploy/aws/pilot-rollout.sh <rollout id> <step>` runs each W step and
 appends one JSON line to `~/.config/fbx/pilot-rollout-<rollout id>.jsonl` (0600, outside the
 repository, no secrets or addresses) when the step **begins** and when it **ends**, with its exit
-code. Before W8 begins it records the host's state as it was: whether `/opt/fbx/phase` and
+code. Before the rollout's first W8 begins it records the host's state as it was (a later W8 records
+nothing, so R1 reads the first): whether `/opt/fbx/phase` and
 `/opt/fbx/state` exist and whether `docker volume inspect fbx_postgres` succeeds. Rollback reads
 this record and nothing else to decide what this rollout did. `pilot-rollout.sh <rollout id>
 rollback` runs R1 to R6 in order. R4 stops with exit 3 and the last retain-until date while a
@@ -388,7 +392,7 @@ Each slice is two commits: the failing checks, then the code. Each check is name
 | 1.3 | `pilot_net_joins_identity_admin_and_no_kratos_port_is_published` | `net` on two networks |
 | 1.4 | `pilot_kratos_alone_reaches_mail_out` | no `mail-out` |
 | 1.5 | `pilot_unit_merges_the_six_files_in_order` | the unit names three |
-| 1.6 | `pilot_phase_settings_come_from_host_env` | `production` fixed (fact 14) |
+| 1.6 | `pilot_phase_settings_come_from_host_env` (the exchange's `FBX_ENVIRONMENT`, `FBX_BACKUP_POSITION` and `FBX_RETENTION_DAYS`, install's `FBX_ENVIRONMENT` and `FBX_RETENTION_DAYS`) | `production` fixed (fact 14); the exchange without `FBX_RETENTION_DAYS` |
 
 **Slice 2: Kratos, Caddy and page, behaviour against real binaries.**
 
@@ -427,6 +431,7 @@ inside it, the play's secret and invite tasks only).
 | 4.6 | `ses_bounces_and_complaints_reach_the_alerts_topic` | no topic |
 | 4.7 | `both_cross_writes_are_denied` (live, before either journal starts: `simulate-principal-policy` of `s3:PutObject` for each role on the other's buckets, with each bucket policy) | no deny |
 | 4.8 | `certification_role_pulls_only_the_pilot_repositories` (mock plan; live: `simulate-principal-policy` of `ecr:BatchGetImage` on the four repositories allowed and on another repository denied) | no ECR grant |
+| 4.9 | `each_writer_role_writes_its_own_bucket` (live: `simulate-principal-policy` of `s3:PutObject` and `s3:PutObjectRetention` for `fbx-pilot-cert-writer` on the test bucket and `fbx-pilot-writer` on the primary bucket, with the bucket policy and the writer's keys: `s3:object-lock-mode` `COMPLIANCE`, `s3:object-lock-remaining-retention-days` and the retain-until date of the role's phase (`fbx-pilot-writer`: `RECORD_RETENTION`, 2,555 days; `fbx-pilot-cert-writer`: the test bucket's 1 day, `test_retention_days` in `stack.tf`), `s3:if-none-match` `*`, `aws:SecureTransport` true) | a retention grant under `s3:ObjectCreationOperation` |
 
 **Slice 5: the smoke from outside** (`check/pilot_smoke.py <origin>`, from the build machine).
 Only non-destructive checks run here, so the host's final state is green. Each check has a
