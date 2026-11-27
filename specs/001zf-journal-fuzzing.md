@@ -91,9 +91,10 @@ A push or pull-request job may not use `dl380` (`check/ci_jobs.py`, plan 1ze rul
 `.github/workflows/fuzz-journal.yml`, cron `23 5 * * *` (UTC), also `workflow_dispatch`,
 concurrency group `fuzz-journal` (queued, not cancelled), top permissions `contents: read`.
 
-- **`fuzz-journal`** (`[self-hosted, dl380]`, 330 minutes). Tool homes and `ci_cleanup.sh` as plan
-  1ze, the pinned nightly, cargo-fuzz 0.13.2 by `cargo install --locked`. Then
-  `python3 -I check/fuzz_journal.py run <outcome>`:
+- **`fuzz-journal`** (`[self-hosted, dl380]`, 390 minutes; section "Time budget"). Tool homes
+  and `ci_cleanup.sh` as plan 1ze, the pinned nightly, cargo-fuzz 0.13.2 by `cargo install
+  --locked`. Then two steps, so the outcome exists before anything is minimised (review round 1,
+  finding 3). The step `run`, `python3 -I check/fuzz_journal.py run <outcome>`:
   1. requires `FBX_FUZZ_HOME` (set to `/srv/data/fbx-fuzz`), an existing writable directory,
      else exit 2: a run never falls back to a temporary corpus;
   2. builds, writes the seeds;
@@ -101,21 +102,29 @@ concurrency group `fuzz-journal` (queued, not cancelled), top permissions `conte
      `$FBX_FUZZ_HOME/journal/<target>/corpus` plus the seeds, crashes into
      `$FBX_FUZZ_HOME/journal/<target>/crashes/<commit>-<run id>-<attempt>/`, a new directory per
      run (an existing one is exit 2), the run's own files under its `work/`;
-  4. minimises each corpus with `cargo fuzz cmin` and swaps it in only when cmin exits 0;
-  5. for each crash file: minimises it with `cargo fuzz tmin` (at most 600 s; never a timeout,
-     since each try of a hang costs the full 10 s), replays it with `RUST_BACKTRACE=1`
+  4. replays each crash file, at most 30 files and 30 s each, with `RUST_BACKTRACE=1`
      and AddressSanitizer symbolising through `addr2line` (required: the nightly ships no
      `llvm-symbolizer`, so an unsymbolised report names no function), and computes its signature
      from the replay's report: the kind (`panic`, `timeout`, `oom`, `crash`, or the sanitizer's name) and the
      SHA-256, first 12 hex digits, of the kind, the panic's file and the first eight stack
      function names in `fbx_journal`, `fbx_journal_fuzz` and the target, with addresses, hashes
      and line numbers removed, so a rebuilt commit
-     keeps its signature;
-  6. writes the outcome: commit, toolchain, cargo-fuzz version, per crash the target, kind,
+     keeps its signature. Crash files past the cap are named in the outcome's `unreplayed` list
+     and give a failure line;
+  5. writes the outcome: commit, toolchain, cargo-fuzz version, per crash the target, kind,
      signature and stored input paths, and `failures`, one line per part of the run that did not
-     finish (a target that exited non-zero with no crash file, a corpus not minimised). No input
-     bytes and no log lines. Once steps 1 and 2 held, the outcome is always written, with every
-     crash found, even when another part failed (review round 1, finding 2).
+     finish (a target that exited non-zero with no crash file, a phase past its budget, a corpus
+     not minimised). No input bytes and no log lines. Once steps 1 and 2 held, the outcome is
+     always written, with every crash found, even when another part failed (review round 1,
+     finding 2).
+
+  The step `minimise`, `python3 -I check/fuzz_journal.py minimise <outcome>`, then minimises each
+  corpus with `cargo fuzz cmin` and swaps it in only when cmin exits 0, minimises crash inputs
+  with `cargo fuzz tmin` (never a timeout, since each try of a hang costs the full 10 s): one
+  input per signature, at most 6 inputs and 150 s each; the rest stay stored unminimised, named
+  by their input path with `minimised` empty. It writes the outcome again with the minimised
+  paths and any new failure lines. The job's `outcome` output is the `minimise` step's, else the
+  `run` step's, so a minimisation cut off still files every crash.
   `fuzz_journal.py verdict` then fails the job on any crash and on any failure line, and prints
   each.
 - **`fuzz-journal-file`** (`issues: write`, 10 minutes, `needs: fuzz-journal`, unless cancelled):
@@ -130,6 +139,31 @@ concurrency group `fuzz-journal` (queued, not cancelled), top permissions `conte
   `refs/heads/main`.
 
 `check/ci_jobs.py` allows the writer job's one run line to be either filing command.
+
+### Time budget
+
+Every phase of the scheduled job has a budget the code enforces: each tool call runs in its own
+process group with a deadline, and past it the group is killed and a failure line written. The
+constants live in `check/fuzz_journal.py`; check S11 reads them and the workflow's
+`timeout-minutes` and fails if the sum does not fit.
+
+| Phase | Budget | Constant |
+|---|---|---|
+| build and seeds | 900 s (the build took 1 min 53 s on the 4-core box, section 6) | `BUILD_SECONDS` |
+| fuzzing, three targets at once | 14,400 s, then 300 s grace before the kill | `TIME_BOX`, `FUZZ_GRACE` |
+| replays for signatures | 30 files × 30 s | `REPLAY_FILES`, `REPLAY_SECONDS` |
+| `run` step in all | 16,500 s; its `timeout-minutes` 280 | `RUN_SECONDS` |
+| corpus minimisation | 3 targets × 400 s | `CMIN_SECONDS` |
+| crash input minimisation | 6 inputs × 150 s | `TMIN_FILES`, `TMIN_SECONDS` |
+| tidying | 300 s | `TIDY_SECONDS` |
+| `minimise` step in all | 2,400 s; its `timeout-minutes` 45 | `MINIMISE_SECONDS` |
+| every other step | its own `timeout-minutes`, 43 minutes together | read from the workflow |
+| margin | 1,200 s | `MARGIN_SECONDS` |
+
+S11 holds when every step of `fuzz-journal` has `timeout-minutes`, the `run` and `minimise` steps'
+limits cover `RUN_SECONDS` and `MINIMISE_SECONDS`, and the steps' limits plus the margin fit the
+job's: 43 + 280 + 45 = 368 minutes, plus 20, is 388 of 390. A self-hosted job may run up to five
+days ("Each job in a workflow can run for up to 5 days of execution time", docs.github.com/en/actions/reference/limits, read 2026-11-27), so 390 minutes is allowed on the DL380.
 
 ## 7. Checks
 
@@ -152,7 +186,8 @@ concurrency group `fuzz-journal` (queued, not cancelled), top permissions `conte
 | S6 | `run` on a stand-in `cargo`: three four-hour `-fork=4` runs on the corpus under `FBX_FUZZ_HOME`, three `cmin`s, one crash with W1's signature, minimised, no input byte in the outcome, `verdict` exit 1; a clean run `verdict` exit 0. `FBX_FUZZ_HOME` unset or missing, cargo-fuzz 0.13.1 or no nightly: exit 2, nothing written; filing with no outcome opens `fuzz journal: fuzz-run-failed`; an input path with `..` is refused | Fall back to a temp dir |
 | S7 | `run` and `file` on another `GITHUB_REF`: exit non-zero, no GitHub call | No branch check |
 | S10 | A run with a crash in `record_line` while `segment_bytes` exits non-zero with no crash file: the outcome holds the crash and a failure line, `verdict` exit 1 naming both; filing with `fuzz-run-failed` already open comments on it and still opens the crash's own issue | Failures raised before the outcome is written |
-| S8 | The workflow and `ci.yml` pin the same nightly and cargo-fuzz; only the file job has `issues: write`; both jobs main only; `timeout-minutes` covers the time box | Drifted pins |
+| S11 | The budget sum above, from the code's constants and the workflow file; `run` writes the outcome with no `cmin` or `tmin` call; 40 crash files give 30 replays and 10 named unreplayed with a failure line; 8 signatures give 6 `tmin` calls, each `-max_total_time` at most 150, the rest with `minimised` empty; a deadline kills the call's whole process group | Minimisation inside `run`, no caps |
+| S8 | The workflow and `ci.yml` pin the same nightly and cargo-fuzz; only the file job has `issues: write`; both jobs main only | Drifted pins |
 | J5 | `ci_jobs.py`: the writer job may run either filing command, and nothing else | Any command |
 
 Wrong-build outputs (time to find from the seed corpus, `-seed=1`, five-minute cap) are in
