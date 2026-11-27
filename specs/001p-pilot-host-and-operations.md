@@ -334,7 +334,7 @@ That is 5.5 working days, above the plan's 3 to 4; the sync and the external acc
 
 ## 15. Done when
 
-Each check fails hard when a tool is missing or cannot run, and never skips. Infrastructure checks use the real tools against the real account. Rows marked CI run on the fleet (`fbx-heavy`); the others need the pilot account (state: Terraform applied at the commit) and run from the operator's machine or the host.
+Each check fails hard when a tool is missing or cannot run, and never skips. Infrastructure checks use the real tools against the real account. Rows marked CI run on the DL380 runner (`dl380`); the others need the pilot account (state: Terraform applied at the commit) and run from the operator's machine or the host.
 
 | # | Claim | Command | Outcome | Where |
 |---|---|---|---|---|
