@@ -927,6 +927,7 @@ const LISTEN_SETTINGS: [&str; 4] = [
 /// The real `fbx-exchange`, started as deployed.
 struct Exchange {
     child: Child,
+    journal: String,
     announced: Vec<(
         &'static str,
         tokio::sync::watch::Receiver<Option<SocketAddr>>,
@@ -963,7 +964,16 @@ fn spawn(settings: &[(String, String)]) -> Exchange {
             }
         }
     });
-    Exchange { child, announced }
+    let journal = settings
+        .iter()
+        .find(|(k, _)| k == "FBX_JOURNAL_URL")
+        .and_then(|(_, url)| url.rsplit_once('/'))
+        .map_or_else(String::new, |(_, name)| name.to_owned());
+    Exchange {
+        child,
+        journal,
+        announced,
+    }
 }
 
 impl Exchange {
@@ -973,7 +983,11 @@ impl Exchange {
         if let Some(mut out) = self.child.stderr.take() {
             out.read_to_string(&mut stderr).await.expect("stderr reads");
         }
-        Some(format!("the exchange exited: {exit}: {stderr}"))
+        Some(format!(
+            "the exchange exited: {exit}: {stderr} (journal database {}; the server log names \
+             each session's database)",
+            self.journal
+        ))
     }
 
     async fn alive(&mut self) {
