@@ -106,6 +106,7 @@ esac
 """,
     "curl": r"""#!/usr/bin/env bash
 printf 'curl %s\n' "$*" >> "$FAKE/log"
+if [ -e "$FAKE/exchange-down" ] && [ "${!#}" = https://pilot.fbatchex.com/v1/markets ]; then printf '502 0'; exit 0; fi
 if [ -e "$FAKE/curl-never" ]; then printf '000 0'; echo "curl: (35) tlsv1 alert internal error" >&2; exit 35; fi
 left="$(cat "$FAKE/curl-fails" 2>/dev/null || echo 0)"
 if [ "$left" -gt 0 ]; then echo $(( left - 1 )) > "$FAKE/curl-fails"; printf '000 0'; echo "curl: (35) tlsv1 alert internal error" >&2; exit 35; fi
@@ -611,7 +612,7 @@ def w8_waits_for_the_front_within_a_bound(rig):
     os.environ["FBX_PILOT_READY_EVERY"] = "0"
     try:
         rc, _, err = rig.run("slow", "W8", COMMIT)
-        curls = [l for l in rig.log().splitlines() if l.startswith("curl ")]
+        curls = [l for l in rig.log().splitlines() if l.startswith("curl ") and l.endswith(" https://pilot.fbatchex.com/")]
         if rc != 0 or len(curls) != 3:
             problems.append(f"W8 did not poll the front until it answered 200 0: exit {rc}, {len(curls)} curl calls, {err[-200:]}")
         (rig.fake / "curl-never").touch()
@@ -627,13 +628,39 @@ def w8_waits_for_the_front_within_a_bound(rig):
     check("B.12", "w8_waits_for_the_front_within_a_bound", problems)
 
 
+def w8_needs_the_exchange_behind_the_front(rig):
+    problems = []
+    (rig.fake / "exchange-down").touch()
+    os.environ["FBX_PILOT_READY_EVERY"] = "0"
+    os.environ["FBX_PILOT_READY_WAIT"] = "1"
+    try:
+        rc, _, err = rig.run("down", "W8", COMMIT)
+        urls = [l.split()[-1] for l in rig.log().splitlines() if l.startswith("curl ")]
+        if rc == 0:
+            problems.append("W8 passed while / answered 200 0 and /v1/markets, the route to the exchange, answered 502")
+        if "https://pilot.fbatchex.com/v1/markets" not in urls:
+            problems.append(f"W8 never asked https://pilot.fbatchex.com/v1/markets: {urls}")
+        if "https://pilot.fbatchex.com/v1/markets gives 502 0" not in err or "within 1 s" not in err:
+            problems.append(f"W8 did not fail naming /v1/markets, its last answer and its bound: {err[-300:]}")
+        (rig.fake / "exchange-down").unlink()
+        rc, _, err = rig.run("up", "W8", COMMIT)
+        urls = [l.split()[-1] for l in rig.log().splitlines() if l.startswith("curl ")]
+        if rc != 0 or "https://pilot.fbatchex.com/v1/markets" not in urls:
+            problems.append(f"W8 did not pass once /v1/markets answered 200 0: exit {rc}, {urls}, {err[-200:]}")
+    finally:
+        os.environ.pop("FBX_PILOT_READY_EVERY", None)
+        os.environ.pop("FBX_PILOT_READY_WAIT", None)
+    check("B.13", "w8_needs_the_exchange_behind_the_front", problems)
+
+
 def main():
     for tool in ("bash", "awk", "sed", "paste", "python3", "sha256sum"):
         if shutil.which(tool) is None:
             sys.exit(f"FAIL: {tool} is required")
     tests = (steps_record_begin_and_end, w8_records_the_host_first, rollback_follows_the_record, locked_versions_stop_r4,
              r4_keeps_a_bucket_from_before, r3_restores_only_its_own, failures_fail, w6_key_journal, rule_set_restore,
-             r4_needs_this_stacks_state, w8_pins_the_host_key_before_its_first_ssh, w8_waits_for_the_front_within_a_bound)
+             r4_needs_this_stacks_state, w8_pins_the_host_key_before_its_first_ssh, w8_waits_for_the_front_within_a_bound,
+             w8_needs_the_exchange_behind_the_front)
     for test in tests:
         with tempfile.TemporaryDirectory() as tmp:
             test(Rig(Path(tmp)))
