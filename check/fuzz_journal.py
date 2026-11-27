@@ -3,9 +3,11 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -24,7 +26,18 @@ LIMITS = ["-timeout=10", "-rss_limit_mb=2048", "-malloc_limit_mb=512"]
 TIME_BOX = 14400
 FORKS = 4
 TMIN_RUNS = 20000
-TMIN_SECONDS = 600
+BUILD_SECONDS = 900
+FUZZ_GRACE = 300
+REPLAY_FILES = 30
+REPLAY_SECONDS = 30
+RUN_SECONDS = BUILD_SECONDS + TIME_BOX + FUZZ_GRACE + REPLAY_FILES * REPLAY_SECONDS
+CMIN_SECONDS = 400
+TMIN_FILES = 6
+TMIN_SECONDS = 150
+TMIN_SLACK = 15
+TIDY_SECONDS = 300
+MINIMISE_SECONDS = len(SMOKE_RUNS) * CMIN_SECONDS + TMIN_FILES * TMIN_SECONDS + TIDY_SECONDS
+MARGIN_SECONDS = 1200
 PREFIX = "fuzz journal: "
 RUN_KEY = "fuzz-run-failed"
 KINDS = ("crash", "timeout", "oom", "leak", "slow-unit")
@@ -32,7 +45,7 @@ HEX40 = re.compile(r"[0-9a-f]{40}")
 SIG = re.compile(r"[0-9a-f]{12}")
 KIND = re.compile(r"[a-z-]{1,40}")
 RUN_ID = re.compile(r"[0-9]{1,20}")
-FAILURE = re.compile(r"[A-Za-z0-9_ ().,:/=-]{1,300}")
+FAILURE = re.compile(r"[A-Za-z0-9_ ().,;:/=-]{1,300}")
 FRAME = re.compile(r"^\s*#\d+ 0x[0-9a-f]+ in (\S+)")
 PANIC = re.compile(r"panicked at (\S+?):\d+:\d+")
 LIBFUZZER = re.compile(r"ERROR: libFuzzer: ([a-z-]+)")
@@ -55,6 +68,36 @@ def cargo(args, **kw):
         raise Hard(f"cargo {' '.join(args)} could not start: {e}") from e
 
 
+def kill_group(p):
+    try:
+        os.killpg(p.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+def bounded(args, seconds, capture=False, quiet=False, env=None):
+    out = subprocess.PIPE if capture else subprocess.DEVNULL if quiet else None
+    try:
+        p = subprocess.Popen(args, cwd=ROOT, stdout=out, stderr=out, text=True, errors="replace", env=env, start_new_session=True)
+    except OSError as e:
+        raise Hard(f"{' '.join(args[:4])} could not start: {e}") from e
+    try:
+        stdout, stderr = p.communicate(timeout=None if seconds is None else max(seconds, 0.1))
+        return subprocess.CompletedProcess(args, p.returncode, stdout, stderr)
+    except subprocess.TimeoutExpired:
+        kill_group(p)
+        stdout, stderr = p.communicate()
+        return subprocess.CompletedProcess(args, None, stdout, stderr)
+
+
+def cargo_within(args, seconds, **kw):
+    return bounded(["cargo", f"+{NIGHTLY}", *args], seconds, **kw)
+
+
+def left(deadline):
+    return None if deadline is None else max(deadline - time.monotonic(), 0)
+
+
 def fuzz_args(sub, target, *rest):
     return ["fuzz", sub, "--fuzz-dir", "fuzz", "--target-dir", "fuzz/target", target, *rest]
 
@@ -72,13 +115,13 @@ def need_tools():
         raise Hard(f"cargo +{NIGHTLY} fuzz --version gave {got!r} (exit {r.returncode}), not cargo-fuzz {CARGO_FUZZ}")
 
 
-def build_and_seed(seeds):
-    r = cargo(["fuzz", "build", "--fuzz-dir", "fuzz", "--target-dir", "fuzz/target"])
+def build_and_seed(seeds, deadline=None):
+    r = cargo_within(["fuzz", "build", "--fuzz-dir", "fuzz", "--target-dir", "fuzz/target"], left(deadline))
     if r.returncode != 0:
-        raise Hard(f"the fuzz targets did not build (exit {r.returncode})")
-    r = cargo(["run", "--locked", "--release", "--manifest-path", "fuzz/Cargo.toml", "--target-dir", "fuzz/target", "--bin", "seed_corpus", "--", str(seeds)])
+        raise Hard(f"the fuzz targets did not build (exit {r.returncode}; none is past the {BUILD_SECONDS} s budget)")
+    r = cargo_within(["run", "--locked", "--release", "--manifest-path", "fuzz/Cargo.toml", "--target-dir", "fuzz/target", "--bin", "seed_corpus", "--", str(seeds)], left(deadline))
     if r.returncode != 0:
-        raise Hard(f"the seed corpus was not written (exit {r.returncode})")
+        raise Hard(f"the seed corpus was not written (exit {r.returncode}; none is past the {BUILD_SECONDS} s budget)")
     for target in TARGETS:
         if not any((seeds / target).glob("*")):
             raise Hard(f"the seed corpus for {target} is empty")
@@ -177,7 +220,7 @@ def run(out):
     need_tools()
     seeds = home / "journal" / "seeds" / stamp
     shutil.rmtree(seeds, ignore_errors=True)
-    build_and_seed(seeds)
+    build_and_seed(seeds, time.monotonic() + BUILD_SECONDS)
     procs = {}
     for target in TARGETS:
         base = home / "journal" / target
@@ -189,42 +232,81 @@ def run(out):
         (crashes / "work").mkdir(parents=True)
         log = open(crashes / "work" / "fuzz.log", "w")
         try:
-            p = subprocess.Popen(["cargo", f"+{NIGHTLY}", *fuzz_args("run", target, str(corpus), str(seeds / target), "--", f"-fork={FORKS}", "-ignore_crashes=1", "-ignore_timeouts=1", "-ignore_ooms=1", f"-max_total_time={TIME_BOX}", *LIMITS, *dictionary(target, seeds), f"-artifact_prefix={crashes}/")], cwd=ROOT, stdout=log, stderr=subprocess.STDOUT)
+            p = subprocess.Popen(["cargo", f"+{NIGHTLY}", *fuzz_args("run", target, str(corpus), str(seeds / target), "--", f"-fork={FORKS}", "-ignore_crashes=1", "-ignore_timeouts=1", "-ignore_ooms=1", f"-max_total_time={TIME_BOX}", *LIMITS, *dictionary(target, seeds), f"-artifact_prefix={crashes}/")], cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
         except OSError as e:
             raise Hard(f"cargo fuzz run {target} could not start: {e}") from e
         procs[target] = (p, crashes, log)
-    crashes_found = []
+    end = time.monotonic() + TIME_BOX + FUZZ_GRACE
     failed = []
+    found = []
     for target, (p, crashes, log) in procs.items():
-        code = p.wait()
+        try:
+            code = p.wait(timeout=left(end))
+        except subprocess.TimeoutExpired:
+            kill_group(p)
+            p.wait()
+            code = None
+            failed.append(f"{target} ran past its {TIME_BOX + FUZZ_GRACE} s budget and was stopped")
         log.close()
-        found = sorted(a for a in crashes.iterdir() if a.is_file() and artifact_kind(a))
-        if code != 0 and not found:
+        mine = sorted(a for a in crashes.iterdir() if a.is_file() and artifact_kind(a))
+        if code not in (0, None) and not mine:
             failed.append(f"{target} (exit {code})")
-        r = cargo(fuzz_args("cmin", target, str(home / "journal" / target / "corpus"), "--", *LIMITS), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        if r.returncode != 0:
-            failed.append(f"{target} corpus minimisation (exit {r.returncode})")
-        for artifact in found:
-            small = crashes / "work" / f"minimized-{artifact.name}"
-            replay_input = artifact
-            if artifact_kind(artifact) != "timeout":
-                tmin = cargo(fuzz_args("tmin", target, str(artifact), "-r", str(TMIN_RUNS), "--", *LIMITS, f"-max_total_time={TMIN_SECONDS}", f"-exact_artifact_path={small}"), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                if tmin.returncode == 0 and small.is_file():
-                    replay_input = small
-            replay = cargo(fuzz_args("run", target, str(replay_input), "--", *LIMITS), capture_output=True, text=True, errors="replace", env=symbolized())
-            (crashes / "work" / f"{artifact.name}.replay.log").write_text(replay.stdout + replay.stderr)
-            kind, sig = signature(artifact_kind(artifact), replay.stdout + replay.stderr)
-            crashes_found.append({
-                "target": target,
-                "kind": kind,
-                "signature": sig,
-                "input": str(artifact),
-                "minimised": str(small) if replay_input == small else None,
-                "reproduced": replay.returncode != 0,
-            })
-    outcome = {"commit": commit, "toolchain": NIGHTLY, "cargo_fuzz": CARGO_FUZZ, "crashes": crashes_found, "failures": failed}
+        found += [(target, a) for a in mine]
+    crashes_found = []
+    unreplayed = []
+    end = time.monotonic() + REPLAY_FILES * REPLAY_SECONDS
+    for target, artifact in found:
+        if len(crashes_found) >= REPLAY_FILES or left(end) < 1:
+            unreplayed.append({"target": target, "kind": artifact_kind(artifact), "input": str(artifact)})
+            continue
+        replay = cargo_within(fuzz_args("run", target, str(artifact), "--", *LIMITS), min(REPLAY_SECONDS, left(end)), capture=True, env=symbolized())
+        text = (replay.stdout or "") + (replay.stderr or "")
+        (artifact.parent / "work" / f"{artifact.name}.replay.log").write_text(text)
+        kind, sig = signature(artifact_kind(artifact), text)
+        crashes_found.append({
+            "target": target,
+            "kind": kind,
+            "signature": sig,
+            "input": str(artifact),
+            "minimised": None,
+            "reproduced": replay.returncode != 0,
+        })
+    for target in TARGETS:
+        n = len([u for u in unreplayed if u["target"] == target])
+        if n:
+            failed.append(f"{target}: {n} crash file(s) not replayed, the replay budget was spent; the outcome names them")
+    outcome = {"commit": commit, "toolchain": NIGHTLY, "cargo_fuzz": CARGO_FUZZ, "crashes": crashes_found, "failures": failed, "unreplayed": unreplayed}
     Path(out).write_text(json.dumps(outcome, sort_keys=True))
     return outcome
+
+
+def minimise(out):
+    daily_audit.need_main()
+    home = need_home()
+    need_tools()
+    o = load_outcome(Path(out).read_text())
+    failed = list(o["failures"])
+    for target in TARGETS:
+        r = cargo_within(fuzz_args("cmin", target, str(home / "journal" / target / "corpus"), "--", *LIMITS), CMIN_SECONDS, quiet=True)
+        if r.returncode != 0:
+            failed.append(f"{target} corpus minimisation (exit {r.returncode})" if r.returncode is not None else f"{target} corpus minimisation past its {CMIN_SECONDS} s budget")
+    seen = set()
+    end = time.monotonic() + TMIN_FILES * TMIN_SECONDS
+    for c in o["crashes"]:
+        if c["kind"] == "timeout" or (c["target"], c["signature"]) in seen:
+            continue
+        seen.add((c["target"], c["signature"]))
+        artifact = Path(c["input"])
+        if len([x for x in o["crashes"] if x["minimised"]]) >= TMIN_FILES or left(end) < TMIN_SLACK + 1 or not artifact.is_relative_to(home):
+            continue
+        small = artifact.parent / "work" / f"minimized-{artifact.name}"
+        seconds = min(TMIN_SECONDS, left(end))
+        tmin = cargo_within(fuzz_args("tmin", c["target"], str(artifact), "-r", str(TMIN_RUNS), "--", *LIMITS, f"-max_total_time={int(seconds) - TMIN_SLACK}", f"-exact_artifact_path={small}"), seconds, quiet=True)
+        if tmin.returncode == 0 and small.is_file():
+            c["minimised"] = str(small)
+    o["failures"] = failed
+    Path(out).write_text(json.dumps(o, sort_keys=True))
+    return o
 
 
 def checked_path(value, what):
@@ -233,6 +315,12 @@ def checked_path(value, what):
     if not isinstance(value, str) or not re.fullmatch(r"/[A-Za-z0-9_./-]{1,400}", value) or ".." in value:
         raise Hard(f"{what} {value!r} is not a path this run writes")
     return value
+
+
+def unreplayed(u):
+    if u["target"] not in TARGETS:
+        raise Hard(f"target {u['target']!r} is not one this run fuzzes")
+    return {"target": u["target"], "kind": daily_audit.checked(KIND, u["kind"], "kind"), "input": checked_path(u["input"], "input")}
 
 
 def load_outcome(text):
@@ -258,6 +346,7 @@ def load_outcome(text):
             "cargo_fuzz": daily_audit.checked(re.compile(re.escape(CARGO_FUZZ)), o["cargo_fuzz"], "cargo-fuzz version"),
             "crashes": crashes,
             "failures": [daily_audit.checked(FAILURE, f, "failure line") for f in o["failures"]],
+            "unreplayed": [unreplayed(u) for u in o["unreplayed"]],
         }
     except (ValueError, KeyError, TypeError, AttributeError) as e:
         raise Hard(f"the outcome is not one this run wrote ({type(e).__name__})") from e
@@ -352,6 +441,10 @@ def main():
             o = run(args[1])
             print(f"PASS: fuzzed {o['commit']}: {len(o['crashes'])} crash(es)")
             return 0
+        if len(args) == 2 and args[0] == "minimise":
+            o = minimise(args[1])
+            print(f"PASS: minimised at {o['commit']}: {len([c for c in o['crashes'] if c['minimised']])} crash input(s); {len(o['failures'])} failure line(s)")
+            return 0
         if len(args) == 2 and args[0] == "verdict":
             return verdict(args[1])
         if args == ["file"]:
@@ -359,7 +452,7 @@ def main():
     except daily_audit.Hard as e:
         print(f"FAIL: {e}", file=sys.stderr)
         return 1 if args and args[0] in ("file", "verdict") else 2
-    print("usage: fuzz_journal.py smoke | run <outcome> | verdict <outcome> | file", file=sys.stderr)
+    print("usage: fuzz_journal.py smoke | run <outcome> | minimise <outcome> | verdict <outcome> | file", file=sys.stderr)
     return 2
 
 
