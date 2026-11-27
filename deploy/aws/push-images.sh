@@ -51,14 +51,8 @@ probe() {
     front) echo 'caddy adapt --config /etc/caddy/Caddyfile --adapter caddyfile && ! find /srv/site ! -readable -o -type d ! -executable | grep . >&2' ;;
   esac
 }
+declare -A deploy
 for service in exchange minio chrony front; do
-  if ! why="$(docker run --rm --network none --entrypoint sh "fbx-$service:$commit" -c "$(probe "$service")" 2>&1 >/dev/null)"; then
-    echo "fbx-$service:$commit does not run its own files as the image's user: $why; refused, nothing pushed" >&2
-    exit 1
-  fi
-done
-for service in exchange minio chrony front; do
-  image="fbx-$service:$commit"
   target="$registry/fbx-$service:$commit"
   if found="$(aws ecr describe-images --region "$region" --repository-name "fbx-$service" --image-ids "imageTag=$commit" 2>&1 >/dev/null)"; then
     digest="$(aws ecr describe-images --region "$region" --repository-name "fbx-$service" --image-ids "imageTag=$commit" --query 'imageDetails[0].imageDigest' --output text)"
@@ -66,14 +60,32 @@ for service in exchange minio chrony front; do
     docker pull -q "$registry/fbx-$service@$digest" >/dev/null
     label="$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$registry/fbx-$service@$digest")"
     [ "$label" = "$commit" ] || { echo "$target is already in ECR (tags are immutable) but its image's revision label is '$label', not $commit; it is not this commit's build: refused" >&2; exit 1; }
-    echo "fbx-$service:$commit is already in ECR with the revision label $commit; tags are immutable"
+    deploy[$service]="$registry/fbx-$service@$digest"
   elif grep -qF ImageNotFoundException <<<"$found"; then
-    docker tag "$image" "$target"
-    docker push -q "$target" >/dev/null
-    digest="$(aws ecr describe-images --region "$region" --repository-name "fbx-$service" --image-ids "imageTag=$commit" --query 'imageDetails[0].imageDigest' --output text)"
+    deploy[$service]="fbx-$service:$commit"
   else
     echo "describe-images for $target failed: $found" >&2
     exit 1
+  fi
+done
+for service in exchange minio chrony front; do
+  if ! why="$(docker run --rm --network none --entrypoint sh "${deploy[$service]}" -c "$(probe "$service")" 2>&1 >/dev/null)"; then
+    if [ "${deploy[$service]}" = "fbx-$service:$commit" ]; then
+      echo "fbx-$service:$commit does not run its own files as the image's user: $why; refused, nothing pushed" >&2
+    else
+      echo "${deploy[$service]}, already in ECR as fbx-$service:$commit and the image W8 would deploy, does not run its own files as the image's user: $why; ECR tags are immutable, so this commit's image cannot be replaced: fix the build and push a new commit; refused, nothing pushed" >&2
+    fi
+    exit 1
+  fi
+done
+for service in exchange minio chrony front; do
+  if [ "${deploy[$service]}" = "fbx-$service:$commit" ]; then
+    docker tag "fbx-$service:$commit" "$registry/fbx-$service:$commit"
+    docker push -q "$registry/fbx-$service:$commit" >/dev/null
+    digest="$(aws ecr describe-images --region "$region" --repository-name "fbx-$service" --image-ids "imageTag=$commit" --query 'imageDetails[0].imageDigest' --output text)"
+  else
+    digest="${deploy[$service]#*@}"
+    echo "fbx-$service:$commit is already in ECR with the revision label $commit; tags are immutable"
   fi
   echo "fbx-$service $registry/fbx-$service@$digest"
 done
