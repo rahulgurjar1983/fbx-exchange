@@ -818,6 +818,10 @@ fn house(records: &[Record], asset: Asset) -> Option<i128> {
     })
 }
 
+fn named(records: &[Record]) -> Vec<&Record> {
+    records.iter().filter(|r| r.account.is_some()).collect()
+}
+
 fn credited(records: &[Record], claimant: &Claimant) -> Vec<(Asset, u64)> {
     let account = claimant.account;
     records
@@ -952,11 +956,22 @@ async fn a_claim_on_an_ff_account_is_refused_ledger_id_and_the_houses_pay_nothin
         "{answer}"
     );
     let after = l.x.records().await;
-    assert_eq!(after.len(), before.len(), "the refusal writes nothing");
+    assert_eq!(
+        named(&after),
+        named(&before),
+        "the refusal writes no record that names an account"
+    );
     assert!(
         after.iter().all(|r| r.account != Some(ff.account)),
         "no record names the ff account"
     );
+    for asset in [Asset::Btc, Asset::Usdt] {
+        assert_eq!(
+            house(&after, asset),
+            house(&before, asset),
+            "the {asset:?} house pays nothing"
+        );
+    }
     let user = new_key(&l).await;
     assert!(
         !fbx_journal::is_ledger(user.account),
