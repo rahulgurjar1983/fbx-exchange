@@ -32,6 +32,7 @@ HEX40 = re.compile(r"[0-9a-f]{40}")
 SIG = re.compile(r"[0-9a-f]{12}")
 KIND = re.compile(r"[a-z-]{1,40}")
 RUN_ID = re.compile(r"[0-9]{1,20}")
+FAILURE = re.compile(r"[A-Za-z0-9_ ().,:/=-]{1,300}")
 FRAME = re.compile(r"^\s*#\d+ 0x[0-9a-f]+ in (\S+)")
 PANIC = re.compile(r"panicked at (\S+?):\d+:\d+")
 LIBFUZZER = re.compile(r"ERROR: libFuzzer: ([a-z-]+)")
@@ -221,9 +222,7 @@ def run(out):
                 "minimised": str(small) if replay_input == small else None,
                 "reproduced": replay.returncode != 0,
             })
-    if failed:
-        raise Hard(f"the fuzz run did not finish: {', '.join(failed)}")
-    outcome = {"commit": commit, "toolchain": NIGHTLY, "cargo_fuzz": CARGO_FUZZ, "crashes": crashes_found}
+    outcome = {"commit": commit, "toolchain": NIGHTLY, "cargo_fuzz": CARGO_FUZZ, "crashes": crashes_found, "failures": failed}
     Path(out).write_text(json.dumps(outcome, sort_keys=True))
     return outcome
 
@@ -258,6 +257,7 @@ def load_outcome(text):
             "toolchain": daily_audit.checked(re.compile(re.escape(NIGHTLY)), o["toolchain"], "toolchain"),
             "cargo_fuzz": daily_audit.checked(re.compile(re.escape(CARGO_FUZZ)), o["cargo_fuzz"], "cargo-fuzz version"),
             "crashes": crashes,
+            "failures": [daily_audit.checked(FAILURE, f, "failure line") for f in o["failures"]],
         }
     except (ValueError, KeyError, TypeError, AttributeError) as e:
         raise Hard(f"the outcome is not one this run wrote ({type(e).__name__})") from e
@@ -267,7 +267,9 @@ def verdict(path):
     o = load_outcome(Path(path).read_text())
     for c in o["crashes"]:
         print(f"FAIL {c['target']} {c['kind']} {c['signature']}: {c['minimised'] or c['input']}")
-    if o["crashes"]:
+    for f in o["failures"]:
+        print(f"FAIL did not finish: {f}")
+    if o["crashes"] or o["failures"]:
         return 1
     print(f"PASS: no crash in {', '.join(TARGETS)} at {o['commit']}")
     return 0
@@ -317,6 +319,15 @@ def file():
         ])))
     else:
         o = load_outcome(text)
+        if o["failures"]:
+            reports.append((RUN_KEY, "\n".join([
+                "The journal fuzz job wrote its outcome, but these parts of the run did not finish:",
+                "",
+                *[f"- {f}" for f in o["failures"]],
+                "",
+                f"- Commit: {o['commit']}",
+                f"- Run: {run_url}",
+            ])))
         seen = set()
         for c in o["crashes"]:
             if key(c) not in seen:
