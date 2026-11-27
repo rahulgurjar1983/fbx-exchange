@@ -197,13 +197,19 @@ if docker volume inspect fbx_postgres >/dev/null 2>&1; then echo fbx_postgres=tr
 HOST
 }
 w8() {
-  local commit="${1:?W8 needs the commit}" ip got answer
+  local commit="${1:?W8 needs the commit}" ip got answer wait_s every end
   ip="$(tf output -raw exchange_public_ip)"
   got="$(dig +short "$domain" @1.1.1.1)"
   [ "$got" = "$ip" ] || refuse "$domain resolves to [$got], not the Elastic IP; the play would start Caddy before its name works"
   FBX_PILOT_DOMAIN="$domain" FBX_PILOT_PHASE=certification bash "$here/pilot-play.sh" "$commit"
-  answer="$(curl -sS -o /dev/null -w '%{http_code} %{ssl_verify_result}' "https://$domain/")"
-  [ "$answer" = "200 0" ] || refuse "https://$domain/ gives $answer, not 200 0"
+  wait_s="${FBX_PILOT_READY_WAIT:-300}"
+  every="${FBX_PILOT_READY_EVERY:-5}"
+  end=$(( $(date +%s) + wait_s ))
+  while :; do
+    if answer="$(curl -sS --max-time 20 -o /dev/null -w '%{http_code} %{ssl_verify_result}' "https://$domain/")" && [ "$answer" = "200 0" ]; then break; fi
+    [ "$(date +%s)" -lt "$end" ] || refuse "https://$domain/ gives $answer, not 200 0, within $wait_s s of the play"
+    sleep "$every"
+  done
   pass "https://$domain/ answers 200 with a verified certificate"
 }
 
@@ -215,7 +221,10 @@ run() {
     W2) extra=",\"resources\":[$(sed -nE 's/^resource "([a-z0-9_]+)" "([a-z0-9_]+)".*/"\1.\2"/p' "$here/terraform/pilot/stack.tf" | paste -sd, -)]" ;;
   esac
   if [ "$step" = W8 ]; then
-    local state
+    local state instance
+    instance="$(aws ec2 describe-instances --region us-east-1 --filters Name=tag:Name,Values=fbx-pilot-exchange Name=instance-state-name,Values=running --query 'Reservations[].Instances[].InstanceId' --output text)"
+    [[ "$instance" =~ ^i-[0-9a-f]+$ ]] || { echo "FAIL W8: not one running exchange host: $instance" >&2; exit 1; }
+    bash "$here/host-key.sh" "$(tf output -raw exchange_public_ip)" "$instance" "$config/pilot-exchange-known_hosts" us-east-1 || { echo "FAIL W8: host-key.sh could not pin the exchange host's key" >&2; exit 1; }
     state="$(host_state)" || { echo "FAIL W8: could not read the host's state before the play" >&2; exit 1; }
     note W8 host ",\"phase_marker\":$(sed -n 's|^/opt/fbx/phase=||p' <<<"$state"),\"state_dir\":$(sed -n 's|^/opt/fbx/state=||p' <<<"$state"),\"postgres_volume\":$(sed -n 's|^fbx_postgres=||p' <<<"$state")"
   fi
