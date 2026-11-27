@@ -419,6 +419,16 @@ def main():
     pins = (wf["env"]["FUZZ_NIGHTLY"], wf["env"]["CARGO_FUZZ_VERSION"], ci["jobs"]["fuzz-smoke"]["env"]["FUZZ_NIGHTLY"], ci["jobs"]["fuzz-smoke"]["env"]["CARGO_FUZZ_VERSION"])
     udeps = [s["with"]["toolchain"] for s in ci["jobs"]["check"]["steps"] if "rust-toolchain" in str(s.get("uses", "")) and "nightly" in s["with"]["toolchain"]]
     claim("S8 pins", pins == (fuzz_journal.NIGHTLY, fuzz_journal.CARGO_FUZZ) * 2 and udeps == [fuzz_journal.NIGHTLY], f"pins {pins}, check job nightly {udeps}")
+    smoke_steps = ci["jobs"]["fuzz-smoke"]["steps"]
+    runs = [str(st.get("run", "")).strip() for st in smoke_steps]
+    def tools(job):
+        found = set()
+        for st in ci["jobs"][job]["steps"]:
+            if "install-action" in str(st.get("uses", "")):
+                found |= {t for t in str(st["with"]["tool"]).split(",") if t.startswith(("cargo-audit@", "cargo-deny@"))}
+        return found
+    need = ["cargo audit --deny warnings --file fuzz/Cargo.lock", "cargo deny --manifest-path fuzz/Cargo.toml check", "python3 -I check/fuzz_journal_selftest.py real"]
+    claim("S13 fuzz dependencies", all(n in runs for n in need) and len(tools("check")) == 2 and tools("fuzz-smoke") == tools("check"), f"fuzz-smoke runs {runs}, tools {tools('fuzz-smoke')} vs check {tools('check')}")
     writers = [j for j, job in jobs.items() if (job.get("permissions") or {}).get("issues") == "write"]
     claim("S8 writer", writers == ["fuzz-journal-file"], f"writers {writers}")
     claim("S8 main", all("github.ref == 'refs/heads/main'" in str(job.get("if", "")) for job in jobs.values()), "a job without the main-only if")
