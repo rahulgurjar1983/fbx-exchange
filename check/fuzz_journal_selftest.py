@@ -305,7 +305,7 @@ def main():
         claim("S6 time box", len(ran) == 3 and all(f"-max_total_time={fuzz_journal.TIME_BOX}" in c and f"-fork={fuzz_journal.FORKS}" in c for c in ran), f"{len(ran)} long runs")
         corpus = [c for c in ran if str(box.home / "journal" / c[7] / "corpus") in c]
         claim("S6 corpus", len(corpus) == 3, "a long run not on the data disk's corpus")
-        claim("S6 cmin", len([c for c in calls if c[1:3] == ["fuzz", "cmin"]]) == 3, "a corpus not minimised")
+        claim("S6 cmin", len([c for c in calls if c[1:3] == ["fuzz", "run"] and "-merge=1" in c and c[8].endswith("/corpus.next")]) == 3, "a corpus not minimised")
         claim("S6 no bytes", MARKER not in box.outcome.read_text() if box.outcome.exists() else False, "the outcome carries input bytes")
         v = subprocess.run([sys.executable, "-I", str(SCRIPT), "verdict", str(box.outcome)], capture_output=True, text=True)
         claim("S6 verdict", v.returncode == 1 and "record_line panic" in v.stdout, out(v))
