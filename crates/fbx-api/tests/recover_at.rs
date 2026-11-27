@@ -572,6 +572,7 @@ impl Journal {
             ("FBX_JOURNAL_URL", self.url.clone()),
             ("FBX_ADMIN_URL", self.admin.clone()),
             ("FBX_BUCKET", self.bucket.clone()),
+            ("FBX_RETENTION_DAYS", "1".to_owned()),
             ("FBX_S3_PATH_STYLE", "1".to_owned()),
             ("AWS_ENDPOINT_URL", env("FBX_TEST_S3_ENDPOINT")),
             ("AWS_ACCESS_KEY_ID", env("FBX_TEST_S3_ACCESS_KEY")),
@@ -1304,6 +1305,19 @@ async fn the_fixture_says_it_is_not_a_recovery_procedure() {
     let refused = run(&missing, &cut_at(end.position.seq(), fresh_generation())).await;
     refused.says_it_is_a_fixture();
     refused.refused("FBX_BUCKET");
+    for (days, naming) in [
+        (None, "FBX_RETENTION_DAYS must be set"),
+        (Some("0"), "FBX_RETENTION_DAYS must be at least 1"),
+    ] {
+        let mut settings = j.fixture_settings(Some(Mode::Primary));
+        settings.retain(|(name, _)| name != "FBX_RETENTION_DAYS");
+        if let Some(days) = days {
+            settings.push(("FBX_RETENTION_DAYS".to_owned(), days.to_owned()));
+        }
+        run(&settings, &cut_at(end.position.seq(), fresh_generation()))
+            .await
+            .refused(naming);
+    }
     let done = j
         .fixture(
             Mode::Primary,
