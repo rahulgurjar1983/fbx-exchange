@@ -97,6 +97,7 @@ import sys
 
 root = pathlib.Path(sys.argv[1])
 unset = []
+folders = []
 for name in ("Dockerfile", "deploy/minio/Dockerfile", "deploy/chrony/Dockerfile", "deploy/front/Dockerfile"):
     stages = set()
     for number, line in enumerate((root / name).read_text().splitlines(), 1):
@@ -113,10 +114,15 @@ for name in ("Dockerfile", "deploy/minio/Dockerfile", "deploy/chrony/Dockerfile"
             continue
         if "chmod" not in flags:
             unset.append(f"{name}:{number}: {line.strip()}")
+        elif flags["chmod"] not in ("755", "u=rwX,go=rX"):
+            folders.append(f"{name}:{number}: {line.strip()}")
 if unset:
     print("FAIL: these COPY lines take a file from a build context without --chmod, so its mode is the builder's umask:", *unset, sep="\n  ", file=sys.stderr)
+if folders:
+    print("FAIL: these COPY lines set a --chmod other than 755 or u=rwX,go=rX; BuildKit gives that mode to the folders it creates, so 644 makes them untraversable:", *folders, sep="\n  ", file=sys.stderr)
+if unset or folders:
     sys.exit(1)
-print("PASS: every COPY from a build context in the four pushed images' Dockerfiles sets its mode with --chmod (a stage's or a pinned image's files keep theirs)")
+print("PASS: every COPY from a build context in the four pushed images' Dockerfiles sets its mode with --chmod 755 or u=rwX,go=rX, so the folders it creates stay traversable (a stage's or a pinned image's files keep theirs)")
 PY
 
 fake="$(mktemp -d)"
