@@ -14,9 +14,14 @@ Rahul approved two self-hosted runners for this repo on 2026-11-07 (`fbx-exchang
 `fbx-exchange-m93p-4`, labels `self-hosted`, `Linux`, `X64`, `fbx-heavy`), and self-hosted jobs
 are not billed. Both CI jobs move to them.
 
+Since 2026-11-27 both jobs run on the HP DL380 server `fbx-exchange-dl380-1` (labels `self-hosted`,
+`Linux`, `X64`, `dl380`), so the m93p boxes can be switched off. Its setup is in
+`~/claude/fbx-next/dl380-usb/RUNNERS.md`. The `fbx-heavy` label stays on the runners but no job
+asks for it.
+
 ## 1. Where the jobs run
 
-- `check` and `docker-smoke` run on `[self-hosted, fbx-heavy]`. Each box has one fbx-exchange
+- `check` and `docker-smoke` run on `[self-hosted, dl380]`. Each box has one fbx-exchange
   runner, so one fbx-exchange job runs on a box at a time, and the `check` job's fixed ports
   (PostgreSQL on 127.0.0.1:55432, MinIO on 127.0.0.1:9100) cannot collide with another of ours.
 - Each box also runs the stopped FBatchEx project's runner, as the same user, and that project's
