@@ -57,7 +57,7 @@ if args[:2] in (["fuzz", "run"], ["fuzz", "cmin"], ["fuzz", "tmin"]):
     if prefix is not None:
         if target == crash:
             Path(prefix, "crash-" + "a" * 40).write_text(os.environ["FAKE_MARKER"])
-        sys.exit(0)
+        sys.exit(1 if target == os.environ.get("FAKE_FAIL_TARGET") else 0)
     sys.stderr.write(Path(os.environ["FAKE_REPORT"]).read_text())
     sys.exit(1)
 print("unexpected cargo call: " + " ".join(args), file=sys.stderr)
@@ -142,8 +142,8 @@ def crash(target="record_line", kind="panic", sig="0123456789ab", minimised=True
     return {"target": target, "kind": kind, "signature": sig, "input": path, "minimised": small if minimised else None, "reproduced": True}
 
 
-def outcome(*crashes):
-    return json.dumps({"commit": SHA, "toolchain": fuzz_journal.NIGHTLY, "cargo_fuzz": fuzz_journal.CARGO_FUZZ, "crashes": list(crashes)})
+def outcome(*crashes, failures=()):
+    return json.dumps({"commit": SHA, "toolchain": fuzz_journal.NIGHTLY, "cargo_fuzz": fuzz_journal.CARGO_FUZZ, "crashes": list(crashes), "failures": list(failures)})
 
 
 def out(r):
@@ -193,6 +193,12 @@ def main():
         claim("S5 other stack", r.returncode == 0 and len(gh.issues) == 2, out(r))
         r = file(gh, "", result="failure")
         claim("S6 no outcome", r.returncode == 0 and len(gh.by_title("fuzz journal: fuzz-run-failed")) == 1, out(r))
+        run_failed = gh.by_title("fuzz journal: fuzz-run-failed")
+        comments = len(run_failed[0]["comments"]) if run_failed else 0
+        r = file(gh, outcome(crash(sig="00aa11bb22cc"), failures=["segment_bytes (exit 1)"]))
+        new_crash = gh.by_title("fuzz journal: record_line panic 00aa11bb22cc")
+        run_failed = gh.by_title("fuzz journal: fuzz-run-failed")
+        claim("S10 file", r.returncode == 0 and len(new_crash) == 1 and len(run_failed) == 1 and len(run_failed[0]["comments"]) == comments + 1 and "segment_bytes (exit 1)" in run_failed[0]["comments"][-1], out(r))
         before = len(gh.requests)
         r = file(gh, outcome(crash()), ref="refs/heads/feature")
         claim("S7 file", r.returncode != 0 and len(gh.requests) == before, out(r))
@@ -213,6 +219,13 @@ def main():
         claim("S6 no bytes", MARKER not in box.outcome.read_text() if box.outcome.exists() else False, "the outcome carries input bytes")
         v = subprocess.run([sys.executable, "-I", str(SCRIPT), "verdict", str(box.outcome)], capture_output=True, text=True)
         claim("S6 verdict", v.returncode == 1 and "record_line panic" in v.stdout, out(v))
+        r = box.run("run", str(box.outcome), FAKE_CRASH_TARGET="record_line", FAKE_FAIL_TARGET="segment_bytes")
+        o = json.loads(box.outcome.read_text()) if box.outcome.exists() else {}
+        got = o.get("crashes", [])
+        failures = o.get("failures", [])
+        claim("S10 outcome", len(got) == 1 and got[0]["signature"] == w1[1] and len(failures) == 1 and "segment_bytes" in failures[0], out(r) + f" outcome {o}")
+        v = subprocess.run([sys.executable, "-I", str(SCRIPT), "verdict", str(box.outcome)], capture_output=True, text=True)
+        claim("S10 verdict", v.returncode == 1 and "record_line panic" in v.stdout and "segment_bytes" in v.stdout, out(v))
         r = box.run("run", str(box.outcome))
         v = subprocess.run([sys.executable, "-I", str(SCRIPT), "verdict", str(box.outcome)], capture_output=True, text=True)
         claim("S6 clean", r.returncode == 0 and v.returncode == 0, out(r) + out(v))
