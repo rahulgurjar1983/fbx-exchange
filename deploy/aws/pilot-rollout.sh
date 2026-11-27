@@ -197,7 +197,7 @@ if docker volume inspect fbx_postgres >/dev/null 2>&1; then echo fbx_postgres=tr
 HOST
 }
 w8() {
-  local commit="${1:?W8 needs the commit}" ip got answer wait_s every end
+  local commit="${1:?W8 needs the commit}" ip got answer wait_s every end url
   ip="$(tf output -raw exchange_public_ip)"
   got="$(dig +short "$domain" @1.1.1.1)"
   [ "$got" = "$ip" ] || refuse "$domain resolves to [$got], not the Elastic IP; the play would start Caddy before its name works"
@@ -205,12 +205,14 @@ w8() {
   wait_s="${FBX_PILOT_READY_WAIT:-300}"
   every="${FBX_PILOT_READY_EVERY:-5}"
   end=$(( $(date +%s) + wait_s ))
-  while :; do
-    if answer="$(curl -sS --max-time 20 -o /dev/null -w '%{http_code} %{ssl_verify_result}' "https://$domain/")" && [ "$answer" = "200 0" ]; then break; fi
-    [ "$(date +%s)" -lt "$end" ] || refuse "https://$domain/ gives $answer, not 200 0, within $wait_s s of the play"
-    sleep "$every"
+  for url in "https://$domain/" "https://$domain/v1/markets"; do
+    while :; do
+      if answer="$(curl -sS --max-time 20 -o /dev/null -w '%{http_code} %{ssl_verify_result}' "$url")" && [ "$answer" = "200 0" ]; then break; fi
+      [ "$(date +%s)" -lt "$end" ] || refuse "$url gives $answer, not 200 0, within $wait_s s of the play"
+      sleep "$every"
+    done
   done
-  pass "https://$domain/ answers 200 with a verified certificate"
+  pass "https://$domain/ and https://$domain/v1/markets, through the front to the exchange, answer 200 with a verified certificate"
 }
 
 run() {
