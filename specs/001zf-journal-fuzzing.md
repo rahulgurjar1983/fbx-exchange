@@ -111,16 +111,23 @@ concurrency group `fuzz-journal` (queued, not cancelled), top permissions `conte
      function names in `fbx_journal`, `fbx_journal_fuzz` and the target, with addresses, hashes
      and line numbers removed, so a rebuilt commit
      keeps its signature;
-  6. writes the outcome: commit, toolchain, cargo-fuzz version, and per crash the target, kind,
-     signature and stored input paths. No input bytes and no log lines.
-  `fuzz_journal.py verdict` then fails the job on any crash.
+  6. writes the outcome: commit, toolchain, cargo-fuzz version, per crash the target, kind,
+     signature and stored input paths, and `failures`, one line per part of the run that did not
+     finish (a target that exited non-zero with no crash file, a corpus not minimised). No input
+     bytes and no log lines. Once steps 1 and 2 held, the outcome is always written, with every
+     crash found, even when another part failed (review round 1, finding 2).
+  `fuzz_journal.py verdict` then fails the job on any crash and on any failure line, and prints
+  each.
 - **`fuzz-journal-file`** (`issues: write`, 10 minutes, `needs: fuzz-journal`, unless cancelled):
   `python3 -I check/fuzz_journal.py file`. Title `fuzz journal: <target> <kind> <signature>`, one
   issue per title through plan 1ze's `GitHub.report` (open: comment; closed: reopen and comment;
   else open). The body names the commit, toolchain, cargo-fuzz version, target, kind, signature,
   the stored input's path on the runner, and the reproduce command
   `cargo +nightly-2026-08-04 fuzz run --fuzz-dir fuzz <target> <path>`. A scan job that left no
-  outcome files `fuzz journal: fuzz-run-failed`. Both jobs run only on `refs/heads/main`.
+  outcome files `fuzz journal: fuzz-run-failed`; so does an outcome with failure lines, which the
+  body lists, and its crashes still file their own issues in the same run, so an open
+  `fuzz-run-failed` issue never hides a new crash signature. Both jobs run only on
+  `refs/heads/main`.
 
 `check/ci_jobs.py` allows the writer job's one run line to be either filing command.
 
@@ -144,6 +151,7 @@ concurrency group `fuzz-journal` (queued, not cancelled), top permissions `conte
 | S5 | Filing twice comments, never a second issue; closed is reopened | Always open |
 | S6 | `run` on a stand-in `cargo`: three four-hour `-fork=4` runs on the corpus under `FBX_FUZZ_HOME`, three `cmin`s, one crash with W1's signature, minimised, no input byte in the outcome, `verdict` exit 1; a clean run `verdict` exit 0. `FBX_FUZZ_HOME` unset or missing, cargo-fuzz 0.13.1 or no nightly: exit 2, nothing written; filing with no outcome opens `fuzz journal: fuzz-run-failed`; an input path with `..` is refused | Fall back to a temp dir |
 | S7 | `run` and `file` on another `GITHUB_REF`: exit non-zero, no GitHub call | No branch check |
+| S10 | A run with a crash in `record_line` while `segment_bytes` exits non-zero with no crash file: the outcome holds the crash and a failure line, `verdict` exit 1 naming both; filing with `fuzz-run-failed` already open comments on it and still opens the crash's own issue | Failures raised before the outcome is written |
 | S8 | The workflow and `ci.yml` pin the same nightly and cargo-fuzz; only the file job has `issues: write`; both jobs main only; `timeout-minutes` covers the time box | Drifted pins |
 | J5 | `ci_jobs.py`: the writer job may run either filing command, and nothing else | Any command |
 
