@@ -1710,6 +1710,52 @@ mod tests {
     }
 
     #[test]
+    fn production_locks_each_record_for_the_rule_and_other_phases_for_the_days_given() {
+        use super::{Retention, RetentionRefused, retention_for};
+        assert_eq!(
+            retention_for("production", "2557"),
+            Ok(Retention {
+                bucket_days: 2557,
+                record: fbx_budget::RECORD_RETENTION,
+            })
+        );
+        for days in ["1", "2554", "2555", "2556", "2558", "36500"] {
+            assert_eq!(
+                retention_for("production", days),
+                Err(RetentionRefused::NotProduction(
+                    days.parse().expect("a number")
+                )),
+                "production with {days}"
+            );
+        }
+        for phase in ["certification", "local"] {
+            for days in [1, 3, 2557] {
+                assert_eq!(
+                    retention_for(phase, &days.to_string()),
+                    Ok(Retention {
+                        bucket_days: days,
+                        record: fbx_budget::RETENTION_DAY
+                            * u32::try_from(days).expect("a positive count"),
+                    }),
+                    "{phase} with {days}"
+                );
+            }
+            assert_eq!(
+                retention_for(phase, "0"),
+                Err(RetentionRefused::BelowOneDay)
+            );
+            assert_eq!(
+                retention_for(phase, "-1"),
+                Err(RetentionRefused::BelowOneDay)
+            );
+            assert_eq!(
+                retention_for(phase, "a week"),
+                Err(RetentionRefused::NotANumber("a week".to_owned()))
+            );
+        }
+    }
+
+    #[test]
     fn pilot_refuses_missing_or_suspended_versioning() {
         use aws_sdk_s3::types::BucketVersioningStatus;
         assert!(super::pilot_versioning_valid(Some(

@@ -235,14 +235,32 @@ run "the_certification_writer_locks_records_only_in_the_compliance_band" {
         for statement in jsondecode(aws_iam_role_policy.cert_writer.policy).Statement :
         jsonencode(try(statement.Condition, null)) == jsonencode({
           Null                     = { "s3:object-lock-event-hold" = "true" }
-          NumericGreaterThanEquals = { "s3:object-lock-remaining-retention-days" = tostring(floor(tonumber(replace(regex("pub const RECORD_RETENTION: Duration = ms\\(([0-9_]+)\\);", file("../../../../crates/fbx-budget/src/lib.rs"))[0], "_", "")) / 86400000) - 1) }
-          NumericLessThanEquals    = { "s3:object-lock-remaining-retention-days" = tostring(floor(tonumber(replace(regex("pub const RECORD_RETENTION: Duration = ms\\(([0-9_]+)\\);", file("../../../../crates/fbx-budget/src/lib.rs"))[0], "_", "")) / 86400000) + 1) }
+          NumericGreaterThanEquals = { "s3:object-lock-remaining-retention-days" = tostring(aws_s3_bucket_object_lock_configuration.test.rule[0].default_retention[0].days - 1) }
+          NumericLessThanEquals    = { "s3:object-lock-remaining-retention-days" = tostring(aws_s3_bucket_object_lock_configuration.test.rule[0].default_retention[0].days + 1) }
           StringEquals             = { "s3:object-lock-mode" = "COMPLIANCE" }
         })
         if statement.Effect == "Allow" && contains(flatten([statement.Action]), "s3:PutObjectRetention")
       ])
     )
-    error_message = "the certification writer cannot set a COMPLIANCE lock inside the 2554-2556 day band without an event hold, or may set another."
+    error_message = "the certification writer cannot set a COMPLIANCE lock of the test bucket's retention, one day either side, without an event hold, or may set another."
+  }
+  assert {
+    condition = (
+      aws_s3_bucket_object_lock_configuration.test.rule[0].default_retention[0].days == 1 &&
+      alltrue(flatten([
+        for statement in jsondecode(aws_iam_role_policy.cert_writer.policy).Statement : [
+          for key, value in try(statement.Condition.NumericLessThanEquals, {}) :
+          tonumber(value) < 365
+          if key == "s3:object-lock-remaining-retention-days"
+        ] if statement.Effect == "Allow" && contains(flatten([statement.Action]), "s3:PutObjectRetention")
+      ])) &&
+      alltrue([
+        for statement in jsondecode(aws_iam_role_policy.cert_writer.policy).Statement :
+        can(statement.Condition.NumericLessThanEquals["s3:object-lock-remaining-retention-days"])
+        if statement.Effect == "Allow" && contains(flatten([statement.Action]), "s3:PutObjectRetention")
+      ])
+    )
+    error_message = "the certification writer may lock a test record for a year or more, or with no ceiling: the test bucket is emptied at R4 (spec 1x section 4), so its locks are 1 day (spec 1n, Retention per phase)."
   }
   assert {
     condition = alltrue([

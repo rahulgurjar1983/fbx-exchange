@@ -180,12 +180,16 @@ printf '192.0.2.10 %s\n' "$(cut -d' ' -f1,2 "$fake/hostkey.pub")" > "$fake/host_
 cp "$fake/host_key_line" "$fake/config/pilot-exchange-known_hosts"
 retention_days=$(( $(sed -nE 's/^pub const RECORD_RETENTION: Duration = ms\(([0-9_]+)\);$/\1/p' "$root/crates/fbx-budget/src/lib.rs" | tr -d _) / 86400000 ))
 [ "$retention_days" -gt 0 ] || { echo "FAIL: crates/fbx-budget/src/lib.rs holds no RECORD_RETENTION" >&2; exit 1; }
-as() { env PATH="$fake/bin:$PATH" FAKE_LOG="$fake/log" FAKE_RETENTION_DAYS="$retention_days" FAKE_ACCOUNT="$1" FAKE_HOST_KEY="$fake/host_key_line" FBX_PILOT_CONFIG="$fake/config" "${@:2}"; }
+cert_days="$(sed -nE 's/^ *certification: \{ environment: certification, retention_days: ([0-9]+), .*/\1/p' "$aws/ansible/pilot-phase.yml")"
+[[ "$cert_days" =~ ^[0-9]+$ ]] || { echo "FAIL: deploy/aws/ansible/pilot-phase.yml gives the certification phase no retention_days" >&2; exit 1; }
+as() { env PATH="$fake/bin:$PATH" FAKE_LOG="$fake/log" FAKE_RETENTION_DAYS="$retention_days" FAKE_CERT_RETENTION_DAYS="$cert_days" FAKE_ACCOUNT="$1" FAKE_HOST_KEY="$fake/host_key_line" FBX_PILOT_CONFIG="$fake/config" "${@:2}"; }
 
 mkdir -p "$fake/repo/deploy/aws/ansible"
 cp "$aws/pilot-tf.sh" "$aws/pilot-play.sh" "$aws/push-images.sh" "$aws/host-key.sh" "$aws/pilot-iam-check.sh" "$aws/Caddyfile.pilot.j2" "$fake/repo/deploy/aws/"
 mkdir -p "$fake/repo/crates/fbx-budget/src"
 cp "$root/crates/fbx-budget/src/lib.rs" "$fake/repo/crates/fbx-budget/src/"
+mkdir -p "$fake/repo/deploy/aws/terraform/pilot"
+cp "$aws/terraform/pilot/stack.tf" "$fake/repo/deploy/aws/terraform/pilot/"
 touch "$fake/repo/deploy/aws/ansible/pilot-site.yml" "$fake/repo/deploy/aws/ansible/pilot-custody-overlay.yml" "$fake/repo/deploy/compose.yaml"
 if [ -f "$aws/ansible/ansible.cfg" ]; then cp "$aws/ansible/ansible.cfg" "$fake/repo/deploy/aws/ansible/"; fi
 git -C "$fake/repo" init -q
@@ -375,7 +379,9 @@ case "$*" in
     role="$(sed -E 's/.*--policy-source-arn arn:aws:iam::688090942172:role\/([a-z-]+).*/\1/' <<<"$*")"
     resource="$(sed -E 's/.*--resource-arns ([^ ]+).*/\1/' <<<"$*")"
     action="$(sed -E 's/.*--action-names ([^ ]+).*/\1/' <<<"$*")"
-    writer_keys="--context-entries ContextKeyName=s3:object-lock-mode,ContextKeyValues=COMPLIANCE,ContextKeyType=string ContextKeyName=s3:object-lock-remaining-retention-days,ContextKeyValues=$FAKE_RETENTION_DAYS,ContextKeyType=numeric ContextKeyName=s3:object-lock-retain-until-date,ContextKeyValues=[0-9T:-]+Z,ContextKeyType=date ContextKeyName=s3:if-none-match,ContextKeyValues=[*],ContextKeyType=string ContextKeyName=aws:SecureTransport,ContextKeyValues=true,ContextKeyType=boolean --query "
+    days="$FAKE_RETENTION_DAYS"
+    [ "$role" != fbx-pilot-cert-writer ] || days="$FAKE_CERT_RETENTION_DAYS"
+    writer_keys="--context-entries ContextKeyName=s3:object-lock-mode,ContextKeyValues=COMPLIANCE,ContextKeyType=string ContextKeyName=s3:object-lock-remaining-retention-days,ContextKeyValues=$days,ContextKeyType=numeric ContextKeyName=s3:object-lock-retain-until-date,ContextKeyValues=[0-9T:-]+Z,ContextKeyType=date ContextKeyName=s3:if-none-match,ContextKeyValues=[*],ContextKeyType=string ContextKeyName=aws:SecureTransport,ContextKeyValues=true,ContextKeyType=boolean --query "
     case "$action $role $resource" in
       "s3:PutObject fbx-pilot-cert-writer arn:aws:s3:::fbx-pilot-test-records-"* | "s3:PutObject fbx-pilot-writer arn:aws:s3:::fbx-pilot-records-primary-"* | \
       "s3:PutObjectRetention fbx-pilot-cert-writer arn:aws:s3:::fbx-pilot-test-records-"* | "s3:PutObjectRetention fbx-pilot-writer arn:aws:s3:::fbx-pilot-records-primary-"*)
@@ -399,7 +405,7 @@ for pair in "fbx-pilot-cert-writer fbx-pilot-test-records-688090942172-us-east-1
   read -r role bucket <<<"$pair"
   for action in s3:PutObject s3:PutObjectRetention; do
     grep -qxF "PASS 4.9 each_writer_role_writes_its_own_bucket: $role $action arn:aws:s3:::$bucket/fbx-pilot-iam-check allowed" "$fake/out" \
-      || { cat "$fake/out" "$fake/log"; echo "FAIL: pilot-iam-check.sh did not simulate $role's own $action on $bucket with the bucket policy and the writer's lock keys ($retention_days days)" >&2; exit 1; }
+      || { cat "$fake/out" "$fake/log"; echo "FAIL: pilot-iam-check.sh did not simulate $role's own $action on $bucket with the bucket policy and the writer's lock keys of its phase (production $retention_days days, certification $cert_days)" >&2; exit 1; }
   done
 done
 if as 688090942172 env FAKE_RETENTION_DECISION=implicitDeny bash "$copy/pilot-iam-check.sh" > "$fake/out"; then echo "FAIL: pilot-iam-check.sh passed a writer role that cannot set its records' retention" >&2; exit 1; fi

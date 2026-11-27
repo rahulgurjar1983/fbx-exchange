@@ -309,6 +309,73 @@ async fn a_put_long_after_its_last_record_locks_from_the_put() {
 }
 
 #[tokio::test]
+async fn a_store_with_a_shorter_retention_locks_each_put_for_it_and_confirms_its_own_objects() {
+    let w = world().await;
+    let store = w.store().with_retention(fbx_budget::RETENTION_DAY);
+    let records = records(10);
+    let segment = Segment::cut(&records).expect("cut");
+    let position = head(&records).position;
+    let last = records.last().expect("last record").time;
+    let now = || {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("a clock after the epoch")
+            .as_secs()
+    };
+    let before = now();
+    assert_eq!(store.put(&segment).await.expect("segment"), Put::Created);
+    assert_eq!(
+        store
+            .put_snapshot(position, b"snapshot", last)
+            .await
+            .expect("snapshot"),
+        Put::Created
+    );
+    let after = now();
+    let day = fbx_budget::RETENTION_DAY.as_secs();
+    for key in [
+        segment.key().to_string(),
+        format!(
+            "snapshots/{:032x}/{:020}",
+            position.generation().get(),
+            position.seq()
+        ),
+    ] {
+        let retention =
+            w.s3.get_object_retention()
+                .bucket(&w.bucket)
+                .key(&key)
+                .send()
+                .await
+                .expect("retention");
+        let retention = retention.retention().expect("object retention");
+        assert_eq!(retention.mode(), Some(&ObjectLockRetentionMode::Compliance));
+        let until = u64::try_from(retention.retain_until_date().expect("deadline").secs())
+            .expect("positive deadline");
+        assert!(
+            until >= before + day && until <= after + day + 1,
+            "{key} is locked until {until}, not a day after its put ({before}..{after})"
+        );
+    }
+    assert_eq!(store.put(&segment).await.expect("retry"), Put::AlreadyThere);
+    assert_eq!(
+        store
+            .put_snapshot(position, b"snapshot", last)
+            .await
+            .expect("retry"),
+        Put::AlreadyThere
+    );
+    assert!(
+        w.store()
+            .put(&segment)
+            .await
+            .expect_err("the rule's store")
+            .is_integrity_breach(),
+        "a store on RECORD_RETENTION accepted a one-day lock"
+    );
+}
+
+#[tokio::test]
 async fn a_retry_with_a_later_clock_finds_the_identical_object() {
     let w = world().await;
     let records = records(10);

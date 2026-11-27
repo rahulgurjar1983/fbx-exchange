@@ -600,6 +600,7 @@ impl Journal {
             ("FBX_MASTER_KEY_FILE", path(&master)),
             ("FBX_BUCKET", self.bucket.clone()),
             ("FBX_ENVIRONMENT", "certification".to_owned()),
+            ("FBX_RETENTION_DAYS", "1".to_owned()),
             ("FBX_LISTEN", "127.0.0.1:0".to_owned()),
             ("FBX_SEAL_INTERVAL_MS", "1000".to_owned()),
             ("FBX_BACKUP_POSITION", mode.setting().to_owned()),
