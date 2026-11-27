@@ -1750,7 +1750,8 @@ fn balance(asset: Asset, available: i128) -> Body {
 }
 
 /// A format-2 journal of 2,500 clock samples, then balances of two accounts in BTC and USDT,
-/// interleaved, each sample's `error_ns` its sequence number.
+/// interleaved, each sample's `error_ns` its sequence number. The writer that appends it holds
+/// the lease as the server's writer does: it renews the lease before each chunk it commits.
 async fn restore_journal(db: &Db) -> (JournalDb, Vec<Record>) {
     restore_journal_on_a_slow_box(db, Duration::ZERO).await
 }
@@ -1792,8 +1793,11 @@ async fn restore_journal_on_a_slow_box(db: &Db, between: Duration) -> (JournalDb
                 .expect("a balance"),
         );
     }
-    let mut w = writer(db, "w", SHORT).await;
+    let mut w = writer(db, "w", MAX_LEASE).await;
     for chunk in all.chunks(500) {
+        w.renew()
+            .await
+            .expect("renewed before each chunk, as the writer checks its lease before a commit");
         w.append(chunk).await.expect("appended");
         if !between.is_zero() {
             advance_lease_clock(&db.admin_url, between).await;
