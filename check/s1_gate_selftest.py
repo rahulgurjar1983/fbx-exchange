@@ -11,12 +11,14 @@ CHECK = ROOT / "check" / "s1_gate.py"
 RECORDED = ROOT / "check" / "fixtures" / "s1_sadf.json"
 NAME = "s1_gate_judges_sysstats_samples"
 COVER = "s1_covers_the_sync_and_the_hour_after"
+NODE = "s1_judges_the_mount_from_the_nodes_start"
 MOUNT = "/boot/efi"
 BOOT = "2026-11-26T07:17:20+0000 host kernel: EXT4-fs (nvme1n1): mounted filesystem with ordered data mode\n"
 MARKER = "2026-11-26T08:18:25+00:00 host kernel: fbx-s1-end\n"
 KERNEL_QUIET = BOOT + MARKER
 START = "2026-11-26T07:17:24Z"
 END = "2026-11-26T07:18:24Z"
+LATER = "2026-11-26T07:17:39Z"
 FIRST = datetime(2026, 11, 26, 7, 17, 24, tzinfo=timezone.utc)
 COUNT = (60 + 3600) // 5 + 2
 
@@ -142,6 +144,29 @@ def main():
     if rc != 0:
         problems.append(f"{COVER}: an indented continuation line in the kernel log gave exit {rc}: {said[-200:]}")
 
+    def unmounted(indices):
+        def edit(d):
+            for i in indices:
+                stats(d)[i].update(filesystems=[f for f in stats(d)[i]["filesystems"] if f["mountpoint"] != MOUNT])
+        return edit
+
+    later = ("--sync-start", LATER, "--sync-end", END)
+    node = [
+        ("samples before --sync-start without the mount", changed(unmounted({0, 1, 2})), later, None),
+        ("a sample at --sync-start without the mount", changed(unmounted({0, 1, 2, 3})), later, "sample 3 at 07:17:39Z holds 0 entries"),
+        ("a sample after --sync-start without the mount", changed(unmounted({0, 1, 2, COUNT - 5})), later, f"sample {COUNT - 5} at"),
+        ("a gap before --sync-start", changed(lambda d: (unmounted({0})(d), dropped(d, {1, 2, 3}))), ("--sync-start", "2026-11-26T07:17:49Z", "--sync-end", END), "gap of 20 s"),
+        ("samples that start after --sync-start", changed(lambda d: dropped(d, {0})), ("--sync-start", START, "--sync-end", END), "after --sync-start"),
+    ]
+    for what, data, sync, says in node:
+        rc, said = judge(data, sync=sync)
+        if says is None:
+            if rc != 0 or not said.startswith("PASS S-1"):
+                problems.append(f"{NODE}: {what} gave exit {rc} {said[-200:]!r}, not a PASS")
+            continue
+        if rc == 0 or not said.startswith("FAIL S-1") or says not in said:
+            problems.append(f"{NODE}: {what} gave exit {rc} {said[-200:]!r}, not a FAIL S-1 naming {says!r}")
+
     if problems:
         print(f"FAIL S-1 {NAME}: {'; '.join(problems)}")
         sys.exit(1)
@@ -149,6 +174,8 @@ def main():
           f"a file that is not sadf's JSON, a mount no sample holds")
     print(f"PASS S-1 {COVER}: check/s1_gate.py fails unless the samples run from --sync-start to an hour after --sync-end and the kernel log's first and last lines lie outside that span; "
           f"refused: {', '.join(c[0] for c in cover)}")
+    print(f"PASS S-1 {NODE}: check/s1_gate.py requires the mount only from --sync-start, the node's start; passes {', '.join(n[0] for n in node if not n[3])}; "
+          f"fails on: {', '.join(n[0] for n in node if n[3])}")
 
 
 if __name__ == "__main__":
