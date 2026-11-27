@@ -171,6 +171,18 @@ def out(r):
     return f"exit {r.returncode}: {(r.stdout + r.stderr).strip()[-600:]}"
 
 
+def running(pid):
+    for _ in range(40):
+        try:
+            state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+        except (FileNotFoundError, ProcessLookupError, IndexError):
+            return False
+        if state == "Z":
+            return False
+        time.sleep(0.05)
+    return True
+
+
 def main():
     fails = []
     passes = 0
@@ -281,7 +293,7 @@ def main():
             res = e
         took = time.monotonic() - started
         child = int(pidfile.read_text()) if pidfile.exists() else None
-        alive = child is not None and Path(f"/proc/{child}").exists() and "Z" not in (Path(f"/proc/{child}/stat").read_text().split()[2:3] or ["Z"])
+        alive = child is not None and running(child)
         claim("S11 deadline kills the group", killed and took < 10 and child is not None and not alive, f"{res!r} after {took:.1f} s, child {child} alive {alive}")
         for what, extra in (("no FBX_FUZZ_HOME", {"FBX_FUZZ_HOME": None}), ("a missing FBX_FUZZ_HOME", {"FBX_FUZZ_HOME": str(box.dir / "absent")}), ("cargo-fuzz 0.13.1", {"FAKE_CARGO_FUZZ": "0.13.1"}), ("no nightly", {"FAKE_NIGHTLY": "nightly-2000-01-01"})):
             r = box.run("run", str(box.outcome), **extra)
