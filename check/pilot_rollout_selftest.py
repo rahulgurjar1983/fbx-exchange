@@ -104,6 +104,10 @@ case "$*" in
   *) cat "$FAKE/a-record" 2>/dev/null || true ;;
 esac
 """,
+    "date": r"""#!/usr/bin/env bash
+if [ "$*" = +%s ] && [ -e "$FAKE/clock" ]; then n="$(cat "$FAKE/clock")"; echo $(( n + 1 )) > "$FAKE/clock"; echo "$n"; exit 0; fi
+PATH="${PATH#*:}" exec date "$@"
+""",
     "curl": r"""#!/usr/bin/env bash
 printf 'curl %s\n' "$*" >> "$FAKE/log"
 if [ -e "$FAKE/exchange-down" ] && [ "${!#}" = https://pilot.fbatchex.com/v1/markets ]; then printf '502 0'; exit 0; fi
@@ -653,6 +657,27 @@ def w8_needs_the_exchange_behind_the_front(rig):
     check("B.13", "w8_needs_the_exchange_behind_the_front", problems)
 
 
+def w8_gives_both_routes_one_bound(rig):
+    problems = []
+    (rig.fake / "clock").write_text("1000\n")
+    (rig.fake / "curl-fails").write_text("2\n")
+    (rig.fake / "exchange-down").touch()
+    os.environ["FBX_PILOT_READY_EVERY"] = "0"
+    os.environ["FBX_PILOT_READY_WAIT"] = "4"
+    try:
+        rc, _, err = rig.run("bound", "W8", COMMIT)
+        urls = [l.split()[-1] for l in rig.log().splitlines() if l.startswith("curl ")]
+        front = urls.count("https://pilot.fbatchex.com/")
+        markets = urls.count("https://pilot.fbatchex.com/v1/markets")
+        if rc == 0 or front != 3 or markets != 2:
+            problems.append(f"with a clock that ticks 1 s a read and a 4 s bound, / answering on its third poll and /v1/markets never, "
+                            f"W8 should poll / 3 times and /v1/markets 2 times and fail: exit {rc}, / {front}, /v1/markets {markets}, {err[-200:]}")
+    finally:
+        os.environ.pop("FBX_PILOT_READY_EVERY", None)
+        os.environ.pop("FBX_PILOT_READY_WAIT", None)
+    check("B.14", "w8_gives_both_routes_one_bound", problems)
+
+
 def main():
     for tool in ("bash", "awk", "sed", "paste", "python3", "sha256sum"):
         if shutil.which(tool) is None:
@@ -660,7 +685,7 @@ def main():
     tests = (steps_record_begin_and_end, w8_records_the_host_first, rollback_follows_the_record, locked_versions_stop_r4,
              r4_keeps_a_bucket_from_before, r3_restores_only_its_own, failures_fail, w6_key_journal, rule_set_restore,
              r4_needs_this_stacks_state, w8_pins_the_host_key_before_its_first_ssh, w8_waits_for_the_front_within_a_bound,
-             w8_needs_the_exchange_behind_the_front)
+             w8_needs_the_exchange_behind_the_front, w8_gives_both_routes_one_bound)
     for test in tests:
         with tempfile.TemporaryDirectory() as tmp:
             test(Rig(Path(tmp)))
