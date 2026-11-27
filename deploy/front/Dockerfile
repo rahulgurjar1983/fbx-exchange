@@ -4,7 +4,7 @@ COPY --from=snapshot --chmod=755 apt-snapshot /usr/local/sbin/apt-snapshot
 RUN apt-snapshot libcap2-bin
 COPY --from=caddy:2.10.2@sha256:c3d7ee5d2b11f9dc54f947f68a734c84e9c9666c92c88a7f30b9cba5da182adb /usr/bin/caddy /usr/bin/caddy
 RUN { getcap /usr/bin/caddy | grep -q . && setcap -r /usr/bin/caddy || true; } && test -z "$(getcap /usr/bin/caddy)"
-COPY --chmod=644 Caddyfile /etc/caddy/Caddyfile
+COPY --chmod=u=rwX,go=rX Caddyfile /etc/caddy/Caddyfile
 COPY --chmod=u=rwX,go=rX site /srv/site
 USER 65532:65532
 ENV XDG_CONFIG_HOME=/config XDG_DATA_HOME=/data

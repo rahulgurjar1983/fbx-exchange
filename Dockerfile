@@ -3,7 +3,7 @@ ARG DEBIAN_SNAPSHOT
 COPY --from=snapshot --chmod=755 apt-snapshot /usr/local/sbin/apt-snapshot
 RUN apt-snapshot cmake clang
 WORKDIR /src
-COPY --chmod=644 Cargo.toml Cargo.lock rust-toolchain.toml ./
+COPY --chmod=u=rwX,go=rX Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY --chmod=u=rwX,go=rX crates crates
 RUN cargo build --release --locked -p fbx-api --bin fbx-exchange
 
