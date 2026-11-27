@@ -119,7 +119,7 @@ concurrency group `fuzz-journal` (queued, not cancelled), top permissions `conte
      finding 2).
 
   The step `minimise`, `python3 -I check/fuzz_journal.py minimise <outcome>`, then minimises each
-  corpus with `cargo fuzz cmin` and swaps it in only when cmin exits 0, minimises crash inputs
+  corpus (section "Corpus minimisation"), minimises crash inputs
   with `cargo fuzz tmin` (never a timeout, since each try of a hang costs the full 10 s): one
   input per signature, at most 6 inputs and 150 s each; the rest stay stored unminimised, named
   by their input path with `minimised` empty. It writes the outcome again with the minimised
@@ -139,6 +139,30 @@ concurrency group `fuzz-journal` (queued, not cancelled), top permissions `conte
   `refs/heads/main`.
 
 `check/ci_jobs.py` allows the writer job's one run line to be either filing command.
+
+### Corpus minimisation
+
+Spike, 2026-11-27, the real cargo-fuzz 0.13.2 on this box
+(`~/claude/fbx-next/design-review-2026-11-18/suite-fuzz-cmin-spike.txt`): `cargo fuzz cmin`
+merges into a temporary directory inside the fuzz dir, then renames the corpus into that
+directory and the merged copy onto the corpus. With the corpus on `/dev/shm` (tmpfs) and the fuzz
+dir on `/` (ext4), cmin exits 1 with `Invalid cross-device link (os error 18)` at its first rename
+and leaves the corpus as it was (324 files before and after); with both on `/` it minimises (324
+to 167 files). So on the runner, with the corpus on `/srv/data` and the checkout elsewhere, cmin
+would never minimise; it would lose the corpus only if its second rename failed after the first,
+since the temporary directory then holding the old corpus is removed on exit (review round 1,
+finding 1, which the reviewer had not confirmed).
+
+So the run does not call `cargo fuzz cmin`. It runs the merge cmin runs,
+`cargo fuzz run <target> <corpus>.next <corpus> -- -merge=1` and the limits, into
+`$FBX_FUZZ_HOME/journal/<target>/corpus.next`, beside the corpus and so on its filesystem
+whatever disk the checkout is on, and swaps only when all of these hold: the merge exits 0,
+`corpus.next` holds at least one file, every file under `fuzz/regressions/<target>/` replays
+clean on this build, and `corpus.next` replays clean with `-runs=0`. The swap renames `corpus` to
+`corpus.prev`, then `corpus.next` to `corpus`, then removes `corpus.prev`; if the second rename
+fails, `corpus.prev` is renamed back. A check that fails removes `corpus.next`, keeps the corpus,
+and writes a failure line. `run` and `minimise` first repair a swap cut off between its renames:
+no `corpus` but a `corpus.prev` renames it back, and a leftover `corpus.next` is removed.
 
 ### Time budget
 
@@ -187,6 +211,8 @@ days ("Each job in a workflow can run for up to 5 days of execution time", docs.
 | S7 | `run` and `file` on another `GITHUB_REF`: exit non-zero, no GitHub call | No branch check |
 | S10 | A run with a crash in `record_line` while `segment_bytes` exits non-zero with no crash file: the outcome holds the crash and a failure line, `verdict` exit 1 naming both; filing with `fuzz-run-failed` already open comments on it and still opens the crash's own issue | Failures raised before the outcome is written |
 | S11 | The budget sum above, from the code's constants and the workflow file; `run` writes the outcome with no `cmin` or `tmin` call; 40 crash files give 30 replays and 10 named unreplayed with a failure line; 8 signatures give 6 `tmin` calls, each `-max_total_time` at most 150, the rest with `minimised` empty; a deadline kills the call's whole process group | Minimisation inside `run`, no caps |
+| S9 | Stand-in `cargo`: `minimise` merges each target into `corpus.next` beside its corpus and makes no `cmin` call; the merged files replace the corpus and nothing is left beside it; a merge that exits 1, a merge that writes nothing, or a `corpus.next` that does not replay keeps the corpus file for file, with a failure line and `verdict` exit 1; a swap cut off after its first rename is repaired by the next `run` | `cargo fuzz cmin` on the stored corpus |
+| F9 | `python3 -I check/fuzz_journal_selftest.py real`, in the `fuzz-smoke` job: the real cargo-fuzz on a `record_line` corpus on `/dev/shm` while the checkout is on another filesystem (else exit 1): the corpus is minimised in place, fewer files, still on `/dev/shm`, nothing left beside it, no failure line | `cargo fuzz cmin` (exit 1, cross-device link) |
 | S8 | The workflow and `ci.yml` pin the same nightly and cargo-fuzz; only the file job has `issues: write`; both jobs main only | Drifted pins |
 | J5 | `ci_jobs.py`: the writer job may run either filing command, and nothing else | Any command |
 
