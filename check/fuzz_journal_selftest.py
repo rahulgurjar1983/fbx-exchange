@@ -362,7 +362,7 @@ def main():
         m = keep.minimise()
         kept_runs = sorted(p.name for p in old_runs.iterdir())
         claim("S12 seeds left before", m.returncode == 0 and not (seeds.exists() and any(seeds.iterdir())), out(m) + f" seeds {sorted(p.name for p in seeds.glob('*'))}")
-        claim("S12 keep 14", const("KEEP_RUNS") == 14 and len(kept_runs) == 14 and f"{SHA}-777-{keep.attempt - 1}" in kept_runs and f"{'b' * 40}-0-1" not in kept_runs and f"{'b' * 40}-2-1" in kept_runs, f"kept {kept_runs}")
+        claim("S12 keep 14", const("KEEP_RUNS") == 14 and len(kept_runs) == 14 and f"{SHA}-777-{keep.attempt - 1}" in kept_runs and f"{'b' * 40}-2-1" not in kept_runs and f"{'b' * 40}-3-1" in kept_runs, f"kept {kept_runs}")
         big = Box(tmp, "big")
         r = big.run("run", str(big.outcome))
         with open(big.home / "big", "wb") as f:
