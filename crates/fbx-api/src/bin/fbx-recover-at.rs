@@ -155,6 +155,19 @@ fn required(name: &str) -> Result<String, Failure> {
     setting(name)?.ok_or_else(|| refused(format!("{name} must be set")))
 }
 
+fn retention() -> Result<Duration, Failure> {
+    let days = required("FBX_RETENTION_DAYS")?;
+    days.parse::<u32>()
+        .ok()
+        .filter(|d| *d >= 1)
+        .map(|d| fbx_budget::RETENTION_DAY.saturating_mul(d))
+        .ok_or_else(|| {
+            refused(format!(
+                "FBX_RETENTION_DAYS must be at least 1, a whole number of days, not {days:?}"
+            ))
+        })
+}
+
 fn generation_arg(name: &str, text: &str) -> Result<Generation, Failure> {
     if text.len() != 32 || !text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
         return Err(refused(format!(
@@ -185,17 +198,7 @@ impl Settings {
         let journal_url = required("FBX_JOURNAL_URL")?;
         let admin_url = required("FBX_ADMIN_URL")?;
         let bucket = required("FBX_BUCKET")?;
-        let days = required("FBX_RETENTION_DAYS")?;
-        let retention = days
-            .parse::<u32>()
-            .ok()
-            .filter(|d| *d >= 1)
-            .map(|d| fbx_budget::RETENTION_DAY.saturating_mul(d))
-            .ok_or_else(|| {
-                refused(format!(
-                    "FBX_RETENTION_DAYS must be at least 1, a whole number of days, not {days:?}"
-                ))
-            })?;
+        let retention = retention()?;
         let path_style = match setting("FBX_S3_PATH_STYLE")?.as_deref() {
             None | Some("0") => false,
             Some("1") => true,
