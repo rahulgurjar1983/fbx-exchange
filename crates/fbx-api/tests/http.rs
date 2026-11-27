@@ -9328,7 +9328,7 @@ async fn lease_answers_the_full_length_and_expired_pairs_are_refused() {
     let custody = || fbx_api::internal::custody_api(s.app.service_handle());
     let holder1 = "00000000000000000000000000000001";
     let holder2 = "00000000000000000000000000000002";
-    let head = s.app.journal_head().await.expect("head");
+    let written = requested(&s).await;
     let (status, first) =
         post_json(custody(), "/internal/v1/lease", json!({"holder": holder1})).await;
     assert_eq!(status, 200, "{first}");
@@ -9346,11 +9346,7 @@ async fn lease_answers_the_full_length_and_expired_pairs_are_refused() {
         (409, Some("held")),
         "{contested}"
     );
-    assert_eq!(
-        s.app.journal_head().await.expect("head"),
-        head,
-        "a lease writes no record"
-    );
+    assert_eq!(requested(&s).await, written, "a lease writes no record");
     clock.advance(lease);
     let expired_pair = json!({
         "holder": holder1,
@@ -9367,8 +9363,8 @@ async fn lease_answers_the_full_length_and_expired_pairs_are_refused() {
         "{expired}"
     );
     assert_eq!(
-        s.app.journal_head().await.expect("head"),
-        head,
+        requested(&s).await,
+        written,
         "an expired pair writes nothing"
     );
     let (status, takeover) =
@@ -9385,7 +9381,7 @@ async fn lease_answers_the_full_length_and_expired_pairs_are_refused() {
         (409, Some("lease")),
         "{stale}"
     );
-    assert_eq!(s.app.journal_head().await.expect("head"), head);
+    assert_eq!(requested(&s).await, written, "a stale pair writes nothing");
 }
 
 #[tokio::test]
@@ -17793,6 +17789,28 @@ async fn journal_records(admin: &Client) -> Vec<Record> {
         .expect("the journal")
         .iter()
         .map(|row| Record::parse_line(row.get(0)).expect("a record"))
+        .collect()
+}
+
+fn scheduled(record: &Record) -> bool {
+    matches!(
+        record.body,
+        Body::ClockSample { .. }
+            | Body::Seal { .. }
+            | Body::SealSkipped { .. }
+            | Body::Outcome { .. }
+            | Body::Snapshot { .. }
+            | Body::SegmentConfirmed { .. }
+    )
+}
+
+/// The journal's records but those the service's own schedule writes (clock samples, seals,
+/// skipped seals, outcomes, snapshots and segment confirmations), which land at any step.
+async fn requested(s: &Server) -> Vec<Record> {
+    journal_records(&connect(&s.parts.journal_admin).await)
+        .await
+        .into_iter()
+        .filter(|r| !scheduled(r))
         .collect()
 }
 
