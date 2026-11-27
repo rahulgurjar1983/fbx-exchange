@@ -164,6 +164,23 @@ fails, `corpus.prev` is renamed back. A check that fails removes `corpus.next`, 
 and writes a failure line. `run` and `minimise` first repair a swap cut off between its renames:
 no `corpus` but a `corpus.prev` renames it back, and a leftover `corpus.next` is removed.
 
+### What the fuzz home keeps
+
+`$FBX_FUZZ_HOME` (on server 1, `/srv/data/fbx-fuzz`, owner rahul, mode 750; `addr2line`
+installed there since 2026-11-27) holds only what the next run or an issue needs (review round 1,
+finding 4):
+
+- `journal/seeds/<stamp>/` is removed by `run` once the fuzz runs end, however `run` ends after
+  the build; `minimise` removes any seeds directory a cut-off run left.
+- `journal/<target>/crashes/`: `minimise` keeps the newest 14 run directories per target, by
+  modification time (`KEEP_RUNS`, two weeks of daily runs), and removes the rest with their logs.
+  An issue's stored path is good for those 14 runs; the minimised input to keep for good is
+  committed under `fuzz/regressions/`.
+- Size: `minimise` adds up the size of every file under `$FBX_FUZZ_HOME` (not following links)
+  into the outcome's `home_bytes`; above 20 GiB (`HOME_CAP_BYTES`) it writes the failure line
+  "the fuzz home holds N bytes, over its cap of 21474836480", so the job fails and files
+  `fuzz-run-failed`.
+
 ### Time budget
 
 Every phase of the scheduled job has a budget the code enforces: each tool call runs in its own
@@ -211,6 +228,7 @@ days ("Each job in a workflow can run for up to 5 days of execution time", docs.
 | S7 | `run` and `file` on another `GITHUB_REF`: exit non-zero, no GitHub call | No branch check |
 | S10 | A run with a crash in `record_line` while `segment_bytes` exits non-zero with no crash file: the outcome holds the crash and a failure line, `verdict` exit 1 naming both; filing with `fuzz-run-failed` already open comments on it and still opens the crash's own issue | Failures raised before the outcome is written |
 | S11 | The budget sum above, from the code's constants and the workflow file; `run` writes the outcome with no `cmin` or `tmin` call; 40 crash files give 30 replays and 10 named unreplayed with a failure line; 8 signatures give 6 `tmin` calls, each `-max_total_time` at most 150, the rest with `minimised` empty; a deadline kills the call's whole process group | Minimisation inside `run`, no caps |
+| S12 | Stand-in `cargo`: after `run` no seeds directory is left; `minimise` removes a seeds directory left by an earlier run, keeps the newest 14 of 17 crash run directories (this run's among them), and with a 21 GiB sparse file in the home writes `home_bytes` above the cap and the failure line, `verdict` exit 1 | Seeds and logs never removed; no cap |
 | S9 | Stand-in `cargo`: `minimise` merges each target into `corpus.next` beside its corpus and makes no `cmin` call; the merged files replace the corpus and nothing is left beside it; a merge that exits 1, a merge that writes nothing, or a `corpus.next` that does not replay keeps the corpus file for file, with a failure line and `verdict` exit 1; a swap cut off after its first rename is repaired by the next `run` | `cargo fuzz cmin` on the stored corpus |
 | F9 | `python3 -I check/fuzz_journal_selftest.py real`, in the `fuzz-smoke` job: the real cargo-fuzz on a `record_line` corpus on `/dev/shm` while the checkout is on another filesystem (else exit 1): the corpus is minimised in place, fewer files, still on `/dev/shm`, nothing left beside it, no failure line | `cargo fuzz cmin` (exit 1, cross-device link) |
 | S8 | The workflow and `ci.yml` pin the same nightly and cargo-fuzz; only the file job has `issues: write`; both jobs main only | Drifted pins |
