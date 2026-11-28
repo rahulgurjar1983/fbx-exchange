@@ -862,8 +862,9 @@ async fn a_terms_file_listing_no_faucet_asset_answers_faucet_closed() {
     assert!(
         records[before..]
             .iter()
-            .all(|r| matches!(r.body, Body::AccountOpened)),
-        "the route opens the account; the refused claim writes no credit or balance: {:?}",
+            .filter(|r| r.account.is_some())
+            .all(|r| r.account == Some(key.account) && matches!(r.body, Body::AccountOpened)),
+        "the route opens the account; the refused claim writes no credit or balance, and the batch records name no account: {:?}",
         &records[before..]
     );
     assert_eq!(credited(&records, &key), vec![]);
