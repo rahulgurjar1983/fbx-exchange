@@ -1436,6 +1436,13 @@ async fn run() -> Result<ExitCode, String> {
     )
     .await?;
     let walk = app.archive_walk(s.journal_url.clone(), walk_store, walk_clock, report_line);
+    #[cfg(feature = "test-util")]
+    let walk = async move {
+        if let Err(e) = pause_for_test("archive_walk").await {
+            return e;
+        }
+        walk.await
+    };
     let kratos = s.kratos.map(|(kratos, _)| (kratos, s.registration_invites));
     serve(kratos, s.listeners, listeners, app, watched, walk)
         .await
