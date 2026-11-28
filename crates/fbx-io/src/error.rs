@@ -19,6 +19,7 @@ enum Kind {
     Migration(String),
     Invalid(&'static str),
     IntegrityBreach(String),
+    Expired(String),
     Storage(String),
     Unavailable(String),
 }
@@ -34,6 +35,20 @@ impl IoError {
         Self {
             kind: Kind::IntegrityBreach(detail.to_string()),
         }
+    }
+
+    pub(crate) fn expired(detail: impl fmt::Display) -> Self {
+        Self {
+            kind: Kind::Expired(detail.to_string()),
+        }
+    }
+
+    /// The archive's tail is gone past the bucket's expiry (`FBX_ARCHIVE_EXPIRY_DAYS`,
+    /// certification only): the journal was down longer than its bucket keeps objects, so the
+    /// start cannot prove its tail (plan 1j section 4.1).
+    #[must_use]
+    pub const fn is_expired(&self) -> bool {
+        matches!(self.kind, Kind::Expired(_))
     }
 
     pub(crate) fn storage(e: impl std::error::Error) -> Self {
@@ -158,6 +173,7 @@ impl fmt::Display for IoError {
             Kind::Migration(e) => write!(f, "migration: {e}"),
             Kind::Invalid(reason) => write!(f, "invalid: {reason}"),
             Kind::IntegrityBreach(detail) => write!(f, "integrity breach: {detail}"),
+            Kind::Expired(detail) => write!(f, "expired: {detail}"),
             Kind::Storage(detail) => write!(f, "storage: {detail}"),
             Kind::Unavailable(detail) => write!(f, "unavailable: {detail}"),
         }

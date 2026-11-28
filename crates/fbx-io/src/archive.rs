@@ -40,6 +40,14 @@ impl Archiver {
     /// lease is lost; and on a database or storage error.
     pub async fn reconcile(db: &mut JournalDb, store: &SegmentStore) -> Result<Self, IoError> {
         unit(db).await?;
+        if let Some(breach) = db.walk_mark().await?.breach {
+            return Err(IoError::integrity_breach(format!(
+                "a walk recorded a breach at segment {}: {}; every start refuses until the \
+                 on-call clears it",
+                breach.key, breach.why
+            )));
+        }
+        unit(db).await?;
         let tail = db.tail_segments().await?;
         let mut held = Vec::with_capacity(tail.len());
         for key in &tail {
@@ -51,10 +59,20 @@ impl Archiver {
             [last, before, ..] => match (last.present, before.present) {
                 (true, true) => Some(end(&last.segment)),
                 (false, true) => Some(end(&before.segment)),
+                (true, false) if before.expired(store)? => Some(end(&last.segment)),
                 (true, false) => {
                     return Err(IoError::integrity_breach(format!(
                         "segment {} is missing from the bucket while the last one, {}, is \
                          there; run check-archive",
+                        before.segment.key(),
+                        last.segment.key()
+                    )));
+                }
+                (false, false) if last.expired(store)? => {
+                    return Err(IoError::expired(format!(
+                        "segments {} and {}, the last two defined, are past the bucket's expiry \
+                         (FBX_ARCHIVE_EXPIRY_DAYS): the journal was down longer than its bucket \
+                         keeps objects; on certification the answer is the wipe (plan 1x)",
                         before.segment.key(),
                         last.segment.key()
                     )));
@@ -193,6 +211,17 @@ impl Held {
         let present = store.get_checked(&segment).await?.is_some();
         Ok(Self { segment, present })
     }
+
+    fn expired(&self, store: &SegmentStore) -> Result<bool, IoError> {
+        Ok(store.expired(last_time(&self.segment)?))
+    }
+}
+
+fn last_time(segment: &Segment) -> Result<fbx_journal::UtcMicros, IoError> {
+    Segment::parse(&segment.key(), segment.bytes())?
+        .last()
+        .map(|r| r.time)
+        .ok_or(IoError::invalid("empty segment"))
 }
 
 async fn defined(db: &JournalDb, first: u64) -> Result<Segment, IoError> {

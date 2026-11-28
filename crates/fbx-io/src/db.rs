@@ -140,12 +140,13 @@ pub async fn install(admin: &mut Client, role: &str, password: &str) -> Result<(
                     format('COMMENT ON ROLE %I IS %L', $1::text, $5::text),
                     format('ALTER ROLE %I SET transaction_timeout = %L', $1::text, $3::text),
                     format('GRANT CONNECT ON DATABASE %I TO %I', current_database(), $1::text),
-                    format('GRANT SELECT ON public.journal, public.segment TO %I', $1::text),
+                    format('GRANT SELECT ON public.journal, public.segment, public.archive_walk TO %I', $1::text),
                     format('GRANT EXECUTE ON FUNCTION public.fbx_acquire(text, bigint), \
                             public.fbx_renew(bigint, bigint), public.fbx_release(bigint), \
                             public.fbx_append(bigint, text[]), \
                             public.fbx_define_segment(bigint, bigint, bigint), \
-                            public.fbx_custody_lease(bigint, uuid, boolean) TO %I', $1::text)",
+                            public.fbx_custody_lease(bigint, uuid, boolean), \
+                            public.fbx_note_walk(bigint, bigint, bytea, bigint, bytea, text) TO %I', $1::text)",
             &[
                 &role,
                 &password,
@@ -950,6 +951,63 @@ impl JournalDb {
         .await
     }
 
+    /// The background walk's durable mark (plan 1j section 4.2): how far it has compared the
+    /// archive with the rows, and the first breach it found, if any.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error or a malformed row.
+    pub async fn walk_mark(&self) -> Result<WalkMark, IoError> {
+        self.statement();
+        bounded(self.bounds.statement, walk_mark(&self.client)).await
+    }
+
+    /// Records the walk's progress and any breach under the lease. The mark moves only
+    /// forward, to a segment end and its hash, and a recorded breach is never replaced.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`IoError::is_fenced`] if the lease is lost, with [`IoError::is_chain_break`]
+    /// if the mark would move back or names no segment end, and on a database error.
+    pub async fn note_walk(&mut self, mark: &WalkMark) -> Result<(), IoError> {
+        self.statement();
+        let (through, hash) = match mark.through {
+            Some(c) => (
+                seq_param(c.position.seq())?,
+                Some(c.hash.as_bytes().to_vec()),
+            ),
+            None => (0, None),
+        };
+        let breach_first = mark
+            .breach
+            .as_ref()
+            .map(|b| seq_param(b.key.first()))
+            .transpose()?;
+        let breach_generation = mark
+            .breach
+            .as_ref()
+            .map(|b| b.key.generation().get().to_be_bytes().to_vec());
+        let why = mark.breach.as_ref().map(|b| b.why.as_str());
+        bounded(self.bounds.statement, async {
+            self.client
+                .execute(
+                    "SELECT fbx_note_walk($1, $2, $3, $4, $5, $6)",
+                    &[
+                        &self.epoch,
+                        &through,
+                        &hash,
+                        &breach_first,
+                        &breach_generation,
+                        &why,
+                    ],
+                )
+                .await
+                .map_err(IoError::from_database)?;
+            Ok(())
+        })
+        .await
+    }
+
     /// The keys of the last two defined segments, newest first: the archive's tail, whatever the
     /// journal's age (plan 1j section 4.1).
     ///
@@ -1134,6 +1192,38 @@ async fn end_stale_blockers(watch: &Client, waiter: i32, age: Duration) -> Resul
     Ok(())
 }
 
+pub(crate) async fn walk_mark(client: &impl GenericClient) -> Result<WalkMark, IoError> {
+    let row = client
+        .query_one(
+            "SELECT through, through_generation, through_hash, breach_first, breach_generation, \
+                    breach FROM archive_walk WHERE id = 1",
+            &[],
+        )
+        .await?;
+    let through = match (
+        row.get::<_, Option<&[u8]>>(1),
+        row.get::<_, Option<&[u8]>>(2),
+    ) {
+        (Some(g), Some(h)) => Some(Checkpoint::new(
+            Position::new(generation(g)?, seq_value(row.get(0))?),
+            hash(h)?,
+        )),
+        _ => None,
+    };
+    let breach = match (
+        row.get::<_, Option<i64>>(3),
+        row.get::<_, Option<&[u8]>>(4),
+        row.get::<_, Option<String>>(5),
+    ) {
+        (Some(first), Some(g), Some(why)) => Some(Breach {
+            key: SegmentKey::new(generation(g)?, seq_value(first)?),
+            why,
+        }),
+        _ => None,
+    };
+    Ok(WalkMark { through, breach })
+}
+
 async fn tail(client: &impl GenericClient) -> Result<Option<Checkpoint>, IoError> {
     client
         .query_opt(
@@ -1173,6 +1263,25 @@ async fn build(client: &impl GenericClient, first: u64, last: u64) -> Result<Seg
         )));
     }
     Ok(Segment::cut(&records)?)
+}
+
+/// The background walk's durable mark (plan 1j section 4.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WalkMark {
+    /// The end of the last segment the walk has compared, and its hash; `None` before any.
+    pub through: Option<Checkpoint>,
+    /// The first breach any walk found; once recorded, every later start refuses.
+    pub breach: Option<Breach>,
+}
+
+/// A segment whose object breaks the archive: missing before its expiry, other bytes, or a lock
+/// that is not compliance mode to its deadline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Breach {
+    /// The segment's key.
+    pub key: SegmentKey,
+    /// What is wrong with its object.
+    pub why: String,
 }
 
 /// The most segments one definition page may hold (spec 1n section 3).
