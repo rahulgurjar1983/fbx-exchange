@@ -10,6 +10,15 @@ except ImportError:
 
 ROOT = Path(__file__).resolve().parent.parent
 FLEET = ["self-hosted", "dl380"]
+NIGHT = ["self-hosted", "dl380-night"]
+SLOT_STEP = "check/ci_slot.sh"
+SLOT_KEYS = {"CARGO_HOME", "RUSTUP_HOME", "FBX_CI_TOOLS", "FBX_CI_MINIO_DATA", "FBX_SLOT"}
+SHARED = [
+    (re.compile(r"/dev/shm/"), "names a literal /dev/shm/ path, which every slot on the server shares"),
+    (re.compile(r"(?:127\.0\.0\.1|localhost|0\.0\.0\.0):(?!0(?![0-9]))[0-9]+"), "names a fixed TCP port, which a second slot on the server cannot bind"),
+    (re.compile(r"\.cache/fbx-ci(?![-/]slots)(?![A-Za-z0-9_-])"), "names the box-wide tool home ~/.cache/fbx-ci, which check/ci_slot.sh replaces with the slot's"),
+]
+FIXED_PORT = re.compile(r"^(?:[0-9.]+:)?[0-9]+:[0-9]+(?:/(?:tcp|udp))?$")
 SCHEDULED_TRIGGERS = {"schedule", "workflow_dispatch"}
 JOB_GRANTS = {("contents", "read"), ("issues", "write")}
 FILING_RUNS = ("python3 -I check/daily_audit.py file", "python3 -I check/fuzz_journal.py file")
@@ -55,6 +64,41 @@ def knob_problems(owner, where):
     return [f"{where}: env sets {key}, a clean-up bound only ci_cleanup.sh may set" for key in env if str(key).startswith("FBX_CI_DOCKER_")]
 
 
+def env_of(owner):
+    env = owner.get("env") if isinstance(owner, dict) else None
+    return env if isinstance(env, dict) else {}
+
+
+def shared_problems(text, where):
+    return [f"{where}: {why}: {text.strip()[:120]!r}" for pattern, why in SHARED if pattern.search(str(text))]
+
+
+def env_problems(owner, where):
+    found = []
+    for key, value in env_of(owner).items():
+        if str(key) in SLOT_KEYS:
+            found.append(f"{where}: env sets {key}, which only {SLOT_STEP} may set")
+        found += shared_problems(value, f"{where} env {key}")
+    return found
+
+
+def port_problems(owner, where):
+    ports = owner.get("ports") if isinstance(owner, dict) else None
+    return [f"{where}: maps the fixed host port {port!r}; give only the container port" for port in ports or [] if FIXED_PORT.match(str(port).strip())]
+
+
+def slot_problems(job, where):
+    steps = [step for step in job.get("steps") or [] if isinstance(step, dict)]
+    for step in steps:
+        if "run" in step:
+            if str(step["run"]).strip() != SLOT_STEP:
+                return [f"{where}: its first run step is not {SLOT_STEP!r}, so it runs on the box-wide homes and MinIO data"]
+            return []
+        if str(step.get("uses", "")).partition("@")[0] != "actions/checkout":
+            return [f"{where}: {step.get('uses')} runs before {SLOT_STEP!r} sets the slot's homes"]
+    return [f"{where}: no {SLOT_STEP!r} step"]
+
+
 def run_defaults(owner):
     defaults = owner.get("defaults") if isinstance(owner, dict) else None
     run = defaults.get("run") if isinstance(defaults, dict) else None
@@ -77,6 +121,9 @@ def shell_problems(job, steps, where):
         if "working-directory" in step:
             found.append(f"{where} step {label!r}: its working-directory moves {STEP_SHELL!r} off the checkout")
         found += knob_problems(step, f"{where} step {label!r}")
+        found += env_problems(step, f"{where} step {label!r}")
+        if "run" in step:
+            found += shared_problems(step["run"], f"{where} step {label!r}")
     return found
 
 
@@ -110,7 +157,7 @@ def scheduled_problems(workflow, on, name):
     found = []
     entries = on.get("schedule")
     if not isinstance(entries, list) or not entries:
-        found.append(f"{name}: a scheduled workflow on {FLEET!r} needs a schedule")
+        found.append(f"{name}: a scheduled workflow on {NIGHT!r} needs a schedule")
     else:
         for entry in entries:
             if not isinstance(entry, dict) or set(entry) != {"cron"} or not isinstance(entry["cron"], str):
@@ -149,6 +196,7 @@ def workflow_problems(workflow, name):
     if "working-directory" in top:
         found.append(f"{name}: defaults.run.working-directory moves {STEP_SHELL!r} off the checkout")
     found += knob_problems(workflow, name)
+    found += env_problems(workflow, name)
     on = triggers(workflow)
     scheduled = bool(on) and set(on) <= SCHEDULED_TRIGGERS
     if "schedule" in on and not scheduled:
@@ -157,14 +205,21 @@ def workflow_problems(workflow, name):
         found += scheduled_problems(workflow, on, name)
     for job_id, job in jobs.items():
         where = f"{name} job {job_id}"
-        if job.get("runs-on") != FLEET:
-            found.append(f"{where}: runs on {job.get('runs-on')!r}, not {FLEET!r}")
+        labels = NIGHT if scheduled else FLEET
+        if job.get("runs-on") != labels:
+            found.append(f"{where}: runs on {job.get('runs-on')!r}, not {labels!r}")
         container = job.get("container")
         if container is not None:
             found += image_problems(container.get("image") if isinstance(container, dict) else container, f"{where} container")
+            found += port_problems(container, f"{where} container")
         services = job.get("services") or {}
         for service, spec in (services.items() if isinstance(services, dict) else [("services", services)]):
             found += image_problems(spec.get("image") if isinstance(spec, dict) else None, f"{where} service {service}")
+            found += port_problems(spec, f"{where} service {service}")
+        found += env_problems(job, where)
+        grants = job.get("permissions")
+        if not (scheduled and isinstance(grants, dict) and grants.get("issues") == "write"):
+            found += slot_problems(job, where)
         found += step_problems(job.get("steps"), where)
         found += knob_problems(job, where)
         found += shell_problems(job, job.get("steps"), where)
@@ -214,7 +269,8 @@ def main():
     if fails:
         sys.exit(f"{len(fails)} failed")
     print(
-        f"PASS: every job in {len(workflows)} workflow file(s) runs on {FLEET!r}, a scheduled one with a schedule, a queue, time limits and least permissions, and every workflow run step in {STEP_SHELL!r}, and no step there or in "
+        f"PASS: every job in {len(workflows)} workflow file(s) runs on {FLEET!r}, a scheduled one on {NIGHT!r} with a schedule, a queue, time limits and least permissions, "
+        f"every job but a scheduled filing job sets its slot with {SLOT_STEP!r} first, no step names a fixed port, a /dev/shm path or the box-wide tool home, every workflow run step runs in {STEP_SHELL!r}, and no step there or in "
         f"{len(actions)} local action(s) uses a setup or cache action or an unpinned action, and every step, service and job image is pinned"
     )
 

@@ -42,7 +42,7 @@ fi
 [ "$#" = 0 ] || { echo "usage: $0 [stop]" >&2; exit 1; }
 
 command -v curl >/dev/null || { echo "curl is required" >&2; exit 1; }
-command -v python3 >/dev/null || { echo "python3 is required" >&2; exit 1; }
+command -v sed >/dev/null || { echo "sed is required" >&2; exit 1; }
 command -v flock >/dev/null || { echo "flock is required" >&2; exit 1; }
 [ -x "$minio_bin" ] || { echo "MinIO is required at $minio_bin (crates/fbx-io/README.md)" >&2; exit 1; }
 command -v sha256sum >/dev/null || { echo "sha256sum is required" >&2; exit 1; }
@@ -55,25 +55,26 @@ minio_got="$(sha256sum "$minio_bin" | cut -d ' ' -f 1)"
 stop_pg
 docker run -d --name "$pg" --label "fbx.test-env.root=$root" --tmpfs /var/lib/postgresql/data:rw,size=1g \
   -e POSTGRES_PASSWORD=fbxtest -p 127.0.0.1::5432 postgres:17.6@sha256:00bc86618629af00d2937fdc5a5d63db3ff8450acf52f0636ec813c7f4902929 \
-  -c fsync=off -c synchronous_commit=off -c full_page_writes=off >/dev/null
+  -c fsync=off -c synchronous_commit=off -c full_page_writes=off -c "log_line_prefix=%m [%p] %d %u " >/dev/null
 pg_port="$(docker port "$pg" 5432/tcp | sed -n 's|^127\.0\.0\.1:\([0-9]*\)$|\1|p' | head -n 1)"
 [ -n "$pg_port" ] || { echo "docker gave $pg no port on 127.0.0.1" >&2; exit 1; }
 
 exec 9>/dev/shm/fbx-test-env.lock
 flock 9
 stop_minio
-minio_port="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
 rm -rf "$minio_data"
 mkdir -p "$minio_data"
 MINIO_ROOT_USER=fbxtest MINIO_ROOT_PASSWORD=fbxtest-secret \
-  nohup "$minio_bin" server "$minio_data" --address "127.0.0.1:$minio_port" >"$minio_log" 2>&1 9>&- &
+  nohup "$minio_bin" server "$minio_data" --address 127.0.0.1:0 >"$minio_log" 2>&1 9>&- &
 started_pid=$!
 printf '%s\n' "$started_pid" >"$minio_pid"
 
 ready=0
+minio_port=""
 for _ in $(seq 1 60); do
   kill -0 "$started_pid" 2>/dev/null || { echo "MinIO exited; see $minio_log" >&2; exit 1; }
-  if docker exec "$pg" pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1 \
+  [ -n "$minio_port" ] || minio_port="$(sed -n 's|^API: http://127\.0\.0\.1:\([0-9][0-9]*\).*|\1|p' "$minio_log" | head -n 1)"
+  if [ -n "$minio_port" ] && docker exec "$pg" pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1 \
     && curl -sf -o /dev/null "http://127.0.0.1:$minio_port/minio/health/live"; then
     ready=1
     break

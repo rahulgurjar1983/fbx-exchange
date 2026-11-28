@@ -3,7 +3,7 @@ set -euo pipefail
 
 creates=1000
 listers=4
-for t in curl openssl base64 python3 date wc; do
+for t in curl openssl base64 sed date wc; do
   command -v "$t" >/dev/null || { echo "FAIL: $t is required" >&2; exit 1; }
 done
 minio_bin="${MINIO_BIN:-$HOME/.local/bin/minio}"
@@ -35,15 +35,15 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-port="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
-ep="http://127.0.0.1:$port"
 MINIO_ROOT_USER=fbxtest MINIO_ROOT_PASSWORD=fbxtest-secret \
-  "$minio_bin" server "$data/d" --address "127.0.0.1:$port" >"$log" 2>&1 &
+  "$minio_bin" server "$data/d" --address 127.0.0.1:0 >"$log" 2>&1 &
 minio_pid=$!
 ready=0
+ep=""
 for ((i = 0; i < 60; i++)); do
   kill -0 "$minio_pid" 2>/dev/null || { cat "$log" >&2; echo "FAIL: MinIO exited" >&2; exit 1; }
-  if curl -sf -o /dev/null --max-time 2 "$ep/minio/health/live"; then ready=1; break; fi
+  [ -n "$ep" ] || ep="$(sed -n 's|^API: \(http://127\.0\.0\.1:[0-9][0-9]*\).*|\1|p' "$log" | head -n 1)"
+  if [ -n "$ep" ] && curl -sf -o /dev/null --max-time 2 "$ep/minio/health/live"; then ready=1; break; fi
   sleep 1
 done
 [ "$ready" = 1 ] || { echo "FAIL: MinIO did not start in 60 seconds" >&2; exit 1; }
