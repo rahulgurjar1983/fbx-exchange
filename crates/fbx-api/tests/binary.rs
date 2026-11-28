@@ -1282,6 +1282,35 @@ async fn the_server_needs_a_retention_of_at_least_a_day() {
     }
 }
 
+#[tokio::test]
+async fn production_refuses_an_archive_expiry_before_it_connects() {
+    let mut overrides = PILOT.to_vec();
+    overrides.push(("FBX_ARCHIVE_EXPIRY_DAYS", "2"));
+    let mut x = exchange_with(SYNCED, &overrides).await;
+    let stderr = x.exit().await;
+    assert!(
+        stderr.contains("FBX_ARCHIVE_EXPIRY_DAYS is refused in production"),
+        "production with an archive expiry: {stderr}"
+    );
+    assert!(
+        !stderr.contains("pilot requires"),
+        "production with an archive expiry reached the bucket checks: {stderr}"
+    );
+}
+
+#[tokio::test]
+async fn the_archive_expiry_is_a_whole_number_of_days_of_at_least_one() {
+    for (days, refusal) in [
+        ("0", "FBX_ARCHIVE_EXPIRY_DAYS must be at least 1"),
+        ("two", "FBX_ARCHIVE_EXPIRY_DAYS is not a number"),
+        ("-1", "FBX_ARCHIVE_EXPIRY_DAYS must be at least 1"),
+    ] {
+        let mut x = exchange_with(SYNCED, &[("FBX_ARCHIVE_EXPIRY_DAYS", days)]).await;
+        let stderr = x.exit().await;
+        assert!(stderr.contains(refusal), "{days:?}: {stderr}");
+    }
+}
+
 fn unix_now() -> i64 {
     i64::try_from(
         std::time::SystemTime::now()
