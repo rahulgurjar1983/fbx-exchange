@@ -587,7 +587,17 @@ def w5_tls_modes(rig):
     host = rig.host
     owner = host.sh("stat -c %U:%G /opt/fbx/state/secrets").stdout.strip()
     host.sh("id fbx >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin fbx; chown fbx:fbx /opt/fbx/state/secrets")
+    operator = [rig.config / "pilot-cert-operator.key", rig.config / "pilot-cert-operator.pem"]
+    kept = rig.tmp / "operator-kept"
+    kept.mkdir()
+
+    def own_operator():
+        for path in operator:
+            if path.exists():
+                path.chmod(0o600)
+                path.unlink() if (kept / path.name).exists() else path.rename(kept / path.name)
     try:
+        own_operator()
         rc, out, err = rig.run("t51", "W5")
         if rc != 0:
             problems.append(f"W5 exited {rc}: {(out + err)[-600:]}")
@@ -599,6 +609,7 @@ def w5_tls_modes(rig):
             if got.get(path) != want:
                 problems.append(f"W5 left {path} {got.get(path)}, not {want} (plan 1zb section 5's table)")
         host.sh("cat > /usr/local/bin/install && chmod 0755 /usr/local/bin/install", stdin=INSTALL_BREAK)
+        own_operator()
         rc, out, err = rig.run("t51b", "W5")
         said = out + err
         if rc == 0:
@@ -608,6 +619,12 @@ def w5_tls_modes(rig):
                 problems.append(f"W5's gate did not name {name}: {said[-600:]}")
     finally:
         host.sh(f"rm -f /usr/local/bin/install; chown {owner} /opt/fbx/state/secrets")
+        for path in operator:
+            if path.exists():
+                path.chmod(0o600)
+                path.unlink()
+            if (kept / path.name).exists():
+                (kept / path.name).rename(path)
     return problems
 
 
