@@ -1,0 +1,52 @@
+[package]
+name = "fbx-journal-fuzz"
+description = "Coverage-guided fuzz targets for the journal's parsers (plan 1zf); not part of the workspace build"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+members = ["."]
+
+[dependencies]
+arbitrary = { version = "=1.5.0", features = ["derive"] }
+fbx-core = { path = "../crates/fbx-core" }
+fbx-journal = { path = "../crates/fbx-journal" }
+libfuzzer-sys = "=0.4.13"
+serde_json = "1"
+sha2 = "0.11"
+
+[[bin]]
+name = "record_line"
+path = "fuzz_targets/record_line.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "segment_bytes"
+path = "fuzz_targets/segment_bytes.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "chain_replay"
+path = "fuzz_targets/chain_replay.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "seed_corpus"
+path = "src/bin/seed_corpus.rs"
+test = false
+doc = false
+bench = false
+
+[profile.release]
+debug = 1
+overflow-checks = true

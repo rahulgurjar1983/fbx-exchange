@@ -109,7 +109,11 @@ SCHEDULED_PLANTS = {
     "the writer job in a container": SCHEDULED.replace("    timeout-minutes: 10\n", "    timeout-minutes: 10\n    container: alpine@sha256:" + "a" * 64 + "\n"),
     "the writer job with a service": SCHEDULED.replace("    timeout-minutes: 10\n", "    timeout-minutes: 10\n    services:\n      db:\n        image: postgres@sha256:" + "b" * 64 + "\n"),
     "a dispatch-only workflow on the DL380s": SCHEDULED.replace('  schedule:\n    - cron: "17 3 * * *"\n', ""),
+    "the writer job runs the fuzz smoke": SCHEDULED.replace("      - run: python3 -I check/daily_audit.py file\n", "      - run: python3 -I check/fuzz_journal.py smoke\n"),
+    "the writer job runs the fuzz run": SCHEDULED.replace("      - run: python3 -I check/daily_audit.py file\n", "      - run: python3 -I check/fuzz_journal.py run out.json\n"),
 }
+
+FUZZ_FILING = SCHEDULED.replace("      - run: python3 -I check/daily_audit.py file\n", "      - run: python3 -I check/fuzz_journal.py file\n")
 
 COMPOSITE_GOOD = f"""
 runs:
@@ -176,6 +180,10 @@ def main():
             if r.returncode == 0:
                 fails += 1
                 print(f"FAIL {what} is taken")
+        fuzz = run(FUZZ_FILING, tmp, "fuzz-filing")
+        if fuzz.returncode != 0:
+            fails += 1
+            print(f"FAIL a scheduled workflow whose writer job files fuzz crashes is refused: {fuzz.stdout}{fuzz.stderr}")
         hidden = run_tree(GOOD.replace("[self-hosted, dl380]", "ubuntu-24.04"), None, "yaml", tmp)
         if hidden.returncode == 0:
             fails += 1
@@ -188,7 +196,7 @@ def main():
     if fails:
         sys.exit(f"{fails} failed")
     total = len(PLANTS) + len(SCHEDULED_PLANTS) + len(COMPOSITE_PLANTS) + 1
-    print(f"PASS: the CI job check refuses {total} planted workflows and actions and passes two fleet trees and a scheduled DL380 workflow")
+    print(f"PASS: the CI job check refuses {total} planted workflows and actions and passes two fleet trees and two scheduled DL380 workflows, one per filing command")
 
 
 if __name__ == "__main__":

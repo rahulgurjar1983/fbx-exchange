@@ -1,0 +1,65 @@
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.04s
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.04s
+     Running `fuzz/target/x86_64-unknown-linux-gnu/release/record_line -artifact_prefix=fuzz/artifacts/record_line/ -timeout=10 -rss_limit_mb=2048 -malloc_limit_mb=512 fuzz/regressions/record_line/w2-unbounded-alloc`
+INFO: Running with entropic power schedule (0xFF, 100).
+INFO: Seed: 368101902
+INFO: Loaded 1 modules   (56363 inline 8-bit counters): 56363 [0x6167db324aa0, 0x6167db3326cb), 
+INFO: Loaded 1 PC tables (56363 PCs): 56363 [0x6167db3326d0,0x6167db40e980), 
+fuzz/target/x86_64-unknown-linux-gnu/release/record_line: Running 1 inputs 1 time(s) each.
+Running: fuzz/regressions/record_line/w2-unbounded-alloc
+==1492112== ERROR: libFuzzer: out-of-memory (malloc(949672951))
+   To change the out-of-memory limit use -rss_limit_mb=<N>
+
+    #0 0x6167dae6e131 in __sanitizer_print_stack_trace ??:?
+    #1 0x6167daf143ad in fuzzer::PrintStackTrace() /cargo/registry/src/index.crates.io-1949cf8c6b5b557f/libfuzzer-sys-0.4.13/libfuzzer/FuzzerUtil.cpp:210
+    #2 0x6167daf9b1f7 in fuzzer::Fuzzer::HandleMalloc(unsigned long) /cargo/registry/src/index.crates.io-1949cf8c6b5b557f/libfuzzer-sys-0.4.13/libfuzzer/FuzzerLoop.cpp:131
+    #3 0x6167daf9b1f7 in fuzzer::Fuzzer::HandleMalloc(unsigned long) /cargo/registry/src/index.crates.io-1949cf8c6b5b557f/libfuzzer-sys-0.4.13/libfuzzer/FuzzerLoop.cpp:125
+    #4 0x6167daf9b3de in fuzzer::MallocHook(void const volatile*, unsigned long) /cargo/registry/src/index.crates.io-1949cf8c6b5b557f/libfuzzer-sys-0.4.13/libfuzzer/FuzzerLoop.cpp:100
+    #5 0x6167dae74642 in __sanitizer::RunMallocHooks(void*, unsigned long) sanitizer_common.cpp:?
+    #6 0x6167dadd9e4c in __asan::Allocator::Allocate(unsigned long, unsigned long, __sanitizer::BufferedStackTrace*, __asan::AllocType, bool) asan_allocator.cpp:?
+    #7 0x6167dadd9813 in __asan::asan_malloc(unsigned long, __sanitizer::BufferedStackTrace*) asan_allocator.cpp:?
+    #8 0x6167dae66684 in malloc ??:?
+    #9 0x6167db17de48 in <alloc::raw_vec::RawVecInner>::with_capacity_in /rustc/504869653f510b279c542e65ccd1ea9710c119ba/library/alloc/src/alloc.rs:124
+    #10 0x6167db17de48 in alloc_impl_runtime /rustc/504869653f510b279c542e65ccd1ea9710c119ba/library/alloc/src/alloc.rs:296
+    #11 0x6167db17de48 in alloc_impl /rustc/504869653f510b279c542e65ccd1ea9710c119ba/library/alloc/src/alloc.rs:418
+    #12 0x6167db17de48 in allocate /rustc/504869653f510b279c542e65ccd1ea9710c119ba/library/alloc/src/alloc.rs:535
+    #13 0x6167db17de48 in try_allocate_in<alloc::alloc::Global> /rustc/504869653f510b279c542e65ccd1ea9710c119ba/library/alloc/src/raw_vec/mod.rs:466
+    #14 0x6167db17de48 in with_capacity_in<alloc::alloc::Global> /rustc/504869653f510b279c542e65ccd1ea9710c119ba/library/alloc/src/raw_vec/mod.rs:435
+    #15 0x6167db15f8be in <fbx_journal::record::Record>::parse_line /rustc/504869653f510b279c542e65ccd1ea9710c119ba/library/alloc/src/raw_vec/mod.rs:177
+    #16 0x6167db15f8be in with_capacity_in<u8, alloc::alloc::Global> /rustc/504869653f510b279c542e65ccd1ea9710c119ba/library/alloc/src/vec/mod.rs:969
+    #17 0x6167db15f8be in with_capacity<u8> /rustc/504869653f510b279c542e65ccd1ea9710c119ba/library/alloc/src/vec/mod.rs:522
+    #18 0x6167db15f8be in parse_line /work/crates/fbx-journal/src/record.rs:1108
+    #19 0x6167daea0941 in record_line::_::__libfuzzer_sys_run /work/fuzz/fuzz_targets/record_line.rs:10
+    #20 0x6167daec1ad5 in rust_fuzzer_test_input /cargo/registry/src/index.crates.io-1949cf8c6b5b557f/libfuzzer-sys-0.4.13/src/lib.rs:276
+    #21 0x6167daec36e4 in std::panicking::catch_unwind::do_call::<libfuzzer_sys::test_input_wrap::{closure#0}, i32> /cargo/registry/src/index.crates.io-1949cf8c6b5b557f/libfuzzer-sys-0.4.13/src/lib.rs:62
+    #22 0x6167daec36e4 in do_call<libfuzzer_sys::test_input_wrap::{closure_env#0}, i32> /rustc/504869653f510b279c542e65ccd1ea9710c119ba/library/std/src/panicking.rs:576
+    #23 0x6167daec431b in __rust_try libfuzzer_sys.e940b4ea9ce7846e-cgu.0:?
+    #24 0x6167daec2ddd in LLVMFuzzerTestOneInput /rustc/504869653f510b279c542e65ccd1ea9710c119ba/library/std/src/panicking.rs:544
+    #25 0x6167daec2ddd in catch_unwind<libfuzzer_sys::test_input_wrap::{closure_env#0}, i32> /rustc/504869653f510b279c542e65ccd1ea9710c119ba/library/std/src/panic.rs:359
+    #26 0x6167daec2ddd in test_input_wrap /cargo/registry/src/index.crates.io-1949cf8c6b5b557f/libfuzzer-sys-0.4.13/src/lib.rs:60
+    #27 0x6167daf9c5cf in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /cargo/registry/src/index.crates.io-1949cf8c6b5b557f/libfuzzer-sys-0.4.13/libfuzzer/FuzzerLoop.cpp:619
+    #28 0x6167daee0c2c in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /cargo/registry/src/index.crates.io-1949cf8c6b5b557f/libfuzzer-sys-0.4.13/libfuzzer/FuzzerDriver.cpp:335 (discriminator 2)
+    #29 0x6167daef7068 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /cargo/registry/src/index.crates.io-1949cf8c6b5b557f/libfuzzer-sys-0.4.13/libfuzzer/FuzzerDriver.cpp:871 (discriminator 1)
+    #30 0x6167daec43d6 in main /cargo/registry/src/index.crates.io-1949cf8c6b5b557f/libfuzzer-sys-0.4.13/libfuzzer/FuzzerMain.cpp:20
+    #31 0x75afcee2a1c9 in __libc_start_call_main csu/../sysdeps/x86/libc-start.c:58
+    #32 0x75afcee2a28a in __libc_start_main_impl csu/../csu/libc-start.c:360
+    #33 0x6167dadd7fd4 in _start ??:?
+
+SUMMARY: libFuzzer: out-of-memory
+────────────────────────────────────────────────────────────────────────────────
+
+Error: Fuzz target exited with exit status: 71
+
+Stack backtrace:
+   0: anyhow::error::<impl anyhow::Error>::msg
+   1: cargo_fuzz::project::FuzzProject::exec_fuzz
+   2: cargo_fuzz::main
+   3: std::sys::backtrace::__rust_begin_short_backtrace
+   4: std::rt::lang_start::{{closure}}
+   5: std::rt::lang_start_internal
+   6: main
+   7: __libc_start_call_main
+             at ./csu/../sysdeps/nptl/libc_start_call_main.h:58:16
+   8: __libc_start_main_impl
+             at ./csu/../csu/libc-start.c:360:3
+   9: _start
