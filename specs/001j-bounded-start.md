@@ -117,9 +117,9 @@ How each row is derived:
   gives 1,800 an hour (4 times fewer), and none fewer while trading. Under record format 2 a
   later cut also delays the publication time of every `no_trade` outcome
   (`specs/001c-record-format-2.md:39`). A constant factor for a rule change: not recommended.
-- (e): one statement for the last two segment keys, one rebuild of the last segment (`db.segment`,
-  two statements today), one `get_checked`; a second rebuild and get only when the last segment
-  is still in flight. About 1 x 48 ms plus three small statements.
+- (e): one statement for the walk's mark (4.2), one for the last two segment keys, a rebuild of
+  each (`db.segment`) and one `get_checked` each. About 2 x 48 ms plus four traced statements
+  (slice 1 measured `bucket_gets=2 statements=4` at 1,000 to 20,000 segments).
 
 **Recommended: (e), in stages.** It is the smallest change that makes the start constant. It uses
 what the code already has: `db.segment` rebuilds and checks the end hash, `get_checked` compares
@@ -147,11 +147,13 @@ the last one. Spec 1 Records 3 says the same: "It never starts the next segment 
 1. Read the last two defined segment keys, newest first (one new statement: `SELECT generation,
    first FROM segment ORDER BY first DESC LIMIT 2`, on the primary key).
 2. No segments: acknowledged is none, as today.
-3. Rebuild the last one (`db.segment`, which already refuses rows that no longer give its end
-   hash) and `get_checked` it. Present with equal bytes and adequate retention: it is the
-   acknowledged point.
-4. Absent: do the same for the one before it. Present: that is the acknowledged point, and the
-   next archive step puts the last one. Absent too: refuse the start as a chain break, naming both
+3. Rebuild the last one and the one before it (`db.segment`, which already refuses rows that no
+   longer give its end hash) and `get_checked` each, so a start makes two gets. Both present with
+   equal bytes and adequate retention: the last is the acknowledged point. The last present and
+   the one before missing (and not expired by the rule in 4.2) is an integrity breach: by the
+   define-after-put order that state cannot arise in normal running.
+4. The last absent: it is in flight. The one before present: that is the acknowledged point, and
+   the next archive step puts the last one. Absent too: refuse the start as a chain break, naming both
    keys and `check-archive` (slice 5). Two missing segments mean a wrong bucket, a lost bucket, a
    deletion, or (certification only) a journal down past the bucket's expiry. When both are past
    `FBX_ARCHIVE_EXPIRY_DAYS` (4.2) the message says so, and the certification answer is plan 1x's
