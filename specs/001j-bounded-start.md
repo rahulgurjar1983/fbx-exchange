@@ -254,6 +254,18 @@ known breach. `serve()` does not change. A breach found while archiving (`writer
 written to the row the same way. This replaces this draft's first idea (stay up with 503
 `integrity_breach`), which any restart would have undone. Owner decision 3.
 
+**A failure to record is not a breach (review round 1, finding C).** A database error while the
+writer records a clean page does not stop trading: the writer stays up, the page's mark is not
+moved, and the walk logs `archive walk: failed, tried again in <s> s: <why>` and walks again
+after `ARCHIVE_WALK_RETRY`. A lost lease still stops the writer. A page with a breach stops the
+writer whether or not the row is written; when it is not, the stop's cause says the breach could
+not be recorded and why, and the mark has not passed it, so the next walk finds it again. A
+breach found while archiving is recorded the same way, and each step that fails on the way (the
+lease check, reading the segment row or the mark, writing the row) is named in the stop's cause,
+which the process logs as it exits (`main.rs`, `app.stopped()`).
+`a_database_error_recording_a_clean_walk_page_keeps_trading_and_the_walk_retries` and
+`a_breach_the_writer_cannot_record_stops_it_saying_so` (fbx-server `writer`) go red without it.
+
 ### 4.3 Answering while starting (slice 2)
 
 From bind until `App::start` returns, every listener answers every route 503 `starting`, "the
