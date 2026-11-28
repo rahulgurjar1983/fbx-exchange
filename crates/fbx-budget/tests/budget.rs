@@ -300,3 +300,18 @@ fn the_start_path_holds_the_trust_read_after_the_lease_is_taken() {
         "{start:?}"
     );
 }
+
+#[test]
+fn a_503_asks_for_the_plan_1zg_waits_in_whole_seconds() {
+    assert_eq!(fbx_budget::RETRY_AFTER, ms(2_000));
+    assert_eq!(fbx_budget::RETRY_AFTER_OUTAGE, fbx_budget::RECORDS_OUTAGE);
+    assert_eq!(fbx_budget::RETRY_AFTER_HELD, ms(60_000));
+    for wait in [
+        fbx_budget::RETRY_AFTER,
+        fbx_budget::RETRY_AFTER_OUTAGE,
+        fbx_budget::RETRY_AFTER_HELD,
+    ] {
+        assert_eq!(wait.subsec_nanos(), 0, "Retry-After is whole seconds");
+        assert!(wait.as_secs() >= 1, "Retry-After asks for a wait");
+    }
+}
