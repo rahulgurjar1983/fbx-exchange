@@ -326,6 +326,7 @@ async fn exchange_with_keys(
         ("FBX_BUCKET", bucket),
         ("FBX_ENVIRONMENT", "certification".to_owned()),
         ("FBX_RETENTION_DAYS", "1".to_owned()),
+        ("FBX_ARCHIVE_EXPIRY_DAYS", "2".to_owned()),
         ("FBX_LISTEN", "127.0.0.1:0".to_owned()),
         ("FBX_SEAL_INTERVAL_MS", "1000".to_owned()),
         ("FBX_BACKUP_POSITION", "primary".to_owned()),
@@ -344,6 +345,16 @@ async fn exchange_with_keys(
     for (name, value) in overrides {
         settings.retain(|(k, _)| k != name);
         settings.push(((*name).to_owned(), (*value).to_owned()));
+    }
+    let production = settings
+        .iter()
+        .any(|(k, v)| k == "FBX_ENVIRONMENT" && v == "production");
+    if production
+        && !overrides
+            .iter()
+            .any(|(k, _)| *k == "FBX_ARCHIVE_EXPIRY_DAYS")
+    {
+        settings.retain(|(k, _)| k != "FBX_ARCHIVE_EXPIRY_DAYS");
     }
     settings.retain(|(k, _)| !removed.contains(&k.as_str()));
     let (child, stdout) = spawn(&settings);
@@ -1295,6 +1306,39 @@ async fn production_refuses_an_archive_expiry_before_it_connects() {
     assert!(
         !stderr.contains("pilot requires"),
         "production with an archive expiry reached the bucket checks: {stderr}"
+    );
+}
+
+#[tokio::test]
+async fn every_phase_but_production_refuses_a_start_without_an_archive_expiry_before_it_connects() {
+    for environment in ["certification", "local"] {
+        let mut x = exchange_without(
+            SYNCED,
+            &[
+                ("FBX_ENVIRONMENT", environment),
+                ("FBX_JOURNAL_URL", "postgres://unused@127.0.0.1:1/unused"),
+                ("FBX_KEYS_URL", "postgres://unused@127.0.0.1:1/unused"),
+            ],
+            &["FBX_ARCHIVE_EXPIRY_DAYS"],
+        )
+        .await;
+        let stderr = x.exit().await;
+        assert!(
+            stderr.contains("FBX_ARCHIVE_EXPIRY_DAYS must be set"),
+            "{environment} without an archive expiry: {stderr}"
+        );
+        assert!(
+            stderr.contains("bucket") && stderr.contains("expires"),
+            "{environment}: the refusal says what the value is: {stderr}"
+        );
+    }
+    let mut overrides = PILOT.to_vec();
+    overrides.push(("FBX_ARCHIVE_EXPIRY_DAYS", ""));
+    let mut x = exchange_with(SYNCED, &overrides).await;
+    let stderr = x.exit().await;
+    assert!(
+        stderr.contains("FBX_ARCHIVE_EXPIRY_DAYS is set but empty"),
+        "production with an empty archive expiry: {stderr}"
     );
 }
 

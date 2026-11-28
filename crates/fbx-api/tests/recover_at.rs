@@ -578,6 +578,7 @@ impl Journal {
             ("FBX_BUCKET", self.bucket.clone()),
             ("FBX_ENVIRONMENT", "certification".to_owned()),
             ("FBX_RETENTION_DAYS", "1".to_owned()),
+            ("FBX_ARCHIVE_EXPIRY_DAYS", "2".to_owned()),
             ("FBX_S3_PATH_STYLE", "1".to_owned()),
             ("AWS_ENDPOINT_URL", env("FBX_TEST_S3_ENDPOINT")),
             ("AWS_ACCESS_KEY_ID", env("FBX_TEST_S3_ACCESS_KEY")),
@@ -607,6 +608,7 @@ impl Journal {
             ("FBX_BUCKET", self.bucket.clone()),
             ("FBX_ENVIRONMENT", "certification".to_owned()),
             ("FBX_RETENTION_DAYS", "1".to_owned()),
+            ("FBX_ARCHIVE_EXPIRY_DAYS", "2".to_owned()),
             ("FBX_LISTEN", "127.0.0.1:0".to_owned()),
             ("FBX_SEAL_INTERVAL_MS", "1000".to_owned()),
             ("FBX_BACKUP_POSITION", mode.setting().to_owned()),
@@ -1766,6 +1768,7 @@ fn in_phase(
     let mut settings: Vec<(String, String)> = settings
         .iter()
         .filter(|(name, _)| name != "FBX_ENVIRONMENT" && name != "FBX_RETENTION_DAYS")
+        .filter(|(name, _)| environment != Some("production") || name != "FBX_ARCHIVE_EXPIRY_DAYS")
         .cloned()
         .collect();
     for (name, value) in [
@@ -1886,6 +1889,59 @@ async fn a_production_recovery_refuses_any_retention_but_2557_before_it_connects
     ];
     for (environment, days, naming) in cases {
         let settings = in_phase(&j.fixture_settings(Some(Mode::Primary)), environment, days);
+        run(&settings, &args).await.refused(naming);
+        run(&unreachable_databases(&settings), &args)
+            .await
+            .refused(naming);
+    }
+    assert_eq!(j.contents().await, before, "a refusal changes nothing");
+    assert!(j.lease_free().await, "no refusal took the lease");
+}
+
+#[tokio::test]
+async fn a_recovery_takes_the_archive_expiry_as_the_server_does_before_it_connects() {
+    let (j, end) = one_stored_segment().await;
+    let before = j.contents().await;
+    let args = cut_at(end.position.seq(), fresh_generation());
+    let fixture = j.fixture_settings(Some(Mode::Primary));
+    let without: Vec<(String, String)> = fixture
+        .iter()
+        .filter(|(name, _)| name != "FBX_ARCHIVE_EXPIRY_DAYS")
+        .cloned()
+        .collect();
+    let with = |value: &str| {
+        let mut settings = in_phase(&fixture, Some("production"), Some("2557"));
+        settings.push(("FBX_ARCHIVE_EXPIRY_DAYS".to_owned(), value.to_owned()));
+        settings
+    };
+    let cases = [
+        (
+            in_phase(&without, Some("certification"), Some("1")),
+            "FBX_ARCHIVE_EXPIRY_DAYS must be set",
+        ),
+        (
+            in_phase(&without, Some("local"), Some("1")),
+            "FBX_ARCHIVE_EXPIRY_DAYS must be set",
+        ),
+        (
+            with("2"),
+            "FBX_ARCHIVE_EXPIRY_DAYS is refused in production",
+        ),
+        (with(""), "FBX_ARCHIVE_EXPIRY_DAYS is set but empty"),
+        (
+            in_phase(
+                &[
+                    without.clone(),
+                    vec![("FBX_ARCHIVE_EXPIRY_DAYS".to_owned(), "0".to_owned())],
+                ]
+                .concat(),
+                Some("certification"),
+                Some("1"),
+            ),
+            "FBX_ARCHIVE_EXPIRY_DAYS must be at least 1",
+        ),
+    ];
+    for (settings, naming) in cases {
         run(&settings, &args).await.refused(naming);
         run(&unreachable_databases(&settings), &args)
             .await
@@ -2522,6 +2578,7 @@ async fn a_non_unicode_argument_exits_2() {
                 ("FBX_BUCKET", "unused"),
                 ("FBX_ENVIRONMENT", "certification"),
                 ("FBX_RETENTION_DAYS", "1"),
+                ("FBX_ARCHIVE_EXPIRY_DAYS", "2"),
             ])
             .arg("--at")
             .arg(std::ffi::OsString::from_vec(vec![b'1', 0xff]))
