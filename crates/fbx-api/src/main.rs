@@ -74,6 +74,13 @@
 //! process exits with an error so that its supervisor starts it again, and so does it when the
 //! chrony or feed follower stops or the key store's or API journal's connection is lost, naming it.
 //!
+//! The start reads only the archive's last two segments (plan 1j section 4.1). Once it serves,
+//! the background archive walk compares the older segments with the bucket on a read-only
+//! journal connection of its own, after every start and at each 00:00 UTC, and prints
+//! `archive walk: <n> checked, <e> expired, done in <ms> ms` to stderr. A breach it finds is
+//! recorded under the lease, the writer stops, the process exits naming the key, and every
+//! later start refuses on it.
+//!
 //! `fbx-exchange check-feed` fetches the reference feed once, from `FBX_FEED_URL` and
 //! `FBX_FEED_CA` as above, and prints the mid in ticks and the feed's time. It exits 2 when the
 //! quote fails spec 1 rule 3's age checks on this host's system clock, 3 when the book gives no
@@ -1354,6 +1361,7 @@ async fn run() -> Result<ExitCode, String> {
         "the feed follower stopped".to_owned()
     });
     let store = archive_store(&s).await?;
+    let walk_store = store.clone();
     wait_for_trusted_clock(&clock).await;
     let mut addresses = vec![("FBX_LISTEN", s.listen, None)];
     for (role, tls) in s.listeners.roles.iter().zip(&s.listeners.tls) {
@@ -1394,6 +1402,7 @@ async fn run() -> Result<ExitCode, String> {
         epoch,
     ))
     .await?;
+    let walk_clock = Arc::clone(&clock);
     let app = App::start(
         writer,
         clock,
@@ -1407,8 +1416,11 @@ async fn run() -> Result<ExitCode, String> {
         },
     )
     .await?;
+    let walk = app.archive_walk(s.journal_url.clone(), walk_store, walk_clock, |line| {
+        eprintln!("{line}");
+    });
     let kratos = s.kratos.map(|(kratos, _)| (kratos, s.registration_invites));
-    serve(kratos, s.listeners, listeners, app, watched)
+    serve(kratos, s.listeners, listeners, app, watched, walk)
         .await
         .map(|()| ExitCode::SUCCESS)
 }
@@ -1448,6 +1460,7 @@ async fn serve(
     listeners: Vec<listeners::Bound>,
     app: App,
     mut watched: tokio::task::JoinSet<String>,
+    walk: impl Future<Output = String> + Send + 'static,
 ) -> Result<(), String> {
     let mut public = app.router();
     if let Some((kratos, invites)) = kratos {
@@ -1464,6 +1477,7 @@ async fn serve(
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(|e| format!("shutdown signal: {e}"))?;
     listeners::serve(listeners, routers, async {
+        watched.spawn(async move { format!("the archive walk ended: {}", walk.await) });
         tokio::select! {
             result = tokio::signal::ctrl_c() => match result {
                 Ok(()) => app.shutdown().await,
