@@ -199,6 +199,27 @@ today.
 - It runs after every start and once a day at 00:00 UTC, with the midnight snapshot (spec 1
   Records 6). It logs `archive walk: <n> checked, <e> expired, done in <ms>`.
 
+**Where the expiry comes from (slice 1, added 2026-11-28).** This plan names only certification
+(2) and production (unset). Local stacks, the try host, CI and the recover-at fixture are not
+named, so the rule is the stricter one: the server and `fbx-recover-at` refuse any phase but
+production without `FBX_ARCHIVE_EXPIRY_DAYS`, before they connect, as they refuse a missing
+`FBX_RETENTION_DAYS`. Production refuses it set, empty included.
+
+- Certification's value is the test bucket's lifecycle expiry, one number in one place:
+  `test_expiry_days` in `deploy/aws/terraform/pilot/stack.tf`, which the lifecycle rule uses.
+  The play reads it from that file, as `pilot-iam-check.sh` reads `test_retention_days`
+  (a Terraform output would need an apply first, an AWS write). The play writes it to a
+  per-phase exchange settings file (`FBX_PHASE_ENV`, `/opt/fbx/phase-exchange.env`): one line in
+  certification, empty in production. The pilot Compose file adds that file to the exchange's
+  `env_file`, so production's exchange has no such variable at all.
+- Local stacks, the try host and CI run MinIO buckets that expire nothing. They pass 2, as
+  certification does, so every phase but production runs certification's rule. On them a
+  segment deleted more than 2 days (rounded to midnight) after its last record counts as
+  expired, not a breach: accepted for buckets that hold no real records.
+- `check/pilot_compose.py` fails when the certification exchange lacks the value from
+  `stack.tf` or production's exchange has the variable; `check/pilot_play.py` fails when the
+  play writes another file.
+
 **After a breach.** The breach row is written first. Then the writer stops through its stop
 latch, and the process exits as it does today for any writer stop (`main.rs:1473`,
 `app.stopped()`). The next start reads the row and refuses, so restarts never serve again on a
