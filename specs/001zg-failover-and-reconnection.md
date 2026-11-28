@@ -720,7 +720,10 @@ main session relayed them to this draft (his exact words for those are not in ha
   associated with a different instance, it is disassociated from that instance and associated
   with the specified instance." The page it points to (https://aws.amazon.com/ec2/pricing/on-demand/,
   Elastic IP section) and the VPC pricing page (https://aws.amazon.com/vpc/pricing/) list no
-  remap price (both read 2026-11-29), so the remap cost is **unverified**.
+  remap price (both read 2026-11-29). The pricing API has remap usage types only for carrier IPs
+  (`*-CarrierIP:Remap`) and none for an Elastic IP (`aws --profile fbx-pilot pricing
+  get-attribute-values --region us-east-1 --service-code AmazonEC2 --attribute-name usagetype`,
+  2026-11-29, filtered for `ElasticIP`: no match). So the remap cost is **unverified**.
 - D15, Patroni (https://patroni.readthedocs.io/en/latest/replication_modes.html): with
   `synchronous_mode` it "will not promote a standby unless it is certain that the standby
   contains all transactions that may have been reported as committed to a client."
