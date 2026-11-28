@@ -77,8 +77,11 @@ def stop(*_):
     os._exit(0)
 
 signal.signal(signal.SIGTERM, stop)
-server = ThreadingHTTPServer((host, int(port)), H)
+if port != "0":
+    sys.exit(f"stand-in MinIO: asked for port {port}; the race check must ask for port 0 and read the port MinIO logs, so no other process can take it in between")
+server = ThreadingHTTPServer((host, 0), H)
 server.daemon_threads = True
+print(f"API: http://{host}:{server.server_address[1]} ", flush=True)
 server.serve_forever()
 PY
 chmod +x "$work/minio"

@@ -40,4 +40,10 @@ kill -0 "$writer" 2>/dev/null && { echo "FAIL: ci_minio_stop.sh returned while t
 [ ! -e "$data" ] || { echo "FAIL: ci_minio_stop.sh left MinIO's data behind: $data" >&2; exit 1; }
 kill -0 "$bystander" 2>/dev/null || { echo "FAIL: ci_minio_stop.sh stopped a MinIO serving another path" >&2; exit 1; }
 
-echo "PASS: ci_minio_stop.sh waits for CI's MinIO to stop before it removes its data, and leaves a MinIO on another path alone"
+rc=0
+env -u FBX_CI_MINIO_DATA "$here/ci_minio_stop.sh" >"$work/unset.out" 2>&1 || rc=$?
+[ "$rc" != 0 ] || { echo "FAIL: ci_minio_stop.sh ran with no FBX_CI_MINIO_DATA, so it stopped and removed a box-wide default that another slot may hold" >&2; exit 1; }
+grep -qF FBX_CI_MINIO_DATA "$work/unset.out" || { echo "FAIL: ci_minio_stop.sh refused without naming FBX_CI_MINIO_DATA: $(cat "$work/unset.out")" >&2; exit 1; }
+kill -0 "$bystander" 2>/dev/null || { echo "FAIL: ci_minio_stop.sh with no FBX_CI_MINIO_DATA stopped a MinIO serving another path" >&2; exit 1; }
+
+echo "PASS: ci_minio_stop.sh refuses to run without its slot's FBX_CI_MINIO_DATA, waits for CI's MinIO to stop before it removes its data, and leaves a MinIO on another path alone"
