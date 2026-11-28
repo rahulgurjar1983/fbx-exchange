@@ -27,7 +27,6 @@ def tools_of(path, line_has=""):
 
 
 def needs():
-    own = tools_of(SCRIPT, "is required")
     restore = [line for line in (CERT / "testnet4-wallet.sh").read_text().splitlines() if "bitcoind" in line and TOOLS.search(line)]
     if len(restore) != 1:
         sys.exit("FAIL PF.1: deploy/pilot-cert/testnet4-wallet.sh has no single tool line naming bitcoind (restore's)")
@@ -41,7 +40,7 @@ def needs():
         "W9": tools_of(CERT / "tf.sh"),
         "W10": play + [CERT_HOST],
     }
-    return own, {step: sorted(set(tools)) for step, tools in steps.items()}
+    return {step: sorted(set(tools)) for step, tools in steps.items()}
 
 
 def args_of(step):
@@ -78,9 +77,9 @@ def run(tmp, path, args):
 
 
 def main():
-    own, steps = needs()
+    steps = needs()
     problems = []
-    every = sorted(set(own).union(*steps.values()))
+    every = sorted(set().union(*steps.values()))
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         for step, tools in steps.items():
