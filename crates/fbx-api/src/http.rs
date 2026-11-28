@@ -1547,7 +1547,7 @@ enum Command {
     },
     NoteWalk {
         page: fbx_io::WalkPage,
-        reply: oneshot::Sender<Result<(), String>>,
+        reply: oneshot::Sender<Result<(), Walked>>,
     },
     SegmentDefinitions {
         generation: Option<Generation>,
@@ -2622,7 +2622,7 @@ async fn walk_once<C: Clock>(
                 .send(Command::NoteWalk { page, reply })
                 .await
                 .map_err(|_e| Walked::Stopped("the service loop has ended".to_owned()))?;
-            answer.await.map_err(ended)?.map_err(Walked::Stopped)?;
+            answer.await.map_err(ended)??;
         }
         if done || breached {
             return Ok((checked, expired));
@@ -3066,12 +3066,15 @@ async fn dispatch<C: Clock + 'static, F: Feed>(
             let _ = reply.send(Ok(service.writer().acknowledged()));
         }
         Command::NoteWalk { page, reply } => {
-            let noted = service.note_walk(&page).await.map_err(|e| e.to_string());
-            if let Err(why) = &noted
-                && service.writer().is_stopped()
-            {
-                *cause.lock().unwrap_or_else(PoisonError::into_inner) = Some(why.clone());
-            }
+            let noted = service.note_walk(&page).await.map_err(|e| {
+                let why = e.to_string();
+                if service.writer().is_stopped() {
+                    *cause.lock().unwrap_or_else(PoisonError::into_inner) = Some(why.clone());
+                    Walked::Stopped(why)
+                } else {
+                    Walked::Failed(format!("the writer could not record the page: {why}"))
+                }
+            });
             let _ = reply.send(noted);
         }
         Command::SegmentDefinitions {
@@ -4172,7 +4175,7 @@ impl Command {
                 return;
             }
             Self::NoteWalk { reply, .. } => {
-                let _ = reply.send(Err("the writer has stopped".to_owned()));
+                let _ = reply.send(Err(Walked::Stopped("the writer has stopped".to_owned())));
                 return;
             }
             Self::CreateKey { reply, .. } => {

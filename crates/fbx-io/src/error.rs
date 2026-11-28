@@ -86,6 +86,18 @@ impl IoError {
         }
     }
 
+    /// The same integrity breach, saying it could not be recorded and why (plan 1j section 4.2):
+    /// the stop's cause, which the process logs as it exits. Any other error is kept as it is.
+    #[must_use]
+    pub fn not_recorded(self, why: impl fmt::Display) -> Self {
+        match self.kind {
+            Kind::IntegrityBreach(detail) => {
+                Self::integrity_breach(format!("{detail}; the breach could not be recorded: {why}"))
+            }
+            kind => Self { kind },
+        }
+    }
+
     pub(crate) fn from_database(e: tokio_postgres::Error) -> Self {
         let message = || {
             e.as_db_error()

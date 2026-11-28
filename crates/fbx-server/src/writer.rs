@@ -622,14 +622,20 @@ impl Writer {
                 .archiver
                 .step_until(&mut self.db, &self.store, &mut stops, &mut acked)
                 .await;
-            if let Err(e) = &result
-                && (e.is_fenced() || e.is_integrity_breach())
-            {
-                let _ = self.stop.latch();
-                if e.is_integrity_breach() {
-                    self.note_archive_breach(e.to_string()).await;
+            let result = match result {
+                Err(e) if e.is_fenced() => {
+                    let _ = self.stop.latch();
+                    Err(e)
                 }
-            }
+                Err(e) if e.is_integrity_breach() => {
+                    let _ = self.stop.latch();
+                    match self.note_archive_breach(e.to_string()).await {
+                        Ok(()) => Err(e),
+                        Err(why) => Err(e.not_recorded(why)),
+                    }
+                }
+                other => other,
+            };
             let Some(stopped) = result? else { break };
             self.pending = Some(stopped);
             self.confirm(stopped).await?;
@@ -647,11 +653,27 @@ impl Writer {
     ///
     /// # Errors
     ///
-    /// Fails with [`WriterError::is_integrity_breach`] once a breach is recorded, and on a lost
-    /// lease or a database error; each of them stops the writer.
+    /// Fails with [`WriterError::is_integrity_breach`] on a page with a breach, recorded or not
+    /// (the error then says it could not be recorded, and why), and with
+    /// [`WriterError::is_fenced`] on a lost lease; each of them stops the writer. A database
+    /// error recording a clean page fails the call but leaves the writer trading, so the walk
+    /// tries the page again.
     pub async fn note_walk(&mut self, page: &WalkPage) -> Result<(), WriterError> {
         self.running()?;
         let latch = self.stop.latch();
+        let noted = self.record_walk(page).await;
+        match (&page.breach, noted) {
+            (Some(breach), Ok(())) => Err(breach.to_error().into()),
+            (Some(breach), Err(e)) => Err(breach.to_error().not_recorded(e).into()),
+            (None, Err(e)) if e.is_fenced() => Err(e),
+            (None, noted) => {
+                self.stop.unlatch(latch);
+                noted
+            }
+        }
+    }
+
+    async fn record_walk(&mut self, page: &WalkPage) -> Result<(), WriterError> {
         check(&mut self.db, Threshold::Unit).await?;
         self.db
             .note_walk(&WalkMark {
@@ -659,36 +681,36 @@ impl Writer {
                 breach: page.breach.clone(),
             })
             .await?;
-        if let Some(breach) = &page.breach {
-            return Err(breach.to_error().into());
-        }
-        self.stop.unlatch(latch);
         Ok(())
     }
 
-    async fn note_archive_breach(&mut self, why: String) {
+    async fn note_archive_breach(&mut self, why: String) -> Result<(), String> {
         let first = self
             .archiver
             .acknowledged()
-            .map_or(Some(1), |c| c.position.seq().checked_add(1));
-        let Some(first) = first else { return };
-        if check(&mut self.db, Threshold::Unit).await.is_err() {
-            return;
-        }
-        let Ok(Some((generation, _))) = self.db.segment_row(first).await else {
-            return;
-        };
-        if check(&mut self.db, Threshold::Unit).await.is_err() {
-            return;
-        }
-        let Ok(mark) = self.db.walk_mark().await else {
-            return;
-        };
-        if check(&mut self.db, Threshold::Unit).await.is_err() {
-            return;
-        }
-        let _ = self
+            .map_or(Some(1), |c| c.position.seq().checked_add(1))
+            .ok_or("the breached segment's first record is past the last sequence")?;
+        check(&mut self.db, Threshold::Unit)
+            .await
+            .map_err(|e| format!("the lease check: {e}"))?;
+        let (generation, _) = self
             .db
+            .segment_row(first)
+            .await
+            .map_err(|e| format!("reading segment {first}'s row: {e}"))?
+            .ok_or_else(|| format!("no segment is defined at {first}"))?;
+        check(&mut self.db, Threshold::Unit)
+            .await
+            .map_err(|e| format!("the lease check: {e}"))?;
+        let mark = self
+            .db
+            .walk_mark()
+            .await
+            .map_err(|e| format!("reading the walk mark: {e}"))?;
+        check(&mut self.db, Threshold::Unit)
+            .await
+            .map_err(|e| format!("the lease check: {e}"))?;
+        self.db
             .note_walk(&WalkMark {
                 through: mark.through,
                 breach: Some(Breach {
@@ -696,7 +718,8 @@ impl Writer {
                     why,
                 }),
             })
-            .await;
+            .await
+            .map_err(|e| format!("writing the breach row: {e}"))
     }
 
     /// Sets where confirmations get their trusted readings (record format 2, section 2): the
