@@ -435,8 +435,9 @@ tracked as an issue. The line numbers are in
    and the one before is present, the start takes the last as not yet put and puts it again, as
    `main` did. Nothing stored says its put was acknowledged: the `segment` row has no put mark
    (slice 6's `version_id` is deferred), and the last segment has no next one. Under record
-   format 2 a `segment_confirmed` naming it is such evidence for a segment that holds an outcome;
-   whether the start refuses on it is an owner decision. Nothing finds the format 1 case.
+   format 2 a `segment_confirmed` naming it is such evidence for a segment that holds an outcome.
+   Decided 2026-11-29: not built in this slice; refusing a start on it goes to slice 4 (format 2's
+   confirmation check), tracked as an issue. Nothing finds the format 1 case.
 
 ### Slice 3: the gates (tier B, 2 rounds)
 
