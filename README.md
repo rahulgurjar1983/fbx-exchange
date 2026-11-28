@@ -503,6 +503,7 @@ each test binary and how many tests passed.
 | A stalled database setup call stops the setup by name | `check/databases_setup_selftest.sh` | `PASS` |
 | Sign-in flows against Kratos | `python3 -I check/kratos_flows.py` | every line `PASS` |
 | The web page in a browser | `python3 -I check/page_e2e.py && python3 -I check/page_e2e/waits_selftest.py` | every line `PASS` |
+| A signed-in person changes their password on the page (plan 1zg): different entries send nothing, Kratos's password rules show as text, a 429 says wait, the change replaces the old password and keeps other sessions, and a session older than `privileged_session_max_age` is signed out with words to sign in again | `python3 -I check/page_e2e.py password-check`, also run by `python3 -I check/page_e2e.py` | every line `PASS` |
 | Request signing and host keys | `python3 -I check/fbx_request_selftest.py && check/host_key_selftest.sh` | two `PASS` lines |
 | The key page on the try host | `python3 -I check/try_page_selftest.py && python3 -I check/try_page_sync_selftest.py && python3 -I check/try_page.py` | every line `PASS` |
 | The pilot's network and custody node, offline, with a real Bitcoin Core | `check/pilot_node.sh` | every line `PASS` |

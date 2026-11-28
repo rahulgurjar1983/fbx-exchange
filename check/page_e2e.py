@@ -284,9 +284,17 @@ def tools():
             fail(f"{tool} is required")
 
 
-def main():
-    tools()
+def privileged_seconds():
+    found = re.findall(r"^\s*privileged_session_max_age:\s*(\d+)(s|m)\s*$", (ROOT / "deploy" / "kratos" / "kratos.yml").read_text(), re.M)
+    if len(found) != 1:
+        fail("deploy/kratos/kratos.yml names no single privileged_session_max_age in seconds or minutes")
+    number, unit = found[0]
+    return int(number) * (60 if unit == "m" else 1)
+
+
+def main_page(only=None):
     codes = refusal_codes()
+    chosen = ["-e", f"FBX_PAGE_ONLY={only}"] if only else []
     project = f"fbx-page-{os.getpid()}"
     with tempfile.TemporaryDirectory() as tmp:
         secrets_dir, fixture = Path(tmp) / "secrets", Path(tmp) / "fixture"
@@ -314,6 +322,7 @@ def main():
                 fail("the key command printed something other than one key line")
             private(fixture / "seller.json", line)
             r = compose(project, env, "run", "--rm", "--no-deps", "-T", "-e", f"FBX_REFUSAL_CODES={json.dumps(codes)}",
+                        "-e", f"FBX_PRIVILEGED_SESSION_S={privileged_seconds()}", *chosen,
                         "page-test", check=False, timeout=1800, capture=False)
             rc = r.returncode
             if rc != 0:
@@ -325,6 +334,11 @@ def main():
             fail(f"the stack was not taken down: {down.stderr[-2000:]}")
         if rc != 0:
             fail(f"the browser run exited {rc}")
+
+
+def main():
+    tools()
+    main_page()
     invited_page()
     funds_page()
     funds = subprocess.run([sys.executable, "-I", str(ROOT / "check" / "page_e2e" / "custody_driver_selftest.py")], timeout=3600)
@@ -335,6 +349,9 @@ def main():
 if __name__ == "__main__":
     if len(sys.argv) == 1:
         main()
+    elif sys.argv[1:] == ["password-check"]:
+        tools()
+        main_page("password")
     elif sys.argv[1:] == ["invite-check"]:
         tools()
         invited_page()
@@ -342,4 +359,4 @@ if __name__ == "__main__":
         tools()
         funds_page(sys.argv[2], int(sys.argv[3]))
     else:
-        fail("usage: page_e2e.py [invite-check | funds-check NAME REPEAT]")
+        fail("usage: page_e2e.py [password-check | invite-check | funds-check NAME REPEAT]")
