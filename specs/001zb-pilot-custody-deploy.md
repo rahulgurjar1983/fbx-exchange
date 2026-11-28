@@ -954,6 +954,22 @@ Rollout c1-20261126 passed W0 to W5 and stopped before W6
 Lines are read at `17d329f8`, the commit on the exchange host. New spikes are in `spikes/`, files
 `32-build5-*.txt`. A claim marked **OPEN** is not proven; a builder settles it first.
 
+**Update 2026-11-29: the pilot journal is wiped today for plan 1j, not for this rollout.** The
+owner approved a wipe of the pilot journal for the plan 1j slice 1 deploy (procedure:
+`~/claude/fbx-next/design-review-2026-11-18/deploy-1j-wipe-procedure.md`). That relaunch stays
+at record format 1 **without rail terms**: `FBX_LAUNCH_TERMS` is only in
+`deploy/aws/compose.pilot-custody.yaml:16`, which a play without `custody_leaf_keys` drops
+(`deploy/aws/ansible/pilot.yml:143-148`), and with the setting absent the writer launches as
+before (`crates/fbx-api/src/launch_terms.rs:143-145`, `Start::AsBefore`). So:
+- **The custody rollout still needs its own wipe and relaunch** (1x W10 in 16.3), with the terms.
+  Today's wipe does not replace it.
+- **c1's W5 exchange-side files are gone.** The wipe removes `/opt/fbx/state`, and with it
+  `/opt/fbx/state/secrets/tls`, W5's exchange files (fact 40; the procedure's item 7 measured them
+  present before the wipe). So W5 must run again after a wipe. 16.3 already runs W5 after the
+  1x W10 relaunch; running it between today's wipe and that relaunch would be undone by the
+  second wipe, so it runs once, after the last wipe.
+- Testers invited onto today's format-1 journal lose it at the custody relaunch (16.6).
+
 ### 16.1 Facts read for this build
 
 | # | Question | Evidence | Answer |
@@ -975,6 +991,10 @@ Lines are read at `17d329f8`, the commit on the exchange host. New spikes are in
 | 48 | The session lifespan | `docs/pilot-runbook.md` step 13; `deploy/aws/kratos.pilot.yml.j2:66` | step 13, `pilot-play.sh <commit>` with no `session_lifespan`, puts it back to `24h` (the template's default). The host is at `2m` today because the operator stopped at step 11 |
 | 49 | A plain play after W6 | `deploy/aws/ansible/pilot.yml:143-148` | a play without `custody_listeners` removes `custody-listeners.conf` and restarts the stack: the listeners go |
 | 50 | Who pays a withdrawal's network fee | spec 1c section 4, "Money moves"; `check/pilot_custody_smoke.py:465`, `:473` | the house pays it from the custody wallet. The smoke's withdrawals go back to the funder |
+| 51 | How the overlay mounts the terms | `deploy/aws/compose.pilot-custody.yaml:16`, `:19`; Docker's bind-mount page and the Compose container spec (both read 2026-11-29) | the setting and the bind mount are unconditional. The mount is short syntax, and "the short syntax creates a directory at the source path on the host if it doesn't exist"; the long syntax with `create_host_path: false` prevents it. So an unconditional mount with no file gives the exchange a directory, not "no terms" |
+| 52 | What a `reconciliation` line holds | `crates/fbx-journal/src/custody_kinds.rs:2168-2184` (body); `crates/fbx-journal/src/record.rs:867-876` (envelope); `record.rs:1208-1210` (time format) | the body has `asset`, `cut` (`{"gen", "seq"}`), `difference`, `heights` (`[{"block": {"hash", "height"}, "rail"}]`), `holdings`, `owed` and the final and foreign lists. **No `at`.** The time is the envelope's `time`, `YYYY-MM-DDTHH:MM:SS.ffffffZ`, beside `seq`, `generation` and `kind` |
+| 53 | Where the caps' usage lives | `crates/fbx-server/src/ledgers.rs:2061-2063` (`net`), `:2398-2456` (`request_check`: `daily`, `exchange_daily`); `net_by` called at `:2292`, `:2322`, `:2335`, `:3537`, `:4210` | the writer's own state. N moves on a credit, a credit out of suspense, a removal, a completion or paid-twice record and their reversals. A request counts toward the day when it is booked, before it is sent. No route answers N or the day's sums (`crates/fbx-api/src/internal.rs:132-161`; `rail_state` answers pauses, house and wallets only, `internal_protocol.rs:1771-1784`) |
+| 54 | The funder's fees | `check/pilot_custody_smoke.py:360` (`sendtoaddress` with no fee setting); `:129-130` (`FEE_CAP_SAT` 5,000 judged on the custody withdrawal's fee) | the funder's own send fee is not capped or checked anywhere. The 5,000 cap is the custody withdrawal's, paid by the house (fact 50) |
 
 ### 16.2 The decisions, gap by gap
 
@@ -987,10 +1007,17 @@ Lines are read at `17d329f8`, the commit on the exchange host. New spikes are in
 - **No cycle.** The file holds no wallet value (fact 34), so it needs nothing from W7. The order
   is: terms, relaunch, W5 again, W6, W7. W7 still follows W6, which writes the inventory with the
   new launch hash.
-- **The terms move from the custody overlay to plan 1x's base stack.** The two
-  `FBX_LAUNCH_TERMS` lines leave `deploy/aws/compose.pilot-custody.yaml` and go into
-  `deploy/aws/compose.pilot.yaml` (certification only). So the first start after the wipe already
-  launches at format 2 (fact 36), and W6 adds only the listeners.
+- **The terms leave the custody overlay for their own conditional overlay.** The setting and
+  the mount leave `deploy/aws/compose.pilot-custody.yaml` (fact 51) and go into a new
+  `deploy/aws/compose.pilot-terms.yaml` that holds nothing else. The mount is long syntax with
+  `create_host_path: false`, so a missing file stops the start instead of mounting a directory
+  (fact 51). The play adds that overlay to the stack's file list **only when the host holds
+  `/opt/fbx/state/secrets/launch-terms.json`**, as it adds the custody overlay only with
+  `custody-listeners.conf` (`deploy/aws/ansible/pilot.yml:129-148`). With no host file there is
+  no setting and no mount: the format-1 path (16.6), and `judge` starts as before
+  (`launch_terms.rs:143-145`). With the host file, the first start after the wipe launches at
+  format 2 (fact 36), and W6 adds only the listeners. Draft 1 of this section put both lines in
+  the base `compose.pilot.yaml`, which could not start a format-1 host (review finding 1).
 - **The play's rule.** It runs first in the play, before `make-secrets.sh` (review finding).
   When the build machine holds `~/.config/fbx/pilot-launch-terms.json`, the play copies it to
   `/opt/fbx/state/secrets/launch-terms.json` (0400 `fbx`) in the certification phase. It
@@ -999,6 +1026,11 @@ Lines are read at `17d329f8`, the commit on the exchange host. New spikes are in
   when the host's file differs. With no file on the build machine, the play leaves the terms out
   and the host stays at format 1: that is the trading-only path (16.6). So a play never restarts
   a format-1 journal with the terms (fact 35), and the first play after a wipe launches with them.
+  The overlay follows the **host's** file, never the build machine's: a later play on a format-2
+  host whose build machine has lost its copy keeps the host's file and the overlay, and refuses
+  ("the host was launched with terms the build machine does not hold") rather than dropping
+  them. L.2b tests four starts: a fresh format-1 start, a fresh format-2 start, a restart of
+  each, and a play on a format-2 host with the local terms file missing.
 - **Every play after W6 keeps the listeners** (fact 49). Runbook steps 11 to 13 pass
   `custody_leaf_keys=… operator_leaf_keys=…` from W5's journal. `pilot-play.sh` refuses a play
   without them on a host that has `custody-listeners.conf` (check P.2).
@@ -1047,9 +1079,23 @@ Lines are read at `17d329f8`, the commit on the exchange host. New spikes are in
   the deployed image, but the record lives only in the journal (fact 44). Decision: the builder's
   `check/pilot_reconciliation.py` reads the newest `reconciliation` line for BTC over SSH, with a
   read-only transaction (`docker exec` of `psql` on `journal`, as `pilot-reset-identity.sh:21`
-  reads `identity`). It turns that line into `{"at", "differences"}`, where `differences` is
-  empty when `difference` is `0`. The smoke calls it in place of a file. Rejected: a new `GET`
-  route, a product change for a read the smoke alone needs.
+  reads `identity`). It parses the whole line with the journal's envelope (fact 52), not the body
+  alone:
+  - `at` is the envelope's `time`, parsed as `YYYY-MM-DDTHH:MM:SS.ffffffZ` in UTC to Unix
+    seconds; any other form fails.
+  - It keeps the line only if its `generation` is the running journal's (seq 1's), its `kind` is
+    `reconciliation` and its body's `asset` is BTC.
+  - **The cut covers the run:** the body's `cut.seq` is at least the seq of the run's last
+    custody record (the last `completed` or credit the smoke caused, read in the same
+    transaction), and `cut.gen` is the running generation.
+  - **The chain reading covers the run:** the `heights` entry for `bitcoin-testnet4` has a
+    `block.height` at least the height of the block that holds the run's last transaction
+    (`gettransaction`'s `blockheight` on the custody wallet).
+  - `differences` is empty when `difference` is `"0"`, else one entry naming `difference`,
+    `holdings` and `owed`.
+  A record whose time is after the run but whose cut or height is older fails ("stale cut" or
+  "stale chain reading"). The smoke calls it in place of a file. Rejected: a new `GET` route, a
+  product change for a read the smoke alone needs.
 - **The withdraw key.** `check/pilot_custody_smoke.py enrol` makes one persistent custody-smoke
   identity: an invited `smoke-custody-<id>@pilot.fbatchex.com` address, registered and verified
   through `kratos_flows.py` as `pilot_smoke.py` does, and TOTP enrolled. It then makes the
@@ -1059,21 +1105,55 @@ Lines are read at `17d329f8`, the commit on the exchange host. New spikes are in
 - **The funder.** `testnet4-wallet.sh funder` makes `fbx-smoke-funder` (not encrypted, never the
   custody wallet) and prints one receive address. The operator fills it from public faucets: a web
   form, by hand. The smoke's withdrawals come back to it (fact 50), so per run it spends only its
-  two send fees. The gate is a trusted balance of at least 150,000 sat: 50,000 for the house
-  (below), 40,000 for one run's deposits, and 60,000 for the send fees of 6 runs at the
-  5,000 cap. That is 0.0015 tBTC, a few faucet requests (fact 43, **OPEN**).
-- **The house pays the network fees** (fact 50). W10c sends 50,000 sat from the funder to the
-  house address (journaled as `house_funded`, outside N), enough for 10 withdrawals at the fee
-  cap. Gate: the house balance on `GET rail_state` or the journal's `house_funded` line, read
-  only.
+  own send fees.
+- **Two fees, kept apart.** The **funder's** fee is what `sendtoaddress` pays for each deposit
+  send; today nothing caps it (fact 54). The builder passes an explicit `fee_rate` on every
+  funder send and checks the sent transaction's fee against a new `FUNDER_FEE_CAP_SAT`
+  (recommended 2,000 sat), refusing the run if it is over. The fee rate and a one-in, two-out
+  send's size are **OPEN** until spiked on the regtest node of spike 16. The **custody
+  withdrawal** fee is the house's, capped at `FEE_CAP_SAT` 5,000 per withdrawal
+  (`pilot_custody_smoke.py:28`, `:129-130`).
+- **The funder's gate, one figure for 16.2 and 16.3: 194,000 sat.** Draft 1 said 150,000 here
+  and 250,000 in W10a; both are replaced. The sends are counted, not guessed:
+  - sending runs: run 1 and run 2, the two live breaks (E.3's stopped service, E.4's wrong
+    passphrase), each break's green run, and 2 runs held back for a failed or interrupted run:
+    8 runs, each with 2 deposit sends (`pilot_custody_smoke.py:463`, `:471`);
+  - house funding (W10c): 80,000 sat, so the house covers 16 withdrawals (8 runs × 2) at the
+    5,000 cap; plus that send's own funder fee, 2,000;
+  - the float: 40,000 sat, one run's two deposits, which come back by the withdrawals;
+  - funder fees: 16 sends × 2,000 = 32,000;
+  - stranded deposits: 2 × 20,000 = 40,000, for runs interrupted after a deposit and before its
+    withdrawal (the deposit is credited later and stays in the account until a later run).
+  80,000 + 2,000 + 40,000 + 32,000 + 40,000 = **194,000 sat**
+  (`python3 -c "print(80000+2000+40000+16*2000+2*20000)"`). That is 0.00194 tBTC, a few faucet
+  requests (fact 43, **OPEN**). A run after the 8th needs a new W10a top-up.
+- **The house pays the network fees** (fact 50). W10c sends 80,000 sat from the funder to the
+  house address (journaled as `house_funded`, outside N). Gate: the house balance on
+  `GET rail_state` or the journal's `house_funded` line, read only.
 - **The caps** (fact 45). Decision: the smoke withdraws what it deposits (20,000 sat each, so
   `WITHDRAW_SAT` becomes 20,000), and each run puts N back where it began. One full run uses
-  40,000 of the account's 50,000 `day`, so one run per UTC day. Before each run, the smoke counts
-  N and the day's withdrawals from its own earlier runs in the rollout journal: before testers
-  only the smoke moves BTC N. It refuses a run that would pass a cap. E.3's break (service
-  stopped) still credits its deposit later; the count includes it. Rejected: raising the caps by
-  `limits_change` for the smoke (two owner signatures twice, and the live caps are what 5.14
-  pins).
+  40,000 of the account's 50,000 `day`, so one run per UTC day.
+- **The cap guard reads the exchange, not the smoke's own runs.** Draft 1 counted N and the
+  day's withdrawals from earlier smoke runs in the rollout journal. That misses a run that sent
+  coins and then failed or was cut off (the smoke sends at `pilot_custody_smoke.py:360` before
+  its checks finish, `:463-475`), and any move outside a run. The usage lives only in the
+  writer's state (fact 53). Decision: a new read-only route on the **operator** listener,
+  `GET /internal/v1/limits_usage?asset=BTC&account=<id>`, answers from the writer's ledgers the
+  fields `request_check` and `over_net` already use: `net` (N), the account's `day` sum and its
+  UTC day, the exchange's `exchange_day` sum and its day, the caps in force, and the journal
+  position they are read at. Before each run the guard:
+  - reads that route; adds every funder send to this account's deposit address that the
+    exchange has not yet credited (the funder's `listtransactions` against `GET /v1/deposits`
+    by txid), since an unconfirmed deposit is not in N yet;
+  - counts a requested withdrawal not yet completed: it already counts toward the day (fact 53);
+  - refuses the run if N plus pending deposits plus 40,000 passes `net`, or the day sums plus
+    40,000 pass `day` or `exchange_day`;
+  - **fails closed**: a route error, a position older than the newest journal seq, or a funder
+    send it cannot match refuses the run before any send.
+  Rejected: (a) the smoke's own run records (the finding); (b) re-deriving N in Python from the
+  journal's records, which copies five `net_by` paths (fact 53) and drifts from the writer;
+  (c) raising the caps by `limits_change` for the smoke (two owner signatures twice, and the
+  live caps are what 5.14 pins). The route is tier A (it reads money state) and changes nothing.
 
 **Gap 4, review finding: the guard on testers.** L.4 stops 1x W10 when a tester identity exists.
 After trading-only invites (16.6) the owner overrides it with `testers_told=yes`, which the
@@ -1087,11 +1167,23 @@ rollout journals beside the identity count; without it the step stops.
   0.1 tBTC a claim. Public faucets give far less a request (fact 43, **OPEN**). So in practice a
   tester gets **no** faucet coins on the rails journal unless the owner finds tBTC in bulk.
   Testers can still get BTC by a real deposit from a public faucet, which is the pilot's point.
-- **Decision for this plan.** W11 does not use the faucet: no E check claims. Inviting testers
-  for trading on the rails journal waits on the owner's plan 1za choice (owner question 11), and
-  1x runbook step 11's 5.5 cannot pass on it until then. Recommended: plan 1za option (b), a
-  versioned faucet that credits only the unrailed asset (USDT) on test journals, with BTC by real
-  deposits.
+- **Decision for this plan.** W11 does not use the faucet: no E check claims. But 1x runbook
+  steps 11-13 need 5.5 to pass after W11 (16.3), and today's faucet answers `faucet_empty`
+  unless both houses cover a claim (`crates/fbx-server/src/book.rs:1913-1915`, fact 42). So the
+  faucet is a **prerequisite slice, not a note**:
+  - **The owner's choice comes first** (question 11, now first in 16.5, **open**).
+    Recommended: plan 1za option (b), a versioned faucet that credits only the unrailed asset
+    (USDT) on test journals, with BTC by real deposits.
+  - **Slice FA (new), built before step B's commit C**, so the relaunched image has it. Test
+    first: FA.1 to FA.3 in 16.4. Tier A: it changes what a format-2 replay credits.
+  - **Funding, step W10d (new), before W11:** one USDT `gain` to the USDT house signed by both
+    operator keys (question 9), of at least 20 claims × 10,000 USDT = 200,000 USDT
+    (`USDT_FAUCET_MICROS`, `book.rs:1910`; 20 claims is a recommendation: 2 a smoke run, as
+    5.5 claims twice, for 2 runs, plus 16 for testers). Gate: the USDT house balance in the
+    journal's `house_balance` line, read only.
+  - **The smoke:** 5.5 on a rails journal expects USDT only (FA.3).
+  If the owner picks option (a) instead, slice FA is empty, and W10d is a BTC house deposit of
+  0.1 tBTC a claim, which public faucets do not give (fact 43).
 
 ### 16.3 The new step order
 
@@ -1100,7 +1192,9 @@ build 5's slices.
 
 | Step | Write | Gate before the next | Monthly cost |
 |---|---|---|---|
-| B | build 5's slices (16.4) merged; CI green on C | every check below `PASS` in CI | 0 |
+| Q | owner: question 11, the faucet (16.5, first) | answered | 0 |
+| FA | slice FA (the faucet the owner picked; 16.2, gap 5) merged, test first | FA.1-FA.3 `PASS` in CI | 0 |
+| B | build 5's slices (16.4) merged; CI green on C, which includes FA | every check below `PASS` in CI; D.1 on the designated swap runner | 0 |
 | O | owner: two operator public keys (question 9); then `launch-terms.sh` writes the terms file | the file decodes: `python3 -I check/pilot_launch_terms.py --file ~/.config/fbx/pilot-launch-terms.json` | 0 |
 | 1x W1 | `pilot-rollout.sh p1-20261126 W1 C` | four digests | about 0.03 (one more image set) |
 | 1x W10 (new) | relaunch: refuse unless every Kratos identity is a smoke one (or the owner's `testers_told=yes`); journal the old journal's seq 1 and last seq (read only); `pilot-wipe.sh`; `pilot-play.sh C` (terms in, lifespan `24h`) | `/v1/markets` 200, and again after `RECORDS_OUTAGE`, as W8 asks; `/v1/rails` equals the pins (5.14's judge); `check/pilot_launch_terms.py --host` reads seq 1 and finds a format-2 launch equal to the file; Kratos `session.lifespan` `24h` | 0 |
@@ -1110,10 +1204,11 @@ build 5's slices.
 | W7 | as before | as before | 0 |
 | W8 | `drill.sh restore` (16.2, gap 3) | as before | 0 |
 | W9, W10 | as before; W10 posts the house address | as before | as before |
-| W10a (new) | `testnet4-wallet.sh funder`; operator fills it from public faucets | funder trusted balance at least 250,000 sat | 0 |
+| W10a (new) | `testnet4-wallet.sh funder`; operator fills it from public faucets | funder trusted balance at least 194,000 sat (16.2, gap 4) | 0 |
 | W10b (new) | `pilot_custody_smoke.py enrol` | the key answers `GET /v1/balance` 200 from the `/32`; files 0600 | 0 |
-| W10c (new) | 50,000 sat from the funder to the house address | 6 confirmations; `house_funded` 50,000 in the journal | 0 |
-| W11 | the smoke, one run a UTC day: run 1; the breaks with their green runs; run 2; then M.1 | every E line `PASS` in two full runs; each break's red line | 0 |
+| W10c (new) | 80,000 sat from the funder to the house address, at `fee_rate` with the funder fee cap | 6 confirmations; `house_funded` 80,000 in the journal | 0 |
+| W10d (new) | the faucet's funding: one USDT `gain` of 200,000 USDT signed by both operators (option (b); 16.2, gap 5) | the USDT house's `house_balance` line at least 200,000 USDT | 0 |
+| W11 | the smoke, one run a UTC day: run 1; the breaks with their green runs; run 2; then M.1. Before each run the cap guard reads `limits_usage` (16.2, gap 4) | every E line `PASS` in two full runs; each break's red line; no run refused by the guard | 0 |
 | 1x 11-13 | expiry run, breaks, back to `24h`, each play with both leaf-key lists (fact 49) | 16 `PASS`, which needs owner question 11 for 5.5 | 0 |
 | 1x 15 | testers told | after 1x step 13 | 0 |
 
@@ -1127,6 +1222,7 @@ build 5's slices.
 | R7a | W7a | none by script: the age key is the backup's identity and is kept and reported, as R7 keeps the wallet |
 | R10a | W10a | the funder wallet is kept and reported (it holds faucet coins) |
 | R10c | W10c | none: the house's coins stay; reported |
+| R10d | W10d | none: the USDT `gain` stays in the journal; reported. A second `gain` needs both operators again |
 | R10b | W10b | `pilot-reset-identity.sh abandon` of the custody-smoke address, then its local files removed |
 
 ### 16.4 What the builder builds
@@ -1137,37 +1233,48 @@ Each row is a failing check first, then its code.
 |---|---|---|
 | L.1 | `launch_terms_sh_writes_plan_1z_section_5s_file` (`check/pilot_deploy.sh`: two keys made by OpenSSL, in either order; the output equals plan 1z section 5's file with the keys rising, mode 0600; a key not 64 hex or two equal keys refused; and the real binary launches an empty test journal with it, through `check/test_env.sh`) | no script |
 | L.2 | `the_play_installs_the_terms_and_refuses_a_journal_launched_without_them` (`check/pilot_play.py` in its container: a fresh host gets the file 0400 `fbx` and the exchange's `FBX_LAUNCH_TERMS`; a host with `master_key` and no terms file is refused before any change; a host whose file differs is refused; after `pilot-wipe.sh` the play passes) | the overlay alone mounts the file |
-| L.3 | K.1 changed: `the_custody_overlay_adds_only_the_listeners` (no `FBX_LAUNCH_TERMS` in the overlay; the merged model still has it, from the base) | the overlay keeps the two lines |
+| L.2b | `the_terms_overlay_follows_the_hosts_file` (`check/pilot_play.py` in its container, the real `docker compose config` and a real start of the exchange image on a test journal: (1) a fresh host with no terms file starts at format 1, no `FBX_LAUNCH_TERMS`, no mount, and seq 1 is a format-1 launch; (2) a fresh host with the file starts at format 2 equal to the file; (3) a restart of each keeps its format; (4) a play on the format-2 host with the build machine's file removed keeps the host's file and overlay and is refused; (5) the overlay's mount with the file removed stops the start, never mounts a directory) | the overlay mounts unconditionally (fact 51) |
+| L.3 | K.1 changed: `the_custody_overlay_adds_only_the_listeners` (no `FBX_LAUNCH_TERMS` in the custody overlay; `compose.pilot-terms.yaml` holds only the setting and its long-syntax mount with `create_host_path: false`) | the overlay keeps the two lines |
 | L.4 | `relaunch_refuses_a_host_with_a_tester_identity` (`check/pilot_rollout_selftest.py`: an identity that is not `smoke-*` stops 1x W10 before the wipe unless `testers_told=yes`, which is journaled; the journal's head is journaled first) | no guard |
 | L.6 | `the_terms_rule_runs_before_make_secrets` (`check/pilot_play.py`: on a fresh host with a terms file, the refusal check reads no `master_key` the same play made) | the rule after `make-secrets.sh` |
 | L.5 | `pilot_launch_terms_reads_seq_1_and_compares` (`check/pilot_launch_terms_selftest.py` on recorded lines: a format-2 launch equal to the file passes; a format-1 launch, other keys, other limits each fail) | no judge |
 | T5.1 | `w5_installs_exchange_files_0400_fbx_and_its_gate_reads_all_eight` (`check/pilot_cert_rollout_selftest.py`) | `install -m 0444 -o root` |
-| D.1 | `drill_container_has_no_swap_and_no_network` (`check/pilot_cert_drill.sh`: the host must have swap active, else the check fails, never skips; inside, `memory.swap.max` 0, no interface but `lo`, `ulimit -c` 0; a planted write beyond the memory limit is killed and `memory.swap.current` stays 0) | `--memory-swap` left out |
+| D.1 | `drill_container_has_no_swap_and_no_network`, **on the designated swap runner only** (a CI job with its own runner label, `swap`, on one host with active swap; its first step fails if `/proc/swaps` lists no device, never skips; inside, `memory.swap.max` 0, no interface but `lo`, `ulimit -c` 0; a planted write beyond the memory limit is killed and `memory.swap.current` stays 0). Which DL380 has swap is **OPEN** (`swapon --show` on each, not run here); the owner names it, else one gets a swap file | `--memory-swap` left out |
+| D.1b | `drill_container_works_without_host_swap_and_fails_closed` (ordinary CI, any runner: the drill container still reads `memory.swap.max` 0; `restore`'s judge, run on recorded `/proc/swaps` and cgroup files as the existing guard reads them (`deploy/pilot-cert/testnet4-wallet.sh:190-200`), accepts no swap device, accepts swap with `memory.swap.max` 0, refuses swap with `max`, and refuses an unreadable `/proc/swaps` or cgroup file) | the guard knows only `noswap` |
 | P.2 | `a_play_without_the_leaf_keys_keeps_the_custody_listeners` (`check/pilot_deploy.sh`: `pilot-play.sh` on a host with `custody-listeners.conf` and no keys is refused before Ansible) | the drop-in removed (fact 49) |
 | D.2 | S5.7 extended: `restore_accepts_swap_max_0_and_refuses_swap_max_max` (with swap active: a cgroup with `memory.swap.max` 0 passes, `max` is refused before any node) | the `noswap` rule alone |
 | D.3 | `drill_keygen_never_overwrites_and_writes_0600` | no `keygen` |
 | F.1 | `funder_is_unencrypted_and_never_the_custody_wallet` (in the slice 5 container: `funder` makes `fbx-smoke-funder`, a rerun reuses it, a wallet named `fbx-pilot-testnet4` is refused) | no subcommand |
-| R.1 | `reconciliation_reader_maps_the_newest_btc_record` (recorded `reconciliation` lines: difference `0` gives no differences; another gives one; no record, or only one older than the run, fails; the SQL runs in a read-only transaction) | no reader |
+| R.1 | `reconciliation_reader_maps_the_newest_btc_record` (recorded whole journal lines, envelope included: `at` from the envelope's `time`; difference `"0"` gives no differences; another gives one; no record, or only one older than the run, fails; a fresh record whose `cut.seq` is before the run's last custody record fails "stale cut"; a fresh record whose `bitcoin-testnet4` height is below the run's last block fails "stale chain reading"; another generation's line is ignored; a malformed `time` fails; the SQL runs in a read-only transaction) | no reader |
 | K.4 | `enrol_makes_one_withdraw_key_bound_to_the_32` (on the local identity stack, as `pilot_identity_local.py`; settles S-5's bodies first) | no `enrol` |
-| E.11 | `smoke_runs_inside_the_caps` (`pilot_custody_smoke_selftest.py`: with earlier runs that leave N or the day's withdrawals too high, the run is refused before any send; withdrawals equal deposits; a house below 2 x 5,000 is refused) | `WITHDRAW_SAT` 12,000 and no count |
+| E.11 | `smoke_runs_inside_the_caps` (`pilot_custody_smoke_selftest.py` on recorded `limits_usage` answers and funder transactions: N or a day sum too high refuses the run before any send; an uncredited funder send to the deposit address counts toward N; a requested, uncompleted withdrawal counts toward the day; a route error, a stale position or an unmatched send refuses; withdrawals equal deposits; a house below 2 x 5,000 is refused) | `WITHDRAW_SAT` 12,000 and no guard |
+| E.12 | `limits_usage_answers_the_writers_own_sums` (fbx-api HTTP test on the operator listener against a real test journal: after a credit, a credit out of suspense, a request, a completion and a reversal, `net` and the day sums equal what `request_check` and `over_net` use; the custody listener and the public listener answer 404; the route writes nothing) | no route |
+| F.2 | `funder_sends_carry_a_fee_rate_and_the_fee_cap` (self-test on recorded `sendtoaddress` and `gettransaction` answers: a send without `fee_rate` is refused before sending; a fee over `FUNDER_FEE_CAP_SAT` refuses the run) | no fee setting (fact 54) |
+| FA.1 | `a_test_journal_faucet_pays_usdt_only_from_the_house` (fbx-server, option (b): on a format-2 test journal a claim credits 10,000 USDT and no BTC, draws the USDT house, answers `faucet_empty` when the USDT house is short, once per account per UTC day; refused on mainnet) | the claim needs both houses (`book.rs:1913-1915`) |
+| FA.2 | `a_format_1_faucet_is_unchanged` (a format-1 journal still mints 0.1 BTC and 10,000 USDT; a replay of a recorded format-1 journal gives the same state) | none needed: it guards FA.1's version rule |
+| FA.3 | `pilot_smoke.py` 5.5 on a rails journal expects USDT only (`pilot_smoke_selftest.py` on recorded answers) | 5.5 expects both assets |
 | S.1 | `check/pilot_smoke.py`'s terms read: a missing terms file is `FAIL 5.14` and every later check still runs (`pilot_smoke_selftest.py`, the `cat` exiting 1) | the read aborts the run (rollout p1-20261126, 2026-11-27) |
 | S.2 | `pilot_smoke.py --trading-only` (16.6): 5.14-5.16 replaced by one check that `/v1/rails` answers no rail; the count is 14; refused once the host has a terms file | no flag |
 
-Owner-only: question 9 (the keys), the funder's faucet requests if a site needs a personal
-login, and questions 10 and 11.
+Owner-only: question 11 (the faucet, first), question 9 (the keys), the funder's faucet
+requests if a site needs a personal login, question 10, and naming the swap runner (D.1).
 
 ### 16.5 For the owner (each with a recommended default)
 
+11. **Open, and first: it blocks W11's successors.** How testers get coins on the rails journal
+    (plan 1za question 1)? Default: option (b), a versioned faucet that pays USDT only on test
+    journals, with BTC by real deposits from public faucets. Option (a) needs 0.1 tBTC in the
+    house per claim, which public faucets do not give. Slice FA and step W10d follow the answer
+    (16.2, gap 5; 16.3).
 9. Which two Ed25519 keys sign this testnet journal (plan 1z question 1)? Default: two fresh
    OpenSSL keys on your two devices. You send me only the two public keys (64 hex each); they
    later sign the USDT `gain` and any `limits_change`.
 10. Wipe the pilot host's journal, identities and keys and relaunch with the terms, before any
     tester is invited (question 8)? Default: yes. Nothing of value is lost today.
-11. How testers get coins on the rails journal (plan 1za question 1)? Default: option (b), a
-    versioned faucet that pays USDT only on test journals, with BTC by real deposits from public
-    faucets. Option (a) needs 0.1 tBTC in the house per claim, which public faucets do not give.
 12. Run the drill in a container under the `docker` group, which is root on this box in effect?
     Default: yes.
+13. Which CI host is the designated swap runner for D.1? Default: one DL380 with a swap file,
+    labelled `swap`.
 
 ### 16.6 Trading-only first
 
@@ -1196,3 +1303,41 @@ owner question 11 is done, so trading pauses until then.
 **Cost of trading first:** two smoke checks to build (S.1, S.2), a second smoke cycle, and one
 tester-visible reset. **Recommended:** invite for trading only if the custody steps will take
 more than a few days; otherwise go straight to the relaunch.
+
+### 16.7 Codex review round 1 and rulings
+
+Review file: `~/claude/fbx-next/design-review-2026-11-18/plan-1zb-s16-codex1.txt` (Codex,
+section 16 only; 6 findings). The overseer's default ruling was ACCEPT unless the code proves a
+finding wrong. Each was checked in this worktree; none was wrong.
+
+1. **ACCEPTED.** The overlay's setting and mount are unconditional
+   (`deploy/aws/compose.pilot-custody.yaml:16`, `:19`), and a short-syntax mount of a missing
+   file makes a directory (fact 51). Changed: a separate `compose.pilot-terms.yaml`, long syntax
+   with `create_host_path: false`, added only when the host holds the terms file; new L.2b tests
+   fresh format-1 and format-2 starts, their restarts, and a missing local file (16.2 gap 1,
+   16.4).
+2. **ACCEPTED.** The faucet needs both houses (`crates/fbx-server/src/book.rs:1913-1915`), yet
+   1x 11-13's 5.5 followed W11 with no faucet slice. Changed: question 11 is first in 16.5 and
+   marked open; slice FA (FA.1-FA.3, test first) and step W10d (its funding) are explicit steps
+   before W11 in 16.3 (16.2 gap 5).
+3. **ACCEPTED.** The guard counted only the smoke's own runs, though the smoke sends before its
+   checks finish (`check/pilot_custody_smoke.py:360`, `:463-475`). Changed: a read-only
+   operator route `limits_usage` answers the writer's own N and day sums
+   (`crates/fbx-server/src/ledgers.rs:2061`, `:2398-2456`); the guard adds uncredited sends and
+   fails closed; E.11 rewritten, E.12 new (16.2 gap 4, fact 53).
+4. **ACCEPTED.** 150,000 sat in 16.2 and 250,000 in W10a disagreed, and the 5,000 cap is the
+   custody withdrawal's fee, not the funder's (`pilot_custody_smoke.py:129-130`, `:360`).
+   Changed: one gate, 194,000 sat, derived from counted sends (8 runs, 16 sends); the house gets
+   80,000 for 16 withdrawals; funder sends carry `fee_rate` and `FUNDER_FEE_CAP_SAT`; F.2 new
+   (16.2 gap 4, 16.3, fact 54).
+5. **ACCEPTED.** The reconciliation body has no `at` (`crates/fbx-journal/src/custody_kinds.rs:2168-2184`).
+   Changed: the reader parses the envelope's `time` (`record.rs:867-876`, `:1208-1210`) and
+   checks that `cut.seq` and the testnet4 height cover the run; R.1 adds the stale-cut and
+   stale-height cases (16.2 gap 4, fact 52).
+6. **ACCEPTED.** D.1 failed on any runner without swap. Changed: D.1 runs only on a designated
+   swap runner (owner question 13); new D.1b tests the no-swap branch and fail-closed reads on
+   ordinary CI (16.4).
+
+Also added from the overseer, not from the review: the 2026-11-29 plan 1j wipe (format 1, no
+rail terms) does not replace this rollout's own wipe and relaunch, and c1's W5 must run again
+after it (start of section 16).
