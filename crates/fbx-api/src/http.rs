@@ -14,11 +14,11 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use fbx_core::engine::{EngineConfig, Place, QueuedRequest, Reply, TimeInForce};
 use fbx_core::{AccountId, Lots, OrderId, Price, Side};
+use fbx_io::SegmentStore;
 use fbx_journal::{
     Asset, Block, BroadcastResult, CustodyEvent, Generation, Identity, MAX_JSON_INT, MarketLimits,
     OperatorKey, Position, reject_name,
 };
-use fbx_io::SegmentStore;
 use fbx_server::{Handled, Markets, Request, Writer};
 use hmac::Mac;
 use ipnet::IpNet;
@@ -2283,9 +2283,7 @@ impl App {
                         fbx_budget::ARCHIVE_WALK_RETRY
                     }
                 };
-                clock
-                    .wake_at(clock.monotonic().saturating_add(wait))
-                    .await;
+                clock.wake_at(clock.monotonic().saturating_add(wait)).await;
             }
         }
     }
