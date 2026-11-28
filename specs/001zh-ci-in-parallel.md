@@ -5,7 +5,8 @@ and no change to what any check tests. Source: the owner's decisions of 2026-11-
 `~/claude/fbx-next/dl380-usb/RUNNERS.md` (runner setup) and
 `~/claude/fbx-next/dl380-usb/nightly-suites-proposal.md` (ruling 7: one runner per server, so
 fixed ports never collide). This plan replaces ruling 7 for per-push CI, and the first bullet of
-plan 1f section 1, once slice 4 lands. Read on `main` 636ba66d.
+plan 1f section 1, once slice 6 lands. Read on `main` 636ba66d. Revised after Codex review
+round 1 (section 14).
 
 ## 1. Decisions already made (owner, 2026-11-28)
 
@@ -16,17 +17,23 @@ plan 1f section 1, once slice 4 lands. Read on `main` 636ba66d.
    `gh api repos/rahulgurjar1983/fbx-exchange/branches/main/protection --jq .required_status_checks`
    gives `strict: false`, contexts `["check"]`.
 4. AI builder agents keep their session and every credential on the m93p box. They run heavy
-   builds and tests over ssh in a credential-free work area on server 2, with the same isolation
-   as CI jobs.
+   builds and tests over ssh in a work area on server 2 that is never sent a secret, with the
+   same isolation as CI jobs (section 9 states the trust boundary).
+5. Scheduled jobs (`daily-audit`, `fuzz-journal`) are pinned to one runner on server 2.
 
 ## 2. Goal and the number that proves it
 
-Before: the median wall time of a green CI run since CI moved to the DL380s (#215 merged
-2026-11-27T17:21:39Z) is 83.0 minutes over 12 runs (min 72.4, max 117.0). Command: section 8,
-V9. The owner's figure on 2026-11-28 was 85 minutes over 11 runs; one more run has landed since.
+Before: since CI moved to the DL380s (#215 merged 2026-11-27T17:21:39Z), the median wall time of
+a green `pull_request` run, attempt 1, is 85.0 minutes over 13 runs (min 72.3, max 119.4). Wall
+time is the last job's `completed_at` minus the run's `created_at`, so it includes the queue; the
+median of each run's longest job queue (`started_at − created_at`) is 30.3 minutes (max 88.2).
+Measured 2026-11-29 with the jobs API, as V9 in section 8 defines it (a scratch script; slice 6
+commits it as `check/ci_timing.py`). Every one of those runs ran every job: nothing is skipped
+today. Over the same window 23 `pull_request` runs were cancelled, 1 failed and 1 was still running.
 
-After: the median of the first 10 green code pull request runs after slice 6 is at most
-35 minutes, and a docs-only run is at most 3 minutes. Every one of those runs is attempt 1.
+Target: the median wall time of the first 10 green code pull request runs after slice 6, attempt
+1 only, is at most 35 minutes. Docs-only runs are reported apart, with a target of at most
+3 minutes. Both are targets; the times in section 5 are estimates until slices 4 and 5 measure them.
 
 Why it is slow today. Run 46133888529 (PR #237), from
 `gh api repos/rahulgurjar1983/fbx-exchange/actions/runs/46133888529/jobs`:
@@ -43,7 +50,10 @@ fbx-exchange runners and three jobs. In run 46140652504 `fuzz-smoke` (176 s) sta
 ## 3. What collides if two jobs share one server
 
 Today each server has one fbx-exchange runner, so no two of our jobs share a host. Every item
-below was read in the files named; "today" means it is safe only because of that.
+below was read in the files named; "today" means it is safe only because of that. The two
+scheduled workflows share these runners too: `daily-audit.yml:26`, `:36-40` and
+`fuzz-journal.yml:26`, `:38-43` run on `[self-hosted, dl380]`, set the shared `CARGO_HOME` and
+`RUSTUP_HOME`, and call `check/ci_cleanup.sh` with no slot, so C3, C4 and C5 apply to them.
 
 | # | Resource | Where | What goes wrong with two jobs on one server |
 |---|---|---|---|
@@ -56,6 +66,7 @@ below was read in the files named; "today" means it is safe only because of that
 | C7 | Host-wide Docker volume `fbx_postgres` | `check/pilot_identity_local.py:408-410`, `:435`, `:444-445` | Run A finds no volume, makes it and removes it at its end. Run B found it present, so B's check L.5 then reports "fbx_postgres gone". A false red |
 | C8 | Port picked by bind-to-0, closed, then used | `check/test_env.sh:65`; `check/minio_lock_race.sh:38` | Another process can take the port in between. `test_env.sh` holds `/dev/shm/fbx-test-env.lock` (`:62-63`), so its own users take turns, but Docker's published ports and `minio_lock_race.sh` do not. Rare; a flake source |
 | C9 | Docker's address pool for new networks | `/etc/docker/daemon.json` on both servers has only `data-root` (read 2026-11-29); networks from `deploy/compose.yaml:189-191` (2), `deploy/compose.identity.yaml` (3 more), `check/pilot_front.py:138`, `:229` | A full identity stack takes 5 networks. A third-party count puts the stock pool at about 31 networks; server 2 already holds 10 at rest (`docker network ls -q \| wc -l`; 3 are built in). Several stacks at once can hit "all predefined address pools have been fully subnetted" |
+| C10 | A checkout's `test_env.sh` MinIO is not stopped by CI cleanup | `check/test_env.sh:5-10` names it `/dev/shm/fbx-minio-<tag>`; `check/ci_cleanup.sh:50-57` removes only the checkout's test databases, then `:59` calls `ci_minio_stop.sh`, which matches only `FBX_CI_MINIO_DATA` (`check/ci_minio_stop.sh:5`) | Once `check` uses `test_env.sh` (section 4), a cancelled job leaves its MinIO running and its data in `/dev/shm` |
 
 Checked and safe with several jobs on one host:
 
@@ -81,7 +92,8 @@ Checked and safe with several jobs on one host:
   `tempfile`; `check/lints_deny.py:151` builds in its own temp target.
 - Not yet proven: `crates/fbx-api/tests/binary.rs:1352-1399` set `FBX_LISTEN` to
   `127.0.0.1:8080`, `:8081` and `:8082` in tests where the binary must refuse its settings. If the
-  binary binds before it refuses, two test runs collide. Slice 3's two-at-once run decides it.
+  binary binds before it refuses, two test runs collide. Slice 5's same-job pair for
+  `rust` (V8) decides it.
 
 Out of this repo but on the same servers: the fbx-custody job uses a fixed
 `TEMPDIR_ROOT: /dev/shm/fbx-custody-ci` (its `.github/workflows/ci.yml:23`). It is safe while
@@ -107,6 +119,17 @@ tenants of one Docker daemon; the slot is a few lines in the pattern `test_env.s
 - Every consumer of a server has a slot name: runners `r1` to `r4`, agent areas `a1` and `a2`.
   A runner's slot is `FBX_SLOT=<slot>` in its runner `.env` file, which the runner already reads
   (RUNNERS.md writes `LANG` there).
+- Every workflow that runs on these runners takes its slot the same way, before any second
+  runner is enabled (slice 1): `ci.yml`, `daily-audit.yml` and `fuzz-journal.yml`. Their
+  "own Rust, Cargo and tool homes" steps (`ci.yml:59-61`, `:200-203`; `daily-audit.yml:34-38`;
+  `fuzz-journal.yml:35-40`) become one call of `check/ci_slot.sh`.
+- The scheduled jobs run on one server-2 runner only, slot `r1` on server 2 (today's runner there),
+  which carries the extra
+  label `dl380-night` (decision 5). `check/ci_jobs.py` today requires every job to run on exactly
+  `["self-hosted", "dl380"]` (`:12`, `:160-161`); the rule becomes: scheduled workflows run on
+  `["self-hosted", "dl380-night"]`, all others on `["self-hosted", "dl380"]`. That runner
+  also takes per-push jobs, so the overlap tests in section 8 (V8) run both scheduled jobs beside
+  per-push jobs on server 2.
 - New `check/ci_slot.sh` prints the slot's settings and fails when `FBX_SLOT` is unset, not one
   of the six names, or held by another runner's `.env` on this host:
   - `FBX_CI_TOOLS=$HOME/.cache/fbx-ci/slots/<slot>`, with `CARGO_HOME`, `RUSTUP_HOME`, the
@@ -116,6 +139,10 @@ tenants of one Docker daemon; the slot is a few lines in the pattern `test_env.s
     (`df -h /srv/data`).
   - `FBX_CI_MINIO_DATA=/dev/shm/fbx-<slot>-minio-data`, so `ci_minio_stop.sh` matches only its
     slot's MinIO (fixes C3).
+- Cleanup, keyed by slot, at the start and end of every job (C10): `check/ci_cleanup.sh` also runs
+  `check/test_env.sh stop` for the job's checkout and `ci_minio_stop.sh` for the slot's
+  `FBX_CI_MINIO_DATA`. A slot's runner holds one job at a time, so whatever the slot's paths hold
+  at job start was left by an earlier job of that slot and is safe to remove.
 - The `check` job drops its service container and inline MinIO and calls `check/test_env.sh`,
   which gives a per-checkout container name and dynamic ports (fixes C1, C2). The settings the
   CI step checks today stay the same: `fsync`, `synchronous_commit` and `full_page_writes` off
@@ -128,16 +155,20 @@ tenants of one Docker daemon; the slot is a few lines in the pattern `test_env.s
   its port, `test_env.sh` and `minio_lock_race.sh` read the port from the log. Otherwise each slot
   gets a port block `20000 + 100 × index`, below the kernel's dynamic range
   (`sysctl net.ipv4.ip_local_port_range`, 32768 by default), so Docker never hands it out.
-- C9: count the networks at peak in slice 4 (`docker network ls -q | wc -l` every 5 s). If the
-  peak passes half the pool, set `default-address-pools` in `daemon.json` to a /16 not on the LAN
-  in /24 blocks (256 networks), as a RUNNERS.md machine setting.
+- C9: count the networks at peak in the slice 5 trials (`docker network ls -q | wc -l` every
+  5 s). If the peak passes half the pool, set `default-address-pools` in `daemon.json` to a
+  /16 not on the LAN in /24 blocks (256 networks), as a RUNNERS.md machine setting.
 
 ## 5. The job split
 
-Times are the steps' own seconds from run 46133888529 plus 27 s of setup (its steps 1-11), on
-warm per-slot caches. They assume no slowdown from sharing a server; section 8, V10, measures that.
+The times below are estimates, not measurements of the split. Each is a step's own seconds in
+run 46133888529, where every step ran alone on a warm cache, plus 27 s of setup (its steps 1-11).
+They say nothing about the cost of a cold slot or of jobs sharing a server: `page` and
+`stack-smoke` each build their own images (`check/page_e2e.py:177`, `check/docker_smoke.sh:125`),
+and today those builds never run at the same time. Slice 4 measures each job alone; slice 5
+measures them side by side (benchmark B1 below, V8 and V10 in section 8).
 
-| Job | Steps (from today's `check` unless named) | Expected |
+| Job | Steps (from today's `check` unless named) | Estimate |
 |---|---|---|
 | `classify` | changed files, docs-only or not (section 6) | about 10 s (to measure) |
 | `docs` (always runs) | repodocs check 14; `ci_jobs.py` and its selftest; the classifier selftest | 27 + 14 + about 10 = about 51 s |
@@ -150,50 +181,78 @@ warm per-slot caches. They assume no slowdown from sharing a server; section 8, 
 | `fuzz-smoke` | unchanged | 176 s (run 46140652504) |
 | `gate` | section 7 | about 5 s |
 
-Critical path: `classify` + `pilot-records` + `gate` = 10 + 1473 + 5 = 1488 s, about 25 minutes,
-when a runner is free for every job. Runner time per run: 7044 s by the table, against
-5094 + 1656 + 176 = 6926 s today; the difference is setup repeated in more jobs.
+Estimated critical path, if a runner is free for every job and sharing costs nothing:
+`classify` + `pilot-records` + `gate` = 10 + 1473 + 5 = 1488 s, about 25 minutes. Runner time
+per run by the table: 7044 s, against 5094 + 1656 + 176 = 6926 s today; the difference is setup
+repeated in more jobs. Both numbers stay estimates until V9 and V10 measure them.
 
-Build artefacts: none are passed between jobs. Each job builds what it needs in its slot's own
-target dir, which persists between runs, so a build is incremental. Jobs that build Rust:
-`rust` (all of it), `pilot-cert` (`check/pilot_custody_tls.py:65` builds `fbx-exchange`),
-`fuzz-smoke` (its own `fuzz/target`). Uploading artefacts between jobs was not chosen: a
-`check/ci_jobs.py` rule forbids cache actions (`:38-39`), and a warm incremental build is faster
-than a transfer on this LAN; slice 5 measures the cold case.
+Build artefacts: open until benchmark B1 decides. Jobs that build Rust: `rust` (all of it),
+`pilot-cert` (`check/pilot_custody_tls.py:65` builds `fbx-exchange`), `fuzz-smoke` (its own
+`fuzz/target`); jobs that build images: `page`, `stack-smoke`, and the pilot jobs' test hosts.
+The two choices are (a) each job builds in its slot's own target dir, which persists between
+runs, and (b) one job builds and the others fetch the result with `actions/upload-artifact` and
+`actions/download-artifact`. The `check/ci_jobs.py` rule at `:38-39` forbids only actions named
+`cache`, so (b) is allowed.
 
-Runners: four fbx-exchange runners per server, eight in all. One run's seven heavy jobs then
-start at once; a second run at the same time queues for the rest. A runner holds one job at a
-time, so a server holds at most four of our heavy jobs.
+Benchmark B1 (slice 5, on the trial runners, numbers kept with the slice's PR): for each job
+that builds, its build time (1) cold, on an empty slot, (2) warm, after one run on the slot,
+(3) warm with the other building jobs running at once on the same server, including the `page`,
+`stack-smoke` and pilot image builds together, and (4) the upload plus download time of the
+artefact choice (b) would pass, for the same files, at the same time of load. Rule: choice (b)
+is taken only if it cuts the measured critical path of (3) by more than 2 minutes; otherwise (a).
+The runner count also follows from B1 and V10 (below).
+
+Runners: up to four fbx-exchange runners per server, eight in all. A runner holds one job at a
+time, so a server holds at most four of our heavy jobs. One run has seven heavy jobs; a second
+run at the same time queues for the rest.
 
 Headroom:
 
 - Memory: with one `check` job running, MemAvailable never fell below 88 GB of 94 on server 1
   and 136 GB of 141 on server 2 (RUNNERS.md, 570 samples). So one heavy job used at most about
   6 GB. Four jobs: at most about 24 GB, plus `/dev/shm` (each test PostgreSQL is capped at 1 GB
-  by `--tmpfs ... size=1g`). This fits both servers.
+  by `--tmpfs ... size=1g`). An estimate that fits both servers; slice 5 samples MemAvailable
+  every 5 s during the V8 trials.
 - CPU: 16 threads per server. `rust` uses all of them while it builds and tests; the pilot and
   spec jobs are mostly one-thread Python and Docker. With one runner, load1 averaged 2.6 and
   peaked at 14.4 on server 1 (RUNNERS.md). If V10 shows any job more than 30 % slower than its
-  time alone, the plan drops to three runners per server and records the new median.
+  time alone (slice 4's figure), the plan drops to three runners per server and records the new
+  median.
 
 ## 6. Docs-only pull requests
 
-Docs-only means every changed file of the pull request is in this set, and no code names it:
+Docs-only means every changed file of the pull request matches the allowlist, one file,
+`check/ci_docs_only.toml`. Anything not on it runs everything. The list is conservative: an entry
+is a document that no check skipped on a docs-only PR reads, and every entry carries its reason.
+Its first contents:
 
-- `specs/*.md`
-- `README.md` at the root
-- `docs/workspace.dsl`, `docs/raci.toml`, `docs/pilot-runbook.md`
+- `README.md` at the root, `docs/workspace.dsl`, `docs/raci.toml`: read only by
+  `check/repodocs.py` (`:72-73`, `:119`, `:182`), which runs on every PR in the `docs` job.
+- `specs/*.md`, except `specs/001zb-pilot-custody-deploy.md`, which `check/runbook_tfvars.py:9`
+  (run by `check/pilot_deploy.sh:257`) and `check/plan_w1_kinds.py:7` (run by
+  `check/pilot_cert.sh:462`) read.
+- Not on the list: `docs/pilot-runbook.md` (read by `crates/fbx-api/tests/recover_at.rs:2599` and
+  `check/runbook_tfvars.py:8`), `crates/**` (crate READMEs are compiled in by `include_str!`, so
+  clippy and rustdoc read them), `check/**` (`check/snapshot_encoding_*.md` sit beside their
+  checks), `deploy/**`, `fuzz/**`, `.github/**`, the allowlist itself, and every other path.
 
-Never docs-only, whatever they hold: `crates/**` (crate READMEs are compiled in by
-`include_str!`, so clippy and rustdoc read them), `check/**` (`check/snapshot_encoding_*.md`
-sit beside their checks), `deploy/**`, `fuzz/**`, `.github/**`, and every other path.
-
-"No code names it": the classifier runs `git grep -F <path>` over `check/`, `crates/`, `deploy/`,
-`fuzz/` and `.github/`, leaving out `check/repodocs.py` (it runs on docs-only PRs too). A hit makes
-the file code. Two such files exist today: `specs/001zb-pilot-custody-deploy.md` (read by
-`check/runbook_tfvars.py:9`, run by `check/pilot_deploy.sh:257`) and `docs/pilot-runbook.md` (read
-by `crates/fbx-api/tests/recover_at.rs:2599`). A whole-directory reference, such as `ROOT / "specs"`
-or a glob over `docs/`, makes every file in that directory code. Nobody keeps a list by hand.
+How the list was found, and how it stays right. The reader audit is
+`git grep -nE '"specs"|specs/|"docs"|docs/|README|ROOT\.r?glob|os\.walk|rglob\(' -- check crates deploy fuzz .github ':!check/repodocs.py'`
+(run 2026-11-29 on this branch). It matches a path built from parts, such as
+`ROOT / "specs" / "001zb-…"` (`check/plan_w1_kinds.py:7`), and tree walks, not only a literal
+path. Every hit is reviewed and recorded in the allowlist file with what it reads: the two
+readers above; prose mentions in doc comments and Markdown (for example
+`crates/fbx-journal/src/record.rs:807-809`, `check/snapshot_encoding_3.md:3`); error messages
+naming `crates/fbx-io/README.md` (`check/test_env.sh:47`, `check/minio_lock_race.sh:10`); and walks
+over other trees (`check/ci_jobs.py:202`, `check/lints_deny.py:80`, `check/fuzz_journal.py:377`,
+`check/iam_param_reads.py:327`, `check/pilot_secret_paths.py:110`, `:166`,
+`check/pilot_cert_service.py:170`, `check/bitcoin_install_selftest.py:266-267`). The selftest
+`check/ci_docs_only_selftest.py` runs the same audit in the `docs` job, which runs on every PR,
+and fails when a hit is not in the recorded list or a recorded hit is gone. So the code PR that
+adds a new reader is red until its author reviews the hit and, if it reads a listed document,
+takes that document off the list in the same PR. Limit, stated plainly: a reader that names no
+directory and walks no tree (a path from a variable set outside the repo) escapes the audit;
+`main`'s full run after every merge (decision 3) is the backstop.
 
 What still runs on a docs-only PR: `classify`, `docs` (repodocs, which parses the README with
 markdown-it-py and checks the model in `docs/`; `ci_jobs.py`; the classifier's selftest) and
@@ -204,14 +263,17 @@ A pull request that mixes docs with any other file runs everything. A push to `m
 everything, always: the classifier answers docs-only only for `pull_request` events.
 
 Fail safe: the classifier writes `docs_only=true` only after it has listed the files and checked
-each one. An empty list, an API error, a rename whose old path is code, or any crash gives
+each one against the allowlist. An empty list, an API error, a rename whose old path is not on
+the list, an allowlist that does not parse, or any crash gives
 `docs_only=false` or a failed `classify` job; a failed `classify` makes `gate` red.
 
 Tool: the changed-file list comes from `dorny/paths-filter` v4.0.3 (2026-08-05, commit
 `ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d`) with `list-files: json` and
 `predicate-quantifier: every`. It reads the pull request's files from the GitHub API, so
-`classify` asks for `pull-requests: read`. The "named by code" rule has no existing tool and is
-`check/ci_paths.py` (hand-rolled, about 60 lines). Not yet spiked: slice 2 pins the action's real
+`classify` asks for `pull-requests: read`. The action could match globs itself, but its
+filters live in the workflow text, apart from the audit; so the action only lists the files and
+`check/ci_paths.py` (hand-rolled, small) matches them against `check/ci_docs_only.toml`, the
+one file the selftest also reads. Not yet spiked: slice 3 pins the action's real
 output on a docs-only PR and on a mixed PR before the classifier relies on it.
 
 Why GitHub path filters (`on.pull_request.paths-ignore`) are not used: a workflow skipped by a
@@ -229,23 +291,32 @@ otherwise empty. So:
 
 - any needed job failed or cancelled: red;
 - a heavy job skipped on a code PR, for any reason: red;
-- `classify` or `docs` skipped or failed: red.
+- `classify` or `docs` skipped or failed: red;
+- the heavy jobs skipped on a docs-only PR: green.
 
-Branch protection then requires `gate` alone, in place of `check`. The main session makes that
-switch right after slice 1 merges, while the `check` job still exists, so no open PR is stuck.
+Protection, in steps. `check` stays a required status until the gate is proven:
 
-Changes to `check/ci_jobs.py` (new rows in `check/ci_jobs_selftest.py`), for every workflow with
-a `pull_request` trigger:
+1. Slice 2 adds `gate` while `check` still exists, and proves all four cases above live with the
+   jobs that exist then (V1). Only then does the main session add `gate` to the required
+   contexts, beside `check`.
+2. Slice 3 turns on the skip and proves the allowed-skip case again with the real classifier
+   (V2 live). Only then are the required contexts set to `gate` alone. This comes before slice 4
+   removes the `check` job, so no open PR waits on a check that no longer exists.
 
-- G1: a job `gate` exists, with `if: always()`, `needs` equal to the set of every other job, and
-  exactly one step, alls-green at the pinned commit, with `jobs: ${{ toJSON(needs) }}`.
-- G2: every job other than `classify`, `docs` and `gate` has exactly
+Changes to `check/ci_jobs.py` (new rows in `check/ci_jobs_selftest.py`):
+
+- G1 (`ci.yml`): a job `gate` exists, with `if: always()`, `needs` equal to the set of every
+  other job, and exactly one step, alls-green at the pinned commit, with
+  `jobs: ${{ toJSON(needs) }}`.
+- G2 (`ci.yml`): every job other than `classify`, `docs` and `gate` has exactly
   `if: needs.classify.outputs.docs_only != 'true'` and needs `classify`; the jobs named in
   `allowed-skips` are exactly those jobs.
-- G3: no service or container maps a fixed host port; no `run` text in the workflow names a
+- G3 (every workflow): no service or container maps a fixed host port; no `run` text names a
   literal `/dev/shm/` path or a `127.0.0.1:<number>` port other than 0.
-- G4: every job's first `run` step after checkout sets the slot (`check/ci_slot.sh`) before any
-  step that uses `CARGO_HOME`, `RUSTUP_HOME` or `FBX_CI_TOOLS`.
+- G4 (every workflow): every job's first `run` step after checkout sets the slot
+  (`check/ci_slot.sh`) before any step that uses `CARGO_HOME`, `RUSTUP_HOME` or `FBX_CI_TOOLS`.
+- G5 (every workflow): a workflow with a `schedule` trigger runs every job on
+  `["self-hosted", "dl380-night"]`; every other job runs on `["self-hosted", "dl380"]`.
 
 Today `ci_jobs.py` checks the workflow text only; it does not prove that each job ran. The gate
 proves that at run time, and `check/test_inventory.py` still proves every test binary ran.
@@ -253,91 +324,130 @@ proves that at run time, and `check/test_inventory.py` still proves every test b
 ## 8. Verification
 
 Tests first: each row's failing check is committed before its code, and its red output is kept
-beside the slice's PR. No retries: an acceptance run with `run_attempt` above 1 does not count.
+beside the slice's PR. Every row can go red at its slice with what exists at that slice. No
+retries: an acceptance run with `run_attempt` above 1 does not count.
 
-| # | Claim | Command | Red how (the wrong build) |
-|---|---|---|---|
-| V1 | `gate` is red when any needed job fails, is cancelled or is skipped on a code PR, and green on a docs-only PR with the heavy jobs skipped | Static: `python3 check/ci_jobs_selftest.py` (G1, G2 plants). Live: a do-not-merge PR with one planted `exit 1` step in `spec-node`, then one with a planted `if: false` on `rust`; `gh pr checks <n>` shows `gate` fail | `gate` without `if: always()`; a static `allowed-skips` list |
-| V2 | The classifier answers docs-only exactly for the cases in section 6 | `python3 -I check/ci_paths_selftest.py`: specs only → true; README only → true; specs + one `check/` file → false; `docs/pilot-runbook.md` → false; `specs/001zb-…` → false; a crate README → false; empty list → false; a planted `ROOT / "specs"` reader → false for every spec; a planted crash → exit 1 and no output | Prefix match only; no code-reference check |
-| V3 | Push events never skip | Selftest: `GITHUB_EVENT_NAME=push` with a specs-only list → false | Classify on every event |
-| V4 | Two slots on one server run the same environment at once, and both pass | `check/test_env_parallel.sh` extended to two slots: two `test_env.sh` starts, two CI MinIOs, two `ci_minio_stop.sh` runs; each stop leaves the other slot's MinIO serving its bucket | Today's fixed `/dev/shm/minio-data` (C3) |
-| V5 | A collision is detected, not masked | Same script: two runners with one `FBX_SLOT` → `ci_slot.sh` exits 1 naming both `.env` files; two MinIOs on one forced port → the second start fails with "address already in use", and nothing retries | A fallback to another port; a retry loop |
-| V6 | Two cold downloads of one file at once both end with the checked file | `check/ci_tools_download_selftest.sh` (new): two `verified` calls on one empty cache through a local slow HTTP server | Fixed `.part` name (C6) |
-| V7 | Two identity-reset runs at once both pass L.5 | Slice 3 on server 2: `python3 -I check/pilot_identity_local.py` twice at once from two slots | No marker lock (C7) |
-| V8 | Every heavy job passes twice at once on one server | A do-not-merge trial PR (as #208 was) pins every job to one server with a per-server label and runs each heavy job twice; job start and end times from the jobs API show the overlap | Any of C1-C9 left in place |
-| V9 | Median wall time | `gh api "repos/rahulgurjar1983/fbx-exchange/actions/workflows/ci.yml/runs?status=success&per_page=40"`, then the median of `updated_at − run_started_at` for runs after a given time (scratch script; gave 83.0 min, 12 runs, 2026-11-29) | — |
-| V10 | No job is more than 30 % slower beside others than alone | Each job's time in the acceptance runs against section 5's figure, from the jobs API | — |
-| V11 | No credential is ever written to the agent area | Section 9 check, run before every agent suite and by the slice 7 test with planted files | A warn-and-continue check |
+| # | Slice | Claim | Command | Red how (the wrong build) |
+|---|---|---|---|---|
+| V4 | 1 | Two slots on one server run the same environment at once, and both pass | `check/test_env_parallel.sh` extended to two slots: two `test_env.sh` starts, two CI MinIOs, two `ci_minio_stop.sh` runs; each stop leaves the other slot's MinIO serving its bucket | Today's fixed `/dev/shm/minio-data` (C3) |
+| V5 | 1 | A collision is detected, not masked | Same script: two runners with one `FBX_SLOT` → `ci_slot.sh` exits 1 naming both `.env` files; two MinIOs on one forced port → the second start fails with "address already in use", and nothing retries | A fallback to another port; a retry loop |
+| V6 | 1 | Two cold downloads of one file at once both end with the checked file | `check/ci_tools_download_selftest.sh` (new): two `verified` calls on one empty cache through a local slow HTTP server | Fixed `.part` name (C6) |
+| V7 | 1 | Two identity-reset runs at once both pass L.5 | On server 2: `python3 -I check/pilot_identity_local.py` twice at once from two slots | No marker lock (C7) |
+| V12 | 1 | Cleanup at job start removes what an interrupted job of the same slot left, and nothing of another slot | `check/ci_cleanup_selftest.sh` extended: a planted `test_env.sh` environment (PostgreSQL and MinIO) and a planted slot MinIO for slot A, a live environment for slot B; cleanup as slot A removes all of A's and leaves B serving | Today's `ci_cleanup.sh`, which leaves the `test_env.sh` MinIO (C10) |
+| V13 | 1 | Every workflow on these runners uses slots, and scheduled jobs run only on the night runner | `python3 check/ci_jobs_selftest.py` (G3, G4, G5 plants), then `python3 check/ci_jobs.py` on the tree | Today's `daily-audit.yml:34-40` and `fuzz-journal.yml:35-43` (shared homes, `dl380` label) |
+| V1 | 2 | `gate` is red when a needed job fails, is cancelled or is skipped unexpectedly, and green on an allowed skip | Static: `python3 check/ci_jobs_selftest.py` (G1, G2 plants). Live, with the jobs of slice 2 (`check`, `docker-smoke`, `fuzz-smoke`, `classify`): do-not-merge PRs with (a) a planted `exit 1` step in `fuzz-smoke`, (b) `gh run cancel` while `check` runs, (c) a planted `if: false` on `fuzz-smoke`, (d) `classify` planted to answer `docs_only=true` with `fuzz-smoke` carrying the G2 `if:`; `gh pr checks <n>` shows `gate` red for (a)-(c) and green for (d) | `gate` without `if: always()` (a skipped required check passes); a static `allowed-skips` list |
+| V2 | 3 | The classifier answers docs-only exactly by the allowlist | `python3 -I check/ci_paths_selftest.py`: specs only → true; README only → true; specs + one `check/` file → false; `docs/pilot-runbook.md` → false; `specs/001zb-…` → false; a crate README → false; the allowlist file itself → false; a rename from a code path → false; empty list → false; an allowlist that does not parse → exit 1; a planted crash → exit 1 and no output. Live: one docs-only PR and one mixed PR | A prefix match; a fail-open default |
+| V3 | 3 | Push events never skip | Selftest: `GITHUB_EVENT_NAME=push` with a specs-only list → false | Classify on every event |
+| V14 | 3 | A new reader of a document is caught | `python3 -I check/ci_docs_only_selftest.py`: the reader audit on the tree equals the list recorded in `check/ci_docs_only.toml`; plants: a new `ROOT / "specs" / "x.md"` reader → fail; a new `rglob` over the root → fail; a recorded hit removed → fail | An audit that matches literal paths only |
+| V15 | 4 | Every split job exists in the gate and runs alone within its estimate's order | G1 and G2 selftests with the new job names; then the first runs of the split on the two runners (one per server): each job's own time from the jobs API, recorded as its time alone | `gate` `needs` missing a new job |
+| V8 | 5 | Jobs that share a server at the four-runner peak all pass | Do-not-merge trial PRs (as #208 was) on the trial runners, each run pinned to one server by a per-server label, in batches of at most four jobs per server: same-job pairs (each heavy job twice at once: `rust`, `pilot-records`, `pilot-cert`, `spec-node`, `page`, `stack-smoke`, `fuzz-smoke`), mixed sets of four different heavy jobs, and on server 2 `daily-audit` and `fuzz-journal` (`gh workflow run` on `main`) beside three per-push jobs. Job start and end times from the jobs API show each overlap; MemAvailable, the Docker network count and `sudo ras-mc-ctl --error-count` are sampled. The trial PRs change `runs-on`, so their own `ci_jobs.py` step (G5) is red by design; they are closed unmerged | The same matrix on a branch with the C3 fix reverted |
+| B1 | 5 | The artefact choice and the runner count follow from measured numbers | Benchmark B1 in section 5: cold, warm, warm under load (with simultaneous image builds), and upload plus download, per building job; numbers kept with the slice's PR | — (a measurement; the rule in section 5 applies it) |
+| V10 | 5, 6 | No job is more than 30 % slower beside others than alone | Each job's time in the V8 trials and the acceptance runs against its slice 4 time alone, from the jobs API | — |
+| V9 | 6 | The acceptance number | `check/ci_timing.py` (new): for `ci.yml` runs created after slice 6 merged, `event == pull_request` and `run_attempt == 1` only; per run it records event, PR, classification (docs-only if `classify` answered true), each job's queue (`started_at − created_at`) and the run's wall time (last job `completed_at` − run `created_at`). It reports the median wall time and median longest queue of the first 10 green code PR runs, the docs-only runs apart, and every run in that window that was not green, with its failing job. Its selftest over saved jobs-API JSON: a push run, an attempt-2 run and a docs-only run are not counted among the code runs; a failed run is listed | Counting `main` pushes or re-runs; one median over code and docs runs |
+| V11 | 7 | Nothing secret is sent to the work area | Section 9 tests: a commit with a planted secret → `check/agent_send.sh` refuses before any transfer and the server's `repo.git` is unchanged; a planted variable in the m93p session → absent from the suite's `env` output on the server; a planted `~/.aws` on the server → `agent-run` refuses before the suite | A sender that scans after the push; a warn-and-continue check |
+| V16 | 7 | An interrupted agent run leaves nothing behind | Cut the ssh session mid-suite; kill the suite's unit; let a suite pass its time bound. Each time the next `agent-run` on that slot finds and removes the unit, Compose projects, `test_env.sh` environment and `runs/<sha>`, and then passes; a CI run on server 2 at the same time passes | A cleanup that runs only on a clean exit |
 
 ## 9. The agent work area on server 2
+
+Trust boundary, stated plainly. User `rahul` in group `docker` can read anything on server 2,
+including the runners' registration files (`.credentials` in each runner dir). A suite run in the
+work area can read them too. So the work area is not walled off, and this plan does not claim it
+is. The guarantee is narrower: nothing secret is ever sent there from the m93p. It is enforced on
+the m93p, before any transfer, by the sender. Accepted residual: the runners' registration files
+are on the server by necessity and readable by the work area (both repos private, one owner;
+Codex ruling 1 precedent). Question 1 asks the owner to confirm it.
 
 - Directory: `/srv/data/agent-work/<slot>/` for slots `a1` and `a2`, owned by `rahul`, mode 700:
   `repo.git` (bare), `runs/<sha>/` (one clean checkout per suite), and the slot's tool home from
   `check/ci_slot.sh`.
-- Sync, from the m93p: `git push ssh://rahul@192.168.68.122/srv/data/agent-work/a1/repo.git
-  <sha>:refs/heads/work-<sha>`. Git sends only committed objects, over the m93p's ssh key; the
-  server keeps only the public key. No GitHub remote is set up on the server, and nothing there
-  fetches from GitHub with a token. Public downloads (crates.io, the pinned tool tarballs) work as
-  in CI, which also checks out with `persist-credentials: false`.
-- Run: `ssh … /srv/data/agent-work/bin/agent-run <slot> <sha> <suite>`. The script starts with
-  `env -i` and a fixed `PATH` and `HOME`, so no variable from the ssh session reaches the suite;
-  runs the credential check below; makes `runs/<sha>` with `git worktree add --detach`; sets the
-  slot; and runs the suite inside `systemd-run --user --scope --unit fbx-agent-<slot>-<sha>`, so
-  every process it starts is in one cgroup. Suites are the same commands CI runs (for example
-  `check/pilot_deploy.sh`, or `cargo +1.96.0 test --workspace --locked` after `test_env.sh`).
-- Cleanup, always, also after a cut ssh session: `systemctl --user stop` the unit (kills the
-  cgroup), `docker compose down -v` for each Compose project whose working dir is under
-  `runs/<sha>` (the rule `check/ci_cleanup.sh:41-50` uses), `check/test_env.sh stop`, and
-  `rm -rf runs/<sha>`. One suite per slot at a time: the script holds
-  `flock /dev/shm/fbx-agent-<slot>.lock` and refuses a second.
-- Hard rule: no AWS or GitHub credential is ever written to the server by an agent. Before each
-  suite the script fails (no warning mode) if any of these exist: `~/.aws`, `~/.config/gh`,
-  `~/.git-credentials`, `~/.config/fbx`, a `~/.docker/config.json` with `auths`; an environment
-  variable starting `AWS_`, `GH_` or `GITHUB_TOKEN`; or a secret found by `gitleaks dir` over
-  `/srv/data/agent-work` (gitleaks, the maintained secret scanner, pinned by version and
-  checksum; to spike in slice 7). The m93p side pushes only commits; it never copies files or
-  environment over.
+- Sender, on the m93p: `check/agent_send.sh <slot> <sha>`. It first scans, with gitleaks (the
+  maintained secret scanner, pinned by version and checksum; its real output is spiked in
+  slice 7), every commit the server does not have yet: `gitleaks git` over `<server-head>..<sha>`,
+  or the full history on the first send. Any finding stops it, with no warning mode, before
+  anything is sent. Then it sends by `git push ssh://rahul@192.168.68.122/srv/data/agent-work/<slot>/repo.git
+  <sha>:refs/heads/work-<sha>` (or a `git bundle` of the same range when push is not possible).
+  Git sends only committed objects. The sender never copies files, env files or environment; ssh
+  runs with no `SendEnv` (pinned in slice 7). The server keeps only the m93p's public key, has no
+  GitHub remote and fetches nothing with a token. Public downloads (crates.io, the pinned tool
+  tarballs) work as in CI, which also checks out with `persist-credentials: false`.
+- Run: `ssh … /srv/data/agent-work/bin/agent-run <slot> <sha> <suite>`, installed from the repo's
+  `check/agent_run.sh` at a reviewed commit (a RUNNERS.md step). The script starts with `env -i`
+  and a fixed `PATH` and `HOME`, so no variable from the ssh session reaches the suite. It fails
+  if `~/.aws`, `~/.config/gh`, `~/.git-credentials`, `~/.config/fbx` or a `~/.docker/config.json`
+  with `auths` exists on the server: a tripwire for files a person put there, not a guarantee
+  about what a suite writes. It then cleans the slot (below), makes `runs/<sha>` with
+  `git worktree add --detach`, sets the slot, and runs the suite as a transient systemd user
+  service, `systemd-run --user --unit fbx-agent-<slot>-<sha> -p RuntimeMaxSec=<bound>
+  -p ExecStopPost=<slot cleanup>`, so every process is in one cgroup, the suite outlives a cut
+  ssh session only until its time bound, and cleanup runs however the unit ends. The user
+  manager outlives logout because `rahul` has linger set (RUNNERS.md machine setup). Suites are
+  the commands CI runs (for example `check/pilot_deploy.sh`, or `cargo +1.96.0 test --workspace
+  --locked` after `test_env.sh`); the bound is that job's `timeout-minutes` in `ci.yml`.
+- Cleanup, keyed by slot, at every start and after every run: stop any `fbx-agent-<slot>-*` unit
+  (kills its cgroup); `docker compose down -v` for each Compose project whose working dir is under
+  `/srv/data/agent-work/<slot>/runs/` (the rule `check/ci_cleanup.sh:41-50` uses); in each
+  leftover `runs/<sha>`, `check/test_env.sh stop`; the slot's CI MinIO by `ci_minio_stop.sh`; then
+  `rm -rf` the leftover `runs/<sha>` and `git worktree prune`. One suite per slot at a time: the
+  script holds `flock /dev/shm/fbx-agent-<slot>.lock` and refuses a second. So the next run of a
+  slot is the recovery for any interrupted run of that slot, as a runner's job-start cleanup is
+  for CI.
 - Isolation from CI: agent slots have their own names, tool homes, MinIO dirs and port blocks,
-  exactly as runner slots. The same V4 and V5 tests cover them.
-
-Honest limit: the runners' own registration files (`.credentials` in each runner dir) are on
-the server by necessity, and user `rahul` in group `docker` can read anything on the host. The
-rule above stops agents adding credentials; it does not wall them off from the runner's. See
-question 2.
+  exactly as runner slots. The same V4, V5 and V12 tests cover them.
 
 ## 10. Slices, each its own pull request, in build order
 
-1. **Gate.** Add `classify` (it only reports) and `gate`; ci_jobs.py G1; V1 static rows. No job is
-   skipped yet. After merge, the required check becomes `gate`. Proves: a red or cancelled job
-   turns `gate` red (V1 live).
-2. **Docs-only skip.** `check/ci_paths.py`, the `docs` job taken out of `check`, the `if:` on the
-   heavy jobs, G2, V2 and V3. This plan's own follow-up PRs are the first docs-only users.
-   Proves: a docs-only PR goes green in at most 3 minutes; a mixed PR runs everything.
-3. **Slots in the scripts.** `check/ci_slot.sh`, `check` on `test_env.sh`, the C3, C6, C7 and C8
-   fixes, G3 and G4, V4-V7. Still one runner per server, so nothing runs in parallel yet. Proves:
-   two slots side by side pass, and one slot used twice is refused.
-4. **More runners.** Three more fbx-exchange runners per server (RUNNERS.md "Add a runner
-   instance", each with its `FBX_SLOT`), the network count and, if needed, the address pool;
-   RUNNERS.md and plan 1f section 1 updated. Proves: V8 on each server.
-5. **Split `check`.** Into `rust`, `pilot-records`, `pilot-cert` and `spec-node`; ci_jobs.py
-   updated for the new job names. Proves: each job's time is within 30 % of section 5 (V10).
-6. **Split `docker-smoke`.** Into `page` and `stack-smoke`, after a run of `page` alone shows it
-   builds its own images. Proves: the acceptance number (V9) over the next 10 green code PRs.
-7. **Agent work area** on server 2 (section 9), with V11. Proves: one agent suite and one CI run
-   on server 2 at once both pass, and a planted credential file stops the suite before it starts.
+Each slice's tests can go red, then green, with what exists at that slice.
+
+1. **Slots in every workflow, and cleanup.** `check/ci_slot.sh` used by `ci.yml`,
+   `daily-audit.yml` and `fuzz-journal.yml`; `check` on `test_env.sh`; the C3, C6, C7, C8 and C10
+   fixes; the scheduled workflows on the `dl380-night` label, added to the server-2 runner (slot
+   `r1`); ci_jobs.py G3, G4, G5. Tests: V4-V7, V12, V13. Still one per-push runner per server, so
+   nothing new runs in parallel. Proves: two slots side by side pass, one slot used twice is
+   refused, cleanup removes only its own slot's leftovers, and the scheduled jobs run green on
+   the night runner (`gh workflow run` on `main`).
+2. **Gate, reporting beside `check`.** Add `classify` (it only reports) and `gate`; G1; V1 static
+   and live with the jobs of this slice. Nothing is skipped. After V1 passes, `gate` joins `check`
+   as a required context.
+3. **Docs-only skip.** `check/ci_docs_only.toml`, `check/ci_paths.py`, the `docs` job taken out
+   of `check`, the `if:` on the heavy jobs, G2. Tests: V2, V3, V14. Proves: a docs-only PR goes
+   green with the heavy jobs skipped (its time reported); a mixed PR runs everything. After that,
+   the required contexts become `gate` alone.
+4. **Split, with concurrency held at one runner per server.** `check` into `rust`,
+   `pilot-records`, `pilot-cert` and `spec-node`; `docker-smoke` into `page` and `stack-smoke`,
+   after a run of `page` alone shows it builds its own images; ci_jobs.py updated for the new
+   names. Test: V15. Wall time may rise while two runners carry seven jobs; slice 5 follows at
+   once. Proves: every split job passes and has a measured time alone.
+5. **Trial runners, overlap matrix and benchmark.** Three more fbx-exchange runners per server
+   (RUNNERS.md "Add a runner instance", slots `r2`-`r4`), registered with the label `dl380-trial`
+   only, so no ordinary job reaches them. Tests: V8, B1, V10 on the trials; the Docker network
+   count and, if needed, the address pool (C9). B1 decides the artefact choice; if it picks (b),
+   that change is its own PR (tests first) before slice 6. Proves: every same-job and mixed-job
+   overlap at the four-runner peak passes, including both scheduled jobs on server 2.
+6. **Open capacity.** The trial runners get the `dl380` label in place of `dl380-trial` (or three
+   per server, if V10 says so); RUNNERS.md and plan 1f section 1 updated; `check/ci_timing.py`
+   and its selftest first. Proves: the acceptance number (V9) over the first 10 green code PRs,
+   docs-only runs and failures reported apart, and V10 on the same runs.
+7. **Agent work area** on server 2 (section 9): `check/agent_send.sh`, `check/agent_run.sh`.
+   Tests: V11, V16. Proves: one agent suite and one CI run on server 2 at once both pass, a
+   planted secret stops the send before anything moves, and an interrupted run is cleaned up by
+   the next.
 
 ## 11. Risks
 
-- More jobs on one server may slow each job (CPU, disk). V10 measures it; three runners per
-  server is the fallback.
-- The scheduled `fuzz-journal` job (plan 1zf: three targets with `-fork=4` for 4 hours) may land
-  on any `dl380` runner and take 12 threads from per-push jobs. See question 1.
-- A first run on a new slot is cold: a full build, about 25 GB written. It happens once per slot.
-- A classifier mistake that skips a needed check: limited by the fail-safe rules in section 6 and
-  caught by `main`'s own full run after every merge (decision 3).
+- More jobs on one server may slow each job (CPU, disk, simultaneous image builds). V8, B1 and
+  V10 measure it before capacity opens; three runners per server is the fallback.
+- The scheduled `fuzz-journal` job (plan 1zf: three targets with `-fork=4` for 4 hours) runs on
+  the night runner, which also takes per-push jobs; for those hours server 2 has three per-push
+  runners free and 12 of its 16 threads go to fuzzing. V8 runs that overlap.
+- A first run on a new slot is cold: a full build, about 25 GB written. It happens once per slot;
+  B1 measures how long it takes.
+- A docs-only mistake that skips a needed check: limited by the allowlist, the reader audit and
+  the fail-safe rules in section 6, and caught by `main`'s own full run after every merge
+  (decision 3).
+- Slice 4 runs seven jobs on two runners until slice 6; the wall time may be worse for those days.
 - Server 2 reset twice under load on 2026-11-27 before its DIMM was reseated (RUNNERS.md).
   More load per server makes a weak part show sooner; `sudo ras-mc-ctl --error-count` is read
-  after each slice 4 trial.
+  after each slice 5 trial.
 
 ## 12. Not in scope
 
@@ -346,13 +456,42 @@ question 2.
 - Other repos (fbx-custody, fbx-workbench, fbx-ccxt) keep one runner per server; their own plans
   come later. The fbx-custody fixed `TEMPDIR_ROOT` is theirs.
 - Disposable runners per job (Codex ruling 1 keeps them for when outside contributors arrive).
+- A separate user, rootless Docker or a VM for the agent area (section 4); see question 1.
 
 ## 13. Open questions for the owner
 
-1. Should scheduled jobs (`fuzz-journal`, `daily-audit`) run only on one server-2 runner, through
-   a label such as `dl380-night`, so they never take per-push capacity? Recommended: yes; it
-   needs a ci_jobs.py rule change, done in slice 4.
-2. The agent area runs as `rahul` in group `docker`, which can read the runners' registration
-   files on the same host. Accept this for now (both repos private, one owner; Codex ruling 1
-   precedent), or give agents their own user with rootless Docker (a large spike, section 4)?
-   Recommended: accept now, revisit before any outside contributor.
+1. The agent area runs as `rahul` in group `docker`, so a suite there can read the runners'
+   registration files on the same host (section 9). Confirm this accepted residual for now, or
+   give agents their own user with rootless Docker (a large spike, section 4)? Recommended:
+   confirm now, revisit before any outside contributor.
+
+## 14. Codex review round 1 and rulings
+
+Review file: `~/claude/fbx-next/design-review-2026-11-18/plan-1zh-codex1.txt` (8 findings).
+Rulings by the overseer; each finding was checked against the code first.
+
+1. Scheduled jobs collide: ACCEPTED (confirmed at `daily-audit.yml:36-40`, `fuzz-journal.yml:38-43`).
+   Every workflow moves to slots in slice 1, before any second runner; scheduled jobs pinned to
+   one server-2 runner (G5); V8 runs both scheduled jobs beside per-push jobs.
+2. Credential-free guarantee unenforceable: ACCEPTED. Section 9 now states the trust boundary;
+   the guarantee is "nothing secret is sent", enforced by a gitleaks scan on the m93p before a
+   push or bundle; no file or env copy; the server-side `gitleaks dir` scan and the env check after
+   `env -i` are dropped; runner registration files are an accepted residual (question 1).
+3. "No code names it" is not proof: ACCEPTED (confirmed: `check/plan_w1_kinds.py:7` builds a
+   `specs/` path from parts, which `git grep -F` misses). Replaced by the allowlist
+   `check/ci_docs_only.toml` with a recorded reader audit, tested in the always-run `docs` job (V14).
+4. Gate proven too late: ACCEPTED. Slice 2 proves failure, cancellation, unexpected skip and
+   allowed skip with the jobs that exist then; `check` stays required until slice 3's live proof.
+5. Concurrency before the split is proven: ACCEPTED. The split lands at one runner per server
+   (slice 4); new runners are trial-only until V8's feasible matrix (batches of at most four per
+   server, same-job and mixed) passes (slice 5).
+6. Cleanup misses `test_env.sh` and agent runs: ACCEPTED (confirmed: `check/ci_cleanup.sh:50-59`
+   never stops the `test_env.sh` MinIO named at `check/test_env.sh:8`). Per-slot cleanup at job
+   start (C10, V12); agent suites run as a time-bound systemd unit with `ExecStopPost` cleanup,
+   and the next run of the slot recovers (V16).
+7. Speed claims unsupported: ACCEPTED (confirmed: `check/ci_jobs.py:38-39` forbids only `cache`
+   actions). Section 5 times are estimates; benchmark B1 (cold, warm, warm under load with
+   simultaneous image builds, transfer) decides the artefact choice and runner count.
+8. Acceptance measures the wrong runs: ACCEPTED. V9 counts the first 10 green code PR runs,
+   attempt 1 only, recording event, classification, queue and wall time; docs-only and failures
+   reported apart. The "before" figure was re-measured that way: 85.0 min over 13 runs.
