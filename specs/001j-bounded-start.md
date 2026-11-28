@@ -306,6 +306,26 @@ says how it goes red without its slice's code.
 
 - **Migrations / IAM:** none. **Rollout:** an image deploy. **Owner decisions:** 4.
 
+### Slice 1 also: `START_BOUND` and the end-to-end gate (added 2026-11-28)
+
+The owner approved the 60 s target (decision 2) on 2026-11-28, so slice 1 adds
+`fbx_budget::START_BOUND` (60 s) and moves the binary check of slice 3 into slice 1, as the
+regression gate for the incident:
+
+- `the_binary_serves_within_the_start_bound_over_an_old_journal` (fbx-api `binary`, the real
+  binary on the test env): a journal of 5,000 segments, one seal and its outcome each, put by
+  the writer as the server does, with a snapshot an hour of seals before the end. The binary
+  starts on it through a counting proxy in front of the test MinIO. Checks: the first
+  `/v1/markets` 200 within `START_BOUND` of the spawn; at most 2 segment `GET`s at the bucket
+  before the walk starts; 200 again while the walk runs.
+- The walk is held at a test seam (`FBX_TEST_PAUSE=archive_walk:<fifo>`, `test-util` builds
+  only) so the count is the start's alone.
+- The seeding time and the start time at 1,000, 5,000 and 20,000 segments are measured and
+  recorded in the slice's review folder; CI runs 5,000.
+- Red: a build with `main`'s `reconcile` (the full walk at start) makes 5,000 gets.
+
+Slice 3 keeps the smoke and W8 changes.
+
 ### Slice 3: the gates (tier B, 2 rounds)
 
 - **Files:** `check/docker_smoke.sh`, `deploy/aws/pilot-rollout.sh` (W8), `check/pilot_rollout_selftest.py`,
@@ -391,7 +411,7 @@ Draft 5 section 3, unchanged: `snapshot_records()` reads every `snapshot` record
 2. **The start target.** `START_BOUND` from container start to the first 200, after any uptime.
    It covers the lease wait (`LEASE_CONNECT_BOUND` 15 s), the clock wait, the probe, the snapshot
    and up to an hour of replay. The number is set after slice 3 measures it. **Recommended target:
-   60 s.**
+   60 s.** **Approved by the owner, 2026-11-28: 60 s.** `START_BOUND` lands in slice 1 (below).
 3. **A breach the walk finds is recorded**, the writer stops, and every later start refuses until
    the on-call clears it (a recorded operator event, as spec 1 Records 3's breach handling).
    **Recommended: yes.**
