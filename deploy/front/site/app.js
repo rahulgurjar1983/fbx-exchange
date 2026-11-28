@@ -38,6 +38,9 @@
   const ORDER_REFUSED = "the exchange refused the request";
   const INVITATION = "Sign-up is by invitation, and this address cannot sign up. Check that you typed the exact address you were invited with.";
   const TOTP_ISSUER = "FBX";
+  const PASSWORD_CHANGED = "your password is changed; your other signed-in sessions stay signed in";
+  const PASSWORDS_DIFFER = "The two new passwords are not the same; type the same new password twice.";
+  const PASSWORD_REFRESH = "To change your password, sign in again: a password change needs a sign-in from the last few minutes.";
   const UNAVAILABLE = {
     records_unavailable: "trading paused: records unavailable",
     clock: "orders paused: the clock is not trusted; cancels still work",
@@ -352,7 +355,7 @@
     screen("Sign up",
       el("aside", { role: "note", "aria-label": "Before you sign up" },
         el("p", { text: "Your sign-in details are kept apart from the trading records and cannot be rebuilt from them." }),
-        el("p", { text: "If you lose your password, the operator sets a new one and tells you by phone, and you keep your account; the page cannot change a password." }),
+        el("p", { text: "If you lose your password, the operator sets a new one and tells you by phone, and you keep your account; once signed in, you can change your password on this page." }),
         el("p", { text: "If you lose your authenticator after your account opens, you can only get a new account." }),
         el("p", { text: "If you ask for a fresh account instead, the old account and its faucet balance are lost." }),
         el("p", { text: "A session lasts 24 hours; then you sign in again." })),
@@ -687,7 +690,52 @@
       el("table", { "aria-label": "API keys" }, el("thead", {}, el("tr", {}, ...["Key", "Scope", "State", "Ranges", "Addresses", ""].map((h) => el("th", { text: h })))), el("tbody", { id: "keys" })),
       el("h3", { text: "History" }),
       el("ul", { "aria-label": "History", id: "history" }),
+      el("button", { type: "button", text: "Change password", on: { click: () => once(async () => showChangePassword()) } }),
       el("button", { type: "button", text: "Sign out", on: { click: signOut } }));
+  }
+
+  function showChangePassword() {
+    stop();
+    say("");
+    screen("Change password",
+      form(() => once(changePassword),
+        field("New password", "new-password", "password", { autocomplete: "new-password", required: "" }),
+        field("Repeat the new password", "new-password-again", "password", { autocomplete: "new-password", required: "" }),
+        alertBox(), el("button", { type: "submit", text: "Change password" })),
+      el("button", { type: "button", text: "Back to trading", on: { click: () => once(enterTrading) } }));
+  }
+
+  function refreshRequired(r) {
+    const error = r.data && r.data.error;
+    return r.status === 403 && Boolean(error) && error.id === "session_refresh_required";
+  }
+
+  async function changePassword() {
+    const password = value("new-password");
+    if (password !== value("new-password-again")) return showAlert([PASSWORDS_DIFFER]);
+    try {
+      const flow = await kratos("GET", "/self-service/settings/browser");
+      if (flow.status === 401) return sessionEnded();
+      if (flow.status === 403 && flow.data && flow.data.code === "aal" && uuid(flow.data.flow)) return showTotpLogin(flow.data.flow);
+      if (refreshRequired(flow)) return leave(PASSWORD_REFRESH);
+      if (flow.status === 429) return showAlert([errorText(flow)]);
+      if (flow.status !== 200 || !uuid(flow.data && flow.data.id)) return unreachable();
+      const r = await kratos("POST", `/self-service/settings?flow=${flow.data.id}`,
+        { method: "password", password, csrf_token: csrfOf(flow.data) });
+      if (r.status === 200 && r.data && r.data.state === "success") {
+        await enterTrading();
+        say(PASSWORD_CHANGED);
+        return;
+      }
+      if (r.status === 400) return showAlert(messages(r.data));
+      if (r.status === 401) return sessionEnded();
+      if (refreshRequired(r)) return leave(PASSWORD_REFRESH);
+      if (r.status === 403 && r.data && r.data.code === "aal" && uuid(r.data.flow)) return showTotpLogin(r.data.flow);
+      if (r.status === 429) return showAlert([errorText(r)]);
+      unreachable();
+    } catch (e) {
+      unreachable();
+    }
   }
 
   async function refresh() {
@@ -1983,7 +2031,11 @@
     await refresh();
   }
 
-  async function signOut() {
+  function signOut() {
+    return leave("signed out");
+  }
+
+  async function leave(done) {
     stop();
     const attempt = {};
     s.leaving = attempt;
@@ -1995,7 +2047,7 @@
       const end = await kratos("GET", `/self-service/logout?token=${encodeURIComponent(start.data.logout_token)}`, undefined, attempt);
       if (end.status !== 204 && end.status !== 200) throw new Error("logout");
     } catch (e) {
-      sayWith("sign-out failed: your session may still be active", "Try again", signOut);
+      sayWith("sign-out failed: your session may still be active", "Try again", () => leave(done));
       return;
     }
     stop();
@@ -2003,7 +2055,7 @@
     showBusy();
     connection.textContent = "";
     showSignIn();
-    say("signed out");
+    say(done);
   }
 
   window.addEventListener("pageshow", (e) => {
