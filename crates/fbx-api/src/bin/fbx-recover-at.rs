@@ -46,6 +46,9 @@ const LEASE: Duration = fbx_budget::DEFAULT_LEASE;
 const BOUND: Duration = fbx_budget::WRITER_TRANSACTION_BOUND;
 const BUCKET_LEASE: Duration = fbx_budget::INSTALL_LEASE;
 const SETTLE: &str = "BEGIN; SELECT 1 FROM public.lease WHERE id = 1 FOR UPDATE; SELECT seq, encode(generation, 'hex') FROM public.journal ORDER BY seq DESC LIMIT 1; COMMIT;";
+/// Moves an archive walk mark past the cut back to the segment ending at the cut, or to the
+/// start when no segment ends there, keeping any recorded breach (plan 1j section 4.2).
+const WALK_MARK_TO_CUT: &str = "UPDATE public.archive_walk w SET through = coalesce(s.last, 0), through_generation = s.generation, through_hash = s.end_hash FROM (SELECT 1) one LEFT JOIN public.segment s ON s.last = $1 WHERE w.id = 1 AND w.through > $1";
 const IDENTITY: &str = "SELECT (SELECT system_identifier FROM pg_catalog.pg_control_system())::text, (SELECT oid FROM pg_catalog.pg_database WHERE datname = pg_catalog.current_database())::bigint, (SELECT generation FROM public.journal WHERE seq = 1), (SELECT hash FROM public.journal WHERE seq = 1), pg_catalog.pg_postmaster_start_time()::text, pg_catalog.pg_is_in_recovery()";
 const USAGE: &str =
     "usage: fbx-recover-at --at <seq> --generation <32 hex> [--verified <gen>:<seq>:<hash>]";
@@ -780,6 +783,9 @@ async fn change(
         .await
         .map_err(failed)?;
     txn.execute("DELETE FROM public.journal WHERE seq > $1", &[&at])
+        .await
+        .map_err(failed)?;
+    txn.execute(WALK_MARK_TO_CUT, &[&at])
         .await
         .map_err(failed)?;
     if s.stop == Stop::FailAfterDelete {
