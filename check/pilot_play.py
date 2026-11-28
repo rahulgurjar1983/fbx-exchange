@@ -372,6 +372,117 @@ def wipe_and_restart(run, image):
     check("3.7", "wipe_leaves_neither_volume_nor_secrets_and_restart_keeps_both", problems)
 
 
+RESOLVED_DROP_IN = "/etc/systemd/resolved.conf.d/10-fbx.conf"
+RESOLVED_WANT = "[Resolve]\nLLMNR=no\nMulticastDNS=no\n"
+RESOLVED_HANDLER = {"name": "Restart systemd-resolved", "ansible.builtin.systemd_service": {"name": "systemd-resolved", "state": "restarted"}}
+STAND_IN_UNIT = """[Unit]
+Description=A stand-in for the fbx pilot's Compose stack
+Requires=docker.service
+After=docker.service network-online.target
+
+[Service]
+ExecStart=/bin/sleep infinity
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+
+class SystemdHost:
+    def __init__(self, run, image, label):
+        self.name = f"{run}-{label}"
+        docker("run", "-d", "--name", self.name, "-v", f"{ROOT}:/repo:ro", "--privileged", "--cgroupns=private", "--tmpfs", "/run",
+               "--tmpfs", "/run/lock", "-v", "/var/lib/docker", "--entrypoint", "/sbin/init", image)
+        up = sh(self.name, f"for i in $(seq 1 {BOUND_S}); do s=$(systemctl is-system-running 2>/dev/null || true); "
+                "case $s in running|degraded) echo $s; exit 0 ;; esac; sleep 1; done; systemctl list-jobs; exit 1", check=False, timeout=BOUND_S + 30)
+        if up.returncode != 0:
+            fail(f"systemd did not come up in the Debian 13 host {self.name}: {(up.stdout + up.stderr)[-800:]}")
+
+    def invocations(self, *units):
+        r = sh(self.name, " && ".join(f"systemctl show -p InvocationID --value {u}" for u in units), check=False)
+        return dict(zip(units, r.stdout.split())) if r.returncode == 0 and len(r.stdout.split()) == len(units) else {}
+
+    def listeners(self):
+        return sh(self.name, "ss -Htuln '( sport = :5355 or sport = :5353 )'").stdout.strip()
+
+    def play(self, playbook):
+        docker("exec", "-i", self.name, "bash", "-c", "cat > /tmp/resolved-play.yml", stdin=playbook)
+        r = docker("exec", self.name, "ansible-playbook", "-i", "localhost,", "/tmp/resolved-play.yml", check=False, timeout=900)
+        return r.returncode, r.stdout + r.stderr
+
+
+def resolver_play_wiring():
+    ansible = AWS / "ansible"
+    problems = []
+    common = yaml.safe_load((ansible / "pilot-common.yml").read_text())
+    if not any(t.get("ansible.builtin.import_tasks") == "pilot-resolved.yml" for t in common):
+        problems.append("pilot-common.yml does not import pilot-resolved.yml")
+    tasks_file = ansible / "pilot-resolved.yml"
+    if not tasks_file.is_file():
+        return problems + ["deploy/aws/ansible/pilot-resolved.yml does not exist"]
+    tasks = yaml.safe_load(tasks_file.read_text())
+    notified = sorted({n for t in tasks for n in ([t["notify"]] if isinstance(t.get("notify"), str) else t.get("notify") or [])})
+    if notified != [RESOLVED_HANDLER["name"]]:
+        problems.append(f"pilot-resolved.yml notifies {notified}, not {RESOLVED_HANDLER['name']} alone")
+    for playbook in ("pilot.yml", "verifier.yml"):
+        handlers = yaml.safe_load((ansible / playbook).read_text())[0].get("handlers", [])
+        found = [h for h in handlers if h.get("name") == RESOLVED_HANDLER["name"]]
+        if found != [RESOLVED_HANDLER]:
+            problems.append(f"{playbook}'s handler {RESOLVED_HANDLER['name']} is {found}, not a restart of systemd-resolved alone")
+        if any("listen" in h for h in handlers):
+            problems.append(f"{playbook} has a handler that listens on a topic, so one notify could restart more")
+    return problems
+
+
+def resolver_off(run, image):
+    number, name = "3.9", "resolver_answers_no_llmnr_or_mdns_and_restarts_nothing_else"
+    problems = resolver_play_wiring()
+    if not (AWS / "ansible" / "pilot-resolved.yml").is_file():
+        check(number, name, problems)
+        return
+    handlers = yaml.safe_load((AWS / "ansible" / "pilot.yml").read_text())[0]["handlers"]
+    playbook = yaml.safe_dump([{"name": "The resolver tasks of the pilot play, with its own handlers", "hosts": "localhost", "connection": "local",
+                                "become": True, "tasks": [{"name": "The resolver answers no LLMNR or mDNS",
+                                                           "ansible.builtin.import_tasks": "/repo/deploy/aws/ansible/pilot-resolved.yml"}],
+                                "handlers": handlers}], sort_keys=False)
+    host = SystemdHost(run, image, "resolver")
+    docker("exec", "-i", host.name, "bash", "-c", "cat > /etc/systemd/system/fbx-pilot.service", stdin=STAND_IN_UNIT)
+    sh(host.name, "systemctl daemon-reload && systemctl enable --now docker.service fbx-pilot.service systemd-resolved.service")
+    units = ("systemd-resolved", "docker", "fbx-pilot")
+    if sh(host.name, f"systemctl is-active {' '.join(units)}", check=False).stdout.split() != ["active"] * 3:
+        check(number, name, problems + [f"the stand-in's {', '.join(units)} are not all active before the play"])
+        return
+    if ":5355" not in host.listeners():
+        check(number, name, problems + ["before the play nothing listens on 5355 in the stand-in, so it proves nothing"])
+        return
+    before = host.invocations(*units)
+    rc, out = host.play(playbook)
+    after = host.invocations(*units)
+    if rc != 0:
+        problems.append(f"the resolver play exited {rc}: {out[-800:]}")
+    got = sh(host.name, f"cat {RESOLVED_DROP_IN}", check=False).stdout
+    if got != RESOLVED_WANT:
+        problems.append(f"{RESOLVED_DROP_IN} holds {got!r}, not {RESOLVED_WANT!r}")
+    mode = sh(host.name, f"stat -c '%a %U %G' {RESOLVED_DROP_IN}", check=False).stdout.split()
+    if mode != ["644", "root", "root"]:
+        problems.append(f"{RESOLVED_DROP_IN} is {mode}, not 644 root root")
+    left = host.listeners()
+    if left:
+        problems.append(f"after the play something still listens on 5355 or 5353: {left}")
+    if not before or not after or before["systemd-resolved"] == after["systemd-resolved"]:
+        problems.append(f"systemd-resolved was not restarted: {before} then {after}")
+    for unit in ("docker", "fbx-pilot"):
+        if not before or not after or before[unit] != after[unit]:
+            problems.append(f"the resolver play restarted {unit}: {before.get(unit)} then {after.get(unit)}")
+    rc, out = host.play(playbook)
+    again = host.invocations(*units)
+    if rc != 0 or "changed=0" not in out:
+        problems.append(f"a second resolver play exited {rc} and was not changed=0: {out[-400:]}")
+    if again != after:
+        problems.append(f"a second resolver play restarted a unit: {after} then {again}")
+    check(number, name, problems)
+
+
 def build_play_image(run):
     snapshot = yaml.safe_load((DEPLOY / "compose.yaml").read_text())["x-debian-snapshot"]
     tag = f"{run}-play"
@@ -402,6 +513,7 @@ def main():
         invite_replace(cert)
         unmarked_host_fails_closed(run, image)
         wipe_and_restart(run, image)
+        resolver_off(run, image)
         exchange = build_exchange(run)
         images.append(exchange)
         production_refuses_keys(run, exchange)
@@ -418,7 +530,7 @@ def main():
             print(f"FAIL {number} {name}: {'; '.join(problems)}")
         else:
             print(f"PASS {number} {name}")
-    if failed or len(results) != 8:
+    if failed or len(results) != 9:
         sys.exit(1)
 
 
