@@ -1291,6 +1291,19 @@ pub struct Breach {
     pub why: String,
 }
 
+impl Breach {
+    /// The breach as the integrity breach that stops the writer and refuses every later start,
+    /// naming the key (plan 1j section 4.2).
+    #[must_use]
+    pub fn to_error(&self) -> IoError {
+        IoError::integrity_breach(format!(
+            "the archive walk found a breach at segment {}: {}; every start refuses until the \
+             on-call clears it",
+            self.key, self.why
+        ))
+    }
+}
+
 /// The most segments one definition page may hold (spec 1n section 3).
 const MAX_DEFINITION_PAGE: i64 = 100;
 /// The query used to page segment definitions.

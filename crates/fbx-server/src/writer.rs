@@ -5,12 +5,15 @@ use std::time::Duration;
 use fbx_budget::{Op, Threshold};
 use fbx_core::engine::{Answer, Engine, Place};
 use fbx_core::{AccountId, Lots, OrderId, Price};
-use fbx_io::{Archiver, JournalDb, Published, SegmentDefinitions, SegmentStore, Stopped};
+use fbx_io::{
+    Archiver, Breach, JournalDb, Published, SegmentDefinitions, SegmentStore, Stopped, WalkMark,
+    WalkPage,
+};
 use fbx_journal::{
     Asset, Block, Body, BroadcastResult, Chain, Checkpoint, Custody, CustodyEvent, Feed,
     Generation, Identity, MAX_JSON_INT, MarketLimits, OperatorKey, PilotEvent, PilotKind, Position,
     ProofAttempt, RULE_VERSION_2, Record, RecordFormat, RecordHash, SNAPSHOT_FORMAT_2, Segment,
-    SkipReason, UtcMicros,
+    SegmentKey, SkipReason, UtcMicros,
 };
 
 use crate::book::{Book, Confirmed, Final, Resume, Settled, Tx};
@@ -623,6 +626,9 @@ impl Writer {
                 && (e.is_fenced() || e.is_integrity_breach())
             {
                 let _ = self.stop.latch();
+                if e.is_integrity_breach() {
+                    self.note_archive_breach(e.to_string()).await;
+                }
             }
             let Some(stopped) = result? else { break };
             self.pending = Some(stopped);
@@ -632,6 +638,65 @@ impl Writer {
         self.renew_now().await?;
         self.stop.unlatch(latch);
         Ok(self.archiver.acknowledged())
+    }
+
+    /// Records one page of the background archive walk under the lease (plan 1j section 4.2):
+    /// how far the walk has compared the bucket with the rows, and any breach it found there. A
+    /// page with a breach is recorded first; then the writer stops, so it trades no more, and
+    /// every later start refuses on the recorded breach.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`WriterError::is_integrity_breach`] once a breach is recorded, and on a lost
+    /// lease or a database error; each of them stops the writer.
+    pub async fn note_walk(&mut self, page: &WalkPage) -> Result<(), WriterError> {
+        self.running()?;
+        let latch = self.stop.latch();
+        check(&mut self.db, Threshold::Unit).await?;
+        self.db
+            .note_walk(&WalkMark {
+                through: page.through,
+                breach: page.breach.clone(),
+            })
+            .await?;
+        if let Some(breach) = &page.breach {
+            return Err(breach.to_error().into());
+        }
+        self.stop.unlatch(latch);
+        Ok(())
+    }
+
+    async fn note_archive_breach(&mut self, why: String) {
+        let first = self
+            .archiver
+            .acknowledged()
+            .map_or(Some(1), |c| c.position.seq().checked_add(1));
+        let Some(first) = first else { return };
+        if check(&mut self.db, Threshold::Unit).await.is_err() {
+            return;
+        }
+        let Ok(Some((generation, _))) = self.db.segment_row(first).await else {
+            return;
+        };
+        if check(&mut self.db, Threshold::Unit).await.is_err() {
+            return;
+        }
+        let Ok(mark) = self.db.walk_mark().await else {
+            return;
+        };
+        if check(&mut self.db, Threshold::Unit).await.is_err() {
+            return;
+        }
+        let _ = self
+            .db
+            .note_walk(&WalkMark {
+                through: mark.through,
+                breach: Some(Breach {
+                    key: SegmentKey::new(generation, first),
+                    why,
+                }),
+            })
+            .await;
     }
 
     /// Sets where confirmations get their trusted readings (record format 2, section 2): the
