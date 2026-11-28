@@ -12,7 +12,9 @@ use aws_sdk_s3::types::{
 use fbx_budget::Op;
 use fbx_core::AccountId;
 use fbx_io::trace::{Event, Trace};
-use fbx_io::{Archiver, Breach, IoError, JournalDb, SegmentStore, WalkMark, install};
+use fbx_io::{
+    ArchiveReader, Archiver, Breach, IoError, JournalDb, SegmentStore, WalkMark, WalkPage, install,
+};
 use fbx_journal::{Body, Chain, Checkpoint, Generation, Record, SegmentKey, UtcMicros};
 use fbx_test_db::Dropped;
 use rand::Rng;
@@ -754,4 +756,298 @@ fn s3_offline() -> S3 {
             .region(Region::new("us-east-1"))
             .build(),
     )
+}
+
+async fn reader(w: &World) -> ArchiveReader {
+    ArchiveReader::connect(&w.writer_url)
+        .await
+        .expect("a read-only journal connection")
+}
+
+fn upto(segment: u64, db_segment: &fbx_journal::Segment) -> Option<Checkpoint> {
+    assert_eq!(db_segment.last(), end_of(segment));
+    Some(Checkpoint::new(
+        fbx_journal::Position::new(G1, db_segment.last()),
+        db_segment.end_hash(),
+    ))
+}
+
+async fn acknowledged(db: &mut JournalDb, store: &SegmentStore) -> Option<Checkpoint> {
+    Archiver::reconcile(db, store)
+        .await
+        .expect("reconcile")
+        .acknowledged()
+}
+
+struct Walked {
+    pages: Vec<WalkPage>,
+    gets: usize,
+}
+
+async fn walk_all(
+    db: &mut JournalDb,
+    reader: ArchiveReader,
+    store: &SegmentStore,
+    upto: Option<Checkpoint>,
+) -> Walked {
+    let trace = Trace::default();
+    let reader = reader.traced(trace.clone());
+    let store = store.clone().traced(trace.clone());
+    let mut pages = Vec::new();
+    loop {
+        let mark = db.walk_mark().await.expect("the walk mark");
+        let page = Archiver::walk_page(&reader, &store, mark.through, upto)
+            .await
+            .expect("a walk page");
+        db.note_walk(&WalkMark {
+            through: page.through,
+            breach: page.breach.clone(),
+        })
+        .await
+        .expect("the page is noted");
+        let end = page.done || page.breach.is_some();
+        pages.push(page);
+        if end {
+            break;
+        }
+    }
+    let events = trace.events();
+    assert!(
+        !events.iter().any(|e| matches!(e, Event::Check { .. })),
+        "the walk checks no lease: {events:?}"
+    );
+    Walked {
+        gets: count(&events, Op::BucketGet),
+        pages,
+    }
+}
+
+fn checked(walked: &Walked) -> u64 {
+    walked.pages.iter().map(|p| p.checked).sum()
+}
+
+fn expired(walked: &Walked) -> u64 {
+    walked.pages.iter().map(|p| p.expired).sum()
+}
+
+fn breach(walked: &Walked) -> Option<Breach> {
+    walked.pages.iter().find_map(|p| p.breach.clone())
+}
+
+async fn walk_finds(
+    w: &World,
+    store: &SegmentStore,
+    mut db: JournalDb,
+    plant: u64,
+) -> (Breach, WalkMark, IoError) {
+    let to = acknowledged(&mut db, store).await;
+    let walked = walk_all(&mut db, reader(w).await, store, to).await;
+    let found = breach(&walked).expect("the walk finds the planted breach");
+    assert_eq!(found.key, key(plant), "{found:?}");
+    let mark = db.walk_mark().await.expect("the walk mark");
+    let refused = Archiver::reconcile(&mut db, store)
+        .await
+        .expect_err("the next start refuses on the recorded breach");
+    (found, mark, refused)
+}
+
+async fn planted(segments: u64, store: &SegmentStore, w: &World) -> JournalDb {
+    let mut db = w.writer().await;
+    let mut journal = Journal::new();
+    journal.segments(&mut db, store, segments, true).await;
+    db
+}
+
+#[tokio::test]
+async fn the_background_walk_records_other_bytes_in_an_old_segment() {
+    let w = world().await;
+    let store = w.store();
+    let db = planted(50, &store, &w).await;
+    w.other_version(key(3), Some(ObjectLockMode::Compliance))
+        .await;
+    let (found, mark, refused) = walk_finds(&w, &store, db, 3).await;
+    assert!(found.why.contains("not its defined segment"), "{found:?}");
+    assert_eq!(mark.through.map(|c| c.position.seq()), Some(end_of(2)));
+    assert_eq!(mark.breach, Some(found));
+    assert!(refused.is_integrity_breach(), "{refused}");
+    assert!(
+        refused.to_string().contains(&key(3).to_string()),
+        "{refused}"
+    );
+}
+
+#[tokio::test]
+async fn the_background_walk_records_a_governance_lock_in_an_old_segment() {
+    let w = world().await;
+    let store = w.store();
+    let db = planted(50, &store, &w).await;
+    w.same_bytes_in_governance(&db, key(7)).await;
+    let (found, _, refused) = walk_finds(&w, &store, db, 7).await;
+    assert!(found.why.contains("retention"), "{found:?}");
+    assert!(refused.is_integrity_breach(), "{refused}");
+}
+
+#[tokio::test]
+async fn the_background_walk_records_a_short_lock_in_an_old_segment() {
+    let w = world().await;
+    let store = w.store();
+    let db = planted(50, &store, &w).await;
+    let segment = db
+        .segment(key(5).first())
+        .await
+        .expect("read")
+        .expect("defined");
+    w.s3.put_object()
+        .bucket(&w.bucket)
+        .key(key(5).to_string())
+        .body(ByteStream::from(segment.bytes().to_vec()))
+        .object_lock_mode(ObjectLockMode::Compliance)
+        .object_lock_retain_until_date(DateTime::from_secs(
+            i64::try_from(now_micros() / 1_000_000).expect("seconds") + 86_400,
+        ))
+        .send()
+        .await
+        .expect("the same bytes under a short compliance lock");
+    let (found, _, refused) = walk_finds(&w, &store, db, 5).await;
+    assert!(found.why.contains("retention"), "{found:?}");
+    assert!(refused.is_integrity_breach(), "{refused}");
+}
+
+#[tokio::test]
+async fn the_background_walk_records_a_missing_segment_in_production() {
+    let w = world().await;
+    let store = w.store();
+    let db = planted(50, &store, &w).await;
+    w.delete_marker(key(4)).await;
+    let (found, _, refused) = walk_finds(&w, &store, db, 4).await;
+    assert!(found.why.contains("missing"), "{found:?}");
+    assert!(refused.is_integrity_breach(), "{refused}");
+}
+
+#[tokio::test]
+async fn the_background_walk_counts_expired_segments_and_breaks_on_early_missing() {
+    let w = world().await;
+    let store = w.store().with_expiry(EXPIRY);
+    let mut db = w.writer().await;
+    let mut old = Journal::new();
+    old.segments(&mut db, &store, 10, true).await;
+    w.delete_marker(key(1)).await;
+    w.delete_marker(key(2)).await;
+    let to = acknowledged(&mut db, &store).await;
+    let walked = walk_all(&mut db, reader(&w).await, &store, to).await;
+    assert_eq!(breach(&walked), None, "old missing objects are expired");
+    assert_eq!(expired(&walked), 2);
+    assert_eq!(checked(&walked), 10);
+
+    let young = world().await;
+    let young_store = young.store().with_expiry(EXPIRY);
+    let mut young_db = young.writer().await;
+    let mut journal = Journal::at(now_micros());
+    journal
+        .segments(&mut young_db, &young_store, 10, true)
+        .await;
+    young.delete_marker(key(2)).await;
+    let to = acknowledged(&mut young_db, &young_store).await;
+    let walked = walk_all(&mut young_db, reader(&young).await, &young_store, to).await;
+    let found = breach(&walked).expect("a young object missing is a breach");
+    assert_eq!(found.key, key(2));
+    assert_eq!(expired(&walked), 0);
+}
+
+#[tokio::test]
+async fn the_walk_stops_at_the_acknowledged_point() {
+    let w = world().await;
+    let store = w.store();
+    let mut db = w.writer().await;
+    let mut journal = Journal::new();
+    journal.segments(&mut db, &store, 10, true).await;
+    journal.segments(&mut db, &store, 1, false).await;
+    let to = acknowledged(&mut db, &store).await;
+    let ten = db
+        .segment(key(10).first())
+        .await
+        .expect("read")
+        .expect("defined");
+    assert_eq!(to, upto(10, &ten));
+    let walked = walk_all(&mut db, reader(&w).await, &store, to).await;
+    assert_eq!(breach(&walked), None, "the segment in flight is not walked");
+    assert_eq!(checked(&walked), 10);
+    assert_eq!(db.walk_mark().await.expect("mark").through, to);
+}
+
+#[tokio::test]
+async fn the_walk_is_incremental_and_resumes_after_a_restart() {
+    let w = world().await;
+    let store = w.store();
+    let mut db = w.writer().await;
+    let mut journal = Journal::new();
+    let chunk = u64::try_from(fbx_budget::REPLAY_CHUNK).expect("a page");
+    journal.segments(&mut db, &store, chunk + 50, true).await;
+    let to = acknowledged(&mut db, &store).await;
+    let first = Archiver::walk_page(&reader(&w).await, &store, None, to)
+        .await
+        .expect("one page");
+    assert_eq!(first.checked, chunk, "one page of keys a statement");
+    assert!(!first.done);
+    db.note_walk(&WalkMark {
+        through: first.through,
+        breach: None,
+    })
+    .await
+    .expect("noted");
+    let resumed = walk_all(&mut db, reader(&w).await, &store, to).await;
+    assert_eq!(checked(&resumed), 50, "the walk resumes from its mark");
+    assert_eq!(resumed.gets, 50);
+    journal.segments(&mut db, &store, 100, true).await;
+    let to = acknowledged(&mut db, &store).await;
+    let next = walk_all(&mut db, reader(&w).await, &store, to).await;
+    assert_eq!(
+        checked(&next),
+        100,
+        "a later walk reads only the new segments"
+    );
+    assert_eq!(next.gets, 100);
+}
+
+#[tokio::test]
+async fn the_walk_takes_no_lease_and_writes_nothing() {
+    let w = world().await;
+    let store = w.store();
+    let mut db = w.writer().await;
+    let mut journal = Journal::new();
+    journal.segments(&mut db, &store, 20, true).await;
+    let to = acknowledged(&mut db, &store).await;
+    let admin = connect(&w.admin_url).await;
+    let before: (i64, String) = {
+        let row = admin
+            .query_one(
+                "SELECT epoch, expires_at::text FROM lease WHERE id = 1",
+                &[],
+            )
+            .await
+            .expect("the lease row");
+        (row.get(0), row.get(1))
+    };
+    let page = Archiver::walk_page(&reader(&w).await, &store, None, to)
+        .await
+        .expect("a page");
+    assert!(page.done);
+    let row = admin
+        .query_one(
+            "SELECT epoch, expires_at::text FROM lease WHERE id = 1",
+            &[],
+        )
+        .await
+        .expect("the lease row");
+    assert_eq!((row.get::<_, i64>(0), row.get::<_, String>(1)), before);
+    assert_eq!(
+        db.walk_mark().await.expect("mark"),
+        WalkMark {
+            through: None,
+            breach: None
+        },
+        "the walk itself records nothing"
+    );
+    let read_only = reader(&w).await.read_only().await.expect("the setting");
+    assert!(read_only, "the walk's connection is read-only");
 }
