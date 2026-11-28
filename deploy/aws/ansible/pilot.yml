@@ -7,6 +7,7 @@
     aws: "{{ playbook_dir }}/.."
     invites_file: "{{ lookup('env', 'HOME') }}/.config/fbx/pilot-invites"
     smtp_file: "{{ lookup('env', 'HOME') }}/.config/fbx/pilot-ses-smtp.yml"
+    terms_file: "{{ lookup('env', 'HOME') }}/.config/fbx/pilot-launch-terms.json"
   tasks:
     - name: The host's common ground
       ansible.builtin.import_tasks: pilot-common.yml
@@ -86,6 +87,7 @@
         - { src: "{{ aws }}/compose.pilot.yaml", dest: compose.pilot.yaml }
         - { src: "{{ aws }}/compose.pilot-identity.yaml", dest: compose.pilot-identity.yaml }
         - { src: "{{ aws }}/compose.pilot-custody.yaml", dest: compose.pilot-custody.yaml }
+        - { src: "{{ aws }}/compose.pilot-terms.yaml", dest: compose.pilot-terms.yaml }
       notify: Restart the stack
 
     - name: The pilot's site file
@@ -131,9 +133,9 @@
           [Service]
           EnvironmentFile=/opt/fbx/custody.env
           ExecStart=
-          ExecStart=/usr/bin/docker compose -p fbx {{ custody_files }} up -d --no-build --remove-orphans
+          ExecStart=/usr/bin/docker compose -p fbx {{ custody_files }} $FBX_TERMS_COMPOSE up -d --no-build --remove-orphans
           ExecStop=
-          ExecStop=/usr/bin/docker compose -p fbx {{ custody_files }} down
+          ExecStop=/usr/bin/docker compose -p fbx {{ custody_files }} $FBX_TERMS_COMPOSE down
         mode: "0644"
       vars:
         custody_files: "-f compose.yaml -f compose.identity.yaml -f compose.invites.yaml -f compose.cert.yaml -f compose.pilot.yaml -f compose.pilot-identity.yaml -f compose.pilot-custody.yaml"

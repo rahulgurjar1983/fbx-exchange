@@ -65,9 +65,9 @@
           [Service]
           EnvironmentFile=/opt/fbx/custody.env
           ExecStart=
-          ExecStart=/usr/bin/docker compose -p fbx {{ custody_files }} up -d --no-build --remove-orphans
+          ExecStart=/usr/bin/docker compose -p fbx {{ custody_files }} $FBX_TERMS_COMPOSE up -d --no-build --remove-orphans
           ExecStop=
-          ExecStop=/usr/bin/docker compose -p fbx {{ custody_files }} down
+          ExecStop=/usr/bin/docker compose -p fbx {{ custody_files }} $FBX_TERMS_COMPOSE down
         mode: "0644"
       vars:
         custody_files: "-f compose.yaml -f compose.identity.yaml -f compose.invites.yaml -f compose.cert.yaml -f compose.pilot.yaml -f compose.pilot-identity.yaml -f compose.pilot-custody.yaml"
