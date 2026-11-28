@@ -22,10 +22,11 @@
 //!   `RECORD_RETENTION` (2555 days); any other value stops the start before anything connects.
 //!   Elsewhere each one is locked for these days after the later of its last record and the put
 //!   (spec 1n, "Retention per phase").
-//! - Optional: `FBX_ARCHIVE_EXPIRY_DAYS`, the days after which the bucket's lifecycle expires an
-//!   object (certification: 2). A segment missing past them, counted to the next 00:00 UTC, is
-//!   expired, not a breach (plan 1j section 4.2). Production refuses it before anything
-//!   connects; unset, every missing segment is a breach.
+//! - `FBX_ARCHIVE_EXPIRY_DAYS`, the days after which the bucket's lifecycle expires an object
+//!   (certification: `test_expiry_days` in `deploy/aws/terraform/pilot/stack.tf`; the local stacks
+//!   pass 2). A segment missing past them, counted to the next 00:00 UTC, is expired, not a
+//!   breach (plan 1j section 4.2). Every phase but production needs it, and production refuses
+//!   it, both before anything connects; in production every missing segment is a breach.
 //! - `FBX_LISTEN`: the address to serve on. It must be a loopback address: the API is plain
 //!   HTTP and a front on the same machine terminates TLS (spec 1 part 2, Transport). Serve
 //!   mode prints one `listening <SETTING> <address>` line per listener once every bind has
