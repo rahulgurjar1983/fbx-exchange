@@ -184,6 +184,17 @@ the whole journal (with production's 2,557-day retention, a whole walk would out
 start whose row names a breach refuses to start, naming the key, as a start that found it would
 today.
 
+**A recovery cut moves the mark back (review round 1, finding A).** `fbx-recover-at` deletes the
+segment rows past its cut, so a mark past the cut names segments that no longer exist, and the
+walk would skip the new generation's segments up to the old mark. In the same transaction as
+its deletes, recover-at sets a mark past the cut to the segment ending at the cut (the walk had
+checked it, as it lies before the old mark), or to the start when no row ends there. It keeps a
+recorded breach. Chosen over "a mark of another generation means walk from the start": a mark
+of the old generation at or below the cut is still right, and recover-at is the one place that
+deletes rows, so it keeps the row that depends on them in the same transaction.
+`a_recovery_below_the_walk_mark_walks_every_segment_of_the_new_generation` (fbx-api
+`recover_at`) goes red without it.
+
 - Equal bytes and adequate retention: fine.
 - **Missing, past the bucket's expiry**: expired, counted, not a breach. Expiry is the
   lifecycle's, not the lock's: `FBX_ARCHIVE_EXPIRY_DAYS` (certification: 2, as `stack.tf`; unset in
