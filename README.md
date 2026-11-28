@@ -476,6 +476,7 @@ each test binary and how many tests passed.
 | Format, lints and docs | `cargo fmt --all --check && cargo clippy --workspace --all-targets --locked -- -D warnings && cargo doc --workspace --no-deps --locked` | exit 0 |
 | Every Rust test, with the test PostgreSQL and MinIO | `env=$(check/test_env.sh) && eval "$env"`, then `cargo test --workspace --locked > test.log 2>&1 && python3 check/test_inventory.py test.log` | `PASS`: no test failed, ignored or filtered out, and every binary reported |
 | The recovery test fixture `fbx-recover-at` (spec 1y), with the test PostgreSQL and MinIO | `env=$(check/test_env.sh) && eval "$env"`, then `cargo test -p fbx-api --features test-util --locked --test recover_at && cargo test -p fbx-api --features test-util --locked --lib recover_at` | exit 0 |
+| A bounded start and the background archive walk (plan 1j slice 1), with the test PostgreSQL and MinIO | `env=$(check/test_env.sh) && eval "$env"`, then `cargo test -p fbx-io --locked --test bounded_start -- --nocapture` | exit 0; each `PROBE` line shows `bucket_gets=2` and the same `statements` at 10, 1,000 and 5,000 segments |
 | The verifier's passes and hourly audit, with the test PostgreSQL and MinIO | `env=$(check/test_env.sh) && eval "$env"`, then `cargo test -p fbx-verifier --locked` | exit 0 |
 | Every test drops its database | `check/test_db_leftovers.sh <postgres container>` | `PASS` |
 | Seal speed | `cargo run --release --locked -p fbx-core --example seal_speed` | exit 0 |
