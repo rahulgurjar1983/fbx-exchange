@@ -909,7 +909,15 @@ def next_account(page):
 PASSWORD_CHANGED = "your password is changed"
 PASSWORDS_DIFFER = "The two new passwords are not the same; type the same new password twice."
 PASSWORD_REFRESH = "To change your password, sign in again: a password change needs a sign-in from the last few minutes."
+PASSWORD_UNKNOWN = "The answer was lost, so the change may have gone through. When you next sign in, try the new password first, then the old one."
+PASSWORD_CHANGED_BUT = "your password is changed, but Trading could not open: "
 SETTINGS_SUBMIT = re.compile(r".*/auth/self-service/settings\?flow=.*")
+SETTINGS_START = re.compile(r".*/auth/self-service/settings/browser$")
+MARKETS = re.compile(r".*/v1/markets$")
+
+
+def password_fields(page):
+    return [page.get_by_label(name, exact=True).input_value() for name in ("New password", "Repeat the new password")]
 
 
 def enrolled_account(page):
@@ -985,6 +993,19 @@ def password_change(run):
         fail("two different new passwords were sent to Kratos")
     passed("password_change_refuses_two_different_new_passwords_before_any_request: the page says so and sends no settings submission")
 
+    typed = secrets.token_urlsafe(18)
+    page.route(SETTINGS_START, lambda route: route.abort())
+    start = len(run.requests)
+    password_form(page, typed, typed)
+    expect(status_line(page)).to_have_text("the exchange is not answering; try again shortly")
+    expect(page.get_by_role("alert")).to_have_text("")
+    page.unroute(SETTINGS_START)
+    if password_fields(page) != [typed, typed]:
+        fail("a flow that could not start cleared the typed passwords")
+    if settings_posts(run, start):
+        fail("a password change whose flow could not start was submitted")
+    passed("password_change_clears_an_earlier_alert_and_keeps_the_fields_when_the_flow_cannot_start: the mismatch alert is gone, the outage words show, both fields keep what was typed, and nothing is submitted")
+
     for weak, words in (("abc", "at least 8 characters"), (email, "too similar")):
         start = len(run.requests)
         password_form(page, weak, weak)
@@ -1002,15 +1023,37 @@ def password_change(run):
     heading(page, "Change password")
     passed("password_change_shows_a_429_as_too_many_requests: the screen stays and says to wait")
 
+    def lose(route):
+        route.fetch()
+        route.abort()
+
+    lost = secrets.token_urlsafe(18)
+    page.route(SETTINGS_SUBMIT, lose)
+    start = len(run.requests)
+    password_form(page, lost, lost)
+    expect(page.get_by_role("alert")).to_have_text(PASSWORD_UNKNOWN)
+    page.unroute(SETTINGS_SUBMIT)
+    if password_fields(page) != ["", ""]:
+        fail("after a lost answer to a password change the typed passwords stay in the form")
+    if len(settings_posts(run, start)) != 1:
+        fail("a password change whose answer was lost was not sent exactly once")
+    passed("password_change_with_a_lost_answer_says_the_change_may_have_gone_through: the submission reached Kratos, its answer was dropped, the fields are empty and the alert says to try the new password first, then the old one")
+
+    page.route(MARKETS, lambda route: route.fulfill(status=503, headers={"Cache-Control": "no-store"}, json={"code": "unavailable", "message": "the exchange is not answering"}))
     start = len(run.requests)
     password_form(page, new, new)
-    heading(page, "Trading")
-    expect(status_line(page)).to_contain_text(PASSWORD_CHANGED)
+    expect(status_line(page)).to_have_text(PASSWORD_CHANGED_BUT + "the exchange is not answering; try again shortly")
+    page.unroute(MARKETS)
+    if password_fields(page) != ["", ""]:
+        fail("after a password change the typed passwords stay in the form")
     if len(settings_posts(run, start)) != 1:
         fail("a password change was not sent exactly once")
+    write(page, page.get_by_role("button", name="Back to trading"))
+    heading(page, "Trading")
+    passed("password_change_that_cannot_reopen_trading_says_both_facts: with /v1/markets answering 503 the fields are empty and the status says the password is changed and why Trading could not open; Back to trading opens it")
     if other.request.get("/v1/session").status != 200:
         fail("another session of the identity ended at the password change, which kratos.yml does not configure")
-    passed("password_change_with_a_fresh_session_changes_the_password: the page says so, goes back to Trading, and the identity's other session stays signed in (no revoke_active_sessions hook in kratos.yml)")
+    passed("password_change_with_a_fresh_session_changes_the_password: the new password is set and the identity's other session stays signed in (no revoke_active_sessions hook in kratos.yml)")
 
     page.get_by_role("button", name="Sign out").click()
     heading(page, "Sign in")
@@ -1019,7 +1062,7 @@ def password_change(run):
     page.get_by_label("Password").fill(new)
     page.get_by_role("button", name="Sign in").click()
     step = second_factor(page, secret, step)
-    kept_out(run, page, (password, new))
+    kept_out(run, page, (password, lost, new))
     passed("password_change_replaces_the_old_password: the old one is refused, the new one and TOTP sign in, and no password reached a URL, the console or browser storage")
     ctx.close()
     return {"ctx": other_ctx, "page": other, "email": email, "password": new, "secret": secret, "step": step,
