@@ -34,6 +34,8 @@ OUTSIDE_PORTS = {22, 80, 443}
 PILOT_ACCOUNT = "688090942172"
 CUSTODY_GROUP = "fbx-pilot-cert-custody"
 CUSTODY_PORT = 9443
+CUSTODY_PROFILE = f"arn:aws:iam::{PILOT_ACCOUNT}:instance-profile/{CUSTODY_GROUP}"
+CERT_TF = ROOT / "deploy" / "pilot-cert" / "tf.sh"
 CODE_WAIT_S = 120
 FILL_WAIT_S = 60
 EXPIRY_WAIT_S = 150
@@ -176,10 +178,41 @@ def rule_problems(groups, custody_id=None):
     return problems
 
 
-def bounds_problems(instance, groups, custody, ss_output, docker_output):
+def carrier_problems(carriers, vpc):
+    if carriers is None:
+        return [f"the interfaces that carry {CUSTODY_GROUP} were not read"]
+    state = (carriers.get("state") or {}).get("cert_custody_instance_id", {}).get("value")
+    if not isinstance(state, str) or not re.fullmatch(r"i-[0-9a-f]{17}", state):
+        return [f"the custody state names no cert_custody_instance_id ({state!r}), so no instance may carry {CUSTODY_GROUP}"]
+    interfaces = (carriers.get("interfaces") or {}).get("NetworkInterfaces", [])
+    hosts = {h.get("InstanceId"): h for r in (carriers.get("instances") or {}).get("Reservations", []) for h in r.get("Instances", [])}
+    problems = []
+    if len(interfaces) != 1:
+        held = [(n.get("NetworkInterfaceId"), (n.get("Attachment") or {}).get("InstanceId")) for n in interfaces]
+        problems.append(f"{len(interfaces)} interfaces carry {CUSTODY_GROUP} {held}, not one on the custody instance {state}")
+    for n in interfaces:
+        attachment = n.get("Attachment") or {}
+        on = attachment.get("InstanceId")
+        if n.get("RequesterManaged") is not False or n.get("InterfaceType") != "interface" or n.get("Status") != "in-use" \
+                or attachment.get("Status") != "attached" or attachment.get("InstanceOwnerId") != PILOT_ACCOUNT or n.get("VpcId") != vpc or on != state:
+            problems.append(f"the interface {n.get('NetworkInterfaceId')} carries {CUSTODY_GROUP} on {on}, not attached to the custody instance {state} in {vpc}")
+            continue
+        host = hosts.get(on, {})
+        name = {t.get("Key"): t.get("Value") for t in host.get("Tags", [])}.get("Name")
+        profile = (host.get("IamInstanceProfile") or {}).get("Arn")
+        status = (host.get("State") or {}).get("Name")
+        if name != CUSTODY_GROUP or profile != CUSTODY_PROFILE or host.get("VpcId") != vpc or status in (None, "shutting-down", "terminated"):
+            problems.append(f"{on}, which carries {CUSTODY_GROUP}, is not the custody instance: Name {name!r}, profile {profile!r}, "
+                            f"VPC {host.get('VpcId')!r}, state {status!r}")
+    return problems
+
+
+def bounds_problems(instance, groups, custody, carriers, ss_output, docker_output):
     custody_id, problems = custody_group(custody, instance.get("vpc"))
     problems += rule_problems(groups, custody_id)
     custody_open = any(planned_custody_rule(rule, custody_id) for group in groups.get("SecurityGroups", []) for rule in group.get("IpPermissions", []))
+    if custody_open:
+        problems += carrier_problems(carriers, instance.get("vpc"))
     extra = {}
     for host, port in addresses_outside_loopback(ss_output) | docker_addresses_outside_loopback(docker_output):
         if port in OUTSIDE_PORTS or (port == CUSTODY_PORT and custody_open and host == instance.get("ip")):
@@ -207,6 +240,12 @@ class Pilot:
         r = subprocess.run(["bash", str(AWS / "pilot-tf.sh"), *args], capture_output=True, text=True, timeout=600, check=False)
         if r.returncode != 0:
             sys.exit(f"FAIL: pilot-tf.sh {' '.join(args)} exited {r.returncode}")
+        return r.stdout
+
+    def cert_tf(self, *args):
+        r = subprocess.run(["bash", str(CERT_TF), *args], capture_output=True, text=True, timeout=600, check=False)
+        if r.returncode != 0:
+            sys.exit(f"FAIL: deploy/pilot-cert/tf.sh {' '.join(args)} exited {r.returncode}")
         return r.stdout
 
     def ssh(self, command, check=True):
@@ -609,8 +648,17 @@ def smoke(pilot, run, phase, lifespan, skip_cleanup):
         groups = json.loads(pilot.aws("ec2", "describe-security-groups", "--region", "us-east-1", "--group-ids", *instance["groups"], "--output", "json"))
         custody = json.loads(pilot.aws("ec2", "describe-security-groups", "--region", "us-east-1", "--filters", f"Name=group-name,Values={CUSTODY_GROUP}",
                                        f"Name=vpc-id,Values={instance['vpc']}", f"Name=owner-id,Values={PILOT_ACCOUNT}", "--output", "json"))
+        custody_id, _ = custody_group(custody, instance["vpc"])
+        carriers = None
+        if custody_id is not None:
+            interfaces = json.loads(pilot.aws("ec2", "describe-network-interfaces", "--region", "us-east-1", "--filters", f"Name=group-id,Values={custody_id}",
+                                              "--output", "json"))
+            on = sorted({(n.get("Attachment") or {}).get("InstanceId") for n in interfaces.get("NetworkInterfaces", [])} - {None})
+            hosts = json.loads(pilot.aws("ec2", "describe-instances", "--region", "us-east-1", "--instance-ids", *on, "--output", "json")) if on else {}
+            carriers = {"interfaces": interfaces, "instances": hosts, "state": json.loads(pilot.cert_tf("output", "-json") or "{}")}
         check("5.7", "live_bounds_match_the_plan",
-              bounds_problems(instance, groups, custody, pilot.ssh("sudo -n ss -tlnH").stdout, pilot.ssh("sudo -n docker ps --format '{{.Ports}}'").stdout))
+              bounds_problems(instance, groups, custody, carriers, pilot.ssh("sudo -n ss -tlnH").stdout,
+                              pilot.ssh("sudo -n docker ps --format '{{.Ports}}'").stdout))
 
         problems = []
         if all("client" in u for u in users.values()):
