@@ -538,6 +538,9 @@ production rebuild is its own slice. Draft 3's slices 1 and 2 are swapped; its 7
 | 8 | Tier 1: the database moved, the standby host, the traffic move (EIP or NLB, decision 3, on T1-D2 and T1-D5's numbers), Caddy's certificate on both, warm restore on the standby host if C4m needs it | 1 | A, up to 4 | C16, T1 drills | decisions 10.1, items 3 and 4; 1-7; best at a relaunch (plan 1zb's W10 wipe), so no live data moves |
 | 9 | The runbook: each drill as a recorded operator step with its pass line | all | C, 1 | the drills | 1-8 as built |
 
+Slice 1 must not be deployed to the pilot without slice 3 (the page keeps a pending order and its
+client_id on every unknown outcome).
+
 **Wrong builds the slices must refuse:**
 
 - A health check, load balancer or operator that decides who writes (rule 1).
