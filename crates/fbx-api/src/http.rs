@@ -2401,8 +2401,8 @@ async fn no_store(request: axum::extract::Request, next: axum::middleware::Next)
 fn gate_state(gate: Gate, now: Duration, beat: Duration, lease_until: Duration) -> Serving {
     match gate {
         Gate::Stopped => Serving::Stopped,
+        Gate::Outage | Gate::Open if now >= lease_until => Serving::Stopped,
         Gate::Outage => Serving::Paused,
-        Gate::Open if now >= lease_until => Serving::Stopped,
         Gate::Open if now.saturating_sub(beat) > WEDGED => Serving::Paused,
         Gate::Open => Serving::Serving,
     }
@@ -4433,7 +4433,7 @@ impl ApiError {
     fn down(why: Unavailable, message: impl Into<String>) -> Self {
         Self {
             unavailable: Some(why),
-            ..Self::new(StatusCode::SERVICE_UNAVAILABLE, why.code(), message)
+            ..Self::new(Unavailable::STATUS, why.code(), message)
         }
     }
 
@@ -5275,7 +5275,7 @@ async fn backup_position(State(st): Shared) -> Response {
         header::CACHE_CONTROL,
         axum::http::HeaderValue::from_static("no-store"),
     );
-    if response.status() == StatusCode::SERVICE_UNAVAILABLE {
+    if response.status() == Unavailable::STATUS {
         response.headers_mut().insert(
             header::RETRY_AFTER,
             axum::http::HeaderValue::from(fbx_budget::RETRY_AFTER.as_secs()),

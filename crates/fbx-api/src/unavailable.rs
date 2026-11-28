@@ -28,6 +28,10 @@ pub enum Unavailable {
     Opening,
     /// A custody read or write in a records outage.
     Records,
+    /// No verified backup position is known yet.
+    Backup,
+    /// No reference price is known (the internal `reference_price`).
+    Price,
 }
 
 /// What the sender of a refused request may assume (plan 1zg section 5.4, "Which answers mean
@@ -53,6 +57,24 @@ impl Outcome {
 }
 
 impl Unavailable {
+    /// The status of every answer this type makes.
+    pub const STATUS: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
+
+    /// Every reason, so a test can answer each.
+    pub const ALL: [Self; 11] = [
+        Self::Stopped,
+        Self::Unavailable,
+        Self::Clock,
+        Self::RecordsUnavailable,
+        Self::RecordsUnavailablePending,
+        Self::Resuming,
+        Self::Paused,
+        Self::Opening,
+        Self::Records,
+        Self::Backup,
+        Self::Price,
+    ];
+
     /// The answer's `code` field.
     #[must_use]
     pub const fn code(self) -> &'static str {
@@ -66,6 +88,8 @@ impl Unavailable {
             Self::Paused => "paused",
             Self::Opening => "opening",
             Self::Records => "records",
+            Self::Backup => "backup",
+            Self::Price => "price",
         }
     }
 
@@ -73,9 +97,12 @@ impl Unavailable {
     #[must_use]
     pub const fn retry_after(self) -> Duration {
         match self {
-            Self::Stopped | Self::Unavailable | Self::Resuming | Self::Opening => {
-                fbx_budget::RETRY_AFTER
-            }
+            Self::Stopped
+            | Self::Unavailable
+            | Self::Resuming
+            | Self::Opening
+            | Self::Backup
+            | Self::Price => fbx_budget::RETRY_AFTER,
             Self::Clock
             | Self::RecordsUnavailable
             | Self::RecordsUnavailablePending
@@ -95,7 +122,9 @@ impl Unavailable {
             | Self::Unavailable
             | Self::RecordsUnavailablePending
             | Self::Opening
-            | Self::Records => Outcome::Unknown,
+            | Self::Records
+            | Self::Backup
+            | Self::Price => Outcome::Unknown,
         }
     }
 
@@ -106,11 +135,18 @@ impl Unavailable {
             .insert(header::RETRY_AFTER, seconds(self.retry_after()));
     }
 
+    /// The internal listeners' 503 body: `code` and `outcome`; their `Retry-After` is
+    /// [`fbx_budget::RETRY_AFTER`], which each internal reason asks for.
+    #[must_use]
+    pub fn body(self) -> serde_json::Value {
+        serde_json::json!({"code": self.code(), "outcome": self.outcome().name()})
+    }
+
     /// A 503 with only `code`, `message` and `outcome`, for routes that carry no watermark.
     #[must_use]
     pub fn answer(self, message: &str) -> Response {
         let mut response = (
-            StatusCode::SERVICE_UNAVAILABLE,
+            Self::STATUS,
             axum::Json(serde_json::json!({
                 "code": self.code(),
                 "message": message,

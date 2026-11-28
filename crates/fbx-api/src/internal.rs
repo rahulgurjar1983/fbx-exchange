@@ -752,8 +752,8 @@ async fn reference_price(
             axum::Json(crate::internal_protocol::reference_price_answer(price, age)),
         ),
         Ok(None) => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            axum::Json(json!({"code": "price"})),
+            crate::unavailable::Unavailable::STATUS,
+            axum::Json(crate::unavailable::Unavailable::Price.body()),
         ),
         Err(error) => failed(&error),
     }
