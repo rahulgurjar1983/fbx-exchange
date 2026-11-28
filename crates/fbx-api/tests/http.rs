@@ -18427,7 +18427,11 @@ async fn the_archive_walk_runs_at_start_and_again_at_midnight_utc_on_the_service
         "the start's walk compares every seeded segment: {first}"
     );
     let to_midnight = until_midnight(start);
-    clock.advance(to_midnight - Duration::from_millis(1));
+    clock.advance(
+        to_midnight
+            .checked_sub(Duration::from_millis(1))
+            .expect("a millisecond before midnight"),
+    );
     let early = tokio::time::timeout(Duration::from_millis(500), lines.recv()).await;
     assert!(
         early.is_err(),
