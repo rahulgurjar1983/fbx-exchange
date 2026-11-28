@@ -111,10 +111,10 @@ impl std::fmt::Display for ExpiryRefused {
 
 impl std::error::Error for ExpiryRefused {}
 
-/// The bucket's expiry `value` (`FBX_ARCHIVE_EXPIRY_DAYS`, unset as `None`) gives in
-/// `environment`: after it, counted to the next 00:00 UTC, a missing segment is expired, not a
-/// breach (plan 1j section 4.2). Certification names its bucket's lifecycle expiry; production
-/// sets none.
+/// The bucket's expiry `value` (`FBX_ARCHIVE_EXPIRY_DAYS`, unset as `None`) gives in `environment`.
+///
+/// After it, counted to the next 00:00 UTC, a missing segment is expired, not a breach (plan 1j
+/// section 4.2). Certification names its bucket's lifecycle expiry; production sets none.
 ///
 /// # Errors
 ///

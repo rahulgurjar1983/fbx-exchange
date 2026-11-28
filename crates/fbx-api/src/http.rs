@@ -2245,9 +2245,11 @@ impl App {
             })
     }
 
-    /// The background archive walk (plan 1j section 4.2). Each walk connects a read-only,
-    /// lease-free reader to `journal_url`, reads the walk's recorded mark and asks the service
-    /// loop for the writer's acknowledged point, then compares every segment between them with
+    /// The background archive walk (plan 1j section 4.2).
+    ///
+    /// Each walk connects a read-only, lease-free reader to `journal_url`, reads the walk's
+    /// recorded mark and asks the service loop for the writer's acknowledged point, then
+    /// compares every segment between them with
     /// `store`, a page of `REPLAY_CHUNK` keys at a time, never the segment in flight. Only each
     /// page's verdict goes through the service loop, which records it under the lease, so no
     /// bucket read holds up a request or a seal. It walks once at once, then at each 00:00 UTC

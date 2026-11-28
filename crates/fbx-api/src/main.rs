@@ -450,7 +450,12 @@ fn listener_settings(public: SocketAddr) -> Result<ListenerSettings, String> {
     Ok(ListenerSettings { roles, tls })
 }
 
+fn report_line(line: &str) {
+    eprintln!("{line}");
+}
+
 impl Settings {
+    #[expect(clippy::too_many_lines, reason = "one statement for each setting")]
     fn from_env() -> Result<Self, String> {
         let journal_url = required("FBX_JOURNAL_URL")?;
         let keys_url = required("FBX_KEYS_URL")?;
@@ -1429,9 +1434,7 @@ async fn run() -> Result<ExitCode, String> {
         },
     )
     .await?;
-    let walk = app.archive_walk(s.journal_url.clone(), walk_store, walk_clock, |line| {
-        eprintln!("{line}");
-    });
+    let walk = app.archive_walk(s.journal_url.clone(), walk_store, walk_clock, report_line);
     let kratos = s.kratos.map(|(kratos, _)| (kratos, s.registration_invites));
     serve(kratos, s.listeners, listeners, app, watched, walk)
         .await
