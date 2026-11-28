@@ -21,7 +21,23 @@
     faucet_used: "the faucet was already claimed today",
     faucet_empty: "The faucet is empty; ask the operator.",
     outcome_pending: "a batch outcome is pending; try again in a moment",
+    price_range: "the price is outside the market's allowed range",
+    value_too_large: "the order's value (price times size) is above the market's limit",
+    frozen: "your account is frozen; contact the operator",
+    client_id: "this order number was already used for another request",
+    clock: "orders paused: the clock is not trusted; cancels still work",
+    insufficient: "not enough balance",
+    limit: "it is over a limit for today (UTC)",
+    mainnet_unavailable: "this exchange does not take this request yet",
+    not_enrolled: "your account is not enrolled on this exchange yet; ask the operator",
+    paused: "this is paused by the exchange; try later",
+    rail_closing: "a deposit and withdrawal route is closing, so orders are not taken",
+    state: "the request no longer applies: the order or withdrawal has moved on",
+    withdrawal: "there is no such withdrawal",
   };
+  const ORDER_REFUSED = "the exchange refused the request";
+  const INVITATION = "Sign-up is by invitation, and this address cannot sign up. Check that you typed the exact address you were invited with.";
+  const TOTP_ISSUER = "FBX";
   const UNAVAILABLE = {
     records_unavailable: "trading paused: records unavailable",
     clock: "orders paused: the clock is not trusted; cancels still work",
@@ -78,7 +94,15 @@
     client_id: "This request clashed with an earlier one; start again.",
     rail: "This withdrawal route is closed.",
     rate: "Too many withdrawal requests; wait a minute.",
+    cursor: "The withdrawal list could not be read from that point; reload the page.",
+    expect_account: "This request was made for another account; sign in again.",
+    mainnet_unavailable: "Withdrawals are not open on this exchange.",
+    not_enrolled: "Your account is not enrolled for withdrawals yet; tell the operator.",
+    rail_closing: "This withdrawal route is closing.",
+    state: "Too late: the withdrawal is already being sent.",
+    withdrawal: "There is no such withdrawal.",
   };
+  const FUNDS_REFUSED = "The exchange refused this request.";
   const BECH32 = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
   const BASE58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 
@@ -116,6 +140,7 @@
       timer: null,
       keysTimer: null,
       interval: 1000,
+      sealMs: 1000,
       polling: false,
       writing: false,
       leaving: false,
@@ -125,6 +150,11 @@
 
   const wordFor = (table, code) => (Object.hasOwn(table, code) ? table[code] : String(code));
   const utcNow = () => new Date().toISOString().slice(11, 19);
+  const refusals = {
+    order: (code) => (Object.hasOwn(REJECTS, code) ? REJECTS[code] : ORDER_REFUSED),
+    funds: (code) => (Object.hasOwn(W_REFUSALS, code) ? W_REFUSALS[code] : FUNDS_REFUSED),
+  };
+  window.fbxRefusals = refusals;
 
   function el(tag, attrs, ...children) {
     const node = document.createElement(tag);
@@ -322,7 +352,7 @@
     screen("Sign up",
       el("aside", { role: "note", "aria-label": "Before you sign up" },
         el("p", { text: "Your sign-in details are kept apart from the trading records and cannot be rebuilt from them." }),
-        el("p", { text: "If you lose your password, the operator resets it and you keep your account." }),
+        el("p", { text: "If you lose your password, the operator sets a new one and tells you by phone, and you keep your account; the page cannot change a password." }),
         el("p", { text: "If you lose your authenticator after your account opens, you can only get a new account." }),
         el("p", { text: "If you ask for a fresh account instead, the old account and its faucet balance are lost." }),
         el("p", { text: "A session lasts 24 hours; then you sign in again." })),
@@ -341,6 +371,7 @@
       const r = await kratos("POST", `/self-service/registration?flow=${flow.data.id}`,
         { method: "password", traits: { email }, password, csrf_token: csrfOf(flow.data) });
       if (r.status === 400) return showAlert(messages(r.data));
+      if (r.status === 403 && r.data && r.data.code === "invite") return showAlert([INVITATION]);
       if (r.status !== 200) return unreachable();
       s.email = email;
       const next = ((r.data && r.data.continue_with) || []).find((c) => c.action === "show_verification_ui");
@@ -498,8 +529,12 @@
     const secret = node && node.attributes.text && node.attributes.text.text;
     if (typeof secret !== "string") return enterTrading();
     const id = flow.data.id;
+    const traits = (flow.data.identity && flow.data.identity.traits) || {};
+    const account = typeof traits.email === "string" ? traits.email : "";
+    const uri = `otpauth://totp/${encodeURIComponent(TOTP_ISSUER)}:${encodeURIComponent(account)}?secret=${encodeURIComponent(secret)}&issuer=${encodeURIComponent(TOTP_ISSUER)}`;
     screen("Second factor",
-      el("p", { text: "Add this key to your authenticator app, then enter the code it shows." }),
+      el("p", { text: "Scan this QR code with your authenticator app, or type the key below into it; then enter the code it shows." }),
+      qrCode(uri, "Authenticator key as a QR image", "The QR code could not be drawn; type the key instead."),
       el("p", {}, el("code", { "aria-label": "Authenticator secret", text: secret })),
       form(() => enrol(id), field("Code", "code", "text", { inputmode: "numeric", autocomplete: "one-time-code", required: "" }),
         alertBox(), el("button", { type: "submit", text: "Enrol" })));
@@ -578,7 +613,8 @@
       const m = await startRead("/v1/markets");
       if (m.status !== 200) return say(errorText(m));
       s.market = m.data;
-      s.interval = Math.max(1000, Number(m.data.seal_interval_ms) || 1000);
+      s.sealMs = Number(m.data.seal_interval_ms) || 1000;
+      s.interval = Math.max(1000, s.sealMs);
     } catch (e) {
       return unreachable();
     }
@@ -610,7 +646,7 @@
   }
 
   function seconds(ms) {
-    const n = Math.round(ms / 1000);
+    const n = ms / 1000;
     return n === 1 ? "1 second" : `${n} seconds`;
   }
 
@@ -624,7 +660,7 @@
     const sideSelect = el("select", { id: "side", name: "side" }, el("option", { value: "buy", text: "buy" }), el("option", { value: "sell", text: "sell" }));
     const tifSelect = el("select", { id: "tif", name: "tif" }, el("option", { value: "GTC", text: "GTC" }), el("option", { value: "IOC", text: "IOC" }));
     screen("Trading",
-      el("p", { text: `${m.market}: tick ${m.tick} USDT, lot ${m.lot} BTC, fee ${point(String(m.taker_fee_micros), 6)} USDT per fill, a seal every ${seconds(s.interval)}.` }),
+      el("p", { text: `${m.market}: tick ${m.tick} USDT, lot ${m.lot} BTC, fee ${point(String(m.taker_fee_micros), 6)} USDT per fill, a seal every ${seconds(s.sealMs)}.` }),
       el("h3", { text: "Balances" }), balances,
       el("p", { id: "balance-freshness", "aria-label": "Balance freshness" }),
       el("button", { type: "button", text: "Claim faucet", on: { click: () => once(faucet) } }),
@@ -907,7 +943,7 @@
         el("p", {}, el("code", { "aria-label": "Your deposit address", text: address })),
         el("p", {}, el("button", { type: "button", text: "Copy address", on: { click: (e) => copyAddress(e.currentTarget, address) } })),
         el("p", { id: "copy-result" }),
-        qrCode(address),
+        qrCode(address, "QR code of your deposit address", "The QR code could not be drawn; copy the address instead."),
         el("p", { text: "Credited after the network confirms it. The time varies; it can take an hour or more." }));
       return;
     }
@@ -945,15 +981,15 @@
     return node;
   }
 
-  function qrCode(text) {
-    if (typeof qrcode !== "function") return el("p", { text: "The QR code could not be drawn; copy the address instead." });
+  function qrCode(text, label, missing) {
+    if (typeof qrcode !== "function") return el("p", { text: missing });
     const q = qrcode(0, "M");
     q.addData(text, "Byte");
     q.make();
     const n = q.getModuleCount();
     const size = (n + 2 * QR_MARGIN) * QR_CELL;
     const svg = document.createElementNS(SVG, "svg");
-    for (const [k, v] of [["width", size], ["height", size], ["viewBox", `0 0 ${size} ${size}`], ["role", "img"], ["aria-label", "QR code of your deposit address"]]) {
+    for (const [k, v] of [["width", size], ["height", size], ["viewBox", `0 0 ${size} ${size}`], ["role", "img"], ["aria-label", label]]) {
       svg.setAttribute(k, String(v));
     }
     svg.append(rect(0, 0, size, "#ffffff"));
@@ -1463,7 +1499,7 @@
     if (r.status === 401 || (r.status === 409 && code === "account")) return sessionEnded();
     if (r.status === 403 && code === "aal") return stepUp();
     const words = r.status === 429 ? W_REFUSALS.rate
-      : typeof code === "string" ? wordFor(W_REFUSALS, code) : errorText(r);
+      : typeof code === "string" ? refusals.funds(code) : errorText(r);
     if (first && r.status >= 400 && r.status < 500 && r.status !== 429) {
       if (!clearIntent(mine.account, intent.client_id)) return showIntent(f, words);
       f.w = formView(words, intent);
@@ -1675,7 +1711,7 @@
       case "order_accepted":
         return `Order accepted: order ${e.position.seq}, ${b.side} ${size(b.lots)} BTC at ${price(b.price)} USDT, ${b.tif}`;
       case "order_rejected":
-        return `Order rejected: ${b.side} ${size(b.lots)} BTC at ${price(b.price)} USDT: ${REJECTS[b.reason] || b.reason}`;
+        return `Order rejected: ${b.side} ${size(b.lots)} BTC at ${price(b.price)} USDT: ${refusals.order(b.reason)}`;
       case "order_cancelled":
         return `Order ${b.order} cancelled`;
       case "order_modified":
@@ -1689,7 +1725,7 @@
       case "request_queued":
         return `A ${b.request} of order ${b.order} queued until the batch outcome`;
       case "request_refused":
-        return `A queued ${b.request} of order ${b.order} was refused: ${REJECTS[b.reason] || b.reason}`;
+        return `A queued ${b.request} of order ${b.order} was refused: ${refusals.order(b.reason)}`;
       case "cancel_all":
         return `Cancel all: ${(b.cancelled || []).length} cancelled, ${(b.queued || []).length} queued`;
       case "balance":
@@ -1712,7 +1748,7 @@
 
   function outcomeOf(e) {
     if (e.kind === "order_accepted") return `accepted as order ${e.position.seq}`;
-    return `rejected: ${REJECTS[e.body.reason] || e.body.reason}`;
+    return `rejected: ${refusals.order(e.body.reason)}`;
   }
 
   function resolvePending() {
@@ -1727,7 +1763,7 @@
   function errorText(r) {
     const code = r.data && r.data.code;
     if (r.status === 503) return UNAVAILABLE[code] || UNAVAILABLE.unavailable;
-    if (r.status === 409) return REJECTS[code] || "the exchange refused the request";
+    if (r.status === 409) return refusals.order(code);
     if (r.status === 429) return "too many requests; wait a moment";
     if (r.status === 401) return "your session ended; sign in again";
     return "the request was refused";
@@ -1771,7 +1807,7 @@
     }
     s.pending.delete(id);
     if (r.status === 200 && r.data.reply === "accepted") say(`accepted as order ${r.data.order}`);
-    else if (r.status === 409) say(`rejected: ${REJECTS[r.data.code] || r.data.code}`);
+    else if (r.status === 409) say(`rejected: ${refusals.order(r.data && r.data.code)}`);
     else return afterWriteError(r);
     await refresh();
   }
@@ -1919,7 +1955,7 @@
     }
     if (r.status === 200 && r.data.reply === "queued") say("cancel queued: it applies after this batch's outcome, unless the outcome fills the order");
     else if (r.status === 200) say(`order ${order} cancelled`);
-    else if (r.status === 409) say(`not cancelled: ${REJECTS[r.data.code] || r.data.code}`);
+    else if (r.status === 409) say(`not cancelled: ${refusals.order(r.data && r.data.code)}`);
     else return afterWriteError(r);
     await refresh();
   }
@@ -1942,7 +1978,7 @@
       return refresh();
     }
     if (r.status === 200) say("faucet claimed");
-    else if (r.status === 409) say(REJECTS[r.data.code] || "the faucet refused");
+    else if (r.status === 409) say(refusals.order(r.data && r.data.code));
     else return afterWriteError(r);
     await refresh();
   }

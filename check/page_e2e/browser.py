@@ -285,7 +285,7 @@ def heading(page, name):
 
 DISCLOSURE = [
     "Your sign-in details are kept apart from the trading records and cannot be rebuilt from them.",
-    "If you lose your password, the operator resets it and you keep your account.",
+    "If you lose your password, the operator sets a new one and tells you by phone, and you keep your account; the page cannot change a password.",
     "If you lose your authenticator after your account opens, you can only get a new account.",
     "If you ask for a fresh account instead, the old account and its faucet balance are lost.",
     "A session lasts 24 hours; then you sign in again.",
@@ -412,13 +412,14 @@ def main_flow(run):
     if not re.fullmatch(r"[A-Z2-7]{16,64}", secret):
         fail(f"the second factor screen shows no TOTP secret as text: {secret!r}")
     if page.locator("a[href^='otpauth:'], img").count():
-        fail("the second factor screen carries an otpauth link or an image")
+        fail("the second factor screen carries an otpauth link or an img element")
+    expect(page.get_by_role("img", name="Authenticator key as a QR image")).to_be_visible()
     step = step_after(0)
     page.get_by_label("Code").fill(totp(secret, step))
     page.get_by_role("button", name="Enrol").click()
     heading(page, "Trading")
     expect(page.get_by_text(re.compile(r"a seal every \d+ seconds?"))).to_be_visible()
-    passed("sign up, the emailed code, sign in at AAL1 and TOTP enrolment lead to Trading, the secret shown as text only")
+    passed("sign up, the emailed code, sign in at AAL1 and TOTP enrolment lead to Trading, the secret shown as text and as a QR code drawn in the page")
 
     page.goto("/app.css")
     other = ctx.new_page()
@@ -1229,6 +1230,29 @@ def amounts(page):
     passed(f"the page's amount parsing and formatting give the {len(table)} fixed answers")
 
 
+REFUSED = re.compile(r"\b[a-z]+(?:_[a-z]+)+\b")
+UNKNOWN_CODE = "no_such_refusal_213"
+
+
+def refusal_words(page):
+    codes = json.loads(os.environ["FBX_REFUSAL_CODES"])
+    if set(codes) != {"order", "funds"} or not all(codes.values()):
+        fail(f"FBX_REFUSAL_CODES names no order and funds codes: {codes}")
+    raw = []
+    for form, names in codes.items():
+        fallback = page.evaluate(f"([c]) => window.fbxRefusals.{form}(c)", [UNKNOWN_CODE])
+        if not isinstance(fallback, str) or not fallback or UNKNOWN_CODE in fallback:
+            raw.append(f"{form}: an unknown code gave {fallback!r}")
+        for code in names:
+            words = page.evaluate(f"([c]) => window.fbxRefusals.{form}(c)", [code])
+            if not isinstance(words, str) or words == fallback or words == code or REFUSED.search(words) or len(words.split()) < 3:
+                raw.append(f"{form}: {code} gave {words!r}")
+    if raw:
+        fail(f"refusal codes with no plain sentence of their own: {raw}")
+    passed(f"every_reject_name_and_typed_refusal_reason_in_the_rust_source_has_a_plain_sentence_on_the_order_and_funds_forms: "
+           f"{len(codes['order'])} order and {len(codes['funds'])} funds codes, and an unknown code shows a sentence, not the code")
+
+
 def main():
     with open("/run/page/seller.json", encoding="utf-8") as f:
         seller = json.load(f)
@@ -1246,6 +1270,7 @@ def main():
         csrf(run, page)
         history_markup(run, page)
         amounts(page)
+        refusal_words(page)
         keys_section(run, page)
         ended_session_keys(run, page)
         double_clicks(run, page)

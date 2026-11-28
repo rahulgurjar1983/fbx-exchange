@@ -240,8 +240,10 @@ gives 403 until the TOTP step makes it `aal2`.
   `pilot-reset-identity.sh password <address>` sets a one-time random password with
   `PUT /admin/identities/<id>`. Pinned: 200; `password` and `totp` both kept; the old password gives
   400; the new one gives `aal1`, `whoami` 403, then the kept TOTP device gives `aal2`; the identity
-  id is unchanged. The operator tells the tester by phone and the tester changes the password in
-  the page's settings at the first sign-in. A tester who lost both runs both resets. Check L.3.
+  id is unchanged. The operator tells the tester the one-time password by phone, and the tester
+  signs in with it and keeps using it: the page has no settings screen and cannot change a
+  password (spec 1h has none; a page password change is not planned yet). The Sign up note says
+  so. A tester who lost both runs both resets. Check L.3.
 - **Reset: the old account is abandoned.** Only at the tester's request for a fresh account,
   `pilot-reset-identity.sh abandon <address>`:
   1. the tester, signed in, sends `DELETE /v1/orders` (`crates/fbx-api/src/http.rs:2332`,

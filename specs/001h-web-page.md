@@ -63,6 +63,13 @@ are requested with `Accept: application/json` and submitted as JSON, with the fl
    expired, it starts a new verification flow and submits it twice, as `check/kratos_flows.py`
    does: `{method: "code", email}` to send a code, then `{method: "code", code}`. "Send a new
    code" repeats the first submission. Then it goes to Sign in.
+   - The proxy's 403 `invite` (an address the invite list does not hold, spec 1l): "Sign-up is by
+     invitation, and this address cannot sign up. Check that you typed the exact address you were
+     invited with." It is the same words for any address the list does not hold, registered or
+     not: the 403 says only that the list does not hold the address (spec 1l), and a registered
+     address taken off the list gets the same 403. A listed address that is already registered
+     still gets Kratos's own 400 message, as before. The outage words ("the exchange is not answering") stay for a
+     503, a lost answer and a status the page does not expect.
 2. **Sign in.** Email and password: a login flow, submitted.
    - Kratos 200 with an AAL1 session, for an identity with no second factor: go to Second factor.
    - Kratos 422 `browser_location_change_required` naming the AAL2 login: start that flow
@@ -72,15 +79,22 @@ are requested with `Accept: application/json` and submitted as JSON, with the fl
    - 403 `session_verified_address_required`: go to the code screen with the flow Kratos names.
    - 400 with Kratos's messages: show them as text and stay.
 3. **Second factor.** From an AAL1 session with no TOTP: a settings flow; the page shows the TOTP
-   secret from its `totp_secret_key` node as text the user copies into an authenticator app. No
-   `otpauth://` link and no QR code (Open 1). The user enrols with a first code; the session is
-   then AAL2 and the page goes to Trading.
+   secret from its `totp_secret_key` node as text the user can type into an authenticator app,
+   and beside it a QR code of the standard key URI,
+   `otpauth://totp/FBX:<email>?secret=<secret>&issuer=FBX` (Kratos's issuer, `kratos.yml`
+   `totp.config.issuer`; the email from the flow's identity), drawn as an SVG by the page itself
+   with the vendored, hash-pinned `vendor/qrcode.js` (spec 1zc section 6; no new library). No
+   `otpauth://` link, and Kratos's own `totp_qr` image is not used (a `data:` image the CSP
+   refuses). The secret stays in the page: no request carries it, and nothing stores it (Open 1).
+   The user enrols with a first code; the session is then AAL2 and the page goes to Trading.
 4. **Trading** (AAL2 only). On entry the page reads `GET /v1/session` (account, CSRF token,
    `opened`), `GET /v1/markets`, `GET /v1/balance`, `GET /v1/orders/open` and the history. It
    reads balance, open orders and history again after every write and every `seal_interval_ms`,
    so fills and released reserves show without a write.
-   - **Market terms:** tick, lot, the flat fee, and "a seal every N seconds" from
-     `seal_interval_ms`. No next-seal time and no sealed state until phase 3.
+   - **Market terms:** tick, lot, the flat fee, and "a seal every N seconds" with N the
+     `seal_interval_ms` the server reports, in seconds (500 is "0.5 seconds", 1000 "1 second").
+     The page reads at that interval, but never more often than once a second. No next-seal time
+     and no sealed state until phase 3.
    - **Balances:** available and reserved, USDT to 6 decimal places and BTC to 8, by placing the
      decimal point in the decimal string the API returns.
    - **Order form:** side, price, size, GTC or IOC. Beside it, in words: "everyone in a batch gets
@@ -130,7 +144,13 @@ are requested with `Accept: application/json` and submitted as JSON, with the fl
      is refused before any record. If the token read or the retried write loses its answer, the
      write is "outcome unknown" under Lost answers, never sent again blind.
    - 409 rejects: each engine reject name has a sentence (for example `funds` "not enough
-     balance", `collar` "the price is too far from the reference", `self_trade`, `too_large`).
+     balance", `collar` "the price is too far from the reference", `self_trade`, `too_large`),
+     and so does each typed refusal reason (`fbx_server::Reason`, as `crates/fbx-api/src/http.rs`
+     names it in `From<Refusal> for ApiError`), on the order form, in the history and on the
+     funds form. A code the page has no sentence for is shown as a plain sentence that the
+     exchange refused the request, never as the code. The browser check takes the names from
+     the Rust source itself (`reject_name` in `crates/fbx-journal/src/kinds.rs`, the typed match
+     in `http.rs` and its `withdrawal_error` codes), so a new name with no sentence fails it.
    - 429 `rate`: the page doubles its polling interval, up to one minute, and resets on success.
 7. **Sign out.** The page starts Kratos's logout flow and follows its token. Only when that
    answers success does it clear every screen and in-memory value (CSRF token, cursor, orders,
@@ -191,6 +211,13 @@ specifies them with the API.
    wheel, `577b8d88…57e2`, is installed by hash into a test image built from it) on the stack's
    network, against the front. In one run, each step a `PASS` line:
    - sign up a new email; read the code from Mailpit; verify; sign in at AAL1; enrol TOTP;
+   - in a second stack with the invite list and the pilot's 500 ms seal (`check/page_e2e.py`,
+     `invite_browser.py`): an unlisted address is refused with the invitation words, not the outage
+     words; the listed address signs up; its Second factor QR code decodes to the key URI whose
+     secret is the shown key, the code made from the decoded secret enrols, and no request, URL or
+     storage holds the secret; Trading says "a seal every 0.5 seconds";
+   - every reject name and typed refusal reason named in the Rust source has its own sentence on
+     the order and funds forms, and none is shown as its code;
    - sign out (the page shows Sign in, and a `/v1/balance` from the same browser is 401); sign in
      again with password and TOTP;
    - claim the faucet; place a GTC buy and see it under open orders; cancel it and see its reserve
@@ -269,9 +296,11 @@ specifies them with the API.
 
 ## Open (recommended answer first)
 
-1. **TOTP enrolment shows the secret as text only.** A QR code needs a library or a hand-written
-   encoder, and an `otpauth://` link hands the seed to whatever app opens it. Alternative: a
-   vendored, hash-pinned QR encoder, rendered on the page.
+1. **TOTP enrolment shows the secret as text and as a QR code (changed 2026-11-28, issue #213).**
+   The first draft showed text only, since a QR code needed a library. Spec 1zc has since vendored
+   `qrcode-generator` 2.0.4, pinned by SHA-256, for the deposit address, so the page reuses it and
+   adds no library. An `otpauth://` link is still not offered: it hands the seed to whatever app
+   opens it. The QR code is drawn in the page and no request carries the secret.
 2. **No framework.** Plain JavaScript keeps every dependency in this repository. Alternative: a
    framework with a build step and its supply chain.
 3. **Client order ids live in page memory only.** A reload loses a pending retry, and the page

@@ -438,8 +438,9 @@ Each slice is a draft PR: plan, failing tests, code. Every touched test is red w
 - `frozen_and_clock_show_their_words` [wording only]
 - `hostile_values_render_as_text_only` [page]. For each input class it fulfils one value carrying
   markup and quotes: deposit address, destination `to`, txid, network id, asset, suspense reason,
-  unknown state, refusal code. It asserts the literal text, no element created beyond the expected
-  ones, no `on*`/`href`/`src` attribute, and an SVG holding only numeric `rect` elements.
+  unknown state, refusal code. It asserts the literal text (for the refusal code, the plain
+  sentence "The exchange refused this request.", since spec 1h never shows a code), no element
+  created beyond the expected ones, no `on*`/`href`/`src` attribute, and an SVG holding only numeric `rect` elements.
 - `sign_out_clears_the_funds_part_but_keeps_an_unresolved_intent` [page]. The README's row "The web page in a
   browser" covers both stacks: no new row, no count.
 

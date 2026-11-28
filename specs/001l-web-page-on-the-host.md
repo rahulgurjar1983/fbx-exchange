@@ -35,6 +35,10 @@ the operator lists may register. Verification is still required for listed addre
 submission already passes through it:
 
 - A registration whose `traits.email` is not listed is 403 `invite`, and nothing reaches Kratos.
+  The page shows it as "Sign-up is by invitation, and this address cannot sign up. Check that you
+  typed the exact address you were invited with." (spec 1h, Sign up), never as an outage. The
+  answer says only that the list does not hold the address; it is the same for any unlisted
+  address, registered or not (a registered address taken off the list gets it too).
 - A verification submission that names an unlisted `email` is 403 `invite`, so Kratos mails no
   stranger. A submission with a code alone passes.
 - A settings `profile` change to an unlisted address is 403 `invite`. The session is checked
