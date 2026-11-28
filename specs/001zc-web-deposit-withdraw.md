@@ -454,7 +454,7 @@ ran them after 5.13). 5.17 reads no account and runs after 5.13.
 
 | # | Check | Red on (self-test, stub host) |
 |---|---|---|
-| 5.14 | `rails_route_answers_exactly_the_pilot_rail_and_its_live_limits`: `/v1/rails` equals the smoke's pins, `BTC/bitcoin-testnet4` alone with `minimum` `0.0001` (10,000 sat), `account_day_limit` and `exchange_day_limit` `0.0005` (50,000 sat): section 2 and plan 1z section 5. A separate line compares the host's terms file (`/opt/fbx/state/secrets/launch-terms.json`) with plan 1z section 5's `rails` and `BTC` limits | another rail listed; limits other than the pins; a terms file other than the pins, even when the route agrees with it |
+| 5.14 | `rails_route_answers_exactly_the_pilot_rail_and_its_live_limits`: `/v1/rails` equals the smoke's pins, `BTC/bitcoin-testnet4` alone with `minimum` `0.0001` (10,000 sat), `account_day_limit` and `exchange_day_limit` `0.0005` (50,000 sat): section 2 and plan 1z section 5. A separate line compares the host's terms file (`/opt/fbx/state/secrets/launch-terms.json`) with plan 1z section 5's `rails` and `BTC` limits | another rail listed; limits other than the pins; a terms file other than the pins, even when the route agrees with it; no terms file on the host |
 | 5.15 | `a_smoke_session_gets_a_ready_testnet4_address_within_120_s` (the custody service runs, plan 1zb): one monotonic 120 s deadline, checked before each read and after each answer; each read's timeout and each 5 s sleep are cut to the time left; each answer's `account` is the session's; the `ready` address decodes as a `tb` segwit address | never `ready`; `ready` after the deadline; another account; a mainnet address |
 | 5.16 | `session_withdrawals_refuse_a_mainnet_address_and_an_unfunded_amount`: first `/v1/balance` must show `btc_available` `"0"` and `btc_held` `"0"`, else the check fails by name and sends nothing, so no coin can move whatever the answers. Then 400 `address` and 409 `insufficient`, each for the minimum, each with `expect_account` and a `client_id` recorded before it is sent. Last, on every path (a timeout, an odd answer, a failed session read), the history is read to its end by `next`: it must be a list of well-formed records naming the session's account. A listed recorded `client_id` is cancelled and must reach `cancelled`, `failed` or `completed`; else it is reported unresolved by id | a funded account; either request accepted, or one that times out after it was taken; no `expect_account`; a malformed or other account's history |
 | 5.17 | `the_page_serves_the_pinned_qr_file_under_the_same_csp`: `/vendor/qrcode.js` is 200 with section 6's SHA-256, and its CSP equals `/`'s and `deploy/aws/Caddyfile.pilot.j2`'s | another hash; another CSP |
@@ -465,6 +465,15 @@ plan. An approved limits change updates the pins, this section and plan 1z secti
 PR. Switching custody's withdrawal processing off for the smoke is not done: the smoke runs
 against the host as testers use it, and an unfunded account with a mainnet address on the
 testnet4 rail cannot be paid.
+
+**A missing terms file (amended 2026-11-28, issue #214).** 5.14 is the one check that reads
+`/opt/fbx/state/secrets/launch-terms.json`, and only plan 1zb's custody overlay writes it. If the
+host's `cat` of it exits non-zero (the first live run: exit 1, `No such file or directory`), 5.14
+fails with a line that names the file and the `cat` error. Every other check still runs and prints
+its line, and the run exits 1. A failed SSH connection is not a missing file: ssh's own exit 255
+stops the whole run with `FAIL: ssh could not reach the host`, and no check prints after it. The
+self-test runs `smoke()` against a stub host whose read of the file exits 1, and against one whose
+SSH stops answering at that read.
 
 **Self-test.** `check/pilot_smoke_selftest.py` runs each check against a local stub host, and
 also runs the whole `smoke()` against a stub of Kratos, the API, the page, SSH and AWS. That stub

@@ -1109,18 +1109,22 @@ def failures(run, email, password, secret, step):
 
 def fallback_verification(run):
     ctx, page = run.context()
+    email = f"page-{secrets.token_hex(6)}@example.test"
+    first = []
 
     def strip(route):
         answer = route.fetch()
         body = answer.json()
         body.pop("continue_with", None)
+        first.extend(mail_codes(email, 1))
         route.fulfill(response=answer, json=body)
 
     page.route(re.compile(r".*/auth/self-service/registration\?flow=.*"), strip)
-    email = f"page-{secrets.token_hex(6)}@example.test"
     sign_up(page, email, secrets.token_urlsafe(18))
     expect(page.get_by_role("button", name="Send a new code")).to_be_visible()
-    verify(page, mail_codes(email, 2)[-1])
+    codes = mail_codes(email, 2)
+    codes.remove(first[0])
+    verify(page, codes[0])
     passed("a registration answer without continue_with still verifies the address through a new verification flow")
     ctx.close()
 
@@ -1130,13 +1134,14 @@ def unverified_sign_in(run):
     email = f"page-{secrets.token_hex(6)}@example.test"
     password = secrets.token_urlsafe(18)
     sign_up(page, email, password)
-    mail_codes(email, 1)
+    first = mail_codes(email, 1)[0]
     page.goto("/")
     sign_in(page, email, password)
     heading(page, "Verify your email")
     expect(status_line(page)).to_contain_text("verify your email first")
     codes = mail_codes(email, 2)
-    verify(page, codes[-1])
+    codes.remove(first)
+    verify(page, codes[0])
     passed("a sign-in before the email is verified goes to the code screen with Kratos's own verification flow, which sends the one new code, and that code verifies")
     ctx.close()
 
