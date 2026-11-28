@@ -2250,7 +2250,8 @@ impl App {
     /// Each walk connects a read-only, lease-free reader to `journal_url`, reads the walk's
     /// recorded mark and asks the service loop for the writer's acknowledged point, then
     /// compares every segment between them with
-    /// `store`, a page of `REPLAY_CHUNK` keys at a time, never the segment in flight. Only each
+    /// `store`, a page of `REPLAY_CHUNK` keys at a time, never the segment in flight, judging
+    /// expiry by `clock`; a page on an untrusted reading fails the walk. Only each
     /// page's verdict goes through the service loop, which records it under the lease, so no
     /// bucket read holds up a request or a seal. It walks once at once, then at each 00:00 UTC
     /// by `clock`; a walk that fails short of a breach is tried again after
@@ -2268,7 +2269,7 @@ impl App {
         async move {
             loop {
                 let began = clock.monotonic();
-                let wait = match walk_once(&commands, &journal_url, &store).await {
+                let wait = match walk_once(&commands, &journal_url, &store, &clock).await {
                     Ok((checked, expired)) => {
                         let took = clock.monotonic().saturating_sub(began).as_millis();
                         report(&format!(
@@ -2581,10 +2582,11 @@ fn until_next_walk(now: fbx_journal::UtcMicros) -> Duration {
     Duration::from_micros(next.saturating_sub(now.get()))
 }
 
-async fn walk_once(
+async fn walk_once<C: Clock>(
     commands: &mpsc::Sender<Command>,
     journal_url: &str,
     store: &SegmentStore,
+    clock: &C,
 ) -> Result<(u64, u64), Walked> {
     let ended = |_e| Walked::Stopped("the service loop has ended".to_owned());
     let failed = |e: fbx_io::IoError| Walked::Failed(e.to_string());
@@ -2600,7 +2602,13 @@ async fn walk_once(
     let mut from = reader.walk_mark().await.map_err(failed)?.through;
     let (mut checked, mut expired) = (0_u64, 0_u64);
     loop {
-        let page = fbx_io::Archiver::walk_page(&reader, store, from, upto)
+        let (now, health) = clock.reading();
+        if health.is_fault() {
+            return Err(Walked::Failed(
+                "the clock is not trusted, so no expiry can be judged".to_owned(),
+            ));
+        }
+        let page = fbx_io::Archiver::walk_page(&reader, store, from, upto, now)
             .await
             .map_err(failed)?;
         checked = checked.saturating_add(page.checked);

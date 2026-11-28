@@ -1,3 +1,5 @@
+ALTER TABLE public.segment ADD COLUMN defined_at timestamptz NOT NULL DEFAULT public.fbx_now();
+
 CREATE TABLE public.archive_walk (
     id smallint PRIMARY KEY CHECK (id = 1),
     through bigint NOT NULL CHECK (through >= 0),

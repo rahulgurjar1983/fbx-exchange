@@ -587,7 +587,7 @@ async fn floor_of(
 ) -> Result<Checkpoint, Failure> {
     match s.floor {
         Floor::Primary => {
-            let acknowledged = Archiver::reconcile(db, store)
+            let acknowledged = Archiver::reconcile(db, store, system_now())
                 .await
                 .map_err(|e| storage(&e))?
                 .acknowledged();

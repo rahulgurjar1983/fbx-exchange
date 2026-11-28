@@ -1,4 +1,4 @@
-use fbx_journal::{Checkpoint, Position, Segment, SegmentKey};
+use fbx_journal::{Checkpoint, Position, Segment, SegmentKey, UtcMicros};
 
 /// Where [`Archiver::step_until`] stopped: the segment its `stops` asked for, just put.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,9 +29,11 @@ impl Archiver {
     /// last two defined segments, whatever the journal's age. Both present: the last is the
     /// acknowledged point. The last missing: it is in flight, the one before is acknowledged,
     /// and the next step puts it. Each present object must hold the bytes its rows give under
-    /// an adequate compliance lock. Before every statement and get it checks the lease `db`
-    /// holds at a tenth of its length (fbx-exchange spec 2), so no gap between renewals holds
-    /// more than one of them.
+    /// an adequate compliance lock. A missing one is expired only by the rule of
+    /// [`SegmentStore::expired_at`] at `now`, the trusted time the writer starts at, counted from
+    /// the next segment's definition (plan 1j section 4.2). Before every statement and get it
+    /// checks the lease `db` holds at a tenth of its length (fbx-exchange spec 2), so no gap
+    /// between renewals holds more than one of them.
     ///
     /// # Errors
     ///
@@ -39,7 +41,11 @@ impl Archiver {
     /// an inadequate lock, or the one before the last is missing while the last is present;
     /// with [`IoError::is_chain_break`] if both are missing; with [`IoError::is_fenced`] if the
     /// lease is lost; and on a database or storage error.
-    pub async fn reconcile(db: &mut JournalDb, store: &SegmentStore) -> Result<Self, IoError> {
+    pub async fn reconcile(
+        db: &mut JournalDb,
+        store: &SegmentStore,
+        now: UtcMicros,
+    ) -> Result<Self, IoError> {
         unit(db).await?;
         if let Some(breach) = db.walk_mark().await?.breach {
             return Err(IoError::integrity_breach(format!(
@@ -60,7 +66,7 @@ impl Archiver {
             [last, before, ..] => match (last.present, before.present) {
                 (true, true) => Some(end(&last.segment)),
                 (false, true) => Some(end(&before.segment)),
-                (true, false) if before.expired(store)? => Some(end(&last.segment)),
+                (true, false) if before.expired(db, store, now).await? => Some(end(&last.segment)),
                 (true, false) => {
                     return Err(IoError::integrity_breach(format!(
                         "segment {} is missing from the bucket while the last one, {}, is \
@@ -69,7 +75,7 @@ impl Archiver {
                         last.segment.key()
                     )));
                 }
-                (false, false) if last.expired(store)? => {
+                (false, false) if before.expired(db, store, now).await? => {
                     return Err(IoError::expired(format!(
                         "segments {} and {}, the last two defined, are past the bucket's expiry \
                          (FBX_ARCHIVE_EXPIRY_DAYS): the journal was down longer than its bucket \
@@ -205,8 +211,8 @@ impl Archiver {
     /// so the segment in flight is never walked. It takes no lease and writes nothing: the
     /// writer records the page with [`JournalDb::note_walk`]. A segment whose rows no longer
     /// give its defined end, whose object holds other bytes or an inadequate lock, or that is
-    /// missing before its expiry is a breach; one missing past [`SegmentStore::expired_at`] is
-    /// counted as expired.
+    /// missing before its expiry is a breach; one missing past [`SegmentStore::expired_at`] at
+    /// `now`, a trusted time, counted from the next segment's definition, is counted as expired.
     ///
     /// # Errors
     ///
@@ -216,6 +222,7 @@ impl Archiver {
         store: &SegmentStore,
         from: Option<Checkpoint>,
         upto: Option<Checkpoint>,
+        now: UtcMicros,
     ) -> Result<WalkPage, IoError> {
         let mut page = WalkPage {
             through: from,
@@ -255,7 +262,14 @@ impl Archiver {
             }
             match store.get_checked(&segment).await {
                 Ok(Some(())) => {}
-                Ok(None) if store.expired(last_time(&segment)?) => {
+                Ok(None)
+                    if expired(
+                        &segment,
+                        reader.next_defined_at(segment.key().first()).await?,
+                        store,
+                        now,
+                    )? =>
+                {
                     page.expired = page.expired.saturating_add(1);
                 }
                 Ok(None) => {
@@ -315,9 +329,32 @@ impl Held {
         Ok(Self { segment, present })
     }
 
-    fn expired(&self, store: &SegmentStore) -> Result<bool, IoError> {
-        Ok(store.expired(last_time(&self.segment)?))
+    async fn expired(
+        &self,
+        db: &mut JournalDb,
+        store: &SegmentStore,
+        now: UtcMicros,
+    ) -> Result<bool, IoError> {
+        unit(db).await?;
+        let next = db.next_defined_at(self.segment.key().first()).await?;
+        expired(&self.segment, next, store, now)
     }
+}
+
+/// Whether a missing segment is past the bucket's expiry at `now`, counted from the latest time
+/// its put can have been made: the later of its last record's time and `next`, when the next
+/// segment was defined (the archiver defines it only after this one's put). With no next
+/// segment that time is unknown, and the segment is never expired.
+fn expired(
+    segment: &Segment,
+    next: Option<UtcMicros>,
+    store: &SegmentStore,
+    now: UtcMicros,
+) -> Result<bool, IoError> {
+    let Some(next) = next else {
+        return Ok(false);
+    };
+    Ok(store.expired_at(last_time(segment)?.max(next), now))
 }
 
 fn last_time(segment: &Segment) -> Result<fbx_journal::UtcMicros, IoError> {

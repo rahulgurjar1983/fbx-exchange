@@ -1,10 +1,10 @@
 use std::time::Duration;
 
 use fbx_budget::Op;
-use fbx_journal::{Segment, SegmentKey};
+use fbx_journal::{Segment, SegmentKey, UtcMicros};
 use tokio_postgres::{Client, NoTls};
 
-use crate::db::{WalkMark, bounded, segment_at, segment_page, walk_mark};
+use crate::db::{WalkMark, bounded, next_defined_at, segment_at, segment_page, walk_mark};
 use crate::error::IoError;
 use crate::trace::{Event, Trace};
 
@@ -85,5 +85,10 @@ impl ArchiveReader {
     pub(crate) async fn page(&self, first: u64) -> Result<Vec<SegmentKey>, IoError> {
         self.statement();
         bounded(self.statement, segment_page(&self.client, first)).await
+    }
+
+    pub(crate) async fn next_defined_at(&self, first: u64) -> Result<Option<UtcMicros>, IoError> {
+        self.statement();
+        bounded(self.statement, next_defined_at(&self.client, first)).await
     }
 }

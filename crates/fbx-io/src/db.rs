@@ -974,6 +974,18 @@ impl JournalDb {
         .await
     }
 
+    /// When the segment after the one starting at `first` was defined, by the database's clock:
+    /// the latest time that segment's put can have been made, as the archiver defines the next
+    /// segment only after the put (plan 1j section 4.2). `None` when none follows it.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error or a malformed row.
+    pub(crate) async fn next_defined_at(&self, first: u64) -> Result<Option<UtcMicros>, IoError> {
+        self.statement();
+        bounded(self.bounds.statement, next_defined_at(&self.client, first)).await
+    }
+
     /// The keys of the last two defined segments, newest first: the archive's tail, whatever the
     /// journal's age (plan 1j section 4.1).
     ///
@@ -1197,6 +1209,25 @@ pub(crate) async fn segment_page(
         .iter()
         .map(|r| Ok(SegmentKey::new(generation(r.get(0))?, seq_value(r.get(1))?)))
         .collect()
+}
+
+pub(crate) async fn next_defined_at(
+    client: &impl GenericClient,
+    first: u64,
+) -> Result<Option<UtcMicros>, IoError> {
+    client
+        .query_opt(
+            "SELECT (extract(epoch FROM defined_at) * 1000000)::bigint FROM segment \
+             WHERE first > $1 ORDER BY first LIMIT 1",
+            &[&seq_param(first)?],
+        )
+        .await?
+        .map(|r| {
+            u64::try_from(r.get::<_, i64>(0))
+                .map(UtcMicros::new)
+                .map_err(|_e| IoError::invalid("a definition time before 1970"))
+        })
+        .transpose()
 }
 
 pub(crate) async fn walk_mark(client: &impl GenericClient) -> Result<WalkMark, IoError> {

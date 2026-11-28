@@ -59,27 +59,25 @@ impl SegmentStore {
         self
     }
 
-    /// Whether a segment whose last record is at `last` is past the bucket's expiry at `now`:
-    /// `now` is at or after the first 00:00 UTC strictly after `last` plus the expiry, the
-    /// lifecycle's rounding to the next midnight (plan 1j D5). Never without an expiry.
+    /// Whether a segment put no later than `put_by` is past the bucket's expiry at `now`, a time
+    /// on the trusted clock: `now` is at or after the first 00:00 UTC strictly after `put_by`
+    /// plus the expiry, the lifecycle's rounding to the next midnight (plan 1j D5). The
+    /// lifecycle counts from the put, so `put_by` must be the latest time the put can have been
+    /// made. Never without an expiry.
     #[must_use]
-    pub fn expired_at(&self, last: UtcMicros, now: UtcMicros) -> bool {
+    pub fn expired_at(&self, put_by: UtcMicros, now: UtcMicros) -> bool {
         let Some(expiry) = self.expiry else {
             return false;
         };
         let day = u64::try_from(fbx_budget::RETENTION_DAY.as_micros()).unwrap_or(u64::MAX);
         let after = u64::try_from(expiry.as_micros())
             .ok()
-            .and_then(|e| last.get().checked_add(e));
+            .and_then(|e| put_by.get().checked_add(e));
         let midnight = after
             .and_then(|at| at.checked_div(day))
             .and_then(|days| days.checked_add(1))
             .and_then(|days| days.checked_mul(day));
         midnight.is_some_and(|midnight| now.get() >= midnight)
-    }
-
-    pub(crate) fn expired(&self, last: UtcMicros) -> bool {
-        self.expired_at(last, (self.clock)())
     }
 
     /// The same store, locking each put for `retention` instead of `RECORD_RETENTION` and
