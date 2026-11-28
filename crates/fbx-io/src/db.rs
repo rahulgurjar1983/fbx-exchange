@@ -33,7 +33,7 @@ fn interval(d: Duration) -> String {
 
 pub use fbx_budget::BLOCKER_GRACE;
 
-async fn bounded<T>(
+pub(crate) async fn bounded<T>(
     bound: Duration,
     work: impl Future<Output = Result<T, IoError>>,
 ) -> Result<T, IoError> {
@@ -618,28 +618,7 @@ impl JournalDb {
     /// end hash.
     pub async fn segment(&self, first: u64) -> Result<Option<Segment>, IoError> {
         self.statement();
-        bounded(self.bounds.statement, async {
-            let Some(row) = self
-                .client
-                .query_opt(
-                    "SELECT last, end_hash FROM segment WHERE first = $1",
-                    &[&seq_param(first)?],
-                )
-                .await?
-            else {
-                return Ok(None);
-            };
-            let last = seq_value(row.get(0))?;
-            let segment = build(&self.client, first, last).await?;
-            let end_hash: &[u8] = row.get(1);
-            if segment.last() != last || segment.end_hash().as_bytes().as_slice() != end_hash {
-                return Err(IoError::chain_break(format!(
-                    "segment {first} no longer matches its rows"
-                )));
-            }
-            Ok(Some(segment))
-        })
-        .await
+        bounded(self.bounds.statement, segment_at(&self.client, first)).await
     }
 
     /// The last record from `first` that fits in one bounded segment of its generation.
@@ -915,20 +894,7 @@ impl JournalDb {
     /// Fails on a database error.
     pub async fn segments_page(&self, first: u64) -> Result<Vec<SegmentKey>, IoError> {
         self.statement();
-        let limit = i64::try_from(fbx_budget::REPLAY_CHUNK)
-            .map_err(|_e| IoError::invalid("a page past i64::MAX"))?;
-        bounded(self.bounds.statement, async {
-            self.client
-                .query(
-                    "SELECT generation, first FROM segment WHERE first >= $1 ORDER BY first LIMIT $2",
-                    &[&seq_param(first)?, &limit],
-                )
-                .await?
-                .iter()
-                .map(|r| Ok(SegmentKey::new(generation(r.get(0))?, seq_value(r.get(1))?)))
-                .collect()
-        })
-        .await
+        bounded(self.bounds.statement, segment_page(&self.client, first)).await
     }
 
     /// The generation and last record of the defined segment whose first record is `first`.
@@ -1190,6 +1156,47 @@ async fn end_stale_blockers(watch: &Client, waiter: i32, age: Duration) -> Resul
         )
         .await?;
     Ok(())
+}
+
+pub(crate) async fn segment_at(
+    client: &impl GenericClient,
+    first: u64,
+) -> Result<Option<Segment>, IoError> {
+    let Some(row) = client
+        .query_opt(
+            "SELECT last, end_hash FROM segment WHERE first = $1",
+            &[&seq_param(first)?],
+        )
+        .await?
+    else {
+        return Ok(None);
+    };
+    let last = seq_value(row.get(0))?;
+    let segment = build(client, first, last).await?;
+    let end_hash: &[u8] = row.get(1);
+    if segment.last() != last || segment.end_hash().as_bytes().as_slice() != end_hash {
+        return Err(IoError::chain_break(format!(
+            "segment {first} no longer matches its rows"
+        )));
+    }
+    Ok(Some(segment))
+}
+
+pub(crate) async fn segment_page(
+    client: &impl GenericClient,
+    first: u64,
+) -> Result<Vec<SegmentKey>, IoError> {
+    let limit = i64::try_from(fbx_budget::REPLAY_CHUNK)
+        .map_err(|_e| IoError::invalid("a page past i64::MAX"))?;
+    client
+        .query(
+            "SELECT generation, first FROM segment WHERE first >= $1 ORDER BY first LIMIT $2",
+            &[&seq_param(first)?, &limit],
+        )
+        .await?
+        .iter()
+        .map(|r| Ok(SegmentKey::new(generation(r.get(0))?, seq_value(r.get(1))?)))
+        .collect()
 }
 
 pub(crate) async fn walk_mark(client: &impl GenericClient) -> Result<WalkMark, IoError> {

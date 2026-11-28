@@ -9,8 +9,9 @@ pub struct Stopped {
     pub last: Position,
 }
 
-use crate::db::JournalDb;
+use crate::db::{Breach, JournalDb};
 use crate::error::IoError;
+use crate::reader::ArchiveReader;
 use crate::store::SegmentStore;
 
 /// The writer's archive loop (spec 1 Records 3).
@@ -179,6 +180,108 @@ impl Archiver {
             }
         }
         Ok(None)
+    }
+}
+
+/// One page of the background walk (plan 1j section 4.2): where it got to, any breach it found
+/// there, and how many segments it compared and found expired.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WalkPage {
+    /// The end of the last segment compared clean or expired, or the mark it started from.
+    pub through: Option<Checkpoint>,
+    /// The first breach on this page; the walk stops at it.
+    pub breach: Option<Breach>,
+    /// Segments compared on this page, expired ones included.
+    pub checked: u64,
+    /// Segments missing past the bucket's expiry (certification only).
+    pub expired: u64,
+    /// Whether the walk has reached `upto`.
+    pub done: bool,
+}
+
+impl Archiver {
+    /// Compares one page of at most [`fbx_budget::REPLAY_CHUNK`] defined segments after `from`
+    /// with the bucket, never past `upto`, the writer's acknowledged point when the walk began,
+    /// so the segment in flight is never walked. It takes no lease and writes nothing: the
+    /// writer records the page with [`JournalDb::note_walk`]. A segment whose rows no longer
+    /// give its defined end, whose object holds other bytes or an inadequate lock, or that is
+    /// missing before its expiry is a breach; one missing past [`SegmentStore::expired_at`] is
+    /// counted as expired.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database or storage error that is not a breach; the walk retries later.
+    pub async fn walk_page(
+        reader: &ArchiveReader,
+        store: &SegmentStore,
+        from: Option<Checkpoint>,
+        upto: Option<Checkpoint>,
+    ) -> Result<WalkPage, IoError> {
+        let mut page = WalkPage {
+            through: from,
+            breach: None,
+            checked: 0,
+            expired: 0,
+            done: true,
+        };
+        let Some(upto) = upto.map(|c| c.position.seq()) else {
+            return Ok(page);
+        };
+        let start = from.map_or(0, |c| c.position.seq());
+        if start >= upto {
+            return Ok(page);
+        }
+        let keys = reader.page(start.saturating_add(1)).await?;
+        let full = keys.len() >= fbx_budget::REPLAY_CHUNK;
+        for key in keys {
+            let segment = match reader.segment(key.first()).await {
+                Ok(Some(segment)) => segment,
+                Ok(None) => {
+                    return Err(IoError::chain_break(format!(
+                        "segment {key} is listed but not defined"
+                    )));
+                }
+                Err(e) if e.is_chain_break() => {
+                    page.breach = Some(Breach {
+                        key,
+                        why: e.to_string(),
+                    });
+                    return Ok(page);
+                }
+                Err(e) => return Err(e),
+            };
+            if segment.last() > upto {
+                return Ok(page);
+            }
+            match store.get_checked(&segment).await {
+                Ok(Some(())) => {}
+                Ok(None) if store.expired(last_time(&segment)?) => {
+                    page.expired = page.expired.saturating_add(1);
+                }
+                Ok(None) => {
+                    page.breach = Some(Breach {
+                        key,
+                        why: "the object is missing from the bucket before its expiry".to_owned(),
+                    });
+                    return Ok(page);
+                }
+                Err(e) if e.is_integrity_breach() => {
+                    page.breach = Some(Breach {
+                        key,
+                        why: e.to_string(),
+                    });
+                    return Ok(page);
+                }
+                Err(e) => return Err(e),
+            }
+            page.checked = page.checked.saturating_add(1);
+            page.through = Some(end(&segment));
+            if segment.last() == upto {
+                return Ok(page);
+            }
+        }
+        page.done = !full;
+        Ok(page)
     }
 }
 
