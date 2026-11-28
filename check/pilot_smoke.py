@@ -31,6 +31,9 @@ ADDRESS = re.compile(r"^smoke-[0-9]{8}t[0-9]{6}z-[0-9a-f]{8}-[ab]@pilot\.fbatche
 INNER_PORTS = (4433, 4434, 5432, 8025, 8080, 8081)
 ADMIN_PATHS = ("/auth/admin/identities", "/admin/identities", "/auth/admin/courier/messages")
 OUTSIDE_PORTS = {22, 80, 443}
+PILOT_ACCOUNT = "688090942172"
+CUSTODY_GROUP = "fbx-pilot-cert-custody"
+CUSTODY_PORT = 9443
 CODE_WAIT_S = 120
 FILL_WAIT_S = 60
 EXPIRY_WAIT_S = 150
@@ -98,8 +101,8 @@ def verdicts_from_notification(notification):
     return {m: receipt.get(f"{m}Verdict", {}).get("status", "").upper() for m in ("spf", "dkim", "dmarc")}
 
 
-def listening_outside_loopback(ss_output):
-    ports = set()
+def addresses_outside_loopback(ss_output):
+    found = set()
     for line in ss_output.splitlines():
         fields = line.split()
         if len(fields) < 4 or fields[0] != "LISTEN":
@@ -109,27 +112,55 @@ def listening_outside_loopback(ss_output):
         host = host.strip("[]").split("%")[0]
         if host.startswith("127.") or host == "::1":
             continue
-        ports.add(int(port))
-    return ports
+        found.add((host, int(port)))
+    return found
 
 
-def docker_ports_outside_loopback(lines):
-    ports = set()
+def listening_outside_loopback(ss_output):
+    return {port for _, port in addresses_outside_loopback(ss_output)}
+
+
+def docker_addresses_outside_loopback(lines):
+    found = set()
     for line in lines.splitlines():
         for mapping in line.split(","):
             hit = re.match(r"\s*(\[?[0-9a-f.:]*\]?):(\d+)->", mapping)
             if hit and not (hit.group(1).startswith("127.") or hit.group(1) == "[::1]"):
-                ports.add(int(hit.group(2)))
-    return ports
+                found.add((hit.group(1).strip("[]"), int(hit.group(2))))
+    return found
 
 
-def rule_problems(groups):
+def docker_ports_outside_loopback(lines):
+    return {port for _, port in docker_addresses_outside_loopback(lines)}
+
+
+def custody_group(custody, vpc):
+    found = custody.get("SecurityGroups", [])
+    if not found:
+        return None, []
+    if len(found) != 1 or found[0].get("GroupName") != CUSTODY_GROUP or found[0].get("VpcId") != vpc or found[0].get("OwnerId") != PILOT_ACCOUNT:
+        named = [(g.get("GroupId"), g.get("VpcId"), g.get("OwnerId")) for g in found]
+        return None, [f"the groups named {CUSTODY_GROUP} are {named}, not one in {vpc} owned by {PILOT_ACCOUNT}"]
+    return found[0]["GroupId"], []
+
+
+def planned_custody_rule(rule, custody_id):
+    pairs = [(p.get("GroupId"), p.get("UserId")) for p in rule.get("UserIdGroupPairs", [])]
+    return custody_id is not None and (rule.get("IpProtocol"), rule.get("FromPort"), rule.get("ToPort")) == ("tcp", CUSTODY_PORT, CUSTODY_PORT) \
+        and pairs == [(custody_id, PILOT_ACCOUNT)] and not rule.get("IpRanges") and not rule.get("Ipv6Ranges") and not rule.get("PrefixListIds")
+
+
+def rule_problems(groups, custody_id=None):
     problems, seen = [], set()
     for group in groups.get("SecurityGroups", []):
         for rule in group.get("IpPermissions", []):
             ranges = [r["CidrIp"] for r in rule.get("IpRanges", [])] + [r["CidrIpv6"] for r in rule.get("Ipv6Ranges", [])]
-            if rule.get("IpProtocol") != "tcp" or rule.get("FromPort") != rule.get("ToPort") or rule.get("UserIdGroupPairs") \
-                    or rule.get("PrefixListIds"):
+            if rule.get("UserIdGroupPairs"):
+                if not planned_custody_rule(rule, custody_id):
+                    sources = [p.get("GroupId") for p in rule["UserIdGroupPairs"]] + ranges
+                    problems.append(f"unexpected rule {rule.get('IpProtocol')} {rule.get('FromPort')}-{rule.get('ToPort')} from {sources}")
+                continue
+            if rule.get("IpProtocol") != "tcp" or rule.get("FromPort") != rule.get("ToPort") or rule.get("PrefixListIds"):
                 problems.append(f"unexpected rule {rule.get('IpProtocol')} {rule.get('FromPort')}-{rule.get('ToPort')}")
                 continue
             port = rule["FromPort"]
@@ -142,6 +173,21 @@ def rule_problems(groups):
             seen.add(port)
     if seen != OUTSIDE_PORTS:
         problems.append(f"the rules open {sorted(seen)}, not 22, 80 and 443")
+    return problems
+
+
+def bounds_problems(instance, groups, custody, ss_output, docker_output):
+    custody_id, problems = custody_group(custody, instance.get("vpc"))
+    problems += rule_problems(groups, custody_id)
+    custody_open = any(planned_custody_rule(rule, custody_id) for group in groups.get("SecurityGroups", []) for rule in group.get("IpPermissions", []))
+    extra = {}
+    for host, port in addresses_outside_loopback(ss_output) | docker_addresses_outside_loopback(docker_output):
+        if port in OUTSIDE_PORTS or (port == CUSTODY_PORT and custody_open and host == instance.get("ip")):
+            continue
+        extra.setdefault(port, set()).add(host)
+    for port in sorted(extra):
+        where = f" on {sorted(extra[port])}" if port == CUSTODY_PORT else ""
+        problems.append(f"the host listens on {port} outside loopback{where}")
     return problems
 
 
@@ -556,15 +602,15 @@ def smoke(pilot, run, phase, lifespan, skip_cleanup):
                 problems.append(f"{path} answers {status}, not 404")
         check("5.6", "kratos_admin_and_inner_ports_are_closed_from_outside", problems)
 
-        problems = []
-        instance = pilot.tf("output", "-raw", "exchange_instance_id").strip()
-        groups = json.loads(pilot.aws("ec2", "describe-instances", "--region", "us-east-1", "--instance-ids", instance,
-                                      "--query", "Reservations[0].Instances[0].SecurityGroups[].GroupId", "--output", "json"))
-        problems += rule_problems(json.loads(pilot.aws("ec2", "describe-security-groups", "--region", "us-east-1", "--group-ids", *groups, "--output", "json")))
-        extra = listening_outside_loopback(pilot.ssh("sudo -n ss -tlnH").stdout) - OUTSIDE_PORTS
-        extra |= docker_ports_outside_loopback(pilot.ssh("sudo -n docker ps --format '{{.Ports}}'").stdout) - OUTSIDE_PORTS
-        problems += [f"the host listens on {p} outside loopback" for p in sorted(extra)]
-        check("5.7", "live_bounds_match_the_plan", problems)
+        instance_id = pilot.tf("output", "-raw", "exchange_instance_id").strip()
+        instance = json.loads(pilot.aws("ec2", "describe-instances", "--region", "us-east-1", "--instance-ids", instance_id, "--query",
+                                        "Reservations[0].Instances[0].{groups: SecurityGroups[].GroupId, vpc: VpcId, ip: PrivateIpAddress}",
+                                        "--output", "json"))
+        groups = json.loads(pilot.aws("ec2", "describe-security-groups", "--region", "us-east-1", "--group-ids", *instance["groups"], "--output", "json"))
+        custody = json.loads(pilot.aws("ec2", "describe-security-groups", "--region", "us-east-1", "--filters", f"Name=group-name,Values={CUSTODY_GROUP}",
+                                       f"Name=vpc-id,Values={instance['vpc']}", f"Name=owner-id,Values={PILOT_ACCOUNT}", "--output", "json"))
+        check("5.7", "live_bounds_match_the_plan",
+              bounds_problems(instance, groups, custody, pilot.ssh("sudo -n ss -tlnH").stdout, pilot.ssh("sudo -n docker ps --format '{{.Ports}}'").stdout))
 
         problems = []
         if all("client" in u for u in users.values()):

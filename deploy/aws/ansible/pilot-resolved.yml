@@ -1,0 +1,28 @@
+- name: systemd-resolved's drop-in directory
+  ansible.builtin.file:
+    path: /etc/systemd/resolved.conf.d
+    state: directory
+    mode: "0755"
+
+- name: systemd-resolved answers no LLMNR or mDNS, so nothing listens on 5355 or 5353
+  ansible.builtin.copy:
+    dest: /etc/systemd/resolved.conf.d/10-fbx.conf
+    content: |
+      [Resolve]
+      LLMNR=no
+      MulticastDNS=no
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart systemd-resolved
+
+- name: The resolver's settings apply before its listeners are read
+  ansible.builtin.meta: flush_handlers
+
+- name: Nothing listens on 5355 or 5353
+  ansible.builtin.command:
+    cmd: ss -Htuln '( sport = :5355 or sport = :5353 )'
+  register: resolver_listen
+  changed_when: false
+  check_mode: false
+  failed_when: resolver_listen.rc != 0 or resolver_listen.stdout_lines | length > 0
