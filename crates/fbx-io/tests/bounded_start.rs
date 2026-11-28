@@ -1147,3 +1147,127 @@ async fn the_walk_takes_no_lease_and_writes_nothing() {
     let read_only = reader(&w).await.read_only().await.expect("the setting");
     assert!(read_only, "the walk's connection is read-only");
 }
+
+const G2: Generation = Generation::new(0x7c21_5a0e_4d18_93b4_0a2b_8e6f_5e6f_3c4d);
+
+async fn admin_execute(w: &World, sql: &str, first: u64) {
+    let first = i64::try_from(first).expect("a sequence");
+    let changed = connect(&w.admin_url)
+        .await
+        .execute(sql, &[&first])
+        .await
+        .expect("the admin changes the row");
+    assert_eq!(changed, 1, "{sql}");
+}
+
+async fn delete_row(w: &World, segment: u64) {
+    admin_execute(
+        w,
+        "DELETE FROM segment WHERE first = $1",
+        key(segment).first(),
+    )
+    .await;
+}
+
+async fn forge_generation(w: &World, segment: u64) {
+    let first = i64::try_from(key(segment).first()).expect("a sequence");
+    let forged = G2.get().to_be_bytes().to_vec();
+    let changed = connect(&w.admin_url)
+        .await
+        .execute(
+            "UPDATE segment SET generation = $1 WHERE first = $2",
+            &[&forged, &first],
+        )
+        .await
+        .expect("the admin forges the row's generation");
+    assert_eq!(changed, 1);
+}
+
+#[tokio::test]
+async fn the_background_walk_records_a_missing_segment_row() {
+    let w = world().await;
+    let store = w.store();
+    let mut db = planted(20, &store, &w).await;
+    let to = acknowledged(&mut db, &store).await;
+    delete_row(&w, 7).await;
+    let walked = walk_all(&mut db, reader(&w).await, &store, to, trusted_now()).await;
+    let found = breach(&walked).expect("a missing row is a breach");
+    assert_eq!(found.key, key(7), "{found:?}");
+    assert!(found.why.contains("no segment row starts at"), "{found:?}");
+    let mark = db.walk_mark().await.expect("the walk mark");
+    assert_eq!(mark.through.map(|c| c.position.seq()), Some(end_of(6)));
+    assert_eq!(mark.breach, Some(found));
+    let refused = Archiver::reconcile(&mut db, &store, trusted_now())
+        .await
+        .expect_err("the next start refuses on the recorded breach");
+    assert!(refused.is_integrity_breach(), "{refused}");
+}
+
+#[tokio::test]
+async fn the_background_walk_records_rows_that_end_before_the_acknowledged_point() {
+    let w = world().await;
+    let store = w.store();
+    let mut db = planted(20, &store, &w).await;
+    let to = acknowledged(&mut db, &store).await;
+    assert_eq!(to.map(|c| c.position.seq()), Some(end_of(20)));
+    delete_row(&w, 20).await;
+    let walked = walk_all(&mut db, reader(&w).await, &store, to, trusted_now()).await;
+    let found = breach(&walked).expect("rows short of the acknowledged point are a breach");
+    assert_eq!(found.key, key(20), "{found:?}");
+    assert_eq!(checked(&walked), 19);
+    let mark = db.walk_mark().await.expect("the walk mark");
+    assert_eq!(mark.through.map(|c| c.position.seq()), Some(end_of(19)));
+}
+
+#[tokio::test]
+async fn the_background_walk_records_a_mark_whose_hash_the_next_segment_does_not_chain_to() {
+    let w = world().await;
+    let store = w.store();
+    let mut db = planted(20, &store, &w).await;
+    let to = acknowledged(&mut db, &store).await;
+    let forged = Checkpoint::new(
+        fbx_journal::Position::new(G1, end_of(5)),
+        fbx_journal::RecordHash::from_bytes([0x11; 32]),
+    );
+    let page = Archiver::walk_page(&reader(&w).await, &store, Some(forged), to, trusted_now())
+        .await
+        .expect("a page");
+    let found = page.breach.expect("a broken link is a breach");
+    assert_eq!(found.key, key(6), "{found:?}");
+    assert!(found.why.contains("chain"), "{found:?}");
+    assert_eq!(page.through, Some(forged));
+    assert_eq!(page.checked, 0);
+}
+
+#[tokio::test]
+async fn the_background_walk_records_a_row_naming_another_generation() {
+    let w = world().await;
+    let store = w.store();
+    let mut db = planted(20, &store, &w).await;
+    let to = acknowledged(&mut db, &store).await;
+    forge_generation(&w, 5).await;
+    let walked = walk_all(&mut db, reader(&w).await, &store, to, trusted_now()).await;
+    let found = breach(&walked).expect("a forged generation is a breach");
+    assert_eq!(found.key, SegmentKey::new(G2, key(5).first()), "{found:?}");
+    assert!(
+        found.why.contains("no longer matches its rows"),
+        "{found:?}"
+    );
+    let mark = db.walk_mark().await.expect("the walk mark");
+    assert_eq!(mark.through.map(|c| c.position.seq()), Some(end_of(4)));
+}
+
+#[tokio::test]
+async fn a_start_whose_last_row_names_another_generation_is_refused() {
+    let w = world().await;
+    let store = w.store();
+    let db = planted(10, &store, &w).await;
+    forge_generation(&w, 10).await;
+    let (_, result, _, _) = traced_reconcile(db, &store).await;
+    let error = result.expect_err("a forged generation at the tail");
+    assert!(error.is_chain_break(), "{error}");
+    assert!(
+        error.to_string().contains("no longer matches its rows"),
+        "{error}"
+    );
+}
