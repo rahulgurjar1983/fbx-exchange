@@ -39,6 +39,8 @@ pub enum Reason {
     Closing,
     /// A mainnet journal takes only account openings and orders from accounts.
     Mainnet,
+    /// The journal's terms list no asset for the faucet to pay (plan 1zb section 16, slice FA).
+    FaucetClosed,
 }
 
 #[derive(Debug)]

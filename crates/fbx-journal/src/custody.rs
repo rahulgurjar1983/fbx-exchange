@@ -114,6 +114,16 @@ pub const fn hard_maximum(asset: Asset) -> u128 {
 
 const ASSETS: [Asset; 4] = [Asset::Btc, Asset::Eth, Asset::Trx, Asset::Usdt];
 
+/// The assets a faucet claim may pay (record format 1, section 6), by id rising.
+const FAUCET_ASSETS: [Asset; 2] = [Asset::Btc, Asset::Usdt];
+
+fn faucet_asset(id: &str) -> Result<Asset, JournalError> {
+    FAUCET_ASSETS
+        .into_iter()
+        .find(|a| asset_id(*a) == id)
+        .ok_or_else(|| JournalError::new("a faucet asset other than BTC or USDT", id))
+}
+
 /// One asset's business limits (record format 2, section 2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AssetLimits {
@@ -395,12 +405,14 @@ impl Limits {
 }
 
 /// The custody terms a format-2 generation's first record carries: its rails, its two operator
-/// keys and its limits (record format 2, section 2).
+/// keys, its limits (record format 2, section 2) and, when the terms list them, the assets the
+/// faucet pays (plan 1zb section 16, slice FA).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Custody {
     rails: Vec<Rail>,
     operators: [OperatorKey; 2],
     limits: Limits,
+    faucet: Option<Vec<Asset>>,
 }
 
 impl Custody {
@@ -496,7 +508,41 @@ impl Custody {
             rails,
             operators,
             limits: Limits::certification(),
+            faucet: None,
         })
+    }
+
+    /// These terms with the faucet paying exactly `assets`, at record format 1's amounts: an
+    /// empty list closes the faucet (plan 1zb section 16, slice FA). Terms without a list pay
+    /// both assets.
+    ///
+    /// # Errors
+    ///
+    /// Fails if an asset is not `BTC` or `USDT`, or the list is not by id rising and unique.
+    pub fn with_faucet_assets(self, assets: Vec<Asset>) -> Result<Self, JournalError> {
+        if let Some(other) = assets.iter().find(|a| !FAUCET_ASSETS.contains(a)) {
+            return Err(JournalError::new(
+                "a faucet asset other than BTC or USDT",
+                asset_id(*other),
+            ));
+        }
+        if assets.windows(2).any(|w| asset_id(w[0]) >= asset_id(w[1])) {
+            return Err(JournalError::new(
+                "faucet assets are not by id rising and unique",
+                assets.len(),
+            ));
+        }
+        Ok(Self {
+            faucet: Some(assets),
+            ..self
+        })
+    }
+
+    /// The assets the faucet pays, if the terms list them: `None` pays both of record format 1's
+    /// (plan 1zb section 16, slice FA).
+    #[must_use]
+    pub fn faucet_assets(&self) -> Option<&[Asset]> {
+        self.faucet.as_deref()
     }
 
     /// These terms with `limits` in place of certification's.
@@ -549,6 +595,9 @@ impl Custody {
             self.operators.iter().map(ToString::to_string).collect(),
             self.limits.to_wire(),
             self.limits.markets.to_wire(),
+            self.faucet
+                .as_ref()
+                .map(|f| f.iter().map(|a| asset_id(*a).to_owned()).collect()),
         )
     }
 
@@ -557,6 +606,7 @@ impl Custody {
         operators: &[String],
         limits: &BTreeMap<String, LimitWire>,
         markets: &BTreeMap<String, MarketWire>,
+        faucet: Option<&[String]>,
     ) -> Result<Self, JournalError> {
         let [a, b] = operators else {
             return Err(JournalError::new(
@@ -574,13 +624,23 @@ impl Custody {
                 })
             })
             .collect::<Result<Vec<_>, JournalError>>()?;
-        Self::new(rails, [a.parse()?, b.parse()?])?
-            .with_limits(Limits::from_wire(limits)?.with_markets(MarketLimits::from_wire(markets)?))
+        let terms = Self::new(rails, [a.parse()?, b.parse()?])?.with_limits(
+            Limits::from_wire(limits)?.with_markets(MarketLimits::from_wire(markets)?),
+        )?;
+        match faucet {
+            None => Ok(terms),
+            Some(ids) => terms.with_faucet_assets(
+                ids.iter()
+                    .map(|id| faucet_asset(id))
+                    .collect::<Result<_, _>>()?,
+            ),
+        }
     }
 
     /// The terms a launch-terms file states (spec 1z section 2): `operators` and `rails` as a
-    /// launch carries them, and `limits` and `markets` both or neither, certification's when
-    /// neither is given. Every field of a rail and a limit must be present, `null` where the
+    /// launch carries them, `limits` and `markets` both or neither, certification's when
+    /// neither is given, and `faucet_assets` if the faucet pays only some assets
+    /// ([`Custody::with_faucet_assets`]). Every field of a rail and a limit must be present, `null` where the
     /// launch writes `null`; unknown and repeated fields, a `null` in place of `limits` or
     /// `markets`, and anything after the JSON value are refused. Arrays are taken in their
     /// canonical order or refused, never sorted, and the terms are checked as a launch's are
@@ -614,7 +674,13 @@ impl Custody {
                 token: r.token,
             })
             .collect();
-        Self::from_wire(rails, &file.operators, &limits, &markets)
+        Self::from_wire(
+            rails,
+            &file.operators,
+            &limits,
+            &markets,
+            file.faucet_assets.as_deref(),
+        )
     }
 
     /// The `limits` and `markets` fields these terms launch with, in the launch record's wire
@@ -641,6 +707,8 @@ struct TermsFile {
     limits: Option<LimitsFile>,
     #[serde(default, deserialize_with = "present")]
     markets: Option<MarketsFile>,
+    #[serde(default, deserialize_with = "present")]
+    faucet_assets: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -743,6 +811,7 @@ pub(crate) type TermsWire = (
     Vec<String>,
     BTreeMap<String, LimitWire>,
     BTreeMap<String, MarketWire>,
+    Option<Vec<String>>,
 );
 
 #[derive(Serialize, Deserialize)]

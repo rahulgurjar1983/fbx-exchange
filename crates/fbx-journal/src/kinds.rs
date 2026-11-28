@@ -200,6 +200,18 @@ fn check_references(body: &Body) -> Result<(), JournalError> {
     }
 }
 
+/// Whether a claim's credits are record format 1's two or, under record format 2, one of them
+/// alone, as terms whose `faucet_assets` lists one asset pay (plan 1zb section 16, slice FA).
+/// Which applies follows the generation's terms, which replay checks when it runs the claim
+/// again.
+fn faucet_credits_allowed(credits: &[Credit], format: RecordFormat) -> Result<bool, JournalError> {
+    let all = format_1_credits()?;
+    Ok(match format {
+        RecordFormat::One => credits[..] == all,
+        RecordFormat::Two => [&all[..], &all[..1], &all[1..]].contains(&credits),
+    })
+}
+
 /// Whether a place or a modify may carry a reject name only record format 2 has: `frozen`, for
 /// accounts in debt (section 4, "The freeze"), and rule version 2's `price_range` and
 /// `value_too_large` (section 9).
@@ -211,7 +223,8 @@ fn format_2_allowed(reason: Reject, format: RecordFormat) -> bool {
 }
 
 /// The amounts record format 1 allows (section 6): a faucet claim credits exactly its two
-/// amounts, and a BTC balance moves only in whole lots; record format 2 keeps them and adds
+/// amounts, and a BTC balance moves only in whole lots; record format 2 keeps them, lets a claim
+/// credit one of the two (plan 1zb section 16, slice FA), and adds
 /// `frozen`, `price_range` and `value_too_large` to the reasons a place or a modify may carry. The writer checks before it writes and
 /// replay checks what it reads.
 #[expect(clippy::too_many_lines, reason = "the match lists every variant")]
@@ -281,9 +294,9 @@ pub(crate) fn check_kinds(body: &Body, format: RecordFormat) -> Result<(), Journ
         Body::RegionLossRecovery { orphaned, .. } if !rising(orphaned.iter()) => Err(
             JournalError::new("orphaned segment keys not rising", format!("{orphaned:?}")),
         ),
-        Body::FaucetCredit { credits, .. } if credits[..] != format_1_credits()? => {
+        Body::FaucetCredit { credits, .. } if !faucet_credits_allowed(credits, format)? => {
             Err(JournalError::new(
-                "a faucet credit other than format 1's",
+                "a faucet credit other than format 1's or, under format 2, one of its two",
                 format!("{credits:?}"),
             ))
         }

@@ -1919,6 +1919,25 @@ impl Ledgers {
         self.house.get(&asset).copied().unwrap_or(0)
     }
 
+    /// The assets the generation's terms let the faucet pay, if they list them (plan 1zb section
+    /// 16, slice FA).
+    pub(crate) fn faucet_assets(&self) -> Option<&[Asset]> {
+        self.terms.faucet_assets()
+    }
+
+    /// Takes the faucet list of the generation's first record, which a snapshot does not hold
+    /// (plan 1zb section 16, slice FA).
+    pub(crate) fn list_faucet(&mut self, journal: &Custody) -> Result<(), String> {
+        if let Some(assets) = journal.faucet_assets() {
+            self.terms = self
+                .terms
+                .clone()
+                .with_faucet_assets(assets.to_vec())
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
     /// Whether the houses cover every credit.
     pub(crate) fn covers(&self, credits: &[Credit]) -> bool {
         credits
