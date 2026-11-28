@@ -13,7 +13,7 @@ use fbx_budget::{COMMIT_MARGIN, CONFIRMED_WITHIN, MAX_LEASE};
 use fbx_core::engine::{BTC_FAUCET_SATS, Place, Reject, Reply, TimeInForce, USDT_FAUCET_MICROS};
 use fbx_core::{AccountId, Lots, OrderId, Price, Rotation, Side};
 use fbx_io::trace::{Event, Trace};
-use fbx_io::{JournalBounds, JournalDb, SegmentStore, install};
+use fbx_io::{ArchiveReader, Archiver, JournalBounds, JournalDb, SegmentStore, install};
 use fbx_journal::{
     AdjustReason, Asset, AssetLimits, AttemptKind, Block, Body, BroadcastResult, Chain, Checkpoint,
     Custody, CustodyBalance, CustodyEvent, Feed, FinalOut, Generation, Identity, Ledger, Limits,
@@ -14929,4 +14929,176 @@ async fn a_writer_whose_transaction_bound_fires_stops() {
     txn.rollback()
         .await
         .expect("the admin session lets the row go");
+}
+
+fn test_s3() -> S3 {
+    S3::from_conf(
+        aws_sdk_s3::Config::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .endpoint_url(env("FBX_TEST_S3_ENDPOINT"))
+            .region(Region::new("us-east-1"))
+            .credentials_provider(Credentials::new(
+                env("FBX_TEST_S3_ACCESS_KEY"),
+                env("FBX_TEST_S3_SECRET_KEY"),
+                None,
+                None,
+                "test",
+            ))
+            .force_path_style(true)
+            .build(),
+    )
+}
+
+async fn archived_segments(w: &World, segments: u32) -> Writer {
+    let db = JournalDb::connect(&w.writer_url, "walk", Duration::from_secs(1))
+        .await
+        .expect("the lease is free");
+    let mut writer = Writer::start(
+        db,
+        w.store.clone(),
+        G1,
+        UtcMicros::new(T0),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("start");
+    handle(&mut writer, Request::OpenAccount(A)).await;
+    writer.archive().await.expect("the first segment");
+    for day in 1..segments {
+        handle(&mut writer, Request::Faucet(A, day)).await;
+        writer.archive().await.expect("a segment each time");
+    }
+    writer
+}
+
+async fn segment_key(w: &World, nth: i64) -> SegmentKey {
+    let row = connect(&w.admin_url)
+        .await
+        .query_one(
+            "SELECT generation, first FROM segment ORDER BY first OFFSET $1 LIMIT 1",
+            &[&nth],
+        )
+        .await
+        .expect("a defined segment");
+    let generation: &[u8] = row.get(0);
+    let first: i64 = row.get(1);
+    SegmentKey::new(
+        Generation::new(u128::from_be_bytes(
+            generation.try_into().expect("16 bytes"),
+        )),
+        u64::try_from(first).expect("a sequence"),
+    )
+}
+
+async fn reader(w: &World) -> ArchiveReader {
+    ArchiveReader::connect(&w.writer_url)
+        .await
+        .expect("a read-only journal connection")
+}
+
+#[tokio::test]
+async fn the_writer_records_a_clean_walk_page_and_keeps_trading() {
+    let w = world().await;
+    let mut writer = archived_segments(&w, 5).await;
+    let reader = reader(&w).await;
+    let page = Archiver::walk_page(&reader, &w.store, None, writer.acknowledged())
+        .await
+        .expect("a page");
+    assert_eq!(page.checked, 5);
+    assert!(page.breach.is_none());
+    writer.note_walk(&page).await.expect("a clean page is noted");
+    let mark = reader.walk_mark().await.expect("the mark");
+    assert_eq!(mark.through, writer.acknowledged());
+    assert!(mark.breach.is_none());
+    assert!(!writer.is_stopped());
+    assert_eq!(handle(&mut writer, Request::Faucet(A, 99)).await, Reply::Done);
+}
+
+#[tokio::test]
+async fn a_walk_breach_is_recorded_stops_the_writer_and_refuses_the_next_start() {
+    let w = world().await;
+    let mut writer = archived_segments(&w, 5).await;
+    let key = segment_key(&w, 1).await;
+    test_s3()
+        .delete_object()
+        .bucket(&w.bucket)
+        .key(key.to_string())
+        .send()
+        .await
+        .expect("a lock allows a delete marker");
+    let reader = reader(&w).await;
+    let page = Archiver::walk_page(&reader, &w.store, None, writer.acknowledged())
+        .await
+        .expect("a page");
+    assert_eq!(page.breach.as_ref().map(|b| b.key), Some(key));
+    let e = writer
+        .note_walk(&page)
+        .await
+        .expect_err("a breach stops the writer");
+    assert!(e.is_integrity_breach(), "an integrity breach, not {e}");
+    assert!(
+        e.to_string().contains(&key.to_string()),
+        "the stop names the key: {e}"
+    );
+    assert!(writer.is_stopped());
+    let refused = writer
+        .handle(Request::Faucet(A, 99), UtcMicros::new(T0 + 1_000), REF)
+        .await
+        .expect_err("a stopped writer trades no more");
+    assert!(refused.is_stopped(), "{refused}");
+    let mark = reader.walk_mark().await.expect("the mark");
+    assert_eq!(mark.breach.map(|b| b.key), Some(key));
+    drop(writer);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "lets the stopped writer's 1 s lease lapse in real time before the next start"
+    )]
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let db = JournalDb::connect(&w.writer_url, "next", Duration::from_secs(1))
+        .await
+        .expect("the lease has run out");
+    let e = Writer::start(
+        db,
+        w.store.clone(),
+        G1,
+        UtcMicros::new(T0),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect_err("a recorded breach refuses every later start");
+    assert!(e.is_integrity_breach(), "an integrity breach, not {e}");
+    assert!(e.to_string().contains(&key.to_string()), "{e}");
+}
+
+#[tokio::test]
+async fn a_breach_found_while_archiving_is_recorded_for_every_later_start() {
+    let w = world().await;
+    let mut writer = archived_segments(&w, 3).await;
+    handle(&mut writer, Request::Faucet(A, 50)).await;
+    let next = writer
+        .acknowledged()
+        .expect("archived")
+        .position
+        .seq()
+        .checked_add(1)
+        .expect("a next record");
+    let key = SegmentKey::new(writer.head().generation(), next);
+    test_s3()
+        .put_object()
+        .bucket(&w.bucket)
+        .key(key.to_string())
+        .body(aws_sdk_s3::primitives::ByteStream::from_static(
+            b"not the segment\n",
+        ))
+        .send()
+        .await
+        .expect("other bytes under the next key");
+    let e = writer
+        .archive()
+        .await
+        .expect_err("other bytes under the key it puts");
+    assert!(e.is_integrity_breach(), "an integrity breach, not {e}");
+    assert!(writer.is_stopped());
+    let mark = reader(&w).await.walk_mark().await.expect("the mark");
+    assert_eq!(mark.breach.map(|b| b.key), Some(key));
 }
