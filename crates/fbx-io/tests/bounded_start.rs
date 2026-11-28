@@ -285,7 +285,7 @@ async fn traced_reconcile(
     let mut db = db.traced(trace.clone());
     let store = store.clone().traced(trace.clone());
     let started = Instant::now();
-    let result = Archiver::reconcile(&mut db, &store).await;
+    let result = Archiver::reconcile(&mut db, &store, trusted_now()).await;
     let took = started.elapsed();
     (db, result, trace.events(), took)
 }
@@ -493,6 +493,18 @@ fn now_micros() -> u64 {
     .expect("a time in range")
 }
 
+fn trusted_now() -> UtcMicros {
+    UtcMicros::new(now_micros())
+}
+
+/// A trusted time past the expiry of a segment whose next one was defined now: the expiry, and a
+/// day for the rounding to midnight.
+fn after_expiry() -> UtcMicros {
+    let day = u64::try_from(fbx_budget::RETENTION_DAY.as_micros()).expect("a day");
+    let expiry = u64::try_from(EXPIRY.as_micros()).expect("the expiry");
+    UtcMicros::new(now_micros() + expiry + day)
+}
+
 fn breach_at(segment: u64) -> Breach {
     Breach {
         key: key(segment),
@@ -519,7 +531,7 @@ async fn a_new_or_existing_journal_starts_with_an_empty_walk_mark() {
         },
         "no walk has run yet"
     );
-    let archiver = Archiver::reconcile(&mut db, &store)
+    let archiver = Archiver::reconcile(&mut db, &store, trusted_now())
         .await
         .expect("an existing journal starts with no manual step");
     assert_eq!(acknowledged_seq(&archiver), Some(end_of(10)));
@@ -538,7 +550,7 @@ async fn a_start_after_a_recorded_breach_is_refused() {
     })
     .await
     .expect("the breach is recorded");
-    let error = Archiver::reconcile(&mut db, &store)
+    let error = Archiver::reconcile(&mut db, &store, trusted_now())
         .await
         .expect_err("a recorded breach refuses every later start");
     assert!(error.is_integrity_breach(), "{error}");
@@ -679,7 +691,7 @@ async fn a_start_down_past_the_expiry_names_the_expiry() {
     journal.segments(&mut db, &store, 10, true).await;
     w.delete_marker(key(9)).await;
     w.delete_marker(key(10)).await;
-    let error = Archiver::reconcile(&mut db, &store)
+    let error = Archiver::reconcile(&mut db, &store, after_expiry())
         .await
         .expect_err("both tail segments expired");
     assert!(error.is_expired(), "{error}");
@@ -696,7 +708,7 @@ async fn an_expired_one_before_the_last_with_the_last_present_starts() {
     let mut journal = Journal::new();
     journal.segments(&mut db, &store, 10, true).await;
     w.delete_marker(key(9)).await;
-    let archiver = Archiver::reconcile(&mut db, &store)
+    let archiver = Archiver::reconcile(&mut db, &store, after_expiry())
         .await
         .expect("an expired object is not a breach under the expiry");
     assert_eq!(acknowledged_seq(&archiver), Some(end_of(10)));
@@ -711,7 +723,7 @@ async fn a_young_missing_tail_is_a_chain_break_under_the_expiry() {
     journal.segments(&mut db, &store, 10, true).await;
     w.delete_marker(key(9)).await;
     w.delete_marker(key(10)).await;
-    let error = Archiver::reconcile(&mut db, &store)
+    let error = Archiver::reconcile(&mut db, &store, trusted_now())
         .await
         .expect_err("two young segments missing");
     assert!(error.is_chain_break(), "{error}");
@@ -726,7 +738,7 @@ async fn a_young_missing_one_before_the_last_is_a_breach_under_the_expiry() {
     let mut journal = Journal::at(now_micros());
     journal.segments(&mut db, &store, 10, true).await;
     w.delete_marker(key(9)).await;
-    let error = Archiver::reconcile(&mut db, &store)
+    let error = Archiver::reconcile(&mut db, &store, trusted_now())
         .await
         .expect_err("a young object deleted is no expiry");
     assert!(error.is_integrity_breach(), "{error}");
@@ -777,7 +789,7 @@ fn upto(segment: u64, db_segment: &fbx_journal::Segment) -> Checkpoint {
 }
 
 async fn acknowledged(db: &mut JournalDb, store: &SegmentStore) -> Option<Checkpoint> {
-    Archiver::reconcile(db, store)
+    Archiver::reconcile(db, store, trusted_now())
         .await
         .expect("reconcile")
         .acknowledged()
@@ -793,6 +805,7 @@ async fn walk_all(
     reader: ArchiveReader,
     store: &SegmentStore,
     upto: Option<Checkpoint>,
+    now: UtcMicros,
 ) -> Walked {
     let trace = Trace::default();
     let reader = reader.traced(trace.clone());
@@ -800,7 +813,7 @@ async fn walk_all(
     let mut pages = Vec::new();
     loop {
         let mark = db.walk_mark().await.expect("the walk mark");
-        let page = Archiver::walk_page(&reader, &store, mark.through, upto)
+        let page = Archiver::walk_page(&reader, &store, mark.through, upto, now)
             .await
             .expect("a walk page");
         db.note_walk(&WalkMark {
@@ -845,11 +858,11 @@ async fn walk_finds(
     plant: u64,
 ) -> (Breach, WalkMark, IoError) {
     let to = acknowledged(&mut db, store).await;
-    let walked = walk_all(&mut db, reader(w).await, store, to).await;
+    let walked = walk_all(&mut db, reader(w).await, store, to, trusted_now()).await;
     let found = breach(&walked).expect("the walk finds the planted breach");
     assert_eq!(found.key, key(plant), "{found:?}");
     let mark = db.walk_mark().await.expect("the walk mark");
-    let refused = Archiver::reconcile(&mut db, store)
+    let refused = Archiver::reconcile(&mut db, store, trusted_now())
         .await
         .expect_err("the next start refuses on the recorded breach");
     (found, mark, refused)
@@ -938,7 +951,7 @@ async fn the_background_walk_counts_expired_segments_and_breaks_on_early_missing
     w.delete_marker(key(1)).await;
     w.delete_marker(key(2)).await;
     let to = acknowledged(&mut db, &store).await;
-    let walked = walk_all(&mut db, reader(&w).await, &store, to).await;
+    let walked = walk_all(&mut db, reader(&w).await, &store, to, after_expiry()).await;
     assert_eq!(breach(&walked), None, "old missing objects are expired");
     assert_eq!(expired(&walked), 2);
     assert_eq!(checked(&walked), 10);
@@ -952,10 +965,89 @@ async fn the_background_walk_counts_expired_segments_and_breaks_on_early_missing
         .await;
     young.delete_marker(key(2)).await;
     let to = acknowledged(&mut young_db, &young_store).await;
-    let walked = walk_all(&mut young_db, reader(&young).await, &young_store, to).await;
+    let walked = walk_all(
+        &mut young_db,
+        reader(&young).await,
+        &young_store,
+        to,
+        trusted_now(),
+    )
+    .await;
     let found = breach(&walked).expect("a young object missing is a breach");
     assert_eq!(found.key, key(2));
     assert_eq!(expired(&walked), 0);
+}
+
+/// When segment `segment`'s row was defined, by the database's clock, in microseconds.
+async fn defined_at(w: &World, segment: u64) -> u64 {
+    let first = i64::try_from(key(segment).first()).expect("a sequence");
+    let micros: i64 = connect(&w.admin_url)
+        .await
+        .query_one(
+            "SELECT (extract(epoch FROM defined_at) * 1000000)::bigint FROM segment WHERE first = $1",
+            &[&first],
+        )
+        .await
+        .expect("a definition time")
+        .get(0);
+    u64::try_from(micros).expect("after 1970")
+}
+
+#[tokio::test]
+async fn a_segment_put_late_and_removed_before_its_put_expiry_is_a_breach() {
+    let w = world().await;
+    let store = w.store().with_expiry(EXPIRY);
+    let mut db = w.writer().await;
+    let mut journal = Journal::new();
+    journal.segments(&mut db, &store, 10, true).await;
+    w.delete_marker(key(2)).await;
+    let to = acknowledged(&mut db, &store).await;
+    let walked = walk_all(&mut db, reader(&w).await, &store, to, trusted_now()).await;
+    let found = breach(&walked)
+        .expect("records older than the expiry, put now and removed now, are no expiry");
+    assert_eq!(found.key, key(2), "{found:?}");
+    assert_eq!(expired(&walked), 0);
+}
+
+#[tokio::test]
+async fn a_start_missing_a_late_put_one_before_the_last_is_a_breach() {
+    let w = world().await;
+    let store = w.store().with_expiry(EXPIRY);
+    let mut db = w.writer().await;
+    let mut journal = Journal::new();
+    journal.segments(&mut db, &store, 10, true).await;
+    w.delete_marker(key(9)).await;
+    let error = Archiver::reconcile(&mut db, &store, trusted_now())
+        .await
+        .expect_err("old records put now and removed now are no expiry");
+    assert!(error.is_integrity_breach(), "{error}");
+}
+
+#[tokio::test]
+async fn a_late_put_expires_at_the_first_midnight_after_the_next_definition_plus_the_expiry() {
+    let w = world().await;
+    let store = w.store().with_expiry(EXPIRY);
+    let mut db = w.writer().await;
+    let mut journal = Journal::new();
+    journal.segments(&mut db, &store, 10, true).await;
+    w.delete_marker(key(2)).await;
+    let to = acknowledged(&mut db, &store).await;
+    let day = u64::try_from(fbx_budget::RETENTION_DAY.as_micros()).expect("a day");
+    let expiry = u64::try_from(EXPIRY.as_micros()).expect("the expiry");
+    let due = (defined_at(&w, 3).await + expiry) / day * day + day;
+    let early = Archiver::walk_page(&reader(&w).await, &store, None, to, UtcMicros::new(due - 1))
+        .await
+        .expect("a page");
+    assert_eq!(
+        early.breach.map(|b| b.key),
+        Some(key(2)),
+        "a microsecond before that midnight it is a breach"
+    );
+    let at = Archiver::walk_page(&reader(&w).await, &store, None, to, UtcMicros::new(due))
+        .await
+        .expect("a page");
+    assert_eq!(at.breach, None, "at that midnight it is expired");
+    assert_eq!((at.checked, at.expired), (10, 1));
 }
 
 #[tokio::test]
@@ -973,7 +1065,7 @@ async fn the_walk_stops_at_the_acknowledged_point() {
         .expect("read")
         .expect("defined");
     assert_eq!(to, Some(upto(10, &ten)));
-    let walked = walk_all(&mut db, reader(&w).await, &store, to).await;
+    let walked = walk_all(&mut db, reader(&w).await, &store, to, trusted_now()).await;
     assert_eq!(breach(&walked), None, "the segment in flight is not walked");
     assert_eq!(checked(&walked), 10);
     assert_eq!(db.walk_mark().await.expect("mark").through, to);
@@ -988,7 +1080,7 @@ async fn the_walk_is_incremental_and_resumes_after_a_restart() {
     let chunk = u64::try_from(fbx_budget::REPLAY_CHUNK).expect("a page");
     journal.segments(&mut db, &store, chunk + 50, true).await;
     let to = acknowledged(&mut db, &store).await;
-    let first = Archiver::walk_page(&reader(&w).await, &store, None, to)
+    let first = Archiver::walk_page(&reader(&w).await, &store, None, to, trusted_now())
         .await
         .expect("one page");
     assert_eq!(first.checked, chunk, "one page of keys a statement");
@@ -999,12 +1091,12 @@ async fn the_walk_is_incremental_and_resumes_after_a_restart() {
     })
     .await
     .expect("noted");
-    let resumed = walk_all(&mut db, reader(&w).await, &store, to).await;
+    let resumed = walk_all(&mut db, reader(&w).await, &store, to, trusted_now()).await;
     assert_eq!(checked(&resumed), 50, "the walk resumes from its mark");
     assert_eq!(resumed.gets, 50);
     journal.segments(&mut db, &store, 100, true).await;
     let to = acknowledged(&mut db, &store).await;
-    let next = walk_all(&mut db, reader(&w).await, &store, to).await;
+    let next = walk_all(&mut db, reader(&w).await, &store, to, trusted_now()).await;
     assert_eq!(
         checked(&next),
         100,
@@ -1032,7 +1124,7 @@ async fn the_walk_takes_no_lease_and_writes_nothing() {
             .expect("the lease row");
         (row.get(0), row.get(1))
     };
-    let page = Archiver::walk_page(&reader(&w).await, &store, None, to)
+    let page = Archiver::walk_page(&reader(&w).await, &store, None, to, trusted_now())
         .await
         .expect("a page");
     assert!(page.done);

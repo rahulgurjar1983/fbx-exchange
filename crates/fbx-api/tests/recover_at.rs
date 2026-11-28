@@ -1333,7 +1333,7 @@ async fn walk_to_acknowledged(j: &Journal, writer: &mut Writer) -> u64 {
     let mut from = reader.walk_mark().await.expect("the walk mark").through;
     let mut checked = 0;
     loop {
-        let page = Archiver::walk_page(&reader, &store, from, upto)
+        let page = Archiver::walk_page(&reader, &store, from, upto, now())
             .await
             .expect("a walk page");
         assert_eq!(page.breach, None, "{page:?}");

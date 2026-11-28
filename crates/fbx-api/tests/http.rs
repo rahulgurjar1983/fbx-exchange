@@ -18408,6 +18408,47 @@ async fn the_archive_walk_records_a_breach_and_the_writer_stops_trading() {
 }
 
 #[tokio::test]
+async fn the_archive_walk_judges_expiry_by_the_service_clock() {
+    let p = parts().await;
+    let writer = seeded(&p, 5).await;
+    let key = nth_segment(&p, 1).await;
+    s3_at(&env("FBX_TEST_S3_ENDPOINT"))
+        .delete_object()
+        .bucket(&p.bucket)
+        .key(key.to_string())
+        .send()
+        .await
+        .expect("a lock allows a delete marker");
+    let expiry = Duration::from_hours(48);
+    let past = now_micros().get()
+        + u64::try_from((expiry + fbx_budget::RETENTION_DAY).as_micros()).expect("in range");
+    let clock = Arc::new(ManualClock::new(UtcMicros::new(past), HEALTHY));
+    let s = Box::pin(serve_writer(p, Arc::clone(&clock), config(), writer)).await;
+    let (report, mut lines) = walk_lines();
+    let _walk = tokio::spawn(s.app.archive_walk(
+        s.parts.journal_url.clone(),
+        s.parts.store.clone().with_expiry(expiry),
+        Arc::clone(&clock),
+        report,
+    ));
+    let line = tokio::time::timeout(Duration::from_secs(20), lines.recv())
+        .await
+        .expect("a walk within 20 s")
+        .expect("a line");
+    assert!(
+        line.starts_with("archive walk: ") && line.contains(" checked, 1 expired, "),
+        "on a service clock past the expiry the missing segment is expired, not a breach: {line}"
+    );
+    let mark = ArchiveReader::connect(&s.parts.journal_url)
+        .await
+        .expect("a reader")
+        .walk_mark()
+        .await
+        .expect("the mark");
+    assert_eq!(mark.breach, None, "no breach is recorded");
+}
+
+#[tokio::test]
 async fn the_archive_walk_runs_at_start_and_again_at_midnight_utc_on_the_service_clock() {
     let p = parts().await;
     let writer = seeded(&p, 5).await;

@@ -316,6 +316,18 @@ async fn session(w: &mut Writer) {
     accepted(w, place(B, 2, Side::Sell, 10_400_000, 3)).await;
 }
 
+fn trusted_now() -> UtcMicros {
+    UtcMicros::new(
+        u64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("after 1970")
+                .as_micros(),
+        )
+        .expect("a time in range"),
+    )
+}
+
 #[tokio::test]
 async fn a_restart_replays_the_journal_into_the_same_engine() {
     let w = world().await;
@@ -15001,9 +15013,15 @@ async fn the_writer_records_a_clean_walk_page_and_keeps_trading() {
     let w = world().await;
     let mut writer = archived_segments(&w, 5).await;
     let reader = reader(&w).await;
-    let page = Archiver::walk_page(&reader, &w.store, None, writer.acknowledged())
-        .await
-        .expect("a page");
+    let page = Archiver::walk_page(
+        &reader,
+        &w.store,
+        None,
+        writer.acknowledged(),
+        trusted_now(),
+    )
+    .await
+    .expect("a page");
     assert_eq!(page.checked, 5);
     assert!(page.breach.is_none());
     writer
@@ -15033,9 +15051,15 @@ async fn a_walk_breach_is_recorded_stops_the_writer_and_refuses_the_next_start()
         .await
         .expect("a lock allows a delete marker");
     let reader = reader(&w).await;
-    let page = Archiver::walk_page(&reader, &w.store, None, writer.acknowledged())
-        .await
-        .expect("a page");
+    let page = Archiver::walk_page(
+        &reader,
+        &w.store,
+        None,
+        writer.acknowledged(),
+        trusted_now(),
+    )
+    .await
+    .expect("a page");
     assert_eq!(page.breach.as_ref().map(|b| b.key), Some(key));
     let e = writer
         .note_walk(&page)

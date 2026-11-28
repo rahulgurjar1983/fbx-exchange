@@ -2210,6 +2210,7 @@ async fn a_second_install_applies_a_new_writer_password_and_a_missing_migration(
              'rail_paused', 'rail_resumed', 'rail_closing', 'funding_stop'); \
              DROP FUNCTION public.fbx_note_walk(bigint, bigint, bytea, bigint, bytea, text); \
              DROP TABLE public.archive_walk; \
+             ALTER TABLE public.segment DROP COLUMN defined_at; \
              DROP FUNCTION public.fbx_custody_lease(bigint, uuid, boolean); \
              DROP TABLE public.custody_lease; \
              DROP INDEX public.segment_last_idx; \
