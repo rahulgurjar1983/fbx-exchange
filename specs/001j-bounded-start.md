@@ -198,10 +198,26 @@ deletes rows, so it keeps the row that depends on them in the same transaction.
 - Equal bytes and adequate retention: fine.
 - **Missing, past the bucket's expiry**: expired, counted, not a breach. Expiry is the
   lifecycle's, not the lock's: `FBX_ARCHIVE_EXPIRY_DAYS` (certification: 2, as `stack.tf`; unset in
-  production, where nothing expires). A segment is expired once its last record's time plus that
-  many days, rounded up to the next 00:00 UTC (D5), has passed. A missing segment younger than
-  that is a breach, so a real deletion between day 1 (the lock ends) and day 2 is not taken for
-  expiry. Spec 1 Records 3 calls any delete marker a breach (`specs/001-crypto-batch-demo.md:571-577`);
+  production, where nothing expires). The lifecycle counts from the put, and a put can be late
+  (a bucket outage, a catch-up after a restart), so the count starts from the latest time the
+  put can have been made (review round 1, finding B). No put time is stored. The latest bound
+  the journal holds is the definition of the next segment: the archiver defines it only after
+  this one's put (`archive.rs` `step_until`; spec 1 Records 3, "It never starts the next segment
+  before then"). So the migration adds `segment.defined_at`, filled by the database's clock
+  (`fbx_now()`) when `fbx_define_segment` inserts the row; rows that exist when the migration
+  runs get the migration's time, which is later than their real definition, so it excuses less.
+  A missing segment is expired once the later of its last record's time and the next segment's
+  `defined_at`, plus that many days, rounded up to the next 00:00 UTC (D5), has passed on the
+  trusted clock (the walk: the service clock, and a walk on an untrusted reading fails and is
+  tried again; the start: the trusted time the writer starts at). A segment with no next segment
+  is never expired. A missing segment younger than that is a breach, so a real deletion between
+  day 1 (the lock ends) and day 2 is not taken for expiry. The database and the exchange share
+  one host clock on the pilot (Postgres runs in the same Compose stack, `deploy/compose.yaml`
+  `postgres`); a database clock behind the trusted one would excuse that much early.
+  `a_segment_put_late_and_removed_before_its_put_expiry_is_a_breach` and
+  `a_late_put_expires_at_the_first_midnight_after_the_next_definition_plus_the_expiry` (fbx-io
+  `bounded_start`), and `the_archive_walk_judges_expiry_by_the_service_clock` (fbx-api `http`),
+  go red without it. Spec 1 Records 3 calls any delete marker a breach (`specs/001-crypto-batch-demo.md:571-577`);
   this exception for certification needs a recorded spec amendment, owner decision 9.
 - Missing before its deadline, other bytes, or a version not locked to its deadline: an
   integrity breach. The task stops the writer through the stop latch it already has for a
