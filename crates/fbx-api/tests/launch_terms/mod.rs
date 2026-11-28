@@ -808,6 +808,63 @@ async fn money_rules_on_a_rails_journal_answer_as_on_main() {
     );
 }
 
+#[tokio::test]
+async fn a_terms_file_listing_usdt_pays_usdt_from_its_house_alone() {
+    let k = keys([81, 82]);
+    let mut file = regtest_terms(&k);
+    file["faucet_assets"] = json!(["USDT"]);
+    let mut l = launched(&file).await;
+    let key = new_key(&l).await;
+    let (status, answer) = l
+        .adjust(house_adjust(
+            &k,
+            (Asset::Usdt, "USDT"),
+            USDT_FAUCET,
+            (AdjustReason::Gain, "gain"),
+            1,
+        ))
+        .await;
+    assert_eq!(status, 200, "a signed gain is taken: {answer}");
+    let (status, answer) = claim(&mut l, &key, 1).await;
+    assert_eq!(
+        status, 200,
+        "the BTC house is empty and not needed: {answer}"
+    );
+    let records = l.x.records().await;
+    assert_eq!(
+        credited(&records, &key),
+        vec![(Asset::Usdt, u64::try_from(USDT_FAUCET).expect("fits"))],
+        "10,000 USDT alone"
+    );
+    assert_eq!(house(&records, Asset::Usdt), Some(0));
+    assert_eq!(
+        house(&records, Asset::Btc),
+        None,
+        "the BTC house is untouched"
+    );
+}
+
+#[tokio::test]
+async fn a_terms_file_listing_no_faucet_asset_answers_faucet_closed() {
+    let k = keys([83, 84]);
+    let mut file = regtest_terms(&k);
+    file["faucet_assets"] = json!([]);
+    let mut l = launched(&file).await;
+    let key = new_key(&l).await;
+    let before = l.x.records().await;
+    let (status, answer) = claim(&mut l, &key, 1).await;
+    assert_eq!(
+        (status, answer["code"].as_str()),
+        (409, Some("faucet_closed")),
+        "{answer}"
+    );
+    assert_eq!(
+        l.x.records().await,
+        before,
+        "a refused claim writes nothing"
+    );
+}
+
 fn house(records: &[Record], asset: Asset) -> Option<i128> {
     let account = ledger_id(Ledger::House, asset);
     records.iter().rev().find_map(|r| match &r.body {
