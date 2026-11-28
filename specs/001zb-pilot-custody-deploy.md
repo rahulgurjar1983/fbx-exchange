@@ -1180,34 +1180,37 @@ rollout journals beside the identity count; without it the step stops.
   faucet is a **prerequisite slice, not a note**:
   - **The owner's choice** (question 11): answered 2026-11-29, yes: a USDT-only faucet once the
     custody terms are present, with BTC by real deposits.
-  - **The rule (overseer ruling 2026-11-29, one rule for this whole plan).** A claim pays only
-    the faucet assets (0.1 BTC, 10,000 USDT) that have **no** rail in the generation's terms. It
-    needs and draws only those assets' houses. If every faucet asset has a rail, the claim is
-    refused with a typed reason. A journal with no rails, format 1 or format 2, pays both assets
-    exactly as today. The pilot's terms have the one rail `BTC/bitcoin-testnet4`, so there a
-    claim pays 10,000 USDT and never needs or touches the BTC house.
-  - **No version and no activation boundary.** The rule depends only on the terms, which are
-    fixed at launch. No journal with rails has ever been live: the pilot journal is format 1
-    with no rails, and it is wiped before the custody relaunch (start of this section, fact 35).
-    So no real old claim exists on a rails journal. The only one is the test vector
-    `crates/fbx-journal/tests/record_lines_format2.json` journal 2, line 9. **That recorded
-    vector may change only because format 2 was never live.** Its rails include
-    `USDT/ethereum-anvil` (lines 25 and 26 use it), so under the rule its claim is refused, and
-    lines 9 to 13 must leave the journal. The claim's 0.1 BTC funds later lines (16, 84 to 88, the
-    house lines and the reconciliation at line 68), and every later line is hash-chained. How
-    journal 2 is rebuilt is **open**: the builder's report
-    (`~/claude/fbx-next/design-review-2026-11-18/faucet-usdt-answers.md`) gives options.
+  - **The rule (overseer ruling 2026-11-29, second; it replaces the "no rail" rule).** The
+    assets the faucet pays are declared in the journal's launch terms, in an optional field
+    `faucet_assets`: a list of asset ids, rising and unique, each `BTC` or `USDT`.
+    - **Field absent:** today's behaviour exactly, on any journal, with rails or without. A claim
+      pays 0.1 BTC and 10,000 USDT and needs both houses.
+    - **Field present:** a claim pays exactly the listed assets, at today's amounts. It needs and
+      draws only those assets' houses.
+    - **An empty list:** a claim is refused with the typed reason `faucet_closed` and writes
+      nothing.
+    - **Refused when the terms load:** an asset that is not a faucet asset, a repeat, a list out
+      of order, or `null`.
+    - **The pilot:** the custody launch terms list `["USDT"]` (the owner's answer). A claim there
+      pays 10,000 USDT and never needs or touches the BTC house.
+  - **The boundary is the launch.** The terms are journaled in the format-2 `launch` (or the
+    `format_upgrade`), which carries `faucet_assets` when the terms do. That is the journaled
+    activation boundary plan 1za requirement 1 asks for. A record without the field has the same
+    bytes and hash as today, so every existing journal and test vector replays unchanged
+    (`~/claude/fbx-next/design-review-2026-11-18/faucet-usdt-answers.md`, step 0, with file and
+    line). New vector lines go in a new file, `crates/fbx-journal/tests/record_lines_faucet.json`.
+    No existing vector line changes.
   - **Slice FA (new), built before step B's commit C**, so the relaunched image has it. Test
-    first: FA.1 to FA.3 in 16.4. Tier A: it changes what a rails journal credits.
+    first: FA.1 to FA.3 in 16.4. Tier A: it changes what a claim credits on terms that list the faucet's assets.
   - **Funding, step W10d (new), before W11:** one USDT `gain` to the USDT house signed by both
     operator keys (question 9), of at least 20 claims × 10,000 USDT = 200,000 USDT
     (`USDT_FAUCET_MICROS`, `book.rs:1910`; 20 claims is a recommendation: 2 a smoke run, as
     5.5 claims twice, for 2 runs, plus 16 for testers). Gate: the USDT house balance in the
     journal's `house_balance` line, read only.
-  - **The smoke:** 5.5 on a rails journal expects USDT only (FA.3). On a rails journal, 5.5's
-    seller gets its BTC from the real testnet deposit, so 5.5 runs after the custody smoke's
-    deposit check has credited that account. That is the smoke's order for rails journals
-    (ruling 2026-11-29).
+  - **The smoke (Q-FA3, ruling 2026-11-29, kept):** on a journal whose terms drop BTC from the
+    faucet, 5.5 expects USDT only (FA.3), and 5.5's seller gets its BTC from the real testnet
+    deposit. So 5.5 runs after the custody smoke's deposit check has credited that account. The
+    smoke change is outside slice FA.
   If the owner picks option (a) instead, slice FA is empty, and W10d is a BTC house deposit of
   0.1 tBTC a claim, which public faucets do not give (fact 43).
 
@@ -1276,9 +1279,9 @@ Each row is a failing check first, then its code.
 | E.11 | `smoke_runs_inside_the_caps` (`pilot_custody_smoke_selftest.py` on recorded `limits_usage` answers and funder transactions: N or a day sum too high refuses the run before any send; an uncredited funder send to the deposit address counts toward N; a requested, uncompleted withdrawal counts toward the day; a route error, a stale position or an unmatched send refuses; withdrawals equal deposits; a house below 2 x 5,000 is refused) | `WITHDRAW_SAT` 12,000 and no guard |
 | E.12 | `limits_usage_answers_the_writers_own_sums` (fbx-api HTTP test on the operator listener against a real test journal: after a credit, a credit out of suspense, a request, a completion and a reversal, `net` and the day sums equal what `request_check` and `over_net` use; the custody listener and the public listener answer 404; the route writes nothing) | no route |
 | F.2 | `funder_sends_carry_a_fee_rate_and_the_fee_cap` (self-test on recorded `sendtoaddress` and `gettransaction` answers: a send without `fee_rate` is refused before sending; a fee over `FUNDER_FEE_CAP_SAT` refuses the run) | no fee setting (fact 54) |
-| FA.1 | `a_test_journal_faucet_pays_usdt_only_from_the_house` (fbx-server, the rule in 16.2 gap 5: on a journal with a BTC rail a claim credits 10,000 USDT and no BTC, draws only the USDT house and does not need the BTC house, answers `faucet_empty` when the USDT house is short, once per account per UTC day; with BTC and USDT rails a claim is refused with a typed reason and writes nothing; with no rails both assets as today; refused on mainnet; a replay of each gives the same state) | the claim needs both houses (`book.rs:1913-1915`) |
-| FA.2 | `a_format_1_faucet_is_unchanged` (a format-1 journal still mints 0.1 BTC and 10,000 USDT; a replay of a recorded format-1 journal gives the same state) | none needed: it guards the terms-based rule, which leaves a journal without rails as it is |
-| FA.3 | `pilot_smoke.py` 5.5 on a rails journal expects USDT only (`pilot_smoke_selftest.py` on recorded answers) | 5.5 expects both assets |
+| FA.1 | `a_faucet_listing_usdt_pays_usdt_only_and_never_needs_the_btc_house` (fbx-server, the rule in 16.2 gap 5: terms with a BTC rail and `faucet_assets` `["USDT"]`; a claim credits 10,000 USDT and no BTC, draws only the USDT house and does not need the BTC house, answers `faucet_empty` when the USDT house is short, once per account per UTC day; a replay gives the same balances and records). `a_faucet_listing_no_asset_refuses_every_claim_with_a_typed_reason` (`[]`: `faucet_closed`, writes nothing, even with both houses funded). Journal crate: terms without the field decode and re-encode every existing vector line byte for byte; a list loads into the `launch` and `format_upgrade` and back; a bad list is refused at load and in a line; under format 2 a claim may credit one of the two. Python: `journal_lines.py` passes the new vector file, and its self-test refuses a claim off the list, a bad list and a claim under `[]` | no field (`book.rs:1913-1915` needs both houses) |
+| FA.2 | `a_format_1_faucet_is_unchanged` (a format-1 journal still mints 0.1 BTC and 10,000 USDT; a replay of a recorded format-1 journal gives the same state) | none needed: the existing tests and vectors guard it, unchanged (`git diff` shows no vector file) |
+| FA.3 | `pilot_smoke.py` 5.5 on terms whose `faucet_assets` is `["USDT"]` expects USDT only (`pilot_smoke_selftest.py` on recorded answers) | 5.5 expects both assets |
 | S.1 | `check/pilot_smoke.py`'s terms read: a missing terms file is `FAIL 5.14` and every later check still runs (`pilot_smoke_selftest.py`, the `cat` exiting 1) | the read aborts the run (rollout p1-20261126, 2026-11-27) |
 | S.2 | `pilot_smoke.py --trading-only` (16.6): 5.14-5.16 replaced by one check that `/v1/rails` answers no rail; the count is 14; refused once the host has a terms file | no flag |
 
@@ -1288,10 +1291,10 @@ requests if a site needs a personal login, question 10, and naming the swap runn
 ### 16.5 For the owner (each with a recommended default)
 
 11. **Answered 2026-11-29: yes.** How testers get coins on the rails journal (plan 1za question
-    1)? A faucet that pays only the assets with no rail, so USDT only on the pilot's terms, with
-    BTC by real deposits from public faucets (16.2, gap 5). Option (a) needs 0.1 tBTC in the
-    house per claim, which public faucets do not give. Slice FA and step W10d follow the answer
-    (16.2, gap 5; 16.3).
+    1)? A USDT-only faucet once custody is present, with BTC by real deposits from public
+    faucets. The custody launch terms list `faucet_assets` `["USDT"]` (16.2, gap 5). Option (a)
+    needs 0.1 tBTC in the house per claim, which public faucets do not give. Slice FA and step
+    W10d follow the answer (16.2, gap 5; 16.3).
 9. Which two Ed25519 keys sign this testnet journal (plan 1z question 1)? Default: two fresh
    OpenSSL keys on your two devices. You send me only the two public keys (64 hex each); they
    later sign the USDT `gain` and any `limits_change`.
