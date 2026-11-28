@@ -614,6 +614,20 @@ writes fail `AccessDenied`. Row 1 showed the operator alone sets and releases ho
 - A test journal that ran with `FBX_BACKUP_POSITION=primary` is never recovered from backup: a
   region loss ends it (spec 1c, 'The recovery cut').
 
+### A recorded archive breach
+
+The archive walk (plan 1j section 4.2) found a segment missing, changed or weakly locked. It
+recorded the breach in the journal's `archive_walk` row and stopped the exchange. Every later
+start refuses with `a walk recorded a breach at segment <key>`. No command clears the row yet
+(owner decision 3 names the clearing; no slice builds it), so a restart cannot help.
+
+1. Do not restart the exchange or edit the row. Tell the owner, with the key and the reason
+   from the refusal.
+2. Keep the evidence: the refusal line, the exchange's log since the last start, and the
+   object versions at that key (`aws s3api list-object-versions --bucket <bucket> --prefix <key>`).
+3. Certification: the answer is the wipe of plan 1x (`pilot-wipe.sh`, in "The pilot host stack" below), after the owner
+   says so. Production: the owner decides; no recovery exists yet.
+
 ## The pilot host stack (spec 1x)
 
 Run these in order, after the owner's go, from a clean checkout of the commit to deploy, with

@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import secrets
 import shutil
 import subprocess
@@ -25,6 +26,8 @@ TEST_BUCKET = "fbx-pilot-test-records-688090942172-us-east-1-an"
 PRIMARY_BUCKET = "fbx-pilot-records-primary-688090942172-us-east-1-an"
 DIGEST = "sha256:" + "0" * 64
 BOUND_S = 120
+STACK = ROOT / "deploy" / "aws" / "terraform" / "pilot" / "stack.tf"
+PHASE_ENV = "/opt/fbx/phase-exchange.env"
 WANT_ENV = {
     "certification": {"FBX_ENVIRONMENT": "certification", "FBX_RETENTION_DAYS": "1", "FBX_BACKUP_POSITION": "primary",
                       "FBX_RECORDS_BUCKET": TEST_BUCKET},
@@ -185,7 +188,27 @@ def host_env_per_phase(hosts):
             problems.append(f"{phase}: host.env FBX_PAGE_ORIGIN={env.get('FBX_PAGE_ORIGIN')}")
         if env.get("FBX_INVITES_DIR") != "/opt/fbx/invites":
             problems.append(f"{phase}: host.env FBX_INVITES_DIR={env.get('FBX_INVITES_DIR')}")
+        problems += phase_exchange_env(host, phase, env)
     check("3.5", "host_env_holds_1_day_in_certification_and_2557_in_production", problems)
+
+
+def phase_exchange_env(host, phase, env):
+    found = re.findall(r"(?m)^  test_expiry_days += ([0-9]+)$", STACK.read_text())
+    if len(found) != 1:
+        return [f"{STACK} holds no single test_expiry_days, the test bucket's lifecycle expiry"]
+    if env.get("FBX_PHASE_ENV") != PHASE_ENV:
+        return [f"{phase}: host.env FBX_PHASE_ENV={env.get('FBX_PHASE_ENV')}, not {PHASE_ENV}"]
+    r = sh(host.name, f"stat -c '%a %U' {PHASE_ENV} && cat {PHASE_ENV}", check=False)
+    if r.returncode != 0:
+        return [f"{phase}: the play wrote no {PHASE_ENV}"]
+    mode, _, body = r.stdout.partition("\n")
+    want = f"FBX_ARCHIVE_EXPIRY_DAYS={found[0]}\n" if phase == "certification" else ""
+    problems = []
+    if mode.split() != ["644", "root"]:
+        problems.append(f"{phase}: {PHASE_ENV} is {mode}, not 644 root")
+    if body != want:
+        problems.append(f"{phase}: {PHASE_ENV} holds {body!r}, not {want!r}")
+    return problems
 
 
 def invite_replace(cert):
