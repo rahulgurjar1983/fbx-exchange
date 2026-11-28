@@ -15006,12 +15006,18 @@ async fn the_writer_records_a_clean_walk_page_and_keeps_trading() {
         .expect("a page");
     assert_eq!(page.checked, 5);
     assert!(page.breach.is_none());
-    writer.note_walk(&page).await.expect("a clean page is noted");
+    writer
+        .note_walk(&page)
+        .await
+        .expect("a clean page is noted");
     let mark = reader.walk_mark().await.expect("the mark");
     assert_eq!(mark.through, writer.acknowledged());
     assert!(mark.breach.is_none());
     assert!(!writer.is_stopped());
-    assert_eq!(handle(&mut writer, Request::Faucet(A, 99)).await, Reply::Done);
+    assert_eq!(
+        handle(&mut writer, Request::Faucet(A, 99)).await,
+        Reply::Done
+    );
 }
 
 #[tokio::test]
