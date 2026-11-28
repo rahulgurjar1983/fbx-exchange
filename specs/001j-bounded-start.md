@@ -266,6 +266,28 @@ which the process logs as it exits (`main.rs`, `app.stopped()`).
 `a_database_error_recording_a_clean_walk_page_keeps_trading_and_the_walk_retries` and
 `a_breach_the_writer_cannot_record_stops_it_saying_so` (fbx-server `writer`) go red without it.
 
+**The walk proves the rows join, up to the acknowledged point (Codex round 1, finding 1).**
+Today's start, on `main`, compared every row with its object but never checked that the rows
+join: a deleted older `segment` row left the rest to pass (`archive.rs` on `main`, `Walk::check`).
+The walk now checks each segment against the one before it, from the stored mark: its first
+record is the last one's `last + 1`, and that record's `prev` is the last one's end hash (the
+mark's hash for the first segment of a walk). A gap, a broken link, or rows that end, or skip
+past, before the acknowledged point the walk began with is a breach, recorded as any other. The
+walk is done only at that point. `the_background_walk_records_a_missing_segment_row`,
+`the_background_walk_records_rows_that_end_before_the_acknowledged_point` and
+`the_background_walk_records_a_mark_whose_hash_the_next_segment_does_not_chain_to` (fbx-io
+`bounded_start`) go red without it. The probe reads only the last two rows; a gap further back is
+the walk's to find.
+
+**A row's generation is checked against its records (Codex round 1, finding 4).** A segment is
+rebuilt from its journal records, and its key's generation comes from them; `main` never compared
+it with the row's `generation`, so a forged row named one key while the bucket was read at
+another. Rebuilding now refuses a row whose generation is not its records' as a chain break,
+"no longer matches its rows": the probe refuses the start, and the walk records a breach.
+`the_background_walk_records_a_row_naming_another_generation` and
+`a_start_whose_last_row_names_another_generation_is_refused` (fbx-io `bounded_start`) go red
+without it.
+
 ### 4.3 Answering while starting (slice 2)
 
 From bind until `App::start` returns, every listener answers every route 503 `starting`, "the
@@ -315,6 +337,10 @@ says how it goes red without its slice's code.
 | `the_walk_stops_at_the_acknowledged_point` (the last segment defined, its put held off by a stopped MinIO; the walk ends clean before it) | a walk to the last defined row reports a breach |
 | `the_walk_is_incremental` (second walk after 100 more segments reads 100, from the row) | a walk from segment 1 each time |
 | `the_walk_takes_no_lease_and_writes_nothing` (trace: no `fbx_renew`, journal `n_tup_ins` unchanged) | a walk on the writer's connection |
+| `the_background_walk_records_a_missing_segment_row` (an older row deleted, the tail kept) | a walk that pages rows without checking they join |
+| `the_background_walk_records_rows_that_end_before_the_acknowledged_point` (the last row deleted after the walk's acknowledged point is taken) | a walk done when the rows run out |
+| `the_background_walk_records_a_mark_whose_hash_the_next_segment_does_not_chain_to` | a walk that checks numbers but not hashes |
+| `the_background_walk_records_a_row_naming_another_generation` and `a_start_whose_last_row_names_another_generation_is_refused` | a rebuild that takes the generation from the records only |
 
 - **Wrong builds this must refuse:** a probe that trusts the last row without a get; a walk that
   pauses nothing on a breach; a walk on the writer's connection, which would hold up seals; a probe
@@ -388,6 +414,29 @@ first start after the migration, or after a recovery), the API serves public dat
 segments (`published_page`) before the walk has compared them with the bucket. The start has
 proved the tail (4.1); the older rows are trusted on the database's access control until the walk
 reaches them, as section 2 says for format 2.
+
+### Known limits carried from before this slice (Codex round 1, findings 2 and 3)
+
+`main`'s full walk at start had both of these; this slice neither adds nor removes them. Each is
+tracked as an issue. The line numbers are in
+`~/claude/fbx-next/design-review-2026-11-18/plan1j-slice1-codex1-rulings.md`.
+
+1. **A bucket ahead of Postgres.** If Postgres is restored to an older state while the bucket
+   keeps later segments, the start reads only the keys Postgres names, so it passes. What finds it
+   today: the first put after the start. Keys are `generation/first` and the bucket's segments are
+   contiguous, so the next segment the older journal defines lands on a key that already holds
+   other bytes; the create-only put refuses, which is an integrity breach that stops the writer
+   (`store.rs`, `put_once`). That comes within one archive step of serving (a seal every 0.5 s is
+   journaled), and no reply goes out for the older journal's new records, as replies wait for
+   their put. Until then the exchange serves the older state. In production the verifier's source
+   call refuses a cursor that is no longer a segment end. The lease epoch and `segment_confirmed`
+   do not detect it.
+2. **A lost last object looks like a put in flight.** When the last segment's object is missing
+   and the one before is present, the start takes the last as not yet put and puts it again, as
+   `main` did. Nothing stored says its put was acknowledged: the `segment` row has no put mark
+   (slice 6's `version_id` is deferred), and the last segment has no next one. Under record
+   format 2 a `segment_confirmed` naming it is such evidence for a segment that holds an outcome;
+   whether the start refuses on it is an owner decision. Nothing finds the format 1 case.
 
 ### Slice 3: the gates (tier B, 2 rounds)
 
