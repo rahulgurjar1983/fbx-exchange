@@ -199,6 +199,8 @@ class Rig:
         (self.bin / "ssh").write_text(FAKE_SSH)
         (self.bin / "aws").write_text(FAKE_AWS)
         (self.bin / "sync").write_text(SYNC_SHIM)
+        for tool in ("session-manager-plugin", "age", "bitcoind", "bitcoin-cli"):
+            (self.bin / tool).write_text(f"#!/bin/sh\necho \"{tool} must not run in this rig: $*\" >&2\nexit 99\n")
         for f in self.bin.iterdir():
             f.chmod(0o755)
         (self.fake / "account").write_text("688090942172\n")
