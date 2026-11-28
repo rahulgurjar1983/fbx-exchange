@@ -22,6 +22,10 @@
 //!   `RECORD_RETENTION` (2555 days); any other value stops the start before anything connects.
 //!   Elsewhere each one is locked for these days after the later of its last record and the put
 //!   (spec 1n, "Retention per phase").
+//! - Optional: `FBX_ARCHIVE_EXPIRY_DAYS`, the days after which the bucket's lifecycle expires an
+//!   object (certification: 2). A segment missing past them, counted to the next 00:00 UTC, is
+//!   expired, not a breach (plan 1j section 4.2). Production refuses it before anything
+//!   connects; unset, every missing segment is a breach.
 //! - `FBX_LISTEN`: the address to serve on. It must be a loopback address: the API is plain
 //!   HTTP and a front on the same machine terminates TLS (spec 1 part 2, Transport). Serve
 //!   mode prints one `listening <SETTING> <address>` line per listener once every bind has
@@ -123,7 +127,7 @@ use fbx_api::keys::{Fence, Keys, MasterKey, Scope};
 use fbx_api::launch_terms;
 #[cfg(test)]
 use fbx_api::retention::{PRODUCTION_RETENTION_DAYS, RetentionRefused};
-use fbx_api::retention::{Retention, environment_named, retention_for};
+use fbx_api::retention::{Retention, archive_expiry_for, environment_named, retention_for};
 use fbx_api::signing::hex;
 use fbx_api::{
     BackupSource, COINBASE_BOOK, ChronyError, Clock, ClockHealth, Coinbase, FeedError, FixedFeed,
@@ -185,6 +189,7 @@ struct Settings {
     master: MasterKey,
     bucket: String,
     retention: Retention,
+    archive_expiry: Option<Duration>,
     faucet: bool,
     make_keys: bool,
     listen: SocketAddr,
@@ -462,6 +467,9 @@ impl Settings {
         let environment = environment()?;
         let production = environment == "production";
         let retention = retention(&environment)?;
+        let archive_expiry =
+            archive_expiry_for(&environment, setting("FBX_ARCHIVE_EXPIRY_DAYS")?.as_deref())
+                .map_err(|e| e.to_string())?;
         let listen = required("FBX_LISTEN")?;
         let public: SocketAddr = listen
             .parse()
@@ -480,6 +488,7 @@ impl Settings {
             master,
             bucket: required("FBX_BUCKET")?,
             retention,
+            archive_expiry,
             faucet: !production,
             make_keys: !production,
             listen: public,
@@ -1163,9 +1172,13 @@ async fn archive_store(s: &Settings) -> Result<SegmentStore, String> {
     } else {
         s3_client(s.path_style, s.lease).await
     };
-    Ok(SegmentStore::new(s3, &s.bucket)
+    let store = SegmentStore::new(s3, &s.bucket)
         .with_body_limit(bucket_attempt(s.lease))
-        .with_retention(s.retention.record))
+        .with_retention(s.retention.record);
+    Ok(match s.archive_expiry {
+        Some(expiry) => store.with_expiry(expiry),
+        None => store,
+    })
 }
 
 fn pilot_identity(
