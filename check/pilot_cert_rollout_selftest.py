@@ -546,6 +546,48 @@ HOOK = r"""
 _classified = state_of
 
 
+INSTALL_BREAK = r"""#!/bin/sh
+/usr/bin/install "$@" || exit
+for a; do last="$a"; done
+case "$last" in
+  */operator-ca.pem) chmod 0444 "$last"; chown root:root "$last" ;;
+  */server-ca.pem) chmod 0644 "$last" ;;
+esac
+"""
+W5_FILES = {f"{XTLS}/internal.key": "400 fbx:fbx", f"{XTLS}/internal.pem": "400 fbx:fbx", f"{XTLS}/custody-ca.pem": "400 fbx:fbx",
+            f"{XTLS}/operator-ca.pem": "400 fbx:fbx", f"{TLS}/client.key": "400 root:root", f"{TLS}/client.pem": "444 root:root",
+            f"{TLS}/server-ca.pem": "444 root:root"}
+
+
+def w5_tls_modes(rig):
+    problems = []
+    host = rig.host
+    owner = host.sh("stat -c %U:%G /opt/fbx/state/secrets").stdout.strip()
+    host.sh("id fbx >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin fbx; chown fbx:fbx /opt/fbx/state/secrets")
+    try:
+        rc, out, err = rig.run("t51", "W5")
+        if rc != 0:
+            problems.append(f"W5 exited {rc}: {(out + err)[-600:]}")
+        got = {}
+        for line in host.sh("stat -c '%a %U:%G %n' " + " ".join(W5_FILES), check=False).stdout.splitlines():
+            mode, who, path = line.split(" ", 2)
+            got[path] = f"{mode} {who}"
+        for path, want in W5_FILES.items():
+            if got.get(path) != want:
+                problems.append(f"W5 left {path} {got.get(path)}, not {want} (plan 1zb section 5's table)")
+        host.sh("cat > /usr/local/bin/install && chmod 0755 /usr/local/bin/install", stdin=INSTALL_BREAK)
+        rc, out, err = rig.run("t51b", "W5")
+        said = out + err
+        if rc == 0:
+            problems.append("W5 passed its gate with operator-ca.pem 0444 root and server-ca.pem 0644")
+        for name in (f"{XTLS}/operator-ca.pem", f"{TLS}/server-ca.pem"):
+            if name not in said:
+                problems.append(f"W5's gate did not name {name}: {said[-600:]}")
+    finally:
+        host.sh(f"rm -f /usr/local/bin/install; chown {owner} /opt/fbx/state/secrets")
+    return problems
+
+
 def state_of(kind, path, data=False):
     seen = _classified(kind, path, data)
     flag = "/etc/fbx-test/hook-after-read"
@@ -908,6 +950,7 @@ def main():
             check("S5.11i", "a_held_lock_or_a_change_between_read_and_write_stops_with_the_object_untouched", change_between_read_and_write, rig, before)
             check("S5.11j", "a_systemctl_answer_outside_the_pinned_pairs_is_refused", systemctl_pairs, rig, before)
             check("S5.11g", "clean_removes_the_backups_only_after_w10", clean_after_acceptance, rig)
+            check("T5.1", "w5_installs_exchange_files_0400_fbx_and_its_gate_reads_all_eight", w5_tls_modes, rig)
             check("S5.11k", "w4s_node_play_writes_only_journaled_or_reported_objects", play_scope, "W4", "node.yml")
             check("S5.11l", "w10s_custody_play_writes_only_journaled_or_reported_objects", play_scope, "W10", "custody.yml")
     finally:
@@ -922,7 +965,7 @@ def main():
             print(f"FAIL {number} {name}: {'; '.join(problems)}")
         else:
             print(f"PASS {number} {name}")
-    if failed or len(results) != 13:
+    if failed or len(results) != 14:
         sys.exit(1)
 
 

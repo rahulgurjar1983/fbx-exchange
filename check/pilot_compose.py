@@ -220,12 +220,22 @@ def archive_expiry_per_phase(models):
     return problems
 
 
+TERMS_WORD = "$FBX_TERMS_COMPOSE"
+
+
 def unit_merges_in_order():
     problems = []
     files = shipped()
     for key, names in unit_files().items():
         if names != ORDER:
             problems.append(f"{key} merges {names}, not {ORDER}")
+    for line in (AWS / "fbx-pilot.service").read_text().splitlines():
+        key, _, value = line.partition("=")
+        if key in ("ExecStart", "ExecStop"):
+            words = value.split()
+            verb = ["up", "-d", "--no-build", "--remove-orphans"] if key == "ExecStart" else ["down"]
+            if words[-len(verb) - 1:] != [TERMS_WORD, *verb]:
+                problems.append(f"{key} does not end its files with {TERMS_WORD} before {' '.join(verb)}, so the terms overlay cannot follow the host's file: {value}")
     for key in ("ExecStart", "ExecStop"):
         if key not in unit_files():
             problems.append(f"the unit has no {key}")

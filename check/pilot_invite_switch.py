@@ -27,7 +27,7 @@ def play(host, **extra):
         "primary_bucket": pilot_play.PRIMARY_BUCKET, "backup_bucket": "fbx-pilot-records-backup-688090942172-us-west-2-an",
         "test_bucket": pilot_play.TEST_BUCKET, "primary_region": "us-east-1", "backup_region": "us-west-2",
         "aws_account_id": "688090942172", "pilot_domain": "pilot.example.test",
-        "invites_file": pilot_play.INVITES, "smtp_file": pilot_play.SMTP,
+        "invites_file": pilot_play.INVITES, "smtp_file": pilot_play.SMTP, "terms_file": pilot_play.TERMS_LOCAL,
     }
     args = ["exec", host.name, "ansible-playbook", "-i", "localhost,", "/repo/check/pilot_play/phase.yml", "-e", json.dumps(base)]
     for key, value in extra.items():
@@ -101,6 +101,11 @@ def switch(run, image):
         for key in ("ExecStart", "ExecStop"):
             if files.get(key) != want:
                 problems.append(f"the drop-in's {key} merges {files.get(key)}, not {want}")
+        for line in r.stdout.splitlines():
+            key, _, value = line.partition("=")
+            verb = {"ExecStart": "up", "ExecStop": "down"}.get(key)
+            if verb and value and value.split()[value.split().index(verb) - 1] != pilot_play.TERMS_WORD:
+                problems.append(f"the drop-in's {key} does not end its files with {pilot_play.TERMS_WORD}: {value}")
         models, error = merged(files.get("ExecStart") or want, pilot_compose.ORDER)
         if error is not None:
             problems.append(f"the drop-in's files do not merge: {error}")

@@ -271,7 +271,7 @@ play="$(grep '^ansible-playbook ' "$fake/log")"
 for want in "\"registry\":\"$registry\"" "\"fbx-exchange\":\"$registry/fbx-exchange@sha256:" "\"aws_account_id\":\"688090942172\"" '"primary_bucket":"fbx-pilot-records-primary-688090942172-us-east-1-an"'; do
   grep -qF "$want" <<<"$play" || { cat "$fake/log"; echo "FAIL: pilot-play.sh did not pass $want" >&2; exit 1; }
 done
-for want in '"phase":"certification"' '"test_bucket":"fbx-pilot-test-records-688090942172-us-east-1-an"' "\"invites_file\":\"$fake/config/pilot-invites\"" "\"smtp_file\":\"$fake/config/pilot-ses-smtp.yml\""; do
+for want in '"phase":"certification"' '"test_bucket":"fbx-pilot-test-records-688090942172-us-east-1-an"' "\"invites_file\":\"$fake/config/pilot-invites\"" "\"smtp_file\":\"$fake/config/pilot-ses-smtp.yml\"" "\"terms_file\":\"$fake/config/pilot-launch-terms.json\""; do
   grep -qF "$want" <<<"$play" || { cat "$fake/log"; echo "FAIL: pilot-play.sh did not pass $want" >&2; exit 1; }
 done
 for allowed in invites_enforced=false totp_enabled=false seal_interval_ms=600000 session_lifespan=2m; do
@@ -288,7 +288,60 @@ for refused in phase=production smtp_file=/tmp/x invites_enforced; do
   if grep -q '^ansible-playbook ' "$fake/log"; then echo "FAIL: pilot-play.sh ran the play with $refused" >&2; exit 1; fi
 done
 echo "PASS: pilot-play.sh passes only the four break variables, invites_enforced, totp_enabled, seal_interval_ms and session_lifespan, and refuses any other before the play"
-echo "PASS: pilot-play.sh pins each image by digest from the pilot account's registry in us-east-1, which it reads from terraform output, with the phase, the test bucket and the build machine's invite and SMTP files"
+echo "PASS: pilot-play.sh pins each image by digest from the pilot account's registry in us-east-1, which it reads from terraform output, with the phase, the test bucket and the build machine's invite, SMTP and launch-terms files"
+
+terms="$(mktemp -d)"
+trap 'rm -rf "$plain" "$each" "$fake" "$terms"' EXIT
+mkdir -m 0700 "$terms/config"
+for n in 1 2; do
+  openssl genpkey -algorithm ed25519 -out "$terms/operator-$n.key" 2>/dev/null
+  openssl pkey -in "$terms/operator-$n.key" -pubout -outform DER | tail -c 32 | od -An -v -tx1 | tr -d ' \n' > "$terms/operator-$n.hex"
+done
+key1="$(cat "$terms/operator-1.hex")"
+key2="$(cat "$terms/operator-2.hex")"
+[[ "$key1" =~ ^[0-9a-f]{64}$ ]] && [[ "$key2" =~ ^[0-9a-f]{64}$ ]] && [ "$key1" != "$key2" ] || { echo "FAIL L.1: OpenSSL did not give two 64-hex Ed25519 public keys" >&2; exit 1; }
+written="$terms/config/pilot-launch-terms.json"
+writes() { env FBX_PILOT_CONFIG="$terms/config" bash "$aws/launch-terms.sh" "$@"; }
+judge_terms() {
+  python3 -I - "$written" "$key1" "$key2" <<'PY'
+import json, sys
+path, a, b = sys.argv[1:4]
+want = {"limits": {
+    "BTC": {"ceiling": "2100000000000000", "day": "50000", "exchange_day": "50000", "net": "50000"},
+    "ETH": {"ceiling": "1000000000000000000000000000", "day": None, "exchange_day": None, "net": None},
+    "TRX": {"ceiling": "1000000000000000000", "day": None, "exchange_day": None, "net": None},
+    "USDT": {"ceiling": "1000000000000000000", "day": "50000000", "exchange_day": "50000000", "net": "50000000"}},
+    "markets": {"BTC-USDT": {"max_lots": 10000, "max_open": 200, "max_price": 10000000000, "max_value": "1000000000000", "min_price": 1}},
+    "operators": sorted([a, b]),
+    "rails": [{"minimum": "10000", "rail": "BTC/bitcoin-testnet4", "token": None}]}
+text = open(path).read()
+got = json.loads(text)
+if got != want or got["operators"] != sorted(got["operators"]) or not text.endswith("\n"):
+    sys.exit(f"{path} holds {text!r}, not plan 1z section 5's file with the keys rising")
+PY
+}
+for order in "$key1 $key2" "$key2 $key1"; do
+  rm -f "$written"
+  read -r -a keys <<<"$order"
+  writes "${keys[@]}" > "$terms/out" 2>&1 || { cat "$terms/out"; echo "FAIL L.1 launch_terms_sh_writes_plan_1z_section_5s_file: launch-terms.sh refused two good keys" >&2; exit 1; }
+  judge_terms || { echo "FAIL L.1 launch_terms_sh_writes_plan_1z_section_5s_file: keys given as $order" >&2; exit 1; }
+  [ "$(stat -c %a "$written")" = 600 ] || { echo "FAIL L.1 launch_terms_sh_writes_plan_1z_section_5s_file: $written is $(stat -c %a "$written"), not 0600" >&2; exit 1; }
+done
+writes "$key2" "$key1" > "$terms/out" 2>&1 || { cat "$terms/out"; echo "FAIL L.1 launch_terms_sh_writes_plan_1z_section_5s_file: a rerun with the same keys was refused" >&2; exit 1; }
+before="$(sha256sum "$written")"
+other="$(printf 'e%.0s' {1..64})"
+for refused in "$key1 $key1" "$key1" "$key1 $key2 $other" "${key1:1} $key2" "${key1^^} $key2" "${key1:1}g $key2" "$key1 $other"; do
+  read -r -a keys <<<"$refused"
+  if writes "${keys[@]}" > "$terms/out" 2>&1; then echo "FAIL L.1 launch_terms_sh_writes_plan_1z_section_5s_file: launch-terms.sh accepted '$refused'" >&2; exit 1; fi
+  [ "$(sha256sum "$written")" = "$before" ] || { echo "FAIL L.1 launch_terms_sh_writes_plan_1z_section_5s_file: the refused '$refused' changed $written" >&2; exit 1; }
+done
+rm -f "$written"
+for refused in "$key1 $key1" "${key1^^} $key2"; do
+  read -r -a keys <<<"$refused"
+  if writes "${keys[@]}" > "$terms/out" 2>&1; then echo "FAIL L.1 launch_terms_sh_writes_plan_1z_section_5s_file: launch-terms.sh accepted '$refused'" >&2; exit 1; fi
+  [ ! -e "$written" ] || { echo "FAIL L.1 launch_terms_sh_writes_plan_1z_section_5s_file: the refused '$refused' wrote $written" >&2; exit 1; }
+done
+echo "PASS L.1 launch_terms_sh_writes_plan_1z_section_5s_file: two OpenSSL Ed25519 public keys in either order give plan 1z section 5's file with the keys rising, mode 0600, and a rerun with the same keys keeps it; equal keys, one or three keys, a key not 64 lowercase hex, and other keys over an existing file are refused and write nothing (the real binary's launch with it: L.1b in check/pilot_launch_terms_start.py)"
 
 playing() { as 688090942172 env "$@" FBX_PILOT_DOMAIN=pilot.example.invalid FBX_PILOT_PHASE=certification bash "$copy/pilot-play.sh" "$commit" "${play_args[@]}"; }
 for variable in ANSIBLE_RUN_TAGS=timesync ANSIBLE_SKIP_TAGS=always ANSIBLE_CONFIG=/tmp/other.cfg ANSIBLE_INVENTORY=/tmp/other ANSIBLE_STRATEGY=debug; do
@@ -427,7 +480,7 @@ echo "PASS: pilot-iam-check.sh passes only when both cross writes are explicitly
 
 python3 -I "$root/check/iam_param_reads.py" "$module"
 
-shellcheck "$aws/pilot-tf.sh" "$aws/pilot-play.sh" "$aws/push-images.sh" "$aws/pilot-iam-check.sh" "$aws/ses-smtp-key.sh" "$aws/pilot-rollout.sh" "$root/check/pilot_deploy.sh" "$root/check/push_images_selftest.sh"
+shellcheck "$aws/pilot-tf.sh" "$aws/pilot-play.sh" "$aws/launch-terms.sh" "$aws/push-images.sh" "$aws/pilot-iam-check.sh" "$aws/ses-smtp-key.sh" "$aws/pilot-rollout.sh" "$root/check/pilot_deploy.sh" "$root/check/push_images_selftest.sh"
 shellcheck -e SC2034 "$aws/pilot-kratos-admin.sh"
 shellcheck -e SC1091,SC2154 "$aws/pilot-smoke-invite.sh" "$aws/pilot-smoke-cleanup.sh" "$aws/pilot-reset-identity.sh"
-echo "PASS: shellcheck pilot-tf.sh pilot-play.sh push-images.sh pilot-iam-check.sh ses-smtp-key.sh pilot-rollout.sh pilot_deploy.sh push_images_selftest.sh, and the host's pilot-kratos-admin.sh, pilot-smoke-invite.sh, pilot-smoke-cleanup.sh and pilot-reset-identity.sh"
+echo "PASS: shellcheck pilot-tf.sh pilot-play.sh launch-terms.sh push-images.sh pilot-iam-check.sh ses-smtp-key.sh pilot-rollout.sh pilot_deploy.sh push_images_selftest.sh, and the host's pilot-kratos-admin.sh, pilot-smoke-invite.sh, pilot-smoke-cleanup.sh and pilot-reset-identity.sh"
