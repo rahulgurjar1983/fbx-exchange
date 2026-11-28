@@ -950,6 +950,28 @@ impl JournalDb {
         .await
     }
 
+    /// The keys of the last two defined segments, newest first: the archive's tail, whatever the
+    /// journal's age (plan 1j section 4.1).
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error or a malformed row.
+    pub async fn tail_segments(&self) -> Result<Vec<SegmentKey>, IoError> {
+        self.statement();
+        bounded(self.bounds.statement, async {
+            self.client
+                .query(
+                    "SELECT generation, first FROM segment ORDER BY first DESC LIMIT 2",
+                    &[],
+                )
+                .await?
+                .iter()
+                .map(|r| Ok(SegmentKey::new(generation(r.get(0))?, seq_value(r.get(1))?)))
+                .collect()
+        })
+        .await
+    }
+
     /// The keys of every defined segment that starts at `first` or later, in order.
     ///
     /// # Errors

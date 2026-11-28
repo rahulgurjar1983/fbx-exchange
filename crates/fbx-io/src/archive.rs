@@ -23,25 +23,54 @@ pub struct Archiver {
 }
 
 impl Archiver {
-    /// Starts from what the bucket already holds: the unbroken run of defined segments whose
-    /// objects are present with the bytes their rows give. Before every statement and get it
-    /// checks the lease `db` holds at a tenth of its length (fbx-exchange spec 2), so no gap
-    /// between renewals holds more than one of them.
+    /// Starts from the archive's tail (plan 1j section 4.1): the archiver puts every defined
+    /// segment before it defines the next, so only the last one can be missing. It reads the
+    /// last two defined segments, whatever the journal's age. Both present: the last is the
+    /// acknowledged point. The last missing: it is in flight, the one before is acknowledged,
+    /// and the next step puts it. Each present object must hold the bytes its rows give under
+    /// an adequate compliance lock. Before every statement and get it checks the lease `db`
+    /// holds at a tenth of its length (fbx-exchange spec 2), so no gap between renewals holds
+    /// more than one of them.
     ///
     /// # Errors
     ///
-    /// Fails with [`IoError::is_integrity_breach`] if a defined segment's key holds other
-    /// bytes, with [`IoError::is_fenced`] if the lease is lost, and on a database or storage
-    /// error.
+    /// Fails with [`IoError::is_integrity_breach`] if a tail segment's key holds other bytes or
+    /// an inadequate lock, or the one before the last is missing while the last is present;
+    /// with [`IoError::is_chain_break`] if both are missing; with [`IoError::is_fenced`] if the
+    /// lease is lost; and on a database or storage error.
     pub async fn reconcile(db: &mut JournalDb, store: &SegmentStore) -> Result<Self, IoError> {
-        let mut walk = Walk::default();
         unit(db).await?;
-        for key in db.segments().await? {
-            walk.check(db, store, key).await?;
+        let tail = db.tail_segments().await?;
+        let mut held = Vec::with_capacity(tail.len());
+        for key in &tail {
+            held.push(Held::read(db, store, *key).await?);
         }
-        Ok(Self {
-            acknowledged: walk.acknowledged,
-        })
+        let acknowledged = match held.as_slice() {
+            [] => None,
+            [only] => only.present.then(|| end(&only.segment)),
+            [last, before, ..] => match (last.present, before.present) {
+                (true, true) => Some(end(&last.segment)),
+                (false, true) => Some(end(&before.segment)),
+                (true, false) => {
+                    return Err(IoError::integrity_breach(format!(
+                        "segment {} is missing from the bucket while the last one, {}, is \
+                         there; run check-archive",
+                        before.segment.key(),
+                        last.segment.key()
+                    )));
+                }
+                (false, false) => {
+                    return Err(IoError::chain_break(format!(
+                        "segments {} and {}, the last two defined, are both missing from the \
+                         bucket: a wrong or lost bucket, a deletion, or a journal down past the \
+                         bucket's expiry; run check-archive",
+                        before.segment.key(),
+                        last.segment.key()
+                    )));
+                }
+            },
+        };
+        Ok(Self { acknowledged })
     }
 
     /// The last acknowledged record: the end of the unbroken run in the bucket.
@@ -147,30 +176,22 @@ async fn unit(db: &mut JournalDb) -> Result<bool, IoError> {
     db.check(at).await
 }
 
-#[derive(Default)]
-struct Walk {
-    acknowledged: Option<Checkpoint>,
-    gap: bool,
+struct Held {
+    segment: Segment,
+    present: bool,
 }
 
-impl Walk {
-    async fn check(
-        &mut self,
+impl Held {
+    async fn read(
         db: &mut JournalDb,
         store: &SegmentStore,
         key: SegmentKey,
-    ) -> Result<(), IoError> {
+    ) -> Result<Self, IoError> {
         unit(db).await?;
         let segment = defined(db, key.first()).await?;
         unit(db).await?;
-        if store.get_checked(&segment).await?.is_some() {
-            if !self.gap {
-                self.acknowledged = Some(end(&segment));
-            }
-        } else {
-            self.gap = true;
-        }
-        Ok(())
+        let present = store.get_checked(&segment).await?.is_some();
+        Ok(Self { segment, present })
     }
 }
 
