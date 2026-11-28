@@ -43,8 +43,8 @@ impl Archiver {
         unit(db).await?;
         if let Some(breach) = db.walk_mark().await?.breach {
             return Err(IoError::integrity_breach(format!(
-                "a walk recorded a breach at segment {}: {}; every start refuses until the \
-                 on-call clears it",
+                "a walk recorded a breach at segment {}: {}; every start refuses and no command \
+                 clears it yet: follow \"A recorded archive breach\" in docs/pilot-runbook.md",
                 breach.key, breach.why
             )));
         }
