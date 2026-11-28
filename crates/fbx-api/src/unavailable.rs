@@ -201,3 +201,35 @@ pub(crate) async fn retry_after_on_503(
     }
     response
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Unavailable;
+
+    #[tokio::test]
+    async fn every_typed_503_carries_its_code_retry_after_and_outcome() {
+        use http_body_util::BodyExt;
+        for why in Unavailable::ALL {
+            let answer = why.answer("why");
+            assert_eq!(answer.status(), Unavailable::STATUS, "{why:?}");
+            let wait = answer
+                .headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.parse::<u64>().ok());
+            assert_eq!(wait, Some(why.retry_after().as_secs()), "{why:?}");
+            let body: serde_json::Value = serde_json::from_slice(
+                &answer
+                    .into_body()
+                    .collect()
+                    .await
+                    .expect("a body")
+                    .to_bytes(),
+            )
+            .expect("JSON");
+            assert_eq!(body["code"], why.code(), "{why:?}");
+            assert_eq!(body["outcome"], why.outcome().name(), "{why:?}");
+            assert_eq!(why.body()["outcome"], why.outcome().name(), "{why:?}");
+        }
+    }
+}

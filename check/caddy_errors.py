@@ -17,6 +17,7 @@ FRONT = ROOT / "deploy" / "front" / "Caddyfile"
 PILOT = ROOT / "deploy" / "aws" / "Caddyfile.pilot.j2"
 BUDGET = ROOT / "crates" / "fbx-budget" / "src" / "lib.rs"
 UPSTREAM = "127.0.0.1:8080"
+ORDER = b'{"client_id":1,"side":"buy","price":9900000,"lots":1,"tif":"gtc"}'
 SITE = ":8081 {"
 
 
@@ -86,7 +87,7 @@ def read_request(conn):
     while b"\r\n\r\n" not in data:
         chunk = conn.recv(65536)
         if not chunk:
-            return data
+            return data.decode(errors="replace"), b""
         data += chunk
     head, _, body = data.partition(b"\r\n\r\n")
     length = 0
@@ -99,7 +100,7 @@ def read_request(conn):
         if not chunk:
             break
         body += chunk
-    return head.split(b"\r\n")[0].decode()
+    return head.split(b"\r\n")[0].decode(), body
 
 
 class Upstream:
@@ -108,6 +109,7 @@ class Upstream:
     def __init__(self, answer):
         self.answer = answer
         self.seen = []
+        self.bodies = []
         self.socket = socket.socket()
         self.socket.bind(("127.0.0.1", 0))
         self.address = "127.0.0.1:%d" % self.socket.getsockname()[1]
@@ -122,7 +124,9 @@ class Upstream:
                 conn, _ = self.socket.accept()
             except OSError:
                 return
-            self.seen.append(read_request(conn))
+            line, body = read_request(conn)
+            self.seen.append(line)
+            self.bodies.append(body)
             if self.answer:
                 conn.sendall(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}")
             conn.close()
@@ -161,7 +165,7 @@ class Caddy:
         fail("caddy never listened")
 
     def ask(self, method, path):
-        body = b'{"client_id":1}' if method == "POST" else None
+        body = ORDER if method == "POST" else None
         request = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}", data=body, method=method,
                                          headers={"content-type": "application/json"})
         try:
@@ -210,6 +214,8 @@ def main():
             timer.start()
             status, _, _ = caddy.ask("POST", "/v1/orders")
             timer.join()
+            if down.bodies != [ORDER]:
+                fail(f"a POST retried after a refused dial reached the exchange with the body {down.bodies}, not {[ORDER]}")
             if status != 200 or down.seen != ["POST /v1/orders HTTP/1.1"]:
                 fail(f"a dial refused for 0.5 s: {status}, the exchange saw {down.seen}, not 200 after one request")
             print("PASS: Caddy retries a failed dial, which the exchange never saw, and the exchange sees the order once")
@@ -224,6 +230,9 @@ def main():
             for method, path in [("POST", "/v1/orders"), ("DELETE", "/v1/orders/7")]:
                 before = len(dropping.seen)
                 lost(caddy.ask(method, path), wait, f"{method} {path} whose answer is lost")
+                sent = ORDER if method == "POST" else b""
+                if dropping.bodies[before:] != [sent]:
+                    fail(f"{method} {path} reached the exchange with the body {dropping.bodies[before:]}, not {[sent]}")
                 if dropping.seen[before:] != [f"{method} {path} HTTP/1.1"]:
                     fail(f"{method} {path} reached the exchange as {dropping.seen[before:]}, not once")
             print("PASS: an order and a cancel whose answer is lost get 502 upstream_lost and reach the exchange exactly once")

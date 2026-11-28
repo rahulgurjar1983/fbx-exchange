@@ -10829,7 +10829,7 @@ async fn a_source_error_never_returns_a_partial_page() {
     assert_eq!(status, 503, "{unavailable}");
     assert_eq!(
         unavailable,
-        json!({"code": "unavailable"}),
+        json!({"code": "unavailable", "outcome": "unknown"}),
         "a source failure returns no page: {unavailable}"
     );
 }
@@ -15437,7 +15437,7 @@ async fn reference_price_is_in_dollars_per_whole_asset() {
 #[tokio::test]
 async fn reference_price_fails_when_no_usable_price_exists() {
     let (s, clock, feed) = price_server().await;
-    let no_price = (503, json!({"code": "price"}));
+    let no_price = (503, json!({"code": "price", "outcome": "unknown"}));
     feed.set(None);
     assert_eq!(reference_price(&s, "BTC").await, no_price, "no quote");
     let now = clock.now_utc().get();
@@ -16086,7 +16086,7 @@ async fn reference_price_is_unavailable_while_the_clock_is_in_a_fault() {
     feed.set(Some(quote_at(6_543_210, clock.now_utc())));
     assert_eq!(
         reference_price(&s, "BTC").await,
-        (503, json!({"code": "price"})),
+        (503, json!({"code": "price", "outcome": "unknown"})),
         "no price while the clock is in a fault"
     );
     clock.set_health(HEALTHY);
@@ -18653,4 +18653,72 @@ async fn the_auth_proxy_carries_retry_after_and_answers_stopped_once_the_lease_i
     whoami().await.refused("unavailable", "unknown");
     s.stop_writer().await;
     whoami().await.refused("stopped", "unknown");
+}
+
+#[test]
+fn every_503_is_built_by_the_unavailable_module() {
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(&src).expect("src") {
+        let path = entry.expect("an entry").path();
+        if path.file_name().is_some_and(|n| n == "unavailable.rs")
+            || path.extension().is_none_or(|e| e != "rs")
+        {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).expect("a source file");
+        for (n, line) in text.lines().enumerate() {
+            if line.contains("SERVICE_UNAVAILABLE")
+                || line.contains("(503,")
+                || line.contains("from_u16(503")
+            {
+                found.push(format!("{}:{}: {}", path.display(), n + 1, line.trim()));
+            }
+        }
+    }
+    assert!(
+        found.is_empty(),
+        "a 503 made outside fbx_api::unavailable may lack its code, Retry-After or outcome: {found:#?}"
+    );
+}
+
+#[test]
+fn the_internal_503s_carry_their_code_and_outcome() {
+    for (error, code) in [
+        (CustodyError::Backup, "backup"),
+        (
+            CustodyError::Failed("the journal".to_owned()),
+            "unavailable",
+        ),
+    ] {
+        let (status, body) = fbx_api::internal_protocol::error_answer(&error);
+        assert_eq!(
+            (status, body["code"].as_str(), body["outcome"].as_str()),
+            (503, Some(code), Some("unknown")),
+            "{body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_backup_position_not_yet_known_carries_retry_after_and_its_outcome() {
+    let p = parts().await;
+    let db = JournalDb::connect(&p.journal_url, "http", p.lease)
+        .await
+        .expect("the lease is free");
+    let writer = Writer::start(db, p.store.clone(), G1, now_micros(), TEST_CLOCK_ERROR_NS)
+        .await
+        .expect("start");
+    let s = Box::pin(serve_writer_with(
+        p,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        config(),
+        writer,
+        BackupSource::Verifier("backup".to_owned()),
+    ))
+    .await;
+    s.until_state("serving").await;
+    s.open("/v1/backup-position")
+        .await
+        .refused("backup", "unknown");
 }

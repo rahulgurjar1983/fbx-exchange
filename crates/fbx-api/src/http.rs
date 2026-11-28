@@ -6980,6 +6980,37 @@ mod tests {
     }
 
     #[test]
+    fn an_outage_gate_is_stopped_once_the_lease_has_run_out() {
+        let now = Duration::from_secs(100);
+        let fresh = Duration::from_millis(99_950);
+        let code = |r: Result<(), super::ApiError>| r.err().map(|e| e.code);
+        assert_eq!(
+            code(gate_answer(
+                Gate::Outage,
+                now,
+                fresh,
+                now + Duration::from_secs(1)
+            )),
+            Some("records_unavailable")
+        );
+        assert_eq!(
+            code(gate_answer(Gate::Outage, now, fresh, now)),
+            Some("stopped"),
+            "an outage the loop published before its lease ran out is stopped once it has"
+        );
+        assert_eq!(
+            code(gate_answer(
+                Gate::Outage,
+                now,
+                Duration::from_secs(94),
+                Duration::from_secs(99)
+            )),
+            Some("stopped"),
+            "a wedged loop in an outage past its lease is stopped"
+        );
+    }
+
+    #[test]
     fn a_body_number_above_the_journal_bound_is_range_at_the_api() {
         let refused = number(&json!({"client_id": MAX_JSON_INT + 1}), "client_id")
             .expect_err("above 2^53 - 1");
