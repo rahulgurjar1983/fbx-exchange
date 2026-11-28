@@ -1,0 +1,203 @@
+//! The answers of a process that does not serve right now (plan 1zg section 5.4): each 503's
+//! typed code, the wait its `Retry-After` asks for, and what its sender may assume.
+
+use std::time::Duration;
+
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+
+/// Why a request was answered 503.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unavailable {
+    /// The writer lost its lease or stopped.
+    Stopped,
+    /// A part the request needed (the key store, the identity service, the service task) did
+    /// not answer.
+    Unavailable,
+    /// The clock cannot be trusted; the writer wrote nothing.
+    Clock,
+    /// A records outage refused the request before the writer.
+    RecordsUnavailable,
+    /// The request may have been recorded; its answer waits for the bucket.
+    RecordsUnavailablePending,
+    /// The writer is journaling the scheduled times it missed; it took nothing but a cancel.
+    Resuming,
+    /// The rail is paused; the writer wrote nothing.
+    Paused,
+    /// The account is being opened.
+    Opening,
+    /// A custody read or write in a records outage.
+    Records,
+}
+
+/// What the sender of a refused request may assume (plan 1zg section 5.4, "Which answers mean
+/// not done").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// The request surely changed nothing; it may be sent again as it was.
+    NotApplied,
+    /// The request may have been applied; an order is retried only on its `client_id`, and a
+    /// modify or cancel is never resent blind.
+    Unknown,
+}
+
+impl Outcome {
+    /// The answer's `outcome` field.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::NotApplied => "not_applied",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+impl Unavailable {
+    /// The answer's `code` field.
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Stopped => "stopped",
+            Self::Unavailable => "unavailable",
+            Self::Clock => "clock",
+            Self::RecordsUnavailable => "records_unavailable",
+            Self::RecordsUnavailablePending => "records_unavailable_pending",
+            Self::Resuming => "resuming",
+            Self::Paused => "paused",
+            Self::Opening => "opening",
+            Self::Records => "records",
+        }
+    }
+
+    /// The wait the answer's `Retry-After` asks for.
+    #[must_use]
+    pub const fn retry_after(self) -> Duration {
+        match self {
+            Self::Stopped | Self::Unavailable | Self::Resuming | Self::Opening => {
+                fbx_budget::RETRY_AFTER
+            }
+            Self::Clock
+            | Self::RecordsUnavailable
+            | Self::RecordsUnavailablePending
+            | Self::Records => fbx_budget::RETRY_AFTER_OUTAGE,
+            Self::Paused => fbx_budget::RETRY_AFTER_HELD,
+        }
+    }
+
+    /// Whether the refused request surely changed nothing.
+    #[must_use]
+    pub const fn outcome(self) -> Outcome {
+        match self {
+            Self::Resuming | Self::RecordsUnavailable | Self::Clock | Self::Paused => {
+                Outcome::NotApplied
+            }
+            Self::Stopped
+            | Self::Unavailable
+            | Self::RecordsUnavailablePending
+            | Self::Opening
+            | Self::Records => Outcome::Unknown,
+        }
+    }
+
+    /// Adds the answer's `Retry-After` to `response`.
+    pub fn mark(self, response: &mut Response) {
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, seconds(self.retry_after()));
+    }
+
+    /// A 503 with only `code`, `message` and `outcome`, for routes that carry no watermark.
+    #[must_use]
+    pub fn answer(self, message: &str) -> Response {
+        let mut response = (
+            StatusCode::SERVICE_UNAVAILABLE,
+            axum::Json(serde_json::json!({
+                "code": self.code(),
+                "message": message,
+                "outcome": self.outcome().name(),
+            })),
+        )
+            .into_response();
+        self.mark(&mut response);
+        response
+    }
+}
+
+fn seconds(wait: Duration) -> HeaderValue {
+    HeaderValue::from(wait.as_secs())
+}
+
+/// What `GET /v1/status` and `GET /v1/live` say this process is doing (plan 1zg section 5.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State {
+    /// This process holds the lease and serves.
+    Serving,
+    /// The writer is journaling the scheduled times it missed.
+    Resuming,
+    /// A records outage, or a server loop that has not stepped within its bound, holds trading.
+    Paused,
+    /// The writer lost its lease or stopped.
+    Stopped,
+}
+
+impl State {
+    /// The answers' `state` field.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Serving => "serving",
+            Self::Resuming => "resuming",
+            Self::Paused => "paused",
+            Self::Stopped => "stopped",
+        }
+    }
+
+    /// What `GET /v1/status` says in this state.
+    #[must_use]
+    pub const fn message(self) -> &'static str {
+        match self {
+            Self::Serving => "serving",
+            Self::Resuming => "journaling the scheduled times missed while down",
+            Self::Paused => "trading paused: records unavailable",
+            Self::Stopped => "the writer has stopped",
+        }
+    }
+
+    /// The refusal a request other than a cancel gets in this state, none while serving.
+    #[must_use]
+    pub const fn refusal(self) -> Option<Unavailable> {
+        match self {
+            Self::Serving => None,
+            Self::Resuming => Some(Unavailable::Resuming),
+            Self::Paused => Some(Unavailable::RecordsUnavailable),
+            Self::Stopped => Some(Unavailable::Stopped),
+        }
+    }
+}
+
+/// `GET /v1/live`: 200 with the state in every state.
+#[must_use]
+pub fn live(state: State) -> Response {
+    (
+        StatusCode::OK,
+        axum::Json(serde_json::json!({"state": state.name()})),
+    )
+        .into_response()
+}
+
+/// Gives a 503 from a listener whose answers carry no typed code of their own (the custody,
+/// operator and verifier listeners) the shortest `Retry-After`.
+pub(crate) async fn retry_after_on_503(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let mut response = next.run(request).await;
+    if response.status() == StatusCode::SERVICE_UNAVAILABLE
+        && !response.headers().contains_key(header::RETRY_AFTER)
+    {
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, seconds(fbx_budget::RETRY_AFTER));
+    }
+    response
+}

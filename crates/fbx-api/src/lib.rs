@@ -19,6 +19,7 @@ pub mod retention;
 mod service;
 mod sign_in;
 pub mod signing;
+pub mod unavailable;
 mod verified_run;
 
 pub use chrony::{

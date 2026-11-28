@@ -1433,6 +1433,16 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
         self.next_seal.map(UtcMicros::new)
     }
 
+    /// Whether scheduled times passed while the writer could not seal them are still being
+    /// journaled, so a request other than a cancel is refused `Opening` (plan 1zg, `resuming`).
+    #[must_use]
+    pub fn behind(&self) -> bool {
+        let interval = interval_micros(self.config);
+        self.wall_now(self.clock.monotonic())
+            .zip(self.next_seal)
+            .is_some_and(|(due, next)| next < last_multiple(due, interval))
+    }
+
     /// Whether the bucket has acknowledged `position`, so an answer that reflects it may go out
     /// (spec 1 Records 3).
     #[must_use]

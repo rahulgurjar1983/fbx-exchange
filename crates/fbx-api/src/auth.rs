@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 
 use crate::http::MonoClock;
 use crate::sign_in::{self, Login, Refusal, Tables, Ticket};
+use crate::unavailable::Unavailable;
 
 const FLOWS: [&str; 3] = ["registration", "login", "verification"];
 const BODY_LIMIT: usize = 65_536;
@@ -122,6 +123,12 @@ pub trait Holdings: Send + Sync + std::fmt::Debug {
     /// The monotonic time of the clock the service runs on, which the limits before sign-in
     /// read.
     fn monotonic(&self) -> std::time::Duration;
+
+    /// Whether this process still holds its lease; without it the proxy answers only 503
+    /// `stopped` (plan 1zg rule 3).
+    fn leased(&self) -> bool {
+        true
+    }
 }
 
 pub use crate::sign_in::Limits;
@@ -343,11 +350,7 @@ fn halt(status: StatusCode, code: &'static str, message: &str) -> Halt {
 }
 
 fn unavailable() -> Halt {
-    halt(
-        StatusCode::SERVICE_UNAVAILABLE,
-        "unavailable",
-        "the identity service did not answer",
-    )
+    Halt::new(Unavailable::Unavailable.answer("the identity service did not answer"))
 }
 
 fn not_found() -> Halt {
@@ -917,6 +920,13 @@ impl Inner {
 }
 
 async fn proxy(State(inner): State<Arc<Inner>>, request: axum::extract::Request) -> Response {
+    if !inner.holdings.leased() {
+        let mut answer = Unavailable::Stopped.answer("the writer has stopped");
+        answer
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        return answer;
+    }
     let (parts, body) = request.into_parts();
     let peer = parts
         .extensions
