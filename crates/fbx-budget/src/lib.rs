@@ -40,9 +40,10 @@ pub const ARCHIVE_WALK_EVERY: Duration = ms(86_400_000);
 /// How long after a walk that failed short of a breach (a database or bucket error) it tries
 /// again (plan 1j section 4.2).
 pub const ARCHIVE_WALK_RETRY: Duration = ms(60_000);
-/// From the server's start to its first `/v1/markets` 200, after any uptime: the lease wait,
-/// the clock wait, the archive probe, the snapshot and up to an hour of replay (plan 1j owner
-/// decision 2, approved 2026-11-28).
+/// From the server's start to its first `/v1/markets` 200, after any uptime.
+///
+/// It holds the lease wait, the clock wait, the archive probe, the snapshot and up to an hour
+/// of replay (plan 1j owner decision 2, approved 2026-11-28).
 pub const START_BOUND: Duration = ms(60_000);
 /// The server loop's step.
 pub const TICK: Duration = ms(50);
