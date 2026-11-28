@@ -366,6 +366,31 @@ INSTANCE = {"groups": [EXCHANGE_SG], "vpc": VPC, "ip": PRIVATE_IP}
 CUSTODY_ANSWER = {"SecurityGroups": [{"GroupId": CUSTODY_SG, "GroupName": "fbx-pilot-cert-custody", "OwnerId": ACCOUNT_ID, "VpcId": VPC,
                                       "IpPermissions": []}]}
 NO_CUSTODY = {"SecurityGroups": []}
+CUSTODY_INSTANCE = "i-01e43b2b3b7ba3af8"
+ROGUE_INSTANCE = "i-0cccccccccccccccc"
+CUSTODY_PROFILE = f"arn:aws:iam::{ACCOUNT_ID}:instance-profile/fbx-pilot-cert-custody"
+
+
+def custody_eni(instance=CUSTODY_INSTANCE, eni_id="eni-0f87bc46f1d408ecd", **over):
+    eni = {"NetworkInterfaceId": eni_id, "InterfaceType": "interface", "RequesterManaged": False, "Status": "in-use", "OwnerId": ACCOUNT_ID,
+           "VpcId": VPC, "Groups": [{"GroupId": CUSTODY_SG, "GroupName": "fbx-pilot-cert-custody"}],
+           "Attachment": {"InstanceId": instance, "InstanceOwnerId": ACCOUNT_ID, "Status": "attached", "DeviceIndex": 0}}
+    eni.update(over)
+    return eni
+
+
+def custody_host(instance=CUSTODY_INSTANCE, name="fbx-pilot-cert-custody", profile=CUSTODY_PROFILE, vpc=VPC, state="running"):
+    return {"InstanceId": instance, "State": {"Name": state}, "VpcId": vpc, "Tags": [{"Key": "Name", "Value": name}],
+            "IamInstanceProfile": {"Arn": profile}, "SecurityGroups": [{"GroupId": CUSTODY_SG, "GroupName": "fbx-pilot-cert-custody"}]}
+
+
+def carriers(interfaces=None, hosts=None, state=CUSTODY_INSTANCE):
+    return {"interfaces": {"NetworkInterfaces": [custody_eni()] if interfaces is None else interfaces},
+            "instances": {"Reservations": [{"Instances": [custody_host()] if hosts is None else hosts}]},
+            "state": {"cert_custody_instance_id": {"sensitive": False, "type": "string", "value": state}} if state else {}}
+
+
+CARRIED = carriers()
 
 
 def custody_rule(port=9443, pairs=None, ranges=(), protocol="tcp"):
@@ -403,7 +428,7 @@ def bounds_check():
         ("the planned custody rule and the private 9443 listener after W6", INSTANCE, PLANNED, CUSTODY_ANSWER, SS + CUSTODY_SS, CUSTODY_PS),
     )
     for case, instance, groups, custody, ss, ps in passing:
-        got = called(m.bounds_problems, instance, groups, custody, ss, ps)
+        got = called(m.bounds_problems, instance, groups, custody, None if custody is NO_CUSTODY else CARRIED, ss, ps)
         if got:
             problems.append(f"{case} gives {got}, not a pass")
     other = dict(CUSTODY_ANSWER["SecurityGroups"][0], GroupId="sg-0aaaaaaaaaaaaaaaa", GroupName="fbx-pilot-other")
@@ -439,7 +464,55 @@ def bounds_check():
          SS + CUSTODY_SS, CUSTODY_PS, "the host listens on 9443"),
     )
     for case, instance, groups, custody, ss, ps, said in failing:
-        got = called(m.bounds_problems, instance, groups, custody, ss, ps)
+        got = called(m.bounds_problems, instance, groups, custody, None if custody is NO_CUSTODY else CARRIED, ss, ps)
+        if not got or not any(said in p for p in got):
+            problems.append(f"{case} gives {got}, not a fail naming {said!r}")
+    check(number, name, problems)
+
+
+def carriers_check():
+    number, name = "5.0q", "bounds_accept_the_custody_rule_only_while_one_interface_on_the_custody_instance_carries_its_group"
+    m = funds_module(number, name, "bounds_problems")
+    if m is None:
+        return
+    problems = []
+    after_w6 = (SS + CUSTODY_SS, CUSTODY_PS)
+    passing = (
+        ("one interface on the custody instance the custody state names", PLANNED, CARRIED),
+        ("a custody group with no rule and no interface", with_rules(), carriers(interfaces=[], hosts=[])),
+    )
+    for case, groups, carried in passing:
+        ss, ps = after_w6 if groups is PLANNED else (SS, "")
+        got = called(m.bounds_problems, INSTANCE, groups, CUSTODY_ANSWER, carried, ss, ps)
+        if got:
+            problems.append(f"{case} gives {got}, not a pass")
+    rogue = custody_host(ROGUE_INSTANCE, name="fbx-pilot-other", profile=f"arn:aws:iam::{ACCOUNT_ID}:instance-profile/fbx-pilot-other")
+    failing = (
+        ("the rule with no interface carrying the group", carriers(interfaces=[], hosts=[]), "0 interfaces carry fbx-pilot-cert-custody"),
+        ("a second interface on another instance", carriers(interfaces=[custody_eni(), custody_eni(ROGUE_INSTANCE, "eni-0aaaaaaaaaaaaaaaa")],
+                                                            hosts=[custody_host(), rogue]), "2 interfaces carry fbx-pilot-cert-custody"),
+        ("a second interface on another instance, named", carriers(interfaces=[custody_eni(), custody_eni(ROGUE_INSTANCE, "eni-0aaaaaaaaaaaaaaaa")],
+                                                                   hosts=[custody_host(), rogue]), ROGUE_INSTANCE),
+        ("the one interface on another instance", carriers(interfaces=[custody_eni(ROGUE_INSTANCE)], hosts=[rogue]), ROGUE_INSTANCE),
+        ("the one interface on another instance that copies the custody name and profile",
+         carriers(interfaces=[custody_eni(ROGUE_INSTANCE)], hosts=[custody_host(ROGUE_INSTANCE)]), ROGUE_INSTANCE),
+        ("the custody state naming the instance that carries the group, which has another Name tag",
+         carriers(hosts=[custody_host(name="fbx-pilot-other")]), "is not the custody instance"),
+        ("the custody state naming the instance that carries the group, which has another profile",
+         carriers(hosts=[custody_host(profile=f"arn:aws:iam::{ACCOUNT_ID}:instance-profile/fbx-pilot-other")]), "is not the custody instance"),
+        ("the custody instance in another VPC", carriers(hosts=[custody_host(vpc="vpc-0bbbbbbbbbbbbbbbb")]), "is not the custody instance"),
+        ("the custody instance terminated", carriers(hosts=[custody_host(state="terminated")]), "is not the custody instance"),
+        ("the carrying instance missing from describe-instances", carriers(hosts=[]), "is not the custody instance"),
+        ("an unattached interface", carriers(interfaces=[custody_eni(Status="available", Attachment=None)]), "eni-0f87bc46f1d408ecd"),
+        ("a requester-managed interface", carriers(interfaces=[custody_eni(RequesterManaged=True, InterfaceType="vpc_endpoint")]), "eni-0f87bc46f1d408ecd"),
+        ("an interface of another account's instance", carriers(interfaces=[custody_eni(Attachment={"InstanceId": CUSTODY_INSTANCE,
+                                                                                                   "InstanceOwnerId": "111122223333",
+                                                                                                   "Status": "attached"})]), "eni-0f87bc46f1d408ecd"),
+        ("a custody state with no instance output", carriers(state=None), "cert_custody_instance_id"),
+        ("the custody group's carriers never read", None, "were not read"),
+    )
+    for case, carried, said in failing:
+        got = called(m.bounds_problems, INSTANCE, PLANNED, CUSTODY_ANSWER, carried, *after_w6)
         if not got or not any(said in p for p in got):
             problems.append(f"{case} gives {got}, not a fail naming {said!r}")
     check(number, name, problems)
@@ -935,6 +1008,7 @@ class SmokeHost(StubHost):
         self.ssh_down_at = scenario.get("ssh_down_at")
         self.listen_5355 = scenario.get("listen_5355", False)
         self.extra_rules = scenario.get("extra_rules", [])
+        self.carriers = scenario.get("carriers", CARRIED)
         self.down = False
         self.lock = threading.Lock()
 
@@ -1071,6 +1145,9 @@ class SmokeStub(Stub):
         return super().do_DELETE()
 
 
+INSTANCE_ID_ASKED = "i-0123456789abcdef0"
+
+
 class FakePilot:
     def __init__(self, m, origin, host):
         self.origin, self.auth, self.ip, self.mail_bucket, self.host, self.mails = origin, origin + "/auth", "192.0.2.1", "stub", host, 0
@@ -1079,7 +1156,20 @@ class FakePilot:
     def tf(self, *args):
         return "i-0123456789abcdef0\n"
 
+    def cert_tf(self, *args):
+        if args != ("output", "-json"):
+            raise RuntimeError(f"tf.sh {' '.join(args)} is not on the stub")
+        return json.dumps(self.host.carriers["state"])
+
     def aws(self, *args):
+        if args[:2] == ("ec2", "describe-network-interfaces"):
+            if f"Name=group-id,Values={CUSTODY_SG}" not in args:
+                raise RuntimeError(f"aws {' '.join(args)} is not on the stub")
+            return json.dumps(self.host.carriers["interfaces"])
+        if args[:2] == ("ec2", "describe-instances") and "--instance-ids" in args and INSTANCE_ID_ASKED not in args:
+            asked = {a for a in args if a.startswith("i-")}
+            hosts = [h for r in self.host.carriers["instances"]["Reservations"] for h in r["Instances"] if h["InstanceId"] in asked]
+            return json.dumps({"Reservations": [{"Instances": hosts}]})
         if args[:2] == ("ec2", "describe-instances"):
             query = args[args.index("--query") + 1] if "--query" in args else ""
             return json.dumps(INSTANCE["groups"] if query.endswith("SecurityGroups[].GroupId") else INSTANCE)
@@ -1156,7 +1246,11 @@ def smoke_run_check():
                              ("5.15", {"addresses": [{"state": "pending"}]}), ("5.16", {"accept_mainnet": True}),
                              ("5.17", {"qr_extra": b"\n"}), ("5.7", {"listen_5355": True}),
                              ("5.7", {"extra_rules": [custody_rule(port=9444)]}),
-                             ("5.7", {"extra_rules": [custody_rule(pairs=[{"UserId": ACCOUNT_ID, "GroupId": "sg-0aaaaaaaaaaaaaaaa"}])]})):
+                             ("5.7", {"extra_rules": [custody_rule(pairs=[{"UserId": ACCOUNT_ID, "GroupId": "sg-0aaaaaaaaaaaaaaaa"}])]}),
+                             ("5.7", {"carriers": carriers(interfaces=[], hosts=[])}),
+                             ("5.7", {"carriers": carriers(interfaces=[custody_eni(), custody_eni(ROGUE_INSTANCE, "eni-0aaaaaaaaaaaaaaaa")],
+                                                           hosts=[custody_host(), custody_host(ROGUE_INSTANCE)])}),
+                             ("5.7", {"carriers": carriers(interfaces=[custody_eni(ROGUE_INSTANCE)], hosts=[custody_host(ROGUE_INSTANCE)])})):
         with stub(SmokeStub, SmokeHost(**scenario)) as (origin, host):
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
@@ -1215,7 +1309,7 @@ def smoke_run_terms_check():
 
 
 CHECKS = [derivation_steps, derivation_file, key_script, run_ids_and_addresses, parsing, scripts_refuse, cleanup_allow_list,
-          play_ships_scripts, rails_check, address_check, withdrawal_check, qr_check, bounds_check, smoke_run_check,
+          play_ships_scripts, rails_check, address_check, withdrawal_check, qr_check, bounds_check, carriers_check, smoke_run_check,
           smoke_run_terms_check]
 
 def main():

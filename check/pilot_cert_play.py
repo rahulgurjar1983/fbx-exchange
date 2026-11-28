@@ -57,6 +57,10 @@ DISK_NODES = re.compile(r"^(sd|hd|vd|xvd|nvme|mmcblk|md|dm-|nbd|zram|sr)")
 BOUND_S = 120
 AWS_CLI = "/usr/local/lib/fbx/aws-cli"
 OTHER_ZIP = "/var/lib/fbx-test/awscli-exe-linux-x86_64-other.zip"
+RESOLVED_DIR = "/etc/systemd/resolved.conf.d"
+RESOLVED_DROP_IN = f"{RESOLVED_DIR}/10-fbx.conf"
+RESOLVED_WANT = "[Resolve]\nLLMNR=no\nMulticastDNS=no\n"
+IMAGE_RESOLVED = "[Resolve]\nLLMNR=yes\nMulticastDNS=yes\n"
 results = []
 
 
@@ -156,6 +160,14 @@ class Host:
         if up.returncode != 0:
             fail("the test's instance metadata answer did not start")
         self.sh("printf '[cert_custody]\\nlocalhost ansible_connection=local ansible_python_interpreter=/usr/bin/python3\\n' > /etc/fbx-test/inventory")
+        self.sh(f"install -d -m 0755 {RESOLVED_DIR} && cat > {RESOLVED_DIR}/00-image.conf && systemctl restart systemd-resolved", stdin=IMAGE_RESOLVED)
+
+    def invocations(self, *units):
+        r = self.sh(" && ".join(f"systemctl show -p InvocationID --value {u}" for u in units), check=False)
+        return dict(zip(units, r.stdout.split())) if r.returncode == 0 and len(r.stdout.split()) == len(units) else {}
+
+    def resolver_listeners(self):
+        return self.sh("ss -Htuln '( sport = :5355 or sport = :5353 )'").stdout.strip()
 
     def disk(self, label, links, fs_label=None, serial_short=None, size="96M"):
         label = re.sub(r"[^a-z0-9]+", "-", label)
@@ -428,6 +440,43 @@ def second_run(host, first_ok):
     check("N.5", "a_second_run_changes_nothing", problems)
 
 
+def resolver_off(host, first_ok):
+    number, name = "N.8", "node_play_answers_no_llmnr_or_mdns_and_restarts_only_systemd_resolved"
+    if not first_ok:
+        check(number, name, ["the first right run failed, so there is nothing to repeat"])
+        return
+    problems = []
+    units = ("systemd-resolved", "bitcoind-testnet4", "docker")
+    host.sh(f"systemctl enable --now docker.service && rm -f {RESOLVED_DROP_IN} && systemctl restart systemd-resolved")
+    active = host.sh(f"systemctl is-active {' '.join(units)}", check=False).stdout.split()
+    if active != ["active"] * len(units):
+        check(number, name, [f"the stand-in's {', '.join(units)} are {active}, not all active before the play, so it proves nothing"])
+        return
+    if ":5355" not in host.resolver_listeners():
+        check(number, name, ["with the image's drop-in alone nothing listens on 5355 in the stand-in, so it proves nothing"])
+        return
+    before = host.invocations(*units)
+    rc, out = host.play(volume(5), [INSTANCE])
+    after = host.invocations(*units)
+    if rc != 0:
+        problems.append(f"the node play exited {rc}: {out[-800:]}")
+    got = host.sh(f"cat {RESOLVED_DROP_IN}", check=False).stdout
+    if got != RESOLVED_WANT:
+        problems.append(f"{RESOLVED_DROP_IN} holds {got!r}, not {RESOLVED_WANT!r}")
+    mode = host.sh(f"stat -c '%a %U %G' {RESOLVED_DROP_IN}", check=False).stdout.split()
+    if mode != ["644", "root", "root"]:
+        problems.append(f"{RESOLVED_DROP_IN} is {mode}, not 644 root root")
+    left = host.resolver_listeners()
+    if left:
+        problems.append(f"after the node play something still listens on 5355 or 5353: {left}")
+    if not before or not after or before["systemd-resolved"] == after["systemd-resolved"]:
+        problems.append(f"systemd-resolved was not restarted: {before} then {after}")
+    for unit in units[1:]:
+        if not before or not after or before[unit] != after[unit]:
+            problems.append(f"the node play restarted {unit}: {before.get(unit)} then {after.get(unit)}")
+    check(number, name, problems)
+
+
 def build(run):
     tag = f"{run}-ubuntu"
     r = subprocess.run(["docker", "build", "-q", "-t", tag, "--build-context", f"requirements={ROOT / 'check'}", str(ROOT / "check" / "pilot_cert")],
@@ -447,7 +496,7 @@ def main():
     host = None
     try:
         image = build(run)
-        host = Host(run, image)
+        host = Host(run, image, ["--mount", "type=volume,dst=/var/lib/docker"])
         host.seed()
         metadata_refusal(host)
         ok, _ = volume_cases(host)
@@ -458,6 +507,7 @@ def main():
             check("N.1", "node_listens_only_on_loopback_48332", ["the right volume case failed, so no node ran"])
             check("N.2", "cookie_is_group_readable_and_nothing_else_is", ["the right volume case failed, so no node ran"])
         second_run(host, ok)
+        resolver_off(host, ok)
         aws_cli(host, ok)
         replaced_node(host)
     finally:
@@ -475,7 +525,7 @@ def main():
             print(f"FAIL {number} {name}: {'; '.join(problems)}")
         else:
             print(f"PASS {number} {name}")
-    want = {"N.1", "N.2", "N.3", "N.5", "N.6", "N.7"}
+    want = {"N.1", "N.2", "N.3", "N.5", "N.6", "N.7", "N.8"}
     if failed or {number for number, _, _ in results} != want or len({name for _, name, _ in results}) != len(results):
         sys.exit(1)
 
