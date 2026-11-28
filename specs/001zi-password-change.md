@@ -1,6 +1,6 @@
-# Plan 1zg: a signed-in person changes their password on the page
+# Plan 1zi: a signed-in person changes their password on the page
 
-Status: draft plan, 2026-11-29, for issue #232. Risk tier A (sign-in). It adds one screen to the
+Status: draft plan, 2026-11-29, for issue #232 (first drafted as 1zg; renamed, since plan 1zg is failover, PR #234). Codex round 1: 3 findings, all taken (section 4). Risk tier A (sign-in). It adds one screen to the
 page of plan 1h and changes no proxy rule, no Kratos setting and no market rule.
 
 ## 1. Why
@@ -60,8 +60,15 @@ with a registered, verified, TOTP-enrolled identity at AAL2. No password or code
 - Two different entries: "The two new passwords are not the same; type the same new password
   twice." Nothing is sent.
 - Kratos's 400: its messages as text, on the same screen (fact 1's words are plain already).
-- Success: Trading again, status "your password is changed; your other signed-in sessions stay
-  signed in".
+- Each attempt first clears the alert, so an earlier message never stays beside a later one.
+- Success: both password fields are cleared at once, then Trading again, status "your password is
+  changed; your other signed-in sessions stay signed in". If Trading does not open (for example
+  `/v1/markets` answers 503), the status says both facts: "your password is changed, but Trading
+  could not open: " and the reason.
+- A lost answer to the password submission (a network error after it was sent) has an unknown
+  outcome: the fields are cleared and the alert says "The answer was lost, so the change may have
+  gone through. When you next sign in, try the new password first, then the old one." A failure
+  before the submission is sent (starting the flow) keeps the fields and the outage words.
 - 403 `session_refresh_required`: the page signs out through Kratos's logout flow, as "Sign out"
   does, shows Sign in and says "To change your password, sign in again: a password change needs a
   sign-in from the last few minutes." A failed sign-out shows the sign-out failure words, as
@@ -84,12 +91,21 @@ on today's page, which has no "Change password" button.
 1. `password_change_refuses_two_different_new_passwords_before_any_request`.
 2. `password_change_shows_kratos_password_rules_as_text`: 3 characters and the email as the
    password show fact 1's words; one submission each.
-3. `password_change_shows_a_429_as_too_many_requests` (the test answers the submission 429).
-4. `password_change_with_a_fresh_session_changes_the_password`, and the other session still reads
+3. `password_change_clears_an_earlier_alert_and_keeps_the_fields_when_the_flow_cannot_start`:
+   after the mismatch alert, a start of the flow the test aborts (`route.abort`) leaves no
+   alert, the outage words, both fields as typed, and no submission.
+4. `password_change_shows_a_429_as_too_many_requests` (the test answers the submission 429).
+5. `password_change_with_a_lost_answer_says_the_change_may_have_gone_through`: the test lets the
+   submission reach Kratos and drops its answer (`route.fetch`, then `route.abort`); the fields
+   are empty and the alert says the words above.
+6. `password_change_that_cannot_reopen_trading_says_both_facts`: the test answers `/v1/markets`
+   503 once the change is made; the fields are empty and the status says the password is changed
+   and that Trading could not open; "Back to trading" then opens it.
+7. `password_change_with_a_fresh_session_changes_the_password`, and the other session still reads
    `/v1/session` 200 (fact 3).
-5. `password_change_replaces_the_old_password`: the old password is refused, the new one and TOTP
+8. `password_change_replaces_the_old_password`: the old password is refused, the new one and TOTP
    sign in; no password is in a request URL, the console or browser storage.
-6. `password_change_with_a_stale_session_asks_to_sign_in_again`: the test waits until the
+9. `password_change_with_a_stale_session_asks_to_sign_in_again`: the test waits until the
    session's `authenticated_at` plus `privileged_session_max_age` (read from `kratos.yml` by
    `check/page_e2e.py`, not written in the test) has passed. The change is refused, the session
    ends (`/v1/balance` 401), the page says the words above, the unchanged password signs in, and
