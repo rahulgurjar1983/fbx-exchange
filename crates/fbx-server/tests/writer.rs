@@ -15132,3 +15132,149 @@ async fn a_breach_found_while_archiving_is_recorded_for_every_later_start() {
     let mark = reader(&w).await.walk_mark().await.expect("the mark");
     assert_eq!(mark.breach.map(|b| b.key), Some(key));
 }
+
+async fn note_walk_allowed(w: &World, allowed: bool) {
+    let role = w
+        .writer_url
+        .split_once("://")
+        .and_then(|(_, rest)| rest.split_once(':'))
+        .map(|(role, _)| role.to_owned())
+        .expect("a role in the writer's URL");
+    let change = if allowed {
+        format!(
+            "GRANT EXECUTE ON FUNCTION public.fbx_note_walk(bigint, bigint, bytea, bigint, bytea, text) TO \"{role}\""
+        )
+    } else {
+        format!(
+            "REVOKE EXECUTE ON FUNCTION public.fbx_note_walk(bigint, bigint, bytea, bigint, bytea, text) FROM \"{role}\""
+        )
+    };
+    connect(&w.admin_url)
+        .await
+        .batch_execute(&change)
+        .await
+        .expect("the grant changes");
+}
+
+#[tokio::test]
+async fn a_database_error_recording_a_clean_walk_page_keeps_trading_and_the_walk_retries() {
+    let w = world().await;
+    let mut writer = archived_segments(&w, 5).await;
+    let reader = reader(&w).await;
+    let page = Archiver::walk_page(
+        &reader,
+        &w.store,
+        None,
+        writer.acknowledged(),
+        trusted_now(),
+    )
+    .await
+    .expect("a page");
+    assert!(page.breach.is_none(), "{page:?}");
+    note_walk_allowed(&w, false).await;
+    let e = writer
+        .note_walk(&page)
+        .await
+        .expect_err("the row cannot be written");
+    assert!(!e.is_integrity_breach() && !e.is_fenced(), "{e}");
+    assert!(
+        !writer.is_stopped(),
+        "a failure to record a clean page does not stop trading: {e}"
+    );
+    assert_eq!(
+        handle(&mut writer, Request::Faucet(A, 99)).await,
+        Reply::Done
+    );
+    assert_eq!(
+        reader.walk_mark().await.expect("the mark").through,
+        None,
+        "the mark did not move"
+    );
+    note_walk_allowed(&w, true).await;
+    writer
+        .note_walk(&page)
+        .await
+        .expect("the walk's retry records the page");
+    assert_eq!(
+        reader.walk_mark().await.expect("the mark").through,
+        page.through
+    );
+}
+
+#[tokio::test]
+async fn a_breach_the_writer_cannot_record_stops_it_saying_so() {
+    let w = world().await;
+    let mut writer = archived_segments(&w, 5).await;
+    let key = segment_key(&w, 1).await;
+    test_s3()
+        .delete_object()
+        .bucket(&w.bucket)
+        .key(key.to_string())
+        .send()
+        .await
+        .expect("a lock allows a delete marker");
+    let reader = reader(&w).await;
+    let page = Archiver::walk_page(
+        &reader,
+        &w.store,
+        None,
+        writer.acknowledged(),
+        trusted_now(),
+    )
+    .await
+    .expect("a page");
+    assert_eq!(page.breach.as_ref().map(|b| b.key), Some(key));
+    note_walk_allowed(&w, false).await;
+    let e = writer
+        .note_walk(&page)
+        .await
+        .expect_err("a breach stops the writer");
+    assert!(e.is_integrity_breach(), "an integrity breach, not {e}");
+    let said = e.to_string();
+    assert!(
+        said.contains(&key.to_string()) && said.contains("could not be recorded"),
+        "the stop names the key and says the breach is not recorded: {said}"
+    );
+    assert!(writer.is_stopped());
+    assert_eq!(reader.walk_mark().await.expect("the mark").breach, None);
+}
+
+#[tokio::test]
+async fn a_breach_found_while_archiving_that_cannot_be_recorded_says_so() {
+    let w = world().await;
+    let mut writer = archived_segments(&w, 3).await;
+    handle(&mut writer, Request::Faucet(A, 50)).await;
+    let next = writer
+        .acknowledged()
+        .expect("archived")
+        .position
+        .seq()
+        .checked_add(1)
+        .expect("a next record");
+    let key = SegmentKey::new(writer.head().generation(), next);
+    test_s3()
+        .put_object()
+        .bucket(&w.bucket)
+        .key(key.to_string())
+        .body(aws_sdk_s3::primitives::ByteStream::from_static(
+            b"not the segment\n",
+        ))
+        .send()
+        .await
+        .expect("other bytes under the next key");
+    note_walk_allowed(&w, false).await;
+    let e = writer
+        .archive()
+        .await
+        .expect_err("other bytes under the key it puts");
+    assert!(e.is_integrity_breach(), "an integrity breach, not {e}");
+    assert!(
+        e.to_string().contains("could not be recorded"),
+        "the stop says the breach is not recorded, and why: {e}"
+    );
+    assert!(writer.is_stopped());
+    assert_eq!(
+        reader(&w).await.walk_mark().await.expect("the mark").breach,
+        None
+    );
+}

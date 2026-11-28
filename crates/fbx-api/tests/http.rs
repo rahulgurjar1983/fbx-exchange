@@ -18449,6 +18449,41 @@ async fn the_archive_walk_judges_expiry_by_the_service_clock() {
 }
 
 #[tokio::test]
+async fn a_walk_page_the_writer_cannot_record_is_retried_and_trading_goes_on() {
+    let p = parts().await;
+    let writer = seeded(&p, 5).await;
+    connect(&p.journal_admin)
+        .await
+        .batch_execute(&format!(
+            "REVOKE EXECUTE ON FUNCTION public.fbx_note_walk(bigint, bigint, bytea, bigint, bytea, text) FROM \"{}\"",
+            p.role
+        ))
+        .await
+        .expect("the writer may no longer record the walk");
+    let clock = Arc::new(SystemClock::with_health(HEALTHY));
+    let s = Box::pin(serve_writer(p, Arc::clone(&clock), config(), writer)).await;
+    let b = trader(&s, B).await;
+    let (report, mut lines) = walk_lines();
+    let walk = tokio::spawn(s.app.archive_walk(
+        s.parts.journal_url.clone(),
+        s.parts.store.clone(),
+        clock,
+        report,
+    ));
+    let line = tokio::time::timeout(Duration::from_secs(20), lines.recv())
+        .await
+        .expect("a walk line within 20 s")
+        .expect("a line");
+    assert!(
+        line.starts_with("archive walk: failed, tried again in "),
+        "a page the writer cannot record is a retry: {line}"
+    );
+    assert!(!walk.is_finished(), "the walk goes on");
+    let (status, v) = s.call(&b, "GET", "/v1/balance", Value::Null).await;
+    assert_eq!(status, 200, "trading goes on: {v}");
+}
+
+#[tokio::test]
 async fn the_archive_walk_runs_at_start_and_again_at_midnight_utc_on_the_service_clock() {
     let p = parts().await;
     let writer = seeded(&p, 5).await;
