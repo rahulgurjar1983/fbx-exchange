@@ -102,6 +102,9 @@
         mode: "0644"
       notify: Apply the sshd settings
 
+    - name: The resolver answers no LLMNR or mDNS
+      ansible.builtin.import_tasks: ../../aws/ansible/pilot-resolved.yml
+
     - name: Handlers apply before anything reads the clock or the SSH listener
       ansible.builtin.meta: flush_handlers
 
@@ -422,6 +425,11 @@
       tags: [cloudwatch]
 
   handlers:
+    - name: Restart systemd-resolved
+      ansible.builtin.systemd_service:
+        name: systemd-resolved
+        state: restarted
+
     - name: Restart chrony
       ansible.builtin.systemd_service:
         name: chrony

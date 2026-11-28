@@ -19,7 +19,8 @@ XTLS = "/opt/fbx/state/secrets/tls"
 MANIFEST = {
     "W4": {"cert": [["unit", "fbx-node-measure-testnet4.timer"], ["unit", "bitcoind-testnet4.service"], ["unit", "srv-bitcoin\\x2dtestnet4.mount"],
                     ["unit", "chrony.service"], ["unit", "amazon-cloudwatch-agent.service"],
-                    ["file", "/etc/chrony/chrony.conf"], ["file", "/etc/ssh/sshd_config.d/10-fbx.conf"], ["file", "/etc/systemd/system/srv-bitcoin\\x2dtestnet4.mount"],
+                    ["file", "/etc/chrony/chrony.conf"], ["file", "/etc/ssh/sshd_config.d/10-fbx.conf"], ["file", "/etc/systemd/resolved.conf.d/10-fbx.conf"],
+                    ["file", "/etc/systemd/system/srv-bitcoin\\x2dtestnet4.mount"],
                     ["file", "/etc/systemd/system/bitcoind-testnet4.service"], ["file", "/etc/systemd/system/fbx-node-measure-testnet4.service"],
                     ["file", "/etc/systemd/system/fbx-node-measure-testnet4.timer"], ["file", "/opt/fbx/verify.py"], ["file", "/opt/fbx/bitcoin_install.py"],
                     ["file", "/usr/local/lib/fbx/node_measure.py"], ["file", "/usr/local/lib/fbx/testnet4-wallet.sh"],
@@ -38,7 +39,8 @@ MANIFEST = {
 REPORTED = {
     "W4": [["apt-lists", "/var/lib/apt/lists"], ["package", "age"], ["package", "chrony"], ["package", "e2fsprogs"], ["package", "gnupg"], ["package", "iproute2"],
            ["package", "python3"], ["package", "unzip"], ["package", "util-linux"], ["package", "/var/cache/fbx/amazon-cloudwatch-agent.deb"],
-           ["user", "bitcoin-testnet4"], ["unit", "systemd-timesyncd.service"], ["unit", "ssh.service"], ["filesystem", "the data volume"],
+           ["user", "bitcoin-testnet4"], ["unit", "systemd-timesyncd.service"], ["unit", "ssh.service"], ["unit", "systemd-resolved.service"],
+           ["directory", "/etc/systemd/resolved.conf.d"], ["filesystem", "the data volume"],
            ["directory", "/srv/bitcoin-testnet4"], ["file", "/srv/bitcoin-testnet4/bitcoin.conf"], ["directory", "/var/log/fbx-node-testnet4"],
            ["directory", "/opt/fbx"], ["directory", "/opt/fbx/bitcoin-builders"], ["directory", "/usr/local/lib/fbx"], ["directory", "/var/cache/fbx"],
            ["directory", "/var/cache/fbx/bitcoin-30.2"], ["file", "/var/cache/fbx/bitcoin-30.2/bitcoin-30.2-x86_64-linux-gnu.tar.gz"],

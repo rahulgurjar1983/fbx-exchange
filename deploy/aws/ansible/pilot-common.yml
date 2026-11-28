@@ -6,7 +6,7 @@
 
 - name: Packages
   ansible.builtin.apt:
-    name: [acl, chrony, docker.io, docker-compose, amazon-ecr-credential-helper, openssl, python3]
+    name: [acl, chrony, docker.io, docker-compose, amazon-ecr-credential-helper, openssl, python3, iproute2]
     state: present
 
 - name: Services present
@@ -34,6 +34,9 @@
     name: chrony
     state: started
     enabled: true
+
+- name: The resolver answers no LLMNR or mDNS
+  ansible.builtin.import_tasks: pilot-resolved.yml
 
 - name: chrony's new configuration applies before anything reads the clock
   ansible.builtin.meta: flush_handlers
