@@ -548,6 +548,27 @@ HOOK = r"""
 _classified = state_of
 
 
+def state_of(kind, path, data=False):
+    seen = _classified(kind, path, data)
+    flag = "/etc/fbx-test/hook-after-read"
+    if os.path.exists(flag) and open(flag).read().strip() == path:
+        os.unlink(flag)
+        with open(path, "a") as f:
+            f.write("FBX_ACTOR_BETWEEN_READ_AND_WRITE=1\n")
+    return seen
+"""
+LYING_SYSTEMCTL = """#!/bin/sh
+if [ -e /etc/fbx-test/systemctl-lies ] && [ "$1" = is-active ] && [ "$2" = fbx-pilot.service ]; then echo active; exit 1; fi
+exec /usr/bin/systemctl "$@"
+"""
+HOLDER = """import fcntl, os, time
+fd = os.open("/root/fbx-rollout.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+fcntl.flock(fd, fcntl.LOCK_EX)
+open("/run/fbx-test-lock-held", "w").write(str(os.getpid()))
+time.sleep(600)
+"""
+
+
 INSTALL_BREAK = r"""#!/bin/sh
 /usr/bin/install "$@" || exit
 for a; do last="$a"; done
@@ -588,27 +609,6 @@ def w5_tls_modes(rig):
     finally:
         host.sh(f"rm -f /usr/local/bin/install; chown {owner} /opt/fbx/state/secrets")
     return problems
-
-
-def state_of(kind, path, data=False):
-    seen = _classified(kind, path, data)
-    flag = "/etc/fbx-test/hook-after-read"
-    if os.path.exists(flag) and open(flag).read().strip() == path:
-        os.unlink(flag)
-        with open(path, "a") as f:
-            f.write("FBX_ACTOR_BETWEEN_READ_AND_WRITE=1\n")
-    return seen
-"""
-LYING_SYSTEMCTL = """#!/bin/sh
-if [ -e /etc/fbx-test/systemctl-lies ] && [ "$1" = is-active ] && [ "$2" = fbx-pilot.service ]; then echo active; exit 1; fi
-exec /usr/bin/systemctl "$@"
-"""
-HOLDER = """import fcntl, os, time
-fd = os.open("/root/fbx-rollout.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-fcntl.flock(fd, fcntl.LOCK_EX)
-open("/run/fbx-test-lock-held", "w").write(str(os.getpid()))
-time.sleep(600)
-"""
 
 
 def restored_lines(rig, rollout):
