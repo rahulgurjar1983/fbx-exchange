@@ -764,12 +764,12 @@ async fn reader(w: &World) -> ArchiveReader {
         .expect("a read-only journal connection")
 }
 
-fn upto(segment: u64, db_segment: &fbx_journal::Segment) -> Option<Checkpoint> {
+fn upto(segment: u64, db_segment: &fbx_journal::Segment) -> Checkpoint {
     assert_eq!(db_segment.last(), end_of(segment));
-    Some(Checkpoint::new(
+    Checkpoint::new(
         fbx_journal::Position::new(G1, db_segment.last()),
         db_segment.end_hash(),
-    ))
+    )
 }
 
 async fn acknowledged(db: &mut JournalDb, store: &SegmentStore) -> Option<Checkpoint> {
@@ -968,7 +968,7 @@ async fn the_walk_stops_at_the_acknowledged_point() {
         .await
         .expect("read")
         .expect("defined");
-    assert_eq!(to, upto(10, &ten));
+    assert_eq!(to, Some(upto(10, &ten)));
     let walked = walk_all(&mut db, reader(&w).await, &store, to).await;
     assert_eq!(breach(&walked), None, "the segment in flight is not walked");
     assert_eq!(checked(&walked), 10);
