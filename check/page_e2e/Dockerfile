@@ -1,4 +1,4 @@
 FROM mcr.microsoft.com/playwright/python@sha256:330d401ae23c905896a0c26c66c36fc971b621519e7b11b435a8328d7bf6e031
 COPY requirements.txt /test/requirements.txt
 RUN pip install --no-cache-dir --require-hashes --only-binary=:all: -r /test/requirements.txt
-COPY browser.py custody_driver.py feed.py funds_browser.py waits.py /test/
+COPY browser.py custody_driver.py feed.py funds_browser.py invite_browser.py waits.py /test/

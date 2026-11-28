@@ -2027,7 +2027,9 @@ def hostile(t):
         expect(wrows(page).filter(has_text="../")).to_have_count(0)
         confirm(page, DESTS[0], "0.0001")
         b.write(page, send(page))
-        expect(says(page, script)).to_be_visible()
+        expect(says(page, "The exchange refused this request.")).to_be_visible()
+        if withdraw(page).get_by_text(script).count():
+            b.fail("a refusal code carrying markup was shown as the code")
         shape = region.evaluate("""(root) => {
           const bad = [...root.querySelectorAll('*')].filter((n) => [...n.attributes].some((a) => /^on/i.test(a.name) || a.name === 'href' || a.name === 'src'));
           const svg = [...root.querySelectorAll('svg *')].every((n) => n.tagName === 'rect');
