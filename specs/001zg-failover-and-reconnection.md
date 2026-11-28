@@ -1,7 +1,11 @@
 # Plan 1zg: failover and reconnection
 
-Status: draft plan 3, 2026-11-28: draft 2 after one review round (section 16), plus section 15 (time to restore service, per failure class) and the owner's decisions of 2026-11-28 (10.1). Plan only; nothing here is built. Risk tier A (records, the
-writer lease) for slices 1, 4 and 7; tier B for slices 2, 3, 5 and 6; tier C for slice 8.
+Status: draft plan 4, 2026-11-29: draft 3 after Codex review round 1 (section 17), with the
+slices renumbered so each can go red then green in order (section 8). Draft 3 was draft 2 after
+one review round (section 16), plus section 15 (time to restore service, per failure class) and
+the owner's decisions of 2026-11-28 (10.1). Plan only; nothing here is built. Risk tier A
+(records, the writer lease, money) for slices 2, 4, 5, 7 and 8; tier B for slices 1, 3 and 6;
+tier C for slice 9. Slice numbers in sections 16 and 16.1 are draft 3's.
 Measured on fbx-exchange `main` 63852798, plan 1j draft 6 (PR #233, branch
 `plan/1j-bounded-start`) and fbx-custody `main` 7febc6b. Codex is out until 2026-11-29; this
 draft had fresh read-only review agents instead (section 16).
@@ -96,7 +100,8 @@ quorum. That stack is gone; nothing is reused.
 2. **Acknowledged means in the bucket.** Failover changes nothing in Records 3. A record not in
    the bucket was never acknowledged, and its client retries by `client_id`.
 3. **No answer without the lease.** A process without a live lease answers only 503 (E7).
-   Slice 2 makes this true for `/auth`, `backup-position` and `rails` too (G10).
+   Slice 1 makes this true for `/auth`, `backup-position` and `rails` too (G10). The one
+   exception is `GET /v1/live` (5.4): it carries only the process's state name, no exchange data.
 4. **The clock rule stands.** No process writes before chrony is trusted.
 5. **Every objective in 15.4 and every part of its budget is a constant in `fbx-budget`**, and a
    check measures the real outcome (an order accepted through the public address), not a proxy.
@@ -107,7 +112,7 @@ quorum. That stack is gone; nothing is reused.
 
 **What it adds.**
 
-- **The successor waits for the lease** (slice 1). On a live lease the binary stays up, answers
+- **The successor waits for the lease** (slice 2). On a live lease the binary stays up, answers
   503 `standby` (5.4), and asks again every 250 ms (a new retry loop; today `ACQUIRE_POLL`,
   `lib.rs:149`, paces only the blocker sweep, `db.rs:244`). This needs plan 1j slice 2's holding
   router. It replaces the exit of E5. Each process gets a unique `FBX_HOLDER` (G9).
@@ -127,11 +132,19 @@ quorum. That stack is gone; nothing is reused.
   when the server loop's beat (`WEDGED`, 5 s, `http.rs:51`, `:2395`) is older than a new budget
   `WATCHDOG_ABORT` (recommended 10 s). Docker then restarts it as the new standby. Without it, a
   wedged old writer keeps its container, and the host is left with no standby.
-- **A self-probe.** A process can hang where it still renews its lease: a stuck accept loop or
-  `/auth` proxy. The lease then never lapses and no health check may move the writer (rule 1).
-  So the writer probes its own `/v1/status` over loopback; after `SELF_PROBE_FAILS` (recommended
-  5 s of failures) it releases the lease and exits, and the standby takes it.
-- **A warm restore in Tier 0 too** (slice 4, if slice 1's measurement needs it). The standby
+- **A self-probe on liveness, not on serving.** A process can hang where it still renews its
+  lease: a stuck accept loop or `/auth` proxy. The lease then never lapses and no health check
+  may move the writer (rule 1). So the writer probes its own `GET /v1/live` (5.4), dialled on
+  the public listener's loopback address (`FBX_LISTEN`, `127.0.0.1:8080` in the pilot,
+  `deploy/compose.yaml:160`), so the probe goes through the same accept loop and router as a
+  client. `/v1/live` answers 200 in every state: `starting`, `standby`, `resuming`, `paused`,
+  `stopped` and `serving` are all **responsive**. Only a refused or timed-out dial, no answer
+  within the probe's own timeout, or a malformed body counts as a failure. After
+  `SELF_PROBE_FAILS` (recommended 5 s of failures) it releases the lease and exits, and the
+  standby takes it. So a long archive outage (`paused`), a slow catch-up (`resuming`) or a long
+  clock wait never churns writers; draft 3 probed `/v1/status`, which answers 503 for those
+  states, and would have.
+- **A warm restore in Tier 0 too** (slice 4, if slice 2's measurement C4m needs it). The standby
   restores the snapshot and replays read-only while it waits, then after the take replays only
   the rows after its position and runs 1j's probe. Plan 1j's read-only reader has only `segment`
   and `segments_page` (1j section 4.2); this needs snapshot reads and a row page on it too.
@@ -149,14 +162,14 @@ database container), Docker itself.
 |---|---|---|
 | Lease expiry, from the last renewal | 15 s | E3 |
 | Standby notices | 0.25 s | `ACQUIRE_POLL` |
-| Takeover: lease taken to orders accepted, re-checks and catch-up of missed seals included | 25 s, **a target, unmeasured** | new `TAKEOVER_BOUND`; slice 1 measures (5.5) |
+| Takeover: lease taken to orders accepted, re-checks and catch-up of missed seals included | 25 s, **a target, unmeasured** | new `TAKEOVER_BOUND`; slice 2 measures (C4m, 5.5); slice 4 asserts it (C4b) |
 | Caddy moves traffic | 3 s: health interval 1 s, 2 fails, plus its health timeout; **OPEN until measured** | Caddy active health checks (D11) |
 | The client's next try | 2 s: the page's status poll is capped at 2 s, whatever its write backoff | `app.js:617`; 5.4 |
 | **Total** | **45.25 s** | |
 
 Without the same-host standby (slices 1 to 3 only) a crash still fits if the container had run
 over 10 s, so Docker's delay is back at 100 ms (D10), and the new process waits on the lease
-(slice 1). A freeze does not fit: it is never detected.
+(slice 2). A freeze does not fit: it is never detected.
 
 **A host loss in Tier 0, honestly.** EC2 recovers the instance onto new hardware when the system
 status check fails, keeping its IP, Elastic IP and EBS volumes (D5). Status checks run every
@@ -167,17 +180,27 @@ measured.** A stop and start of the instance in a rehearsal measures the boot-to
 (drill T0-D5). An OS hang that fails only the instance check is not auto-recovered (D5); a
 CloudWatch reboot alarm (three 1-minute periods, D5) adds at least 3 minutes. **A lost root
 disk is worse:** no snapshot exists (E21), so the journal database, the key store and every
-Kratos identity and session are gone. The records survive in the locked bucket, and
-`fbx-recover-at` rebuilds a new generation from them; every tester signs up again (the page
-already warns that sign-in details "cannot be rebuilt from the trading records"). Hours, and a
-reset of accounts. A daily snapshot of the disk (slice 6, an estimate of a few US$ a month)
+Kratos identity and session are gone. The records survive in the locked bucket. **No tool
+rebuilds a journal from them today.** `fbx-recover-at` is a test fixture: its own header says
+"a test fixture, not a recovery procedure", "it refuses every mainnet journal and is built only
+with the `test-util` feature", and it works on an existing journal, deleting rows past a cut
+(`crates/fbx-api/src/bin/fbx-recover-at.rs:1-5`, `:13-15`; `required-features = ["test-util"]`,
+`crates/fbx-api/Cargo.toml:19`). It cannot fill an empty journal from the bucket. So slice 7
+builds a production tool, `fbx-rebuild` (name a recommendation): it reads every segment from the
+bucket into an **empty** journal database, checks each segment's hash chain and lock as the
+archive walk does, rebuilds engine state by replay, and refuses a journal that is not empty.
+Its drill (T0-D7) restores into an empty journal and compares balances, open orders and
+`client_id` answers with what clients were told (C17). **The disk-loss restore target (O3,
+lost disk) is not claimed until slice 7 is built and T0-D7 has passed.** After it, every tester
+signs up again (the page already warns that sign-in details "cannot be rebuilt from the trading
+records"). Hours, and a reset of accounts. A daily snapshot of the disk (slice 6, an estimate of a few US$ a month)
 keeps the identities and keys, **and only those**: a day-old journal database is behind the
 bucket, and a writer on it would define segments under existing keys with other bytes, an
 integrity breach (`specs/001-crypto-batch-demo.md:605-618`); it would also roll back the key
 store's `last_nonce` (`crates/fbx-api/src/keys.rs:1464`) and key fence. So a restore takes the
 `identity` database and the key store from the snapshot (fencing keys again), and the journal
-from the bucket with `fbx-recover-at`. Slice 6 writes that runbook; it never restores the
-journal database.
+from the bucket with slice 7's `fbx-rebuild`. Slice 6 takes the snapshots; slice 7 writes the
+runbook and drills it; neither restores the journal database from a snapshot.
 
 **Cost:** compute none (same host). RAM on the `t3.small` (2 GiB) for a second exchange
 process: **OPEN**, measured on the test env first; if it does not fit, the instance grows one
@@ -205,7 +228,7 @@ needed for that reason; a database failure has its own objective, 5 min (15.4, O
 failover is preferred over our own replication.
 
 **What decides and fences.** Only the lease (rule 1). The standby waits in standby mode
-(slice 1) on its own host. When the writer's host goes, the lease expires and the standby takes
+(slice 2) on its own host. When the writer's host goes, the lease expires and the standby takes
 it. **The same-host standby goes first:** a standby on another host asks for the lease only
 `REMOTE_STANDBY_DELAY` (recommended 5 s) after it expires, so while the writer's host is healthy
 a process failure stays on one host and needs no EIP move (O1 holds in Tier 1 too). When the
@@ -222,8 +245,8 @@ start exits fast, so Docker's delay never resets and climbs toward 60 s (D10): s
 retry its connections itself rather than exit, and the drill measures it.
 
 **How the standby stays inside the host objective (15.4, O3).** It runs with chrony trusted, its listeners bound, and its
-database connection open. If slice 1 measures a takeover over `TAKEOVER_BOUND`, slice 7 adds a
-warm restore: the standby restores the snapshot and replays, read-only, while it waits (on plan
+database connection open. If slice 2's C4m measures a takeover over `TAKEOVER_BOUND`, slice 4
+adds a warm restore (5.1) and slice 8 runs it on the standby host too: the standby restores the snapshot and replays, read-only, while it waits (on plan
 1j's read-only reader, 1j section 4.2). After the take it replays only the rows after its
 position and runs 1j's probe. Every row it replayed is on the chain the new writer then extends,
 so no rule of spec 1 changes.
@@ -232,12 +255,25 @@ so no rule of spec 1 changes.
 
 | Option | Time | Monthly | Verdict |
 |---|---|---|---|
-| The new lease holder moves the Elastic IP to itself (`ec2:AssociateAddress` with reassociation), and re-asserts it every few seconds while it holds the lease, so a slow call by an old holder cannot leave the address on a non-holder | not documented (D7): **OPEN**, measured in drill T1-D2, with the instance credentials and the EC2 API reachable; budget 10 s | none (the EIP exists) | **recommended**: traffic follows the lease, no new part |
+| The new lease holder moves the Elastic IP to itself (`ec2:AssociateAddress` with reassociation) once after the take. While it holds the lease it reads the association (`ec2:DescribeAddresses`, a read) every 2 s and calls `AssociateAddress` again **only when the address is on another instance**, so a delayed call by an old holder is undone within one read interval plus one call | not documented (D7): **OPEN**, measured in drill T1-D2, with the instance credentials and the EC2 API reachable; budget 10 s | the EIP exists; **remap charge unverified**: AWS says repeated calls "may be charged" (D16), and the EC2 and VPC pricing pages it points to list no remap price (read 2026-11-29); draft 3's "none" was wrong | **recommended, if** T1-D2 and T1-D5 pass and the remap cost is confirmed; else the NLB row |
 | Route 53 failover records with a health check | 10 s checks (D8) × threshold (1 to 10) + TTL + browser DNS caches we cannot bound | US$0.50 + US$1.00 for 10 s checks (D8) | rejected: not bounded |
 | A Network or Application Load Balancer with health checks | 5 s interval × 2 fails = 10 s to mark unhealthy (D9); time to stop routing not documented | US$16.43 + capacity units (D9) | alternative if the owner prefers no AWS write from the hosts |
 
 An EIP is regional, so it moves between AZs. The hosts' role gains only the right to associate
 that one address.
+
+**The stale-holder race, and how it is bounded.** An old holder can send `AssociateAddress`
+before it is fenced, and AWS can apply that call after the new holder's own call. The address
+then points at the old host until the new holder's next read finds it there: at most 2 s plus
+one call. Meanwhile the old host answers only 503 `stopped` once its lease time has passed (E7)
+and cannot commit (E1), so a client is delayed, never given a wrong answer. Two rules keep the
+window short: a process calls `AssociateAddress` only while its own lease has at least half its
+time left (7.5 s of 15 s, E3), and never retries a failed call after that; and a process that
+reads the address on another instance while it holds no lease never moves it. Drill T1-D5 holds
+a stale holder's call back with a test hook and releases it after the takeover, then measures
+how long the address stays wrong. Before slice 8 picks the mechanism, it records the EIP's
+measured move time, the race window and the confirmed remap cost beside the NLB's (US$16.43 a
+month plus capacity units, D9); owner decision 3 (10.2) chooses on those numbers.
 
 **Identity and custody on failover.**
 
@@ -251,7 +287,7 @@ that one address.
   over (E14). The verifier and the operator tool follow the same rule.
 - **TLS for the public name.** The standby needs the certificate before it holds the EIP. Copy
   Caddy's data from the writer's host in the play, or let both hosts get their own by DNS-01
-  (Let's Encrypt allows 5 duplicates a week, D13). **OPEN**, chosen in slice 7.
+  (Let's Encrypt allows 5 duplicates a week, D13). **OPEN**, chosen in slice 8.
 
 **Covered:** everything in Tier 0, plus the loss of the writer's host, disk or AZ (with the
 standby in another AZ). **Not covered within 60 s:** a database failover under (a) (60 to 120 s
@@ -267,7 +303,7 @@ by itself, its own objective O4, 5 min), a region loss.
 | The other host's extra wait | 5 s | new `REMOTE_STANDBY_DELAY` |
 | EIP move | 10 s, **OPEN**; it is an EC2 API call, with no SLA, and may be slow or refused during an AWS event | D7; drill T1-D2 |
 | The client's next try | 2 s, if its fetch to the dead host is cut short; a fetch already sent there hangs up to the page's 15 s timeout (`app.js:228`), so the page aborts in-flight reads when `/v1/status` changes | 5.4 |
-| **Total** | **57.25 s** (57.25 − 2 + 15 = 70.25 s for a client whose fetch was in flight to the dead host: **OPEN**, the page change must bring it inside) | |
+| **Total** | **57.25 s** (57.25 − 2 + 15 = 70.25 s for a client whose fetch was in flight to the dead host, unless the page aborts it; 5.4 page item 5 aborts it on the serving transition, so the design figure is 57.25 s; **OPEN** until C10b and T1-D2 measure it) | |
 
 With a database failover the sum is the database's time plus a takeover: (a) 60 to 120 s + 25 s;
 (b) under 35 s + 25 s; (c) often under 30 s + 25 s; each plus Docker's grown restart delay unless
@@ -313,18 +349,35 @@ traffic move stays a replaceable step (EIP now, CloudFront origins later).
   `{"state":"serving", ...}` only while this process holds the lease and serves; otherwise 503
   with `state` one of `starting`, `standby`, `resuming`, `paused`, `stopped`. It is what Caddy's
   health check, the page, the gates and the alarms read.
-- Caddy answers for a dead process. When it cannot dial an upstream it returns JSON 503
-  `unreachable` with `Retry-After: 2`, not an empty 502. (A new code: the exchange already sends
-  `unavailable` after it may have acted, E13.) It retries a request whose connection
-  failed (always safe: the exchange never saw it, D11) for up to 2 s, and never one that was sent.
+- A new `GET /v1/live`, on every listener: 200 `{"state":"<state>"}` in **every** state, so it
+  says only "this process answers". It is what the self-probe (5.1) reads, never Caddy or a
+  client. It is kept apart from `/v1/status` so a valid non-serving state never counts as a
+  hang.
+- Caddy answers for a dead process, and splits its errors by **when** they happened. Today
+  Caddy proxies with no error handling at all (`deploy/aws/Caddyfile.pilot.j2:17-20`). Slice 1
+  adds a `handle_errors` block with two paths:
+  - **A failed dial** (connection refused, or the dial's own timeout, before any request byte is
+    written): JSON 503 `unreachable` with `Retry-After: 2`. Only this path is "surely not
+    applied". Caddy retries it for up to 2 s (`lb_try_duration 2s`); D11 says a failed
+    connection may always be retried, because the exchange never saw the request.
+  - **Anything after the request was sent** (the upstream closed the connection, reset it, or
+    did not answer within the response timeout): JSON 502 `upstream_lost` with `Retry-After: 2`.
+    Its outcome is **unknown**: the exchange may have applied the write. Caddy never retries it.
+  Which field of Caddy's error tells the two apart is **not stated** in D11 (`{err.status_code}`
+  is 502 for both, as far as the docs say). So slice 1 starts with a spike: run the pinned Caddy
+  version against a fixture upstream for four cases (port closed; dial timeout; close after the
+  request is read; no answer) and record the error placeholders each sets. If no field
+  separates a dial failure from a lost response for certain, **every** Caddy error becomes
+  `upstream_lost` (unknown) and `unreachable` is dropped. A guess never decides "safe to retry".
 
 **Which answers mean "not done".** A write is surely not applied only when its answer is 503
 with `starting`, `standby` or `unreachable` (no writer saw it), `resuming` or
 `records_unavailable` (refused by the service task, `service.rs:1168-1201`), `clock` or `paused`
 (refused by the writer, which writes nothing for them: `http.rs:3914-3926`, `book.rs:1126-1131`),
-or a 4xx. Every other outcome (a timeout, a dropped connection, 502, 504, 503 `stopped`,
-`unavailable`, `records_unavailable_pending`) is **unknown**. Slice 2 pins the list with a check
-per code.
+or a 4xx. Every other outcome (a timeout, a dropped connection, 502 `upstream_lost`, any other
+502 or 504, 503 `stopped`, `unavailable`, `records_unavailable_pending`) is **unknown**. Slice 1
+pins the list with a check per code (C5b), and C7 tests both Caddy paths with a
+non-idempotent write: an order, and a cancel.
 
 **The page** (slice 3).
 
@@ -338,10 +391,23 @@ per code.
 4. Never resends a write whose outcome is unknown without its id. An unknown order stays
    pending and is retried on the same `client_id`; a cancel is never resent (keeps E27, fixes
    E26).
+5. **A serving transition wakes a pending order.** The status poll keeps the last state it saw.
+   When it changes from any other state to `serving`, the page at once:
+   - aborts an order request still in flight to the old process (its outcome becomes unknown;
+     safe, because the retry carries the same `client_id`, E10);
+   - cancels the backoff timer of every pending order whose last answer was "not applied" or
+     "unknown", and resends each now, on its own `client_id`, with the same terms;
+   - drops any `Retry-After` wait taken from a 5xx: a `Retry-After` is the server's estimate of
+     how long it is unavailable (D14), and a `serving` answer from the same public name ends that
+     estimate. A 429's `Retry-After` is a rate limit, not an outage, and is always kept.
+   A cancel is still never resent. So the page's part of the budget is the poll's 2 s plus one
+   request, whatever the write's backoff had grown to. C10b tests it end to end.
 
-**API users, and the future ccxt adapter** (slice 2 writes the guidance in the API reference).
+**API users, and the future ccxt adapter** (slice 1 writes the guidance in the API reference).
 
 - Retry reads with `Retry-After`, then backoff with jitter.
+- Poll `GET /v1/status` while waiting; on `serving`, end a 5xx's `Retry-After` wait and resend
+  a pending order on its own `client_id` at once (the page's item 5).
 - Retry `POST /v1/orders` only with the same `client_id`; re-sign it with a fresh timestamp
   (the window is 5 s, `SIGNED_REQUEST_WINDOW`, `lib.rs:63`).
 - After an unknown modify, cancel or cancel-all, read `GET /v1/orders/open` and history first
@@ -368,9 +434,10 @@ Plan 1j's `START_BOUND` (target 60 s, its owner decision 2) runs from the contai
 includes up to 15 s of lease wait. A failover cannot spend 60 s on the start alone. So this plan
 adds `TAKEOVER_BOUND`: from the lease taken to an order accepted inside the host, target 25 s. It
 holds 1j's probe (about 0.1 s), the snapshot restore and up to an hour of replay
-(`SNAPSHOT_EVERY`, `lib.rs:34`). That replay is **unmeasured** (1j section 10). Slice 1 measures
-it on CI with the 1j fixture. If it is over 25 s, slice 7's warm restore is required, not
-optional.
+(`SNAPSHOT_EVERY`, `lib.rs:34`). That replay is **unmeasured** (1j section 10). Slice 2
+measures it on CI with the 1j fixture (C4m, a recorded number, not a pass or fail). If it is
+over 25 s, slice 4's warm restore is required, not optional, and it lands in slice 4 before the
+bounded-takeover acceptance check C4b.
 
 ## 6. Build or buy (searched 2026-11-28)
 
@@ -384,33 +451,51 @@ optional.
   abort is a few lines on the existing beat.
 - **Traffic:** EIP, Route 53 failover, NLB and ALB (D7-D9). Caddy's own active health checks
   route between two local upstreams (D11).
+- **Journal rebuild from the bucket (slice 7):** the bucket holds our own segment format with
+  its own hash chain (spec 1 Records 3), so no outside tool can read it; PostgreSQL's own
+  backups (`pg_basebackup`, RDS point-in-time restore, A36) restore a database, not our
+  segments, and a database restored to an older point is the integrity breach of 5.1. So the
+  tool is hand-rolled on the existing replay and archive-walk code (`crates/fbx-server/src/replay.rs`,
+  `crates/fbx-io/src/archive.rs`). Recorded here as the build-vs-buy answer; slice 7 searches
+  again before it starts.
 - **Retry semantics:** RFC 9110 `Retry-After` (D14). The IETF draft "The Idempotency-Key HTTP
   Header Field" (draft-09, D14) is the standard to adopt when modify and cancel get ids (owner
   decision 6); today's `client_id` already does the same job for orders.
 
 ## 7. Checks (each red without its slice)
 
+Each check is red on the tree before its slice and green after it, in slice order (section 8).
+No check uses a part a later slice builds. C4m is a measurement, recorded here before a bound is
+set; it has no pass line and is not a red-green check.
+
 | # | Check | Red how | Slice |
 |---|---|---|---|
-| C1 | `a_successor_waits_for_a_killed_writers_lease_and_serves` (binary: kill -9 the writer; a second process started at once answers 503 `standby`, then serves within lease + `TAKEOVER_BOUND`) | today the second process exits `held by` (`binary.rs:1157-1160`) | 1 |
-| C2 | `two_standbys_never_both_serve` (binary: three processes on one journal, each its own `FBX_HOLDER`; from the database, no two epochs' commit times overlap, and each take is epoch + 1; as a second view, at every 50 ms sample at most one answers 200 on `/v1/status`) | no standby mode | 1 |
-| C2b | `a_standby_reruns_its_checks_after_the_take` (a breach row in `archive_walk` and a changed backup position written while the standby waits; the take refuses) | the pre-lease checks run once | 1 |
-| C2c | `a_standby_survives_dead_connections` (PostgreSQL restarted while the standby waits; it reconnects and later takes the lease instead of exiting) | a dead watched connection ends the process (`main.rs:1474`) | 1 |
-| C3 | `a_standby_answers_standby_on_every_listener` (public, custody, operator) | no standby mode | 1 |
-| C4 | `a_takeover_reads_no_more_than_the_tail` (trace count, deterministic: the take's statements and gets do not grow from 20 to 2,000 segments before the snapshot), and the timing view: the real binary on 1j's fixture, writer killed, through Caddy, an order accepted within lease + `TAKEOVER_BOUND`; its number is recorded here before the bound is set, as 1j slice 3 does | a successor that exits (E5); the timing view alone is runner-dependent, so the trace count is the red | 1 |
-| C5 | `every_503_carries_retry_after` (every refusal path in `http.rs` tests) | no header (E13) | 2 |
-| C6 | `status_answers_the_true_state` (starting, standby, resuming, paused, stopped, serving) | no route | 2 |
-| C7 | `caddy_answers_a_typed_503_when_the_exchange_is_down` (docker smoke: stop the exchange; `/v1/markets` and `/auth/sessions/whoami` give JSON 503 `unavailable` with `Retry-After`) | today an empty 502 (E19) | 2 |
+| C5 | `every_503_carries_retry_after` (every refusal path in `http.rs` tests) | no header (E13) | 1 |
+| C5b | `each_503_code_is_classed_applied_or_unknown` (one case per code in 5.4's list; a write refused with a "not applied" code leaves no record, checked in the journal) | no list exists | 1 |
+| C6 | `status_answers_the_true_state` (starting, resuming, paused, stopped, serving; `standby` is added by C3 in slice 2) | no route | 1 |
+| C6b | `live_answers_in_every_state` (`/v1/live` is 200 while `/v1/status` is 503 `starting`, `resuming`, `paused` and `stopped`) | no route | 1 |
+| C7 | `caddy_splits_a_failed_dial_from_a_lost_answer` (docker smoke, the real Caddy image. (a) the exchange stopped: `/v1/markets`, `/auth/sessions/whoami` and `POST /v1/orders` get JSON 503 `unreachable` with `Retry-After`. (b) an `FBX_TEST_PAUSE` point after the commit and before the reply, the exchange killed there: `POST /v1/orders` and `POST` cancel get 502 `upstream_lost`, never `unreachable`, and history shows the order applied exactly once. If slice 1's spike finds no field that separates the two, (a) also expects `upstream_lost`) | today an empty 502 for both (E19) | 1 |
+| C1 | `a_successor_waits_for_a_killed_writers_lease_and_serves` (binary: kill -9 the writer; a second process started at once answers 503 `standby`, then serves within lease + `TAKEOVER_BOUND`) | today the second process exits `held by` (`binary.rs:1157-1160`) | 2 |
+| C2 | `an_old_writer_is_fenced_at_commit` (binary, deterministic: the writer opens a write transaction and holds it at an `FBX_TEST_PAUSE` point; its lease row is forced expired by `fbx_test_db::advance_lease_clock`; a standby asks for the lease at epoch + 1. Case (a): the old transaction still holds the lease row `FOR SHARE` (E1), so the take waits; after `BLOCKER_GRACE` the takeover ends the old session (`db.rs:230-246`); the old writer, released, finds its `COMMIT` failed, never applied. Case (b): the old writer's lease check ran before the take and its next statement runs after it: refused `FB002` (`V18__lease_clock_and_release.sql:15`). In both, the new holder commits an order and the journal holds no record of the old epoch after the take. A second case runs three processes, each its own `FBX_HOLDER`, and reads from the database that each take is epoch + 1 and no record carries a stale epoch) | no standby mode; draft 3's 50 ms sampling could miss an overlap | 2 |
+| C2b | `a_standby_reruns_its_checks_after_the_take` (a breach row in `archive_walk` and a changed backup position written while the standby waits; the take refuses) | the pre-lease checks run once | 2 |
+| C2c | `a_standby_survives_dead_connections` (PostgreSQL restarted while the standby waits; it reconnects and later takes the lease instead of exiting) | a dead watched connection ends the process (`main.rs:1474`) | 2 |
+| C3 | `a_standby_answers_standby_on_every_listener` (public, custody, operator; `/v1/status` says `standby`) | no standby mode | 2 |
+| C4 | `a_takeover_reads_no_more_than_the_tail` (trace count, deterministic: the take's statements and gets do not grow from 20 to 2,000 segments before the snapshot) | a successor that exits (E5) | 2 |
+| C4m | **measurement only**: the real binary on 1j's fixture, writer killed, time from the take to an order accepted on the standby's own listener; the number is written in 5.5 and decides whether slice 4 must add the warm restore | none (a measurement) | 2 |
 | C8 | `the_page_keeps_the_session_through_a_restart` (page e2e: signed in; the exchange stops and starts; the page never shows the sign-in screen and returns to trading by itself) | E25 | 3 |
 | C9 | `an_order_whose_answer_is_lost_stays_pending_on_its_id` (page e2e, deterministic: an `FBX_TEST_PAUSE` point after the commit and before the reply; the exchange is killed there; the page keeps the order pending, shows "outcome unknown", and its retry carries the same `client_id`; history then shows exactly one `order_accepted`) | E26: the 502 drops the pending order and the next order draws a new id | 3 |
 | C10 | `the_page_backs_off_on_5xx_and_honours_retry_after` (fixture answers 503 with `Retry-After: 3`; no request within 3 s) | only 429 backs off | 3 |
-| C11 | `a_frozen_writer_is_replaced_within_the_failover_bound` (local stack: SIGSTOP the writer container's process; through Caddy, an order accepted within O1's bound (60 s) of its last renewal; after SIGCONT the old process is fenced and exits) | no standby, no Caddy health check | 4 |
+| C10b | `a_serving_transition_wakes_a_pending_order` (page e2e: a pending order backed off to 32 s and a second order in flight to a process that never answers; the fixture's `/v1/status` turns `serving`; both orders are resent on their own `client_id`s within 2 s plus one request, by the test's clock; a 429 `Retry-After` is still kept) | the page waits out its backoff (E24) | 3 |
+| C11 | `a_frozen_writer_is_replaced_within_the_failover_bound` (local stack: SIGSTOP the writer container's process; through Caddy, an order accepted within O1's bound (60 s) of its last renewal; after SIGCONT the old process is fenced and exits) | no same-host standby, no Caddy health check | 4 |
+| C4b | `a_takeover_through_caddy_meets_the_takeover_bound` (local stack, the real binary on 1j's fixture, writer killed; through Caddy, an order accepted within lease + `TAKEOVER_BOUND`, with the warm restore if C4m required it) | no same-host standby behind Caddy | 4 |
 | C12 | `a_wedged_writer_aborts` (test hook stalls the server loop; the process exits within `WATCHDOG_ABORT`) | no watchdog | 4 |
-| C12b | `a_writer_that_renews_but_does_not_answer_hands_over` (test hook stops the accept loop only; the writer releases and exits within `SELF_PROBE_FAILS`; the standby serves) | no self-probe | 4 |
+| C12b | `a_writer_that_renews_but_does_not_answer_hands_over` (test hook stops the public accept loop only; `/v1/live` fails; the writer releases and exits within `SELF_PROBE_FAILS`; the standby serves) | no self-probe | 4 |
+| C12c | `a_paused_or_resuming_writer_keeps_its_lease` (the bucket made unreachable for 3 × `SELF_PROBE_FAILS`, so the writer is `paused`; then a catch-up held `resuming` for as long; the lease epoch never changes and the standby never takes) | a self-probe on `/v1/status` releases the lease (draft 3) | 4 |
 | C13 | `a_deploy_hands_over_within_the_takeover_bound` (local stack: new image as standby, TERM the writer; through Caddy, an order accepted within O2's bound, 35 s; with the warm restore, within 5 s, Caddy's 3 s move included) | today the restart is a full start | 4 |
 | C14 | `custody_follows_the_lease_holder` (fbx-custody, two exchange processes; the writer is killed; custody's next write lands on the new one with the same token) | custody knows one address | 5 |
 | C15 | `the_exchange_down_alarm_fires` (rehearsal on the pilot: stop the exchange for 5 min; the alarm mail arrives; times recorded) | no alarm (E22) | 6 |
-| C16 | `the_host_failover_drill_meets_its_objective` (pilot rehearsal, Tier 1 only: force-stop the writer's host; an order accepted through the public name within O3's bound, 2 min, the time recorded against 15.3's design figure, 57 s; every acknowledged watermark a client holds is in the bucket) | no standby host | 7 |
+| C17 | `a_rebuild_from_the_bucket_matches_what_clients_were_told` (test env: a fixture runs orders, fills, deposits and withdrawals, and records every acknowledged answer a client got, `client_id` included; the journal database is dropped; `fbx-rebuild` fills an **empty** journal from the bucket; then every balance, every open order and every `client_id` answer equals the recorded ones, and resending each recorded `client_id` returns its first answer and places nothing. A non-empty journal is refused) | no production rebuild tool (`fbx-recover-at` is a test fixture, `fbx-recover-at.rs:1-5`) | 7 |
+| C16 | `the_host_failover_drill_meets_its_objective` (pilot rehearsal, Tier 1 only: force-stop the writer's host; an order accepted through the public name within O3's bound, 2 min, the time recorded against 15.3's design figure, 57 s; then C17's comparison is run against the new writer: balances, open orders and `client_id` answers equal what clients were told before the stop) | no standby host | 8 |
 
 Every timing check measures the real outcome (an order accepted through the public address) and uses the
 budget constants, so the timing literals gate (`check/timing_literals.py`) holds.
@@ -418,31 +503,40 @@ budget constants, so the timing literals gate (`check/timing_literals.py`) holds
 **Drills** (rehearsed, recorded, each with a pass line):
 
 - T0-D1 kill the writer process (C1, C11); T0-D2 freeze it (C11); T0-D3 wedge it (C12);
-  T0-D4 a stale second writer: two standbys and a writer, the writer's lease row forced expired
-  by `fbx_test_db::advance_lease_clock` while it still runs (C2); T0-D5 stop and start the
+  T0-D4 a stale writer held across a takeover, its commit refused (C2); T0-D5 stop and start the
   instance, time to an accepted order (rehearsal, an AWS write the owner approves).
 - T1-D1 cut the database: on the local stack, `docker network disconnect` PostgreSQL for 20 s
   (CI); on the pilot, a forced RDS failover (rehearsal). T1-D2 kill the writer's host (C16).
   T1-D3 partition the old writer from the database while it keeps its EIP: it answers 503
-  `stopped` after its lease time and the new holder takes the EIP.
+  `stopped` after its lease time and the new holder takes the EIP. T1-D5 a delayed stale
+  `AssociateAddress`: a test hook holds the old holder's call and sends it after the takeover;
+  the time the address stays on the old host is recorded, and must be under 2 s plus one call
+  (5.2).
 - Added by section 15.6: T0-D6 a reboot from inside the OS, time to an accepted order; T0-D7 on
-  the test env, a rebuild from a disk snapshot and the bucket, timed; T1-D4 stop the writer host
+  the test env, a rebuild from a disk snapshot (identities, keys) and from the bucket with
+  `fbx-rebuild` (the journal), timed, ending with C17's comparison; T1-D4 stop the writer host
   and force an RDS failover at the same moment (an AZ loss).
 
 ## 8. Slices, in build order
 
-Each slice: plan-only commit, then failing checks only, then code.
+Each slice: plan-only commit, then failing checks only, then code. Draft 4 reorders them so no
+check needs a later slice: the protocol (`/v1/status`, `Retry-After`, Caddy's typed errors)
+comes first, because standby mode's checks read `/v1/status`; the bounded takeover through Caddy
+(C4b) moves to slice 4, where the same-host standby and Caddy's health checks exist; and the
+production rebuild is its own slice. Draft 3's slices 1 and 2 are swapped; its 7 and 8 are now
+8 and 9.
 
 | # | Slice | Tier | Risk, rounds | Checks | Depends on |
 |---|---|---|---|---|---|
-| 1 | Standby mode: wait for the lease, answer 503 `standby`, `TAKEOVER_BOUND` measured and set | 0 | A, up to 4 | C1-C4 | 1j slices 1-3 (probe, holding router, gates) |
-| 2 | The protocol: `Retry-After` on every 503, `GET /v1/status`, Caddy's typed 503 and dial retry, API guidance | 0 | B, 2 | C5-C7 | 1j slice 2 (`starting`) |
-| 3 | The page: keep the session, true status, backoff, unknown outcomes | 0 | B, 2 | C8-C10 | 2 |
-| 4 | Same-host standby, Caddy health checks, the watchdog, gapless deploys (W8 changes) | 0 | A, up to 4 | C11-C13 | 1, 2; RAM measured |
+| 1 | The protocol: `Retry-After` on every 503, `GET /v1/status`, `GET /v1/live`, Caddy's spike and its two error paths, the "not applied" list, API guidance | 0 | B, 2 | C5, C5b, C6, C6b, C7 | 1j slice 2 (`starting`) |
+| 2 | Standby mode: wait for the lease, answer 503 `standby`, fencing at commit, the takeover measured (C4m) | 0 | A, up to 4 | C1-C4, C4m | 1; 1j slices 1-3 (probe, holding router, gates) |
+| 3 | The page: keep the session, true status, backoff, unknown outcomes, the serving wake-up | 0 | B, 2 | C8-C10b | 1 |
+| 4 | Same-host standby, Caddy health checks, the watchdog, the liveness self-probe, gapless deploys (W8 changes); the warm restore **first**, if C4m is over `TAKEOVER_BOUND`; then `TAKEOVER_BOUND` set and asserted | 0 | A, up to 4 | C11, C4b, C12-C13 | 1, 2; RAM measured |
 | 5 | Custody (fbx-custody): every address, `standby`, `Retry-After`; certificate names every address | 0 and 1 | A (money), up to 4 | C14 | plan 1zb's custody rollout (PR #229) live first; 4 |
-| 6 | Alarms and snapshots: Route 53 HTTPS health check and its alarm, EC2 recover and reboot alarms, a daily DLM snapshot of the exchange disk, the A record's TTL cut to 60 s | 0 | B, 2 | C15 | 2; AWS writes (owner) |
-| 7 | Tier 1: the database moved, the standby host, the EIP move by the holder, Caddy's certificate on both, warm restore if C4 needs it | 1 | A, up to 4 | C16, T1 drills | decisions 10.1, items 3 and 4; 1-6; best at a relaunch (plan 1zb's W10 wipe), so no live data moves |
-| 8 | The runbook: each drill as a recorded operator step with its pass line | all | C, 1 | the drills | 1-7 as built |
+| 6 | Alarms and snapshots: Route 53 HTTPS health check and its alarm, EC2 recover and reboot alarms, a daily DLM snapshot of the exchange disk, the A record's TTL cut to 60 s | 0 | B, 2 | C15 | 1; AWS writes (owner) |
+| 7 | Rebuild from the bucket: the production tool `fbx-rebuild` (empty journal only), the disk-loss runbook (identities and keys from the snapshot, the journal from the bucket), drill T0-D7 | 0 | A (records), up to 4 | C17, T0-D7 | 6 (snapshots); **the disk-loss restore target (O3, lost disk) depends on it and is not claimed until T0-D7 passes** |
+| 8 | Tier 1: the database moved, the standby host, the traffic move (EIP or NLB, decision 3, on T1-D2 and T1-D5's numbers), Caddy's certificate on both, warm restore on the standby host if C4m needs it | 1 | A, up to 4 | C16, T1 drills | decisions 10.1, items 3 and 4; 1-7; best at a relaunch (plan 1zb's W10 wipe), so no live data moves |
+| 9 | The runbook: each drill as a recorded operator step with its pass line | all | C, 1 | the drills | 1-8 as built |
 
 **Wrong builds the slices must refuse:**
 
@@ -451,7 +545,13 @@ Each slice: plan-only commit, then failing checks only, then code.
 - A takeover that shortens the lease below `MIN_LEASE` to look fast; `MIN_LEASE` is what every
   path's worst gap was proven against (`lib.rs:94-96`).
 - A page or client that retries an order with a new `client_id`, or resends a cancel.
-- Caddy retrying a request that reached the exchange.
+- Caddy retrying a request that reached the exchange, or calling an error "unreachable"
+  (surely not applied) on a guess rather than on slice 1's pinned dial-failure field.
+- A self-probe that counts a valid non-serving state (`paused`, `resuming`, `starting`) as a
+  failure.
+- A page that waits out a grown backoff after `/v1/status` says `serving`.
+- An `AssociateAddress` loop that calls every few seconds whatever the association is.
+- A rebuild that writes into a non-empty journal, or `fbx-recover-at` used as a recovery tool.
 - A timing check that measures inside the process instead of through the public address.
 - An EIP move by anything other than the new lease holder, or before its lease is taken.
 - A watchdog on a Tokio task (it stalls with the runtime it watches).
@@ -469,6 +569,7 @@ Each slice: plan-only commit, then failing checks only, then code.
 | CloudWatch alarms: status down, system check, instance check | 3 × US$0.10 = US$0.30 | 0 | `aws pricing get-products --service-code AmazonCloudWatch` |
 | DLM daily snapshot, 20 GB disk, kept 7 days | **estimate**: the first full copy is up to 20 GB × US$0.05 = US$1.00; each day adds its changed blocks, unmeasured on a busy PostgreSQL volume, so a few US$ | 0 | `--service-code AmazonEC2`, `EBS:SnapshotUsage` |
 | One size up for RAM, `t3.medium`, only if needed | US$0.0416 an hour (pricing API, 2026-11-28) = US$30.37, US$15.19 more (decision 10, 10.2) | 0 | |
+| Elastic IP remaps (Tier 1 only) | **unverified**: AWS says repeated `AssociateAddress` calls "may be charged" (D16); the EC2 and VPC pricing pages list no remap price (read 2026-11-29). With 5.2's rule (call only on a mismatch) a month has one call per takeover | 1 | D16 |
 | **Tier 0 total** | **about US$2.30 plus the snapshots' growth** (US$1.80 approved; the US$0.50 difference is owner decision 7b) | 0 | |
 | Tier 1 with database (a) | about US$72.48 (5.2) | 1 | |
 | Tier 1 with (a') | about US$48.39 | 1 | |
@@ -489,9 +590,10 @@ main session relayed them to this draft (his exact words for those are not in ha
 1. **The objective is per class, not one 60 s.** "Maybe 60s is too tight, analyze what AWS
    offers, and propose time to restore service slo." Answered by section 15; the statements in
    15.4 await his acceptance (10.2, decision 8).
-2. **Tier 0 (same-host warm standby) for the pilot now** (slices 1-6). Was decision 1.
+2. **Tier 0 (same-host warm standby) for the pilot now** (slices 1-6 when decided; draft 4's
+   slices 1-7, the same work plus the rebuild tool). Was decision 1.
 3. **Tier 1 (a standby host in a second zone and a managed database) before mainnet**, at a
-   relaunch (slice 7). Was decision 1.
+   relaunch (slice 7 when decided; draft 4's slice 8). Was decision 1.
 4. **The 60 s does not have to cover a database failure, so no Aurora for that reason alone.**
    Tier 1 takes database (a), RDS for PostgreSQL Multi-AZ, spec 1's choice; spec 1 Records 3's
    database line stands. A database failure gets its own objective (15.4, O4). Was decision 2.
@@ -500,8 +602,10 @@ main session relayed them to this draft (his exact words for those are not in ha
 
 ### 10.2 Still open
 
-3. **Traffic move in Tier 1:** the new lease holder moves the Elastic IP. **Recommended: yes**;
-   a load balancer is the alternative.
+3. **Traffic move in Tier 1:** the new lease holder moves the Elastic IP, or an NLB.
+   **Recommended: the EIP, only if** T1-D2 measures its move within 10 s, T1-D5 bounds the
+   stale-holder window under 2 s plus one call, and the remap cost (unverified, D16) is
+   confirmed; else the NLB (US$16.43 a month plus capacity units, D9).
 4. **`TAKEOVER_BOUND` = 25 s**, beside plan 1j's `START_BOUND`; each objective of 15.4 is a
    `fbx-budget` constant with its parts (5.1, 5.2, 15.3). **Recommended: yes.**
 5. **The protocol:** `standby`, `GET /v1/status`, `Retry-After` on every 503, Caddy's typed 503.
@@ -536,11 +640,12 @@ main session relayed them to this draft (his exact words for those are not in ha
 
 ## 12. Dependencies
 
-- **Plan 1j (PR #233):** slice 1 needs 1j's holding router (1j slice 2) to answer `standby`, its
-  probe (1j slice 1) for a bounded start, and its gates (1j slice 3). `TAKEOVER_BOUND` sits next
+- **Plan 1j (PR #233):** slice 1 needs 1j's `starting` (1j slice 2); slice 2 needs 1j's holding
+  router (1j slice 2) to answer `standby`, its probe (1j slice 1) for a bounded start, and its
+  gates (1j slice 3). `TAKEOVER_BOUND` sits next
   to `START_BOUND`.
 - **Plan 1zb (PR #229):** slice 5 changes the custody service, so it follows 1zb's custody
-  rollout. Slice 7 is cheapest at 1zb's W10 relaunch, when no live data has to move.
+  rollout. Slice 8 is cheapest at 1zb's W10 relaunch, when no live data has to move.
 - **Plan 1zd:** `resuming` keeps its meaning.
 
 ## 13. AWS, Docker, Caddy and standards facts quoted
@@ -596,7 +701,9 @@ main session relayed them to this draft (his exact words for those are not in ha
   retries are off by default (`lb_try_duration` zero), `lb_try_interval` 250 ms; "By default,
   only `GET` requests are retried" and "If the connection to the upstream failed, a retry is
   always allowed." The 502 for an upstream that cannot be dialled is not stated there (**OPEN**,
-  slice 2's C7 pins it). Active health checks are on the same page.
+  slice 1's spike and C7 pin it). Nor does that page say which error placeholder separates a
+  failed dial from a response lost after the request was sent (**OPEN**, slice 1's spike).
+  Active health checks are on the same page.
 - D12, systemd (https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html):
   the service "must call sd_notify(3) regularly with "WATCHDOG=1"" or it is terminated.
 - D13, Let's Encrypt (https://letsencrypt.org/docs/rate-limits/): "Up to 5 certificates can be
@@ -606,6 +713,14 @@ main session relayed them to this draft (his exact words for those are not in ha
   service is expected to be unavailable to the client." The Idempotency-Key draft
   (https://datatracker.ietf.org/doc/draft-ietf-httpapi-idempotency-key-header/, draft-09):
   "can be used to make non-idempotent HTTP methods such as POST or PATCH fault-tolerant."
+- D16, EC2 `AssociateAddress` (https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_AssociateAddress.html,
+  read 2026-11-29): "This is an idempotent operation. If you perform the operation more than
+  once, Amazon EC2 doesn't return an error, and you may be charged for each time the Elastic IP
+  address is remapped to the same instance." And: "If the Elastic IP address is already
+  associated with a different instance, it is disassociated from that instance and associated
+  with the specified instance." The page it points to (https://aws.amazon.com/ec2/pricing/on-demand/,
+  Elastic IP section) and the VPC pricing page (https://aws.amazon.com/vpc/pricing/) list no
+  remap price (both read 2026-11-29), so the remap cost is **unverified**.
 - D15, Patroni (https://patroni.readthedocs.io/en/latest/replication_modes.html): with
   `synchronous_mode` it "will not promote a standby unless it is certain that the standby
   contains all transactions that may have been reported as committed to a client."
@@ -620,7 +735,13 @@ GB-month, I/O US$0.20 a million; public IPv4 US$0.005 an hour; CloudWatch alarm 
 ## 14. OPEN (not verified)
 
 - The takeover time: snapshot restore and up to an hour of replay on the CI runner and the host
-  (slice 1, C4). The 25 s target rests on it.
+  (slice 2, C4m). The 25 s target rests on it.
+- The cost of an Elastic IP remap (D16: "may be charged", no price found), and the stale-holder
+  window (T1-D5).
+- Which Caddy error field marks a failed dial (slice 1's spike); until pinned, no Caddy error is
+  "surely not applied".
+- The time to rebuild a journal from the bucket with `fbx-rebuild` (slice 7, T0-D7); the tool
+  does not exist yet.
 - Caddy's health-check move time between two local upstreams (slice 4).
 - The EIP move time (Tier 1 drill T1-D2).
 - RAM for a second exchange process on the `t3.small` (slice 4, on the test env first).
@@ -743,14 +864,14 @@ instance, unless a row names another option.
 
 | # | Class | Detected by, and how long | Restored by | Best | Expected | Worst | Covered by |
 |---|---|---|---|---|---|---|---|
-| F1 | Exchange process crash or kill | its renewals stop; lease lapses 15 s after the last one | same-host standby takes the lease (slices 1, 4) | 15 + 0.25 + 2 + 1 + 0 ≈ **18 s** | ≈ **30 s** (OPEN: takeover unmeasured) | 15 + 0.25 + 25 + 3 + 2 = **45 s** | Tier 0 and 1 |
+| F1 | Exchange process crash or kill | its renewals stop; lease lapses 15 s after the last one | same-host standby takes the lease (slices 2, 4) | 15 + 0.25 + 2 + 1 + 0 ≈ **18 s** | ≈ **30 s** (OPEN: takeover unmeasured) | 15 + 0.25 + 25 + 3 + 2 = **45 s** | Tier 0 and 1 |
 | F2a | Process frozen (SIGSTOP, stuck disk) | as F1 | as F1 | 18 s | 30 s | **45 s** | Tier 0 and 1 |
 | F2b | Server loop wedged, lease still renewed | watchdog aborts at 10 s, then as F1 | as F1 | 28 s | 40 s | 10 + 45 = **55 s** | Tier 0 and 1 |
 | F2c | Renews but does not answer | self-probe: 5 s of failures, then a clean release | standby takes at once | 5 + 0.25 + 2 + 1 ≈ 8 s | 20 s | 5 + 1 (probe interval) + 0.25 + 25 + 3 + 2 ≈ **36 s** | Tier 0 and 1 |
 | F3 | Planned deploy | (planned) | new image as standby, TERM the writer, clean release (E4) | ≈ 3 s (warm) | ≈ 10 s | 0.25 + 25 + 3 + 2 ≈ **30 s** | Tier 0 and 1 |
 | F4 | Host OS reboot or kernel hang | a planned reboot: none needed; a hang: instance check, reboot alarm 3 x 1 min (A3) | Tier 0: reboot "a few minutes" (A1) plus the stack start (PostgreSQL, Kratos, exchange within 1j's `START_BOUND` 60 s). Tier 1: the standby host takes the lease | Tier 0: ≈ 2 min. Tier 1: 15 + 5 + 0.25 + 2 + 6 + 0 ≈ 28 s | Tier 0: 3-5 min (reboot), 6-8 min (hang) (**estimates**). Tier 1: ≈ 40 s | Tier 0: ≈ 20 min (3 min alarm, a hard reboot, the unit's 900 s timeout). Tier 1: 15 + 5 + 0.25 + 25 + 10 + 2 = **57 s**, 70 s for a fetch in flight (**OPEN**) | Tier 0 slowly (slice 6's alarms); Tier 1 |
 | F5 | Instance hardware failure | system status check, every minute; recover alarm 2 x 1 min (A2, A3) | Tier 0: AWS recovery onto new hardware (time **OPEN**), boot, stack start. Tier 1: as F4 | Tier 0: ≈ 5 min. Tier 1: 28 s | Tier 0: 5-15 min (**estimate**). Tier 1: ≈ 40 s | Tier 0: **unbounded** (recovery can fail on capacity or in an AWS event, A5; then a manual rebuild, hours). Tier 1: 57 s (70 s OPEN) | Tier 0 slowly; Tier 1 |
-| F6 | EBS volume loss or corruption | I/O errors stop PostgreSQL or the exchange; the alarm of 5.4 (about 3 min) | Tier 0: a new volume, identities and keys from the last snapshot, the journal rebuilt from the bucket with `fbx-recover-at` (5.1). Tier 1: the database is not on the host disk, so this is a host loss (F5); RDS storage failure is an RDS failover (F7) | Tier 0: ≈ 1 h | Tier 0: hours (**OPEN**, never rehearsed: drill T0-D7). Tier 1: 40 s | Tier 0: a day. Tier 1: 57 s | Tier 0 by a rebuild only; Tier 1 |
+| F6 | EBS volume loss or corruption | I/O errors stop PostgreSQL or the exchange; the alarm of 5.4 (about 3 min) | Tier 0: a new volume, identities and keys from the last snapshot, the journal rebuilt from the bucket into an empty database with slice 7's `fbx-rebuild` (5.1; not built yet; `fbx-recover-at` is a test fixture and cannot do it). Tier 1: the database is not on the host disk, so this is a host loss (F5); RDS storage failure is an RDS failover (F7) | Tier 0: ≈ 1 h | Tier 0: hours (**OPEN**, never rehearsed: drill T0-D7). Tier 1: 40 s | Tier 0: a day. Tier 1: 57 s | Tier 0 by a rebuild only; Tier 1 |
 | F7-0 | Database failure, Tier 0 (the PostgreSQL container) | the exchange's connections die; a process crash restarts in Docker | PostgreSQL restarts and replays its WAL (seconds, **OPEN**); the standby reconnects (C2c) and takes the lease after it lapses | ≈ 45 s | ≈ 1-2 min (**estimate**) | ≈ 5 min (Docker's grown backoff, D10) | Tier 0 for a process failure; a lost disk is F6 |
 | F7a | Database failure, RDS Multi-AZ instance (a) | RDS's own detection (time not stated) | RDS fails over (D1) and moves its DNS name; the writer's lease lapses meanwhile; a process reconnects, takes the lease, catches up | 60 + 25 + 2 ≈ **87 s** | 90 + 25 + 2 ≈ **2 min** | 120 + 25 + 10 (EIP, if the other host's process wins) + 2 + DNS ≈ **2.6 min** at AWS's typical edge; **no AWS bound** beyond it | Tier 1 (a) |
 | F7b | Same, Multi-AZ DB cluster (b) | as above | as above | ≈ 22 + 25 + 2 ≈ 49 s | ≈ 50 s | 35 + 25 + 2 ≈ **62 s** typical edge; no bound | Tier 1 (b) |
@@ -778,7 +899,7 @@ through the public name. Each is a constant in `fbx-budget` (rule 5) and a check
 |---|---|---|---|---|
 | O1 | If the exchange process fails (crash, kill, freeze, hang), trading resumes within | **60 s**, once slice 4's same-host standby fits in RAM (decision 10); without it a freeze is never detected (5.1) | **60 s** | 36-55 s |
 | O2 | A planned deploy or a rollback interrupts trading for at most | **35 s** | **35 s** | 30.25 s |
-| O3 | If the exchange's server fails (OS, hardware, its disk), trading resumes within | **no time promised** (internal target 30 min); a lost disk is a rebuild | **2 min** | Tier 0 5-20 min; Tier 1 57 s (70 s OPEN) |
+| O3 | If the exchange's server fails (OS, hardware, its disk), trading resumes within | **no time promised** (internal target 30 min); a lost disk is a rebuild, **not claimed until slice 7's tool is built and T0-D7 has passed** | **2 min** | Tier 0 5-20 min; Tier 1 57 s (70 s OPEN) |
 | O4 | If the database fails, trading resumes within | **5 min** for a database crash; a lost disk as O3 | **5 min** | ≈ 2 min (AWS typical 60-120 s, no bound) |
 | O5 | If an AWS availability zone fails, trading resumes within | no time promised | **5 min** | ≈ 2.6 min |
 | O6 | If the AWS region fails | no automatic recovery; the runbook (E29); a target set by spec 4 (RTS 7 says about two hours, V4) | same | hours |
@@ -788,7 +909,8 @@ through the public name. Each is a constant in `fbx-budget` (rule 5) and a check
 
 - **O8. No acknowledged order or record is ever lost**, in every class but a region loss and a
   bad release that wrote wrong records (F10, a records incident under spec 1). Whether a Tier 0
-  rebuild (F6) as a new generation keeps resting orders and balances is **OPEN**. This
+  rebuild (F6) keeps resting orders, balances and `client_id` answers is **OPEN** until C17
+  proves it with slice 7's tool; no such tool exists today (5.1). This
   holds in both tiers because "acknowledged" means "in the bucket" (E9, rule 2), and S3 keeps
   each object in at least 3 AZs (A38). A region loss loses records after the backup's last
   verified record (E29).
@@ -878,14 +1000,14 @@ the page says "target".
 
 | Statement | Turned into a measured number by |
 |---|---|
-| O1 | C1, C4, C11, C12, C12b; T0-D1, T0-D2, T0-D3 |
+| O1 | C1, C4, C4b, C11, C12, C12b, C12c; T0-D1, T0-D2, T0-D3 |
 | O2 | C13 |
 | O3, Tier 0 | T0-D5 (stop and start), new T0-D6 (a reboot from inside the OS) |
-| O3, lost disk | new T0-D7: on the test env, a rebuild from a snapshot and the bucket, timed |
+| O3, lost disk | new T0-D7 (needs slice 7's `fbx-rebuild`): on the test env, a rebuild from a snapshot and the bucket into an empty journal, timed, with C17's comparison |
 | O3, Tier 1 | T1-D2 (C16) |
 | O4 | T1-D1 (a forced RDS failover, "Reboot with failover", D1) |
 | O5 | new T1-D4: stop the writer host and force an RDS failover at the same moment |
-| O8 | C9 and C16's watermark check |
+| O8 | C2 (fencing at commit), C9, C17 (rebuild into an empty journal, state compared with client answers), C16 |
 | O9 | C15 |
 | O10, O11 | C6 (states), C8; O11's own plan |
 
@@ -996,3 +1118,50 @@ It found 16 problems; all are folded in. Codex's adversarial round is still owed
 | 14 | Stale decision references; `t3.medium` "not pulled" | minor | decision 10 added; price pulled |
 | 15 | O1 in the pilot depends on slice 4 fitting in RAM | minor | stated in O1; decision 10 |
 | 16 | O8 missed F10 and the rebuild's state | minor | both added |
+
+## 17. Codex review round 1 and rulings
+
+Review file: `~/claude/fbx-next/design-review-2026-11-18/plan-1zg-codex1.txt` (Codex, run on
+draft 3; 7 findings). The overseer's default ruling was ACCEPT unless the code proves a finding
+wrong. Each finding was checked against this worktree; none was wrong.
+
+1. **ACCEPTED.** Disk recovery was not implemented. Verified: `fbx-recover-at` is a test
+   fixture that refuses mainnet journals, needs `test-util`, and deletes rows past a cut in an
+   existing journal (`crates/fbx-api/src/bin/fbx-recover-at.rs:1-5`, `:13-15`;
+   `crates/fbx-api/Cargo.toml:19`). Changed: new slice 7 builds a production `fbx-rebuild`
+   (bucket into an empty journal) and drill T0-D7 with check C17; the disk-loss restore target
+   (O3, lost disk) depends on it and is marked "not claimed until drilled" (5.1, 15.3 F6, 15.4
+   O3, O8, 15.6).
+2. **ACCEPTED.** The self-probe read `/v1/status`, which is 503 for `paused` and `resuming`
+   (draft 3, 5.4). Changed: a separate `GET /v1/live`, 200 in every state, dialled on the public
+   listener's loopback address; every non-serving state counts as responsive (5.1, 5.4, rule 3);
+   new checks C6b and C12c.
+3. **ACCEPTED.** 5.4 said `unreachable` and C7 expected `unavailable`; Caddy has no error
+   handling today (`deploy/aws/Caddyfile.pilot.j2:17-20`). Changed: two exact Caddy error paths,
+   `unreachable` (a proven failed dial, the only "safe to retry") and `upstream_lost` (after
+   send, unknown); a spike pins the distinguishing field first, and with none every Caddy error
+   is unknown; C7 tests both with an order and a cancel (5.4, section 7, 13 D11).
+4. **ACCEPTED.** Draft 3's slice 1 checks read `/v1/status` (slice 2) and needed Caddy and the
+   warm restore (slice 4 or 7). Changed: the protocol is now slice 1 and standby mode slice 2;
+   C4 is split into C4m (a measurement in slice 2) and C4b (the bounded takeover through Caddy
+   in slice 4, after the warm restore if C4m needs it); slices renumbered (section 8).
+5. **ACCEPTED.** Nothing woke a backed-off order on a serving transition. Changed: page item 5
+   and the API guidance: on `serving`, abort an in-flight order, resend pending orders at once
+   on their own `client_id`, end a 5xx's `Retry-After` wait, keep a 429's; new check C10b
+   (5.4, section 7).
+6. **ACCEPTED.** The EIP cost was "none" and the stale-holder race was not bounded. Fetched the
+   cited AWS page (2026-11-29): "you may be charged for each time the Elastic IP address is
+   remapped" (D16); the EC2 and VPC pricing pages list no remap price, so the cost is marked
+   **unverified**. Changed: call `AssociateAddress` only on a mismatch found by a 2 s read, only
+   with half the lease left; drill T1-D5 holds a stale call back and measures the window;
+   decision 3 now chooses EIP or NLB on measured numbers (5.2, section 9, 10.2).
+7. **ACCEPTED.** C2 sampled status every 50 ms and C16 checked only watermarks. Changed: C2
+   holds an old transaction across a takeover and asserts its commit fails (ended session or
+   `FB002`, `crates/fbx-io/src/db.rs:230-246`, `V18__lease_clock_and_release.sql:15`); C17
+   rebuilds into an empty journal and compares balances, open orders and `client_id` answers
+   with what clients were told, and resent ids place nothing; C16 runs C17's comparison
+   (section 7).
+
+The owner's decisions in 10.1 (the per-class restore targets, Tier 0 now, Tier 1 before
+mainnet, the database choice, the approved spend) and the 15-minute cancel-only notice (O11) are
+unchanged; only slice numbers in 10.1 are annotated.
