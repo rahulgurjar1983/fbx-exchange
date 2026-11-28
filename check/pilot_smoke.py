@@ -167,6 +167,8 @@ class Pilot:
         r = subprocess.run(["ssh", "-o", f"UserKnownHostsFile={self.config / 'pilot-exchange-known_hosts'}", "-o", "StrictHostKeyChecking=yes",
                             "-o", "BatchMode=yes", "-i", str(self.config / "try-host-ssh"), f"admin@{self.ip}", command],
                            capture_output=True, text=True, timeout=900, check=False)
+        if r.returncode == 255:
+            raise RuntimeError(f"ssh could not reach the host {self.ip} (exit 255), so the run stops: {r.stderr[-300:].strip()}")
         if check and r.returncode != 0:
             raise RuntimeError(f"on the host, {command.split()[2] if command.startswith('sudo -n') else command[:40]} exited {r.returncode}: {r.stderr[-300:]}")
         return r
@@ -231,11 +233,22 @@ def session_account(v1):
     return answer.get("account") if status == 200 and isinstance(answer, dict) else None
 
 
+def host_terms(pilot):
+    read = pilot.ssh(f"sudo -n cat {TERMS_FILE}", check=False)
+    if read.returncode != 0:
+        return None, [f"the host's terms file {TERMS_FILE} could not be read: cat exited {read.returncode}: {read.stderr[-300:].strip()}"]
+    try:
+        terms = json.loads(read.stdout)
+    except ValueError:
+        return None, [f"the host's terms file {TERMS_FILE} is not JSON"]
+    return (terms, []) if isinstance(terms, dict) else (None, [f"the host's terms file {TERMS_FILE} is not a JSON object"])
+
+
 def rails_problems(client, origin, terms):
     problems = []
-    if terms.get("rails") != PILOT_TERMS_RAILS:
+    if terms is not None and terms.get("rails") != PILOT_TERMS_RAILS:
         problems.append(f"the host's terms file lists the rails {terms.get('rails')}, not the plan's {PILOT_TERMS_RAILS}")
-    if not isinstance(terms.get("limits"), dict) or terms["limits"].get("BTC") != PILOT_TERMS_BTC:
+    if terms is not None and (not isinstance(terms.get("limits"), dict) or terms["limits"].get("BTC") != PILOT_TERMS_BTC):
         problems.append(f"the host's terms file has the BTC limits {(terms.get('limits') or {}).get('BTC')}, not the plan's {PILOT_TERMS_BTC}")
     status, answer = k.Client(origin, client.jar).call("GET", "/v1/rails")
     rails = answer.get("rails") if status == 200 and isinstance(answer, dict) else None
@@ -488,16 +501,13 @@ def smoke(pilot, run, phase, lifespan, skip_cleanup):
             user["client"] = c
         check("5.4", "users_enrol_totp_and_sign_in_with_password_and_totp", problems)
 
-        try:
-            terms = json.loads(pilot.ssh(f"sudo -n cat {TERMS_FILE}").stdout)
-        except ValueError:
-            terms = {}
+        terms, unread = host_terms(pilot)
         holder = users[a].get("client")
         if holder is None:
-            for number, name in FUNDS_CHECKS:
-                check(number, name, ["5.4 left no session for a"])
+            for (number, name), extra in zip(FUNDS_CHECKS, (unread, [], [])):
+                check(number, name, extra + ["5.4 left no session for a"])
         else:
-            check(*FUNDS_CHECKS[0], rails_problems(holder, pilot.origin, terms))
+            check(*FUNDS_CHECKS[0], unread + rails_problems(holder, pilot.origin, terms))
             check(*FUNDS_CHECKS[1], address_problems(holder, pilot.origin))
             check(*FUNDS_CHECKS[2], withdrawal_problems(holder, pilot.origin))
 

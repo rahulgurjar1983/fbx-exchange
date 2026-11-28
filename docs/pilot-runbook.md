@@ -651,8 +651,10 @@ and end in `~/.config/fbx/pilot-rollout-<id>.jsonl`, and its `rollback` reads on
    `~/.config/fbx/pilot-ses-smtp.yml` holds a key another rollout made: rotate or remove it first.
    It also stops, saying `ownership unclear`, if an earlier W6 died while making a key and IAM
    now holds a key nobody journaled: find out whose it is before you delete it.
-9. **W7.** `deploy/aws/pilot-rollout.sh <id> W7`. Gate: eight `PASS` lines (4.7 three
-   `explicitDeny`, 4.8 four `allowed` and one `implicitDeny`), then `PASS W7`.
+9. **W7.** `deploy/aws/pilot-rollout.sh <id> W7`. Gate: twelve `PASS` lines (4.7 three
+   `explicitDeny`; 4.9 four `allowed`, `s3:PutObject` and `s3:PutObjectRetention` for each writer role
+   on its own bucket; 4.8 four `allowed` and one `implicitDeny`), then `PASS W7`. `check/pilot_deploy.sh`
+   counts the twelve against `deploy/aws/pilot-iam-check.sh`.
 10. **W8 and W9.** Start spike 3's memory log on the host, then
     `deploy/aws/pilot-rollout.sh <id> W8 <commit>`. Gate: `PASS W8: https://pilot.fbatchex.com/
     answers 200 with a verified certificate`. Then `FBX_PILOT_DOMAIN=pilot.fbatchex.com
