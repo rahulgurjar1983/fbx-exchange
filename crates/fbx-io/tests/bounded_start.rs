@@ -12,7 +12,7 @@ use aws_sdk_s3::types::{
 use fbx_budget::Op;
 use fbx_core::AccountId;
 use fbx_io::trace::{Event, Trace};
-use fbx_io::{Archiver, IoError, JournalDb, SegmentStore, install};
+use fbx_io::{Archiver, Breach, IoError, JournalDb, SegmentStore, WalkMark, install};
 use fbx_journal::{Body, Chain, Checkpoint, Generation, Record, SegmentKey, UtcMicros};
 use fbx_test_db::Dropped;
 use rand::Rng;
@@ -23,6 +23,9 @@ const T0: u64 = 1_793_836_800_000_000;
 const PER_SEGMENT: u64 = 2;
 const LEASE: Duration = Duration::from_secs(30);
 const RENEW_EVERY: u64 = 200;
+const EXPIRY: Duration = Duration::from_secs(2 * 86_400);
+const SHORT: Duration = Duration::from_secs(5);
+const PAST_SHORT: Duration = Duration::from_millis(5_500);
 
 fn env(name: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| {
@@ -44,6 +47,9 @@ async fn connect(url: &str) -> Client {
 
 struct World {
     writer_url: String,
+    admin_url: String,
+    role: String,
+    password: String,
     s3: S3,
     bucket: String,
     _database: Dropped,
@@ -122,6 +128,9 @@ async fn world() -> World {
     let bucket = locked_bucket(&s3).await;
     World {
         writer_url: format!("{scheme}://{role}:{password}@{host}"),
+        admin_url: admin_url.clone(),
+        role,
+        password,
         s3,
         bucket,
         _database: database,
@@ -187,18 +196,24 @@ impl World {
 struct Journal {
     chain: Option<Chain>,
     records: u64,
+    start: u64,
 }
 
 impl Journal {
     const fn new() -> Self {
+        Self::at(T0)
+    }
+
+    const fn at(start: u64) -> Self {
         Self {
             chain: None,
             records: 0,
+            start,
         }
     }
 
     fn next(&mut self) -> Record {
-        let at = UtcMicros::new(T0 + self.records * 1_000);
+        let at = UtcMicros::new(self.start + self.records * 1_000);
         self.records += 1;
         match &mut self.chain {
             None => {
@@ -464,4 +479,279 @@ async fn a_governance_lock_at_the_last_segment_is_an_integrity_breach() {
     let error = result.expect_err("the same bytes under a governance lock");
     assert!(error.is_integrity_breach(), "{error}");
     assert!(count(&events, Op::BucketGet) <= 2, "{events:?}");
+}
+
+fn now_micros() -> u64 {
+    u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("after 1970")
+            .as_micros(),
+    )
+    .expect("a time in range")
+}
+
+fn breach_at(segment: u64) -> Breach {
+    Breach {
+        key: key(segment),
+        why: "the object is not its defined segment".to_owned(),
+    }
+}
+
+#[tokio::test]
+async fn a_new_or_existing_journal_starts_with_an_empty_walk_mark() {
+    let w = world().await;
+    let store = w.store();
+    let mut db = w.writer().await;
+    let mut journal = Journal::new();
+    journal.segments(&mut db, &store, 10, true).await;
+    let mut admin = connect(&w.admin_url).await;
+    install(&mut admin, &w.role, &w.password)
+        .await
+        .expect("install again over a journal with segments");
+    assert_eq!(
+        db.walk_mark().await.expect("the walk mark"),
+        WalkMark {
+            through: None,
+            breach: None
+        },
+        "no walk has run yet"
+    );
+    let archiver = Archiver::reconcile(&mut db, &store)
+        .await
+        .expect("an existing journal starts with no manual step");
+    assert_eq!(acknowledged_seq(&archiver), Some(end_of(10)));
+}
+
+#[tokio::test]
+async fn a_start_after_a_recorded_breach_is_refused() {
+    let w = world().await;
+    let store = w.store();
+    let mut db = w.writer().await;
+    let mut journal = Journal::new();
+    journal.segments(&mut db, &store, 10, true).await;
+    db.note_walk(&WalkMark {
+        through: None,
+        breach: Some(breach_at(3)),
+    })
+    .await
+    .expect("the breach is recorded");
+    let error = Archiver::reconcile(&mut db, &store)
+        .await
+        .expect_err("a recorded breach refuses every later start");
+    assert!(error.is_integrity_breach(), "{error}");
+    let message = error.to_string();
+    assert!(message.contains(&key(3).to_string()), "{message}");
+    assert!(message.contains("recorded"), "{message}");
+}
+
+#[tokio::test]
+async fn a_recorded_breach_is_kept_by_every_later_note() {
+    let w = world().await;
+    let store = w.store();
+    let mut db = w.writer().await;
+    let mut journal = Journal::new();
+    journal.segments(&mut db, &store, 10, true).await;
+    let five = db
+        .segment(key(5).first())
+        .await
+        .expect("read")
+        .expect("defined");
+    let six = db
+        .segment(key(6).first())
+        .await
+        .expect("read")
+        .expect("defined");
+    let through = |s: &fbx_journal::Segment| {
+        Some(Checkpoint::new(
+            fbx_journal::Position::new(G1, s.last()),
+            s.end_hash(),
+        ))
+    };
+    db.note_walk(&WalkMark {
+        through: through(&five),
+        breach: Some(breach_at(3)),
+    })
+    .await
+    .expect("noted");
+    db.note_walk(&WalkMark {
+        through: through(&six),
+        breach: None,
+    })
+    .await
+    .expect("noted");
+    assert_eq!(
+        db.walk_mark().await.expect("the walk mark"),
+        WalkMark {
+            through: through(&six),
+            breach: Some(breach_at(3)),
+        }
+    );
+}
+
+#[tokio::test]
+async fn the_walk_mark_moves_only_forward_through_segment_ends() {
+    let w = world().await;
+    let store = w.store();
+    let mut db = w.writer().await;
+    let mut journal = Journal::new();
+    journal.segments(&mut db, &store, 10, true).await;
+    let five = db
+        .segment(key(5).first())
+        .await
+        .expect("read")
+        .expect("defined");
+    let three = db
+        .segment(key(3).first())
+        .await
+        .expect("read")
+        .expect("defined");
+    let at = |s: &fbx_journal::Segment| {
+        Some(Checkpoint::new(
+            fbx_journal::Position::new(G1, s.last()),
+            s.end_hash(),
+        ))
+    };
+    db.note_walk(&WalkMark {
+        through: at(&five),
+        breach: None,
+    })
+    .await
+    .expect("noted");
+    let back = db
+        .note_walk(&WalkMark {
+            through: at(&three),
+            breach: None,
+        })
+        .await
+        .expect_err("the mark never moves back");
+    assert!(back.is_chain_break(), "{back}");
+    let off = db
+        .note_walk(&WalkMark {
+            through: Some(Checkpoint::new(
+                fbx_journal::Position::new(G1, end_of(6)),
+                three.end_hash(),
+            )),
+            breach: None,
+        })
+        .await
+        .expect_err("the mark names a segment end and its hash");
+    assert!(off.is_chain_break(), "{off}");
+}
+
+#[tokio::test]
+async fn a_fenced_writer_cannot_note_the_walk() {
+    let w = world().await;
+    let store = w.store();
+    let mut a = JournalDb::connect(&w.writer_url, "a", SHORT)
+        .await
+        .expect("the lease is free");
+    let mut journal = Journal::new();
+    journal.segments(&mut a, &store, 3, true).await;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "lets writer a's 5 s lease lapse in real time before writer b takes over"
+    )]
+    tokio::time::sleep(PAST_SHORT).await;
+    let _b = w.writer().await;
+    let error = a
+        .note_walk(&WalkMark {
+            through: None,
+            breach: Some(breach_at(1)),
+        })
+        .await
+        .expect_err("a fenced writer records nothing");
+    assert!(error.is_fenced(), "{error}");
+}
+
+#[tokio::test]
+async fn a_start_down_past_the_expiry_names_the_expiry() {
+    let w = world().await;
+    let store = w.store().with_expiry(EXPIRY);
+    let mut db = w.writer().await;
+    let mut journal = Journal::new();
+    journal.segments(&mut db, &store, 10, true).await;
+    w.delete_marker(key(9)).await;
+    w.delete_marker(key(10)).await;
+    let error = Archiver::reconcile(&mut db, &store)
+        .await
+        .expect_err("both tail segments expired");
+    assert!(error.is_expired(), "{error}");
+    let message = error.to_string();
+    assert!(message.contains("expiry"), "{message}");
+    assert!(message.contains("wipe"), "{message}");
+}
+
+#[tokio::test]
+async fn an_expired_one_before_the_last_with_the_last_present_starts() {
+    let w = world().await;
+    let store = w.store().with_expiry(EXPIRY);
+    let mut db = w.writer().await;
+    let mut journal = Journal::new();
+    journal.segments(&mut db, &store, 10, true).await;
+    w.delete_marker(key(9)).await;
+    let archiver = Archiver::reconcile(&mut db, &store)
+        .await
+        .expect("an expired object is not a breach under the expiry");
+    assert_eq!(acknowledged_seq(&archiver), Some(end_of(10)));
+}
+
+#[tokio::test]
+async fn a_young_missing_tail_is_a_chain_break_under_the_expiry() {
+    let w = world().await;
+    let store = w.store().with_expiry(EXPIRY);
+    let mut db = w.writer().await;
+    let mut journal = Journal::at(now_micros());
+    journal.segments(&mut db, &store, 10, true).await;
+    w.delete_marker(key(9)).await;
+    w.delete_marker(key(10)).await;
+    let error = Archiver::reconcile(&mut db, &store)
+        .await
+        .expect_err("two young segments missing");
+    assert!(error.is_chain_break(), "{error}");
+    assert!(!error.is_expired(), "{error}");
+}
+
+#[tokio::test]
+async fn a_young_missing_one_before_the_last_is_a_breach_under_the_expiry() {
+    let w = world().await;
+    let store = w.store().with_expiry(EXPIRY);
+    let mut db = w.writer().await;
+    let mut journal = Journal::at(now_micros());
+    journal.segments(&mut db, &store, 10, true).await;
+    w.delete_marker(key(9)).await;
+    let error = Archiver::reconcile(&mut db, &store)
+        .await
+        .expect_err("a young object deleted is no expiry");
+    assert!(error.is_integrity_breach(), "{error}");
+}
+
+#[test]
+fn an_object_expires_at_the_first_midnight_after_its_expiry() {
+    let day = 86_400_000_000;
+    let last = UtcMicros::new(T0 + 3_600_000_000);
+    let due = T0 + 3 * day;
+    let store = SegmentStore::new(s3_offline(), "fbx-test-offline").with_expiry(EXPIRY);
+    assert!(!store.expired_at(last, UtcMicros::new(due - 1)));
+    assert!(store.expired_at(last, UtcMicros::new(due)));
+    let exact = UtcMicros::new(T0);
+    assert!(
+        !store.expired_at(exact, UtcMicros::new(T0 + 2 * day)),
+        "strictly after"
+    );
+    assert!(store.expired_at(exact, UtcMicros::new(T0 + 3 * day)));
+    let production = SegmentStore::new(s3_offline(), "fbx-test-offline");
+    assert!(
+        !production.expired_at(last, UtcMicros::new(u64::MAX)),
+        "nothing expires in production"
+    );
+}
+
+fn s3_offline() -> S3 {
+    S3::from_conf(
+        aws_sdk_s3::Config::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .region(Region::new("us-east-1"))
+            .build(),
+    )
 }
