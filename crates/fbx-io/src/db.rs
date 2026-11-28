@@ -614,8 +614,8 @@ impl JournalDb {
     ///
     /// # Errors
     ///
-    /// Fails on a database error, or if the rows no longer give the defined last number and
-    /// end hash.
+    /// Fails on a database error, or if the rows no longer give the defined generation, last
+    /// number and end hash.
     pub async fn segment(&self, first: u64) -> Result<Option<Segment>, IoError> {
         self.statement();
         bounded(self.bounds.statement, segment_at(&self.client, first)).await
@@ -1176,7 +1176,7 @@ pub(crate) async fn segment_at(
 ) -> Result<Option<Segment>, IoError> {
     let Some(row) = client
         .query_opt(
-            "SELECT last, end_hash FROM segment WHERE first = $1",
+            "SELECT last, end_hash, generation FROM segment WHERE first = $1",
             &[&seq_param(first)?],
         )
         .await?
@@ -1186,7 +1186,10 @@ pub(crate) async fn segment_at(
     let last = seq_value(row.get(0))?;
     let segment = build(client, first, last).await?;
     let end_hash: &[u8] = row.get(1);
-    if segment.last() != last || segment.end_hash().as_bytes().as_slice() != end_hash {
+    if segment.last() != last
+        || segment.end_hash().as_bytes().as_slice() != end_hash
+        || segment.key().generation() != generation(row.get(2))?
+    {
         return Err(IoError::chain_break(format!(
             "segment {first} no longer matches its rows"
         )));
