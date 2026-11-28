@@ -12,6 +12,7 @@ use ed25519_dalek::{Signer, SigningKey};
 use fbx_budget::{COMMIT_MARGIN, CONFIRMED_WITHIN, MAX_LEASE};
 use fbx_core::engine::{BTC_FAUCET_SATS, Place, Reject, Reply, TimeInForce, USDT_FAUCET_MICROS};
 use fbx_core::{AccountId, Lots, OrderId, Price, Rotation, Side};
+use fbx_io::trace::{Event, Trace};
 use fbx_io::{JournalBounds, JournalDb, SegmentStore, install};
 use fbx_journal::{
     AdjustReason, Asset, AssetLimits, AttemptKind, Block, Body, BroadcastResult, Chain, Checkpoint,
@@ -1929,7 +1930,6 @@ async fn a_restart_whose_snapshot_search_outlasts_the_lease_keeps_the_lease() {
 #[tokio::test]
 async fn an_archive_that_catches_up_for_longer_than_the_lease_keeps_the_lease() {
     let w = world().await;
-    let empty = world().await;
     let short = Duration::from_secs(1);
     let db = JournalDb::connect(&w.writer_url, "a", short)
         .await
@@ -1948,6 +1948,20 @@ async fn an_archive_that_catches_up_for_longer_than_the_lease_keeps_the_lease() 
         handle(&mut writer, Request::Faucet(A, day)).await;
         writer.archive().await.expect("a segment each time");
     }
+    for day in 30..60 {
+        handle(&mut writer, Request::Faucet(A, day)).await;
+    }
+    let records = writer.records().await.expect("records");
+    let one_each = records[records.len() - 30..]
+        .iter()
+        .map(|r| {
+            fbx_journal::Segment::cut(std::slice::from_ref(r))
+                .expect("a segment")
+                .bytes()
+                .len()
+        })
+        .max()
+        .expect("30 records");
     drop(writer);
     #[expect(
         clippy::disallowed_methods,
@@ -1957,23 +1971,92 @@ async fn an_archive_that_catches_up_for_longer_than_the_lease_keeps_the_lease() 
     let slow = slow_proxy(&env("FBX_TEST_S3_ENDPOINT"), Duration::from_millis(100)).await;
     let db = JournalDb::connect(&w.writer_url, "b", short)
         .await
-        .expect("the lease has run out");
+        .expect("the lease has run out")
+        .with_segment_body_max(one_each)
+        .expect("a limit of one record a segment");
+    let trace = Trace::default();
     let mut writer = Writer::start(
         db,
-        store_at(&slow, &empty.bucket),
+        store_at(&slow, &w.bucket).traced(trace.clone()),
+        G1,
+        UtcMicros::new(T0),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("a start over 30 archived segments behind a slow bucket");
+    let gets = trace
+        .events()
+        .iter()
+        .filter(|e| **e == Event::Op(fbx_budget::Op::BucketGet))
+        .count();
+    assert!(
+        gets <= 2,
+        "the start reads the archive's last two segments, not all 30: {gets} gets"
+    );
+    writer
+        .archive()
+        .await
+        .expect("an archive that puts 30 segments at 100 ms each keeps its 1 s lease");
+    assert_eq!(
+        handle(&mut writer, Request::Faucet(A, 60)).await,
+        Reply::Done
+    );
+}
+
+#[tokio::test]
+async fn a_start_over_an_empty_bucket_with_a_journal_is_refused_as_a_chain_break() {
+    let w = world().await;
+    let empty = world().await;
+    let short = Duration::from_secs(1);
+    let db = JournalDb::connect(&w.writer_url, "a", short)
+        .await
+        .expect("the lease is free");
+    let mut writer = Writer::start(
+        db,
+        w.store.clone(),
         G1,
         UtcMicros::new(T0),
         TEST_CLOCK_ERROR_NS,
     )
     .await
     .expect("start");
-    writer
-        .archive()
+    handle(&mut writer, Request::OpenAccount(A)).await;
+    for day in 0..3 {
+        handle(&mut writer, Request::Faucet(A, day)).await;
+        writer.archive().await.expect("a segment each time");
+    }
+    drop(writer);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "lets the dropped writer's 1 s lease lapse in real time before the second writer takes it"
+    )]
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let db = JournalDb::connect(&w.writer_url, "b", short)
         .await
-        .expect("an archive that puts 30 segments at 100 ms each keeps its 1 s lease");
+        .expect("the lease has run out");
+    let trace = Trace::default();
+    let e = Writer::start(
+        db,
+        empty.store.clone().traced(trace.clone()),
+        G1,
+        UtcMicros::new(T0),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect_err("a journal whose last two segments are not in the bucket");
+    assert!(e.is_chain_break(), "a chain break, not {e}");
+    assert!(
+        e.to_string().contains("check-archive"),
+        "the refusal names check-archive: {e}"
+    );
     assert_eq!(
-        handle(&mut writer, Request::Faucet(A, 30)).await,
-        Reply::Done
+        trace
+            .events()
+            .iter()
+            .filter(|e| **e == Event::Op(fbx_budget::Op::BucketPut))
+            .count(),
+        0,
+        "a start never puts the journal again into a bucket that lost it"
     );
 }
 
