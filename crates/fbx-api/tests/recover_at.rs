@@ -14,7 +14,7 @@ use aws_sdk_s3::types::{
     DefaultRetention, ObjectLockConfiguration, ObjectLockEnabled, ObjectLockRetentionMode,
     ObjectLockRule,
 };
-use fbx_io::{JournalDb, SegmentStore, install};
+use fbx_io::{ArchiveReader, Archiver, JournalDb, SegmentStore, install};
 use fbx_journal::{
     Body, Chain, Checkpoint, Generation, Position, Record, RecordHash, Segment, SegmentKey,
     UtcMicros,
@@ -1309,6 +1309,98 @@ async fn a_recovery_at_a_chosen_cut_keeps_every_record_up_to_it() {
         "it is written anew in the new generation: {anew}"
     );
     x.stop().await;
+}
+
+async fn walk_mark_through(j: &Journal) -> u64 {
+    let through: i64 = j
+        .owner()
+        .await
+        .query_one("SELECT through FROM archive_walk WHERE id = 1", &[])
+        .await
+        .expect("the walk mark")
+        .get(0);
+    u64::try_from(through).expect("a sequence")
+}
+
+/// Walks the archive from the recorded mark to the writer's acknowledged point, as the
+/// background walk does, noting each page through the writer; answers how many it checked.
+async fn walk_to_acknowledged(j: &Journal, writer: &mut Writer) -> u64 {
+    let reader = ArchiveReader::connect(&j.url)
+        .await
+        .expect("a read-only journal connection");
+    let store = j.store();
+    let upto = writer.acknowledged();
+    let mut from = reader.walk_mark().await.expect("the walk mark").through;
+    let mut checked = 0;
+    loop {
+        let page = Archiver::walk_page(&reader, &store, from, upto)
+            .await
+            .expect("a walk page");
+        assert_eq!(page.breach, None, "{page:?}");
+        checked += page.checked;
+        writer.note_walk(&page).await.expect("the page is noted");
+        if page.done {
+            return checked;
+        }
+        from = page.through;
+    }
+}
+
+#[tokio::test]
+async fn a_recovery_below_the_walk_mark_walks_every_segment_of_the_new_generation() {
+    let (j, checkpoint, _, _, _) = two_stored_segments().await;
+    let cut = checkpoint.position.seq();
+    let mut writer = j.writer().await;
+    for n in 3..12 {
+        house_on(&mut writer, n).await;
+        archive(&mut writer).await;
+    }
+    walk_to_acknowledged(&j, &mut writer).await;
+    writer
+        .release()
+        .await
+        .expect("the writer gives its lease back");
+    let marked = walk_mark_through(&j).await;
+    assert!(marked > cut, "the walk passed the cut: {marked} > {cut}");
+    let g = fresh_generation();
+    j.fixture(Mode::Verifier, &cut_verified(cut, g, checkpoint))
+        .await
+        .report();
+    let after = walk_mark_through(&j).await;
+    assert!(
+        after <= cut,
+        "the recovery leaves no walk mark past its cut: {after} > {cut}"
+    );
+    let mut writer = j.writer().await;
+    archive(&mut writer).await;
+    for n in 12..16 {
+        house_on(&mut writer, n).await;
+        archive(&mut writer).await;
+    }
+    let anew: Vec<Defined> = j
+        .defined()
+        .await
+        .into_iter()
+        .filter(|d| d.key.first() > cut)
+        .collect();
+    assert!(
+        anew.iter().all(|d| d.key.generation() == g && d.stored),
+        "{anew:?}"
+    );
+    assert!(
+        anew.iter().any(|d| d.last <= marked),
+        "a segment of the new generation ends below the old mark {marked}: {anew:?}"
+    );
+    let checked = walk_to_acknowledged(&j, &mut writer).await;
+    assert_eq!(
+        checked,
+        u64::try_from(anew.len()).expect("a count"),
+        "the walk checks every segment of the new generation: {anew:?}"
+    );
+    writer
+        .release()
+        .await
+        .expect("the writer gives its lease back");
 }
 
 #[tokio::test]
