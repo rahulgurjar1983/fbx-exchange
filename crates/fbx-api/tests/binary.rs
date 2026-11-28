@@ -5112,3 +5112,235 @@ async fn the_binary_refuses_primary_on_a_mainnet_journal_before_it_writes() {
     refused_for_its_backup_position(&bucketed.exit().await);
     left_as_it_was(before, &journal_admin, &keys_url).await;
 }
+
+const OLD_JOURNAL_SEGMENTS: u64 = 5_000;
+const SEALS_AFTER_THE_SNAPSHOT: u64 = 3_600;
+
+/// The length of one segment key, `<generation as 32 hex>/<first as 20 digits>`.
+const SEGMENT_KEY_LEN: usize = 53;
+
+/// A proxy to the test bucket at `to` that counts the `GET`s of segment keys in `bucket` its
+/// clients send, as path-style requests.
+async fn segment_get_counter(
+    to: &str,
+    bucket: &str,
+) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    let upstream = to.trim_start_matches("http://").to_owned();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a port");
+    let addr = listener.local_addr().expect("an address");
+    let gets = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let needle = format!("GET /{bucket}/").into_bytes();
+    let counter = std::sync::Arc::clone(&gets);
+    tokio::spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            let Ok(server) = tokio::net::TcpStream::connect(&upstream).await else {
+                continue;
+            };
+            let (mut client_read, mut client_write) = client.into_split();
+            let (mut server_read, mut server_write) = server.into_split();
+            let counter = std::sync::Arc::clone(&counter);
+            let needle = needle.clone();
+            tokio::spawn(async move {
+                let whole = needle.len().saturating_add(SEGMENT_KEY_LEN);
+                let mut carry: Vec<u8> = Vec::new();
+                let mut chunk = vec![0u8; 1 << 16];
+                while let Ok(n) = client_read.read(&mut chunk).await {
+                    if n == 0 {
+                        break;
+                    }
+                    carry.extend_from_slice(&chunk[..n]);
+                    let found = segment_gets_in(&carry, &needle);
+                    counter.fetch_add(found, std::sync::atomic::Ordering::SeqCst);
+                    let keep = carry.len().saturating_sub(whole.saturating_sub(1));
+                    carry.drain(..keep);
+                    if server_write.write_all(&chunk[..n]).await.is_err() {
+                        break;
+                    }
+                }
+                let _ = server_write.shutdown().await;
+            });
+            tokio::spawn(async move {
+                let _ = tokio::io::copy(&mut server_read, &mut client_write).await;
+            });
+        }
+    });
+    (format!("http://{addr}"), gets)
+}
+
+/// The `GET /<bucket>/<segment key>` requests wholly inside `bytes`.
+fn segment_gets_in(bytes: &[u8], needle: &[u8]) -> usize {
+    let whole = needle.len().saturating_add(SEGMENT_KEY_LEN);
+    bytes
+        .windows(whole)
+        .filter(|w| {
+            let (head, key) = w.split_at(needle.len());
+            let (generation, rest) = key.split_at(32);
+            let (slash, first) = rest.split_at(1);
+            head == needle
+                && generation
+                    .iter()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                && slash == b"/"
+                && first.iter().all(u8::is_ascii_digit)
+        })
+        .count()
+}
+
+/// A journal of `segments` segments as a server running a second seal interval leaves it: one
+/// seal and its outcome to a segment, each put to `bucket` before the next, with a snapshot
+/// [`SEALS_AFTER_THE_SNAPSHOT`] seals before the end. The last seal is about now.
+async fn old_journal(journal_url: &str, bucket: &str, segments: u64) {
+    let db = JournalDb::connect(journal_url, "seed", fbx_budget::DEFAULT_LEASE)
+        .await
+        .expect("the lease is free");
+    let store = fbx_io::SegmentStore::new(s3(), bucket).with_retention(fbx_budget::RETENTION_DAY);
+    let second = u64::try_from(fbx_budget::MIN_SEAL_INTERVAL.as_micros())
+        .expect("micros")
+        .saturating_mul(2);
+    let now = u64::try_from(unix_now()).expect("after the epoch");
+    let last = now.saturating_mul(SECOND);
+    let launch = last.saturating_sub(second.saturating_mul(segments.saturating_add(1)));
+    let mut writer = fbx_server::Writer::start(
+        db,
+        store,
+        fbx_journal::Generation::new(rand::rng().random()),
+        fbx_journal::UtcMicros::new(launch),
+        900,
+    )
+    .await
+    .expect("a launch");
+    writer.archive().await.expect("the launch is put");
+    let snapshot_at = segments.saturating_sub(SEALS_AFTER_THE_SNAPSHOT);
+    for n in 1..segments {
+        let scheduled = launch.saturating_add(second.saturating_mul(n));
+        writer
+            .seal(
+                fbx_journal::UtcMicros::new(scheduled),
+                fbx_journal::UtcMicros::new(scheduled.saturating_add(100)),
+                None,
+            )
+            .await
+            .expect("a seal");
+        writer
+            .outcome(
+                fbx_journal::UtcMicros::new(scheduled.saturating_add(200)),
+                900,
+            )
+            .await
+            .expect("its outcome");
+        writer.archive().await.expect("its segment is put");
+        if n == snapshot_at {
+            writer
+                .snapshot(fbx_journal::UtcMicros::new(scheduled.saturating_add(300)))
+                .await
+                .expect("a snapshot");
+            writer.archive().await.expect("the snapshot record is put");
+        }
+    }
+    writer.release().await.expect("the seed lets the lease go");
+}
+
+/// Opens `fifo` to write and closes it, which lets a binary held there by `FBX_TEST_PAUSE` go on.
+async fn release(fifo: PathBuf) {
+    tokio::task::spawn_blocking(move || std::fs::OpenOptions::new().write(true).open(fifo))
+        .await
+        .expect("the release task")
+        .expect("the held binary opened the FIFO");
+}
+
+async fn first_markets_200(x: &mut Exchange, from: std::time::Instant) -> Duration {
+    loop {
+        let left = fbx_budget::START_BOUND.saturating_sub(from.elapsed());
+        if let Some(addr) = x.announced("FBX_LISTEN")
+            && tokio::time::timeout(left, get_markets(addr)).await == Ok(Some(200))
+        {
+            return from.elapsed();
+        }
+        if let Some(report) = x.died().await {
+            panic!("the start over an old journal died: {report}");
+        }
+        assert!(
+            from.elapsed() < fbx_budget::START_BOUND,
+            "no /v1/markets 200 within START_BOUND ({} s) of the spawn",
+            fbx_budget::START_BOUND.as_secs()
+        );
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "polls a tick at a time until the start answers or the bound passes"
+        )]
+        tokio::time::sleep(fbx_budget::TICK).await;
+    }
+}
+
+#[tokio::test]
+async fn the_binary_serves_within_the_start_bound_over_an_old_journal() {
+    let tag: u64 = rand::rng().random();
+    let (journal_admin, journal_db) = database(tag, "journal").await;
+    let mut admin = connect(&journal_admin).await;
+    let role = format!("fbx_writer_{tag:016x}");
+    let password = format!("pw{tag:016x}");
+    install(&mut admin, &role, &password)
+        .await
+        .expect("install");
+    let journal_url = with_role(&journal_admin, &role, &password);
+    let bucket = bucket(tag).await;
+    let seeding = std::time::Instant::now();
+    old_journal(&journal_url, &bucket, OLD_JOURNAL_SEGMENTS).await;
+    let seed_ms = seeding.elapsed().as_millis();
+    let defined: i64 = admin
+        .query_one("SELECT count(*) FROM segment", &[])
+        .await
+        .expect("the segment count")
+        .get(0);
+    assert!(
+        u64::try_from(defined).expect("a count") >= OLD_JOURNAL_SEGMENTS,
+        "{defined} segments seeded, not {OLD_JOURNAL_SEGMENTS}"
+    );
+    let (endpoint, gets) = segment_get_counter(&env("FBX_TEST_S3_ENDPOINT"), &bucket).await;
+    let dir = tempfile::tempdir().expect("a directory");
+    let fifo = dir.path().join("walk");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo")
+            .success()
+    );
+    let pause = format!("archive_walk:{}", fifo.display());
+    let spawned = std::time::Instant::now();
+    let mut x = exchange_on(
+        SYNCED,
+        (journal_url, role),
+        bucket,
+        (tag, journal_db),
+        dir,
+        (
+            &[
+                ("AWS_ENDPOINT_URL", endpoint.as_str()),
+                ("FBX_TEST_PAUSE", pause.as_str()),
+            ],
+            &[],
+        ),
+    )
+    .await;
+    let took = first_markets_200(&mut x, spawned).await;
+    let start_gets = gets.load(std::sync::atomic::Ordering::SeqCst);
+    println!(
+        "START segments={OLD_JOURNAL_SEGMENTS} seed_ms={seed_ms} first_200_ms={} segment_gets={start_gets}",
+        took.as_millis()
+    );
+    assert!(
+        start_gets <= 2,
+        "the start over {OLD_JOURNAL_SEGMENTS} segments made {start_gets} segment GETs at the bucket, not at most 2"
+    );
+    release(fifo).await;
+    let addr = x.addr().await;
+    assert_eq!(
+        get_markets(addr).await,
+        Some(200),
+        "the exchange still serves while the walk runs"
+    );
+    x.killed().await;
+}
