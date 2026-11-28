@@ -23,7 +23,7 @@ const T0: u64 = 1_793_836_800_000_000;
 const PER_SEGMENT: u64 = 2;
 const LEASE: Duration = Duration::from_secs(30);
 const RENEW_EVERY: u64 = 200;
-const EXPIRY: Duration = Duration::from_secs(2 * 86_400);
+const EXPIRY: Duration = Duration::from_hours(48);
 const SHORT: Duration = Duration::from_secs(5);
 const PAST_SHORT: Duration = Duration::from_millis(5_500);
 
