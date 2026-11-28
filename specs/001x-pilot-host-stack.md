@@ -63,6 +63,8 @@ Searched 2026-11-23.
 | Browser smoke | `check/page_e2e/browser.py` | **Reuse it** against the real origin |
 | Denied-write tests that never write | `aws iam simulate-principal-policy` with `--resource-policy` | **Use the simulator**: a live denied write that wrongly succeeds would be locked for 7 years |
 | DNS | Route 53 | **Delegated zone `pilot.fbatchex.com` in the pilot account**; one NS record in the default account |
+| No LLMNR or mDNS listener (2026-11-28) | systemd-resolved's own settings, `LLMNR=` and `MulticastDNS=` in a `resolved.conf.d` drop-in ([resolved.conf(5)](https://www.freedesktop.org/software/systemd/man/latest/resolved.conf.html)); removing the package would also remove the host's stub resolver | **A drop-in with both off**, section 3 "Host listeners and the custody rule" |
+| Knowing the custody group from the exchange side (2026-11-28) | a Terraform output of the custody module (needs its tfvars and key on the machine that runs the smoke), the rule's tag, or EC2's group name, unique per VPC | **EC2 by name and VPC**, read-only, as `describe-security-groups` already is in 5.7 |
 
 Hand-rolled: the compose-model assertions (no tool checks a merged Compose model against rules),
 the secret-path search (section 5; it must never print what it looks for), and the smoke's TOTP
@@ -151,6 +153,40 @@ feedback topic and alarm, the SES user and the certification role and profile ca
 **SSH, a temporary exception.** Port 22 from the operator's `/32` (fact 4) departs from 1p section
 4 (no inbound SSH). It stays only for the certification phase. Removal gate: before any mainnet
 launch, the replacement host is reached by Session Manager and its security group has no 22 rule.
+
+**Host listeners and the custody rule (ruling 2026-11-28).** Check 5.7 failed on the live host
+for two reasons (rollout p1-20261126, smoke run `20261128t031025z-c93ec420`). Each has a fix:
+
+- *The custody rule.* Plan 1zb's custody stack adds one rule to this host's group: tcp 9443 from
+  the group `fbx-pilot-cert-custody`. 5.7 accepts that rule and nothing wider. It finds the
+  expected group by `describe-security-groups` with the filters `group-name=fbx-pilot-cert-custody`
+  and `vpc-id=<the exchange instance's VPC>`. Exactly one group must answer, owned by
+  688090942172. No group means no custody stack, and then any rule sourced from a group fails.
+  The accepted rule is tcp, from 9443 to 9443, with one source pair: that group's id and the user
+  688090942172, and no CIDR, IPv6 range or prefix list. A second group, another port from the
+  custody group, any rule from another group, or 9443 from a CIDR each fail. The live answer on
+  2026-11-28 was `sg-0c48dd668704662ca`, owner 688090942172, in `vpc-01f81693281918aa1`, the
+  exchange's VPC (`aws --profile fbx-pilot ec2 describe-security-groups --filters
+  Name=group-name,Values=fbx-pilot-cert-custody`).
+- *The custody listener.* Before plan 1zb's W6, nothing listens on 9443, and a 9443 listener
+  outside loopback fails 5.7. After W6, Docker publishes `${FBX_PRIVATE_IP}:9443` (plan 1zb
+  section 5). 5.7 then accepts a 9443 listener only on the instance's private address
+  (`describe-instances` `PrivateIpAddress`, 172.31.33.120 today), and only when the custody rule
+  above passed. A 9443 listener on `0.0.0.0`, `[::]` or the public address still fails.
+- *LLMNR on 5355.* The Debian 13 image runs systemd-resolved with LLMNR on, so it listens on
+  `0.0.0.0:5355` and `[::]:5355` (live `ss`; `resolvectl` showed `+LLMNR`). The group opens no
+  5355, but the bound is the host's own: only 22, 80 and 443 listen outside loopback. The host is
+  fixed, not the bound. `pilot-common.yml`, which both pilot hosts (exchange and verifier) import,
+  imports `pilot-resolved.yml`. That file writes `/etc/systemd/resolved.conf.d/10-fbx.conf` (root,
+  0644) with `[Resolve]`, `LLMNR=no` and `MulticastDNS=no`. It notifies only the handler
+  `Restart systemd-resolved`, which restarts that one unit. It then flushes handlers and fails if
+  anything listens on TCP or UDP 5355 or 5353. At that point in `pilot.yml`, no task that
+  notifies `Restart the stack` has run, and the drop-in notifies nothing else, so this change never
+  restarts Docker or the stack. A second play changes nothing and restarts nothing. Spike
+  2026-11-28: `debian:trixie-slim` with systemd 257.13-1~deb13u1 and `systemd-resolved` booted as
+  init listened on 5355 (TCP and UDP, IPv4 and IPv6); after the drop-in and `systemctl restart
+  systemd-resolved`, `ss -tulnH` showed only 127.0.0.53:53 and 127.0.0.54:53, and `resolvectl
+  status` showed `-LLMNR -mDNS`. Check 3.9 proves it in a Debian 13 container that boots systemd.
 
 ## 4. Cutover to mainnet (preconditions only)
 
@@ -420,6 +456,7 @@ inside it, the play's secret and invite tasks only).
 | 3.6 | `production_stack_has_no_faucet_and_refuses_key_create` (the image under `FBX_ENVIRONMENT=production`: `fbx-exchange key create` refused, `main.rs:87`; the faucet route is observed by the deployed smoke, 5.13, since offline it needs a whole running stack) | red if the phase setting fails to reach the exchange |
 | 3.7 | `wipe_leaves_neither_volume_nor_secrets_and_restart_keeps_both` (in the Debian container with Docker: a volume and a state directory, then each path) | no `pilot-wipe.sh` |
 | 3.8 | `unmarked_host_with_state_fails_closed_and_the_marker_comes_first` (each host runs Docker: no marker with secrets in `/opt/fbx/state`, no marker with `fbx_postgres`, and no marker with Docker down are each refused with no marker and no `host.env` written; a play that fails while making the secrets leaves the marker, and a production play then refuses that host) | secrets made before the marker; no guard |
+| 3.9 | `resolver_answers_no_llmnr_or_mdns_and_restarts_nothing_else` (a Debian 13 container that boots systemd with `systemd-resolved` and a stand-in `fbx-pilot.service`: before the play something listens on 5355; a playbook of `pilot-resolved.yml` with `pilot.yml`'s own handlers writes the drop-in, and then nothing listens on 5355 or 5353, `systemd-resolved` has a new invocation id, and `fbx-pilot` and `docker` keep theirs; a second run is `changed=0` and restarts nothing; `pilot-common.yml` imports the file, and `pilot.yml` and `verifier.yml` hold the same handler, which restarts `systemd-resolved` alone) | no drop-in; a handler that restarts the stack |
 
 **Slice 4: Terraform** (`terraform test` on mock providers, as `tests/records.tftest.hcl`).
 
@@ -450,7 +487,7 @@ destructive abandon check moved to slice 7 (L.1).
 | 5.4 | `users_enrol_totp_and_sign_in_with_password_and_totp` | play with `totp_enabled=false` in the rendered Kratos file | `FAIL 5.4: no totp method in the settings flow` | replay with TOTP on |
 | 5.5 | `a_sells_b_buys_and_both_see_the_fill_and_balances` | play with `FBX_SEAL_INTERVAL_MS=600000` | `FAIL 5.5: no fill in either history within 60 s` | replay with the phase value |
 | 5.6 | `kratos_admin_and_inner_ports_are_closed_from_outside` (TCP 4433, 4434, 5432, 8025, 8080, 8081; the 2.5 paths by HTTPS) | a break overlay publishing 4434 on the host and a security-group rule for 4434 from the operator's `/32` only | `FAIL 5.6: 4434 accepts a connection` | remove the overlay and the rule; `describe-security-groups` shows three rules |
-| 5.7 | `live_bounds_match_the_plan` (security-group rules: 80, 443, and 22 from one `/32`; host `ss -tlnp` and `docker ps`: only 80, 443, 22 outside loopback) | `aws ec2 authorize-security-group-ingress` tcp 8443 from the operator's `/32` | `FAIL 5.7: unexpected rule tcp 8443` | `revoke-security-group-ingress` of that rule |
+| 5.7 | `live_bounds_match_the_plan` (security-group rules: 80, 443, and 22 from one `/32`, and, only when the custody group `fbx-pilot-cert-custody` exists in the exchange's VPC and account, the one rule tcp 9443 from that group alone, section 3 "Host listeners and the custody rule"; host `ss -tlnp` and `docker ps`: only 80, 443, 22 outside loopback, and 9443 on the private address only when that custody rule passed; self-test 5.0p: the planned rule passes, and a second group, another port from the custody group, another group, 9443 from a CIDR, a group rule with no custody group, a 5355 listener, and 9443 on `0.0.0.0` or before the custody rule each fail) | `aws ec2 authorize-security-group-ingress` tcp 8443 from the operator's `/32` | `FAIL 5.7: unexpected rule tcp 8443` | `revoke-security-group-ingress` of that rule |
 | 5.9 | `revoked_session_signs_out_and_sign_in_works_again` | `pilot-reset-identity.sh` revoke aimed at `a`'s id while the check watches `b` | `FAIL 5.9: b still signed in after revocation` | rerun with the right id |
 | 5.10 | `expired_session_signs_out_and_sign_in_works_again` (lifespan `2m` on the pilot host before testers; wait 150 s) | play with the shared value `24h` | `FAIL 5.10: whoami 200 after 150 s` | replay with `2m`, then back to `24h` before testers |
 | 5.11 | `host_pulls_each_image_with_the_certification_role` (on the host: `docker image rm`, then `docker pull` of each digest) | Terraform variable `cert_ecr_pull=false` and apply | `FAIL 5.11: pull of fbx-exchange denied` | variable back, apply; plan exits 0 |
@@ -637,4 +674,5 @@ production access; the verifier, replication checks and production retention (se
 | Lost TOTP on a funded account (2026-11-24) | the `aal1` enrolment rule stays and no Rust changes; `totp` resets an identity with no account (L.2a) and refuses one with an account, naming `abandon` (L.2b); funded is read exactly from the key store, so no acknowledgement flag; the page note (2.6) and the runbook say a lost device on an open account means a new account; real money: issue #187. Build or buy: none, a guard on the key-store read `abandon` already makes | section 3 "Page"; section 6; slice 7; `deploy/aws/pilot-reset-identity.sh` |
 | Code review round 1 (2026-11-23), 6 findings, all taken | (1) the marker comes before any phase state, and an unmarked host with state fails closed; (2) R4 deletes versions only in buckets W2 journaled as absent before its apply; (3) only a confirmed not-found means absent; (4) R3 undoes only the NS record W3 wrote and restores the prior one; (5) W6 journals its key ids (as SHA-256) and reuses a working one, R2 revokes only those; (6) R4 restores the prior receipt rule set only if `fbx-pilot` is still the active one. Build or buy: searched for a rollback that undoes only what one run made; CloudFormation and CDK rollback cover their own stacks only, and tag-based cleanup (a run id tag) cannot mark an NS record in another account or a bucket that predates the run, so the journal in the existing script stays, hand-rolled | section 3 "Phase marker"; section 7; checks 3.8, B.5-B.9; `spikes/22-aws-cli-absent-answers.txt` |
 | Code review round 2 (2026-11-23), 4 findings, all taken | (1) W6 journals an intent with the pre-create key snapshot; an intent with no key line and an unknown new key stops W6 and R2; (2) R4 empties a bucket only if it was absent before W2 and is in this stack's state; (3) every record W3 tries is journaled, and R3 owns any of them; (4) the key id W6 journals comes from this call's own create answer, hashed, never from a listing. Build or buy: as round 1 | section 5 step 1; section 7; checks B.6, B.8, B.10 |
+| 5.7 red at rollout p1-20261126 (2026-11-28) | (a) 5.7 accepts exactly plan 1zb's custody rule, tcp 9443 from `fbx-pilot-cert-custody` found by name in the exchange's VPC and account, and only when that group exists; (b) the host is fixed, not the bound: LLMNR and mDNS off by a systemd-resolved drop-in that restarts only `systemd-resolved` | section 3 "Host listeners and the custody rule"; checks 3.9, 5.7, 5.0p; `deploy/aws/ansible/pilot-resolved.yml` |
 | Code review round 3 (2026-11-23), finding 2 still open, part taken | R4 also checks the state's `id` for the bucket and that the bucket is no older than W2's first `begin`; a second actor in the pilot account is outside the threat model (section 7, "The limit of R4's ownership test") | section 7; check B.10 |

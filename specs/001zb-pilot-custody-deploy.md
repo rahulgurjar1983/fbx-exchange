@@ -128,7 +128,8 @@ slow sync never buys surplus credits (US$0.05 per vCPU-hour, fact 10).
 | Root | 20 GB gp3, encrypted |
 | Data volume | `fbx-pilot-cert-data`, 60 GiB gp3, encrypted, same zone, attached as `/dev/sdf`. Resolved only as `/dev/disk/by-id/nvme-Amazon_Elastic_Block_Store_<volume id without the dash>` from this module's Terraform output. Immediately before any `mkfs`, the play checks four things and fails closed on any miss or on two matches: the link exists and is the one match; `describe-volumes` shows that id attached to this instance; `blkid` finds no file system; `lsblk` shows no mount (finding 2) |
 | Security group | `fbx-pilot-cert-custody`: no ingress; all egress |
-| Exchange rule | tcp 9443 into `sg-0907e29bfc5fb2cbf` from the group `fbx-pilot-cert-custody` only |
+| Exchange rule | tcp 9443 into `sg-0907e29bfc5fb2cbf` from the group `fbx-pilot-cert-custody` only. Plan 1x's check 5.7 accepts this one rule and nothing wider (ruling 2026-11-28, plan 1x section 3 "Host listeners and the custody rule"): it finds the group by name in the exchange's VPC, owned by 688090942172, and only while it exists; a second group, another port, or 9443 from a CIDR fails |
+| Name resolution | Ubuntu 24.04 builds systemd-resolved with LLMNR and mDNS off, so this host has no 5355 listener and its play does not change it. Spike 2026-11-28: `ubuntu:24.04` (the stand-in's pinned image) with `systemd-resolved` 255.4-1ubuntu8.19 booted as init: `ss -tulnH` showed no 5353 or 5355, `resolvectl status` `-LLMNR -mDNS`, `/etc/systemd/resolved.conf` `#LLMNR=no`. Its group has no ingress in any case |
 | Role | `fbx-pilot-cert-custody`: `AmazonSSMManagedInstanceCore`; ECR pull on `fbx-custody` only; `ssm:GetParameter` on `/fbx-pilot/cert/testnet4-wallet-passphrase` only; logs on its two groups; metrics in `fbx-pilot/cert` only. **Build 4 ruling (finding 3):** the managed policy grants `ssm:GetParameter` and `GetParameters` on `*` (fact 30), so the role's own policy holds one explicit `Deny` of `ssm:GetParameter`, `GetParameters`, `GetParametersByPath` and `GetParameterHistory` with `NotResource` the passphrase's ARN alone, and of `ssm:DescribeParameters` (it takes no parameter ARN) on `*`. The managed policy stays, so Session Manager is unchanged; the deny is what an offline check can prove (T.4b) |
 | Admin | Session Manager only; `sshd` listens on loopback, reached by `AWS-StartSSHSession` (`deploy/pilot/play.sh`'s pattern) |
 | Key pair | `fbx-pilot-cert-custody` (`aws_key_pair`), the operator's Ed25519 public key from `~/.config/fbx/pilot-cert-ssh.pub`, the instance's `key_name`: the SSH over Session Manager logs in with it. Build 4 (finding 7): the module and `pilot_cert_plan.py`'s list always held it; sections 3 and 7 did not, and now do (P.1) |
@@ -316,6 +317,11 @@ holding any `ANSIBLE_*` variable is refused (exit 2) before any call, and Ansibl
 | 9443, 9444 | the public address | anywhere | no connection |
 | 9444 | host loopback | the operator through `ssh -L` (plan 1x's port 22 exception), operator leaf | accepted; refused with the custody leaf |
 | any | the cert custody instance | the exchange host, the internet | refused (no ingress) |
+
+Plan 1x's check 5.7 reads the exchange host's listeners. Before W6 nothing listens on 9443, and a
+9443 listener outside loopback fails 5.7. After W6, 5.7 accepts the 9443 listener only on the
+private address (`PrivateIpAddress` from `describe-instances`), and only when the 9443 rule
+above passed. 9444 stays on loopback, which 5.7 never counts (ruling 2026-11-28).
 
 **The wallet**, an operator step and never the service: `deploy/pilot-cert/testnet4-wallet.sh`,
 run on the cert custody instance once the node is synced. W4's node play installs it (at
