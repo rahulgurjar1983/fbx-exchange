@@ -1435,18 +1435,31 @@ async fn run() -> Result<ExitCode, String> {
         },
     )
     .await?;
-    let walk = app.archive_walk(s.journal_url.clone(), walk_store, walk_clock, report_line);
-    #[cfg(feature = "test-util")]
-    let walk = async move {
-        if let Err(e) = pause_for_test("archive_walk").await {
-            return e;
-        }
-        walk.await
-    };
+    let walk =
+        held_for_test(app.archive_walk(s.journal_url.clone(), walk_store, walk_clock, report_line));
     let kratos = s.kratos.map(|(kratos, _)| (kratos, s.registration_invites));
     serve(kratos, s.listeners, listeners, app, watched, walk)
         .await
         .map(|()| ExitCode::SUCCESS)
+}
+
+/// The archive walk, held first at the `archive_walk` test stop point.
+#[cfg(feature = "test-util")]
+fn held_for_test(
+    walk: impl Future<Output = String> + Send + 'static,
+) -> impl Future<Output = String> + Send + 'static {
+    Box::pin(async move {
+        if let Err(e) = pause_for_test("archive_walk").await {
+            return e;
+        }
+        walk.await
+    })
+}
+
+/// The archive walk as it is: no test stop point outside `test-util` builds.
+#[cfg(not(feature = "test-util"))]
+const fn held_for_test<W>(walk: W) -> W {
+    walk
 }
 
 /// Waits at `point` when `FBX_TEST_PAUSE` is `<point>:<fifo>`: the binary opens the FIFO to read,
