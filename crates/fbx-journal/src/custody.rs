@@ -404,9 +404,10 @@ impl Limits {
     }
 }
 
-/// The custody terms a format-2 generation's first record carries: its rails, its two operator
-/// keys, its limits (record format 2, section 2) and, when the terms list them, the assets the
-/// faucet pays (plan 1zb section 16, slice FA).
+/// The custody terms a format-2 generation's first record carries (record format 2, section 2).
+///
+/// They hold its rails, its two operator keys, its limits and, when the terms list them, the
+/// assets the faucet pays (plan 1zb section 16, slice FA).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Custody {
     rails: Vec<Rail>,
