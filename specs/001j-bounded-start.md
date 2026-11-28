@@ -1,6 +1,6 @@
 # Plan 1j: a start that serves within a bound, whatever the journal's age
 
-Status: draft plan 6, 2026-11-28, for issue #69. It supersedes draft 5 (PR #76, branch
+Status: draft plan 6, 2026-11-28, for issue #69, after one review round (section 12). It supersedes draft 5 (PR #76, branch
 `spec/69-bounded-start`), which predates record format 2, retention per phase (#226), the
 recover-at fixture and custody. Risk tier A (records) for slices 1, 4 and 6; tier B for slices 2,
 3 and 5. It changes no market rule. Measured on fbx-exchange `main` 63852798. Codex is out until
@@ -17,7 +17,7 @@ diagnosis), read-only on the live pilot host on 2026-11-28.
 | P2 | The start walks every segment, one at a time: a lease check, two statements, one S3 `GetObject` with a retention check | `crates/fbx-io/src/archive.rs:36-45`, `:157-175`; `crates/fbx-io/src/db.rs:618-641`; `crates/fbx-io/src/store.rs` `get_checked` |
 | P3 | About 48 ms a segment live; 6.9 ms locally on loopback MinIO, flat from 1,000 to 20,000 segments | diagnosis evidence 4 (36,782 segments in about 1,770 s) and 5 (`DIAG segments=20000 ... per_segment_ms=6.919`) |
 | P4 | About 7,250 segments an hour at a 0.5 s seal, traded or not: 5.8 min of start for each hour run, 2.3 h a day, 16 h a week | diagnosis "Growth"; `segment` rows by hour 22h..01h: 7252, 7252, 7253, 7254 |
-| P5 | The binary binds and announces its listeners, then leases, starts the writer and the app, and only then calls `serve()` | `crates/fbx-api/src/main.rs:1362`, `:1381`, `:1393`, `:1400`, `:1411` |
+| P5 | The binary binds and announces its listeners, then leases, starts the writer and the app, and only then calls `serve()` | `crates/fbx-api/src/main.rs:1362` (bind), `:1377` (lease), `:1388` (writer), `:1397` (`App::start`), `:1411` (`serve`) |
 | P6 | The rollout's W8 gate waits 300 s; it passes only while the journal is under about 50 min old | `deploy/aws/pilot-rollout.sh:207` (`FBX_PILOT_READY_WAIT:-300`); 300 s / 5.8 min an hour |
 
 Two more facts this plan found, not in the diagnosis:
@@ -25,7 +25,7 @@ Two more facts this plan found, not in the diagnosis:
 | # | Fact | Proof |
 |---|---|---|
 | P7 | **The certification bucket expires objects.** Current versions get a delete marker 2 days after creation, noncurrent versions go 1 day later; segments are locked for 1 day (`FBX_RETENTION_DAYS=1`) | `aws --profile fbx-pilot s3api get-bucket-lifecycle-configuration --bucket fbx-pilot-test-records-688090942172-us-east-1-an` (run 2026-11-28 03:14Z: `Expiration Days 2`, `NoncurrentDays 1`); `deploy/aws/terraform/pilot/stack.tf:172-196`; `deploy/aws/ansible/pilot-phase.yml:164` |
-| P8 | **So a restart of today's journal after about 2026-11-30 00:00Z is predicted to stall for hours.** Segment 1 was put 2026-11-27 21:27:59Z. Once its delete marker lands, `get_checked` answers `None`, `Walk::check` marks a gap at segment 1, the start acknowledges nothing, and `step_until` puts every segment again from 1 (a create-only put over a delete marker succeeds). One archive call holds the writer for the whole re-put | `aws ... list-object-versions --prefix 24d0375de3eca01e2b43da60504c0e9a/0000000000000000000 --max-items 3` (segment 1 `LastModified 2026-11-27T21:27:59Z`); `archive.rs:166-172`, `:102-114`; AWS quotes D2, D3 below. **Predicted, not run** |
+| P8 | **So a restart of today's journal after about 2026-11-30 00:00Z is predicted to stall for hours.** Segment 1 was put 2026-11-27 21:27:59Z. Once its delete marker lands, `get_checked` answers `None`, `Walk::check` marks a gap at segment 1, the start acknowledges nothing, and `step_until` puts every segment again from 1 (a create-only put over a delete marker succeeds). One archive call holds the writer for the whole re-put. Even without P8, by 11-30 the journal is about 2 days old (about 350,000 segments), so a restart then is silent for about 4.7 h | `aws ... list-object-versions --prefix 24d0375de3eca01e2b43da60504c0e9a/0000000000000000000 --max-items 3` (segment 1 `LastModified 2026-11-27T21:27:59Z`); `archive.rs:166-172`, `:102-114`; `store.rs:301` (404 is `None`); AWS quotes D2, D3, D5 below; 48 x 7,250 x 48 ms = 16,704 s. **Predicted, not run** |
 
 ## 2. What a start must prove before it serves
 
@@ -66,6 +66,19 @@ the bucket's chain ends with, short of a SHA-256 collision. Older objects cannot
 compliance-locked and the writer role has no delete (`deploy/aws/terraform/pilot/main.tf:85-130`).
 A delete marker or a second version there is what the audit is for.
 
+**The limit of that argument: record format 2.** A format 2 restore also reads journal rows at or
+before `covers`. `restore4::restore` scans every custody record from launch through `covers` into
+the ledgers, and reads balance and confirmation rows there (`crates/fbx-server/src/restore4.rs:134-157`).
+`placed()` hashes only the covers record's own line (`snapshot.rs:118-122`), and `Segment::cut`
+checks `prev` only inside one segment (`crates/fbx-journal/src/segment.rs:121`). So under format 2
+the probe does not catch an altered older row; today's full walk refuses it before serving. The
+API also serves older rows (`published_page`, `writer.rs:895`). Under this plan those rows are
+trusted on the database's access control (the journal role inserts only, spec 1 Records 3) until
+the background walk reaches them, which after the first walk is at most a day. A row altered after
+the walk passed it is found only by a full `check-archive` run (slice 5, weekly by default). That
+is owner decision 8. The pilot moves to format 2 at the W10 relaunch. The custody scan is also linear in
+custody history (not in seals); slice 4 measures it.
+
 ## 3. Options compared
 
 Numbers use P3 and P4: 48 ms a segment, 7,250 segments an hour, 174,000 a day, 1.22 million a
@@ -79,7 +92,7 @@ week. Start time here is the archive check only.
 | (c) 16-way concurrent gets | 22 s | 8.7 min | 61 min | linear | concurrency in the walk; S3 latency under load unmeasured |
 | (c) 32-way | 11 s | 4.4 min | 30 min | linear | same |
 | (d) Fewer segments when idle (2 s cut) | 1.4 min | 35 min | 4 h | linear; none while trading | a records-rule change |
-| **(e) Probe the last defined segment, full walk in the background** | **about 0.1 s** | **about 0.1 s** | **about 0.1 s** | **no** | **one new statement; no migration, no IAM change** |
+| **(e) Probe the last defined segment, full walk in the background** | **about 0.1 s** | **about 0.1 s** | **about 0.1 s** | **no** | **one new statement for the probe; one small table for the walk; no IAM change** |
 
 How each row is derived:
 
@@ -111,8 +124,9 @@ How each row is derived:
 **Recommended: (e), in stages.** It is the smallest change that makes the start constant. It uses
 what the code already has: `db.segment` rebuilds and checks the end hash, `get_checked` compares
 bytes and retention, the snapshot and replay prove the state, and the walk logic of today's
-`Walk::check` becomes the background audit. It needs no migration, no new object, no IAM change
-and no adoption step, so today's journal and bucket are adopted as they are. It also fixes P8:
+`Walk::check` becomes the background audit. The probe needs no migration, no new object, no IAM change and no adoption step, so today's
+journal and bucket are adopted as they are. (The background walk adds one small table so its
+progress and any breach outlive a restart, 4.2.) It also fixes P8:
 the start no longer reads expired objects, and the archiver never re-puts them. The archive mark
 of option (a) adds one thing (e) lacks: the start reads each segment by the exact version it put.
 The hourly version audit (Audit 4) covers that in production. So (a) is deferred (slice 6, an
@@ -138,8 +152,11 @@ the last one. Spec 1 Records 3 says the same: "It never starts the next segment 
    acknowledged point.
 4. Absent: do the same for the one before it. Present: that is the acknowledged point, and the
    next archive step puts the last one. Absent too: refuse the start as a chain break, naming both
-   keys and `check-archive` (slice 5). Two missing segments mean a wrong bucket, a lost bucket or
-   a deletion. A start must not guess.
+   keys and `check-archive` (slice 5). Two missing segments mean a wrong bucket, a lost bucket, a
+   deletion, or (certification only) a journal down past the bucket's expiry. When both are past
+   `FBX_ARCHIVE_EXPIRY_DAYS` (4.2) the message says so, and the certification answer is plan 1x's
+   wipe. A start must not guess.
+6. A row in `archive_walk` (4.2) that names a breach refuses the start.
 5. Other bytes or inadequate retention at either key: an integrity breach, as today.
 
 A lease check comes before each statement and get, as today, so the trace still shows a check
@@ -148,14 +165,31 @@ before each. `fbx_budget::PATHS` "reconcile" (`UNIT, GET`) is unchanged.
 ### 4.2 The background walk (slice 1)
 
 Today's walk moves after `serve()`. The same comparison runs in a task on its own read-only
-journal connection (the API journal client the binary already opens, `main.rs:1363`), with no
-lease: it writes nothing. It walks every defined segment of the active chain in key order, a page
-of keys a statement (`db.segments_page`, existing, `db.rs:915`).
+journal connection, with no lease. `JournalDb` can be built only by taking the lease
+(`db.rs:191-260`), and the API journal client is a raw client moved into `App`
+(`main.rs:1061-1065`), so slice 1 adds a small read-only reader type in fbx-io with `segment` and
+`segments_page` on its own connection. It walks the defined segments of the active chain in key
+order, a page of keys a statement (`db.segments_page`, `db.rs:915`), **from the last walked point
+to the writer's acknowledged point captured when the walk starts**. It never walks the segment in
+flight, which during a put or a bucket outage is defined but not yet put (`archive.rs:124-126`).
+
+**The walked point and any breach persist.** A one-row table `archive_walk` (walked-through key
+and end hash; breached key or null), written only through a lease-checked function
+`fbx_note_walk(epoch, through, hash, breach)` that only moves forward. The writer writes it: the
+walk task sends its verdict to the service loop as a command, and the loop calls the writer. So
+each walk is incremental: after the first full walk, a daily walk reads one day of segments, not
+the whole journal (with production's 2,557-day retention, a whole walk would outlast a day). A
+start whose row names a breach refuses to start, naming the key, as a start that found it would
+today.
 
 - Equal bytes and adequate retention: fine.
-- **Missing, past its deadline** (the segment's last record time plus the install's retention
-  days, `store.rs` `retention_deadline`): expired, counted, not a breach. On the certification
-  bucket this is P7 by design; with production's 2,557 days it never happens.
+- **Missing, past the bucket's expiry**: expired, counted, not a breach. Expiry is the
+  lifecycle's, not the lock's: `FBX_ARCHIVE_EXPIRY_DAYS` (certification: 2, as `stack.tf`; unset in
+  production, where nothing expires). A segment is expired once its last record's time plus that
+  many days, rounded up to the next 00:00 UTC (D5), has passed. A missing segment younger than
+  that is a breach, so a real deletion between day 1 (the lock ends) and day 2 is not taken for
+  expiry. Spec 1 Records 3 calls any delete marker a breach (`specs/001-crypto-batch-demo.md:571-577`);
+  this exception for certification needs a recorded spec amendment, owner decision 9.
 - Missing before its deadline, other bytes, or a version not locked to its deadline: an
   integrity breach. The task stops the writer through the stop latch it already has for a
   breach found while archiving (`writer.rs:621-626`), logs the key, and pages through the existing
@@ -163,10 +197,12 @@ of keys a statement (`db.segments_page`, existing, `db.rs:915`).
 - It runs after every start and once a day at 00:00 UTC, with the midnight snapshot (spec 1
   Records 6). It logs `archive walk: <n> checked, <e> expired, done in <ms>`.
 
-**After a breach the process stays up** and answers 503 `integrity_breach` on every route. It
-does not exit. Today a breach found at start refuses the start, and the supervisor's restarts never
-serve. If the process exited, each restart would serve again until the walk reached the breach.
-This is owner decision 3.
+**After a breach.** The breach row is written first. Then the writer stops through its stop
+latch, and the process exits as it does today for any writer stop (`main.rs:1473`,
+`app.stopped()`). The next start reads the row and refuses, so restarts never serve again on a
+known breach. `serve()` does not change. A breach found while archiving (`writer.rs:625`) is
+written to the row the same way. This replaces this draft's first idea (stay up with 503
+`integrity_breach`), which any restart would have undone. Owner decision 3.
 
 ### 4.3 Answering while starting (slice 2)
 
@@ -195,35 +231,43 @@ says how it goes red without its slice's code.
 - **Files:** `crates/fbx-io/src/archive.rs` (probe; the walk as `Archiver::walk`), `crates/fbx-io/src/db.rs`
   (the last-two-keys statement), `crates/fbx-server/src/writer.rs` (`begin()` calls the probe; a
   `walk_archive` that returns the walk's verdict), `crates/fbx-api/src/service.rs` and `main.rs`
-  (spawn the walk after `serve()` starts; the midnight run; the held 503 `integrity_breach`),
-  `crates/fbx-api/src/http.rs` (the code), `crates/fbx-budget/src/lib.rs` (new `START_BOUND`; the walk pages by the existing `REPLAY_CHUNK`),
+  (spawn the walk after `serve()` starts; the midnight run; the verdict as a service command),
+  a new read-only reader in `crates/fbx-io/src/` (4.2), the journal schema migration
+  (`archive_walk`, `fbx_note_walk`, grants to the writer role), `FBX_ARCHIVE_EXPIRY_DAYS` in
+  `main.rs` settings and `deploy/aws/ansible/pilot-phase.yml` (certification 2),
+  `crates/fbx-budget/src/lib.rs` (the walk pages by the existing `REPLAY_CHUNK`),
   `crates/fbx-io/tests/`, `crates/fbx-server/tests/`, README Verify rows.
 - **Checks (each fails today or without the slice):**
 
 | Check | Red how |
 |---|---|
 | `a_start_over_many_segments_reads_at_most_two` (fbx-io: 2,000 segments put by `Archiver::step`; the trace of `reconcile` has at most 2 `BucketGet`, and its statement count is the same at 20 and at 2,000 segments) | today's `reconcile` makes 2,000 gets |
-| `a_start_over_many_segments_serves_within_the_start_bound` (slice 3's gate, written here: 20,000 segments, `reconcile` under `fbx_budget::START_BOUND`) | today 138 s locally (P3) against a 60 s bound |
 | `a_start_with_the_last_segment_in_flight_acknowledges_the_one_before` (define, do not put; next start acknowledges `last - 1`, the first step puts it) | the probe that reads only the last key acknowledges nothing |
 | `a_start_missing_its_last_two_segments_is_refused_as_a_chain_break` | a probe that falls back to "acknowledge nothing" starts and re-puts |
-| `a_start_whose_oldest_segments_expired_serves_and_puts_nothing_old` (unlocked test bucket: delete segment 1's current version by a delete marker; the start acknowledges the last segment; the next step makes no put) | today: a gap at 1, every segment put again (P8) |
+| `a_start_whose_oldest_segments_expired_serves_and_puts_nothing_old` (the locked test bucket: a delete marker on segment 1, which a lock allows (draft 5 pinned fact 5); the start acknowledges the last segment; the next step makes no put) | today: a gap at 1, every segment put again (P8) |
+| `a_start_down_past_the_expiry_names_the_expiry` (both last segments carry delete markers and are older than `FBX_ARCHIVE_EXPIRY_DAYS`; refused, the message names expiry and the wipe) | a probe without the expiry rule names only a chain break |
+| `a_start_after_a_recorded_breach_is_refused` (row names a breach) | a start that ignores `archive_walk` |
 | `other_bytes_at_the_last_segment_is_an_integrity_breach` and `... at_the_one_before ...` | a probe that skips `get_checked`'s compare |
-| `the_background_walk_stops_the_writer_on_other_bytes_in_an_old_segment` (segment 3 of 500 replaced in an unlocked bucket; the start serves; the walk stops the writer; every route then answers 503 `integrity_breach`; the process has not exited) | without the walk nothing finds it |
-| `the_background_walk_counts_expired_segments_and_breaks_on_early_missing` (two segments missing, one past its deadline, one before) | a walk without the deadline rule |
+| `the_background_walk_records_a_breach_and_stops_the_writer` (locked bucket; segment 3 of 500 gets a delete marker and a new version with other bytes; the start serves; the walk writes the breach row and the writer stops; the next start is refused) | without the walk nothing finds it |
+| `the_background_walk_counts_expired_segments_and_breaks_on_early_missing` (two delete markers, one older than the expiry, one younger) | a walk without the expiry rule, or with the 1-day lock as the deadline |
+| `the_walk_stops_at_the_acknowledged_point` (the last segment defined, its put held off by a stopped MinIO; the walk ends clean before it) | a walk to the last defined row reports a breach |
+| `the_walk_is_incremental` (second walk after 100 more segments reads 100, from the row) | a walk from segment 1 each time |
 | `the_walk_takes_no_lease_and_writes_nothing` (trace: no `fbx_renew`, journal `n_tup_ins` unchanged) | a walk on the writer's connection |
 
 - **Wrong builds this must refuse:** a probe that trusts the last row without a get; a walk that
   pauses nothing on a breach; a walk on the writer's connection, which would hold up seals; a probe
-  that handles "both missing" by walking everything (the hang comes back on a wrong bucket).
-- **Migrations:** none. **IAM:** none (gets already allowed: `main.tf:107-110`;
+  that handles "both missing" by walking everything (the hang comes back on a wrong bucket); a walk
+  past the acknowledged point; a breach kept only in memory.
+- **Migrations:** one: `archive_walk` and `fbx_note_walk`, applied by `install` as the other
+  journal functions are. **IAM:** none (gets already allowed: `main.tf:107-110`;
   `deploy/minio/journal-policy.json`).
-- **Rollout on the live pilot:** a normal image deploy. Today's journal and bucket are adopted as
-  they are: the probe reads only the last two keys. The first walk after it runs for about 30 min
+- **Rollout on the live pilot:** an image deploy and the migration. Today's journal and bucket
+  are adopted as they are: the probe reads only the last two keys; `archive_walk` starts empty. The first walk after it runs for about 30 min
   in the background on today's journal (P3), while the exchange serves. If the W10 wipe (plan
   1zb, PR #229, fact 40) comes first, it walks a new journal. Either order works. **Deploy this
   slice, or the W10 wipe, before 2026-11-30 00:00Z** (P8), and do not restart today's journal
   after that until one of them is in.
-- **Owner decisions:** 1, 2 and 3 (section 6).
+- **Owner decisions:** 1, 3, 8 and 9 (section 6).
 
 ### Slice 2: 503 `starting` from bind (tier B, 2 rounds)
 
@@ -245,9 +289,11 @@ says how it goes red without its slice's code.
   README Verify rows.
 - **What changes:** the smoke and W8 read `START_BOUND` from `crates/fbx-budget/src/lib.rs` with the
   same `sed` W8 already uses for `RECORDS_OUTAGE` (`pilot-rollout.sh:200-202`). They wait up to
-  `START_BOUND` after the restart. Before 200, only a refused connection or 503 `starting` is
-  "starting". Anything else, or no 200 within the bound, fails. W8 notes the seconds from the
-  container's `StartedAt` to the first 200.
+  `START_BOUND` after the restart. Before the hand-over, only a refused connection or 503
+  `starting` is "starting". After it, `/v1/markets` can still answer 503 `resuming` or
+  `records_unavailable` while missed times are journaled (`http.rs:4436-4449`); those are retried
+  inside the same bound. Anything else, or no 200 within the bound, fails. W8 notes the seconds
+  from the container's `StartedAt` to the first 200.
 - **Checks:**
 
 | Check | Red how |
@@ -255,9 +301,14 @@ says how it goes red without its slice's code.
 | `w8_fails_a_start_slower_than_the_start_bound` (selftest: a fake host answers 503 `starting` past the bound) | today W8 waits 300 s from its own clock |
 | `w8_fails_any_other_503_while_starting` (fake answers 503 `clock`) | today W8 retries any non-200 |
 | `the_smoke_reads_the_start_bound_from_the_budget` (selftest: budget without `START_BOUND` stops the smoke) | today the smoke's 120 s is a literal |
+| `the_binary_serves_within_the_start_bound_over_an_old_journal` (CI, the real binary on the test env: a journal seeded with 20,000 segments and one hour of tail after the last snapshot; container start to first `/v1/markets` 200 under `START_BOUND`) | today: `reconcile` alone is 138 s locally (P3) |
 
-- The CI start-time gate lives in slice 1's tests (`a_start_over_many_segments_serves_within_the_start_bound`). It
-  would have caught this: today it takes 138 s at 20,000 segments.
+- **The regression gate has two parts.** The deterministic one is slice 1's trace count
+  (`a_start_over_many_segments_reads_at_most_two`): it does not depend on runner speed. The timing
+  one is the binary check above: the real outcome, first 200. Its red depends on the runner (at
+  3 ms a segment, 20,000 segments would take 60 s), so slice 3 first measures the start today
+  and after slice 1 on the CI runner, records both numbers here, and only then sets
+  `START_BOUND` (owner decision 2). Both run in CI on every PR.
 
 ### Slice 4: format 2's confirmation check, bounded (tier A, up to 4 rounds)
 
@@ -265,14 +316,22 @@ says how it goes red without its slice's code.
   active chain, one `segment_row` statement each. Under format 2 every outcome segment gets one,
   about 7,250 an hour at a 0.5 s seal. The pilot moves to format 2 at the W10 relaunch (plan
   1zb), so this is the next linear walk. Statement time on the host: **unmeasured**.
-- **Change:** check only the confirmations after the restored snapshot's `confirmed.last`, the ones
-  replay read. Earlier ones are in the snapshot's verified state. One statement a page (join the
-  page to `segment`), not one a confirmation. The full check moves into the background walk.
+- **Change:** check only the confirmations whose record is after the snapshot's `covers.seq` (the
+  ones replay read; `kind_page` filters by record sequence). The snapshot holds no segment rows, so
+  the earlier ones are not "verified by the snapshot": they were checked by earlier starts, and the
+  walk checks them again. One statement a page (join the page to `segment`), not one a
+  confirmation. This changes a start rule of spec 1c (`specs/001c-record-format-2.md:39`: "the
+  writer checks each confirmation's `segment` and `last`... and refuses to start on a mismatch"),
+  so it needs a recorded amendment, owner decision 10.
+- **Also measured here:** `restore4`'s custody scan from launch (`restore4.rs:134-143`) and replay's
+  three reads per confirmation, on 20,000 confirmations. If either is over a tenth of
+  `START_BOUND`, this slice bounds it too.
 - **Checks:** `a_format_2_start_checks_only_confirmations_after_the_snapshot` (trace: statements
   for 2,000 confirmations before the snapshot do not grow it; red today: 2,000 statements);
   `a_confirmation_after_the_snapshot_that_names_another_last_refuses_the_start` (kept rule);
   `the_walk_finds_a_bad_confirmation_before_the_snapshot` (red without the walk part).
 - **Migrations / IAM:** none. **Rollout:** an image deploy; with the W10 relaunch or after it.
+  **Owner decision:** 10.
 
 ### Slice 5: the audit, faster and on demand (tier B, 2 rounds)
 
@@ -306,17 +365,30 @@ Draft 5 section 3, unchanged: `snapshot_records()` reads every `snapshot` record
    bucket and the database tail" as the tail check, with the run's body kept by the lock, the
    writer's order and the audit. **Recommended: yes.** The alternative is (c): linear, about 9 min
    a day.
-2. **The start target.** `START_BOUND` = 60 s from container start to the first 200, after any
-   uptime. It covers the lease wait (`LEASE_CONNECT_BOUND` 15 s), the clock wait and the probe.
-   **Recommended: 60 s.**
-3. **After a breach the process stays up** with 503 `integrity_breach`, instead of exiting into
-   restarts that would each serve until the walk finds it again. **Recommended: yes.**
+2. **The start target.** `START_BOUND` from container start to the first 200, after any uptime.
+   It covers the lease wait (`LEASE_CONNECT_BOUND` 15 s), the clock wait, the probe, the snapshot
+   and up to an hour of replay. The number is set after slice 3 measures it. **Recommended target:
+   60 s.**
+3. **A breach the walk finds is recorded**, the writer stops, and every later start refuses until
+   the on-call clears it (a recorded operator event, as spec 1 Records 3's breach handling).
+   **Recommended: yes.**
 4. **A new typed code `starting`**, apart from `resuming`. **Recommended: yes.**
 5. **Defer the archive mark** (slice 6) until before mainnet. **Recommended: defer.**
 6. **No change to the cut rule** for empty seals (option d). **Recommended: no change.**
 7. **Before 2026-11-30 00:00Z:** deploy slice 1 or run the W10 wipe, and avoid restarting today's
    journal after that date until one of them is in (P8). **Recommended: the W10 wipe first if
    slice 1 is not merged by 11-29.**
+8. **Under record format 2, trust the rows before the snapshot on database access control** until
+   the walk reaches them (section 2, "The limit of that argument"), with a weekly full
+   `check-archive`. The alternative keeps those rows proven before serving: a persisted, verified
+   checkpoint the restore reads up to (slice 6's mark, or the verifier's checkpoint journaled).
+   **Recommended: yes for certification; revisit with slice 6 before a mainnet journal.**
+9. **On the certification bucket, a segment missing past the bucket's 2-day expiry is "expired",
+   not a breach**, amending spec 1 Records 3 for certification only. The alternative removes the
+   lifecycle rule from the test bucket (an AWS write) so nothing expires while a journal lives.
+   **Recommended: the amendment; keep the lifecycle, which plan 1zb fact 41 relies on.**
+10. **Bound format 2's start check of confirmations** to those after the snapshot (slice 4),
+    amending spec 1c section 2; the walk keeps checking all of them. **Recommended: yes.**
 
 ## 7. What this does not cover
 
@@ -355,6 +427,9 @@ No tool replaces the probe. It uses code already in the repo.
 - D3, create-only puts (https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html):
   "For buckets with versioning enabled, if there's no current object version with the same name,
   or if the current object version is a delete marker, the write operation succeeds."
+- D5, expiry timing (https://docs.aws.amazon.com/AmazonS3/latest/userguide/lifecycle-configuration-examples.html):
+  a rule of 0 days means objects "are eligible for archival ... at midnight UTC following
+  creation", so lifecycle days count to a midnight UTC. The plan rounds up to the next 00:00 UTC.
 - D4, `PutObject`'s `x-amz-version-id` (https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutObject.html):
   "Amazon S3 automatically generates a unique version ID for the object being stored. Amazon S3
   returns this ID in the response." (slice 6 only.)
@@ -363,10 +438,14 @@ No tool replaces the probe. It uses code already in the repo.
 
 - P8 is predicted from the code and D2/D3, not run. Slice 1's expired-segment test proves the new
   behaviour; the old behaviour on a delete marker is not reproduced yet.
-- When segment 1's delete marker lands. AWS's exact timing of lifecycle actions was not quoted;
-  the plan assumes "about 2 days after 21:27:59Z on 11-27".
+- When segment 1's delete marker lands: by D5, no earlier than 2026-11-30 00:00Z; AWS may act
+  later than the eligible time.
 - Option (c)'s speed-up on live S3 (slice 5 measures it locally first).
-- Statement time on the host for slice 4.
+- Statement time on the host for slice 4. Replay after the snapshot also makes three paced reads
+  for each `segment_confirmed` it replays (`crates/fbx-server/src/replay.rs:596-640`): up to
+  about 21,750 statements just before an hourly snapshot at a 0.5 s seal. That is bounded by the
+  snapshot interval, not the journal's age, but its time on the host is unmeasured. Slice 4's
+  20,000-confirmation check measures it locally.
 - Slice 1's 20,000-segment test's seeding time in CI (the diagnosis seeded 26,000 in about 266 s
   of its 446 s run).
 
@@ -377,4 +456,20 @@ One row per check family, to be filled when the checks land: the command and its
 ## 12. Review
 
 Codex is out until 2026-11-29. One fresh read-only review agent read this plan and the code it
-cites. Its findings and the answers are below.
+cites. It found 11 problems; all are folded in above.
+
+| # | Finding | Severity | Answer |
+|---|---|---|---|
+| 1 | Under format 2, `restore4` reads rows before `covers` that the probe never proves | blocker | section 2 "The limit of that argument"; owner decision 8; slice 4 measures the scan |
+| 2 | The walk would call the in-flight segment a breach | blocker | the walk stops at the acknowledged point taken when it starts (4.2); `the_walk_stops_at_the_acknowledged_point` |
+| 3 | "Stay up with 503" conflicts with `serve()` exiting on `app.stopped()`, and a restart forgets the breach | major | the breach is persisted in `archive_walk`, the next start refuses, `serve()` unchanged (4.2) |
+| 4 | The API journal client cannot run `JournalDb` reads without the lease | major | a read-only reader type on its own connection (4.2, slice 1 files) |
+| 5 | A whole walk daily never finishes at 2,557-day retention | major | the walk is incremental from `archive_walk` (4.2); `the_walk_is_incremental` |
+| 6 | On certification, a journal down past 2 days fails the probe; "expired" used the 1-day lock; spec 1 calls any delete marker a breach | major | expiry from the lifecycle (`FBX_ARCHIVE_EXPIRY_DAYS`), named in the refusal; owner decision 9 |
+| 7 | `START_BOUND` had no derivation; the CI timing test on `reconcile` was a proxy that depends on runner speed | major | trace count is the deterministic red; the binary's first-200 time is the real outcome; the number comes after measurement (slice 3, decision 2) |
+| 8 | Slice 4 changes a spec 1c start rule without a decision, and its bound should be `covers.seq` | major | owner decision 10; the bound is `covers.seq` |
+| 9 | Tests named an "unlocked" bucket, where `get_checked` refuses everything | minor | the tests use the locked bucket, which still takes delete markers |
+| 10 | W8's "any other 503 fails" would fail a healthy `resuming` after the hand-over | minor | slice 3 retries `resuming` and `records_unavailable` after the hand-over |
+| 11 | P5 line numbers off; D5 rounding not quoted; 4.6 h at 11-30 even without P8 | minor | fixed in P5, P8, D5 |
+
+Codex's adversarial round is still owed when it is back (2026-11-29), before the owner reads this.
