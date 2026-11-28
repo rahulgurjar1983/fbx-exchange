@@ -361,9 +361,33 @@ regression gate for the incident:
   only) so the count is the start's alone.
 - The seeding time and the start time at 1,000, 5,000 and 20,000 segments are measured and
   recorded in the slice's review folder; CI runs 5,000.
-- Red: a build with `main`'s `reconcile` (the full walk at start) makes 5,000 gets.
+- Red: a build with `main`'s `reconcile` (the full walk at start) makes 5,001 segment gets at
+  the bucket and fails the read count. Its start took 43.3 s locally, under `START_BOUND`, so on
+  this runner the time bound alone would not turn it red; the read count does
+  (`plan1j-slice1-wrong-builds.txt`, wrong build W-p3-0: `first_200_ms=43308
+  segment_gets=5001`).
 
 Slice 3 keeps the smoke and W8 changes.
+
+### Production go-live conditions (review round 1, finding D)
+
+Slice 1 may serve certification as it is. Production does not go live until both of these
+exist, and they are conditions, not later items:
+
+1. **The periodic full check is live** (slice 5, `check-archive`, weekly by default). A start no
+   longer proves the segments behind the walk's mark again, so after a walk has passed a segment
+   only the full check finds a row or an object changed later (section 2, "The limit of that
+   argument").
+2. **A command clears a recorded breach**: journaled, lease-checked, with an operator record of
+   who cleared it and why. In production there is no wipe, so without it a recorded breach
+   refuses every start forever. In certification the exit is the plan 1x wipe, after the
+   owner's go (`docs/pilot-runbook.md`, "A recorded archive breach").
+
+**By design, during the first walk** after a start on a journal whose mark is behind (the
+first start after the migration, or after a recovery), the API serves public data for older
+segments (`published_page`) before the walk has compared them with the bucket. The start has
+proved the tail (4.1); the older rows are trusted on the database's access control until the walk
+reaches them, as section 2 says for format 2.
 
 ### Slice 3: the gates (tier B, 2 rounds)
 
