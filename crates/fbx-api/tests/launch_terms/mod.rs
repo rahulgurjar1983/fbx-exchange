@@ -851,18 +851,22 @@ async fn a_terms_file_listing_no_faucet_asset_answers_faucet_closed() {
     file["faucet_assets"] = json!([]);
     let mut l = launched(&file).await;
     let key = new_key(&l).await;
-    let before = l.x.records().await;
+    let before = l.x.records().await.len();
     let (status, answer) = claim(&mut l, &key, 1).await;
     assert_eq!(
         (status, answer["code"].as_str()),
         (409, Some("faucet_closed")),
         "{answer}"
     );
-    assert_eq!(
-        l.x.records().await,
-        before,
-        "a refused claim writes nothing"
+    let records = l.x.records().await;
+    assert!(
+        records[before..]
+            .iter()
+            .all(|r| matches!(r.body, Body::AccountOpened)),
+        "the route opens the account; the refused claim writes no credit or balance: {:?}",
+        &records[before..]
     );
+    assert_eq!(credited(&records, &key), vec![]);
 }
 
 fn house(records: &[Record], asset: Asset) -> Option<i128> {

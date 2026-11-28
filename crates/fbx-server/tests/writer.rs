@@ -3499,15 +3499,19 @@ async fn a_faucet_listing_usdt_pays_usdt_only_and_never_needs_the_btc_house() {
         "the USDT house is empty"
     );
     assert_eq!(writer.records().await.expect("records").len(), before);
-    for nonce in [1, 2] {
-        adjust(
-            &mut writer,
-            adjustment(Asset::Usdt, usdt_faucet(), AdjustReason::Gain, nonce),
-        )
-        .await
-        .expect("a USDT gain");
-    }
+    adjust(
+        &mut writer,
+        adjustment(Asset::Usdt, usdt_faucet(), AdjustReason::Gain, 1),
+    )
+    .await
+    .expect("a USDT gain");
     usdt_only_claim(&mut writer, A).await;
+    adjust(
+        &mut writer,
+        adjustment(Asset::Usdt, usdt_faucet(), AdjustReason::Gain, 2),
+    )
+    .await
+    .expect("a USDT gain");
     assert_eq!(
         handle(&mut writer, Request::Faucet(A, 0)).await,
         Reply::Rejected(Reject::FaucetUsed),
