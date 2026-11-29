@@ -279,6 +279,50 @@ def lost_cancel(t):
         b.fail(f"the cancel did not reach the exchange before its answer was lost: {seen}")
 
 
+STATUS_TEXTS = """
+(() => {
+  window.__statusTexts = [];
+  const line = document.getElementById("status");
+  new MutationObserver(() => window.__statusTexts.push(line.textContent)).observe(line, { subtree: true, childList: true, characterData: true });
+})()
+"""
+
+
+def lost_order_rate_limited(t):
+    page, stand = t.page, t.stand
+    b.settled(page)
+    page.evaluate(STATUS_TEXTS)
+    start = len(t.run.requests)
+    stand.rules = [(status_path, typed("stopped", "unknown", 2, "stopped")), (anything, lost(stand))]
+    b.place(page, "buy", "91000.00", "0.0001")
+    expect(pending_line(page)).to_contain_text("outcome unknown")
+    rate = {"left": 1}
+
+    def rate_limited_once(route):
+        if rate["left"]:
+            rate["left"] -= 1
+            route.fulfill(status=429, headers={"Retry-After": "2", "Cache-Control": "no-store"},
+                          json={"code": "rate", "message": "too many requests"})
+            return
+        route.continue_()
+
+    rate_limited_once.__name__ = "exchange_429"
+    stand.rules = [(order_posts, rate_limited_once)]
+    wait_for(page, "the resend after serving answered 429", lambda: rate["left"] == 0)
+    expect(pending_line(page)).to_contain_text("not confirmed yet")
+    expect(b.status_line(page)).to_contain_text("accepted as order")
+    expect(pending_line(page)).to_have_text("")
+    stand.clear()
+    sent = order_bodies(t, start)
+    if len(sent) < 3 or any(body != sent[0] for body in sent):
+        b.fail(f"an unknown order answered 429 on its resend was not resent on its client_id with the same terms: {sent}")
+    texts = page.evaluate("window.__statusTexts")
+    shown = [x for x in texts if "refused" in x or "rejected" in x]
+    if shown:
+        b.fail(f"an order whose outcome was unknown was shown as refused or rejected: {shown}")
+    expect(b.open_rows(page, "91000.00")).to_have_count(1)
+
+
 def backs_off(t):
     page, stand = t.page, t.stand
     b.settled(page)
@@ -381,6 +425,8 @@ def wakes(t):
     wait_for(other, "the second tab's order in flight to a process that never answers", lambda: len(hung) == 1)
     first_body = order_bodies(t, start)
     flip = time.monotonic()
+    if flip > limited + RATE_RETRY_AFTER_S - STATUS_POLL_S - DISPATCH_S:
+        b.fail(f"the set-up took {flip - limited:.2f} s after the 429, too long to test that its {RATE_RETRY_AFTER_S} s Retry-After is kept")
     stand.clear()
     second.clear()
     wait_for(page, "the first tab's order resent after serving", lambda: len(entries(stand, "POST", "/v1/orders", flip)) >= 1)
@@ -412,11 +458,6 @@ def wakes(t):
     early = [e for e in stand.log if trading_read(e[1], e[2]) and limited < e[0] < limited + RATE_RETRY_AFTER_S]
     if early:
         b.fail(f"the serving transition dropped a 429's Retry-After: {[(round(e[0] - limited, 2), e[2]) for e in early]}")
-    for route in hung:
-        try:
-            route.abort()
-        except Exception:
-            pass
     other.close()
 
 
@@ -432,6 +473,7 @@ CHECKS = [
     ("the_page_keeps_the_session_through_a_restart", keeps_session),
     ("an_order_whose_answer_is_lost_stays_pending_on_its_id", lost_order),
     ("a_cancel_whose_answer_is_lost_in_an_outage_is_not_sent_again", lost_cancel),
+    ("an_unknown_order_answered_429_on_its_resend_stays_pending_on_its_id", lost_order_rate_limited),
     ("the_page_backs_off_on_5xx_and_honours_retry_after", backs_off),
     ("a_serving_transition_wakes_a_pending_order", wakes),
 ]
