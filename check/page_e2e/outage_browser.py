@@ -296,25 +296,21 @@ def lost_order_rate_limited(t):
     stand.rules = [(status_path, typed("stopped", "unknown", 2, "stopped")), (anything, lost(stand))]
     b.place(page, "buy", "91000.00", "0.0001")
     expect(pending_line(page)).to_contain_text("outcome unknown")
-    rate = {"left": 1}
+    def rate_limited(route):
+        route.fulfill(status=429, headers={"Retry-After": "2", "Cache-Control": "no-store"},
+                      json={"code": "rate", "message": "too many requests"})
 
-    def rate_limited_once(route):
-        if rate["left"]:
-            rate["left"] -= 1
-            route.fulfill(status=429, headers={"Retry-After": "2", "Cache-Control": "no-store"},
-                          json={"code": "rate", "message": "too many requests"})
-            return
-        route.continue_()
-
-    rate_limited_once.__name__ = "exchange_429"
-    stand.rules = [(order_posts, rate_limited_once)]
-    wait_for(page, "the resend after serving answered 429", lambda: rate["left"] == 0)
+    rate_limited.__name__ = "exchange_429"
+    armed = time.monotonic()
+    stand.rules = [(order_posts, rate_limited)]
+    refused = lambda: [e for e in stand.since(armed) if e[3] == "exchange_429"]
+    wait_for(page, "three resends after serving answered 429", lambda: len(refused()) >= 3)
     expect(pending_line(page)).to_contain_text("not confirmed yet")
+    stand.clear()
     expect(b.status_line(page)).to_contain_text("accepted as order")
     expect(pending_line(page)).to_have_text("")
-    stand.clear()
     sent = order_bodies(t, start)
-    if len(sent) < 3 or any(body != sent[0] for body in sent):
+    if len(sent) < 5 or any(body != sent[0] for body in sent):
         b.fail(f"an unknown order answered 429 on its resend was not resent on its client_id with the same terms: {sent}")
     texts = page.evaluate("window.__statusTexts")
     shown = [x for x in texts if "refused" in x or "rejected" in x]
