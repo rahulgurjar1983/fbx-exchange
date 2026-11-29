@@ -10,6 +10,8 @@ import page_contrast as pc
 
 NEED = 3.0
 NAME = "FbatchEx"
+INLINE_PARTS = {"logo-ink": "text", "logo-buy": "buy", "logo-sell": "sell"}
+INLINE_ORDER = ["logo-ink", "logo-buy", "logo-sell", "logo-ink"]
 TAGS = {"svg", "title", "rect", "path"}
 ATTRIBUTES = {"xmlns", "viewBox", "width", "height", "role", "aria-label", "x", "y", "rx", "ry", "fill", "d"}
 VERSIONS = {
@@ -28,7 +30,7 @@ def local(tag):
     return tag.rsplit("}", 1)[-1]
 
 
-def outlines(name, text):
+def outlines(name, text, allowed=ATTRIBUTES):
     if re.search(r"<\?(?!xml\s)|<!", text):
         return [f"{name} has a processing instruction, doctype or entity"], None
     try:
@@ -44,8 +46,8 @@ def outlines(name, text):
             bad.append(f"{name}: has a <{tag}> element; only {sorted(TAGS)} are drawn")
         for attr, value in e.attrib.items():
             a = local(attr)
-            if a not in ATTRIBUTES:
-                bad.append(f"{name}: <{tag}> has a {a} attribute; only {sorted(ATTRIBUTES)} are allowed")
+            if a not in allowed:
+                bad.append(f"{name}: <{tag}> has a {a} attribute; only {sorted(allowed)} are allowed")
             if re.search(r"url\(|https?:|javascript:", value):
                 bad.append(f"{name}: <{tag}> {a} refers outside the file: {value}")
         if tag in ("rect", "path") and not re.fullmatch(r"#[0-9A-Fa-f]{6}", e.get("fill", "")):
@@ -91,7 +93,45 @@ def contrast(name, root, scheme_tokens):
     return bad, readings
 
 
-def check(texts, css):
+def drawn(root):
+    return [(local(e.tag), {k: v for k, v in e.attrib.items() if local(k) not in ("fill", "class")})
+            for e in root.iter() if local(e.tag) in ("rect", "path")]
+
+
+def header(index, logo_text, css):
+    found = re.findall(r"<svg\b.*?</svg>", index, re.S)
+    if len(found) != 1:
+        return [f"index.html has {len(found)} inline svg wordmarks, not 1"], ["index.html has no header wordmark to colour"]
+    bad, root = outlines("index.html's wordmark", found[0].replace(' class="', ' fill="#000000" class="'), ATTRIBUTES | {"class"})
+    if re.search(r"<img\b", index):
+        bad.append("index.html has an <img>, which the second factor screen refuses (browser.py main_flow)")
+    if root is None:
+        return bad, ["index.html's wordmark could not be read"]
+    for e in root.iter():
+        if "class" in e.attrib and local(e.tag) not in ("rect", "path", "svg"):
+            bad.append(f"index.html's wordmark: <{local(e.tag)}> has a class")
+    classes = [e.get("class") for e in root.iter() if local(e.tag) in ("rect", "path")]
+    l2 = []
+    if classes != INLINE_ORDER:
+        l2.append(f"index.html's wordmark parts are classed {classes}, not {INLINE_ORDER}")
+    try:
+        logo = ET.fromstring(logo_text) if logo_text else None
+    except ET.ParseError:
+        logo = None
+    if logo is None or drawn(root) != drawn(logo) or root.get("viewBox") != logo.get("viewBox"):
+        bad.append("index.html's wordmark is not drawn with logo.svg's viewBox and outlines")
+    rules = {}
+    for context, selector, decls in pc.rules(css):
+        if not context:
+            rules.setdefault(selector, {}).update(dict(decls))
+    for cls, token in INLINE_PARTS.items():
+        got = rules.get(f".{cls}", {}).get("fill")
+        if got != f"var(--color-{token})":
+            l2.append(f"app.css fills .{cls} with {got!r}, not var(--color-{token})")
+    return bad, l2
+
+
+def check(texts, css, index=None):
     scheme_tokens, problems = pc.schemes(css)
     l1, l2, readings = [], list(problems), []
     for name in VERSIONS:
@@ -105,6 +145,10 @@ def check(texts, css):
             bad, got = contrast(name, root, scheme_tokens)
             l2 += bad
             readings += got
+    if index is not None:
+        bad, colours = header(index, texts.get("logo.svg"), css)
+        l1 += bad
+        l2 += colours
     return {"L1": l1, "L2": l2, "readings": readings}
 
 
@@ -113,7 +157,7 @@ NAMES = {"L1": "logo_svgs_are_outlines_with_no_external_reference", "L2": "logo_
 
 def main():
     texts = {n: (SITE / n).read_text() for n in VERSIONS if (SITE / n).is_file()}
-    result = check(texts, (SITE / "app.css").read_text())
+    result = check(texts, (SITE / "app.css").read_text(), (SITE / "index.html").read_text())
     failed = False
     for key, name in NAMES.items():
         if result[key]:
