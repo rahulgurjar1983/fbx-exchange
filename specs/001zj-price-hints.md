@@ -1,6 +1,6 @@
 # Plan 1zj: the order form shows the reference price, the prices accepted now and the balance
 
-Status: draft plan, 2026-11-29. Risk tier B: one read-only addition to a public route and the
+Status: draft plan, 2026-11-29; Codex round 1 changes sections 4.1, 4.2, 5 and 6. Risk tier B: one read-only addition to a public route and the
 page's order form; the engine's rule does not change. Source: the pilot's first real use,
 `~/claude/fbx-next/pilot-guide/first-use-findings-20261129.md`, finding 1, and issue #213 item 3
 ("no market price shown").
@@ -55,7 +55,7 @@ one step, `fbx_budget::TICK`, old):
 
 | Field | Value |
 | --- | --- |
-| `reference` | `{price, time}`: the reference price the engine would use for a place now (spec 1 rule 3, `reference` in `crates/fbx-api/src/reference.rs`), in USDT per BTC as a decimal string, and the time it is from (the last clear's time, or the feed quote's own time) as RFC 3339 UTC with 6 decimal places; `null` when the exchange has none |
+| `reference` | `{price, time}`: the public reference price (section 4.1): spec 1 rule 3 (`reference` in `crates/fbx-api/src/reference.rs`) applied to the newest clear whose outcome is public, else the feed quote; in USDT per BTC as a decimal string, and the time it is from (that clear's time, or the feed quote's own time) as RFC 3339 UTC with 6 decimal places; `null` when there is none |
 | `collar_percent` | the collar in force (`Engine::config().collar`) in percent, a decimal string: `"10"` |
 | `accepted` | `{buy_max, sell_min}`: the highest buy price and the lowest sell price the collar accepts at that reference, decimal strings; `null` when there is no reference |
 
@@ -77,6 +77,40 @@ shows, as section 5 says.
 `reference_at` in `reference.rs` returns the price with its time; `reference` becomes
 `reference_at(..).map(|(price, _)| price)`, so the rule stays in one place.
 
+### 4.1 Only public state is served (spec 1 rule 13; Codex round 1, finding 1)
+
+A clearing price is public only once its outcome is: spec 1 says replies and public outcome
+data wait for the bucket copy (Records 3, rule 13), and record format 2 makes an outcome public
+by its segment's `segment_confirmed` (format 2 section 2; `Writer::published` serves exactly
+those). The writer's `last_clear` moves when the outcome commits, before either, so the first
+build let an unsigned caller read a clearing price that rule 13 still withheld (with the
+archive paused, for as long as it stays paused).
+
+The served band now comes from `Service::public_reference_at`: rule 3 (`reference_at`) applied
+to the newest clear whose outcome is public, else the feed quote (an outside price, public by
+its nature; rule 3 lets the reference fall back to it). An outcome at position `p` is public
+when the bucket has acknowledged `p` (`Writer::acknowledged`) and no outcome at or before `p`
+waits for a confirmation (`Writer::confirmed().1` is none or after `p`; it is always none under
+format 1, where the bucket copy alone makes it public). The service keeps each clear with its
+outcome's position (`Settled::outcome`) in a short queue, pruned to the newest public one at
+each new clear; after a restart the last clear enters with the journal's head as its position,
+which is never earlier than its outcome, so it is never shown early. The public routes that
+serve outcomes (spec 1 part 2 `batches` and `trades`) are not built yet; when they are, they use
+the same gate, and the band follows them.
+
+Consequence, stated on the page: in the gap between an outcome's commit and its confirmation,
+the engine enforces the band of the new clear while `/v1/markets` still serves the last public
+one. The page therefore words every band line "as last published" (section 5), treats its own
+check as a warning, never a block (section 5), and the server stays the authority. The
+engine's rule does not change.
+
+### 4.2 Never cached (Codex round 1, finding 4)
+
+Every `/v1/markets` answer, a refusal included, carries `Cache-Control: no-store`, signed or
+not. Before, only an answer to a request with a cookie or an API key did (`no_store` in
+`http.rs`), so a shared cache could keep an old band and serve it as current. The route stays
+public: the owner decided on 2026-11-29 that all public data is available without a sign-in.
+
 ## 5. The page
 
 On the Trading screen, next to the order form, a price panel (`aria-label` as named; no label
@@ -84,34 +118,60 @@ holds "price", "size" or "side", so the form's own fields keep one label each):
 
 | Line | Words |
 | --- | --- |
-| `Reference` | "Reference price: 100000.00 USDT, from 07:01:02 UTC." or, with none, "Reference price: none now; orders are refused until the exchange has one." |
-| `Accepted now` | for a sell: "Lowest sell price accepted now: 90000.00 USDT."; for a buy: "Highest buy price accepted now: 110000.00 USDT."; with no reference: "No price is accepted now." |
-| `Available to spend` | for a buy: "Available: 9989.996000 USDT. At 95000.00 USDT you can buy at most 0.1051 BTC." (`⌊(usdt_available − taker fee) / price⌋` lots, at most `max_lots`); with no valid price typed: "Available: 9989.996000 USDT. Type a price to see the most you can buy."; for a sell: "Available: 0.10010000 BTC. You can sell at most 0.1001 BTC." |
-| `Order note` | a buy below `sell_min`: "No sell can match this price now: the lowest sell price accepted now is 90000.00 USDT."; a sell above `buy_max`: "No buy can match this price now: the highest buy price accepted now is 110000.00 USDT."; otherwise empty |
+| `Reference` | "Reference price: 100000.00 USDT, from 07:01:02 UTC, as last published." or, with none, "Reference price: none published; the exchange refuses orders while it has none." |
+| `Accepted now` | for a sell: "Lowest sell price accepted at the last published reference: 90000.00 USDT."; for a buy: "Highest buy price accepted at the last published reference: 110000.00 USDT."; with no reference: "No accepted prices are published." |
+| `Available to spend` | for a buy: "Available: 9989.996000 USDT. At 95000.00 USDT you can buy at most 0.1051 BTC." (the most lots, below); with no valid price typed: "Available: 9989.996000 USDT. Type a price to see the most you can buy."; for a sell at a typed price: "Available: 0.10010000 BTC. At 95000.00 USDT you can sell at most 0.1001 BTC."; for a sell with no price typed: "Available: 0.10010000 BTC. You can sell at most 0.1001 BTC." when the market has no value limit, else "Available: 0.10010000 BTC. Type a price to see the most you can sell."; a typed price outside the market's price limits: "Available: …. 200000000.00 USDT is outside the market's allowed range, 0.01 to 100000000.00 USDT." |
+| `Order note` | a buy below `sell_min`: "No sell can match this price now: the lowest sell price accepted at the last published reference is 90000.00 USDT."; a sell above `buy_max`: "No buy can match this price now: the highest buy price accepted at the last published reference is 110000.00 USDT."; otherwise empty |
+
+"As last published": `/v1/markets` serves only public state (section 4.1), so in a clear's
+confirmation gap the engine may enforce a newer band than the page shows. Every band sentence
+names the last published reference, and nothing the page computes blocks an order.
+
+**The most lots** (Codex round 1, finding 3) is the least of every limit the engine
+applies to a place, in exact `BigInt` integers: the balance (a buy:
+`⌊(usdt_available − taker fee) / price⌋`; a sell: `⌊btc_available / 10,000⌋` satoshis per lot),
+`max_lots`, and the value limit `⌊limits.cost.max × 10⁶ / price⌋` (the engine's `max_value`:
+`price × lots`, in micro-USDT, `ValueTooLarge` above it; no limit when `cost.max` is null). A
+price below `limits.price.min` or above `limits.price.max` (the engine's `PriceRange`) has no
+most lots: the line names the range instead.
 
 The panel follows the side, price and size as they are typed. The page reads `GET /v1/markets` in
 each refresh beside the balance (no more often than today's reads); a markets read that is not 200
 leaves the panel saying "Prices not current." and changes nothing else, a network error
 included. A balance read that fails drops the page's balance: the panel leaves the balance line
-empty and the page sends with no funds check, so an old balance never blocks an order.
+empty and the page sends with no funds check, so an old balance never stops an order.
 
-**Before sending** (after the existing amount checks, in the engine's order: band, then funds),
-the page shows, and sends nothing:
+**Before sending** (after the existing amount checks, in the engine's order: price range, value,
+band, then funds), the page **warns** and offers a second action (Codex round 1, finding
+2); it sends nothing until the trader chooses:
 
-- a sell below `sell_min`: "not sent: the price is too far from the reference; the lowest sell
-  price accepted now is 90000.00 USDT";
-- a buy above `buy_max`: "not sent: the price is too far from the reference; the highest buy
-  price accepted now is 110000.00 USDT";
-- a size over the balance: "not sent: not enough balance; you can sell at most 0.1001 BTC now" or
-  "not sent: not enough balance; at 100000.00 USDT you can buy at most 0.0998 BTC now".
+- a price outside the limits: "not sent yet: the price is outside the market's allowed range,
+  0.01 to 100000000.00 USDT. Send anyway to let the exchange decide.";
+- a size over the value limit: "not sent yet: the order's value (price times size) is above the
+  market's limit; at 100000.00 USDT the most is 0.0005 BTC. Send anyway to let the exchange
+  decide.";
+- a sell below `sell_min`: "not sent yet: the price is too far from the reference; the lowest
+  sell price accepted at the last published reference is 90000.00 USDT. Send anyway to let the
+  exchange decide." (a buy above `buy_max` the same, with the highest buy price);
+- a size over the balance: "not sent yet: not enough balance; you can sell at most 0.1001 BTC by
+  your last balance read. Send anyway to let the exchange decide." (a buy: "at 100000.00 USDT
+  you can buy at most 0.0998 BTC by your last balance read").
 
-The sentence after "not sent: " is the one a refusal shows after "rejected: ": a server `collar`
-refusal reads the markets again first and shows "rejected: the price is too far from the
-reference; the lowest sell price accepted now is …" with the fresh edge; `funds` shows
-"rejected: not enough balance; …" the same way. The server stays the authority: a band or balance
-that moved since the page's last read is refused by the server and shown so. With no reference
-the page sends (the server answers `no_reference`, shown as today). A low buy or a high sell is
-sent with its note: the engine accepts it by design.
+Beside the warning, a button "Send anyway" sends the order exactly as typed when the warning
+was shown: one new client id drawn then, as for any order, with the same "wait for your last
+order's answer" and "outcome unknown" handling, and only in the session that showed it. The
+server's answer then shows as today: "accepted as order …", or "rejected: " with the refusal's
+sentence (`collar` reads the markets again first and adds the edge, `funds` reads the balance
+again and adds the most lots). Changing the side, price or size clears the warning.
+
+**Freshness.** A warning needs fresh data: the band only from a markets read under
+`BALANCE_FRESH_MS` (the page's existing 10 s bound, which the withdrawal form already uses for
+its balance) and the balance only from a balance read under the same bound. Older data gives
+no warning and the order is sent straight away: an old read is no evidence against an order,
+and the server decides. No new timing literal: the bound is the page's named constant.
+
+With no reference the page sends (the server answers `no_reference`, shown as today). A low buy
+or a high sell is sent with its note: the engine accepts it by design.
 
 The refusal sentences (`REJECTS`) do not change; `collar` and `funds` gain the edge after them
 on the order form only. The history keeps the bare sentence.
@@ -127,6 +187,9 @@ Rust, `crates/fbx-api/tests/http.rs` and `crates/fbx-api/tests/reference.rs`:
 | A3 | `the_prices_markets_accepts_now_are_the_engines_own_edges`: a buy at `buy_max` accepted and one tick above refused `collar`; a sell at `sell_min` accepted and one tick below refused `collar` | `accepted` is absent |
 | A4 | `reference_at_names_the_time_its_price_is_from`: a clear under 10 minutes old gives the clear's time; otherwise a usable quote gives the quote's time; otherwise none | `reference_at` does not exist |
 | A5 | `the_collars_accepted_prices_are_the_engines_own_edges` (`crates/fbx-core/tests/engine.rs`): for collars of 10%, 3.33%, 0.01%, 100% and 150% and references down to 1 tick, the engine accepts an order at each edge (`Reply::Accepted`) and refuses a tick outside; for the 150% collar `accepted` is none and the engine refuses every sell | first build: `accepted` gave a lowest sell price of 0 for a collar over 100% |
+| A6 | `markets_serves_a_clear_only_once_its_outcome_is_confirmed` (format 2): a feed mid of 100000.00; a buy and a sell at 101000.00 rest; the archive is cut; the seal clears them at 101000.00 and the outcome commits; `/v1/markets` still serves the feed's 100000.00 with its time and its band; the archive mends, the segment is confirmed, and `/v1/markets` serves 101000.00 at the outcome record's time with its band `{111100, 90900}` | the band was the writer's `last_clear`, which moves at commit |
+| A7 | `markets_serves_a_clear_only_once_the_bucket_has_its_outcome` (format 1): the same, with the bucket copy as the gate | as A6 |
+| A8 | `every_markets_answer_is_no_store_without_credentials`: an unsigned `GET /v1/markets` answered 200 and, once the writer stops, 503 `stopped`; each carries exactly one `Cache-Control: no-store` | `no-store` was set only for a request with a cookie or a key |
 
 Browser, `check/page_e2e/browser.py` stage `price_hints`, against the real stack (feed mid
 100000.00, so `buy_max` 110000.00, `sell_min` 90000.00):
@@ -135,12 +198,18 @@ Browser, `check/page_e2e/browser.py` stage `price_hints`, against the real stack
 | --- | --- |
 | P1 | the panel shows the reference and its time, read from `/v1/markets` |
 | P2 | the accepted line follows the side: sell shows the lowest sell price, buy the highest buy price |
-| P3 | a sell at 89999.99 and a buy at 110000.01 show the "not sent" band sentence and send no `POST /v1/orders` |
-| P4 | a sell of 1 BTC shows "not sent: not enough balance; you can sell at most … BTC now" and sends nothing |
+| P3 | a sell at 89999.99 and a buy at 110000.01 show the "not sent yet" band warning with a "Send anyway" button and send no `POST /v1/orders` |
+| P4 | a sell of 1 BTC shows "not sent yet: not enough balance; you can sell at most … BTC by your last balance read" with "Send anyway" and sends nothing |
 | P5 | after a resting buy reserves USDT, "Available" equals the page's own `USDT available` (reserves excluded) and the most it can buy is `⌊(available − fee) / price⌋` lots |
 | P6 | a buy at 1.00 shows "No sell can match this price now …" and is sent and accepted; a sell at 120000.00 shows "No buy can match this price now …" and is sent and accepted |
-| P7 | with a markets answer altered to a stale band, a sell at 89999.99 is sent, refused `collar` by the server, and shown with the fresh edge |
-| P8 | a markets answer with no reference shows the "none now" and "No price is accepted now" lines |
+| P7 | with a markets answer altered to a stale too-wide band, a sell at 89999.99 is sent with no warning, refused `collar` by the server, and shown with the fresh edge |
+| P8 | a markets answer with no reference shows the "none published" and "No accepted prices are published" lines |
+| P9 | `send_anyway_lets_the_server_accept`: with a markets answer altered to a stale too-narrow band (`sell_min` 99000.00), a sell at 95000.00 warns; "Send anyway" sends it once, unchanged, and the server accepts it ("accepted as order") |
+| P10 | `send_anyway_shows_the_servers_refusal`: with the real band, a sell at 89999.99 warns; "Send anyway" sends it once and the page shows "rejected: the price is too far from the reference; the lowest sell price accepted at the last published reference is 90000.00 USDT" |
+| P11 | `the_most_lots_keeps_to_the_value_limit_on_both_sides`: with `limits.cost.max` altered to 50 USDT, at 100000.00 the panel says at most 0.0005 BTC for a buy and for a sell; 0.0005 BTC is sent with no warning and 0.0006 BTC warns `value_too_large`'s sentence, each side |
+| P12 | `a_price_outside_the_limits_warns_with_the_range`: with `limits.price` altered to 1000.00 to 200000.00, a buy at 999.99 names the range in the panel and warns with it; 1000.00 does not |
+| P13 | `a_failed_balance_read_stops_no_order`: with `/v1/balance` answering 500, the balance line empties and a sell of 1 BTC is sent with no funds warning (the server refuses `funds`) |
+| P14 | `a_markets_network_error_says_prices_not_current`: with `/v1/markets` aborted, the panel says "Prices not current." and a sell at 89999.99 is sent with no band warning (the server refuses `collar`) |
 
 `lost_places` keeps its "lost place rejected for funds" case: the page now refuses that 0.2 BTC
 buy itself (proved there first, with no request), so the case shows the server's own refusal
@@ -152,7 +221,10 @@ refusals, the lost places and `price_hints`; the full run (CI) runs them all.
 Wrong builds (each must turn a check red; output in
 `~/claude/fbx-next/design-review-2026-11-18/price-hints-wrong-builds.txt`): the range shown for
 the wrong side (P2), a pre-check that lets a too-low sell through (P3), and an available balance
-that adds the reserved funds (P5).
+that adds the reserved funds (P5); Codex round 1: a "Send anyway" that sends nothing (P9), a most
+lots without the value limit (P11). The late balance read after a sign-out (a funds refusal's
+read answered once the next session has started) has no browser check yet: Playwright's sync
+routes cannot hold one answer while the page signs out; State/Next names it.
 
 ## 7. Out of scope
 
@@ -163,5 +235,5 @@ best bid and ask, last trades and the next seal (spec 1h phase 3, spec 1r).
 
 | What | Command | Expected |
 | --- | --- | --- |
-| A1-A4 | `cargo test -p fbx-api --locked --test http markets_ the_prices_markets && cargo test -p fbx-api --locked --test reference` (with the test env) | exit 0 |
-| P1-P8 | `python3 -I check/page_e2e.py order-check` | every line `PASS` |
+| A1-A4, A6-A8 | `cargo test -p fbx-api --locked --test http markets_ the_prices_markets every_markets_answer && cargo test -p fbx-api --locked --test reference` (with the test env) | exit 0 |
+| P1-P14 | `python3 -I check/page_e2e.py order-check` | every line `PASS` |
