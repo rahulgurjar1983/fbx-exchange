@@ -79,14 +79,15 @@ shows, as section 5 says.
 
 ## 5. The page
 
-On the Trading screen, next to the order form, a price panel (`aria-label` as named):
+On the Trading screen, next to the order form, a price panel (`aria-label` as named; no label
+holds "price", "size" or "side", so the form's own fields keep one label each):
 
 | Line | Words |
 | --- | --- |
-| `Reference price` | "Reference price: 100000.00 USDT, from 07:01:02 UTC." or, with none, "Reference price: none now; orders are refused until the exchange has one." |
-| `Prices accepted now` | for a sell: "Lowest sell price accepted now: 90000.00 USDT."; for a buy: "Highest buy price accepted now: 110000.00 USDT."; with no reference: "No price is accepted now." |
+| `Reference` | "Reference price: 100000.00 USDT, from 07:01:02 UTC." or, with none, "Reference price: none now; orders are refused until the exchange has one." |
+| `Accepted now` | for a sell: "Lowest sell price accepted now: 90000.00 USDT."; for a buy: "Highest buy price accepted now: 110000.00 USDT."; with no reference: "No price is accepted now." |
 | `Available to spend` | for a buy: "Available: 9989.996000 USDT. At 95000.00 USDT you can buy at most 0.1051 BTC." (`⌊(usdt_available − taker fee) / price⌋` lots, at most `max_lots`); with no valid price typed: "Available: 9989.996000 USDT. Type a price to see the most you can buy."; for a sell: "Available: 0.10010000 BTC. You can sell at most 0.1001 BTC." |
-| `Price note` | a buy below `sell_min`: "No sell can match this price now: the lowest sell price accepted now is 90000.00 USDT."; a sell above `buy_max`: "No buy can match this price now: the highest buy price accepted now is 110000.00 USDT."; otherwise empty |
+| `Order note` | a buy below `sell_min`: "No sell can match this price now: the lowest sell price accepted now is 90000.00 USDT."; a sell above `buy_max`: "No buy can match this price now: the highest buy price accepted now is 110000.00 USDT."; otherwise empty |
 
 The panel follows the side, price and size as they are typed. The page reads `GET /v1/markets` in
 each refresh beside the balance (no more often than today's reads); a markets read that is not 200
