@@ -51,9 +51,11 @@ pub const START_BOUND: Duration = ms(60_000);
 /// A target, the failure bound of the measurement C4m; plan 1zg slice 4 asserts it through
 /// Caddy (owner decision 4, open).
 pub const TAKEOVER_BOUND: Duration = ms(25_000);
-/// From a standby's take to its API journal and key store connections open, the key store's
-/// schema installed and the archive checks asked again beside them (plan 1zg section 5.1): half
-/// the shortest lease, so the writer's first renewal still comes inside the lease it took.
+/// From a standby's take to its connections after the take open (plan 1zg section 5.1).
+///
+/// It holds the API journal and key store connections, the key store's schema install and the
+/// archive checks asked again beside them: half the shortest lease, so the writer's first
+/// renewal still comes inside the lease it took.
 pub const TAKEOVER_CONNECT_BOUND: Duration = ms(7_500);
 /// The server loop's step.
 pub const TICK: Duration = ms(50);
