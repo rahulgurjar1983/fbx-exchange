@@ -156,6 +156,18 @@ fn head(records: &[Record]) -> Checkpoint {
     Checkpoint::new(last.position, last.hash().expect("hash"))
 }
 
+fn trusted_now() -> UtcMicros {
+    UtcMicros::new(
+        u64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("after 1970")
+                .as_micros(),
+        )
+        .expect("a time in range"),
+    )
+}
+
 #[tokio::test]
 async fn a_segment_is_created_once_with_its_sha256_checksum() {
     let w = world().await;
@@ -517,7 +529,7 @@ async fn the_acknowledged_records_are_the_unbroken_run_in_the_bucket() {
     let r = records(25);
     let mut db = w.writer("a", Duration::from_secs(30)).await;
     let store = w.store();
-    let mut archiver = Archiver::reconcile(&mut db, &store)
+    let mut archiver = Archiver::reconcile(&mut db, &store, trusted_now())
         .await
         .expect("reconcile");
     assert_eq!(archiver.acknowledged(), None);
@@ -549,7 +561,7 @@ async fn a_crash_between_defining_and_uploading_loses_nothing_and_forks_nothing(
     let r = records(20);
     let store = w.store();
     let mut a = w.writer("a", SHORT).await;
-    let mut archiver = Archiver::reconcile(&mut a, &store)
+    let mut archiver = Archiver::reconcile(&mut a, &store, trusted_now())
         .await
         .expect("reconcile");
     a.append(&r[..10]).await.expect("append");
@@ -571,7 +583,7 @@ async fn a_crash_between_defining_and_uploading_loses_nothing_and_forks_nothing(
     )]
     tokio::time::sleep(PAST_SHORT).await;
     let mut b = w.writer("b", Duration::from_secs(30)).await;
-    let mut taken = Archiver::reconcile(&mut b, &store)
+    let mut taken = Archiver::reconcile(&mut b, &store, trusted_now())
         .await
         .expect("reconcile");
     assert_eq!(taken.acknowledged(), Some(head(&r[..10])));
@@ -609,7 +621,7 @@ async fn reconcile_refuses_matching_segment_with_weak_retention() {
         .send()
         .await
         .expect("weak object");
-    let error = Archiver::reconcile(&mut db, &w.store())
+    let error = Archiver::reconcile(&mut db, &w.store(), trusted_now())
         .await
         .expect_err("weak retention");
     assert!(error.is_integrity_breach(), "{error}");
@@ -630,7 +642,7 @@ async fn reconcile_refuses_a_bucket_whose_object_differs_from_its_defined_segmen
         .send()
         .await
         .expect("a stray object at the segment's key");
-    let err = Archiver::reconcile(&mut a, &store)
+    let err = Archiver::reconcile(&mut a, &store, trusted_now())
         .await
         .expect_err("the bucket's object is not the defined segment");
     assert!(err.is_integrity_breach(), "{err}");
@@ -666,7 +678,7 @@ async fn a_backlog_across_a_recovery_is_archived_one_generation_per_segment() {
     }
     let store = w.store();
     let mut db = w.writer("a", Duration::from_secs(30)).await;
-    let mut archiver = Archiver::reconcile(&mut db, &store)
+    let mut archiver = Archiver::reconcile(&mut db, &store, trusted_now())
         .await
         .expect("reconcile");
     db.append(&g1).await.expect("append");

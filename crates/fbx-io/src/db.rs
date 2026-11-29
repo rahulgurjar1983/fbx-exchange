@@ -33,7 +33,7 @@ fn interval(d: Duration) -> String {
 
 pub use fbx_budget::BLOCKER_GRACE;
 
-async fn bounded<T>(
+pub(crate) async fn bounded<T>(
     bound: Duration,
     work: impl Future<Output = Result<T, IoError>>,
 ) -> Result<T, IoError> {
@@ -140,12 +140,13 @@ pub async fn install(admin: &mut Client, role: &str, password: &str) -> Result<(
                     format('COMMENT ON ROLE %I IS %L', $1::text, $5::text),
                     format('ALTER ROLE %I SET transaction_timeout = %L', $1::text, $3::text),
                     format('GRANT CONNECT ON DATABASE %I TO %I', current_database(), $1::text),
-                    format('GRANT SELECT ON public.journal, public.segment TO %I', $1::text),
+                    format('GRANT SELECT ON public.journal, public.segment, public.archive_walk TO %I', $1::text),
                     format('GRANT EXECUTE ON FUNCTION public.fbx_acquire(text, bigint), \
                             public.fbx_renew(bigint, bigint), public.fbx_release(bigint), \
                             public.fbx_append(bigint, text[]), \
                             public.fbx_define_segment(bigint, bigint, bigint), \
-                            public.fbx_custody_lease(bigint, uuid, boolean) TO %I', $1::text)",
+                            public.fbx_custody_lease(bigint, uuid, boolean), \
+                            public.fbx_note_walk(bigint, bigint, bytea, bigint, bytea, text) TO %I', $1::text)",
             &[
                 &role,
                 &password,
@@ -613,32 +614,11 @@ impl JournalDb {
     ///
     /// # Errors
     ///
-    /// Fails on a database error, or if the rows no longer give the defined last number and
-    /// end hash.
+    /// Fails on a database error, or if the rows no longer give the defined generation, last
+    /// number and end hash.
     pub async fn segment(&self, first: u64) -> Result<Option<Segment>, IoError> {
         self.statement();
-        bounded(self.bounds.statement, async {
-            let Some(row) = self
-                .client
-                .query_opt(
-                    "SELECT last, end_hash FROM segment WHERE first = $1",
-                    &[&seq_param(first)?],
-                )
-                .await?
-            else {
-                return Ok(None);
-            };
-            let last = seq_value(row.get(0))?;
-            let segment = build(&self.client, first, last).await?;
-            let end_hash: &[u8] = row.get(1);
-            if segment.last() != last || segment.end_hash().as_bytes().as_slice() != end_hash {
-                return Err(IoError::chain_break(format!(
-                    "segment {first} no longer matches its rows"
-                )));
-            }
-            Ok(Some(segment))
-        })
-        .await
+        bounded(self.bounds.statement, segment_at(&self.client, first)).await
     }
 
     /// The last record from `first` that fits in one bounded segment of its generation.
@@ -914,20 +894,7 @@ impl JournalDb {
     /// Fails on a database error.
     pub async fn segments_page(&self, first: u64) -> Result<Vec<SegmentKey>, IoError> {
         self.statement();
-        let limit = i64::try_from(fbx_budget::REPLAY_CHUNK)
-            .map_err(|_e| IoError::invalid("a page past i64::MAX"))?;
-        bounded(self.bounds.statement, async {
-            self.client
-                .query(
-                    "SELECT generation, first FROM segment WHERE first >= $1 ORDER BY first LIMIT $2",
-                    &[&seq_param(first)?, &limit],
-                )
-                .await?
-                .iter()
-                .map(|r| Ok(SegmentKey::new(generation(r.get(0))?, seq_value(r.get(1))?)))
-                .collect()
-        })
-        .await
+        bounded(self.bounds.statement, segment_page(&self.client, first)).await
     }
 
     /// The generation and last record of the defined segment whose first record is `first`.
@@ -946,6 +913,97 @@ impl JournalDb {
                 .await?
                 .map(|r| Ok((generation(r.get(0))?, seq_value(r.get(1))?)))
                 .transpose()
+        })
+        .await
+    }
+
+    /// The background walk's durable mark (plan 1j section 4.2): how far it has compared the
+    /// archive with the rows, and the first breach it found, if any.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error or a malformed row.
+    pub async fn walk_mark(&self) -> Result<WalkMark, IoError> {
+        self.statement();
+        bounded(self.bounds.statement, walk_mark(&self.client)).await
+    }
+
+    /// Records the walk's progress and any breach under the lease. The mark moves only
+    /// forward, to a segment end and its hash, and a recorded breach is never replaced.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`IoError::is_fenced`] if the lease is lost, with [`IoError::is_chain_break`]
+    /// if the mark would move back or names no segment end, and on a database error.
+    pub async fn note_walk(&mut self, mark: &WalkMark) -> Result<(), IoError> {
+        self.statement();
+        let (through, hash) = match mark.through {
+            Some(c) => (
+                seq_param(c.position.seq())?,
+                Some(c.hash.as_bytes().to_vec()),
+            ),
+            None => (0, None),
+        };
+        let breach_first = mark
+            .breach
+            .as_ref()
+            .map(|b| seq_param(b.key.first()))
+            .transpose()?;
+        let breach_generation = mark
+            .breach
+            .as_ref()
+            .map(|b| b.key.generation().get().to_be_bytes().to_vec());
+        let why = mark.breach.as_ref().map(|b| b.why.as_str());
+        bounded(self.bounds.statement, async {
+            self.client
+                .execute(
+                    "SELECT fbx_note_walk($1, $2, $3, $4, $5, $6)",
+                    &[
+                        &self.epoch,
+                        &through,
+                        &hash,
+                        &breach_first,
+                        &breach_generation,
+                        &why,
+                    ],
+                )
+                .await
+                .map_err(IoError::from_database)?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// When the segment after the one starting at `first` was defined, by the database's clock:
+    /// the latest time that segment's put can have been made, as the archiver defines the next
+    /// segment only after the put (plan 1j section 4.2). `None` when none follows it.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error or a malformed row.
+    pub(crate) async fn next_defined_at(&self, first: u64) -> Result<Option<UtcMicros>, IoError> {
+        self.statement();
+        bounded(self.bounds.statement, next_defined_at(&self.client, first)).await
+    }
+
+    /// The keys of the last two defined segments, newest first: the archive's tail, whatever the
+    /// journal's age (plan 1j section 4.1).
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error or a malformed row.
+    pub async fn tail_segments(&self) -> Result<Vec<SegmentKey>, IoError> {
+        self.statement();
+        bounded(self.bounds.statement, async {
+            self.client
+                .query(
+                    "SELECT generation, first FROM segment ORDER BY first DESC LIMIT 2",
+                    &[],
+                )
+                .await?
+                .iter()
+                .map(|r| Ok(SegmentKey::new(generation(r.get(0))?, seq_value(r.get(1))?)))
+                .collect()
         })
         .await
     }
@@ -1112,6 +1170,101 @@ async fn end_stale_blockers(watch: &Client, waiter: i32, age: Duration) -> Resul
     Ok(())
 }
 
+pub(crate) async fn segment_at(
+    client: &impl GenericClient,
+    first: u64,
+) -> Result<Option<Segment>, IoError> {
+    let Some(row) = client
+        .query_opt(
+            "SELECT last, end_hash, generation FROM segment WHERE first = $1",
+            &[&seq_param(first)?],
+        )
+        .await?
+    else {
+        return Ok(None);
+    };
+    let last = seq_value(row.get(0))?;
+    let segment = build(client, first, last).await?;
+    let end_hash: &[u8] = row.get(1);
+    if segment.last() != last
+        || segment.end_hash().as_bytes().as_slice() != end_hash
+        || segment.key().generation() != generation(row.get(2))?
+    {
+        return Err(IoError::chain_break(format!(
+            "segment {first} no longer matches its rows"
+        )));
+    }
+    Ok(Some(segment))
+}
+
+pub(crate) async fn segment_page(
+    client: &impl GenericClient,
+    first: u64,
+) -> Result<Vec<SegmentKey>, IoError> {
+    let limit = i64::try_from(fbx_budget::REPLAY_CHUNK)
+        .map_err(|_e| IoError::invalid("a page past i64::MAX"))?;
+    client
+        .query(
+            "SELECT generation, first FROM segment WHERE first >= $1 ORDER BY first LIMIT $2",
+            &[&seq_param(first)?, &limit],
+        )
+        .await?
+        .iter()
+        .map(|r| Ok(SegmentKey::new(generation(r.get(0))?, seq_value(r.get(1))?)))
+        .collect()
+}
+
+pub(crate) async fn next_defined_at(
+    client: &impl GenericClient,
+    first: u64,
+) -> Result<Option<UtcMicros>, IoError> {
+    client
+        .query_opt(
+            "SELECT (extract(epoch FROM defined_at) * 1000000)::bigint FROM segment \
+             WHERE first > $1 ORDER BY first LIMIT 1",
+            &[&seq_param(first)?],
+        )
+        .await?
+        .map(|r| {
+            u64::try_from(r.get::<_, i64>(0))
+                .map(UtcMicros::new)
+                .map_err(|_e| IoError::invalid("a definition time before 1970"))
+        })
+        .transpose()
+}
+
+pub(crate) async fn walk_mark(client: &impl GenericClient) -> Result<WalkMark, IoError> {
+    let row = client
+        .query_one(
+            "SELECT through, through_generation, through_hash, breach_first, breach_generation, \
+                    breach FROM archive_walk WHERE id = 1",
+            &[],
+        )
+        .await?;
+    let through = match (
+        row.get::<_, Option<&[u8]>>(1),
+        row.get::<_, Option<&[u8]>>(2),
+    ) {
+        (Some(g), Some(h)) => Some(Checkpoint::new(
+            Position::new(generation(g)?, seq_value(row.get(0))?),
+            hash(h)?,
+        )),
+        _ => None,
+    };
+    let breach = match (
+        row.get::<_, Option<i64>>(3),
+        row.get::<_, Option<&[u8]>>(4),
+        row.get::<_, Option<String>>(5),
+    ) {
+        (Some(first), Some(g), Some(why)) => Some(Breach {
+            key: SegmentKey::new(generation(g)?, seq_value(first)?),
+            why,
+        }),
+        _ => None,
+    };
+    Ok(WalkMark { through, breach })
+}
+
 async fn tail(client: &impl GenericClient) -> Result<Option<Checkpoint>, IoError> {
     client
         .query_opt(
@@ -1151,6 +1304,38 @@ async fn build(client: &impl GenericClient, first: u64, last: u64) -> Result<Seg
         )));
     }
     Ok(Segment::cut(&records)?)
+}
+
+/// The background walk's durable mark (plan 1j section 4.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WalkMark {
+    /// The end of the last segment the walk has compared, and its hash; `None` before any.
+    pub through: Option<Checkpoint>,
+    /// The first breach any walk found; once recorded, every later start refuses.
+    pub breach: Option<Breach>,
+}
+
+/// A segment whose object breaks the archive: missing before its expiry, other bytes, or a lock
+/// that is not compliance mode to its deadline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Breach {
+    /// The segment's key.
+    pub key: SegmentKey,
+    /// What is wrong with its object.
+    pub why: String,
+}
+
+impl Breach {
+    /// The breach as the integrity breach that stops the writer and refuses every later start,
+    /// naming the key (plan 1j section 4.2).
+    #[must_use]
+    pub fn to_error(&self) -> IoError {
+        IoError::integrity_breach(format!(
+            "the archive walk found a breach at segment {}: {}; every start refuses until the \
+             on-call clears it",
+            self.key, self.why
+        ))
+    }
 }
 
 /// The most segments one definition page may hold (spec 1n section 3).

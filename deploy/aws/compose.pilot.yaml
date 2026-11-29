@@ -37,6 +37,7 @@ services:
       FBX_BACKUP_ACCOUNT_ID: ${FBX_BACKUP_ACCOUNT_ID:?FBX_BACKUP_ACCOUNT_ID must name the backup account}
     env_file: !override
       - ${FBX_SECRETS:-./secrets}/pilot-exchange.env
+      - ${FBX_PHASE_ENV:?FBX_PHASE_ENV must name the phase's exchange settings file}
   front:
     volumes: !override
       - ./Caddyfile.pilot:/etc/caddy/Caddyfile:ro
