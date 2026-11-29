@@ -1,6 +1,6 @@
 # Plan 1zi: a signed-in person changes their password on the page
 
-Status: draft plan, 2026-11-29, for issue #232 (first drafted as 1zg; renamed, since plan 1zg is failover, PR #234). Codex round 1: 3 findings, all taken (section 4). Risk tier A (sign-in). It adds one screen to the
+Status: draft plan, 2026-11-29, for issue #232 (first drafted as 1zg; renamed, since plan 1zg is failover, PR #234). Codex round 1: 3 findings, all taken; round 2: 3, all taken (sections 4 and 5). Risk tier A (sign-in). It adds one screen to the
 page of plan 1h and changes no proxy rule, no Kratos setting and no market rule.
 
 ## 1. Why
@@ -62,13 +62,19 @@ with a registered, verified, TOTP-enrolled identity at AAL2. No password or code
 - Kratos's 400: its messages as text, on the same screen (fact 1's words are plain already).
 - Each attempt first clears the alert, so an earlier message never stays beside a later one.
 - Success: both password fields are cleared at once, then Trading again, status "your password is
-  changed; your other signed-in sessions stay signed in". If Trading does not open (for example
-  `/v1/markets` answers 503), the status says both facts: "your password is changed, but Trading
-  could not open: " and the reason.
-- A lost answer to the password submission (a network error after it was sent) has an unknown
-  outcome: the fields are cleared and the alert says "The answer was lost, so the change may have
-  gone through. When you next sign in, try the new password first, then the old one." A failure
-  before the submission is sent (starting the flow) keeps the fields and the outage words.
+  changed; your other signed-in sessions stay signed in". If anything that opens Trading reports a
+  failure (for example `/v1/markets` answers 503, the keys read fails, or a session read ends the
+  session), the status says both facts: "your password is changed, but " and that failure's own
+  words, on the screen the failure leaves (Change password, Trading or Sign in).
+- An answer to the password submission that does not prove the change was refused has an unknown
+  outcome: a lost answer (a network error after it was sent), a 5xx such as the front's 502 or
+  504, a 200 whose body is not Kratos's `success`, or any status not listed here. The fields are
+  cleared and the alert says "The answer could not be read, so the change may have gone through.
+  When you next sign in, try the new password first, then the old one." Answers that prove
+  nothing changed keep the fields: Kratos's 400 with its messages, 403
+  `session_refresh_required`, the proxy's 401, 403 `aal` and 429, and 410 (the flow expired:
+  the outage words). A failure before the submission is sent (starting the flow) keeps the
+  fields and the outage words.
 - 403 `session_refresh_required`: the page signs out through Kratos's logout flow, as "Sign out"
   does, shows Sign in and says "To change your password, sign in again: a password change needs a
   sign-in from the last few minutes." A failed sign-out shows the sign-out failure words, as
@@ -95,12 +101,15 @@ on today's page, which has no "Change password" button.
    after the mismatch alert, a start of the flow the test aborts (`route.abort`) leaves no
    alert, the outage words, both fields as typed, and no submission.
 4. `password_change_shows_a_429_as_too_many_requests` (the test answers the submission 429).
-5. `password_change_with_a_lost_answer_says_the_change_may_have_gone_through`: the test lets the
-   submission reach Kratos and drops its answer (`route.fetch`, then `route.abort`); the fields
-   are empty and the alert says the words above.
-6. `password_change_that_cannot_reopen_trading_says_both_facts`: the test answers `/v1/markets`
-   503 once the change is made; the fields are empty and the status says the password is changed
-   and that Trading could not open; "Back to trading" then opens it.
+5. `password_change_with_a_lost_answer_says_the_change_may_have_gone_through`: three times the
+   test lets the submission reach Kratos, asserts Kratos answered 200 `success` (so the check
+   cannot pass on a refused change), and then drops the answer (`route.abort`), replaces it with
+   a 502, or replaces it with a 200 whose body is not JSON; each time the fields are empty and
+   the alert says the words above.
+6. `password_change_that_cannot_reopen_trading_says_both_facts`: right after a change the test
+   answers `/v1/markets` 503 (fields empty, Change password stays, "Back to trading" opens it),
+   aborts the keys read (Trading), and answers `/v1/session` 401 (Sign in); each time the status
+   is "your password is changed, but " and that failure's words.
 7. `password_change_with_a_fresh_session_changes_the_password`, and the other session still reads
    `/v1/session` 200 (fact 3).
 8. `password_change_replaces_the_old_password`: the old password is refused, the new one and TOTP
