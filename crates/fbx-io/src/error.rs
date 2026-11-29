@@ -81,7 +81,10 @@ impl IoError {
     /// paged.
     #[must_use]
     pub const fn is_integrity_breach(&self) -> bool {
-        matches!(self.kind, Kind::IntegrityBreach(_) | Kind::UnrecordedBreach(_))
+        matches!(
+            self.kind,
+            Kind::IntegrityBreach(_) | Kind::UnrecordedBreach(_)
+        )
     }
 
     /// An integrity breach whose `archive_walk` row could not be written, so no later start

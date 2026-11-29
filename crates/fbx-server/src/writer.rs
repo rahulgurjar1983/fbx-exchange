@@ -6,8 +6,8 @@ use fbx_budget::{Op, Threshold};
 use fbx_core::engine::{Answer, Engine, Place};
 use fbx_core::{AccountId, Lots, OrderId, Price};
 use fbx_io::{
-    Archiver, Breach, IoError, JournalDb, Published, SegmentDefinitions, SegmentStore, Stopped, WalkMark,
-    WalkPage,
+    Archiver, Breach, IoError, JournalDb, Published, SegmentDefinitions, SegmentStore, Stopped,
+    WalkMark, WalkPage,
 };
 use fbx_journal::{
     Asset, Block, Body, BroadcastResult, Chain, Checkpoint, Custody, CustodyEvent, Feed,
