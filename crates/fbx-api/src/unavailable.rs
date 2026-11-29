@@ -234,8 +234,9 @@ pub fn live(state: State) -> Response {
 }
 
 /// What every listener of a process without the lease answers (plan 1zg rule 3): `GET
-/// /v1/live` 200 and `GET /v1/status` 503 with the state, and every other request the state's
-/// 503.
+/// /v1/live` 200 with the state, and `HEAD /v1/live` the same with no body (RFC 9110 section
+/// 9.3.2); every other request, any method on any path `/v1/status` and `/v1/live` included,
+/// the state's typed 503, never a 405.
 pub fn holding(state: State) -> axum::Router {
     let refusal = move || {
         let why = state.refusal().unwrap_or(Unavailable::Unavailable);
@@ -255,11 +256,12 @@ pub fn holding(state: State) -> axum::Router {
     axum::Router::new()
         .route(
             "/v1/live",
-            axum::routing::get(move || async move { live(state) }),
+            axum::routing::get(move || async move { live(state) })
+                .fallback(move || async move { refusal() }),
         )
         .route(
             "/v1/status",
-            axum::routing::get(move || async move { refusal() }),
+            axum::routing::any(move || async move { refusal() }),
         )
         .fallback(move || async move { refusal() })
 }
