@@ -483,7 +483,7 @@ impl Writer {
         writer.renew_now().await?;
         writer.found = writer.head();
         if writer.chain.format() == RecordFormat::Two {
-            writer.check_confirmations().await?;
+            writer.check_confirmations(now).await?;
             writer.catch_up().await?;
         }
         if writer.book.is_sealed() {
@@ -751,8 +751,10 @@ impl Writer {
     /// no defined segment, or another last record than the row's, refuses the start, naming the
     /// segment. One whose segment ends past the archive's acknowledged point refuses it as an
     /// integrity breach: that segment was put before it was confirmed, so the bucket lost it
-    /// (plan 1j hardening item 5).
-    async fn check_confirmations(&mut self) -> Result<(), WriterError> {
+    /// (plan 1j hardening item 5), unless the bucket's expiry rule excuses it at `now`, the
+    /// trusted time the writer starts at, counted from the confirmation's own time, which comes
+    /// after the put (Codex round 1 on the hardening, finding 4).
+    async fn check_confirmations(&mut self, now: UtcMicros) -> Result<(), WriterError> {
         let through = self.chain.head().position.seq();
         let mut after = 0;
         loop {
@@ -778,7 +780,7 @@ impl Writer {
                     )));
                 }
                 let acknowledged = self.archiver.acknowledged().map_or(0, |c| c.position.seq());
-                if last.seq() > acknowledged {
+                if last.seq() > acknowledged && !self.store.expired_at(r.time, now) {
                     return Err(
                         IoError::confirmed_but_missing(segment, last.seq(), acknowledged).into(),
                     );
