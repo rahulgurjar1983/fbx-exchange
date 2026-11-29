@@ -18543,13 +18543,21 @@ async fn the_archive_walk_runs_at_start_and_again_at_midnight_utc_on_the_service
 }
 
 async fn band_server() -> (Server, Arc<ManualClock>, Arc<FixedFeed>) {
+    band_server_on(RecordFormat::One).await
+}
+
+async fn band_server_on(format: RecordFormat) -> (Server, Arc<ManualClock>, Arc<FixedFeed>) {
     let p = parts().await;
-    let db = JournalDb::connect(&p.journal_url, "http", p.lease)
-        .await
-        .expect("the lease is free");
-    let writer = Writer::start(db, p.store.clone(), G1, now_micros(), TEST_CLOCK_ERROR_NS)
-        .await
-        .expect("start");
+    let writer = if format == RecordFormat::Two {
+        format_2_writer(&p).await
+    } else {
+        let db = JournalDb::connect(&p.journal_url, "http", p.lease)
+            .await
+            .expect("the lease is free");
+        Writer::start(db, p.store.clone(), G1, now_micros(), TEST_CLOCK_ERROR_NS)
+            .await
+            .expect("start")
+    };
     let clock = Arc::new(ManualClock::new(now_micros(), HEALTHY));
     let feed = Arc::new(FixedFeed::new(None));
     let s = Box::pin(serve_writer_with_feed(
@@ -18662,4 +18670,150 @@ async fn the_prices_markets_accepts_now_are_the_engines_own_edges() {
             ),
         }
     }
+}
+
+/// A buy and a sell at 101000.00 rest under a feed mid of 100000.00; the archive is cut and the
+/// next seal clears them. Until the outcome is public under spec 1 rule 13 (in the bucket and,
+/// under record format 2, confirmed), `/v1/markets` serves the feed's reference and band; then
+/// the clear's, at its outcome's time.
+async fn a_clear_is_served_only_once_public(format: RecordFormat) {
+    let (s, clock, feed) = band_server_on(format).await;
+    let mut keys = Vec::new();
+    for account in [A, B] {
+        ticking(&clock, s.app.open_account(account))
+            .await
+            .expect("provisioned");
+        let key = s.key(account, Scope::Trade, &[]).await;
+        let (status, v) = ticking(&clock, s.call(&key, "POST", "/v1/faucet", Value::Null)).await;
+        assert_eq!(status, 200, "{v}");
+        keys.push(key);
+    }
+    feed.set(Some(quote_at(10_000_000, clock.now_utc())));
+    for (key, client_id, side) in [(&keys[0], 1, "buy"), (&keys[1], 2, "sell")] {
+        let (status, v) = ticking(
+            &clock,
+            s.call(
+                key,
+                "POST",
+                "/v1/orders",
+                order(client_id, side, 10_100_000, 1),
+            ),
+        )
+        .await;
+        assert_eq!(
+            (status, v["reply"].clone()),
+            (200, json!("accepted")),
+            "{v}"
+        );
+    }
+    let hour = micros_of(Duration::from_hours(1));
+    let now = clock.now_utc().get();
+    let seal = (now / hour + 1) * hour;
+    s.parts.cut.cut();
+    feed.set(Some(quote_at(10_000_000, UtcMicros::new(seal))));
+    clock.advance(Duration::from_micros(seal + 1_000 - now));
+    let admin = connect(&s.parts.journal_admin).await;
+    let (_, outcome) = until("the seal's clear commits", || async {
+        journal_records(&admin)
+            .await
+            .into_iter()
+            .find_map(|r| match r.body {
+                Body::Outcome {
+                    outcome: fbx_journal::RecordedOutcome::Clear { price, .. },
+                    ..
+                } => Some((
+                    200,
+                    json!({"price": price.ticks(), "time": time_text(r.time)}),
+                )),
+                _ => None,
+            })
+    })
+    .await;
+    assert_eq!(outcome["price"], 10_100_000, "{outcome}");
+    after_a_published_turn(&s).await;
+    let withheld = markets_of(&s).await;
+    assert_eq!(
+        (withheld["reference"].clone(), withheld["accepted"].clone()),
+        (
+            json!({"price": "100000", "time": time_text(UtcMicros::new(seal))}),
+            json!({"buy_max": "110000", "sell_min": "90000"}),
+        ),
+        "the clear's outcome is not public yet, so the feed's reference and band are served: {withheld}"
+    );
+    s.parts.cut.mend();
+    let (_, public) = ticking(
+        &clock,
+        until("the clear is served once its outcome is public", || async {
+            let (status, v) = s.call_unsigned("GET", "/v1/markets").await;
+            (status == 200 && v["reference"]["price"] == "101000").then_some((status, v))
+        }),
+    )
+    .await;
+    assert_eq!(
+        (public["reference"].clone(), public["accepted"].clone()),
+        (
+            json!({"price": "101000", "time": outcome["time"]}),
+            json!({"buy_max": "111100", "sell_min": "90900"}),
+        ),
+        "{public}"
+    );
+}
+
+#[tokio::test]
+async fn markets_serves_a_clear_only_once_its_outcome_is_confirmed() {
+    a_clear_is_served_only_once_public(RecordFormat::Two).await;
+}
+
+#[tokio::test]
+async fn markets_serves_a_clear_only_once_the_bucket_has_its_outcome() {
+    a_clear_is_served_only_once_public(RecordFormat::One).await;
+}
+
+fn cache_control(headers: &axum::http::HeaderMap) -> Vec<String> {
+    headers
+        .get_all("cache-control")
+        .iter()
+        .map(|v| v.to_str().expect("ascii").to_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn every_markets_answer_is_no_store_without_credentials() {
+    let s = server().await;
+    let a = trader(&s, A).await;
+    let (status, headers, body) = s
+        .http
+        .send_with_headers(s.addr, "GET", "/v1/markets", &[], Vec::new())
+        .await;
+    assert_eq!(
+        (status, cache_control(&headers)),
+        (200, vec!["no-store".to_owned()]),
+        "an unsigned markets answer: {}",
+        String::from_utf8_lossy(&body)
+    );
+    connect(&env("FBX_TEST_DATABASE_URL"))
+        .await
+        .execute(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = $1",
+            &[&s.parts.role],
+        )
+        .await
+        .expect("the writer's sessions end");
+    s.call(&a, "POST", "/v1/orders", order(1, "buy", 9_900_000, 1))
+        .await;
+    let (_, refused) = until("an unsigned markets answer refused as stopped", || async {
+        let (status, headers, body) = s
+            .http
+            .send_with_headers(s.addr, "GET", "/v1/markets", &[], Vec::new())
+            .await;
+        let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        (status == 503 && v["code"] == "stopped").then(|| {
+            (
+                status,
+                json!({"cache": cache_control(&headers), "answer": v}),
+            )
+        })
+    })
+    .await;
+    assert_eq!(refused["cache"], json!(["no-store"]), "{refused}");
 }
