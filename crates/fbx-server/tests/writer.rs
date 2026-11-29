@@ -1106,6 +1106,7 @@ async fn a_named_snapshot_that_is_missing_is_passed_over_reported_and_an_older_o
     let w = world().await;
     let twin = world().await;
     let (mut first, at) = snapshot_after_a_session(&w).await;
+    hold_lease_clock(&w.admin_url).await;
     let (mut same, at_too) = snapshot_after_a_session(&twin).await;
     assert_eq!(at_too, at);
     accepted(&mut first, place(A, 9, Side::Buy, 10_000_000, 2)).await;
@@ -1266,6 +1267,7 @@ async fn the_drill_reads_every_named_snapshot_and_reports_one_that_is_missing() 
     let w = world().await;
     let twin = world().await;
     let (mut first, _) = snapshot_after_a_session(&w).await;
+    hold_lease_clock(&w.admin_url).await;
     let (mut same, _) = snapshot_after_a_session(&twin).await;
     let later = UtcMicros::new(SNAP.get() + 5);
     first.snapshot(later).await.expect("snapshot");
@@ -2469,6 +2471,7 @@ impl World {
 /// so a test can forge them, changed, under `w`'s head.
 async fn twin_script(w: &World, twin: &World) -> (Writer, Position, Vec<u8>) {
     let (mut first, at) = snapshot_after_a_session(w).await;
+    hold_lease_clock(&w.admin_url).await;
     let (mut same, at_too) = snapshot_after_a_session(twin).await;
     assert_eq!(at_too, at);
     accepted(&mut first, place(A, 9, Side::Buy, 10_000_000, 2)).await;
@@ -2657,6 +2660,7 @@ async fn a_restored_writer_seals_and_clears_as_one_that_never_restarted() {
     let w = world().await;
     let twin = world().await;
     let (first, at) = snapshot_after_a_session(&w).await;
+    hold_lease_clock(&w.admin_url).await;
     let (mut same, at_too) = snapshot_after_a_session(&twin).await;
     assert_eq!(at_too, at);
     seal_and_clear_the_next_batch(&mut same).await;
@@ -10920,6 +10924,7 @@ async fn a_restore_passes_over_an_encoding_4_object_the_journal_does_not_give_an
         let w = world().await;
         let twin = world().await;
         let (writer, h) = Box::pin(history_to(&w, false)).await;
+        hold_lease_clock(&w.admin_url).await;
         let (same, h_twin) = Box::pin(history_to(&twin, true)).await;
         assert_eq!(
             h_twin.covers, h.covers,
@@ -11061,6 +11066,7 @@ async fn a_replay_from_the_launch_refuses_a_named_encoding_4_object_whose_flow_n
         let w = world().await;
         let twin = world().await;
         let (writer, h) = Box::pin(history_to(&w, false)).await;
+        hold_lease_clock(&w.admin_url).await;
         let (same, h_twin) = Box::pin(history_to(&twin, true)).await;
         assert_eq!(
             h_twin.covers, h.covers,
@@ -11322,6 +11328,7 @@ async fn a_restore_checks_baseline_and_fees_on_their_own_even_when_the_equation_
             let w = world().await;
             let twin = world().await;
             let (writer, custody) = Box::pin(fee_source_history(&w, source)).await;
+            hold_lease_clock(&w.admin_url).await;
             let (mut same, _) = Box::pin(fee_source_history(&twin, source)).await;
             let head = writer.head();
             let covers = same
@@ -15157,6 +15164,7 @@ async fn reader(w: &World) -> ArchiveReader {
 async fn the_writer_records_a_clean_walk_page_and_keeps_trading() {
     let w = world().await;
     let mut writer = archived_segments(&w, 5).await;
+    hold_lease_clock(&w.admin_url).await;
     let reader = reader(&w).await;
     let page = Archiver::walk_page(
         &reader,
@@ -15187,6 +15195,7 @@ async fn the_writer_records_a_clean_walk_page_and_keeps_trading() {
 async fn a_walk_breach_is_recorded_stops_the_writer_and_refuses_the_next_start() {
     let w = world().await;
     let mut writer = archived_segments(&w, 5).await;
+    hold_lease_clock(&w.admin_url).await;
     let key = segment_key(&w, 1).await;
     test_s3()
         .delete_object()
@@ -15224,11 +15233,7 @@ async fn a_walk_breach_is_recorded_stops_the_writer_and_refuses_the_next_start()
     let mark = reader.walk_mark().await.expect("the mark");
     assert_eq!(mark.breach.map(|b| b.key), Some(key));
     drop(writer);
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "lets the stopped writer's 1 s lease lapse in real time before the next start"
-    )]
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    advance_lease_clock(&w.admin_url, PAST_LEASE).await;
     let db = JournalDb::connect(&w.writer_url, "next", Duration::from_secs(1))
         .await
         .expect("the lease has run out");
@@ -15488,6 +15493,7 @@ async fn a_breach_the_writer_cannot_record_stops_it_saying_so() {
 async fn a_breach_found_while_archiving_that_cannot_be_recorded_says_so() {
     let w = world().await;
     let mut writer = archived_segments(&w, 3).await;
+    hold_lease_clock(&w.admin_url).await;
     handle(&mut writer, Request::Faucet(A, 50)).await;
     let next = writer
         .acknowledged()
