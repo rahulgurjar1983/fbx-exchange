@@ -1400,6 +1400,73 @@ async fn a_standby_survives_dead_connections() {
     );
 }
 
+/// The writer role's sessions that wait on a lock: a standby's `fbx_acquire` held back by the
+/// lease row.
+async fn takes_waiting(admin: &Client, role: &str) -> Vec<i32> {
+    admin
+        .query(
+            "SELECT pid FROM pg_stat_activity WHERE datname = current_database() \
+             AND usename = $1 AND wait_event_type = 'Lock' AND query LIKE '%fbx_acquire%'",
+            &[&role],
+        )
+        .await
+        .expect("the waiting sessions")
+        .iter()
+        .map(|row| row.get(0))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_standby_whose_take_times_out_asks_again() {
+    let mut x = exchange_with(SYNCED, &[("FBX_HOLDER", "writer-a")]).await;
+    x.serving().await;
+    let (epoch, _) = lease_row(&x).await;
+    let (mut writer, _writer_out) = x.beside("standby-b");
+    answers_standby(&mut x).await;
+    writer.kill().await.expect("the writer is killed");
+    let holder = connect(&x.journal_admin()).await;
+    holder
+        .batch_execute("BEGIN; SELECT 1 FROM lease WHERE id = 1 FOR SHARE")
+        .await
+        .expect("a superuser session holds the lease row");
+    fbx_test_db::advance_lease_clock(&x.journal_admin(), LEASE_GONE).await;
+    let admin = connect(&x.journal_admin()).await;
+    let mut seen: Vec<i32> = Vec::new();
+    for _ in 0..600 {
+        for pid in takes_waiting(&admin, &x.role).await {
+            if !seen.contains(&pid) {
+                seen.push(pid);
+            }
+        }
+        if seen.len() >= 2 {
+            break;
+        }
+        if let Some(report) = x.died().await {
+            panic!("a take that runs out its acquire bound must be asked again: {report}");
+        }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "polls every 100 ms until a second take waits on the held row; 600 polls are the failure bound"
+        )]
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        seen.len() >= 2,
+        "a second take after the first ran out its acquire bound: {seen:?}"
+    );
+    answers_standby(&mut x).await;
+    holder
+        .batch_execute("COMMIT")
+        .await
+        .expect("the row is let go");
+    x.serving_after_standby().await;
+    assert_eq!(
+        lease_row(&x).await,
+        (epoch + 1, "standby-b".to_owned()),
+        "the standby took the next epoch after its timed-out take"
+    );
+}
+
 #[tokio::test]
 async fn a_standby_reruns_its_checks_after_the_take() {
     let mut x = exchange_with(SYNCED, &[("FBX_HOLDER", "writer-a")]).await;
