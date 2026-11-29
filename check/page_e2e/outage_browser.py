@@ -320,7 +320,20 @@ def backs_off(t):
     posts = [e[0] for e in entries(stand, "POST", "/v1/orders", armed)]
     polls = [e[0] for e in entries(stand, "GET", STATUS, armed)]
     answered = [a[0] for a in stand.answered if a[1] == "GET" and a[2] == STATUS and a[0] >= armed]
-    stand.clear()
+    late = {"left": 1}
+
+    def resuming_once(route):
+        if late["left"]:
+            late["left"] -= 1
+            typed("resuming", "not_applied", OUTAGE_RETRY_AFTER_S)(route)
+            stand.clear()
+            return
+        route.continue_()
+
+    resuming_once.__name__ = "exchange_503"
+    stand.rules = [(order_posts, resuming_once)]
+    wait_for(page, "a resend answered 503 resuming after /v1/status turned serving", lambda: late["left"] == 0)
+    expect(pending_line(page)).to_contain_text("not confirmed yet")
     if posts[1] - posts[0] < OUTAGE_RETRY_AFTER_S:
         b.fail(f"an order answered 503 with Retry-After: {OUTAGE_RETRY_AFTER_S} was resent {posts[1] - posts[0]:.2f} s later")
     waits = [nxt - max((a for a in answered if a <= nxt), default=nxt) for nxt in polls[1:]]
@@ -329,7 +342,7 @@ def backs_off(t):
     expect(b.status_line(page)).to_contain_text("accepted as order")
     expect(pending_line(page)).to_have_text("")
     sent = order_bodies(t, start)
-    if len(sent) < 3 or any(body != sent[0] for body in sent):
+    if len(sent) < 4 or any(body != sent[0] for body in sent):
         b.fail(f"an order answered not_applied was resent with other terms or another client_id: {sent}")
 
 
