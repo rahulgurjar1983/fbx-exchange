@@ -1318,9 +1318,11 @@ async fn checked_before_the_lease(
     Ok(Ok(()))
 }
 
-/// One try for the writer lease: the leased journal, or `None` while another process holds a
-/// live lease or the database connection failed, so a standby asks again (plan 1zg C2c). Any
-/// other error, a refused password or a missing schema, ends the start.
+/// One try for the writer lease: the leased journal, or `None` so a standby asks again (plan
+/// 1zg section 5.1) while another process holds a live lease, when the take ran out its acquire
+/// bound waiting on the lease row (fenced: `fbx_acquire` raises no `FB002`, so only `25P04`
+/// fences a take, C2d), or when the database connection failed (C2c). Any other error, a
+/// refused password or a missing schema, ends the start.
 async fn try_lease(s: &Settings) -> Result<Option<JournalDb>, String> {
     match tokio::time::timeout(
         LEASE_CONNECT_TIMEOUT,
@@ -1329,7 +1331,7 @@ async fn try_lease(s: &Settings) -> Result<Option<JournalDb>, String> {
     .await
     {
         Ok(Ok(db)) => Ok(Some(db)),
-        Ok(Err(e)) if e.is_held() || e.is_connection() => Ok(None),
+        Ok(Err(e)) if e.is_held() || e.is_fenced() || e.is_connection() => Ok(None),
         Ok(Err(e)) => Err(format!("FBX_JOURNAL_URL: {e}")),
         Err(_elapsed) => Ok(None),
     }
