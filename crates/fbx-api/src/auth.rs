@@ -452,7 +452,16 @@ fn is_uuid(id: &str) -> bool {
         })
 }
 
+/// Kratos's answer to the client. A 502, 503 or 504 from Kratos becomes the typed 503
+/// `unavailable` with its `Retry-After`, outcome unknown: the identity service may have acted
+/// (plan 1zg section 5.4).
 fn relay(status: StatusCode, headers: &HeaderMap, body: Bytes) -> Response {
+    if status == Unavailable::STATUS
+        || status == StatusCode::BAD_GATEWAY
+        || status == StatusCode::GATEWAY_TIMEOUT
+    {
+        return Unavailable::Unavailable.answer("the identity service did not answer");
+    }
     let mut r = (status, body).into_response();
     for name in ANSWER_HEADERS {
         for v in headers.get_all(&name) {
