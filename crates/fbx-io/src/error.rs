@@ -113,7 +113,8 @@ impl IoError {
             Kind::Database(e) => e.code().map_or_else(
                 || {
                     e.is_closed()
-                        || std::error::Error::source(e).is_some_and(|s| s.is::<std::io::Error>())
+                        || std::error::Error::source(e)
+                            .is_some_and(<dyn std::error::Error>::is::<std::io::Error>)
                 },
                 |code| transient_state(code.code()),
             ),
