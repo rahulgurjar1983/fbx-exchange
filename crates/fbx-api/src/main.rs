@@ -86,6 +86,14 @@
 //! recorded under the lease, the writer stops, the process exits naming the key, and every
 //! later start refuses on it.
 //!
+//! A process started while another holds a live writer lease is a standby (plan 1zg slice 2):
+//! once its pre-lease checks pass it answers on every listener `GET /v1/live` 200 and every
+//! other request 503 `standby`, asks for the lease every `ACQUIRE_POLL`, and takes over once
+//! the lease is free. A database that stops answering meanwhile is asked again, not a reason to
+//! exit. After the take it opens its journal and key store connections again and re-runs its
+//! checks under the lease. It prints `standby: holder <holder> waits for the writer lease` and
+//! `standby: holder <holder> took the lease at epoch <n> after <ms> ms` to stderr.
+//!
 //! `fbx-exchange check-feed` fetches the reference feed once, from `FBX_FEED_URL` and
 //! `FBX_FEED_CA` as above, and prints the mid in ticks and the feed's time. It exits 2 when the
 //! quote fails spec 1 rule 3's age checks on this host's system clock, 3 when the book gives no
@@ -130,6 +138,7 @@ use fbx_api::launch_terms;
 use fbx_api::retention::{PRODUCTION_RETENTION_DAYS, RetentionRefused};
 use fbx_api::retention::{Retention, archive_expiry_for, environment_named, retention_for};
 use fbx_api::signing::hex;
+use fbx_api::unavailable::{self, State};
 use fbx_api::{
     BackupSource, COINBASE_BOOK, ChronyError, Clock, ClockHealth, Coinbase, FeedError, FixedFeed,
     Quote, ServiceConfig, SystemClock, check_trust, read_chronyc,
@@ -1281,21 +1290,112 @@ async fn launch_terms_setting() -> Result<Option<fbx_journal::Custody>, String> 
     .map(Some)
 }
 
-/// Takes the writer lease and judges `terms` again on what the journal holds under it, before
-/// anything is written (spec 1z section 3). Answers the leased journal and how the writer
-/// starts, or, with the lease released, why `FBX_LAUNCH_TERMS` is refused.
-async fn leased(
+/// The checks a start makes before it asks for the lease: the launch record and `terms`, the
+/// backup position, and that the key store answers; its schema is installed only after the take,
+/// so a standby never changes the live writer's key store. Their connections close after them, so a standby that
+/// waits keeps none that can die; the take opens them again. Answers why `FBX_LAUNCH_TERMS` is
+/// refused, if it is.
+async fn checked_before_the_lease(
     s: &Settings,
     terms: Option<&fbx_journal::Custody>,
     backup: &BackupSource,
-) -> Result<Result<(JournalDb, launch_terms::Start), String>, String> {
-    let db = tokio::time::timeout(
+) -> Result<Result<(), String>, String> {
+    let mut checking = tokio::task::JoinSet::new();
+    let mut api_journal = connect(&s.journal_url, "FBX_JOURNAL_URL", &mut checking).await?;
+    let launched = fbx_io::launch_record(&mut api_journal)
+        .await
+        .map_err(|e| format!("FBX_JOURNAL_URL: {e}"))?;
+    if let Err(why) = launch_terms::judge(terms, launched.as_ref()) {
+        return Ok(Err(why));
+    }
+    check_backup_position(
+        launched.as_ref().is_some_and(fbx_io::launches_mainnet),
+        backup,
+    )?;
+    connect(&s.keys_url, "FBX_KEYS_URL", &mut checking).await?;
+    drop(api_journal);
+    checking.shutdown().await;
+    Ok(Ok(()))
+}
+
+/// One try for the writer lease: the leased journal, or `None` while another process holds a
+/// live lease or the database connection failed, so a standby asks again (plan 1zg C2c). Any
+/// other error, a refused password or a missing schema, ends the start.
+async fn try_lease(s: &Settings) -> Result<Option<JournalDb>, String> {
+    match tokio::time::timeout(
         LEASE_CONNECT_TIMEOUT,
         JournalDb::connect(&s.journal_url, &s.holder, s.lease),
     )
     .await
-    .map_err(|_e| "FBX_JOURNAL_URL: the lease was not taken in 15 s".to_owned())?
-    .map_err(|e| format!("FBX_JOURNAL_URL: {e}"))?;
+    {
+        Ok(Ok(db)) => Ok(Some(db)),
+        Ok(Err(e)) if e.is_held() || e.is_connection() => Ok(None),
+        Ok(Err(e)) => Err(format!("FBX_JOURNAL_URL: {e}")),
+        Err(_elapsed) => Ok(None),
+    }
+}
+
+/// Takes the writer lease. While another process holds it, this process is a standby (plan 1zg
+/// slice 2): every listener answers [`unavailable::holding`] in [`State::Standby`], and it asks
+/// again every [`fbx_budget::ACQUIRE_POLL`] until the lease is free. At the take the listeners
+/// stop answering; requests then wait in the sockets' queues until the writer serves them.
+async fn standby(s: &Settings, bound: &[listeners::Bound]) -> Result<JournalDb, String> {
+    if let Some(db) = try_lease(s).await? {
+        return Ok(db);
+    }
+    eprintln!("standby: holder {} waits for the writer lease", s.holder);
+    let waited = tokio::time::Instant::now();
+    let held = bound
+        .iter()
+        .map(listeners::Bound::try_clone)
+        .collect::<Result<Vec<_>, _>>()?;
+    let routers = vec![unavailable::holding(State::Standby); held.len()];
+    let (taken, take) = tokio::sync::oneshot::channel::<()>();
+    let holding = listeners::serve(held, routers, async move {
+        let _: Result<(), _> = take.await;
+        Ok(())
+    });
+    tokio::pin!(holding);
+    let asking = async {
+        loop {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "a standby asks for the lease every `ACQUIRE_POLL`"
+            )]
+            tokio::time::sleep(fbx_budget::ACQUIRE_POLL).await;
+            if let Some(db) = try_lease(s).await? {
+                return Ok::<_, String>(db);
+            }
+        }
+    };
+    let db = tokio::select! {
+        served = &mut holding => {
+            return Err(served.err().unwrap_or_else(|| "the standby listeners stopped".to_owned()));
+        }
+        db = asking => db?,
+    };
+    let _: Result<(), ()> = taken.send(());
+    holding.await?;
+    eprintln!(
+        "standby: holder {} took the lease at epoch {} after {} ms",
+        s.holder,
+        db.epoch(),
+        waited.elapsed().as_millis()
+    );
+    Ok(db)
+}
+
+/// Takes the writer lease, as a standby while another holds it, and judges `terms` again on
+/// what the journal holds under it, before anything is written (spec 1z section 3). Answers the
+/// leased journal and how the writer starts, or, with the lease released, why
+/// `FBX_LAUNCH_TERMS` is refused.
+async fn leased(
+    s: &Settings,
+    terms: Option<&fbx_journal::Custody>,
+    backup: &BackupSource,
+    bound: &[listeners::Bound],
+) -> Result<Result<(JournalDb, launch_terms::Start), String>, String> {
+    let db = standby(s, bound).await?;
     let launched = db
         .record_at(1)
         .await
@@ -1387,24 +1487,17 @@ async fn run() -> Result<ExitCode, String> {
         addresses.push((role.name, role.address, Some(Arc::clone(tls))));
     }
     let listeners = announce(listeners::bind(addresses).await?);
-    let mut api_journal = connect(&s.journal_url, "FBX_JOURNAL_URL", &mut watched).await?;
-    let launched = fbx_io::launch_record(&mut api_journal)
-        .await
-        .map_err(|e| format!("FBX_JOURNAL_URL: {e}"))?;
-    if let Err(why) = launch_terms::judge(terms.as_ref(), launched.as_ref()) {
+    if let Err(why) = checked_before_the_lease(&s, terms.as_ref(), &backup).await? {
         return Ok(launch_terms_refused(&why));
     }
-    check_backup_position(
-        launched.as_ref().is_some_and(fbx_io::launches_mainnet),
-        &backup,
-    )?;
-    let keys_db = key_store(&s.keys_url, &mut watched).await?;
     #[cfg(feature = "test-util")]
     pause_for_test("pre_lease").await?;
-    let (mut db, start) = match Box::pin(leased(&s, terms.as_ref(), &backup)).await? {
+    let (mut db, start) = match Box::pin(leased(&s, terms.as_ref(), &backup, &listeners)).await? {
         Ok(leased) => leased,
         Err(why) => return Ok(launch_terms_refused(&why)),
     };
+    let api_journal = connect(&s.journal_url, "FBX_JOURNAL_URL", &mut watched).await?;
+    let keys_db = key_store(&s.keys_url, &mut watched).await?;
     check_trust(&mut db, &*clock)
         .await
         .map_err(|e| format!("FBX_JOURNAL_URL: {e}"))?;

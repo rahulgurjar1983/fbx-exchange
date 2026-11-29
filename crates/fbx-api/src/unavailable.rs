@@ -32,6 +32,8 @@ pub enum Unavailable {
     Backup,
     /// No reference price is known (the internal `reference_price`).
     Price,
+    /// This process holds no lease: it waits to take over from the writer (plan 1zg slice 2).
+    Standby,
 }
 
 /// What the sender of a refused request may assume (plan 1zg section 5.4, "Which answers mean
@@ -61,7 +63,7 @@ impl Unavailable {
     pub const STATUS: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
 
     /// Every reason, so a test can answer each.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Stopped,
         Self::Unavailable,
         Self::Clock,
@@ -73,6 +75,7 @@ impl Unavailable {
         Self::Records,
         Self::Backup,
         Self::Price,
+        Self::Standby,
     ];
 
     /// The answer's `code` field.
@@ -90,6 +93,7 @@ impl Unavailable {
             Self::Records => "records",
             Self::Backup => "backup",
             Self::Price => "price",
+            Self::Standby => "standby",
         }
     }
 
@@ -102,7 +106,8 @@ impl Unavailable {
             | Self::Resuming
             | Self::Opening
             | Self::Backup
-            | Self::Price => fbx_budget::RETRY_AFTER,
+            | Self::Price
+            | Self::Standby => fbx_budget::RETRY_AFTER,
             Self::Clock
             | Self::RecordsUnavailable
             | Self::RecordsUnavailablePending
@@ -115,9 +120,11 @@ impl Unavailable {
     #[must_use]
     pub const fn outcome(self) -> Outcome {
         match self {
-            Self::Resuming | Self::RecordsUnavailable | Self::Clock | Self::Paused => {
-                Outcome::NotApplied
-            }
+            Self::Resuming
+            | Self::RecordsUnavailable
+            | Self::Clock
+            | Self::Paused
+            | Self::Standby => Outcome::NotApplied,
             Self::Stopped
             | Self::Unavailable
             | Self::RecordsUnavailablePending
@@ -174,6 +181,8 @@ pub enum State {
     Paused,
     /// The writer lost its lease or stopped.
     Stopped,
+    /// This process waits for the lease another holds.
+    Standby,
 }
 
 impl State {
@@ -185,6 +194,7 @@ impl State {
             Self::Resuming => "resuming",
             Self::Paused => "paused",
             Self::Stopped => "stopped",
+            Self::Standby => "standby",
         }
     }
 
@@ -196,6 +206,7 @@ impl State {
             Self::Resuming => "journaling the scheduled times missed while down",
             Self::Paused => "trading paused: records unavailable",
             Self::Stopped => "the writer has stopped",
+            Self::Standby => "a standby: another process holds the writer lease",
         }
     }
 
@@ -207,6 +218,7 @@ impl State {
             Self::Resuming => Some(Unavailable::Resuming),
             Self::Paused => Some(Unavailable::RecordsUnavailable),
             Self::Stopped => Some(Unavailable::Stopped),
+            Self::Standby => Some(Unavailable::Standby),
         }
     }
 }
@@ -219,6 +231,37 @@ pub fn live(state: State) -> Response {
         axum::Json(serde_json::json!({"state": state.name()})),
     )
         .into_response()
+}
+
+/// What every listener of a process without the lease answers (plan 1zg rule 3): `GET
+/// /v1/live` 200 and `GET /v1/status` 503 with the state, and every other request the state's
+/// 503.
+pub fn holding(state: State) -> axum::Router {
+    let refusal = move || {
+        let why = state.refusal().unwrap_or(Unavailable::Unavailable);
+        let mut response = (
+            Unavailable::STATUS,
+            axum::Json(serde_json::json!({
+                "state": state.name(),
+                "code": why.code(),
+                "message": state.message(),
+                "outcome": why.outcome().name(),
+            })),
+        )
+            .into_response();
+        why.mark(&mut response);
+        response
+    };
+    axum::Router::new()
+        .route(
+            "/v1/live",
+            axum::routing::get(move || async move { live(state) }),
+        )
+        .route(
+            "/v1/status",
+            axum::routing::get(move || async move { refusal() }),
+        )
+        .fallback(move || async move { refusal() })
 }
 
 /// Gives a 503 from a listener whose answers carry no typed code of their own (the custody,

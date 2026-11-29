@@ -143,6 +143,20 @@ impl IoError {
         matches!(self.kind, Kind::Invalid(_))
     }
 
+    /// The database connection failed or was ended: an error with no SQLSTATE, or one of class
+    /// 08 (connection exception) or 57P (a shutdown, a crash or a start of the server), so
+    /// asking again may succeed.
+    #[must_use]
+    pub fn is_connection(&self) -> bool {
+        match &self.kind {
+            Kind::Database(e) => e.code().is_none_or(|state| {
+                let state = state.code();
+                state.starts_with("08") || state.starts_with("57P")
+            }),
+            _ => false,
+        }
+    }
+
     /// The source cannot answer now: no defined segment, no trusted time, or a failed read.
     #[must_use]
     pub const fn is_unavailable(&self) -> bool {
