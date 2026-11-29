@@ -15315,10 +15315,7 @@ async fn a_transient_error_recording_a_clean_walk_page_is_retried_and_a_permanen
     }
     walk_row_raises(&w, None).await;
     note_walk_allowed(&w, false).await;
-    let e = writer
-        .note_walk(&page)
-        .await
-        .expect_err("a missing grant");
+    let e = writer.note_walk(&page).await.expect_err("a missing grant");
     assert!(!e.is_transient(), "a missing grant is permanent: {e}");
     assert!(!writer.is_stopped(), "{e}");
     assert_eq!(

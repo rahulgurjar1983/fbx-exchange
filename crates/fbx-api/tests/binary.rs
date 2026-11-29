@@ -5453,7 +5453,11 @@ async fn a_breach_the_binary_cannot_record_holds_the_process_and_exits_3_on_sigt
         .read_to_string(&mut stderr)
         .await
         .expect("stderr reads");
-    assert_eq!(exit.code(), Some(3), "the distinct status: {exit}: {stderr}");
+    assert_eq!(
+        exit.code(),
+        Some(3),
+        "the distinct status: {exit}: {stderr}"
+    );
     assert!(
         stderr.contains("fbx-exchange: breach_not_recorded: ")
             && stderr.contains(&key.to_string())

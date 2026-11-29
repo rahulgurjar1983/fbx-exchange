@@ -18520,7 +18520,10 @@ async fn a_walk_page_the_writer_cannot_record_is_retried_and_trading_goes_on() {
     );
     clock.advance(fbx_budget::ARCHIVE_WALK_RETRY);
     let again = tokio::time::timeout(Duration::from_millis(500), lines.recv()).await;
-    assert!(again.is_err(), "no retry after a permanent failure: {again:?}");
+    assert!(
+        again.is_err(),
+        "no retry after a permanent failure: {again:?}"
+    );
     assert!(!walk.is_finished(), "the walk waits out the stall bound");
     let stopped = tokio::time::timeout(Duration::from_millis(500), s.app.stopped()).await;
     assert!(stopped.is_err(), "trading goes on: {stopped:?}");
@@ -18539,7 +18542,10 @@ async fn stops_after_the_stall_bound(
             .expect("short of the bound"),
     );
     let early = tokio::time::timeout(Duration::from_millis(500), s.app.stopped()).await;
-    assert!(early.is_err(), "the writer trades on short of the bound: {early:?}");
+    assert!(
+        early.is_err(),
+        "the writer trades on short of the bound: {early:?}"
+    );
     clock.advance(Duration::from_millis(1));
     let ended = tokio::time::timeout(Duration::from_secs(20), walk)
         .await
@@ -18601,16 +18607,23 @@ async fn a_walk_that_keeps_failing_transiently_stops_the_writer_after_the_stall_
         Arc::clone(&clock),
         report,
     ));
-    let retries = fbx_budget::ARCHIVE_WALK_STALL.as_secs() / fbx_budget::ARCHIVE_WALK_RETRY.as_secs();
+    let retries =
+        fbx_budget::ARCHIVE_WALK_STALL.as_secs() / fbx_budget::ARCHIVE_WALK_RETRY.as_secs();
     let mut advanced = Duration::ZERO;
     for _ in 1..retries {
         let line = walk_line(&mut lines).await;
-        assert!(line.starts_with("archive walk: failed, tried again in "), "{line}");
+        assert!(
+            line.starts_with("archive walk: failed, tried again in "),
+            "{line}"
+        );
         clock.advance(fbx_budget::ARCHIVE_WALK_RETRY);
         advanced += fbx_budget::ARCHIVE_WALK_RETRY;
     }
     let line = walk_line(&mut lines).await;
-    assert!(line.starts_with("archive walk: failed, tried again in "), "{line}");
+    assert!(
+        line.starts_with("archive walk: failed, tried again in "),
+        "{line}"
+    );
     stops_after_the_stall_bound(&s, &clock, walk, advanced).await;
 }
 
