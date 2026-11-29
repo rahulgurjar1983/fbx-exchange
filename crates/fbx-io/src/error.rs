@@ -102,9 +102,11 @@ impl IoError {
 
     /// The call may succeed if made again (plan 1j hardening item 3): the client's own
     /// statement bound passed, the connection closed or failed, or the database answered with a
-    /// SQLSTATE of class 08 (connection exception) or 53 (insufficient resources), 40001
-    /// (serialization failure), 40P01 (deadlock), 55P03 (lock not available), 57014 (query
-    /// canceled) or 57P01-57P03 (the server shutting down or starting). Judged by the error's
+    /// SQLSTATE of class 08 (connection exception) or 53 (insufficient resources), 25006 (read
+    /// only: a standby, as right after a failover), 40001 (serialization failure), 40003
+    /// (statement completion unknown), 40P01 (deadlock), 55P03 (lock not available), 57014
+    /// (query canceled), 57P01-57P03 (the server shutting down or starting), 57P05 (idle session
+    /// timeout) or 58030 (an I/O error). Judged by the error's
     /// type and SQLSTATE, never its text. Anything else, such as a missing grant, is permanent.
     #[must_use]
     pub fn is_transient(&self) -> bool {
@@ -228,7 +230,17 @@ fn transient_state(code: &str) -> bool {
         || code.starts_with("53")
         || matches!(
             code,
-            "40001" | "40P01" | "55P03" | "57014" | "57P01" | "57P02" | "57P03"
+            "25006"
+                | "40001"
+                | "40003"
+                | "40P01"
+                | "55P03"
+                | "57014"
+                | "57P01"
+                | "57P02"
+                | "57P03"
+                | "57P05"
+                | "58030"
         )
 }
 

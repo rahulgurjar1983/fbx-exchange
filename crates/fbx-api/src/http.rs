@@ -2295,12 +2295,12 @@ impl App {
                         until_next_walk(clock.now())
                     }
                     Err(Walked::Stopped(why)) => return why,
+                    Err(Walked::Failed(why) | Walked::Broken(why))
+                        if stall_passed(&mut failing, &clock) =>
+                    {
+                        return stalled(&commands, &why).await;
+                    }
                     Err(Walked::Failed(why)) => {
-                        let since = *failing.get_or_insert(began);
-                        let stall = since.saturating_add(fbx_budget::ARCHIVE_WALK_STALL);
-                        if clock.monotonic() >= stall {
-                            return stalled(&commands, &why).await;
-                        }
                         report(&format!(
                             "archive walk: failed, tried again in {} s: {why}",
                             fbx_budget::ARCHIVE_WALK_RETRY.as_secs()
@@ -2308,12 +2308,12 @@ impl App {
                         fbx_budget::ARCHIVE_WALK_RETRY
                     }
                     Err(Walked::Broken(why)) => {
-                        let since = *failing.get_or_insert(began);
                         report(&format!("archive walk: stopped, not retried: {why}"));
-                        clock
-                            .wake_at(since.saturating_add(fbx_budget::ARCHIVE_WALK_STALL))
-                            .await;
-                        return stalled(&commands, &why).await;
+                        failing
+                            .map_or(fbx_budget::ARCHIVE_WALK_STALL, |since| {
+                                since.saturating_add(fbx_budget::ARCHIVE_WALK_STALL)
+                            })
+                            .saturating_sub(clock.monotonic())
                     }
                 };
                 clock.wake_at(clock.monotonic().saturating_add(wait)).await;
@@ -2622,6 +2622,14 @@ fn until_next_walk(now: fbx_journal::UtcMicros) -> Duration {
     Duration::from_micros(next.saturating_sub(now.get()))
 }
 
+/// Notes a failed walk: the stall count starts at the first failure after the last recorded
+/// page, read now, and answers whether `ARCHIVE_WALK_STALL` has passed since then.
+fn stall_passed<C: Clock>(failing: &mut Option<Duration>, clock: &C) -> bool {
+    let now = clock.monotonic();
+    let since = *failing.get_or_insert(now);
+    now >= since.saturating_add(fbx_budget::ARCHIVE_WALK_STALL)
+}
+
 /// Stops the writer on a walk that recorded no progress for `ARCHIVE_WALK_STALL`, and gives the
 /// stop's cause.
 async fn stalled(commands: &mpsc::Sender<Command>, why: &str) -> String {
@@ -2730,6 +2738,9 @@ async fn run<C: Clock + 'static, F: Feed>(
             busy = true;
             if let Err(e) = service.step().await {
                 *out.cause.lock().unwrap_or_else(PoisonError::into_inner) = Some(e.to_string());
+                if service.writer().stopped_on_an_unrecorded_breach() {
+                    out.unrecorded.store(true, Ordering::SeqCst);
+                }
                 stopped = true;
             }
             steps = steps.saturating_add(1);

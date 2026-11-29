@@ -1515,14 +1515,21 @@ async fn serve(
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(|e| format!("shutdown signal: {e}"))?;
     let held = std::cell::Cell::new(false);
+    let mut signalled = false;
     listeners::serve(listeners, routers, async {
         watched.spawn(async move { format!("the archive walk ended: {}", walk.await) });
         let ended = tokio::select! {
             result = tokio::signal::ctrl_c() => match result {
-                Ok(()) => app.shutdown().await,
+                Ok(()) => {
+                    signalled = true;
+                    app.shutdown().await
+                }
                 Err(e) => Err(format!("shutdown signal: {e}")),
             },
-            _ = terminate.recv() => app.shutdown().await,
+            _ = terminate.recv() => {
+                signalled = true;
+                app.shutdown().await
+            }
             cause = app.stopped() => Err(format!("the writer stopped: {cause}")),
             ended = watched.join_next() => Err(match ended {
                 Some(Ok(why)) => why,
@@ -1531,6 +1538,11 @@ async fn serve(
             }),
         };
         match ended {
+            Err(why) if signalled && app.stopped_on_an_unrecorded_breach() => {
+                eprintln!("fbx-exchange: breach_not_recorded: {why}");
+                held.set(true);
+                Ok(())
+            }
             Err(why) if app.stopped_on_an_unrecorded_breach() => {
                 eprintln!(
                     "fbx-exchange: breach_not_recorded: {why}; not exiting, so no restart serves \

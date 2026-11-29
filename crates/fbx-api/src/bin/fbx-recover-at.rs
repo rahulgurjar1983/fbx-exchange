@@ -614,11 +614,11 @@ async fn floor_of(
             let acknowledged = Archiver::reconcile(db, store, now)
                 .await
                 .map_err(|e| match &trusted {
-                    Ok(_) => storage(&e),
-                    Err(why) => refused(format!(
+                    Err(why) if e.is_integrity_breach() || e.is_chain_break() => refused(format!(
                         "the journal or the bucket: {e}; the clock is not trusted, so no expiry \
                          is excused: {why}"
                     )),
+                    _ => storage(&e),
                 })?
                 .acknowledged();
             acknowledged
