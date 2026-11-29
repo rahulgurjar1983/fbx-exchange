@@ -5345,3 +5345,119 @@ async fn the_binary_serves_within_the_start_bound_over_an_old_journal() {
     );
     x.killed().await;
 }
+
+async fn first_segment(x: &Exchange, at_least: i64) -> fbx_journal::SegmentKey {
+    let admin = connect(&x.journal_admin()).await;
+    for _ in 0..200 {
+        let count: i64 = admin
+            .query_one("SELECT count(*) FROM segment", &[])
+            .await
+            .expect("the segment count")
+            .get(0);
+        if count >= at_least {
+            let row = admin
+                .query_one(
+                    "SELECT generation, first FROM segment ORDER BY first LIMIT 1",
+                    &[],
+                )
+                .await
+                .expect("the first segment");
+            let generation: Vec<u8> = row.get(0);
+            let first: i64 = row.get(1);
+            return fbx_journal::SegmentKey::new(
+                fbx_journal::Generation::new(u128::from_be_bytes(
+                    generation.try_into().expect("16 bytes"),
+                )),
+                u64::try_from(first).expect("a sequence"),
+            );
+        }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "polls every 100 ms until the writer has defined the segments"
+        )]
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("fewer than {at_least} segments within 20 s");
+}
+
+#[tokio::test]
+async fn a_breach_the_binary_cannot_record_holds_the_process_and_exits_3_on_sigterm() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let fifo = dir.path().join("walk");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo")
+            .success()
+    );
+    let pause = format!("archive_walk:{}", fifo.display());
+    let mut x = exchange_with(SYNCED, &[("FBX_TEST_PAUSE", pause.as_str())]).await;
+    x.serving().await;
+    let key = first_segment(&x, 3).await;
+    connect(&x.journal_admin())
+        .await
+        .batch_execute(&format!(
+            "REVOKE EXECUTE ON FUNCTION public.fbx_note_walk(bigint, bigint, bytea, bigint, bytea, text) FROM \"{}\"",
+            x.role
+        ))
+        .await
+        .expect("the writer may no longer record the walk");
+    s3().delete_object()
+        .bucket(setting(&x, "FBX_BUCKET"))
+        .key(key.to_string())
+        .send()
+        .await
+        .expect("a lock allows a delete marker");
+    release(fifo).await;
+    let addr = x.addr().await;
+    let mut stopped = false;
+    for _ in 0..200 {
+        if let Some(report) = x.died().await {
+            panic!("the process must hold on a breach it could not record: {report}");
+        }
+        if markets_answer(addr).await == Some((503, "stopped".to_owned())) {
+            stopped = true;
+            break;
+        }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "polls every 100 ms until the writer has stopped on the breach"
+        )]
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(stopped, "the writer stops on the breach within 20 s");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "gives a process that would exit on the stop 2 s to do so"
+    )]
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    if let Some(report) = x.died().await {
+        panic!("the process must hold on a breach it could not record: {report}");
+    }
+    assert_eq!(
+        markets_answer(addr).await,
+        Some((503, "stopped".to_owned())),
+        "while it holds, it answers as a stopped writer"
+    );
+    x.signal("TERM");
+    let exit = tokio::time::timeout(Duration::from_secs(30), x.child.wait())
+        .await
+        .expect("it exits within 30 s of SIGTERM")
+        .expect("an exit status");
+    let mut stderr = String::new();
+    x.child
+        .stderr
+        .take()
+        .expect("stderr")
+        .read_to_string(&mut stderr)
+        .await
+        .expect("stderr reads");
+    assert_eq!(exit.code(), Some(3), "the distinct status: {exit}: {stderr}");
+    assert!(
+        stderr.contains("fbx-exchange: breach_not_recorded: ")
+            && stderr.contains(&key.to_string())
+            && stderr.contains("could not be recorded"),
+        "it logs the unrecorded breach and its key once: {stderr}"
+    );
+}
