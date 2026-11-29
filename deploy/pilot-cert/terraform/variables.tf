@@ -21,6 +21,5 @@ variable "cert_custody_ami" {
 }
 
 variable "custody_service" {
-  type    = bool
-  default = false
+  type = bool
 }
