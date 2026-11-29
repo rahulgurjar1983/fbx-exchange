@@ -537,7 +537,7 @@ text and which `check/page_e2e/invite_browser.py:20` pins.
 
 ### Open now (with recommendations)
 
-Neither blocks slices 1-9.
+None blocks slices 1-9.
 
 1. **Plan an operator market maker?** Spec 1 rule 14 allows liquidity bots only in
    certification, on accounts labelled "certification liquidity"
@@ -558,6 +558,11 @@ Neither blocks slices 1-9.
    (`specs/001-api-and-accounts.md:390-394`), and draft plan 1r slice B builds them as public
    views. Today the page reads markets only after a session (`deploy/front/site/app.js:608-617`).
    Recommendation: yes, the panel below the sign-in card, from slice 10, once the routes exist.
+
+3. **PNG favicon and touch icon?** Browsers without SVG icons (older Safari) and the iOS home
+   screen need PNGs (32 × 32, 180 × 180). Recommendation: render them from `icon.svg` in the
+   front image's build with a pinned renderer, in a small later PR, so no generated file enters
+   git.
 
 ## 14. Theme setting
 
@@ -590,10 +595,25 @@ every device.
 | upper bar | top edge on the cap line |
 | gap between the bars | 4 (so the lower bar spans 8-12 from the top, above the middle, as an F's arm) |
 | gap from the F to "batchEx" | 3 |
-| "batchEx" | outlines of a pinned open-licence font at weight 650, cap height 24, baseline shared with the F; the font, version and licence are fixed at slice 2 (to verify: the licence allows outlines in a logo) |
+| "batchEx" | outlines of Inter 4.1 (`InterVariable.ttf`, version string "Version 4.001;git-9221beed3") at `wght` 650 and `opsz` 32, cap height 24 (Inter's 1490 of 2048 units, scale 24/1490), baseline shared with the F, shaped with kerning; 122.14 wide, its ink starting 3 after the F; the round letters dip 0.39 under the baseline, the ascenders reach the cap line |
 | clear space | 12 (half the cap height) on every side |
 | minimum size | wordmark at 16 CSS px cap height; below that, the F alone; the F alone at 16 px minimum |
 | app icon tile | 32 × 32 units, radius 6, the F centred |
+
+**The face, its source and licence (slice 2).** Inter 4.1, from its official release
+`https://github.com/rsms/inter/releases/download/v4.1/Inter-4.1.zip` (published 2024-11-16;
+`sha256sum` 9883fdd4a49d4fb66bd8177ba6625ef9a64aa45899767dde3d36aa425756b11e), licensed under the
+SIL Open Font License 1.1 (its `LICENSE.txt`). The OFL governs the Font Software; a logo drawn
+from glyph outlines is a document made with the font, which the OFL and its FAQ allow without
+a notice in the document, and no font file ships with the page. The outlines were made once on a
+workstation with fontTools 4.69.1 (`varLib.instancer` at wght 650, opsz 32) and uharfbuzz (shaping
+with kerning) in a throwaway virtual environment; the repo gains the SVG files only, no font, tool
+or build step.
+
+**Final geometry (slice 2),** in the units above: F stem `x 0, y 0, 4 × 24`; upper bar `x 6, y 0, 14
+× 4`; lower bar `x 6, y 8, 14 × 4`; "batchEx" from x 23; `logo*.svg` viewBox `0 0 145.14 24.39`;
+`icon.svg` viewBox `0 0 32 32`, tile radius 6, the F at `x 6, y 4`. On the page the wordmark is
+drawn 24 CSS px per 24 units (its cap height 24 px, over the 16 px minimum).
 
 **Colours,** contrast by the section 5 formula (need 3.0, non-text; logos are exempt in WCAG, the
 plan holds them anyway):
@@ -607,13 +627,18 @@ plan holds them anyway):
 
 The tile always uses the dark-scheme bar colours: the light `buy` #1F5FC4 on the ink tile is
 2.99, a fail. The three tile ratios are new pairs, computed with the same formula for this plan;
-slice 2 adds them to T1.
+slice 2 judges them in L2 (`check/page_logo.py`), which reads each logo file's fills, requires
+them to equal the tokens in `app.css` named in this table, and measures each against its
+background. They are not added to T1: with the slice 1 tokens they would already pass, so T1
+would gain a row that is green without slice 2's code.
 
 **Files and names.** `logo.svg` (light), `logo-dark.svg`, `logo-mono.svg`, `icon.svg` (the F on
 its tile, also the favicon), served same-origin, so the CSP needs no change. Favicon sizes: the
-SVG for browsers that take it, a 32 × 32 PNG and a 180 × 180 touch icon. Whether the PNGs are
-rendered at deploy or kept in git is settled in slice 2 by the repo's rule against generated
-files. The wordmark is `role="img"` with the accessible name "FbatchEx"; the page title becomes
+SVG for browsers that take it, a 32 × 32 PNG and a 180 × 180 touch icon. Settled in slice 2:
+the PNGs are generated files, so they are not kept in git, and rendering them at deploy needs a
+renderer in the front image's build, a new build step this slice does not add. Slice 2 ships
+the SVG icon alone (`<link rel="icon" type="image/svg+xml">`), and L5 draws it at 16, 32 and
+180 px in the browser. The PNG and touch icon wait for an owner decision (open decision 3). The wordmark is `role="img"` with the accessible name "FbatchEx"; the page title becomes
 "FbatchEx". Checks: slice 2 (L1-L5).
 
 ## 16. The market panel
