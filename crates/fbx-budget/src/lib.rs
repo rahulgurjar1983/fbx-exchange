@@ -44,6 +44,10 @@ pub const ARCHIVE_WALK_RETRY: Duration = ms(60_000);
 /// failure, before it stops the writer: a dead audit trades on for at most this long (plan 1j
 /// hardening item 3).
 pub const ARCHIVE_WALK_STALL: Duration = ms(3_600_000);
+/// The margin the archive expiry rule allows between the database's, the bucket's and the
+/// trusted clock, added once before the expiry and once after the midnight, so it excuses a
+/// missing segment later, never earlier (plan 1j hardening item 6).
+pub const ARCHIVE_EXPIRY_SKEW: Duration = ms(5_000);
 /// From the server's start to its first `/v1/markets` 200, after any uptime.
 ///
 /// It holds the lease wait, the clock wait, the archive probe, the snapshot and up to an hour
