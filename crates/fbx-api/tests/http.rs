@@ -18541,3 +18541,125 @@ async fn the_archive_walk_runs_at_start_and_again_at_midnight_utc_on_the_service
         "the midnight walk starts where the first ended: {first} then {second}"
     );
 }
+
+async fn band_server() -> (Server, Arc<ManualClock>, Arc<FixedFeed>) {
+    let p = parts().await;
+    let db = JournalDb::connect(&p.journal_url, "http", p.lease)
+        .await
+        .expect("the lease is free");
+    let writer = Writer::start(db, p.store.clone(), G1, now_micros(), TEST_CLOCK_ERROR_NS)
+        .await
+        .expect("start");
+    let clock = Arc::new(ManualClock::new(now_micros(), HEALTHY));
+    let feed = Arc::new(FixedFeed::new(None));
+    let s = Box::pin(serve_writer_with_feed(
+        p,
+        Arc::clone(&clock),
+        config(),
+        writer,
+        BackupSource::None,
+        ServiceConfig {
+            seal_interval: Duration::from_hours(1),
+            custody_lease: fbx_budget::CUSTODY_LEASE,
+        },
+        Arc::clone(&feed),
+    ))
+    .await;
+    #[expect(clippy::disallowed_methods, reason = "the served loop's first steps")]
+    ticking(&clock, tokio::time::sleep(fbx_budget::TICK * 2)).await;
+    (s, clock, feed)
+}
+
+/// Waits for two service turns after the call: a reply comes from a turn's dispatch and that
+/// turn publishes after it, so the second reply follows the first turn's publication.
+async fn after_a_published_turn(s: &Server) {
+    for _ in 0..2 {
+        s.app.journal_head().await.expect("the service answers");
+    }
+}
+
+#[tokio::test]
+async fn markets_states_the_reference_its_time_and_the_prices_accepted_now() {
+    let (s, clock, feed) = band_server().await;
+    let at = clock.now_utc();
+    feed.set(Some(quote_at(5_946_003, at)));
+    after_a_published_turn(&s).await;
+    let v = markets_of(&s).await;
+    assert_eq!(
+        v["reference"],
+        json!({"price": "59460.03", "time": time_text(at)}),
+        "{v}"
+    );
+    assert_eq!(v["collar_percent"], "10", "{v}");
+    assert_eq!(
+        v["accepted"],
+        json!({"buy_max": "65406.03", "sell_min": "53514.03"}),
+        "a 10% collar on 5,946,003 ticks: 6,540,603.3 rounds down for a buy, 5,351,402.7 up for a sell: {v}"
+    );
+}
+
+#[tokio::test]
+async fn markets_says_no_reference_when_the_exchange_has_none() {
+    let (s, _clock, feed) = band_server().await;
+    feed.set(None);
+    after_a_published_turn(&s).await;
+    let v = markets_of(&s).await;
+    assert_eq!(v["reference"], Value::Null, "{v}");
+    assert_eq!(v["accepted"], Value::Null, "{v}");
+    assert_eq!(v["collar_percent"], "10", "{v}");
+}
+
+fn ticks_of(text: &Value) -> u64 {
+    let text = text.as_str().expect("a decimal string");
+    let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
+    let cents = format!("{fraction:0<2}");
+    assert_eq!(cents.len(), 2, "{text} has at most two decimal places");
+    format!("{whole}{cents}")
+        .parse()
+        .expect("a whole number of ticks")
+}
+
+#[tokio::test]
+async fn the_prices_markets_accepts_now_are_the_engines_own_edges() {
+    let (s, clock, feed) = band_server().await;
+    let mut keys = Vec::new();
+    for account in [A, B] {
+        ticking(&clock, s.app.open_account(account))
+            .await
+            .expect("provisioned");
+        let key = s.key(account, Scope::Trade, &[]).await;
+        let (status, v) = ticking(&clock, s.call(&key, "POST", "/v1/faucet", Value::Null)).await;
+        assert_eq!(status, 200, "{v}");
+        keys.push(key);
+    }
+    feed.set(Some(quote_at(5_946_003, clock.now_utc())));
+    after_a_published_turn(&s).await;
+    let v = markets_of(&s).await;
+    let buy_max = ticks_of(&v["accepted"]["buy_max"]);
+    let sell_min = ticks_of(&v["accepted"]["sell_min"]);
+    for (key, client_id, side, price, want) in [
+        (&keys[0], 1, "buy", buy_max + 1, Some("collar")),
+        (&keys[0], 2, "buy", buy_max, None),
+        (&keys[1], 3, "sell", sell_min - 1, Some("collar")),
+        (&keys[1], 4, "sell", sell_min, None),
+    ] {
+        feed.set(Some(quote_at(5_946_003, clock.now_utc())));
+        let (status, answer) = ticking(
+            &clock,
+            s.call(key, "POST", "/v1/orders", order(client_id, side, price, 1)),
+        )
+        .await;
+        match want {
+            Some(code) => assert_eq!(
+                (status, answer["code"].clone()),
+                (409, json!(code)),
+                "a {side} at {price} ticks: {answer}"
+            ),
+            None => assert_eq!(
+                (status, answer["reply"].clone()),
+                (200, json!("accepted")),
+                "a {side} at {price} ticks: {answer}"
+            ),
+        }
+    }
+}

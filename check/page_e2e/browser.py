@@ -535,14 +535,29 @@ def lost_places(run, page, opened):
     expect(history_items(page, f"Fill of order {order}:")).to_have_count(1)
     passed("a lost place that fills is found through its client id in the history, and its fill shows")
 
+    posts = len(bodies(run, "POST", "/v1/orders"))
+    place(page, "buy", "100000.00", "0.2000")
+    expect(status_line(page)).to_contain_text("not sent: not enough balance")
+    if len(bodies(run, "POST", "/v1/orders")) != posts:
+        fail("a buy over the page's own available balance was sent")
+
+    def richer(route):
+        answer = route.fetch()
+        body = answer.json()
+        body["usdt_available"] = "100000000000"
+        route.fulfill(response=answer, json=body)
+
+    page.route("**/v1/balance", richer)
+    expect(page.get_by_label("USDT available")).to_have_text("100000.000000")
     seen["history"] = False
     place(page, "buy", "100000.00", "0.2000")
     expect(status_line(page)).to_contain_text("outcome unknown")
+    page.unroute("**/v1/balance")
     seen["history"] = True
     if seen["dropped"][-1].get("code") != "funds":
         fail(f"the oversized buy was not rejected for funds: {seen['dropped'][-1]}")
     expect(status_line(page)).to_contain_text("rejected: not enough balance")
-    passed("a lost place that was rejected is found through its client id in the history, with its reason")
+    passed("a buy over the page's available balance is not sent; with a larger balance read the page sends it, and a lost place that was rejected is found through its client id in the history, with its reason")
     page.unroute("**/v1/orders")
     page.unroute(HISTORY)
 
@@ -966,6 +981,140 @@ def refusals(run, page):
     passed("a price of 100000.005 and a size of 0 are refused with no request sent")
 
 
+MARKETS = re.compile(r".*/v1/markets$")
+UTC_TIME = r"\d{2}:\d{2}:\d{2} UTC"
+
+
+def units(text, places):
+    whole, _, frac = text.strip().partition(".")
+    if not whole.isdigit() or len(frac) > places or (frac and not frac.isdigit()):
+        fail(f"{text!r} is not a decimal with at most {places} places")
+    return int(whole) * 10 ** places + int((frac + "0" * places)[:places])
+
+
+def posts_after(run, before):
+    return [r for r in run.requests[before:] if r.method == "POST" and r.url == BASE + "/v1/orders"]
+
+
+def not_sent(run, page, side, price_text, size_text, words):
+    before = len(run.requests)
+    place(page, side, price_text, size_text)
+    expect(status_line(page)).to_have_text(words)
+    settled(page)
+    if posts_after(run, before):
+        fail(f"a {side} at {price_text} for {size_text} BTC was sent: the page should have said {words!r} instead")
+
+
+def altered_markets(page, change):
+    def alter(route):
+        answer = route.fetch()
+        body = answer.json()
+        change(body)
+        route.fulfill(response=answer, json=body)
+
+    page.route(MARKETS, alter)
+
+
+def price_hints(run, page):
+    settled(page)
+    write(page, page.get_by_role("button", name="Cancel all"))
+    settled(page)
+    real = page.request.get("/v1/markets").json()
+    if real.get("accepted") != {"buy_max": "110000", "sell_min": "90000"} or real["reference"]["price"] != "100000":
+        fail(f"the page check's stack has no reference of 100000.00 with its 10% band: {real}")
+    expect(page.get_by_label("Reference price")).to_have_text(re.compile(r"^Reference price: 100000\.00 USDT, from " + UTC_TIME + r"\.$"))
+    passed("P1 the_order_form_shows_the_reference_price_and_its_time: the price panel shows the reference /v1/markets serves, with its time in UTC")
+
+    page.get_by_label("Side").select_option("sell")
+    expect(page.get_by_label("Prices accepted now")).to_have_text("Lowest sell price accepted now: 90000.00 USDT.")
+    page.get_by_label("Side").select_option("buy")
+    expect(page.get_by_label("Prices accepted now")).to_have_text("Highest buy price accepted now: 110000.00 USDT.")
+    passed("P2 the_accepted_price_follows_the_side: a sell shows the lowest sell price accepted now, a buy the highest buy price, from /v1/markets accepted")
+
+    not_sent(run, page, "sell", "89999.99", "0.0001",
+             "not sent: the price is too far from the reference; the lowest sell price accepted now is 90000.00 USDT")
+    not_sent(run, page, "buy", "110000.01", "0.0001",
+             "not sent: the price is too far from the reference; the highest buy price accepted now is 110000.00 USDT")
+    passed("P3 a_price_outside_the_band_is_not_sent: a sell one tick under the lowest accepted price and a buy one tick over the highest show the refusal's sentence with the edge, and no order is sent")
+
+    btc = units(page.get_by_label("BTC available").inner_text(), 8)
+    most = btc // 10_000
+    page.get_by_label("Side").select_option("sell")
+    expect(page.get_by_label("Available to spend")).to_have_text(
+        f"Available: {page.get_by_label('BTC available').inner_text()} BTC. You can sell at most {most // 10_000}.{most % 10_000:04d} BTC.")
+    not_sent(run, page, "sell", "100000.00", "1",
+             f"not sent: not enough balance; you can sell at most {most // 10_000}.{most % 10_000:04d} BTC now")
+    passed("P4 a_size_over_the_balance_is_not_sent: a sell of 1 BTC with less available shows not enough balance with the most it can sell, and no order is sent")
+
+    place(page, "buy", "95000.00", "0.0001")
+    expect(open_rows(page, "95000.00")).to_have_count(1)
+    expect(page.get_by_label("USDT reserved")).not_to_have_text("0.000000")
+    settled(page)
+    shown = page.get_by_label("USDT available").inner_text()
+    reserved = units(page.get_by_label("USDT reserved").inner_text(), 6)
+    available = units(shown, 6)
+    fee = int(real["taker_fee_micros"])
+    page.get_by_label("Side").select_option("buy")
+    page.get_by_label("Price").fill("95000.00")
+    lots = min((available - fee) // 9_500_000, int(real["max_lots"]))
+    expect(page.get_by_label("Available to spend")).to_have_text(
+        f"Available: {shown} USDT. At 95000.00 USDT you can buy at most {lots // 10_000}.{lots % 10_000:04d} BTC.")
+    with_reserved = min((available + reserved - fee) // 9_500_000, int(real["max_lots"]))
+    if with_reserved == lots:
+        fail("the resting buy's reserve is too small to tell the available balance from the total")
+    passed(f"P5 the_available_balance_excludes_reserved_funds: with {reserved} micro-USDT reserved by a resting buy, the panel shows the available {shown} USDT and the most it can buy is floor((available - fee) / price) lots")
+
+    place(page, "buy", "1.00", "0.0001")
+    expect(page.get_by_label("Price note")).to_have_text("No sell can match this price now: the lowest sell price accepted now is 90000.00 USDT.")
+    expect(status_line(page)).to_contain_text("accepted as order")
+    expect(open_rows(page, "1.00")).to_have_count(1)
+    place(page, "sell", "120000.00", "0.0001")
+    expect(page.get_by_label("Price note")).to_have_text("No buy can match this price now: the highest buy price accepted now is 110000.00 USDT.")
+    expect(status_line(page)).to_contain_text("accepted as order")
+    expect(open_rows(page, "120000.00")).to_have_count(1)
+    page.get_by_label("Side").select_option("buy")
+    page.get_by_label("Price").fill("100000.00")
+    expect(page.get_by_label("Price note")).to_have_text("")
+    passed("P6 an_order_that_cannot_fill_now_is_sent_with_a_note: a buy at 1.00 says no sell can match it and a sell at 120000.00 says no buy can match it; both are sent and accepted, as the engine accepts them")
+    write(page, page.get_by_role("button", name="Cancel all"))
+    expect(open_rows(page, "120000.00")).to_have_count(0)
+
+    state = {"stale": True}
+
+    def stale(body):
+        if state["stale"]:
+            body["accepted"] = {"buy_max": "200000", "sell_min": "1"}
+
+    def sent(route):
+        if route.request.method == "POST":
+            state["stale"] = False
+        route.continue_()
+
+    altered_markets(page, stale)
+    expect(page.get_by_label("Prices accepted now")).to_have_text("Highest buy price accepted now: 200000.00 USDT.")
+    page.route("**/v1/orders", sent)
+    before = len(run.requests)
+    place(page, "sell", "89999.99", "0.0001")
+    expect(status_line(page)).to_have_text("rejected: the price is too far from the reference; the lowest sell price accepted now is 90000.00 USDT")
+    page.unroute("**/v1/orders")
+    page.unroute(MARKETS)
+    if len(posts_after(run, before)) != 1:
+        fail("the sell priced inside a stale band was not sent once")
+    passed("P7 the_server_stays_the_authority: with the page holding a stale band the sell is sent, the server refuses it collar, and the page shows the refusal with the fresh edge")
+
+    def none(body):
+        body["reference"] = None
+        body["accepted"] = None
+
+    altered_markets(page, none)
+    expect(page.get_by_label("Reference price")).to_have_text("Reference price: none now; orders are refused until the exchange has one.")
+    expect(page.get_by_label("Prices accepted now")).to_have_text("No price is accepted now.")
+    page.unroute(MARKETS)
+    expect(page.get_by_label("Reference price")).to_have_text(re.compile(r"^Reference price: 100000\.00 USDT"))
+    settled(page)
+    passed("P8 no_reference_is_said_in_words: a markets answer with no reference shows none now and no accepted price")
+
+
 def csrf(run, page):
     token = session(page)["csrf"]
     origin = BASE
@@ -1266,6 +1415,11 @@ def main():
         ctx, page, email, password, secret, step, opened = main_flow(run)
         refusals(run, page)
         lost_places(run, page, opened)
+        price_hints(run, page)
+        if os.environ.get("FBX_PAGE_STAGE") == "order":
+            ctx.close()
+            browser.close()
+            return
         recovery_and_throttling(run, page, opened)
         csrf(run, page)
         history_markup(run, page)
