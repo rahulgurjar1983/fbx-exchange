@@ -2737,6 +2737,87 @@ async fn a_take_whose_steps_run_late_ends_at_the_bound_from_the_acquisition() {
 }
 
 #[tokio::test]
+async fn a_take_whose_connect_answers_late_after_the_acquisition_ends_at_the_bound_from_the_acquisition()
+ {
+    let mut x = exchange_with(SYNCED, &[("FBX_HOLDER", "writer-a")]).await;
+    x.serving().await;
+    let (epoch, _) = lease_row(&x).await;
+    let acquisition = x.dir.path().join("take_acquired");
+    let record = x.dir.path().join("take_record");
+    for fifo in [&acquisition, &record] {
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(fifo)
+                .status()
+                .expect("mkfifo")
+                .success()
+        );
+    }
+    let pause = format!(
+        "take_acquired:{},take_record:{}",
+        acquisition.display(),
+        record.display()
+    );
+    x.settings.push(("FBX_TEST_PAUSE".to_owned(), pause));
+    let (mut writer, _writer_out) = x.beside("standby-b");
+    answers_standby(&mut x).await;
+    writer.kill().await.expect("the writer is killed");
+    fbx_test_db::advance_lease_clock(&x.journal_admin(), LEASE_GONE).await;
+    let held = holding(&acquisition, fbx_budget::MIN_LEASE).await;
+    let acquired = std::time::Instant::now();
+    assert_eq!(
+        lease_row(&x).await,
+        (epoch + 1, "standby-b".to_owned()),
+        "the standby holds the lease while its connect is held after the acquisition"
+    );
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "holds the session statement after the acquisition for half the bound"
+    )]
+    tokio::time::sleep(fbx_budget::TAKEOVER_CONNECT_BOUND / 2).await;
+    drop(held);
+    let _record_held = holding(&record, fbx_budget::TAKEOVER_CONNECT_BOUND).await;
+    let stderr = x.exit().await;
+    let ended = acquired.elapsed();
+    let bound = fbx_budget::TAKEOVER_CONNECT_BOUND;
+    assert!(
+        stderr.contains(&format!(
+            "the launch record read: not done within {} ms of the take",
+            bound.as_millis()
+        )),
+        "the late step is named with the bound: {stderr}"
+    );
+    assert!(
+        ended >= bound.saturating_sub(bound / 4) && ended < bound.saturating_add(bound / 4),
+        "the start ends at the bound measured from the acquisition, not from the connect's return: {ended:?}"
+    );
+    let written: i64 = connect(&x.journal_url)
+        .await
+        .query_one(
+            "SELECT count(*) FROM journal WHERE epoch = $1",
+            &[&(epoch + 1)],
+        )
+        .await
+        .expect("the journal")
+        .get(0);
+    assert_eq!(written, 0, "no writer started at the late take");
+    let released: bool = connect(&x.journal_admin())
+        .await
+        .query_one(
+            "SELECT expires_at = '-infinity' FROM lease WHERE id = 1",
+            &[],
+        )
+        .await
+        .expect("the lease row")
+        .get(0);
+    assert_eq!(
+        (lease_row(&x).await, released),
+        ((epoch + 1, "standby-b".to_owned()), false),
+        "the late take leaves its lease to lapse, not released"
+    );
+}
+
+#[tokio::test]
 async fn a_chronyc_that_answers_slowly_still_feeds_the_clock() {
     let mut x = exchange(SYNCED).await;
     x.serving().await;
