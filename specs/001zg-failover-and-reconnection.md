@@ -138,7 +138,7 @@ quorum. That stack is gone; nothing is reused.
   `TAKEOVER_CONNECT_BOUND` (7.5 s, half of `MIN_LEASE`, so the writer's first renewal still comes
   inside the lease it took). The bound is one deadline, taken on the process's monotonic clock
   just before the statement that takes the lease (`fbx_acquire`) is sent
-  (`JournalDb::lease_asked`): the lease cannot have been acquired earlier than that instant, so
+  (`JournalDb::connect_asked`): the lease cannot have been acquired earlier than that instant, so
   the deadline never overstates the time left. The database's own acquisition time is not used:
   it is read on another clock, and a gap between the two clocks could overstate it. The session
   statement the connect sends after the acquisition (its `transaction_timeout`) counts against
