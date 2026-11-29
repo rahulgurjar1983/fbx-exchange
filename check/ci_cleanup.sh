@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+"$(dirname "$0")/ci_legacy_minio_stop.sh"
 stop_out="$("$(dirname "$0")/ci_leftover_stop.sh")"
 printf '%s\n' "$stop_out"
 command -v docker >/dev/null || { echo "docker is required" >&2; exit 1; }

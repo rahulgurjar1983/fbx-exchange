@@ -9,6 +9,20 @@ done
 minio_bin="${MINIO_BIN:-$HOME/.local/bin/minio}"
 [ -x "$minio_bin" ] || { echo "FAIL: MinIO is required at $minio_bin (crates/fbx-io/README.md)" >&2; exit 1; }
 
+minio_api_port() {
+  local line port
+  [ -f "$1" ] || return 1
+  while IFS= read -r line; do
+    [[ "$line" =~ ^API:\ http://127\.0\.0\.1:([0-9]{1,5})([[:space:]]|$) ]] || continue
+    port=$((10#${BASH_REMATCH[1]}))
+    if [ "$port" -ge 1 ] && [ "$port" -le 65535 ]; then
+      printf '%s\n' "$port"
+      return 0
+    fi
+  done <"$1"
+  return 1
+}
+
 data="$(mktemp -d /dev/shm/fbx-minio-race.XXXXXX)"
 log="$data.log"
 minio_pid=""
@@ -42,7 +56,7 @@ ready=0
 ep=""
 for ((i = 0; i < 60; i++)); do
   kill -0 "$minio_pid" 2>/dev/null || { cat "$log" >&2; echo "FAIL: MinIO exited" >&2; exit 1; }
-  [ -n "$ep" ] || ep="$(sed -n 's|^API: \(http://127\.0\.0\.1:[0-9][0-9]*\).*|\1|p' "$log" | head -n 1)"
+  port="$(minio_api_port "$log")" && ep="http://127.0.0.1:$port" || ep=""
   if [ -n "$ep" ] && curl -sf -o /dev/null --max-time 2 "$ep/minio/health/live"; then ready=1; break; fi
   sleep 1
 done

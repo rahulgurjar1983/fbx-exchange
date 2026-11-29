@@ -15,16 +15,45 @@ ours() {
   [ -r "/proc/$1/cmdline" ] && tr '\0' '\n' <"/proc/$1/cmdline" | grep -qxF "$minio_data"
 }
 
+unrecorded() {
+  local proc
+  local -a args
+  for proc in /proc/[0-9]*; do
+    [ -O "$proc" ] || continue
+    args=()
+    mapfile -d '' -t args <"$proc/cmdline" 2>/dev/null || continue
+    [ "${#args[@]}" -ge 3 ] && [ "${args[1]}" = server ] && [ "${args[2]}" = "$minio_data" ] && echo "${proc#/proc/}"
+  done
+  return 0
+}
+
 stop_minio() {
+  local -a pids=()
   if [ -f "$minio_pid" ]; then
     old=$(head -n 1 "$minio_pid")
-    if [ -n "$old" ] && ours "$old"; then
-      kill "$old"
-      for _ in $(seq 1 40); do ours "$old" || break; sleep 0.25; done
-      if ours "$old"; then echo "MinIO $old did not stop" >&2; exit 1; fi
-    fi
-    rm -f "$minio_pid"
+    if [ -n "$old" ] && ours "$old"; then pids+=("$old"); fi
   fi
+  mapfile -t -O "${#pids[@]}" pids < <(unrecorded)
+  for p in "${pids[@]}"; do kill "$p" 2>/dev/null || true; done
+  for p in "${pids[@]}"; do
+    for _ in $(seq 1 40); do ours "$p" || break; sleep 0.25; done
+    if ours "$p"; then echo "MinIO $p did not stop" >&2; exit 1; fi
+  done
+  rm -f "$minio_pid"
+}
+
+minio_api_port() {
+  local line port
+  [ -f "$1" ] || return 1
+  while IFS= read -r line; do
+    [[ "$line" =~ ^API:\ http://127\.0\.0\.1:([0-9]{1,5})([[:space:]]|$) ]] || continue
+    port=$((10#${BASH_REMATCH[1]}))
+    if [ "$port" -ge 1 ] && [ "$port" -le 65535 ]; then
+      printf '%s\n' "$port"
+      return 0
+    fi
+  done <"$1"
+  return 1
 }
 
 stop_pg() {
@@ -73,7 +102,7 @@ ready=0
 minio_port=""
 for _ in $(seq 1 60); do
   kill -0 "$started_pid" 2>/dev/null || { echo "MinIO exited; see $minio_log" >&2; exit 1; }
-  [ -n "$minio_port" ] || minio_port="$(sed -n 's|^API: http://127\.0\.0\.1:\([0-9][0-9]*\).*|\1|p' "$minio_log" | head -n 1)"
+  minio_port="$(minio_api_port "$minio_log")" || minio_port=""
   if [ -n "$minio_port" ] && docker exec "$pg" pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1 \
     && curl -sf -o /dev/null "http://127.0.0.1:$minio_port/minio/health/live"; then
     ready=1

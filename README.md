@@ -494,7 +494,7 @@ each test binary and how many tests passed.
 | The daily dependency audit (plan 1ze): its scan and issue filing on recorded `cargo audit` and `cargo deny` output against a stand-in GitHub, one issue per advisory, a fetch failure its own issue, and its workflow's pins and permissions | `python3 -I check/daily_audit_selftest.py` | `PASS` |
 | The test environment | `check/test_env_parallel.sh && check/test_db_volume_selftest.sh && check/ci_minio_stop_selftest.sh && python3 check/pg_ready.py` | every line `PASS` |
 | The test MinIO keeps a new bucket's Object Lock while buckets are listed, and CI builds only the patched MinIO (#179) | `check/minio_lock_race.sh && check/minio_lock_race_selftest.sh && check/ci_minio_build_selftest.sh` | three `PASS` lines |
-| CI's clean-up stops an earlier job's leftovers and says why Docker refused | `check/ci_leftover_stop_selftest.sh && check/ci_cleanup_selftest.sh` | two `PASS` lines |
+| CI's clean-up stops an earlier job's leftovers, once the old CI MinIO on `/dev/shm/minio-data`, and says why Docker refused | `check/ci_leftover_stop_selftest.sh && check/ci_cleanup_selftest.sh` | two `PASS` lines |
 | Each runner's slot (plan 1zh): its own tool, Cargo and rustup homes and MinIO data, refused when unset, unknown or held twice; two cold downloads of one file at once | `check/ci_slot_selftest.sh && check/ci_tools_download_selftest.sh` | two `PASS` lines |
 | A cancelled CI step's processes die with it, and the clean-up waits once for Docker after a stop | `python3 -I check/ci_step_shell_selftest.py && check/ci_cleanup_settle_selftest.sh` | every line `PASS` |
 | README current, model covers the repo | `python3 check/repodocs.py check` | last line starts `PASS` |

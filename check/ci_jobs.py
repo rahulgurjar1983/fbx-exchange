@@ -1,5 +1,6 @@
 import argparse
 import re
+import shlex
 import sys
 from pathlib import Path
 
@@ -18,7 +19,10 @@ SHARED = [
     (re.compile(r"(?:127\.0\.0\.1|localhost|0\.0\.0\.0):(?!0(?![0-9]))[0-9]+"), "names a fixed TCP port, which a second slot on the server cannot bind"),
     (re.compile(r"\.cache/fbx-ci(?![-/]slots)(?![A-Za-z0-9_-])"), "names the box-wide tool home ~/.cache/fbx-ci, which check/ci_slot.sh replaces with the slot's"),
 ]
-FIXED_PORT = re.compile(r"^(?:[0-9.]+:)?[0-9]+:[0-9]+(?:/(?:tcp|udp))?$")
+PORT_NUMBERS = re.compile(r"[0-9]+(?:-[0-9]+)?")
+PROTOCOL = re.compile(r"/(?:tcp|udp|sctp)$")
+PUBLISH_FLAGS = {"-p", "--publish"}
+HOST_NETWORK = {"--network=host", "--net=host"}
 SCHEDULED_TRIGGERS = {"schedule", "workflow_dispatch"}
 JOB_GRANTS = {("contents", "read"), ("issues", "write")}
 FILING_RUNS = ("python3 -I check/daily_audit.py file", "python3 -I check/fuzz_journal.py file")
@@ -82,9 +86,82 @@ def env_problems(owner, where):
     return found
 
 
+def host_port(mapping):
+    text = PROTOCOL.sub("", mapping.strip())
+    if text.startswith("["):
+        address, bracket, rest = text[1:].partition("]")
+        if not bracket or not address or not rest.startswith(":"):
+            return None
+        parts = rest[1:].split(":")
+        if len(parts) != 2:
+            return None
+    else:
+        parts = text.split(":")
+        if len(parts) > 3:
+            return None
+        parts = parts[-2:]
+    if not PORT_NUMBERS.fullmatch(parts[-1]):
+        return None
+    if len(parts) == 1:
+        return ""
+    if parts[0] and not PORT_NUMBERS.fullmatch(parts[0]):
+        return None
+    return parts[0]
+
+
+def mapping_problem(port, where):
+    if isinstance(port, bool) or not isinstance(port, (str, int)):
+        return f"{where}: port {port!r} is not Docker's short syntax; give only the container port"
+    host = host_port(str(port))
+    if host is None:
+        return f"{where}: port {port!r} does not parse as [address:][host port:]container port; give only the container port"
+    if host:
+        return f"{where}: maps the fixed host port {port!r}; give only the container port"
+    return None
+
+
+def published(options):
+    tokens = shlex.split(options)
+    found = []
+    for i, token in enumerate(tokens):
+        if token in PUBLISH_FLAGS:
+            found.append(tokens[i + 1] if i + 1 < len(tokens) else "")
+        elif token.startswith("--publish="):
+            found.append(token.partition("=")[2])
+        elif token.startswith("-p") and not token.startswith("--"):
+            found.append(token[2:])
+    return found
+
+
+def host_network(options):
+    tokens = shlex.split(options)
+    pairs = zip(tokens, tokens[1:] + [""])
+    return any(token in HOST_NETWORK or (token in ("--network", "--net") and value == "host") for token, value in pairs)
+
+
 def port_problems(owner, where):
-    ports = owner.get("ports") if isinstance(owner, dict) else None
-    return [f"{where}: maps the fixed host port {port!r}; give only the container port" for port in ports or [] if FIXED_PORT.match(str(port).strip())]
+    if not isinstance(owner, dict):
+        return []
+    found = []
+    ports = owner.get("ports")
+    for port in ports if isinstance(ports, list) else ([] if ports is None else [ports]):
+        problem = mapping_problem(port, where)
+        if problem:
+            found.append(problem)
+    options = owner.get("options")
+    if options is not None:
+        try:
+            publishes = published(str(options))
+            on_host = host_network(str(options))
+        except ValueError as e:
+            return found + [f"{where}: options {options!r} do not parse as a shell line: {e}"]
+        for value in publishes:
+            problem = mapping_problem(value, f"{where} options")
+            if problem:
+                found.append(problem)
+        if on_host:
+            found.append(f"{where}: options put it on the host network, where every port it opens is fixed on the host")
+    return found
 
 
 def slot_problems(job, where):
@@ -93,6 +170,9 @@ def slot_problems(job, where):
         if "run" in step:
             if str(step["run"]).strip() != SLOT_STEP:
                 return [f"{where}: its first run step is not {SLOT_STEP!r}, so it runs on the box-wide homes and MinIO data"]
+            extra = sorted(set(step) - {"name", "run"})
+            if extra:
+                return [f"{where}: its {SLOT_STEP!r} step also sets {extra!r}, so it may be skipped, fail softly or see another environment; it may set only name and run"]
             return []
         if str(step.get("uses", "")).partition("@")[0] != "actions/checkout":
             return [f"{where}: {step.get('uses')} runs before {SLOT_STEP!r} sets the slot's homes"]
@@ -237,9 +317,24 @@ def action_problems(action, name):
     return found
 
 
+class Yaml12Loader(yaml.SafeLoader):
+    pass
+
+
+Yaml12Loader.yaml_implicit_resolvers = {
+    first: [(tag, regexp) for tag, regexp in resolvers if tag != "tag:yaml.org,2002:int"]
+    for first, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
+}
+Yaml12Loader.add_implicit_resolver(
+    "tag:yaml.org,2002:int",
+    re.compile(r"^(?:[-+]?[0-9]+|0o[0-7]+|0x[0-9a-fA-F]+)$"),
+    list("-+0123456789"),
+)
+
+
 def load(path):
     try:
-        return yaml.safe_load(path.read_text()), None
+        return yaml.load(path.read_text(), Loader=Yaml12Loader), None
     except (OSError, yaml.YAMLError) as e:
         return None, f"{path}: unreadable: {e}"
 
