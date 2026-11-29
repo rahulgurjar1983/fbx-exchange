@@ -18594,6 +18594,44 @@ async fn a_walk_that_cannot_record_stops_the_writer_after_the_stall_bound() {
 }
 
 #[tokio::test]
+async fn a_permanent_walk_failure_fixed_within_the_stall_bound_keeps_trading() {
+    let p = parts().await;
+    let writer = seeded(&p, 5).await;
+    walk_note_revoked(&p).await;
+    let clock = Arc::new(ManualClock::new(now_micros(), HEALTHY));
+    let s = Box::pin(serve_writer(p, Arc::clone(&clock), config(), writer)).await;
+    let (report, mut lines) = walk_lines();
+    let walk = tokio::spawn(s.app.archive_walk(
+        s.parts.journal_url.clone(),
+        s.parts.store.clone(),
+        Arc::clone(&clock),
+        report,
+    ));
+    let line = walk_line(&mut lines).await;
+    assert!(
+        line.starts_with("archive walk: stopped, not retried: "),
+        "{line}"
+    );
+    connect(&s.parts.journal_admin)
+        .await
+        .batch_execute(&format!(
+            "GRANT EXECUTE ON FUNCTION public.fbx_note_walk(bigint, bigint, bytea, bigint, bytea, text) TO \"{}\"",
+            s.parts.role
+        ))
+        .await
+        .expect("the grant is fixed");
+    clock.advance(fbx_budget::ARCHIVE_WALK_STALL);
+    let line = walk_line(&mut lines).await;
+    assert!(
+        line.starts_with("archive walk: ") && line.contains(" checked, "),
+        "fixed within the bound, the walk at the bound records and goes on: {line}"
+    );
+    let stopped = tokio::time::timeout(Duration::from_millis(500), s.app.stopped()).await;
+    assert!(stopped.is_err(), "trading goes on: {stopped:?}");
+    assert!(!walk.is_finished(), "the walk goes on");
+}
+
+#[tokio::test]
 async fn a_walk_that_keeps_failing_transiently_stops_the_writer_after_the_stall_bound() {
     let p = parts().await;
     let writer = seeded(&p, 5).await;
