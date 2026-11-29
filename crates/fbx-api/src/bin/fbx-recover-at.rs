@@ -11,7 +11,7 @@
 //! and the server read it: `RECORD_RETENTION` in production, which refuses any value but 2557
 //! before it connects, else the days given), `FBX_ARCHIVE_EXPIRY_DAYS` (the bucket's
 //! expiry, through `fbx_api::retention::archive_expiry_for` as the server reads it: required in
-//! every phase but production, refused in production), `FBX_S3_PATH_STYLE` and the AWS SDK's own settings, as `fbx-exchange` reads them. It refuses two URLs that name different databases. Under the writer lease it
+//! every phase but production, refused in production, and judged at a trusted time: `FBX_CHRONYC`, default `chronyc`, must say the clock is trusted, or no expiry is excused), `FBX_S3_PATH_STYLE` and the AWS SDK's own settings, as `fbx-exchange` reads them. It refuses two URLs that name different databases. Under the writer lease it
 //! first refuses a breach an archive walk recorded (plan 1j section 4.2), before it changes anything, then finds the floor the exchange's own `verified_run` would answer, checks the cut against the segments the bucket holds, and in one transaction deletes
 //! the journal and segment rows past the cut and appends the recovery record of a new
 //! generation. It prints one JSON line on standard output and exits 0 when the recovery is
@@ -29,7 +29,7 @@ use std::time::Duration;
 use aws_config::BehaviorVersion;
 use fbx_api::recover_at::orphans;
 use fbx_api::retention::{archive_expiry_for, environment_named, retention_for};
-use fbx_api::{BackupPosition, VerifiedRun};
+use fbx_api::{BackupPosition, VerifiedRun, read_chronyc};
 use fbx_io::{Archiver, IoError, JournalDb, SegmentStore, is_mainnet};
 use fbx_journal::{
     Chain, Checkpoint, Generation, Position, Record, RecordHash, Segment, SegmentKey, UtcMicros,
@@ -142,6 +142,7 @@ struct Settings {
     bucket: String,
     retention: Duration,
     expiry: Option<Duration>,
+    chronyc: String,
     path_style: bool,
     bound: Duration,
     at: u64,
@@ -204,6 +205,7 @@ impl Settings {
         let admin_url = required("FBX_ADMIN_URL")?;
         let bucket = required("FBX_BUCKET")?;
         let (retention, expiry) = retention()?;
+        let chronyc = setting("FBX_CHRONYC")?.unwrap_or_else(|| "chronyc".to_owned());
         let path_style = match setting("FBX_S3_PATH_STYLE")?.as_deref() {
             None | Some("0") => false,
             Some("1") => true,
@@ -288,6 +290,7 @@ impl Settings {
             bucket,
             retention,
             expiry,
+            chronyc,
             path_style,
             bound,
             at,
@@ -505,6 +508,25 @@ fn system_now() -> UtcMicros {
     UtcMicros::new(micros)
 }
 
+/// The time the archive probe judges expiry at (plan 1j hardening item 2): the system clock's,
+/// once chrony says it is trusted as the server requires (`ClockHealth::is_fault`), or why there
+/// is no trusted reading.
+async fn trusted_now(chronyc: &str) -> Result<UtcMicros, String> {
+    let health = read_chronyc(chronyc)
+        .await
+        .map_err(|e| format!("FBX_CHRONYC {chronyc}: {e}"))?;
+    if health.is_fault() {
+        return Err(format!(
+            "FBX_CHRONYC {chronyc}: not synchronised, or its error is above CLOCK_BOUND"
+        ));
+    }
+    Ok(system_now())
+}
+
+/// A time at which no segment is past its expiry: without a trusted reading the probe excuses
+/// none.
+const NO_EXCUSE: UtcMicros = UtcMicros::new(0);
+
 async fn run() -> Result<Report, Failure> {
     let s = Settings::read()?;
     let mut admin = admin_session(&s.admin_url, s.bound)
@@ -587,9 +609,17 @@ async fn floor_of(
 ) -> Result<Checkpoint, Failure> {
     match s.floor {
         Floor::Primary => {
-            let acknowledged = Archiver::reconcile(db, store, system_now())
+            let trusted = trusted_now(&s.chronyc).await;
+            let now = trusted.as_ref().map_or(NO_EXCUSE, |now| *now);
+            let acknowledged = Archiver::reconcile(db, store, now)
                 .await
-                .map_err(|e| storage(&e))?
+                .map_err(|e| match &trusted {
+                    Ok(_) => storage(&e),
+                    Err(why) => refused(format!(
+                        "the journal or the bucket: {e}; the clock is not trusted, so no expiry \
+                         is excused: {why}"
+                    )),
+                })?
                 .acknowledged();
             acknowledged
                 .filter(|checkpoint| checkpoint.position.generation() == active)
