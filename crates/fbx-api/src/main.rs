@@ -1214,8 +1214,6 @@ async fn archive_store(s: &Settings) -> Result<(SegmentStore, Option<PilotBucket
 /// in the pilot, each bucket's identity, location, versioning and object lock, and the
 /// primary's replication to the backup. They run before the lease and again after the take.
 async fn check_archive(s: &Settings, pilot: Option<&PilotBuckets>) -> Result<(), String> {
-    #[cfg(feature = "test-util")]
-    archive_refused_for_test(&s.bucket)?;
     if let (
         Some(buckets),
         Some((backup, primary_region, backup_region, primary_account, backup_account)),
@@ -1226,21 +1224,6 @@ async fn check_archive(s: &Settings, pilot: Option<&PilotBuckets>) -> Result<(),
         check_pilot_replication(&buckets.primary, &s.bucket, backup, primary_account).await?;
     }
     Ok(())
-}
-
-/// The archive checks' answer as the file `FBX_TEST_ARCHIVE_REFUSAL` names it, read each time
-/// they run: empty passes, any other text refuses (plan 1zg C2b'). Built for tests only.
-#[cfg(feature = "test-util")]
-fn archive_refused_for_test(bucket: &str) -> Result<(), String> {
-    let Some(path) = setting("FBX_TEST_ARCHIVE_REFUSAL")? else {
-        return Ok(());
-    };
-    let answer = std::fs::read_to_string(&path)
-        .map_err(|e| format!("FBX_TEST_ARCHIVE_REFUSAL {path}: {e}"))?;
-    match answer.trim() {
-        "" => Ok(()),
-        refused => Err(format!("bucket {bucket}: {refused}")),
-    }
 }
 
 fn pilot_identity(
@@ -1819,6 +1802,9 @@ fn bucket_attempt(lease: Duration) -> Duration {
     fbx_budget::bucket_attempt(lease)
 }
 
+/// The S3 client for a pilot bucket in `region`, on that region's AWS endpoint. In a
+/// `test-util` build `FBX_TEST_PILOT_S3_ENDPOINT`, when set, names a stand-in that answers the
+/// bucket checks' calls instead, path-style (plan 1zg C2b').
 async fn pilot_s3_client(region: &str, lease: Duration) -> Result<aws_sdk_s3::Client, String> {
     if region.is_empty()
         || !region
@@ -1827,12 +1813,21 @@ async fn pilot_s3_client(region: &str, lease: Duration) -> Result<aws_sdk_s3::Cl
     {
         return Err("invalid AWS region".to_owned());
     }
+    let endpoint = format!("https://s3.{region}.amazonaws.com");
+    #[cfg(feature = "test-util")]
+    let (endpoint, path_style) = match setting("FBX_TEST_PILOT_S3_ENDPOINT")? {
+        Some(stand_in) => (stand_in, true),
+        None => (endpoint, false),
+    };
+    #[cfg(not(feature = "test-util"))]
+    let path_style = false;
     let sdk = aws_config::defaults(BehaviorVersion::latest()).load().await;
     let attempt = bucket_attempt(lease);
     Ok(aws_sdk_s3::Client::from_conf(
         aws_sdk_s3::config::Builder::from(&sdk)
             .region(aws_sdk_s3::config::Region::new(region.to_owned()))
-            .endpoint_url(format!("https://s3.{region}.amazonaws.com"))
+            .endpoint_url(endpoint)
+            .force_path_style(path_style)
             .timeout_config(
                 aws_sdk_s3::config::timeout::TimeoutConfig::builder()
                     .operation_attempt_timeout(attempt)
