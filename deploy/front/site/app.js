@@ -1984,7 +1984,7 @@
     p.unknown = p.unknown || unknownOutcome(r);
     const status = await statusOf();
     if (!current()) return;
-    if (stateOf(status) === "serving" && !p.unknown) {
+    if (stateOf(status) === "serving" && !p.unknown && !p.auto) {
       mine.pending.delete(id);
       renderPending();
       return afterWriteError(r);
