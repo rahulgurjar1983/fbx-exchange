@@ -42,8 +42,9 @@ pub const ARCHIVE_WALK_EVERY: Duration = ms(86_400_000);
 pub const ARCHIVE_WALK_RETRY: Duration = ms(60_000);
 /// How long the archive walk may record no progress before it stops the writer.
 ///
-/// Counted from its first failure, so a dead audit trades on for at most this long (plan 1j
-/// hardening item 3).
+/// Counted from its first failure, or from a walk's start or its last recorded page while it is
+/// in progress, so a dead or hung audit trades on for at most this long plus
+/// [`ARCHIVE_WALK_RETRY`] (plan 1j hardening item 3; Codex round 1 on it, finding 2).
 pub const ARCHIVE_WALK_STALL: Duration = ms(3_600_000);
 /// The archive expiry rule's margin between clocks (plan 1j hardening item 6).
 ///

@@ -21,17 +21,24 @@ pub struct ArchiveReader {
 
 impl ArchiveReader {
     /// Connects to the journal at `url` with every transaction read-only, each statement
-    /// bounded by [`fbx_budget::STATEMENT_BOUND`].
+    /// bounded by [`fbx_budget::STATEMENT_BOUND`]; the connection and its setup together are
+    /// bounded by [`fbx_budget::CONNECT_BOUND`] (plan 1j, Codex round 1 on the hardening,
+    /// finding 2).
     ///
     /// # Errors
     ///
-    /// Fails on a database error.
+    /// Fails on a database error, and with a transient error if no answer comes within the
+    /// bound.
     pub async fn connect(url: &str) -> Result<Self, IoError> {
-        let (client, connection) = tokio_postgres::connect(url, NoTls).await?;
-        tokio::spawn(connection);
-        client
-            .batch_execute("SET default_transaction_read_only = on")
-            .await?;
+        let client = bounded(fbx_budget::CONNECT_BOUND, async {
+            let (client, connection) = tokio_postgres::connect(url, NoTls).await?;
+            tokio::spawn(connection);
+            client
+                .batch_execute("SET default_transaction_read_only = on")
+                .await?;
+            Ok(client)
+        })
+        .await?;
         Ok(Self {
             client,
             statement: fbx_budget::STATEMENT_BOUND,

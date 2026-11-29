@@ -1175,6 +1175,8 @@ struct AppState {
     answer_wait_for_test: Mutex<Option<Duration>>,
     #[cfg(feature = "test-util")]
     turns: Arc<Mutex<Vec<(u64, u64)>>>,
+    #[cfg(feature = "test-util")]
+    walk_hold: Arc<WalkHold>,
     cause: Arc<Mutex<Option<String>>>,
     unrecorded: Arc<AtomicBool>,
     stop: watch::Sender<bool>,
@@ -2023,6 +2025,8 @@ impl App {
                 answer_wait_for_test: Mutex::new(None),
                 #[cfg(feature = "test-util")]
                 turns,
+                #[cfg(feature = "test-util")]
+                walk_hold: Arc::new(WalkHold::new()),
                 cause,
                 unrecorded,
                 stop,
@@ -2265,7 +2269,10 @@ impl App {
     /// by `clock`; a walk that fails short of a breach for a transient reason is tried again
     /// after `ARCHIVE_WALK_RETRY`, and one the writer cannot record for a permanent reason is not
     /// tried again (plan 1j hardening item 3). Once `ARCHIVE_WALK_STALL` has passed since its
-    /// first failure with no page recorded since, it stops the writer. Each walk ends with
+    /// first failure with no page recorded since, it stops the writer; the same deadline runs
+    /// beside a walk in progress, counted from the walk's start when nothing has failed and
+    /// moved on by each page recorded, so a walk that hangs stops the writer too, and a walk at
+    /// the bound gets `ARCHIVE_WALK_RETRY` to record a page. Each walk ends with
     /// `archive walk: <n> checked, <e> expired, done in <ms> ms` to `report`. It ends, giving
     /// why, once the writer has stopped, as it does right after a breach is recorded.
     pub fn archive_walk<C: Clock + 'static>(
@@ -2276,12 +2283,35 @@ impl App {
         report: impl Fn(&str) + Send + Sync + 'static,
     ) -> impl Future<Output = String> + Send + 'static {
         let commands = self.state.commands.clone();
+        #[cfg(feature = "test-util")]
+        let hold = Arc::clone(&self.state.walk_hold);
         async move {
             let mut failing: Option<Duration> = None;
             loop {
                 let began = clock.monotonic();
                 let mut noted = false;
-                let walked = walk_once(&commands, &journal_url, &store, &clock, &mut noted).await;
+                let deadline = watch::Sender::new(
+                    failing
+                        .unwrap_or(began)
+                        .saturating_add(fbx_budget::ARCHIVE_WALK_STALL)
+                        .max(began.saturating_add(fbx_budget::ARCHIVE_WALK_RETRY)),
+                );
+                let walked = tokio::select! {
+                    biased;
+                    walked = walk_once(
+                        &commands,
+                        &journal_url,
+                        &store,
+                        &clock,
+                        &deadline,
+                        &mut noted,
+                        #[cfg(feature = "test-util")]
+                        &hold,
+                    ) => walked,
+                    () = stall_deadline(&clock, deadline.subscribe()) => Err(Walked::Hung(
+                        "the walk was still in progress at the stall bound".to_owned(),
+                    )),
+                };
                 if noted {
                     failing = None;
                 }
@@ -2295,6 +2325,7 @@ impl App {
                         until_next_walk(clock.now())
                     }
                     Err(Walked::Stopped(why)) => return why,
+                    Err(Walked::Hung(why)) => return stalled(&commands, &why).await,
                     Err(Walked::Failed(why) | Walked::Broken(why))
                         if stall_passed(&mut failing, &clock) =>
                     {
@@ -2382,6 +2413,19 @@ impl App {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    /// Holds the archive walk before its next page while `held`, or lets it go on.
+    #[cfg(feature = "test-util")]
+    pub fn hold_walk_for_test(&self, held: bool) {
+        self.state.walk_hold.held.send_replace(held);
+    }
+
+    /// Ready once an archive walk waits at the hold [`App::hold_walk_for_test`] set.
+    #[cfg(feature = "test-util")]
+    pub async fn walk_held_for_test(&self) {
+        let mut waiting = self.state.walk_hold.waiting.subscribe();
+        let _ = waiting.wait_for(|w| *w).await;
     }
 
     /// Whether the service loop has ended: it has sent its end result, or its sender is gone.
@@ -2609,6 +2653,54 @@ enum Walked {
     Stopped(String),
     Failed(String),
     Broken(String),
+    Hung(String),
+}
+
+/// Ready once the clock reaches the deadline `at` holds, as it stands then: a recorded page
+/// moves it on, and the wait follows.
+async fn stall_deadline<C: Clock>(clock: &C, mut at: watch::Receiver<Duration>) {
+    loop {
+        let due = *at.borrow_and_update();
+        tokio::select! {
+            () = clock.wake_at(due) => {
+                if !at.has_changed().unwrap_or(false) {
+                    return;
+                }
+            }
+            moved = at.changed() => {
+                if moved.is_err() {
+                    clock.wake_at(due).await;
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Holds the archive walk before each page while held, for tests (`App::hold_walk_for_test`).
+#[cfg(feature = "test-util")]
+struct WalkHold {
+    held: watch::Sender<bool>,
+    waiting: watch::Sender<bool>,
+}
+
+#[cfg(feature = "test-util")]
+impl WalkHold {
+    fn new() -> Self {
+        Self {
+            held: watch::Sender::new(false),
+            waiting: watch::Sender::new(false),
+        }
+    }
+
+    async fn pass(&self) {
+        let mut held = self.held.subscribe();
+        if *held.borrow_and_update() {
+            self.waiting.send_replace(true);
+            let _ = held.wait_for(|h| !*h).await;
+            self.waiting.send_replace(false);
+        }
+    }
 }
 
 fn until_next_walk(now: fbx_journal::UtcMicros) -> Duration {
@@ -2658,7 +2750,9 @@ async fn walk_once<C: Clock>(
     journal_url: &str,
     store: &SegmentStore,
     clock: &C,
+    deadline: &watch::Sender<Duration>,
     noted: &mut bool,
+    #[cfg(feature = "test-util")] hold: &WalkHold,
 ) -> Result<(u64, u64), Walked> {
     let ended = |_e| Walked::Stopped("the service loop has ended".to_owned());
     let failed = |e: fbx_io::IoError| Walked::Failed(e.to_string());
@@ -2674,6 +2768,8 @@ async fn walk_once<C: Clock>(
     let mut from = reader.walk_mark().await.map_err(failed)?.through;
     let (mut checked, mut expired) = (0_u64, 0_u64);
     loop {
+        #[cfg(feature = "test-util")]
+        hold.pass().await;
         let (now, health) = clock.reading();
         if health.is_fault() {
             return Err(Walked::Failed(
@@ -2696,6 +2792,11 @@ async fn walk_once<C: Clock>(
                 .map_err(|_e| Walked::Stopped("the service loop has ended".to_owned()))?;
             answer.await.map_err(ended)??;
             *noted = true;
+            deadline.send_replace(
+                clock
+                    .monotonic()
+                    .saturating_add(fbx_budget::ARCHIVE_WALK_STALL),
+            );
         }
         if done || breached {
             return Ok((checked, expired));
