@@ -98,6 +98,7 @@
         - { path: /opt/fbx, owner: root, mode: "0755" }
         - { path: /opt/fbx/deploy, owner: root, mode: "0755" }
         - { path: /opt/fbx/state, owner: fbx, mode: "0700" }
+        - { path: /opt/fbx/exchange-state, owner: fbx, mode: "0700" }
         - { path: /opt/fbx/caddy, owner: root, mode: "0755" }
         - { path: /opt/fbx/caddy/data, owner: "65532", mode: "0700" }
         - { path: /opt/fbx/caddy/config, owner: "65532", mode: "0700" }

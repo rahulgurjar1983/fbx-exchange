@@ -93,3 +93,4 @@
     - { path: /opt/fbx, owner: root, mode: "0755" }
     - { path: /opt/fbx/deploy, owner: root, mode: "0755" }
     - { path: /opt/fbx/state, owner: fbx, mode: "0700" }
+    - { path: /opt/fbx/exchange-state, owner: fbx, mode: "0700" }

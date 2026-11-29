@@ -147,7 +147,9 @@ services:
     image: fbx-exchange:${FBX_TAG:-local}
     <<: [*hardened, *secrets-owner]
     read_only: true
-    tmpfs: [/tmp]
+    tmpfs:
+      - /tmp
+      - "/var/lib/fbx-exchange:uid=${FBX_UID},gid=${FBX_GID},mode=0700"
     depends_on:
       install: { condition: service_completed_successfully }
       storage: { condition: service_completed_successfully }
@@ -163,6 +165,7 @@ services:
       FBX_MASTER_KEY_FILE: /run/fbx-secrets/master_key
       FBX_CHRONY_HOST: chrony
       FBX_CHRONY_PORT: "3230"
+      FBX_STATE_DIR: /var/lib/fbx-exchange
     env_file: ${FBX_SECRETS:-./secrets}/exchange.env
     volumes:
       - ${FBX_SECRETS:-./secrets}/master_key:/run/fbx-secrets/master_key:ro

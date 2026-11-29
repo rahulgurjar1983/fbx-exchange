@@ -40,6 +40,12 @@
 //!   Coinbase's level-1 book), `FBX_FEED_CA` (a PEM file to trust instead of the system's
 //!   authorities), `FBX_CHRONYC` (default `chronyc`) and `FBX_S3_PATH_STYLE` (`1` for
 //!   path-style bucket addresses, `0` otherwise).
+//! - `FBX_STATE_DIR`: a directory this process can write, outside the container, for the marker
+//!   of a breach that could not be recorded in the journal (plan 1j hardening). Certification
+//!   and production need it; `local` may leave it unset, and then nothing is marked. A start
+//!   refuses, before anything connects, if the directory is missing or not writable, or holds
+//!   the marker; only the on-call clears it (`docs/pilot-runbook.md`, "Clearing a breach
+//!   marker").
 //! - Optional: `FBX_REGISTRATION_INVITES`, the path to the registration invite file; requires Kratos.
 //! - Optional: `FBX_LAUNCH_TERMS`, the path to a test journal's custody terms (spec 1z): an
 //!   owner-only JSON file of `operators`, `rails` and, both or neither, `limits` and `markets`.
@@ -135,7 +141,7 @@ use fbx_api::{
     Quote, ServiceConfig, SystemClock, check_trust, read_chronyc,
 };
 use fbx_core::AccountId;
-use fbx_io::{JournalDb, SegmentStore};
+use fbx_io::{BreachMarker, JournalDb, SegmentStore};
 use fbx_journal::{Checkpoint, Generation, Position, Stop, UtcMicros, walk};
 use fbx_server::Writer;
 use ipnet::IpNet;
@@ -214,6 +220,7 @@ struct Settings {
     pilot: Option<(String, String, String, String, String)>,
     kratos: Option<(Kratos, SessionConfig)>,
     registration_invites: Option<std::path::PathBuf>,
+    state: Option<BreachMarker>,
 }
 
 fn setting(name: &str) -> Result<Option<String>, String> {
@@ -374,6 +381,24 @@ fn retention(environment: &str) -> Result<Retention, String> {
     retention_for(environment, &required("FBX_RETENTION_DAYS")?).map_err(|e| e.to_string())
 }
 
+fn state_dir(environment: &str) -> Result<Option<BreachMarker>, String> {
+    match setting("FBX_STATE_DIR")? {
+        None if environment == "local" => Ok(None),
+        None => Err(format!(
+            "FBX_STATE_DIR must be set in {environment}: the directory that keeps the marker of \
+             a breach that could not be recorded"
+        )),
+        Some(dir) => {
+            let marker =
+                BreachMarker::open(&dir).map_err(|e| format!("FBX_STATE_DIR {dir}: {e}"))?;
+            marker
+                .refuse_if_marked()
+                .map_err(|e| format!("the start is refused: {e}"))?;
+            Ok(Some(marker))
+        }
+    }
+}
+
 fn flag(name: &str) -> Result<bool, String> {
     match optional(name, "0")?.as_str() {
         "0" => Ok(false),
@@ -479,6 +504,7 @@ impl Settings {
         let archive_expiry =
             archive_expiry_for(&environment, setting("FBX_ARCHIVE_EXPIRY_DAYS")?.as_deref())
                 .map_err(|e| e.to_string())?;
+        let state = state_dir(&environment)?;
         let listen = required("FBX_LISTEN")?;
         let public: SocketAddr = listen
             .parse()
@@ -553,6 +579,7 @@ impl Settings {
             kratos: kratos()?,
             registration_invites: setting("FBX_REGISTRATION_INVITES")?
                 .map(std::path::PathBuf::from),
+            state,
         };
         if let Some(path) = &settings.registration_invites {
             if settings.kratos.is_none() {
@@ -1324,6 +1351,7 @@ async fn start_writer(
     store: SegmentStore,
     clock: &Arc<SystemClock>,
     start: launch_terms::Start,
+    marker: Option<BreachMarker>,
 ) -> Result<Writer, String> {
     let generation = Generation::new(rand::rng().random());
     let (now, health) = clock.reading();
@@ -1342,6 +1370,12 @@ async fn start_writer(
                 .await
         }
     }
+    .map(|mut writer| {
+        if let Some(marker) = marker {
+            writer.mark_breaches_in(marker);
+        }
+        writer
+    })
     .map_err(|e| format!("the writer: {e}"))
 }
 
@@ -1415,7 +1449,7 @@ async fn run() -> Result<ExitCode, String> {
         return Err("the clock lost its trust while the lease was taken".to_owned());
     }
     let epoch = db.epoch();
-    let writer = Box::pin(start_writer(db, store, &clock, start)).await?;
+    let writer = Box::pin(start_writer(db, store, &clock, start, s.state.clone())).await?;
     let config = app_config(&s);
     let keys = Box::pin(fenced_keys(
         keys_db,

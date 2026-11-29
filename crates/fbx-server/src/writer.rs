@@ -6,8 +6,8 @@ use fbx_budget::{Op, Threshold};
 use fbx_core::engine::{Answer, Engine, Place};
 use fbx_core::{AccountId, Lots, OrderId, Price};
 use fbx_io::{
-    Archiver, Breach, IoError, JournalDb, Published, SegmentDefinitions, SegmentStore, Stopped,
-    WalkMark, WalkPage,
+    Archiver, Breach, BreachMarker, IoError, JournalDb, Published, SegmentDefinitions,
+    SegmentStore, Stopped, WalkMark, WalkPage,
 };
 use fbx_journal::{
     Asset, Block, Body, BroadcastResult, Chain, Checkpoint, Custody, CustodyEvent, Feed,
@@ -111,9 +111,10 @@ pub struct Writer {
     passed_over: Vec<(Position, String)>,
     stop: Stop,
     unrecorded: bool,
+    marker: Option<Box<BreachMarker>>,
     launched: bool,
     found: Position,
-    asks: BTreeMap<String, BTreeSet<AccountId>>,
+    asks: Box<BTreeMap<String, BTreeSet<AccountId>>>,
     pending: Option<Stopped>,
     stamp: Option<Box<Stamp>>,
 }
@@ -474,9 +475,10 @@ impl Writer {
             passed_over,
             stop: Stop::running(),
             unrecorded: false,
+            marker: None,
             launched,
             found: Position::new(generation, 0),
-            asks: BTreeMap::new(),
+            asks: Box::default(),
             pending: None,
             stamp,
         };
@@ -633,7 +635,15 @@ impl Writer {
                     let _ = self.stop.latch();
                     match self.note_archive_breach(e.to_string()).await {
                         Ok(()) => Err(e),
-                        Err(why) => {
+                        Err((key, why)) => {
+                            let key = key.map_or_else(
+                                || {
+                                    "unknown (the breached segment's row could not be read)"
+                                        .to_owned()
+                                },
+                                |k| k.to_string(),
+                            );
+                            let why = self.mark(&key, &e, why);
                             self.unrecorded = true;
                             Err(e.not_recorded(why))
                         }
@@ -672,8 +682,10 @@ impl Writer {
         match (&page.breach, noted) {
             (Some(breach), Ok(())) => Err(breach.to_error().into()),
             (Some(breach), Err(e)) => {
+                let error = breach.to_error();
+                let why = self.mark(&breach.key.to_string(), &error, e.to_string());
                 self.unrecorded = true;
-                Err(breach.to_error().not_recorded(e).into())
+                Err(error.not_recorded(why).into())
             }
             (None, Err(e)) if e.is_fenced() => Err(e),
             (None, noted) => {
@@ -701,42 +713,48 @@ impl Writer {
         Ok(())
     }
 
-    async fn note_archive_breach(&mut self, why: String) -> Result<(), String> {
+    async fn note_archive_breach(
+        &mut self,
+        why: String,
+    ) -> Result<(), (Option<SegmentKey>, String)> {
         let first = self
             .archiver
             .acknowledged()
             .map_or(Some(1), |c| c.position.seq().checked_add(1))
-            .ok_or("the breached segment's first record is past the last sequence")?;
+            .ok_or_else(|| {
+                (
+                    None,
+                    "the breached segment's first record is past the last sequence".to_owned(),
+                )
+            })?;
         check(&mut self.db, Threshold::Unit)
             .await
-            .map_err(|e| format!("the lease check: {e}"))?;
+            .map_err(|e| (None, format!("the lease check: {e}")))?;
         let (generation, _) = self
             .db
             .segment_row(first)
             .await
-            .map_err(|e| format!("reading segment {first}'s row: {e}"))?
-            .ok_or_else(|| format!("no segment is defined at {first}"))?;
+            .map_err(|e| (None, format!("reading segment {first}'s row: {e}")))?
+            .ok_or_else(|| (None, format!("no segment is defined at {first}")))?;
+        let key = SegmentKey::new(generation, first);
         check(&mut self.db, Threshold::Unit)
             .await
-            .map_err(|e| format!("the lease check: {e}"))?;
+            .map_err(|e| (Some(key), format!("the lease check: {e}")))?;
         let mark = self
             .db
             .walk_mark()
             .await
-            .map_err(|e| format!("reading the walk mark: {e}"))?;
+            .map_err(|e| (Some(key), format!("reading the walk mark: {e}")))?;
         check(&mut self.db, Threshold::Unit)
             .await
-            .map_err(|e| format!("the lease check: {e}"))?;
+            .map_err(|e| (Some(key), format!("the lease check: {e}")))?;
         self.db
             .note_walk(&WalkMark {
                 through: mark.through,
-                breach: Some(Breach {
-                    key: SegmentKey::new(generation, first),
-                    why,
-                }),
+                breach: Some(Breach { key, why }),
             })
             .await
-            .map_err(|e| format!("writing the breach row: {e}"))
+            .map_err(|e| (Some(key), format!("writing the breach row: {e}")))
     }
 
     /// Sets where confirmations get their trusted readings (record format 2, section 2): the
@@ -1265,6 +1283,26 @@ impl Writer {
     #[must_use]
     pub const fn is_stopped(&self) -> bool {
         self.stop.is_stopped()
+    }
+
+    /// Keeps a durable marker in `marker` for any breach this writer finds but cannot record
+    /// (plan 1j hardening, Codex round 1 finding 1): it is written and synced before the stop
+    /// goes out, so a kill -9 or a host reboot cannot undo it.
+    pub fn mark_breaches_in(&mut self, marker: BreachMarker) {
+        self.marker = Some(Box::new(marker));
+    }
+
+    fn mark(&self, key: &str, breach: &impl std::fmt::Display, why: String) -> String {
+        let Some(marker) = &self.marker else {
+            return why;
+        };
+        match marker.write(
+            key,
+            &format!("{breach}; the breach could not be recorded: {why}"),
+        ) {
+            Ok(()) => why,
+            Err(e) => format!("{why}; and the marker could not be written: {e}"),
+        }
     }
 
     /// Whether the writer stopped on an integrity breach whose row it could not write, so no

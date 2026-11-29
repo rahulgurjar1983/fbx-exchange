@@ -20,6 +20,8 @@ enum Kind {
     Invalid(&'static str),
     IntegrityBreach(String),
     UnrecordedBreach(String),
+    MarkedBreach(String),
+    StateDir(String),
     Expired(String),
     Storage(String),
     Unanswered(std::time::Duration),
@@ -83,7 +85,7 @@ impl IoError {
     pub const fn is_integrity_breach(&self) -> bool {
         matches!(
             self.kind,
-            Kind::IntegrityBreach(_) | Kind::UnrecordedBreach(_)
+            Kind::IntegrityBreach(_) | Kind::UnrecordedBreach(_) | Kind::MarkedBreach(_)
         )
     }
 
@@ -92,6 +94,32 @@ impl IoError {
     #[must_use]
     pub const fn is_unrecorded_breach(&self) -> bool {
         matches!(self.kind, Kind::UnrecordedBreach(_))
+    }
+
+    /// An integrity breach found as the durable marker of one that could not be recorded
+    /// ([`crate::BreachMarker`]): every start refuses until the on-call clears it.
+    #[must_use]
+    pub const fn is_marked_breach(&self) -> bool {
+        matches!(self.kind, Kind::MarkedBreach(_))
+    }
+
+    /// The state directory (`FBX_STATE_DIR`) is missing, not writable, or a marker step in it
+    /// failed.
+    #[must_use]
+    pub const fn is_state_dir(&self) -> bool {
+        matches!(self.kind, Kind::StateDir(_))
+    }
+
+    pub(crate) const fn marked_breach(detail: String) -> Self {
+        Self {
+            kind: Kind::MarkedBreach(detail),
+        }
+    }
+
+    pub(crate) const fn state_dir(detail: String) -> Self {
+        Self {
+            kind: Kind::StateDir(detail),
+        }
     }
 
     pub(crate) const fn unanswered(bound: std::time::Duration) -> Self {
@@ -129,6 +157,8 @@ impl IoError {
             | Kind::Invalid(_)
             | Kind::IntegrityBreach(_)
             | Kind::UnrecordedBreach(_)
+            | Kind::MarkedBreach(_)
+            | Kind::StateDir(_)
             | Kind::Expired(_)
             | Kind::Storage(_)
             | Kind::Unavailable(_) => false,
@@ -260,7 +290,9 @@ impl fmt::Display for IoError {
             },
             Kind::Migration(e) => write!(f, "migration: {e}"),
             Kind::Invalid(reason) => write!(f, "invalid: {reason}"),
-            Kind::IntegrityBreach(detail) | Kind::UnrecordedBreach(detail) => {
+            Kind::IntegrityBreach(detail)
+            | Kind::UnrecordedBreach(detail)
+            | Kind::MarkedBreach(detail) => {
                 write!(f, "integrity breach: {detail}")
             }
             Kind::Expired(detail) => write!(f, "expired: {detail}"),
@@ -271,6 +303,7 @@ impl fmt::Display for IoError {
                 bound.as_millis()
             ),
             Kind::Unavailable(detail) => write!(f, "unavailable: {detail}"),
+            Kind::StateDir(detail) => write!(f, "state directory: {detail}"),
         }
     }
 }

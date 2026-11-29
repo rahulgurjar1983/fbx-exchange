@@ -39,6 +39,9 @@ services:
       FBX_CHRONY_HOST: host.docker.internal
       FBX_CHRONY_PORT: "323"
       FBX_BACKUP_POSITION: primary
+    tmpfs: !override [/tmp]
+    volumes:
+      - /opt/fbx/exchange-state:/var/lib/fbx-exchange
   front:
     image: ${FBX_FRONT_IMAGE:?FBX_FRONT_IMAGE must name the front image by digest}
     build: !reset null
