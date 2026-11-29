@@ -136,12 +136,21 @@ quorum. That stack is gone; nothing is reused.
   replication off or change a bucket in AWS at any time), and the API journal and key store
   connections, opened again with the key store's schema installed only then, all within the new
   `TAKEOVER_CONNECT_BOUND` (7.5 s, half of `MIN_LEASE`, so the writer's first renewal still comes
-  inside the lease it took). The bound is one deadline that starts when the lease is acquired;
-  each step after the take gets only the time left. A step still running at the deadline ends
-  the start and leaves the lease to lapse rather than release it: the release is a call on the
-  same connection that may be the late one, the process has started no writer and written
-  nothing under its epoch, it exits with its sessions, and a successor takes only after expiry,
-  at the next epoch. Not re-run, because nothing can change them while the process
+  inside the lease it took). The bound is one deadline, taken on the process's monotonic clock
+  just before the statement that takes the lease (`fbx_acquire`) is sent
+  (`JournalDb::lease_asked`): the lease cannot have been acquired earlier than that instant, so
+  the deadline never overstates the time left. The database's own acquisition time is not used:
+  it is read on another clock, and a gap between the two clocks could overstate it. The session
+  statement the connect sends after the acquisition (its `transaction_timeout`) counts against
+  the deadline too. Each step after the take gets only the time left. The rule at the deadline
+  is one for every outcome: an outcome reached after the deadline, a refusal among them, ends
+  the start without a release call and leaves the lease to lapse; a refusal reached within the
+  deadline (the launch terms, an archive check whose sibling steps also ended in time) releases
+  the lease, and that release runs only in the time left, so a release still running at the
+  deadline is dropped and the lease lapses. Either way the process exits at once. Lapsing is
+  safe: the release is a call on the same connection that may be the late one, the process has
+  started no writer and written nothing under its epoch, it exits with its sessions, and a
+  successor takes only after expiry, at the next epoch. Not re-run, because nothing can change them while the process
   lives: the settings read from the environment (`FBX_BACKUP_POSITION` among them), the
   `FBX_LAUNCH_TERMS` file's content (read once and judged again against the journal under the
   lease), the bound listeners (held open by the standby, `try_clone`), the feed and chrony
@@ -517,6 +526,8 @@ line is the target `TAKEOVER_BOUND`, the way 1j's start test fails past `START_B
 | C2b | `a_standby_reruns_its_checks_after_the_take` (a breach row in `archive_walk` written while the standby waits; the take refuses. `FBX_BACKUP_POSITION` is a setting and cannot change while the process waits, 5.1) | the pre-lease checks run once | 2 |
 | C2b' | `a_standby_asks_each_pilot_bucket_check_again_after_the_take` (binary, production settings: the pilot clients reach a test stand-in for the two AWS buckets through `FBX_TEST_PILOT_S3_ENDPOINT`, a `test-util` endpoint, so the real `check_pilot_bucket` and `check_pilot_replication` calls run; five cases each change one answer while the standby waits: the primary's owner, the backup's location, the primary's versioning, the backup's object lock, the replication rule. The take refuses naming that check, the stand-in's log shows every call up to it asked again after the take, the lease is released at the next epoch, no record is written, and a new start refuses before the lease) | the archive checks run once, before the lease | 2 |
 | C2g | `a_take_whose_steps_run_late_ends_at_the_bound_from_the_acquisition` (binary: test stop points hold the launch record read after the take for half of `TAKEOVER_CONNECT_BOUND`, then the connections; the start ends at `TAKEOVER_CONNECT_BOUND` from the acquisition, within a quarter of it, writes nothing under its epoch, leaves the lease to lapse, and the next start takes the next epoch) | the bound starts after the launch record read and the checks | 2 |
+| C2h | `a_take_whose_connect_answers_late_after_the_acquisition_ends_at_the_bound_from_the_acquisition` (binary: a test stop point inside the lease connect, between `fbx_acquire`'s answer and the session statement after it, holds the connect for half of `TAKEOVER_CONNECT_BOUND`, then the launch record read is held; the start ends at `TAKEOVER_CONNECT_BOUND` from the acquisition, within a quarter of it, names the launch record read as late, writes nothing and leaves the lease to lapse) | the bound starts when the connect returns | 2 |
+| C2i | `an_archive_refusal_releases_the_lease_only_within_the_bound` (binary, the C2b' stand-in refusing the primary's owner after the take. (a) the connections after the take held past the deadline: the start ends at `TAKEOVER_CONNECT_BOUND` from the take, within a quarter of it, names the late step and leaves the lease unreleased; (b) nothing held: the lease is released, and a new writer takes the next epoch at once, with no lease clock moved; (c) the release held at a test stop point past the deadline: the start ends within a quarter of the bound around it, names the release as late, and the lease is left to lapse) | a refusal is released after the deadline, and the release is not bounded | 2 |
 | C2d | `a_standby_whose_take_times_out_asks_again` (binary: a superuser session holds the lease row `FOR SHARE`, which the take's blocker sweep does not end; the standby's `fbx_acquire` runs out its `LEASE_ACQUIRE_BOUND`; the test sees a second acquire from the standby waiting on the row, then lets the row go; the standby takes the next epoch and serves) | a timed-out take (`25P04`) ends the standby | 2 |
 | C2e | `only_a_lost_or_refused_connection_is_a_connection_error` (fbx-io, a real error per SQLSTATE raised in PostgreSQL: none, `08006`, `57P01`, `57P02`, `57P03`, `53300` are; `57P04`, `57P05`, `28P01`, `42P01`, `40001` are not) | all of `57P` counts | 2 |
 | C2f | `a_key_store_that_falls_silent_after_the_take_ends_the_start_inside_the_lease` (binary: the standby reaches its key store through a test proxy that answers the connect and its session limits, then nothing; after the take the start ends naming `FBX_KEYS_URL` sooner than `MIN_LEASE` after the lease row's new epoch. A locked table is not enough: the session's own `lock_timeout`, `SESSION_BOUND` 5 s, ends that wait already) | the install waits `INSTALL_BOUND`, 15 s | 2 |
