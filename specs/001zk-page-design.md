@@ -1,16 +1,22 @@
 # Plan 1zk: a calm, readable trading page (design only)
 
-Status: draft plan, 2026-11-29. Risk tier B: the page's look, layout and where its messages
-appear; no API, engine or record change. This PR is plan text only: `deploy/front/site/` is NOT
-touched, and no CSS, page code, Docker or cargo work is in it. Source: the design brief in
-`~/claude/fbx-next/pilot-guide/design/design-brief.md` (with `tokens.css` beside it), revised after
-Codex review round 1 (last section). Code read at `0973c7c6` (main). A mock of this direction
-exists on a design canvas (phone light, phone dark, sign-in, laptop); it is illustrative only,
-and this plan is the authority where they differ.
+Status: draft plan, 2026-11-29, round 2. Risk tier B: the page's look, layout, name and logo,
+where its messages appear, and a market panel that reads public routes other specs define; no
+API, engine or record change in this plan. This PR is plan text only: `deploy/front/site/` is
+NOT touched, and no CSS, page code, Docker or cargo work is in it. Sources: the design brief in
+`~/claude/fbx-next/pilot-guide/design/design-brief.md` (with `tokens.css` beside it), revised
+after Codex review round 1; the market data brief `market-data-brief.md` beside it (revision 2),
+revised after Codex review round 2; the owner's decisions of 2026-11-29 (section 13). Code read
+at `0973c7c6` (main). A mock of this direction exists on a design canvas (phone light, phone
+dark, sign-in, laptop); it is illustrative only, and this plan is the authority where they
+differ.
 
-Depends on: plan 1zj (branch `feat/page-price-hints`, the price panel's data) before slice 5;
-plan 1zg slice 3 (#250, the page through an outage) before slice 2; plan 1zi (#245, password
-change) is restyled by slice 3 if it has merged by then.
+Depends on: plan 1zj (branch `feat/page-price-hints`, the price panel's data) before slice 6;
+plan 1zg slice 3 (#250, the page through an outage) before slice 3; plan 1zi (#245, password
+change) is restyled by slice 4 if it has merged by then. The market panel's slices 10-13 wait
+for public routes this plan does not build (section 16): spec 1 part 2
+(`specs/001-api-and-accounts.md:392-394`) and draft plan 1r slices A-C (PR #141). Slices 1-9
+need none of them.
 
 ## 1. Problem, with today's evidence
 
@@ -99,6 +105,7 @@ fails on any violation (check C1, section 8).
 | Bootstrap 5 (precompiled CSS) | vendorable, no build step | not chosen: about 230 KB for a page of six screens, and its tokens would have to be overridden to reach our pairs |
 | Tailwind CSS | needs a build step (or the Play CDN, refused by the CSP and by "no external files") | refused |
 | GOV.UK Frontend | strong form patterns, which section 4 cites | its brand (font, crown) is for UK government services only; patterns are borrowed, not code |
+| Chart libraries: uPlot 1.6.32, lightweight-charts 5.3.0 (market panel) | measured from npm tarballs, not run in a browser | hand-drawn SVG chosen, uPlot the fallback; section 16, "Tools" |
 
 Why hand-written wins here: the page has no build step and must keep none (plan 1h), every file is
 same-origin under the CSP above, and the risky part is not CSS volume but the pairs, sizes and
@@ -126,7 +133,7 @@ format (name, value, type) so the React screen can reuse `tokens.css` later.
 | Visible focus, never hidden by a sticky bar | keyboard users | WCAG 2.2 SC 2.4.7, 2.4.11 |
 | Status messages reach assistive tech without focus moving | outcome boxes | WCAG 2.2 SC 4.1.3 |
 | Little motion; none under reduced motion | calm finance UI | web.dev prefers-reduced-motion |
-| Light and dark from the device | partly done | web.dev prefers-color-scheme |
+| Light and dark from the device, with a choice that overrides it | partly done | web.dev prefers-color-scheme |
 | System fonts | zero bytes, fits the CSP | web.dev font best practices |
 
 ## 5. Direction and tokens
@@ -228,8 +235,8 @@ testers are asked once whether they can tell the sides apart (section 8, M1).
 
 ### Sign in, sign up, verify, second factor, authenticator code, password change
 
-- One centred card, 24 rem wide, 16 px gutters on a phone; the wordmark "FBX" with "Pilot" and a
-  TEST MONEY pill; the screen's heading ("Sign in", "Sign up", "Verify your email", "Second
+- One centred card, 24 rem wide, 16 px gutters on a phone; the "FbatchEx" wordmark (section 15)
+  with "Pilot" and a TEST MONEY pill; the screen's heading ("Sign in", "Sign up", "Verify your email", "Second
   factor", and 1zi's screens) as today; stacked labels; 48 px fields; one full-width main button;
   the other path as a text button; `#alert` (`role=alert`, app.js:282) right above the main
   button.
@@ -246,10 +253,10 @@ testers are asked once whether they can tell the sides apart (section 8, M1).
 
 ### Trading on a phone, top to bottom
 
-1. **Sticky bar:** "FBX Pilot", the amber TEST MONEY band, the page status (`#status`, for
-   messages no control caused: session ended, signed out, records recovered), `#connection`, and a
-   visible "Sign out" button (no menu, so the checks' `get_by_role("button", name="Sign out")`
-   keeps working). `scroll-padding-top` equals the bar's height so focus is never under it.
+1. **Sticky bar:** the "FbatchEx" wordmark (section 15) and "Pilot", the amber TEST MONEY
+   band, the page status (`#status`, for messages no control caused: session ended, signed out,
+   records recovered), `#connection`, and a visible "Sign out" button (no menu, so the checks'
+   `get_by_role("button", name="Sign out")` keeps working). `scroll-padding-top` equals the bar's height so focus is never under it.
 2. **Price panel** (section 7).
 3. **Balances:** "USDT available" and "BTC available" in bold; directly under each, the amounts
    that explain why the rest is not available: "USDT reserved", "Fee reserved", "BTC reserved",
@@ -262,18 +269,23 @@ testers are asked once whether they can tell the sides apart (section 8, M1).
    cancelled", "This round only"; one full-width button "Buy BTC" or "Sell BTC" in the side's
    colour; the order outcome box right under it.
 6. **Open orders:** a list of cards (section 9).
-7. **History:** every entry as today (newest first, up to `HISTORY_SHOWN` 1,000, app.js:5 and
+7. **Market** (from slice 9): a closed `<details>` "Market: batches, depth, chart" (section 16).
+   It comes after the ticket and open orders, so the ticket is always first.
+8. **History:** every entry as today (newest first, up to `HISTORY_SHOWN` 1,000, app.js:5 and
    1745), fills marked with a "Fill" tag; no "Show more" cap, because the checks count entries.
-8. **Funds:** the region "Funds" stays visible. With a rail open it shows deposit and withdraw as
+9. **Funds:** the region "Funds" stays visible. With a rail open it shows deposit and withdraw as
    today. With none it shows one line, "Deposits and withdrawals: not open yet.", instead of
    today's "…are not open on this exchange." (app.js:917), and no controls.
-9. **Collapsed** (`<details>`): "API keys (advanced)" and "How batch pricing works" (today's two
-   theory paragraphs).
+10. **Collapsed** (`<details>`): "API keys (advanced)", "How batch pricing works" (today's two
+   theory paragraphs) and "Settings" (the theme choice, section 14).
 
 ### Laptop (at least 1024 px)
 
-Three columns inside 72 rem: price panel and balances; ticket and its outcome; open orders. History
-spans below as a list in rows; Funds and the collapsed parts come last.
+Before the market panel (slices 1-8): three columns inside 72 rem: price panel and balances;
+ticket and its outcome; open orders. From slice 9: a full-width strip with the price panel and
+(from slices 12 and 13) the 24 h line and the liveness line, then three columns: market panel
+(30 rem), balances and ticket (21 rem), open orders (21 rem). History spans below as a list in
+rows; Funds and the collapsed parts come last.
 
 ## 7. The price panel and the ticket's numbers
 
@@ -378,21 +390,25 @@ From `grep -n "get_by_\|status_line\|open_rows\|select_option" check/page_e2e/*.
 | browser.py:1040, 1046, 1161; invite_browser.py:41 | one `role=alert` per form | design |
 | `funds`, funds_browser.py:55 and its texts | region "Funds" and its lists | design |
 | browser.py:448; 1zg outage_browser.py:258 | "seq N", "order N" in the order's row | design |
-| `status_line`, browser.py:378-379, with every `status_line(page)` call (browser.py:501-1141; funds_browser.py:160, 2177-2237; outage_browser.py on #250) and browser.py:881 | one `role=status` | check, slice 2: `outcome(page, name)` |
-| `keys_section`, browser.py:656-780 | Scope, ranges, Create key visible | check, slice 4: open "API keys (advanced)" first |
-| `place()`, browser.py:358-367 | `select_option` on Side and Time in force; "Place order" | check, slice 5: radios and "Buy BTC"/"Sell BTC" |
-| `refusals()`, browser.py:958-966 | "price" and "size" in the status line | check, slice 5: the field's description |
-| 1zj P3, P4 | "not sent: …" sentences in the status line | check, slice 5, if those move to the field |
-| `open_rows`, browser.py:370-371 | table "Open orders" → row | check, slice 6: list → listitem |
-| keys rows, browser.py:751, 773, 824 | `row` in "API keys" | check, slice 6: listitem |
+| `status_line`, browser.py:378-379, with every `status_line(page)` call (browser.py:501-1141; funds_browser.py:160, 2177-2237; outage_browser.py on #250) and browser.py:881 | one `role=status` | check, slice 3: `outcome(page, name)` |
+| `keys_section`, browser.py:656-780 | Scope, ranges, Create key visible | check, slice 5: open "API keys (advanced)" first |
+| `place()`, browser.py:358-367 | `select_option` on Side and Time in force; "Place order" | check, slice 6: radios and "Buy BTC"/"Sell BTC" |
+| `refusals()`, browser.py:958-966 | "price" and "size" in the status line | check, slice 6: the field's description |
+| 1zj P3, P4 | "not sent: …" sentences in the status line | check, slice 6, if those move to the field |
+| `open_rows`, browser.py:370-371 | table "Open orders" → row | check, slice 7: list → listitem |
+| keys rows, browser.py:751, 773, 824 | `row` in "API keys" | check, slice 7: listitem |
 
 ## 11. Slices (each PR: plan text, then failing checks only, then code)
 
 Each slice changes a check only in the PR whose code needs it, in its checks commit, so no check is
 stale on main between PRs. All browser checks run in the existing `check/page_e2e.py` stack; ids
-below are the names the checks print.
+below are the names the checks print. Slices 1-9 are the look and need no new API route; slices
+10-13 are the market panel and each names the route it waits for. Every check in a slice is red
+on the tree before that slice's code and green after it, with only what exists then.
 
-1. **Tokens and base styles** (`app.css` only; no DOM or text change).
+1. **Tokens and base styles** (`app.css` only; no DOM or text change). Includes the theme
+   selectors of section 14 (the `data-theme` overrides do nothing until slice 5 sets the
+   attribute; the device setting works from slice 1).
    New: T1 `page_colour_pairs_meet_wcag` (`check/page_contrast.py` reads `app.css`, computes the
    section 5 pairs in both schemes; a self-test feeds the dark text-on-buy pair, 1.89, and must
    fail); T2 `every_fill_sits_under_its_on_colour`; C1 `no_csp_violation_in_any_browser_context`;
@@ -402,68 +418,273 @@ below are the names the checks print.
    pair "without it the main button's transition is 120 ms". Red today: no tokens (T1, T2), browser
    default focus (V1), 30 px buttons (V2), no transition (V3). C1 is green today; its wrong build
    (a `style=""` attribute added) must turn it red, recorded with the slice.
-2. **Outcomes next to their cause** (after #250). Moves the messages of section 8; no text changes.
+2. **Logo and wordmark** (section 15). New: L1 `logo_svgs_are_outlines_with_no_external_reference`
+   (every logo and favicon SVG has no `<text>`, `<image>`, `<style>`, `<script>`,
+   `<foreignObject>`, `style` attribute, or `href` other than a same-file `#id`); L2
+   `logo_colours_meet_their_contrast` (each fill against its background, section 15's pairs, need
+   3.0); L3 `wordmark_accessible_name_is_FbatchEx` (`to_have_accessible_name("FbatchEx")` on
+   every screen's wordmark); L4 `page_shows_FbatchEx_never_FBX` (the document title is
+   "FbatchEx" and no visible text node on any screen contains "FBX"); L5
+   `favicon_is_served_same_origin` (each icon link answers 200 from the page's origin); C1 holds.
+   Red today: the title and `h1` are "FBX" (`index.html:6`, `:11`), and no logo or favicon
+   exists.
+3. **Outcomes next to their cause** (after #250). Moves the messages of section 8; no text changes.
    Changed: `status_line` → `outcome(page, name)` everywhere in section 10. New: O1
    `each_outcome_shows_within_64px_of_its_control`; O2 `outcome_regions_exist_before_the_action`
    (same node before and after); O3 `every_outcome_region_has_a_name`. Red today: one header line.
-3. **Auth screens, boot and outage** (restyles 1zi's screens if merged). Kept: section 10 rows 1-3
+4. **Auth screens, boot and outage** (restyles 1zi's screens if merged). Kept: section 10 rows 1-3
    and the alerts. New: R1 `auth_screens_reflow_at_320px` (`scrollWidth ≤ 320` on each); Z1
    `auth_text_at_200_percent_loses_nothing`; N1 `every_control_has_an_accessible_name`
    (`to_have_accessible_name`); K1 `sign_in_keyboard_order` (Email → Password → Sign in → Create an
    account); P1 `copy_key_copies_the_whole_secret` (clipboard equals the Base32 text; "Copied"
    beside it). Red today: fixed `min-width` labels and no Copy key.
-4. **Trading layout and disclosures.** Sticky bar, balances with every reserve and hold visible,
-   Funds "not open yet", collapsed keys and theory. Changed: `keys_section` opens its disclosure.
-   New: F1 `focus_is_never_under_the_sticky_bar` (Tab through every control at 360 × 740; each
-   focused rectangle's top is below the bar's bottom and its bottom inside the viewport); F2
-   `closing_a_disclosure_returns_focus_to_its_summary`; R2 `trading_reflows_at_320px`; Z2
-   `trading_text_at_200_percent_loses_nothing`; B1 `reserves_and_holds_show_beside_available`;
-   U1 `closed_funds_say_not_open_yet`.
-5. **Ticket and price panel** (after 1zj merges). Changed: `place()`, `refusals()`, 1zj P3/P4 if
+5. **Trading layout, disclosures and the theme setting.** Sticky bar, balances with every reserve
+   and hold visible, Funds "not open yet", collapsed keys, theory and Settings. Changed:
+   `keys_section` opens its disclosure. New: F1 `focus_is_never_under_the_sticky_bar` (Tab
+   through every control at 360 × 740; each focused rectangle's top is below the bar's bottom and
+   its bottom inside the viewport); F2 `closing_a_disclosure_returns_focus_to_its_summary`; R2
+   `trading_reflows_at_320px`; Z2 `trading_text_at_200_percent_loses_nothing`; B1
+   `reserves_and_holds_show_beside_available`; U1 `closed_funds_say_not_open_yet`; and section
+   14's TH1-TH4.
+6. **Ticket and price panel** (after 1zj merges). Changed: `place()`, `refusals()`, 1zj P3/P4 if
    moved. New: K2 `ticket_keyboard_order` (Buy → Sell → Price → Use reference → Size → Max → Good
    till cancelled → This round only → Buy BTC); A1 `amount_line_is_ticks_times_lots_exactly`
    (e.g. 95000.00 × 0.0001 → "at most 9.500000 USDT"); A2 `fee_line_states_the_markets_fee`;
    A3 `max_fills_the_size_1zj_computes`; S1 `panel_says_not_current_after_W` (markets answers held
    longer than W, then "Prices not current." visible within 1 s); S2 `panel_no_reference_state`;
    E1 `field_errors_are_linked_to_their_field` (`to_have_accessible_description`).
-6. **Orders and keys as cards.** Changed: `open_rows`, key rows. New: G1
+7. **Orders and keys as cards.** Changed: `open_rows`, key rows. New: G1
    `cancel_is_inside_the_viewport_at_320px`; G2 `cards_truncate_nothing` (every element in a card,
    with an order id of 2^53 − 1 and two queued requests, has `scrollWidth ≤ clientWidth` and no
    `text-overflow: ellipsis`); G3 `focused_cancel_keeps_focus_across_two_refreshes`.
-7. **Screens in both schemes and the manual pass.** CI uploads screenshots of every screen at 320,
-   360 and 1280 px in light and dark (`emulate_media(color_scheme=…)`) as job artifacts; then M1
-   and M2 below.
+8. **Screens in both schemes and the manual pass.** CI uploads screenshots of every screen at 320,
+   360 and 1280 px in light and dark (`emulate_media(color_scheme=…)`), and with each theme
+   choice, as job artifacts; then M1 and M2 below.
+9. **Market panel shell** (needs nothing new; section 16). The closed `<details>`, its three
+   tabs, and the states reachable from today's `GET /v1/markets`: loading, transport stale,
+   outage, and "not available yet" while the routes answer 404. New: MK1
+   `market_tabs_keyboard` (Tab reaches the selected tab; Left and Right move; Enter or Space
+   selects); MK2 `closed_market_details_makes_no_market_reads` (no request to a market route
+   while closed, over 3 intervals); MK3 `market_states_have_their_words`; R2 and C1 hold. Red
+   today: no panel.
+10. **Batches feed** (waits for `GET /v1/batches?cursor=&limit=` and `GET /v1/markets` `seal`,
+    draft plan 1r slices A and B, PR #141). New: MF1 `feed_rows_equal_api_exactly`; MF2
+    `unconfirmed_outcome_shows_confirming_not_a_row`; MF3 `no_trade_run_is_one_row`; MF4
+    `hold_row_names_its_reason`; MF5 `pause_stops_feed_updates`; MF6
+    `feed_keeps_at_most_50_rows`.
+11. **Depth** (waits for `GET /v1/batches/{gen}/{seq}`, spec 1 part 2,
+    `specs/001-api-and-accounts.md:393`). New: MD1 `depth_points_read_back_equal_curves` (each
+    drawn corner's price and total equal an answer's point exactly; the published `price` is
+    always drawn); MD2 `depth_table_equals_curves` (every point, 100 rows a page); MD3
+    `depth_says_last_confirmed_and_does_not_predict`; MD4 `curves_differ_by_line_and_label`
+    (one solid, one `stroke-dasharray`, each with its text label); MD5
+    `depth_draws_at_most_148_corners_per_curve_at_360px`.
+12. **Chart and 24 h line** (waits for `GET /v1/candles` and `GET /v1/ticker`, draft plan 1r
+    slice C). New: MC1 `chart_points_equal_candles`; MC2 `gap_for_interval_without_clear`; MC3
+    `chart_table_equals_candles`; MC4 `empty_24h_shows_no_change`; MC5
+    `market_node_budget_holds` (section 16's counts).
+13. **Liveness** (after slice 10). New: ML1 `no_progress_line_after_3_intervals_plus_5s` (reads
+    answer 200 but the newest confirmed position is held); ML2 `transport_stale_is_told_from_no_progress`;
+    ML3 `paused_state_names_its_reason`.
+
+For slices 10-13 the API work must exist on main first; until then they are not started (not
+skipped: they are later PRs). Their checks run against the real API in the `page_e2e` stack,
+with the engine driven to a clear, a no-trade, a hold and a delayed confirmation, never against
+canned answers.
 
 Z1 and Z2 rest on a third-party behaviour not yet run: making Chromium's default font size 32 px
-(CDP `Page.setFontSizes`) to stand for 200 % text. Slice 3 runs that spike first and pins its
+(CDP `Page.setFontSizes`) to stand for 200 % text. Slice 4 runs that spike first and pins its
 answer in its plan text; if it does not scale `rem` sizes in the pinned Playwright 1.64.1 Chromium,
-slice 3 stops and this plan is revised. Nothing is skipped silently.
+slice 4 stops and this plan is revised. Nothing is skipped silently.
 
-Manual, once, after slice 6 (again only if a later slice changes a screen's structure):
+Manual, once, after slice 7 (again only if a later slice changes a screen's structure, and
+again after slice 12 for the market panel):
 
 - **M1 screen reader pass:** VoiceOver on an iPhone (Safari) and Orca on Firefox (Linux). Steps:
-  sign in; hear the TEST MONEY band; place a buy and hear "Order outcome"; cancel it and hear the
-  card's state; open and close API keys; hear a field error. Recorded as a table (date, device,
-  OS, browser and reader versions, each step pass or fail with a note) in a comment on the slice 7
-  PR and copied into this plan's record section by that PR.
+  sign in; hear the TEST MONEY band and "FbatchEx"; place a buy and hear "Order outcome"; cancel
+  it and hear the card's state; open and close API keys; hear a field error; after slice 12, open
+  the market panel, move between its tabs and read a table view. Recorded as a table (date,
+  device, OS, browser and reader versions, each step pass or fail with a note) in a comment on
+  the slice 8 PR (and the slice 12 PR) and copied into this plan's record section by that PR.
 - **M2 colour check with the testers:** each tester says whether they can tell Buy from Sell in
-  the open orders without reading the words; recorded the same way.
+  the open orders, and the two depth curves, without reading the words; recorded the same way.
 
 ## 12. Out of scope
 
 Frameworks, build steps, new dependencies; web fonts, icon libraries (a few inline SVGs built with
-`createElementNS`), charts; logo work beyond the wordmark; the React screen (it will reuse
-`tokens.css`); any API change (plan 1zj owns the price fields).
+`createElementNS`); the React screen (it will reuse `tokens.css`); any API change (plan 1zj owns
+the price fields, spec 1 part 2 and draft plan 1r own the market routes); any public field the
+specs do not already define (no sell-order counts, no per-batch operator lots, no batch counts);
+any data about the open batch (spec 1 rule 13, `specs/001-crypto-batch-demo.md:346-351`); an
+operator market maker (section 13, open decision 1); the authenticator issuer "FBX" in the Kratos
+config (`deploy/kratos/kratos.yml:25`, `deploy/aws/kratos.pilot.yml.j2:25`), which is not page
+text and which `check/page_e2e/invite_browser.py:20` pins.
 
-## 13. Owner decisions (recommendations)
+## 13. Owner decisions
 
-1. **Theme.** Follow the device's light or dark setting, with no toggle in the pilot.
-2. **Accent.** Ink only; blue and orange stay for buy and sell (a brand blue would push buy off
-   blue).
-3. **Order book.** None in the pilot: show the reference, the prices accepted now and the amount.
-   A batch auction clears at one price, and a book needs a public market-data route (spec 1r).
-4. **Wordmark.** "FBX" in the system font at weight 650, then "Pilot", with the TEST MONEY band.
-   No logo.
+### Decided by the owner, 2026-11-29
+
+1. **Theme.** Follows the device by default, with a choice in the user's settings: System,
+   Light, Dark (section 14).
+2. **Accent.** Ink; blue for buy and orange for sell.
+3. **Market data is shown.** The owner rejected leaving it out: "Showing trade feed, order depth,
+   charts gives confidence the market has depth." The market panel is section 16; the order
+   ticket stays first on phones.
+4. **Name and logo.** The product name on the page is "FbatchEx", never "FBX". The logo is
+   concept A: an F whose two arms are two detached bars forming an equals sign, the upper bar in
+   the buy colour and the lower in the sell colour, followed by "batchEx" in ink. The F alone on
+   an ink tile is the app icon and favicon; a one-colour version is for print (section 15).
+
+### Open now (with recommendations)
+
+Neither blocks slices 1-9.
+
+1. **Plan an operator market maker?** Spec 1 rule 14 allows liquidity bots only in
+   certification, on accounts labelled "certification liquidity"
+   (`specs/001-crypto-batch-demo.md:443-446`), and production refuses them (`:478`). Without one
+   the two testers' market will look empty. A separate plan must first settle: the bot as an
+   ordinary API client on public data, with no operator privilege or visibility (the operator
+   sees all rotation state, `:278-281`); price influence (one resting lot that fills moves the
+   whole clearing price, `:235-242`, and that price is the reference for ten minutes, `:56-57`),
+   so its quotes are tied to the external reference and the page says publicly that operator
+   test liquidity is present; a real kill switch (cancel-all only queues cancels for sealed
+   orders and does not block new ones, `:136-138`, `:152-154`); funding outside the faucet as
+   journaled records; self-trade and coordination conflicts beyond the same-account check
+   (`:155-158`); test money only, with a written policy before any real-money phase.
+   Recommendation: not now; run the pilot with honest empty states and liveness first, and
+   write that plan only if the testers cannot test.
+2. **Market data before sign-in?** The specs allow it: `GET /v1/markets`, `/v1/chain`,
+   `/v1/batches/{gen}/{seq}` and `/v1/trades` are "anyone"
+   (`specs/001-api-and-accounts.md:390-394`), and draft plan 1r slice B builds them as public
+   views. Today the page reads markets only after a session (`deploy/front/site/app.js:608-617`).
+   Recommendation: yes, the panel below the sign-in card, from slice 10, once the routes exist.
+
+## 14. Theme setting
+
+- **Three states:** "System" (the default), "Light", "Dark": a radio group named "Theme" in the
+  collapsed "Settings" on Trading.
+- **Stored per browser:** `localStorage` key `fbatchex.theme`, value `light` or `dark`; System
+  removes the key. No server change, no account field. If storage throws or is empty, the page
+  uses System and shows no error.
+- **How the CSS honours it:** app.js sets `data-theme` on `<html>` to the stored value as its
+  first statement (no inline script: the CSP refuses it), and removes it for System. `app.css`
+  defines the light tokens on `:root`; the dark tokens under `@media (prefers-color-scheme:
+  dark) { :root:not([data-theme="light"]) { … } }` and again under `:root[data-theme="dark"]`;
+  and `color-scheme` to match, so form controls follow.
+- **Checks** (slice 5): TH1 `theme_system_follows_the_device` (emulated dark gives the dark
+  `bg`); TH2 `theme_choice_overrides_the_device` (emulated dark with Light gives `#FFFFFF`, and
+  the reverse); TH3 `theme_choice_survives_a_reload`; TH4 `theme_works_when_storage_throws`.
+
+## 15. Logo and wordmark
+
+Drawn as fixed SVG outlines (paths), never as text in a system font, so it looks the same on
+every device.
+
+**Geometry,** in units of a 24-unit cap height (the F's height):
+
+| Part | Size |
+| --- | --- |
+| F stem | 4 wide × 24 tall |
+| gap from stem to bars | 2 |
+| each bar (the F's arms, the equals sign) | 14 long × 4 thick, same length |
+| upper bar | top edge on the cap line |
+| gap between the bars | 4 (so the lower bar spans 8-12 from the top, above the middle, as an F's arm) |
+| gap from the F to "batchEx" | 3 |
+| "batchEx" | outlines of a pinned open-licence font at weight 650, cap height 24, baseline shared with the F; the font, version and licence are fixed at slice 2 (to verify: the licence allows outlines in a logo) |
+| clear space | 12 (half the cap height) on every side |
+| minimum size | wordmark at 16 CSS px cap height; below that, the F alone; the F alone at 16 px minimum |
+| app icon tile | 32 × 32 units, radius 6, the F centred |
+
+**Colours,** contrast by the section 5 formula (need 3.0, non-text; logos are exempt in WCAG, the
+plan holds them anyway):
+
+| Version | Stem and "batchEx" | Upper bar | Lower bar | Background |
+| --- | --- | --- | --- | --- |
+| light | `text` #14171C, 17.96 | `buy` #1F5FC4, 6.01 | `sell` #B54708, 5.43 | `bg` #FFFFFF |
+| dark | `text` #E9EBEF, 15.95 | `buy` #78AEFF, 8.43 | `sell` #FF9F5A, 9.39 | `bg` #0E1014 |
+| app icon and favicon | #FFFFFF, 17.96 | #78AEFF, 7.95 | #FF9F5A, 8.86 | ink tile #14171C |
+| one colour (print) | all parts #000000, 21.00 | same | same | #FFFFFF |
+
+The tile always uses the dark-scheme bar colours: the light `buy` #1F5FC4 on the ink tile is
+2.99, a fail. The three tile ratios are new pairs, computed with the same formula for this plan;
+slice 2 adds them to T1.
+
+**Files and names.** `logo.svg` (light), `logo-dark.svg`, `logo-mono.svg`, `icon.svg` (the F on
+its tile, also the favicon), served same-origin, so the CSP needs no change. Favicon sizes: the
+SVG for browsers that take it, a 32 × 32 PNG and a 180 × 180 touch icon. Whether the PNGs are
+rendered at deploy or kept in git is settled in slice 2 by the repo's rule against generated
+files. The wordmark is `role="img"` with the accessible name "FbatchEx"; the page title becomes
+"FbatchEx". Checks: slice 2 (L1-L5).
+
+## 16. The market panel
+
+Design and evidence: `~/claude/fbx-next/pilot-guide/design/market-data-brief.md` (revision 2).
+The panel shows only what spec 1 rule 13 makes public, only once a batch is confirmed, and adds
+no public field.
+
+**The three displays and their fields.**
+
+| Display | Shows | Fields (route, where defined) |
+| --- | --- | --- |
+| Batches feed | one row per confirmed outcome, newest first: time, price, BTC traded, USDT value (price × volume, exact on the page); a hold as a quiet row with its reason; a run of no-trades as one row; no counts of orders | `result`, `price`, `volume`, `reason` and each entry's outcome time (`GET /v1/batches?cursor=&limit=`, draft 1r slice B) |
+| Depth | the demand and supply curves of the last confirmed clear, with its published price; heading "Last confirmed batch, HH:MM:SS UTC"; always the line "These curves are the orders in that batch at its seal. Orders have changed since, and the curves do not predict the next price." | `batch`, `price`, `volume`, `curves [[price, D, S]]` (`GET /v1/batches/{gen}/{seq}`, `specs/001-api-and-accounts.md:393`) |
+| Chart | the clearing price over time: a step line of each candle's close (candles as an option), volume bars; 1 minute, 1 hour, 1 day; an interval with no clear has a gap | open, high, low, close, volume (`GET /v1/candles?interval=`, draft 1r slice C); the 24 h line from `GET /v1/ticker` (same) |
+
+The price is explained in one line true to rule 9 (`specs/001-crypto-batch-demo.md:208-250`):
+"The batch price is the one that trades the most BTC; ties go to the price that rewards orders
+that were already waiting, then to the one nearest the reference." The page never says the price
+is where the curves cross, and draws no reference line or band on the depth view.
+
+**One gate.** Feed, depth, chart, ticker and liveness use only confirmed outcomes (rule 13,
+`specs/001-crypto-batch-demo.md:385-395`). "Batch N: confirming" shows when 1r's
+`seal.last_outcome` or `seal.after_outcome_of` names a batch not yet in the confirmed list; a
+confirmed no-trade or hold shows as its own row. The trade route keeps its contract
+(`after_gen`, `after_seq`, `limit` ≤ 1,000, `next`; `specs/001-api-and-accounts.md:394`).
+
+**Liveness from data, not from a 200.** Transport: no 200 on a market read for W (section 7)
+gives "Market data not current". Progress: reads answer 200 but the newest confirmed position
+has not changed for 3 × `seal_interval_ms` + 5,000 ms on the page's monotonic clock (three
+intervals plus rule 13's 5-second report bound, `specs/001-crypto-batch-demo.md:383-384`) gives
+"No new batch result since HH:MM:SS UTC". A paused seal (1r `seal.state`) names its reason. The
+interval is read from `seal_interval_ms`: it is configurable from 500 ms to 1 hour and seals can
+be skipped (`specs/001-crypto-batch-demo.md:45-49`, `:141-146`).
+
+**Layouts.** Phone: after open orders, a closed `<details>` "Market: batches, depth, chart"
+whose summary shows the last confirmed price and time; inside, tabs (manual activation):
+Batches (default), Depth, Chart; no market reads while closed. Desktop: section 6.
+
+**States and words.** Loading (skeleton, `aria-busy`); not available yet (routes answer 404);
+empty ("No batch has cleared in the last 24 hours." with the interval); confirming; held ("Held:
+price collar", "Held: no reference price"); paused; not current; no progress; outage (1zg).
+
+**Budgets, from the tokens.** Phone plot width 360 − 2 × 16 (gutter) − 2 × 16 (card padding) =
+296 px; desktop 30 rem = 480 − 32 = 448 px. Depth: at most one corner per 2 px, 148 per curve on
+a phone and 224 on desktop; when there are more candidate prices the drawing keeps each 2 px
+bucket's first and last exact values and always the published price, never an average, and the
+table lists every point, 100 rows a page. Chart: 60 candles per view (296 / 60 = 4.9 px each).
+Feed: 50 rows. Nodes (`#market *`, tables closed): chart ≤ 210, depth ≤ 33, feed ≤ 300, tabs and
+states ≤ 40, total ≤ 600; ≤ 1,100 with one table page open. Repaint at most once a second; the
+chart at most every 5 s or on a new candle.
+
+**Accessibility.** Keyboard tabs as MK1; "Show as table" on each view, a `<table>` with a
+`<caption>` and `<th scope="col">`; each SVG `role="img"` with a one-sentence name; demand solid
+and labelled "Buy", supply dashed (`stroke-dasharray`, an attribute the CSP allows) and labelled
+"Sell"; contrast from section 5: buy on `surface` 5.61 / 7.79, sell on `surface` 5.06 / 8.68,
+`text-muted` on `surface` 5.75 / 6.92 and on `surface-2` 5.31 / 6.27; stale numbers in
+`text-muted`, never by opacity; change as sign and arrow, never colour alone.
+
+**Tools.** Hand-drawn SVG with `createElementNS`, as the QR code (`deploy/front/site/app.js:978-1001`).
+uPlot 1.6.32 is the fallback if zoom is ever needed; lightweight-charts 5.3.0 is not chosen. The
+CSP sets no `style-src`; `default-src 'self'` is its fallback (section 2). Whether either library
+injects a `<style>` element, and lightweight-charts' notice and link duties, are read from source
+and README only: **to verify with the pinned build in a browser before any use.**
+
+**What the API work must settle first** (in spec 1 part 2 or plan 1r, not here): each list
+entry's fields with its outcome time; how a first page starts at the newest outcomes (1r's lists
+are oldest first); a cap or pages for `curves`; candle field names, start and range; that every
+list, candle, ticker figure and `seal.last_outcome` follows rule 13's gate, and whether showing
+that an unconfirmed outcome exists fits rule 13. Router today serves none of these routes
+(`crates/fbx-api/src/http.rs:2374-2393`).
 
 ## Verify
 
@@ -493,3 +714,27 @@ Frameworks, build steps, new dependencies; web fonts, icon libraries (a few inli
    `default-src` fallback restated; the header quoted (sections 1, 2).
 8. Measurable acceptance (P3): accepted; stale is W = 3 × max(1,000, `seal_interval_ms`) ms; every
    check has a threshold; no-reference and outage states defined (sections 7, 8, 11).
+
+## Codex review round 2 (market data) and rulings
+
+Review file: `~/claude/fbx-next/pilot-guide/design/market-data-codex1.txt` (8 findings, after its
+last `tokens used` line). The overseer accepted all eight; each was checked against the specs
+and code cited in sections 13 and 16.
+
+1. Operator liquidity not safe (P1): accepted; out of this plan; open decision 1 lists what a
+   separate plan must settle (section 13).
+2. Depth implies a price (P1): accepted; last confirmed clear only, labelled, with the
+   "do not predict" line; rule 9 in one line; no crossing claim, no band (section 16).
+3. New public fields (P1): accepted; none added; sell counts, operator lots and batch counts
+   dropped; fields listed per display (sections 12, 16).
+4. Confirmation and cursors (P2): accepted; one gate; the trade route's `after_gen`/`after_seq`
+   and `next` kept; confirming told from no-trade (section 16).
+5. Reference, interval, liveness (P2): accepted; a recent clear precedes the external mid; the
+   interval is configurable and seals can be skipped; liveness from confirmed data advancing
+   (section 16; brief Part 2).
+6. Competitors and literature (P2): accepted; Xetra's open book and uncrossed levels corrected;
+   Cboe a choice; unverified cells marked (brief Part 1).
+7. Data budget and accessibility (P2): accepted; caps derived from the tokens and 296 px, a node
+   budget, keyboard tabs, tables, line styles, contrast (section 16).
+8. Tool and slice verification (P2): accepted; the CSP stated exactly; library CSP and licence
+   claims to verify in a browser; slices 10-13 name their API dependency (sections 11, 16).
