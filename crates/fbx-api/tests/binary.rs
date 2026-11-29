@@ -318,8 +318,11 @@ async fn exchange_with_keys(
     let master = write(dir.path(), "master.key", &"ab".repeat(32));
     let ca = write(dir.path(), "feed-ca.pem", &ca);
     let chronyc = chronyc(dir.path(), tracking);
+    let state = dir.path().join("state");
+    std::fs::create_dir(&state).expect("the state directory");
     let path = |p: &Path| p.display().to_string();
     let mut settings: Vec<(String, String)> = [
+        ("FBX_STATE_DIR", path(&state)),
         ("FBX_JOURNAL_URL", journal_url.clone()),
         ("FBX_KEYS_URL", keys_url),
         ("FBX_MASTER_KEY_FILE", path(&master)),
@@ -5545,5 +5548,119 @@ async fn a_signal_while_a_breach_cannot_be_recorded_exits_3_at_once() {
             && stderr.contains(&key.to_string())
             && stderr.contains("could not be recorded"),
         "it logs the unrecorded breach and its key: {stderr}"
+    );
+}
+
+#[tokio::test]
+async fn an_unrecorded_breach_survives_a_kill_9_and_the_next_start_refuses_on_its_marker() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let fifo = dir.path().join("walk");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo")
+            .success()
+    );
+    let pause = format!("archive_walk:{}", fifo.display());
+    let mut x = exchange_with(SYNCED, &[("FBX_TEST_PAUSE", pause.as_str())]).await;
+    x.serving().await;
+    let key = first_segment(&x, 3).await;
+    let role = x.role.clone();
+    let grant = |verb: &str, to: &str| {
+        format!(
+            "{verb} EXECUTE ON FUNCTION public.fbx_note_walk(bigint, bigint, bytea, bigint, bytea, text) {to} \"{role}\""
+        )
+    };
+    connect(&x.journal_admin())
+        .await
+        .batch_execute(&grant("REVOKE", "FROM"))
+        .await
+        .expect("the writer may no longer record the walk");
+    s3().delete_object()
+        .bucket(setting(&x, "FBX_BUCKET"))
+        .key(key.to_string())
+        .send()
+        .await
+        .expect("a lock allows a delete marker");
+    release(fifo).await;
+    let addr = x.addr().await;
+    let mut stopped = false;
+    for _ in 0..200 {
+        if let Some(report) = x.died().await {
+            panic!("the process must hold on a breach it could not record: {report}");
+        }
+        if markets_answer(addr).await == Some((503, "stopped".to_owned())) {
+            stopped = true;
+            break;
+        }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "polls every 100 ms until the writer has stopped on the breach"
+        )]
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(stopped, "the writer stops on the breach within 20 s");
+    let killed = x.killed().await;
+    assert!(killed.contains("SIGKILL"), "killed with signal 9: {killed}");
+    connect(&x.journal_admin())
+        .await
+        .batch_execute(&grant("GRANT", "TO"))
+        .await
+        .expect("the writer may record the walk again, so only the marker can refuse");
+    x.settings.retain(|(k, _)| k != "FBX_TEST_PAUSE");
+    x.start_again(SYNCED).await;
+    let exit = tokio::time::timeout(Duration::from_secs(30), x.child.wait())
+        .await
+        .expect("the restart exits within 30 s")
+        .expect("an exit status");
+    let mut stderr = String::new();
+    x.child
+        .stderr
+        .take()
+        .expect("stderr")
+        .read_to_string(&mut stderr)
+        .await
+        .expect("stderr reads");
+    assert_eq!(exit.code(), Some(1), "refused: {exit}: {stderr}");
+    assert!(
+        stderr.contains(&key.to_string())
+            && stderr.contains("\"Clearing a breach marker\" in docs/pilot-runbook.md"),
+        "the refusal names the key and the runbook section: {stderr}"
+    );
+    assert!(
+        x.announced("FBX_LISTEN").is_none(),
+        "the refused start never listened: {stderr}"
+    );
+}
+
+#[tokio::test]
+async fn certification_needs_a_writable_state_dir_and_a_clean_one_serves() {
+    let mut x = exchange_without(SYNCED, &[], &["FBX_STATE_DIR"]).await;
+    let stderr = x.exit().await;
+    assert!(
+        stderr.contains("FBX_STATE_DIR must be set"),
+        "certification without a state directory: {stderr}"
+    );
+    let missing = tempfile::tempdir()
+        .expect("a directory")
+        .path()
+        .join("missing");
+    let missing = missing.display().to_string();
+    let mut x = exchange_with(SYNCED, &[("FBX_STATE_DIR", missing.as_str())]).await;
+    let stderr = x.exit().await;
+    assert!(
+        stderr.contains("FBX_STATE_DIR") && stderr.contains(&missing),
+        "a missing state directory is refused, naming it: {stderr}"
+    );
+    let mut x = exchange_with(SYNCED, &[]).await;
+    x.serving().await;
+    let state = setting(&x, "FBX_STATE_DIR");
+    assert_eq!(
+        std::fs::read_dir(&state)
+            .expect("the state directory")
+            .count(),
+        0,
+        "a clean start keeps nothing in {state}"
     );
 }

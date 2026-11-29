@@ -24,6 +24,8 @@ PHASES = {
                    "FBX_RECORDS_BUCKET": "fbx-pilot-records-primary-688090942172-us-east-1-an"},
 }
 DIGEST = "sha256:" + "0" * 64
+STATE_TARGET = "/var/lib/fbx-exchange"
+STATE_HOST = "/opt/fbx/exchange-state"
 STACK = AWS / "terraform" / "pilot" / "stack.tf"
 results = []
 
@@ -220,6 +222,44 @@ def archive_expiry_per_phase(models):
     return problems
 
 
+def exchange_state_on_the_host(models, local):
+    problems = []
+    for phase, m in models.items():
+        exchange = m["services"]["exchange"]
+        if exchange.get("read_only") is not True:
+            problems.append(f"{phase}: the exchange container is not read_only")
+        if (exchange.get("environment") or {}).get("FBX_STATE_DIR") != STATE_TARGET:
+            problems.append(f"{phase}: exchange FBX_STATE_DIR is {(exchange.get('environment') or {}).get('FBX_STATE_DIR')}, not {STATE_TARGET}")
+        if (exchange.get("tmpfs") or []) != ["/tmp"]:
+            problems.append(f"{phase}: exchange tmpfs is {exchange.get('tmpfs')}, not /tmp alone")
+        state = [v for v in exchange.get("volumes") or [] if v.get("target") == STATE_TARGET]
+        if len(state) != 1 or state[0].get("type") != "bind" or state[0].get("source") != STATE_HOST or state[0].get("read_only"):
+            problems.append(f"{phase}: exchange does not bind {STATE_HOST} read-write at {STATE_TARGET} once: {state}")
+        for v in exchange.get("volumes") or []:
+            if v.get("target") != STATE_TARGET and not v.get("read_only"):
+                problems.append(f"{phase}: exchange mounts {v.get('target')} writable")
+    if local is None:
+        problems.append("deploy/compose.yaml alone does not merge")
+    else:
+        exchange = local["services"]["exchange"]
+        if (exchange.get("environment") or {}).get("FBX_STATE_DIR") != STATE_TARGET:
+            problems.append(f"local: exchange FBX_STATE_DIR is not {STATE_TARGET}")
+        if exchange.get("read_only") is not True:
+            problems.append("local: the exchange container is not read_only")
+        want = f"{STATE_TARGET}:uid=999,gid=999,mode=0700"
+        if sorted(exchange.get("tmpfs") or []) != sorted(["/tmp", want]):
+            problems.append(f"local: exchange tmpfs is {exchange.get('tmpfs')}, not /tmp and {want}")
+    return problems
+
+
+def local_model(secrets, invites):
+    env = host_env(secrets, invites, "certification")
+    env["FBX_ENVIRONMENT"] = "local"
+    r = subprocess.run(["docker", "compose", "-p", "fbx", "-f", str(DEPLOY / "compose.yaml"), "config", "--format", "json"],
+                       cwd=DEPLOY, env=env, capture_output=True, text=True, timeout=120, check=False)
+    return json.loads(r.stdout) if r.returncode == 0 else None
+
+
 def unit_merges_in_order():
     problems = []
     files = shipped()
@@ -265,13 +305,15 @@ def main():
         for phase in PHASES:
             if error is None:
                 models[phase], error = model(deploy, host_env(secrets, invites, phase))
+        local = local_model(secrets, invites)
     if error is not None:
         for number, name in (("1.1", "pilot_stack_runs_kratos_without_dev_or_mailpit"),
                              ("1.2", "pilot_exchange_keeps_identity_and_invite_settings"),
                              ("1.3", "pilot_net_joins_identity_admin_and_no_kratos_port_is_published"),
                              ("1.4", "pilot_kratos_alone_reaches_mail_out"),
                              ("1.6", "pilot_phase_settings_come_from_host_env"),
-                             ("1.7", "pilot_certification_exchange_has_the_test_bucket_expiry_and_production_none")):
+                             ("1.7", "pilot_certification_exchange_has_the_test_bucket_expiry_and_production_none"),
+                             ("1.8", "exchange_keeps_its_state_dir_on_the_host_read_write_and_is_read_only_elsewhere")):
             check(number, name, [f"the six files do not merge: {error}"])
     else:
         m = models["certification"]
@@ -282,6 +324,8 @@ def main():
         check("1.6", "pilot_phase_settings_come_from_host_env", phase_from_host_env(models))
         check("1.7", "pilot_certification_exchange_has_the_test_bucket_expiry_and_production_none",
               archive_expiry_per_phase(models))
+        check("1.8", "exchange_keeps_its_state_dir_on_the_host_read_write_and_is_read_only_elsewhere",
+              exchange_state_on_the_host(models, local))
     failed = 0
     for number, name, problems in sorted(results):
         if problems:

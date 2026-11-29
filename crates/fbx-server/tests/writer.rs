@@ -13,7 +13,9 @@ use fbx_budget::{COMMIT_MARGIN, CONFIRMED_WITHIN, MAX_LEASE};
 use fbx_core::engine::{BTC_FAUCET_SATS, Place, Reject, Reply, TimeInForce, USDT_FAUCET_MICROS};
 use fbx_core::{AccountId, Lots, OrderId, Price, Rotation, Side};
 use fbx_io::trace::{Event, Trace};
-use fbx_io::{ArchiveReader, Archiver, JournalBounds, JournalDb, SegmentStore, install};
+use fbx_io::{
+    ArchiveReader, Archiver, BreachMarker, JournalBounds, JournalDb, SegmentStore, install,
+};
 use fbx_journal::{
     AdjustReason, Asset, AssetLimits, AttemptKind, Block, Body, BroadcastResult, Chain, Checkpoint,
     Custody, CustodyBalance, CustodyEvent, Feed, FinalOut, Generation, Identity, Ledger, Limits,
@@ -15520,4 +15522,147 @@ async fn a_breach_found_while_archiving_that_cannot_be_recorded_says_so() {
         reader(&w).await.walk_mark().await.expect("the mark").breach,
         None
     );
+}
+
+struct StateDir(std::path::PathBuf);
+
+impl StateDir {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "fbx-writer-state-{:032x}",
+            rand::rng().random::<u128>()
+        ));
+        std::fs::create_dir(&path).expect("a fresh state directory");
+        Self(path)
+    }
+
+    fn marker(&self) -> BreachMarker {
+        BreachMarker::open(&self.0).expect("a writable state directory")
+    }
+
+    fn mode(&self, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(mode))
+            .expect("the mode changes");
+    }
+}
+
+impl Drop for StateDir {
+    fn drop(&mut self) {
+        self.mode(0o700);
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+async fn unrecordable_walk_breach(w: &World, writer: &mut Writer) -> (SegmentKey, WriterError) {
+    let key = segment_key(w, 1).await;
+    test_s3()
+        .delete_object()
+        .bucket(&w.bucket)
+        .key(key.to_string())
+        .send()
+        .await
+        .expect("a lock allows a delete marker");
+    let reader = reader(w).await;
+    let page = Archiver::walk_page(
+        &reader,
+        &w.store,
+        None,
+        writer.acknowledged(),
+        trusted_now(),
+    )
+    .await
+    .expect("a page");
+    note_walk_allowed(w, false).await;
+    let e = writer
+        .note_walk(&page)
+        .await
+        .expect_err("a breach stops the writer");
+    (key, e)
+}
+
+#[tokio::test]
+async fn a_breach_the_writer_cannot_record_is_marked_on_disk_for_every_later_start() {
+    let w = world().await;
+    let mut writer = archived_segments(&w, 5).await;
+    hold_lease_clock(&w.admin_url).await;
+    let state = StateDir::new();
+    writer.mark_breaches_in(state.marker());
+    let (key, e) = unrecordable_walk_breach(&w, &mut writer).await;
+    assert!(e.is_unrecorded_breach(), "an unrecorded breach, not {e}");
+    assert!(
+        !e.to_string().contains("marker could not be written"),
+        "the marker was written: {e}"
+    );
+    assert!(writer.stopped_on_an_unrecorded_breach());
+    let refused = state
+        .marker()
+        .refuse_if_marked()
+        .expect_err("the marker refuses every later start");
+    assert!(refused.is_marked_breach(), "{refused}");
+    assert!(refused.to_string().contains(&key.to_string()), "{refused}");
+}
+
+#[tokio::test]
+async fn a_breach_marker_the_writer_cannot_write_is_said_and_the_writer_still_holds() {
+    let w = world().await;
+    let mut writer = archived_segments(&w, 5).await;
+    hold_lease_clock(&w.admin_url).await;
+    let state = StateDir::new();
+    writer.mark_breaches_in(state.marker());
+    state.mode(0o500);
+    let (key, e) = unrecordable_walk_breach(&w, &mut writer).await;
+    assert!(
+        e.is_unrecorded_breach(),
+        "still an unrecorded breach, not {e}"
+    );
+    let said = e.to_string();
+    assert!(
+        said.contains(&key.to_string()) && said.contains("the marker could not be written"),
+        "the stop names the key and the failed marker: {said}"
+    );
+    assert!(writer.is_stopped());
+    assert!(
+        writer.stopped_on_an_unrecorded_breach(),
+        "the process still holds"
+    );
+}
+
+#[tokio::test]
+async fn a_breach_found_while_archiving_that_cannot_be_recorded_is_marked_on_disk() {
+    let w = world().await;
+    let mut writer = archived_segments(&w, 3).await;
+    hold_lease_clock(&w.admin_url).await;
+    let state = StateDir::new();
+    writer.mark_breaches_in(state.marker());
+    handle(&mut writer, Request::Faucet(A, 50)).await;
+    let next = writer
+        .acknowledged()
+        .expect("archived")
+        .position
+        .seq()
+        .checked_add(1)
+        .expect("a next record");
+    let key = SegmentKey::new(writer.head().generation(), next);
+    test_s3()
+        .put_object()
+        .bucket(&w.bucket)
+        .key(key.to_string())
+        .body(aws_sdk_s3::primitives::ByteStream::from_static(
+            b"not the segment\n",
+        ))
+        .send()
+        .await
+        .expect("other bytes under the next key");
+    note_walk_allowed(&w, false).await;
+    let e = writer
+        .archive()
+        .await
+        .expect_err("other bytes under the key it puts");
+    assert!(e.is_unrecorded_breach(), "an unrecorded breach, not {e}");
+    let refused = state
+        .marker()
+        .refuse_if_marked()
+        .expect_err("the marker refuses every later start");
+    assert!(refused.to_string().contains(&key.to_string()), "{refused}");
 }

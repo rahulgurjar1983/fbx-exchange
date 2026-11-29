@@ -601,8 +601,11 @@ impl Journal {
 
     fn exchange_settings(&self, mode: Mode) -> Vec<(String, String)> {
         let master = write(self.dir.path(), "master.key", &"ab".repeat(32));
+        let state = self.dir.path().join("state");
+        std::fs::create_dir_all(&state).expect("the state directory");
         let path = |p: &Path| p.display().to_string();
         let mut settings: Vec<(String, String)> = [
+            ("FBX_STATE_DIR", path(&state)),
             ("FBX_JOURNAL_URL", self.url.clone()),
             ("FBX_KEYS_URL", self.keys_url.clone()),
             ("FBX_MASTER_KEY_FILE", path(&master)),
