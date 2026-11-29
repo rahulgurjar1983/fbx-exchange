@@ -22,6 +22,7 @@
         - { path: /opt/fbx/caddy, owner: root, mode: "0755" }
         - { path: /opt/fbx/caddy/data, owner: "65532", mode: "0700" }
         - { path: /opt/fbx/caddy/config, owner: "65532", mode: "0700" }
+        - { path: /opt/fbx/caddy/log, owner: "65532", mode: "0750" }
 
     - name: The phase, its secrets and the invite list
       ansible.builtin.import_tasks: pilot-phase.yml
@@ -181,6 +182,11 @@
     - name: Restart systemd-resolved
       ansible.builtin.systemd_service:
         name: systemd-resolved
+        state: restarted
+
+    - name: Restart systemd-journald
+      ansible.builtin.systemd_service:
+        name: systemd-journald
         state: restarted
 
     - name: Restart the stack

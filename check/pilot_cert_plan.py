@@ -40,7 +40,11 @@ ADDRESSES = {
     "aws_cloudwatch_metric_alarm.page",
     "aws_cloudwatch_metric_alarm.cert_expiry",
     "aws_cloudwatch_metric_alarm.unlock",
+    "aws_cloudwatch_metric_alarm.health[0]",
+    "aws_cloudwatch_metric_alarm.cert_expiry[0]",
+    "aws_cloudwatch_metric_alarm.unlock[0]",
 }
+RETIRABLE = {f"aws_cloudwatch_metric_alarm.{a}{i}" for a in ("health", "cert_expiry", "unlock") for i in ("", "[0]")}
 OURS = {"fbx-env": "pilot", "fbx-part": "cert-custody"}
 ROLE = "fbx-pilot-cert-custody"
 LOG_GROUPS = {"fbx-pilot-cert-node-measure", "fbx-pilot-cert-custody-service"}
@@ -169,7 +173,7 @@ def problems(plan, destroy):
         if destroy:
             if actions != ["delete"]:
                 found.append(f"{address} would {'/'.join(actions)} in a destroy plan, which may only delete")
-        elif "delete" in actions:
+        elif "delete" in actions and not (actions == ["delete"] and address in RETIRABLE):
             found.append(f"{address} would be deleted ({'/'.join(actions)})")
         elif first and actions != ["create"]:
             found.append(f"{address} would {'/'.join(actions)} on a first apply, which may only create")

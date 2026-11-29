@@ -2,13 +2,52 @@
 	admin off
 	http_port 8000
 	https_port 8443
+	servers {
+		protocols h1 h2
+	}
+}
+
+(access_log) {
+	log {
+		output file /var/log/fbx-front/access.log {
+			mode 0640
+			roll_size 20MiB
+			roll_keep 30
+			roll_keep_for 720h
+		}
+		format filter {
+			wrap json {
+				time_format rfc3339_nano
+			}
+			fields {
+				request delete
+				resp_headers delete
+				user_id delete
+				path regexp [^/]*@[^/]* REDACTED
+			}
+		}
+	}
+	map {http.request.uri.path} {fbx_log_path} {
+		~^/v1/orders/open$ /v1/orders/open
+		~^/v1/(orders|withdrawals|keys)/[^/]+(/confirm|/addresses)?$ /v1/${1}/{id}${2}
+		default {http.request.uri.path}
+	}
+	log_append method {http.request.method}
+	log_append path {fbx_log_path}
+	log_append remote_ip {http.request.remote.host}
+	log_append user_agent {http.request.header.User-Agent}
+	log_append tls_version {http.request.tls.version}
+	log_append upstream_duration_ms {rp.upstream.duration_ms}
+	log_append upstream_latency_ms {rp.upstream.latency_ms}
 }
 
 http://{{ pilot_domain }} {
+	import access_log
 	redir https://{{ pilot_domain }}{uri} 308
 }
 
 https://{{ pilot_domain }} {
+	import access_log
 	header Strict-Transport-Security "max-age=31536000"
 	@admin path /admin /admin/* /auth/admin /auth/admin/*
 	handle @admin {

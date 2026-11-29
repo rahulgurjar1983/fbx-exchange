@@ -662,6 +662,7 @@ resource "aws_s3_bucket_notification" "replication" {
 }
 
 resource "aws_cloudwatch_metric_alarm" "replication_failure" {
+  count             = var.phase == "production" ? 1 : 0
   provider          = aws.primary
   alarm_name        = "fbx-pilot-replication-failure"
   alarm_description = "S3 replication failed a copy to the backup bucket"
@@ -684,6 +685,7 @@ resource "aws_cloudwatch_metric_alarm" "replication_failure" {
 }
 
 resource "aws_cloudwatch_metric_alarm" "replication_latency" {
+  count             = var.phase == "production" ? 1 : 0
   provider          = aws.primary
   alarm_name        = "fbx-pilot-replication-latency"
   alarm_description = "S3 replication is behind the Replication Time Control threshold"
@@ -699,6 +701,91 @@ resource "aws_cloudwatch_metric_alarm" "replication_latency" {
   evaluation_periods  = 1
   threshold           = 900
   comparison_operator = "GreaterThanThreshold"
+  treat_missing_data  = "breaching"
+  alarm_actions       = [local.alerts_topic_arn]
+  ok_actions          = [local.alerts_topic_arn]
+  depends_on          = [aws_sns_topic_policy.alerts]
+}
+
+moved {
+  from = aws_cloudwatch_metric_alarm.replication_failure
+  to   = aws_cloudwatch_metric_alarm.replication_failure[0]
+}
+
+moved {
+  from = aws_cloudwatch_metric_alarm.replication_latency
+  to   = aws_cloudwatch_metric_alarm.replication_latency[0]
+}
+
+resource "aws_route53_health_check" "exchange" {
+  provider          = aws.primary
+  type              = "HTTPS"
+  ip_address        = aws_eip.exchange.public_ip
+  fqdn              = var.pilot_domain
+  port              = 443
+  resource_path     = "/v1/markets"
+  request_interval  = 30
+  failure_threshold = 3
+  regions           = ["us-east-1", "us-west-1", "us-west-2"]
+  tags = {
+    Name = "fbx-pilot-exchange"
+  }
+}
+
+resource "aws_cloudwatch_metric_alarm" "exchange_down" {
+  provider          = aws.primary
+  alarm_name        = "fbx-pilot-exchange-down"
+  alarm_description = "https://${var.pilot_domain}/v1/markets does not answer 2xx or 3xx from Route 53's checkers (plan 1zj)"
+  namespace         = "AWS/Route53"
+  metric_name       = "HealthCheckStatus"
+  dimensions = {
+    HealthCheckId = aws_route53_health_check.exchange.id
+  }
+  statistic           = "Minimum"
+  period              = 60
+  evaluation_periods  = 1
+  threshold           = 1
+  comparison_operator = "LessThanThreshold"
+  treat_missing_data  = "breaching"
+  alarm_actions       = [local.alerts_topic_arn]
+  ok_actions          = [local.alerts_topic_arn]
+  depends_on          = [aws_sns_topic_policy.alerts]
+}
+
+resource "aws_cloudwatch_metric_alarm" "exchange_system_check" {
+  provider          = aws.primary
+  alarm_name        = "fbx-pilot-exchange-system-check"
+  alarm_description = "EC2's system status check of the exchange host failed (plan 1zj)"
+  namespace         = "AWS/EC2"
+  metric_name       = "StatusCheckFailed_System"
+  dimensions = {
+    InstanceId = aws_instance.exchange.id
+  }
+  statistic           = "Maximum"
+  period              = 60
+  evaluation_periods  = 2
+  threshold           = 1
+  comparison_operator = "GreaterThanOrEqualToThreshold"
+  treat_missing_data  = "breaching"
+  alarm_actions       = [local.alerts_topic_arn]
+  ok_actions          = [local.alerts_topic_arn]
+  depends_on          = [aws_sns_topic_policy.alerts]
+}
+
+resource "aws_cloudwatch_metric_alarm" "exchange_instance_check" {
+  provider          = aws.primary
+  alarm_name        = "fbx-pilot-exchange-instance-check"
+  alarm_description = "EC2's instance status check of the exchange host failed (plan 1zj)"
+  namespace         = "AWS/EC2"
+  metric_name       = "StatusCheckFailed_Instance"
+  dimensions = {
+    InstanceId = aws_instance.exchange.id
+  }
+  statistic           = "Maximum"
+  period              = 60
+  evaluation_periods  = 2
+  threshold           = 1
+  comparison_operator = "GreaterThanOrEqualToThreshold"
   treat_missing_data  = "breaching"
   alarm_actions       = [local.alerts_topic_arn]
   ok_actions          = [local.alerts_topic_arn]

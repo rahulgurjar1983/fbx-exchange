@@ -38,6 +38,9 @@
 - name: The resolver answers no LLMNR or mDNS
   ansible.builtin.import_tasks: pilot-resolved.yml
 
+- name: The journal keeps the containers' logs, within its bounds
+  ansible.builtin.import_tasks: pilot-journald.yml
+
 - name: chrony's new configuration applies before anything reads the clock
   ansible.builtin.meta: flush_handlers
 

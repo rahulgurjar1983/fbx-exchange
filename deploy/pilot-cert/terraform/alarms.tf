@@ -131,6 +131,7 @@ resource "aws_cloudwatch_metric_alarm" "prune" {
 }
 
 resource "aws_cloudwatch_metric_alarm" "health" {
+  count               = var.custody_service ? 1 : 0
   alarm_name          = "fbx-pilot-cert-health"
   alarm_description   = "page: no healthy line from the certification custody host for five minutes (plan 1zb section 5)"
   namespace           = local.cert_namespace
@@ -161,6 +162,7 @@ resource "aws_cloudwatch_metric_alarm" "page" {
 }
 
 resource "aws_cloudwatch_metric_alarm" "cert_expiry" {
+  count               = var.custody_service ? 1 : 0
   alarm_name          = "fbx-pilot-cert-cert-expiry"
   alarm_description   = "page: a certification mutual TLS certificate has under 30 days left (plan 1zb section 5)"
   namespace           = local.cert_namespace
@@ -176,6 +178,7 @@ resource "aws_cloudwatch_metric_alarm" "cert_expiry" {
 }
 
 resource "aws_cloudwatch_metric_alarm" "unlock" {
+  count               = var.custody_service ? 1 : 0
   alarm_name          = "fbx-pilot-cert-unlock"
   alarm_description   = "page: the wallet passphrase did not open the testnet4 wallet, or no probe line for 30 minutes (plan 1zb section 5)"
   namespace           = local.cert_namespace
@@ -188,4 +191,19 @@ resource "aws_cloudwatch_metric_alarm" "unlock" {
   treat_missing_data  = "breaching"
   alarm_actions       = local.alarm_topic
   ok_actions          = local.alarm_topic
+}
+
+moved {
+  from = aws_cloudwatch_metric_alarm.health
+  to   = aws_cloudwatch_metric_alarm.health[0]
+}
+
+moved {
+  from = aws_cloudwatch_metric_alarm.cert_expiry
+  to   = aws_cloudwatch_metric_alarm.cert_expiry[0]
+}
+
+moved {
+  from = aws_cloudwatch_metric_alarm.unlock
+  to   = aws_cloudwatch_metric_alarm.unlock[0]
 }
