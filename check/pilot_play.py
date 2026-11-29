@@ -34,6 +34,8 @@ WANT_ENV = {
     "production": {"FBX_ENVIRONMENT": "production", "FBX_RETENTION_DAYS": "2557", "FBX_BACKUP_POSITION": "verifier",
                    "FBX_RECORDS_BUCKET": PRIMARY_BUCKET},
 }
+FRONT_LOG_TASKS = "pilot-front-log.yml"
+FRONT_LOG_DIR = "/opt/fbx/caddy/log"
 results = []
 
 
@@ -561,6 +563,35 @@ def journal_keeps_container_logs(run, image):
     check(number, name, problems)
 
 
+def front_log_tightened(run, image):
+    number, name = "3.11", "an_upgrade_leaves_every_front_log_file_65532_and_0640"
+    tasks = yaml.safe_load((AWS / "ansible" / "pilot.yml").read_text())[0]["tasks"]
+    dirs = [t for t in tasks if t.get("name") == "Caddy's directories"]
+    files = [t for t in tasks if t.get("ansible.builtin.import_tasks") == FRONT_LOG_TASKS]
+    if len(dirs) != 1 or len(files) != 1 or not (AWS / "ansible" / FRONT_LOG_TASKS).is_file():
+        check(number, name, [f"pilot.yml has {len(dirs)} Caddy's directories tasks and {len(files)} imports of {FRONT_LOG_TASKS}, not one each, or the file is missing"])
+        return
+    playbook = yaml.safe_dump([{"name": "The front log's tasks of the pilot play", "hosts": "localhost", "connection": "local", "become": True,
+                                "tasks": [dirs[0], {"name": files[0]["name"], "ansible.builtin.import_tasks": f"/repo/deploy/aws/ansible/{FRONT_LOG_TASKS}"}]}],
+                              sort_keys=False)
+    host = SystemdHost(run, image, "frontlog")
+    old = ["access.log", "access-2026-11-01T00-00-00.000.log.gz", "access-2026-11-02T00-00-00.000.log"]
+    sh(host.name, f"install -d -m 0777 -o 1000 -g 1000 {FRONT_LOG_DIR} && "
+       + " && ".join(f"install -m 0666 -o 1000 -g 1000 /dev/null {FRONT_LOG_DIR}/{f}" for f in old))
+    problems = []
+    rc, out = host.play(playbook)
+    if rc != 0:
+        problems.append(f"the front log's play exited {rc}: {out[-800:]}")
+    held = sorted(sh(host.name, f"stat -c '%a %u %g %n' {FRONT_LOG_DIR} {FRONT_LOG_DIR}/*", check=False).stdout.splitlines())
+    want = sorted([f"750 65532 65532 {FRONT_LOG_DIR}"] + [f"640 65532 65532 {FRONT_LOG_DIR}/{f}" for f in old])
+    if held != want:
+        problems.append(f"after the play the log's modes and owners are {held}, not {want}")
+    rc, out = host.play(playbook)
+    if rc != 0 or "changed=0" not in out:
+        problems.append(f"a second front log play exited {rc} and was not changed=0: {out[-400:]}")
+    check(number, name, problems)
+
+
 def build_play_image(run):
     snapshot = yaml.safe_load((DEPLOY / "compose.yaml").read_text())["x-debian-snapshot"]
     tag = f"{run}-play"
@@ -593,6 +624,7 @@ def main():
         wipe_and_restart(run, image)
         resolver_off(run, image)
         journal_keeps_container_logs(run, image)
+        front_log_tightened(run, image)
         exchange = build_exchange(run)
         images.append(exchange)
         production_refuses_keys(run, exchange)
@@ -609,7 +641,7 @@ def main():
             print(f"FAIL {number} {name}: {'; '.join(problems)}")
         else:
             print(f"PASS {number} {name}")
-    if failed or len(results) != 10:
+    if failed or len(results) != 11:
         sys.exit(1)
 
 
