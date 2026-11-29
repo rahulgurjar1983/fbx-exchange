@@ -92,6 +92,33 @@ def foreign(address, actions, destroy=False, **values):
     return plant
 
 
+def moved(names, actions, prior_at="to"):
+    def plant(p):
+        later(p)
+        for name in names:
+            old, new = f"aws_cloudwatch_metric_alarm.{name}", f"aws_cloudwatch_metric_alarm.{name}[0]"
+            c = change(p, old)
+            c.update(address=new, index=0, previous_address=old)
+            c["change"]["actions"] = actions
+            if actions == ["delete"]:
+                c["change"]["after"] = None
+                c["action_reason"] = "delete_because_count_index"
+            if prior_at == "to":
+                held = data_state(p, old)
+                held.update(address=new, index=0)
+    return plant
+
+
+def moved_from(old, new, actions):
+    def plant(p):
+        later(p)
+        c = change(p, new)
+        c.update(address=f"{new}[0]", index=0, previous_address=old)
+        c["change"]["actions"] = actions
+        data_state(p, new).update(address=f"{new}[0]", index=0)
+    return plant
+
+
 def main():
     for path in (CHECK, RECORDED):
         if not path.is_file():
@@ -151,6 +178,11 @@ def main():
         "a replacement of the health alarm": (lambda p: (later(p), acts("aws_cloudwatch_metric_alarm.health", ["delete", "create"])(p)), "aws_cloudwatch_metric_alarm.health would be deleted", []),
         "a foreign alarm deleted at the health alarm's address": (foreign("aws_cloudwatch_metric_alarm.health", ["delete"], tags_all={"Name": "other"}),
                                                                   "aws_cloudwatch_metric_alarm.health is not this module's own", []),
+        "an alarm moved to the health alarm's address from another alarm's": (moved_from("aws_cloudwatch_metric_alarm.disk", "aws_cloudwatch_metric_alarm.health", ["update"]),
+                                                                              "aws_cloudwatch_metric_alarm.health[0] moved from aws_cloudwatch_metric_alarm.disk, which is not one of this module's moves", []),
+        "a moved alarm whose prior object this state holds at neither address": (lambda p: (moved(["health"], ["delete"])(p),
+                                                                                            p["prior_state"]["values"]["root_module"]["resources"].remove(data_state(p, "aws_cloudwatch_metric_alarm.health[0]"))),
+                                                                                 "aws_cloudwatch_metric_alarm.health[0]'s prior identity is unknown", []),
         "a plan that changes nothing": (lambda p: [c["change"].update(actions=["no-op"]) for c in p["resource_changes"]], "the plan changes no resource", []),
     }
     for name, (plant, expected, flags) in cases.items():
@@ -164,6 +196,13 @@ def main():
         "a destroy plan of this module's resources": (as_destroy, ["--destroy"], "PASS: the destroy plan"),
         "a later apply that deletes the three custody alarms until the service runs": (
             lambda p: (later(p), [acts(f"aws_cloudwatch_metric_alarm.{a}", ["delete"])(p) for a in ("health", "cert_expiry", "unlock")]), [], "PASS: the apply plan"),
+        "the three custody alarms moved to [0] and deleted, as terraform show -json writes it": (
+            moved(["health", "cert_expiry", "unlock"], ["delete"]), [], "moved: aws_cloudwatch_metric_alarm.cert_expiry -> aws_cloudwatch_metric_alarm.cert_expiry[0], "
+            "aws_cloudwatch_metric_alarm.health -> aws_cloudwatch_metric_alarm.health[0], aws_cloudwatch_metric_alarm.unlock -> aws_cloudwatch_metric_alarm.unlock[0]"),
+        "the health alarm moved to [0] and updated, as terraform show -json writes it": (
+            moved(["health"], ["update"]), [], "moved: aws_cloudwatch_metric_alarm.health -> aws_cloudwatch_metric_alarm.health[0]"),
+        "the health alarm moved to [0] and deleted, its prior object still at the old address": (
+            moved(["health"], ["delete"], prior_at="from"), [], "moved: aws_cloudwatch_metric_alarm.health -> aws_cloudwatch_metric_alarm.health[0]"),
     }
     for name, (plant, flags, expected) in accepted.items():
         plan = copy.deepcopy(recorded)
