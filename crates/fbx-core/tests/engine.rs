@@ -1550,8 +1550,7 @@ fn the_collars_accepted_prices_are_the_engines_own_edges() {
             let mut verdict = |side: Side, price: u64| {
                 client += 1;
                 let at = w.at();
-                let reply = w
-                    .engine
+                w.engine
                     .place(
                         Place {
                             account: if side == Side::Buy { A } else { B },
@@ -1564,27 +1563,31 @@ fn the_collars_accepted_prices_are_the_engines_own_edges() {
                         at,
                         Some(Price::new(reference)),
                     )
-                    .reply;
-                reply == Reply::Rejected(Reject::Collar)
+                    .reply
             };
             let edges = collar.accepted(Price::new(reference));
             let case = format!("a {basis_points} bp collar at {reference} ticks: {edges:?}");
             if let Some((buy_max, sell_min)) = edges {
                 assert!(
-                    !verdict(Side::Buy, buy_max.ticks()),
+                    matches!(verdict(Side::Buy, buy_max.ticks()), Reply::Accepted { .. }),
                     "{case}: a buy at the edge"
                 );
-                assert!(
+                assert_eq!(
                     verdict(Side::Buy, buy_max.ticks() + 1),
+                    Reply::Rejected(Reject::Collar),
                     "{case}: a buy a tick over"
                 );
                 assert!(
-                    !verdict(Side::Sell, sell_min.ticks().max(1)),
+                    matches!(
+                        verdict(Side::Sell, sell_min.ticks().max(1)),
+                        Reply::Accepted { .. }
+                    ),
                     "{case}: a sell at the edge"
                 );
                 if sell_min.ticks() > 1 {
-                    assert!(
+                    assert_eq!(
                         verdict(Side::Sell, sell_min.ticks() - 1),
+                        Reply::Rejected(Reject::Collar),
                         "{case}: a sell a tick under"
                     );
                 }
@@ -1593,12 +1596,14 @@ fn the_collars_accepted_prices_are_the_engines_own_edges() {
                     basis_points > 10_000,
                     "{case}: no edges for a collar of at most 100%"
                 );
-                assert!(
+                assert_eq!(
                     verdict(Side::Sell, 1),
+                    Reply::Rejected(Reject::Collar),
                     "{case}: the engine refuses every sell"
                 );
-                assert!(
+                assert_eq!(
                     verdict(Side::Sell, reference),
+                    Reply::Rejected(Reject::Collar),
                     "{case}: even at the reference"
                 );
             }
