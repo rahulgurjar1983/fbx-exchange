@@ -280,14 +280,14 @@ run "the_replication_failure_alarm_pages" {
   command = plan
   assert {
     condition = (
-      aws_cloudwatch_metric_alarm.replication_failure.namespace == "AWS/S3" &&
-      aws_cloudwatch_metric_alarm.replication_failure.metric_name == "OperationsFailedReplication" &&
-      aws_cloudwatch_metric_alarm.replication_failure.comparison_operator == "GreaterThanOrEqualToThreshold" &&
-      aws_cloudwatch_metric_alarm.replication_failure.threshold == 1 &&
-      aws_cloudwatch_metric_alarm.replication_failure.dimensions["RuleId"] == aws_s3_bucket_replication_configuration.primary.rule[0].id &&
-      aws_cloudwatch_metric_alarm.replication_failure.dimensions["SourceBucket"] == var.primary_bucket &&
-      aws_cloudwatch_metric_alarm.replication_failure.dimensions["DestinationBucket"] == var.backup_bucket &&
-      contains(aws_cloudwatch_metric_alarm.replication_failure.alarm_actions, "arn:aws:sns:${var.primary_region}:688090942172:fbx-pilot-alerts")
+      aws_cloudwatch_metric_alarm.replication_failure[0].namespace == "AWS/S3" &&
+      aws_cloudwatch_metric_alarm.replication_failure[0].metric_name == "OperationsFailedReplication" &&
+      aws_cloudwatch_metric_alarm.replication_failure[0].comparison_operator == "GreaterThanOrEqualToThreshold" &&
+      aws_cloudwatch_metric_alarm.replication_failure[0].threshold == 1 &&
+      aws_cloudwatch_metric_alarm.replication_failure[0].dimensions["RuleId"] == aws_s3_bucket_replication_configuration.primary.rule[0].id &&
+      aws_cloudwatch_metric_alarm.replication_failure[0].dimensions["SourceBucket"] == var.primary_bucket &&
+      aws_cloudwatch_metric_alarm.replication_failure[0].dimensions["DestinationBucket"] == var.backup_bucket &&
+      contains(aws_cloudwatch_metric_alarm.replication_failure[0].alarm_actions, "arn:aws:sns:${var.primary_region}:688090942172:fbx-pilot-alerts")
     )
     error_message = "the replication failure alarm does not watch failed copies and page."
   }
@@ -317,8 +317,8 @@ run "missing_alarm_data_pages" {
   command = plan
   assert {
     condition = (
-      aws_cloudwatch_metric_alarm.replication_failure.treat_missing_data == "breaching" &&
-      aws_cloudwatch_metric_alarm.replication_latency.treat_missing_data == "breaching"
+      aws_cloudwatch_metric_alarm.replication_failure[0].treat_missing_data == "breaching" &&
+      aws_cloudwatch_metric_alarm.replication_latency[0].treat_missing_data == "breaching"
     )
     error_message = "a replication alarm stays quiet when its data is missing."
   }
@@ -328,14 +328,14 @@ run "the_replication_latency_alarm_watches_rtc" {
   command = plan
   assert {
     condition = (
-      aws_cloudwatch_metric_alarm.replication_latency.namespace == "AWS/S3" &&
-      aws_cloudwatch_metric_alarm.replication_latency.metric_name == "ReplicationLatency" &&
-      aws_cloudwatch_metric_alarm.replication_latency.comparison_operator == "GreaterThanThreshold" &&
-      aws_cloudwatch_metric_alarm.replication_latency.threshold == 900 &&
-      aws_cloudwatch_metric_alarm.replication_latency.dimensions["SourceBucket"] == var.primary_bucket &&
-      aws_cloudwatch_metric_alarm.replication_latency.dimensions["DestinationBucket"] == var.backup_bucket &&
-      aws_cloudwatch_metric_alarm.replication_latency.dimensions["RuleId"] == aws_s3_bucket_replication_configuration.primary.rule[0].id &&
-      contains(aws_cloudwatch_metric_alarm.replication_latency.alarm_actions, "arn:aws:sns:${var.primary_region}:688090942172:fbx-pilot-alerts")
+      aws_cloudwatch_metric_alarm.replication_latency[0].namespace == "AWS/S3" &&
+      aws_cloudwatch_metric_alarm.replication_latency[0].metric_name == "ReplicationLatency" &&
+      aws_cloudwatch_metric_alarm.replication_latency[0].comparison_operator == "GreaterThanThreshold" &&
+      aws_cloudwatch_metric_alarm.replication_latency[0].threshold == 900 &&
+      aws_cloudwatch_metric_alarm.replication_latency[0].dimensions["SourceBucket"] == var.primary_bucket &&
+      aws_cloudwatch_metric_alarm.replication_latency[0].dimensions["DestinationBucket"] == var.backup_bucket &&
+      aws_cloudwatch_metric_alarm.replication_latency[0].dimensions["RuleId"] == aws_s3_bucket_replication_configuration.primary.rule[0].id &&
+      contains(aws_cloudwatch_metric_alarm.replication_latency[0].alarm_actions, "arn:aws:sns:${var.primary_region}:688090942172:fbx-pilot-alerts")
     )
     error_message = "the replication latency alarm does not watch the RTC threshold and page."
   }
@@ -634,8 +634,8 @@ run "the_verifier_host_is_off_by_default" {
       aws_s3_bucket.primary.bucket == var.primary_bucket &&
       aws_s3_bucket.backup.bucket == var.backup_bucket &&
       aws_s3_bucket_replication_configuration.primary.rule[0].id == "pilot-records" &&
-      aws_cloudwatch_metric_alarm.replication_failure.alarm_name == "fbx-pilot-replication-failure" &&
-      aws_cloudwatch_metric_alarm.replication_latency.alarm_name == "fbx-pilot-replication-latency" &&
+      aws_cloudwatch_metric_alarm.replication_failure[0].alarm_name == "fbx-pilot-replication-failure" &&
+      aws_cloudwatch_metric_alarm.replication_latency[0].alarm_name == "fbx-pilot-replication-latency" &&
       aws_instance.exchange.instance_type == "t3.small"
     )
     error_message = "the default plan builds a verifier host, or leaves out the buckets, roles, replication or alarms."
@@ -822,5 +822,57 @@ run "the_operator_is_reached_from_the_management_account_with_mfa" {
       ])
     )
     error_message = "the operator role does not trust the management account's MFA sign-ins alone."
+  }
+}
+
+run "certification_has_no_replication_alarm" {
+  command = plan
+  variables {
+    phase = "certification"
+  }
+  assert {
+    condition     = length(aws_cloudwatch_metric_alarm.replication_failure) == 0 && length(aws_cloudwatch_metric_alarm.replication_latency) == 0
+    error_message = "a replication alarm is made in certification, where the primary bucket gets no writes and the alarm no data."
+  }
+}
+
+run "exchange_down_alarm_pages" {
+  command = plan
+  assert {
+    condition = (
+      aws_route53_health_check.exchange.type == "HTTPS" &&
+      aws_route53_health_check.exchange.fqdn == var.pilot_domain &&
+      aws_route53_health_check.exchange.port == 443 &&
+      aws_route53_health_check.exchange.resource_path == "/v1/markets" &&
+      aws_route53_health_check.exchange.request_interval == 30 &&
+      aws_route53_health_check.exchange.failure_threshold == 3 &&
+      length(aws_route53_health_check.exchange.regions) == 3 &&
+      aws_route53_health_check.exchange.measure_latency != true &&
+      aws_route53_health_check.exchange.search_string == null &&
+      aws_cloudwatch_metric_alarm.exchange_down.namespace == "AWS/Route53" &&
+      aws_cloudwatch_metric_alarm.exchange_down.metric_name == "HealthCheckStatus" &&
+      aws_cloudwatch_metric_alarm.exchange_down.statistic == "Minimum" &&
+      aws_cloudwatch_metric_alarm.exchange_down.comparison_operator == "LessThanThreshold" &&
+      aws_cloudwatch_metric_alarm.exchange_down.threshold == 1 &&
+      aws_cloudwatch_metric_alarm.exchange_down.treat_missing_data == "breaching" &&
+      contains(aws_cloudwatch_metric_alarm.exchange_down.alarm_actions, "arn:aws:sns:${var.primary_region}:688090942172:fbx-pilot-alerts") &&
+      contains(aws_cloudwatch_metric_alarm.exchange_down.ok_actions, "arn:aws:sns:${var.primary_region}:688090942172:fbx-pilot-alerts")
+    )
+    error_message = "the exchange's HTTPS health check does not watch /v1/markets on the pilot name, or its alarm does not page the alerts topic."
+  }
+}
+
+run "exchange_status_checks_page" {
+  command = plan
+  assert {
+    condition = alltrue([
+      for pair in [[aws_cloudwatch_metric_alarm.exchange_system_check, "StatusCheckFailed_System"], [aws_cloudwatch_metric_alarm.exchange_instance_check, "StatusCheckFailed_Instance"]] :
+      pair[0].namespace == "AWS/EC2" && pair[0].metric_name == pair[1] &&
+      pair[0].statistic == "Maximum" && pair[0].comparison_operator == "GreaterThanOrEqualToThreshold" && pair[0].threshold == 1 &&
+      pair[0].period == 60 && pair[0].evaluation_periods == 2 && pair[0].treat_missing_data == "breaching" &&
+      pair[0].alarm_actions == toset(["arn:aws:sns:${var.primary_region}:688090942172:fbx-pilot-alerts"]) &&
+      contains(pair[0].ok_actions, "arn:aws:sns:${var.primary_region}:688090942172:fbx-pilot-alerts")
+    ])
+    error_message = "an EC2 status check alarm of the exchange host does not page the alerts topic alone, or watches the wrong metric or instance."
   }
 }

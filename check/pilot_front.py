@@ -4,6 +4,7 @@ import os
 import secrets
 import shutil
 import socket
+import sqlite3
 import ssl
 import subprocess
 import sys
@@ -11,6 +12,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from datetime import datetime
 from pathlib import Path
 
 import yaml
@@ -35,6 +37,8 @@ PAGE_HEADERS = {
     "referrer-policy": "no-referrer",
 }
 HSTS = "max-age=31536000"
+FLOW_MINUTES = 45
+KRATOS_DSN = "sqlite:///var/lib/sqlite/kratos.sqlite?_fk=true&mode=rwc"
 results = []
 
 
@@ -117,7 +121,8 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 def kratos_checks(run, tmp):
     template = AWS / "kratos.pilot.yml.j2"
     names = [("2.1", "pilot_kratos_starts_without_dev_and_answers_on_the_https_origin"),
-             ("2.2", "pilot_kratos_reads_smtp_only_from_its_secret_file")]
+             ("2.2", "pilot_kratos_reads_smtp_only_from_its_secret_file"),
+             ("2.6", "pilot_kratos_code_lives_as_long_as_the_verification_flow")]
     if not template.is_file():
         for number, name in names:
             check(number, name, [f"{template.relative_to(ROOT)} does not exist"])
@@ -135,10 +140,16 @@ def kratos_checks(run, tmp):
     rendered = yaml.safe_load((etc / "kratos.yml").read_text())
     command = kratos_command(tmp)
     network, name = f"{run}-kratos", f"{run}-kratos"
+    store = tmp / "kratos-store"
+    store.mkdir()
+    os.chmod(store, 0o777)
     docker("network", "create", network)
+    docker("run", "--name", f"{run}-kratos-migrate", "--network", "none", "--read-only", "--cap-drop", "ALL",
+           "--security-opt", "no-new-privileges:true", "-e", f"DSN={KRATOS_DSN}", "-v", f"{store}:/var/lib/sqlite",
+           KRATOS_IMAGE, "migrate", "sql", "--read-from-env", "--yes")
     docker("run", "-d", "--name", name, "--network", network, "--network-alias", "kratos-admin", "--read-only",
            "--tmpfs", "/tmp", "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true",
-           "-e", "DSN=memory", "-e", f"SECRETS_COOKIE={secrets.token_hex(32)}", "-e", f"SECRETS_CIPHER={secrets.token_hex(16)}",
+           "-v", f"{store}:/var/lib/sqlite", "-e", f"DSN={KRATOS_DSN}", "-e", f"SECRETS_COOKIE={secrets.token_hex(32)}", "-e", f"SECRETS_CIPHER={secrets.token_hex(16)}",
            "-v", f"{etc}:/etc/kratos:ro", "-v", f"{smtp}:/run/fbx-secrets/kratos.smtp.yml:ro", KRATOS_IMAGE, *command)
     public = f"http://{address(name, network)}:4433"
 
@@ -156,6 +167,7 @@ def kratos_checks(run, tmp):
         problems.append(f"kratos was not ready within {BOUND_S} s: {logs(name)[-1500:]}")
         check(*names[0], problems)
         check(*names[1], ["kratos never started"])
+        check(*names[2], ["kratos never started"])
         return
     for key, want in (("serve.public.base_url", f"https://{KRATOS_DOMAIN}/auth/"),
                       ("selfservice.default_browser_return_url", f"https://{KRATOS_DOMAIN}/")):
@@ -196,6 +208,37 @@ def kratos_checks(run, tmp):
     if password in logs(name):
         problems.append("Kratos's log holds the SMTP password")
     check(*names[1], problems)
+    check(*names[2], code_lifetimes(tmp, store))
+
+
+def stored_minutes(db, table):
+    rows = db.execute(f"SELECT issued_at, expires_at FROM {table}").fetchall()
+    minutes = set()
+    for issued, expires in rows:
+        span = datetime.fromisoformat(str(expires)) - datetime.fromisoformat(str(issued))
+        minutes.add(round(span.total_seconds() / 60, 3))
+    return len(rows), minutes
+
+
+def code_lifetimes(tmp, store):
+    copy = tmp / "kratos-store-copy"
+    shutil.copytree(store, copy)
+    db = sqlite3.connect(copy / "kratos.sqlite")
+    try:
+        codes, code_minutes = stored_minutes(db, "identity_verification_codes")
+        flows, flow_minutes = stored_minutes(db, "selfservice_verification_flows")
+    except sqlite3.Error as e:
+        return [f"Kratos's store could not be read: {e}"]
+    finally:
+        db.close()
+    problems = []
+    if codes == 0 or flows == 0:
+        problems.append(f"the registration left {codes} verification codes and {flows} verification flows, so nothing was measured")
+    if flow_minutes != {FLOW_MINUTES}:
+        problems.append(f"the verification flows live {sorted(flow_minutes)} minutes, not {FLOW_MINUTES}")
+    if code_minutes != {FLOW_MINUTES}:
+        problems.append(f"the emailed codes live {sorted(code_minutes)} minutes, not the flow's {FLOW_MINUTES}")
+    return problems
 
 
 class Stub:
@@ -343,7 +386,7 @@ def main():
             print(f"FAIL {number} {name}: {'; '.join(problems)}")
         else:
             print(f"PASS {number} {name}")
-    if failed or len(results) != 5:
+    if failed or len(results) != 6:
         sys.exit(1)
 
 

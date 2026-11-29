@@ -412,10 +412,10 @@ WantedBy=multi-user.target
 
 
 class SystemdHost:
-    def __init__(self, run, image, label):
+    def __init__(self, run, image, label, mounts=()):
         self.name = f"{run}-{label}"
         docker("run", "-d", "--name", self.name, "-v", f"{ROOT}:/repo:ro", "--privileged", "--cgroupns=private", "--tmpfs", "/run",
-               "--tmpfs", "/run/lock", "-v", "/var/lib/docker", "--entrypoint", "/sbin/init", image)
+               "--tmpfs", "/run/lock", "-v", "/var/lib/docker", *mounts, "--entrypoint", "/sbin/init", image)
         up = sh(self.name, f"for i in $(seq 1 {BOUND_S}); do s=$(systemctl is-system-running 2>/dev/null || true); "
                 "case $s in running|degraded) echo $s; exit 0 ;; esac; sleep 1; done; systemctl list-jobs; exit 1", check=False, timeout=BOUND_S + 30)
         if up.returncode != 0:
@@ -506,6 +506,61 @@ def resolver_off(run, image):
     check(number, name, problems)
 
 
+def probe_image():
+    found = re.findall(r"^COPY --from=(caddy:\S+) /usr/bin/caddy ", (DEPLOY / "front" / "Dockerfile").read_text(), re.M)
+    if len(found) != 1 or "@sha256:" not in found[0]:
+        fail(f"deploy/front/Dockerfile does not copy Caddy from one image pinned by digest: {found}")
+    if docker("image", "inspect", found[0], check=False).returncode != 0:
+        docker("pull", found[0])
+    return docker("image", "inspect", "-f", "{{.Id}}", found[0]).stdout.strip()
+
+
+def journal_keeps_container_logs(run, image):
+    number, name = "3.10", "journal_is_bounded_and_keeps_a_container_log_after_a_recreate"
+    tasks = AWS / "ansible" / "pilot-journald.yml"
+    if not tasks.is_file():
+        check(number, name, ["deploy/aws/ansible/pilot-journald.yml does not exist"])
+        return
+    handlers = yaml.safe_load((AWS / "ansible" / "pilot.yml").read_text())[0]["handlers"]
+    playbook = yaml.safe_dump([{"name": "The journald tasks of the pilot play, with its own handlers", "hosts": "localhost", "connection": "local",
+                                "become": True, "vars": {"aws": "/repo/deploy/aws"},
+                                "tasks": [{"name": "The journal", "ansible.builtin.import_tasks": str(Path("/repo") / tasks.relative_to(ROOT))}],
+                                "handlers": handlers}], sort_keys=False)
+    host = SystemdHost(run, image, "journal", ("--tmpfs", "/var/log/journal:size=4g"))
+    sh(host.name, "systemctl enable --now docker.service")
+    before = host.invocations("systemd-journald")
+    rc, out = host.play(playbook)
+    after = host.invocations("systemd-journald")
+    problems = []
+    if rc != 0:
+        problems.append(f"the journald play exited {rc}: {out[-800:]}")
+    if not before or not after or before == after:
+        problems.append(f"systemd-journald was not restarted: {before} then {after}")
+    bound = sh(host.name, "journalctl -b -u systemd-journald -o cat --no-pager", check=False).stdout
+    if not re.search(r"System Journal \(/var/log/journal/[0-9a-f]+\) is [^,]+, max 1(\.0)?G,", bound):
+        problems.append(f"journald does not report a persistent system journal with max 1.0G: {bound[-600:]}")
+    probe = probe_image()
+    saved = subprocess.run(f"docker save {probe} | docker exec -i {host.name} docker load", shell=True, capture_output=True,
+                           text=True, timeout=600, check=False)
+    if saved.returncode != 0:
+        problems.append(f"the probe image did not load into the stand-in: {saved.stderr[-400:]}")
+    flags = f"--log-driver {pilot_compose.LOGGING['driver']} " + " ".join(f"--log-opt {k}='{v}'" for k, v in pilot_compose.LOGGING["options"].items())
+    marks = [f"fbx-journal-{secrets.token_hex(6)}" for _ in range(2)]
+    for mark in marks:
+        r = sh(host.name, f"docker run --name fbx-log-probe {flags} --entrypoint sh {probe} -c 'echo {mark}' >/dev/null && "
+               f"docker logs fbx-log-probe && docker rm fbx-log-probe >/dev/null", check=False)
+        if r.returncode != 0 or mark not in r.stdout + r.stderr:
+            problems.append(f"docker logs did not read {mark} from the journald driver: {(r.stdout + r.stderr)[-400:]}")
+    kept = sh(host.name, "journalctl CONTAINER_NAME=fbx-log-probe -o cat --no-pager", check=False).stdout
+    for mark in marks:
+        if mark not in kept:
+            problems.append(f"after the container was removed the journal no longer holds {mark}")
+    rc, out = host.play(playbook)
+    if rc != 0 or "changed=0" not in out:
+        problems.append(f"a second journald play exited {rc} and was not changed=0: {out[-400:]}")
+    check(number, name, problems)
+
+
 def build_play_image(run):
     snapshot = yaml.safe_load((DEPLOY / "compose.yaml").read_text())["x-debian-snapshot"]
     tag = f"{run}-play"
@@ -537,6 +592,7 @@ def main():
         unmarked_host_fails_closed(run, image)
         wipe_and_restart(run, image)
         resolver_off(run, image)
+        journal_keeps_container_logs(run, image)
         exchange = build_exchange(run)
         images.append(exchange)
         production_refuses_keys(run, exchange)
@@ -553,7 +609,7 @@ def main():
             print(f"FAIL {number} {name}: {'; '.join(problems)}")
         else:
             print(f"PASS {number} {name}")
-    if failed or len(results) != 9:
+    if failed or len(results) != 10:
         sys.exit(1)
 
 

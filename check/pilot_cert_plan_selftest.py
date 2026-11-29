@@ -147,6 +147,10 @@ def main():
                                                             "aws_iam_role_policy.cert_custody's prior id 'fbx-pilot-cert-custody:fbx-pilot-writer' is not the id this state holds there", []),
         "a role policy on its own role with no id, deleted": (lambda p: (as_destroy(p), change(p, "aws_iam_role_policy.cert_custody")["change"]["before"].pop("id")),
                                                               "aws_iam_role_policy.cert_custody's prior identity is unknown", ["--destroy"]),
+        "a later apply that deletes the disk alarm": (lambda p: (later(p), acts("aws_cloudwatch_metric_alarm.disk", ["delete"])(p)), "aws_cloudwatch_metric_alarm.disk would be deleted", []),
+        "a replacement of the health alarm": (lambda p: (later(p), acts("aws_cloudwatch_metric_alarm.health", ["delete", "create"])(p)), "aws_cloudwatch_metric_alarm.health would be deleted", []),
+        "a foreign alarm deleted at the health alarm's address": (foreign("aws_cloudwatch_metric_alarm.health", ["delete"], tags_all={"Name": "other"}),
+                                                                  "aws_cloudwatch_metric_alarm.health is not this module's own", []),
         "a plan that changes nothing": (lambda p: [c["change"].update(actions=["no-op"]) for c in p["resource_changes"]], "the plan changes no resource", []),
     }
     for name, (plant, expected, flags) in cases.items():
@@ -158,6 +162,8 @@ def main():
     accepted = {
         "a later apply that updates the instance": (lambda p: (later(p), acts("aws_instance.cert_custody", ["update"])(p)), [], "PASS: the apply plan"),
         "a destroy plan of this module's resources": (as_destroy, ["--destroy"], "PASS: the destroy plan"),
+        "a later apply that deletes the three custody alarms until the service runs": (
+            lambda p: (later(p), [acts(f"aws_cloudwatch_metric_alarm.{a}", ["delete"])(p) for a in ("health", "cert_expiry", "unlock")]), [], "PASS: the apply plan"),
     }
     for name, (plant, flags, expected) in accepted.items():
         plan = copy.deepcopy(recorded)
