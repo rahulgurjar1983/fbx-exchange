@@ -1844,7 +1844,7 @@ async fn pilot_stand_in() -> (String, std::sync::Arc<PilotStandIn>) {
     tokio::spawn(async move {
         axum::serve(listener, app)
             .await
-            .expect("the stand-in serves")
+            .expect("the stand-in serves");
     });
     (url, stand_in)
 }
