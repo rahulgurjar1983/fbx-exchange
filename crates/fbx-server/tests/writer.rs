@@ -15201,6 +15201,97 @@ async fn a_database_error_recording_a_clean_walk_page_keeps_trading_and_the_walk
     );
 }
 
+/// Makes every update of the `archive_walk` row raise `code`, a real error of the database
+/// through the real `fbx_note_walk`, or, with `None`, lets it through again.
+async fn walk_row_raises(w: &World, code: Option<&str>) {
+    let change = code.map_or_else(
+        || "DROP TRIGGER IF EXISTS fbx_test_fault ON public.archive_walk".to_owned(),
+        |code| {
+            format!(
+                "CREATE OR REPLACE FUNCTION public.fbx_test_fault() RETURNS trigger LANGUAGE plpgsql AS $f$ \
+                 BEGIN RAISE EXCEPTION 'a test fault' USING ERRCODE = TG_ARGV[0]; END $f$; \
+                 DROP TRIGGER IF EXISTS fbx_test_fault ON public.archive_walk; \
+                 CREATE TRIGGER fbx_test_fault BEFORE UPDATE ON public.archive_walk FOR EACH ROW \
+                 EXECUTE FUNCTION public.fbx_test_fault('{code}')"
+            )
+        },
+    );
+    connect(&w.admin_url)
+        .await
+        .batch_execute(&change)
+        .await
+        .expect("the fault changes");
+}
+
+#[tokio::test]
+async fn a_transient_error_recording_a_clean_walk_page_is_retried_and_a_permanent_one_is_not() {
+    let w = world().await;
+    let mut writer = archived_segments(&w, 5).await;
+    let reader = reader(&w).await;
+    let page = Archiver::walk_page(
+        &reader,
+        &w.store,
+        None,
+        writer.acknowledged(),
+        trusted_now(),
+    )
+    .await
+    .expect("a page");
+    assert!(page.breach.is_none(), "{page:?}");
+    for (code, transient) in [
+        ("08006", true),
+        ("08001", true),
+        ("40001", true),
+        ("40P01", true),
+        ("53300", true),
+        ("55P03", true),
+        ("57014", true),
+        ("57P01", true),
+        ("57P03", true),
+        ("23514", false),
+        ("22023", false),
+        ("XX000", false),
+    ] {
+        walk_row_raises(&w, Some(code)).await;
+        let e = writer
+            .note_walk(&page)
+            .await
+            .expect_err("the row cannot be written");
+        assert_eq!(
+            e.is_transient(),
+            transient,
+            "SQLSTATE {code} is {}: {e}",
+            if transient { "transient" } else { "permanent" }
+        );
+        assert!(
+            !writer.is_stopped() && !e.is_integrity_breach() && !e.is_fenced(),
+            "a clean page the writer cannot record does not stop it: {code}: {e}"
+        );
+    }
+    walk_row_raises(&w, None).await;
+    note_walk_allowed(&w, false).await;
+    let e = writer
+        .note_walk(&page)
+        .await
+        .expect_err("a missing grant");
+    assert!(!e.is_transient(), "a missing grant is permanent: {e}");
+    assert!(!writer.is_stopped(), "{e}");
+    assert_eq!(
+        reader.walk_mark().await.expect("the mark").through,
+        None,
+        "the mark did not move"
+    );
+    note_walk_allowed(&w, true).await;
+    writer
+        .note_walk(&page)
+        .await
+        .expect("the page is recorded once the fault is gone");
+    assert_eq!(
+        reader.walk_mark().await.expect("the mark").through,
+        page.through
+    );
+}
+
 #[tokio::test]
 async fn a_breach_the_writer_cannot_record_stops_it_saying_so() {
     let w = world().await;
