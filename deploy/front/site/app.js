@@ -2011,7 +2011,14 @@
     p.auto = true;
     p.timer = setTimeout(() => sendPlace(id), waitAfter(r, p));
     renderPending();
-    say(`order not confirmed yet: ${p.unknown ? "outcome unknown" : "not placed yet"}; the exchange is not serving, so the page sends it again on the same order number by itself`);
+    const known = p.unknown ? "outcome unknown" : "not placed yet";
+    if (stateOf(status) === "serving") {
+      say(`order not confirmed yet: ${known}; the page reads your history and sends it again on the same order number by itself`);
+      if (!mine.outage) return readSoon(mine);
+      if (!observe(mine, status)) armPoll(mine, status);
+      return;
+    }
+    say(`order not confirmed yet: ${known}; the exchange is not serving, so the page sends it again on the same order number by itself`);
     outage(r, status);
   }
 
