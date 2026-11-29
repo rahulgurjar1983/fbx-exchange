@@ -48,7 +48,8 @@ mock_provider "aws" {
 }
 
 variables {
-  ssh_public_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEexampleexampleexampleexampleexampleexample test"
+  ssh_public_key  = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEexampleexampleexampleexampleexampleexample test"
+  custody_service = false
 }
 
 run "cert_instance_is_t3a_small_standard_credits_no_ingress_in_the_exchange_subnet" {
