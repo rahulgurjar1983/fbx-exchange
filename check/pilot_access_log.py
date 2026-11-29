@@ -8,6 +8,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import yaml
 
@@ -17,12 +18,16 @@ import pilot_compose
 ROOT = Path(__file__).resolve().parent.parent
 DEPLOY = ROOT / "deploy"
 AWS = DEPLOY / "aws"
+API = ROOT / "crates" / "fbx-api" / "src"
 DOMAIN = "pilot.localhost"
 LOG_DIR = "/var/log/fbx-front"
 LOG_FILE = f"{LOG_DIR}/access.log"
 HOST_LOG_DIR = "/opt/fbx/caddy/log"
 FRONT_UID = "65532"
 BOUND_S = 90
+OVERSIZED = 6000
+HUGE = 1100000
+REFUSED = {400, 404, 431}
 FIELDS = {"level", "ts", "logger", "msg", "method", "path", "remote_ip", "user_agent", "tls_version", "status", "size",
           "bytes_read", "duration", "upstream_latency_ms", "upstream_duration_ms"}
 AGENT = "fbx-check-agent/1"
@@ -64,6 +69,13 @@ def planted():
     return {k: f"{k}-{secrets.token_hex(8)}" for k in ("cookie", "bearer", "query", "csrf", "body", "flow", "plain", "mail")}
 
 
+def planted_paths():
+    keys = ("unknown", "static", "recovery", "verify", "address", "double", "dotdot", "dot", "oversized", "plain_probe", "admin", "escape", "huge")
+    found = {k: f"fbxplant{k.replace('_', '')}{secrets.token_hex(8)}" for k in keys}
+    found["long"] = f"fbxplantlong{secrets.token_hex(48)}"
+    return found
+
+
 def requests(p):
     https = f"https://{DOMAIN}:8443"
     secret_headers = ["-H", f"Cookie: ory_kratos_session={p['cookie']}", "-H", f"Authorization: Bearer {p['bearer']}",
@@ -74,16 +86,43 @@ def requests(p):
         ("/v1/orders/{id}", "GET", [f"{https}/v1/orders/36341?token={p['query']}"]),
         ("/v1/orders/open", "GET", [f"{https}/v1/orders/open"]),
         ("/v1/keys/{id}/addresses", "DELETE", ["-X", "DELETE", f"{https}/v1/keys/k-{p['query']}/addresses"]),
-        ("/v1/REDACTED/x", "GET", [f"{https}/v1/{p['mail']}%40example.test/x"]),
-        ("/v1/REDACTED", "GET", [f"{https}/v1/{p['mail']}@example.test"]),
+        ("other", "GET", [f"{https}/v1/{p['mail']}%40example.test/x"]),
+        ("other", "GET", [f"{https}/v1/{p['mail']}@example.test"]),
+        ("/v1/keys/{id}/confirm", "POST", ["-X", "POST", f"{https}/v1/keys/{p['plain']}@example.test/confirm"]),
+        ("/auth/self-service/verification/flows", "GET", [f"{https}/auth/self-service/verification/flows?id={p['flow']}"]),
         ("/auth/self-service/login/browser", "GET", secret_headers + [f"{https}/auth/self-service/login/browser?flow={p['flow']}"]),
         ("/", "GET", secret_headers + [f"{https}/"]),
-        ("/admin", "GET", [f"{https}/admin"]),
+        ("other", "GET", [f"{https}/admin"]),
         ("/v1/markets", "GET", secret_headers + [f"http://{DOMAIN}:8000/v1/markets?token={p['plain']}"]),
     ]
 
 
+def probes(p):
+    https = f"https://{DOMAIN}:8443"
+    return [
+        ("unknown path", [f"{https}/v1/{p['unknown']}"]),
+        ("unknown static path", [f"{https}/{p['static']}.html"]),
+        ("recovery path", [f"{https}/auth/self-service/recovery/{p['recovery']}"]),
+        ("verification flow id in the path", [f"{https}/auth/self-service/verification/{p['verify']}"]),
+        ("address segment", [f"{https}/v1/orders/x/{p['address']}@example.test"]),
+        ("long token segment", [f"{https}/auth/{p['long']}"]),
+        ("double-encoded segment", ["--path-as-is", f"{https}/v1/{p['double']}%2540example.test"]),
+        ("dot-dot path", ["--path-as-is", f"{https}/v1/orders/../{p['dotdot']}"]),
+        ("trailing dot", ["--path-as-is", f"{https}/v1/markets/{p['dot']}."]),
+        ("oversized path", [f"{https}/v1/{p['oversized']}{'a' * OVERSIZED}"]),
+        ("plain HTTP unknown path", [f"http://{DOMAIN}:8000/{p['plain_probe']}"]),
+        ("refused admin path", [f"{https}/auth/admin/identities/{p['admin']}"]),
+        ("bad escape", ["--http1.1", "--path-as-is", f"{https}/v1/{p['escape']}%zz"]),
+        ("path over the header limit", ["--raw", f"GET /v1/{p['huge']}{'b' * HUGE} HTTP/1.1\r\nHost: {DOMAIN}\r\nConnection: close\r\n\r\n"]),
+    ]
+
+
 def curl(name, args):
+    if args and args[0] == "--raw":
+        r = subprocess.run(["docker", "exec", "-i", name, "nc", "127.0.0.1", "8000"], input=args[1], capture_output=True, text=True,
+                           timeout=60, check=False)
+        head = r.stdout.replace("\r", "").splitlines()
+        return (int(head[0].split()[1]) if head and head[0].startswith("HTTP/") else None), {}
     r = docker("exec", name, "curl", "-sk", "--max-time", "10", "--resolve", f"{DOMAIN}:8443:127.0.0.1", "--resolve",
                f"{DOMAIN}:8000:127.0.0.1", "-A", AGENT, "-D", "-", "-o", "/dev/null", *args, check=False, timeout=60)
     head = r.stdout.replace("\r", "").splitlines()
@@ -159,7 +198,7 @@ def log_checks(name, p):
         plain = args[-1].startswith("http://")
         if entry["tls_version"] != (None if plain else "tls1.3"):
             problems.append(f"{path}: tls_version {entry['tls_version']!r}")
-        proxied = not plain and path.startswith(("/v1/", "/auth/"))
+        proxied = not plain and urlsplit(args[-1]).path.startswith(("/v1/", "/auth/"))
         for key in ("upstream_latency_ms", "upstream_duration_ms"):
             if proxied != isinstance(entry[key], (int, float)):
                 problems.append(f"{path}: {key} is {entry[key]!r}, proxied={proxied}")
@@ -176,6 +215,123 @@ def log_checks(name, p):
     if not any(status == 200 for status, _ in answers):
         problems.append("no request was answered 200, so the headers prove nothing")
     check("L.3", "front_does_not_advertise_http3", problems)
+
+
+def probe_checks(name, p):
+    known = len(requests(planted()))
+    sent = probes(p)
+    answers = [(what, curl(name, args)[0]) for what, args in sent]
+    deadline = time.monotonic() + BOUND_S
+    text, entries = entries_of(name)
+    while len(entries) < known and time.monotonic() < deadline:
+        time.sleep(1)
+        text, entries = entries_of(name)
+    problems = []
+    templates, errors = caddy_templates()
+    problems += errors
+    container = docker("logs", name, check=False)
+    for key, value in p.items():
+        if value in text:
+            problems.append(f"the access log holds the planted {key} value")
+        if value in container.stdout + container.stderr:
+            problems.append(f"the front's own log (the journal on the host) holds the planted {key} value")
+    for entry in entries:
+        if entry.get("path") not in templates | {"other"}:
+            problems.append(f"an entry's path is {entry.get('path')!r}, neither a route template nor 'other'")
+    statuses = {status for _, status in answers}
+    if not REFUSED <= statuses:
+        problems.append(f"the probes were answered {sorted(map(str, statuses))}, which do not include every refusal {sorted(REFUSED)}: {answers}")
+    check("L.5", "front_log_records_only_route_templates_whatever_the_path", problems)
+
+
+def rust_body(path, start):
+    text = path.read_text()
+    at = text.find(start)
+    if at < 0:
+        return None
+    depth, i = 0, text.index("{", at)
+    for j in range(i, len(text)):
+        depth += {"{": 1, "}": -1}.get(text[j], 0)
+        if depth == 0:
+            return text[i:j + 1]
+    return None
+
+
+def api_routes():
+    problems, routes = [], set()
+    http = rust_body(API / "http.rs", "pub fn router(&self) -> Router {")
+    auth_router = rust_body(API / "auth.rs", "pub fn router(&self) -> Router {")
+    route_fn = rust_body(API / "auth.rs", "fn route(method: &Method, path: &str) -> Option<Route> {")
+    flows = re.search(r'^const FLOWS: \[&str; \d+\] = \[([^\]]*)\];', (API / "auth.rs").read_text(), re.M)
+    if None in (http, auth_router, route_fn, flows):
+        return set(), ["crates/fbx-api's router(), the proxy's router(), route() or FLOWS is not where this check reads them"]
+    routes |= set(re.findall(r'\.route\(\s*"([^"]+)"', http))
+    for r in re.findall(r'\.route\(\s*"([^"]+)"', auth_router):
+        if r != "/auth/{*rest}":
+            routes.add(r)
+    understood = set()
+    for literal in re.findall(r'path == "([^"]+)"', route_fn):
+        routes.add("/auth" + literal)
+        understood.add(literal)
+    prefix = re.findall(r'path\.strip_prefix\("([^"]+)"\)', route_fn)
+    if prefix != ["/self-service/"]:
+        return set(), [f"route() strips {prefix}, not the one prefix /self-service/ this check understands"]
+    understood.add("/self-service/")
+    for literal in re.findall(r'rest == "([^"]+)"', route_fn):
+        routes.add("/auth/self-service/" + literal)
+        understood.add(literal)
+    tails = re.findall(r'tail == "([^"]+)"', route_fn)
+    understood |= set(tails)
+    if "tail.is_empty()" in route_fn:
+        tails.append("")
+    for flow in re.findall(r'"([^"]+)"', flows.group(1)):
+        for tail in tails:
+            routes.add(f"/auth/self-service/{flow}{tail}")
+    for literal in re.findall(r'"([^"]*)"', route_fn):
+        if literal not in understood:
+            problems.append(f"route() holds {literal!r}, which this check does not understand: classify the new /auth route in the log's templates and here")
+    return routes, problems
+
+
+def site_routes():
+    site = DEPLOY / "front" / "site"
+    files = {"/" + str(f.relative_to(site)) for f in site.rglob("*") if f.is_file()}
+    return files | ({"/"} if "/index.html" in files else set())
+
+
+def caddy_templates():
+    text = (AWS / "Caddyfile.pilot.j2").read_text()
+    block = re.search(r"^\tmap \{http\.request\.uri\.path\} \{fbx_log_path\} \{\n(.*?)^\t\}", text, re.M | re.S)
+    if block is None:
+        return set(), ["Caddyfile.pilot.j2 has no map of the request path to {fbx_log_path}"]
+    templates, problems = set(), []
+    lines = [line.strip() for line in block.group(1).splitlines() if line.strip()]
+    if not lines or lines[-1] != "default other":
+        problems.append(f"the path map does not end in 'default other': {lines[-1:]}")
+    for line in lines[:-1]:
+        parts = line.split(" ")
+        if len(parts) != 2 or not parts[0].startswith("~"):
+            problems.append(f"the path map has a line that is not one regexp and its template: {line!r}")
+            continue
+        rx, template = parts
+        want = "~^" + "".join("[^/]+" if part == "{id}" else re.sub(r"([.+*?()\[\]^$|\\])", r"\\\1", part)
+                              for part in re.split(r"(\{id\})", template)) + "$"
+        if rx != want:
+            problems.append(f"{template}'s regexp is {rx!r}, not the one its template allows ({want!r})")
+        templates.add(template)
+    return templates, problems
+
+
+def source_checks():
+    templates, problems = caddy_templates()
+    routes, errors = api_routes()
+    problems += errors
+    known = routes | site_routes()
+    for route in sorted(known - templates):
+        problems.append(f"{route} is served but has no template in the request log's path map")
+    for template in sorted(templates - known):
+        problems.append(f"the path map's {template} is no route the API, the proxy or the site serves")
+    check("L.6", "every_served_route_is_a_log_template_and_nothing_else_is", problems)
 
 
 def roll_checks(name):
@@ -239,9 +395,11 @@ def main():
         tmp = Path(tmp)
         os.chmod(tmp, 0o755)
         try:
+            source_checks()
             host_checks(tmp)
             name = start(run, tmp, image)
             log_checks(name, planted())
+            probe_checks(name, planted_paths())
             roll_checks(name)
         finally:
             names = docker("ps", "-aq", "--filter", f"name=^{run}-", check=False).stdout.split()
@@ -254,7 +412,7 @@ def main():
             print(f"FAIL {number} {name}: {'; '.join(problems)}")
         else:
             print(f"PASS {number} {name}")
-    if failed or len(results) != 4:
+    if failed or len(results) != 6:
         sys.exit(1)
 
 
