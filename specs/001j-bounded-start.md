@@ -226,7 +226,12 @@ error above `CLOCK_BOUND`) it excuses no expiry: the probe runs at a time nothin
 expiry (the Unix epoch), so a missing segment is a breach or a chain break, and the refusal says
 the clock was not trusted. `a_recovery_on_an_untrusted_clock_excuses_no_expiry` (fbx-api
 `recover_at`: the one before the last missing past its expiry by the system clock, chronyc
-unsynchronised; refused, nothing changed) goes red without it.
+unsynchronised; refused, nothing changed) goes red without it. With no chronyc at all (not
+installed, or `FBX_CHRONYC` naming no program) it is the same: nothing is excused, and every
+run that refuses for a missing segment says the clock was not trusted and why, never silently
+(`a_recovery_with_no_chronyc_says_no_expiry_is_excused`, fbx-api `recover_at`). A refusal is
+kept over failing at once, because fbx-custody's fixture runs set no `FBX_CHRONYC` and need no
+expiry excused.
 
 - Equal bytes and adequate retention: fine.
 - **Missing, past the bucket's expiry**: expired, counted, not a breach. Expiry is the
@@ -330,7 +335,10 @@ When the stop's cause is a breach whose row was not written (typed:
 answers as a stopped writer does (503 `stopped`, never a 200 from the writer), until it gets
 SIGTERM or SIGINT; then it exits with the distinct status 3 (`BREACH_NOT_RECORDED`). A
 signal that came first, while the breach was being found, also ends it with status 3 at once,
-not a hold for a second signal. Chosen of the
+not a hold for a second signal
+(`a_signal_while_a_breach_cannot_be_recorded_exits_3_at_once`, fbx-api `binary`: a row lock on
+`archive_walk` holds the breach row's write until its statement bound, and SIGTERM is sent while
+the writer waits on it). Chosen of the
 two options the review named:
 
 - "Hold serving at start until the first walk page is clean" costs up to 48 s of `START_BOUND`
@@ -389,6 +397,27 @@ the count. `a_transient_error_recording_a_clean_walk_page_is_retried_and_a_perma
 `a_walk_that_cannot_record_stops_the_writer_after_the_stall_bound` (fbx-api `http`, a
 ManualClock: trading goes on just before the bound, 503 `stopped` naming the stall at it) go red
 without it.
+
+`a_walk_failing_late_counts_the_stall_from_the_failure` (fbx-api `http`: the walk held before
+its page until 1 ms short of the bound from its start, then a transient failure; the retry a
+minute later still trades) goes red when the count starts at the walk's start.
+
+**A walk that hangs stops the writer too (Codex round 1 on the hardening, finding 2).** The
+deadline runs beside the walk, not only after it fails: while a walk is in progress, it ends the
+walk and stops the writer with the same typed cause, whatever step the walk waits in (its
+connection, a get, a statement, or the service loop's answer). The deadline is
+`ARCHIVE_WALK_STALL` after the first failure, or after the walk's start when nothing has failed;
+each page the writer records moves it to `ARCHIVE_WALK_STALL` after that page, so a healthy long
+walk is never stopped; and a walk run at the bound after a permanent failure gets
+`ARCHIVE_WALK_RETRY` to record a page, so a grant fixed within the hour still keeps trading. So a
+dead audit trades on for at most `ARCHIVE_WALK_STALL` plus `ARCHIVE_WALK_RETRY`. The walk's
+read-only connection is bounded too: `ArchiveReader::connect`, its setup statement included,
+fails after `fbx_budget::CONNECT_BOUND` (5 s), the bound the exchange's other connections use
+(`main.rs`, `CONNECT_TIMEOUT`); before this, a database that accepted and never answered held
+the walk for ever. `a_walk_held_past_the_stall_bound_stops_the_writer` (fbx-api `http`: a
+test-util hold before the walk's first page, a ManualClock; trading 1 ms short of the bound, 503
+`stopped` naming the stall at it) and `an_archive_reader_that_gets_no_answer_fails_within_the_connect_bound`
+(fbx-io `bounded_start`: a listener that accepts and never answers) go red without it.
 
 **The walk proves the rows join, up to the acknowledged point (Codex round 1, finding 1).**
 Today's start, on `main`, compared every row with its object but never checked that the rows
@@ -593,7 +622,23 @@ tracked as an issue. The line numbers are in
    so such a segment was in the bucket and is lost.
    `a_start_refuses_a_confirmed_segment_missing_from_the_bucket` (fbx-server `writer`, a format 2
    journal) goes red without it. Nothing finds the format 1 case, nor a segment holding no
-   outcome.
+   outcome. **Expiry first (Codex round 1 on the hardening, finding 4):** on a bucket with an
+   expiry (certification), such a missing segment is first judged by the expiry rule
+   (`SegmentStore::expired_at`, with `ARCHIVE_EXPIRY_SKEW`) at the start's trusted time, counted
+   from the confirmation's own time, which comes after the put, so it can only excuse later,
+   never earlier. Past it, the segment expired as the lifecycle says and the start goes on;
+   short of it, the start refuses as above.
+   `a_start_excuses_a_confirmed_segment_past_the_bucket_expiry` and
+   `a_start_refuses_a_confirmed_segment_missing_just_short_of_the_expiry_margin` (fbx-server
+   `writer`) go red without it.
+3. **A confirmed segment deleted after the walk passed it (Codex round 1 on the hardening,
+   finding 3; not changed).** `check_confirmations` compares each confirmation only with the
+   acknowledged tail, so an older confirmed object deleted after the walk's mark passed it is
+   not found at start. This is the limit section 2 names ("The limit of that argument"): a
+   start no longer proves the segments behind the mark again. The periodic full check (slice 5)
+   revisits every segment, and it is production go-live condition 1 above, so production never
+   runs without it. Re-reading every confirmed object at start would undo the bound this plan
+   exists for.
 
 ### Slice 3: the gates (tier B, 2 rounds)
 
