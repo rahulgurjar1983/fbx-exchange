@@ -1307,3 +1307,37 @@ async fn a_start_whose_last_row_names_another_generation_is_refused() {
         "{error}"
     );
 }
+
+#[tokio::test]
+async fn an_archive_reader_that_gets_no_answer_fails_within_the_connect_bound() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a listener");
+    let addr = listener.local_addr().expect("its address");
+    let silent = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((connection, _)) = listener.accept().await {
+            held.push(connection);
+        }
+    });
+    let url = format!("postgres://fbx_walk@{addr}/journal");
+    let began = Instant::now();
+    let ended = tokio::time::timeout(
+        fbx_budget::CONNECT_BOUND.saturating_mul(4),
+        ArchiveReader::connect(&url),
+    )
+    .await;
+    silent.abort();
+    let e = ended
+        .expect("the connect gives up by itself, within its bound")
+        .expect_err("a database that never answers");
+    assert!(
+        began.elapsed() >= fbx_budget::CONNECT_BOUND,
+        "it waits out its bound first: {:?}",
+        began.elapsed()
+    );
+    assert!(
+        e.is_transient(),
+        "no answer is transient, so the walk tries again: {e}"
+    );
+}

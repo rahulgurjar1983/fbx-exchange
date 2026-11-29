@@ -18665,6 +18665,34 @@ async fn a_walk_that_keeps_failing_transiently_stops_the_writer_after_the_stall_
     stops_after_the_stall_bound(&s, &clock, walk, advanced).await;
 }
 
+async fn held_walk(s: &Server, clock: &Arc<ManualClock>) -> (
+    tokio::task::JoinHandle<String>,
+    tokio::sync::mpsc::UnboundedReceiver<String>,
+) {
+    s.app.hold_walk_for_test(true);
+    let (report, lines) = walk_lines();
+    let walk = tokio::spawn(s.app.archive_walk(
+        s.parts.journal_url.clone(),
+        s.parts.store.clone(),
+        Arc::clone(clock),
+        report,
+    ));
+    tokio::time::timeout(Duration::from_secs(20), s.app.walk_held_for_test())
+        .await
+        .expect("the walk waits at its hold within 20 s");
+    (walk, lines)
+}
+
+#[tokio::test]
+async fn a_walk_held_past_the_stall_bound_stops_the_writer() {
+    let p = parts().await;
+    let writer = seeded(&p, 5).await;
+    let clock = Arc::new(ManualClock::new(now_micros(), HEALTHY));
+    let s = Box::pin(serve_writer(p, Arc::clone(&clock), config(), writer)).await;
+    let (walk, _lines) = held_walk(&s, &clock).await;
+    stops_after_the_stall_bound(&s, &clock, walk, Duration::ZERO).await;
+}
+
 #[tokio::test]
 async fn the_archive_walk_runs_at_start_and_again_at_midnight_utc_on_the_service_clock() {
     let p = parts().await;
