@@ -92,7 +92,9 @@
 //! the lease is free. A database that stops answering meanwhile is asked again, not a reason to
 //! exit. After the take it opens its journal and key store connections again and re-runs its
 //! checks under the lease. It prints `standby: holder <holder> waits for the writer lease` and
-//! `standby: holder <holder> took the lease at epoch <n> after <ms> ms` to stderr.
+//! `takeover: epoch <n> from <old holder> by <holder> after <ms> ms` to stderr, the old holder
+//! being the one the last refused try named. With `FBX_HOLDER` unset each process draws its own
+//! holder, `fbx-exchange-<pid>-<8 hex digits>`.
 //!
 //! `fbx-exchange check-feed` fetches the reference feed once, from `FBX_FEED_URL` and
 //! `FBX_FEED_CA` as above, and prints the mid in ticks and the feed's time. It exits 2 when the
@@ -510,7 +512,14 @@ impl Settings {
             listen: public,
             listeners,
             seal_interval: Duration::from_millis(number("FBX_SEAL_INTERVAL_MS", &interval)?),
-            holder: optional("FBX_HOLDER", "fbx-exchange")?,
+            holder: optional(
+                "FBX_HOLDER",
+                &format!(
+                    "fbx-exchange-{}-{:08x}",
+                    std::process::id(),
+                    rand::rng().random::<u32>()
+                ),
+            )?,
             lease: Duration::from_millis(lease_ms(&optional(
                 "FBX_LEASE_MS",
                 &fbx_budget::DEFAULT_LEASE.as_millis().to_string(),
@@ -1358,8 +1367,9 @@ async fn checked_before_the_lease(
 /// 1zg section 5.1) while another process holds a live lease, when the take ran out its acquire
 /// bound waiting on the lease row (fenced: `fbx_acquire` raises no `FB002`, so only `25P04`
 /// fences a take, C2d), or when the database connection failed (C2c). Any other error, a
-/// refused password or a missing schema, ends the start.
-async fn try_lease(s: &Settings) -> Result<Option<JournalDb>, String> {
+/// refused password or a missing schema, ends the start. `seen` keeps the holder the last
+/// `FB001` named, for the takeover line.
+async fn try_lease(s: &Settings, seen: &mut Option<String>) -> Result<Option<JournalDb>, String> {
     match tokio::time::timeout(
         LEASE_CONNECT_TIMEOUT,
         JournalDb::connect(&s.journal_url, &s.holder, s.lease),
@@ -1367,7 +1377,11 @@ async fn try_lease(s: &Settings) -> Result<Option<JournalDb>, String> {
     .await
     {
         Ok(Ok(db)) => Ok(Some(db)),
-        Ok(Err(e)) if e.is_held() || e.is_fenced() || e.is_connection() => Ok(None),
+        Ok(Err(e)) if e.is_held() => {
+            *seen = e.held_by().map(str::to_owned);
+            Ok(None)
+        }
+        Ok(Err(e)) if e.is_fenced() || e.is_connection() => Ok(None),
         Ok(Err(e)) => Err(format!("FBX_JOURNAL_URL: {e}")),
         Err(_elapsed) => Ok(None),
     }
@@ -1378,7 +1392,8 @@ async fn try_lease(s: &Settings) -> Result<Option<JournalDb>, String> {
 /// again every [`fbx_budget::ACQUIRE_POLL`] until the lease is free. At the take the listeners
 /// stop answering; requests then wait in the sockets' queues until the writer serves them.
 async fn standby(s: &Settings, bound: &[listeners::Bound]) -> Result<JournalDb, String> {
-    if let Some(db) = try_lease(s).await? {
+    let mut seen = None;
+    if let Some(db) = try_lease(s, &mut seen).await? {
         return Ok(db);
     }
     eprintln!("standby: holder {} waits for the writer lease", s.holder);
@@ -1401,7 +1416,7 @@ async fn standby(s: &Settings, bound: &[listeners::Bound]) -> Result<JournalDb, 
                 reason = "a standby asks for the lease every `ACQUIRE_POLL`"
             )]
             tokio::time::sleep(fbx_budget::ACQUIRE_POLL).await;
-            if let Some(db) = try_lease(s).await? {
+            if let Some(db) = try_lease(s, &mut seen).await? {
                 return Ok::<_, String>(db);
             }
         }
@@ -1415,9 +1430,10 @@ async fn standby(s: &Settings, bound: &[listeners::Bound]) -> Result<JournalDb, 
     let _: Result<(), ()> = taken.send(());
     holding.await?;
     eprintln!(
-        "standby: holder {} took the lease at epoch {} after {} ms",
-        s.holder,
+        "takeover: epoch {} from {} by {} after {} ms",
         db.epoch(),
+        seen.as_deref().unwrap_or("an unknown holder"),
+        s.holder,
         waited.elapsed().as_millis()
     );
     Ok(db)

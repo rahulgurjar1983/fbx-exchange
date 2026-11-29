@@ -177,6 +177,15 @@ impl IoError {
         matches!(self.kind, Kind::Held(_))
     }
 
+    /// The holder of the live lease, as `fbx_acquire`'s `FB001` names it (`held by <holder>`).
+    #[must_use]
+    pub fn held_by(&self) -> Option<&str> {
+        match &self.kind {
+            Kind::Held(detail) => detail.strip_prefix("held by "),
+            _ => None,
+        }
+    }
+
     /// This writer's lease has expired or been taken over; it must stop (spec 1 Records 3).
     #[must_use]
     pub const fn is_fenced(&self) -> bool {
