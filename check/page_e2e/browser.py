@@ -1022,13 +1022,13 @@ def price_hints(run, page):
     real = page.request.get("/v1/markets").json()
     if real.get("accepted") != {"buy_max": "110000", "sell_min": "90000"} or real["reference"]["price"] != "100000":
         fail(f"the page check's stack has no reference of 100000.00 with its 10% band: {real}")
-    expect(page.get_by_label("Reference price")).to_have_text(re.compile(r"^Reference price: 100000\.00 USDT, from " + UTC_TIME + r"\.$"))
+    expect(page.get_by_label("Reference", exact=True)).to_have_text(re.compile(r"^Reference price: 100000\.00 USDT, from " + UTC_TIME + r"\.$"))
     passed("P1 the_order_form_shows_the_reference_price_and_its_time: the price panel shows the reference /v1/markets serves, with its time in UTC")
 
     page.get_by_label("Side").select_option("sell")
-    expect(page.get_by_label("Prices accepted now")).to_have_text("Lowest sell price accepted now: 90000.00 USDT.")
+    expect(page.get_by_label("Accepted now", exact=True)).to_have_text("Lowest sell price accepted now: 90000.00 USDT.")
     page.get_by_label("Side").select_option("buy")
-    expect(page.get_by_label("Prices accepted now")).to_have_text("Highest buy price accepted now: 110000.00 USDT.")
+    expect(page.get_by_label("Accepted now", exact=True)).to_have_text("Highest buy price accepted now: 110000.00 USDT.")
     passed("P2 the_accepted_price_follows_the_side: a sell shows the lowest sell price accepted now, a buy the highest buy price, from /v1/markets accepted")
 
     not_sent(run, page, "sell", "89999.99", "0.0001",
@@ -1065,16 +1065,16 @@ def price_hints(run, page):
     passed(f"P5 the_available_balance_excludes_reserved_funds: with {reserved} micro-USDT reserved by a resting buy, the panel shows the available {shown} USDT and the most it can buy is floor((available - fee) / price) lots")
 
     place(page, "buy", "1.00", "0.0001")
-    expect(page.get_by_label("Price note")).to_have_text("No sell can match this price now: the lowest sell price accepted now is 90000.00 USDT.")
+    expect(page.get_by_label("Order note", exact=True)).to_have_text("No sell can match this price now: the lowest sell price accepted now is 90000.00 USDT.")
     expect(status_line(page)).to_contain_text("accepted as order")
     expect(open_rows(page, "1.00")).to_have_count(1)
     place(page, "sell", "120000.00", "0.0001")
-    expect(page.get_by_label("Price note")).to_have_text("No buy can match this price now: the highest buy price accepted now is 110000.00 USDT.")
+    expect(page.get_by_label("Order note", exact=True)).to_have_text("No buy can match this price now: the highest buy price accepted now is 110000.00 USDT.")
     expect(status_line(page)).to_contain_text("accepted as order")
     expect(open_rows(page, "120000.00")).to_have_count(1)
     page.get_by_label("Side").select_option("buy")
     page.get_by_label("Price").fill("100000.00")
-    expect(page.get_by_label("Price note")).to_have_text("")
+    expect(page.get_by_label("Order note", exact=True)).to_have_text("")
     passed("P6 an_order_that_cannot_fill_now_is_sent_with_a_note: a buy at 1.00 says no sell can match it and a sell at 120000.00 says no buy can match it; both are sent and accepted, as the engine accepts them")
     write(page, page.get_by_role("button", name="Cancel all"))
     expect(open_rows(page, "120000.00")).to_have_count(0)
@@ -1091,7 +1091,7 @@ def price_hints(run, page):
         route.continue_()
 
     altered_markets(page, stale)
-    expect(page.get_by_label("Prices accepted now")).to_have_text("Highest buy price accepted now: 200000.00 USDT.")
+    expect(page.get_by_label("Accepted now", exact=True)).to_have_text("Highest buy price accepted now: 200000.00 USDT.")
     page.route("**/v1/orders", sent)
     before = len(run.requests)
     place(page, "sell", "89999.99", "0.0001")
@@ -1107,10 +1107,10 @@ def price_hints(run, page):
         body["accepted"] = None
 
     altered_markets(page, none)
-    expect(page.get_by_label("Reference price")).to_have_text("Reference price: none now; orders are refused until the exchange has one.")
-    expect(page.get_by_label("Prices accepted now")).to_have_text("No price is accepted now.")
+    expect(page.get_by_label("Reference", exact=True)).to_have_text("Reference price: none now; orders are refused until the exchange has one.")
+    expect(page.get_by_label("Accepted now", exact=True)).to_have_text("No price is accepted now.")
     page.unroute(MARKETS)
-    expect(page.get_by_label("Reference price")).to_have_text(re.compile(r"^Reference price: 100000\.00 USDT"))
+    expect(page.get_by_label("Reference", exact=True)).to_have_text(re.compile(r"^Reference price: 100000\.00 USDT"))
     settled(page)
     passed("P8 no_reference_is_said_in_words: a markets answer with no reference shows none now and no accepted price")
 
