@@ -23,14 +23,51 @@
 				request delete
 				resp_headers delete
 				user_id delete
-				path regexp [^/]*@[^/]* REDACTED
 			}
 		}
 	}
 	map {http.request.uri.path} {fbx_log_path} {
+		~^/$ /
+		~^/index\.html$ /index.html
+		~^/app\.js$ /app.js
+		~^/app\.css$ /app.css
+		~^/vendor/qrcode\.js$ /vendor/qrcode.js
+		~^/v1/markets$ /v1/markets
+		~^/v1/backup-position$ /v1/backup-position
+		~^/v1/balance$ /v1/balance
+		~^/v1/deposit-address$ /v1/deposit-address
+		~^/v1/rails$ /v1/rails
+		~^/v1/deposits$ /v1/deposits
+		~^/v1/withdrawals$ /v1/withdrawals
+		~^/v1/withdrawals/[^/]+$ /v1/withdrawals/{id}
 		~^/v1/orders/open$ /v1/orders/open
-		~^/v1/(orders|withdrawals|keys)/[^/]+(/confirm|/addresses)?$ /v1/${1}/{id}${2}
-		default {http.request.uri.path}
+		~^/v1/orders$ /v1/orders
+		~^/v1/orders/[^/]+$ /v1/orders/{id}
+		~^/v1/history$ /v1/history
+		~^/v1/faucet$ /v1/faucet
+		~^/v1/session$ /v1/session
+		~^/v1/keys$ /v1/keys
+		~^/v1/keys/[^/]+$ /v1/keys/{id}
+		~^/v1/keys/[^/]+/confirm$ /v1/keys/{id}/confirm
+		~^/v1/keys/[^/]+/addresses$ /v1/keys/{id}/addresses
+		~^/auth$ /auth
+		~^/auth/$ /auth/
+		~^/auth/sessions/whoami$ /auth/sessions/whoami
+		~^/auth/self-service/logout/browser$ /auth/self-service/logout/browser
+		~^/auth/self-service/logout$ /auth/self-service/logout
+		~^/auth/self-service/settings/browser$ /auth/self-service/settings/browser
+		~^/auth/self-service/settings/flows$ /auth/self-service/settings/flows
+		~^/auth/self-service/settings$ /auth/self-service/settings
+		~^/auth/self-service/registration/browser$ /auth/self-service/registration/browser
+		~^/auth/self-service/registration/flows$ /auth/self-service/registration/flows
+		~^/auth/self-service/registration$ /auth/self-service/registration
+		~^/auth/self-service/login/browser$ /auth/self-service/login/browser
+		~^/auth/self-service/login/flows$ /auth/self-service/login/flows
+		~^/auth/self-service/login$ /auth/self-service/login
+		~^/auth/self-service/verification/browser$ /auth/self-service/verification/browser
+		~^/auth/self-service/verification/flows$ /auth/self-service/verification/flows
+		~^/auth/self-service/verification$ /auth/self-service/verification
+		default other
 	}
 	log_append method {http.request.method}
 	log_append path {fbx_log_path}
