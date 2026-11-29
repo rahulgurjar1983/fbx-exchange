@@ -40,13 +40,15 @@ pub const ARCHIVE_WALK_EVERY: Duration = ms(86_400_000);
 /// How long after a walk that failed short of a breach (a database or bucket error) it tries
 /// again (plan 1j section 4.2).
 pub const ARCHIVE_WALK_RETRY: Duration = ms(60_000);
-/// How long the background archive walk may go without recording progress, from its first
-/// failure, before it stops the writer: a dead audit trades on for at most this long (plan 1j
+/// How long the archive walk may record no progress before it stops the writer.
+///
+/// Counted from its first failure, so a dead audit trades on for at most this long (plan 1j
 /// hardening item 3).
 pub const ARCHIVE_WALK_STALL: Duration = ms(3_600_000);
-/// The margin the archive expiry rule allows between the database's, the bucket's and the
-/// trusted clock, added once before the expiry and once after the midnight, so it excuses a
-/// missing segment later, never earlier (plan 1j hardening item 6).
+/// The archive expiry rule's margin between clocks (plan 1j hardening item 6).
+///
+/// It covers the database's, the bucket's and the trusted clock: added once before the expiry
+/// and once after the midnight, so it excuses a missing segment later, never earlier.
 pub const ARCHIVE_EXPIRY_SKEW: Duration = ms(5_000);
 /// From the server's start to its first `/v1/markets` 200, after any uptime.
 ///
