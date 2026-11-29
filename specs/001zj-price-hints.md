@@ -125,8 +125,8 @@ Rust, `crates/fbx-api/tests/http.rs` and `crates/fbx-api/tests/reference.rs`:
 | A1 | `markets_states_the_reference_its_time_and_the_prices_accepted_now`: a feed mid of 59460.03 at a manual-clock time, read after a published service turn; the answer's `reference` is that price and time, `collar_percent` `"10"`, `accepted` `{"65406.03", "53514.03"}` (both rounded inwards) | the fields are absent |
 | A2 | `markets_says_no_reference_when_the_exchange_has_none`: no quote; `reference` and `accepted` `null`, `collar_percent` `"10"` | the fields are absent |
 | A3 | `the_prices_markets_accepts_now_are_the_engines_own_edges`: a buy at `buy_max` accepted and one tick above refused `collar`; a sell at `sell_min` accepted and one tick below refused `collar` | `accepted` is absent |
-| A5 | `the_collars_accepted_prices_are_the_engines_own_edges` (`crates/fbx-core/tests/engine.rs`): for collars of 10%, 3.33%, 0.01%, 100% and 150% and references down to 1 tick, the engine accepts at each edge and refuses a tick outside; for the 150% collar `accepted` is none and the engine refuses every sell | first build: `accepted` gave a lowest sell price of 0 for a collar over 100% |
 | A4 | `reference_at_names_the_time_its_price_is_from`: a clear under 10 minutes old gives the clear's time; otherwise a usable quote gives the quote's time; otherwise none | `reference_at` does not exist |
+| A5 | `the_collars_accepted_prices_are_the_engines_own_edges` (`crates/fbx-core/tests/engine.rs`): for collars of 10%, 3.33%, 0.01%, 100% and 150% and references down to 1 tick, the engine accepts an order at each edge (`Reply::Accepted`) and refuses a tick outside; for the 150% collar `accepted` is none and the engine refuses every sell | first build: `accepted` gave a lowest sell price of 0 for a collar over 100% |
 
 Browser, `check/page_e2e/browser.py` stage `price_hints`, against the real stack (feed mid
 100000.00, so `buy_max` 110000.00, `sell_min` 90000.00):
