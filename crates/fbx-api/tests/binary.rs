@@ -1693,61 +1693,301 @@ async fn a_standby_reruns_its_checks_after_the_take() {
     );
 }
 
-#[tokio::test]
-async fn a_standby_reruns_its_archive_checks_after_the_take() {
-    let refusal = tempfile::tempdir().expect("a directory");
-    let answer = write(refusal.path(), "archive", "");
-    let answer = answer.display().to_string();
-    let mut x = exchange_with(
+const PILOT_PRIMARY: &str = "fbx-pilot-primary";
+
+/// Regions no AWS endpoint answers: the pilot's bucket checks reach only the stand-in.
+const PILOT_REGIONS: [(&str, &str); 2] = [
+    ("FBX_PRIMARY_REGION", "test-east-1"),
+    ("FBX_BACKUP_REGION", "test-west-2"),
+];
+
+/// The one pilot bucket answer a case changes while the standby waits.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PilotChange {
+    Kept,
+    PrimaryOwner,
+    BackupRegion,
+    PrimaryVersioning,
+    BackupLock,
+    Replication,
+}
+
+/// The pilot's two buckets as AWS answers their configuration calls, the answers the real
+/// checks in the binary read through the real S3 client; every call it gets is logged as
+/// `<bucket> <call>` (plan 1zg C2b').
+struct PilotStandIn {
+    change: std::sync::Mutex<PilotChange>,
+    calls: std::sync::Mutex<Vec<String>>,
+}
+
+/// Every call the pilot's bucket checks make, in their order: each bucket's identity, location,
+/// versioning and object lock, then the primary's replication.
+fn pilot_calls() -> Vec<String> {
+    let mut calls = Vec::new();
+    for bucket in [PILOT_PRIMARY, "fbx-pilot-backup"] {
+        for call in ["head", "location", "versioning", "object-lock"] {
+            calls.push(format!("{bucket} {call}"));
+        }
+    }
+    calls.push(format!("{PILOT_PRIMARY} replication"));
+    calls
+}
+
+const S3_XMLNS: &str = "http://s3.amazonaws.com/doc/2006-03-01/";
+
+async fn pilot_answer(
+    axum::extract::State(stand_in): axum::extract::State<std::sync::Arc<PilotStandIn>>,
+    method: axum::http::Method,
+    headers: axum::http::HeaderMap,
+    uri: axum::http::Uri,
+) -> (axum::http::StatusCode, String) {
+    use axum::http::StatusCode;
+    let bucket = uri.path().trim_matches('/').to_owned();
+    let query: Vec<&str> = uri
+        .query()
+        .unwrap_or("")
+        .split('&')
+        .map(|pair| pair.split_once('=').map_or(pair, |(key, _)| key))
+        .collect();
+    let call = ["location", "versioning", "object-lock", "replication"]
+        .into_iter()
+        .find(|call| query.contains(call))
+        .or((method == axum::http::Method::HEAD).then_some("head"));
+    let Some(call) = call else {
+        stand_in
+            .calls
+            .lock()
+            .expect("the log")
+            .push(format!("{bucket} other {method} {uri}"));
+        return (StatusCode::NOT_IMPLEMENTED, String::new());
+    };
+    stand_in
+        .calls
+        .lock()
+        .expect("the log")
+        .push(format!("{bucket} {call}"));
+    let change = *stand_in.change.lock().expect("the answer");
+    let primary = bucket == PILOT_PRIMARY;
+    let owner = headers
+        .get("x-amz-expected-bucket-owner")
+        .and_then(|v| v.to_str().ok());
+    if owner != Some("123456789012")
+        || (primary && change == PilotChange::PrimaryOwner && call == "head")
+    {
+        return (StatusCode::FORBIDDEN, String::new());
+    }
+    let body = match call {
+        "head" => String::new(),
+        "location" => {
+            let region = match (primary, change) {
+                (true, _) => "test-east-1",
+                (false, PilotChange::BackupRegion) => "test-east-2",
+                (false, _) => "test-west-2",
+            };
+            format!("<LocationConstraint xmlns=\"{S3_XMLNS}\">{region}</LocationConstraint>")
+        }
+        "versioning" => {
+            let status = if primary && change == PilotChange::PrimaryVersioning {
+                "Suspended"
+            } else {
+                "Enabled"
+            };
+            format!(
+                "<VersioningConfiguration xmlns=\"{S3_XMLNS}\"><Status>{status}</Status></VersioningConfiguration>"
+            )
+        }
+        "object-lock" => {
+            let days = if !primary && change == PilotChange::BackupLock {
+                1
+            } else {
+                fbx_api::retention::PRODUCTION_RETENTION_DAYS
+            };
+            format!(
+                "<ObjectLockConfiguration xmlns=\"{S3_XMLNS}\"><ObjectLockEnabled>Enabled</ObjectLockEnabled>\
+                 <Rule><DefaultRetention><Mode>COMPLIANCE</Mode><Days>{days}</Days></DefaultRetention></Rule>\
+                 </ObjectLockConfiguration>"
+            )
+        }
+        _ => {
+            let status = if change == PilotChange::Replication {
+                "Disabled"
+            } else {
+                "Enabled"
+            };
+            let minutes = fbx_budget::REPLICATION_TIME_MINUTES;
+            format!(
+                "<ReplicationConfiguration xmlns=\"{S3_XMLNS}\"><Role>arn:aws:iam::123456789012:role/fbx-replication</Role>\
+                 <Rule><ID>all</ID><Priority>1</Priority><Status>{status}</Status><Filter><Prefix></Prefix></Filter>\
+                 <DeleteMarkerReplication><Status>Disabled</Status></DeleteMarkerReplication>\
+                 <Destination><Bucket>arn:aws:s3:::fbx-pilot-backup</Bucket>\
+                 <ReplicationTime><Status>Enabled</Status><Time><Minutes>{minutes}</Minutes></Time></ReplicationTime>\
+                 <Metrics><Status>Enabled</Status><EventThreshold><Minutes>{minutes}</Minutes></EventThreshold></Metrics>\
+                 </Destination></Rule></ReplicationConfiguration>"
+            )
+        }
+    };
+    (StatusCode::OK, body)
+}
+
+async fn pilot_stand_in() -> (String, std::sync::Arc<PilotStandIn>) {
+    let stand_in = std::sync::Arc::new(PilotStandIn {
+        change: std::sync::Mutex::new(PilotChange::Kept),
+        calls: std::sync::Mutex::new(Vec::new()),
+    });
+    let app = Router::new()
+        .fallback(pilot_answer)
+        .with_state(std::sync::Arc::clone(&stand_in));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a port");
+    let url = format!("http://{}", listener.local_addr().expect("an address"));
+    tokio::spawn(async move {
+        axum::serve(listener, app)
+            .await
+            .expect("the stand-in serves")
+    });
+    (url, stand_in)
+}
+
+/// A production standby on the pilot's buckets, whose answers come from `endpoint`, while a
+/// test-side writer `writer-a` holds the lease; answers it with that writer.
+async fn pilot_standby(endpoint: &str) -> (Exchange, JournalDb) {
+    let tag: u64 = rand::rng().random();
+    let (journal_admin, journal_db) = database(tag, "journal").await;
+    let mut admin = connect(&journal_admin).await;
+    let role = format!("fbx_writer_{tag:016x}");
+    let password = format!("pw{tag:016x}");
+    install(&mut admin, &role, &password)
+        .await
+        .expect("install");
+    let journal_url = with_role(&journal_admin, &role, &password);
+    let holder = JournalDb::connect(&journal_url, "writer-a", fbx_budget::MIN_LEASE)
+        .await
+        .expect("the writer takes the lease");
+    let listen = std::net::TcpListener::bind("127.0.0.1:0")
+        .expect("a port")
+        .local_addr()
+        .expect("an address")
+        .to_string();
+    let mut overrides = PILOT.to_vec();
+    overrides.extend(PILOT_REGIONS);
+    overrides.extend([
+        ("FBX_LISTEN", listen.as_str()),
+        ("FBX_S3_PATH_STYLE", "0"),
+        ("FBX_HOLDER", "standby-b"),
+        ("FBX_TEST_PILOT_S3_ENDPOINT", endpoint),
+    ]);
+    let dir = tempfile::tempdir().expect("a directory");
+    let x = exchange_on(
         SYNCED,
-        &[
-            ("FBX_HOLDER", "writer-a"),
-            ("FBX_TEST_ARCHIVE_REFUSAL", answer.as_str()),
-        ],
+        (journal_url, role),
+        PILOT_PRIMARY.to_owned(),
+        (tag, journal_db),
+        dir,
+        (&overrides, &["AWS_ENDPOINT_URL"]),
     )
     .await;
-    x.serving().await;
-    let (epoch, _) = lease_row(&x).await;
-    let (mut writer, _writer_out) = x.beside("standby-b");
-    answers_standby(&mut x).await;
-    write(
-        refusal.path(),
-        "archive",
-        "replication to the backup bucket is disabled",
-    );
-    writer.kill().await.expect("the writer is killed");
-    fbx_test_db::advance_lease_clock(&x.journal_admin(), LEASE_GONE).await;
-    let stderr = x.exit().await;
-    assert!(
-        stderr.contains("replication to the backup bucket is disabled"),
-        "the take refuses on the archive answer that changed while the standby waited: {stderr}"
-    );
-    assert_eq!(
-        lease_row(&x).await,
-        (epoch + 1, "standby-b".to_owned()),
-        "the archive checks ran again after the take"
-    );
-    let written: i64 = connect(&x.journal_url)
-        .await
-        .query_one(
-            "SELECT count(*) FROM journal WHERE epoch = $1",
-            &[&(epoch + 1)],
-        )
-        .await
-        .expect("the journal")
-        .get(0);
-    assert_eq!(written, 0, "no writer started at the refused take");
-    x.respawn();
-    let stderr = x.exit().await;
-    assert!(
-        stderr.contains("replication to the backup bucket is disabled"),
-        "the same check refuses before the lease: {stderr}"
-    );
-    assert_eq!(
-        lease_row(&x).await.0,
-        epoch + 1,
-        "a start refused before the lease takes none"
-    );
+    (x, holder)
+}
+
+#[tokio::test]
+async fn a_standby_asks_each_pilot_bucket_check_again_after_the_take() {
+    let all = pilot_calls();
+    for (change, refusing, refusal) in [
+        (
+            PilotChange::PrimaryOwner,
+            "fbx-pilot-primary head",
+            "bucket fbx-pilot-primary: ",
+        ),
+        (
+            PilotChange::BackupRegion,
+            "fbx-pilot-backup location",
+            "bucket fbx-pilot-backup is in test-east-2, expected test-west-2",
+        ),
+        (
+            PilotChange::PrimaryVersioning,
+            "fbx-pilot-primary versioning",
+            "bucket fbx-pilot-primary versioning is not enabled",
+        ),
+        (
+            PilotChange::BackupLock,
+            "fbx-pilot-backup object-lock",
+            "bucket fbx-pilot-backup has inadequate default retention",
+        ),
+        (
+            PilotChange::Replication,
+            "fbx-pilot-primary replication",
+            "bucket fbx-pilot-primary has no complete replication rule for fbx-pilot-backup",
+        ),
+    ] {
+        let (endpoint, stand_in) = pilot_stand_in().await;
+        let (mut x, holder) = pilot_standby(&endpoint).await;
+        let epoch = holder.epoch();
+        answers_standby(&mut x).await;
+        let before = stand_in.calls.lock().expect("the log").clone();
+        assert_eq!(
+            before, all,
+            "{change:?}: every pilot bucket check runs before the lease"
+        );
+        *stand_in.change.lock().expect("the answer") = change;
+        assert_eq!(
+            lease_row(&x).await,
+            (epoch, "writer-a".to_owned()),
+            "{change:?}: the answer changes while the standby waits on a live lease"
+        );
+        drop(holder);
+        fbx_test_db::advance_lease_clock(&x.journal_admin(), LEASE_GONE).await;
+        let stderr = x.exit().await;
+        assert!(
+            stderr.contains(&format!("after the take: {refusal}")),
+            "{change:?}: the take refuses on the bucket answer that changed while the standby waited: {stderr}"
+        );
+        let after = stand_in.calls.lock().expect("the log")[before.len()..].to_vec();
+        let upto = all
+            .iter()
+            .position(|call| call == refusing)
+            .expect("a pilot call");
+        assert_eq!(
+            after,
+            all[..=upto].to_vec(),
+            "{change:?}: each pilot bucket check up to the refusing one is asked again after the take, and none after it"
+        );
+        let released: bool = connect(&x.journal_admin())
+            .await
+            .query_one(
+                "SELECT expires_at = '-infinity' FROM lease WHERE id = 1",
+                &[],
+            )
+            .await
+            .expect("the lease row")
+            .get(0);
+        assert_eq!(
+            (lease_row(&x).await, released),
+            ((epoch + 1, "standby-b".to_owned()), true),
+            "{change:?}: the standby took the next epoch and released it at the refusal"
+        );
+        let written: i64 = connect(&x.journal_url)
+            .await
+            .query_one("SELECT count(*) FROM journal", &[])
+            .await
+            .expect("the journal")
+            .get(0);
+        assert_eq!(
+            written, 0,
+            "{change:?}: no writer started at the refused take"
+        );
+        x.respawn();
+        let stderr = x.exit().await;
+        assert!(
+            stderr.contains(refusal) && !stderr.contains("after the take"),
+            "{change:?}: the same check refuses before the lease: {stderr}"
+        );
+        assert_eq!(
+            lease_row(&x).await.0,
+            epoch + 1,
+            "{change:?}: a start refused before the lease takes none"
+        );
+    }
 }
 
 #[tokio::test]
