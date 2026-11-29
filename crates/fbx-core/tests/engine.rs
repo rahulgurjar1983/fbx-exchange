@@ -1536,3 +1536,72 @@ fn a_modify_of_an_order_a_fill_changed_is_changed_by_fill_before_any_limit() {
     let (_, queued) = w.clear();
     assert_eq!(queued, vec![(at, Reply::Rejected(Reject::ChangedByFill))]);
 }
+
+#[test]
+fn the_collars_accepted_prices_are_the_engines_own_edges() {
+    let mut client = 1_000;
+    for basis_points in [1_000, 333, 1, 10_000, 15_000] {
+        let collar = fbx_core::Collar::from_basis_points(basis_points);
+        let mut w = Writer::with(EngineConfig {
+            collar,
+            ..EngineConfig::spec1()
+        });
+        for reference in [10_000_000, 5_946_003, 7, 1] {
+            let mut verdict = |side: Side, price: u64| {
+                client += 1;
+                let at = w.at();
+                let reply = w
+                    .engine
+                    .place(
+                        Place {
+                            account: if side == Side::Buy { A } else { B },
+                            client_id: client,
+                            side,
+                            price: Price::new(price),
+                            lots: Lots::new(1),
+                            tif: TimeInForce::ImmediateOrCancel,
+                        },
+                        at,
+                        Some(Price::new(reference)),
+                    )
+                    .reply;
+                reply == Reply::Rejected(Reject::Collar)
+            };
+            let edges = collar.accepted(Price::new(reference));
+            let case = format!("a {basis_points} bp collar at {reference} ticks: {edges:?}");
+            if let Some((buy_max, sell_min)) = edges {
+                assert!(
+                    !verdict(Side::Buy, buy_max.ticks()),
+                    "{case}: a buy at the edge"
+                );
+                assert!(
+                    verdict(Side::Buy, buy_max.ticks() + 1),
+                    "{case}: a buy a tick over"
+                );
+                assert!(
+                    !verdict(Side::Sell, sell_min.ticks().max(1)),
+                    "{case}: a sell at the edge"
+                );
+                if sell_min.ticks() > 1 {
+                    assert!(
+                        verdict(Side::Sell, sell_min.ticks() - 1),
+                        "{case}: a sell a tick under"
+                    );
+                }
+            } else {
+                assert!(
+                    basis_points > 10_000,
+                    "{case}: no edges for a collar of at most 100%"
+                );
+                assert!(
+                    verdict(Side::Sell, 1),
+                    "{case}: the engine refuses every sell"
+                );
+                assert!(
+                    verdict(Side::Sell, reference),
+                    "{case}: even at the reference"
+                );
+            }
+        }
+    }
+}
