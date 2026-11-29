@@ -673,9 +673,10 @@ failing check then its code:
 
 **No spending write before the owner's yes** (owner question 1).
 
-**Inputs (build 4, finding 6).** `~/.config/fbx/pilot-cert.tfvars` exists (empty before W9;
-`wallet_birth_height` from W9); `~/.config/fbx/pilot-cert-ssh.pub` gives `ssh_public_key` (`tf.sh`
-sets it); `cert_custody_ami` has its default. No other variable lacks a default, and
+**Inputs (build 4, finding 6).** `~/.config/fbx/pilot-cert.tfvars` exists (it sets `custody_service`:
+false before W10, true from W10, plan 1zj section 3.4; `wallet_birth_height` from
+W9); `~/.config/fbx/pilot-cert-ssh.pub` gives `ssh_public_key` (`tf.sh` sets it); `cert_custody_ami`
+has its default. No other variable lacks a default, and
 `check/runbook_tfvars.py` keeps it so. `tf.sh` runs `plan` and `apply` with `-input=false`, and
 refuses a caller argument that names `-input` (review round 1, finding 7; `pilot-tf.sh` too, and
 `deploy/pilot/tf.sh` passes `-input=false` the same way). `deploy/pilot-cert/rollout.sh
@@ -778,7 +779,7 @@ refuses a caller argument that names `-input` (review round 1, finding 7; `pilot
 | W7 | `testnet4-wallet.sh` stages 0-4 | the evidence file; one `house` label; `unlocked_until` 0; wallet fields added to the inventory | 0 |
 | W8 | stage 5, the restore drill (build machine), its datadir on `tmpfs` | descriptors and the ordered addresses equal; `evidence/testnet4-restore.json` written | 0 |
 | W9 | `tf.sh` apply of the prune alarm with the birth height | plan check | 0.10 |
-| W10 | `play.sh <commit> custody sha256:<digest>`: it refuses without restore evidence for the fetched backup and the wallet evidence (stage 5), and the play refuses unless the host's stages file holds those hashes; it takes the journal's launch hash from the inventory file (`evidence/cert-artifacts.json`, `launch`), and the play asks `GET /internal/v1/journal` with the client leaf and stops before the unit unless the exchange answers that hash; the house address call | `lease held` fresh; `fbx-pilot-cert-health` `OK` | 0 |
+| W10 | refuses unless `pilot-cert.tfvars` holds `custody_service = true` (plan 1zj 3.4); `play.sh <commit> custody sha256:<digest>`, then `tf.sh plan` and `tf.sh apply`, then the three custody alarms must exist (`aws cloudwatch describe-alarms`); the play refuses without restore evidence for the fetched backup and the wallet evidence (stage 5), and the play refuses unless the host's stages file holds those hashes; it takes the journal's launch hash from the inventory file (`evidence/cert-artifacts.json`, `launch`), and the play asks `GET /internal/v1/journal` with the client leaf and stops before the unit unless the exchange answers that hash; the house address call | `lease held` fresh; `fbx-pilot-cert-health` `OK` | 0 |
 | W11 | the smoke twice, the breaks once before testers; then M.1 | every E line `PASS` | 0 |
 
 **Rollback, in this order**, each step doing nothing when its W step never began:
