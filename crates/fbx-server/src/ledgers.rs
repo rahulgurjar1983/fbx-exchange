@@ -44,7 +44,7 @@ const ADMIT: u128 = 1 << 125;
 /// adjustments J), the deposit and house addresses, and every transfer's disposition.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Ledgers {
-    terms: Custody,
+    terms: Box<Custody>,
     limits: Limits,
     markets: Option<MarketLimits>,
     house: BTreeMap<Asset, i128>,
@@ -1869,7 +1869,7 @@ impl Ledgers {
         Ok(Self {
             limits: *terms.limits(),
             markets: None,
-            terms,
+            terms: Box::new(terms),
             house: zero(),
             suspense: zero(),
             users,
@@ -1929,8 +1929,9 @@ impl Ledgers {
     /// (plan 1zb section 16, slice FA).
     pub(crate) fn list_faucet(&mut self, journal: &Custody) -> Result<(), String> {
         if let Some(assets) = journal.faucet_assets() {
-            self.terms = self
+            *self.terms = self
                 .terms
+                .as_ref()
                 .clone()
                 .with_faucet_assets(assets.to_vec())
                 .map_err(|e| e.to_string())?;
@@ -4321,7 +4322,7 @@ impl Ledgers {
     }
 
     /// The generation's custody terms.
-    pub(crate) const fn terms(&self) -> &Custody {
+    pub(crate) fn terms(&self) -> &Custody {
         &self.terms
     }
 
