@@ -1510,6 +1510,16 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
         }
     }
 
+    /// As [`Writer::note_walk`]: records a page of the background archive walk under the
+    /// lease, and stops the writer on a breach (plan 1j section 4.2).
+    ///
+    /// # Errors
+    ///
+    /// As [`Writer::note_walk`].
+    pub async fn note_walk(&mut self, page: &fbx_io::WalkPage) -> Result<(), WriterError> {
+        self.writer.note_walk(page).await
+    }
+
     /// The writer.
     #[must_use]
     pub const fn writer(&self) -> &Writer {
