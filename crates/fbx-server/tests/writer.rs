@@ -12083,7 +12083,7 @@ async fn start_expiring_at(
 async fn a_start_excuses_a_confirmed_segment_past_the_bucket_expiry() {
     let w = world().await;
     let expiry = Duration::from_hours(48);
-    let (key, due) = a_confirmed_segment_gone(&w, expiry).await;
+    let (key, due) = Box::pin(a_confirmed_segment_gone(&w, expiry)).await;
     let writer = start_expiring_at(&w, expiry, due).await;
     assert!(
         writer.is_ok(),
@@ -12096,7 +12096,7 @@ async fn a_start_excuses_a_confirmed_segment_past_the_bucket_expiry() {
 async fn a_start_refuses_a_confirmed_segment_missing_just_short_of_the_expiry_margin() {
     let w = world().await;
     let expiry = Duration::from_hours(48);
-    let (key, due) = a_confirmed_segment_gone(&w, expiry).await;
+    let (key, due) = Box::pin(a_confirmed_segment_gone(&w, expiry)).await;
     let refused = start_expiring_at(&w, expiry, due - 1)
         .await
         .expect_err("short of the margin the segment is lost, not expired");
