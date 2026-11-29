@@ -1852,6 +1852,54 @@ async fn a_used_generation_is_refused_before_any_change() {
     x.stop().await;
 }
 
+async fn walk_row(j: &Journal) -> (i64, Option<i64>, Option<String>) {
+    let row = j
+        .owner()
+        .await
+        .query_one(
+            "SELECT through, breach_first, breach FROM archive_walk WHERE id = 1",
+            &[],
+        )
+        .await
+        .expect("the walk row");
+    (row.get(0), row.get(1), row.get(2))
+}
+
+#[tokio::test]
+async fn a_recovery_over_a_recorded_breach_is_refused_before_any_change() {
+    let (j, checkpoint, _, _, end) = two_stored_segments().await;
+    let key = j.defined().await[0].key;
+    let first = i64::try_from(key.first()).expect("a sequence");
+    j.owner()
+        .await
+        .execute(
+            "UPDATE archive_walk SET breach_first = $1, breach_generation = $2, breach = 'the object is not its defined segment' WHERE id = 1",
+            &[&first, &key.generation().get().to_be_bytes().to_vec()],
+        )
+        .await
+        .expect("a recorded breach");
+    let before = j.contents().await;
+    let walk = walk_row(&j).await;
+    let g = fresh_generation();
+    for (mode, args) in [
+        (
+            Mode::Verifier,
+            cut_verified(checkpoint.position.seq(), g, checkpoint),
+        ),
+        (Mode::Primary, cut_at(end.position.seq(), g)),
+    ] {
+        let run = j.fixture(mode, &args).await;
+        run.refused("\"A recorded archive breach\" in docs/pilot-runbook.md");
+        assert!(
+            run.stderr.contains(&key.to_string()),
+            "the refusal names the breached key {key}: {run:?}"
+        );
+        assert_eq!(j.contents().await, before, "a refusal changes nothing");
+        assert_eq!(walk_row(&j).await, walk, "the breach is kept as it was");
+        assert!(j.lease_free().await, "the lease is given back");
+    }
+}
+
 fn in_phase(
     settings: &[(String, String)],
     environment: Option<&str>,
