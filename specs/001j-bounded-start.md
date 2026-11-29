@@ -348,15 +348,56 @@ two options the review named:
   policies (`no`, `always`, `on-failure[:max]`, `unless-stopped`) restart by outcome, never by a
   chosen exit status (searched 2026-11-29: docs.docker.com "Start containers automatically"
   and the Engine API's `RestartPolicy` schema; systemd's `RestartPreventExitStatus=` has no
-  Docker equivalent, and the container is read-only with no volume, so no marker can be kept on
-  disk). A process that does not exit is never restarted by `unless-stopped`, and after
+  Docker equivalent; the marker below is kept outside the container instead). A process that does not exit is never restarted by `unless-stopped`, and after
   `docker stop` it is not restarted either; status 3 says why it ended.
 
-What it does not cover: a host reboot, a `docker restart` or an OOM kill starts the exchange
-again, and that start serves until the walk's first page finds the breach (the same window as
-"killed after the latch"). `docs/pilot-runbook.md`, "A breach that could not be recorded", tells
-the on-call not to restart it. `a_breach_the_binary_cannot_record_holds_the_process_and_exits_3_on_sigterm`
+The hold alone does not cover a host reboot, a `docker restart`, a kill -9 or an OOM kill: the
+next start would serve until the walk's first page finds the breach. The marker below closes
+that. `docs/pilot-runbook.md`, "A breach that could not be recorded", tells the on-call not to
+restart it. `a_breach_the_binary_cannot_record_holds_the_process_and_exits_3_on_sigterm`
 (fbx-api `binary`) goes red without it.
+
+**A durable marker for a breach that could not be recorded (Codex round 1 on the hardening,
+finding 1; owner's choice: a host bind mount).** Holding the process covers a live process
+only: after a kill -9, an OOM kill, `docker restart` or a host reboot, the next start would serve
+until its walk found the breach again. So the exchange keeps one file outside Postgres:
+
+- `FBX_STATE_DIR` names a directory the process owns. Certification and production need it:
+  the start refuses, before anything connects, if it is unset, missing, not a directory or not
+  writable (proved by creating, syncing and removing a probe file), with the setting named.
+  `local` may leave it unset, as `FBX_LAUNCH_TERMS` is optional there; then nothing is marked,
+  and the hold alone covers the live process.
+- On the pilot hosts it is `/opt/fbx/exchange-state` (owner `fbx`, mode 0700, made by the play
+  beside `/opt/fbx/state`), bind-mounted read-write at `/var/lib/fbx-exchange`; the container
+  stays `read_only: true` everywhere else. `deploy/compose.yaml` mounts a named volume there, so
+  every local stack starts.
+- When the writer finds a breach and the row write fails, the first thing it does is write
+  `breach-not-recorded` in that directory: the key (or the first sequence, when even the key
+  could not be read), the time and the cause, written to a temporary file, synced, renamed, and
+  the directory synced. Only then does the stop go out and the process hold. A marker that
+  cannot be written is added to the stop's cause ("and the marker could not be written: ..."),
+  logged in the one `breach_not_recorded` line, and the process holds as before.
+- Every start reads the directory first. A marker refuses the start with an integrity breach
+  that names the key, the time and the runbook section "Clearing a breach marker", before the
+  lease is taken.
+- Only an operator removes the marker, by the runbook; nothing clears it automatically.
+  `pilot-wipe.sh` removes `/opt/fbx/exchange-state` with the journal's volume, since a wiped
+  journal has no breach.
+
+Build or buy (searched 2026-11-29): the marker is a fail-closed file written with the standard
+POSIX durable-rename sequence (write a temporary file, `fsync`, `rename`, `fsync` the directory;
+LWN "Ensuring data reaches disk", and the `rename(2)` and `fsync(2)` man pages). Rust's
+`std::fs::File::sync_all` is `fsync`; no crate is needed for four calls.
+
+Checks (each red without its part): fbx-io unit tests (a marker written then read names its key
+and time; a directory that is not writable is refused; a directory whose sync fails (mode 0300:
+files can be made but the directory cannot be opened) fails the write); fbx-api `binary`
+`an_unrecorded_breach_survives_a_kill_9_and_the_next_start_refuses_on_its_marker` and
+`a_start_with_an_empty_state_dir_serves`; `check/pilot_compose.py` 1.8 (the mount, read-write,
+at the fixed path, `FBX_STATE_DIR` set, the container still read-only, no other writable mount);
+`check/pilot_play.py` 3.5 (the directory's owner and mode) and 3.7 (the wipe removes it). The
+fsync calls are shown by `strace` on server 1 (`1j-hardening-wrong-builds.txt`), not in CI,
+whose runners have no strace in their tool list.
 
 **A failure to record is not a breach (review round 1, finding C).** A database error while the
 writer records a clean page does not stop trading: the writer stays up, the page's mark is not
