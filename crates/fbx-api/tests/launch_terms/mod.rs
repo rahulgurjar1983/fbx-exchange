@@ -862,9 +862,19 @@ async fn a_terms_file_listing_no_faucet_asset_answers_faucet_closed() {
     assert!(
         records[before..]
             .iter()
-            .filter(|r| r.account.is_some())
-            .all(|r| r.account == Some(key.account) && matches!(r.body, Body::AccountOpened)),
-        "the route opens the account; the refused claim writes no credit or balance, and the batch records name no account: {:?}",
+            .all(|r| match (&r.body, r.account) {
+                (Body::AccountOpened, account) => account == Some(key.account),
+                (
+                    Body::Seal { .. }
+                    | Body::SealSkipped { .. }
+                    | Body::Outcome { .. }
+                    | Body::ClockSample { .. }
+                    | Body::SegmentConfirmed { .. },
+                    None,
+                ) => true,
+                _ => false,
+            }),
+        "the route opens the account and the refused claim writes no credit or balance; only the scheduled batch's own records may land beside it: {:?}",
         &records[before..]
     );
     assert_eq!(credited(&records, &key), vec![]);
