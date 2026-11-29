@@ -198,7 +198,6 @@ pub struct JournalDb {
     epoch: i64,
     ttl_ms: i64,
     renewed: Instant,
-    asked: Instant,
     acquired: Instant,
     trace: Option<Trace>,
     segment_body_max: usize,
@@ -232,11 +231,32 @@ impl JournalDb {
         ttl: Duration,
         bounds: JournalBounds,
     ) -> Result<Self, IoError> {
-        Self::connect_after(url, holder, ttl, bounds, async { Ok(()) }).await
+        Self::connect_after(url, holder, ttl, bounds, async { Ok(()) })
+            .await
+            .map(|(db, _)| db)
     }
 
-    /// [`JournalDb::connect`] that waits on `acquired` once the lease is acquired and before the
-    /// session's next statement is sent, so a test can hold the connect there (plan 1zg C2h).
+    /// [`JournalDb::connect`], also answering the moment just before the statement that took
+    /// the lease was sent: the lease cannot have been acquired earlier, so a bound measured from
+    /// it never overstates the time left (plan 1zg section 5.1).
+    ///
+    /// # Errors
+    ///
+    /// As [`JournalDb::connect`].
+    pub async fn connect_asked(
+        url: &str,
+        holder: &str,
+        ttl: Duration,
+    ) -> Result<(Self, Instant), IoError> {
+        Self::connect_after(url, holder, ttl, JournalBounds::PRODUCTION, async {
+            Ok(())
+        })
+        .await
+    }
+
+    /// [`JournalDb::connect_asked`] that waits on `acquired` once the lease is acquired and
+    /// before the session's next statement is sent, so a test can hold the connect there (plan
+    /// 1zg C2h).
     ///
     /// # Errors
     ///
@@ -248,7 +268,7 @@ impl JournalDb {
         holder: &str,
         ttl: Duration,
         acquired: impl Future<Output = Result<(), String>>,
-    ) -> Result<Self, IoError> {
+    ) -> Result<(Self, Instant), IoError> {
         Self::connect_after(url, holder, ttl, JournalBounds::PRODUCTION, acquired).await
     }
 
@@ -258,7 +278,7 @@ impl JournalDb {
         ttl: Duration,
         bounds: JournalBounds,
         after_acquisition: impl Future<Output = Result<(), String>>,
-    ) -> Result<Self, IoError> {
+    ) -> Result<(Self, Instant), IoError> {
         bounds.check()?;
         let (client, connection) = tokio_postgres::connect(url, NoTls).await?;
         tokio::spawn(connection);
@@ -308,17 +328,17 @@ impl JournalDb {
                 interval(bounds.transaction)
             ))
             .await?;
-        Ok(Self {
+        let db = Self {
             client,
             epoch,
             ttl_ms,
             renewed: asked,
-            asked,
             acquired,
             trace: None,
             segment_body_max: Self::default_segment_body_max(),
             bounds,
-        })
+        };
+        Ok((db, asked))
     }
 
     /// The bounds this writer runs under.
@@ -378,14 +398,6 @@ impl JournalDb {
     pub fn traced(mut self, trace: Trace) -> Self {
         self.trace = Some(trace);
         self
-    }
-
-    /// The moment just before the statement that took the lease was sent: the lease cannot have
-    /// been acquired earlier, so a bound measured from it never overstates the time left (plan
-    /// 1zg section 5.1).
-    #[must_use]
-    pub const fn lease_asked(&self) -> Instant {
-        self.asked
     }
 
     /// Time elapsed since this writer acquired its lease.
