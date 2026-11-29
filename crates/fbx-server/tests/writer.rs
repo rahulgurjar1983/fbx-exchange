@@ -15273,6 +15273,7 @@ async fn walk_row_raises(w: &World, code: Option<&str>) {
 async fn a_transient_error_recording_a_clean_walk_page_is_retried_and_a_permanent_one_is_not() {
     let w = world().await;
     let mut writer = archived_segments(&w, 5).await;
+    hold_lease_clock(&w.admin_url).await;
     let reader = reader(&w).await;
     let page = Archiver::walk_page(
         &reader,
