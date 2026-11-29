@@ -12,7 +12,7 @@
 //! before it connects, else the days given), `FBX_ARCHIVE_EXPIRY_DAYS` (the bucket's
 //! expiry, through `fbx_api::retention::archive_expiry_for` as the server reads it: required in
 //! every phase but production, refused in production), `FBX_S3_PATH_STYLE` and the AWS SDK's own settings, as `fbx-exchange` reads them. It refuses two URLs that name different databases. Under the writer lease it
-//! finds the floor the exchange's own `verified_run` would answer, checks the cut against the segments the bucket holds, and in one transaction deletes
+//! first refuses a breach an archive walk recorded (plan 1j section 4.2), before it changes anything, then finds the floor the exchange's own `verified_run` would answer, checks the cut against the segments the bucket holds, and in one transaction deletes
 //! the journal and segment rows past the cut and appends the recovery record of a new
 //! generation. It prints one JSON line on standard output and exits 0 when the recovery is
 //! committed and the lease released, 2 when it refused before any commit, 3 when the recovery is
@@ -669,6 +669,14 @@ async fn under_lease(
     db: &mut JournalDb,
     store: &SegmentStore,
 ) -> Result<Report, Failure> {
+    if let Some(breach) = db.walk_mark().await.map_err(|e| storage(&e))?.breach {
+        return Err(refused(format!(
+            "a walk recorded a breach at segment {}: {}; a recovery would keep it and every start \
+             would refuse, so nothing is changed: follow \"A recorded archive breach\" in \
+             docs/pilot-runbook.md",
+            breach.key, breach.why
+        )));
+    }
     let tail = db
         .tail()
         .await
