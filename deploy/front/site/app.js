@@ -273,7 +273,7 @@
   }
 
   function waitAfter(r, holder) {
-    if (r && r.retryAfter !== null && r.retryAfter !== undefined) return r.retryAfter * 1000;
+    if (r && r.retryAfter !== null && r.retryAfter !== undefined) return Math.max(RETRY_FIRST_MS, r.retryAfter * 1000);
     holder.backoff = holder.backoff ? Math.min(READ_BACKOFF_MS, holder.backoff * 2) : RETRY_FIRST_MS;
     return holder.backoff + Math.floor(Math.random() * holder.backoff / 4);
   }
@@ -362,16 +362,17 @@
     if (o.timer) clearTimeout(o.timer);
     connection.textContent = "";
     if (o.resume) return o.resume();
-    for (const [id, p] of mine.pending) if (changed || p.auto) sendPlace(id);
+    if (changed) for (const id of mine.pending.keys()) sendPlace(id);
     readSoon(mine);
   }
 
   function readSoon(mine) {
-    const wait = mine.rateUntil - performance.now();
-    if (wait <= 0) return refresh();
-    setTimeout(() => {
-      if (s === mine) refresh();
-    }, wait);
+    const wait = Math.max(0, mine.rateUntil - performance.now());
+    const read = new Promise((done) => setTimeout(() => {
+      if (s === mine) refresh().then(done, done);
+      else done();
+    }, wait));
+    return wait ? undefined : read;
   }
 
   const kratos = (method, path, body, leave) => request(method, `/auth${path}`, body, undefined, leave);
@@ -1972,6 +1973,17 @@
     const current = () => s === mine && mine.pending.get(id) === p && p.attempt === attempt;
     const r = await guarded("POST", "/v1/orders", p.order);
     if (!current()) return;
+    if (r !== null && r.status < 500 && p.unknown && r.status !== 200 && r.status !== 409 && r.status !== 401) {
+      renderPending();
+      if (r.status === 429) {
+        p.timer = setTimeout(() => sendPlace(id), waitAfter(r, p));
+        say("too many requests: the order not confirmed yet is sent again on the same order number by itself");
+        return;
+      }
+      afterWriteError(r);
+      if (mine.pending.has(id)) sayWith("outcome unknown: your order may or may not be placed", "Retry", () => once(() => sendPlace(id)));
+      return;
+    }
     if (r !== null && r.status < 500) {
       mine.pending.delete(id);
       renderPending();
