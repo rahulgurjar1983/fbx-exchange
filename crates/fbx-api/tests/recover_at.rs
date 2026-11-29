@@ -2006,7 +2006,9 @@ async fn a_recovery_with_no_chronyc_says_no_expiry_is_excused() {
     let refused = run(&settings, &cut_at(end, fresh_generation())).await;
     refused.refused("the clock is not trusted, so no expiry is excused");
     assert!(
-        refused.stderr.contains(&format!("FBX_CHRONYC {}", missing.display()))
+        refused
+            .stderr
+            .contains(&format!("FBX_CHRONYC {}", missing.display()))
             && refused.stderr.contains(&before_last.to_string()),
         "the refusal names the missing chronyc and the missing segment {before_last}: {refused:?}"
     );

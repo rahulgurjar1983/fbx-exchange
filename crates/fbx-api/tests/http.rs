@@ -18665,7 +18665,10 @@ async fn a_walk_that_keeps_failing_transiently_stops_the_writer_after_the_stall_
     stops_after_the_stall_bound(&s, &clock, walk, advanced).await;
 }
 
-async fn held_walk(s: &Server, clock: &Arc<ManualClock>) -> (
+async fn held_walk(
+    s: &Server,
+    clock: &Arc<ManualClock>,
+) -> (
     tokio::task::JoinHandle<String>,
     tokio::sync::mpsc::UnboundedReceiver<String>,
 ) {

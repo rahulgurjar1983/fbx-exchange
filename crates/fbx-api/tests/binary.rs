@@ -5523,7 +5523,10 @@ async fn a_signal_while_a_breach_cannot_be_recorded_exits_3_at_once() {
         .await
         .expect("one SIGTERM ends it within 30 s, with no second signal")
         .expect("an exit status");
-    admin.batch_execute("ROLLBACK").await.expect("the lock ends");
+    admin
+        .batch_execute("ROLLBACK")
+        .await
+        .expect("the lock ends");
     let mut stderr = String::new();
     x.child
         .stderr

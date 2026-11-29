@@ -12070,11 +12070,7 @@ async fn a_confirmed_segment_gone(w: &World, expiry: Duration) -> (SegmentKey, u
     (key, due)
 }
 
-async fn start_expiring_at(
-    w: &World,
-    expiry: Duration,
-    now: u64,
-) -> Result<Writer, WriterError> {
+async fn start_expiring_at(w: &World, expiry: Duration, now: u64) -> Result<Writer, WriterError> {
     let db = JournalDb::connect(&w.writer_url, "c", LEASE)
         .await
         .expect("the lease is free");
