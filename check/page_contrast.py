@@ -25,9 +25,13 @@ FILLED = [("on-accent", "accent", "primary button"), ("on-accent", "accent-hover
 FILLS = {"accent": "on-accent", "accent-hover": "on-accent", "buy": "on-buy", "buy-hover": "on-buy",
          "sell": "on-sell", "sell-hover": "on-sell", "danger": "on-danger", "danger-hover": "on-danger",
          "success": "on-success"}
-LITERAL = re.compile(r"#[0-9a-fA-F]{3,8}\b|\b(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color|color-mix|light-dark)\(", re.I)
-COLOUR_PROPERTY = re.compile(r"^(?:color|background(?:-color)?|border(?:-(?:top|right|bottom|left|block|inline)(?:-(?:start|end))?)?(?:-color)?|outline(?:-color)?|fill|stroke|"
-                             r"box-shadow|text-shadow|caret-color|accent-color|text-decoration(?:-color)?|column-rule(?:-color)?)$")
+LITERAL = re.compile(r"#[0-9a-fA-F]{3,8}\b|\b(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color|color-mix|light-dark|"
+                     r"(?:repeating-)?(?:linear|radial|conic)-gradient)\(", re.I)
+COLOUR_PROPERTY = re.compile(r"^(?:color|background(?:-color|-image)?|border(?:-(?:top|right|bottom|left|block|inline)(?:-(?:start|end))?)?(?:-color)?|"
+                             r"border-image(?:-source)?|outline(?:-color)?|fill|stroke|stop-color|flood-color|lighting-color|filter|"
+                             r"box-shadow|text-shadow|caret-color|accent-color|scrollbar-color|-webkit-text-fill-color|"
+                             r"-webkit-text-stroke(?:-color)?|text-emphasis(?:-color)?|text-decoration(?:-color)?|column-rule(?:-color)?)$")
+COLOUR_VARS = re.compile(r"var\(--(?:color-[a-z0-9-]+|shadow-[a-z0-9-]+|border-width|focus-width|focus-offset)\)")
 COLOUR_WORDS = {"var", "solid", "dashed", "dotted", "double", "none", "transparent", "currentcolor", "inherit",
                 "initial", "unset", "revert", "inset", "auto", "thin", "medium", "thick", "underline", "px", "rem",
                 "em"}
@@ -47,6 +51,9 @@ def rules(css):
             if j < 0 or css[j] == "}":
                 return j + 1 if j >= 0 else len(css)
             prelude = " ".join(css[i:j].split())
+            if prelude.startswith("@") and ";" in prelude:
+                i += css[i:j].index(";") + 1
+                continue
             if prelude.startswith("@"):
                 i = walk(j + 1, context + (prelude,))
                 continue
@@ -148,6 +155,8 @@ def fills_under_on_colours(found, scheme_tokens):
     for context, selector, decls in found:
         d = dict(decls)
         backs = [v for p, v in decls if p in ("background", "background-color")]
+        if backs and "color" not in d:
+            bad.append(f"{' '.join(context + (selector,))}: sets a background but not the colour of the text on it")
         for value in backs:
             for name in re.findall(r"var\(--color-([a-z0-9-]+)\)", value):
                 on = FILLS.get(name)
@@ -169,13 +178,20 @@ def literals(found):
         where = " ".join(context + (selector,))
         for prop, value in decls:
             if prop.startswith("--"):
-                if (context, selector) not in TOKEN_RULES and LITERAL.search(value):
-                    bad.append(f"{where}: {prop} holds a colour literal outside the token rules: {value}")
+                if (context, selector) in TOKEN_RULES:
+                    continue
+                if prop.startswith("--color-") or prop.startswith("--shadow-"):
+                    bad.append(f"{where}: {prop} is set outside the token rules")
+                elif LITERAL.search(value) or re.search(r"[a-z]", re.sub(r"var\(--[a-z0-9-]+\)|[0-9.]+(?:ms|s|rem|em|px|%)?", "", value.lower())):
+                    bad.append(f"{where}: {prop}: {value} is not a plain length or time outside the token rules")
                 continue
             if LITERAL.search(value):
                 bad.append(f"{where}: {prop}: {value} is a colour literal; use a --color- token")
                 continue
             if COLOUR_PROPERTY.match(prop):
+                others = [v for v in re.findall(r"var\(--[a-z0-9-]+\)", value) if not COLOUR_VARS.fullmatch(v)]
+                if others:
+                    bad.append(f"{where}: {prop}: {value} takes its colour from {others}, not a --color- token")
                 rest = re.sub(r"var\(--[a-z0-9-]+\)", " ", value.lower())
                 words = set(re.findall(r"[a-z][a-z-]*", rest)) - COLOUR_WORDS
                 if words:

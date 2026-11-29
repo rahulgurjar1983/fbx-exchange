@@ -307,6 +307,11 @@ class Run:
     def violated(self, report):
         self.csp.append(report)
 
+    def close(self, ctx):
+        for page in ctx.pages:
+            page.evaluate("0")
+        ctx.close()
+
     def context(self, **options):
         ctx = self.browser.new_context(base_url=BASE, **options)
         ctx.expose_function("fbxCspViolation", self.violated)
@@ -1269,6 +1274,7 @@ def sideways(page):
 
 def sizes_and_reflow(page, where):
     found = []
+    before = page.viewport_size
     for width, height in WIDTHS:
         page.set_viewport_size({"width": width, "height": height})
         found += [f"{where} at {width} px: {c}" for c in small_controls(page)]
@@ -1277,7 +1283,7 @@ def sizes_and_reflow(page, where):
         over = sideways(page)
         if over > 0:
             found.append(f"{where} at {width} px scrolls sideways by {over} px")
-    page.set_viewport_size({"width": WIDTHS[1][0], "height": WIDTHS[1][1]})
+    page.set_viewport_size(before)
     return found
 
 
@@ -1309,7 +1315,7 @@ def focus_ring(run):
         page.goto("/")
         heading(page, "Sign in")
         problems += focus_rings(page, scheme)
-        ctx.close()
+        run.close(ctx)
     if problems:
         fail(f"V1 focus_ring_is_2px_focus_colour_with_2px_offset: {problems}")
     passed("V1 focus_ring_is_2px_focus_colour_with_2px_offset: Tab through Sign in in light and dark; each focused control shows a 2 px solid ring in the focus token's colour, 2 px off its edge")
@@ -1320,13 +1326,13 @@ def reduced_motion(run):
     page.goto("/")
     heading(page, "Sign in")
     motion = page.get_by_role("button", name="Sign in", exact=True).evaluate("(e) => getComputedStyle(e).transitionDuration")
-    ctx.close()
+    run.close(ctx)
     ctx, page = run.context(reduced_motion="reduce")
     page.goto("/")
     heading(page, "Sign in")
     moving = page.evaluate("""() => [...document.querySelectorAll("*")].map((e) => [e.tagName.toLowerCase(), getComputedStyle(e).transitionDuration])
       .filter(([, d]) => d.split(",").some((x) => x.trim() !== "0s"))""")
-    ctx.close()
+    run.close(ctx)
     if motion.split(",")[0].strip() != MOTION_FAST or moving:
         fail(f"V3 reduced_motion_sets_every_transition_to_0s: the Sign in button's transition is {motion!r}, not {MOTION_FAST}; under reduced motion these still move: {moving[:5]}")
     passed(f"V3 reduced_motion_sets_every_transition_to_0s: the Sign in button's transition is {MOTION_FAST} and, under reduced motion, every element's is 0s")
@@ -1341,7 +1347,7 @@ def signed_out_targets(run):
     page.get_by_role("button", name="Create an account").click()
     heading(page, "Sign up")
     problems += sizes_and_reflow(page, "Sign up")
-    ctx.close()
+    run.close(ctx)
     return problems
 
 
@@ -1405,7 +1411,7 @@ def logo_signed_out(run):
         page.get_by_role("button", name="Create an account").click()
         heading(page, "Sign up")
         marks += wordmark(page, f"Sign up, {scheme}")
-        ctx.close()
+        run.close(ctx)
     return marks, icons
 
 

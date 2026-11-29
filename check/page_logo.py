@@ -10,7 +10,8 @@ import page_contrast as pc
 
 NEED = 3.0
 NAME = "FbatchEx"
-REFUSED = {"text", "tspan", "image", "style", "script", "foreignObject", "use", "feImage", "a", "iframe"}
+TAGS = {"svg", "title", "rect", "path"}
+ATTRIBUTES = {"xmlns", "viewBox", "width", "height", "role", "aria-label", "x", "y", "rx", "ry", "fill", "d"}
 VERSIONS = {
     "logo.svg": {"scheme": "light", "background": ("light", "bg"),
                  "parts": [("light", "text"), ("light", "buy"), ("light", "sell"), ("light", "text")]},
@@ -28,6 +29,8 @@ def local(tag):
 
 
 def outlines(name, text):
+    if re.search(r"<\?(?!xml\s)|<!", text):
+        return [f"{name} has a processing instruction, doctype or entity"], None
     try:
         root = ET.fromstring(text)
     except ET.ParseError as e:
@@ -37,16 +40,16 @@ def outlines(name, text):
         bad.append(f"{name}: the root is {local(root.tag)}, not svg")
     for e in root.iter():
         tag = local(e.tag)
-        if tag in REFUSED:
-            bad.append(f"{name}: has a <{tag}> element")
+        if tag not in TAGS:
+            bad.append(f"{name}: has a <{tag}> element; only {sorted(TAGS)} are drawn")
         for attr, value in e.attrib.items():
             a = local(attr)
-            if a == "style" or a.startswith("on"):
-                bad.append(f"{name}: <{tag}> has a {a} attribute")
-            if a == "href" and not value.startswith("#"):
-                bad.append(f"{name}: <{tag}> refers to {value}")
-            if re.search(r"url\(\s*['\"]?(?!#)", value):
+            if a not in ATTRIBUTES:
+                bad.append(f"{name}: <{tag}> has a {a} attribute; only {sorted(ATTRIBUTES)} are allowed")
+            if re.search(r"url\(|https?:|javascript:", value):
                 bad.append(f"{name}: <{tag}> {a} refers outside the file: {value}")
+        if tag in ("rect", "path") and not re.fullmatch(r"#[0-9A-Fa-f]{6}", e.get("fill", "")):
+            bad.append(f"{name}: <{tag}> has fill {e.get('fill')!r}, not a hex colour")
     if root.get("role") != "img" or root.get("aria-label") != NAME:
         bad.append(f"{name}: the svg is not role=img named {NAME}")
     titles = [e.text for e in root.iter() if local(e.tag) == "title"]
@@ -56,7 +59,7 @@ def outlines(name, text):
 
 
 def fills(root):
-    return [e.get("fill") for e in root.iter() if local(e.tag) in ("rect", "path", "circle", "polygon")]
+    return [e.get("fill") for e in root.iter() if local(e.tag) in ("rect", "path")]
 
 
 def colour(scheme_tokens, ref):
