@@ -20,6 +20,7 @@ use fbx_io::{JournalDb, install};
 use fbx_journal::{Body, MAX_JSON_INT, Record, SkipReason};
 use fbx_test_db::Dropped;
 use rand::RngExt;
+use serde_json::{Value, json};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
@@ -1161,17 +1162,400 @@ async fn an_interrupted_exchange_releases_its_lease_and_the_next_starts_at_once(
     released_on("INT").await;
 }
 
+/// One raw answer: its status, its `Retry-After` in whole seconds if it has one, and its JSON
+/// body, or `None` when nothing answers.
+async fn told(addr: SocketAddr, method: &str, path: &str) -> Option<(u16, Option<u64>, Value)> {
+    let mut stream = tokio::net::TcpStream::connect(addr).await.ok()?;
+    stream
+        .write_all(
+            format!(
+                "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+            )
+            .as_bytes(),
+        )
+        .await
+        .ok()?;
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer).await.ok()?;
+    let text = String::from_utf8_lossy(&answer);
+    let status = text.split_whitespace().nth(1)?.parse().ok()?;
+    let (head, body) = text.split_once("\r\n\r\n")?;
+    let retry_after = head.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.eq_ignore_ascii_case("retry-after")
+            .then(|| value.trim().parse().ok())?
+    });
+    Some((
+        status,
+        retry_after,
+        serde_json::from_str(body).unwrap_or(Value::Null),
+    ))
+}
+
+/// Asserts the answers of a process that waits for the lease (plan 1zg C3): `/v1/status` 503
+/// `standby`, `/v1/live` 200 `standby`, and every other route 503 `standby`, not applied, each
+/// 503 with `Retry-After`.
+fn is_standby_refusal((status, retry_after, body): &(u16, Option<u64>, Value)) {
+    assert_eq!(
+        (
+            *status,
+            body["code"].as_str(),
+            body["outcome"].as_str(),
+            retry_after.is_some_and(|s| s >= 1)
+        ),
+        (503, Some("standby"), Some("not_applied"), true),
+        "a standby refuses with 503 standby, not applied, and Retry-After: {status} {retry_after:?} {body}"
+    );
+}
+
+async fn answers_standby(x: &mut Exchange) {
+    let addr = x.addr().await;
+    let mut status = None;
+    for _ in 0..300 {
+        status = told(addr, "GET", "/v1/status").await;
+        if status.is_some() {
+            break;
+        }
+        if let Some(report) = x.died().await {
+            panic!("the standby must wait for the lease, not exit: {report}");
+        }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "polls every 100 ms until the standby answers or dies; 300 polls are the failure bound"
+        )]
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let status = status.expect("the standby answers /v1/status");
+    is_standby_refusal(&status);
+    assert_eq!(status.2["state"], "standby", "{}", status.2);
+    let live = told(addr, "GET", "/v1/live").await.expect("live answers");
+    assert_eq!(
+        (live.0, live.2),
+        (200, json!({"state": "standby"})),
+        "live answers 200 standby"
+    );
+    for (method, path) in [
+        ("GET", "/v1/markets"),
+        ("POST", "/v1/orders"),
+        ("GET", "/v1/backup-position"),
+        ("GET", "/auth/sessions/whoami"),
+    ] {
+        is_standby_refusal(&told(addr, method, path).await.expect("an answer"));
+    }
+}
+
+async fn lease_row(x: &Exchange) -> (i64, String) {
+    let admin = connect(&x.journal_admin()).await;
+    let row = admin
+        .query_one("SELECT epoch, holder FROM lease WHERE id = 1", &[])
+        .await
+        .expect("the lease row");
+    (row.get(0), row.get(1))
+}
+
+impl Exchange {
+    /// Starts a second process on these settings under its own `FBX_HOLDER`; from then on this
+    /// fixture drives the new process, and the first one's child and stdout come back.
+    fn beside(&mut self, holder: &str) -> (Child, Stdout) {
+        self.settings.retain(|(k, _)| k != "FBX_HOLDER");
+        self.settings
+            .push(("FBX_HOLDER".to_owned(), holder.to_owned()));
+        let (child, stdout) = spawn(&self.settings);
+        (
+            std::mem::replace(&mut self.child, child),
+            std::mem::replace(&mut self.stdout, stdout),
+        )
+    }
+
+    async fn serving_after_standby(&mut self) {
+        self.serving_through(&["standby", "records_unavailable", "resuming"])
+            .await;
+    }
+}
+
 #[tokio::test]
-async fn a_killed_exchange_keeps_its_lease_until_the_lease_clock_passes_it() {
-    let mut x = exchange(SYNCED).await;
+async fn a_successor_waits_for_a_killed_writers_lease_and_serves() {
+    let mut x = exchange_with(SYNCED, &[("FBX_HOLDER", "writer-a")]).await;
     x.serving().await;
-    x.child.kill().await.expect("the first process stops");
-    x.respawn();
-    let stderr = x.exit().await;
-    assert!(stderr.contains("held by"), "{stderr}");
+    let (key, _) = made_key(&x, &["create", "--account", "new", "--scope", "trade"]).await;
+    let (status, v) = signed(x.addr().await, &key, 1, ("POST", "/v1/faucet", "")).await;
+    assert_eq!(status, 200, "the first writer credits the account: {v}");
+    let (epoch, holder) = lease_row(&x).await;
+    assert_eq!(holder, "writer-a");
+    let (mut writer, _writer_out) = x.beside("standby-b");
+    answers_standby(&mut x).await;
+    writer.kill().await.expect("the writer is killed");
+    let killed = std::time::Instant::now();
+    answers_standby(&mut x).await;
+    assert_eq!(
+        lease_row(&x).await,
+        (epoch, "writer-a".to_owned()),
+        "the standby does not take a live lease"
+    );
+    x.serving_after_standby().await;
+    let (status, v) = signed(x.addr().await, &key, 2, ("POST", "/v1/orders", ORDER)).await;
+    assert_eq!(status, 200, "the new writer accepts an order: {v}");
+    let waited = killed.elapsed();
+    assert!(
+        waited < fbx_budget::MIN_LEASE.saturating_add(fbx_budget::TAKEOVER_BOUND),
+        "an order is accepted within the lease and TAKEOVER_BOUND of the kill: {waited:?}"
+    );
+    assert_eq!(
+        lease_row(&x).await,
+        (epoch + 1, "standby-b".to_owned()),
+        "the standby took the next epoch"
+    );
+}
+
+#[tokio::test]
+async fn a_standby_answers_standby_on_every_listener() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let setup = verifier_setup(dir.path());
+    let overrides: Vec<(&str, &str)> = setup
+        .settings
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect();
+    let mut x = exchange_with(SYNCED, &overrides).await;
+    x.serving().await;
+    let (_writer, _writer_out) = x.beside("standby-b");
+    answers_standby(&mut x).await;
+    let at = internal_listeners(&mut x).await;
+    for (client, port, route) in [
+        (
+            &setup.custody_client,
+            at.custody.port(),
+            "/internal/v1/lease",
+        ),
+        (
+            &setup.operator_client,
+            at.operator.port(),
+            "/operator/v1/house_address",
+        ),
+        (
+            &setup.verifier_client,
+            at.verifier.port(),
+            "/internal/v1/verified_run",
+        ),
+    ] {
+        for (method, path, want) in [
+            ("GET", "/v1/status", 503),
+            ("GET", "/v1/live", 200),
+            ("POST", route, 503),
+        ] {
+            let url = internal_url(port, path);
+            let request = if method == "POST" {
+                client
+                    .post(&url)
+                    .header("content-type", "application/json")
+                    .body("{}")
+            } else {
+                client.get(&url)
+            };
+            let answer = request.send().await.expect("the internal listener answers");
+            let status = answer.status().as_u16();
+            let retry_after = answer
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.parse::<u64>().ok());
+            let body: Value =
+                serde_json::from_str(&answer.text().await.expect("a body")).expect("a JSON body");
+            assert_eq!(status, want, "{method} {path} on {port}: {body}");
+            if want == 503 {
+                is_standby_refusal(&(status, retry_after, body.clone()));
+            }
+            if path.starts_with("/v1/") {
+                assert_eq!(body["state"], "standby", "{path} on {port}: {body}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_standby_survives_dead_connections() {
+    let mut x = exchange_with(SYNCED, &[("FBX_HOLDER", "writer-a")]).await;
+    x.serving().await;
+    let (epoch, _) = lease_row(&x).await;
+    let (_writer, _writer_out) = x.beside("standby-b");
+    answers_standby(&mut x).await;
+    for url in [x.journal_admin(), setting(&x, "FBX_KEYS_URL")] {
+        let admin = connect(&url).await;
+        admin
+            .execute(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
+                 WHERE datname = current_database() AND pid <> pg_backend_pid()",
+                &[],
+            )
+            .await
+            .expect("every other session of the database is ended");
+    }
+    answers_standby(&mut x).await;
     fbx_test_db::advance_lease_clock(&x.journal_admin(), LEASE_GONE).await;
-    x.respawn();
-    x.serving_after_a_killed_writer().await;
+    x.serving_after_standby().await;
+    assert_eq!(
+        lease_row(&x).await,
+        (epoch + 1, "standby-b".to_owned()),
+        "the standby reconnected and took the lease"
+    );
+}
+
+#[tokio::test]
+async fn a_standby_reruns_its_checks_after_the_take() {
+    let mut x = exchange_with(SYNCED, &[("FBX_HOLDER", "writer-a")]).await;
+    x.serving().await;
+    let (mut writer, _writer_out) = x.beside("standby-b");
+    answers_standby(&mut x).await;
+    writer.kill().await.expect("the writer is killed");
+    let admin = connect(&x.journal_admin()).await;
+    admin
+        .execute(
+            "UPDATE archive_walk SET breach_first = 1, \
+             breach_generation = decode(repeat('00', 16), 'hex'), \
+             breach = 'segment 1 differs from the bucket' WHERE id = 1",
+            &[],
+        )
+        .await
+        .expect("a breach row written while the standby waits");
+    fbx_test_db::advance_lease_clock(&x.journal_admin(), LEASE_GONE).await;
+    let stderr = x.exit().await;
+    assert!(
+        stderr.contains("segment 1 differs from the bucket"),
+        "the take refuses on the breach recorded while the standby waited: {stderr}"
+    );
+}
+
+#[tokio::test]
+async fn an_old_writer_is_fenced_at_commit() {
+    let tag: u64 = rand::rng().random();
+    let (journal_admin, journal_db) = database(tag, "journal").await;
+    let mut admin = connect(&journal_admin).await;
+    let role = format!("fbx_writer_{tag:016x}");
+    let password = format!("pw{tag:016x}");
+    install(&mut admin, &role, &password)
+        .await
+        .expect("install");
+    let journal_url = with_role(&journal_admin, &role, &password);
+    let mut old = JournalDb::connect_with(
+        &journal_url,
+        "old-a",
+        fbx_budget::MIN_LEASE,
+        fbx_io::JournalBounds::patient(),
+    )
+    .await
+    .expect("the old writer takes the lease, with no transaction bound that ends its hold first");
+    let first = old.epoch();
+    let bucket = bucket(tag).await;
+    let dir = tempfile::tempdir().expect("a directory");
+    let mut x = exchange_on(
+        SYNCED,
+        (journal_url.clone(), role),
+        bucket,
+        (tag, journal_db),
+        dir,
+        (&[("FBX_HOLDER", "standby-b")], &[]),
+    )
+    .await;
+    answers_standby(&mut x).await;
+    let held = old
+        .renewal_held_for_test()
+        .await
+        .expect("the old writer's renewal is held open");
+    fbx_test_db::advance_lease_clock(&journal_admin, LEASE_GONE).await;
+    x.serving_after_standby().await;
+    assert_eq!(lease_row(&x).await, (first + 1, "standby-b".to_owned()));
+    held.commit()
+        .await
+        .expect_err("the old writer's transaction, held across the takeover, does not commit");
+    assert_eq!(
+        lease_row(&x).await,
+        (first + 1, "standby-b".to_owned()),
+        "the held renewal changed nothing"
+    );
+    x.child.kill().await.expect("the second writer is killed");
+    fbx_test_db::advance_lease_clock(&journal_admin, LEASE_GONE).await;
+    let mut stale = JournalDb::connect(&journal_url, "old-c", fbx_budget::MIN_LEASE)
+        .await
+        .expect("a third writer takes the lease");
+    assert_eq!(stale.epoch(), first + 2);
+    stale
+        .renew()
+        .await
+        .expect("its lease check passes before the take");
+    let (_killed, _killed_out) = x.beside("standby-d");
+    answers_standby(&mut x).await;
+    fbx_test_db::advance_lease_clock(&journal_admin, LEASE_GONE).await;
+    x.serving_after_standby().await;
+    let refused = stale.renew().await.expect_err("a write after the take");
+    assert!(refused.is_fenced(), "refused FB002: {refused}");
+    assert_eq!(
+        lease_row(&x).await,
+        (first + 3, "standby-d".to_owned()),
+        "each take is the next epoch, by its own holder"
+    );
+}
+
+/// The measurement C4m of plan 1zg (section 5.5): over plan 1j's old journal, the time from the
+/// standby's take to an order accepted on its own listener. It prints the number; the failure
+/// bound is `TAKEOVER_BOUND`.
+#[tokio::test]
+async fn a_takeover_over_an_old_journal_accepts_an_order_within_the_takeover_bound() {
+    let tag: u64 = rand::rng().random();
+    let (journal_admin, journal_db) = database(tag, "journal").await;
+    let mut admin = connect(&journal_admin).await;
+    let role = format!("fbx_writer_{tag:016x}");
+    let password = format!("pw{tag:016x}");
+    install(&mut admin, &role, &password)
+        .await
+        .expect("install");
+    let journal_url = with_role(&journal_admin, &role, &password);
+    let bucket = bucket(tag).await;
+    old_journal(&journal_url, &bucket, OLD_JOURNAL_SEGMENTS).await;
+    let dir = tempfile::tempdir().expect("a directory");
+    let mut x = exchange_on(
+        SYNCED,
+        (journal_url, role),
+        bucket,
+        (tag, journal_db),
+        dir,
+        (&[("FBX_HOLDER", "writer-a")], &[]),
+    )
+    .await;
+    first_markets_200(&mut x, std::time::Instant::now()).await;
+    let (key, _) = made_key(&x, &["create", "--account", "new", "--scope", "trade"]).await;
+    let (status, v) = signed(x.addr().await, &key, 1, ("POST", "/v1/faucet", "")).await;
+    assert_eq!(status, 200, "the first writer credits the account: {v}");
+    let (epoch, _) = lease_row(&x).await;
+    let (mut writer, _writer_out) = x.beside("standby-b");
+    answers_standby(&mut x).await;
+    writer.kill().await.expect("the writer is killed");
+    fbx_test_db::advance_lease_clock(&journal_admin, LEASE_GONE).await;
+    let mut taken = None;
+    for _ in 0..1_000 {
+        if lease_row(&x).await.0 > epoch {
+            taken = Some(std::time::Instant::now());
+            break;
+        }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "reads the lease row a tick at a time until the standby takes it"
+        )]
+        tokio::time::sleep(fbx_budget::TICK).await;
+    }
+    let taken = taken.expect("the standby takes the lease");
+    x.serving_after_standby().await;
+    let (status, v) = signed(x.addr().await, &key, 2, ("POST", "/v1/orders", ORDER)).await;
+    let took = taken.elapsed();
+    assert_eq!(status, 200, "the new writer accepts an order: {v}");
+    println!(
+        "C4m: the take to an order accepted took {} ms over {OLD_JOURNAL_SEGMENTS} segments",
+        took.as_millis()
+    );
+    assert!(
+        took < fbx_budget::TAKEOVER_BOUND,
+        "the take to an order accepted is within TAKEOVER_BOUND ({} s): {took:?}",
+        fbx_budget::TAKEOVER_BOUND.as_secs()
+    );
 }
 
 #[tokio::test]
