@@ -1850,8 +1850,9 @@ async fn pilot_stand_in() -> (String, std::sync::Arc<PilotStandIn>) {
 }
 
 /// A production standby on the pilot's buckets, whose answers come from `endpoint`, while a
-/// test-side writer `writer-a` holds the lease; answers it with that writer.
-async fn pilot_standby(endpoint: &str) -> (Exchange, JournalDb) {
+/// test-side writer `writer-a` holds the lease, with the `more` settings; answers it with that
+/// writer.
+async fn pilot_standby(endpoint: &str, more: &[(&str, &str)]) -> (Exchange, JournalDb) {
     let tag: u64 = rand::rng().random();
     let (journal_admin, journal_db) = database(tag, "journal").await;
     let mut admin = connect(&journal_admin).await;
@@ -1877,6 +1878,7 @@ async fn pilot_standby(endpoint: &str) -> (Exchange, JournalDb) {
         ("FBX_HOLDER", "standby-b"),
         ("FBX_TEST_PILOT_S3_ENDPOINT", endpoint),
     ]);
+    overrides.extend(more);
     let dir = tempfile::tempdir().expect("a directory");
     let x = exchange_on(
         SYNCED,
@@ -1921,7 +1923,7 @@ async fn a_standby_asks_each_pilot_bucket_check_again_after_the_take() {
         ),
     ] {
         let (endpoint, stand_in) = pilot_stand_in().await;
-        let (mut x, holder) = pilot_standby(&endpoint).await;
+        let (mut x, holder) = pilot_standby(&endpoint, &[]).await;
         let epoch = holder.epoch();
         answers_standby(&mut x).await;
         let before = stand_in.calls.lock().expect("the log").clone();
@@ -1988,6 +1990,135 @@ async fn a_standby_asks_each_pilot_bucket_check_again_after_the_take() {
             "{change:?}: a start refused before the lease takes none"
         );
     }
+}
+
+/// A pilot standby, as [`pilot_standby`], held at the test stop points `points` (FIFOs made in
+/// `fifos`), whose primary bucket refuses its owner once the standby waits; then the lease
+/// clock passes the writer's lease, so the standby takes it. Answers the standby, the epoch
+/// before the take and the stand-in.
+async fn pilot_refusal_at_the_take(
+    fifos: &Path,
+    points: &[&str],
+) -> (Exchange, i64, std::sync::Arc<PilotStandIn>) {
+    let (endpoint, stand_in) = pilot_stand_in().await;
+    let mut pause = Vec::new();
+    for point in points {
+        let fifo = fifos.join(point);
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .expect("mkfifo")
+                .success()
+        );
+        pause.push(format!("{point}:{}", fifo.display()));
+    }
+    let pause = pause.join(",");
+    let paused = [("FBX_TEST_PAUSE", pause.as_str())];
+    let more: &[(&str, &str)] = if points.is_empty() { &[] } else { &paused };
+    let (mut x, holder) = pilot_standby(&endpoint, more).await;
+    let epoch = holder.epoch();
+    answers_standby(&mut x).await;
+    *stand_in.change.lock().expect("the answer") = PilotChange::PrimaryOwner;
+    drop(holder);
+    fbx_test_db::advance_lease_clock(&x.journal_admin(), LEASE_GONE).await;
+    (x, epoch, stand_in)
+}
+
+/// The lease row's epoch and holder, and whether it was released (`expires_at` `-infinity`).
+async fn lease_released(x: &Exchange) -> ((i64, String), bool) {
+    let released: bool = connect(&x.journal_admin())
+        .await
+        .query_one(
+            "SELECT expires_at = '-infinity' FROM lease WHERE id = 1",
+            &[],
+        )
+        .await
+        .expect("the lease row")
+        .get(0);
+    (lease_row(x).await, released)
+}
+
+#[tokio::test]
+async fn an_archive_refusal_releases_the_lease_only_within_the_bound() {
+    let bound = fbx_budget::TAKEOVER_CONNECT_BOUND;
+    let at_the_bound = |ended: Duration| {
+        ended >= bound.saturating_sub(bound / 4) && ended < bound.saturating_add(bound / 4)
+    };
+    let refusal = "after the take: bucket fbx-pilot-primary: ";
+    let first_call = pilot_calls()[..1].to_vec();
+
+    let fifos = tempfile::tempdir().expect("a directory");
+    let (mut x, epoch, stand_in) = pilot_refusal_at_the_take(fifos.path(), &["take_connect"]).await;
+    let before = stand_in.calls.lock().expect("the log").len();
+    let _connections_held =
+        holding(&fifos.path().join("take_connect"), fbx_budget::MIN_LEASE).await;
+    let taken = std::time::Instant::now();
+    let stderr = x.exit().await;
+    let ended = taken.elapsed();
+    assert_eq!(
+        stand_in.calls.lock().expect("the log")[before..].to_vec(),
+        first_call,
+        "(a) the archive check refused at its first call after the take, before the deadline"
+    );
+    assert!(
+        stderr.contains(&format!(
+            "FBX_JOURNAL_URL and FBX_KEYS_URL: not done within {} ms of the take",
+            bound.as_millis()
+        )) && !stderr.contains(refusal),
+        "(a) a refusal whose sibling step runs past the deadline ends the start as late: {stderr}"
+    );
+    assert!(
+        at_the_bound(ended),
+        "(a) the process exits at the deadline: {ended:?}"
+    );
+    assert_eq!(
+        lease_released(&x).await,
+        ((epoch + 1, "standby-b".to_owned()), false),
+        "(a) no release is sent after the deadline; the lease is left to lapse"
+    );
+
+    let (mut x, epoch, _stand_in) = pilot_refusal_at_the_take(fifos.path(), &[]).await;
+    let stderr = x.exit().await;
+    assert!(
+        stderr.contains(refusal),
+        "(b) the refusal ends the start: {stderr}"
+    );
+    assert_eq!(
+        lease_released(&x).await,
+        ((epoch + 1, "standby-b".to_owned()), true),
+        "(b) a refusal reached within the deadline releases the lease"
+    );
+    let next = JournalDb::connect(&x.journal_url, "writer-c", fbx_budget::MIN_LEASE)
+        .await
+        .expect("(b) another process takes the released lease at once, with no lease clock moved");
+    assert_eq!(next.epoch(), epoch + 2);
+    drop(next);
+
+    let fifos = tempfile::tempdir().expect("a directory");
+    let (mut x, epoch, _stand_in) =
+        pilot_refusal_at_the_take(fifos.path(), &["take_connect", "take_release"]).await;
+    drop(holding(&fifos.path().join("take_connect"), fbx_budget::MIN_LEASE).await);
+    let taken = std::time::Instant::now();
+    let _release_held = holding(&fifos.path().join("take_release"), bound).await;
+    let stderr = x.exit().await;
+    let ended = taken.elapsed();
+    assert!(
+        stderr.contains(&format!(
+            "the lease release: not done within {} ms of the take",
+            bound.as_millis()
+        )),
+        "(c) a release still running at the deadline is dropped: {stderr}"
+    );
+    assert!(
+        at_the_bound(ended),
+        "(c) the process exits at the deadline: {ended:?}"
+    );
+    assert_eq!(
+        lease_released(&x).await,
+        ((epoch + 1, "standby-b".to_owned()), false),
+        "(c) the held release never ran; the lease is left to lapse"
+    );
 }
 
 #[tokio::test]
