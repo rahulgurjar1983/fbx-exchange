@@ -111,10 +111,13 @@ In `deploy/aws/terraform/pilot` (the stack that owns the exchange instance, its 
 - **F10.** `selfservice.methods.code.config.lifespan: 45m` in `kratos.pilot.yml.j2`. Kratos's
   default for the code is 1h (S10), independent of the flow's `lifespan: 45m`, which explains the
   60 minutes measured.
-- **The `two_step_registration` warning.** Kratos v26 adds an internal step of that name to every
-  registration and then looks it up among the configured hooks; it is not in our file and cannot be
-  put there (it is not a hook type the schema accepts). Not a one-line fix; it is upstream noise
-  and harmless. Left as is.
+- **The `two_step_registration` warning.** The pinned Kratos (v26.2.0) logs, on the pilot file in
+  check 2.6's run, `{"hook":"two_step_registration","for":"","msg":"A configuration for a
+  non-existing hook was found and will be ignored."}` twice. Neither `kratos.pilot.yml.j2` nor
+  `deploy/kratos/kratos.yml` names that hook (`grep -c two_step` gives 0 for both), so Kratos adds
+  the name itself for its default two-step registration and then finds no hook for it. No line of
+  ours causes it, so no one-line fix exists; it is harmless and left as is. (`The config has no
+  version` is a separate warning; `version: v26.2.0` silences it, spiked, but it is out of scope.)
 
 ## 4. Checks (each fails without its code)
 
@@ -124,10 +127,13 @@ In `deploy/aws/terraform/pilot` (the stack that owns the exchange instance, its 
 | L.2 | `front_log_file_is_0640_and_rolls_within_its_bound`: the file's mode, and the adapted writer's `roll_size_mb 20`, `roll_keep 30`, `roll_keep_days 30` | same |
 | L.3 | `front_does_not_advertise_http3`: no `alt-svc` on HTTPS answers | same |
 | L.4 | `the_host_keeps_the_front_log_outside_the_container`: the merged stack mounts `/opt/fbx/caddy/log` at `/var/log/fbx-front` read-write; the play makes it `65532 0750` | same |
-| 1.8 | `pilot_every_service_logs_to_the_host_journal`: every service of the merged model (all profiles) has the `journald` driver and the name tag | `check/pilot_compose.py` |
+| 1.8 | `pilot_every_service_logs_to_the_host_journal`: every service the merged pilot stack runs (both phases) has the `journald` driver and the name tag | `check/pilot_compose.py` |
 | 1.9 | `pilot_journal_is_persistent_and_bounded`: the drop-in's exact settings, shipped by `pilot-common.yml` with a journald restart handler in `pilot.yml` and `verifier.yml` | same |
+| 3.10 | `journal_is_bounded_and_keeps_a_container_log_after_a_recreate`: on a Debian 13 systemd stand-in the play's journald tasks restart journald, which reports a persistent journal with `max 1.0G`; a container run twice under one name with the stack's logging flags, removed each time, leaves both lines in `journalctl CONTAINER_NAME=` | `check/pilot_play.py` |
 | 2.6 | `pilot_kratos_code_lives_as_long_as_the_flow`: real Kratos on SQLite, a registration; the stored code's `expires_at - issued_at` equals the flow's 45 minutes | `check/pilot_front.py` |
 | tf | `exchange_down_alarm_pages`, `exchange_status_checks_page`, `certification_has_no_replication_alarm`, existing replication runs on `[0]` | `deploy/aws/terraform/pilot/tests/records.tftest.hcl` |
+| graph | the health check takes the Elastic IP, the down alarm the check, both status alarms the instance, all three the alerts topic's policy | `check/pilot_deploy.sh` |
+| T.6 | the certification plan check lets exactly the three custody alarms be deleted in an apply plan; any other delete, a replacement, or a foreign alarm at that address is still refused | `check/pilot_cert_plan_selftest.py` |
 | tf | `custody_alarms_wait_for_the_custody_service` and the existing alarm runs with `custody_service = true` | `deploy/pilot-cert/terraform/tests/cert.tftest.hcl` |
 
 Wrong builds kept as proof: a cookie logged (`request delete` removed), a service without a log
@@ -145,7 +151,10 @@ bound, an alarm left with no data source (replication alarms without the phase c
 | `fbx-pilot-cert-cert-expiry` | same | same | same |
 | `fbx-pilot-cert-unlock` | same | same | same |
 
-`moved` blocks keep the production and custody alarms' history when the count is on.
+`moved` blocks keep the production and custody alarms' history when the count is on. The
+certification apply goes through `deploy/pilot-cert/tf.sh`, whose plan check refuses every delete;
+it now lets these three alarms (and nothing else) be deleted, still only when the prior object is
+the module's own.
 
 ## 6. Cost a month (us-east-1)
 
