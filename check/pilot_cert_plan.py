@@ -44,6 +44,7 @@ ADDRESSES = {
     "aws_cloudwatch_metric_alarm.cert_expiry[0]",
     "aws_cloudwatch_metric_alarm.unlock[0]",
 }
+MOVES = {f"aws_cloudwatch_metric_alarm.{a}": f"aws_cloudwatch_metric_alarm.{a}[0]" for a in ("health", "cert_expiry", "unlock")}
 RETIRABLE = {f"aws_cloudwatch_metric_alarm.{a}{i}" for a in ("health", "cert_expiry", "unlock") for i in ("", "[0]")}
 OURS = {"fbx-env": "pilot", "fbx-part": "cert-custody"}
 ROLE = "fbx-pilot-cert-custody"
@@ -91,11 +92,13 @@ def state_id(plan, address):
     return None
 
 
-def prior_id(plan, address, before):
+def prior_id(plan, address, before, previous=None):
     if not isinstance(before, dict):
         return None, None
     found = before.get("id")
     held = state_values(plan, address)
+    if held is None and previous is not None:
+        held = state_values(plan, previous)
     if not isinstance(found, str) or not found or held is None or not isinstance(held.get("id"), str) or not held["id"]:
         return None, None
     return found, held["id"]
@@ -152,18 +155,25 @@ def problems(plan, destroy):
             found.append(f"{r.get('address', '?')} reads {', '.join(hits)}")
     managed = [c for c in changes if c.get("mode") == "managed"]
     first = first_apply(plan)
-    acting = []
+    acting, moves = [], []
     for c in managed:
         address = c.get("address", "?")
         actions = c.get("change", {}).get("actions", [])
+        previous = c.get("previous_address")
         if address not in ADDRESSES:
             found.append(f"{address} is not one of this module's listed resources")
+        if previous is not None and previous != address:
+            if MOVES.get(previous) != address:
+                found.append(f"{address} moved from {previous}, which is not one of this module's moves")
+                previous = None
+            else:
+                moves.append(f"{previous} -> {address}")
         if actions == ["no-op"]:
             continue
         acting.append(c)
         if "update" in actions or "delete" in actions:
             prior = c.get("change", {}).get("before")
-            seen, held = prior_id(plan, address, prior)
+            seen, held = prior_id(plan, address, prior, previous)
             if seen is None:
                 found.append(f"{address}'s prior identity is unknown (no id in its prior object, or none this state holds at that address), so it may not be updated or deleted")
             elif seen != held:
@@ -177,9 +187,9 @@ def problems(plan, destroy):
             found.append(f"{address} would be deleted ({'/'.join(actions)})")
         elif first and actions != ["create"]:
             found.append(f"{address} would {'/'.join(actions)} on a first apply, which may only create")
-    if not acting:
+    if not acting and not moves:
         found.append("the plan changes no resource")
-    return found, acting, first
+    return found, acting, first, sorted(moves)
 
 
 def main():
@@ -195,13 +205,13 @@ def main():
         sys.exit(f"FAIL: the plan cannot be read: {e}")
     if not isinstance(plan, dict):
         sys.exit("FAIL: the plan is not a JSON object")
-    found, acting, first = problems(plan, destroy)
+    found, acting, first, moves = problems(plan, destroy)
     for p in found:
         print(f"FAIL: {p}")
     if found:
         sys.exit(1)
     kind = "destroy" if destroy else ("first apply" if first else "apply")
-    print(f"PASS: the {kind} plan is account {PILOT_ACCOUNT}'s alone, names no mainnet instance, volume, group, VPC, subnet, role or profile, and touches only this module's listed resources; {len(acting)} to change")
+    print(f"PASS: the {kind} plan is account {PILOT_ACCOUNT}'s alone, names no mainnet instance, volume, group, VPC, subnet, role or profile, and touches only this module's listed resources; {len(acting)} to change{'; moved: ' + ', '.join(moves) if moves else ''}")
 
 
 if __name__ == "__main__":
