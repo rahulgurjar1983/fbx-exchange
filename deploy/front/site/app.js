@@ -329,8 +329,10 @@
         const b = band();
         if (b) return `${REJECTS.collar}; ${edge(side, b)}`;
       } else if (code === "funds") {
+        const mine = s;
         const r = await request("GET", "/v1/balance");
-        if (r.status === 200 && r.data) s.balance = r.data;
+        if (s !== mine) return refusals.order(code);
+        if (r.status === 200 && r.data) mine.balance = r.data;
         const most = mostLots(side, ticks);
         if (most !== null) return `${REJECTS.funds}; ${fundsWords(side, ticks, most)}`;
       }
