@@ -206,12 +206,15 @@ def variants(path, name):
     return names
 
 
+DOWN_ARM = re.compile(r'=>\s*(?:\{\s*)?return Self::down\(Unavailable::\w+, "([a-z_]+)"\)(?:;\s*\})?,?')
+
+
 def arms(path, start, arm):
     text = path.read_text()
     found = re.search(start, text, re.S)
     if not found:
         fail(f"{path.relative_to(ROOT)} has no {start!r}")
-    body = found.group(1)
+    body = DOWN_ARM.sub(r'=> (StatusCode::SERVICE_UNAVAILABLE, "\1"),', found.group(1))
     if re.search(r"=>\s*[^\s(\"]", body) or "_ =>" in body:
         fail(f"{path.relative_to(ROOT)} maps a code other than as a plain string arm in {start!r}")
     return dict(re.findall(arm, body))
