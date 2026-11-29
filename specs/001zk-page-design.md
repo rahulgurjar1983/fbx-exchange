@@ -639,7 +639,11 @@ the PNGs are generated files, so they are not kept in git, and rendering them at
 renderer in the front image's build, a new build step this slice does not add. Slice 2 ships
 the SVG icon alone (`<link rel="icon" type="image/svg+xml">`), and L5 draws it at 16, 32 and
 180 px in the browser. The PNG and touch icon wait for an owner decision (open decision 3). The wordmark is `role="img"` with the accessible name "FbatchEx"; the page title becomes
-"FbatchEx". Checks: slice 2 (L1-L5).
+"FbatchEx". In the page's header it is drawn inline as `<svg>` with `logo.svg`'s viewBox and
+outlines, its parts filled from `app.css` by the `text`, `buy` and `sell` tokens, never as an
+`<img>`: the second factor screen's check refuses any `img` element (`main_flow`,
+`check/page_e2e/browser.py`), and token fills follow the device scheme and a later
+`data-theme` choice with no second copy (L1 and L2 compare the two). Checks: slice 2 (L1-L5).
 
 ## 16. The market panel
 
