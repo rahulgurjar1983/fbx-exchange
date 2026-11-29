@@ -27,7 +27,7 @@ use fbx_server::{
     Landing, Markets, Reason, Request, Resume, SNAPSHOT_FORMAT, Watch, WithdrawalState, Writer,
     WriterError,
 };
-use fbx_test_db::{Dropped, advance_lease_clock};
+use fbx_test_db::{Dropped, advance_lease_clock, hold_lease_clock};
 use rand::Rng;
 use tokio_postgres::{Client, NoTls};
 
@@ -15205,6 +15205,7 @@ async fn note_walk_allowed(w: &World, allowed: bool) {
 async fn a_database_error_recording_a_clean_walk_page_keeps_trading_and_the_walk_retries() {
     let w = world().await;
     let mut writer = archived_segments(&w, 5).await;
+    hold_lease_clock(&w.admin_url).await;
     let reader = reader(&w).await;
     let page = Archiver::walk_page(
         &reader,
@@ -15342,6 +15343,7 @@ async fn a_transient_error_recording_a_clean_walk_page_is_retried_and_a_permanen
 async fn a_breach_the_writer_cannot_record_stops_it_saying_so() {
     let w = world().await;
     let mut writer = archived_segments(&w, 5).await;
+    hold_lease_clock(&w.admin_url).await;
     let key = segment_key(&w, 1).await;
     test_s3()
         .delete_object()
@@ -15371,6 +15373,10 @@ async fn a_breach_the_writer_cannot_record_stops_it_saying_so() {
     assert!(
         said.contains(&key.to_string()) && said.contains("could not be recorded"),
         "the stop names the key and says the breach is not recorded: {said}"
+    );
+    assert!(
+        said.contains("(42501)"),
+        "the breach is not recorded for the revoked grant, not a lost lease: {said}"
     );
     assert!(writer.is_stopped());
     assert_eq!(reader.walk_mark().await.expect("the mark").breach, None);
