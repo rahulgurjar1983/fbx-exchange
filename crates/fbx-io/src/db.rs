@@ -198,6 +198,7 @@ pub struct JournalDb {
     epoch: i64,
     ttl_ms: i64,
     renewed: Instant,
+    asked: Instant,
     acquired: Instant,
     trace: Option<Trace>,
     segment_body_max: usize,
@@ -230,6 +231,33 @@ impl JournalDb {
         holder: &str,
         ttl: Duration,
         bounds: JournalBounds,
+    ) -> Result<Self, IoError> {
+        Self::connect_after(url, holder, ttl, bounds, async { Ok(()) }).await
+    }
+
+    /// [`JournalDb::connect`] that waits on `acquired` once the lease is acquired and before the
+    /// session's next statement is sent, so a test can hold the connect there (plan 1zg C2h).
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`IoError::is_unavailable`] if `acquired` fails; otherwise as
+    /// [`JournalDb::connect`].
+    #[cfg(feature = "test-util")]
+    pub async fn connect_held_for_test(
+        url: &str,
+        holder: &str,
+        ttl: Duration,
+        acquired: impl Future<Output = Result<(), String>>,
+    ) -> Result<Self, IoError> {
+        Self::connect_after(url, holder, ttl, JournalBounds::PRODUCTION, acquired).await
+    }
+
+    async fn connect_after(
+        url: &str,
+        holder: &str,
+        ttl: Duration,
+        bounds: JournalBounds,
+        after_acquisition: impl Future<Output = Result<(), String>>,
     ) -> Result<Self, IoError> {
         bounds.check()?;
         let (client, connection) = tokio_postgres::connect(url, NoTls).await?;
@@ -273,6 +301,7 @@ impl JournalDb {
             failed = end_blockers => return Err(failed),
         };
         let acquired = Instant::now();
+        after_acquisition.await.map_err(IoError::unavailable)?;
         client
             .batch_execute(&format!(
                 "SET transaction_timeout = '{}'",
@@ -284,6 +313,7 @@ impl JournalDb {
             epoch,
             ttl_ms,
             renewed: asked,
+            asked,
             acquired,
             trace: None,
             segment_body_max: Self::default_segment_body_max(),
@@ -348,6 +378,14 @@ impl JournalDb {
     pub fn traced(mut self, trace: Trace) -> Self {
         self.trace = Some(trace);
         self
+    }
+
+    /// The moment just before the statement that took the lease was sent: the lease cannot have
+    /// been acquired earlier, so a bound measured from it never overstates the time left (plan
+    /// 1zg section 5.1).
+    #[must_use]
+    pub const fn lease_asked(&self) -> Instant {
+        self.asked
     }
 
     /// Time elapsed since this writer acquired its lease.

@@ -1355,12 +1355,16 @@ async fn checked_before_the_lease(
 /// refused password or a missing schema, ends the start. `seen` keeps the holder the last
 /// `FB001` named, for the takeover line.
 async fn try_lease(s: &Settings, seen: &mut Option<String>) -> Result<Option<JournalDb>, String> {
-    match tokio::time::timeout(
-        LEASE_CONNECT_TIMEOUT,
-        JournalDb::connect(&s.journal_url, &s.holder, s.lease),
-    )
-    .await
-    {
+    #[cfg(feature = "test-util")]
+    let taking = JournalDb::connect_held_for_test(
+        &s.journal_url,
+        &s.holder,
+        s.lease,
+        pause_for_test("take_acquired"),
+    );
+    #[cfg(not(feature = "test-util"))]
+    let taking = JournalDb::connect(&s.journal_url, &s.holder, s.lease);
+    match tokio::time::timeout(LEASE_CONNECT_TIMEOUT, taking).await {
         Ok(Ok(db)) => Ok(Some(db)),
         Ok(Err(e)) if e.is_held() => {
             *seen = e.held_by().map(str::to_owned);
@@ -1377,14 +1381,16 @@ async fn try_lease(s: &Settings, seen: &mut Option<String>) -> Result<Option<Jou
 /// again every [`fbx_budget::ACQUIRE_POLL`] until the lease is free. At the take the listeners
 /// stop answering; requests then wait in the sockets' queues until the writer serves them.
 /// Answers the leased journal and the deadline of every step after the take:
-/// `TAKEOVER_CONNECT_BOUND` from the moment the lease was acquired.
+/// `TAKEOVER_CONNECT_BOUND` from [`JournalDb::lease_asked`], the moment just before the lease
+/// was asked for, so the connect's own statements after the acquisition count against it.
 async fn standby(
     s: &Settings,
     bound: &[listeners::Bound],
 ) -> Result<(JournalDb, tokio::time::Instant), StartEnded> {
     let mut seen = None;
     if let Some(db) = try_lease(s, &mut seen).await? {
-        return Ok((db, tokio::time::Instant::now() + TAKEOVER_CONNECT_TIMEOUT));
+        let deadline = take_deadline(&db);
+        return Ok((db, deadline));
     }
     eprintln!("standby: holder {} waits for the writer lease", s.holder);
     let waited = tokio::time::Instant::now();
@@ -1407,10 +1413,8 @@ async fn standby(
             )]
             tokio::time::sleep(fbx_budget::ACQUIRE_POLL).await;
             if let Some(db) = try_lease(s, &mut seen).await? {
-                return Ok::<_, String>((
-                    db,
-                    tokio::time::Instant::now() + TAKEOVER_CONNECT_TIMEOUT,
-                ));
+                let deadline = take_deadline(&db);
+                return Ok::<_, String>((db, deadline));
             }
         }
     };
@@ -1432,6 +1436,14 @@ async fn standby(
         waited.elapsed().as_millis()
     );
     Ok((db, deadline))
+}
+
+/// The deadline of the steps after the take: `TAKEOVER_CONNECT_BOUND` from the moment just
+/// before the lease was asked for. The lease cannot have been acquired earlier, so the deadline
+/// never overstates the time left; the database's own acquisition time is read on another clock
+/// and could (plan 1zg section 5.1).
+fn take_deadline(db: &JournalDb) -> tokio::time::Instant {
+    db.lease_asked() + TAKEOVER_CONNECT_TIMEOUT
 }
 
 /// Why a start ended after it asked for the writer lease (plan 1zg section 5.1).
