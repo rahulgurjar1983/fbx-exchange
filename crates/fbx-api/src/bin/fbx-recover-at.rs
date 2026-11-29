@@ -692,6 +692,20 @@ async fn still_one_database(
     Ok(())
 }
 
+/// Refuses, before anything changes, a journal whose `archive_walk` row names a breach (plan 1j
+/// hardening item 1): a recovery keeps the breach, so every start would refuse after it.
+async fn no_recorded_breach(db: &JournalDb) -> Result<(), Failure> {
+    match db.walk_mark().await.map_err(|e| storage(&e))?.breach {
+        None => Ok(()),
+        Some(breach) => Err(refused(format!(
+            "a walk recorded a breach at segment {}: {}; a recovery would keep it and every start \
+             would refuse, so nothing is changed: follow \"A recorded archive breach\" in \
+             docs/pilot-runbook.md",
+            breach.key, breach.why
+        ))),
+    }
+}
+
 async fn under_lease(
     s: &Settings,
     proof: &Identity,
@@ -699,14 +713,7 @@ async fn under_lease(
     db: &mut JournalDb,
     store: &SegmentStore,
 ) -> Result<Report, Failure> {
-    if let Some(breach) = db.walk_mark().await.map_err(|e| storage(&e))?.breach {
-        return Err(refused(format!(
-            "a walk recorded a breach at segment {}: {}; a recovery would keep it and every start \
-             would refuse, so nothing is changed: follow \"A recorded archive breach\" in \
-             docs/pilot-runbook.md",
-            breach.key, breach.why
-        )));
-    }
+    no_recorded_breach(db).await?;
     let tail = db
         .tail()
         .await
