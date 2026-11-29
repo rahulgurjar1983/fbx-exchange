@@ -168,6 +168,8 @@ jobs:
           python3 -I check/page_e2e/waits_selftest.py
           python3 -I check/page_contrast.py
           python3 -I check/page_contrast_selftest.py
+          python3 -I check/page_logo.py
+          python3 -I check/page_logo_selftest.py
           python3 check/timing_literals.py
           python3 check/ci_jobs.py
           python3 check/ci_jobs_selftest.py

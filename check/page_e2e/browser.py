@@ -110,6 +110,29 @@ NARROW_PX = (360, 320)
 WIDTHS = ((360, 740), (1280, 800))
 FOCUS_PX = "2px"
 MOTION_FAST = "0.12s"
+PRODUCT = "FbatchEx"
+ICON_PX = (16, 32, 180)
+ICON_COLOURS = ("#14171C", "#FFFFFF", "#78AEFF", "#FF9F5A")
+ICON_DRAW = """
+async ([href, sizes]) => {
+  const img = new Image();
+  img.src = href;
+  await img.decode();
+  return sizes.map((n) => {
+    const c = document.createElement("canvas");
+    c.width = n;
+    c.height = n;
+    const x = c.getContext("2d");
+    x.drawImage(img, 0, 0, n, n);
+    const d = x.getImageData(0, 0, n, n).data;
+    const seen = new Set();
+    for (let i = 0; i < d.length; i += 4) {
+      if (d[i + 3] === 255) seen.add("#" + [d[i], d[i + 1], d[i + 2]].map((v) => v.toString(16).padStart(2, "0")).join("").toUpperCase());
+    }
+    return [n, [...seen]];
+  });
+}
+"""
 CONTROLS = """
 () => [...document.querySelectorAll("button, input, select, textarea, summary, a[href]")]
   .filter((e) => e.checkVisibility())
@@ -1336,6 +1359,74 @@ def design_trading(run, page, problems):
     passed(f"V2 targets_are_at_least_44px: every visible button, field and select on Sign in, Sign up and Trading (with an open order's Cancel) is at least {TARGET_PX} px each way at 360 and 1280 px, and no screen scrolls sideways at 360 or 320 px")
 
 
+def wordmark(page, where):
+    found = []
+    mark = page.get_by_role("img", name=PRODUCT, exact=True)
+    if mark.count() != 1 or not mark.is_visible():
+        found.append(f"{where}: {mark.count()} images named {PRODUCT}, or none visible")
+    else:
+        expect(mark).to_have_accessible_name(PRODUCT)
+    if page.title() != PRODUCT:
+        found.append(f"{where}: the title is {page.title()!r}")
+    if "FBX" in page.evaluate("document.body.innerText"):
+        found.append(f"{where}: visible text says FBX")
+    return found
+
+
+def favicons(page):
+    found = []
+    links = page.evaluate("[...document.querySelectorAll('link[rel~=icon]')].map((l) => l.href)")
+    if not links:
+        found.append("the page links no icon")
+    for href in links:
+        if not href.startswith(BASE + "/"):
+            found.append(f"icon {href} is not on the page's origin")
+            continue
+        answer = page.request.get(href)
+        if answer.status != 200 or not answer.headers.get("content-type", "").startswith("image/svg+xml"):
+            found.append(f"icon {href} answered {answer.status} {answer.headers.get('content-type')}")
+            continue
+        for n, seen in page.evaluate(ICON_DRAW, [href, list(ICON_PX)]):
+            missing = [c for c in ICON_COLOURS if c not in seen]
+            if missing:
+                found.append(f"icon {href} drawn at {n} px lacks {missing}")
+    return found
+
+
+def logo_signed_out(run):
+    marks, icons = [], []
+    for scheme in ("light", "dark"):
+        ctx, page = run.context(color_scheme=scheme)
+        page.goto("/")
+        heading(page, "Sign in")
+        marks += wordmark(page, f"Sign in, {scheme}")
+        if scheme == "light":
+            icons = favicons(page)
+        page.get_by_role("button", name="Create an account").click()
+        heading(page, "Sign up")
+        marks += wordmark(page, f"Sign up, {scheme}")
+        ctx.close()
+    return marks, icons
+
+
+def logo_checks(page, signed_out):
+    marks, icons = signed_out
+    settled(page)
+    heading(page, "Trading")
+    marks += wordmark(page, "Trading")
+    named = [m for m in marks if "images named" in m]
+    texts = [m for m in marks if m not in named]
+    if named:
+        fail(f"L3 wordmark_accessible_name_is_FbatchEx: {named}")
+    passed("L3 wordmark_accessible_name_is_FbatchEx: Sign in and Sign up in light and dark, and Trading, show one image named FbatchEx")
+    if texts:
+        fail(f"L4 page_shows_FbatchEx_never_FBX: {texts}")
+    passed("L4 page_shows_FbatchEx_never_FBX: the title is FbatchEx and no visible text says FBX on Sign in, Sign up or Trading")
+    if icons:
+        fail(f"L5 favicon_is_served_same_origin: {icons}")
+    passed(f"L5 favicon_is_served_same_origin: every icon link answers 200 as SVG from the page's origin and, drawn at {', '.join(map(str, ICON_PX))} px, shows the tile, stem and both bar colours")
+
+
 def no_csp_violation(run):
     if run.csp:
         fail(f"C1 no_csp_violation_in_any_browser_context: {run.csp[:5]}")
@@ -1405,6 +1496,7 @@ def main():
         focus_ring(run)
         reduced_motion(run)
         design_trading(run, page, signed_out_targets(run))
+        logo_checks(page, logo_signed_out(run))
         stale_key(run, page)
         stale_refresh(run, page)
         stale_session(run, page)

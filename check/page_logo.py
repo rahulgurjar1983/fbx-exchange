@@ -1,0 +1,127 @@
+import re
+import sys
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+SITE = ROOT / "deploy" / "front" / "site"
+sys.path.insert(0, str(ROOT / "check"))
+import page_contrast as pc
+
+NEED = 3.0
+NAME = "FbatchEx"
+REFUSED = {"text", "tspan", "image", "style", "script", "foreignObject", "use", "feImage", "a", "iframe"}
+VERSIONS = {
+    "logo.svg": {"scheme": "light", "background": ("light", "bg"),
+                 "parts": [("light", "text"), ("light", "buy"), ("light", "sell"), ("light", "text")]},
+    "logo-dark.svg": {"scheme": "dark", "background": ("dark", "bg"),
+                      "parts": [("dark", "text"), ("dark", "buy"), ("dark", "sell"), ("dark", "text")]},
+    "logo-mono.svg": {"scheme": "print", "background": "#FFFFFF",
+                      "parts": ["#000000", "#000000", "#000000", "#000000"]},
+    "icon.svg": {"scheme": "tile", "background": ("light", "accent"),
+                 "parts": [("light", "accent"), ("light", "on-accent"), ("dark", "buy"), ("dark", "sell")]},
+}
+
+
+def local(tag):
+    return tag.rsplit("}", 1)[-1]
+
+
+def outlines(name, text):
+    try:
+        root = ET.fromstring(text)
+    except ET.ParseError as e:
+        return [f"{name} is not well-formed XML: {e}"], None
+    bad = []
+    if local(root.tag) != "svg":
+        bad.append(f"{name}: the root is {local(root.tag)}, not svg")
+    for e in root.iter():
+        tag = local(e.tag)
+        if tag in REFUSED:
+            bad.append(f"{name}: has a <{tag}> element")
+        for attr, value in e.attrib.items():
+            a = local(attr)
+            if a == "style" or a.startswith("on"):
+                bad.append(f"{name}: <{tag}> has a {a} attribute")
+            if a == "href" and not value.startswith("#"):
+                bad.append(f"{name}: <{tag}> refers to {value}")
+            if re.search(r"url\(\s*['\"]?(?!#)", value):
+                bad.append(f"{name}: <{tag}> {a} refers outside the file: {value}")
+    if root.get("role") != "img" or root.get("aria-label") != NAME:
+        bad.append(f"{name}: the svg is not role=img named {NAME}")
+    titles = [e.text for e in root.iter() if local(e.tag) == "title"]
+    if titles != [NAME]:
+        bad.append(f"{name}: its title is {titles}, not [{NAME!r}]")
+    return bad, root
+
+
+def fills(root):
+    return [e.get("fill") for e in root.iter() if local(e.tag) in ("rect", "path", "circle", "polygon")]
+
+
+def colour(scheme_tokens, ref):
+    if isinstance(ref, str):
+        return ref
+    scheme, token = ref
+    return scheme_tokens[scheme].get(token)
+
+
+def contrast(name, root, scheme_tokens):
+    v = VERSIONS[name]
+    want = [colour(scheme_tokens, p) for p in v["parts"]]
+    got = [(f or "").upper() for f in fills(root)]
+    bad = []
+    if got != [(w or "").upper() for w in want]:
+        bad.append(f"{name}: fills {got}, not the tokens {want}")
+    background = (colour(scheme_tokens, v["background"]) or "").upper()
+    readings = []
+    for f in set(got):
+        if f == background:
+            continue
+        if not re.fullmatch(r"#[0-9A-F]{6}", f) or not re.fullmatch(r"#[0-9A-F]{6}", background):
+            bad.append(f"{name}: {f} on {background} is not a pair of hex colours")
+            continue
+        r = pc.ratio(f, background)
+        readings.append(r)
+        if r < NEED:
+            bad.append(f"{name}: {f} on {background} is {r:.2f}:1, under {NEED}")
+    return bad, readings
+
+
+def check(texts, css):
+    scheme_tokens, problems = pc.schemes(css)
+    l1, l2, readings = [], list(problems), []
+    for name in VERSIONS:
+        if name not in texts:
+            l1.append(f"{name} is missing from deploy/front/site")
+            l2.append(f"{name} is missing, so none of its colours is judged")
+            continue
+        bad, root = outlines(name, texts[name])
+        l1 += bad
+        if root is not None:
+            bad, got = contrast(name, root, scheme_tokens)
+            l2 += bad
+            readings += got
+    return {"L1": l1, "L2": l2, "readings": readings}
+
+
+NAMES = {"L1": "logo_svgs_are_outlines_with_no_external_reference", "L2": "logo_colours_meet_their_contrast"}
+
+
+def main():
+    texts = {n: (SITE / n).read_text() for n in VERSIONS if (SITE / n).is_file()}
+    result = check(texts, (SITE / "app.css").read_text())
+    failed = False
+    for key, name in NAMES.items():
+        if result[key]:
+            failed = True
+            print(f"FAIL {key} {name}: " + "; ".join(result[key][:12]))
+        else:
+            print(f"PASS {key} {name}")
+    if not failed:
+        print(f"PASS: {len(VERSIONS)} logo files, {len(result['readings'])} fill readings, the lowest {min(result['readings']):.2f}:1")
+    sys.exit(1 if failed else 0)
+
+
+if __name__ == "__main__":
+    main()
