@@ -2529,8 +2529,8 @@ struct Watches {
     ended: watch::Receiver<Option<Ended>>,
 }
 
-/// The reference price now with the time it is from, and the collar in force, as the service
-/// loop last published them (each turn, so at most a step old).
+/// The public reference price now with the time it is from (plan 1zj section 4.1), and the
+/// collar in force, as the service loop last published them (each turn, so at most a step old).
 type Band = (
     Option<(fbx_core::Price, fbx_journal::UtcMicros)>,
     fbx_core::Collar,
@@ -2538,7 +2538,7 @@ type Band = (
 
 fn band_of<C: Clock + 'static, F: Feed>(service: &Service<C, F>) -> Band {
     (
-        service.reference_at(),
+        service.public_reference_at(),
         service.writer().engine().config().collar,
     )
 }
@@ -5343,6 +5343,15 @@ async fn backup_position(State(st): Shared) -> Response {
 }
 
 async fn markets(State(st): Shared) -> Response {
+    let mut response = markets_answer(&st).await;
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    response
+}
+
+async fn markets_answer(st: &AppState) -> Response {
     if let Err(e) = st.gate() {
         return st.error(e);
     }
