@@ -1104,6 +1104,7 @@ async fn a_named_snapshot_that_is_missing_is_passed_over_reported_and_an_older_o
     let w = world().await;
     let twin = world().await;
     let (mut first, at) = snapshot_after_a_session(&w).await;
+    hold_lease_clock(&w.admin_url).await;
     let (mut same, at_too) = snapshot_after_a_session(&twin).await;
     assert_eq!(at_too, at);
     accepted(&mut first, place(A, 9, Side::Buy, 10_000_000, 2)).await;
@@ -1264,6 +1265,7 @@ async fn the_drill_reads_every_named_snapshot_and_reports_one_that_is_missing() 
     let w = world().await;
     let twin = world().await;
     let (mut first, _) = snapshot_after_a_session(&w).await;
+    hold_lease_clock(&w.admin_url).await;
     let (mut same, _) = snapshot_after_a_session(&twin).await;
     let later = UtcMicros::new(SNAP.get() + 5);
     first.snapshot(later).await.expect("snapshot");
@@ -2467,6 +2469,7 @@ impl World {
 /// so a test can forge them, changed, under `w`'s head.
 async fn twin_script(w: &World, twin: &World) -> (Writer, Position, Vec<u8>) {
     let (mut first, at) = snapshot_after_a_session(w).await;
+    hold_lease_clock(&w.admin_url).await;
     let (mut same, at_too) = snapshot_after_a_session(twin).await;
     assert_eq!(at_too, at);
     accepted(&mut first, place(A, 9, Side::Buy, 10_000_000, 2)).await;
@@ -2655,6 +2658,7 @@ async fn a_restored_writer_seals_and_clears_as_one_that_never_restarted() {
     let w = world().await;
     let twin = world().await;
     let (first, at) = snapshot_after_a_session(&w).await;
+    hold_lease_clock(&w.admin_url).await;
     let (mut same, at_too) = snapshot_after_a_session(&twin).await;
     assert_eq!(at_too, at);
     seal_and_clear_the_next_batch(&mut same).await;
@@ -10918,6 +10922,7 @@ async fn a_restore_passes_over_an_encoding_4_object_the_journal_does_not_give_an
         let w = world().await;
         let twin = world().await;
         let (writer, h) = Box::pin(history_to(&w, false)).await;
+        hold_lease_clock(&w.admin_url).await;
         let (same, h_twin) = Box::pin(history_to(&twin, true)).await;
         assert_eq!(
             h_twin.covers, h.covers,
@@ -11059,6 +11064,7 @@ async fn a_replay_from_the_launch_refuses_a_named_encoding_4_object_whose_flow_n
         let w = world().await;
         let twin = world().await;
         let (writer, h) = Box::pin(history_to(&w, false)).await;
+        hold_lease_clock(&w.admin_url).await;
         let (same, h_twin) = Box::pin(history_to(&twin, true)).await;
         assert_eq!(
             h_twin.covers, h.covers,
@@ -11320,6 +11326,7 @@ async fn a_restore_checks_baseline_and_fees_on_their_own_even_when_the_equation_
             let w = world().await;
             let twin = world().await;
             let (writer, custody) = Box::pin(fee_source_history(&w, source)).await;
+            hold_lease_clock(&w.admin_url).await;
             let (mut same, _) = Box::pin(fee_source_history(&twin, source)).await;
             let head = writer.head();
             let covers = same
