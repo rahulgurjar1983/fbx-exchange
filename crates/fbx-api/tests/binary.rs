@@ -1307,7 +1307,10 @@ async fn a_successor_waits_for_a_killed_writers_lease_and_serves() {
     );
     let report = x.killed().await;
     assert!(
-        report.contains(&format!("takeover: epoch {} from writer-a by standby-b", epoch + 1)),
+        report.contains(&format!(
+            "takeover: epoch {} from writer-a by standby-b",
+            epoch + 1
+        )),
         "the takeover line names the epoch and the holder it took from: {report}"
     );
 }
@@ -1346,7 +1349,11 @@ async fn a_standby_answers_standby_on_every_listener() {
         for method in ["POST", "PUT", "DELETE", "PATCH", "OPTIONS"] {
             let answer = told(public, method, path).await.expect("an answer");
             is_standby_refusal(&answer);
-            assert_eq!(answer.2["state"], "standby", "{method} {path}: {}", answer.2);
+            assert_eq!(
+                answer.2["state"], "standby",
+                "{method} {path}: {}",
+                answer.2
+            );
         }
     }
     let head = told(public, "HEAD", "/v1/live").await.expect("an answer");
