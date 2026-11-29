@@ -26,6 +26,8 @@ jobs:
 SLOT = "      - run: check/ci_slot.sh\n"
 NIGHT = "[self-hosted, dl380-night]"
 PORTS = "    services:\n      postgres:\n        image: postgres:17.6@sha256:" + "b" * 64 + "\n        ports:\n          - {}\n    steps:\n"
+OPTIONS = "    services:\n      postgres:\n        image: postgres:17.6@sha256:" + "b" * 64 + "\n        options: {}\n    steps:\n"
+CONTAINER_OPTIONS = "    container:\n      image: alpine@sha256:" + "a" * 64 + "\n      options: {}\n    steps:\n"
 
 PLANTS = {
     "a hosted runner": GOOD.replace("[self-hosted, dl380]", "ubuntu-24.04"),
@@ -80,12 +82,37 @@ PLANTS = {
     "a fixed database port in the workflow env": GOOD.replace("jobs:\n", "env:\n  FBX_TEST_DATABASE_URL: postgres://postgres:fbxtest@127.0.0.1:55432/postgres\njobs:\n"),
     "a literal /dev/shm path in a run step": GOOD + "      - run: mkdir -p /dev/shm/minio-data\n",
     "a literal /dev/shm path in a step env": GOOD + "      - run: true\n        env:\n          FBX_MINIO: /dev/shm/minio-data\n",
+    "a service on a fixed host port of a bracketed IPv6 address": GOOD.replace("    steps:\n", PORTS.format('"[::1]:55432:5432"')),
+    "a service on a fixed host port of an IPv6 address with a protocol": GOOD.replace("    steps:\n", PORTS.format('"[::1]:55432:5432/tcp"')),
+    "a service on a fixed host port written as a base-60 number": GOOD.replace("    steps:\n", PORTS.format("2222:22")),
+    "a service on a fixed host port range": GOOD.replace("    steps:\n", PORTS.format('"55432-55433:5432"')),
+    "a service port in long syntax with a published port": GOOD.replace("    steps:\n", PORTS.format("{target: 5432, published: 55432}")),
+    "a service port that does not parse": GOOD.replace("    steps:\n", PORTS.format("postgres")),
+    "a service port of an IPv6 address without brackets": GOOD.replace("    steps:\n", PORTS.format('"::1:55432:5432"')),
+    "a service publishing a fixed port with --publish in options": GOOD.replace("    steps:\n", OPTIONS.format("--publish 55432:5432")),
+    "a service publishing a fixed port with --publish= in options": GOOD.replace("    steps:\n", OPTIONS.format("--publish=55432:5432")),
+    "a service publishing a fixed port with -p in options": GOOD.replace("    steps:\n", OPTIONS.format("--health-cmd pg_isready -p 127.0.0.1:55432:5432")),
+    "a service publishing a fixed port with -p joined to its value in options": GOOD.replace("    steps:\n", OPTIONS.format("-p55432:5432")),
+    "a service publishing a fixed IPv6 port in options": GOOD.replace("    steps:\n", OPTIONS.format("-p '[::1]:55432:5432'")),
+    "a service on the host network": GOOD.replace("    steps:\n", OPTIONS.format("--network host")),
+    "a service on the host network written with =": GOOD.replace("    steps:\n", OPTIONS.format("--net=host")),
+    "a job container publishing a fixed port in options": GOOD.replace("    steps:\n", CONTAINER_OPTIONS.format("--publish 8080:80")),
+    "a slot step that is never run": GOOD.replace(SLOT, SLOT + "        if: false\n"),
+    "a slot step behind an expression that is false": GOOD.replace(SLOT, SLOT + "        if: ${{ false }}\n"),
+    "a slot step whose failure is ignored": GOOD.replace(SLOT, SLOT + "        continue-on-error: true\n"),
+    "a slot step with its own env": GOOD.replace(SLOT, SLOT + "        env:\n          HOME: /tmp\n"),
+    "a slot step with a time limit of zero": GOOD.replace(SLOT, SLOT + "        timeout-minutes: 0\n"),
 }
 
 GOOD_VARIANTS = {
     "a MinIO asked for port 0": GOOD + '      - run: minio server "$d" --address 127.0.0.1:0\n',
     "a service with a dynamic host port": GOOD.replace("    steps:\n", PORTS.format('"5432"')),
     "the slot's MinIO data named from its variable": GOOD + '      - run: ls "$FBX_CI_MINIO_DATA"\n',
+    "a service with a dynamic host port on an address": GOOD.replace("    steps:\n", PORTS.format('"127.0.0.1::5432"')),
+    "a service with a dynamic host port on an IPv6 address": GOOD.replace("    steps:\n", PORTS.format('"[::1]::5432/tcp"')),
+    "a service with a container port as a number": GOOD.replace("    steps:\n", PORTS.format("5432")),
+    "a service with options that publish nothing": GOOD.replace("    steps:\n", OPTIONS.format("--health-cmd pg_isready --health-retries 30 --shm-size 256m")),
+    "a named slot step": GOOD.replace(SLOT, "      - name: this runner's slot\n        run: check/ci_slot.sh\n"),
 }
 
 SCHEDULED = f"""

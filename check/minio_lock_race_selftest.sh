@@ -81,7 +81,13 @@ if port != "0":
     sys.exit(f"stand-in MinIO: asked for port {port}; the race check must ask for port 0 and read the port MinIO logs, so no other process can take it in between")
 server = ThreadingHTTPServer((host, 0), H)
 server.daemon_threads = True
-print(f"API: http://{host}:{server.server_address[1]} ", flush=True)
+line = f"API: http://{host}:{server.server_address[1]} "
+if mode == "split":
+    print(line[:-4], end="", flush=True)
+    time.sleep(float(os.environ["FAKE_MINIO_SPLIT_PAUSE"]))
+    print(line[-4:], flush=True)
+else:
+    print(line, flush=True)
 server.serve_forever()
 PY
 chmod +x "$work/minio"
@@ -152,10 +158,45 @@ term_leaves_nothing() {
   [ "$after" = "$before" ] || { echo "FAIL: the race check left data in /dev/shm: $(comm -13 <(echo "$before") <(echo "$after"))" >&2; return 1; }
 }
 
-failed=0
-lists_fail || failed=$((failed + 1))
-all_creates_ran || failed=$((failed + 1))
-term_leaves_nothing || failed=$((failed + 1))
-[ "$failed" = 0 ] || { echo "FAIL: $failed of 3 race check self-tests failed" >&2; exit 1; }
+split_line_read_whole() {
+  local got
+  : >"$work/split.log"
+  if FAKE_MINIO_MODE=split FAKE_MINIO_SPLIT_PAUSE=3 FAKE_MINIO_LOG="$work/split.log" MINIO_BIN="$work/minio" \
+    "$here/minio_lock_race.sh" >"$work/split.out" 2>&1; then
+    got="$(creates "$work/split.log")"
+    [ "$got" = 1000 ] || { tail -n 3 "$work/split.out" >&2; echo "FAIL: the race check passed after $got creates when MinIO wrote its API line in two parts" >&2; return 1; }
+  else
+    tail -n 3 "$work/split.out" >&2
+    echo "FAIL: the race check failed when MinIO wrote its API line in two parts with a pause between: it read the port from the half-written line" >&2
+    return 1
+  fi
+}
 
-echo "PASS: the race check fails when every list fails, passes only after 1000 creates, and after TERM ends its listers' requests before MinIO and leaves nothing"
+port_reader_reads_whole_lines() {
+  local script="$1" reader log="$work/reader.log" got
+  reader="$(sed -n '/^minio_api_port() {$/,/^}$/p' "$here/$script")"
+  [ -n "$reader" ] || { echo "FAIL: $script has no minio_api_port reader, so it reads the port from whatever part of the API line is written" >&2; return 1; }
+  got="$(
+    eval "$reader"
+    printf 'MinIO Object Storage Server\nAPI: http://127.0.0.1:456' >"$log"
+    printf 'partial=%s\n' "$(minio_api_port "$log" || true)"
+    printf '78 \n' >>"$log"
+    printf 'whole=%s\n' "$(minio_api_port "$log" || true)"
+    printf 'API: http://127.0.0.1:0 \nAPI: http://127.0.0.1:65536\n' >"$log"
+    printf 'out-of-range=%s\n' "$(minio_api_port "$log" || true)"
+    rm -f "$log"
+    printf 'missing=%s\n' "$(minio_api_port "$log" 2>&1 || true)"
+  )"
+  [ "$got" = "$(printf 'partial=\nwhole=45678\nout-of-range=\nmissing=')" ] \
+    || { echo "FAIL: $script's port reader answered: $(tr '\n' ' ' <<<"$got") (want no port from a half-written line, 45678 from the whole line, no port for 0 or 65536 or a missing log)" >&2; return 1; }
+}
+
+tests=(lists_fail all_creates_ran term_leaves_nothing split_line_read_whole "port_reader_reads_whole_lines minio_lock_race.sh" "port_reader_reads_whole_lines test_env.sh")
+failed=0
+for t in "${tests[@]}"; do
+  read -r -a call <<<"$t"
+  "${call[@]}" || failed=$((failed + 1))
+done
+[ "$failed" = 0 ] || { echo "FAIL: $failed of ${#tests[@]} race check self-tests failed" >&2; exit 1; }
+
+echo "PASS: the race check fails when every list fails, passes only after 1000 creates, after TERM ends its listers' requests before MinIO and leaves nothing, and reaches MinIO when its API line is written in two parts; the port readers of minio_lock_race.sh and test_env.sh take a port only from a whole line, in range"

@@ -72,6 +72,34 @@ s3_a2="$(field FBX_TEST_S3_ENDPOINT "$env_a2")"; db_a2="$(field FBX_TEST_DATABAS
 ! curl -sf -o /dev/null --max-time 2 "$s3_a2/minio/health/live" \
   || { echo "FAIL: stop left the first worktree's MinIO running" >&2; exit 1; }
 alive "$db_b" "$s3_b" || { echo "FAIL: stopping the first worktree's environment killed the second's" >&2; exit 1; }
+tag_a="$(printf '%s' "$(cd "$work/a" && pwd -P)" | sha256sum | cut -c1-16)"
+data_a="/dev/shm/fbx-minio-$tag_a"
+runs_data() { [ -r "/proc/$1/cmdline" ] && tr '\0' '\n' <"/proc/$1/cmdline" | grep -qxF "$2"; }
+unrecorded_minio() {
+  local log="$shm/unrecorded.log" port=""
+  mkdir -p "$data_a"
+  (MINIO_ROOT_USER=fbxtest MINIO_ROOT_PASSWORD=fbxtest-secret "$minio_bin" server "$data_a" --address 127.0.0.1:0 >"$log" 2>&1 &
+    echo "$!" >"$shm/unrecorded.pid")
+  for _ in $(seq 1 60); do
+    port="$(sed -n 's|^API: http://127\.0\.0\.1:\([0-9][0-9]*\).*|\1|p' "$log" | head -n 1)"
+    [ -n "$port" ] && curl -sf -o /dev/null --max-time 2 "http://127.0.0.1:$port/minio/health/live" && break
+    port=""
+    sleep 1
+  done
+  [ -n "$port" ] || { echo "FAIL: the planted MinIO of the first worktree did not start: $(cat "$log")" >&2; exit 1; }
+  [ ! -e "/dev/shm/fbx-minio-$tag_a.pid" ] || { echo "FAIL: the first worktree has a PID file before the planted MinIO, so this does not test the window before the PID is written" >&2; exit 1; }
+  head -n 1 "$shm/unrecorded.pid"
+}
+orphan="$(unrecorded_minio)"
+"$work/a/check/test_env.sh" stop
+! runs_data "$orphan" "$data_a" || { echo "FAIL: test_env.sh stop left a MinIO of its checkout that has no PID file (started, then cancelled before its PID was written)" >&2; exit 1; }
+[ ! -e "$data_a" ] || { echo "FAIL: test_env.sh stop left the first worktree's MinIO data" >&2; exit 1; }
+orphan="$(unrecorded_minio)"
+env_a3="$("$work/a/check/test_env.sh")"
+! runs_data "$orphan" "$data_a" || { echo "FAIL: test_env.sh start left a MinIO of its checkout that has no PID file running beside its new one" >&2; exit 1; }
+alive "$(field FBX_TEST_DATABASE_URL "$env_a3")" "$(field FBX_TEST_S3_ENDPOINT "$env_a3")" \
+  || { echo "FAIL: the first worktree's environment did not start after an unrecorded MinIO was stopped" >&2; exit 1; }
+"$work/a/check/test_env.sh" stop
 slot_minio() {
   local data="$shm/$1-minio-data" log="$shm/$1.log" port=""
   mkdir -p "$data"
@@ -99,4 +127,4 @@ FBX_CI_MINIO_DATA="$shm/r1-minio-data" "$root/check/ci_minio_stop.sh"
 alive "$db_b" "$s3_b" || { echo "FAIL: slot r1's stop killed the second worktree's environment" >&2; exit 1; }
 FBX_CI_MINIO_DATA="$shm/r2-minio-data" "$root/check/ci_minio_stop.sh"
 ! curl -sf -o /dev/null --max-time 2 "$ep_r2/minio/health/live" || { echo "FAIL: slot r2's stop left its MinIO running" >&2; exit 1; }
-echo "PASS: two worktrees started at once get their own PostgreSQL and MinIO, ports and data; restarting or stopping one leaves the other running; each MinIO is asked for port 0; two slots' MinIOs run at once and each slot's stop leaves the other serving its bucket"
+echo "PASS: two worktrees started at once get their own PostgreSQL and MinIO, ports and data; restarting or stopping one leaves the other running; each MinIO is asked for port 0; a MinIO started but not yet recorded in the PID file is stopped by the next stop or start; two slots' MinIOs run at once and each slot's stop leaves the other serving its bucket"
