@@ -10,6 +10,7 @@ locals {
   receipt_rule     = "store-pilot-mail"
 
   test_retention_days        = 1
+  test_expiry_days           = 2
   test_put_retention_floor   = local.test_retention_days - 1
   test_put_retention_ceiling = local.test_retention_days + 1
 
@@ -177,7 +178,7 @@ resource "aws_s3_bucket_lifecycle_configuration" "test" {
     status = "Enabled"
     filter {}
     expiration {
-      days = 2
+      days = local.test_expiry_days
     }
     noncurrent_version_expiration {
       noncurrent_days = 1

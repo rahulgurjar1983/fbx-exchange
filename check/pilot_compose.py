@@ -1,4 +1,5 @@
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -23,6 +24,7 @@ PHASES = {
                    "FBX_RECORDS_BUCKET": "fbx-pilot-records-primary-688090942172-us-east-1-an"},
 }
 DIGEST = "sha256:" + "0" * 64
+STACK = AWS / "terraform" / "pilot" / "stack.tf"
 results = []
 
 
@@ -56,8 +58,21 @@ def unit_files():
     return lines
 
 
+def test_expiry_days():
+    found = re.findall(r"(?m)^  test_expiry_days += ([0-9]+)$", STACK.read_text())
+    return found[0] if len(found) == 1 else None
+
+
+def phase_file(state, phase):
+    days = test_expiry_days()
+    path = state / f"{phase}-exchange.env"
+    path.write_text(f"FBX_ARCHIVE_EXPIRY_DAYS={days}\n" if phase == "certification" and days else "")
+    return path
+
+
 def host_env(secrets, invites, phase):
     return {
+        "FBX_PHASE_ENV": str(phase_file(secrets.parent, phase)),
         "PATH": "/usr/bin:/bin:/usr/local/bin",
         "FBX_SECRETS": str(secrets),
         "FBX_INVITES_DIR": str(invites),
@@ -188,6 +203,23 @@ def phase_from_host_env(models):
     return problems
 
 
+def archive_expiry_per_phase(models):
+    days = test_expiry_days()
+    if days is None:
+        return [f"{STACK} holds no single test_expiry_days, the test bucket's lifecycle expiry"]
+    if not re.search(r"(?ms)^\s*expiration \{\s*days = local\.test_expiry_days\s*\}", STACK.read_text()):
+        return [f"the test bucket's lifecycle expiry in {STACK} is not local.test_expiry_days"]
+    problems = []
+    for phase, m in models.items():
+        env = m["services"]["exchange"].get("environment") or {}
+        if phase == "production":
+            if "FBX_ARCHIVE_EXPIRY_DAYS" in env:
+                problems.append(f"production: exchange has FBX_ARCHIVE_EXPIRY_DAYS={env['FBX_ARCHIVE_EXPIRY_DAYS']!r}; production must not carry it")
+        elif env.get("FBX_ARCHIVE_EXPIRY_DAYS") != days:
+            problems.append(f"{phase}: exchange FBX_ARCHIVE_EXPIRY_DAYS is {env.get('FBX_ARCHIVE_EXPIRY_DAYS')}, not {days}, stack.tf's test_expiry_days")
+    return problems
+
+
 def unit_merges_in_order():
     problems = []
     files = shipped()
@@ -238,7 +270,8 @@ def main():
                              ("1.2", "pilot_exchange_keeps_identity_and_invite_settings"),
                              ("1.3", "pilot_net_joins_identity_admin_and_no_kratos_port_is_published"),
                              ("1.4", "pilot_kratos_alone_reaches_mail_out"),
-                             ("1.6", "pilot_phase_settings_come_from_host_env")):
+                             ("1.6", "pilot_phase_settings_come_from_host_env"),
+                             ("1.7", "pilot_certification_exchange_has_the_test_bucket_expiry_and_production_none")):
             check(number, name, [f"the six files do not merge: {error}"])
     else:
         m = models["certification"]
@@ -247,6 +280,8 @@ def main():
         check("1.3", "pilot_net_joins_identity_admin_and_no_kratos_port_is_published", net_on_identity_admin(m))
         check("1.4", "pilot_kratos_alone_reaches_mail_out", kratos_alone_reaches_mail_out(m))
         check("1.6", "pilot_phase_settings_come_from_host_env", phase_from_host_env(models))
+        check("1.7", "pilot_certification_exchange_has_the_test_bucket_expiry_and_production_none",
+              archive_expiry_per_phase(models))
     failed = 0
     for number, name, problems in sorted(results):
         if problems:

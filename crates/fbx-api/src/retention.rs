@@ -83,6 +83,72 @@ pub fn retention_for(environment: &str, value: &str) -> Result<Retention, Retent
     })
 }
 
+/// Why `FBX_ARCHIVE_EXPIRY_DAYS` stops the server at start.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExpiryRefused {
+    /// The value is not a whole number.
+    NotANumber(String),
+    /// The value is under one day.
+    BelowOneDay,
+    /// Production with any value: nothing expires there.
+    InProduction,
+    /// Any phase but production without a value.
+    Missing,
+}
+
+impl std::fmt::Display for ExpiryRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotANumber(value) => {
+                write!(f, "FBX_ARCHIVE_EXPIRY_DAYS is not a number: {value:?}")
+            }
+            Self::BelowOneDay => f.write_str("FBX_ARCHIVE_EXPIRY_DAYS must be at least 1"),
+            Self::InProduction => f.write_str(
+                "FBX_ARCHIVE_EXPIRY_DAYS is refused in production: its bucket expires nothing, so \
+                 every missing segment is a breach (plan 1j section 4.2)",
+            ),
+            Self::Missing => f.write_str(
+                "FBX_ARCHIVE_EXPIRY_DAYS must be set outside production: the days after which the \
+                 records bucket's lifecycle expires an object (certification: test_expiry_days in \
+                 deploy/aws/terraform/pilot/stack.tf; a MinIO stack: 2); without it the archive \
+                 walk takes an expired segment for a breach and stops trading (plan 1j section 4.2)",
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ExpiryRefused {}
+
+/// The bucket's expiry `value` (`FBX_ARCHIVE_EXPIRY_DAYS`, unset as `None`) gives in `environment`.
+///
+/// After it, counted to the next 00:00 UTC, a missing segment is expired, not a breach (plan 1j
+/// section 4.2). Every phase but production names its bucket's expiry; production sets none.
+///
+/// # Errors
+///
+/// Refuses any value in production, and elsewhere no value, a value that is not a whole number
+/// or one under a day.
+pub fn archive_expiry_for(
+    environment: &str,
+    value: Option<&str>,
+) -> Result<Option<Duration>, ExpiryRefused> {
+    let production = environment == "production";
+    let value = match (value, production) {
+        (None, true) => return Ok(None),
+        (None, false) => return Err(ExpiryRefused::Missing),
+        (Some(_), true) => return Err(ExpiryRefused::InProduction),
+        (Some(value), false) => value,
+    };
+    let days: i64 = value
+        .parse()
+        .map_err(|_e| ExpiryRefused::NotANumber(value.to_owned()))?;
+    let count = u32::try_from(days)
+        .ok()
+        .filter(|d| *d >= 1)
+        .ok_or(ExpiryRefused::BelowOneDay)?;
+    Ok(Some(fbx_budget::RETENTION_DAY.saturating_mul(count)))
+}
+
 /// `value` (`FBX_ENVIRONMENT`) when it names one of [`ENVIRONMENTS`].
 ///
 /// # Errors
