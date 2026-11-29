@@ -29,6 +29,7 @@
   --size-target: 2.75rem;
   --size-target-min: 1.5rem;
   --size-field: 3rem;
+  --size-logo: 1.525rem;
   --width-auth: 24rem;
   --width-page: 72rem;
   --bp-wide: 64rem;
@@ -203,6 +204,39 @@ h4 {
 h1 {
   font-size: var(--text-xl);
   margin: var(--space-4) 0;
+}
+
+.brand {
+  margin: var(--space-4) 0;
+  line-height: 0;
+}
+
+.brand img {
+  display: block;
+  height: var(--size-logo);
+  width: auto;
+}
+
+.brand .logo-dark {
+  display: none;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .brand .logo-light {
+    display: none;
+  }
+
+  :root:not([data-theme="light"]) .brand .logo-dark {
+    display: block;
+  }
+}
+
+:root[data-theme="dark"] .brand .logo-light {
+  display: none;
+}
+
+:root[data-theme="dark"] .brand .logo-dark {
+  display: block;
 }
 
 h2 {
