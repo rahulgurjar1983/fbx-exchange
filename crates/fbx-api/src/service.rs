@@ -1459,13 +1459,19 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
     /// trusted reading there is none.
     #[must_use]
     pub fn reference(&self) -> Option<Price> {
+        self.reference_at().map(|(price, _)| price)
+    }
+
+    /// The reference price now, as [`Self::reference`] finds it, with the time it is from.
+    #[must_use]
+    pub fn reference_at(&self) -> Option<(Price, UtcMicros)> {
         let r = self.read();
         let now = if r.fault() {
             UtcMicros::new(self.wall_now(r.mono)?)
         } else {
             r.wall
         };
-        reference(self.writer.last_clear(), self.feed.latest(), now)
+        crate::reference::reference_at(self.writer.last_clear(), self.feed.latest(), now)
     }
 
     /// The custody service's price now (spec 1o section 3, `reference_price`): the highest

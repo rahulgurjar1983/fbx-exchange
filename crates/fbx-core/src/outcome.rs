@@ -28,6 +28,26 @@ impl Collar {
         self.basis_points
     }
 
+    /// The highest buy price and the lowest sell price an order may have at `reference`: the
+    /// edges of the acceptance check in whole ticks, `⌊r × (10,000 + bp) / 10,000⌋` and
+    /// `⌈r × (10,000 − bp) / 10,000⌉` (0 for a collar over 100%). `None` when a bound does not
+    /// fit a price.
+    #[must_use]
+    pub fn accepted(self, reference: Price) -> Option<(Price, Price)> {
+        let r = u128::from(reference.ticks());
+        let bp = u128::from(self.basis_points);
+        let up = r
+            .checked_mul(10_000u128.checked_add(bp)?)?
+            .checked_div(10_000)?;
+        let down = r
+            .checked_mul(10_000u128.saturating_sub(bp))?
+            .div_ceil(10_000);
+        Some((
+            Price::new(u64::try_from(up).ok()?),
+            Price::new(u64::try_from(down).ok()?),
+        ))
+    }
+
     fn exceeded(self, price: Price, reference: Price) -> Result<bool, ClearError> {
         let distance = u128::from(price.ticks().abs_diff(reference.ticks()))
             .checked_mul(10_000)

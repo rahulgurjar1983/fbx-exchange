@@ -132,6 +132,8 @@
       account: null,
       opened: null,
       market: null,
+      marketGood: false,
+      balance: null,
       cursor: null,
       entries: new Map(),
       known: new Set(),
@@ -217,6 +219,117 @@
   window.fbxAmounts = amounts;
 
   const price = (ticks) => point(String(ticks), 2);
+  const lotsText = (lots) => `${lots / 10000n}.${(lots % 10000n).toString().padStart(4, "0")}`;
+
+  function exact(text, places) {
+    if (typeof text !== "string" || !/^\d+(\.\d+)?$/.test(text)) return null;
+    const [whole, frac = ""] = text.split(".");
+    if (frac.length > places) return null;
+    return BigInt(whole) * 10n ** BigInt(places) + BigInt((frac + "0".repeat(places)).slice(0, places) || "0");
+  }
+
+  function band() {
+    const a = s.marketGood && s.market && s.market.accepted;
+    if (!a) return null;
+    const buyMax = exact(a.buy_max, 2);
+    const sellMin = exact(a.sell_min, 2);
+    return buyMax === null || sellMin === null ? null : { buyMax, sellMin };
+  }
+
+  function edge(side, b) {
+    return side === "sell" ? `the lowest sell price accepted now is ${price(b.sellMin)} USDT` : `the highest buy price accepted now is ${price(b.buyMax)} USDT`;
+  }
+
+  function mostLots(side, ticks) {
+    const b = s.balance;
+    if (!b || !s.market) return null;
+    const max = BigInt(s.market.max_lots);
+    const held = exact(side === "sell" ? b.btc_available : b.usdt_available, 0);
+    if (held === null) return null;
+    let most;
+    if (side === "sell") {
+      most = held / 10000n;
+    } else {
+      if (ticks === null || ticks <= 0n) return null;
+      const spend = held - BigInt(s.market.taker_fee_micros);
+      most = spend > 0n ? spend / ticks : 0n;
+    }
+    return most < max ? most : max;
+  }
+
+  function fundsWords(side, ticks, most) {
+    return side === "sell" ? `you can sell at most ${lotsText(most)} BTC now` : `at ${price(ticks)} USDT you can buy at most ${lotsText(most)} BTC now`;
+  }
+
+  function typedTicks() {
+    const node = document.getElementById("price");
+    const ticks = node ? amounts.ticks(node.value) : null;
+    return ticks === null ? null : BigInt(ticks);
+  }
+
+  function renderPrices() {
+    if (!document.getElementById("p-reference")) return;
+    const m = s.market;
+    const side = value("side");
+    const ticks = typedTicks();
+    const b = band();
+    if (!s.marketGood) {
+      setText("p-reference", "Prices not current.");
+    } else if (m.reference && typeof m.reference.price === "string" && exact(m.reference.price, 2) !== null) {
+      setText("p-reference", `Reference price: ${price(exact(m.reference.price, 2))} USDT, from ${String(m.reference.time).slice(11, 19)} UTC.`);
+    } else {
+      setText("p-reference", "Reference price: none now; orders are refused until the exchange has one.");
+    }
+    if (!s.marketGood) setText("p-accepted", "");
+    else if (!b) setText("p-accepted", "No price is accepted now.");
+    else setText("p-accepted", side === "sell" ? `Lowest sell price accepted now: ${price(b.sellMin)} USDT.` : `Highest buy price accepted now: ${price(b.buyMax)} USDT.`);
+    const bal = s.balance;
+    if (!bal) {
+      setText("p-spend", "");
+    } else if (side === "sell") {
+      const most = mostLots("sell", null);
+      setText("p-spend", `Available: ${amounts.btc(bal.btc_available)} BTC. You can sell at most ${most === null ? "?" : lotsText(most)} BTC.`);
+    } else {
+      const most = mostLots("buy", ticks);
+      setText("p-spend", most === null ? `Available: ${amounts.usdt(bal.usdt_available)} USDT. Type a price to see the most you can buy.`
+        : `Available: ${amounts.usdt(bal.usdt_available)} USDT. At ${price(ticks)} USDT you can buy at most ${lotsText(most)} BTC.`);
+    }
+    let note = "";
+    if (b && ticks !== null && side === "buy" && ticks < b.sellMin) note = `No sell can match this price now: ${edge("sell", b)}.`;
+    if (b && ticks !== null && side === "sell" && ticks > b.buyMax) note = `No buy can match this price now: ${edge("buy", b)}.`;
+    setText("p-note", note);
+  }
+
+  async function readMarket() {
+    const m = await request("GET", "/v1/markets");
+    if (m.status === 200 && m.data) {
+      s.market = m.data;
+      s.marketGood = true;
+    } else {
+      s.marketGood = false;
+    }
+    renderPrices();
+  }
+
+  async function orderRefusal(code, order) {
+    const side = order.side;
+    const ticks = BigInt(order.price);
+    try {
+      if (code === "collar") {
+        await readMarket();
+        const b = band();
+        if (b) return `${REJECTS.collar}; ${edge(side, b)}`;
+      } else if (code === "funds") {
+        const r = await request("GET", "/v1/balance");
+        if (r.status === 200 && r.data) s.balance = r.data;
+        const most = mostLots(side, ticks);
+        if (most !== null) return `${REJECTS.funds}; ${fundsWords(side, ticks, most)}`;
+      }
+    } catch (e) {
+      return refusals.order(code);
+    }
+    return refusals.order(code);
+  }
   const size = (lots) => point((BigInt(lots) * 10000n).toString(), 8);
 
   const dropped = () => new Promise(() => {});
@@ -613,6 +726,7 @@
       const m = await startRead("/v1/markets");
       if (m.status !== 200) return say(errorText(m));
       s.market = m.data;
+      s.marketGood = true;
       s.sealMs = Number(m.data.seal_interval_ms) || 1000;
       s.interval = Math.max(1000, s.sealMs);
     } catch (e) {
@@ -657,7 +771,7 @@
       ["BTC available", "btc_available"], ["BTC reserved", "btc_reserved"], ["BTC held for withdrawals", "btc_held"], ["Fee reserved", "fee_reserved"]]) {
       balances.append(el("dt", { text: name }), el("dd", { "aria-label": name, id: `b-${id}`, text: "…" }));
     }
-    const sideSelect = el("select", { id: "side", name: "side" }, el("option", { value: "buy", text: "buy" }), el("option", { value: "sell", text: "sell" }));
+    const sideSelect = el("select", { id: "side", name: "side", on: { change: renderPrices } }, el("option", { value: "buy", text: "buy" }), el("option", { value: "sell", text: "sell" }));
     const tifSelect = el("select", { id: "tif", name: "tif" }, el("option", { value: "GTC", text: "GTC" }), el("option", { value: "IOC", text: "IOC" }));
     screen("Trading",
       el("p", { text: `${m.market}: tick ${m.tick} USDT, lot ${m.lot} BTC, fee ${point(String(m.taker_fee_micros), 6)} USDT per fill, a seal every ${seconds(s.sealMs)}.` }),
@@ -668,10 +782,15 @@
       el("h3", { text: "Order" }),
       form(() => once(placeFromForm),
         el("p", {}, el("label", { for: "side", text: "Side" }), sideSelect),
-        field("Price", "price", "text", { inputmode: "decimal", autocomplete: "off" }),
-        field("Size", "size", "text", { inputmode: "decimal", autocomplete: "off" }),
+        field("Price", "price", "text", { inputmode: "decimal", autocomplete: "off", on: { input: renderPrices } }),
+        field("Size", "size", "text", { inputmode: "decimal", autocomplete: "off", on: { input: renderPrices } }),
         el("p", {}, el("label", { for: "tif", text: "Time in force" }), tifSelect),
         el("button", { type: "submit", text: "Place order" })),
+      el("div", { id: "prices" },
+        el("p", { id: "p-reference", "aria-label": "Reference price" }),
+        el("p", { id: "p-accepted", "aria-label": "Prices accepted now" }),
+        el("p", { id: "p-spend", "aria-label": "Available to spend" }),
+        el("p", { id: "p-note", "aria-label": "Price note" })),
       el("p", { text: "Everyone in a batch gets one price; when resting orders fill, a buyer pays up to their limit, so treat your limit as the price you will pay." }),
       el("p", { text: "Arriving first in a batch earns no better price; speed still matters for getting in before the seal and for reacting to outside prices." }),
       el("h3", { text: "Open orders" }),
@@ -715,6 +834,9 @@
         for (const id of ["usdt_available", "usdt_reserved", "fee_reserved"]) setText(`b-${id}`, amounts.usdt(b.data[id]));
         for (const id of ["btc_available", "btc_reserved"]) setText(`b-${id}`, amounts.btc(b.data[id]));
         setText("b-btc_held", typeof b.data.btc_held === "string" ? b.data.btc_held : "?");
+        mine.balance = b.data;
+        await readMarket();
+        if (s !== mine) return;
         const o = await request("GET", "/v1/orders/open");
         if (s !== mine || !handleRead(o)) return;
         renderOrders(o.data.orders || []);
@@ -1787,9 +1909,14 @@
     if (ticks === null) return say("the price must be a whole number of 0.01 USDT, above zero");
     const lots = amounts.lots(value("size"));
     if (lots === null) return say(`the size must be a whole number of 0.0001 BTC, above zero and at most ${size(s.market.max_lots)} BTC`);
+    const side = value("side");
+    const b = band();
+    if (b && ((side === "sell" && BigInt(ticks) < b.sellMin) || (side === "buy" && BigInt(ticks) > b.buyMax))) return say(`not sent: ${REJECTS.collar}; ${edge(side, b)}`);
+    const most = mostLots(side, BigInt(ticks));
+    if (most !== null && BigInt(lots) > most) return say(`not sent: ${REJECTS.funds}; ${fundsWords(side, BigInt(ticks), most)}`);
     const id = drawId();
     if (id === null) return say("no free order id could be drawn; try again");
-    const order = { client_id: id, side: value("side"), price: Number(ticks), lots: Number(lots), tif: value("tif").toLowerCase() };
+    const order = { client_id: id, side, price: Number(ticks), lots: Number(lots), tif: value("tif").toLowerCase() };
     s.pending.set(id, { order, unknown: false });
     await sendPlace(id);
   }
@@ -1807,7 +1934,7 @@
     }
     s.pending.delete(id);
     if (r.status === 200 && r.data.reply === "accepted") say(`accepted as order ${r.data.order}`);
-    else if (r.status === 409) say(`rejected: ${refusals.order(r.data && r.data.code)}`);
+    else if (r.status === 409) say(`rejected: ${await orderRefusal(r.data && r.data.code, p.order)}`);
     else return afterWriteError(r);
     await refresh();
   }
