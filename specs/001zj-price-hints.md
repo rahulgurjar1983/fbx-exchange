@@ -60,8 +60,9 @@ one step, `fbx_budget::TICK`, old):
 | `accepted` | `{buy_max, sell_min}`: the highest buy price and the lowest sell price the collar accepts at that reference, decimal strings; `null` when there is no reference |
 
 `buy_max` is `⌊reference × (10,000 + bp) / 10,000⌋` ticks and `sell_min` is
-`⌈reference × (10,000 − bp) / 10,000⌉` ticks (0 when bp is over 10,000): the edges of
-`outside_collar` for whole ticks. The bounds come from a new `Collar::accepted` in
+`⌈reference × (10,000 − bp) / 10,000⌉` ticks: the edges of
+`outside_collar` for whole ticks. A collar over 100% has no lowest sell price (the engine
+refuses every sell then), so `accepted` is `null` for it. The bounds come from a new `Collar::accepted` in
 `crates/fbx-core/src/outcome.rs`; the engine's check is not changed, and test A3 proves the two
 agree at each edge. Decimal strings come from the route's existing `decimal` helper (trailing
 zeros trimmed, as in `limits`); no float anywhere.
@@ -89,7 +90,9 @@ On the Trading screen, next to the order form, a price panel (`aria-label` as na
 
 The panel follows the side, price and size as they are typed. The page reads `GET /v1/markets` in
 each refresh beside the balance (no more often than today's reads); a markets read that is not 200
-leaves the panel saying "Prices not current." and changes nothing else.
+leaves the panel saying "Prices not current." and changes nothing else, a network error
+included. A balance read that fails drops the page's balance: the panel leaves the balance line
+empty and the page sends with no funds check, so an old balance never blocks an order.
 
 **Before sending** (after the existing amount checks, in the engine's order: band, then funds),
 the page shows, and sends nothing:
@@ -121,6 +124,7 @@ Rust, `crates/fbx-api/tests/http.rs` and `crates/fbx-api/tests/reference.rs`:
 | A1 | `markets_states_the_reference_its_time_and_the_prices_accepted_now`: a feed mid of 59460.03 at a manual-clock time, read after a published service turn; the answer's `reference` is that price and time, `collar_percent` `"10"`, `accepted` `{"65406.03", "53514.03"}` (both rounded inwards) | the fields are absent |
 | A2 | `markets_says_no_reference_when_the_exchange_has_none`: no quote; `reference` and `accepted` `null`, `collar_percent` `"10"` | the fields are absent |
 | A3 | `the_prices_markets_accepts_now_are_the_engines_own_edges`: a buy at `buy_max` accepted and one tick above refused `collar`; a sell at `sell_min` accepted and one tick below refused `collar` | `accepted` is absent |
+| A5 | `the_collars_accepted_prices_are_the_engines_own_edges` (`crates/fbx-core/tests/engine.rs`): for collars of 10%, 3.33%, 0.01%, 100% and 150% and references down to 1 tick, the engine accepts at each edge and refuses a tick outside; for the 150% collar `accepted` is none and the engine refuses every sell | first build: `accepted` gave a lowest sell price of 0 for a collar over 100% |
 | A4 | `reference_at_names_the_time_its_price_is_from`: a clear under 10 minutes old gives the clear's time; otherwise a usable quote gives the quote's time; otherwise none | `reference_at` does not exist |
 
 Browser, `check/page_e2e/browser.py` stage `price_hints`, against the real stack (feed mid
