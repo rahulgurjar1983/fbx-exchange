@@ -15012,6 +15012,7 @@ async fn reader(w: &World) -> ArchiveReader {
 async fn the_writer_records_a_clean_walk_page_and_keeps_trading() {
     let w = world().await;
     let mut writer = archived_segments(&w, 5).await;
+    hold_lease_clock(&w.admin_url).await;
     let reader = reader(&w).await;
     let page = Archiver::walk_page(
         &reader,
@@ -15042,6 +15043,7 @@ async fn the_writer_records_a_clean_walk_page_and_keeps_trading() {
 async fn a_walk_breach_is_recorded_stops_the_writer_and_refuses_the_next_start() {
     let w = world().await;
     let mut writer = archived_segments(&w, 5).await;
+    hold_lease_clock(&w.admin_url).await;
     let key = segment_key(&w, 1).await;
     test_s3()
         .delete_object()
@@ -15079,11 +15081,7 @@ async fn a_walk_breach_is_recorded_stops_the_writer_and_refuses_the_next_start()
     let mark = reader.walk_mark().await.expect("the mark");
     assert_eq!(mark.breach.map(|b| b.key), Some(key));
     drop(writer);
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "lets the stopped writer's 1 s lease lapse in real time before the next start"
-    )]
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    advance_lease_clock(&w.admin_url, PAST_LEASE).await;
     let db = JournalDb::connect(&w.writer_url, "next", Duration::from_secs(1))
         .await
         .expect("the lease has run out");
@@ -15250,6 +15248,7 @@ async fn a_breach_the_writer_cannot_record_stops_it_saying_so() {
 async fn a_breach_found_while_archiving_that_cannot_be_recorded_says_so() {
     let w = world().await;
     let mut writer = archived_segments(&w, 3).await;
+    hold_lease_clock(&w.admin_url).await;
     handle(&mut writer, Request::Faucet(A, 50)).await;
     let next = writer
         .acknowledged()
