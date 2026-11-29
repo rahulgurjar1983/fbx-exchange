@@ -12021,29 +12021,41 @@ async fn a_start_refuses_a_confirmed_segment_missing_from_the_bucket() {
     );
 }
 
-/// A format 2 journal whose newest segment holds an outcome, put and confirmed, and then gone
-/// from the bucket; with the confirmation's time and the time a bucket expiring objects after
+/// A format 2 journal whose newest segment holds an outcome, put and confirmed at
+/// `confirmed_at`, and then gone from the bucket; with the time a bucket expiring objects after
 /// `expiry` excuses it from, by the rule of `SegmentStore::expired_at`.
 async fn a_confirmed_segment_gone(w: &World, expiry: Duration) -> (SegmentKey, u64) {
     let mut writer = settled_writer(w, 300_000).await;
-    writer.archive().await.expect("put and confirmed");
-    let records = writer.records().await.expect("records");
-    let (key, confirmed_at) = records
-        .iter()
-        .find_map(|r| match r.body {
-            Body::SegmentConfirmed { segment, .. } => Some((segment, r.time)),
-            _ => None,
-        })
-        .expect("a confirmation");
-    assert_eq!(
-        newest_segment_row(w).await.0,
-        key,
-        "the confirmed segment is the newest"
-    );
+    writer.set_stamp(|| None);
+    assert!(writer.archive().await.is_err(), "put, unconfirmed");
+    let (key, last) = newest_segment_row(w).await;
     writer
         .release()
         .await
         .expect("a clean stop gives the lease back");
+    let confirmed_at = UtcMicros::new(T0 + 200_000_000);
+    let mut db = JournalDb::connect(&w.writer_url, "confirmer", LEASE)
+        .await
+        .expect("the lease is free");
+    let mut chain = Chain::resume(
+        db.tail().await.expect("tail").expect("a journal"),
+        RecordFormat::Two,
+    );
+    let confirmation = chain
+        .append(
+            confirmed_at,
+            None,
+            Body::SegmentConfirmed {
+                segment: key,
+                last: Position::new(key.generation(), last),
+                clock_error_ns: 300_000,
+            },
+        )
+        .expect("a chained record");
+    db.append(&[confirmation])
+        .await
+        .expect("the confirmation is journaled");
+    db.release().await.expect("the lease is given back");
     test_s3()
         .delete_object()
         .bucket(&w.bucket)
