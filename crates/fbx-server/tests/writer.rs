@@ -11977,6 +11977,51 @@ async fn a_start_refuses_a_confirmation_whose_last_is_not_its_segments_row() {
 }
 
 #[tokio::test]
+async fn a_start_refuses_a_confirmed_segment_missing_from_the_bucket() {
+    let w = world().await;
+    let mut writer = settled_writer(&w, 300_000).await;
+    writer.set_stamp(|| None);
+    assert!(writer.archive().await.is_err(), "put, unconfirmed");
+    let (key, last) = newest_segment_row(&w).await;
+    writer
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
+    w.forge_in(
+        RecordFormat::Two,
+        vec![(
+            None,
+            Body::SegmentConfirmed {
+                segment: key,
+                last: Position::new(key.generation(), last),
+                clock_error_ns: 300_000,
+            },
+        )],
+    )
+    .await;
+    test_s3()
+        .delete_object()
+        .bucket(&w.bucket)
+        .key(key.to_string())
+        .send()
+        .await
+        .expect("a lock allows a delete marker");
+    let refused = w
+        .start_format_2_with("c", signed_custody(regtest()))
+        .await
+        .expect_err("a confirmed segment the bucket no longer holds");
+    assert!(
+        refused.is_integrity_breach(),
+        "a lost upload is an integrity breach: {refused}"
+    );
+    let said = refused.to_string();
+    assert!(
+        said.contains(&key.to_string()) && said.contains("missing from the bucket"),
+        "the start names the segment and the loss: {said}"
+    );
+}
+
+#[tokio::test]
 async fn an_outcome_is_published_only_once_its_confirmation_commits() {
     let w = world().await;
     let mut writer = settled_writer(&w, 300_000).await;
