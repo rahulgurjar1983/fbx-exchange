@@ -1470,6 +1470,43 @@ async fn leased(
     Ok(Ok((db, start)))
 }
 
+/// After the take, opens the API journal and key store connections, installs the key store's
+/// schema and asks the archive checks again, all within `TAKEOVER_CONNECT_BOUND` (plan 1zg
+/// section 5.1). An archive refusal releases the lease first.
+async fn opened_after_the_take(
+    s: &Settings,
+    pilot: Option<&PilotBuckets>,
+    db: JournalDb,
+    watched: &mut tokio::task::JoinSet<String>,
+) -> Result<(JournalDb, tokio_postgres::Client, tokio_postgres::Client), String> {
+    let (opened, archive) = tokio::time::timeout(TAKEOVER_CONNECT_TIMEOUT, async {
+        tokio::join!(
+            async {
+                let api_journal = connect(&s.journal_url, "FBX_JOURNAL_URL", watched).await?;
+                let keys_db = key_store(&s.keys_url, watched).await?;
+                Ok::<_, String>((api_journal, keys_db))
+            },
+            check_archive(s, pilot)
+        )
+    })
+    .await
+    .map_err(|_e| {
+        format!(
+            "FBX_JOURNAL_URL, FBX_KEYS_URL and the archive checks: not done within {} ms of the \
+             take",
+            TAKEOVER_CONNECT_TIMEOUT.as_millis()
+        )
+    })?;
+    if let Err(why) = archive {
+        db.release()
+            .await
+            .map_err(|e| format!("after the take: {why}; FBX_JOURNAL_URL: {e}"))?;
+        return Err(format!("after the take: {why}"));
+    }
+    let (api_journal, keys_db) = opened?;
+    Ok((db, api_journal, keys_db))
+}
+
 async fn start_writer(
     db: JournalDb,
     store: SegmentStore,
@@ -1547,35 +1584,12 @@ async fn run() -> Result<ExitCode, String> {
     }
     #[cfg(feature = "test-util")]
     pause_for_test("pre_lease").await?;
-    let (mut db, start) = match Box::pin(leased(&s, terms.as_ref(), &backup, &listeners)).await? {
+    let (db, start) = match Box::pin(leased(&s, terms.as_ref(), &backup, &listeners)).await? {
         Ok(leased) => leased,
         Err(why) => return Ok(launch_terms_refused(&why)),
     };
-    let (opened, archive) = tokio::time::timeout(TAKEOVER_CONNECT_TIMEOUT, async {
-        tokio::join!(
-            async {
-                let api_journal = connect(&s.journal_url, "FBX_JOURNAL_URL", &mut watched).await?;
-                let keys_db = key_store(&s.keys_url, &mut watched).await?;
-                Ok::<_, String>((api_journal, keys_db))
-            },
-            check_archive(&s, pilot.as_ref())
-        )
-    })
-    .await
-    .map_err(|_e| {
-        format!(
-            "FBX_JOURNAL_URL, FBX_KEYS_URL and the archive checks: not done within {} ms of the \
-             take",
-            TAKEOVER_CONNECT_TIMEOUT.as_millis()
-        )
-    })?;
-    if let Err(why) = archive {
-        db.release()
-            .await
-            .map_err(|e| format!("after the take: {why}; FBX_JOURNAL_URL: {e}"))?;
-        return Err(format!("after the take: {why}"));
-    }
-    let (api_journal, keys_db) = opened?;
+    let (mut db, api_journal, keys_db) =
+        Box::pin(opened_after_the_take(&s, pilot.as_ref(), db, &mut watched)).await?;
     check_trust(&mut db, &*clock)
         .await
         .map_err(|e| format!("FBX_JOURNAL_URL: {e}"))?;
