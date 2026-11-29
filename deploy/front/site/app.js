@@ -40,6 +40,8 @@
   const TOTP_ISSUER = "FBX";
   const PASSWORD_CHANGED = "your password is changed; your other signed-in sessions stay signed in";
   const PASSWORDS_DIFFER = "The two new passwords are not the same; type the same new password twice.";
+  const PASSWORD_CHANGED_BUT = "your password is changed, but Trading could not open: ";
+  const PASSWORD_UNKNOWN = "The answer was lost, so the change may have gone through. When you next sign in, try the new password first, then the old one.";
   const PASSWORD_REFRESH = "To change your password, sign in again: a password change needs a sign-in from the last few minutes.";
   const UNAVAILABLE = {
     records_unavailable: "trading paused: records unavailable",
@@ -612,14 +614,18 @@
   async function enterTrading() {
     stop();
     try {
-      if (!(await readSession())) return;
+      if (!(await readSession())) return false;
       const m = await startRead("/v1/markets");
-      if (m.status !== 200) return say(errorText(m));
+      if (m.status !== 200) {
+        say(errorText(m));
+        return false;
+      }
       s.market = m.data;
       s.sealMs = Number(m.data.seal_interval_ms) || 1000;
       s.interval = Math.max(1000, s.sealMs);
     } catch (e) {
-      return unreachable();
+      unreachable();
+      return false;
     }
     s.cursor = s.opened;
     renderTrading();
@@ -628,6 +634,7 @@
     await readKeys(true);
     schedule();
     startFunds();
+    return true;
   }
 
   function stop() {
@@ -710,7 +717,15 @@
     return r.status === 403 && Boolean(error) && error.id === "session_refresh_required";
   }
 
+  function clearPasswords() {
+    for (const id of ["new-password", "new-password-again"]) {
+      const input = document.getElementById(id);
+      if (input) input.value = "";
+    }
+  }
+
   async function changePassword() {
+    showAlert([]);
     const password = value("new-password");
     if (password !== value("new-password-again")) return showAlert([PASSWORDS_DIFFER]);
     try {
@@ -720,11 +735,18 @@
       if (refreshRequired(flow)) return leave(PASSWORD_REFRESH);
       if (flow.status === 429) return showAlert([errorText(flow)]);
       if (flow.status !== 200 || !uuid(flow.data && flow.data.id)) return unreachable();
-      const r = await kratos("POST", `/self-service/settings?flow=${flow.data.id}`,
-        { method: "password", password, csrf_token: csrfOf(flow.data) });
+      let r;
+      try {
+        r = await kratos("POST", `/self-service/settings?flow=${flow.data.id}`,
+          { method: "password", password, csrf_token: csrfOf(flow.data) });
+      } catch (e) {
+        clearPasswords();
+        return showAlert([PASSWORD_UNKNOWN]);
+      }
       if (r.status === 200 && r.data && r.data.state === "success") {
-        await enterTrading();
-        say(PASSWORD_CHANGED);
+        clearPasswords();
+        if (await enterTrading()) say(PASSWORD_CHANGED);
+        else say(PASSWORD_CHANGED_BUT + statusLine.textContent);
         return;
       }
       if (r.status === 400) return showAlert(messages(r.data));
