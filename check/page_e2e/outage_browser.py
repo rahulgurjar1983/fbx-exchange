@@ -188,7 +188,7 @@ def keeps_session(t):
     b.heading(page, "Trading")
     page.reload()
     b.heading(page, "Temporarily unavailable")
-    expect(page.get_by_text("the exchange is restarting; you stay signed in")).to_be_visible()
+    expect(page.get_by_text("the exchange is restarting; you stay signed in", exact=True)).to_be_visible()
     reloaded = time.monotonic()
     whoami = [e for e in stand.since(reloaded - 1) if e[2] == "/auth/sessions/whoami"]
     armed = time.monotonic()
