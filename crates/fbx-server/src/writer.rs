@@ -111,10 +111,9 @@ pub struct Writer {
     passed_over: Vec<(Position, String)>,
     stop: Stop,
     unrecorded: bool,
-    marker: Option<Box<BreachMarker>>,
     launched: bool,
     found: Position,
-    asks: Box<BTreeMap<String, BTreeSet<AccountId>>>,
+    aside: Box<Aside>,
     pending: Option<Stopped>,
     stamp: Option<Box<Stamp>>,
 }
@@ -122,6 +121,13 @@ pub struct Writer {
 /// A trusted clock reading for a `segment_confirmed`: its time and error, or `None` while the
 /// clock is not trusted (spec 1 Records 7).
 type Stamp = dyn FnMut() -> Option<(UtcMicros, u64)> + Send;
+
+/// The writer's state kept on the heap, so the writer stays small enough to move in a future.
+#[derive(Default)]
+struct Aside {
+    asks: BTreeMap<String, BTreeSet<AccountId>>,
+    marker: Option<BreachMarker>,
+}
 
 mod stop {
     use crate::error::WriterError;
@@ -475,10 +481,9 @@ impl Writer {
             passed_over,
             stop: Stop::running(),
             unrecorded: false,
-            marker: None,
             launched,
             found: Position::new(generation, 0),
-            asks: Box::default(),
+            aside: Box::default(),
             pending: None,
             stamp,
         };
@@ -1289,11 +1294,11 @@ impl Writer {
     /// (plan 1j hardening, Codex round 1 finding 1): it is written and synced before the stop
     /// goes out, so a kill -9 or a host reboot cannot undo it.
     pub fn mark_breaches_in(&mut self, marker: BreachMarker) {
-        self.marker = Some(Box::new(marker));
+        self.aside.marker = Some(marker);
     }
 
     fn mark(&self, key: &str, breach: &impl std::fmt::Display, why: String) -> String {
-        let Some(marker) = &self.marker else {
+        let Some(marker) = &self.aside.marker else {
             return why;
         };
         match marker.write(
@@ -1407,7 +1412,8 @@ impl Writer {
         if let Some((address, _)) = ledgers.bound(account, rail) {
             return Ok(AddressAsk::Bound(address.clone()));
         }
-        self.asks
+        self.aside
+            .asks
             .entry(rail.to_owned())
             .or_default()
             .insert(account);
@@ -1530,7 +1536,8 @@ impl Writer {
     /// The accounts waiting for a deposit address on the rail, by id.
     #[must_use]
     pub fn address_requests(&self, rail: &str) -> Vec<AccountId> {
-        self.asks
+        self.aside
+            .asks
             .get(rail)
             .map(|s| s.iter().copied().collect())
             .unwrap_or_default()
@@ -1551,7 +1558,11 @@ impl Writer {
         address: String,
         now: UtcMicros,
     ) -> Result<Position, WriterError> {
-        let queued = self.asks.get(rail).is_some_and(|s| s.contains(&account));
+        let queued = self
+            .aside
+            .asks
+            .get(rail)
+            .is_some_and(|s| s.contains(&account));
         let bound = self
             .book
             .ledgers
@@ -1564,7 +1575,7 @@ impl Writer {
         let position = self
             .custody_call(now, |book, tx| book.address(tx, account, rail, &address))
             .await?;
-        if let Some(waiting) = self.asks.get_mut(rail) {
+        if let Some(waiting) = self.aside.asks.get_mut(rail) {
             waiting.remove(&account);
         }
         Ok(position)
