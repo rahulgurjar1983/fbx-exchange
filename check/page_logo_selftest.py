@@ -35,6 +35,12 @@ def main():
         "the light buy bar on the ink tile (2.99:1)": ("L2", planted("icon.svg", 'fill="#78AEFF"', 'fill="#1F5FC4"')),
         "a dark-scheme stem in the light logo": ("L2", planted("logo.svg", 'fill="#14171C"', 'fill="#E9EBEF"')),
         "a bar off its token": ("L2", planted("logo-dark.svg", 'fill="#FF9F5A"', 'fill="#FF9F5B"')),
+        "an xml-stylesheet instruction (review 6)": ("L1", planted("logo.svg", "<svg ", '<?xml-stylesheet href="https://example.test/a.css"?><svg ')),
+        "a set animation to an outside href (review 6)": ("L1", planted("icon.svg", "<title>", '<set attributeName="href" to="https://example.test/"/><title>')),
+        "a doctype with an entity (review 6)": ("L1", planted("logo-mono.svg", "<svg ", '<!DOCTYPE svg [<!ENTITY e "x">]><svg ')),
+        "an ellipse in another colour (review 7)": ("L1", planted("logo.svg", "<path ", '<ellipse cx="1" cy="1" rx="1" ry="1" fill="#FFFF00"/><path ')),
+        "a stroke on the wordmark (review 7)": ("L1", planted("logo.svg", "<path ", '<path stroke="#FFFF00" ')),
+        "a faded bar (review 7)": ("L1", planted("logo-dark.svg", 'fill="#78AEFF"', 'fill="#78AEFF" opacity="0.1"')),
     }
     for name, (key, mutated) in breaks.items():
         if mutated is None:

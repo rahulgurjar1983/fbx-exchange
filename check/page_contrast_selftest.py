@@ -35,6 +35,12 @@ def main():
         "an rgb() literal in a rule": ("T3", real + "\n.x {\n  border: 1px solid rgb(0 0 0);\n}\n"),
         "a named colour": ("T3", real + "\n.x {\n  outline-color: red;\n}\n"),
         "a colour literal in a custom property outside the tokens": ("T3", real + "\n.x {\n  --mine: #000000;\n}\n"),
+        "a fill undone by a later rule (review 1)": ("T2", real + "\n.x {\n  color: var(--color-on-buy);\n  background: var(--color-buy);\n}\n.x:hover {\n  background: var(--color-surface);\n}\n"),
+        "a rule after an @import statement (review 2)": ("T3", '@import url("a.css");\n' + real + "\n.x {\n  color: #ff0000;\n}\n"),
+        "a named colour in a custom property (review 3)": ("T3", real + "\n.x {\n  --mine: red;\n  color: var(--mine);\n}\n"),
+        "a gradient background (review 4)": ("T3", real + "\n.x {\n  background-image: linear-gradient(red, blue);\n}\n"),
+        "a text fill colour (review 4)": ("T3", real + "\n.x {\n  -webkit-text-fill-color: red;\n}\n"),
+        "a token remapped in a subtree (review 5)": ("T3", real + "\n.x {\n  --color-text: var(--color-bg);\n}\n"),
     }
     for name, (key, text) in breaks.items():
         if not c.check(text)[key]:
