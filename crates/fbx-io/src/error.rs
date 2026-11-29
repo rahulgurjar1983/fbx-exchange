@@ -21,6 +21,7 @@ enum Kind {
     IntegrityBreach(String),
     Expired(String),
     Storage(String),
+    Unanswered(std::time::Duration),
     Unavailable(String),
 }
 
@@ -71,12 +72,40 @@ impl IoError {
         matches!(self.kind, Kind::IntegrityBreach(_))
     }
 
-    pub(crate) fn unanswered(bound: std::time::Duration) -> Self {
+    pub(crate) const fn unanswered(bound: std::time::Duration) -> Self {
         Self {
-            kind: Kind::Storage(format!(
-                "the journal database gave no answer in {} ms",
-                bound.as_millis()
-            )),
+            kind: Kind::Unanswered(bound),
+        }
+    }
+
+    /// The call may succeed if made again (plan 1j hardening item 3): the client's own
+    /// statement bound passed, the connection closed or failed, or the database answered with a
+    /// SQLSTATE of class 08 (connection exception) or 53 (insufficient resources), 40001
+    /// (serialization failure), 40P01 (deadlock), 55P03 (lock not available), 57014 (query
+    /// canceled) or 57P01-57P03 (the server shutting down or starting). Judged by the error's
+    /// type and SQLSTATE, never its text. Anything else, such as a missing grant, is permanent.
+    #[must_use]
+    pub fn is_transient(&self) -> bool {
+        match &self.kind {
+            Kind::Unanswered(_) => true,
+            Kind::Database(e) => e.code().map_or_else(
+                || {
+                    e.is_closed()
+                        || std::error::Error::source(e).is_some_and(|s| s.is::<std::io::Error>())
+                },
+                |code| transient_state(code.code()),
+            ),
+            Kind::Held(_)
+            | Kind::Fenced
+            | Kind::ChainBreak(_)
+            | Kind::GenerationChanged(_)
+            | Kind::Journal(_)
+            | Kind::Migration(_)
+            | Kind::Invalid(_)
+            | Kind::IntegrityBreach(_)
+            | Kind::Expired(_)
+            | Kind::Storage(_)
+            | Kind::Unavailable(_) => false,
         }
     }
 
@@ -168,6 +197,15 @@ impl IoError {
     }
 }
 
+fn transient_state(code: &str) -> bool {
+    code.starts_with("08")
+        || code.starts_with("53")
+        || matches!(
+            code,
+            "40001" | "40P01" | "55P03" | "57014" | "57P01" | "57P02" | "57P03"
+        )
+}
+
 impl fmt::Display for IoError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.kind {
@@ -187,6 +225,11 @@ impl fmt::Display for IoError {
             Kind::IntegrityBreach(detail) => write!(f, "integrity breach: {detail}"),
             Kind::Expired(detail) => write!(f, "expired: {detail}"),
             Kind::Storage(detail) => write!(f, "storage: {detail}"),
+            Kind::Unanswered(bound) => write!(
+                f,
+                "storage: the journal database gave no answer in {} ms",
+                bound.as_millis()
+            ),
             Kind::Unavailable(detail) => write!(f, "unavailable: {detail}"),
         }
     }

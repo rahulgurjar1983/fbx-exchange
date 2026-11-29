@@ -40,6 +40,10 @@ pub const ARCHIVE_WALK_EVERY: Duration = ms(86_400_000);
 /// How long after a walk that failed short of a breach (a database or bucket error) it tries
 /// again (plan 1j section 4.2).
 pub const ARCHIVE_WALK_RETRY: Duration = ms(60_000);
+/// How long the background archive walk may go without recording progress, from its first
+/// failure, before it stops the writer: a dead audit trades on for at most this long (plan 1j
+/// hardening item 3).
+pub const ARCHIVE_WALK_STALL: Duration = ms(3_600_000);
 /// From the server's start to its first `/v1/markets` 200, after any uptime.
 ///
 /// It holds the lease wait, the clock wait, the archive probe, the snapshot and up to an hour

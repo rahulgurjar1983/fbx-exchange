@@ -1549,6 +1549,10 @@ enum Command {
         page: fbx_io::WalkPage,
         reply: oneshot::Sender<Result<(), Walked>>,
     },
+    WalkStalled {
+        why: String,
+        reply: oneshot::Sender<String>,
+    },
     SegmentDefinitions {
         generation: Option<Generation>,
         after: u64,
@@ -2254,10 +2258,12 @@ impl App {
     /// expiry by `clock`; a page on an untrusted reading fails the walk. Only each
     /// page's verdict goes through the service loop, which records it under the lease, so no
     /// bucket read holds up a request or a seal. It walks once at once, then at each 00:00 UTC
-    /// by `clock`; a walk that fails short of a breach is tried again after
-    /// `ARCHIVE_WALK_RETRY`. Each walk ends with `archive walk: <n> checked, <e> expired, done
-    /// in <ms> ms` to `report`. It ends, giving why, once the writer has stopped, as it does
-    /// right after a breach is recorded.
+    /// by `clock`; a walk that fails short of a breach for a transient reason is tried again
+    /// after `ARCHIVE_WALK_RETRY`, and one the writer cannot record for a permanent reason is not
+    /// tried again (plan 1j hardening item 3). Once `ARCHIVE_WALK_STALL` has passed since its
+    /// first failure with no page recorded since, it stops the writer. Each walk ends with
+    /// `archive walk: <n> checked, <e> expired, done in <ms> ms` to `report`. It ends, giving
+    /// why, once the writer has stopped, as it does right after a breach is recorded.
     pub fn archive_walk<C: Clock + 'static>(
         &self,
         journal_url: String,
@@ -2267,23 +2273,43 @@ impl App {
     ) -> impl Future<Output = String> + Send + 'static {
         let commands = self.state.commands.clone();
         async move {
+            let mut failing: Option<Duration> = None;
             loop {
                 let began = clock.monotonic();
-                let wait = match walk_once(&commands, &journal_url, &store, &clock).await {
+                let mut noted = false;
+                let walked = walk_once(&commands, &journal_url, &store, &clock, &mut noted).await;
+                if noted {
+                    failing = None;
+                }
+                let wait = match walked {
                     Ok((checked, expired)) => {
                         let took = clock.monotonic().saturating_sub(began).as_millis();
                         report(&format!(
                             "archive walk: {checked} checked, {expired} expired, done in {took} ms"
                         ));
+                        failing = None;
                         until_next_walk(clock.now())
                     }
                     Err(Walked::Stopped(why)) => return why,
                     Err(Walked::Failed(why)) => {
+                        let since = *failing.get_or_insert(began);
+                        let stall = since.saturating_add(fbx_budget::ARCHIVE_WALK_STALL);
+                        if clock.monotonic() >= stall {
+                            return stalled(&commands, &why).await;
+                        }
                         report(&format!(
                             "archive walk: failed, tried again in {} s: {why}",
                             fbx_budget::ARCHIVE_WALK_RETRY.as_secs()
                         ));
                         fbx_budget::ARCHIVE_WALK_RETRY
+                    }
+                    Err(Walked::Broken(why)) => {
+                        let since = *failing.get_or_insert(began);
+                        report(&format!("archive walk: stopped, not retried: {why}"));
+                        clock
+                            .wake_at(since.saturating_add(fbx_budget::ARCHIVE_WALK_STALL))
+                            .await;
+                        return stalled(&commands, &why).await;
                     }
                 };
                 clock.wake_at(clock.monotonic().saturating_add(wait)).await;
@@ -2569,6 +2595,7 @@ fn cause_text(cause: &Mutex<Option<String>>) -> String {
 enum Walked {
     Stopped(String),
     Failed(String),
+    Broken(String),
 }
 
 fn until_next_walk(now: fbx_journal::UtcMicros) -> Duration {
@@ -2582,11 +2609,35 @@ fn until_next_walk(now: fbx_journal::UtcMicros) -> Duration {
     Duration::from_micros(next.saturating_sub(now.get()))
 }
 
+/// Stops the writer on a walk that recorded no progress for `ARCHIVE_WALK_STALL`, and gives the
+/// stop's cause.
+async fn stalled(commands: &mpsc::Sender<Command>, why: &str) -> String {
+    let why = format!(
+        "the archive walk made no progress for {} s: {why}",
+        fbx_budget::ARCHIVE_WALK_STALL.as_secs()
+    );
+    let (reply, answer) = oneshot::channel();
+    if commands
+        .send(Command::WalkStalled {
+            why: why.clone(),
+            reply,
+        })
+        .await
+        .is_err()
+    {
+        return format!("{why}; the service loop has ended");
+    }
+    answer
+        .await
+        .unwrap_or_else(|_e| format!("{why}; the service loop has ended"))
+}
+
 async fn walk_once<C: Clock>(
     commands: &mpsc::Sender<Command>,
     journal_url: &str,
     store: &SegmentStore,
     clock: &C,
+    noted: &mut bool,
 ) -> Result<(u64, u64), Walked> {
     let ended = |_e| Walked::Stopped("the service loop has ended".to_owned());
     let failed = |e: fbx_io::IoError| Walked::Failed(e.to_string());
@@ -2623,6 +2674,7 @@ async fn walk_once<C: Clock>(
                 .await
                 .map_err(|_e| Walked::Stopped("the service loop has ended".to_owned()))?;
             answer.await.map_err(ended)??;
+            *noted = true;
         }
         if done || breached {
             return Ok((checked, expired));
@@ -3071,11 +3123,18 @@ async fn dispatch<C: Clock + 'static, F: Feed>(
                 if service.writer().is_stopped() {
                     *cause.lock().unwrap_or_else(PoisonError::into_inner) = Some(why.clone());
                     Walked::Stopped(why)
-                } else {
+                } else if e.is_transient() {
                     Walked::Failed(format!("the writer could not record the page: {why}"))
+                } else {
+                    Walked::Broken(format!("the writer cannot record the page: {why}"))
                 }
             });
             let _ = reply.send(noted);
+        }
+        Command::WalkStalled { why, reply } => {
+            let why = service.stop_for_stalled_walk(&why).to_string();
+            *cause.lock().unwrap_or_else(PoisonError::into_inner) = Some(why.clone());
+            let _ = reply.send(why);
         }
         Command::SegmentDefinitions {
             generation,
@@ -4176,6 +4235,10 @@ impl Command {
             }
             Self::NoteWalk { reply, .. } => {
                 let _ = reply.send(Err(Walked::Stopped("the writer has stopped".to_owned())));
+                return;
+            }
+            Self::WalkStalled { reply, .. } => {
+                let _ = reply.send("the writer has stopped".to_owned());
                 return;
             }
             Self::CreateKey { reply, .. } => {

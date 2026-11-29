@@ -647,17 +647,19 @@ impl Writer {
     }
 
     /// Records one page of the background archive walk under the lease (plan 1j section 4.2):
-    /// how far the walk has compared the bucket with the rows, and any breach it found there. A
-    /// page with a breach is recorded first; then the writer stops, so it trades no more, and
-    /// every later start refuses on the recorded breach.
+    /// how far the walk has compared the bucket with the rows, and any breach it found there.
+    /// The writer latches its stop first, so nothing goes out while it records; a page with a
+    /// breach then leaves it stopped, whether or not the row was written, and every later start
+    /// refuses on a recorded breach.
     ///
     /// # Errors
     ///
     /// Fails with [`WriterError::is_integrity_breach`] on a page with a breach, recorded or not
     /// (the error then says it could not be recorded, and why), and with
-    /// [`WriterError::is_fenced`] on a lost lease; each of them stops the writer. A database
-    /// error recording a clean page fails the call but leaves the writer trading, so the walk
-    /// tries the page again.
+    /// [`WriterError::is_fenced`] on a lost lease; each of them stops the writer. Any other
+    /// error recording a clean page fails the call but leaves the writer trading: the walk tries
+    /// the page again only when [`WriterError::is_transient`], and otherwise stops walking
+    /// (plan 1j hardening item 3).
     pub async fn note_walk(&mut self, page: &WalkPage) -> Result<(), WriterError> {
         self.running()?;
         let latch = self.stop.latch();
@@ -671,6 +673,13 @@ impl Writer {
                 noted
             }
         }
+    }
+
+    /// Stops the writer because the background archive walk recorded no progress for
+    /// `ARCHIVE_WALK_STALL` (plan 1j hardening item 3), and gives the stop's cause, `why`.
+    pub fn stop_for_stalled_walk(&mut self, why: &str) -> WriterError {
+        let _ = self.stop.latch();
+        WriterError::audit_stalled(why)
     }
 
     async fn record_walk(&mut self, page: &WalkPage) -> Result<(), WriterError> {
