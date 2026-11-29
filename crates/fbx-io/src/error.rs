@@ -1,6 +1,6 @@
 use std::fmt;
 
-use fbx_journal::{Generation, JournalError};
+use fbx_journal::{Generation, JournalError, SegmentKey};
 
 /// Why a journal database or storage call failed.
 #[derive(Debug)]
@@ -37,6 +37,17 @@ impl IoError {
         Self {
             kind: Kind::IntegrityBreach(detail.to_string()),
         }
+    }
+
+    /// A `segment_confirmed` names `segment`, ending at `last`, past `acknowledged`, the end of
+    /// the run the bucket holds: a confirmation is journaled only after its segment's put, so the
+    /// object was in the bucket and is lost (plan 1j hardening item 5). An integrity breach.
+    #[must_use]
+    pub fn confirmed_but_missing(segment: SegmentKey, last: u64, acknowledged: u64) -> Self {
+        Self::integrity_breach(format!(
+            "segment {segment}, ending at {last}, was confirmed after its put but is missing from \
+             the bucket, whose run ends at {acknowledged}: a lost upload; run check-archive"
+        ))
     }
 
     pub(crate) fn expired(detail: impl fmt::Display) -> Self {

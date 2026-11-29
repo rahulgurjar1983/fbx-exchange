@@ -6,7 +6,7 @@ use fbx_budget::{Op, Threshold};
 use fbx_core::engine::{Answer, Engine, Place};
 use fbx_core::{AccountId, Lots, OrderId, Price};
 use fbx_io::{
-    Archiver, Breach, JournalDb, Published, SegmentDefinitions, SegmentStore, Stopped, WalkMark,
+    Archiver, Breach, IoError, JournalDb, Published, SegmentDefinitions, SegmentStore, Stopped, WalkMark,
     WalkPage,
 };
 use fbx_journal::{
@@ -749,7 +749,9 @@ impl Writer {
     /// Checks every `segment_confirmed` on the active chain against its segment's row, a page at
     /// a time with a lease check before each read (record format 2, section 2): one that names
     /// no defined segment, or another last record than the row's, refuses the start, naming the
-    /// segment.
+    /// segment. One whose segment ends past the archive's acknowledged point refuses it as an
+    /// integrity breach: that segment was put before it was confirmed, so the bucket lost it
+    /// (plan 1j hardening item 5).
     async fn check_confirmations(&mut self) -> Result<(), WriterError> {
         let through = self.chain.head().position.seq();
         let mut after = 0;
@@ -774,6 +776,12 @@ impl Writer {
                         "the segment_confirmed at {} names segment {segment} ending at {last}, which is not its row's",
                         r.position
                     )));
+                }
+                let acknowledged = self.archiver.acknowledged().map_or(0, |c| c.position.seq());
+                if last.seq() > acknowledged {
+                    return Err(
+                        IoError::confirmed_but_missing(segment, last.seq(), acknowledged).into(),
+                    );
                 }
             }
         }
