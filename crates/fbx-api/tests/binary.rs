@@ -1320,6 +1320,28 @@ async fn a_standby_answers_standby_on_every_listener() {
     x.serving().await;
     let (_writer, _writer_out) = x.beside("standby-b");
     answers_standby(&mut x).await;
+    let public = x.addr().await;
+    for path in ["/v1/status", "/v1/live", "/v1/markets"] {
+        for method in ["POST", "PUT", "DELETE", "PATCH", "OPTIONS"] {
+            let answer = told(public, method, path).await.expect("an answer");
+            is_standby_refusal(&answer);
+            assert_eq!(answer.2["state"], "standby", "{method} {path}: {}", answer.2);
+        }
+    }
+    let head = told(public, "HEAD", "/v1/live").await.expect("an answer");
+    assert_eq!(
+        (head.0, head.2),
+        (200, Value::Null),
+        "HEAD /v1/live answers as GET does, with no body"
+    );
+    for path in ["/v1/status", "/v1/markets"] {
+        let (status, retry_after, _) = told(public, "HEAD", path).await.expect("an answer");
+        assert_eq!(
+            (status, retry_after.is_some_and(|s| s >= 1)),
+            (503, true),
+            "HEAD {path} is refused with Retry-After"
+        );
+    }
     let at = internal_listeners(&mut x).await;
     for (client, port, route) in [
         (
@@ -1342,16 +1364,19 @@ async fn a_standby_answers_standby_on_every_listener() {
             ("GET", "/v1/status", 503),
             ("GET", "/v1/live", 200),
             ("POST", route, 503),
+            ("POST", "/v1/status", 503),
+            ("DELETE", "/v1/live", 503),
+            ("PUT", "/v1/live", 503),
+            ("PATCH", route, 503),
         ] {
             let url = internal_url(port, path);
-            let request = if method == "POST" {
-                client
-                    .post(&url)
-                    .header("content-type", "application/json")
-                    .body("{}")
-            } else {
-                client.get(&url)
-            };
+            let request = client
+                .request(
+                    reqwest::Method::from_bytes(method.as_bytes()).expect("a method"),
+                    &url,
+                )
+                .header("content-type", "application/json")
+                .body("{}");
             let answer = request.send().await.expect("the internal listener answers");
             let status = answer.status().as_u16();
             let retry_after = answer
