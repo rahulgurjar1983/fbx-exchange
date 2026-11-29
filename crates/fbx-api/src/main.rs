@@ -91,7 +91,9 @@
 //! other request 503 `standby`, asks for the lease every `ACQUIRE_POLL`, and takes over once
 //! the lease is free. A database that stops answering meanwhile is asked again, not a reason to
 //! exit. After the take it opens its journal and key store connections again and re-runs its
-//! checks under the lease. It prints `standby: holder <holder> waits for the writer lease` and
+//! checks under the lease, all within `TAKEOVER_CONNECT_BOUND` of the lease's acquisition; a
+//! step still running then ends the start and leaves the lease to lapse. It prints
+//! `standby: holder <holder> waits for the writer lease` and
 //! `takeover: epoch <n> from <old holder> by <holder> after <ms> ms` to stderr, the old holder
 //! being the one the last refused try named. With `FBX_HOLDER` unset each process draws its own
 //! holder, `fbx-exchange-<pid>-<8 hex digits>`.
@@ -1391,10 +1393,15 @@ async fn try_lease(s: &Settings, seen: &mut Option<String>) -> Result<Option<Jou
 /// slice 2): every listener answers [`unavailable::holding`] in [`State::Standby`], and it asks
 /// again every [`fbx_budget::ACQUIRE_POLL`] until the lease is free. At the take the listeners
 /// stop answering; requests then wait in the sockets' queues until the writer serves them.
-async fn standby(s: &Settings, bound: &[listeners::Bound]) -> Result<JournalDb, String> {
+/// Answers the leased journal and the deadline of every step after the take:
+/// `TAKEOVER_CONNECT_BOUND` from the moment the lease was acquired.
+async fn standby(
+    s: &Settings,
+    bound: &[listeners::Bound],
+) -> Result<(JournalDb, tokio::time::Instant), StartEnded> {
     let mut seen = None;
     if let Some(db) = try_lease(s, &mut seen).await? {
-        return Ok(db);
+        return Ok((db, tokio::time::Instant::now() + TAKEOVER_CONNECT_TIMEOUT));
     }
     eprintln!("standby: holder {} waits for the writer lease", s.holder);
     let waited = tokio::time::Instant::now();
@@ -1417,18 +1424,23 @@ async fn standby(s: &Settings, bound: &[listeners::Bound]) -> Result<JournalDb, 
             )]
             tokio::time::sleep(fbx_budget::ACQUIRE_POLL).await;
             if let Some(db) = try_lease(s, &mut seen).await? {
-                return Ok::<_, String>(db);
+                return Ok::<_, String>((
+                    db,
+                    tokio::time::Instant::now() + TAKEOVER_CONNECT_TIMEOUT,
+                ));
             }
         }
     };
-    let db = tokio::select! {
+    let (db, deadline) = tokio::select! {
         served = &mut holding => {
-            return Err(served.err().unwrap_or_else(|| "the standby listeners stopped".to_owned()));
+            return Err(StartEnded::Failed(
+                served.err().unwrap_or_else(|| "the standby listeners stopped".to_owned()),
+            ));
         }
         db = asking => db?,
     };
     let _: Result<(), ()> = taken.send(());
-    holding.await?;
+    by(deadline, "the standby listeners' stop", holding).await?;
     eprintln!(
         "takeover: epoch {} from {} by {} after {} ms",
         db.epoch(),
@@ -1436,24 +1448,75 @@ async fn standby(s: &Settings, bound: &[listeners::Bound]) -> Result<JournalDb, 
         s.holder,
         waited.elapsed().as_millis()
     );
-    Ok(db)
+    Ok((db, deadline))
+}
+
+/// Why a start ended after it asked for the writer lease (plan 1zg section 5.1).
+enum StartEnded {
+    /// A step after the take was not done within `TAKEOVER_CONNECT_BOUND` of the lease's
+    /// acquisition. The lease is left to lapse, not released: the release is a call on the same
+    /// journal connection whose step may be the one that is late, so it could not be bounded
+    /// inside the deadline. That keeps the property: this process started no writer and wrote
+    /// nothing under its epoch, it exits at once and its sessions close with it, a successor
+    /// takes only once the lease has expired and under the next epoch, and any write still
+    /// sent under this epoch is fenced at commit.
+    Late(&'static str),
+    /// A step failed or a check refused, as the text says.
+    Failed(String),
+}
+
+impl From<String> for StartEnded {
+    fn from(why: String) -> Self {
+        Self::Failed(why)
+    }
+}
+
+impl From<StartEnded> for String {
+    fn from(ended: StartEnded) -> Self {
+        match ended {
+            StartEnded::Late(step) => format!(
+                "after the take: {step}: not done within {} ms of the take; the lease is left \
+                 to lapse",
+                TAKEOVER_CONNECT_TIMEOUT.as_millis()
+            ),
+            StartEnded::Failed(why) => why,
+        }
+    }
+}
+
+/// Runs `step`, one of the steps after the take, in the time left before `deadline`.
+async fn by<T>(
+    deadline: tokio::time::Instant,
+    step: &'static str,
+    work: impl Future<Output = Result<T, String>>,
+) -> Result<T, StartEnded> {
+    tokio::time::timeout_at(deadline, work)
+        .await
+        .map_err(|_elapsed| StartEnded::Late(step))?
+        .map_err(StartEnded::Failed)
 }
 
 /// Takes the writer lease, as a standby while another holds it, and judges `terms` again on
 /// what the journal holds under it, before anything is written (spec 1z section 3). Answers the
-/// leased journal and how the writer starts, or, with the lease released, why
-/// `FBX_LAUNCH_TERMS` is refused.
+/// leased journal, how the writer starts and the deadline of the steps after the take, or, with
+/// the lease released, why `FBX_LAUNCH_TERMS` is refused.
 async fn leased(
     s: &Settings,
     terms: Option<&fbx_journal::Custody>,
     backup: &BackupSource,
     bound: &[listeners::Bound],
-) -> Result<Result<(JournalDb, launch_terms::Start), String>, String> {
-    let db = standby(s, bound).await?;
-    let launched = db
-        .record_at(1)
-        .await
-        .map_err(|e| format!("FBX_JOURNAL_URL: {e}"))?;
+) -> Result<Result<(JournalDb, launch_terms::Start, tokio::time::Instant), String>, StartEnded> {
+    let (db, deadline) = standby(s, bound).await?;
+    let launched = by(deadline, "the launch record read", async {
+        #[cfg(feature = "test-util")]
+        pause_for_test("take_record").await?;
+        let launched = db
+            .record_at(1)
+            .await
+            .map_err(|e| format!("FBX_JOURNAL_URL: {e}"))?;
+        Ok::<_, String>(launched)
+    })
+    .await?;
     let start = match launch_terms::judge(terms, launched.as_ref()) {
         Ok(start) => start,
         Err(why) => {
@@ -1467,41 +1530,37 @@ async fn leased(
         launched.as_ref().is_some_and(fbx_io::launches_mainnet),
         backup,
     )?;
-    Ok(Ok((db, start)))
+    Ok(Ok((db, start, deadline)))
 }
 
 /// After the take, opens the API journal and key store connections, installs the key store's
-/// schema and asks the archive checks again, all within `TAKEOVER_CONNECT_BOUND` (plan 1zg
+/// schema and asks the archive checks again, each in the time left before `deadline` (plan 1zg
 /// section 5.1). An archive refusal releases the lease first.
 async fn opened_after_the_take(
     s: &Settings,
     pilot: Option<&PilotBuckets>,
-    db: JournalDb,
+    (db, deadline): (JournalDb, tokio::time::Instant),
     watched: &mut tokio::task::JoinSet<String>,
-) -> Result<(JournalDb, tokio_postgres::Client, tokio_postgres::Client), String> {
-    let (opened, archive) = tokio::time::timeout(TAKEOVER_CONNECT_TIMEOUT, async {
-        tokio::join!(
-            async {
-                let api_journal = connect(&s.journal_url, "FBX_JOURNAL_URL", watched).await?;
-                let keys_db = key_store(&s.keys_url, watched).await?;
-                Ok::<_, String>((api_journal, keys_db))
-            },
-            check_archive(s, pilot)
-        )
-    })
-    .await
-    .map_err(|_e| {
-        format!(
-            "FBX_JOURNAL_URL, FBX_KEYS_URL and the archive checks: not done within {} ms of the \
-             take",
-            TAKEOVER_CONNECT_TIMEOUT.as_millis()
-        )
-    })?;
-    if let Err(why) = archive {
-        db.release()
-            .await
-            .map_err(|e| format!("after the take: {why}; FBX_JOURNAL_URL: {e}"))?;
-        return Err(format!("after the take: {why}"));
+) -> Result<(JournalDb, tokio_postgres::Client, tokio_postgres::Client), StartEnded> {
+    let (opened, archive) = tokio::join!(
+        by(deadline, "FBX_JOURNAL_URL and FBX_KEYS_URL", async {
+            #[cfg(feature = "test-util")]
+            pause_for_test("take_connect").await?;
+            let api_journal = connect(&s.journal_url, "FBX_JOURNAL_URL", watched).await?;
+            let keys_db = key_store(&s.keys_url, watched).await?;
+            Ok::<_, String>((api_journal, keys_db))
+        }),
+        by(deadline, "the archive checks", check_archive(s, pilot))
+    );
+    match archive {
+        Err(StartEnded::Failed(why)) => {
+            db.release()
+                .await
+                .map_err(|e| format!("after the take: {why}; FBX_JOURNAL_URL: {e}"))?;
+            return Err(StartEnded::Failed(format!("after the take: {why}")));
+        }
+        Err(late) => return Err(late),
+        Ok(()) => {}
     }
     let (api_journal, keys_db) = opened?;
     Ok((db, api_journal, keys_db))
@@ -1584,15 +1643,24 @@ async fn run() -> Result<ExitCode, String> {
     }
     #[cfg(feature = "test-util")]
     pause_for_test("pre_lease").await?;
-    let (db, start) = match Box::pin(leased(&s, terms.as_ref(), &backup, &listeners)).await? {
-        Ok(leased) => leased,
-        Err(why) => return Ok(launch_terms_refused(&why)),
-    };
-    let (mut db, api_journal, keys_db) =
-        Box::pin(opened_after_the_take(&s, pilot.as_ref(), db, &mut watched)).await?;
-    check_trust(&mut db, &*clock)
-        .await
-        .map_err(|e| format!("FBX_JOURNAL_URL: {e}"))?;
+    let (db, start, deadline) =
+        match Box::pin(leased(&s, terms.as_ref(), &backup, &listeners)).await? {
+            Ok(leased) => leased,
+            Err(why) => return Ok(launch_terms_refused(&why)),
+        };
+    let (mut db, api_journal, keys_db) = Box::pin(opened_after_the_take(
+        &s,
+        pilot.as_ref(),
+        (db, deadline),
+        &mut watched,
+    ))
+    .await?;
+    by(deadline, "the clock trust check", async {
+        check_trust(&mut db, &*clock)
+            .await
+            .map_err(|e| format!("FBX_JOURNAL_URL: {e}"))
+    })
+    .await?;
     if clock.health().is_fault() {
         return Err("the clock lost its trust while the lease was taken".to_owned());
     }
@@ -1647,13 +1715,20 @@ const fn held_for_test<W>(walk: W) -> W {
     walk
 }
 
-/// Waits at `point` when `FBX_TEST_PAUSE` is `<point>:<fifo>`: the binary opens the FIFO to read,
-/// which waits for a writer, and goes on once the writer closes it. Built for tests only.
+/// Waits at `point` when `FBX_TEST_PAUSE` names it, as one or more `<point>:<fifo>` separated by
+/// commas: the binary opens the FIFO to read, which waits for a writer, and goes on once the
+/// writer closes it. The wait is on a thread of its own, not the runtime's, so a bound that runs
+/// out while the binary is held there can still end the process. Built for tests only.
 #[cfg(feature = "test-util")]
 async fn pause_for_test(point: &'static str) -> Result<(), String> {
-    tokio::task::spawn_blocking(move || pause_here_for_test(point))
-        .await
-        .map_err(|e| format!("FBX_TEST_PAUSE: {e}"))?
+    let (done, paused) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("test-pause".to_owned())
+        .spawn(move || {
+            let _ = done.send(pause_here_for_test(point));
+        })
+        .map_err(|e| format!("FBX_TEST_PAUSE: {e}"))?;
+    paused.await.map_err(|e| format!("FBX_TEST_PAUSE: {e}"))?
 }
 
 /// [`pause_for_test`] on the calling thread, for a stop point inside a blocking step.
@@ -1663,17 +1738,19 @@ fn pause_here_for_test(point: &str) -> Result<(), String> {
     let Some(value) = setting("FBX_TEST_PAUSE")? else {
         return Ok(());
     };
-    let (at, fifo) = value
-        .split_once(':')
-        .ok_or_else(|| format!("FBX_TEST_PAUSE {value} is not <point>:<fifo>"))?;
-    if at != point {
-        return Ok(());
+    for one in value.split(',') {
+        let (at, fifo) = one
+            .split_once(':')
+            .ok_or_else(|| format!("FBX_TEST_PAUSE {value} is not <point>:<fifo>[,...]"))?;
+        if at == point {
+            let mut held = Vec::new();
+            return std::fs::File::open(fifo)
+                .and_then(|mut file| file.read_to_end(&mut held))
+                .map(|_| ())
+                .map_err(|e| format!("FBX_TEST_PAUSE {fifo}: {e}"));
+        }
     }
-    let mut held = Vec::new();
-    std::fs::File::open(fifo)
-        .and_then(|mut file| file.read_to_end(&mut held))
-        .map(|_| ())
-        .map_err(|e| format!("FBX_TEST_PAUSE {fifo}: {e}"))
+    Ok(())
 }
 
 async fn serve(
