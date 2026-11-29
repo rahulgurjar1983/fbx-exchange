@@ -2613,13 +2613,39 @@ async fn a_key_store_that_falls_silent_after_the_take_ends_the_start_inside_the_
     );
 }
 
-/// Opens `fifo` to write, which waits until a binary reaches the `FBX_TEST_PAUSE` stop point
-/// that names it, and answers the open end: the binary stays held there until it is dropped.
-async fn holding(fifo: PathBuf) -> std::fs::File {
-    tokio::task::spawn_blocking(move || std::fs::OpenOptions::new().write(true).open(fifo))
-        .await
-        .expect("the hold task")
-        .expect("the held binary opened the FIFO")
+/// Linux's `O_NONBLOCK`: a FIFO opened to write with it fails `ENXIO` while no reader has it open.
+const O_NONBLOCK: i32 = 0o4000;
+/// Linux's `ENXIO`.
+const ENXIO: i32 = 6;
+
+/// Opens `fifo` to write once a binary reaches the `FBX_TEST_PAUSE` stop point that names it,
+/// asking a tick at a time for at most `within`, and answers the open end: the binary stays held
+/// there until it is dropped. A binary that never reaches the point fails the test at `within`.
+async fn holding(fifo: &Path, within: Duration) -> std::fs::File {
+    use std::os::unix::fs::OpenOptionsExt;
+    let from = std::time::Instant::now();
+    loop {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(O_NONBLOCK)
+            .open(fifo)
+        {
+            Ok(file) => return file,
+            Err(e) if e.raw_os_error() == Some(ENXIO) => {
+                assert!(
+                    from.elapsed() < within,
+                    "the binary never reached the stop point {} within {within:?}",
+                    fifo.display()
+                );
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "asks a tick at a time until the binary opens the stop point's FIFO"
+                )]
+                tokio::time::sleep(fbx_budget::TICK).await;
+            }
+            Err(e) => panic!("the stop point {}: {e}", fifo.display()),
+        }
+    }
 }
 
 #[tokio::test]
@@ -2648,9 +2674,7 @@ async fn a_take_whose_steps_run_late_ends_at_the_bound_from_the_acquisition() {
     answers_standby(&mut x).await;
     writer.kill().await.expect("the writer is killed");
     fbx_test_db::advance_lease_clock(&x.journal_admin(), LEASE_GONE).await;
-    let held = tokio::time::timeout(fbx_budget::MIN_LEASE, holding(record))
-        .await
-        .expect("the take reaches its launch record read");
+    let held = holding(&record, fbx_budget::MIN_LEASE).await;
     let acquired = std::time::Instant::now();
     assert_eq!(
         lease_row(&x).await,
@@ -2663,10 +2687,7 @@ async fn a_take_whose_steps_run_late_ends_at_the_bound_from_the_acquisition() {
     )]
     tokio::time::sleep(fbx_budget::TAKEOVER_CONNECT_BOUND / 2).await;
     drop(held);
-    let _connections_held =
-        tokio::time::timeout(fbx_budget::TAKEOVER_CONNECT_BOUND, holding(connections))
-            .await
-            .expect("the take reaches its connections");
+    let _connections_held = holding(&connections, fbx_budget::TAKEOVER_CONNECT_BOUND).await;
     let stderr = x.exit().await;
     let ended = acquired.elapsed();
     let bound = fbx_budget::TAKEOVER_CONNECT_BOUND;
