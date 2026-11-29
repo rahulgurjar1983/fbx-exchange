@@ -909,11 +909,13 @@ def next_account(page):
 PASSWORD_CHANGED = "your password is changed"
 PASSWORDS_DIFFER = "The two new passwords are not the same; type the same new password twice."
 PASSWORD_REFRESH = "To change your password, sign in again: a password change needs a sign-in from the last few minutes."
-PASSWORD_UNKNOWN = "The answer was lost, so the change may have gone through. When you next sign in, try the new password first, then the old one."
-PASSWORD_CHANGED_BUT = "your password is changed, but Trading could not open: "
+PASSWORD_UNKNOWN = "The answer could not be read, so the change may have gone through. When you next sign in, try the new password first, then the old one."
+PASSWORD_CHANGED_BUT = "your password is changed, but "
 SETTINGS_SUBMIT = re.compile(r".*/auth/self-service/settings\?flow=.*")
 SETTINGS_START = re.compile(r".*/auth/self-service/settings/browser$")
 MARKETS = re.compile(r".*/v1/markets$")
+KEYS = re.compile(r".*/v1/keys$")
+SESSION_READ = re.compile(r".*/v1/session$")
 
 
 def password_fields(page):
@@ -1023,34 +1025,72 @@ def password_change(run):
     heading(page, "Change password")
     passed("password_change_shows_a_429_as_too_many_requests: the screen stays and says to wait")
 
+    upstream = []
+
+    def answered_by_kratos(route):
+        answer = route.fetch()
+        try:
+            state = answer.json().get("state")
+        except Exception:
+            state = None
+        upstream.append((answer.status, state))
+
     def lose(route):
-        route.fetch()
+        answered_by_kratos(route)
         route.abort()
 
-    lost = secrets.token_urlsafe(18)
-    page.route(SETTINGS_SUBMIT, lose)
-    start = len(run.requests)
-    password_form(page, lost, lost)
-    expect(page.get_by_role("alert")).to_have_text(PASSWORD_UNKNOWN)
-    page.unroute(SETTINGS_SUBMIT)
-    if password_fields(page) != ["", ""]:
-        fail("after a lost answer to a password change the typed passwords stay in the form")
-    if len(settings_posts(run, start)) != 1:
-        fail("a password change whose answer was lost was not sent exactly once")
-    passed("password_change_with_a_lost_answer_says_the_change_may_have_gone_through: the submission reached Kratos, its answer was dropped, the fields are empty and the alert says to try the new password first, then the old one")
+    def bad_gateway(route):
+        answered_by_kratos(route)
+        route.fulfill(status=502, headers={"Cache-Control": "no-store"}, body="bad gateway")
 
-    page.route(MARKETS, lambda route: route.fulfill(status=503, headers={"Cache-Control": "no-store"}, json={"code": "unavailable", "message": "the exchange is not answering"}))
-    start = len(run.requests)
-    password_form(page, new, new)
-    expect(status_line(page)).to_have_text(PASSWORD_CHANGED_BUT + "the exchange is not answering; try again shortly")
-    page.unroute(MARKETS)
-    if password_fields(page) != ["", ""]:
-        fail("after a password change the typed passwords stay in the form")
-    if len(settings_posts(run, start)) != 1:
-        fail("a password change was not sent exactly once")
+    def unreadable(route):
+        answered_by_kratos(route)
+        route.fulfill(status=200, headers={"Cache-Control": "no-store", "Content-Type": "application/json"}, body="{not json")
+
+    unknown = []
+    for name, handler in (("lost", lose), ("502", bad_gateway), ("unreadable 200", unreadable)):
+        changed = secrets.token_urlsafe(18)
+        unknown.append(changed)
+        upstream.clear()
+        page.route(SETTINGS_SUBMIT, handler)
+        start = len(run.requests)
+        password_form(page, changed, changed)
+        expect(page.get_by_role("alert")).to_have_text(PASSWORD_UNKNOWN)
+        page.unroute(SETTINGS_SUBMIT)
+        if upstream != [(200, "success")]:
+            fail(f"the {name} answer's submission was not accepted by Kratos, so the check proves nothing: {upstream}")
+        if password_fields(page) != ["", ""]:
+            fail(f"after a {name} answer to a password change the typed passwords stay in the form")
+        if len(settings_posts(run, start)) != 1:
+            fail(f"a password change answered {name} was not sent exactly once")
+    passed("password_change_with_a_lost_answer_says_the_change_may_have_gone_through: Kratos accepted each submission, and with its answer dropped, replaced by a 502 or by an unreadable 200 body, the fields are empty and the alert says to try the new password first, then the old one")
+
+    def changed_but(route_pattern, handler, reason, screen):
+        changed = secrets.token_urlsafe(18)
+        page.route(route_pattern, handler)
+        start = len(run.requests)
+        password_form(page, changed, changed)
+        expect(status_line(page)).to_have_text(PASSWORD_CHANGED_BUT + reason)
+        heading(page, screen)
+        page.unroute(route_pattern)
+        if screen == "Change password" and password_fields(page) != ["", ""]:
+            fail("after a password change the typed passwords stay in the form")
+        if len(settings_posts(run, start)) != 1:
+            fail("a password change was not sent exactly once")
+        return changed
+
+    unavailable = {"status": 503, "headers": {"Cache-Control": "no-store"}, "json": {"code": "unavailable", "message": "the exchange is not answering"}}
+    changed_but(MARKETS, lambda route: route.fulfill(**unavailable), "the exchange is not answering; try again shortly", "Change password")
     write(page, page.get_by_role("button", name="Back to trading"))
     heading(page, "Trading")
-    passed("password_change_that_cannot_reopen_trading_says_both_facts: with /v1/markets answering 503 the fields are empty and the status says the password is changed and why Trading could not open; Back to trading opens it")
+    open_password_change(page)
+    changed_but(KEYS, lambda route: route.abort(), "the keys could not be read; refresh to try again", "Trading")
+    open_password_change(page)
+    new = changed_but(SESSION_READ, lambda route: route.fulfill(status=401, headers={"Cache-Control": "no-store"}, json={"code": "session", "message": "no active session"}),
+                      "your session ended; sign in again", "Sign in")
+    page.reload()
+    heading(page, "Trading")
+    passed("password_change_that_cannot_reopen_trading_says_both_facts: when /v1/markets answers 503, the keys read fails or a session read answers 401 right after the change, the status says the password is changed and what failed, on the screen that failure leaves (Change password, Trading, Sign in), never the success line alone")
     if other.request.get("/v1/session").status != 200:
         fail("another session of the identity ended at the password change, which kratos.yml does not configure")
     since = authenticated_at(other)
@@ -1064,7 +1104,7 @@ def password_change(run):
     page.get_by_label("Password").fill(new)
     page.get_by_role("button", name="Sign in").click()
     step = second_factor(page, secret, step)
-    kept_out(run, page, (password, lost, new))
+    kept_out(run, page, (password, *unknown, new))
     passed("password_change_replaces_the_old_password: the old one is refused, the new one and TOTP sign in, and no password reached a URL, the console or browser storage")
     ctx.close()
     return {"ctx": other_ctx, "email": email, "password": new, "secret": secret, "step": step, "since": since}
