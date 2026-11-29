@@ -24,6 +24,9 @@
         - { path: /opt/fbx/caddy/config, owner: "65532", mode: "0700" }
         - { path: /opt/fbx/caddy/log, owner: "65532", mode: "0750" }
 
+    - name: The front log's existing files are tightened too
+      ansible.builtin.import_tasks: pilot-front-log.yml
+
     - name: The phase, its secrets and the invite list
       ansible.builtin.import_tasks: pilot-phase.yml
 
