@@ -18694,6 +18694,36 @@ async fn a_walk_held_past_the_stall_bound_stops_the_writer() {
 }
 
 #[tokio::test]
+async fn a_walk_failing_late_counts_the_stall_from_the_failure() {
+    let p = parts().await;
+    let writer = seeded(&p, 5).await;
+    let clock = Arc::new(ManualClock::new(now_micros(), HEALTHY));
+    let s = Box::pin(serve_writer(p, Arc::clone(&clock), config(), writer)).await;
+    let (walk, mut lines) = held_walk(&s, &clock).await;
+    clock.advance(
+        fbx_budget::ARCHIVE_WALK_STALL
+            .checked_sub(Duration::from_millis(1))
+            .expect("short of the bound"),
+    );
+    walk_row_raises(&s.parts, Some("40001")).await;
+    s.app.hold_walk_for_test(false);
+    let line = walk_line(&mut lines).await;
+    assert!(
+        line.starts_with("archive walk: failed, tried again in "),
+        "a transient failure 1 ms short of the bound from the walk's start is a retry: {line}"
+    );
+    clock.advance(fbx_budget::ARCHIVE_WALK_RETRY);
+    let line = walk_line(&mut lines).await;
+    assert!(
+        line.starts_with("archive walk: failed, tried again in "),
+        "the stall counts from the failure, so the retry a minute later is a retry again: {line}"
+    );
+    let stopped = tokio::time::timeout(Duration::from_millis(500), s.app.stopped()).await;
+    assert!(stopped.is_err(), "trading goes on: {stopped:?}");
+    assert!(!walk.is_finished(), "the walk goes on");
+}
+
+#[tokio::test]
 async fn the_archive_walk_runs_at_start_and_again_at_midnight_utc_on_the_service_clock() {
     let p = parts().await;
     let writer = seeded(&p, 5).await;

@@ -5465,3 +5465,82 @@ async fn a_breach_the_binary_cannot_record_holds_the_process_and_exits_3_on_sigt
         "it logs the unrecorded breach and its key once: {stderr}"
     );
 }
+
+#[tokio::test]
+async fn a_signal_while_a_breach_cannot_be_recorded_exits_3_at_once() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let fifo = dir.path().join("walk");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo")
+            .success()
+    );
+    let pause = format!("archive_walk:{}", fifo.display());
+    let mut x = exchange_with(SYNCED, &[("FBX_TEST_PAUSE", pause.as_str())]).await;
+    x.serving().await;
+    let key = first_segment(&x, 3).await;
+    let admin = connect(&x.journal_admin()).await;
+    admin
+        .batch_execute("BEGIN; SELECT 1 FROM archive_walk FOR UPDATE")
+        .await
+        .expect("the walk's row is locked, so no breach row can be written");
+    s3().delete_object()
+        .bucket(setting(&x, "FBX_BUCKET"))
+        .key(key.to_string())
+        .send()
+        .await
+        .expect("a lock allows a delete marker");
+    release(fifo).await;
+    let watch = connect(&x.journal_admin()).await;
+    let mut waiting = false;
+    for _ in 0..200 {
+        if let Some(report) = x.died().await {
+            panic!("the process must not end before the signal: {report}");
+        }
+        let count: i64 = watch
+            .query_one(
+                "SELECT count(*) FROM pg_stat_activity WHERE usename = $1 AND wait_event_type = 'Lock'",
+                &[&x.role],
+            )
+            .await
+            .expect("the waits")
+            .get(0);
+        if count > 0 {
+            waiting = true;
+            break;
+        }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "polls every 100 ms until the writer waits to write the breach row"
+        )]
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(waiting, "the writer waits on the breach row within 20 s");
+    x.signal("TERM");
+    let exit = tokio::time::timeout(Duration::from_secs(30), x.child.wait())
+        .await
+        .expect("one SIGTERM ends it within 30 s, with no second signal")
+        .expect("an exit status");
+    admin.batch_execute("ROLLBACK").await.expect("the lock ends");
+    let mut stderr = String::new();
+    x.child
+        .stderr
+        .take()
+        .expect("stderr")
+        .read_to_string(&mut stderr)
+        .await
+        .expect("stderr reads");
+    assert_eq!(
+        exit.code(),
+        Some(3),
+        "the distinct status: {exit}: {stderr}"
+    );
+    assert!(
+        stderr.contains("fbx-exchange: breach_not_recorded: ")
+            && stderr.contains(&key.to_string())
+            && stderr.contains("could not be recorded"),
+        "it logs the unrecorded breach and its key: {stderr}"
+    );
+}

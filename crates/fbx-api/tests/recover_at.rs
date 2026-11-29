@@ -1958,6 +1958,62 @@ async fn a_recovery_on_an_untrusted_clock_excuses_no_expiry() {
     assert!(j.lease_free().await, "the lease is given back");
 }
 
+#[tokio::test]
+async fn a_recovery_with_no_chronyc_says_no_expiry_is_excused() {
+    let j = journal().await;
+    let day = u64::try_from(fbx_budget::RETENTION_DAY.as_micros()).expect("a day");
+    let old = UtcMicros::new(now().get() - 7 * day);
+    let db = JournalDb::connect(&j.url, "the test's writer", LEASE)
+        .await
+        .expect("the lease is free");
+    let mut writer = Writer::start(db, j.store(), fresh_generation(), old, 900)
+        .await
+        .expect("the writer starts at a time a week ago");
+    let mut ends = Vec::new();
+    for n in 1..4 {
+        writer
+            .house_address(RAIL, house(n), old)
+            .await
+            .expect("a house address a week ago");
+        ends.push(archive(&mut writer).await);
+    }
+    writer
+        .release()
+        .await
+        .expect("the writer gives its lease back");
+    j.owner()
+        .await
+        .execute(
+            "UPDATE segment SET defined_at = to_timestamp($1::bigint / 1000000.0)",
+            &[&i64::try_from(old.get()).expect("a time")],
+        )
+        .await
+        .expect("every segment defined a week ago");
+    let defined = j.defined().await;
+    let before_last = defined[defined.len() - 2].key;
+    s3().delete_object()
+        .bucket(&j.bucket)
+        .key(before_last.to_string())
+        .send()
+        .await
+        .expect("a lock allows a delete marker");
+    let before = j.contents().await;
+    let end = ends.last().expect("an end").position.seq();
+    let missing = j.dir.path().join("no-chronyc-here");
+    assert!(!missing.exists(), "no program at {}", missing.display());
+    let mut settings = j.fixture_settings(Some(Mode::Primary));
+    settings.push(("FBX_CHRONYC".to_owned(), missing.display().to_string()));
+    let refused = run(&settings, &cut_at(end, fresh_generation())).await;
+    refused.refused("the clock is not trusted, so no expiry is excused");
+    assert!(
+        refused.stderr.contains(&format!("FBX_CHRONYC {}", missing.display()))
+            && refused.stderr.contains(&before_last.to_string()),
+        "the refusal names the missing chronyc and the missing segment {before_last}: {refused:?}"
+    );
+    assert_eq!(j.contents().await, before, "a refusal changes nothing");
+    assert!(j.lease_free().await, "the lease is given back");
+}
+
 fn in_phase(
     settings: &[(String, String)],
     environment: Option<&str>,
