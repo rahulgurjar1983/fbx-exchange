@@ -323,7 +323,7 @@ def backs_off(t):
     stand.clear()
     if posts[1] - posts[0] < OUTAGE_RETRY_AFTER_S:
         b.fail(f"an order answered 503 with Retry-After: {OUTAGE_RETRY_AFTER_S} was resent {posts[1] - posts[0]:.2f} s later")
-    waits = [nxt - min((a for a in answered if a <= nxt), default=nxt) for nxt in polls[1:]]
+    waits = [nxt - max((a for a in answered if a <= nxt), default=nxt) for nxt in polls[1:]]
     if len(polls) < 2 or max(waits) > STATUS_POLL_S + DISPATCH_S:
         b.fail(f"while not serving, the page's /v1/status polls waited {[round(w, 2) for w in waits]} s after an answer, over {STATUS_POLL_S:.0f} s")
     expect(b.status_line(page)).to_contain_text("accepted as order")
