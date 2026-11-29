@@ -100,6 +100,21 @@ FORCE_IDS = """
 })();
 """
 SCRIPT = "<img src=x onerror=window.__pwned=1>"
+CSP_WATCH = """
+(() => {
+  document.addEventListener("securitypolicyviolation", (e) => window.fbxCspViolation(`${e.violatedDirective} ${e.blockedURI} ${location.pathname}`));
+})();
+"""
+TARGET_PX = 44
+NARROW_PX = (360, 320)
+WIDTHS = ((360, 740), (1280, 800))
+FOCUS_PX = "2px"
+MOTION_FAST = "0.12s"
+CONTROLS = """
+() => [...document.querySelectorAll("button, input, select, textarea, summary, a[href]")]
+  .filter((e) => e.checkVisibility())
+  .map((e) => { const r = e.getBoundingClientRect(); return { what: `${e.tagName.toLowerCase()} ${(e.textContent || e.id || e.name || "").trim().slice(0, 40)}`, w: r.width, h: r.height }; })
+"""
 HISTORY = re.compile(r".*/v1/history\?.*")
 
 
@@ -243,6 +258,7 @@ class Run:
         self.answers = []
         self.timeline = {}
         self.console = []
+        self.csp = []
         WATCHED[:] = [self]
 
     def sent(self, r):
@@ -265,8 +281,13 @@ class Run:
         if record is not None:
             record["error"], record["done"] = r.failure or "failed", time.monotonic()
 
-    def context(self):
-        ctx = self.browser.new_context(base_url=BASE)
+    def violated(self, report):
+        self.csp.append(report)
+
+    def context(self, **options):
+        ctx = self.browser.new_context(base_url=BASE, **options)
+        ctx.expose_function("fbxCspViolation", self.violated)
+        ctx.add_init_script(CSP_WATCH)
         ctx.add_init_script(FORCE_IDS)
         ctx.on("request", self.sent)
         ctx.on("response", self.answered)
@@ -1215,6 +1236,112 @@ def headers(run):
     passed("the page's files carry the CSP, nosniff and no-referrer headers exactly; every /v1 answer to the session and every /auth/ answer is no-store")
 
 
+def small_controls(page):
+    return [f"{c['what']} {c['w']:.0f}x{c['h']:.0f}" for c in page.evaluate(CONTROLS) if c["w"] < TARGET_PX or c["h"] < TARGET_PX]
+
+
+def sideways(page):
+    return page.evaluate("document.documentElement.scrollWidth - window.innerWidth")
+
+
+def sizes_and_reflow(page, where):
+    found = []
+    for width, height in WIDTHS:
+        page.set_viewport_size({"width": width, "height": height})
+        found += [f"{where} at {width} px: {c}" for c in small_controls(page)]
+    for width in NARROW_PX:
+        page.set_viewport_size({"width": width, "height": WIDTHS[0][1]})
+        over = sideways(page)
+        if over > 0:
+            found.append(f"{where} at {width} px scrolls sideways by {over} px")
+    page.set_viewport_size({"width": WIDTHS[1][0], "height": WIDTHS[1][1]})
+    return found
+
+
+def rgb(hexcolour):
+    h = hexcolour.strip().lstrip("#")
+    return "rgb(" + ", ".join(str(int(h[i:i + 2], 16)) for i in (0, 2, 4)) + ")"
+
+
+def focus_rings(page, scheme):
+    focus = page.evaluate("getComputedStyle(document.documentElement).getPropertyValue('--color-focus')")
+    if not focus.strip():
+        return [f"{scheme}: no --color-focus token"]
+    want = ("solid", FOCUS_PX, rgb(focus), FOCUS_PX)
+    found = []
+    page.locator("body").click(position={"x": 1, "y": 1})
+    for _ in range(4):
+        page.keyboard.press("Tab")
+        got = page.evaluate("""() => { const e = document.activeElement, c = getComputedStyle(e);
+          return [`${e.tagName.toLowerCase()} ${(e.textContent || e.name || "").trim()}`, c.outlineStyle, c.outlineWidth, c.outlineColor, c.outlineOffset]; }""")
+        if tuple(got[1:]) != want:
+            found.append(f"{scheme}: {got[0]} shows outline {got[1:]}, not {list(want)}")
+    return found
+
+
+def focus_ring(run):
+    problems = []
+    for scheme in ("light", "dark"):
+        ctx, page = run.context(color_scheme=scheme)
+        page.goto("/")
+        heading(page, "Sign in")
+        problems += focus_rings(page, scheme)
+        ctx.close()
+    if problems:
+        fail(f"V1 focus_ring_is_2px_focus_colour_with_2px_offset: {problems}")
+    passed("V1 focus_ring_is_2px_focus_colour_with_2px_offset: Tab through Sign in in light and dark; each focused control shows a 2 px solid ring in the focus token's colour, 2 px off its edge")
+
+
+def reduced_motion(run):
+    ctx, page = run.context()
+    page.goto("/")
+    heading(page, "Sign in")
+    motion = page.get_by_role("button", name="Sign in", exact=True).evaluate("(e) => getComputedStyle(e).transitionDuration")
+    ctx.close()
+    ctx, page = run.context(reduced_motion="reduce")
+    page.goto("/")
+    heading(page, "Sign in")
+    moving = page.evaluate("""() => [...document.querySelectorAll("*")].map((e) => [e.tagName.toLowerCase(), getComputedStyle(e).transitionDuration])
+      .filter(([, d]) => d.split(",").some((x) => x.trim() !== "0s"))""")
+    ctx.close()
+    if motion.split(",")[0].strip() != MOTION_FAST or moving:
+        fail(f"V3 reduced_motion_sets_every_transition_to_0s: the Sign in button's transition is {motion!r}, not {MOTION_FAST}; under reduced motion these still move: {moving[:5]}")
+    passed(f"V3 reduced_motion_sets_every_transition_to_0s: the Sign in button's transition is {MOTION_FAST} and, under reduced motion, every element's is 0s")
+
+
+def signed_out_targets(run):
+    problems = []
+    ctx, page = run.context()
+    page.goto("/")
+    heading(page, "Sign in")
+    problems += sizes_and_reflow(page, "Sign in")
+    page.get_by_role("button", name="Create an account").click()
+    heading(page, "Sign up")
+    problems += sizes_and_reflow(page, "Sign up")
+    ctx.close()
+    return problems
+
+
+def design_trading(run, page, problems):
+    settled(page)
+    heading(page, "Trading")
+    place(page, "buy", "95000.00", "0.0001")
+    row = open_rows(page, "95000.00")
+    expect(row).to_have_count(1)
+    problems += sizes_and_reflow(page, "Trading")
+    write(page, row.get_by_role("button", name="Cancel"))
+    expect(open_rows(page, "95000.00")).to_have_count(0)
+    if problems:
+        fail(f"V2 targets_are_at_least_44px: {problems}")
+    passed(f"V2 targets_are_at_least_44px: every visible button, field and select on Sign in, Sign up and Trading (with an open order's Cancel) is at least {TARGET_PX} px each way at 360 and 1280 px, and no screen scrolls sideways at 360 or 320 px")
+
+
+def no_csp_violation(run):
+    if run.csp:
+        fail(f"C1 no_csp_violation_in_any_browser_context: {run.csp[:5]}")
+    passed("C1 no_csp_violation_in_any_browser_context: every browser context watched securitypolicyviolation and none fired")
+
+
 def amounts(page):
     table = [
         ("ticks", "100000.00", "10000000"), ("ticks", "100000.005", None), ("ticks", "0", None),
@@ -1275,6 +1402,9 @@ def main():
         ended_session_keys(run, page)
         double_clicks(run, page)
         busy_while_writing(run, page)
+        focus_ring(run)
+        reduced_motion(run)
+        design_trading(run, page, signed_out_targets(run))
         stale_key(run, page)
         stale_refresh(run, page)
         stale_session(run, page)
@@ -1285,6 +1415,7 @@ def main():
         text_only(run)
         origins(run)
         headers(run)
+        no_csp_violation(run)
         browser.close()
 
 
