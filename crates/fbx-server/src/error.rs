@@ -270,6 +270,13 @@ impl WriterError {
         matches!(&self.kind, Kind::Io(e) if e.is_transient())
     }
 
+    /// An integrity breach whose row could not be recorded, so no later start would refuse on
+    /// it (plan 1j hardening item 4).
+    #[must_use]
+    pub const fn is_unrecorded_breach(&self) -> bool {
+        matches!(&self.kind, Kind::Io(e) if e.is_unrecorded_breach())
+    }
+
     /// The background archive walk recorded no progress for `ARCHIVE_WALK_STALL`, so the writer
     /// stopped rather than trade on without its audit (plan 1j hardening item 3).
     #[must_use]

@@ -19,6 +19,7 @@ enum Kind {
     Migration(String),
     Invalid(&'static str),
     IntegrityBreach(String),
+    UnrecordedBreach(String),
     Expired(String),
     Storage(String),
     Unanswered(std::time::Duration),
@@ -69,7 +70,14 @@ impl IoError {
     /// paged.
     #[must_use]
     pub const fn is_integrity_breach(&self) -> bool {
-        matches!(self.kind, Kind::IntegrityBreach(_))
+        matches!(self.kind, Kind::IntegrityBreach(_) | Kind::UnrecordedBreach(_))
+    }
+
+    /// An integrity breach whose `archive_walk` row could not be written, so no later start
+    /// would refuse on it (plan 1j hardening item 4): the process must not be restarted to serve.
+    #[must_use]
+    pub const fn is_unrecorded_breach(&self) -> bool {
+        matches!(self.kind, Kind::UnrecordedBreach(_))
     }
 
     pub(crate) const fn unanswered(bound: std::time::Duration) -> Self {
@@ -103,6 +111,7 @@ impl IoError {
             | Kind::Migration(_)
             | Kind::Invalid(_)
             | Kind::IntegrityBreach(_)
+            | Kind::UnrecordedBreach(_)
             | Kind::Expired(_)
             | Kind::Storage(_)
             | Kind::Unavailable(_) => false,
@@ -120,9 +129,11 @@ impl IoError {
     #[must_use]
     pub fn not_recorded(self, why: impl fmt::Display) -> Self {
         match self.kind {
-            Kind::IntegrityBreach(detail) => {
-                Self::integrity_breach(format!("{detail}; the breach could not be recorded: {why}"))
-            }
+            Kind::IntegrityBreach(detail) => Self {
+                kind: Kind::UnrecordedBreach(format!(
+                    "{detail}; the breach could not be recorded: {why}"
+                )),
+            },
             kind => Self { kind },
         }
     }
@@ -222,7 +233,9 @@ impl fmt::Display for IoError {
             },
             Kind::Migration(e) => write!(f, "migration: {e}"),
             Kind::Invalid(reason) => write!(f, "invalid: {reason}"),
-            Kind::IntegrityBreach(detail) => write!(f, "integrity breach: {detail}"),
+            Kind::IntegrityBreach(detail) | Kind::UnrecordedBreach(detail) => {
+                write!(f, "integrity breach: {detail}")
+            }
             Kind::Expired(detail) => write!(f, "expired: {detail}"),
             Kind::Storage(detail) => write!(f, "storage: {detail}"),
             Kind::Unanswered(bound) => write!(

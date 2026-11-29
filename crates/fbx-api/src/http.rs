@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -1175,6 +1176,7 @@ struct AppState {
     #[cfg(feature = "test-util")]
     turns: Arc<Mutex<Vec<(u64, u64)>>>,
     cause: Arc<Mutex<Option<String>>>,
+    unrecorded: Arc<AtomicBool>,
     stop: watch::Sender<bool>,
     ended: watch::Receiver<Option<Ended>>,
     commands: mpsc::Sender<Command>,
@@ -2011,6 +2013,7 @@ impl App {
         let (out, watches) = Outlets::new(&service, &mono);
         let (stop, stop_rx) = watch::channel(false);
         let cause = Arc::clone(&out.cause);
+        let unrecorded = Arc::clone(&out.unrecorded);
         #[cfg(feature = "test-util")]
         let turns = Arc::clone(&out.turns);
         tokio::spawn(run(service, wakes, rx, stop_rx, out));
@@ -2021,6 +2024,7 @@ impl App {
                 #[cfg(feature = "test-util")]
                 turns,
                 cause,
+                unrecorded,
                 stop,
                 ended: watches.ended,
                 commands,
@@ -2317,6 +2321,13 @@ impl App {
         }
     }
 
+    /// Whether the writer stopped on an integrity breach it could not record (plan 1j hardening
+    /// item 4): no later start would refuse on it, so the process must not exit to be restarted.
+    #[must_use]
+    pub fn stopped_on_an_unrecorded_breach(&self) -> bool {
+        self.state.unrecorded.load(Ordering::SeqCst)
+    }
+
     /// Waits until the service task has ended: the writer stopped after a failure and answers
     /// nothing more, so the process should exit and be started again. Gives the cause.
     pub async fn stopped(&self) -> String {
@@ -2537,6 +2548,7 @@ struct Outlets {
     mono: Mono,
     markets: watch::Sender<Markets>,
     cause: Arc<Mutex<Option<String>>>,
+    unrecorded: Arc<AtomicBool>,
     ended: watch::Sender<Option<Ended>>,
     #[cfg(feature = "test-util")]
     turns: Arc<Mutex<Vec<(u64, u64)>>>,
@@ -2569,6 +2581,7 @@ impl Outlets {
             mono: Arc::clone(mono),
             markets,
             cause: Arc::new(Mutex::new(None)),
+            unrecorded: Arc::new(AtomicBool::new(false)),
             ended,
             #[cfg(feature = "test-util")]
             turns: Arc::new(Mutex::new(Vec::new())),
@@ -2760,6 +2773,7 @@ async fn run<C: Clock + 'static, F: Feed>(
                 stopped,
                 &mut pending,
                 &out.cause,
+                &out.unrecorded,
                 #[cfg(feature = "test-util")]
                 &mut replies_paused,
             )
@@ -2767,6 +2781,9 @@ async fn run<C: Clock + 'static, F: Feed>(
         }
         publish_service(&service, &out.mono, &out.beat, &out.markets);
         stopped = stopped || service.writer().is_stopped();
+        if service.writer().stopped_on_an_unrecorded_breach() {
+            out.unrecorded.store(true, Ordering::SeqCst);
+        }
         if stopped {
             fail_and_gate(&mut pending, &out.gate, true);
             continue;
@@ -2826,6 +2843,7 @@ async fn dispatch<C: Clock + 'static, F: Feed>(
     stopped: bool,
     pending: &mut Vec<PendingAnswer>,
     cause: &Arc<Mutex<Option<String>>>,
+    unrecorded: &AtomicBool,
     #[cfg(feature = "test-util")] replies_paused: &mut bool,
 ) {
     match command {
@@ -3118,7 +3136,11 @@ async fn dispatch<C: Clock + 'static, F: Feed>(
             let _ = reply.send(Ok(service.writer().acknowledged()));
         }
         Command::NoteWalk { page, reply } => {
-            let noted = service.note_walk(&page).await.map_err(|e| {
+            let noted = service.note_walk(&page).await;
+            if service.writer().stopped_on_an_unrecorded_breach() {
+                unrecorded.store(true, Ordering::SeqCst);
+            }
+            let noted = noted.map_err(|e| {
                 let why = e.to_string();
                 if service.writer().is_stopped() {
                     *cause.lock().unwrap_or_else(PoisonError::into_inner) = Some(why.clone());

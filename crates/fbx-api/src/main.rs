@@ -155,6 +155,9 @@ const CHECK_FEED_NOT_USABLE: u8 = 2;
 const CHECK_FEED_NO_QUOTE: u8 = 3;
 const CHECK_RECORDS_SETUP: u8 = 2;
 const LAUNCH_TERMS_REFUSED: u8 = 2;
+/// The exit status after the writer stopped on a breach it could not record (plan 1j hardening
+/// item 4): the process held, serving nothing, until it was told to stop.
+const BREACH_NOT_RECORDED: u8 = 3;
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -1438,9 +1441,7 @@ async fn run() -> Result<ExitCode, String> {
     let walk =
         held_for_test(app.archive_walk(s.journal_url.clone(), walk_store, walk_clock, report_line));
     let kratos = s.kratos.map(|(kratos, _)| (kratos, s.registration_invites));
-    serve(kratos, s.listeners, listeners, app, watched, walk)
-        .await
-        .map(|()| ExitCode::SUCCESS)
+    serve(kratos, s.listeners, listeners, app, watched, walk).await
 }
 
 /// The archive walk, held first at the `archive_walk` test stop point.
@@ -1498,7 +1499,7 @@ async fn serve(
     app: App,
     mut watched: tokio::task::JoinSet<String>,
     walk: impl Future<Output = String> + Send + 'static,
-) -> Result<(), String> {
+) -> Result<ExitCode, String> {
     let mut public = app.router();
     if let Some((kratos, invites)) = kratos {
         let proxy = auth_proxy(kratos, &app, invites)?;
@@ -1513,9 +1514,10 @@ async fn serve(
     )?;
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(|e| format!("shutdown signal: {e}"))?;
+    let held = std::cell::Cell::new(false);
     listeners::serve(listeners, routers, async {
         watched.spawn(async move { format!("the archive walk ended: {}", walk.await) });
-        tokio::select! {
+        let ended = tokio::select! {
             result = tokio::signal::ctrl_c() => match result {
                 Ok(()) => app.shutdown().await,
                 Err(e) => Err(format!("shutdown signal: {e}")),
@@ -1527,9 +1529,29 @@ async fn serve(
                 Some(Err(e)) => format!("a watched task failed: {e}"),
                 None => "no watched task is left".to_owned(),
             }),
+        };
+        match ended {
+            Err(why) if app.stopped_on_an_unrecorded_breach() => {
+                eprintln!(
+                    "fbx-exchange: breach_not_recorded: {why}; not exiting, so no restart serves \
+                     on it: follow \"A breach that could not be recorded\" in docs/pilot-runbook.md"
+                );
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = terminate.recv() => {}
+                }
+                held.set(true);
+                Ok(())
+            }
+            other => other,
         }
     })
-    .await
+    .await?;
+    Ok(if held.get() {
+        ExitCode::from(BREACH_NOT_RECORDED)
+    } else {
+        ExitCode::SUCCESS
+    })
 }
 
 async fn fenced_keys(

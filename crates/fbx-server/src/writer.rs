@@ -110,6 +110,7 @@ pub struct Writer {
     restored_from: Option<Position>,
     passed_over: Vec<(Position, String)>,
     stop: Stop,
+    unrecorded: bool,
     launched: bool,
     found: Position,
     asks: BTreeMap<String, BTreeSet<AccountId>>,
@@ -472,6 +473,7 @@ impl Writer {
             restored_from,
             passed_over,
             stop: Stop::running(),
+            unrecorded: false,
             launched,
             found: Position::new(generation, 0),
             asks: BTreeMap::new(),
@@ -631,7 +633,10 @@ impl Writer {
                     let _ = self.stop.latch();
                     match self.note_archive_breach(e.to_string()).await {
                         Ok(()) => Err(e),
-                        Err(why) => Err(e.not_recorded(why)),
+                        Err(why) => {
+                            self.unrecorded = true;
+                            Err(e.not_recorded(why))
+                        }
                     }
                 }
                 other => other,
@@ -666,7 +671,10 @@ impl Writer {
         let noted = self.record_walk(page).await;
         match (&page.breach, noted) {
             (Some(breach), Ok(())) => Err(breach.to_error().into()),
-            (Some(breach), Err(e)) => Err(breach.to_error().not_recorded(e).into()),
+            (Some(breach), Err(e)) => {
+                self.unrecorded = true;
+                Err(breach.to_error().not_recorded(e).into())
+            }
             (None, Err(e)) if e.is_fenced() => Err(e),
             (None, noted) => {
                 self.stop.unlatch(latch);
@@ -1247,6 +1255,13 @@ impl Writer {
     #[must_use]
     pub const fn is_stopped(&self) -> bool {
         self.stop.is_stopped()
+    }
+
+    /// Whether the writer stopped on an integrity breach whose row it could not write, so no
+    /// later start would refuse on it (plan 1j hardening item 4).
+    #[must_use]
+    pub const fn stopped_on_an_unrecorded_breach(&self) -> bool {
+        self.unrecorded && self.stop.is_stopped()
     }
 
     /// Whether this writer launched the journal: it found it empty and wrote the launch record.
