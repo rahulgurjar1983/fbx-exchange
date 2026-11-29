@@ -1425,6 +1425,154 @@ async fn a_standby_survives_dead_connections() {
     );
 }
 
+const DATABASE_UP: u8 = 0;
+const DATABASE_CUT: u8 = 1;
+const DATABASE_STARTING: u8 = 2;
+
+/// A database outage between a process and its PostgreSQL: forwarding while up; while cut, it
+/// drops every connection, those it forwards and each new one at once; while starting, it
+/// answers each new connection as PostgreSQL does before it accepts sessions, `FATAL 57P03`.
+/// It counts the connections it refused.
+struct Outage {
+    mode: tokio::sync::watch::Sender<u8>,
+    refused: std::sync::atomic::AtomicUsize,
+}
+
+async fn starting_up(inbound: &mut tokio::net::TcpStream) {
+    loop {
+        let mut length = [0_u8; 4];
+        if inbound.read_exact(&mut length).await.is_err() {
+            return;
+        }
+        let length = usize::try_from(u32::from_be_bytes(length)).expect("a length");
+        let mut rest = vec![0_u8; length.saturating_sub(4)];
+        if inbound.read_exact(&mut rest).await.is_err() {
+            return;
+        }
+        if rest.get(..4) == Some(&80_877_103_u32.to_be_bytes()[..]) {
+            if inbound.write_all(b"N").await.is_err() {
+                return;
+            }
+            continue;
+        }
+        break;
+    }
+    let mut fields = Vec::new();
+    for (tag, value) in [
+        (b'S', "FATAL"),
+        (b'V', "FATAL"),
+        (b'C', "57P03"),
+        (b'M', "the database system is starting up"),
+    ] {
+        fields.push(tag);
+        fields.extend_from_slice(value.as_bytes());
+        fields.push(0);
+    }
+    fields.push(0);
+    let mut answer = vec![b'E'];
+    answer.extend_from_slice(
+        &u32::try_from(fields.len() + 4)
+            .expect("a length")
+            .to_be_bytes(),
+    );
+    answer.extend_from_slice(&fields);
+    let _: Result<(), _> = inbound.write_all(&answer).await;
+}
+
+async fn outage_proxy(upstream: String) -> (SocketAddr, std::sync::Arc<Outage>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a port");
+    let addr = listener.local_addr().expect("an address");
+    let outage = std::sync::Arc::new(Outage {
+        mode: tokio::sync::watch::channel(DATABASE_UP).0,
+        refused: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let shared = std::sync::Arc::clone(&outage);
+    tokio::spawn(async move {
+        while let Ok((mut inbound, _)) = listener.accept().await {
+            let outage = std::sync::Arc::clone(&shared);
+            let upstream = upstream.clone();
+            tokio::spawn(async move {
+                let mut mode = outage.mode.subscribe();
+                let now = *mode.borrow_and_update();
+                if now == DATABASE_UP {
+                    let Ok(mut out) = tokio::net::TcpStream::connect(upstream).await else {
+                        return;
+                    };
+                    tokio::select! {
+                        _ = tokio::io::copy_bidirectional(&mut inbound, &mut out) => {}
+                        _ = mode.wait_for(|m| *m != DATABASE_UP) => {}
+                    }
+                    return;
+                }
+                if now == DATABASE_STARTING {
+                    starting_up(&mut inbound).await;
+                }
+                outage
+                    .refused
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            });
+        }
+    });
+    (addr, outage)
+}
+
+/// Waits until the outage has refused two more connections than `than`, so at least one whole
+/// try for the lease failed against it, while the process stays up.
+async fn refused_twice_more(x: &mut Exchange, outage: &Outage, than: usize) {
+    for _ in 0..300 {
+        if outage.refused.load(std::sync::atomic::Ordering::SeqCst) >= than + 2 {
+            return;
+        }
+        if let Some(report) = x.died().await {
+            panic!("the standby must outlive a database outage: {report}");
+        }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "polls every 100 ms until the outage refused two tries; 300 polls are the failure bound"
+        )]
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("the standby asked for the lease fewer than twice in the outage");
+}
+
+#[tokio::test]
+async fn a_standby_survives_a_database_outage_and_takes_over() {
+    let mut x = exchange_with(SYNCED, &[("FBX_HOLDER", "writer-a")]).await;
+    x.serving().await;
+    let (epoch, _) = lease_row(&x).await;
+    let journal = setting(&x, "FBX_JOURNAL_URL");
+    let (proxy, outage) = outage_proxy(host_port(&journal)).await;
+    x.settings.retain(|(k, _)| k != "FBX_JOURNAL_URL");
+    x.settings
+        .push(("FBX_JOURNAL_URL".to_owned(), through(&journal, proxy)));
+    let (mut writer, _writer_out) = x.beside("standby-b");
+    answers_standby(&mut x).await;
+    writer.kill().await.expect("the writer is killed");
+    for mode in [DATABASE_CUT, DATABASE_STARTING] {
+        let before = outage.refused.load(std::sync::atomic::Ordering::SeqCst);
+        outage.mode.send_replace(mode);
+        refused_twice_more(&mut x, &outage, before).await;
+        answers_standby(&mut x).await;
+    }
+    fbx_test_db::advance_lease_clock(&x.journal_admin(), LEASE_GONE).await;
+    let expired = outage.refused.load(std::sync::atomic::Ordering::SeqCst);
+    refused_twice_more(&mut x, &outage, expired).await;
+    assert_eq!(
+        lease_row(&x).await,
+        (epoch, "writer-a".to_owned()),
+        "no one took the expired lease while the database was out"
+    );
+    outage.mode.send_replace(DATABASE_UP);
+    x.serving_after_standby().await;
+    assert_eq!(
+        lease_row(&x).await,
+        (epoch + 1, "standby-b".to_owned()),
+        "the standby took the lease once the database was back"
+    );
+}
+
 /// The writer role's sessions that wait on a lock: a standby's `fbx_acquire` held back by the
 /// lease row.
 async fn takes_waiting(admin: &Client, role: &str) -> Vec<i32> {
