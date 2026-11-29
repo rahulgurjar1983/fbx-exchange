@@ -12021,6 +12021,96 @@ async fn a_start_refuses_a_confirmed_segment_missing_from_the_bucket() {
     );
 }
 
+/// A format 2 journal whose newest segment holds an outcome, put and confirmed, and then gone
+/// from the bucket; with the confirmation's time and the time a bucket expiring objects after
+/// `expiry` excuses it from, by the rule of `SegmentStore::expired_at`.
+async fn a_confirmed_segment_gone(w: &World, expiry: Duration) -> (SegmentKey, u64) {
+    let mut writer = settled_writer(w, 300_000).await;
+    writer.archive().await.expect("put and confirmed");
+    let records = writer.records().await.expect("records");
+    let (key, confirmed_at) = records
+        .iter()
+        .find_map(|r| match r.body {
+            Body::SegmentConfirmed { segment, .. } => Some((segment, r.time)),
+            _ => None,
+        })
+        .expect("a confirmation");
+    assert_eq!(
+        newest_segment_row(w).await.0,
+        key,
+        "the confirmed segment is the newest"
+    );
+    writer
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
+    test_s3()
+        .delete_object()
+        .bucket(&w.bucket)
+        .key(key.to_string())
+        .send()
+        .await
+        .expect("a lock allows a delete marker");
+    let day = u64::try_from(fbx_budget::RETENTION_DAY.as_micros()).expect("a day");
+    let skew = u64::try_from(fbx_budget::ARCHIVE_EXPIRY_SKEW.as_micros()).expect("a margin");
+    let expiry = u64::try_from(expiry.as_micros()).expect("an expiry");
+    let due = ((confirmed_at.get() + skew + expiry) / day + 1) * day + skew;
+    (key, due)
+}
+
+async fn start_expiring_at(
+    w: &World,
+    expiry: Duration,
+    now: u64,
+) -> Result<Writer, WriterError> {
+    let db = JournalDb::connect(&w.writer_url, "c", LEASE)
+        .await
+        .expect("the lease is free");
+    let now = UtcMicros::new(now);
+    Writer::start_format_2_stamped(
+        db,
+        w.store.clone().with_expiry(expiry),
+        G2,
+        now,
+        TEST_CLOCK_ERROR_NS,
+        signed_custody(regtest()),
+        move || Some((now, TEST_CLOCK_ERROR_NS)),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_start_excuses_a_confirmed_segment_past_the_bucket_expiry() {
+    let w = world().await;
+    let expiry = Duration::from_hours(48);
+    let (key, due) = a_confirmed_segment_gone(&w, expiry).await;
+    let writer = start_expiring_at(&w, expiry, due).await;
+    assert!(
+        writer.is_ok(),
+        "segment {key} is past its expiry and margin, so the lifecycle removed it: {:?}",
+        writer.err()
+    );
+}
+
+#[tokio::test]
+async fn a_start_refuses_a_confirmed_segment_missing_just_short_of_the_expiry_margin() {
+    let w = world().await;
+    let expiry = Duration::from_hours(48);
+    let (key, due) = a_confirmed_segment_gone(&w, expiry).await;
+    let refused = start_expiring_at(&w, expiry, due - 1)
+        .await
+        .expect_err("short of the margin the segment is lost, not expired");
+    assert!(
+        refused.is_integrity_breach(),
+        "a lost upload is an integrity breach: {refused}"
+    );
+    let said = refused.to_string();
+    assert!(
+        said.contains(&key.to_string()) && said.contains("missing from the bucket"),
+        "the start names the segment and the loss: {said}"
+    );
+}
+
 #[tokio::test]
 async fn an_outcome_is_published_only_once_its_confirmation_commits() {
     let w = world().await;
