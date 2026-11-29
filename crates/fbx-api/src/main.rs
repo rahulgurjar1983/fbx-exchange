@@ -1549,6 +1549,27 @@ async fn opened_after_the_take(
     Ok((db, api_journal, keys_db))
 }
 
+/// The clock trust check after the take, in the time left before `deadline`, then the clock's
+/// health: a clock that lost its trust while the lease was taken ends the start.
+async fn trusted_after_the_take(
+    db: &mut JournalDb,
+    clock: &SystemClock,
+    deadline: tokio::time::Instant,
+) -> Result<(), StartEnded> {
+    by(deadline, "the clock trust check", async {
+        check_trust(db, clock)
+            .await
+            .map_err(|e| format!("FBX_JOURNAL_URL: {e}"))
+    })
+    .await?;
+    if clock.health().is_fault() {
+        return Err(StartEnded::Failed(
+            "the clock lost its trust while the lease was taken".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 async fn start_writer(
     db: JournalDb,
     store: SegmentStore,
@@ -1638,15 +1659,7 @@ async fn run() -> Result<ExitCode, String> {
         &mut watched,
     ))
     .await?;
-    by(deadline, "the clock trust check", async {
-        check_trust(&mut db, &*clock)
-            .await
-            .map_err(|e| format!("FBX_JOURNAL_URL: {e}"))
-    })
-    .await?;
-    if clock.health().is_fault() {
-        return Err("the clock lost its trust while the lease was taken".to_owned());
-    }
+    trusted_after_the_take(&mut db, &clock, deadline).await?;
     let epoch = db.epoch();
     let writer = Box::pin(start_writer(db, store, &clock, start)).await?;
     let config = app_config(&s);
