@@ -143,15 +143,23 @@ impl IoError {
         matches!(self.kind, Kind::Invalid(_))
     }
 
-    /// The database connection failed or was ended: an error with no SQLSTATE, or one of class
-    /// 08 (connection exception) or 57P (a shutdown, a crash or a start of the server), so
-    /// asking again may succeed.
+    /// The database connection failed, was ended or was refused for now, so asking again may
+    /// succeed: an error with no SQLSTATE (the socket failed or closed), class 08 (connection
+    /// exception), 57P01 to 57P03 (the server shut down, crashed or is starting) or 53300 (too
+    /// many connections). Any other code, 57P04 (the database was dropped) among them, is not.
     #[must_use]
     pub fn is_connection(&self) -> bool {
+        use tokio_postgres::error::SqlState;
         match &self.kind {
             Kind::Database(e) => e.code().is_none_or(|state| {
-                let state = state.code();
-                state.starts_with("08") || state.starts_with("57P")
+                state.code().starts_with("08")
+                    || [
+                        SqlState::ADMIN_SHUTDOWN,
+                        SqlState::CRASH_SHUTDOWN,
+                        SqlState::CANNOT_CONNECT_NOW,
+                        SqlState::TOO_MANY_CONNECTIONS,
+                    ]
+                    .contains(state)
             }),
             _ => false,
         }

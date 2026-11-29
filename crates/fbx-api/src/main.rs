@@ -158,6 +158,7 @@ const CHRONY_PROBE_FOR: Duration = fbx_budget::CHRONY_PROBE_FOR;
 const CONNECT_TIMEOUT: Duration = fbx_budget::CONNECT_BOUND;
 const LEASE_CONNECT_TIMEOUT: Duration = fbx_budget::LEASE_CONNECT_BOUND;
 const INSTALL_TIMEOUT: Duration = fbx_budget::INSTALL_BOUND;
+const TAKEOVER_CONNECT_TIMEOUT: Duration = fbx_budget::TAKEOVER_CONNECT_BOUND;
 const FEED_EVERY: Duration = fbx_budget::FEED_EVERY;
 const LAUNCH_WAIT_LOG: Duration = fbx_budget::TRUST_WAIT_LOG;
 const CHECK_FEED_NOT_USABLE: u8 = 2;
@@ -1498,8 +1499,19 @@ async fn run() -> Result<ExitCode, String> {
         Ok(leased) => leased,
         Err(why) => return Ok(launch_terms_refused(&why)),
     };
-    let api_journal = connect(&s.journal_url, "FBX_JOURNAL_URL", &mut watched).await?;
-    let keys_db = key_store(&s.keys_url, &mut watched).await?;
+    let (api_journal, keys_db) = tokio::time::timeout(TAKEOVER_CONNECT_TIMEOUT, async {
+        let api_journal = connect(&s.journal_url, "FBX_JOURNAL_URL", &mut watched).await?;
+        let keys_db = key_store(&s.keys_url, &mut watched).await?;
+        Ok::<_, String>((api_journal, keys_db))
+    })
+    .await
+    .map_err(|_e| {
+        format!(
+            "FBX_JOURNAL_URL and FBX_KEYS_URL: not open with the key store installed within {} ms \
+             of the take",
+            TAKEOVER_CONNECT_TIMEOUT.as_millis()
+        )
+    })??;
     check_trust(&mut db, &*clock)
         .await
         .map_err(|e| format!("FBX_JOURNAL_URL: {e}"))?;
