@@ -15104,6 +15104,7 @@ async fn a_walk_breach_is_recorded_stops_the_writer_and_refuses_the_next_start()
 async fn a_breach_found_while_archiving_is_recorded_for_every_later_start() {
     let w = world().await;
     let mut writer = archived_segments(&w, 3).await;
+    hold_lease_clock(&w.admin_url).await;
     handle(&mut writer, Request::Faucet(A, 50)).await;
     let next = writer
         .acknowledged()
