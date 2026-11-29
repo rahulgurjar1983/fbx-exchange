@@ -1531,9 +1531,14 @@ async fn an_old_writer_is_fenced_at_commit() {
     fbx_test_db::advance_lease_clock(&journal_admin, LEASE_GONE).await;
     x.serving_after_standby().await;
     assert_eq!(lease_row(&x).await, (first + 1, "standby-b".to_owned()));
-    held.commit()
+    let ended = held
+        .commit()
         .await
         .expect_err("the old writer's transaction, held across the takeover, does not commit");
+    assert!(
+        ended.is_connection(),
+        "the take's blocker sweep ended the old writer's session (57P01), so its commit failed: {ended}"
+    );
     assert_eq!(
         lease_row(&x).await,
         (first + 1, "standby-b".to_owned()),
@@ -2069,6 +2074,46 @@ async fn a_keys_database_that_holds_a_lock_is_named_and_refused() {
     x.respawn();
     let stderr = x.exit().await;
     assert!(stderr.contains("FBX_KEYS_URL"), "{stderr}");
+    drop(holder);
+}
+
+/// Waits until the lease row's epoch passes `epoch`, and answers when it saw it.
+async fn taken_after(x: &Exchange, epoch: i64) -> std::time::Instant {
+    for _ in 0..1_000 {
+        if lease_row(x).await.0 > epoch {
+            return std::time::Instant::now();
+        }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "reads the lease row a tick at a time until the standby takes it"
+        )]
+        tokio::time::sleep(fbx_budget::TICK).await;
+    }
+    panic!("the standby never took the lease");
+}
+
+#[tokio::test]
+async fn a_key_store_that_will_not_install_after_the_take_ends_the_start_inside_the_lease() {
+    let mut x = exchange_with(SYNCED, &[("FBX_HOLDER", "writer-a")]).await;
+    x.serving().await;
+    let (epoch, _) = lease_row(&x).await;
+    let (mut writer, _writer_out) = x.beside("standby-b");
+    answers_standby(&mut x).await;
+    let holder = connect(&setting(&x, "FBX_KEYS_URL")).await;
+    holder
+        .batch_execute("BEGIN; LOCK TABLE refinery_schema_history IN ACCESS EXCLUSIVE MODE")
+        .await
+        .expect("the key store's migration table is locked");
+    writer.kill().await.expect("the writer is killed");
+    fbx_test_db::advance_lease_clock(&x.journal_admin(), LEASE_GONE).await;
+    let taken = taken_after(&x, epoch).await;
+    let stderr = x.exit().await;
+    let ended = taken.elapsed();
+    assert!(stderr.contains("FBX_KEYS_URL"), "{stderr}");
+    assert!(
+        ended < fbx_budget::MIN_LEASE,
+        "the key store's wait after the take ends inside the lease it took: {ended:?}: {stderr}"
+    );
     drop(holder);
 }
 
