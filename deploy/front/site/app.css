@@ -211,32 +211,22 @@ h1 {
   line-height: 0;
 }
 
-.brand img {
+.wordmark {
   display: block;
   height: var(--size-logo);
   width: auto;
 }
 
-.brand .logo-dark {
-  display: none;
+.logo-ink {
+  fill: var(--color-text);
 }
 
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) .brand .logo-light {
-    display: none;
-  }
-
-  :root:not([data-theme="light"]) .brand .logo-dark {
-    display: block;
-  }
+.logo-buy {
+  fill: var(--color-buy);
 }
 
-:root[data-theme="dark"] .brand .logo-light {
-  display: none;
-}
-
-:root[data-theme="dark"] .brand .logo-dark {
-  display: block;
+.logo-sell {
+  fill: var(--color-sell);
 }
 
 h2 {
