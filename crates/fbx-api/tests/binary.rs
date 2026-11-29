@@ -1457,9 +1457,9 @@ const DATABASE_UP: u8 = 0;
 const DATABASE_CUT: u8 = 1;
 const DATABASE_STARTING: u8 = 2;
 
-/// A database outage between a process and its PostgreSQL: forwarding while up; while cut, it
+/// A database outage between a process and its `PostgreSQL`: forwarding while up; while cut, it
 /// drops every connection, those it forwards and each new one at once; while starting, it
-/// answers each new connection as PostgreSQL does before it accepts sessions, `FATAL 57P03`.
+/// answers each new connection as `PostgreSQL` does before it accepts sessions, `FATAL 57P03`.
 /// It counts the connections it refused.
 struct Outage {
     mode: tokio::sync::watch::Sender<u8>,
