@@ -1188,7 +1188,10 @@ rollout journals beside the identity count; without it the step stops.
     - **Field present:** a claim pays exactly the listed assets, at today's amounts. It needs and
       draws only those assets' houses.
     - **An empty list:** a claim is refused with the typed reason `faucet_closed` and writes
-      nothing.
+      nothing. The page shows it in words, as every refusal code (`check/page_e2e/browser.py`
+      `refusal_words`): "The faucet is closed on this exchange; ask the operator for test
+      funds." on the trading form, and "The faucet is closed on this exchange; test funds come
+      from the operator." on the funds form.
     - **Refused when the terms load:** an asset that is not a faucet asset, a repeat, a list out
       of order, or `null`.
     - **The pilot:** the custody launch terms list `["USDT"]` (the owner's answer). A claim there
