@@ -98,30 +98,41 @@ def drawn(root):
             for e in root.iter() if local(e.tag) in ("rect", "path")]
 
 
+def parsed(text):
+    try:
+        return ET.fromstring(text) if text else None
+    except ET.ParseError:
+        return None
+
+
 def header(index, logo_text, css):
-    found = re.findall(r"<svg\b.*?</svg>", index, re.S)
-    if len(found) != 1:
+    found = re.findall(r"<svg\b.*?</svg>", index, re.S | re.I)
+    placed = re.findall(r'<h1 class="brand">(<svg\b.*?</svg>)</h1>', index, re.S)
+    if len(found) != 1 or placed != found:
         return [f"index.html has {len(found)} inline svg wordmarks, not 1"], ["index.html has no header wordmark to colour"]
     bad, root = outlines("index.html's wordmark", found[0].replace(' class="', ' fill="#000000" class="'), ATTRIBUTES | {"class"})
-    if re.search(r"<img\b", index):
+    if re.search(r"<img\b", index, re.I):
         bad.append("index.html has an <img>, which the second factor screen refuses (browser.py main_flow)")
     if root is None:
         return bad, ["index.html's wordmark could not be read"]
     for e in root.iter():
         if "class" in e.attrib and local(e.tag) not in ("rect", "path", "svg"):
             bad.append(f"index.html's wordmark: <{local(e.tag)}> has a class")
+    logo = parsed(logo_text)
+    size = None if logo is None else (logo.get("width"), logo.get("height"))
+    if root.get("class") != "wordmark" or (root.get("width"), root.get("height")) != size:
+        bad.append("index.html's wordmark is not class wordmark with logo.svg's width and height")
     classes = [e.get("class") for e in root.iter() if local(e.tag) in ("rect", "path")]
     l2 = []
     if classes != INLINE_ORDER:
         l2.append(f"index.html's wordmark parts are classed {classes}, not {INLINE_ORDER}")
-    try:
-        logo = ET.fromstring(logo_text) if logo_text else None
-    except ET.ParseError:
-        logo = None
     if logo is None or drawn(root) != drawn(logo) or root.get("viewBox") != logo.get("viewBox"):
         bad.append("index.html's wordmark is not drawn with logo.svg's viewBox and outlines")
     rules = {}
     for context, selector, decls in pc.rules(css):
+        for prop, value in decls:
+            if prop == "fill" and (context or selector not in {f".{c}" for c in INLINE_PARTS}):
+                l2.append(f"app.css sets fill in {' '.join(context + (selector,))}, outside .logo-ink, .logo-buy and .logo-sell")
         if not context:
             rules.setdefault(selector, {}).update(dict(decls))
     for cls, token in INLINE_PARTS.items():

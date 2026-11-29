@@ -54,6 +54,10 @@ def main():
         "a style attribute on the header wordmark": ("L1", index.replace('<rect class="logo-buy"', '<rect style="fill:red" class="logo-buy"', 1)),
         "a header wordmark with other outlines": ("L1", index.replace(' d="M', ' d="M1 1L2 2ZM', 1)),
         "a header part classed as another colour": ("L2", index.replace('class="logo-sell"', 'class="logo-buy"', 1)),
+        "an upper-case second SVG (review 2-1)": ("L1", index.replace("</header>", '<SVG><image href="https://example.test/y.png"/></SVG></header>', 1)),
+        "an upper-case IMG (review 2-1)": ("L1", index.replace("</header>", '<IMG src="/x.png"></header>', 1)),
+        "the wordmark moved out of the brand heading (review 2-3)": ("L1", index.replace('<h1 class="brand">', '<h1 class="brand"></h1><div>', 1).replace("</svg></h1>", "</svg></div>", 1)),
+        "the wordmark without its class (review 2-4)": ("L1", index.replace('class="wordmark" ', "", 1)),
     }
     for name, (key, mutated) in inline.items():
         if mutated == index:
@@ -64,13 +68,17 @@ def main():
     swapped = css.replace(".logo-buy {\n  fill: var(--color-buy);", ".logo-buy {\n  fill: var(--color-sell);", 1)
     if swapped == css or not lg.check(texts, swapped, index)["L2"]:
         problems.append("L2 did not refuse the header's buy bar filled with the sell token")
+    for name, extra in (("a stronger selector's fill (review 2-2)", "\n.brand rect {\n  fill: var(--color-sell);\n}\n"),
+                        ("a fill inside a media query (review 2-2)", "\n@media (prefers-color-scheme: dark) {\n  .logo-buy {\n    fill: var(--color-sell);\n  }\n}\n")):
+        if not lg.check(texts, css + extra, index)["L2"]:
+            problems.append(f"L2 did not refuse {name}")
     missing = {n: t for n, t in texts.items() if n != "icon.svg"}
     if not lg.check(missing, css)["L1"]:
         problems.append("L1 did not refuse a missing icon.svg")
     if problems:
         print("FAIL page_logo_selftest: " + "; ".join(problems))
         sys.exit(1)
-    print(f"PASS page_logo_selftest: the logo files pass L1 and L2, and {len(breaks) + len(inline) + 2} planted breaks each fail")
+    print(f"PASS page_logo_selftest: the logo files pass L1 and L2, and {len(breaks) + len(inline) + 4} planted breaks each fail")
 
 
 if __name__ == "__main__":
