@@ -18549,7 +18549,7 @@ async fn band_server() -> (Server, Arc<ManualClock>, Arc<FixedFeed>) {
 async fn band_server_on(format: RecordFormat) -> (Server, Arc<ManualClock>, Arc<FixedFeed>) {
     let p = parts().await;
     let writer = if format == RecordFormat::Two {
-        format_2_writer(&p).await
+        traders_format_2_writer(&p).await
     } else {
         let db = JournalDb::connect(&p.journal_url, "http", p.lease)
             .await
@@ -18672,6 +18672,42 @@ async fn the_prices_markets_accepts_now_are_the_engines_own_edges() {
     }
 }
 
+/// A format-2 launch with A holding 1,000 USDT and B 1 BTC, credited through custody: under
+/// format 2 the faucet draws on the houses, which hold nothing here.
+async fn traders_format_2_writer(p: &Parts) -> Writer {
+    let mut writer = custody_writer_with_extra_rails(p, true).await;
+    let rail = "USDT/ethereum-anvil";
+    let address = "0xdepositaddressforaccountaaaaaaaaaaaaaaaa";
+    writer.request_address(A, rail).expect("ask");
+    writer
+        .address(A, rail, address.to_owned(), now_micros())
+        .await
+        .expect("address");
+    let identity = fbx_journal::Identity {
+        amount: 1_000_000_000_u128.into(),
+        k: 0,
+        network: "ethereum-anvil".to_owned(),
+        to: address.to_owned(),
+        token: Some("0x5FbDB2315678afecb367f032d93F642f64180aa3".to_owned()),
+        txid: [5; 32],
+    };
+    writer
+        .credit(
+            rail,
+            identity,
+            fbx_journal::Block {
+                hash: [2; 32],
+                height: 1,
+            },
+            now_micros(),
+        )
+        .await
+        .expect("credit A");
+    fund_account_b(&mut writer, "BTC/bitcoin-regtest").await;
+    archive_all(&mut writer).await;
+    writer
+}
+
 /// A buy and a sell at 101000.00 rest under a feed mid of 100000.00; the archive is cut and the
 /// next seal clears them. Until the outcome is public under spec 1 rule 13 (in the bucket and,
 /// under record format 2, confirmed), `/v1/markets` serves the feed's reference and band; then
@@ -18680,12 +18716,17 @@ async fn a_clear_is_served_only_once_public(format: RecordFormat) {
     let (s, clock, feed) = band_server_on(format).await;
     let mut keys = Vec::new();
     for account in [A, B] {
-        ticking(&clock, s.app.open_account(account))
-            .await
-            .expect("provisioned");
+        if format == RecordFormat::One {
+            ticking(&clock, s.app.open_account(account))
+                .await
+                .expect("provisioned");
+        }
         let key = s.key(account, Scope::Trade, &[]).await;
-        let (status, v) = ticking(&clock, s.call(&key, "POST", "/v1/faucet", Value::Null)).await;
-        assert_eq!(status, 200, "{v}");
+        if format == RecordFormat::One {
+            let (status, v) =
+                ticking(&clock, s.call(&key, "POST", "/v1/faucet", Value::Null)).await;
+            assert_eq!(status, 200, "{v}");
+        }
         keys.push(key);
     }
     feed.set(Some(quote_at(10_000_000, clock.now_utc())));
