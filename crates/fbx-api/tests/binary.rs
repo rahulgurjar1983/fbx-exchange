@@ -2093,17 +2093,16 @@ async fn taken_after(x: &Exchange, epoch: i64) -> std::time::Instant {
 }
 
 #[tokio::test]
-async fn a_key_store_that_will_not_install_after_the_take_ends_the_start_inside_the_lease() {
+async fn a_key_store_that_falls_silent_after_the_take_ends_the_start_inside_the_lease() {
     let mut x = exchange_with(SYNCED, &[("FBX_HOLDER", "writer-a")]).await;
     x.serving().await;
     let (epoch, _) = lease_row(&x).await;
+    let keys = setting(&x, "FBX_KEYS_URL");
+    let silent = through(&keys, falls_silent_after(host_port(&keys), 2).await);
+    x.settings.retain(|(k, _)| k != "FBX_KEYS_URL");
+    x.settings.push(("FBX_KEYS_URL".to_owned(), silent));
     let (mut writer, _writer_out) = x.beside("standby-b");
     answers_standby(&mut x).await;
-    let holder = connect(&setting(&x, "FBX_KEYS_URL")).await;
-    holder
-        .batch_execute("BEGIN; LOCK TABLE refinery_schema_history IN ACCESS EXCLUSIVE MODE")
-        .await
-        .expect("the key store's migration table is locked");
     writer.kill().await.expect("the writer is killed");
     fbx_test_db::advance_lease_clock(&x.journal_admin(), LEASE_GONE).await;
     let taken = taken_after(&x, epoch).await;
@@ -2114,7 +2113,6 @@ async fn a_key_store_that_will_not_install_after_the_take_ends_the_start_inside_
         ended < fbx_budget::MIN_LEASE,
         "the key store's wait after the take ends inside the lease it took: {ended:?}: {stderr}"
     );
-    drop(holder);
 }
 
 #[tokio::test]

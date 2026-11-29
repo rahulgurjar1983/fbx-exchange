@@ -2757,12 +2757,14 @@ async fn only_a_lost_or_refused_connection_is_a_connection_error() {
     let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
     let port = closed.local_addr().expect("an address").port();
     drop(closed);
-    let refused = tokio_postgres::connect(
+    let Err(refused) = tokio_postgres::connect(
         &format!("postgres://nobody:none@127.0.0.1:{port}/none"),
         NoTls,
     )
     .await
-    .expect_err("nothing listens there");
+    else {
+        panic!("nothing listens there");
+    };
     assert_eq!(refused.code(), None, "a refused socket has no SQLSTATE");
     assert!(fbx_io::IoError::from(refused).is_connection());
 }
