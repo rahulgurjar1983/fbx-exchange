@@ -1493,6 +1493,63 @@ async fn a_standby_reruns_its_checks_after_the_take() {
 }
 
 #[tokio::test]
+async fn a_standby_reruns_its_archive_checks_after_the_take() {
+    let refusal = tempfile::tempdir().expect("a directory");
+    let answer = write(refusal.path(), "archive", "");
+    let answer = answer.display().to_string();
+    let mut x = exchange_with(
+        SYNCED,
+        &[
+            ("FBX_HOLDER", "writer-a"),
+            ("FBX_TEST_ARCHIVE_REFUSAL", answer.as_str()),
+        ],
+    )
+    .await;
+    x.serving().await;
+    let (epoch, _) = lease_row(&x).await;
+    let (mut writer, _writer_out) = x.beside("standby-b");
+    answers_standby(&mut x).await;
+    write(
+        refusal.path(),
+        "archive",
+        "replication to the backup bucket is disabled",
+    );
+    writer.kill().await.expect("the writer is killed");
+    fbx_test_db::advance_lease_clock(&x.journal_admin(), LEASE_GONE).await;
+    let stderr = x.exit().await;
+    assert!(
+        stderr.contains("replication to the backup bucket is disabled"),
+        "the take refuses on the archive answer that changed while the standby waited: {stderr}"
+    );
+    assert_eq!(
+        lease_row(&x).await,
+        (epoch + 1, "standby-b".to_owned()),
+        "the archive checks ran again after the take"
+    );
+    let written: i64 = connect(&x.journal_url)
+        .await
+        .query_one(
+            "SELECT count(*) FROM journal WHERE epoch = $1",
+            &[&(epoch + 1)],
+        )
+        .await
+        .expect("the journal")
+        .get(0);
+    assert_eq!(written, 0, "no writer started at the refused take");
+    x.respawn();
+    let stderr = x.exit().await;
+    assert!(
+        stderr.contains("replication to the backup bucket is disabled"),
+        "the same check refuses before the lease: {stderr}"
+    );
+    assert_eq!(
+        lease_row(&x).await.0,
+        epoch + 1,
+        "a start refused before the lease takes none"
+    );
+}
+
+#[tokio::test]
 async fn an_old_writer_is_fenced_at_commit() {
     let tag: u64 = rand::rng().random();
     let (journal_admin, journal_db) = database(tag, "journal").await;
