@@ -1166,10 +1166,14 @@ fn auth_proxy(
     }
 }
 
-async fn archive_store(s: &Settings) -> Result<SegmentStore, String> {
-    let s3 = if let Some((backup, primary_region, backup_region, primary_account, backup_account)) =
-        &s.pilot
-    {
+/// The pilot's two bucket clients, kept so the take can ask the archive checks again.
+struct PilotBuckets {
+    primary: aws_sdk_s3::Client,
+    replica: aws_sdk_s3::Client,
+}
+
+async fn archive_store(s: &Settings) -> Result<(SegmentStore, Option<PilotBuckets>), String> {
+    let (s3, pilot) = if let Some((backup, primary_region, backup_region, _, _)) = &s.pilot {
         pilot_identity(
             &s.bucket,
             backup,
@@ -1181,20 +1185,51 @@ async fn archive_store(s: &Settings) -> Result<SegmentStore, String> {
         )?;
         let primary = pilot_s3_client(primary_region, s.lease).await?;
         let replica = pilot_s3_client(backup_region, s.lease).await?;
-        check_pilot_bucket(&primary, &s.bucket, primary_region, primary_account).await?;
-        check_pilot_bucket(&replica, backup, backup_region, backup_account).await?;
-        check_pilot_replication(&primary, &s.bucket, backup, primary_account).await?;
-        primary
+        (primary.clone(), Some(PilotBuckets { primary, replica }))
     } else {
-        s3_client(s.path_style, s.lease).await
+        (s3_client(s.path_style, s.lease).await, None)
     };
     let store = SegmentStore::new(s3, &s.bucket)
         .with_body_limit(bucket_attempt(s.lease))
         .with_retention(s.retention.record);
-    Ok(match s.archive_expiry {
+    let store = match s.archive_expiry {
         Some(expiry) => store.with_expiry(expiry),
         None => store,
-    })
+    };
+    Ok((store, pilot))
+}
+
+/// The archive checks whose answer can change while a standby waits (plan 1zg section 5.1):
+/// in the pilot, each bucket's identity, location, versioning and object lock, and the
+/// primary's replication to the backup. They run before the lease and again after the take.
+async fn check_archive(s: &Settings, pilot: Option<&PilotBuckets>) -> Result<(), String> {
+    #[cfg(feature = "test-util")]
+    archive_refused_for_test(&s.bucket)?;
+    if let (
+        Some(buckets),
+        Some((backup, primary_region, backup_region, primary_account, backup_account)),
+    ) = (pilot, &s.pilot)
+    {
+        check_pilot_bucket(&buckets.primary, &s.bucket, primary_region, primary_account).await?;
+        check_pilot_bucket(&buckets.replica, backup, backup_region, backup_account).await?;
+        check_pilot_replication(&buckets.primary, &s.bucket, backup, primary_account).await?;
+    }
+    Ok(())
+}
+
+/// The archive checks' answer as the file `FBX_TEST_ARCHIVE_REFUSAL` names it, read each time
+/// they run: empty passes, any other text refuses (plan 1zg C2b'). Built for tests only.
+#[cfg(feature = "test-util")]
+fn archive_refused_for_test(bucket: &str) -> Result<(), String> {
+    let Some(path) = setting("FBX_TEST_ARCHIVE_REFUSAL")? else {
+        return Ok(());
+    };
+    let answer = std::fs::read_to_string(&path)
+        .map_err(|e| format!("FBX_TEST_ARCHIVE_REFUSAL {path}: {e}"))?;
+    match answer.trim() {
+        "" => Ok(()),
+        refused => Err(format!("bucket {bucket}: {refused}")),
+    }
 }
 
 fn pilot_identity(
@@ -1482,7 +1517,8 @@ async fn run() -> Result<ExitCode, String> {
         follow_feed(coinbase, quotes, feed_clock).await;
         "the feed follower stopped".to_owned()
     });
-    let store = archive_store(&s).await?;
+    let (store, pilot) = archive_store(&s).await?;
+    check_archive(&s, pilot.as_ref()).await?;
     let walk_store = store.clone();
     wait_for_trusted_clock(&clock).await;
     let mut addresses = vec![("FBX_LISTEN", s.listen, None)];
@@ -1499,19 +1535,31 @@ async fn run() -> Result<ExitCode, String> {
         Ok(leased) => leased,
         Err(why) => return Ok(launch_terms_refused(&why)),
     };
-    let (api_journal, keys_db) = tokio::time::timeout(TAKEOVER_CONNECT_TIMEOUT, async {
-        let api_journal = connect(&s.journal_url, "FBX_JOURNAL_URL", &mut watched).await?;
-        let keys_db = key_store(&s.keys_url, &mut watched).await?;
-        Ok::<_, String>((api_journal, keys_db))
+    let (opened, archive) = tokio::time::timeout(TAKEOVER_CONNECT_TIMEOUT, async {
+        tokio::join!(
+            async {
+                let api_journal = connect(&s.journal_url, "FBX_JOURNAL_URL", &mut watched).await?;
+                let keys_db = key_store(&s.keys_url, &mut watched).await?;
+                Ok::<_, String>((api_journal, keys_db))
+            },
+            check_archive(&s, pilot.as_ref())
+        )
     })
     .await
     .map_err(|_e| {
         format!(
-            "FBX_JOURNAL_URL and FBX_KEYS_URL: not open with the key store installed within {} ms \
-             of the take",
+            "FBX_JOURNAL_URL, FBX_KEYS_URL and the archive checks: not done within {} ms of the \
+             take",
             TAKEOVER_CONNECT_TIMEOUT.as_millis()
         )
-    })??;
+    })?;
+    if let Err(why) = archive {
+        db.release()
+            .await
+            .map_err(|e| format!("after the take: {why}; FBX_JOURNAL_URL: {e}"))?;
+        return Err(format!("after the take: {why}"));
+    }
+    let (api_journal, keys_db) = opened?;
     check_trust(&mut db, &*clock)
         .await
         .map_err(|e| format!("FBX_JOURNAL_URL: {e}"))?;
