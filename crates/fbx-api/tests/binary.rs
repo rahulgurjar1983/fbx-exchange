@@ -1305,6 +1305,27 @@ async fn a_successor_waits_for_a_killed_writers_lease_and_serves() {
         (epoch + 1, "standby-b".to_owned()),
         "the standby took the next epoch"
     );
+    let report = x.killed().await;
+    assert!(
+        report.contains(&format!("takeover: epoch {} from writer-a by standby-b", epoch + 1)),
+        "the takeover line names the epoch and the holder it took from: {report}"
+    );
+}
+
+#[tokio::test]
+async fn each_process_takes_the_lease_under_its_own_default_holder() {
+    let mut x = exchange(SYNCED).await;
+    x.serving().await;
+    let (_, first) = lease_row(&x).await;
+    x.child.kill().await.expect("the first process stops");
+    x.start_again(SYNCED).await;
+    x.serving_after_a_killed_writer().await;
+    let (_, second) = lease_row(&x).await;
+    assert!(
+        first.starts_with("fbx-exchange-") && second.starts_with("fbx-exchange-"),
+        "with FBX_HOLDER unset, each holder is fbx-exchange-...: {first} {second}"
+    );
+    assert_ne!(first, second, "two processes never share a holder");
 }
 
 #[tokio::test]
