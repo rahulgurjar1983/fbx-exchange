@@ -1053,6 +1053,8 @@ def password_change(run):
     passed("password_change_that_cannot_reopen_trading_says_both_facts: with /v1/markets answering 503 the fields are empty and the status says the password is changed and why Trading could not open; Back to trading opens it")
     if other.request.get("/v1/session").status != 200:
         fail("another session of the identity ended at the password change, which kratos.yml does not configure")
+    since = authenticated_at(other)
+    other.close()
     passed("password_change_with_a_fresh_session_changes_the_password: the new password is set and the identity's other session stays signed in (no revoke_active_sessions hook in kratos.yml)")
 
     page.get_by_role("button", name="Sign out").click()
@@ -1065,17 +1067,18 @@ def password_change(run):
     kept_out(run, page, (password, lost, new))
     passed("password_change_replaces_the_old_password: the old one is refused, the new one and TOTP sign in, and no password reached a URL, the console or browser storage")
     ctx.close()
-    return {"ctx": other_ctx, "page": other, "email": email, "password": new, "secret": secret, "step": step,
-            "since": authenticated_at(other)}
+    return {"ctx": other_ctx, "email": email, "password": new, "secret": secret, "step": step, "since": since}
 
 
 def password_change_stale(run, held):
-    page, email, password, secret = held["page"], held["email"], held["password"], held["secret"]
+    email, password, secret = held["email"], held["password"], held["secret"]
     max_age = int(os.environ["FBX_PRIVILEGED_SESSION_S"])
     deadline = held["since"] + max_age + 2
     while time.time() < deadline:
-        page.wait_for_timeout(1000)
-    page.reload()
+        time.sleep(1)
+    page = held["ctx"].new_page()
+    page.set_default_timeout(WAIT_MS)
+    page.goto("/")
     open_password_change(page)
     newer = secrets.token_urlsafe(18)
     start = len(run.requests)
