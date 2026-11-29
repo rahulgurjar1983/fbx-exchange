@@ -243,7 +243,9 @@
   function mostLots(side, ticks) {
     const b = s.balance;
     if (!b || !s.market) return null;
-    const max = BigInt(s.market.max_lots);
+    const max = exact(String(s.market.max_lots), 0);
+    const fee = exact(String(s.market.taker_fee_micros), 0);
+    if (max === null || fee === null) return null;
     const held = exact(side === "sell" ? b.btc_available : b.usdt_available, 0);
     if (held === null) return null;
     let most;
@@ -251,7 +253,7 @@
       most = held / 10000n;
     } else {
       if (ticks === null || ticks <= 0n) return null;
-      const spend = held - BigInt(s.market.taker_fee_micros);
+      const spend = held - fee;
       most = spend > 0n ? spend / ticks : 0n;
     }
     return most < max ? most : max;
@@ -301,12 +303,19 @@
   }
 
   async function readMarket() {
-    const m = await request("GET", "/v1/markets");
-    if (m.status === 200 && m.data) {
-      s.market = m.data;
-      s.marketGood = true;
+    const mine = s;
+    let m = null;
+    try {
+      m = await request("GET", "/v1/markets");
+    } catch (e) {
+      m = null;
+    }
+    if (s !== mine) return;
+    if (m && m.status === 200 && m.data && exact(String(m.data.max_lots), 0) !== null && exact(String(m.data.taker_fee_micros), 0) !== null) {
+      mine.market = m.data;
+      mine.marketGood = true;
     } else {
-      s.marketGood = false;
+      mine.marketGood = false;
     }
     renderPrices();
   }
@@ -858,6 +867,8 @@
 
   function staleBalance(mine) {
     if (s !== mine) return;
+    mine.balance = null;
+    renderPrices();
     setText("balance-freshness", mine.balanceGood ? `Balances last updated ${mine.balanceGood} UTC; not current.` : "Balances are not current.");
   }
 
