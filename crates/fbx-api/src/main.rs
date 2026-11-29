@@ -1441,7 +1441,7 @@ async fn run() -> Result<ExitCode, String> {
     let walk =
         held_for_test(app.archive_walk(s.journal_url.clone(), walk_store, walk_clock, report_line));
     let kratos = s.kratos.map(|(kratos, _)| (kratos, s.registration_invites));
-    serve(kratos, s.listeners, listeners, app, watched, walk).await
+    Box::pin(serve(kratos, s.listeners, listeners, app, watched, walk)).await
 }
 
 /// The archive walk, held first at the `archive_walk` test stop point.
