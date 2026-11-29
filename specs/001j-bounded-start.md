@@ -328,7 +328,9 @@ When the stop's cause is a breach whose row was not written (typed:
 `IoError::is_unrecorded_breach`, set by `not_recorded`), the binary does not exit. It logs
 `fbx-exchange: breach_not_recorded: <cause>` once and keeps its listeners up, so every route
 answers as a stopped writer does (503 `stopped`, never a 200 from the writer), until it gets
-SIGTERM or SIGINT; then it exits with the distinct status 3 (`BREACH_NOT_RECORDED`). Chosen of the
+SIGTERM or SIGINT; then it exits with the distinct status 3 (`BREACH_NOT_RECORDED`). A
+signal that came first, while the breach was being found, also ends it with status 3 at once,
+not a hold for a second signal. Chosen of the
 two options the review named:
 
 - "Hold serving at start until the first walk page is clean" costs up to 48 s of `START_BOUND`
@@ -363,15 +365,19 @@ which the process logs as it exits (`main.rs`, `app.stopped()`).
 **Only a transient failure is retried; a dead audit stops the writer (hardening item 3, issue
 #239 item 5).** A clean page the writer cannot record is retried only when the error is
 transient, classified by its type and SQLSTATE, never by its text (`IoError::is_transient`):
-SQLSTATE class 08 (connection exception), 40001 (serialization failure), 40P01 (deadlock),
-55P03 (lock not available), 57014 (query canceled, a statement timeout), 57P01-57P03 (the server
-shutting down or starting), class 53 (insufficient resources); a connection closed with no
+SQLSTATE class 08 (connection exception), 25006 (read only, a standby right after a failover),
+40001 (serialization failure), 40003 (statement completion unknown), 40P01 (deadlock), 55P03
+(lock not available), 57014 (query canceled, a statement timeout), 57P01-57P03 (the server
+shutting down or starting), 57P05 (idle session timeout), 58030 (I/O error), class 53
+(insufficient resources); a connection closed with no
 SQLSTATE; and the client's own statement bound (`IoError::unanswered`). Anything else (42501
 `insufficient_privilege` from a missing grant, a check violation, a type error) is permanent:
-the writer keeps trading for now, the walk stops and is not retried, and it logs
-`archive walk: stopped, not retried: <why>`. The walk counts the time since its first failure
-with no recorded progress since; once that reaches `fbx_budget::ARCHIVE_WALK_STALL` (1 h, so 60
-retries at `ARCHIVE_WALK_RETRY`, and a permanent failure waits it out once), it stops the writer
+the writer keeps trading for now, the walk is not retried until the bound below, and it logs
+`archive walk: stopped, not retried: <why>`. The walk counts from its first failure after the
+last page it recorded (the time of that failure, not of the walk's start, so a long walk that
+fails late is not stopped at once); a failure once that count reaches
+`fbx_budget::ARCHIVE_WALK_STALL` (1 h, so 60 retries at `ARCHIVE_WALK_RETRY`; a permanent
+failure is walked once more at the bound, so a grant fixed within the hour keeps trading) stops the writer
 through the service loop with the typed cause `WriterError::is_audit_stalled` ("the archive walk
 made no progress for 3600 s: <why>"), and the process exits as for any writer stop. Chosen over
 "stop at once on a permanent error": the hour lets an on-call fix a grant without a restart,
