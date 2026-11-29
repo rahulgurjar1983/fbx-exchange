@@ -27,7 +27,7 @@ use fbx_server::{
     Landing, Markets, Reason, Request, Resume, SNAPSHOT_FORMAT, Watch, WithdrawalState, Writer,
     WriterError,
 };
-use fbx_test_db::{Dropped, advance_lease_clock, hold_lease_clock};
+use fbx_test_db::{Dropped, advance_lease_clock, freeze_lease_clock};
 use rand::Rng;
 use tokio_postgres::{Client, NoTls};
 
@@ -129,6 +129,7 @@ async fn world() -> World {
         .send()
         .await
         .expect("compliance-mode retention");
+    freeze_lease_clock(&admin_url).await;
     World {
         writer_url: format!("{scheme}://{role}:{password}@{host}"),
         admin_url: admin_url.clone(),
@@ -608,6 +609,7 @@ async fn a_writer_busy_for_longer_than_its_lease_keeps_it() {
             reason = "keeps the writer busy half a lease at a time, four times over"
         )]
         tokio::time::sleep(LEASE / 2).await;
+        advance_lease_clock(&w.admin_url, LEASE / 2).await;
         assert_eq!(
             handle(&mut writer, Request::Faucet(A, day)).await,
             Reply::Done
@@ -1104,7 +1106,6 @@ async fn a_named_snapshot_that_is_missing_is_passed_over_reported_and_an_older_o
     let w = world().await;
     let twin = world().await;
     let (mut first, at) = snapshot_after_a_session(&w).await;
-    hold_lease_clock(&w.admin_url).await;
     let (mut same, at_too) = snapshot_after_a_session(&twin).await;
     assert_eq!(at_too, at);
     accepted(&mut first, place(A, 9, Side::Buy, 10_000_000, 2)).await;
@@ -1265,7 +1266,6 @@ async fn the_drill_reads_every_named_snapshot_and_reports_one_that_is_missing() 
     let w = world().await;
     let twin = world().await;
     let (mut first, _) = snapshot_after_a_session(&w).await;
-    hold_lease_clock(&w.admin_url).await;
     let (mut same, _) = snapshot_after_a_session(&twin).await;
     let later = UtcMicros::new(SNAP.get() + 5);
     first.snapshot(later).await.expect("snapshot");
@@ -1766,6 +1766,7 @@ async fn a_writer_knows_when_its_lease_may_have_lapsed() {
         reason = "lets the 5 s lease pass in real time, so the writer is shown to know it may have lapsed"
     )]
     tokio::time::sleep(PAST_LEASE).await;
+    advance_lease_clock(&w.admin_url, PAST_LEASE).await;
     assert!(
         !first.lease_valid(),
         "not renewed for longer than the lease"
@@ -1777,7 +1778,8 @@ async fn a_writer_knows_when_its_lease_may_have_lapsed() {
         .expect_err("another may hold it now; this writer stops");
 }
 
-async fn slow_proxy(to: &str, delay: Duration) -> String {
+async fn slow_proxy(to: &str, delay: Duration, clock: &str) -> String {
+    let clock = std::sync::Arc::new(tokio::sync::Mutex::new(clock.to_owned()));
     let target = to
         .trim_start_matches("http://")
         .trim_end_matches('/')
@@ -1792,6 +1794,7 @@ async fn slow_proxy(to: &str, delay: Duration) -> String {
                 return;
             };
             let target = target.clone();
+            let clock = std::sync::Arc::clone(&clock);
             tokio::spawn(async move {
                 use tokio::io::{AsyncReadExt, AsyncWriteExt};
                 let Ok(server) = tokio::net::TcpStream::connect(&target).await else {
@@ -1805,11 +1808,14 @@ async fn slow_proxy(to: &str, delay: Duration) -> String {
                         if n == 0 {
                             break;
                         }
+                        let admin = clock.lock().await;
                         #[expect(
                             clippy::disallowed_methods,
                             reason = "the slow proxy delays each chunk by its set delay"
                         )]
                         tokio::time::sleep(delay).await;
+                        advance_lease_clock(&admin, delay).await;
+                        drop(admin);
                         let Some(chunk) = buf.get(..n) else { break };
                         if server_write.write_all(chunk).await.is_err() {
                             break;
@@ -1866,12 +1872,13 @@ async fn a_restart_whose_archive_check_outlasts_the_lease_keeps_the_lease() {
         writer.archive().await.expect("a segment each time");
     }
     drop(writer);
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "lets the dropped writer's 1 s lease lapse in real time before the second writer takes it"
-    )]
-    tokio::time::sleep(Duration::from_millis(1500)).await;
-    let slow = slow_proxy(&env("FBX_TEST_S3_ENDPOINT"), Duration::from_millis(100)).await;
+    advance_lease_clock(&w.admin_url, short).await;
+    let slow = slow_proxy(
+        &env("FBX_TEST_S3_ENDPOINT"),
+        Duration::from_millis(100),
+        &w.admin_url,
+    )
+    .await;
     let db = JournalDb::connect(&w.writer_url, "b", short)
         .await
         .expect("the lease has run out");
@@ -1916,12 +1923,13 @@ async fn a_restart_whose_snapshot_search_outlasts_the_lease_keeps_the_lease() {
             .expect("a snapshot");
     }
     drop(writer);
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "lets the dropped writer's 1 s lease lapse in real time before the second writer takes it"
-    )]
-    tokio::time::sleep(Duration::from_millis(1500)).await;
-    let slow = slow_proxy(&env("FBX_TEST_S3_ENDPOINT"), Duration::from_millis(100)).await;
+    advance_lease_clock(&w.admin_url, short).await;
+    let slow = slow_proxy(
+        &env("FBX_TEST_S3_ENDPOINT"),
+        Duration::from_millis(100),
+        &w.admin_url,
+    )
+    .await;
     let db = JournalDb::connect(&w.writer_url, "b", short)
         .await
         .expect("the lease has run out");
@@ -1977,12 +1985,13 @@ async fn an_archive_that_catches_up_for_longer_than_the_lease_keeps_the_lease() 
         .max()
         .expect("30 records");
     drop(writer);
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "lets the dropped writer's 1 s lease lapse in real time before the second writer takes it"
-    )]
-    tokio::time::sleep(Duration::from_millis(1500)).await;
-    let slow = slow_proxy(&env("FBX_TEST_S3_ENDPOINT"), Duration::from_millis(100)).await;
+    advance_lease_clock(&w.admin_url, short).await;
+    let slow = slow_proxy(
+        &env("FBX_TEST_S3_ENDPOINT"),
+        Duration::from_millis(100),
+        &w.admin_url,
+    )
+    .await;
     let db = JournalDb::connect(&w.writer_url, "b", short)
         .await
         .expect("the lease has run out")
@@ -2040,11 +2049,7 @@ async fn a_start_over_an_empty_bucket_with_a_journal_is_refused_as_a_chain_break
         writer.archive().await.expect("a segment each time");
     }
     drop(writer);
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "lets the dropped writer's 1 s lease lapse in real time before the second writer takes it"
-    )]
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    advance_lease_clock(&w.admin_url, short).await;
     let db = JournalDb::connect(&w.writer_url, "b", short)
         .await
         .expect("the lease has run out");
@@ -2074,7 +2079,8 @@ async fn a_start_over_an_empty_bucket_with_a_journal_is_refused_as_a_chain_break
     );
 }
 
-async fn slow_puts(to: &str, delay: Duration) -> String {
+async fn slow_puts(to: &str, delay: Duration, clock: &str) -> String {
+    let clock = std::sync::Arc::new(tokio::sync::Mutex::new(clock.to_owned()));
     let target = to
         .trim_start_matches("http://")
         .trim_end_matches('/')
@@ -2086,6 +2092,7 @@ async fn slow_puts(to: &str, delay: Duration) -> String {
     tokio::spawn(async move {
         while let Ok((client, _)) = listener.accept().await {
             let target = target.clone();
+            let clock = std::sync::Arc::clone(&clock);
             tokio::spawn(async move {
                 use tokio::io::{AsyncReadExt, AsyncWriteExt};
                 let Ok(server) = tokio::net::TcpStream::connect(&target).await else {
@@ -2105,11 +2112,14 @@ async fn slow_puts(to: &str, delay: Duration) -> String {
                     }
                     let Some(chunk) = buf.get(..n) else { break };
                     if chunk.starts_with(b"PUT /") {
+                        let admin = clock.lock().await;
                         #[expect(
                             clippy::disallowed_methods,
                             reason = "the slow proxy delays each PUT by its set delay"
                         )]
                         tokio::time::sleep(delay).await;
+                        advance_lease_clock(&admin, delay).await;
+                        drop(admin);
                     }
                     if server_write.write_all(chunk).await.is_err() {
                         break;
@@ -2145,12 +2155,13 @@ async fn an_archive_whose_defined_segment_and_tail_together_outlast_the_lease_ke
         .expect_err("the segment is defined but its bucket is missing");
     handle(&mut writer, Request::Faucet(A, 0)).await;
     drop(writer);
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "lets the dropped writer's 1 s lease lapse in real time before the second writer takes it"
-    )]
-    tokio::time::sleep(Duration::from_millis(1500)).await;
-    let slow = slow_puts(&env("FBX_TEST_S3_ENDPOINT"), Duration::from_millis(600)).await;
+    advance_lease_clock(&w.admin_url, short).await;
+    let slow = slow_puts(
+        &env("FBX_TEST_S3_ENDPOINT"),
+        Duration::from_millis(600),
+        &w.admin_url,
+    )
+    .await;
     let db = JournalDb::connect(&w.writer_url, "b", short)
         .await
         .expect("the lease has run out");
@@ -2469,7 +2480,6 @@ impl World {
 /// so a test can forge them, changed, under `w`'s head.
 async fn twin_script(w: &World, twin: &World) -> (Writer, Position, Vec<u8>) {
     let (mut first, at) = snapshot_after_a_session(w).await;
-    hold_lease_clock(&w.admin_url).await;
     let (mut same, at_too) = snapshot_after_a_session(twin).await;
     assert_eq!(at_too, at);
     accepted(&mut first, place(A, 9, Side::Buy, 10_000_000, 2)).await;
@@ -2658,7 +2668,6 @@ async fn a_restored_writer_seals_and_clears_as_one_that_never_restarted() {
     let w = world().await;
     let twin = world().await;
     let (first, at) = snapshot_after_a_session(&w).await;
-    hold_lease_clock(&w.admin_url).await;
     let (mut same, at_too) = snapshot_after_a_session(&twin).await;
     assert_eq!(at_too, at);
     seal_and_clear_the_next_batch(&mut same).await;
@@ -10922,7 +10931,6 @@ async fn a_restore_passes_over_an_encoding_4_object_the_journal_does_not_give_an
         let w = world().await;
         let twin = world().await;
         let (writer, h) = Box::pin(history_to(&w, false)).await;
-        hold_lease_clock(&w.admin_url).await;
         let (same, h_twin) = Box::pin(history_to(&twin, true)).await;
         assert_eq!(
             h_twin.covers, h.covers,
@@ -11064,7 +11072,6 @@ async fn a_replay_from_the_launch_refuses_a_named_encoding_4_object_whose_flow_n
         let w = world().await;
         let twin = world().await;
         let (writer, h) = Box::pin(history_to(&w, false)).await;
-        hold_lease_clock(&w.admin_url).await;
         let (same, h_twin) = Box::pin(history_to(&twin, true)).await;
         assert_eq!(
             h_twin.covers, h.covers,
@@ -11326,7 +11333,6 @@ async fn a_restore_checks_baseline_and_fees_on_their_own_even_when_the_equation_
             let w = world().await;
             let twin = world().await;
             let (writer, custody) = Box::pin(fee_source_history(&w, source)).await;
-            hold_lease_clock(&w.admin_url).await;
             let (mut same, _) = Box::pin(fee_source_history(&twin, source)).await;
             let head = writer.head();
             let covers = same
@@ -15019,7 +15025,6 @@ async fn reader(w: &World) -> ArchiveReader {
 async fn the_writer_records_a_clean_walk_page_and_keeps_trading() {
     let w = world().await;
     let mut writer = archived_segments(&w, 5).await;
-    hold_lease_clock(&w.admin_url).await;
     let reader = reader(&w).await;
     let page = Archiver::walk_page(
         &reader,
@@ -15050,7 +15055,6 @@ async fn the_writer_records_a_clean_walk_page_and_keeps_trading() {
 async fn a_walk_breach_is_recorded_stops_the_writer_and_refuses_the_next_start() {
     let w = world().await;
     let mut writer = archived_segments(&w, 5).await;
-    hold_lease_clock(&w.admin_url).await;
     let key = segment_key(&w, 1).await;
     test_s3()
         .delete_object()
@@ -15109,7 +15113,6 @@ async fn a_walk_breach_is_recorded_stops_the_writer_and_refuses_the_next_start()
 async fn a_breach_found_while_archiving_is_recorded_for_every_later_start() {
     let w = world().await;
     let mut writer = archived_segments(&w, 3).await;
-    hold_lease_clock(&w.admin_url).await;
     handle(&mut writer, Request::Faucet(A, 50)).await;
     let next = writer
         .acknowledged()
@@ -15166,7 +15169,6 @@ async fn note_walk_allowed(w: &World, allowed: bool) {
 async fn a_database_error_recording_a_clean_walk_page_keeps_trading_and_the_walk_retries() {
     let w = world().await;
     let mut writer = archived_segments(&w, 5).await;
-    hold_lease_clock(&w.admin_url).await;
     let reader = reader(&w).await;
     let page = Archiver::walk_page(
         &reader,
@@ -15212,7 +15214,6 @@ async fn a_database_error_recording_a_clean_walk_page_keeps_trading_and_the_walk
 async fn a_breach_the_writer_cannot_record_stops_it_saying_so() {
     let w = world().await;
     let mut writer = archived_segments(&w, 5).await;
-    hold_lease_clock(&w.admin_url).await;
     let key = segment_key(&w, 1).await;
     test_s3()
         .delete_object()
@@ -15255,7 +15256,6 @@ async fn a_breach_the_writer_cannot_record_stops_it_saying_so() {
 async fn a_breach_found_while_archiving_that_cannot_be_recorded_says_so() {
     let w = world().await;
     let mut writer = archived_segments(&w, 3).await;
-    hold_lease_clock(&w.admin_url).await;
     handle(&mut writer, Request::Faucet(A, 50)).await;
     let next = writer
         .acknowledged()
