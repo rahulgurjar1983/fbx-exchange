@@ -628,6 +628,36 @@ start refuses with `a walk recorded a breach at segment <key>`. No command clear
 3. Certification: the answer is the wipe of plan 1x (`pilot-wipe.sh`, in "The pilot host stack" below), after the owner
    says so. Production: the owner decides; no recovery exists yet.
 
+`fbx-recover-at` refuses too, before it changes anything, with the same key and this section's
+name.
+
+### A breach that could not be recorded
+
+The exchange found a breach but could not write the `archive_walk` row (plan 1j hardening
+item 4). Its log has one line `fbx-exchange: breach_not_recorded: <cause>`, with the key and
+why the row failed. The process does not exit: it answers 503 `stopped` on every route. Docker
+restarts any container that exits (`restart: unless-stopped`), and a new start would serve until
+its walk finds the breach again, because nothing records it.
+
+1. Do not restart the exchange, the container or the host. Tell the owner, with the line.
+2. Keep the evidence as for a recorded breach (above), and why the row failed (the database's
+   log, the writer role's grants).
+3. Once the owner says so: fix what stopped the row (for example a missing grant), stop the
+   exchange with `docker stop` (it exits with status 3 and Docker does not start it again),
+   then record the breach and follow "A recorded archive breach". No command records it yet
+   (plan 1j slice 5, `note-breach`); until then the owner decides, and certification's answer
+   is the wipe.
+
+### A stalled archive walk
+
+`archive walk: stopped, not retried: <why>` means the writer cannot record the walk for a
+permanent reason, such as a missing grant on `fbx_note_walk`. Repeated `archive walk: failed,
+tried again in 60 s` lines mean a transient one. Either way, once an hour has passed since the
+first failure with no page recorded (`ARCHIVE_WALK_STALL`), the writer stops with "the archive
+walk made no progress for 3600 s" and the process exits; Docker starts it again and the walk
+runs from its mark. Fix the cause within the hour to keep trading; a restart after the fix also
+clears a "not retried" walk.
+
 ## The pilot host stack (spec 1x)
 
 Run these in order, after the owner's go, from a clean checkout of the commit to deploy, with
