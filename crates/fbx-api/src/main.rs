@@ -1515,9 +1515,7 @@ async fn leased(
     let start = match launch_terms::judge(terms, launched.as_ref()) {
         Ok(start) => start,
         Err(why) => {
-            db.release()
-                .await
-                .map_err(|e| format!("FBX_JOURNAL_URL: {e}"))?;
+            released_by(db, deadline).await?;
             return Ok(Err(why));
         }
     };
@@ -1528,9 +1526,25 @@ async fn leased(
     Ok(Ok((db, start, deadline)))
 }
 
+/// Releases the lease at a refusal reached within `deadline`, in the time left before it: a
+/// release still running at the deadline is dropped and the lease is left to lapse (plan 1zg
+/// section 5.1).
+async fn released_by(db: JournalDb, deadline: tokio::time::Instant) -> Result<(), StartEnded> {
+    by(deadline, "the lease release", async {
+        #[cfg(feature = "test-util")]
+        pause_for_test("take_release").await?;
+        db.release()
+            .await
+            .map_err(|e| format!("FBX_JOURNAL_URL: {e}"))
+    })
+    .await
+}
+
 /// After the take, opens the API journal and key store connections, installs the key store's
 /// schema and asks the archive checks again, each in the time left before `deadline` (plan 1zg
-/// section 5.1). An archive refusal releases the lease first.
+/// section 5.1). Either step late ends the start as late, an archive refusal included, so no
+/// release is sent after the deadline; a refusal with both steps ended in time releases the
+/// lease in the time left.
 async fn opened_after_the_take(
     s: &Settings,
     pilot: Option<&PilotBuckets>,
@@ -1547,18 +1561,24 @@ async fn opened_after_the_take(
         }),
         by(deadline, "the archive checks", check_archive(s, pilot))
     );
-    match archive {
-        Err(StartEnded::Failed(why)) => {
-            db.release()
+    match (archive, opened) {
+        (Err(late @ StartEnded::Late(_)), _) | (_, Err(late @ StartEnded::Late(_))) => Err(late),
+        (Err(StartEnded::Failed(why)), _) => {
+            released_by(db, deadline)
                 .await
-                .map_err(|e| format!("after the take: {why}; FBX_JOURNAL_URL: {e}"))?;
-            return Err(StartEnded::Failed(format!("after the take: {why}")));
+                .map_err(|ended| match ended {
+                    StartEnded::Failed(e) => {
+                        StartEnded::Failed(format!("after the take: {why}; {e}"))
+                    }
+                    late @ StartEnded::Late(_) => late,
+                })?;
+            Err(StartEnded::Failed(format!("after the take: {why}")))
         }
-        Err(late) => return Err(late),
-        Ok(()) => {}
+        (Ok(()), opened) => {
+            let (api_journal, keys_db) = opened?;
+            Ok((db, api_journal, keys_db))
+        }
     }
-    let (api_journal, keys_db) = opened?;
-    Ok((db, api_journal, keys_db))
 }
 
 /// The clock trust check after the take, in the time left before `deadline`, then the clock's
