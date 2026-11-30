@@ -28,6 +28,6 @@ pub use chrony::{
 };
 pub use clock::{Clock, ClockHealth, ManualClock, SystemClock, check_trust};
 pub use feed::{COINBASE_BOOK, Coinbase, Feed, FeedError, FixedFeed, Quote, parse_book};
-pub use reference::reference;
+pub use reference::{reference, reference_at};
 pub use service::{BackupSource, CustodyError, Refusal, Service, ServiceConfig, Status};
 pub use verified_run::{BackupPosition, VerifiedRun};

@@ -309,9 +309,13 @@ def tools():
             fail(f"{tool} is required")
 
 
+def main_page(stage=None):
+    main_stack(["-e", f"FBX_REFUSAL_CODES={json.dumps(refusal_codes())}", "-e", f"FBX_PAGE_STAGE={stage or ''}", "page-test"])
+
+
 def main():
     tools()
-    main_stack(["-e", f"FBX_REFUSAL_CODES={json.dumps(refusal_codes())}", "page-test"])
+    main_page()
     invited_page()
     funds_page()
     funds = subprocess.run([sys.executable, "-I", str(ROOT / "check" / "page_e2e" / "custody_driver_selftest.py")], timeout=3600)
@@ -370,6 +374,9 @@ def main_stack(page_test):
 if __name__ == "__main__":
     if len(sys.argv) == 1:
         main()
+    elif sys.argv[1:] == ["order-check"]:
+        tools()
+        main_page("order")
     elif sys.argv[1:] == ["invite-check"]:
         tools()
         invited_page()
@@ -380,4 +387,4 @@ if __name__ == "__main__":
         tools()
         outage_page(int(sys.argv[2]))
     else:
-        fail("usage: page_e2e.py [invite-check | funds-check NAME REPEAT | outage-check REPEAT]")
+        fail("usage: page_e2e.py [order-check | invite-check | funds-check NAME REPEAT | outage-check REPEAT]")
