@@ -638,6 +638,15 @@ impl Writer {
                 }
                 Err(e) if e.is_integrity_breach() => {
                     let _ = self.stop.latch();
+                    let first = self
+                        .archiver
+                        .acknowledged()
+                        .map_or(Some(1), |c| c.position.seq().checked_add(1))
+                        .map_or_else(
+                            || "unknown".to_owned(),
+                            |f| format!("unknown (the breached segment starts at sequence {f})"),
+                        );
+                    self.mark_first(&first, &e);
                     match self.note_archive_breach(e.to_string()).await {
                         Ok(()) => Err(e),
                         Err((key, why)) => {
@@ -670,7 +679,8 @@ impl Writer {
     /// how far the walk has compared the bucket with the rows, and any breach it found there.
     /// The writer latches its stop first, so nothing goes out while it records; a page with a
     /// breach then leaves it stopped, whether or not the row was written, and every later start
-    /// refuses on a recorded breach.
+    /// refuses on a recorded breach. Given a state directory ([`Writer::mark_breaches_in`]), a
+    /// page with a breach is marked there before its row is tried.
     ///
     /// # Errors
     ///
@@ -683,6 +693,9 @@ impl Writer {
     pub async fn note_walk(&mut self, page: &WalkPage) -> Result<(), WriterError> {
         self.running()?;
         let latch = self.stop.latch();
+        if let Some(breach) = &page.breach {
+            self.mark_first(&breach.key.to_string(), &breach.to_error());
+        }
         let noted = self.record_walk(page).await;
         match (&page.breach, noted) {
             (Some(breach), Ok(())) => Err(breach.to_error().into()),
@@ -1290,11 +1303,22 @@ impl Writer {
         self.stop.is_stopped()
     }
 
-    /// Keeps a durable marker in `marker` for any breach this writer finds but cannot record
-    /// (plan 1j hardening, Codex round 1 finding 1): it is written and synced before the stop
-    /// goes out, so a kill -9 or a host reboot cannot undo it.
+    /// Keeps a durable marker in `marker` for any breach this writer finds (plan 1j hardening,
+    /// Codex round 1 finding 1): it is written and synced before the breach row is tried, and
+    /// again before the stop goes out when the row fails, so a kill -9 or a host reboot cannot
+    /// undo it. A breach whose row is written keeps its marker.
     pub fn mark_breaches_in(&mut self, marker: BreachMarker) {
         self.aside.marker = Some(marker);
+    }
+
+    /// Writes the marker for `breach` before its row is tried (Codex round 2 on the hardening,
+    /// finding 1), so a kill while the row's write waits still leaves it. A marker that cannot
+    /// be written here is not said: a written row refuses every start anyway, and a failed row
+    /// writes the marker again and says whether that failed.
+    fn mark_first(&self, key: &str, breach: &impl std::fmt::Display) {
+        if let Some(marker) = &self.aside.marker {
+            let _ = marker.write(key, &format!("{breach}; marked before its row is written"));
+        }
     }
 
     fn mark(&self, key: &str, breach: &impl std::fmt::Display, why: String) -> String {

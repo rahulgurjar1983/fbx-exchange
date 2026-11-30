@@ -88,22 +88,28 @@ impl BreachMarker {
     }
 
     /// Refuses a start when the marker is there (plan 1j hardening): an integrity breach naming
-    /// the file, the key, the time and the runbook section that clears it.
+    /// the file, the key, the time and the runbook section that clears it. A partial marker
+    /// left by a kill before its rename refuses the same way (Codex round 2 on the hardening,
+    /// finding 2).
     ///
     /// # Errors
     ///
-    /// Fails with [`IoError::is_marked_breach`] if the marker exists, read or not, and with
-    /// [`IoError::is_state_dir`] if the directory cannot be read.
+    /// Fails with [`IoError::is_marked_breach`] if the marker or a partial one exists, read or
+    /// not, and with [`IoError::is_state_dir`] if the directory cannot be read.
     pub fn refuse_if_marked(&self) -> Result<(), IoError> {
-        let path = self.path();
-        match std::fs::symlink_metadata(&path) {
-            Ok(_) => Err(IoError::marked_breach(marked(&path))),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(IoError::state_dir(format!(
-                "the breach marker {}: {e}",
-                path.display()
-            ))),
+        for path in [self.path(), self.dir.join(Self::PARTIAL)] {
+            match std::fs::symlink_metadata(&path) {
+                Ok(_) => return Err(IoError::marked_breach(marked(&path))),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(IoError::state_dir(format!(
+                        "the breach marker {}: {e}",
+                        path.display()
+                    )));
+                }
+            }
         }
+        Ok(())
     }
 }
 

@@ -11,7 +11,7 @@
 //! and the server read it: `RECORD_RETENTION` in production, which refuses any value but 2557
 //! before it connects, else the days given), `FBX_ARCHIVE_EXPIRY_DAYS` (the bucket's
 //! expiry, through `fbx_api::retention::archive_expiry_for` as the server reads it: required in
-//! every phase but production, refused in production, and judged at a trusted time: `FBX_CHRONYC`, default `chronyc`, must say the clock is trusted, or no expiry is excused), `FBX_S3_PATH_STYLE` and the AWS SDK's own settings, as `fbx-exchange` reads them. It refuses two URLs that name different databases. Under the writer lease it
+//! every phase but production, refused in production, and judged at a trusted time: `FBX_CHRONYC`, default `chronyc`, must say the clock is trusted, or no expiry is excused), `FBX_S3_PATH_STYLE` and the AWS SDK's own settings, as `fbx-exchange` reads them. It refuses two URLs that name different databases. When `FBX_STATE_DIR` is set, a breach marker there (or a partial one) refuses the run before anything connects. Under the writer lease it
 //! first refuses a breach an archive walk recorded (plan 1j section 4.2), before it changes anything, then finds the floor the exchange's own `verified_run` would answer, checks the cut against the segments the bucket holds, and in one transaction deletes
 //! the journal and segment rows past the cut and appends the recovery record of a new
 //! generation. It prints one JSON line on standard output and exits 0 when the recovery is
@@ -30,7 +30,7 @@ use aws_config::BehaviorVersion;
 use fbx_api::recover_at::orphans;
 use fbx_api::retention::{archive_expiry_for, environment_named, retention_for};
 use fbx_api::{BackupPosition, VerifiedRun, read_chronyc};
-use fbx_io::{Archiver, IoError, JournalDb, SegmentStore, is_mainnet};
+use fbx_io::{Archiver, BreachMarker, IoError, JournalDb, SegmentStore, is_mainnet};
 use fbx_journal::{
     Chain, Checkpoint, Generation, Position, Record, RecordHash, Segment, SegmentKey, UtcMicros,
     walk,
@@ -172,6 +172,18 @@ fn retention() -> Result<(Duration, Option<Duration>), Failure> {
     let expiry = archive_expiry_for(&environment, setting("FBX_ARCHIVE_EXPIRY_DAYS")?.as_deref())
         .map_err(|e| refused(e.to_string()))?;
     Ok((record, expiry))
+}
+
+/// Refuses on a breach marker in `FBX_STATE_DIR`, when it is set, before anything connects
+/// (plan 1j hardening, Codex round 2 finding 4): the exchange's marker of a breach it could not
+/// record, or a partial one.
+fn unmarked() -> Result<(), Failure> {
+    let Some(dir) = setting("FBX_STATE_DIR")? else {
+        return Ok(());
+    };
+    BreachMarker::open(&dir)
+        .and_then(|marker| marker.refuse_if_marked())
+        .map_err(|e| refused(format!("FBX_STATE_DIR {dir}: {e}")))
 }
 
 fn generation_arg(name: &str, text: &str) -> Result<Generation, Failure> {
@@ -529,6 +541,7 @@ const NO_EXCUSE: UtcMicros = UtcMicros::new(0);
 
 async fn run() -> Result<Report, Failure> {
     let s = Settings::read()?;
+    unmarked()?;
     let mut admin = admin_session(&s.admin_url, s.bound)
         .await
         .map_err(refused)?;
