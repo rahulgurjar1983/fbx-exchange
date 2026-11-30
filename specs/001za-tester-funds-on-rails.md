@@ -77,3 +77,20 @@ Revisit (b) only if testers need more than the house can hold.
 2. How much testnet4 BTC to deposit to the house? Recommended default: 0.5 tBTC, five claims.
 3. How large is the USDT `gain`? Recommended default: 100,000 USDT, ten claims.
 4. Add "never a `gain` on a railed asset" to the pilot runbook? Recommended default: yes.
+
+## 6. Measured on the live pilot (plan 1zb build 5, 2026-11-28)
+
+- Option (a) takes 0.1 tBTC from the BTC house for every claim (`crates/fbx-core/src/engine.rs:13`),
+  and `check/pilot_smoke.py` 5.5 claims twice a run. Pages found by a web search on 2026-11-28
+  give 0.00001 to 0.01 tBTC per public faucet request. No faucet page was read, so this is
+  **OPEN**. If it holds, option (a) cannot keep the faucet open.
+- So the recommendation changes to **option (b)**, USDT only, with BTC by real deposits from public
+  faucets. That is what the pilot tests. Until the owner chooses, a tester on the rails journal gets
+  `faucet_empty`, and 1x runbook step 11's 5.5 cannot pass. Plan 1zb's W11 does not use the faucet.
+- Owner question 1 is plan 1zb question 11.
+- **The rule as built (overseer ruling 2026-11-29, second).** Not a rule version: the launch
+  terms declare the faucet's assets in an optional `faucet_assets` list. Absent, a claim pays
+  both assets as today, on any journal. `["USDT"]` pays USDT only and needs only the USDT house.
+  `[]` refuses every claim with a typed reason. The terms are journaled in the launch, which is
+  requirement 1's boundary. Old journals have no field, so they replay as they are. Plan 1zb
+  16.2, gap 5, has the detail.

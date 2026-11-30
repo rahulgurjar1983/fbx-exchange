@@ -4610,6 +4610,7 @@ impl From<Refusal> for ApiError {
                     fbx_server::Reason::NotEnrolled => (StatusCode::CONFLICT, "not_enrolled"),
                     fbx_server::Reason::Closing => (StatusCode::CONFLICT, "rail_closing"),
                     fbx_server::Reason::Mainnet => (StatusCode::CONFLICT, "mainnet_unavailable"),
+                    fbx_server::Reason::FaucetClosed => (StatusCode::CONFLICT, "faucet_closed"),
                 };
                 Self::new(status, code, code)
             }
