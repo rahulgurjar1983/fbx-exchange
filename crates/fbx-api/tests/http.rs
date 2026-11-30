@@ -19809,6 +19809,25 @@ async fn a_lapse_the_key_store_fails_is_retried_and_holds_the_account_once_the_s
         "armed",
         "the store refused the lapse"
     );
+    quote_now(&s, &clock);
+    let (status, v) = ticking(
+        &clock,
+        s.call(&key, "POST", "/v1/orders", order(2, "buy", 10_000_000, 1)),
+    )
+    .await;
+    assert_eq!(
+        (status, v["code"].clone()),
+        (409, json!("held")),
+        "a due account is held while the store refuses its lapse: {v}"
+    );
+    ticking(
+        &clock,
+        until("the due account's orders cancelled", || async {
+            let (status, open) = s.call(&key, "GET", "/v1/orders/open", Value::Null).await;
+            (status == 200 && open["orders"] == json!([])).then_some((status, open))
+        }),
+    )
+    .await;
     clock.advance(fbx_budget::TIMER_RETRY);
     until_timers_looked(&s, &clock).await;
     assert_eq!(
@@ -19824,13 +19843,17 @@ async fn a_lapse_the_key_store_fails_is_retried_and_holds_the_account_once_the_s
         ("held", Some(2)),
         "the retried lapse took arm 2: {timer:?}"
     );
-    assert_eq!(cancel_alls_of(&s, A).await, 1, "one ordinary cancel_all");
+    assert_eq!(
+        cancel_alls_of(&s, A).await,
+        2,
+        "one ordinary cancel_all at the deadline, one for the lapse the store took"
+    );
     let (status, open) = ticking(&clock, s.call(&key, "GET", "/v1/orders/open", Value::Null)).await;
     assert_eq!((status, open["orders"].clone()), (200, json!([])), "{open}");
     quote_now(&s, &clock);
     let (status, v) = ticking(
         &clock,
-        s.call(&key, "POST", "/v1/orders", order(2, "buy", 10_000_000, 1)),
+        s.call(&key, "POST", "/v1/orders", order(3, "buy", 10_000_000, 1)),
     )
     .await;
     assert_eq!((status, v["code"].clone()), (409, json!("held")), "{v}");
@@ -20022,4 +20045,122 @@ async fn a_read_key_or_another_accounts_key_cannot_be_given_the_cancel_after_opt
         "{v}"
     );
     assert_eq!(p.listed_option(&mine).await, json!(false));
+}
+
+async fn store_trigger(s: &Server, table: &str, when: &str, body: &str) {
+    connect(&s.parts.identity_admin)
+        .await
+        .batch_execute(&format!(
+            "CREATE FUNCTION store_trigger() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN {body} END $$; \
+             CREATE TRIGGER store_trigger BEFORE INSERT OR UPDATE ON {table} FOR EACH ROW \
+             WHEN ({when}) EXECUTE FUNCTION store_trigger()"
+        ))
+        .await
+        .expect("the trigger is set");
+}
+
+#[tokio::test]
+async fn a_place_sent_while_the_lapse_commits_is_refused_held() {
+    let (s, clock) = timer_server().await;
+    let key = armed_trader(&s, &clock, A, 5_000).await;
+    store_trigger(
+        &s,
+        "cancel_after",
+        "NEW.state = 'lapsing'",
+        "PERFORM pg_sleep(2); RETURN NEW;",
+    )
+    .await;
+    clock.advance(Duration::from_millis(5_100));
+    until("the lapse is committing", || async {
+        let busy: bool = connect(&s.parts.identity_admin)
+            .await
+            .query_one(
+                "SELECT count(*) > 0 FROM pg_stat_activity WHERE query LIKE 'UPDATE cancel_after%' \
+                 AND wait_event = 'PgSleep'",
+                &[],
+            )
+            .await
+            .expect("the activity")
+            .get(0);
+        busy.then_some((200, Value::Null))
+    })
+    .await;
+    quote_now(&s, &clock);
+    let (status, v) = s
+        .call(&key, "POST", "/v1/orders", order(2, "buy", 10_000_000, 1))
+        .await;
+    assert_eq!(
+        (status, v["code"].clone()),
+        (409, json!("held")),
+        "the account is held before its lapse commits: {v}"
+    );
+    until_lapses_held(&s, &clock, 1).await;
+}
+
+#[tokio::test]
+async fn an_arm_committed_after_its_answer_timed_out_is_still_watched_and_fires() {
+    let clock = Arc::new(ManualClock::new(now_micros(), HEALTHY));
+    let s = serve_with(
+        parts().await,
+        Arc::clone(&clock),
+        AppConfig {
+            lookup_bound: Duration::from_millis(500),
+            ..config()
+        },
+    )
+    .await;
+    ticking(&clock, until_archived(&s)).await;
+    let key = ticking(&clock, timer_key(&s, A)).await;
+    quote_now(&s, &clock);
+    let (status, v) = ticking(
+        &clock,
+        s.call(&key, "POST", "/v1/orders", order(1, "buy", 10_000_000, 2)),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+    connect(&s.parts.identity_admin)
+        .await
+        .batch_execute(
+            "CREATE FUNCTION slow_commit() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN PERFORM pg_sleep(2); RETURN NULL; END $$; \
+             CREATE CONSTRAINT TRIGGER slow_commit AFTER INSERT ON cancel_after_event \
+             DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.how = 'arm') \
+             EXECUTE FUNCTION slow_commit()",
+        )
+        .await
+        .expect("the commit is slowed");
+    let (status, v) = s
+        .call(&key, "POST", CANCEL_AFTER, arm_body(5_000, 0, 1))
+        .await;
+    assert_eq!(
+        (status, v["code"].clone()),
+        (503, json!("unavailable")),
+        "the answer ran out before the commit: {v}"
+    );
+    until("the arm committed", || async {
+        (stored_timer(&s, A).await.state.name() == "armed").then_some((200, Value::Null))
+    })
+    .await;
+    clock.advance(Duration::from_millis(5_100));
+    until_lapses_held(&s, &clock, 1).await;
+    assert_eq!(stored_timer(&s, A).await.state.name(), "held");
+}
+
+#[tokio::test]
+async fn a_lapse_whose_commit_answer_was_lost_is_taken_up_by_the_retry() {
+    let (s, clock) = timer_server().await;
+    let key = armed_trader(&s, &clock, A, 5_000).await;
+    let lapse = lapsed_in_store(&s, A, 1).await;
+    assert_eq!(lapse, 2);
+    clock.advance(Duration::from_millis(5_100));
+    until_lapses_held(&s, &clock, 1).await;
+    let timer = stored_timer(&s, A).await;
+    assert_eq!(
+        (timer.state.name(), timer.lapse),
+        ("held", Some(2)),
+        "{timer:?}"
+    );
+    let (status, open) = ticking(&clock, s.call(&key, "GET", "/v1/orders/open", Value::Null)).await;
+    assert_eq!((status, open["orders"].clone()), (200, json!([])), "{open}");
 }
