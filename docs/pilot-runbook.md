@@ -631,14 +631,19 @@ start refuses with `a walk recorded a breach at segment <key>`. No command clear
 `fbx-recover-at` refuses too, before it changes anything, with the same key and this section's
 name.
 
+The exchange also wrote the marker `/opt/fbx/exchange-state/breach-not-recorded` before it
+wrote the row, so a start may refuse on the marker ("Clearing a breach marker", below) before
+it reaches the row. The marker stays until an operator removes it.
+
 ### A breach that could not be recorded
 
 The exchange found a breach but could not write the `archive_walk` row (plan 1j hardening
 item 4). Its log has one line `fbx-exchange: breach_not_recorded: <cause>`, with the key and
 why the row failed. The process does not exit: it answers 503 `stopped` on every route. Before it
-stops, it writes the marker `/opt/fbx/exchange-state/breach-not-recorded` on the host (the
-container's `FBX_STATE_DIR`), so any later start, after a kill, a restart or a reboot, refuses
-with "a breach that could not be recorded is marked" and the key. If the line also says "the
+tries the row, it writes the marker `/opt/fbx/exchange-state/breach-not-recorded` on the host
+(the container's `FBX_STATE_DIR`), and writes it again with why the row failed, so any later
+start, after a kill, a restart or a reboot, refuses with "a breach that could not be recorded is
+marked" and the key. `fbx-recover-at`, given the same directory in `FBX_STATE_DIR`, refuses too. If the line also says "the
 marker could not be written", nothing outside this process remembers the breach: do not stop it.
 
 1. Do not restart the exchange, the container or the host. Tell the owner, with the line.
@@ -656,12 +661,15 @@ A start that prints "a breach that could not be recorded is marked in ..." refus
 marker is removed by hand; nothing removes it for you, and every restart refuses again.
 
 1. Read the marker on the host: `sudo cat /opt/fbx/exchange-state/breach-not-recorded`. It
-   names the key, the time (Unix microseconds) and why the row was not written.
+   names the key, the time (Unix microseconds) and why the row was not written (or "marked
+   before its row is written", when the row was written or the process was killed first). A
+   refusal that names `breach-not-recorded.partial` means the process was killed while writing
+   the marker: read that file instead; it may be empty, and counts as a marker all the same.
 2. Treat it as "A breach that could not be recorded" (above): keep the evidence, tell the owner,
    and do nothing else until the owner says so.
 3. Once the breach is recorded in the journal (then every start refuses on the row instead), or
    the owner rules it was no breach in writing, remove the marker:
-   `sudo rm /opt/fbx/exchange-state/breach-not-recorded`, and start the stack
+   `sudo rm -f /opt/fbx/exchange-state/breach-not-recorded /opt/fbx/exchange-state/breach-not-recorded.partial`, and start the stack
    (`sudo systemctl restart fbx-pilot`).
 4. A wipe (`pilot-wipe.sh`) removes `/opt/fbx/exchange-state` with the journal: a new journal
    has no breach.
