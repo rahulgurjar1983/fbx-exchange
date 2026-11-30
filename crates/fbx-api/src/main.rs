@@ -1399,6 +1399,7 @@ async fn run() -> Result<ExitCode, String> {
         &backup,
     )?;
     let keys_db = key_store(&s.keys_url, &mut watched).await?;
+    let timers_db = connect(&s.keys_url, "FBX_KEYS_URL", &mut watched).await?;
     #[cfg(feature = "test-util")]
     pause_for_test("pre_lease").await?;
     let (mut db, start) = match Box::pin(leased(&s, terms.as_ref(), &backup)).await? {
@@ -1414,13 +1415,8 @@ async fn run() -> Result<ExitCode, String> {
     let epoch = db.epoch();
     let writer = Box::pin(start_writer(db, store, &clock, start)).await?;
     let config = app_config(&s);
-    let keys = Box::pin(fenced_keys(
-        keys_db,
-        s.master,
-        writer.head().generation().get(),
-        epoch,
-    ))
-    .await?;
+    let writer_generation = writer.head().generation().get();
+    let keys = Box::pin(fenced_keys(keys_db, s.master, writer_generation, epoch)).await?;
     let walk_clock = Arc::clone(&clock);
     let app = App::start(
         writer,
@@ -1429,6 +1425,7 @@ async fn run() -> Result<ExitCode, String> {
         service,
         Startup {
             keys,
+            timers: fenced_timers(timers_db, writer_generation, epoch),
             journal: api_journal,
             config,
             backup,
@@ -1543,6 +1540,14 @@ async fn fenced_keys(
         .await
         .map_err(|e| format!("the key fence: {e}"))?;
     Ok(keys)
+}
+
+fn fenced_timers(
+    client: tokio_postgres::Client,
+    generation: u128,
+    epoch: i64,
+) -> fbx_api::timers::Timers {
+    fbx_api::timers::Timers::with_fence(client, Fence { generation, epoch })
 }
 
 fn database_limits() -> String {

@@ -31,6 +31,7 @@ use crate::feed::Feed;
 use crate::keys::{Admission, KeyError, KeyState, Keys, Permissions, Scope};
 use crate::service::{BackupSource, Refusal, Service, ServiceConfig};
 use crate::signing::{self, Headers, SignError};
+use crate::timers::{Change, Changed, Op, TimerError, Timers, Who};
 
 const TICK: Duration = fbx_budget::TICK;
 const REQUESTS_PER_TURN: usize = fbx_budget::REQUESTS_PER_TURN;
@@ -137,6 +138,8 @@ pub enum TrustedHop {
 pub struct Startup {
     /// The signing keys, fenced to this writer's generation.
     pub keys: Keys,
+    /// The cancel-after timers, on their own key-store connection, fenced as the keys are.
+    pub timers: Timers,
     /// The API's journal connection.
     pub journal: Client,
     /// The API's settings.
@@ -1148,6 +1151,9 @@ enum Fail {
 
 pub(crate) type Mono = Arc<dyn Fn() -> Duration + Send + Sync>;
 
+/// The service clock's trusted wall time with its health, read together.
+type Wall = Arc<dyn Fn() -> (fbx_journal::UtcMicros, crate::ClockHealth) + Send + Sync>;
+
 /// The service clock's monotonic time, as a `governor` clock, so a limiter refills on the clock
 /// the service runs on (spec 1k section 2).
 #[derive(Clone)]
@@ -1183,8 +1189,10 @@ struct AppState {
     gate: watch::Receiver<Gate>,
     beat: watch::Receiver<(Duration, Duration)>,
     mono: Mono,
+    wall: Wall,
     peers: Mutex<Buckets<IpAddr>>,
     keys: Keys,
+    timers: Timers,
     journal: Client,
     generation: String,
     seal_interval_ms: u64,
@@ -1967,6 +1975,7 @@ impl App {
     {
         let Startup {
             keys,
+            timers,
             journal,
             config,
             backup,
@@ -1990,6 +1999,8 @@ impl App {
         let wakes = Arc::clone(&clock);
         let ticks = Arc::clone(&clock);
         let mono: Mono = Arc::new(move || ticks.monotonic());
+        let walls = Arc::clone(&clock);
+        let wall: Wall = Arc::new(move || walls.reading());
         let key_clock = MonoClock(Arc::clone(&mono));
         let withdrawal_clock = MonoClock(Arc::clone(&mono));
         let seal_interval_ms =
@@ -2025,8 +2036,10 @@ impl App {
                 gate: watches.gate,
                 beat: watches.beat,
                 mono,
+                wall,
                 peers: Mutex::new(Buckets::default()),
                 keys,
+                timers,
                 journal,
                 generation,
                 seal_interval_ms,
@@ -2386,6 +2399,7 @@ impl App {
             )
             .route("/v1/orders/open", get(open_orders))
             .route("/v1/orders", post(place).delete(cancel_all))
+            .route("/v1/orders/cancel-after", post(cancel_after))
             .route(
                 "/v1/orders/{id}",
                 axum::routing::patch(modify).delete(cancel),
@@ -4781,6 +4795,30 @@ impl AppState {
         self.signed(method, uri, headers, body, peer, need).await
     }
 
+    /// As [`AppState::auth`], naming who asked: the session, or the key that signed.
+    async fn auth_who(
+        self: &Arc<Self>,
+        method: &Method,
+        uri: &Uri,
+        headers: &HeaderMap,
+        body: &[u8],
+        peer: SocketAddr,
+        need: Scope,
+    ) -> Result<(AccountId, Who), ApiError> {
+        if let Some(sessions) = &self.config.sessions
+            && !headers.contains_key("fbx-key")
+            && headers.contains_key(header::COOKIE)
+        {
+            return self
+                .signed_in(sessions, headers, peer, need)
+                .await
+                .map(|(account, _)| (account, Who::Session));
+        }
+        self.signed_key(method, uri, headers, body, peer, need)
+            .await
+            .map(|(account, key)| (account, Who::Key(key)))
+    }
+
     async fn signed_in(
         self: &Arc<Self>,
         sessions: &SessionConfig,
@@ -4947,6 +4985,20 @@ impl AppState {
         peer: SocketAddr,
         need: Scope,
     ) -> Result<AccountId, ApiError> {
+        self.signed_key(method, uri, headers, body, peer, need)
+            .await
+            .map(|(account, _)| account)
+    }
+
+    async fn signed_key(
+        &self,
+        method: &Method,
+        uri: &Uri,
+        headers: &HeaderMap,
+        body: &[u8],
+        peer: SocketAddr,
+        need: Scope,
+    ) -> Result<(AccountId, [u8; 16]), ApiError> {
         let target = uri.path_and_query().map_or("", |p| p.as_str());
         if !signing::target_ok(target) {
             return Err(SignError::Target.into());
@@ -5039,7 +5091,7 @@ impl AppState {
             Admission::Admitted { open: true } => self.remembered(key.id, ip).await?,
             Admission::Admitted { open: false } => (),
         }
-        Ok(key.account)
+        Ok((key.account, key.id))
     }
 }
 
@@ -6087,6 +6139,141 @@ async fn cancel_all(
         }
         Err(e) => st.error(e),
     }
+}
+
+/// A cancel-after request's fields (plan 1zl section 7.1, "Request").
+struct TimerAsk {
+    change: Change,
+    expect: u64,
+    op: Op,
+}
+
+fn timer_form(body: &[u8], now_ms: u64) -> Result<TimerAsk, ApiError> {
+    let v = parse_json(body)?;
+    if !v.is_object() {
+        return Err(bad_body("the body is a JSON object"));
+    }
+    let expect = number(&v, "expect")?;
+    let change = match (v.get("resume"), v.get("timeout_ms")) {
+        (Some(Value::Bool(true)), None) => Change::Resume,
+        (None, Some(_)) => {
+            let n = number(&v, "timeout_ms")?;
+            let min = u64::try_from(fbx_budget::CANCEL_AFTER_MIN.as_millis()).unwrap_or(u64::MAX);
+            let max = u64::try_from(fbx_budget::CANCEL_AFTER_MAX.as_millis()).unwrap_or(0);
+            if n == 0 {
+                Change::Disarm
+            } else if (min..=max).contains(&n) {
+                Change::Arm(n)
+            } else {
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "range",
+                    format!("timeout_ms is 0 or from {min} to {max}"),
+                ));
+            }
+        }
+        _ => return Err(bad_body("the body has timeout_ms, or resume: true")),
+    };
+    let op = v.get("op").ok_or_else(|| bad_body("op is missing"))?;
+    let id = op
+        .get("id")
+        .and_then(Value::as_str)
+        .and_then(key_id)
+        .ok_or_else(|| bad_body("op.id is 32 lowercase hex digits"))?;
+    let at = number(op, "at")?;
+    let window = u64::try_from(fbx_budget::OP_WINDOW.as_millis()).unwrap_or(u64::MAX);
+    let ahead = u64::try_from(fbx_budget::SIGNED_REQUEST_WINDOW.as_millis()).unwrap_or(0);
+    if at < now_ms.saturating_sub(window) || at > now_ms.saturating_add(ahead) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "op_expired",
+            "op.at is older than the operation window or ahead of the signing window",
+        ));
+    }
+    Ok(TimerAsk {
+        change,
+        expect,
+        op: Op { id, at },
+    })
+}
+
+fn timer_error(e: &TimerError) -> ApiError {
+    let refused = |code: &'static str, message: &str, timer: &crate::timers::Timer| {
+        ApiError::new(StatusCode::CONFLICT, code, message).with("timer", timer.json())
+    };
+    match e {
+        TimerError::Stopped => ApiError::stopped(),
+        TimerError::Scope => ApiError::new(
+            StatusCode::FORBIDDEN,
+            "scope",
+            "this key lacks the cancel_after option",
+        ),
+        TimerError::Stale(timer) => refused("arm_stale", "expect is not the arm number", timer),
+        TimerError::Lapsed(timer) => refused(
+            "timer_lapsed",
+            "the timer lapsed: its cancel-all cancels the account's orders",
+            timer,
+        ),
+        TimerError::Held(timer) => refused(
+            "held",
+            "the timer lapsed and holds the account's places until a new arm or a resume",
+            timer,
+        ),
+        TimerError::NotHeld(timer) => {
+            refused("not_held", "a resume takes only a held timer", timer)
+        }
+        TimerError::OpConflict => ApiError::new(
+            StatusCode::CONFLICT,
+            "op_conflict",
+            "the operation id names another change",
+        ),
+        TimerError::Other(_) => ApiError::unavailable("the key store is unavailable"),
+    }
+}
+
+async fn cancel_after(
+    State(st): Shared,
+    ConnectInfo(peer): Peer,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let (account, who) = match st
+        .auth_who(&method, &uri, &headers, &body, peer, Scope::Trade)
+        .await
+    {
+        Ok(asker) => asker,
+        Err(e) => return st.error(e),
+    };
+    let ask = match timer_form(&body, now_millis()) {
+        Ok(ask) => ask,
+        Err(e) => return st.error(e),
+    };
+    let (now, health) = (st.wall)();
+    if matches!(ask.change, Change::Arm(_)) && health.is_fault() {
+        return st.error(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "clock",
+            "the clock cannot be trusted, so no timer is armed",
+        ));
+    }
+    let changed = match tokio::time::timeout(
+        st.config.lookup_bound,
+        st.timers
+            .change(account, who, ask.change, ask.expect, ask.op, now),
+    )
+    .await
+    {
+        Ok(Ok(changed)) => changed,
+        Ok(Err(e)) => return st.error(timer_error(&e)),
+        Err(_elapsed) => return st.error(ApiError::unavailable("the key store is unavailable")),
+    };
+    let answer = match changed {
+        Changed::New { timer, .. } => timer.json(),
+        Changed::Repeat { answer, .. } => answer,
+    };
+    st.keys_answer(answer)
 }
 
 impl AppState {

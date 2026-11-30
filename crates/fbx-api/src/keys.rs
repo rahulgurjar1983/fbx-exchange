@@ -432,7 +432,68 @@ fn matches_journal(row: &Row, journal: &[KeyView], master: &[u8; 32]) -> bool {
         && open_secret(master, &id, row).is_ok()
 }
 
+/// Checks, inside `tx`, that the key store's fence still names `fence`, and holds the fence row
+/// shared until `tx` ends, so no successor's advance commits in between.
+///
+/// # Errors
+///
+/// Fails with [`KeyError::Stopped`] once the fence names another writer, and on a database
+/// error.
+pub(crate) async fn fenced(tx: &Transaction<'_>, fence: Fence) -> Result<(), KeyError> {
+    let row = tx
+        .query_opt(
+            "SELECT 1 FROM key_fence WHERE generation = $1 AND epoch = $2 FOR SHARE",
+            &[&fence.generation.to_be_bytes().as_slice(), &fence.epoch],
+        )
+        .await?;
+    if row.is_none() {
+        return Err(KeyError::Stopped);
+    }
+    Ok(())
+}
+
 impl Keys {
+    /// Gives or takes the `cancel_after` option of an owned, non-revoked trade key (plan 1zl
+    /// section 7.1): a key with it may arm and disarm its account's cancel-after timer. It is a
+    /// key-store setting outside the journaled permissions. `false` if the account has no such
+    /// key.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`KeyError::InvalidPermission`] when giving it to a key without trade, if
+    /// the fence moved, or on a database error.
+    pub async fn set_cancel_after(
+        &self,
+        id: [u8; 16],
+        account: AccountId,
+        on: bool,
+    ) -> Result<bool, KeyError> {
+        let mut client = self.client.lock().await;
+        let tx = client.transaction().await?;
+        let Some(row) = tx
+            .query_opt(
+                "SELECT permissions FROM api_key WHERE id = $1 AND account = $2 \
+                 AND state <> 'revoked' FOR UPDATE",
+                &[&id.as_slice(), &account.get().to_be_bytes().as_slice()],
+            )
+            .await?
+        else {
+            self.finish(tx).await?;
+            return Ok(false);
+        };
+        let permissions: Vec<String> = row.get(0);
+        if on && !read_permissions(&permissions)?.can_trade() {
+            return Err(KeyError::InvalidPermission("cancel_after".to_owned()));
+        }
+        tx.execute(
+            "UPDATE api_key SET cancel_after = $2 WHERE id = $1",
+            &[&id.as_slice(), &on],
+        )
+        .await?;
+        self.finish(tx).await?;
+        Ok(true)
+    }
+
     /// Creates the key table in an identity database.
     ///
     /// # Errors
@@ -515,15 +576,7 @@ impl Keys {
             if let Some(hook) = &self.hook {
                 hook(FencePoint::Before).await;
             }
-            let row = tx
-                .query_opt(
-                    "SELECT 1 FROM key_fence WHERE generation = $1 AND epoch = $2 FOR SHARE",
-                    &[&fence.generation.to_be_bytes().as_slice(), &fence.epoch],
-                )
-                .await?;
-            if row.is_none() {
-                return Err(KeyError::Stopped);
-            }
+            fenced(&tx, fence).await?;
             if let Some(hook) = &self.hook {
                 hook(FencePoint::Locked).await;
             }
@@ -907,7 +960,8 @@ impl Keys {
         let tx = client.transaction().await?;
         let n = tx
             .execute(
-                "UPDATE api_key SET permissions = $3, ranges = $4 \
+                "UPDATE api_key SET permissions = $3, ranges = $4, \
+             cancel_after = cancel_after AND 'trade' = ANY ($3::text[]) \
              WHERE id = $1 AND account = $2 AND state <> 'revoked'",
                 &[
                     &id.as_slice(),
@@ -1012,7 +1066,7 @@ impl Keys {
             &old_ranges
         };
         tx.execute(
-            "UPDATE api_key SET permissions = $2, ranges = $3, pending_kind = 'scopes', pending_permissions = $4, pending_ranges = $5 WHERE id = $1",
+            "UPDATE api_key SET permissions = $2, ranges = $3, cancel_after = cancel_after AND 'trade' = ANY ($2::text[]), pending_kind = 'scopes', pending_permissions = $4, pending_ranges = $5 WHERE id = $1",
             &[&id.as_slice(), &effective, &effective_ranges, &permissions.names(), &target],
         ).await?;
         self.finish(tx).await?;
