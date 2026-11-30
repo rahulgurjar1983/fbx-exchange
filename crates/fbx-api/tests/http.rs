@@ -18961,3 +18961,412 @@ async fn a_place_or_modify_past_the_api_check_when_the_cancel_all_and_hold_is_ta
         "nothing rests: {open}"
     );
 }
+
+async fn timer_server() -> (Server, Arc<ManualClock>) {
+    let clock = Arc::new(ManualClock::new(now_micros(), HEALTHY));
+    let s = serve_on(parts().await, Arc::clone(&clock)).await;
+    ticking(&clock, until_archived(&s)).await;
+    (s, clock)
+}
+
+async fn stored_timer(s: &Server, account: AccountId) -> fbx_api::timers::Timer {
+    Timers::new(connect(&s.parts.identity_admin).await)
+        .read(account)
+        .await
+        .expect("the timer row")
+}
+
+async fn until_lapses_held(s: &Server, clock: &Arc<ManualClock>, held: u64) {
+    let mut progress = s.app.timer_progress_for_test();
+    ticking(clock, async {
+        tokio::time::timeout(
+            Duration::from_mins(1),
+            progress.wait_for(|(_, n, _)| *n >= held),
+        )
+        .await
+        .expect("the lapses are held within a minute")
+        .expect("the timer task runs");
+    })
+    .await;
+}
+
+async fn until_timers_looked(s: &Server, clock: &ManualClock) {
+    let at = clock.monotonic();
+    let mut progress = s.app.timer_progress_for_test();
+    tokio::time::timeout(
+        Duration::from_mins(1),
+        progress.wait_for(|(looked, _, _)| *looked >= at),
+    )
+    .await
+    .expect("the timer task looks within a minute")
+    .expect("the timer task runs");
+}
+
+async fn cancel_alls_of(s: &Server, account: AccountId) -> i64 {
+    connect(&s.parts.journal_admin)
+        .await
+        .query_one(
+            "SELECT count(*) FROM journal WHERE (line::jsonb ->> 'kind') = 'cancel_all' \
+             AND (line::jsonb ->> 'account') = $1",
+            &[&format!("{:032x}", account.get())],
+        )
+        .await
+        .expect("a count")
+        .get(0)
+}
+
+async fn armed_trader(
+    s: &Server,
+    clock: &Arc<ManualClock>,
+    account: AccountId,
+    timeout_ms: u64,
+) -> Key {
+    let key = ticking(clock, timer_key(s, account)).await;
+    let (status, v) = ticking(
+        clock,
+        s.call(&key, "POST", "/v1/orders", order(1, "buy", 10_000_000, 2)),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+    let (status, v) = s
+        .call(&key, "POST", CANCEL_AFTER, arm_body(timeout_ms, 0, 1))
+        .await;
+    assert_eq!((status, v["state"].clone()), (200, json!("armed")), "{v}");
+    key
+}
+
+#[tokio::test]
+async fn a_stopped_heartbeat_gives_one_cancel_all_and_a_hold_and_a_new_arm_lets_places_in_again() {
+    let (s, clock) = timer_server().await;
+    let key = armed_trader(&s, &clock, A, 5_000).await;
+    clock.advance(Duration::from_millis(4_900));
+    until_timers_looked(&s, &clock).await;
+    assert_eq!(
+        stored_timer(&s, A).await.state.name(),
+        "armed",
+        "not due yet"
+    );
+    clock.advance(Duration::from_millis(200));
+    until_lapses_held(&s, &clock, 1).await;
+    let timer = stored_timer(&s, A).await;
+    assert_eq!(timer.state.name(), "held", "{timer:?}");
+    assert_eq!(
+        (timer.arm, timer.lapse),
+        (2, Some(2)),
+        "the lapse took arm 2: {timer:?}"
+    );
+    assert!(timer.cancel.is_some() && timer.fence.is_some(), "{timer:?}");
+    assert_eq!(cancel_alls_of(&s, A).await, 1, "one ordinary cancel_all");
+    let (status, open) = ticking(&clock, s.call(&key, "GET", "/v1/orders/open", Value::Null)).await;
+    assert_eq!((status, open["orders"].clone()), (200, json!([])), "{open}");
+    let (status, v) = ticking(
+        &clock,
+        s.call(&key, "POST", "/v1/orders", order(2, "buy", 10_000_000, 1)),
+    )
+    .await;
+    assert_eq!((status, v["code"].clone()), (409, json!("held")), "{v}");
+    let (status, v) = s.call(&key, "POST", CANCEL_AFTER, arm_body(0, 2, 2)).await;
+    assert_eq!(
+        (status, v["code"].clone()),
+        (409, json!("held")),
+        "a disarm does not end a hold: {v}"
+    );
+    let (status, v) = s
+        .call(&key, "POST", CANCEL_AFTER, arm_body(30_000, 1, 3))
+        .await;
+    assert_eq!(
+        (status, v["code"].clone()),
+        (409, json!("timer_lapsed")),
+        "{v}"
+    );
+    assert_eq!(v["timer"]["lapse"], 2, "{v}");
+    let (status, v) = s
+        .call(&key, "POST", CANCEL_AFTER, arm_body(30_000, 2, 4))
+        .await;
+    assert_eq!((status, v["state"].clone()), (200, json!("armed")), "{v}");
+    let (status, v) = ticking(
+        &clock,
+        s.call(&key, "POST", "/v1/orders", order(3, "buy", 10_000_000, 1)),
+    )
+    .await;
+    assert_eq!(
+        (status, v["reply"].clone()),
+        (200, json!("accepted")),
+        "{v}"
+    );
+}
+
+#[tokio::test]
+async fn a_resume_of_a_held_timer_disarms_it_and_lets_places_in_again() {
+    let (s, clock) = timer_server().await;
+    let key = armed_trader(&s, &clock, A, 5_000).await;
+    clock.advance(Duration::from_millis(5_100));
+    until_lapses_held(&s, &clock, 1).await;
+    let (status, v) = s.call(&key, "POST", CANCEL_AFTER, resume_body(2, 2)).await;
+    assert_eq!(
+        (status, v["state"].clone(), v["arm"].clone()),
+        (200, json!("disarmed"), json!(3)),
+        "{v}"
+    );
+    let (status, v) = ticking(
+        &clock,
+        s.call(&key, "POST", "/v1/orders", order(2, "buy", 10_000_000, 1)),
+    )
+    .await;
+    assert_eq!(
+        (status, v["reply"].clone()),
+        (200, json!("accepted")),
+        "{v}"
+    );
+}
+
+#[tokio::test]
+async fn a_lapse_committed_before_a_rearm_wins_and_the_rearm_gets_timer_lapsed() {
+    let (s, clock) = timer_server().await;
+    let key = armed_trader(&s, &clock, A, 30_000).await;
+    let generation = u128::from_str_radix(&s.generation, 16).expect("hex");
+    let timers = fenced_timers(&s.parts, generation).await;
+    let head = Position::new(Generation::new(generation), 1);
+    let lapsed = timers
+        .lapse(A, 1, head)
+        .await
+        .expect("the store answers")
+        .expect("the lapse wins the compare-and-set");
+    assert_eq!(
+        (lapsed.arm, lapsed.state.name()),
+        (2, "lapsing"),
+        "{lapsed:?}"
+    );
+    let (status, v) = s
+        .call(&key, "POST", CANCEL_AFTER, arm_body(30_000, 1, 2))
+        .await;
+    assert_eq!(
+        (status, v["code"].clone()),
+        (409, json!("timer_lapsed")),
+        "{v}"
+    );
+    assert_eq!(v["timer"]["state"], "lapsing", "{v}");
+    let (status, v) = s
+        .call(&key, "POST", CANCEL_AFTER, arm_body(30_000, 2, 3))
+        .await;
+    assert_eq!(
+        (status, v["code"].clone()),
+        (409, json!("held")),
+        "no arm while the lapse's cancel-all is not taken: {v}"
+    );
+}
+
+#[tokio::test]
+async fn a_rearm_committed_before_a_lapse_wins_and_the_lapse_changes_nothing() {
+    let (s, clock) = timer_server().await;
+    let key = armed_trader(&s, &clock, A, 5_000).await;
+    let generation = u128::from_str_radix(&s.generation, 16).expect("hex");
+    let timers = fenced_timers(&s.parts, generation).await;
+    clock.advance(Duration::from_secs(4));
+    let (status, v) = s
+        .call(&key, "POST", CANCEL_AFTER, arm_body(5_000, 1, 2))
+        .await;
+    assert_eq!((status, v["arm"].clone()), (200, json!(2)), "{v}");
+    let head = Position::new(Generation::new(generation), 1);
+    assert_eq!(
+        timers.lapse(A, 1, head).await.expect("the store answers"),
+        None,
+        "a lapse of the old arm loses the compare-and-set"
+    );
+    clock.advance(Duration::from_secs(2));
+    until_timers_looked(&s, &clock).await;
+    let timer = stored_timer(&s, A).await;
+    assert_eq!(
+        (timer.arm, timer.state.name()),
+        (2, "armed"),
+        "the re-arm prevented the lapse: {timer:?}"
+    );
+    assert_eq!(cancel_alls_of(&s, A).await, 0);
+}
+
+async fn lapses_after(
+    s: &Server,
+    clock: &Arc<ManualClock>,
+    step: impl FnOnce(&ManualClock),
+) -> String {
+    step(clock);
+    clock.advance(Duration::from_millis(1));
+    until_timers_looked(s, clock).await;
+    stored_timer(s, A).await.state.name().to_owned()
+}
+
+#[tokio::test]
+async fn a_wall_step_forward_past_the_deadline_fires_the_timer() {
+    let (s, clock) = timer_server().await;
+    armed_trader(&s, &clock, A, 300_000).await;
+    let state = lapses_after(&s, &clock, |c| {
+        c.set_now(UtcMicros::new(c.now_utc().get() + 301_000_000));
+    })
+    .await;
+    assert_ne!(state, "armed", "the wall clock is the authority");
+}
+
+#[tokio::test]
+async fn a_wall_step_back_does_not_hold_off_the_monotonic_deadline() {
+    let (s, clock) = timer_server().await;
+    armed_trader(&s, &clock, A, 5_000).await;
+    clock.set_now(UtcMicros::new(clock.now_utc().get() - 500_000));
+    let state = lapses_after(&s, &clock, |c| c.advance(Duration::from_millis(4_900))).await;
+    assert_eq!(
+        state, "armed",
+        "neither clock is due, and they differ by under the bound"
+    );
+    let state = lapses_after(&s, &clock, |c| c.advance(Duration::from_millis(200))).await;
+    assert_ne!(
+        state, "armed",
+        "the monotonic witness fires first, half a second before the wall"
+    );
+}
+
+#[tokio::test]
+async fn a_wall_clock_ahead_by_under_the_bound_fires_at_the_wall_deadline_first() {
+    let (s, clock) = timer_server().await;
+    armed_trader(&s, &clock, A, 5_000).await;
+    clock.set_now(UtcMicros::new(clock.now_utc().get() + 500_000));
+    let state = lapses_after(&s, &clock, |c| c.advance(Duration::from_millis(4_400))).await;
+    assert_eq!(state, "armed");
+    let state = lapses_after(&s, &clock, |c| c.advance(Duration::from_millis(200))).await;
+    assert_ne!(
+        state, "armed",
+        "the wall deadline passed before the monotonic one"
+    );
+}
+
+#[tokio::test]
+async fn clocks_that_drift_apart_by_more_than_the_witness_bound_fire_every_armed_timer() {
+    let (s, clock) = timer_server().await;
+    armed_trader(&s, &clock, A, 600_000).await;
+    armed_trader(&s, &clock, B, 600_000).await;
+    let bound = u64::try_from(fbx_budget::TIMER_WITNESS_BOUND.as_micros()).expect("micros");
+    clock.set_now(UtcMicros::new(clock.now_utc().get() + bound + 100_000));
+    clock.advance(Duration::from_millis(1));
+    until_lapses_held(&s, &clock, 2).await;
+    for account in [A, B] {
+        assert_eq!(
+            stored_timer(&s, account).await.state.name(),
+            "held",
+            "{account:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn while_wall_time_is_untrusted_a_timer_fires_at_its_monotonic_deadline_only() {
+    let (s, clock) = timer_server().await;
+    let key = armed_trader(&s, &clock, A, 5_000).await;
+    clock.set_health(ClockHealth {
+        synced: false,
+        ..HEALTHY
+    });
+    let (status, v) = s
+        .call(&key, "POST", CANCEL_AFTER, arm_body(5_000, 1, 2))
+        .await;
+    assert_eq!((status, v["code"].clone()), (503, json!("clock")), "{v}");
+    let state = lapses_after(&s, &clock, |c| {
+        c.set_now(UtcMicros::new(c.now_utc().get() + 100_000_000));
+    })
+    .await;
+    assert_eq!(
+        state, "armed",
+        "an untrusted wall clock fires nothing, nor does its fault"
+    );
+    let state = lapses_after(&s, &clock, |c| c.advance(Duration::from_millis(5_100))).await;
+    assert_ne!(state, "armed", "the monotonic deadline still fires");
+}
+
+async fn sealing_timer_server() -> (Server, Arc<ManualClock>) {
+    let p = parts().await;
+    let clock = Arc::new(ManualClock::new(now_micros(), HEALTHY));
+    let db = JournalDb::connect(&p.journal_url, "http", p.lease)
+        .await
+        .expect("the lease is free");
+    let writer = Writer::start(db, p.store.clone(), G1, now_micros(), TEST_CLOCK_ERROR_NS)
+        .await
+        .expect("start");
+    let s = Box::pin(serve_writer_with_service(
+        p,
+        Arc::clone(&clock),
+        config(),
+        writer,
+        BackupSource::None,
+        ServiceConfig {
+            seal_interval: fbx_budget::MIN_SEAL_INTERVAL,
+            custody_lease: fbx_budget::CUSTODY_LEASE,
+        },
+    ))
+    .await;
+    ticking(&clock, until_archived(&s)).await;
+    (s, clock)
+}
+
+async fn late_skips(s: &Server) -> i64 {
+    connect(&s.parts.journal_admin)
+        .await
+        .query_one(
+            "SELECT count(*) FROM journal WHERE (line::jsonb ->> 'kind') = 'seal_skipped' \
+             AND (line::jsonb -> 'body' ->> 'reason') = 'late'",
+            &[],
+        )
+        .await
+        .expect("a count")
+        .get(0)
+}
+
+#[tokio::test]
+async fn a_burst_of_lapses_at_the_per_second_bound_keeps_seals_on_time_and_refuses_waiting_places()
+{
+    let (s, clock) = sealing_timer_server().await;
+    let bound = u64::from(fbx_budget::LAPSES_PER_SECOND);
+    let waiting = 8_u64;
+    let mut keys = Vec::new();
+    for n in 0..bound + waiting {
+        let account = AccountId::new(u128::from(n) + 100);
+        keys.push((account, armed_trader(&s, &clock, account, 600_000).await));
+    }
+    let skipped = late_skips(&s).await;
+    let witness = u64::try_from(fbx_budget::TIMER_WITNESS_BOUND.as_micros()).expect("micros");
+    clock.set_now(UtcMicros::new(clock.now_utc().get() + witness + 100_000));
+    let mut progress = s.app.timer_progress_for_test();
+    tokio::time::timeout(
+        Duration::from_mins(1),
+        progress.wait_for(|(_, _, submitted)| *submitted >= bound),
+    )
+    .await
+    .expect("a second's lapses are submitted while the monotonic clock stands")
+    .expect("the timer task runs");
+    let mut lapsing = Vec::new();
+    for (account, key) in &keys {
+        let timer = stored_timer(&s, *account).await;
+        assert_ne!(timer.state.name(), "armed", "every timer is due: {timer:?}");
+        if cancel_alls_of(&s, *account).await == 0 {
+            lapsing.push((account, key));
+        }
+    }
+    assert_eq!(
+        u64::try_from(lapsing.len()).expect("a count"),
+        waiting,
+        "the bound held the rest back while the second stands"
+    );
+    for (account, key) in lapsing {
+        assert_eq!(stored_timer(&s, *account).await.state.name(), "lapsing");
+        let (status, v) = s
+            .call(key, "POST", "/v1/orders", order(9, "buy", 10_000_000, 1))
+            .await;
+        assert_eq!(
+            (status, v["code"].clone()),
+            (409, json!("held")),
+            "{account:?}: {v}"
+        );
+    }
+    until_lapses_held(&s, &clock, bound + waiting).await;
+    assert_eq!(
+        late_skips(&s).await,
+        skipped,
+        "no seal was late while the lapses ran"
+    );
+}
