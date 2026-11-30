@@ -1175,9 +1175,14 @@ impl governor::clock::Clock for MonoClock {
 
 type KeyManagement = crate::sign_in::Keyed<AccountId>;
 
+#[cfg(feature = "test-util")]
+type WritePause = (AccountId, oneshot::Sender<()>, oneshot::Receiver<()>);
+
 struct AppState {
     #[cfg(feature = "test-util")]
     answer_wait_for_test: Mutex<Option<Duration>>,
+    #[cfg(feature = "test-util")]
+    write_pause_for_test: Mutex<Option<WritePause>>,
     #[cfg(feature = "test-util")]
     turns: Arc<Mutex<Vec<(u64, u64)>>>,
     cause: Arc<Mutex<Option<String>>>,
@@ -1594,6 +1599,17 @@ enum Command {
         request: Request,
         reply: Replier,
     },
+    #[cfg(feature = "test-util")]
+    CancelAllHold {
+        account: AccountId,
+        lapse: u64,
+        reply: Replier,
+    },
+    ReleaseHold {
+        account: AccountId,
+        arm: u64,
+        reply: oneshot::Sender<Result<bool, Fail>>,
+    },
     Read {
         account: AccountId,
         read: Read,
@@ -1962,6 +1978,10 @@ impl App {
     ///
     /// Panics if the seal interval does not fit in `u64` milliseconds, or if no HTTP client
     /// can be built for Kratos.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one start: the service, the state its handlers share and the tasks beside it"
+    )]
     pub async fn start<C, F>(
         writer: Writer,
         clock: Arc<C>,
@@ -2025,6 +2045,8 @@ impl App {
             state: Arc::new(AppState {
                 #[cfg(feature = "test-util")]
                 answer_wait_for_test: Mutex::new(None),
+                #[cfg(feature = "test-util")]
+                write_pause_for_test: Mutex::new(None),
                 #[cfg(feature = "test-util")]
                 turns,
                 cause,
@@ -2336,6 +2358,44 @@ impl App {
             Some(Ended::Stopped(cause)) => Err(format!("the writer stopped: {cause}")),
             None => Err("the service task ended with no result".to_owned()),
         }
+    }
+
+    /// Pauses the next order request of `account` once it has passed every API check, before
+    /// it is sent to the writer: the first receiver is ready when it has reached the pause, and
+    /// sending on the sender lets it go on.
+    #[cfg(feature = "test-util")]
+    #[must_use]
+    pub fn pause_writes_for_test(
+        &self,
+        account: AccountId,
+    ) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (reached, reached_rx) = oneshot::channel();
+        let (resume, resume_rx) = oneshot::channel();
+        *self
+            .state
+            .write_pause_for_test
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some((account, reached, resume_rx));
+        (reached_rx, resume)
+    }
+
+    /// Submits the cancel-all-and-hold a lapse submits, and gives its answer's body once its
+    /// record is acknowledged.
+    ///
+    /// # Errors
+    ///
+    /// Fails with the refusal's code if the writer refused it.
+    #[cfg(feature = "test-util")]
+    pub async fn cancel_all_hold_for_test(
+        &self,
+        account: AccountId,
+        lapse: u64,
+    ) -> Result<Value, String> {
+        self.state
+            .cancel_all_hold(account, lapse)
+            .await
+            .map(|answer| answer.body)
+            .map_err(|f| ApiError::from(f).code.to_owned())
     }
 
     /// The commands waiting in the service task's queue. It only reads.
@@ -3146,7 +3206,29 @@ async fn dispatch<C: Clock + 'static, F: Feed>(
             service.writer().head(),
         ),
         Command::Write { request, reply } => {
-            queued_write(service, request, reply, pending, cause).await;
+            let handled = service.handle(request).await;
+            queued_write(service, handled, reply, pending, cause);
+        }
+        #[cfg(feature = "test-util")]
+        Command::CancelAllHold {
+            account,
+            lapse,
+            reply,
+        } => {
+            let handled = service.cancel_all_hold(account, lapse).await;
+            queued_write(service, handled, reply, pending, cause);
+        }
+        Command::ReleaseHold {
+            account,
+            arm,
+            reply,
+        } => {
+            let _ = reply.send(
+                service
+                    .release_hold(account, arm)
+                    .await
+                    .map_err(Fail::Refused),
+            );
         }
         Command::Read { reply, .. } if service.outage() => refuse_outage_read(reply),
         Command::Read {
@@ -3907,14 +3989,14 @@ async fn operator_limits_change<C: Clock + 'static, F: Feed>(
     ))
 }
 
-async fn queued_write<C: Clock + 'static, F: Feed>(
-    service: &mut Service<C, F>,
-    request: Request,
+fn queued_write<C: Clock + 'static, F: Feed>(
+    service: &Service<C, F>,
+    handled: Result<Handled, Refusal>,
     reply: Replier,
     pending: &mut Vec<PendingAnswer>,
     cause: &Arc<Mutex<Option<String>>>,
 ) {
-    match service.handle(request).await {
+    match handled {
         Ok(handled) => pending.push((reply, write_answer(&handled), true)),
         Err(refusal) => {
             if service.writer().is_stopped() {
@@ -4200,6 +4282,9 @@ impl Command {
                 let _ = reply.send(Err("the writer has stopped".to_owned()));
                 return;
             }
+            Self::ReleaseHold { reply, .. } => return drop(reply.send(Err(Fail::Stopped))),
+            #[cfg(feature = "test-util")]
+            Self::CancelAllHold { reply, .. } => reply,
             Self::CancelWithdrawal { reply, .. }
             | Self::Withdrawal { reply, .. }
             | Self::Write { reply, .. }
@@ -4625,6 +4710,7 @@ impl From<Refusal> for ApiError {
                     fbx_server::Reason::Closing => (StatusCode::CONFLICT, "rail_closing"),
                     fbx_server::Reason::Mainnet => (StatusCode::CONFLICT, "mainnet_unavailable"),
                     fbx_server::Reason::FaucetClosed => (StatusCode::CONFLICT, "faucet_closed"),
+                    fbx_server::Reason::Held => (StatusCode::CONFLICT, "held"),
                 };
                 Self::new(status, code, code)
             }
@@ -4746,6 +4832,59 @@ impl AppState {
     async fn write(&self, request: Request) -> Result<Answer, Fail> {
         self.send(|reply| Command::Write { request, reply }, Fail::Pending)
             .await
+    }
+
+    #[cfg(feature = "test-util")]
+    async fn cancel_all_hold(&self, account: AccountId, lapse: u64) -> Result<Answer, Fail> {
+        self.send(
+            |reply| Command::CancelAllHold {
+                account,
+                lapse,
+                reply,
+            },
+            Fail::Pending,
+        )
+        .await
+    }
+
+    async fn release_hold(&self, account: AccountId, arm: u64) -> Result<bool, Fail> {
+        let (reply, answer) = oneshot::channel();
+        self.commands
+            .send(Command::ReleaseHold {
+                account,
+                arm,
+                reply,
+            })
+            .await
+            .map_err(|_e| Fail::Stopped)?;
+        answer.await.map_err(|_e| Fail::Stopped)?
+    }
+
+    #[cfg(feature = "test-util")]
+    async fn paused_write_for_test(&self, request: &Request) {
+        let account = match *request {
+            Request::Place(Place { account, .. })
+            | Request::Modify { account, .. }
+            | Request::Cancel { account, .. }
+            | Request::CancelAll(account)
+            | Request::OpenAccount(account)
+            | Request::Faucet(account, _) => account,
+        };
+        let pause = {
+            let mut paused = self
+                .write_pause_for_test
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if paused.as_ref().is_some_and(|(held, _, _)| *held == account) {
+                paused.take()
+            } else {
+                None
+            }
+        };
+        if let Some((_, reached, resume)) = pause {
+            let _ = reached.send(());
+            let _ = resume.await;
+        }
     }
 
     async fn write_after_open(&self, account: AccountId, request: Request) -> Result<Answer, Fail> {
@@ -5643,6 +5782,8 @@ async fn write(st: &AppState, request: Result<Request, ApiError>) -> Response {
     if let Err(e) = st.gate() {
         return st.error(e);
     }
+    #[cfg(feature = "test-util")]
+    st.paused_write_for_test(&request).await;
     match st.write(request).await {
         Ok(a) => st.answer(a),
         Err(r) => st.error(r.into()),
@@ -6269,10 +6410,15 @@ async fn cancel_after(
         Ok(Err(e)) => return st.error(timer_error(&e)),
         Err(_elapsed) => return st.error(ApiError::unavailable("the key store is unavailable")),
     };
-    let answer = match changed {
-        Changed::New { timer, .. } => timer.json(),
-        Changed::Repeat { answer, .. } => answer,
+    let (answer, release) = match changed {
+        Changed::New { timer, released } => (timer.json(), released.then_some(timer.arm)),
+        Changed::Repeat { answer, timer } => (answer, (!timer.state.bars()).then_some(timer.arm)),
     };
+    if let Some(arm) = release
+        && let Err(f) = st.release_hold(account, arm).await
+    {
+        return st.error(f.into());
+    }
     st.keys_answer(answer)
 }
 

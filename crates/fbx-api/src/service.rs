@@ -1159,6 +1159,56 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
     /// the reference. A faucet claim is for the UTC day of its record's time, whatever day it
     /// names.
     pub async fn handle(&mut self, request: Request) -> Result<Handled, Refusal> {
+        self.handle_as(request, None).await
+    }
+
+    /// Cancels every order of `account` and holds it for the lapse `lapse`, in one writer step,
+    /// refused and admitted as a cancel-all is (plan 1zl section 7.1, "The hold").
+    ///
+    /// # Errors
+    ///
+    /// As [`Service::handle`] for a cancel-all; a refusal keeps the hold.
+    pub async fn cancel_all_hold(
+        &mut self,
+        account: fbx_core::AccountId,
+        lapse: u64,
+    ) -> Result<Handled, Refusal> {
+        self.handle_as(Request::CancelAll(account), Some(lapse))
+            .await
+    }
+
+    /// Holds `account` for the lapse `lapse`, writing nothing, even in a records outage.
+    ///
+    /// # Errors
+    ///
+    /// Fails once the writer has stopped.
+    pub fn hold(&mut self, account: fbx_core::AccountId, lapse: u64) -> Result<(), Refusal> {
+        self.writer
+            .hold(account, lapse)
+            .map_err(|e| Refusal::Failed(e.to_string()))
+    }
+
+    /// Releases the hold on `account` if `arm` is newer than its lapse, while the lease holds.
+    ///
+    /// # Errors
+    ///
+    /// Fails once the writer has stopped or the lease cannot be renewed.
+    pub async fn release_hold(
+        &mut self,
+        account: fbx_core::AccountId,
+        arm: u64,
+    ) -> Result<bool, Refusal> {
+        self.writer
+            .release_hold(account, arm)
+            .await
+            .map_err(|e| Refusal::Failed(e.to_string()))
+    }
+
+    async fn handle_as(
+        &mut self,
+        request: Request,
+        lapse: Option<u64>,
+    ) -> Result<Handled, Refusal> {
         let failed = |e: WriterError| Refusal::Failed(e.to_string());
         self.last_stamp = UtcMicros::new(0);
         let r = self.read();
@@ -1209,7 +1259,15 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
             other => other,
         };
         let reference = reference(self.writer.last_clear(), self.feed.latest(), at);
-        match self.writer.handle(request, at, reference).await {
+        let handled = match (request, lapse) {
+            (Request::CancelAll(account), Some(lapse)) => {
+                self.writer
+                    .cancel_all_hold(account, lapse, at, reference)
+                    .await
+            }
+            (request, _) => self.writer.handle(request, at, reference).await,
+        };
+        match handled {
             Ok(handled) => {
                 self.wrote();
                 Ok(handled)
