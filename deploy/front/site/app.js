@@ -841,7 +841,7 @@
     s.cursor = s.opened;
     renderTrading();
     say("");
-    await refresh();
+    await refresh(true);
     await readKeys(true);
     schedule();
     startFunds();
@@ -916,7 +916,7 @@
       el("button", { type: "button", text: "Sign out", on: { click: signOut } }));
   }
 
-  async function refresh() {
+  async function refresh(started) {
     if (s.polling || !s.cursor) return;
     const mine = s;
     mine.polling = true;
@@ -943,7 +943,8 @@
         setText("b-btc_held", typeof b.data.btc_held === "string" ? b.data.btc_held : "?");
         mine.balance = b.data;
         mine.heldAt = Date.now();
-        await readMarket();
+        if (started && round === 0) renderPrices();
+        else await readMarket();
         if (s !== mine) return;
         const o = await request("GET", "/v1/orders/open");
         if (s !== mine || !handleRead(o)) return;
