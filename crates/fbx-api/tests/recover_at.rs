@@ -14,7 +14,7 @@ use aws_sdk_s3::types::{
     DefaultRetention, ObjectLockConfiguration, ObjectLockEnabled, ObjectLockRetentionMode,
     ObjectLockRule,
 };
-use fbx_io::{JournalDb, SegmentStore, install};
+use fbx_io::{ArchiveReader, Archiver, JournalDb, SegmentStore, install};
 use fbx_journal::{
     Body, Chain, Checkpoint, Generation, Position, Record, RecordHash, Segment, SegmentKey,
     UtcMicros,
@@ -578,6 +578,7 @@ impl Journal {
             ("FBX_BUCKET", self.bucket.clone()),
             ("FBX_ENVIRONMENT", "certification".to_owned()),
             ("FBX_RETENTION_DAYS", "1".to_owned()),
+            ("FBX_ARCHIVE_EXPIRY_DAYS", "2".to_owned()),
             ("FBX_S3_PATH_STYLE", "1".to_owned()),
             ("AWS_ENDPOINT_URL", env("FBX_TEST_S3_ENDPOINT")),
             ("AWS_ACCESS_KEY_ID", env("FBX_TEST_S3_ACCESS_KEY")),
@@ -607,6 +608,7 @@ impl Journal {
             ("FBX_BUCKET", self.bucket.clone()),
             ("FBX_ENVIRONMENT", "certification".to_owned()),
             ("FBX_RETENTION_DAYS", "1".to_owned()),
+            ("FBX_ARCHIVE_EXPIRY_DAYS", "2".to_owned()),
             ("FBX_LISTEN", "127.0.0.1:0".to_owned()),
             ("FBX_SEAL_INTERVAL_MS", "1000".to_owned()),
             ("FBX_BACKUP_POSITION", mode.setting().to_owned()),
@@ -1309,6 +1311,98 @@ async fn a_recovery_at_a_chosen_cut_keeps_every_record_up_to_it() {
     x.stop().await;
 }
 
+async fn walk_mark_through(j: &Journal) -> u64 {
+    let through: i64 = j
+        .owner()
+        .await
+        .query_one("SELECT through FROM archive_walk WHERE id = 1", &[])
+        .await
+        .expect("the walk mark")
+        .get(0);
+    u64::try_from(through).expect("a sequence")
+}
+
+/// Walks the archive from the recorded mark to the writer's acknowledged point, as the
+/// background walk does, noting each page through the writer; answers how many it checked.
+async fn walk_to_acknowledged(j: &Journal, writer: &mut Writer) -> u64 {
+    let reader = ArchiveReader::connect(&j.url)
+        .await
+        .expect("a read-only journal connection");
+    let store = j.store();
+    let upto = writer.acknowledged();
+    let mut from = reader.walk_mark().await.expect("the walk mark").through;
+    let mut checked = 0;
+    loop {
+        let page = Archiver::walk_page(&reader, &store, from, upto, now())
+            .await
+            .expect("a walk page");
+        assert_eq!(page.breach, None, "{page:?}");
+        checked += page.checked;
+        writer.note_walk(&page).await.expect("the page is noted");
+        if page.done {
+            return checked;
+        }
+        from = page.through;
+    }
+}
+
+#[tokio::test]
+async fn a_recovery_below_the_walk_mark_walks_every_segment_of_the_new_generation() {
+    let (j, checkpoint, _, _, _) = two_stored_segments().await;
+    let cut = checkpoint.position.seq();
+    let mut writer = j.writer().await;
+    for n in 3..12 {
+        house_on(&mut writer, n).await;
+        archive(&mut writer).await;
+    }
+    walk_to_acknowledged(&j, &mut writer).await;
+    writer
+        .release()
+        .await
+        .expect("the writer gives its lease back");
+    let marked = walk_mark_through(&j).await;
+    assert!(marked > cut, "the walk passed the cut: {marked} > {cut}");
+    let g = fresh_generation();
+    j.fixture(Mode::Verifier, &cut_verified(cut, g, checkpoint))
+        .await
+        .report();
+    let after = walk_mark_through(&j).await;
+    assert!(
+        after <= cut,
+        "the recovery leaves no walk mark past its cut: {after} > {cut}"
+    );
+    let mut writer = j.writer().await;
+    archive(&mut writer).await;
+    for n in 12..16 {
+        house_on(&mut writer, n).await;
+        archive(&mut writer).await;
+    }
+    let anew: Vec<Defined> = j
+        .defined()
+        .await
+        .into_iter()
+        .filter(|d| d.key.first() > cut)
+        .collect();
+    assert!(
+        anew.iter().all(|d| d.key.generation() == g && d.stored),
+        "{anew:?}"
+    );
+    assert!(
+        anew.iter().any(|d| d.last <= marked),
+        "a segment of the new generation ends below the old mark {marked}: {anew:?}"
+    );
+    let checked = walk_to_acknowledged(&j, &mut writer).await;
+    assert_eq!(
+        checked,
+        u64::try_from(anew.len()).expect("a count"),
+        "the walk checks every segment of the new generation: {anew:?}"
+    );
+    writer
+        .release()
+        .await
+        .expect("the writer gives its lease back");
+}
+
 #[tokio::test]
 async fn the_fixture_says_it_is_not_a_recovery_procedure() {
     let j = journal().await;
@@ -1766,6 +1860,7 @@ fn in_phase(
     let mut settings: Vec<(String, String)> = settings
         .iter()
         .filter(|(name, _)| name != "FBX_ENVIRONMENT" && name != "FBX_RETENTION_DAYS")
+        .filter(|(name, _)| environment != Some("production") || name != "FBX_ARCHIVE_EXPIRY_DAYS")
         .cloned()
         .collect();
     for (name, value) in [
@@ -1886,6 +1981,59 @@ async fn a_production_recovery_refuses_any_retention_but_2557_before_it_connects
     ];
     for (environment, days, naming) in cases {
         let settings = in_phase(&j.fixture_settings(Some(Mode::Primary)), environment, days);
+        run(&settings, &args).await.refused(naming);
+        run(&unreachable_databases(&settings), &args)
+            .await
+            .refused(naming);
+    }
+    assert_eq!(j.contents().await, before, "a refusal changes nothing");
+    assert!(j.lease_free().await, "no refusal took the lease");
+}
+
+#[tokio::test]
+async fn a_recovery_takes_the_archive_expiry_as_the_server_does_before_it_connects() {
+    let (j, end) = one_stored_segment().await;
+    let before = j.contents().await;
+    let args = cut_at(end.position.seq(), fresh_generation());
+    let fixture = j.fixture_settings(Some(Mode::Primary));
+    let without: Vec<(String, String)> = fixture
+        .iter()
+        .filter(|(name, _)| name != "FBX_ARCHIVE_EXPIRY_DAYS")
+        .cloned()
+        .collect();
+    let with = |value: &str| {
+        let mut settings = in_phase(&fixture, Some("production"), Some("2557"));
+        settings.push(("FBX_ARCHIVE_EXPIRY_DAYS".to_owned(), value.to_owned()));
+        settings
+    };
+    let cases = [
+        (
+            in_phase(&without, Some("certification"), Some("1")),
+            "FBX_ARCHIVE_EXPIRY_DAYS must be set",
+        ),
+        (
+            in_phase(&without, Some("local"), Some("1")),
+            "FBX_ARCHIVE_EXPIRY_DAYS must be set",
+        ),
+        (
+            with("2"),
+            "FBX_ARCHIVE_EXPIRY_DAYS is refused in production",
+        ),
+        (with(""), "FBX_ARCHIVE_EXPIRY_DAYS is set but empty"),
+        (
+            in_phase(
+                &[
+                    without.clone(),
+                    vec![("FBX_ARCHIVE_EXPIRY_DAYS".to_owned(), "0".to_owned())],
+                ]
+                .concat(),
+                Some("certification"),
+                Some("1"),
+            ),
+            "FBX_ARCHIVE_EXPIRY_DAYS must be at least 1",
+        ),
+    ];
+    for (settings, naming) in cases {
         run(&settings, &args).await.refused(naming);
         run(&unreachable_databases(&settings), &args)
             .await
@@ -2522,6 +2670,7 @@ async fn a_non_unicode_argument_exits_2() {
                 ("FBX_BUCKET", "unused"),
                 ("FBX_ENVIRONMENT", "certification"),
                 ("FBX_RETENTION_DAYS", "1"),
+                ("FBX_ARCHIVE_EXPIRY_DAYS", "2"),
             ])
             .arg("--at")
             .arg(std::ffi::OsString::from_vec(vec![b'1', 0xff]))

@@ -315,3 +315,16 @@ fn a_503_asks_for_the_plan_1zg_waits_in_whole_seconds() {
         assert!(wait.as_secs() >= 1, "Retry-After asks for a wait");
     }
 }
+
+#[test]
+fn a_start_serves_within_60_s_which_holds_a_lease_wait_and_an_hour_of_replay_chunks() {
+    assert_eq!(
+        fbx_budget::START_BOUND,
+        ms(60_000),
+        "plan 1j decision 2, approved 2026-11-28"
+    );
+    assert!(
+        fbx_budget::START_BOUND > LEASE_CONNECT_BOUND.saturating_add(REPLAY_CHUNK_BOUND),
+        "the start bound holds the lease wait and a replay chunk"
+    );
+}

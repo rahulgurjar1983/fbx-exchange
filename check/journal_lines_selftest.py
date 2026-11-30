@@ -15,6 +15,8 @@ CHECK = HERE / "journal_lines.py"
 TESTS = HERE.parent / "crates" / "fbx-journal" / "tests"
 LINES = TESTS / "record_lines.json"
 LINES_FORMAT_2 = TESTS / "record_lines_format2.json"
+LINES_MAINNET = TESTS / "record_lines_mainnet.json"
+LINES_FAUCET = TESTS / "record_lines_faucet.json"
 RFC_8032 = [
     (
         "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
@@ -1696,6 +1698,51 @@ def snapshot_pilot_problems():
     return failures
 
 
+def faucet_refused(doc, fragment):
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "faucet.json"
+        path.write_text(json.dumps(doc))
+        failing, outcome = failing_checks([LINES, LINES_FORMAT_2, LINES_MAINNET, path])
+    if outcome:
+        return outcome
+    if not any(fragment in f for f in failing):
+        return f"refused, but not by the check naming {fragment!r}: {sorted(failing)[:2]}"
+    CONFIRMED["refused"] += 1
+    return None
+
+
+def faucet_assets_problems():
+    doc = json.loads(LINES_FAUCET.read_text())
+    problems = []
+    failing, outcome = failing_checks([LINES, LINES_FORMAT_2, LINES_MAINNET, LINES_FAUCET])
+    if outcome != "taken":
+        problems.append(f"the faucet vectors are refused: {outcome or sorted(failing)[:3]}")
+    claim_on_closed = copy.deepcopy(doc)
+    lines = claim_on_closed["journals"][1]["lines"]
+    last = json.loads(lines[-1]["line"])
+    credit = json.loads(doc["journals"][0]["lines"][first(doc["journals"][0]["lines"], "faucet_credit")]["line"])
+    credit.update(gen=last["gen"], seq=last["seq"] + 1)
+    lines.append({"line": canonical(credit), "hash": ""})
+    claim_on_closed["journals"][1]["lines"] = rechain(lines, len(lines) - 1)
+    credits = "the faucet credits"
+    listed = "faucet_assets, if present"
+    both = [{"amount": "10000000", "asset": "BTC"}, {"amount": "10000000000", "asset": "USDT"}]
+    for name, mutated, fragment in [
+        ("a claim crediting BTC too on terms listing USDT", plant(doc, 0, "faucet_credit", setter(["body", "credits"], both)), credits),
+        ("a claim on terms whose list is empty", claim_on_closed, credits),
+        ("a USDT-only claim on terms without a list", plant(doc, 0, "launch", deleter(["body", "faucet_assets"])), credits),
+        ("a launch listing ETH", plant(doc, 0, "launch", setter(["body", "faucet_assets"], ["ETH"])), listed),
+        ("a launch listing USDT twice", plant(doc, 0, "launch", setter(["body", "faucet_assets"], ["USDT", "USDT"])), listed),
+        ("a launch listing USDT before BTC", plant(doc, 0, "launch", setter(["body", "faucet_assets"], ["USDT", "BTC"])), listed),
+        ("a launch whose list is null", plant(doc, 0, "launch", setter(["body", "faucet_assets"], None)), listed),
+        ("an upgrade listing TRX", plant(doc, 2, "format_upgrade", setter(["body", "faucet_assets"], ["TRX"])), listed),
+    ]:
+        outcome = faucet_refused(mutated, fragment)
+        if outcome:
+            problems.append(f"{name}: {outcome}")
+    return problems
+
+
 def main():
     doc = json.loads(LINES_FORMAT_2.read_text())
     upgrade = doc["journals"][0]["lines"]
@@ -1884,7 +1931,7 @@ def main():
     for problem in problems:
         print(f"FAIL {problem}")
     fails = len(problems)
-    for problem in ed25519_problems() + carried_account_problems() + amount_bound_problems() + gross_flow_problems() + codec_problems():
+    for problem in ed25519_problems() + carried_account_problems() + amount_bound_problems() + gross_flow_problems() + codec_problems() + faucet_assets_problems():
         fails += 1
         print(f"FAIL {problem}")
     with tempfile.TemporaryDirectory() as tmp:

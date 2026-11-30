@@ -134,12 +134,35 @@
   register: invites_replaced
   changed_when: "'replaced' in invites_replaced.stdout"
 
+- name: The test bucket's lifecycle expiry, from stack.tf (plan 1j section 4.2)
+  ansible.builtin.set_fact:
+    test_expiry_found: "{{ lookup('ansible.builtin.file', aws ~ '/terraform/pilot/stack.tf') | regex_findall('(?m)^  test_expiry_days += ([0-9]+)$') }}"
+
+- name: Stack.tf names the test bucket's expiry once
+  ansible.builtin.assert:
+    that: test_expiry_found | length == 1
+    fail_msg: "{{ aws }}/terraform/pilot/stack.tf must name test_expiry_days once, the test bucket's lifecycle expiry"
+
+- name: The exchange's settings for this phase alone
+  ansible.builtin.copy:
+    dest: /opt/fbx/phase-exchange.env
+    content: "{{ phases[phase] }}"
+    owner: root
+    group: root
+    mode: "0644"
+  vars:
+    phases:
+      certification: "FBX_ARCHIVE_EXPIRY_DAYS={{ test_expiry_found[0] }}\n"
+      production: ""
+  notify: Restart the stack
+
 - name: The stack's settings
   ansible.builtin.copy:
     dest: /opt/fbx/host.env
     content: |
       FBX_SECRETS=/opt/fbx/state/secrets
       FBX_INVITES_DIR=/opt/fbx/invites
+      FBX_PHASE_ENV=/opt/fbx/phase-exchange.env
       FBX_ENVIRONMENT={{ phases[phase].environment }}
       FBX_RETENTION_DAYS={{ phases[phase].retention_days }}
       FBX_BACKUP_POSITION={{ phases[phase].backup_position }}

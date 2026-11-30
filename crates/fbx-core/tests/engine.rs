@@ -599,6 +599,52 @@ fn the_faucet_pays_once_per_day() {
 }
 
 #[test]
+fn a_claim_paying_usdt_alone_credits_usdt_and_uses_the_day_and_an_overflow_changes_nothing() {
+    let mut w = Writer::new();
+    let c = AccountId::new(3);
+    let at = w.at();
+    w.engine.open_account(c, at).expect("open");
+    w.engine
+        .faucet_paying(c, 0, 0, USDT_FAUCET_MICROS)
+        .expect("a USDT-only claim");
+    assert_eq!(
+        w.engine.funds(c),
+        Funds {
+            usdt_available: USDT_FAUCET_MICROS,
+            ..Funds::default()
+        }
+    );
+    assert_eq!(
+        w.engine.faucet_paying(c, 0, 0, USDT_FAUCET_MICROS),
+        Err(Reject::FaucetUsed),
+        "a claim of one asset uses the day"
+    );
+    let d = AccountId::new(4);
+    let at = w.at();
+    w.engine.open_account(d, at).expect("open");
+    w.engine
+        .credit_btc(d, u128::MAX)
+        .expect("a full BTC balance");
+    assert_eq!(
+        w.engine
+            .faucet_paying(d, 0, BTC_FAUCET_SATS, USDT_FAUCET_MICROS),
+        Err(Reject::Funds),
+        "the BTC credit would overflow"
+    );
+    assert_eq!(
+        w.engine.funds(d),
+        Funds {
+            btc_available: u128::MAX,
+            ..Funds::default()
+        },
+        "neither asset was credited"
+    );
+    w.engine
+        .faucet_paying(d, 0, 0, USDT_FAUCET_MICROS)
+        .expect("the failed claim did not use the day");
+}
+
+#[test]
 fn a_tied_lot_moves_its_winner_to_the_back_of_the_rotation() {
     let mut w = Writer::new();
     let c = AccountId::new(3);

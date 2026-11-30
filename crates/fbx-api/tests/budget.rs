@@ -369,8 +369,9 @@ async fn a_start_from_a_sealed_snapshot_checks_every_read_get_and_its_outcome_co
         (U, Op::ReplayChunk),
         (U, Op::Decode),
         (U, Op::Statement),
+        (U, Op::Statement),
     ];
-    for _ in 0..4 {
+    for _ in 0..2 {
         expected.extend(segment);
     }
     expected.push((C, Op::Statement));
@@ -473,7 +474,7 @@ async fn a_start_on_an_empty_journal_checks_its_read_and_its_launch() {
     assert_checked(
         &w.trace.events(),
         &["start", "reconcile"],
-        &[(U, Op::Statement); 4],
+        &[(U, Op::Statement); 5],
     );
 }
 
@@ -502,6 +503,7 @@ async fn a_start_that_replays_with_no_snapshot_checks_the_replay_read() {
             (U, Op::Statement),
             (U, Op::Statement),
             (U, Op::ReplayChunk),
+            (U, Op::Statement),
             (U, Op::Statement),
             (U, Op::Statement),
             (U, Op::BucketGet),
@@ -543,7 +545,12 @@ async fn a_replay_longer_than_a_chunk_checks_the_lease_before_every_chunk() {
     );
     let mut expected = vec![(U, Op::Statement), (U, Op::Statement)];
     expected.extend(std::iter::repeat_n((U, Op::ReplayChunk), chunks));
-    expected.extend([(U, Op::Statement), (U, Op::Statement), (U, Op::BucketGet)]);
+    expected.extend([
+        (U, Op::Statement),
+        (U, Op::Statement),
+        (U, Op::Statement),
+        (U, Op::BucketGet),
+    ]);
     assert_checked(&w.trace.events(), &["start", "reconcile"], &expected);
 }
 
@@ -732,6 +739,7 @@ async fn a_format_2_start_that_confirms_a_waiting_segment_checks_before_each_rea
             st,
             st,
             (U, Op::ReplayChunk),
+            st,
             st,
             st,
             (U, Op::BucketGet),
