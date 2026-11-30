@@ -15916,7 +15916,7 @@ async fn a_breach_found_while_archiving_is_marked_before_its_row_is_written_and_
         .await
         .expect("the walk's row is locked, so the breach row's write waits");
     let watch = connect(&w.admin_url).await;
-    let marker = state.marker();
+    let state_marker = state.marker();
     let observe = async {
         let mut waiting = false;
         for _ in 0..200 {
@@ -15938,17 +15938,17 @@ async fn a_breach_found_while_archiving_is_marked_before_its_row_is_written_and_
             )]
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        let marked = marker.refuse_if_marked();
+        let refusal = state_marker.refuse_if_marked();
         admin
             .batch_execute("ROLLBACK")
             .await
             .expect("the lock ends");
-        (waiting, marked)
+        (waiting, refusal)
     };
-    let (archived, (waiting, marked)) = tokio::join!(writer.archive(), observe);
+    let (archived, (waiting, refusal)) = tokio::join!(writer.archive(), observe);
     assert!(waiting, "the writer waits on the breach row within 20 s");
-    let marked = marked.expect_err("the marker is on disk while the breach row waits");
-    assert!(marked.is_marked_breach(), "{marked}");
+    let seen = refusal.expect_err("the marker is on disk while the breach row waits");
+    assert!(seen.is_marked_breach(), "{seen}");
     let e = archived.expect_err("other bytes under the key it puts");
     assert!(e.is_integrity_breach(), "an integrity breach, not {e}");
     assert!(
