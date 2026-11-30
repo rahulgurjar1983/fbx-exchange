@@ -19783,3 +19783,91 @@ async fn a_restart_lapses_an_armed_timer_due_within_the_restart_margin_before_it
     let (status, open) = ticking(&clock, s.call(&key, "GET", "/v1/orders/open", Value::Null)).await;
     assert_eq!((status, open["orders"].clone()), (200, json!([])), "{open}");
 }
+
+async fn lapse_fault(s: &Server, on: bool) {
+    let admin = connect(&s.parts.identity_admin).await;
+    let sql = if on {
+        "CREATE FUNCTION lapse_fault() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN RAISE EXCEPTION 'a key-store fault on the lapse'; END $$; \
+         CREATE TRIGGER lapse_fault BEFORE UPDATE ON cancel_after FOR EACH ROW \
+         WHEN (NEW.state = 'lapsing') EXECUTE FUNCTION lapse_fault()"
+    } else {
+        "DROP TRIGGER lapse_fault ON cancel_after; DROP FUNCTION lapse_fault()"
+    };
+    admin.batch_execute(sql).await.expect("the fault is set");
+}
+
+#[tokio::test]
+async fn a_lapse_the_key_store_fails_is_retried_and_holds_the_account_once_the_store_answers() {
+    let (s, clock) = timer_server().await;
+    let key = armed_trader(&s, &clock, A, 5_000).await;
+    lapse_fault(&s, true).await;
+    clock.advance(Duration::from_millis(5_100));
+    until_timers_looked(&s, &clock).await;
+    assert_eq!(
+        stored_timer(&s, A).await.state.name(),
+        "armed",
+        "the store refused the lapse"
+    );
+    clock.advance(fbx_budget::TIMER_RETRY);
+    until_timers_looked(&s, &clock).await;
+    assert_eq!(
+        stored_timer(&s, A).await.state.name(),
+        "armed",
+        "the store still refuses the lapse"
+    );
+    lapse_fault(&s, false).await;
+    until_lapses_held(&s, &clock, 1).await;
+    let timer = stored_timer(&s, A).await;
+    assert_eq!(
+        (timer.state.name(), timer.lapse),
+        ("held", Some(2)),
+        "the retried lapse took arm 2: {timer:?}"
+    );
+    assert_eq!(cancel_alls_of(&s, A).await, 1, "one ordinary cancel_all");
+    let (status, open) = ticking(&clock, s.call(&key, "GET", "/v1/orders/open", Value::Null)).await;
+    assert_eq!((status, open["orders"].clone()), (200, json!([])), "{open}");
+    quote_now(&s, &clock);
+    let (status, v) = ticking(
+        &clock,
+        s.call(&key, "POST", "/v1/orders", order(2, "buy", 10_000_000, 1)),
+    )
+    .await;
+    assert_eq!((status, v["code"].clone()), (409, json!("held")), "{v}");
+}
+
+#[tokio::test]
+async fn a_cancel_all_and_hold_failed_by_a_declared_records_outage_is_sent_again_and_held_after_it()
+{
+    let s = server().await;
+    let key = timer_key(&s, A).await;
+    let (status, v) = s
+        .call(&key, "POST", "/v1/orders", order(1, "buy", 10_000_000, 2))
+        .await;
+    assert_eq!(status, 200, "{v}");
+    s.parts.cut.cut();
+    let ms = u64::try_from(fbx_budget::CANCEL_AFTER_MIN.as_millis()).expect("ms");
+    let (status, v) = s.call(&key, "POST", CANCEL_AFTER, arm_body(ms, 0, 1)).await;
+    assert_eq!(status, 200, "{v}");
+    until("the lapse in the outage", || async {
+        (stored_timer(&s, A).await.state.name() == "lapsing").then_some((200, Value::Null))
+    })
+    .await;
+    until("the outage declared", || async {
+        let (status, v) = s.call(&key, "GET", "/v1/balance", Value::Null).await;
+        (status == 503 && v["code"] == "records_unavailable").then_some((status, v))
+    })
+    .await;
+    assert_eq!(
+        stored_timer(&s, A).await.state.name(),
+        "lapsing",
+        "the outage failed the first cancel-all-and-hold's answer"
+    );
+    s.parts.cut.mend();
+    until("the lapse held after the outage", || async {
+        (stored_timer(&s, A).await.state.name() == "held").then_some((200, Value::Null))
+    })
+    .await;
+    let (status, open) = s.call(&key, "GET", "/v1/orders/open", Value::Null).await;
+    assert_eq!((status, open["orders"].clone()), (200, json!([])), "{open}");
+}
