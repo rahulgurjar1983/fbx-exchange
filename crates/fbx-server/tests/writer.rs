@@ -10,7 +10,9 @@ use aws_sdk_s3::types::{
 };
 use ed25519_dalek::{Signer, SigningKey};
 use fbx_budget::{COMMIT_MARGIN, CONFIRMED_WITHIN, MAX_LEASE};
-use fbx_core::engine::{BTC_FAUCET_SATS, Place, Reject, Reply, TimeInForce, USDT_FAUCET_MICROS};
+use fbx_core::engine::{
+    BTC_FAUCET_SATS, Funds, Place, Reject, Reply, TimeInForce, USDT_FAUCET_MICROS,
+};
 use fbx_core::{AccountId, Lots, OrderId, Price, Rotation, Side};
 use fbx_io::trace::{Event, Trace};
 use fbx_io::{
@@ -18,8 +20,8 @@ use fbx_io::{
 };
 use fbx_journal::{
     AdjustReason, Asset, AssetLimits, AttemptKind, Block, Body, BroadcastResult, Chain, Checkpoint,
-    Custody, CustodyBalance, CustodyEvent, Feed, FinalOut, Generation, Identity, Ledger, Limits,
-    MarketLimits, Opening, OperatorKey, OperatorSignature, PerAsset, PilotEvent, PilotKind,
+    Credit, Custody, CustodyBalance, CustodyEvent, Feed, FinalOut, Generation, Identity, Ledger,
+    Limits, MarketLimits, Opening, OperatorKey, OperatorSignature, PerAsset, PilotEvent, PilotKind,
     PilotSignature, Position, ProofAttempt, QuarantineReason, Rail, RailHeight, Record,
     RecordFormat, SealedState, SegmentKey, SkipReason, Spender, SuspenseReason, UtcMicros,
     ledger_id, walk,
@@ -3538,6 +3540,167 @@ async fn under_format_2_the_faucet_draws_on_the_house_and_an_empty_house_answers
         .expect("the journal replays");
     assert_eq!(again.engine().funds(A), funds);
     assert_eq!(again.records().await.expect("records").len(), count);
+}
+
+fn faucet_terms(rails: Vec<Rail>, assets: Vec<Asset>) -> Custody {
+    signed_custody(rails)
+        .with_faucet_assets(assets)
+        .expect("a faucet list")
+}
+
+fn usdt_claim() -> Body {
+    Body::FaucetCredit {
+        day: 0,
+        credits: vec![Credit {
+            asset: Asset::Usdt,
+            amount: u64::try_from(USDT_FAUCET_MICROS).expect("fits"),
+        }],
+    }
+}
+
+async fn usdt_only_claim(writer: &mut Writer, account: AccountId) {
+    let at = writer.records().await.expect("records").len();
+    assert_eq!(
+        handle(writer, Request::Faucet(account, 0)).await,
+        Reply::Done,
+        "the BTC house is empty and not needed"
+    );
+    let records = writer.records().await.expect("records");
+    assert_eq!(
+        new_records(&records, at),
+        vec![
+            (Some(account), usdt_claim()),
+            (Some(account), house_balance(Asset::Usdt, usdt_faucet())),
+            (Some(house(Asset::Usdt)), house_balance(Asset::Usdt, 0)),
+        ],
+        "the credit, the claimant's USDT and the USDT house; no BTC record"
+    );
+    assert_eq!(
+        writer.engine().funds(account),
+        Funds {
+            usdt_available: USDT_FAUCET_MICROS,
+            ..Funds::default()
+        }
+    );
+}
+
+#[tokio::test]
+async fn a_faucet_listing_usdt_pays_usdt_only_and_never_needs_the_btc_house() {
+    let w = world().await;
+    let terms = || faucet_terms(regtest(), vec![Asset::Usdt]);
+    let mut writer = w
+        .start_format_2_with("a", terms())
+        .await
+        .expect("a format-2 launch whose faucet lists USDT");
+    handle(&mut writer, Request::OpenAccount(A)).await;
+    let before = writer.records().await.expect("records").len();
+    assert_eq!(
+        handle(&mut writer, Request::Faucet(A, 0)).await,
+        Reply::Rejected(Reject::FaucetEmpty),
+        "the USDT house is empty"
+    );
+    assert_eq!(writer.records().await.expect("records").len(), before);
+    adjust(
+        &mut writer,
+        adjustment(Asset::Usdt, usdt_faucet(), AdjustReason::Gain, 1),
+    )
+    .await
+    .expect("a USDT gain");
+    usdt_only_claim(&mut writer, A).await;
+    adjust(
+        &mut writer,
+        adjustment(Asset::Usdt, usdt_faucet(), AdjustReason::Gain, 2),
+    )
+    .await
+    .expect("a USDT gain");
+    assert_eq!(
+        handle(&mut writer, Request::Faucet(A, 0)).await,
+        Reply::Rejected(Reject::FaucetUsed),
+        "once per account per UTC day"
+    );
+    handle(&mut writer, Request::OpenAccount(B)).await;
+    usdt_only_claim(&mut writer, B).await;
+    let funds = (writer.engine().funds(A), writer.engine().funds(B));
+    let count = writer.records().await.expect("records").len();
+    writer
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
+    let mut replayed = w
+        .start_format_2_with("b", terms())
+        .await
+        .expect("the journal replays from its launch");
+    assert_eq!(
+        (replayed.engine().funds(A), replayed.engine().funds(B)),
+        funds
+    );
+    assert_eq!(replayed.records().await.expect("records").len(), count);
+    let at = replayed.snapshot(SNAP).await.expect("a snapshot");
+    replayed
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
+    let mut restored = w
+        .start_format_2_with("c", terms())
+        .await
+        .expect("the journal restores from its snapshot");
+    assert_eq!(restored.restored_from(), Some(at));
+    assert_eq!(
+        (restored.engine().funds(A), restored.engine().funds(B)),
+        funds
+    );
+    handle(&mut restored, Request::OpenAccount(C)).await;
+    adjust(
+        &mut restored,
+        adjustment(Asset::Usdt, usdt_faucet(), AdjustReason::Gain, 3),
+    )
+    .await
+    .expect("a USDT gain");
+    usdt_only_claim(&mut restored, C).await;
+}
+
+#[tokio::test]
+async fn a_faucet_listing_no_asset_refuses_every_claim_with_a_typed_reason() {
+    let w = world().await;
+    let terms = || faucet_terms(vec![], vec![]);
+    let mut writer = w
+        .start_format_2_with("a", terms())
+        .await
+        .expect("a format-2 launch whose faucet lists nothing");
+    for (asset, amount, nonce) in [
+        (Asset::Btc, btc_faucet(), 1),
+        (Asset::Usdt, usdt_faucet(), 2),
+    ] {
+        adjust(
+            &mut writer,
+            adjustment(asset, amount, AdjustReason::Seed, nonce),
+        )
+        .await
+        .expect("a seed in a journal with no rails");
+    }
+    handle(&mut writer, Request::OpenAccount(A)).await;
+    let before = writer.records().await.expect("records").len();
+    let refused = writer
+        .handle(Request::Faucet(A, 0), UtcMicros::new(T0 + 1_000), REF)
+        .await
+        .expect_err("the faucet pays nothing");
+    assert_eq!(refused.reason(), Some(Reason::FaucetClosed), "{refused}");
+    assert_eq!(
+        writer.records().await.expect("records").len(),
+        before,
+        "a refused claim writes nothing"
+    );
+    assert_eq!(writer.engine().funds(A), Funds::default());
+    writer
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
+    let again = w
+        .start_format_2_with("b", terms())
+        .await
+        .expect("the journal replays");
+    assert_eq!(again.records().await.expect("records").len(), before);
+    assert_eq!(again.engine().funds(A), Funds::default());
 }
 
 #[tokio::test]

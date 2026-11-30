@@ -485,6 +485,7 @@ each test binary and how many tests passed.
 | Supply chain | `cargo hack check --workspace --each-feature --locked && cargo audit --deny warnings && cargo deny check` | exit 0 |
 | Clearing rules, second build | `python3 check/clearing_cases.py && python3 check/fuzz_tie_price.py && python3 check/fuzz_unfilled.py` | `clearing_cases.py` prints `PASS` on every line; each fuzz script ends with its count, 0 |
 | Seal commitment, second build | `python3 check/seal_commitment.py` | every line `PASS` |
+| The faucet pays the assets its launch terms list (plan 1zb section 16, slice FA); terms without a list keep every old vector line byte for byte | `cargo test -p fbx-journal --locked --test faucet_assets && cargo test -p fbx-core --locked --test engine faucet` | exit 0 |
 | Record formats 1 and 2, second build | `python3 check/journal_lines.py && python3 check/journal_lines_selftest.py` | every line `PASS` |
 | Snapshot encodings 3 and 4, second build | `python3 check/snapshot_encoding_3_selftest.py && python3 check/snapshot_encoding_4.py && python3 check/snapshot_encoding_4_selftest.py && git diff --exit-code check/snapshot_encoding_4.hex` | every line `PASS`, and the last command exit 0 |
 | Timings come from the budget | `python3 check/timing_literals.py && check/timing_literals_selftest.sh` | two `PASS` lines |
