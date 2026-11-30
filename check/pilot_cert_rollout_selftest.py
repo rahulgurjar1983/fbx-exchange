@@ -83,6 +83,7 @@ case "$*" in
   "output -raw region") echo us-east-1 ;;
   "output -raw cert_custody_instance_id") cat "$FAKE/instance" ;;
   "plan" | "apply") ;;
+  "plan -detailed-exitcode") exit "$(cat "$FAKE/plan-rc" 2>/dev/null || echo 2)" ;;
   *) echo "tf stub: unexpected $*" >&2; exit 2 ;;
 esac
 """,
@@ -567,9 +568,20 @@ def w10_needs_the_custody_alarms(rig):
                  if line.startswith(("play.sh ", "tf.sh plan", "tf.sh apply"))]
         if calls != ["play.sh", "plan", "apply"]:
             problems.append(f"W10 ran {calls}, not the custody play, then tf.sh plan and apply")
+        (rig.fake / "alarms").write_text("\t".join(CUSTODY_ALARMS) + "\n")
+        (rig.fake / "plan-rc").write_text("0\n")
+        rc, out, err = rig.run("cert8", "W10", COMMIT, DIGEST)
+        log = rig.log()
+        if rc != 0 or "tf.sh plan -detailed-exitcode" not in log or "tf.sh apply" in log:
+            problems.append(f"a W10 rerun with nothing to change exited {rc} or applied: {(out + err)[-400:]} {log[-300:]}")
+        (rig.fake / "plan-rc").write_text("1\n")
+        rc, out, err = rig.run("cert8", "W10", COMMIT, DIGEST)
+        if rc == 0 or "tf.sh apply" in rig.log():
+            problems.append(f"a W10 whose plan failed exited {rc} or applied")
     finally:
         tfvars.write_text(kept)
         (rig.fake / "alarms").write_text("\t".join(CUSTODY_ALARMS) + "\n")
+        (rig.fake / "plan-rc").unlink(missing_ok=True)
     return problems
 
 
@@ -941,7 +953,7 @@ def main():
             check("S5.11g", "clean_removes_the_backups_only_after_w10", clean_after_acceptance, rig)
             check("S5.11k", "w4s_node_play_writes_only_journaled_or_reported_objects", play_scope, "W4", "node.yml")
             check("S5.11l", "w10s_custody_play_writes_only_journaled_or_reported_objects", play_scope, "W10", "custody.yml")
-            check("S5.11m", "w10_ends_only_with_the_three_custody_alarms_applied", w10_needs_the_custody_alarms, rig)
+            check("S5.11m", "w10_ends_only_with_the_three_custody_alarms_applied_and_a_rerun_with_nothing_to_change_passes", w10_needs_the_custody_alarms, rig)
     finally:
         if host is not None:
             host_play.docker("rm", "-f", "-v", host.name, check=False, timeout=300)
