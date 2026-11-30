@@ -1163,7 +1163,8 @@ def price_hints(run, page):
         body["accepted"] = {"buy_max": "101000", "sell_min": "99000"}
 
     markets.act = altered(narrow)
-    expect(accepted_line(page)).to_have_text("Highest buy price accepted at the last published reference: 101000.00 USDT.")
+    page.get_by_label("Side").select_option("sell")
+    expect(accepted_line(page)).to_have_text("Lowest sell price accepted at the last published reference: 99000.00 USDT.")
     before = warned(run, page, "sell", "95000.00", "0.0001",
                     "the price is too far from the reference; the lowest sell price accepted at the last published reference is 99000.00 USDT")
     write(page, page.get_by_role("button", name="Send anyway"))
@@ -1177,7 +1178,8 @@ def price_hints(run, page):
     settled(page)
     passed("P9 send_anyway_lets_the_server_accept: with a stale too-narrow band the sell at 95000.00 warns; Send anyway sends it once, unchanged, and the server accepts it")
 
-    expect(accepted_line(page)).to_have_text("Highest buy price accepted at the last published reference: 110000.00 USDT.")
+    page.get_by_label("Side").select_option("sell")
+    expect(accepted_line(page)).to_have_text("Lowest sell price accepted at the last published reference: 90000.00 USDT.")
     before = warned(run, page, "sell", "89999.99", "0.0001", "the price is too far from the reference; " + SELL_EDGE)
     write(page, page.get_by_role("button", name="Send anyway"))
     expect(status_line(page)).to_have_text("rejected: the price is too far from the reference; " + SELL_EDGE)
