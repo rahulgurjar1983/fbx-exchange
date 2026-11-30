@@ -19,7 +19,7 @@ pub fn reference(
     reference_at(last_clear, quote, now).map(|(price, _)| price)
 }
 
-/// The reference price at `now`, as [`reference`] finds it, with the time it is from: the last
+/// The reference price at `now`, as [`reference()`] finds it, with the time it is from: the last
 /// clear's time, or the feed quote's own time.
 #[must_use]
 pub fn reference_at(
