@@ -257,6 +257,86 @@ def rust_body(path, start):
     return None
 
 
+def without_tests(text):
+    out, i = [], 0
+    while True:
+        at = text.find("#[cfg(test)]", i)
+        if at < 0:
+            out.append(text[i:])
+            return "".join(out)
+        out.append(text[i:at])
+        out.append("\n" * text.count("\n", at, item_end(text, at + len("#[cfg(test)]"))))
+        i = item_end(text, at + len("#[cfg(test)]"))
+
+
+def item_end(text, i):
+    depth = 0
+    while i < len(text):
+        c = text[i]
+        if text.startswith("//", i):
+            i = text.find("\n", i)
+            i = len(text) if i < 0 else i
+            continue
+        raw = re.match(r'r(#*)"', text[i:i + 8])
+        if raw and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
+            close = '"' + raw.group(1)
+            i = text.find(close, i + len(raw.group(0)))
+            i = len(text) if i < 0 else i + len(close)
+            continue
+        if c == '"':
+            i += 1
+            while i < len(text) and text[i] != '"':
+                i += 2 if text[i] == "\\" else 1
+            i += 1
+            continue
+        if c == "'" and re.match(r"'(\\.|[^\\'])'", text[i:i + 4]):
+            i += len(re.match(r"'(\\.|[^\\'])'", text[i:i + 4]).group(0))
+            continue
+        if c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        elif c == ";" and depth == 0:
+            return i + 1
+        i += 1
+    return i
+
+
+COMPOSITION = re.compile(r"\.(route|route_service|route_layer|nest|nest_service|merge|fallback|fallback_service)\s*\(")
+KNOWN_COMPOSITION = {
+    ("http.rs", "pub fn router(&self) -> Router {"): {"route"},
+    ("auth.rs", "pub fn router(&self) -> Router {"): {"route"},
+    ("main.rs", "async fn serve("): {"merge"},
+    ("internal.rs", "impl Routes {"): {"route"},
+}
+
+
+def composition_problems():
+    problems = []
+    for path in sorted(API.rglob("*.rs")):
+        text = without_tests(path.read_text())
+        spans = []
+        for (name, start), kinds in KNOWN_COMPOSITION.items():
+            if path.name == name:
+                at = text.find(start)
+                if at < 0:
+                    problems.append(f"{path.relative_to(ROOT)} has no {start!r}, where this check expects its router assembly")
+                    continue
+                spans.append((at, item_end(text, at), kinds))
+        for m in COMPOSITION.finditer(text):
+            if not any(a <= m.start() < b and m.group(1) in kinds for a, b, kinds in spans):
+                line = text.count("\n", 0, m.start()) + 1
+                problems.append(f"{path.relative_to(ROOT)}:{line} composes a router with .{m.group(1)}() outside the assembly this check reads: "
+                                "read its routes here and give each a template")
+    main = without_tests((API / "main.rs").read_text())
+    merges = re.findall(r"\.merge\(([^)]*)\)", main)
+    if merges != ["proxy.router("]:
+        problems.append(f"main.rs merges {merges} into the public router, not the proxy's router alone")
+    return problems
+
+
 def api_routes():
     problems, routes = [], set()
     http = rust_body(API / "http.rs", "pub fn router(&self) -> Router {")
@@ -325,7 +405,7 @@ def caddy_templates():
 def source_checks():
     templates, problems = caddy_templates()
     routes, errors = api_routes()
-    problems += errors
+    problems += errors + composition_problems()
     known = routes | site_routes()
     for route in sorted(known - templates):
         problems.append(f"{route} is served but has no template in the request log's path map")
