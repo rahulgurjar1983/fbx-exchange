@@ -2804,8 +2804,9 @@ async fn walk_once<C: Clock>(
     }
 }
 
-/// An armed timer as the timer task watches it: its deadline on both clocks, and both clocks'
-/// readings when the task began to watch it (plan 1zl section 7.1, "Clock").
+/// An armed timer as the timer task watches it: its deadline on both clocks, both clocks'
+/// readings when the task began to watch it (plan 1zl section 7.1, "Clock"), and the monotonic
+/// time before which a lapse the key store failed is not tried again.
 #[derive(Debug, Clone, Copy)]
 struct Watched {
     arm: u64,
@@ -2813,13 +2814,18 @@ struct Watched {
     mono: Duration,
     armed_wall: u64,
     armed_mono: Duration,
+    retry: Duration,
 }
 
 impl Watched {
     /// Due when either clock says the deadline has passed, or, while the wall clock is
     /// trusted, when the two have drifted apart by more than `TIMER_WITNESS_BOUND` since the
-    /// watch began; while it is not trusted, only the monotonic deadline counts.
+    /// watch began; while it is not trusted, only the monotonic deadline counts. A lapse the
+    /// key store failed is not due again before its retry time.
     fn due(&self, wall: u64, trusted: bool, mono: Duration) -> bool {
+        if mono < self.retry {
+            return false;
+        }
         if mono >= self.mono {
             return true;
         }
@@ -2870,6 +2876,7 @@ impl Lapses {
                         mono: mono.saturating_add(left),
                         armed_wall: wall.get(),
                         armed_mono: mono,
+                        retry: Duration::ZERO,
                     },
                 );
             }
@@ -2897,7 +2904,7 @@ impl Lapses {
         Some(
             self.watched
                 .values()
-                .map(|w| w.mono)
+                .map(|w| w.mono.max(w.retry))
                 .chain(submit)
                 .fold(poll, Duration::min),
         )
@@ -2923,7 +2930,8 @@ async fn lapse_one(state: &AppState, account: AccountId, arm: u64) -> Result<Opt
 /// process that holds the writer, and ends with it. Each turn it reads both clocks, moves every
 /// due timer to `lapsing` and holds its account, then submits waiting cancel-alls, at most
 /// `LAPSES_PER_SECOND` in a second; each answer, once acknowledged, moves the timer to `held`,
-/// and a refused one is sent again after `TIMER_RETRY`.
+/// and a refused one is sent again after `TIMER_RETRY`. A lapse the key store fails stays
+/// watched, due, and is tried again after `TIMER_RETRY`.
 async fn lapse_timers<C: Clock + 'static>(
     state: Arc<AppState>,
     clock: Arc<C>,
@@ -2952,22 +2960,27 @@ async fn lapse_timers<C: Clock + 'static>(
                 ));
             }
         }
-        let due: Vec<(AccountId, u64)> = lapses
+        let due: Vec<(AccountId, Watched)> = lapses
             .watched
             .iter()
             .filter(|(_, w)| w.due(wall.get(), !health.is_fault(), mono))
-            .map(|(account, w)| (*account, w.arm))
+            .map(|(account, w)| (*account, *w))
             .collect();
-        for (account, arm) in due {
+        for (account, watched) in due {
             lapses.watched.remove(&account);
-            match lapse_one(&state, account, arm).await {
+            match lapse_one(&state, account, watched.arm).await {
                 Ok(Some(lapse)) => lapses.submits.push_back((account, lapse, mono)),
                 Ok(None) => {}
                 Err(true) => return,
                 Err(false) => {
-                    if let Some(w) = lapses.watched.get_mut(&account) {
-                        w.mono = mono;
-                    }
+                    lapses.watched.insert(
+                        account,
+                        Watched {
+                            mono,
+                            retry: mono.saturating_add(fbx_budget::TIMER_RETRY),
+                            ..watched
+                        },
+                    );
                 }
             }
         }
