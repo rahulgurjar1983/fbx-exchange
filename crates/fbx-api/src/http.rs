@@ -2829,7 +2829,7 @@ impl Lapses {
             if self.used < fbx_budget::LAPSES_PER_SECOND {
                 *at
             } else {
-                self.window.saturating_add(Duration::from_secs(1))
+                self.window.saturating_add(fbx_budget::LAPSE_WINDOW)
             }
         });
         self.watched
@@ -2907,7 +2907,7 @@ async fn lapse_timers<C: Clock + 'static>(
                 }
             }
         }
-        if mono.saturating_sub(lapses.window) >= Duration::from_secs(1) {
+        if mono.saturating_sub(lapses.window) >= fbx_budget::LAPSE_WINDOW {
             lapses.window = mono;
             lapses.used = 0;
         }
