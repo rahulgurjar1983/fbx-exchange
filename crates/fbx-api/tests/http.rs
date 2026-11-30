@@ -21,7 +21,7 @@ use fbx_api::{
     ServiceConfig, SystemClock,
 };
 use fbx_core::{AccountId, Price};
-use fbx_io::{JournalBounds, JournalDb, SegmentStore, install};
+use fbx_io::{ArchiveReader, JournalBounds, JournalDb, SegmentStore, install};
 use fbx_journal::{
     AdjustReason, Asset, AttemptKind, Block, Body, BroadcastResult, Chain, Checkpoint, Custody,
     CustodyEvent, Feed, Generation, Identity, Limits, MarketLimits, OperatorKey, OperatorSignature,
@@ -18721,4 +18721,263 @@ async fn a_backup_position_not_yet_known_carries_retry_after_and_its_outcome() {
     s.open("/v1/backup-position")
         .await
         .refused("backup", "unknown");
+}
+
+async fn seeded(p: &Parts, segments: u32) -> Writer {
+    let db = JournalDb::connect(&p.journal_url, "http", p.lease)
+        .await
+        .expect("the lease is free");
+    let mut writer = Writer::start(db, p.store.clone(), G1, now_micros(), TEST_CLOCK_ERROR_NS)
+        .await
+        .expect("start");
+    writer
+        .handle(Request::OpenAccount(A), now_micros(), None)
+        .await
+        .expect("open");
+    archive_all(&mut writer).await;
+    for day in 1..segments {
+        writer
+            .handle(Request::Faucet(A, day), now_micros(), None)
+            .await
+            .expect("faucet");
+        archive_all(&mut writer).await;
+    }
+    writer
+}
+
+async fn nth_segment(p: &Parts, nth: i64) -> SegmentKey {
+    let row = connect(&p.journal_admin)
+        .await
+        .query_one(
+            "SELECT generation, first FROM segment ORDER BY first OFFSET $1 LIMIT 1",
+            &[&nth],
+        )
+        .await
+        .expect("a defined segment");
+    let generation: &[u8] = row.get(0);
+    let first: i64 = row.get(1);
+    SegmentKey::new(
+        Generation::new(u128::from_be_bytes(
+            generation.try_into().expect("16 bytes"),
+        )),
+        u64::try_from(first).expect("a sequence"),
+    )
+}
+
+fn walk_lines() -> (
+    impl Fn(&str) + Send + Sync + 'static,
+    tokio::sync::mpsc::UnboundedReceiver<String>,
+) {
+    let (lines, rx) = tokio::sync::mpsc::unbounded_channel();
+    (
+        move |line: &str| {
+            let _ = lines.send(line.to_owned());
+        },
+        rx,
+    )
+}
+
+async fn next_walk(rx: &mut tokio::sync::mpsc::UnboundedReceiver<String>) -> u64 {
+    let line = tokio::time::timeout(Duration::from_secs(20), rx.recv())
+        .await
+        .expect("a walk within 20 s")
+        .expect("a line");
+    let checked = line
+        .strip_prefix("archive walk: ")
+        .and_then(|rest| rest.split_once(" checked, "))
+        .map(|(n, _)| n.parse::<u64>().expect("a count"));
+    checked.unwrap_or_else(|| panic!("not a walk line: {line}"))
+}
+
+fn until_midnight(now: UtcMicros) -> Duration {
+    let day = u64::try_from(fbx_budget::ARCHIVE_WALK_EVERY.as_micros()).expect("a day");
+    let next = (now.get() / day + 1) * day;
+    Duration::from_micros(next - now.get())
+}
+
+#[tokio::test]
+async fn the_archive_walk_records_a_breach_and_the_writer_stops_trading() {
+    let p = parts().await;
+    let writer = seeded(&p, 5).await;
+    let key = nth_segment(&p, 1).await;
+    s3_at(&env("FBX_TEST_S3_ENDPOINT"))
+        .delete_object()
+        .bucket(&p.bucket)
+        .key(key.to_string())
+        .send()
+        .await
+        .expect("a lock allows a delete marker");
+    let clock = Arc::new(SystemClock::with_health(HEALTHY));
+    let s = Box::pin(serve_writer(p, Arc::clone(&clock), config(), writer)).await;
+    let b = trader(&s, B).await;
+    let (report, _lines) = walk_lines();
+    let walk = tokio::spawn(s.app.archive_walk(
+        s.parts.journal_url.clone(),
+        s.parts.store.clone(),
+        clock,
+        report,
+    ));
+    let ended = tokio::time::timeout(Duration::from_secs(20), walk)
+        .await
+        .expect("the walk ends on the breach")
+        .expect("the walk task");
+    assert!(
+        ended.contains("integrity breach") && ended.contains(&key.to_string()),
+        "the walk ends naming the breach and its key: {ended}"
+    );
+    let cause = tokio::time::timeout(Duration::from_secs(20), s.app.stopped())
+        .await
+        .expect("the writer stops");
+    assert!(
+        cause.contains(&key.to_string()),
+        "the stop's cause, which the process logs as it exits, names the key: {cause}"
+    );
+    let (_, v) = until("a stopped answer", || async {
+        let (status, v) = s.call(&b, "GET", "/v1/balance", Value::Null).await;
+        (status == 503 && v["code"] == "stopped").then_some((status, v))
+    })
+    .await;
+    assert_eq!(v["message"], "the writer has stopped", "{v}");
+    let mark = ArchiveReader::connect(&s.parts.journal_url)
+        .await
+        .expect("a reader")
+        .walk_mark()
+        .await
+        .expect("the mark");
+    assert_eq!(mark.breach.map(|b| b.key), Some(key));
+}
+
+#[tokio::test]
+async fn the_archive_walk_judges_expiry_by_the_service_clock() {
+    let p = parts().await;
+    let writer = seeded(&p, 5).await;
+    let key = nth_segment(&p, 1).await;
+    s3_at(&env("FBX_TEST_S3_ENDPOINT"))
+        .delete_object()
+        .bucket(&p.bucket)
+        .key(key.to_string())
+        .send()
+        .await
+        .expect("a lock allows a delete marker");
+    let expiry = Duration::from_hours(48);
+    let past = now_micros().get()
+        + u64::try_from((expiry + fbx_budget::RETENTION_DAY).as_micros()).expect("in range");
+    let clock = Arc::new(ManualClock::new(UtcMicros::new(past), HEALTHY));
+    let s = Box::pin(serve_writer(p, Arc::clone(&clock), config(), writer)).await;
+    let (report, mut lines) = walk_lines();
+    let _walk = tokio::spawn(s.app.archive_walk(
+        s.parts.journal_url.clone(),
+        s.parts.store.clone().with_expiry(expiry),
+        Arc::clone(&clock),
+        report,
+    ));
+    let line = tokio::time::timeout(Duration::from_secs(20), lines.recv())
+        .await
+        .expect("a walk within 20 s")
+        .expect("a line");
+    assert!(
+        line.starts_with("archive walk: ") && line.contains(" checked, 1 expired, "),
+        "on a service clock past the expiry the missing segment is expired, not a breach: {line}"
+    );
+    let mark = ArchiveReader::connect(&s.parts.journal_url)
+        .await
+        .expect("a reader")
+        .walk_mark()
+        .await
+        .expect("the mark");
+    assert_eq!(mark.breach, None, "no breach is recorded");
+}
+
+#[tokio::test]
+async fn a_walk_page_the_writer_cannot_record_is_retried_and_trading_goes_on() {
+    let p = parts().await;
+    let writer = seeded(&p, 5).await;
+    connect(&p.journal_admin)
+        .await
+        .batch_execute(&format!(
+            "REVOKE EXECUTE ON FUNCTION public.fbx_note_walk(bigint, bigint, bytea, bigint, bytea, text) FROM \"{}\"",
+            p.role
+        ))
+        .await
+        .expect("the writer may no longer record the walk");
+    let clock = Arc::new(SystemClock::with_health(HEALTHY));
+    let s = Box::pin(serve_writer(p, Arc::clone(&clock), config(), writer)).await;
+    let b = trader(&s, B).await;
+    let (report, mut lines) = walk_lines();
+    let walk = tokio::spawn(s.app.archive_walk(
+        s.parts.journal_url.clone(),
+        s.parts.store.clone(),
+        clock,
+        report,
+    ));
+    let line = tokio::time::timeout(Duration::from_secs(20), lines.recv())
+        .await
+        .expect("a walk line within 20 s")
+        .expect("a line");
+    assert!(
+        line.starts_with("archive walk: failed, tried again in "),
+        "a page the writer cannot record is a retry: {line}"
+    );
+    assert!(!walk.is_finished(), "the walk goes on");
+    let (status, v) = s.call(&b, "GET", "/v1/balance", Value::Null).await;
+    assert_eq!(status, 200, "trading goes on: {v}");
+}
+
+#[tokio::test]
+async fn the_archive_walk_runs_at_start_and_again_at_midnight_utc_on_the_service_clock() {
+    let p = parts().await;
+    let writer = seeded(&p, 5).await;
+    let start = now_micros();
+    let clock = Arc::new(ManualClock::new(start, HEALTHY));
+    let s = Box::pin(serve_writer(p, Arc::clone(&clock), config(), writer)).await;
+    let (report, mut lines) = walk_lines();
+    let _walk = tokio::spawn(s.app.archive_walk(
+        s.parts.journal_url.clone(),
+        s.parts.store.clone(),
+        Arc::clone(&clock),
+        report,
+    ));
+    let first = next_walk(&mut lines).await;
+    assert!(
+        first >= 5,
+        "the start's walk compares every seeded segment: {first}"
+    );
+    let to_midnight = until_midnight(start);
+    clock.advance(
+        to_midnight
+            .checked_sub(Duration::from_millis(1))
+            .expect("a millisecond before midnight"),
+    );
+    let early = tokio::time::timeout(Duration::from_millis(500), lines.recv()).await;
+    assert!(
+        early.is_err(),
+        "no walk before 00:00 UTC on the service clock: {early:?}"
+    );
+    let reader = ArchiveReader::connect(&s.parts.journal_url)
+        .await
+        .expect("a reader");
+    clock.advance(Duration::from_millis(1));
+    let second = next_walk(&mut lines).await;
+    let through = reader
+        .walk_mark()
+        .await
+        .expect("the mark")
+        .through
+        .expect("walked")
+        .position
+        .seq();
+    let walked: i64 = connect(&s.parts.journal_admin)
+        .await
+        .query_one(
+            "SELECT count(*) FROM segment WHERE last <= $1",
+            &[&i64::try_from(through).expect("a sequence")],
+        )
+        .await
+        .expect("a count")
+        .get(0);
+    assert_eq!(
+        first + second,
+        u64::try_from(walked).expect("a count"),
+        "the midnight walk starts where the first ended: {first} then {second}"
+    );
 }

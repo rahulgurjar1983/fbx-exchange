@@ -1,4 +1,4 @@
-use fbx_journal::{Checkpoint, Position, Segment, SegmentKey};
+use fbx_journal::{Checkpoint, Position, Segment, SegmentKey, UtcMicros};
 
 /// Where [`Archiver::step_until`] stopped: the segment its `stops` asked for, just put.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -9,8 +9,9 @@ pub struct Stopped {
     pub last: Position,
 }
 
-use crate::db::JournalDb;
+use crate::db::{Breach, JournalDb};
 use crate::error::IoError;
+use crate::reader::ArchiveReader;
 use crate::store::SegmentStore;
 
 /// The writer's archive loop (spec 1 Records 3).
@@ -23,25 +24,78 @@ pub struct Archiver {
 }
 
 impl Archiver {
-    /// Starts from what the bucket already holds: the unbroken run of defined segments whose
-    /// objects are present with the bytes their rows give. Before every statement and get it
+    /// Starts from the archive's tail (plan 1j section 4.1): the archiver puts every defined
+    /// segment before it defines the next, so only the last one can be missing. It reads the
+    /// last two defined segments, whatever the journal's age. Both present: the last is the
+    /// acknowledged point. The last missing: it is in flight, the one before is acknowledged,
+    /// and the next step puts it. Each present object must hold the bytes its rows give under
+    /// an adequate compliance lock. A missing one is expired only by the rule of
+    /// [`SegmentStore::expired_at`] at `now`, the trusted time the writer starts at, counted from
+    /// the next segment's definition (plan 1j section 4.2). Before every statement and get it
     /// checks the lease `db` holds at a tenth of its length (fbx-exchange spec 2), so no gap
     /// between renewals holds more than one of them.
     ///
     /// # Errors
     ///
-    /// Fails with [`IoError::is_integrity_breach`] if a defined segment's key holds other
-    /// bytes, with [`IoError::is_fenced`] if the lease is lost, and on a database or storage
-    /// error.
-    pub async fn reconcile(db: &mut JournalDb, store: &SegmentStore) -> Result<Self, IoError> {
-        let mut walk = Walk::default();
+    /// Fails with [`IoError::is_integrity_breach`] if a tail segment's key holds other bytes or
+    /// an inadequate lock, or the one before the last is missing while the last is present;
+    /// with [`IoError::is_chain_break`] if both are missing; with [`IoError::is_fenced`] if the
+    /// lease is lost; and on a database or storage error.
+    pub async fn reconcile(
+        db: &mut JournalDb,
+        store: &SegmentStore,
+        now: UtcMicros,
+    ) -> Result<Self, IoError> {
         unit(db).await?;
-        for key in db.segments().await? {
-            walk.check(db, store, key).await?;
+        if let Some(breach) = db.walk_mark().await?.breach {
+            return Err(IoError::integrity_breach(format!(
+                "a walk recorded a breach at segment {}: {}; every start refuses and no command \
+                 clears it yet: follow \"A recorded archive breach\" in docs/pilot-runbook.md",
+                breach.key, breach.why
+            )));
         }
-        Ok(Self {
-            acknowledged: walk.acknowledged,
-        })
+        unit(db).await?;
+        let tail = db.tail_segments().await?;
+        let mut held = Vec::with_capacity(tail.len());
+        for key in &tail {
+            held.push(Held::read(db, store, *key).await?);
+        }
+        let acknowledged = match held.as_slice() {
+            [] => None,
+            [only] => only.present.then(|| end(&only.segment)),
+            [last, before, ..] => match (last.present, before.present) {
+                (true, true) => Some(end(&last.segment)),
+                (false, true) => Some(end(&before.segment)),
+                (true, false) if before.expired(db, store, now).await? => Some(end(&last.segment)),
+                (true, false) => {
+                    return Err(IoError::integrity_breach(format!(
+                        "segment {} is missing from the bucket while the last one, {}, is \
+                         there; run check-archive",
+                        before.segment.key(),
+                        last.segment.key()
+                    )));
+                }
+                (false, false) if before.expired(db, store, now).await? => {
+                    return Err(IoError::expired(format!(
+                        "segments {} and {}, the last two defined, are past the bucket's expiry \
+                         (FBX_ARCHIVE_EXPIRY_DAYS): the journal was down longer than its bucket \
+                         keeps objects; on certification the answer is the wipe (plan 1x)",
+                        before.segment.key(),
+                        last.segment.key()
+                    )));
+                }
+                (false, false) => {
+                    return Err(IoError::chain_break(format!(
+                        "segments {} and {}, the last two defined, are both missing from the \
+                         bucket: a wrong or lost bucket, a deletion, or a journal down past the \
+                         bucket's expiry; run check-archive",
+                        before.segment.key(),
+                        last.segment.key()
+                    )));
+                }
+            },
+        };
+        Ok(Self { acknowledged })
     }
 
     /// The last acknowledged record: the end of the unbroken run in the bucket.
@@ -135,6 +189,128 @@ impl Archiver {
     }
 }
 
+/// One page of the background walk (plan 1j section 4.2): where it got to, any breach it found
+/// there, and how many segments it compared and found expired.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WalkPage {
+    /// The end of the last segment compared clean or expired, or the mark it started from.
+    pub through: Option<Checkpoint>,
+    /// The first breach on this page; the walk stops at it.
+    pub breach: Option<Breach>,
+    /// Segments compared on this page, expired ones included.
+    pub checked: u64,
+    /// Segments missing past the bucket's expiry (certification only).
+    pub expired: u64,
+    /// Whether the walk has reached `upto`.
+    pub done: bool,
+}
+
+impl Archiver {
+    /// Compares one page of at most [`fbx_budget::REPLAY_CHUNK`] defined segments after `from`
+    /// with the bucket, never past `upto`, the writer's acknowledged point when the walk began,
+    /// so the segment in flight is never walked. It takes no lease and writes nothing: the
+    /// writer records the page with [`JournalDb::note_walk`]. Each segment must start right
+    /// after the one before it, `from` for the first, and its first record must chain to that
+    /// one's end hash; a gap, a broken link, or rows that end or skip past before `upto` is a
+    /// breach, so the walk is done only at `upto`. A segment whose rows no longer
+    /// give its defined end, whose object holds other bytes or an inadequate lock, or that is
+    /// missing before its expiry is a breach; one missing past [`SegmentStore::expired_at`] at
+    /// `now`, a trusted time, counted from the next segment's definition, is counted as expired.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database or storage error that is not a breach; the walk retries later.
+    pub async fn walk_page(
+        reader: &ArchiveReader,
+        store: &SegmentStore,
+        from: Option<Checkpoint>,
+        upto: Option<Checkpoint>,
+        now: UtcMicros,
+    ) -> Result<WalkPage, IoError> {
+        let mut page = WalkPage {
+            through: from,
+            breach: None,
+            checked: 0,
+            expired: 0,
+            done: true,
+        };
+        let Some(point) = upto else {
+            return Ok(page);
+        };
+        let upto = point.position.seq();
+        let start = from.map_or(0, |c| c.position.seq());
+        if start >= upto {
+            return Ok(page);
+        }
+        let keys = reader.page(start.saturating_add(1)).await?;
+        let full = keys.len() >= fbx_budget::REPLAY_CHUNK;
+        let mut next = start.saturating_add(1);
+        let mut prev = from.map(|c| c.hash);
+        let mut generation = from.map_or(point.position.generation(), |c| c.position.generation());
+        for key in keys {
+            if key.first() != next {
+                page.breach = Some(Breach {
+                    key: SegmentKey::new(generation, next),
+                    why: format!(
+                        "no segment row starts at {next}, right after the walked point; the next \
+                         row starts at {}",
+                        key.first()
+                    ),
+                });
+                return Ok(page);
+            }
+            let segment = match reader.segment(key.first()).await {
+                Ok(Some(segment)) => segment,
+                Ok(None) => {
+                    return Err(IoError::chain_break(format!(
+                        "segment {key} is listed but not defined"
+                    )));
+                }
+                Err(e) if e.is_chain_break() => {
+                    page.breach = Some(Breach {
+                        key,
+                        why: e.to_string(),
+                    });
+                    return Ok(page);
+                }
+                Err(e) => return Err(e),
+            };
+            if let Some(why) = unjoined(&segment, upto, prev)? {
+                page.breach = Some(Breach { key, why });
+                return Ok(page);
+            }
+            match object(reader, store, &segment, now).await? {
+                Object::Clean => {}
+                Object::Expired => page.expired = page.expired.saturating_add(1),
+                Object::Breach(why) => {
+                    page.breach = Some(Breach { key, why });
+                    return Ok(page);
+                }
+            }
+            page.checked = page.checked.saturating_add(1);
+            page.through = Some(end(&segment));
+            if segment.last() == upto {
+                return Ok(page);
+            }
+            next = segment.last().saturating_add(1);
+            prev = Some(segment.end_hash());
+            generation = segment.key().generation();
+        }
+        if !full {
+            page.breach = Some(Breach {
+                key: SegmentKey::new(generation, next),
+                why: format!(
+                    "the segment rows end at {} before {upto}, the acknowledged point the walk \
+                     began with",
+                    next.saturating_sub(1)
+                ),
+            });
+        }
+        page.done = !full;
+        Ok(page)
+    }
+}
+
 fn stopped(segment: &Segment) -> Stopped {
     Stopped {
         key: segment.key(),
@@ -147,31 +323,111 @@ async fn unit(db: &mut JournalDb) -> Result<bool, IoError> {
     db.check(at).await
 }
 
-#[derive(Default)]
-struct Walk {
-    acknowledged: Option<Checkpoint>,
-    gap: bool,
+struct Held {
+    segment: Segment,
+    present: bool,
 }
 
-impl Walk {
-    async fn check(
-        &mut self,
+impl Held {
+    async fn read(
         db: &mut JournalDb,
         store: &SegmentStore,
         key: SegmentKey,
-    ) -> Result<(), IoError> {
+    ) -> Result<Self, IoError> {
         unit(db).await?;
         let segment = defined(db, key.first()).await?;
         unit(db).await?;
-        if store.get_checked(&segment).await?.is_some() {
-            if !self.gap {
-                self.acknowledged = Some(end(&segment));
-            }
-        } else {
-            self.gap = true;
-        }
-        Ok(())
+        let present = store.get_checked(&segment).await?.is_some();
+        Ok(Self { segment, present })
     }
+
+    async fn expired(
+        &self,
+        db: &mut JournalDb,
+        store: &SegmentStore,
+        now: UtcMicros,
+    ) -> Result<bool, IoError> {
+        unit(db).await?;
+        let next = db.next_defined_at(self.segment.key().first()).await?;
+        expired(&self.segment, next, store, now)
+    }
+}
+
+/// Whether a missing segment is past the bucket's expiry at `now`, counted from the latest time
+/// its put can have been made: the later of its last record's time and `next`, when the next
+/// segment was defined (the archiver defines it only after this one's put). With no next
+/// segment that time is unknown, and the segment is never expired.
+fn expired(
+    segment: &Segment,
+    next: Option<UtcMicros>,
+    store: &SegmentStore,
+    now: UtcMicros,
+) -> Result<bool, IoError> {
+    let Some(next) = next else {
+        return Ok(false);
+    };
+    Ok(store.expired_at(last_time(segment)?.max(next), now))
+}
+
+enum Object {
+    Clean,
+    Expired,
+    Breach(String),
+}
+
+async fn object(
+    reader: &ArchiveReader,
+    store: &SegmentStore,
+    segment: &Segment,
+    now: UtcMicros,
+) -> Result<Object, IoError> {
+    match store.get_checked(segment).await {
+        Ok(Some(())) => Ok(Object::Clean),
+        Ok(None) => {
+            let next = reader.next_defined_at(segment.key().first()).await?;
+            if expired(segment, next, store, now)? {
+                Ok(Object::Expired)
+            } else {
+                Ok(Object::Breach(
+                    "the object is missing from the bucket before its expiry".to_owned(),
+                ))
+            }
+        }
+        Err(e) if e.is_integrity_breach() => Ok(Object::Breach(e.to_string())),
+        Err(e) => Err(e),
+    }
+}
+
+fn unjoined(
+    segment: &Segment,
+    upto: u64,
+    prev: Option<fbx_journal::RecordHash>,
+) -> Result<Option<String>, IoError> {
+    if segment.last() > upto {
+        return Ok(Some(format!(
+            "no segment row ends at {upto}, the acknowledged point the walk began with; this one \
+             ends at {}",
+            segment.last()
+        )));
+    }
+    let first = first_prev(segment)?;
+    Ok(prev
+        .filter(|prev| *prev != first)
+        .map(|_| "its first record does not chain to the end of the segment before it".to_owned()))
+}
+
+fn first_prev(segment: &Segment) -> Result<fbx_journal::RecordHash, IoError> {
+    Segment::parse(&segment.key(), segment.bytes())?
+        .first()
+        .map(|r| r.prev)
+        .ok_or(IoError::invalid("empty segment"))
+}
+
+fn last_time(segment: &Segment) -> Result<fbx_journal::UtcMicros, IoError> {
+    Segment::parse(&segment.key(), segment.bytes())?
+        .last()
+        .map(|r| r.time)
+        .ok_or(IoError::invalid("empty segment"))
 }
 
 async fn defined(db: &JournalDb, first: u64) -> Result<Segment, IoError> {
