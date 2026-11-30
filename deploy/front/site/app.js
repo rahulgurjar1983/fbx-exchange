@@ -1957,7 +1957,7 @@
 
   async function placeFromForm() {
     const unknown = [...s.pending].find(([, p]) => p.unknown);
-    if (unknown) return sayWith("an earlier order's outcome is still unknown: retry it, or wait until it is found", "Retry", () => once(() => sendPlace(unknown[0])));
+    if (unknown) return sayWith("an earlier order's outcome is still unknown: retry it, or wait until it is found", "Retry", () => once(() => retry(unknown[0])));
     if (s.pending.size) return say("wait for your last order's answer");
     const ticks = amounts.ticks(value("price"));
     if (ticks === null) return say("the price must be a whole number of 0.01 USDT, above zero");
@@ -1966,8 +1966,15 @@
     const id = drawId();
     if (id === null) return say("no free order id could be drawn; try again");
     const order = { client_id: id, side: value("side"), price: Number(ticks), lots: Number(lots), tif: value("tif").toLowerCase() };
-    s.pending.set(id, { order, unknown: false, auto: false, attempt: 0, timer: null, backoff: 0, rateUntil: 0 });
+    s.pending.set(id, { order, account: s.account, unknown: false, auto: false, attempt: 0, timer: null, backoff: 0, rateUntil: 0 });
     await sendPlace(id);
+  }
+
+  function retry(id) {
+    const p = s.pending.get(id);
+    const wait = p ? p.rateUntil - performance.now() : 0;
+    if (wait > 0) return say(`too many requests: the order not confirmed yet is sent again on the same order number by itself in ${seconds(Math.ceil(wait / 1000) * 1000)}`);
+    return sendPlace(id);
   }
 
   async function sendPlace(id) {
@@ -1976,6 +1983,11 @@
     if (!p) return;
     if (p.timer) clearTimeout(p.timer);
     p.timer = null;
+    if (p.account !== mine.account) {
+      mine.pending.delete(id);
+      renderPending();
+      return say("order not sent: you are now signed in as a different account");
+    }
     p.attempt += 1;
     const attempt = p.attempt;
     const current = () => s === mine && mine.pending.get(id) === p && p.attempt === attempt;
@@ -1991,7 +2003,7 @@
         return;
       }
       afterWriteError(r);
-      if (mine.pending.has(id)) sayWith("outcome unknown: your order may or may not be placed", "Retry", () => once(() => sendPlace(id)));
+      if (mine.pending.has(id)) sayWith("outcome unknown: your order may or may not be placed", "Retry", () => once(() => retry(id)));
       return;
     }
     if (r !== null && r.status < 500) {
@@ -2015,7 +2027,7 @@
       renderPending();
       say("outcome unknown: reading your orders and history");
       await refresh();
-      if (mine.pending.has(id)) sayWith("outcome unknown: your order may or may not be placed", "Retry", () => once(() => sendPlace(id)));
+      if (mine.pending.has(id)) sayWith("outcome unknown: your order may or may not be placed", "Retry", () => once(() => retry(id)));
       return;
     }
     p.auto = true;
