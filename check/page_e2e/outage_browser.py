@@ -314,10 +314,18 @@ def lost_order_rate_limited(t):
     stand.rules = [(order_posts, rate(RESEND_RETRY_AFTER_S))]
     refused = lambda: [e for e in stand.since(armed) if e[3] == "exchange_429"]
     wait_for(page, "four resends after serving answered 429", lambda: len(refused()) >= 4)
-    times = [e[0] for e in refused()][1:]
-    gaps = [later - earlier for earlier, later in zip(times, times[1:])]
-    if min(gaps) < RESEND_RETRY_AFTER_S:
-        b.fail(f"an order answered 429 with Retry-After: {RESEND_RETRY_AFTER_S} was resent after {[round(g, 2) for g in gaps]} s")
+    sends = [e[0] for e in refused()]
+    arrived = sorted(a[0] for a in stand.answered if a[1] == "POST" and a[2] == "/v1/orders" and a[3] == 429 and a[0] >= armed)
+    early = []
+    for i in range(1, len(sends)):
+        if sends[i] - sends[i - 1] >= RESEND_RETRY_AFTER_S:
+            continue
+        if i - 1 < len(arrived) and sends[i] < arrived[i - 1]:
+            early.append(i)
+            continue
+        b.fail(f"an order answered 429 with Retry-After: {RESEND_RETRY_AFTER_S} was resent {sends[i] - sends[i - 1]:.2f} s after the resend before it, sent after that 429 arrived")
+    if len(early) > 1:
+        b.fail(f"more than one resend was already in flight when a 429 arrived: resends {early}")
     expect(pending_line(page)).to_contain_text("not confirmed yet")
     stand.clear()
     expect(b.status_line(page)).to_contain_text("accepted as order")
@@ -426,6 +434,82 @@ def off_chain_keeps(t):
     expect(pending_line(page)).to_contain_text("not confirmed yet")
     stand.clear()
     accepted_once(t, start, "84000.00", "an off_chain answer")
+
+
+def retry_waits(t):
+    page, stand = t.page, t.stand
+    start = pending_in_outage(t, "82000.00")
+    armed = time.monotonic()
+    stand.rules = [(order_posts, rate(RATE_RETRY_AFTER_S))]
+    wait_for(page, "a resend after serving answered 429",
+             lambda: any(a[1] == "POST" and a[2] == "/v1/orders" and a[3] == 429 and a[0] >= armed for a in stand.answered))
+    limited = [e[0] for e in stand.since(armed) if e[3] == "exchange_429"][0]
+    b.place(page, "buy", "82000.00", "0.0001", settle=False)
+    retry = page.get_by_role("button", name="Retry")
+    expect(retry).to_be_visible()
+    clicked = time.monotonic()
+    if clicked > limited + RATE_RETRY_AFTER_S - DISPATCH_S:
+        b.fail(f"the set-up took {clicked - limited:.2f} s after the 429, too long to test that Retry keeps its {RATE_RETRY_AFTER_S} s Retry-After")
+    retry.click()
+    expect(b.status_line(page)).to_contain_text("sent again on the same order number by itself in")
+    stand.clear()
+    wait_for(page, "the order resent after Retry", lambda: len(entries(stand, "POST", "/v1/orders", clicked)) >= 1)
+    again = entries(stand, "POST", "/v1/orders", clicked)[0][0]
+    if again - limited < RATE_RETRY_AFTER_S:
+        b.fail(f"Retry sent an order answered 429 with Retry-After: {RATE_RETRY_AFTER_S} again {again - limited:.2f} s later")
+    accepted_once(t, start, "82000.00", "Retry inside a 429's wait")
+
+
+def account_switch(t):
+    ctx, page = t.run.context()
+    ctx.add_init_script(WATCH_SIGN_IN)
+    page.goto("/")
+    b.heading(page, "Sign in")
+    b.next_account(page)
+    b.write(page, page.get_by_role("button", name="Claim faucet"))
+    expect(page.get_by_label("USDT available")).to_have_text("10000.000000")
+    u = types.SimpleNamespace(run=t.run, ctx=ctx, page=page, stand=Stand(page), opened=b.session(page)["opened"])
+    stand = u.stand
+    start = pending_in_outage(u, "83000.00")
+    page.evaluate("sessionStorage.removeItem('__watchSignIn')")
+    client_id = order_bodies(u, start)[0]["client_id"]
+    other = ctx.new_page()
+    other.goto("/")
+    b.heading(other, "Trading")
+    other.get_by_role("button", name="Sign out").click()
+    b.heading(other, "Sign in")
+    b.next_account(other)
+    opened = b.session(other)["opened"]
+    other.close()
+    stepped = {"left": 1}
+
+    def aal_once(route):
+        if stepped["left"]:
+            stepped["left"] -= 1
+            aal(route)
+            return
+        stand.answer_lost(route)
+
+    aal_once.__name__ = "exchange_403"
+    armed = time.monotonic()
+    stand.rules = [(status_path, typed("stopped", "unknown", 2, "stopped")), (order_posts, aal_once),
+                   (lambda m, p: m == "GET" and p == "/v1/session", typed("stopped", "unknown", 2)),
+                   (lambda m, p: p == "/auth/sessions/whoami", lambda route: route.continue_()),
+                   (anything, lost(stand))]
+    wait_for(page, "a step-up's session read answered 503", lambda: any(e[2] == "/v1/session" and e[3] == "exchange_503" for e in stand.since(armed)))
+    b.heading(page, "Temporarily unavailable")
+    resumed = time.monotonic()
+    stand.clear()
+    b.heading(page, "Trading")
+    expect(b.status_line(page)).to_contain_text("order not sent: you are now signed in as a different account")
+    expect(pending_line(page)).to_have_text("")
+    sent = [e for e in stand.since(resumed) if e[1] == "POST" and e[2] == "/v1/orders"]
+    if sent:
+        b.fail(f"after another tab signed in as a second account, the first account's pending order was sent: {sent}")
+    placed = [e for e in b.history(page, opened) if e["kind"] in ("order_accepted", "order_rejected") and e["body"].get("client_id") == client_id]
+    if placed:
+        b.fail(f"the second account's history holds the first account's pending order {client_id}: {placed}")
+    ctx.close()
 
 
 def second_factor_restart(t):
@@ -616,6 +700,7 @@ CHECKS = [
     ("an_order_answered_429_keeps_its_wait_across_a_serving_transition", rate_kept_on_wake),
     ("a_step_up_whose_session_read_fails_keeps_the_pending_order", step_up_restart),
     ("an_off_chain_answer_keeps_the_pending_order", off_chain_keeps),
+    ("retry_inside_a_429_wait_sends_nothing", retry_waits),
 ]
 
 
@@ -636,6 +721,8 @@ def checks(browser, repeat=1):
         tidy(t)
     second_factor_restart(t)
     b.passed("the_second_factor_screen_keeps_the_session_through_a_restart")
+    account_switch(t)
+    b.passed("an_account_switch_in_an_outage_sends_no_pending_order")
     ctx.close()
 
 
