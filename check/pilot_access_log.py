@@ -27,10 +27,15 @@ FRONT_UID = "65532"
 BOUND_S = 90
 OVERSIZED = 6000
 HUGE = 1100000
-REFUSED = {400, 404, 431}
-FIELDS = {"level", "ts", "logger", "msg", "method", "path", "remote_ip", "user_agent", "tls_version", "status", "size",
+REFUSED = {400, 404, 431, 502}
+SENTINEL = "/app.css"
+ABORTED = "aborting with incomplete response"
+METHODS = {"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"}
+BROWSERS = {"edge", "firefox", "chrome", "safari", "curl", "other"}
+DEVICES = {"tablet", "mobile", "desktop", "other"}
+FIELDS = {"level", "ts", "logger", "msg", "method", "path", "remote_ip", "ua_browser", "ua_device", "tls_version", "status", "size",
           "bytes_read", "duration", "upstream_latency_ms", "upstream_duration_ms"}
-AGENT = "fbx-check-agent/1"
+AGENT = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
 ROLL = {"roll_size_mb": 20, "roll_keep": 30, "roll_keep_days": 30, "mode": "0640"}
 results = []
 
@@ -70,7 +75,8 @@ def planted():
 
 
 def planted_paths():
-    keys = ("unknown", "static", "recovery", "verify", "address", "double", "dotdot", "dot", "oversized", "plain_probe", "admin", "escape", "huge")
+    keys = ("unknown", "static", "recovery", "verify", "address", "double", "dotdot", "dot", "oversized", "plain_probe", "admin", "escape", "huge",
+            "ua", "uamail", "method", "xff", "h2path", "host", "authority", "malformed", "malformedh", "tohttps", "sni", "down", "downq", "reset", "resetq")
     found = {k: f"fbxplant{k.replace('_', '')}{secrets.token_hex(8)}" for k in keys}
     found["long"] = f"fbxplantlong{secrets.token_hex(48)}"
     return found
@@ -99,27 +105,37 @@ def requests(p):
 
 def probes(p):
     https = f"https://{DOMAIN}:8443"
+    raw = "GET /v1/{} HTTP/1.1\r\nHost: " + DOMAIN + "\r\nConnection: close\r\n{}\r\n"
     return [
-        ("unknown path", [f"{https}/v1/{p['unknown']}"]),
-        ("unknown static path", [f"{https}/{p['static']}.html"]),
-        ("recovery path", [f"{https}/auth/self-service/recovery/{p['recovery']}"]),
-        ("verification flow id in the path", [f"{https}/auth/self-service/verification/{p['verify']}"]),
-        ("address segment", [f"{https}/v1/orders/x/{p['address']}@example.test"]),
-        ("long token segment", [f"{https}/auth/{p['long']}"]),
-        ("double-encoded segment", ["--path-as-is", f"{https}/v1/{p['double']}%2540example.test"]),
-        ("dot-dot path", ["--path-as-is", f"{https}/v1/orders/../{p['dotdot']}"]),
-        ("trailing dot", ["--path-as-is", f"{https}/v1/markets/{p['dot']}."]),
-        ("oversized path", [f"{https}/v1/{p['oversized']}{'a' * OVERSIZED}"]),
-        ("plain HTTP unknown path", [f"http://{DOMAIN}:8000/{p['plain_probe']}"]),
-        ("refused admin path", [f"{https}/auth/admin/identities/{p['admin']}"]),
-        ("bad escape", ["--http1.1", "--path-as-is", f"{https}/v1/{p['escape']}%zz"]),
-        ("path over the header limit", ["--raw", f"GET /v1/{p['huge']}{'b' * HUGE} HTTP/1.1\r\nHost: {DOMAIN}\r\nConnection: close\r\n\r\n"]),
+        ("unknown path", [f"{https}/v1/{p['unknown']}"], True),
+        ("unknown static path", [f"{https}/{p['static']}.html"], True),
+        ("recovery path", [f"{https}/auth/self-service/recovery/{p['recovery']}"], True),
+        ("verification flow id in the path", [f"{https}/auth/self-service/verification/{p['verify']}"], True),
+        ("address segment", [f"{https}/v1/orders/x/{p['address']}@example.test"], True),
+        ("long token segment", [f"{https}/auth/{p['long']}"], True),
+        ("double-encoded segment", ["--path-as-is", f"{https}/v1/{p['double']}%2540example.test"], True),
+        ("dot-dot path", ["--path-as-is", f"{https}/v1/orders/../{p['dotdot']}"], True),
+        ("trailing dot", ["--path-as-is", f"{https}/v1/markets/{p['dot']}."], True),
+        ("oversized path", [f"{https}/v1/{p['oversized']}{'a' * OVERSIZED}"], True),
+        ("plain HTTP unknown path", [f"http://{DOMAIN}:8000/{p['plain_probe']}"], True),
+        ("refused admin path", [f"{https}/auth/admin/identities/{p['admin']}"], True),
+        ("user agent with a token and an address", ["-A", f"Mozilla/5.0 {p['ua']} {p['uamail']}@example.test", f"{https}/v1/markets"], True),
+        ("extension method", ["-X", f"FBXPLANT{p['method']}", f"{https}/v1/markets"], True),
+        ("X-Forwarded-For", ["-H", f"X-Forwarded-For: {p['xff']}.example.test, 203.0.113.9", f"{https}/v1/markets"], True),
+        ("HTTP/2 path", ["--http2", f"{https}/v1/{p['h2path']}"], True),
+        ("HTTP/1.1 Host header", ["--http1.1", "-H", f"Host: {p['host']}.example.test", f"{https}/v1/markets"], None),
+        ("HTTP/2 authority", ["--http2", "-H", f"Host: {p['authority']}.example.test", f"{https}/v1/markets"], None),
+        ("bad escape", ["--http1.1", "--path-as-is", f"{https}/v1/{p['escape']}%zz"], False),
+        ("path over the header limit", ["--raw", "8000", raw.format(p["huge"] + "b" * HUGE, "")], False),
+        ("malformed header line", ["--raw", "8000", raw.format(p["malformed"], f"no colon {p['malformedh']}\r\n")], False),
+        ("plain HTTP to the HTTPS port", ["--raw", "8443", raw.format(p["tohttps"], "")], False),
+        ("TLS for an unknown name", ["--resolve", f"{p['sni']}.example.test:8443:127.0.0.1", f"https://{p['sni']}.example.test:8443/v1/markets"], None),
     ]
 
 
 def curl(name, args):
     if args and args[0] == "--raw":
-        r = subprocess.run(["docker", "exec", "-i", name, "nc", "127.0.0.1", "8000"], input=args[1], capture_output=True, text=True,
+        r = subprocess.run(["docker", "exec", "-i", name, "nc", "127.0.0.1", args[1]], input=args[2], capture_output=True, text=True,
                            timeout=60, check=False)
         head = r.stdout.replace("\r", "").splitlines()
         return (int(head[0].split()[1]) if head and head[0].startswith("HTTP/") else None), {}
@@ -138,7 +154,7 @@ def start(run, tmp, image):
     logs.mkdir()
     os.chmod(logs, 0o777)
     name = f"{run}-front"
-    script = ("caddy respond --listen 127.0.0.1:8080 --status 200 --body stub >/dev/null 2>&1 & "
+    script = ("caddy respond --listen 127.0.0.1:8080 --status 200 --body stub >/dev/null 2>&1 & echo $! > /data/stub.pid; "
               "exec caddy run --config /etc/caddy/Caddyfile --adapter caddyfile")
     docker("run", "-d", "--name", name, "--network", "none", "--user", f"{FRONT_UID}:{FRONT_UID}", "--cap-drop", "ALL", "--cap-add", "NET_BIND_SERVICE",
            "--security-opt", "no-new-privileges:true", "--read-only", "--tmpfs", f"/data:uid={FRONT_UID}",
@@ -191,9 +207,9 @@ def log_checks(name, p):
             problems.append(f"logged {entry['method']} {entry['path']}, not {method} {path}")
         if entry["status"] != status:
             problems.append(f"{path}: logged status {entry['status']}, answered {status}")
-        if entry["user_agent"] != AGENT:
-            problems.append(f"{path}: user_agent {entry['user_agent']!r}")
-        if entry["remote_ip"] != "127.0.0.1":
+        if (entry["ua_browser"], entry["ua_device"]) != ("safari", "mobile"):
+            problems.append(f"{path}: the iPhone Safari agent is logged as {entry['ua_browser']!r}/{entry['ua_device']!r}, not safari/mobile")
+        if entry["remote_ip"] != "127.0.0.0":
             problems.append(f"{path}: remote_ip {entry['remote_ip']!r}")
         plain = args[-1].startswith("http://")
         if entry["tls_version"] != (None if plain else "tls1.3"):
@@ -217,30 +233,72 @@ def log_checks(name, p):
     check("L.3", "front_does_not_advertise_http3", problems)
 
 
+def upstream_probes(name, p):
+    https = f"https://{DOMAIN}:8443"
+    answers = []
+    docker("exec", name, "sh", "-c", "kill $(cat /data/stub.pid)")
+    for args in ([f"{https}/v1/{p['down']}"], [f"{https}/auth/self-service/recovery/{p['down']}x?token={p['downq']}"]):
+        answers.append(("upstream down", curl(name, args)[0]))
+    partial = "HTTP/1.1 200 OK\\r\\nContent-Length: 4096\\r\\n\\r\\npartial"
+    docker("exec", "-d", name, "sh", "-c", f"echo $$ > /data/reset.pid; while :; do printf '{partial}' | timeout 2 nc -l -p 8080; done")
+    deadline = time.monotonic() + BOUND_S
+    while True:
+        status = curl(name, [f"{https}/v1/{p['reset']}?q={p['resetq']}"])[0]
+        answers.append(("upstream reset mid-response", status))
+        if ABORTED in docker("logs", name, check=False).stderr or time.monotonic() > deadline:
+            break
+        time.sleep(1)
+    docker("exec", name, "sh", "-c", "kill $(cat /data/reset.pid)")
+    return answers
+
+
 def probe_checks(name, p):
     known = len(requests(planted()))
     sent = probes(p)
-    answers = [(what, curl(name, args)[0]) for what, args in sent]
+    answers = [(what, curl(name, args)[0], logged) for what, args, logged in sent]
+    upstream = upstream_probes(name, p)
+    curl(name, [f"https://{DOMAIN}:8443{SENTINEL}"])
     deadline = time.monotonic() + BOUND_S
     text, entries = entries_of(name)
-    while len(entries) < known and time.monotonic() < deadline:
+    while not any(e.get("path") == SENTINEL for e in entries[known:]) and time.monotonic() < deadline:
         time.sleep(1)
         text, entries = entries_of(name)
     problems = []
+    low = known + sum(1 for _, _, logged in answers if logged) + 1
+    high = low + sum(1 for _, _, logged in answers if logged is None) + len(upstream)
+    if not low <= len(entries) <= high:
+        problems.append(f"the log has {len(entries)} entries, not {low} to {high}: {known} requests, the logged probes and the sentinel")
+    if not entries or entries[-1].get("path") != SENTINEL:
+        problems.append("the sentinel request sent after the probes is not the log's last entry")
     templates, errors = caddy_templates()
     problems += errors
+    every = docker("exec", name, "sh", "-c", f"cat {LOG_DIR}/*").stdout
     container = docker("logs", name, check=False)
     for key, value in p.items():
-        if value in text:
-            problems.append(f"the access log holds the planted {key} value")
-        if value in container.stdout + container.stderr:
-            problems.append(f"the front's own log (the journal on the host) holds the planted {key} value")
+        if value in every:
+            problems.append(f"a file in {LOG_DIR} holds the planted {key} value")
+        if value in container.stdout:
+            problems.append(f"the front's stdout (the journal on the host) holds the planted {key} value")
+        if value in container.stderr:
+            problems.append(f"the front's stderr (the journal on the host) holds the planted {key} value")
+    if "example.test" in every + container.stdout + container.stderr:
+        problems.append("a log holds a planted address or host name")
     for entry in entries:
         if entry.get("path") not in templates | {"other"}:
             problems.append(f"an entry's path is {entry.get('path')!r}, neither a route template nor 'other'")
-    statuses = {status for _, status in answers}
+        if entry.get("method") not in METHODS | {"other"}:
+            problems.append(f"an entry's method is {entry.get('method')!r}, neither a standard method nor 'other'")
+        if entry.get("ua_browser") not in BROWSERS or entry.get("ua_device") not in DEVICES:
+            problems.append(f"an entry's user agent is {entry.get('ua_browser')!r}/{entry.get('ua_device')!r}, outside the fixed vocabulary")
+        if entry.get("remote_ip") != "127.0.0.0":
+            problems.append(f"an entry's remote_ip is {entry.get('remote_ip')!r}, not the /24 127.0.0.0")
+    statuses = {status for _, status, _ in answers} | {status for _, status in upstream}
     if not REFUSED <= statuses:
-        problems.append(f"the probes were answered {sorted(map(str, statuses))}, which do not include every refusal {sorted(REFUSED)}: {answers}")
+        problems.append(f"the probes were answered {sorted(map(str, statuses))}, which do not include every refusal {sorted(REFUSED)}: {answers} {upstream}")
+    if [s for w, s in upstream if w == "upstream down"] != [502, 502]:
+        problems.append(f"the upstream probes were answered {upstream}, not 502 twice while the upstream was down")
+    if ABORTED not in container.stderr or '"status":502' not in container.stderr:
+        problems.append("the front's stderr shows no 502 error entry or no aborted response, so its error log was not exercised")
     check("L.5", "front_log_records_only_route_templates_whatever_the_path", problems)
 
 
