@@ -15664,3 +15664,35 @@ async fn a_writer_that_lost_its_lease_releases_no_hold_and_cancels_nothing() {
         .expect_err("fenced");
     assert!(e.is_fenced() || e.is_stopped(), "{e}");
 }
+
+#[tokio::test]
+async fn a_hold_or_cancel_all_and_hold_older_than_a_release_changes_nothing() {
+    let w = world().await;
+    let mut writer = w.start("a").await;
+    opened(&mut writer).await;
+    assert!(
+        !writer.release_hold(A, 5).await.expect("a release"),
+        "nothing was held"
+    );
+    writer.hold(A, 4).expect("a late hold");
+    assert_eq!(
+        writer.hold_lapse(A),
+        None,
+        "a hold older than the release is ignored"
+    );
+    accepted(&mut writer, place(A, 1, Side::Buy, 10_000_000, 1)).await;
+    let head = writer.head();
+    let e = writer
+        .cancel_all_hold(A, 4, UtcMicros::new(T0 + 3_000), REF)
+        .await
+        .expect_err("a stale cancel-all-and-hold");
+    assert_eq!(e.reason(), Some(Reason::Held), "{e}");
+    assert_eq!(writer.head(), head, "it journals nothing");
+    assert_eq!(writer.hold_lapse(A), None);
+    writer.hold(A, 5).expect("a hold at the released arm");
+    assert_eq!(
+        writer.hold_lapse(A),
+        Some(5),
+        "the released arm itself may come due"
+    );
+}

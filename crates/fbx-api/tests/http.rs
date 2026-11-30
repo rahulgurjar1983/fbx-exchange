@@ -20194,3 +20194,180 @@ async fn a_due_timer_whose_row_a_change_took_first_leaves_the_account_unheld() {
     );
     assert_eq!(cancel_alls_of(&s, A).await, 0);
 }
+
+async fn slow_commits(s: &Server, when: &str) {
+    connect(&s.parts.identity_admin)
+        .await
+        .batch_execute(&format!(
+            "CREATE FUNCTION slow_change() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN PERFORM pg_sleep(2); RETURN NULL; END $$; \
+             CREATE CONSTRAINT TRIGGER slow_change AFTER INSERT ON cancel_after_event \
+             DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN ({when}) \
+             EXECUTE FUNCTION slow_change()"
+        ))
+        .await
+        .expect("the commit is slowed");
+}
+
+#[tokio::test]
+async fn a_disarm_after_a_lapse_the_store_failed_leaves_the_account_unheld() {
+    let (s, clock) = timer_server().await;
+    let key = armed_trader(&s, &clock, A, 5_000).await;
+    lapse_fault(&s, true).await;
+    clock.advance(Duration::from_millis(5_100));
+    until_timers_looked(&s, &clock).await;
+    let (status, v) = s.call(&key, "POST", CANCEL_AFTER, arm_body(0, 1, 2)).await;
+    assert_eq!(
+        (status, v["state"].clone()),
+        (200, json!("disarmed")),
+        "{v}"
+    );
+    quote_now(&s, &clock);
+    let (status, v) = ticking(
+        &clock,
+        s.call(&key, "POST", "/v1/orders", order(2, "buy", 10_000_000, 1)),
+    )
+    .await;
+    assert_eq!(
+        (status, v["reply"].clone()),
+        (200, json!("accepted")),
+        "the disarm that won ends the provisional hold: {v}"
+    );
+}
+
+#[tokio::test]
+async fn a_resume_committed_after_its_answer_timed_out_still_lets_places_in() {
+    let clock = Arc::new(ManualClock::new(now_micros(), HEALTHY));
+    let s = serve_with(
+        parts().await,
+        Arc::clone(&clock),
+        AppConfig {
+            lookup_bound: Duration::from_millis(500),
+            ..config()
+        },
+    )
+    .await;
+    ticking(&clock, until_archived(&s)).await;
+    let key = armed_trader(&s, &clock, A, 5_000).await;
+    clock.advance(Duration::from_millis(5_100));
+    until_lapses_held(&s, &clock, 1).await;
+    slow_commits(&s, "NEW.lapse IS NULL").await;
+    let (status, v) = s.call(&key, "POST", CANCEL_AFTER, resume_body(2, 2)).await;
+    assert_eq!(
+        (status, v["code"].clone()),
+        (503, json!("unavailable")),
+        "the answer ran out before the commit: {v}"
+    );
+    until("the resume committed", || async {
+        (stored_timer(&s, A).await.state.name() == "disarmed").then_some((200, Value::Null))
+    })
+    .await;
+    quote_now(&s, &clock);
+    let placed = ticking(&clock, async {
+        until("a place is taken after the resume", || async {
+            let (status, v) = s
+                .call(&key, "POST", "/v1/orders", order(2, "buy", 10_000_000, 1))
+                .await;
+            (status == 200).then_some((status, v))
+        })
+        .await
+    })
+    .await;
+    assert_eq!(placed.1["reply"], "accepted", "{placed:?}");
+}
+
+#[tokio::test]
+async fn a_stalled_lapse_of_one_account_does_not_keep_another_due_account_unheld() {
+    let clock = Arc::new(ManualClock::new(now_micros(), HEALTHY));
+    let s = serve_with(
+        parts().await,
+        Arc::clone(&clock),
+        AppConfig {
+            lookup_bound: Duration::from_millis(500),
+            ..config()
+        },
+    )
+    .await;
+    ticking(&clock, until_archived(&s)).await;
+    let _a = armed_trader(&s, &clock, A, 5_000).await;
+    let b = armed_trader(&s, &clock, B, 5_000).await;
+    let mut admin = connect(&s.parts.identity_admin).await;
+    let stall = admin.transaction().await.expect("a transaction");
+    stall
+        .execute(
+            "SELECT 1 FROM cancel_after WHERE account = $1 FOR UPDATE",
+            &[&A.get().to_be_bytes().as_slice()],
+        )
+        .await
+        .expect("A's row is locked");
+    clock.advance(Duration::from_millis(5_100));
+    quote_now(&s, &clock);
+    let placed = ticking(&clock, async {
+        until("B is held while A's lapse stalls", || async {
+            let (status, v) = s
+                .call(&b, "POST", "/v1/orders", order(2, "buy", 10_000_000, 1))
+                .await;
+            (status == 409 && v["code"] == "held").then_some((status, v))
+        })
+        .await
+    })
+    .await;
+    assert_eq!(placed.0, 409);
+    ticking(
+        &clock,
+        until("B's orders cancelled", || async {
+            let (status, open) = s.call(&b, "GET", "/v1/orders/open", Value::Null).await;
+            (status == 200 && open["orders"] == json!([])).then_some((status, open))
+        }),
+    )
+    .await;
+    stall.rollback().await.expect("A's row is free");
+    until_lapses_held(&s, &clock, 2).await;
+}
+
+#[tokio::test]
+async fn an_emergency_cancel_a_records_outage_refused_is_sent_again_while_the_store_still_fails() {
+    let clock = Arc::new(SystemClock::with_health(HEALTHY));
+    let s = serve_on(parts().await, Arc::clone(&clock)).await;
+    let key = timer_key(&s, A).await;
+    let (status, v) = s
+        .call(&key, "POST", "/v1/orders", order(1, "buy", 10_000_000, 2))
+        .await;
+    assert_eq!(status, 200, "{v}");
+    lapse_fault(&s, true).await;
+    s.parts.cut.cut();
+    let (status, v) = s
+        .call(&key, "POST", "/v1/orders", order(2, "buy", 10_000_000, 1))
+        .await;
+    assert_eq!(status, 503, "{v}");
+    until("the outage declared", || async {
+        let (status, v) = s.call(&key, "GET", "/v1/balance", Value::Null).await;
+        (status == 503 && v["code"] == "records_unavailable").then_some((status, v))
+    })
+    .await;
+    let ms = u64::try_from(fbx_budget::CANCEL_AFTER_MIN.as_millis()).expect("ms");
+    let (status, v) = s.call(&key, "POST", CANCEL_AFTER, arm_body(ms, 0, 1)).await;
+    assert_eq!(status, 200, "{v}");
+    let due = clock
+        .monotonic()
+        .saturating_add(fbx_budget::CANCEL_AFTER_MIN)
+        .saturating_add(fbx_budget::TIMER_RETRY);
+    let mut progress = s.app.timer_progress_for_test();
+    tokio::time::timeout(
+        Duration::from_mins(1),
+        progress.wait_for(|(looked, _, _)| *looked >= due),
+    )
+    .await
+    .expect("the timer task looks past the deadline")
+    .expect("the timer task runs");
+    s.parts.cut.mend();
+    until(
+        "the account's orders cancelled while the store still fails",
+        || async {
+            let (status, open) = s.call(&key, "GET", "/v1/orders/open", Value::Null).await;
+            (status == 200 && open["orders"] == json!([])).then_some((status, open))
+        },
+    )
+    .await;
+    assert_eq!(stored_timer(&s, A).await.state.name(), "armed");
+}
