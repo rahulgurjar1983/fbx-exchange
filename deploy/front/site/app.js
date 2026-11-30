@@ -136,6 +136,7 @@
       marketAt: 0,
       balance: null,
       heldAt: 0,
+      freshTimer: null,
       warned: false,
       cursor: null,
       entries: new Map(),
@@ -155,6 +156,7 @@
 
   const wordFor = (table, code) => (Object.hasOwn(table, code) ? table[code] : String(code));
   const utcNow = () => new Date().toISOString().slice(11, 19);
+  const utcAt = (ms) => new Date(ms).toISOString().slice(11, 19);
   const refusals = {
     order: (code) => (Object.hasOwn(REJECTS, code) ? REJECTS[code] : ORDER_REFUSED),
     funds: (code) => (Object.hasOwn(W_REFUSALS, code) ? W_REFUSALS[code] : FUNDS_REFUSED),
@@ -239,7 +241,7 @@
     return buyMax === null || sellMin === null ? null : { buyMax, sellMin };
   }
 
-  const recent = (at) => at > 0 && Date.now() - at <= BALANCE_FRESH_MS;
+  const recent = (at) => at > 0 && Date.now() - at < BALANCE_FRESH_MS;
 
   function edge(side, b) {
     return side === "sell" ? `the lowest sell price accepted at the last published reference is ${price(b.sellMin)} USDT` : `the highest buy price accepted at the last published reference is ${price(b.buyMax)} USDT`;
@@ -327,18 +329,31 @@
     return ticks === null ? null : BigInt(ticks);
   }
 
+  function watchFresh() {
+    const mine = s;
+    if (mine.freshTimer) clearTimeout(mine.freshTimer);
+    mine.freshTimer = null;
+    const now = Date.now();
+    const due = [mine.marketAt, mine.heldAt, mine.balanceAt].map((at) => at + BALANCE_FRESH_MS - now).filter((left) => left > 0);
+    if (!due.length) return;
+    mine.freshTimer = setTimeout(() => {
+      if (s === mine) renderPrices();
+    }, Math.min(...due));
+  }
+
   function renderPrices() {
     if (!document.getElementById("p-reference")) return;
     const m = s.market;
     const side = value("side");
     const ticks = typedTicks();
     const b = band();
+    const pricesOld = s.marketGood && !recent(s.marketAt) ? ` Out of date since ${utcAt(s.marketAt)} UTC.` : "";
     if (!s.marketGood) {
       setText("p-reference", "Prices not current.");
     } else if (m.reference && typeof m.reference.price === "string" && exact(m.reference.price, 2) !== null) {
-      setText("p-reference", `Reference price: ${price(exact(m.reference.price, 2))} USDT, from ${String(m.reference.time).slice(11, 19)} UTC, as last published.`);
+      setText("p-reference", `Reference price: ${price(exact(m.reference.price, 2))} USDT, from ${String(m.reference.time).slice(11, 19)} UTC, as last published.${pricesOld}`);
     } else {
-      setText("p-reference", "Reference price: none published; the exchange refuses orders while it has none.");
+      setText("p-reference", `Reference price: none published; the exchange refuses orders while it has none.${pricesOld}`);
     }
     if (!s.marketGood) setText("p-accepted", "");
     else if (!b) setText("p-accepted", "No accepted prices are published.");
@@ -348,22 +363,31 @@
       setText("p-spend", "");
     } else {
       const held = side === "sell" ? `Available: ${amounts.btc(bal.btc_available)} BTC.` : `Available: ${amounts.usdt(bal.usdt_available)} USDT.`;
+      const old = recent(s.heldAt) ? "" : ` Balances out of date since ${utcAt(s.heldAt)} UTC.`;
       const most = mostLots(side, ticks);
+      let line;
       if (ticks !== null && outside(ticks)) {
         const r = limitsOf().range;
-        setText("p-spend", `${held} ${price(ticks)} USDT is outside the market's allowed range, ${price(r.min)} to ${price(r.max)} USDT.`);
+        line = `${held} ${price(ticks)} USDT is outside the market's allowed range, ${price(r.min)} to ${price(r.max)} USDT.`;
       } else if (most === null) {
-        setText("p-spend", `${held} Type a price to see the most you can ${side === "sell" ? "sell" : "buy"}.`);
+        line = `${held} Type a price to see the most you can ${side === "sell" ? "sell" : "buy"}.`;
       } else if (ticks === null) {
-        setText("p-spend", `${held} You can sell at most ${lotsText(most)} BTC.`);
+        line = `${held} You can sell at most ${lotsText(most)} BTC.`;
       } else {
-        setText("p-spend", `${held} At ${price(ticks)} USDT you can ${side === "sell" ? "sell" : "buy"} at most ${lotsText(most)} BTC.`);
+        line = `${held} At ${price(ticks)} USDT you can ${side === "sell" ? "sell" : "buy"} at most ${lotsText(most)} BTC.`;
       }
+      setText("p-spend", line + old);
     }
+    if (bal) setText("balance-freshness", recent(s.balanceAt) ? "" : `Balances out of date since ${utcAt(s.balanceAt)} UTC.`);
+    const pricesOff = !(s.marketGood && recent(s.marketAt));
+    const fundsOff = !(bal && recent(s.heldAt));
+    const off = pricesOff && fundsOff ? "prices and your balance" : pricesOff ? "prices" : fundsOff ? "your balance" : "";
+    setText("p-check", off ? `Pre-check not running for ${off}: an order is sent without it, and the exchange decides.` : "");
     let note = "";
     if (b && ticks !== null && side === "buy" && ticks < b.sellMin) note = `No sell can match this price now: ${edge("sell", b)}.`;
     if (b && ticks !== null && side === "sell" && ticks > b.buyMax) note = `No buy can match this price now: ${edge("buy", b)}.`;
     setText("p-note", note);
+    watchFresh();
   }
 
   async function readMarket() {
@@ -852,7 +876,7 @@
       balances.append(el("dt", { text: name }), el("dd", { "aria-label": name, id: `b-${id}`, text: "…" }));
     }
     const sideSelect = el("select", { id: "side", name: "side", on: { change: edited } }, el("option", { value: "buy", text: "buy" }), el("option", { value: "sell", text: "sell" }));
-    const tifSelect = el("select", { id: "tif", name: "tif" }, el("option", { value: "GTC", text: "GTC" }), el("option", { value: "IOC", text: "IOC" }));
+    const tifSelect = el("select", { id: "tif", name: "tif", on: { change: edited } }, el("option", { value: "GTC", text: "GTC" }), el("option", { value: "IOC", text: "IOC" }));
     screen("Trading",
       el("p", { text: `${m.market}: tick ${m.tick} USDT, lot ${m.lot} BTC, fee ${point(String(m.taker_fee_micros), 6)} USDT per fill, a seal every ${seconds(s.sealMs)}.` }),
       el("h3", { text: "Balances" }), balances,
@@ -870,7 +894,8 @@
         el("p", { id: "p-reference", "aria-label": "Reference" }),
         el("p", { id: "p-accepted", "aria-label": "Accepted now" }),
         el("p", { id: "p-spend", "aria-label": "Available to spend" }),
-        el("p", { id: "p-note", "aria-label": "Order note" })),
+        el("p", { id: "p-note", "aria-label": "Order note" }),
+        el("p", { id: "p-check", "aria-label": "Pre-check" })),
       el("p", { text: "Everyone in a batch gets one price; when resting orders fill, a buyer pays up to their limit, so treat your limit as the price you will pay." }),
       el("p", { text: "Arriving first in a batch earns no better price; speed still matters for getting in before the seal and for reacting to outside prices." }),
       el("h3", { text: "Open orders" }),
@@ -1989,22 +2014,35 @@
     const unknown = [...s.pending].find(([, p]) => p.unknown);
     if (unknown) return sayWith("an earlier order's outcome is still unknown: retry it, or wait until it is found", "Retry", () => once(() => sendPlace(unknown[0])));
     if (s.pending.size) return say("wait for your last order's answer");
+    const f = formOrder();
+    if (f.refusal) return say(f.refusal);
+    if (f.warning) return warn(f.warning);
+    await sendNew(f.fields);
+  }
+
+  function formOrder() {
     const ticks = amounts.ticks(value("price"));
-    if (ticks === null) return say("the price must be a whole number of 0.01 USDT, above zero");
+    if (ticks === null) return { refusal: "the price must be a whole number of 0.01 USDT, above zero" };
     const lots = amounts.lots(value("size"));
-    if (lots === null) return say(`the size must be a whole number of 0.0001 BTC, above zero and at most ${size(s.market.max_lots)} BTC`);
+    if (lots === null) return { refusal: `the size must be a whole number of 0.0001 BTC, above zero and at most ${size(s.market.max_lots)} BTC` };
     const side = value("side");
     const fields = { side, price: Number(ticks), lots: Number(lots), tif: value("tif").toLowerCase() };
-    const warning = precheck(side, BigInt(ticks), BigInt(lots));
-    if (warning) {
-      const mine = s;
-      sayWith(`not sent yet: ${warning}. Send anyway to let the exchange decide.`, "Send anyway", () => {
-        if (s === mine) once(() => sendNew(fields));
-      });
-      mine.warned = true;
-      return;
-    }
-    await sendNew(fields);
+    return { fields, warning: precheck(side, BigInt(ticks), BigInt(lots)) };
+  }
+
+  function warn(warning) {
+    const mine = s;
+    sayWith(`not sent yet: ${warning}. Send anyway to let the exchange decide.`, "Send anyway", () => {
+      if (s === mine) once(() => sendAnyway(warning));
+    });
+    mine.warned = true;
+  }
+
+  async function sendAnyway(shown) {
+    const f = formOrder();
+    if (f.refusal) return say(f.refusal);
+    if (f.warning && f.warning !== shown) return warn(f.warning);
+    await sendNew(f.fields);
   }
 
   async function sendNew(fields) {
