@@ -363,9 +363,15 @@
     mine.outage = null;
     if (o.timer) clearTimeout(o.timer);
     connection.textContent = "";
-    if (o.resume) return o.resume();
-    if (changed) for (const id of mine.pending.keys()) sendPlace(id);
+    if (o.resume) return Promise.resolve(o.resume()).then(() => changed && wake(mine));
+    if (changed) wake(mine);
     readSoon(mine);
+  }
+
+  function wake(mine) {
+    if (s !== mine || mine.outage) return;
+    const now = performance.now();
+    for (const [id, p] of mine.pending) if (p.rateUntil <= now) sendPlace(id);
   }
 
   function readSoon(mine) {
@@ -475,10 +481,10 @@
     }
   }
 
-  function restarting(r) {
+  function restarting(r, again = boot) {
     stop();
     screen("Temporarily unavailable", el("p", { text: RESTARTING }));
-    outage(r, undefined, boot);
+    outage(r, undefined, again);
   }
 
   function showSignUp() {
@@ -660,6 +666,7 @@
       return unreachable();
     }
     if (flow.status === 403 && flow.data && flow.data.code === "aal" && uuid(flow.data.flow)) return showTotpLogin(flow.data.flow);
+    if (flow.status >= 500) return restarting(flow);
     if (flow.status !== 200 || !uuid(flow.data && flow.data.id)) {
       showSignIn();
       return unreachable();
@@ -740,7 +747,7 @@
         return false;
       }
       if (r.status >= 500) {
-        restarting(r);
+        restarting(r, enterTrading);
         return false;
       }
       say(errorText(r));
@@ -754,13 +761,13 @@
     try {
       if (!(await readSession())) return;
       const m = await startRead("/v1/markets");
-      if (m.status >= 500) return restarting(m);
+      if (m.status >= 500) return restarting(m, enterTrading);
       if (m.status !== 200) return say(errorText(m));
       s.market = m.data;
       s.sealMs = Number(m.data.seal_interval_ms) || 1000;
       s.interval = Math.max(1000, s.sealMs);
     } catch (e) {
-      return restarting(null);
+      return restarting(null, enterTrading);
     }
     s.cursor = s.opened;
     renderTrading();
@@ -1829,7 +1836,6 @@
         s.entries.clear();
         s.known.clear();
         s.byClient.clear();
-        s.pending.clear();
         renderHistory();
         if (!(await readSession())) return "failed";
         s.cursor = s.opened;
@@ -1960,7 +1966,7 @@
     const id = drawId();
     if (id === null) return say("no free order id could be drawn; try again");
     const order = { client_id: id, side: value("side"), price: Number(ticks), lots: Number(lots), tif: value("tif").toLowerCase() };
-    s.pending.set(id, { order, unknown: false, auto: false, attempt: 0, timer: null, backoff: 0 });
+    s.pending.set(id, { order, unknown: false, auto: false, attempt: 0, timer: null, backoff: 0, rateUntil: 0 });
     await sendPlace(id);
   }
 
@@ -1978,7 +1984,9 @@
     if (r !== null && r.status < 500 && p.unknown && r.status !== 200 && r.status !== 409 && r.status !== 401) {
       renderPending();
       if (r.status === 429) {
-        p.timer = setTimeout(() => sendPlace(id), waitAfter(r, p));
+        const wait = waitAfter(r, p);
+        p.rateUntil = performance.now() + wait;
+        p.timer = setTimeout(() => sendPlace(id), wait);
         say("too many requests: the order not confirmed yet is sent again on the same order number by itself");
         return;
       }
