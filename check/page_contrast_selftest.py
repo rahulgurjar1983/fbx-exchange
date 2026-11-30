@@ -55,6 +55,7 @@ def main():
         "currentColor as a colour (Codex 4)": ("T3", real + "\n.x {\n  border-color: currentColor;\n}\n"),
         "a var() of an undeclared property (Codex 4)": ("T3", real + "\n.x {\n  color: var(--color-missing);\n}\n"),
         "a system colour outside forced colours (Codex 4)": ("T3", real + "\n.x {\n  fill: CanvasText;\n}\n"),
+        "a system colour under forced-colors: none (review 3-3)": ("T3", real + "\n@media (forced-colors: none) {\n  .x {\n    fill: CanvasText;\n  }\n}\n"),
         "no print ink token (PR1)": ("T1", real.replace("--color-print-ink", "--color-print-gone")),
     })
     for name, (key, text) in breaks.items():
@@ -68,6 +69,11 @@ def main():
         "a hex colour in script that is not a QR token (Codex 4)": (js + '\nconst c = "#ff0000";\n', html),
         "an inline style attribute in index.html (Codex 4)": (js, html.replace("<header>", '<header style="color: red">', 1)),
         "a style element in index.html (Codex 4)": (js, html.replace("</head>", "<style>body{color:red}</style></head>", 1)),
+        "a bracketed style from script (review 3-4)": (js + '\nnode["style"].color = "x";\n', html),
+        "markup with a style attribute from script (review 3-4)": (js + '\nnode.innerHTML = "<b style=x>";\n', html),
+        "a style element made by script (review 3-4)": (js + '\ndocument.createElement("style");\n', html),
+        "a rule inserted by script (review 3-4)": (js + '\nsheet.insertRule("a{}");\n', html),
+        "an adopted style sheet (review 3-4)": (js + '\ndocument.adoptedStyleSheets = [];\n', html),
     }.items():
         if not c.check(real, js=js_text, html=html_text)["T3"]:
             problems.append(f"T3 did not refuse {name}")

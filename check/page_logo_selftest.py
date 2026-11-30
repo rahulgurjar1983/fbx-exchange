@@ -79,6 +79,7 @@ def main():
         "bars of different lengths": ("logo-mono.svg", r'(<rect x="[0-9.]+" y="7\.94" width=")10(")', r"\g<1>9\2"),
         "the lower bar below the middle": ("icon.svg", r'(y=")11\.94(")', r"\g<1>17\2"),
         "an x without its cut-out": ("logo.svg", r'Z(M[0-9. L-]+Z)"/></svg>', r'Z"/></svg>'),
+        "a cut-out drawn the same way round as the x, so it fills in (review 3-1)": ("logo-dark.svg", r'M132\.75 16\.77L134\.25 15\.27L132\.75 13\.77L131\.25 15\.27Z', "M132.75 16.77L131.25 15.27L132.75 13.77L134.25 15.27Z"),
         "a cut-out under 2 px at a 20 px cap": ("logo.svg", r'M132\.75 16\.77L134\.25 15\.27L132\.75 13\.77L131\.25 15\.27Z', "M132.75 15.77L133.25 15.27L132.75 14.77L132.25 15.27Z"),
     }
     for name, (file, old, new) in geometry.items():
