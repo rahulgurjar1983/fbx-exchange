@@ -1348,3 +1348,57 @@ finding wrong. Each was checked in this worktree; none was wrong.
 Also added from the overseer, not from the review: the 2026-11-29 plan 1j wipe (format 1, no
 rail terms) does not replace this rollout's own wipe and relaunch, and c1's W5 must run again
 after it (start of section 16).
+
+### 16.8 Build 5 deploy slices: Codex review round 1 and rulings
+
+Review file: `~/claude/fbx-next/design-review-2026-11-18/1zb-gaps-codex1.txt` (Codex, PR #247 at
+`e54f5141`; 5 findings). The overseer ruled on each; each ruling was checked against the code.
+
+1. **A forced restart could start the journal without the terms (taken, the second way).** The
+   terms copy notified the restart (`deploy/aws/ansible/pilot-phase.yml:141-149`) before
+   `host.env` set `FBX_TERMS_COMPOSE` (`:216-241`), and `force_handlers` runs the restart after a
+   failure in between. A host upgraded from `main` has a worse gap: its unit and its custody
+   drop-in name no terms at all (`git show 0973c7c6:deploy/aws/fbx-pilot.service`), and the play
+   rewrote them only after the phase tasks. The overseer preferred the unit working the terms out
+   from the file at start. That needs a start script in the base unit and both drop-ins, and the
+   rollout rig, which plants the real unit (`check/pilot_cert_rollout_selftest.py:248-250`),
+   would plant the script too. **The plan takes the overseer's second way instead**, with the
+   same guarantee: in one play, before the terms reach the host and before `make-secrets.sh`,
+   (a) the unit and both drop-ins are written (`pilot-unit.yml`, from the phase tasks), and
+   (b) `host.env` names `compose.pilot-terms.yaml` whenever the build machine holds the terms
+   file. So from the moment the file can exist on the host, every start names it, and a start
+   with `host.env` naming it and no file fails (fact 51). Check **L.7**
+   `a_failed_play_never_starts_the_journal_without_its_terms` (`check/pilot_play.py`, a systemd
+   test host with a recording `docker`): a wiped host with `main`'s unit, a stale custody
+   drop-in and an old `host.env` gets a terms file and a play that fails after the copy; every
+   `compose up` the forced restart makes while the host holds the file names the overlay, and
+   one is made. K.3 adds: the custody drop-in is written or removed before the terms are copied.
+2. **A refused play changed the host (taken).** `pilot.yml` ran `pilot-common.yml` and made
+   Caddy's directories before the terms rule. The phase assert and the terms rule move to a new
+   `pilot-terms.yml`, the play's first import; it holds only `stat` and `assert`. The other
+   refusals stay where Docker is installed. Check **L.8**
+   `a_refused_terms_play_changes_nothing_on_a_fresh_host`: the rule is the first task, its file
+   reads only, and a production play with a terms file on a never-played host leaves `/opt`,
+   `/etc/systemd/system` and the `fbx` user as they were. The test host now runs the tasks of
+   `pilot.yml` itself up to the phase tasks, `pilot-common.yml` replaced by its user and
+   directory tasks, so the order under test is the play's.
+3. **An interrupted first play could not be rerun (taken, adapted).** `master_key` was made
+   (`pilot-phase.yml:134-139`) before the terms were copied, and the rule reads `master_key` as
+   a launched journal. Copying the terms into the secrets folder first does not work:
+   `make-secrets.sh` refuses a folder that is not empty (`deploy/make-secrets.sh:6-11`) and
+   renames its whole folder into place (`:58`). So `make-secrets.sh <dir> [<terms file>]` takes
+   the terms as an optional second argument and puts them in the same rename: `master_key` and
+   `launch-terms.json` appear together or not at all. The play stages the build machine's file
+   in `/opt/fbx/state` for it, then removes the staged copy. Check **L.9**
+   `an_interrupted_first_play_reruns_with_its_terms`: a `make-secrets.sh` that exits 1 just after
+   making the secrets stops the first play; the rerun passes and installs the terms.
+4. **`mv -n` could report success for other terms (taken).** `launch-terms.sh` refuses when its
+   work file is still there after the move: another run made the file in between. L.1 adds the
+   race through an `mv` on `PATH` that makes the destination first.
+5. **Preflight missed base tools (taken).** `rollout.sh` itself calls `bash`, `cat`, `chmod`,
+   `cp`, `dirname`, `mkdir`, `mv`, `paste`, `rm`, `sed`, `tail`, `touch` and `tr` (lines 50,
+   57-58, 125, 155, 240, 260-266, 284, 309, 325, 339-346, 367), and preflight named none. They
+   join its base list. PF.1 adds: preflight with each of them missing fails and names it.
+
+Not changed: the custody overlay play (`pilot-custody-overlay.yml`, W6) keeps its own copy of
+the custody tasks; it writes the same drop-in with `$FBX_TERMS_COMPOSE`.
