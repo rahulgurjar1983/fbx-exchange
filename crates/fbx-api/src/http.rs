@@ -1,6 +1,6 @@
 //! The HTTP API (spec 1 part 2, "Endpoints", "Signing a request", "Limits").
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -17,7 +17,7 @@ use fbx_core::{AccountId, Lots, OrderId, Price, Side};
 use fbx_io::SegmentStore;
 use fbx_journal::{
     Asset, Block, BroadcastResult, CustodyEvent, Generation, Identity, MAX_JSON_INT, MarketLimits,
-    OperatorKey, Position, reject_name,
+    OperatorKey, Position, UtcMicros, reject_name,
 };
 use fbx_server::{Handled, Markets, Request, Writer};
 use hmac::Mac;
@@ -31,7 +31,7 @@ use crate::feed::Feed;
 use crate::keys::{Admission, KeyError, KeyState, Keys, Permissions, Scope};
 use crate::service::{BackupSource, Refusal, Service, ServiceConfig};
 use crate::signing::{self, Headers, SignError};
-use crate::timers::{Change, Changed, Op, TimerError, Timers, Who};
+use crate::timers::{Change, Changed, Op, Timer, TimerError, TimerState, Timers, Who};
 
 const TICK: Duration = fbx_budget::TICK;
 const REQUESTS_PER_TURN: usize = fbx_budget::REQUESTS_PER_TURN;
@@ -1198,6 +1198,8 @@ struct AppState {
     peers: Mutex<Buckets<IpAddr>>,
     keys: Keys,
     timers: Timers,
+    timer_events: mpsc::UnboundedSender<Timer>,
+    timer_progress: watch::Sender<(Duration, u64, u64)>,
     journal: Client,
     generation: String,
     seal_interval_ms: u64,
@@ -1599,11 +1601,15 @@ enum Command {
         request: Request,
         reply: Replier,
     },
-    #[cfg(feature = "test-util")]
     CancelAllHold {
         account: AccountId,
         lapse: u64,
         reply: Replier,
+    },
+    Hold {
+        account: AccountId,
+        lapse: u64,
+        reply: oneshot::Sender<Result<(), Fail>>,
     },
     ReleaseHold {
         account: AccountId,
@@ -2021,6 +2027,9 @@ impl App {
         let mono: Mono = Arc::new(move || ticks.monotonic());
         let walls = Arc::clone(&clock);
         let wall: Wall = Arc::new(move || walls.reading());
+        let timer_clock = Arc::clone(&clock);
+        let (timer_events, timer_rx) = mpsc::unbounded_channel();
+        let (timer_progress, _) = watch::channel((Duration::ZERO, 0, 0));
         let key_clock = MonoClock(Arc::clone(&mono));
         let withdrawal_clock = MonoClock(Arc::clone(&mono));
         let seal_interval_ms =
@@ -2062,6 +2071,8 @@ impl App {
                 peers: Mutex::new(Buckets::default()),
                 keys,
                 timers,
+                timer_events,
+                timer_progress,
                 journal,
                 generation,
                 seal_interval_ms,
@@ -2091,7 +2102,30 @@ impl App {
         app.resume_changes()
             .await
             .map_err(|e| format!("key changes: {e}"))?;
+        let lapses = app.restart_timers(&*timer_clock).await?;
+        tokio::spawn(lapse_timers(
+            Arc::clone(&app.state),
+            timer_clock,
+            timer_rx,
+            lapses,
+        ));
         Ok(app)
+    }
+
+    async fn restart_timers<C: Clock>(&self, clock: &C) -> Result<Lapses, String> {
+        let (wall, _) = clock.reading();
+        let mono = clock.monotonic();
+        let mut lapses = Lapses::default();
+        for timer in self
+            .state
+            .timers
+            .live()
+            .await
+            .map_err(|e| format!("cancel-after timers: {e}"))?
+        {
+            lapses.note(&timer, wall, mono);
+        }
+        Ok(lapses)
     }
 
     /// Starts detached provisioning for a production key.
@@ -2398,6 +2432,15 @@ impl App {
             .map_err(|f| ApiError::from(f).code.to_owned())
     }
 
+    /// The timer task's progress: the monotonic time it last looked at its deadlines, the
+    /// lapses whose cancel-all it has seen taken and recorded, and the cancel-alls it has
+    /// submitted. It only reads.
+    #[cfg(feature = "test-util")]
+    #[must_use]
+    pub fn timer_progress_for_test(&self) -> watch::Receiver<(Duration, u64, u64)> {
+        self.state.timer_progress.subscribe()
+    }
+
     /// The commands waiting in the service task's queue. It only reads.
     #[cfg(feature = "test-util")]
     #[must_use]
@@ -2702,6 +2745,214 @@ async fn walk_once<C: Clock>(
             return Ok((checked, expired));
         }
         from = through;
+    }
+}
+
+/// An armed timer as the timer task watches it: its deadline on both clocks, and both clocks'
+/// readings when the task began to watch it (plan 1zl section 7.1, "Clock").
+#[derive(Debug, Clone, Copy)]
+struct Watched {
+    arm: u64,
+    wall: u64,
+    mono: Duration,
+    armed_wall: u64,
+    armed_mono: Duration,
+}
+
+impl Watched {
+    /// Due when either clock says the deadline has passed, or, while the wall clock is
+    /// trusted, when the two have drifted apart by more than `TIMER_WITNESS_BOUND` since the
+    /// watch began; while it is not trusted, only the monotonic deadline counts.
+    fn due(&self, wall: u64, trusted: bool, mono: Duration) -> bool {
+        if mono >= self.mono {
+            return true;
+        }
+        if !trusted {
+            return false;
+        }
+        if wall >= self.wall {
+            return true;
+        }
+        let by_wall = i128::from(wall).saturating_sub(i128::from(self.armed_wall));
+        let by_mono =
+            i128::try_from(mono.saturating_sub(self.armed_mono).as_micros()).unwrap_or(i128::MAX);
+        by_wall.saturating_sub(by_mono).unsigned_abs() > fbx_budget::TIMER_WITNESS_BOUND.as_micros()
+    }
+}
+
+/// The timer task's state: the armed timers it watches, the lapses whose cancel-all waits to
+/// be submitted (each with the monotonic time it may go), and this second's submissions.
+#[derive(Debug, Default)]
+struct Lapses {
+    watched: BTreeMap<AccountId, Watched>,
+    submits: std::collections::VecDeque<(AccountId, u64, Duration)>,
+    window: Duration,
+    used: u32,
+    held: u64,
+    submitted: u64,
+}
+
+impl Lapses {
+    /// Takes a committed change: an armed timer is watched from now, replacing an older arm;
+    /// any other state ends the watch of an older arm.
+    fn note(&mut self, timer: &Timer, wall: UtcMicros, mono: Duration) {
+        if self
+            .watched
+            .get(&timer.account)
+            .is_some_and(|w| w.arm > timer.arm)
+        {
+            return;
+        }
+        match (timer.state, timer.deadline) {
+            (TimerState::Armed, Some(deadline)) => {
+                let left = Duration::from_micros(deadline.get().saturating_sub(wall.get()));
+                self.watched.insert(
+                    timer.account,
+                    Watched {
+                        arm: timer.arm,
+                        wall: deadline.get(),
+                        mono: mono.saturating_add(left),
+                        armed_wall: wall.get(),
+                        armed_mono: mono,
+                    },
+                );
+            }
+            _ => {
+                self.watched.remove(&timer.account);
+            }
+        }
+    }
+
+    fn next_wake(&self, mono: Duration) -> Duration {
+        let poll = mono.saturating_add(fbx_budget::TIMER_POLL);
+        let submit = self.submits.front().map(|(_, _, at)| {
+            if self.used < fbx_budget::LAPSES_PER_SECOND {
+                *at
+            } else {
+                self.window.saturating_add(Duration::from_secs(1))
+            }
+        });
+        self.watched
+            .values()
+            .map(|w| w.mono)
+            .chain(submit)
+            .fold(poll, Duration::min)
+    }
+}
+
+/// Moves one due timer to `lapsing` and holds its account in the writer. `Ok(None)` if a
+/// change won the compare-and-set; `Err(true)` once the writer or the fence is gone.
+async fn lapse_one(state: &AppState, account: AccountId, arm: u64) -> Result<Option<u64>, bool> {
+    let head = state.journal_head().await.map_err(|_f| true)?;
+    match state.timers.lapse(account, arm, head).await {
+        Ok(Some(timer)) => {
+            state.hold(account, timer.arm).await.map_err(|_f| true)?;
+            Ok(Some(timer.arm))
+        }
+        Ok(None) => Ok(None),
+        Err(TimerError::Stopped) => Err(true),
+        Err(_) => Err(false),
+    }
+}
+
+/// The timer task (plan 1zl section 7.1, "The rule"). It runs beside the service loop of the
+/// process that holds the writer, and ends with it. Each turn it reads both clocks, moves every
+/// due timer to `lapsing` and holds its account, then submits waiting cancel-alls, at most
+/// `LAPSES_PER_SECOND` in a second; each answer, once acknowledged, moves the timer to `held`,
+/// and a refused one is sent again after `TIMER_RETRY`.
+async fn lapse_timers<C: Clock + 'static>(
+    state: Arc<AppState>,
+    clock: Arc<C>,
+    mut events: mpsc::UnboundedReceiver<Timer>,
+    mut lapses: Lapses,
+) {
+    let (done, mut finished) = mpsc::unbounded_channel::<(AccountId, u64, bool)>();
+    let mut ended = state.ended.clone();
+    loop {
+        if ended.borrow().is_some() || state.commands.is_closed() {
+            return;
+        }
+        let (wall, health) = clock.reading();
+        let mono = clock.monotonic();
+        while let Ok(timer) = events.try_recv() {
+            lapses.note(&timer, wall, mono);
+        }
+        while let Ok((account, lapse, taken)) = finished.try_recv() {
+            if taken {
+                lapses.held = lapses.held.saturating_add(1);
+            } else {
+                lapses.submits.push_back((
+                    account,
+                    lapse,
+                    mono.saturating_add(fbx_budget::TIMER_RETRY),
+                ));
+            }
+        }
+        let due: Vec<(AccountId, u64)> = lapses
+            .watched
+            .iter()
+            .filter(|(_, w)| w.due(wall.get(), !health.is_fault(), mono))
+            .map(|(account, w)| (*account, w.arm))
+            .collect();
+        for (account, arm) in due {
+            lapses.watched.remove(&account);
+            match lapse_one(&state, account, arm).await {
+                Ok(Some(lapse)) => lapses.submits.push_back((account, lapse, mono)),
+                Ok(None) => {}
+                Err(true) => return,
+                Err(false) => {
+                    if let Some(w) = lapses.watched.get_mut(&account) {
+                        w.mono = mono;
+                    }
+                }
+            }
+        }
+        if mono.saturating_sub(lapses.window) >= Duration::from_secs(1) {
+            lapses.window = mono;
+            lapses.used = 0;
+        }
+        while lapses.used < fbx_budget::LAPSES_PER_SECOND
+            && lapses.submits.front().is_some_and(|(_, _, at)| *at <= mono)
+        {
+            let Some((account, lapse, _)) = lapses.submits.pop_front() else {
+                break;
+            };
+            lapses.used = lapses.used.saturating_add(1);
+            lapses.submitted = lapses.submitted.saturating_add(1);
+            let (state, done) = (Arc::clone(&state), done.clone());
+            tokio::spawn(async move {
+                let taken = match state.cancel_all_hold(account, lapse).await {
+                    Ok(answer) => state
+                        .timers
+                        .mark_held(account, lapse, answer.watermark, false)
+                        .await
+                        .is_ok(),
+                    Err(_) => false,
+                };
+                let _ = done.send((account, lapse, taken));
+            });
+        }
+        state
+            .timer_progress
+            .send_replace((mono, lapses.held, lapses.submitted));
+        let next = lapses.next_wake(mono);
+        tokio::select! {
+            biased;
+            _ = ended.changed() => {}
+            event = events.recv() => match event {
+                Some(timer) => lapses.note(&timer, clock.reading().0, clock.monotonic()),
+                None => return,
+            },
+            Some((account, lapse, taken)) = finished.recv() => {
+                if taken {
+                    lapses.held = lapses.held.saturating_add(1);
+                } else {
+                    let at = clock.monotonic().saturating_add(fbx_budget::TIMER_RETRY);
+                    lapses.submits.push_back((account, lapse, at));
+                }
+            }
+            () = clock.wake_at(next) => {}
+        }
     }
 }
 
@@ -3209,7 +3460,6 @@ async fn dispatch<C: Clock + 'static, F: Feed>(
             let handled = service.handle(request).await;
             queued_write(service, handled, reply, pending, cause);
         }
-        #[cfg(feature = "test-util")]
         Command::CancelAllHold {
             account,
             lapse,
@@ -3217,6 +3467,13 @@ async fn dispatch<C: Clock + 'static, F: Feed>(
         } => {
             let handled = service.cancel_all_hold(account, lapse).await;
             queued_write(service, handled, reply, pending, cause);
+        }
+        Command::Hold {
+            account,
+            lapse,
+            reply,
+        } => {
+            let _ = reply.send(service.hold(account, lapse).map_err(Fail::Refused));
         }
         Command::ReleaseHold {
             account,
@@ -4282,12 +4539,12 @@ impl Command {
                 let _ = reply.send(Err("the writer has stopped".to_owned()));
                 return;
             }
+            Self::Hold { reply, .. } => return drop(reply.send(Err(Fail::Stopped))),
             Self::ReleaseHold { reply, .. } => return drop(reply.send(Err(Fail::Stopped))),
-            #[cfg(feature = "test-util")]
-            Self::CancelAllHold { reply, .. } => reply,
             Self::CancelWithdrawal { reply, .. }
             | Self::Withdrawal { reply, .. }
             | Self::Write { reply, .. }
+            | Self::CancelAllHold { reply, .. }
             | Self::Read { reply, .. } => reply,
         };
         let _ = reply.send(outcome);
@@ -4834,7 +5091,6 @@ impl AppState {
             .await
     }
 
-    #[cfg(feature = "test-util")]
     async fn cancel_all_hold(&self, account: AccountId, lapse: u64) -> Result<Answer, Fail> {
         self.send(
             |reply| Command::CancelAllHold {
@@ -4845,6 +5101,28 @@ impl AppState {
             Fail::Pending,
         )
         .await
+    }
+
+    async fn journal_head(&self) -> Result<Position, Fail> {
+        let (reply, answer) = oneshot::channel();
+        self.commands
+            .send(Command::JournalHead { reply })
+            .await
+            .map_err(|_e| Fail::Stopped)?;
+        answer.await.map_err(|_e| Fail::Stopped)
+    }
+
+    async fn hold(&self, account: AccountId, lapse: u64) -> Result<(), Fail> {
+        let (reply, answer) = oneshot::channel();
+        self.commands
+            .send(Command::Hold {
+                account,
+                lapse,
+                reply,
+            })
+            .await
+            .map_err(|_e| Fail::Stopped)?;
+        answer.await.map_err(|_e| Fail::Stopped)?
     }
 
     async fn release_hold(&self, account: AccountId, arm: u64) -> Result<bool, Fail> {
@@ -6411,7 +6689,10 @@ async fn cancel_after(
         Err(_elapsed) => return st.error(ApiError::unavailable("the key store is unavailable")),
     };
     let (answer, release) = match changed {
-        Changed::New { timer, released } => (timer.json(), released.then_some(timer.arm)),
+        Changed::New { timer, released } => {
+            let _ = st.timer_events.send(timer);
+            (timer.json(), released.then_some(timer.arm))
+        }
         Changed::Repeat { answer, timer } => (answer, (!timer.state.bars()).then_some(timer.arm)),
     };
     if let Some(arm) = release

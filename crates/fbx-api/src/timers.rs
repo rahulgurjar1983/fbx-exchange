@@ -450,6 +450,121 @@ impl Timers {
         })
     }
 
+    /// Moves the account's timer from `armed` at `arm` to `lapsing`, by compare-and-set
+    /// (plan 1zl section 7.1, "The rule", items 1 and 2): the arm number rises and becomes the
+    /// lapse's id, and `head` is kept as the fence the recovery reads the journal from. `None`
+    /// if a change committed first, so the lapse lost.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error or a moved fence.
+    pub async fn lapse(
+        &self,
+        account: AccountId,
+        arm: u64,
+        head: Position,
+    ) -> Result<Option<Timer>, TimerError> {
+        let id = account_bytes(account);
+        let mut client = self.client.lock().await;
+        let tx = client.transaction().await?;
+        let before = Self::locked(&tx, account).await?;
+        if before.state != TimerState::Armed || before.arm != arm {
+            self.finish(tx).await?;
+            return Ok(None);
+        }
+        let lapse = arm
+            .checked_add(1)
+            .ok_or_else(|| TimerError::Other("the arm number is at its end".into()))?;
+        let generation = head.generation().get().to_be_bytes();
+        let seq = bigint(head.seq())?;
+        tx.execute(
+            "UPDATE cancel_after SET arm = $2, state = 'lapsing', lapse = $2, epoch = $3, \
+             fence_generation = $4, fence_seq = $5, cancel_generation = NULL, cancel_seq = NULL \
+             WHERE account = $1",
+            &[
+                &id.as_slice(),
+                &bigint(lapse)?,
+                &self.epoch(),
+                &generation.as_slice(),
+                &seq,
+            ],
+        )
+        .await?;
+        tx.execute(
+            "INSERT INTO cancel_after_event (account, how, arm, lapse, deadline, fence_generation, \
+             fence_seq) VALUES ($1, 'lapse', $2, $2, $3, $4, $5)",
+            &[
+                &id.as_slice(),
+                &bigint(lapse)?,
+                &before.deadline.map(|d| bigint(d.get())).transpose()?,
+                &generation.as_slice(),
+                &seq,
+            ],
+        )
+        .await?;
+        self.finish(tx).await?;
+        Ok(Some(Timer {
+            arm: lapse,
+            state: TimerState::Lapsing,
+            lapse: Some(lapse),
+            fence: Some(head),
+            epoch: self.epoch(),
+            cancel: None,
+            ..before
+        }))
+    }
+
+    /// Records that the lapse `lapse` of the account has its cancel-all at `cancel`: the timer
+    /// moves from `lapsing` to `held`, and the event names how, `submit` for one the timer
+    /// task sent, `adopt` for one a recovery found. `false` if the timer is no longer lapsing
+    /// for that lapse.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error or a moved fence.
+    pub async fn mark_held(
+        &self,
+        account: AccountId,
+        lapse: u64,
+        cancel: Position,
+        adopted: bool,
+    ) -> Result<bool, TimerError> {
+        let id = account_bytes(account);
+        let generation = cancel.generation().get().to_be_bytes();
+        let seq = bigint(cancel.seq())?;
+        let mut client = self.client.lock().await;
+        let tx = client.transaction().await?;
+        let changed = tx
+            .execute(
+                "UPDATE cancel_after SET state = 'held', cancel_generation = $3, cancel_seq = $4 \
+                 WHERE account = $1 AND state = 'lapsing' AND lapse = $2",
+                &[
+                    &id.as_slice(),
+                    &bigint(lapse)?,
+                    &generation.as_slice(),
+                    &seq,
+                ],
+            )
+            .await?
+            == 1;
+        if changed {
+            tx.execute(
+                "INSERT INTO cancel_after_event (account, how, arm, lapse, cancel_generation, \
+                 cancel_seq) VALUES ($1, $2, $3, $3, $4, $5)",
+                &[
+                    &id.as_slice(),
+                    &if adopted { "adopt" } else { "submit" },
+                    &bigint(lapse)?,
+                    &generation.as_slice(),
+                    &seq,
+                ],
+            )
+            .await?;
+        }
+        self.finish(tx).await?;
+        Ok(changed)
+    }
+
     async fn record(
         tx: &Transaction<'_>,
         after: &Timer,
