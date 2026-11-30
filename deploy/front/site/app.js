@@ -40,8 +40,8 @@
   const TOTP_ISSUER = "FBX";
   const PASSWORD_CHANGED = "your password is changed; your other signed-in sessions stay signed in";
   const PASSWORDS_DIFFER = "The two new passwords are not the same; type the same new password twice.";
-  const PASSWORD_CHANGED_BUT = "your password is changed, but Trading could not open: ";
-  const PASSWORD_UNKNOWN = "The answer was lost, so the change may have gone through. When you next sign in, try the new password first, then the old one.";
+  const PASSWORD_CHANGED_BUT = "your password is changed, but ";
+  const PASSWORD_UNKNOWN = "The answer could not be read, so the change may have gone through. When you next sign in, try the new password first, then the old one.";
   const PASSWORD_REFRESH = "To change your password, sign in again: a password change needs a sign-in from the last few minutes.";
   const UNAVAILABLE = {
     records_unavailable: "trading paused: records unavailable",
@@ -614,18 +614,14 @@
   async function enterTrading() {
     stop();
     try {
-      if (!(await readSession())) return false;
+      if (!(await readSession())) return;
       const m = await startRead("/v1/markets");
-      if (m.status !== 200) {
-        say(errorText(m));
-        return false;
-      }
+      if (m.status !== 200) return say(errorText(m));
       s.market = m.data;
       s.sealMs = Number(m.data.seal_interval_ms) || 1000;
       s.interval = Math.max(1000, s.sealMs);
     } catch (e) {
-      unreachable();
-      return false;
+      return unreachable();
     }
     s.cursor = s.opened;
     renderTrading();
@@ -634,7 +630,6 @@
     await readKeys(true);
     schedule();
     startFunds();
-    return true;
   }
 
   function stop() {
@@ -726,6 +721,7 @@
 
   async function changePassword() {
     showAlert([]);
+    say("");
     const password = value("new-password");
     if (password !== value("new-password-again")) return showAlert([PASSWORDS_DIFFER]);
     try {
@@ -745,16 +741,19 @@
       }
       if (r.status === 200 && r.data && r.data.state === "success") {
         clearPasswords();
-        if (await enterTrading()) say(PASSWORD_CHANGED);
-        else say(PASSWORD_CHANGED_BUT + statusLine.textContent);
+        await enterTrading();
+        const failed = statusLine.textContent;
+        say(failed ? PASSWORD_CHANGED_BUT + failed : PASSWORD_CHANGED);
         return;
       }
-      if (r.status === 400) return showAlert(messages(r.data));
+      if (r.status === 400 && r.data && r.data.ui) return showAlert(messages(r.data));
       if (r.status === 401) return sessionEnded();
       if (refreshRequired(r)) return leave(PASSWORD_REFRESH);
       if (r.status === 403 && r.data && r.data.code === "aal" && uuid(r.data.flow)) return showTotpLogin(r.data.flow);
       if (r.status === 429) return showAlert([errorText(r)]);
-      unreachable();
+      if (r.status === 410) return unreachable();
+      clearPasswords();
+      showAlert([PASSWORD_UNKNOWN]);
     } catch (e) {
       unreachable();
     }
