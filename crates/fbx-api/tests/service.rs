@@ -11,8 +11,8 @@ use aws_sdk_s3::types::{
     ObjectLockRule,
 };
 use fbx_api::{
-    Clock, ClockHealth, CustodyError, Feed, FixedFeed, ManualClock, Quote, Refusal, Service,
-    ServiceConfig, SystemClock,
+    Clock, ClockHealth, CustodyError, Feed, FixedFeed, Lapsed, ManualClock, Quote, Refusal,
+    Service, ServiceConfig, SystemClock,
 };
 use fbx_core::engine::{Place, Reply, TimeInForce};
 use fbx_core::{AccountId, Lots, OrderId, Price, Side};
@@ -2896,4 +2896,138 @@ async fn a_step_renews_the_writers_lease() {
         )]
         tokio::time::sleep(fbx_budget::TICK).await;
     }
+}
+
+fn deadline_in(r: &Run, by: Duration) -> (UtcMicros, Duration) {
+    let micros = u64::try_from(by.as_micros()).expect("micros");
+    (
+        UtcMicros::new(r.clock.now_utc().get() + micros),
+        r.clock.monotonic() + by,
+    )
+}
+
+fn cancel_alls(bodies: &[Body]) -> usize {
+    bodies
+        .iter()
+        .filter(|b| matches!(b, Body::CancelAll { .. }))
+        .count()
+}
+
+#[tokio::test]
+async fn a_place_or_modify_at_a_reading_past_its_deadline_is_refused_held_with_no_step_between_and_the_next_step_cancels_once()
+ {
+    let w = world(true).await;
+    let mut r = run(&w, T0 + SECOND).await;
+    two_accounts(&mut r).await;
+    let Ok(Reply::Accepted { order }) = r.handle(place(A, 1, Side::Buy, 9_900_000, 1)).await else {
+        panic!("a resting buy");
+    };
+    let (wall, mono) = deadline_in(&r, Duration::from_secs(5));
+    r.service.arm_timer(A, 1, wall, mono);
+    r.clock.advance(Duration::from_millis(4_999));
+    assert!(
+        matches!(
+            r.handle(place(A, 2, Side::Buy, 9_900_000, 1)).await,
+            Ok(Reply::Accepted { .. })
+        ),
+        "a reading before the deadline takes a place"
+    );
+    r.clock.advance(Duration::from_millis(1));
+    assert_eq!(
+        r.handle(place(A, 3, Side::Buy, 9_900_000, 1)).await,
+        Err(Refusal::Typed(Reason::Held)),
+        "the reading at the deadline refuses, with no step since"
+    );
+    assert_eq!(
+        r.handle(Request::Modify {
+            account: A,
+            order,
+            price: Price::new(9_800_000),
+            lots: Lots::new(1),
+            expected: Lots::new(1),
+        })
+        .await,
+        Err(Refusal::Typed(Reason::Held))
+    );
+    assert!(
+        matches!(
+            r.handle(place(B, 1, Side::Buy, 9_900_000, 1)).await,
+            Ok(Reply::Accepted { .. })
+        ),
+        "another account is not held"
+    );
+    assert_eq!(cancel_alls(&r.bodies().await), 0, "no step yet");
+    r.advance(Duration::from_millis(300)).await;
+    assert_eq!(
+        cancel_alls(&r.bodies().await),
+        1,
+        "the first step cancels, and only once"
+    );
+    let notes: Vec<Lapsed> = r
+        .service
+        .take_lapsed()
+        .into_iter()
+        .filter(|n| !matches!(n, Lapsed::Stepped { .. }))
+        .collect();
+    assert!(
+        matches!(
+            notes.as_slice(),
+            [
+                Lapsed::Fired {
+                    account: A,
+                    arm: 1,
+                    ..
+                },
+                Lapsed::Cancelled {
+                    account: A,
+                    arm: 1,
+                    ..
+                }
+            ]
+        ),
+        "{notes:?}"
+    );
+    assert_eq!(
+        r.handle(place(A, 4, Side::Buy, 9_900_000, 1)).await,
+        Err(Refusal::Typed(Reason::Held)),
+        "still held after its cancel-all"
+    );
+}
+
+#[tokio::test]
+async fn arms_and_disarms_reaching_the_service_out_of_order_keep_the_newest() {
+    let w = world(true).await;
+    let mut r = run(&w, T0 + SECOND).await;
+    two_accounts(&mut r).await;
+    let (late_wall, late_mono) = deadline_in(&r, Duration::from_secs(30));
+    let (soon_wall, soon_mono) = deadline_in(&r, Duration::from_secs(5));
+    r.service.arm_timer(A, 2, late_wall, late_mono);
+    r.service.arm_timer(A, 1, soon_wall, soon_mono);
+    r.service.arm_timer(A, 2, soon_wall, soon_mono);
+    r.service.disarm_timer(B, 3);
+    r.service.arm_timer(B, 2, soon_wall, soon_mono);
+    r.advance(Duration::from_secs(6)).await;
+    for account in [A, B] {
+        assert!(
+            matches!(
+                r.handle(place(account, 1, Side::Buy, 9_900_000, 1)).await,
+                Ok(Reply::Accepted { .. })
+            ),
+            "{account:?}: an older or equal arm changes nothing"
+        );
+    }
+    r.advance(Duration::from_secs(25)).await;
+    assert_eq!(
+        r.handle(place(A, 2, Side::Buy, 9_900_000, 1)).await,
+        Err(Refusal::Typed(Reason::Held)),
+        "the newest arm's deadline fires"
+    );
+    assert!(
+        matches!(
+            r.handle(place(B, 2, Side::Buy, 9_900_000, 1)).await,
+            Ok(Reply::Accepted { .. })
+        ),
+        "the disarm stays"
+    );
+    assert_eq!(cancel_alls(&r.bodies().await), 1);
 }
