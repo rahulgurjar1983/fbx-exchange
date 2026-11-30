@@ -1289,6 +1289,26 @@ def price_hints(run, page):
         expect(open_rows(page, left)).to_have_count(1)
     settled(page)
 
+    start = len(run.requests)
+    page.reload()
+    heading(page, "Trading")
+    deadline = time.monotonic() + 30
+    while True:
+        sent = run.requests[start:]
+        loads = [i for i, r in enumerate(sent) if r.resource_type == "document"]
+        after = [r.url.removeprefix(BASE) for r in sent[loads[-1] + 1:]] if loads else []
+        history = next((i for i, u in enumerate(after) if u.startswith("/v1/history")), None)
+        if history is not None:
+            break
+        if time.monotonic() > deadline:
+            fail(f"after a reload the page read no history within 30 s: {after}")
+        page.wait_for_timeout(100)
+    reads = after[:history].count("/v1/markets")
+    if reads != 1:
+        fail(f"a page start read /v1/markets {reads} times before its first history read, not once: {after[:history + 1]}")
+    settled(page)
+    passed(f"P18 a_page_start_reads_markets_once: after a reload the start reads /v1/markets once, shared by the market line and the price panel: {after[:history + 1]}")
+
 
 def csrf(run, page):
     token = session(page)["csrf"]
