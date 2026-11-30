@@ -2566,6 +2566,23 @@ type Band = (
     fbx_core::Collar,
 );
 
+/// What the loop publishes after each turn beside the service: whether the writer is behind
+/// (`resuming`) and the price band (`/v1/markets`).
+fn publish_turn<C: Clock + 'static, F: Feed>(service: &Service<C, F>, out: &Outlets) {
+    out.resuming.send_if_modified(|was| {
+        let now = service.behind();
+        let changed = *was != now;
+        *was = now;
+        changed
+    });
+    let band = band_of(service);
+    out.band.send_if_modified(|b| {
+        let changed = *b != band;
+        *b = band;
+        changed
+    });
+}
+
 fn band_of<C: Clock + 'static, F: Feed>(service: &Service<C, F>) -> Band {
     (
         service.public_reference_at(),
@@ -2768,18 +2785,7 @@ async fn run<C: Clock + 'static, F: Feed>(
             .await;
         }
         publish_service(&service, &out.mono, &out.beat, &out.markets);
-        out.resuming.send_if_modified(|was| {
-            let now = service.behind();
-            let changed = *was != now;
-            *was = now;
-            changed
-        });
-        let band = band_of(&service);
-        out.band.send_if_modified(|b| {
-            let changed = *b != band;
-            *b = band;
-            changed
-        });
+        publish_turn(&service, &out);
         stopped = stopped || service.writer().is_stopped();
         if stopped {
             fail_and_gate(&mut pending, &out.gate, true);
