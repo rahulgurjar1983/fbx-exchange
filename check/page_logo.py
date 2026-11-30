@@ -161,6 +161,10 @@ def subpaths(d):
     return out
 
 
+def area(ring):
+    return sum(x1 * y2 - x2 * y1 for (x1, y1), (x2, y2) in zip(ring, ring[1:] + ring[:1])) / 2
+
+
 def inside(point, ring):
     x, y = point
     hit = False
@@ -204,6 +208,8 @@ def geometry(name, root, has_x):
     upright = (abs(a[0] - c[0]) < EPS or abs(a[1] - c[1]) < EPS) and (abs(b[0] - d[0]) < EPS or abs(b[1] - d[1]) < EPS)
     if not upright or abs(diagonals[0] - diagonals[1]) > EPS or min(diagonals) < DIAMOND_MIN - EPS:
         bad.append(f"{name}: the cut-out is not a square turned 45 degrees with diagonals of at least {DIAMOND_MIN} ({diagonals})")
+    if area(outer) * area(hole) >= 0:
+        bad.append(f"{name}: the cut-out is wound the same way as the x, so it fills in")
     if not all(inside(p, outer) for p in hole):
         bad.append(f"{name}: the cut-out does not lie inside the x")
     ys = [p[1] for p in outer]

@@ -2801,7 +2801,9 @@ def main():
     if small or (not TICKS and not os.environ.get("FBX_FUNDS_CHECK")):
         t.failed.append("V2b checkbox_target_is_at_least_24px")
         print(f"FAIL: V2b checkbox_target_is_at_least_24px: the withdrawal tick measured {small or 'never'}", flush=True)
-    elif TICKS:
+    elif not TICKS:
+        print("NOT RUN: V2b checkbox_target_is_at_least_24px: no picked check reached the withdrawal confirmation", flush=True)
+    else:
         print(f"PASS: V2b checkbox_target_is_at_least_24px: the withdrawal tick was at least {b.TARGET_MIN_PX} px each way in all {len(TICKS)} confirmations", flush=True)
     if t.failed:
         b.fail(f"{len(t.failed)} funds checks failed: {', '.join(t.failed)}")

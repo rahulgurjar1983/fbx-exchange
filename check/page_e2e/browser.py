@@ -148,16 +148,16 @@ PRINT_INK = "rgb(0, 0, 0)"
 PRINT_PAPER = "rgb(255, 255, 255)"
 HEADER_CAPS_PX = (20, 24)
 LOGO_DRAW = """
-async ([href, cap, boxes]) => {
+async ([href, cap, boxes, w, h]) => {
   const img = new Image();
   img.src = href;
   await img.decode();
   const s = cap / 24;
   const c = document.createElement("canvas");
-  c.width = Math.ceil(img.width * s) + 1;
-  c.height = Math.ceil(img.height * s) + 1;
+  c.width = Math.ceil(w * s) + 1;
+  c.height = Math.ceil(h * s) + 1;
   const x = c.getContext("2d");
-  x.drawImage(img, 0, 0, img.width * s, img.height * s);
+  x.drawImage(img, 0, 0, w * s, h * s);
   const d = x.getImageData(0, 0, c.width, c.height).data;
   return boxes.map(([x0, y0, x1, y1]) => {
     let lo = 255, hi = 0;
@@ -1517,7 +1517,8 @@ def logo_at_header_size(run):
         r = (max(corners[0::2]) - min(corners[0::2])) / 4
         boxes = [[sx + sw, uy, ux, uy + uh], [cx - r, cy - r, cx + r, cy + r], [sx + sw / 4, sh / 4, sx + 3 * sw / 4, 3 * sh / 4]]
         for cap in HEADER_CAPS_PX:
-            (gap_lo, _), (hole_lo, _), (_, stem_hi) = page.evaluate(LOGO_DRAW, [BASE + "/logo.svg", cap, boxes])
+            w, h = (float(v) for v in re.search(r'viewBox="0 0 ([0-9.]+) ([0-9.]+)"', svg).groups())
+            (gap_lo, _), (hole_lo, _), (_, stem_hi) = page.evaluate(LOGO_DRAW, [BASE + "/logo.svg", cap, boxes, w, h])
             if gap_lo >= 128 or hole_lo >= 128 or stem_hi != 255:
                 found.append(f"at a {cap} px cap the gap's lightest alpha is {gap_lo}, the cut-out's {hole_lo}, the stem's fullest {stem_hi}")
     run.close(ctx)

@@ -41,7 +41,8 @@ COLOUR_WORDS = {"var", "solid", "dashed", "dotted", "double", "none", "transpare
 SYSTEM_COLOURS = {"canvas", "canvastext", "linktext", "visitedtext", "activetext", "buttonface", "buttontext",
                   "buttonborder", "field", "fieldtext", "highlight", "highlighttext", "graytext", "mark", "marktext"}
 JS_LITERAL = re.compile(r"""["'`](#[0-9a-fA-F]{6}|#[0-9a-fA-F]{3}|(?:rgba?|hsla?)\([^"'`]*\))["'`]""")
-JS_STYLE = re.compile(r"""\.style\b|cssText|setAttribute\(\s*["']style["']|["']?\bstyle["']?\s*:""")
+JS_STYLE = re.compile(r"""\.style\b|\[\s*["']style["']\s*\]|cssText|setAttribute\(\s*["']style["']|["']?\bstyle["']?\s*:|"""
+                      r"""innerHTML|outerHTML|insertAdjacentHTML|createElement\(\s*["']style["']|insertRule|adoptedStyleSheets|CSSStyleSheet""")
 HTML_STYLE = re.compile(r"""<style\b|\sstyle\s*=""", re.I)
 
 
@@ -223,7 +224,7 @@ def literals(found):
                     bad.append(f"{where}: {prop}: {value} takes its colour from {others}, not a --color- token")
                 rest = re.sub(r"var\(--[a-z0-9-]+\)", " ", value.lower())
                 words = set(re.findall(r"[a-z][a-z-]*", rest)) - COLOUR_WORDS
-                if any("forced-colors" in c for c in context):
+                if "@media (forced-colors: active)" in context:
                     words -= SYSTEM_COLOURS
                 if words:
                     bad.append(f"{where}: {prop}: {value} names a colour {sorted(words)}; use a --color- token")
