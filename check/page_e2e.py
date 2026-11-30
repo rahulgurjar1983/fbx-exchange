@@ -292,7 +292,7 @@ def privileged_seconds():
     return int(number) * (60 if unit == "m" else 1)
 
 
-def main_page(only=None):
+def main_page(stage=None, only=None):
     codes = refusal_codes()
     chosen = ["-e", f"FBX_PAGE_ONLY={only}"] if only else []
     project = f"fbx-page-{os.getpid()}"
@@ -323,7 +323,7 @@ def main_page(only=None):
             private(fixture / "seller.json", line)
             r = compose(project, env, "run", "--rm", "--no-deps", "-T", "-e", f"FBX_REFUSAL_CODES={json.dumps(codes)}",
                         "-e", f"FBX_PRIVILEGED_SESSION_S={privileged_seconds()}", *chosen,
-                        "page-test", check=False, timeout=1800, capture=False)
+                        "-e", f"FBX_PAGE_STAGE={stage or ''}", "page-test", check=False, timeout=1800, capture=False)
             rc = r.returncode
             if rc != 0:
                 logs = compose(project, env, "logs", "--no-color", "--tail", "40", "exchange", "front", check=False).stdout
@@ -351,7 +351,10 @@ if __name__ == "__main__":
         main()
     elif sys.argv[1:] == ["password-check"]:
         tools()
-        main_page("password")
+        main_page(only="password")
+    elif sys.argv[1:] == ["order-check"]:
+        tools()
+        main_page("order")
     elif sys.argv[1:] == ["invite-check"]:
         tools()
         invited_page()
@@ -359,4 +362,4 @@ if __name__ == "__main__":
         tools()
         funds_page(sys.argv[2], int(sys.argv[3]))
     else:
-        fail("usage: page_e2e.py [password-check | invite-check | funds-check NAME REPEAT]")
+        fail("usage: page_e2e.py [order-check | password-check | invite-check | funds-check NAME REPEAT]")

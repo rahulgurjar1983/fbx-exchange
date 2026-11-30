@@ -101,7 +101,16 @@ are requested with `Accept: application/json` and submitted as JSON, with the fl
      one price; when resting orders fill, a buyer pays up to their limit, so treat your limit as
      the price you will pay" (spec 1 rule 9), and "arriving first in a batch earns no better
      price; speed still matters for getting in before the seal and for reacting to outside
-     prices" (spec 1, the claim we test).
+     prices" (spec 1, the claim we test). Beside it, a price panel (plan 1zj section 5): the
+     reference price and its time "as last published", or "none published"; for the chosen side
+     the lowest sell or highest buy price accepted at the last published reference, from
+     `/v1/markets` `accepted`, never a band the page computes; the available balance of the asset
+     the order spends and the largest size every market limit allows at the typed price; and a
+     note when a buy is below every sell the band accepts, or a sell above every buy. Before
+     sending, a price outside the limits or `accepted`, a value over the limit or a size over the
+     available balance, read under `BALANCE_FRESH_MS` ago, shows "not sent yet: " with the
+     refusal's sentence and a "Send anyway" button that sends the order unchanged; the server
+     stays the authority.
    - **Client order ids.** Each order the user submits gets a new `client_id`: a random integer
      from 1 to 2^53 − 1 from `crypto.getRandomValues`, kept in memory with the order's fields until
      its outcome is known. A retry of that order sends the same id and the same fields. A repeated
@@ -144,7 +153,10 @@ are requested with `Accept: application/json` and submitted as JSON, with the fl
      is refused before any record. If the token read or the retried write loses its answer, the
      write is "outcome unknown" under Lost answers, never sent again blind.
    - 409 rejects: each engine reject name has a sentence (for example `funds` "not enough
-     balance", `collar` "the price is too far from the reference", `self_trade`, `too_large`),
+     balance", `collar` "the price is too far from the reference", `self_trade`, `too_large`;
+     on the order form `collar` and `funds` add the edge, as "; the lowest sell price accepted
+     at the last published reference is 90000.00 USDT" or "; you can sell at most 0.1001 BTC by
+     your last balance read", plan 1zj),
      and so does each typed refusal reason (`fbx_server::Reason`, as `crates/fbx-api/src/http.rs`
      names it in `From<Refusal> for ApiError`), on the order form, in the history and on the
      funds form. A code the page has no sentence for is shown as a plain sentence that the
