@@ -2823,7 +2823,13 @@ impl Lapses {
         }
     }
 
-    fn next_wake(&self, mono: Duration) -> Duration {
+    /// When the task must look again: at its next poll, deadline or submission, or `None`
+    /// while it watches no timer and has nothing to submit, so an idle task never wakes on the
+    /// clock.
+    fn next_wake(&self, mono: Duration) -> Option<Duration> {
+        if self.watched.is_empty() && self.submits.is_empty() {
+            return None;
+        }
         let poll = mono.saturating_add(fbx_budget::TIMER_POLL);
         let submit = self.submits.front().map(|(_, _, at)| {
             if self.used < fbx_budget::LAPSES_PER_SECOND {
@@ -2832,11 +2838,13 @@ impl Lapses {
                 self.window.saturating_add(fbx_budget::LAPSE_WINDOW)
             }
         });
-        self.watched
-            .values()
-            .map(|w| w.mono)
-            .chain(submit)
-            .fold(poll, Duration::min)
+        Some(
+            self.watched
+                .values()
+                .map(|w| w.mono)
+                .chain(submit)
+                .fold(poll, Duration::min),
+        )
     }
 }
 
@@ -2951,7 +2959,12 @@ async fn lapse_timers<C: Clock + 'static>(
                     lapses.submits.push_back((account, lapse, at));
                 }
             }
-            () = clock.wake_at(next) => {}
+            () = async {
+                match next {
+                    Some(at) => clock.wake_at(at).await,
+                    None => std::future::pending().await,
+                }
+            } => {}
         }
     }
 }
