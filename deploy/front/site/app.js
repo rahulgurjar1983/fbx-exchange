@@ -20,6 +20,7 @@
     changed_by_fill: "a fill changed the order first",
     faucet_used: "the faucet was already claimed today",
     faucet_empty: "The faucet is empty; ask the operator.",
+    faucet_closed: "The faucet is closed on this exchange; ask the operator for test funds.",
     outcome_pending: "a batch outcome is pending; try again in a moment",
     price_range: "the price is outside the market's allowed range",
     value_too_large: "the order's value (price times size) is above the market's limit",
@@ -106,6 +107,7 @@
     rail_closing: "This withdrawal route is closing.",
     state: "Too late: the withdrawal is already being sent.",
     withdrawal: "There is no such withdrawal.",
+    faucet_closed: "The faucet is closed on this exchange; test funds come from the operator.",
   };
   const FUNDS_REFUSED = "The exchange refused this request.";
   const BECH32 = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";

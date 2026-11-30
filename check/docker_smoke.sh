@@ -13,7 +13,7 @@ work="$(mktemp -d)"
 project="fbx-smoke-$(openssl rand -hex 4)"
 compose=(docker compose -p "$project" -f "$root/deploy/compose.yaml" -f "$root/check/smoke.compose.yaml")
 export FBX_SECRETS="$work/secrets" FBX_ENVIRONMENT=local FBX_PORT="" FBX_TAG="$project"
-export FBX_RETENTION_DAYS=1 FBX_SEAL_INTERVAL_MS=1000 FBX_SMOKE_CHRONYC="$root/check/fixtures/trusted-chronyc"
+export FBX_RETENTION_DAYS=1 FBX_ARCHIVE_EXPIRY_DAYS=2 FBX_SEAL_INTERVAL_MS=1000 FBX_SMOKE_CHRONYC="$root/check/fixtures/trusted-chronyc"
 FBX_UID="$(id -u)" FBX_GID="$(id -g)"
 export FBX_UID FBX_GID
 
@@ -154,6 +154,8 @@ grep -q '^FBX_KEYS_URL=postgres://fbx_keys:' <<<"$exchange_env" \
   || { echo "FAIL: the exchange does not reach its key store as fbx_keys" >&2; exit 1; }
 grep -q '^FBX_JOURNAL_URL=postgres://fbx_writer:' <<<"$exchange_env" \
   || { echo "FAIL: the exchange does not reach its journal as fbx_writer" >&2; exit 1; }
+grep -qx "FBX_ARCHIVE_EXPIRY_DAYS=$FBX_ARCHIVE_EXPIRY_DAYS" <<<"$exchange_env" \
+  || { echo "FAIL: the exchange does not get FBX_ARCHIVE_EXPIRY_DAYS=$FBX_ARCHIVE_EXPIRY_DAYS from the stack" >&2; exit 1; }
 hardened="$FBX_UID:$FBX_GID [ALL] [] true [no-new-privileges:true]"
 for service in exchange install; do
   id_="$(timeout 30 "${compose[@]}" ps -a -q "$service")"

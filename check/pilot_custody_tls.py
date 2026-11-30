@@ -176,7 +176,8 @@ class Exchange:
                                    "FBX_RETENTION_DAYS": "1", "FBX_ENVIRONMENT": "certification"}, timeout=120)
         self.env = {**s3, "FBX_JOURNAL_URL": f"{scheme}://{self.role}:{password}@{host}/{self.journal_db}",
                     "FBX_KEYS_URL": f"{prefix}/{self.keys_db}", "FBX_MASTER_KEY_FILE": str(self.dir / "master.key"),
-                    "FBX_BUCKET": bucket, "FBX_ENVIRONMENT": "certification", "FBX_RETENTION_DAYS": "1", "FBX_LISTEN": "127.0.0.1:0",
+                    "FBX_BUCKET": bucket, "FBX_ENVIRONMENT": "certification", "FBX_RETENTION_DAYS": "1", "FBX_ARCHIVE_EXPIRY_DAYS": "2",
+                    "FBX_LISTEN": "127.0.0.1:0",
                     "FBX_SEAL_INTERVAL_MS": "1000", "FBX_BACKUP_POSITION": "primary", "FBX_FEED_URL": feed_url,
                     "FBX_FEED_CA": str(feed_ca), "FBX_CHRONYC": str(CHRONYC),
                     "FBX_CUSTODY_LISTEN": "127.0.0.1:0", "FBX_OPERATOR_LISTEN": "127.0.0.1:0",

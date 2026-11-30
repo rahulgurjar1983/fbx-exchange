@@ -130,6 +130,7 @@
           FBX_GID={{ fbx_user.group }}
           FBX_SEAL_INTERVAL_MS=60000
           FBX_RETENTION_DAYS=1
+          FBX_ARCHIVE_EXPIRY_DAYS=2
           FBX_EXCHANGE_IMAGE={{ images['fbx-exchange'] }}
           FBX_MINIO_IMAGE={{ images['fbx-minio'] }}
           FBX_CHRONY_IMAGE={{ images['fbx-chrony'] }}

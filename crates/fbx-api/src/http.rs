@@ -14,6 +14,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use fbx_core::engine::{EngineConfig, Place, QueuedRequest, Reply, TimeInForce};
 use fbx_core::{AccountId, Lots, OrderId, Price, Side};
+use fbx_io::SegmentStore;
 use fbx_journal::{
     Asset, Block, BroadcastResult, CustodyEvent, Generation, Identity, MAX_JSON_INT, MarketLimits,
     OperatorKey, Position, reject_name,
@@ -1541,6 +1542,13 @@ enum Command {
     VerifiedRunPosition {
         reply: oneshot::Sender<Result<crate::BackupPosition, crate::CustodyError>>,
     },
+    WalkUpto {
+        reply: oneshot::Sender<Result<Option<fbx_journal::Checkpoint>, String>>,
+    },
+    NoteWalk {
+        page: fbx_io::WalkPage,
+        reply: oneshot::Sender<Result<(), Walked>>,
+    },
     SegmentDefinitions {
         generation: Option<Generation>,
         after: u64,
@@ -2237,6 +2245,52 @@ impl App {
             })
     }
 
+    /// The background archive walk (plan 1j section 4.2).
+    ///
+    /// Each walk connects a read-only, lease-free reader to `journal_url`, reads the walk's
+    /// recorded mark and asks the service loop for the writer's acknowledged point, then
+    /// compares every segment between them with
+    /// `store`, a page of `REPLAY_CHUNK` keys at a time, never the segment in flight, judging
+    /// expiry by `clock`; a page on an untrusted reading fails the walk. Only each
+    /// page's verdict goes through the service loop, which records it under the lease, so no
+    /// bucket read holds up a request or a seal. It walks once at once, then at each 00:00 UTC
+    /// by `clock`; a walk that fails short of a breach is tried again after
+    /// `ARCHIVE_WALK_RETRY`. Each walk ends with `archive walk: <n> checked, <e> expired, done
+    /// in <ms> ms` to `report`. It ends, giving why, once the writer has stopped, as it does
+    /// right after a breach is recorded.
+    pub fn archive_walk<C: Clock + 'static>(
+        &self,
+        journal_url: String,
+        store: SegmentStore,
+        clock: C,
+        report: impl Fn(&str) + Send + Sync + 'static,
+    ) -> impl Future<Output = String> + Send + 'static {
+        let commands = self.state.commands.clone();
+        async move {
+            loop {
+                let began = clock.monotonic();
+                let wait = match walk_once(&commands, &journal_url, &store, &clock).await {
+                    Ok((checked, expired)) => {
+                        let took = clock.monotonic().saturating_sub(began).as_millis();
+                        report(&format!(
+                            "archive walk: {checked} checked, {expired} expired, done in {took} ms"
+                        ));
+                        until_next_walk(clock.now())
+                    }
+                    Err(Walked::Stopped(why)) => return why,
+                    Err(Walked::Failed(why)) => {
+                        report(&format!(
+                            "archive walk: failed, tried again in {} s: {why}",
+                            fbx_budget::ARCHIVE_WALK_RETRY.as_secs()
+                        ));
+                        fbx_budget::ARCHIVE_WALK_RETRY
+                    }
+                };
+                clock.wake_at(clock.monotonic().saturating_add(wait)).await;
+            }
+        }
+    }
+
     /// Waits until the service task has ended: the writer stopped after a failure and answers
     /// nothing more, so the process should exit and be started again. Gives the cause.
     pub async fn stopped(&self) -> String {
@@ -2510,6 +2564,71 @@ fn cause_text(cause: &Mutex<Option<String>>) -> String {
         .unwrap_or_else(PoisonError::into_inner)
         .clone()
         .unwrap_or_else(|| "its lease lapsed or the service task ended".to_owned())
+}
+
+enum Walked {
+    Stopped(String),
+    Failed(String),
+}
+
+fn until_next_walk(now: fbx_journal::UtcMicros) -> Duration {
+    let every = u64::try_from(fbx_budget::ARCHIVE_WALK_EVERY.as_micros()).unwrap_or(u64::MAX);
+    let next = now
+        .get()
+        .checked_div(every)
+        .and_then(|days| days.checked_add(1))
+        .and_then(|days| days.checked_mul(every))
+        .unwrap_or(u64::MAX);
+    Duration::from_micros(next.saturating_sub(now.get()))
+}
+
+async fn walk_once<C: Clock>(
+    commands: &mpsc::Sender<Command>,
+    journal_url: &str,
+    store: &SegmentStore,
+    clock: &C,
+) -> Result<(u64, u64), Walked> {
+    let ended = |_e| Walked::Stopped("the service loop has ended".to_owned());
+    let failed = |e: fbx_io::IoError| Walked::Failed(e.to_string());
+    let reader = fbx_io::ArchiveReader::connect(journal_url)
+        .await
+        .map_err(failed)?;
+    let (reply, answer) = oneshot::channel();
+    commands
+        .send(Command::WalkUpto { reply })
+        .await
+        .map_err(|_e| Walked::Stopped("the service loop has ended".to_owned()))?;
+    let upto = answer.await.map_err(ended)?.map_err(Walked::Stopped)?;
+    let mut from = reader.walk_mark().await.map_err(failed)?.through;
+    let (mut checked, mut expired) = (0_u64, 0_u64);
+    loop {
+        let (now, health) = clock.reading();
+        if health.is_fault() {
+            return Err(Walked::Failed(
+                "the clock is not trusted, so no expiry can be judged".to_owned(),
+            ));
+        }
+        let page = fbx_io::Archiver::walk_page(&reader, store, from, upto, now)
+            .await
+            .map_err(failed)?;
+        checked = checked.saturating_add(page.checked);
+        expired = expired.saturating_add(page.expired);
+        let breached = page.breach.is_some();
+        let done = page.done;
+        let through = page.through;
+        if through != from || breached {
+            let (reply, answer) = oneshot::channel();
+            commands
+                .send(Command::NoteWalk { page, reply })
+                .await
+                .map_err(|_e| Walked::Stopped("the service loop has ended".to_owned()))?;
+            answer.await.map_err(ended)??;
+        }
+        if done || breached {
+            return Ok((checked, expired));
+        }
+        from = through;
+    }
 }
 
 enum Woke {
@@ -2942,6 +3061,21 @@ async fn dispatch<C: Clock + 'static, F: Feed>(
         }
         Command::VerifiedRunPosition { reply } => {
             let _ = reply.send(service.verified_run_position());
+        }
+        Command::WalkUpto { reply } => {
+            let _ = reply.send(Ok(service.writer().acknowledged()));
+        }
+        Command::NoteWalk { page, reply } => {
+            let noted = service.note_walk(&page).await.map_err(|e| {
+                let why = e.to_string();
+                if service.writer().is_stopped() {
+                    *cause.lock().unwrap_or_else(PoisonError::into_inner) = Some(why.clone());
+                    Walked::Stopped(why)
+                } else {
+                    Walked::Failed(format!("the writer could not record the page: {why}"))
+                }
+            });
+            let _ = reply.send(noted);
         }
         Command::SegmentDefinitions {
             generation,
@@ -4036,6 +4170,14 @@ impl Command {
                 return;
             }
             Self::SegmentDefinitions { reply, .. } => return stopped_custody(reply),
+            Self::WalkUpto { reply } => {
+                let _ = reply.send(Err("the writer has stopped".to_owned()));
+                return;
+            }
+            Self::NoteWalk { reply, .. } => {
+                let _ = reply.send(Err(Walked::Stopped("the writer has stopped".to_owned())));
+                return;
+            }
             Self::CreateKey { reply, .. } => {
                 let _ = reply.send(Err(CreationError::Failed));
                 return;
@@ -4468,6 +4610,7 @@ impl From<Refusal> for ApiError {
                     fbx_server::Reason::NotEnrolled => (StatusCode::CONFLICT, "not_enrolled"),
                     fbx_server::Reason::Closing => (StatusCode::CONFLICT, "rail_closing"),
                     fbx_server::Reason::Mainnet => (StatusCode::CONFLICT, "mainnet_unavailable"),
+                    fbx_server::Reason::FaucetClosed => (StatusCode::CONFLICT, "faucet_closed"),
                 };
                 Self::new(status, code, code)
             }

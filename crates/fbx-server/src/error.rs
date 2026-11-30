@@ -39,6 +39,8 @@ pub enum Reason {
     Closing,
     /// A mainnet journal takes only account openings and orders from accounts.
     Mainnet,
+    /// The journal's terms list no asset for the faucet to pay (plan 1zb section 16, slice FA).
+    FaucetClosed,
 }
 
 #[derive(Debug)]
@@ -228,6 +230,27 @@ impl WriterError {
     #[must_use]
     pub const fn is_fenced(&self) -> bool {
         matches!(&self.kind, Kind::Io(e) if e.is_fenced())
+    }
+
+    /// The journal and the bucket do not form one chain: the archive's last two segments are
+    /// both missing, a wrong or lost bucket or a deletion (plan 1j section 4.1).
+    #[must_use]
+    pub const fn is_chain_break(&self) -> bool {
+        matches!(&self.kind, Kind::Io(e) if e.is_chain_break())
+    }
+
+    /// A key holds other bytes or an inadequate lock, or a segment is missing before its expiry,
+    /// found at start, while archiving or by the archive walk (spec 1 Records 3).
+    #[must_use]
+    pub const fn is_integrity_breach(&self) -> bool {
+        matches!(&self.kind, Kind::Io(e) if e.is_integrity_breach())
+    }
+
+    /// The archive's last two segments are gone past the bucket's expiry, certification only
+    /// (plan 1j section 4.1).
+    #[must_use]
+    pub const fn is_expired(&self) -> bool {
+        matches!(&self.kind, Kind::Io(e) if e.is_expired())
     }
 
     /// A reader asked for another generation than the active one (spec 1n section 3).
