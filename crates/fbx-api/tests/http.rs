@@ -18898,3 +18898,66 @@ async fn an_arm_is_refused_clock_while_wall_time_is_untrusted_and_a_disarm_is_no
         "a resume takes only a held timer: {v}"
     );
 }
+
+#[tokio::test]
+async fn a_place_or_modify_past_the_api_check_when_the_cancel_all_and_hold_is_taken_is_refused_held()
+ {
+    let s = server().await;
+    let key = trader(&s, A).await;
+    let (status, placed) = s
+        .call(&key, "POST", "/v1/orders", order(1, "buy", 10_000_000, 2))
+        .await;
+    assert_eq!(status, 200, "{placed}");
+    let id = placed["order"].as_u64().expect("an id");
+    let modify = format!("/v1/orders/{id}");
+    let cases = [
+        (
+            "a place",
+            "POST",
+            "/v1/orders",
+            order(2, "buy", 10_000_000, 1),
+        ),
+        (
+            "a modify",
+            "PATCH",
+            modify.as_str(),
+            json!({"price": 10_000_000, "lots": 1, "expected": 2}),
+        ),
+    ];
+    for (lapse, (what, method, target, body)) in (1_u64..).zip(cases) {
+        let (reached, resume) = s.app.pause_writes_for_test(A);
+        let call = s.call(&key, method, target, body);
+        let lapse_taken = async {
+            reached
+                .await
+                .expect("the request passed the API check and paused");
+            let taken = s
+                .app
+                .cancel_all_hold_for_test(A, lapse)
+                .await
+                .expect("the cancel-all-and-hold is taken");
+            resume.send(()).expect("the paused request waits");
+            taken
+        };
+        let ((status, v), taken) = tokio::join!(call, lapse_taken);
+        assert_eq!(
+            (status, v["code"].clone()),
+            (409, json!("held")),
+            "{what}: {v}"
+        );
+        assert!(taken["cancelled"].is_array(), "{taken}");
+    }
+    let (status, v) = s.call(&key, "DELETE", &modify, Value::Null).await;
+    assert_ne!(
+        v["code"], "held",
+        "a cancel passes the hold to the engine: {status} {v}"
+    );
+    let (status, v) = s.call(&key, "DELETE", "/v1/orders", Value::Null).await;
+    assert_eq!(status, 200, "a cancel-all passes: {v}");
+    let (status, open) = s.call(&key, "GET", "/v1/orders/open", Value::Null).await;
+    assert_eq!(
+        (status, open["orders"].clone()),
+        (200, json!([])),
+        "nothing rests: {open}"
+    );
+}

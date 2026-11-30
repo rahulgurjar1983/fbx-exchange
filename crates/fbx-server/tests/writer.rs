@@ -15441,3 +15441,226 @@ async fn a_breach_found_while_archiving_that_cannot_be_recorded_says_so() {
         None
     );
 }
+
+async fn cancel_all_hold(w: &mut Writer, account: AccountId, lapse: u64) -> Reply {
+    w.cancel_all_hold(account, lapse, UtcMicros::new(T0 + 2_000), REF)
+        .await
+        .expect("the cancel-all-and-hold is taken")
+        .answer
+        .reply
+}
+
+async fn opened(w: &mut Writer) {
+    for account in [A, B] {
+        handle(w, Request::OpenAccount(account)).await;
+        handle(w, Request::Faucet(account, 0)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_held_account_is_refused_places_and_modifies_before_the_engine_with_no_record_and_its_cancels_pass()
+ {
+    let w = world().await;
+    let mut writer = w.start("a").await;
+    opened(&mut writer).await;
+    let resting = accepted(&mut writer, place(A, 1, Side::Buy, 10_000_000, 2)).await;
+    let other = accepted(&mut writer, place(B, 1, Side::Sell, 10_400_000, 1)).await;
+    assert_eq!(
+        cancel_all_hold(&mut writer, A, 3).await,
+        Reply::CancelAll {
+            cancelled: vec![resting],
+            queued: vec![]
+        }
+    );
+    assert_eq!(writer.hold_lapse(A), Some(3), "the same step set the hold");
+    let head = writer.head();
+    let before = writer.engine().clone();
+    for request in [
+        place(A, 2, Side::Buy, 10_000_000, 1),
+        Request::Modify {
+            account: A,
+            order: resting,
+            price: Price::new(10_000_000),
+            lots: Lots::new(1),
+            expected: Lots::new(2),
+        },
+    ] {
+        let e = writer
+            .handle(request, UtcMicros::new(T0 + 3_000), REF)
+            .await
+            .expect_err("a held account's place or modify is refused");
+        assert_eq!(e.reason(), Some(Reason::Held), "{e}");
+        assert!(
+            !writer.is_stopped(),
+            "a refusal before the engine leaves the writer running"
+        );
+    }
+    assert_eq!(writer.head(), head, "the refusals wrote no record");
+    assert_eq!(writer.engine(), &before, "nor changed the engine");
+    assert!(
+        matches!(
+            handle(
+                &mut writer,
+                Request::Cancel {
+                    account: A,
+                    order: resting
+                }
+            )
+            .await,
+            Reply::Rejected(_)
+        ),
+        "a cancel reaches the engine, which answers it"
+    );
+    assert!(matches!(
+        handle(&mut writer, Request::CancelAll(A)).await,
+        Reply::CancelAll { .. }
+    ));
+    accepted(&mut writer, place(B, 2, Side::Sell, 10_400_000, 1)).await;
+    assert_eq!(
+        writer.engine().open_orders(B).len(),
+        2,
+        "{other:?}: another account trades on"
+    );
+    assert!(
+        !writer.release_hold(A, 3).await.expect("a release"),
+        "a release no newer than the lapse leaves the hold"
+    );
+    assert_eq!(writer.hold_lapse(A), Some(3));
+    assert!(
+        writer.release_hold(A, 4).await.expect("a release"),
+        "a newer arm releases it"
+    );
+    assert_eq!(writer.hold_lapse(A), None);
+    accepted(&mut writer, place(A, 3, Side::Buy, 10_000_000, 1)).await;
+}
+
+#[tokio::test]
+async fn a_hold_alone_refuses_places_and_writes_nothing_and_a_later_lapse_keeps_it() {
+    let w = world().await;
+    let mut writer = w.start("a").await;
+    opened(&mut writer).await;
+    let head = writer.head();
+    writer.hold(A, 5).expect("a hold");
+    assert_eq!(writer.head(), head, "a hold journals nothing");
+    let e = writer
+        .handle(
+            place(A, 1, Side::Buy, 10_000_000, 1),
+            UtcMicros::new(T0 + 3_000),
+            REF,
+        )
+        .await
+        .expect_err("held");
+    assert_eq!(e.reason(), Some(Reason::Held), "{e}");
+    writer.hold(A, 4).expect("an older hold");
+    assert_eq!(writer.hold_lapse(A), Some(5), "a hold never moves back");
+    assert!(!writer.release_hold(A, 5).await.expect("a release"));
+    assert!(writer.release_hold(A, 6).await.expect("a release"));
+    accepted(&mut writer, place(A, 1, Side::Buy, 10_000_000, 1)).await;
+}
+
+#[tokio::test]
+async fn a_lapse_on_a_sealed_order_queues_its_cancel_under_rule_4_and_the_batch_fills_it_as_sealed()
+{
+    let w = world().await;
+    let mut writer = w.start("a").await;
+    opened(&mut writer).await;
+    let buy = accepted(&mut writer, place(A, 1, Side::Buy, 10_000_000, 5)).await;
+    accepted(&mut writer, place(B, 1, Side::Sell, 10_000_000, 3)).await;
+    writer
+        .seal(
+            UtcMicros::new(T0 + 60_000_000),
+            UtcMicros::new(T0 + 60_000_100),
+            REF,
+        )
+        .await
+        .expect("seal");
+    let unsealed = accepted(&mut writer, place(A, 2, Side::Buy, 9_000_000, 1)).await;
+    assert_eq!(
+        cancel_all_hold(&mut writer, A, 1).await,
+        Reply::CancelAll {
+            cancelled: vec![unsealed],
+            queued: vec![buy]
+        },
+        "rule 4: a cancel-all cancels unsealed orders and queues cancels for sealed ones"
+    );
+    let btc = writer.engine().funds(A).btc_available;
+    writer
+        .outcome(UtcMicros::new(T0 + 60_000_200), TEST_CLOCK_ERROR_NS)
+        .await
+        .expect("outcome");
+    assert_eq!(
+        writer.engine().funds(A).btc_available,
+        btc + 3 * 10_000,
+        "the sealed buy fills the 3 lots the batch matched, as the batch rules say"
+    );
+    assert!(
+        writer.engine().open_orders(A).is_empty(),
+        "the queued cancel took the 2 lots left"
+    );
+    assert_eq!(
+        writer.hold_lapse(A),
+        Some(1),
+        "the hold outlives the outcome"
+    );
+}
+
+#[tokio::test]
+async fn a_journal_with_timer_cancel_alls_replays_to_the_same_engine_with_no_key_store() {
+    let w = world().await;
+    let mut first = w.start("a").await;
+    opened(&mut first).await;
+    accepted(&mut first, place(A, 1, Side::Buy, 10_000_000, 2)).await;
+    cancel_all_hold(&mut first, A, 1).await;
+    first
+        .handle(
+            place(A, 2, Side::Buy, 10_000_000, 1),
+            UtcMicros::new(T0 + 3_000),
+            REF,
+        )
+        .await
+        .expect_err("held");
+    assert!(first.release_hold(A, 2).await.expect("a release"));
+    accepted(&mut first, place(A, 3, Side::Buy, 10_000_000, 2)).await;
+    cancel_all_hold(&mut first, A, 3).await;
+    let before = first.engine().clone();
+    let cancel_alls = first
+        .records()
+        .await
+        .expect("records")
+        .iter()
+        .filter(|r| matches!(r.body, Body::CancelAll { .. }))
+        .count();
+    assert_eq!(
+        cancel_alls, 2,
+        "each lapse is one ordinary cancel_all record"
+    );
+    drop(first);
+    advance_lease_clock(&w.admin_url, LEASE).await;
+    let second = w.start("b").await;
+    assert_eq!(second.engine(), &before, "replay needs no timer state");
+    assert_eq!(
+        second.hold_lapse(A),
+        None,
+        "a hold is memory only; the restart rule sets it again"
+    );
+}
+
+#[tokio::test]
+async fn a_writer_that_lost_its_lease_releases_no_hold_and_cancels_nothing() {
+    let w = world().await;
+    let mut old = w.start("a").await;
+    opened(&mut old).await;
+    accepted(&mut old, place(A, 1, Side::Buy, 10_000_000, 1)).await;
+    old.hold(A, 1).expect("a hold");
+    advance_lease_clock(&w.admin_url, LEASE).await;
+    let _new = w.start("b").await;
+    old.release_hold(A, 2)
+        .await
+        .expect_err("a deposed writer releases no hold");
+    assert_eq!(old.hold_lapse(A), Some(1));
+    let e = old
+        .cancel_all_hold(A, 2, UtcMicros::new(T0 + 5_000_000), REF)
+        .await
+        .expect_err("fenced");
+    assert!(e.is_fenced() || e.is_stopped(), "{e}");
+}
