@@ -211,8 +211,14 @@ be re-read after a later change; `op` timing follows 7.2.
 
 1. Due, the timer task moves `armed` to `lapsing` by compare-and-set on arm and epoch, recording a
    lapse id and the journal head as `fence_position`. The API then refuses that account's places
-   and modifies. A key-store error leaves the row `armed` and the timer due: the task tries the
-   compare-and-set again every `TIMER_RETRY` until the store answers, and never drops it.
+   and modifies. The task sends `Hold` at the due arm before the compare-and-set, so
+   no place or modify is taken while it commits; a change that wins it has a newer arm, and the
+   task releases its hold with that arm. A key-store error leaves the row `armed`, the account
+   held, and the timer due: the first failure also submits one `CancelAllHold` at the due arm,
+   so no order rests while the store is down, and the task tries the compare-and-set again every
+   `TIMER_RETRY` until the store answers. A retry that finds the row already `lapsing` for this
+   lapse (a commit whose answer was lost) takes it up. An arm that commits after its answer ran
+   out is still watched: the store change runs in its own task, which tells the timer task.
 2. A re-arm committed first wins; a lapse committed first wins, and the re-arm gets `timer_lapsed`.
 3. The task submits `CancelAllHold`, resending until taken, then records its position and `held`.
 4. Recovery from `lapsing`: read the account's entries from `fence_position` (`HISTORY_SQL`,
@@ -501,3 +507,11 @@ questions to format 3; flood envelope and limits before the API; `expect` and `o
 4. Arming authority and cap (P2): a `cancel_after` key option; no account cap; lapse delay bound (7.1).
 5. Operation ids (P2): `op` timestamp, window and retention; 16 kept per account (7.1, 7.2).
 6. X6a (P2): per-key request rate only; order size to format 3 (7.5, 8).
+
+## X2 build review, Codex round 1 and rulings
+
+`x2-codex1.txt` (design-review directory), four findings, all accepted: a key-store outage at the
+deadline left the account unheld and its orders resting (now held and cancelled at the due arm);
+an arm committed after its answer timed out was never watched (the change runs in its own task);
+a lapse whose commit answer was lost was dropped on retry (taken up); a place between the lapse's
+commit and its `Hold` (the hold now comes first).
