@@ -1998,6 +1998,10 @@ impl App {
         let custody_lease_ms =
             u64::try_from(service.custody_lease.as_millis()).map_err(|e| e.to_string())?;
         let mut service = Service::new(writer, clock, feed, service);
+        service
+            .restore_clears()
+            .await
+            .map_err(|e| format!("the clears inside rule 3's window: {e}"))?;
         service.configure(backup);
         for (id, account) in revocations {
             service

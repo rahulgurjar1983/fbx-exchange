@@ -307,11 +307,6 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
                 inherited = Some(writer.found().seq());
             }
         }
-        let clears = writer
-            .last_clear()
-            .map(|clear| (writer.head(), clear))
-            .into_iter()
-            .collect();
         let after_last = writer
             .last_scheduled()
             .map(|last| ceil_multiple(last.get().saturating_add(1), interval));
@@ -353,8 +348,27 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
                 error_ns: u64::MAX,
                 synced: false,
             },
-            clears,
+            clears: VecDeque::new(),
         }
+    }
+
+    /// Rebuilds the clears `/v1/markets` chooses from after a start (plan 1zj section 4.1): every
+    /// clear inside spec 1 rule 3's window from the newest public one on, each with its own
+    /// outcome's position and time, read from the journal's tail ([`Writer::recent_clears`]), so
+    /// [`Self::public_reference_at`] gives what it gave before the restart.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error; losing the lease stops the writer.
+    pub async fn restore_clears(&mut self) -> Result<(), WriterError> {
+        let acknowledged = self.writer.acknowledged().map(|c| c.position.seq());
+        let waiting = self.writer.confirmed().1;
+        let clears = self
+            .writer
+            .recent_clears(|at| public_at(acknowledged, waiting, at))
+            .await?;
+        self.clears = clears.into();
+        Ok(())
     }
 
     /// Grants or renews the custody lease under the writer's lease.
@@ -2111,11 +2125,18 @@ fn acknowledges(writer: &Writer, position: Position) -> bool {
 /// Whether the outcome at `outcome` is public (spec 1 Records 3 and rule 13; record format 2,
 /// section 2): the bucket has it, and no outcome at or before it waits for a confirmation.
 fn public(writer: &Writer, outcome: Position) -> bool {
-    acknowledges(writer, outcome)
-        && writer
-            .confirmed()
-            .1
-            .is_none_or(|waiting| waiting.seq() > outcome.seq())
+    public_at(
+        writer.acknowledged().map(|c| c.position.seq()),
+        writer.confirmed().1,
+        outcome,
+    )
+}
+
+/// [`public`] from the last acknowledged sequence number and the oldest outcome waiting for a
+/// confirmation.
+fn public_at(acknowledged: Option<u64>, waiting: Option<Position>, outcome: Position) -> bool {
+    acknowledged.is_some_and(|seq| seq >= outcome.seq())
+        && waiting.is_none_or(|waiting| waiting.seq() > outcome.seq())
 }
 
 fn interval_micros(config: ServiceConfig) -> u64 {
