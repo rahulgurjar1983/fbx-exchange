@@ -19384,11 +19384,15 @@ async fn a_burst_of_lapses_at_the_per_second_bound_keeps_seals_on_time_and_refus
 }
 
 async fn restarted<C: Clock + Send + Sync + 'static>(s: Server, clock: Arc<C>) -> Server {
-    let Server { app, parts, .. } = s;
+    let Server {
+        app, parts, nonce, ..
+    } = s;
     app.shutdown()
         .await
         .expect("a clean stop gives the lease back");
-    serve_with(parts, clock, config()).await
+    let mut next = serve_with(parts, clock, config()).await;
+    next.nonce = nonce;
+    next
 }
 
 async fn lapsed_in_store(s: &Server, account: AccountId, arm: u64) -> u64 {
@@ -19684,10 +19688,12 @@ async fn a_successor_reasserts_held_and_lapsing_timers_and_fires_due_ones_before
         addr: old_addr,
         generation: old_generation,
         parts,
+        nonce,
         ..
     } = s;
     advance_lease_clock(&parts.journal_admin, parts.lease).await;
-    let successor = serve_with(parts, Arc::clone(&clock), config()).await;
+    let mut successor = serve_with(parts, Arc::clone(&clock), config()).await;
+    successor.nonce = nonce;
     for (account, key) in [(A, &keys[0]), (B, &keys[1])] {
         let (status, v) = successor
             .call(key, "POST", "/v1/orders", order(2, "buy", 10_000_000, 1))
