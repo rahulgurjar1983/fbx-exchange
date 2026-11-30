@@ -522,6 +522,24 @@ impl Engine {
     ///
     /// Fails if the account is unknown or has claimed on `day` or a later day.
     pub fn faucet(&mut self, account: AccountId, day: u32) -> Result<(), Reject> {
+        self.faucet_paying(account, day, BTC_FAUCET_SATS, USDT_FAUCET_MICROS)
+    }
+
+    /// Credits `btc` satoshis and `usdt` micro-USDT as the day's one claim, for terms whose
+    /// faucet pays only some assets (plan 1zb section 16, slice FA). Both amounts are credited or
+    /// neither is, and a claim that credits one asset still uses the day.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the account is unknown, has claimed on `day` or a later day, or a credit would
+    /// overflow.
+    pub fn faucet_paying(
+        &mut self,
+        account: AccountId,
+        day: u32,
+        btc: u64,
+        usdt: u128,
+    ) -> Result<(), Reject> {
         if self.draining() {
             return Err(Reject::OutcomePending);
         }
@@ -535,12 +553,12 @@ impl Engine {
         let usdt = a
             .funds
             .usdt_available
-            .checked_add(USDT_FAUCET_MICROS)
+            .checked_add(usdt)
             .ok_or(Reject::Funds)?;
         let btc = a
             .funds
             .btc_available
-            .checked_add(u128::from(BTC_FAUCET_SATS))
+            .checked_add(u128::from(btc))
             .ok_or(Reject::Funds)?;
         a.funds.usdt_available = usdt;
         a.funds.btc_available = btc;

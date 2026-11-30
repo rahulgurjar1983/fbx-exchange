@@ -88,3 +88,9 @@ Revisit (b) only if testers need more than the house can hold.
   faucets. That is what the pilot tests. Until the owner chooses, a tester on the rails journal gets
   `faucet_empty`, and 1x runbook step 11's 5.5 cannot pass. Plan 1zb's W11 does not use the faucet.
 - Owner question 1 is plan 1zb question 11.
+- **The rule as built (overseer ruling 2026-11-29, second).** Not a rule version: the launch
+  terms declare the faucet's assets in an optional `faucet_assets` list. Absent, a claim pays
+  both assets as today, on any journal. `["USDT"]` pays USDT only and needs only the USDT house.
+  `[]` refuses every claim with a typed reason. The terms are journaled in the launch, which is
+  requirement 1's boundary. Old journals have no field, so they replay as they are. Plan 1zb
+  16.2, gap 5, has the detail.
