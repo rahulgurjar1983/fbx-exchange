@@ -614,8 +614,9 @@ writes fail `AccessDenied`. Row 1 showed the operator alone sets and releases ho
   two replication alarms, the two replication events and, later, the verifier (plan 1zj).
 - Requests: `sudo tail -f /opt/fbx/caddy/log/access.log` on the host, one JSON line each with
   method, path (a route template with ids as `{id}`, or `other`; no query), status, size,
-  duration, client IP, user agent, TLS version and the upstream's timings; no header but the user
-  agent. 30 days, 20 MiB a file. A new route gets its template in `Caddyfile.pilot.j2`'s path map
+  duration, the client's /24 (or /48) network, the browser family and device class, TLS version
+  and the upstream's timings; no header. Caddy's own log (stderr, in the journal) has no request
+  fields. 30 days, 20 MiB a file. A new route gets its template in `Caddyfile.pilot.j2`'s path map
   (check L.6 fails until it does).
 - Container logs: `sudo journalctl CONTAINER_NAME=fbx-exchange-1` (or `fbx-kratos-1`,
   `fbx-front-1`, ...); they survive a recreate, up to 1 GB or 30 days of journal.

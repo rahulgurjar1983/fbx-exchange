@@ -5,6 +5,21 @@
 	servers {
 		protocols h1 h2
 	}
+	log default {
+		output stderr
+		format filter {
+			wrap json
+			fields {
+				request delete
+				uri delete
+				headers delete
+				resp_headers delete
+				host delete
+				user_id delete
+			}
+		}
+		level INFO
+	}
 }
 
 (access_log) {
@@ -23,8 +38,36 @@
 				request delete
 				resp_headers delete
 				user_id delete
+				remote_ip ip_mask {
+					ipv4 24
+					ipv6 48
+				}
 			}
 		}
+	}
+	map {http.request.method} {fbx_log_method} {
+		GET GET
+		HEAD HEAD
+		POST POST
+		PUT PUT
+		PATCH PATCH
+		DELETE DELETE
+		OPTIONS OPTIONS
+		default other
+	}
+	map {http.request.header.User-Agent} {fbx_ua_browser} {
+		~Edg/ edge
+		~(Firefox|FxiOS)/ firefox
+		~(Chrome|CriOS)/ chrome
+		~Safari/ safari
+		~^curl/ curl
+		default other
+	}
+	map {http.request.header.User-Agent} {fbx_ua_device} {
+		~(iPad|Tablet) tablet
+		~(Mobile|iPhone|Android) mobile
+		~(Windows\sNT|Macintosh|X11|CrOS) desktop
+		default other
 	}
 	map {http.request.uri.path} {fbx_log_path} {
 		~^/$ /
@@ -69,10 +112,11 @@
 		~^/auth/self-service/verification$ /auth/self-service/verification
 		default other
 	}
-	log_append method {http.request.method}
+	log_append method {fbx_log_method}
 	log_append path {fbx_log_path}
 	log_append remote_ip {http.request.remote.host}
-	log_append user_agent {http.request.header.User-Agent}
+	log_append ua_browser {fbx_ua_browser}
+	log_append ua_device {fbx_ua_device}
 	log_append tls_version {http.request.tls.version}
 	log_append upstream_duration_ms {rp.upstream.duration_ms}
 	log_append upstream_latency_ms {rp.upstream.latency_ms}
