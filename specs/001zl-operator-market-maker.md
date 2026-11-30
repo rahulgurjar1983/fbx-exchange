@@ -1,6 +1,6 @@
 # Plan 1zl: an operator market maker and the reference integration for systematic traders
 
-Status: draft plan, round 2 (after Codex round 1), 2026-11-30. No code. Risk tier B: test money
+Status: draft plan, round 3 (after Codex round 1 and the owner's decisions of 2026-11-30), 2026-11-30. No code. Risk tier B: test money
 only, but it touches rule 14 and a production start gate. Source: the owner's decision of
 2026-11-29: run an operator market maker so the market shows depth, and "set it up using the
 ccxt, or hummingbot, or other frameworks to enable showing how other systematic traders can be
@@ -13,9 +13,7 @@ cargo was run.
 2. Be the reference integration: an outside trader connects with a standard framework and a
    short guide.
 
-The conditions are Codex's market-data finding 1
-(`~/claude/fbx-next/pilot-guide/design/market-data-codex1.txt:1276`), restated in plan 1zk open
-decision 1 (`specs/001zk-page-design.md:542`, PR #253).
+Conditions: Codex's market-data finding 1 (`~/claude/fbx-next/pilot-guide/design/market-data-codex1.txt:1276`).
 
 ## 2. What exists today
 
@@ -25,12 +23,10 @@ keeps it. CI runs on `[self-hosted, dl380]` (`.github/workflows/docs.yml:13`).
 
 | Need | State | Evidence |
 | --- | --- | --- |
-| Trading keys | **exists**: HMAC-SHA256; scopes `read`, `trade`, `withdraw` | `crates/fbx-api/src/signing.rs:76`, `:124`; `crates/fbx-api/src/keys.rs:25-32` |
-| No withdrawal by default | **exists**: `withdraw` needs an IP range | `keys.rs:97` |
+| Trading keys | **exists**: HMAC-SHA256; scopes `read`, `trade`, `withdraw` (needs an IP range, `keys.rs:97`) | `crates/fbx-api/src/signing.rs:76`, `:124`; `crates/fbx-api/src/keys.rs:25-32` |
 | Create, revoke | **exists**: page and `fbx-exchange key create/revoke` | `crates/fbx-api/src/http.rs:2399-2416`; `crates/fbx-api/src/main.rs:108` |
 | Rate limits | **exists**: 20 a second per account, 100 per address | `specs/001-api-and-accounts.md:336-349` |
 | Orders, cancel-all, open orders, balance, history, faucet | **exists** | `http.rs:2376-2398` |
-| Idempotent place by `client_id` | **exists** | `specs/001-crypto-batch-demo.md:52-53` |
 | Faucet paying listed assets only (`faucet_assets`) | **exists** in the writer; the pilot's terms must list it | `crates/fbx-server/src/book.rs:1898-1905`; `specs/001zb-pilot-custody-deploy.md:1185`, `:1298` |
 | Typed 503, `outcome`, `Retry-After` | PR #246 | `001-api-and-accounts.md` item 6 on `feat/1zg-slice1` |
 | `reference`, `accepted` in `/v1/markets` | PR #254 | `specs/001zj-price-hints.md` section 4 |
@@ -38,14 +34,13 @@ keeps it. CI runs on `[self-hosted, dl380]` (`.github/workflows/docs.yml:13`).
 | One order, fills, time | **missing**; 1r slice A, PR #145 | `specs/001r-order-views.md` section 3 |
 | Public `chain`, `batches`, `trades` | **missing**: specified, not routed | `001-api-and-accounts.md:392-394`; `http.rs:2374-2393` |
 | Candles, ticker | **missing**; 1r slice C | 1r section 5 |
-| Rule 14 label, production refusal, cancel-after timer | **missing** | `git grep -n -i liquidity -- crates deploy` finds nothing; rule at `001-crypto-batch-demo.md:443-446`, `:478-479` |
+| Rule 14 label, production refusal | **missing** | `git grep -n -i liquidity -- crates deploy` finds nothing; rule at `001-crypto-batch-demo.md:443-446`, `:478-479` |
 
 Trading keys are built, so they are not a dependency. The owner decided on 2026-11-29 that public
 data is served without sign-in; the spec marks those routes "anyone" (`001-api-and-accounts.md:390-394`).
-The seal interval: spec 1 says certification starts at 1 minute (`001-crypto-batch-demo.md:45-47`)
-and the old cert host sets 60,000 ms (`deploy/aws/ansible/host.yml:131`); the pilot sets 500 ms
-(`deploy/aws/compose.pilot.yaml:29`, `deploy/aws/ansible/pilot-phase.yml:173`). The bot reads
-`seal_interval_ms` and never assumes one.
+Seal interval: 60,000 ms on the old cert host (`deploy/aws/ansible/host.yml:131`; spec 1,
+`001-crypto-batch-demo.md:45-47`), 500 ms on the pilot (`deploy/aws/compose.pilot.yaml:29`). The
+bot reads `seal_interval_ms`.
 
 ## 3. Build or buy (searched 2026-11-29)
 
@@ -56,9 +51,8 @@ and the old cert host sets 60,000 ms (`deploy/aws/ansible/host.yml:131`); the pi
 | **Freqtrade** | GPLv3 ([LICENSE](https://raw.githubusercontent.com/freqtrade/freqtrade/develop/LICENSE)) | the name in `ccxt.exchanges`, class from `ccxt.pro` or `ccxt.async_support` ([exchange_utils.py](https://raw.githubusercontent.com/freqtrade/freqtrade/develop/freqtrade/exchange/exchange_utils.py)); `fetchOHLCV`, `fetchOrder`, and a book or ticker ([common.py](https://raw.githubusercontent.com/freqtrade/freqtrade/develop/freqtrade/exchange/common.py)) | unverified: its pricing with no bid or ask | unproven |
 | **Hummingbot** | Apache 2.0 ([LICENSE](https://raw.githubusercontent.com/hummingbot/hummingbot/master/LICENSE)) | its own connector, "WebSocket-based" ([CLOB](https://hummingbot.org/connectors/clob/)); no CCXT ([comparison](https://docs.ccxt.com/docs/comparisons/ccxt-vs-hummingbot)) | pure market making quotes off a book mid ([PMM](https://hummingbot.org/strategies/v1-strategies/pure-market-making/)), which we do not serve | L, unproven |
 | **NautilusTrader** | LGPL-3.0 ([LICENSE](https://raw.githubusercontent.com/nautechsystems/nautilus_trader/develop/LICENSE)) | Rust clients, 10-phase guide ([adapters](https://nautilustrader.io/docs/latest/developer_guide/adapters/)) | possible | L |
-| **Jesse** | MIT ([LICENSE](https://raw.githubusercontent.com/jesse-ai/jesse/master/LICENSE)) | fixed list ([exchanges](https://docs.jesse.trade/docs/supported-exchanges/)) | n/a | closed |
 
-**Decision.** CCXT first, as `fbx-ccxt`, sync and async; the bot is a small strategy on it.
+**Decision.** CCXT first (Jesse, MIT, takes no outside exchanges: [exchanges](https://docs.jesse.trade/docs/supported-exchanges/)), as `fbx-ccxt`, sync and async; the bot is a small strategy on it.
 Freqtrade and Hummingbot are unproven until a pinned-version end-to-end spike passes (C9, C10).
 Freqtrade also needs `fbx` registered in ccxt's lists or merged into CCXT. A private Hummingbot
 connector needs no listing vote. We serve no WebSocket, so `watch*` is false.
@@ -79,12 +73,11 @@ is public once "segment confirmed" is journaled (`:385-395`). The curves are cum
 | `fetchOrder`, `fetchMyTrades` | 1r slice A |
 | markets, balance, orders, cancels | as draft 4 |
 
-So generic strategies that need a live book or a bid and ask cannot run unchanged: Hummingbot's
-pure market making, and any Freqtrade pricing on the book or bid/ask (unverified which settings
-work). That is the honest answer for a sealed batch: a strategy must price from its own
-reference or from past clears. The guide says so.
+So strategies needing a live book or bid and ask cannot run unchanged: Hummingbot's pure market
+making, and Freqtrade pricing on them (which settings work is unverified). On a sealed batch a
+strategy prices from its own reference or past clears; the guide says so.
 
-## 5. Operating policy for the operator bot (for the owner to approve)
+## 5. Operating policy for the operator bot (approved by the owner, 2026-11-30)
 
 This is the exchange's core promise: everyone in a batch trades on the same terms.
 
@@ -179,14 +172,11 @@ The loss figure is a trigger, not a bound: a gap over 10% loses more, up to the 
   (`001-crypto-batch-demo.md:47-49`), so nothing fills; retry after `Retry-After` until step 3.
 - **Bot host gone**: the operator runs `check/liquidity_stop.py` from another machine with a second
   trade key on the account, kept off the bot host, then steps 2 to 4.
-- **Dead-man (E3)**: `POST /v1/orders/cancel-after {timeout}` for any account, like Kraken's
-  "Dead Man's Switch" ([Kraken](https://docs.kraken.com/api/docs/rest-api/cancel-all-orders-after)).
-  The bot refreshes it every 10 s with 30 s. If it lapses, the server journals an ordinary
-  cancel-all for the account. Not during a records outage, when nothing fills.
+- **Dead-man**: the cancel-after timer, X2 (section 7.1), armed for 30 s and re-armed every 10 s.
 - **Restart**: reconcile from its persistent log and history (step 3) before quoting.
 
-The 503 protocol (PR #246) applies throughout: a place with an `unknown` outcome is resent only
-with its `client_id`; an `unknown` cancel is never resent blind.
+PR #246's protocol holds: an `unknown` place is resent only with its `client_id`; an `unknown`
+cancel never blind.
 
 ### 6.6 Journal, page and monitoring
 
@@ -194,102 +184,166 @@ with its `client_id`; an `unknown` cancel is never resent blind.
   The bot's append-only log adds its config hash, each `m` used, each request and answer, each
   pause and stop.
 - The page shows the disclosure, the outside mid beside our reference, and the bot's 24 h volume
-  share to the nearest 10% with 20 clears or more (decision 3). No per-batch operator lots
+  share to the nearest 10% with 20 clears or more (agreed by the owner, section 11). No per-batch operator lots
   (`market-data-codex1.txt:1280`).
-- Alarms (PR #255, exchange side): data from the journal, the request log and the exchange's own
-  Coinbase fetch (rule 3, `001-crypto-batch-demo.md:68-70`): bot loss marked to that price; an
-  order over `w` + 0.1% from it; divergence over 1%; any 401 or 429 on its key; no request for
-  30 s with open orders.
+- Alarms (PR #255, exchange side), from the journal, the request log and the exchange's own
+  Coinbase fetch (`001-crypto-batch-demo.md:68-70`): loss; an order over `w` + 0.1% off; divergence
+  over 1%; a 401 or 429; open orders with no request for 30 s.
 
-## 7. Slices and gates
+## 7. Controls every systematic account gets
+
+The owner, 2026-11-30: "I'd expect all systematic accounts want the following controls: cancel on
+disconnect, mass cancellation of all their open orders, order and trade drop copy, configurable
+price collars, configurable pre trade limits, uat and prod environment segregation". These are an
+**exchange controls** track (X1 to X6). Outside traders and the operator bot use them the same
+way; the bot gets nothing extra.
+
+| Control | Today | Design in our API | Batch caveat | Slice; first failing check |
+| --- | --- | --- | --- | --- |
+| **Cancel on disconnect** | **missing** | REST has no connection to drop, so it is the cancel-after timer (X2, below), opt-in per key. When the push stream (1r slice C) ships, a key may also ask for cancel on the stream's loss | sealed orders are cancelled only after their outcome, unless filled | X2; `cancel_after_lapse_cancels_the_accounts_orders` |
+| **Mass cancel** | **partly**: `DELETE /v1/orders` cancels the whole **account's** unsealed orders and queues cancels for sealed ones; the reply lists both (`http.rs:6070-6085`; `001-crypto-batch-demo.md:136-138`). One market, so per market is the same. Not per key, not per tag; a repeat is not idempotent (`001-api-and-accounts.md:426-435`) | X3: `?side=` filter; the reply also names orders already gone; per key and per client tag, and an idempotent `op` id, need orders and requests to carry a key or tag, a record format change, so they wait for that format | sealed orders: queued, as above | X3; `cancel_all_by_side_leaves_the_other_side` |
+| **Drop copy** | **partly**: a `read` key (`keys.rs:25-32`) on the same account polls `GET /v1/history`, every record of the account in journal order, paged with no gaps (`001-api-and-accounts.md:398`, `:436-450`; rule 15, `001-crypto-batch-demo.md:463-467`) | X4: a typed event list `GET /v1/events?after=` over the same records (each order event and fill, its journal position as a gap-free sequence, replay from any position on the active chain, `off_chain` as in history); a consumer holds its own read key, independent of the trading key. Guarantee: complete and ordered for the account, at least once; the consumer drops repeats by position. Streaming later through 1r's push stream | an event shows only once the bucket holds it, so fills arrive about 1 s after the seal (`001-crypto-batch-demo.md:383-384`) | X4; `events_replay_equals_history_with_no_gap` |
+| **Price collars per account** | **missing**; only the exchange's 10% band (`001-crypto-batch-demo.md:65-67`) | X5: `collar_percent` per account or per key, never looser than the band, set by an AAL2 session; checked in `fbx-api` against the published reference (PR #254) before the writer, so a refusal never reaches the journal: 409 `account_collar` | the reference used is at most one service step old (`specs/001zj-price-hints.md` section 4), so the writer's own band still applies after | X5; `account_collar_refuses_a_price_the_band_accepts` |
+| **Pre-trade limits** | **exchange-wide only**: size, price range, value and open orders under rule version 2, journaled and signed by both operators (`001-crypto-batch-demo.md:37-41`); 20 requests a second per account (`001-api-and-accounts.md:336`) | X6: per account or per key, each only tighter: maximum order size, maximum notional, maximum open orders, maximum request rate, checked in `fbx-api` before the writer (409 `account_limit`, 429 `rate`). Maximum position per asset and an optional daily loss limit need the writer's state, so X6b checks them in the writer from limits carried by the request: a record format change, tier A | a position limit counts sealed orders as open, as funds do (`001-crypto-batch-demo.md:91-94`) | X6; `account_limit_refuses_an_order_over_the_set_size`; X6b later |
+| **UAT and production segregation** | **partly**: `FBX_ENVIRONMENT` `local`, `certification` or `production` (`main.rs:474`); production refuses the faucet and key creation by page (`001-api-and-accounts.md:247-250`); every signature covers the journal's generation, so a request signed for one environment's journal is refused 401 `generation` on another's (`001-api-and-accounts.md:293-303`); separate hosts and key stores | X1: every answer carries `environment` beside `watermark` and `generation`; certification answers say test money; distinct base URLs listed in the guide; the CCXT adapter's `set_sandbox_mode(True)` ([Manual](https://raw.githubusercontent.com/ccxt/ccxt/master/wiki/Manual.md)) selects the certification URL and the adapter refuses any answer whose `environment` differs from the one chosen | none | X1; `every_answer_names_its_environment` |
+
+Drop copy elsewhere: CME's is "a read-only interface that does not support order entry or
+cancellation", sending acknowledgements, execution reports and fills
+([CME FAQ](https://www.cmegroup.com/globex/trade-on-cme-globex/dropcopy-faq.html)); Coinbase
+Exchange's FIX drop copy session receives "execution reports for all orders placed through any FIX
+session or REST API associated with your API key"
+([Coinbase](https://docs.cdp.coinbase.com/exchange/fix-api/drop-copy)). X4 matches both: read
+only, every order event and fill, whatever placed it. Ours is per account, not per key.
+
+**Who changes X5 and X6.** The account, through an AAL2 session only, never a trade key, so a
+runaway program cannot loosen its own limits. Each change is a row in an append-only table in the
+key store (who, when, old, new) and in the request log; journaling them is the same later format
+change as X6b. If the settings cannot be read, orders are refused 503 `unavailable` with outcome
+`not_applied`: fail closed.
+
+### 7.1 X2: the cancel-after timer (the owner's hard gate)
+
+- **Arm**: `POST /v1/orders/cancel-after {"timeout_ms": n}` with a `trade` key whose
+  `cancel_after` option is on. The answer is `{armed_until}`, server time. Each call re-arms; `0`
+  disarms. Bounds are `fbx-budget` constants: `CANCEL_AFTER_MIN_MS` 5,000, `CANCEL_AFTER_MAX_MS`
+  600,000; outside them 400 `range`. Kraken's equivalent advises a call every 15 to 30 s with a
+  60 s timeout ([Kraken](https://docs.kraken.com/api/docs/rest-api/cancel-all-orders-after)); the
+  bot uses 30,000 ms, re-armed every 10,000.
+- **Lapse**: the service loop checks deadlines each turn. A lapsed timer submits the account's
+  cancel-all; its record carries `cause: "cancel_after"` and the key id. Orders carry no key, so
+  it cancels the whole account. Adding `cause` is a record format change (tier A).
+- **Sealed orders**: cancelled at once if unsealed; queued if sealed, applied after the outcome
+  unless filled. So at most one batch can still fill.
+- **Outage and restart**: the deadline is written to the key store before the arm is answered,
+  and kept in memory. A restart loads every deadline, and any that lapsed while down fires before
+  the first seal after the start. In a records outage the cancel waits, and no seal happens until
+  it is taken. If the key store fails, arms are refused 503, and timers already in memory still
+  lapse.
+- **Checks (each fails first)**: arm 5,000 and stop: one `cancel_all` with the cause within the
+  deadline plus one turn; a sealed order's queued cancel applies after its outcome; kill the
+  server while armed, wait past the deadline, restart: the cancel precedes the first seal; a
+  records outage across the deadline: the cancel precedes the first seal after it; re-arm extends;
+  `0` disarms; a key without the option is refused 403 `scope`.
+
+## 8. Slices and gates
 
 Each slice starts only when its gates are merged on `main`. Sizes are builder estimates (S 1-2
-days, M 3-5, L over 2 weeks).
+days, M 3-5, L over 2 weeks). The exchange controls come first; the bot uses them as any client.
 
 | # | Repo | Slice | Gates | Size |
 | --- | --- | --- | --- | --- |
-| E1 | exchange | label and operator lists, start refusals, `environment`, `GET /v1/account`, page disclosure | none | M |
-| E3 | exchange | cancel-after timer | none | M |
-| E2 | exchange | 24 h share, outside mid on the page | E1, decision 3 | S |
+| X1 | exchange | `environment` in every answer | none | S |
+| X2 | exchange | cancel-after timer, with the record field | none | L, tier A |
+| X3 | exchange | mass cancel by side, fuller reply | none | S |
+| X4 | exchange | drop copy event list | 1r slice A | S to M |
+| X5 | exchange | account price collars | #254 | M |
+| X6 | exchange | account pre-trade limits (per order, rate) | none | M |
+| E1 | exchange | liquidity and operator lists, start refusals, `GET /v1/account`, disclosure, outside mid on the page | X1 | M |
+| E2 | exchange | 24 h share | E1 | S |
+| X6b | exchange | position and daily loss in the writer | a record format | L, tier A |
 | C0 | ccxt | plan: draft 4 updated | this plan | S |
-| C1 | ccxt | sync trading core | C0, #246 | M |
+| C1 | ccxt | sync trading core, sandbox switch | X1, #246 | M |
 | C2 | ccxt | async class, ccxt registration | C1 | S |
 | C3 | ccxt | curves, ticker, trades, candles | 1r slices B and C | S to M |
-| C4 | ccxt | bot, policy, limits, stop | C1, E1, E3, #254, 1r slice A | M |
-| C5 | ccxt | stop drill, image and egress | C4, #255 | S to M |
-| C6 | ccxt | guide | C1 | S |
+| C4 | ccxt | bot, policy, limits through X5 and X6, stop | C1, X2, X5, X6, E1, #254, 1r slice A | M |
+| C5 | ccxt | stop and dead-man drill, image and egress | C4, #255 | S to M |
+| C6 | ccxt | guide, every control in it; its Python blocks run by `pytest-markdown-docs` ([repo](https://github.com/modal-labs/pytest-markdown-docs)) | C1, X1 to X6 | S |
 | C7 | ccxt | soak | C4 | M |
-| C8 | ccxt | run on the pilot | C5, C7, #255, decision 2 | S |
+| C8 | ccxt | run on the home server | C5, C7, #255 | S |
 | C9 | ccxt | Freqtrade spike; upstream CCXT PR | C2, C3 | S; M to L |
 | C10 | ccxt | Hummingbot spike, on demand | C3 | L |
 
-## 8. Checks (each fails before its code, with a planted counterexample)
+The bot runs nowhere before X2 is merged and deployed (owner, 2026-11-30).
+
+## 9. Checks (each fails before its code, with a planted counterexample)
 
 All run against a real local exchange (`deploy/compose.yaml` at a pinned commit) with fake
-Coinbase and Kraken books over TLS driven by a fixed seed. No mock of the exchange.
+Coinbase and Kraken books over TLS driven by a fixed seed. No mock of the exchange. The controls'
+own checks are in section 7.
 
 | Property | Input | Planted failure that must go red |
 | --- | --- | --- |
-| Signing, units, errors | published vectors (`001-api-and-accounts.md:324-332`), real answers | a wrong body hash |
-| No book claimed | `has` and C3 fixture of a clear, a no-trade and a hold | `fetchOrderBook` returning curves |
-| Clearing-price effect | seeded tester walks the price down 9% against the bot | a bot with rule 3 disabled: more than one clear outside 1% |
-| One commitment per batch | outside mid jumps inside a batch | a bot that cancels mid-batch |
+| No book claimed | `has`; a clear, a no-trade and a hold | `fetchOrderBook` returning curves |
+| Clearing-price effect | a seeded tester walks the price down 9% against the bot | a bot with policy rule 3 off: more than one clear outside 1% |
+| One commitment per batch | the outside mid jumps inside a batch | a bot that cancels mid-batch |
 | Off-market quotes | the fake books and the bot's log | a bot priced from our `reference` |
 | Loss | a 20% gap in the fake books | a bot with the trigger off |
-| Stop | quotes resting, one sealed, one place with its answer dropped by a proxy | revoke before cancel leaves orders: the drill reports them |
-| Dead-man | the bot container killed | no cancel within 30 s plus one outcome |
+| Stop | quotes resting, one sealed, one place with its answer dropped by a proxy | revoke before cancel: the drill reports the orders left |
+| Dead-man | the bot container killed, then the home line cut | no cancel within 30 s plus one outcome |
 | 401, 429 | its key revoked; a second key on the account sending 25 a second | a bot that keeps quoting |
 | Privilege | the built image and the container's network | an operator key file in the image; egress to the internal listener allowed |
-| Alarms | each fault above, on the stack | an alarm rule removed |
-| Guide | its Python blocks via `pytest-markdown-docs` ([repo](https://github.com/modal-labs/pytest-markdown-docs)) | a broken step |
+| Alarms | each fault above | an alarm rule removed |
 | Soak (C7) | 2,400 batches at 500 ms and 240 at 60,000 ms, seeded human-like orders | 95% of marketable orders (within 0.6% of `m`) fill within 2 batches near `m`; no breach |
 | Freqtrade (C9) | its `test_ccxt_compat.py` ([repo](https://github.com/freqtrade/freqtrade/blob/develop/tests/exchange_online/test_ccxt_compat.py)) and a dry-run strategy at a pinned version | any failure keeps it unproven |
 
-## 9. Hosting and cost
+## 10. Hosting: a home server (owner, 2026-11-30)
 
-The pilot host is out: it holds the exchange's secrets.
+The owner chose a home server (a DL380) over AWS, on his condition: "cancel-after timer must
+protect from orders resting on exchange." So X2 is a hard gate. The pilot host is out: it holds
+the exchange's secrets.
 
-| | DL380 at home | t4g.nano, another region |
+| | DL380 at home (chosen) | t4g.nano (not chosen) |
 | --- | --- | --- |
-| Money | no new bill | $0.0042 an hour ≈ $3.07, 8 GB gp3 $0.64, public IPv4 $0.005 an hour ≈ $3.65: ≈ $7.36 a month ([EC2](https://b0.p.awsstatic.com/pricing/2.0/meteredUnitMaps/ec2/USD/current/ec2-ondemand-without-sec-sel/US%20East%20(N.%20Virginia)/Linux/index.json), [EBS](https://b0.p.awsstatic.com/pricing/2.0/meteredUnitMaps/ec2/USD/current/ebs.json), [VPC](https://aws.amazon.com/vpc/pricing/); us-east-1 prices, the other region's to confirm) |
-| Traffic | home line | about 8 GB a month out (6 requests a second × 0.5 KB, an estimate), under the 100 GB free ([EC2 pricing](https://aws.amazon.com/ec2/pricing/on-demand/)) |
-| Uptime | power, line and CI reboots; CI secrets on the same box | a managed instance |
-| Clock | chrony needed: signing allows 5 s (`001-api-and-accounts.md:313-315`), the mid 2 s | Amazon Time Sync |
-| Monitoring | exchange-side alarms (6.6) | the same; basic instance metrics |
+| Money | no new bill | ≈ $7.36 a month: $3.07 instance, $0.64 for 8 GB gp3, $3.65 public IPv4 ([EC2](https://b0.p.awsstatic.com/pricing/2.0/meteredUnitMaps/ec2/USD/current/ec2-ondemand-without-sec-sel/US%20East%20(N.%20Virginia)/Linux/index.json), [EBS](https://b0.p.awsstatic.com/pricing/2.0/meteredUnitMaps/ec2/USD/current/ebs.json), [VPC](https://aws.amazon.com/vpc/pricing/)); traffic about 8 GB a month, under 100 GB free ([EC2 pricing](https://aws.amazon.com/ec2/pricing/on-demand/)) |
+| Risks accepted | power, home line and CI reboots stop the bot; the box also holds CI secrets | n/a |
+| Protection | X2 cancels within 30 s plus one outcome; K2 from the operator's laptop | same |
+| Clock | chrony checked at start and each minute: signing allows 5 s (`001-api-and-accounts.md:313-315`), the mid 2 s; out of bounds, the bot stops | Amazon Time Sync |
 
-Either way: the key file is copied once over SSH into a root-only 0600 file and mounted
-read-only; systemd restarts the container, which reconciles before quoting; E3 cancels if it
-dies; K2 runs from the operator's laptop.
+The key file goes once over SSH into a root-only 0600 file, mounted read-only, outside the CI
+runner's account. systemd restarts the container, which reconciles before quoting. Egress: the
+public address, Coinbase, Kraken and NTP only.
 
-## 10. Owner decisions
+## 11. Owner decisions (2026-11-30)
 
-1. **Approve section 5's policy and run the bot in certification** on 6.3's limits? Recommended:
-   yes.
-2. **Host**: a t4g.nano in a region other than the exchange's (≈ $7.36 a month), or a DL380 (no
-   bill, home uptime, beside CI secrets)? Recommended: the t4g.nano.
-3. **Disclosure**: the page line, the outside mid beside our reference, and the 24 h share?
-   Recommended: yes.
-4. **A fine-grained read token** for fbx-exchange as an fbx-ccxt Actions secret, for C1 onward?
-   Recommended: yes.
+1. Policy (section 5) and limits (6.3): **approved**.
+2. Host: **a home DL380**, with X2 as a hard gate (section 10).
+3. Disclosure and the outside mid beside our reference: **agreed** (E1, E2).
+4. CI access to fbx-exchange: **agreed**. fbx-custody uses a read-only deploy key in the secret
+   `FBX_EXCHANGE_DEPLOY_KEY` (fbx-custody `.github/workflows/ci.yml:90`), so fbx-ccxt uses the
+   same, which reaches that one repo only. The owner's steps:
+   1. On his own machine: `ssh-keygen -t ed25519 -N "" -C fbx-ccxt-ci -f fbx-ccxt-ci`.
+   2. fbx-exchange on GitHub → Settings → Deploy keys → Add deploy key: title `fbx-ccxt CI`, paste
+      `fbx-ccxt-ci.pub`, leave "Allow write access" off.
+   3. fbx-ccxt → Settings → Secrets and variables → Actions → New repository secret: name
+      `FBX_EXCHANGE_DEPLOY_KEY`, paste the private file `fbx-ccxt-ci`.
+   4. Delete both local files. Never paste the key in chat.
 
-## 11. Risks
+## 12. Risks
 
 - The bot moves price in a thin market (section 5, "What remains").
-- The owner is a tester and will trade with it; the audit counts it and the page says so.
-- No quotes while Coinbase or Kraken fails, on purpose.
-- ccxt registration may break on a release; the upstream PR removes it.
+- A home outage stops quoting; X2 removes its orders, sealed ones after their outcome.
 
 ## Codex review round 1 and rulings
 
 Review: `~/claude/fbx-next/design-review-2026-11-18/plan-1zl-codex1.txt`. All eight accepted.
 
-1. Price and conflicts (P1): the false bound is removed; policy section 5 with what remains.
-2. Limits and stopping (P1): worst-case exposure and balance bound (6.3); cancel before revoke,
-   outage, dead-man (6.5).
-3. Gate and ordinary client (P1): server lists fail closed by environment and mainnet; operator
-   accounts declared; audit; what cannot be proven (6.1).
-4. Order book (P1): `fetchOrderBook` false, curves as curves, no bid or ask (section 4).
-5. Funding (P2): both faucet modes, band relative to the start, bot claims shown apart (6.4).
-6. Delivery (P2): 500 ms and 60,000 ms cited and soaked; gates on merged slices (section 7).
-7. Checks (P2): each with its input and a planted failure (section 8).
-8. Hosting (P2): full comparison, secrets, restart, dead-man; a decision (section 9).
+1. Price and conflicts (P1): false bound removed; policy, section 5.
+2. Limits and stopping (P1): worst case and balance bound (6.3); cancel before revoke (6.5).
+3. Gate and ordinary client (P1): fail-closed server lists, declared accounts, audit (6.1).
+4. Order book (P1): `fetchOrderBook` false, curves as curves (section 4).
+5. Funding (P2): both faucet modes, bot claims shown apart (6.4).
+6. Delivery (P2): 500 ms and 60,000 ms cited and soaked; gates on merged slices (section 8).
+7. Checks (P2): each with its input and a planted failure (section 9).
+8. Hosting (P2): full comparison, secrets, restart, dead-man; a decision (section 10).
+
+Owner decisions of 2026-11-30: section 11; controls: section 7.
