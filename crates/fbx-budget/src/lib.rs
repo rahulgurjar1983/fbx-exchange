@@ -199,14 +199,12 @@ pub const TIMER_WITNESS_BOUND: Duration = ms(1_000);
 /// At a start, every armed deadline at or before now plus this fires (plan 1zl section 7.1,
 /// "Leadership").
 pub const TIMER_RESTART_MARGIN: Duration = ms(1_000);
-/// The most lapses the timer task submits in a second (plan 1zl section 7.1, "Capacity").
+/// The most lapse cancel-alls the service journals in a second (plan 1zl section 7.1, "Capacity").
 pub const LAPSES_PER_SECOND: u32 = 32;
 /// The window `LAPSES_PER_SECOND` counts submissions in: one second.
 pub const LAPSE_WINDOW: Duration = ms(1_000);
-/// How long the timer task waits before it resends a cancel-all-and-hold the writer refused.
+/// How long the timer task waits before it tries again a lapse record the key store failed.
 pub const TIMER_RETRY: Duration = ms(250);
-/// The longest the timer task sleeps between looks at its deadlines, so a wall step is seen.
-pub const TIMER_POLL: Duration = ms(50);
 
 /// How often the verifier runs a pass over the backup (spec 1n section 2).
 pub const VERIFIER_EVERY: Duration = ms(10_000);

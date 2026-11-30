@@ -17,7 +17,7 @@ use fbx_journal::{
 };
 
 use crate::book::{Book, Confirmed, Final, Resume, Settled, Tx};
-use crate::error::{Reason, WriterError};
+use crate::error::WriterError;
 use crate::ledgers::{
     ChainReading, Cut, DepositView, KeyView, Landing, Ledgers, RailState, Watch, WithdrawalState,
     WithdrawalView, rail_asset,
@@ -115,8 +115,6 @@ pub struct Writer {
     asks: BTreeMap<String, BTreeSet<AccountId>>,
     pending: Option<Stopped>,
     stamp: Option<Box<Stamp>>,
-    holds: BTreeMap<AccountId, u64>,
-    released: BTreeMap<AccountId, u64>,
 }
 
 /// A trusted clock reading for a `segment_confirmed`: its time and error, or `None` while the
@@ -479,8 +477,6 @@ impl Writer {
             asks: BTreeMap::new(),
             pending: None,
             stamp,
-            holds: BTreeMap::new(),
-            released: BTreeMap::new(),
         };
         writer.renew_now().await?;
         writer.found = writer.head();
@@ -511,14 +507,6 @@ impl Writer {
     ) -> Result<Handled, WriterError> {
         self.running()?;
         in_range(&request, reference)?;
-        if let Request::Place(Place { account, .. }) | Request::Modify { account, .. } = request
-            && self.holds.contains_key(&account)
-        {
-            return Err(WriterError::refused_as(
-                Reason::Held,
-                "the account's cancel-after timer lapsed; it is held until a new arm or a resume",
-            ));
-        }
         if let Request::OpenAccount(account) = request
             && self.chain.format() == RecordFormat::Two
             && fbx_journal::is_ledger(account)
@@ -546,81 +534,6 @@ impl Writer {
         self.commit(tx).await?;
         self.stop.unlatch(latch);
         Ok(Handled { position, answer })
-    }
-
-    /// Cancels every order of `account` and holds the account, in one step (plan 1zl section
-    /// 7.1, "The hold"): the hold is set first, so from this call on no place or modify of the
-    /// account is taken until [`Writer::release_hold`] names a newer arm than `lapse`. The only
-    /// record is the ordinary `cancel_all`, so replay needs nothing of the timer.
-    ///
-    /// # Errors
-    ///
-    /// As [`Writer::handle`]; a refusal keeps the hold. Refused [`Reason::Held`], changing
-    /// nothing, when a release has already named a newer arm than `lapse`.
-    pub async fn cancel_all_hold(
-        &mut self,
-        account: AccountId,
-        lapse: u64,
-        now: UtcMicros,
-        reference: Option<Price>,
-    ) -> Result<Handled, WriterError> {
-        self.running()?;
-        if self.released.get(&account).is_some_and(|r| lapse < *r) {
-            return Err(WriterError::refused_as(
-                Reason::Held,
-                "a newer arm has released this lapse",
-            ));
-        }
-        self.hold(account, lapse)?;
-        self.handle(Request::CancelAll(account), now, reference)
-            .await
-    }
-
-    /// Holds `account` for the lapse numbered `lapse`, writing nothing: its places and modifies
-    /// are refused [`Reason::Held`] before the engine; cancels pass. A hold never moves back to
-    /// an older lapse, and one older than an arm a release has named is ignored.
-    ///
-    /// # Errors
-    ///
-    /// Fails once the writer has stopped.
-    pub fn hold(&mut self, account: AccountId, lapse: u64) -> Result<(), WriterError> {
-        self.running()?;
-        if self.released.get(&account).is_some_and(|r| lapse < *r) {
-            return Ok(());
-        }
-        let held = self.holds.entry(account).or_insert(lapse);
-        *held = (*held).max(lapse);
-        Ok(())
-    }
-
-    /// Releases the hold on `account` if `arm` is newer than its lapse, after checking that
-    /// this writer still holds the lease, so a deposed writer releases nothing. Says whether
-    /// it released one. It remembers `arm`, so a later hold or cancel-all-and-hold of an older
-    /// lapse changes nothing; the lease is checked only when a hold is cleared.
-    ///
-    /// # Errors
-    ///
-    /// Fails once the writer has stopped, and if the lease cannot be renewed.
-    pub async fn release_hold(
-        &mut self,
-        account: AccountId,
-        arm: u64,
-    ) -> Result<bool, WriterError> {
-        self.running()?;
-        let clears = self.holds.get(&account).is_some_and(|lapse| *lapse < arm);
-        if clears {
-            self.renew_now().await?;
-            self.holds.remove(&account);
-        }
-        let released = self.released.entry(account).or_insert(arm);
-        *released = (*released).max(arm);
-        Ok(clears)
-    }
-
-    /// The lapse `account` is held for, if it is held.
-    #[must_use]
-    pub fn hold_lapse(&self, account: AccountId) -> Option<u64> {
-        self.holds.get(&account).copied()
     }
 
     /// Seals the open batch for the `scheduled` time at `now`, with the frozen `reference`,

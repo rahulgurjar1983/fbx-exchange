@@ -47,12 +47,6 @@ impl TimerState {
             other => return Err(TimerError::Other(format!("unknown timer state {other}"))),
         })
     }
-
-    /// Whether the writer must hold the account: from the lapse until a new arm or a resume.
-    #[must_use]
-    pub const fn bars(self) -> bool {
-        matches!(self, Self::Lapsing | Self::Held)
-    }
 }
 
 /// One account's timer as the store holds it.
@@ -193,12 +187,10 @@ pub enum Who {
 /// What a change did.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Changed {
-    /// The change committed; `released` says it left `held`, so the writer's hold must go.
+    /// The change committed.
     New {
         /// The timer after it.
         timer: Timer,
-        /// Whether it left `held`.
-        released: bool,
     },
     /// A known operation: its first answer, and the timer as it is now.
     Repeat {
@@ -444,10 +436,7 @@ impl Timers {
         let after = next(&before, change, now)?;
         Self::record(&tx, &after, who, change, op, &body).await?;
         self.finish(tx).await?;
-        Ok(Changed::New {
-            timer: after,
-            released: before.state == TimerState::Held,
-        })
+        Ok(Changed::New { timer: after })
     }
 
     /// Moves the account's timer from `armed` at `arm` to `lapsing`, by compare-and-set

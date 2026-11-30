@@ -22,6 +22,7 @@ const PENDING_MAX_AGE: Duration = fbx_budget::PENDING_REPORT_MAX_AGE;
 const SAMPLE_EVERY: Duration = fbx_budget::SAMPLE_EVERY;
 const SNAPSHOT_RETRY: Duration = fbx_budget::SNAPSHOT_RETRY;
 const SKIPS_PER_STEP: usize = fbx_budget::SKIPS_PER_STEP;
+const TIMER_WITNESS_BOUND: Duration = fbx_budget::TIMER_WITNESS_BOUND;
 
 /// The service's settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -266,6 +267,83 @@ pub struct Service<C, F> {
     inherited: Option<u64>,
     last_stamp: UtcMicros,
     last_stamp_health: ClockHealth,
+    lapses: Box<Lapses>,
+}
+
+/// What the service tells the timer task about the cancel-after deadlines it enforces (plan 1zl
+/// section 7.1, "The rule", item 2), in the order its steps made them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lapsed {
+    /// The deadline of `arm` passed at a step whose journal head was `head`: from then on the
+    /// account's places and modifies are refused.
+    Fired {
+        /// The account.
+        account: fbx_core::AccountId,
+        /// The arm whose deadline passed.
+        arm: u64,
+        /// The journal head at that step.
+        head: Position,
+    },
+    /// The cancel-all for the lapse of `arm` was journaled at `cancel`.
+    Cancelled {
+        /// The account.
+        account: fbx_core::AccountId,
+        /// The arm whose deadline passed.
+        arm: u64,
+        /// The cancel-all's position.
+        cancel: Position,
+    },
+    /// A step at the monotonic time `mono`, after `cancels` cancel-alls in all.
+    Stepped {
+        /// The step's monotonic time.
+        mono: Duration,
+        /// The cancel-alls the service has journaled for lapses since it started.
+        cancels: u64,
+    },
+}
+
+/// One account's cancel-after entry: the newest arm the service has heard of, its deadline on
+/// the wall and monotonic clocks (`None` once disarmed), whether it fired and whether its
+/// cancel-all is done.
+#[derive(Debug, Clone, Copy)]
+struct Deadline {
+    arm: u64,
+    at: Option<(u64, Duration)>,
+    fired: bool,
+    cancelled: bool,
+}
+
+impl Deadline {
+    /// Due when the monotonic deadline has passed, or, while the wall clock is trusted, when the
+    /// wall deadline has passed or the two clocks have drifted apart by more than
+    /// `TIMER_WITNESS_BOUND` since the arm (plan 1zl section 7.1, "Clock").
+    fn due(&self, r: &Reading) -> bool {
+        let Some((wall, mono)) = self.at else {
+            return false;
+        };
+        if r.mono >= mono {
+            return true;
+        }
+        if r.fault() {
+            return false;
+        }
+        if r.wall.get() >= wall {
+            return true;
+        }
+        let armed = i128::from(wall).saturating_sub(micros_i(mono));
+        let now = i128::from(r.wall.get()).saturating_sub(micros_i(r.mono));
+        now.saturating_sub(armed).unsigned_abs() > TIMER_WITNESS_BOUND.as_micros()
+    }
+}
+
+/// The service's cancel-after table and what it has not yet told the timer task.
+#[derive(Debug, Default)]
+struct Lapses {
+    table: BTreeMap<fbx_core::AccountId, Deadline>,
+    notes: Vec<Lapsed>,
+    window: Duration,
+    used: u32,
+    cancels: u64,
 }
 
 impl<C: Clock + 'static, F: Feed> Service<C, F> {
@@ -347,6 +425,7 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
                 error_ns: u64::MAX,
                 synced: false,
             },
+            lapses: Box::default(),
         }
     }
 
@@ -1132,6 +1211,9 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
             Progress::Idle | Progress::Behind => (false, r),
         };
         self.snapshot(&r).await?;
+        if !self.lapse(&r).await {
+            return self.writer.keep_lease().await;
+        }
         let due = self
             .last_archive
             .is_none_or(|at| r.mono.saturating_sub(at) >= ARCHIVE_EVERY);
@@ -1159,56 +1241,188 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
     /// the reference. A faucet claim is for the UTC day of its record's time, whatever day it
     /// names.
     pub async fn handle(&mut self, request: Request) -> Result<Handled, Refusal> {
-        self.handle_as(request, None).await
+        self.handle_as(request).await
     }
 
-    /// Cancels every order of `account` and holds it for the lapse `lapse`, in one writer step,
-    /// refused and admitted as a cancel-all is (plan 1zl section 7.1, "The hold").
-    ///
-    /// # Errors
-    ///
-    /// As [`Service::handle`] for a cancel-all; a refusal keeps the hold.
-    pub async fn cancel_all_hold(
-        &mut self,
-        account: fbx_core::AccountId,
-        lapse: u64,
-    ) -> Result<Handled, Refusal> {
-        self.handle_as(Request::CancelAll(account), Some(lapse))
-            .await
-    }
-
-    /// Holds `account` for the lapse `lapse`, writing nothing, even in a records outage.
-    ///
-    /// # Errors
-    ///
-    /// Fails once the writer has stopped.
-    pub fn hold(&mut self, account: fbx_core::AccountId, lapse: u64) -> Result<(), Refusal> {
-        self.writer
-            .hold(account, lapse)
-            .map_err(|e| Refusal::Failed(e.to_string()))
-    }
-
-    /// Releases the hold on `account` if `arm` is newer than its lapse, while the lease holds.
-    ///
-    /// # Errors
-    ///
-    /// Fails once the writer has stopped or the lease cannot be renewed.
-    pub async fn release_hold(
+    /// Takes an arm of `account`'s cancel-after timer: deadline `wall` on the trusted wall clock
+    /// and `mono` on the monotonic clock. Only a strictly newer `arm` than the one held replaces
+    /// it, so arms that arrive out of order keep the newest (plan 1zl section 7.1).
+    pub fn arm_timer(
         &mut self,
         account: fbx_core::AccountId,
         arm: u64,
-    ) -> Result<bool, Refusal> {
-        self.writer
-            .release_hold(account, arm)
-            .await
-            .map_err(|e| Refusal::Failed(e.to_string()))
+        wall: UtcMicros,
+        mono: Duration,
+    ) {
+        self.set_timer(account, arm, Some((wall.get(), mono)));
     }
 
-    async fn handle_as(
-        &mut self,
-        request: Request,
-        lapse: Option<u64>,
-    ) -> Result<Handled, Refusal> {
+    /// Takes a disarm, or a resume, of `account`'s timer at `arm`: only a strictly newer `arm`
+    /// ends the entry, and it stays as a disarmed one so an older arm arriving later is ignored.
+    pub fn disarm_timer(&mut self, account: fbx_core::AccountId, arm: u64) {
+        self.set_timer(account, arm, None);
+    }
+
+    fn set_timer(&mut self, account: fbx_core::AccountId, arm: u64, at: Option<(u64, Duration)>) {
+        if self
+            .lapses
+            .table
+            .get(&account)
+            .is_some_and(|d| d.arm >= arm)
+        {
+            return;
+        }
+        self.lapses.table.insert(
+            account,
+            Deadline {
+                arm,
+                at,
+                fired: false,
+                cancelled: false,
+            },
+        );
+    }
+
+    /// Loads the key store's live timers at a start, before any order is taken (plan 1zl
+    /// section 7.1, "Leadership"). An armed one whose wall deadline is at or before now plus
+    /// `TIMER_RESTART_MARGIN`, every armed one while the wall clock is not trusted, and every one
+    /// when `all_due` (after a region-loss recovery) is due at once; a `lapsing` one is fired and
+    /// its cancel-all is sent again; a `held` one is fired and cancelled.
+    pub fn load_timers(&mut self, timers: &[crate::timers::Timer], all_due: bool) {
+        use crate::timers::TimerState;
+        let r = self.read();
+        let margin = micros_u(fbx_budget::TIMER_RESTART_MARGIN);
+        for timer in timers {
+            let lapsed = |cancelled| Deadline {
+                arm: timer.lapse.unwrap_or(timer.arm).saturating_sub(1),
+                at: None,
+                fired: true,
+                cancelled,
+            };
+            let entry = match (timer.state, timer.deadline) {
+                (TimerState::Armed, Some(deadline)) => {
+                    let wall = deadline.get();
+                    let now = all_due || r.fault() || wall <= r.wall.get().saturating_add(margin);
+                    let left = Duration::from_micros(wall.saturating_sub(r.wall.get()));
+                    Deadline {
+                        arm: timer.arm,
+                        at: Some((
+                            wall,
+                            if now {
+                                r.mono
+                            } else {
+                                r.mono.saturating_add(left)
+                            },
+                        )),
+                        fired: false,
+                        cancelled: false,
+                    }
+                }
+                (TimerState::Lapsing, _) => lapsed(false),
+                (TimerState::Held, _) => lapsed(true),
+                (TimerState::Armed | TimerState::Disarmed, _) => continue,
+            };
+            self.lapses.table.insert(timer.account, entry);
+        }
+    }
+
+    /// What the service has to tell the timer task since it last asked, in step order; steps
+    /// with nothing between them are kept as the last one only, so notes nobody takes stay as
+    /// many as the lapses.
+    pub fn take_lapsed(&mut self) -> Vec<Lapsed> {
+        std::mem::take(&mut self.lapses.notes)
+    }
+
+    /// Whether `account` is held at the reading `r`: its deadline fired, at an earlier step or
+    /// now.
+    fn held(&mut self, account: fbx_core::AccountId, r: &Reading) -> bool {
+        let head = self.writer.head();
+        let Lapses { table, notes, .. } = &mut *self.lapses;
+        let Some(entry) = table.get_mut(&account) else {
+            return false;
+        };
+        if !entry.fired && entry.due(r) {
+            entry.fired = true;
+            notes.push(Lapsed::Fired {
+                account,
+                arm: entry.arm,
+                head,
+            });
+        }
+        entry.fired
+    }
+
+    /// Fires every entry due at `r` and journals the waiting cancel-alls, at most
+    /// `LAPSES_PER_SECOND` in a `LAPSE_WINDOW`, each as a client's cancel-all is. One refused for
+    /// a records outage or a seal catch-up waits for a later step; any other refusal ends it.
+    /// `false` once the writer has stopped.
+    async fn lapse(&mut self, r: &Reading) -> bool {
+        let head = self.writer.head();
+        let Lapses { table, notes, .. } = &mut *self.lapses;
+        for (account, entry) in table.iter_mut() {
+            if !entry.fired && entry.due(r) {
+                entry.fired = true;
+                notes.push(Lapsed::Fired {
+                    account: *account,
+                    arm: entry.arm,
+                    head,
+                });
+            }
+        }
+        if r.mono.saturating_sub(self.lapses.window) >= fbx_budget::LAPSE_WINDOW {
+            self.lapses.window = r.mono;
+            self.lapses.used = 0;
+        }
+        let room = fbx_budget::LAPSES_PER_SECOND.saturating_sub(self.lapses.used);
+        let waiting: Vec<(fbx_core::AccountId, u64)> = self
+            .lapses
+            .table
+            .iter()
+            .filter(|(_, d)| d.fired && !d.cancelled)
+            .map(|(account, d)| (*account, d.arm))
+            .take(usize::try_from(room).unwrap_or(usize::MAX))
+            .collect();
+        let mut running = true;
+        for (account, arm) in waiting {
+            let outcome = self.handle_as(Request::CancelAll(account)).await;
+            let done = match outcome {
+                Ok(Handled { position, answer })
+                    if matches!(answer.reply, fbx_core::engine::Reply::CancelAll { .. }) =>
+                {
+                    self.lapses.used = self.lapses.used.saturating_add(1);
+                    self.lapses.cancels = self.lapses.cancels.saturating_add(1);
+                    self.lapses.notes.push(Lapsed::Cancelled {
+                        account,
+                        arm,
+                        cancel: position,
+                    });
+                    true
+                }
+                Ok(_) | Err(Refusal::RecordsUnavailable | Refusal::Opening) => break,
+                Err(Refusal::Failed(_)) => {
+                    running = false;
+                    break;
+                }
+                Err(_) => true,
+            };
+            if let Some(entry) = self.lapses.table.get_mut(&account)
+                && entry.arm == arm
+            {
+                entry.cancelled = done;
+            }
+        }
+        let stepped = Lapsed::Stepped {
+            mono: r.mono,
+            cancels: self.lapses.cancels,
+        };
+        match self.lapses.notes.last_mut() {
+            Some(last @ Lapsed::Stepped { .. }) => *last = stepped,
+            _ => self.lapses.notes.push(stepped),
+        }
+        running
+    }
+
+    async fn handle_as(&mut self, request: Request) -> Result<Handled, Refusal> {
         let failed = |e: WriterError| Refusal::Failed(e.to_string());
         self.last_stamp = UtcMicros::new(0);
         let r = self.read();
@@ -1250,6 +1464,12 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
         if passed && !cancel {
             return Err(Refusal::Opening);
         }
+        if let Request::Place(fbx_core::engine::Place { account, .. })
+        | Request::Modify { account, .. } = request
+            && self.held(account, &now)
+        {
+            return Err(Refusal::Typed(fbx_server::Reason::Held));
+        }
         let (at, _) = self.stamp(&now);
         let request = match request {
             Request::Faucet(account, _) => Request::Faucet(
@@ -1259,15 +1479,7 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
             other => other,
         };
         let reference = reference(self.writer.last_clear(), self.feed.latest(), at);
-        let handled = match (request, lapse) {
-            (Request::CancelAll(account), Some(lapse)) => {
-                self.writer
-                    .cancel_all_hold(account, lapse, at, reference)
-                    .await
-            }
-            (request, _) => self.writer.handle(request, at, reference).await,
-        };
-        match handled {
+        match self.writer.handle(request, at, reference).await {
             Ok(handled) => {
                 self.wrote();
                 Ok(handled)
