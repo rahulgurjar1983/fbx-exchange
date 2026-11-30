@@ -156,3 +156,35 @@ fn a_fetched_quote_that_would_fail_the_checks_does_not_replace_a_good_one() {
     assert!(feed.offer(newer, at(NOW)));
     assert_eq!(feed.latest(), Some(newer));
 }
+
+#[test]
+fn reference_at_names_the_time_its_price_is_from() {
+    let clear = (Price::new(7_000_000), at(NOW - 9 * MINUTE));
+    assert_eq!(
+        fbx_api::reference_at(Some(clear), Some(quote(NOW - SECOND)), at(NOW)),
+        Some(clear),
+        "a clear under 10 minutes old, with the clear's time"
+    );
+    let old = (Price::new(7_000_000), at(NOW - 10 * MINUTE));
+    assert_eq!(
+        fbx_api::reference_at(Some(old), Some(quote(NOW - SECOND)), at(NOW)),
+        Some((Price::new(QUOTE_MID), at(NOW - SECOND))),
+        "a usable quote, with the quote's own time"
+    );
+    assert_eq!(
+        fbx_api::reference_at(Some(old), Some(quote(NOW - 11 * SECOND)), at(NOW)),
+        None,
+        "neither counts"
+    );
+    for (last, q) in [
+        (Some(clear), Some(quote(NOW - SECOND))),
+        (Some(old), Some(quote(NOW - SECOND))),
+        (Some(old), None),
+    ] {
+        assert_eq!(
+            fbx_api::reference_at(last, q, at(NOW)).map(|(price, _)| price),
+            reference(last, q, at(NOW)),
+            "reference is reference_at's price"
+        );
+    }
+}
