@@ -296,8 +296,7 @@ def tools():
             fail(f"{tool} is required")
 
 
-def main():
-    tools()
+def main_page(stage=None):
     codes = refusal_codes()
     project = f"fbx-page-{os.getpid()}"
     with tempfile.TemporaryDirectory() as tmp:
@@ -326,7 +325,7 @@ def main():
                 fail("the key command printed something other than one key line")
             private(fixture / "seller.json", line)
             r = compose(project, env, "run", "--rm", "--no-deps", "-T", "-e", f"FBX_REFUSAL_CODES={json.dumps(codes)}",
-                        "page-test", check=False, timeout=1800, capture=False)
+                        "-e", f"FBX_PAGE_STAGE={stage or ''}", "page-test", check=False, timeout=1800, capture=False)
             rc = r.returncode
             if rc != 0:
                 logs = compose(project, env, "logs", "--no-color", "--tail", "40", "exchange", "front", check=False).stdout
@@ -337,6 +336,11 @@ def main():
             fail(f"the stack was not taken down: {down.stderr[-2000:]}")
         if rc != 0:
             fail(f"the browser run exited {rc}")
+
+
+def main():
+    tools()
+    main_page()
     invited_page()
     funds_page()
     funds = subprocess.run([sys.executable, "-I", str(ROOT / "check" / "page_e2e" / "custody_driver_selftest.py")], timeout=3600)
@@ -347,6 +351,9 @@ def main():
 if __name__ == "__main__":
     if len(sys.argv) == 1:
         main()
+    elif sys.argv[1:] == ["order-check"]:
+        tools()
+        main_page("order")
     elif sys.argv[1:] == ["invite-check"]:
         tools()
         invited_page()
@@ -354,4 +361,4 @@ if __name__ == "__main__":
         tools()
         funds_page(sys.argv[2], int(sys.argv[3]))
     else:
-        fail("usage: page_e2e.py [invite-check | funds-check NAME REPEAT]")
+        fail("usage: page_e2e.py [order-check | invite-check | funds-check NAME REPEAT]")
