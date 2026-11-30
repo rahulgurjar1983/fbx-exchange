@@ -27,7 +27,7 @@ declare -A needs=(
   [rollback]="$cert_host"
   [clean]="$cert_host"
 )
-wanted="aws base64 cut date grep mktemp openssl python3 sha256sum ssh stat sync"
+wanted="aws base64 bash cat chmod cp cut date dirname grep mkdir mktemp mv openssl paste python3 rm sed sha256sum ssh stat sync tail touch tr"
 if [ "$step" = preflight ]; then wanted="$wanted ${needs[*]}"; else wanted="$wanted ${needs[$step]}"; fi
 missing=""
 for tool in $wanted; do

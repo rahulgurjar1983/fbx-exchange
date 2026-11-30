@@ -1,9 +1,3 @@
-- name: The phase is certification or production
-  ansible.builtin.assert:
-    that: phase is defined and phase in ['certification', 'production']
-    fail_msg: "phase must be certification or production; it has no default"
-    quiet: true
-
 - name: The invite list on the build machine
   ansible.builtin.stat:
     path: "{{ invites_file }}"
@@ -30,48 +24,6 @@
       - smtp_source.stat.exists and smtp_source.stat.isreg
       - not (smtp_source.stat.rgrp or smtp_source.stat.wgrp or smtp_source.stat.xgrp or smtp_source.stat.roth or smtp_source.stat.woth or smtp_source.stat.xoth)
     fail_msg: "the SMTP file {{ smtp_file }} is missing or readable by group or others; make it with deploy/aws/ses-smtp-key.sh, mode 0600"
-    quiet: true
-
-- name: The launch terms on the build machine
-  ansible.builtin.stat:
-    path: "{{ terms_file }}"
-    get_checksum: true
-    checksum_algorithm: sha256
-  delegate_to: localhost
-  become: false
-  register: terms_source
-
-- name: The launch terms on the host
-  ansible.builtin.stat:
-    path: /opt/fbx/state/secrets/launch-terms.json
-    get_checksum: true
-    checksum_algorithm: sha256
-  register: terms_host
-
-- name: Whether the host holds a journal's secrets
-  ansible.builtin.stat:
-    path: /opt/fbx/state/secrets/master_key
-    get_checksum: false
-  register: journal_key
-
-- name: The launch terms match the host's journal
-  ansible.builtin.assert:
-    that:
-      - not terms_source.stat.exists or (terms_source.stat.isreg and not (terms_source.stat.rgrp or terms_source.stat.wgrp or terms_source.stat.xgrp or terms_source.stat.roth or terms_source.stat.woth or terms_source.stat.xoth))
-      - not terms_source.stat.exists or phase == 'certification'
-      - not (terms_source.stat.exists and journal_key.stat.exists and not terms_host.stat.exists)
-      - not (terms_host.stat.exists and not terms_source.stat.exists)
-      - not (terms_host.stat.exists and terms_source.stat.exists and terms_host.stat.checksum != terms_source.stat.checksum)
-    fail_msg: >-
-      {{ 'the launch terms ' ~ terms_file ~ ' are not an owner-only file; make them with deploy/aws/launch-terms.sh'
-         if terms_source.stat.exists and not (terms_source.stat.isreg and not (terms_source.stat.rgrp or terms_source.stat.wgrp or terms_source.stat.xgrp or terms_source.stat.roth or terms_source.stat.woth or terms_source.stat.xoth))
-         else ('launch terms launch test journals only: a ' ~ phase ~ ' play refuses ' ~ terms_file
-         if terms_source.stat.exists and phase != 'certification'
-         else ('this journal was launched without terms: wipe it first (pilot-wipe.sh), or move ' ~ terms_file ~ ' away to keep it at record format 1'
-         if terms_source.stat.exists and journal_key.stat.exists and not terms_host.stat.exists
-         else ('the host was launched with terms the build machine does not hold (' ~ terms_file ~ '); restore that file, the play never drops them'
-         if terms_host.stat.exists and not terms_source.stat.exists
-         else "the host's launch terms differ from the build machine's " ~ terms_file ~ '; a journal keeps the terms it was launched with'))) }}
     quiet: true
 
 - name: The host's phase marker
@@ -125,71 +77,8 @@
     mode: "0644"
     force: false
 
-- name: The script that makes the secrets
-  ansible.builtin.copy:
-    src: "{{ deploy }}/make-secrets.sh"
-    dest: /opt/fbx/deploy/make-secrets.sh
-    mode: "0755"
-
-- name: The secrets, made on the host once
-  ansible.builtin.command:
-    cmd: /opt/fbx/deploy/make-secrets.sh /opt/fbx/state/secrets
-    creates: /opt/fbx/state/secrets/master_key
-  become_user: fbx
-  no_log: true
-
-- name: The launch terms, copied 0400 to the fbx user
-  ansible.builtin.copy:
-    src: "{{ terms_file }}"
-    dest: /opt/fbx/state/secrets/launch-terms.json
-    owner: fbx
-    group: fbx
-    mode: "0400"
-  when: terms_source.stat.exists
-  notify: Restart the stack
-
-- name: The launch terms the host holds now
-  ansible.builtin.stat:
-    path: /opt/fbx/state/secrets/launch-terms.json
-  register: terms_held
-
-- name: Kratos's SMTP file
-  ansible.builtin.copy:
-    src: "{{ smtp_file }}"
-    dest: /opt/fbx/state/secrets/kratos.smtp.yml
-    owner: "10000"
-    group: "10000"
-    mode: "0400"
-  no_log: true
-  notify: Restart the stack
-
-- name: The invite directory
-  ansible.builtin.file:
-    path: /opt/fbx/invites
-    state: directory
-    owner: root
-    group: fbx
-    mode: "0750"
-
-- name: The script that replaces the invite list in one rename
-  ansible.builtin.copy:
-    src: "{{ aws }}/pilot-invites-replace.sh"
-    dest: /opt/fbx/deploy/pilot-invites-replace.sh
-    mode: "0755"
-
-- name: The next invite list
-  ansible.builtin.copy:
-    src: "{{ invites_file }}"
-    dest: /opt/fbx/invites/invites.new
-    owner: root
-    group: fbx
-    mode: "0640"
-
-- name: The invite list, replaced in one rename
-  ansible.builtin.command:
-    cmd: /opt/fbx/deploy/pilot-invites-replace.sh /opt/fbx/invites
-  register: invites_replaced
-  changed_when: "'replaced' in invites_replaced.stdout"
+- name: The stack's unit and its drop-ins, before any secret or terms reach the host
+  ansible.builtin.import_tasks: pilot-unit.yml
 
 - name: The test bucket's lifecycle expiry, from stack.tf (plan 1j section 4.2)
   ansible.builtin.set_fact:
@@ -238,7 +127,7 @@
       FBX_BACKUP_REGION={{ backup_region }}
       FBX_PRIMARY_ACCOUNT_ID={{ aws_account_id }}
       FBX_BACKUP_ACCOUNT_ID={{ aws_account_id }}
-      FBX_TERMS_COMPOSE={{ '-f compose.pilot-terms.yaml' if terms_held.stat.exists else '' }}
+      FBX_TERMS_COMPOSE={{ '-f compose.pilot-terms.yaml' if terms_source.stat.exists else '' }}
     mode: "0640"
   vars:
     phases:
@@ -246,36 +135,83 @@
       production: { environment: production, retention_days: 2557, backup_position: verifier, records_bucket: "{{ primary_bucket }}" }
   notify: Restart the stack
 
+- name: The script that makes the secrets
+  ansible.builtin.copy:
+    src: "{{ deploy }}/make-secrets.sh"
+    dest: /opt/fbx/deploy/make-secrets.sh
+    mode: "0755"
+
+- name: The launch terms, staged for the secrets
+  ansible.builtin.copy:
+    src: "{{ terms_file }}"
+    dest: /opt/fbx/state/launch-terms.json
+    owner: fbx
+    group: fbx
+    mode: "0400"
+  when: terms_source.stat.exists and not journal_key.stat.exists
+
+- name: The secrets, made on the host once
+  ansible.builtin.command:
+    argv: "{{ ['/opt/fbx/deploy/make-secrets.sh', '/opt/fbx/state/secrets'] + (['/opt/fbx/state/launch-terms.json'] if terms_source.stat.exists and not journal_key.stat.exists else []) }}"
+    creates: /opt/fbx/state/secrets/master_key
+  become_user: fbx
+  no_log: true
+
+- name: No staged terms are left
+  ansible.builtin.file:
+    path: /opt/fbx/state/launch-terms.json
+    state: absent
+
+- name: The launch terms, copied 0400 to the fbx user
+  ansible.builtin.copy:
+    src: "{{ terms_file }}"
+    dest: /opt/fbx/state/secrets/launch-terms.json
+    owner: fbx
+    group: fbx
+    mode: "0400"
+  when: terms_source.stat.exists
+  notify: Restart the stack
+
+- name: Kratos's SMTP file
+  ansible.builtin.copy:
+    src: "{{ smtp_file }}"
+    dest: /opt/fbx/state/secrets/kratos.smtp.yml
+    owner: "10000"
+    group: "10000"
+    mode: "0400"
+  no_log: true
+  notify: Restart the stack
+
+- name: The invite directory
+  ansible.builtin.file:
+    path: /opt/fbx/invites
+    state: directory
+    owner: root
+    group: fbx
+    mode: "0750"
+
+- name: The script that replaces the invite list in one rename
+  ansible.builtin.copy:
+    src: "{{ aws }}/pilot-invites-replace.sh"
+    dest: /opt/fbx/deploy/pilot-invites-replace.sh
+    mode: "0755"
+
+- name: The next invite list
+  ansible.builtin.copy:
+    src: "{{ invites_file }}"
+    dest: /opt/fbx/invites/invites.new
+    owner: root
+    group: fbx
+    mode: "0640"
+
+- name: The invite list, replaced in one rename
+  ansible.builtin.command:
+    cmd: /opt/fbx/deploy/pilot-invites-replace.sh /opt/fbx/invites
+  register: invites_replaced
+  changed_when: "'replaced' in invites_replaced.stdout"
+
 - name: The open-registration overlay for break 5.1
   ansible.builtin.copy:
     src: "{{ aws }}/compose.pilot-open-registration.yaml"
     dest: /opt/fbx/deploy/compose.pilot-open-registration.yaml
     mode: "0644"
-
-- name: The unit's drop-in directory
-  ansible.builtin.file:
-    path: /etc/systemd/system/fbx-pilot.service.d
-    state: directory
-    mode: "0755"
-
-- name: Registration open to strangers, only with invites_enforced=false (break 5.1)
-  ansible.builtin.copy:
-    dest: /etc/systemd/system/fbx-pilot.service.d/open-registration.conf
-    content: |
-      [Service]
-      ExecStart=
-      ExecStart=/usr/bin/docker compose -p fbx {{ open_files }} $FBX_TERMS_COMPOSE up -d --no-build --remove-orphans
-      ExecStop=
-      ExecStop=/usr/bin/docker compose -p fbx {{ open_files }} $FBX_TERMS_COMPOSE down
-    mode: "0644"
-  vars:
-    open_files: "-f compose.yaml -f compose.identity.yaml -f compose.cert.yaml -f compose.pilot.yaml -f compose.pilot-identity.yaml -f compose.pilot-open-registration.yaml"
-  when: not (invites_enforced | default(true) | bool)
-  notify: Restart the stack
-
-- name: Registration by invite only
-  ansible.builtin.file:
-    path: /etc/systemd/system/fbx-pilot.service.d/open-registration.conf
-    state: absent
-  when: invites_enforced | default(true) | bool
-  notify: Restart the stack

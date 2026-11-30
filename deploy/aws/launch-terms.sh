@@ -31,6 +31,7 @@ if [ -e "$out" ] || [ -L "$out" ]; then
   echo "kept: $out already holds these terms"
   exit 0
 fi
-mv -n "$work" "$out"
+mv -n "$work" "$out" || true
+[ ! -e "$work" ] || { echo "refused: another run wrote $out while this one ran; run it again to compare" >&2; exit 1; }
 [ -f "$out" ] && [ "$(stat -c %a "$out")" = 600 ] || { echo "FAIL: $out is not a 0600 file" >&2; exit 1; }
 echo "wrote $out (0600): plan 1z section 5's terms with the operators $(python3 -I -c 'import json, sys; print(" ".join(json.load(open(sys.argv[1]))["operators"]))' "$out")"
