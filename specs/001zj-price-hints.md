@@ -242,6 +242,7 @@ Browser, `check/page_e2e/browser.py` stage `price_hints`, against the real stack
 | P15 | `an_edit_to_time_in_force_clears_the_warning`: a warned sell, then IOC chosen: the warning and "Send anyway" go and nothing is sent; placed again it warns, and "Send anyway" sends `ioc` |
 | P16 | `send_anyway_sends_what_the_form_shows`: a warned sell, then time in force set to IOC with no input event; "Send anyway" sends `ioc` |
 | P17 | `old_reads_are_said_out_of_date`: with `/v1/markets` and `/v1/balance` held off, after `BALANCE_FRESH_MS` the panel and the balances say "out of date since" and the `Pre-check` line says it is not running; a fresh read clears both |
+| P18 | `a_page_start_reads_markets_once`: after a reload, `/v1/markets` is read once before the start's first history read (the start's read is the price panel's; the funds stage's start budget of 11 reads depends on it) |
 | P14 | `a_markets_network_error_says_prices_not_current`: with `/v1/markets` aborted, the panel says "Prices not current." and a sell at 89999.99 is sent with no band warning (the server refuses `collar`) |
 
 `lost_places` keeps its "lost place rejected for funds" case: the page now refuses that 0.2 BTC
