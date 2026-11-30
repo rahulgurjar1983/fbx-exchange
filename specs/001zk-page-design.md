@@ -487,7 +487,19 @@ on the tree before that slice's code and green after it, with only what exists t
     answer 200 but the newest confirmed position is held); ML2 `transport_stale_is_told_from_no_progress`;
     ML3 `paused_state_names_its_reason`.
 
-For slices 10-13 the API work must exist on main first; until then they are not started (not
+14. **Logo pulse** (waits for the public batch routes of slice 10: `GET /v1/batches` and the
+    `seal` fields of `GET /v1/markets`, draft plan 1r slices A and B, PR #141). Owner decision
+    2026-11-30. On hover or keyboard focus of the wordmark only, the x's diamond beats once per real
+    confirmed batch read from the exchange's public data, never on a timer; it stays still while
+    the exchange confirms no batch (paused, held, no progress as section 16 defines); a text line
+    shows beside it, "A batch every N s · last batch HH:MM:SS UTC", N from `seal_interval_ms`;
+    for long intervals (over 10 s) a ring round the diamond fills until the next batch instead of
+    a beat; under `prefers-reduced-motion: reduce` it only shows the text line. New: LP1
+    `pulse_beats_once_per_confirmed_batch` (beats counted equal confirmed outcomes over a run);
+    LP2 `pulse_still_when_no_batch_confirms`; LP3 `pulse_reduced_motion_shows_text_only`; LP4
+    `pulse_only_on_hover_or_focus`. Slices 1 and 2 ship the logo static, with no animation.
+
+For slices 10-14 the API work must exist on main first; until then they are not started (not
 skipped: they are later PRs). Their checks run against the real API in the `page_e2e` stack,
 with the engine driven to a clear, a no-trade, a hold and a delayed confirmation, never against
 canned answers.
@@ -585,20 +597,24 @@ None blocks slices 1-9.
 Drawn as fixed SVG outlines (paths), never as text in a system font, so it looks the same on
 every device.
 
-**Geometry,** in units of a 24-unit cap height (the F's height):
+**Geometry,** in units of a 24-unit cap height (the F's height). Revised 2026-11-30 by the
+owner's decision ("Yes take that change to the real logo"): a stronger F (a taller stem than its
+arms are long, the arms in its upper half, a gap that reads as an F, not as "I ="), "batchEx" in
+one tone, and a drawn x with a diamond cut-out.
 
 | Part | Size |
 | --- | --- |
-| F stem | 4 wide × 24 tall |
-| gap from stem to bars | 2 |
-| each bar (the F's arms, the equals sign) | 14 long × 4 thick, same length |
+| F stem | 4.61 wide × 24 tall: Inter 650's vertical stem (the E's, 286.2 of 2048 units, × 24/1490) |
+| gap from stem to bars | 1.5: at most one bar thickness, and at least 1.25 CSS px at the 20 px header cap height |
+| each bar (the F's arms, the equals sign) | 10 long × 3.97 thick, same length: Inter 650's horizontal stroke (the E's arm, 246.4 units); 10 is under half the stem's 24 |
 | upper bar | top edge on the cap line |
-| gap between the bars | 4 (so the lower bar spans 8-12 from the top, above the middle, as an F's arm) |
+| gap between the bars | 3.97, one bar thickness (an equals sign); the lower bar spans 7.94-11.91, inside the upper half |
 | gap from the F to "batchEx" | 3 |
-| "batchEx" | outlines of Inter 4.1 (`InterVariable.ttf`, version string "Version 4.001;git-9221beed3") at `wght` 650 and `opsz` 32, cap height 24 (Inter's 1490 of 2048 units, scale 24/1490), baseline shared with the F, shaped with kerning; 122.14 wide, its ink starting 3 after the F; the round letters dip 0.39 under the baseline, the ascenders reach the cap line |
+| "batchEx" | one tone (ink). "batchE": outlines of Inter 4.1 (`InterVariable.ttf`, version string "Version 4.001;git-9221beed3") at `wght` 650 and `opsz` 32, cap height 24 (Inter's 1490 of 2048 units, scale 24/1490), baseline shared with the F, shaped with kerning; the round letters dip 0.39 under the baseline, the ascenders reach the cap line |
+| x | drawn, not Inter's glyph: two straight crossing strokes in ink, in Inter's x box at its shaped position (x-height 1056 units = 17.01; feet 301.5 units = 4.86 wide at the baseline and at the x-height, as Inter's), with a diamond cut-out (a square turned 45°, diagonals 3.0, side 2.12) centred on the crossing, inside the strokes' overlap, so the background shows through and the four arms stay joined; 3.0 is 2.5 CSS px at a 20 px cap height |
 | clear space | 12 (half the cap height) on every side |
-| minimum size | wordmark at 16 CSS px cap height; below that, the F alone; the F alone at 16 px minimum |
-| app icon tile | 32 × 32 units, radius 6, the F centred |
+| minimum size | wordmark at 16 CSS px cap height; below that, the F alone; the F alone at 16 px minimum; at favicon size there is no x, so no diamond |
+| app icon tile | 32 × 32 units, radius 6, the F (same proportions) at x 8, y 4 |
 
 **The face, its source and licence (slice 2).** Inter 4.1, from its official release
 `https://github.com/rsms/inter/releases/download/v4.1/Inter-4.1.zip` (published 2024-11-16;
@@ -610,10 +626,32 @@ workstation with fontTools 4.69.1 (`varLib.instancer` at wght 650, opsz 32) and 
 with kerning) in a throwaway virtual environment; the repo gains the SVG files only, no font, tool
 or build step.
 
-**Final geometry (slice 2),** in the units above: F stem `x 0, y 0, 4 × 24`; upper bar `x 6, y 0, 14
-× 4`; lower bar `x 6, y 8, 14 × 4`; "batchEx" from x 23; `logo*.svg` viewBox `0 0 145.14 24.39`;
-`icon.svg` viewBox `0 0 32 32`, tile radius 6, the F at `x 6, y 4`. On the page the wordmark is
-drawn 24 CSS px per 24 units (its cap height 24 px, over the 16 px minimum).
+**Final geometry (round 3, 2026-11-30),** in the units above: F stem `x 0, y 0, 4.61 × 24`;
+upper bar `x 6.11, y 0, 10 × 3.97`; lower bar `x 6.11, y 7.94, 10 × 3.97`; "batchEx" from x 19.11,
+the x from 124.17 to 141.25 with the diamond centred at (132.75, 15.27); `logo*.svg` viewBox
+`0 0 141.25 24.39`; `icon.svg` viewBox `0 0 32 32`, tile radius 6, the F at `x 8, y 4`. On the
+page the wordmark is drawn about 24 CSS px per 24 units (`--size-logo` 1.525rem for 24.39 units).
+The diamond and the x are drawn with shapely (union of the two strokes, minus the diamond) in the
+same throwaway environment as the outlines; no tool enters the repo.
+
+**Checks for the geometry (round 3).** L6 `logo_reads_as_F_and_x_keeps_its_cut_out`, static
+(`check/page_logo.py`): in every logo file and the header's inline copy the stem is 24 tall; both
+bars have the same length and thickness, under half the stem's height, inside the upper half,
+the gap between them one bar thickness; the stem-to-bar gap is at most one bar thickness and at
+least 1 CSS px at a 20 px cap height; the x is one path of two closed parts, the second a square
+turned 45° (equal diagonals) of diagonal at least 2.4 (2 CSS px at 20 px) lying inside the first;
+the x's height equals Inter's x-height, 17.01 ± 0.05. L7
+`logo_gap_and_diamond_show_at_header_size`, in the browser: `logo.svg` drawn at 20 and 24 px cap
+height shows a pixel of alpha under 128 in the stem-to-bar gap and in the diamond, and full ink in
+the stem.
+
+**Forced colours and print (Codex round 1 on PR #256).** Under `forced-colors: active` the
+wordmark's parts fill with `CanvasText` (check FC1 `wordmark_uses_canvastext_in_forced_colors`,
+emulated light and dark: each part's computed fill equals the body's computed colour). In print
+every element takes `print-ink` #000000 text and borders on `print-paper` #FFFFFF, and the
+wordmark fills with `print-ink` (the one-colour version); check PR1
+`print_keeps_the_wordmark_and_text_dark` (emulated print in the dark scheme: the wordmark's parts,
+the body text and a field read #000000 on #FFFFFF); `print-ink` on `print-paper` joins T1.
 
 **Colours,** contrast by the section 5 formula (need 3.0, non-text; logos are exempt in WCAG, the
 plan holds them anyway):
@@ -767,3 +805,25 @@ and code cited in sections 13 and 16.
    budget, keyboard tabs, tables, line styles, contrast (section 16).
 8. Tool and slice verification (P2): accepted; the CSP stated exactly; library CSP and licence
    claims to verify in a browser; slices 10-13 name their API dependency (sections 11, 16).
+
+## Codex review round 1 on PR #256 (slices 1 and 2) and rulings
+
+Review file: `~/claude/fbx-next/design-review-2026-11-18/design-s1-codex1.txt`; no P1, four P2,
+all accepted.
+
+1. Checkboxes can be under the 24 px target: checkboxes and radios get an explicit 24 px size
+   (`--size-target-min`); V2 now holds 44 px for buttons, fields and selects and 24 px for
+   checkboxes and radios (section 4's "at least 24 px (AA)"), and the funds check measures the
+   withdrawal confirmation tick, the page's one checkbox, in the state that shows it
+   (`confirm`, `check/page_e2e/funds_browser.py`), check V2b `checkbox_target_is_at_least_24px`.
+2. The wordmark can vanish in forced colours: FC1 above.
+3. Dark-scheme printing can lose the wordmark: PR1 above.
+4. The token rule can be bypassed: T3 now also reads `app.js` and `index.html` (no `style`
+   attribute or element, no `.style`, `cssText` or `setAttribute("style")` in script, and a colour
+   literal in script only where it equals the `qr-dark` or `qr-light` token, the QR plate's
+   fills); refuses `currentColor` in a colour property; refuses a `var()` of a custom property
+   `app.css` never declares; allows system colours only under `forced-colors`. T1 adds every
+   (text colour, background) pair that one rule of `app.css` declares together, read from the
+   declarations, to section 5's fixed pairs. The fixed pairs stay: they are the plan's table for
+   parts later slices style (buy, sell, outcome boxes), so they cannot all be read from today's
+   rules; a check that each fixed token is used would be red until those slices.
