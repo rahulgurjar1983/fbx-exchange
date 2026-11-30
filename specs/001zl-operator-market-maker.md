@@ -21,7 +21,6 @@ checks); its closed plan (PR #2) is on branch `spec/ccxt-client`.
 | --- | --- | --- |
 | Trading keys (HMAC-SHA256; `read`, `trade`, `withdraw`) | **exists** | `crates/fbx-api/src/signing.rs:76`; `keys.rs:25-32`; `http.rs:2399-2416` |
 | Orders, cancel-all, open orders, history, faucet; 20 requests a second per account | **exists** | `http.rs:2376-2398`; `specs/001-api-and-accounts.md:336-349` |
-| Typed 503 (#246); `reference` (#254); request log and alarms (#255) | in review | those PRs |
 | One order, fills (1r slice A, #145); public `batches`, `trades`; candles | **missing** | `specs/001r-order-views.md` |
 | Rule 14 liquidity label | **missing** | `git grep -n -i liquidity -- crates deploy` finds nothing |
 
@@ -36,11 +35,10 @@ Seals: 500 ms on the pilot (`deploy/aws/compose.pilot.yaml:29`).
 | **Hummingbot** | Apache 2.0 | own WebSocket connector ([CLOB](https://hummingbot.org/connectors/clob/)), quotes off a book mid | L, unproven |
 
 **Decision.** CCXT first, as `fbx-ccxt`; the bot is a small strategy on it. Freqtrade and
-Hummingbot stay unproven until pinned spikes pass (C9, C10). **Controls** follow standards: the
-timer is Kraken's `CancelAllOrdersAfter` ("timeout" in seconds, "0" turns it off, all orders
-cancelled on lapse, then off until a new timeout;
+Hummingbot wait for pinned spikes (C9, C10). The timer follows Kraken's `CancelAllOrdersAfter`
+("0" turns it off; on lapse all orders are cancelled;
 [Kraken](https://docs.kraken.com/api/docs/rest-api/cancel-all-orders-after)); flood limits use
-Caddy's own options and nftables (7.6), no custom proxy build.
+stock Caddy and nftables (7.6).
 
 ## 4. What the adapter exposes, honestly
 
@@ -69,9 +67,8 @@ Nothing about the open batch is public (`001-crypto-batch-demo.md:346-351`); out
 5. **No speed or location edge.** It runs off the exchange's host, through the public address and
    the same limits as anyone.
 
-**What remains.** In a thin market the bot moves price: a resting bot quote can make a tester's
-limit the clearing price (rule 9, `001-crypto-batch-demo.md:226-242`) anywhere in the 10% band
-(`:65-67`). The bound is in size: 2 × 0.005 BTC per side per batch, and its balance. Rule 4
+**What remains.** In a thin market a resting bot quote can make a tester's limit the clearing
+price (rule 9, `001-crypto-batch-demo.md:226-242`) anywhere in the 10% band. The bound is in size: 2 × 0.005 BTC per side per batch, and its balance. Rule 4
 removes the cancel edge, not the pricing edge.
 
 ## 6. The bot
@@ -85,8 +82,6 @@ removes the cancel edge, not the pricing edge.
   (`crates/fbx-server/src/book.rs:579`).
 - **Bot gate**: it starts only in `certification` or `local` (X1), as the one labelled account
   (E1), with its X2 timer armed.
-- **Cross-account trades**: a daily audit counts batches where the bot and another operator
-  account filled on opposite sides.
 - **No privilege**: no exchange secret on its host; egress to the public address, Coinbase, Kraken
   and NTP only. That no person feeds it private information stays an organisational control.
 
@@ -112,8 +107,7 @@ These limits live in the bot until the format 3 plan (section 8).
 
 ### 6.4 Funding
 
-One faucet claim a UTC day, like anyone (`specs/001za-tester-funds-on-rails.md:16-21`); BTC by
-testnet4 deposit when the faucet pays only USDT. No operator grant; the report shows the bot's take.
+One faucet claim a UTC day, like anyone (`specs/001za-tester-funds-on-rails.md:16-21`); no grant.
 
 ### 6.5 Stopping
 
@@ -124,15 +118,13 @@ testnet4 deposit when the faucet pays only USDT. No operator grant; the report s
 4. Only then, if retiring, disarm X2 and revoke the key: revoking cancels nothing
    (`001-api-and-accounts.md:251`).
 
-Dead-man: X2 at 30 s, re-armed every 10 s, a heartbeat well inside the timeout as Kraken
-advises. Host gone: the timer cancels; the operator can also run `check/liquidity_stop.py`
-elsewhere with a second trade key.
+Dead-man: X2 at 30 s, re-armed every 10 s. Host gone: the timer cancels; the operator can also
+run `check/liquidity_stop.py` elsewhere with a second trade key.
 
 ### 6.6 Page and monitoring
 
-The page shows the disclosure, the outside mid beside our reference, and the bot's 24 h share.
-The bot logs each `m`, request, answer and stop. Alarms (#255): loss; an order over `w` + 0.1%
-off; divergence over 1%; a 401 or 429; a lapse.
+The page shows the disclosure, the outside mid and the bot's 24 h share. Alarms (#255): loss, an
+off-market order, divergence, a 401 or 429, a lapse.
 
 ## 7. Controls every systematic account gets
 
@@ -153,121 +145,139 @@ key (`kinds.rs:711-714`).
 | Drop copy | history by position | X4 (7.3) | none |
 | UAT and production | `FBX_ENVIRONMENT` only | X1 (7.4) | none |
 | Price collar | the 10% band only | client-side in the adapter | X5 |
-| Pre-trade limits | exchange-wide (`001-crypto-batch-demo.md:37-41`) | X6a: per-key rate and order size (7.5) | X6, X6b |
+| Pre-trade limits | exchange-wide (`001-crypto-batch-demo.md:37-41`) | X6a: per-key request rate (7.5) | X6, X6b, order size |
 | Flood | per-address and per-account buckets | X7 (7.6) | none |
 
 ### 7.1 X2: the cancel-after timer (the owner's hard gate)
 
-**Shape.** The timer is an automated client of the exchange. Its state is in the key store, the
-API's Postgres database (`FBX_KEYS_URL`, `main.rs:8`), which holds keys, accounts and key
-addresses (`crates/fbx-api/migrations/V1` to `V9`) but no limits: those are journaled. A lapse is
-one ordinary cancel-all through the normal admission path; the journal records only that.
+**Shape.** The timer is an automated client. Its state is in the key store, the API's Postgres
+database (`FBX_KEYS_URL`, `main.rs:8`; keys, accounts and addresses, `crates/fbx-api/migrations/V1`
+to `V9`; no limits, which are journaled). A lapse is one writer request, "cancel-all and hold",
+whose only record is an ordinary `cancel_all`. One timer per account; a lapse cancels all its
+orders, since orders do not record their key.
 
 **Why replay stays exact.** Replay turns a `cancel_all` record into `Request::CancelAll(account)`
-(`crates/fbx-server/src/replay.rs:918`), runs it, and the records written must equal the
-journal's "field for field and hash for hash" (`replay.rs:19-24`). The engine's `cancel_all`
-reads only its own live orders (`crates/fbx-core/src/engine.rs:756-780`). So a lapse replays like
-any client's cancel-all: no timer logic, no outside state.
+(`crates/fbx-server/src/replay.rs:918`) and calls the book directly (`replay.rs:778`), not
+`Writer::handle`; the records must equal the journal's "field for field and hash for hash"
+(`replay.rs:19-24`). The engine's `cancel_all` reads only its own live orders
+(`crates/fbx-core/src/engine.rs:756-780`). Replay needs no timer logic and no outside state.
+
+**The hold, in the writer.** `Writer::handle` gains a per-account in-memory hold. Request
+`CancelAllHold(account)` runs the cancel-all and sets the hold in one serialized step; `Hold`
+sets it alone; `Release` clears it. While held, `Writer::handle` refuses the account's places and
+modifies before the engine, with a new `Reason::Held` (409 `held`); cancels pass. The placement
+matters: an engine rejection is journaled (`order_rejected`, `crates/fbx-server/src/book.rs:1993`;
+`request_refused` for a modify), but a refusal in `Writer::handle` before the transaction
+"changes nothing", as the ledger-prefix refusal does (`crates/fbx-server/src/writer.rs:496-519`,
+`WriterError::refused_as`, `error.rs:75`). So the hold writes no record and needs no format change.
+A replacement queued on a sealed order cannot escape: later queued requests follow the new id
+(`engine.rs:1040-1046`).
+
+**Invariant.** From the moment the writer takes the cancel-all-and-hold until a new arm or a
+resume is committed in the key store, no place or modify of that account can be accepted.
 
 **Store.** Migration `V10__cancel_after.sql`: `cancel_after (account PK, arm, state, deadline,
-timeout_ms, op, key)` and `cancel_after_event (account, arm, kind, key, op, at, position)`. Each
-write passes the key store's fence, so a process that lost the writer lease cannot arm or lapse
-(`keys.rs:495-529`). The timer has its own connection: the key table's one client is behind a
-mutex every signed request's nonce uses (`keys.rs:369-373`).
+timeout_ms, epoch, lapse, fence_position, cancel_position)`, `cancel_after_op` and
+`cancel_after_event (account, lapse, arm, deadline, fence_position, cancel_position, how, key,
+at)`. States: `armed`, `disarmed`, `lapsing`, `held`. Writes pass the key-store fence
+(`keys.rs:513-529`) on the timer's own connection, not the mutexed key client (`keys.rs:369-373`).
 
-**Request.** `POST /v1/orders/cancel-after {"timeout_ms": n, "expect": a, "op": "<32 hex>"}`
-from any `trade` key or trade session of the account; `expect` is the arm number last seen (0
-at first). `CANCEL_AFTER_MIN` 5,000 ms and `CANCEL_AFTER_MAX` 600,000 ms (proposed, `fbx-budget`).
-The row commits before the answer.
+**Request.** `POST /v1/orders/cancel-after {"timeout_ms": n, "expect": a, "op": {"id": "<32 hex>",
+"at": <ms>}}`, or `{"resume": true, ...}`. Only `cancel_after` keys and the account's session
+may call it. The option is off by default, only a `trade` key can
+carry it, and it is a key-store column outside the journaled permissions that `matches_journal`
+compares (`keys.rs:409-430`). To stop another key disarming a bot, do not give it the option.
+`CANCEL_AFTER_MIN` 5,000 ms, `CANCEL_AFTER_MAX` 600,000 ms (proposed). The row commits first.
 
 | Case | Answer |
 | --- | --- |
-| `n` in range, `expect` = arm | 200 `{arm: a+1, state: "armed", deadline, timeout_ms}` |
-| `n` = 0, `expect` = arm | 200 `{arm: a+1, state: "disarmed"}` |
-| the newest change's `op` again, same body | its first answer, no change |
-| same `op`, other body | 409 `op_conflict` |
-| `expect` ≠ arm | 409 `arm_stale` with the row; after a lapse 409 `timer_lapsed` with its position |
-| bad `n` or no `expect` | 400 `range` or `body` |
-| a `read` key | 403 `scope` |
-| a new arm with `TIMER_ACCOUNTS_MAX` armed | 409 `timer_full` |
-| time untrusted | 503 `clock` for an arm; a disarm is taken |
-| key store down | 503 `key_store`; resend with the same `op` |
+| `n` in range, `expect` = arm | 200 `{arm: a+1, state: "armed", deadline}`; from `held`, after the writer's `Release` |
+| `n` = 0, `expect` = arm | 200 `{arm: a+1, state: "disarmed"}`; refused 409 `held` from `lapsing` or `held` |
+| `resume`, state `held` | 200 `disarmed`, after `Release` |
+| a known `op`, same body | its first answer; another body 409 `op_conflict` |
+| `expect` ≠ arm | 409 `arm_stale` with the row, or `timer_lapsed` with the lapse |
+| no option, or a `read` key | 403 `scope` |
+| wall time untrusted | 503 `clock` for an arm |
+| key store or writer down | 503; resend the same `op` |
 
-`GET /v1/orders/cancel-after` returns the row. A delayed retry cannot replace a newer change:
-its `expect` is stale. Arms count in the account's 20 a second.
+The last 16 operations per account are kept (`TIMER_OPS_KEPT`, proposed), so a lost answer can
+be re-read after a later change; `op` timing follows 7.2.
 
-**The rule in six lines.**
+**The rule.**
 
-1. A deadline runs on the process's monotonic clock; the store also keeps it on the trusted wall clock.
-2. When due, the timer task moves the row `armed` → `lapsing` (arm + 1) by compare-and-set on the arm.
-3. A re-arm committed first wins; a lapse committed first wins, and the re-arm gets `timer_lapsed`.
-4. While `lapsing`, the account's places and modifies get 409 `timer_lapsed`; cancels pass.
-5. The task submits one cancel-all, resends it until taken, then writes `lapsed` with its position.
-6. At restart, failover or recovery, a deadline that may have passed lapses; a spurious cancel is accepted.
+1. Due, the timer task moves `armed` to `lapsing` by compare-and-set on arm and epoch, recording a
+   lapse id and the journal head as `fence_position`. The API then refuses that account's places
+   and modifies.
+2. A re-arm committed first wins; a lapse committed first wins, and the re-arm gets `timer_lapsed`.
+3. The task submits `CancelAllHold`, resending until taken, then records its position and `held`.
+4. Recovery from `lapsing`: read the account's entries from `fence_position` (`HISTORY_SQL`,
+   `http.rs:42`). The last `cancel_all` there is adopted, then `Hold` is sent; with none, or with
+   an `order_accepted` or `order_replaced` after it, `CancelAllHold` is submitted.
+5. New places are refused by the API from the fence on; one already in flight can be accepted
+   before the hold. Hence the condition in rule 4: an adopted cancel-all with nothing accepted
+   after it has the same effect, whoever sent it. Until format 3 journals an origin, the journal
+   cannot tell a timer cancel from a client's; `cancel_after_event` is the timer's audit.
 
-**Which orders.** The cancel-all's record fixes the set: every order open for the account when
-the writer takes it, listed by id (`crates/fbx-journal/src/record.rs:209-216`;
-`crates/fbx-server/src/book.rs:1876-1891`). Sealed ones get queued cancels that apply after the
-outcome unless they filled (`001-crypto-batch-demo.md:124-136`). A place already past the API
-check when the row moved may be taken before the cancel-all (then cancelled) or after (then
-kept). Orders taken after the cancel-all are not touched. A resend after a lost answer is safe,
-since places are refused while `lapsing`; at worst its queued cancels answer "already cancelled".
+A crash between the journal commit and the store update can journal one redundant cancel-all. An
+empty one still writes a `cancel_all` record with empty lists (`book.rs:1876-1891`), and changed
+balances only (`book.rs:1093`). It cancels nothing and replays as recorded: harmless. Drop copy
+shows `cause` once the event table names the position.
 
-**Clock.** While running, the monotonic clock decides; it never goes back
-(`crates/fbx-api/src/clock.rs:40-46`), so "may have passed" is exact. Arms are refused while the
-clock is in a fault (error over 1 ms or lost sync, `clock.rs:19-24`) or the wall clock has stepped
-against the monotonic one; refused re-arms make each timer lapse within its own timeout. A new
-process admits nothing before a trusted clock (`START_BOUND` includes the clock wait,
-`crates/fbx-budget/src/lib.rs:43-47`). It then lapses every row due by now plus
-`TIMER_RESTART_MARGIN` (proposed 1,000 ms) and resends every `lapsing` row. After a
-`region_loss_recovery` (`http.rs:1978-1982`) every armed row lapses, since the store may be older
-than the journal. **This narrows the direction** "fire whenever time is untrusted": elapsed time
-stays known in a fault, so firing then cancels every armed account for nothing.
+**Clock.** The trusted wall clock is the authority for the deadline; the monotonic clock is a
+second witness, since it is only promised never to go back (`crates/fbx-api/src/clock.rs:44-45`),
+not to count a suspend. A timer fires when either says its deadline has passed. If the two drift
+apart by more than `TIMER_WITNESS_BOUND` (proposed 1,000 ms) since the arm, as after a suspend or
+a step, every armed timer fires. While wall time is untrusted (`clock.rs:19-24`) arms are refused
+and timers fire at their monotonic deadline; a fault does not fire them.
+
+**Leadership.** The timer task runs only while the process holds the writer lease, and stops
+when the writer stops. A standby never fires. Key-store writes are fenced by the generation and
+epoch the successor stores at start (`fenced_keys`, `main.rs:1534-1545`; `keys.rs:493-510`),
+and every transaction checks that row (`keys.rs:513-529`). The gap Codex names: between losing
+the lease and the successor's advance, a deposed process passes that fence. It can then only move
+rows to `lapsing` (safe; the successor recovers them). Every hold, cancel and release needs the
+writer and so the live journal lease. A successor advances the fence, then runs the restart rule
+before admitting those accounts: every `lapsing` row is recovered (rule 4); every `held` row gets
+`Hold`; every armed deadline at or before now plus `TIMER_RESTART_MARGIN` (proposed 1,000 ms)
+fires. After a `region_loss_recovery` (`http.rs:1978-1982`) every armed row fires. No request from
+before a restart can be in flight after it.
 
 **Outage.** In a records outage every request, cancels included, is refused
 (`crates/fbx-api/src/service.rs:1166-1168`) and seals are skipped (`001-api-and-accounts.md:483-487`).
-A due lapse stays `lapsing`, places stay refused, and on resume the cancel lane (7.6) goes first.
-What can still fill: a batch sealed before the outage, and orders sealed by the first seal after
-it if that seal beats the lapse. In a clock fault cancels are taken (`service.rs:1169-1171`).
+A due lapse stays `lapsing`, places refused. Still able to fill: a batch sealed before the outage,
+and orders the first seal after it takes, if it beats the lapse. A row `lapsing` 5 s alarms; no
+operator action reopens places before the cancel is taken.
 
-**Capacity.** Proposed constants: `TIMER_ACCOUNTS_MAX` 256, `LAPSES_PER_SECOND` 32,
-`TIMER_CHECK_EVERY` = `TICK`.
+**Capacity.** No cap on armed accounts: one row per account. `LAPSES_PER_SECOND` 32 (proposed).
+A lapse is a request, never part of `step()`, so `TICK` and `WEDGED` (`lib.rs:49-51`) are
+untouched, and a due seal waits for at most `REQUESTS_PER_TURN` = 1 request (`lib.rs:58-60`). The
+cancel lane (7.6) alternates with the main lane. A waiting lapse's account is already `lapsing`,
+so only the cancel is late: by at most `ceil(N / 32)` s for `N` accounts due together, 32 s for
+1,000. Lapses queued over 1 s raise the lapse alarm.
 
-- A lapse is a request, never part of `step()`, so the 50 ms `TICK` and 5 s `WEDGED`
-  (`lib.rs:49-51`) are untouched. A due seal waits for at most `REQUESTS_PER_TURN` = 1 request
-  (`lib.rs:58-60`; `http.rs:2677`), so a burst delays no seal by more than one request.
-- 32 a second is 16 per 500 ms seal (`MIN_SEAL_INTERVAL`, `lib.rs:11`) and under 2 per tick; all
-  256 due together drain in 256 / 32 = 8 s.
-- The cancel lane alternates with the main lane, so other accounts keep every second turn.
-- Store: 256 accounts re-arming every 10 s is 25.6 writes a second.
-
-**Cause and audit.** The `cancel_all` record has no origin field. `cancel_after_event` holds each
-arm, disarm and lapse with key, `op` and the cancel-all's position; the account sees it as
-`cause: "cancel_after"` on that drop-copy entry (7.3), operators in the request log and alarm. A
-journaled origin is for the format 3 plan.
-
-**Scope.** One timer per account; any trade key may arm or disarm it; a lapse cancels all the
-account's orders. That is safe: a dead process may have placed through any key, and orders do not
-record their key.
-
-**Checks, red first** (real exchange, test clock): a stopped heartbeat gives one `cancel_all`
-listing every open order; a re-arm committed first wins; a stale `expect` gets `arm_stale`; an
-order after the lapse survives; an outage's lapse is served first on resume; a restart past a
-deadline lapses before any place; 256 deadlines at once lapse within 8 s with a bystander's p99
-under 250 ms; a journal with two lapses replays equal to the live run.
+**Checks, red first** (real exchange, test clock): a stopped heartbeat gives one `cancel_all` and
+a hold; a place paused between the API check and the writer past the lapse is refused `held`; a
+crash after the journal commit before the store update adopts the cancel-all, and one before the
+commit submits it; a suspend and a wall step each fire armed timers; lease loss with timers armed
+and `lapsing`, then succession, re-asserts holds before any place and the old process journals
+nothing; a key without the option cannot arm or disarm; a stale `expect` gets `arm_stale`; 1,000
+lapses at 32 a second keep every seal on time; two lapses replay equal to the live run.
 
 ### 7.2 X3: mass cancel without a format change
 
-Spec 1 part 2 refuses `op` because the journal cannot hold it (`001-api-and-accounts.md:426-435`).
-This plan amends that item: the key store holds it, as `api_key` already holds a per-account
-`operation_id` (`migrations/V5__production_keys.sql`, `UNIQUE (account, operation_id)`).
+**Amendment to spec 1 part 2, item 3** (`001-api-and-accounts.md:426-435`), replacing "A modify,
+cancel or cancel-all has no such id yet" to the end of the `op` sentences: "A cancel-all may carry
+`op`, an id and the client's timestamp. The key store holds it, not the journal, so it needs no
+format change. A repeat whose first is answered returns the first answer and changes nothing.
+Modifies and cancels still refuse `op` with 400 `body` until a record format carries it."
 
-- `DELETE /v1/orders {"op": "<32 hex>"}`: the row `(account, op, body hash, state, answer)` is
-  written `pending` before the cancel-all is submitted and `done` with the answer after.
-- A `done` op repeated returns the first answer. A `pending` one is 409 `op_pending` while in
-  flight and 409 `op_unknown` after a restart; the client reads open orders and history, as today.
-  Another body is 409 `op_conflict`. No repeat acts twice.
-- Scope per account; kept `OP_RETENTION` 86,400,000 ms (proposed), then 409 `op_expired`.
+- `DELETE /v1/orders {"op": {"id", "at"}}`: an insert into `(account, id)`, unique as
+  `api_key`'s operation id is (`migrations/V5__production_keys.sql`), marks it `pending` before
+  submission, `done` with the answer after. A concurrent retry loses the insert: 409 `op_pending`.
+- `done` repeated: the first answer; `pending` after a restart: 409 `op_unknown`, and the client
+  reads open orders and history; another body: 409 `op_conflict`.
+- `at` older than `OP_WINDOW` (86,400,000 ms, proposed) or ahead of the signing window is 400
+  `op_expired`; rows are kept twice `OP_WINDOW`, so a deleted row is never taken for a new one.
 
 ### 7.3 X4: drop copy
 
@@ -278,16 +288,16 @@ This plan amends that item: the key store holds it, as `api_key` already holds a
   history already makes (`http.rs:6878-6898`); off it, 409 `off_chain` with `recovery`
   (`001-api-and-accounts.md:448`). A known position with another `n` is 409 `cursor`.
 - **Rewind**: after `off_chain` the client drops entries from the branch point (they did not
-  happen, `001-crypto-batch-demo.md:687-688`) and reads on from the recovery.
-- **Deduplication** by position; delivery at least once.
+  happen, `001-crypto-batch-demo.md:687-688`).
+- **Deduplication** by position.
 - **What waits**: entries up to the archive's acknowledged position, stopping before the first
   `outcome` whose `segment_confirmed` is not committed. Segments without an outcome get no
   confirmation (`specs/001c-record-format-2.md:39`), so non-fill entries never wait for one.
 - **Order acknowledgements** stay on their own path: the write's answer after the archive
   acknowledges it (`001-api-and-accounts.md:420-425`). Drop copy is a second copy.
-- **Latency targets**: a non-fill entry p99 within 1 s of its answer; a fill as rule 13's fill
-  replies, p99 under 1 s from the scheduled seal, all within 5 s (`001-crypto-batch-demo.md:383-385`).
-  A 100 ms poller over 2,400 batches, an idle hour, an outage and a recovery fails on any breach.
+- **Latency**: non-fill entries p99 within 1 s of the answer; fills as rule 13's replies, p99
+  under 1 s from the seal, all within 5 s (`001-crypto-batch-demo.md:383-385`). A 100 ms poller
+  over 2,400 batches, an idle hour, an outage and a recovery fails on any breach.
 - Retention: as the journal (7 years in production, `001-crypto-batch-demo.md:717`).
 
 ### 7.4 X1: environment segregation
@@ -302,24 +312,18 @@ This plan amends that item: the key store holds it, as `api_key` already holds a
 - **Check, red first**: a certification key re-signed with production's generation and
   `production` is refused in production.
 
-### 7.5 X6a: the pre-trade limits that can ship now
+### 7.5 X6a: per-key request rate
 
-Round 2 rejected money limits checked in the API: concurrent requests race the writer's state.
-Checks that read only the request and a setting have no such race:
-
-- **Per-key request rate**, tighter than the account's 20 a second; 429 `key_rate`.
-- **Per-key largest order**: lots and price × lots of one place or modify; 409 `key_order_size`.
-
-Settings live in the key store, change only from an AAL2 session, and only tighten. A refusal
-writes no record, so replay is unaffected; the linearization point is the API's check. A relative
-collar needs the writer's reference as it takes the order, and open, holding and loss limits its
-state, so they wait (section 8); the adapter offers a client-side collar meanwhile. This delays
-collars and pre-trade limits, honestly: a raced money limit would be a false promise.
+The only pre-trade control that ships now: a per-key request rate, tighter than the account's 20
+a second, set from an AAL2 session in the key store, refused 429 `key_rate`. It protects
+requests as each key sends them; it is not a limit across an account's keys. A refusal writes no
+record. Collars, order size and money limits wait for format 3 (section 8): a modify's resulting
+size depends on the order, and a setting can tighten between the API's check and the writer.
 
 ### 7.6 X7: flood protection
 
-**Envelope.** One misbehaving or buggy client, and small floods one host absorbs. Not a
-distributed volumetric attack: the owner deferred that to before real money (decision 5).
+**Envelope.** One buggy client, and small floods one host absorbs; not a distributed attack
+(decision 5).
 
 **Before the API.**
 
@@ -329,9 +333,9 @@ distributed volumetric attack: the owner deferred that to before real money (dec
 | HTTP/2 streams | no Caddyfile setting (spike: "unrecognized servers option"); Go's default "at least 100" per connection | [x/net/http2](https://pkg.go.dev/golang.org/x/net/http2#Server) |
 | Host nftables | per address: over 64 connections to 443 dropped (`ct count`); over 20 new a second, burst 40, dropped; this bounds TLS handshakes | [Meters](https://wiki.nftables.org/wiki-nftables/index.php/Meters); spike: nftables 1.0.9 loads it, exit 0 |
 
-The pilot publishes `443:8443` through Docker (`deploy/aws/compose.cert.yaml:25-27`), so the rules
-sit in their own table, `inet fbx_flood`, on the prerouting hook at priority −150: after
-conntrack, before Docker's NAT. The pilot's Ansible installs it; `ansible --check` shows drift.
+Docker publishes `443:8443` (`deploy/aws/compose.cert.yaml:25-27`), so the rules sit in table
+`inet fbx_flood` on prerouting at priority −150, after conntrack and before Docker's NAT,
+installed by the pilot's Ansible (`ansible --check` shows drift).
 With no load balancer, the packet's source is the client; Caddy passes it over loopback, the only
 hop the API trusts (`main.rs:1120`; `http.rs:5229-5236`). **NAT**: clients sharing an address share
 these limits; the per-account buckets separate them after sign-in.
@@ -347,8 +351,8 @@ senders wait while it is full (`http.rs:4713-4721`). Added:
   between accounts; over it, 429 `queue`;
 - fail closed: a limiter or setting that cannot be read refuses the request.
 
-Seals use their own database connections; Caddy's 256 upstream connections bound the API's
-sockets; pilot sign-up is by invite (`deploy/compose.invites.yaml`), which bounds accounts.
+Seals use their own database connections; pilot sign-up is by invite
+(`deploy/compose.invites.yaml`), which bounds accounts.
 
 **Load test, red first** (pinned seeds): connection churn, slow headers, handshake floods, 64
 keys, one account at 10 times its limit, unsigned reads at 10 times the address limit, each layer
@@ -368,6 +372,7 @@ These need records format 2 does not have; format 2 already gave control events 
   open buys plus this order), checked by the writer as it takes the order. Open: who owns an order
   modified by another key; how key limits add up; legacy orders with no key; a limit lowered below
   current exposure; a change between seal and outcome.
+- **Per-key largest order.** Needs the modified order's effective size at the writer.
 - **X6b position and loss limits.** Needs a mark price and a reset rule.
 - **Mass cancel by side, key or tag; journaled `op` and lapse origin.** A filtered cancel-all
   cancels a subset, which today's replay rejects, since it recomputes the whole set.
@@ -379,17 +384,17 @@ key ids; snapshot encoding; strict validators; vectors and oracles; and replay o
 
 ## 9. Slices, in three tracks
 
-Gates merge on `main` first; checks fail before code. S 1-2 days, M 3-5, L over 2 weeks.
+Gates merge first; checks fail before code. S 1-2 days, M 3-5, L over 2 weeks.
 
 **Track 1: controls with no format change.**
 
 | # | Slice | Gates | Tier, size |
 | --- | --- | --- | --- |
 | X1 | environment in answers, key prefix, signed environment, separate stores | none | A (signing), M |
-| X2 | timer store, request, task, cancel lane | X1 | A (submits cancels), M |
+| X2 | timer store, writer hold, task, cancel lane | X1 | A (writer path), M |
 | X3 | `op` in the key store | X2 | B, S |
 | X4 | drop copy | 1r slice A | B, S to M |
-| X6a | per-key rate and order size | X1 | B, S |
+| X6a | per-key request rate | X1 | B, S |
 | X7 | Caddy and nftables limits, public bucket, `Retry-After`, fair queue | X2 | B, M |
 | E1, E2 | liquidity lists, refusals, disclosure, outside mid; 24 h share | X1 | B, M; S |
 
@@ -406,7 +411,7 @@ Gates merge on `main` first; checks fail before code. S 1-2 days, M 3-5, L over 
 | C8 | pilot run on the home server | C7, X2 and E1 **deployed** | B, S |
 | C9, C10 | Freqtrade spike and upstream PR; Hummingbot spike | C2, C3 | B, S to L |
 
-The bot runs nowhere before X2 is merged and deployed (owner, 2026-11-30).
+The bot runs nowhere before X2 is deployed (owner).
 
 **Track 3: format 3 controls** (X5, X6, X6b, filtered mass cancel): the separate plan (section 8).
 
@@ -418,25 +423,22 @@ no mock.
 | Property | Input | Planted failure that must go red |
 | --- | --- | --- |
 | Price effect | a tester walks the price down 9% | rule 3 off, still quoting past 1% |
-| One commitment | the outside mid jumps inside a batch | a bot that cancels mid-batch |
-| Loss | a 20% gap in the fake books | the trigger off |
+| One commitment | the mid jumps inside a batch | a bot that cancels mid-batch |
 | Stop | resting and sealed quotes; a dropped place answer | revoke before cancel |
 | Dead-man | the container killed, then the home line cut | no `cancel_all` within 30 s plus one tick and one outcome |
-| 401, 429 | key revoked; a second key at 25 a second | the bot keeps quoting |
-| Privilege | the image and its network | a key file in the image |
-| Soak (C7) | 2,400 batches at 500 ms, 240 at 60,000 ms | under 95% of marketable orders filled within 2 batches |
+| Soak (C7) | 2,400 batches at 500 ms | under 95% of marketable orders filled within 2 batches |
 
 ## 11. Hosting: a home server (owner, 2026-11-30)
 
 The owner chose a home DL380 on his condition: "cancel-after timer must protect from orders
 resting on exchange." So X2 is a hard gate.
 
-- **Cost**: no new bill; the t4g.nano not chosen was ≈ $7.36 a month ([EC2](https://aws.amazon.com/ec2/pricing/on-demand/) $3.07, EBS $0.64, [IPv4](https://aws.amazon.com/vpc/pricing/) $3.65).
+- **Cost**: no new bill (a t4g.nano was ≈ $7.36 a month: [EC2](https://aws.amazon.com/ec2/pricing/on-demand/) $3.07, EBS $0.64, [IPv4](https://aws.amazon.com/vpc/pricing/) $3.65).
 - **Risks accepted**: power, home line and CI reboots stop it; CI secrets share the box.
 - **Clock**: chrony checked each minute (signing allows 5 s, `lib.rs:74`); out of bounds, it stops.
 
 The key goes once over SSH into a root-only 0600 file, mounted read-only, outside the CI runner's
-account; systemd restarts the container, which reconciles first.
+account.
 
 ## 12. Owner decisions (2026-11-30)
 
@@ -453,9 +455,8 @@ account; systemd restarts the container, which reconciles first.
 
 ## 13. Risks
 
-The bot moves price in a thin market. A home outage stops quoting; a lapse waits through a records
-outage. Restarts cause spurious lapses. Collars and money limits wait for format 3. A volumetric
-attack is outside X7's envelope.
+Thin-market price impact; home outages; lapses wait through records outages; spurious lapses on
+restart; collars and money limits wait for format 3; volumetric attacks are out of scope.
 
 ## Codex review round 1 and rulings
 
@@ -464,20 +465,22 @@ no book, funding, delivery, checks, hosting.
 
 ## Codex review round 2 and rulings
 
-`plan-1zl-codex2.txt`: eight findings, all accepted: an account timer with a rising arm number,
-honest outages, settings in the writer, a drop-copy sequence, segregated environments, safety
-stops over rule 4, tiers. Round 3 showed that journaling every arm was too heavy.
+`plan-1zl-codex2.txt`: eight findings, all accepted: account timer, honest outages, settings in
+the writer, drop-copy sequence, environments, safety stops, tiers.
 
 ## Codex review round 3 and rulings
 
-`plan-1zl-codex3.txt`: eight findings, all accepted; the timer was redesigned, not patched.
+`plan-1zl-codex3.txt`, eight findings, all accepted: timer work bounded and out of the writer's step; arms in
+the key store; clock rule; format 3 as its own plan; drop-copy cursor and latency; settings
+questions to format 3; flood envelope and limits before the API; `expect` and `op` (7.1 to 7.6, 8).
 
-1. Unbounded timer work (P1): lapses leave the writer's step; accounts and lapse rate capped (7.1).
-2. Heartbeat journaling (P1): arms go to the key store; only the cancel-all is journaled (7.1).
-3. Clock (P1): monotonic while running, fail-safe at restart, arms refused on untrusted time (7.1).
-4. Format 3 contract (P1): its own plan, with what it must specify (8).
-5. Drop-copy cursor (P2): position plus `n`, `off_chain`, rewind, latency targets (7.3).
-6. Settings linearization (P2): questions handed to the format 3 plan; X6a stateless only (7.5, 8).
-7. Flood isolation (P2): envelope, limits before the API, cancel lane, fair queue (7.6).
-8. Operation semantics (P2): `expect` and `op` on arms; mass-cancel `op` scope and retention;
-   targets fixed by the record; repeated lapses replay as records (7.1, 7.2).
+## Codex review round 4 and rulings
+
+`plan-1zl-codex4.txt`, the last round; six findings, all accepted under the overseer's rulings.
+
+1. In-flight places escape (P1): the writer's cancel-all-and-hold refuses before the engine, no record (7.1).
+2. Lapse recovery and origin (P1): fence position, adopt or submit, event table as the audit (7.1).
+3. Clock and leadership (P1): wall authority, monotonic witness, lease-only task, restart rule (7.1).
+4. Arming authority and cap (P2): a `cancel_after` key option; no account cap; lapse delay bound (7.1).
+5. Operation ids (P2): `op` timestamp, window and retention; 16 kept per account (7.1, 7.2).
+6. X6a (P2): per-key request rate only; order size to format 3 (7.5, 8).
