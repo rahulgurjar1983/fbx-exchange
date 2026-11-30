@@ -217,7 +217,7 @@ Rust, `crates/fbx-api/tests/http.rs` and `crates/fbx-api/tests/reference.rs`:
 | A5 | `the_collars_accepted_prices_are_the_engines_own_edges` (`crates/fbx-core/tests/engine.rs`): for collars of 10%, 3.33%, 0.01%, 100% and 150% and references down to 1 tick, the engine accepts an order at each edge (`Reply::Accepted`) and refuses a tick outside; for the 150% collar `accepted` is none and the engine refuses every sell | first build: `accepted` gave a lowest sell price of 0 for a collar over 100% |
 | A6 | `markets_serves_a_clear_only_once_its_outcome_is_confirmed` (format 2): a feed mid of 100000.00; a buy and a sell at 101000.00 rest; the archive is cut; the seal clears them at 101000.00 and the outcome commits; `/v1/markets` still serves the feed's 100000.00 with its time and its band; the archive mends, the segment is confirmed, and `/v1/markets` serves 101000.00 at the outcome record's time with its band `{111100, 90900}` | the band was the writer's `last_clear`, which moves at commit |
 | A7 | `markets_serves_a_clear_only_once_the_bucket_has_its_outcome` (format 1): the same, with the bucket copy as the gate | as A6 |
-| A9 | `a_restart_serves_the_clear_it_served_before_format_1` / `_format_2`, at a 1-minute seal: clear 1 at 101000.00 is public; under a cut archive a no-trade seal leaves later records out of the bucket; a restart (the cut kept on after the writer starts) serves clear 1; clear 2 at 102000.00 commits under a cut; a restart serves clear 1, and once mended clear 2; 11 minutes later a restart serves the feed | the start seeded only `last_clear` at the journal's head: the feed was served |
+| A9 | `a_restart_serves_the_clear_it_served_before_format_1` / `_format_2`, at a 1-minute seal, each restart stamped by the clock as `main.rs` starts a writer: clear 1 at 101000.00 is public; under a cut archive a no-trade seal commits; after a restart (refused while the bucket lacks the inherited records) the archive mends with the clock untrusted, so under format 2 nothing is confirmed, and the first answer serves clear 1; clear 2 at 102000.00 commits under a cut; after a restart the first answer serves clear 1 under format 2 and clear 2 under format 1, then clear 2; 11 minutes later a restart serves the feed | format 2: the start seeded only `last_clear` at the journal's head, and the feed was served. Format 1 is a guard: its gate opens only once the bucket holds the head, so the first build was right there too |
 | A10 | `the_starts_read_of_recent_clears_does_not_grow_with_the_journal`: journals with 3 and 300 outcomes older than the window and 3 inside it; `recent_clears` makes 4 traced statements on each | `recent_clears` does not exist |
 | A8 | `every_markets_answer_is_no_store_without_credentials`: an unsigned `GET /v1/markets` answered 200 and, once the writer stops, 503 `stopped`; each carries exactly one `Cache-Control: no-store` | `no-store` was set only for a request with a cookie or a key |
 
@@ -259,9 +259,13 @@ Wrong builds (each must turn a check red; output in
 `~/claude/fbx-next/design-review-2026-11-18/price-hints-wrong-builds.txt`): the range shown for
 the wrong side (P2), a pre-check that lets a too-low sell through (P3), and an available balance
 that adds the reserved funds (P5); Codex round 1: a "Send anyway" that sends nothing (P9), a most
-lots without the value limit (P11). The late balance read after a sign-out (a funds refusal's
-read answered once the next session has started) has no browser check yet: Playwright's sync
-routes cannot hold one answer while the page signs out; State/Next names it.
+lots without the value limit (P11). Round 2 wrong builds: "Send anyway" sending the fields kept when the warning showed (P16) and
+no freshness timer (P17); the page of 36bf5868 is red at P15. The late balance read after a
+sign-out (a funds refusal's read answered once the session has ended) has no browser check:
+holding it is practical (the stage harness's `__holdKind` holds a fetch's answer across a
+sign-out, as `stale_session` does), but `request` (`app.js`) already drops every answer whose
+session has ended before the caller sees it, so such a check is green with and without this
+plan's own guard in `orderRefusal`; no build of this plan makes it red, so it is not built.
 
 ## 7. Out of scope
 
