@@ -281,7 +281,7 @@ fn time_value(value: &Value) -> Result<UtcMicros, String> {
     Ok(t)
 }
 
-fn time_text(time: UtcMicros) -> String {
+pub(crate) fn time_text(time: UtcMicros) -> String {
     let nanos = i128::from(time.get())
         .checked_mul(1_000)
         .expect("a time in range");

@@ -266,6 +266,7 @@ pub struct Service<C, F> {
     inherited: Option<u64>,
     last_stamp: UtcMicros,
     last_stamp_health: ClockHealth,
+    clears: VecDeque<(Position, (Price, UtcMicros))>,
 }
 
 impl<C: Clock + 'static, F: Feed> Service<C, F> {
@@ -347,7 +348,27 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
                 error_ns: u64::MAX,
                 synced: false,
             },
+            clears: VecDeque::new(),
         }
+    }
+
+    /// Rebuilds the clears `/v1/markets` chooses from after a start (plan 1zj section 4.1): every
+    /// clear inside spec 1 rule 3's window from the newest public one on, each with its own
+    /// outcome's position and time, read from the journal's tail ([`Writer::recent_clears`]), so
+    /// [`Self::public_reference_at`] gives what it gave before the restart.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error; losing the lease stops the writer.
+    pub async fn restore_clears(&mut self) -> Result<(), WriterError> {
+        let acknowledged = self.writer.acknowledged().map(|c| c.position.seq());
+        let waiting = self.writer.confirmed().1;
+        let clears = self
+            .writer
+            .recent_clears(|at| public_at(acknowledged, waiting, at))
+            .await?;
+        self.clears = clears.into();
+        Ok(())
     }
 
     /// Grants or renews the custody lease under the writer's lease.
@@ -1459,13 +1480,38 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
     /// trusted reading there is none.
     #[must_use]
     pub fn reference(&self) -> Option<Price> {
+        self.reference_at().map(|(price, _)| price)
+    }
+
+    /// The reference price now, as [`Self::reference`] finds it, with the time it is from.
+    #[must_use]
+    pub fn reference_at(&self) -> Option<(Price, UtcMicros)> {
+        self.reference_from(self.writer.last_clear())
+    }
+
+    /// The reference price now as the public may see it (spec 1 rule 13, plan 1zj section
+    /// 4.1): [`Self::reference_at`]'s rule over the newest clear whose outcome is public, in the
+    /// bucket and with no outcome at or before it waiting for its `segment_confirmed`, else the
+    /// feed. While a newer clear waits, the engine's reference can differ from this one.
+    #[must_use]
+    pub fn public_reference_at(&self) -> Option<(Price, UtcMicros)> {
+        let clear = self
+            .clears
+            .iter()
+            .rev()
+            .find(|(at, _)| public(&self.writer, *at))
+            .map(|(_, clear)| *clear);
+        self.reference_from(clear)
+    }
+
+    fn reference_from(&self, clear: Option<(Price, UtcMicros)>) -> Option<(Price, UtcMicros)> {
         let r = self.read();
         let now = if r.fault() {
             UtcMicros::new(self.wall_now(r.mono)?)
         } else {
             r.wall
         };
-        reference(self.writer.last_clear(), self.feed.latest(), now)
+        crate::reference::reference_at(clear, self.feed.latest(), now)
     }
 
     /// The custody service's price now (spec 1o section 3, `reference_price`): the highest
@@ -1908,9 +1954,21 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
             self.observe(&after);
             self.sample(&after, false).await?;
             let (executed, stamped_by) = self.stamp(&after);
-            self.writer
+            let before = self.writer.last_clear();
+            let settled = self
+                .writer
                 .outcome(executed, stamped_by.outcome_error_ns())
                 .await?;
+            if let Some(clear) = self.writer.last_clear().filter(|c| Some(*c) != before) {
+                self.clears.push_back((settled.outcome, clear));
+                while self
+                    .clears
+                    .get(1)
+                    .is_some_and(|(at, _)| public(&self.writer, *at))
+                {
+                    self.clears.pop_front();
+                }
+            }
             self.wrote();
             newest = after;
         }
@@ -2068,6 +2126,23 @@ fn acknowledges(writer: &Writer, position: Position) -> bool {
     writer
         .acknowledged()
         .is_some_and(|c| c.position.seq() >= position.seq())
+}
+
+/// Whether the outcome at `outcome` is public (spec 1 Records 3 and rule 13; record format 2,
+/// section 2): the bucket has it, and no outcome at or before it waits for a confirmation.
+fn public(writer: &Writer, outcome: Position) -> bool {
+    public_at(
+        writer.acknowledged().map(|c| c.position.seq()),
+        writer.confirmed().1,
+        outcome,
+    )
+}
+
+/// [`public`] from the last acknowledged sequence number and the oldest outcome waiting for a
+/// confirmation.
+fn public_at(acknowledged: Option<u64>, waiting: Option<Position>, outcome: Position) -> bool {
+    acknowledged.is_some_and(|seq| seq >= outcome.seq())
+        && waiting.is_none_or(|waiting| waiting.seq() > outcome.seq())
 }
 
 fn interval_micros(config: ServiceConfig) -> u64 {

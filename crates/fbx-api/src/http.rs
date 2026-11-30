@@ -1184,6 +1184,7 @@ struct AppState {
     commands: mpsc::Sender<Command>,
     acknowledged: watch::Receiver<Option<Position>>,
     markets: watch::Receiver<Markets>,
+    band: watch::Receiver<Band>,
     gate: watch::Receiver<Gate>,
     beat: watch::Receiver<(Duration, Duration)>,
     mono: Mono,
@@ -2005,6 +2006,10 @@ impl App {
         let custody_lease_ms =
             u64::try_from(service.custody_lease.as_millis()).map_err(|e| e.to_string())?;
         let mut service = Service::new(writer, clock, feed, service);
+        service
+            .restore_clears()
+            .await
+            .map_err(|e| format!("the clears inside rule 3's window: {e}"))?;
         service.configure(backup);
         for (id, account) in revocations {
             service
@@ -2034,6 +2039,7 @@ impl App {
                 commands,
                 acknowledged: watches.acknowledged,
                 markets: watches.markets,
+                band: watches.band,
                 gate: watches.gate,
                 beat: watches.beat,
                 mono,
@@ -2591,6 +2597,7 @@ struct Outlets {
     beat: watch::Sender<(Duration, Duration)>,
     mono: Mono,
     markets: watch::Sender<Markets>,
+    band: watch::Sender<Band>,
     cause: Arc<Mutex<Option<String>>>,
     unrecorded: Arc<AtomicBool>,
     ended: watch::Sender<Option<Ended>>,
@@ -2603,8 +2610,23 @@ struct Watches {
     acknowledged: watch::Receiver<Option<Position>>,
     gate: watch::Receiver<Gate>,
     markets: watch::Receiver<Markets>,
+    band: watch::Receiver<Band>,
     beat: watch::Receiver<(Duration, Duration)>,
     ended: watch::Receiver<Option<Ended>>,
+}
+
+/// The public reference price now with the time it is from (plan 1zj section 4.1), and the
+/// collar in force, as the service loop last published them (each turn, so at most a step old).
+type Band = (
+    Option<(fbx_core::Price, fbx_journal::UtcMicros)>,
+    fbx_core::Collar,
+);
+
+fn band_of<C: Clock + 'static, F: Feed>(service: &Service<C, F>) -> Band {
+    (
+        service.public_reference_at(),
+        service.writer().engine().config().collar,
+    )
 }
 
 impl Outlets {
@@ -2613,6 +2635,7 @@ impl Outlets {
             watch::channel(service.writer().acknowledged().map(|c| c.position));
         let (gate, gate_rx) = watch::channel(gate_of(service));
         let (markets, markets_rx) = watch::channel(service.writer().markets());
+        let (band, band_rx) = watch::channel(band_of(service));
         let (beat, beat_rx) = watch::channel((
             mono(),
             mono().saturating_add(service.writer().lease_remaining()),
@@ -2624,6 +2647,7 @@ impl Outlets {
             beat,
             mono: Arc::clone(mono),
             markets,
+            band,
             cause: Arc::new(Mutex::new(None)),
             unrecorded: Arc::new(AtomicBool::new(false)),
             ended,
@@ -2634,6 +2658,7 @@ impl Outlets {
             acknowledged,
             gate: gate_rx,
             markets: markets_rx,
+            band: band_rx,
             beat: beat_rx,
             ended: ended_rx,
         };
@@ -2892,6 +2917,12 @@ async fn run<C: Clock + 'static, F: Feed>(
             .await;
         }
         publish_service(&service, &out.mono, &out.beat, &out.markets);
+        let band = band_of(&service);
+        out.band.send_if_modified(|b| {
+            let changed = *b != band;
+            *b = band;
+            changed
+        });
         stopped = stopped || service.writer().is_stopped();
         if service.writer().stopped_on_an_unrecorded_breach() {
             out.unrecorded.store(true, Ordering::SeqCst);
@@ -5514,6 +5545,15 @@ async fn backup_position(State(st): Shared) -> Response {
 }
 
 async fn markets(State(st): Shared) -> Response {
+    let mut response = markets_answer(&st).await;
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    response
+}
+
+async fn markets_answer(st: &AppState) -> Response {
     if let Err(e) = st.gate() {
         return st.error(e);
     }
@@ -5521,6 +5561,7 @@ async fn markets(State(st): Shared) -> Response {
         Ok(read) => read,
         Err(e) => return st.error(e),
     };
+    let (reference, collar) = *st.band.borrow();
     let mut body = markets_json(&latest);
     let listing = fbx_journal::format_1_listing();
     if let Value::Object(map) = &mut body {
@@ -5535,6 +5576,27 @@ async fn markets(State(st): Shared) -> Response {
                 }),
             ),
             ("market".to_owned(), json!("BTC/USDT")),
+            (
+                "reference".to_owned(),
+                reference.map_or(Value::Null, |(price, at)| {
+                    json!({"price": decimal(u128::from(price.ticks()), 2), "time": crate::internal_protocol::time_text(at)})
+                }),
+            ),
+            (
+                "collar_percent".to_owned(),
+                json!(decimal(u128::from(collar.basis_points()), 2)),
+            ),
+            (
+                "accepted".to_owned(),
+                reference
+                    .and_then(|(price, _)| collar.accepted(price))
+                    .map_or(Value::Null, |(buy_max, sell_min)| {
+                        json!({
+                            "buy_max": decimal(u128::from(buy_max.ticks()), 2),
+                            "sell_min": decimal(u128::from(sell_min.ticks()), 2),
+                        })
+                    }),
+            ),
             ("tick".to_owned(), json!("0.01")),
             ("lot".to_owned(), json!("0.0001")),
             ("seal_interval_ms".to_owned(), json!(st.seal_interval_ms)),
