@@ -18935,7 +18935,7 @@ async fn first_answer_once_mended(s: &Server, clock: &Arc<ManualClock>) -> Value
 }
 
 /// Stops the server's writer and starts a new one on the same journal and bucket, at the manual
-/// clock's time. With `cut`, the archive is cut again once the new writer has started, so the
+/// clock's time and stamped by it, as `main.rs` starts one. With `cut`, the archive is cut again once the new writer has started, so the
 /// records the last writer left out of the bucket stay out.
 async fn restart_band_server(
     s: Server,
@@ -18952,12 +18952,17 @@ async fn restart_band_server(
     let db = JournalDb::connect(&parts.journal_url, "http-restart", parts.lease)
         .await
         .expect("the lease is free");
-    let writer = Writer::start(
+    let stamps = Arc::clone(clock);
+    let writer = Writer::start_stamped(
         db,
         parts.store.clone(),
         G1,
         clock.now_utc(),
         TEST_CLOCK_ERROR_NS,
+        move || {
+            let (now, health) = stamps.reading();
+            health.synced.then_some((now, health.error_ns))
+        },
     )
     .await
     .expect("restart");
