@@ -1602,6 +1602,26 @@ enum Command {
     },
 }
 
+/// Brings the key store up to the journal's keys, `journal_keys`, at start: a generation that
+/// began with a region-loss recovery first sweeps the keys to the journal's, then the catch-up
+/// returns the revocations the journal still has to record.
+async fn caught_up_keys(
+    keys: &Keys,
+    journal: &Client,
+    journal_keys: Vec<fbx_server::KeyView>,
+    current: u128,
+) -> Result<Vec<([u8; 16], AccountId)>, String> {
+    let first = generation_first(journal, current).await?;
+    if first.as_deref() == Some("region_loss_recovery") {
+        keys.recover(current, &journal_keys)
+            .await
+            .map_err(|e| format!("the recovery's key sweep: {e}"))?;
+    }
+    keys.catch_up(&journal_keys)
+        .await
+        .map_err(|e| format!("key catch-up: {e}"))
+}
+
 async fn generation_first(journal: &Client, generation: u128) -> Result<Option<String>, String> {
     Ok(journal
         .query_opt(
@@ -1983,17 +2003,7 @@ impl App {
         check_start(&writer, &backup, &config)?;
         let rails = writer.custody_rails();
         let current = writer.head().generation().get();
-        let first = generation_first(&journal, current).await?;
-        if first.as_deref() == Some("region_loss_recovery") {
-            keys.recover(current, &writer.keys())
-                .await
-                .map_err(|e| format!("the recovery's key sweep: {e}"))?;
-        }
-        let journal_keys = writer.keys();
-        let revocations = keys
-            .catch_up(&journal_keys)
-            .await
-            .map_err(|e| format!("key catch-up: {e}"))?;
+        let revocations = caught_up_keys(&keys, &journal, writer.keys(), current).await?;
         let generation = format!("{current:032x}");
         let (commands, rx) = mpsc::channel(config.request_queue);
         let wakes = Arc::clone(&clock);
@@ -2916,13 +2926,7 @@ async fn run<C: Clock + 'static, F: Feed>(
             )
             .await;
         }
-        publish_service(&service, &out.mono, &out.beat, &out.markets);
-        let band = band_of(&service);
-        out.band.send_if_modified(|b| {
-            let changed = *b != band;
-            *b = band;
-            changed
-        });
+        publish_turn(&service, &out);
         stopped = stopped || service.writer().is_stopped();
         if service.writer().stopped_on_an_unrecorded_breach() {
             out.unrecorded.store(true, Ordering::SeqCst);
@@ -2949,6 +2953,17 @@ async fn run<C: Clock + 'static, F: Feed>(
         pending = release_ready(&mut service, pending);
     }
     finish(service, rx, pending, stopped, out).await;
+}
+
+/// Publishes a turn's state: the service's beat and markets, and its band when it changed.
+fn publish_turn<C: Clock + 'static, F: Feed>(service: &Service<C, F>, out: &Outlets) {
+    publish_service(service, &out.mono, &out.beat, &out.markets);
+    let band = band_of(service);
+    out.band.send_if_modified(|b| {
+        let changed = *b != band;
+        *b = band;
+        changed
+    });
 }
 
 /// The loop's last act on a stop signal (spec 1s section 1, item 4): no command is taken after
