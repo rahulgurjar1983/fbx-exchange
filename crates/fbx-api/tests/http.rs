@@ -18915,7 +18915,7 @@ async fn first_answer_once_mended(s: &Server, clock: &Arc<ManualClock>) -> Value
     s.parts.cut.mend();
     let (_, v) = ticking(
         clock,
-        until("markets answers once the bucket has the records", || async {
+        until("markets answers once mended", || async {
             let (status, body) = s
                 .http
                 .send(s.addr, "GET", "/v1/markets", &[], Vec::new())
@@ -18943,7 +18943,9 @@ async fn restart_band_server(
     feed: &Arc<FixedFeed>,
     cut: bool,
 ) -> Server {
-    let Server { app, parts, .. } = s;
+    let Server {
+        app, parts, nonce, ..
+    } = s;
     drop(app);
     release_the_writer_lease(&parts).await;
     parts.cut.mend();
@@ -18975,6 +18977,7 @@ async fn restart_band_server(
         Arc::clone(feed),
     ))
     .await;
+    s.nonce.store(nonce.into_inner(), Ordering::SeqCst);
     #[expect(clippy::disallowed_methods, reason = "the served loop's first steps")]
     ticking(clock, tokio::time::sleep(fbx_budget::TICK * 2)).await;
     s
