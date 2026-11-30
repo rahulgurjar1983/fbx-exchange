@@ -19871,3 +19871,155 @@ async fn a_cancel_all_and_hold_failed_by_a_declared_records_outage_is_sent_again
     let (status, open) = s.call(&key, "GET", "/v1/orders/open", Value::Null).await;
     assert_eq!((status, open["orders"].clone()), (200, json!([])), "{open}");
 }
+
+impl Page {
+    async fn put(&self, target: &str, body: &Value) -> (u16, Value) {
+        let (status, v, _) = self
+            .s
+            .with_cookie(&self.cookie, "PUT", target, &self.write, body)
+            .await;
+        (status, v)
+    }
+
+    async fn made(&self, body: &Value) -> Key {
+        let (status, v) = self.make(body).await;
+        assert_eq!(status, 200, "{v}");
+        Key {
+            id: unhex(v["id"].as_str().expect("an id")),
+            secret: unhex(v["secret"].as_str().expect("a secret")),
+        }
+    }
+
+    async fn listed_option(&self, key: &Key) -> Value {
+        let id = hex(&key.id);
+        self.list()
+            .await
+            .into_iter()
+            .find(|k| k["id"] == id.as_str())
+            .map(|k| k["cancel_after"].clone())
+            .expect("the key is listed")
+    }
+}
+
+#[tokio::test]
+async fn a_page_key_made_with_the_cancel_after_option_arms_its_timer_and_the_list_shows_the_option()
+{
+    let p = page_server(true).await;
+    let timed = p
+        .made(&json!({"scope": "trade", "ranges": [], "cancel_after": true}))
+        .await;
+    let plain = p
+        .made(&json!({"scope": "trade", "ranges": [], "cancel_after": false}))
+        .await;
+    let unsaid = p.made(&json!({"scope": "trade", "ranges": []})).await;
+    assert_eq!(p.listed_option(&timed).await, json!(true));
+    assert_eq!(p.listed_option(&plain).await, json!(false));
+    assert_eq!(
+        p.listed_option(&unsaid).await,
+        json!(false),
+        "off by default"
+    );
+    let (status, v) =
+        p.s.call(&timed, "POST", CANCEL_AFTER, arm_body(30_000, 0, 1))
+            .await;
+    assert_eq!((status, v["state"].clone()), (200, json!("armed")), "{v}");
+    for key in [&plain, &unsaid] {
+        let (status, v) = p.s.call(key, "POST", CANCEL_AFTER, arm_body(0, 1, 2)).await;
+        assert_eq!((status, v["code"].clone()), (403, json!("scope")), "{v}");
+    }
+    let before = p.list().await.len();
+    let (status, v) = p
+        .make(&json!({"scope": "read", "ranges": [], "cancel_after": true}))
+        .await;
+    assert_eq!(
+        (status, v["code"].clone()),
+        (400, json!("permissions")),
+        "only a trade key carries the option: {v}"
+    );
+    assert_eq!(p.list().await.len(), before, "no key was made");
+}
+
+#[tokio::test]
+async fn the_cancel_after_option_is_given_and_taken_by_editing_the_key() {
+    let p = page_server(true).await;
+    let key = p.made(&json!({"scope": "trade", "ranges": []})).await;
+    let option = format!("/v1/keys/{}/cancel-after", hex(&key.id));
+    let (status, v) = p.put(&option, &json!({"cancel_after": true})).await;
+    assert_eq!(
+        (status, v["cancel_after"].clone()),
+        (200, json!(true)),
+        "{v}"
+    );
+    assert_eq!(p.listed_option(&key).await, json!(true));
+    let (status, v) =
+        p.s.call(&key, "POST", CANCEL_AFTER, arm_body(30_000, 0, 1))
+            .await;
+    assert_eq!((status, v["state"].clone()), (200, json!("armed")), "{v}");
+    let (status, v) = p.put(&option, &json!({"cancel_after": false})).await;
+    assert_eq!(
+        (status, v["cancel_after"].clone()),
+        (200, json!(false)),
+        "{v}"
+    );
+    assert_eq!(p.listed_option(&key).await, json!(false));
+    let (status, v) =
+        p.s.call(&key, "POST", CANCEL_AFTER, arm_body(0, 1, 2))
+            .await;
+    assert_eq!(
+        (status, v["code"].clone()),
+        (403, json!("scope")),
+        "a key whose option was taken cannot disarm: {v}"
+    );
+    let (status, v) = p.put(&option, &json!({"cancel_after": "yes"})).await;
+    assert_eq!((status, v["code"].clone()), (400, json!("body")), "{v}");
+}
+
+#[tokio::test]
+async fn a_read_key_or_another_accounts_key_cannot_be_given_the_cancel_after_option() {
+    let p = page_server(true).await;
+    let read = p.made(&json!({"scope": "read", "ranges": []})).await;
+    let (status, v) = p
+        .put(
+            &format!("/v1/keys/{}/cancel-after", hex(&read.id)),
+            &json!({"cancel_after": true}),
+        )
+        .await;
+    assert_eq!(
+        (status, v["code"].clone()),
+        (400, json!("permissions")),
+        "{v}"
+    );
+    assert_eq!(p.listed_option(&read).await, json!(false));
+    let mine = p.made(&json!({"scope": "trade", "ranges": []})).await;
+    let (status, other, _) =
+        p.s.with_cookie(
+            "ory_kratos_session=k2",
+            "GET",
+            "/v1/session",
+            &[],
+            &Value::Null,
+        )
+        .await;
+    assert_eq!(status, 200, "{other}");
+    let (status, v, _) =
+        p.s.with_cookie(
+            "ory_kratos_session=k2",
+            "PUT",
+            &format!("/v1/keys/{}/cancel-after", hex(&mine.id)),
+            &[
+                (
+                    "x-csrf-token",
+                    other["csrf"].as_str().expect("a token").to_owned(),
+                ),
+                ("origin", ORIGIN.to_owned()),
+            ],
+            &json!({"cancel_after": true}),
+        )
+        .await;
+    assert_eq!(
+        (status, v["code"].as_str()),
+        (404, Some("not_found")),
+        "{v}"
+    );
+    assert_eq!(p.listed_option(&mine).await, json!(false));
+}

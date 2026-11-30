@@ -658,9 +658,20 @@ def keys_section(run, page):
     start = len(run.requests)
     logs = []
     page.on("console", lambda m: logs.append(m.text))
+    timed = page.get_by_label("Cancel-after timer (trade keys only)")
+    page.get_by_label("Scope").select_option("read")
+    timed.check()
+    creates = len([r for r in run.requests if r.method == "POST" and r.url == BASE + "/v1/keys"])
+    write(page, page.get_by_role("button", name="Create key"))
+    expect(status_line(page)).to_have_text("only a trade key can carry the cancel-after timer")
+    if len([r for r in run.requests if r.method == "POST" and r.url == BASE + "/v1/keys"]) != creates:
+        fail("a read key with the cancel-after timer ticked sent a key creation")
     page.get_by_label("Scope").select_option("trade")
     write(page, page.get_by_role("button", name="Create key"))
     expect(page.get_by_text("this is shown once; store it now")).to_be_visible()
+    timed.uncheck()
+    if bodies(run, "POST", "/v1/keys")[-1].get("cancel_after") is not True:
+        fail(f"the key creation with the cancel-after timer ticked sent {bodies(run, 'POST', '/v1/keys')[-1]}")
     key_id = page.get_by_label("Key id").inner_text().strip()
     secret = page.get_by_label("Key secret").inner_text().strip()
     if not re.fullmatch(r"[0-9a-f]{32}", key_id) or not re.fullmatch(r"[0-9a-f]{64}", secret):
@@ -676,6 +687,26 @@ def keys_section(run, page):
     row = page.get_by_role("row").filter(has_text=key_id)
     expect(row.get_by_label("State")).to_have_text("active")
     expect(row.get_by_label("Addresses")).not_to_have_text("none")
+    expect(row.get_by_label("Cancel-after")).to_have_text("on")
+
+    def disarm(expect_arm):
+        return signed(key, "POST", "/v1/orders/cancel-after",
+                      {"timeout_ms": 0, "expect": expect_arm, "op": {"id": secrets.token_hex(16), "at": int(time.time() * 1000)}})
+
+    status, v = disarm(0)
+    if (status, v.get("state"), v.get("arm")) != (200, "disarmed", 1):
+        fail(f"a disarm with the page's cancel-after key answered {status}: {v}")
+    write(page, row.get_by_role("button", name="Cancel-after off"))
+    expect(row.get_by_label("Cancel-after")).to_have_text("off")
+    expect(status_line(page)).to_have_text("cancel-after timer off")
+    status, v = disarm(1)
+    if (status, v.get("code")) != (403, "scope"):
+        fail(f"a disarm after the page took the cancel-after option answered {status}: {v}")
+    write(page, row.get_by_role("button", name="Cancel-after on"))
+    expect(row.get_by_label("Cancel-after")).to_have_text("on")
+    status, v = disarm(1)
+    if (status, v.get("state"), v.get("arm")) != (200, "disarmed", 2):
+        fail(f"a disarm after the page gave the cancel-after option again answered {status}: {v}")
     if secret in page.content():
         fail("the key's secret is still on the page after the list was read again")
     listing = page.request.get("/v1/keys")
@@ -688,7 +719,7 @@ def keys_section(run, page):
     status, v = signed(key, "GET", "/v1/balance")
     if (status, v.get("code")) != (401, "nonce"):
         fail(f"the revoked key's next request answered {status}: {v}")
-    passed("the page makes a key and shows its secret once; the key trades, is listed with its remembered address, has its addresses cleared, and once revoked is refused")
+    passed("the page makes a key and shows its secret once; the key trades, is listed with its remembered address, has its addresses cleared, and once revoked is refused; a read key with the cancel-after timer ticked is refused on the page with nothing sent; a trade key made with it ticked is listed on and disarms its timer, and the list's Cancel-after off and on buttons take and give the option back")
 
     def lost(route):
         if route.request.method != "POST":
@@ -757,7 +788,7 @@ def keys_section(run, page):
     writes = [r for r in run.requests[start:] if "/v1/keys" in r.url and r.method != "GET"]
     if not writes or any(r.headers.get("x-csrf-token") != token for r in writes):
         fail("a key write was sent without the session's CSRF token")
-    stray = [r.url for r in run.requests[start:] if r.method != "GET" and not re.fullmatch(re.escape(BASE) + r"/v1/keys(/[0-9a-f]{32}(/confirm|/addresses)?)?", r.url)]
+    stray = [r.url for r in run.requests[start:] if r.method != "GET" and not re.fullmatch(re.escape(BASE) + r"/v1/keys(/[0-9a-f]{32}(/confirm|/addresses|/cancel-after)?)?", r.url)]
     if stray:
         fail(f"a key write went to a path no key id of 32 hex digits makes: {stray}")
     if any(secret in line for line in logs):
