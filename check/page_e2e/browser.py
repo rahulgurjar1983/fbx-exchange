@@ -1065,6 +1065,8 @@ def price_hints(run, page):
     orders = Switch(page, "**/v1/orders")
     settled(page)
     write(page, page.get_by_role("button", name="Cancel all"))
+    expect(page.get_by_label("USDT reserved")).to_have_text("0.000000")
+    expect(page.get_by_label("Fee reserved")).to_have_text("0.000000")
     settled(page)
     real = page.request.get("/v1/markets").json()
     if real.get("accepted") != {"buy_max": "110000", "sell_min": "90000"} or real["reference"]["price"] != "100000":
