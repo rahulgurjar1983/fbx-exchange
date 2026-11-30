@@ -397,6 +397,7 @@ key, or an AAL2 session (whose writes carry `X-CSRF-Token`, Identity item 4).
 | `GET /v1/orders/open` | read | built | → `{orders: [{id, side, price, lots, tif, batch, seq, fee_reserved, queued: [...]}]}` |
 | `GET /v1/history?from_gen=&from_seq=&limit=` | read | built; `fmt` builds | → `{entries: [{position, time, kind, fmt, body}], next}`, at most 1,000: only records whose account is the caller's, with `kind`, `fmt` and `body` exactly as the journal's lines have them |
 | `POST /v1/orders` | trade | built | `{client_id, side, price, lots, tif}` → `{reply, order}` with `reply` `accepted` or `queued`; a rejection is 409 (below) |
+| `POST /v1/orders/cancel-after` | a trade key with the `cancel_after` option, or the account's AAL2 session | built (plan 1zl X2) | `{timeout_ms, expect, op: {id, at}}` or `{resume: true, expect, op}` → `{arm, state, timeout_ms, deadline, lapse}`; item 6 |
 | `PATCH /v1/orders/{id}` | trade | built | `{price, lots, expected}` → `{reply, order, new?}` with `reply` `modified`, `replaced` or `queued` |
 | `DELETE /v1/orders/{id}` | trade | built | `{}` → `{reply, order}` with `reply` `cancelled` or `queued` |
 | `DELETE /v1/orders` | trade | built | `{}` → `{cancelled: [...], queued: [...]}` |
@@ -456,9 +457,23 @@ section 9). `side` is `buy` or `sell`, `tif` is `gtc` or `ioc`. Every answer als
    (under `/auth/` a step-up answer also carries `flow`, the AAL2 login flow id, and Kratos's
    `Set-Cookie` from that flow; under `/v1` it carries neither, and the page steps up through
    `/auth/`), `csrf`, `environment` (key creation in production) (403);
-   `not_found` (404); `off_chain`, `state` (a key confirmed that is not `suspended`) (409); `rate` (429); `records_unavailable`,
+   `not_found` (404); `off_chain`, `state` (a key confirmed that is not `suspended`), `held`,
+   `arm_stale`, `timer_lapsed`, `not_held`, `op_conflict` (item 6) (409); `op_expired` (400); `rate` (429); `records_unavailable`,
    `records_unavailable_pending`, `opening`, `resuming` (the writer is still journaling the
    scheduled times it missed), `clock`, `stopped` (the writer has lost its lease and stopped), `unavailable` (503).
+
+6. **The cancel-after timer** (plan 1zl section 7.1; built). One timer per account, in the key
+   store, not the journal. `timeout_ms` is 0 (disarm) or from `CANCEL_AFTER_MIN` (5,000) to
+   `CANCEL_AFTER_MAX` (600,000), else 400 `range`; `expect` must be the timer's arm number,
+   which rises with every change and every lapse (409 `arm_stale`, or `timer_lapsed` when a
+   lapse took that arm; both carry `timer`). `op.id` is 32 hex and `op.at` the client's Unix
+   milliseconds, within `OP_WINDOW` before and the signing window after now (else 400
+   `op_expired`); the last `TIMER_OPS_KEPT` (16) operations of the account are kept, and a
+   repeat with the same body returns the first answer (another body: 409 `op_conflict`). An
+   arm is refused 503 `clock` while the clock is not trusted. When a timer is due, its account's
+   places and modifies are refused 409 `held` and one ordinary `cancel_all` is journaled; the
+   account stays held until a new arm or `resume` (409 `not_held` if it is not held); a disarm
+   of a held timer is 409 `held`. A key without the option, or a read key, is 403 `scope`.
 
 ## The writer's new operations
 

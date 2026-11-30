@@ -251,7 +251,10 @@ operator action reopens places before the cancel is taken.
 **Capacity.** No cap on armed accounts: one row per account. `LAPSES_PER_SECOND` 32 (proposed).
 A lapse is a request, never part of `step()`, so `TICK` and `WEDGED` (`lib.rs:49-51`) are
 untouched, and a due seal waits for at most `REQUESTS_PER_TURN` = 1 request (`lib.rs:58-60`). The
-cancel lane (7.6) alternates with the main lane. A waiting lapse's account is already `lapsing`,
+cancel lane (7.6) alternates with the main lane; it is built with X7, not X2 (overseer, 2026-11-30).
+Until X7, a burst of lapses relies on `LAPSES_PER_SECOND` alone: each cancel-all waits in the one
+queue behind up to `REQUEST_QUEUE` requests, and its account is already held, so only the cancel is
+late. A waiting lapse's account is already `lapsing`,
 so only the cancel is late: by at most `ceil(N / 32)` s for `N` accounts due together, 32 s for
 1,000. Lapses queued over 1 s raise the lapse alarm.
 
@@ -260,8 +263,9 @@ a hold; a place paused between the API check and the writer past the lapse is re
 crash after the journal commit before the store update adopts the cancel-all, and one before the
 commit submits it; a suspend and a wall step each fire armed timers; lease loss with timers armed
 and `lapsing`, then succession, re-asserts holds before any place and the old process journals
-nothing; a key without the option cannot arm or disarm; a stale `expect` gets `arm_stale`; 1,000
-lapses at 32 a second keep every seal on time; two lapses replay equal to the live run.
+nothing; a key without the option cannot arm or disarm; a stale `expect` gets `arm_stale`; a burst
+of `LAPSES_PER_SECOND` + 8 lapses keeps every seal on time and holds the waiting accounts (the bound
+alone; 1,000 lapses and the cancel lane are X7's load test); two lapses replay equal to the live run.
 
 ### 7.2 X3: mass cancel without a format change
 
@@ -391,11 +395,11 @@ Gates merge first; checks fail before code. S 1-2 days, M 3-5, L over 2 weeks.
 | # | Slice | Gates | Tier, size |
 | --- | --- | --- | --- |
 | X1 | environment in answers, key prefix, signed environment, separate stores | none | A (signing), M |
-| X2 | timer store, writer hold, task, cancel lane | X1 | A (writer path), M |
+| X2 | timer store, writer hold, task; the `cancel_after` key option at create and edit | X1 | A (writer path), M |
 | X3 | `op` in the key store | X2 | B, S |
 | X4 | drop copy | 1r slice A | B, S to M |
 | X6a | per-key request rate | X1 | B, S |
-| X7 | Caddy and nftables limits, public bucket, `Retry-After`, fair queue | X2 | B, M |
+| X7 | Caddy and nftables limits, public bucket, `Retry-After`, fair queue, cancel lane | X2 | B, M |
 | E1, E2 | liquidity lists, refusals, disclosure, outside mid; 24 h share | X1 | B, M; S |
 
 **Track 2: client and bot.**
