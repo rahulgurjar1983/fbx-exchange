@@ -13,8 +13,7 @@ use fbx_journal::{
     Asset, Block, Body, BroadcastResult, Chain, Checkpoint, Custody, CustodyEvent, Feed,
     Generation, Identity, MAX_JSON_INT, MarketLimits, OperatorKey, PilotEvent, PilotKind, Position,
     ProofAttempt, RULE_VERSION_2, Record, RecordFormat, RecordHash, RecordedOutcome,
-    SNAPSHOT_FORMAT_2, Segment,
-    SegmentKey, SkipReason, UtcMicros,
+    SNAPSHOT_FORMAT_2, Segment, SegmentKey, SkipReason, UtcMicros,
 };
 
 use crate::book::{Book, Confirmed, Final, Resume, Settled, Tx};
