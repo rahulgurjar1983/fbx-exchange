@@ -78,6 +78,8 @@
   --color-disabled-border: #757D89;
   --color-qr-dark: #000000;
   --color-qr-light: #FFFFFF;
+  --color-print-ink: #000000;
+  --color-print-paper: #FFFFFF;
 
   --shadow-card: 0 1px 2px rgb(20 23 28 / 0.06), 0 1px 3px rgb(20 23 28 / 0.08);
   --shadow-raised: 0 4px 12px rgb(20 23 28 / 0.12);
@@ -281,6 +283,17 @@ textarea {
   background: var(--color-field-bg);
 }
 
+input[type="checkbox"],
+input[type="radio"] {
+  width: var(--size-target-min);
+  height: var(--size-target-min);
+  min-height: var(--size-target-min);
+  min-width: var(--size-target-min);
+  padding: 0;
+  vertical-align: middle;
+  accent-color: var(--color-accent);
+}
+
 input::placeholder {
   color: var(--color-placeholder);
 }
@@ -376,4 +389,29 @@ code {
 
 [role="alert"] {
   color: var(--color-danger);
+}
+
+@media (forced-colors: active) {
+  .logo-ink,
+  .logo-buy,
+  .logo-sell {
+    fill: CanvasText;
+  }
+}
+
+@media print {
+  *,
+  *::before,
+  *::after {
+    color: var(--color-print-ink) !important;
+    background: var(--color-print-paper) !important;
+    border-color: var(--color-print-ink) !important;
+    box-shadow: none !important;
+  }
+
+  .logo-ink,
+  .logo-buy,
+  .logo-sell {
+    fill: var(--color-print-ink) !important;
+  }
 }
