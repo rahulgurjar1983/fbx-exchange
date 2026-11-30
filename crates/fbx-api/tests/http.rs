@@ -339,6 +339,7 @@ struct Server {
     nonce: std::sync::atomic::AtomicU64,
     http: reqwest_lite::Client,
     parts: Parts,
+    feed: Arc<FixedFeed>,
 }
 
 mod reqwest_lite {
@@ -549,7 +550,7 @@ async fn serve_writer_with_feed<C: Clock + Send + Sync + 'static>(
     let app = App::start(
         writer,
         clock,
-        feed,
+        Arc::clone(&feed),
         service,
         Startup {
             keys: fenced_keys(&p, fence_generation).await,
@@ -582,6 +583,7 @@ async fn serve_writer_with_feed<C: Clock + Send + Sync + 'static>(
         nonce: std::sync::atomic::AtomicU64::new(1),
         http: reqwest_lite::Client::new(),
         parts: p,
+        feed,
     }
 }
 
@@ -18962,6 +18964,10 @@ async fn a_place_or_modify_past_the_api_check_when_the_cancel_all_and_hold_is_ta
     );
 }
 
+fn quote_now(s: &Server, clock: &ManualClock) {
+    s.feed.set(Some(quote_at(10_000_000, clock.now_utc())));
+}
+
 async fn timer_server() -> (Server, Arc<ManualClock>) {
     let clock = Arc::new(ManualClock::new(now_micros(), HEALTHY));
     let s = serve_on(parts().await, Arc::clone(&clock)).await;
@@ -19022,6 +19028,7 @@ async fn armed_trader(
     timeout_ms: u64,
 ) -> Key {
     let key = ticking(clock, timer_key(s, account)).await;
+    quote_now(s, clock);
     let (status, v) = ticking(
         clock,
         s.call(&key, "POST", "/v1/orders", order(1, "buy", 10_000_000, 2)),
@@ -19059,6 +19066,7 @@ async fn a_stopped_heartbeat_gives_one_cancel_all_and_a_hold_and_a_new_arm_lets_
     assert_eq!(cancel_alls_of(&s, A).await, 1, "one ordinary cancel_all");
     let (status, open) = ticking(&clock, s.call(&key, "GET", "/v1/orders/open", Value::Null)).await;
     assert_eq!((status, open["orders"].clone()), (200, json!([])), "{open}");
+    quote_now(&s, &clock);
     let (status, v) = ticking(
         &clock,
         s.call(&key, "POST", "/v1/orders", order(2, "buy", 10_000_000, 1)),
@@ -19084,6 +19092,7 @@ async fn a_stopped_heartbeat_gives_one_cancel_all_and_a_hold_and_a_new_arm_lets_
         .call(&key, "POST", CANCEL_AFTER, arm_body(30_000, 2, 4))
         .await;
     assert_eq!((status, v["state"].clone()), (200, json!("armed")), "{v}");
+    quote_now(&s, &clock);
     let (status, v) = ticking(
         &clock,
         s.call(&key, "POST", "/v1/orders", order(3, "buy", 10_000_000, 1)),
@@ -19108,6 +19117,7 @@ async fn a_resume_of_a_held_timer_disarms_it_and_lets_places_in_again() {
         (200, json!("disarmed"), json!(3)),
         "{v}"
     );
+    quote_now(&s, &clock);
     let (status, v) = ticking(
         &clock,
         s.call(&key, "POST", "/v1/orders", order(2, "buy", 10_000_000, 1)),
@@ -19354,6 +19364,7 @@ async fn a_burst_of_lapses_at_the_per_second_bound_keeps_seals_on_time_and_refus
     );
     for (account, key) in lapsing {
         assert_eq!(stored_timer(&s, *account).await.state.name(), "lapsing");
+        quote_now(&s, &clock);
         let (status, v) = s
             .call(key, "POST", "/v1/orders", order(9, "buy", 10_000_000, 1))
             .await;
