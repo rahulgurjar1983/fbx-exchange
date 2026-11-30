@@ -1895,12 +1895,15 @@ impl Book {
     /// Credits the day's test assets. Under record format 2 they come from the houses: a
     /// claim the houses cannot cover is answered `faucet_empty`, asks the engine nothing and
     /// writes nothing, and a credit writes the houses' balances after the claimant's (record
-    /// format 2, section 3).
+    /// format 2, section 3). Terms whose `faucet_assets` lists some assets credit only those and
+    /// need and touch only their houses; an empty list refuses every claim, typed
+    /// [`Reason::FaucetClosed`] (plan 1zb section 16, slice FA).
     fn faucet(&mut self, tx: &mut Tx, account: AccountId, day: u32) -> Result<Answer, WriterError> {
         if self.ledgers.as_ref().is_some_and(Ledgers::is_mainnet) {
             return Err(WriterError::refused("the faucet is unavailable on mainnet"));
         }
-        let credits = vec![
+        let listed = self.ledgers.as_ref().and_then(Ledgers::faucet_assets);
+        let credits: Vec<Credit> = [
             Credit {
                 asset: Asset::Btc,
                 amount: BTC_FAUCET_SATS,
@@ -1909,12 +1912,32 @@ impl Book {
                 asset: Asset::Usdt,
                 amount: u64::try_from(USDT_FAUCET_MICROS).map_err(WriterError::unexpected)?,
             },
-        ];
+        ]
+        .into_iter()
+        .filter(|c| listed.is_none_or(|l| l.contains(&c.asset)))
+        .collect();
+        if credits.is_empty() {
+            return Err(WriterError::refused_as(
+                Reason::FaucetClosed,
+                "the journal's terms list no asset for the faucet",
+            ));
+        }
         if self.ledgers.as_ref().is_some_and(|l| !l.covers(&credits)) {
             return Ok(done(Reply::Rejected(Reject::FaucetEmpty)));
         }
+        let paid = |asset: Asset| {
+            credits
+                .iter()
+                .find(|c| c.asset == asset)
+                .map_or(0, |c| c.amount)
+        };
         let before = self.funds([account]);
-        if let Err(reason) = self.engine.faucet(account, day) {
+        if let Err(reason) = self.engine.faucet_paying(
+            account,
+            day,
+            paid(Asset::Btc),
+            u128::from(paid(Asset::Usdt)),
+        ) {
             return Ok(done(Reply::Rejected(reason)));
         }
         tx.push(
