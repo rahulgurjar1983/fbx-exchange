@@ -19340,7 +19340,7 @@ async fn a_burst_of_lapses_at_the_per_second_bound_keeps_seals_on_time_and_refus
     }
     let skipped = late_skips(&s).await;
     let witness = u64::try_from(fbx_budget::TIMER_WITNESS_BOUND.as_micros()).expect("micros");
-    clock.set_now(UtcMicros::new(clock.now_utc().get() + witness + 100_000));
+    clock.set_now(UtcMicros::new(clock.now_utc().get() - witness - 100_000));
     clock.advance(fbx_budget::TIMER_POLL);
     let mut progress = s.app.timer_progress_for_test();
     tokio::time::timeout(
