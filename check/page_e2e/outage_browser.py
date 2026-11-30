@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import secrets
 import sys
 import time
 import types
@@ -18,6 +19,7 @@ RETRY_FIRST_S = 1.0
 DISPATCH_S = 0.5
 ORDER_RETRY_AFTER_S = 32
 RATE_RETRY_AFTER_S = 10
+RESEND_RETRY_AFTER_S = 2
 OUTAGE_RETRY_AFTER_S = 3
 WATCH_SIGN_IN = """
 (() => {
@@ -131,6 +133,18 @@ def reads(method, path):
 
 def trading_read(method, path):
     return method == "GET" and (path in ("/v1/balance", "/v1/orders/open") or path.startswith("/v1/history?"))
+
+
+def rate(retry_after):
+    def exchange_429(route):
+        route.fulfill(status=429, headers={"Retry-After": str(retry_after), "Cache-Control": "no-store"},
+                      json={"code": "rate", "message": "too many requests"})
+    return exchange_429
+
+
+def aal(route):
+    route.fulfill(status=403, headers={"Cache-Control": "no-store"},
+                  json={"code": "aal", "message": "a second factor is required"})
 
 
 def anything(method, path):
@@ -296,15 +310,14 @@ def lost_order_rate_limited(t):
     stand.rules = [(status_path, typed("stopped", "unknown", 2, "stopped")), (anything, lost(stand))]
     b.place(page, "buy", "91000.00", "0.0001")
     expect(pending_line(page)).to_contain_text("outcome unknown")
-    def rate_limited(route):
-        route.fulfill(status=429, headers={"Retry-After": "2", "Cache-Control": "no-store"},
-                      json={"code": "rate", "message": "too many requests"})
-
-    rate_limited.__name__ = "exchange_429"
     armed = time.monotonic()
-    stand.rules = [(order_posts, rate_limited)]
+    stand.rules = [(order_posts, rate(RESEND_RETRY_AFTER_S))]
     refused = lambda: [e for e in stand.since(armed) if e[3] == "exchange_429"]
-    wait_for(page, "three resends after serving answered 429", lambda: len(refused()) >= 3)
+    wait_for(page, "four resends after serving answered 429", lambda: len(refused()) >= 4)
+    times = [e[0] for e in refused()][1:]
+    gaps = [later - earlier for earlier, later in zip(times, times[1:])]
+    if min(gaps) < RESEND_RETRY_AFTER_S:
+        b.fail(f"an order answered 429 with Retry-After: {RESEND_RETRY_AFTER_S} was resent after {[round(g, 2) for g in gaps]} s")
     expect(pending_line(page)).to_contain_text("not confirmed yet")
     stand.clear()
     expect(b.status_line(page)).to_contain_text("accepted as order")
@@ -317,6 +330,134 @@ def lost_order_rate_limited(t):
     if shown:
         b.fail(f"an order whose outcome was unknown was shown as refused or rejected: {shown}")
     expect(b.open_rows(page, "91000.00")).to_have_count(1)
+
+
+def pending_in_outage(t, price):
+    page, stand = t.page, t.stand
+    b.settled(page)
+    page.evaluate("window.__watchSignIn()")
+    start = len(t.run.requests)
+    stand.rules = [(status_path, typed("stopped", "unknown", 2, "stopped")), (anything, lost(stand))]
+    b.place(page, "buy", price, "0.0001")
+    expect(pending_line(page)).to_contain_text("outcome unknown")
+    return start
+
+
+def accepted_once(t, start, price, what):
+    page = t.page
+    expect(b.status_line(page)).to_contain_text("accepted as order")
+    expect(pending_line(page)).to_have_text("")
+    sent = order_bodies(t, start)
+    if len(sent) < 2 or any(body != sent[0] for body in sent):
+        b.fail(f"{what}: the pending order was not resent on its client_id with the same terms: {sent}")
+    client_id = sent[0]["client_id"]
+    accepted = [e for e in b.history(page, t.opened) if e["kind"] == "order_accepted" and e["body"].get("client_id") == client_id]
+    if len(accepted) != 1:
+        b.fail(f"{what}: client_id {client_id} is in the history {len(accepted)} times as order_accepted, not once")
+    expect(b.open_rows(page, price)).to_have_count(1)
+    never_signed_in(page)
+    page.evaluate("sessionStorage.removeItem('__watchSignIn')")
+
+
+def rate_kept_on_wake(t):
+    page, stand = t.page, t.stand
+    start = pending_in_outage(t, "86000.00")
+    armed = time.monotonic()
+    stand.rules = [(status_path, typed("stopped", "unknown", 2, "stopped")), (order_posts, rate(RATE_RETRY_AFTER_S)),
+                   (anything, lost(stand))]
+    wait_for(page, "a resend in the outage answered 429", lambda: any(e[3] == "exchange_429" for e in stand.since(armed)))
+    limited = [e[0] for e in stand.since(armed) if e[3] == "exchange_429"][0]
+    flip = time.monotonic()
+    if flip > limited + RATE_RETRY_AFTER_S - STATUS_POLL_S - DISPATCH_S:
+        b.fail(f"the set-up took {flip - limited:.2f} s after the 429, too long to test that its {RATE_RETRY_AFTER_S} s Retry-After is kept")
+    stand.clear()
+    wait_for(page, "the order resent after serving", lambda: len(entries(stand, "POST", "/v1/orders", flip)) >= 1)
+    again = entries(stand, "POST", "/v1/orders", flip)[0][0]
+    if again - limited < RATE_RETRY_AFTER_S:
+        b.fail(f"an order answered 429 with Retry-After: {RATE_RETRY_AFTER_S} was resent {again - limited:.2f} s later, when /v1/status turned serving")
+    accepted_once(t, start, "86000.00", "a 429 kept across a serving transition")
+
+
+def step_up_restart(t):
+    page, stand = t.page, t.stand
+    start = pending_in_outage(t, "85000.00")
+    stepped = {"left": 1}
+
+    def aal_once(route):
+        if stepped["left"]:
+            stepped["left"] -= 1
+            aal(route)
+            return
+        stand.answer_lost(route)
+
+    aal_once.__name__ = "exchange_403"
+    armed = time.monotonic()
+    stand.rules = [(status_path, typed("stopped", "unknown", 2, "stopped")), (order_posts, aal_once),
+                   (lambda m, p: m == "GET" and p == "/v1/session", typed("stopped", "unknown", 2)),
+                   (lambda m, p: p == "/auth/sessions/whoami", lambda route: route.continue_()),
+                   (anything, lost(stand))]
+    wait_for(page, "a step-up's session read answered 503", lambda: any(e[2] == "/v1/session" and e[3] == "exchange_503" for e in stand.since(armed)))
+    b.heading(page, "Temporarily unavailable")
+    expect(page.get_by_text("the exchange is restarting; you stay signed in", exact=True)).to_be_visible()
+    stand.clear()
+    b.heading(page, "Trading")
+    accepted_once(t, start, "85000.00", "a step-up whose session read failed")
+
+
+def off_chain_keeps(t):
+    page, stand = t.page, t.stand
+    start = pending_in_outage(t, "84000.00")
+    opened = t.opened
+    recovered = {"left": 1}
+
+    def off_chain_once(route):
+        if recovered["left"]:
+            recovered["left"] -= 1
+            route.fulfill(status=409, headers={"Cache-Control": "no-store"},
+                          json={"code": "off_chain", "message": "that position is not on the active chain",
+                                "recovery": opened, "watermark": opened, "generation": opened["gen"]})
+            return
+        route.continue_()
+
+    off_chain_once.__name__ = "exchange_409"
+    stand.rules = [(order_posts, rate(RATE_RETRY_AFTER_S)),
+                   (lambda m, p: m == "GET" and p.startswith("/v1/history?"), off_chain_once)]
+    wait_for(page, "a history read answered off_chain", lambda: recovered["left"] == 0)
+    expect(pending_line(page)).to_contain_text("not confirmed yet")
+    stand.clear()
+    accepted_once(t, start, "84000.00", "an off_chain answer")
+
+
+def second_factor_restart(t):
+    ctx, page = t.run.context()
+    ctx.add_init_script(WATCH_SIGN_IN)
+    page.goto("/")
+    b.heading(page, "Sign in")
+    email = f"page-{secrets.token_hex(6)}@example.test"
+    password = secrets.token_urlsafe(18)
+    page.get_by_role("button", name="Create an account").click()
+    b.heading(page, "Sign up")
+    page.get_by_label("Email").fill(email)
+    page.get_by_label("Password").fill(password)
+    page.get_by_role("button", name="Sign up").click()
+    b.heading(page, "Verify your email")
+    b.verify(page, b.mail_codes(email, 1)[-1])
+    b.sign_in(page, email, password)
+    b.heading(page, "Second factor")
+    page.evaluate("window.__watchSignIn()")
+    stand = Stand(page)
+    stand.rules = [(status_path, typed("stopped", "unknown", 2, "stopped")),
+                   (lambda m, p: m == "GET" and p == "/auth/self-service/settings/browser", typed("stopped", "unknown", 2))]
+    armed = time.monotonic()
+    page.reload()
+    wait_for(page, "the settings flow answered 503", lambda: any(e[3] == "exchange_503" and e[2].startswith("/auth/self-service/settings") for e in stand.since(armed)))
+    b.heading(page, "Temporarily unavailable")
+    expect(page.get_by_text("the exchange is restarting; you stay signed in", exact=True)).to_be_visible()
+    never_signed_in(page)
+    stand.clear()
+    b.heading(page, "Second factor")
+    never_signed_in(page)
+    ctx.close()
 
 
 def backs_off(t):
@@ -472,6 +613,9 @@ CHECKS = [
     ("an_unknown_order_answered_429_on_its_resend_stays_pending_on_its_id", lost_order_rate_limited),
     ("the_page_backs_off_on_5xx_and_honours_retry_after", backs_off),
     ("a_serving_transition_wakes_a_pending_order", wakes),
+    ("an_order_answered_429_keeps_its_wait_across_a_serving_transition", rate_kept_on_wake),
+    ("a_step_up_whose_session_read_fails_keeps_the_pending_order", step_up_restart),
+    ("an_off_chain_answer_keeps_the_pending_order", off_chain_keeps),
 ]
 
 
@@ -490,6 +634,8 @@ def checks(browser, repeat=1):
             fn(t)
             b.passed(f"{name} (round {round_ + 1} of {repeat})")
         tidy(t)
+    second_factor_restart(t)
+    b.passed("the_second_factor_screen_keeps_the_session_through_a_restart")
     ctx.close()
 
 
