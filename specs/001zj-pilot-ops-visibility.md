@@ -170,6 +170,49 @@ In `deploy/aws/terraform/pilot` (the stack that owns the exchange instance, its 
   plants a `0777` directory and `0666` files of another uid, runs the tasks, reads the modes and
   owners, and runs them again for `changed=0`.
 
+### 3.6 Every Caddy output, every client-set field (Codex round 2)
+
+- **Caddy's other logs (P1).** Besides the access log, Caddy writes its default logger to stderr,
+  which the journald driver keeps on the host (3.2). On it, `http.log.error` (a handler error such
+  as a 502 from a down upstream) and `http.handlers.reverse_proxy` (an aborted response) carry a
+  `request` object with the URI, the host and every header. The global options get `log default`
+  with `format filter` that deletes `request`, `uri`, `headers`, `resp_headers`, `host` and
+  `user_id` from every entry, at level INFO (Caddy's default; DEBUG, where the proxy logs each
+  round trip and TLS handshake details, stays off). Go's own refusals (400 bad escape, 400 HTTP to
+  the HTTPS port, 431) are answered before Caddy and log nothing. L.5 now forces, with planted
+  values: upstream down (502), upstream reset mid-response, a plain HTTP request to the HTTPS port,
+  a TLS handshake for an unknown name, a malformed request line; it greps the access log files and
+  the container's stdout and stderr as Docker captured them.
+- **Method (P1).** Logged only when it is one of `GET HEAD POST PUT PATCH DELETE OPTIONS` (a
+  `map`), else `other`.
+- **User agent (P1): reduced, not dropped.** The point was to learn the testers' devices, so two
+  fields from fixed patterns replace the header: `ua_browser` (`edge` for `Edg/`, `firefox` for
+  `Firefox/` or `FxiOS/`, `chrome` for `Chrome/` or `CriOS/`, `safari` for `Safari/`, `curl` for a
+  leading `curl/`, else `other`) and `ua_device` (`tablet` for `iPad` or `Tablet`, `mobile` for
+  `Mobile`, `iPhone` or `Android`, `desktop` for `Windows NT`, `Macintosh`, `X11` or `CrOS`, else
+  `other`). The header itself is never logged.
+- **Client address (P1): truncated.** The purpose is spotting abuse and probing, for which a /24
+  (IPv4) or /48 (IPv6) network is enough; a full address points at one tester's line.
+  `remote_ip` passes Caddy's `ip_mask` filter (`ipv4 24`, `ipv6 48`). Retention (30 days) and
+  access (root and uid 65532) are owner decision 1.
+- **Probes.** Planted values in the User-Agent (one shaped like a mail address), in an extension
+  method, the Host header (HTTP/1.1) and the HTTP/2 `:authority`, X-Forwarded-For, and the HTTP/2
+  `:path`; none may reach any output.
+- **L.5 waits for its entries (P2).** Each probe is pinned as logged by Caddy or refused before any
+  handler; after the probes a sentinel request goes, and L.5 waits until the log holds exactly the
+  normal entries, one per logged probe and the sentinel, then checks for planted values.
+- **Routes the check cannot see (P2).** L.6 also reads every `.route`, `.route_service`,
+  `.route_layer`, `.nest`, `.nest_service`, `.merge`, `.fallback` and `.fallback_service` call in
+  `crates/fbx-api/src` outside `#[cfg(test)]` items. Each must sit in the assembly it reads (the
+  two `router()` functions, `main.rs` `serve()`'s one merge of the proxy's router, and the internal
+  listeners' `impl Routes`, which never serve the public listener); any other one fails with its
+  file and line. No test-only seam prints axum's route table in this repo and axum 0.8 has no
+  public route listing, so the source walk fails closed instead. Wrong builds: a `.nest` in
+  `router()` and a `.merge` in another file each turn L.6 red.
+- **W10 rerun (P2).** W10 runs `tf.sh plan -detailed-exitcode`: exit 0 (no changes, the alarms
+  already applied) skips the apply; exit 2 applies; anything else fails. Both paths then read the
+  three alarms back. S5.11m runs W10 with a pending change and again with none.
+
 ### 3.5 Small items
 
 - **F9.** `servers { protocols h1 h2 }` in the global block. Nothing is opened.
