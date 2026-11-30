@@ -116,6 +116,7 @@ pub struct Writer {
     pending: Option<Stopped>,
     stamp: Option<Box<Stamp>>,
     holds: BTreeMap<AccountId, u64>,
+    released: BTreeMap<AccountId, u64>,
 }
 
 /// A trusted clock reading for a `segment_confirmed`: its time and error, or `None` while the
@@ -479,6 +480,7 @@ impl Writer {
             pending: None,
             stamp,
             holds: BTreeMap::new(),
+            released: BTreeMap::new(),
         };
         writer.renew_now().await?;
         writer.found = writer.head();
@@ -553,7 +555,8 @@ impl Writer {
     ///
     /// # Errors
     ///
-    /// As [`Writer::handle`]; a refusal keeps the hold.
+    /// As [`Writer::handle`]; a refusal keeps the hold. Refused [`Reason::Held`], changing
+    /// nothing, when a release has already named a newer arm than `lapse`.
     pub async fn cancel_all_hold(
         &mut self,
         account: AccountId,
@@ -561,6 +564,13 @@ impl Writer {
         now: UtcMicros,
         reference: Option<Price>,
     ) -> Result<Handled, WriterError> {
+        self.running()?;
+        if self.released.get(&account).is_some_and(|r| lapse < *r) {
+            return Err(WriterError::refused_as(
+                Reason::Held,
+                "a newer arm has released this lapse",
+            ));
+        }
         self.hold(account, lapse)?;
         self.handle(Request::CancelAll(account), now, reference)
             .await
@@ -568,13 +578,16 @@ impl Writer {
 
     /// Holds `account` for the lapse numbered `lapse`, writing nothing: its places and modifies
     /// are refused [`Reason::Held`] before the engine; cancels pass. A hold never moves back to
-    /// an older lapse.
+    /// an older lapse, and one older than an arm a release has named is ignored.
     ///
     /// # Errors
     ///
     /// Fails once the writer has stopped.
     pub fn hold(&mut self, account: AccountId, lapse: u64) -> Result<(), WriterError> {
         self.running()?;
+        if self.released.get(&account).is_some_and(|r| lapse < *r) {
+            return Ok(());
+        }
         let held = self.holds.entry(account).or_insert(lapse);
         *held = (*held).max(lapse);
         Ok(())
@@ -582,7 +595,8 @@ impl Writer {
 
     /// Releases the hold on `account` if `arm` is newer than its lapse, after checking that
     /// this writer still holds the lease, so a deposed writer releases nothing. Says whether
-    /// it released one.
+    /// it released one. It remembers `arm`, so a later hold or cancel-all-and-hold of an older
+    /// lapse changes nothing; the lease is checked only when a hold is cleared.
     ///
     /// # Errors
     ///
@@ -593,14 +607,14 @@ impl Writer {
         arm: u64,
     ) -> Result<bool, WriterError> {
         self.running()?;
-        self.renew_now().await?;
-        match self.holds.get(&account) {
-            Some(lapse) if *lapse < arm => {
-                self.holds.remove(&account);
-                Ok(true)
-            }
-            Some(_) | None => Ok(false),
+        let clears = self.holds.get(&account).is_some_and(|lapse| *lapse < arm);
+        if clears {
+            self.renew_now().await?;
+            self.holds.remove(&account);
         }
+        let released = self.released.entry(account).or_insert(arm);
+        *released = (*released).max(arm);
+        Ok(clears)
     }
 
     /// The lapse `account` is held for, if it is held.

@@ -2915,6 +2915,78 @@ impl Lapses {
     }
 }
 
+/// A lapse attempt's result: the account, the watch it was due under, and `lapse_one`'s answer.
+type Tried = (AccountId, Watched, Result<Option<u64>, bool>);
+
+impl Lapses {
+    /// Takes a lapse attempt's result. A won lapse queues its cancel-all; a key-store error
+    /// watches the timer again with a retry time, unless a newer arm is watched, and the first
+    /// such error starts the emergency cancel. `false` once the writer or the fence is gone.
+    fn tried<C: Clock + 'static>(
+        &mut self,
+        state: &Arc<AppState>,
+        clock: &Arc<C>,
+        (account, watched, result): Tried,
+        mono: Duration,
+    ) -> bool {
+        match result {
+            Ok(Some(lapse)) => self.submits.push_back((account, lapse, mono)),
+            Ok(None) => {}
+            Err(true) => return false,
+            Err(false) => {
+                if self
+                    .watched
+                    .get(&account)
+                    .is_some_and(|w| w.arm > watched.arm)
+                {
+                    return true;
+                }
+                if watched.retry == Duration::ZERO {
+                    emergency_cancel(Arc::clone(state), Arc::clone(clock), account, watched.arm);
+                }
+                self.watched.insert(
+                    account,
+                    Watched {
+                        mono,
+                        retry: mono.saturating_add(fbx_budget::TIMER_RETRY),
+                        ..watched
+                    },
+                );
+            }
+        }
+        true
+    }
+}
+
+/// Sends a cancel-all-and-hold at the due arm for a timer whose lapse the key store failed, so
+/// its orders do not rest while the store is down, and sends it again every `TIMER_RETRY` until
+/// it is taken, a release names a newer arm (refused `held`), or the writer stops.
+fn emergency_cancel<C: Clock + 'static>(
+    state: Arc<AppState>,
+    clock: Arc<C>,
+    account: AccountId,
+    arm: u64,
+) {
+    tokio::spawn(async move {
+        loop {
+            match state.cancel_all_hold(account, arm).await {
+                Ok(_)
+                | Err(Fail::Stopped | Fail::Refused(Refusal::Typed(_) | Refusal::Failed(_))) => {
+                    return;
+                }
+                Err(_) => {
+                    if state.ended.borrow().is_some() || state.commands.is_closed() {
+                        return;
+                    }
+                    clock
+                        .wake_at(clock.monotonic().saturating_add(fbx_budget::TIMER_RETRY))
+                        .await;
+                }
+            }
+        }
+    });
+}
+
 /// Moves one due timer to `lapsing` and holds its account in the writer. The account is held
 /// at the due arm before the compare-and-set, so no place or modify is taken while it commits
 /// or while the key store fails it; a change that wins the compare-and-set has a newer arm, and
@@ -2923,7 +2995,13 @@ impl Lapses {
 async fn lapse_one(state: &AppState, account: AccountId, arm: u64) -> Result<Option<u64>, bool> {
     state.hold(account, arm).await.map_err(|_f| true)?;
     let head = state.journal_head().await.map_err(|_f| true)?;
-    match state.timers.lapse(account, arm, head).await {
+    let lapsed = tokio::time::timeout(
+        state.config.lookup_bound,
+        state.timers.lapse(account, arm, head),
+    )
+    .await
+    .unwrap_or_else(|_elapsed| Err(TimerError::Other("the key store did not answer".into())));
+    match lapsed {
         Ok(Some(timer)) => {
             state.hold(account, timer.arm).await.map_err(|_f| true)?;
             Ok(Some(timer.arm))
@@ -2955,6 +3033,7 @@ async fn lapse_timers<C: Clock + 'static>(
     mut lapses: Lapses,
 ) {
     let (done, mut finished) = mpsc::unbounded_channel::<(AccountId, u64, bool)>();
+    let (tried, mut lapsed) = mpsc::unbounded_channel::<Tried>();
     let mut ended = state.ended.clone();
     loop {
         if ended.borrow().is_some() || state.commands.is_closed() {
@@ -2976,6 +3055,11 @@ async fn lapse_timers<C: Clock + 'static>(
                 ));
             }
         }
+        while let Ok(result) = lapsed.try_recv() {
+            if !lapses.tried(&state, &clock, result, mono) {
+                return;
+            }
+        }
         let due: Vec<(AccountId, Watched)> = lapses
             .watched
             .iter()
@@ -2984,27 +3068,11 @@ async fn lapse_timers<C: Clock + 'static>(
             .collect();
         for (account, watched) in due {
             lapses.watched.remove(&account);
-            match lapse_one(&state, account, watched.arm).await {
-                Ok(Some(lapse)) => lapses.submits.push_back((account, lapse, mono)),
-                Ok(None) => {}
-                Err(true) => return,
-                Err(false) => {
-                    if watched.retry == Duration::ZERO {
-                        let state = Arc::clone(&state);
-                        tokio::spawn(async move {
-                            let _ = state.cancel_all_hold(account, watched.arm).await;
-                        });
-                    }
-                    lapses.watched.insert(
-                        account,
-                        Watched {
-                            mono,
-                            retry: mono.saturating_add(fbx_budget::TIMER_RETRY),
-                            ..watched
-                        },
-                    );
-                }
-            }
+            let (state, tried) = (Arc::clone(&state), tried.clone());
+            tokio::spawn(async move {
+                let result = lapse_one(&state, account, watched.arm).await;
+                let _ = tried.send((account, watched, result));
+            });
         }
         if mono.saturating_sub(lapses.window) >= fbx_budget::LAPSE_WINDOW {
             lapses.window = mono;
@@ -3042,6 +3110,11 @@ async fn lapse_timers<C: Clock + 'static>(
                 Some(timer) => lapses.note(&timer, clock.reading().0, clock.monotonic()),
                 None => return,
             },
+            Some(result) = lapsed.recv() => {
+                if !lapses.tried(&state, &clock, result, clock.monotonic()) {
+                    return;
+                }
+            }
             Some((account, lapse, taken)) = finished.recv() => {
                 if taken {
                     lapses.held = lapses.held.saturating_add(1);
@@ -6834,29 +6907,26 @@ async fn cancel_after(
         let changed = committing
             .timers
             .change(account, who, ask.change, ask.expect, ask.op, now)
-            .await;
-        if let Ok(Changed::New { timer, .. } | Changed::Repeat { timer, .. }) = &changed {
-            let _ = committing.timer_events.send(*timer);
+            .await
+            .map_err(|e| timer_error(&e))?;
+        let (answer, timer) = match changed {
+            Changed::New { timer, .. } => (timer.json(), timer),
+            Changed::Repeat { answer, timer } => (answer, timer),
+        };
+        let _ = committing.timer_events.send(timer);
+        if !timer.state.bars() {
+            committing
+                .release_hold(account, timer.arm)
+                .await
+                .map_err(ApiError::from)?;
         }
-        changed
+        Ok::<Value, ApiError>(answer)
     });
-    let changed = match tokio::time::timeout(st.config.lookup_bound, change).await {
-        Ok(Ok(Ok(changed))) => changed,
-        Ok(Ok(Err(e))) => return st.error(timer_error(&e)),
-        Ok(Err(_)) | Err(_) => {
-            return st.error(ApiError::unavailable("the key store is unavailable"));
-        }
-    };
-    let (answer, release) = match changed {
-        Changed::New { timer, released } => (timer.json(), released.then_some(timer.arm)),
-        Changed::Repeat { answer, timer } => (answer, (!timer.state.bars()).then_some(timer.arm)),
-    };
-    if let Some(arm) = release
-        && let Err(f) = st.release_hold(account, arm).await
-    {
-        return st.error(f.into());
+    match tokio::time::timeout(st.config.lookup_bound, change).await {
+        Ok(Ok(Ok(answer))) => st.keys_answer(answer),
+        Ok(Ok(Err(e))) => st.error(e),
+        Ok(Err(_)) | Err(_) => st.error(ApiError::unavailable("the key store is unavailable")),
     }
-    st.keys_answer(answer)
 }
 
 impl AppState {
