@@ -61,68 +61,102 @@ impl Drop for Dropped {
     }
 }
 
+const LEASE_CLOCK: &str = "CREATE TABLE IF NOT EXISTS public.fbx_test_lease_clock \
+     (ahead_ms bigint NOT NULL, frozen_at timestamptz); \
+     INSERT INTO public.fbx_test_lease_clock (ahead_ms) \
+     SELECT 0 WHERE NOT EXISTS (SELECT FROM public.fbx_test_lease_clock); \
+     CREATE OR REPLACE FUNCTION public.fbx_now() RETURNS timestamptz \
+     LANGUAGE sql VOLATILE AS $$ SELECT coalesce(frozen_at, pg_catalog.clock_timestamp()) \
+     + ahead_ms * interval '1 millisecond' FROM public.fbx_test_lease_clock $$;";
+
+async fn lease_clock(
+    admin_url: &str,
+    then: &str,
+    params: &[&(dyn tokio_postgres::types::ToSql + Sync)],
+) {
+    let (mut client, connection) = tokio_postgres::connect(admin_url, tokio_postgres::NoTls)
+        .await
+        .expect("the database owner connects");
+    let driven = tokio::spawn(connection);
+    let tx = client.transaction().await.expect("begin");
+    tx.batch_execute(LEASE_CLOCK)
+        .await
+        .expect("the test lease clock");
+    tx.execute(then, params)
+        .await
+        .expect("the lease clock is set");
+    tx.commit().await.expect("commit");
+    drop(client);
+    let _ = driven.await;
+}
+
 /// Moves the lease clock of the database whose owner `admin_url` reaches forward by `by`.
 ///
 /// The lease clock is `public.fbx_now()` (spec 1s section 1). The first call makes the one-row
 /// table `public.fbx_test_lease_clock` and has `public.fbx_now()` read it; each call adds `by`
-/// to it. The clock only moves forward, as a `Duration` is never negative.
+/// to it. The clock only moves forward, as a `Duration` is never negative. On a clock that
+/// [`freeze_lease_clock`] stopped, this is the only way time passes.
 ///
 /// # Panics
 ///
 /// Panics if `by` does not fit `i64` milliseconds, or a statement fails.
 pub async fn advance_lease_clock(admin_url: &str, by: Duration) {
     let ahead = i64::try_from(by.as_millis()).expect("a lease clock step in i64 milliseconds");
-    let (mut client, connection) = tokio_postgres::connect(admin_url, tokio_postgres::NoTls)
-        .await
-        .expect("the database owner connects");
-    let driven = tokio::spawn(connection);
-    let tx = client.transaction().await.expect("begin");
-    tx.batch_execute(
-        "CREATE TABLE IF NOT EXISTS public.fbx_test_lease_clock (ahead_ms bigint NOT NULL); \
-         INSERT INTO public.fbx_test_lease_clock (ahead_ms) \
-         SELECT 0 WHERE NOT EXISTS (SELECT FROM public.fbx_test_lease_clock); \
-         CREATE OR REPLACE FUNCTION public.fbx_now() RETURNS timestamptz \
-         LANGUAGE sql VOLATILE AS $$ SELECT pg_catalog.clock_timestamp() \
-         + (SELECT ahead_ms FROM public.fbx_test_lease_clock) * interval '1 millisecond' $$;",
-    )
-    .await
-    .expect("the moved lease clock");
-    tx.execute(
+    lease_clock(
+        admin_url,
         "UPDATE public.fbx_test_lease_clock SET ahead_ms = ahead_ms + $1",
         &[&ahead],
     )
-    .await
-    .expect("the lease clock moves");
-    tx.commit().await.expect("commit");
-    drop(client);
-    let _ = driven.await;
+    .await;
+}
+
+/// Stops the lease clock of the database whose owner `admin_url` reaches at the time of the
+/// call.
+///
+/// `public.fbx_now()` then reads that one time, so no lease lapses and no lease is taken over
+/// however long a test takes, until [`advance_lease_clock`] moves the clock on by a set step.
+/// A test whose subject is a lapse, a renewal or a takeover drives the clock with those steps.
+///
+/// # Panics
+///
+/// Panics if a statement fails.
+pub async fn freeze_lease_clock(admin_url: &str) {
+    lease_clock(
+        admin_url,
+        "UPDATE public.fbx_test_lease_clock \
+         SET frozen_at = coalesce(frozen_at, pg_catalog.clock_timestamp())",
+        &[],
+    )
+    .await;
 }
 
 /// Holds the lease clock of the database whose owner `admin_url` reaches just inside the lease.
 ///
-/// `public.fbx_now()` then reads one fixed time, a millisecond before the lease row expires, so
-/// the lease cannot lapse however long the test takes, and a renewal keeps it live. A later
-/// [`advance_lease_clock`] lets the clock run again.
+/// The clock is frozen (see [`freeze_lease_clock`]) at one time, a millisecond before the lease
+/// row expires, so the lease cannot lapse however long the test takes, and a renewal keeps it
+/// live. A later [`advance_lease_clock`] moves it on from the held time.
 ///
 /// # Panics
 ///
-/// Panics if no lease row exists, or a statement fails.
+/// Panics if no lease row has a finite expiry, or a statement fails.
 pub async fn hold_lease_clock(admin_url: &str) {
-    let (mut client, connection) = tokio_postgres::connect(admin_url, tokio_postgres::NoTls)
+    lease_clock(
+        admin_url,
+        "UPDATE public.fbx_test_lease_clock SET ahead_ms = 0, frozen_at = \
+         (SELECT expires_at - interval '1 millisecond' FROM public.lease WHERE id = 1 \
+          AND expires_at > '-infinity' AND expires_at < 'infinity')",
+        &[],
+    )
+    .await;
+    let (client, connection) = tokio_postgres::connect(admin_url, tokio_postgres::NoTls)
         .await
         .expect("the database owner connects");
     let driven = tokio::spawn(connection);
-    let tx = client.transaction().await.expect("begin");
-    tx.batch_execute(
-        "CREATE TABLE public.fbx_test_lease_held AS \
-         SELECT expires_at - interval '1 millisecond' AS at FROM public.lease WHERE id = 1; \
-         CREATE OR REPLACE FUNCTION public.fbx_now() RETURNS timestamptz \
-         LANGUAGE sql VOLATILE AS $$ SELECT at FROM public.fbx_test_lease_held $$;",
-    )
-    .await
-    .expect("the held lease clock");
-    let held = tx
-        .query_one("SELECT count(*) FROM public.fbx_test_lease_held", &[])
+    let held = client
+        .query_one(
+            "SELECT count(*) FROM public.fbx_test_lease_clock WHERE frozen_at IS NOT NULL",
+            &[],
+        )
         .await
         .expect("the held time is read");
     assert_eq!(
@@ -130,7 +164,6 @@ pub async fn hold_lease_clock(admin_url: &str) {
         1,
         "one lease row to hold the clock inside"
     );
-    tx.commit().await.expect("commit");
     drop(client);
     let _ = driven.await;
 }
