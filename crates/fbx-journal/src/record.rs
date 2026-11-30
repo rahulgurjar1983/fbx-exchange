@@ -312,6 +312,8 @@ struct LaunchWire {
 #[serde(deny_unknown_fields)]
 struct Launch2Wire {
     assets: Vec<AssetScale>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    faucet_assets: Option<Vec<String>>,
     limits: BTreeMap<String, LimitWire>,
     markets: BTreeMap<String, MarketWire>,
     operators: Vec<String>,
@@ -324,6 +326,8 @@ struct Launch2Wire {
 struct UpgradeWire {
     assets: Vec<AssetScale>,
     baseline: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    faucet_assets: Option<Vec<String>>,
     fees: BTreeMap<String, String>,
     from_format: u64,
     limits: BTreeMap<String, LimitWire>,
@@ -548,9 +552,10 @@ impl Body {
                 rule_version,
                 custody: Some(custody),
             } => {
-                let (rails, operators, limits, markets) = custody.to_wire();
+                let (rails, operators, limits, markets, faucet_assets) = custody.to_wire();
                 to_value(&Launch2Wire {
                     assets: format_2_assets(),
+                    faucet_assets,
                     limits,
                     markets,
                     operators,
@@ -565,10 +570,11 @@ impl Body {
                 rule_version,
                 opening,
             } => {
-                let (rails, operators, limits, markets) = custody.to_wire();
+                let (rails, operators, limits, markets, faucet_assets) = custody.to_wire();
                 to_value(&UpgradeWire {
                     assets: format_2_assets(),
                     baseline: opening.baseline.to_wire(),
+                    faucet_assets,
                     fees: opening.fees.to_wire(),
                     from_format: *from_format,
                     limits,
@@ -679,6 +685,7 @@ impl Body {
                 &w.operators,
                 &w.limits,
                 &w.markets,
+                w.faucet_assets.as_deref(),
             )?),
         })
     }
@@ -691,7 +698,13 @@ impl Body {
                 "format_upgrade",
             ));
         }
-        let custody = Custody::from_wire(w.rails, &w.operators, &w.limits, &w.markets)?;
+        let custody = Custody::from_wire(
+            w.rails,
+            &w.operators,
+            &w.limits,
+            &w.markets,
+            w.faucet_assets.as_deref(),
+        )?;
         if custody
             .rails()
             .iter()
