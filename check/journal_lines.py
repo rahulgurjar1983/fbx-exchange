@@ -17,6 +17,7 @@ TESTS = Path(__file__).resolve().parent.parent / "crates" / "fbx-journal" / "tes
 LINES = TESTS / "record_lines.json"
 LINES_FORMAT_2 = TESTS / "record_lines_format2.json"
 LINES_MAINNET = TESTS / "record_lines_mainnet.json"
+LINES_FAUCET = TESTS / "record_lines_faucet.json"
 VECTORS = TESTS / "seal_commitment.json"
 COMMITMENTS = {v["commitment"] for v in json.loads(VECTORS.read_text())}
 LIMIT = 2**53 - 1
@@ -25,6 +26,8 @@ ADMIT = 2**125
 HARD_MAXIMUM = {"BTC": 21_000_000 * 10**8, "ETH": 10**9 * 10**18, "TRX": 10**12 * 10**6, "USDT": 10**12 * 10**6}
 IDENTITY_AMOUNT = 2**256 - 1
 LOT = 10000
+FAUCET_CREDITS = [{"amount": "10000000", "asset": "BTC"}, {"amount": "10000000000", "asset": "USDT"}]
+FAUCET_LISTED = "faucet_assets, if present, is a list of faucet assets, BTC or USDT, by id rising and unique (plan 1zb section 16)"
 
 
 def canonical(record):
@@ -545,9 +548,17 @@ def pilot_caps_check(checks, limits, launch=False):
         checks["in a mainnet journal BTC's and USDT's day, exchange_day and net are never null and at most 50,000 satoshis and 50,000,000 micro-USDT (spec 1m section 1)"] = caps is not None and all(v is not None and int(v) <= top for v, top in caps)
 
 
+def faucet_list_ok(body):
+    if "faucet_assets" not in body:
+        return True
+    listed = body["faucet_assets"]
+    return isinstance(listed, list) and all(a in ("BTC", "USDT") for a in listed) and all(a < b for a, b in zip(listed, listed[1:]))
+
+
 class Generation:
-    def __init__(self, fmt, rails, operators, launch_hash=None):
+    def __init__(self, fmt, rails, operators, launch_hash=None, faucet=None):
         self.fmt = fmt
+        self.faucet = faucet
         self.rails = {r["rail"]: r for r in (rails if isinstance(rails, list) else []) if isinstance(r, dict) and isinstance(r.get("rail"), str)}
         self.operators = operators if isinstance(operators, list) else []
         self.mainnet = any(rail in MAINNET_RAILS for rail in self.rails)
@@ -1825,11 +1836,12 @@ class Journal:
 
 def upgrade_checks(j, record, body, fmt):
     checks = {}
-    fields = isinstance(body, dict) and set(body) == {"assets", "baseline", "fees", "from_format", "limits", "markets", "operators", "parent_gen", "parent_hash", "parent_seq", "rails", "rule_version"}
+    fields = isinstance(body, dict) and set(body) - {"faucet_assets"} == {"assets", "baseline", "fees", "from_format", "limits", "markets", "operators", "parent_gen", "parent_hash", "parent_seq", "rails", "rule_version"}
     checks["format_upgrade has exactly its fields (record format 2, section 4)"] = fields
     if not fields:
         return checks
     parent = j.generations.get(body["parent_gen"]) if isinstance(body["parent_gen"], str) else None
+    checks[f"format_upgrade's {FAUCET_LISTED}"] = faucet_list_ok(body)
     checks["format_upgrade's account is null"] = record["account"] is None
     checks["format_upgrade is a format-2 record"] = fmt == 2
     checks["format_upgrade is refused while a format-1 account holds one of the twelve ledger ids (section 3)"] = not (j.replay.users_1 & LEDGERS.keys())
@@ -1880,7 +1892,7 @@ def journal_checks(j, record, item):
     if kind in ("launch", "format_upgrade", "region_loss_recovery"):
         if kind == "region_loss_recovery":
             parent = j.generations.get(body.get("parent_gen"))
-            gen = Generation(record["fmt"], list(parent.rails.values()) if parent else [], parent.operators if parent else [], parent.launch_hash if parent else None)
+            gen = Generation(record["fmt"], list(parent.rails.values()) if parent else [], parent.operators if parent else [], parent.launch_hash if parent else None, parent.faucet if parent else None)
             checks["a recovery keeps its parent's format (record format 2, section 1)"] = parent is not None and parent.fmt == record["fmt"]
             checks["a recovery's parent is on the active chain"] = j.active(body.get("parent_gen"), body.get("parent_seq")) is not None
             for (g, s) in list(j.records):
@@ -1893,7 +1905,7 @@ def journal_checks(j, record, item):
         else:
             if kind == "launch":
                 j.launch_hash = item["hash"]
-            gen = Generation(record["fmt"], body.get("rails"), body.get("operators"), j.launch_hash)
+            gen = Generation(record["fmt"], body.get("rails"), body.get("operators"), j.launch_hash, body.get("faucet_assets") if faucet_list_ok(body) else None)
         checks["a generation starts once"] = record["gen"] not in j.generations
         j.generations.setdefault(record["gen"], gen)
     if gen is None:
@@ -1918,7 +1930,8 @@ def journal_checks(j, record, item):
             checks["the launch lists format 1's assets (record format 1, section 3)"] = body == {"assets": ASSETS_1, "rule_version": 1}
             r.version = 1
         else:
-            checks["a format-2 launch has assets, limits, markets, operators, rails and rule_version (record format 2, sections 2 and 9)"] = set(body) == {"assets", "limits", "markets", "operators", "rails", "rule_version"}
+            checks["a format-2 launch has assets, limits, markets, operators, rails and rule_version (record format 2, sections 2 and 9)"] = set(body) - {"faucet_assets"} == {"assets", "limits", "markets", "operators", "rails", "rule_version"}
+            checks[f"a format-2 launch's {FAUCET_LISTED}"] = faucet_list_ok(body)
             checks["a format-2 launch lists format 2's four assets and rule version 2 (section 9)"] = body.get("assets") == ASSETS_2 and type(body.get("rule_version")) is int and body.get("rule_version") == 2
             r.version = 2
             if markets_check(checks, body.get("markets")):
@@ -1943,10 +1956,8 @@ def journal_checks(j, record, item):
         e = body.get("clock_error_ns")
         checks["an outcome carries its clock's error, 0 to 2^53 - 1 (Records 7)"] = type(e) is int and 0 <= e <= LIMIT
     if kind == "faucet_credit":
-        checks["the faucet credits 0.1 BTC in satoshis and 10,000 USDT (record format 1, section 6)"] = body.get("credits") == [
-            {"amount": "10000000", "asset": "BTC"},
-            {"amount": "10000000000", "asset": "USDT"},
-        ]
+        paid = [c for c in FAUCET_CREDITS if gen.faucet is None or c["asset"] in gen.faucet]
+        checks["the faucet credits 0.1 BTC in satoshis and 10,000 USDT, or under format 2 exactly the assets its terms' faucet_assets lists (record format 1, section 6; plan 1zb section 16)"] = bool(paid) and body.get("credits") == paid
     if kind == "seal":
         checks["a seal's commitment is one of the published fbx-seal-v3 vectors' C (record format 1, section 7)"] = body.get("commitment") in COMMITMENTS
         checks["a seal names the version of the batch it seals: the one open since the seal before, 1 until the first seal after an upgrade (section 9)"] = body.get("rule_version") == r.version
@@ -2135,12 +2146,14 @@ def run_doc(doc, names, snapshot_states=()):
 
 def main():
     args = sys.argv[1:]
-    if len(args) not in (0, 2, 3):
-        sys.exit("usage: journal_lines.py [FORMAT_1_LINES FORMAT_2_LINES [MAINNET_LINES]]")
-    lines, lines_2, lines_mainnet = [Path(a) for a in args] + [LINES, LINES_FORMAT_2, LINES_MAINNET][len(args):]
+    if len(args) not in (0, 2, 3, 4):
+        sys.exit("usage: journal_lines.py [FORMAT_1_LINES FORMAT_2_LINES [MAINNET_LINES [FAUCET_LINES]]]")
+    lines, lines_2, lines_mainnet, lines_faucet = [Path(a) for a in args] + [LINES, LINES_FORMAT_2, LINES_MAINNET, LINES_FAUCET][len(args):]
     fails = run(Journal("format 1"), json.loads(lines.read_text()))
     doc = json.loads(lines_2.read_text())
     fails += run_doc(doc, [f"journal {n}" for n in range(2, 2 + len(doc["journals"]))])
+    faucet = json.loads(lines_faucet.read_text())
+    fails += run_doc(faucet, [f"faucet journal {n}" for n in range(1, 1 + len(faucet["journals"]))])
     mainnet = json.loads(lines_mainnet.read_text())
     fixtures = []
     if lines_mainnet == LINES_MAINNET:
