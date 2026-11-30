@@ -18934,9 +18934,10 @@ async fn first_answer_once_mended(s: &Server, clock: &Arc<ManualClock>) -> Value
     v
 }
 
-/// Stops the server's writer and starts a new one on the same journal and bucket, at the manual
-/// clock's time and stamped by it, as `main.rs` starts one. With `cut`, the archive is cut again once the new writer has started, so the
-/// records the last writer left out of the bucket stay out.
+/// Shuts the server's service down, so its writer puts nothing more, and starts a new writer on
+/// the same journal and bucket, at the manual clock's time and stamped by it, as `main.rs` starts
+/// one. With `cut`, the archive is cut again once the new writer has started, so the records the
+/// last writer left out of the bucket stay out.
 async fn restart_band_server(
     s: Server,
     clock: &Arc<ManualClock>,
@@ -18946,6 +18947,7 @@ async fn restart_band_server(
     let Server {
         app, parts, nonce, ..
     } = s;
+    app.shutdown().await.expect("the last service stops");
     drop(app);
     release_the_writer_lease(&parts).await;
     parts.cut.mend();
