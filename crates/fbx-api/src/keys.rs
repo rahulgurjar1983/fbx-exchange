@@ -136,6 +136,8 @@ pub struct Listed {
     /// The address units it has been used from, in the order it first was (a key with ranges
     /// remembers none).
     pub addresses: Vec<IpAddr>,
+    /// Whether it carries the `cancel_after` option (plan 1zl section 7.1).
+    pub cancel_after: bool,
 }
 
 /// A key's state.
@@ -597,7 +599,7 @@ impl Keys {
         permissions: impl Into<Permissions>,
         ranges: &[IpNet],
     ) -> Result<([u8; 16], [u8; 32]), KeyError> {
-        self.insert(account, permissions.into(), ranges, Made::Creating)
+        self.insert(account, permissions.into(), ranges, Made::Creating, false)
             .await
     }
 
@@ -701,8 +703,32 @@ impl Keys {
         permissions: impl Into<Permissions>,
         ranges: &[IpNet],
     ) -> Result<([u8; 16], [u8; 32]), KeyError> {
-        self.insert(account, permissions.into(), ranges, Made::Active)
+        self.insert(account, permissions.into(), ranges, Made::Active, false)
             .await
+    }
+
+    /// Makes a key already `active`, as [`Keys::create_active`] does, with the `cancel_after`
+    /// option set to `cancel_after` in the same statement (plan 1zl section 7.1).
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`KeyError::InvalidPermission`] when the option is asked for a key without
+    /// trade, and on a database error.
+    pub async fn create_active_with_cancel_after(
+        &self,
+        account: AccountId,
+        permissions: impl Into<Permissions>,
+        ranges: &[IpNet],
+        cancel_after: bool,
+    ) -> Result<([u8; 16], [u8; 32]), KeyError> {
+        self.insert(
+            account,
+            permissions.into(),
+            ranges,
+            Made::Active,
+            cancel_after,
+        )
+        .await
     }
 
     /// Sweeps once per generation and returns the number of keys suspended or creating keys
@@ -827,8 +853,12 @@ impl Keys {
         permissions: Permissions,
         ranges: &[IpNet],
         state: Made,
+        cancel_after: bool,
     ) -> Result<([u8; 16], [u8; 32]), KeyError> {
         permissions.validate_ranges(ranges)?;
+        if cancel_after && !permissions.can_trade() {
+            return Err(KeyError::InvalidPermission("cancel_after".to_owned()));
+        }
         let mut client = self.client.lock().await;
         let tx = client.transaction().await?;
         let mut id = [0u8; 16];
@@ -842,7 +872,8 @@ impl Keys {
         let ranges: Vec<String> = ranges.iter().map(ToString::to_string).collect();
         tx.execute(
             "INSERT INTO api_key (id, account, permissions, ranges, wrap_nonce, wrapped_key, \
-                 secret_nonce, secret, state) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+                 secret_nonce, secret, state, cancel_after) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
             &[
                 &id.as_slice(),
                 &account.get().to_be_bytes().as_slice(),
@@ -856,6 +887,7 @@ impl Keys {
                     Made::Creating => "creating",
                     Made::Active => "active",
                 },
+                &cancel_after,
             ],
         )
         .await?;
@@ -1398,7 +1430,8 @@ impl Keys {
             .client.lock().await
             .query(
                 "SELECT k.id, k.permissions, k.ranges, k.state, \
-                 coalesce(array_agg(a.address ORDER BY a.slot) FILTER (WHERE a.address IS NOT NULL), '{}') \
+                 coalesce(array_agg(a.address ORDER BY a.slot) FILTER (WHERE a.address IS NOT NULL), '{}'), \
+                 k.cancel_after \
                  FROM api_key k LEFT JOIN api_key_address a ON a.key = k.id \
                  WHERE k.account = $1 GROUP BY k.id ORDER BY k.id",
                 &[&account.get().to_be_bytes().as_slice()],
@@ -1424,6 +1457,7 @@ impl Keys {
                         .collect::<Result<_, _>>()?,
                     state: state.parse()?,
                     addresses: row.get(4),
+                    cancel_after: row.get(5),
                 })
             })
             .collect()

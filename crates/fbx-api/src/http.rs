@@ -2587,6 +2587,10 @@ impl App {
                     "/v1/keys/{id}/addresses",
                     axum::routing::delete(key_addresses_clear),
                 )
+                .route(
+                    "/v1/keys/{id}/cancel-after",
+                    axum::routing::put(key_cancel_after),
+                )
         } else {
             routes
         };
@@ -6992,6 +6996,7 @@ async fn keys_list(State(st): Shared, ConnectInfo(peer): Peer, headers: HeaderMa
                         "ranges": k.ranges.iter().map(ToString::to_string).collect::<Vec<_>>(),
                         "state": state_name(k.state),
                         "addresses": k.addresses.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                        "cancel_after": k.cancel_after,
                     })
                 })
                 .collect();
@@ -7001,13 +7006,23 @@ async fn keys_list(State(st): Shared, ConnectInfo(peer): Peer, headers: HeaderMa
     }
 }
 
-fn key_form(body: &[u8]) -> Result<(Scope, Vec<IpNet>), ApiError> {
+fn key_form(body: &[u8]) -> Result<(Scope, Vec<IpNet>, bool), ApiError> {
     let bad = |m: &str| ApiError::new(StatusCode::BAD_REQUEST, "body", m);
     let v: Value = serde_json::from_slice(body).map_err(|_e| bad("the body is not JSON"))?;
     let fields = v.as_object().ok_or_else(|| bad("a key is a JSON object"))?;
-    if fields.len() != 2 || !fields.contains_key("scope") || !fields.contains_key("ranges") {
+    let cancel_after = match fields.get("cancel_after") {
+        None => false,
+        Some(Value::Bool(on)) => *on,
+        Some(_) => return Err(bad("cancel_after is true or false")),
+    };
+    let named = if fields.contains_key("cancel_after") {
+        3
+    } else {
+        2
+    };
+    if fields.len() != named || !fields.contains_key("scope") || !fields.contains_key("ranges") {
         return Err(bad(
-            "a key names its scope and its ranges, and nothing else",
+            "a key names its scope, its ranges and, if asked, the cancel_after option, and nothing else",
         ));
     }
     let scope = match v["scope"].as_str() {
@@ -7022,7 +7037,7 @@ fn key_form(body: &[u8]) -> Result<(Scope, Vec<IpNet>), ApiError> {
         .map(|r| r.as_str().and_then(|r| r.parse::<IpNet>().ok()))
         .collect::<Option<Vec<_>>>()
         .ok_or_else(|| bad("each range is an address range, such as 203.0.113.0/24"))?;
-    Ok((scope, ranges))
+    Ok((scope, ranges, cancel_after))
 }
 
 async fn keys_make(
@@ -7053,14 +7068,15 @@ async fn keys_make_inner(
     if !st.config.make_keys {
         return production_make(&st, account, &body).await;
     }
-    let (scope, ranges) = match key_form(&body) {
+    let (scope, ranges, cancel_after) = match key_form(&body) {
         Ok(f) => f,
         Err(e) => return st.error(e),
     };
     match st
         .bounded(
             "the key store is unavailable",
-            st.keys.create_active(account, scope, &ranges),
+            st.keys
+                .create_active_with_cancel_after(account, scope, &ranges, cancel_after),
         )
         .await
     {
@@ -7355,6 +7371,50 @@ async fn key_revoke(
         st.keys_answer(json!({"done": true}))
     } else {
         (StatusCode::ACCEPTED, Json(json!({"done": false}))).into_response()
+    }
+}
+
+/// `PUT /v1/keys/{id}/cancel-after`: gives or takes the key's `cancel_after` option (plan 1zl
+/// section 7.1), for the session's own key that is not revoked; giving it to a key without
+/// trade is 400 `permissions`.
+async fn key_cancel_after(
+    State(st): Shared,
+    ConnectInfo(peer): Peer,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let account = match st.page_account(&headers, peer, Scope::Trade).await {
+        Ok(account) => account,
+        Err(e) => return st.error(e),
+    };
+    if let Err(e) = st.take_key_management(account) {
+        return st.error(e);
+    }
+    let none = || ApiError::new(StatusCode::NOT_FOUND, "not_found", "no such key");
+    let Some(key) = key_id(&id) else {
+        return st.error(none());
+    };
+    let on = match serde_json::from_slice::<Value>(&body) {
+        Ok(Value::Object(fields)) if fields.len() == 1 => match fields.get("cancel_after") {
+            Some(Value::Bool(on)) => *on,
+            _ => return st.error(bad_body("the body is {\"cancel_after\": true or false}")),
+        },
+        _ => return st.error(bad_body("the body is {\"cancel_after\": true or false}")),
+    };
+    if let Err(e) = st.gate() {
+        return st.error(e);
+    }
+    match st
+        .bounded(
+            "the key store is unavailable",
+            st.keys.set_cancel_after(key, account, on),
+        )
+        .await
+    {
+        Ok(true) => st.keys_answer(json!({"id": id, "cancel_after": on})),
+        Ok(false) => st.error(none()),
+        Err(e) => st.error(e),
     }
 }
 

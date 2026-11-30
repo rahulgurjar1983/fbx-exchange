@@ -684,11 +684,12 @@
       el("h3", { text: "API keys" }),
       form(() => once(createKey),
         el("p", {}, el("label", { for: "scope", text: "Scope" }), el("select", { id: "scope", name: "scope" }, el("option", { value: "read", text: "read" }), el("option", { value: "trade", text: "trade" }))),
+        el("p", {}, el("input", { id: "cancel-after", name: "cancel-after", type: "checkbox" }), el("label", { for: "cancel-after", text: "Cancel-after timer (trade keys only)" })),
         field("Address ranges (optional, comma-separated)", "ranges", "text", { autocomplete: "off" }),
         el("button", { type: "submit", text: "Create key" })),
       el("div", { id: "new-key" }),
       el("button", { type: "button", text: "Refresh keys", on: { click: () => once(() => readKeys(false)) } }),
-      el("table", { "aria-label": "API keys" }, el("thead", {}, el("tr", {}, ...["Key", "Scope", "State", "Ranges", "Addresses", ""].map((h) => el("th", { text: h })))), el("tbody", { id: "keys" })),
+      el("table", { "aria-label": "API keys" }, el("thead", {}, el("tr", {}, ...["Key", "Scope", "State", "Ranges", "Addresses", "Cancel-after", ""].map((h) => el("th", { text: h })))), el("tbody", { id: "keys" })),
       el("h3", { text: "History" }),
       el("ul", { "aria-label": "History", id: "history" }),
       el("button", { type: "button", text: "Sign out", on: { click: signOut } }));
@@ -1879,6 +1880,8 @@
       const buttons = [];
       if (k.state === "suspended") buttons.push(el("button", { type: "button", text: "Confirm", on: { click: () => once(() => keyAction("POST", `/v1/keys/${k.id}/confirm`, "key confirmed")) } }));
       if (addresses.length) buttons.push(el("button", { type: "button", text: "Clear addresses", on: { click: () => once(() => keyAction("DELETE", `/v1/keys/${k.id}/addresses`, "addresses cleared")) } }));
+      const timed = k.cancel_after === true;
+      if (k.state !== "revoked" && k.scope === "trade") buttons.push(el("button", { type: "button", text: timed ? "Cancel-after off" : "Cancel-after on", on: { click: () => once(() => keyAction("PUT", `/v1/keys/${k.id}/cancel-after`, timed ? "cancel-after timer off" : "cancel-after timer on", { cancel_after: !timed })) } }));
       if (k.state !== "revoked") buttons.push(el("button", { type: "button", text: "Revoke", on: { click: () => once(() => keyAction("DELETE", `/v1/keys/${k.id}`, "key revoked")) } }));
       return el("tr", {},
         el("td", { text: k.id }),
@@ -1886,6 +1889,7 @@
         el("td", { "aria-label": "State", text: String(k.state) }),
         el("td", { text: ranges.length ? ranges.join(", ") : "any" }),
         el("td", { "aria-label": "Addresses", text: addresses.length ? addresses.join(", ") : "none" }),
+        el("td", { "aria-label": "Cancel-after", text: timed ? "on" : "off" }),
         el("td", {}, ...buttons));
     }));
   }
@@ -1895,10 +1899,12 @@
     const raw = value("ranges").trim();
     const ranges = raw ? raw.split(",").map((r) => r.trim()) : [];
     if (ranges.some((r) => !r)) return say("each address range must be written out, separated by commas");
+    const cancelAfter = document.getElementById("cancel-after")?.checked === true;
+    if (cancelAfter && scope !== "trade") return say("only a trade key can carry the cancel-after timer");
     const mine = s;
     let r;
     try {
-      r = await write("POST", "/v1/keys", { scope, ranges });
+      r = await write("POST", "/v1/keys", { scope, ranges, cancel_after: cancelAfter });
     } catch (e) {
       if (s !== mine) return;
       say("outcome unknown: revoke any key you do not recognise and create it again");
@@ -1920,11 +1926,11 @@
     return afterWriteError(r);
   }
 
-  async function keyAction(method, path, done) {
+  async function keyAction(method, path, done, body) {
     const mine = s;
     let r;
     try {
-      r = await write(method, path);
+      r = await write(method, path, body);
     } catch (e) {
       if (s !== mine) return;
       say("outcome unknown: the list shows what happened");
