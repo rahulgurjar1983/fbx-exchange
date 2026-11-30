@@ -135,6 +135,29 @@ fn a_marker_that_cannot_be_made_durable_fails_its_write() {
 }
 
 #[test]
+fn a_partial_marker_left_by_a_kill_before_its_rename_refuses_the_start() {
+    let partial = format!("{}.partial", BreachMarker::FILE);
+    for body in ["", "key 6f1c3e2a"] {
+        let dir = Dir::new();
+        std::fs::write(dir.0.join(&partial), body).expect("a partial marker");
+        let marker = BreachMarker::open(&dir.0).expect("the directory opens");
+        let e = marker
+            .refuse_if_marked()
+            .expect_err("a partial marker refuses the start");
+        assert!(e.is_marked_breach(), "a marked breach, not {e}");
+        let said = e.to_string();
+        assert!(
+            said.contains(&dir.0.join(&partial).display().to_string()),
+            "names the partial file: {said}"
+        );
+        assert!(
+            said.contains("\"Clearing a breach marker\" in docs/pilot-runbook.md"),
+            "names the runbook section: {said}"
+        );
+    }
+}
+
+#[test]
 fn a_marker_that_is_not_readable_refuses_the_start_too() {
     let dir = Dir::new();
     let marker = BreachMarker::open(&dir.0).expect("an empty writable directory");

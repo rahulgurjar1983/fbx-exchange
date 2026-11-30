@@ -1905,6 +1905,41 @@ async fn a_recovery_over_a_recorded_breach_is_refused_before_any_change() {
 }
 
 #[tokio::test]
+async fn a_recovery_with_a_breach_marker_in_the_state_dir_is_refused_before_any_change() {
+    let (j, checkpoint, _, _, end) = two_stored_segments().await;
+    let key = j.defined().await[0].key;
+    let state = j.dir.path().join("state");
+    std::fs::create_dir_all(&state).expect("the state directory");
+    std::fs::write(
+        state.join("breach-not-recorded"),
+        format!("key {key}\nat 1\nwhy the breach row failed\n"),
+    )
+    .expect("a breach marker");
+    let before = j.contents().await;
+    let walk = walk_row(&j).await;
+    let g = fresh_generation();
+    for (mode, args) in [
+        (
+            Mode::Verifier,
+            cut_verified(checkpoint.position.seq(), g, checkpoint),
+        ),
+        (Mode::Primary, cut_at(end.position.seq(), g)),
+    ] {
+        let mut settings = j.fixture_settings(Some(mode));
+        settings.push(("FBX_STATE_DIR".to_owned(), state.display().to_string()));
+        let refusal = run(&settings, &args).await;
+        refusal.refused("\"Clearing a breach marker\" in docs/pilot-runbook.md");
+        assert!(
+            refusal.stderr.contains(&key.to_string()),
+            "the refusal names the marked key {key}: {refusal:?}"
+        );
+        assert_eq!(j.contents().await, before, "a refusal changes nothing");
+        assert_eq!(walk_row(&j).await, walk, "the walk row is kept as it was");
+        assert!(j.lease_free().await, "the lease is never taken");
+    }
+}
+
+#[tokio::test]
 async fn a_recovery_on_an_untrusted_clock_excuses_no_expiry() {
     let j = journal().await;
     let day = u64::try_from(fbx_budget::RETENTION_DAY.as_micros()).expect("a day");

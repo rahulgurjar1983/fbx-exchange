@@ -15672,3 +15672,139 @@ async fn a_breach_found_while_archiving_that_cannot_be_recorded_is_marked_on_dis
         .expect_err("the marker refuses every later start");
     assert!(refused.to_string().contains(&key.to_string()), "{refused}");
 }
+
+#[tokio::test]
+async fn a_recorded_walk_breach_keeps_the_marker_written_before_its_row() {
+    let w = world().await;
+    let mut writer = archived_segments(&w, 5).await;
+    hold_lease_clock(&w.admin_url).await;
+    let state = StateDir::new();
+    writer.mark_breaches_in(state.marker());
+    let key = segment_key(&w, 1).await;
+    test_s3()
+        .delete_object()
+        .bucket(&w.bucket)
+        .key(key.to_string())
+        .send()
+        .await
+        .expect("a lock allows a delete marker");
+    let reader = reader(&w).await;
+    let page = Archiver::walk_page(
+        &reader,
+        &w.store,
+        None,
+        writer.acknowledged(),
+        trusted_now(),
+    )
+    .await
+    .expect("a page");
+    let e = writer
+        .note_walk(&page)
+        .await
+        .expect_err("a breach stops the writer");
+    assert!(e.is_integrity_breach(), "an integrity breach, not {e}");
+    assert!(!e.is_unrecorded_breach(), "the row is written: {e}");
+    assert_eq!(
+        reader
+            .walk_mark()
+            .await
+            .expect("the mark")
+            .breach
+            .map(|b| b.key),
+        Some(key)
+    );
+    let refused = state
+        .marker()
+        .refuse_if_marked()
+        .expect_err("the marker written before the row stays");
+    assert!(refused.is_marked_breach(), "{refused}");
+    assert!(refused.to_string().contains(&key.to_string()), "{refused}");
+}
+
+#[tokio::test]
+async fn a_breach_found_while_archiving_is_marked_before_its_row_is_written_and_stays_marked() {
+    let w = world().await;
+    let mut writer = archived_segments(&w, 3).await;
+    hold_lease_clock(&w.admin_url).await;
+    let state = StateDir::new();
+    writer.mark_breaches_in(state.marker());
+    handle(&mut writer, Request::Faucet(A, 50)).await;
+    let next = writer
+        .acknowledged()
+        .expect("archived")
+        .position
+        .seq()
+        .checked_add(1)
+        .expect("a next record");
+    let key = SegmentKey::new(writer.head().generation(), next);
+    test_s3()
+        .put_object()
+        .bucket(&w.bucket)
+        .key(key.to_string())
+        .body(aws_sdk_s3::primitives::ByteStream::from_static(
+            b"not the segment\n",
+        ))
+        .send()
+        .await
+        .expect("other bytes under the next key");
+    let admin = connect(&w.admin_url).await;
+    admin
+        .batch_execute("BEGIN; SELECT 1 FROM archive_walk FOR UPDATE")
+        .await
+        .expect("the walk's row is locked, so the breach row's write waits");
+    let watch = connect(&w.admin_url).await;
+    let marker = state.marker();
+    let observe = async {
+        let mut waiting = false;
+        for _ in 0..200 {
+            let count: i64 = watch
+                .query_one(
+                    "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'",
+                    &[],
+                )
+                .await
+                .expect("the waits")
+                .get(0);
+            if count > 0 {
+                waiting = true;
+                break;
+            }
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "polls every 100 ms until the writer waits to write the breach row"
+            )]
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let marked = marker.refuse_if_marked();
+        admin
+            .batch_execute("ROLLBACK")
+            .await
+            .expect("the lock ends");
+        (waiting, marked)
+    };
+    let (archived, (waiting, marked)) = tokio::join!(writer.archive(), observe);
+    assert!(waiting, "the writer waits on the breach row within 20 s");
+    let marked = marked.expect_err("the marker is on disk while the breach row waits");
+    assert!(marked.is_marked_breach(), "{marked}");
+    let e = archived.expect_err("other bytes under the key it puts");
+    assert!(e.is_integrity_breach(), "an integrity breach, not {e}");
+    assert!(
+        !e.is_unrecorded_breach(),
+        "the row is written once the lock ends: {e}"
+    );
+    assert_eq!(
+        reader(&w)
+            .await
+            .walk_mark()
+            .await
+            .expect("the mark")
+            .breach
+            .map(|b| b.key),
+        Some(key)
+    );
+    let kept = state
+        .marker()
+        .refuse_if_marked()
+        .expect_err("the marker stays after the row is written");
+    assert!(kept.is_marked_breach(), "{kept}");
+}
