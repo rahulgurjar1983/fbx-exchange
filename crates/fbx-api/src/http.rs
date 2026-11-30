@@ -2919,6 +2919,17 @@ impl Lapses {
 type Tried = (AccountId, Watched, Result<Option<u64>, bool>);
 
 impl Lapses {
+    /// Takes a cancel-all-and-hold's answer: a taken one counts as held; any other is sent
+    /// again after `TIMER_RETRY`.
+    fn answered(&mut self, (account, lapse, taken): (AccountId, u64, bool), mono: Duration) {
+        if taken {
+            self.held = self.held.saturating_add(1);
+        } else {
+            self.submits
+                .push_back((account, lapse, mono.saturating_add(fbx_budget::TIMER_RETRY)));
+        }
+    }
+
     /// Takes a lapse attempt's result. A won lapse queues its cancel-all; a key-store error
     /// watches the timer again with a retry time, unless a newer arm is watched, and the first
     /// such error starts the emergency cancel. `false` once the writer or the fence is gone.
@@ -3033,7 +3044,7 @@ async fn lapse_timers<C: Clock + 'static>(
     mut lapses: Lapses,
 ) {
     let (done, mut finished) = mpsc::unbounded_channel::<(AccountId, u64, bool)>();
-    let (tried, mut lapsed) = mpsc::unbounded_channel::<Tried>();
+    let (tried, mut attempts) = mpsc::unbounded_channel::<Tried>();
     let mut ended = state.ended.clone();
     loop {
         if ended.borrow().is_some() || state.commands.is_closed() {
@@ -3044,18 +3055,10 @@ async fn lapse_timers<C: Clock + 'static>(
         while let Ok(timer) = events.try_recv() {
             lapses.note(&timer, wall, mono);
         }
-        while let Ok((account, lapse, taken)) = finished.try_recv() {
-            if taken {
-                lapses.held = lapses.held.saturating_add(1);
-            } else {
-                lapses.submits.push_back((
-                    account,
-                    lapse,
-                    mono.saturating_add(fbx_budget::TIMER_RETRY),
-                ));
-            }
+        while let Ok(answer) = finished.try_recv() {
+            lapses.answered(answer, mono);
         }
-        while let Ok(result) = lapsed.try_recv() {
+        while let Ok(result) = attempts.try_recv() {
             if !lapses.tried(&state, &clock, result, mono) {
                 return;
             }
@@ -3110,19 +3113,12 @@ async fn lapse_timers<C: Clock + 'static>(
                 Some(timer) => lapses.note(&timer, clock.reading().0, clock.monotonic()),
                 None => return,
             },
-            Some(result) = lapsed.recv() => {
+            Some(result) = attempts.recv() => {
                 if !lapses.tried(&state, &clock, result, clock.monotonic()) {
                     return;
                 }
             }
-            Some((account, lapse, taken)) = finished.recv() => {
-                if taken {
-                    lapses.held = lapses.held.saturating_add(1);
-                } else {
-                    let at = clock.monotonic().saturating_add(fbx_budget::TIMER_RETRY);
-                    lapses.submits.push_back((account, lapse, at));
-                }
-            }
+            Some(answer) = finished.recv() => lapses.answered(answer, clock.monotonic()),
             () = async {
                 match next {
                     Some(at) => clock.wake_at(at).await,
