@@ -506,6 +506,7 @@ each test binary and how many tests passed.
 | A stalled database setup call stops the setup by name | `check/databases_setup_selftest.sh` | `PASS` |
 | Sign-in flows against Kratos | `python3 -I check/kratos_flows.py` | every line `PASS` |
 | The web page in a browser | `python3 -I check/page_e2e.py && python3 -I check/page_e2e/waits_selftest.py` | every line `PASS` |
+| The order form's reference price, accepted prices, available balance and warnings (plan 1zj): `/v1/markets` serves only the public reference, its time and the band's edges, which are the engine's own, never cached; the page shows them for the chosen side, warns before an order outside a market limit, the band or the balance, sends it on "Send anyway", and shows the server's answer | `env=$(check/test_env.sh) && eval "$env"`, then `cargo test -p fbx-api --locked --test http -- markets_ the_prices_markets every_markets_answer && cargo test -p fbx-api --locked --test reference`; `python3 -I check/page_e2e.py order-check` (the full page check in CI runs it too) | exit 0; every line `PASS`, P1-P14 among them |
 | Request signing and host keys | `python3 -I check/fbx_request_selftest.py && check/host_key_selftest.sh` | two `PASS` lines |
 | The key page on the try host | `python3 -I check/try_page_selftest.py && python3 -I check/try_page_sync_selftest.py && python3 -I check/try_page.py` | every line `PASS` |
 | The pilot's network and custody node, offline, with a real Bitcoin Core | `check/pilot_node.sh` | every line `PASS` |

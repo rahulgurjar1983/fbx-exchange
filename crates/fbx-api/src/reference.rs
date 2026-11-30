@@ -16,6 +16,17 @@ pub fn reference(
     quote: Option<Quote>,
     now: UtcMicros,
 ) -> Option<Price> {
+    reference_at(last_clear, quote, now).map(|(price, _)| price)
+}
+
+/// The reference price at `now`, as [`reference()`] finds it, with the time it is from: the last
+/// clear's time, or the feed quote's own time.
+#[must_use]
+pub fn reference_at(
+    last_clear: Option<(Price, UtcMicros)>,
+    quote: Option<Quote>,
+    now: UtcMicros,
+) -> Option<(Price, UtcMicros)> {
     let holdable = |p: Price| p.ticks() <= MAX_JSON_INT;
     if let Some((price, at)) = last_clear
         && now
@@ -23,10 +34,10 @@ pub fn reference(
             .checked_sub(at.get())
             .is_some_and(|age| Duration::from_micros(age) < fbx_budget::LAST_CLEAR_AGE)
     {
-        return holdable(price).then_some(price);
+        return holdable(price).then_some((price, at));
     }
     let q = quote?;
-    usable(&q, now).then_some(q.mid)
+    usable(&q, now).then_some((q.mid, q.time))
 }
 
 /// The custody service's price at `now` (spec 1o section 3, `reference_price`).
