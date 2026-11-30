@@ -3,7 +3,10 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-CSS = ROOT / "deploy" / "front" / "site" / "app.css"
+SITE = ROOT / "deploy" / "front" / "site"
+CSS = SITE / "app.css"
+JS = SITE / "app.js"
+HTML = SITE / "index.html"
 NEED = {"text": 4.5, "non-text": 3.0}
 LIGHT = ((), ":root")
 DARK_MEDIA = (("@media (prefers-color-scheme: dark)",), ':root:not([data-theme="light"])')
@@ -32,9 +35,14 @@ COLOUR_PROPERTY = re.compile(r"^(?:color|background(?:-color|-image)?|border(?:-
                              r"box-shadow|text-shadow|caret-color|accent-color|scrollbar-color|-webkit-text-fill-color|"
                              r"-webkit-text-stroke(?:-color)?|text-emphasis(?:-color)?|text-decoration(?:-color)?|column-rule(?:-color)?)$")
 COLOUR_VARS = re.compile(r"var\(--(?:color-[a-z0-9-]+|shadow-[a-z0-9-]+|border-width|focus-width|focus-offset)\)")
-COLOUR_WORDS = {"var", "solid", "dashed", "dotted", "double", "none", "transparent", "currentcolor", "inherit",
+COLOUR_WORDS = {"var", "solid", "dashed", "dotted", "double", "none", "transparent", "inherit",
                 "initial", "unset", "revert", "inset", "auto", "thin", "medium", "thick", "underline", "px", "rem",
-                "em"}
+                "em", "important"}
+SYSTEM_COLOURS = {"canvas", "canvastext", "linktext", "visitedtext", "activetext", "buttonface", "buttontext",
+                  "buttonborder", "field", "fieldtext", "highlight", "highlighttext", "graytext", "mark", "marktext"}
+JS_LITERAL = re.compile(r"""["'`](#[0-9a-fA-F]{6}|#[0-9a-fA-F]{3}|(?:rgba?|hsla?)\([^"'`]*\))["'`]""")
+JS_STYLE = re.compile(r"""\.style\b|cssText|setAttribute\(\s*["']style["']|["']?\bstyle["']?\s*:""")
+HTML_STYLE = re.compile(r"""<style\b|\sstyle\s*=""", re.I)
 
 
 def fail(message):
@@ -132,6 +140,21 @@ def pairs():
     out += [("non-text", "danger", b, "field error border and icon") for b in BACKGROUNDS]
     out += [("non-text", f, b, f"checked {f} segment") for f in ("buy", "sell") for b in ("surface", "bg")]
     out += [("non-text", f, "surface", "outcome box edge and icon") for f in ("success", "danger", "warning-text")]
+    out.append(("text", "print-ink", "print-paper", "printed text and wordmark"))
+    return out
+
+
+def declared_pairs(found):
+    out = []
+    for context, selector, decls in found:
+        d = dict(decls)
+        fg = re.fullmatch(r"var\(--color-([a-z0-9-]+)\)(?: !important)?", d.get("color", ""))
+        for prop in ("background", "background-color"):
+            bg = re.fullmatch(r"var\(--color-([a-z0-9-]+)\)(?: !important)?", d.get(prop, ""))
+            if fg and bg:
+                pair = ("text", fg.group(1), bg.group(1), f"declared together in {' '.join(context + (selector,))}")
+                if not any(p[1:3] == pair[1:3] for p in out):
+                    out.append(pair)
     return out
 
 
@@ -174,6 +197,12 @@ def fills_under_on_colours(found, scheme_tokens):
 
 def literals(found):
     bad = []
+    declared = {prop for _, _, decls in found for prop, _ in decls if prop.startswith("--")}
+    for context, selector, decls in found:
+        for prop, value in decls:
+            for name in re.findall(r"var\((--[a-z0-9-]+)", value):
+                if name not in declared:
+                    bad.append(f"{' '.join(context + (selector,))}: {prop} uses {name}, which app.css never declares")
     for context, selector, decls in found:
         where = " ".join(context + (selector,))
         for prop, value in decls:
@@ -194,16 +223,37 @@ def literals(found):
                     bad.append(f"{where}: {prop}: {value} takes its colour from {others}, not a --color- token")
                 rest = re.sub(r"var\(--[a-z0-9-]+\)", " ", value.lower())
                 words = set(re.findall(r"[a-z][a-z-]*", rest)) - COLOUR_WORDS
+                if any("forced-colors" in c for c in context):
+                    words -= SYSTEM_COLOURS
                 if words:
                     bad.append(f"{where}: {prop}: {value} names a colour {sorted(words)}; use a --color- token")
     return bad
 
 
-def check(css, wanted=None):
+def sources(js, html, scheme_tokens):
+    bad = []
+    allowed = {scheme_tokens["light"].get(k, "").lower() for k in ("qr-dark", "qr-light")} - {""}
+    if js is not None:
+        for n, line in enumerate(js.splitlines(), 1):
+            if JS_STYLE.search(line):
+                bad.append(f"app.js:{n} sets a style from script: {line.strip()[:80]}")
+            for value in JS_LITERAL.findall(line):
+                if value.lower() not in allowed:
+                    bad.append(f"app.js:{n} holds the colour {value}, not a qr-dark or qr-light token")
+    if html is not None:
+        for n, line in enumerate(html.splitlines(), 1):
+            if HTML_STYLE.search(line):
+                bad.append(f"index.html:{n} carries an inline style")
+    return bad
+
+
+def check(css, wanted=None, js=None, html=None):
     scheme_tokens, problems = schemes(css)
     found = rules(css)
-    lines, bad = judge(scheme_tokens, pairs() if wanted is None else wanted)
-    return {"T1": problems + bad, "T2": fills_under_on_colours(found, scheme_tokens), "T3": literals(found), "lines": lines}
+    fixed = pairs() if wanted is None else wanted
+    lines, bad = judge(scheme_tokens, fixed + [p for p in declared_pairs(found) if p[1:3] not in {q[1:3] for q in fixed}])
+    return {"T1": problems + bad, "T2": fills_under_on_colours(found, scheme_tokens),
+            "T3": literals(found) + sources(js, html, scheme_tokens), "lines": lines}
 
 
 NAMES = {"T1": "page_colour_pairs_meet_wcag", "T2": "every_fill_sits_under_its_on_colour",
@@ -213,7 +263,7 @@ NAMES = {"T1": "page_colour_pairs_meet_wcag", "T2": "every_fill_sits_under_its_o
 def main():
     if not CSS.is_file():
         fail(f"{CSS.relative_to(ROOT)} is missing")
-    result = check(CSS.read_text())
+    result = check(CSS.read_text(), js=JS.read_text(), html=HTML.read_text())
     failed = False
     for key, name in NAMES.items():
         if result[key]:

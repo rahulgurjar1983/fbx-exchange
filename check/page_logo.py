@@ -11,16 +11,24 @@ import page_contrast as pc
 NEED = 3.0
 NAME = "FbatchEx"
 INLINE_PARTS = {"logo-ink": "text", "logo-buy": "buy", "logo-sell": "sell"}
-INLINE_ORDER = ["logo-ink", "logo-buy", "logo-sell", "logo-ink"]
+INLINE_ORDER = ["logo-ink", "logo-buy", "logo-sell", "logo-ink", "logo-ink"]
+CAP = 24
+HEADER_MIN_PX = 20
+X_HEIGHT = 1056 * 24 / 1490
+X_FOOT = 301.5 * 24 / 1490
+DIAMOND_MIN = 2 * CAP / HEADER_MIN_PX
+EPS = 0.05
+MEDIA_FILLS = {"@media (forced-colors: active)": re.compile(r"canvastext", re.I),
+               "@media print": re.compile(r"var\(--color-print-ink\)(?: !important)?")}
 TAGS = {"svg", "title", "rect", "path"}
 ATTRIBUTES = {"xmlns", "viewBox", "width", "height", "role", "aria-label", "x", "y", "rx", "ry", "fill", "d"}
 VERSIONS = {
     "logo.svg": {"scheme": "light", "background": ("light", "bg"),
-                 "parts": [("light", "text"), ("light", "buy"), ("light", "sell"), ("light", "text")]},
+                 "parts": [("light", "text"), ("light", "buy"), ("light", "sell"), ("light", "text"), ("light", "text")]},
     "logo-dark.svg": {"scheme": "dark", "background": ("dark", "bg"),
-                      "parts": [("dark", "text"), ("dark", "buy"), ("dark", "sell"), ("dark", "text")]},
+                      "parts": [("dark", "text"), ("dark", "buy"), ("dark", "sell"), ("dark", "text"), ("dark", "text")]},
     "logo-mono.svg": {"scheme": "print", "background": "#FFFFFF",
-                      "parts": ["#000000", "#000000", "#000000", "#000000"]},
+                      "parts": ["#000000", "#000000", "#000000", "#000000", "#000000"]},
     "icon.svg": {"scheme": "tile", "background": ("light", "accent"),
                  "parts": [("light", "accent"), ("light", "on-accent"), ("dark", "buy"), ("dark", "sell")]},
 }
@@ -131,7 +139,8 @@ def header(index, logo_text, css):
     rules = {}
     for context, selector, decls in pc.rules(css):
         for prop, value in decls:
-            if prop == "fill" and (context or selector not in {f".{c}" for c in INLINE_PARTS}):
+            ok_media = len(context) == 1 and context[0] in MEDIA_FILLS and MEDIA_FILLS[context[0]].fullmatch(value)
+            if prop == "fill" and (selector not in {f".{c}" for c in INLINE_PARTS} or (context and not ok_media)):
                 l2.append(f"app.css sets fill in {' '.join(context + (selector,))}, outside .logo-ink, .logo-buy and .logo-sell")
         if not context:
             rules.setdefault(selector, {}).update(dict(decls))
@@ -142,9 +151,74 @@ def header(index, logo_text, css):
     return bad, l2
 
 
+def subpaths(d):
+    out = []
+    for part in re.findall(r"M[^M]*", d):
+        if re.search(r"[^MLZ0-9.\s-]", part):
+            return None
+        nums = [float(v) for v in re.findall(r"-?[0-9.]+", part)]
+        out.append(list(zip(nums[0::2], nums[1::2])))
+    return out
+
+
+def inside(point, ring):
+    x, y = point
+    hit = False
+    for (x1, y1), (x2, y2) in zip(ring, ring[1:] + ring[:1]):
+        if (y1 > y) != (y2 > y) and x < x1 + (y - y1) * (x2 - x1) / (y2 - y1):
+            hit = not hit
+    return hit
+
+
+def geometry(name, root, has_x):
+    bad = []
+    rects = [e for e in root.iter() if local(e.tag) == "rect"]
+    if name == "icon.svg":
+        rects = rects[1:]
+    if len(rects) != 3:
+        return [f"{name}: {len(rects)} F parts, not a stem and two bars"]
+    (sx, sy, sw, sh), (ux, uy, uw, uh), (lx, ly, lw, lh) = (
+        tuple(float(r.get(k, "0")) for k in ("x", "y", "width", "height")) for r in rects)
+    if abs(sh - CAP) > EPS:
+        bad.append(f"{name}: the stem is {sh} tall, not {CAP}")
+    if abs(uw - lw) > EPS or abs(uh - lh) > EPS or abs(ux - lx) > EPS:
+        bad.append(f"{name}: the bars differ ({uw}x{uh} at {ux}, {lw}x{lh} at {lx})")
+    if uw >= sh / 2:
+        bad.append(f"{name}: the bars are {uw} long, not under half the stem's {sh}")
+    if abs(uy - sy) > EPS or ly + lh - sy > CAP / 2 + EPS:
+        bad.append(f"{name}: the bars are not in the upper half of the stem")
+    if abs((ly - uy - uh) - uh) > EPS:
+        bad.append(f"{name}: the gap between the bars is {ly - uy - uh:.2f}, not one bar thickness {uh}")
+    gap = ux - sx - sw
+    if gap > uh + EPS or gap * HEADER_MIN_PX / CAP < 1 - EPS:
+        bad.append(f"{name}: the stem-to-bar gap {gap:.2f} is over one bar thickness {uh} or under 1 CSS px at a {HEADER_MIN_PX} px cap")
+    if not has_x:
+        return bad
+    paths = [e.get("d", "") for e in root.iter() if local(e.tag) == "path"]
+    parts = subpaths(paths[-1]) if len(paths) >= 2 else None
+    if not parts or len(parts) != 2 or len(parts[1]) != 4:
+        return bad + [f"{name}: the x is not one path of its strokes and a four-cornered cut-out"]
+    outer, hole = parts
+    a, b, c, d = hole
+    diagonals = (abs(a[0] - c[0]) + abs(a[1] - c[1]), abs(b[0] - d[0]) + abs(b[1] - d[1]))
+    upright = (abs(a[0] - c[0]) < EPS or abs(a[1] - c[1]) < EPS) and (abs(b[0] - d[0]) < EPS or abs(b[1] - d[1]) < EPS)
+    if not upright or abs(diagonals[0] - diagonals[1]) > EPS or min(diagonals) < DIAMOND_MIN - EPS:
+        bad.append(f"{name}: the cut-out is not a square turned 45 degrees with diagonals of at least {DIAMOND_MIN} ({diagonals})")
+    if not all(inside(p, outer) for p in hole):
+        bad.append(f"{name}: the cut-out does not lie inside the x")
+    ys = [p[1] for p in outer]
+    if abs(max(ys) - min(ys) - X_HEIGHT) > EPS:
+        bad.append(f"{name}: the x is {max(ys) - min(ys):.2f} tall, not Inter's x-height {X_HEIGHT:.2f}")
+    feet = sorted(p[0] for p in outer if abs(p[1] - max(ys)) < EPS)
+    widths = [feet[i + 1] - feet[i] for i in range(0, len(feet) - 1, 2)]
+    if len(widths) != 2 or any(abs(w - X_FOOT) > EPS for w in widths):
+        bad.append(f"{name}: the x's feet are {widths} wide, not Inter's {X_FOOT:.2f}")
+    return bad
+
+
 def check(texts, css, index=None):
     scheme_tokens, problems = pc.schemes(css)
-    l1, l2, readings = [], list(problems), []
+    l1, l2, l6, readings = [], list(problems), [], []
     for name in VERSIONS:
         if name not in texts:
             l1.append(f"{name} is missing from deploy/front/site")
@@ -153,6 +227,7 @@ def check(texts, css, index=None):
         bad, root = outlines(name, texts[name])
         l1 += bad
         if root is not None:
+            l6 += geometry(name, root, name != "icon.svg")
             bad, got = contrast(name, root, scheme_tokens)
             l2 += bad
             readings += got
@@ -160,10 +235,14 @@ def check(texts, css, index=None):
         bad, colours = header(index, texts.get("logo.svg"), css)
         l1 += bad
         l2 += colours
-    return {"L1": l1, "L2": l2, "readings": readings}
+        found = re.findall(r"<svg\b.*?</svg>", index, re.S | re.I)
+        root = parsed(found[0]) if len(found) == 1 else None
+        l6 += ["index.html has no inline wordmark to measure"] if root is None else geometry("index.html's wordmark", root, True)
+    return {"L1": l1, "L2": l2, "L6": l6, "readings": readings}
 
 
-NAMES = {"L1": "logo_svgs_are_outlines_with_no_external_reference", "L2": "logo_colours_meet_their_contrast"}
+NAMES = {"L1": "logo_svgs_are_outlines_with_no_external_reference", "L2": "logo_colours_meet_their_contrast",
+         "L6": "logo_reads_as_F_and_x_keeps_its_cut_out"}
 
 
 def main():

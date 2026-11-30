@@ -133,10 +133,44 @@ async ([href, sizes]) => {
   });
 }
 """
+TARGET_MIN_PX = 24
 CONTROLS = """
 () => [...document.querySelectorAll("button, input, select, textarea, summary, a[href]")]
   .filter((e) => e.checkVisibility())
-  .map((e) => { const r = e.getBoundingClientRect(); return { what: `${e.tagName.toLowerCase()} ${(e.textContent || e.id || e.name || "").trim().slice(0, 40)}`, w: r.width, h: r.height }; })
+  .map((e) => { const r = e.getBoundingClientRect(); return { what: `${e.tagName.toLowerCase()} ${(e.textContent || e.id || e.name || "").trim().slice(0, 40)}`, small: ["checkbox", "radio"].includes(e.type), w: r.width, h: r.height }; })
+"""
+MARK_FILLS = """
+() => [getComputedStyle(document.body).color, getComputedStyle(document.body).backgroundColor,
+  [...document.querySelectorAll(".wordmark rect, .wordmark path")].map((e) => getComputedStyle(e).fill),
+  [...document.querySelectorAll("input")].map((e) => [getComputedStyle(e).color, getComputedStyle(e).backgroundColor])]
+"""
+PRINT_INK = "rgb(0, 0, 0)"
+PRINT_PAPER = "rgb(255, 255, 255)"
+HEADER_CAPS_PX = (20, 24)
+LOGO_DRAW = """
+async ([href, cap, boxes]) => {
+  const img = new Image();
+  img.src = href;
+  await img.decode();
+  const s = cap / 24;
+  const c = document.createElement("canvas");
+  c.width = Math.ceil(img.width * s) + 1;
+  c.height = Math.ceil(img.height * s) + 1;
+  const x = c.getContext("2d");
+  x.drawImage(img, 0, 0, img.width * s, img.height * s);
+  const d = x.getImageData(0, 0, c.width, c.height).data;
+  return boxes.map(([x0, y0, x1, y1]) => {
+    let lo = 255, hi = 0;
+    for (let py = Math.floor(y0 * s); py < Math.ceil(y1 * s); py += 1) {
+      for (let px = Math.floor(x0 * s); px < Math.ceil(x1 * s); px += 1) {
+        const a = d[(py * c.width + px) * 4 + 3];
+        lo = Math.min(lo, a);
+        hi = Math.max(hi, a);
+      }
+    }
+    return [lo, hi];
+  });
+}
 """
 HISTORY = re.compile(r".*/v1/history\?.*")
 
@@ -1265,7 +1299,8 @@ def headers(run):
 
 
 def small_controls(page):
-    return [f"{c['what']} {c['w']:.0f}x{c['h']:.0f}" for c in page.evaluate(CONTROLS) if c["w"] < TARGET_PX or c["h"] < TARGET_PX]
+    return [f"{c['what']} {c['w']:.0f}x{c['h']:.0f}" for c in page.evaluate(CONTROLS)
+            if min(c["w"], c["h"]) < (TARGET_MIN_PX if c["small"] else TARGET_PX)]
 
 
 def sideways(page):
@@ -1433,6 +1468,64 @@ def logo_checks(page, signed_out):
     passed(f"L5 favicon_is_served_same_origin: every icon link answers 200 as SVG from the page's origin and, drawn at {', '.join(map(str, ICON_PX))} px, shows the tile, stem and both bar colours")
 
 
+def forced_colours(run):
+    found = []
+    for scheme in ("light", "dark"):
+        ctx, page = run.context(color_scheme=scheme, forced_colors="active")
+        page.goto("/")
+        heading(page, "Sign in")
+        text, _, fills, _ = page.evaluate(MARK_FILLS)
+        if not fills or any(f != text for f in fills):
+            found.append(f"forced colours, {scheme}: the wordmark fills {fills}, not CanvasText {text}")
+        run.close(ctx)
+    if found:
+        fail(f"FC1 wordmark_uses_canvastext_in_forced_colors: {found}")
+    passed("FC1 wordmark_uses_canvastext_in_forced_colors: with forced colours in light and dark, every part of the wordmark fills with the text's CanvasText")
+
+
+def print_styles(run):
+    ctx, page = run.context(color_scheme="dark")
+    page.goto("/")
+    heading(page, "Sign in")
+    page.emulate_media(media="print")
+    text, paper, fills, fields = page.evaluate(MARK_FILLS)
+    run.close(ctx)
+    wrong = [] if fills and set(fills) == {PRINT_INK} else [f"wordmark fills {fills}"]
+    if text != PRINT_INK or paper != PRINT_PAPER:
+        wrong.append(f"body {text} on {paper}")
+    wrong += [f"field {c} on {b}" for c, b in fields if c != PRINT_INK or b != PRINT_PAPER]
+    if wrong:
+        fail(f"PR1 print_keeps_the_wordmark_and_text_dark: printing the dark scheme gives {wrong}")
+    passed("PR1 print_keeps_the_wordmark_and_text_dark: printing the dark scheme draws the wordmark, the text and every field in black on white")
+
+
+def logo_at_header_size(run):
+    ctx, page = run.context()
+    page.goto("/")
+    heading(page, "Sign in")
+    svg = page.request.get("/logo.svg").text()
+    rects = [tuple(float(v) for v in m) for m in re.findall(r'<rect x="([0-9.]+)" y="([0-9.]+)" width="([0-9.]+)" height="([0-9.]+)"', svg)]
+    paths = re.findall(r' d="([^"]+)"', svg)
+    hole = re.findall(r"M[^M]*", paths[-1])[1:] if len(paths) >= 2 else []
+    found = []
+    if len(rects) < 3 or len(hole) != 1:
+        found.append("logo.svg has no F of three parts or no cut-out in its last path")
+    else:
+        (sx, sy, sw, sh), (ux, uy, uw, uh) = rects[0], rects[1]
+        corners = [float(v) for v in re.findall(r"-?[0-9.]+", hole[0])]
+        cx, cy = sum(corners[0::2]) / 4, sum(corners[1::2]) / 4
+        r = (max(corners[0::2]) - min(corners[0::2])) / 4
+        boxes = [[sx + sw, uy, ux, uy + uh], [cx - r, cy - r, cx + r, cy + r], [sx + sw / 4, sh / 4, sx + 3 * sw / 4, 3 * sh / 4]]
+        for cap in HEADER_CAPS_PX:
+            (gap_lo, _), (hole_lo, _), (_, stem_hi) = page.evaluate(LOGO_DRAW, [BASE + "/logo.svg", cap, boxes])
+            if gap_lo >= 128 or hole_lo >= 128 or stem_hi != 255:
+                found.append(f"at a {cap} px cap the gap's lightest alpha is {gap_lo}, the cut-out's {hole_lo}, the stem's fullest {stem_hi}")
+    run.close(ctx)
+    if found:
+        fail(f"L7 logo_gap_and_diamond_show_at_header_size: {found}")
+    passed(f"L7 logo_gap_and_diamond_show_at_header_size: logo.svg drawn at {' and '.join(map(str, HEADER_CAPS_PX))} px cap height shows the background in the F's gap and in the x's cut-out, and full ink in the stem")
+
+
 def no_csp_violation(run):
     if run.csp:
         fail(f"C1 no_csp_violation_in_any_browser_context: {run.csp[:5]}")
@@ -1503,6 +1596,9 @@ def main():
         reduced_motion(run)
         design_trading(run, page, signed_out_targets(run))
         logo_checks(page, logo_signed_out(run))
+        forced_colours(run)
+        print_styles(run)
+        logo_at_header_size(run)
         stale_key(run, page)
         stale_refresh(run, page)
         stale_session(run, page)

@@ -17,7 +17,7 @@ def main():
     texts = {n: (SITE / n).read_text() for n in lg.VERSIONS if (SITE / n).is_file()}
     index = (SITE / "index.html").read_text()
     result = lg.check(texts, css, index)
-    for key in ("L1", "L2"):
+    for key in ("L1", "L2", "L6"):
         if result[key]:
             problems.append(f"the page's logo files fail {key}: {result[key][:3]}")
 
@@ -72,13 +72,34 @@ def main():
                         ("a fill inside a media query (review 2-2)", "\n@media (prefers-color-scheme: dark) {\n  .logo-buy {\n    fill: var(--color-sell);\n  }\n}\n")):
         if not lg.check(texts, css + extra, index)["L2"]:
             problems.append(f"L2 did not refuse {name}")
+    import re
+    geometry = {
+        "bars as long as the stem is half tall (owner 2026-11-30)": ("logo.svg", r'(<rect x="[0-9.]+" y="0" width=")10(")', r"\g<1>12\2"),
+        "a wide stem-to-bar gap that reads as I = (owner 2026-11-30)": ("logo-dark.svg", r'(<rect x=")6\.11(" y="[0-9.]+" width="10")', r"\g<1>9.11\2"),
+        "bars of different lengths": ("logo-mono.svg", r'(<rect x="[0-9.]+" y="7\.94" width=")10(")', r"\g<1>9\2"),
+        "the lower bar below the middle": ("icon.svg", r'(y=")11\.94(")', r"\g<1>17\2"),
+        "an x without its cut-out": ("logo.svg", r'Z(M[0-9. L-]+Z)"/></svg>', r'Z"/></svg>'),
+        "a cut-out under 2 px at a 20 px cap": ("logo.svg", r'M132\.75 16\.77L134\.25 15\.27L132\.75 13\.77L131\.25 15\.27Z', "M132.75 15.77L133.25 15.27L132.75 14.77L132.25 15.27Z"),
+    }
+    for name, (file, old, new) in geometry.items():
+        text = texts.get(file, "")
+        mutated = re.sub(old, new, text, count=1)
+        if mutated == text:
+            problems.append(f"could not plant {name}: {file} does not hold the round 3 geometry")
+            continue
+        if not lg.check({**texts, file: mutated}, css, index)["L6"]:
+            problems.append(f"L6 did not refuse {name}")
+    for name, extra in (("a fill in forced colours that is not CanvasText (Codex 2)", "\n@media (forced-colors: active) {\n  .logo-ink {\n    fill: var(--color-text);\n  }\n}\n"),
+                        ("a print fill that is not the print ink (Codex 3)", "\n@media print {\n  .logo-buy {\n    fill: var(--color-buy);\n  }\n}\n")):
+        if not lg.check(texts, css + extra, index)["L2"]:
+            problems.append(f"L2 did not refuse {name}")
     missing = {n: t for n, t in texts.items() if n != "icon.svg"}
     if not lg.check(missing, css)["L1"]:
         problems.append("L1 did not refuse a missing icon.svg")
     if problems:
         print("FAIL page_logo_selftest: " + "; ".join(problems))
         sys.exit(1)
-    print(f"PASS page_logo_selftest: the logo files pass L1 and L2, and {len(breaks) + len(inline) + 4} planted breaks each fail")
+    print(f"PASS page_logo_selftest: the logo files pass L1 and L2, and {len(breaks) + len(inline) + len(geometry) + 6} planted breaks each fail")
 
 
 if __name__ == "__main__":

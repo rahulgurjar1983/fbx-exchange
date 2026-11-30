@@ -712,11 +712,17 @@ def review(page, to, amount):
     b.write(page, region.get_by_role("button", name="Review", exact=True))
 
 
+TICKS = []
+
+
 def confirm(page, to, amount):
     review(page, to, amount)
     expect(says(page, confirmation(amount, to))).to_be_visible()
     expect(says(page, NETWORKS)).to_be_visible()
-    withdraw(page).get_by_label(TICK, exact=True).check()
+    tick = withdraw(page).get_by_label(TICK, exact=True)
+    box = tick.bounding_box()
+    TICKS.append((box["width"], box["height"]))
+    tick.check()
 
 
 def send(page):
@@ -2791,6 +2797,12 @@ def main():
         ctx.close()
         browser.close()
     print(f"PASS: the exchange answered 503 resuming {t.resuming} times; each was resent with the same client_id through Check (S25)", flush=True)
+    small = [s for s in TICKS if min(s) < b.TARGET_MIN_PX]
+    if small or (not TICKS and not os.environ.get("FBX_FUNDS_CHECK")):
+        t.failed.append("V2b checkbox_target_is_at_least_24px")
+        print(f"FAIL: V2b checkbox_target_is_at_least_24px: the withdrawal tick measured {small or 'never'}", flush=True)
+    elif TICKS:
+        print(f"PASS: V2b checkbox_target_is_at_least_24px: the withdrawal tick was at least {b.TARGET_MIN_PX} px each way in all {len(TICKS)} confirmations", flush=True)
     if t.failed:
         b.fail(f"{len(t.failed)} funds checks failed: {', '.join(t.failed)}")
 
