@@ -2102,7 +2102,12 @@ impl App {
         app.resume_changes()
             .await
             .map_err(|e| format!("key changes: {e}"))?;
-        let lapses = app.restart_timers(&*timer_clock).await?;
+        let lapses = app
+            .restart_timers(
+                &*timer_clock,
+                first.as_deref() == Some("region_loss_recovery"),
+            )
+            .await?;
         tokio::spawn(lapse_timers(
             Arc::clone(&app.state),
             timer_clock,
@@ -2112,18 +2117,69 @@ impl App {
         Ok(app)
     }
 
-    async fn restart_timers<C: Clock>(&self, clock: &C) -> Result<Lapses, String> {
-        let (wall, _) = clock.reading();
+    /// The restart rule (plan 1zl section 7.1, "Leadership"), run before the routes serve: every
+    /// `held` timer's account is held again; every `lapsing` one is held and recovered, adopting
+    /// the last `cancel_all` after its fence when no `order_accepted` or `order_replaced` of the
+    /// account follows it, else queuing a new cancel-all-and-hold; every armed timer whose wall
+    /// deadline is at or before now plus `TIMER_RESTART_MARGIN`, every one while the wall clock
+    /// is not trusted, and every one after a region-loss recovery, lapses now.
+    async fn restart_timers<C: Clock>(
+        &self,
+        clock: &C,
+        region_loss: bool,
+    ) -> Result<Lapses, String> {
+        let failed = |e: String| format!("cancel-after timers at the start: {e}");
+        let (wall, health) = clock.reading();
         let mono = clock.monotonic();
+        let margin =
+            u64::try_from(fbx_budget::TIMER_RESTART_MARGIN.as_micros()).unwrap_or(u64::MAX);
+        let soon = wall.get().saturating_add(margin);
         let mut lapses = Lapses::default();
-        for timer in self
+        let live = self
             .state
             .timers
             .live()
             .await
-            .map_err(|e| format!("cancel-after timers: {e}"))?
-        {
-            lapses.note(&timer, wall, mono);
+            .map_err(|e| failed(e.to_string()))?;
+        for timer in live {
+            let account = timer.account;
+            let lapse = timer.lapse.unwrap_or(timer.arm);
+            match timer.state {
+                TimerState::Held => self
+                    .state
+                    .hold(account, lapse)
+                    .await
+                    .map_err(|_f| failed("the writer stopped".to_owned()))?,
+                TimerState::Lapsing => {
+                    self.state
+                        .hold(account, lapse)
+                        .await
+                        .map_err(|_f| failed("the writer stopped".to_owned()))?;
+                    let fence = timer.fence.map_or(0, Position::seq);
+                    match self.state.adoptable(account, fence).await.map_err(failed)? {
+                        Some(cancel) => {
+                            self.state
+                                .timers
+                                .mark_held(account, lapse, cancel, true)
+                                .await
+                                .map_err(|e| failed(e.to_string()))?;
+                        }
+                        None => lapses.submits.push_back((account, lapse, mono)),
+                    }
+                }
+                TimerState::Armed
+                    if region_loss
+                        || health.is_fault()
+                        || timer.deadline.is_none_or(|d| d.get() <= soon) =>
+                {
+                    match lapse_one(&self.state, account, timer.arm).await {
+                        Ok(Some(lapse)) => lapses.submits.push_back((account, lapse, mono)),
+                        Ok(None) => {}
+                        Err(_) => return Err(failed(format!("the lapse of {account:?}"))),
+                    }
+                }
+                TimerState::Armed | TimerState::Disarmed => lapses.note(&timer, wall, mono),
+            }
         }
         Ok(lapses)
     }
@@ -5114,6 +5170,54 @@ impl AppState {
             Fail::Pending,
         )
         .await
+    }
+
+    /// The last `cancel_all` of `account` after `fence`, with no `order_accepted` or
+    /// `order_replaced` of the account after it (plan 1zl section 7.1, "The rule", item 4).
+    async fn adoptable(&self, account: AccountId, fence: u64) -> Result<Option<Position>, String> {
+        let hex = format!("{:032x}", account.get());
+        let limit = i64::try_from(PAGE_MAX).unwrap_or(i64::MAX);
+        let mut from = i64::try_from(fence)
+            .map_err(|e| e.to_string())?
+            .saturating_add(1);
+        let mut adopted: Option<i64> = None;
+        loop {
+            let rows = self
+                .journal
+                .query(HISTORY_SQL, &[&from, &i64::MAX, &hex, &limit])
+                .await
+                .map_err(|e| e.to_string())?;
+            for row in &rows {
+                let seq: i64 = row.get(0);
+                let line: String = row.get(1);
+                let record: Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
+                match record["kind"].as_str() {
+                    Some("cancel_all") => adopted = Some(seq),
+                    Some("order_accepted" | "order_replaced") => adopted = None,
+                    _ => {}
+                }
+                from = seq.saturating_add(1);
+            }
+            if i64::try_from(rows.len()).unwrap_or(i64::MAX) < limit {
+                break;
+            }
+        }
+        let Some(seq) = adopted else {
+            return Ok(None);
+        };
+        let generation: Vec<u8> = self
+            .journal
+            .query_one("SELECT generation FROM journal WHERE seq = $1", &[&seq])
+            .await
+            .map_err(|e| e.to_string())?
+            .get(0);
+        let generation: [u8; 16] = generation
+            .try_into()
+            .map_err(|_e| "a generation of the wrong length".to_owned())?;
+        Ok(Some(Position::new(
+            Generation::new(u128::from_be_bytes(generation)),
+            u64::try_from(seq).map_err(|e| e.to_string())?,
+        )))
     }
 
     async fn journal_head(&self) -> Result<Position, Fail> {
