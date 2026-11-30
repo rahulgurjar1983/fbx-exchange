@@ -18819,7 +18819,7 @@ async fn markets_serves_a_clear_only_once_the_bucket_has_its_outcome() {
 
 const MINUTE_SEALS: Duration = Duration::from_mins(1);
 
-async fn band_traders(s: &Server, clock: &Arc<ManualClock>, format: RecordFormat) -> Vec<String> {
+async fn band_traders(s: &Server, clock: &Arc<ManualClock>, format: RecordFormat) -> Vec<Key> {
     let mut keys = Vec::new();
     for account in [A, B] {
         if format == RecordFormat::One {
@@ -18840,11 +18840,14 @@ async fn band_traders(s: &Server, clock: &Arc<ManualClock>, format: RecordFormat
 async fn rest_a_cross(
     s: &Server,
     clock: &Arc<ManualClock>,
-    keys: &[String],
+    keys: &[Key],
     first_id: u64,
     price: u64,
 ) {
-    for (key, client_id, side) in [(&keys[0], first_id, "buy"), (&keys[1], first_id + 1, "sell")] {
+    for (key, client_id, side) in [
+        (&keys[0], first_id, "buy"),
+        (&keys[1], first_id + 1, "sell"),
+    ] {
         let (status, v) = ticking(
             clock,
             s.call(key, "POST", "/v1/orders", order(client_id, side, price, 1)),
