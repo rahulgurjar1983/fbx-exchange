@@ -2848,6 +2848,8 @@ impl Watched {
 
 /// The timer task's state: the armed timers it watches, the lapses whose cancel-all waits to
 /// be submitted (each with the monotonic time it may go), and this second's submissions.
+/// `trying` counts lapse attempts still running; `looked` is the last monotonic time at which
+/// none was, so a reader of the task's progress knows every timer due by then was tried.
 #[derive(Debug, Default)]
 struct Lapses {
     watched: BTreeMap<AccountId, Watched>,
@@ -2856,6 +2858,8 @@ struct Lapses {
     used: u32,
     held: u64,
     submitted: u64,
+    trying: u64,
+    looked: Duration,
 }
 
 impl Lapses {
@@ -2940,6 +2944,7 @@ impl Lapses {
         (account, watched, result): Tried,
         mono: Duration,
     ) -> bool {
+        self.trying = self.trying.saturating_sub(1);
         match result {
             Ok(Some(lapse)) => self.submits.push_back((account, lapse, mono)),
             Ok(None) => {}
@@ -3072,6 +3077,7 @@ async fn lapse_timers<C: Clock + 'static>(
         for (account, watched) in due {
             lapses.watched.remove(&account);
             let (state, tried) = (Arc::clone(&state), tried.clone());
+            lapses.trying = lapses.trying.saturating_add(1);
             tokio::spawn(async move {
                 let result = lapse_one(&state, account, watched.arm).await;
                 let _ = tried.send((account, watched, result));
@@ -3102,9 +3108,12 @@ async fn lapse_timers<C: Clock + 'static>(
                 let _ = done.send((account, lapse, taken));
             });
         }
+        if lapses.trying == 0 {
+            lapses.looked = mono;
+        }
         state
             .timer_progress
-            .send_replace((mono, lapses.held, lapses.submitted));
+            .send_replace((lapses.looked, lapses.held, lapses.submitted));
         let next = lapses.next_wake(mono);
         tokio::select! {
             biased;
