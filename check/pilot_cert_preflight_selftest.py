@@ -13,6 +13,7 @@ ROLLOUT = "pf1"
 CERT_HOST = "session-manager-plugin"
 STUB = "#!/bin/sh\necho \"$(basename \"$0\") $*\" >> \"$PREFLIGHT_LOG\"\nexit 1\n"
 TOOLS = re.compile(r"for tool in ([a-z0-9 _-]+); do command -v")
+OWN = ["bash", "cat", "chmod", "cp", "dirname", "mkdir", "mv", "paste", "rm", "sed", "tail", "touch", "tr"]
 
 
 def tools_of(path, line_has=""):
@@ -98,14 +99,18 @@ def main():
         rc, said, called = run(tmp, full, ["preflight"])
         if rc != 0 or "PASS preflight" not in said or called:
             problems.append(f"preflight with every tool on PATH exited {rc}, called {called.split()[:1]}: {said[-300:]}")
-        for tool in ("bitcoind", "age", CERT_HOST, "ansible-playbook", "terraform"):
+        text = SCRIPT.read_text()
+        for tool in OWN:
+            if not re.search(rf"(^|[\s;(|]){re.escape(tool)}\s", text, re.M):
+                problems.append(f"rollout.sh does not call {tool}, so this check's list of its own tools is wrong")
+        for tool in ("bitcoind", "age", CERT_HOST, "ansible-playbook", "terraform", *OWN):
             rc, said, called = run(tmp, path_dir(tmp / "preflight" / tool, {tool}, every), ["preflight"])
             if rc != 1 or tool not in said or called:
                 problems.append(f"preflight with no {tool} exited {rc} without naming it, or called a tool: {said[-300:]}")
     if problems:
         print("FAIL PF.1 each_step_names_every_missing_build_machine_tool_before_any_call: " + "; ".join(problems))
         sys.exit(1)
-    print(f"PASS PF.1 each_step_names_every_missing_build_machine_tool_before_any_call: for W4-W10 each tool its callees require ({', '.join(f'{s} {len(t)}' for s, t in steps.items())} tools, read from their own 'command -v' lines) and {CERT_HOST} for the steps that reach the cert instance, missing alone or with another, stops the step with exit 1 naming every missing tool before any call; 'preflight' checks them all at once and passes only with all present")
+    print(f"PASS PF.1 each_step_names_every_missing_build_machine_tool_before_any_call: for W4-W10 each tool its callees require ({', '.join(f'{s} {len(t)}' for s, t in steps.items())} tools, read from their own 'command -v' lines) and {CERT_HOST} for the steps that reach the cert instance, missing alone or with another, stops the step with exit 1 naming every missing tool before any call; 'preflight' checks them all at once, rollout.sh's own {', '.join(OWN)} among them, and passes only with all present")
 
 
 if __name__ == "__main__":

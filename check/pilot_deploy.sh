@@ -341,7 +341,24 @@ for refused in "$key1 $key1" "${key1^^} $key2"; do
   if writes "${keys[@]}" > "$terms/out" 2>&1; then echo "FAIL L.1 launch_terms_sh_writes_plan_1z_section_5s_file: launch-terms.sh accepted '$refused'" >&2; exit 1; fi
   [ ! -e "$written" ] || { echo "FAIL L.1 launch_terms_sh_writes_plan_1z_section_5s_file: the refused '$refused' wrote $written" >&2; exit 1; }
 done
-echo "PASS L.1 launch_terms_sh_writes_plan_1z_section_5s_file: two OpenSSL Ed25519 public keys in either order give plan 1z section 5's file with the keys rising, mode 0600, and a rerun with the same keys keeps it; equal keys, one or three keys, a key not 64 lowercase hex, and other keys over an existing file are refused and write nothing (the real binary's launch with it: L.1b in check/pilot_launch_terms_start.py)"
+mkdir "$terms/race"
+cat > "$terms/race/mv" <<'MV'
+#!/bin/sh
+for last; do :; done
+printf '{"another":"run"}\n' > "$last"
+chmod 600 "$last"
+/usr/bin/mv "$@" 2>/dev/null
+exit 0
+MV
+chmod 755 "$terms/race/mv"
+rm -f "$written"
+if env PATH="$terms/race:$PATH" FBX_PILOT_CONFIG="$terms/config" bash "$aws/launch-terms.sh" "$key1" "$key2" > "$terms/out" 2>&1; then
+  cat "$terms/out"; echo "FAIL L.1 launch_terms_sh_writes_plan_1z_section_5s_file: another run made $written between the check and the move, and launch-terms.sh reported success" >&2; exit 1
+fi
+grep -qF "another" "$written" || { echo "FAIL L.1 launch_terms_sh_writes_plan_1z_section_5s_file: the raced run replaced the other run's $written" >&2; exit 1; }
+if find "$terms/config" -name '.pilot-launch-terms.*' | grep -q .; then echo "FAIL L.1 launch_terms_sh_writes_plan_1z_section_5s_file: the raced run left its work file" >&2; exit 1; fi
+rm -f "$written"
+echo "PASS L.1 launch_terms_sh_writes_plan_1z_section_5s_file: two OpenSSL Ed25519 public keys in either order give plan 1z section 5's file with the keys rising, mode 0600, and a rerun with the same keys keeps it; equal keys, one or three keys, a key not 64 lowercase hex, other keys over an existing file are refused and write nothing, and a run whose file another run made between its check and its move is refused and leaves that file (the real binary's launch with it: L.1b in check/pilot_launch_terms_start.py)"
 
 playing() { as 688090942172 env "$@" FBX_PILOT_DOMAIN=pilot.example.invalid FBX_PILOT_PHASE=certification bash "$copy/pilot-play.sh" "$commit" "${play_args[@]}"; }
 for variable in ANSIBLE_RUN_TAGS=timesync ANSIBLE_SKIP_TAGS=always ANSIBLE_CONFIG=/tmp/other.cfg ANSIBLE_INVENTORY=/tmp/other ANSIBLE_STRATEGY=debug; do

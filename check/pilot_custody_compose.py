@@ -43,9 +43,14 @@ def check(number, name, problems):
     results.append((number, name, problems))
 
 
-def tasks():
-    play = yaml.safe_load((base.AWS / "ansible" / "pilot.yml").read_text())
-    return play[0]["tasks"]
+def tasks(path=None):
+    path = path or base.AWS / "ansible" / "pilot.yml"
+    items = yaml.safe_load(path.read_text())
+    found = []
+    for t in items[0]["tasks"] if path.name == "pilot.yml" else items:
+        name = t.get("ansible.builtin.import_tasks")
+        found += tasks(path.parent / name) if name else [t]
+    return found
 
 
 def task(name):
@@ -237,6 +242,12 @@ def unit_merges_seven():
             problems.append(f"the play does not run {names} in that order")
         if "The stack runs at boot" in order and any(n in order and order.index(n) > order.index("The stack runs at boot") for n in names):
             problems.append("the custody tasks run after the stack is started")
+    drops = ["The custody overlay in the stack's unit", "No custody overlay without custody_listeners"]
+    for later in ("The secrets, made on the host once", "The launch terms, copied 0400 to the fbx user"):
+        if later not in order:
+            problems.append(f"the play has no task {later!r}")
+        elif any(n not in order or order.index(n) > order.index(later) for n in drops):
+            problems.append(f"the play writes or removes the custody drop-in after {later!r}, so a forced restart in between starts the terms' journal from the old drop-in")
     return problems
 
 
