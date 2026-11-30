@@ -18903,6 +18903,37 @@ async fn served(s: &Server) -> Value {
     json!({"reference": v["reference"], "accepted": v["accepted"]})
 }
 
+/// Mends the cut archive with the clock untrusted, so the bucket takes the records a restart
+/// inherited but no format-2 outcome among them is confirmed (`segment_confirmed` needs a
+/// trusted reading), and returns the first `/v1/markets` answer once the records are in the
+/// bucket; then trusts the clock again.
+async fn first_answer_once_mended(s: &Server, clock: &Arc<ManualClock>) -> Value {
+    clock.set_health(ClockHealth {
+        synced: false,
+        ..HEALTHY
+    });
+    s.parts.cut.mend();
+    let (_, v) = ticking(
+        clock,
+        until("markets answers once the bucket has the records", || async {
+            let (status, body) = s
+                .http
+                .send(s.addr, "GET", "/v1/markets", &[], Vec::new())
+                .await;
+            (status == 200).then(|| {
+                let v: Value = serde_json::from_slice(&body).expect("json");
+                (
+                    200,
+                    json!({"reference": v["reference"], "accepted": v["accepted"]}),
+                )
+            })
+        }),
+    )
+    .await;
+    clock.set_health(HEALTHY);
+    v
+}
+
 /// Stops the server's writer and starts a new one on the same journal and bucket, at the manual
 /// clock's time. With `cut`, the archive is cut again once the new writer has started, so the
 /// records the last writer left out of the bucket stay out.
@@ -18951,9 +18982,14 @@ async fn restart_band_server(
 
 /// A9 (plan 1zj section 4.1): a restart serves what the service would have served without it.
 /// At a 1-minute seal, clear 1 at 101000.00 is public. Under a cut archive a seal with no trade
-/// leaves later records out of the bucket; a restart, with the cut kept on, serves clear 1.
-/// Clear 2 at 102000.00 commits under a cut; a restart serves clear 1 until clear 2's outcome is
-/// public, then clear 2. With no clear inside rule 3's 10 minutes, a restart serves the feed.
+/// leaves later records out of the bucket; after a restart the bucket takes them with the clock
+/// untrusted, so under format 2 none is confirmed, and the first answer serves clear 1. Clear 2
+/// at 102000.00 commits under a cut; after a restart the first answer serves clear 1 under
+/// format 2 (clear 2 waits for its confirmation) and clear 2 under format 1 (the bucket copy
+/// makes it public); with the clock trusted, clear 2. With no clear inside rule 3's 10 minutes,
+/// a restart serves the feed. Under format 1 the gate opens only once the bucket holds the
+/// journal's head, so the first build's head-tagged clear was public then too: there this is a
+/// guard, and format 2 is the case the first build failed.
 async fn a_restart_serves_the_clear_it_served_before(format: RecordFormat) {
     let (mut s, clock, feed) = band_server_every(format, MINUTE_SEALS).await;
     let keys = band_traders(&s, &clock, format).await;
@@ -18983,29 +19019,31 @@ async fn a_restart_serves_the_clear_it_served_before(format: RecordFormat) {
     until_outcomes(&admin, "a seal with no trade commits", before + 1).await;
     s = restart_band_server(s, &clock, &feed, true).await;
     assert_eq!(
-        served(&s).await,
+        first_answer_once_mended(&s, &clock).await,
         first,
-        "after a restart with later records out of the bucket, the newest public clear is served"
+        "after a restart with later records not yet public, the newest public clear is served"
     );
 
-    s.parts.cut.mend();
     rest_a_cross(&s, &clock, &keys, 3, 10_200_000).await;
     s.parts.cut.cut();
     let (before, _) = outcomes_and_clears(&admin).await;
     to_the_next_minute_seal(&clock, &feed);
     let clears = until_outcomes(&admin, "clear 2 commits", before + 1).await;
     assert_eq!(clears.len(), 2, "{clears:?}");
-    s = restart_band_server(s, &clock, &feed, true).await;
-    assert_eq!(
-        served(&s).await,
-        first,
-        "after a restart with the newest clear not public, the older public clear is served"
-    );
     let second = json!({
         "reference": {"price": "102000", "time": time_text(clears[1].1)},
         "accepted": {"buy_max": "112200", "sell_min": "91800"},
     });
-    s.parts.cut.mend();
+    s = restart_band_server(s, &clock, &feed, true).await;
+    assert_eq!(
+        first_answer_once_mended(&s, &clock).await,
+        if format == RecordFormat::Two {
+            first
+        } else {
+            second.clone()
+        },
+        "after a restart with the newest clear in the bucket but, under format 2, not confirmed"
+    );
     ticking(
         &clock,
         until("clear 2 is served once public", || async {
