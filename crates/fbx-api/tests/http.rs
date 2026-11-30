@@ -18547,6 +18547,13 @@ async fn band_server() -> (Server, Arc<ManualClock>, Arc<FixedFeed>) {
 }
 
 async fn band_server_on(format: RecordFormat) -> (Server, Arc<ManualClock>, Arc<FixedFeed>) {
+    band_server_every(format, Duration::from_hours(1)).await
+}
+
+async fn band_server_every(
+    format: RecordFormat,
+    seal_interval: Duration,
+) -> (Server, Arc<ManualClock>, Arc<FixedFeed>) {
     let p = parts().await;
     let writer = if format == RecordFormat::Two {
         traders_format_2_writer(&p).await
@@ -18567,7 +18574,7 @@ async fn band_server_on(format: RecordFormat) -> (Server, Arc<ManualClock>, Arc<
         writer,
         BackupSource::None,
         ServiceConfig {
-            seal_interval: Duration::from_hours(1),
+            seal_interval,
             custody_lease: fbx_budget::CUSTODY_LEASE,
         },
         Arc::clone(&feed),
@@ -18808,6 +18815,277 @@ async fn markets_serves_a_clear_only_once_its_outcome_is_confirmed() {
 #[tokio::test]
 async fn markets_serves_a_clear_only_once_the_bucket_has_its_outcome() {
     a_clear_is_served_only_once_public(RecordFormat::One).await;
+}
+
+const MINUTE_SEALS: Duration = Duration::from_mins(1);
+
+async fn band_traders(s: &Server, clock: &Arc<ManualClock>, format: RecordFormat) -> Vec<String> {
+    let mut keys = Vec::new();
+    for account in [A, B] {
+        if format == RecordFormat::One {
+            ticking(clock, s.app.open_account(account))
+                .await
+                .expect("provisioned");
+        }
+        let key = s.key(account, Scope::Trade, &[]).await;
+        if format == RecordFormat::One {
+            let (status, v) = ticking(clock, s.call(&key, "POST", "/v1/faucet", Value::Null)).await;
+            assert_eq!(status, 200, "{v}");
+        }
+        keys.push(key);
+    }
+    keys
+}
+
+async fn rest_a_cross(
+    s: &Server,
+    clock: &Arc<ManualClock>,
+    keys: &[String],
+    first_id: u64,
+    price: u64,
+) {
+    for (key, client_id, side) in [(&keys[0], first_id, "buy"), (&keys[1], first_id + 1, "sell")] {
+        let (status, v) = ticking(
+            clock,
+            s.call(key, "POST", "/v1/orders", order(client_id, side, price, 1)),
+        )
+        .await;
+        assert_eq!(
+            (status, v["reply"].clone()),
+            (200, json!("accepted")),
+            "{v}"
+        );
+    }
+}
+
+fn to_the_next_minute_seal(clock: &ManualClock, feed: &FixedFeed) {
+    let every = micros_of(MINUTE_SEALS);
+    let now = clock.now_utc().get();
+    let seal = (now / every + 1) * every;
+    feed.set(Some(quote_at(10_000_000, UtcMicros::new(seal))));
+    clock.advance(Duration::from_micros(seal + 1_000 - now));
+}
+
+async fn outcomes_and_clears(admin: &Client) -> (usize, Vec<(u64, UtcMicros)>) {
+    let records = journal_records(admin).await;
+    let outcomes = records
+        .iter()
+        .filter(|r| matches!(r.body, Body::Outcome { .. }))
+        .count();
+    let clears = records
+        .iter()
+        .filter_map(|r| match r.body {
+            Body::Outcome {
+                outcome: fbx_journal::RecordedOutcome::Clear { price, .. },
+                ..
+            } => Some((price.ticks(), r.time)),
+            _ => None,
+        })
+        .collect();
+    (outcomes, clears)
+}
+
+async fn until_outcomes(admin: &Client, what: &str, outcomes: usize) -> Vec<(u64, UtcMicros)> {
+    until(what, || async {
+        let (n, _) = outcomes_and_clears(admin).await;
+        (n >= outcomes).then_some((200, Value::Null))
+    })
+    .await;
+    outcomes_and_clears(admin).await.1
+}
+
+async fn served(s: &Server) -> Value {
+    after_a_published_turn(s).await;
+    let v = markets_of(s).await;
+    json!({"reference": v["reference"], "accepted": v["accepted"]})
+}
+
+/// Stops the server's writer and starts a new one on the same journal and bucket, at the manual
+/// clock's time. With `cut`, the archive is cut again once the new writer has started, so the
+/// records the last writer left out of the bucket stay out.
+async fn restart_band_server(
+    s: Server,
+    clock: &Arc<ManualClock>,
+    feed: &Arc<FixedFeed>,
+    cut: bool,
+) -> Server {
+    let Server { app, parts, .. } = s;
+    drop(app);
+    release_the_writer_lease(&parts).await;
+    parts.cut.mend();
+    let db = JournalDb::connect(&parts.journal_url, "http-restart", parts.lease)
+        .await
+        .expect("the lease is free");
+    let writer = Writer::start(
+        db,
+        parts.store.clone(),
+        G1,
+        clock.now_utc(),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("restart");
+    if cut {
+        parts.cut.cut();
+    }
+    let s = Box::pin(serve_writer_with_feed(
+        parts,
+        Arc::clone(clock),
+        config(),
+        writer,
+        BackupSource::None,
+        ServiceConfig {
+            seal_interval: MINUTE_SEALS,
+            custody_lease: fbx_budget::CUSTODY_LEASE,
+        },
+        Arc::clone(feed),
+    ))
+    .await;
+    #[expect(clippy::disallowed_methods, reason = "the served loop's first steps")]
+    ticking(clock, tokio::time::sleep(fbx_budget::TICK * 2)).await;
+    s
+}
+
+/// A9 (plan 1zj section 4.1): a restart serves what the service would have served without it.
+/// At a 1-minute seal, clear 1 at 101000.00 is public. Under a cut archive a seal with no trade
+/// leaves later records out of the bucket; a restart, with the cut kept on, serves clear 1.
+/// Clear 2 at 102000.00 commits under a cut; a restart serves clear 1 until clear 2's outcome is
+/// public, then clear 2. With no clear inside rule 3's 10 minutes, a restart serves the feed.
+async fn a_restart_serves_the_clear_it_served_before(format: RecordFormat) {
+    let (mut s, clock, feed) = band_server_every(format, MINUTE_SEALS).await;
+    let keys = band_traders(&s, &clock, format).await;
+    let admin = connect(&s.parts.journal_admin).await;
+    feed.set(Some(quote_at(10_000_000, clock.now_utc())));
+    rest_a_cross(&s, &clock, &keys, 1, 10_100_000).await;
+    let (before, _) = outcomes_and_clears(&admin).await;
+    to_the_next_minute_seal(&clock, &feed);
+    let clears = until_outcomes(&admin, "clear 1 commits", before + 1).await;
+    assert_eq!(clears.len(), 1, "{clears:?}");
+    let first = json!({
+        "reference": {"price": "101000", "time": time_text(clears[0].1)},
+        "accepted": {"buy_max": "111100", "sell_min": "90900"},
+    });
+    ticking(
+        &clock,
+        until("clear 1 is served once public", || async {
+            let v = served(&s).await;
+            (v == first).then_some((200, v))
+        }),
+    )
+    .await;
+
+    s.parts.cut.cut();
+    let (before, _) = outcomes_and_clears(&admin).await;
+    to_the_next_minute_seal(&clock, &feed);
+    until_outcomes(&admin, "a seal with no trade commits", before + 1).await;
+    s = restart_band_server(s, &clock, &feed, true).await;
+    assert_eq!(
+        served(&s).await,
+        first,
+        "after a restart with later records out of the bucket, the newest public clear is served"
+    );
+
+    s.parts.cut.mend();
+    rest_a_cross(&s, &clock, &keys, 3, 10_200_000).await;
+    s.parts.cut.cut();
+    let (before, _) = outcomes_and_clears(&admin).await;
+    to_the_next_minute_seal(&clock, &feed);
+    let clears = until_outcomes(&admin, "clear 2 commits", before + 1).await;
+    assert_eq!(clears.len(), 2, "{clears:?}");
+    s = restart_band_server(s, &clock, &feed, true).await;
+    assert_eq!(
+        served(&s).await,
+        first,
+        "after a restart with the newest clear not public, the older public clear is served"
+    );
+    let second = json!({
+        "reference": {"price": "102000", "time": time_text(clears[1].1)},
+        "accepted": {"buy_max": "112200", "sell_min": "91800"},
+    });
+    s.parts.cut.mend();
+    ticking(
+        &clock,
+        until("clear 2 is served once public", || async {
+            let v = served(&s).await;
+            (v == second).then_some((200, v))
+        }),
+    )
+    .await;
+
+    clock.advance(fbx_budget::LAST_CLEAR_AGE + MINUTE_SEALS);
+    s = restart_band_server(s, &clock, &feed, false).await;
+    let quoted = clock.now_utc();
+    feed.set(Some(quote_at(10_000_000, quoted)));
+    assert_eq!(
+        served(&s).await,
+        json!({
+            "reference": {"price": "100000", "time": time_text(quoted)},
+            "accepted": {"buy_max": "110000", "sell_min": "90000"},
+        }),
+        "after a restart with no clear inside rule 3's window, the feed is served"
+    );
+}
+
+#[tokio::test]
+async fn a_restart_serves_the_clear_it_served_before_format_1() {
+    a_restart_serves_the_clear_it_served_before(RecordFormat::One).await;
+}
+
+#[tokio::test]
+async fn a_restart_serves_the_clear_it_served_before_format_2() {
+    a_restart_serves_the_clear_it_served_before(RecordFormat::Two).await;
+}
+
+/// The statements `Writer::recent_clears` makes on a journal with `old` outcomes more than rule
+/// 3's 10 minutes before 3 newer ones, none of them a clear.
+async fn recent_clear_statements(old: u64) -> usize {
+    let p = parts().await;
+    let trace = fbx_io::trace::Trace::default();
+    let db = JournalDb::connect(&p.journal_url, "http", p.lease)
+        .await
+        .expect("the lease is free")
+        .traced(trace.clone());
+    let mut writer = Writer::start(db, p.store.clone(), G1, now_micros(), TEST_CLOCK_ERROR_NS)
+        .await
+        .expect("start");
+    let every = micros_of(MINUTE_SEALS);
+    let first = now_micros().get().next_multiple_of(every);
+    let newer = first + every * old + micros_of(fbx_budget::LAST_CLEAR_AGE);
+    for at in (0..old)
+        .map(|i| first + every * i)
+        .chain((0..3).map(|i| newer + every * i))
+    {
+        let at = UtcMicros::new(at);
+        writer
+            .seal(at, at, Some(Price::new(10_000_000)))
+            .await
+            .expect("seal");
+        writer
+            .outcome(at, TEST_CLOCK_ERROR_NS)
+            .await
+            .expect("outcome");
+    }
+    trace.clear();
+    let clears = writer.recent_clears(|_| true).await.expect("the read");
+    assert!(clears.is_empty(), "{clears:?}");
+    trace
+        .events()
+        .iter()
+        .filter(|e| matches!(e, fbx_io::trace::Event::Op(fbx_budget::Op::Statement)))
+        .count()
+}
+
+/// A10 (plan 1zj section 4.1): the start's read of the clears inside rule 3's window reads the
+/// outcomes inside it and one before, however long the journal is.
+#[tokio::test]
+async fn the_starts_read_of_recent_clears_does_not_grow_with_the_journal() {
+    let short = recent_clear_statements(3).await;
+    let long = recent_clear_statements(300).await;
+    assert_eq!(
+        (short, long),
+        (4, 4),
+        "three outcomes inside the window and the first before it, at 3 and at 300 older outcomes"
+    );
 }
 
 fn cache_control(headers: &axum::http::HeaderMap) -> Vec<String> {

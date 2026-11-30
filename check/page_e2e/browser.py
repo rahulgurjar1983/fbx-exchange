@@ -1002,9 +1002,9 @@ SELL_EDGE = "the lowest sell price accepted at the last published reference is 9
 BUY_EDGE = "the highest buy price accepted at the last published reference is 110000.00 USDT"
 
 
-def warned(run, page, side, price_text, size_text, words):
+def warned(run, page, side, price_text, size_text, words, tif="GTC"):
     before = len(run.requests)
-    place(page, side, price_text, size_text)
+    place(page, side, price_text, size_text, tif)
     expect(status_line(page)).to_have_text("not sent yet: " + words + SEND_ANYWAY)
     expect(page.get_by_role("button", name="Send anyway")).to_be_visible()
     settled(page)
@@ -1236,6 +1236,56 @@ def price_hints(run, page):
     expect(page.get_by_label("Reference", exact=True)).to_have_text(re.compile(r"^Reference price: 100000\.00 USDT"))
     settled(page)
     passed("P14 a_markets_network_error_says_prices_not_current: with /v1/markets aborted the panel says Prices not current. and a sell under the band is sent with no band warning; the server refuses it collar")
+
+    collar = "the price is too far from the reference; " + SELL_EDGE
+    before = warned(run, page, "sell", "89999.99", "0.0001", collar)
+    page.get_by_label("Time in force").select_option("IOC")
+    expect(status_line(page)).not_to_have_text(re.compile(r"^not sent yet"))
+    expect(page.get_by_role("button", name="Send anyway")).to_have_count(0)
+    settled(page)
+    if posts_after(run, before):
+        fail("choosing IOC after a warning sent an order")
+    before = warned(run, page, "sell", "89999.99", "0.0001", collar, tif="IOC")
+    write(page, page.get_by_role("button", name="Send anyway"))
+    expect(status_line(page)).to_have_text("rejected: " + collar)
+    settled(page)
+    order = sent_once(run, before, "Send anyway after choosing IOC and placing again")
+    if order["tif"] != "ioc":
+        fail(f"the order placed after choosing IOC was not IOC: {order}")
+    passed("P15 an_edit_to_time_in_force_clears_the_warning: choosing IOC after a warning clears it and its Send anyway and sends nothing; placed again it warns, and Send anyway sends ioc")
+
+    before = warned(run, page, "sell", "89999.99", "0.0001", collar)
+    page.evaluate("document.getElementById('tif').value = 'IOC'")
+    write(page, page.get_by_role("button", name="Send anyway"))
+    expect(status_line(page)).to_have_text("rejected: " + collar)
+    settled(page)
+    order = sent_once(run, before, "Send anyway with the form changed without an input event")
+    if order["tif"] != "ioc":
+        fail(f"Send anyway did not send the time in force the form shows: {order}")
+    passed("P16 send_anyway_sends_what_the_form_shows: with time in force set to IOC after a warning and no input event, Send anyway sends ioc")
+
+    held = []
+    settled(page)
+    markets.act = held.append
+    balance.act = held.append
+    since = re.compile(r"Out of date since " + UTC_TIME + r"\.$")
+    expect(page.get_by_label("Reference", exact=True)).to_have_text(re.compile(r"^Reference price: 100000\.00 USDT, from " + UTC_TIME + r", as last published\. Out of date since " + UTC_TIME + r"\.$"))
+    expect(page.get_by_label("Available to spend")).to_have_text(re.compile(r"Balances out of date since " + UTC_TIME + r"\.$"))
+    expect(page.get_by_label("Balance freshness")).to_have_text(re.compile(r"^Balances out of date since " + UTC_TIME + r"\.$"))
+    expect(page.get_by_label("Pre-check")).to_have_text("Pre-check not running for prices and your balance: an order is sent without it, and the exchange decides.")
+    markets.off()
+    balance.off()
+    expect(page.get_by_label("Reference", exact=True)).not_to_have_text(since)
+    expect(page.get_by_label("Available to spend")).not_to_have_text(re.compile(r"out of date"))
+    expect(page.get_by_label("Balance freshness")).to_have_text("")
+    expect(page.get_by_label("Pre-check")).to_have_text("")
+    settled(page)
+    passed(f"P17 old_reads_are_said_out_of_date: with {len(held)} markets and balance reads held off, once the last reads were older than BALANCE_FRESH_MS the reference and balances said out of date since their time and the pre-check said it was not running; fresh reads cleared both")
+
+    for left in ("95000.00", "94000.00", "93000.00"):
+        place(page, "buy", left, "0.0001")
+        expect(open_rows(page, left)).to_have_count(1)
+    settled(page)
 
 
 def csrf(run, page):
