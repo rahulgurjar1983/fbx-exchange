@@ -93,10 +93,25 @@ when the bucket has acknowledged `p` (`Writer::acknowledged`) and no outcome at 
 waits for a confirmation (`Writer::confirmed().1` is none or after `p`; it is always none under
 format 1, where the bucket copy alone makes it public). The service keeps each clear with its
 outcome's position (`Settled::outcome`) in a short queue, pruned to the newest public one at
-each new clear; after a restart the last clear enters with the journal's head as its position,
-which is never earlier than its outcome, so it is never shown early. The public routes that
+each new clear. The public routes that
 serve outcomes (spec 1 part 2 `batches` and `trades`) are not built yet; when they are, they use
 the same gate, and the band follows them.
+
+**After a restart** (Codex round 2, finding 1) the start rebuilds that queue from the journal,
+so `/v1/markets` serves exactly what it would have served without the restart. The first build
+seeded it with the writer's `last_clear` alone, tagged with the journal's head: with that clear
+still unconfirmed at the restart, an older public clear inside rule 3's window was lost and the
+feed was served; with it public but later records not yet in the bucket, the head hid it.
+`Writer::recent_clears` reads the outcome records from the journal's tail, newest first, one
+bounded `newest_of_kind` statement each after a lease check, each clear with its own outcome
+position and the outcome record's time, down to the newest clear that is public (the same
+`public` gate) or the first outcome 10 minutes (`LAST_CLEAR_AGE`, rule 3) or more older than the
+newest outcome: rule 3 never uses a clear that old, since the start is no earlier than the
+newest outcome. The read is bounded by the window, not the journal's length: at most the
+outcomes in 10 minutes plus one, 600 s / 0.5 s + 1 = 1,201 statements at the fastest seal
+interval (`MIN_SEAL_INTERVAL`, rule 1; `grep -n 'MIN_SEAL_INTERVAL\|LAST_CLEAR_AGE'
+crates/fbx-budget/src/lib.rs`), and usually one: the newest clear is public at most starts. The
+start reads only the journal's tail (plan 1j), and `START_BOUND` stays 60 s.
 
 Consequence, stated on the page: in the gap between an outcome's commit and its confirmation,
 the engine enforces the band of the new clear while `/v1/markets` still serves the last public
@@ -162,13 +177,26 @@ was shown: one new client id drawn then, as for any order, with the same "wait f
 order's answer" and "outcome unknown" handling, and only in the session that showed it. The
 server's answer then shows as today: "accepted as order …", or "rejected: " with the refusal's
 sentence (`collar` reads the markets again first and adds the edge, `funds` reads the balance
-again and adds the most lots). Changing the side, price or size clears the warning.
+again and adds the most lots). Changing any field of the order form (side, price, size or time
+in force) clears the warning (Codex round 2, finding 2). "Send anyway" reads the form again and
+runs the pre-check again: it sends what the form shows now, and if that now warns otherwise,
+it shows the new warning instead.
 
 **Freshness.** A warning needs fresh data: the band only from a markets read under
 `BALANCE_FRESH_MS` (the page's existing 10 s bound, which the withdrawal form already uses for
 its balance) and the balance only from a balance read under the same bound. Older data gives
 no warning and the order is sent straight away: an old read is no evidence against an order,
 and the server decides. No new timing literal: the bound is the page's named constant.
+
+**Out of date, said in words** (Codex round 2, finding 3). Once the last good markets read is
+older than that bound, the `Reference` line ends "Out of date since 07:01:02 UTC." (the read's
+time); once the last balance read is, the `Available to spend` line and the `Balance freshness`
+line under the balances say "Balances out of date since 07:01:02 UTC.". Whenever the band or the
+balance cannot be used (out of date, not read, or failed), a `Pre-check` line says which:
+"Pre-check not running for prices: an order is sent without it, and the exchange decides."
+("for your balance", "for prices and your balance"). A fresh read clears the marks. A timer
+armed at each render for the next expiry of either read re-renders the panel, so the marks
+appear without a new read or a keystroke.
 
 With no reference the page sends (the server answers `no_reference`, shown as today). A low buy
 or a high sell is sent with its note: the engine accepts it by design.
@@ -189,6 +217,8 @@ Rust, `crates/fbx-api/tests/http.rs` and `crates/fbx-api/tests/reference.rs`:
 | A5 | `the_collars_accepted_prices_are_the_engines_own_edges` (`crates/fbx-core/tests/engine.rs`): for collars of 10%, 3.33%, 0.01%, 100% and 150% and references down to 1 tick, the engine accepts an order at each edge (`Reply::Accepted`) and refuses a tick outside; for the 150% collar `accepted` is none and the engine refuses every sell | first build: `accepted` gave a lowest sell price of 0 for a collar over 100% |
 | A6 | `markets_serves_a_clear_only_once_its_outcome_is_confirmed` (format 2): a feed mid of 100000.00; a buy and a sell at 101000.00 rest; the archive is cut; the seal clears them at 101000.00 and the outcome commits; `/v1/markets` still serves the feed's 100000.00 with its time and its band; the archive mends, the segment is confirmed, and `/v1/markets` serves 101000.00 at the outcome record's time with its band `{111100, 90900}` | the band was the writer's `last_clear`, which moves at commit |
 | A7 | `markets_serves_a_clear_only_once_the_bucket_has_its_outcome` (format 1): the same, with the bucket copy as the gate | as A6 |
+| A9 | `a_restart_serves_the_clear_it_served_before_format_1` / `_format_2`, at a 1-minute seal: clear 1 at 101000.00 is public; under a cut archive a no-trade seal leaves later records out of the bucket; a restart (the cut kept on after the writer starts) serves clear 1; clear 2 at 102000.00 commits under a cut; a restart serves clear 1, and once mended clear 2; 11 minutes later a restart serves the feed | the start seeded only `last_clear` at the journal's head: the feed was served |
+| A10 | `the_starts_read_of_recent_clears_does_not_grow_with_the_journal`: journals with 3 and 300 outcomes older than the window and 3 inside it; `recent_clears` makes 4 traced statements on each | `recent_clears` does not exist |
 | A8 | `every_markets_answer_is_no_store_without_credentials`: an unsigned `GET /v1/markets` answered 200 and, once the writer stops, 503 `stopped`; each carries exactly one `Cache-Control: no-store` | `no-store` was set only for a request with a cookie or a key |
 
 Browser, `check/page_e2e/browser.py` stage `price_hints`, against the real stack (feed mid
@@ -209,11 +239,18 @@ Browser, `check/page_e2e/browser.py` stage `price_hints`, against the real stack
 | P11 | `the_most_lots_keeps_to_the_value_limit_on_both_sides`: with `limits.cost.max` altered to 50 USDT, at 100000.00 the panel says at most 0.0005 BTC for a buy and for a sell; 0.0005 BTC is sent with no warning and 0.0006 BTC warns `value_too_large`'s sentence, each side |
 | P12 | `a_price_outside_the_limits_warns_with_the_range`: with `limits.price` altered to 1000.00 to 200000.00, a buy at 999.99 names the range in the panel and warns with it; 1000.00 does not |
 | P13 | `a_failed_balance_read_stops_no_order`: with `/v1/balance` answering 500, the balance line empties and a sell of 1 BTC is sent with no funds warning (the server refuses `funds`) |
+| P15 | `an_edit_to_time_in_force_clears_the_warning`: a warned sell, then IOC chosen: the warning and "Send anyway" go and nothing is sent; placed again it warns, and "Send anyway" sends `ioc` |
+| P16 | `send_anyway_sends_what_the_form_shows`: a warned sell, then time in force set to IOC with no input event; "Send anyway" sends `ioc` |
+| P17 | `old_reads_are_said_out_of_date`: with `/v1/markets` and `/v1/balance` held off, after `BALANCE_FRESH_MS` the panel and the balances say "out of date since" and the `Pre-check` line says it is not running; a fresh read clears both |
 | P14 | `a_markets_network_error_says_prices_not_current`: with `/v1/markets` aborted, the panel says "Prices not current." and a sell at 89999.99 is sent with no band warning (the server refuses `collar`) |
 
 `lost_places` keeps its "lost place rejected for funds" case: the page now refuses that 0.2 BTC
 buy itself (proved there first, with no request), so the case shows the server's own refusal
 with the page's balance read altered to a larger one (the server is the authority).
+
+`price_hints` cancels every order it rests; it ends by resting again the three buys
+`lost_places` left (95000.00, 94000.00, 93000.00), which the `csrf` stage cancels (the full run
+at 36bf5868 failed there).
 
 `python3 -I check/page_e2e.py order-check` runs the main stack with only the main flow, the
 refusals, the lost places and `price_hints`; the full run (CI) runs them all.
