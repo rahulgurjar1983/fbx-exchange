@@ -16,6 +16,7 @@ use fbx_api::auth::Holdings;
 use fbx_api::http::{App, AppConfig, CsrfKeys, SessionConfig, Startup, TrustedHop};
 use fbx_api::keys::{Fence, FenceHook, FencePoint, Keys, MasterKey, Permissions, Scope};
 use fbx_api::signing::{hex, sign};
+use fbx_api::timers::Timers;
 use fbx_api::{
     BackupSource, Clock, ClockHealth, CustodyError, FixedFeed, ManualClock, Quote, Refusal,
     ServiceConfig, SystemClock,
@@ -461,6 +462,20 @@ async fn fenced_keys(p: &Parts, generation: u128) -> Keys {
     keys
 }
 
+/// The App's cancel-after timers on their own key-store connection, fenced as its keys are.
+async fn fenced_timers(p: &Parts, generation: u128) -> Timers {
+    let epoch: i64 = connect(&p.journal_admin)
+        .await
+        .query_one("SELECT epoch FROM lease WHERE id = 1", &[])
+        .await
+        .expect("the lease")
+        .get(0);
+    Timers::with_fence(
+        connect(&p.identity_admin).await,
+        Fence { generation, epoch },
+    )
+}
+
 /// Serves `writer` with no position source on a test journal, and with a verifier's on a
 /// mainnet journal, the only source its start takes (spec 1o section 1).
 async fn serve_writer<C: Clock + Send + Sync + 'static>(
@@ -538,6 +553,7 @@ async fn serve_writer_with_feed<C: Clock + Send + Sync + 'static>(
         service,
         Startup {
             keys: fenced_keys(&p, fence_generation).await,
+            timers: fenced_timers(&p, fence_generation).await,
             journal: connect(&p.api_journal_url).await,
             config,
             backup,
@@ -1877,6 +1893,7 @@ async fn markets_states_the_acknowledged_position_before_the_first_step() {
                 connect(&p.identity_admin).await,
                 MasterKey::from_bytes([9; 32]),
             ),
+            timers: Timers::new(connect(&p.identity_admin).await),
             journal: connect(&p.journal_url).await,
             config: config(),
             backup: BackupSource::None,
@@ -16822,6 +16839,7 @@ async fn start_with_backup(p: &Parts, writer: Writer, backup: BackupSource) -> R
         },
         Startup {
             keys: fenced_keys(p, generation).await,
+            timers: fenced_timers(p, generation).await,
             journal: connect(&p.api_journal_url).await,
             config: config(),
             backup,
@@ -18031,6 +18049,7 @@ async fn a_request_queue_of_zero_is_refused_at_start() {
         },
         Startup {
             keys: fenced_keys(&p, generation).await,
+            timers: fenced_timers(&p, generation).await,
             journal: connect(&p.api_journal_url).await,
             config: AppConfig {
                 request_queue: 0,
@@ -18539,5 +18558,343 @@ async fn the_archive_walk_runs_at_start_and_again_at_midnight_utc_on_the_service
         first + second,
         u64::try_from(walked).expect("a count"),
         "the midnight walk starts where the first ended: {first} then {second}"
+    );
+}
+
+const CANCEL_AFTER: &str = "/v1/orders/cancel-after";
+
+fn timer_op(id: u128, at: u64) -> Value {
+    json!({"id": format!("{id:032x}"), "at": at})
+}
+
+fn arm_body(timeout_ms: u64, expect: u64, op: u128) -> Value {
+    json!({"timeout_ms": timeout_ms, "expect": expect, "op": timer_op(op, now_millis())})
+}
+
+fn resume_body(expect: u64, op: u128) -> Value {
+    json!({"resume": true, "expect": expect, "op": timer_op(op, now_millis())})
+}
+
+async fn timer_key(s: &Server, account: AccountId) -> Key {
+    let key = trader(s, account).await;
+    assert!(
+        s.keys
+            .set_cancel_after(key.id, account, true)
+            .await
+            .expect("the option is set"),
+        "a trade key takes the cancel_after option"
+    );
+    key
+}
+
+fn millis_of(v: &Value) -> u64 {
+    v.as_u64()
+        .unwrap_or_else(|| panic!("a number of milliseconds, not {v}"))
+}
+
+#[tokio::test]
+async fn cancel_after_arms_rearms_and_disarms_with_a_rising_arm_number() {
+    let s = server().await;
+    let key = timer_key(&s, A).await;
+    let before = now_millis();
+    let (status, v) = s
+        .call(&key, "POST", CANCEL_AFTER, arm_body(30_000, 0, 1))
+        .await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["arm"], 1, "{v}");
+    assert_eq!(v["state"], "armed", "{v}");
+    assert_eq!(v["timeout_ms"], 30_000, "{v}");
+    let deadline = millis_of(&v["deadline"]);
+    assert!(
+        deadline >= before.saturating_add(30_000)
+            && deadline <= now_millis().saturating_add(30_000),
+        "the deadline is the arm's wall time plus the timeout: {v}"
+    );
+    assert_eq!(v["generation"], s.generation, "{v}");
+    let (status, v) = s
+        .call(&key, "POST", CANCEL_AFTER, arm_body(10_000, 1, 2))
+        .await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(
+        (v["arm"].clone(), v["state"].clone()),
+        (json!(2), json!("armed"))
+    );
+    assert_eq!(v["timeout_ms"], 10_000, "{v}");
+    let (status, v) = s.call(&key, "POST", CANCEL_AFTER, arm_body(0, 2, 3)).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["arm"], 3, "{v}");
+    assert_eq!(v["state"], "disarmed", "{v}");
+    assert_eq!(
+        v["deadline"],
+        Value::Null,
+        "a disarmed timer has no deadline: {v}"
+    );
+}
+
+#[tokio::test]
+async fn a_cancel_after_with_a_stale_arm_number_is_refused_arm_stale_with_the_row() {
+    let s = server().await;
+    let key = timer_key(&s, A).await;
+    let (status, v) = s
+        .call(&key, "POST", CANCEL_AFTER, arm_body(30_000, 0, 1))
+        .await;
+    assert_eq!(status, 200, "{v}");
+    for (expect, op) in [(0, 2), (5, 3)] {
+        let (status, v) = s
+            .call(&key, "POST", CANCEL_AFTER, arm_body(20_000, expect, op))
+            .await;
+        assert_eq!(status, 409, "{v}");
+        assert_eq!(v["code"], "arm_stale", "{v}");
+        assert_eq!(
+            v["timer"]["arm"], 1,
+            "the answer carries the row as it is: {v}"
+        );
+        assert_eq!(v["timer"]["state"], "armed", "{v}");
+        assert_eq!(v["timer"]["timeout_ms"], 30_000, "nothing changed: {v}");
+    }
+    let (status, v) = s.call(&key, "POST", CANCEL_AFTER, arm_body(0, 0, 4)).await;
+    assert_eq!(
+        (status, v["code"].clone()),
+        (409, json!("arm_stale")),
+        "{v}"
+    );
+}
+
+#[tokio::test]
+async fn a_repeated_cancel_after_op_returns_its_first_answer_and_another_body_conflicts() {
+    let s = server().await;
+    let key = timer_key(&s, A).await;
+    let first = arm_body(30_000, 0, 7);
+    let (status, answer) = s.call(&key, "POST", CANCEL_AFTER, first.clone()).await;
+    assert_eq!(status, 200, "{answer}");
+    let (status, again) = s.call(&key, "POST", CANCEL_AFTER, first.clone()).await;
+    assert_eq!(status, 200, "{again}");
+    for field in ["arm", "state", "deadline", "timeout_ms"] {
+        assert_eq!(
+            again[field], answer[field],
+            "a repeat is the first answer: {again}"
+        );
+    }
+    let mut other = first.clone();
+    other["timeout_ms"] = json!(40_000);
+    let (status, v) = s.call(&key, "POST", CANCEL_AFTER, other).await;
+    assert_eq!(
+        (status, v["code"].clone()),
+        (409, json!("op_conflict")),
+        "{v}"
+    );
+    let (status, v) = s
+        .call(&key, "POST", CANCEL_AFTER, arm_body(20_000, 1, 8))
+        .await;
+    assert_eq!((status, v["arm"].clone()), (200, json!(2)), "{v}");
+    let (status, late) = s.call(&key, "POST", CANCEL_AFTER, first).await;
+    assert_eq!(status, 200, "{late}");
+    assert_eq!(
+        (late["arm"].clone(), late["deadline"].clone()),
+        (answer["arm"].clone(), answer["deadline"].clone()),
+        "a lost answer is read again after a later change: {late}"
+    );
+}
+
+#[tokio::test]
+async fn a_cancel_after_op_older_than_the_window_or_ahead_of_signing_is_refused_op_expired() {
+    let s = server().await;
+    let key = timer_key(&s, A).await;
+    let window = u64::try_from(fbx_budget::OP_WINDOW.as_millis()).expect("ms");
+    let ahead = u64::try_from(fbx_budget::SIGNED_REQUEST_WINDOW.as_millis()).expect("ms");
+    for at in [
+        now_millis().saturating_sub(window).saturating_sub(60_000),
+        now_millis().saturating_add(ahead).saturating_add(60_000),
+    ] {
+        let body = json!({"timeout_ms": 30_000, "expect": 0, "op": timer_op(9, at)});
+        let (status, v) = s.call(&key, "POST", CANCEL_AFTER, body).await;
+        assert_eq!(
+            (status, v["code"].clone()),
+            (400, json!("op_expired")),
+            "{v}"
+        );
+    }
+    let (status, v) = s
+        .call(&key, "POST", CANCEL_AFTER, arm_body(30_000, 0, 9))
+        .await;
+    assert_eq!(
+        (status, v["arm"].clone()),
+        (200, json!(1)),
+        "the refusals changed nothing: {v}"
+    );
+}
+
+#[tokio::test]
+async fn the_seventeenth_cancel_after_op_evicts_the_oldest() {
+    let s = server().await;
+    let key = timer_key(&s, A).await;
+    let kept = u64::try_from(fbx_budget::TIMER_OPS_KEPT).expect("a count");
+    let mut bodies = Vec::new();
+    for n in 0..=kept {
+        let body = arm_body(30_000, n, u128::from(n).saturating_add(100));
+        let (status, v) = s.call(&key, "POST", CANCEL_AFTER, body.clone()).await;
+        assert_eq!((status, v["arm"].clone()), (200, json!(n + 1)), "{v}");
+        bodies.push(body);
+    }
+    let (status, v) = s.call(&key, "POST", CANCEL_AFTER, bodies[1].clone()).await;
+    assert_eq!(
+        (status, v["arm"].clone()),
+        (200, json!(2)),
+        "the second op is still one of the last {kept}: {v}"
+    );
+    let (status, v) = s.call(&key, "POST", CANCEL_AFTER, bodies[0].clone()).await;
+    assert_eq!(
+        (status, v["code"].clone()),
+        (409, json!("arm_stale")),
+        "the oldest op was evicted, so its repeat is a new change its arm number refuses: {v}"
+    );
+}
+
+#[tokio::test]
+async fn cancel_after_bounds_are_named_and_a_timeout_outside_them_is_refused_as_range() {
+    let s = server().await;
+    let key = timer_key(&s, A).await;
+    let min = u64::try_from(fbx_budget::CANCEL_AFTER_MIN.as_millis()).expect("ms");
+    let max = u64::try_from(fbx_budget::CANCEL_AFTER_MAX.as_millis()).expect("ms");
+    assert_eq!((min, max), (5_000, 600_000), "plan 1zl section 7.1");
+    for (n, timeout) in [min - 1, max + 1].into_iter().enumerate() {
+        let op = u128::try_from(n).expect("small").saturating_add(1);
+        let (status, v) = s
+            .call(&key, "POST", CANCEL_AFTER, arm_body(timeout, 0, op))
+            .await;
+        assert_eq!(
+            (status, v["code"].clone()),
+            (400, json!("range")),
+            "{timeout}: {v}"
+        );
+    }
+    let (status, v) = s
+        .call(&key, "POST", CANCEL_AFTER, arm_body(min, 0, 3))
+        .await;
+    assert_eq!((status, v["arm"].clone()), (200, json!(1)), "{v}");
+    let (status, v) = s
+        .call(&key, "POST", CANCEL_AFTER, arm_body(max, 1, 4))
+        .await;
+    assert_eq!((status, v["arm"].clone()), (200, json!(2)), "{v}");
+}
+
+#[tokio::test]
+async fn a_key_without_the_cancel_after_option_or_a_read_key_cannot_arm_or_disarm() {
+    let s = server().await;
+    let armer = timer_key(&s, A).await;
+    let plain = s.key(A, Scope::Trade, &[]).await;
+    let read = s.key(A, Scope::Read, &[]).await;
+    assert!(
+        s.keys.set_cancel_after(read.id, A, true).await.is_err(),
+        "only a trade key carries the option"
+    );
+    let (status, v) = s
+        .call(&armer, "POST", CANCEL_AFTER, arm_body(30_000, 0, 1))
+        .await;
+    assert_eq!(status, 200, "{v}");
+    for (who, key) in [
+        ("a trade key without the option", &plain),
+        ("a read key", &read),
+    ] {
+        for (n, body) in [arm_body(30_000, 1, 2), arm_body(0, 1, 3)]
+            .into_iter()
+            .enumerate()
+        {
+            let (status, v) = s.call(key, "POST", CANCEL_AFTER, body).await;
+            assert_eq!(
+                (status, v["code"].clone()),
+                (403, json!("scope")),
+                "{who} {n}: {v}"
+            );
+        }
+    }
+    let (status, v) = s
+        .call(&armer, "POST", CANCEL_AFTER, arm_body(0, 1, 4))
+        .await;
+    assert_eq!(
+        (status, v["state"].clone()),
+        (200, json!("disarmed")),
+        "the refused calls changed nothing: {v}"
+    );
+}
+
+#[tokio::test]
+async fn an_accounts_signed_in_session_arms_and_disarms_its_timer() {
+    let sessions: Sessions = Arc::default();
+    sessions.lock().expect("sessions").insert(
+        "ory_kratos_session=s1".to_owned(),
+        kratos_session("sess-1", IDENTITY_X, "aal2", true, true),
+    );
+    let s = session_server(&sessions, None).await;
+    let write = [
+        ("x-csrf-token", csrf_for(&CSRF_KEY, "sess-1")),
+        ("origin", ORIGIN.to_owned()),
+    ];
+    let (status, v, _) = s
+        .with_cookie(
+            "ory_kratos_session=s1",
+            "GET",
+            "/v1/session",
+            &[],
+            &Value::Null,
+        )
+        .await;
+    assert_eq!(status, 200, "{v}");
+    let (status, v, _) = s
+        .with_cookie(
+            "ory_kratos_session=s1",
+            "POST",
+            CANCEL_AFTER,
+            &write,
+            &arm_body(30_000, 0, 1),
+        )
+        .await;
+    assert_eq!((status, v["state"].clone()), (200, json!("armed")), "{v}");
+    let (status, v, _) = s
+        .with_cookie(
+            "ory_kratos_session=s1",
+            "POST",
+            CANCEL_AFTER,
+            &write,
+            &arm_body(0, 1, 2),
+        )
+        .await;
+    assert_eq!(
+        (status, v["state"].clone()),
+        (200, json!("disarmed")),
+        "{v}"
+    );
+}
+
+#[tokio::test]
+async fn an_arm_is_refused_clock_while_wall_time_is_untrusted_and_a_disarm_is_not() {
+    let clock = Arc::new(ManualClock::new(now_micros(), HEALTHY));
+    let s = serve_on(parts().await, Arc::clone(&clock)).await;
+    let key = ticking(&clock, timer_key(&s, A)).await;
+    let (status, v) = ticking(
+        &clock,
+        s.call(&key, "POST", CANCEL_AFTER, arm_body(30_000, 0, 1)),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+    clock.set_health(ClockHealth {
+        synced: false,
+        ..HEALTHY
+    });
+    let (status, v) = s
+        .call(&key, "POST", CANCEL_AFTER, arm_body(30_000, 1, 2))
+        .await;
+    assert_eq!((status, v["code"].clone()), (503, json!("clock")), "{v}");
+    let (status, v) = s.call(&key, "POST", CANCEL_AFTER, arm_body(0, 1, 3)).await;
+    assert_eq!(
+        (status, v["state"].clone()),
+        (200, json!("disarmed")),
+        "{v}"
+    );
+    let (status, v) = s.call(&key, "POST", CANCEL_AFTER, resume_body(2, 4)).await;
+    assert_eq!(
+        (status, v["code"].clone()),
+        (409, json!("not_held")),
+        "a resume takes only a held timer: {v}"
     );
 }
