@@ -9,7 +9,7 @@ use fbx_journal::{
     Asset, Body, Chain, Custody, CustodyBalance, Generation, OperatorKey, Rail, Record,
     RecordFormat, Segment, UtcMicros,
 };
-use fbx_test_db::{Dropped, advance_lease_clock};
+use fbx_test_db::{Dropped, advance_lease_clock, freeze_lease_clock, hold_lease_clock};
 use rand::Rng;
 use serde_json::json;
 use tokio_postgres::{Client, NoTls};
@@ -761,6 +761,43 @@ async fn a_release_after_its_lease_lapsed_is_fenced_and_changes_nothing() {
     assert_ne!(after.2, "-infinity");
     let b = writer(&db, "b", MAX_LEASE).await;
     assert_eq!(b.epoch(), epoch + 1);
+}
+
+#[tokio::test]
+async fn a_held_or_frozen_lease_clock_only_moves_forward() {
+    let db = fresh().await;
+    let _a = writer(&db, "a", MAX_LEASE).await;
+    let admin = connect(&db.admin_url).await;
+    let read = "SELECT (extract(epoch FROM public.fbx_now()) * 1000000)::bigint";
+    let expiry = micros(
+        &admin
+            .query_one(
+                "SELECT (extract(epoch FROM expires_at) * 1000000)::bigint FROM lease WHERE id = 1",
+                &[],
+            )
+            .await
+            .expect("the lease expiry"),
+    );
+    hold_lease_clock(&db.admin_url).await;
+    let held = micros(&admin.query_one(read, &[]).await.expect("the held clock"));
+    assert_eq!(held, expiry - 1_000, "held a millisecond inside the lease");
+    advance_lease_clock(&db.admin_url, Duration::from_millis(1)).await;
+    let moved = micros(&admin.query_one(read, &[]).await.expect("the moved clock"));
+    assert_eq!(
+        moved,
+        held + 1_000,
+        "one step on from the held time, not back to the real clock"
+    );
+    freeze_lease_clock(&db.admin_url).await;
+    let frozen = micros(&admin.query_one(read, &[]).await.expect("the frozen clock"));
+    assert_eq!(frozen, moved, "a freeze keeps the time it finds");
+    advance_lease_clock(&db.admin_url, Duration::from_millis(5)).await;
+    let later = micros(&admin.query_one(read, &[]).await.expect("the stepped clock"));
+    assert_eq!(
+        later,
+        frozen + 5_000,
+        "a frozen clock moves by its steps only"
+    );
 }
 
 #[tokio::test]
