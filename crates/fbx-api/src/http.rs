@@ -2915,16 +2915,26 @@ impl Lapses {
     }
 }
 
-/// Moves one due timer to `lapsing` and holds its account in the writer. `Ok(None)` if a
-/// change won the compare-and-set; `Err(true)` once the writer or the fence is gone.
+/// Moves one due timer to `lapsing` and holds its account in the writer. The account is held
+/// at the due arm before the compare-and-set, so no place or modify is taken while it commits
+/// or while the key store fails it; a change that wins the compare-and-set has a newer arm, and
+/// the task releases that hold with it. `Ok(None)` if a change won; `Err(false)` on a key-store
+/// error, the hold kept; `Err(true)` once the writer or the fence is gone.
 async fn lapse_one(state: &AppState, account: AccountId, arm: u64) -> Result<Option<u64>, bool> {
+    state.hold(account, arm).await.map_err(|_f| true)?;
     let head = state.journal_head().await.map_err(|_f| true)?;
     match state.timers.lapse(account, arm, head).await {
         Ok(Some(timer)) => {
             state.hold(account, timer.arm).await.map_err(|_f| true)?;
             Ok(Some(timer.arm))
         }
-        Ok(None) => Ok(None),
+        Ok(None) => {
+            state
+                .release_hold(account, arm.saturating_add(1))
+                .await
+                .map_err(|_f| true)?;
+            Ok(None)
+        }
         Err(TimerError::Stopped) => Err(true),
         Err(_) => Err(false),
     }
@@ -2935,7 +2945,9 @@ async fn lapse_one(state: &AppState, account: AccountId, arm: u64) -> Result<Opt
 /// due timer to `lapsing` and holds its account, then submits waiting cancel-alls, at most
 /// `LAPSES_PER_SECOND` in a second; each answer, once acknowledged, moves the timer to `held`,
 /// and a refused one is sent again after `TIMER_RETRY`. A lapse the key store fails stays
-/// watched, due, and is tried again after `TIMER_RETRY`.
+/// watched, due, and is tried again after `TIMER_RETRY`; its account stays held at the due arm,
+/// and its first failure sends one cancel-all-and-hold at that arm, so its orders do not rest
+/// while the store is down.
 async fn lapse_timers<C: Clock + 'static>(
     state: Arc<AppState>,
     clock: Arc<C>,
@@ -2977,6 +2989,12 @@ async fn lapse_timers<C: Clock + 'static>(
                 Ok(None) => {}
                 Err(true) => return,
                 Err(false) => {
+                    if watched.retry == Duration::ZERO {
+                        let state = Arc::clone(&state);
+                        tokio::spawn(async move {
+                            let _ = state.cancel_all_hold(account, watched.arm).await;
+                        });
+                    }
                     lapses.watched.insert(
                         account,
                         Watched {
@@ -6811,22 +6829,26 @@ async fn cancel_after(
             "the clock cannot be trusted, so no timer is armed",
         ));
     }
-    let changed = match tokio::time::timeout(
-        st.config.lookup_bound,
-        st.timers
-            .change(account, who, ask.change, ask.expect, ask.op, now),
-    )
-    .await
-    {
-        Ok(Ok(changed)) => changed,
-        Ok(Err(e)) => return st.error(timer_error(&e)),
-        Err(_elapsed) => return st.error(ApiError::unavailable("the key store is unavailable")),
+    let committing = Arc::clone(&st);
+    let change = tokio::spawn(async move {
+        let changed = committing
+            .timers
+            .change(account, who, ask.change, ask.expect, ask.op, now)
+            .await;
+        if let Ok(Changed::New { timer, .. } | Changed::Repeat { timer, .. }) = &changed {
+            let _ = committing.timer_events.send(*timer);
+        }
+        changed
+    });
+    let changed = match tokio::time::timeout(st.config.lookup_bound, change).await {
+        Ok(Ok(Ok(changed))) => changed,
+        Ok(Ok(Err(e))) => return st.error(timer_error(&e)),
+        Ok(Err(_)) | Err(_) => {
+            return st.error(ApiError::unavailable("the key store is unavailable"));
+        }
     };
     let (answer, release) = match changed {
-        Changed::New { timer, released } => {
-            let _ = st.timer_events.send(timer);
-            (timer.json(), released.then_some(timer.arm))
-        }
+        Changed::New { timer, released } => (timer.json(), released.then_some(timer.arm)),
         Changed::Repeat { answer, timer } => (answer, (!timer.state.bars()).then_some(timer.arm)),
     };
     if let Some(arm) = release

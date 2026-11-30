@@ -453,7 +453,8 @@ impl Timers {
     /// Moves the account's timer from `armed` at `arm` to `lapsing`, by compare-and-set
     /// (plan 1zl section 7.1, "The rule", items 1 and 2): the arm number rises and becomes the
     /// lapse's id, and `head` is kept as the fence the recovery reads the journal from. `None`
-    /// if a change committed first, so the lapse lost.
+    /// if a change committed first, so the lapse lost. A timer already `lapsing` for this lapse,
+    /// as after a commit whose answer was lost, is returned as it is.
     ///
     /// # Errors
     ///
@@ -468,13 +469,17 @@ impl Timers {
         let mut client = self.client.lock().await;
         let tx = client.transaction().await?;
         let before = Self::locked(&tx, account).await?;
+        let lapse = arm
+            .checked_add(1)
+            .ok_or_else(|| TimerError::Other("the arm number is at its end".into()))?;
+        if before.state == TimerState::Lapsing && before.lapse == Some(lapse) {
+            self.finish(tx).await?;
+            return Ok(Some(before));
+        }
         if before.state != TimerState::Armed || before.arm != arm {
             self.finish(tx).await?;
             return Ok(None);
         }
-        let lapse = arm
-            .checked_add(1)
-            .ok_or_else(|| TimerError::Other("the arm number is at its end".into()))?;
         let generation = head.generation().get().to_be_bytes();
         let seq = bigint(head.seq())?;
         tx.execute(
