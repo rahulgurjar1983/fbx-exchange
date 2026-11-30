@@ -162,19 +162,27 @@ orders, since orders do not record their key.
 (`replay.rs:19-24`). The engine's `cancel_all` reads only its own live orders
 (`crates/fbx-core/src/engine.rs:756-780`). Replay needs no timer logic and no outside state.
 
-**The hold, in the writer.** `Writer::handle` gains a per-account in-memory hold. Request
-`CancelAllHold(account)` runs the cancel-all and sets the hold in one serialized step; `Hold`
-sets it alone; `Release` clears it. While held, `Writer::handle` refuses the account's places and
-modifies before the engine, with a new `Reason::Held` (409 `held`); cancels pass. The placement
-matters: an engine rejection is journaled (`order_rejected`, `crates/fbx-server/src/book.rs:1993`;
-`request_refused` for a modify), but a refusal in `Writer::handle` before the transaction
-"changes nothing", as the ledger-prefix refusal does (`crates/fbx-server/src/writer.rs:496-519`,
-`WriterError::refused_as`, `error.rs:75`). So the hold writes no record and needs no format change.
-A replacement queued on a sealed order cannot escape: later queued requests follow the new id
-(`engine.rs:1040-1046`).
+**The deadline, in the writer (overseer ruling, 2026-12-01).** The writer enforces each deadline
+itself. The service (`crates/fbx-api/src/service.rs`), the one serialized step that owns the
+`Writer`, keeps an in-memory, unjournaled deadline table: account -> (arm, deadline on the wall
+clock, deadline on the monotonic clock, fired, cancelled). The API sends it an arm or a disarm
+after the key store commits the change and before it answers. A strictly newer arm replaces the
+entry; a disarm with a strictly newer number leaves a disarmed entry at that number, so a late
+older arm cannot come back; older or equal numbers are ignored. At every writer step whose
+reading is past an entry's deadline (the rule in "Clock"), the entry is fired: from then on the
+account's places and modifies are refused 409 `held` before the engine, as the ledger-prefix
+refusal is (`Refusal::Typed(Reason::Held)`; nothing is written), and at the first service step
+(`Service::step`, every `TICK`) its cancel-all is sent through `Service::handle` as a client's
+is, at most `LAPSES_PER_SECOND` in a `LAPSE_WINDOW`; one refused for a records outage or a seal
+catch-up is sent again at a later step, any other refusal ends it. Cancels pass. A newer arm or a
+disarm ends the hold. The only record is the ordinary `cancel_all`; replay needs nothing of the
+timer.
 
-**Invariant.** From the moment the writer takes the cancel-all-and-hold until a new arm or a
-resume is committed in the key store, no place or modify of that account can be accepted.
+**Invariant.** No place or modify is accepted for an account at a writer step whose clock is at
+or past its deadline, and its resting orders are cancelled at the first such step (later only
+while a records outage or the per-second bound refuses the cancel-all). A lost arm message leaves
+the writer with the older, earlier deadline, and a lost disarm fires the timer: both fail closed;
+resending the same `op` sends the message again.
 
 **Store.** Migration `V10__cancel_after.sql`: `cancel_after (account PK, arm, state, deadline,
 timeout_ms, epoch, lapse, fence_position, cancel_position)`, `cancel_after_op` and
@@ -195,9 +203,9 @@ edit.
 
 | Case | Answer |
 | --- | --- |
-| `n` in range, `expect` = arm | 200 `{arm: a+1, state: "armed", deadline}`; from `held`, after the writer's `Release` |
+| `n` in range, `expect` = arm | 200 `{arm: a+1, state: "armed", deadline}`, once the writer has the arm |
 | `n` = 0, `expect` = arm | 200 `{arm: a+1, state: "disarmed"}`; refused 409 `held` from `lapsing` or `held` |
-| `resume`, state `held` | 200 `disarmed`, after `Release` |
+| `resume`, state `held` | 200 `disarmed`, once the writer has it |
 | a known `op`, same body | its first answer; another body 409 `op_conflict` |
 | `expect` ≠ arm | 409 `arm_stale` with the row, or `timer_lapsed` with the lapse |
 | no option, or a `read` key | 403 `scope` |
@@ -209,49 +217,45 @@ be re-read after a later change; `op` timing follows 7.2.
 
 **The rule.**
 
-1. Due, the timer task moves `armed` to `lapsing` by compare-and-set on arm and epoch, recording a
-   lapse id and the journal head as `fence_position`. The API then refuses that account's places
-   and modifies. The task sends `Hold` at the due arm before the compare-and-set, so
-   no place or modify is taken while it commits; a change that wins it has a newer arm, and the
-   task releases its hold with that arm. A key-store error leaves the row `armed`, the account
-   held, and the timer due: the first failure also submits one `CancelAllHold` at the due arm,
-   so no order rests while the store is down, and the task tries the compare-and-set again every
-   `TIMER_RETRY` until the store answers. A retry that finds the row already `lapsing` for this
-   lapse (a commit whose answer was lost) takes it up. An arm that commits after its answer ran
-   out is still watched: the store change runs in its own task, which tells the timer task.
-2. A re-arm committed first wins; a lapse committed first wins, and the re-arm gets `timer_lapsed`.
-3. The task submits `CancelAllHold`, resending until taken, then records its position and `held`.
-4. Recovery from `lapsing`: read the account's entries from `fence_position` (`HISTORY_SQL`,
-   `http.rs:42`). The last `cancel_all` there is adopted, then `Hold` is sent; with none, or with
-   an `order_accepted` or `order_replaced` after it, `CancelAllHold` is submitted.
-5. New places are refused by the API from the fence on; one already in flight can be accepted
-   before the hold. Hence the condition in rule 4: an adopted cancel-all with nothing accepted
-   after it has the same effect, whoever sent it. Until format 3 journals an origin, the journal
-   cannot tell a timer cancel from a client's; `cancel_after_event` is the timer's audit.
+1. The writer decides a lapse (above). The key store is only its display: the timer task records
+   it there for `GET`, the key list and the client's next `expect`. It is not on the safety path
+   and may lag.
+2. The writer reports each fired entry (account, arm, journal head) and each taken cancel-all
+   (account, arm, position) to the timer task, in step order. The task keeps at most one pending
+   record per account (a newer arm replaces an older one) and makes one key-store call at a
+   time, each bounded by the lookup bound: `armed` at that arm to `lapsing` (compare-and-set; the
+   arm number rises to the lapse id, the head is the fence), then `lapsing` to `held` with the
+   cancel's position. A store error tries that record again after `TIMER_RETRY`; a lost
+   compare-and-set (a newer change committed) or a typed refusal ends it. No other task is
+   spawned per lapse.
+3. A change the key store commits first wins in the store; the writer follows the arm numbers.
+   A re-arm whose message reaches the writer after the old deadline fired finds the account's
+   orders already cancelled and lifts the hold; a re-arm after the store recorded the lapse gets
+   `timer_lapsed`, as before.
 
-A crash between the journal commit and the store update can journal one redundant cancel-all. An
+A restart can journal one redundant cancel-all (a fired entry whose record was not yet made). An
 empty one still writes a `cancel_all` record with empty lists (`book.rs:1876-1891`), and changed
-balances only (`book.rs:1093`). It cancels nothing and replays as recorded: harmless. Drop copy
-shows `cause` once the event table names the position.
+balances only (`book.rs:1093`). It cancels nothing and replays as recorded: harmless. Until format
+3 journals an origin, the journal cannot tell a timer cancel from a client's; `cancel_after_event`
+is the timer's audit.
 
-**Clock.** The trusted wall clock is the authority for the deadline; the monotonic clock is a
-second witness, since it is only promised never to go back (`crates/fbx-api/src/clock.rs:44-45`),
-not to count a suspend. A timer fires when either says its deadline has passed. If the two drift
-apart by more than `TIMER_WITNESS_BOUND` (proposed 1,000 ms) since the arm, as after a suspend or
-a step, every armed timer fires. While wall time is untrusted (`clock.rs:19-24`) arms are refused
-and timers fire at their monotonic deadline; a fault does not fire them.
+**Clock.** The service's readings are the clock. An entry fires when its monotonic deadline has
+passed, or, while the wall clock is trusted, when its wall deadline has passed or the two clocks
+have drifted apart by more than `TIMER_WITNESS_BOUND` (proposed 1,000 ms) since the arm, as after
+a suspend or a step. While wall time is untrusted (`clock.rs:19-24`) arms are refused and entries
+fire at their monotonic deadline; a fault does not fire them. The API sends both deadlines, from
+one reading taken before the store commit, so both are at or before the store's.
 
-**Leadership.** The timer task runs only while the process holds the writer lease, and stops
-when the writer stops. A standby never fires. Key-store writes are fenced by the generation and
-epoch the successor stores at start (`fenced_keys`, `main.rs:1534-1545`; `keys.rs:493-510`),
-and every transaction checks that row (`keys.rs:513-529`). The gap Codex names: between losing
-the lease and the successor's advance, a deposed process passes that fence. It can then only move
-rows to `lapsing` (safe; the successor recovers them). Every hold, cancel and release needs the
-writer and so the live journal lease. A successor advances the fence, then runs the restart rule
-before admitting those accounts: every `lapsing` row is recovered (rule 4); every `held` row gets
-`Hold`; every armed deadline at or before now plus `TIMER_RESTART_MARGIN` (proposed 1,000 ms)
-fires. After a `region_loss_recovery` (`http.rs:1978-1982`) every armed row fires. No request from
-before a restart can be in flight after it.
+**Leadership.** Only the process that holds the writer lease has a service, so a standby never
+fires. At a start, before the run loop and so before any order is taken, every timer that is not
+disarmed is read from the key store into the table; if the store cannot be read the start waits
+or fails, it never serves. An `armed` row whose wall deadline is at or before now plus
+`TIMER_RESTART_MARGIN` (proposed 1,000 ms), every one while the wall clock is untrusted, and every
+one after a `region_loss_recovery` (`http.rs`) is loaded fired; a `lapsing` row is loaded fired
+and its cancel-all is sent again; a `held` row is loaded fired and cancelled. Key-store writes
+are fenced by the generation and epoch the successor stores at start (`keys.rs`), so a deposed
+process's changes and records fail; its cancel-alls need the journal lease. No request from before
+a restart can be in flight after it.
 
 **Named gap, tied to PR #249 (standby mode).** "A standby never fires" has no runtime check in
 X2: no standby exists on main. Today it holds by construction: the timer task is spawned only in
@@ -263,28 +267,28 @@ takes the lease.
 
 **Outage.** In a records outage every request, cancels included, is refused
 (`crates/fbx-api/src/service.rs:1166-1168`) and seals are skipped (`001-api-and-accounts.md:483-487`).
-A due lapse stays `lapsing`, places refused. Still able to fill: a batch sealed before the outage,
-and orders the first seal after it takes, if it beats the lapse. A row `lapsing` 5 s alarms; no
-operator action reopens places before the cancel is taken.
+A fired account's places are refused `held` (or for the outage); its cancel-all is sent at the
+first step after the outage. Still able to fill: a batch sealed before the outage, and orders the
+first seal after it takes, if it beats the cancel-all. A key-store outage changes nothing on the
+safety path: the writer fires and cancels without it; only the display lags.
 
-**Capacity.** No cap on armed accounts: one row per account. `LAPSES_PER_SECOND` 32 (proposed).
-A lapse is a request, never part of `step()`, so `TICK` and `WEDGED` (`lib.rs:49-51`) are
-untouched, and a due seal waits for at most `REQUESTS_PER_TURN` = 1 request (`lib.rs:58-60`). The
-cancel lane (7.6) alternates with the main lane; it is built with X7, not X2 (overseer, 2026-11-30).
-Until X7, a burst of lapses relies on `LAPSES_PER_SECOND` alone: each cancel-all waits in the one
-queue behind up to `REQUEST_QUEUE` requests, and its account is already held, so only the cancel is
-late. A waiting lapse's account is already `lapsing`,
-so only the cancel is late: by at most `ceil(N / 32)` s for `N` accounts due together, 32 s for
-1,000. Lapses queued over 1 s raise the lapse alarm.
+**Capacity.** No cap on armed accounts: one table entry and one row per account. Each service
+step compares every entry's deadlines and sends at most `LAPSES_PER_SECOND` 32 (proposed) cancel-alls in a `LAPSE_WINDOW`, each with its own
+seal check, so a due seal is never behind a burst. The timer task holds at most one record per
+account and one store call. The cancel lane (7.6) is built with X7, not X2 (overseer,
+2026-11-30). A waiting lapse's account is already refused places, so only the cancel is late: by
+at most `ceil(N / 32)` s for `N` accounts due together, 32 s for 1,000.
 
 **Checks, red first** (real exchange, test clock): a stopped heartbeat gives one `cancel_all` and
-a hold; a place paused between the API check and the writer past the lapse is refused `held`; a
-crash after the journal commit before the store update adopts the cancel-all, and one before the
-commit submits it; a suspend and a wall step each fire armed timers; lease loss with timers armed
-and `lapsing`, then succession, re-asserts holds before any place and the old process journals
-nothing; a key without the option cannot arm or disarm; a stale `expect` gets `arm_stale`; a burst
-of `LAPSES_PER_SECOND` + 8 lapses keeps every seal on time and holds the waiting accounts (the bound
-alone; 1,000 lapses and the cancel lane are X7's load test); two lapses replay equal to the live run.
+a hold; a place past the API check when the deadline passes is refused `held` with no timer task
+step; a deadline passes with the key store down: held and cancelled; an arm lost and a disarm lost
+each fire at the older deadline; arms reaching the writer out of order keep the newest; a stale
+record and a superseded lapse end in the task, and a later lapse is recorded; a restart with armed
+timers and a slow store serves only after loading them; 1,000 armed accounts lapse with the live
+task count bounded; a suspend and a wall step each fire armed timers; lease loss with timers armed
+and `lapsing`, then succession, holds before any place and the old process journals nothing; a
+key without the option cannot arm or disarm; a stale `expect` gets `arm_stale`; a burst of
+`LAPSES_PER_SECOND` + 8 lapses keeps every seal on time and holds the waiting accounts.
 
 ### 7.2 X3: mass cancel without a format change
 
@@ -526,3 +530,16 @@ named and ignores an older hold or cancel-all-and-hold, so a late emergency canc
 account a change has freed. Every committed change that leaves the timer unheld releases the
 writer's hold with its arm, inside the change's own task, so a disarm after a failed lapse and a
 resume whose answer timed out both free the account.
+
+## X2 build review, Codex round 3 and the overseer's ruling
+
+`x2-codex3.txt`, five findings, all races between the asynchronous timer task, the key store and
+the writer's hold: a place already queued at the deadline was taken before the `Hold`; stale lapse
+work after a re-arm; stale cancel submissions retried forever and could starve current lapses;
+`mark_held` tasks unbounded under a store stall; a delayed old change notification replaced the
+current watch. Ruling (2026-12-01): the writer enforces the deadline itself (7.1, "The deadline,
+in the writer"). Each finding has no place left to happen: the place is checked against the
+deadline in the writer's own step; the task only records, one record per account, one call at a
+time, and a superseded record ends; arm messages are ordered by arm number in the writer. Removed:
+the writer's `Hold`/`Release`/`CancelAllHold` requests and their watermark, the emergency cancel
+and its resends, the per-lapse tasks, the lapse adoption scan at restart, and `TIMER_POLL`.
