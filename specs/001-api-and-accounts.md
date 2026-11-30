@@ -402,7 +402,7 @@ key, or an AAL2 session (whose writes carry `X-CSRF-Token`, Identity item 4).
 | `DELETE /v1/orders/{id}` | trade | built | `{}` → `{reply, order}` with `reply` `cancelled` or `queued` |
 | `DELETE /v1/orders` | trade | built | `{}` → `{cancelled: [...], queued: [...]}` |
 | `POST /v1/faucet` | trade | built | → `{reply: "done"}`; outside production only (local and certification; rule 16); opens the account first if it is not open |
-| `POST /v1/keys`, `GET /v1/keys`, `DELETE /v1/keys/{id}` | AAL2 session | this part builds | create (`{scope, ranges}` → `{id, secret}`, once; in production 403 `environment`), list (`{keys: [{id, scope, ranges, state, addresses}]}`, `addresses` the remembered addresses, `[]` for a key with ranges), revoke (→ `{done: true}`); `POST /v1/keys/{id}/confirm` for a suspended key (→ `{done: true}`; any other state 409 `state`); and `DELETE /v1/keys/{id}/addresses` clearing the remembered addresses (→ `{done: true}`) |
+| `POST /v1/keys`, `GET /v1/keys`, `DELETE /v1/keys/{id}` | AAL2 session | this part builds | create (`{scope, ranges, cancel_after?}` → `{id, secret}`, once; in production 403 `environment`), list (`{keys: [{id, scope, ranges, state, addresses, cancel_after}]}`, `addresses` the remembered addresses, `[]` for a key with ranges), revoke (→ `{done: true}`); `POST /v1/keys/{id}/confirm` for a suspended key (→ `{done: true}`; any other state 409 `state`); `DELETE /v1/keys/{id}/addresses` clearing the remembered addresses (→ `{done: true}`); and `PUT /v1/keys/{id}/cancel-after` `{cancel_after}` giving or taking the item 6 option (→ `{id, cancel_after}`) |
 | `/auth/…` | as the table above | this part builds | Kratos, its logout flow included |
 
 `reply` is one of `accepted`, `cancelled`, `modified`, `replaced`, `queued`, `done`. A rejected
@@ -474,6 +474,10 @@ section 9). `side` is `buy` or `sell`, `tif` is `gtc` or `ioc`. Every answer als
    places and modifies are refused 409 `held` and one ordinary `cancel_all` is journaled; the
    account stays held until a new arm or `resume` (409 `not_held` if it is not held); a disarm
    of a held timer is 409 `held`. A key without the option, or a read key, is 403 `scope`.
+   The option is off by default; it is given at create (`cancel_after: true`) or by `PUT
+   /v1/keys/{id}/cancel-after`, for any key that is not revoked, a production key included;
+   giving it to a key without trade is 400 `permissions`, and a key of another account is 404
+   `not_found`.
 
 ## The writer's new operations
 

@@ -187,6 +187,10 @@ at)`. States: `armed`, `disarmed`, `lapsing`, `held`. Writes pass the key-store 
 may call it. The option is off by default, only a `trade` key can
 carry it, and it is a key-store column outside the journaled permissions that `matches_journal`
 compares (`keys.rs:409-430`). To stop another key disarming a bot, do not give it the option.
+The page and the API give it at create (`POST /v1/keys` with `cancel_after: true`) and take or
+give it on an existing key (`PUT /v1/keys/{id}/cancel-after {"cancel_after": b}`, AAL2 session);
+`GET /v1/keys` lists it. A production key's create form is unchanged; it gets the option by that
+edit.
 `CANCEL_AFTER_MIN` 5,000 ms, `CANCEL_AFTER_MAX` 600,000 ms (proposed). The row commits first.
 
 | Case | Answer |
@@ -207,7 +211,8 @@ be re-read after a later change; `op` timing follows 7.2.
 
 1. Due, the timer task moves `armed` to `lapsing` by compare-and-set on arm and epoch, recording a
    lapse id and the journal head as `fence_position`. The API then refuses that account's places
-   and modifies.
+   and modifies. A key-store error leaves the row `armed` and the timer due: the task tries the
+   compare-and-set again every `TIMER_RETRY` until the store answers, and never drops it.
 2. A re-arm committed first wins; a lapse committed first wins, and the re-arm gets `timer_lapsed`.
 3. The task submits `CancelAllHold`, resending until taken, then records its position and `held`.
 4. Recovery from `lapsing`: read the account's entries from `fence_position` (`HISTORY_SQL`,
@@ -241,6 +246,14 @@ before admitting those accounts: every `lapsing` row is recovered (rule 4); ever
 `Hold`; every armed deadline at or before now plus `TIMER_RESTART_MARGIN` (proposed 1,000 ms)
 fires. After a `region_loss_recovery` (`http.rs:1978-1982`) every armed row fires. No request from
 before a restart can be in flight after it.
+
+**Named gap, tied to PR #249 (standby mode).** "A standby never fires" has no runtime check in
+X2: no standby exists on main. Today it holds by construction: the timer task is spawned only in
+`App::start` (`http.rs`), which takes a `Writer` by value, and a `Writer` exists only once
+`Writer::start` has taken the journal lease; a process that cannot take it exits. A test would
+need a process that waits for the lease, which #249 builds; #249 (or the slice after it) adds
+the check: a standby with armed timers due journals no `cancel_all` and moves no row until it
+takes the lease.
 
 **Outage.** In a records outage every request, cancels included, is refused
 (`crates/fbx-api/src/service.rs:1166-1168`) and seals are skipped (`001-api-and-accounts.md:483-487`).
