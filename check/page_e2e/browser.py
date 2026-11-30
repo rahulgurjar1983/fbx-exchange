@@ -1219,7 +1219,7 @@ def price_hints(run, page):
     markets.off()
     passed("P12 a_price_outside_the_limits_warns_with_the_range: a buy at 999.99 under a 1000.00 lowest price names the range in the panel and warns with it; 1000.00 is sent with no warning")
 
-    balance.act = lambda route: route.fulfill(status=500, json={"code": "internal", "message": "test"})
+    balance.act = lambda route: route.fulfill(status=500, headers={"Cache-Control": "no-store"}, json={"code": "internal", "message": "test"})
     expect(page.get_by_label("Available to spend")).to_have_text("")
     sent_plainly(run, page, "sell", "100000.00", "1", "a sell of 1 BTC with no balance read")
     expect(status_line(page)).to_contain_text("rejected: not enough balance")
