@@ -20164,3 +20164,33 @@ async fn a_lapse_whose_commit_answer_was_lost_is_taken_up_by_the_retry() {
     let (status, open) = ticking(&clock, s.call(&key, "GET", "/v1/orders/open", Value::Null)).await;
     assert_eq!((status, open["orders"].clone()), (200, json!([])), "{open}");
 }
+
+#[tokio::test]
+async fn a_due_timer_whose_row_a_change_took_first_leaves_the_account_unheld() {
+    let (s, clock) = timer_server().await;
+    let key = armed_trader(&s, &clock, A, 5_000).await;
+    connect(&s.parts.identity_admin)
+        .await
+        .execute(
+            "UPDATE cancel_after SET arm = 2, state = 'disarmed', deadline = NULL, \
+             timeout_ms = NULL WHERE account = $1",
+            &[&A.get().to_be_bytes().as_slice()],
+        )
+        .await
+        .expect("a change the task did not hear of");
+    clock.advance(Duration::from_millis(5_100));
+    until_timers_looked(&s, &clock).await;
+    assert_eq!(stored_timer(&s, A).await.state.name(), "disarmed");
+    quote_now(&s, &clock);
+    let (status, v) = ticking(
+        &clock,
+        s.call(&key, "POST", "/v1/orders", order(2, "buy", 10_000_000, 1)),
+    )
+    .await;
+    assert_eq!(
+        (status, v["reply"].clone()),
+        (200, json!("accepted")),
+        "a lapse that lost its compare-and-set leaves no hold: {v}"
+    );
+    assert_eq!(cancel_alls_of(&s, A).await, 0);
+}
