@@ -478,9 +478,9 @@ impl Timers {
         let generation = head.generation().get().to_be_bytes();
         let seq = bigint(head.seq())?;
         tx.execute(
-            "UPDATE cancel_after SET arm = $2, state = 'lapsing', lapse = $2, epoch = $3, \
-             fence_generation = $4, fence_seq = $5, cancel_generation = NULL, cancel_seq = NULL \
-             WHERE account = $1",
+            "UPDATE cancel_after SET arm = $2, state = 'lapsing', timeout_ms = NULL, deadline = NULL, \
+             lapse = $2, epoch = $3, fence_generation = $4, fence_seq = $5, \
+             cancel_generation = NULL, cancel_seq = NULL WHERE account = $1",
             &[
                 &id.as_slice(),
                 &bigint(lapse)?,
@@ -506,6 +506,8 @@ impl Timers {
         Ok(Some(Timer {
             arm: lapse,
             state: TimerState::Lapsing,
+            timeout_ms: None,
+            deadline: None,
             lapse: Some(lapse),
             fence: Some(head),
             epoch: self.epoch(),
