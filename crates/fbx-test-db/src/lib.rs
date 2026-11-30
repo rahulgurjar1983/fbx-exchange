@@ -132,29 +132,31 @@ pub async fn freeze_lease_clock(admin_url: &str) {
 
 /// Holds the lease clock of the database whose owner `admin_url` reaches just inside the lease.
 ///
-/// `public.fbx_now()` then reads one fixed time, a millisecond before the lease row expires, so
-/// the lease cannot lapse however long the test takes, and a renewal keeps it live. A later
-/// [`advance_lease_clock`] gives the clock back to the one it moves.
+/// The clock is frozen (see [`freeze_lease_clock`]) at one time, a millisecond before the lease
+/// row expires, so the lease cannot lapse however long the test takes, and a renewal keeps it
+/// live. A later [`advance_lease_clock`] moves it on from the held time.
 ///
 /// # Panics
 ///
-/// Panics if no lease row exists, or a statement fails.
+/// Panics if no lease row has a finite expiry, or a statement fails.
 pub async fn hold_lease_clock(admin_url: &str) {
-    let (mut client, connection) = tokio_postgres::connect(admin_url, tokio_postgres::NoTls)
+    lease_clock(
+        admin_url,
+        "UPDATE public.fbx_test_lease_clock SET ahead_ms = 0, frozen_at = \
+         (SELECT expires_at - interval '1 millisecond' FROM public.lease WHERE id = 1 \
+          AND expires_at > '-infinity' AND expires_at < 'infinity')",
+        &[],
+    )
+    .await;
+    let (client, connection) = tokio_postgres::connect(admin_url, tokio_postgres::NoTls)
         .await
         .expect("the database owner connects");
     let driven = tokio::spawn(connection);
-    let tx = client.transaction().await.expect("begin");
-    tx.batch_execute(
-        "CREATE TABLE public.fbx_test_lease_held AS \
-         SELECT expires_at - interval '1 millisecond' AS at FROM public.lease WHERE id = 1; \
-         CREATE OR REPLACE FUNCTION public.fbx_now() RETURNS timestamptz \
-         LANGUAGE sql VOLATILE AS $$ SELECT at FROM public.fbx_test_lease_held $$;",
-    )
-    .await
-    .expect("the held lease clock");
-    let held = tx
-        .query_one("SELECT count(*) FROM public.fbx_test_lease_held", &[])
+    let held = client
+        .query_one(
+            "SELECT count(*) FROM public.fbx_test_lease_clock WHERE frozen_at IS NOT NULL",
+            &[],
+        )
         .await
         .expect("the held time is read");
     assert_eq!(
@@ -162,7 +164,6 @@ pub async fn hold_lease_clock(admin_url: &str) {
         1,
         "one lease row to hold the clock inside"
     );
-    tx.commit().await.expect("commit");
     drop(client);
     let _ = driven.await;
 }

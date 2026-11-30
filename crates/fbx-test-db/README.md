@@ -9,5 +9,5 @@ goes, the database goes, its open connections ended (`DROP DATABASE ... WITH (FO
 A test that needs a lease to lapse moves the database's lease clock with [`advance_lease_clock`]
 instead of waiting for it (spec 1s section 1). Only the database owner can move it.
 A test that must not lose its lease while it does slow work under a short one stops the clock
-with [`freeze_lease_clock`], so only [`advance_lease_clock`] moves it, or holds it just inside
-the lease with [`hold_lease_clock`].
+with [`freeze_lease_clock`], so only [`advance_lease_clock`] moves it, or stops it just inside
+the lease with [`hold_lease_clock`]; either way only [`advance_lease_clock`] moves it on.
