@@ -369,17 +369,31 @@ until its walk found the breach again. So the exchange keeps one file outside Po
   and the hold alone covers the live process.
 - On the pilot hosts it is `/opt/fbx/exchange-state` (owner `fbx`, mode 0700, made by the play
   beside `/opt/fbx/state`), bind-mounted read-write at `/var/lib/fbx-exchange`; the container
-  stays `read_only: true` everywhere else. `deploy/compose.yaml` mounts a named volume there, so
-  every local stack starts.
-- When the writer finds a breach and the row write fails, the first thing it does is write
-  `breach-not-recorded` in that directory: the key (or the first sequence, when even the key
-  could not be read), the time and the cause, written to a temporary file, synced, renamed, and
-  the directory synced. Only then does the stop go out and the process hold. A marker that
-  cannot be written is added to the stop's cause ("and the marker could not be written: ..."),
-  logged in the one `breach_not_recorded` line, and the process holds as before.
+  stays `read_only: true` everywhere else. `deploy/compose.yaml` mounts a tmpfs there (owner
+  `FBX_UID`, mode 0700), so every local stack starts; `compose.cert.yaml` replaces it with the
+  bind mount, and `check/pilot_compose.py` 1.8 asserts every deploy path has it.
+- When the writer finds a breach, it writes `breach-not-recorded` in that directory before it
+  tries the breach row (Codex round 2 on the hardening, finding 1): a kill -9 or a reboot while
+  that write hangs on a lock would otherwise leave neither a row nor a marker, and the next
+  start would serve. The marker holds the key (or, for a breach found while archiving, the
+  first sequence of the breached segment, since its key is read from the row), the time and
+  the cause, written to a temporary file, synced, renamed, and the directory synced. If the row
+  write then fails, the marker is written again with the key and why the row failed; only then
+  does the stop go out and the process hold. A marker that cannot be written is added to the
+  stop's cause ("and the marker could not be written: ..."), logged in the one
+  `breach_not_recorded` line, and the process holds as before. A breach whose row is written
+  keeps its marker: both refuse every start, and the runbook removes the marker once the row is
+  there.
 - Every start reads the directory first. A marker refuses the start with an integrity breach
   that names the key, the time and the runbook section "Clearing a breach marker", before the
-  lease is taken.
+  lease is taken. A leftover `breach-not-recorded.partial` (a kill between the temporary file
+  and its rename) refuses the same way, naming that file (Codex round 2, finding 2).
+- `fbx-recover-at` reads `FBX_STATE_DIR` too, when it is set, and refuses (exit 2) on a marker
+  or a partial one before it connects or takes the lease, naming the key and "Clearing a breach
+  marker" (Codex round 2, finding 4). It is a test fixture built only with `test-util`; no deploy
+  file or image runs it, so no deploy file gives it a state directory. Unset, it checks no
+  marker, as fbx-custody's fixture runs set none (the same reason as `FBX_CHRONYC`, review
+  round 1 finding 7).
 - Only an operator removes the marker, by the runbook; nothing clears it automatically.
   `pilot-wipe.sh` removes `/opt/fbx/exchange-state` with the journal's volume, since a wiped
   journal has no breach.
@@ -392,8 +406,13 @@ LWN "Ensuring data reaches disk", and the `rename(2)` and `fsync(2)` man pages).
 Checks (each red without its part): fbx-io unit tests (a marker written then read names its key
 and time; a directory that is not writable is refused; a directory whose sync fails (mode 0300:
 files can be made but the directory cannot be opened) fails the write); fbx-api `binary`
-`an_unrecorded_breach_survives_a_kill_9_and_the_next_start_refuses_on_its_marker` and
-`a_start_with_an_empty_state_dir_serves`; `check/pilot_compose.py` 1.8 (the mount, read-write,
+`an_unrecorded_breach_survives_a_kill_9_and_the_next_start_refuses_on_its_marker`,
+`a_kill_9_while_the_breach_row_waits_leaves_its_marker_and_the_next_start_refuses` (a row lock
+on `archive_walk` holds the breach row's write) and `certification_needs_a_writable_state_dir_and_a_clean_one_serves`;
+fbx-io `a_partial_marker_left_by_a_kill_before_its_rename_refuses_the_start`; fbx-server
+`writer` `a_breach_found_while_archiving_is_marked_before_its_row_is_written_and_stays_marked`
+and `a_recorded_walk_breach_keeps_the_marker_written_before_its_row`; fbx-api `recover_at`
+`a_recovery_with_a_breach_marker_in_the_state_dir_is_refused_before_any_change`; `check/pilot_compose.py` 1.8 (the mount, read-write,
 at the fixed path, `FBX_STATE_DIR` set, the container still read-only, no other writable mount);
 `check/pilot_play.py` 3.5 (the directory's owner and mode) and 3.7 (the wipe removes it). The
 fsync calls are shown by `strace` on server 1 (`1j-hardening-wrong-builds.txt`), not in CI,
