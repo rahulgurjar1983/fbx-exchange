@@ -515,3 +515,14 @@ deadline left the account unheld and its orders resting (now held and cancelled 
 an arm committed after its answer timed out was never watched (the change runs in its own task);
 a lapse whose commit answer was lost was dropped on retry (taken up); a place between the lapse's
 commit and its `Hold` (the hold now comes first).
+
+## X2 build review, Codex round 2 and rulings
+
+`x2-codex2.txt`, five findings, all accepted. One stalled key-store call held up every other lapse:
+each lapse now runs in its own task, its compare-and-set bounded by the lookup bound, and each
+due account is held first. The emergency cancel is sent again every `TIMER_RETRY` until it is
+taken, refused `held`, or the writer stops. The writer remembers the newest arm each release
+named and ignores an older hold or cancel-all-and-hold, so a late emergency cancel cannot lock an
+account a change has freed. Every committed change that leaves the timer unheld releases the
+writer's hold with its arm, inside the change's own task, so a disarm after a failed lapse and a
+resume whose answer timed out both free the account.
