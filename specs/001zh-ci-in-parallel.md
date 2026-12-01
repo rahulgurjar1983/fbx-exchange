@@ -350,8 +350,11 @@ Changes to `check/ci_jobs.py` (new rows in `check/ci_jobs_selftest.py`):
 - G4 (every workflow): every job's first `run` step after checkout sets the slot
   (`check/ci_slot.sh`) before any step that uses `CARGO_HOME`, `RUSTUP_HOME` or `FBX_CI_TOOLS`.
   The slot step runs unconditionally and first in effect (Codex slice 1 round 1, finding 4): its
-  only keys are `name` and `run`, so no `if`, `continue-on-error`, `env`, `timeout-minutes` or
-  other key can skip it or change what it sees; only `actions/checkout` steps come before it.
+  only keys are `name`, `run` and a positive integer `timeout-minutes`, so no `if`,
+  `continue-on-error`, `env`, zero time limit or other key can skip it or change what it sees;
+  only `actions/checkout` steps come before it. The time limit is allowed because plan 1zf's
+  check S11 (`check/fuzz_journal_selftest.py`) requires every step of `fuzz-journal` to carry one
+  (`main`'s homes step there had `timeout-minutes: 1`; CI run 46618647853 went red without it).
 - G5 (every workflow, slice 5): a workflow with a `schedule` trigger runs every job on
   `["self-hosted", "dl380-night"]`; every other job runs on `["self-hosted", "dl380"]`. Until
   slice 5, every job, scheduled or not, runs on `["self-hosted", "dl380"]`, and a job asking for
