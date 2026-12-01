@@ -2911,6 +2911,8 @@ async fn record_one(
 /// A store or a service that does not answer leaves it to the next look; the timer task ends
 /// only by its own checks.
 async fn reconcile(state: &AppState) {
+    #[cfg(feature = "test-util")]
+    let _ = crate::test_pause::pause_for_test("timer_look").await;
     let Ok(Ok(live)) = tokio::time::timeout(state.config.lookup_bound, state.timers.live()).await
     else {
         return;
