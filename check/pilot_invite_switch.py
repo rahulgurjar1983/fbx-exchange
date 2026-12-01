@@ -21,19 +21,7 @@ def check(number, name, problems):
 
 
 def play(host, **extra):
-    base = {
-        "phase": "certification",
-        "images": {f"fbx-{s}": f"registry.example.test/fbx-{s}@{pilot_play.DIGEST}" for s in ("exchange", "minio", "chrony", "front")},
-        "primary_bucket": pilot_play.PRIMARY_BUCKET, "backup_bucket": "fbx-pilot-records-backup-688090942172-us-west-2-an",
-        "test_bucket": pilot_play.TEST_BUCKET, "primary_region": "us-east-1", "backup_region": "us-west-2",
-        "aws_account_id": "688090942172", "pilot_domain": "pilot.example.test",
-        "invites_file": pilot_play.INVITES, "smtp_file": pilot_play.SMTP, "terms_file": pilot_play.TERMS_LOCAL,
-    }
-    args = ["exec", host.name, "ansible-playbook", "-i", "localhost,", "/repo/check/pilot_play/phase.yml", "-e", json.dumps(base)]
-    for key, value in extra.items():
-        args += ["-e", f"{key}={value}"]
-    r = pilot_play.docker(*args, check=False, timeout=900)
-    return r.returncode, r.stdout + r.stderr
+    return host.play("certification", **extra)
 
 
 def drop_in_files(text):
