@@ -92,6 +92,18 @@
 //! recorded under the lease, the writer stops, the process exits naming the key, and every
 //! later start refuses on it.
 //!
+//! A process started while another holds a live writer lease is a standby (plan 1zg slice 2):
+//! once its pre-lease checks pass it answers on every listener `GET /v1/live` 200 and every
+//! other request 503 `standby`, asks for the lease every `ACQUIRE_POLL`, and takes over once
+//! the lease is free. A database that stops answering meanwhile is asked again, not a reason to
+//! exit. After the take it opens its journal and key store connections again and re-runs its
+//! checks under the lease, all within `TAKEOVER_CONNECT_BOUND` of the lease's acquisition; a
+//! step still running then ends the start and leaves the lease to lapse. It prints
+//! `standby: holder <holder> waits for the writer lease` and
+//! `takeover: epoch <n> from <old holder> by <holder> after <ms> ms` to stderr, the old holder
+//! being the one the last refused try named. With `FBX_HOLDER` unset each process draws its own
+//! holder, `fbx-exchange-<pid>-<8 hex digits>`.
+//!
 //! `fbx-exchange check-feed` fetches the reference feed once, from `FBX_FEED_URL` and
 //! `FBX_FEED_CA` as above, and prints the mid in ticks and the feed's time. It exits 2 when the
 //! quote fails spec 1 rule 3's age checks on this host's system clock, 3 when the book gives no
@@ -136,6 +148,7 @@ use fbx_api::launch_terms;
 use fbx_api::retention::{PRODUCTION_RETENTION_DAYS, RetentionRefused};
 use fbx_api::retention::{Retention, archive_expiry_for, environment_named, retention_for};
 use fbx_api::signing::hex;
+use fbx_api::unavailable::{self, State};
 use fbx_api::{
     BackupSource, COINBASE_BOOK, ChronyError, Clock, ClockHealth, Coinbase, FeedError, FixedFeed,
     Quote, ServiceConfig, SystemClock, check_trust, read_chronyc,
@@ -155,6 +168,7 @@ const CHRONY_PROBE_FOR: Duration = fbx_budget::CHRONY_PROBE_FOR;
 const CONNECT_TIMEOUT: Duration = fbx_budget::CONNECT_BOUND;
 const LEASE_CONNECT_TIMEOUT: Duration = fbx_budget::LEASE_CONNECT_BOUND;
 const INSTALL_TIMEOUT: Duration = fbx_budget::INSTALL_BOUND;
+const TAKEOVER_CONNECT_TIMEOUT: Duration = fbx_budget::TAKEOVER_CONNECT_BOUND;
 const FEED_EVERY: Duration = fbx_budget::FEED_EVERY;
 const LAUNCH_WAIT_LOG: Duration = fbx_budget::TRUST_WAIT_LOG;
 const CHECK_FEED_NOT_USABLE: u8 = 2;
@@ -529,7 +543,14 @@ impl Settings {
             listen: public,
             listeners,
             seal_interval: Duration::from_millis(number("FBX_SEAL_INTERVAL_MS", &interval)?),
-            holder: optional("FBX_HOLDER", "fbx-exchange")?,
+            holder: optional(
+                "FBX_HOLDER",
+                &format!(
+                    "fbx-exchange-{}-{:08x}",
+                    std::process::id(),
+                    rand::rng().random::<u32>()
+                ),
+            )?,
             lease: Duration::from_millis(lease_ms(&optional(
                 "FBX_LEASE_MS",
                 &fbx_budget::DEFAULT_LEASE.as_millis().to_string(),
@@ -1186,10 +1207,14 @@ fn auth_proxy(
     }
 }
 
-async fn archive_store(s: &Settings) -> Result<SegmentStore, String> {
-    let s3 = if let Some((backup, primary_region, backup_region, primary_account, backup_account)) =
-        &s.pilot
-    {
+/// The pilot's two bucket clients, kept so the take can ask the archive checks again.
+struct PilotBuckets {
+    primary: aws_sdk_s3::Client,
+    replica: aws_sdk_s3::Client,
+}
+
+async fn archive_store(s: &Settings) -> Result<(SegmentStore, Option<PilotBuckets>), String> {
+    let (s3, pilot) = if let Some((backup, primary_region, backup_region, _, _)) = &s.pilot {
         pilot_identity(
             &s.bucket,
             backup,
@@ -1201,20 +1226,34 @@ async fn archive_store(s: &Settings) -> Result<SegmentStore, String> {
         )?;
         let primary = pilot_s3_client(primary_region, s.lease).await?;
         let replica = pilot_s3_client(backup_region, s.lease).await?;
-        check_pilot_bucket(&primary, &s.bucket, primary_region, primary_account).await?;
-        check_pilot_bucket(&replica, backup, backup_region, backup_account).await?;
-        check_pilot_replication(&primary, &s.bucket, backup, primary_account).await?;
-        primary
+        (primary.clone(), Some(PilotBuckets { primary, replica }))
     } else {
-        s3_client(s.path_style, s.lease).await
+        (s3_client(s.path_style, s.lease).await, None)
     };
     let store = SegmentStore::new(s3, &s.bucket)
         .with_body_limit(bucket_attempt(s.lease))
         .with_retention(s.retention.record);
-    Ok(match s.archive_expiry {
+    let store = match s.archive_expiry {
         Some(expiry) => store.with_expiry(expiry),
         None => store,
-    })
+    };
+    Ok((store, pilot))
+}
+
+/// The archive checks whose answer can change while a standby waits (plan 1zg section 5.1):
+/// in the pilot, each bucket's identity, location, versioning and object lock, and the
+/// primary's replication to the backup. They run before the lease and again after the take.
+async fn check_archive(s: &Settings, pilot: Option<&PilotBuckets>) -> Result<(), String> {
+    if let (
+        Some(buckets),
+        Some((backup, primary_region, backup_region, primary_account, backup_account)),
+    ) = (pilot, &s.pilot)
+    {
+        check_pilot_bucket(&buckets.primary, &s.bucket, primary_region, primary_account).await?;
+        check_pilot_bucket(&buckets.replica, backup, backup_region, backup_account).await?;
+        check_pilot_replication(&buckets.primary, &s.bucket, backup, primary_account).await?;
+    }
+    Ok(())
 }
 
 fn pilot_identity(
@@ -1311,31 +1350,204 @@ async fn launch_terms_setting() -> Result<Option<fbx_journal::Custody>, String> 
     .map(Some)
 }
 
-/// Takes the writer lease and judges `terms` again on what the journal holds under it, before
-/// anything is written (spec 1z section 3). Answers the leased journal and how the writer
-/// starts, or, with the lease released, why `FBX_LAUNCH_TERMS` is refused.
+/// The checks a start makes before it asks for the lease: the launch record and `terms`, the
+/// backup position, and that the key store answers; its schema is installed only after the take,
+/// so a standby never changes the live writer's key store. Their connections close after them, so a standby that
+/// waits keeps none that can die; the take opens them again. Answers why `FBX_LAUNCH_TERMS` is
+/// refused, if it is.
+async fn checked_before_the_lease(
+    s: &Settings,
+    terms: Option<&fbx_journal::Custody>,
+    backup: &BackupSource,
+) -> Result<Result<(), String>, String> {
+    let mut checking = tokio::task::JoinSet::new();
+    let mut api_journal = connect(&s.journal_url, "FBX_JOURNAL_URL", &mut checking).await?;
+    let launched = fbx_io::launch_record(&mut api_journal)
+        .await
+        .map_err(|e| format!("FBX_JOURNAL_URL: {e}"))?;
+    if let Err(why) = launch_terms::judge(terms, launched.as_ref()) {
+        return Ok(Err(why));
+    }
+    check_backup_position(
+        launched.as_ref().is_some_and(fbx_io::launches_mainnet),
+        backup,
+    )?;
+    connect(&s.keys_url, "FBX_KEYS_URL", &mut checking).await?;
+    drop(api_journal);
+    checking.shutdown().await;
+    Ok(Ok(()))
+}
+
+/// One try for the writer lease: the leased journal, or `None` so a standby asks again (plan
+/// 1zg section 5.1) while another process holds a live lease, when the take ran out its acquire
+/// bound waiting on the lease row (fenced: `fbx_acquire` raises no `FB002`, so only `25P04`
+/// fences a take, C2d), or when the database connection failed (C2c). Any other error, a
+/// refused password or a missing schema, ends the start. `seen` keeps the holder the last
+/// `FB001` named, for the takeover line. The leased journal comes with the deadline of the
+/// steps after the take ([`take_deadline`]).
+async fn try_lease(
+    s: &Settings,
+    seen: &mut Option<String>,
+) -> Result<Option<(JournalDb, tokio::time::Instant)>, String> {
+    #[cfg(feature = "test-util")]
+    let taking = JournalDb::connect_held_for_test(
+        &s.journal_url,
+        &s.holder,
+        s.lease,
+        pause_for_test("take_acquired"),
+    );
+    #[cfg(not(feature = "test-util"))]
+    let taking = JournalDb::connect_asked(&s.journal_url, &s.holder, s.lease);
+    match tokio::time::timeout(LEASE_CONNECT_TIMEOUT, taking).await {
+        Ok(Ok((db, asked))) => Ok(Some((db, take_deadline(asked)))),
+        Ok(Err(e)) if e.is_held() => {
+            *seen = e.held_by().map(str::to_owned);
+            Ok(None)
+        }
+        Ok(Err(e)) if e.is_fenced() || e.is_connection() => Ok(None),
+        Ok(Err(e)) => Err(format!("FBX_JOURNAL_URL: {e}")),
+        Err(_elapsed) => Ok(None),
+    }
+}
+
+/// Takes the writer lease. While another process holds it, this process is a standby (plan 1zg
+/// slice 2): every listener answers [`unavailable::holding`] in [`State::Standby`], and it asks
+/// again every [`fbx_budget::ACQUIRE_POLL`] until the lease is free. At the take the listeners
+/// stop answering; requests then wait in the sockets' queues until the writer serves them.
+/// Answers the leased journal and the deadline of every step after the take:
+/// `TAKEOVER_CONNECT_BOUND` from the moment just before the lease was asked for, so the
+/// connect's own statements after the acquisition count against it.
+async fn standby(
+    s: &Settings,
+    bound: &[listeners::Bound],
+) -> Result<(JournalDb, tokio::time::Instant), StartEnded> {
+    let mut seen = None;
+    if let Some(taken) = try_lease(s, &mut seen).await? {
+        return Ok(taken);
+    }
+    eprintln!("standby: holder {} waits for the writer lease", s.holder);
+    let waited = tokio::time::Instant::now();
+    let held = bound
+        .iter()
+        .map(listeners::Bound::try_clone)
+        .collect::<Result<Vec<_>, _>>()?;
+    let routers = vec![unavailable::holding(State::Standby); held.len()];
+    let (taken, take) = tokio::sync::oneshot::channel::<()>();
+    let holding = listeners::serve(held, routers, async move {
+        let _: Result<(), _> = take.await;
+        Ok(())
+    });
+    tokio::pin!(holding);
+    let asking = async {
+        loop {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "a standby asks for the lease every `ACQUIRE_POLL`"
+            )]
+            tokio::time::sleep(fbx_budget::ACQUIRE_POLL).await;
+            if let Some(taken) = try_lease(s, &mut seen).await? {
+                return Ok::<_, String>(taken);
+            }
+        }
+    };
+    let (db, deadline) = tokio::select! {
+        served = &mut holding => {
+            return Err(StartEnded::Failed(
+                served.err().unwrap_or_else(|| "the standby listeners stopped".to_owned()),
+            ));
+        }
+        db = asking => db?,
+    };
+    let _: Result<(), ()> = taken.send(());
+    by(deadline, "the standby listeners' stop", holding).await?;
+    eprintln!(
+        "takeover: epoch {} from {} by {} after {} ms",
+        db.epoch(),
+        seen.as_deref().unwrap_or("an unknown holder"),
+        s.holder,
+        waited.elapsed().as_millis()
+    );
+    Ok((db, deadline))
+}
+
+/// The deadline of the steps after the take: `TAKEOVER_CONNECT_BOUND` from `asked`, the moment
+/// just before the lease was asked for ([`JournalDb::connect_asked`]). The lease cannot have
+/// been acquired earlier, so the deadline never overstates the time left; the database's own
+/// acquisition time is read on another clock and could (plan 1zg section 5.1).
+fn take_deadline(asked: tokio::time::Instant) -> tokio::time::Instant {
+    asked + TAKEOVER_CONNECT_TIMEOUT
+}
+
+/// Why a start ended after it asked for the writer lease (plan 1zg section 5.1).
+enum StartEnded {
+    /// A step after the take was not done within `TAKEOVER_CONNECT_BOUND` of the lease's
+    /// acquisition. The lease is left to lapse, not released: the release is a call on the same
+    /// journal connection whose step may be the one that is late, so it could not be bounded
+    /// inside the deadline. That keeps the property: this process started no writer and wrote
+    /// nothing under its epoch, it exits at once and its sessions close with it, a successor
+    /// takes only once the lease has expired and under the next epoch, and any write still
+    /// sent under this epoch is fenced at commit.
+    Late(&'static str),
+    /// A step failed or a check refused, as the text says.
+    Failed(String),
+}
+
+impl From<String> for StartEnded {
+    fn from(why: String) -> Self {
+        Self::Failed(why)
+    }
+}
+
+impl From<StartEnded> for String {
+    fn from(ended: StartEnded) -> Self {
+        match ended {
+            StartEnded::Late(step) => format!(
+                "after the take: {step}: not done within {} ms of the take; the lease is left \
+                 to lapse",
+                TAKEOVER_CONNECT_TIMEOUT.as_millis()
+            ),
+            StartEnded::Failed(why) => why,
+        }
+    }
+}
+
+/// Runs `step`, one of the steps after the take, in the time left before `deadline`.
+async fn by<T>(
+    deadline: tokio::time::Instant,
+    step: &'static str,
+    work: impl Future<Output = Result<T, String>>,
+) -> Result<T, StartEnded> {
+    tokio::time::timeout_at(deadline, work)
+        .await
+        .map_err(|_elapsed| StartEnded::Late(step))?
+        .map_err(StartEnded::Failed)
+}
+
+/// Takes the writer lease, as a standby while another holds it, and judges `terms` again on
+/// what the journal holds under it, before anything is written (spec 1z section 3). Answers the
+/// leased journal, how the writer starts and the deadline of the steps after the take, or, with
+/// the lease released, why `FBX_LAUNCH_TERMS` is refused.
 async fn leased(
     s: &Settings,
     terms: Option<&fbx_journal::Custody>,
     backup: &BackupSource,
-) -> Result<Result<(JournalDb, launch_terms::Start), String>, String> {
-    let db = tokio::time::timeout(
-        LEASE_CONNECT_TIMEOUT,
-        JournalDb::connect(&s.journal_url, &s.holder, s.lease),
-    )
-    .await
-    .map_err(|_e| "FBX_JOURNAL_URL: the lease was not taken in 15 s".to_owned())?
-    .map_err(|e| format!("FBX_JOURNAL_URL: {e}"))?;
-    let launched = db
-        .record_at(1)
-        .await
-        .map_err(|e| format!("FBX_JOURNAL_URL: {e}"))?;
+    bound: &[listeners::Bound],
+) -> Result<Result<(JournalDb, launch_terms::Start, tokio::time::Instant), String>, StartEnded> {
+    let (db, deadline) = standby(s, bound).await?;
+    let launched = by(deadline, "the launch record read", async {
+        #[cfg(feature = "test-util")]
+        pause_for_test("take_record").await?;
+        let launched = db
+            .record_at(1)
+            .await
+            .map_err(|e| format!("FBX_JOURNAL_URL: {e}"))?;
+        Ok::<_, String>(launched)
+    })
+    .await?;
     let start = match launch_terms::judge(terms, launched.as_ref()) {
         Ok(start) => start,
         Err(why) => {
-            db.release()
-                .await
-                .map_err(|e| format!("FBX_JOURNAL_URL: {e}"))?;
+            released_by(db, deadline).await?;
             return Ok(Err(why));
         }
     };
@@ -1343,7 +1555,83 @@ async fn leased(
         launched.as_ref().is_some_and(fbx_io::launches_mainnet),
         backup,
     )?;
-    Ok(Ok((db, start)))
+    Ok(Ok((db, start, deadline)))
+}
+
+/// Releases the lease at a refusal reached within `deadline`, in the time left before it: a
+/// release still running at the deadline is dropped and the lease is left to lapse (plan 1zg
+/// section 5.1).
+async fn released_by(db: JournalDb, deadline: tokio::time::Instant) -> Result<(), StartEnded> {
+    by(deadline, "the lease release", async {
+        #[cfg(feature = "test-util")]
+        pause_for_test("take_release").await?;
+        db.release()
+            .await
+            .map_err(|e| format!("FBX_JOURNAL_URL: {e}"))
+    })
+    .await
+}
+
+/// After the take, opens the API journal and key store connections, installs the key store's
+/// schema and asks the archive checks again, each in the time left before `deadline` (plan 1zg
+/// section 5.1). Either step late ends the start as late, an archive refusal included, so no
+/// release is sent after the deadline; a refusal with both steps ended in time releases the
+/// lease in the time left.
+async fn opened_after_the_take(
+    s: &Settings,
+    pilot: Option<&PilotBuckets>,
+    (db, deadline): (JournalDb, tokio::time::Instant),
+    watched: &mut tokio::task::JoinSet<String>,
+) -> Result<(JournalDb, tokio_postgres::Client, tokio_postgres::Client), StartEnded> {
+    let (opened, archive) = tokio::join!(
+        by(deadline, "FBX_JOURNAL_URL and FBX_KEYS_URL", async {
+            #[cfg(feature = "test-util")]
+            pause_for_test("take_connect").await?;
+            let api_journal = connect(&s.journal_url, "FBX_JOURNAL_URL", watched).await?;
+            let keys_db = key_store(&s.keys_url, watched).await?;
+            Ok::<_, String>((api_journal, keys_db))
+        }),
+        by(deadline, "the archive checks", check_archive(s, pilot))
+    );
+    match (archive, opened) {
+        (Err(late @ StartEnded::Late(_)), _) | (_, Err(late @ StartEnded::Late(_))) => Err(late),
+        (Err(StartEnded::Failed(why)), _) => {
+            released_by(db, deadline)
+                .await
+                .map_err(|ended| match ended {
+                    StartEnded::Failed(e) => {
+                        StartEnded::Failed(format!("after the take: {why}; {e}"))
+                    }
+                    late @ StartEnded::Late(_) => late,
+                })?;
+            Err(StartEnded::Failed(format!("after the take: {why}")))
+        }
+        (Ok(()), opened) => {
+            let (api_journal, keys_db) = opened?;
+            Ok((db, api_journal, keys_db))
+        }
+    }
+}
+
+/// The clock trust check after the take, in the time left before `deadline`, then the clock's
+/// health: a clock that lost its trust while the lease was taken ends the start.
+async fn trusted_after_the_take(
+    db: &mut JournalDb,
+    clock: &SystemClock,
+    deadline: tokio::time::Instant,
+) -> Result<(), StartEnded> {
+    by(deadline, "the clock trust check", async {
+        check_trust(db, clock)
+            .await
+            .map_err(|e| format!("FBX_JOURNAL_URL: {e}"))
+    })
+    .await?;
+    if clock.health().is_fault() {
+        return Err(StartEnded::Failed(
+            "the clock lost its trust while the lease was taken".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 async fn start_writer(
@@ -1416,7 +1704,8 @@ async fn run() -> Result<ExitCode, String> {
         follow_feed(coinbase, quotes, feed_clock).await;
         "the feed follower stopped".to_owned()
     });
-    let store = archive_store(&s).await?;
+    let (store, pilot) = archive_store(&s).await?;
+    check_archive(&s, pilot.as_ref()).await?;
     let walk_store = store.clone();
     wait_for_trusted_clock(&clock).await;
     let mut addresses = vec![("FBX_LISTEN", s.listen, None)];
@@ -1424,30 +1713,24 @@ async fn run() -> Result<ExitCode, String> {
         addresses.push((role.name, role.address, Some(Arc::clone(tls))));
     }
     let listeners = announce(listeners::bind(addresses).await?);
-    let mut api_journal = connect(&s.journal_url, "FBX_JOURNAL_URL", &mut watched).await?;
-    let launched = fbx_io::launch_record(&mut api_journal)
-        .await
-        .map_err(|e| format!("FBX_JOURNAL_URL: {e}"))?;
-    if let Err(why) = launch_terms::judge(terms.as_ref(), launched.as_ref()) {
+    if let Err(why) = checked_before_the_lease(&s, terms.as_ref(), &backup).await? {
         return Ok(launch_terms_refused(&why));
     }
-    check_backup_position(
-        launched.as_ref().is_some_and(fbx_io::launches_mainnet),
-        &backup,
-    )?;
-    let keys_db = key_store(&s.keys_url, &mut watched).await?;
     #[cfg(feature = "test-util")]
     pause_for_test("pre_lease").await?;
-    let (mut db, start) = match Box::pin(leased(&s, terms.as_ref(), &backup)).await? {
-        Ok(leased) => leased,
-        Err(why) => return Ok(launch_terms_refused(&why)),
-    };
-    check_trust(&mut db, &*clock)
-        .await
-        .map_err(|e| format!("FBX_JOURNAL_URL: {e}"))?;
-    if clock.health().is_fault() {
-        return Err("the clock lost its trust while the lease was taken".to_owned());
-    }
+    let (db, start, deadline) =
+        match Box::pin(leased(&s, terms.as_ref(), &backup, &listeners)).await? {
+            Ok(leased) => leased,
+            Err(why) => return Ok(launch_terms_refused(&why)),
+        };
+    let (mut db, api_journal, keys_db) = Box::pin(opened_after_the_take(
+        &s,
+        pilot.as_ref(),
+        (db, deadline),
+        &mut watched,
+    ))
+    .await?;
+    trusted_after_the_take(&mut db, &clock, deadline).await?;
     let epoch = db.epoch();
     let writer = Box::pin(start_writer(db, store, &clock, start, s.state.clone())).await?;
     let config = app_config(&s);
@@ -1497,13 +1780,20 @@ const fn held_for_test<W>(walk: W) -> W {
     walk
 }
 
-/// Waits at `point` when `FBX_TEST_PAUSE` is `<point>:<fifo>`: the binary opens the FIFO to read,
-/// which waits for a writer, and goes on once the writer closes it. Built for tests only.
+/// Waits at `point` when `FBX_TEST_PAUSE` names it, as one or more `<point>:<fifo>` separated by
+/// commas: the binary opens the FIFO to read, which waits for a writer, and goes on once the
+/// writer closes it. The wait is on a thread of its own, not the runtime's, so a bound that runs
+/// out while the binary is held there can still end the process. Built for tests only.
 #[cfg(feature = "test-util")]
 async fn pause_for_test(point: &'static str) -> Result<(), String> {
-    tokio::task::spawn_blocking(move || pause_here_for_test(point))
-        .await
-        .map_err(|e| format!("FBX_TEST_PAUSE: {e}"))?
+    let (done, paused) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("test-pause".to_owned())
+        .spawn(move || {
+            let _ = done.send(pause_here_for_test(point));
+        })
+        .map_err(|e| format!("FBX_TEST_PAUSE: {e}"))?;
+    paused.await.map_err(|e| format!("FBX_TEST_PAUSE: {e}"))?
 }
 
 /// [`pause_for_test`] on the calling thread, for a stop point inside a blocking step.
@@ -1513,17 +1803,19 @@ fn pause_here_for_test(point: &str) -> Result<(), String> {
     let Some(value) = setting("FBX_TEST_PAUSE")? else {
         return Ok(());
     };
-    let (at, fifo) = value
-        .split_once(':')
-        .ok_or_else(|| format!("FBX_TEST_PAUSE {value} is not <point>:<fifo>"))?;
-    if at != point {
-        return Ok(());
+    for one in value.split(',') {
+        let (at, fifo) = one
+            .split_once(':')
+            .ok_or_else(|| format!("FBX_TEST_PAUSE {value} is not <point>:<fifo>[,...]"))?;
+        if at == point {
+            let mut held = Vec::new();
+            return std::fs::File::open(fifo)
+                .and_then(|mut file| file.read_to_end(&mut held))
+                .map(|_| ())
+                .map_err(|e| format!("FBX_TEST_PAUSE {fifo}: {e}"));
+        }
     }
-    let mut held = Vec::new();
-    std::fs::File::open(fifo)
-        .and_then(|mut file| file.read_to_end(&mut held))
-        .map(|_| ())
-        .map_err(|e| format!("FBX_TEST_PAUSE {fifo}: {e}"))
+    Ok(())
 }
 
 async fn serve(
@@ -1625,6 +1917,9 @@ fn bucket_attempt(lease: Duration) -> Duration {
     fbx_budget::bucket_attempt(lease)
 }
 
+/// The S3 client for a pilot bucket in `region`, on that region's AWS endpoint. In a
+/// `test-util` build `FBX_TEST_PILOT_S3_ENDPOINT`, when set, names a stand-in that answers the
+/// bucket checks' calls instead, path-style (plan 1zg C2b').
 async fn pilot_s3_client(region: &str, lease: Duration) -> Result<aws_sdk_s3::Client, String> {
     if region.is_empty()
         || !region
@@ -1633,12 +1928,21 @@ async fn pilot_s3_client(region: &str, lease: Duration) -> Result<aws_sdk_s3::Cl
     {
         return Err("invalid AWS region".to_owned());
     }
+    let endpoint = format!("https://s3.{region}.amazonaws.com");
+    #[cfg(feature = "test-util")]
+    let (endpoint, path_style) = match setting("FBX_TEST_PILOT_S3_ENDPOINT")? {
+        Some(stand_in) => (stand_in, true),
+        None => (endpoint, false),
+    };
+    #[cfg(not(feature = "test-util"))]
+    let path_style = false;
     let sdk = aws_config::defaults(BehaviorVersion::latest()).load().await;
     let attempt = bucket_attempt(lease);
     Ok(aws_sdk_s3::Client::from_conf(
         aws_sdk_s3::config::Builder::from(&sdk)
             .region(aws_sdk_s3::config::Region::new(region.to_owned()))
-            .endpoint_url(format!("https://s3.{region}.amazonaws.com"))
+            .endpoint_url(endpoint)
+            .force_path_style(path_style)
             .timeout_config(
                 aws_sdk_s3::config::timeout::TimeoutConfig::builder()
                     .operation_attempt_timeout(attempt)

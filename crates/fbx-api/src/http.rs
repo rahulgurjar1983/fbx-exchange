@@ -2566,7 +2566,7 @@ fn gate_answer(
     lease_until: Duration,
 ) -> Result<(), ApiError> {
     match gate_state(gate, now, beat, lease_until) {
-        Serving::Stopped => Err(ApiError::stopped()),
+        Serving::Stopped | Serving::Standby => Err(ApiError::stopped()),
         Serving::Paused => Err(Refusal::RecordsUnavailable.into()),
         Serving::Serving | Serving::Resuming => Ok(()),
     }
