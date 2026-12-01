@@ -339,6 +339,7 @@ struct Server {
     nonce: std::sync::atomic::AtomicU64,
     http: reqwest_lite::Client,
     parts: Parts,
+    feed: Arc<FixedFeed>,
 }
 
 mod reqwest_lite {
@@ -20536,7 +20537,7 @@ async fn a_superseded_lapse_record_ends_and_another_accounts_later_lapse_is_stil
         "{v}"
     );
     lapse_fault(&s, false).await;
-    clock.advance(Duration::from_millis(5_000));
+    clock.advance(Duration::from_secs(5));
     until_lapses_held(&s, &clock, 1).await;
     until_timers_looked(&s, &clock).await;
     assert_eq!(stored_timer(&s, A).await.state.name(), "disarmed");
