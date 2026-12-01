@@ -12,8 +12,8 @@ use fbx_io::{
 use fbx_journal::{
     Asset, Block, Body, BroadcastResult, Chain, Checkpoint, Custody, CustodyEvent, Feed,
     Generation, Identity, MAX_JSON_INT, MarketLimits, OperatorKey, PilotEvent, PilotKind, Position,
-    ProofAttempt, RULE_VERSION_2, Record, RecordFormat, RecordHash, SNAPSHOT_FORMAT_2, Segment,
-    SegmentKey, SkipReason, UtcMicros,
+    ProofAttempt, RULE_VERSION_2, Record, RecordFormat, RecordHash, RecordedOutcome,
+    SNAPSHOT_FORMAT_2, Segment, SegmentKey, SkipReason, UtcMicros,
 };
 
 use crate::book::{Book, Confirmed, Final, Resume, Settled, Tx};
@@ -955,6 +955,51 @@ impl Writer {
             .db
             .segment_definitions(generation, after, through, limit)
             .await?)
+    }
+
+    /// The clears inside spec 1 rule 3's window, oldest first, each with its outcome record's
+    /// position and time (plan 1zj section 4.1): the outcome records read from the journal's
+    /// tail, newest first, down to the newest clear `public` accepts, or to the first outcome
+    /// [`fbx_budget::LAST_CLEAR_AGE`] or more older than the newest outcome, which rule 3 never
+    /// uses once the clock is past the newest outcome. Each read is one bounded statement after a
+    /// lease check, so it makes at most the outcomes in the window plus one: 1,201 at the fastest
+    /// seal interval, [`fbx_budget::MIN_SEAL_INTERVAL`], however long the journal is.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error; losing the lease stops the writer.
+    pub async fn recent_clears(
+        &mut self,
+        public: impl Fn(Position) -> bool,
+    ) -> Result<Vec<(Position, (Price, UtcMicros))>, WriterError> {
+        self.running()?;
+        let mut clears = Vec::new();
+        let mut through = self.head().seq();
+        let mut newest = None;
+        while through > 0 {
+            self.check_at(Threshold::Unit).await?;
+            let Some(record) = self.db.newest_of_kind("outcome", 0, through).await? else {
+                break;
+            };
+            let newest = *newest.get_or_insert(record.time);
+            let age = Duration::from_micros(newest.get().saturating_sub(record.time.get()));
+            if age >= fbx_budget::LAST_CLEAR_AGE {
+                break;
+            }
+            if let Body::Outcome {
+                outcome: RecordedOutcome::Clear { price, .. },
+                ..
+            } = record.body
+            {
+                clears.push((record.position, (price, record.time)));
+                if public(record.position) {
+                    break;
+                }
+            }
+            through = record.position.seq().saturating_sub(1);
+        }
+        clears.reverse();
+        Ok(clears)
     }
 
     /// The outcomes made public by their segment's confirmation, after `after` (a confirmation's

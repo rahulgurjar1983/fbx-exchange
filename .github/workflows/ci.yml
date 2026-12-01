@@ -19,7 +19,7 @@ defaults:
 jobs:
   check:
     runs-on: [self-hosted, dl380]
-    timeout-minutes: 90
+    timeout-minutes: 120
     services:
       postgres:
         image: postgres:17.6@sha256:00bc86618629af00d2937fdc5a5d63db3ff8450acf52f0636ec813c7f4902929
@@ -236,6 +236,8 @@ jobs:
         run: check/docker_smoke.sh
       - name: Kratos in the local stack (spec 1 part 2, identity items 2 and 7, and the private ports of item 3)
         run: python3 -I check/kratos_flows.py
+      - name: Caddy's typed answers for an exchange that is down, with the pinned Caddy binary (plan 1zg slice 1, C7)
+        run: python3 -I check/caddy_errors.py
       - name: the web page in a real browser (spec 1h, phase 1)
         run: python3 -I check/page_e2e.py
       - name: the pilot's identity resets and smoke cleanup on a disposable local stack (spec 1x slice 7)

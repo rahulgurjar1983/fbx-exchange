@@ -51,6 +51,18 @@ pub const TICK: Duration = ms(50);
 pub const WEDGED: Duration = ms(5_000);
 /// How long a request waits for its answer to be archived (spec 1 rule 15).
 pub const ANSWER_WAIT: Duration = ms(6_000);
+/// The wait a 503 asks for while this process does not serve for a moment (plan 1zg 5.4).
+///
+/// Its writer stopped or lost the lease (another takes it over), missed times are being
+/// journaled, an account is being opened, or a part it needs did not answer; also Caddy's for an
+/// exchange that did not answer, and the page's longest status poll.
+pub const RETRY_AFTER: Duration = ms(2_000);
+/// The wait a 503 asks for in a records outage or a clock fault: the outage's own threshold
+/// (plan 1zg section 5.4).
+pub const RETRY_AFTER_OUTAGE: Duration = RECORDS_OUTAGE;
+/// The wait a 503 asks for while an operator holds a rail paused: the page's longest backoff
+/// (plan 1zg section 5.4).
+pub const RETRY_AFTER_HELD: Duration = ms(60_000);
 /// How long a key creation waits for delivery (spec 1k section 3).
 pub const KEY_DELIVERY_WAIT: Duration = ms(6_000);
 /// The most missed scheduled times one step journals.

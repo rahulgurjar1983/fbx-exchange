@@ -488,6 +488,7 @@ each test binary and how many tests passed.
 | The faucet pays the assets its launch terms list (plan 1zb section 16, slice FA); terms without a list keep every old vector line byte for byte | `cargo test -p fbx-journal --locked --test faucet_assets && cargo test -p fbx-core --locked --test engine faucet` | exit 0 |
 | Record formats 1 and 2, second build | `python3 check/journal_lines.py && python3 check/journal_lines_selftest.py` | every line `PASS` |
 | Snapshot encodings 3 and 4, second build | `python3 check/snapshot_encoding_3_selftest.py && python3 check/snapshot_encoding_4.py && python3 check/snapshot_encoding_4_selftest.py && git diff --exit-code check/snapshot_encoding_4.hex` | every line `PASS`, and the last command exit 0 |
+| Caddy's typed answers for an exchange that is down (plan 1zg slice 1, C7): JSON 502 `upstream_lost` with the budget's `Retry-After`, a failed dial retried, a lost order or cancel never resent; the 503 protocol itself (C5, C5b, C6, C6b) is in the Rust tests | `python3 -I check/caddy_errors.py` (Docker, for the pinned Caddy image) | last line `PASS: Caddy's answers for an exchange that is down (plan 1zg slice 1, C7)` |
 | Timings come from the budget | `python3 check/timing_literals.py && check/timing_literals_selftest.sh` | two `PASS` lines |
 | Clippy refuses a sleep with no `#[expect]` and a bad `#[expect]` | `check/sleep_lint_selftest.sh` | `PASS` |
 | The test inventory itself | `python3 check/test_inventory_selftest.py` | `PASS` |
@@ -506,6 +507,7 @@ each test binary and how many tests passed.
 | A stalled database setup call stops the setup by name | `check/databases_setup_selftest.sh` | `PASS` |
 | Sign-in flows against Kratos | `python3 -I check/kratos_flows.py` | every line `PASS` |
 | The web page in a browser | `python3 -I check/page_e2e.py && python3 -I check/page_e2e/waits_selftest.py` | every line `PASS` |
+| The order form's reference price, accepted prices, available balance and warnings (plan 1zj): `/v1/markets` serves only the public reference, its time and the band's edges, which are the engine's own, never cached; the page shows them for the chosen side, warns before an order outside a market limit, the band or the balance, sends it on "Send anyway", and shows the server's answer | `env=$(check/test_env.sh) && eval "$env"`, then `cargo test -p fbx-api --locked --test http -- markets_ the_prices_markets every_markets_answer && cargo test -p fbx-api --locked --test reference`; `python3 -I check/page_e2e.py order-check` (the full page check in CI runs it too) | exit 0; every line `PASS`, P1-P14 among them |
 | Request signing and host keys | `python3 -I check/fbx_request_selftest.py && check/host_key_selftest.sh` | two `PASS` lines |
 | The key page on the try host | `python3 -I check/try_page_selftest.py && python3 -I check/try_page_sync_selftest.py && python3 -I check/try_page.py` | every line `PASS` |
 | The pilot's network and custody node, offline, with a real Bitcoin Core | `check/pilot_node.sh` | every line `PASS` |

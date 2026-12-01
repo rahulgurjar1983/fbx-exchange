@@ -339,7 +339,6 @@ struct Server {
     nonce: std::sync::atomic::AtomicU64,
     http: reqwest_lite::Client,
     parts: Parts,
-    feed: Arc<FixedFeed>,
 }
 
 mod reqwest_lite {
@@ -10848,7 +10847,7 @@ async fn a_source_error_never_returns_a_partial_page() {
     assert_eq!(status, 503, "{unavailable}");
     assert_eq!(
         unavailable,
-        json!({"code": "unavailable"}),
+        json!({"code": "unavailable", "outcome": "unknown"}),
         "a source failure returns no page: {unavailable}"
     );
 }
@@ -15456,7 +15455,7 @@ async fn reference_price_is_in_dollars_per_whole_asset() {
 #[tokio::test]
 async fn reference_price_fails_when_no_usable_price_exists() {
     let (s, clock, feed) = price_server().await;
-    let no_price = (503, json!({"code": "price"}));
+    let no_price = (503, json!({"code": "price", "outcome": "unknown"}));
     feed.set(None);
     assert_eq!(reference_price(&s, "BTC").await, no_price, "no quote");
     let now = clock.now_utc().get();
@@ -16105,7 +16104,7 @@ async fn reference_price_is_unavailable_while_the_clock_is_in_a_fault() {
     feed.set(Some(quote_at(6_543_210, clock.now_utc())));
     assert_eq!(
         reference_price(&s, "BTC").await,
-        (503, json!({"code": "price"})),
+        (503, json!({"code": "price", "outcome": "unknown"})),
         "no price while the clock is in a fault"
     );
     clock.set_health(HEALTHY);
@@ -18304,6 +18303,446 @@ async fn a_shutdown_after_the_lease_lapsed_under_a_running_writer_fails_with_the
     assert!(!released, "a lapsed lease is not released");
 }
 
+/// A whole answer: its status, its `Retry-After` in whole seconds if it has one, and its body.
+struct Told {
+    status: u16,
+    retry_after: Option<u64>,
+    body: Value,
+}
+
+fn told(status: u16, headers: &axum::http::HeaderMap, bytes: &[u8]) -> Told {
+    Told {
+        status,
+        retry_after: headers
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse().ok()),
+        body: if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(bytes).expect("a JSON answer")
+        },
+    }
+}
+
+impl Told {
+    /// A 503 with `code`, its `outcome` and a `Retry-After` of at least a second (plan 1zg 5.4).
+    fn refused(&self, code: &str, outcome: &str) {
+        assert_eq!(
+            (
+                self.status,
+                self.body["code"].as_str(),
+                self.body["outcome"].as_str()
+            ),
+            (503, Some(code), Some(outcome)),
+            "{}",
+            self.body
+        );
+        assert!(
+            self.retry_after.is_some_and(|s| s >= 1),
+            "a 503 {code} carries Retry-After in whole seconds: {:?}",
+            self.retry_after
+        );
+    }
+}
+
+impl Server {
+    async fn told(&self, key: &Key, method: &str, target: &str, body: &Value) -> Told {
+        let n = self.nonce.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let bytes = if body.is_null() {
+            Vec::new()
+        } else {
+            serde_json::to_vec(body).expect("json")
+        };
+        let ts = now_millis();
+        let sig = sign(&key.secret, &self.generation, ts, n, method, target, &bytes);
+        let headers = vec![
+            ("fbx-key", hex(&key.id)),
+            ("fbx-generation", self.generation.clone()),
+            ("fbx-timestamp", ts.to_string()),
+            ("fbx-nonce", n.to_string()),
+            ("fbx-signature", sig),
+            ("content-type", "application/json".to_owned()),
+        ];
+        let (status, headers, bytes) = self
+            .http
+            .send_with_headers(self.addr, method, target, &headers, bytes)
+            .await;
+        told(status, &headers, &bytes)
+    }
+
+    async fn open(&self, target: &str) -> Told {
+        let (status, headers, bytes) = self
+            .http
+            .send_with_headers(self.addr, "GET", target, &[], Vec::new())
+            .await;
+        told(status, &headers, &bytes)
+    }
+
+    /// `GET /v1/status` and `GET /v1/live` until status says `state`; live must be 200 with the
+    /// same state, as it is in every state (plan 1zg C6 and C6b).
+    async fn until_state(&self, state: &str) -> Told {
+        for _ in 0..200 {
+            let status = self.open("/v1/status").await;
+            if status.body["state"] == state {
+                let live = self.open("/v1/live").await;
+                assert_eq!(
+                    (live.status, live.body.clone()),
+                    (200, json!({"state": state})),
+                    "live answers 200 with the state in every state"
+                );
+                return status;
+            }
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "the 100 ms poll of `until_state`; 200 polls are the failure bound"
+            )]
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("status never said {state}");
+    }
+
+    async fn stop_writer(&self) {
+        connect(&env("FBX_TEST_DATABASE_URL"))
+            .await
+            .execute(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = $1",
+                &[&self.parts.role],
+            )
+            .await
+            .expect("the writer's sessions end");
+        let _refused = self.app.open_account(C).await;
+        until("markets answers stopped", || async {
+            let (status, bytes) = self
+                .http
+                .send(self.addr, "GET", "/v1/markets", &[], Vec::new())
+                .await;
+            let v: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            (status == 503 && v["code"] == "stopped").then_some((status, v))
+        })
+        .await;
+    }
+}
+
+const UNSYNCED: ClockHealth = ClockHealth {
+    offset_ns: 0,
+    error_ns: 10_000_000,
+    synced: false,
+};
+
+#[tokio::test]
+async fn status_answers_the_true_state_serving_and_live_answers_serving() {
+    let s = server().await;
+    let status = s.until_state("serving").await;
+    assert_eq!(status.status, 200, "{}", status.body);
+    assert_eq!(
+        status.body["generation"],
+        json!(s.generation),
+        "{}",
+        status.body
+    );
+    assert_eq!(status.retry_after, None, "only a 503 asks for a wait");
+}
+
+#[tokio::test]
+async fn status_answers_the_true_state_resuming_and_a_write_refused_resuming_is_not_applied() {
+    let clock = Arc::new(ManualClock::new(now_micros(), HEALTHY));
+    let p = parts().await;
+    let db = JournalDb::connect(&p.journal_url, "http", p.lease)
+        .await
+        .expect("the lease is free");
+    let writer = Writer::start(db, p.store.clone(), G1, now_micros(), TEST_CLOCK_ERROR_NS)
+        .await
+        .expect("start");
+    let s = Box::pin(serve_writer_with_service(
+        p,
+        Arc::clone(&clock),
+        config(),
+        writer,
+        BackupSource::None,
+        ServiceConfig {
+            seal_interval: fbx_budget::MIN_SEAL_INTERVAL,
+            custody_lease: fbx_budget::CUSTODY_LEASE,
+        },
+    ))
+    .await;
+    let a = ticking(&clock, trader(&s, A)).await;
+    ticking(&clock, s.until_state("serving")).await;
+    let missed = fbx_budget::MIN_SEAL_INTERVAL
+        .checked_mul(u32::try_from(fbx_budget::SKIPS_PER_STEP * 2).expect("small"))
+        .expect("in range");
+    clock.advance(missed);
+    let status = s.until_state("resuming").await;
+    status.refused("resuming", "not_applied");
+    let before = journal_head(&s).await;
+    let place = s
+        .told(&a, "POST", "/v1/orders", &order(1, "buy", 9_900_000, 1))
+        .await;
+    place.refused("resuming", "not_applied");
+    assert!(
+        requested_after(&s, before).await.is_empty(),
+        "a write refused resuming left no record of its own"
+    );
+    ticking(&clock, s.until_state("serving")).await;
+}
+
+#[tokio::test]
+async fn status_answers_the_true_state_paused_in_a_records_outage_and_each_records_code_is_classed()
+{
+    let s = server().await;
+    let a = trader(&s, A).await;
+    s.parts.cut.cut();
+    let pending = s
+        .told(&a, "POST", "/v1/orders", &order(1, "buy", 9_900_000, 1))
+        .await;
+    pending.refused("records_unavailable_pending", "unknown");
+    let status = s.until_state("paused").await;
+    status.refused("records_unavailable", "not_applied");
+    let before = journal_head(&s).await;
+    let place = s
+        .told(&a, "POST", "/v1/orders", &order(2, "buy", 9_900_000, 1))
+        .await;
+    place.refused("records_unavailable", "not_applied");
+    let read = s.told(&a, "GET", "/v1/balance", &Value::Null).await;
+    read.refused("records_unavailable", "not_applied");
+    assert!(
+        requested_after(&s, before).await.is_empty(),
+        "a write refused records_unavailable left no record of its own"
+    );
+    s.parts.cut.mend();
+    s.until_state("serving").await;
+}
+
+#[tokio::test]
+async fn status_answers_the_true_state_stopped_and_every_route_answers_stopped_as_unknown() {
+    let s = server().await;
+    let a = trader(&s, A).await;
+    s.stop_writer().await;
+    let status = s.until_state("stopped").await;
+    status.refused("stopped", "unknown");
+    s.told(&a, "POST", "/v1/orders", &order(1, "buy", 9_900_000, 1))
+        .await
+        .refused("stopped", "unknown");
+    s.told(&a, "GET", "/v1/balance", &Value::Null)
+        .await
+        .refused("stopped", "unknown");
+    s.open("/v1/markets").await.refused("stopped", "unknown");
+    s.open("/v1/backup-position")
+        .await
+        .refused("stopped", "unknown");
+}
+
+#[tokio::test]
+async fn a_write_refused_clock_is_not_applied_and_carries_retry_after() {
+    let clock = Arc::new(ManualClock::new(now_micros(), HEALTHY));
+    let s = serve_on(parts().await, Arc::clone(&clock)).await;
+    let a = ticking(&clock, trader(&s, A)).await;
+    clock.set_health(UNSYNCED);
+    let before = journal_head(&s).await;
+    let place = ticking(
+        &clock,
+        s.told(&a, "POST", "/v1/orders", &order(1, "buy", 9_900_000, 1)),
+    )
+    .await;
+    place.refused("clock", "not_applied");
+    assert!(
+        requested_after(&s, before).await.is_empty(),
+        "a write refused clock left no record of its own"
+    );
+}
+
+#[tokio::test]
+async fn a_withdrawal_refused_paused_is_not_applied_and_carries_retry_after() {
+    let (s, _, _) = funded_withdrawal_server_with_freeze(true, true).await;
+    let key = s.withdraw_key(A, &["127.0.0.1/32"]).await;
+    let before = journal_head(&s).await;
+    let mut body = withdrawal("0.001");
+    body["client_id"] = json!(2);
+    let answer = s.told(&key, "POST", "/v1/withdrawals", &body).await;
+    answer.refused("paused", "not_applied");
+    assert!(
+        requested_after(&s, before).await.is_empty(),
+        "a withdrawal refused paused left no record of its own"
+    );
+}
+
+async fn internal_told(router: axum::Router, path: &str) -> Told {
+    use axum::body::Body as HttpBody;
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+    let response = router
+        .oneshot(
+            axum::http::Request::builder()
+                .method("GET")
+                .uri(path)
+                .body(HttpBody::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+    let status = response.status().as_u16();
+    let headers = response.headers().clone();
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("a body")
+        .to_bytes();
+    told(status, &headers, &bytes)
+}
+
+#[tokio::test]
+async fn status_and_live_answer_on_the_custody_operator_and_verifier_listeners() {
+    let s = server().await;
+    let routers = || {
+        [
+            (
+                "custody",
+                fbx_api::internal::custody_api(s.app.service_handle()),
+            ),
+            (
+                "operator",
+                fbx_api::internal::operator_api(s.app.service_handle()),
+            ),
+            (
+                "verifier",
+                fbx_api::internal::verifier_api(s.app.service_handle()),
+            ),
+        ]
+    };
+    for (name, router) in routers() {
+        let status = internal_told(router.clone(), "/v1/status").await;
+        assert_eq!(
+            (status.status, status.body["state"].as_str()),
+            (200, Some("serving")),
+            "{name}: {}",
+            status.body
+        );
+        let live = internal_told(router, "/v1/live").await;
+        assert_eq!(
+            (live.status, live.body.clone()),
+            (200, json!({"state": "serving"})),
+            "{name}"
+        );
+    }
+    s.stop_writer().await;
+    s.until_state("stopped").await;
+    for (name, router) in routers() {
+        internal_told(router.clone(), "/v1/status")
+            .await
+            .refused("stopped", "unknown");
+        let live = internal_told(router, "/v1/live").await;
+        assert_eq!(
+            (live.status, live.body.clone()),
+            (200, json!({"state": "stopped"})),
+            "{name}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_auth_proxy_carries_retry_after_and_answers_stopped_once_the_lease_is_lost() {
+    let s = server().await;
+    let dead = {
+        let socket = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+        socket.local_addr().expect("an address")
+    };
+    let proxy = fbx_api::auth::Proxy::new(
+        fbx_api::auth::Kratos {
+            public: format!("http://{dead}").parse().expect("a URL"),
+            admin: format!("http://{dead}").parse().expect("a URL"),
+        },
+        Arc::new(s.app.clone()),
+    )
+    .expect("the proxy builds");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a port");
+    let front = listener.local_addr().expect("an address");
+    let router = proxy
+        .router()
+        .into_make_service_with_connect_info::<SocketAddr>();
+    tokio::spawn(async move { axum::serve(listener, router).await.expect("serves") });
+    let whoami = || async {
+        let (status, headers, bytes) = s
+            .http
+            .send_with_headers(front, "GET", "/auth/sessions/whoami", &[], Vec::new())
+            .await;
+        told(status, &headers, &bytes)
+    };
+    whoami().await.refused("unavailable", "unknown");
+    s.stop_writer().await;
+    whoami().await.refused("stopped", "unknown");
+}
+
+#[test]
+fn every_503_is_built_by_the_unavailable_module() {
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(&src).expect("src") {
+        let path = entry.expect("an entry").path();
+        if path.file_name().is_some_and(|n| n == "unavailable.rs")
+            || path.extension().is_none_or(|e| e != "rs")
+        {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).expect("a source file");
+        for (n, line) in text.lines().enumerate() {
+            if line.contains("SERVICE_UNAVAILABLE")
+                || line.contains("(503,")
+                || line.contains("from_u16(503")
+            {
+                found.push(format!("{}:{}: {}", path.display(), n + 1, line.trim()));
+            }
+        }
+    }
+    assert!(
+        found.is_empty(),
+        "a 503 made outside fbx_api::unavailable may lack its code, Retry-After or outcome: {found:#?}"
+    );
+}
+
+#[test]
+fn the_internal_503s_carry_their_code_and_outcome() {
+    for (error, code) in [
+        (CustodyError::Backup, "backup"),
+        (
+            CustodyError::Failed("the journal".to_owned()),
+            "unavailable",
+        ),
+    ] {
+        let (status, body) = fbx_api::internal_protocol::error_answer(&error);
+        assert_eq!(
+            (status, body["code"].as_str(), body["outcome"].as_str()),
+            (503, Some(code), Some("unknown")),
+            "{body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_backup_position_not_yet_known_carries_retry_after_and_its_outcome() {
+    let p = parts().await;
+    let db = JournalDb::connect(&p.journal_url, "http", p.lease)
+        .await
+        .expect("the lease is free");
+    let writer = Writer::start(db, p.store.clone(), G1, now_micros(), TEST_CLOCK_ERROR_NS)
+        .await
+        .expect("start");
+    let s = Box::pin(serve_writer_with(
+        p,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        config(),
+        writer,
+        BackupSource::Verifier("backup".to_owned()),
+    ))
+    .await;
+    s.until_state("serving").await;
+    s.open("/v1/backup-position")
+        .await
+        .refused("backup", "unknown");
+}
+
 async fn seeded(p: &Parts, segments: u32) -> Writer {
     let db = JournalDb::connect(&p.journal_url, "http", p.lease)
         .await
@@ -18561,6 +19000,652 @@ async fn the_archive_walk_runs_at_start_and_again_at_midnight_utc_on_the_service
         u64::try_from(walked).expect("a count"),
         "the midnight walk starts where the first ended: {first} then {second}"
     );
+}
+
+async fn band_server() -> (Server, Arc<ManualClock>, Arc<FixedFeed>) {
+    band_server_on(RecordFormat::One).await
+}
+
+async fn band_server_on(format: RecordFormat) -> (Server, Arc<ManualClock>, Arc<FixedFeed>) {
+    band_server_every(format, Duration::from_hours(1)).await
+}
+
+async fn band_server_every(
+    format: RecordFormat,
+    seal_interval: Duration,
+) -> (Server, Arc<ManualClock>, Arc<FixedFeed>) {
+    let p = parts().await;
+    let writer = if format == RecordFormat::Two {
+        traders_format_2_writer(&p).await
+    } else {
+        let db = JournalDb::connect(&p.journal_url, "http", p.lease)
+            .await
+            .expect("the lease is free");
+        Writer::start(db, p.store.clone(), G1, now_micros(), TEST_CLOCK_ERROR_NS)
+            .await
+            .expect("start")
+    };
+    let clock = Arc::new(ManualClock::new(now_micros(), HEALTHY));
+    let feed = Arc::new(FixedFeed::new(None));
+    let s = Box::pin(serve_writer_with_feed(
+        p,
+        Arc::clone(&clock),
+        config(),
+        writer,
+        BackupSource::None,
+        ServiceConfig {
+            seal_interval,
+            custody_lease: fbx_budget::CUSTODY_LEASE,
+        },
+        Arc::clone(&feed),
+    ))
+    .await;
+    #[expect(clippy::disallowed_methods, reason = "the served loop's first steps")]
+    ticking(&clock, tokio::time::sleep(fbx_budget::TICK * 2)).await;
+    (s, clock, feed)
+}
+
+/// Waits for two service turns after the call: a reply comes from a turn's dispatch and that
+/// turn publishes after it, so the second reply follows the first turn's publication.
+async fn after_a_published_turn(s: &Server) {
+    for _ in 0..2 {
+        s.app.journal_head().await.expect("the service answers");
+    }
+}
+
+#[tokio::test]
+async fn markets_states_the_reference_its_time_and_the_prices_accepted_now() {
+    let (s, clock, feed) = band_server().await;
+    let at = clock.now_utc();
+    feed.set(Some(quote_at(5_946_003, at)));
+    after_a_published_turn(&s).await;
+    let v = markets_of(&s).await;
+    assert_eq!(
+        v["reference"],
+        json!({"price": "59460.03", "time": time_text(at)}),
+        "{v}"
+    );
+    assert_eq!(v["collar_percent"], "10", "{v}");
+    assert_eq!(
+        v["accepted"],
+        json!({"buy_max": "65406.03", "sell_min": "53514.03"}),
+        "a 10% collar on 5,946,003 ticks: 6,540,603.3 rounds down for a buy, 5,351,402.7 up for a sell: {v}"
+    );
+}
+
+#[tokio::test]
+async fn markets_says_no_reference_when_the_exchange_has_none() {
+    let (s, _clock, feed) = band_server().await;
+    feed.set(None);
+    after_a_published_turn(&s).await;
+    let v = markets_of(&s).await;
+    assert_eq!(v["reference"], Value::Null, "{v}");
+    assert_eq!(v["accepted"], Value::Null, "{v}");
+    assert_eq!(v["collar_percent"], "10", "{v}");
+}
+
+fn ticks_of(text: &Value) -> u64 {
+    let text = text.as_str().expect("a decimal string");
+    let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
+    let cents = format!("{fraction:0<2}");
+    assert_eq!(cents.len(), 2, "{text} has at most two decimal places");
+    format!("{whole}{cents}")
+        .parse()
+        .expect("a whole number of ticks")
+}
+
+#[tokio::test]
+async fn the_prices_markets_accepts_now_are_the_engines_own_edges() {
+    let (s, clock, feed) = band_server().await;
+    let mut keys = Vec::new();
+    for account in [A, B] {
+        ticking(&clock, s.app.open_account(account))
+            .await
+            .expect("provisioned");
+        let key = s.key(account, Scope::Trade, &[]).await;
+        let (status, v) = ticking(&clock, s.call(&key, "POST", "/v1/faucet", Value::Null)).await;
+        assert_eq!(status, 200, "{v}");
+        keys.push(key);
+    }
+    feed.set(Some(quote_at(5_946_003, clock.now_utc())));
+    after_a_published_turn(&s).await;
+    let v = markets_of(&s).await;
+    let buy_max = ticks_of(&v["accepted"]["buy_max"]);
+    let sell_min = ticks_of(&v["accepted"]["sell_min"]);
+    for (key, client_id, side, price, want) in [
+        (&keys[0], 1, "buy", buy_max + 1, Some("collar")),
+        (&keys[0], 2, "buy", buy_max, None),
+        (&keys[1], 3, "sell", sell_min - 1, Some("collar")),
+        (&keys[1], 4, "sell", sell_min, None),
+    ] {
+        feed.set(Some(quote_at(5_946_003, clock.now_utc())));
+        let (status, answer) = ticking(
+            &clock,
+            s.call(key, "POST", "/v1/orders", order(client_id, side, price, 1)),
+        )
+        .await;
+        match want {
+            Some(code) => assert_eq!(
+                (status, answer["code"].clone()),
+                (409, json!(code)),
+                "a {side} at {price} ticks: {answer}"
+            ),
+            None => assert_eq!(
+                (status, answer["reply"].clone()),
+                (200, json!("accepted")),
+                "a {side} at {price} ticks: {answer}"
+            ),
+        }
+    }
+}
+
+/// A format-2 launch with A holding 1,000 USDT and B 1 BTC, credited through custody: under
+/// format 2 the faucet draws on the houses, which hold nothing here.
+async fn traders_format_2_writer(p: &Parts) -> Writer {
+    let mut writer = custody_writer_with_extra_rails(p, true).await;
+    let rail = "USDT/ethereum-anvil";
+    let address = "0xdepositaddressforaccountaaaaaaaaaaaaaaaa";
+    writer.request_address(A, rail).expect("ask");
+    writer
+        .address(A, rail, address.to_owned(), now_micros())
+        .await
+        .expect("address");
+    let identity = fbx_journal::Identity {
+        amount: 1_000_000_000_u128.into(),
+        k: 0,
+        network: "ethereum-anvil".to_owned(),
+        to: address.to_owned(),
+        token: Some("0x5FbDB2315678afecb367f032d93F642f64180aa3".to_owned()),
+        txid: [5; 32],
+    };
+    writer
+        .credit(
+            rail,
+            identity,
+            fbx_journal::Block {
+                hash: [2; 32],
+                height: 1,
+            },
+            now_micros(),
+        )
+        .await
+        .expect("credit A");
+    fund_account_b(&mut writer, "BTC/bitcoin-regtest").await;
+    archive_all(&mut writer).await;
+    writer
+}
+
+/// A buy and a sell at 101000.00 rest under a feed mid of 100000.00; the archive is cut and the
+/// next seal clears them. Until the outcome is public under spec 1 rule 13 (in the bucket and,
+/// under record format 2, confirmed), `/v1/markets` serves the feed's reference and band; then
+/// the clear's, at its outcome's time.
+async fn a_clear_is_served_only_once_public(format: RecordFormat) {
+    let (s, clock, feed) = band_server_on(format).await;
+    let mut keys = Vec::new();
+    for account in [A, B] {
+        if format == RecordFormat::One {
+            ticking(&clock, s.app.open_account(account))
+                .await
+                .expect("provisioned");
+        }
+        let key = s.key(account, Scope::Trade, &[]).await;
+        if format == RecordFormat::One {
+            let (status, v) =
+                ticking(&clock, s.call(&key, "POST", "/v1/faucet", Value::Null)).await;
+            assert_eq!(status, 200, "{v}");
+        }
+        keys.push(key);
+    }
+    feed.set(Some(quote_at(10_000_000, clock.now_utc())));
+    for (key, client_id, side) in [(&keys[0], 1, "buy"), (&keys[1], 2, "sell")] {
+        let (status, v) = ticking(
+            &clock,
+            s.call(
+                key,
+                "POST",
+                "/v1/orders",
+                order(client_id, side, 10_100_000, 1),
+            ),
+        )
+        .await;
+        assert_eq!(
+            (status, v["reply"].clone()),
+            (200, json!("accepted")),
+            "{v}"
+        );
+    }
+    let hour = micros_of(Duration::from_hours(1));
+    let now = clock.now_utc().get();
+    let seal = (now / hour + 1) * hour;
+    s.parts.cut.cut();
+    feed.set(Some(quote_at(10_000_000, UtcMicros::new(seal))));
+    clock.advance(Duration::from_micros(seal + 1_000 - now));
+    let admin = connect(&s.parts.journal_admin).await;
+    let (_, outcome) = until("the seal's clear commits", || async {
+        journal_records(&admin)
+            .await
+            .into_iter()
+            .find_map(|r| match r.body {
+                Body::Outcome {
+                    outcome: fbx_journal::RecordedOutcome::Clear { price, .. },
+                    ..
+                } => Some((
+                    200,
+                    json!({"price": price.ticks(), "time": time_text(r.time)}),
+                )),
+                _ => None,
+            })
+    })
+    .await;
+    assert_eq!(outcome["price"], 10_100_000, "{outcome}");
+    after_a_published_turn(&s).await;
+    let withheld = markets_of(&s).await;
+    assert_eq!(
+        (withheld["reference"].clone(), withheld["accepted"].clone()),
+        (
+            json!({"price": "100000", "time": time_text(UtcMicros::new(seal))}),
+            json!({"buy_max": "110000", "sell_min": "90000"}),
+        ),
+        "the clear's outcome is not public yet, so the feed's reference and band are served: {withheld}"
+    );
+    s.parts.cut.mend();
+    let (_, public) = ticking(
+        &clock,
+        until("the clear is served once its outcome is public", || async {
+            let (status, v) = s.call_unsigned("GET", "/v1/markets").await;
+            (status == 200 && v["reference"]["price"] == "101000").then_some((status, v))
+        }),
+    )
+    .await;
+    assert_eq!(
+        (public["reference"].clone(), public["accepted"].clone()),
+        (
+            json!({"price": "101000", "time": outcome["time"]}),
+            json!({"buy_max": "111100", "sell_min": "90900"}),
+        ),
+        "{public}"
+    );
+}
+
+#[tokio::test]
+async fn markets_serves_a_clear_only_once_its_outcome_is_confirmed() {
+    a_clear_is_served_only_once_public(RecordFormat::Two).await;
+}
+
+#[tokio::test]
+async fn markets_serves_a_clear_only_once_the_bucket_has_its_outcome() {
+    a_clear_is_served_only_once_public(RecordFormat::One).await;
+}
+
+const MINUTE_SEALS: Duration = Duration::from_mins(1);
+
+async fn band_traders(s: &Server, clock: &Arc<ManualClock>, format: RecordFormat) -> Vec<Key> {
+    let mut keys = Vec::new();
+    for account in [A, B] {
+        if format == RecordFormat::One {
+            ticking(clock, s.app.open_account(account))
+                .await
+                .expect("provisioned");
+        }
+        let key = s.key(account, Scope::Trade, &[]).await;
+        if format == RecordFormat::One {
+            let (status, v) = ticking(clock, s.call(&key, "POST", "/v1/faucet", Value::Null)).await;
+            assert_eq!(status, 200, "{v}");
+        }
+        keys.push(key);
+    }
+    keys
+}
+
+async fn rest_a_cross(
+    s: &Server,
+    clock: &Arc<ManualClock>,
+    keys: &[Key],
+    first_id: u64,
+    price: u64,
+) {
+    for (key, client_id, side) in [
+        (&keys[0], first_id, "buy"),
+        (&keys[1], first_id + 1, "sell"),
+    ] {
+        let (status, v) = ticking(
+            clock,
+            s.call(key, "POST", "/v1/orders", order(client_id, side, price, 1)),
+        )
+        .await;
+        assert_eq!(
+            (status, v["reply"].clone()),
+            (200, json!("accepted")),
+            "{v}"
+        );
+    }
+}
+
+fn to_the_next_minute_seal(clock: &ManualClock, feed: &FixedFeed) {
+    let every = micros_of(MINUTE_SEALS);
+    let now = clock.now_utc().get();
+    let seal = (now / every + 1) * every;
+    feed.set(Some(quote_at(10_000_000, UtcMicros::new(seal))));
+    clock.advance(Duration::from_micros(seal + 1_000 - now));
+}
+
+async fn outcomes_and_clears(admin: &Client) -> (usize, Vec<(u64, UtcMicros)>) {
+    let records = journal_records(admin).await;
+    let outcomes = records
+        .iter()
+        .filter(|r| matches!(r.body, Body::Outcome { .. }))
+        .count();
+    let clears = records
+        .iter()
+        .filter_map(|r| match r.body {
+            Body::Outcome {
+                outcome: fbx_journal::RecordedOutcome::Clear { price, .. },
+                ..
+            } => Some((price.ticks(), r.time)),
+            _ => None,
+        })
+        .collect();
+    (outcomes, clears)
+}
+
+async fn until_outcomes(admin: &Client, what: &str, outcomes: usize) -> Vec<(u64, UtcMicros)> {
+    until(what, || async {
+        let (n, _) = outcomes_and_clears(admin).await;
+        (n >= outcomes).then_some((200, Value::Null))
+    })
+    .await;
+    outcomes_and_clears(admin).await.1
+}
+
+async fn served(s: &Server) -> Value {
+    after_a_published_turn(s).await;
+    let v = markets_of(s).await;
+    json!({"reference": v["reference"], "accepted": v["accepted"]})
+}
+
+/// Mends the cut archive with the clock untrusted, so the bucket takes the records a restart
+/// inherited but no format-2 outcome among them is confirmed (`segment_confirmed` needs a
+/// trusted reading), and returns the first `/v1/markets` answer once the records are in the
+/// bucket; then trusts the clock again.
+async fn first_answer_once_mended(s: &Server, clock: &Arc<ManualClock>) -> Value {
+    clock.set_health(ClockHealth {
+        synced: false,
+        ..HEALTHY
+    });
+    s.parts.cut.mend();
+    let (_, v) = ticking(
+        clock,
+        until("markets answers once mended", || async {
+            let (status, body) = s
+                .http
+                .send(s.addr, "GET", "/v1/markets", &[], Vec::new())
+                .await;
+            (status == 200).then(|| {
+                let v: Value = serde_json::from_slice(&body).expect("json");
+                (
+                    200,
+                    json!({"reference": v["reference"], "accepted": v["accepted"]}),
+                )
+            })
+        }),
+    )
+    .await;
+    clock.set_health(HEALTHY);
+    v
+}
+
+/// Shuts the server's service down, so its writer puts nothing more, and starts a new writer on
+/// the same journal and bucket, at the manual clock's time and stamped by it, as `main.rs` starts
+/// one. With `cut`, the archive is cut again once the new writer has started, so the records the
+/// last writer left out of the bucket stay out.
+async fn restart_band_server(
+    s: Server,
+    clock: &Arc<ManualClock>,
+    feed: &Arc<FixedFeed>,
+    cut: bool,
+) -> Server {
+    let Server {
+        app, parts, nonce, ..
+    } = s;
+    app.shutdown().await.expect("the last service stops");
+    drop(app);
+    release_the_writer_lease(&parts).await;
+    parts.cut.mend();
+    let db = JournalDb::connect(&parts.journal_url, "http-restart", parts.lease)
+        .await
+        .expect("the lease is free");
+    let stamps = Arc::clone(clock);
+    let writer = Writer::start_stamped(
+        db,
+        parts.store.clone(),
+        G1,
+        clock.now_utc(),
+        TEST_CLOCK_ERROR_NS,
+        move || {
+            let (now, health) = stamps.reading();
+            health.synced.then_some((now, health.error_ns))
+        },
+    )
+    .await
+    .expect("restart");
+    if cut {
+        parts.cut.cut();
+    }
+    let s = Box::pin(serve_writer_with_feed(
+        parts,
+        Arc::clone(clock),
+        config(),
+        writer,
+        BackupSource::None,
+        ServiceConfig {
+            seal_interval: MINUTE_SEALS,
+            custody_lease: fbx_budget::CUSTODY_LEASE,
+        },
+        Arc::clone(feed),
+    ))
+    .await;
+    s.nonce.store(nonce.into_inner(), Ordering::SeqCst);
+    #[expect(clippy::disallowed_methods, reason = "the served loop's first steps")]
+    ticking(clock, tokio::time::sleep(fbx_budget::TICK * 2)).await;
+    s
+}
+
+/// A9 (plan 1zj section 4.1): a restart serves what the service would have served without it.
+/// At a 1-minute seal, clear 1 at 101000.00 is public. Under a cut archive a seal with no trade
+/// leaves later records out of the bucket; after a restart the bucket takes them with the clock
+/// untrusted, so under format 2 none is confirmed, and the first answer serves clear 1. Clear 2
+/// at 102000.00 commits under a cut; after a restart the first answer serves clear 1 under
+/// format 2 (clear 2 waits for its confirmation) and clear 2 under format 1 (the bucket copy
+/// makes it public); with the clock trusted, clear 2. With no clear inside rule 3's 10 minutes,
+/// a restart serves the feed. Under format 1 the gate opens only once the bucket holds the
+/// journal's head, so the first build's head-tagged clear was public then too: there this is a
+/// guard, and format 2 is the case the first build failed.
+async fn a_restart_serves_the_clear_it_served_before(format: RecordFormat) {
+    let (mut s, clock, feed) = band_server_every(format, MINUTE_SEALS).await;
+    let keys = band_traders(&s, &clock, format).await;
+    let admin = connect(&s.parts.journal_admin).await;
+    feed.set(Some(quote_at(10_000_000, clock.now_utc())));
+    rest_a_cross(&s, &clock, &keys, 1, 10_100_000).await;
+    let (before, _) = outcomes_and_clears(&admin).await;
+    to_the_next_minute_seal(&clock, &feed);
+    let clears = until_outcomes(&admin, "clear 1 commits", before + 1).await;
+    assert_eq!(clears.len(), 1, "{clears:?}");
+    let first = json!({
+        "reference": {"price": "101000", "time": time_text(clears[0].1)},
+        "accepted": {"buy_max": "111100", "sell_min": "90900"},
+    });
+    ticking(
+        &clock,
+        until("clear 1 is served once public", || async {
+            let v = served(&s).await;
+            (v == first).then_some((200, v))
+        }),
+    )
+    .await;
+
+    s.parts.cut.cut();
+    let (before, _) = outcomes_and_clears(&admin).await;
+    to_the_next_minute_seal(&clock, &feed);
+    until_outcomes(&admin, "a seal with no trade commits", before + 1).await;
+    s = restart_band_server(s, &clock, &feed, true).await;
+    assert_eq!(
+        first_answer_once_mended(&s, &clock).await,
+        first,
+        "after a restart with later records not yet public, the newest public clear is served"
+    );
+
+    rest_a_cross(&s, &clock, &keys, 3, 10_200_000).await;
+    s.parts.cut.cut();
+    let (before, _) = outcomes_and_clears(&admin).await;
+    to_the_next_minute_seal(&clock, &feed);
+    let clears = until_outcomes(&admin, "clear 2 commits", before + 1).await;
+    assert_eq!(clears.len(), 2, "{clears:?}");
+    let second = json!({
+        "reference": {"price": "102000", "time": time_text(clears[1].1)},
+        "accepted": {"buy_max": "112200", "sell_min": "91800"},
+    });
+    s = restart_band_server(s, &clock, &feed, true).await;
+    assert_eq!(
+        first_answer_once_mended(&s, &clock).await,
+        if format == RecordFormat::Two {
+            first
+        } else {
+            second.clone()
+        },
+        "after a restart with the newest clear in the bucket but, under format 2, not confirmed"
+    );
+    ticking(
+        &clock,
+        until("clear 2 is served once public", || async {
+            let v = served(&s).await;
+            (v == second).then_some((200, v))
+        }),
+    )
+    .await;
+
+    clock.advance(fbx_budget::LAST_CLEAR_AGE + MINUTE_SEALS);
+    s = restart_band_server(s, &clock, &feed, false).await;
+    let quoted = clock.now_utc();
+    feed.set(Some(quote_at(10_000_000, quoted)));
+    assert_eq!(
+        served(&s).await,
+        json!({
+            "reference": {"price": "100000", "time": time_text(quoted)},
+            "accepted": {"buy_max": "110000", "sell_min": "90000"},
+        }),
+        "after a restart with no clear inside rule 3's window, the feed is served"
+    );
+}
+
+#[tokio::test]
+async fn a_restart_serves_the_clear_it_served_before_format_1() {
+    a_restart_serves_the_clear_it_served_before(RecordFormat::One).await;
+}
+
+#[tokio::test]
+async fn a_restart_serves_the_clear_it_served_before_format_2() {
+    a_restart_serves_the_clear_it_served_before(RecordFormat::Two).await;
+}
+
+/// The statements `Writer::recent_clears` makes on a journal with `old` outcomes more than rule
+/// 3's 10 minutes before 3 newer ones, none of them a clear.
+async fn recent_clear_statements(old: u64) -> usize {
+    let p = parts().await;
+    let trace = fbx_io::trace::Trace::default();
+    let db = JournalDb::connect(&p.journal_url, "http", p.lease)
+        .await
+        .expect("the lease is free")
+        .traced(trace.clone());
+    let mut writer = Writer::start(db, p.store.clone(), G1, now_micros(), TEST_CLOCK_ERROR_NS)
+        .await
+        .expect("start");
+    let every = micros_of(MINUTE_SEALS);
+    let first = now_micros().get().next_multiple_of(every);
+    let newer = first + every * old + micros_of(fbx_budget::LAST_CLEAR_AGE);
+    for at in (0..old)
+        .map(|i| first + every * i)
+        .chain((0..3).map(|i| newer + every * i))
+    {
+        let at = UtcMicros::new(at);
+        writer
+            .seal(at, at, Some(Price::new(10_000_000)))
+            .await
+            .expect("seal");
+        writer
+            .outcome(at, TEST_CLOCK_ERROR_NS)
+            .await
+            .expect("outcome");
+    }
+    trace.clear();
+    let clears = writer.recent_clears(|_| true).await.expect("the read");
+    assert!(clears.is_empty(), "{clears:?}");
+    trace
+        .events()
+        .iter()
+        .filter(|e| matches!(e, fbx_io::trace::Event::Op(fbx_budget::Op::Statement)))
+        .count()
+}
+
+/// A10 (plan 1zj section 4.1): the start's read of the clears inside rule 3's window reads the
+/// outcomes inside it and one before, however long the journal is.
+#[tokio::test]
+async fn the_starts_read_of_recent_clears_does_not_grow_with_the_journal() {
+    let short = recent_clear_statements(3).await;
+    let long = recent_clear_statements(300).await;
+    assert_eq!(
+        (short, long),
+        (4, 4),
+        "three outcomes inside the window and the first before it, at 3 and at 300 older outcomes"
+    );
+}
+
+fn cache_control(headers: &axum::http::HeaderMap) -> Vec<String> {
+    headers
+        .get_all("cache-control")
+        .iter()
+        .map(|v| v.to_str().expect("ascii").to_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn every_markets_answer_is_no_store_without_credentials() {
+    let s = server().await;
+    let a = trader(&s, A).await;
+    let (status, headers, body) = s
+        .http
+        .send_with_headers(s.addr, "GET", "/v1/markets", &[], Vec::new())
+        .await;
+    assert_eq!(
+        (status, cache_control(&headers)),
+        (200, vec!["no-store".to_owned()]),
+        "an unsigned markets answer: {}",
+        String::from_utf8_lossy(&body)
+    );
+    connect(&env("FBX_TEST_DATABASE_URL"))
+        .await
+        .execute(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = $1",
+            &[&s.parts.role],
+        )
+        .await
+        .expect("the writer's sessions end");
+    s.call(&a, "POST", "/v1/orders", order(1, "buy", 9_900_000, 1))
+        .await;
+    let (_, refused) = until("an unsigned markets answer refused as stopped", || async {
+        let (status, headers, body) = s
+            .http
+            .send_with_headers(s.addr, "GET", "/v1/markets", &[], Vec::new())
+            .await;
+        let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        (status == 503 && v["code"] == "stopped").then(|| {
+            (
+                status,
+                json!({"cache": cache_control(&headers), "answer": v}),
+            )
+        })
+    })
+    .await;
+    assert_eq!(refused["cache"], json!(["no-store"]), "{refused}");
 }
 
 const CANCEL_AFTER: &str = "/v1/orders/cancel-after";
