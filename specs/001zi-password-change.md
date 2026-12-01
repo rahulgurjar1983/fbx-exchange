@@ -73,7 +73,12 @@ with a registered, verified, TOTP-enrolled identity at AAL2. No password or code
 - **Other sessions** (fact 7): Kratos ends them at the change. Another browser signed in to the
   same account gets 401 at its next read and shows Sign in with the page's existing words "your
   session ended; sign in again". The browser that made the change stays signed in. API keys
-  are not revoked; a person who wants a key gone revokes it in the keys list. If anything that opens Trading reports a
+  are not revoked; a person who wants a key gone revokes it in the keys list.
+- An order that browser holds pending (plan 1zg slice 3, sent again on its `client_id` after an
+  outage) is never placed: any resend after the change answers 401, the page ends the session
+  as above, and the pending order goes with the ended session, so nothing is sent after Sign in
+  shows and signing in again does not send it. The page says only "your session ended; sign in
+  again"; the order's absence shows in the history. If anything that opens Trading reports a
   failure (for example `/v1/markets` answers 503, the keys read fails, or a session read ends the
   session), the status says both facts: "your password is changed, but " and that failure's own
   words, on the screen the failure leaves (Change password, Trading or Sign in).
@@ -135,7 +140,12 @@ on today's page, which has no "Change password" button.
    the change then succeeds. It uses the browser that signed in with the new password in check 8,
    since check 7's other browser is signed out. In the full run the wait overlaps the other
    checks.
-10. `check/pilot_front.py` 2.7 `pilot_kratos_signs_out_the_other_sessions_at_a_password_change`:
+10. `a_password_change_elsewhere_ends_the_session_and_its_pending_order_is_never_placed`
+   (`check/page_e2e/outage_browser.py`, in the full page check and `outage-check`): an order
+   pending in an outage, a password change from a second browser, then the outage ends: every
+   order post after the change answers 401, the page shows Sign in with the words above, no
+   order post follows, and after signing in again the `client_id` is not in the history.
+11. `check/pilot_front.py` 2.7 `pilot_kratos_signs_out_the_other_sessions_at_a_password_change`:
    the rendered pilot Kratos file has the same hook as the local one, which checks 7 to 9 run.
 
 The Sign up note check takes the new line.
@@ -144,8 +154,8 @@ The Sign up note check takes the new line.
 
 1. **Revoke other sessions at a password change?** Closed 2026-12-01, owner: yes. The
    `revoke_active_sessions` hook goes under `selfservice.flows.settings.after.password` in
-   `deploy/kratos/kratos.yml` and `deploy/aws/kratos.pilot.yml.j2` (fact 7, section 4, checks 7
-   and 10). The changing session stays; API keys stay.
+   `deploy/kratos/kratos.yml` and `deploy/aws/kratos.pilot.yml.j2` (fact 7, section 4, checks 7,
+   10 and 11). The changing session stays; API keys stay.
 2. **Confirm with the password instead of signing out.** Closed 2026-12-01, as recommended:
    keep the sign-out (fewer states, the same words as a normal sign-in). Fact 5's refresh login
    is a later polish, not this plan.
