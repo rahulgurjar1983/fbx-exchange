@@ -16,6 +16,11 @@ mock_provider "aws" {
       dkim_tokens = ["dkimonetoken", "dkimtwotoken", "dkimthreetoken"]
     }
   }
+  mock_resource "aws_eip" {
+    defaults = {
+      public_ip = "198.51.100.7"
+    }
+  }
 }
 
 mock_provider "aws" {
