@@ -215,6 +215,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - run: check/ci_slot.sh
       - name: decide
         id: decide
         env:
@@ -228,6 +229,7 @@ jobs:
     timeout-minutes: 80
     steps:
       - uses: actions/checkout@{PIN}
+      - run: check/ci_slot.sh
       - run: check/pilot_deploy.sh
   ci-gate:
     needs: [changes, check, deploy-offline]
@@ -238,6 +240,7 @@ jobs:
       - uses: actions/checkout@{PIN}
         with:
           persist-credentials: false
+      - run: check/ci_slot.sh
       - name: python for alls-green
         run: |
           mkdir -p "$RUNNER_TEMP/python-link"
@@ -252,6 +255,7 @@ jobs:
     timeout-minutes: 65
     steps:
       - uses: actions/checkout@{PIN}
+      - run: check/ci_slot.sh
       - run: true
 """
 
@@ -269,7 +273,10 @@ GATED_PLANTS = {
     "ci-gate on another action": GATED.replace(ALLS_GREEN, "someone/all-green@b5b5b37504aa4183270bd3d855c52a67f212be35"),
     "ci-gate with jobs from a subset": GATED.replace(GATE_JOBS, "${{ toJSON(needs.check) }}"),
     "ci-gate with an extra step": GATED.replace("      - uses: " + ALLS_GREEN, "      - run: exit 0\n      - uses: " + ALLS_GREEN),
-    "ci-gate without its checkout, so the step shell is missing": GATED.replace("      - uses: actions/checkout@" + PIN + "\n        with:\n          persist-credentials: false\n      - name: python", "      - name: python"),
+    "ci-gate without its checkout, so the step shell is missing": GATED.replace("      - uses: actions/checkout@" + PIN + "\n        with:\n          persist-credentials: false\n" + SLOT + "      - name: python", SLOT + "      - name: python"),
+    "ci-gate without its slot step": GATED.replace("          persist-credentials: false\n" + SLOT + "      - name: python", "          persist-credentials: false\n      - name: python"),
+    "ci-gate with its slot step after the python link": GATED.replace(SLOT + "      - name: python for alls-green\n        run: |\n          mkdir -p \"$RUNNER_TEMP/python-link\"\n          ln -sf /usr/bin/python3 \"$RUNNER_TEMP/python-link/python\"\n          echo \"$RUNNER_TEMP/python-link\" >> \"$GITHUB_PATH\"\n", "      - name: python for alls-green\n        run: |\n          mkdir -p \"$RUNNER_TEMP/python-link\"\n          ln -sf /usr/bin/python3 \"$RUNNER_TEMP/python-link/python\"\n          echo \"$RUNNER_TEMP/python-link\" >> \"$GITHUB_PATH\"\n" + SLOT),
+    "ci-gate with a second slot step in place of the python link": GATED.replace("      - name: python for alls-green\n        run: |\n          mkdir -p \"$RUNNER_TEMP/python-link\"\n          ln -sf /usr/bin/python3 \"$RUNNER_TEMP/python-link/python\"\n          echo \"$RUNNER_TEMP/python-link\" >> \"$GITHUB_PATH\"\n", SLOT),
     "ci-gate with no gate step": GATED.replace("      - uses: " + ALLS_GREEN + "\n        with:\n          jobs: " + GATE_JOBS + "\n          allowed-skips: " + GATE_SKIPS + "\n", ""),
     "ci-gate whose alls-green step may fail": GATED.replace("      - uses: " + ALLS_GREEN, "      - continue-on-error: true\n        uses: " + ALLS_GREEN),
     "check with a job-level if": GATED.replace("  check:\n    runs-on:", "  check:\n    if: github.event_name == 'push'\n    runs-on:"),
@@ -286,6 +293,9 @@ GATED_PLANTS = {
     "changes running another command": GATED.replace('run: check/ci_changes.sh "$GITHUB_EVENT_NAME" "$BASE" "$HEAD"', 'run: echo deploy=skip >> "$GITHUB_OUTPUT"'),
     "changes answering after its decision": GATED.replace('run: check/ci_changes.sh "$GITHUB_EVENT_NAME" "$BASE" "$HEAD"', 'run: check/ci_changes.sh "$GITHUB_EVENT_NAME" "$BASE" "$HEAD" || echo deploy=skip >> "$GITHUB_OUTPUT"'),
     "changes comparing with the last push": GATED.replace("github.event.pull_request.base.sha", "github.event.before"),
+    "changes without its slot step": GATED.replace("          persist-credentials: false\n" + SLOT + "      - name: decide\n", "          persist-credentials: false\n      - name: decide\n"),
+    "changes with its slot step after its decision": GATED.replace(SLOT + "      - name: decide\n        id: decide\n        env:\n          BASE: ${{ github.event.pull_request.base.sha }}\n          HEAD: ${{ github.event.pull_request.head.sha }}\n        run: check/ci_changes.sh \"$GITHUB_EVENT_NAME\" \"$BASE\" \"$HEAD\"\n", "      - name: decide\n        id: decide\n        env:\n          BASE: ${{ github.event.pull_request.base.sha }}\n          HEAD: ${{ github.event.pull_request.head.sha }}\n        run: check/ci_changes.sh \"$GITHUB_EVENT_NAME\" \"$BASE\" \"$HEAD\"\n" + SLOT),
+    "changes with an extra step": GATED.replace(SLOT + "      - name: decide\n", SLOT + "      - run: exit 0\n      - name: decide\n"),
     "changes with an if": GATED.replace("  changes:\n    runs-on:", "  changes:\n    if: github.event_name == 'pull_request'\n    runs-on:"),
     "changes with its output from another step": GATED.replace("steps.decide.outputs.deploy", "steps.other.outputs.deploy"),
     "no changes job": GATED.replace("  changes:\n", "  changes-renamed:\n"),
