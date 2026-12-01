@@ -568,7 +568,8 @@ removed with `docker compose -p fbx-test-<run id> … down -v`, the same project
 | L.1 | `abandon_cancels_open_orders_and_the_new_identity_gets_a_new_account` (a user rests one order, runs `abandon`, registers again; the old account is observed as above) | break: `kratos delete identity` without step 1 gives `FAIL L.1: the old account has 1 open order`; without the script, no cancel happens |
 | L.2a | `lost_totp_reset_before_the_account_opens_keeps_the_identity` (enrolled user, no session yet so no account; `totp` reset says the identity holds no exchange account; password sign-in; re-enrol a new secret; password plus the new TOTP is `aal2` on the same identity id; its first session opens one account) | without the code the script does not say it read the key store: `FAIL L.2a: the reset did not say the identity holds no account`; a script that refuses every `totp` reset gives `FAIL L.2a: the totp reset exited 1` |
 | L.2b | `lost_totp_reset_on_a_funded_account_is_refused_and_points_to_abandon` (enrolled user with faucet funds and a resting order; `totp` reset exits 1 naming the account and `abandon`; the old TOTP device still gives `aal2`; same account id, same balance and the same open order) | without the code the reset removes TOTP and the tester is stranded: `FAIL L.2b: the totp reset of a funded account exited 0` |
-| L.3 | `lost_password_reset_keeps_the_same_account_and_balance` (same, with the `password` reset and the kept TOTP device) | without the script: `FAIL L.3: sign-in refused` |
+| L.3 | `lost_password_reset_keeps_the_same_account_and_balance` (same, with the `password` reset and the kept TOTP device) |
+| L.3b | `an_operator_password_reset_signs_out_the_sessions_open_before_it` (a session open before the `password` reset answers 401 after it; plan 1zi) | without the script: `FAIL L.3: sign-in refused` |
 | L.4 | `smoke_cleanup_deletes_only_smoke_identities` (on this stack: a tester-like identity and two smoke identities; cleanup by run id and `--sweep`; then `pilot-smoke-cleanup.sh` given `alice@example.test`, `smoke@pilot.fbatchex.com`, `xsmoke-<run id>-a@pilot.fbatchex.com` and `smoke-<run id>-a@other.example`) | without the pattern: `FAIL L.4: the tester-like identity was deleted`, or an argument accepted |
 | L.5 | `a_test_run_leaves_the_fbx_projects_volume_alone` (before the run: if `fbx_postgres` exists it is left as it is and only inspected; if not, the check creates `fbx_postgres` with the labels `com.docker.compose.project=fbx` and `com.docker.compose.volume=postgres` as a marker; after the run `docker volume inspect fbx_postgres` must still succeed; the check removes the marker only if it created it) | with `-p` dropped the run is project `fbx` and its `down -v` removes `fbx_postgres`: `FAIL L.5: fbx_postgres gone` |
 
@@ -611,7 +612,7 @@ output amends this plan.
 | 9 | The record bucket is untouched | `aws --profile fbx-pilot s3api list-object-versions --bucket fbx-pilot-records-primary-688090942172-us-east-1-an --query 'length(Versions[] \|\| \`[]\`)'` | `0`, as on 2026-11-23 |
 | 10 | No secret leaked | `python3 -I check/pilot_secret_paths.py` | every line `PASS` |
 | 11 | Memory fits | spike 3's log | under the headroom line, no OOM |
-| 12 | Identity resets keep or abandon accounts as stated | `python3 -I check/pilot_identity_local.py` | L.1, L.2a, L.2b, L.3, L.4 and L.5 `PASS`, exit 0, in CI; `docker volume ls` shows none of its volumes after |
+| 12 | Identity resets keep or abandon accounts as stated | `python3 -I check/pilot_identity_local.py` | L.1, L.2a, L.2b, L.3, L.3b, L.4 and L.5 `PASS`, exit 0, in CI; `docker volume ls` shows none of its volumes after |
 
 ## 11. Review rounds (Codex)
 
