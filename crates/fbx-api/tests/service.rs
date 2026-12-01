@@ -3033,3 +3033,43 @@ async fn arms_and_disarms_reaching_the_service_out_of_order_keep_the_newest() {
     );
     assert_eq!(cancel_alls(&r.bodies().await), 1);
 }
+
+#[tokio::test]
+async fn a_rearm_reaching_the_service_after_a_deadline_fired_keeps_the_account_held_until_the_old_cancel_all()
+ {
+    let w = world(true).await;
+    let mut r = run(&w, T0 + SECOND).await;
+    two_accounts(&mut r).await;
+    assert!(matches!(
+        r.handle(place(A, 1, Side::Buy, 9_900_000, 1)).await,
+        Ok(Reply::Accepted { .. })
+    ));
+    let (wall, mono) = deadline_in(&r, Duration::from_secs(5));
+    r.service.arm_timer(A, 1, wall, mono);
+    r.clock.advance(Duration::from_secs(5));
+    assert_eq!(
+        r.handle(place(A, 2, Side::Buy, 9_900_000, 1)).await,
+        Err(Refusal::Typed(Reason::Held)),
+        "the deadline fired at this reading"
+    );
+    let (wall, mono) = deadline_in(&r, Duration::from_mins(1));
+    r.service.arm_timer(A, 2, wall, mono);
+    assert_eq!(
+        r.handle(place(A, 3, Side::Buy, 9_900_000, 1)).await,
+        Err(Refusal::Typed(Reason::Held)),
+        "the re-arm does not lift the hold before the fired lapse's cancel-all"
+    );
+    r.advance(Duration::from_millis(300)).await;
+    assert_eq!(
+        cancel_alls(&r.bodies().await),
+        1,
+        "the fired lapse's cancel-all"
+    );
+    assert!(
+        matches!(
+            r.handle(place(A, 4, Side::Buy, 9_900_000, 1)).await,
+            Ok(Reply::Accepted { .. })
+        ),
+        "the newer arm lets places in after it"
+    );
+}
