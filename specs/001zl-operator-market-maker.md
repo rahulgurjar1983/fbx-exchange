@@ -230,13 +230,21 @@ be re-read after a later change; `op` timing follows 7.2.
    arm number rises to the lapse id, the head is the fence), then `lapsing` to `held` with the
    cancel's position. A store error tries that record again after `TIMER_RETRY`; a lost
    compare-and-set (a newer change committed) or a typed refusal ends it. No other task is
-   spawned per lapse.
+   spawned per lapse. Once per `TIMER_RETRY` of service steps the same task also reads the
+   store's `armed` timers and sends them to the writer, which takes only those of accounts it
+   has no entry for (overseer, 2026-12-01, Codex round 4 finding 1): a first arm the store
+   committed whose message never reached the writer, from a client that then died, is enforced
+   without a resend or a restart. One whose wall deadline has passed, or any while the wall
+   clock is untrusted, is due at once (fail closed). An account with an entry keeps it, so a
+   lost re-arm still fires at the older deadline. A store that does not answer leaves it to the
+   next look; the window of a lost first arm is one look plus the lookup bound.
 3. A change the key store commits first wins in the store; the writer follows the arm numbers.
    A re-arm whose message reaches the writer after the old deadline fired keeps the account held
    until the fired lapse's cancel-all is journaled (the entry carries it as owed), then follows
    the new arm; a re-arm after the store recorded the lapse gets `timer_lapsed`, as before. The
-   writer enforces only arms it has: an arm is answered 200 only once the writer has it, so a
-   client without that answer resends the same `op`, and the repeat sends the arm again.
+   writer enforces every arm the store holds: an arm is answered 200 only once the writer has
+   it, a client without that answer resends the same `op` (the repeat sends the arm again), and
+   a first arm nobody resends is taken by the look in item 2.
 
 A restart can journal one redundant cancel-all (a fired entry whose record was not yet made). An
 empty one still writes a `cancel_all` record with empty lists (`book.rs:1876-1891`), and changed
@@ -273,14 +281,21 @@ takes the lease.
 **Outage.** In a records outage every request, cancels included, is refused
 (`crates/fbx-api/src/service.rs:1166-1168`) and seals are skipped (`001-api-and-accounts.md:483-487`).
 A fired account's places are refused `held` (or for the outage); its cancel-all is sent at the
-first step after the outage. Still able to fill: a batch sealed before the outage, and orders the
+first step after the outage. Until the archive has that cancel-all, `GET`, the key list and the
+page show the timer `lapsing`, not `held` (accepted by the overseer, 2026-12-01): the store says
+`held` only for a cancel-all the archive has. Still able to fill: a batch sealed before the outage, and orders the
 first seal after it takes, if it beats the cancel-all. A key-store outage changes nothing on the
 safety path: the writer fires and cancels without it; only the display lags.
 
 **Capacity.** No cap on armed accounts: one table entry and one row per account. Each service
 step compares every entry's deadlines and sends at most `LAPSES_PER_SECOND` 32 (proposed) cancel-alls in a `LAPSE_WINDOW`, each with its own
 seal check, so a due seal is never behind a burst. The timer task holds at most one record per
-account and one store call. The cancel lane (7.6) is built with X7, not X2 (overseer,
+account and one store call. Detached arm and disarm changes (each runs on after its answer
+times out, so the store commit and the writer's message are never cut in half) are capped at
+`TIMER_CHANGES_WAITING` 16 waiting at once (a `tokio::sync::Semaphore`, the runtime's own
+bounded-permit tool; overseer, 2026-12-01, Codex round 4 finding 4): with none free a change is
+refused 503 `unavailable` at once, the table's "key store or writer down" row, and the client
+resends the same `op`. The cancel lane (7.6) is built with X7, not X2 (overseer,
 2026-11-30). A waiting lapse's account is already refused places, so only the cancel is late: by
 at most `ceil(N / 32)` s for `N` accounts due together, 32 s for 1,000.
 
@@ -293,7 +308,12 @@ timers and a slow store serves only after loading them; 1,000 armed accounts lap
 task count bounded; a suspend and a wall step each fire armed timers; lease loss with timers armed
 and `lapsing`, then succession, holds before any place and the old process journals nothing; a
 key without the option cannot arm or disarm; a stale `expect` gets `arm_stale`; a burst of
-`LAPSES_PER_SECOND` + 8 lapses keeps every seal on time and holds the waiting accounts.
+`LAPSES_PER_SECOND` + 8 lapses keeps every seal on time and holds the waiting accounts; a
+first arm committed in the store whose message is lost, never resent, still fires (and at once
+when its deadline has passed); changes timed out on a stalled store leave at most
+`TIMER_CHANGES_WAITING` tasks. The timer checks run on a manual clock half a seal interval past
+a seal time, so no seal falls inside one: a run that crossed the top of the hour on the real
+clock sealed a resting order mid-check (builder 5, 2026-12-01).
 
 ### 7.2 X3: mass cancel without a format change
 
