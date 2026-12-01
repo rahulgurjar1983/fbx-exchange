@@ -1214,6 +1214,7 @@ struct AppState {
     timers: Timers,
     timer_progress: watch::Sender<(Duration, u64, u64)>,
     timer_records: watch::Sender<usize>,
+    timer_changes: Arc<tokio::sync::Semaphore>,
     journal: Client,
     generation: String,
     seal_interval_ms: u64,
@@ -1620,6 +1621,10 @@ enum Command {
         account: AccountId,
         arm: u64,
         deadline: Option<(UtcMicros, Duration)>,
+        reply: oneshot::Sender<()>,
+    },
+    Adopt {
+        timers: Vec<crate::timers::Timer>,
         reply: oneshot::Sender<()>,
     },
     Read {
@@ -2091,6 +2096,9 @@ impl App {
                 timers,
                 timer_progress,
                 timer_records,
+                timer_changes: Arc::new(tokio::sync::Semaphore::new(
+                    fbx_budget::TIMER_CHANGES_WAITING,
+                )),
                 journal,
                 generation,
                 seal_interval_ms,
@@ -2834,6 +2842,7 @@ struct Records {
     pending: BTreeMap<AccountId, Record>,
     seen: Duration,
     looked: Duration,
+    reconciled: Duration,
     held: u64,
     cancels: u64,
 }
@@ -2915,11 +2924,44 @@ async fn record_one(timers: &Timers, account: AccountId, record: Record) -> Reco
     }
 }
 
+/// Sends the service every `armed` timer in the key store, for it to take those of accounts it
+/// has no entry for (a first arm whose message was lost), each bounded by the lookup bound. A
+/// store that does not answer leaves it to the next look. `false` once the service loop has
+/// ended.
+async fn reconcile(state: &AppState) -> bool {
+    let Ok(Ok(live)) = tokio::time::timeout(state.config.lookup_bound, state.timers.live()).await
+    else {
+        return true;
+    };
+    let timers: Vec<crate::timers::Timer> = live
+        .into_iter()
+        .filter(|t| t.state == TimerState::Armed)
+        .collect();
+    if timers.is_empty() {
+        return true;
+    }
+    let (reply, answer) = oneshot::channel();
+    let adopted = async {
+        state
+            .commands
+            .send(Command::Adopt { timers, reply })
+            .await
+            .ok()?;
+        answer.await.ok()
+    };
+    !matches!(
+        tokio::time::timeout(state.config.lookup_bound, adopted).await,
+        Ok(None)
+    )
+}
+
 /// The timer task (plan 1zl section 7.1, "The rule", item 2). The service enforces every
 /// deadline; this task only records in the key store what the service reports, for `GET`, the
 /// key list and the client's next `expect`. It makes one store call at a time, each bounded by
 /// the lookup bound; a store error tries that record again after `TIMER_RETRY`; a superseded
-/// record ends. It runs beside the service loop and ends with it, or when the fence moves.
+/// record ends. Once per `TIMER_RETRY` of service steps it also sends the service the store's
+/// `armed` timers ([`reconcile`]), so a first arm whose message was lost is enforced. It runs
+/// beside the service loop and ends with it, or when the fence moves.
 async fn record_lapses<C: Clock + 'static>(
     state: Arc<AppState>,
     clock: Arc<C>,
@@ -2965,6 +3007,13 @@ async fn record_lapses<C: Clock + 'static>(
                 Recorded::Stopped => return,
             }
             continue;
+        }
+        if records.seen >= records.reconciled {
+            let at = records.seen;
+            if !reconcile(&state).await {
+                return;
+            }
+            records.reconciled = at.saturating_add(fbx_budget::TIMER_RETRY);
         }
         records.looked = records.seen;
         state.timer_records.send_replace(records.pending.len());
@@ -3511,6 +3560,10 @@ async fn dispatch<C: Clock + 'static, F: Feed>(
                 Some((wall, mono)) => service.arm_timer(account, arm, wall, mono),
                 None => service.disarm_timer(account, arm),
             }
+            let _ = reply.send(());
+        }
+        Command::Adopt { timers, reply } => {
+            service.adopt_timers(&timers);
             let _ = reply.send(());
         }
         Command::Read { reply, .. } if service.outage() => refuse_outage_read(reply),
@@ -4569,7 +4622,7 @@ impl Command {
                 let _ = reply.send(Err("the writer has stopped".to_owned()));
                 return;
             }
-            Self::Timer { reply, .. } => return drop(reply),
+            Self::Timer { reply, .. } | Self::Adopt { reply, .. } => return drop(reply),
             Self::CancelWithdrawal { reply, .. }
             | Self::Withdrawal { reply, .. }
             | Self::Write { reply, .. }
@@ -6780,8 +6833,12 @@ async fn cancel_after(
             "the clock cannot be trusted, so no timer is armed",
         ));
     }
+    let Ok(waiting) = Arc::clone(&st.timer_changes).try_acquire_owned() else {
+        return st.error(ApiError::unavailable("the key store is unavailable"));
+    };
     let committing = Arc::clone(&st);
     let change = tokio::spawn(async move {
+        let _waiting = waiting;
         let changed = committing
             .timers
             .change(account, who, ask.change, ask.expect, ask.op, now)

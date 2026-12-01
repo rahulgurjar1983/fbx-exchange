@@ -338,6 +338,29 @@ impl Deadline {
     }
 }
 
+/// The entry of an `armed` timer read from the key store at `r`: due at once when `all_due`,
+/// while the wall clock is not trusted, or when its wall deadline is at or before now plus
+/// `margin`; otherwise due on the monotonic clock after the wall time left.
+fn armed_entry(arm: u64, deadline: UtcMicros, r: &Reading, margin: u64, all_due: bool) -> Deadline {
+    let wall = deadline.get();
+    let now = all_due || r.fault() || wall <= r.wall.get().saturating_add(margin);
+    let left = Duration::from_micros(wall.saturating_sub(r.wall.get()));
+    Deadline {
+        arm,
+        at: Some((
+            wall,
+            if now {
+                r.mono
+            } else {
+                r.mono.saturating_add(left)
+            },
+        )),
+        fired: false,
+        cancelled: false,
+        owed: None,
+    }
+}
+
 /// The service's cancel-after table and what it has not yet told the timer task.
 #[derive(Debug, Default)]
 struct Lapses {
@@ -1323,29 +1346,33 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
             };
             let entry = match (timer.state, timer.deadline) {
                 (TimerState::Armed, Some(deadline)) => {
-                    let wall = deadline.get();
-                    let now = all_due || r.fault() || wall <= r.wall.get().saturating_add(margin);
-                    let left = Duration::from_micros(wall.saturating_sub(r.wall.get()));
-                    Deadline {
-                        arm: timer.arm,
-                        at: Some((
-                            wall,
-                            if now {
-                                r.mono
-                            } else {
-                                r.mono.saturating_add(left)
-                            },
-                        )),
-                        fired: false,
-                        cancelled: false,
-                        owed: None,
-                    }
+                    armed_entry(timer.arm, deadline, &r, margin, all_due)
                 }
                 (TimerState::Lapsing, _) => lapsed(false),
                 (TimerState::Held, _) => lapsed(true),
                 (TimerState::Armed | TimerState::Disarmed, _) => continue,
             };
             self.lapses.table.insert(timer.account, entry);
+        }
+    }
+
+    /// Takes the key store's `armed` timers of accounts the table has no entry for: a first arm
+    /// the store committed whose message never reached the service (plan 1zl section 7.1, "The
+    /// rule", item 2). An account with an entry keeps it, so a lost re-arm still leaves the older
+    /// deadline to fire. One whose wall deadline has passed, and every one while the wall clock is
+    /// not trusted, is due at once.
+    pub fn adopt_timers(&mut self, timers: &[crate::timers::Timer]) {
+        use crate::timers::TimerState;
+        let r = self.read();
+        for timer in timers {
+            if let (TimerState::Armed, Some(deadline)) = (timer.state, timer.deadline)
+                && !self.lapses.table.contains_key(&timer.account)
+            {
+                self.lapses.table.insert(
+                    timer.account,
+                    armed_entry(timer.arm, deadline, &r, 0, false),
+                );
+            }
         }
     }
 

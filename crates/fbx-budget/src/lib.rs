@@ -213,6 +213,9 @@ pub const TIMER_WITNESS_BOUND: Duration = ms(1_000);
 pub const TIMER_RESTART_MARGIN: Duration = ms(1_000);
 /// The most lapse cancel-alls the service journals in a second (plan 1zl section 7.1, "Capacity").
 pub const LAPSES_PER_SECOND: u32 = 32;
+/// The most cancel-after changes waiting on the key store at once, answered or timed out: one
+/// more is refused 503 `unavailable` at once (plan 1zl section 7.1, "Capacity").
+pub const TIMER_CHANGES_WAITING: usize = 16;
 /// The window `LAPSES_PER_SECOND` counts submissions in: one second.
 pub const LAPSE_WINDOW: Duration = ms(1_000);
 /// How long the timer task waits before it tries again a lapse record the key store failed.
