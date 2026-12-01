@@ -21459,11 +21459,16 @@ async fn store_trigger(s: &Server, table: &str, when: &str, body: &str) {
 async fn a_place_sent_while_the_lapse_commits_is_refused_held() {
     let (s, clock) = timer_server().await;
     let key = armed_trader(&s, &clock, A, 5_000).await;
+    let holder = connect(&s.parts.identity_admin).await;
+    holder
+        .execute("SELECT pg_advisory_lock(260)", &[])
+        .await
+        .expect("the test holds the lock the lapse waits on");
     store_trigger(
         &s,
         "cancel_after",
         "NEW.state = 'lapsing'",
-        "PERFORM pg_sleep(2); RETURN NEW;",
+        "PERFORM pg_advisory_xact_lock(260); RETURN NEW;",
     )
     .await;
     clock.advance(Duration::from_millis(5_100));
@@ -21472,7 +21477,7 @@ async fn a_place_sent_while_the_lapse_commits_is_refused_held() {
             .await
             .query_one(
                 "SELECT count(*) > 0 FROM pg_stat_activity WHERE query LIKE 'UPDATE cancel_after%' \
-                 AND wait_event = 'PgSleep'",
+                 AND wait_event_type = 'Lock' AND wait_event = 'advisory'",
                 &[],
             )
             .await
@@ -21490,6 +21495,15 @@ async fn a_place_sent_while_the_lapse_commits_is_refused_held() {
         (409, json!("held")),
         "the account is held before its lapse commits: {v}"
     );
+    assert_eq!(
+        stored_timer(&s, A).await.state.name(),
+        "armed",
+        "the place was handled while the lapse was not committed"
+    );
+    holder
+        .execute("SELECT pg_advisory_unlock(260)", &[])
+        .await
+        .expect("the lapse may commit");
     until_lapses_held(&s, &clock, 1).await;
 }
 

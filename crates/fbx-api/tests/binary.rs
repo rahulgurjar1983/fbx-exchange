@@ -7229,3 +7229,70 @@ async fn a_key_store_silent_at_the_start_s_timer_load_ends_the_start_inside_a_le
         "a start whose timer load timed out gives the writer lease back, so a standby need not wait a lease"
     );
 }
+
+#[tokio::test]
+async fn an_old_arm_fired_between_a_rearm_s_commit_and_its_message_is_superseded_and_cancels_nothing()
+ {
+    let fifos = tempfile::tempdir().expect("a directory");
+    let message = stop_point(fifos.path(), "timer_message");
+    let pause = format!("timer_message:{}", message.display());
+    let mut x = exchange_with(
+        SYNCED,
+        &[
+            ("FBX_HOLDER", "writer-a"),
+            ("FBX_TEST_PAUSE", pause.as_str()),
+        ],
+    )
+    .await;
+    x.serving().await;
+    let addr = x.addr().await;
+    let (key, account) = timed_account(&mut x, 1).await;
+    let (deadline, ()) = tokio::join!(armed(addr, &key, 3, 0), async {
+        drop(holding(&message, fbx_budget::MIN_LEASE).await);
+    });
+    let second = u64::try_from(Duration::from_secs(1).as_millis()).expect("ms");
+    wall_at(deadline - second).await;
+    let op = format!("{:032x}", rand::rng().random::<u128>());
+    let ms = u64::try_from(fbx_budget::CANCEL_AFTER_MAX.as_millis()).expect("ms");
+    let body = cancel_after_body(ms, 1, &op);
+    let (_, undelivered) = tokio::join!(
+        signed(addr, &key, 4, ("POST", "/v1/orders/cancel-after", &body)),
+        holding(&message, fbx_budget::MIN_LEASE)
+    );
+    assert_eq!(
+        timer_row(&x, &account).await.0,
+        "armed",
+        "the re-arm committed before the deadline"
+    );
+    wall_at(deadline + 1).await;
+    let mut taken = false;
+    for i in 0..RESUMING_TRIES {
+        let (status, v) = signed(addr, &key, 5 + i, ("POST", "/v1/orders", ORDER)).await;
+        if status == 200 {
+            taken = true;
+            break;
+        }
+        assert_eq!(
+            (status, v["code"].as_str()),
+            (409, Some("held")),
+            "a place past the old deadline fires it and is held until the store answers: {v}"
+        );
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "asks again every 100 ms until the store's answer releases the hold"
+        )]
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        taken,
+        "the store's newer arm superseded the fire while the re-arm's message was still held"
+    );
+    assert_eq!(
+        cancel_alls(&x, &account).await,
+        0,
+        "a fire the store superseded cancels nothing"
+    );
+    drop(undelivered);
+    let (state, arm, _) = timer_row(&x, &account).await;
+    assert_eq!((state.as_str(), arm), ("armed", 2));
+}

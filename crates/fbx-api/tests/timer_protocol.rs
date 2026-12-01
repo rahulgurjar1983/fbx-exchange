@@ -20,14 +20,14 @@ const EPOCH: u64 = 1_764_000_000 * SECOND;
 const TIMEOUT_MS: u64 = 2_000;
 const IN_FLIGHT: usize = 1;
 
-fn reading(second: u64) -> Reading {
+fn reading(second: u64, trusted: bool) -> Reading {
     Reading {
         wall: UtcMicros::new(EPOCH + second * SECOND),
         mono: Duration::from_secs(second),
         health: ClockHealth {
             offset_ns: 0,
             error_ns: 0,
-            synced: true,
+            synced: trusted,
         },
     }
 }
@@ -82,7 +82,7 @@ impl Row {
         match self.state {
             1 => self
                 .deadline
-                .is_some_and(|d| d <= reading(second).wall.get()),
+                .is_some_and(|d| d <= reading(second, true).wall.get()),
             2 | 3 => true,
             _ => false,
         }
@@ -101,6 +101,7 @@ struct Flight {
     arm: bool,
     expect: u64,
     asked: u64,
+    asked_trusted: bool,
     stage: Stage,
 }
 
@@ -130,6 +131,7 @@ struct Left {
     losses: u8,
     failures: u8,
     outages: u8,
+    faults: u8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -199,6 +201,10 @@ struct World {
     flights: Slots<Flight, IN_FLIGHT>,
     outage: bool,
     store_down: bool,
+    trusted: bool,
+    early: bool,
+    start_due_arm: Option<u64>,
+    look: Option<Row>,
     resting: bool,
     owed: bool,
     cancels: u8,
@@ -220,7 +226,10 @@ enum Event {
     StoreFails,
     StoreBack,
     Answer,
-    Look,
+    LookReads,
+    LookApplies,
+    ClockFaults,
+    ClockTrusted,
     OutageStarts,
     OutageEnds,
     Crash,
@@ -238,7 +247,8 @@ impl Event {
                 | Self::Step
                 | Self::TaskCall
                 | Self::Answer
-                | Self::Look
+                | Self::LookReads
+                | Self::LookApplies
                 | Self::OutageEnds
                 | Self::Start
         )
@@ -262,6 +272,10 @@ impl World {
             flights: Slots::new(),
             outage: false,
             store_down: false,
+            trusted: true,
+            early: false,
+            start_due_arm: None,
+            look: None,
             resting: true,
             owed: false,
             cancels: 0,
@@ -295,8 +309,7 @@ impl World {
         }
     }
 
-    fn held_at_a_reading(&mut self) -> bool {
-        let r = reading(self.now);
+    fn held_at_a_reading(&mut self, r: Reading) -> bool {
         let Some(mut entry) = self.entry else {
             return false;
         };
@@ -315,6 +328,7 @@ impl World {
         self.task = None;
         self.answers.clear();
         self.flights.clear();
+        self.look = None;
     }
 
     #[expect(
@@ -327,7 +341,7 @@ impl World {
     )]
     fn after(&self, event: Event) -> Option<Self> {
         let mut w = *self;
-        let r = reading(w.now);
+        let r = reading(w.now, w.trusted);
         match event {
             Event::AskArm | Event::AskDisarm => {
                 let arm = event == Event::AskArm;
@@ -336,7 +350,7 @@ impl World {
                 } else {
                     &mut w.left.disarms
                 };
-                if !w.up || w.flights.len() >= IN_FLIGHT || *left == 0 {
+                if !w.up || !w.trusted || w.flights.len() >= IN_FLIGHT || *left == 0 {
                     return None;
                 }
                 *left -= 1;
@@ -344,6 +358,7 @@ impl World {
                     arm,
                     expect: w.row.arm,
                     asked: w.now,
+                    asked_trusted: w.trusted,
                     stage: Stage::Asked,
                 });
             }
@@ -352,7 +367,8 @@ impl World {
                 if !w.up || f.stage != Stage::Asked {
                     return None;
                 }
-                let checked = Entry::checks(w.entry.as_ref(), f.expect) && w.held_at_a_reading();
+                let checked = Entry::checks(w.entry.as_ref(), f.expect)
+                    && w.held_at_a_reading(reading(f.asked, f.asked_trusted));
                 w.flights[i].stage = Stage::Checked(checked);
             }
             Event::Commit(i) => {
@@ -368,7 +384,7 @@ impl World {
                     return Some(w);
                 }
                 let at = Commit {
-                    asked: reading(f.asked),
+                    asked: reading(f.asked, f.asked_trusted),
                     locked: r,
                     checked,
                 };
@@ -415,7 +431,7 @@ impl World {
                     return None;
                 }
                 w.left.places -= 1;
-                if !w.held_at_a_reading() {
+                if !w.held_at_a_reading(r) {
                     w.resting = true;
                     if w.row.lapsed_by_the_store(w.now) {
                         w.owed = true;
@@ -429,7 +445,8 @@ impl World {
                 w.now += 1;
                 let passed = w.row.state == 1
                     && w.row.deadline.is_some_and(|d| {
-                        d > reading(self.now).wall.get() && d <= reading(w.now).wall.get()
+                        d > reading(self.now, true).wall.get()
+                            && d <= reading(w.now, true).wall.get()
                     });
                 if passed && w.resting {
                     w.owed = true;
@@ -489,6 +506,14 @@ impl World {
                     let head = Position::new(Generation::new(1), 1);
                     match lapse(&w.row.timer(), task.arm, head, None).ok()? {
                         Lapse::Taken(t) | Lapse::Again(t) => {
+                            if w.row.state == 1
+                                && w.row
+                                    .deadline
+                                    .is_some_and(|d| d > reading(w.now, true).wall.get())
+                                && w.start_due_arm != Some(task.arm)
+                            {
+                                w.early = true;
+                            }
                             w.row = Row::of(&t);
                             w.task = Some(Task {
                                 lapsed: true,
@@ -522,11 +547,38 @@ impl World {
                     w.entry = Some(entry.answered(arm, &answer, &r));
                 }
             }
-            Event::Look => {
-                if !w.up || w.store_down || w.row.state != 1 {
+            Event::LookReads => {
+                if !w.up
+                    || w.store_down
+                    || w.row.state != 1
+                    || w.look.is_some()
+                    || Entry::looked(w.entry.as_ref(), &w.row.timer(), &r).is_none()
+                {
                     return None;
                 }
-                w.entry = Some(Entry::looked(w.entry.as_ref(), &w.row.timer(), &r)?);
+                w.look = Some(w.row);
+            }
+            Event::LookApplies => {
+                let row = w.look.take()?;
+                if !w.up {
+                    return None;
+                }
+                if let Some(entry) = Entry::looked(w.entry.as_ref(), &row.timer(), &r) {
+                    w.entry = Some(entry);
+                }
+            }
+            Event::ClockFaults => {
+                if !w.trusted || w.left.faults == 0 {
+                    return None;
+                }
+                w.left.faults -= 1;
+                w.trusted = false;
+            }
+            Event::ClockTrusted => {
+                if w.trusted {
+                    return None;
+                }
+                w.trusted = true;
             }
             Event::OutageStarts => {
                 if w.outage || w.left.outages == 0 {
@@ -562,6 +614,14 @@ impl World {
                     return None;
                 }
                 w.up = true;
+                let margin =
+                    u64::try_from(fbx_budget::TIMER_RESTART_MARGIN.as_micros()).expect("micros");
+                w.start_due_arm = (w.row.state == 1
+                    && (!w.trusted
+                        || w.row.deadline.is_some_and(|d| {
+                            d <= reading(w.now, true).wall.get().saturating_add(margin)
+                        })))
+                .then_some(w.row.arm);
                 w.entry = Entry::loaded(
                     &w.row.timer(),
                     &r,
@@ -591,7 +651,10 @@ impl World {
             Event::StoreFails,
             Event::StoreBack,
             Event::Answer,
-            Event::Look,
+            Event::LookReads,
+            Event::LookApplies,
+            Event::ClockFaults,
+            Event::ClockTrusted,
             Event::OutageStarts,
             Event::OutageEnds,
             Event::Crash,
@@ -602,6 +665,14 @@ impl World {
     }
 
     fn settled(&self) -> bool {
+        if !self.trusted
+            && self.owed
+            && self
+                .entry
+                .is_some_and(|e| e.held() || e.arm() >= self.row.arm)
+        {
+            return true;
+        }
         if self.store_down {
             return !(self.up && self.owed && self.entry.is_some_and(|e| e.held()));
         }
@@ -726,6 +797,7 @@ fn kind(steps: &[(Event, World)], what: &str) -> String {
         ("crash", has(&|e| e == Event::Crash)),
         ("takeover", has(&|e| e == Event::Takeover)),
         ("store down", has(&|e| e == Event::StoreFails)),
+        ("clock untrusted", has(&|e| e == Event::ClockFaults)),
         ("records outage", has(&|e| e == Event::OutageStarts)),
         ("disarm", has(&|e| e == Event::AskDisarm)),
         (
@@ -823,7 +895,9 @@ fn explore(bounds: Left) {
             .any(|(_, said)| matches!(said, Said::Superseded(_)));
         reached.5 |= bounds.failures == 0 || w.store_down && w.cancels > 0;
         let durable = w.durable();
-        let bad = if !durable {
+        let bad = if w.early {
+            Some("the store took a lapse of an arm whose deadline had not passed")
+        } else if !durable {
             Some("owed but not durable in the store")
         } else if !x.quiescent_cancels(i) {
             Some(
@@ -872,6 +946,24 @@ fn every_interleaving_of_two_arms_a_disarm_two_places_a_crash_a_takeover_a_lost_
         losses: 1,
         failures: 1,
         outages: 1,
+        faults: 0,
+    });
+}
+
+#[test]
+fn every_interleaving_of_two_arms_a_disarm_two_places_a_lost_message_a_crash_and_an_untrusted_wall_clock_never_takes_a_lapse_before_its_deadline()
+ {
+    explore(Left {
+        seconds: 3,
+        arms: 2,
+        disarms: 1,
+        places: 2,
+        crashes: 1,
+        takeovers: 0,
+        losses: 1,
+        failures: 0,
+        outages: 0,
+        faults: 1,
     });
 }
 
@@ -888,6 +980,7 @@ fn every_interleaving_of_three_arms_two_places_a_lost_message_a_crash_and_a_reco
         losses: 1,
         failures: 0,
         outages: 1,
+        faults: 0,
     });
 }
 
@@ -939,8 +1032,9 @@ fn replay(name: &str, bounds: Left, walk: &[Event]) {
     let durable = w.durable();
     let settled = settles(&w);
     assert!(
-        durable && settled,
-        "{name}: durable in the store {durable}, cancelled once events stop {settled}:\n{}",
+        !w.early && durable && settled,
+        "{name}: a lapse taken before its deadline {}, durable in the store {durable}, cancelled once events stop {settled}:\n{}",
+        w.early,
         shown(&steps)
     );
 }
@@ -955,6 +1049,7 @@ const WALKS: Left = Left {
     losses: 1,
     failures: 0,
     outages: 0,
+    faults: 1,
 };
 
 #[test]
@@ -1001,6 +1096,33 @@ fn the_review_s_walk_a_change_whose_check_met_another_arm_after_a_lost_message_l
             Event::Place,
             Event::TaskCall,
             Event::Commit(0),
+            Event::Deliver(0),
+        ],
+    );
+}
+
+#[test]
+fn the_round_9_walk_a_superseded_lapse_answered_under_an_untrusted_clock_never_fires_the_new_arm_early()
+ {
+    replay(
+        "the round 9 F1 walk",
+        WALKS,
+        &[
+            Event::AskArm,
+            Event::Check(0),
+            Event::Commit(0),
+            Event::Deliver(0),
+            Event::Tick,
+            Event::AskArm,
+            Event::Check(0),
+            Event::Commit(0),
+            Event::Tick,
+            Event::Place,
+            Event::TaskCall,
+            Event::ClockFaults,
+            Event::Answer,
+            Event::Step,
+            Event::TaskCall,
             Event::Deliver(0),
         ],
     );
