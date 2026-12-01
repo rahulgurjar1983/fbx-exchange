@@ -19,6 +19,8 @@ pub mod retention;
 mod service;
 mod sign_in;
 pub mod signing;
+#[cfg(feature = "test-util")]
+pub mod test_pause;
 pub mod timers;
 pub mod unavailable;
 mod verified_run;

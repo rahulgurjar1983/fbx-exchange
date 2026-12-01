@@ -32,7 +32,7 @@ use crate::keys::{Admission, KeyError, KeyState, Keys, Permissions, Scope};
 use crate::service::Lapsed;
 use crate::service::{BackupSource, Refusal, Service, ServiceConfig};
 use crate::signing::{self, Headers, SignError};
-use crate::timers::{Change, Changed, Op, TimerError, TimerState, Timers, Who};
+use crate::timers::{At, Change, Changed, Op, TimerError, TimerState, Timers, Who};
 use crate::unavailable::{State as Serving, Unavailable};
 
 const TICK: Duration = fbx_budget::TICK;
@@ -1627,6 +1627,12 @@ enum Command {
         timers: Vec<crate::timers::Timer>,
         reply: oneshot::Sender<()>,
     },
+    TimerLapsed {
+        account: AccountId,
+        arm: u64,
+        at: (UtcMicros, crate::ClockHealth, Duration),
+        reply: oneshot::Sender<bool>,
+    },
     Read {
         account: AccountId,
         read: Read,
@@ -2033,7 +2039,14 @@ impl App {
         let custody_lease_ms =
             u64::try_from(service.custody_lease.as_millis()).map_err(|e| e.to_string())?;
         let mut service = Service::new(writer, clock, feed, service);
-        before_the_loop(&mut service, backup, &timers, recovery, revocations).await?;
+        before_the_loop(
+            &mut service,
+            backup,
+            (&timers, config.lookup_bound),
+            recovery,
+            revocations,
+        )
+        .await?;
         let (out, watches) = Outlets::new(&service, &mono, lapsed);
         let (stop, stop_rx) = watch::channel(false);
         let cause = Arc::clone(&out.cause);
@@ -2950,12 +2963,13 @@ async fn keys_level(
 /// What a start does to the service before its run loop takes any request: the clears inside
 /// rule 3's window are restored and the backup source set; every cancel-after timer that is not
 /// disarmed is read from the key store into the deadline table (plan 1zl section 7.1,
-/// "Leadership"), all of them due after a region-loss recovery; and the key catch-up's
-/// revocations are journaled. A key store that cannot be read ends the start.
+/// "Leadership"), all of them due after a region-loss recovery, inside `bound`; and the key
+/// catch-up's revocations are journaled. A key store that cannot be read in the bound ends the
+/// start, so a silent network ends it rather than holding it while the lease runs out.
 async fn before_the_loop<C: Clock + 'static, F: Feed>(
     service: &mut Service<C, F>,
     backup: BackupSource,
-    timers: &Timers,
+    (timers, bound): (&Timers, Duration),
     recovery: bool,
     revocations: Vec<([u8; 16], AccountId)>,
 ) -> Result<(), String> {
@@ -2964,9 +2978,9 @@ async fn before_the_loop<C: Clock + 'static, F: Feed>(
         .await
         .map_err(|e| format!("the clears inside rule 3's window: {e}"))?;
     service.configure(backup);
-    let live = timers
-        .live()
+    let live = tokio::time::timeout(bound, timers.live())
         .await
+        .map_err(|_e| "cancel-after timers at the start: no answer in the lookup bound".to_owned())?
         .map_err(|e| format!("cancel-after timers at the start: {e}"))?;
     service.load_timers(&live, recovery);
     for (id, account) in revocations {
@@ -3586,6 +3600,14 @@ async fn dispatch<C: Clock + 'static, F: Feed>(
         Command::Adopt { timers, reply } => {
             service.adopt_timers(&timers);
             let _ = reply.send(());
+        }
+        Command::TimerLapsed {
+            account,
+            arm,
+            at,
+            reply,
+        } => {
+            let _ = reply.send(service.timer_lapsed(account, arm, at));
         }
         Command::Read { reply, .. } if service.outage() => refuse_outage_read(reply),
         Command::Read {
@@ -5270,6 +5292,27 @@ impl AppState {
         answer.await.map_err(|_e| Fail::Stopped)
     }
 
+    /// Asks the service whether `account`'s arm `arm` has passed at the change's reading `at`
+    /// (plan 1zl section 7.1, "The rule", item 3), judged in its serialized step.
+    async fn timer_lapsed(
+        &self,
+        account: AccountId,
+        arm: u64,
+        at: (UtcMicros, crate::ClockHealth, Duration),
+    ) -> Result<bool, Fail> {
+        let (reply, answer) = oneshot::channel();
+        self.commands
+            .send(Command::TimerLapsed {
+                account,
+                arm,
+                at,
+                reply,
+            })
+            .await
+            .map_err(|_e| Fail::Stopped)?;
+        answer.await.map_err(|_e| Fail::Stopped)
+    }
+
     #[cfg(feature = "test-util")]
     async fn paused_write_for_test(&self, request: &Request) {
         let account = match *request {
@@ -6859,9 +6902,23 @@ async fn cancel_after(
     let committing = Arc::clone(&st);
     let change = tokio::spawn(async move {
         let _waiting = waiting;
+        let lapsed = match ask.change {
+            Change::Arm(_) | Change::Disarm => committing
+                .timer_lapsed(account, ask.expect, (now, health, mono))
+                .await
+                .map_err(ApiError::from)?,
+            Change::Resume => false,
+        };
         let changed = committing
             .timers
-            .change(account, who, ask.change, ask.expect, ask.op, now)
+            .change(
+                account,
+                who,
+                ask.change,
+                ask.expect,
+                ask.op,
+                At { now, lapsed },
+            )
             .await
             .map_err(|e| timer_error(&e))?;
         let (answer, timer) = match changed {

@@ -125,6 +125,9 @@
 mod internal_tls;
 mod listeners;
 
+#[cfg(feature = "test-util")]
+use fbx_api::test_pause::{pause_for_test, pause_here_for_test};
+
 use std::io::Write;
 use std::net::SocketAddr;
 use std::process::ExitCode;
@@ -1745,44 +1748,6 @@ fn held_for_test(
 #[cfg(not(feature = "test-util"))]
 const fn held_for_test<W>(walk: W) -> W {
     walk
-}
-
-/// Waits at `point` when `FBX_TEST_PAUSE` names it, as one or more `<point>:<fifo>` separated by
-/// commas: the binary opens the FIFO to read, which waits for a writer, and goes on once the
-/// writer closes it. The wait is on a thread of its own, not the runtime's, so a bound that runs
-/// out while the binary is held there can still end the process. Built for tests only.
-#[cfg(feature = "test-util")]
-async fn pause_for_test(point: &'static str) -> Result<(), String> {
-    let (done, paused) = tokio::sync::oneshot::channel();
-    std::thread::Builder::new()
-        .name("test-pause".to_owned())
-        .spawn(move || {
-            let _ = done.send(pause_here_for_test(point));
-        })
-        .map_err(|e| format!("FBX_TEST_PAUSE: {e}"))?;
-    paused.await.map_err(|e| format!("FBX_TEST_PAUSE: {e}"))?
-}
-
-/// [`pause_for_test`] on the calling thread, for a stop point inside a blocking step.
-#[cfg(feature = "test-util")]
-fn pause_here_for_test(point: &str) -> Result<(), String> {
-    use std::io::Read;
-    let Some(value) = setting("FBX_TEST_PAUSE")? else {
-        return Ok(());
-    };
-    for one in value.split(',') {
-        let (at, fifo) = one
-            .split_once(':')
-            .ok_or_else(|| format!("FBX_TEST_PAUSE {value} is not <point>:<fifo>[,...]"))?;
-        if at == point {
-            let mut held = Vec::new();
-            return std::fs::File::open(fifo)
-                .and_then(|mut file| file.read_to_end(&mut held))
-                .map(|_| ())
-                .map_err(|e| format!("FBX_TEST_PAUSE {fifo}: {e}"));
-        }
-    }
-    Ok(())
 }
 
 async fn serve(

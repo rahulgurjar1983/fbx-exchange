@@ -174,6 +174,16 @@ pub struct Op {
     pub at: u64,
 }
 
+/// When a change is made, and what the service judged of the arm it names (plan 1zl section 7.1,
+/// "The rule", item 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct At {
+    /// The change's reading on the trusted wall clock, taken before the commit.
+    pub now: UtcMicros,
+    /// Whether the service found the `expect` arm passed at that reading.
+    pub lapsed: bool,
+}
+
 /// Who asks for a change: the account's signed-in session, or one of its keys, which must
 /// carry the `cancel_after` option.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -371,10 +381,13 @@ impl Timers {
             .collect()
     }
 
-    /// Applies `change` if `expect` is the arm number, at `now` on the trusted wall clock, as
-    /// operation `op` (plan 1zl section 7.1, "Request"). The row is locked first, so changes of
-    /// one account and its lapses are serialized; a known `op` with the same change returns its
-    /// first answer and changes nothing; the last `TIMER_OPS_KEPT` operations are kept.
+    /// Applies `change` if `expect` is the arm number, at `at` (plan 1zl section 7.1, "Request"),
+    /// as operation `op`. The row is locked first, so changes of one account and its lapses are
+    /// serialized; a known `op` with the same change returns its first answer and changes
+    /// nothing; the last `TIMER_OPS_KEPT` operations are kept. An arm or disarm over an `armed`
+    /// row is refused [`TimerError::Lapsed`] when the service found it passed, or its wall
+    /// deadline is at or before `at.now` ("The rule", item 3): the row then lapses by the
+    /// normal path, which a crash cannot lose.
     ///
     /// # Errors
     ///
@@ -387,7 +400,7 @@ impl Timers {
         change: Change,
         expect: u64,
         op: Op,
-        now: UtcMicros,
+        at: At,
     ) -> Result<Changed, TimerError> {
         let id = account_bytes(account);
         let body = change.body(expect);
@@ -433,7 +446,13 @@ impl Timers {
                 TimerError::Stale(Box::new(before))
             });
         }
-        let after = next(&before, change, now)?;
+        if before.state == TimerState::Armed
+            && matches!(change, Change::Arm(_) | Change::Disarm)
+            && (at.lapsed || before.deadline.is_some_and(|d| d <= at.now))
+        {
+            return Err(TimerError::Lapsed(Box::new(before)));
+        }
+        let after = next(&before, change, at.now)?;
         Self::record(&tx, &after, who, change, op, &body).await?;
         self.finish(tx).await?;
         Ok(Changed::New { timer: after })

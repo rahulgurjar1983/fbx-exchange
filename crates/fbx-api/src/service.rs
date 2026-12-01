@@ -304,15 +304,14 @@ pub enum Lapsed {
 }
 
 /// One account's cancel-after entry: the newest arm the service has heard of, its deadline on
-/// the wall and monotonic clocks (`None` once disarmed), whether it fired, whether its
-/// cancel-all is done, and the older arm whose fired lapse still owes its cancel-all.
+/// the wall and monotonic clocks (`None` once disarmed), whether it fired, and whether its
+/// cancel-all is done.
 #[derive(Debug, Clone, Copy)]
 struct Deadline {
     arm: u64,
     at: Option<(u64, Duration)>,
     fired: bool,
     cancelled: bool,
-    owed: Option<u64>,
 }
 
 impl Deadline {
@@ -357,7 +356,6 @@ fn armed_entry(arm: u64, deadline: UtcMicros, r: &Reading, margin: u64, all_due:
         )),
         fired: false,
         cancelled: false,
-        owed: None,
     }
 }
 
@@ -1292,7 +1290,10 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
 
     /// Takes an arm of `account`'s cancel-after timer: deadline `wall` on the trusted wall clock
     /// and `mono` on the monotonic clock. Only a strictly newer `arm` than the one held replaces
-    /// it, so arms that arrive out of order keep the newest (plan 1zl section 7.1).
+    /// it, so arms that arrive out of order keep the newest (plan 1zl section 7.1). The store
+    /// committed it only after [`Self::timer_lapsed`] found the old arm not passed at the
+    /// change's reading, so the change won: nothing is owed for the old arm, even if it fired
+    /// since.
     pub fn arm_timer(
         &mut self,
         account: fbx_core::AccountId,
@@ -1310,11 +1311,14 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
     }
 
     fn set_timer(&mut self, account: fbx_core::AccountId, arm: u64, at: Option<(u64, Duration)>) {
-        let before = self.lapses.table.get(&account);
-        if before.is_some_and(|d| d.arm >= arm) {
+        if self
+            .lapses
+            .table
+            .get(&account)
+            .is_some_and(|d| d.arm >= arm)
+        {
             return;
         }
-        let owed = before.and_then(|d| d.owed.or((d.fired && !d.cancelled).then_some(d.arm)));
         self.lapses.table.insert(
             account,
             Deadline {
@@ -1322,9 +1326,27 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
                 at,
                 fired: false,
                 cancelled: false,
-                owed,
             },
         );
+    }
+
+    /// Whether `account`'s arm `arm` has passed for a cancel-after change read at `at` (wall
+    /// time, its health, monotonic time), judged in the service's serialized step exactly as a
+    /// place at that reading is (plan 1zl section 7.1, "The rule", item 3): fired already, or
+    /// due at the reading, which fires it. The key store refuses the change when this is `true`,
+    /// so the store never holds a newer arm while the service owes the old one's cancel-all.
+    /// `false` when the service holds another arm: the store judges that one.
+    pub fn timer_lapsed(
+        &mut self,
+        account: fbx_core::AccountId,
+        arm: u64,
+        at: (UtcMicros, ClockHealth, Duration),
+    ) -> bool {
+        if self.lapses.table.get(&account).is_none_or(|d| d.arm != arm) {
+            return false;
+        }
+        let (wall, health, mono) = at;
+        self.held(account, &Reading { wall, mono, health })
     }
 
     /// Loads the key store's live timers at a start, before any order is taken (plan 1zl
@@ -1342,7 +1364,6 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
                 at: None,
                 fired: true,
                 cancelled,
-                owed: None,
             };
             let entry = match (timer.state, timer.deadline) {
                 (TimerState::Armed, Some(deadline)) => {
@@ -1384,7 +1405,7 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
     }
 
     /// Whether `account` is held at the reading `r`: its deadline fired, at an earlier step or
-    /// now, or an older arm's fired lapse still owes its cancel-all.
+    /// now.
     fn held(&mut self, account: fbx_core::AccountId, r: &Reading) -> bool {
         let head = self.writer.head();
         let Lapses { table, notes, .. } = &mut *self.lapses;
@@ -1399,7 +1420,7 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
                 head,
             });
         }
-        entry.fired || entry.owed.is_some()
+        entry.fired
     }
 
     /// Fires every entry due at `r` and journals the waiting cancel-alls, at most
@@ -1430,13 +1451,13 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
             .lapses
             .table
             .iter()
-            .filter_map(|(account, d)| {
-                d.owed
-                    .or((d.fired && !d.cancelled).then_some(d.arm))
-                    .map(|arm| (*account, arm))
-            })
+            .filter_map(|(account, d)| (d.fired && !d.cancelled).then_some((*account, d.arm)))
             .take(usize::try_from(room).unwrap_or(usize::MAX))
             .collect();
+        #[cfg(feature = "test-util")]
+        if !waiting.is_empty() {
+            let _ = crate::test_pause::pause_for_test("lapse_cancel").await;
+        }
         let mut running = true;
         for (account, arm) in waiting {
             let outcome = self.handle_as(Request::CancelAll(account)).await;
@@ -1460,14 +1481,10 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
                 }
                 Err(_) => true,
             };
-            if let Some(entry) = self.lapses.table.get_mut(&account) {
-                if entry.owed == Some(arm) {
-                    if done {
-                        entry.owed = None;
-                    }
-                } else if entry.arm == arm {
-                    entry.cancelled = done;
-                }
+            if let Some(entry) = self.lapses.table.get_mut(&account)
+                && entry.arm == arm
+            {
+                entry.cancelled = done;
             }
         }
         let writer = &self.writer;

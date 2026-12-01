@@ -35,7 +35,7 @@
     rail_closing: "a deposit and withdrawal route is closing, so orders are not taken",
     state: "the request no longer applies: the order or withdrawal has moved on",
     withdrawal: "there is no such withdrawal",
-    held: "your cancel-after timer ran out, so your orders were cancelled; arm it again or resume it to place orders",
+    held: "your cancel-after timer ran out, so your orders are being cancelled; once they are, arm it again or resume it to place orders",
   };
   const ORDER_REFUSED = "the exchange refused the request";
   const INVITATION = "Sign-up is by invitation, and this address cannot sign up. Check that you typed the exact address you were invited with.";
