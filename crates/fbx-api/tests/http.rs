@@ -20967,26 +20967,81 @@ async fn deposed_call(
         .as_u16()
 }
 
-#[tokio::test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "one failover: three timers, a successor, and the deposed process's attempts"
-)]
-async fn a_successor_reasserts_held_and_lapsing_timers_and_fires_due_ones_before_it_serves_and_the_deposed_process_changes_nothing()
- {
-    let (s, clock) = timer_server().await;
+/// A cancel-after key for each of `accounts`, each with one resting buy taken.
+async fn timer_keys_with_orders(
+    s: &Server,
+    clock: &Arc<ManualClock>,
+    accounts: &[AccountId],
+) -> Vec<Key> {
     let mut keys = Vec::new();
-    for account in [A, B, C] {
-        let key = ticking(&clock, timer_key(&s, account)).await;
-        quote_now(&s, &clock);
+    for &account in accounts {
+        let key = ticking(clock, timer_key(s, account)).await;
+        quote_now(s, clock);
         let (status, v) = ticking(
-            &clock,
+            clock,
             s.call(&key, "POST", "/v1/orders", order(1, "buy", 10_000_000, 1)),
         )
         .await;
         assert_eq!(status, 200, "{v}");
         keys.push(key);
     }
+    keys
+}
+
+/// Asserts that a deposed process at `old_addr` neither releases `release` with the first key
+/// nor cancels with the third, and journals nothing.
+async fn deposed_changes_nothing(
+    journal: &tokio_postgres::Client,
+    (old_addr, old_generation): (SocketAddr, &str),
+    keys: &[Key],
+    release: &Value,
+) {
+    let count = || async {
+        journal
+            .query_one("SELECT count(*) FROM journal", &[])
+            .await
+            .expect("a count")
+            .get::<_, i64>(0)
+    };
+    let before = count().await;
+    assert_ne!(
+        deposed_call(
+            old_addr,
+            old_generation,
+            &keys[0],
+            "POST",
+            CANCEL_AFTER,
+            release
+        )
+        .await,
+        200,
+        "the deposed process releases nothing"
+    );
+    assert_ne!(
+        deposed_call(
+            old_addr,
+            old_generation,
+            &keys[2],
+            "DELETE",
+            "/v1/orders",
+            &Value::Null
+        )
+        .await,
+        200,
+        "nor cancels"
+    );
+    assert_eq!(
+        count().await,
+        before,
+        "the deposed process journals nothing"
+    );
+}
+
+#[tokio::test]
+async fn a_successor_reasserts_held_and_lapsing_timers_and_fires_due_ones_before_it_serves_and_the_deposed_process_changes_nothing()
+ {
+    let (s, clock) = timer_server().await;
+    let keys = timer_keys_with_orders(&s, &clock, &[A, B, C]).await;
     let millis = |d: Duration| u64::try_from(d.as_millis()).expect("ms");
     for key in &keys[..2] {
         let (status, v) = s
@@ -21053,46 +21108,13 @@ async fn a_successor_reasserts_held_and_lapsing_timers_and_fires_due_ones_before
             "{account:?} is held before the successor serves it: {v}"
         );
     }
-    let count = || async {
-        journal
-            .query_one("SELECT count(*) FROM journal", &[])
-            .await
-            .expect("a count")
-            .get::<_, i64>(0)
-    };
-    let before = count().await;
-    let release = arm_body(30_000, lapse, 2);
-    assert_ne!(
-        deposed_call(
-            old_addr,
-            &old_generation,
-            &keys[0],
-            "POST",
-            CANCEL_AFTER,
-            &release
-        )
-        .await,
-        200,
-        "the deposed process releases nothing"
-    );
-    assert_ne!(
-        deposed_call(
-            old_addr,
-            &old_generation,
-            &keys[2],
-            "DELETE",
-            "/v1/orders",
-            &Value::Null
-        )
-        .await,
-        200,
-        "nor cancels"
-    );
-    assert_eq!(
-        count().await,
-        before,
-        "the deposed process journals nothing"
-    );
+    deposed_changes_nothing(
+        &journal,
+        (old_addr, &old_generation),
+        &keys,
+        &arm_body(30_000, lapse, 2),
+    )
+    .await;
     ticking(
         &clock,
         until("B's lapse and C's due timer are held", || async {
