@@ -22,29 +22,7 @@
 	}
 }
 
-(access_log) {
-	log {
-		output file /var/log/fbx-front/access.log {
-			mode 0640
-			roll_size 20MiB
-			roll_keep 30
-			roll_keep_for 720h
-		}
-		format filter {
-			wrap json {
-				time_format rfc3339_nano
-			}
-			fields {
-				request delete
-				resp_headers delete
-				user_id delete
-				remote_ip ip_mask {
-					ipv4 24
-					ipv6 48
-				}
-			}
-		}
-	}
+(request_maps) {
 	map {http.request.method} {fbx_log_method} {
 		GET GET
 		HEAD HEAD
@@ -114,14 +92,51 @@
 		~^/auth/self-service/verification$ /auth/self-service/verification
 		default other
 	}
-	log_append method {fbx_log_method}
-	log_append path {fbx_log_path}
-	log_append remote_ip {http.request.remote.host}
-	log_append ua_browser {fbx_ua_browser}
-	log_append ua_device {fbx_ua_device}
-	log_append tls_version {http.request.tls.version}
+}
+
+(access_log) {
+	log {
+		output file /var/log/fbx-front/access.log {
+			mode 0640
+			roll_size 20MiB
+			roll_keep 30
+			roll_keep_for 720h
+		}
+		format filter {
+			wrap json {
+				time_format rfc3339_nano
+			}
+			fields {
+				request delete
+				resp_headers delete
+				user_id delete
+				remote_ip ip_mask {
+					ipv4 24
+					ipv6 48
+				}
+			}
+		}
+	}
+	import request_maps
+	log_append <method {fbx_log_method}
+	log_append <path {fbx_log_path}
+	log_append <remote_ip {http.request.remote.host}
+	log_append <ua_browser {fbx_ua_browser}
+	log_append <ua_device {fbx_ua_device}
+	log_append <tls_version {http.request.tls.version}
 	log_append upstream_duration_ms {rp.upstream.duration_ms}
 	log_append upstream_latency_ms {rp.upstream.latency_ms}
+}
+
+(error_fields) {
+	import request_maps
+	@before_handlers expression `{http.error.trace} == ""`
+	log_append @before_handlers method {fbx_log_method}
+	log_append @before_handlers path {fbx_log_path}
+	log_append @before_handlers remote_ip {http.request.remote.host}
+	log_append @before_handlers ua_browser {fbx_ua_browser}
+	log_append @before_handlers ua_device {fbx_ua_device}
+	log_append @before_handlers tls_version {http.request.tls.version}
 }
 
 http://{{ pilot_domain }} {
@@ -144,6 +159,7 @@ https://{{ pilot_domain }} {
 		}
 	}
 	handle_errors {
+		import error_fields
 		@lost path /v1/* /auth /auth/*
 		handle @lost {
 			header Content-Type application/json
