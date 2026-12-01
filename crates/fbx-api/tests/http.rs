@@ -21640,3 +21640,90 @@ async fn an_emergency_cancel_a_records_outage_refused_is_sent_again_while_the_st
     .await;
     assert_eq!(stored_timer(&s, A).await.state.name(), "armed");
 }
+
+fn production_trade_form(operation: &str, cancel_after: Option<bool>) -> Value {
+    let mut form = json!({"operation_id": operation, "permissions": ["read", "trade"], "ip_ranges": [], "withdraw": false});
+    if let Some(on) = cancel_after {
+        form["cancel_after"] = json!(on);
+    }
+    form
+}
+
+#[tokio::test]
+async fn a_production_key_made_with_the_cancel_after_option_is_live_with_it_and_arms_its_timer() {
+    let p = Box::pin(production_page_with_limit(None, 5, 5)).await;
+    let (status, made) = p
+        .make(&production_trade_form(
+            "02020202020202020202020202020202",
+            Some(true),
+        ))
+        .await;
+    assert_eq!(status, 201, "{made}");
+    let id = made["key_id"].as_str().expect("an id").to_owned();
+    let key = Key {
+        id: unhex(&id),
+        secret: unhex(made["secret"].as_str().expect("a secret")),
+    };
+    assert_eq!(
+        p.listed_option(&key).await,
+        json!(true),
+        "the key is active with its option"
+    );
+    let (status, v) =
+        p.s.call(&key, "POST", CANCEL_AFTER, arm_body(30_000, 0, 1))
+            .await;
+    assert_eq!((status, v["state"].clone()), (200, json!("armed")), "{v}");
+    let (status, again) = p
+        .make(&production_trade_form(
+            "02020202020202020202020202020202",
+            Some(true),
+        ))
+        .await;
+    assert_eq!(
+        (status, again["key_id"].clone()),
+        (200, json!(id)),
+        "a repeat names the same key: {again}"
+    );
+    let (status, v) = p
+        .make(&production_trade_form(
+            "02020202020202020202020202020202",
+            None,
+        ))
+        .await;
+    assert_eq!(
+        (status, v["code"].clone()),
+        (409, json!("conflict")),
+        "the same operation without the option is another request: {v}"
+    );
+}
+
+#[tokio::test]
+async fn a_production_key_without_trade_cannot_be_made_with_the_cancel_after_option() {
+    let p = Box::pin(production_page_with_limit(None, 5, 5)).await;
+    let before = p.list().await;
+    let (status, v) = p
+        .make(&json!({"operation_id": "03030303030303030303030303030303", "permissions": ["read"], "ip_ranges": [], "withdraw": false, "cancel_after": true}))
+        .await;
+    assert_eq!(
+        (status, v["code"].clone()),
+        (400, json!("permissions")),
+        "{v}"
+    );
+    let (status, v) = p
+        .make(&json!({"operation_id": "04040404040404040404040404040404", "permissions": ["read", "trade"], "ip_ranges": [], "withdraw": false, "cancel_after": "yes"}))
+        .await;
+    assert_eq!((status, v["code"].clone()), (400, json!("body")), "{v}");
+    assert_eq!(p.list().await, before, "no key was made");
+    let (status, made) = p
+        .make(&production_trade_form(
+            "05050505050505050505050505050505",
+            None,
+        ))
+        .await;
+    assert_eq!(status, 201, "{made}");
+    let key = Key {
+        id: unhex(made["key_id"].as_str().expect("an id")),
+        secret: unhex(made["secret"].as_str().expect("a secret")),
+    };
+    assert_eq!(p.listed_option(&key).await, json!(false), "off by default");
+}
