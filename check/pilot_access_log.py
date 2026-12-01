@@ -368,6 +368,7 @@ KNOWN_COMPOSITION = {
     ("auth.rs", "pub fn router(&self) -> Router {"): {"route"},
     ("main.rs", "async fn serve("): {"merge"},
     ("internal.rs", "impl Routes {"): {"route"},
+    ("internal.rs", "fn with_state_routes("): {"route"},
 }
 
 
