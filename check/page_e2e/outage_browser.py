@@ -530,6 +530,8 @@ def password_change_elsewhere(t, csrf):
     expect(page.get_by_label("USDT available")).to_have_text("10000.000000")
     u = types.SimpleNamespace(run=t.run, ctx=ctx, page=page, stand=Stand(page), opened=b.session(page)["opened"])
     stand = u.stand
+    cut = []
+    page.on("requestfailed", lambda r: cut.append(time.monotonic()) if r.method == "POST" and r.url == b.BASE + "/v1/orders" else None)
     start = pending_in_outage(u, "84000.00" if csrf else "84500.00")
     client_id = order_bodies(u, start)[0]["client_id"]
     other_ctx, other = t.run.context()
@@ -572,9 +574,10 @@ def password_change_elsewhere(t, csrf):
             b.fail(f"the order post answered 403 csrf was not followed by one session read answered 401 and Sign in: posts {posts}, session reads {refreshes}")
         case = "one order post answered 403 csrf, its session read answered 401, then Sign in and nothing more"
     elif posts:
-        if len(answers) != len(posts) or any(status != 401 for status in answers):
-            b.fail(f"order posts after the change were answered {answers}, not 401 each: {posts}")
-        case = f"{len(posts)} order post(s) after the change, each answered 401"
+        ended = [at for at in cut if at >= cleared]
+        if not answers or any(status != 401 for status in answers) or len(answers) + len(ended) != len(posts):
+            b.fail(f"order posts after the change were answered {answers} with {len(ended)} cut off by the page, not each 401 or cut off: {posts}")
+        case = f"{len(posts)} order post(s) after the change: {len(answers)} answered 401, {len(ended)} cut off by the page as it ended the session"
     else:
         case = "no order post after the change; a read's 401 ended the session first"
     placed = [e for e in b.history(page, u.opened) if e["kind"] in ("order_accepted", "order_rejected") and e["body"].get("client_id") == client_id]

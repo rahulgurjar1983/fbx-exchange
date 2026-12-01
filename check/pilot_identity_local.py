@@ -454,7 +454,8 @@ def main():
         if marker:
             docker("volume", "rm", "fbx_postgres")
     failed = [n for n, _, p in results if p]
-    sys.exit(1 if failed or len(results) != 6 else 0)
+    ran = sorted(n for n, _, _ in results)
+    sys.exit(1 if failed or ran != ["L.1", "L.2a", "L.2b", "L.3", "L.3b", "L.4", "L.5"] else 0)
 
 
 if __name__ == "__main__":
