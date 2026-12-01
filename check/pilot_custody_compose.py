@@ -243,7 +243,7 @@ def unit_merges_seven():
         if "The stack runs at boot" in order and any(n in order and order.index(n) > order.index("The stack runs at boot") for n in names):
             problems.append("the custody tasks run after the stack is started")
     drops = ["The custody overlay in the stack's unit", "No custody overlay without custody_listeners"]
-    for later in ("The secrets, made on the host once", "The launch terms, copied 0400 to the fbx user"):
+    for later in ("The secrets, made on the host once", "The launch terms, 0400 to the fbx user"):
         if later not in order:
             problems.append(f"the play has no task {later!r}")
         elif any(n not in order or order.index(n) > order.index(later) for n in drops):
