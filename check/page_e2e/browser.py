@@ -1289,9 +1289,46 @@ def price_hints(run, page):
         expect(open_rows(page, left)).to_have_count(1)
     settled(page)
 
+    here = page.url
+    late = {"open": None, "load": None, "history": None}
+
+    def open_read(route):
+        if late["open"] is None:
+            late["open"] = route
+        else:
+            route.fallback()
+
+    def load(route):
+        if late["load"] is None and late["open"] is not None and route.request.resource_type == "document":
+            late["load"] = route
+            late["open"].fallback()
+        else:
+            route.fallback()
+
+    def old_history(route):
+        if late["load"] is not None and late["history"] is None:
+            late["history"] = route.request.url.removeprefix(BASE)
+            late["load"].fallback()
+        route.fallback()
+
+    open_reads = re.compile(r".*/v1/orders/open$")
+    page.route(open_reads, open_read)
+    page.route(HISTORY, old_history)
+    reloaded = lambda url: url == here
+    page.route(reloaded, load)
+    deadline = time.monotonic() + 30
+    while late["open"] is None:
+        if time.monotonic() > deadline:
+            fail("the page's poll read no open orders within 30 s")
+        page.wait_for_timeout(100)
     start = len(run.requests)
     page.reload()
     heading(page, "Trading")
+    page.unroute(open_reads, open_read)
+    page.unroute(HISTORY, old_history)
+    page.unroute(reloaded, load)
+    if late["history"] is None:
+        fail("the page before the reload read no history while the reload's document waited")
     deadline = time.monotonic() + 30
     while True:
         sent = run.requests[start:]
@@ -1307,7 +1344,7 @@ def price_hints(run, page):
     if reads != 1:
         fail(f"a page start read /v1/markets {reads} times before its first history read, not once: {after[:history + 1]}")
     settled(page)
-    passed(f"P18 a_page_start_reads_markets_once: after a reload the start reads /v1/markets once, shared by the market line and the price panel: {after[:history + 1]}")
+    passed(f"P18 a_page_start_reads_markets_once: after a reload the start reads /v1/markets once, shared by the market line and the price panel, and the history read the page before it sent while the reload waited, {late['history']}, is not the start's: {after[:history + 1]}")
 
 
 def csrf(run, page):
