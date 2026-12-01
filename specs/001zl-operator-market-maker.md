@@ -314,11 +314,34 @@ uses the row's wall deadline, as before. With the wall clock untrusted it cannot
 deadline, and it does not fire the row at once (round 8 did, and so fired an arm the client had
 just been told was armed): the entry's monotonic deadline is the reading plus the row's timeout,
 which is at or after the true deadline because the row was committed at or before now. So such
-an arm fires at most one timeout late, never early; the drift rule, which needs the arm's own
-reading, is not applied to it; and the arm's own message, whose deadlines are exact, replaces it
-while it has not fired. A start still loads every armed row due at once while the wall clock is
+an arm never fires early, and fires late by at most the time from its commit to its adoption
+plus the row's timeout (round 10, G3). The time to adoption is not bounded while the store
+answers no look: arm 1 for 600 s, arm 2 committed for 1 s with its message lost, the clock
+untrusted and every look timing out, then arm 2 is adopted only when arm 1 fires (about 600 s)
+and fires about 599 s after its true deadline. While the wall clock is untrusted no batch
+seals (G4 below), so the late fire lets no resting order match before it; the first seal after
+the clock is trusted again is the exposure. The arm's own message, whose deadlines are exact,
+replaces such an entry while it has not fired.
+
+The drift rule is not applied to any adopted entry, trusted clock included. It compares the
+wall and monotonic clocks against the pair read when the arm was made, to catch a wall step
+since then; an adopted entry has no such pair (its monotonic deadline is derived from the wall
+deadline, or under an untrusted clock is a bound), so the comparison would measure the
+service's own construction, not a step. Without it, an adopted entry still fires at its wall
+deadline or its monotonic deadline, whichever comes first: a wall step forward fires it at
+once, as the drift rule fires any entry on a step (fail closed); a wall step back can delay it
+only to its monotonic deadline, at most the row's timeout after adoption, inside the bound
+above. A start still loads every armed row due at once while the wall clock is
 untrusted, and within `TIMER_RESTART_MARGIN` of its deadline (Leadership): that is the
 restart's fail-closed rule, which the explorer exempts by name.
+
+*While the wall clock is untrusted, do batches seal?* No: every scheduled time is skipped with
+reason `clock` (`service.rs` `seal`: a reading in fault skips, `SkipReason::Clock`), so resting
+orders do not match. Places and modifies are refused; cancels and cancel-alls are taken. The
+step seals before it fires (`Service::step`: seal, then lapse), so the first seal after trust
+returns can match a dead client's orders whose adopted deadline passed during the fault.
+Proposed, not built: on the first step after a fault, run the fire check before the seal and
+skip that one seal (`SkipReason::Clock`) if any entry is due.
 
 *Does the store's lapse compare-and-set check the deadline?* No. The service fires on its two
 clocks: the monotonic deadline, and the drift rule, both of which exist because the wall clock
