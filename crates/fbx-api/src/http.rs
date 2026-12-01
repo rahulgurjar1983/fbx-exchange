@@ -4666,6 +4666,7 @@ impl Command {
                 return;
             }
             Self::Timer { reply, .. } | Self::Adopt { reply, .. } => return drop(reply),
+            Self::TimerLapsed { reply, .. } => return drop(reply),
             Self::CancelWithdrawal { reply, .. }
             | Self::Withdrawal { reply, .. }
             | Self::Write { reply, .. }
