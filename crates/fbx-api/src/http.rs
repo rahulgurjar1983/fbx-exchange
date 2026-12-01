@@ -32,6 +32,7 @@ use crate::feed::Feed;
 use crate::keys::{Admission, KeyError, KeyState, Keys, Permissions, Scope};
 use crate::service::{BackupSource, Refusal, Service, ServiceConfig};
 use crate::signing::{self, Headers, SignError};
+use crate::unavailable::{State as Serving, Unavailable};
 
 const TICK: Duration = fbx_budget::TICK;
 const REQUESTS_PER_TURN: usize = fbx_budget::REQUESTS_PER_TURN;
@@ -169,6 +170,16 @@ impl std::fmt::Debug for ServiceHandle {
 }
 
 impl ServiceHandle {
+    /// `GET /v1/status` on an internal listener, as on the public one (plan 1zg section 5.4).
+    pub(crate) fn status(&self) -> Response {
+        self.state.status()
+    }
+
+    /// `GET /v1/live` on an internal listener, as on the public one (plan 1zg section 5.4).
+    pub(crate) fn live(&self) -> Response {
+        crate::unavailable::live(self.state.serving())
+    }
+
     /// The full configured custody lease duration in milliseconds.
     #[must_use]
     pub const fn custody_lease_ms(&self) -> u64 {
@@ -1187,6 +1198,7 @@ struct AppState {
     band: watch::Receiver<Band>,
     gate: watch::Receiver<Gate>,
     beat: watch::Receiver<(Duration, Duration)>,
+    resuming: watch::Receiver<bool>,
     mono: Mono,
     peers: Mutex<Buckets<IpAddr>>,
     keys: Keys,
@@ -1223,6 +1235,7 @@ struct Answer {
     body: Value,
     watermark: Position,
     deposit: Option<(AccountId, String)>,
+    unavailable: Option<Unavailable>,
 }
 
 type Replier = oneshot::Sender<Result<Answer, Fail>>;
@@ -2052,6 +2065,7 @@ impl App {
                 band: watches.band,
                 gate: watches.gate,
                 beat: watches.beat,
+                resuming: watches.resuming,
                 mono,
                 peers: Mutex::new(Buckets::default()),
                 keys,
@@ -2470,6 +2484,8 @@ impl App {
     /// when the config allows it.
     pub fn router(&self) -> Router {
         let routes = Router::new()
+            .route("/v1/status", get(status))
+            .route("/v1/live", get(live))
             .route("/v1/markets", get(markets))
             .route("/v1/backup-position", get(backup_position))
             .route("/v1/balance", get(balance))
@@ -2533,18 +2549,26 @@ async fn no_store(request: axum::extract::Request, next: axum::middleware::Next)
     response
 }
 
+fn gate_state(gate: Gate, now: Duration, beat: Duration, lease_until: Duration) -> Serving {
+    match gate {
+        Gate::Stopped => Serving::Stopped,
+        Gate::Outage | Gate::Open if now >= lease_until => Serving::Stopped,
+        Gate::Outage => Serving::Paused,
+        Gate::Open if now.saturating_sub(beat) > WEDGED => Serving::Paused,
+        Gate::Open => Serving::Serving,
+    }
+}
+
 fn gate_answer(
     gate: Gate,
     now: Duration,
     beat: Duration,
     lease_until: Duration,
 ) -> Result<(), ApiError> {
-    match gate {
-        Gate::Stopped => Err(ApiError::stopped()),
-        Gate::Outage => Err(Refusal::RecordsUnavailable.into()),
-        Gate::Open if now >= lease_until => Err(ApiError::stopped()),
-        Gate::Open if now.saturating_sub(beat) > WEDGED => Err(Refusal::RecordsUnavailable.into()),
-        Gate::Open => Ok(()),
+    match gate_state(gate, now, beat, lease_until) {
+        Serving::Stopped => Err(ApiError::stopped()),
+        Serving::Paused => Err(Refusal::RecordsUnavailable.into()),
+        Serving::Serving | Serving::Resuming => Ok(()),
     }
 }
 
@@ -2605,6 +2629,7 @@ struct Outlets {
     acked: watch::Sender<Option<Position>>,
     gate: watch::Sender<Gate>,
     beat: watch::Sender<(Duration, Duration)>,
+    resuming: watch::Sender<bool>,
     mono: Mono,
     markets: watch::Sender<Markets>,
     band: watch::Sender<Band>,
@@ -2622,6 +2647,7 @@ struct Watches {
     markets: watch::Receiver<Markets>,
     band: watch::Receiver<Band>,
     beat: watch::Receiver<(Duration, Duration)>,
+    resuming: watch::Receiver<bool>,
     ended: watch::Receiver<Option<Ended>>,
 }
 
@@ -2631,6 +2657,24 @@ type Band = (
     Option<(fbx_core::Price, fbx_journal::UtcMicros)>,
     fbx_core::Collar,
 );
+
+/// What the loop publishes after each turn: the service's beat and markets, whether the writer
+/// is behind (`resuming`) and the price band (`/v1/markets`), in that order.
+fn publish_turn<C: Clock + 'static, F: Feed>(service: &Service<C, F>, out: &Outlets) {
+    publish_service(service, &out.mono, &out.beat, &out.markets);
+    out.resuming.send_if_modified(|was| {
+        let now = service.behind();
+        let changed = *was != now;
+        *was = now;
+        changed
+    });
+    let band = band_of(service);
+    out.band.send_if_modified(|b| {
+        let changed = *b != band;
+        *b = band;
+        changed
+    });
+}
 
 fn band_of<C: Clock + 'static, F: Feed>(service: &Service<C, F>) -> Band {
     (
@@ -2651,10 +2695,12 @@ impl Outlets {
             mono().saturating_add(service.writer().lease_remaining()),
         ));
         let (ended, ended_rx) = watch::channel(None);
+        let (resuming, resuming_rx) = watch::channel(service.behind());
         let out = Self {
             acked,
             gate,
             beat,
+            resuming,
             mono: Arc::clone(mono),
             markets,
             band,
@@ -2670,6 +2716,7 @@ impl Outlets {
             markets: markets_rx,
             band: band_rx,
             beat: beat_rx,
+            resuming: resuming_rx,
             ended: ended_rx,
         };
         (out, watches)
@@ -2953,17 +3000,6 @@ async fn run<C: Clock + 'static, F: Feed>(
         pending = release_ready(&mut service, pending);
     }
     finish(service, rx, pending, stopped, out).await;
-}
-
-/// Publishes a turn's state: the service's beat and markets, and its band when it changed.
-fn publish_turn<C: Clock + 'static, F: Feed>(service: &Service<C, F>, out: &Outlets) {
-    publish_service(service, &out.mono, &out.beat, &out.markets);
-    let band = band_of(service);
-    out.band.send_if_modified(|b| {
-        let changed = *b != band;
-        *b = band;
-        changed
-    });
 }
 
 /// The loop's last act on a stop signal (spec 1s section 1, item 4): no command is taken after
@@ -3397,6 +3433,7 @@ async fn dispatch<C: Clock + 'static, F: Feed>(
                     body,
                     watermark: service.writer().head(),
                     deposit,
+                    unavailable: None,
                 },
                 false,
             ));
@@ -4224,6 +4261,7 @@ fn withdrawal_result(
                 body: json!({"id": id.seq()}),
                 watermark,
                 deposit: None,
+                unavailable: None,
             },
             true,
         )),
@@ -4236,6 +4274,7 @@ fn withdrawal_result(
                     body: json!({"code": error.code, "message": error.message}),
                     watermark: head,
                     deposit: None,
+                    unavailable: error.unavailable,
                 },
                 false,
             ));
@@ -4261,6 +4300,7 @@ fn cancel_withdrawal_result(
                 body: json!({"id": id, "state": "cancelled"}),
                 watermark,
                 deposit: None,
+                unavailable: None,
             },
             true,
         )),
@@ -4482,6 +4522,7 @@ fn write_answer(handled: &Handled) -> Answer {
         body,
         watermark: handled.position,
         deposit: None,
+        unavailable: None,
     }
 }
 
@@ -4597,6 +4638,7 @@ fn read_answer(
         body,
         watermark: writer.head(),
         deposit: None,
+        unavailable: None,
     }
 }
 
@@ -4759,6 +4801,7 @@ struct ApiError {
     code: &'static str,
     message: String,
     extra: Option<(&'static str, Value)>,
+    unavailable: Option<Unavailable>,
 }
 
 impl ApiError {
@@ -4768,6 +4811,15 @@ impl ApiError {
             code,
             message: message.into(),
             extra: None,
+            unavailable: None,
+        }
+    }
+
+    /// A 503: its code, `Retry-After` and outcome come from `why` (plan 1zg section 5.4).
+    fn down(why: Unavailable, message: impl Into<String>) -> Self {
+        Self {
+            unavailable: Some(why),
+            ..Self::new(Unavailable::STATUS, why.code(), message)
         }
     }
 
@@ -4777,15 +4829,11 @@ impl ApiError {
     }
 
     fn stopped() -> Self {
-        Self::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "stopped",
-            "the writer has stopped",
-        )
+        Self::down(Unavailable::Stopped, "the writer has stopped")
     }
 
     fn unavailable(what: &'static str) -> Self {
-        Self::new(StatusCode::SERVICE_UNAVAILABLE, "unavailable", what)
+        Self::down(Unavailable::Unavailable, what)
     }
 }
 
@@ -4793,9 +4841,8 @@ impl From<Fail> for ApiError {
     fn from(f: Fail) -> Self {
         match f {
             Fail::Refused(r) => r.into(),
-            Fail::Pending => Self::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "records_unavailable_pending",
+            Fail::Pending => Self::down(
+                Unavailable::RecordsUnavailablePending,
                 "the request may have been recorded; read again once records are back",
             ),
             Fail::Stopped => Self::stopped(),
@@ -4817,19 +4864,13 @@ impl From<SignError> for ApiError {
 impl From<Refusal> for ApiError {
     fn from(r: Refusal) -> Self {
         match r {
-            Refusal::Clock => Self::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "clock",
-                "the clock cannot be trusted",
-            ),
-            Refusal::RecordsUnavailable => Self::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "records_unavailable",
+            Refusal::Clock => Self::down(Unavailable::Clock, "the clock cannot be trusted"),
+            Refusal::RecordsUnavailable => Self::down(
+                Unavailable::RecordsUnavailable,
                 "trading paused: records unavailable",
             ),
-            Refusal::Opening => Self::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "resuming",
+            Refusal::Opening => Self::down(
+                Unavailable::Resuming,
                 "journaling the scheduled times missed while down",
             ),
             Refusal::Invalid => {
@@ -4843,11 +4884,13 @@ impl From<Refusal> for ApiError {
             Refusal::Typed(reason) => {
                 let (status, code) = match reason {
                     fbx_server::Reason::ClientId => (StatusCode::CONFLICT, "client_id"),
-                    fbx_server::Reason::Paused => (StatusCode::SERVICE_UNAVAILABLE, "paused"),
+                    fbx_server::Reason::Paused => {
+                        return Self::down(Unavailable::Paused, "paused");
+                    }
                     fbx_server::Reason::Frozen => (StatusCode::FORBIDDEN, "frozen"),
                     fbx_server::Reason::Insufficient => (StatusCode::CONFLICT, "insufficient"),
                     fbx_server::Reason::Limit => (StatusCode::CONFLICT, "limit"),
-                    fbx_server::Reason::Clock => (StatusCode::SERVICE_UNAVAILABLE, "clock"),
+                    fbx_server::Reason::Clock => return Self::down(Unavailable::Clock, "clock"),
                     fbx_server::Reason::NoWithdrawal => (StatusCode::NOT_FOUND, "withdrawal"),
                     fbx_server::Reason::NotRequested => (StatusCode::CONFLICT, "state"),
                     fbx_server::Reason::NotEnrolled => (StatusCode::CONFLICT, "not_enrolled"),
@@ -4906,6 +4949,7 @@ impl AppState {
             code,
             message,
             extra,
+            unavailable,
         } = e;
         let mut body = json!({
             "code": code,
@@ -4916,7 +4960,52 @@ impl AppState {
         if let (Some((name, value)), Value::Object(map)) = (extra, &mut body) {
             map.insert(name.into(), value);
         }
-        (status, Json(body)).into_response()
+        if let (Some(why), Value::Object(map)) = (unavailable, &mut body) {
+            map.insert("outcome".into(), Value::from(why.outcome().name()));
+        }
+        let mut response = (status, Json(body)).into_response();
+        if let Some(why) = unavailable {
+            why.mark(&mut response);
+        }
+        response
+    }
+
+    /// What this process is doing now, as `GET /v1/status` says (plan 1zg section 5.4).
+    fn serving(&self) -> Serving {
+        if self.commands.is_closed() {
+            return Serving::Stopped;
+        }
+        let (beat, lease_until) = *self.beat.borrow();
+        match gate_state(*self.gate.borrow(), (self.mono)(), beat, lease_until) {
+            Serving::Serving if *self.resuming.borrow() => Serving::Resuming,
+            state => state,
+        }
+    }
+
+    /// `GET /v1/status`: 200 only while this process holds the lease and serves, else the 503
+    /// a request would get now, with its `state`.
+    fn status(&self) -> Response {
+        let state = self.serving();
+        match state.refusal() {
+            None => (
+                StatusCode::OK,
+                Json(json!({"state": state.name(), "generation": self.generation})),
+            )
+                .into_response(),
+            Some(why) => self.error(
+                ApiError::down(why, state.message()).with("state", Value::from(state.name())),
+            ),
+        }
+    }
+
+    /// Refuses once this process has lost its lease or stopped: no answer without the lease
+    /// (plan 1zg rule 3).
+    fn leased(&self) -> Result<(), ApiError> {
+        if self.serving() == Serving::Stopped {
+            Err(ApiError::stopped())
+        } else {
+            Ok(())
+        }
     }
 
     fn answer(&self, a: Answer) -> Response {
@@ -4927,8 +5016,15 @@ impl AppState {
                 position_json(Some(a.watermark), &self.generation),
             );
             map.insert("generation".into(), Value::from(self.generation.clone()));
+            if let Some(why) = a.unavailable {
+                map.insert("outcome".into(), Value::from(why.outcome().name()));
+            }
         }
-        (a.status, Json(body)).into_response()
+        let mut response = (a.status, Json(body)).into_response();
+        if let Some(why) = a.unavailable {
+            why.mark(&mut response);
+        }
+        response
     }
 
     async fn send(
@@ -5399,9 +5495,8 @@ async fn open_account(
 }
 
 fn opening_refusal() -> ApiError {
-    ApiError::new(
-        StatusCode::SERVICE_UNAVAILABLE,
-        "opening",
+    ApiError::down(
+        Unavailable::Opening,
         "the account is being opened; ask again shortly",
     )
 }
@@ -5539,7 +5634,18 @@ fn now_millis() -> u64 {
 type Shared = State<Arc<AppState>>;
 type Peer = ConnectInfo<SocketAddr>;
 
+async fn status(State(st): Shared) -> Response {
+    st.status()
+}
+
+async fn live(State(st): Shared) -> Response {
+    crate::unavailable::live(st.serving())
+}
+
 async fn backup_position(State(st): Shared) -> Response {
+    if let Err(e) = st.leased() {
+        return st.error(e);
+    }
     let (status, body) = match st.service_handle().verified_run_position().await {
         Ok(run) => (
             StatusCode::OK,
@@ -5556,6 +5662,12 @@ async fn backup_position(State(st): Shared) -> Response {
         header::CACHE_CONTROL,
         axum::http::HeaderValue::from_static("no-store"),
     );
+    if response.status() == Unavailable::STATUS {
+        response.headers_mut().insert(
+            header::RETRY_AFTER,
+            axum::http::HeaderValue::from(fbx_budget::RETRY_AFTER.as_secs()),
+        );
+    }
     response
 }
 
@@ -5635,15 +5747,13 @@ async fn read(st: &AppState, account: AccountId, read: Read) -> Response {
         Read::DepositAddress(_) | Read::Deposits(..) | Read::Withdrawals(..)
     );
     if let Err(e) = st.gate() {
-        return st.error(if deposit && e.code == "records_unavailable" {
-            ApiError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "records",
-                "the archive is unavailable",
-            )
-        } else {
-            e
-        });
+        return st.error(
+            if deposit && e.unavailable == Some(Unavailable::RecordsUnavailable) {
+                ApiError::down(Unavailable::Records, "the archive is unavailable")
+            } else {
+                e
+            },
+        );
     }
     match st
         .send(
@@ -5657,9 +5767,8 @@ async fn read(st: &AppState, account: AccountId, read: Read) -> Response {
         .await
     {
         Ok(a) => st.answer(a),
-        Err(Fail::Refused(Refusal::RecordsUnavailable)) if deposit => st.error(ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "records",
+        Err(Fail::Refused(Refusal::RecordsUnavailable)) if deposit => st.error(ApiError::down(
+            Unavailable::Records,
             "the archive is unavailable",
         )),
         Err(r) => st.error(r.into()),
@@ -5716,6 +5825,10 @@ async fn opened_at(st: &AppState, account: AccountId) -> Result<Value, ApiError>
 }
 
 impl crate::auth::Holdings for App {
+    fn leased(&self) -> bool {
+        self.state.leased().is_ok()
+    }
+
     fn trusted_hop(&self) -> TrustedHop {
         self.state.config.trusted_hop.clone()
     }
@@ -6091,12 +6204,8 @@ async fn list_withdrawals(
 }
 
 fn custody_records_error(error: ApiError) -> ApiError {
-    if error.code == "records_unavailable" {
-        ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "records",
-            "the archive is unavailable",
-        )
+    if error.unavailable == Some(Unavailable::RecordsUnavailable) {
+        ApiError::down(Unavailable::Records, "the archive is unavailable")
     } else {
         error
     }
@@ -7285,6 +7394,37 @@ mod tests {
                 now + Duration::from_secs(1)
             )),
             Some("stopped")
+        );
+    }
+
+    #[test]
+    fn an_outage_gate_is_stopped_once_the_lease_has_run_out() {
+        let now = Duration::from_secs(100);
+        let fresh = Duration::from_millis(99_950);
+        let code = |r: Result<(), super::ApiError>| r.err().map(|e| e.code);
+        assert_eq!(
+            code(gate_answer(
+                Gate::Outage,
+                now,
+                fresh,
+                now + Duration::from_secs(1)
+            )),
+            Some("records_unavailable")
+        );
+        assert_eq!(
+            code(gate_answer(Gate::Outage, now, fresh, now)),
+            Some("stopped"),
+            "an outage the loop published before its lease ran out is stopped once it has"
+        );
+        assert_eq!(
+            code(gate_answer(
+                Gate::Outage,
+                now,
+                Duration::from_secs(94),
+                Duration::from_secs(99)
+            )),
+            Some("stopped"),
+            "a wedged loop in an outage past its lease is stopped"
         );
     }
 

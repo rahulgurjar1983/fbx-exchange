@@ -1676,3 +1676,40 @@ async fn login_submissions_forward_only_the_flow() {
     );
     assert_eq!(public.targets(), ["POST /self-service/login?flow=f"]);
 }
+
+#[tokio::test]
+async fn a_kratos_5xx_reaches_the_client_as_a_typed_503_with_retry_after_and_an_unknown_outcome() {
+    for upstream in [
+        StatusCode::SERVICE_UNAVAILABLE,
+        StatusCode::BAD_GATEWAY,
+        StatusCode::GATEWAY_TIMEOUT,
+    ] {
+        let public = Stub::start(Arc::new(move |_| {
+            json_answer(upstream, &json!({"error": {"code": upstream.as_u16()}}))
+        }))
+        .await;
+        let admin = Stub::start(identity(&[])).await;
+        let front = Front::start(&public, &admin).await;
+        for path in ["/auth/sessions/whoami", "/auth/self-service/logout/browser"] {
+            let (status, headers, body) = front.get(path).await;
+            let v: Value = serde_json::from_slice(&body).expect("JSON");
+            assert_eq!(
+                (status, v["code"].as_str(), v["outcome"].as_str()),
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Some("unavailable"),
+                    Some("unknown")
+                ),
+                "Kratos {upstream} on {path}: {v}"
+            );
+            assert!(
+                headers
+                    .get("retry-after")
+                    .and_then(|r| r.to_str().ok())
+                    .and_then(|r| r.parse::<u64>().ok())
+                    .is_some_and(|s| s >= 1),
+                "Kratos {upstream} on {path}: Retry-After in whole seconds"
+            );
+        }
+    }
+}

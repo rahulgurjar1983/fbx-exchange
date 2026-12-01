@@ -10829,7 +10829,7 @@ async fn a_source_error_never_returns_a_partial_page() {
     assert_eq!(status, 503, "{unavailable}");
     assert_eq!(
         unavailable,
-        json!({"code": "unavailable"}),
+        json!({"code": "unavailable", "outcome": "unknown"}),
         "a source failure returns no page: {unavailable}"
     );
 }
@@ -15437,7 +15437,7 @@ async fn reference_price_is_in_dollars_per_whole_asset() {
 #[tokio::test]
 async fn reference_price_fails_when_no_usable_price_exists() {
     let (s, clock, feed) = price_server().await;
-    let no_price = (503, json!({"code": "price"}));
+    let no_price = (503, json!({"code": "price", "outcome": "unknown"}));
     feed.set(None);
     assert_eq!(reference_price(&s, "BTC").await, no_price, "no quote");
     let now = clock.now_utc().get();
@@ -16086,7 +16086,7 @@ async fn reference_price_is_unavailable_while_the_clock_is_in_a_fault() {
     feed.set(Some(quote_at(6_543_210, clock.now_utc())));
     assert_eq!(
         reference_price(&s, "BTC").await,
-        (503, json!({"code": "price"})),
+        (503, json!({"code": "price", "outcome": "unknown"})),
         "no price while the clock is in a fault"
     );
     clock.set_health(HEALTHY);
@@ -18281,6 +18281,446 @@ async fn a_shutdown_after_the_lease_lapsed_under_a_running_writer_fails_with_the
         .expect("the lease row")
         .get(0);
     assert!(!released, "a lapsed lease is not released");
+}
+
+/// A whole answer: its status, its `Retry-After` in whole seconds if it has one, and its body.
+struct Told {
+    status: u16,
+    retry_after: Option<u64>,
+    body: Value,
+}
+
+fn told(status: u16, headers: &axum::http::HeaderMap, bytes: &[u8]) -> Told {
+    Told {
+        status,
+        retry_after: headers
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse().ok()),
+        body: if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(bytes).expect("a JSON answer")
+        },
+    }
+}
+
+impl Told {
+    /// A 503 with `code`, its `outcome` and a `Retry-After` of at least a second (plan 1zg 5.4).
+    fn refused(&self, code: &str, outcome: &str) {
+        assert_eq!(
+            (
+                self.status,
+                self.body["code"].as_str(),
+                self.body["outcome"].as_str()
+            ),
+            (503, Some(code), Some(outcome)),
+            "{}",
+            self.body
+        );
+        assert!(
+            self.retry_after.is_some_and(|s| s >= 1),
+            "a 503 {code} carries Retry-After in whole seconds: {:?}",
+            self.retry_after
+        );
+    }
+}
+
+impl Server {
+    async fn told(&self, key: &Key, method: &str, target: &str, body: &Value) -> Told {
+        let n = self.nonce.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let bytes = if body.is_null() {
+            Vec::new()
+        } else {
+            serde_json::to_vec(body).expect("json")
+        };
+        let ts = now_millis();
+        let sig = sign(&key.secret, &self.generation, ts, n, method, target, &bytes);
+        let headers = vec![
+            ("fbx-key", hex(&key.id)),
+            ("fbx-generation", self.generation.clone()),
+            ("fbx-timestamp", ts.to_string()),
+            ("fbx-nonce", n.to_string()),
+            ("fbx-signature", sig),
+            ("content-type", "application/json".to_owned()),
+        ];
+        let (status, headers, bytes) = self
+            .http
+            .send_with_headers(self.addr, method, target, &headers, bytes)
+            .await;
+        told(status, &headers, &bytes)
+    }
+
+    async fn open(&self, target: &str) -> Told {
+        let (status, headers, bytes) = self
+            .http
+            .send_with_headers(self.addr, "GET", target, &[], Vec::new())
+            .await;
+        told(status, &headers, &bytes)
+    }
+
+    /// `GET /v1/status` and `GET /v1/live` until status says `state`; live must be 200 with the
+    /// same state, as it is in every state (plan 1zg C6 and C6b).
+    async fn until_state(&self, state: &str) -> Told {
+        for _ in 0..200 {
+            let status = self.open("/v1/status").await;
+            if status.body["state"] == state {
+                let live = self.open("/v1/live").await;
+                assert_eq!(
+                    (live.status, live.body.clone()),
+                    (200, json!({"state": state})),
+                    "live answers 200 with the state in every state"
+                );
+                return status;
+            }
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "the 100 ms poll of `until_state`; 200 polls are the failure bound"
+            )]
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("status never said {state}");
+    }
+
+    async fn stop_writer(&self) {
+        connect(&env("FBX_TEST_DATABASE_URL"))
+            .await
+            .execute(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = $1",
+                &[&self.parts.role],
+            )
+            .await
+            .expect("the writer's sessions end");
+        let _refused = self.app.open_account(C).await;
+        until("markets answers stopped", || async {
+            let (status, bytes) = self
+                .http
+                .send(self.addr, "GET", "/v1/markets", &[], Vec::new())
+                .await;
+            let v: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            (status == 503 && v["code"] == "stopped").then_some((status, v))
+        })
+        .await;
+    }
+}
+
+const UNSYNCED: ClockHealth = ClockHealth {
+    offset_ns: 0,
+    error_ns: 10_000_000,
+    synced: false,
+};
+
+#[tokio::test]
+async fn status_answers_the_true_state_serving_and_live_answers_serving() {
+    let s = server().await;
+    let status = s.until_state("serving").await;
+    assert_eq!(status.status, 200, "{}", status.body);
+    assert_eq!(
+        status.body["generation"],
+        json!(s.generation),
+        "{}",
+        status.body
+    );
+    assert_eq!(status.retry_after, None, "only a 503 asks for a wait");
+}
+
+#[tokio::test]
+async fn status_answers_the_true_state_resuming_and_a_write_refused_resuming_is_not_applied() {
+    let clock = Arc::new(ManualClock::new(now_micros(), HEALTHY));
+    let p = parts().await;
+    let db = JournalDb::connect(&p.journal_url, "http", p.lease)
+        .await
+        .expect("the lease is free");
+    let writer = Writer::start(db, p.store.clone(), G1, now_micros(), TEST_CLOCK_ERROR_NS)
+        .await
+        .expect("start");
+    let s = Box::pin(serve_writer_with_service(
+        p,
+        Arc::clone(&clock),
+        config(),
+        writer,
+        BackupSource::None,
+        ServiceConfig {
+            seal_interval: fbx_budget::MIN_SEAL_INTERVAL,
+            custody_lease: fbx_budget::CUSTODY_LEASE,
+        },
+    ))
+    .await;
+    let a = ticking(&clock, trader(&s, A)).await;
+    ticking(&clock, s.until_state("serving")).await;
+    let missed = fbx_budget::MIN_SEAL_INTERVAL
+        .checked_mul(u32::try_from(fbx_budget::SKIPS_PER_STEP * 2).expect("small"))
+        .expect("in range");
+    clock.advance(missed);
+    let status = s.until_state("resuming").await;
+    status.refused("resuming", "not_applied");
+    let before = journal_head(&s).await;
+    let place = s
+        .told(&a, "POST", "/v1/orders", &order(1, "buy", 9_900_000, 1))
+        .await;
+    place.refused("resuming", "not_applied");
+    assert!(
+        requested_after(&s, before).await.is_empty(),
+        "a write refused resuming left no record of its own"
+    );
+    ticking(&clock, s.until_state("serving")).await;
+}
+
+#[tokio::test]
+async fn status_answers_the_true_state_paused_in_a_records_outage_and_each_records_code_is_classed()
+{
+    let s = server().await;
+    let a = trader(&s, A).await;
+    s.parts.cut.cut();
+    let pending = s
+        .told(&a, "POST", "/v1/orders", &order(1, "buy", 9_900_000, 1))
+        .await;
+    pending.refused("records_unavailable_pending", "unknown");
+    let status = s.until_state("paused").await;
+    status.refused("records_unavailable", "not_applied");
+    let before = journal_head(&s).await;
+    let place = s
+        .told(&a, "POST", "/v1/orders", &order(2, "buy", 9_900_000, 1))
+        .await;
+    place.refused("records_unavailable", "not_applied");
+    let read = s.told(&a, "GET", "/v1/balance", &Value::Null).await;
+    read.refused("records_unavailable", "not_applied");
+    assert!(
+        requested_after(&s, before).await.is_empty(),
+        "a write refused records_unavailable left no record of its own"
+    );
+    s.parts.cut.mend();
+    s.until_state("serving").await;
+}
+
+#[tokio::test]
+async fn status_answers_the_true_state_stopped_and_every_route_answers_stopped_as_unknown() {
+    let s = server().await;
+    let a = trader(&s, A).await;
+    s.stop_writer().await;
+    let status = s.until_state("stopped").await;
+    status.refused("stopped", "unknown");
+    s.told(&a, "POST", "/v1/orders", &order(1, "buy", 9_900_000, 1))
+        .await
+        .refused("stopped", "unknown");
+    s.told(&a, "GET", "/v1/balance", &Value::Null)
+        .await
+        .refused("stopped", "unknown");
+    s.open("/v1/markets").await.refused("stopped", "unknown");
+    s.open("/v1/backup-position")
+        .await
+        .refused("stopped", "unknown");
+}
+
+#[tokio::test]
+async fn a_write_refused_clock_is_not_applied_and_carries_retry_after() {
+    let clock = Arc::new(ManualClock::new(now_micros(), HEALTHY));
+    let s = serve_on(parts().await, Arc::clone(&clock)).await;
+    let a = ticking(&clock, trader(&s, A)).await;
+    clock.set_health(UNSYNCED);
+    let before = journal_head(&s).await;
+    let place = ticking(
+        &clock,
+        s.told(&a, "POST", "/v1/orders", &order(1, "buy", 9_900_000, 1)),
+    )
+    .await;
+    place.refused("clock", "not_applied");
+    assert!(
+        requested_after(&s, before).await.is_empty(),
+        "a write refused clock left no record of its own"
+    );
+}
+
+#[tokio::test]
+async fn a_withdrawal_refused_paused_is_not_applied_and_carries_retry_after() {
+    let (s, _, _) = funded_withdrawal_server_with_freeze(true, true).await;
+    let key = s.withdraw_key(A, &["127.0.0.1/32"]).await;
+    let before = journal_head(&s).await;
+    let mut body = withdrawal("0.001");
+    body["client_id"] = json!(2);
+    let answer = s.told(&key, "POST", "/v1/withdrawals", &body).await;
+    answer.refused("paused", "not_applied");
+    assert!(
+        requested_after(&s, before).await.is_empty(),
+        "a withdrawal refused paused left no record of its own"
+    );
+}
+
+async fn internal_told(router: axum::Router, path: &str) -> Told {
+    use axum::body::Body as HttpBody;
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+    let response = router
+        .oneshot(
+            axum::http::Request::builder()
+                .method("GET")
+                .uri(path)
+                .body(HttpBody::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+    let status = response.status().as_u16();
+    let headers = response.headers().clone();
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("a body")
+        .to_bytes();
+    told(status, &headers, &bytes)
+}
+
+#[tokio::test]
+async fn status_and_live_answer_on_the_custody_operator_and_verifier_listeners() {
+    let s = server().await;
+    let routers = || {
+        [
+            (
+                "custody",
+                fbx_api::internal::custody_api(s.app.service_handle()),
+            ),
+            (
+                "operator",
+                fbx_api::internal::operator_api(s.app.service_handle()),
+            ),
+            (
+                "verifier",
+                fbx_api::internal::verifier_api(s.app.service_handle()),
+            ),
+        ]
+    };
+    for (name, router) in routers() {
+        let status = internal_told(router.clone(), "/v1/status").await;
+        assert_eq!(
+            (status.status, status.body["state"].as_str()),
+            (200, Some("serving")),
+            "{name}: {}",
+            status.body
+        );
+        let live = internal_told(router, "/v1/live").await;
+        assert_eq!(
+            (live.status, live.body.clone()),
+            (200, json!({"state": "serving"})),
+            "{name}"
+        );
+    }
+    s.stop_writer().await;
+    s.until_state("stopped").await;
+    for (name, router) in routers() {
+        internal_told(router.clone(), "/v1/status")
+            .await
+            .refused("stopped", "unknown");
+        let live = internal_told(router, "/v1/live").await;
+        assert_eq!(
+            (live.status, live.body.clone()),
+            (200, json!({"state": "stopped"})),
+            "{name}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_auth_proxy_carries_retry_after_and_answers_stopped_once_the_lease_is_lost() {
+    let s = server().await;
+    let dead = {
+        let socket = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+        socket.local_addr().expect("an address")
+    };
+    let proxy = fbx_api::auth::Proxy::new(
+        fbx_api::auth::Kratos {
+            public: format!("http://{dead}").parse().expect("a URL"),
+            admin: format!("http://{dead}").parse().expect("a URL"),
+        },
+        Arc::new(s.app.clone()),
+    )
+    .expect("the proxy builds");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a port");
+    let front = listener.local_addr().expect("an address");
+    let router = proxy
+        .router()
+        .into_make_service_with_connect_info::<SocketAddr>();
+    tokio::spawn(async move { axum::serve(listener, router).await.expect("serves") });
+    let whoami = || async {
+        let (status, headers, bytes) = s
+            .http
+            .send_with_headers(front, "GET", "/auth/sessions/whoami", &[], Vec::new())
+            .await;
+        told(status, &headers, &bytes)
+    };
+    whoami().await.refused("unavailable", "unknown");
+    s.stop_writer().await;
+    whoami().await.refused("stopped", "unknown");
+}
+
+#[test]
+fn every_503_is_built_by_the_unavailable_module() {
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(&src).expect("src") {
+        let path = entry.expect("an entry").path();
+        if path.file_name().is_some_and(|n| n == "unavailable.rs")
+            || path.extension().is_none_or(|e| e != "rs")
+        {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).expect("a source file");
+        for (n, line) in text.lines().enumerate() {
+            if line.contains("SERVICE_UNAVAILABLE")
+                || line.contains("(503,")
+                || line.contains("from_u16(503")
+            {
+                found.push(format!("{}:{}: {}", path.display(), n + 1, line.trim()));
+            }
+        }
+    }
+    assert!(
+        found.is_empty(),
+        "a 503 made outside fbx_api::unavailable may lack its code, Retry-After or outcome: {found:#?}"
+    );
+}
+
+#[test]
+fn the_internal_503s_carry_their_code_and_outcome() {
+    for (error, code) in [
+        (CustodyError::Backup, "backup"),
+        (
+            CustodyError::Failed("the journal".to_owned()),
+            "unavailable",
+        ),
+    ] {
+        let (status, body) = fbx_api::internal_protocol::error_answer(&error);
+        assert_eq!(
+            (status, body["code"].as_str(), body["outcome"].as_str()),
+            (503, Some(code), Some("unknown")),
+            "{body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_backup_position_not_yet_known_carries_retry_after_and_its_outcome() {
+    let p = parts().await;
+    let db = JournalDb::connect(&p.journal_url, "http", p.lease)
+        .await
+        .expect("the lease is free");
+    let writer = Writer::start(db, p.store.clone(), G1, now_micros(), TEST_CLOCK_ERROR_NS)
+        .await
+        .expect("start");
+    let s = Box::pin(serve_writer_with(
+        p,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        config(),
+        writer,
+        BackupSource::Verifier("backup".to_owned()),
+    ))
+    .await;
+    s.until_state("serving").await;
+    s.open("/v1/backup-position")
+        .await
+        .refused("backup", "unknown");
 }
 
 async fn seeded(p: &Parts, segments: u32) -> Writer {
