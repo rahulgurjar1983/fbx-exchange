@@ -183,6 +183,32 @@ In `deploy/aws/terraform/pilot` (the stack that owns the exchange instance, its 
   values: upstream down (502), upstream reset mid-response, a plain HTTP request to the HTTPS port,
   a TLS handshake for an unknown name, a malformed request line; it greps the access log files and
   the container's stdout and stderr as Docker captured them.
+- **The request fields survive an outage (2026-12-01).** On Caddy 2.10.2 `log_append` adds its
+  fields only on the way back up the chain; when the upstream resets mid-response `reverse_proxy`
+  aborts the handler, so the entry had no `method`, `path` or `remote_ip` (L.5 red in CI run
+  46564669041). Caddy 2.11.0 adds early fields: "Early, if true, adds the log field before calling
+  the next handler in the chain." (`Early bool`, `modules/caddyhttp/logging/logappend.go` at
+  v2.11.0, absent at v2.10.2), written `log_append <key value`
+  (https://caddyserver.com/docs/caddyfile/directives/log_append). Spike, `caddy:2.11.9@sha256:4851e54a…`
+  (`docker buildx imagetools inspect caddy:2.11.9`), minimal Caddyfile, an upstream that sends
+  7 of 4096 bytes: `"size":7,"status":200,"method":"GET","path":"/v1/orders/{id}","remote_ip":"127.0.0.0"`.
+  The front image moves to that digest (its one pin, `deploy/front/Dockerfile`); method, path,
+  address, user agent and TLS version are early, the two upstream timings stay late.
+- **Errors raised before any handler (2026-12-01).** Caddy 2.11 answers a method over 32 bytes
+  with an error before the handler chain, so no early field is set; it goes to `handle_errors`
+  (from #246). There the same maps run and the fields are appended only when
+  `{http.error.trace}` is empty, which holds only for errors raised before a handler (a handler's
+  error carries its trace, so no field is added twice). Spike line:
+  `"size":24,"status":502,"path":"/v1/orders/{id}"`.
+- **Upstream failure in the access log, not the error log (2026-12-01, #246).** #246's
+  `handle_errors` answers a failed dial with its typed `upstream_lost` 502 and Caddy then logs the
+  handled error at DEBUG, so the error log no longer shows it at INFO. The operator's signal is the
+  access log: L.5 no longer expects a 502 entry on stderr. It proves instead that the access entry of
+  a request whose upstream is down has `status` 502, its route template and
+  `upstream_latency_ms` null, and that an answer the exchange gave itself (a 503) has `status` 503
+  and a numeric `upstream_latency_ms` (Caddy's `{rp.upstream.latency_ms}`, set only when the
+  upstream answered). Spike lines: `"status":502,"path":"/v1/orders/{id}",...,"upstream_latency_ms":null`
+  and `"status":503,"path":"/v1/orders/{id}",...,"upstream_latency_ms":0.711055`.
 - **Method (P1).** Logged only when it is one of `GET HEAD POST PUT PATCH DELETE OPTIONS` (a
   `map`), else `other`.
 - **User agent (P1): reduced, not dropped.** The point was to learn the testers' devices, so two
