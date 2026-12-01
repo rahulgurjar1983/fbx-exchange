@@ -232,9 +232,11 @@ be re-read after a later change; `op` timing follows 7.2.
    compare-and-set (a newer change committed) or a typed refusal ends it. No other task is
    spawned per lapse.
 3. A change the key store commits first wins in the store; the writer follows the arm numbers.
-   A re-arm whose message reaches the writer after the old deadline fired finds the account's
-   orders already cancelled and lifts the hold; a re-arm after the store recorded the lapse gets
-   `timer_lapsed`, as before.
+   A re-arm whose message reaches the writer after the old deadline fired keeps the account held
+   until the fired lapse's cancel-all is journaled (the entry carries it as owed), then follows
+   the new arm; a re-arm after the store recorded the lapse gets `timer_lapsed`, as before. The
+   writer enforces only arms it has: an arm is answered 200 only once the writer has it, so a
+   client without that answer resends the same `op`, and the repeat sends the arm again.
 
 A restart can journal one redundant cancel-all (a fired entry whose record was not yet made). An
 empty one still writes a `cancel_all` record with empty lists (`book.rs:1876-1891`), and changed
@@ -546,3 +548,13 @@ deadline in the writer's own step; the task only records, one record per account
 time, and a superseded record ends; arm messages are ordered by arm number in the writer. Removed:
 the writer's `Hold`/`Release`/`CancelAllHold` requests and their watermark, the emergency cancel
 and its resends, the per-lapse tasks, the lapse adoption scan at restart, and `TIMER_POLL`.
+
+## X2 build review, Codex round 4 (final) and answers
+
+`x2-codex4.txt`, four findings. Fixed: a re-arm reaching the writer between a fired deadline and
+its cancel-all dropped the cancel-all (the entry now carries the owed cancel-all and stays held
+until it is journaled). Answered: a first arm the writer does not have yet is not promised (the
+200 comes only once the writer has it; a resent `op` sends it again); the note channel holds at
+most the notes of one store call, bounded by `LOOKUP_BOUND`; detached change tasks wait on a
+connection whose statements, locks and transactions end within `SESSION_BOUND` (`main.rs`
+`database_limits`), behind the per-address and per-account request rates.
