@@ -11,6 +11,7 @@ services:
       FBX_MASTER_KEY_FILE: /run/fbx-secrets/master_key
       FBX_CHRONY_HOST: host.docker.internal
       FBX_CHRONY_PORT: "323"
+      FBX_STATE_DIR: /var/lib/fbx-exchange
       FBX_BACKUP_BUCKET: ${FBX_BACKUP_BUCKET:?FBX_BACKUP_BUCKET must name the backup bucket}
       FBX_PRIMARY_REGION: ${FBX_PRIMARY_REGION:?FBX_PRIMARY_REGION must name the primary region}
       FBX_BACKUP_REGION: ${FBX_BACKUP_REGION:?FBX_BACKUP_REGION must name the backup region}
