@@ -221,6 +221,7 @@ enum Event {
     Lose(usize),
     Place,
     Tick,
+    UntrustedTick,
     Step,
     TaskCall,
     StoreFails,
@@ -245,6 +246,7 @@ impl Event {
                 | Self::Commit(_)
                 | Self::Deliver(_)
                 | Self::Step
+                | Self::UntrustedTick
                 | Self::TaskCall
                 | Self::Answer
                 | Self::LookReads
@@ -438,8 +440,21 @@ impl World {
                     }
                 }
             }
-            Event::Tick => {
-                if w.now >= w.left.seconds {
+            Event::Tick | Event::UntrustedTick => {
+                let last = if event == Event::Tick {
+                    w.left.seconds
+                } else if !w.trusted
+                    && w.entry.is_some_and(|e| {
+                        !e.held()
+                            && !e.due(&reading(w.now, false))
+                            && e.due(&reading(w.now + TIMEOUT_MS / 1_000, false))
+                    })
+                {
+                    w.now + 1
+                } else {
+                    return None;
+                };
+                if w.now >= last {
                     return None;
                 }
                 w.now += 1;
@@ -646,6 +661,7 @@ impl World {
         all.extend([
             Event::Place,
             Event::Tick,
+            Event::UntrustedTick,
             Event::Step,
             Event::TaskCall,
             Event::StoreFails,
@@ -665,14 +681,6 @@ impl World {
     }
 
     fn settled(&self) -> bool {
-        if !self.trusted
-            && self.owed
-            && self
-                .entry
-                .is_some_and(|e| e.held() || e.arm() >= self.row.arm)
-        {
-            return true;
-        }
         if self.store_down {
             return !(self.up && self.owed && self.entry.is_some_and(|e| e.held()));
         }
@@ -951,17 +959,17 @@ fn every_interleaving_of_two_arms_a_disarm_two_places_a_crash_a_takeover_a_lost_
 }
 
 #[test]
-fn every_interleaving_of_two_arms_a_disarm_two_places_a_lost_message_a_crash_and_an_untrusted_wall_clock_never_takes_a_lapse_before_its_deadline()
+fn every_interleaving_of_two_arms_a_place_a_lost_message_a_crash_a_store_failure_and_an_untrusted_wall_clock_never_takes_a_lapse_early_and_still_cancels()
  {
     explore(Left {
-        seconds: 3,
+        seconds: 2,
         arms: 2,
-        disarms: 1,
-        places: 2,
+        disarms: 0,
+        places: 1,
         crashes: 1,
         takeovers: 0,
         losses: 1,
-        failures: 0,
+        failures: 1,
         outages: 0,
         faults: 1,
     });

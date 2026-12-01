@@ -21456,6 +21456,96 @@ async fn store_trigger(s: &Server, table: &str, when: &str, body: &str) {
 }
 
 #[tokio::test]
+async fn an_old_arm_fired_between_a_rearm_s_commit_and_its_message_waits_for_the_store_and_cancels_nothing()
+ {
+    let clock = timer_clock();
+    let s = serve_from(
+        parts().await,
+        Arc::clone(&clock),
+        AppConfig {
+            lookup_bound: Duration::from_mins(1),
+            ..config()
+        },
+    )
+    .await;
+    ticking(&clock, until_archived(&s)).await;
+    let key = armed_trader(&s, &clock, A, 5_000).await;
+    until_timers_looked(&s, &clock).await;
+    s.app.hold_timer_messages_for_test(true);
+    let (answer, ()) = tokio::join!(
+        s.call(&key, "POST", CANCEL_AFTER, arm_body(30_000, 1, 2)),
+        async {
+            until("the re-arm committed, its message held", || async {
+                (stored_timer(&s, A).await.arm == 2).then_some((200, Value::Null))
+            })
+            .await;
+            let holder = connect(&s.parts.identity_admin).await;
+            holder
+                .batch_execute(&format!(
+                    "BEGIN; SELECT 1 FROM cancel_after \
+                     WHERE account = decode('{:032x}', 'hex') FOR UPDATE",
+                    A.get()
+                ))
+                .await
+                .expect("the test holds the row the lapse call waits on");
+            clock.advance(Duration::from_millis(5_100));
+            quote_now(&s, &clock);
+            for _ in 0..4 {
+                clock.advance(fbx_budget::TICK);
+                let _ = s.call(&key, "GET", "/v1/balance", Value::Null).await;
+            }
+            assert_eq!(
+                cancel_alls_of(&s, A).await,
+                0,
+                "steps past the old deadline, the store not answering: a provisional fire journals nothing"
+            );
+            let (status, v) = s
+                .call(&key, "POST", "/v1/orders", order(2, "buy", 10_000_000, 1))
+                .await;
+            assert_eq!(
+                (status, v["code"].clone()),
+                (409, json!("held")),
+                "the old arm fired: the writer has neither the re-arm's message nor the store's answer: {v}"
+            );
+            holder
+                .batch_execute("ROLLBACK")
+                .await
+                .expect("the lapse call goes on");
+            let mut id = 3;
+            let (status, v) = until("the store's answer releases the hold", || {
+                id += 1;
+                let request = order(id, "buy", 10_000_000, 1);
+                let s = &s;
+                let key = &key;
+                let clock = &clock;
+                async move {
+                    let (status, v) =
+                        ticking(clock, s.call(key, "POST", "/v1/orders", request)).await;
+                    (v["code"] != json!("held")).then_some((status, v))
+                }
+            })
+            .await;
+            assert_eq!(
+                status, 200,
+                "the place is taken once the hold is released: {v}"
+            );
+            assert_eq!(
+                cancel_alls_of(&s, A).await,
+                0,
+                "a fire the store superseded cancels nothing"
+            );
+            assert_eq!(stored_timer(&s, A).await.arm, 2);
+            s.app.hold_timer_messages_for_test(false);
+        }
+    );
+    assert_eq!(
+        answer.0, 200,
+        "the re-arm is answered once delivered: {}",
+        answer.1
+    );
+}
+
+#[tokio::test]
 async fn a_place_sent_while_the_lapse_commits_is_refused_held() {
     let (s, clock) = timer_server().await;
     let key = armed_trader(&s, &clock, A, 5_000).await;
