@@ -7087,6 +7087,39 @@ async fn certification_needs_a_writable_state_dir_and_a_clean_one_serves() {
     );
 }
 
+async fn until_marked(x: &mut Exchange, marker: &Path) {
+    for _ in 0..200 {
+        if marker.exists() {
+            return;
+        }
+        if let Some(report) = x.died().await {
+            panic!("the standby must wait while the writer holds the lease: {report}");
+        }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "polls every 100 ms until the writer has marked the breach it found"
+        )]
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("the writer marks the breach within 20 s");
+}
+
+async fn ended_within(x: &mut Exchange, bound: Duration) -> (std::process::ExitStatus, String) {
+    let exit = tokio::time::timeout(bound, x.child.wait())
+        .await
+        .expect("the process ends within its bound")
+        .expect("an exit status");
+    let mut stderr = String::new();
+    x.child
+        .stderr
+        .take()
+        .expect("stderr")
+        .read_to_string(&mut stderr)
+        .await
+        .expect("stderr reads");
+    (exit, stderr)
+}
+
 #[tokio::test]
 async fn an_unrecorded_breach_marked_while_a_standby_waits_refuses_its_takeover() {
     let dir = tempfile::tempdir().expect("a directory");
@@ -7136,45 +7169,20 @@ async fn an_unrecorded_breach_marked_while_a_standby_waits_refuses_its_takeover(
         .await
         .expect("a lock allows a delete marker");
     release(fifo).await;
-    let mut marked = false;
-    for _ in 0..200 {
-        if marker.exists() {
-            marked = true;
-            break;
-        }
-        if let Some(report) = x.died().await {
-            panic!("the standby must wait while the writer holds the lease: {report}");
-        }
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "polls every 100 ms until the writer has marked the breach it found"
-        )]
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    assert!(marked, "the writer marks the breach within 20 s");
+    until_marked(&mut x, &marker).await;
     writer.kill().await.expect("the writer is killed");
     connect(&x.journal_admin())
         .await
         .batch_execute(&grant("GRANT", "TO"))
         .await
         .expect("the writer may record the walk again, so only the marker can refuse");
-    let exit = tokio::time::timeout(
+    let (exit, stderr) = ended_within(
+        &mut x,
         fbx_budget::MIN_LEASE
             .saturating_add(fbx_budget::TAKEOVER_BOUND)
             .saturating_mul(2),
-        x.child.wait(),
     )
-    .await
-    .expect("the standby ends once the lease is free")
-    .expect("an exit status");
-    let mut stderr = String::new();
-    x.child
-        .stderr
-        .take()
-        .expect("stderr")
-        .read_to_string(&mut stderr)
-        .await
-        .expect("stderr reads");
+    .await;
     assert_eq!(exit.code(), Some(1), "refused: {exit}: {stderr}");
     assert!(
         stderr.contains(&format!(
