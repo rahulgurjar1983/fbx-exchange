@@ -21572,6 +21572,14 @@ async fn a_first_arm_the_service_never_heard_of_still_fires_at_its_deadline() {
     .await;
     assert_eq!(status, 200, "{v}");
     armed_in_store_only(&s, A, UtcMicros::new(clock.now_utc().get() + 5_000_000)).await;
+    clock.advance(fbx_budget::TIMER_RETRY);
+    until_timers_looked(&s, &clock).await;
+    let (status, v) = place_answer(&s, &clock, &key, 3).await;
+    assert_eq!(
+        (status, v["reply"].clone()),
+        (200, json!("accepted")),
+        "the adopted arm is not due before its deadline: {v}"
+    );
     clock.advance(Duration::from_millis(5_100));
     until_timers_looked(&s, &clock).await;
     let (status, v) = place_answer(&s, &clock, &key, 2).await;
