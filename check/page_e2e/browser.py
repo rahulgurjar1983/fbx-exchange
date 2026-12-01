@@ -927,6 +927,7 @@ PASSWORDS_DIFFER = "The two new passwords are not the same; type the same new pa
 PASSWORD_REFRESH = "To change your password, sign in again: a password change needs a sign-in from the last few minutes."
 PASSWORD_UNKNOWN = "The answer could not be read, so the change may have gone through. When you next sign in, try the new password first, then the old one."
 PASSWORD_CHANGED_BUT = "your password is changed, but "
+PASSWORD_DONE = "your password is changed; your other signed-in sessions are signed out; your API keys still work"
 SETTINGS_SUBMIT = re.compile(r".*/auth/self-service/settings\?flow=.*")
 SETTINGS_START = re.compile(r".*/auth/self-service/settings/browser$")
 MARKETS = re.compile(r".*/v1/markets$")
@@ -1002,6 +1003,13 @@ def password_change(run):
     other.goto("/")
     sign_in(other, email, password)
     step = second_factor(other, secret, step)
+    other_sent, other_reads = {}, []
+    other.on("request", lambda r: other_sent.__setitem__(id(r), time.monotonic()))
+    other.on("response", lambda r: other_reads.append((other_sent.get(id(r.request), 0.0), r.status)) if r.request.method == "GET" and "/v1/" in r.url else None)
+    page.get_by_label("Scope").select_option("trade")
+    write(page, page.get_by_role("button", name="Create key"))
+    expect(page.get_by_text("this is shown once; store it now")).to_be_visible()
+    key = {"id": page.get_by_label("Key id").inner_text().strip(), "secret": page.get_by_label("Key secret").inner_text().strip()}
 
     open_password_change(page)
     start = len(run.requests)
@@ -1042,6 +1050,7 @@ def password_change(run):
     passed("password_change_shows_a_429_as_too_many_requests: the screen stays and says to wait")
 
     upstream = []
+    accepted_at = []
 
     def answered_by_kratos(route):
         answer = route.fetch()
@@ -1050,6 +1059,8 @@ def password_change(run):
         except Exception:
             state = None
         upstream.append((answer.status, state))
+        if (answer.status, state) == (200, "success"):
+            accepted_at.append(time.monotonic())
 
     def lose(route):
         answered_by_kratos(route)
@@ -1081,6 +1092,14 @@ def password_change(run):
             fail(f"a password change answered {name} was not sent exactly once")
     passed("password_change_with_a_lost_answer_says_the_change_may_have_gone_through: Kratos accepted each submission, and with its answer dropped, replaced by a 502 or by an unreadable 200 body, the fields are empty and the alert says to try the new password first, then the old one")
 
+    heading(other, "Sign in")
+    expect(status_line(other)).to_have_text("your session ended; sign in again")
+    later = [status for at, status in other_reads if at > accepted_at[0]]
+    if not later or later[0] != 401:
+        fail(f"the other signed-in page's reads after the first accepted change answered {later[:3]}, not 401 at the next read")
+    if other.request.get("/v1/session").status != 401:
+        fail("another session of the identity still reads /v1/session after the password change")
+
     def changed_but(route_pattern, handler, reason, screen):
         changed = secrets.token_urlsafe(18)
         page.route(route_pattern, handler)
@@ -1107,11 +1126,18 @@ def password_change(run):
     page.reload()
     heading(page, "Trading")
     passed("password_change_that_cannot_reopen_trading_says_both_facts: when /v1/markets answers 503, the keys read fails or a session read answers 401 right after the change, the status says the password is changed and what failed, on the screen that failure leaves (Change password, Trading, Sign in), never the success line alone")
-    if other.request.get("/v1/session").status != 200:
-        fail("another session of the identity ended at the password change, which kratos.yml does not configure")
-    since = authenticated_at(other)
-    other.close()
-    passed("password_change_with_a_fresh_session_changes_the_password: the new password is set and the identity's other session stays signed in (no revoke_active_sessions hook in kratos.yml)")
+    if page.request.get("/v1/session").status != 200:
+        fail("the session that changed the password no longer reads /v1/session")
+    status, answer = signed(key, "GET", "/v1/balance")
+    if status != 200:
+        fail(f"the API key made before the password change answered {status}: {answer}")
+    new = secrets.token_urlsafe(18)
+    open_password_change(page)
+    password_form(page, new, new)
+    heading(page, "Trading")
+    expect(status_line(page)).to_have_text(PASSWORD_DONE)
+    other_ctx.close()
+    passed("password_change_signs_out_the_other_sessions_and_keeps_this_one: the identity's other signed-in page shows Sign in and 'your session ended; sign in again' at its first read after Kratos accepted the change, the changing session keeps reading /v1/session, the API key made before the change still answers 200, and the status says so")
 
     page.get_by_role("button", name="Sign out").click()
     heading(page, "Sign in")
@@ -1122,8 +1148,9 @@ def password_change(run):
     step = second_factor(page, secret, step)
     kept_out(run, page, (password, *unknown, new))
     passed("password_change_replaces_the_old_password: the old one is refused, the new one and TOTP sign in, and no password reached a URL, the console or browser storage")
-    ctx.close()
-    return {"ctx": other_ctx, "email": email, "password": new, "secret": secret, "step": step, "since": since}
+    since = authenticated_at(page)
+    page.close()
+    return {"ctx": ctx, "email": email, "password": new, "secret": secret, "step": step, "since": since}
 
 
 def password_change_stale(run, held):
