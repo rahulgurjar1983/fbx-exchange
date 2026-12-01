@@ -304,14 +304,15 @@ pub enum Lapsed {
 }
 
 /// One account's cancel-after entry: the newest arm the service has heard of, its deadline on
-/// the wall and monotonic clocks (`None` once disarmed), whether it fired and whether its
-/// cancel-all is done.
+/// the wall and monotonic clocks (`None` once disarmed), whether it fired, whether its
+/// cancel-all is done, and the older arm whose fired lapse still owes its cancel-all.
 #[derive(Debug, Clone, Copy)]
 struct Deadline {
     arm: u64,
     at: Option<(u64, Duration)>,
     fired: bool,
     cancelled: bool,
+    owed: Option<u64>,
 }
 
 impl Deadline {
@@ -1286,14 +1287,11 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
     }
 
     fn set_timer(&mut self, account: fbx_core::AccountId, arm: u64, at: Option<(u64, Duration)>) {
-        if self
-            .lapses
-            .table
-            .get(&account)
-            .is_some_and(|d| d.arm >= arm)
-        {
+        let before = self.lapses.table.get(&account);
+        if before.is_some_and(|d| d.arm >= arm) {
             return;
         }
+        let owed = before.and_then(|d| d.owed.or((d.fired && !d.cancelled).then_some(d.arm)));
         self.lapses.table.insert(
             account,
             Deadline {
@@ -1301,6 +1299,7 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
                 at,
                 fired: false,
                 cancelled: false,
+                owed,
             },
         );
     }
@@ -1320,6 +1319,7 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
                 at: None,
                 fired: true,
                 cancelled,
+                owed: None,
             };
             let entry = match (timer.state, timer.deadline) {
                 (TimerState::Armed, Some(deadline)) => {
@@ -1338,6 +1338,7 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
                         )),
                         fired: false,
                         cancelled: false,
+                        owed: None,
                     }
                 }
                 (TimerState::Lapsing, _) => lapsed(false),
@@ -1356,7 +1357,7 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
     }
 
     /// Whether `account` is held at the reading `r`: its deadline fired, at an earlier step or
-    /// now.
+    /// now, or an older arm's fired lapse still owes its cancel-all.
     fn held(&mut self, account: fbx_core::AccountId, r: &Reading) -> bool {
         let head = self.writer.head();
         let Lapses { table, notes, .. } = &mut *self.lapses;
@@ -1371,7 +1372,7 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
                 head,
             });
         }
-        entry.fired
+        entry.fired || entry.owed.is_some()
     }
 
     /// Fires every entry due at `r` and journals the waiting cancel-alls, at most
@@ -1402,8 +1403,11 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
             .lapses
             .table
             .iter()
-            .filter(|(_, d)| d.fired && !d.cancelled)
-            .map(|(account, d)| (*account, d.arm))
+            .filter_map(|(account, d)| {
+                d.owed
+                    .or((d.fired && !d.cancelled).then_some(d.arm))
+                    .map(|arm| (*account, arm))
+            })
             .take(usize::try_from(room).unwrap_or(usize::MAX))
             .collect();
         let mut running = true;
@@ -1429,10 +1433,14 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
                 }
                 Err(_) => true,
             };
-            if let Some(entry) = self.lapses.table.get_mut(&account)
-                && entry.arm == arm
-            {
-                entry.cancelled = done;
+            if let Some(entry) = self.lapses.table.get_mut(&account) {
+                if entry.owed == Some(arm) {
+                    if done {
+                        entry.owed = None;
+                    }
+                } else if entry.arm == arm {
+                    entry.cancelled = done;
+                }
             }
         }
         let writer = &self.writer;
