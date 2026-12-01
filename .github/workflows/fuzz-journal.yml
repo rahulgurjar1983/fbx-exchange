@@ -33,6 +33,7 @@ jobs:
         with:
           persist-credentials: false
       - name: this runner's slot, its own Rust, Cargo and tool homes and MinIO data (plan 1zh)
+        timeout-minutes: 1
         run: check/ci_slot.sh
       - name: remove what an earlier cancelled run of this repo left (spec 1f)
         timeout-minutes: 5

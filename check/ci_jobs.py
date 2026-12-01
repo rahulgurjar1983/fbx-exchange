@@ -169,9 +169,12 @@ def slot_problems(job, where):
         if "run" in step:
             if str(step["run"]).strip() != SLOT_STEP:
                 return [f"{where}: its first run step is not {SLOT_STEP!r}, so it runs on the box-wide homes and MinIO data"]
-            extra = sorted(set(step) - {"name", "run"})
+            extra = sorted(set(step) - {"name", "run", "timeout-minutes"})
             if extra:
-                return [f"{where}: its {SLOT_STEP!r} step also sets {extra!r}, so it may be skipped, fail softly or see another environment; it may set only name and run"]
+                return [f"{where}: its {SLOT_STEP!r} step also sets {extra!r}, so it may be skipped, fail softly or see another environment; it may set only name, run and a positive timeout-minutes"]
+            limit = step.get("timeout-minutes", 1)
+            if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+                return [f"{where}: its {SLOT_STEP!r} step has timeout-minutes {limit!r}, not a positive whole number"]
             return []
         if str(step.get("uses", "")).partition("@")[0] != "actions/checkout":
             return [f"{where}: {step.get('uses')} runs before {SLOT_STEP!r} sets the slot's homes"]
