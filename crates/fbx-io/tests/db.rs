@@ -2844,3 +2844,46 @@ async fn a_takeover_ends_a_blocker_older_than_its_transaction_bound_whatever_its
         .await
         .expect_err("the blocking session was ended");
 }
+
+#[tokio::test]
+async fn only_a_lost_or_refused_connection_is_a_connection_error() {
+    let root = connect(&admin_base()).await;
+    for (state, lost) in [
+        ("08006", true),
+        ("57P01", true),
+        ("57P02", true),
+        ("57P03", true),
+        ("53300", true),
+        ("57P04", false),
+        ("57P05", false),
+        ("28P01", false),
+        ("42P01", false),
+        ("40001", false),
+    ] {
+        let raised = root
+            .batch_execute(&format!(
+                "DO $$ BEGIN RAISE EXCEPTION 'raised for the test' USING ERRCODE = '{state}'; END $$"
+            ))
+            .await
+            .expect_err(state);
+        assert_eq!(
+            raised.code().map(tokio_postgres::error::SqlState::code),
+            Some(state)
+        );
+        let error = fbx_io::IoError::from(raised);
+        assert_eq!(error.is_connection(), lost, "{state}: {error}");
+    }
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+    let port = closed.local_addr().expect("an address").port();
+    drop(closed);
+    let Err(refused) = tokio_postgres::connect(
+        &format!("postgres://nobody:none@127.0.0.1:{port}/none"),
+        NoTls,
+    )
+    .await
+    else {
+        panic!("nothing listens there");
+    };
+    assert_eq!(refused.code(), None, "a refused socket has no SQLSTATE");
+    assert!(fbx_io::IoError::from(refused).is_connection());
+}
