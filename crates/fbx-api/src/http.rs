@@ -6848,9 +6848,8 @@ async fn cancel_after(
     let (now, health) = (st.wall)();
     let mono = (st.mono)();
     if matches!(ask.change, Change::Arm(_)) && health.is_fault() {
-        return st.error(ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "clock",
+        return st.error(ApiError::down(
+            Unavailable::Clock,
             "the clock cannot be trusted, so no timer is armed",
         ));
     }
