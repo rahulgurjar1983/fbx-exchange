@@ -56,6 +56,7 @@ if [ -n "$envs" ]; then
   out="$(timeout -k 10 "$list_bound" docker rm -f -v "${ids[@]}" 2>&1)" || refused "remove a test environment's database" $? "$out"
 fi
 
+out="$(timeout -k 10 "$down_bound" "$(dirname "$0")/test_env.sh" stop 2>&1)" || refused "stop this checkout's test_env.sh environment" $? "$out"
 "$(dirname "$0")/ci_minio_stop.sh"
 
-echo "PASS: removed $removed Compose project(s) and $count test database(s) left from this repo's checkout"
+echo "PASS: removed $removed Compose project(s) and $count test database(s) left from this repo's checkout, stopped its test_env.sh environment and slot ${FBX_SLOT:-?}'s MinIO"

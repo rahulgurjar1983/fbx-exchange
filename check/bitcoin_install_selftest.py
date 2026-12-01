@@ -33,17 +33,21 @@ def fetch(url, name):
     CACHE.mkdir(parents=True, exist_ok=True)
     out = CACHE / name
     if not out.is_file():
-        part = out.with_suffix(out.suffix + ".part")
-        for attempt in range(5):
-            try:
-                with urllib.request.urlopen(url, timeout=120) as r, open(part, "wb") as f:
-                    shutil.copyfileobj(r, f)
-                break
-            except OSError as e:
-                if attempt == 4:
-                    fail(f"could not download {url}: {e}")
-                time.sleep(10)
-        os.replace(part, out)
+        fd, part = tempfile.mkstemp(dir=CACHE, prefix=f"{name}.", suffix=".part")
+        os.close(fd)
+        try:
+            for attempt in range(5):
+                try:
+                    with urllib.request.urlopen(url, timeout=120) as r, open(part, "wb") as f:
+                        shutil.copyfileobj(r, f)
+                    break
+                except OSError as e:
+                    if attempt == 4:
+                        fail(f"could not download {url}: {e}")
+                    time.sleep(10)
+            os.replace(part, out)
+        finally:
+            Path(part).unlink(missing_ok=True)
     return out
 
 
