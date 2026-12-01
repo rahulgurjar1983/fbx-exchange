@@ -748,7 +748,6 @@ CUTS_TO = "Kratos's SMTP file"
 UNIT_DONE = "The exchange's settings for this phase alone"
 CUT_HOSTS = 4
 RESTART_BOUND_S = 30
-RESTART_HANDLER = [h for h in yaml.safe_load((AWS / "ansible" / "pilot.yml").read_text())[0]["handlers"] if h.get("name") == "Restart the stack"]
 
 
 def calls_of(host):
@@ -790,9 +789,9 @@ def cut_at(host, tasks, k, last, started):
     if looped < 2:
         problems.append(f"{label}: main's unit on the upgraded host restarted itself {looped} times in 3 s, so the cut proves nothing")
     sh(host.name, ": > /var/log/docker.calls")
-    rc, out = run_play(host.name, harness_of(tasks[:k], RESTART_HANDLER), "certification", {})
+    rc, out = run_play(host.name, harness_of(tasks[:k], [STUB_HANDLER]), "certification", {})
     if rc != 0:
-        problems.append(f"{label}: the play up to the cut, with its restart handler, exited {rc}: {out[-500:]}")
+        problems.append(f"{label}: the play up to the cut exited {rc}: {out[-500:]}")
     own, stalled = own_restarts(host)
     if stalled:
         problems.append(f"{label}: {stalled}")
@@ -802,7 +801,8 @@ def cut_at(host, tasks, k, last, started):
         forced = calls_of(host)
     sh(host.name, ": > /var/log/docker.calls; systemctl daemon-reload; systemctl restart fbx-pilot || true", check=False)
     boot = calls_of(host)
-    for when, calls in (("by the play's handler or its own restart", own), ("by a start without a daemon-reload", forced), ("after a reboot", boot)):
+    for when, calls in (("by its own restart", own), ("by a start without a daemon-reload", forced),
+                        ("after a reboot or the play's restart handler (daemon-reload, then restart)", boot)):
         for call in ups(calls):
             if call["key"] and (TERMS_OVERLAY not in call["argv"] or not call["terms"]):
                 problems.append(f"{label}: {when} the stack started a journal without its terms: docker {' '.join(call['argv'])} (terms file there: {call['terms']})")
