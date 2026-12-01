@@ -45,6 +45,20 @@ pub const ARCHIVE_WALK_RETRY: Duration = ms(60_000);
 /// It holds the lease wait, the clock wait, the archive probe, the snapshot and up to an hour
 /// of replay (plan 1j owner decision 2, approved 2026-11-28).
 pub const START_BOUND: Duration = ms(60_000);
+/// From a standby's take of the lease to an order accepted on its own listener (plan 1zg
+/// section 5.5): the re-run checks, the archive probe, the snapshot and the replay after it.
+///
+/// A target, the failure bound of the measurement C4m; plan 1zg slice 4 asserts it through
+/// Caddy (owner decision 4, open).
+pub const TAKEOVER_BOUND: Duration = ms(25_000);
+/// From the moment a start acquires the writer lease to the end of its steps after the take
+/// (plan 1zg section 5.1).
+///
+/// One deadline for all of them: the standby listeners' stop, the launch record read and its
+/// checks, the API journal and key store connections, the key store's schema install, the
+/// archive checks asked again beside them and the clock trust check. Half the shortest lease,
+/// so the writer's first renewal still comes inside the lease it took.
+pub const TAKEOVER_CONNECT_BOUND: Duration = ms(7_500);
 /// The server loop's step.
 pub const TICK: Duration = ms(50);
 /// A server loop step that has not ended after this is wedged.
@@ -168,7 +182,8 @@ pub const KRATOS_SESSION_LIFESPAN: Duration = ms(86_400_000);
 pub const CSRF_PREVIOUS_FOR: Duration = ms(86_400_000);
 /// How long a new writer lets an old holder's session finish before ending it.
 pub const BLOCKER_GRACE: Duration = ms(5_000);
-/// How often a new writer asks for the lease while it waits.
+/// How often a new writer asks for the lease while it waits: a stale blocker's sweep, and a
+/// standby's next try while another holds the lease (plan 1zg section 5.1).
 pub const ACQUIRE_POLL: Duration = ms(250);
 /// The bound on connecting to the database.
 pub const CONNECT_BOUND: Duration = ms(5_000);
