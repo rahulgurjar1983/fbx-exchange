@@ -1,3 +1,4 @@
+.cargo
 .github/workflows/ci.yml
 .dockerignore
 Cargo.toml

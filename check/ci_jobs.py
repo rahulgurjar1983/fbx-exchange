@@ -30,7 +30,8 @@ CHANGES_ENV = {"BASE": "${{ github.event.pull_request.base.sha }}", "HEAD": "${{
 CHANGES_OUTPUTS = {"deploy": "${{ steps.decide.outputs.deploy }}"}
 CHECKOUT = "actions/checkout"
 DEPLOY_PATHS = Path("check") / "ci_deploy_paths.txt"
-DEPLOY_PATHS_REQUIRED = {".github/workflows/ci.yml", "check", "crates", "deploy"}
+DEPLOY_PATHS_REQUIRED = {".cargo", ".github/workflows/ci.yml", "check", "crates", "deploy"}
+DEPLOY_PATHS_RESERVED = {".cargo"}
 NOT_LITERAL = re.compile(r"[*?\[\]\\]")
 
 
@@ -238,7 +239,7 @@ def path_list_problems(root):
         parts = Path(entry).parts
         if NOT_LITERAL.search(entry) or entry.startswith((":", "/")) or ".." in parts or entry != entry.strip():
             found.append(f"{DEPLOY_PATHS}: {entry!r} is not a literal path inside the tree")
-        elif not (root / entry).exists():
+        elif entry not in DEPLOY_PATHS_RESERVED and not (root / entry).exists():
             found.append(f"{DEPLOY_PATHS}: {entry!r} does not exist, so it matches nothing")
     missing = DEPLOY_PATHS_REQUIRED - set(entries)
     if missing:
