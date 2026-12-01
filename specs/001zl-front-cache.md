@@ -61,6 +61,16 @@ heuristic sends no request on a new navigation: it shows that old release, whole
 shows the new release with its own files. The check records which release that tab shows and
 requires only that its CSS and JS match its HTML.
 
+Caddy's `ETag` is the file's modification time in nanoseconds and its size, both in base 36, not
+its content: the rehearsal's `"dn8a0dv2ehhc321"` is 1796014515 s (2026-11-30 04:55:15Z) and 3961
+bytes (`python3 -c "print(int('dn8a0dv2ehhc',36)/1e9, int('321',36))"`). Two releases whose file
+has the same time and size answer a revalidation with 304 and keep the old copy. So `no-cache`
+alone is not enough: the check's releases a and b have equal times and sizes on purpose, and a
+build without rule 2 fails its reload and new tab
+(`~/claude/fbx-next/design-review-2026-11-18/front-cache-wrong2-no-fingerprint.txt`). The `?v=`
+URLs cover the CSS, JS and icons. `index.html` itself is rewritten in the build, so its time is
+the build's.
+
 ## 6. Checks
 
 | Check | Where | Red without |
