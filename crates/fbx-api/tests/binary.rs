@@ -6999,6 +6999,17 @@ fn stop_point(dir: &Path, name: &str) -> PathBuf {
 async fn rearm_checked_in_time_and_committed_late(
     fifos: &Path,
 ) -> (Exchange, MadeKey, String, i64, String, std::fs::File) {
+    rearm_committed_late_with(fifos).await.0
+}
+
+/// [`rearm_checked_in_time_and_committed_late`], with the `timer_commit` stop point's FIFO,
+/// which A still has for every later change.
+async fn rearm_committed_late_with(
+    fifos: &Path,
+) -> (
+    (Exchange, MadeKey, String, i64, String, std::fs::File),
+    PathBuf,
+) {
     let commit = stop_point(fifos, "timer_commit");
     let lapse = stop_point(fifos, "lapse_cancel");
     let pause = format!(
@@ -7061,19 +7072,18 @@ async fn rearm_checked_in_time_and_committed_late(
         )]
         tokio::time::sleep(fbx_budget::TICK).await;
     }
-    (x, key, account, epoch, body, held)
+    ((x, key, account, epoch, body, held), commit)
 }
 
 /// The outcome the protocol owes, whoever serves: the re-arm that committed after the deadline
 /// is refused `timer_lapsed` when sent again, the account's places are refused `held`, the
 /// lapse recorded by the process of lease epoch `epoch` is `held` in the store, and the resting
-/// order was cancelled once.
+/// order was cancelled once. `commit` is the `timer_commit` stop point the serving process still
+/// has, if it does: the change sent again is let through it.
 async fn rearm_refused_and_old_orders_cancelled(
     x: &mut Exchange,
-    key: &MadeKey,
-    account: &str,
-    epoch: i64,
-    body: &str,
+    (key, account, epoch, body): (&MadeKey, &str, i64, &str),
+    commit: Option<&Path>,
 ) {
     let addr = x.addr().await;
     place_held(addr, key, 5).await;
@@ -7084,7 +7094,14 @@ async fn rearm_refused_and_old_orders_cancelled(
         1,
         "the resting order is cancelled once"
     );
-    let (status, v) = signed(addr, key, 6, ("POST", "/v1/orders/cancel-after", body)).await;
+    let ((status, v), ()) = tokio::join!(
+        signed(addr, key, 6, ("POST", "/v1/orders/cancel-after", body)),
+        async {
+            if let Some(fifo) = commit {
+                drop(holding(fifo, fbx_budget::MIN_LEASE).await);
+            }
+        }
+    );
     assert_eq!(
         (status, v["code"].as_str()),
         (409, Some("timer_lapsed")),
@@ -7096,10 +7113,11 @@ async fn rearm_refused_and_old_orders_cancelled(
 async fn a_rearm_checked_before_the_deadline_and_committed_after_it_is_refused_and_the_old_orders_are_cancelled()
  {
     let fifos = tempfile::tempdir().expect("a directory");
-    let (mut x, key, account, epoch, body, held) =
-        rearm_checked_in_time_and_committed_late(fifos.path()).await;
+    let ((mut x, key, account, epoch, body, held), commit) =
+        rearm_committed_late_with(fifos.path()).await;
     drop(held);
-    rearm_refused_and_old_orders_cancelled(&mut x, &key, &account, epoch, &body).await;
+    rearm_refused_and_old_orders_cancelled(&mut x, (&key, &account, epoch, &body), Some(&commit))
+        .await;
 }
 
 #[tokio::test]
@@ -7114,7 +7132,7 @@ async fn a_rearm_checked_before_the_deadline_and_committed_after_it_is_refused_a
     drop(held);
     fbx_test_db::advance_lease_clock(&x.journal_admin(), LEASE_GONE).await;
     x.serving_after_standby().await;
-    rearm_refused_and_old_orders_cancelled(&mut x, &key, &account, epoch, &body).await;
+    rearm_refused_and_old_orders_cancelled(&mut x, (&key, &account, epoch, &body), None).await;
 }
 
 #[tokio::test]
@@ -7128,7 +7146,7 @@ async fn a_rearm_checked_before_the_deadline_and_committed_after_it_is_refused_a
     fbx_test_db::advance_lease_clock(&x.journal_admin(), LEASE_GONE).await;
     x.respawn();
     x.serving_after_a_killed_writer().await;
-    rearm_refused_and_old_orders_cancelled(&mut x, &key, &account, epoch, &body).await;
+    rearm_refused_and_old_orders_cancelled(&mut x, (&key, &account, epoch, &body), None).await;
 }
 
 /// A `PostgreSQL` path that forwards both ways until the client sends a message holding

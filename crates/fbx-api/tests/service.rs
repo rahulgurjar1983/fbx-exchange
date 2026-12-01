@@ -10,6 +10,7 @@ use aws_sdk_s3::types::{
     DefaultRetention, ObjectLockConfiguration, ObjectLockEnabled, ObjectLockRetentionMode,
     ObjectLockRule,
 };
+use fbx_api::timer_protocol::Answer;
 use fbx_api::{
     Clock, ClockHealth, CustodyError, Feed, FixedFeed, Lapsed, ManualClock, Quote, Refusal,
     Service, ServiceConfig, SystemClock,
@@ -2914,7 +2915,7 @@ fn cancel_alls(bodies: &[Body]) -> usize {
 }
 
 #[tokio::test]
-async fn a_place_or_modify_at_a_reading_past_its_deadline_is_refused_held_with_no_step_between_and_the_next_step_cancels_once()
+async fn a_place_or_modify_at_a_reading_past_its_deadline_is_refused_held_with_no_step_between_and_cancels_once_when_the_store_takes_the_lapse()
  {
     let w = world(true).await;
     let mut r = run(&w, T0 + SECOND).await;
@@ -2960,8 +2961,15 @@ async fn a_place_or_modify_at_a_reading_past_its_deadline_is_refused_held_with_n
     r.advance(Duration::from_millis(300)).await;
     assert_eq!(
         cancel_alls(&r.bodies().await),
+        0,
+        "a fire is provisional until the store takes the lapse"
+    );
+    r.service.lapse_answered(A, 1, &Answer::Taken).await;
+    r.advance(Duration::from_millis(300)).await;
+    assert_eq!(
+        cancel_alls(&r.bodies().await),
         1,
-        "the first step cancels, and only once"
+        "the store took the lapse: it cancels, and only once"
     );
     r.advance(fbx_budget::ARCHIVE_EVERY * 2).await;
     assert_eq!(cancel_alls(&r.bodies().await), 1, "still once");
@@ -3024,6 +3032,7 @@ async fn arms_and_disarms_reaching_the_service_out_of_order_keep_the_newest() {
         Err(Refusal::Typed(Reason::Held)),
         "the newest arm's deadline fires"
     );
+    r.service.lapse_answered(A, 2, &Answer::Taken).await;
     assert!(
         matches!(
             r.handle(place(B, 2, Side::Buy, 9_900_000, 1)).await,
@@ -3105,6 +3114,7 @@ async fn a_change_checked_past_the_deadline_or_after_the_fire_is_passed_and_fire
         r.service.timer_lapsed(A, 1, early),
         "an entry already fired is passed whatever the change's reading"
     );
+    r.service.lapse_answered(A, 1, &Answer::Taken).await;
     r.advance(Duration::from_millis(300)).await;
     assert_eq!(
         cancel_alls(&r.bodies().await),

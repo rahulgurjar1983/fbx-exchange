@@ -20613,14 +20613,15 @@ async fn a_superseded_lapse_record_ends_and_another_accounts_later_lapse_is_stil
 }
 
 #[tokio::test]
-async fn an_arm_the_service_never_heard_of_leaves_the_older_deadline_to_fire() {
+async fn an_arm_the_service_never_heard_of_supersedes_the_older_deadline_s_fire_and_its_own_deadline_fires()
+ {
     let (s, clock) = timer_server().await;
     let key = armed_trader(&s, &clock, A, 5_000).await;
     connect(&s.parts.identity_admin)
         .await
         .execute(
-            "UPDATE cancel_after SET arm = 2, deadline = deadline + 600000000, \
-             timeout_ms = 600000 WHERE account = $1",
+            "UPDATE cancel_after SET arm = 2, deadline = deadline + 30000000, \
+             timeout_ms = 30000 WHERE account = $1",
             &[&A.get().to_be_bytes().as_slice()],
         )
         .await
@@ -20628,20 +20629,27 @@ async fn an_arm_the_service_never_heard_of_leaves_the_older_deadline_to_fire() {
     clock.advance(Duration::from_millis(5_100));
     until_timers_looked(&s, &clock).await;
     let (status, v) = place_answer(&s, &clock, &key, 2).await;
-    assert_eq!((status, v["code"].clone()), (409, json!("held")), "{v}");
-    until_open_orders_empty(&s, &clock, &key).await;
-    assert_eq!(cancel_alls_of(&s, A).await, 1);
-    let timer = stored_timer(&s, A).await;
-    assert_eq!((timer.arm, timer.state.name()), (2, "armed"), "{timer:?}");
-    let (status, v) = s
-        .call(&key, "POST", CANCEL_AFTER, arm_body(30_000, 2, 2))
-        .await;
-    assert_eq!((status, v["arm"].clone()), (200, json!(3)), "{v}");
-    let (status, v) = place_answer(&s, &clock, &key, 3).await;
     assert_eq!(
         (status, v["reply"].clone()),
         (200, json!("accepted")),
-        "the resent arm reached the service: {v}"
+        "the store's newer arm superseded the older deadline's fire: {v}"
+    );
+    assert_eq!(
+        cancel_alls_of(&s, A).await,
+        0,
+        "nothing is cancelled for a fire the store superseded"
+    );
+    let timer = stored_timer(&s, A).await;
+    assert_eq!((timer.arm, timer.state.name()), (2, "armed"), "{timer:?}");
+    ticking(&clock, until_archived(&s)).await;
+    clock.advance(Duration::from_secs(30));
+    let (status, v) = place_answer(&s, &clock, &key, 3).await;
+    assert_eq!((status, v["code"].clone()), (409, json!("held")), "{v}");
+    until_open_orders_empty(&s, &clock, &key).await;
+    assert_eq!(
+        cancel_alls_of(&s, A).await,
+        1,
+        "the store's arm fires at its own deadline"
     );
 }
 
@@ -21553,7 +21561,7 @@ async fn a_lapse_whose_commit_answer_was_lost_is_taken_up_by_the_retry() {
 }
 
 #[tokio::test]
-async fn a_disarm_the_service_never_heard_of_fires_at_the_deadline() {
+async fn a_disarm_the_service_never_heard_of_supersedes_the_deadline_s_fire_and_cancels_nothing() {
     let (s, clock) = timer_server().await;
     let key = armed_trader(&s, &clock, A, 5_000).await;
     connect(&s.parts.identity_admin)
@@ -21570,19 +21578,11 @@ async fn a_disarm_the_service_never_heard_of_fires_at_the_deadline() {
     assert_eq!(stored_timer(&s, A).await.state.name(), "disarmed");
     let (status, v) = place_answer(&s, &clock, &key, 2).await;
     assert_eq!(
-        (status, v["code"].clone()),
-        (409, json!("held")),
-        "a lost disarm fails closed: {v}"
-    );
-    assert_eq!(cancel_alls_of(&s, A).await, 1);
-    let (status, v) = s.call(&key, "POST", CANCEL_AFTER, arm_body(0, 2, 2)).await;
-    assert_eq!((status, v["arm"].clone()), (200, json!(3)), "{v}");
-    let (status, v) = place_answer(&s, &clock, &key, 3).await;
-    assert_eq!(
         (status, v["reply"].clone()),
         (200, json!("accepted")),
-        "the resent disarm reached the service: {v}"
+        "the store's disarm superseded the fire: {v}"
     );
+    assert_eq!(cancel_alls_of(&s, A).await, 0, "nothing is cancelled");
 }
 
 async fn armed_in_store_only(s: &Server, account: AccountId, deadline: UtcMicros) {
