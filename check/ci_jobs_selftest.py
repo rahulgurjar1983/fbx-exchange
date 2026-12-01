@@ -105,6 +105,7 @@ PLANTS = {
     "a slot step whose failure is ignored": GOOD.replace(SLOT, SLOT + "        continue-on-error: true\n"),
     "a slot step with its own env": GOOD.replace(SLOT, SLOT + "        env:\n          HOME: /tmp\n"),
     "a slot step with a time limit of zero": GOOD.replace(SLOT, SLOT + "        timeout-minutes: 0\n"),
+    "a slot step with a time limit that is not a number": GOOD.replace(SLOT, SLOT + "        timeout-minutes: ${{ inputs.limit }}\n"),
 }
 
 GOOD_VARIANTS = {
@@ -116,6 +117,7 @@ GOOD_VARIANTS = {
     "a service with a container port as a number": GOOD.replace("    steps:\n", PORTS.format("5432")),
     "a service with options that publish nothing": GOOD.replace("    steps:\n", OPTIONS.format("--health-cmd pg_isready --health-retries 30 --shm-size 256m")),
     "a named slot step": GOOD.replace(SLOT, "      - name: this runner's slot\n        run: check/ci_slot.sh\n"),
+    "a slot step with a positive time limit": GOOD.replace(SLOT, SLOT + "        timeout-minutes: 1\n"),
 }
 
 SCHEDULED = f"""
