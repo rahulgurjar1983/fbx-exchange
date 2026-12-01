@@ -270,13 +270,24 @@ are fenced by the generation and epoch the successor stores at start (`keys.rs`)
 process's changes and records fail; its cancel-alls need the journal lease. No request from before
 a restart can be in flight after it.
 
-**Named gap, tied to PR #249 (standby mode).** "A standby never fires" has no runtime check in
-X2: no standby exists on main. Today it holds by construction: the timer task is spawned only in
-`App::start` (`http.rs`), which takes a `Writer` by value, and a `Writer` exists only once
-`Writer::start` has taken the journal lease; a process that cannot take it exits. A test would
-need a process that waits for the lease, which #249 builds; #249 (or the slice after it) adds
-the check: a standby with armed timers due journals no `cancel_all` and moves no row until it
-takes the lease.
+**Standby (plan 1zg slice 2, #249).** A process started while another holds the lease waits as
+a standby (`main.rs` `standby`) and has no `Writer`, no service and no timer task: the timer
+task is spawned only in `App::start`, which takes a started `Writer`. It opens no key store
+connection while it waits; the keys' and the timers' connections are opened after the take,
+inside `TAKEOVER_CONNECT_BOUND` (`opened_after_the_take`), so a connection that dies during a
+long wait cannot fail the timer load. After the take it loads every live timer before the run
+loop, as a start does (above), so its first request already meets the table. The old writer's
+owed cancel-all is neither lost nor sent twice: a deadline that passed while the old writer ran
+and that the store recorded `held` is loaded fired and cancelled, not sent again; one the old
+writer never fired (it died first, or the deadline passed during the wait or the take) is
+loaded fired from its `armed` row and sent once; a `lapsing` row's is sent again. The one
+redundant cancel-all above remains possible only when the old writer journaled it and died
+before the store recorded it. Checks (`crates/fbx-api/tests/binary.rs`): a deadline that passes
+after the take and before the new writer serves; one fired and recorded by the old writer
+beside one that passed while the standby waited (each account refused `held` at its first
+place, one `cancel_all` each, the new lapse recorded under the new epoch, the key store's
+sessions ended during the wait); and a standby whose take is blocked past a due deadline
+journals nothing and moves no row.
 
 **Outage.** In a records outage every request, cancels included, is refused
 (`crates/fbx-api/src/service.rs:1166-1168`) and seals are skipped (`001-api-and-accounts.md:483-487`).
@@ -307,6 +318,8 @@ record and a superseded lapse end in the task, and a later lapse is recorded; a 
 timers and a slow store serves only after loading them; 1,000 armed accounts lapse with the live
 task count bounded; a suspend and a wall step each fire armed timers; lease loss with timers armed
 and `lapsing`, then succession, holds before any place and the old process journals nothing; a
+standby takes over due, passed and recorded timers before any place and fires nothing while it
+waits; a
 key without the option cannot arm or disarm; a stale `expect` gets `arm_stale`; a burst of
 `LAPSES_PER_SECOND` + 8 lapses keeps every seal on time and holds the waiting accounts; a
 first arm committed in the store whose message is lost, never resent, still fires (and at once
