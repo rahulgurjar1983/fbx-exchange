@@ -21510,6 +21510,122 @@ async fn a_disarm_the_service_never_heard_of_fires_at_the_deadline() {
     );
 }
 
+async fn armed_in_store_only(s: &Server, account: AccountId, deadline: UtcMicros) {
+    connect(&s.parts.identity_admin)
+        .await
+        .execute(
+            "INSERT INTO cancel_after (account, arm, state, timeout_ms, deadline) \
+             VALUES ($1, 1, 'armed', 5000, $2)",
+            &[
+                &account.get().to_be_bytes().as_slice(),
+                &i64::try_from(deadline.get()).expect("micros"),
+            ],
+        )
+        .await
+        .expect("a first arm the store committed and the service never heard of");
+}
+
+#[tokio::test]
+async fn a_first_arm_the_service_never_heard_of_still_fires_at_its_deadline() {
+    let (s, clock) = timer_server().await;
+    let key = ticking(&clock, timer_key(&s, A)).await;
+    quote_now(&s, &clock);
+    let (status, v) = ticking(
+        &clock,
+        s.call(&key, "POST", "/v1/orders", order(1, "buy", 10_000_000, 2)),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+    armed_in_store_only(&s, A, UtcMicros::new(clock.now_utc().get() + 5_000_000)).await;
+    clock.advance(Duration::from_millis(5_100));
+    until_timers_looked(&s, &clock).await;
+    let (status, v) = place_answer(&s, &clock, &key, 2).await;
+    assert_eq!(
+        (status, v["code"].clone()),
+        (409, json!("held")),
+        "the store's arm fires without its message: {v}"
+    );
+    until_open_orders_empty(&s, &clock, &key).await;
+    assert_eq!(cancel_alls_of(&s, A).await, 1);
+    until_lapses_held(&s, &clock, 1).await;
+    assert_eq!(stored_timer(&s, A).await.state.name(), "held");
+}
+
+#[tokio::test]
+async fn a_first_arm_the_service_never_heard_of_whose_deadline_passed_is_due_at_once() {
+    let (s, clock) = timer_server().await;
+    let key = ticking(&clock, timer_key(&s, A)).await;
+    quote_now(&s, &clock);
+    let (status, v) = ticking(
+        &clock,
+        s.call(&key, "POST", "/v1/orders", order(1, "buy", 10_000_000, 2)),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+    armed_in_store_only(&s, A, UtcMicros::new(clock.now_utc().get() - 1_000_000)).await;
+    clock.advance(fbx_budget::TIMER_RETRY);
+    until_timers_looked(&s, &clock).await;
+    let (status, v) = place_answer(&s, &clock, &key, 2).await;
+    assert_eq!(
+        (status, v["code"].clone()),
+        (409, json!("held")),
+        "an unknown arm past its deadline is due at once: {v}"
+    );
+    until_open_orders_empty(&s, &clock, &key).await;
+    assert_eq!(cancel_alls_of(&s, A).await, 1);
+}
+
+#[tokio::test]
+async fn timed_out_cancel_after_changes_leave_at_most_the_cap_of_tasks_waiting_on_a_stalled_store()
+{
+    let s = serve_with(
+        parts().await,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        AppConfig {
+            lookup_bound: Duration::from_millis(500),
+            ..config()
+        },
+    )
+    .await;
+    let key = timer_key(&s, A).await;
+    let tasks = || {
+        tokio::runtime::Handle::current()
+            .metrics()
+            .num_alive_tasks()
+    };
+    let stall = store_stall(&s).await;
+    let before = tasks();
+    let cap = fbx_budget::TIMER_CHANGES_WAITING;
+    let mut most = before;
+    for op in 1..=u128::try_from(cap * 2).expect("ops") {
+        let (status, v) = s
+            .call(&key, "POST", CANCEL_AFTER, arm_body(30_000, 0, op))
+            .await;
+        assert_eq!(
+            (status, v["code"].clone()),
+            (503, json!("unavailable")),
+            "the stalled store answers nothing: {v}"
+        );
+        most = most.max(tasks());
+    }
+    assert!(
+        most <= before + cap + 8,
+        "live tasks {most}, {before} before: at most {cap} changes wait on the store"
+    );
+    stall
+        .batch_execute("ROLLBACK")
+        .await
+        .expect("the store is back");
+    let (status, v) = until("a change taken once the waiting ones end", || async {
+        let (status, v) = s
+            .call(&key, "POST", CANCEL_AFTER, arm_body(30_000, 1, 9_999))
+            .await;
+        (status == 200).then_some((status, v))
+    })
+    .await;
+    assert_eq!((status, v["state"].clone()), (200, json!("armed")), "{v}");
+}
+
 async fn slow_commits(s: &Server, when: &str) {
     connect(&s.parts.identity_admin)
         .await
