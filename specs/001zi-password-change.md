@@ -155,8 +155,10 @@ on today's page, which has no "Change password" button.
 10. `a_password_change_elsewhere_ends_the_session_and_the_page_sends_its_pending_order_no_more`
    (`check/page_e2e/outage_browser.py`, in the full page check and `outage-check`): an order
    pending in an outage, a password change from a second browser, then the outage ends. The
-   check says which case it saw: either order posts after the change exist and every one was
-   answered 401, or there is none. The Sign in screen's first showing is stamped in the page;
+   check says which case it saw: either order posts after the change exist, at least one was
+   answered 401, none otherwise, and the rest were cut off by the page as it ended the session
+   (plan 1zg's resume can send a pending order twice within milliseconds; the first 401 ends
+   the session and aborts the other), or there is none. The Sign in screen's first showing is stamped in the page;
    no order post follows it; after signing in again the `client_id` is not in the history.
    The same with the order post answered 403 `csrf`: the CSRF refresh's session read answers
    401, the page shows Sign in at once, and no further order post is sent or scheduled.
