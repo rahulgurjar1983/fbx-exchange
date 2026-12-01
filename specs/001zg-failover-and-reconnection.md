@@ -115,13 +115,49 @@ quorum. That stack is gone; nothing is reused.
 - **The successor waits for the lease** (slice 2). On a live lease the binary stays up, answers
   503 `standby` (5.4), and asks again every 250 ms (a new retry loop; today `ACQUIRE_POLL`,
   `lib.rs:149`, paces only the blocker sweep, `db.rs:244`). This needs plan 1j slice 2's holding
-  router. It replaces the exit of E5. Each process gets a unique `FBX_HOLDER` (G9).
-- **After the take, the standby re-runs every check it made before the lease**: the launch
-  record and terms, `check_backup_position`, the key store, the clock trust (`main.rs:1357-1375`),
-  and 1j's `archive_walk` breach row. It pings and reopens its journal, key store and API journal
-  connections first: a connection opened hours ago may be dead, and today a dead watched
-  connection ends the process (`main.rs:1071`, `:1474`). The service, and so the custody grace of
-  E14, is built only after the take (`service.rs:296-300`).
+  router. It replaces the exit of E5. Each process gets a unique `FBX_HOLDER` (G9): when the
+  setting is unset, the default is `fbx-exchange-<pid>-<8 random hex digits>`, drawn once at
+  start. On the take it prints `takeover: epoch <n> from <old holder> by <holder> after <ms> ms`,
+  the old holder being the one the last `FB001` named (or `an unknown holder` if no try saw one).
+- **What a standby asks again, and what ends it.** Each try for the lease is one bounded
+  connect and `fbx_acquire`. Three typed answers mean "ask again": `FB001` (another holds a live
+  lease); a take that ended fenced, which from `fbx_acquire` can only be `25P04`, its
+  `LEASE_ACQUIRE_BOUND` spent waiting on the lease row (`fbx_acquire` never raises `FB002`, and a
+  standby holds no lease to be fenced from); and a lost or refused connection, `IoError::is_connection`:
+  no SQLSTATE at all (the socket failed or closed), class `08`, `57P01` to `57P03` (a shutdown, a
+  crash, a start) or `53300` (too many connections). Every other error, `57P04` (the database
+  was dropped), a refused password or a missing schema among them, ends the start. The class is
+  read from the error's type and SQLSTATE, never from its text.
+- **After the take, the standby re-runs every check it made before the lease whose answer can
+  change while it waits**, before the writer starts. Re-run: the launch record and terms
+  (`leased`), `check_backup_position` on that record, the clock trust (`check_trust` and the
+  chrony health), 1j's `archive_walk` breach row (`Writer::start`), the pilot buckets' identity,
+  location, versioning, object lock and replication (`check_archive`: an owner can turn
+  replication off or change a bucket in AWS at any time), and the API journal and key store
+  connections, opened again with the key store's schema installed only then, all within the new
+  `TAKEOVER_CONNECT_BOUND` (7.5 s, half of `MIN_LEASE`, so the writer's first renewal still comes
+  inside the lease it took). The bound is one deadline, taken on the process's monotonic clock
+  just before the statement that takes the lease (`fbx_acquire`) is sent
+  (`JournalDb::connect_asked`): the lease cannot have been acquired earlier than that instant, so
+  the deadline never overstates the time left. The database's own acquisition time is not used:
+  it is read on another clock, and a gap between the two clocks could overstate it. The session
+  statement the connect sends after the acquisition (its `transaction_timeout`) counts against
+  the deadline too. Each step after the take gets only the time left. The rule at the deadline
+  is one for every outcome: an outcome reached after the deadline, a refusal among them, ends
+  the start without a release call and leaves the lease to lapse; a refusal reached within the
+  deadline (the launch terms, an archive check whose sibling steps also ended in time) releases
+  the lease, and that release runs only in the time left, so a release still running at the
+  deadline is dropped and the lease lapses. Either way the process exits at once. Lapsing is
+  safe: the release is a call on the same connection that may be the late one, the process has
+  started no writer and written nothing under its epoch, it exits with its sessions, and a
+  successor takes only after expiry, at the next epoch. Not re-run, because nothing can change them while the process
+  lives: the settings read from the environment (`FBX_BACKUP_POSITION` among them), the
+  `FBX_LAUNCH_TERMS` file's content (read once and judged again against the journal under the
+  lease), the bound listeners (held open by the standby, `try_clone`), the feed and chrony
+  followers (they run all the time and the clock is checked again above), and the master key
+  file (read into memory at start). The standby holds no database connection while it waits, so
+  none can die. The service, and so the custody grace of E14, is built only after the take
+  (`service.rs:296-300`).
 - **A warm standby on the same host** (slice 4). A second exchange container runs the same image
   in standby mode on other ports. Caddy has both as upstreams, with an active health check on
   `GET /v1/status` (5.4), so traffic goes to the one that serves. A crash, a hang or a freeze of
@@ -451,10 +487,20 @@ Plan 1j's `START_BOUND` (target 60 s, its owner decision 2) runs from the contai
 includes up to 15 s of lease wait. A failover cannot spend 60 s on the start alone. So this plan
 adds `TAKEOVER_BOUND`: from the lease taken to an order accepted inside the host, target 25 s. It
 holds 1j's probe (about 0.1 s), the snapshot restore and up to an hour of replay
-(`SNAPSHOT_EVERY`, `lib.rs:34`). That replay is **unmeasured** (1j section 10). Slice 2
-measures it on CI with the 1j fixture (C4m, a recorded number, not a pass or fail). If it is
+(`SNAPSHOT_EVERY`, `lib.rs:34`). Slice 2 measures it with the 1j fixture (C4m). If it is
 over 25 s, slice 4's warm restore is required, not optional, and it lands in slice 4 before the
 bounded-takeover acceptance check C4b.
+
+**C4m, measured** (slice 2, PR #249, commit 0b318b48, 2026-11-29, server 2 with a CI job
+beside it, 20 runs of
+`cargo test -p fbx-api --test binary a_takeover_over_an_old_journal_accepts_an_order_within_the_takeover_bound -- --nocapture`
+over 1j's old journal of 5,000 segments): from the lease row's new epoch to an order accepted on
+the standby's own listener, **min 4733 ms, median 5066 ms, max 6868 ms**
+(`design-review-2026-11-18/1zg-s2-20-runs.txt`). That is under `TAKEOVER_BOUND` (25 s) by more
+than 3.6 times at its worst, so this number does not make slice 4's warm restore required.
+The test fails past `TAKEOVER_BOUND`, as 1j's start test fails past `START_BOUND`. Slice 2's
+review fixes add the pilot bucket checks and the key store install inside the take; the 20 runs
+after them are recorded in `1zg-s2-20-runs-r2.txt`.
 
 ## 6. Build or buy (searched 2026-11-28)
 
@@ -482,8 +528,8 @@ bounded-takeover acceptance check C4b.
 ## 7. Checks (each red without its slice)
 
 Each check is red on the tree before its slice and green after it, in slice order (section 8).
-No check uses a part a later slice builds. C4m is a measurement, recorded here before a bound is
-set; it has no pass line and is not a red-green check.
+No check uses a part a later slice builds. C4m is a measurement, recorded in 5.5; its failure
+line is the target `TAKEOVER_BOUND`, the way 1j's start test fails past `START_BOUND`.
 
 | # | Check | Red how | Slice |
 |---|---|---|---|
@@ -492,12 +538,20 @@ set; it has no pass line and is not a red-green check.
 | C6 | `status_answers_the_true_state` (starting, resuming, paused, stopped, serving; `standby` is added by C3 in slice 2) | no route | 1 |
 | C6b | `live_answers_in_every_state` (`/v1/live` is 200 while `/v1/status` is 503 `starting`, `resuming`, `paused` and `stopped`) | no route | 1 |
 | C7 | `caddy_splits_a_failed_dial_from_a_lost_answer` (docker smoke, the real Caddy image. (a) the exchange stopped: `/v1/markets`, `/auth/sessions/whoami` and `POST /v1/orders` get JSON 503 `unreachable` with `Retry-After`. (b) an `FBX_TEST_PAUSE` point after the commit and before the reply, the exchange killed there: `POST /v1/orders` and `POST` cancel get 502 `upstream_lost`, never `unreachable`, and history shows the order applied exactly once. If slice 1's spike finds no field that separates the two, (a) also expects `upstream_lost`) | today an empty 502 for both (E19) | 1 |
-| C1 | `a_successor_waits_for_a_killed_writers_lease_and_serves` (binary: kill -9 the writer; a second process started at once answers 503 `standby`, then serves within lease + `TAKEOVER_BOUND`) | today the second process exits `held by` (`binary.rs:1157-1160`) | 2 |
+| C1 | `a_successor_waits_for_a_killed_writers_lease_and_serves` (binary: kill -9 the writer; a second process started at once answers 503 `standby`, then serves within lease + `TAKEOVER_BOUND`; its stderr says `takeover: epoch <n> from <the killed writer's holder>`) | today the second process exits `held by` (`binary.rs:1157-1160`) | 2 |
 | C2 | `an_old_writer_is_fenced_at_commit` (binary, deterministic: the writer opens a write transaction and holds it at an `FBX_TEST_PAUSE` point; its lease row is forced expired by `fbx_test_db::advance_lease_clock`; a standby asks for the lease at epoch + 1. Case (a): the old transaction still holds the lease row `FOR SHARE` (E1), so the take waits; after `BLOCKER_GRACE` the takeover ends the old session (`db.rs:230-246`); the old writer, released, finds its `COMMIT` failed, never applied. Case (b): the old writer's lease check ran before the take and its next statement runs after it: refused `FB002` (`V18__lease_clock_and_release.sql:15`). In both, the new holder commits an order and the journal holds no record of the old epoch after the take. A second case runs three processes, each its own `FBX_HOLDER`, and reads from the database that each take is epoch + 1 and no record carries a stale epoch) | no standby mode; draft 3's 50 ms sampling could miss an overlap | 2 |
-| C2b | `a_standby_reruns_its_checks_after_the_take` (a breach row in `archive_walk` and a changed backup position written while the standby waits; the take refuses) | the pre-lease checks run once | 2 |
-| C2c | `a_standby_survives_dead_connections` (PostgreSQL restarted while the standby waits; it reconnects and later takes the lease instead of exiting) | a dead watched connection ends the process (`main.rs:1474`) | 2 |
-| C3 | `a_standby_answers_standby_on_every_listener` (public, custody, operator; `/v1/status` says `standby`) | no standby mode | 2 |
-| C4 | `a_takeover_reads_no_more_than_the_tail` (trace count, deterministic: the take's statements and gets do not grow from 20 to 2,000 segments before the snapshot) | a successor that exits (E5) | 2 |
+| C2b | `a_standby_reruns_its_checks_after_the_take` (a breach row in `archive_walk` written while the standby waits; the take refuses. `FBX_BACKUP_POSITION` is a setting and cannot change while the process waits, 5.1) | the pre-lease checks run once | 2 |
+| C2b' | `a_standby_asks_each_pilot_bucket_check_again_after_the_take` (binary, production settings: the pilot clients reach a test stand-in for the two AWS buckets through `FBX_TEST_PILOT_S3_ENDPOINT`, a `test-util` endpoint, so the real `check_pilot_bucket` and `check_pilot_replication` calls run; five cases each change one answer while the standby waits: the primary's owner, the backup's location, the primary's versioning, the backup's object lock, the replication rule. The take refuses naming that check, the stand-in's log shows every call up to it asked again after the take, the lease is released at the next epoch, no record is written, and a new start refuses before the lease) | the archive checks run once, before the lease | 2 |
+| C2g | `a_take_whose_steps_run_late_ends_at_the_bound_from_the_acquisition` (binary: test stop points hold the launch record read after the take for half of `TAKEOVER_CONNECT_BOUND`, then the connections; the start ends at `TAKEOVER_CONNECT_BOUND` from the acquisition, within a quarter of it, writes nothing under its epoch, leaves the lease to lapse, and the next start takes the next epoch) | the bound starts after the launch record read and the checks | 2 |
+| C2h | `a_take_whose_connect_answers_late_after_the_acquisition_ends_at_the_bound_from_the_acquisition` (binary: a test stop point inside the lease connect, between `fbx_acquire`'s answer and the session statement after it, holds the connect for half of `TAKEOVER_CONNECT_BOUND`, then the launch record read is held; the start ends at `TAKEOVER_CONNECT_BOUND` from the acquisition, within a quarter of it, names the launch record read as late, writes nothing and leaves the lease to lapse) | the bound starts when the connect returns | 2 |
+| C2i | `an_archive_refusal_releases_the_lease_only_within_the_bound` (binary, the C2b' stand-in refusing the primary's owner after the take. (a) the connections after the take held past the deadline: the start ends at `TAKEOVER_CONNECT_BOUND` from the take, within a quarter of it, names the late step and leaves the lease unreleased; (b) nothing held: the lease is released, and a new writer takes the next epoch at once, with no lease clock moved; (c) the release held at a test stop point past the deadline: the start ends within a quarter of the bound around it, names the release as late, and the lease is left to lapse) | a refusal is released after the deadline, and the release is not bounded | 2 |
+| C2d | `a_standby_whose_take_times_out_asks_again` (binary: a superuser session holds the lease row `FOR SHARE`, which the take's blocker sweep does not end; the standby's `fbx_acquire` runs out its `LEASE_ACQUIRE_BOUND`; the test sees a second acquire from the standby waiting on the row, then lets the row go; the standby takes the next epoch and serves) | a timed-out take (`25P04`) ends the standby | 2 |
+| C2e | `only_a_lost_or_refused_connection_is_a_connection_error` (fbx-io, a real error per SQLSTATE raised in PostgreSQL: none, `08006`, `57P01`, `57P02`, `57P03`, `53300` are; `57P04`, `57P05`, `28P01`, `42P01`, `40001` are not) | all of `57P` counts | 2 |
+| C2f | `a_key_store_that_falls_silent_after_the_take_ends_the_start_inside_the_lease` (binary: the standby reaches its key store through a test proxy that answers the connect and its session limits, then nothing; after the take the start ends naming `FBX_KEYS_URL` sooner than `MIN_LEASE` after the lease row's new epoch. A locked table is not enough: the session's own `lock_timeout`, `SESSION_BOUND` 5 s, ends that wait already) | the install waits `INSTALL_BOUND`, 15 s | 2 |
+| G9 | `each_process_takes_the_lease_under_its_own_default_holder` (binary: two processes with no `FBX_HOLDER`, one after the other; the lease row names two different holders, each `fbx-exchange-...`) | both are `fbx-exchange` | 2 |
+| C2c | `a_standby_survives_dead_connections` (every session of its databases ended while the standby waits; it keeps answering `standby` and later takes the lease) and `a_standby_survives_a_database_outage_and_takes_over` (the test env's PostgreSQL is shared by every test, so it cannot be restarted: the standby reaches the journal through a test proxy that first cuts every connection it accepts and then answers as PostgreSQL does while it starts, `FATAL 57P03`; each phase lasts until the proxy has counted two refused connections, so at least one try for the lease failed in each; the lease expires during the outage; then the proxy forwards again and the standby takes the next epoch and serves) | a dead watched connection ends the process (`main.rs:1474`); a try whose connection fails ends the standby | 2 |
+| C3 | `a_standby_answers_standby_on_every_listener` (public, custody, operator, verifier; `/v1/status` says `standby`; every method but `GET` and `HEAD` on `/v1/live`, and every method on `/v1/status` and on an ordinary route, gets the typed 503 `standby` with `Retry-After`, never a bare 405. `HEAD /v1/live` answers as `GET` does, 200 with no body, as RFC 9110 section 9.3.2 asks of `HEAD`) | no standby mode; a method the route does not hold gets 405 | 2 |
+| C4 | `a_takeover_reads_no_more_than_the_tail` (trace count, deterministic: the take's statements and gets do not grow from 20 to 2,000 segments before the snapshot) | a successor that exits (E5) | 2, **not in PR #249**: it needs the take's statement trace from the binary; a later PR of slice 2 or slice 4 adds it |
 | C4m | **measurement only**: the real binary on 1j's fixture, writer killed, time from the take to an order accepted on the standby's own listener; the number is written in 5.5 and decides whether slice 4 must add the warm restore | none (a measurement) | 2 |
 | C8 | `the_page_keeps_the_session_through_a_restart` (page e2e: signed in; the exchange stops and starts; the page never shows the sign-in screen and returns to trading by itself) | E25 | 3 |
 | C9 | `an_order_whose_answer_is_lost_stays_pending_on_its_id` (page e2e, deterministic: an `FBX_TEST_PAUSE` point after the commit and before the reply; the exchange is killed there; the page keeps the order pending, shows "outcome unknown", and its retry carries the same `client_id`; history then shows exactly one `order_accepted`) | E26: the 502 drops the pending order and the next order draws a new id | 3 |
@@ -561,6 +615,10 @@ production rebuild is its own slice. Draft 3's slices 1 and 2 are swapped; its 7
 | 7 | Rebuild from the bucket: the production tool `fbx-rebuild` (empty journal only), the disk-loss runbook (identities and keys from the snapshot, the journal from the bucket), drill T0-D7 | 0 | A (records), up to 4 | C17, T0-D7 | 6 (snapshots); **the disk-loss restore target (O3, lost disk) depends on it and is not claimed until T0-D7 passes** |
 | 8 | Tier 1: the database moved, the standby host, the traffic move (EIP or NLB, decision 3, on T1-D2 and T1-D5's numbers), Caddy's certificate on both, warm restore on the standby host if C4m needs it | 1 | A, up to 4 | C16, T1 drills | decisions 10.1, items 3 and 4; 1-7; best at a relaunch (plan 1zb's W10 wipe), so no live data moves |
 | 9 | The runbook: each drill as a recorded operator step with its pass line | all | C, 1 | the drills | 1-8 as built |
+
+Slice 2's PR #249 leaves two parts for later: C4 (above), and the `starting` answer between
+the take and serving, which needs plan 1j slice 2's state (5.4); until then requests wait in the
+held sockets after the take (E6).
 
 Slice 1 must not be deployed to the pilot without slice 3 (the page keeps a pending order and its
 client_id on every unknown outcome).
