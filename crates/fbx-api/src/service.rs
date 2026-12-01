@@ -342,6 +342,7 @@ impl Deadline {
 struct Lapses {
     table: BTreeMap<fbx_core::AccountId, Deadline>,
     notes: Vec<Lapsed>,
+    unacked: Vec<Lapsed>,
     window: Duration,
     used: u32,
     cancels: u64,
@@ -1375,8 +1376,10 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
 
     /// Fires every entry due at `r` and journals the waiting cancel-alls, at most
     /// `LAPSES_PER_SECOND` in a `LAPSE_WINDOW`, each as a client's cancel-all is. One refused for
-    /// a records outage or a seal catch-up waits for a later step; any other refusal ends it.
-    /// `false` once the writer has stopped.
+    /// a records outage or a seal catch-up waits for a later step; any other refusal ends it. A
+    /// cancel-all is reported to the timer task only once its record is acknowledged, so the key
+    /// store never says `held` for a cancel-all the archive may not have. `false` once the writer
+    /// has stopped.
     async fn lapse(&mut self, r: &Reading) -> bool {
         let head = self.writer.head();
         let Lapses { table, notes, .. } = &mut *self.lapses;
@@ -1412,7 +1415,7 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
                 {
                     self.lapses.used = self.lapses.used.saturating_add(1);
                     self.lapses.cancels = self.lapses.cancels.saturating_add(1);
-                    self.lapses.notes.push(Lapsed::Cancelled {
+                    self.lapses.unacked.push(Lapsed::Cancelled {
                         account,
                         arm,
                         cancel: position,
@@ -1432,6 +1435,15 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
                 entry.cancelled = done;
             }
         }
+        let writer = &self.writer;
+        let Lapses { notes, unacked, .. } = &mut *self.lapses;
+        unacked.retain(|note| match note {
+            Lapsed::Cancelled { cancel, .. } if acknowledges(writer, *cancel) => {
+                notes.push(*note);
+                false
+            }
+            _ => true,
+        });
         let stepped = Lapsed::Stepped {
             mono: r.mono,
             cancels: self.lapses.cancels,
