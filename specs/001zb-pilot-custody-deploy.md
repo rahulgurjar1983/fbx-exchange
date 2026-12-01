@@ -1482,8 +1482,14 @@ terms**.
        within the check. A recording `docker` fails `compose up` while `master_key` is absent,
        so the loop really runs.
      - **What it does at each cut.** The play is cut after every task from the phase marker
-       to just before Kratos's SMTP file. After each cut, the unit gets 3 s to restart itself,
-       then a simulated reboot (`daemon-reload`, then a restart).
+       to just before Kratos's SMTP file. After each cut, the unit gets 3 s to restart itself.
+       Then, from the first task after the unit's own tasks, comes a `systemctl start` with no
+       `daemon-reload`, which runs whatever unit systemd has loaded. Last comes a simulated
+       reboot (`daemon-reload`, then a restart).
+     - **Why the start without a reload.** The stop and the reload each close the gap alone,
+       so without that start a build missing the reload would pass. Between the unit task and
+       the reload, a hand-made start still runs `main`'s unit. That start finds no secrets and
+       fails (the fact pinned above), so the check leaves those few cuts out.
      - **What it asserts.** No `compose up` ever runs while `master_key` exists unless it
        names `compose.pilot-terms.yaml` and the terms file exists. Once the play has written
        the unit, no `compose up` runs at all until the last cut. At the last cut, the
