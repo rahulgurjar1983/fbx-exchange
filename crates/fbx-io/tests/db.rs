@@ -1440,6 +1440,88 @@ async fn a_statement_on_a_connection_that_stops_answering_fails_within_its_bound
     );
 }
 
+/// A proxy to `to` that, while `armed` is set, holds every chunk the client sends for `hold`
+/// before passing it on, and passes everything else straight through: a writer that stalls
+/// before each message, as a starved process does.
+async fn stalled_writer_proxy(
+    to: String,
+    armed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    hold: Duration,
+) -> std::net::SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a port");
+    let addr = listener.local_addr().expect("an address");
+    tokio::spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            let Ok(server) = tokio::net::TcpStream::connect(&to).await else {
+                continue;
+            };
+            let ((mut client_read, mut client_write), (mut server_read, mut server_write)) =
+                (client.into_split(), server.into_split());
+            tokio::spawn(async move {
+                let _ = tokio::io::copy(&mut server_read, &mut client_write).await;
+            });
+            let armed = std::sync::Arc::clone(&armed);
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut buf = vec![0; 64 * 1024];
+                while let Ok(n) = client_read.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    if armed.load(std::sync::atomic::Ordering::SeqCst) {
+                        #[expect(
+                            clippy::disallowed_methods,
+                            reason = "the proxy holds each message for `hold`, as a starved writer would"
+                        )]
+                        tokio::time::sleep(hold).await;
+                    }
+                    let Some(chunk) = buf.get(..n) else { break };
+                    if server_write.write_all(chunk).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn a_segment_definition_keeps_no_transaction_open_while_the_writer_stalls() {
+    let db = fresh().await;
+    let (scheme, rest) = db.writer_url.split_once("://").expect("a URL");
+    let (credentials, rest) = rest.split_once('@').expect("credentials");
+    let (host, database) = rest.split_once('/').expect("a database");
+    let armed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let bounds = JournalBounds {
+        statement: MAX_LEASE,
+        ..JournalBounds::PRODUCTION
+    };
+    let hold = bounds.transaction + TICK + TICK;
+    let proxy = stalled_writer_proxy(host.to_owned(), std::sync::Arc::clone(&armed), hold).await;
+    let through = format!("{scheme}://{credentials}@{proxy}/{database}");
+    let mut w = JournalDb::connect_with(&through, "a", Duration::from_secs(30), bounds)
+        .await
+        .expect("the lease is free");
+    w.append(&records(20)).await.expect("append");
+    armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    let defined = w.define_segment(1, 10).await;
+    armed.store(false, std::sync::atomic::Ordering::SeqCst);
+    let defined = defined.expect(
+        "a writer stalled before each message holds no transaction, so the segment is defined",
+    );
+    assert_eq!(defined.last(), 10);
+    assert_eq!(
+        w.tail()
+            .await
+            .expect("the writer's session is still open")
+            .map(|c| c.position.seq()),
+        Some(20)
+    );
+}
+
 #[tokio::test]
 async fn the_database_takes_a_fee_release() {
     let db = fresh().await;
@@ -2761,4 +2843,47 @@ async fn a_takeover_ends_a_blocker_older_than_its_transaction_bound_whatever_its
     held.batch_execute("COMMIT")
         .await
         .expect_err("the blocking session was ended");
+}
+
+#[tokio::test]
+async fn only_a_lost_or_refused_connection_is_a_connection_error() {
+    let root = connect(&admin_base()).await;
+    for (state, lost) in [
+        ("08006", true),
+        ("57P01", true),
+        ("57P02", true),
+        ("57P03", true),
+        ("53300", true),
+        ("57P04", false),
+        ("57P05", false),
+        ("28P01", false),
+        ("42P01", false),
+        ("40001", false),
+    ] {
+        let raised = root
+            .batch_execute(&format!(
+                "DO $$ BEGIN RAISE EXCEPTION 'raised for the test' USING ERRCODE = '{state}'; END $$"
+            ))
+            .await
+            .expect_err(state);
+        assert_eq!(
+            raised.code().map(tokio_postgres::error::SqlState::code),
+            Some(state)
+        );
+        let error = fbx_io::IoError::from(raised);
+        assert_eq!(error.is_connection(), lost, "{state}: {error}");
+    }
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+    let port = closed.local_addr().expect("an address").port();
+    drop(closed);
+    let Err(refused) = tokio_postgres::connect(
+        &format!("postgres://nobody:none@127.0.0.1:{port}/none"),
+        NoTls,
+    )
+    .await
+    else {
+        panic!("nothing listens there");
+    };
+    assert_eq!(refused.code(), None, "a refused socket has no SQLSTATE");
+    assert!(fbx_io::IoError::from(refused).is_connection());
 }
