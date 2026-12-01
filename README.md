@@ -487,6 +487,7 @@ each test binary and how many tests passed.
 | The faucet pays the assets its launch terms list (plan 1zb section 16, slice FA); terms without a list keep every old vector line byte for byte | `cargo test -p fbx-journal --locked --test faucet_assets && cargo test -p fbx-core --locked --test engine faucet` | exit 0 |
 | Record formats 1 and 2, second build | `python3 check/journal_lines.py && python3 check/journal_lines_selftest.py` | every line `PASS` |
 | Snapshot encodings 3 and 4, second build | `python3 check/snapshot_encoding_3_selftest.py && python3 check/snapshot_encoding_4.py && python3 check/snapshot_encoding_4_selftest.py && git diff --exit-code check/snapshot_encoding_4.hex` | every line `PASS`, and the last command exit 0 |
+| Caddy's typed answers for an exchange that is down (plan 1zg slice 1, C7): JSON 502 `upstream_lost` with the budget's `Retry-After`, a failed dial retried, a lost order or cancel never resent; the 503 protocol itself (C5, C5b, C6, C6b) is in the Rust tests | `python3 -I check/caddy_errors.py` (Docker, for the pinned Caddy image) | last line `PASS: Caddy's answers for an exchange that is down (plan 1zg slice 1, C7)` |
 | Timings come from the budget | `python3 check/timing_literals.py && check/timing_literals_selftest.sh` | two `PASS` lines |
 | Clippy refuses a sleep with no `#[expect]` and a bad `#[expect]` | `check/sleep_lint_selftest.sh` | `PASS` |
 | The test inventory itself | `python3 check/test_inventory_selftest.py` | `PASS` |
