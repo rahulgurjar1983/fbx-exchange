@@ -12,6 +12,7 @@ use tokio::sync::Mutex;
 use tokio_postgres::{Client, Row, Transaction};
 
 use crate::keys::{Fence, KeyError, fenced};
+use crate::timer_protocol::{Commit, Lapse, Reading, commit};
 
 /// Where a timer stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -175,13 +176,23 @@ pub struct Op {
 }
 
 /// When a change is made, and what the service judged of the arm it names (plan 1zl section 7.1,
-/// "The rule", item 3).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct At {
-    /// The change's reading on the trusted wall clock, taken before the commit.
-    pub now: UtcMicros,
-    /// Whether the service found the `expect` arm passed at that reading.
-    pub lapsed: bool,
+/// "The protocol", rule (a)).
+pub struct At<'a> {
+    /// The request's reading, taken before the service's check.
+    pub asked: Reading,
+    /// Whether the service's check found the `expect` arm passed.
+    pub checked: bool,
+    /// The clock, read once the row lock is held.
+    pub now: &'a (dyn Fn() -> Reading + Sync),
+}
+
+impl fmt::Debug for At<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("At")
+            .field("asked", &self.asked)
+            .field("checked", &self.checked)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Who asks for a change: the account's signed-in session, or one of its keys, which must
@@ -383,11 +394,10 @@ impl Timers {
 
     /// Applies `change` if `expect` is the arm number, at `at` (plan 1zl section 7.1, "Request"),
     /// as operation `op`. The row is locked first, so changes of one account and its lapses are
-    /// serialized; a known `op` with the same change returns its first answer and changes
-    /// nothing; the last `TIMER_OPS_KEPT` operations are kept. An arm or disarm over an `armed`
-    /// row is refused [`TimerError::Lapsed`] when the service found it passed, or its wall
-    /// deadline is at or before `at.now` ("The rule", item 3): the row then lapses by the
-    /// normal path, which a crash cannot lose.
+    /// serialized, and the clock is read then; a known `op` with the same change returns its
+    /// first answer and changes nothing; the last `TIMER_OPS_KEPT` operations are kept. The
+    /// decision is [`commit`]'s ("The protocol", rule (a)). Answers what was done and what the
+    /// store judged it by, which dates the service's message ([`Commit::message`]).
     ///
     /// # Errors
     ///
@@ -400,13 +410,18 @@ impl Timers {
         change: Change,
         expect: u64,
         op: Op,
-        at: At,
-    ) -> Result<Changed, TimerError> {
+        at: At<'_>,
+    ) -> Result<(Changed, Commit), TimerError> {
         let id = account_bytes(account);
         let body = change.body(expect);
         let mut client = self.client.lock().await;
         let tx = client.transaction().await?;
         let before = Self::locked(&tx, account).await?;
+        let judged = Commit {
+            asked: at.asked,
+            locked: (at.now)(),
+            checked: at.checked,
+        };
         if let Some(known) = tx
             .query_opt(
                 "SELECT body, answer FROM cancel_after_op WHERE account = $1 AND id = $2",
@@ -422,10 +437,13 @@ impl Timers {
             let answer =
                 serde_json::from_str(&answer).map_err(|e| TimerError::Other(e.to_string()))?;
             self.finish(tx).await?;
-            return Ok(Changed::Repeat {
-                answer,
-                timer: before,
-            });
+            return Ok((
+                Changed::Repeat {
+                    answer,
+                    timer: before,
+                },
+                judged,
+            ));
         }
         if let Who::Key(key) = who
             && tx
@@ -439,23 +457,10 @@ impl Timers {
         {
             return Err(TimerError::Scope);
         }
-        if expect != before.arm {
-            return Err(if before.lapse.is_some_and(|lapse| expect < lapse) {
-                TimerError::Lapsed(Box::new(before))
-            } else {
-                TimerError::Stale(Box::new(before))
-            });
-        }
-        if before.state == TimerState::Armed
-            && matches!(change, Change::Arm(_) | Change::Disarm)
-            && (at.lapsed || before.deadline.is_some_and(|d| d <= at.now))
-        {
-            return Err(TimerError::Lapsed(Box::new(before)));
-        }
-        let after = next(&before, change, at.now)?;
+        let after = commit(&before, change, expect, &judged)?;
         Self::record(&tx, &after, who, change, op, &body).await?;
         self.finish(tx).await?;
-        Ok(Changed::New { timer: after })
+        Ok((Changed::New { timer: after }, judged))
     }
 
     /// Moves the account's timer from `armed` at `arm` to `lapsing`, by compare-and-set
@@ -477,17 +482,18 @@ impl Timers {
         let mut client = self.client.lock().await;
         let tx = client.transaction().await?;
         let before = Self::locked(&tx, account).await?;
-        let lapse = arm
-            .checked_add(1)
-            .ok_or_else(|| TimerError::Other("the arm number is at its end".into()))?;
-        if before.state == TimerState::Lapsing && before.lapse == Some(lapse) {
-            self.finish(tx).await?;
-            return Ok(Some(before));
-        }
-        if before.state != TimerState::Armed || before.arm != arm {
-            self.finish(tx).await?;
-            return Ok(None);
-        }
+        let after = match crate::timer_protocol::lapse(&before, arm, head, self.epoch())? {
+            Lapse::Again(row) => {
+                self.finish(tx).await?;
+                return Ok(Some(row));
+            }
+            Lapse::Superseded(_) => {
+                self.finish(tx).await?;
+                return Ok(None);
+            }
+            Lapse::Taken(after) => after,
+        };
+        let lapse = after.arm;
         let generation = head.generation().get().to_be_bytes();
         let seq = bigint(head.seq())?;
         tx.execute(
@@ -516,17 +522,7 @@ impl Timers {
         )
         .await?;
         self.finish(tx).await?;
-        Ok(Some(Timer {
-            arm: lapse,
-            state: TimerState::Lapsing,
-            timeout_ms: None,
-            deadline: None,
-            lapse: Some(lapse),
-            fence: Some(head),
-            epoch: self.epoch(),
-            cancel: None,
-            ..before
-        }))
+        Ok(Some(after))
     }
 
     /// Records that the lapse `lapse` of the account has its cancel-all at `cancel`: the timer
@@ -642,42 +638,4 @@ impl Timers {
         .await?;
         Ok(())
     }
-}
-
-/// The timer `change` makes of `before` at `now`, or why it refuses.
-fn next(before: &Timer, change: Change, now: UtcMicros) -> Result<Timer, TimerError> {
-    let arm = before
-        .arm
-        .checked_add(1)
-        .ok_or_else(|| TimerError::Other("the arm number is at its end".into()))?;
-    Ok(match (change, before.state) {
-        (Change::Arm(_), TimerState::Lapsing)
-        | (Change::Disarm, TimerState::Lapsing | TimerState::Held) => {
-            return Err(TimerError::Held(Box::new(*before)));
-        }
-        (Change::Resume, TimerState::Disarmed | TimerState::Armed | TimerState::Lapsing) => {
-            return Err(TimerError::NotHeld(Box::new(*before)));
-        }
-        (Change::Arm(ms), TimerState::Disarmed | TimerState::Armed | TimerState::Held) => {
-            let micros = ms
-                .checked_mul(1_000)
-                .and_then(|m| now.get().checked_add(m))
-                .ok_or_else(|| TimerError::Other("a deadline out of range".into()))?;
-            Timer {
-                arm,
-                state: TimerState::Armed,
-                timeout_ms: Some(ms),
-                deadline: Some(UtcMicros::new(micros)),
-                ..*before
-            }
-        }
-        (Change::Disarm, TimerState::Disarmed | TimerState::Armed)
-        | (Change::Resume, TimerState::Held) => Timer {
-            arm,
-            state: TimerState::Disarmed,
-            timeout_ms: None,
-            deadline: None,
-            ..*before
-        },
-    })
 }

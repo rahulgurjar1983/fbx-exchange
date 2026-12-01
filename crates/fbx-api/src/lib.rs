@@ -21,6 +21,7 @@ mod sign_in;
 pub mod signing;
 #[cfg(feature = "test-util")]
 pub mod test_pause;
+pub mod timer_protocol;
 pub mod timers;
 pub mod unavailable;
 mod verified_run;

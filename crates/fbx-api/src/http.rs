@@ -32,6 +32,7 @@ use crate::keys::{Admission, KeyError, KeyState, Keys, Permissions, Scope};
 use crate::service::Lapsed;
 use crate::service::{BackupSource, Refusal, Service, ServiceConfig};
 use crate::signing::{self, Headers, SignError};
+use crate::timer_protocol::Reading;
 use crate::timers::{At, Change, Changed, Op, TimerError, TimerState, Timers, Who};
 use crate::unavailable::{State as Serving, Unavailable};
 
@@ -6896,14 +6897,25 @@ async fn cancel_after(
     let committing = Arc::clone(&st);
     let change = tokio::spawn(async move {
         let _waiting = waiting;
-        let lapsed = match ask.change {
+        let checked = match ask.change {
             Change::Arm(_) | Change::Disarm => committing
                 .timer_lapsed(account, ask.expect, (now, health, mono))
                 .await
                 .map_err(ApiError::from)?,
             Change::Resume => false,
         };
-        let changed = committing
+        #[cfg(feature = "test-util")]
+        let _ = crate::test_pause::pause_for_test("timer_commit").await;
+        let clock = Arc::clone(&committing);
+        let read = move || {
+            let (wall, health) = (clock.wall)();
+            Reading {
+                wall,
+                mono: (clock.mono)(),
+                health,
+            }
+        };
+        let (changed, judged) = committing
             .timers
             .change(
                 account,
@@ -6911,7 +6923,15 @@ async fn cancel_after(
                 ask.change,
                 ask.expect,
                 ask.op,
-                At { now, lapsed },
+                At {
+                    asked: Reading {
+                        wall: now,
+                        mono,
+                        health,
+                    },
+                    checked,
+                    now: &read,
+                },
             )
             .await
             .map_err(|e| timer_error(&e))?;
@@ -6919,16 +6939,7 @@ async fn cancel_after(
             Changed::New { timer, .. } => (timer.json(), timer),
             Changed::Repeat { answer, timer } => (answer, timer),
         };
-        let deadline = match (timer.state, timer.deadline) {
-            (TimerState::Armed, Some(deadline)) => Some(Some((
-                deadline,
-                mono.saturating_add(Duration::from_micros(
-                    deadline.get().saturating_sub(now.get()),
-                )),
-            ))),
-            (TimerState::Armed | TimerState::Disarmed, _) => Some(None),
-            (TimerState::Lapsing | TimerState::Held, _) => None,
-        };
+        let deadline = judged.message(&timer);
         if let Some(deadline) = deadline {
             committing
                 .timer(account, timer.arm, deadline)

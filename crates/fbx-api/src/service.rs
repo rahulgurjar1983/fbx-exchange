@@ -15,6 +15,7 @@ use rand::RngExt;
 use crate::clock::{Clock, ClockHealth};
 use crate::feed::Feed;
 use crate::reference::{custody_price, reference};
+use crate::timer_protocol::{Entry, Reading};
 
 const ARCHIVE_EVERY: Duration = fbx_budget::ARCHIVE_EVERY;
 const OUTAGE_AFTER: Duration = fbx_budget::RECORDS_OUTAGE;
@@ -22,7 +23,6 @@ const PENDING_MAX_AGE: Duration = fbx_budget::PENDING_REPORT_MAX_AGE;
 const SAMPLE_EVERY: Duration = fbx_budget::SAMPLE_EVERY;
 const SNAPSHOT_RETRY: Duration = fbx_budget::SNAPSHOT_RETRY;
 const SKIPS_PER_STEP: usize = fbx_budget::SKIPS_PER_STEP;
-const TIMER_WITNESS_BOUND: Duration = fbx_budget::TIMER_WITNESS_BOUND;
 
 /// The service's settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -151,19 +151,6 @@ pub enum Refusal {
     Typed(fbx_server::Reason),
     /// The writer failed and has stopped.
     Failed(String),
-}
-
-#[derive(Debug, Clone, Copy)]
-struct Reading {
-    wall: UtcMicros,
-    mono: Duration,
-    health: ClockHealth,
-}
-
-impl Reading {
-    fn fault(&self) -> bool {
-        self.health.is_fault()
-    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -303,66 +290,10 @@ pub enum Lapsed {
     },
 }
 
-/// One account's cancel-after entry: the newest arm the service has heard of, its deadline on
-/// the wall and monotonic clocks (`None` once disarmed), whether it fired, and whether its
-/// cancel-all is done.
-#[derive(Debug, Clone, Copy)]
-struct Deadline {
-    arm: u64,
-    at: Option<(u64, Duration)>,
-    fired: bool,
-    cancelled: bool,
-}
-
-impl Deadline {
-    /// Due when the monotonic deadline has passed, or, while the wall clock is trusted, when the
-    /// wall deadline has passed or the two clocks have drifted apart by more than
-    /// `TIMER_WITNESS_BOUND` since the arm (plan 1zl section 7.1, "Clock").
-    fn due(&self, r: &Reading) -> bool {
-        let Some((wall, mono)) = self.at else {
-            return false;
-        };
-        if r.mono >= mono {
-            return true;
-        }
-        if r.fault() {
-            return false;
-        }
-        if r.wall.get() >= wall {
-            return true;
-        }
-        let armed = i128::from(wall).saturating_sub(micros_i(mono));
-        let now = i128::from(r.wall.get()).saturating_sub(micros_i(r.mono));
-        now.saturating_sub(armed).unsigned_abs() > TIMER_WITNESS_BOUND.as_micros()
-    }
-}
-
-/// The entry of an `armed` timer read from the key store at `r`: due at once when `all_due`,
-/// while the wall clock is not trusted, or when its wall deadline is at or before now plus
-/// `margin`; otherwise due on the monotonic clock after the wall time left.
-fn armed_entry(arm: u64, deadline: UtcMicros, r: &Reading, margin: u64, all_due: bool) -> Deadline {
-    let wall = deadline.get();
-    let now = all_due || r.fault() || wall <= r.wall.get().saturating_add(margin);
-    let left = Duration::from_micros(wall.saturating_sub(r.wall.get()));
-    Deadline {
-        arm,
-        at: Some((
-            wall,
-            if now {
-                r.mono
-            } else {
-                r.mono.saturating_add(left)
-            },
-        )),
-        fired: false,
-        cancelled: false,
-    }
-}
-
 /// The service's cancel-after table and what it has not yet told the timer task.
 #[derive(Debug, Default)]
 struct Lapses {
-    table: BTreeMap<fbx_core::AccountId, Deadline>,
+    table: BTreeMap<fbx_core::AccountId, Entry>,
     notes: Vec<Lapsed>,
     unacked: Vec<Lapsed>,
     window: Duration,
@@ -1301,7 +1232,7 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
         wall: UtcMicros,
         mono: Duration,
     ) {
-        self.set_timer(account, arm, Some((wall.get(), mono)));
+        self.set_timer(account, arm, Some((wall, mono)));
     }
 
     /// Takes a disarm, or a resume, of `account`'s timer at `arm`: only a strictly newer `arm`
@@ -1310,24 +1241,15 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
         self.set_timer(account, arm, None);
     }
 
-    fn set_timer(&mut self, account: fbx_core::AccountId, arm: u64, at: Option<(u64, Duration)>) {
-        if self
-            .lapses
-            .table
-            .get(&account)
-            .is_some_and(|d| d.arm >= arm)
-        {
-            return;
+    fn set_timer(
+        &mut self,
+        account: fbx_core::AccountId,
+        arm: u64,
+        at: Option<(UtcMicros, Duration)>,
+    ) {
+        if let Some(entry) = Entry::changed(self.lapses.table.get(&account), arm, at) {
+            self.lapses.table.insert(account, entry);
         }
-        self.lapses.table.insert(
-            account,
-            Deadline {
-                arm,
-                at,
-                fired: false,
-                cancelled: false,
-            },
-        );
     }
 
     /// Whether `account`'s arm `arm` has passed for a cancel-after change read at `at` (wall
@@ -1342,7 +1264,7 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
         arm: u64,
         at: (UtcMicros, ClockHealth, Duration),
     ) -> bool {
-        if self.lapses.table.get(&account).is_none_or(|d| d.arm != arm) {
+        if !Entry::checks(self.lapses.table.get(&account), arm) {
             return false;
         }
         let (wall, health, mono) = at;
@@ -1355,25 +1277,12 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
     /// when `all_due` (after a region-loss recovery) is due at once; a `lapsing` one is fired and
     /// its cancel-all is sent again; a `held` one is fired and cancelled.
     pub fn load_timers(&mut self, timers: &[crate::timers::Timer], all_due: bool) {
-        use crate::timers::TimerState;
         let r = self.read();
         let margin = micros_u(fbx_budget::TIMER_RESTART_MARGIN);
         for timer in timers {
-            let lapsed = |cancelled| Deadline {
-                arm: timer.lapse.unwrap_or(timer.arm).saturating_sub(1),
-                at: None,
-                fired: true,
-                cancelled,
-            };
-            let entry = match (timer.state, timer.deadline) {
-                (TimerState::Armed, Some(deadline)) => {
-                    armed_entry(timer.arm, deadline, &r, margin, all_due)
-                }
-                (TimerState::Lapsing, _) => lapsed(false),
-                (TimerState::Held, _) => lapsed(true),
-                (TimerState::Armed | TimerState::Disarmed, _) => continue,
-            };
-            self.lapses.table.insert(timer.account, entry);
+            if let Some(entry) = Entry::loaded(timer, &r, margin, all_due) {
+                self.lapses.table.insert(timer.account, entry);
+            }
         }
     }
 
@@ -1383,16 +1292,10 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
     /// deadline to fire. One whose wall deadline has passed, and every one while the wall clock is
     /// not trusted, is due at once.
     pub fn adopt_timers(&mut self, timers: &[crate::timers::Timer]) {
-        use crate::timers::TimerState;
         let r = self.read();
         for timer in timers {
-            if let (TimerState::Armed, Some(deadline)) = (timer.state, timer.deadline)
-                && !self.lapses.table.contains_key(&timer.account)
-            {
-                self.lapses.table.insert(
-                    timer.account,
-                    armed_entry(timer.arm, deadline, &r, 0, false),
-                );
+            if let Some(entry) = Entry::looked(self.lapses.table.get(&timer.account), timer, &r) {
+                self.lapses.table.insert(timer.account, entry);
             }
         }
     }
@@ -1412,15 +1315,14 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
         let Some(entry) = table.get_mut(&account) else {
             return false;
         };
-        if !entry.fired && entry.due(r) {
-            entry.fired = true;
+        if entry.fire(r) {
             notes.push(Lapsed::Fired {
                 account,
-                arm: entry.arm,
+                arm: entry.arm(),
                 head,
             });
         }
-        entry.fired
+        entry.held()
     }
 
     /// Fires every entry due at `r` and journals the waiting cancel-alls, at most
@@ -1433,11 +1335,13 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
         let head = self.writer.head();
         let Lapses { table, notes, .. } = &mut *self.lapses;
         for (account, entry) in table.iter_mut() {
-            if !entry.fired && entry.due(r) {
-                entry.fired = true;
+            if entry.overdue(r) {
+                *entry = entry.failed_closed();
+            }
+            if entry.fire(r) {
                 notes.push(Lapsed::Fired {
                     account: *account,
-                    arm: entry.arm,
+                    arm: entry.arm(),
                     head,
                 });
             }
@@ -1451,7 +1355,7 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
             .lapses
             .table
             .iter()
-            .filter_map(|(account, d)| (d.fired && !d.cancelled).then_some((*account, d.arm)))
+            .filter_map(|(account, d)| d.ready().then_some((*account, d.arm())))
             .take(usize::try_from(room).unwrap_or(usize::MAX))
             .collect();
         #[cfg(feature = "test-util")]
@@ -1482,9 +1386,9 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
                 Err(_) => true,
             };
             if let Some(entry) = self.lapses.table.get_mut(&account)
-                && entry.arm == arm
+                && entry.arm() == arm
             {
-                entry.cancelled = done;
+                entry.sent(done);
             }
         }
         let writer = &self.writer;
