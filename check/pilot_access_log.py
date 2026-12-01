@@ -239,6 +239,17 @@ def upstream_probes(name, p):
     docker("exec", name, "sh", "-c", "kill $(cat /data/stub.pid)")
     for args in ([f"{https}/v1/{p['down']}"], [f"{https}/auth/self-service/recovery/{p['down']}x?token={p['downq']}"]):
         answers.append(("upstream down", curl(name, args)[0]))
+    answers.append(("upstream down on a template", curl(name, [f"{https}/v1/markets"])[0]))
+    own = "HTTP/1.1 503 Service Unavailable\\r\\nRetry-After: 1\\r\\nContent-Length: 2\\r\\nConnection: close\\r\\n\\r\\n{}"
+    docker("exec", "-d", name, "sh", "-c", f"echo $$ > /data/own.pid; while :; do printf '{own}' | timeout 2 nc -l -p 8080; done")
+    deadline = time.monotonic() + BOUND_S
+    while True:
+        status = curl(name, [f"{https}/v1/markets"])[0]
+        answers.append(("exchange answered 503", status))
+        if status == 503 or time.monotonic() > deadline:
+            break
+        time.sleep(1)
+    docker("exec", name, "sh", "-c", "kill $(cat /data/own.pid)")
     partial = "HTTP/1.1 200 OK\\r\\nContent-Length: 4096\\r\\n\\r\\npartial"
     docker("exec", "-d", name, "sh", "-c", f"echo $$ > /data/reset.pid; while :; do printf '{partial}' | timeout 2 nc -l -p 8080; done")
     deadline = time.monotonic() + BOUND_S
@@ -295,10 +306,16 @@ def probe_checks(name, p):
     statuses = {status for _, status, _ in answers} | {status for _, status in upstream}
     if not REFUSED <= statuses:
         problems.append(f"the probes were answered {sorted(map(str, statuses))}, which do not include every refusal {sorted(REFUSED)}: {answers} {upstream}")
-    if [s for w, s in upstream if w == "upstream down"] != [502, 502]:
-        problems.append(f"the upstream probes were answered {upstream}, not 502 twice while the upstream was down")
-    if ABORTED not in container.stderr or '"status":502' not in container.stderr:
-        problems.append("the front's stderr shows no 502 error entry or no aborted response, so its error log was not exercised")
+    if [s for w, s in upstream if w.startswith("upstream down")] != [502, 502, 502]:
+        problems.append(f"the upstream probes were answered {upstream}, not 502 three times while the upstream was down")
+    if ABORTED not in container.stderr:
+        problems.append("the front's stderr shows no aborted response, so its error log was not exercised")
+    lost = [e for e in entries if e.get("path") == "/v1/markets" and e.get("status") == 502]
+    if not lost or any(e.get("upstream_latency_ms") is not None for e in lost):
+        problems.append(f"no access entry shows /v1/markets answered 502 with upstream_latency_ms null while the upstream was down: {lost}")
+    own = [e for e in entries if e.get("path") == "/v1/markets" and e.get("status") == 503]
+    if not own or not all(isinstance(e.get("upstream_latency_ms"), (int, float)) for e in own):
+        problems.append(f"no access entry shows the exchange's own 503 on /v1/markets with a numeric upstream_latency_ms: {own}")
     check("L.5", "front_log_records_only_route_templates_whatever_the_path", problems)
 
 
