@@ -202,7 +202,7 @@ def host_env_per_phase(hosts):
 
 
 def exchange_state_dir(host, phase):
-    state = sh(host.name, "stat -c '%a %U %F' /opt/fbx/exchange-state", check=False).stdout.split(maxsplit=2)
+    state = sh(host.name, "stat -c '%a %U %F' /opt/fbx/exchange-state", check=False).stdout.split()
     if state != ["700", "fbx", "directory"]:
         return [f"{phase}: /opt/fbx/exchange-state is {state}, not a 700 directory owned by fbx"]
     return []
