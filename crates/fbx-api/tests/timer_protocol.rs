@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use fbx_api::ClockHealth;
 use fbx_api::timer_protocol::{Answer, Commit, Entry, Lapse, Reading, commit, lapse};
-use fbx_api::timers::{Change, Timer, TimerState};
+use fbx_api::timers::{Change, Timer, TimerError, TimerState};
 use fbx_core::AccountId;
 use fbx_journal::{Generation, Position, UtcMicros};
 
@@ -1125,5 +1125,27 @@ fn the_round_9_walk_a_superseded_lapse_answered_under_an_untrusted_clock_never_f
             Event::TaskCall,
             Event::Deliver(0),
         ],
+    );
+}
+
+#[test]
+fn a_change_the_service_found_passed_while_the_store_s_row_still_runs_is_refused_undecided_not_lapsed()
+ {
+    let row = Row {
+        arm: 1,
+        state: 1,
+        deadline: Some(reading(3, true).wall.get()),
+        lapse: None,
+    }
+    .timer();
+    let at = Commit {
+        asked: reading(1, true),
+        locked: reading(1, true),
+        checked: true,
+    };
+    let refused = commit(&row, Change::Arm(TIMEOUT_MS), 1, &at);
+    assert!(
+        matches!(refused, Err(TimerError::Undecided(_))),
+        "a fire the store has not taken may still be superseded, so the change is not told the timer lapsed: {refused:?}"
     );
 }
