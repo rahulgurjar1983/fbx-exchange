@@ -1900,6 +1900,8 @@ def main():
         stale_refresh(run, page)
         stale_session(run, page)
         ctx.close()
+        import outage_browser
+        outage_browser.checks(browser)
         step = failures(run, email, password, secret, step)
         fallback_verification(run)
         unverified_sign_in(run)

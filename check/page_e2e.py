@@ -290,6 +290,19 @@ def invited_page():
             fail(f"the invite browser run exited {rc}")
 
 
+CADDY_LOST = re.compile(r"handle @lost \{.*?header Retry-After (\d+)\s+respond `(\{.*?\})` 502", re.S)
+
+
+def caddy_lost():
+    found = CADDY_LOST.search((ROOT / "deploy" / "front" / "Caddyfile").read_text())
+    if not found:
+        fail("deploy/front/Caddyfile has no handle @lost block answering a JSON 502 with Retry-After")
+    body = json.loads(found.group(2))
+    if body.get("code") != "upstream_lost" or body.get("outcome") != "unknown":
+        fail(f"the Caddyfile's 502 is not upstream_lost with an unknown outcome: {body}")
+    return json.dumps({"body": found.group(2), "retry_after": found.group(1)})
+
+
 def tools():
     for tool in ("docker", "openssl"):
         if shutil.which(tool) is None:
@@ -305,8 +318,29 @@ def privileged_seconds():
 
 
 def main_page(stage=None, only=None):
-    codes = refusal_codes()
     chosen = ["-e", f"FBX_PAGE_ONLY={only}"] if only else []
+    main_stack(["-e", f"FBX_REFUSAL_CODES={json.dumps(refusal_codes())}", "-e", f"FBX_PRIVILEGED_SESSION_S={privileged_seconds()}",
+                *chosen, "-e", f"FBX_PAGE_STAGE={stage or ''}", "page-test"])
+
+
+def main():
+    tools()
+    main_page()
+    invited_page()
+    funds_page()
+    funds = subprocess.run([sys.executable, "-I", str(ROOT / "check" / "page_e2e" / "custody_driver_selftest.py")], timeout=3600)
+    if funds.returncode != 0:
+        fail(f"the funds stack's custody driver self-test exited {funds.returncode}")
+
+
+def outage_page(repeat):
+    if repeat < 1:
+        fail(f"the outage check's repeat must be 1 or more, not {repeat}")
+    main_stack(["-e", f"FBX_OUTAGE_REPEAT={repeat}", "--entrypoint", "python3", "page-test", "-I", "-u", "/test/outage_browser.py"])
+
+
+def main_stack(page_test):
+    lost = caddy_lost()
     project = f"fbx-page-{os.getpid()}"
     with tempfile.TemporaryDirectory() as tmp:
         secrets_dir, fixture = Path(tmp) / "secrets", Path(tmp) / "fixture"
@@ -333,9 +367,8 @@ def main_page(stage=None, only=None):
             if set(json.loads(line)) != {"account", "id", "scope", "secret"}:
                 fail("the key command printed something other than one key line")
             private(fixture / "seller.json", line)
-            r = compose(project, env, "run", "--rm", "--no-deps", "-T", "-e", f"FBX_REFUSAL_CODES={json.dumps(codes)}",
-                        "-e", f"FBX_PRIVILEGED_SESSION_S={privileged_seconds()}", *chosen,
-                        "-e", f"FBX_PAGE_STAGE={stage or ''}", "page-test", check=False, timeout=1800, capture=False)
+            r = compose(project, env, "run", "--rm", "--no-deps", "-T", "-e", f"FBX_CADDY_LOST={lost}", *page_test,
+                        check=False, timeout=1800, capture=False)
             rc = r.returncode
             if rc != 0:
                 logs = compose(project, env, "logs", "--no-color", "--tail", "40", "exchange", "front", check=False).stdout
@@ -346,16 +379,6 @@ def main_page(stage=None, only=None):
             fail(f"the stack was not taken down: {down.stderr[-2000:]}")
         if rc != 0:
             fail(f"the browser run exited {rc}")
-
-
-def main():
-    tools()
-    main_page()
-    invited_page()
-    funds_page()
-    funds = subprocess.run([sys.executable, "-I", str(ROOT / "check" / "page_e2e" / "custody_driver_selftest.py")], timeout=3600)
-    if funds.returncode != 0:
-        fail(f"the funds stack's custody driver self-test exited {funds.returncode}")
 
 
 if __name__ == "__main__":
@@ -373,5 +396,8 @@ if __name__ == "__main__":
     elif len(sys.argv) == 4 and sys.argv[1] == "funds-check":
         tools()
         funds_page(sys.argv[2], int(sys.argv[3]))
+    elif len(sys.argv) == 3 and sys.argv[1] == "outage-check":
+        tools()
+        outage_page(int(sys.argv[2]))
     else:
-        fail("usage: page_e2e.py [order-check | password-check | invite-check | funds-check NAME REPEAT]")
+        fail("usage: page_e2e.py [order-check | password-check | invite-check | funds-check NAME REPEAT | outage-check REPEAT]")

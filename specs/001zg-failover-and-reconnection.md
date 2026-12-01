@@ -399,9 +399,26 @@ non-idempotent write: an order, and a cancel.
      "unknown", and resends each now, on its own `client_id`, with the same terms;
    - drops any `Retry-After` wait taken from a 5xx: a `Retry-After` is the server's estimate of
      how long it is unavailable (D14), and a `serving` answer from the same public name ends that
-     estimate. A 429's `Retry-After` is a rate limit, not an outage, and is always kept.
+     estimate. A 429's `Retry-After` is a rate limit, not an outage, and is always kept: for
+     the reads, and for each pending order whose last resend was answered 429, which the
+     wake-up leaves to its own wait (C10c).
    A cancel is still never resent. So the page's part of the budget is the poll's 2 s plus one
    request, whatever the write's backoff had grown to. C10b tests it end to end.
+6. **Nothing but an answer drops a pending order.** A pending order leaves the page only on 200,
+   a typed 409 or 401. In particular it stays, and is resent on its own `client_id` once the
+   exchange serves, when a write's 403 `aal` starts a second-factor step-up whose session read
+   gets a 5xx (the page shows "the exchange is restarting; you stay signed in" and then returns
+   to trading with the order, C10d), and when a history read answers 409 `off_chain` (the page
+   reads its records again from the recovery point; the order, whose record may have been in
+   the lost tail, is resent on its `client_id`, C10e). A pending order belongs to the account
+   that placed it: when a session read names another account (another tab signed in as
+   someone else on the shared browser session), the page sends none of them and drops them with
+   "order not sent: you are now signed in as a different account" (C10g). The Retry button keeps
+   a 429's wait too: inside it, it says when the order is sent by itself and sends nothing
+   (C10h).
+7. **The second-factor screen keeps the session too.** A 5xx on the settings flow that opens
+   the second-factor screen shows "the exchange is restarting; you stay signed in", as item 1
+   does at load, and returns to that screen by itself; never the sign-in screen (C10f).
 
 **API users, and the future ccxt adapter** (slice 1 writes the guidance in the API reference).
 
@@ -486,6 +503,13 @@ set; it has no pass line and is not a red-green check.
 | C9 | `an_order_whose_answer_is_lost_stays_pending_on_its_id` (page e2e, deterministic: an `FBX_TEST_PAUSE` point after the commit and before the reply; the exchange is killed there; the page keeps the order pending, shows "outcome unknown", and its retry carries the same `client_id`; history then shows exactly one `order_accepted`) | E26: the 502 drops the pending order and the next order draws a new id | 3 |
 | C10 | `the_page_backs_off_on_5xx_and_honours_retry_after` (fixture answers 503 with `Retry-After: 3`; no request within 3 s) | only 429 backs off | 3 |
 | C10b | `a_serving_transition_wakes_a_pending_order` (page e2e: a pending order backed off to 32 s and a second order in flight to a process that never answers; the fixture's `/v1/status` turns `serving`; both orders are resent on their own `client_id`s within 2 s plus one request, by the test's clock; a 429 `Retry-After` is still kept) | the page waits out its backoff (E24) | 3 |
+| C10c | `an_order_answered_429_keeps_its_wait_across_a_serving_transition` (page e2e: a pending order's resend in an outage answered 429 `Retry-After: 10`; `/v1/status` turns `serving` within 2 s; no resend of that order until the 10 s have passed, by the test's clock) | the wake-up resends it at once | 3 |
+| C10a | `an_unknown_order_answered_429_on_its_resend_stays_pending_on_its_id` (page e2e, from review round 1; now also: every resend sent after a 429 arrived comes at least 2 s (its `Retry-After`) after the resend before it; the only earlier one allowed is a resend already sent before that 429 arrived, which the serving wake-up sends again by design) | (already met by the slice's code; a wrong build that resends after 1 s turns it red) | 3 |
+| C10d | `a_step_up_whose_session_read_fails_keeps_the_pending_order` (page e2e: a pending order's resend answered 403 `aal` while `/v1/session` answers 503 `stopped`; the page shows the restarting screen, never sign-in; once serving, the order is accepted on its `client_id`, once in history) | the restart re-boots the page and drops the order | 3 |
+| C10e | `an_off_chain_answer_keeps_the_pending_order` (page e2e: a pending order waiting out a 429 when a history read answers 409 `off_chain`; it is still pending after the page reads from the recovery point, and is then accepted on its `client_id`) | `off_chain` clears pending orders | 3 |
+| C10f | `the_second_factor_screen_keeps_the_session_through_a_restart` (page e2e: an account signed in at AAL1 reloads while the settings flow answers 503 and `/v1/status` says `stopped`; the restarting screen, never sign-in; once serving, the second-factor screen) | a 5xx there shows sign-in | 3 |
+| C10g | `an_account_switch_in_an_outage_sends_no_pending_order` (page e2e: a pending order in an outage; another tab signs out and in as a second account; a step-up restart returns to trading; no order request reaches the exchange, the page says the order was not sent, and the second account's history holds no such order) | the order is sent as the second account | 3 |
+| C10h | `retry_inside_a_429_wait_sends_nothing` (page e2e: an unknown order's resend answered 429 `Retry-After: 10`; a new order's form shows Retry; clicking it sends nothing before the 10 s have passed) | Retry posts at once | 3 |
 | C11 | `a_frozen_writer_is_replaced_within_the_failover_bound` (local stack: SIGSTOP the writer container's process; through Caddy, an order accepted within O1's bound (60 s) of its last renewal; after SIGCONT the old process is fenced and exits) | no same-host standby, no Caddy health check | 4 |
 | C4b | `a_takeover_through_caddy_meets_the_takeover_bound` (local stack, the real binary on 1j's fixture, writer killed; through Caddy, an order accepted within lease + `TAKEOVER_BOUND`, with the warm restore if C4m required it) | no same-host standby behind Caddy | 4 |
 | C12 | `a_wedged_writer_aborts` (test hook stalls the server loop; the process exits within `WATCHDOG_ABORT`) | no watchdog | 4 |
@@ -530,7 +554,7 @@ production rebuild is its own slice. Draft 3's slices 1 and 2 are swapped; its 7
 |---|---|---|---|---|---|
 | 1 | The protocol: `Retry-After` on every 503, `GET /v1/status`, `GET /v1/live`, Caddy's spike and its two error paths, the "not applied" list, API guidance | 0 | B, 2 | C5, C5b, C6, C6b, C7 | 1j slice 2 (`starting`) |
 | 2 | Standby mode: wait for the lease, answer 503 `standby`, fencing at commit, the takeover measured (C4m) | 0 | A, up to 4 | C1-C4, C4m | 1; 1j slices 1-3 (probe, holding router, gates) |
-| 3 | The page: keep the session, true status, backoff, unknown outcomes, the serving wake-up | 0 | B, 2 | C8-C10b | 1 |
+| 3 | The page: keep the session, true status, backoff, unknown outcomes, the serving wake-up | 0 | B, 2 | C8-C10h | 1 |
 | 4 | Same-host standby, Caddy health checks, the watchdog, the liveness self-probe, gapless deploys (W8 changes); the warm restore **first**, if C4m is over `TAKEOVER_BOUND`; then `TAKEOVER_BOUND` set and asserted | 0 | A, up to 4 | C11, C4b, C12-C13 | 1, 2; RAM measured |
 | 5 | Custody (fbx-custody): every address, `standby`, `Retry-After`; certificate names every address | 0 and 1 | A (money), up to 4 | C14 | plan 1zb's custody rollout (PR #229) live first; 4 |
 | 6 | Alarms and snapshots: Route 53 HTTPS health check and its alarm, EC2 recover and reboot alarms, a daily DLM snapshot of the exchange disk, the A record's TTL cut to 60 s | 0 | B, 2 | C15 | 1; AWS writes (owner) |
@@ -553,6 +577,10 @@ client_id on every unknown outcome).
 - A self-probe that counts a valid non-serving state (`paused`, `resuming`, `starting`) as a
   failure.
 - A page that waits out a grown backoff after `/v1/status` says `serving`.
+- A page that resends an order inside its 429's `Retry-After`, or drops a pending order on
+  anything but 200, a typed 409 or 401 (a step-up, `off_chain`), or shows sign-in on a 5xx.
+- A page that sends a pending order after a session read names another account, or whose
+  Retry button posts inside a 429's wait.
 - An `AssociateAddress` loop that calls every few seconds whatever the association is.
 - A rebuild that writes into a non-empty journal, or `fbx-recover-at` used as a recovery tool.
 - A timing check that measures inside the process instead of through the public address.

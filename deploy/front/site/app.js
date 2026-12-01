@@ -52,12 +52,25 @@
     stopped: "the exchange is not answering; try again shortly",
     unavailable: "the exchange is not answering; try again shortly",
   };
+  const RESTARTING = "the exchange is restarting; you stay signed in";
+  const OUTAGE_WORDS = {
+    serving: "a part of the exchange is not answering",
+    starting: "the exchange is starting; you stay signed in",
+    standby: "the exchange is switching to its standby; you stay signed in",
+    resuming: "the exchange is catching up",
+    paused: "trading paused: records unavailable",
+    stopped: RESTARTING,
+    unreachable: RESTARTING,
+  };
 
   const FUNDS_ASSET = "BTC";
   const FUNDS_NETWORK = "bitcoin-testnet4";
   const FUNDS_POLL_MS = 5000;
   const FUNDS_BACKOFF_MS = 60000;
   const READ_BACKOFF_MS = 60000;
+  const STATUS_PATH = "/v1/status";
+  const STATUS_POLL_MS = 2000;
+  const RETRY_FIRST_MS = 1000;
   const FUNDS_STALE_MS = 30000;
   const ADDRESS_WAIT_MS = 120000;
   const COPIED_MS = 2000;
@@ -158,6 +171,10 @@
       writing: false,
       leaving: false,
       funds: null,
+      outage: null,
+      flight: new AbortController(),
+      backoff: 0,
+      rateUntil: 0,
     };
   }
 
@@ -443,12 +460,16 @@
   const size = (lots) => point((BigInt(lots) * 10000n).toString(), 8);
 
   const dropped = () => new Promise(() => {});
+  const SUPERSEDED = new Error("superseded");
 
   async function request(method, path, body, headers, leave) {
     const mine = s;
     const live = () => s === mine && s.leaving === (leave || false);
     if (!live()) return dropped();
-    const init = { method, credentials: "same-origin", cache: "no-store", redirect: "error", signal: AbortSignal.timeout(15000), headers: { Accept: "application/json", ...(headers || {}) } };
+    const own = path === STATUS_PATH;
+    const flight = mine.flight.signal;
+    const signal = own ? AbortSignal.timeout(STATUS_POLL_MS) : AbortSignal.any([AbortSignal.timeout(15000), flight]);
+    const init = { method, credentials: "same-origin", cache: "no-store", redirect: "error", signal, headers: { Accept: "application/json", ...(headers || {}) } };
     if (body !== undefined) {
       init.headers["Content-Type"] = "application/json";
       init.body = JSON.stringify(body);
@@ -460,6 +481,7 @@
       text = await r.text();
     } catch (e) {
       if (!live()) return dropped();
+      if (!own && flight.aborted) throw SUPERSEDED;
       throw e;
     }
     if (!live()) return dropped();
@@ -469,7 +491,117 @@
     } catch (e) {
       data = null;
     }
-    return { status: r.status, data };
+    const wait = r.headers.get("Retry-After");
+    return { status: r.status, data, retryAfter: /^\d+$/.test(wait || "") ? Number(wait) : null };
+  }
+
+  function waitAfter(r, holder) {
+    if (r && r.retryAfter !== null && r.retryAfter !== undefined) return Math.max(RETRY_FIRST_MS, r.retryAfter * 1000);
+    holder.backoff = holder.backoff ? Math.min(READ_BACKOFF_MS, holder.backoff * 2) : RETRY_FIRST_MS;
+    return holder.backoff + Math.floor(Math.random() * holder.backoff / 4);
+  }
+
+  function stateOf(r) {
+    if (r && r.status === 200 && r.data && r.data.state === "serving") return "serving";
+    if (r && r.status !== 200 && r.data && Object.hasOwn(OUTAGE_WORDS, r.data.state) && r.data.state !== "serving") return r.data.state;
+    return "unreachable";
+  }
+
+  async function statusOf() {
+    try {
+      return await request("GET", STATUS_PATH);
+    } catch (e) {
+      return null;
+    }
+  }
+
+  const unknownOutcome = (r) => r === null || (r.status >= 500 && !(r.data && r.data.outcome === "not_applied"));
+
+  function showOutage(mine) {
+    if (s !== mine || !mine.outage) return;
+    const words = mine.outage.seen === null ? RESTARTING : OUTAGE_WORDS[mine.outage.seen];
+    connection.textContent = `temporarily unavailable: ${words}; retrying by itself`;
+  }
+
+  function outage(r, status, resume) {
+    const mine = s;
+    if (mine.leaving) return;
+    const o = mine.outage || (mine.outage = { seen: null, until: 0, timer: null, polling: false, resume: null });
+    o.until = Math.max(o.until, performance.now() + waitAfter(r, mine));
+    if (resume) o.resume = resume;
+    if (status !== undefined) {
+      if (!observe(mine, status)) armPoll(mine, status);
+      return;
+    }
+    showOutage(mine);
+    if (o.timer === null && !o.polling) pollStatus(mine);
+  }
+
+  function armPoll(mine, r) {
+    const o = mine.outage;
+    if (!o || o.polling) return;
+    if (o.timer) clearTimeout(o.timer);
+    let wait = STATUS_POLL_MS;
+    if (r && r.retryAfter !== null && r.retryAfter !== undefined) wait = Math.min(wait, r.retryAfter * 1000);
+    if (o.seen === "serving") wait = Math.min(wait, Math.max(0, o.until - performance.now()));
+    o.timer = setTimeout(() => pollStatus(mine), wait);
+  }
+
+  async function pollStatus(mine) {
+    const o = mine.outage;
+    if (s !== mine || !o) return;
+    o.timer = null;
+    o.polling = true;
+    let r = null;
+    try {
+      r = await statusOf();
+    } finally {
+      o.polling = false;
+    }
+    if (s !== mine || mine.outage !== o) return;
+    if (!observe(mine, r)) armPoll(mine, r);
+  }
+
+  function observe(mine, r) {
+    const o = mine.outage;
+    const state = stateOf(r);
+    const changed = o.seen !== null && o.seen !== state;
+    o.seen = state;
+    if (changed) {
+      mine.flight.abort();
+      mine.flight = new AbortController();
+    }
+    if (state === "serving" && (changed || performance.now() >= o.until)) {
+      resume(mine, changed);
+      return true;
+    }
+    showOutage(mine);
+    return false;
+  }
+
+  function resume(mine, changed) {
+    const o = mine.outage;
+    mine.outage = null;
+    if (o.timer) clearTimeout(o.timer);
+    connection.textContent = "";
+    if (o.resume) return Promise.resolve(o.resume()).then(() => changed && wake(mine));
+    if (changed) wake(mine);
+    readSoon(mine);
+  }
+
+  function wake(mine) {
+    if (s !== mine || mine.outage) return;
+    const now = performance.now();
+    for (const [id, p] of mine.pending) if (p.rateUntil <= now) sendPlace(id);
+  }
+
+  function readSoon(mine) {
+    const wait = Math.max(0, mine.rateUntil - performance.now());
+    const read = new Promise((done) => setTimeout(() => {
+      if (s === mine) refresh().then(done, done);
+      else done();
+    }, wait));
+    return wait ? undefined : read;
   }
 
   const kratos = (method, path, body, leave) => request(method, `/auth${path}`, body, undefined, leave);
@@ -556,10 +688,9 @@
     try {
       w = await kratos("GET", "/sessions/whoami");
     } catch (e) {
-      showSignIn();
-      unreachable();
-      return;
+      return restarting(null);
     }
+    if (w.status >= 500) return restarting(w);
     if (w.status === 200 && w.data && w.data.authenticator_assurance_level === "aal2") {
       await enterTrading();
     } else if (w.status === 200) {
@@ -569,6 +700,12 @@
     } else {
       showSignIn();
     }
+  }
+
+  function restarting(r, again = boot) {
+    stop();
+    screen("Temporarily unavailable", el("p", { text: RESTARTING }));
+    outage(r, undefined, again);
   }
 
   function showSignUp() {
@@ -696,7 +833,13 @@
   }
 
   async function stepUp() {
-    const w = await kratos("GET", "/sessions/whoami");
+    let w;
+    try {
+      w = await kratos("GET", "/sessions/whoami");
+    } catch (e) {
+      return outage(null);
+    }
+    if (w.status >= 500) return outage(w);
     if (w.status === 403 && w.data && w.data.code === "aal" && uuid(w.data.flow)) return showTotpLogin(w.data.flow);
     if (w.status === 200 && w.data.authenticator_assurance_level === "aal2") return enterTrading();
     sessionEnded();
@@ -744,6 +887,7 @@
       return unreachable();
     }
     if (flow.status === 403 && flow.data && flow.data.code === "aal" && uuid(flow.data.flow)) return showTotpLogin(flow.data.flow);
+    if (flow.status >= 500) return restarting(flow);
     if (flow.status !== 200 || !uuid(flow.data && flow.data.id)) {
       showSignIn();
       return unreachable();
@@ -823,6 +967,10 @@
         sessionEnded();
         return false;
       }
+      if (r.status >= 500) {
+        restarting(r, enterTrading);
+        return false;
+      }
       say(errorText(r));
       return false;
     }
@@ -834,6 +982,7 @@
     try {
       if (!(await readSession())) return;
       const m = await startRead("/v1/markets");
+      if (m.status >= 500) return restarting(m, enterTrading);
       if (m.status !== 200) return say(errorText(m));
       s.market = m.data;
       s.marketGood = true;
@@ -841,7 +990,7 @@
       s.sealMs = Number(m.data.seal_interval_ms) || 1000;
       s.interval = Math.max(1000, s.sealMs);
     } catch (e) {
-      return unreachable();
+      return restarting(null, enterTrading);
     }
     s.cursor = s.opened;
     renderTrading();
@@ -897,6 +1046,7 @@
         field("Size", "size", "text", { inputmode: "decimal", autocomplete: "off", on: { input: edited } }),
         el("p", {}, el("label", { for: "tif", text: "Time in force" }), tifSelect),
         el("button", { type: "submit", text: "Place order" })),
+      el("p", { id: "pending-order", "aria-label": "Pending order" }),
       el("div", { id: "prices" },
         el("p", { id: "p-reference", "aria-label": "Reference" }),
         el("p", { id: "p-accepted", "aria-label": "Accepted now" }),
@@ -986,7 +1136,7 @@
   }
 
   async function refresh(started) {
-    if (s.polling || !s.cursor) return;
+    if (s.polling || !s.cursor || s.outage) return;
     const mine = s;
     mine.polling = true;
     try {
@@ -1024,11 +1174,12 @@
         if (h !== "done") return;
         resolvePending();
         connection.textContent = "";
+        s.backoff = 0;
         s.interval = Math.max(1000, Number(s.market.seal_interval_ms) || 1000);
         return;
       }
     } catch (e) {
-      if (s === mine) connection.textContent = "the exchange is not answering; retrying";
+      if (s === mine && e !== SUPERSEDED) outage(null);
     } finally {
       mine.polling = false;
     }
@@ -1109,6 +1260,10 @@
     const mine = s;
     const f = mine.funds;
     if (!f || f.polling) return;
+    if (mine.outage && mine.outage.seen !== null && mine.outage.seen !== "serving") {
+      f.timer = setTimeout(pollFunds, f.interval);
+      return;
+    }
     f.polling = true;
     let good = false;
     try {
@@ -1949,8 +2104,11 @@
     } else if (r.status === 403 && r.data && r.data.code === "aal") {
       stepUp();
     } else if (r.status === 429) {
-      s.interval = backOff(s.interval);
+      s.interval = Math.max(backOff(s.interval), (r.retryAfter || 0) * 1000);
+      s.rateUntil = performance.now() + s.interval;
       connection.textContent = "too many requests; reading less often";
+    } else if (r.status >= 500) {
+      outage(r);
     } else {
       connection.textContent = errorText(r);
     }
@@ -1978,7 +2136,6 @@
         s.entries.clear();
         s.known.clear();
         s.byClient.clear();
-        s.pending.clear();
         renderHistory();
         if (!(await readSession())) return "failed";
         s.cursor = s.opened;
@@ -2057,14 +2214,31 @@
     for (const [id, p] of s.pending) {
       const e = s.byClient.get(id);
       if (!e) continue;
+      if (p.timer) clearTimeout(p.timer);
       s.pending.delete(id);
-      if (p.unknown) say(`order found: ${outcomeOf(e)}`);
+      if (p.unknown || p.auto) say(`order found: ${outcomeOf(e)}`);
     }
+    renderPending();
+  }
+
+  function renderPending() {
+    const line = document.getElementById("pending-order");
+    if (!line) return;
+    const waiting = [...s.pending.values()].find((p) => p.unknown || p.auto);
+    if (!waiting) {
+      line.textContent = "";
+      return;
+    }
+    const o = waiting.order;
+    const what = `${o.side} ${size(o.lots)} BTC at ${price(o.price)} USDT, ${o.tif.toUpperCase()}, order number ${o.client_id}`;
+    const known = waiting.unknown ? "outcome unknown" : "not placed yet";
+    const next = waiting.auto ? "it is sent again on the same order number by itself" : "Retry sends it again on the same order number";
+    line.textContent = `Order not confirmed yet: ${what}; ${known}; ${next}.`;
   }
 
   function errorText(r) {
     const code = r.data && r.data.code;
-    if (r.status === 503) return UNAVAILABLE[code] || UNAVAILABLE.unavailable;
+    if (r.status >= 500) return UNAVAILABLE[code] || UNAVAILABLE.unavailable;
     if (r.status === 409) return refusals.order(code);
     if (r.status === 429) return "too many requests; wait a moment";
     if (r.status === 401) return "your session ended; sign in again";
@@ -2084,7 +2258,7 @@
   async function placeFromForm() {
     s.warned = false;
     const unknown = [...s.pending].find(([, p]) => p.unknown);
-    if (unknown) return sayWith("an earlier order's outcome is still unknown: retry it, or wait until it is found", "Retry", () => once(() => sendPlace(unknown[0])));
+    if (unknown) return sayWith("an earlier order's outcome is still unknown: retry it, or wait until it is found", "Retry", () => once(() => retry(unknown[0])));
     if (s.pending.size) return say("wait for your last order's answer");
     const f = formOrder();
     if (f.refusal) return say(f.refusal);
@@ -2123,26 +2297,82 @@
     const id = drawId();
     if (id === null) return say("no free order id could be drawn; try again");
     const order = { client_id: id, ...fields };
-    s.pending.set(id, { order, unknown: false });
+    s.pending.set(id, { order, account: s.account, unknown: false, auto: false, attempt: 0, timer: null, backoff: 0, rateUntil: 0 });
     await sendPlace(id);
   }
 
-  async function sendPlace(id) {
+  function retry(id) {
     const p = s.pending.get(id);
+    const wait = p ? p.rateUntil - performance.now() : 0;
+    if (wait > 0) return say(`too many requests: the order not confirmed yet is sent again on the same order number by itself in ${seconds(Math.ceil(wait / 1000) * 1000)}`);
+    return sendPlace(id);
+  }
+
+  async function sendPlace(id) {
+    const mine = s;
+    const p = mine.pending.get(id);
     if (!p) return;
+    if (p.timer) clearTimeout(p.timer);
+    p.timer = null;
+    if (p.account !== mine.account) {
+      mine.pending.delete(id);
+      renderPending();
+      return say("order not sent: you are now signed in as a different account");
+    }
+    p.attempt += 1;
+    const attempt = p.attempt;
+    const current = () => s === mine && mine.pending.get(id) === p && p.attempt === attempt;
     const r = await guarded("POST", "/v1/orders", p.order);
-    if (r === null) {
-      p.unknown = true;
-      say("outcome unknown: reading your orders and history");
-      await refresh();
-      if (s.pending.has(id)) sayWith("outcome unknown: your order may or may not be placed", "Retry", () => once(() => sendPlace(id)));
+    if (!current()) return;
+    if (r !== null && r.status < 500 && p.unknown && r.status !== 200 && r.status !== 409 && r.status !== 401) {
+      renderPending();
+      if (r.status === 429) {
+        const wait = waitAfter(r, p);
+        p.rateUntil = performance.now() + wait;
+        p.timer = setTimeout(() => sendPlace(id), wait);
+        say("too many requests: the order not confirmed yet is sent again on the same order number by itself");
+        return;
+      }
+      afterWriteError(r);
+      if (mine.pending.has(id)) sayWith("outcome unknown: your order may or may not be placed", "Retry", () => once(() => retry(id)));
       return;
     }
-    s.pending.delete(id);
-    if (r.status === 200 && r.data.reply === "accepted") say(`accepted as order ${r.data.order}`);
-    else if (r.status === 409) say(`rejected: ${await orderRefusal(r.data && r.data.code, p.order)}`);
-    else return afterWriteError(r);
-    await refresh();
+    if (r !== null && r.status < 500) {
+      mine.pending.delete(id);
+      renderPending();
+      if (r.status === 200 && r.data.reply === "accepted") say(`accepted as order ${r.data.order}`);
+      else if (r.status === 409) say(`rejected: ${await orderRefusal(r.data && r.data.code, p.order)}`);
+      else return afterWriteError(r);
+      await readSoon(mine);
+      return;
+    }
+    p.unknown = p.unknown || unknownOutcome(r);
+    const status = await statusOf();
+    if (!current()) return;
+    if (stateOf(status) === "serving" && !p.unknown && !p.auto) {
+      mine.pending.delete(id);
+      renderPending();
+      return afterWriteError(r);
+    }
+    if (stateOf(status) === "serving" && !mine.outage && !p.auto) {
+      renderPending();
+      say("outcome unknown: reading your orders and history");
+      await refresh();
+      if (mine.pending.has(id)) sayWith("outcome unknown: your order may or may not be placed", "Retry", () => once(() => retry(id)));
+      return;
+    }
+    p.auto = true;
+    p.timer = setTimeout(() => sendPlace(id), waitAfter(r, p));
+    renderPending();
+    const known = p.unknown ? "outcome unknown" : "not placed yet";
+    if (stateOf(status) === "serving") {
+      say(`order not confirmed yet: ${known}; the page reads your history and sends it again on the same order number by itself`);
+      if (!mine.outage) return readSoon(mine);
+      if (!observe(mine, status)) armPoll(mine, status);
+      return;
+    }
+    say(`order not confirmed yet: ${known}; the exchange is not serving, so the page sends it again on the same order number by itself`);
+    outage(r, status);
   }
 
   async function guarded(method, path, body) {
@@ -2282,8 +2512,9 @@
 
   async function cancel(order) {
     const r = await guarded("DELETE", `/v1/orders/${order}`);
-    if (r === null) {
+    if (unknownOutcome(r)) {
       say("outcome unknown: reading your orders; the cancel is not sent again");
+      if (r !== null) outage(r);
       return refresh();
     }
     if (r.status === 200 && r.data.reply === "queued") say("cancel queued: it applies after this batch's outcome, unless the outcome fills the order");
@@ -2295,8 +2526,9 @@
 
   async function cancelAll() {
     const r = await guarded("DELETE", "/v1/orders");
-    if (r === null) {
+    if (unknownOutcome(r)) {
       say("outcome unknown: reading your orders; cancel all is not sent again");
+      if (r !== null) outage(r);
       return refresh();
     }
     if (r.status === 200) say(`${(r.data.cancelled || []).length} cancelled, ${(r.data.queued || []).length} queued until the batch outcome`);
@@ -2306,8 +2538,9 @@
 
   async function faucet() {
     const r = await guarded("POST", "/v1/faucet");
-    if (r === null) {
+    if (unknownOutcome(r)) {
       say("outcome unknown: reading your balance");
+      if (r !== null) outage(r);
       return refresh();
     }
     if (r.status === 200) say("faucet claimed");
