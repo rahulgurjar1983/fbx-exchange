@@ -2963,6 +2963,8 @@ async fn a_place_or_modify_at_a_reading_past_its_deadline_is_refused_held_with_n
         1,
         "the first step cancels, and only once"
     );
+    r.advance(fbx_budget::ARCHIVE_EVERY * 2).await;
+    assert_eq!(cancel_alls(&r.bodies().await), 1, "still once");
     let notes: Vec<Lapsed> = r
         .service
         .take_lapsed()
