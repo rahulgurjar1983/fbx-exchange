@@ -514,6 +514,7 @@ def account_switch(t):
 
 def password_change_elsewhere(t):
     ctx, page = t.run.context()
+    ctx.add_init_script(WATCH_SIGN_IN)
     page.goto("/")
     b.heading(page, "Sign in")
     email, password, secret, step = b.next_account(page)
@@ -522,6 +523,7 @@ def password_change_elsewhere(t):
     u = types.SimpleNamespace(run=t.run, ctx=ctx, page=page, stand=Stand(page), opened=b.session(page)["opened"])
     stand = u.stand
     start = pending_in_outage(u, "84000.00")
+    page.evaluate("sessionStorage.removeItem('__watchSignIn')")
     client_id = order_bodies(u, start)[0]["client_id"]
     other_ctx, other = t.run.context()
     other.goto("/")
