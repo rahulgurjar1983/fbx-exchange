@@ -512,6 +512,49 @@ def account_switch(t):
     ctx.close()
 
 
+def password_change_elsewhere(t):
+    ctx, page = t.run.context()
+    page.goto("/")
+    b.heading(page, "Sign in")
+    email, password, secret, step = b.next_account(page)
+    b.write(page, page.get_by_role("button", name="Claim faucet"))
+    expect(page.get_by_label("USDT available")).to_have_text("10000.000000")
+    u = types.SimpleNamespace(run=t.run, ctx=ctx, page=page, stand=Stand(page), opened=b.session(page)["opened"])
+    stand = u.stand
+    start = pending_in_outage(u, "84000.00")
+    client_id = order_bodies(u, start)[0]["client_id"]
+    other_ctx, other = t.run.context()
+    other.goto("/")
+    b.sign_in(other, email, password)
+    step = b.second_factor(other, secret, step)
+    b.open_password_change(other)
+    new = secrets.token_urlsafe(18)
+    b.password_form(other, new, new)
+    b.heading(other, "Trading")
+    expect(b.status_line(other)).to_have_text(b.PASSWORD_DONE)
+    other_ctx.close()
+    changed = time.monotonic()
+    stand.clear()
+    b.heading(page, "Sign in")
+    expect(b.status_line(page)).to_have_text("your session ended; sign in again")
+    signed_out = time.monotonic()
+    b.sign_in(page, email, new)
+    b.second_factor(page, secret, step)
+    back = time.monotonic()
+    wait_for(page, "two balance reads after signing in again", lambda: len(entries(stand, "GET", "/v1/balance", back)) >= 2)
+    expect(pending_line(page)).to_have_text("")
+    answered = [e for e in stand.answered if e[1] == "POST" and e[2] == "/v1/orders" and e[0] >= changed]
+    if any(e[3] != 401 for e in answered):
+        b.fail(f"after the password change elsewhere a pending order post was answered other than 401: {answered}")
+    sent = [e for e in stand.since(signed_out) if e[1] == "POST" and e[2] == "/v1/orders"]
+    if sent:
+        b.fail(f"after the page showed Sign in, the ended session's pending order was sent: {sent}")
+    placed = [e for e in b.history(page, u.opened) if e["kind"] in ("order_accepted", "order_rejected") and e["body"].get("client_id") == client_id]
+    if placed:
+        b.fail(f"the pending order {client_id} of the session the password change ended is in the history: {placed}")
+    ctx.close()
+
+
 def second_factor_restart(t):
     ctx, page = t.run.context()
     ctx.add_init_script(WATCH_SIGN_IN)
@@ -723,6 +766,8 @@ def checks(browser, repeat=1):
     b.passed("the_second_factor_screen_keeps_the_session_through_a_restart")
     account_switch(t)
     b.passed("an_account_switch_in_an_outage_sends_no_pending_order")
+    password_change_elsewhere(t)
+    b.passed("a_password_change_elsewhere_ends_the_session_and_its_pending_order_is_never_placed")
     ctx.close()
 
 

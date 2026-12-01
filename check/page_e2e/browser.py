@@ -916,10 +916,12 @@ def next_account(page):
     sign_in(page, email, password)
     heading(page, "Second factor")
     secret = page.get_by_label("Authenticator secret").inner_text().strip()
-    page.get_by_label("Code").fill(totp(secret, step_after(0)))
+    step = step_after(0)
+    page.get_by_label("Code").fill(totp(secret, step))
     page.get_by_role("button", name="Enrol").click()
     heading(page, "Trading")
     expect(history_items(page, "Account opened")).to_have_count(1)
+    return email, password, secret, step
 
 
 PASSWORD_CHANGED = "your password is changed"
