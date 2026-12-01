@@ -25,7 +25,7 @@ WATCH_SIGN_IN = """
 (() => {
   const look = () => {
     for (const h of document.querySelectorAll("h2")) {
-      if (h.textContent === "Sign in") sessionStorage.setItem("__signInShown", "1");
+      if (h.textContent === "Sign in" && !sessionStorage.getItem("__signInShown")) sessionStorage.setItem("__signInShown", String(Date.now()));
     }
   };
   window.__watchSignIn = () => {
@@ -512,7 +512,15 @@ def account_switch(t):
     ctx.close()
 
 
-def password_change_elsewhere(t):
+def passed_through(route):
+    route.continue_()
+
+
+def csrf_refused(route):
+    route.fulfill(status=403, headers={"Cache-Control": "no-store"}, json={"code": "csrf", "message": "stand-in csrf"})
+
+
+def password_change_elsewhere(t, csrf):
     ctx, page = t.run.context()
     ctx.add_init_script(WATCH_SIGN_IN)
     page.goto("/")
@@ -522,8 +530,7 @@ def password_change_elsewhere(t):
     expect(page.get_by_label("USDT available")).to_have_text("10000.000000")
     u = types.SimpleNamespace(run=t.run, ctx=ctx, page=page, stand=Stand(page), opened=b.session(page)["opened"])
     stand = u.stand
-    start = pending_in_outage(u, "84000.00")
-    page.evaluate("sessionStorage.removeItem('__watchSignIn')")
+    start = pending_in_outage(u, "84000.00" if csrf else "84500.00")
     client_id = order_bodies(u, start)[0]["client_id"]
     other_ctx, other = t.run.context()
     other.goto("/")
@@ -535,26 +542,46 @@ def password_change_elsewhere(t):
     b.heading(other, "Trading")
     expect(b.status_line(other)).to_have_text(b.PASSWORD_DONE)
     other_ctx.close()
-    changed = time.monotonic()
-    stand.clear()
+    cleared = time.monotonic()
+    if csrf:
+        stand.rules = [(status_path, passed_through), (order_posts, csrf_refused),
+                       (lambda m, p: m == "GET" and p == "/v1/session", passed_through), (anything, lost(stand))]
+    else:
+        stand.clear()
     b.heading(page, "Sign in")
     expect(b.status_line(page)).to_have_text("your session ended; sign in again")
-    signed_out = time.monotonic()
+    shown = page.evaluate("sessionStorage.getItem('__signInShown')")
+    if not shown:
+        b.fail("the Sign in screen showed without the page's own stamp")
+    signed_out = time.monotonic() - (time.time() - int(shown) / 1000)
+    page.evaluate("sessionStorage.removeItem('__watchSignIn')")
+    stand.clear()
     b.sign_in(page, email, new)
     b.second_factor(page, secret, step)
     back = time.monotonic()
     wait_for(page, "two balance reads after signing in again", lambda: len(entries(stand, "GET", "/v1/balance", back)) >= 2)
     expect(pending_line(page)).to_have_text("")
-    answered = [e for e in stand.answered if e[1] == "POST" and e[2] == "/v1/orders" and e[0] >= changed]
-    if any(e[3] != 401 for e in answered):
-        b.fail(f"after the password change elsewhere a pending order post was answered other than 401: {answered}")
-    sent = [e for e in stand.since(signed_out) if e[1] == "POST" and e[2] == "/v1/orders"]
-    if sent:
-        b.fail(f"after the page showed Sign in, the ended session's pending order was sent: {sent}")
+    posts = [e for e in stand.since(cleared) if e[1] == "POST" and e[2] == "/v1/orders" and e[0] < signed_out]
+    answers = [e[3] for e in stand.answered if e[1] == "POST" and e[2] == "/v1/orders" and e[0] >= cleared]
+    after = [e for e in stand.since(signed_out) if e[1] == "POST" and e[2] == "/v1/orders"]
+    if after:
+        b.fail(f"after the page showed Sign in, the ended session's pending order was sent: {after}")
+    if csrf:
+        refreshes = [e[3] for e in stand.answered if e[1] == "GET" and e[2] == "/v1/session" and e[0] >= cleared]
+        if [e[3] for e in posts] != ["csrf_refused"] or 401 not in refreshes:
+            b.fail(f"the order post answered 403 csrf was not followed by one session read answered 401 and Sign in: posts {posts}, session reads {refreshes}")
+        case = "one order post answered 403 csrf, its session read answered 401, then Sign in and nothing more"
+    elif posts:
+        if len(answers) != len(posts) or any(status != 401 for status in answers):
+            b.fail(f"order posts after the change were answered {answers}, not 401 each: {posts}")
+        case = f"{len(posts)} order post(s) after the change, each answered 401"
+    else:
+        case = "no order post after the change; a read's 401 ended the session first"
     placed = [e for e in b.history(page, u.opened) if e["kind"] in ("order_accepted", "order_rejected") and e["body"].get("client_id") == client_id]
     if placed:
         b.fail(f"the pending order {client_id} of the session the password change ended is in the history: {placed}")
     ctx.close()
+    return case
 
 
 def second_factor_restart(t):
@@ -768,8 +795,10 @@ def checks(browser, repeat=1):
     b.passed("the_second_factor_screen_keeps_the_session_through_a_restart")
     account_switch(t)
     b.passed("an_account_switch_in_an_outage_sends_no_pending_order")
-    password_change_elsewhere(t)
-    b.passed("a_password_change_elsewhere_ends_the_session_and_its_pending_order_is_never_placed")
+    case = password_change_elsewhere(t, False)
+    b.passed(f"a_password_change_elsewhere_ends_the_session_and_the_page_sends_its_pending_order_no_more ({case})")
+    case = password_change_elsewhere(t, True)
+    b.passed(f"a_csrf_refresh_answered_401_ends_the_session_and_sends_the_pending_order_no_more ({case})")
     ctx.close()
 
 
