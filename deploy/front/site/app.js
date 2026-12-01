@@ -1095,6 +1095,13 @@
     }
   }
 
+  async function enterAfterChange() {
+    await enterTrading();
+    if (s.outage && s.outage.resume === enterTrading) s.outage.resume = enterAfterChange;
+    const failed = statusLine.textContent || (s.outage ? RESTARTING : "");
+    say(failed ? PASSWORD_CHANGED_BUT + failed : PASSWORD_CHANGED);
+  }
+
   async function changePassword() {
     showAlert([]);
     say("");
@@ -1117,10 +1124,7 @@
       }
       if (r.status === 200 && r.data && r.data.state === "success") {
         clearPasswords();
-        await enterTrading();
-        const failed = statusLine.textContent;
-        say(failed ? PASSWORD_CHANGED_BUT + failed : PASSWORD_CHANGED);
-        return;
+        return enterAfterChange();
       }
       if (r.status === 400 && r.data && r.data.ui) return showAlert(messages(r.data));
       if (r.status === 401) return sessionEnded();
