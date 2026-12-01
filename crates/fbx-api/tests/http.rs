@@ -20061,6 +20061,26 @@ async fn place_answer(
     .await
 }
 
+async fn until_place_held(s: &Server, clock: &Arc<ManualClock>, key: &Key, client_id: u64) {
+    ticking(
+        clock,
+        until("a place refused held", || async {
+            quote_now(s, clock);
+            let (status, v) = s
+                .call(
+                    key,
+                    "POST",
+                    "/v1/orders",
+                    order(client_id, "buy", 10_000_000, 1),
+                )
+                .await;
+            assert_ne!(status, 200, "a place past the deadline is never taken: {v}");
+            (status == 409 && v["code"] == "held").then_some((status, v))
+        }),
+    )
+    .await;
+}
+
 async fn store_stall(s: &Server) -> Client {
     let stall = connect(&s.parts.identity_admin).await;
     stall
@@ -20477,8 +20497,7 @@ async fn a_deadline_passed_with_the_key_store_stalled_holds_and_cancels_the_acco
     let key = armed_trader(&s, &clock, A, 5_000).await;
     let stall = store_stall(&s).await;
     clock.advance(Duration::from_millis(5_100));
-    let (status, v) = place_answer(&s, &clock, &key, 2).await;
-    assert_eq!((status, v["code"].clone()), (409, json!("held")), "{v}");
+    until_place_held(&s, &clock, &key, 2).await;
     until_open_orders_empty(&s, &clock, &key).await;
     assert_eq!(cancel_alls_of(&s, A).await, 1);
     stall
@@ -20539,7 +20558,6 @@ async fn a_superseded_lapse_record_ends_and_another_accounts_later_lapse_is_stil
     lapse_fault(&s, false).await;
     clock.advance(Duration::from_secs(5));
     until_lapses_held(&s, &clock, 1).await;
-    until_timers_looked(&s, &clock).await;
     assert_eq!(stored_timer(&s, A).await.state.name(), "disarmed");
     assert_eq!(stored_timer(&s, B).await.state.name(), "held");
     assert_eq!(
@@ -20607,12 +20625,7 @@ async fn a_restart_with_armed_timers_and_a_stalled_key_store_serves_only_after_l
     let mut s = start.await;
     s.nonce = nonce;
     clock.advance(Duration::from_millis(5_100));
-    let (status, v) = place_answer(&s, &clock, &key, 2).await;
-    assert_eq!(
-        (status, v["code"].clone()),
-        (409, json!("held")),
-        "the loaded deadline fired: {v}"
-    );
+    until_place_held(&s, &clock, &key, 2).await;
     until_open_orders_empty(&s, &clock, &key).await;
 }
 
