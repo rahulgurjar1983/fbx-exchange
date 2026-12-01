@@ -1542,8 +1542,13 @@ async fn released_by(db: JournalDb, deadline: tokio::time::Instant) -> Result<()
     .await
 }
 
-/// After the take, opens the API journal and key store connections, installs the key store's
-/// schema and asks the archive checks again, each in the time left before `deadline` (plan 1zg
+/// The key store's two connections after the take: the keys', with its schema installed, and
+/// the cancel-after timers' (plan 1zl section 7.1).
+type KeyStore = (tokio_postgres::Client, tokio_postgres::Client);
+
+/// After the take, opens the API journal connection and the key store's two (the keys' and the
+/// cancel-after timers', plan 1zl section 7.1), installs the key store's schema and asks the
+/// archive checks again, each in the time left before `deadline` (plan 1zg
 /// section 5.1). Either step late ends the start as late, an archive refusal included, so no
 /// release is sent after the deadline; a refusal with both steps ended in time releases the
 /// lease in the time left.
@@ -1552,14 +1557,15 @@ async fn opened_after_the_take(
     pilot: Option<&PilotBuckets>,
     (db, deadline): (JournalDb, tokio::time::Instant),
     watched: &mut tokio::task::JoinSet<String>,
-) -> Result<(JournalDb, tokio_postgres::Client, tokio_postgres::Client), StartEnded> {
+) -> Result<(JournalDb, tokio_postgres::Client, KeyStore), StartEnded> {
     let (opened, archive) = tokio::join!(
         by(deadline, "FBX_JOURNAL_URL and FBX_KEYS_URL", async {
             #[cfg(feature = "test-util")]
             pause_for_test("take_connect").await?;
             let api_journal = connect(&s.journal_url, "FBX_JOURNAL_URL", watched).await?;
             let keys_db = key_store(&s.keys_url, watched).await?;
-            Ok::<_, String>((api_journal, keys_db))
+            let timers_db = connect(&s.keys_url, "FBX_KEYS_URL", watched).await?;
+            Ok::<_, String>((api_journal, (keys_db, timers_db)))
         }),
         by(deadline, "the archive checks", check_archive(s, pilot))
     );
@@ -1577,8 +1583,8 @@ async fn opened_after_the_take(
             Err(StartEnded::Failed(format!("after the take: {why}")))
         }
         (Ok(()), opened) => {
-            let (api_journal, keys_db) = opened?;
-            Ok((db, api_journal, keys_db))
+            let (api_journal, key_store) = opened?;
+            Ok((db, api_journal, key_store))
         }
     }
 }
@@ -1679,7 +1685,6 @@ async fn run() -> Result<ExitCode, String> {
     if let Err(why) = checked_before_the_lease(&s, terms.as_ref(), &backup).await? {
         return Ok(launch_terms_refused(&why));
     }
-    let timers_db = connect(&s.keys_url, "FBX_KEYS_URL", &mut watched).await?;
     #[cfg(feature = "test-util")]
     pause_for_test("pre_lease").await?;
     let (db, start, deadline) =
@@ -1687,7 +1692,7 @@ async fn run() -> Result<ExitCode, String> {
             Ok(leased) => leased,
             Err(why) => return Ok(launch_terms_refused(&why)),
         };
-    let (mut db, api_journal, keys_db) = Box::pin(opened_after_the_take(
+    let (mut db, api_journal, (keys_db, timers_db)) = Box::pin(opened_after_the_take(
         &s,
         pilot.as_ref(),
         (db, deadline),
