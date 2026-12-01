@@ -745,6 +745,7 @@ UPGRADED_RESET = ("systemctl stop fbx-pilot 2>/dev/null || true; systemctl reset
                   "printf 'FBX_SECRETS=/opt/fbx/state/secrets\\n' > /opt/fbx/host.env; printf 'FBX_PRIVATE_IP=172.31.33.120\\n' > /opt/fbx/custody.env")
 CUTS_FROM = "The phase marker, written on the first run"
 CUTS_TO = "Kratos's SMTP file"
+UNIT_DONE = "The exchange's settings for this phase alone"
 CUT_HOSTS = 4
 
 
@@ -767,7 +768,7 @@ def upgraded_host(host):
     return len(ups(calls_of(host)))
 
 
-def cut_at(host, tasks, k, last):
+def cut_at(host, tasks, k, last, started):
     problems = []
     label = f"cut after {tasks[k - 1].get('name')!r}"
     looped = upgraded_host(host)
@@ -779,9 +780,13 @@ def cut_at(host, tasks, k, last):
         problems.append(f"{label}: the play up to the cut exited {rc}: {out[-500:]}")
     sh(host.name, "sleep 3")
     own = calls_of(host)
+    forced = []
+    if started:
+        sh(host.name, ": > /var/log/docker.calls; systemctl start fbx-pilot || true", check=False)
+        forced = calls_of(host)
     sh(host.name, ": > /var/log/docker.calls; systemctl daemon-reload; systemctl restart fbx-pilot || true", check=False)
     boot = calls_of(host)
-    for when, calls in (("by its own restart", own), ("after a reboot", boot)):
+    for when, calls in (("by its own restart", own), ("by a start without a daemon-reload", forced), ("after a reboot", boot)):
         for call in ups(calls):
             if call["key"] and (TERMS_OVERLAY not in call["argv"] or not call["terms"]):
                 problems.append(f"{label}: {when} the stack started a journal without its terms: docker {' '.join(call['argv'])} (terms file there: {call['terms']})")
@@ -795,8 +800,8 @@ def cut_at(host, tasks, k, last):
 def failed_play_keeps_the_terms(run, image):
     tasks = flat_tasks()
     names = [t.get("name") for t in tasks]
-    if CUTS_FROM not in names or CUTS_TO not in names:
-        check("L.7", "a_play_cut_at_any_task_never_starts_the_journal_without_its_terms", [f"the play has no task {CUTS_FROM!r} or {CUTS_TO!r}"])
+    if CUTS_FROM not in names or CUTS_TO not in names or UNIT_DONE not in names:
+        check("L.7", "a_play_cut_at_any_task_never_starts_the_journal_without_its_terms", [f"the play has no task {CUTS_FROM!r}, {UNIT_DONE!r} or {CUTS_TO!r}"])
         return
     cuts = list(range(names.index(CUTS_FROM) + 1, names.index(CUTS_TO) + 1))
     hosts = []
@@ -810,7 +815,7 @@ def failed_play_keeps_the_terms(run, image):
     def walk(i):
         found = []
         for k in cuts[i::CUT_HOSTS]:
-            found += cut_at(hosts[i], tasks, k, k == cuts[-1])
+            found += cut_at(hosts[i], tasks, k, k == cuts[-1], k > names.index(UNIT_DONE))
         return found
 
     with ThreadPoolExecutor(CUT_HOSTS) as pool:
