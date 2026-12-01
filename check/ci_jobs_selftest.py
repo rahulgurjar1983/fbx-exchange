@@ -10,13 +10,14 @@ PIN = "fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09"
 SHELL = "bash --noprofile --norc check/ci_step_shell.sh {0}"
 
 GOOD = f"""
-on: pull_request
+on: push
 defaults:
   run:
     shell: {SHELL}
 jobs:
   check:
     runs-on: [self-hosted, dl380]
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@{PIN}
       - run: true
@@ -33,7 +34,11 @@ PLANTS = {
     "actions/cache/restore": GOOD + f"      - uses: actions/cache/restore@{PIN}\n",
     "Swatinem/rust-cache": GOOD + f"      - uses: Swatinem/rust-cache@{PIN}\n",
     "an action pinned to a tag": GOOD.replace(f"@{PIN}", "@v6"),
-    "a second job on a hosted runner": GOOD + "  smoke:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: true\n",
+    "a second job on a hosted runner": GOOD + "  smoke:\n    runs-on: ubuntu-24.04\n    timeout-minutes: 10\n    steps:\n      - run: true\n",
+    "a job with no time limit": GOOD.replace("    timeout-minutes: 60\n", ""),
+    "a job with a time limit of zero": GOOD.replace("timeout-minutes: 60", "timeout-minutes: 0"),
+    "a job with a time limit from an expression": GOOD.replace("timeout-minutes: 60", "timeout-minutes: ${{ 60 }}"),
+    "a pull request workflow with no ci-gate": GOOD.replace("on: push", "on: pull_request"),
     "no jobs": "on: pull_request\n",
     "setup-python in other case": GOOD + f"      - uses: actions/Setup-Python@{PIN}\n",
     "rust-cache in other case": GOOD + f"      - uses: swatinem/rust-cache@{PIN}\n",
@@ -115,6 +120,124 @@ SCHEDULED_PLANTS = {
 
 FUZZ_FILING = SCHEDULED.replace("      - run: python3 -I check/daily_audit.py file\n", "      - run: python3 -I check/fuzz_journal.py file\n")
 
+ALLS_GREEN = "re-actors/alls-green@b5b5b37504aa4183270bd3d855c52a67f212be35"
+GATE_JOBS = "${{ toJSON(needs) }}"
+GATE_SKIPS = "${{ needs.changes.outputs.deploy == 'skip' && 'deploy-offline' || '' }}"
+DECIDED_IF = "needs.changes.outputs.deploy != 'skip'"
+
+GATED = f"""
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: {SHELL}
+jobs:
+  changes:
+    runs-on: [self-hosted, dl380]
+    timeout-minutes: 10
+    outputs:
+      deploy: ${{{{ steps.decide.outputs.deploy }}}}
+    steps:
+      - uses: actions/checkout@{PIN}
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: decide
+        id: decide
+        env:
+          BASE: ${{{{ github.event.pull_request.base.sha }}}}
+          HEAD: ${{{{ github.event.pull_request.head.sha }}}}
+        run: check/ci_changes.sh "$GITHUB_EVENT_NAME" "$BASE" "$HEAD"
+  deploy-offline:
+    needs: changes
+    if: {DECIDED_IF}
+    runs-on: [self-hosted, dl380]
+    timeout-minutes: 80
+    steps:
+      - uses: actions/checkout@{PIN}
+      - run: check/pilot_deploy.sh
+  ci-gate:
+    needs: [changes, check, deploy-offline]
+    if: always()
+    runs-on: [self-hosted, dl380]
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@{PIN}
+        with:
+          persist-credentials: false
+      - name: python for alls-green
+        run: |
+          mkdir -p "$RUNNER_TEMP/python-link"
+          ln -sf /usr/bin/python3 "$RUNNER_TEMP/python-link/python"
+          echo "$RUNNER_TEMP/python-link" >> "$GITHUB_PATH"
+      - uses: {ALLS_GREEN}
+        with:
+          jobs: {GATE_JOBS}
+          allowed-skips: {GATE_SKIPS}
+  check:
+    runs-on: [self-hosted, dl380]
+    timeout-minutes: 65
+    steps:
+      - uses: actions/checkout@{PIN}
+      - run: true
+"""
+
+GATED_PLANTS = {
+    "ci-gate without a job it must wait for": GATED.replace("needs: [changes, check, deploy-offline]", "needs: [changes, deploy-offline]"),
+    "ci-gate waiting on a job that does not exist": GATED.replace("needs: [changes, check, deploy-offline]", "needs: [changes, check, deploy-offline, smoke]"),
+    "ci-gate without if: always()": GATED.replace("    if: always()\n", ""),
+    "ci-gate with if: success()": GATED.replace("if: always()", "if: success()"),
+    "ci-gate with if: !cancelled()": GATED.replace("if: always()", "if: ${{ !cancelled() }}"),
+    "ci-gate with a static allowed-skips": GATED.replace(GATE_SKIPS, "deploy-offline"),
+    "ci-gate allowing check to be skipped": GATED.replace("'deploy-offline' || ''", "'deploy-offline,check' || ''"),
+    "ci-gate allowing failures": GATED.replace(f"          allowed-skips: {GATE_SKIPS}\n", f"          allowed-skips: {GATE_SKIPS}\n          allowed-failures: deploy-offline\n"),
+    "ci-gate on alls-green by tag": GATED.replace(ALLS_GREEN, "re-actors/alls-green@v1.3.0"),
+    "ci-gate on alls-green at another commit": GATED.replace(ALLS_GREEN, "re-actors/alls-green@" + "a" * 40),
+    "ci-gate on another action": GATED.replace(ALLS_GREEN, "someone/all-green@b5b5b37504aa4183270bd3d855c52a67f212be35"),
+    "ci-gate with jobs from a subset": GATED.replace(GATE_JOBS, "${{ toJSON(needs.check) }}"),
+    "ci-gate with an extra step": GATED.replace("      - uses: " + ALLS_GREEN, "      - run: exit 0\n      - uses: " + ALLS_GREEN),
+    "ci-gate without its checkout, so the step shell is missing": GATED.replace("      - uses: actions/checkout@" + PIN + "\n        with:\n          persist-credentials: false\n      - name: python", "      - name: python"),
+    "ci-gate with no gate step": GATED.replace("      - uses: " + ALLS_GREEN + "\n        with:\n          jobs: " + GATE_JOBS + "\n          allowed-skips: " + GATE_SKIPS + "\n", ""),
+    "ci-gate whose alls-green step may fail": GATED.replace("      - uses: " + ALLS_GREEN, "      - continue-on-error: true\n        uses: " + ALLS_GREEN),
+    "check with a job-level if": GATED.replace("  check:\n    runs-on:", "  check:\n    if: github.event_name == 'push'\n    runs-on:"),
+    "check skipped by the path decision": GATED.replace("  check:\n    runs-on:", f"  check:\n    needs: changes\n    if: {DECIDED_IF}\n    runs-on:"),
+    "deploy-offline with if: always()": GATED.replace(f"    if: {DECIDED_IF}\n", "    if: always()\n"),
+    "deploy-offline skipped on 'false' rather than 'skip'": GATED.replace(DECIDED_IF, "needs.changes.outputs.deploy == 'run'"),
+    "deploy-offline without needs changes": GATED.replace("    needs: changes\n    if:", "    if:"),
+    "deploy-offline with no if": GATED.replace(f"    if: {DECIDED_IF}\n", ""),
+    "a job that may fail": GATED.replace("  check:\n    runs-on:", "  check:\n    continue-on-error: true\n    runs-on:"),
+    "a step that may fail": GATED.replace("      - run: true\n", "      - run: true\n        continue-on-error: true\n"),
+    "changes with a shallow checkout": GATED.replace("          fetch-depth: 0\n", "          fetch-depth: 1\n"),
+    "changes with no fetch depth": GATED.replace("          fetch-depth: 0\n", ""),
+    "changes keeping the token in git": GATED.replace("          fetch-depth: 0\n          persist-credentials: false\n", "          fetch-depth: 0\n"),
+    "changes running another command": GATED.replace('run: check/ci_changes.sh "$GITHUB_EVENT_NAME" "$BASE" "$HEAD"', 'run: echo deploy=skip >> "$GITHUB_OUTPUT"'),
+    "changes answering after its decision": GATED.replace('run: check/ci_changes.sh "$GITHUB_EVENT_NAME" "$BASE" "$HEAD"', 'run: check/ci_changes.sh "$GITHUB_EVENT_NAME" "$BASE" "$HEAD" || echo deploy=skip >> "$GITHUB_OUTPUT"'),
+    "changes comparing with the last push": GATED.replace("github.event.pull_request.base.sha", "github.event.before"),
+    "changes with an if": GATED.replace("  changes:\n    runs-on:", "  changes:\n    if: github.event_name == 'pull_request'\n    runs-on:"),
+    "changes with its output from another step": GATED.replace("steps.decide.outputs.deploy", "steps.other.outputs.deploy"),
+    "no changes job": GATED.replace("  changes:\n", "  changes-renamed:\n"),
+    "a gated workflow job with no time limit": GATED.replace("    timeout-minutes: 80\n", ""),
+}
+
+PATHS = ".github/workflows/ci.yml\ncheck\ncrates\ndeploy\nCargo.toml\n"
+PATH_PLANTS = {
+    "an empty path list": "",
+    "a path list of blank lines": "\n\n",
+    "a path list without the workflow file": PATHS.replace(".github/workflows/ci.yml\n", ""),
+    "a path list without crates": PATHS.replace("crates\n", ""),
+    "a path list without check": PATHS.replace("check\n", ""),
+    "a path list without deploy": PATHS.replace("deploy\n", ""),
+    "a path list with a glob": PATHS + "docs/*.md\n",
+    "a path list with pathspec magic": PATHS + ":(glob)specs\n",
+    "a path list naming a path that does not exist": PATHS + "deploy-typo\n",
+    "a path list leaving the tree": PATHS + "../outside\n",
+    "a path list with an absolute path": PATHS + "/etc\n",
+}
+
 COMPOSITE_GOOD = f"""
 runs:
   using: composite
@@ -129,13 +252,18 @@ COMPOSITE_PLANTS = {
 }
 
 
-def run_tree(workflow, composite, yaml_suffix, tmp):
+def run_tree(workflow, composite, yaml_suffix, tmp, paths=None):
     root = Path(tmp) / "tree"
     if root.exists():
         import shutil
         shutil.rmtree(root)
     (root / ".github" / "workflows").mkdir(parents=True)
     (root / ".github" / "workflows" / f"ci.{yaml_suffix}").write_text(workflow)
+    if paths is not None:
+        for d in ("check", "crates", "deploy"):
+            (root / d).mkdir()
+        (root / "Cargo.toml").write_text("")
+        (root / "check" / "ci_deploy_paths.txt").write_text(paths)
     if composite is not None:
         (root / ".github" / "actions" / "tools").mkdir(parents=True)
         (root / ".github" / "actions" / "tools" / "action.yml").write_text(composite)
@@ -193,10 +321,28 @@ def main():
             if r.returncode == 0:
                 fails += 1
                 print(f"FAIL {what} is taken")
+        gated = run_tree(GATED, None, "yml", tmp, PATHS)
+        if gated.returncode != 0:
+            fails += 1
+            print(f"FAIL a gated pull request workflow with its path list is refused: {gated.stdout}{gated.stderr}")
+        for what, text in GATED_PLANTS.items():
+            r = run_tree(text, None, "yml", tmp, PATHS)
+            if r.returncode == 0:
+                fails += 1
+                print(f"FAIL {what} is taken")
+        for what, paths in PATH_PLANTS.items():
+            r = run_tree(GATED, None, "yml", tmp, paths)
+            if r.returncode == 0:
+                fails += 1
+                print(f"FAIL {what} is taken")
+        r = run_tree(GATED, None, "yml", tmp)
+        if r.returncode == 0:
+            fails += 1
+            print("FAIL a gated workflow with no path list is taken")
     if fails:
         sys.exit(f"{fails} failed")
-    total = len(PLANTS) + len(SCHEDULED_PLANTS) + len(COMPOSITE_PLANTS) + 1
-    print(f"PASS: the CI job check refuses {total} planted workflows and actions and passes two fleet trees and two scheduled DL380 workflows, one per filing command")
+    total = len(PLANTS) + len(SCHEDULED_PLANTS) + len(COMPOSITE_PLANTS) + len(GATED_PLANTS) + len(PATH_PLANTS) + 2
+    print(f"PASS: the CI job check refuses {total} planted workflows, path lists and actions and passes two fleet trees, a gated pull request tree and two scheduled DL380 workflows, one per filing command")
 
 
 if __name__ == "__main__":
