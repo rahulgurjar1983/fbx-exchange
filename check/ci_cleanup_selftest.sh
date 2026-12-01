@@ -5,10 +5,25 @@ for tool in sh timeout grep cp pkill pgrep; do
   command -v "$tool" >/dev/null || { echo "$tool is required" >&2; exit 1; }
 done
 here="$(cd "$(dirname "$0")" && pwd -P)"
+for tool in docker curl sha256sum; do
+  command -v "$tool" >/dev/null || { echo "$tool is required" >&2; exit 1; }
+done
+minio_bin="${MINIO_BIN:-$HOME/.local/bin/minio}"
+[ -x "$minio_bin" ] || { echo "MinIO is required at $minio_bin (crates/fbx-io/README.md)" >&2; exit 1; }
 work="$(mktemp -d)"
-trap 'rm -rf "$work"' EXIT
+shm="$(mktemp -d /dev/shm/fbx-cleanup-slots.XXXXXX)"
+finish() {
+  for n in a b; do
+    if [ -x "$work/slot-$n/check/test_env.sh" ]; then "$work/slot-$n/check/test_env.sh" stop >/dev/null 2>&1 || true; fi
+  done
+  for f in "$shm"/*.pid; do
+    if [ -f "$f" ]; then kill "$(cat "$f")" 2>/dev/null || true; fi
+  done
+  rm -rf "$work" "$shm"
+}
+trap finish EXIT
 mkdir -p "$work/bin" "$work/bad-sort" "$work/ws" "$work/check"
-cp "$here/ci_cleanup.sh" "$here/ci_minio_stop.sh" "$work/check/"
+cp "$here"/ci_*.sh "$here/test_env.sh" "$work/check/"
 cat >"$work/check/ci_leftover_stop.sh" <<'STUB'
 #!/bin/sh
 echo "${STUB_STOP_LINE:-PASS: stopped 0 process(es) an earlier job of this runner left}"
@@ -65,4 +80,49 @@ STUB_STOP_LINE="PASS: stand-in stopper" run none "$work/bin"
 grep -qF "the leftover stopper printed no 'PASS: stopped N process(es)' line" "$work/err" \
   || { echo "FAIL: the clean-up did not say the leftover stopper printed no count" >&2; cat "$work/err" >&2; exit 1; }
 
-echo "PASS: ci_cleanup.sh fails when the leftover stopper prints no count, shows the error text and exit code of each refused Docker call and of a failed sort, and stops a hung Docker call at its bound"
+slot_minio() {
+  local data="$shm/$1-minio-data" log="$shm/$1.log" port=""
+  mkdir -p "$data"
+  MINIO_ROOT_USER=fbxtest MINIO_ROOT_PASSWORD=fbxtest-secret "$minio_bin" server "$data" --address 127.0.0.1:0 >"$log" 2>&1 &
+  echo "$!" >"$shm/$1.pid"
+  for _ in $(seq 1 60); do
+    port="$(sed -n 's|^API: http://127\.0\.0\.1:\([0-9][0-9]*\).*|\1|p' "$log" | head -n 1)"
+    [ -n "$port" ] && curl -sf -o /dev/null --max-time 2 "http://127.0.0.1:$port/minio/health/live" && break
+    port=""
+    sleep 1
+  done
+  [ -n "$port" ] || { echo "FAIL: slot $1's MinIO did not start: $(cat "$log")" >&2; exit 1; }
+  echo "http://127.0.0.1:$port"
+}
+serving() { curl -sf -o /dev/null --max-time 2 "$1/minio/health/live"; }
+field() { sed -n "s|.*$1=\([^ ]*\).*|\1|p" <<<"$2" | head -n 1; }
+for n in a b; do
+  mkdir -p "$work/slot-$n/check"
+  cp "$here"/ci_*.sh "$here/test_env.sh" "$work/slot-$n/check/"
+  cp "$work/check/ci_leftover_stop.sh" "$work/slot-$n/check/"
+  "$work/slot-$n/check/test_env.sh" >"$work/slot-$n.env" || { echo "FAIL: slot $n's test environment did not start" >&2; exit 1; }
+done
+env_a="$(cat "$work/slot-a.env")"
+env_b="$(cat "$work/slot-b.env")"
+ci_a="$(slot_minio a)"
+ci_b="$(slot_minio b)"
+ws_a="$(cd "$work/slot-a" && pwd -P)"
+ws_b="$(cd "$work/slot-b" && pwd -P)"
+tag_a="$(printf '%s' "$ws_a" | sha256sum | cut -c1-16)"
+mkdir -p "$work/two-runners/actions-runner-fbx-exchange" "$work/two-runners/actions-runner-fbx-exchange-r2"
+printf '{"agentName": "fbx-exchange-dl380-2"}' >"$work/two-runners/actions-runner-fbx-exchange/.runner"
+printf '{"agentName": "fbx-exchange-dl380-2-r2"}' >"$work/two-runners/actions-runner-fbx-exchange-r2/.runner"
+rc=0
+env HOME="$work/two-runners" DOCKER_CONFIG="${DOCKER_CONFIG:-$HOME/.docker}" MINIO_BIN="$minio_bin" GITHUB_WORKSPACE="$ws_a" FBX_CI_MINIO_DATA="$shm/a-minio-data" \
+  "$work/slot-a/check/ci_cleanup.sh" >"$work/out" 2>"$work/err" || rc=$?
+[ "$rc" = 0 ] || { echo "FAIL: slot a's clean-up exited $rc against a real Docker on a host with two fbx-exchange runners registered" >&2; cat "$work/err" >&2; exit 1; }
+[ -z "$(docker ps -aq --filter "label=fbx.test-env.root=$ws_a")" ] || { echo "FAIL: slot a's clean-up left its test database" >&2; exit 1; }
+! serving "$(field FBX_TEST_S3_ENDPOINT "$env_a")" || { echo "FAIL: slot a's clean-up left the MinIO of its checkout's test_env.sh environment running" >&2; exit 1; }
+[ ! -e "/dev/shm/fbx-minio-$tag_a" ] || { echo "FAIL: slot a's clean-up left its test_env.sh MinIO data in /dev/shm" >&2; exit 1; }
+! serving "$ci_a" || { echo "FAIL: slot a's clean-up left its slot's MinIO running" >&2; exit 1; }
+[ ! -e "$shm/a-minio-data" ] || { echo "FAIL: slot a's clean-up left its slot's MinIO data" >&2; exit 1; }
+[ -n "$(docker ps -q --filter "label=fbx.test-env.root=$ws_b")" ] || { echo "FAIL: slot a's clean-up removed slot b's test database" >&2; exit 1; }
+serving "$(field FBX_TEST_S3_ENDPOINT "$env_b")" || { echo "FAIL: slot a's clean-up stopped slot b's test_env.sh MinIO" >&2; exit 1; }
+serving "$ci_b" || { echo "FAIL: slot a's clean-up stopped slot b's MinIO" >&2; exit 1; }
+[ -d "$shm/b-minio-data" ] || { echo "FAIL: slot a's clean-up removed slot b's MinIO data" >&2; exit 1; }
+echo "PASS: a slot's clean-up removes its checkout's test_env.sh PostgreSQL and MinIO and its slot's MinIO and leaves another slot's serving, on a host with two fbx-exchange runners registered; ci_cleanup.sh fails when the leftover stopper prints no count, shows the error text and exit code of each refused Docker call and of a failed sort, and stops a hung Docker call at its bound"

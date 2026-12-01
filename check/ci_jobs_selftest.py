@@ -20,8 +20,16 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@{PIN}
+      - run: check/ci_slot.sh
       - run: true
 """
+
+SLOT = "      - run: check/ci_slot.sh\n"
+NIGHT = "[self-hosted, dl380-night]"
+FLEET = "[self-hosted, dl380]"
+PORTS = "    services:\n      postgres:\n        image: postgres:17.6@sha256:" + "b" * 64 + "\n        ports:\n          - {}\n    steps:\n"
+OPTIONS = "    services:\n      postgres:\n        image: postgres:17.6@sha256:" + "b" * 64 + "\n        options: {}\n    steps:\n"
+CONTAINER_OPTIONS = "    container:\n      image: alpine@sha256:" + "a" * 64 + "\n      options: {}\n    steps:\n"
 
 PLANTS = {
     "a hosted runner": GOOD.replace("[self-hosted, dl380]", "ubuntu-24.04"),
@@ -58,6 +66,63 @@ PLANTS = {
     "FBX_CI_DOCKER_SETTLE_S in a job env": GOOD.replace("    steps:\n", "    env:\n      FBX_CI_DOCKER_SETTLE_S: '3000'\n    steps:\n"),
     "FBX_CI_DOCKER_SETTLE_S in a step env": GOOD + "      - run: check/ci_cleanup.sh\n        env:\n          FBX_CI_DOCKER_SETTLE_S: '3000'\n",
     "a job-level working directory": GOOD.replace("    steps:\n", "    defaults:\n      run:\n        working-directory: crates\n    steps:\n"),
+    "a per-push job on the night runner's label": GOOD.replace("[self-hosted, dl380]", NIGHT),
+    "a job with no slot step": GOOD.replace(SLOT, ""),
+    "a job whose slot step is not its first run step": GOOD.replace(SLOT, "      - run: check/ci_cleanup.sh\n" + SLOT),
+    "a job that sets up Rust before its slot": GOOD.replace(SLOT, f"      - uses: dtolnay/rust-toolchain@{PIN}\n" + SLOT),
+    "a second job with no slot step": GOOD + f"  smoke:\n    runs-on: [self-hosted, dl380]\n    steps:\n      - uses: actions/checkout@{PIN}\n      - run: check/docker_smoke.sh\n",
+    "the box-wide Cargo home set in a run step": GOOD + '      - run: echo "CARGO_HOME=$HOME/.cache/fbx-ci/cargo" >> "$GITHUB_ENV"\n',
+    "the box-wide tool home read in a run step": GOOD + "      - run: ls ~/.cache/fbx-ci/downloads\n",
+    "a second slot's tool home read in a run step": GOOD + "      - run: ls ~/.cache/fbx-ci-r2/downloads\n",
+    "an agent slot's Cargo home in a job env": GOOD.replace("    steps:\n", "    env:\n      RUSTC_WRAPPER: /home/rahul/.cache/fbx-ci-a1/cargo/bin/sccache\n    steps:\n"),
+    "RUSTUP_HOME in a job env": GOOD.replace("    steps:\n", "    env:\n      RUSTUP_HOME: /home/rahul/.cache/fbx-ci/rustup\n    steps:\n"),
+    "RUSTUP_HOME in a step env": GOOD + "      - run: cargo test\n        env:\n          RUSTUP_HOME: /srv/rustup\n",
+    "CARGO_HOME in the workflow env": GOOD.replace("jobs:\n", "env:\n  CARGO_HOME: /srv/cargo\njobs:\n"),
+    "FBX_CI_TOOLS in a job env": GOOD.replace("    steps:\n", "    env:\n      FBX_CI_TOOLS: /srv/tools\n    steps:\n"),
+    "FBX_CI_MINIO_DATA in a step env": GOOD + "      - run: check/ci_cleanup.sh\n        env:\n          FBX_CI_MINIO_DATA: /srv/minio\n",
+    "a service on a fixed host port and address": GOOD.replace("    steps:\n", PORTS.format("127.0.0.1:55432:5432")),
+    "a service on a fixed host port": GOOD.replace("    steps:\n", PORTS.format("55432:5432")),
+    "a service on a fixed host port as a number pair": GOOD.replace("    steps:\n", PORTS.format("5432:5432")),
+    "a job container on a fixed host port": GOOD.replace("    steps:\n", "    container:\n      image: alpine@sha256:" + "a" * 64 + "\n      ports:\n        - 8080:80\n    steps:\n"),
+    "a fixed MinIO port in a run step": GOOD + '      - run: minio server "$d" --address 127.0.0.1:9100\n',
+    "a fixed port on localhost in a run step": GOOD + "      - run: curl -sf http://localhost:9100/minio/health/live\n",
+    "a fixed port in a job env": GOOD.replace("    steps:\n", "    env:\n      FBX_TEST_S3_ENDPOINT: http://127.0.0.1:9100\n    steps:\n"),
+    "a fixed database port in the workflow env": GOOD.replace("jobs:\n", "env:\n  FBX_TEST_DATABASE_URL: postgres://postgres:fbxtest@127.0.0.1:55432/postgres\njobs:\n"),
+    "a literal /dev/shm path in a run step": GOOD + "      - run: mkdir -p /dev/shm/minio-data\n",
+    "a literal /dev/shm path in a step env": GOOD + "      - run: true\n        env:\n          FBX_MINIO: /dev/shm/minio-data\n",
+    "a service on a fixed host port of a bracketed IPv6 address": GOOD.replace("    steps:\n", PORTS.format('"[::1]:55432:5432"')),
+    "a service on a fixed host port of an IPv6 address with a protocol": GOOD.replace("    steps:\n", PORTS.format('"[::1]:55432:5432/tcp"')),
+    "a service on a fixed host port written as a base-60 number": GOOD.replace("    steps:\n", PORTS.format("2222:22")),
+    "a service on a fixed host port range": GOOD.replace("    steps:\n", PORTS.format('"55432-55433:5432"')),
+    "a service port in long syntax with a published port": GOOD.replace("    steps:\n", PORTS.format("{target: 5432, published: 55432}")),
+    "a service port that does not parse": GOOD.replace("    steps:\n", PORTS.format("postgres")),
+    "a service port of an IPv6 address without brackets": GOOD.replace("    steps:\n", PORTS.format('"::1:55432:5432"')),
+    "a service publishing a fixed port with --publish in options": GOOD.replace("    steps:\n", OPTIONS.format("--publish 55432:5432")),
+    "a service publishing a fixed port with --publish= in options": GOOD.replace("    steps:\n", OPTIONS.format("--publish=55432:5432")),
+    "a service publishing a fixed port with -p in options": GOOD.replace("    steps:\n", OPTIONS.format("--health-cmd pg_isready -p 127.0.0.1:55432:5432")),
+    "a service publishing a fixed port with -p joined to its value in options": GOOD.replace("    steps:\n", OPTIONS.format("-p55432:5432")),
+    "a service publishing a fixed IPv6 port in options": GOOD.replace("    steps:\n", OPTIONS.format("-p '[::1]:55432:5432'")),
+    "a service on the host network": GOOD.replace("    steps:\n", OPTIONS.format("--network host")),
+    "a service on the host network written with =": GOOD.replace("    steps:\n", OPTIONS.format("--net=host")),
+    "a job container publishing a fixed port in options": GOOD.replace("    steps:\n", CONTAINER_OPTIONS.format("--publish 8080:80")),
+    "a slot step that is never run": GOOD.replace(SLOT, SLOT + "        if: false\n"),
+    "a slot step behind an expression that is false": GOOD.replace(SLOT, SLOT + "        if: ${{ false }}\n"),
+    "a slot step whose failure is ignored": GOOD.replace(SLOT, SLOT + "        continue-on-error: true\n"),
+    "a slot step with its own env": GOOD.replace(SLOT, SLOT + "        env:\n          HOME: /tmp\n"),
+    "a slot step with a time limit of zero": GOOD.replace(SLOT, SLOT + "        timeout-minutes: 0\n"),
+    "a slot step with a time limit that is not a number": GOOD.replace(SLOT, SLOT + "        timeout-minutes: ${{ inputs.limit }}\n"),
+}
+
+GOOD_VARIANTS = {
+    "a MinIO asked for port 0": GOOD + '      - run: minio server "$d" --address 127.0.0.1:0\n',
+    "a service with a dynamic host port": GOOD.replace("    steps:\n", PORTS.format('"5432"')),
+    "the slot's MinIO data named from its variable": GOOD + '      - run: ls "$FBX_CI_MINIO_DATA"\n',
+    "a service with a dynamic host port on an address": GOOD.replace("    steps:\n", PORTS.format('"127.0.0.1::5432"')),
+    "a service with a dynamic host port on an IPv6 address": GOOD.replace("    steps:\n", PORTS.format('"[::1]::5432/tcp"')),
+    "a service with a container port as a number": GOOD.replace("    steps:\n", PORTS.format("5432")),
+    "a service with options that publish nothing": GOOD.replace("    steps:\n", OPTIONS.format("--health-cmd pg_isready --health-retries 30 --shm-size 256m")),
+    "a named slot step": GOOD.replace(SLOT, "      - name: this runner's slot\n        run: check/ci_slot.sh\n"),
+    "a slot step with a positive time limit": GOOD.replace(SLOT, SLOT + "        timeout-minutes: 1\n"),
 }
 
 SCHEDULED = f"""
@@ -79,6 +144,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@{PIN}
+      - run: check/ci_slot.sh
       - run: true
   file:
     runs-on: [self-hosted, dl380]
@@ -93,8 +159,11 @@ jobs:
 
 SCHEDULED_PLANTS = {
     "a scheduled workflow that also runs on push": SCHEDULED.replace("  workflow_dispatch:\n", "  workflow_dispatch:\n  push:\n"),
-    "a scheduled workflow on the m93p label": SCHEDULED.replace("[self-hosted, dl380]", "[self-hosted, fbx-heavy]"),
-    "a scheduled workflow on a hosted runner": SCHEDULED.replace("[self-hosted, dl380]", "ubuntu-24.04", 1),
+    "a scheduled workflow on the m93p label": SCHEDULED.replace(FLEET, "[self-hosted, fbx-heavy]"),
+    "a scheduled workflow on a hosted runner": SCHEDULED.replace(FLEET, "ubuntu-24.04", 1),
+    "a scheduled job on the night label no runner has yet": SCHEDULED.replace(FLEET, NIGHT, 1),
+    "a scheduled filing job on the night label no runner has yet": SCHEDULED.replace(f"  file:\n    runs-on: {FLEET}\n", f"  file:\n    runs-on: {NIGHT}\n"),
+    "a scheduled job with no slot step": SCHEDULED.replace(SLOT, ""),
     "a scheduled workflow with no concurrency group": SCHEDULED.replace("concurrency:\n  group: daily-audit\n  cancel-in-progress: false\n", ""),
     "a scheduled job with no timeout": SCHEDULED.replace("    timeout-minutes: 30\n", ""),
     "a scheduled job with a timeout of zero": SCHEDULED.replace("timeout-minutes: 30", "timeout-minutes: 0"),
@@ -300,6 +369,11 @@ def main():
         if good_tree.returncode != 0:
             fails += 1
             print(f"FAIL a fleet tree with pinned images and a clean composite action is refused: {good_tree.stdout}{good_tree.stderr}")
+        for i, (what, text) in enumerate(GOOD_VARIANTS.items()):
+            r = run(text, tmp, f"variant{i}")
+            if r.returncode != 0:
+                fails += 1
+                print(f"FAIL {what} is refused: {r.stdout}{r.stderr}")
         scheduled = run(SCHEDULED, tmp, "scheduled")
         if scheduled.returncode != 0:
             fails += 1
@@ -343,7 +417,7 @@ def main():
     if fails:
         sys.exit(f"{fails} failed")
     total = len(PLANTS) + len(SCHEDULED_PLANTS) + len(COMPOSITE_PLANTS) + len(GATED_PLANTS) + len(PATH_PLANTS) + 2
-    print(f"PASS: the CI job check refuses {total} planted workflows, path lists and actions and passes two fleet trees, a gated pull request tree and two scheduled DL380 workflows, one per filing command")
+    print(f"PASS: the CI job check refuses {total} planted workflows, path lists and actions and passes two fleet trees, {len(GOOD_VARIANTS)} workflows that name only dynamic ports and slot paths, a gated pull request tree and two scheduled DL380 workflows, one per filing command")
 
 
 if __name__ == "__main__":

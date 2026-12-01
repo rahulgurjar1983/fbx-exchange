@@ -11,21 +11,13 @@ for t in curl sha256sum tar git du find; do
 done
 
 here="$(cd "$(dirname "$0")" && pwd)"
-tools="${FBX_CI_TOOLS:-$HOME/.cache/fbx-ci}"
+tools="${FBX_CI_TOOLS:?FBX_CI_TOOLS is required: check/ci_slot.sh sets the tool home of the slot}"
 run="${RUNNER_TEMP:-$(mktemp -d)}/fbx-ci"
 rm -rf "$run"
 mkdir -p "$tools/downloads" "$run"
 
 verified() {
-  local url="$1" sha="$2" out="$tools/downloads/$3"
-  if [ ! -f "$out" ]; then
-    curl -sSfL --retry 40 --retry-all-errors --retry-delay 20 --retry-max-time 900 -o "$out.part" "$url" \
-      || { rm -f "$out.part"; echo "could not download $url" >&2; exit 1; }
-    mv "$out.part" "$out"
-  fi
-  echo "$sha  $out" | sha256sum -c --quiet - \
-    || { rm -f "$out"; echo "$url does not have the pinned SHA-256" >&2; exit 1; }
-  printf '%s\n' "$out"
+  "$here/ci_download.sh" "$@"
 }
 
 uv_tar="$(verified "https://github.com/astral-sh/uv/releases/download/$UV_VERSION/uv-x86_64-unknown-linux-gnu.tar.gz" "$UV_SHA256" "uv-$UV_VERSION.tar.gz")"
