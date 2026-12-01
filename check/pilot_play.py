@@ -747,6 +747,8 @@ CUTS_FROM = "The phase marker, written on the first run"
 CUTS_TO = "Kratos's SMTP file"
 UNIT_DONE = "The exchange's settings for this phase alone"
 CUT_HOSTS = 4
+RESTART_BOUND_S = 30
+RESTART_HANDLER = [h for h in yaml.safe_load((AWS / "ansible" / "pilot.yml").read_text())[0]["handlers"] if h.get("name") == "Restart the stack"]
 
 
 def calls_of(host):
@@ -768,6 +770,19 @@ def upgraded_host(host):
     return len(ups(calls_of(host)))
 
 
+def own_restarts(host):
+    state = sh(host.name, "systemctl show -p ActiveState -p SubState --value fbx-pilot", check=False).stdout.split()
+    if "activating" not in state and "auto-restart" not in state:
+        return calls_of(host), None
+    base = len(ups(calls_of(host)))
+    for _ in range(RESTART_BOUND_S):
+        calls = calls_of(host)
+        if len(ups(calls)) >= base + 2:
+            return calls, None
+        time.sleep(1)
+    return calls_of(host), f"systemd held a restart ({state}) but ran fewer than two in {RESTART_BOUND_S} s"
+
+
 def cut_at(host, tasks, k, last, started):
     problems = []
     label = f"cut after {tasks[k - 1].get('name')!r}"
@@ -775,18 +790,19 @@ def cut_at(host, tasks, k, last, started):
     if looped < 2:
         problems.append(f"{label}: main's unit on the upgraded host restarted itself {looped} times in 3 s, so the cut proves nothing")
     sh(host.name, ": > /var/log/docker.calls")
-    rc, out = run_play(host.name, harness_of(tasks[:k], [STUB_HANDLER]), "certification", {})
+    rc, out = run_play(host.name, harness_of(tasks[:k], RESTART_HANDLER), "certification", {})
     if rc != 0:
-        problems.append(f"{label}: the play up to the cut exited {rc}: {out[-500:]}")
-    sh(host.name, "sleep 3")
-    own = calls_of(host)
+        problems.append(f"{label}: the play up to the cut, with its restart handler, exited {rc}: {out[-500:]}")
+    own, stalled = own_restarts(host)
+    if stalled:
+        problems.append(f"{label}: {stalled}")
     forced = []
     if started:
         sh(host.name, ": > /var/log/docker.calls; systemctl start fbx-pilot || true", check=False)
         forced = calls_of(host)
     sh(host.name, ": > /var/log/docker.calls; systemctl daemon-reload; systemctl restart fbx-pilot || true", check=False)
     boot = calls_of(host)
-    for when, calls in (("by its own restart", own), ("by a start without a daemon-reload", forced), ("after a reboot", boot)):
+    for when, calls in (("by the play's handler or its own restart", own), ("by a start without a daemon-reload", forced), ("after a reboot", boot)):
         for call in ups(calls):
             if call["key"] and (TERMS_OVERLAY not in call["argv"] or not call["terms"]):
                 problems.append(f"{label}: {when} the stack started a journal without its terms: docker {' '.join(call['argv'])} (terms file there: {call['terms']})")
@@ -900,9 +916,10 @@ def replaced_terms_mid_play(run, image):
         return
     host = Host(run, image, "terms-replaced")
     host.controller(secrets.token_hex(20))
-    points = (("after the terms rule", names.index(TERMS_RULE) + 1), ("just before make-secrets.sh", names.index(SECRETS_TASK)),
-              ("just after make-secrets.sh", names.index(SECRETS_TASK) + 1))
-    for label, at in points:
+    points = (("after the terms rule", names.index(TERMS_RULE) + 1, "failed to validate"),
+              ("just before make-secrets.sh", names.index(SECRETS_TASK), "changed during the play"),
+              ("just after make-secrets.sh", names.index(SECRETS_TASK) + 1, "changed during the play"))
+    for label, at, said in points:
         text, other = terms_text(), terms_text()
         sh(host.name, "rm -rf /opt/fbx")
         host.local_terms(text)
@@ -910,8 +927,8 @@ def replaced_terms_mid_play(run, image):
         inject = {"name": "The operator replaces the build machine's terms mid-play",
                   "ansible.builtin.copy": {"content": other, "dest": TERMS_LOCAL, "mode": "0600"}, "delegate_to": "localhost", "become": False}
         rc, out = run_play(host.name, harness_of(tasks[:at] + [inject] + tasks[at:], [STUB_HANDLER]), "certification", {})
-        if rc == 0:
-            problems.append(f"{label}: the play passed although the build machine's terms changed after the rule checked them")
+        if rc == 0 or said not in out:
+            problems.append(f"{label}: the play exited {rc} without {said!r} although the build machine's terms changed after the rule checked them: {out[-400:]}")
         mark = json.loads(other)["operators"][0]
         held = sh(host.name, f"grep -rlF -- {mark} /opt 2>/dev/null || true").stdout.split()
         if held:
@@ -921,6 +938,27 @@ def replaced_terms_mid_play(run, image):
                 problems.append(f"{label}: {path} is not the terms the rule checked")
         if not host.exists(PENDING):
             problems.append(f"{label}: after the refusal no {PENDING} keeps the stack from starting")
+    text, other = terms_text(), terms_text()
+    sh(host.name, "rm -rf /opt/fbx")
+    host.local_terms(text)
+    docker("exec", "-i", host.name, "bash", "-c", "cat > /tmp/checked-terms.json", stdin=text)
+    rc, out = host.play("certification")
+    if rc != 0:
+        problems.append(f"a journal host: the first play exited {rc}: {out[-400:]}")
+    else:
+        inject = {"name": "The operator replaces the build machine's terms mid-play",
+                  "ansible.builtin.copy": {"content": other, "dest": TERMS_LOCAL, "mode": "0600"}, "delegate_to": "localhost", "become": False}
+        at = names.index(TERMS_RULE) + 1
+        rc, out = run_play(host.name, harness_of(tasks[:at] + [inject] + tasks[at:], [STUB_HANDLER]), "certification", {})
+        if rc != 0:
+            problems.append(f"a journal host: a play whose source changed after the rule exited {rc} part way, after changing the host: {out[-400:]}")
+        if sh(host.name, f"cmp -s /tmp/checked-terms.json {TERMS_HOST}", check=False).returncode != 0:
+            problems.append(f"a journal host: {TERMS_HOST} is not the journal's checked terms")
+        if sh(host.name, f"grep -rlF -- {json.loads(other)['operators'][0]} /opt 2>/dev/null || true").stdout.split():
+            problems.append("a journal host: the replaced terms reached the host")
+        rc, out = host.play("certification")
+        if rc == 0 or "differ from the build machine's" not in out:
+            problems.append(f"a journal host: the next play exited {rc} without refusing the changed terms: {out[-400:]}")
     check("L.10", "a_terms_file_replaced_mid_play_is_refused_and_never_reaches_the_host", problems)
 
 
