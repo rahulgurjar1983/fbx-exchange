@@ -197,8 +197,11 @@ carry it, and it is a key-store column outside the journaled permissions that `m
 compares (`keys.rs:409-430`). To stop another key disarming a bot, do not give it the option.
 The page and the API give it at create (`POST /v1/keys` with `cancel_after: true`) and take or
 give it on an existing key (`PUT /v1/keys/{id}/cancel-after {"cancel_after": b}`, AAL2 session);
-`GET /v1/keys` lists it. A production key's create form is unchanged; it gets the option by that
-edit.
+`GET /v1/keys` lists it. A production key takes it at create too (owner, 2026-12-01), so a bot's
+key is never live without its timer: the production form (`operation_id`, `permissions`,
+`ip_ranges`, `withdraw`) takes an optional `cancel_after`, stored with the key's creation request;
+without trade it is 400 `permissions`; a repeat of the `operation_id` with another value is 409
+`conflict`, as another permission or range is.
 `CANCEL_AFTER_MIN` 5,000 ms, `CANCEL_AFTER_MAX` 600,000 ms (proposed). The row commits first.
 
 | Case | Answer |

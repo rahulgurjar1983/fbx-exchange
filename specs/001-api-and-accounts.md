@@ -494,7 +494,8 @@ section 9). `side` is `buy` or `sell`, `tif` is `gtc` or `ioc`. Every answer als
    places and modifies are refused 409 `held` and one ordinary `cancel_all` is journaled; the
    account stays held until a new arm or `resume` (409 `not_held` if it is not held); a disarm
    of a held timer is 409 `held`. A key without the option, or a read key, is 403 `scope`.
-   The option is off by default; it is given at create (`cancel_after: true`) or by `PUT
+   The option is off by default; it is given at create (`cancel_after: true`, in the production
+   form too) or by `PUT
    /v1/keys/{id}/cancel-after`, for any key that is not revoked, a production key included;
    giving it to a key without trade is 400 `permissions`, and a key of another account is 404
    `not_found`.
