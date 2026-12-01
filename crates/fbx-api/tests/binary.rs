@@ -6984,7 +6984,8 @@ async fn cancel_after_answer(
 
 /// Writer A, held at `lapse_cancel` once its service has fired the account's deadline and before
 /// it sends the cancel-all, so before the timer task's lapse compare-and-set: the re-arm sent
-/// there is not kept. Answers the exchange (still driving A), A's address, the key, the account
+/// there is not kept. The re-arm asks for `CANCEL_AFTER_MAX`, so a kept one would still be
+/// running when the next writer serves. Answers the exchange (still driving A), A's address, the key, the account
 /// and A's lease epoch, with A held at the stop point by the returned writer end of the FIFO.
 async fn fired_and_rearmed(
     fifos: &Path,
@@ -7014,7 +7015,7 @@ async fn fired_and_rearmed(
     let deadline = armed(addr, &key, 3, 0).await;
     wall_at(deadline + 1).await;
     let held = holding(&fifo, fbx_budget::MIN_LEASE).await;
-    let ms = u64::try_from(fbx_budget::CANCEL_AFTER_MIN.as_millis()).expect("ms");
+    let ms = u64::try_from(fbx_budget::CANCEL_AFTER_MAX.as_millis()).expect("ms");
     let (status, v) = cancel_after_answer(addr, &key, 4, ms, 1).await;
     assert_ne!(
         status, 200,
