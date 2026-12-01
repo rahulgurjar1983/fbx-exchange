@@ -33,17 +33,6 @@
   when: invites_enforced | default(true) | bool
   notify: Restart the stack
 
-- name: The custody listeners' settings are well formed
-  ansible.builtin.assert:
-    that:
-      - invites_enforced | default(true) | bool
-      - custody_listeners.private_ip is string and custody_listeners.private_ip is match('^172[.]31[.]([0-9]{1,3}[.])[0-9]{1,3}$')
-      - custody_listeners.custody_leaf_keys is string and custody_listeners.custody_leaf_keys is match('^[0-9a-f]{64}(,[0-9a-f]{64})*$')
-      - custody_listeners.operator_leaf_keys is string and custody_listeners.operator_leaf_keys is match('^[0-9a-f]{64}(,[0-9a-f]{64})*$')
-    fail_msg: "custody_listeners needs private_ip (the exchange host's 172.31 address) and custody_leaf_keys and operator_leaf_keys (comma-separated SHA-256 hex), and refuses invites_enforced=false"
-    quiet: true
-  when: custody_listeners is defined
-
 - name: The custody listeners' settings
   ansible.builtin.copy:
     dest: /opt/fbx/custody.env
@@ -77,3 +66,7 @@
     state: absent
   when: custody_listeners is not defined
   notify: Restart the stack
+
+- name: systemd reads the new unit and drop-ins before any secret or terms reach the host
+  ansible.builtin.systemd_service:
+    daemon_reload: true

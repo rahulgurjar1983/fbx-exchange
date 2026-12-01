@@ -3,6 +3,7 @@ Description=The fbx pilot's Compose stack
 Requires=docker.service
 After=docker.service network-online.target chrony.service
 Wants=network-online.target
+ConditionPathExists=!/opt/fbx/terms-pending
 
 [Service]
 Type=oneshot

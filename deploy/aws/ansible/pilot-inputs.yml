@@ -1,0 +1,166 @@
+- name: The phase is certification or production
+  ansible.builtin.assert:
+    that: phase is defined and phase in ['certification', 'production']
+    fail_msg: "phase must be certification or production; it has no default"
+    quiet: true
+
+- name: The play's variables are given
+  ansible.builtin.assert:
+    that:
+      - pilot_domain is defined and pilot_domain is string and pilot_domain | length > 0
+      - registry is defined and registry is string and registry | length > 0
+      - images is defined and images is mapping
+      - images is defined and images is mapping and (['fbx-exchange', 'fbx-minio', 'fbx-chrony', 'fbx-front'] | difference(images.keys() | list)) | length == 0
+      - primary_bucket is defined and primary_bucket is string and primary_bucket | length > 0
+      - backup_bucket is defined and backup_bucket is string and backup_bucket | length > 0
+      - test_bucket is defined and test_bucket is string and test_bucket | length > 0
+      - primary_region is defined and primary_region is string and primary_region | length > 0
+      - backup_region is defined and backup_region is string and backup_region | length > 0
+      - aws_account_id is defined and aws_account_id is string and aws_account_id | length > 0
+    fail_msg: "the play needs pilot_domain, registry, images (fbx-exchange, fbx-minio, fbx-chrony, fbx-front), primary_bucket, backup_bucket, test_bucket, primary_region, backup_region and aws_account_id; deploy/aws/pilot-play.sh passes them"
+    quiet: true
+
+- name: The invite list on the build machine
+  ansible.builtin.stat:
+    path: "{{ invites_file }}"
+  delegate_to: localhost
+  become: false
+  register: invites_source
+
+- name: The invite list is there
+  ansible.builtin.assert:
+    that: invites_source.stat.exists and invites_source.stat.isreg
+    fail_msg: "the invite list {{ invites_file }} is missing; it lists only the testers, one address a line"
+    quiet: true
+
+- name: The SMTP file on the build machine
+  ansible.builtin.stat:
+    path: "{{ smtp_file }}"
+  delegate_to: localhost
+  become: false
+  register: smtp_source
+
+- name: The SMTP file is there and owner-only
+  ansible.builtin.assert:
+    that:
+      - smtp_source.stat.exists and smtp_source.stat.isreg
+      - not (smtp_source.stat.rgrp or smtp_source.stat.wgrp or smtp_source.stat.xgrp or smtp_source.stat.roth or smtp_source.stat.woth or smtp_source.stat.xoth)
+    fail_msg: "the SMTP file {{ smtp_file }} is missing or readable by group or others; make it with deploy/aws/ses-smtp-key.sh, mode 0600"
+    quiet: true
+
+- name: The custody listeners' settings are well formed
+  ansible.builtin.assert:
+    that:
+      - invites_enforced | default(true) | bool
+      - custody_listeners.private_ip is string and custody_listeners.private_ip is match('^172[.]31[.]([0-9]{1,3}[.])[0-9]{1,3}$')
+      - custody_listeners.custody_leaf_keys is string and custody_listeners.custody_leaf_keys is match('^[0-9a-f]{64}(,[0-9a-f]{64})*$')
+      - custody_listeners.operator_leaf_keys is string and custody_listeners.operator_leaf_keys is match('^[0-9a-f]{64}(,[0-9a-f]{64})*$')
+    fail_msg: "custody_listeners needs private_ip (the exchange host's 172.31 address) and custody_leaf_keys and operator_leaf_keys (comma-separated SHA-256 hex), and refuses invites_enforced=false"
+    quiet: true
+  when: custody_listeners is defined
+
+- name: The test bucket's lifecycle expiry, from stack.tf (plan 1j section 4.2)
+  ansible.builtin.set_fact:
+    test_expiry_found: "{{ lookup('ansible.builtin.file', aws ~ '/terraform/pilot/stack.tf') | regex_findall('(?m)^  test_expiry_days += ([0-9]+)$') }}"
+
+- name: Stack.tf names the test bucket's expiry once
+  ansible.builtin.assert:
+    that: test_expiry_found | length == 1
+    fail_msg: "{{ aws }}/terraform/pilot/stack.tf must name test_expiry_days once, the test bucket's lifecycle expiry"
+    quiet: true
+
+- name: The launch terms on the build machine
+  ansible.builtin.stat:
+    path: "{{ terms_file }}"
+    get_checksum: true
+    checksum_algorithm: sha256
+  delegate_to: localhost
+  become: false
+  register: terms_source
+
+- name: The launch terms on the host
+  ansible.builtin.stat:
+    path: /opt/fbx/state/secrets/launch-terms.json
+    get_checksum: true
+    checksum_algorithm: sha256
+  register: terms_host
+
+- name: Whether the host holds a journal's secrets
+  ansible.builtin.stat:
+    path: /opt/fbx/state/secrets/master_key
+    get_checksum: false
+  register: journal_key
+
+- name: The launch terms match the host's journal
+  ansible.builtin.assert:
+    that:
+      - not terms_source.stat.exists or (terms_source.stat.isreg and not (terms_source.stat.rgrp or terms_source.stat.wgrp or terms_source.stat.xgrp or terms_source.stat.roth or terms_source.stat.woth or terms_source.stat.xoth))
+      - not terms_source.stat.exists or phase == 'certification'
+      - not (terms_source.stat.exists and journal_key.stat.exists and not terms_host.stat.exists)
+      - not (terms_host.stat.exists and not terms_source.stat.exists)
+      - not (terms_host.stat.exists and terms_source.stat.exists and terms_host.stat.checksum != terms_source.stat.checksum)
+    fail_msg: >-
+      {{ 'the launch terms ' ~ terms_file ~ ' are not an owner-only file; make them with deploy/aws/launch-terms.sh'
+         if terms_source.stat.exists and not (terms_source.stat.isreg and not (terms_source.stat.rgrp or terms_source.stat.wgrp or terms_source.stat.xgrp or terms_source.stat.roth or terms_source.stat.woth or terms_source.stat.xoth))
+         else ('launch terms launch test journals only: a ' ~ phase ~ ' play refuses ' ~ terms_file
+         if terms_source.stat.exists and phase != 'certification'
+         else ('this journal was launched without terms: wipe it first (pilot-wipe.sh), or move ' ~ terms_file ~ ' away to keep it at record format 1'
+         if terms_source.stat.exists and journal_key.stat.exists and not terms_host.stat.exists
+         else ('the host was launched with terms the build machine does not hold (' ~ terms_file ~ '); restore that file, the play never drops them'
+         if terms_host.stat.exists and not terms_source.stat.exists
+         else "the host's launch terms differ from the build machine's " ~ terms_file ~ '; a journal keeps the terms it was launched with'))) }}
+    quiet: true
+
+- name: The host's phase marker
+  ansible.builtin.slurp:
+    src: /opt/fbx/phase
+  register: phase_marker
+  failed_when: false
+
+- name: The host's phase is this play's phase
+  ansible.builtin.assert:
+    that: phase_marker.content is not defined or (phase_marker.content | b64decode | trim) == phase
+    fail_msg: "this is a {{ (phase_marker.content | default('') | b64decode | trim) }} host; a {{ phase }} play refuses it"
+    quiet: true
+
+- name: What an unmarked host holds in /opt/fbx/state
+  ansible.builtin.find:
+    paths: /opt/fbx/state
+    file_type: any
+    hidden: true
+  register: held_state
+  when: phase_marker.content is not defined
+
+- name: Whether an unmarked host has Docker
+  ansible.builtin.stat:
+    path: /usr/bin/docker
+  register: docker_binary
+  when: phase_marker.content is not defined
+
+- name: Whether an unmarked host holds the fbx_postgres volume's folder
+  ansible.builtin.stat:
+    path: /var/lib/docker/volumes/fbx_postgres
+  register: held_volume_folder
+  when: phase_marker.content is not defined
+
+- name: Whether an unmarked host holds the fbx_postgres volume
+  ansible.builtin.command:
+    argv: [docker, volume, ls, -q, --filter, "name=^fbx_postgres$"]
+  register: held_volume
+  changed_when: false
+  failed_when: false
+  when: phase_marker.content is not defined and docker_binary.stat.exists
+
+- name: Docker answers for an unmarked host
+  ansible.builtin.assert:
+    that: held_volume.rc is defined and held_volume.rc == 0
+    fail_msg: "Docker did not answer whether the fbx_postgres volume exists ({{ held_volume.stderr | default(held_volume.msg | default('')) }}); the play refuses an unmarked host it cannot read"
+    quiet: true
+  when: phase_marker.content is not defined and docker_binary.stat.exists
+
+- name: An unmarked host holds no state
+  ansible.builtin.assert:
+    that: held_state.matched == 0 and not held_volume_folder.stat.exists and (held_volume.stdout | default('') | trim) == ''
+    fail_msg: "this host has no phase marker but holds state ({{ held_state.matched }} entries in /opt/fbx/state, fbx_postgres {{ 'there' if (held_volume.stdout | default('') | trim) or held_volume_folder.stat.exists else 'absent' }}); a {{ phase }} play refuses it: wipe it with pilot-wipe.sh, or the owner decides"
+    quiet: true
+  when: phase_marker.content is not defined

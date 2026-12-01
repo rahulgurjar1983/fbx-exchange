@@ -9,8 +9,8 @@
     smtp_file: "{{ lookup('env', 'HOME') }}/.config/fbx/pilot-ses-smtp.yml"
     terms_file: "{{ lookup('env', 'HOME') }}/.config/fbx/pilot-launch-terms.json"
   tasks:
-    - name: The terms rule, read before any change
-      ansible.builtin.import_tasks: pilot-terms.yml
+    - name: Every input, the host's phase and the terms rule, read before any change
+      ansible.builtin.import_tasks: pilot-inputs.yml
 
     - name: The host's common ground
       ansible.builtin.import_tasks: pilot-common.yml
