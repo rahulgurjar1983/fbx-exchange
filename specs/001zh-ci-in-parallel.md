@@ -598,3 +598,27 @@ Not yet slot-safe, for a later slice (rare; none is a collision of two live jobs
 - `crates/fbx-api/tests/binary.rs:1425-1472` set `FBX_LISTEN` to `127.0.0.1:8080` and the private
   listeners to `:8081` and `:8082` (section 3, not yet proven; slice 5's V8).
 
+
+### Codex review of the merged slice, round 1 (class C), and rulings
+
+Review file: `~/claude/fbx-next/design-review-2026-11-18/ci-slots-codex1.txt` (5 findings and one
+question, on head 524fb9fb). Rulings, each checked against the code:
+
+1. `check/minio_lock_race_selftest.sh:139`, `:157` compare every `/dev/shm/fbx-minio-race.*` on the
+   host before and after; another slot's live race check shows as a leftover. ACCEPTED, for slice
+   5 (a false red only once a server has two runners): the check gets its own parent directory.
+2. `check/test_db_volume_selftest.sh:22`, `:37` compare every dangling Docker volume on the host.
+   ACCEPTED, for slice 5, same reason: select the test's own volumes by label.
+3. `check/caddy_errors.py:138-151` port pick by bind-close-reuse. Already listed above; slice 5.
+4. `check/ci_cleanup.sh:41` takes down any Compose project under the job's workspace, so a
+   checkout nested in another slot's workspace would be taken. REBUTTED: no slot's checkout is
+   nested in another's. Runner work dirs are siblings
+   (`/srv/data/runners/actions-runner-<repo>[-r<k>]/_work`, RUNNERS.md) and agent runs live under
+   `/srv/data/agent-work/<slot>/runs/` (section 9).
+5. The host-wide marker lock of `check/pilot_identity_local.py:410` makes identity runs of several
+   slots take turns (about 218 s each). ACCEPTED as a cost, not a collision: it is C7's fix by
+   design. Slice 5's V8 measures `docker-smoke` beside others against its 50-minute bound.
+
+Question: are today's registrations at `~/actions-runner-*/.runner`? Yes: read on both servers
+on 2026-12-01 (`ssh ... 'for r in ~/actions-runner-*/.runner; do ...'`): `fbx-exchange-dl380-1` and
+`fbx-exchange-dl380-2` are there, each giving slot `r1`.
