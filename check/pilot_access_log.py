@@ -386,6 +386,7 @@ KNOWN_COMPOSITION = {
     ("main.rs", "async fn serve("): {"merge"},
     ("internal.rs", "impl Routes {"): {"route"},
     ("internal.rs", "fn with_state_routes("): {"route"},
+    ("unavailable.rs", "pub fn holding(state: State) -> axum::Router {"): {"route", "fallback"},
 }
 
 
@@ -419,9 +420,11 @@ def api_routes():
     auth_router = rust_body(API / "auth.rs", "pub fn router(&self) -> Router {")
     route_fn = rust_body(API / "auth.rs", "fn route(method: &Method, path: &str) -> Option<Route> {")
     flows = re.search(r'^const FLOWS: \[&str; \d+\] = \[([^\]]*)\];', (API / "auth.rs").read_text(), re.M)
-    if None in (http, auth_router, route_fn, flows):
-        return set(), ["crates/fbx-api's router(), the proxy's router(), route() or FLOWS is not where this check reads them"]
+    holding = rust_body(API / "unavailable.rs", "pub fn holding(state: State) -> axum::Router {")
+    if None in (http, auth_router, route_fn, flows, holding):
+        return set(), ["crates/fbx-api's router(), the proxy's router(), route(), FLOWS or the standby's holding() is not where this check reads them"]
     routes |= set(re.findall(r'\.route\(\s*"([^"]+)"', http))
+    routes |= set(re.findall(r'\.route\(\s*"([^"]+)"', holding))
     for r in re.findall(r'\.route\(\s*"([^"]+)"', auth_router):
         if r != "/auth/{*rest}":
             routes.add(r)
