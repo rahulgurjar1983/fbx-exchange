@@ -7066,7 +7066,9 @@ async fn keys_make_inner(
     }
 }
 
-fn production_form(body: &[u8]) -> Result<([u8; 16], Permissions, Vec<IpNet>), ApiError> {
+type ProductionForm = ([u8; 16], Permissions, Vec<IpNet>, bool);
+
+fn production_form(body: &[u8]) -> Result<ProductionForm, ApiError> {
     let bad = || {
         ApiError::new(
             StatusCode::BAD_REQUEST,
@@ -7076,7 +7078,17 @@ fn production_form(body: &[u8]) -> Result<([u8; 16], Permissions, Vec<IpNet>), A
     };
     let v: Value = serde_json::from_slice(body).map_err(|_error| bad())?;
     let fields = v.as_object().ok_or_else(bad)?;
-    if fields.len() != 4
+    let cancel_after = match fields.get("cancel_after") {
+        None => false,
+        Some(Value::Bool(on)) => *on,
+        Some(_) => return Err(bad()),
+    };
+    let size = if fields.contains_key("cancel_after") {
+        5
+    } else {
+        4
+    };
+    if fields.len() != size
         || !["operation_id", "permissions", "ip_ranges", "withdraw"]
             .iter()
             .all(|k| fields.contains_key(*k))
@@ -7105,19 +7117,24 @@ fn production_form(body: &[u8]) -> Result<([u8; 16], Permissions, Vec<IpNet>), A
         .map(|r| r.as_str().and_then(|s| s.parse().ok()))
         .collect::<Option<Vec<_>>>()
         .ok_or_else(bad)?;
-    Ok((operation, permissions, ranges))
+    Ok((operation, permissions, ranges, cancel_after))
 }
 
 async fn production_make(st: &Arc<AppState>, account: AccountId, body: &[u8]) -> Response {
-    let (operation, permissions, ranges) = match production_form(body) {
+    let (operation, permissions, ranges, cancel_after) = match production_form(body) {
         Ok(form) => form,
         Err(e) => return st.error(e),
     };
     let made = match st
         .bounded(
             "the key store is unavailable",
-            st.keys
-                .create_production(account, operation, permissions, &ranges),
+            st.keys.create_production_with_cancel_after(
+                account,
+                operation,
+                permissions,
+                &ranges,
+                cancel_after,
+            ),
         )
         .await
     {
@@ -7173,7 +7190,7 @@ fn scopes_form(body: &[u8]) -> Result<(Permissions, Vec<IpNet>), ApiError> {
     let bad = || ApiError::new(StatusCode::BAD_REQUEST, "body", "invalid key request");
     let mut form: Value = serde_json::from_slice(body).map_err(|_error| bad())?;
     let fields = form.as_object_mut().ok_or_else(bad)?;
-    if fields.contains_key("operation_id") {
+    if fields.contains_key("operation_id") || fields.contains_key("cancel_after") {
         return Err(bad());
     }
     fields.insert(
@@ -7181,7 +7198,7 @@ fn scopes_form(body: &[u8]) -> Result<(Permissions, Vec<IpNet>), ApiError> {
         json!("00000000000000000000000000000000"),
     );
     let encoded = serde_json::to_vec(&form).map_err(|_error| bad())?;
-    let (_, permissions, mut ranges) = production_form(&encoded)?;
+    let (_, permissions, mut ranges, _) = production_form(&encoded)?;
     ranges.sort_unstable_by_key(ToString::to_string);
     ranges.dedup();
     Ok((permissions, ranges))

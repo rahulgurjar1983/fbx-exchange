@@ -615,7 +615,30 @@ impl Keys {
         permissions: Permissions,
         ranges: &[IpNet],
     ) -> Result<ProductionCreation, KeyError> {
+        self.create_production_with_cancel_after(account, operation_id, permissions, ranges, false)
+            .await
+    }
+
+    /// As [`Keys::create_production`], with the `cancel_after` option set to `cancel_after` in
+    /// the same insert and kept with the creation request (plan 1zl section 7.1), so a repeat of
+    /// the operation with another value conflicts.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`KeyError::InvalidPermission`] when the option is asked for a key without
+    /// trade, and as [`Keys::create_production`] does.
+    pub async fn create_production_with_cancel_after(
+        &self,
+        account: AccountId,
+        operation_id: [u8; 16],
+        permissions: Permissions,
+        ranges: &[IpNet],
+        cancel_after: bool,
+    ) -> Result<ProductionCreation, KeyError> {
         permissions.validate_ranges(ranges)?;
+        if cancel_after && !permissions.can_trade() {
+            return Err(KeyError::InvalidPermission("cancel_after".to_owned()));
+        }
         if self.fence.is_none() {
             return Err(KeyError::Other("no key fence".into()));
         }
@@ -635,8 +658,9 @@ impl Keys {
         let inserted = tx
             .execute(
                 "INSERT INTO api_key (id, account, operation_id, permissions, ranges, wrap_nonce, \
-             wrapped_key, secret_nonce, secret, state, origin, creation_permissions, creation_ranges) \
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'creating','production',$4,$5) \
+             wrapped_key, secret_nonce, secret, state, origin, creation_permissions, creation_ranges, \
+             cancel_after, creation_cancel_after) \
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'creating','production',$4,$5,$10,$10) \
              ON CONFLICT (account, operation_id) DO NOTHING",
                 &[
                     &id.as_slice(),
@@ -648,6 +672,7 @@ impl Keys {
                     &wrapped,
                     &secret_nonce.as_slice(),
                     &sealed,
+                    &cancel_after,
                 ],
             )
             .await?
@@ -662,7 +687,8 @@ impl Keys {
         } else {
             let row = tx
                 .query_one(
-                    "SELECT id, state, creation_permissions, creation_ranges FROM api_key \
+                    "SELECT id, state, creation_permissions, creation_ranges, creation_cancel_after \
+                 FROM api_key \
                  WHERE account = $1 AND operation_id = $2 FOR UPDATE",
                     &[
                         &account.get().to_be_bytes().as_slice(),
@@ -672,7 +698,10 @@ impl Keys {
                 .await?;
             let existing_permissions: Vec<String> = row.get(2);
             let existing_ranges: Vec<String> = row.get(3);
-            if read_permissions(&existing_permissions)? != permissions || existing_ranges != ranges
+            let existing_cancel_after: bool = row.get(4);
+            if read_permissions(&existing_permissions)? != permissions
+                || existing_ranges != ranges
+                || existing_cancel_after != cancel_after
             {
                 return Err(KeyError::Conflict);
             }

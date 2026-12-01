@@ -1,4 +1,5 @@
 ALTER TABLE public.api_key ADD COLUMN cancel_after boolean NOT NULL DEFAULT false;
+ALTER TABLE public.api_key ADD COLUMN creation_cancel_after boolean NOT NULL DEFAULT false;
 CREATE TABLE public.cancel_after (
     account bytea PRIMARY KEY CHECK (octet_length(account) = 16),
     arm bigint NOT NULL CHECK (arm >= 0),
