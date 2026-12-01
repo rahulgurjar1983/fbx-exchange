@@ -23,7 +23,7 @@ use fbx_server::{Handled, KeyView, Markets, Request, Writer};
 use hmac::Mac;
 use ipnet::IpNet;
 use serde_json::{Value, json};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio_postgres::Client;
 
 use crate::clock::Clock;
@@ -1216,6 +1216,8 @@ struct AppState {
     timer_progress: watch::Sender<(Duration, u64, u64)>,
     timer_records: watch::Sender<usize>,
     timer_changes: Arc<tokio::sync::Semaphore>,
+    #[cfg(feature = "test-util")]
+    timer_messages: watch::Sender<bool>,
     journal: Client,
     generation: String,
     seal_interval_ms: u64,
@@ -2046,6 +2048,7 @@ impl App {
             u64::try_from(service.custody_lease.as_millis()).map_err(|e| e.to_string())?;
         let service = Box::new(Service::new(writer, clock, feed, service));
         let service = before_the_loop(service, backup, &timers, recovery, revocations).await?;
+        let timer_changes = Arc::new(Semaphore::new(fbx_budget::TIMER_CHANGES_WAITING));
         let (out, watches) = Outlets::new(&service, &mono, lapsed);
         let (stop, stop_rx) = watch::channel(false);
         let cause = Arc::clone(&out.cause);
@@ -2077,9 +2080,9 @@ impl App {
                 timers,
                 timer_progress: watch::channel((Duration::ZERO, 0, 0)).0,
                 timer_records: watch::channel(0).0,
-                timer_changes: Arc::new(tokio::sync::Semaphore::new(
-                    fbx_budget::TIMER_CHANGES_WAITING,
-                )),
+                timer_changes,
+                #[cfg(feature = "test-util")]
+                timer_messages: watch::channel(true).0,
                 journal,
                 generation,
                 seal_interval_ms,
@@ -2409,6 +2412,13 @@ impl App {
     #[must_use]
     pub fn timer_progress_for_test(&self) -> watch::Receiver<(Duration, u64, u64)> {
         self.state.timer_progress.subscribe()
+    }
+
+    /// Holds, or lets go, every committed cancel-after change's message to the service, so a test
+    /// can run the service and the timer task between a store commit and its delivery.
+    #[cfg(feature = "test-util")]
+    pub fn hold_timer_messages_for_test(&self, hold: bool) {
+        self.state.timer_messages.send_replace(!hold);
     }
 
     /// The lapse records the timer task still holds, as of its last look. It only reads.
@@ -2911,8 +2921,6 @@ async fn record_one(
 /// A store or a service that does not answer leaves it to the next look; the timer task ends
 /// only by its own checks.
 async fn reconcile(state: &AppState) {
-    #[cfg(feature = "test-util")]
-    let _ = crate::test_pause::pause_for_test("timer_look").await;
     let Ok(Ok(live)) = tokio::time::timeout(state.config.lookup_bound, state.timers.live()).await
     else {
         return;
@@ -7002,7 +7010,10 @@ async fn cancel_after(
         };
         let deadline = judged.message(&timer);
         #[cfg(feature = "test-util")]
-        let _ = crate::test_pause::pause_for_test("timer_message").await;
+        {
+            let mut open = committing.timer_messages.subscribe();
+            let _ = open.wait_for(|open| *open).await;
+        }
         if let Some(deadline) = deadline {
             committing
                 .timer(account, timer.arm, deadline)
