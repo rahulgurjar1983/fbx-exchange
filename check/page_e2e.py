@@ -1,4 +1,4 @@
-import calendar
+import email.utils
 import hashlib
 import json
 import os
@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -315,16 +316,15 @@ def main_page(stage=None):
 
 
 CACHE_OLD = ROOT / "check" / "page_e2e" / "cache_old"
-CACHE_FILE_TIME = calendar.timegm((2026, 1, 1, 0, 0, 0))
 CACHE_RELEASES = {"old": {"html": "FBX", "color_bg": "", "js": "old"},
                   "a": {"html": "FbatchEx", "color_bg": "#0A0A0A", "js": "a"},
                   "b": {"html": "FbatchEx", "color_bg": "#0B0B0B", "js": "b"}}
 CADDY_SERVING = '"msg":"serving initial configuration"'
 
 
-def aged(path):
+def aged(path, when):
     for item in [path, *path.rglob("*")]:
-        os.utime(item, (CACHE_FILE_TIME, CACHE_FILE_TIME))
+        os.utime(item, (when, when))
 
 
 def docker(*args, timeout=600):
@@ -334,14 +334,14 @@ def docker(*args, timeout=600):
     return r.stdout
 
 
-def cache_release(tmp, tag, name):
+def cache_release(tmp, tag, name, when):
     context = tmp / name
     shutil.copytree(ROOT / "deploy" / "front", context)
     with open(context / "site" / "app.css", "a") as f:
         f.write(f"\n:root {{\n  --color-bg: {CACHE_RELEASES[name]['color_bg']};\n}}\n")
     with open(context / "site" / "app.js", "a") as f:
         f.write(f'\ndocument.documentElement.dataset.fbxRelease = "{CACHE_RELEASES[name]["js"]}";\n')
-    aged(context)
+    aged(context, when)
     image = f"fbx-front:{tag}-{name}"
     override = tmp / f"{name}.compose.json"
     override.write_text(json.dumps({"services": {"front": {"image": image, "build": {"context": str(context)}}}}))
@@ -379,6 +379,7 @@ def cache_front(tag, name, images, old):
 
 def cache_page():
     tag = f"fbx-cache-{os.getpid()}"
+    when = int(time.time()) // 2
     images = {}
     rc = 1
     try:
@@ -387,9 +388,9 @@ def cache_page():
             os.chmod(tmp, 0o755)
             old = tmp / "old"
             shutil.copytree(CACHE_OLD, old)
-            aged(old)
+            aged(old, when)
             for name in ("a", "b"):
-                images[name] = cache_release(tmp, tag, name)
+                images[name] = cache_release(tmp, tag, name, when)
             images["test"] = f"fbx-page-test:{tag}"
             docker("build", "-q", "-t", images["test"], str(ROOT / "check" / "page_e2e"), timeout=2400)
             docker("run", "-d", "--name", f"{tag}-net", "--network", "none", "--user", "65532:65532", "--cap-drop", "ALL",
@@ -398,6 +399,7 @@ def cache_page():
                 ["docker", "run", "-i", "--rm", "--name", f"{tag}-browser", "--network", f"container:{tag}-net",
                  "--user", f"{os.getuid()}:{os.getgid()}", "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true",
                  "--shm-size", "1g", "-e", "HOME=/tmp", "--tmpfs", "/tmp", "-e", f"FBX_CACHE_RELEASES={json.dumps(CACHE_RELEASES)}",
+                 "-e", f"FBX_CACHE_LAST_MODIFIED={email.utils.formatdate(when, usegmt=True)}",
                  "--entrypoint", "python3", images["test"], "-I", "-u", "/test/cache_browser.py"],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
             front = None

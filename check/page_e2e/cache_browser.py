@@ -7,12 +7,15 @@ import sys
 from playwright.sync_api import sync_playwright
 
 BASE = "http://127.0.0.1:8081"
-OLD_LAST_MODIFIED = "Thu, 01 Jan 2026 00:00:00 GMT"
+OLD_LAST_MODIFIED = os.environ["FBX_CACHE_LAST_MODIFIED"]
 FACTS = """() => ({
   html: document.title,
   color_bg: getComputedStyle(document.documentElement).getPropertyValue("--color-bg").trim().toUpperCase(),
   js: document.documentElement.dataset.fbxRelease || null,
 })"""
+TAKEN = """() => performance.getEntriesByType("resource")
+  .filter((e) => /\\/app\\.(css|js)(\\?|$)/.test(e.name))
+  .map((e) => ({name: e.name.replace(location.origin, ""), transfer: e.transferSize, body: e.decodedBodySize}))"""
 VERSIONED = re.compile(r"^(/[^?#]+)\?v=([0-9a-f]{64})$")
 failures = []
 
@@ -55,6 +58,19 @@ def old_premise(page):
          f"the release before this fix serves /app.css with no Cache-Control and Last-Modified {OLD_LAST_MODIFIED}: {got}")
 
 
+def from_cache(ctx, how):
+    probe = opened(ctx)
+    taken = probe.evaluate(TAKEN)
+    probe.close()
+    names = sorted(t["name"] for t in taken)
+    cached = names == ["/app.css", "/app.js"] and all(t["transfer"] == 0 and t["body"] > 0 for t in taken)
+    need(cached, f"old -> b, before the swap ({how}): another tab takes /app.css and /app.js from the browser's cache "
+                 f"(transferSize 0, body read): {taken}")
+    if not cached:
+        say("RESULT", "FAIL", "the browser did not cache the old release, so the swap would prove nothing")
+        sys.exit(1)
+
+
 def scenario(browser, first, releases):
     swap(first)
     held = {}
@@ -66,6 +82,8 @@ def scenario(browser, first, releases):
         held[how] = (ctx, page)
     if first == "old":
         old_premise(held["reload"][1])
+        for how, (ctx, _) in held.items():
+            from_cache(ctx, how)
     swap("b")
     ctx, page = held["reload"]
     page.reload()
@@ -105,6 +123,19 @@ def fingerprints(browser):
              f"{ref}: the file served at {found.group(1)} answers {answer.status} with sha256 {digest}")
         need(answer.headers.get("cache-control") == "no-cache",
              f"{found.group(1)} carries Cache-Control no-cache: {answer.headers.get('cache-control')!r}")
+    css = page.request.get("/app.css")
+    again = page.request.get("/app.css", headers={"If-None-Match": css.headers.get("etag", "")})
+    got = (again.status, again.headers.get("cache-control"))
+    need(css.headers.get("etag") and got == (304, "no-cache"),
+         f"/app.css asked again with its ETag {css.headers.get('etag')} answers 304 with Cache-Control no-cache: {got}")
+    missing = page.request.get("/missing.css")
+    got = (missing.status, missing.headers.get("cache-control"))
+    need(got == (404, "no-cache"), f"a missing file of the site answers 404 with Cache-Control no-cache: {got}")
+    for path in ("/v1/session", "/auth/sessions/whoami"):
+        answer = page.request.get(path)
+        control = answer.headers.get("cache-control")
+        need(control != "no-cache", f"{path} (no exchange behind this front) answers {answer.status} with Cache-Control {control!r}, "
+                                    "not the page files' no-cache")
     ctx.close()
 
 
