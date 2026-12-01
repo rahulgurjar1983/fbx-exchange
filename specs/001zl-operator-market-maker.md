@@ -300,6 +300,33 @@ re-armed in time". The cost against the round-4 design: a lapse's cancel-all wai
 call (at most `LOOKUP_BOUND`); places are refused meanwhile, so only fills of resting orders can
 happen in that call.
 
+(b') **A fire is told as provisional** (round 9, F2). A change refused only because the
+service's check found its arm passed, while the store's own reading under the lock has not
+reached the deadline and no lapse is taken, is refused 503 `unavailable` ("the deadline passed
+by the exchange's clock and the key store has not decided the lapse yet; send the same op
+again"), never `timer_lapsed`: another change may still supersede the fire, so nothing may say
+the orders are being cancelled. `timer_lapsed` is answered only when the store's row is lapsing
+or held, or its own reading has passed the deadline.
+
+(b'') **An adopted arm is never fired early** (round 9, F1). The service takes a store row while
+it runs in two ways: the look, and a superseded lapse's answer. With the wall clock trusted it
+uses the row's wall deadline, as before. With the wall clock untrusted it cannot judge the wall
+deadline, and it does not fire the row at once (round 8 did, and so fired an arm the client had
+just been told was armed): the entry's monotonic deadline is the reading plus the row's timeout,
+which is at or after the true deadline because the row was committed at or before now. So such
+an arm fires at most one timeout late, never early; the drift rule, which needs the arm's own
+reading, is not applied to it; and the arm's own message, whose deadlines are exact, replaces it
+while it has not fired. A start still loads every armed row due at once while the wall clock is
+untrusted, and within `TIMER_RESTART_MARGIN` of its deadline (Leadership): that is the
+restart's fail-closed rule, which the explorer exempts by name.
+
+*Does the store's lapse compare-and-set check the deadline?* No. The service fires on its two
+clocks: the monotonic deadline, and the drift rule, both of which exist because the wall clock
+can be wrong. A store that refused a lapse whose wall deadline had not passed by its own reading
+would make the wall clock the only judge and undo them, exactly when the wall clock runs behind.
+The store's authority is the order of changes and lapses on the row (rule a); the deadline of an
+unchanged arm is the service's, and (b'') keeps the service from firing an arm early.
+
 (c) **A crash at any point** leaves the row `armed` with its deadline passed (loaded due),
 `lapsing` (loaded owed), `held`, or a newer arm the store committed in time. Nothing owed lives
 only in memory: the service's `fired`/`owed` are rebuilt from the row.
@@ -340,7 +367,15 @@ balances only (`book.rs:1093`). It cancels nothing and replays as recorded: harm
 3 journals an origin, the journal cannot tell a timer cancel from a client's; `cancel_after_event`
 is the timer's audit.
 
-**Clock.** The service's readings are the clock. An entry fires when its monotonic deadline has
+**Clock.** The service's readings are the clock. Chrony slews the wall clock at up to 83,333 ppm,
+and Linux applies the same frequency adjustment to `CLOCK_MONOTONIC`, which Rust's `Instant`
+reads, so slewing cannot open a gap between them; only a step can. The pilot host
+(`deploy/aws/chrony.host.conf`, `makestep 1.0 3`) steps only for an offset above 1 s during the
+first three clock updates after chronyd starts, and the kernel steps the wall clock back 1 s at
+an inserted leap second (chrony's default `leapsecmode system`). Either can trip the 1 s drift
+rule and fire every armed timer at once (fail closed). Proposed, not built: `leapsecmode slew`
+and serving only after chrony's first updates (sources: chrony.conf(5) `makestep`,
+`maxslewrate`, `leapsecmode`; clock_gettime(2) `CLOCK_MONOTONIC`; Rust `std::time::Instant`). An entry fires when its monotonic deadline has
 passed, or, while the wall clock is trusted, when its wall deadline has passed or the two clocks
 have drifted apart by more than `TIMER_WITNESS_BOUND` (proposed 1,000 ms) since the arm, as after
 a suspend or a step. While wall time is untrusted (`clock.rs:19-24`) arms and disarms are refused
