@@ -65,6 +65,7 @@ server. Only `check` is a required status check on `main`.
 | `check` | the three scripts and every helper and fixture they run: `$root/check/...` names 33 distinct files (`grep -noE '\$root/check/[A-Za-z0-9_./-]+' check/pilot_deploy.sh check/pilot_node.sh check/pilot_cert.sh`); Python helpers import from `check/` (`check/plan_w1_kinds.py:28`); the test hosts build with all of `check/` as a build context (`check/pilot_play.py:513`, `check/pilot_cert_play.py:482`); the decision script and this list live here too |
 | `deploy` | the Terraform and Ansible trees, Compose files, Dockerfiles and site the scripts read |
 | `crates`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml` | the checks run the exchange built from this source (below) |
+| `.cargo` | Cargo reads `.cargo/config.toml` from the directory it builds in, so a new one changes the `fbx-exchange` build of `check/pilot_custody_tls.py:65`. It does not exist today; it is listed so that adding it runs the job (Codex part 2 round 1, finding 1) |
 | `Dockerfile`, `.dockerignore` | `deploy/compose.yaml:121-124` builds the `install` image from the repo root with this Dockerfile, which copies `crates` (`Dockerfile:6-7`) |
 | `docs/pilot-runbook.md` | read by `check/runbook_tfvars.py:8`, run by `check/pilot_deploy.sh` |
 | `specs/001zb-pilot-custody-deploy.md` | read by `check/runbook_tfvars.py:9` and `check/plan_w1_kinds.py:7`, run by `check/pilot_cert.sh` |
@@ -169,8 +170,9 @@ not `pull_request` runs everything. A pull request can edit `ci.yml` and so its 
   `persist-credentials: false`, then one step `check/ci_changes.sh "$GITHUB_EVENT_NAME" "$BASE" "$HEAD"`
   with `BASE` and `HEAD` from the pull request's base and head SHAs, and the job output `deploy`
   from that step.
-- G4: `check/ci_deploy_paths.txt` is not empty, has only literal paths that exist in the tree,
-  and lists `.github/workflows/ci.yml`, `check`, `crates` and `deploy`.
+- G4: `check/ci_deploy_paths.txt` is not empty, has only literal paths inside the tree,
+  and lists `.cargo`, `.github/workflows/ci.yml`, `check`, `crates` and `deploy`; every entry
+  but `.cargo` (reserved, absent today) must exist.
 
 ## 7. Verification
 
@@ -201,3 +203,26 @@ Both change `.github/workflows/ci.yml`. When #248 merges first, this branch is m
 step and `check/test_env.sh` in place of its PostgreSQL service and MinIO, as #248 does for
 `check`; `changes` and `ci-gate` take the slot step first if #248's rule G4 asks it of every
 job; the selftest line this part adds to "spec checks" sits apart from #248's lines.
+
+## 10. Codex review, round 1 (class C), and rulings
+
+Review file: `~/claude/fbx-next/design-review-2026-11-18/ci-split-codex1.txt` (4 findings, on head
+`3fe109e4`). It found no skipped-versus-cancelled confusion in the gate, no path where a failed
+or crashed decision gives a green gate with `deploy-offline` skipped, and called the time limits
+(about 1.57 and 1.54 times the measurements) plausible first limits, to be measured cold and warm.
+
+1. `.cargo` missing from the path list: a new `.cargo/config.toml` changes the `fbx-exchange`
+   build in `check/pilot_custody_tls.py:65` while the decision skips the job. ACCEPTED: `.cargo`
+   is listed as a reserved path; `check/ci_jobs.py` requires it and allows it to be absent; the
+   selftests gained the case (failing first).
+2. `strict: false` lets a pull request that passed against an older `main` merge untested against
+   the newer one. REBUTTED for this part: it is owner decision 3 of plan 1zh (2026-11-28), true of
+   every check today with `check` required, and not changed by this part; `main`'s full run after
+   each merge is the agreed backstop.
+3. Fork pull requests run on the persistent self-hosted runners and could tamper with later jobs,
+   the gate included. REBUTTED for this part: the repository is private with one owner, and plan
+   1zh section 12 and Codex ruling 1 keep disposable runners for when outside contributors arrive.
+   This part adds no new exposure: the gate runs on the same runners as `check` today.
+4. No `merge_group` trigger, so a merge queue with `ci-gate` required would wait for ever.
+   ACCEPTED as a note, no change: no merge queue is enabled; `check/ci_changes.sh` answers `run`
+   for `merge_group` (its selftest has the case), so adding the trigger later runs everything.
