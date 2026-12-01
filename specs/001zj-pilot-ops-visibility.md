@@ -195,8 +195,10 @@ In `deploy/aws/terraform/pilot` (the stack that owns the exchange instance, its 
   The front image moves to that digest (its one pin, `deploy/front/Dockerfile`); method, path,
   address, user agent and TLS version are early, the two upstream timings stay late.
 - **Errors raised before any handler (2026-12-01).** Caddy 2.11 answers a method over 32 bytes
-  with an error before the handler chain, so no early field is set; it goes to `handle_errors`
-  (from #246). There the same maps run and the fields are appended only when
+  with an error before the handler chain, so no early field is set (400 and 405 are the only
+  such statuses in `serveHTTP` at v2.11.9). A separate `handle_errors 400 405` block runs before
+  #246's `handle_errors`, which stays identical to the local front's (`check/caddy_errors.py`), and
+  #246's block still answers after it (spiked: the long method is still answered 502). There the same maps run and the fields are appended only when
   `{http.error.trace}` is empty, which holds only for errors raised before a handler (a handler's
   error carries its trace, so no field is added twice). Spike line:
   `"size":24,"status":502,"path":"/v1/orders/{id}"`.
