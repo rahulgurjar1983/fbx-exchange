@@ -44,8 +44,9 @@
 //!   of a breach that could not be recorded in the journal (plan 1j hardening). Certification
 //!   and production need it; `local` may leave it unset, and then nothing is marked. A start
 //!   refuses, before anything connects, if the directory is missing or not writable, or holds
-//!   the marker; only the on-call clears it (`docs/pilot-runbook.md`, "Clearing a breach
-//!   marker").
+//!   the marker; a standby asks again once it has taken the lease, and a marker then refuses
+//!   the take and releases the lease. Only the on-call clears it (`docs/pilot-runbook.md`,
+//!   "Clearing a breach marker").
 //! - Optional: `FBX_REGISTRATION_INVITES`, the path to the registration invite file; requires Kratos.
 //! - Optional: `FBX_LAUNCH_TERMS`, the path to a test journal's custody terms (spec 1z): an
 //!   owner-only JSON file of `operators`, `rails` and, both or neither, `limits` and `markets`.
@@ -1534,6 +1535,7 @@ async fn leased(
     bound: &[listeners::Bound],
 ) -> Result<Result<(JournalDb, launch_terms::Start, tokio::time::Instant), String>, StartEnded> {
     let (db, deadline) = standby(s, bound).await?;
+    let db = unmarked_after_the_take(s.state.as_ref(), db, deadline).await?;
     let launched = by(deadline, "the launch record read", async {
         #[cfg(feature = "test-util")]
         pause_for_test("take_record").await?;
@@ -1556,6 +1558,28 @@ async fn leased(
         backup,
     )?;
     Ok(Ok((db, start, deadline)))
+}
+
+/// Asks `FBX_STATE_DIR` for a breach marker again once the lease is taken (plan 1j hardening): a
+/// standby passed the check at its start, and a writer may have marked a breach it could not
+/// record since. A marker refuses the take as it refuses a start; the lease is released in the
+/// time left before `deadline`.
+async fn unmarked_after_the_take(
+    state: Option<&BreachMarker>,
+    db: JournalDb,
+    deadline: tokio::time::Instant,
+) -> Result<JournalDb, StartEnded> {
+    let Some(Err(e)) = state.map(BreachMarker::refuse_if_marked) else {
+        return Ok(db);
+    };
+    let why = format!("after the take: the start is refused: {e}");
+    released_by(db, deadline)
+        .await
+        .map_err(|ended| match ended {
+            StartEnded::Failed(e) => StartEnded::Failed(format!("{why}; {e}")),
+            late @ StartEnded::Late(_) => late,
+        })?;
+    Err(StartEnded::Failed(why))
 }
 
 /// Releases the lease at a refusal reached within `deadline`, in the time left before it: a
