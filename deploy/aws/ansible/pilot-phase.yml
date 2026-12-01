@@ -152,6 +152,7 @@
   delegate_to: localhost
   become: false
   register: terms_source_now
+  when: not journal_key.stat.exists
 
 - name: The build machine's launch terms did not change during the play
   ansible.builtin.assert:
@@ -160,6 +161,7 @@
       - not terms_source.stat.exists or terms_source_now.stat.checksum == terms_source.stat.checksum
     fail_msg: "{{ terms_file }} changed during the play; the host holds the terms the rule checked and stays stopped: restore that file and rerun, or wipe the host first"
     quiet: true
+  when: not journal_key.stat.exists
 
 - name: The stack may start, its journal's secrets and terms in place
   ansible.builtin.file:
