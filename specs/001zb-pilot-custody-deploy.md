@@ -1566,3 +1566,25 @@ Test plumbing:
 Wrong builds (each must turn its check red at run time): L.7 without the daemon-reload, and
 without the stop; L.10 with the second copy from the source back; L.8 with the invite asserts
 back after `pilot-common.yml`; K.3 with the old task name.
+
+#### 16.9.1 Codex review round 3 (`1zb-gaps-codex3.txt`, 3 findings, all taken)
+
+1. **A source re-read on a journal host refused after changes (P2).** The last read of the
+   build machine's terms ran on every host. On a host whose journal existed before the play,
+   it refused after `host.env` and the unit were written, and `force_handlers` restarted the
+   stack. The terms were the checked ones, but the message "stays stopped" was false there.
+   Changed: the last read runs only on a new journal, where `/opt/fbx/terms-pending` holds the
+   stack. On a journal host, no task reads the source after the rule. The installed terms
+   stay the checked ones, and the next play refuses the difference (L.2). L.10 adds this case:
+   the play passes, the host keeps the checked terms, and the next play is refused.
+2. **L.7 stubbed the restart handler and waited a fixed 3 s (P2).** Changed:
+   - Each cut now runs the play's real `Restart the stack` handler. This is what
+     `force_handlers` runs after a failure at that task.
+   - The wait for the unit's own restart reads the unit's state. If systemd holds a pending
+     automatic restart (`activating`/`auto-restart`), L.7 waits, up to 30 s, until two more
+     `compose up` calls are recorded. If not, none can come.
+   - The reboot stays a simulation: `daemon-reload`, which re-reads every unit file as a boot
+     does, then a restart. The guard file lives in `/opt`, which a reboot keeps.
+3. **L.10 accepted any failure (P3).** Changed: each case must fail with its own refusal:
+   - "failed to validate" when the file changes before the staging copy;
+   - "changed during the play" when it changes after.
