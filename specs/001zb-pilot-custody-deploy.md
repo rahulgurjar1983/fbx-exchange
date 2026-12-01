@@ -1578,8 +1578,12 @@ back after `pilot-common.yml`; K.3 with the old task name.
    stay the checked ones, and the next play refuses the difference (L.2). L.10 adds this case:
    the play passes, the host keeps the checked terms, and the next play is refused.
 2. **L.7 stubbed the restart handler and waited a fixed 3 s (P2).** Changed:
-   - Each cut now runs the play's real `Restart the stack` handler. This is what
-     `force_handlers` runs after a failure at that task.
+   - The handler stays a stand-in at each cut. Run for real, it ended every cut with a
+     `daemon-reload` that replaced `main`'s loaded unit. That hid the very gap the cut looks
+     for: a play still running past that task, whose handlers have not run (red run
+     2026-12-01: on `934859e9`, L.7 found only a handler exit). The simulated reboot is the
+     handler's own two steps (`daemon-reload`, then a restart, `pilot.yml:139-143`), so it
+     also covers `force_handlers` after a failure at that task.
    - The wait for the unit's own restart reads the unit's state. If systemd holds a pending
      automatic restart (`activating`/`auto-restart`), L.7 waits, up to 30 s, until two more
      `compose up` calls are recorded. If not, none can come.
