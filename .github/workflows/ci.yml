@@ -19,7 +19,7 @@ defaults:
 jobs:
   check:
     runs-on: [self-hosted, dl380]
-    timeout-minutes: 120
+    timeout-minutes: 65
     services:
       postgres:
         image: postgres:17.6@sha256:00bc86618629af00d2937fdc5a5d63db3ff8450acf52f0636ec813c7f4902929
@@ -134,12 +134,6 @@ jobs:
         run: cargo deny check
       - name: the README is current and the model covers the repo (fbx-common spec 2)
         run: python3 check/repodocs.py check
-      - name: the pilot's AWS records deployment, offline (spec 1n slice 6c)
-        run: check/pilot_deploy.sh
-      - name: the pilot's network and custody node deployment, offline, with a real Bitcoin Core (spec 1p slices 9a and 9b)
-        run: check/pilot_node.sh
-      - name: the pilot's certification custody instance, offline, and its mutual TLS with the real exchange binary (plan 1zb slices 1 to 4)
-        run: check/pilot_cert.sh
       - name: two checkouts' test environments run side by side
         run: check/test_env_parallel.sh
       - name: the test MinIO keeps a new bucket's Object Lock while buckets are listed (spec 1w, #179)
@@ -169,6 +163,7 @@ jobs:
           python3 check/timing_literals.py
           python3 check/ci_jobs.py
           python3 check/ci_jobs_selftest.py
+          check/ci_changes_selftest.sh
           python3 -I check/daily_audit_selftest.py
           python3 -I check/fuzz_journal_selftest.py
           python3 check/test_inventory_selftest.py
@@ -247,3 +242,131 @@ jobs:
       - name: remove what this run started, even when it was cancelled (spec 1f)
         if: always()
         run: check/ci_cleanup.sh
+
+  changes:
+    runs-on: [self-hosted, dl380]
+    timeout-minutes: 10
+    outputs:
+      deploy: ${{ steps.decide.outputs.deploy }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: does this pull request change a path the offline deployment checks read (plan 1zh part 2)
+        id: decide
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: check/ci_changes.sh "$GITHUB_EVENT_NAME" "$BASE" "$HEAD"
+
+  deploy-offline:
+    needs: changes
+    if: needs.changes.outputs.deploy != 'skip'
+    runs-on: [self-hosted, dl380]
+    timeout-minutes: 80
+    services:
+      postgres:
+        image: postgres:17.6@sha256:00bc86618629af00d2937fdc5a5d63db3ff8450acf52f0636ec813c7f4902929
+        env:
+          POSTGRES_PASSWORD: fbxtest
+        ports:
+          - 127.0.0.1:55432:5432
+        options: >-
+          --tmpfs /var/lib/postgresql/data:rw,size=1g
+          --health-cmd "pg_isready -U postgres -h 127.0.0.1"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      FBX_TEST_DATABASE_URL: postgres://postgres:fbxtest@127.0.0.1:55432/postgres
+      FBX_TEST_S3_ENDPOINT: http://127.0.0.1:9100
+      FBX_TEST_S3_ACCESS_KEY: fbxtest
+      FBX_TEST_S3_SECRET_KEY: fbxtest-secret
+      MINIO_RELEASE: RELEASE.2025-10-15T17-29-55Z
+      MINIO_COMMIT: 9e49d5e7a648f00e26f2246f4dc28e6b07f8c84a
+      MINIO_SHA256: ac0e948b4a1a1bbeab417ae50468a0a20d4f211f516576df7fd1042a14ef5fcb
+      UV_VERSION: 0.13.5
+      UV_SHA256: f68d291c75783122dad58ab77def0e13f3233f358731db5d6d7e8715603b928f
+      PYTHON_VERSION: 3.14.9
+      NODE_VERSION: 24.14.0
+      NODE_SHA256: dbf5b8665dec15e59e6359a517fefb47b23fdb9152d8def975b9bca3dfc6d355
+      GO_VERSION: 1.24.13
+      GO_SHA256: 1fc94b57134d51669c72173ad5d49fd62afb0f1db9bf3f798fd98ee423f8d730
+      TERRAFORM_VERSION: 1.9.8
+      TERRAFORM_SHA256: 186e0145f5e5f2eb97cbd785bc78f21bae4ef15119349f6ad4fa535b83b10df8
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - name: this repo's own Rust, Cargo and tool homes on the box (spec 1f)
+        run: |
+          echo "CARGO_HOME=$HOME/.cache/fbx-ci/cargo" >> "$GITHUB_ENV"
+          echo "RUSTUP_HOME=$HOME/.cache/fbx-ci/rustup" >> "$GITHUB_ENV"
+          echo "$HOME/.cache/fbx-ci/cargo/bin" >> "$GITHUB_PATH"
+      - name: remove what an earlier cancelled run of this repo left (spec 1f)
+        run: check/ci_cleanup.sh
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: 1.96.0
+          components: rustfmt, clippy
+      - name: uv, Python, Node.js, Terraform, Ansible, shellcheck and MinIO, pinned and hash-checked (spec 1f)
+        run: check/ci_tools.sh
+        env:
+          FBX_CI_TARGET: ${{ github.event_name == 'push' && 'main' || 'pr' }}
+      - name: the test database writes without waiting for the disk
+        run: |
+          tmpfs="$(docker inspect -f '{{json .HostConfig.Tmpfs}}' "${{ job.services.postgres.id }}")"
+          grep -q '"/var/lib/postgresql/data"' <<<"$tmpfs" || { echo "the test database's data is not on a tmpfs: $tmpfs" >&2; exit 1; }
+          docker exec "${{ job.services.postgres.id }}" psql -v ON_ERROR_STOP=1 -U postgres \
+            -c "ALTER SYSTEM SET fsync = off" \
+            -c "ALTER SYSTEM SET synchronous_commit = off" \
+            -c "ALTER SYSTEM SET full_page_writes = off" \
+            -c "ALTER SYSTEM SET log_line_prefix = '%m [%p] %d %u '" \
+            -c "SELECT pg_reload_conf()"
+          for setting in fsync synchronous_commit full_page_writes; do
+            got="$(docker exec "${{ job.services.postgres.id }}" psql -U postgres -tAc "SHOW $setting")"
+            [ "$got" = off ] || { echo "$setting is $got, not off" >&2; exit 1; }
+          done
+          got="$(docker exec "${{ job.services.postgres.id }}" psql -U postgres -tAc "SHOW log_line_prefix")"
+          [ "$got" = '%m [%p] %d %u ' ] || { echo "log_line_prefix is '$got', so the server log cannot name a session's database" >&2; exit 1; }
+      - name: start MinIO
+        run: |
+          mkdir -p /dev/shm/minio-data
+          MINIO_ROOT_USER=fbxtest MINIO_ROOT_PASSWORD=fbxtest-secret \
+            nohup "$MINIO_BIN" server /dev/shm/minio-data --address 127.0.0.1:9100 \
+            > "$RUNNER_TEMP/minio.log" 2>&1 &
+          for i in $(seq 1 60); do
+            curl -sf http://127.0.0.1:9100/minio/health/live && exit 0
+            sleep 1
+          done
+          cat "$RUNNER_TEMP/minio.log"
+          exit 1
+      - name: the pilot's AWS records deployment, offline (spec 1n slice 6c)
+        run: check/pilot_deploy.sh
+      - name: the pilot's network and custody node deployment, offline, with a real Bitcoin Core (spec 1p slices 9a and 9b)
+        run: check/pilot_node.sh
+      - name: the pilot's certification custody instance, offline, and its mutual TLS with the real exchange binary (plan 1zb slices 1 to 4)
+        run: check/pilot_cert.sh
+      - name: remove what this run started, even when it was cancelled (spec 1f)
+        if: always()
+        run: check/ci_cleanup.sh
+
+  ci-gate:
+    needs: [changes, check, deploy-offline, docker-smoke, fuzz-smoke]
+    if: always()
+    runs-on: [self-hosted, dl380]
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - name: python for alls-green, which calls python and the runners have only python3
+        run: |
+          mkdir -p "$RUNNER_TEMP/python-link"
+          ln -sf /usr/bin/python3 "$RUNNER_TEMP/python-link/python"
+          echo "$RUNNER_TEMP/python-link" >> "$GITHUB_PATH"
+      - uses: re-actors/alls-green@b5b5b37504aa4183270bd3d855c52a67f212be35
+        with:
+          jobs: ${{ toJSON(needs) }}
+          allowed-skips: ${{ needs.changes.outputs.deploy == 'skip' && 'deploy-offline' || '' }}
