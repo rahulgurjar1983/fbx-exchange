@@ -19982,36 +19982,49 @@ async fn an_accounts_signed_in_session_arms_and_disarms_its_timer() {
 }
 
 #[tokio::test]
-async fn an_arm_is_refused_clock_while_wall_time_is_untrusted_and_a_disarm_is_not() {
-    let clock = timer_clock();
-    let s = serve_from(parts().await, Arc::clone(&clock), config()).await;
-    let key = ticking(&clock, timer_key(&s, A)).await;
-    let (status, v) = ticking(
-        &clock,
-        s.call(&key, "POST", CANCEL_AFTER, arm_body(30_000, 0, 1)),
-    )
-    .await;
-    assert_eq!(status, 200, "{v}");
-    clock.set_health(ClockHealth {
-        synced: false,
-        ..HEALTHY
-    });
-    let (status, v) = s
-        .call(&key, "POST", CANCEL_AFTER, arm_body(30_000, 1, 2))
+async fn an_arm_or_a_disarm_is_refused_clock_while_wall_time_is_untrusted_ahead_or_behind() {
+    for ahead in [true, false] {
+        let clock = timer_clock();
+        let s = serve_from(parts().await, Arc::clone(&clock), config()).await;
+        let key = ticking(&clock, timer_key(&s, A)).await;
+        let (status, v) = ticking(
+            &clock,
+            s.call(&key, "POST", CANCEL_AFTER, arm_body(30_000, 0, 1)),
+        )
         .await;
-    assert_eq!((status, v["code"].clone()), (503, json!("clock")), "{v}");
-    let (status, v) = s.call(&key, "POST", CANCEL_AFTER, arm_body(0, 1, 3)).await;
-    assert_eq!(
-        (status, v["state"].clone()),
-        (200, json!("disarmed")),
-        "{v}"
-    );
-    let (status, v) = s.call(&key, "POST", CANCEL_AFTER, resume_body(2, 4)).await;
-    assert_eq!(
-        (status, v["code"].clone()),
-        (409, json!("not_held")),
-        "a resume takes only a held timer: {v}"
-    );
+        assert_eq!(status, 200, "{v}");
+        let now = clock.now_utc().get();
+        let minute = u64::try_from(Duration::from_mins(1).as_micros()).expect("micros");
+        clock.set_now(UtcMicros::new(if ahead {
+            now + minute
+        } else {
+            now - minute
+        }));
+        clock.set_health(ClockHealth {
+            synced: false,
+            ..HEALTHY
+        });
+        let (status, v) = s
+            .call(&key, "POST", CANCEL_AFTER, arm_body(30_000, 1, 2))
+            .await;
+        assert_eq!(
+            (status, v["code"].clone()),
+            (503, json!("clock")),
+            "an arm, wall clock ahead {ahead}: {v}"
+        );
+        let (status, v) = s.call(&key, "POST", CANCEL_AFTER, arm_body(0, 1, 3)).await;
+        assert_eq!(
+            (status, v["code"].clone()),
+            (503, json!("clock")),
+            "a disarm, wall clock ahead {ahead}: {v}"
+        );
+        let (status, v) = s.call(&key, "POST", CANCEL_AFTER, resume_body(1, 4)).await;
+        assert_eq!(
+            (status, v["code"].clone()),
+            (409, json!("not_held")),
+            "a resume takes only a held timer: {v}"
+        );
+    }
 }
 
 fn quote_now(s: &Server, clock: &ManualClock) {
