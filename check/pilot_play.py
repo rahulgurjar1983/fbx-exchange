@@ -541,9 +541,11 @@ def journal_keeps_container_logs(run, image):
     bound = sh(host.name, "journalctl -b -u systemd-journald -o cat --no-pager", check=False).stdout
     if not re.search(r"System Journal \(/var/log/journal/[0-9a-f]+\) is [^,]+, max 1(\.0)?G,", bound):
         problems.append(f"journald does not report a persistent system journal with max 1.0G: {bound[-600:]}")
-    probe = probe_image()
+    probe = f"fbx-log-probe:{run}"
+    docker("tag", probe_image(), probe)
     saved = subprocess.run(f"docker save {probe} | docker exec -i {host.name} docker load", shell=True, capture_output=True,
                            text=True, timeout=600, check=False)
+    docker("image", "rm", probe, check=False)
     if saved.returncode != 0:
         problems.append(f"the probe image did not load into the stand-in: {saved.stderr[-400:]}")
     flags = f"--log-driver {pilot_compose.LOGGING['driver']} " + " ".join(f"--log-opt {k}='{v}'" for k, v in pilot_compose.LOGGING["options"].items())
