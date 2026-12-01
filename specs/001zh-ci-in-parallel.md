@@ -6,7 +6,8 @@ and no change to what any check tests. Source: the owner's decisions of 2026-11-
 `~/claude/fbx-next/dl380-usb/nightly-suites-proposal.md` (ruling 7: one runner per server, so
 fixed ports never collide). This plan replaces ruling 7 for per-push CI, and the first bullet of
 plan 1f section 1, once slice 6 lands. Read on `main` 636ba66d. Revised after Codex review
-round 1 (section 14).
+round 1 (section 14). Slice 1 revised again on 2026-12-01 after merging `main` 3a95a3fe
+(section 16).
 
 ## 1. Decisions already made (owner, 2026-11-28)
 
@@ -130,7 +131,9 @@ tenants of one Docker daemon; the slot is a few lines in the pattern `test_env.s
   `fuzz-journal.yml:35-40`) become one call of `check/ci_slot.sh`.
 - The scheduled jobs run on one server-2 runner only, slot `r1` on server 2 (today's runner there),
   which carries the extra
-  label `dl380-night` (decision 5). `check/ci_jobs.py` today requires every job to run on exactly
+  label `dl380-night` (decision 5). This moves to slice 5 (section 16): slice 1 must not ask for a
+  label no runner has, and until slice 5 each server has one runner, so a scheduled job shares
+  nothing with a per-push job. In slice 1 the scheduled jobs keep `["self-hosted", "dl380"]`. `check/ci_jobs.py` today requires every job to run on exactly
   `["self-hosted", "dl380"]` (`:12`, `:160-161`); the rule becomes: scheduled workflows run on
   `["self-hosted", "dl380-night"]`, all others on `["self-hosted", "dl380"]`. That runner
   also takes per-push jobs, so the overlap tests in section 8 (V8) run both scheduled jobs beside
@@ -138,12 +141,15 @@ tenants of one Docker daemon; the slot is a few lines in the pattern `test_env.s
 - New `check/ci_slot.sh` prints the slot's settings and fails when the runner's name gives no
   slot, the runner is not registered on this host (`~/actions-runner-*/.runner`), or another
   registered runner on this host holds the same slot (the error names both registration files):
-  - `FBX_CI_TOOLS=$HOME/.cache/fbx-ci/slots/<slot>`, with `CARGO_HOME`, `RUSTUP_HOME`, the
-    target dirs, `downloads`, `python`, `uv-cache` and `minio` under it (fixes C4, C5, C6).
-    Cost: one cold fill per slot; about 25 GB per slot (target-pr 13 GB + target-main 9.7 GB +
+  - `FBX_CI_TOOLS`, with `CARGO_HOME`, `RUSTUP_HOME`, the target dirs, `downloads`, `python`,
+    `uv-cache` and `minio` under it (fixes C4, C5, C6). Slot `r1` keeps today's box-wide home
+    `$HOME/.cache/fbx-ci`, so the merge changes no path on today's runners: no cold run and no
+    copy step (section 16). Every other slot gets `$HOME/.cache/fbx-ci-<slot>`, which is not
+    inside `r1`'s home. Cost: one cold fill per new slot; about 25 GB per slot (target-pr 13 GB + target-main 9.7 GB +
     Cargo 0.7 GB, `du -sh` on server 1, 2026-11-29). Free: 1.5 TB on server 1, 880 GB on server 2
     (`df -h /srv/data`).
-  - `FBX_CI_MINIO_DATA=/dev/shm/fbx-<slot>-minio-data`, so `ci_minio_stop.sh` matches only its
+  - `FBX_CI_MINIO_DATA`: `/dev/shm/minio-data` for slot `r1` (today's path), and
+    `/dev/shm/fbx-<slot>-minio-data` for every other slot, so `ci_minio_stop.sh` matches only its
     slot's MinIO (fixes C3).
 - Cleanup, keyed by slot, at the start and end of every job (C10): `check/ci_cleanup.sh` also runs
   `check/test_env.sh stop` for the job's checkout and `ci_minio_stop.sh` for the slot's
@@ -154,20 +160,16 @@ tenants of one Docker daemon; the slot is a few lines in the pattern `test_env.s
   user; never `pkill -f`), so a job cancelled after MinIO started but before its PID was written
   leaves nothing the next start or stop misses (Codex slice 1 round 1, finding 2).
 - One-time migration (C11): a job of `main`'s code before slice 1, cancelled while its MinIO ran,
-  leaves `<bin>/minio server /dev/shm/minio-data --address 127.0.0.1:9100` and its data. The
-  slot code no longer matches that path, so `check/ci_legacy_minio_stop.sh`, called by
-  `ci_cleanup.sh` before the slot's own stop, stops a process of this user whose argv is exactly
-  that (argv 0 named `minio`, five arguments) and removes `/dev/shm/minio-data`. It refuses, and
-  touches nothing, when another process of this user names `/dev/shm/minio-data` in its argv
-  with other arguments, or when this host has more than one fbx-exchange runner registered:
-  with one runner per server, whatever holds the old path at job start was left by an earlier
-  job; with two, it may be an old-branch job running now. It is removed before slice 5 adds a
-  runner (slots-migration.md says when).
+  leaves `<bin>/minio server /dev/shm/minio-data --address 127.0.0.1:9100` and its data. That
+  path is slot `r1`'s own MinIO data, so `r1`'s `ci_minio_stop.sh` stops it and removes it at
+  the next job start, as `main`'s cleanup does today; no other slot's cleanup touches it. No
+  one-time script is needed (section 16 drops `check/ci_legacy_minio_stop.sh`, which would have
+  failed every job once a host had two runners).
 - The `check` job drops its service container and inline MinIO and calls `check/test_env.sh`,
   which gives a per-checkout container name and dynamic ports (fixes C1, C2). The settings the
   CI step checks today stay the same: `fsync`, `synchronous_commit` and `full_page_writes` off
   (already in `test_env.sh:58`), and `log_line_prefix` (added there, checked by the same step).
-- C6: every `.part` name gets the process id (`mktemp` in the same directory), and the file moves
+- C6: every `.part` name (also `check/pilot_cert_play.py:86`, found on 2026-12-01) gets the process id (`mktemp` in the same directory), and the file moves
   into place with `mv`, as today.
 - C7: `pilot_identity_local.py` takes a host-wide `flock` on `/dev/shm/fbx-volume-marker.lock`
   around the life of the marker volume, so two runs take turns for that one step (218 s).
@@ -350,8 +352,10 @@ Changes to `check/ci_jobs.py` (new rows in `check/ci_jobs_selftest.py`):
   The slot step runs unconditionally and first in effect (Codex slice 1 round 1, finding 4): its
   only keys are `name` and `run`, so no `if`, `continue-on-error`, `env`, `timeout-minutes` or
   other key can skip it or change what it sees; only `actions/checkout` steps come before it.
-- G5 (every workflow): a workflow with a `schedule` trigger runs every job on
-  `["self-hosted", "dl380-night"]`; every other job runs on `["self-hosted", "dl380"]`.
+- G5 (every workflow, slice 5): a workflow with a `schedule` trigger runs every job on
+  `["self-hosted", "dl380-night"]`; every other job runs on `["self-hosted", "dl380"]`. Until
+  slice 5, every job, scheduled or not, runs on `["self-hosted", "dl380"]`, and a job asking for
+  `dl380-night` is refused, because no runner has that label yet.
 
 Today `ci_jobs.py` checks the workflow text only; it does not prove that each job ran. The gate
 proves that at run time, and `check/test_inventory.py` still proves every test binary ran.
@@ -368,11 +372,11 @@ retries: an acceptance run with `run_attempt` above 1 does not count.
 | V5 | 1 | A collision is detected, not masked | `check/ci_slot_selftest.sh`: two registered runners whose names give one slot → `ci_slot.sh` exits 1 naming both registration files. No port is forced (C8: every MinIO asks for port 0), so `test_env_parallel.sh` asserts the port-0 request instead of a forced-port clash | A slot from a settable variable; a fixed port |
 | V5a | 1 | The MinIO port is read from a whole log line only | `check/minio_lock_race_selftest.sh`: a stand-in MinIO writes its `API:` line in two parts with a pause between; the race check must reach the real port and pass. The same selftest runs `test_env.sh`'s and `minio_lock_race.sh`'s own port reader on a log that ends mid-line (no port), then on the finished line (the port), and on ports 0 and 65536 (no port) | Today's `sed` on the last, half-written line |
 | V5b | 1 | A MinIO started but not yet recorded is still stopped | `check/test_env_parallel.sh`: a MinIO with the checkout's exact argv and no PID file (the window between start and PID write); `test_env.sh stop` stops it and removes its data; planted again, `test_env.sh` start stops it before its own MinIO starts | Today's stop by PID file only |
-| V12a | 1 | The first slot job after an interrupted old run cleans the old MinIO, and nothing else | `check/ci_cleanup_selftest.sh`: a real MinIO with the old exact argv on `/dev/shm/minio-data` and port 9100 → `ci_cleanup.sh` stops it and removes the data; a MinIO naming `/dev/shm/minio-data` with other arguments → refused, left running; two fbx-exchange runners registered on the host → refused before anything is touched | Today's slot-only `ci_minio_stop.sh` |
+| V12a | 1 | The default slot is today's runner: same paths, so an interrupted old run is cleaned as today; and the cleanup still runs once a host has two runners | `check/ci_slot_selftest.sh`: runner `fbx-exchange-dl380-<n>` gets `FBX_CI_TOOLS`, `CARGO_HOME`, `RUSTUP_HOME`, the `PATH` entry and `FBX_CI_MINIO_DATA` exactly as `main`'s `ci.yml` sets them; `check/ci_cleanup_selftest.sh`: a slot's cleanup on a host with two fbx-exchange runners registered passes and leaves the other slot serving | `r1` on a new home (a cold first run, a migration step); the one-time script that refuses a host with two runners |
 | V6 | 1 | Two cold downloads of one file at once both end with the checked file | `check/ci_tools_download_selftest.sh` (new): two `verified` calls on one empty cache through a local slow HTTP server | Fixed `.part` name (C6) |
 | V7 | 1 | Two identity-reset runs at once both pass L.5 | On server 2: `python3 -I check/pilot_identity_local.py` twice at once from two slots | No marker lock (C7) |
 | V12 | 1 | Cleanup at job start removes what an interrupted job of the same slot left, and nothing of another slot | `check/ci_cleanup_selftest.sh` extended: a planted `test_env.sh` environment (PostgreSQL and MinIO) and a planted slot MinIO for slot A, a live environment for slot B; cleanup as slot A removes all of A's and leaves B serving | Today's `ci_cleanup.sh`, which leaves the `test_env.sh` MinIO (C10) |
-| V13 | 1 | Every workflow on these runners uses slots, and scheduled jobs run only on the night runner | `python3 check/ci_jobs_selftest.py` (G3, G4, G5 plants, including each port form of G3 and a skipped, soft-failing or env-changed slot step for G4), then `python3 check/ci_jobs.py` on the tree | Today's `daily-audit.yml:34-40` and `fuzz-journal.yml:35-43` (shared homes, `dl380` label) |
+| V13 | 1 | Every workflow on these runners uses slots, and no job asks for a label no runner has | `python3 check/ci_jobs_selftest.py` (G3 and G4 plants, including each port form of G3, a skipped, soft-failing or env-changed slot step for G4, and any slot's tool home named in a step; a job on `dl380-night`), then `python3 check/ci_jobs.py` on the tree | Today's `daily-audit.yml:34-40` and `fuzz-journal.yml:35-43` (shared homes) |
 | V1 | 2 | `gate` is red when a needed job fails, is cancelled or is skipped unexpectedly, and green on an allowed skip | Static: `python3 check/ci_jobs_selftest.py` (G1, G2 plants). Live, with the jobs of slice 2 (`check`, `docker-smoke`, `fuzz-smoke`, `classify`): do-not-merge PRs with (a) a planted `exit 1` step in `fuzz-smoke`, (b) `gh run cancel` while `check` runs, (c) a planted `if: false` on `fuzz-smoke`, (d) `classify` planted to answer `docs_only=true` with `fuzz-smoke` carrying the G2 `if:`; `gh pr checks <n>` shows `gate` red for (a)-(c) and green for (d) | `gate` without `if: always()` (a skipped required check passes); a static `allowed-skips` list |
 | V2 | 3 | The classifier answers docs-only exactly by the allowlist | `python3 -I check/ci_paths_selftest.py`: specs only → true; README only → true; specs + one `check/` file → false; `docs/pilot-runbook.md` → false; `specs/001zb-…` → false; a crate README → false; the allowlist file itself → false; a rename from a code path → false; empty list → false; an allowlist that does not parse → exit 1; a planted crash → exit 1 and no output. Live: one docs-only PR and one mixed PR | A prefix match; a fail-open default |
 | V3 | 3 | Push events never skip | Selftest: `GITHUB_EVENT_NAME=push` with a specs-only list → false | Classify on every event |
@@ -438,12 +442,11 @@ Each slice's tests can go red, then green, with what exists at that slice.
 
 1. **Slots in every workflow, and cleanup.** `check/ci_slot.sh` used by `ci.yml`,
    `daily-audit.yml` and `fuzz-journal.yml`; `check` on `test_env.sh`; the C3, C6, C7, C8 and C10
-   fixes; the scheduled workflows on the `dl380-night` label, added to the server-2 runner (slot
-   `r1`); ci_jobs.py G3, G4, G5; the one-time C11 cleanup. Tests: V4-V7 (with V5a, V5b), V12
-   (with V12a), V13. Still one per-push runner per server, so
-   nothing new runs in parallel. Proves: two slots side by side pass, one slot used twice is
-   refused, cleanup removes only its own slot's leftovers, and the scheduled jobs run green on
-   the night runner (`gh workflow run` on `main`).
+   fixes; ci_jobs.py G3, G4; slot `r1` on today's paths, so the merge needs no runner or server
+   change. Tests: V4-V7 (with V5a, V5b), V12 (with V12a), V13. Still one per-push runner per
+   server, so nothing new runs in parallel. Proves: two slots side by side pass, one slot used
+   twice is refused, cleanup removes only its own slot's leftovers, and the default slot
+   resolves to `main`'s paths.
 2. **Gate, reporting beside `check`.** Add `classify` (it only reports) and `gate`; G1; V1 static
    and live with the jobs of this slice. Nothing is skipped. After V1 passes, `gate` joins `check`
    as a required context.
@@ -459,8 +462,8 @@ Each slice's tests can go red, then green, with what exists at that slice.
 5. **Trial runners, overlap matrix and benchmark.** Three more fbx-exchange runners per server
    (RUNNERS.md "Add a runner instance", slots `r2`-`r4`, named `fbx-exchange-dl380-<server>-r<k>`),
    registered with the label `dl380-trial` only, so no ordinary job reaches them. Before the first
-   one is registered, a PR removes `check/ci_legacy_minio_stop.sh` (C11), which refuses to run on
-   a host with two fbx-exchange runners. Tests: V8, B1, V10 on the trials; the Docker network
+   one is registered, the operator adds `dl380-night` to server 2's `r1` runner, and a PR moves
+   the scheduled workflows to it with G5 (V13's G5 plants). Tests: V8, B1, V10 on the trials; the Docker network
    count and, if needed, the address pool (C9). B1 decides the artefact choice; if it picks (b),
    that change is its own PR (tests first) before slice 6. Proves: every same-job and mixed-job
    overlap at the four-runner peak passes, including both scheduled jobs on server 2.
@@ -552,3 +555,46 @@ failing check first.
 5. An old-branch MinIO on `/dev/shm/minio-data` is no longer cleaned: one-time C11 cleanup, V12a.
 
 Also ruled: the slot comes from the runner's name, not a `.env` line (section 4).
+
+## 16. Slice 1 after merging `main` 3a95a3fe (2026-12-01)
+
+The overseer's brief of 2026-12-01: the slice must be safe to merge with today's one runner per
+server, ask for no label or runner that does not exist, and the default slot must resolve to
+`main`'s paths. Three changes follow, each with its failing check first.
+
+1. Slot `r1` keeps `main`'s paths: `FBX_CI_TOOLS=$HOME/.cache/fbx-ci`, `CARGO_HOME` and
+   `RUSTUP_HOME` under it, `$HOME/.cache/fbx-ci/cargo/bin` on `PATH`, MinIO data
+   `/dev/shm/minio-data` (from `git show origin/main:.github/workflows/ci.yml`, the steps "this
+   repo's own Rust, Cargo and tool homes" and "start MinIO"). Other slots get
+   `$HOME/.cache/fbx-ci-<slot>` and `/dev/shm/fbx-<slot>-minio-data`. So the first job after the
+   merge is warm, no copy or removal step is needed, and `check/ci_legacy_minio_stop.sh` goes:
+   `r1`'s own stop covers the old MinIO. The test ports stay dynamic in every slot, `r1` too:
+   `check` uses `test_env.sh` (C1, C2), and the tests read their URLs from the environment.
+2. The scheduled workflows stay on `["self-hosted", "dl380"]` until slice 5 (G5 above).
+3. `check/pilot_cert_play.py:86` wrote a fixed `.part` name (C6); it now uses `mkstemp`, as
+   `check/bitcoin_install_selftest.py` does. V6 covers it.
+
+Checked on `main` 3a95a3fe and slot-safe: `check/caddy_errors.py` (the stand-in exchange binds
+port 0; the Caddyfile's admin endpoint is `off`); the funds stack
+(`check/page_e2e.funds.compose.yaml`, ports inside its own network); the outage and order-check
+stages of the page check (inside the page's own Compose project); the pilot deploy scenarios
+added to `check/pilot_play.py` and `check/pilot_compose.py` (inside the privileged test hosts, or
+`docker compose config` only); `fuzz-journal.yml`'s `FBX_FUZZ_HOME=/srv/data/fbx-fuzz`, shared by
+the server but held by the workflow's own concurrency group `fuzz-journal`, so two runs never
+overlap.
+
+Not yet slot-safe, for a later slice (rare; none is a collision of two live jobs on one name):
+
+- Compose projects named from the process id (`check/page_e2e.py:153`, `:255`, `:301`;
+  `check/kratos_flows.py:577`): a project left by a cancelled job of one slot keeps its name
+  until that slot's next job; a job of another slot whose process gets the same id would adopt it.
+  Fix: a random suffix, as `check/docker_smoke.sh:13`.
+- `check/caddy_errors.py:138-153` picks Caddy's port by bind-to-0, close, then reuse (C8). Caddy
+  also writes its autosaved config under the shared `$HOME/.config/caddy`, which nothing reads.
+- Privileged test hosts (`check/pilot_play.py:65`, `:417`; `check/pilot_cert_play.py:112`) and
+  `check/pilot_front.py` containers and networks carry no Compose or test-env label, so a
+  cancelled job's leftovers are removed by no cleanup. Random names, so no collision, but they
+  hold memory and Docker address pool space (C9) until removed by hand.
+- `crates/fbx-api/tests/binary.rs:1425-1472` set `FBX_LISTEN` to `127.0.0.1:8080` and the private
+  listeners to `:8081` and `:8082` (section 3, not yet proven; slice 5's V8).
+
