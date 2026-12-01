@@ -462,6 +462,7 @@ Each slice is two commits: the failing checks, then the code. Each check is name
 | 2.4 | `pilot_caddy_sends_hsts_and_page_headers` | no headers |
 | 2.5 | `pilot_caddy_refuses_admin_paths` (`/auth/admin/identities`, `/admin/identities`, `/auth/admin/courier/messages` give 404 and never reach the stub) | the stub sees them |
 | 2.6 | `page_shows_the_recovery_limit_before_registration` (`browser.py`) | no text |
+| 2.7 | `pilot_kratos_signs_out_the_other_sessions_at_a_password_change` (the rendered file has the `revoke_active_sessions` hook after a password change; plan 1zi Open 1) | no hook |
 
 **Slice 3: the play, behaviour on a throwaway Debian 13 container** (`ansible-playbook -c local`
 inside it, the play's secret and invite tasks only).

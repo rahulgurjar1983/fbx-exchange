@@ -1,7 +1,7 @@
 # Plan 1zi: a signed-in person changes their password on the page
 
-Status: draft plan, 2026-11-29, for issue #232 (first drafted as 1zg; renamed, since plan 1zg is failover, PR #234). Codex round 1: 3 findings, all taken; round 2: 3, all taken (sections 4 and 5). Risk tier A (sign-in). It adds one screen to the
-page of plan 1h and changes no proxy rule, no Kratos setting and no market rule.
+Status: draft plan, 2026-11-29, for issue #232 (first drafted as 1zg; renamed, since plan 1zg is failover, PR #234). Codex round 1: 3 findings, all taken; round 2: 3, all taken (sections 4 and 5). Owner, 2026-12-01: Open 1 yes, Open 2 as recommended (section 6). Risk tier A (sign-in). It adds one screen to the
+page of plan 1h and one Kratos hook (fact 7), and changes no proxy rule and no market rule.
 
 ## 1. Why
 
@@ -38,8 +38,7 @@ with a registered, verified, TOTP-enrolled identity at AAL2. No password or code
 3. **Other sessions are not revoked.** A second AAL2 session of the same identity still answers
    `whoami` 200 after the change. `deploy/kratos/kratos.yml` and
    `deploy/aws/kratos.pilot.yml.j2` set no `selfservice.flows.settings.after.password.hooks`,
-   so there is no `revoke_active_sessions` hook. This plan keeps that and says it on the page
-   (Open 1).
+   so there is no `revoke_active_sessions` hook. Open 1 (closed 2026-12-01) adds it: fact 7.
 4. **Stale session.** With `privileged_session_max_age: 5m` (both configs), after 305 s:
    `GET /self-service/settings/browser` still answers 200. The password submission, on an old
    or a new flow, weak or good, answers 403 with `error.id: session_refresh_required` and
@@ -50,6 +49,14 @@ with a registered, verified, TOTP-enrolled identity at AAL2. No password or code
    succeeds. This plan does not use it (Open 2).
 6. TOTP enrolment moves `authenticated_at`, so a person who just enrolled may change their
    password at once.
+7. **With the hook** (spike, 2026-12-01, the same stack, `revoke_active_sessions` under
+   `selfservice.flows.settings.after.password` in `deploy/kratos/kratos.yml`): two other AAL2
+   sessions of the identity answer `whoami` 200 before the change and 401 ("No valid session
+   credentials found in the request.") after it. The session that made the change answers 200,
+   still AAL2, with the same `authenticated_at`, and a second change from it succeeds (200
+   `success`). The hook ends Kratos sessions only; the exchange's API keys are not Kratos's, and
+   check 7 shows a key made before the change still signs requests. Script and log:
+   `fbx-next/design-review-2026-11-18/pwchange-round2/spike_revoke.{py,log}`.
 
 ## 4. Screens and words
 
@@ -62,7 +69,11 @@ with a registered, verified, TOTP-enrolled identity at AAL2. No password or code
 - Kratos's 400: its messages as text, on the same screen (fact 1's words are plain already).
 - Each attempt first clears the alert, so an earlier message never stays beside a later one.
 - Success: both password fields are cleared at once, then Trading again, status "your password is
-  changed; your other signed-in sessions stay signed in". If anything that opens Trading reports a
+  changed; your other signed-in sessions are signed out; your API keys still work".
+- **Other sessions** (fact 7): Kratos ends them at the change. Another browser signed in to the
+  same account gets 401 at its next read and shows Sign in with the page's existing words "your
+  session ended; sign in again". The browser that made the change stays signed in. API keys
+  are not revoked; a person who wants a key gone revokes it in the keys list. If anything that opens Trading reports a
   failure (for example `/v1/markets` answers 503, the keys read fails, or a session read ends the
   session), the status says both facts: "your password is changed, but " and that failure's own
   words, on the screen the failure leaves (Change password, Trading or Sign in).
@@ -110,24 +121,31 @@ on today's page, which has no "Change password" button.
    answers `/v1/markets` 503 (fields empty, Change password stays, "Back to trading" opens it),
    aborts the keys read (Trading), and answers `/v1/session` 401 (Sign in); each time the status
    is "your password is changed, but " and that failure's words.
-7. `password_change_with_a_fresh_session_changes_the_password`, and the other session still reads
-   `/v1/session` 200 (fact 3).
+7. `password_change_signs_out_the_other_sessions_and_keeps_this_one`: a second browser of the
+   identity, signed in before the change, answers 401 at its first read sent after Kratos
+   accepted the first change and shows Sign in with "your session ended; sign in again"; the
+   changing browser still reads `/v1/session` 200; an API key made on the page before the change
+   still answers `/v1/balance` 200; a plain change shows the success words above.
 8. `password_change_replaces_the_old_password`: the old password is refused, the new one and TOTP
    sign in; no password is in a request URL, the console or browser storage.
 9. `password_change_with_a_stale_session_asks_to_sign_in_again`: the test waits until the
    session's `authenticated_at` plus `privileged_session_max_age` (read from `kratos.yml` by
    `check/page_e2e.py`, not written in the test) has passed. The change is refused, the session
    ends (`/v1/balance` 401), the page says the words above, the unchanged password signs in, and
-   the change then succeeds. In the full run the wait overlaps the other checks.
+   the change then succeeds. It uses the browser that signed in with the new password in check 8,
+   since check 7's other browser is signed out. In the full run the wait overlaps the other
+   checks.
+10. `check/pilot_front.py` 2.7 `pilot_kratos_signs_out_the_other_sessions_at_a_password_change`:
+   the rendered pilot Kratos file has the same hook as the local one, which checks 7 to 9 run.
 
 The Sign up note check takes the new line.
 
 ## 6. Open (recommended answer first)
 
-1. **Revoke other sessions at a password change?** Recommended: yes, add the
-   `revoke_active_sessions` hook under `selfservice.flows.settings.after.password` in both
-   configs, in its own change, since a person who changes a password the operator told them
-   may want every other session gone. This plan does not change session policy.
-2. **Confirm with the password instead of signing out.** Fact 5 shows a refresh login keeps the
-   session. Recommended: keep the sign-out for now (fewer states, the same words as a normal
-   sign-in); the refresh is a later polish.
+1. **Revoke other sessions at a password change?** Closed 2026-12-01, owner: yes. The
+   `revoke_active_sessions` hook goes under `selfservice.flows.settings.after.password` in
+   `deploy/kratos/kratos.yml` and `deploy/aws/kratos.pilot.yml.j2` (fact 7, section 4, checks 7
+   and 10). The changing session stays; API keys stay.
+2. **Confirm with the password instead of signing out.** Closed 2026-12-01, as recommended:
+   keep the sign-out (fewer states, the same words as a normal sign-in). Fact 5's refresh login
+   is a later polish, not this plan.
