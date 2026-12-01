@@ -22002,7 +22002,7 @@ async fn a_look_the_stopped_writer_never_answers_leaves_the_timer_task_recording
         )
         .await
         .expect("the writer's sessions end");
-    clock.advance(Duration::from_millis(10_000));
+    clock.advance(Duration::from_secs(10));
     quote_now(&s, &clock);
     until("the writer stopped at C's cancel-all", || async {
         let (status, v) = s.call(&a, "GET", "/v1/balance", Value::Null).await;
