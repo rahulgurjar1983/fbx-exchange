@@ -81,7 +81,11 @@ with a registered, verified, TOTP-enrolled identity at AAL2. No password or code
   again"; the order's absence shows in the history. If anything that opens Trading reports a
   failure (for example `/v1/markets` answers 503, the keys read fails, or a session read ends the
   session), the status says both facts: "your password is changed, but " and that failure's own
-  words, on the screen the failure leaves (Change password, Trading or Sign in).
+  words, on the screen the failure leaves (Trading or Sign in). Since plan 1zg slice 3, a 5xx or
+  a lost answer while opening Trading (for example `/v1/markets` 503) leaves "Temporarily
+  unavailable", which retries by itself: the status there is "your password is changed, but the
+  exchange is restarting; you stay signed in", and when the exchange serves again the page opens
+  Trading by itself and shows the success words above, so the change is never left unsaid.
 - An answer to the password submission that does not prove the change was refused has an unknown
   outcome: a lost answer (a network error after it was sent), a 5xx such as the front's 502 or
   504, a 200 whose body is not Kratos's `success`, or any status not listed here. The fields are
@@ -123,9 +127,10 @@ on today's page, which has no "Change password" button.
    a 502, or replaces it with a 200 whose body is not JSON; each time the fields are empty and
    the alert says the words above.
 6. `password_change_that_cannot_reopen_trading_says_both_facts`: right after a change the test
-   answers `/v1/markets` 503 (fields empty, Change password stays, "Back to trading" opens it),
-   aborts the keys read (Trading), and answers `/v1/session` 401 (Sign in); each time the status
-   is "your password is changed, but " and that failure's words.
+   answers `/v1/markets` 503 (Temporarily unavailable, "…but the exchange is restarting; you stay
+   signed in"; once the test stops answering 503 the page opens Trading by itself with the
+   success words), aborts the keys read (Trading), and answers `/v1/session` 401 (Sign in); each
+   time the status is "your password is changed, but " and that failure's words.
 7. `password_change_signs_out_the_other_sessions_and_keeps_this_one`: a second browser of the
    identity, signed in before the change, answers 401 at its first read sent after Kratos
    accepted the first change and shows Sign in with "your session ended; sign in again"; the
