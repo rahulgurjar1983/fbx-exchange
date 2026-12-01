@@ -161,13 +161,15 @@ not `pull_request` runs everything. A pull request can edit `ci.yml` and so its 
 
 - T1 (every workflow): every job has a positive whole `timeout-minutes`.
 - G1 (a workflow with a `pull_request` trigger): a job `ci-gate` with `if: always()`, `needs`
-  equal to every other job, and two steps: the `python` link step and alls-green at the pinned
-  commit with exactly the `jobs` and `allowed-skips` inputs above.
+  equal to every other job, and four steps: the checkout, the slot step (`check/ci_slot.sh`, plan
+  1zh rule G4), the `python` link step and alls-green at the pinned commit with exactly the
+  `jobs` and `allowed-skips` inputs above.
 - G2: only the jobs in `PATH_DECIDED` (`deploy-offline`) have a job-level `if`, which is exactly
   `needs.changes.outputs.deploy != 'skip'`, and they need `changes`; no other job but `ci-gate`
   has a job-level `if`; no job has `continue-on-error`.
 - G3: a job `changes` with no `if`, a checkout with `fetch-depth: 0` and
-  `persist-credentials: false`, then one step `check/ci_changes.sh "$GITHUB_EVENT_NAME" "$BASE" "$HEAD"`
+  `persist-credentials: false`, the slot step (plan 1zh rule G4), then one step
+  `check/ci_changes.sh "$GITHUB_EVENT_NAME" "$BASE" "$HEAD"`
   with `BASE` and `HEAD` from the pull request's base and head SHAs, and the job output `deploy`
   from that step.
 - G4: `check/ci_deploy_paths.txt` is not empty, has only literal paths inside the tree,
