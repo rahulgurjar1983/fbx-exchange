@@ -90,6 +90,9 @@ pr "a change to the CI workflow" run
 fresh; printf 'true\n' >> "$repo/check/ci_changes.sh"; head="$(commit decision)"
 pr "a change to the decision script" run
 
+fresh; put .cargo/config.toml "[build]"; head="$(commit cargo-config)"
+pr "a new Cargo configuration, which the exchange build reads" run
+
 fresh; put docs/pilot-runbook.md changed; head="$(commit runbook)"
 pr "a change to the pilot runbook, which the deploy checks read" run
 

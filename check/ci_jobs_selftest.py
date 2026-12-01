@@ -223,7 +223,7 @@ GATED_PLANTS = {
     "a gated workflow job with no time limit": GATED.replace("    timeout-minutes: 80\n", ""),
 }
 
-PATHS = ".github/workflows/ci.yml\ncheck\ncrates\ndeploy\nCargo.toml\n"
+PATHS = ".cargo\n.github/workflows/ci.yml\ncheck\ncrates\ndeploy\nCargo.toml\n"
 PATH_PLANTS = {
     "an empty path list": "",
     "a path list of blank lines": "\n\n",
@@ -231,6 +231,7 @@ PATH_PLANTS = {
     "a path list without crates": PATHS.replace("crates\n", ""),
     "a path list without check": PATHS.replace("check\n", ""),
     "a path list without deploy": PATHS.replace("deploy\n", ""),
+    "a path list without .cargo, whose config the exchange build reads": PATHS.replace(".cargo\n", ""),
     "a path list with a glob": PATHS + "docs/*.md\n",
     "a path list with pathspec magic": PATHS + ":(glob)specs\n",
     "a path list naming a path that does not exist": PATHS + "deploy-typo\n",
