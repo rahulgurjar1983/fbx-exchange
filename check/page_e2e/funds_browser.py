@@ -495,6 +495,7 @@ RESUMING_WAIT_MS = 1000
 LIMIT_TOLERANCE_S = 48
 ACCOUNT_RATE = 20
 PAGE_SHARE = 4
+PAGE_REFRESH = 8
 PAGE_LOAD = 11
 SIGN_IN_BOUND_S = 6
 SPENT = {}
@@ -743,10 +744,19 @@ def posts(t):
     return [r for r in t.run.requests if r.method == "POST" and r.url == POST]
 
 
+def harness_read(page, path, what):
+    room(page.context, page, PAGE_REFRESH - PAGE_SHARE + 1, what)
+    answer = page.request.get(path)
+    if answer.status == 429 and (answer.json() or {}).get("code") == "rate":
+        b.fail(f"harness fault: the {what} met the account's {ACCOUNT_RATE} a second limiter after the harness counted "
+               f"{lately(page.context)} requests in the last second and {len(app_pages(page.context))} open pages: {answer.text()}")
+    return answer
+
+
 def listed(page):
     out, before = [], None
     while True:
-        answer = page.request.get("/v1/withdrawals?limit=100" + (f"&before={before}" if before else ""))
+        answer = harness_read(page, "/v1/withdrawals?limit=100" + (f"&before={before}" if before else ""), "withdrawals read")
         if answer.status != 200:
             b.fail(f"GET /v1/withdrawals answered {answer.status}: {answer.text()}")
         v = answer.json()
@@ -1168,7 +1178,7 @@ def two_attempts(t):
 def cancels(t):
     page = t.page
     pace(t, 5)
-    held = lambda: page.request.get("/v1/balance").json()["btc_held"]
+    held = lambda: harness_read(page, "/v1/balance", "balance read").json()["btc_held"]
     confirm(page, DESTS[4], "0.0001")
     taken(t, page, send(page))
     requested(t, page)
