@@ -92,11 +92,13 @@ pub fn commit(
         return Err(TimerError::Clock);
     }
     let r = at.judged();
-    if before.state == TimerState::Armed
-        && matches!(change, Change::Arm(_) | Change::Disarm)
-        && (at.checked || before.deadline.is_some_and(|d| d <= r.wall))
-    {
-        return Err(TimerError::Lapsed(Box::new(*before)));
+    if before.state == TimerState::Armed && matches!(change, Change::Arm(_) | Change::Disarm) {
+        if before.deadline.is_some_and(|d| d <= r.wall) {
+            return Err(TimerError::Lapsed(Box::new(*before)));
+        }
+        if at.checked {
+            return Err(TimerError::Undecided(Box::new(*before)));
+        }
     }
     next(before, change, r.wall)
 }
@@ -217,6 +219,7 @@ pub struct Entry {
     fired_at: Duration,
     agreed: Agreed,
     cancelled: bool,
+    adopted: bool,
 }
 
 impl Entry {
@@ -230,6 +233,7 @@ impl Entry {
             fired_at: Duration::ZERO,
             agreed: Agreed::Asked,
             cancelled: false,
+            adopted: false,
         }
     }
 
@@ -243,6 +247,7 @@ impl Entry {
             fired_at: Duration::ZERO,
             agreed: Agreed::Asked,
             cancelled: false,
+            adopted: false,
         }
     }
 
@@ -258,6 +263,7 @@ impl Entry {
             fired_at: Duration::ZERO,
             agreed: Agreed::Taken,
             cancelled,
+            adopted: false,
         }
     }
 
@@ -279,6 +285,7 @@ impl Entry {
             fired_at: Duration::ZERO,
             agreed: Agreed::Asked,
             cancelled: false,
+            adopted: false,
         }
     }
 
@@ -305,23 +312,49 @@ impl Entry {
     #[must_use]
     pub fn looked(current: Option<&Self>, row: &Timer, r: &Reading) -> Option<Self> {
         match (row.state, row.deadline) {
-            (TimerState::Armed, Some(deadline)) if current.is_none_or(|c| c.arm < row.arm) => {
-                Some(Self::running(row.arm, deadline, r, 0, false))
+            (TimerState::Armed, Some(_)) if current.is_none_or(|c| c.arm < row.arm) => {
+                Self::taken(row, r)
             }
             _ => None,
         }
     }
 
+    /// The entry the service takes from a store row while it runs (the look, or a superseded
+    /// lapse): as a start loads it, except that an `armed` row read while the wall clock is not
+    /// trusted is not due at once. Its deadline is then the monotonic reading plus the row's
+    /// timeout, which is at or after the true deadline, since the row was committed at or before
+    /// now: a client told "armed" is never fired early, and the arm's own message, with its exact
+    /// deadlines, still replaces it (plan 1zl section 7.1, "Clock").
+    fn taken(row: &Timer, r: &Reading) -> Option<Self> {
+        match (row.state, row.deadline, row.timeout_ms) {
+            (TimerState::Armed, Some(deadline), Some(ms)) if r.fault() => Some(Self {
+                at: Some((
+                    deadline.get(),
+                    r.mono.saturating_add(Duration::from_millis(ms)),
+                )),
+                adopted: true,
+                ..Self::running(row.arm, deadline, r, 0, false)
+            }),
+            (TimerState::Armed, Some(deadline), _) => Some(Self {
+                adopted: true,
+                ..Self::running(row.arm, deadline, r, 0, false)
+            }),
+            (TimerState::Disarmed, _, _) => Some(Self::disarmed(row.arm)),
+            _ => Self::loaded(row, r, 0, false),
+        }
+    }
+
     /// What a committed change's message, arm `arm` with deadline `at` (`None` for a disarm or a
     /// resume), makes of the entry `current`: the entry to put in its place, or `None` to keep
-    /// it. Only a strictly newer arm replaces an entry.
+    /// it. A strictly newer arm replaces an entry; the same arm replaces one taken from the store
+    /// that has not fired, since the message's deadlines are exact.
     #[must_use]
     pub fn changed(
         current: Option<&Self>,
         arm: u64,
         at: Option<(UtcMicros, Duration)>,
     ) -> Option<Self> {
-        if current.is_some_and(|d| d.arm >= arm) {
+        if current.is_some_and(|d| d.arm > arm || d.arm == arm && (!d.adopted || d.fired)) {
             return None;
         }
         Some(match at {
@@ -338,7 +371,8 @@ impl Entry {
 
     /// Due when the monotonic deadline has passed, or, while the wall clock is trusted, when the
     /// wall deadline has passed or the two clocks have drifted apart by more than
-    /// `TIMER_WITNESS_BOUND` since the arm (plan 1zl section 7.1, "Clock").
+    /// `TIMER_WITNESS_BOUND` since the arm (plan 1zl section 7.1, "Clock"). An entry taken from
+    /// the store has no arm reading to drift from, so only its two deadlines count.
     #[must_use]
     pub fn due(&self, r: &Reading) -> bool {
         let Some((wall, mono)) = self.at else {
@@ -352,6 +386,9 @@ impl Entry {
         }
         if r.wall.get() >= wall {
             return true;
+        }
+        if self.adopted {
+            return false;
         }
         let micros = |d: Duration| i128::try_from(d.as_micros()).unwrap_or(i128::MAX);
         let armed = i128::from(wall).saturating_sub(micros(mono));
@@ -426,7 +463,7 @@ impl Entry {
             Answer::Failed if self.agreed == Agreed::Asked => self.failed_closed(),
             Answer::Failed => *self,
             Answer::Superseded(row) => {
-                Self::loaded(row, r, 0, false).unwrap_or_else(|| Self::disarmed(row.arm))
+                Self::taken(row, r).unwrap_or_else(|| Self::disarmed(row.arm))
             }
         }
     }

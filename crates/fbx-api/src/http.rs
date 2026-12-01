@@ -6915,6 +6915,9 @@ fn timer_error(e: &TimerError) -> ApiError {
             "op_conflict",
             "the operation id names another change",
         ),
+        TimerError::Undecided(_) => ApiError::unavailable(
+            "the deadline passed by the exchange's clock and the key store has not decided the lapse yet; send the same op again",
+        ),
         TimerError::Clock => ApiError::down(
             Unavailable::Clock,
             "the clock cannot be trusted, so no timer is armed or disarmed",
@@ -6996,6 +6999,8 @@ async fn cancel_after(
             Changed::Repeat { answer, timer } => (answer, timer),
         };
         let deadline = judged.message(&timer);
+        #[cfg(feature = "test-util")]
+        let _ = crate::test_pause::pause_for_test("timer_message").await;
         if let Some(deadline) = deadline {
             committing
                 .timer(account, timer.arm, deadline)

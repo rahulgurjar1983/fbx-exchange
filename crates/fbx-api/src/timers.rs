@@ -241,6 +241,10 @@ pub enum TimerError {
     OpConflict,
     /// The wall clock cannot be trusted, at the request or under the row lock.
     Clock,
+    /// The service found the arm's deadline passed, but the store has not taken a lapse and its
+    /// own reading has not reached the deadline: the fire may yet be superseded. The timer as it
+    /// is.
+    Undecided(Box<Timer>),
     /// A store error.
     Other(String),
 }
@@ -256,6 +260,7 @@ impl fmt::Display for TimerError {
             Self::NotHeld(_) => f.write_str("timers: the timer is not held"),
             Self::OpConflict => f.write_str("timers: the operation names another change"),
             Self::Clock => f.write_str("timers: the clock cannot be trusted"),
+            Self::Undecided(_) => f.write_str("timers: the lapse is not decided yet"),
             Self::Other(e) => write!(f, "timers: {e}"),
         }
     }
