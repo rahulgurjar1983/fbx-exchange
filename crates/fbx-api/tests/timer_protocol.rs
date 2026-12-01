@@ -116,6 +116,7 @@ struct Task {
     arm: u64,
     lapsed: bool,
     cancel: bool,
+    told_failed: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -197,6 +198,7 @@ struct World {
     answers: Slots<(u64, Said), 8>,
     flights: Slots<Flight, IN_FLIGHT>,
     outage: bool,
+    store_down: bool,
     resting: bool,
     owed: bool,
     cancels: u8,
@@ -215,7 +217,8 @@ enum Event {
     Tick,
     Step,
     TaskCall,
-    TaskFails,
+    StoreFails,
+    StoreBack,
     Answer,
     Look,
     OutageStarts,
@@ -258,6 +261,7 @@ impl World {
             answers: Slots::new(),
             flights: Slots::new(),
             outage: false,
+            store_down: false,
             resting: true,
             owed: false,
             cancels: 0,
@@ -271,6 +275,7 @@ impl World {
                 arm,
                 lapsed: false,
                 cancel: false,
+                told_failed: false,
             });
         }
     }
@@ -284,6 +289,7 @@ impl World {
                     arm,
                     lapsed: false,
                     cancel: true,
+                    told_failed: false,
                 });
             }
         }
@@ -356,6 +362,10 @@ impl World {
                 };
                 if !w.up {
                     return None;
+                }
+                if w.store_down {
+                    w.flights.remove(i);
+                    return Some(w);
                 }
                 let at = Commit {
                     asked: reading(f.asked),
@@ -445,16 +455,35 @@ impl World {
                 }
                 w.entry = Some(entry);
             }
-            Event::TaskCall | Event::TaskFails => {
+            Event::StoreFails => {
+                if w.store_down || w.left.failures == 0 {
+                    return None;
+                }
+                w.left.failures -= 1;
+                w.store_down = true;
+            }
+            Event::StoreBack => {
+                if !w.store_down {
+                    return None;
+                }
+                w.store_down = false;
+                if let Some(ref mut task) = w.task {
+                    task.told_failed = false;
+                }
+            }
+            Event::TaskCall => {
                 let task = w.task?;
                 if !w.up || (task.lapsed && !task.cancel) {
                     return None;
                 }
-                if event == Event::TaskFails {
-                    if task.lapsed || w.left.failures == 0 {
+                if w.store_down {
+                    if task.lapsed || task.told_failed {
                         return None;
                     }
-                    w.left.failures -= 1;
+                    w.task = Some(Task {
+                        told_failed: true,
+                        ..task
+                    });
                     w.answers.push((task.arm, Said::Failed));
                 } else if !task.lapsed {
                     let head = Position::new(Generation::new(1), 1);
@@ -494,7 +523,7 @@ impl World {
                 }
             }
             Event::Look => {
-                if !w.up || w.row.state != 1 {
+                if !w.up || w.store_down || w.row.state != 1 {
                     return None;
                 }
                 w.entry = Some(Entry::looked(w.entry.as_ref(), &w.row.timer(), &r)?);
@@ -529,7 +558,7 @@ impl World {
                 w.gone();
             }
             Event::Start => {
-                if w.up {
+                if w.up || w.store_down {
                     return None;
                 }
                 w.up = true;
@@ -559,7 +588,8 @@ impl World {
             Event::Tick,
             Event::Step,
             Event::TaskCall,
-            Event::TaskFails,
+            Event::StoreFails,
+            Event::StoreBack,
             Event::Answer,
             Event::Look,
             Event::OutageStarts,
@@ -569,6 +599,16 @@ impl World {
             Event::Start,
         ]);
         all
+    }
+
+    fn settled(&self) -> bool {
+        if self.store_down {
+            return !(self.up && self.owed && self.entry.is_some_and(|e| e.held()));
+        }
+        let held_alone = self.up
+            && self.entry.is_some_and(|e| e.held())
+            && !self.row.lapsed_by_the_store(self.now);
+        !self.owed && !held_alone
     }
 
     fn durable(&self) -> bool {
@@ -645,7 +685,7 @@ impl Explorer {
             };
             if expanded {
                 let good = if next.is_empty() {
-                    !self.worlds[i].owed
+                    self.worlds[i].settled()
                 } else {
                     next.iter().all(|&j| self.live[j] == CANCELS)
                 };
@@ -685,7 +725,7 @@ fn kind(steps: &[(Event, World)], what: &str) -> String {
         ("lost message", has(&|e| matches!(e, Event::Lose(_)))),
         ("crash", has(&|e| e == Event::Crash)),
         ("takeover", has(&|e| e == Event::Takeover)),
-        ("store failure", has(&|e| e == Event::TaskFails)),
+        ("store down", has(&|e| e == Event::StoreFails)),
         ("records outage", has(&|e| e == Event::OutageStarts)),
         ("disarm", has(&|e| e == Event::AskDisarm)),
         (
@@ -767,7 +807,7 @@ fn explore(bounds: Left) {
     let searched = from.elapsed();
     x.live = vec![UNKNOWN; x.worlds.len()];
     let mut found: Vec<(String, usize)> = Vec::new();
-    let mut reached = (false, false, false, false);
+    let mut reached = (false, false, false, false, false, false);
     for i in 0..x.worlds.len() {
         let w = &x.worlds[i];
         reached.0 |= w.owed;
@@ -775,11 +815,20 @@ fn explore(bounds: Left) {
         reached.2 |= (w.left.crashes, w.left.takeovers) != (bounds.crashes, bounds.takeovers)
             && w.cancels > 0;
         reached.3 |= w.left.losses < bounds.losses && w.owed;
+        reached.4 |= w
+            .answers
+            .0
+            .iter()
+            .flatten()
+            .any(|(_, said)| matches!(said, Said::Superseded(_)));
+        reached.5 |= bounds.failures == 0 || w.store_down && w.cancels > 0;
         let durable = w.durable();
         let bad = if !durable {
             Some("owed but not durable in the store")
         } else if !x.quiescent_cancels(i) {
-            Some("not cancelled once events stop")
+            Some(
+                "once events stop: an owed cancel-all not journaled, or a hold the store did not take",
+            )
         } else {
             None
         };
@@ -805,8 +854,8 @@ fn explore(bounds: Left) {
     assert!(found.is_empty(), "{report}");
     assert_eq!(
         reached,
-        (true, true, true, true),
-        "the search reached an owed lapse, a held row after a cancel-all, a cancel-all after a crash or takeover, and an owed lapse after a lost message"
+        (true, true, true, true, true, true),
+        "the search reached an owed lapse, a held row after a cancel-all, a cancel-all after a crash or takeover, an owed lapse after a lost message, a superseded lapse, and a cancel-all while the store was down"
     );
 }
 
