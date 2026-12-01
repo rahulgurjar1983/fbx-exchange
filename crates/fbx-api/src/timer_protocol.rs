@@ -43,9 +43,10 @@ pub struct Commit {
 }
 
 impl Commit {
-    /// The reading the change is judged and dated by.
+    /// The reading the change is judged and dated by: the one taken under the row lock, so no
+    /// reading from before the service's check can be stale (rule (a)).
     const fn judged(&self) -> Reading {
-        self.asked
+        self.locked
     }
 
     /// What the service is told of `timer` after the change: an arm with its deadline on the wall
@@ -85,6 +86,10 @@ pub fn commit(
         } else {
             TimerError::Stale(Box::new(*before))
         });
+    }
+    if matches!(change, Change::Arm(_) | Change::Disarm) && (at.asked.fault() || at.locked.fault())
+    {
+        return Err(TimerError::Clock);
     }
     let r = at.judged();
     if before.state == TimerState::Armed
@@ -191,14 +196,26 @@ pub enum Answer {
     Failed,
 }
 
-/// One account's entry in the service: the newest arm it has heard of, its deadline on the wall
-/// and monotonic clocks (`None` once disarmed), whether it fired, and whether its cancel-all is
-/// journaled.
+/// Where the store stands on an entry's fire (rule (b)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Agreed {
+    Asked,
+    Taken,
+    Failed,
+}
+
+/// One account's entry in the service.
+///
+/// The newest arm it has heard of, its deadline on the wall and monotonic clocks (`None` once
+/// disarmed), whether it fired and when, where the store stands on the fire, and whether its
+/// cancel-all is journaled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Entry {
     arm: u64,
     at: Option<(u64, Duration)>,
     fired: bool,
+    fired_at: Duration,
+    agreed: Agreed,
     cancelled: bool,
 }
 
@@ -210,6 +227,8 @@ impl Entry {
             arm,
             at: Some((wall.get(), mono)),
             fired: false,
+            fired_at: Duration::ZERO,
+            agreed: Agreed::Asked,
             cancelled: false,
         }
     }
@@ -221,6 +240,8 @@ impl Entry {
             arm,
             at: None,
             fired: false,
+            fired_at: Duration::ZERO,
+            agreed: Agreed::Asked,
             cancelled: false,
         }
     }
@@ -234,6 +255,8 @@ impl Entry {
             .saturating_sub(1),
             at: None,
             fired: true,
+            fired_at: Duration::ZERO,
+            agreed: Agreed::Taken,
             cancelled,
         }
     }
@@ -253,6 +276,8 @@ impl Entry {
                 },
             )),
             fired: false,
+            fired_at: Duration::ZERO,
+            agreed: Agreed::Asked,
             cancelled: false,
         }
     }
@@ -274,11 +299,13 @@ impl Entry {
     }
 
     /// What the look (plan 1zl section 7.1, "The protocol", item d) makes of the store row `row`
-    /// beside the entry `current`: the entry to put in its place, or `None` to keep it.
+    /// beside the entry `current`: the entry to put in its place, or `None` to keep it. An
+    /// `armed` row newer than the entry is taken: the store committed it, so it superseded
+    /// whatever the entry holds.
     #[must_use]
     pub fn looked(current: Option<&Self>, row: &Timer, r: &Reading) -> Option<Self> {
-        match (current, row.state, row.deadline) {
-            (None, TimerState::Armed, Some(deadline)) => {
+        match (row.state, row.deadline) {
+            (TimerState::Armed, Some(deadline)) if current.is_none_or(|c| c.arm < row.arm) => {
                 Some(Self::running(row.arm, deadline, r, 0, false))
             }
             _ => None,
@@ -336,6 +363,8 @@ impl Entry {
     pub fn fire(&mut self, r: &Reading) -> bool {
         if !self.fired && self.due(r) {
             self.fired = true;
+            self.fired_at = r.mono;
+            self.agreed = Agreed::Asked;
             return true;
         }
         false
@@ -357,10 +386,11 @@ impl Entry {
         }
     }
 
-    /// Whether the cancel-all is to be journaled at this step.
+    /// Whether the cancel-all is to be journaled at this step: fired, not yet journaled, and the
+    /// store took the lapse or failed or was silent (rule (b)).
     #[must_use]
-    pub const fn ready(&self) -> bool {
-        self.fired && !self.cancelled
+    pub fn ready(&self) -> bool {
+        self.fired && !self.cancelled && self.agreed != Agreed::Asked
     }
 
     /// Takes the end of a cancel-all try: `true` once journaled or refused for good, `false` to
@@ -369,21 +399,44 @@ impl Entry {
         self.cancelled = done;
     }
 
-    /// Whether the store has not answered the lapse long enough that the step fails closed.
+    /// Whether the store has not answered the lapse for `LOOKUP_BOUND` since the fire, so the
+    /// step fails closed (rule (b)).
     #[must_use]
-    pub const fn overdue(&self, _r: &Reading) -> bool {
-        false
+    pub fn overdue(&self, r: &Reading) -> bool {
+        self.fired
+            && !self.cancelled
+            && self.agreed == Agreed::Asked
+            && r.mono.saturating_sub(self.fired_at) >= fbx_budget::LOOKUP_BOUND
     }
 
-    /// The entry after the store's answer `answer` to the lapse of arm `arm`, at `r`.
+    /// The entry after the store's answer `answer` to the lapse of arm `arm`, at `r` (rule (b)):
+    /// taken, the cancel-all is due; failed, it is due anyway (fail closed); superseded, the
+    /// entry becomes the row as a start loads it, so a hold the store did not agree to ends and
+    /// nothing more is cancelled. An answer about another arm changes nothing.
     #[must_use]
-    pub const fn answered(&self, _arm: u64, _answer: &Answer, _r: &Reading) -> Self {
-        *self
+    pub fn answered(&self, arm: u64, answer: &Answer, r: &Reading) -> Self {
+        if arm != self.arm || !self.fired {
+            return *self;
+        }
+        match answer {
+            Answer::Taken => Self {
+                agreed: Agreed::Taken,
+                ..*self
+            },
+            Answer::Failed if self.agreed == Agreed::Asked => self.failed_closed(),
+            Answer::Failed => *self,
+            Answer::Superseded(row) => {
+                Self::loaded(row, r, 0, false).unwrap_or_else(|| Self::disarmed(row.arm))
+            }
+        }
     }
 
-    /// The entry once the step found the store's answer overdue.
+    /// The entry once the store failed or was silent: its cancel-all is due (fail closed).
     #[must_use]
     pub const fn failed_closed(&self) -> Self {
-        *self
+        Self {
+            agreed: Agreed::Failed,
+            ..*self
+        }
     }
 }

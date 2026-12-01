@@ -1271,6 +1271,23 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
         self.held(account, &Reading { wall, mono, health })
     }
 
+    /// Takes the key store's answer to the lapse of `account`'s arm `arm` (plan 1zl section 7.1,
+    /// "The protocol", rule (b)): taken or failed, the cancel-all is due and is journaled now, as
+    /// a step would; superseded, the entry becomes the store's row, so a hold the store did not
+    /// agree to ends. `false` once the writer has stopped.
+    pub async fn lapse_answered(
+        &mut self,
+        account: fbx_core::AccountId,
+        arm: u64,
+        answer: &crate::timer_protocol::Answer,
+    ) -> bool {
+        let r = self.read();
+        if let Some(entry) = self.lapses.table.get_mut(&account) {
+            *entry = entry.answered(arm, answer, &r);
+        }
+        self.lapse(&r).await
+    }
+
     /// Loads the key store's live timers at a start, before any order is taken (plan 1zl
     /// section 7.1, "Leadership"). An armed one whose wall deadline is at or before now plus
     /// `TIMER_RESTART_MARGIN`, every armed one while the wall clock is not trusted, and every one

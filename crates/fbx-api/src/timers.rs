@@ -239,6 +239,8 @@ pub enum TimerError {
     NotHeld(Box<Timer>),
     /// The operation id names another change.
     OpConflict,
+    /// The wall clock cannot be trusted, at the request or under the row lock.
+    Clock,
     /// A store error.
     Other(String),
 }
@@ -253,6 +255,7 @@ impl fmt::Display for TimerError {
             Self::Held(_) => f.write_str("timers: the timer has lapsed and holds the account"),
             Self::NotHeld(_) => f.write_str("timers: the timer is not held"),
             Self::OpConflict => f.write_str("timers: the operation names another change"),
+            Self::Clock => f.write_str("timers: the clock cannot be trusted"),
             Self::Other(e) => write!(f, "timers: {e}"),
         }
     }
@@ -478,18 +481,33 @@ impl Timers {
         arm: u64,
         head: Position,
     ) -> Result<Option<Timer>, TimerError> {
+        Ok(match self.lapse_row(account, arm, head).await? {
+            Lapse::Taken(row) | Lapse::Again(row) => Some(row),
+            Lapse::Superseded(_) => None,
+        })
+    }
+
+    /// [`Self::lapse`], answering the store's decision with the row: the `lapsing` row when
+    /// taken, the row as it is when superseded, so the service can take it (plan 1zl section
+    /// 7.1, "The protocol", rule (b)).
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error or a moved fence.
+    pub async fn lapse_row(
+        &self,
+        account: AccountId,
+        arm: u64,
+        head: Position,
+    ) -> Result<Lapse, TimerError> {
         let id = account_bytes(account);
         let mut client = self.client.lock().await;
         let tx = client.transaction().await?;
         let before = Self::locked(&tx, account).await?;
         let after = match crate::timer_protocol::lapse(&before, arm, head, self.epoch())? {
-            Lapse::Again(row) => {
+            again @ (Lapse::Again(_) | Lapse::Superseded(_)) => {
                 self.finish(tx).await?;
-                return Ok(Some(row));
-            }
-            Lapse::Superseded(_) => {
-                self.finish(tx).await?;
-                return Ok(None);
+                return Ok(again);
             }
             Lapse::Taken(after) => after,
         };
@@ -522,7 +540,7 @@ impl Timers {
         )
         .await?;
         self.finish(tx).await?;
-        Ok(Some(after))
+        Ok(Lapse::Taken(after))
     }
 
     /// Records that the lapse `lapse` of the account has its cancel-all at `cancel`: the timer

@@ -35,7 +35,7 @@
     rail_closing: "a deposit and withdrawal route is closing, so orders are not taken",
     state: "the request no longer applies: the order or withdrawal has moved on",
     withdrawal: "there is no such withdrawal",
-    held: "your cancel-after timer ran out, so your orders are being cancelled; once they are, arm it again or resume it to place orders",
+    held: "your cancel-after timer ran out, so your orders are being cancelled unless the key store finds it was re-armed in time; once they are, arm it again or resume it to place orders",
   };
   const ORDER_REFUSED = "the exchange refused the request";
   const INVITATION = "Sign-up is by invitation, and this address cannot sign up. Check that you typed the exact address you were invited with.";
@@ -1059,6 +1059,7 @@
       form(() => once(createKey),
         el("p", {}, el("label", { for: "scope", text: "Scope" }), el("select", { id: "scope", name: "scope" }, el("option", { value: "read", text: "read" }), el("option", { value: "trade", text: "trade" }))),
         el("p", {}, el("input", { id: "cancel-after", name: "cancel-after", type: "checkbox" }), el("label", { for: "cancel-after", text: "Cancel-after timer (trade keys only)" })),
+        el("p", { class: "hint", text: "A re-arm counts only once the exchange commits it before the deadline, and an answer can take up to 2.5 seconds: re-arm well before the deadline. A late re-arm is refused, the timer lapses and your orders are cancelled." }),
         field("Address ranges (optional, comma-separated)", "ranges", "text", { autocomplete: "off" }),
         el("button", { type: "submit", text: "Create key" })),
       el("div", { id: "new-key" }),

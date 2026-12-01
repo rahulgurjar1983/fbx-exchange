@@ -32,7 +32,7 @@ use crate::keys::{Admission, KeyError, KeyState, Keys, Permissions, Scope};
 use crate::service::Lapsed;
 use crate::service::{BackupSource, Refusal, Service, ServiceConfig};
 use crate::signing::{self, Headers, SignError};
-use crate::timer_protocol::Reading;
+use crate::timer_protocol::{Answer as StoreAnswer, Lapse, Reading};
 use crate::timers::{At, Change, Changed, Op, TimerError, TimerState, Timers, Who};
 use crate::unavailable::{State as Serving, Unavailable};
 
@@ -1634,6 +1634,11 @@ enum Command {
         at: (UtcMicros, crate::ClockHealth, Duration),
         reply: oneshot::Sender<bool>,
     },
+    LapseAnswer {
+        account: AccountId,
+        arm: u64,
+        answer: crate::timer_protocol::Answer,
+    },
     Read {
         account: AccountId,
         read: Read,
@@ -2039,14 +2044,14 @@ impl App {
             u64::try_from(service.seal_interval.as_millis()).expect("a seal interval in range");
         let custody_lease_ms =
             u64::try_from(service.custody_lease.as_millis()).map_err(|e| e.to_string())?;
-        let mut service = Service::new(writer, clock, feed, service);
-        before_the_loop(&mut service, backup, &timers, recovery, revocations).await?;
+        let service = Box::new(Service::new(writer, clock, feed, service));
+        let service = before_the_loop(service, backup, &timers, recovery, revocations).await?;
         let (out, watches) = Outlets::new(&service, &mono, lapsed);
         let (stop, stop_rx) = watch::channel(false);
         let cause = Arc::clone(&out.cause);
         #[cfg(feature = "test-util")]
         let turns = Arc::clone(&out.turns);
-        tokio::spawn(run(service, wakes, rx, stop_rx, out));
+        tokio::spawn(run(*service, wakes, rx, stop_rx, out));
         let app = Self {
             state: Arc::new(AppState {
                 #[cfg(feature = "test-util")]
@@ -2864,39 +2869,40 @@ enum Recorded {
 
 /// One key-store call for `record`: the compare-and-set from `armed` to `lapsing`, or the move
 /// from `lapsing` to `held` with the cancel-all's position. A lost compare-and-set (a newer
-/// change committed) supersedes the record.
-async fn record_one(timers: &Timers, account: AccountId, record: Record) -> Recorded {
-    let stored = if record.lapsed {
+/// change committed) supersedes the record. Answers what it made of the record and, for a
+/// compare-and-set, the store's answer the service takes (plan 1zl section 7.1, "The protocol",
+/// rule (b)).
+async fn record_one(
+    timers: &Timers,
+    account: AccountId,
+    record: Record,
+) -> (Recorded, Option<StoreAnswer>) {
+    if record.lapsed {
         let Some(cancel) = record.cancel else {
-            return Recorded::Next(record);
+            return (Recorded::Next(record), None);
         };
-        timers
+        let recorded = match timers
             .mark_held(account, record.arm.saturating_add(1), cancel, false)
             .await
-            .map(|held| {
-                if held {
-                    Recorded::Held
-                } else {
-                    Recorded::Superseded
-                }
-            })
-    } else {
-        timers
-            .lapse(account, record.arm, record.head)
-            .await
-            .map(|lapsed| {
-                lapsed.map_or(Recorded::Superseded, |_| {
-                    Recorded::Next(Record {
-                        lapsed: true,
-                        ..record
-                    })
-                })
-            })
-    };
-    match stored {
-        Ok(recorded) => recorded,
-        Err(TimerError::Stopped) => Recorded::Stopped,
-        Err(_) => Recorded::Failed,
+        {
+            Ok(true) => Recorded::Held,
+            Ok(false) => Recorded::Superseded,
+            Err(TimerError::Stopped) => Recorded::Stopped,
+            Err(_) => Recorded::Failed,
+        };
+        return (recorded, None);
+    }
+    match timers.lapse_row(account, record.arm, record.head).await {
+        Ok(Lapse::Taken(_) | Lapse::Again(_)) => (
+            Recorded::Next(Record {
+                lapsed: true,
+                ..record
+            }),
+            Some(StoreAnswer::Taken),
+        ),
+        Ok(Lapse::Superseded(row)) => (Recorded::Superseded, Some(StoreAnswer::Superseded(row))),
+        Err(TimerError::Stopped) => (Recorded::Stopped, None),
+        Err(_) => (Recorded::Failed, Some(StoreAnswer::Failed)),
     }
 }
 
@@ -2959,8 +2965,34 @@ async fn keys_level(
 /// disarmed is read from the key store into the deadline table (plan 1zl section 7.1,
 /// "Leadership"), all of them due after a region-loss recovery, inside `LOOKUP_BOUND`; and the key
 /// catch-up's revocations are journaled. A key store that cannot be read in the bound ends the
-/// start, so a silent network ends it rather than holding it while the lease runs out.
+/// start, so a silent network ends it rather than holding it while the lease runs out; a start
+/// that ends here gives the writer lease back first, so a standby takes over at once (review
+/// Q5).
 async fn before_the_loop<C: Clock + 'static, F: Feed>(
+    mut service: Box<Service<C, F>>,
+    backup: BackupSource,
+    timers: &Timers,
+    recovery: bool,
+    revocations: Vec<([u8; 16], AccountId)>,
+) -> Result<Box<Service<C, F>>, String> {
+    match Box::pin(prepared(
+        &mut service,
+        backup,
+        timers,
+        recovery,
+        revocations,
+    ))
+    .await
+    {
+        Ok(()) => Ok(service),
+        Err(e) => Err(match Box::pin(service.release()).await {
+            Ok(()) => e,
+            Err(released) => format!("{e}; the lease was not given back: {released}"),
+        }),
+    }
+}
+
+async fn prepared<C: Clock + 'static, F: Feed>(
     service: &mut Service<C, F>,
     backup: BackupSource,
     timers: &Timers,
@@ -3014,12 +3046,27 @@ async fn record_lapses<C: Clock + 'static>(
             .find(|(_, r)| r.waiting() && r.retry <= mono)
             .map(|(account, r)| (*account, *r));
         if let Some((account, record)) = due {
-            let recorded = tokio::time::timeout(
+            let (recorded, answer) = tokio::time::timeout(
                 state.config.lookup_bound,
                 record_one(&state.timers, account, record),
             )
             .await
-            .unwrap_or(Recorded::Failed);
+            .unwrap_or((
+                Recorded::Failed,
+                (!record.lapsed).then_some(StoreAnswer::Failed),
+            ));
+            if let Some(answer) = answer {
+                let arm = record.arm;
+                let _ = tokio::time::timeout(
+                    state.config.lookup_bound,
+                    state.commands.send(Command::LapseAnswer {
+                        account,
+                        arm,
+                        answer,
+                    }),
+                )
+                .await;
+            }
             match recorded {
                 Recorded::Next(next) => {
                     records.pending.insert(account, next);
@@ -3602,6 +3649,13 @@ async fn dispatch<C: Clock + 'static, F: Feed>(
             reply,
         } => {
             let _ = reply.send(service.timer_lapsed(account, arm, at));
+        }
+        Command::LapseAnswer {
+            account,
+            arm,
+            answer,
+        } => {
+            let _ = service.lapse_answered(account, arm, &answer).await;
         }
         Command::Read { reply, .. } if service.outage() => refuse_outage_read(reply),
         Command::Read {
@@ -4661,6 +4715,7 @@ impl Command {
             }
             Self::Timer { reply, .. } | Self::Adopt { reply, .. } => return drop(reply),
             Self::TimerLapsed { reply, .. } => return drop(reply),
+            Self::LapseAnswer { .. } => return,
             Self::CancelWithdrawal { reply, .. }
             | Self::Withdrawal { reply, .. }
             | Self::Write { reply, .. }
@@ -6860,6 +6915,10 @@ fn timer_error(e: &TimerError) -> ApiError {
             "op_conflict",
             "the operation id names another change",
         ),
+        TimerError::Clock => ApiError::down(
+            Unavailable::Clock,
+            "the clock cannot be trusted, so no timer is armed or disarmed",
+        ),
         TimerError::Other(_) => ApiError::unavailable("the key store is unavailable"),
     }
 }
@@ -6885,11 +6944,8 @@ async fn cancel_after(
     };
     let (now, health) = (st.wall)();
     let mono = (st.mono)();
-    if matches!(ask.change, Change::Arm(_)) && health.is_fault() {
-        return st.error(ApiError::down(
-            Unavailable::Clock,
-            "the clock cannot be trusted, so no timer is armed",
-        ));
+    if matches!(ask.change, Change::Arm(_) | Change::Disarm) && health.is_fault() {
+        return st.error(timer_error(&TimerError::Clock));
     }
     let Ok(waiting) = Arc::clone(&st.timer_changes).try_acquire_owned() else {
         return st.error(ApiError::unavailable("the key store is unavailable"));
