@@ -1,8 +1,9 @@
 //! Test stop points (`FBX_TEST_PAUSE`), shared by the binary and the service. Built for tests
 //! only.
 
-/// Waits at `point` when `FBX_TEST_PAUSE` names it, as one or more `<point>:<fifo>` separated by
-/// commas: the binary opens the FIFO to read, which waits for a writer, and goes on once the
+/// Waits at `point` when `FBX_TEST_PAUSE` names it.
+///
+/// The setting is one or more `<point>:<fifo>` separated by commas: the binary opens the FIFO to read, which waits for a writer, and goes on once the
 /// writer closes it. The wait is on a thread of its own, not the runtime's, so a bound that runs
 /// out while the binary is held there can still end the process. Built for tests only.
 ///

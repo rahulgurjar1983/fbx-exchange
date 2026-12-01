@@ -2039,14 +2039,7 @@ impl App {
         let custody_lease_ms =
             u64::try_from(service.custody_lease.as_millis()).map_err(|e| e.to_string())?;
         let mut service = Service::new(writer, clock, feed, service);
-        before_the_loop(
-            &mut service,
-            backup,
-            (&timers, config.lookup_bound),
-            recovery,
-            revocations,
-        )
-        .await?;
+        before_the_loop(&mut service, backup, &timers, recovery, revocations).await?;
         let (out, watches) = Outlets::new(&service, &mono, lapsed);
         let (stop, stop_rx) = watch::channel(false);
         let cause = Arc::clone(&out.cause);
@@ -2963,13 +2956,13 @@ async fn keys_level(
 /// What a start does to the service before its run loop takes any request: the clears inside
 /// rule 3's window are restored and the backup source set; every cancel-after timer that is not
 /// disarmed is read from the key store into the deadline table (plan 1zl section 7.1,
-/// "Leadership"), all of them due after a region-loss recovery, inside `bound`; and the key
+/// "Leadership"), all of them due after a region-loss recovery, inside `LOOKUP_BOUND`; and the key
 /// catch-up's revocations are journaled. A key store that cannot be read in the bound ends the
 /// start, so a silent network ends it rather than holding it while the lease runs out.
 async fn before_the_loop<C: Clock + 'static, F: Feed>(
     service: &mut Service<C, F>,
     backup: BackupSource,
-    (timers, bound): (&Timers, Duration),
+    timers: &Timers,
     recovery: bool,
     revocations: Vec<([u8; 16], AccountId)>,
 ) -> Result<(), String> {
@@ -2978,7 +2971,7 @@ async fn before_the_loop<C: Clock + 'static, F: Feed>(
         .await
         .map_err(|e| format!("the clears inside rule 3's window: {e}"))?;
     service.configure(backup);
-    let live = tokio::time::timeout(bound, timers.live())
+    let live = tokio::time::timeout(fbx_budget::LOOKUP_BOUND, timers.live())
         .await
         .map_err(|_e| "cancel-after timers at the start: no answer in the lookup bound".to_owned())?
         .map_err(|e| format!("cancel-after timers at the start: {e}"))?;
