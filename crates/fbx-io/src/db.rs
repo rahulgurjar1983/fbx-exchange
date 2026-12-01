@@ -582,29 +582,33 @@ impl JournalDb {
 
     /// Defines the segment of records `first` to `last` under the lease, before any upload
     /// (spec 1 Records 3, archive protocol): its row is committed, and its bytes come only
-    /// from the journal rows, so any writer makes the same object.
+    /// from the journal rows, so any writer makes the same object. The rows are read and the
+    /// segment is cut first, outside any transaction; the definition is then one statement, so
+    /// no transaction stays open while this process reads, parses or waits to be scheduled.
     ///
     /// # Errors
     ///
-    /// Fails with [`IoError::is_fenced`] if the lease is lost, with
-    /// [`IoError::is_chain_break`] unless the segment starts right after the last defined one
-    /// (or at the journal's first record) and holds every record in it in one generation, and
-    /// on a database error, including when the segment is already defined.
+    /// Fails before the lease is checked and with nothing written: with
+    /// [`IoError::is_chain_break`] if the record at `first` or at `last` is missing, with a
+    /// journal error if one between them is missing, the records do not chain or one after
+    /// `first` starts a generation, and as invalid if the segment exceeds the body limit. Then fails with [`IoError::is_fenced`] if
+    /// the lease is lost, with [`IoError::is_chain_break`] unless the segment starts right after
+    /// the last defined one (or at the journal's first record) and holds every record in it in
+    /// one generation, and on a database error, including when the segment is already defined.
     pub async fn define_segment(&mut self, first: u64, last: u64) -> Result<Segment, IoError> {
         self.statement();
         bounded(self.bounds.statement, async {
-            let txn = self.client.transaction().await?;
-            txn.execute(
-                "SELECT fbx_define_segment($1, $2, $3)",
-                &[&self.epoch, &seq_param(first)?, &seq_param(last)?],
-            )
-            .await
-            .map_err(IoError::from_database)?;
-            let segment = build(&txn, first, last).await?;
+            let segment = build(&self.client, first, last).await?;
             if !segment_fits(segment.bytes().len(), self.segment_body_max) {
                 return Err(IoError::invalid("segment exceeds the body limit"));
             }
-            txn.commit().await?;
+            self.client
+                .execute(
+                    "SELECT fbx_define_segment($1, $2, $3)",
+                    &[&self.epoch, &seq_param(first)?, &seq_param(last)?],
+                )
+                .await
+                .map_err(IoError::from_database)?;
             Ok(segment)
         })
         .await
