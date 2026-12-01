@@ -424,6 +424,33 @@ fn config() -> AppConfig {
     }
 }
 
+/// The test services' seal interval.
+const SEAL_INTERVAL: Duration = Duration::from_hours(1);
+
+/// A manual clock half a seal interval past a seal time, so no seal falls inside a test however
+/// long it runs and whenever it starts, and every run starts at the same phase.
+fn timer_clock() -> Arc<ManualClock> {
+    let every = u64::try_from(SEAL_INTERVAL.as_micros()).expect("micros");
+    let next = (now_micros().get() / every + 1) * every;
+    Arc::new(ManualClock::new(UtcMicros::new(next + every / 2), HEALTHY))
+}
+
+/// Serves on `clock` with the writer started at the clock's time, so a restart's next seal is
+/// the one after the clock's now.
+async fn serve_from<C: Clock + Send + Sync + 'static>(
+    p: Parts,
+    clock: Arc<C>,
+    config: AppConfig,
+) -> Server {
+    let db = JournalDb::connect(&p.journal_url, "http", p.lease)
+        .await
+        .expect("the lease is free");
+    let writer = Writer::start(db, p.store.clone(), G1, clock.now(), TEST_CLOCK_ERROR_NS)
+        .await
+        .expect("start");
+    Box::pin(serve_writer(p, clock, config, writer)).await
+}
+
 async fn serve_on<C: Clock + Send + Sync + 'static>(p: Parts, clock: Arc<C>) -> Server {
     serve_with(p, clock, config()).await
 }
@@ -507,7 +534,7 @@ async fn serve_writer_with<C: Clock + Send + Sync + 'static>(
         writer,
         backup,
         ServiceConfig {
-            seal_interval: Duration::from_hours(1),
+            seal_interval: SEAL_INTERVAL,
             custody_lease: fbx_budget::CUSTODY_LEASE,
         },
     ))
@@ -19956,8 +19983,8 @@ async fn an_accounts_signed_in_session_arms_and_disarms_its_timer() {
 
 #[tokio::test]
 async fn an_arm_is_refused_clock_while_wall_time_is_untrusted_and_a_disarm_is_not() {
-    let clock = Arc::new(ManualClock::new(now_micros(), HEALTHY));
-    let s = serve_on(parts().await, Arc::clone(&clock)).await;
+    let clock = timer_clock();
+    let s = serve_from(parts().await, Arc::clone(&clock), config()).await;
     let key = ticking(&clock, timer_key(&s, A)).await;
     let (status, v) = ticking(
         &clock,
@@ -19992,8 +20019,8 @@ fn quote_now(s: &Server, clock: &ManualClock) {
 }
 
 async fn timer_server() -> (Server, Arc<ManualClock>) {
-    let clock = Arc::new(ManualClock::new(now_micros(), HEALTHY));
-    let s = serve_on(parts().await, Arc::clone(&clock)).await;
+    let clock = timer_clock();
+    let s = serve_from(parts().await, Arc::clone(&clock), config()).await;
     ticking(&clock, until_archived(&s)).await;
     (s, clock)
 }
@@ -20611,7 +20638,7 @@ async fn a_restart_with_armed_timers_and_a_stalled_key_store_serves_only_after_l
     app.shutdown()
         .await
         .expect("a clean stop gives the lease back");
-    let mut start = Box::pin(serve_with(parts, Arc::clone(&clock), config()));
+    let mut start = Box::pin(serve_from(parts, Arc::clone(&clock), config()));
     assert!(
         tokio::time::timeout(Duration::from_secs(2), &mut start)
             .await
@@ -20720,7 +20747,7 @@ async fn restarted<C: Clock + Send + Sync + 'static>(s: Server, clock: Arc<C>) -
     app.shutdown()
         .await
         .expect("a clean stop gives the lease back");
-    let mut next = serve_with(parts, clock, config()).await;
+    let mut next = serve_from(parts, clock, config()).await;
     next.nonce = nonce;
     next
 }
@@ -20766,11 +20793,14 @@ async fn events_of(s: &Server, account: AccountId) -> Vec<String> {
 #[tokio::test]
 async fn a_lapse_in_a_records_outage_stays_lapsing_refuses_places_and_its_cancel_all_is_the_first_taken_after()
  {
-    let s = server().await;
-    let key = timer_key(&s, A).await;
-    let (status, v) = s
-        .call(&key, "POST", "/v1/orders", order(1, "buy", 10_000_000, 2))
-        .await;
+    let (s, clock) = timer_server().await;
+    let key = ticking(&clock, timer_key(&s, A)).await;
+    quote_now(&s, &clock);
+    let (status, v) = ticking(
+        &clock,
+        s.call(&key, "POST", "/v1/orders", order(1, "buy", 10_000_000, 2)),
+    )
+    .await;
     assert_eq!(status, 200, "{v}");
     let fence: i64 = connect(&s.parts.journal_admin)
         .await
@@ -20786,22 +20816,27 @@ async fn a_lapse_in_a_records_outage_stays_lapsing_refuses_places_and_its_cancel
         status, 200,
         "the timer lives in the key store, not the bucket: {v}"
     );
-    until("the lapse in the outage", || async {
-        (stored_timer(&s, A).await.state.name() == "lapsing").then_some((200, Value::Null))
-    })
+    clock.advance(Duration::from_millis(5_100));
+    ticking(
+        &clock,
+        until("the lapse in the outage", || async {
+            (stored_timer(&s, A).await.state.name() == "lapsing").then_some((200, Value::Null))
+        }),
+    )
     .await;
-    let (status, v) = s
-        .call(&key, "POST", "/v1/orders", order(2, "buy", 10_000_000, 1))
-        .await;
+    let (status, v) = place_answer(&s, &clock, &key, 2).await;
     assert!(
         (status == 409 && v["code"] == "held")
             || (status == 503 && v["code"] == "records_unavailable"),
         "a place is refused while the lapse waits, held or for the outage: {status} {v}"
     );
     s.parts.cut.mend();
-    until("the lapse held after the outage", || async {
-        (stored_timer(&s, A).await.state.name() == "held").then_some((200, Value::Null))
-    })
+    ticking(
+        &clock,
+        until("the lapse held after the outage", || async {
+            (stored_timer(&s, A).await.state.name() == "held").then_some((200, Value::Null))
+        }),
+    )
     .await;
     let kinds: Vec<String> = connect(&s.parts.journal_admin)
         .await
@@ -20826,7 +20861,7 @@ async fn a_lapse_in_a_records_outage_stays_lapsing_refuses_places_and_its_cancel
             .any(|k| k == "order_accepted" || k == "order_replaced"),
         "{kinds:?}"
     );
-    let (status, open) = s.call(&key, "GET", "/v1/orders/open", Value::Null).await;
+    let (status, open) = ticking(&clock, s.call(&key, "GET", "/v1/orders/open", Value::Null)).await;
     assert_eq!((status, open["orders"].clone()), (200, json!([])), "{open}");
 }
 
@@ -21006,7 +21041,7 @@ async fn a_successor_reasserts_held_and_lapsing_timers_and_fires_due_ones_before
         ..
     } = s;
     advance_lease_clock(&parts.journal_admin, parts.lease).await;
-    let mut successor = serve_with(parts, Arc::clone(&clock), config()).await;
+    let mut successor = serve_from(parts, Arc::clone(&clock), config()).await;
     successor.nonce = nonce;
     for (account, key) in [(A, &keys[0]), (B, &keys[1]), (C, &keys[2])] {
         let (status, v) = successor
@@ -21412,8 +21447,8 @@ async fn a_place_sent_while_the_lapse_commits_is_refused_held() {
 
 #[tokio::test]
 async fn an_arm_committed_after_its_answer_timed_out_is_still_watched_and_fires() {
-    let clock = Arc::new(ManualClock::new(now_micros(), HEALTHY));
-    let s = serve_with(
+    let clock = timer_clock();
+    let s = serve_from(
         parts().await,
         Arc::clone(&clock),
         AppConfig {
@@ -21668,8 +21703,8 @@ async fn a_disarm_after_a_lapse_the_store_failed_leaves_the_account_unheld() {
 
 #[tokio::test]
 async fn a_resume_committed_after_its_answer_timed_out_still_lets_places_in() {
-    let clock = Arc::new(ManualClock::new(now_micros(), HEALTHY));
-    let s = serve_with(
+    let clock = timer_clock();
+    let s = serve_from(
         parts().await,
         Arc::clone(&clock),
         AppConfig {
@@ -21709,8 +21744,8 @@ async fn a_resume_committed_after_its_answer_timed_out_still_lets_places_in() {
 
 #[tokio::test]
 async fn a_stalled_lapse_of_one_account_does_not_keep_another_due_account_unheld() {
-    let clock = Arc::new(ManualClock::new(now_micros(), HEALTHY));
-    let s = serve_with(
+    let clock = timer_clock();
+    let s = serve_from(
         parts().await,
         Arc::clone(&clock),
         AppConfig {
