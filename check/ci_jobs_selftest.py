@@ -25,6 +25,7 @@ jobs:
 
 SLOT = "      - run: check/ci_slot.sh\n"
 NIGHT = "[self-hosted, dl380-night]"
+FLEET = "[self-hosted, dl380]"
 PORTS = "    services:\n      postgres:\n        image: postgres:17.6@sha256:" + "b" * 64 + "\n        ports:\n          - {}\n    steps:\n"
 OPTIONS = "    services:\n      postgres:\n        image: postgres:17.6@sha256:" + "b" * 64 + "\n        options: {}\n    steps:\n"
 CONTAINER_OPTIONS = "    container:\n      image: alpine@sha256:" + "a" * 64 + "\n      options: {}\n    steps:\n"
@@ -67,6 +68,8 @@ PLANTS = {
     "a second job with no slot step": GOOD + f"  smoke:\n    runs-on: [self-hosted, dl380]\n    steps:\n      - uses: actions/checkout@{PIN}\n      - run: check/docker_smoke.sh\n",
     "the box-wide Cargo home set in a run step": GOOD + '      - run: echo "CARGO_HOME=$HOME/.cache/fbx-ci/cargo" >> "$GITHUB_ENV"\n',
     "the box-wide tool home read in a run step": GOOD + "      - run: ls ~/.cache/fbx-ci/downloads\n",
+    "a second slot's tool home read in a run step": GOOD + "      - run: ls ~/.cache/fbx-ci-r2/downloads\n",
+    "an agent slot's Cargo home in a job env": GOOD.replace("    steps:\n", "    env:\n      RUSTC_WRAPPER: /home/rahul/.cache/fbx-ci-a1/cargo/bin/sccache\n    steps:\n"),
     "RUSTUP_HOME in a job env": GOOD.replace("    steps:\n", "    env:\n      RUSTUP_HOME: /home/rahul/.cache/fbx-ci/rustup\n    steps:\n"),
     "RUSTUP_HOME in a step env": GOOD + "      - run: cargo test\n        env:\n          RUSTUP_HOME: /srv/rustup\n",
     "CARGO_HOME in the workflow env": GOOD.replace("jobs:\n", "env:\n  CARGO_HOME: /srv/cargo\njobs:\n"),
@@ -130,14 +133,14 @@ defaults:
     shell: {SHELL}
 jobs:
   scan:
-    runs-on: [self-hosted, dl380-night]
+    runs-on: [self-hosted, dl380]
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@{PIN}
       - run: check/ci_slot.sh
       - run: true
   file:
-    runs-on: [self-hosted, dl380-night]
+    runs-on: [self-hosted, dl380]
     timeout-minutes: 10
     permissions:
       contents: read
@@ -149,10 +152,10 @@ jobs:
 
 SCHEDULED_PLANTS = {
     "a scheduled workflow that also runs on push": SCHEDULED.replace("  workflow_dispatch:\n", "  workflow_dispatch:\n  push:\n"),
-    "a scheduled workflow on the m93p label": SCHEDULED.replace(NIGHT, "[self-hosted, fbx-heavy]"),
-    "a scheduled workflow on a hosted runner": SCHEDULED.replace(NIGHT, "ubuntu-24.04", 1),
-    "a scheduled job on the per-push label": SCHEDULED.replace(NIGHT, "[self-hosted, dl380]", 1),
-    "a scheduled filing job on the per-push label": SCHEDULED.replace(f"  file:\n    runs-on: {NIGHT}\n", "  file:\n    runs-on: [self-hosted, dl380]\n"),
+    "a scheduled workflow on the m93p label": SCHEDULED.replace(FLEET, "[self-hosted, fbx-heavy]"),
+    "a scheduled workflow on a hosted runner": SCHEDULED.replace(FLEET, "ubuntu-24.04", 1),
+    "a scheduled job on the night label no runner has yet": SCHEDULED.replace(FLEET, NIGHT, 1),
+    "a scheduled filing job on the night label no runner has yet": SCHEDULED.replace(f"  file:\n    runs-on: {FLEET}\n", f"  file:\n    runs-on: {NIGHT}\n"),
     "a scheduled job with no slot step": SCHEDULED.replace(SLOT, ""),
     "a scheduled workflow with no concurrency group": SCHEDULED.replace("concurrency:\n  group: daily-audit\n  cancel-in-progress: false\n", ""),
     "a scheduled job with no timeout": SCHEDULED.replace("    timeout-minutes: 30\n", ""),
@@ -265,7 +268,7 @@ def main():
     if fails:
         sys.exit(f"{fails} failed")
     total = len(PLANTS) + len(SCHEDULED_PLANTS) + len(COMPOSITE_PLANTS) + 1
-    print(f"PASS: the CI job check refuses {total} planted workflows and actions and passes two fleet trees, {len(GOOD_VARIANTS)} workflows that name only dynamic ports and slot paths, and two scheduled workflows on the night runner, one per filing command")
+    print(f"PASS: the CI job check refuses {total} planted workflows and actions and passes two fleet trees, {len(GOOD_VARIANTS)} workflows that name only dynamic ports and slot paths, and two scheduled DL380 workflows, one per filing command")
 
 
 if __name__ == "__main__":

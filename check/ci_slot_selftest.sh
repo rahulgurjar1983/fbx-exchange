@@ -41,16 +41,18 @@ for key in FBX_SLOT FBX_CI_TOOLS CARGO_HOME RUSTUP_HOME FBX_CI_MINIO_DATA; do
   [ "$(value "$key" "$work/env")" = "${first[$key]}" ] || fail "ci_slot.sh did not write $key=${first[$key]} to GITHUB_ENV"
 done
 [ "${first[FBX_SLOT]}" = r1 ] || fail "runner fbx-exchange-dl380-7 got slot ${first[FBX_SLOT]}, not r1"
-[ "${first[FBX_CI_TOOLS]}" = "$host/.cache/fbx-ci/slots/r1" ] || fail "slot r1's tool home is ${first[FBX_CI_TOOLS]}"
-[ "${first[CARGO_HOME]}" = "$host/.cache/fbx-ci/slots/r1/cargo" ] || fail "slot r1's Cargo home is ${first[CARGO_HOME]}"
-[ "${first[RUSTUP_HOME]}" = "$host/.cache/fbx-ci/slots/r1/rustup" ] || fail "slot r1's rustup home is ${first[RUSTUP_HOME]}"
-[ "${first[FBX_CI_MINIO_DATA]}" = /dev/shm/fbx-r1-minio-data ] || fail "slot r1's MinIO data is ${first[FBX_CI_MINIO_DATA]}"
+[ "${first[FBX_CI_TOOLS]}" = "$host/.cache/fbx-ci" ] || fail "slot r1's tool home is ${first[FBX_CI_TOOLS]}, not main's $host/.cache/fbx-ci"
+[ "${first[CARGO_HOME]}" = "$host/.cache/fbx-ci/cargo" ] || fail "slot r1's Cargo home is ${first[CARGO_HOME]}, not main's $host/.cache/fbx-ci/cargo"
+[ "${first[RUSTUP_HOME]}" = "$host/.cache/fbx-ci/rustup" ] || fail "slot r1's rustup home is ${first[RUSTUP_HOME]}, not main's $host/.cache/fbx-ci/rustup"
+[ "${first[FBX_CI_MINIO_DATA]}" = /dev/shm/minio-data ] || fail "slot r1's MinIO data is ${first[FBX_CI_MINIO_DATA]}, not main's /dev/shm/minio-data"
 [ -d "${first[FBX_CI_TOOLS]}" ] || fail "ci_slot.sh did not make slot r1's tool home"
-grep -qxF "$host/.cache/fbx-ci/slots/r1/cargo/bin" "$work/path" || fail "ci_slot.sh did not put slot r1's cargo bin on GITHUB_PATH"
+[ "$(cat "$work/path")" = "$host/.cache/fbx-ci/cargo/bin" ] || fail "slot r1 put '$(cat "$work/path")' on GITHUB_PATH, not main's $host/.cache/fbx-ci/cargo/bin alone"
 
 slot "$host" RUNNER_NAME=fbx-exchange-dl380-7-r2
 [ "$rc" = 0 ] || fail "the slot of runner fbx-exchange-dl380-7-r2 was refused (exit $rc)"
 [ "$(value FBX_SLOT "$work/out")" = r2 ] || fail "runner fbx-exchange-dl380-7-r2 did not get slot r2"
+[ "$(value FBX_CI_TOOLS "$work/out")" = "$host/.cache/fbx-ci-r2" ] || fail "slot r2's tool home is $(value FBX_CI_TOOLS "$work/out"), not $host/.cache/fbx-ci-r2"
+[ "$(value FBX_CI_MINIO_DATA "$work/out")" = /dev/shm/fbx-r2-minio-data ] || fail "slot r2's MinIO data is $(value FBX_CI_MINIO_DATA "$work/out")"
 for key in FBX_CI_TOOLS CARGO_HOME RUSTUP_HOME FBX_CI_MINIO_DATA; do
   got="$(value "$key" "$work/out")"
   [ -n "$got" ] && [ "$got" != "${first[$key]}" ] || fail "slots r1 and r2 share $key ${first[$key]}"
@@ -59,7 +61,7 @@ done
 
 slot "$host" FBX_SLOT=a1
 [ "$rc" = 0 ] && [ "$(value FBX_SLOT "$work/out")" = a1 ] || fail "agent slot a1 was refused outside a runner job (exit $rc)"
-[ "$(value CARGO_HOME "$work/out")" = "$host/.cache/fbx-ci/slots/a1/cargo" ] || fail "agent slot a1 did not get its own Cargo home"
+[ "$(value CARGO_HOME "$work/out")" = "$host/.cache/fbx-ci-a1/cargo" ] || fail "agent slot a1 did not get its own Cargo home"
 
 refused() {
   local what="$1" says="$2"
@@ -84,4 +86,4 @@ register "$clash" fbx-exchange-b fbx-exchange-dl380-8 fbx-exchange
 refused "two runners on one host that hold slot r1" "$clash/actions-runner-fbx-exchange/.runner" "$clash" RUNNER_NAME=fbx-exchange-dl380-7
 grep -qF "$clash/actions-runner-fbx-exchange-b/.runner" "$work/err" || fail "ci_slot.sh did not name the other runner's registration that holds slot r1"
 
-echo "PASS: ci_slot.sh gives each runner slot and agent slot its own tool, Cargo and rustup homes and MinIO data, writes them for the job, and refuses an unset, unknown or doubly held slot"
+echo "PASS: ci_slot.sh gives slot r1 main's tool, Cargo and rustup homes and MinIO data, each other runner slot and agent slot its own tool, Cargo and rustup homes and MinIO data, writes them for the job, and refuses an unset, unknown or doubly held slot"
