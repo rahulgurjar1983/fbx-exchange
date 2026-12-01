@@ -1,6 +1,8 @@
+import hashlib
 import http.client
 import json
 import os
+import re
 import secrets
 import shutil
 import socket
@@ -35,6 +37,8 @@ PAGE_HEADERS = {
     "referrer-policy": "no-referrer",
 }
 HSTS = "max-age=31536000"
+SITE = DEPLOY / "front" / "site"
+SITE_PATHS = ["/", "/app.js", "/app.css", "/icon.svg", "/vendor/qrcode.js"]
 results = []
 
 
@@ -218,6 +222,11 @@ def fetch(ip, port, path, tls=None):
     return response.status, headers, body
 
 
+def fingerprinted(index):
+    return re.sub(r'((?:href|src)="/([^"?#]+))"',
+                  lambda m: f'{m.group(1)}?v={hashlib.sha256((SITE / m.group(2)).read_bytes()).hexdigest()}"', index)
+
+
 def caddy_checks(run, tmp, front_image):
     names = [("2.3", "pilot_caddy_serves_page_and_sends_v1_and_auth_to_the_exchange"),
              ("2.4", "pilot_caddy_sends_hsts_and_page_headers"),
@@ -264,14 +273,14 @@ def caddy_checks(run, tmp, front_image):
         for number, name in names:
             check(number, name, [why])
         return
-    index = (DEPLOY / "front" / "site" / "index.html").read_text()
-    pages = {path: fetch(ip, 8443, path, tls) for path in ["/", "/app.js", "/v1/markets", "/auth/self-service/login/browser", *ADMIN_PATHS]}
+    index = fingerprinted((SITE / "index.html").read_text())
+    pages = {path: fetch(ip, 8443, path, tls) for path in [*SITE_PATHS, "/v1/markets", "/auth/self-service/login/browser", *ADMIN_PATHS]}
     plain = fetch(ip, 8000, "/v1/markets")
 
     problems = []
     status, _, body = pages["/"]
     if status != 200 or body != index:
-        problems.append(f"/ answered {status} with {body[:60]!r}, not the page's index.html")
+        problems.append(f"/ answered {status} with {body[:60]!r}, not the page's index.html naming each file as ?v=<its sha256>")
     if pages["/app.js"][0] != 200 or STUB_BODY in pages["/app.js"][2]:
         problems.append("/app.js is not served from /srv/site")
     for path in ("/v1/markets", "/auth/self-service/login/browser"):
@@ -291,6 +300,9 @@ def caddy_checks(run, tmp, front_image):
     for key, want in PAGE_HEADERS.items():
         if pages["/"][1].get(key) != want:
             problems.append(f"/ has {key} {pages['/'][1].get(key)!r}, not {want!r}")
+    for path in SITE_PATHS:
+        if pages[path][1].get("cache-control") != "no-cache":
+            problems.append(f"{path} has Cache-Control {pages[path][1].get('cache-control')!r}, not 'no-cache'")
     status, headers, _ = plain
     if status != 308 or headers.get("location") != f"https://{CADDY_DOMAIN}/v1/markets":
         problems.append(f"http://{CADDY_DOMAIN}/v1/markets answered {status} to {headers.get('location')!r}, not 308 to https")
