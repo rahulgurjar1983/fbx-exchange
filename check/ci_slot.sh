@@ -40,13 +40,19 @@ else
   esac
 fi
 
-tools="$home/.cache/fbx-ci/slots/$slot"
+if [ "$slot" = r1 ]; then
+  tools="$home/.cache/fbx-ci"
+  minio_data=/dev/shm/minio-data
+else
+  tools="$home/.cache/fbx-ci-$slot"
+  minio_data="/dev/shm/fbx-$slot-minio-data"
+fi
 mkdir -p "$tools"
 settings="FBX_SLOT=$slot
 FBX_CI_TOOLS=$tools
 CARGO_HOME=$tools/cargo
 RUSTUP_HOME=$tools/rustup
-FBX_CI_MINIO_DATA=/dev/shm/fbx-$slot-minio-data"
+FBX_CI_MINIO_DATA=$minio_data"
 if [ -n "${GITHUB_ENV:-}" ]; then
   printf '%s\n' "$settings" >>"$GITHUB_ENV"
 fi

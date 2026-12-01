@@ -11,13 +11,12 @@ except ImportError:
 
 ROOT = Path(__file__).resolve().parent.parent
 FLEET = ["self-hosted", "dl380"]
-NIGHT = ["self-hosted", "dl380-night"]
 SLOT_STEP = "check/ci_slot.sh"
 SLOT_KEYS = {"CARGO_HOME", "RUSTUP_HOME", "FBX_CI_TOOLS", "FBX_CI_MINIO_DATA", "FBX_SLOT"}
 SHARED = [
     (re.compile(r"/dev/shm/"), "names a literal /dev/shm/ path, which every slot on the server shares"),
     (re.compile(r"(?:127\.0\.0\.1|localhost|0\.0\.0\.0):(?!0(?![0-9]))[0-9]+"), "names a fixed TCP port, which a second slot on the server cannot bind"),
-    (re.compile(r"\.cache/fbx-ci(?![-/]slots)(?![A-Za-z0-9_-])"), "names the box-wide tool home ~/.cache/fbx-ci, which check/ci_slot.sh replaces with the slot's"),
+    (re.compile(r"\.cache/fbx-ci(?![A-Za-z0-9_])"), "names a slot's tool home under ~/.cache/fbx-ci, which only check/ci_slot.sh sets"),
 ]
 PORT_NUMBERS = re.compile(r"[0-9]+(?:-[0-9]+)?")
 PROTOCOL = re.compile(r"/(?:tcp|udp|sctp)$")
@@ -237,7 +236,7 @@ def scheduled_problems(workflow, on, name):
     found = []
     entries = on.get("schedule")
     if not isinstance(entries, list) or not entries:
-        found.append(f"{name}: a scheduled workflow on {NIGHT!r} needs a schedule")
+        found.append(f"{name}: a scheduled workflow on {FLEET!r} needs a schedule")
     else:
         for entry in entries:
             if not isinstance(entry, dict) or set(entry) != {"cron"} or not isinstance(entry["cron"], str):
@@ -285,9 +284,8 @@ def workflow_problems(workflow, name):
         found += scheduled_problems(workflow, on, name)
     for job_id, job in jobs.items():
         where = f"{name} job {job_id}"
-        labels = NIGHT if scheduled else FLEET
-        if job.get("runs-on") != labels:
-            found.append(f"{where}: runs on {job.get('runs-on')!r}, not {labels!r}")
+        if job.get("runs-on") != FLEET:
+            found.append(f"{where}: runs on {job.get('runs-on')!r}, not {FLEET!r}")
         container = job.get("container")
         if container is not None:
             found += image_problems(container.get("image") if isinstance(container, dict) else container, f"{where} container")
@@ -364,8 +362,8 @@ def main():
     if fails:
         sys.exit(f"{len(fails)} failed")
     print(
-        f"PASS: every job in {len(workflows)} workflow file(s) runs on {FLEET!r}, a scheduled one on {NIGHT!r} with a schedule, a queue, time limits and least permissions, "
-        f"every job but a scheduled filing job sets its slot with {SLOT_STEP!r} first, no step names a fixed port, a /dev/shm path or the box-wide tool home, every workflow run step runs in {STEP_SHELL!r}, and no step there or in "
+        f"PASS: every job in {len(workflows)} workflow file(s) runs on {FLEET!r}, a scheduled one with a schedule, a queue, time limits and least permissions, "
+        f"every job but a scheduled filing job sets its slot with {SLOT_STEP!r} first, no step names a fixed port, a /dev/shm path or a slot's tool home, every workflow run step runs in {STEP_SHELL!r}, and no step there or in "
         f"{len(actions)} local action(s) uses a setup or cache action or an unpinned action, and every step, service and job image is pinned"
     )
 
