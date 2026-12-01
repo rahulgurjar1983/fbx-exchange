@@ -2021,13 +2021,19 @@ pub fn error_answer(error: &crate::CustodyError) -> (u16, serde_json::Value) {
     match error {
         crate::CustodyError::Held => (409, serde_json::json!({"code": "held"})),
         crate::CustodyError::Lease => (409, serde_json::json!({"code": "lease"})),
-        crate::CustodyError::Backup => (503, serde_json::json!({"code": "backup"})),
+        crate::CustodyError::Backup => (
+            crate::unavailable::Unavailable::STATUS.as_u16(),
+            crate::unavailable::Unavailable::Backup.body(),
+        ),
         crate::CustodyError::Generation => (409, serde_json::json!({"code": "generation"})),
         crate::CustodyError::Malformed => (400, serde_json::json!({"code": "malformed"})),
         crate::CustodyError::Refused(reason) => (
             409,
             serde_json::json!({"code": "refused", "reason": reason}),
         ),
-        crate::CustodyError::Failed(_) => (503, serde_json::json!({"code": "unavailable"})),
+        crate::CustodyError::Failed(_) => (
+            crate::unavailable::Unavailable::STATUS.as_u16(),
+            crate::unavailable::Unavailable::Unavailable.body(),
+        ),
     }
 }

@@ -773,7 +773,7 @@ fn custody_errors_have_distinct_wire_answers() {
     );
     assert_eq!(
         error_answer(&CustodyError::Failed("offline".to_owned())),
-        (503, json!({"code":"unavailable"}))
+        (503, json!({"code":"unavailable", "outcome":"unknown"}))
     );
 }
 

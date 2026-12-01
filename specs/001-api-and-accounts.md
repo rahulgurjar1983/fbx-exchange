@@ -404,6 +404,8 @@ key, or an AAL2 session (whose writes carry `X-CSRF-Token`, Identity item 4).
 | `POST /v1/faucet` | trade | built | → `{reply: "done"}`; outside production only (local and certification; rule 16); opens the account first if it is not open |
 | `POST /v1/keys`, `GET /v1/keys`, `DELETE /v1/keys/{id}` | AAL2 session | this part builds | create (`{scope, ranges}` → `{id, secret}`, once; in production 403 `environment`), list (`{keys: [{id, scope, ranges, state, addresses}]}`, `addresses` the remembered addresses, `[]` for a key with ranges), revoke (→ `{done: true}`); `POST /v1/keys/{id}/confirm` for a suspended key (→ `{done: true}`; any other state 409 `state`); and `DELETE /v1/keys/{id}/addresses` clearing the remembered addresses (→ `{done: true}`) |
 | `/auth/…` | as the table above | this part builds | Kratos, its logout flow included |
+| `GET /v1/status` | anyone, on every listener | plan 1zg slice 1 | 200 `{state: "serving", generation}` only while this process holds the lease and serves; otherwise 503 `{state, code, message, outcome}` with `state` `resuming`, `paused` or `stopped` (item 6) |
+| `GET /v1/live` | anyone, on every listener | plan 1zg slice 1 | 200 `{state}` in every state: it says only that this process answers |
 
 `reply` is one of `accepted`, `cancelled`, `modified`, `replaced`, `queued`, `done`. A rejected
 request is an error answer (item 5): 409 with `code` = the engine's reject name, as the journal
@@ -460,6 +462,23 @@ section 9). `side` is `buy` or `sell`, `tif` is `gtc` or `ioc`. Every answer als
    `not_found` (404); `off_chain`, `state` (a key confirmed that is not `suspended`) (409); `rate` (429); `records_unavailable`,
    `records_unavailable_pending`, `opening`, `resuming` (the writer is still journaling the
    scheduled times it missed), `clock`, `stopped` (the writer has lost its lease and stopped), `unavailable` (503).
+6. **Not serving right now** (plan 1zg slice 1). Every 503 carries `Retry-After` in whole
+   seconds and, beside `code`, `outcome`: `not_applied` when the request surely changed
+   nothing (`resuming`, `records_unavailable`, `clock`, `paused`), else `unknown` (`stopped`,
+   `unavailable`, `records_unavailable_pending`, `opening`, `records`, and Caddy's 502
+   `upstream_lost` for an exchange that did not answer). Caddy cannot tell a failed dial from a
+   lost answer (plan 1zg, slice 1 spike), so every proxy error is `upstream_lost`; Caddy itself
+   retries only a failed dial. A client:
+   - retries a read after `Retry-After`, then backs off with jitter;
+   - polls `GET /v1/status` while it waits, and on `serving` ends a 5xx's `Retry-After` wait
+     (a 429's it keeps);
+   - resends `POST /v1/orders` only with the same `client_id`, signed again with a fresh
+     timestamp (`SIGNED_REQUEST_WINDOW`);
+   - after an `unknown` modify, cancel or cancel-all, reads `GET /v1/orders/open` and its
+     history first and never resends blind (item 3);
+   - on a new generation reads `GET /v1/markets` again before it signs.
+   `/auth/…` and `GET /v1/backup-position` answer 503 `stopped` once this process has lost its
+   lease, as the other routes do.
 
 ## The writer's new operations
 
