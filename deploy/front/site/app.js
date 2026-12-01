@@ -39,7 +39,7 @@
   const ORDER_REFUSED = "the exchange refused the request";
   const INVITATION = "Sign-up is by invitation, and this address cannot sign up. Check that you typed the exact address you were invited with.";
   const TOTP_ISSUER = "FBX";
-  const PASSWORD_CHANGED = "your password is changed; your other signed-in sessions stay signed in";
+  const PASSWORD_CHANGED = "your password is changed; your other signed-in sessions are signed out; your API keys still work";
   const PASSWORDS_DIFFER = "The two new passwords are not the same; type the same new password twice.";
   const PASSWORD_CHANGED_BUT = "your password is changed, but ";
   const PASSWORD_UNKNOWN = "The answer could not be read, so the change may have gone through. When you next sign in, try the new password first, then the old one.";
