@@ -189,10 +189,34 @@ def host_env_per_phase(hosts):
         if env.get("FBX_INVITES_DIR") != "/opt/fbx/invites":
             problems.append(f"{phase}: host.env FBX_INVITES_DIR={env.get('FBX_INVITES_DIR')}")
         problems += phase_exchange_env(host, phase, env)
-        state = sh(host.name, "stat -c '%a %U %F' /opt/fbx/exchange-state", check=False).stdout.split(maxsplit=2)
-        if state != ["700", "fbx", "directory"]:
-            problems.append(f"{phase}: /opt/fbx/exchange-state is {state}, not a 700 directory owned by fbx")
+        problems += exchange_state_dir(host, phase)
+    problems += exchange_state_dir_before_the_stack()
+    if "production" in hosts and hosts["production"][1][0] == 0:
+        host = hosts["production"][0]
+        sh(host.name, "rm -rf /opt/fbx/exchange-state")
+        rc, out = host.play("production")
+        if rc != 0:
+            problems.append(f"production: the play on a host without /opt/fbx/exchange-state (one made before it) exited {rc}: {out[-400:]}")
+        problems += exchange_state_dir(host, "production, played again on a host made before it")
     check("3.5", "host_env_holds_1_day_in_certification_and_2557_in_production", problems)
+
+
+def exchange_state_dir(host, phase):
+    state = sh(host.name, "stat -c '%a %U %F' /opt/fbx/exchange-state", check=False).stdout.split(maxsplit=2)
+    if state != ["700", "fbx", "directory"]:
+        return [f"{phase}: /opt/fbx/exchange-state is {state}, not a 700 directory owned by fbx"]
+    return []
+
+
+def exchange_state_dir_before_the_stack():
+    ansible = AWS / "ansible"
+    tasks = yaml.safe_load((ansible / "pilot.yml").read_text())[0]["tasks"]
+    if not tasks or tasks[0].get("ansible.builtin.import_tasks") != "pilot-common.yml":
+        return ["pilot.yml does not make the host's common ground, with /opt/fbx/exchange-state, before anything else"]
+    common = yaml.safe_load((ansible / "pilot-common.yml").read_text())
+    if not any(t.get("ansible.builtin.import_tasks") == "pilot-dirs.yml" for t in common):
+        return ["pilot-common.yml does not import pilot-dirs.yml, the directories the check's host is made with"]
+    return []
 
 
 def phase_exchange_env(host, phase, env):
