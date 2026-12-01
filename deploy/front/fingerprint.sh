@@ -1,16 +1,57 @@
 #!/bin/sh
 set -eu
+set -f
+IFS='
+'
+fail() {
+  echo "fingerprint.sh: $*" >&2
+  exit 1
+}
 site="$1"
 page="$site/index.html"
-refs="$(grep -oE '(href|src)="/[^"?#]+"' "$page" | sed -E 's/^(href|src)="\/(.*)"$/\2/' | sort -u)"
-[ -n "$refs" ] || { echo "index.html names no file of the site" >&2; exit 1; }
-for ref in $refs; do
-  [ -f "$site/$ref" ] || { echo "index.html names /$ref, which the site does not hold" >&2; exit 1; }
+[ -f "$page" ] || fail "$page does not exist"
+unsafe="$(cd "$site" && find . -mindepth 1 ! -regex '\./[A-Za-z0-9._/-]+' -print)"
+[ -z "$unsafe" ] || fail "a site file's name is outside [A-Za-z0-9._/-]: $unsafe"
+files="$(cd "$site" && find . -type f -print | sed 's#^\./##' | sort)"
+if grep -n -F '?v=' "$page" >&2; then
+  fail "index.html already names a file with ?v=; the build fingerprints the source index.html once"
+fi
+attrs="$(grep -oiE "(^|[^A-Za-z0-9_:-])(href|src|srcset|poster|action|formaction|data|background|xlink:href)[[:space:]]*=[[:space:]]*(\"[^\"]*\"|'[^']*'|[^[:space:]>]*)" "$page" | sed -E 's/^[^A-Za-z]//')" || true
+refs=""
+for attr in $attrs; do
+  if printf '%s\n' "$attr" | grep -qxE '(href|src)="/[A-Za-z0-9._/-]+"'; then
+    ref="$(printf '%s\n' "$attr" | sed -E 's/^(href|src)="\/(.*)"$/\2/')"
+    [ -f "$site/$ref" ] || fail "index.html names /$ref, which the site does not hold"
+    refs="$refs$ref
+"
+  else
+    fail "index.html has $attr, which is not href=\"/<file>\" or src=\"/<file>\", the only forms the build fingerprints"
+  fi
+done
+[ -n "$refs" ] || fail "index.html names no file of the site"
+if grep -n -iE 'url[[:space:]]*\(|@import' "$site/app.css" >&2; then
+  fail "app.css loads a file (url() or @import), which the build does not fingerprint"
+fi
+if grep -n -E 'import[[:space:]]*\(|^[[:space:]]*import[[:space:]]|importScripts|Worker[[:space:]]*\(' "$site/app.js" >&2; then
+  fail "app.js loads a file (import, importScripts or a Worker), which the build does not fingerprint"
+fi
+rest="$(sed -E 's#(href|src)="/[A-Za-z0-9._/-]+"##g' "$page")"
+for file in $files; do
+  name="${file##*/}"
+  for where in app.css app.js; do
+    if grep -n -F "$name" "$site/$where" >&2; then
+      fail "$where names $name, a file of the site the build does not fingerprint there"
+    fi
+  done
+  if printf '%s\n' "$rest" | grep -n -F "$name" >&2; then
+    fail "index.html names $name outside href=\"/<file>\" or src=\"/<file>\""
+  fi
+done
+for ref in $(printf '%s' "$refs" | sort -u); do
   sum="$(sha256sum "$site/$ref" | cut -d ' ' -f 1)"
   pattern="$(printf '%s' "$ref" | sed 's/[.]/[.]/g')"
   sed -i -E "s#((href|src)=\"/$pattern)\"#\\1?v=$sum\"#g" "$page"
 done
-if grep -qE '(href|src)="/[^"?#]+"' "$page"; then
-  echo "index.html still names a file without ?v=" >&2
-  exit 1
+if grep -n -E '(href|src)="/[A-Za-z0-9._/-]+"' "$page" >&2; then
+  fail "index.html still names a file without ?v="
 fi
