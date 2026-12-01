@@ -178,11 +178,13 @@ catch-up is sent again at a later step, any other refusal ends it. Cancels pass.
 disarm ends the hold. The only record is the ordinary `cancel_all`; replay needs nothing of the
 timer.
 
-**Invariant.** No place or modify is accepted for an account at a writer step whose clock is at
-or past its deadline, and its resting orders are cancelled at the first such step (later only
-while a records outage or the per-second bound refuses the cancel-all). A lost arm message leaves
-the writer with the older, earlier deadline, and a lost disarm fires the timer: both fail closed;
-resending the same `op` sends the message again.
+**Invariant.** See "The protocol" below: the key store decides; no place or modify is accepted
+at a writer step whose reading is past the deadline of the arm the writer holds, and an
+authoritative lapse's resting orders are cancelled once the store takes the lapse, or at once when
+it fails or is silent for `LOOKUP_BOUND` (later only while a records outage or the per-second
+bound refuses the cancel-all). A lost arm message leaves the writer with the older, earlier
+deadline: its fire is superseded by the row and the newer arm taken; a lost disarm likewise ends
+in the store's disarm. Resending the same `op` sends the message again.
 
 **Store.** Migration `V10__cancel_after.sql`: `cancel_after (account PK, arm, state, deadline,
 timeout_ms, epoch, lapse, fence_position, cancel_position)`, `cancel_after_op` and
@@ -212,51 +214,121 @@ without trade it is 400 `permissions`; a repeat of the `operation_id` with anoth
 | a known `op`, same body | its first answer; another body 409 `op_conflict` |
 | `expect` ≠ arm | 409 `arm_stale` with the row, or `timer_lapsed` with the lapse |
 | no option, or a `read` key | 403 `scope` |
-| wall time untrusted | 503 `clock` for an arm |
+| wall time untrusted, at the request or under the row lock | 503 `clock` for an arm or a disarm |
 | key store or writer down | 503; resend the same `op` |
 
 The last 16 operations per account are kept (`TIMER_OPS_KEPT`, proposed), so a lost answer can
 be re-read after a later change; `op` timing follows 7.2.
 
-**The rule.**
+**What a client must know (review Q4).** A re-arm counts only once the key store **commits** it
+before the deadline, judged by the store's own reading under the row lock, not when it was sent.
+A change waits at most `TIMER_CHANGES_WAITING` (16) deep for the timers' one connection and is
+answered within `LOOKUP_BOUND` (2.5 s); one not answered in that time is 503 and may still commit
+or be refused afterwards: resend the same `op` to learn which. A re-arm that commits after the
+deadline is refused 409 `timer_lapsed`: the timer lapses and the account's orders are cancelled;
+arm again from `held` once they are. A bot therefore re-arms at least `LOOKUP_BOUND` plus its own
+network time before the deadline (Kraken's guide says the same of its timer: call it every 15 to
+30 s with a 60 s timeout).
 
-1. The writer decides a lapse (above). The key store is only its display: the timer task records
-   it there for `GET`, the key list and the client's next `expect`. It is not on the safety path
-   and may lag.
-2. The writer reports each fired entry (account, arm, journal head) and each taken cancel-all
-   (account, arm, position) to the timer task, in step order. The task keeps at most one pending
-   record per account (a newer arm replaces an older one) and makes one key-store call at a
-   time, each bounded by the lookup bound: `armed` at that arm to `lapsing` (compare-and-set; the
-   arm number rises to the lapse id, the head is the fence), then `lapsing` to `held` with the
-   cancel's position. A store error tries that record again after `TIMER_RETRY`; a lost
-   compare-and-set (a newer change committed) or a typed refusal ends it. No other task is
-   spawned per lapse. Once per `TIMER_RETRY` of service steps the same task also reads the
-   store's `armed` timers and sends them to the writer, which takes only those of accounts it
-   has no entry for (overseer, 2026-12-01, Codex round 4 finding 1): a first arm the store
-   committed whose message never reached the writer, from a client that then died, is enforced
-   without a resend or a restart. One whose wall deadline has passed, or any while the wall
-   clock is untrusted, is due at once (fail closed). An account with an entry keeps it, so a
-   lost re-arm still fires at the older deadline. A store that does not answer leaves it to the
-   next look; the window of a lost first arm is one look plus the lookup bound.
-3. A change the key store commits first wins in the store; the writer follows the arm numbers.
-   The store never holds a state from which an owed cancel-all cannot be rebuilt (overseer,
-   2026-12-01, review of #260): an arm or a disarm over an `armed` row whose deadline has passed
-   is refused 409 `timer_lapsed` with the row, and the row goes `lapsing`, cancel-all, `held` by
-   the normal path, which a crash cannot lose (`lapsing` is loaded fired). The client arms again
-   after the lapse, from `held`. "Passed" is judged twice with the change's own reading, taken
-   before the commit: first by the service, in its serialized step, exactly as it judges a place
-   (`Service::timer_lapsed` runs `held` at that reading for the entry at the `expect` arm: fired
-   already, or due at the reading, is passed), then by the store, inside the change's transaction
-   (wall deadline at or before the reading's wall time, for an account the service has no entry
-   for, as the look's adoption judges one). A change both pass is committed and wins: the writer
-   then replaces the entry and owes nothing for the old arm, even if the old deadline fired
-   between the check and the message (the change's reading was before it), so the writer never
-   owes a cancel-all the store does not show. No margin is added: both judgements use the same
-   reading and the service's own rule, so they cannot differ. A change after the store recorded
-   the lapse gets `timer_lapsed`, as before. The writer enforces every arm the store holds: an
-   arm is answered 200 only once the writer has it, a client without that answer resends the
-   same `op` (the repeat sends the arm again), and a first arm nobody resends is taken by the
-   look in item 2.
+**The protocol (overseer ruling after the #260 review of 462df640, 2026-12-02).** Four
+builders patched one ordering at a time of {the service's fire, the cancel-all, a change's check,
+the store commit, the store-to-service message, a crash}; each review found another. The timer
+is therefore written here as one state machine for one account, checked exhaustively by a test
+that drives the production decision functions (`crates/fbx-api/src/timer_protocol.rs`, below).
+
+*Authority: the key store decides, and a fire is provisional until the store agrees.* The store
+serializes every change and every lapse of an account under the row lock (`SELECT ... FOR
+UPDATE`). The service only proposes: its fire holds the account at once, and its cancel-all waits
+for the store's lapse, or for the store's silence (fail closed).
+
+*Store row states*: `disarmed(n)`, `armed(n, D)`, `lapsing(m)` (the lapse of arm `n` is `m =
+n + 1`), `held(m)`. *Service entry states* (per account, in memory): none; `waiting(n, D)`;
+`fired(n)` (places refused, the store not yet answered); `owed(n)` (the store agreed, or failed or
+was silent: the cancel-all is due); `cancelled(n)` (places refused until a newer arm or a
+resume); `disarmed(n)`.
+
+*Events*: a change request (arm, disarm or resume, with `expect` and the request's reading); the
+service's check of it; its store commit or refusal; the store-to-service message delivered or
+lost; a place or modify at a reading; a service step; the clock passing a deadline; the timer
+task's lapse compare-and-set (taken, superseded, failed or timed out); the answer reaching the
+service; a cancel-all journaled, or refused for a records outage; the look (item c); a crash and
+restart; a takeover.
+
+| Store row | Event (under the row lock) | Next |
+| --- | --- | --- |
+| `armed(n, D)` | arm or disarm with `expect` = `n`, reading `r` taken **after the lock is held**, trusted, `D` > `r`, the check not passed | `armed(n+1, r + t)` or `disarmed(n+1)` |
+| `armed(n, D)` | the same with `D` ≤ `r`, or the service's check passed | unchanged; 409 `timer_lapsed` |
+| any | arm or disarm whose request reading or locked reading is untrusted | unchanged; 503 `clock` |
+| `disarmed(n)`, `held(n)` | arm with `expect` = `n` | `armed(n+1, r + t)` |
+| `held(n)` | resume with `expect` = `n` | `disarmed(n+1)` |
+| `lapsing(m)` | any change | unchanged; 409 `held` (`timer_lapsed` when `expect` < `m`) |
+| any | `expect` ≠ the row's arm | unchanged; 409 `arm_stale` or `timer_lapsed` |
+| `armed(n, D)` | lapse of `n` | `lapsing(n+1)`: **taken** |
+| `lapsing(n+1)` | lapse of `n` | unchanged: taken (a repeat) |
+| any other | lapse of `n` | unchanged: **superseded**, with the row |
+| `lapsing(m)` | held mark of `m` with the cancel-all's position | `held(m)` |
+
+| Service entry | Event (in the serialized step) | Next |
+| --- | --- | --- |
+| none or older | message of a committed arm `k` (any state, `k` strictly newer) | `waiting(k, D)` |
+| none or older | message of a committed disarm or resume `k` | `disarmed(k)` |
+| `waiting(n, D)` | a place, modify, check or step whose reading is due ("Clock") | `fired(n)`; places refused `held`; the task is told |
+| `fired(n)` | answer taken | `owed(n)` |
+| `fired(n)` | answer superseded with the row | the row as a start loads it: `armed` → `waiting` (due at once if passed), `disarmed` → `disarmed`, `lapsing` → `owed`, `held` → `cancelled`; places pass again unless that row holds |
+| `fired(n)` | answer failed or timed out, or a step `LOOKUP_BOUND` after the fire with no answer | `owed(n)` (fail closed) |
+| `owed(n)` | step with room in `LAPSES_PER_SECOND` and no records outage | cancel-all journaled; `cancelled(n)`; the task is told once archived |
+| `owed(n)` | step in a records outage | unchanged; sent at a later step |
+| `owed(n)`, `cancelled(n)` | answer superseded with the row | the row as a start loads it (a cancel-all already journaled stays: fail closed) |
+| none, `disarmed(n)`, `cancelled(n)` | the look finds `armed(k, D)` with `k` > `n` | `waiting(k, D)`, due at once if `D` passed or wall time is untrusted |
+| any | crash or takeover | gone; the next writer loads every row: `armed` → `waiting` (due at once within `TIMER_RESTART_MARGIN`, untrusted, or after a region-loss recovery), `lapsing` → `owed`, `held` → `cancelled` |
+
+(a) **The store decides a change at commit**, by its own reading taken after the row lock is
+held, so no check before the lock can be stale. The service's check (`Service::timer_lapsed`, run
+before the store) may refuse early; it is never what makes a change safe. A change that commits
+has won: the client re-armed in time by the store's reading.
+
+(b) **A fire is provisional.** When a service step finds an arm due, the account is held at once
+and the timer task runs the lapse compare-and-set, bounded by `LOOKUP_BOUND`, and sends the
+answer back to the service. Taken: the row is `lapsing` (durable) and the cancel-all is journaled
+at the next step. Superseded by a committed newer arm or disarm: the service takes the row,
+releases the hold and cancels nothing. Failed, timed out, or no answer `LOOKUP_BOUND` after the
+fire: the cancel-all is journaled anyway, and the hold stays until a newer arm. The deliberate
+safe-side cases: a place refused `held` during a fire the store then supersedes (one store call
+long), and, when the store failed or was silent, a cancel-all of orders a re-arm committed in time
+meant to keep. The `held` answer says so: "your orders are being cancelled unless the timer was
+re-armed in time". The cost against the round-4 design: a lapse's cancel-all waits for one store
+call (at most `LOOKUP_BOUND`); places are refused meanwhile, so only fills of resting orders can
+happen in that call.
+
+(c) **A crash at any point** leaves the row `armed` with its deadline passed (loaded due),
+`lapsing` (loaded owed), `held`, or a newer arm the store committed in time. Nothing owed lives
+only in memory: the service's `fired`/`owed` are rebuilt from the row.
+
+(d) **The look.** Once per `TIMER_RETRY` of service steps the timer task reads the store's
+`armed` rows and the service takes each one newer than an entry that runs no deadline (none,
+`disarmed` or `cancelled`): a committed arm whose message was lost, from a client that then died,
+is enforced without a resend. An entry that runs a deadline keeps it; its fire is superseded by
+the row (b). The window of a lost arm is one look plus the lookup bound.
+
+*Invariant.* Call a lapse **authoritative** when the clock passes `D` while the row is `armed(n,
+D)`; from then on (a) refuses every change over it. In every reachable state: if an authoritative
+lapse has orders that rested through it, or a place taken since, and no cancel-all has been
+journaled since, then (i) the row is `armed` past its deadline or `lapsing` (durable: a crash or a
+takeover loads it due or owed), and (ii) when events stop (no new request, tick, loss, outage
+start, store failure or crash; the outage ends; the process restarts if down), the cancel-all is
+journaled. A fire the store supersedes is not authoritative; its cost is the safe-side case of (b).
+
+*Exhaustive check* (`crates/fbx-api/tests/timer_protocol.rs`): a breadth-first search over every
+interleaving of the events above for one account, with visited states hashed, no randomness,
+asserting (i) at every state and (ii) from every state by the quiescent closure, and printing the
+shortest counterexample of each kind. What runs is the production code for every decision
+(`timer_protocol::commit`, `lapse`, `Entry` and its transitions, `Commit::message`); what is
+modelled is the glue: the channels (in order; the change message may be lost), the timer task's
+one record, the clock (whole seconds, one reading for wall and monotonic time), orders (resting
+or not) and the journal (a cancel-all count). Build or buy (searched 2026-12-02): `stateright`
+0.31 (MIT, BFS with "always" properties) fits, but brings dashmap, ahash, parking_lot, tiny_http
+and rand 0.9 into a workspace whose `deny.toml` forbids duplicate versions; for one account the
+search is a short loop over the production functions, so it is written in the test.
 
 A restart can journal one redundant cancel-all (a fired entry whose record was not yet made). An
 empty one still writes a `cancel_all` record with empty lists (`book.rs:1876-1891`), and changed
@@ -267,15 +339,17 @@ is the timer's audit.
 **Clock.** The service's readings are the clock. An entry fires when its monotonic deadline has
 passed, or, while the wall clock is trusted, when its wall deadline has passed or the two clocks
 have drifted apart by more than `TIMER_WITNESS_BOUND` (proposed 1,000 ms) since the arm, as after
-a suspend or a step. While wall time is untrusted (`clock.rs:19-24`) arms are refused and entries
-fire at their monotonic deadline; a fault does not fire them. The API sends both deadlines, from
-one reading taken before the store commit, so both are at or before the store's.
+a suspend or a step. While wall time is untrusted (`clock.rs:19-24`) arms and disarms are refused
+(at the request and again under the row lock) and entries fire at their monotonic deadline; a
+fault does not fire them. The API sends both deadlines from the one reading the store took under
+the row lock, so both equal the store's.
 
 **Leadership.** Only the process that holds the writer lease has a service, so a standby never
 fires. At a start, before the run loop and so before any order is taken, every timer that is not
 disarmed is read from the key store into the table, inside the lookup bound (`LOOKUP_BOUND`);
 if the store cannot be read in it the start fails, it never serves, and a silent network ends
-the start instead of holding it while the lease runs out. An `armed` row whose wall deadline is at or before now plus
+the start instead of holding it while the lease runs out, and the start gives the writer lease
+back before it exits (review Q5), so a standby takes over at once rather than a lease later. An `armed` row whose wall deadline is at or before now plus
 `TIMER_RESTART_MARGIN` (proposed 1,000 ms), every one while the wall clock is untrusted, and every
 one after a `region_loss_recovery` (`http.rs`) is loaded fired; a `lapsing` row is loaded fired
 and its cancel-all is sent again; a `held` row is loaded fired and cancelled. Key-store writes
@@ -336,11 +410,12 @@ waits; a
 key without the option cannot arm or disarm; a stale `expect` gets `arm_stale`; a burst of
 `LAPSES_PER_SECOND` + 8 lapses keeps every seal on time and holds the waiting accounts; a
 first arm committed in the store whose message is lost, never resent, still fires (and at once
-when its deadline has passed); a re-arm sent after the service fired and before its cancel-all
-and the lapse's compare-and-set is refused and the old orders are cancelled after a takeover
-and after a restart (`tests/binary.rs`, held at the `lapse_cancel` stop point); the store
-refuses an arm or disarm over a passed `armed` row; a re-arm whose check came before the fire
-wins and owes no cancel-all (`tests/service.rs`); the start's timer load is bounded by the
+when its deadline has passed); a re-arm checked before the deadline and held at the `timer_commit` stop point until the service
+fired (and is held at `lapse_cancel`) is refused `timer_lapsed`, resending its `op` is refused,
+and the old orders are cancelled once: with no restart, after a restart and after a takeover
+(`tests/binary.rs`); the protocol explorer (`tests/timer_protocol.rs`); a disarm under an
+untrusted clock is refused 503 `clock` for a clock behind and ahead; a start whose timer load
+times out gives the lease back, so a standby takes over well inside a lease; the start's timer load is bounded by the
 lookup bound; changes timed out on a stalled store leave at most
 `TIMER_CHANGES_WAITING` tasks. The timer checks run on a manual clock half a seal interval past
 a seal time, so no seal falls inside one: a run that crossed the top of the hour on the real
