@@ -239,12 +239,24 @@ be re-read after a later change; `op` timing follows 7.2.
    lost re-arm still fires at the older deadline. A store that does not answer leaves it to the
    next look; the window of a lost first arm is one look plus the lookup bound.
 3. A change the key store commits first wins in the store; the writer follows the arm numbers.
-   A re-arm whose message reaches the writer after the old deadline fired keeps the account held
-   until the fired lapse's cancel-all is journaled (the entry carries it as owed), then follows
-   the new arm; a re-arm after the store recorded the lapse gets `timer_lapsed`, as before. The
-   writer enforces every arm the store holds: an arm is answered 200 only once the writer has
-   it, a client without that answer resends the same `op` (the repeat sends the arm again), and
-   a first arm nobody resends is taken by the look in item 2.
+   The store never holds a state from which an owed cancel-all cannot be rebuilt (overseer,
+   2026-12-01, review of #260): an arm or a disarm over an `armed` row whose deadline has passed
+   is refused 409 `timer_lapsed` with the row, and the row goes `lapsing`, cancel-all, `held` by
+   the normal path, which a crash cannot lose (`lapsing` is loaded fired). The client arms again
+   after the lapse, from `held`. "Passed" is judged twice with the change's own reading, taken
+   before the commit: first by the service, in its serialized step, exactly as it judges a place
+   (`Service::timer_lapsed` runs `held` at that reading for the entry at the `expect` arm: fired
+   already, or due at the reading, is passed), then by the store, inside the change's transaction
+   (wall deadline at or before the reading's wall time, for an account the service has no entry
+   for, as the look's adoption judges one). A change both pass is committed and wins: the writer
+   then replaces the entry and owes nothing for the old arm, even if the old deadline fired
+   between the check and the message (the change's reading was before it), so the writer never
+   owes a cancel-all the store does not show. No margin is added: both judgements use the same
+   reading and the service's own rule, so they cannot differ. A change after the store recorded
+   the lapse gets `timer_lapsed`, as before. The writer enforces every arm the store holds: an
+   arm is answered 200 only once the writer has it, a client without that answer resends the
+   same `op` (the repeat sends the arm again), and a first arm nobody resends is taken by the
+   look in item 2.
 
 A restart can journal one redundant cancel-all (a fired entry whose record was not yet made). An
 empty one still writes a `cancel_all` record with empty lists (`book.rs:1876-1891`), and changed
@@ -261,8 +273,9 @@ one reading taken before the store commit, so both are at or before the store's.
 
 **Leadership.** Only the process that holds the writer lease has a service, so a standby never
 fires. At a start, before the run loop and so before any order is taken, every timer that is not
-disarmed is read from the key store into the table; if the store cannot be read the start waits
-or fails, it never serves. An `armed` row whose wall deadline is at or before now plus
+disarmed is read from the key store into the table, inside the lookup bound (`LOOKUP_BOUND`);
+if the store cannot be read in it the start fails, it never serves, and a silent network ends
+the start instead of holding it while the lease runs out. An `armed` row whose wall deadline is at or before now plus
 `TIMER_RESTART_MARGIN` (proposed 1,000 ms), every one while the wall clock is untrusted, and every
 one after a `region_loss_recovery` (`http.rs`) is loaded fired; a `lapsing` row is loaded fired
 and its cancel-all is sent again; a `held` row is loaded fired and cancelled. Key-store writes
@@ -323,7 +336,12 @@ waits; a
 key without the option cannot arm or disarm; a stale `expect` gets `arm_stale`; a burst of
 `LAPSES_PER_SECOND` + 8 lapses keeps every seal on time and holds the waiting accounts; a
 first arm committed in the store whose message is lost, never resent, still fires (and at once
-when its deadline has passed); changes timed out on a stalled store leave at most
+when its deadline has passed); a re-arm sent after the service fired and before its cancel-all
+and the lapse's compare-and-set is refused and the old orders are cancelled after a takeover
+and after a restart (`tests/binary.rs`, held at the `lapse_cancel` stop point); the store
+refuses an arm or disarm over a passed `armed` row; a re-arm whose check came before the fire
+wins and owes no cancel-all (`tests/service.rs`); the start's timer load is bounded by the
+lookup bound; changes timed out on a stalled store leave at most
 `TIMER_CHANGES_WAITING` tasks. The timer checks run on a manual clock half a seal interval past
 a seal time, so no seal falls inside one: a run that crossed the top of the hour on the real
 clock sealed a resting order mid-check (builder 5, 2026-12-01).
