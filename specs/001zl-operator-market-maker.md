@@ -279,7 +279,7 @@ restart; a takeover.
 | `owed(n)` | step with room in `LAPSES_PER_SECOND` and no records outage | cancel-all journaled; `cancelled(n)`; the task is told once archived |
 | `owed(n)` | step in a records outage | unchanged; sent at a later step |
 | `owed(n)`, `cancelled(n)` | answer superseded with the row | the row as a start loads it (a cancel-all already journaled stays: fail closed) |
-| none, `disarmed(n)`, `cancelled(n)` | the look finds `armed(k, D)` with `k` > `n` | `waiting(k, D)`, due at once if `D` passed or wall time is untrusted |
+| none, or any entry at `n` < `k` | the look finds `armed(k, D)` | `waiting(k, D)`, due at once if `D` passed or wall time is untrusted |
 | any | crash or takeover | gone; the next writer loads every row: `armed` → `waiting` (due at once within `TIMER_RESTART_MARGIN`, untrusted, or after a region-loss recovery), `lapsing` → `owed`, `held` → `cancelled` |
 
 (a) **The store decides a change at commit**, by its own reading taken after the row lock is
@@ -290,7 +290,7 @@ has won: the client re-armed in time by the store's reading.
 (b) **A fire is provisional.** When a service step finds an arm due, the account is held at once
 and the timer task runs the lapse compare-and-set, bounded by `LOOKUP_BOUND`, and sends the
 answer back to the service. Taken: the row is `lapsing` (durable) and the cancel-all is journaled
-at the next step. Superseded by a committed newer arm or disarm: the service takes the row,
+as soon as that answer reaches the service. Superseded by a committed newer arm or disarm: the service takes the row,
 releases the hold and cancels nothing. Failed, timed out, or no answer `LOOKUP_BOUND` after the
 fire: the cancel-all is journaled anyway, and the hold stays until a newer arm. The deliberate
 safe-side cases: a place refused `held` during a fire the store then supersedes (one store call
@@ -305,10 +305,14 @@ happen in that call.
 only in memory: the service's `fired`/`owed` are rebuilt from the row.
 
 (d) **The look.** Once per `TIMER_RETRY` of service steps the timer task reads the store's
-`armed` rows and the service takes each one newer than an entry that runs no deadline (none,
-`disarmed` or `cancelled`): a committed arm whose message was lost, from a client that then died,
-is enforced without a resend. An entry that runs a deadline keeps it; its fire is superseded by
-the row (b). The window of a lost arm is one look plus the lookup bound.
+`armed` rows and the service takes each one newer than its entry, or for an account it has no
+entry for: the store committed that arm, so it superseded whatever the entry holds (a lost arm
+after a disarm included, which the explorer found unenforced under the round-4 rule "an account
+with an entry keeps it"). A committed arm whose message was lost, from a client that then died,
+is enforced without a resend. The window of a lost arm is one look plus the lookup bound. A
+store that stays down leaves such an arm unenforced until it answers (the explorer pins this
+limit): the arm was never answered 200, and the client resends it; every fire the service made
+is still cancelled (b).
 
 *Invariant.* Call a lapse **authoritative** when the clock passes `D` while the row is `armed(n,
 D)`; from then on (a) refuses every change over it. In every reachable state: if an authoritative
