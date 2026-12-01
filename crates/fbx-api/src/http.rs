@@ -19,7 +19,7 @@ use fbx_journal::{
     Asset, Block, BroadcastResult, CustodyEvent, Generation, Identity, MAX_JSON_INT, MarketLimits,
     OperatorKey, Position, UtcMicros, reject_name,
 };
-use fbx_server::{Handled, Markets, Request, Writer};
+use fbx_server::{Handled, KeyView, Markets, Request, Writer};
 use hmac::Mac;
 use ipnet::IpNet;
 use serde_json::{Value, json};
@@ -1995,10 +1995,6 @@ impl App {
     ///
     /// Panics if the seal interval does not fit in `u64` milliseconds, or if no HTTP client
     /// can be built for Kratos.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one start: the service, the state its handlers share and the tasks beside it"
-    )]
     pub async fn start<C, F>(
         writer: Writer,
         clock: Arc<C>,
@@ -2020,17 +2016,7 @@ impl App {
         check_start(&writer, &backup, &config)?;
         let rails = writer.custody_rails();
         let current = writer.head().generation().get();
-        let first = generation_first(&journal, current).await?;
-        if first.as_deref() == Some("region_loss_recovery") {
-            keys.recover(current, &writer.keys())
-                .await
-                .map_err(|e| format!("the recovery's key sweep: {e}"))?;
-        }
-        let journal_keys = writer.keys();
-        let revocations = keys
-            .catch_up(&journal_keys)
-            .await
-            .map_err(|e| format!("key catch-up: {e}"))?;
+        let (recovery, revocations) = keys_level(&keys, &writer.keys(), &journal, current).await?;
         let generation = format!("{current:032x}");
         let (commands, rx) = mpsc::channel(config.request_queue);
         let wakes = Arc::clone(&clock);
@@ -2040,8 +2026,6 @@ impl App {
         let wall: Wall = Arc::new(move || walls.reading());
         let timer_clock = Arc::clone(&clock);
         let (lapsed, lapsed_rx) = mpsc::unbounded_channel();
-        let (timer_progress, _) = watch::channel((Duration::ZERO, 0, 0));
-        let (timer_records, _) = watch::channel(0);
         let key_clock = MonoClock(Arc::clone(&mono));
         let withdrawal_clock = MonoClock(Arc::clone(&mono));
         let seal_interval_ms =
@@ -2049,22 +2033,7 @@ impl App {
         let custody_lease_ms =
             u64::try_from(service.custody_lease.as_millis()).map_err(|e| e.to_string())?;
         let mut service = Service::new(writer, clock, feed, service);
-        service
-            .restore_clears()
-            .await
-            .map_err(|e| format!("the clears inside rule 3's window: {e}"))?;
-        service.configure(backup);
-        let live = timers
-            .live()
-            .await
-            .map_err(|e| format!("cancel-after timers at the start: {e}"))?;
-        service.load_timers(&live, first.as_deref() == Some("region_loss_recovery"));
-        for (id, account) in revocations {
-            service
-                .revoke_key(account, id)
-                .await
-                .map_err(|e| format!("key catch-up revocation: {e}"))?;
-        }
+        before_the_loop(&mut service, backup, &timers, recovery, revocations).await?;
         let (out, watches) = Outlets::new(&service, &mono, lapsed);
         let (stop, stop_rx) = watch::channel(false);
         let cause = Arc::clone(&out.cause);
@@ -2094,8 +2063,8 @@ impl App {
                 peers: Mutex::new(Buckets::default()),
                 keys,
                 timers,
-                timer_progress,
-                timer_records,
+                timer_progress: watch::channel((Duration::ZERO, 0, 0)).0,
+                timer_records: watch::channel(0).0,
                 timer_changes: Arc::new(tokio::sync::Semaphore::new(
                     fbx_budget::TIMER_CHANGES_WAITING,
                 )),
@@ -2952,6 +2921,61 @@ async fn reconcile(state: &AppState) {
         }
     };
     let _ = tokio::time::timeout(state.config.lookup_bound, adopted).await;
+}
+
+/// The key store brought level with the journal before the service starts: after a region-loss
+/// recovery its keys are swept to the journal's, then the keys the journal revoked that the store
+/// still holds are found. Answers whether this generation began with a region-loss recovery, and
+/// the revocations still to journal.
+async fn keys_level(
+    keys: &Keys,
+    journal_keys: &[KeyView],
+    journal: &Client,
+    current: u128,
+) -> Result<(bool, Vec<([u8; 16], AccountId)>), String> {
+    let recovery =
+        generation_first(journal, current).await?.as_deref() == Some("region_loss_recovery");
+    if recovery {
+        keys.recover(current, journal_keys)
+            .await
+            .map_err(|e| format!("the recovery's key sweep: {e}"))?;
+    }
+    let revocations = keys
+        .catch_up(journal_keys)
+        .await
+        .map_err(|e| format!("key catch-up: {e}"))?;
+    Ok((recovery, revocations))
+}
+
+/// What a start does to the service before its run loop takes any request: the clears inside
+/// rule 3's window are restored and the backup source set; every cancel-after timer that is not
+/// disarmed is read from the key store into the deadline table (plan 1zl section 7.1,
+/// "Leadership"), all of them due after a region-loss recovery; and the key catch-up's
+/// revocations are journaled. A key store that cannot be read ends the start.
+async fn before_the_loop<C: Clock + 'static, F: Feed>(
+    service: &mut Service<C, F>,
+    backup: BackupSource,
+    timers: &Timers,
+    recovery: bool,
+    revocations: Vec<([u8; 16], AccountId)>,
+) -> Result<(), String> {
+    service
+        .restore_clears()
+        .await
+        .map_err(|e| format!("the clears inside rule 3's window: {e}"))?;
+    service.configure(backup);
+    let live = timers
+        .live()
+        .await
+        .map_err(|e| format!("cancel-after timers at the start: {e}"))?;
+    service.load_timers(&live, recovery);
+    for (id, account) in revocations {
+        service
+            .revoke_key(account, id)
+            .await
+            .map_err(|e| format!("key catch-up revocation: {e}"))?;
+    }
+    Ok(())
 }
 
 /// The timer task (plan 1zl section 7.1, "The rule", item 2). The service enforces every
