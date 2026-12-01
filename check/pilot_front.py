@@ -85,7 +85,7 @@ def render(template, dest, domain):
         fail(f"ansible could not render {template.name}: {(r.stdout + r.stderr)[-800:]}")
 
 
-def kratos_command(tmp):
+def pilot_model(tmp):
     deploy, secrets_dir, invites = tmp / "model", tmp / "model-state" / "secrets", tmp / "model-invites"
     deploy.mkdir()
     invites.mkdir()
@@ -100,7 +100,7 @@ def kratos_command(tmp):
     m, error = pilot_compose.model(deploy, pilot_compose.host_env(secrets_dir, invites, "certification"))
     if error is not None:
         fail(f"the pilot's six compose files do not merge: {error}")
-    return m["services"]["kratos"]["command"]
+    return m
 
 
 def http_json(method, url, body=None):
@@ -118,7 +118,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def kratos_checks(run, tmp):
+def kratos_checks(run, tmp, model):
     template = AWS / "kratos.pilot.yml.j2"
     names = [("2.1", "pilot_kratos_starts_without_dev_and_answers_on_the_https_origin"),
              ("2.2", "pilot_kratos_reads_smtp_only_from_its_secret_file"),
@@ -138,7 +138,7 @@ def kratos_checks(run, tmp):
     smtp.write_text(f"courier:\n  smtp:\n    connection_uri: smtp://check:{password}@{UNREACHABLE}:587/\n")
     os.chmod(smtp, 0o644)
     rendered = yaml.safe_load((etc / "kratos.yml").read_text())
-    command = kratos_command(tmp)
+    command = model["services"]["kratos"]["command"]
     network, name = f"{run}-kratos", f"{run}-kratos"
     store = tmp / "kratos-store"
     store.mkdir()
@@ -261,7 +261,7 @@ def fetch(ip, port, path, tls=None):
     return response.status, headers, body
 
 
-def caddy_checks(run, tmp, front_image):
+def caddy_checks(run, tmp, front_image, model):
     names = [("2.3", "pilot_caddy_serves_page_and_sends_v1_and_auth_to_the_exchange"),
              ("2.4", "pilot_caddy_sends_hsts_and_page_headers"),
              ("2.5", "pilot_caddy_refuses_admin_paths")]
@@ -280,9 +280,17 @@ def caddy_checks(run, tmp, front_image):
     docker("run", "-d", "--name", stub.name, "--network", f"container:{net}", "--user", "65534:65534", "--cap-drop", "ALL",
            "--security-opt", "no-new-privileges:true", "--read-only", "-v", f"{script}:/stub.sh:ro", SOCAT_IMAGE,
            "TCP-LISTEN:8080,bind=127.0.0.1,fork,reuseaddr", "SYSTEM:sh /stub.sh")
+    host_dirs = []
+    for volume in model["services"]["front"].get("volumes", []):
+        if volume.get("type") != "bind" or not volume["source"].startswith("/opt/") or volume["target"] in ("/data", "/config"):
+            continue
+        local = tmp / f"front-{len(host_dirs)}"
+        local.mkdir()
+        os.chmod(local, 0o777)
+        host_dirs += ["-v", f"{local}:{volume['target']}"]
     docker("run", "-d", "--name", front, "--network", f"container:{net}", "--cap-drop", "ALL",
            "--security-opt", "no-new-privileges:true", "--read-only", "--tmpfs", "/data:uid=65532", "--tmpfs", "/config:uid=65532",
-           "-v", f"{caddyfile}:/etc/caddy/Caddyfile:ro", front_image)
+           "-v", f"{caddyfile}:/etc/caddy/Caddyfile:ro", *host_dirs, front_image)
     ip = address(net, network)
 
     def root_cert():
@@ -368,9 +376,10 @@ def main():
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
             os.chmod(tmp, 0o755)
-            kratos_checks(run, tmp)
+            model = pilot_model(tmp)
+            kratos_checks(run, tmp, model)
             image = build_front(run)
-            caddy_checks(run, tmp, image)
+            caddy_checks(run, tmp, image, model)
     finally:
         names = docker("ps", "-aq", "--filter", f"name=^{run}-", check=False).stdout.split()
         if names:
