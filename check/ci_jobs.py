@@ -300,16 +300,18 @@ def gate_problems(jobs, name):
     if needs_of(gate) != others:
         found.append(f"{where}: needs {sorted(needs_of(gate))}, not every other job {sorted(others)}")
     steps = gate.get("steps")
-    if not isinstance(steps, list) or len(steps) != 3:
-        return found + [f"{where}: steps are not exactly a checkout, the python link and {ALLS_GREEN}"]
-    checkout, link, verdict = steps
+    if not isinstance(steps, list) or len(steps) != 4:
+        return found + [f"{where}: steps are not exactly a checkout, {SLOT_STEP!r}, the python link and {ALLS_GREEN}"]
+    checkout, slot, link, verdict = steps
     if not isinstance(checkout, dict) or str(checkout.get("uses", "")).partition("@")[0] != CHECKOUT or set(checkout) - {"uses", "with"} \
             or checkout.get("with") != {"persist-credentials": False}:
         found.append(f"{where}: its first step is not {CHECKOUT} with persist-credentials false, which the step shell {STEP_SHELL!r} needs: {checkout!r}")
+    if not isinstance(slot, dict) or str(slot.get("run", "")).strip() != SLOT_STEP:
+        found.append(f"{where}: its second step is not {SLOT_STEP!r}: {slot!r}")
     if not isinstance(link, dict) or not set(link) <= {"name", "run"} or str(link.get("run", "")).strip() != PYTHON_LINK:
-        found.append(f"{where}: its second step is not the python link alls-green needs: {link!r}")
+        found.append(f"{where}: its third step is not the python link alls-green needs: {link!r}")
     if not isinstance(verdict, dict) or not set(verdict) <= {"name", "uses", "with"} or verdict.get("uses") != ALLS_GREEN:
-        found.append(f"{where}: its third step is not {ALLS_GREEN} alone: {verdict!r}")
+        found.append(f"{where}: its fourth step is not {ALLS_GREEN} alone: {verdict!r}")
     elif verdict.get("with") != GATE_WITH:
         found.append(f"{where}: alls-green's inputs are {verdict.get('with')!r}, not {GATE_WITH!r}")
     return found
@@ -327,15 +329,17 @@ def changes_problems(jobs, name):
     if job.get("outputs") != CHANGES_OUTPUTS:
         found.append(f"{where}: outputs are {job.get('outputs')!r}, not {CHANGES_OUTPUTS!r}")
     steps = job.get("steps")
-    if not isinstance(steps, list) or len(steps) != 2:
-        return found + [f"{where}: steps are not exactly a full checkout and {CHANGES_RUN!r}"]
-    checkout, decide = steps
+    if not isinstance(steps, list) or len(steps) != 3:
+        return found + [f"{where}: steps are not exactly a full checkout, {SLOT_STEP!r} and {CHANGES_RUN!r}"]
+    checkout, slot, decide = steps
     if not isinstance(checkout, dict) or str(checkout.get("uses", "")).partition("@")[0] != CHECKOUT or set(checkout) - {"uses", "with"} \
             or checkout.get("with") != {"fetch-depth": 0, "persist-credentials": False}:
         found.append(f"{where}: its first step is not {CHECKOUT} with fetch-depth 0 and persist-credentials false: {checkout!r}")
+    if not isinstance(slot, dict) or str(slot.get("run", "")).strip() != SLOT_STEP:
+        found.append(f"{where}: its second step is not {SLOT_STEP!r}: {slot!r}")
     if not isinstance(decide, dict) or set(decide) - {"name", "id", "env", "run"} or decide.get("id") != "decide" \
             or decide.get("env") != CHANGES_ENV or str(decide.get("run", "")).strip() != CHANGES_RUN:
-        found.append(f"{where}: its second step is not id decide running {CHANGES_RUN!r} with {CHANGES_ENV!r}: {decide!r}")
+        found.append(f"{where}: its third step is not id decide running {CHANGES_RUN!r} with {CHANGES_ENV!r}: {decide!r}")
     return found
 
 
