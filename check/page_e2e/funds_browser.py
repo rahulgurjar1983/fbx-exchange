@@ -713,6 +713,7 @@ def review(page, to, amount):
 
 
 TICKS = []
+CONTRAST = b.Contrast()
 
 
 def confirm(page, to, amount):
@@ -722,6 +723,11 @@ def confirm(page, to, amount):
     tick = withdraw(page).get_by_label(TICK, exact=True)
     box = tick.bounding_box()
     TICKS.append((box["width"], box["height"]))
+    if not CONTRAST.count:
+        for scheme in ("light", "dark"):
+            page.emulate_media(color_scheme=scheme)
+            CONTRAST.measure(page, scheme, "withdrawal confirmation", ("label", "button"))
+        page.emulate_media(color_scheme="no-override")
     tick.check()
 
 
@@ -2805,6 +2811,15 @@ def main():
         print("NOT RUN: V2b checkbox_target_is_at_least_24px: no picked check reached the withdrawal confirmation", flush=True)
     else:
         print(f"PASS: V2b checkbox_target_is_at_least_24px: the withdrawal tick was at least {b.TARGET_MIN_PX} px each way in all {len(TICKS)} confirmations", flush=True)
+    sent_disabled = any("Send withdrawal" in e for e in CONTRAST.exempt)
+    if CONTRAST.problems or (not CONTRAST.count and not os.environ.get("FBX_FUNDS_CHECK")) or (CONTRAST.count and not sent_disabled):
+        t.failed.append("V4b withdrawal_confirmation_meets_wcag_aa_as_rendered")
+        print(f"FAIL: V4b withdrawal_confirmation_meets_wcag_aa_as_rendered: {CONTRAST.problems[:12] or 'never measured, or Send withdrawal was not listed as disabled'}", flush=True)
+    elif not CONTRAST.count:
+        print("NOT RUN: V4b withdrawal_confirmation_meets_wcag_aa_as_rendered: no picked check reached the withdrawal confirmation", flush=True)
+    else:
+        print(f"PASS: V4b withdrawal_confirmation_meets_wcag_aa_as_rendered: {CONTRAST.count} readings in light and dark; lowest {CONTRAST.summary()}; "
+              f"exempt as disabled: {sorted(CONTRAST.exempt)}", flush=True)
     if t.failed:
         b.fail(f"{len(t.failed)} funds checks failed: {', '.join(t.failed)}")
 

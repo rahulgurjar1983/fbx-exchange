@@ -139,6 +139,79 @@ CONTROLS = """
   .filter((e) => e.checkVisibility())
   .map((e) => { const r = e.getBoundingClientRect(); return { what: `${e.tagName.toLowerCase()} ${(e.textContent || e.id || e.name || "").trim().slice(0, 40)}`, small: ["checkbox", "radio"].includes(e.type), w: r.width, h: r.height }; })
 """
+RESUMING_WORDS = "the exchange is catching up; try again in a moment"
+AA = {"text": 4.5, "large text": 3.0, "border": 3.0, "focus": 3.0}
+RENDERED = """
+async ([required, focusOnly]) => {
+  await Promise.all(document.getAnimations().map((a) => a.finished.catch(() => null)));
+  const parse = (c) => {
+    const m = /^rgba?\\(([^)]+)\\)$/.exec(c);
+    if (!m) return null;
+    const p = m[1].split(/[\\s,\\/]+/).filter(Boolean).map(Number);
+    return [p[0], p[1], p[2], p.length > 3 ? p[3] : 1];
+  };
+  const over = (top, under) => [0, 1, 2].map((i) => top[i] * top[3] + under[i] * (1 - top[3])).concat([1]);
+  const lin = (v) => { v /= 255; return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; };
+  const lum = (c) => 0.2126 * lin(c[0]) + 0.7152 * lin(c[1]) + 0.0722 * lin(c[2]);
+  const ratio = (a, b) => { const [x, y] = [lum(a), lum(b)].sort((p, q) => q - p); return (x + 0.05) / (y + 0.05); };
+  const hex = (c) => "#" + c.slice(0, 3).map((v) => Math.round(v).toString(16).padStart(2, "0")).join("").toUpperCase();
+  const fields = (e) => ["INPUT", "SELECT", "TEXTAREA"].includes(e.tagName) && !["checkbox", "radio", "hidden"].includes(e.type);
+  const name = (e) => `${e.tagName.toLowerCase()}${e.id ? "#" + e.id : ""}${fields(e) ? "" : " " + JSON.stringify((e.textContent || "").trim().slice(0, 40))}`;
+  const problems = [], readings = [], exempt = [], marked = new Map(required.map((s) => [s, 0]));
+  function behind(e, where) {
+    const layers = [];
+    for (let n = e; n; n = n.parentElement) {
+      const cs = getComputedStyle(n);
+      if (cs.backgroundImage !== "none") problems.push(`${where}: ${n.tagName.toLowerCase()} has a background image the check cannot read`);
+      if (Number(cs.opacity) < 1) problems.push(`${where}: ${n.tagName.toLowerCase()} has opacity ${cs.opacity}`);
+      const c = parse(cs.backgroundColor);
+      if (!c) { problems.push(`${where}: background ${cs.backgroundColor} is not rgb`); return null; }
+      if (c[3] > 0) layers.push(c);
+      if (c[3] === 1) break;
+    }
+    if (!layers.length || layers[layers.length - 1][3] !== 1) { problems.push(`${where}: no opaque background behind it`); return null; }
+    let bg = layers.pop();
+    while (layers.length) bg = over(layers.pop(), bg);
+    return bg;
+  }
+  function read(e, kind, colour, back) {
+    const where = name(e);
+    const bg = behind(back, where);
+    const c = parse(colour);
+    if (!bg) return;
+    if (!c) { problems.push(`${where}: colour ${colour} is not rgb`); return; }
+    const fg = over(c, bg);
+    readings.push({ what: where, kind, fg: hex(fg), bg: hex(bg), ratio: ratio(fg, bg) });
+    for (const s of required) if (e.matches(s)) marked.set(s, marked.get(s) + 1);
+  }
+  if (focusOnly) {
+    const e = document.activeElement;
+    if (!e || e === document.body) return { problems: ["nothing has focus"], readings, exempt, missing: [] };
+    const cs = getComputedStyle(e);
+    if (cs.outlineStyle === "none" || parseFloat(cs.outlineWidth) === 0) problems.push(`${name(e)}: focused with no outline`);
+    else read(e, "focus", cs.outlineColor, e.parentElement);
+    return { problems, readings, exempt, missing: [] };
+  }
+  for (const e of document.body.querySelectorAll("*")) {
+    if (!e.checkVisibility({ opacityProperty: true, visibilityProperty: true })) continue;
+    if (e.closest("svg")) continue;
+    const own = [...e.childNodes].some((n) => n.nodeType === 3 && n.textContent.trim());
+    if (e.matches(":disabled") || e.closest(":disabled")) {
+      if (own || fields(e)) exempt.push(name(e));
+      continue;
+    }
+    const cs = getComputedStyle(e);
+    if (own || fields(e)) {
+      const px = parseFloat(cs.fontSize), weight = Number(cs.fontWeight);
+      read(e, px >= 24 || (px >= 18.66 && weight >= 700) ? "large text" : "text", cs.color, e);
+    }
+    if ((fields(e) || e.tagName === "BUTTON") && cs.borderTopStyle !== "none" && parseFloat(cs.borderTopWidth) > 0) {
+      read(e, "border", cs.borderTopColor, e.parentElement);
+    }
+  }
+  return { problems, readings, exempt, missing: [...marked].filter(([, n]) => n === 0).map(([s]) => s) };
+}
+"""
 MARK_FILLS = """
 () => [getComputedStyle(document.body).color, getComputedStyle(document.body).backgroundColor,
   [...document.querySelectorAll(".wordmark rect, .wordmark path")].map((e) => getComputedStyle(e).fill),
@@ -1871,6 +1944,113 @@ def logo_at_header_size(run):
     passed(f"L7 logo_gap_and_diamond_show_at_header_size: logo.svg drawn at {' and '.join(map(str, HEADER_CAPS_PX))} px cap height shows the background in the F's gap and in the x's cut-out, and full ink in the stem")
 
 
+class Contrast:
+    def __init__(self):
+        self.problems = []
+        self.lowest = {}
+        self.exempt = set()
+        self.links = 0
+        self.count = 0
+
+    def measure(self, page, scheme, state, required=(), focus=False):
+        got = page.evaluate(RENDERED, [list(required), focus])
+        self.problems += [f"{scheme} {state}: {p}" for p in got["problems"]]
+        self.problems += [f"{scheme} {state}: nothing matching {s} was measured" for s in got["missing"]]
+        self.exempt.update(f"{state}: {e}" for e in got["exempt"])
+        self.links = max(self.links, page.locator("a[href]").count())
+        for r in got["readings"]:
+            self.count += 1
+            if r["ratio"] < AA[r["kind"]]:
+                self.problems.append(f"{scheme} {state}: {r['kind']} {r['what']} {r['fg']} on {r['bg']} is {r['ratio']:.2f}:1, under {AA[r['kind']]}")
+            key = (scheme, state if r["kind"] in ("text", "large text") else "borders and focus")
+            if key not in self.lowest or r["ratio"] < self.lowest[key][0]:
+                self.lowest[key] = (r["ratio"], r["kind"], r["what"])
+
+    def focus(self, page, scheme, state, presses):
+        page.locator("body").click(position={"x": 1, "y": 1})
+        for _ in range(presses):
+            page.keyboard.press("Tab")
+            self.measure(page, scheme, state, focus=True)
+
+    def summary(self):
+        out = []
+        for scheme in ("light", "dark"):
+            parts = [f"{state} {r:.2f} ({kind} {what})" for (s, state), (r, kind, what) in sorted(self.lowest.items()) if s == scheme]
+            out.append(f"{scheme}: " + "; ".join(parts))
+        return " | ".join(out)
+
+
+def rendered_signed_out(run, c, scheme):
+    ctx, page = run.context(color_scheme=scheme)
+    page.goto("/")
+    heading(page, "Sign in")
+    c.measure(page, scheme, "Sign in", ("h2", "label", "input#email", "input#password", "button[type=submit]", "button:not([type=submit])"))
+    c.focus(page, scheme, "Sign in focus", 4)
+    sign_in(page, f"nobody-{secrets.token_hex(4)}@example.com", "not-the-password-1")
+    expect(page.get_by_role("alert")).to_contain_text("credentials are invalid")
+    c.measure(page, scheme, "sign-in alert", ("[role=alert] p",))
+    page.get_by_role("button", name="Create an account").click()
+    heading(page, "Sign up")
+    c.measure(page, scheme, "Sign up", ("aside p", "label", "input", "button[type=submit]"))
+    run.close(ctx)
+
+
+def rendered_trading(run, page, c, scheme):
+    page.emulate_media(color_scheme=scheme)
+    settled(page)
+    heading(page, "Trading")
+    say_empty = page.get_by_role("status")
+    page.get_by_label("Side").select_option("buy")
+    page.get_by_label("Price").fill("1.00")
+    page.get_by_label("Size").fill("0.0001")
+    expect(page.get_by_label("Order note", exact=True)).to_contain_text("No sell can match this price now")
+    c.measure(page, scheme, "Trading with the price panel", ("h3", "th", "label", "input#price", "select#side", "#p-reference", "#p-accepted",
+                                                           "#p-spend", "#p-note", "button[type=submit]", "button:not([type=submit])"))
+    c.focus(page, scheme, "Trading focus", 8)
+    place(page, "sell", "89999.99", "0.0001")
+    expect(say_empty).to_contain_text("not sent yet: ")
+    expect(page.get_by_role("button", name="Send anyway")).to_be_visible()
+    c.measure(page, scheme, "pre-send warning", ("#status", "#actions button"))
+    write(page, page.get_by_role("button", name="Send anyway"))
+    expect(say_empty).to_contain_text("rejected: ")
+    c.measure(page, scheme, "refusal", ("#status",))
+    held = []
+    markets = Switch(page, MARKETS)
+    balance = Switch(page, "**/v1/balance")
+    markets.act = held.append
+    balance.act = held.append
+    expect(page.get_by_label("Pre-check")).to_have_text(re.compile(r"^Pre-check not running for prices and your balance"))
+    expect(page.get_by_label("Reference", exact=True)).to_contain_text("Out of date since")
+    c.measure(page, scheme, "stale prices and balance", ("#p-check", "#p-reference", "#balance-freshness"))
+    markets.off()
+    balance.off()
+    expect(page.get_by_label("Pre-check")).to_have_text("")
+    balance.act = lambda route: route.fulfill(status=503, headers={"Retry-After": "1", "Cache-Control": "no-store"},
+                                              json={"code": "resuming", "message": "catching up"})
+    expect(page.locator("#connection")).to_have_text(RESUMING_WORDS)
+    c.measure(page, scheme, "restarting (503 resuming)", ("#connection",))
+    balance.off()
+    expect(page.locator("#connection")).to_have_text("")
+    page.get_by_label("Price").fill("")
+    page.get_by_label("Size").fill("")
+    settled(page)
+
+
+def rendered_contrast(run, page):
+    c = Contrast()
+    for scheme in ("light", "dark"):
+        rendered_signed_out(run, c, scheme)
+        rendered_trading(run, page, c, scheme)
+    page.emulate_media(color_scheme="no-override")
+    if page.get_by_text(re.compile("test money", re.I)).count():
+        c.problems.append("a test-money banner is on the page but no state of this check names it")
+    if c.problems:
+        fail(f"V4 page_text_meets_wcag_aa_as_rendered: {c.problems[:12]}")
+    passed(f"V4 page_text_meets_wcag_aa_as_rendered: {c.count} computed-colour readings over the effective background, text 4.5:1, large text, "
+           f"field and button borders and focus outlines 3:1; lowest per state, {c.summary()}; links on the page: {c.links}; "
+           f"exempt as disabled: {sorted(c.exempt) or 'none shown on these screens'}")
+
+
 def no_csp_violation(run):
     if run.csp:
         fail(f"C1 no_csp_violation_in_any_browser_context: {run.csp[:5]}")
@@ -1945,6 +2125,7 @@ def main():
         focus_ring(run)
         reduced_motion(run)
         design_trading(run, page, signed_out_targets(run))
+        rendered_contrast(run, page)
         logo_checks(page, logo_signed_out(run))
         forced_colours(run)
         print_styles(run)
