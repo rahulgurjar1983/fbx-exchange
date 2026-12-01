@@ -21954,3 +21954,80 @@ async fn a_production_key_without_trade_cannot_be_made_with_the_cancel_after_opt
     };
     assert_eq!(p.listed_option(&key).await, json!(false), "off by default");
 }
+
+#[tokio::test]
+async fn a_look_the_stopped_writer_never_answers_leaves_the_timer_task_recording_an_earlier_lapse()
+{
+    let clock = timer_clock();
+    let bound = Duration::from_millis(500);
+    let s = serve_from(
+        parts().await,
+        Arc::clone(&clock),
+        AppConfig {
+            lookup_bound: bound,
+            ..config()
+        },
+    )
+    .await;
+    ticking(&clock, until_archived(&s)).await;
+    let a = armed_trader(&s, &clock, A, 5_000).await;
+    armed_trader(&s, &clock, C, 10_000).await;
+    let admin = connect(&s.parts.identity_admin).await;
+    admin
+        .batch_execute(&format!(
+            "CREATE FUNCTION refuse_a() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+             IF NEW.account = decode('{:032x}', 'hex') THEN RAISE EXCEPTION 'A refused'; \
+             END IF; RETURN NEW; END $$; \
+             CREATE TRIGGER refuse_a BEFORE UPDATE ON cancel_after \
+             FOR EACH ROW EXECUTE FUNCTION refuse_a()",
+            A.get()
+        ))
+        .await
+        .expect("the store refuses every change of A's row");
+    clock.advance(Duration::from_millis(5_100));
+    quote_now(&s, &clock);
+    ticking(
+        &clock,
+        until("A's orders cancelled", || async {
+            let (status, open) = s.call(&a, "GET", "/v1/orders/open", Value::Null).await;
+            (status == 200 && open["orders"] == json!([])).then_some((status, open))
+        }),
+    )
+    .await;
+    connect(&env("FBX_TEST_DATABASE_URL"))
+        .await
+        .execute(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = $1",
+            &[&s.parts.role],
+        )
+        .await
+        .expect("the writer's sessions end");
+    clock.advance(Duration::from_millis(10_000));
+    quote_now(&s, &clock);
+    until("the writer stopped at C's cancel-all", || async {
+        let (status, v) = s.call(&a, "GET", "/v1/balance", Value::Null).await;
+        (status == 503 && v["code"] == "stopped").then_some((status, v))
+    })
+    .await;
+    until("C's lapse recorded, then the look", || async {
+        (stored_timer(&s, C).await.state.name() == "lapsing").then_some((200, Value::Null))
+    })
+    .await;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "two lookup bounds: the look after C's record, bounded by them, is over"
+    )]
+    tokio::time::sleep(bound * 2).await;
+    assert_eq!(stored_timer(&s, A).await.state.name(), "armed");
+    admin
+        .batch_execute("DROP TRIGGER refuse_a ON cancel_after")
+        .await
+        .expect("the store takes A's changes again");
+    ticking(
+        &clock,
+        until("A's lapse recorded after the writer stopped", || async {
+            (stored_timer(&s, A).await.state.name() != "armed").then_some((200, Value::Null))
+        }),
+    )
+    .await;
+}
