@@ -2391,6 +2391,10 @@
     if (r.status !== 403 || !r.data || r.data.code !== "csrf") return r;
     try {
       const fresh = await request("GET", "/v1/session");
+      if (fresh.status === 401) {
+        if (s === mine) sessionEnded();
+        return null;
+      }
       if (fresh.status !== 200) return null;
       if (!fresh.data || fresh.data.account !== mine.account) {
         if (s === mine) sessionEnded();
