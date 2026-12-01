@@ -20536,7 +20536,7 @@ async fn a_deadline_passed_with_the_key_store_stalled_holds_and_cancels_the_acco
 }
 
 #[tokio::test]
-async fn a_rearm_after_a_fired_deadline_ends_the_stale_lapse_record_and_lets_places_in() {
+async fn a_rearm_after_a_fired_deadline_is_refused_timer_lapsed_and_taken_once_the_lapse_is_held() {
     let (s, clock) = timer_server().await;
     let key = armed_trader(&s, &clock, A, 5_000).await;
     lapse_fault(&s, true).await;
@@ -20548,17 +20548,19 @@ async fn a_rearm_after_a_fired_deadline_ends_the_stale_lapse_record_and_lets_pla
     let (status, v) = s
         .call(&key, "POST", CANCEL_AFTER, arm_body(30_000, 1, 2))
         .await;
-    assert_eq!((status, v["arm"].clone()), (200, json!(2)), "{v}");
-    lapse_fault(&s, false).await;
-    clock.advance(fbx_budget::TIMER_RETRY);
-    until_timers_looked(&s, &clock).await;
-    let timer = stored_timer(&s, A).await;
     assert_eq!(
-        (timer.arm, timer.state.name()),
-        (2, "armed"),
-        "the stale record of arm 1 changed nothing: {timer:?}"
+        (status, v["code"].clone(), v["timer"]["state"].clone()),
+        (409, json!("timer_lapsed"), json!("armed")),
+        "no change over a passed armed row: {v}"
     );
-    assert_eq!(*s.app.timer_records_for_test().borrow(), 0);
+    let timer = stored_timer(&s, A).await;
+    assert_eq!((timer.arm, timer.state.name()), (1, "armed"), "{timer:?}");
+    lapse_fault(&s, false).await;
+    until_lapses_held(&s, &clock, 1).await;
+    let (status, v) = s
+        .call(&key, "POST", CANCEL_AFTER, arm_body(30_000, 2, 3))
+        .await;
+    assert_eq!((status, v["arm"].clone()), (200, json!(3)), "{v}");
     let (status, v) = place_answer(&s, &clock, &key, 3).await;
     assert_eq!(
         (status, v["reply"].clone()),
@@ -20571,17 +20573,20 @@ async fn a_rearm_after_a_fired_deadline_ends_the_stale_lapse_record_and_lets_pla
 #[tokio::test]
 async fn a_superseded_lapse_record_ends_and_another_accounts_later_lapse_is_still_recorded() {
     let (s, clock) = timer_server().await;
-    let a = armed_trader(&s, &clock, A, 5_000).await;
+    armed_trader(&s, &clock, A, 5_000).await;
     armed_trader(&s, &clock, B, 10_000).await;
     lapse_fault(&s, true).await;
     clock.advance(Duration::from_millis(5_100));
     until_timers_looked(&s, &clock).await;
-    let (status, v) = s.call(&a, "POST", CANCEL_AFTER, arm_body(0, 1, 2)).await;
-    assert_eq!(
-        (status, v["state"].clone()),
-        (200, json!("disarmed")),
-        "{v}"
-    );
+    connect(&s.parts.identity_admin)
+        .await
+        .execute(
+            "UPDATE cancel_after SET arm = 2, state = 'disarmed', deadline = NULL, \
+             timeout_ms = NULL WHERE account = $1",
+            &[&A.get().to_be_bytes().as_slice()],
+        )
+        .await
+        .expect("a disarm checked before the fire and committed after it");
     lapse_fault(&s, false).await;
     clock.advance(Duration::from_secs(5));
     until_lapses_held(&s, &clock, 1).await;
@@ -21706,7 +21711,7 @@ async fn slow_commits(s: &Server, when: &str) {
 }
 
 #[tokio::test]
-async fn a_disarm_after_a_lapse_the_store_failed_leaves_the_account_unheld() {
+async fn a_disarm_after_a_lapse_the_store_failed_is_refused_and_the_account_stays_held() {
     let (s, clock) = timer_server().await;
     let key = armed_trader(&s, &clock, A, 5_000).await;
     lapse_fault(&s, true).await;
@@ -21714,21 +21719,36 @@ async fn a_disarm_after_a_lapse_the_store_failed_leaves_the_account_unheld() {
     until_timers_looked(&s, &clock).await;
     let (status, v) = s.call(&key, "POST", CANCEL_AFTER, arm_body(0, 1, 2)).await;
     assert_eq!(
-        (status, v["state"].clone()),
-        (200, json!("disarmed")),
+        (status, v["code"].clone()),
+        (409, json!("timer_lapsed")),
         "{v}"
     );
-    quote_now(&s, &clock);
-    let (status, v) = ticking(
-        &clock,
-        s.call(&key, "POST", "/v1/orders", order(2, "buy", 10_000_000, 1)),
-    )
-    .await;
+    let (status, v) = place_answer(&s, &clock, &key, 2).await;
     assert_eq!(
-        (status, v["reply"].clone()),
-        (200, json!("accepted")),
-        "the disarm that won ends the provisional hold: {v}"
+        (status, v["code"].clone()),
+        (409, json!("held")),
+        "the lapse the store has not recorded still holds: {v}"
     );
+    lapse_fault(&s, false).await;
+    until_lapses_held(&s, &clock, 1).await;
+    assert_eq!(stored_timer(&s, A).await.state.name(), "held");
+}
+
+#[tokio::test]
+async fn the_store_refuses_an_arm_or_disarm_over_an_armed_row_whose_deadline_passed() {
+    let (s, clock) = timer_server().await;
+    let key = ticking(&clock, timer_key(&s, A)).await;
+    armed_in_store_only(&s, A, UtcMicros::new(clock.now_utc().get() - 1_000_000)).await;
+    for (body, op) in [(arm_body(30_000, 1, 1), 1), (arm_body(0, 1, 2), 2)] {
+        let (status, v) = s.call(&key, "POST", CANCEL_AFTER, body).await;
+        assert_eq!(
+            (status, v["code"].clone(), v["timer"]["arm"].clone()),
+            (409, json!("timer_lapsed"), json!(1)),
+            "op {op}: the store judges a row the service never heard of: {v}"
+        );
+    }
+    let timer = stored_timer(&s, A).await;
+    assert_eq!((timer.arm, timer.state.name()), (1, "armed"), "{timer:?}");
 }
 
 #[tokio::test]

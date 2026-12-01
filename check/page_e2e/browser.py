@@ -1624,6 +1624,9 @@ def refusal_words(page):
                 raw.append(f"{form}: {code} gave {words!r}")
     if raw:
         fail(f"refusal codes with no plain sentence of their own: {raw}")
+    held = page.evaluate("([c]) => window.fbxRefusals.order(c)", ["held"])
+    if "being cancelled" not in held or "were cancelled" in held:
+        fail(f"held is shown before the cancel-all is journaled, so it says the orders are being cancelled: {held!r}")
     passed(f"every_reject_name_and_typed_refusal_reason_in_the_rust_source_has_a_plain_sentence_on_the_order_and_funds_forms: "
            f"{len(codes['order'])} order and {len(codes['funds'])} funds codes, and an unknown code shows a sentence, not the code")
 

@@ -3034,9 +3034,14 @@ async fn arms_and_disarms_reaching_the_service_out_of_order_keep_the_newest() {
     assert_eq!(cancel_alls(&r.bodies().await), 1);
 }
 
+/// The clock's reading now, as the API takes it for a cancel-after change.
+fn reading(r: &Run) -> (UtcMicros, ClockHealth, Duration) {
+    let (wall, health) = r.clock.reading();
+    (wall, health, r.clock.monotonic())
+}
+
 #[tokio::test]
-async fn a_rearm_reaching_the_service_after_a_deadline_fired_keeps_the_account_held_until_the_old_cancel_all()
- {
+async fn a_rearm_whose_check_came_before_the_fire_wins_and_owes_no_cancel_all() {
     let w = world(true).await;
     let mut r = run(&w, T0 + SECOND).await;
     two_accounts(&mut r).await;
@@ -3046,30 +3051,64 @@ async fn a_rearm_reaching_the_service_after_a_deadline_fired_keeps_the_account_h
     ));
     let (wall, mono) = deadline_in(&r, Duration::from_secs(5));
     r.service.arm_timer(A, 1, wall, mono);
+    let checked = reading(&r);
+    assert!(
+        !r.service.timer_lapsed(A, 1, checked),
+        "the deadline has not passed at the change's reading"
+    );
     r.clock.advance(Duration::from_secs(5));
     assert_eq!(
         r.handle(place(A, 2, Side::Buy, 9_900_000, 1)).await,
         Err(Refusal::Typed(Reason::Held)),
-        "the deadline fired at this reading"
+        "the deadline fired after the check and before the change's message"
     );
     let (wall, mono) = deadline_in(&r, Duration::from_mins(1));
     r.service.arm_timer(A, 2, wall, mono);
+    assert!(
+        matches!(
+            r.handle(place(A, 3, Side::Buy, 9_900_000, 1)).await,
+            Ok(Reply::Accepted { .. })
+        ),
+        "the change the store committed wins: the newer arm lets places in"
+    );
+    r.advance(Duration::from_millis(300)).await;
     assert_eq!(
-        r.handle(place(A, 3, Side::Buy, 9_900_000, 1)).await,
+        cancel_alls(&r.bodies().await),
+        0,
+        "nothing is owed for the old arm, as the store shows nothing owed"
+    );
+}
+
+#[tokio::test]
+async fn a_change_checked_past_the_deadline_or_after_the_fire_is_passed_and_fires_the_entry() {
+    let w = world(true).await;
+    let mut r = run(&w, T0 + SECOND).await;
+    two_accounts(&mut r).await;
+    let (wall, mono) = deadline_in(&r, Duration::from_secs(5));
+    r.service.arm_timer(A, 1, wall, mono);
+    let early = reading(&r);
+    r.clock.advance(Duration::from_secs(5));
+    assert!(
+        !r.service.timer_lapsed(A, 2, reading(&r)),
+        "a check of an arm the service does not hold is left to the store"
+    );
+    assert!(
+        r.service.timer_lapsed(A, 1, reading(&r)),
+        "due at the change's reading: passed"
+    );
+    assert_eq!(
+        r.handle(place(A, 1, Side::Buy, 9_900_000, 1)).await,
         Err(Refusal::Typed(Reason::Held)),
-        "the re-arm does not lift the hold before the fired lapse's cancel-all"
+        "the check fired the entry as a place would"
+    );
+    assert!(
+        r.service.timer_lapsed(A, 1, early),
+        "an entry already fired is passed whatever the change's reading"
     );
     r.advance(Duration::from_millis(300)).await;
     assert_eq!(
         cancel_alls(&r.bodies().await),
         1,
         "the fired lapse's cancel-all"
-    );
-    assert!(
-        matches!(
-            r.handle(place(A, 4, Side::Buy, 9_900_000, 1)).await,
-            Ok(Reply::Accepted { .. })
-        ),
-        "the newer arm lets places in after it"
     );
 }
