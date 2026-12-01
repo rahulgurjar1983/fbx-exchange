@@ -158,8 +158,10 @@ https://{{ pilot_domain }} {
 			request_buffers 64KiB
 		}
 	}
-	handle_errors {
+	handle_errors 400 405 {
 		import error_fields
+	}
+	handle_errors {
 		@lost path /v1/* /auth /auth/*
 		handle @lost {
 			header Content-Type application/json
