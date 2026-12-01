@@ -6939,6 +6939,11 @@ async fn a_standby_with_a_cancel_after_deadline_due_journals_nothing_and_moves_n
         .expect("a superuser session holds the lease row");
     writer.kill().await.expect("the writer is killed");
     let row = timer_row(&x, &account).await;
+    assert_eq!(
+        row,
+        ("armed".to_owned(), 1, None),
+        "the timer is armed when the writer is killed"
+    );
     let records = x.records().await.len();
     fbx_test_db::advance_lease_clock(&x.journal_admin(), LEASE_GONE).await;
     wall_at(deadline + u64::try_from(fbx_budget::LAPSE_WINDOW.as_millis()).expect("ms")).await;
