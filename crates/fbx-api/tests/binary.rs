@@ -7086,3 +7086,111 @@ async fn certification_needs_a_writable_state_dir_and_a_clean_one_serves() {
         "a clean start keeps nothing in {state}"
     );
 }
+
+#[tokio::test]
+async fn an_unrecorded_breach_marked_while_a_standby_waits_refuses_its_takeover() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let fifo = dir.path().join("walk");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo")
+            .success()
+    );
+    let pause = format!("archive_walk:{}", fifo.display());
+    let mut x = exchange_with(
+        SYNCED,
+        &[
+            ("FBX_TEST_PAUSE", pause.as_str()),
+            ("FBX_HOLDER", "writer-a"),
+        ],
+    )
+    .await;
+    x.serving().await;
+    let key = first_segment(&x, 3).await;
+    let marker = std::path::Path::new(&setting(&x, "FBX_STATE_DIR")).join("breach-not-recorded");
+    x.settings.retain(|(k, _)| k != "FBX_TEST_PAUSE");
+    let (mut writer, _writer_out) = x.beside("standby-b");
+    answers_standby(&mut x).await;
+    let (epoch, holder) = lease_row(&x).await;
+    assert_eq!(
+        holder, "writer-a",
+        "the standby waits while the writer serves"
+    );
+    let role = x.role.clone();
+    let grant = |verb: &str, to: &str| {
+        format!(
+            "{verb} EXECUTE ON FUNCTION public.fbx_note_walk(bigint, bigint, bytea, bigint, bytea, text) {to} \"{role}\""
+        )
+    };
+    connect(&x.journal_admin())
+        .await
+        .batch_execute(&grant("REVOKE", "FROM"))
+        .await
+        .expect("the writer may no longer record the walk");
+    s3().delete_object()
+        .bucket(setting(&x, "FBX_BUCKET"))
+        .key(key.to_string())
+        .send()
+        .await
+        .expect("a lock allows a delete marker");
+    release(fifo).await;
+    let mut marked = false;
+    for _ in 0..200 {
+        if marker.exists() {
+            marked = true;
+            break;
+        }
+        if let Some(report) = x.died().await {
+            panic!("the standby must wait while the writer holds the lease: {report}");
+        }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "polls every 100 ms until the writer has marked the breach it found"
+        )]
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(marked, "the writer marks the breach within 20 s");
+    writer.kill().await.expect("the writer is killed");
+    connect(&x.journal_admin())
+        .await
+        .batch_execute(&grant("GRANT", "TO"))
+        .await
+        .expect("the writer may record the walk again, so only the marker can refuse");
+    let exit = tokio::time::timeout(
+        fbx_budget::MIN_LEASE
+            .saturating_add(fbx_budget::TAKEOVER_BOUND)
+            .saturating_mul(2),
+        x.child.wait(),
+    )
+    .await
+    .expect("the standby ends once the lease is free")
+    .expect("an exit status");
+    let mut stderr = String::new();
+    x.child
+        .stderr
+        .take()
+        .expect("stderr")
+        .read_to_string(&mut stderr)
+        .await
+        .expect("stderr reads");
+    assert_eq!(exit.code(), Some(1), "refused: {exit}: {stderr}");
+    assert!(
+        stderr.contains(&format!(
+            "takeover: epoch {} from writer-a by standby-b",
+            epoch + 1
+        )),
+        "the standby took the lease before it refused: {stderr}"
+    );
+    assert!(
+        stderr.contains(&key.to_string())
+            && stderr.contains("\"Clearing a breach marker\" in docs/pilot-runbook.md"),
+        "the takeover is refused on the marker, naming the key and the runbook section: {stderr}"
+    );
+    assert_eq!(
+        lease_released(&x).await,
+        ((epoch + 1, "standby-b".to_owned()), true),
+        "the refused takeover gives the lease back: {stderr}"
+    );
+}
