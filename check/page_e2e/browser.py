@@ -1321,7 +1321,10 @@ def price_hints(run, page):
         if time.monotonic() > deadline:
             fail("the page's poll read no open orders within 30 s")
         page.wait_for_timeout(100)
-    start = len(run.requests)
+    sent = []
+    network = page.context.new_cdp_session(page)
+    network.on("Network.requestWillBeSent", lambda event: sent.append(event))
+    network.send("Network.enable")
     page.reload()
     heading(page, "Trading")
     page.unroute(open_reads, open_read)
@@ -1331,20 +1334,27 @@ def price_hints(run, page):
         fail("the page before the reload read no history while the reload's document waited")
     deadline = time.monotonic() + 30
     while True:
-        sent = run.requests[start:]
-        loads = [i for i, r in enumerate(sent) if r.resource_type == "document"]
-        after = [r.url.removeprefix(BASE) for r in sent[loads[-1] + 1:]] if loads else []
+        loads = [i for i, e in enumerate(sent) if e.get("type") == "Document"]
+        if len(loads) > 1:
+            fail(f"one reload loaded {len(loads)} documents")
+        document = sent[loads[0]]["loaderId"] if loads else None
+        later = sent[loads[0] + 1:] if loads else []
+        stale = [e["request"]["url"].removeprefix(BASE) for e in later if e["loaderId"] != document]
+        after = [e["request"]["url"].removeprefix(BASE) for e in later if e["loaderId"] == document]
         history = next((i for i, u in enumerate(after) if u.startswith("/v1/history")), None)
         if history is not None:
             break
         if time.monotonic() > deadline:
             fail(f"after a reload the page read no history within 30 s: {after}")
         page.wait_for_timeout(100)
+    network.detach()
+    if late["history"] not in stale:
+        fail(f"the history read the page before the reload sent, {late['history']}, was not sent after the reload's document: {stale}")
     reads = after[:history].count("/v1/markets")
     if reads != 1:
         fail(f"a page start read /v1/markets {reads} times before its first history read, not once: {after[:history + 1]}")
     settled(page)
-    passed(f"P18 a_page_start_reads_markets_once: after a reload the start reads /v1/markets once, shared by the market line and the price panel, and the history read the page before it sent while the reload waited, {late['history']}, is not the start's: {after[:history + 1]}")
+    passed(f"P18 a_page_start_reads_markets_once: after a reload the start reads /v1/markets once, shared by the market line and the price panel, and the history read the page before it sent after the reload's document, {late['history']}, is not the start's: {after[:history + 1]}")
 
 
 def csrf(run, page):
