@@ -7230,12 +7230,60 @@ async fn a_key_store_silent_at_the_start_s_timer_load_ends_the_start_inside_a_le
     );
 }
 
+/// Lets the binary through the `look` stop point each time it reaches it while `looking`.
+fn looks_let_through(
+    look: PathBuf,
+    looking: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            if looking.load(std::sync::atomic::Ordering::SeqCst) {
+                drop(holding(&look, fbx_budget::MIN_LEASE).await);
+            } else {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "waits a tick while the test holds the look"
+                )]
+                tokio::time::sleep(fbx_budget::TICK).await;
+            }
+        }
+    })
+}
+
+/// A buy by `key` at `addr` as request `n` and on, refused `held` until the hold is released,
+/// then taken.
+async fn place_taken_once_released(addr: SocketAddr, key: &MadeKey, n: u64) {
+    for i in 0..RESUMING_TRIES {
+        let (status, v) = signed(addr, key, n + i, ("POST", "/v1/orders", ORDER)).await;
+        if status == 200 {
+            return;
+        }
+        assert_eq!(
+            (status, v["code"].as_str()),
+            (409, Some("held")),
+            "held until the store's newer arm is taken: {v}"
+        );
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "asks again every 100 ms until the store's arm releases the hold"
+        )]
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("the store's newer arm never released the hold within {RESUMING_TRIES} tries");
+}
+
 #[tokio::test]
 async fn an_old_arm_fired_between_a_rearm_s_commit_and_its_message_is_superseded_and_cancels_nothing()
  {
+    assert!(fbx_budget::LAPSE_WINDOW < fbx_budget::LOOKUP_BOUND);
     let fifos = tempfile::tempdir().expect("a directory");
     let message = stop_point(fifos.path(), "timer_message");
-    let pause = format!("timer_message:{}", message.display());
+    let look = stop_point(fifos.path(), "timer_look");
+    let pause = format!(
+        "timer_message:{},timer_look:{}",
+        message.display(),
+        look.display()
+    );
     let mut x = exchange_with(
         SYNCED,
         &[
@@ -7244,14 +7292,23 @@ async fn an_old_arm_fired_between_a_rearm_s_commit_and_its_message_is_superseded
         ],
     )
     .await;
+    let looking = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let releaser = looks_let_through(look.clone(), std::sync::Arc::clone(&looking));
     x.serving().await;
     let addr = x.addr().await;
     let (key, account) = timed_account(&mut x, 1).await;
     let (deadline, ()) = tokio::join!(armed(addr, &key, 3, 0), async {
         drop(holding(&message, fbx_budget::MIN_LEASE).await);
     });
-    let second = u64::try_from(Duration::from_secs(1).as_millis()).expect("ms");
-    wall_at(deadline - second).await;
+    let early = u64::try_from(
+        fbx_budget::LOOKUP_BOUND
+            .saturating_add(Duration::from_secs(1))
+            .as_millis(),
+    )
+    .expect("ms");
+    wall_at(deadline - early).await;
+    looking.store(false, std::sync::atomic::Ordering::SeqCst);
+    let looks_held = holding(&look, fbx_budget::MIN_LEASE).await;
     let op = format!("{:032x}", rand::rng().random::<u128>());
     let ms = u64::try_from(fbx_budget::CANCEL_AFTER_MAX.as_millis()).expect("ms");
     let body = cancel_after_body(ms, 1, &op);
@@ -7259,40 +7316,39 @@ async fn an_old_arm_fired_between_a_rearm_s_commit_and_its_message_is_superseded
         signed(addr, &key, 4, ("POST", "/v1/orders/cancel-after", &body)),
         holding(&message, fbx_budget::MIN_LEASE)
     );
+    let (state, arm, _) = timer_row(&x, &account).await;
     assert_eq!(
-        timer_row(&x, &account).await.0,
-        "armed",
-        "the re-arm committed before the deadline"
+        (state.as_str(), arm),
+        ("armed", 2),
+        "the re-arm committed, its message held"
+    );
+    assert!(
+        now_millis_for_test() < deadline,
+        "the re-arm committed before the old deadline"
     );
     wall_at(deadline + 1).await;
-    let mut taken = false;
-    for i in 0..RESUMING_TRIES {
-        let (status, v) = signed(addr, &key, 5 + i, ("POST", "/v1/orders", ORDER)).await;
-        if status == 200 {
-            taken = true;
-            break;
-        }
-        assert_eq!(
-            (status, v["code"].as_str()),
-            (409, Some("held")),
-            "a place past the old deadline fires it and is held until the store answers: {v}"
-        );
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "asks again every 100 ms until the store's answer releases the hold"
-        )]
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    assert!(
-        taken,
-        "the store's newer arm superseded the fire while the re-arm's message was still held"
+    let (status, v) = signed(addr, &key, 5, ("POST", "/v1/orders", ORDER)).await;
+    assert_eq!(
+        (status, v["code"].as_str()),
+        (409, Some("held")),
+        "the old arm fires: the writer has neither the re-arm's message nor a look: {v}"
     );
+    let fired = now_millis_for_test();
+    let window = u64::try_from(fbx_budget::LAPSE_WINDOW.as_millis()).expect("ms");
+    wall_at(fired + window).await;
+    assert_eq!(
+        cancel_alls(&x, &account).await,
+        0,
+        "a provisional fire journals nothing before the store answers"
+    );
+    drop(looks_held);
+    looking.store(true, std::sync::atomic::Ordering::SeqCst);
+    place_taken_once_released(addr, &key, 6).await;
     assert_eq!(
         cancel_alls(&x, &account).await,
         0,
         "a fire the store superseded cancels nothing"
     );
     drop(undelivered);
-    let (state, arm, _) = timer_row(&x, &account).await;
-    assert_eq!((state.as_str(), arm), ("armed", 2));
+    releaser.abort();
 }
