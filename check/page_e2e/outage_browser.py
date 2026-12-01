@@ -558,6 +558,7 @@ def password_change_elsewhere(t, csrf):
     signed_out = time.monotonic() - (time.time() - int(shown) / 1000)
     page.evaluate("sessionStorage.removeItem('__watchSignIn')")
     stand.clear()
+    again = time.monotonic()
     b.sign_in(page, email, new)
     b.second_factor(page, secret, step)
     back = time.monotonic()
@@ -569,9 +570,10 @@ def password_change_elsewhere(t, csrf):
     if after:
         b.fail(f"after the page showed Sign in, the ended session's pending order was sent: {after}")
     if csrf:
-        refreshes = [e[3] for e in stand.answered if e[1] == "GET" and e[2] == "/v1/session" and cleared <= e[0] < signed_out]
-        if not posts or any(e[3] != "csrf_refused" for e in posts) or 401 not in refreshes:
-            b.fail(f"the order posts answered 403 csrf were not followed by a session read answered 401 and Sign in: posts {posts}, session reads {refreshes}")
+        asked = [e for e in stand.since(cleared) if e[1] == "GET" and e[2] == "/v1/session" and e[0] < signed_out]
+        refreshes = [e[3] for e in stand.answered if e[1] == "GET" and e[2] == "/v1/session" and cleared <= e[0] < again]
+        if not posts or any(e[3] != "csrf_refused" for e in posts) or not asked or 401 not in refreshes:
+            b.fail(f"the order posts answered 403 csrf were not followed by a session read answered 401 and Sign in: posts {posts}, session reads sent {asked}, answered {refreshes}")
         case = f"{len(posts)} order post(s) answered 403 csrf, a session read answered 401, then Sign in and nothing more"
     elif posts:
         ended = [at for at in cut if at >= cleared]
