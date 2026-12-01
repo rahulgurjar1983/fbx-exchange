@@ -302,6 +302,21 @@ fn the_start_path_holds_the_trust_read_after_the_lease_is_taken() {
 }
 
 #[test]
+fn a_503_asks_for_the_plan_1zg_waits_in_whole_seconds() {
+    assert_eq!(fbx_budget::RETRY_AFTER, ms(2_000));
+    assert_eq!(fbx_budget::RETRY_AFTER_OUTAGE, fbx_budget::RECORDS_OUTAGE);
+    assert_eq!(fbx_budget::RETRY_AFTER_HELD, ms(60_000));
+    for wait in [
+        fbx_budget::RETRY_AFTER,
+        fbx_budget::RETRY_AFTER_OUTAGE,
+        fbx_budget::RETRY_AFTER_HELD,
+    ] {
+        assert_eq!(wait.subsec_nanos(), 0, "Retry-After is whole seconds");
+        assert!(wait.as_secs() >= 1, "Retry-After asks for a wait");
+    }
+}
+
+#[test]
 fn a_start_serves_within_60_s_which_holds_a_lease_wait_and_an_hour_of_replay_chunks() {
     assert_eq!(
         fbx_budget::START_BOUND,
@@ -312,4 +327,40 @@ fn a_start_serves_within_60_s_which_holds_a_lease_wait_and_an_hour_of_replay_chu
         fbx_budget::START_BOUND > LEASE_CONNECT_BOUND.saturating_add(REPLAY_CHUNK_BOUND),
         "the start bound holds the lease wait and a replay chunk"
     );
+}
+
+#[test]
+fn a_takeover_accepts_an_order_within_25_s_of_the_take_and_a_crash_within_60_s() {
+    assert_eq!(
+        fbx_budget::TAKEOVER_BOUND,
+        ms(25_000),
+        "plan 1zg section 5.5: a target, recorded against C4m"
+    );
+    assert!(fbx_budget::TAKEOVER_BOUND < fbx_budget::START_BOUND);
+    assert!(
+        fbx_budget::MIN_LEASE
+            .saturating_add(fbx_budget::ACQUIRE_POLL)
+            .saturating_add(fbx_budget::TAKEOVER_BOUND)
+            .saturating_add(fbx_budget::RETRY_AFTER)
+            < ms(60_000),
+        "a crashed writer's lease, the standby's poll, the takeover and a client's retry fit the owner's 60 s (plan 1zg 5.1)"
+    );
+}
+
+#[test]
+fn the_connections_after_a_take_fit_in_the_lease_taken() {
+    assert_eq!(
+        fbx_budget::TAKEOVER_CONNECT_BOUND,
+        ms(7_500),
+        "plan 1zg section 5.1: half the shortest lease"
+    );
+    assert!(
+        fbx_budget::TAKEOVER_CONNECT_BOUND
+            .saturating_add(fbx_budget::CHRONY_READ_BOUND)
+            .saturating_add(fbx_budget::STATEMENT_BOUND)
+            .saturating_add(fbx_budget::STATEMENT_BOUND)
+            < fbx_budget::MIN_LEASE,
+        "the connections after the take, the trust read and the writer's first statement and renewal fit in the lease taken"
+    );
+    assert!(fbx_budget::TAKEOVER_CONNECT_BOUND < fbx_budget::TAKEOVER_BOUND);
 }

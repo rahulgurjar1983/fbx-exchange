@@ -63,6 +63,20 @@ impl Bound {
     pub(crate) fn address(&self) -> SocketAddr {
         self.address
     }
+
+    /// The same bound socket again, so a standby answers on it until the take and the writer
+    /// then serves it with nothing refused in between.
+    pub(crate) fn try_clone(&self) -> Result<Self, String> {
+        Ok(Self {
+            name: self.name,
+            address: self.address,
+            socket: self
+                .socket
+                .try_clone()
+                .map_err(|error| format!("{}: {error}", self.setting()))?,
+            tls: self.tls.clone(),
+        })
+    }
 }
 
 pub(crate) fn routers(

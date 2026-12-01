@@ -45,12 +45,38 @@ pub const ARCHIVE_WALK_RETRY: Duration = ms(60_000);
 /// It holds the lease wait, the clock wait, the archive probe, the snapshot and up to an hour
 /// of replay (plan 1j owner decision 2, approved 2026-11-28).
 pub const START_BOUND: Duration = ms(60_000);
+/// From a standby's take of the lease to an order accepted on its own listener (plan 1zg
+/// section 5.5): the re-run checks, the archive probe, the snapshot and the replay after it.
+///
+/// A target, the failure bound of the measurement C4m; plan 1zg slice 4 asserts it through
+/// Caddy (owner decision 4, open).
+pub const TAKEOVER_BOUND: Duration = ms(25_000);
+/// From the moment a start acquires the writer lease to the end of its steps after the take
+/// (plan 1zg section 5.1).
+///
+/// One deadline for all of them: the standby listeners' stop, the launch record read and its
+/// checks, the API journal and key store connections, the key store's schema install, the
+/// archive checks asked again beside them and the clock trust check. Half the shortest lease,
+/// so the writer's first renewal still comes inside the lease it took.
+pub const TAKEOVER_CONNECT_BOUND: Duration = ms(7_500);
 /// The server loop's step.
 pub const TICK: Duration = ms(50);
 /// A server loop step that has not ended after this is wedged.
 pub const WEDGED: Duration = ms(5_000);
 /// How long a request waits for its answer to be archived (spec 1 rule 15).
 pub const ANSWER_WAIT: Duration = ms(6_000);
+/// The wait a 503 asks for while this process does not serve for a moment (plan 1zg 5.4).
+///
+/// Its writer stopped or lost the lease (another takes it over), missed times are being
+/// journaled, an account is being opened, or a part it needs did not answer; also Caddy's for an
+/// exchange that did not answer, and the page's longest status poll.
+pub const RETRY_AFTER: Duration = ms(2_000);
+/// The wait a 503 asks for in a records outage or a clock fault: the outage's own threshold
+/// (plan 1zg section 5.4).
+pub const RETRY_AFTER_OUTAGE: Duration = RECORDS_OUTAGE;
+/// The wait a 503 asks for while an operator holds a rail paused: the page's longest backoff
+/// (plan 1zg section 5.4).
+pub const RETRY_AFTER_HELD: Duration = ms(60_000);
 /// How long a key creation waits for delivery (spec 1k section 3).
 pub const KEY_DELIVERY_WAIT: Duration = ms(6_000);
 /// The most missed scheduled times one step journals.
@@ -156,7 +182,8 @@ pub const KRATOS_SESSION_LIFESPAN: Duration = ms(86_400_000);
 pub const CSRF_PREVIOUS_FOR: Duration = ms(86_400_000);
 /// How long a new writer lets an old holder's session finish before ending it.
 pub const BLOCKER_GRACE: Duration = ms(5_000);
-/// How often a new writer asks for the lease while it waits.
+/// How often a new writer asks for the lease while it waits: a stale blocker's sweep, and a
+/// standby's next try while another holds the lease (plan 1zg section 5.1).
 pub const ACQUIRE_POLL: Duration = ms(250);
 /// The bound on connecting to the database.
 pub const CONNECT_BOUND: Duration = ms(5_000);

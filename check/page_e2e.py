@@ -206,12 +206,15 @@ def variants(path, name):
     return names
 
 
+DOWN_ARM = re.compile(r'=>\s*(?:\{\s*)?return Self::down\(Unavailable::\w+, "([a-z_]+)"\)(?:;\s*\})?,?')
+
+
 def arms(path, start, arm):
     text = path.read_text()
     found = re.search(start, text, re.S)
     if not found:
         fail(f"{path.relative_to(ROOT)} has no {start!r}")
-    body = found.group(1)
+    body = DOWN_ARM.sub(r'=> (StatusCode::SERVICE_UNAVAILABLE, "\1"),', found.group(1))
     if re.search(r"=>\s*[^\s(\"]", body) or "_ =>" in body:
         fail(f"{path.relative_to(ROOT)} maps a code other than as a plain string arm in {start!r}")
     return dict(re.findall(arm, body))
@@ -223,8 +226,17 @@ def refusal_codes():
     named = arms(crates / "fbx-journal" / "src" / "kinds.rs",
                  r"pub fn reject_name\(reason: Reject\) -> &'static str \{\s*match reason \{(.*?)\n    \}",
                  r'Reject::(\w+) => "([a-z_]+)"')
-    typed = arms(http, r"Refusal::Typed\(reason\) => \{\s*let \(status, code\) = match reason \{(.*?)\n\s*\};",
-                 r'fbx_server::Reason::(\w+) => \(StatusCode::\w+, "([a-z_]+)"\)')
+    start = r"Refusal::Typed\(reason\) => \{\s*let \(status, code\) = match reason \{(.*?)\n\s*\};"
+    typed = arms(http, start, r'fbx_server::Reason::(\w+) => \(StatusCode::\w+, "([a-z_]+)"\)')
+    unavailable = crates / "fbx-api" / "src" / "unavailable.rs"
+    answered = arms(unavailable, r"pub const fn code\(self\) -> &'static str \{\s*match self \{(.*?)\n        \}",
+                    r'Self::(\w+) => "([a-z_]+)"')
+    missing = [v for v in variants(unavailable, "Unavailable") if v not in answered]
+    if missing:
+        fail(f"the page check could not read a code for every Unavailable variant: missing {missing}")
+    for why, said in re.findall(r'Self::down\(Unavailable::(\w+), "([a-z_]+)"\)', re.search(start, http.read_text(), re.S).group(1)):
+        if answered.get(why) != said:
+            fail(f"http.rs answers a typed refusal with Unavailable::{why}, whose code is {answered.get(why)!r}, not {said!r}")
     for got, path, name in ((named, crates / "fbx-core" / "src" / "engine.rs", "Reject"),
                             (typed, crates / "fbx-server" / "src" / "error.rs", "Reason")):
         missing = [v for v in variants(path, name) if v not in got]
@@ -278,6 +290,19 @@ def invited_page():
             fail(f"the invite browser run exited {rc}")
 
 
+CADDY_LOST = re.compile(r"handle @lost \{.*?header Retry-After (\d+)\s+respond `(\{.*?\})` 502", re.S)
+
+
+def caddy_lost():
+    found = CADDY_LOST.search((ROOT / "deploy" / "front" / "Caddyfile").read_text())
+    if not found:
+        fail("deploy/front/Caddyfile has no handle @lost block answering a JSON 502 with Retry-After")
+    body = json.loads(found.group(2))
+    if body.get("code") != "upstream_lost" or body.get("outcome") != "unknown":
+        fail(f"the Caddyfile's 502 is not upstream_lost with an unknown outcome: {body}")
+    return json.dumps({"body": found.group(2), "retry_after": found.group(1)})
+
+
 def tools():
     for tool in ("docker", "openssl"):
         if shutil.which(tool) is None:
@@ -285,7 +310,27 @@ def tools():
 
 
 def main_page(stage=None):
-    codes = refusal_codes()
+    main_stack(["-e", f"FBX_REFUSAL_CODES={json.dumps(refusal_codes())}", "-e", f"FBX_PAGE_STAGE={stage or ''}", "page-test"])
+
+
+def main():
+    tools()
+    main_page()
+    invited_page()
+    funds_page()
+    funds = subprocess.run([sys.executable, "-I", str(ROOT / "check" / "page_e2e" / "custody_driver_selftest.py")], timeout=3600)
+    if funds.returncode != 0:
+        fail(f"the funds stack's custody driver self-test exited {funds.returncode}")
+
+
+def outage_page(repeat):
+    if repeat < 1:
+        fail(f"the outage check's repeat must be 1 or more, not {repeat}")
+    main_stack(["-e", f"FBX_OUTAGE_REPEAT={repeat}", "--entrypoint", "python3", "page-test", "-I", "-u", "/test/outage_browser.py"])
+
+
+def main_stack(page_test):
+    lost = caddy_lost()
     project = f"fbx-page-{os.getpid()}"
     with tempfile.TemporaryDirectory() as tmp:
         secrets_dir, fixture = Path(tmp) / "secrets", Path(tmp) / "fixture"
@@ -312,8 +357,8 @@ def main_page(stage=None):
             if set(json.loads(line)) != {"account", "id", "scope", "secret"}:
                 fail("the key command printed something other than one key line")
             private(fixture / "seller.json", line)
-            r = compose(project, env, "run", "--rm", "--no-deps", "-T", "-e", f"FBX_REFUSAL_CODES={json.dumps(codes)}",
-                        "-e", f"FBX_PAGE_STAGE={stage or ''}", "page-test", check=False, timeout=1800, capture=False)
+            r = compose(project, env, "run", "--rm", "--no-deps", "-T", "-e", f"FBX_CADDY_LOST={lost}", *page_test,
+                        check=False, timeout=1800, capture=False)
             rc = r.returncode
             if rc != 0:
                 logs = compose(project, env, "logs", "--no-color", "--tail", "40", "exchange", "front", check=False).stdout
@@ -324,16 +369,6 @@ def main_page(stage=None):
             fail(f"the stack was not taken down: {down.stderr[-2000:]}")
         if rc != 0:
             fail(f"the browser run exited {rc}")
-
-
-def main():
-    tools()
-    main_page()
-    invited_page()
-    funds_page()
-    funds = subprocess.run([sys.executable, "-I", str(ROOT / "check" / "page_e2e" / "custody_driver_selftest.py")], timeout=3600)
-    if funds.returncode != 0:
-        fail(f"the funds stack's custody driver self-test exited {funds.returncode}")
 
 
 if __name__ == "__main__":
@@ -348,5 +383,8 @@ if __name__ == "__main__":
     elif len(sys.argv) == 4 and sys.argv[1] == "funds-check":
         tools()
         funds_page(sys.argv[2], int(sys.argv[3]))
+    elif len(sys.argv) == 3 and sys.argv[1] == "outage-check":
+        tools()
+        outage_page(int(sys.argv[2]))
     else:
-        fail("usage: page_e2e.py [order-check | invite-check | funds-check NAME REPEAT]")
+        fail("usage: page_e2e.py [order-check | invite-check | funds-check NAME REPEAT | outage-check REPEAT]")

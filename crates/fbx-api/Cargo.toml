@@ -19,7 +19,7 @@ path = "src/bin/fbx-recover-at.rs"
 required-features = ["test-util"]
 
 [features]
-test-util = []
+test-util = ["fbx-io/test-util"]
 
 [dependencies]
 fbx-budget = { path = "../fbx-budget" }

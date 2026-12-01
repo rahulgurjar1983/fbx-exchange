@@ -6,7 +6,18 @@
 :8081 {
 	@api path /v1/* /auth /auth/*
 	handle @api {
-		reverse_proxy 127.0.0.1:8080
+		reverse_proxy 127.0.0.1:8080 {
+			lb_try_duration 2s
+			request_buffers 64KiB
+		}
+	}
+	handle_errors {
+		@lost path /v1/* /auth /auth/*
+		handle @lost {
+			header Content-Type application/json
+			header Retry-After 2
+			respond `{"code":"upstream_lost","message":"the exchange did not answer; the request's outcome is unknown","outcome":"unknown"}` 502
+		}
 	}
 	handle {
 		header {
