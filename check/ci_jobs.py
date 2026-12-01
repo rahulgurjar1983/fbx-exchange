@@ -1,5 +1,6 @@
 import argparse
 import re
+import shlex
 import sys
 from pathlib import Path
 
@@ -10,6 +11,17 @@ except ImportError:
 
 ROOT = Path(__file__).resolve().parent.parent
 FLEET = ["self-hosted", "dl380"]
+SLOT_STEP = "check/ci_slot.sh"
+SLOT_KEYS = {"CARGO_HOME", "RUSTUP_HOME", "FBX_CI_TOOLS", "FBX_CI_MINIO_DATA", "FBX_SLOT"}
+SHARED = [
+    (re.compile(r"/dev/shm/"), "names a literal /dev/shm/ path, which every slot on the server shares"),
+    (re.compile(r"(?:127\.0\.0\.1|localhost|0\.0\.0\.0):(?!0(?![0-9]))[0-9]+"), "names a fixed TCP port, which a second slot on the server cannot bind"),
+    (re.compile(r"\.cache/fbx-ci(?![A-Za-z0-9_])"), "names a slot's tool home under ~/.cache/fbx-ci, which only check/ci_slot.sh sets"),
+]
+PORT_NUMBERS = re.compile(r"[0-9]+(?:-[0-9]+)?")
+PROTOCOL = re.compile(r"/(?:tcp|udp|sctp)$")
+PUBLISH_FLAGS = {"-p", "--publish"}
+HOST_NETWORK = {"--network=host", "--net=host"}
 SCHEDULED_TRIGGERS = {"schedule", "workflow_dispatch"}
 JOB_GRANTS = {("contents", "read"), ("issues", "write")}
 FILING_RUNS = ("python3 -I check/daily_audit.py file", "python3 -I check/fuzz_journal.py file")
@@ -55,6 +67,120 @@ def knob_problems(owner, where):
     return [f"{where}: env sets {key}, a clean-up bound only ci_cleanup.sh may set" for key in env if str(key).startswith("FBX_CI_DOCKER_")]
 
 
+def env_of(owner):
+    env = owner.get("env") if isinstance(owner, dict) else None
+    return env if isinstance(env, dict) else {}
+
+
+def shared_problems(text, where):
+    return [f"{where}: {why}: {text.strip()[:120]!r}" for pattern, why in SHARED if pattern.search(str(text))]
+
+
+def env_problems(owner, where):
+    found = []
+    for key, value in env_of(owner).items():
+        if str(key) in SLOT_KEYS:
+            found.append(f"{where}: env sets {key}, which only {SLOT_STEP} may set")
+        found += shared_problems(value, f"{where} env {key}")
+    return found
+
+
+def host_port(mapping):
+    text = PROTOCOL.sub("", mapping.strip())
+    if text.startswith("["):
+        address, bracket, rest = text[1:].partition("]")
+        if not bracket or not address or not rest.startswith(":"):
+            return None
+        parts = rest[1:].split(":")
+        if len(parts) != 2:
+            return None
+    else:
+        parts = text.split(":")
+        if len(parts) > 3:
+            return None
+        parts = parts[-2:]
+    if not PORT_NUMBERS.fullmatch(parts[-1]):
+        return None
+    if len(parts) == 1:
+        return ""
+    if parts[0] and not PORT_NUMBERS.fullmatch(parts[0]):
+        return None
+    return parts[0]
+
+
+def mapping_problem(port, where):
+    if isinstance(port, bool) or not isinstance(port, (str, int)):
+        return f"{where}: port {port!r} is not Docker's short syntax; give only the container port"
+    host = host_port(str(port))
+    if host is None:
+        return f"{where}: port {port!r} does not parse as [address:][host port:]container port; give only the container port"
+    if host:
+        return f"{where}: maps the fixed host port {port!r}; give only the container port"
+    return None
+
+
+def published(options):
+    tokens = shlex.split(options)
+    found = []
+    for i, token in enumerate(tokens):
+        if token in PUBLISH_FLAGS:
+            found.append(tokens[i + 1] if i + 1 < len(tokens) else "")
+        elif token.startswith("--publish="):
+            found.append(token.partition("=")[2])
+        elif token.startswith("-p") and not token.startswith("--"):
+            found.append(token[2:])
+    return found
+
+
+def host_network(options):
+    tokens = shlex.split(options)
+    pairs = zip(tokens, tokens[1:] + [""])
+    return any(token in HOST_NETWORK or (token in ("--network", "--net") and value == "host") for token, value in pairs)
+
+
+def port_problems(owner, where):
+    if not isinstance(owner, dict):
+        return []
+    found = []
+    ports = owner.get("ports")
+    for port in ports if isinstance(ports, list) else ([] if ports is None else [ports]):
+        problem = mapping_problem(port, where)
+        if problem:
+            found.append(problem)
+    options = owner.get("options")
+    if options is not None:
+        try:
+            publishes = published(str(options))
+            on_host = host_network(str(options))
+        except ValueError as e:
+            return found + [f"{where}: options {options!r} do not parse as a shell line: {e}"]
+        for value in publishes:
+            problem = mapping_problem(value, f"{where} options")
+            if problem:
+                found.append(problem)
+        if on_host:
+            found.append(f"{where}: options put it on the host network, where every port it opens is fixed on the host")
+    return found
+
+
+def slot_problems(job, where):
+    steps = [step for step in job.get("steps") or [] if isinstance(step, dict)]
+    for step in steps:
+        if "run" in step:
+            if str(step["run"]).strip() != SLOT_STEP:
+                return [f"{where}: its first run step is not {SLOT_STEP!r}, so it runs on the box-wide homes and MinIO data"]
+            extra = sorted(set(step) - {"name", "run", "timeout-minutes"})
+            if extra:
+                return [f"{where}: its {SLOT_STEP!r} step also sets {extra!r}, so it may be skipped, fail softly or see another environment; it may set only name, run and a positive timeout-minutes"]
+            limit = step.get("timeout-minutes", 1)
+            if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+                return [f"{where}: its {SLOT_STEP!r} step has timeout-minutes {limit!r}, not a positive whole number"]
+            return []
+        if str(step.get("uses", "")).partition("@")[0] != "actions/checkout":
+            return [f"{where}: {step.get('uses')} runs before {SLOT_STEP!r} sets the slot's homes"]
+    return [f"{where}: no {SLOT_STEP!r} step"]
+
+
 def run_defaults(owner):
     defaults = owner.get("defaults") if isinstance(owner, dict) else None
     run = defaults.get("run") if isinstance(defaults, dict) else None
@@ -77,6 +203,9 @@ def shell_problems(job, steps, where):
         if "working-directory" in step:
             found.append(f"{where} step {label!r}: its working-directory moves {STEP_SHELL!r} off the checkout")
         found += knob_problems(step, f"{where} step {label!r}")
+        found += env_problems(step, f"{where} step {label!r}")
+        if "run" in step:
+            found += shared_problems(step["run"], f"{where} step {label!r}")
     return found
 
 
@@ -149,6 +278,7 @@ def workflow_problems(workflow, name):
     if "working-directory" in top:
         found.append(f"{name}: defaults.run.working-directory moves {STEP_SHELL!r} off the checkout")
     found += knob_problems(workflow, name)
+    found += env_problems(workflow, name)
     on = triggers(workflow)
     scheduled = bool(on) and set(on) <= SCHEDULED_TRIGGERS
     if "schedule" in on and not scheduled:
@@ -162,9 +292,15 @@ def workflow_problems(workflow, name):
         container = job.get("container")
         if container is not None:
             found += image_problems(container.get("image") if isinstance(container, dict) else container, f"{where} container")
+            found += port_problems(container, f"{where} container")
         services = job.get("services") or {}
         for service, spec in (services.items() if isinstance(services, dict) else [("services", services)]):
             found += image_problems(spec.get("image") if isinstance(spec, dict) else None, f"{where} service {service}")
+            found += port_problems(spec, f"{where} service {service}")
+        found += env_problems(job, where)
+        grants = job.get("permissions")
+        if not (scheduled and isinstance(grants, dict) and grants.get("issues") == "write"):
+            found += slot_problems(job, where)
         found += step_problems(job.get("steps"), where)
         found += knob_problems(job, where)
         found += shell_problems(job, job.get("steps"), where)
@@ -182,9 +318,24 @@ def action_problems(action, name):
     return found
 
 
+class Yaml12Loader(yaml.SafeLoader):
+    pass
+
+
+Yaml12Loader.yaml_implicit_resolvers = {
+    first: [(tag, regexp) for tag, regexp in resolvers if tag != "tag:yaml.org,2002:int"]
+    for first, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
+}
+Yaml12Loader.add_implicit_resolver(
+    "tag:yaml.org,2002:int",
+    re.compile(r"^(?:[-+]?[0-9]+|0o[0-7]+|0x[0-9a-fA-F]+)$"),
+    list("-+0123456789"),
+)
+
+
 def load(path):
     try:
-        return yaml.safe_load(path.read_text()), None
+        return yaml.load(path.read_text(), Loader=Yaml12Loader), None
     except (OSError, yaml.YAMLError) as e:
         return None, f"{path}: unreadable: {e}"
 
@@ -214,7 +365,8 @@ def main():
     if fails:
         sys.exit(f"{len(fails)} failed")
     print(
-        f"PASS: every job in {len(workflows)} workflow file(s) runs on {FLEET!r}, a scheduled one with a schedule, a queue, time limits and least permissions, and every workflow run step in {STEP_SHELL!r}, and no step there or in "
+        f"PASS: every job in {len(workflows)} workflow file(s) runs on {FLEET!r}, a scheduled one with a schedule, a queue, time limits and least permissions, "
+        f"every job but a scheduled filing job sets its slot with {SLOT_STEP!r} first, no step names a fixed port, a /dev/shm path or a slot's tool home, every workflow run step runs in {STEP_SHELL!r}, and no step there or in "
         f"{len(actions)} local action(s) uses a setup or cache action or an unpinned action, and every step, service and job image is pinned"
     )
 
