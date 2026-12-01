@@ -20939,27 +20939,37 @@ async fn deposed_call(
 )]
 async fn a_successor_reasserts_held_and_lapsing_timers_and_fires_due_ones_before_it_serves_and_the_deposed_process_changes_nothing()
  {
-    let clock = Arc::new(SystemClock::with_health(HEALTHY));
-    let s = serve_on(parts().await, Arc::clone(&clock)).await;
+    let (s, clock) = timer_server().await;
     let mut keys = Vec::new();
-    for (n, account) in [A, B, C].into_iter().enumerate() {
-        let key = timer_key(&s, account).await;
-        let (status, v) = s
-            .call(&key, "POST", "/v1/orders", order(1, "buy", 10_000_000, 1))
-            .await;
-        assert_eq!(status, 200, "{v}");
-        let timeout = if n == 2 {
-            fbx_budget::CANCEL_AFTER_MIN
-        } else {
-            fbx_budget::CANCEL_AFTER_MAX
-        };
-        let ms = u64::try_from(timeout.as_millis()).expect("ms");
-        let (status, v) = s.call(&key, "POST", CANCEL_AFTER, arm_body(ms, 0, 1)).await;
+    for account in [A, B, C] {
+        let key = ticking(&clock, timer_key(&s, account)).await;
+        quote_now(&s, &clock);
+        let (status, v) = ticking(
+            &clock,
+            s.call(&key, "POST", "/v1/orders", order(1, "buy", 10_000_000, 1)),
+        )
+        .await;
         assert_eq!(status, 200, "{v}");
         keys.push(key);
     }
+    let millis = |d: Duration| u64::try_from(d.as_millis()).expect("ms");
+    for key in &keys[..2] {
+        let (status, v) = s
+            .call(
+                key,
+                "POST",
+                CANCEL_AFTER,
+                arm_body(millis(fbx_budget::CANCEL_AFTER_MAX), 0, 1),
+            )
+            .await;
+        assert_eq!(status, 200, "{v}");
+    }
     let lapse = lapsed_in_store(&s, A, 1).await;
-    let (status, v) = s.call(&keys[0], "DELETE", "/v1/orders", Value::Null).await;
+    let (status, v) = ticking(
+        &clock,
+        s.call(&keys[0], "DELETE", "/v1/orders", Value::Null),
+    )
+    .await;
     assert_eq!(status, 200, "A's cancel-all is journaled: {v}");
     let generation = u128::from_str_radix(&s.generation, 16).expect("hex");
     assert!(
@@ -20975,6 +20985,17 @@ async fn a_successor_reasserts_held_and_lapsing_timers_and_fires_due_ones_before
             .expect("the store answers")
     );
     lapsed_in_store(&s, B, 1).await;
+    let (status, v) = s
+        .call(
+            &keys[2],
+            "POST",
+            CANCEL_AFTER,
+            arm_body(millis(fbx_budget::CANCEL_AFTER_MIN), 0, 1),
+        )
+        .await;
+    assert_eq!(status, 200, "{v}");
+    clock
+        .advance(fbx_budget::CANCEL_AFTER_MIN.saturating_sub(fbx_budget::TIMER_RESTART_MARGIN / 2));
     let journal = connect(&s.parts.journal_admin).await;
     let Server {
         app: old,
@@ -20987,7 +21008,7 @@ async fn a_successor_reasserts_held_and_lapsing_timers_and_fires_due_ones_before
     advance_lease_clock(&parts.journal_admin, parts.lease).await;
     let mut successor = serve_with(parts, Arc::clone(&clock), config()).await;
     successor.nonce = nonce;
-    for (account, key) in [(A, &keys[0]), (B, &keys[1])] {
+    for (account, key) in [(A, &keys[0]), (B, &keys[1]), (C, &keys[2])] {
         let (status, v) = successor
             .call(key, "POST", "/v1/orders", order(2, "buy", 10_000_000, 1))
             .await;
@@ -21037,11 +21058,14 @@ async fn a_successor_reasserts_held_and_lapsing_timers_and_fires_due_ones_before
         before,
         "the deposed process journals nothing"
     );
-    until("B's lapse and C's due timer are held", || async {
-        let b = stored_timer(&successor, B).await.state.name() == "held";
-        let c = stored_timer(&successor, C).await.state.name() == "held";
-        (b && c).then_some((200, Value::Null))
-    })
+    ticking(
+        &clock,
+        until("B's lapse and C's due timer are held", || async {
+            let b = stored_timer(&successor, B).await.state.name() == "held";
+            let c = stored_timer(&successor, C).await.state.name() == "held";
+            (b && c).then_some((200, Value::Null))
+        }),
+    )
     .await;
     assert_eq!(stored_timer(&successor, A).await.state.name(), "held");
     drop(old);
