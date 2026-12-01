@@ -2925,34 +2925,33 @@ async fn record_one(timers: &Timers, account: AccountId, record: Record) -> Reco
 }
 
 /// Sends the service every `armed` timer in the key store, for it to take those of accounts it
-/// has no entry for (a first arm whose message was lost), each bounded by the lookup bound. A
-/// store that does not answer leaves it to the next look. `false` once the service loop has
-/// ended.
-async fn reconcile(state: &AppState) -> bool {
+/// has no entry for (a first arm whose message was lost), each step bounded by the lookup bound.
+/// A store or a service that does not answer leaves it to the next look; the timer task ends
+/// only by its own checks.
+async fn reconcile(state: &AppState) {
     let Ok(Ok(live)) = tokio::time::timeout(state.config.lookup_bound, state.timers.live()).await
     else {
-        return true;
+        return;
     };
     let timers: Vec<crate::timers::Timer> = live
         .into_iter()
         .filter(|t| t.state == TimerState::Armed)
         .collect();
     if timers.is_empty() {
-        return true;
+        return;
     }
     let (reply, answer) = oneshot::channel();
     let adopted = async {
-        state
+        if state
             .commands
             .send(Command::Adopt { timers, reply })
             .await
-            .ok()?;
-        answer.await.ok()
+            .is_ok()
+        {
+            let _ = answer.await;
+        }
     };
-    !matches!(
-        tokio::time::timeout(state.config.lookup_bound, adopted).await,
-        Ok(None)
-    )
+    let _ = tokio::time::timeout(state.config.lookup_bound, adopted).await;
 }
 
 /// The timer task (plan 1zl section 7.1, "The rule", item 2). The service enforces every
@@ -3010,9 +3009,7 @@ async fn record_lapses<C: Clock + 'static>(
         }
         if records.seen >= records.reconciled {
             let at = records.seen;
-            if !reconcile(&state).await {
-                return;
-            }
+            reconcile(&state).await;
             records.reconciled = at.saturating_add(fbx_budget::TIMER_RETRY);
         }
         records.looked = records.seen;
