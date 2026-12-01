@@ -177,7 +177,7 @@ fn verifier() -> Routes {
 
 /// The custody listener's implemented protocol routes.
 pub fn custody_api(service: crate::http::ServiceHandle) -> Router {
-    custody().router.with_state(service)
+    with_state_routes(custody().router).with_state(service)
 }
 
 /// The calls [`custody_api`] routes, each `(method, path)`, listed by the build of its router.
@@ -188,7 +188,7 @@ pub fn custody_calls() -> Vec<(&'static str, &'static str)> {
 
 /// The operator listener's implemented protocol routes.
 pub fn operator_api(service: crate::http::ServiceHandle) -> Router {
-    operator().router.with_state(service)
+    with_state_routes(operator().router).with_state(service)
 }
 
 /// The calls [`operator_api`] routes, each `(method, path)`, listed by the build of its router.
@@ -199,7 +199,28 @@ pub fn operator_calls() -> Vec<(&'static str, &'static str)> {
 
 /// The verifier listener's implemented protocol routes.
 pub fn verifier_api(service: crate::http::ServiceHandle) -> Router {
-    verifier().router.with_state(service)
+    with_state_routes(verifier().router).with_state(service)
+}
+
+/// Adds `GET /v1/status` and `GET /v1/live` to an internal listener's routes, and a
+/// `Retry-After` to each 503 it answers (plan 1zg section 5.4).
+fn with_state_routes(
+    router: Router<crate::http::ServiceHandle>,
+) -> Router<crate::http::ServiceHandle> {
+    router
+        .route("/v1/status", axum::routing::get(status))
+        .route("/v1/live", axum::routing::get(live))
+        .layer(axum::middleware::from_fn(
+            crate::unavailable::retry_after_on_503,
+        ))
+}
+
+async fn status(State(service): State<crate::http::ServiceHandle>) -> axum::response::Response {
+    service.status()
+}
+
+async fn live(State(service): State<crate::http::ServiceHandle>) -> axum::response::Response {
+    service.live()
 }
 
 /// The calls [`verifier_api`] routes, each `(method, path)`, listed by the build of its router.
@@ -731,8 +752,8 @@ async fn reference_price(
             axum::Json(crate::internal_protocol::reference_price_answer(price, age)),
         ),
         Ok(None) => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            axum::Json(json!({"code": "price"})),
+            crate::unavailable::Unavailable::STATUS,
+            axum::Json(crate::unavailable::Unavailable::Price.body()),
         ),
         Err(error) => failed(&error),
     }

@@ -34,12 +34,35 @@ pub const SAMPLE_EVERY: Duration = ms(60_000);
 pub const SNAPSHOT_EVERY: Duration = ms(3_600_000);
 /// How long after a failed snapshot the writer tries again (spec 1 Records 6).
 pub const SNAPSHOT_RETRY: Duration = ms(60_000);
+/// How far apart the background archive walk runs: after every start, then at each 00:00 UTC,
+/// with the midnight snapshot (plan 1j section 4.2).
+pub const ARCHIVE_WALK_EVERY: Duration = ms(86_400_000);
+/// How long after a walk that failed short of a breach (a database or bucket error) it tries
+/// again (plan 1j section 4.2).
+pub const ARCHIVE_WALK_RETRY: Duration = ms(60_000);
+/// From the server's start to its first `/v1/markets` 200, after any uptime.
+///
+/// It holds the lease wait, the clock wait, the archive probe, the snapshot and up to an hour
+/// of replay (plan 1j owner decision 2, approved 2026-11-28).
+pub const START_BOUND: Duration = ms(60_000);
 /// The server loop's step.
 pub const TICK: Duration = ms(50);
 /// A server loop step that has not ended after this is wedged.
 pub const WEDGED: Duration = ms(5_000);
 /// How long a request waits for its answer to be archived (spec 1 rule 15).
 pub const ANSWER_WAIT: Duration = ms(6_000);
+/// The wait a 503 asks for while this process does not serve for a moment (plan 1zg 5.4).
+///
+/// Its writer stopped or lost the lease (another takes it over), missed times are being
+/// journaled, an account is being opened, or a part it needs did not answer; also Caddy's for an
+/// exchange that did not answer, and the page's longest status poll.
+pub const RETRY_AFTER: Duration = ms(2_000);
+/// The wait a 503 asks for in a records outage or a clock fault: the outage's own threshold
+/// (plan 1zg section 5.4).
+pub const RETRY_AFTER_OUTAGE: Duration = RECORDS_OUTAGE;
+/// The wait a 503 asks for while an operator holds a rail paused: the page's longest backoff
+/// (plan 1zg section 5.4).
+pub const RETRY_AFTER_HELD: Duration = ms(60_000);
 /// How long a key creation waits for delivery (spec 1k section 3).
 pub const KEY_DELIVERY_WAIT: Duration = ms(6_000);
 /// The most missed scheduled times one step journals.

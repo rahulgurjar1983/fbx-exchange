@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 
 use crate::http::MonoClock;
 use crate::sign_in::{self, Login, Refusal, Tables, Ticket};
+use crate::unavailable::Unavailable;
 
 const FLOWS: [&str; 3] = ["registration", "login", "verification"];
 const BODY_LIMIT: usize = 65_536;
@@ -122,6 +123,12 @@ pub trait Holdings: Send + Sync + std::fmt::Debug {
     /// The monotonic time of the clock the service runs on, which the limits before sign-in
     /// read.
     fn monotonic(&self) -> std::time::Duration;
+
+    /// Whether this process still holds its lease; without it the proxy answers only 503
+    /// `stopped` (plan 1zg rule 3).
+    fn leased(&self) -> bool {
+        true
+    }
 }
 
 pub use crate::sign_in::Limits;
@@ -343,11 +350,7 @@ fn halt(status: StatusCode, code: &'static str, message: &str) -> Halt {
 }
 
 fn unavailable() -> Halt {
-    halt(
-        StatusCode::SERVICE_UNAVAILABLE,
-        "unavailable",
-        "the identity service did not answer",
-    )
+    Halt::new(Unavailable::Unavailable.answer("the identity service did not answer"))
 }
 
 fn not_found() -> Halt {
@@ -449,7 +452,16 @@ fn is_uuid(id: &str) -> bool {
         })
 }
 
+/// Kratos's answer to the client. A 502, 503 or 504 from Kratos becomes the typed 503
+/// `unavailable` with its `Retry-After`, outcome unknown: the identity service may have acted
+/// (plan 1zg section 5.4).
 fn relay(status: StatusCode, headers: &HeaderMap, body: Bytes) -> Response {
+    if status == Unavailable::STATUS
+        || status == StatusCode::BAD_GATEWAY
+        || status == StatusCode::GATEWAY_TIMEOUT
+    {
+        return Unavailable::Unavailable.answer("the identity service did not answer");
+    }
     let mut r = (status, body).into_response();
     for name in ANSWER_HEADERS {
         for v in headers.get_all(&name) {
@@ -917,6 +929,13 @@ impl Inner {
 }
 
 async fn proxy(State(inner): State<Arc<Inner>>, request: axum::extract::Request) -> Response {
+    if !inner.holdings.leased() {
+        let mut answer = Unavailable::Stopped.answer("the writer has stopped");
+        answer
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        return answer;
+    }
     let (parts, body) = request.into_parts();
     let peer = parts
         .extensions

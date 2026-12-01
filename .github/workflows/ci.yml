@@ -19,7 +19,7 @@ defaults:
 jobs:
   check:
     runs-on: [self-hosted, dl380]
-    timeout-minutes: 90
+    timeout-minutes: 120
     env:
       MINIO_RELEASE: RELEASE.2025-10-15T17-29-55Z
       MINIO_COMMIT: 9e49d5e7a648f00e26f2246f4dc28e6b07f8c84a
@@ -208,6 +208,8 @@ jobs:
         run: check/docker_smoke.sh
       - name: Kratos in the local stack (spec 1 part 2, identity items 2 and 7, and the private ports of item 3)
         run: python3 -I check/kratos_flows.py
+      - name: Caddy's typed answers for an exchange that is down, with the pinned Caddy binary (plan 1zg slice 1, C7)
+        run: python3 -I check/caddy_errors.py
       - name: the web page in a real browser (spec 1h, phase 1)
         run: python3 -I check/page_e2e.py
       - name: the pilot's identity resets and smoke cleanup on a disposable local stack, two runs at once (spec 1x slice 7, plan 1zh)

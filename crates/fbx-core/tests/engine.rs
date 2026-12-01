@@ -599,6 +599,52 @@ fn the_faucet_pays_once_per_day() {
 }
 
 #[test]
+fn a_claim_paying_usdt_alone_credits_usdt_and_uses_the_day_and_an_overflow_changes_nothing() {
+    let mut w = Writer::new();
+    let c = AccountId::new(3);
+    let at = w.at();
+    w.engine.open_account(c, at).expect("open");
+    w.engine
+        .faucet_paying(c, 0, 0, USDT_FAUCET_MICROS)
+        .expect("a USDT-only claim");
+    assert_eq!(
+        w.engine.funds(c),
+        Funds {
+            usdt_available: USDT_FAUCET_MICROS,
+            ..Funds::default()
+        }
+    );
+    assert_eq!(
+        w.engine.faucet_paying(c, 0, 0, USDT_FAUCET_MICROS),
+        Err(Reject::FaucetUsed),
+        "a claim of one asset uses the day"
+    );
+    let d = AccountId::new(4);
+    let at = w.at();
+    w.engine.open_account(d, at).expect("open");
+    w.engine
+        .credit_btc(d, u128::MAX)
+        .expect("a full BTC balance");
+    assert_eq!(
+        w.engine
+            .faucet_paying(d, 0, BTC_FAUCET_SATS, USDT_FAUCET_MICROS),
+        Err(Reject::Funds),
+        "the BTC credit would overflow"
+    );
+    assert_eq!(
+        w.engine.funds(d),
+        Funds {
+            btc_available: u128::MAX,
+            ..Funds::default()
+        },
+        "neither asset was credited"
+    );
+    w.engine
+        .faucet_paying(d, 0, 0, USDT_FAUCET_MICROS)
+        .expect("the failed claim did not use the day");
+}
+
+#[test]
 fn a_tied_lot_moves_its_winner_to_the_back_of_the_rotation() {
     let mut w = Writer::new();
     let c = AccountId::new(3);
@@ -1535,4 +1581,78 @@ fn a_modify_of_an_order_a_fill_changed_is_changed_by_fill_before_any_limit() {
     assert_eq!(answer.reply, Reply::Queued { order: buy });
     let (_, queued) = w.clear();
     assert_eq!(queued, vec![(at, Reply::Rejected(Reject::ChangedByFill))]);
+}
+
+#[test]
+fn the_collars_accepted_prices_are_the_engines_own_edges() {
+    let mut client = 1_000;
+    for basis_points in [1_000, 333, 1, 10_000, 15_000] {
+        let collar = fbx_core::Collar::from_basis_points(basis_points);
+        let mut w = Writer::with(EngineConfig {
+            collar,
+            ..EngineConfig::spec1()
+        });
+        for reference in [10_000_000, 5_946_003, 7, 1] {
+            let mut verdict = |side: Side, price: u64| {
+                client += 1;
+                let at = w.at();
+                w.engine
+                    .place(
+                        Place {
+                            account: if side == Side::Buy { A } else { B },
+                            client_id: client,
+                            side,
+                            price: Price::new(price),
+                            lots: Lots::new(1),
+                            tif: TimeInForce::ImmediateOrCancel,
+                        },
+                        at,
+                        Some(Price::new(reference)),
+                    )
+                    .reply
+            };
+            let edges = collar.accepted(Price::new(reference));
+            let case = format!("a {basis_points} bp collar at {reference} ticks: {edges:?}");
+            if let Some((buy_max, sell_min)) = edges {
+                assert!(
+                    matches!(verdict(Side::Buy, buy_max.ticks()), Reply::Accepted { .. }),
+                    "{case}: a buy at the edge"
+                );
+                assert_eq!(
+                    verdict(Side::Buy, buy_max.ticks() + 1),
+                    Reply::Rejected(Reject::Collar),
+                    "{case}: a buy a tick over"
+                );
+                assert!(
+                    matches!(
+                        verdict(Side::Sell, sell_min.ticks().max(1)),
+                        Reply::Accepted { .. }
+                    ),
+                    "{case}: a sell at the edge"
+                );
+                if sell_min.ticks() > 1 {
+                    assert_eq!(
+                        verdict(Side::Sell, sell_min.ticks() - 1),
+                        Reply::Rejected(Reject::Collar),
+                        "{case}: a sell a tick under"
+                    );
+                }
+            } else {
+                assert!(
+                    basis_points > 10_000,
+                    "{case}: no edges for a collar of at most 100%"
+                );
+                assert_eq!(
+                    verdict(Side::Sell, 1),
+                    Reply::Rejected(Reject::Collar),
+                    "{case}: the engine refuses every sell"
+                );
+                assert_eq!(
+                    verdict(Side::Sell, reference),
+                    Reply::Rejected(Reject::Collar),
+                    "{case}: even at the reference"
+                );
+            }
+        }
+    }
 }

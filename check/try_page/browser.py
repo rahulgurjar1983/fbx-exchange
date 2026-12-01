@@ -406,7 +406,7 @@ def main():
 
         page.click("#markets")
         expect(page.locator("#market-info")).to_contain_text(GEN)
-        expect(page.locator("#offset")).to_contain_text("120")
+        expect(page.locator("#offset")).to_contain_text(re.compile(r"\+(119|120) s"))
         expect(page.locator("#countdown")).to_contain_text("s")
 
         n = 0

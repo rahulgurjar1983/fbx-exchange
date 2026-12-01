@@ -22,6 +22,11 @@
 //!   `RECORD_RETENTION` (2555 days); any other value stops the start before anything connects.
 //!   Elsewhere each one is locked for these days after the later of its last record and the put
 //!   (spec 1n, "Retention per phase").
+//! - `FBX_ARCHIVE_EXPIRY_DAYS`, the days after which the bucket's lifecycle expires an object
+//!   (certification: `test_expiry_days` in `deploy/aws/terraform/pilot/stack.tf`; the local stacks
+//!   pass 2). A segment missing past them, counted to the next 00:00 UTC, is expired, not a
+//!   breach (plan 1j section 4.2). Every phase but production needs it, and production refuses
+//!   it, both before anything connects; in production every missing segment is a breach.
 //! - `FBX_LISTEN`: the address to serve on. It must be a loopback address: the API is plain
 //!   HTTP and a front on the same machine terminates TLS (spec 1 part 2, Transport). Serve
 //!   mode prints one `listening <SETTING> <address>` line per listener once every bind has
@@ -74,6 +79,13 @@
 //! process exits with an error so that its supervisor starts it again, and so does it when the
 //! chrony or feed follower stops or the key store's or API journal's connection is lost, naming it.
 //!
+//! The start reads only the archive's last two segments (plan 1j section 4.1). Once it serves,
+//! the background archive walk compares the older segments with the bucket on a read-only
+//! journal connection of its own, after every start and at each 00:00 UTC, and prints
+//! `archive walk: <n> checked, <e> expired, done in <ms> ms` to stderr. A breach it finds is
+//! recorded under the lease, the writer stops, the process exits naming the key, and every
+//! later start refuses on it.
+//!
 //! `fbx-exchange check-feed` fetches the reference feed once, from `FBX_FEED_URL` and
 //! `FBX_FEED_CA` as above, and prints the mid in ticks and the feed's time. It exits 2 when the
 //! quote fails spec 1 rule 3's age checks on this host's system clock, 3 when the book gives no
@@ -116,7 +128,7 @@ use fbx_api::keys::{Fence, Keys, MasterKey, Scope};
 use fbx_api::launch_terms;
 #[cfg(test)]
 use fbx_api::retention::{PRODUCTION_RETENTION_DAYS, RetentionRefused};
-use fbx_api::retention::{Retention, environment_named, retention_for};
+use fbx_api::retention::{Retention, archive_expiry_for, environment_named, retention_for};
 use fbx_api::signing::hex;
 use fbx_api::{
     BackupSource, COINBASE_BOOK, ChronyError, Clock, ClockHealth, Coinbase, FeedError, FixedFeed,
@@ -178,6 +190,7 @@ struct Settings {
     master: MasterKey,
     bucket: String,
     retention: Retention,
+    archive_expiry: Option<Duration>,
     faucet: bool,
     make_keys: bool,
     listen: SocketAddr,
@@ -438,7 +451,12 @@ fn listener_settings(public: SocketAddr) -> Result<ListenerSettings, String> {
     Ok(ListenerSettings { roles, tls })
 }
 
+fn report_line(line: &str) {
+    eprintln!("{line}");
+}
+
 impl Settings {
+    #[expect(clippy::too_many_lines, reason = "one statement for each setting")]
     fn from_env() -> Result<Self, String> {
         let journal_url = required("FBX_JOURNAL_URL")?;
         let keys_url = required("FBX_KEYS_URL")?;
@@ -455,6 +473,9 @@ impl Settings {
         let environment = environment()?;
         let production = environment == "production";
         let retention = retention(&environment)?;
+        let archive_expiry =
+            archive_expiry_for(&environment, setting("FBX_ARCHIVE_EXPIRY_DAYS")?.as_deref())
+                .map_err(|e| e.to_string())?;
         let listen = required("FBX_LISTEN")?;
         let public: SocketAddr = listen
             .parse()
@@ -473,6 +494,7 @@ impl Settings {
             master,
             bucket: required("FBX_BUCKET")?,
             retention,
+            archive_expiry,
             faucet: !production,
             make_keys: !production,
             listen: public,
@@ -1156,9 +1178,13 @@ async fn archive_store(s: &Settings) -> Result<SegmentStore, String> {
     } else {
         s3_client(s.path_style, s.lease).await
     };
-    Ok(SegmentStore::new(s3, &s.bucket)
+    let store = SegmentStore::new(s3, &s.bucket)
         .with_body_limit(bucket_attempt(s.lease))
-        .with_retention(s.retention.record))
+        .with_retention(s.retention.record);
+    Ok(match s.archive_expiry {
+        Some(expiry) => store.with_expiry(expiry),
+        None => store,
+    })
 }
 
 fn pilot_identity(
@@ -1354,6 +1380,7 @@ async fn run() -> Result<ExitCode, String> {
         "the feed follower stopped".to_owned()
     });
     let store = archive_store(&s).await?;
+    let walk_store = store.clone();
     wait_for_trusted_clock(&clock).await;
     let mut addresses = vec![("FBX_LISTEN", s.listen, None)];
     for (role, tls) in s.listeners.roles.iter().zip(&s.listeners.tls) {
@@ -1394,6 +1421,7 @@ async fn run() -> Result<ExitCode, String> {
         epoch,
     ))
     .await?;
+    let walk_clock = Arc::clone(&clock);
     let app = App::start(
         writer,
         clock,
@@ -1407,10 +1435,31 @@ async fn run() -> Result<ExitCode, String> {
         },
     )
     .await?;
+    let walk =
+        held_for_test(app.archive_walk(s.journal_url.clone(), walk_store, walk_clock, report_line));
     let kratos = s.kratos.map(|(kratos, _)| (kratos, s.registration_invites));
-    serve(kratos, s.listeners, listeners, app, watched)
+    serve(kratos, s.listeners, listeners, app, watched, walk)
         .await
         .map(|()| ExitCode::SUCCESS)
+}
+
+/// The archive walk, held first at the `archive_walk` test stop point.
+#[cfg(feature = "test-util")]
+fn held_for_test(
+    walk: impl Future<Output = String> + Send + 'static,
+) -> impl Future<Output = String> + Send + 'static {
+    Box::pin(async move {
+        if let Err(e) = pause_for_test("archive_walk").await {
+            return e;
+        }
+        walk.await
+    })
+}
+
+/// The archive walk as it is: no test stop point outside `test-util` builds.
+#[cfg(not(feature = "test-util"))]
+const fn held_for_test<W>(walk: W) -> W {
+    walk
 }
 
 /// Waits at `point` when `FBX_TEST_PAUSE` is `<point>:<fifo>`: the binary opens the FIFO to read,
@@ -1448,6 +1497,7 @@ async fn serve(
     listeners: Vec<listeners::Bound>,
     app: App,
     mut watched: tokio::task::JoinSet<String>,
+    walk: impl Future<Output = String> + Send + 'static,
 ) -> Result<(), String> {
     let mut public = app.router();
     if let Some((kratos, invites)) = kratos {
@@ -1464,6 +1514,7 @@ async fn serve(
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(|e| format!("shutdown signal: {e}"))?;
     listeners::serve(listeners, routers, async {
+        watched.spawn(async move { format!("the archive walk ended: {}", walk.await) });
         tokio::select! {
             result = tokio::signal::ctrl_c() => match result {
                 Ok(()) => app.shutdown().await,

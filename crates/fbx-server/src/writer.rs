@@ -5,12 +5,15 @@ use std::time::Duration;
 use fbx_budget::{Op, Threshold};
 use fbx_core::engine::{Answer, Engine, Place};
 use fbx_core::{AccountId, Lots, OrderId, Price};
-use fbx_io::{Archiver, JournalDb, Published, SegmentDefinitions, SegmentStore, Stopped};
+use fbx_io::{
+    Archiver, Breach, JournalDb, Published, SegmentDefinitions, SegmentStore, Stopped, WalkMark,
+    WalkPage,
+};
 use fbx_journal::{
     Asset, Block, Body, BroadcastResult, Chain, Checkpoint, Custody, CustodyEvent, Feed,
     Generation, Identity, MAX_JSON_INT, MarketLimits, OperatorKey, PilotEvent, PilotKind, Position,
-    ProofAttempt, RULE_VERSION_2, Record, RecordFormat, RecordHash, SNAPSHOT_FORMAT_2, Segment,
-    SkipReason, UtcMicros,
+    ProofAttempt, RULE_VERSION_2, Record, RecordFormat, RecordHash, RecordedOutcome,
+    SNAPSHOT_FORMAT_2, Segment, SegmentKey, SkipReason, UtcMicros,
 };
 
 use crate::book::{Book, Confirmed, Final, Resume, Settled, Tx};
@@ -459,7 +462,7 @@ impl Writer {
             _ => chain,
         };
         db.renew().await?;
-        let archiver = Archiver::reconcile(&mut db, &store).await?;
+        let archiver = Archiver::reconcile(&mut db, &store, now).await?;
         let mut writer = Self {
             db,
             store,
@@ -619,11 +622,20 @@ impl Writer {
                 .archiver
                 .step_until(&mut self.db, &self.store, &mut stops, &mut acked)
                 .await;
-            if let Err(e) = &result
-                && (e.is_fenced() || e.is_integrity_breach())
-            {
-                let _ = self.stop.latch();
-            }
+            let result = match result {
+                Err(e) if e.is_fenced() => {
+                    let _ = self.stop.latch();
+                    Err(e)
+                }
+                Err(e) if e.is_integrity_breach() => {
+                    let _ = self.stop.latch();
+                    match self.note_archive_breach(e.to_string()).await {
+                        Ok(()) => Err(e),
+                        Err(why) => Err(e.not_recorded(why)),
+                    }
+                }
+                other => other,
+            };
             let Some(stopped) = result? else { break };
             self.pending = Some(stopped);
             self.confirm(stopped).await?;
@@ -632,6 +644,82 @@ impl Writer {
         self.renew_now().await?;
         self.stop.unlatch(latch);
         Ok(self.archiver.acknowledged())
+    }
+
+    /// Records one page of the background archive walk under the lease (plan 1j section 4.2):
+    /// how far the walk has compared the bucket with the rows, and any breach it found there. A
+    /// page with a breach is recorded first; then the writer stops, so it trades no more, and
+    /// every later start refuses on the recorded breach.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`WriterError::is_integrity_breach`] on a page with a breach, recorded or not
+    /// (the error then says it could not be recorded, and why), and with
+    /// [`WriterError::is_fenced`] on a lost lease; each of them stops the writer. A database
+    /// error recording a clean page fails the call but leaves the writer trading, so the walk
+    /// tries the page again.
+    pub async fn note_walk(&mut self, page: &WalkPage) -> Result<(), WriterError> {
+        self.running()?;
+        let latch = self.stop.latch();
+        let noted = self.record_walk(page).await;
+        match (&page.breach, noted) {
+            (Some(breach), Ok(())) => Err(breach.to_error().into()),
+            (Some(breach), Err(e)) => Err(breach.to_error().not_recorded(e).into()),
+            (None, Err(e)) if e.is_fenced() => Err(e),
+            (None, noted) => {
+                self.stop.unlatch(latch);
+                noted
+            }
+        }
+    }
+
+    async fn record_walk(&mut self, page: &WalkPage) -> Result<(), WriterError> {
+        check(&mut self.db, Threshold::Unit).await?;
+        self.db
+            .note_walk(&WalkMark {
+                through: page.through,
+                breach: page.breach.clone(),
+            })
+            .await?;
+        Ok(())
+    }
+
+    async fn note_archive_breach(&mut self, why: String) -> Result<(), String> {
+        let first = self
+            .archiver
+            .acknowledged()
+            .map_or(Some(1), |c| c.position.seq().checked_add(1))
+            .ok_or("the breached segment's first record is past the last sequence")?;
+        check(&mut self.db, Threshold::Unit)
+            .await
+            .map_err(|e| format!("the lease check: {e}"))?;
+        let (generation, _) = self
+            .db
+            .segment_row(first)
+            .await
+            .map_err(|e| format!("reading segment {first}'s row: {e}"))?
+            .ok_or_else(|| format!("no segment is defined at {first}"))?;
+        check(&mut self.db, Threshold::Unit)
+            .await
+            .map_err(|e| format!("the lease check: {e}"))?;
+        let mark = self
+            .db
+            .walk_mark()
+            .await
+            .map_err(|e| format!("reading the walk mark: {e}"))?;
+        check(&mut self.db, Threshold::Unit)
+            .await
+            .map_err(|e| format!("the lease check: {e}"))?;
+        self.db
+            .note_walk(&WalkMark {
+                through: mark.through,
+                breach: Some(Breach {
+                    key: SegmentKey::new(generation, first),
+                    why,
+                }),
+            })
+            .await
+            .map_err(|e| format!("writing the breach row: {e}"))
     }
 
     /// Sets where confirmations get their trusted readings (record format 2, section 2): the
@@ -867,6 +955,51 @@ impl Writer {
             .db
             .segment_definitions(generation, after, through, limit)
             .await?)
+    }
+
+    /// The clears inside spec 1 rule 3's window, oldest first, each with its outcome record's
+    /// position and time (plan 1zj section 4.1): the outcome records read from the journal's
+    /// tail, newest first, down to the newest clear `public` accepts, or to the first outcome
+    /// [`fbx_budget::LAST_CLEAR_AGE`] or more older than the newest outcome, which rule 3 never
+    /// uses once the clock is past the newest outcome. Each read is one bounded statement after a
+    /// lease check, so it makes at most the outcomes in the window plus one: 1,201 at the fastest
+    /// seal interval, [`fbx_budget::MIN_SEAL_INTERVAL`], however long the journal is.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error; losing the lease stops the writer.
+    pub async fn recent_clears(
+        &mut self,
+        public: impl Fn(Position) -> bool,
+    ) -> Result<Vec<(Position, (Price, UtcMicros))>, WriterError> {
+        self.running()?;
+        let mut clears = Vec::new();
+        let mut through = self.head().seq();
+        let mut newest = None;
+        while through > 0 {
+            self.check_at(Threshold::Unit).await?;
+            let Some(record) = self.db.newest_of_kind("outcome", 0, through).await? else {
+                break;
+            };
+            let newest = *newest.get_or_insert(record.time);
+            let age = Duration::from_micros(newest.get().saturating_sub(record.time.get()));
+            if age >= fbx_budget::LAST_CLEAR_AGE {
+                break;
+            }
+            if let Body::Outcome {
+                outcome: RecordedOutcome::Clear { price, .. },
+                ..
+            } = record.body
+            {
+                clears.push((record.position, (price, record.time)));
+                if public(record.position) {
+                    break;
+                }
+            }
+            through = record.position.seq().saturating_sub(1);
+        }
+        clears.reverse();
+        Ok(clears)
     }
 
     /// The outcomes made public by their segment's confirmation, after `after` (a confirmation's
