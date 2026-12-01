@@ -1110,16 +1110,14 @@ def password_change(run):
         expect(status_line(page)).to_have_text(PASSWORD_CHANGED_BUT + reason)
         heading(page, screen)
         page.unroute(route_pattern)
-        if screen == "Change password" and password_fields(page) != ["", ""]:
-            fail("after a password change the typed passwords stay in the form")
         if len(settings_posts(run, start)) != 1:
             fail("a password change was not sent exactly once")
         return changed
 
     unavailable = {"status": 503, "headers": {"Cache-Control": "no-store"}, "json": {"code": "unavailable", "message": "the exchange is not answering"}}
-    changed_but(MARKETS, lambda route: route.fulfill(**unavailable), "the exchange is not answering; try again shortly", "Change password")
-    write(page, page.get_by_role("button", name="Back to trading"))
+    changed_but(MARKETS, lambda route: route.fulfill(**unavailable), "the exchange is restarting; you stay signed in", "Temporarily unavailable")
     heading(page, "Trading")
+    expect(status_line(page)).to_have_text(PASSWORD_DONE)
     open_password_change(page)
     changed_but(KEYS, lambda route: route.abort(), "the keys could not be read; refresh to try again", "Trading")
     open_password_change(page)
@@ -1127,7 +1125,7 @@ def password_change(run):
                       "your session ended; sign in again", "Sign in")
     page.reload()
     heading(page, "Trading")
-    passed("password_change_that_cannot_reopen_trading_says_both_facts: when /v1/markets answers 503, the keys read fails or a session read answers 401 right after the change, the status says the password is changed and what failed, on the screen that failure leaves (Change password, Trading, Sign in), never the success line alone")
+    passed("password_change_that_cannot_reopen_trading_says_both_facts: when /v1/markets answers 503, the keys read fails or a session read answers 401 right after the change, the status says the password is changed and what failed, on the screen that failure leaves (Temporarily unavailable, Trading, Sign in), never the success line alone; after the 503 the page reopens Trading by itself with the success words")
     if page.request.get("/v1/session").status != 200:
         fail("the session that changed the password no longer reads /v1/session")
     status, answer = signed(key, "GET", "/v1/balance")
