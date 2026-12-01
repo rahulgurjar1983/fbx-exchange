@@ -552,7 +552,7 @@ def w10_needs_the_custody_alarms(rig):
     kept = tfvars.read_text()
     try:
         tfvars.write_text("wallet_birth_height = 7\ncustody_service = false\n")
-        rc, out, err = rig.run("cert8", "W10", COMMIT, DIGEST)
+        rc, out, err = rig.run("cert12", "W10", COMMIT, DIGEST)
         log = rig.log()
         if rc == 0 or "does not set custody_service = true" not in err:
             problems.append(f"W10 with custody_service = false exited {rc}, not refused for the missing alarms: {(out + err)[-400:]}")
@@ -560,7 +560,7 @@ def w10_needs_the_custody_alarms(rig):
             problems.append(f"W10 with custody_service = false ran the play or an apply: {log[-400:]}")
         tfvars.write_text(kept)
         (rig.fake / "alarms").write_text("\t".join(CUSTODY_ALARMS[:2]) + "\n")
-        rc, out, err = rig.run("cert8", "W10", COMMIT, DIGEST)
+        rc, out, err = rig.run("cert12", "W10", COMMIT, DIGEST)
         log = rig.log().splitlines()
         if rc == 0 or "fbx-pilot-cert-unlock" not in err:
             problems.append(f"W10 with the unlock alarm absent after its apply exited {rc}, not refused: {(out + err)[-400:]}")
@@ -570,12 +570,12 @@ def w10_needs_the_custody_alarms(rig):
             problems.append(f"W10 ran {calls}, not the custody play, then tf.sh plan and apply")
         (rig.fake / "alarms").write_text("\t".join(CUSTODY_ALARMS) + "\n")
         (rig.fake / "plan-rc").write_text("0\n")
-        rc, out, err = rig.run("cert8", "W10", COMMIT, DIGEST)
+        rc, out, err = rig.run("cert12", "W10", COMMIT, DIGEST)
         log = rig.log()
         if rc != 0 or "tf.sh plan -detailed-exitcode" not in log or "tf.sh apply" in log:
             problems.append(f"a W10 rerun with nothing to change exited {rc} or applied: {(out + err)[-400:]} {log[-300:]}")
         (rig.fake / "plan-rc").write_text("1\n")
-        rc, out, err = rig.run("cert8", "W10", COMMIT, DIGEST)
+        rc, out, err = rig.run("cert12", "W10", COMMIT, DIGEST)
         if rc == 0 or "tf.sh apply" in rig.log():
             problems.append(f"a W10 whose plan failed exited {rc} or applied")
     finally:
