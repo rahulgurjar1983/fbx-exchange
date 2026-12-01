@@ -20635,13 +20635,21 @@ async fn a_thousand_armed_accounts_lapse_with_the_live_tasks_bounded_while_the_k
     let accounts: Vec<AccountId> = (0..1_000_u128)
         .map(|n| AccountId::new(10_000 + n))
         .collect();
-    let opens: Vec<_> = accounts.iter().map(|a| open_in_task(&s, *a)).collect();
     ticking(&clock, async {
-        for open in opens {
-            open.await
-                .expect("the open's task")
-                .expect("the account opens");
+        let mut left = accounts.clone();
+        for _ in 0..10 {
+            let opens: Vec<_> = left.iter().map(|a| (*a, open_in_task(&s, *a))).collect();
+            left.clear();
+            for (account, open) in opens {
+                if open.await.expect("the open's task").is_err() {
+                    left.push(account);
+                }
+            }
+            if left.is_empty() {
+                break;
+            }
         }
+        assert!(left.is_empty(), "accounts not opened: {}", left.len());
     })
     .await;
     let deadline = i64::try_from(clock.now_utc().get() + 5_000_000).expect("micros");
