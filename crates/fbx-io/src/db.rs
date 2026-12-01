@@ -161,6 +161,29 @@ pub async fn install(admin: &mut Client, role: &str, password: &str) -> Result<(
     Ok(())
 }
 
+/// A writer's transaction left open by [`JournalDb::renewal_held_for_test`].
+#[cfg(feature = "test-util")]
+pub struct HeldForTest<'a>(tokio_postgres::Transaction<'a>);
+
+#[cfg(feature = "test-util")]
+impl std::fmt::Debug for HeldForTest<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HeldForTest")
+    }
+}
+
+#[cfg(feature = "test-util")]
+impl HeldForTest<'_> {
+    /// Commits the held transaction.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the commit is refused or the session was ended.
+    pub async fn commit(self) -> Result<(), IoError> {
+        self.0.commit().await.map_err(IoError::from_database)
+    }
+}
+
 /// The journal's database, held by one writer under a lease with an epoch (spec 1 Records 3).
 ///
 /// Every write goes through a database function that first reads the lease row `FOR SHARE`
@@ -208,6 +231,54 @@ impl JournalDb {
         ttl: Duration,
         bounds: JournalBounds,
     ) -> Result<Self, IoError> {
+        Self::connect_after(url, holder, ttl, bounds, async { Ok(()) })
+            .await
+            .map(|(db, _)| db)
+    }
+
+    /// [`JournalDb::connect`], also answering the moment just before the statement that took
+    /// the lease was sent: the lease cannot have been acquired earlier, so a bound measured from
+    /// it never overstates the time left (plan 1zg section 5.1).
+    ///
+    /// # Errors
+    ///
+    /// As [`JournalDb::connect`].
+    pub async fn connect_asked(
+        url: &str,
+        holder: &str,
+        ttl: Duration,
+    ) -> Result<(Self, Instant), IoError> {
+        Self::connect_after(url, holder, ttl, JournalBounds::PRODUCTION, async {
+            Ok(())
+        })
+        .await
+    }
+
+    /// [`JournalDb::connect_asked`] that waits on `acquired` once the lease is acquired and
+    /// before the session's next statement is sent, so a test can hold the connect there (plan
+    /// 1zg C2h).
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`IoError::is_unavailable`] if `acquired` fails; otherwise as
+    /// [`JournalDb::connect`].
+    #[cfg(feature = "test-util")]
+    pub async fn connect_held_for_test(
+        url: &str,
+        holder: &str,
+        ttl: Duration,
+        acquired: impl Future<Output = Result<(), String>>,
+    ) -> Result<(Self, Instant), IoError> {
+        Self::connect_after(url, holder, ttl, JournalBounds::PRODUCTION, acquired).await
+    }
+
+    async fn connect_after(
+        url: &str,
+        holder: &str,
+        ttl: Duration,
+        bounds: JournalBounds,
+        after_acquisition: impl Future<Output = Result<(), String>>,
+    ) -> Result<(Self, Instant), IoError> {
         bounds.check()?;
         let (client, connection) = tokio_postgres::connect(url, NoTls).await?;
         tokio::spawn(connection);
@@ -250,13 +321,14 @@ impl JournalDb {
             failed = end_blockers => return Err(failed),
         };
         let acquired = Instant::now();
+        after_acquisition.await.map_err(IoError::unavailable)?;
         client
             .batch_execute(&format!(
                 "SET transaction_timeout = '{}'",
                 interval(bounds.transaction)
             ))
             .await?;
-        Ok(Self {
+        let db = Self {
             client,
             epoch,
             ttl_ms,
@@ -265,7 +337,8 @@ impl JournalDb {
             trace: None,
             segment_body_max: Self::default_segment_body_max(),
             bounds,
-        })
+        };
+        Ok((db, asked))
     }
 
     /// The bounds this writer runs under.
@@ -388,6 +461,21 @@ impl JournalDb {
     #[must_use]
     pub fn ttl(&self) -> Duration {
         Duration::from_millis(u64::try_from(self.ttl_ms).unwrap_or(0))
+    }
+
+    /// Renews the lease inside a transaction it leaves open, so a test can hold this writer's
+    /// write across a takeover and commit it afterwards (plan 1zg C2).
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`IoError::is_fenced`] if the lease is lost, and on a database error.
+    #[cfg(feature = "test-util")]
+    pub async fn renewal_held_for_test(&mut self) -> Result<HeldForTest<'_>, IoError> {
+        let txn = self.client.transaction().await?;
+        txn.execute("SELECT fbx_renew($1, $2)", &[&self.epoch, &self.ttl_ms])
+            .await
+            .map_err(IoError::from_database)?;
+        Ok(HeldForTest(txn))
     }
 
     /// Extends the lease by its length from now: a check with a zero threshold.

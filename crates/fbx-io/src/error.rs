@@ -143,6 +143,28 @@ impl IoError {
         matches!(self.kind, Kind::Invalid(_))
     }
 
+    /// The database connection failed, was ended or was refused for now, so asking again may
+    /// succeed: an error with no SQLSTATE (the socket failed or closed), class 08 (connection
+    /// exception), 57P01 to 57P03 (the server shut down, crashed or is starting) or 53300 (too
+    /// many connections). Any other code, 57P04 (the database was dropped) among them, is not.
+    #[must_use]
+    pub fn is_connection(&self) -> bool {
+        use tokio_postgres::error::SqlState;
+        match &self.kind {
+            Kind::Database(e) => e.code().is_none_or(|state| {
+                state.code().starts_with("08")
+                    || [
+                        SqlState::ADMIN_SHUTDOWN,
+                        SqlState::CRASH_SHUTDOWN,
+                        SqlState::CANNOT_CONNECT_NOW,
+                        SqlState::TOO_MANY_CONNECTIONS,
+                    ]
+                    .contains(state)
+            }),
+            _ => false,
+        }
+    }
+
     /// The source cannot answer now: no defined segment, no trusted time, or a failed read.
     #[must_use]
     pub const fn is_unavailable(&self) -> bool {
@@ -153,6 +175,15 @@ impl IoError {
     #[must_use]
     pub const fn is_held(&self) -> bool {
         matches!(self.kind, Kind::Held(_))
+    }
+
+    /// The holder of the live lease, as `fbx_acquire`'s `FB001` names it (`held by <holder>`).
+    #[must_use]
+    pub fn held_by(&self) -> Option<&str> {
+        match &self.kind {
+            Kind::Held(detail) => detail.strip_prefix("held by "),
+            _ => None,
+        }
     }
 
     /// This writer's lease has expired or been taken over; it must stop (spec 1 Records 3).
