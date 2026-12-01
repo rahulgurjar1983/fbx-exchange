@@ -100,6 +100,150 @@ FORCE_IDS = """
 })();
 """
 SCRIPT = "<img src=x onerror=window.__pwned=1>"
+CSP_WATCH = """
+(() => {
+  document.addEventListener("securitypolicyviolation", (e) => window.fbxCspViolation(`${e.violatedDirective} ${e.blockedURI} ${location.pathname}`));
+})();
+"""
+TARGET_PX = 44
+NARROW_PX = (360, 320)
+WIDTHS = ((360, 740), (1280, 800))
+FOCUS_PX = "2px"
+MOTION_FAST = "0.12s"
+PRODUCT = "FbatchEx"
+ICON_PX = (16, 32, 180)
+ICON_COLOURS = ("#14171C", "#FFFFFF", "#78AEFF", "#FF9F5A")
+ICON_DRAW = """
+async ([href, sizes]) => {
+  const img = new Image();
+  img.src = href;
+  await img.decode();
+  return sizes.map((n) => {
+    const c = document.createElement("canvas");
+    c.width = n;
+    c.height = n;
+    const x = c.getContext("2d");
+    x.drawImage(img, 0, 0, n, n);
+    const d = x.getImageData(0, 0, n, n).data;
+    const seen = new Set();
+    for (let i = 0; i < d.length; i += 4) {
+      if (d[i + 3] === 255) seen.add("#" + [d[i], d[i + 1], d[i + 2]].map((v) => v.toString(16).padStart(2, "0")).join("").toUpperCase());
+    }
+    return [n, [...seen]];
+  });
+}
+"""
+TARGET_MIN_PX = 24
+CONTROLS = """
+() => [...document.querySelectorAll("button, input, select, textarea, summary, a[href]")]
+  .filter((e) => e.checkVisibility())
+  .map((e) => { const r = e.getBoundingClientRect(); return { what: `${e.tagName.toLowerCase()} ${(e.textContent || e.id || e.name || "").trim().slice(0, 40)}`, small: ["checkbox", "radio"].includes(e.type), w: r.width, h: r.height }; })
+"""
+AA = {"text": 4.5, "large text": 3.0, "border": 3.0, "focus": 3.0}
+RENDERED = """
+async ([required, focusOnly]) => {
+  await Promise.all(document.getAnimations().map((a) => a.finished.catch(() => null)));
+  const parse = (c) => {
+    const m = /^rgba?\\(([^)]+)\\)$/.exec(c);
+    if (!m) return null;
+    const p = m[1].split(/[\\s,\\/]+/).filter(Boolean).map(Number);
+    return [p[0], p[1], p[2], p.length > 3 ? p[3] : 1];
+  };
+  const over = (top, under) => [0, 1, 2].map((i) => top[i] * top[3] + under[i] * (1 - top[3])).concat([1]);
+  const lin = (v) => { v /= 255; return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; };
+  const lum = (c) => 0.2126 * lin(c[0]) + 0.7152 * lin(c[1]) + 0.0722 * lin(c[2]);
+  const ratio = (a, b) => { const [x, y] = [lum(a), lum(b)].sort((p, q) => q - p); return (x + 0.05) / (y + 0.05); };
+  const hex = (c) => "#" + c.slice(0, 3).map((v) => Math.round(v).toString(16).padStart(2, "0")).join("").toUpperCase();
+  const fields = (e) => ["INPUT", "SELECT", "TEXTAREA"].includes(e.tagName) && !["checkbox", "radio", "hidden"].includes(e.type);
+  const name = (e) => `${e.tagName.toLowerCase()}${e.id ? "#" + e.id : ""}${fields(e) ? "" : " " + JSON.stringify((e.textContent || "").trim().slice(0, 40))}`;
+  const problems = [], readings = [], exempt = [], marked = new Map(required.map((s) => [s, 0]));
+  function behind(e, where) {
+    const layers = [];
+    for (let n = e; n; n = n.parentElement) {
+      const cs = getComputedStyle(n);
+      if (cs.backgroundImage !== "none") problems.push(`${where}: ${n.tagName.toLowerCase()} has a background image the check cannot read`);
+      if (Number(cs.opacity) < 1) problems.push(`${where}: ${n.tagName.toLowerCase()} has opacity ${cs.opacity}`);
+      const c = parse(cs.backgroundColor);
+      if (!c) { problems.push(`${where}: background ${cs.backgroundColor} is not rgb`); return null; }
+      if (c[3] > 0) layers.push(c);
+      if (c[3] === 1) break;
+    }
+    if (!layers.length || layers[layers.length - 1][3] !== 1) { problems.push(`${where}: no opaque background behind it`); return null; }
+    let bg = layers.pop();
+    while (layers.length) bg = over(layers.pop(), bg);
+    return bg;
+  }
+  function read(e, kind, colour, back) {
+    const where = name(e);
+    const bg = behind(back, where);
+    const c = parse(colour);
+    if (!bg) return;
+    if (!c) { problems.push(`${where}: colour ${colour} is not rgb`); return; }
+    const fg = over(c, bg);
+    readings.push({ what: where, kind, fg: hex(fg), bg: hex(bg), ratio: ratio(fg, bg) });
+    for (const s of required) if (e.matches(s)) marked.set(s, marked.get(s) + 1);
+  }
+  if (focusOnly) {
+    const e = document.activeElement;
+    if (!e || e === document.body) return { problems: ["nothing has focus"], readings, exempt, missing: [] };
+    const cs = getComputedStyle(e);
+    if (cs.outlineStyle === "none" || parseFloat(cs.outlineWidth) === 0) problems.push(`${name(e)}: focused with no outline`);
+    else read(e, "focus", cs.outlineColor, e.parentElement);
+    return { problems, readings, exempt, missing: [] };
+  }
+  for (const e of document.body.querySelectorAll("*")) {
+    if (!e.checkVisibility({ opacityProperty: true, visibilityProperty: true })) continue;
+    if (e.closest("svg")) continue;
+    const own = [...e.childNodes].some((n) => n.nodeType === 3 && n.textContent.trim());
+    if (e.matches(":disabled") || e.closest(":disabled")) {
+      if (own || fields(e)) exempt.push(name(e));
+      continue;
+    }
+    const cs = getComputedStyle(e);
+    if (own || fields(e)) {
+      const px = parseFloat(cs.fontSize), weight = Number(cs.fontWeight);
+      read(e, px >= 24 || (px >= 18.66 && weight >= 700) ? "large text" : "text", cs.color, e);
+    }
+    if ((fields(e) || e.tagName === "BUTTON") && cs.borderTopStyle !== "none" && parseFloat(cs.borderTopWidth) > 0) {
+      read(e, "border", cs.borderTopColor, e.parentElement);
+    }
+  }
+  return { problems, readings, exempt, missing: [...marked].filter(([, n]) => n === 0).map(([s]) => s) };
+}
+"""
+MARK_FILLS = """
+() => [getComputedStyle(document.body).color, getComputedStyle(document.body).backgroundColor,
+  [...document.querySelectorAll(".wordmark rect, .wordmark path")].map((e) => getComputedStyle(e).fill),
+  [...document.querySelectorAll("input")].map((e) => [getComputedStyle(e).color, getComputedStyle(e).backgroundColor])]
+"""
+PRINT_INK = "rgb(0, 0, 0)"
+PRINT_PAPER = "rgb(255, 255, 255)"
+HEADER_CAPS_PX = (20, 24)
+LOGO_DRAW = """
+async ([href, cap, boxes, w, h]) => {
+  const img = new Image();
+  img.src = href;
+  await img.decode();
+  const s = cap / 24;
+  const c = document.createElement("canvas");
+  c.width = Math.ceil(w * s) + 1;
+  c.height = Math.ceil(h * s) + 1;
+  const x = c.getContext("2d");
+  x.drawImage(img, 0, 0, w * s, h * s);
+  const d = x.getImageData(0, 0, c.width, c.height).data;
+  return boxes.map(([x0, y0, x1, y1]) => {
+    let lo = 255, hi = 0;
+    for (let py = Math.floor(y0 * s); py < Math.ceil(y1 * s); py += 1) {
+      for (let px = Math.floor(x0 * s); px < Math.ceil(x1 * s); px += 1) {
+        const a = d[(py * c.width + px) * 4 + 3];
+        lo = Math.min(lo, a);
+        hi = Math.max(hi, a);
+      }
+    }
+    return [lo, hi];
+  });
+}
+"""
 HISTORY = re.compile(r".*/v1/history\?.*")
 
 
@@ -243,6 +387,7 @@ class Run:
         self.answers = []
         self.timeline = {}
         self.console = []
+        self.csp = []
         WATCHED[:] = [self]
 
     def sent(self, r):
@@ -265,8 +410,18 @@ class Run:
         if record is not None:
             record["error"], record["done"] = r.failure or "failed", time.monotonic()
 
-    def context(self):
-        ctx = self.browser.new_context(base_url=BASE)
+    def violated(self, report):
+        self.csp.append(report)
+
+    def close(self, ctx):
+        for page in ctx.pages:
+            page.evaluate("0")
+        ctx.close()
+
+    def context(self, **options):
+        ctx = self.browser.new_context(base_url=BASE, **options)
+        ctx.expose_function("fbxCspViolation", self.violated)
+        ctx.add_init_script(CSP_WATCH)
         ctx.add_init_script(FORCE_IDS)
         ctx.on("request", self.sent)
         ctx.on("response", self.answered)
@@ -1606,6 +1761,348 @@ def headers(run):
     passed("the page's files carry the CSP, nosniff and no-referrer headers exactly; every /v1 answer to the session and every /auth/ answer is no-store")
 
 
+def small_controls(page):
+    return [f"{c['what']} {c['w']:.0f}x{c['h']:.0f}" for c in page.evaluate(CONTROLS)
+            if min(c["w"], c["h"]) < (TARGET_MIN_PX if c["small"] else TARGET_PX)]
+
+
+def sideways(page):
+    return page.evaluate("document.documentElement.scrollWidth - window.innerWidth")
+
+
+def sizes_and_reflow(page, where):
+    found = []
+    before = page.viewport_size
+    for width, height in WIDTHS:
+        page.set_viewport_size({"width": width, "height": height})
+        found += [f"{where} at {width} px: {c}" for c in small_controls(page)]
+    for width in NARROW_PX:
+        page.set_viewport_size({"width": width, "height": WIDTHS[0][1]})
+        over = sideways(page)
+        if over > 0:
+            found.append(f"{where} at {width} px scrolls sideways by {over} px")
+    page.set_viewport_size(before)
+    return found
+
+
+def rgb(hexcolour):
+    h = hexcolour.strip().lstrip("#")
+    return "rgb(" + ", ".join(str(int(h[i:i + 2], 16)) for i in (0, 2, 4)) + ")"
+
+
+def focus_rings(page, scheme):
+    focus = page.evaluate("getComputedStyle(document.documentElement).getPropertyValue('--color-focus')")
+    if not focus.strip():
+        return [f"{scheme}: no --color-focus token"]
+    want = ("solid", FOCUS_PX, rgb(focus), FOCUS_PX)
+    found = []
+    page.locator("body").click(position={"x": 1, "y": 1})
+    for _ in range(4):
+        page.keyboard.press("Tab")
+        got = page.evaluate("""() => { const e = document.activeElement, c = getComputedStyle(e);
+          return [`${e.tagName.toLowerCase()} ${(e.textContent || e.name || "").trim()}`, c.outlineStyle, c.outlineWidth, c.outlineColor, c.outlineOffset]; }""")
+        if tuple(got[1:]) != want:
+            found.append(f"{scheme}: {got[0]} shows outline {got[1:]}, not {list(want)}")
+    return found
+
+
+def focus_ring(run):
+    problems = []
+    for scheme in ("light", "dark"):
+        ctx, page = run.context(color_scheme=scheme)
+        page.goto("/")
+        heading(page, "Sign in")
+        problems += focus_rings(page, scheme)
+        run.close(ctx)
+    if problems:
+        fail(f"V1 focus_ring_is_2px_focus_colour_with_2px_offset: {problems}")
+    passed("V1 focus_ring_is_2px_focus_colour_with_2px_offset: Tab through Sign in in light and dark; each focused control shows a 2 px solid ring in the focus token's colour, 2 px off its edge")
+
+
+def reduced_motion(run):
+    ctx, page = run.context()
+    page.goto("/")
+    heading(page, "Sign in")
+    motion = page.get_by_role("button", name="Sign in", exact=True).evaluate("(e) => getComputedStyle(e).transitionDuration")
+    run.close(ctx)
+    ctx, page = run.context(reduced_motion="reduce")
+    page.goto("/")
+    heading(page, "Sign in")
+    moving = page.evaluate("""() => [...document.querySelectorAll("*")].map((e) => [e.tagName.toLowerCase(), getComputedStyle(e).transitionDuration])
+      .filter(([, d]) => d.split(",").some((x) => x.trim() !== "0s"))""")
+    run.close(ctx)
+    if motion.split(",")[0].strip() != MOTION_FAST or moving:
+        fail(f"V3 reduced_motion_sets_every_transition_to_0s: the Sign in button's transition is {motion!r}, not {MOTION_FAST}; under reduced motion these still move: {moving[:5]}")
+    passed(f"V3 reduced_motion_sets_every_transition_to_0s: the Sign in button's transition is {MOTION_FAST} and, under reduced motion, every element's is 0s")
+
+
+def signed_out_targets(run):
+    problems = []
+    ctx, page = run.context()
+    page.goto("/")
+    heading(page, "Sign in")
+    problems += sizes_and_reflow(page, "Sign in")
+    page.get_by_role("button", name="Create an account").click()
+    heading(page, "Sign up")
+    problems += sizes_and_reflow(page, "Sign up")
+    run.close(ctx)
+    return problems
+
+
+def design_trading(run, page, problems):
+    settled(page)
+    heading(page, "Trading")
+    place(page, "buy", "95000.00", "0.0001")
+    row = open_rows(page, "95000.00")
+    expect(row).to_have_count(1)
+    problems += sizes_and_reflow(page, "Trading")
+    write(page, row.get_by_role("button", name="Cancel"))
+    expect(open_rows(page, "95000.00")).to_have_count(0)
+    if problems:
+        fail(f"V2 targets_are_at_least_44px: {problems}")
+    passed(f"V2 targets_are_at_least_44px: every visible button, field and select on Sign in, Sign up and Trading (with an open order's Cancel) is at least {TARGET_PX} px each way at 360 and 1280 px, and no screen scrolls sideways at 360 or 320 px")
+
+
+def wordmark(page, where):
+    found = []
+    mark = page.get_by_role("img", name=PRODUCT, exact=True)
+    if mark.count() != 1 or not mark.is_visible():
+        found.append(f"{where}: {mark.count()} images named {PRODUCT}, or none visible")
+    else:
+        expect(mark).to_have_accessible_name(PRODUCT)
+    if page.title() != PRODUCT:
+        found.append(f"{where}: the title is {page.title()!r}")
+    if "FBX" in page.evaluate("document.body.innerText"):
+        found.append(f"{where}: visible text says FBX")
+    return found
+
+
+def favicons(page):
+    found = []
+    links = page.evaluate("[...document.querySelectorAll('link[rel~=icon]')].map((l) => l.href)")
+    if not links:
+        found.append("the page links no icon")
+    for href in links:
+        if not href.startswith(BASE + "/"):
+            found.append(f"icon {href} is not on the page's origin")
+            continue
+        answer = page.request.get(href)
+        if answer.status != 200 or not answer.headers.get("content-type", "").startswith("image/svg+xml"):
+            found.append(f"icon {href} answered {answer.status} {answer.headers.get('content-type')}")
+            continue
+        for n, seen in page.evaluate(ICON_DRAW, [href, list(ICON_PX)]):
+            missing = [c for c in ICON_COLOURS if c not in seen]
+            if missing:
+                found.append(f"icon {href} drawn at {n} px lacks {missing}")
+    return found
+
+
+def logo_signed_out(run):
+    marks, icons = [], []
+    for scheme in ("light", "dark"):
+        ctx, page = run.context(color_scheme=scheme)
+        page.goto("/")
+        heading(page, "Sign in")
+        marks += wordmark(page, f"Sign in, {scheme}")
+        if scheme == "light":
+            icons = favicons(page)
+        page.get_by_role("button", name="Create an account").click()
+        heading(page, "Sign up")
+        marks += wordmark(page, f"Sign up, {scheme}")
+        run.close(ctx)
+    return marks, icons
+
+
+def logo_checks(page, signed_out):
+    marks, icons = signed_out
+    settled(page)
+    heading(page, "Trading")
+    marks += wordmark(page, "Trading")
+    named = [m for m in marks if "images named" in m]
+    texts = [m for m in marks if m not in named]
+    if named:
+        fail(f"L3 wordmark_accessible_name_is_FbatchEx: {named}")
+    passed("L3 wordmark_accessible_name_is_FbatchEx: Sign in and Sign up in light and dark, and Trading, show one image named FbatchEx")
+    if texts:
+        fail(f"L4 page_shows_FbatchEx_never_FBX: {texts}")
+    passed("L4 page_shows_FbatchEx_never_FBX: the title is FbatchEx and no visible text says FBX on Sign in, Sign up or Trading")
+    if icons:
+        fail(f"L5 favicon_is_served_same_origin: {icons}")
+    passed(f"L5 favicon_is_served_same_origin: every icon link answers 200 as SVG from the page's origin and, drawn at {', '.join(map(str, ICON_PX))} px, shows the tile, stem and both bar colours")
+
+
+def forced_colours(run):
+    found = []
+    for scheme in ("light", "dark"):
+        ctx, page = run.context(color_scheme=scheme, forced_colors="active")
+        page.goto("/")
+        heading(page, "Sign in")
+        text, _, fills, _ = page.evaluate(MARK_FILLS)
+        if not fills or any(f != text for f in fills):
+            found.append(f"forced colours, {scheme}: the wordmark fills {fills}, not CanvasText {text}")
+        run.close(ctx)
+    if found:
+        fail(f"FC1 wordmark_uses_canvastext_in_forced_colors: {found}")
+    passed("FC1 wordmark_uses_canvastext_in_forced_colors: with forced colours in light and dark, every part of the wordmark fills with the text's CanvasText")
+
+
+def print_styles(run):
+    ctx, page = run.context(color_scheme="dark")
+    page.goto("/")
+    heading(page, "Sign in")
+    page.emulate_media(media="print")
+    text, paper, fills, fields = page.evaluate(MARK_FILLS)
+    run.close(ctx)
+    wrong = [] if fills and set(fills) == {PRINT_INK} else [f"wordmark fills {fills}"]
+    if text != PRINT_INK or paper != PRINT_PAPER:
+        wrong.append(f"body {text} on {paper}")
+    wrong += [f"field {c} on {b}" for c, b in fields if c != PRINT_INK or b != PRINT_PAPER]
+    if wrong:
+        fail(f"PR1 print_keeps_the_wordmark_and_text_dark: printing the dark scheme gives {wrong}")
+    passed("PR1 print_keeps_the_wordmark_and_text_dark: printing the dark scheme draws the wordmark, the text and every field in black on white")
+
+
+def logo_at_header_size(run):
+    ctx, page = run.context()
+    page.goto("/")
+    heading(page, "Sign in")
+    svg = page.request.get("/logo.svg").text()
+    rects = [tuple(float(v) for v in m) for m in re.findall(r'<rect x="([0-9.]+)" y="([0-9.]+)" width="([0-9.]+)" height="([0-9.]+)"', svg)]
+    paths = re.findall(r' d="([^"]+)"', svg)
+    hole = re.findall(r"M[^M]*", paths[-1])[1:] if len(paths) >= 2 else []
+    found = []
+    if len(rects) < 3 or len(hole) != 1:
+        found.append("logo.svg has no F of three parts or no cut-out in its last path")
+    else:
+        (sx, sy, sw, sh), (ux, uy, uw, uh) = rects[0], rects[1]
+        corners = [float(v) for v in re.findall(r"-?[0-9.]+", hole[0])]
+        cx, cy = sum(corners[0::2]) / 4, sum(corners[1::2]) / 4
+        r = (max(corners[0::2]) - min(corners[0::2])) / 4
+        boxes = [[sx + sw, uy, ux, uy + uh], [cx - r, cy - r, cx + r, cy + r], [sx + sw / 4, sh / 4, sx + 3 * sw / 4, 3 * sh / 4]]
+        for cap in HEADER_CAPS_PX:
+            w, h = (float(v) for v in re.search(r'viewBox="0 0 ([0-9.]+) ([0-9.]+)"', svg).groups())
+            (gap_lo, _), (hole_lo, _), (_, stem_hi) = page.evaluate(LOGO_DRAW, [BASE + "/logo.svg", cap, boxes, w, h])
+            if gap_lo >= 128 or hole_lo >= 128 or stem_hi != 255:
+                found.append(f"at a {cap} px cap the gap's lightest alpha is {gap_lo}, the cut-out's {hole_lo}, the stem's fullest {stem_hi}")
+    run.close(ctx)
+    if found:
+        fail(f"L7 logo_gap_and_diamond_show_at_header_size: {found}")
+    passed(f"L7 logo_gap_and_diamond_show_at_header_size: logo.svg drawn at {' and '.join(map(str, HEADER_CAPS_PX))} px cap height shows the background in the F's gap and in the x's cut-out, and full ink in the stem")
+
+
+class Contrast:
+    def __init__(self):
+        self.problems = []
+        self.lowest = {}
+        self.exempt = set()
+        self.links = 0
+        self.count = 0
+
+    def measure(self, page, scheme, state, required=(), focus=False):
+        got = page.evaluate(RENDERED, [list(required), focus])
+        self.problems += [f"{scheme} {state}: {p}" for p in got["problems"]]
+        self.problems += [f"{scheme} {state}: nothing matching {s} was measured" for s in got["missing"]]
+        self.exempt.update(f"{state}: {e}" for e in got["exempt"])
+        self.links = max(self.links, page.locator("a[href]").count())
+        for r in got["readings"]:
+            self.count += 1
+            if r["ratio"] < AA[r["kind"]]:
+                self.problems.append(f"{scheme} {state}: {r['kind']} {r['what']} {r['fg']} on {r['bg']} is {r['ratio']:.2f}:1, under {AA[r['kind']]}")
+            key = (scheme, state if r["kind"] in ("text", "large text") else "borders and focus")
+            if key not in self.lowest or r["ratio"] < self.lowest[key][0]:
+                self.lowest[key] = (r["ratio"], r["kind"], r["what"])
+
+    def focus(self, page, scheme, state, presses):
+        page.locator("body").click(position={"x": 1, "y": 1})
+        for _ in range(presses):
+            page.keyboard.press("Tab")
+            self.measure(page, scheme, state, focus=True)
+
+    def summary(self):
+        out = []
+        for scheme in ("light", "dark"):
+            parts = [f"{state} {r:.2f} ({kind} {what})" for (s, state), (r, kind, what) in sorted(self.lowest.items()) if s == scheme]
+            out.append(f"{scheme}: " + "; ".join(parts))
+        return " | ".join(out)
+
+
+def rendered_signed_out(run, c, scheme):
+    ctx, page = run.context(color_scheme=scheme)
+    page.goto("/")
+    heading(page, "Sign in")
+    c.measure(page, scheme, "Sign in", ("h2", "label", "input#email", "input#password", "button[type=submit]", "button:not([type=submit])"))
+    c.focus(page, scheme, "Sign in focus", 4)
+    sign_in(page, f"nobody-{secrets.token_hex(4)}@example.com", "not-the-password-1")
+    expect(page.get_by_role("alert")).to_contain_text("credentials are invalid")
+    c.measure(page, scheme, "sign-in alert", ("[role=alert] p",))
+    page.get_by_role("button", name="Create an account").click()
+    heading(page, "Sign up")
+    c.measure(page, scheme, "Sign up", ("aside p", "label", "input", "button[type=submit]"))
+    run.close(ctx)
+
+
+def rendered_trading(run, page, c, scheme):
+    page.emulate_media(color_scheme=scheme)
+    settled(page)
+    heading(page, "Trading")
+    say_empty = page.get_by_role("status")
+    page.get_by_label("Side").select_option("buy")
+    page.get_by_label("Price").fill("1.00")
+    page.get_by_label("Size").fill("0.0001")
+    expect(page.get_by_label("Order note", exact=True)).to_contain_text("No sell can match this price now")
+    c.measure(page, scheme, "Trading with the price panel", ("h3", "th", "label", "input#price", "select#side", "#p-reference", "#p-accepted",
+                                                           "#p-spend", "#p-note", "button[type=submit]", "button:not([type=submit])"))
+    c.focus(page, scheme, "Trading focus", 8)
+    place(page, "sell", "89999.99", "0.0001")
+    expect(say_empty).to_contain_text("not sent yet: ")
+    expect(page.get_by_role("button", name="Send anyway")).to_be_visible()
+    c.measure(page, scheme, "pre-send warning", ("#status", "#actions button"))
+    write(page, page.get_by_role("button", name="Send anyway"))
+    expect(say_empty).to_contain_text("rejected: ")
+    c.measure(page, scheme, "refusal", ("#status",))
+    held = []
+    markets = Switch(page, MARKETS)
+    balance = Switch(page, "**/v1/balance")
+    markets.act = held.append
+    balance.act = held.append
+    expect(page.get_by_label("Pre-check")).to_have_text(re.compile(r"^Pre-check not running for prices and your balance"))
+    expect(page.get_by_label("Reference", exact=True)).to_contain_text("Out of date since")
+    c.measure(page, scheme, "stale prices and balance", ("#p-check", "#p-reference", "#balance-freshness"))
+    markets.off()
+    balance.off()
+    expect(page.get_by_label("Pre-check")).to_have_text("")
+    balance.act = lambda route: route.fulfill(status=503, headers={"Retry-After": "1", "Cache-Control": "no-store"},
+                                              json={"code": "resuming", "message": "catching up"})
+    expect(page.locator("#connection")).to_have_text(re.compile(r"\S"))
+    c.measure(page, scheme, "restarting (503 resuming)", ("#connection",))
+    balance.off()
+    expect(page.locator("#connection")).to_have_text("")
+    page.get_by_label("Price").fill("")
+    page.get_by_label("Size").fill("")
+    settled(page)
+
+
+def rendered_contrast(run, page):
+    c = Contrast()
+    for scheme in ("light", "dark"):
+        rendered_signed_out(run, c, scheme)
+        rendered_trading(run, page, c, scheme)
+    page.emulate_media(color_scheme="no-override")
+    if page.get_by_text(re.compile("test money", re.I)).count():
+        c.problems.append("a test-money banner is on the page but no state of this check names it")
+    if c.problems:
+        fail(f"V4 page_text_meets_wcag_aa_as_rendered: {c.problems[:12]}")
+    passed(f"V4 page_text_meets_wcag_aa_as_rendered: {c.count} computed-colour readings over the effective background, text 4.5:1, large text, "
+           f"field and button borders and focus outlines 3:1; lowest per state, {c.summary()}; links on the page: {c.links}; "
+           f"exempt as disabled: {sorted(c.exempt) or 'none shown on these screens'}")
+
+
+def no_csp_violation(run):
+    if run.csp:
+        fail(f"C1 no_csp_violation_in_any_browser_context: {run.csp[:5]}")
+    passed("C1 no_csp_violation_in_any_browser_context: every browser context watched securitypolicyviolation and none fired")
+
+
 def amounts(page):
     table = [
         ("ticks", "100000.00", "10000000"), ("ticks", "100000.005", None), ("ticks", "0", None),
@@ -1671,6 +2168,14 @@ def main():
         ended_session_keys(run, page)
         double_clicks(run, page)
         busy_while_writing(run, page)
+        focus_ring(run)
+        reduced_motion(run)
+        design_trading(run, page, signed_out_targets(run))
+        rendered_contrast(run, page)
+        logo_checks(page, logo_signed_out(run))
+        forced_colours(run)
+        print_styles(run)
+        logo_at_header_size(run)
         stale_key(run, page)
         stale_refresh(run, page)
         stale_session(run, page)
@@ -1683,6 +2188,7 @@ def main():
         text_only(run)
         origins(run)
         headers(run)
+        no_csp_violation(run)
         browser.close()
 
 
