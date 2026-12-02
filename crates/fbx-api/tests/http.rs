@@ -21494,6 +21494,21 @@ async fn an_old_arm_fired_between_a_rearm_s_commit_and_its_message_waits_for_the
                 clock.advance(fbx_budget::TICK);
                 let _ = s.call(&key, "GET", "/v1/balance", Value::Null).await;
             }
+            until("the old arm's lapse call waits on the row the test holds", || async {
+                let waiting: bool = connect(&s.parts.identity_admin)
+                    .await
+                    .query_one(
+                        "SELECT count(*) > 0 FROM pg_stat_activity \
+                         WHERE query LIKE 'SELECT * FROM cancel_after WHERE account = $1 FOR UPDATE%' \
+                         AND wait_event_type = 'Lock'",
+                        &[],
+                    )
+                    .await
+                    .expect("the activity")
+                    .get(0);
+                waiting.then_some((200, Value::Null))
+            })
+            .await;
             assert_eq!(
                 cancel_alls_of(&s, A).await,
                 0,

@@ -855,7 +855,77 @@ fn shown(steps: &[(Event, World)]) -> String {
     out
 }
 
-fn explore(bounds: Left) {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Class {
+    OwedLapse,
+    HeldAfterCancel,
+    CancelAfterCrash,
+    OwedAfterLostMessage,
+    Superseded,
+    CancelWhileStoreDown,
+    LookAdoptsUntrusted,
+    SupersededAdoptsUntrusted,
+    FailClosedUntrusted,
+    DisarmUntrusted,
+}
+
+const COMMON: [Class; 4] = [
+    Class::OwedLapse,
+    Class::HeldAfterCancel,
+    Class::OwedAfterLostMessage,
+    Class::Superseded,
+];
+
+fn moved(w: &World, event: Event, next: &World) -> Option<Class> {
+    if w.trusted {
+        return None;
+    }
+    match event {
+        Event::LookApplies if next.entry != w.entry => Some(Class::LookAdoptsUntrusted),
+        Event::Answer
+            if next.entry != w.entry
+                && matches!(w.answers.get(0), Some((_, Said::Superseded(_)))) =>
+        {
+            Some(Class::SupersededAdoptsUntrusted)
+        }
+        Event::Step if w.store_down && next.cancels > w.cancels => Some(Class::FailClosedUntrusted),
+        Event::Commit(i) if w.flights.get(i).is_some_and(|f| !f.arm) => {
+            Some(Class::DisarmUntrusted)
+        }
+        _ => None,
+    }
+}
+
+fn state_classes(w: &World, bounds: Left, classes: &mut std::collections::BTreeSet<Class>) {
+    for (class, there) in [
+        (Class::OwedLapse, w.owed),
+        (Class::HeldAfterCancel, w.cancels > 0 && w.row.state == 3),
+        (
+            Class::CancelAfterCrash,
+            (w.left.crashes, w.left.takeovers) != (bounds.crashes, bounds.takeovers)
+                && w.cancels > 0,
+        ),
+        (
+            Class::OwedAfterLostMessage,
+            w.left.losses < bounds.losses && w.owed,
+        ),
+        (
+            Class::Superseded,
+            w.answers
+                .0
+                .iter()
+                .flatten()
+                .any(|(_, said)| matches!(said, Said::Superseded(_))),
+        ),
+        (Class::CancelWhileStoreDown, w.store_down && w.cancels > 0),
+    ] {
+        if there {
+            classes.insert(class);
+        }
+    }
+}
+
+fn explore(bounds: Left, needs: &[Class]) {
     let from = std::time::Instant::now();
     let first = World::first(bounds);
     let mut seen = HashMap::with_hasher(Pinned::default());
@@ -866,6 +936,7 @@ fn explore(bounds: Left) {
         parent: vec![None],
         live: Vec::new(),
     };
+    let mut classes = std::collections::BTreeSet::new();
     let mut i = 0;
     while i < x.worlds.len() {
         let w = x.worlds[i];
@@ -873,6 +944,9 @@ fn explore(bounds: Left) {
             let Some(next) = w.after(event) else {
                 continue;
             };
+            if let Some(class) = moved(&w, event, &next) {
+                classes.insert(class);
+            }
             let j = u32::try_from(x.worlds.len()).expect("states fit in u32");
             let std::collections::hash_map::Entry::Vacant(free) = x.seen.entry(next) else {
                 continue;
@@ -886,22 +960,12 @@ fn explore(bounds: Left) {
     }
     let searched = from.elapsed();
     x.live = vec![UNKNOWN; x.worlds.len()];
+    for w in &x.worlds {
+        state_classes(w, bounds, &mut classes);
+    }
     let mut found: Vec<(String, usize)> = Vec::new();
-    let mut reached = (false, false, false, false, false, false);
     for i in 0..x.worlds.len() {
         let w = &x.worlds[i];
-        reached.0 |= w.owed;
-        reached.1 |= w.cancels > 0 && w.row.state == 3;
-        reached.2 |= (w.left.crashes, w.left.takeovers) != (bounds.crashes, bounds.takeovers)
-            && w.cancels > 0;
-        reached.3 |= w.left.losses < bounds.losses && w.owed;
-        reached.4 |= w
-            .answers
-            .0
-            .iter()
-            .flatten()
-            .any(|(_, said)| matches!(said, Said::Superseded(_)));
-        reached.5 |= bounds.failures == 0 || w.store_down && w.cancels > 0;
         let durable = w.durable();
         let bad = if w.early {
             Some("the store took a lapse of an arm whose deadline had not passed")
@@ -934,62 +998,110 @@ fn explore(bounds: Left) {
         report.push_str(&shown(&steps));
     }
     assert!(found.is_empty(), "{report}");
-    assert_eq!(
-        reached,
-        (true, true, true, true, true, true),
-        "the search reached an owed lapse, a held row after a cancel-all, a cancel-all after a crash or takeover, an owed lapse after a lost message, a superseded lapse, and a cancel-all while the store was down"
+    let missing: Vec<&Class> = needs.iter().filter(|c| !classes.contains(c)).collect();
+    assert!(
+        missing.is_empty(),
+        "the search never reached the event classes it exists for: {missing:?}"
     );
 }
 
 #[test]
 fn every_interleaving_of_two_arms_a_disarm_two_places_a_crash_a_takeover_a_lost_message_a_store_failure_and_a_records_outage_cancels_a_lapsed_deadline_s_orders()
  {
-    explore(Left {
-        seconds: 2,
-        arms: 2,
-        disarms: 1,
-        places: 2,
-        crashes: 1,
-        takeovers: 1,
-        losses: 1,
-        failures: 1,
-        outages: 1,
-        faults: 0,
-    });
+    explore(
+        Left {
+            seconds: 2,
+            arms: 2,
+            disarms: 1,
+            places: 2,
+            crashes: 1,
+            takeovers: 1,
+            losses: 1,
+            failures: 1,
+            outages: 1,
+            faults: 0,
+        },
+        &[
+            COMMON.as_slice(),
+            &[Class::CancelAfterCrash, Class::CancelWhileStoreDown],
+        ]
+        .concat(),
+    );
 }
 
 #[test]
 fn every_interleaving_of_two_arms_a_place_a_lost_message_a_crash_a_store_failure_and_an_untrusted_wall_clock_never_takes_a_lapse_early_and_still_cancels()
  {
-    explore(Left {
-        seconds: 2,
-        arms: 2,
-        disarms: 0,
-        places: 1,
-        crashes: 1,
-        takeovers: 0,
-        losses: 1,
-        failures: 1,
-        outages: 0,
-        faults: 1,
-    });
+    explore(
+        Left {
+            seconds: 2,
+            arms: 2,
+            disarms: 0,
+            places: 1,
+            crashes: 1,
+            takeovers: 0,
+            losses: 1,
+            failures: 1,
+            outages: 0,
+            faults: 1,
+        },
+        &[
+            COMMON.as_slice(),
+            &[
+                Class::CancelAfterCrash,
+                Class::CancelWhileStoreDown,
+                Class::LookAdoptsUntrusted,
+                Class::SupersededAdoptsUntrusted,
+                Class::FailClosedUntrusted,
+            ],
+        ]
+        .concat(),
+    );
+}
+
+#[test]
+fn every_interleaving_of_an_arm_a_disarm_a_place_a_lost_message_and_an_untrusted_wall_clock_cancels_and_refuses_the_disarm()
+ {
+    explore(
+        Left {
+            seconds: 2,
+            arms: 1,
+            disarms: 1,
+            places: 1,
+            crashes: 0,
+            takeovers: 0,
+            losses: 1,
+            failures: 0,
+            outages: 0,
+            faults: 1,
+        },
+        &[
+            Class::OwedLapse,
+            Class::OwedAfterLostMessage,
+            Class::LookAdoptsUntrusted,
+            Class::DisarmUntrusted,
+        ],
+    );
 }
 
 #[test]
 fn every_interleaving_of_three_arms_two_places_a_lost_message_a_crash_and_a_records_outage_cancels_a_lapsed_deadline_s_orders()
  {
-    explore(Left {
-        seconds: 4,
-        arms: 3,
-        disarms: 0,
-        places: 2,
-        crashes: 1,
-        takeovers: 0,
-        losses: 1,
-        failures: 0,
-        outages: 1,
-        faults: 0,
-    });
+    explore(
+        Left {
+            seconds: 4,
+            arms: 3,
+            disarms: 0,
+            places: 2,
+            crashes: 1,
+            takeovers: 0,
+            losses: 1,
+            failures: 0,
+            outages: 1,
+            faults: 0,
+        },
+        &[COMMON.as_slice(), &[Class::CancelAfterCrash]].concat(),
+    );
 }
 
 fn settles(start: &World) -> bool {
