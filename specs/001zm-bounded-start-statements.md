@@ -119,3 +119,66 @@ p5 did (W1, W8); expect the start to log "migrations applied" once; no wipe, no 
 | Claim | Command | Pass |
 |---|---|---|
 | Items 1 and 2 | `env=$(check/test_env.sh) && eval "$env"`, then `cargo test -p fbx-io --locked --test db -- bounded_read && cargo test -p fbx-server --locked --test writer -- bounded_read` | exit 0 |
+
+## Slice 2: no transaction at start writes or reads an unbounded number of rows
+
+Status: draft plan, 2026-12-03. Risk tier A. Issue #303 and the p8 rehearsal
+(`~/claude/fbx-next/design-review-2026-11-18/p8-start-scan-gate/`, 1.38 M rows, cold HDD).
+
+### What the rehearsal showed
+
+Slice 1's reads held: about 3.3 k index entries per start, no table scan. The start still failed
+cold, on writes. After the take the service journals the seals it missed, `seal_skipped` records,
+one per scheduled time (every 500 ms), up to `SKIPS_PER_STEP` = 1,000 in one `fbx_append` and so
+in one transaction. Each row's insert reads a random leaf of the unique `journal_hash_key` (about
+16 ms cold on the rehearsal disk, about 1 ms on the pilot's gp3), so 1,000 rows outlast the 2 s
+`transaction_timeout`. Each failed start leaves more seals to journal, so a long outage made
+every later start fail (55 restarts, 16 minutes). Two bigger attempts (1.48 M rows with no
+snapshot; a snapshot 570 k rows behind) failed in both releases on the single-statement replay:
+`records(1)` or `records(covers)` reads the whole tail in one statement.
+
+### Changes
+
+1. **Catch-up in short transactions.** `Writer::seals_skipped` writes its scheduled times in
+   transactions of at most `fbx_budget::SKIPS_PER_TRANSACTION` = 50 records, in order. Each is its
+   own `fbx_append`, so each is fenced by the lease epoch inside the database, and each is
+   preceded by the writer's lease check at the commit threshold. `SKIPS_PER_STEP` stays 1,000.
+   No record format changes: one `seal_skipped` per missed time, as today.
+   *A crash between transactions* leaves a prefix of the skipped times journaled, each record a
+   whole transaction on the chain. The next start replays them, `resume` picks up after the last
+   scheduled time the journal shows, and the step journals the rest. That is the state a crash
+   between two steps already leaves today, so nothing new is reachable.
+2. **The tail in pages.** A start reads the records after its snapshot (or from the launch) in
+   pages of at most `fbx_budget::RECORDS_PAGE` = 500 rows: `seq > last ORDER BY seq LIMIT 500`,
+   each its own statement and transaction, with a lease check before each. The pages are joined
+   in order and replayed exactly as the single read was. While the writer holds the lease nothing
+   else can append (`fbx_append` checks the epoch) and no row changes or goes (the role has only
+   SELECT), so the joined pages are the rows the single read returned, in the same order. Replay
+   then checks every record's position, `prev` hash and body against what it writes, across page
+   ends as anywhere else.
+
+### Still unbounded (not in this slice)
+
+- An `outcome` transaction holds a record per order and fill of its batch: it grows with the
+  book, bounded by 200 open orders per account, not overall. Splitting it would break the batch's
+  atomicity; a cap is a market-rule decision.
+- A start with no snapshot replays the whole journal: each transaction is bounded, the start's
+  time is not (plan 1j; the snapshot-age alarm of #303 is a follow-up).
+- `check_confirmations` (format 2), as section 6.
+
+### Tests
+
+Rows are counted by Postgres, per transaction. Writes: rows of the journal grouped by `xmin`, the
+transaction that wrote them. Reads: the rows each transaction returns to the writer, counted at
+the protocol (DataRow messages between ReadyForQuery messages that end a transaction, through a
+counting proxy in the test), and the start's total read from `pg_stat_user_tables` and
+`pg_stat_user_indexes` is at most those rows plus the planner's probes, so no statement reads more
+than it returns. Cases: (a) a recent snapshot, (b) a snapshot far behind, (c) no snapshot, (d) a
+long outage backlog. On `main` (a)-(c) are red by the one transaction that returns the whole tail
+and (d) by the one transaction that writes 1,000 rows.
+
+### Evidence
+
+On a DL380, a journal of at least 1.5 M real rows (real IOC orders, as the operator's grow.py),
+then cold starts (page cache dropped, Postgres limited to ~1.4 GiB, reads throttled) for (a)-(d):
+time to serve and restarts, which must be 0.
