@@ -1,3 +1,4 @@
+import fcntl
 import os
 import re
 import secrets
@@ -15,6 +16,7 @@ import page_e2e
 
 ROOT = Path(__file__).resolve().parent.parent
 AWS = ROOT / "deploy" / "aws"
+MARKER_LOCK = "/dev/shm/fbx-volume-marker.lock"
 FILES = ["-f", str(ROOT / "deploy" / "compose.yaml"), "-f", str(ROOT / "deploy" / "compose.identity.yaml"),
          "-f", str(ROOT / "deploy" / "compose.invites.yaml"), "-f", str(ROOT / "check" / "smoke.compose.yaml"),
          "-f", str(ROOT / "check" / "page_e2e.compose.yaml")]
@@ -415,6 +417,8 @@ def main():
             k.fail(f"{tool} is required")
     run = f"{time.strftime('%Y%m%dt%H%M%Sz', time.gmtime())}-{secrets.token_hex(4)}"
     project = f"fbx-test-{run}"
+    hold = open(MARKER_LOCK, "a")
+    fcntl.flock(hold, fcntl.LOCK_EX)
     marker = docker("volume", "inspect", "fbx_postgres").returncode != 0
     if marker:
         made = docker("volume", "create", "--label", "com.docker.compose.project=fbx", "--label", "com.docker.compose.volume=postgres", "fbx_postgres")
@@ -453,6 +457,7 @@ def main():
     finally:
         if marker:
             docker("volume", "rm", "fbx_postgres")
+        hold.close()
     failed = [n for n, _, p in results if p]
     ran = sorted(n for n, _, _ in results)
     sys.exit(1 if failed or ran != ["L.1", "L.2a", "L.2b", "L.3", "L.3b", "L.4", "L.5"] else 0)

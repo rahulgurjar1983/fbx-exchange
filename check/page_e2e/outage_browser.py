@@ -155,6 +155,16 @@ def order_posts(method, path):
     return method == "POST" and path == "/v1/orders"
 
 
+CONTRAST = b.Contrast()
+
+
+def shade(page, state, required):
+    for scheme in ("light", "dark"):
+        page.emulate_media(color_scheme=scheme)
+        CONTRAST.measure(page, scheme, state, required)
+    page.emulate_media(color_scheme="no-override")
+
+
 def connection(page):
     return page.locator("#connection")
 
@@ -239,6 +249,7 @@ def lost_order(t):
     expect(pending_line(page)).to_contain_text("not confirmed yet")
     expect(pending_line(page)).to_contain_text("outcome unknown")
     expect(b.status_line(page)).to_contain_text("not confirmed yet")
+    shade(page, "pending order line", ("#pending-order", "#status"))
     if not seen or seen[0].get("reply") != "accepted":
         b.fail(f"the order did not reach the exchange before its answer was lost: {seen}")
     order = seen[0]["order"]
@@ -452,6 +463,7 @@ def retry_waits(t):
         b.fail(f"the set-up took {clicked - limited:.2f} s after the 429, too long to test that Retry keeps its {RATE_RETRY_AFTER_S} s Retry-After")
     retry.click()
     expect(b.status_line(page)).to_contain_text("sent again on the same order number by itself in")
+    shade(page, "Retry inside a 429 wait", ("#status",))
     stand.clear()
     wait_for(page, "the order resent after Retry", lambda: len(entries(stand, "POST", "/v1/orders", clicked)) >= 1)
     again = entries(stand, "POST", "/v1/orders", clicked)[0][0]
@@ -498,10 +510,12 @@ def account_switch(t):
                    (anything, lost(stand))]
     wait_for(page, "a step-up's session read answered 503", lambda: any(e[2] == "/v1/session" and e[3] == "exchange_503" for e in stand.since(armed)))
     b.heading(page, "Temporarily unavailable")
+    shade(page, "restarting screen", ("h2", "#app p"))
     resumed = time.monotonic()
     stand.clear()
     b.heading(page, "Trading")
     expect(b.status_line(page)).to_contain_text("order not sent: you are now signed in as a different account")
+    shade(page, "account changed", ("#status",))
     expect(pending_line(page)).to_have_text("")
     sent = [e for e in stand.since(resumed) if e[1] == "POST" and e[2] == "/v1/orders"]
     if sent:
@@ -805,6 +819,9 @@ def checks(browser, repeat=1):
     case = password_change_elsewhere(t, True)
     b.passed(f"a_csrf_refresh_answered_401_ends_the_session_and_sends_the_pending_order_no_more ({case})")
     ctx.close()
+    if CONTRAST.problems or not CONTRAST.count:
+        b.fail(f"V4c outage_states_meet_wcag_aa_as_rendered: {CONTRAST.problems[:12] or 'nothing was measured'}")
+    b.passed(f"V4c outage_states_meet_wcag_aa_as_rendered: {CONTRAST.count} readings in light and dark; lowest {CONTRAST.summary()}")
 
 
 def main():
