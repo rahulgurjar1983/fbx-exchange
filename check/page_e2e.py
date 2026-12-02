@@ -1,3 +1,4 @@
+import email.utils
 import hashlib
 import json
 import os
@@ -6,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -313,9 +315,120 @@ def main_page(stage=None):
     main_stack(["-e", f"FBX_REFUSAL_CODES={json.dumps(refusal_codes())}", "-e", f"FBX_PAGE_STAGE={stage or ''}", "page-test"])
 
 
+CACHE_OLD = ROOT / "check" / "page_e2e" / "cache_old"
+CACHE_RELEASES = {"old": {"html": "FBX", "color_bg": "", "js": "old"},
+                  "a": {"html": "FbatchEx", "color_bg": "#0A0A0A", "js": "a"},
+                  "b": {"html": "FbatchEx", "color_bg": "#0B0B0B", "js": "b"}}
+CADDY_SERVING = '"msg":"serving initial configuration"'
+
+
+def aged(path, when):
+    for item in [path, *path.rglob("*")]:
+        os.utime(item, (when, when))
+
+
+def docker(*args, timeout=600):
+    r = subprocess.run(["docker", *args], capture_output=True, text=True, timeout=timeout, check=False)
+    if r.returncode != 0:
+        fail(f"docker {args[0]} exited {r.returncode}: {r.stderr.strip()[-1500:]}")
+    return r.stdout
+
+
+def cache_release(tmp, tag, name, when):
+    context = tmp / name
+    shutil.copytree(ROOT / "deploy" / "front", context)
+    with open(context / "site" / "app.css", "a") as f:
+        f.write(f"\n:root {{\n  --color-bg: {CACHE_RELEASES[name]['color_bg']};\n}}\n")
+    with open(context / "site" / "app.js", "a") as f:
+        f.write(f'\ndocument.documentElement.dataset.fbxRelease = "{CACHE_RELEASES[name]["js"]}";\n')
+    aged(context, when)
+    image = f"fbx-front:{tag}-{name}"
+    override = tmp / f"{name}.compose.json"
+    override.write_text(json.dumps({"services": {"front": {"image": image, "build": {"context": str(context)}}}}))
+    env = {**os.environ, "FBX_TAG": tag, "FBX_ENVIRONMENT": "local", "FBX_UID": str(os.getuid()), "FBX_GID": str(os.getgid())}
+    r = subprocess.run(["docker", "compose", "-p", f"{tag}-{name}", "-f", str(ROOT / "deploy" / "compose.yaml"), "-f", str(override),
+                        "build", "-q", "front"], env=env, capture_output=True, text=True, timeout=2400, check=False)
+    if r.returncode != 0:
+        fail(f"the front image of release {name} did not build: {r.stderr[-1500:]}")
+    return image
+
+
+def cache_serving(container):
+    logs = subprocess.Popen(["docker", "logs", "-f", container], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    seen = []
+    for line in logs.stdout:
+        seen.append(line)
+        if CADDY_SERVING in line:
+            logs.kill()
+            logs.wait()
+            return
+    logs.wait()
+    fail(f"{container} stopped before Caddy served: {''.join(seen)[-1500:]}")
+
+
+def cache_front(tag, name, images, old):
+    container = f"{tag}-front-{name}"
+    args = ["run", "-d", "--name", container, "--network", f"container:{tag}-net", "--cap-drop", "ALL",
+            "--security-opt", "no-new-privileges:true", "--read-only", "--tmpfs", "/data:uid=65532", "--tmpfs", "/config:uid=65532"]
+    if name == "old":
+        args += ["-v", f"{old / 'Caddyfile'}:/etc/caddy/Caddyfile:ro", "-v", f"{old / 'site'}:/srv/site:ro"]
+    docker(*args, images["a" if name == "old" else name])
+    cache_serving(container)
+    return container
+
+
+def cache_page():
+    tag = f"fbx-cache-{os.getpid()}"
+    when = int(time.time()) // 2
+    images = {}
+    rc = 1
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            os.chmod(tmp, 0o755)
+            old = tmp / "old"
+            shutil.copytree(CACHE_OLD, old)
+            aged(old, when)
+            for name in ("a", "b"):
+                images[name] = cache_release(tmp, tag, name, when)
+            images["test"] = f"fbx-page-test:{tag}"
+            docker("build", "-q", "-t", images["test"], str(ROOT / "check" / "page_e2e"), timeout=2400)
+            docker("run", "-d", "--name", f"{tag}-net", "--network", "none", "--user", "65532:65532", "--cap-drop", "ALL",
+                   "--security-opt", "no-new-privileges:true", "--read-only", "--entrypoint", "sleep", images["a"], "infinity")
+            browser = subprocess.Popen(
+                ["docker", "run", "-i", "--rm", "--name", f"{tag}-browser", "--network", f"container:{tag}-net",
+                 "--user", f"{os.getuid()}:{os.getgid()}", "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true",
+                 "--shm-size", "1g", "-e", "HOME=/tmp", "--tmpfs", "/tmp", "-e", f"FBX_CACHE_RELEASES={json.dumps(CACHE_RELEASES)}",
+                 "-e", f"FBX_CACHE_LAST_MODIFIED={email.utils.formatdate(when, usegmt=True)}",
+                 "--entrypoint", "python3", images["test"], "-I", "-u", "/test/cache_browser.py"],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+            front = None
+            for line in browser.stdout:
+                print(line, end="", flush=True)
+                if line.startswith("SWAP "):
+                    name = line.split()[1]
+                    if front is not None:
+                        docker("rm", "-f", front)
+                    front = cache_front(tag, name, images, old)
+                    browser.stdin.write(f"SWAPPED {name}\n")
+                    browser.stdin.flush()
+            rc = browser.wait()
+    finally:
+        names = subprocess.run(["docker", "ps", "-aq", "--filter", f"name=^{tag}-"], capture_output=True, text=True,
+                               check=False).stdout.split()
+        if names:
+            subprocess.run(["docker", "rm", "-f", "-v", *names], capture_output=True, check=False)
+        for image in images.values():
+            subprocess.run(["docker", "image", "rm", image], capture_output=True, check=False)
+    if rc != 0:
+        fail(f"the cache browser run exited {rc}")
+    print("PASS: after a swap of the front, an ordinary reload and a new tab show one release's HTML, stylesheet and script", flush=True)
+
+
 def main():
     tools()
     main_page()
+    cache_page()
     invited_page()
     funds_page()
     funds = subprocess.run([sys.executable, "-I", str(ROOT / "check" / "page_e2e" / "custody_driver_selftest.py")], timeout=3600)
@@ -377,6 +490,9 @@ if __name__ == "__main__":
     elif sys.argv[1:] == ["order-check"]:
         tools()
         main_page("order")
+    elif sys.argv[1:] == ["cache-check"]:
+        tools()
+        cache_page()
     elif sys.argv[1:] == ["invite-check"]:
         tools()
         invited_page()
@@ -387,4 +503,4 @@ if __name__ == "__main__":
         tools()
         outage_page(int(sys.argv[2]))
     else:
-        fail("usage: page_e2e.py [order-check | invite-check | funds-check NAME REPEAT | outage-check REPEAT]")
+        fail("usage: page_e2e.py [order-check | cache-check | invite-check | funds-check NAME REPEAT | outage-check REPEAT]")

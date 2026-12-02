@@ -1,0 +1,141 @@
+import hashlib
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+SCRIPT = ROOT / "deploy" / "front" / "fingerprint.sh"
+SITE = ROOT / "deploy" / "front" / "site"
+TOOLS = ("sh", "sha256sum", "find", "sed", "grep", "sort", "cut")
+
+
+def fail(message):
+    sys.exit(f"FAIL: {message}")
+
+
+def replaced(name, old, new):
+    def plant(site):
+        path = site / name
+        text = path.read_text()
+        if text.count(old) != 1:
+            fail(f"the planted break expects {old!r} once in {name}")
+        path.write_text(text.replace(old, new))
+    return plant
+
+
+def appended(name, text):
+    def plant(site):
+        with open(site / name, "a") as f:
+            f.write(text)
+    return plant
+
+
+def added(name, text=""):
+    def plant(site):
+        (site / name).write_text(text)
+    return plant
+
+
+def twice(site):
+    if run(site).returncode != 0:
+        fail("the first run on the real site failed")
+
+
+REFUSED = {
+    "a query on a site file": (replaced("index.html", 'href="/app.css"', 'href="/app.css?theme=dark"'), "href=\"/app.css?theme=dark\""),
+    "a fragment on a site file": (replaced("index.html", 'href="/icon.svg"', 'href="/icon.svg#mark"'), "href=\"/icon.svg#mark\""),
+    "a relative path": (replaced("index.html", 'href="/app.css"', 'href="app.css"'), 'href="app.css"'),
+    "single quotes": (replaced("index.html", 'src="/app.js"', "src='/app.js'"), "src='/app.js'"),
+    "no quotes": (replaced("index.html", 'src="/app.js"', "src=/app.js"), "src=/app.js"),
+    "spaces around =": (replaced("index.html", 'src="/app.js"', 'src = "/app.js"'), 'src = "/app.js"'),
+    "an upper-case attribute": (replaced("index.html", 'src="/app.js"', 'SRC="/app.js"'), 'SRC="/app.js"'),
+    "srcset": (replaced("index.html", '<p role="status"', '<img alt="" srcset="/icon.svg 1x"><p role="status"'), 'srcset="/icon.svg 1x"'),
+    "xlink:href": (replaced("index.html", '<p role="status"', '<svg><use xlink:href="/logo.svg"/></svg><p role="status"'), 'xlink:href="/logo.svg"'),
+    "an outside URL": (replaced("index.html", 'src="/vendor/qrcode.js"', 'src="https://example.test/qrcode.js"'), 'src="https://example.test/qrcode.js"'),
+    "a missing file": (replaced("index.html", 'src="/app.js"', 'src="/gone.js"'), "/gone.js, which the site does not hold"),
+    "a site file named in index.html text": (replaced("index.html", "<main id=\"app\"></main>", "<main id=\"app\">logo-dark.svg</main>"), "index.html names logo-dark.svg"),
+    "url() in app.css": (appended("app.css", "\n.x { background: url(/icon.svg); }\n"), "url(/icon.svg)"),
+    "url() to an outside file in app.css": (appended("app.css", "\n.x { background: URL(\"https://example.test/a.png\"); }\n"), 'URL("https://example.test/a.png")'),
+    "@import in app.css": (appended("app.css", '\n@import "/vendor/x.css";\n'), '@import "/vendor/x.css"'),
+    "a site file named in app.js": (appended("app.js", '\nfetch("/logo.svg");\n'), 'fetch("/logo.svg")'),
+    "a site file named in app.css": (appended("app.css", "\n/* logo-mono.svg */\n"), "app.css names logo-mono.svg"),
+    "import() in app.js": (appended("app.js", '\nimport("/x.js");\n'), 'import("/x.js")'),
+    "a Worker in app.js": (appended("app.js", '\nnew Worker("/w.js");\n'), 'new Worker("/w.js")'),
+    "a file name with a space": (added("a b.css"), "a b.css"),
+    "a file name with a shell substitution": (added("$(touch x).css"), "$(touch x).css"),
+    "a file name with a glob": (added("*.css"), "*.css"),
+    "a file name with a newline": (added("a\nb.css"), "a\nb.css"),
+    "a second run on its own output": (twice, "already names a file with ?v="),
+}
+
+
+def run(site):
+    return subprocess.run(["sh", str(SCRIPT), str(site)], capture_output=True, text=True, timeout=120)
+
+
+def fresh(tmp, name):
+    site = Path(tmp) / name
+    shutil.copytree(SITE, site)
+    return site
+
+
+def accepted(tmp):
+    site = fresh(tmp, "real")
+    source = (SITE / "index.html").read_text()
+    r = run(site)
+    if r.returncode != 0:
+        fail(f"fingerprint.sh refused the real site: {r.stderr.strip()}")
+    out = (site / "index.html").read_text()
+    refs = re.findall(r'(?:href|src)="(/[^"]*)"', out)
+    plain = re.findall(r'(?:href|src)="(/[^"]*)"', source)
+    if len(refs) != len(plain) or not refs:
+        fail(f"fingerprint.sh changed the number of references: {plain} -> {refs}")
+    for before, after in zip(plain, refs):
+        digest = hashlib.sha256((SITE / before.lstrip("/")).read_bytes()).hexdigest()
+        if after != f"{before}?v={digest}":
+            fail(f"{before} became {after}, not {before}?v={digest}")
+    if re.sub(r"\?v=[0-9a-f]{64}", "", out) != source:
+        fail("fingerprint.sh changed index.html beyond the ?v= of each reference")
+    for name in ("app.css", "app.js", "icon.svg", "vendor/qrcode.js"):
+        if (site / name).read_bytes() != (SITE / name).read_bytes():
+            fail(f"fingerprint.sh changed {name}")
+    print(f"PASS: the real site's {len(refs)} references each gain ?v=<the file's sha256> and nothing else changes: {plain}")
+
+
+def main():
+    missing = [t for t in TOOLS if shutil.which(t) is None]
+    if missing:
+        fail(f"required tools are missing: {missing}")
+    if subprocess.run(["find", ".", "-maxdepth", "0", "-regex", r"\./*"], capture_output=True).returncode != 0:
+        fail("find does not take -regex (GNU findutils is required)")
+    problems = []
+    with tempfile.TemporaryDirectory() as tmp:
+        accepted(tmp)
+        for n, (case, (plant, named)) in enumerate(REFUSED.items()):
+            site = fresh(tmp, f"case-{n}")
+            plant(site)
+            before = (site / "index.html").read_bytes()
+            r = run(site)
+            if r.returncode == 0:
+                problem = "fingerprint.sh accepted it"
+            elif named not in r.stderr:
+                problem = f"fingerprint.sh exited {r.returncode} without naming {named!r}: {r.stderr.strip()[-400:]}"
+            elif (site / "index.html").read_bytes() != before:
+                problem = "fingerprint.sh refused but changed index.html"
+            elif (site / "x").exists() or (Path.cwd() / "x").exists():
+                problem = "a file name ran as a command"
+            else:
+                print(f"PASS: {case}: the build fails naming {named!r} and leaves index.html as it was")
+                continue
+            problems.append(case)
+            print(f"FAIL: {case}: {problem}")
+    if problems:
+        fail(f"{len(problems)} of {len(REFUSED)} planted forms were not refused as they must be: {problems}")
+    print(f"PASS front_fingerprint_selftest: the real site is fingerprinted, and {len(REFUSED)} planted forms each fail the build")
+
+
+if __name__ == "__main__":
+    main()
