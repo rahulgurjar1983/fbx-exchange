@@ -28,6 +28,23 @@ FILING_RUNS = ("python3 -I check/daily_audit.py file", "python3 -I check/fuzz_jo
 SHA = re.compile(r"[0-9a-f]{40}")
 DIGEST = re.compile(r"@sha256:[0-9a-f]{64}")
 STEP_SHELL = "bash --noprofile --norc check/ci_step_shell.sh {0}"
+GATE = "ci-gate"
+CHANGES = "changes"
+PATH_DECIDED = {"deploy-offline": "needs.changes.outputs.deploy != 'skip'"}
+ALLS_GREEN = "re-actors/alls-green@b5b5b37504aa4183270bd3d855c52a67f212be35"
+GATE_WITH = {
+    "jobs": "${{ toJSON(needs) }}",
+    "allowed-skips": "${{ needs.changes.outputs.deploy == 'skip' && 'deploy-offline' || '' }}",
+}
+PYTHON_LINK = 'mkdir -p "$RUNNER_TEMP/python-link"\nln -sf /usr/bin/python3 "$RUNNER_TEMP/python-link/python"\necho "$RUNNER_TEMP/python-link" >> "$GITHUB_PATH"'
+CHANGES_RUN = 'check/ci_changes.sh "$GITHUB_EVENT_NAME" "$BASE" "$HEAD"'
+CHANGES_ENV = {"BASE": "${{ github.event.pull_request.base.sha }}", "HEAD": "${{ github.event.pull_request.head.sha }}"}
+CHANGES_OUTPUTS = {"deploy": "${{ steps.decide.outputs.deploy }}"}
+CHECKOUT = "actions/checkout"
+DEPLOY_PATHS = Path("check") / "ci_deploy_paths.txt"
+DEPLOY_PATHS_REQUIRED = {".cargo", ".github/workflows/ci.yml", "check", "crates", "deploy"}
+DEPLOY_PATHS_RESERVED = {".cargo"}
+NOT_LITERAL = re.compile(r"[*?\[\]\\]")
 
 
 def step_problems(steps, where):
@@ -253,9 +270,6 @@ def scheduled_problems(workflow, on, name):
     writers = []
     for job_id, job in (workflow.get("jobs") or {}).items():
         where = f"{name} job {job_id}"
-        timeout = job.get("timeout-minutes") if isinstance(job, dict) else None
-        if not isinstance(timeout, int) or isinstance(timeout, bool) or timeout <= 0:
-            found.append(f"{where}: timeout-minutes is {timeout!r}, not a positive number")
         grants = job.get("permissions") if isinstance(job, dict) else None
         if grants is not None and (not isinstance(grants, dict) or not set(grants.items()) <= JOB_GRANTS):
             found.append(f"{where}: permissions {grants!r} ask for more than contents: read and issues: write")
@@ -267,7 +281,110 @@ def scheduled_problems(workflow, on, name):
     return found
 
 
-def workflow_problems(workflow, name):
+def needs_of(job):
+    needs = job.get("needs") if isinstance(job, dict) else None
+    if isinstance(needs, str):
+        return {needs}
+    return {str(n) for n in needs} if isinstance(needs, list) else set()
+
+
+def gate_problems(jobs, name):
+    gate = jobs.get(GATE)
+    where = f"{name} job {GATE}"
+    if not isinstance(gate, dict):
+        return [f"{name}: a pull request workflow needs a job {GATE!r}, the one required check"]
+    found = []
+    if gate.get("if") != "always()":
+        found.append(f"{where}: if is {gate.get('if')!r}, not 'always()', so a failed, cancelled or skipped job could leave it skipped, which passes")
+    others = set(jobs) - {GATE}
+    if needs_of(gate) != others:
+        found.append(f"{where}: needs {sorted(needs_of(gate))}, not every other job {sorted(others)}")
+    steps = gate.get("steps")
+    if not isinstance(steps, list) or len(steps) != 4:
+        return found + [f"{where}: steps are not exactly a checkout, {SLOT_STEP!r}, the python link and {ALLS_GREEN}"]
+    checkout, slot, link, verdict = steps
+    if not isinstance(checkout, dict) or str(checkout.get("uses", "")).partition("@")[0] != CHECKOUT or set(checkout) - {"uses", "with"} \
+            or checkout.get("with") != {"persist-credentials": False}:
+        found.append(f"{where}: its first step is not {CHECKOUT} with persist-credentials false, which the step shell {STEP_SHELL!r} needs: {checkout!r}")
+    if not isinstance(slot, dict) or str(slot.get("run", "")).strip() != SLOT_STEP:
+        found.append(f"{where}: its second step is not {SLOT_STEP!r}: {slot!r}")
+    if not isinstance(link, dict) or not set(link) <= {"name", "run"} or str(link.get("run", "")).strip() != PYTHON_LINK:
+        found.append(f"{where}: its third step is not the python link alls-green needs: {link!r}")
+    if not isinstance(verdict, dict) or not set(verdict) <= {"name", "uses", "with"} or verdict.get("uses") != ALLS_GREEN:
+        found.append(f"{where}: its fourth step is not {ALLS_GREEN} alone: {verdict!r}")
+    elif verdict.get("with") != GATE_WITH:
+        found.append(f"{where}: alls-green's inputs are {verdict.get('with')!r}, not {GATE_WITH!r}")
+    return found
+
+
+def changes_problems(jobs, name):
+    job = jobs.get(CHANGES)
+    where = f"{name} job {CHANGES}"
+    if not isinstance(job, dict):
+        return [f"{name}: a pull request workflow needs a job {CHANGES!r} that decides which jobs the changed paths need"]
+    found = []
+    for key in ("if", "needs"):
+        if key in job:
+            found.append(f"{where}: has {key}, so the decision could be skipped")
+    if job.get("outputs") != CHANGES_OUTPUTS:
+        found.append(f"{where}: outputs are {job.get('outputs')!r}, not {CHANGES_OUTPUTS!r}")
+    steps = job.get("steps")
+    if not isinstance(steps, list) or len(steps) != 3:
+        return found + [f"{where}: steps are not exactly a full checkout, {SLOT_STEP!r} and {CHANGES_RUN!r}"]
+    checkout, slot, decide = steps
+    if not isinstance(checkout, dict) or str(checkout.get("uses", "")).partition("@")[0] != CHECKOUT or set(checkout) - {"uses", "with"} \
+            or checkout.get("with") != {"fetch-depth": 0, "persist-credentials": False}:
+        found.append(f"{where}: its first step is not {CHECKOUT} with fetch-depth 0 and persist-credentials false: {checkout!r}")
+    if not isinstance(slot, dict) or str(slot.get("run", "")).strip() != SLOT_STEP:
+        found.append(f"{where}: its second step is not {SLOT_STEP!r}: {slot!r}")
+    if not isinstance(decide, dict) or set(decide) - {"name", "id", "env", "run"} or decide.get("id") != "decide" \
+            or decide.get("env") != CHANGES_ENV or str(decide.get("run", "")).strip() != CHANGES_RUN:
+        found.append(f"{where}: its third step is not id decide running {CHANGES_RUN!r} with {CHANGES_ENV!r}: {decide!r}")
+    return found
+
+
+def decided_problems(jobs, name):
+    found = []
+    for job_id, job in jobs.items():
+        where = f"{name} job {job_id}"
+        condition = job.get("if") if isinstance(job, dict) else None
+        if job_id in PATH_DECIDED:
+            if condition != PATH_DECIDED[job_id]:
+                found.append(f"{where}: if is {condition!r}, not {PATH_DECIDED[job_id]!r}")
+            if CHANGES not in needs_of(job):
+                found.append(f"{where}: does not need {CHANGES!r}, whose answer decides it")
+        elif job_id != GATE and condition is not None:
+            found.append(f"{where}: has if {condition!r}; only {sorted(PATH_DECIDED)} may be skipped, by the path decision")
+    return found
+
+
+def path_list_problems(root):
+    path = root / DEPLOY_PATHS
+    try:
+        lines = path.read_text().splitlines()
+    except OSError as e:
+        return [f"{DEPLOY_PATHS}: unreadable: {e}"]
+    entries = [line for line in lines if line]
+    if not entries:
+        return [f"{DEPLOY_PATHS}: empty, so no change would run the offline deployment checks"]
+    found = []
+    for entry in entries:
+        parts = Path(entry).parts
+        if NOT_LITERAL.search(entry) or entry.startswith((":", "/")) or ".." in parts or entry != entry.strip():
+            found.append(f"{DEPLOY_PATHS}: {entry!r} is not a literal path inside the tree")
+        elif entry not in DEPLOY_PATHS_RESERVED and not (root / entry).exists():
+            found.append(f"{DEPLOY_PATHS}: {entry!r} does not exist, so it matches nothing")
+    missing = DEPLOY_PATHS_REQUIRED - set(entries)
+    if missing:
+        found.append(f"{DEPLOY_PATHS}: does not list {sorted(missing)}")
+    return found
+
+
+def pull_request_problems(jobs, name, root):
+    return gate_problems(jobs, name) + changes_problems(jobs, name) + decided_problems(jobs, name) + path_list_problems(root)
+
+
+def workflow_problems(workflow, name, root=ROOT):
     jobs = workflow.get("jobs") if isinstance(workflow, dict) else None
     if not isinstance(jobs, dict) or not jobs:
         return [f"{name}: no jobs"]
@@ -285,8 +402,18 @@ def workflow_problems(workflow, name):
         found.append(f"{name}: a scheduled workflow also runs on {sorted(set(on) - SCHEDULED_TRIGGERS)!r}; it may run only on {sorted(SCHEDULED_TRIGGERS)!r}")
     if scheduled:
         found += scheduled_problems(workflow, on, name)
+    if "pull_request" in on or "pull_request_target" in on:
+        found += pull_request_problems(jobs, name, root)
     for job_id, job in jobs.items():
         where = f"{name} job {job_id}"
+        timeout = job.get("timeout-minutes") if isinstance(job, dict) else None
+        if not isinstance(timeout, int) or isinstance(timeout, bool) or timeout <= 0:
+            found.append(f"{where}: timeout-minutes is {timeout!r}, not a positive number")
+        if "continue-on-error" in job:
+            found.append(f"{where}: continue-on-error lets a failed job count as passed")
+        for step in job.get("steps") or []:
+            if isinstance(step, dict) and "continue-on-error" in step:
+                found.append(f"{where} step {step.get('name') or step.get('run') or step.get('uses')!r}: continue-on-error lets a failed step count as passed")
         if job.get("runs-on") != FLEET:
             found.append(f"{where}: runs on {job.get('runs-on')!r}, not {FLEET!r}")
         container = job.get("container")
@@ -356,7 +483,7 @@ def main():
     fails = []
     for path in workflows:
         data, error = load(path)
-        fails += [error] if error else workflow_problems(data, path.name)
+        fails += [error] if error else workflow_problems(data, path.name, args.root)
     for path in actions:
         data, error = load(path)
         fails += [error] if error else action_problems(data, str(path.relative_to(args.root)))
@@ -365,7 +492,8 @@ def main():
     if fails:
         sys.exit(f"{len(fails)} failed")
     print(
-        f"PASS: every job in {len(workflows)} workflow file(s) runs on {FLEET!r}, a scheduled one with a schedule, a queue, time limits and least permissions, "
+        f"PASS: every job in {len(workflows)} workflow file(s) runs on {FLEET!r} with a time limit and may not fail softly, a scheduled one with a schedule, a queue and least permissions, "
+        f"a pull request one behind {GATE!r} with only {sorted(PATH_DECIDED)} skipped by the path decision of {CHANGES!r} over {DEPLOY_PATHS}, "
         f"every job but a scheduled filing job sets its slot with {SLOT_STEP!r} first, no step names a fixed port, a /dev/shm path or a slot's tool home, every workflow run step runs in {STEP_SHELL!r}, and no step there or in "
         f"{len(actions)} local action(s) uses a setup or cache action or an unpinned action, and every step, service and job image is pinned"
     )

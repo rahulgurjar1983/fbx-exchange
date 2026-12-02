@@ -150,8 +150,8 @@ def vendored_qr(t):
     got = (answer.status, hashlib.sha256(answer.body()).hexdigest(), answer.headers.get("content-security-policy"))
     if got != (200, QR_SHA256, b.CSP):
         b.fail(f"/vendor/qrcode.js answered {got}, not 200 with sha256 {QR_SHA256} under the page's CSP")
-    if not any(r.url == b.BASE + "/vendor/qrcode.js" for r in t.run.requests):
-        b.fail("the page did not load /vendor/qrcode.js")
+    if not any(r.url == f"{b.BASE}/vendor/qrcode.js?v={QR_SHA256}" for r in t.run.requests):
+        b.fail(f"the page did not load /vendor/qrcode.js?v={QR_SHA256}")
 
 
 def faucet_empty(t):
@@ -495,6 +495,7 @@ RESUMING_WAIT_MS = 1000
 LIMIT_TOLERANCE_S = 48
 ACCOUNT_RATE = 20
 PAGE_SHARE = 4
+PAGE_REFRESH = 8
 PAGE_LOAD = 11
 SIGN_IN_BOUND_S = 6
 SPENT = {}
@@ -712,11 +713,23 @@ def review(page, to, amount):
     b.write(page, region.get_by_role("button", name="Review", exact=True))
 
 
+TICKS = []
+CONTRAST = b.Contrast()
+
+
 def confirm(page, to, amount):
     review(page, to, amount)
     expect(says(page, confirmation(amount, to))).to_be_visible()
     expect(says(page, NETWORKS)).to_be_visible()
-    withdraw(page).get_by_label(TICK, exact=True).check()
+    tick = withdraw(page).get_by_label(TICK, exact=True)
+    box = tick.bounding_box()
+    TICKS.append((box["width"], box["height"]))
+    if not CONTRAST.count:
+        for scheme in ("light", "dark"):
+            page.emulate_media(color_scheme=scheme)
+            CONTRAST.measure(page, scheme, "withdrawal confirmation", ("label", "button"))
+        page.emulate_media(color_scheme="no-override")
+    tick.check()
 
 
 def send(page):
@@ -731,10 +744,19 @@ def posts(t):
     return [r for r in t.run.requests if r.method == "POST" and r.url == POST]
 
 
+def harness_read(page, path, what):
+    room(page.context, page, PAGE_REFRESH - PAGE_SHARE + 1, what)
+    answer = page.request.get(path)
+    if answer.status == 429 and (answer.json() or {}).get("code") == "rate":
+        b.fail(f"harness fault: the {what} met the account's {ACCOUNT_RATE} a second limiter after the harness counted "
+               f"{lately(page.context)} requests in the last second and {len(app_pages(page.context))} open pages: {answer.text()}")
+    return answer
+
+
 def listed(page):
     out, before = [], None
     while True:
-        answer = page.request.get("/v1/withdrawals?limit=100" + (f"&before={before}" if before else ""))
+        answer = harness_read(page, "/v1/withdrawals?limit=100" + (f"&before={before}" if before else ""), "withdrawals read")
         if answer.status != 200:
             b.fail(f"GET /v1/withdrawals answered {answer.status}: {answer.text()}")
         v = answer.json()
@@ -1156,7 +1178,7 @@ def two_attempts(t):
 def cancels(t):
     page = t.page
     pace(t, 5)
-    held = lambda: page.request.get("/v1/balance").json()["btc_held"]
+    held = lambda: harness_read(page, "/v1/balance", "balance read").json()["btc_held"]
     confirm(page, DESTS[4], "0.0001")
     taken(t, page, send(page))
     requested(t, page)
@@ -2791,6 +2813,23 @@ def main():
         ctx.close()
         browser.close()
     print(f"PASS: the exchange answered 503 resuming {t.resuming} times; each was resent with the same client_id through Check (S25)", flush=True)
+    small = [s for s in TICKS if min(s) < b.TARGET_MIN_PX]
+    if small or (not TICKS and not os.environ.get("FBX_FUNDS_CHECK")):
+        t.failed.append("V2b checkbox_target_is_at_least_24px")
+        print(f"FAIL: V2b checkbox_target_is_at_least_24px: the withdrawal tick measured {small or 'never'}", flush=True)
+    elif not TICKS:
+        print("NOT RUN: V2b checkbox_target_is_at_least_24px: no picked check reached the withdrawal confirmation", flush=True)
+    else:
+        print(f"PASS: V2b checkbox_target_is_at_least_24px: the withdrawal tick was at least {b.TARGET_MIN_PX} px each way in all {len(TICKS)} confirmations", flush=True)
+    sent_disabled = any("Send withdrawal" in e for e in CONTRAST.exempt)
+    if CONTRAST.problems or (not CONTRAST.count and not os.environ.get("FBX_FUNDS_CHECK")) or (CONTRAST.count and not sent_disabled):
+        t.failed.append("V4b withdrawal_confirmation_meets_wcag_aa_as_rendered")
+        print(f"FAIL: V4b withdrawal_confirmation_meets_wcag_aa_as_rendered: {CONTRAST.problems[:12] or 'never measured, or Send withdrawal was not listed as disabled'}", flush=True)
+    elif not CONTRAST.count:
+        print("NOT RUN: V4b withdrawal_confirmation_meets_wcag_aa_as_rendered: no picked check reached the withdrawal confirmation", flush=True)
+    else:
+        print(f"PASS: V4b withdrawal_confirmation_meets_wcag_aa_as_rendered: {CONTRAST.count} readings in light and dark; lowest {CONTRAST.summary()}; "
+              f"exempt as disabled: {sorted(CONTRAST.exempt)}", flush=True)
     if t.failed:
         b.fail(f"{len(t.failed)} funds checks failed: {', '.join(t.failed)}")
 
