@@ -2124,9 +2124,13 @@ def design_trading(run, page, problems):
     problems += sizes_and_reflow(page, "Trading")
     write(page, row.get_by_role("button", name="Cancel"))
     expect(open_rows(page, "95000.00")).to_have_count(0)
+    open_password_change(page)
+    problems += sizes_and_reflow(page, "Change password")
+    write(page, page.get_by_role("button", name="Back to trading"))
+    heading(page, "Trading")
     if problems:
         fail(f"V2 targets_are_at_least_44px: {problems}")
-    passed(f"V2 targets_are_at_least_44px: every visible button, field and select on Sign in, Sign up and Trading (with an open order's Cancel) is at least {TARGET_PX} px each way at 360 and 1280 px, and no screen scrolls sideways at 360 or 320 px")
+    passed(f"V2 targets_are_at_least_44px: every visible button, field and select on Sign in, Sign up, Trading (with an open order's Cancel) and Change password is at least {TARGET_PX} px each way at 360 and 1280 px, and no screen scrolls sideways at 360 or 320 px")
 
 
 def wordmark(page, where):
@@ -2345,6 +2349,16 @@ def rendered_trading(run, page, c, scheme):
     expect(page.locator("#connection")).to_have_text("")
     page.get_by_label("Price").fill("")
     page.get_by_label("Size").fill("")
+    settled(page)
+    open_password_change(page)
+    c.measure(page, scheme, "Change password", ("h2", "label", "input#new-password", "input#new-password-again", "button[type=submit]",
+                                                 "button:not([type=submit])"))
+    c.focus(page, scheme, "Change password focus", 4)
+    password_form(page, "one-new-password-1", "another-new-password-2")
+    expect(page.get_by_role("alert")).to_have_text(PASSWORDS_DIFFER)
+    c.measure(page, scheme, "Change password alert", ("[role=alert] p",))
+    write(page, page.get_by_role("button", name="Back to trading"))
+    heading(page, "Trading")
     settled(page)
 
 
