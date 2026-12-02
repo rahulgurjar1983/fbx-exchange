@@ -68,8 +68,8 @@ resource "aws_cloudwatch_metric_alarm" "node_cpu_credits" {
     InstanceId = aws_instance.custody.id
   }
   statistic           = "Minimum"
-  period              = 3600
-  evaluation_periods  = 1
+  period              = 300
+  evaluation_periods  = 3
   threshold           = 144
   comparison_operator = "LessThanThreshold"
   treat_missing_data  = "breaching"
