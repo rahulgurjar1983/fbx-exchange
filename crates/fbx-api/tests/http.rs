@@ -20641,6 +20641,9 @@ async fn an_arm_the_service_never_heard_of_supersedes_the_older_deadline_s_fire_
     assert_eq!((timer.arm, timer.state.name()), (2, "armed"), "{timer:?}");
     ticking(&clock, until_archived(&s)).await;
     clock.advance(Duration::from_secs(30));
+    tokio::time::timeout(GIVE_UP, s.app.beat_at_for_test(clock.monotonic()))
+        .await
+        .expect("the loop beats on the advanced clock");
     let (status, v) = place_answer(&s, &clock, &key, 3).await;
     assert_eq!((status, v["code"].clone()), (409, json!("held")), "{v}");
     until_open_orders_empty(&s, &clock, &key).await;
