@@ -96,12 +96,16 @@ resource "aws_key_pair" "custody" {
 
 resource "aws_instance" "custody" {
   ami                         = var.custody_ami
-  instance_type               = "m7i.large"
+  instance_type               = "t3a.medium"
   subnet_id                   = aws_subnet.private.id
   associate_public_ip_address = false
   vpc_security_group_ids      = [aws_security_group.custody.id]
   iam_instance_profile        = aws_iam_instance_profile.custody.name
   key_name                    = aws_key_pair.custody.key_name
+
+  credit_specification {
+    cpu_credits = "standard"
+  }
 
   metadata_options {
     http_endpoint               = "enabled"

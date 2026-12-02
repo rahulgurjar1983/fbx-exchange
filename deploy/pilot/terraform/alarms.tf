@@ -59,6 +59,24 @@ resource "aws_cloudwatch_metric_alarm" "node_disk" {
   ok_actions          = [aws_sns_topic.alarms.arn]
 }
 
+resource "aws_cloudwatch_metric_alarm" "node_cpu_credits" {
+  alarm_name        = "fbx-pilot-node-cpu-credits"
+  alarm_description = "page: the custody instance's CPU credit balance is under 144, six hours of earning; at zero it runs at its 20% baseline (plan 1zm section 2.1)"
+  namespace         = "AWS/EC2"
+  metric_name       = "CPUCreditBalance"
+  dimensions = {
+    InstanceId = aws_instance.custody.id
+  }
+  statistic           = "Minimum"
+  period              = 3600
+  evaluation_periods  = 1
+  threshold           = 144
+  comparison_operator = "LessThanThreshold"
+  treat_missing_data  = "breaching"
+  alarm_actions       = [aws_sns_topic.alarms.arn]
+  ok_actions          = [aws_sns_topic.alarms.arn]
+}
+
 resource "aws_cloudwatch_metric_alarm" "measure_missing" {
   alarm_name          = "fbx-pilot-node-measure-missing"
   alarm_description   = "page: no node measurement line for two hours (spec 1p section 7)"
