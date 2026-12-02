@@ -484,12 +484,14 @@ run "a_spent_cpu_credit_balance_pages" {
       aws_cloudwatch_metric_alarm.node_cpu_credits.metric_name == "CPUCreditBalance" &&
       aws_cloudwatch_metric_alarm.node_cpu_credits.dimensions == tomap({ InstanceId = aws_instance.custody.id }) &&
       aws_cloudwatch_metric_alarm.node_cpu_credits.statistic == "Minimum" &&
+      aws_cloudwatch_metric_alarm.node_cpu_credits.period == 300 &&
+      aws_cloudwatch_metric_alarm.node_cpu_credits.evaluation_periods == 3 &&
       aws_cloudwatch_metric_alarm.node_cpu_credits.threshold == 144 &&
       aws_cloudwatch_metric_alarm.node_cpu_credits.comparison_operator == "LessThanThreshold" &&
       aws_cloudwatch_metric_alarm.node_cpu_credits.treat_missing_data == "breaching" &&
       aws_cloudwatch_metric_alarm.node_cpu_credits.alarm_actions == toset([aws_sns_topic.alarms.arn])
     )
-    error_message = "a CPU credit balance under 144 on the custody instance does not page."
+    error_message = "a CPU credit balance under 144 on the custody instance for 15 minutes does not page."
   }
 }
 
