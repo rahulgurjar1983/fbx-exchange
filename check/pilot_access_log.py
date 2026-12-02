@@ -98,6 +98,7 @@ def requests(p):
         ("/auth/self-service/verification/flows", "GET", [f"{https}/auth/self-service/verification/flows?id={p['flow']}"]),
         ("/auth/self-service/login/browser", "GET", secret_headers + [f"{https}/auth/self-service/login/browser?flow={p['flow']}"]),
         ("/", "GET", secret_headers + [f"{https}/"]),
+        ("/app.js", "GET", [f"{https}/app.js?v={p['query']}"]),
         ("other", "GET", [f"{https}/admin"]),
         ("/v1/markets", "GET", secret_headers + [f"http://{DOMAIN}:8000/v1/markets?token={p['plain']}"]),
     ]
