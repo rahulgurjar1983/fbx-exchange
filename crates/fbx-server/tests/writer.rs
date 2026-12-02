@@ -29,7 +29,7 @@ use fbx_server::{
     Landing, Markets, Reason, Request, Resume, SNAPSHOT_FORMAT, Watch, WithdrawalState, Writer,
     WriterError,
 };
-use fbx_test_db::{Dropped, advance_lease_clock, freeze_lease_clock};
+use fbx_test_db::{Dropped, advance_lease_clock, freeze_lease_clock, journal_rows_read};
 use rand::Rng;
 use tokio_postgres::{Client, NoTls};
 
@@ -1016,6 +1016,91 @@ async fn each_fill_record_carries_the_fee_charged_and_a_restart_rebuilds_the_fee
     let second = w.start("b").await;
     assert_eq!(second.engine(), &before);
     assert_eq!(second.engine().fee_account(), 8_000);
+}
+
+const SAMPLES: u64 = 3_000;
+const SNAPSHOT_EVERY: u64 = 100;
+const AFTER: u64 = 5;
+/// The one `journal_pkey` entry the planner reads for each range bound on `seq` it plans
+/// (`get_actual_variable_range`), which Postgres counts with the rows a statement reads.
+const PROBE: i64 = 1;
+
+async fn sampled_with_snapshots(w: &World) -> (Writer, u64) {
+    let mut first = w.start("a").await;
+    let mut covers = 0;
+    for i in 1..=SAMPLES {
+        let now = UtcMicros::new(T0 + i * 1_000);
+        first.clock_sample(now, 0, i).await.expect("a clock sample");
+        if i % SNAPSHOT_EVERY == 0 {
+            covers = first.snapshot(now).await.expect("a snapshot").seq();
+        }
+    }
+    for i in 1..=AFTER {
+        let now = UtcMicros::new(T0 + (SAMPLES + i) * 1_000);
+        first
+            .clock_sample(now, 0, i)
+            .await
+            .expect("a sample after the snapshot");
+    }
+    (first, covers)
+}
+
+async fn rows_read_by_the_start(w: &World, holder: &str, covers: u64) -> (i64, u64) {
+    connect(&w.admin_url)
+        .await
+        .batch_execute("ANALYZE public.journal")
+        .await
+        .expect("analyze");
+    let before = journal_rows_read(&w.admin_url).await;
+    let second = w.start(holder).await;
+    assert_eq!(
+        second.restored_from().map(Position::seq),
+        Some(covers),
+        "it starts from the newest snapshot"
+    );
+    let head = second.head().seq();
+    second.release().await.expect("released");
+    (journal_rows_read(&w.admin_url).await - before, head)
+}
+
+fn tail_rows(covers: u64, head: u64) -> i64 {
+    i64::try_from(head - covers + 1).expect("a small tail")
+}
+
+#[tokio::test]
+async fn a_restart_from_a_snapshot_is_a_bounded_read_of_the_journal_after_it() {
+    let w = world().await;
+    let (first, covers) = sampled_with_snapshots(&w).await;
+    first
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
+    let (read, head) = rows_read_by_the_start(&w, "b", covers).await;
+    assert_eq!(
+        read,
+        tail_rows(covers, head) + 1 + 1 + 4 * PROBE,
+        "the rows from the snapshot's record to the head, the newest snapshot record, the launch \
+         and one `journal_pkey` entry the planner reads for each of the four bounds on seq, not \
+         the {head} rows of the journal nor its {} snapshot records",
+        SAMPLES / SNAPSHOT_EVERY
+    );
+}
+
+#[tokio::test]
+async fn a_takeover_from_a_snapshot_is_a_bounded_read_of_the_journal_after_it() {
+    let w = world().await;
+    let (first, covers) = sampled_with_snapshots(&w).await;
+    drop(first);
+    advance_lease_clock(&w.admin_url, LEASE).await;
+    let (read, head) = rows_read_by_the_start(&w, "b", covers).await;
+    assert_eq!(
+        read,
+        tail_rows(covers, head) + 1 + 1 + 4 * PROBE,
+        "the rows from the snapshot's record to the head, the newest snapshot record, the launch \
+         and one `journal_pkey` entry the planner reads for each of the four bounds on seq, not \
+         the {head} rows of the journal nor its {} snapshot records",
+        SAMPLES / SNAPSHOT_EVERY
+    );
 }
 
 const SNAP: UtcMicros = UtcMicros::new(T0 + 3_600_000_000);
