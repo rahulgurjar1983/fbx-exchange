@@ -1744,8 +1744,9 @@ def headers(run):
     for path in ("/", "/app.js", "/app.css"):
         answer = page.request.get(path)
         h = answer.headers
-        got = (answer.status, h.get("content-security-policy"), h.get("x-content-type-options"), h.get("referrer-policy"))
-        if got != (200, CSP, "nosniff", "no-referrer"):
+        got = (answer.status, h.get("content-security-policy"), h.get("x-content-type-options"), h.get("referrer-policy"),
+               h.get("cache-control"))
+        if got != (200, CSP, "nosniff", "no-referrer", "no-cache"):
             fail(f"{path} answered {got}")
     stale = []
     for method, url, status, control in run.answers:
@@ -1758,7 +1759,7 @@ def headers(run):
     ctx.close()
     if stale:
         fail(f"signed-in answers without no-store: {stale[:5]}")
-    passed("the page's files carry the CSP, nosniff and no-referrer headers exactly; every /v1 answer to the session and every /auth/ answer is no-store")
+    passed("the page's files carry the CSP, nosniff, no-referrer and Cache-Control no-cache headers exactly; every /v1 answer to the session and every /auth/ answer is no-store")
 
 
 def small_controls(page):
