@@ -335,10 +335,20 @@ def totp_reset_funded(stack, keys):
 def password_reset(stack, keys):
     problems = []
     user, error = funded_user(stack, "password", True)
+    signed_out = "an_operator_password_reset_signs_out_the_sessions_open_before_it"
     if error:
         check("L.3", "lost_password_reset_keeps_the_same_account_and_balance", [error])
+        check("L.3b", signed_out, [error])
         return
+    before = user["client"].call("GET", "/sessions/whoami")[0]
     r = stack.script("pilot-reset-identity.sh", "password", user["address"])
+    after = (user["client"].call("GET", "/sessions/whoami")[0], v1(stack, user["client"], "GET", "/v1/session")[0])
+    if before != 200:
+        check("L.3b", signed_out, [f"the session before the reset answered whoami {before}, so nothing is proved"])
+    elif r.returncode != 0:
+        check("L.3b", signed_out, [f"the password reset exited {r.returncode}: {r.stderr[-300:]}"])
+    else:
+        check("L.3b", signed_out, [] if after == (401, 401) else [f"a session open before the reset answers whoami {after[0]} and /v1/session {after[1]} after it, not 401"])
     told = re.search(r"^one-time password for \S+: (\S+)$", r.stdout, re.MULTILINE)
     if r.returncode != 0 or told is None:
         problems.append(f"sign-in refused: the password reset exited {r.returncode} and gave no one-time password")
@@ -449,7 +459,8 @@ def main():
             docker("volume", "rm", "fbx_postgres")
         hold.close()
     failed = [n for n, _, p in results if p]
-    sys.exit(1 if failed or len(results) != 6 else 0)
+    ran = sorted(n for n, _, _ in results)
+    sys.exit(1 if failed or ran != ["L.1", "L.2a", "L.2b", "L.3", "L.3b", "L.4", "L.5"] else 0)
 
 
 if __name__ == "__main__":
