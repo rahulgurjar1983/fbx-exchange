@@ -1861,9 +1861,6 @@ async fn the_database_lists_every_generation_it_holds() {
 }
 
 const PADDING: u64 = 3_000;
-/// The one `journal_pkey` entry the planner reads for each range bound on `seq` it plans
-/// (`get_actual_variable_range`), which Postgres counts with the rows a statement reads.
-const PROBE: i64 = 1;
 const G2: Generation = Generation::new(2);
 
 async fn padded_then_recovered(db: &Db) -> u64 {
@@ -1906,10 +1903,9 @@ async fn generations_through_is_a_bounded_read_of_each_generations_first_record(
     let read = journal_rows_read(&db.admin_url).await - before;
     assert_eq!(generations, std::collections::BTreeSet::from([G1, G2]));
     assert_eq!(
-        read,
-        2 + PROBE,
-        "the launch, the recovery and the one `journal_pkey` entry the planner reads for the bound \
-         on seq, not the {head} rows of the journal"
+        read, 2,
+        "the launch and the recovery, read with no bound on seq the planner could walk \
+         `journal_pkey` for, not the {head} rows of the journal"
     );
 }
 
