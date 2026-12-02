@@ -351,11 +351,21 @@ w9() {
   pass "the prune alarm applied with the birth height $height"
 }
 w10() {
-  local commit="$1" digest="$2" states
+  local commit="$1" digest="$2" states alarms want="fbx-pilot-cert-cert-expiry fbx-pilot-cert-health fbx-pilot-cert-unlock"
+  grep -qx 'custody_service = true' "$config/pilot-cert.tfvars" || refuse "$config/pilot-cert.tfvars does not set custody_service = true, so the custody alarms would stay absent while the service runs; write it, then rerun"
   bash "$here/play.sh" "$commit" custody "$digest"
   states="$(on cert sudo -n systemctl is-active fbx-custody.service fbx-custody-health.timer fbx-custody-passphrase.timer | paste -sd' ' -)" || true
   [ "$states" = "active active active" ] || refuse "after the custody play fbx-custody and its timers are '$states', not active"
-  pass "the custody play ran; fbx-custody and its two timers are active"
+  local planned=0
+  bash "$here/tf.sh" plan -detailed-exitcode || planned=$?
+  case "$planned" in
+    0) echo "W10: the certification stack has nothing to change; the alarms are read back" ;;
+    2) bash "$here/tf.sh" apply ;;
+    *) refuse "tf.sh plan -detailed-exitcode exited $planned" ;;
+  esac
+  alarms="$(aws cloudwatch describe-alarms --region "$(tfout region)" --alarm-names fbx-pilot-cert-health fbx-pilot-cert-cert-expiry fbx-pilot-cert-unlock --query 'MetricAlarms[].AlarmName' --output text | tr '\t' '\n' | sort | paste -sd' ' -)" || true
+  [ "$alarms" = "$want" ] || refuse "after the apply the custody alarms are '$alarms', not $want"
+  pass "the custody play ran; fbx-custody and its two timers are active; the three custody alarms are applied"
 }
 
 run() {

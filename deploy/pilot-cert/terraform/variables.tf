@@ -19,3 +19,7 @@ variable "cert_custody_ami" {
   type    = string
   default = "ami-08b275ac6cc5dbefb"
 }
+
+variable "custody_service" {
+  type = bool
+}

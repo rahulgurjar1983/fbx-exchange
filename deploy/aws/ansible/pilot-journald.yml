@@ -1,0 +1,17 @@
+- name: journald's drop-in directory
+  ansible.builtin.file:
+    path: /etc/systemd/journald.conf.d
+    state: directory
+    mode: "0755"
+
+- name: The journal is persistent and bounded, and keeps the containers' logs after a recreate
+  ansible.builtin.copy:
+    src: "{{ aws }}/journald.host.conf"
+    dest: /etc/systemd/journald.conf.d/10-fbx.conf
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart systemd-journald
+
+- name: The journal's bounds apply before the stack starts
+  ansible.builtin.meta: flush_handlers

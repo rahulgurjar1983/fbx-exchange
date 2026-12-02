@@ -450,6 +450,8 @@ aws s3api get-bucket-notification-configuration --bucket "$P"
 Expected: `OperationsFailedReplication` at 1 and `ReplicationLatency` at 900 seconds, both
 `breaching` on missing data; one topic configuration on `fbx-pilot-alerts` with the two
 replication events.
+The two alarms exist only with `phase = "production"` (plan 1zj section 5): in certification the
+primary bucket gets no writes, so they would have no data and stay in ALARM.
 
 Controlled alarm input for the RTC threshold:
 
@@ -607,7 +609,17 @@ writes fail `AccessDenied`. Row 1 showed the operator alone sets and releases ho
 
 ## Operating the pilot
 
-- Pages come from the two alarms, the two replication events and, later, the verifier.
+- Pages come from `fbx-pilot-exchange-down` (Route 53's HTTPS check of `/v1/markets`),
+  `fbx-pilot-exchange-system-check` and `-instance-check` (EC2 status checks), in production the
+  two replication alarms, the two replication events and, later, the verifier (plan 1zj).
+- Requests: `sudo tail -f /opt/fbx/caddy/log/access.log` on the host, one JSON line each with
+  method, path (a route template with ids as `{id}`, or `other`; no query), status, size,
+  duration, the client's /24 (or /48) network, the browser family and device class, TLS version
+  and the upstream's timings; no header. Caddy's own log (stderr, in the journal) has no request
+  fields. 30 days, 20 MiB a file. A new route gets its template in `Caddyfile.pilot.j2`'s path map
+  (check L.6 fails until it does).
+- Container logs: `sudo journalctl CONTAINER_NAME=fbx-exchange-1` (or `fbx-kratos-1`,
+  `fbx-front-1`, ...); they survive a recreate, up to 1 GB or 30 days of journal.
 - Never run `terraform destroy` expecting the buckets to go: retention outlives the stack, and
   `prevent_destroy` refuses the plan.
 - Keep the row evidence (keys, versions, answers, job ID and report) with the pilot records.

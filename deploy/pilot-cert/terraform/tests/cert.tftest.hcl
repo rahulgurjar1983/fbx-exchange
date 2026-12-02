@@ -48,7 +48,8 @@ mock_provider "aws" {
 }
 
 variables {
-  ssh_public_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEexampleexampleexampleexampleexampleexample test"
+  ssh_public_key  = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEexampleexampleexampleexampleexampleexample test"
+  custody_service = false
 }
 
 run "cert_instance_is_t3a_small_standard_credits_no_ingress_in_the_exchange_subnet" {
@@ -234,6 +235,7 @@ run "page_alarm_ignores_missing_data_and_the_others_breach" {
   command = apply
   variables {
     wallet_birth_height = 120000
+    custody_service     = true
   }
   assert {
     condition     = aws_cloudwatch_metric_alarm.page.treat_missing_data == "notBreaching"
@@ -241,14 +243,14 @@ run "page_alarm_ignores_missing_data_and_the_others_breach" {
   }
   assert {
     condition = alltrue([
-      for alarm in [aws_cloudwatch_metric_alarm.disk, aws_cloudwatch_metric_alarm.measure_missing, aws_cloudwatch_metric_alarm.prune[0], aws_cloudwatch_metric_alarm.health, aws_cloudwatch_metric_alarm.cert_expiry, aws_cloudwatch_metric_alarm.unlock] :
+      for alarm in [aws_cloudwatch_metric_alarm.disk, aws_cloudwatch_metric_alarm.measure_missing, aws_cloudwatch_metric_alarm.prune[0], aws_cloudwatch_metric_alarm.health[0], aws_cloudwatch_metric_alarm.cert_expiry[0], aws_cloudwatch_metric_alarm.unlock[0]] :
       alarm.treat_missing_data == "breaching"
     ])
     error_message = "an alarm other than the page alarm stays quiet when its data is missing."
   }
   assert {
     condition = alltrue([
-      for alarm in [aws_cloudwatch_metric_alarm.disk, aws_cloudwatch_metric_alarm.measure_missing, aws_cloudwatch_metric_alarm.prune[0], aws_cloudwatch_metric_alarm.health, aws_cloudwatch_metric_alarm.page, aws_cloudwatch_metric_alarm.cert_expiry, aws_cloudwatch_metric_alarm.unlock] :
+      for alarm in [aws_cloudwatch_metric_alarm.disk, aws_cloudwatch_metric_alarm.measure_missing, aws_cloudwatch_metric_alarm.prune[0], aws_cloudwatch_metric_alarm.health[0], aws_cloudwatch_metric_alarm.page, aws_cloudwatch_metric_alarm.cert_expiry[0], aws_cloudwatch_metric_alarm.unlock[0]] :
       alarm.alarm_actions == toset(["arn:aws:sns:us-east-1:688090942172:fbx-pilot-node-alarms"]) && alarm.ok_actions == toset(["arn:aws:sns:us-east-1:688090942172:fbx-pilot-node-alarms"]) && alarm.namespace == "fbx-pilot/cert"
     ])
     error_message = "an alarm does not page through fbx-pilot-node-alarms, or reads outside fbx-pilot/cert."
@@ -273,16 +275,28 @@ run "page_alarm_ignores_missing_data_and_the_others_breach" {
     error_message = "the prune alarm does not fire at the birth height minus 4,320."
   }
   assert {
-    condition     = aws_cloudwatch_metric_alarm.health.period * aws_cloudwatch_metric_alarm.health.evaluation_periods == 300 && aws_cloudwatch_metric_alarm.health.comparison_operator == "LessThanThreshold" && aws_cloudwatch_log_metric_filter.healthy.pattern == "{ $.healthy = 1 }"
+    condition     = aws_cloudwatch_metric_alarm.health[0].period * aws_cloudwatch_metric_alarm.health[0].evaluation_periods == 300 && aws_cloudwatch_metric_alarm.health[0].comparison_operator == "LessThanThreshold" && aws_cloudwatch_log_metric_filter.healthy.pattern == "{ $.healthy = 1 }"
     error_message = "the health alarm does not fire after five minutes with no healthy 1 line."
   }
   assert {
-    condition     = aws_cloudwatch_metric_alarm.cert_expiry.threshold == 30 && aws_cloudwatch_metric_alarm.cert_expiry.comparison_operator == "LessThanThreshold" && aws_cloudwatch_metric_alarm.cert_expiry.statistic == "Minimum"
+    condition     = aws_cloudwatch_metric_alarm.cert_expiry[0].threshold == 30 && aws_cloudwatch_metric_alarm.cert_expiry[0].comparison_operator == "LessThanThreshold" && aws_cloudwatch_metric_alarm.cert_expiry[0].statistic == "Minimum"
     error_message = "the certificate expiry alarm does not fire under 30 days."
   }
   assert {
-    condition     = aws_cloudwatch_metric_alarm.unlock.period * aws_cloudwatch_metric_alarm.unlock.evaluation_periods == 1800 && aws_cloudwatch_metric_alarm.unlock.statistic == "Minimum" && aws_cloudwatch_metric_alarm.unlock.threshold == 1 && aws_cloudwatch_metric_alarm.unlock.comparison_operator == "LessThanThreshold"
+    condition     = aws_cloudwatch_metric_alarm.unlock[0].period * aws_cloudwatch_metric_alarm.unlock[0].evaluation_periods == 1800 && aws_cloudwatch_metric_alarm.unlock[0].statistic == "Minimum" && aws_cloudwatch_metric_alarm.unlock[0].threshold == 1 && aws_cloudwatch_metric_alarm.unlock[0].comparison_operator == "LessThanThreshold"
     error_message = "the unlock alarm does not fire on an unlock 0 or after 30 minutes with no unlock line."
+  }
+}
+
+run "custody_alarms_wait_for_the_custody_service" {
+  command = plan
+  assert {
+    condition     = length(aws_cloudwatch_metric_alarm.health) == 0 && length(aws_cloudwatch_metric_alarm.cert_expiry) == 0 && length(aws_cloudwatch_metric_alarm.unlock) == 0
+    error_message = "a custody service alarm exists before the custody service runs, so it has no data and stays in ALARM."
+  }
+  assert {
+    condition     = aws_cloudwatch_metric_alarm.page.treat_missing_data == "notBreaching" && aws_cloudwatch_log_group.service.name == "fbx-pilot-cert-custody-service"
+    error_message = "the page alarm or the service log group went with the custody alarms."
   }
 }
 

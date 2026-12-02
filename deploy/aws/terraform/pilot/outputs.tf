@@ -43,7 +43,7 @@ output "alerts_topic_arn" {
 }
 
 output "replication_failure_alarm" {
-  value = aws_cloudwatch_metric_alarm.replication_failure.alarm_name
+  value = one(aws_cloudwatch_metric_alarm.replication_failure[*].alarm_name)
 }
 
 output "exchange_instance_id" {

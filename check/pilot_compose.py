@@ -25,6 +25,11 @@ PHASES = {
 }
 DIGEST = "sha256:" + "0" * 64
 STACK = AWS / "terraform" / "pilot" / "stack.tf"
+LOGGING = {"driver": "journald", "options": {"tag": "{{.Name}}"}}
+JOURNALD = AWS / "journald.host.conf"
+JOURNALD_WANT = "[Journal]\nStorage=persistent\nSystemMaxUse=1G\nSystemMaxFileSize=64M\nMaxRetentionSec=30day\n"
+JOURNALD_DEST = "/etc/systemd/journald.conf.d/10-fbx.conf"
+JOURNALD_HANDLER = {"name": "Restart systemd-journald", "ansible.builtin.systemd_service": {"name": "systemd-journald", "state": "restarted"}}
 results = []
 
 
@@ -220,6 +225,42 @@ def archive_expiry_per_phase(models):
     return problems
 
 
+def every_service_logs_to_the_journal(models):
+    problems = []
+    for phase, m in models.items():
+        for name, service in sorted(m["services"].items()):
+            if service.get("logging") != LOGGING:
+                problems.append(f"{phase}: {name} logs with {service.get('logging')}, not {LOGGING}")
+    return problems
+
+
+def journal_is_persistent_and_bounded():
+    if not JOURNALD.is_file():
+        return [f"{JOURNALD.relative_to(ROOT)} does not exist"]
+    problems = []
+    if JOURNALD.read_text() != JOURNALD_WANT:
+        problems.append(f"{JOURNALD.name} holds {JOURNALD.read_text()!r}, not {JOURNALD_WANT!r}")
+    common = yaml.safe_load((AWS / "ansible" / "pilot-common.yml").read_text())
+    if not any(t.get("ansible.builtin.import_tasks") == "pilot-journald.yml" for t in common):
+        problems.append("pilot-common.yml does not import pilot-journald.yml")
+    tasks_file = AWS / "ansible" / "pilot-journald.yml"
+    tasks = yaml.safe_load(tasks_file.read_text()) if tasks_file.is_file() else []
+    copies = [t for t in tasks if (t.get("ansible.builtin.copy") or {}).get("dest") == JOURNALD_DEST]
+    if len(copies) != 1:
+        problems.append(f"pilot-journald.yml has {len(copies)} tasks writing {JOURNALD_DEST}, not one")
+    else:
+        task = copies[0]
+        if task["ansible.builtin.copy"].get("src") != "{{ aws }}/journald.host.conf" or task["ansible.builtin.copy"].get("mode") != "0644":
+            problems.append(f"the journald task copies {task['ansible.builtin.copy']}, not {{{{ aws }}}}/journald.host.conf mode 0644")
+        if task.get("notify") != JOURNALD_HANDLER["name"]:
+            problems.append(f"the journald task notifies {task.get('notify')!r}, not {JOURNALD_HANDLER['name']!r}")
+    for playbook in ("pilot.yml", "verifier.yml"):
+        handlers = yaml.safe_load((AWS / "ansible" / playbook).read_text())[0].get("handlers", [])
+        if [h for h in handlers if h.get("name") == JOURNALD_HANDLER["name"]] != [JOURNALD_HANDLER]:
+            problems.append(f"{playbook} has no handler that restarts systemd-journald alone")
+    return problems
+
+
 def unit_merges_in_order():
     problems = []
     files = shipped()
@@ -245,6 +286,7 @@ def main():
     if r.returncode != 0:
         fail("docker compose is required")
     check("1.5", "pilot_unit_merges_the_six_files_in_order", unit_merges_in_order())
+    check("1.9", "pilot_journal_is_persistent_and_bounded", journal_is_persistent_and_bounded())
     files = shipped()
     models = {}
     with tempfile.TemporaryDirectory() as tmp:
@@ -271,7 +313,8 @@ def main():
                              ("1.3", "pilot_net_joins_identity_admin_and_no_kratos_port_is_published"),
                              ("1.4", "pilot_kratos_alone_reaches_mail_out"),
                              ("1.6", "pilot_phase_settings_come_from_host_env"),
-                             ("1.7", "pilot_certification_exchange_has_the_test_bucket_expiry_and_production_none")):
+                             ("1.7", "pilot_certification_exchange_has_the_test_bucket_expiry_and_production_none"),
+                             ("1.8", "pilot_every_service_logs_to_the_host_journal")):
             check(number, name, [f"the six files do not merge: {error}"])
     else:
         m = models["certification"]
@@ -282,6 +325,7 @@ def main():
         check("1.6", "pilot_phase_settings_come_from_host_env", phase_from_host_env(models))
         check("1.7", "pilot_certification_exchange_has_the_test_bucket_expiry_and_production_none",
               archive_expiry_per_phase(models))
+        check("1.8", "pilot_every_service_logs_to_the_host_journal", every_service_logs_to_the_journal(models))
     failed = 0
     for number, name, problems in sorted(results):
         if problems:

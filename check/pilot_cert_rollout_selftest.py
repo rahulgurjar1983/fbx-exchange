@@ -65,6 +65,7 @@ FAKE_AWS = r"""#!/usr/bin/env bash
 printf 'aws %s\n' "$*" >> "$FAKE/log"
 case "$*" in
   "sts get-caller-identity --query Account --output text") cat "$FAKE/account" ;;
+  "cloudwatch describe-alarms --region us-east-1 --alarm-names fbx-pilot-cert-health fbx-pilot-cert-cert-expiry fbx-pilot-cert-unlock --query MetricAlarms[].AlarmName --output text") cat "$FAKE/alarms" ;;
   *) echo "fake aws: unexpected $*" >&2; exit 2 ;;
 esac
 """
@@ -82,6 +83,7 @@ case "$*" in
   "output -raw region") echo us-east-1 ;;
   "output -raw cert_custody_instance_id") cat "$FAKE/instance" ;;
   "plan" | "apply") ;;
+  "plan -detailed-exitcode") exit "$(cat "$FAKE/plan-rc" 2>/dev/null || echo 2)" ;;
   *) echo "tf stub: unexpected $*" >&2; exit 2 ;;
 esac
 """,
@@ -173,6 +175,7 @@ COMMAND_WRITES = {
     "The image is pulled by digest from ECR, the login kept in a throwaway directory": [["image", "the custody image, by digest"]],
     "The CloudWatch agent takes the custody configuration": [["tree", "/opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.d"]],
 }
+CUSTODY_ALARMS = ("fbx-pilot-cert-health", "fbx-pilot-cert-cert-expiry", "fbx-pilot-cert-unlock")
 results = []
 
 
@@ -204,7 +207,8 @@ class Rig:
         (self.fake / "account").write_text("688090942172\n")
         (self.fake / "instance").write_text(host_play.INSTANCE + "\n")
         (self.config / "pilot-cert-age.pub").write_text("age1" + "q" * 58 + "\n")
-        (self.config / "pilot-cert.tfvars").write_text("wallet_birth_height = 7\n")
+        (self.config / "pilot-cert.tfvars").write_text("wallet_birth_height = 7\ncustody_service = true\n")
+        (self.fake / "alarms").write_text("\t".join(CUSTODY_ALARMS) + "\n")
 
     def log(self):
         p = self.fake / "log"
@@ -539,6 +543,45 @@ def clean_after_acceptance(rig):
         problems.append(f"clean after W10 ended 0 exited {rc} or left {left}: {(out + err)[-400:]}")
     if not any(l["event"] == "clean" for l in rig.record("cert6")):
         problems.append("clean journaled no line")
+    return problems
+
+
+def w10_needs_the_custody_alarms(rig):
+    problems = []
+    tfvars = rig.config / "pilot-cert.tfvars"
+    kept = tfvars.read_text()
+    try:
+        tfvars.write_text("wallet_birth_height = 7\ncustody_service = false\n")
+        rc, out, err = rig.run("cert12", "W10", COMMIT, DIGEST)
+        log = rig.log()
+        if rc == 0 or "does not set custody_service = true" not in err:
+            problems.append(f"W10 with custody_service = false exited {rc}, not refused for the missing alarms: {(out + err)[-400:]}")
+        if "play.sh" in log or "tf.sh apply" in log:
+            problems.append(f"W10 with custody_service = false ran the play or an apply: {log[-400:]}")
+        tfvars.write_text(kept)
+        (rig.fake / "alarms").write_text("\t".join(CUSTODY_ALARMS[:2]) + "\n")
+        rc, out, err = rig.run("cert12", "W10", COMMIT, DIGEST)
+        log = rig.log().splitlines()
+        if rc == 0 or "fbx-pilot-cert-unlock" not in err:
+            problems.append(f"W10 with the unlock alarm absent after its apply exited {rc}, not refused: {(out + err)[-400:]}")
+        calls = [line.split(" ", 2)[1] if line.startswith("tf.sh ") else line.split(" ", 1)[0] for line in log
+                 if line.startswith(("play.sh ", "tf.sh plan", "tf.sh apply"))]
+        if calls != ["play.sh", "plan", "apply"]:
+            problems.append(f"W10 ran {calls}, not the custody play, then tf.sh plan and apply")
+        (rig.fake / "alarms").write_text("\t".join(CUSTODY_ALARMS) + "\n")
+        (rig.fake / "plan-rc").write_text("0\n")
+        rc, out, err = rig.run("cert12", "W10", COMMIT, DIGEST)
+        log = rig.log()
+        if rc != 0 or "tf.sh plan -detailed-exitcode" not in log or "tf.sh apply" in log:
+            problems.append(f"a W10 rerun with nothing to change exited {rc} or applied: {(out + err)[-400:]} {log[-300:]}")
+        (rig.fake / "plan-rc").write_text("1\n")
+        rc, out, err = rig.run("cert12", "W10", COMMIT, DIGEST)
+        if rc == 0 or "tf.sh apply" in rig.log():
+            problems.append(f"a W10 whose plan failed exited {rc} or applied")
+    finally:
+        tfvars.write_text(kept)
+        (rig.fake / "alarms").write_text("\t".join(CUSTODY_ALARMS) + "\n")
+        (rig.fake / "plan-rc").unlink(missing_ok=True)
     return problems
 
 
@@ -910,6 +953,7 @@ def main():
             check("S5.11g", "clean_removes_the_backups_only_after_w10", clean_after_acceptance, rig)
             check("S5.11k", "w4s_node_play_writes_only_journaled_or_reported_objects", play_scope, "W4", "node.yml")
             check("S5.11l", "w10s_custody_play_writes_only_journaled_or_reported_objects", play_scope, "W10", "custody.yml")
+            check("S5.11m", "w10_ends_only_with_the_three_custody_alarms_applied_and_a_rerun_with_nothing_to_change_passes", w10_needs_the_custody_alarms, rig)
     finally:
         if host is not None:
             host_play.docker("rm", "-f", "-v", host.name, check=False, timeout=300)
@@ -922,7 +966,7 @@ def main():
             print(f"FAIL {number} {name}: {'; '.join(problems)}")
         else:
             print(f"PASS {number} {name}")
-    if failed or len(results) != 13:
+    if failed or len(results) != 14:
         sys.exit(1)
 
 

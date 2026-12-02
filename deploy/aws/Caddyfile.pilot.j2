@@ -2,13 +2,154 @@
 	admin off
 	http_port 8000
 	https_port 8443
+	servers {
+		protocols h1 h2
+	}
+	log default {
+		output stderr
+		format filter {
+			wrap json
+			fields {
+				request delete
+				uri delete
+				headers delete
+				resp_headers delete
+				host delete
+				user_id delete
+			}
+		}
+		level INFO
+	}
+}
+
+(request_maps) {
+	map {http.request.method} {fbx_log_method} {
+		GET GET
+		HEAD HEAD
+		POST POST
+		PUT PUT
+		PATCH PATCH
+		DELETE DELETE
+		OPTIONS OPTIONS
+		default other
+	}
+	map {http.request.header.User-Agent} {fbx_ua_browser} {
+		~Edg/ edge
+		~(Firefox|FxiOS)/ firefox
+		~(Chrome|CriOS)/ chrome
+		~Safari/ safari
+		~^curl/ curl
+		default other
+	}
+	map {http.request.header.User-Agent} {fbx_ua_device} {
+		~(iPad|Tablet) tablet
+		~(Mobile|iPhone|Android) mobile
+		~(Windows\sNT|Macintosh|X11|CrOS) desktop
+		default other
+	}
+	map {http.request.uri.path} {fbx_log_path} {
+		~^/$ /
+		~^/index\.html$ /index.html
+		~^/app\.js$ /app.js
+		~^/app\.css$ /app.css
+		~^/icon\.svg$ /icon.svg
+		~^/logo\.svg$ /logo.svg
+		~^/logo-dark\.svg$ /logo-dark.svg
+		~^/logo-mono\.svg$ /logo-mono.svg
+		~^/vendor/qrcode\.js$ /vendor/qrcode.js
+		~^/v1/status$ /v1/status
+		~^/v1/live$ /v1/live
+		~^/v1/markets$ /v1/markets
+		~^/v1/backup-position$ /v1/backup-position
+		~^/v1/balance$ /v1/balance
+		~^/v1/deposit-address$ /v1/deposit-address
+		~^/v1/rails$ /v1/rails
+		~^/v1/deposits$ /v1/deposits
+		~^/v1/withdrawals$ /v1/withdrawals
+		~^/v1/withdrawals/[^/]+$ /v1/withdrawals/{id}
+		~^/v1/orders/open$ /v1/orders/open
+		~^/v1/orders$ /v1/orders
+		~^/v1/orders/[^/]+$ /v1/orders/{id}
+		~^/v1/history$ /v1/history
+		~^/v1/faucet$ /v1/faucet
+		~^/v1/session$ /v1/session
+		~^/v1/keys$ /v1/keys
+		~^/v1/keys/[^/]+$ /v1/keys/{id}
+		~^/v1/keys/[^/]+/confirm$ /v1/keys/{id}/confirm
+		~^/v1/keys/[^/]+/addresses$ /v1/keys/{id}/addresses
+		~^/auth$ /auth
+		~^/auth/$ /auth/
+		~^/auth/sessions/whoami$ /auth/sessions/whoami
+		~^/auth/self-service/logout/browser$ /auth/self-service/logout/browser
+		~^/auth/self-service/logout$ /auth/self-service/logout
+		~^/auth/self-service/settings/browser$ /auth/self-service/settings/browser
+		~^/auth/self-service/settings/flows$ /auth/self-service/settings/flows
+		~^/auth/self-service/settings$ /auth/self-service/settings
+		~^/auth/self-service/registration/browser$ /auth/self-service/registration/browser
+		~^/auth/self-service/registration/flows$ /auth/self-service/registration/flows
+		~^/auth/self-service/registration$ /auth/self-service/registration
+		~^/auth/self-service/login/browser$ /auth/self-service/login/browser
+		~^/auth/self-service/login/flows$ /auth/self-service/login/flows
+		~^/auth/self-service/login$ /auth/self-service/login
+		~^/auth/self-service/verification/browser$ /auth/self-service/verification/browser
+		~^/auth/self-service/verification/flows$ /auth/self-service/verification/flows
+		~^/auth/self-service/verification$ /auth/self-service/verification
+		default other
+	}
+}
+
+(access_log) {
+	log {
+		output file /var/log/fbx-front/access.log {
+			mode 0640
+			roll_size 20MiB
+			roll_keep 30
+			roll_keep_for 720h
+		}
+		format filter {
+			wrap json {
+				time_format rfc3339_nano
+			}
+			fields {
+				request delete
+				resp_headers delete
+				user_id delete
+				remote_ip ip_mask {
+					ipv4 24
+					ipv6 48
+				}
+			}
+		}
+	}
+	import request_maps
+	log_append <method {fbx_log_method}
+	log_append <path {fbx_log_path}
+	log_append <remote_ip {http.request.remote.host}
+	log_append <ua_browser {fbx_ua_browser}
+	log_append <ua_device {fbx_ua_device}
+	log_append <tls_version {http.request.tls.version}
+	log_append upstream_duration_ms {rp.upstream.duration_ms}
+	log_append upstream_latency_ms {rp.upstream.latency_ms}
+}
+
+(error_fields) {
+	import request_maps
+	@before_handlers expression `{http.error.trace} == ""`
+	log_append @before_handlers method {fbx_log_method}
+	log_append @before_handlers path {fbx_log_path}
+	log_append @before_handlers remote_ip {http.request.remote.host}
+	log_append @before_handlers ua_browser {fbx_ua_browser}
+	log_append @before_handlers ua_device {fbx_ua_device}
+	log_append @before_handlers tls_version {http.request.tls.version}
 }
 
 http://{{ pilot_domain }} {
+	import access_log
 	redir https://{{ pilot_domain }}{uri} 308
 }
 
 https://{{ pilot_domain }} {
+	import access_log
 	header Strict-Transport-Security "max-age=31536000"
 	@admin path /admin /admin/* /auth/admin /auth/admin/*
 	handle @admin {
@@ -20,6 +161,9 @@ https://{{ pilot_domain }} {
 			lb_try_duration 2s
 			request_buffers 64KiB
 		}
+	}
+	handle_errors 400 405 {
+		import error_fields
 	}
 	handle_errors {
 		@lost path /v1/* /auth /auth/*

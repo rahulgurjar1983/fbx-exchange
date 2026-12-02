@@ -93,6 +93,12 @@ sys.exit(1 if fails else 0)
 PY
 echo "PASS: the configuration graph: one instance in the exchange's subnet; no VPC, subnet, route, NAT, address, endpoint or peering of its own; one ingress rule, the exchange's 9443 from the certification custody group; the data volume and the disk alarm hang on the instance; all seven alarms page through fbx-pilot-node-alarms"
 
+unset_plan="$("${offline[@]}" timeout -k 5 300 terraform -chdir="$plain" plan -input=false -no-color -var "ssh_public_key=ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEexampleexampleexampleexampleexampleexample test" 2>&1)" \
+  && { printf '%s\n' "$unset_plan"; echo "FAIL C.1 custody_alarms_need_an_explicit_custody_service: a plan without custody_service exited 0" >&2; exit 1; }
+grep -q 'input variable "custody_service" is not set, and has no' <<<"$unset_plan" \
+  || { printf '%s\n' "$unset_plan" | tail -n 20; echo "FAIL C.1 custody_alarms_need_an_explicit_custody_service: a plan without custody_service did not stop on Terraform's 'No value for required variable' for it, so a rollout that forgets it gets no custody alarms" >&2; exit 1; }
+echo "PASS C.1 custody_alarms_need_an_explicit_custody_service: the real Terraform refuses a plan of the module that does not set custody_service"
+
 python3 -I "$root/check/pilot_cert_plan_selftest.py"
 
 fake="$(mktemp -d)"

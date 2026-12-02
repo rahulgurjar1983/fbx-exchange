@@ -39,6 +39,13 @@ grep -qF '"aws_route53_record.host" -> "aws_eip.exchange"' <<<"$graph" || { echo
 grep -qF '"aws_route53_record.dkim" -> "aws_ses_domain_dkim.pilot"' <<<"$graph" || { echo "FAIL: the DKIM records do not take the SES identity's tokens" >&2; exit 1; }
 if grep -E '"aws_s3_bucket_replication_configuration\.[a-z_]+" -> "aws_s3_bucket\.test"' <<<"$graph"; then echo "FAIL: a replication rule reads the test bucket" >&2; exit 1; fi
 echo "PASS: the host record takes the Elastic IP, the DKIM records the identity's tokens, and no replication rule reads the test bucket"
+for edge in '"aws_route53_health_check.exchange" -> "aws_eip.exchange"' '"aws_cloudwatch_metric_alarm.exchange_down" -> "aws_route53_health_check.exchange"' \
+  '"aws_cloudwatch_metric_alarm.exchange_system_check" -> "aws_instance.exchange"' '"aws_cloudwatch_metric_alarm.exchange_instance_check" -> "aws_instance.exchange"' \
+  '"aws_cloudwatch_metric_alarm.exchange_down" -> "aws_sns_topic_policy.alerts"' '"aws_cloudwatch_metric_alarm.exchange_system_check" -> "aws_sns_topic_policy.alerts"' \
+  '"aws_cloudwatch_metric_alarm.exchange_instance_check" -> "aws_sns_topic_policy.alerts"'; do
+  grep -qF "$edge" <<<"$graph" || { echo "FAIL: the graph lacks $edge" >&2; exit 1; }
+done
+echo "PASS: the health check dials the exchange's Elastic IP, the down alarm reads that check, both status check alarms read the exchange instance, and all three wait for the alerts topic's policy"
 if grep -n 'resource "aws_iam_access_key"' "$module"/*.tf; then echo "FAIL: an IAM access key is made in Terraform, so its secret would be in state" >&2; exit 1; fi
 [ -f "$aws/ses-smtp-key.sh" ] || { echo "FAIL: deploy/aws/ses-smtp-key.sh, which makes the SES SMTP key outside Terraform, does not exist" >&2; exit 1; }
 echo "PASS: no IAM access key is made in Terraform; deploy/aws/ses-smtp-key.sh makes the SES SMTP key, proved by 5.0a-5.0d below"
@@ -84,6 +91,7 @@ echo "PASS: ansible-playbook --syntax-check pilot-site.yml pilot.yml verifier.ym
 
 python3 -I "$root/check/pilot_compose.py"
 python3 -I "$root/check/pilot_front.py"
+python3 -I "$root/check/pilot_access_log.py"
 python3 -I "$root/check/pilot_play.py"
 python3 -I "$root/check/pilot_smoke_selftest.py"
 python3 -I "$root/check/pilot_secret_paths_selftest.py"

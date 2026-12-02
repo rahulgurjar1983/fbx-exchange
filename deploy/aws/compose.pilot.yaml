@@ -1,9 +1,19 @@
+x-journal: &journal
+  driver: journald
+  options:
+    tag: "{{.Name}}"
+
 services:
+  postgres:
+    logging: *journal
+  databases:
+    logging: *journal
   minio:
     profiles: !override ["local-store"]
   storage:
     profiles: !override ["local-store"]
   install:
+    logging: *journal
     depends_on: !override
       databases: { condition: service_completed_successfully }
     environment: !override
@@ -16,6 +26,7 @@ services:
     env_file: !override
       - ${FBX_SECRETS:-./secrets}/pilot-install.env
   exchange:
+    logging: *journal
     depends_on: !override
       net: { condition: service_started }
       install: { condition: service_completed_successfully }
@@ -39,7 +50,17 @@ services:
       - ${FBX_SECRETS:-./secrets}/pilot-exchange.env
       - ${FBX_PHASE_ENV:?FBX_PHASE_ENV must name the phase's exchange settings file}
   front:
+    logging: *journal
     volumes: !override
       - ./Caddyfile.pilot:/etc/caddy/Caddyfile:ro
       - /opt/fbx/caddy/data:/data
       - /opt/fbx/caddy/config:/config
+      - /opt/fbx/caddy/log:/var/log/fbx-front
+  net:
+    logging: *journal
+  kratos-database:
+    logging: *journal
+  kratos-migrate:
+    logging: *journal
+  kratos:
+    logging: *journal

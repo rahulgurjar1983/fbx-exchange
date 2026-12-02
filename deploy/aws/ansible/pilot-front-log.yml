@@ -1,0 +1,16 @@
+- name: The front log's files, whoever made them
+  ansible.builtin.find:
+    paths: /opt/fbx/caddy/log
+    file_type: file
+    hidden: true
+  register: front_log_files
+
+- name: Each front log file is uid 65532's and 0640, so only root and the front read it
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    owner: "65532"
+    group: "65532"
+    mode: "0640"
+  loop: "{{ front_log_files.files }}"
+  loop_control:
+    label: "{{ item.path }}"

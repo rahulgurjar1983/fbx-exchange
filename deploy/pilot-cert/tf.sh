@@ -13,7 +13,7 @@ account="$(aws sts get-caller-identity --query Account --output text)"
 [ "$account" = "$pilot_account" ] || { echo "these AWS credentials are account $account, not the pilot's $pilot_account; use AWS_PROFILE=fbx-pilot" >&2; exit 1; }
 vars="$config/pilot-cert.tfvars"
 key="$config/pilot-cert-ssh.pub"
-[ -f "$vars" ] || { echo "write $vars first (empty, or wallet_birth_height after W7)" >&2; exit 1; }
+[ -f "$vars" ] || { echo "write $vars first (custody_service = false until W10, true from W10; wallet_birth_height from W9)" >&2; exit 1; }
 [ -s "$key" ] || { echo "make the operator's key first: ssh-keygen -t ed25519 -f $config/pilot-cert-ssh" >&2; exit 1; }
 saved="$config/pilot-cert.plan"
 destroy_saved="$config/pilot-cert-destroy.plan"
