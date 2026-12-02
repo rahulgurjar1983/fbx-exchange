@@ -21470,7 +21470,7 @@ async fn an_old_arm_fired_between_a_rearm_s_commit_and_its_message_waits_for_the
     .await;
     ticking(&clock, until_archived(&s)).await;
     let key = armed_trader(&s, &clock, A, 5_000).await;
-    until_timers_looked(&s, &clock).await;
+    ticking(&clock, until_timers_looked(&s, &clock)).await;
     s.app.hold_timer_messages_for_test(true);
     let (answer, ()) = tokio::join!(
         s.call(&key, "POST", CANCEL_AFTER, arm_body(30_000, 1, 2)),
