@@ -423,8 +423,7 @@ impl Writer {
         let (restored_from, chain, book) = if let Some((at, chain, book)) = restored.from {
             (Some(at), chain, book)
         } else {
-            check(&mut db, Threshold::Unit).await?;
-            let records = db.records(1).await?;
+            let records = crate::replay::tail_from(&mut db, 1).await?;
             if records.is_empty() {
                 let (mut chain, launch) = match custody.clone() {
                     Some(terms) => Chain::launch_format_2(generation, now, RULE_VERSION_2, terms)?,
@@ -1177,8 +1176,11 @@ impl Writer {
         self.seals_skipped(now, &[scheduled], reason).await
     }
 
-    /// Journals in one transaction that the seals `scheduled` for each time did not happen, all
-    /// for one reason. Returns the last record.
+    /// Journals that the seals `scheduled` for each time did not happen, all for one reason, in
+    /// order, in transactions of at most [`fbx_budget::SKIPS_PER_TRANSACTION`] records, each
+    /// fenced by the lease, so a long outage's backlog never outlasts the writer's transaction
+    /// bound (plan 1zm slice 2). A stop between two leaves the earlier times journaled, which a
+    /// restart resumes after. Returns the last record.
     ///
     /// # Errors
     ///
@@ -1199,14 +1201,17 @@ impl Writer {
         if let Some(first) = scheduled.first() {
             self.book.check_scheduled(*first)?;
         }
-        let latch = self.stop.latch();
-        let mut tx = Tx::new(self.chain.clone(), now);
-        for time in scheduled {
-            self.book.skipped(&mut tx, *time, reason)?;
+        let mut position = self.chain.head().position;
+        for chunk in scheduled.chunks(fbx_budget::SKIPS_PER_TRANSACTION) {
+            let latch = self.stop.latch();
+            let mut tx = Tx::new(self.chain.clone(), now);
+            for time in chunk {
+                self.book.skipped(&mut tx, *time, reason)?;
+            }
+            position = tx.chain.head().position;
+            self.commit(tx).await?;
+            self.stop.unlatch(latch);
         }
-        let position = tx.chain.head().position;
-        self.commit(tx).await?;
-        self.stop.unlatch(latch);
         Ok(position)
     }
 
