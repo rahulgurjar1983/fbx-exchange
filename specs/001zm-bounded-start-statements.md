@@ -78,10 +78,15 @@ database has ended, since a session's counters are flushed when it ends
 (`fbx_test_db::journal_rows_read`). The tests `ANALYZE` a journal under 30,000 rows first, so the
 statistics cover every row and the plans are fixed. No test sleeps or measures time.
 
-- fbx-io `db.rs`: over 3,000 records and a recovery, `generations_through` reads 2 rows, a
-  recovery's append reads 3, and `generation_first_kind` finds the recovery reading 2.
+- fbx-io `db.rs`: over 3,000 records and a recovery, `generations_through` reads the 2
+  generation starts, a recovery's append reads 4 rows (the tail twice and the 2 starts), and
+  `generation_first_kind` reads at most the 2 starts per lookup.
 - fbx-server `writer.rs`: over 3,000 clock samples and 30 snapshots, a restart and a takeover from
-  the newest snapshot read only the tail after it, one launch and one snapshot record.
+  the newest snapshot read only the tail after it, the newest snapshot record and the launch.
+
+Postgres also counts one `journal_pkey` entry per range bound on `seq` a statement is planned
+with: the planner reads the index's real end (`get_actual_variable_range`). The tests add it as
+`PROBE`; it is one entry per bound, not per row.
 
 On `main` each is red by its row count (the whole journal, or every snapshot), not by time.
 
@@ -89,7 +94,8 @@ On `main` each is red by its row count (the whole journal, or every snapshot), n
 
 V20 is `CREATE OR REPLACE FUNCTION public.fbx_append`: no table lock, no data change, idempotent
 under refinery (applied once, by version). It runs when the exchange's `install` runs at start, as
-the journal's admin role, which has no `transaction_timeout`. Timed on the 1.1 M-row copy
+the journal's admin role, which has no `transaction_timeout`. On the 1.1 M-row copy it took
+0.16-0.17 s in one transaction, three runs in a row, and left no lock on `journal`
 (`journal-scan-plans.txt`). An older writer still running calls the new body from its next append;
 both bodies accept and refuse the same records. Steps: merge, build the images, roll the pilot as
 p5 did (W1, W8); expect the start to log "migrations applied" once; no wipe, no backfill.
