@@ -1251,7 +1251,8 @@ def price_hints(run, page):
 
     place(page, "buy", "95000.00", "0.0001")
     expect(open_rows(page, "95000.00")).to_have_count(1)
-    expect(page.get_by_label("USDT reserved")).not_to_have_text("0.000000")
+    expect(page.get_by_label("USDT reserved")).to_have_text(usdt(9_500_000))
+    expect(page.get_by_label("Fee reserved")).to_have_text("0.000000")
     settled(page)
     shown = page.get_by_label("USDT available").inner_text()
     reserved = units(page.get_by_label("USDT reserved").inner_text(), 6)
@@ -1265,7 +1266,7 @@ def price_hints(run, page):
     with_reserved = min((available + reserved - fee) // 9_500_000, int(real["max_lots"]))
     if with_reserved == lots:
         fail("the resting buy's reserve is too small to tell the available balance from the total")
-    passed(f"P5 the_available_balance_excludes_reserved_funds: with {reserved} micro-USDT reserved by a resting buy, the panel shows the available {shown} USDT and the most it can buy is floor((available - fee) / price) lots")
+    passed(f"P5 the_available_balance_excludes_reserved_funds: once the resting buy's entry batch seals and its fee reserve comes back, with {reserved} micro-USDT reserved by it, the panel shows the available {shown} USDT and the most it can buy is floor((available - fee) / price) lots")
 
     place(page, "buy", "1.00", "0.0001")
     expect(page.get_by_label("Order note", exact=True)).to_have_text("No sell can match this price now: " + SELL_EDGE + ".")
