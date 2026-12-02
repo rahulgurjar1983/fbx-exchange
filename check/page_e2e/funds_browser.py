@@ -150,8 +150,8 @@ def vendored_qr(t):
     got = (answer.status, hashlib.sha256(answer.body()).hexdigest(), answer.headers.get("content-security-policy"))
     if got != (200, QR_SHA256, b.CSP):
         b.fail(f"/vendor/qrcode.js answered {got}, not 200 with sha256 {QR_SHA256} under the page's CSP")
-    if not any(r.url == b.BASE + "/vendor/qrcode.js" for r in t.run.requests):
-        b.fail("the page did not load /vendor/qrcode.js")
+    if not any(r.url == f"{b.BASE}/vendor/qrcode.js?v={QR_SHA256}" for r in t.run.requests):
+        b.fail(f"the page did not load /vendor/qrcode.js?v={QR_SHA256}")
 
 
 def faucet_empty(t):
