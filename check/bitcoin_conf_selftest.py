@@ -20,6 +20,7 @@ EXPECTED = {
     "server": ["1"],
     "prune": ["150000"],
     "blockfilterindex": ["1"],
+    "dbcache": ["1000"],
     "listen": ["0"],
     "disablewallet": ["0"],
     "rpcbind": ["127.0.0.1"],
@@ -122,12 +123,9 @@ def main():
     try:
         conf = render(work)
         got = settings(conf)
-        if "dbcache" not in got or not got["dbcache"][0].isdigit():
-            fail(f"the rendered bitcoin.conf sets no numeric dbcache: {got.get('dbcache')}")
-        got.pop("dbcache")
         if got != EXPECTED:
             fail(f"the rendered bitcoin.conf is {got}, not {EXPECTED}")
-        print("PASS: the rendered bitcoin.conf has chain=main, prune=150000, blockfilterindex=1, no txindex, rpcbind=127.0.0.1 alone, listen=0 and no wallet, and the playbook creates no wallet")
+        print("PASS: the rendered bitcoin.conf has chain=main, prune=150000, blockfilterindex=1, dbcache=1000, no txindex, rpcbind=127.0.0.1 alone, listen=0 and no wallet, and the playbook creates no wallet")
 
         tarball = f"bitcoin-{pins['bitcoin_version']}-{pins['bitcoin_platform']}.tar.gz"
         release = work / "release"
