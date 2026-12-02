@@ -73,9 +73,14 @@ where a busy day bills US$0.05 per vCPU-hour above the baseline; the instance se
 zero credits the node runs at 20% of each vCPU. At the tip a block arrives about every 10 minutes and
 most of its transactions are already checked in the mempool, so 20% keeps up. A full re-sync would
 not: after a lost node volume, raise the type for the sync (a stop/start, section 2.3) and lower it
-after. A new alarm, `fbx-pilot-node-cpu-credits`, pages when the balance falls below 144 (six hours
-of earning), from `AWS/EC2` `CPUCreditBalance`, which EC2 publishes for every T instance at no
-charge; the alarm costs US$0.10 a month.
+after. A new alarm, `fbx-pilot-node-cpu-credits`, pages when the balance stays below 144 (six hours
+of earning) for 15 minutes, from `AWS/EC2` `CPUCreditBalance`, which EC2 publishes every 5 minutes
+for every T instance at no charge; the alarm costs US$0.10 a month. At full load on both vCPUs the
+node spends a net 96 credits an hour (120 spent, 24 earned), so 144 leaves about 90 minutes before
+throttling. **The balance starts at 0 after the type change** (credits are not carried over from
+`m7i.large`), so the node starts at its baseline and the alarm is in `ALARM` for about 6 hours
+after step 4 of 2.4; that page is expected. Missing data pages (fail closed), so a planned stop
+pages too.
 
 **AMD and the release binary.** `bitcoin-30.2-x86_64-linux-gnu.tar.gz` is one reproducible x86_64
 build for every x86_64 CPU; it picks its SHA-256 code at start from what the CPU reports, and AMD
@@ -92,7 +97,7 @@ does not touch it. Both types are EBS-optimised by default (F4: `EbsOptimizedSup
 | File | Change |
 |---|---|
 | `deploy/pilot/terraform/node.tf` | `instance_type = "t3a.medium"`; `credit_specification { cpu_credits = "standard" }` |
-| `deploy/pilot/terraform/alarms.tf` | `fbx-pilot-node-cpu-credits`: `AWS/EC2` `CPUCreditBalance`, `InstanceId`, Minimum over 1 hour below 144, missing data breaching, through the alarm topic |
+| `deploy/pilot/terraform/alarms.tf` | `fbx-pilot-node-cpu-credits`: `AWS/EC2` `CPUCreditBalance`, `InstanceId`, Minimum below 144 for three 5-minute periods, missing data breaching, through the alarm topic |
 | `deploy/pilot/ansible/pins.json` | `bitcoin_dbcache_mib` 4000 → 1000 |
 | `deploy/pilot/terraform/tests/node.tftest.hcl` | runs `the_custody_instance_is_a_t3a_medium_on_standard_credits` and `a_spent_cpu_credit_balance_pages` |
 | `check/bitcoin_conf_selftest.py` | the rendered `bitcoin.conf` must say `dbcache=1000` (it accepted any number before) |
@@ -150,18 +155,25 @@ On the build machine, `AWS_PROFILE=fbx-pilot`, on the merged commit `<c>`:
      `grep dbcache /srv/bitcoin/bitcoin.conf` gives 1000; `free -m` and
      `ps -o rss= -C bitcoind`, at 1 hour, 24 hours and 7 days: `available` at least 1,000 MiB and
      `journalctl -k | grep -ci oom` 0.
-   - `aws cloudwatch describe-alarms --alarm-names fbx-pilot-node-cpu-credits fbx-pilot-node-disk fbx-pilot-node-measure-missing --query 'MetricAlarms[].[AlarmName,StateValue]'`: all `OK` within 2 hours.
+   - `aws cloudwatch describe-alarms --alarm-names fbx-pilot-node-disk fbx-pilot-node-measure-missing --query 'MetricAlarms[].[AlarmName,StateValue]'`: both `OK` within 2 hours; `fbx-pilot-node-cpu-credits` `OK` within 8 hours (the balance earns 24 an hour from 0).
+   - Memory, measured, not spot-checked: install `sysstat` (Ubuntu's, as 1zb fact 32) and run
+     `sadc -S XALL 5` for 7 days; `sadf -j` gives `MemAvailable` every 5 s. **Rollback trigger**:
+     any sample under 500 MiB, any `oom-kill` line in `journalctl -k`, or `bitcoind` restarted by
+     systemd; then step 6 at once.
 6. **Rollback** (memory short, or the node misbehaves): check out the commit before `<c>`,
    `deploy/pilot/tf.sh plan` (back to `m7i.large`; the credit block's removal is a no-op by the
-   provider's diff rule) and `apply`, then `deploy/pilot/play.sh <that commit>` for `dbcache=4000`.
+   provider's diff rule; the credit alarm goes) and `apply`, then `deploy/pilot/play.sh <that commit>`
+   for `dbcache=4000`: the bigger instance first, the bigger cache after.
    Same stop/start, same 3 to 5 minutes. In a hurry, the same by hand:
    `aws ec2 stop-instances`, `aws ec2 modify-instance-attribute --instance-type m7i.large`,
    `aws ec2 start-instances`, and Terraform afterwards.
 
 ### 2.5 Not proven by this slice
 
-The 500 MiB and 400 MiB estimates and the custody service's 300 MiB: step 5 measures the first two;
-the service's comes with 1zb. A memory alarm needs the agent to publish `mem_available` first
+The 500 MiB and 400 MiB estimates and the custody service's 300 MiB are estimates; the margin of
+about 1,400 MiB is what absorbs an error in them. Step 5's 7-day sampling measures the first two
+with a hard rollback trigger; the service's comes with 1zb, and question 2's memory alarm should be
+in place before it. A reindex or re-sync is not run on this size (2.1). A memory alarm needs the agent to publish `mem_available` first
 (F11): see section 5, question 2.
 
 ## 3. Slice B: replace the NAT gateway (plan; built after approval)
@@ -191,7 +203,7 @@ custody host's last network layer for US$7.50 a month; (d) is what the owner dec
 `t3a.micro` (1 GiB), not `t3a.nano` (512 MiB): Ubuntu with the SSM agent and unattended upgrades
 is tight in 512 MiB, for US$3.43 a month more. Standard credits, like the node.
 
-**Saving:** 36.50 − 11.15 = **US$25.35 a month**, plus US$0.045 per GB through the gateway (US$34.50
+**Saving:** 36.50 − 11.15 − 0.10 (the status alarm) = **US$25.25 a month**, plus US$0.045 per GB through the gateway (US$34.50
 in November's sync month). Internet egress (US$0.09/GB) is the same either way.
 
 ### 3.2 Design
@@ -199,9 +211,10 @@ in November's sync month). Internet egress (US$0.09/GB) is the same either way.
 - `aws_instance.nat`: ami `var.custody_ami`, `t3a.micro`, public subnet, `source_dest_check = false`,
   standard credits, IMDSv2 required, hop limit 1, no key pair, its own role with
   `AmazonSSMManagedInstanceCore` only, root 8 GB encrypted gp3, `user_data_replace_on_change = true`.
-- User data (cloud-init): `net.ipv4.ip_forward=1` in `/etc/sysctl.d/`, and an nftables table
-  `inet fbx_nat` with `postrouting` `ip saddr 10.81.1.0/24 oifname <primary> masquerade` and a
-  `forward` chain that accepts only from `10.81.1.0/24` out and established/related back; enabled
+- User data (cloud-init, a `templatefile` with the private subnet's CIDR as its one input):
+  `net.ipv4.ip_forward=1` in `/etc/sysctl.d/`, and an nftables table `inet fbx_nat` with
+  `postrouting` `ip saddr <private CIDR> oifname <primary> masquerade` and a `forward` chain that
+  accepts only from the private CIDR out and established/related back; enabled
   `nftables.service` so it survives a reboot.
 - `aws_security_group.nat`: inbound all protocols **from `10.81.1.0/24` only** (inline, no separate
   rule resource); outbound all. Nothing inbound from the internet.
@@ -223,7 +236,8 @@ and reconnect when it is back (`bitcoind` keeps its chain); Session Manager, the
 (metrics buffer, then resume), apt and the custody service's calls out wait. chrony uses Amazon
 Time Sync at 169.254.169.123 and DNS uses the VPC resolver; neither goes through the NAT. The NAT
 instance is cattle: `tf.sh apply -replace=aws_instance.nat` makes a new one without touching the
-node, so losing it never needs a way into the node.
+node, so losing it never needs a way into the node: `deploy/pilot/tf.sh plan -replace=aws_instance.nat`
+then `deploy/pilot/tf.sh apply` (tf.sh takes extra arguments on `plan` only).
 
 ### 3.3 Tests (offline, on mock providers, as the existing ones)
 
@@ -239,7 +253,7 @@ of 3.2. None of these proves forwarding works; the rehearsal does.
 
 A throwaway root module `deploy/pilot/nat-rehearsal/` with local state, run by the operator:
 VPC `10.99.0.0/16`, public and private subnets, internet gateway, the NAT instance exactly as 3.2
-(same module code, same AMI, same user data), its address, and a test instance `t3a.micro` in the
+(same module code, same AMI, the same user data template given `10.99.1.0/24`), its address, and a test instance `t3a.micro` in the
 private subnet with an SSM-only role. Prove, in order:
 
 1. The test instance is `Online` in `aws ssm describe-instance-information` with no other way out
@@ -265,11 +279,16 @@ Cost: two `t3a.micro` for 2 hours 3.8¢, one address 1¢, two 8 GB roots 0.4¢, 
    and `getpeerinfo` on it shows 10 connections.
    **Rollback without the node:** `aws ec2 replace-route --route-table-id rtb-097e80f7f46f4b9f1
    --destination-cidr-block 0.0.0.0/0 --nat-gateway-id nat-096bf837aecf6067a` from the build
-   machine, then `egress = "both"` in tfvars. The gateway is still there, so this always works.
+   machine, then `egress = "both"` in tfvars and a plan that changes nothing. It needs only the
+   operator's AWS credentials and the gateway, which still exists at this step; check it is
+   `available` first (`aws ec2 describe-nat-gateways --nat-gateway-ids nat-096bf837aecf6067a`).
+   Then open a **new** Session Manager session to prove the way in.
 3. Soak 48 hours: both alarms `OK`, measurement lines arriving, the node `Online`.
 4. `egress = "instance_only"`: the plan deletes only `aws_nat_gateway.pilot` and `aws_eip.nat`
    (the one planned deletion; the operator reads it in `tf.sh show`). After this the rollback is
-   `egress = "instance"` again, which recreates a gateway in a few minutes with a new address.
+   `egress = "both"`: one apply creates a new gateway with a new address, waits until it is
+   `available` (the provider's create waits), then points the private route at it, because the
+   route depends on the gateway. Check with a new Session Manager session to the node.
 
 ## 4. Budget
 
@@ -286,9 +305,9 @@ November's steady rate, about US$6.90 a day (about US$210 a month), is why 200 f
 | Slice | Before | After | Saving a month |
 |---|---|---|---|
 | A | `m7i.large` 73.58 | `t3a.medium` 27.45 + credit alarm 0.10 | **46.03** |
-| B | gateway 32.85 + address 3.65 = 36.50, + 0.045/GB | NAT instance 6.86 + address 3.65 + root 0.64 = 11.15 | **25.35**, + 0.045/GB |
+| B | gateway 32.85 + address 3.65 = 36.50, + 0.045/GB | NAT instance 6.86 + address 3.65 + root 0.64 + status alarm 0.10 = 11.25 | **25.25**, + 0.045/GB |
 
-Together about US$71 a month off a rate near US$210: about US$139 after both, under the budget
+Together about US$71 a month (46.03 + 25.25) off a rate near US$210: about US$139 after both, under the budget
 the owner first approved.
 
 **Questions (recommended default first):**
@@ -300,4 +319,13 @@ the owner first approved.
 
 ## 6. Review
 
-To be filled with the adversarial review's findings and the answers.
+Codex (`gpt-6.1-terra`, medium, read-only), 2026-12-02, on this plan and the diff
+(`/home/oem/claude/fbx-next/design-review-2026-11-18/node-cost-codex1.txt`):
+
+| # | Finding | Answer |
+|---|---|---|
+| P1 | The memory margin subtracts estimates from an estimate; spot checks do not bound peaks | Accepted in part: the estimates stay, named as such, with about 1,400 MiB margin; 2.4 step 5 now samples `MemAvailable` every 5 s for 7 days with a hard rollback trigger (under 500 MiB, an OOM kill, a `bitcoind` restart). No reindex on this size |
+| P1 | After `instance_only`, rolling back to `instance` keeps routing through the NAT instance | Fixed: the rollback is `egress = "both"` (new gateway, route after it is available) and a new Session Manager session; before the gateway goes, `replace-route` after checking the gateway is `available` |
+| P2 | One-hour credit alarm too slow; the balance starts near 0 after the change, so the 2-hour OK check is wrong | Fixed: three 5-minute periods (test then code, two commits); 2.1 and 2.4 say the balance starts at 0, the alarm is expected for about 6 hours, OK within 8 |
+| P2 | Rehearsal CIDR differs from the fixed rule; `tf.sh apply -replace` is refused | Fixed: the user data is a template of the private CIDR; `-replace` goes on `tf.sh plan` |
+| P3 | Slice B saving omits the status alarm; the test does not pin period or evaluations | Fixed: US$25.25; the test pins period 300 and 3 evaluations |
