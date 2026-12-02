@@ -1,6 +1,8 @@
+import hashlib
 import http.client
 import json
 import os
+import re
 import secrets
 import shutil
 import socket
@@ -35,6 +37,8 @@ PAGE_HEADERS = {
     "referrer-policy": "no-referrer",
 }
 HSTS = "max-age=31536000"
+SITE = DEPLOY / "front" / "site"
+SITE_PATHS = ["/", "/app.js", "/app.css", "/icon.svg", "/vendor/qrcode.js"]
 results = []
 
 
@@ -210,16 +214,21 @@ class Stub:
         return [line for line in logs(self.name).splitlines() if line.startswith(("GET ", "POST ", "HEAD "))]
 
 
-def fetch(ip, port, path, tls=None):
+def fetch(ip, port, path, tls=None, extra=""):
     raw = socket.create_connection((ip, port), timeout=10)
     sock = tls.wrap_socket(raw, server_hostname=CADDY_DOMAIN) if tls else raw
-    sock.sendall(f"GET {path} HTTP/1.1\r\nHost: {CADDY_DOMAIN}\r\nConnection: close\r\n\r\n".encode())
+    sock.sendall(f"GET {path} HTTP/1.1\r\nHost: {CADDY_DOMAIN}\r\n{extra}Connection: close\r\n\r\n".encode())
     response = http.client.HTTPResponse(sock)
     response.begin()
     body = response.read().decode(errors="replace")
     headers = {k.lower(): v for k, v in response.getheaders()}
     sock.close()
     return response.status, headers, body
+
+
+def fingerprinted(index):
+    return re.sub(r'((?:href|src)="/([^"?#]+))"',
+                  lambda m: f'{m.group(1)}?v={hashlib.sha256((SITE / m.group(2)).read_bytes()).hexdigest()}"', index)
 
 
 def caddy_checks(run, tmp, front_image):
@@ -268,14 +277,17 @@ def caddy_checks(run, tmp, front_image):
         for number, name in names:
             check(number, name, [why])
         return
-    index = (DEPLOY / "front" / "site" / "index.html").read_text()
-    pages = {path: fetch(ip, 8443, path, tls) for path in ["/", "/app.js", "/v1/markets", "/auth/self-service/login/browser", *ADMIN_PATHS]}
+    index = fingerprinted((SITE / "index.html").read_text())
+    pages = {path: fetch(ip, 8443, path, tls) for path in [*SITE_PATHS, "/v1/markets", "/auth/self-service/login/browser", *ADMIN_PATHS]}
     plain = fetch(ip, 8000, "/v1/markets")
+    etag = pages["/app.css"][1].get("etag", "")
+    again = fetch(ip, 8443, "/app.css", tls, f"If-None-Match: {etag}\r\n")
+    missing = fetch(ip, 8443, "/missing.css", tls)
 
     problems = []
     status, _, body = pages["/"]
     if status != 200 or body != index:
-        problems.append(f"/ answered {status} with {body[:60]!r}, not the page's index.html")
+        problems.append(f"/ answered {status} with {body[:60]!r}, not the page's index.html naming each file as ?v=<its sha256>")
     if pages["/app.js"][0] != 200 or STUB_BODY in pages["/app.js"][2]:
         problems.append("/app.js is not served from /srv/site")
     for path in ("/v1/markets", "/auth/self-service/login/browser"):
@@ -295,6 +307,19 @@ def caddy_checks(run, tmp, front_image):
     for key, want in PAGE_HEADERS.items():
         if pages["/"][1].get(key) != want:
             problems.append(f"/ has {key} {pages['/'][1].get(key)!r}, not {want!r}")
+    for path in SITE_PATHS:
+        if pages[path][1].get("cache-control") != "no-cache":
+            problems.append(f"{path} has Cache-Control {pages[path][1].get('cache-control')!r}, not 'no-cache'")
+    if not etag or (again[0], again[1].get("cache-control")) != (304, "no-cache"):
+        problems.append(f"/app.css asked again with its ETag {etag!r} answered {again[0]} with Cache-Control "
+                        f"{again[1].get('cache-control')!r}, not 304 with 'no-cache'")
+    if (missing[0], missing[1].get("cache-control")) != (404, "no-cache"):
+        problems.append(f"/missing.css answered {missing[0]} with Cache-Control {missing[1].get('cache-control')!r}, not 404 with 'no-cache'")
+    for path in ("/v1/markets", "/auth/self-service/login/browser"):
+        control = pages[path][1].get("cache-control")
+        print(f"2.4 {path} through the pilot Caddy carries Cache-Control {control!r}, the exchange stub's own (none)")
+        if control is not None:
+            problems.append(f"{path} gained Cache-Control {control!r} from Caddy; the exchange's answers keep their own")
     status, headers, _ = plain
     if status != 308 or headers.get("location") != f"https://{CADDY_DOMAIN}/v1/markets":
         problems.append(f"http://{CADDY_DOMAIN}/v1/markets answered {status} to {headers.get('location')!r}, not 308 to https")

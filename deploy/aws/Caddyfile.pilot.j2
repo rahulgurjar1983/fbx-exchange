@@ -34,6 +34,7 @@ https://{{ pilot_domain }} {
 			Content-Security-Policy "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'"
 			X-Content-Type-Options nosniff
 			Referrer-Policy no-referrer
+			Cache-Control no-cache
 		}
 		root * /srv/site
 		file_server

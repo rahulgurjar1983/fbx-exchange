@@ -2374,6 +2374,14 @@ impl App {
         self.state.ended.borrow().is_some() || self.state.ended.has_changed().is_err()
     }
 
+    /// Ready once the service loop has beaten at or after `at` on the service's monotonic
+    /// clock, so a request's gate judges the loop from a turn taken after a clock moved to `at`.
+    #[cfg(feature = "test-util")]
+    pub async fn beat_at_for_test(&self, at: Duration) {
+        let mut beat = self.state.beat.clone();
+        let _ = beat.wait_for(|(beaten, _)| *beaten >= at).await;
+    }
+
     /// Serves the routes on `listener` until it fails. The routes read each client's address
     /// from the connection, so they must be served this way, with connect info.
     ///
