@@ -11612,11 +11612,9 @@ async fn pending_expires_and_does_not_survive_restart() {
             .checked_sub(Duration::from_micros(1))
             .expect("an age above one microsecond"),
     );
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "lets the loop run two ticks on the advanced clock before the page is read"
-    )]
-    tokio::time::sleep(fbx_budget::TICK * 2).await;
+    tokio::time::timeout(GIVE_UP, s.app.beat_at_for_test(clock.monotonic()))
+        .await
+        .expect("the loop beats on the advanced clock");
     let (status, page) = pending_page(&s, &key, "").await;
     assert_eq!(status, 200, "{page}");
     assert_eq!(

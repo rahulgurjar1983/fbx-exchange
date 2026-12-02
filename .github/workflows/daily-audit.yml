@@ -31,11 +31,8 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           persist-credentials: false
-      - name: this repo's own Rust, Cargo and tool homes on the box (spec 1f)
-        run: |
-          echo "CARGO_HOME=$HOME/.cache/fbx-ci/cargo" >> "$GITHUB_ENV"
-          echo "RUSTUP_HOME=$HOME/.cache/fbx-ci/rustup" >> "$GITHUB_ENV"
-          echo "$HOME/.cache/fbx-ci/cargo/bin" >> "$GITHUB_PATH"
+      - name: this runner's slot, its own Rust, Cargo and tool homes and MinIO data (plan 1zh)
+        run: check/ci_slot.sh
       - name: remove what an earlier cancelled run of this repo left (spec 1f)
         run: check/ci_cleanup.sh
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
