@@ -167,3 +167,53 @@ pub async fn hold_lease_clock(admin_url: &str) {
     drop(client);
     let _ = driven.await;
 }
+
+/// The journal rows every session of the database `admin_url` reaches has read so far (plan 1zm).
+///
+/// The count is the rows its sequential scans of `public.journal` returned (`seq_tup_read`) plus
+/// the entries its scans of the journal's indexes returned (`idx_tup_read`), from Postgres's
+/// cumulative statistics.
+///
+/// A session's counters reach the statistics when it ends, before it leaves
+/// `pg_stat_activity`, so this first ends every other client session of the database and waits
+/// for each to exit (`pg_terminate_backend` with a timeout), then checks none is left. Call it
+/// before and after the path under test and take the difference.
+///
+/// # Panics
+///
+/// Panics if a statement fails or a session is still there after the wait.
+pub async fn journal_rows_read(admin_url: &str) -> i64 {
+    let (client, connection) = tokio_postgres::connect(admin_url, tokio_postgres::NoTls)
+        .await
+        .expect("the database owner connects");
+    let driven = tokio::spawn(connection);
+    let others = "FROM pg_catalog.pg_stat_activity WHERE datname = pg_catalog.current_database() \
+                  AND backend_type = 'client backend' AND pid <> pg_catalog.pg_backend_pid()";
+    client
+        .query(
+            &format!("SELECT pg_catalog.pg_terminate_backend(pid, 60000) {others}"),
+            &[],
+        )
+        .await
+        .expect("the other sessions are ended");
+    let left: i64 = client
+        .query_one(&format!("SELECT count(*) {others}"), &[])
+        .await
+        .expect("the sessions are counted")
+        .get(0);
+    assert_eq!(left, 0, "every other session of the database has exited");
+    let read: i64 = client
+        .query_one(
+            "SELECT (coalesce((SELECT seq_tup_read FROM pg_catalog.pg_stat_user_tables \
+                               WHERE relid = 'public.journal'::regclass), 0) \
+                   + coalesce((SELECT sum(idx_tup_read) FROM pg_catalog.pg_stat_user_indexes \
+                               WHERE relid = 'public.journal'::regclass), 0))::bigint",
+            &[],
+        )
+        .await
+        .expect("the journal's read counters")
+        .get(0);
+    drop(client);
+    let _ = driven.await;
+    read
+}

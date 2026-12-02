@@ -648,6 +648,11 @@ impl JournalDb {
     /// writer restored from a snapshot knows the generations used before it (record format 2,
     /// section 1).
     ///
+    /// It reads only the records that start a generation, through `journal_kind_seq`: the
+    /// database lets only a `launch` at sequence number 1, a `region_loss_recovery` or a
+    /// `format_upgrade` start one, so their generations are every generation at or before
+    /// `last`, and the read does not grow with the journal (plan 1zm).
+    ///
     /// # Errors
     ///
     /// Fails on a database error or a malformed row.
@@ -656,10 +661,7 @@ impl JournalDb {
         let last = seq_param(last)?;
         bounded(self.bounds.statement, async {
             self.client
-                .query(
-                    "SELECT DISTINCT generation FROM journal WHERE seq <= $1",
-                    &[&last],
-                )
+                .query(GENERATIONS_THROUGH, &[&last])
                 .await?
                 .iter()
                 .map(|r| generation(r.get(0)))
@@ -1454,6 +1456,12 @@ const KIND_PAGE: &str = "SELECT line FROM journal WHERE kind = $1 AND seq > $2 A
 const NEWEST_OF_KIND: &str = "SELECT line FROM journal WHERE kind = $1 AND seq > $2 \
                               AND seq <= $3 ORDER BY seq DESC LIMIT 1";
 const RECORD_AT: &str = "SELECT line FROM journal WHERE seq = $1";
+const GENERATIONS_THROUGH: &str = "SELECT generation FROM journal \
+                                   WHERE kind IN ('launch', 'region_loss_recovery', 'format_upgrade') \
+                                   AND seq <= $1";
+const GENERATION_FIRST_KIND: &str = "SELECT kind FROM journal WHERE generation = $1 \
+                                     AND kind IN ('launch', 'region_loss_recovery', 'format_upgrade') \
+                                     ORDER BY seq LIMIT 1";
 /// The most outcomes one published page may hold.
 const MAX_PUBLISHED_PAGE: i64 = 1_000;
 const PUBLISHED_PAGE: &str = "SELECT c.line, o.seq, o.generation, EXISTS (\
@@ -1532,6 +1540,31 @@ pub async fn launch_record(client: &mut Client) -> Result<Option<Record>, IoErro
         Ok(launch
             .map(|row| Record::parse_line(row.get(0)))
             .transpose()?)
+    })
+    .await
+}
+
+/// The kind of the first record of `generation` in the journal `client` reads, or none if the
+/// journal holds no record of it (plan 1zm).
+///
+/// A generation's first record is the only one that may start it: a `launch`, a
+/// `region_loss_recovery` or a `format_upgrade`, as the database enforces. So it is found among
+/// those records through `journal_kind_seq`, and the read does not grow with the records before
+/// the generation.
+///
+/// # Errors
+///
+/// Fails on a database error or a read that outlasts its bound.
+pub async fn generation_first_kind(
+    client: &Client,
+    generation: Generation,
+) -> Result<Option<String>, IoError> {
+    let raw = generation.get().to_be_bytes();
+    bounded(fbx_budget::STATEMENT_BOUND, async {
+        Ok(client
+            .query_opt(GENERATION_FIRST_KIND, &[&raw.as_slice()])
+            .await?
+            .and_then(|row| row.get::<_, Option<String>>(0)))
     })
     .await
 }
