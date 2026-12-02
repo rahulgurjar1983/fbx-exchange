@@ -27,6 +27,7 @@ use tokio::process::{Child, ChildStderr, ChildStdin, Command};
 use tokio_postgres::{Client, NoTls};
 
 const SYNCED: &str = "A9FEA97B,169.254.169.123,4,1793842916.137732219,0.000000412,0.000000150,0.000000900,-8.124,0.001,0.010,0.000022000,0.000106000,16.0,Normal";
+const UNSYNCED: &str = "00000000,,0,0.000000000,0.000000000,0.000000000,0.000000000,0.000,0.000,0.000,1.000000000,1.000000000,0.0,Not synchronised";
 const FORMAT_2_LINES: &str = include_str!("../../fbx-journal/tests/record_lines_format2.json");
 const MAINNET_LINES: &str = include_str!("../../fbx-journal/tests/record_lines_mainnet.json");
 const RAIL: &str = "BTC/bitcoin-regtest";
@@ -600,8 +601,11 @@ impl Journal {
 
     fn exchange_settings(&self, mode: Mode) -> Vec<(String, String)> {
         let master = write(self.dir.path(), "master.key", &"ab".repeat(32));
+        let state = self.dir.path().join("state");
+        std::fs::create_dir_all(&state).expect("the state directory");
         let path = |p: &Path| p.display().to_string();
         let mut settings: Vec<(String, String)> = [
+            ("FBX_STATE_DIR", path(&state)),
             ("FBX_JOURNAL_URL", self.url.clone()),
             ("FBX_KEYS_URL", self.keys_url.clone()),
             ("FBX_MASTER_KEY_FILE", path(&master)),
@@ -1850,6 +1854,204 @@ async fn a_used_generation_is_refused_before_any_change() {
     let mut x = j.exchange(Mode::Primary).await;
     x.serving().await;
     x.stop().await;
+}
+
+async fn walk_row(j: &Journal) -> (i64, Option<i64>, Option<String>) {
+    let row = j
+        .owner()
+        .await
+        .query_one(
+            "SELECT through, breach_first, breach FROM archive_walk WHERE id = 1",
+            &[],
+        )
+        .await
+        .expect("the walk row");
+    (row.get(0), row.get(1), row.get(2))
+}
+
+#[tokio::test]
+async fn a_recovery_over_a_recorded_breach_is_refused_before_any_change() {
+    let (j, checkpoint, _, _, end) = two_stored_segments().await;
+    let key = j.defined().await[0].key;
+    let first = i64::try_from(key.first()).expect("a sequence");
+    j.owner()
+        .await
+        .execute(
+            "UPDATE archive_walk SET breach_first = $1, breach_generation = $2, breach = 'the object is not its defined segment' WHERE id = 1",
+            &[&first, &key.generation().get().to_be_bytes().to_vec()],
+        )
+        .await
+        .expect("a recorded breach");
+    let before = j.contents().await;
+    let walk = walk_row(&j).await;
+    let g = fresh_generation();
+    for (mode, args) in [
+        (
+            Mode::Verifier,
+            cut_verified(checkpoint.position.seq(), g, checkpoint),
+        ),
+        (Mode::Primary, cut_at(end.position.seq(), g)),
+    ] {
+        let run = j.fixture(mode, &args).await;
+        run.refused("\"A recorded archive breach\" in docs/pilot-runbook.md");
+        assert!(
+            run.stderr.contains(&key.to_string()),
+            "the refusal names the breached key {key}: {run:?}"
+        );
+        assert_eq!(j.contents().await, before, "a refusal changes nothing");
+        assert_eq!(walk_row(&j).await, walk, "the breach is kept as it was");
+        assert!(j.lease_free().await, "the lease is given back");
+    }
+}
+
+#[tokio::test]
+async fn a_recovery_with_a_breach_marker_in_the_state_dir_is_refused_before_any_change() {
+    let (j, checkpoint, _, _, end) = two_stored_segments().await;
+    let key = j.defined().await[0].key;
+    let state = j.dir.path().join("state");
+    std::fs::create_dir_all(&state).expect("the state directory");
+    std::fs::write(
+        state.join("breach-not-recorded"),
+        format!("key {key}\nat 1\nwhy the breach row failed\n"),
+    )
+    .expect("a breach marker");
+    let before = j.contents().await;
+    let walk = walk_row(&j).await;
+    let g = fresh_generation();
+    for (mode, args) in [
+        (
+            Mode::Verifier,
+            cut_verified(checkpoint.position.seq(), g, checkpoint),
+        ),
+        (Mode::Primary, cut_at(end.position.seq(), g)),
+    ] {
+        let mut settings = j.fixture_settings(Some(mode));
+        settings.push(("FBX_STATE_DIR".to_owned(), state.display().to_string()));
+        let refusal = run(&settings, &args).await;
+        refusal.refused("\"Clearing a breach marker\" in docs/pilot-runbook.md");
+        assert!(
+            refusal.stderr.contains(&key.to_string()),
+            "the refusal names the marked key {key}: {refusal:?}"
+        );
+        assert_eq!(j.contents().await, before, "a refusal changes nothing");
+        assert_eq!(walk_row(&j).await, walk, "the walk row is kept as it was");
+        assert!(j.lease_free().await, "the lease is never taken");
+    }
+}
+
+#[tokio::test]
+async fn a_recovery_on_an_untrusted_clock_excuses_no_expiry() {
+    let j = journal().await;
+    let day = u64::try_from(fbx_budget::RETENTION_DAY.as_micros()).expect("a day");
+    let old = UtcMicros::new(now().get() - 7 * day);
+    let db = JournalDb::connect(&j.url, "the test's writer", LEASE)
+        .await
+        .expect("the lease is free");
+    let mut writer = Writer::start(db, j.store(), fresh_generation(), old, 900)
+        .await
+        .expect("the writer starts at a time a week ago");
+    let mut ends = Vec::new();
+    for n in 1..4 {
+        writer
+            .house_address(RAIL, house(n), old)
+            .await
+            .expect("a house address a week ago");
+        ends.push(archive(&mut writer).await);
+    }
+    writer
+        .release()
+        .await
+        .expect("the writer gives its lease back");
+    j.owner()
+        .await
+        .execute(
+            "UPDATE segment SET defined_at = to_timestamp($1::bigint / 1000000.0)",
+            &[&i64::try_from(old.get()).expect("a time")],
+        )
+        .await
+        .expect("every segment defined a week ago");
+    let defined = j.defined().await;
+    let before_last = defined[defined.len() - 2].key;
+    s3().delete_object()
+        .bucket(&j.bucket)
+        .key(before_last.to_string())
+        .send()
+        .await
+        .expect("a lock allows a delete marker");
+    let before = j.contents().await;
+    let end = ends.last().expect("an end").position.seq();
+    let chrony_dir = j.dir.path().join("chrony-unsynced");
+    std::fs::create_dir(&chrony_dir).expect("a directory");
+    let chronyc = chronyc(&chrony_dir);
+    write(&chrony_dir, "tracking", &format!("{UNSYNCED}\n"));
+    let mut settings = j.fixture_settings(Some(Mode::Primary));
+    settings.push(("FBX_CHRONYC".to_owned(), chronyc.display().to_string()));
+    let refused = run(&settings, &cut_at(end, fresh_generation())).await;
+    refused.refused("the clock is not trusted, so no expiry is excused");
+    assert!(
+        refused.stderr.contains(&before_last.to_string()),
+        "the refusal names the missing segment {before_last}: {refused:?}"
+    );
+    assert_eq!(j.contents().await, before, "a refusal changes nothing");
+    assert!(j.lease_free().await, "the lease is given back");
+}
+
+#[tokio::test]
+async fn a_recovery_with_no_chronyc_says_no_expiry_is_excused() {
+    let j = journal().await;
+    let day = u64::try_from(fbx_budget::RETENTION_DAY.as_micros()).expect("a day");
+    let old = UtcMicros::new(now().get() - 7 * day);
+    let db = JournalDb::connect(&j.url, "the test's writer", LEASE)
+        .await
+        .expect("the lease is free");
+    let mut writer = Writer::start(db, j.store(), fresh_generation(), old, 900)
+        .await
+        .expect("the writer starts at a time a week ago");
+    let mut ends = Vec::new();
+    for n in 1..4 {
+        writer
+            .house_address(RAIL, house(n), old)
+            .await
+            .expect("a house address a week ago");
+        ends.push(archive(&mut writer).await);
+    }
+    writer
+        .release()
+        .await
+        .expect("the writer gives its lease back");
+    j.owner()
+        .await
+        .execute(
+            "UPDATE segment SET defined_at = to_timestamp($1::bigint / 1000000.0)",
+            &[&i64::try_from(old.get()).expect("a time")],
+        )
+        .await
+        .expect("every segment defined a week ago");
+    let defined = j.defined().await;
+    let before_last = defined[defined.len() - 2].key;
+    s3().delete_object()
+        .bucket(&j.bucket)
+        .key(before_last.to_string())
+        .send()
+        .await
+        .expect("a lock allows a delete marker");
+    let before = j.contents().await;
+    let end = ends.last().expect("an end").position.seq();
+    let missing = j.dir.path().join("no-chronyc-here");
+    assert!(!missing.exists(), "no program at {}", missing.display());
+    let mut settings = j.fixture_settings(Some(Mode::Primary));
+    settings.push(("FBX_CHRONYC".to_owned(), missing.display().to_string()));
+    let refused = run(&settings, &cut_at(end, fresh_generation())).await;
+    refused.refused("the clock is not trusted, so no expiry is excused");
+    assert!(
+        refused
+            .stderr
+            .contains(&format!("FBX_CHRONYC {}", missing.display()))
+            && refused.stderr.contains(&before_last.to_string()),
+        "the refusal names the missing chronyc and the missing segment {before_last}: {refused:?}"
+    );
+    assert_eq!(j.contents().await, before, "a refusal changes nothing");
+    assert!(j.lease_free().await, "the lease is given back");
 }
 
 fn in_phase(

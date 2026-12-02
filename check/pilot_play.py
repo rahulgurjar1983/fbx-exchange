@@ -189,7 +189,34 @@ def host_env_per_phase(hosts):
         if env.get("FBX_INVITES_DIR") != "/opt/fbx/invites":
             problems.append(f"{phase}: host.env FBX_INVITES_DIR={env.get('FBX_INVITES_DIR')}")
         problems += phase_exchange_env(host, phase, env)
+        problems += exchange_state_dir(host, phase)
+    problems += exchange_state_dir_before_the_stack()
+    if "production" in hosts and hosts["production"][1][0] == 0:
+        host = hosts["production"][0]
+        sh(host.name, "rm -rf /opt/fbx/exchange-state")
+        rc, out = host.play("production")
+        if rc != 0:
+            problems.append(f"production: the play on a host without /opt/fbx/exchange-state (one made before it) exited {rc}: {out[-400:]}")
+        problems += exchange_state_dir(host, "production, played again on a host made before it")
     check("3.5", "host_env_holds_1_day_in_certification_and_2557_in_production", problems)
+
+
+def exchange_state_dir(host, phase):
+    state = sh(host.name, "stat -c '%a %U %F' /opt/fbx/exchange-state", check=False).stdout.split()
+    if state != ["700", "fbx", "directory"]:
+        return [f"{phase}: /opt/fbx/exchange-state is {state}, not a 700 directory owned by fbx"]
+    return []
+
+
+def exchange_state_dir_before_the_stack():
+    ansible = AWS / "ansible"
+    tasks = yaml.safe_load((ansible / "pilot.yml").read_text())[0]["tasks"]
+    if not tasks or tasks[0].get("ansible.builtin.import_tasks") != "pilot-common.yml":
+        return ["pilot.yml does not make the host's common ground, with /opt/fbx/exchange-state, before anything else"]
+    common = yaml.safe_load((ansible / "pilot-common.yml").read_text())
+    if not any(t.get("ansible.builtin.import_tasks") == "pilot-dirs.yml" for t in common):
+        return ["pilot-common.yml does not import pilot-dirs.yml, the directories the check's host is made with"]
+    return []
 
 
 def phase_exchange_env(host, phase, env):
@@ -367,13 +394,16 @@ def wipe_and_restart(run, image):
     )
     docker("exec", "-i", host.name, "bash", "-c", "cat > /usr/local/bin/systemctl; chmod 755 /usr/local/bin/systemctl", stdin=shim)
     seed = ("docker volume create --label com.docker.compose.project=fbx --label com.docker.compose.volume=postgres fbx_postgres >/dev/null; "
-            "install -d -m 0700 /opt/fbx/state/secrets; echo key > /opt/fbx/state/secrets/master_key")
+            "install -d -m 0700 /opt/fbx/state/secrets; echo key > /opt/fbx/state/secrets/master_key; "
+            "install -d -m 0700 /opt/fbx/exchange-state; echo key > /opt/fbx/exchange-state/breach-not-recorded")
     sh(host.name, seed)
     sh(host.name, "systemctl restart fbx-pilot")
     if sh(host.name, "docker volume inspect fbx_postgres", check=False).returncode != 0:
         problems.append("restart removed fbx_postgres")
     if not host.exists("/opt/fbx/state/secrets/master_key"):
         problems.append("restart removed /opt/fbx/state")
+    if not host.exists("/opt/fbx/exchange-state/breach-not-recorded"):
+        problems.append("restart removed the breach marker")
     wipe = AWS / "pilot-wipe.sh"
     if not wipe.is_file():
         problems.append(f"{wipe.relative_to(ROOT)} does not exist")
@@ -385,6 +415,8 @@ def wipe_and_restart(run, image):
             problems.append("after the wipe fbx_postgres is still there")
         if host.exists("/opt/fbx/state"):
             problems.append("after the wipe /opt/fbx/state is still there")
+        if host.exists("/opt/fbx/exchange-state"):
+            problems.append("after the wipe /opt/fbx/exchange-state, with its breach marker, is still there")
         calls = sh(host.name, "cat /var/log/systemctl.calls", check=False).stdout.splitlines()
         if "stop fbx-pilot" not in calls:
             problems.append(f"the wipe did not stop the unit first: {calls}")
@@ -392,7 +424,7 @@ def wipe_and_restart(run, image):
         r = sh(host.name, "/repo/deploy/aws/pilot-wipe.sh && /repo/deploy/aws/pilot-wipe.sh", check=False)
         if r.returncode != 0:
             problems.append(f"a second wipe of an already wiped host exited {r.returncode}: {(r.stdout + r.stderr)[-300:]}")
-    check("3.7", "wipe_leaves_neither_volume_nor_secrets_and_restart_keeps_both", problems)
+    check("3.7", "wipe_leaves_neither_volume_secrets_nor_marker_and_restart_keeps_them", problems)
 
 
 RESOLVED_DROP_IN = "/etc/systemd/resolved.conf.d/10-fbx.conf"

@@ -747,8 +747,9 @@ async fn a_young_missing_one_before_the_last_is_a_breach_under_the_expiry() {
 #[test]
 fn an_object_expires_at_the_first_midnight_after_its_expiry() {
     let day = 86_400_000_000;
+    let skew = u64::try_from(fbx_budget::ARCHIVE_EXPIRY_SKEW.as_micros()).expect("the margin");
     let last = UtcMicros::new(T0 + 3_600_000_000);
-    let due = T0 + 3 * day;
+    let due = T0 + 3 * day + skew;
     let store = SegmentStore::new(s3_offline(), "fbx-test-offline").with_expiry(EXPIRY);
     assert!(!store.expired_at(last, UtcMicros::new(due - 1)));
     assert!(store.expired_at(last, UtcMicros::new(due)));
@@ -757,7 +758,8 @@ fn an_object_expires_at_the_first_midnight_after_its_expiry() {
         !store.expired_at(exact, UtcMicros::new(T0 + 2 * day)),
         "strictly after"
     );
-    assert!(store.expired_at(exact, UtcMicros::new(T0 + 3 * day)));
+    assert!(!store.expired_at(exact, UtcMicros::new(T0 + 3 * day + skew - 1)));
+    assert!(store.expired_at(exact, UtcMicros::new(T0 + 3 * day + skew)));
     let production = SegmentStore::new(s3_offline(), "fbx-test-offline");
     assert!(
         !production.expired_at(last, UtcMicros::new(u64::MAX)),
@@ -1034,7 +1036,8 @@ async fn a_late_put_expires_at_the_first_midnight_after_the_next_definition_plus
     let to = acknowledged(&mut db, &store).await;
     let day = u64::try_from(fbx_budget::RETENTION_DAY.as_micros()).expect("a day");
     let expiry = u64::try_from(EXPIRY.as_micros()).expect("the expiry");
-    let due = (defined_at(&w, 3).await + expiry) / day * day + day;
+    let skew = u64::try_from(fbx_budget::ARCHIVE_EXPIRY_SKEW.as_micros()).expect("the margin");
+    let due = (defined_at(&w, 3).await + skew + expiry) / day * day + day + skew;
     let early = Archiver::walk_page(&reader(&w).await, &store, None, to, UtcMicros::new(due - 1))
         .await
         .expect("a page");
@@ -1048,6 +1051,39 @@ async fn a_late_put_expires_at_the_first_midnight_after_the_next_definition_plus
         .expect("a page");
     assert_eq!(at.breach, None, "at that midnight it is expired");
     assert_eq!((at.checked, at.expired), (10, 1));
+}
+
+#[tokio::test]
+async fn an_expiry_is_excused_only_a_skew_margin_after_the_midnight() {
+    let w = world().await;
+    let store = w.store().with_expiry(EXPIRY);
+    let day = u64::try_from(fbx_budget::RETENTION_DAY.as_micros()).expect("a day");
+    let expiry = u64::try_from(EXPIRY.as_micros()).expect("the expiry");
+    let skew = u64::try_from(fbx_budget::ARCHIVE_EXPIRY_SKEW.as_micros()).expect("the margin");
+    let midnight = (now_micros() / day + 10) * day;
+    let at = UtcMicros::new;
+    let put_by = midnight - expiry - day / 2;
+    assert!(
+        !store.expired_at(at(put_by), at(midnight)),
+        "at the bucket's midnight itself nothing is excused yet"
+    );
+    assert!(
+        !store.expired_at(at(put_by), at(midnight + skew - 1)),
+        "a microsecond short of the margin after it is a breach"
+    );
+    assert!(
+        store.expired_at(at(put_by), at(midnight + skew)),
+        "the margin after the midnight it is expired"
+    );
+    let close = midnight - expiry - skew / 2;
+    assert!(
+        !store.expired_at(at(close), at(midnight + skew)),
+        "a put bound within the margin of a midnight counts from the next one"
+    );
+    assert!(
+        store.expired_at(at(close), at(midnight + day + skew)),
+        "and is expired the margin after that one"
+    );
 }
 
 #[tokio::test]
@@ -1269,5 +1305,39 @@ async fn a_start_whose_last_row_names_another_generation_is_refused() {
     assert!(
         error.to_string().contains("no longer matches its rows"),
         "{error}"
+    );
+}
+
+#[tokio::test]
+async fn an_archive_reader_that_gets_no_answer_fails_within_the_connect_bound() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a listener");
+    let addr = listener.local_addr().expect("its address");
+    let silent = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((connection, _)) = listener.accept().await {
+            held.push(connection);
+        }
+    });
+    let url = format!("postgres://fbx_walk@{addr}/journal");
+    let began = Instant::now();
+    let ended = tokio::time::timeout(
+        fbx_budget::CONNECT_BOUND.saturating_mul(4),
+        ArchiveReader::connect(&url),
+    )
+    .await;
+    silent.abort();
+    let e = ended
+        .expect("the connect gives up by itself, within its bound")
+        .expect_err("a database that never answers");
+    assert!(
+        began.elapsed() >= fbx_budget::CONNECT_BOUND,
+        "it waits out its bound first: {:?}",
+        began.elapsed()
+    );
+    assert!(
+        e.is_transient(),
+        "no answer is transient, so the walk tries again: {e}"
     );
 }

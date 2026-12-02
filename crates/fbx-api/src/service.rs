@@ -1576,6 +1576,12 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
         self.writer.note_walk(page).await
     }
 
+    /// As [`Writer::stop_for_stalled_walk`]: stops the writer on a stalled archive walk (plan 1j
+    /// hardening item 3).
+    pub fn stop_for_stalled_walk(&mut self, why: &str) -> WriterError {
+        self.writer.stop_for_stalled_walk(why)
+    }
+
     /// The writer.
     #[must_use]
     pub const fn writer(&self) -> &Writer {

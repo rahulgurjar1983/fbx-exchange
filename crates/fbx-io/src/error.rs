@@ -1,6 +1,6 @@
 use std::fmt;
 
-use fbx_journal::{Generation, JournalError};
+use fbx_journal::{Generation, JournalError, SegmentKey};
 
 /// Why a journal database or storage call failed.
 #[derive(Debug)]
@@ -19,8 +19,12 @@ enum Kind {
     Migration(String),
     Invalid(&'static str),
     IntegrityBreach(String),
+    UnrecordedBreach(String),
+    MarkedBreach(String),
+    StateDir(String),
     Expired(String),
     Storage(String),
+    Unanswered(std::time::Duration),
     Unavailable(String),
 }
 
@@ -35,6 +39,17 @@ impl IoError {
         Self {
             kind: Kind::IntegrityBreach(detail.to_string()),
         }
+    }
+
+    /// A `segment_confirmed` names `segment`, ending at `last`, past `acknowledged`, the end of
+    /// the run the bucket holds: a confirmation is journaled only after its segment's put, so the
+    /// object was in the bucket and is lost (plan 1j hardening item 5). An integrity breach.
+    #[must_use]
+    pub fn confirmed_but_missing(segment: SegmentKey, last: u64, acknowledged: u64) -> Self {
+        Self::integrity_breach(format!(
+            "segment {segment}, ending at {last}, was confirmed after its put but is missing from \
+             the bucket, whose run ends at {acknowledged}: a lost upload; run check-archive"
+        ))
     }
 
     pub(crate) fn expired(detail: impl fmt::Display) -> Self {
@@ -68,15 +83,85 @@ impl IoError {
     /// paged.
     #[must_use]
     pub const fn is_integrity_breach(&self) -> bool {
-        matches!(self.kind, Kind::IntegrityBreach(_))
+        matches!(
+            self.kind,
+            Kind::IntegrityBreach(_) | Kind::UnrecordedBreach(_) | Kind::MarkedBreach(_)
+        )
     }
 
-    pub(crate) fn unanswered(bound: std::time::Duration) -> Self {
+    /// An integrity breach whose `archive_walk` row could not be written, so no later start
+    /// would refuse on it (plan 1j hardening item 4): the process must not be restarted to serve.
+    #[must_use]
+    pub const fn is_unrecorded_breach(&self) -> bool {
+        matches!(self.kind, Kind::UnrecordedBreach(_))
+    }
+
+    /// An integrity breach found as the durable marker of one that could not be recorded
+    /// ([`crate::BreachMarker`]): every start refuses until the on-call clears it.
+    #[must_use]
+    pub const fn is_marked_breach(&self) -> bool {
+        matches!(self.kind, Kind::MarkedBreach(_))
+    }
+
+    /// The state directory (`FBX_STATE_DIR`) is missing, not writable, or a marker step in it
+    /// failed.
+    #[must_use]
+    pub const fn is_state_dir(&self) -> bool {
+        matches!(self.kind, Kind::StateDir(_))
+    }
+
+    pub(crate) const fn marked_breach(detail: String) -> Self {
         Self {
-            kind: Kind::Storage(format!(
-                "the journal database gave no answer in {} ms",
-                bound.as_millis()
-            )),
+            kind: Kind::MarkedBreach(detail),
+        }
+    }
+
+    pub(crate) const fn state_dir(detail: String) -> Self {
+        Self {
+            kind: Kind::StateDir(detail),
+        }
+    }
+
+    pub(crate) const fn unanswered(bound: std::time::Duration) -> Self {
+        Self {
+            kind: Kind::Unanswered(bound),
+        }
+    }
+
+    /// The call may succeed if made again (plan 1j hardening item 3): the client's own
+    /// statement bound passed, the connection closed or failed, or the database answered with a
+    /// SQLSTATE of class 08 (connection exception) or 53 (insufficient resources), 25006 (read
+    /// only: a standby, as right after a failover), 40001 (serialization failure), 40003
+    /// (statement completion unknown), 40P01 (deadlock), 55P03 (lock not available), 57014
+    /// (query canceled), 57P01-57P03 (the server shutting down or starting), 57P05 (idle session
+    /// timeout) or 58030 (an I/O error). Judged by the error's
+    /// type and SQLSTATE, never its text. Anything else, such as a missing grant, is permanent.
+    #[must_use]
+    pub fn is_transient(&self) -> bool {
+        match &self.kind {
+            Kind::Unanswered(_) => true,
+            Kind::Database(e) => e.code().map_or_else(
+                || {
+                    e.is_closed()
+                        || std::error::Error::source(e)
+                            .is_some_and(<dyn std::error::Error>::is::<std::io::Error>)
+                },
+                |code| transient_state(code.code()),
+            ),
+            Kind::Held(_)
+            | Kind::Fenced
+            | Kind::ChainBreak(_)
+            | Kind::GenerationChanged(_)
+            | Kind::Journal(_)
+            | Kind::Migration(_)
+            | Kind::Invalid(_)
+            | Kind::IntegrityBreach(_)
+            | Kind::UnrecordedBreach(_)
+            | Kind::MarkedBreach(_)
+            | Kind::StateDir(_)
+            | Kind::Expired(_)
+            | Kind::Storage(_)
+            | Kind::Unavailable(_) => false,
         }
     }
 
@@ -91,9 +176,11 @@ impl IoError {
     #[must_use]
     pub fn not_recorded(self, why: impl fmt::Display) -> Self {
         match self.kind {
-            Kind::IntegrityBreach(detail) => {
-                Self::integrity_breach(format!("{detail}; the breach could not be recorded: {why}"))
-            }
+            Kind::IntegrityBreach(detail) => Self {
+                kind: Kind::UnrecordedBreach(format!(
+                    "{detail}; the breach could not be recorded: {why}"
+                )),
+            },
             kind => Self { kind },
         }
     }
@@ -199,6 +286,25 @@ impl IoError {
     }
 }
 
+fn transient_state(code: &str) -> bool {
+    code.starts_with("08")
+        || code.starts_with("53")
+        || matches!(
+            code,
+            "25006"
+                | "40001"
+                | "40003"
+                | "40P01"
+                | "55P03"
+                | "57014"
+                | "57P01"
+                | "57P02"
+                | "57P03"
+                | "57P05"
+                | "58030"
+        )
+}
+
 impl fmt::Display for IoError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.kind {
@@ -215,10 +321,20 @@ impl fmt::Display for IoError {
             },
             Kind::Migration(e) => write!(f, "migration: {e}"),
             Kind::Invalid(reason) => write!(f, "invalid: {reason}"),
-            Kind::IntegrityBreach(detail) => write!(f, "integrity breach: {detail}"),
+            Kind::IntegrityBreach(detail)
+            | Kind::UnrecordedBreach(detail)
+            | Kind::MarkedBreach(detail) => {
+                write!(f, "integrity breach: {detail}")
+            }
             Kind::Expired(detail) => write!(f, "expired: {detail}"),
             Kind::Storage(detail) => write!(f, "storage: {detail}"),
+            Kind::Unanswered(bound) => write!(
+                f,
+                "storage: the journal database gave no answer in {} ms",
+                bound.as_millis()
+            ),
             Kind::Unavailable(detail) => write!(f, "unavailable: {detail}"),
+            Kind::StateDir(detail) => write!(f, "state directory: {detail}"),
         }
     }
 }

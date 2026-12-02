@@ -1,6 +1,6 @@
 # Plan 1j: a start that serves within a bound, whatever the journal's age
 
-Status: draft plan 6, 2026-11-28, for issue #69, after one review round (section 12). It supersedes draft 5 (PR #76, branch
+Status: draft plan 6, 2026-11-28, for issue #69, after one review round (section 12); slice 1 merged 2026-11-29 (0973c7c6); Codex round 1 rulings and the slice 1 hardening (issues #239, #243) added 2026-11-29. It supersedes draft 5 (PR #76, branch
 `spec/69-bounded-start`), which predates record format 2, retention per phase (#226), the
 recover-at fixture and custody. Risk tier A (records) for slices 1, 4 and 6; tier B for slices 2,
 3 and 5. It changes no market rule. Measured on fbx-exchange `main` 63852798. Codex is out until
@@ -102,11 +102,17 @@ How each row is derived:
 - (b): the hourly snapshot (`fbx_budget::SNAPSHOT_EVERY`) bounds the tail to one hour of
   segments, 348 s just before a snapshot, 174 s on average.
 - (c): `48 ms / k` a segment if S3's latency stays flat under k requests at once. That is
-  **unverified**. The ceiling is S3's rate per prefix, and every segment of a generation shares
-  one prefix. AWS (D1): "Amazon S3 supports at least 3,500 PUT/COPY/POST/DELETE or 11,000
-  GET/HEAD requests per second per partitioned prefix". So a day of segments cannot be read in
-  under 174,000 / 11,000 = 16 s, and two statements a segment still go to the host's Postgres.
-  It stays linear.
+  **unverified**. AWS (D1) gives a floor, not a ceiling: S3 "supports at least ... 11,000
+  GET/HEAD requests per second per partitioned prefix and automatically scales to higher
+  request rates as your traffic grows", and while it scales "you might see some 503 (Slow
+  Down) errors" (Codex round 1, finding 8). So S3's rate sets no lower bound on (c) here. What
+  limits (c) is ours: two statements a segment on the host's Postgres, the writer's own seals on
+  the same database and network, and the instance's network. The table's (c) rows are a model.
+  Slice 5 measures end to end, on the test env and then once on the pilot host, the walk at
+  20,000 segments at 1, 16 and 32 at once while the writer seals every 0.5 s, and records
+  segments a second, the writer's archive step time (p99), Postgres statement time and any 503
+  Slow Down. Concurrency is chosen, or ruled out as a start option, only from those numbers. It
+  stays linear in the journal either way.
 - (d): is "one segment per seal" a records rule? Not by name. Spec 1 Records 3 says the writer
   puts "every 250 ms, and right after every outcome record" (`specs/001-crypto-batch-demo.md:523`,
   `fbx_budget::ARCHIVE_EVERY` = 250 ms). Every scheduled time must be journaled: an empty batch
@@ -195,6 +201,38 @@ deletes rows, so it keeps the row that depends on them in the same transaction.
 `a_recovery_below_the_walk_mark_walks_every_segment_of_the_new_generation` (fbx-api
 `recover_at`) goes red without it.
 
+Each walk also checks the mark before its first page: the row ending at the mark's `through`
+must exist on the active chain with the stored generation and end hash, and `through` must not
+be past the acknowledged point the walk began with. Otherwise it is a breach, recorded as any
+other. `a_walk_mark_past_the_tail_is_a_breach` (fbx-io `bounded_start`: the mark set past the
+last row by hand) goes red without it. (Codex round 1, finding 5; planned, not built yet.)
+
+**`fbx-recover-at` refuses a recorded breach before it changes anything (hardening item 1,
+issue #239 item 8).** Under `FBX_BACKUP_POSITION=verifier` the floor comes from `--verified`,
+not from the probe, so a recorded breach was never read: the cut was committed, and then every
+start refused on the kept breach. Now, first under the lease and before the floor, the cut or
+any delete, it reads `archive_walk` and refuses (exit 2) naming the breach's key and "A recorded
+archive breach" in `docs/pilot-runbook.md`; the lease is released and no row changes. A
+recovery that does go through still keeps the breach (no recorded breach can be there then).
+Clearing a breach is not in this plan. `a_recovery_over_a_recorded_breach_is_refused_before_any_change`
+(fbx-api `recover_at`) goes red without it.
+
+**`fbx-recover-at` judges expiry on the trusted clock (hardening item 2, issue #239 item 7).**
+Under `FBX_BACKUP_POSITION=primary` its floor is the probe's acknowledged point, and the probe
+judges expiry at a time. It took the system clock unchecked. Now it reads chrony as the server
+does (`FBX_CHRONYC`, default `chronyc`, one read within `CHRONY_READ_TIMEOUT`, `ClockHealth::is_fault`):
+a trusted reading's time is the probe's `now`. Without one (chronyc fails, unsynchronised, or an
+error above `CLOCK_BOUND`) it excuses no expiry: the probe runs at a time nothing is past its
+expiry (the Unix epoch), so a missing segment is a breach or a chain break, and the refusal says
+the clock was not trusted. `a_recovery_on_an_untrusted_clock_excuses_no_expiry` (fbx-api
+`recover_at`: the one before the last missing past its expiry by the system clock, chronyc
+unsynchronised; refused, nothing changed) goes red without it. With no chronyc at all (not
+installed, or `FBX_CHRONYC` naming no program) it is the same: nothing is excused, and every
+run that refuses for a missing segment says the clock was not trusted and why, never silently
+(`a_recovery_with_no_chronyc_says_no_expiry_is_excused`, fbx-api `recover_at`). A refusal is
+kept over failing at once, because fbx-custody's fixture runs set no `FBX_CHRONYC` and need no
+expiry excused.
+
 - Equal bytes and adequate retention: fine.
 - **Missing, past the bucket's expiry**: expired, counted, not a breach. Expiry is the
   lifecycle's, not the lock's: `FBX_ARCHIVE_EXPIRY_DAYS` (certification: 2, as `stack.tf`; unset in
@@ -211,7 +249,11 @@ deletes rows, so it keeps the row that depends on them in the same transaction.
   trusted clock (the walk: the service clock, and a walk on an untrusted reading fails and is
   tried again; the start: the trusted time the writer starts at). A segment with no next segment
   is never expired. A missing segment younger than that is a breach, so a real deletion between
-  day 1 (the lock ends) and day 2 is not taken for expiry. The database and the exchange share
+  day 1 (the lock ends) and day 2 is not taken for expiry. A deletion after that time is not
+  told apart from the lifecycle's: the walk sees only that the object is missing. This is
+  accepted for certification only, because the lifecycle would have removed the object by then
+  anyway, so no record is lost that the rule would have kept. Production sets no expiry, so
+  every missing object there is a breach. Owner decision 9 covers it. The database and the exchange share
   one host clock on the pilot (Postgres runs in the same Compose stack, `deploy/compose.yaml`
   `postgres`); a database clock behind the trusted one would excuse that much early.
   `a_segment_put_late_and_removed_before_its_put_expiry_is_a_breach` and
@@ -219,6 +261,16 @@ deletes rows, so it keeps the row that depends on them in the same transaction.
   `bounded_start`), and `the_archive_walk_judges_expiry_by_the_service_clock` (fbx-api `http`),
   go red without it. Spec 1 Records 3 calls any delete marker a breach (`specs/001-crypto-batch-demo.md:571-577`);
   this exception for certification needs a recorded spec amendment, owner decision 9.
+- **A skew margin (hardening item 6, issue #239 item 9).** Three clocks meet in the rule: the
+  database's (`defined_at`), the bucket's (the lifecycle's midnight) and the trusted one (`now`).
+  `fbx_budget::ARCHIVE_EXPIRY_SKEW` (5 s) is added twice, so the rule excuses later, never
+  earlier: once to the put bound before the expiry and the rounding (a database clock behind the
+  trusted one), and once after the midnight (a trusted clock ahead of the bucket's). A missing
+  segment is expired once `now >= midnight_after(put_by + skew + expiry) + skew`.
+  `an_expiry_is_excused_only_a_skew_margin_after_the_midnight` (fbx-io `bounded_start`: a
+  breach one microsecond before, expired at it) goes red without it; the earlier midnight test
+  `a_late_put_expires_at_the_first_midnight_after_the_next_definition_plus_the_expiry` moves its
+  boundary by the margin with this rule.
 - Missing before its deadline, other bytes, or a version not locked to its deadline: an
   integrity breach. The task stops the writer through the stop latch it already has for a
   breach found while archiving (`writer.rs:621-626`), logs the key, and pages through the existing
@@ -247,12 +299,124 @@ production without `FBX_ARCHIVE_EXPIRY_DAYS`, before they connect, as they refus
   `stack.tf` or production's exchange has the variable; `check/pilot_play.py` fails when the
   play writes another file.
 
-**After a breach.** The breach row is written first. Then the writer stops through its stop
-latch, and the process exits as it does today for any writer stop (`main.rs:1473`,
-`app.stopped()`). The next start reads the row and refuses, so restarts never serve again on a
-known breach. `serve()` does not change. A breach found while archiving (`writer.rs:625`) is
-written to the row the same way. This replaces this draft's first idea (stay up with 503
-`integrity_breach`), which any restart would have undone. Owner decision 3.
+**After a breach (Codex round 1, finding 1).** The writer latches its stop **first**, before it
+writes anything, so no reply, seal or public data goes out from that moment
+(`writer.rs:630-631` for a breach found while archiving, `writer.rs:662` for a walk page;
+`Stop::latch`, `writer.rs:154-157`). Then it writes the breach row, then the process exits as
+it does today for any writer stop (`main.rs`, `app.stopped()`). The next start reads the row
+and refuses, so restarts never serve again on a recorded breach. Each boundary fails closed or
+is bounded:
+
+- **Killed after the latch, before the row:** nothing went out after the latch. The mark has
+  not passed the breached segment, so the next start's walk begins at it and finds the breach
+  in its first page; a tail breach is also found by the next start's probe (4.1) before it
+  serves. Between that start and the walk's first page, the next start serves: at most one
+  walk page (`REPLAY_CHUNK`, 1,000 segments, `crates/fbx-budget/src/lib.rs`). Making the start
+  wait for that page would cost up to 1,000 x 48 ms = 48 s of `START_BOUND` (P3), so it is not
+  done; owner decision 3 accepts the window.
+- **The row write fails** (database error, lost lease): the writer stays stopped and the stop's
+  cause names the failed step. The process then **does not exit** (hardening item 4, below), so
+  the supervisor never starts a writer that would serve.
+- **Killed after the row:** the next start refuses.
+
+Planned checks, not built yet (each red without its part):
+`a_writer_killed_between_the_latch_and_the_breach_row_sent_nothing_after_the_latch_and_the_next_walk_finds_it_first`
+(fbx-api `binary`: an `FBX_TEST_PAUSE` point `breach_latched` between the latch and the write;
+kill -9 there; no reply after the latch in the client's log; the next start's first walk page
+records the breach and stops the writer) and
+`a_writer_killed_after_the_breach_row_is_refused_at_the_next_start`. Built:
+`a_breach_the_writer_cannot_record_stops_it_saying_so`. This replaces this draft's first idea
+(stay up with 503 `integrity_breach`), which any restart would have undone. Owner decision 3.
+
+**A breach that could not be recorded holds the process (hardening item 4, issue #239 item 6).**
+When the stop's cause is a breach whose row was not written (typed:
+`IoError::is_unrecorded_breach`, set by `not_recorded`), the binary does not exit. It logs
+`fbx-exchange: breach_not_recorded: <cause>` once and keeps its listeners up, so every route
+answers as a stopped writer does (503 `stopped`, never a 200 from the writer), until it gets
+SIGTERM or SIGINT; then it exits with the distinct status 3 (`BREACH_NOT_RECORDED`). A
+signal that came first, while the breach was being found, also ends it with status 3 at once,
+not a hold for a second signal
+(`a_signal_while_a_breach_cannot_be_recorded_exits_3_at_once`, fbx-api `binary`: a row lock on
+`archive_walk` holds the breach row's write until its statement bound, and SIGTERM is sent while
+the writer waits on it). Chosen of the
+two options the review named:
+
+- "Hold serving at start until the first walk page is clean" costs up to 48 s of `START_BOUND`
+  on every start (above) and would undo slice 1's "at most two gets before serving".
+- "The supervisor does not restart for that status" cannot be set: the exchange runs under
+  Docker Compose with `restart: unless-stopped` (`deploy/compose.yaml`), and Docker's restart
+  policies (`no`, `always`, `on-failure[:max]`, `unless-stopped`) restart by outcome, never by a
+  chosen exit status (searched 2026-11-29: docs.docker.com "Start containers automatically"
+  and the Engine API's `RestartPolicy` schema; systemd's `RestartPreventExitStatus=` has no
+  Docker equivalent; the marker below is kept outside the container instead). A process that does not exit is never restarted by `unless-stopped`, and after
+  `docker stop` it is not restarted either; status 3 says why it ended.
+
+The hold alone does not cover a host reboot, a `docker restart`, a kill -9 or an OOM kill: the
+next start would serve until the walk's first page finds the breach. The marker below closes
+that. `docs/pilot-runbook.md`, "A breach that could not be recorded", tells the on-call not to
+restart it. `a_breach_the_binary_cannot_record_holds_the_process_and_exits_3_on_sigterm`
+(fbx-api `binary`) goes red without it.
+
+**A durable marker for a breach that could not be recorded (Codex round 1 on the hardening,
+finding 1; owner's choice: a host bind mount).** Holding the process covers a live process
+only: after a kill -9, an OOM kill, `docker restart` or a host reboot, the next start would serve
+until its walk found the breach again. So the exchange keeps one file outside Postgres:
+
+- `FBX_STATE_DIR` names a directory the process owns. Certification and production need it:
+  the start refuses, before anything connects, if it is unset, missing, not a directory or not
+  writable (proved by creating, syncing and removing a probe file), with the setting named.
+  `local` may leave it unset, as `FBX_LAUNCH_TERMS` is optional there; then nothing is marked,
+  and the hold alone covers the live process.
+- On the pilot hosts it is `/opt/fbx/exchange-state` (owner `fbx`, mode 0700, made by the play
+  beside `/opt/fbx/state`), bind-mounted read-write at `/var/lib/fbx-exchange`; the container
+  stays `read_only: true` everywhere else. `deploy/compose.yaml` mounts a tmpfs there (owner
+  `FBX_UID`, mode 0700), so every local stack starts; `compose.cert.yaml` replaces it with the
+  bind mount, and `check/pilot_compose.py` 1.8 asserts every deploy path has it.
+- When the writer finds a breach, it writes `breach-not-recorded` in that directory before it
+  tries the breach row (Codex round 2 on the hardening, finding 1): a kill -9 or a reboot while
+  that write hangs on a lock would otherwise leave neither a row nor a marker, and the next
+  start would serve. The marker holds the key (or, for a breach found while archiving, the
+  first sequence of the breached segment, since its key is read from the row), the time and
+  the cause, written to a temporary file, synced, renamed, and the directory synced. If the row
+  write then fails, the marker is written again with the key and why the row failed; only then
+  does the stop go out and the process hold. A marker that cannot be written is added to the
+  stop's cause ("and the marker could not be written: ..."), logged in the one
+  `breach_not_recorded` line, and the process holds as before. A breach whose row is written
+  keeps its marker: both refuse every start, and the runbook removes the marker once the row is
+  there.
+- Every start reads the directory first. A marker refuses the start with an integrity breach
+  that names the key, the time and the runbook section "Clearing a breach marker", before the
+  lease is taken. A leftover `breach-not-recorded.partial` (a kill between the temporary file
+  and its rename) refuses the same way, naming that file (Codex round 2, finding 2).
+- `fbx-recover-at` reads `FBX_STATE_DIR` too, when it is set, and refuses (exit 2) on a marker
+  or a partial one before it connects or takes the lease, naming the key and "Clearing a breach
+  marker" (Codex round 2, finding 4). It is a test fixture built only with `test-util`; no deploy
+  file or image runs it, so no deploy file gives it a state directory. Unset, it checks no
+  marker, as fbx-custody's fixture runs set none (the same reason as `FBX_CHRONYC`, review
+  round 1 finding 7).
+- Only an operator removes the marker, by the runbook; nothing clears it automatically.
+  `pilot-wipe.sh` removes `/opt/fbx/exchange-state` with the journal's volume, since a wiped
+  journal has no breach.
+
+Build or buy (searched 2026-11-29): the marker is a fail-closed file written with the standard
+POSIX durable-rename sequence (write a temporary file, `fsync`, `rename`, `fsync` the directory;
+LWN "Ensuring data reaches disk", and the `rename(2)` and `fsync(2)` man pages). Rust's
+`std::fs::File::sync_all` is `fsync`; no crate is needed for four calls.
+
+Checks (each red without its part): fbx-io unit tests (a marker written then read names its key
+and time; a directory that is not writable is refused; a directory whose sync fails (mode 0300:
+files can be made but the directory cannot be opened) fails the write); fbx-api `binary`
+`an_unrecorded_breach_survives_a_kill_9_and_the_next_start_refuses_on_its_marker`,
+`a_kill_9_while_the_breach_row_waits_leaves_its_marker_and_the_next_start_refuses` (a row lock
+on `archive_walk` holds the breach row's write) and `certification_needs_a_writable_state_dir_and_a_clean_one_serves`;
+fbx-io `a_partial_marker_left_by_a_kill_before_its_rename_refuses_the_start`; fbx-server
+`writer` `a_breach_found_while_archiving_is_marked_before_its_row_is_written_and_stays_marked`
+and `a_recorded_walk_breach_keeps_the_marker_written_before_its_row`; fbx-api `recover_at`
+`a_recovery_with_a_breach_marker_in_the_state_dir_is_refused_before_any_change`; `check/pilot_compose.py` 1.8 (the mount, read-write,
+at the fixed path, `FBX_STATE_DIR` set, the container still read-only, no other writable mount);
+`check/pilot_play.py` 3.5 (the directory's owner and mode) and 3.7 (the wipe removes it). The
+fsync calls are shown by `strace` on server 1 (`1j-hardening-wrong-builds.txt`), not in CI,
+whose runners have no strace in their tool list.
 
 **A failure to record is not a breach (review round 1, finding C).** A database error while the
 writer records a clean page does not stop trading: the writer stays up, the page's mark is not
@@ -265,6 +429,55 @@ lease check, reading the segment row or the mark, writing the row) is named in t
 which the process logs as it exits (`main.rs`, `app.stopped()`).
 `a_database_error_recording_a_clean_walk_page_keeps_trading_and_the_walk_retries` and
 `a_breach_the_writer_cannot_record_stops_it_saying_so` (fbx-server `writer`) go red without it.
+
+**Only a transient failure is retried; a dead audit stops the writer (hardening item 3, issue
+#239 item 5).** A clean page the writer cannot record is retried only when the error is
+transient, classified by its type and SQLSTATE, never by its text (`IoError::is_transient`):
+SQLSTATE class 08 (connection exception), 25006 (read only, a standby right after a failover),
+40001 (serialization failure), 40003 (statement completion unknown), 40P01 (deadlock), 55P03
+(lock not available), 57014 (query canceled, a statement timeout), 57P01-57P03 (the server
+shutting down or starting), 57P05 (idle session timeout), 58030 (I/O error), class 53
+(insufficient resources); a connection closed with no
+SQLSTATE; and the client's own statement bound (`IoError::unanswered`). Anything else (42501
+`insufficient_privilege` from a missing grant, a check violation, a type error) is permanent:
+the writer keeps trading for now, the walk is not retried until the bound below, and it logs
+`archive walk: stopped, not retried: <why>`. The walk counts from its first failure after the
+last page it recorded (the time of that failure, not of the walk's start, so a long walk that
+fails late is not stopped at once); a failure once that count reaches
+`fbx_budget::ARCHIVE_WALK_STALL` (1 h, so 60 retries at `ARCHIVE_WALK_RETRY`; a permanent
+failure is walked once more at the bound, so a grant fixed within the hour keeps trading) stops the writer
+through the service loop with the typed cause `WriterError::is_audit_stalled` ("the archive walk
+made no progress for 3600 s: <why>"), and the process exits as for any writer stop. Chosen over
+"stop at once on a permanent error": the hour lets an on-call fix a grant without a restart,
+and it bounds a dead audit to an hour, not days. A page recorded clean, or a walk done, resets
+the count. `a_transient_error_recording_a_clean_walk_page_is_retried_and_a_permanent_one_is_not`
+(fbx-server `writer`: a trigger on `archive_walk` raises each listed SQLSTATE through the real
+`fbx_note_walk`), `a_walk_page_the_writer_cannot_record_is_retried_and_trading_goes_on` (fbx-api
+`http`, now with a transient 40001; the missing grant it used is permanent under this rule) and
+`a_walk_that_cannot_record_stops_the_writer_after_the_stall_bound` (fbx-api `http`, a
+ManualClock: trading goes on just before the bound, 503 `stopped` naming the stall at it) go red
+without it.
+
+`a_walk_failing_late_counts_the_stall_from_the_failure` (fbx-api `http`: the walk held before
+its page until 1 ms short of the bound from its start, then a transient failure; the retry a
+minute later still trades) goes red when the count starts at the walk's start.
+
+**A walk that hangs stops the writer too (Codex round 1 on the hardening, finding 2).** The
+deadline runs beside the walk, not only after it fails: while a walk is in progress, it ends the
+walk and stops the writer with the same typed cause, whatever step the walk waits in (its
+connection, a get, a statement, or the service loop's answer). The deadline is
+`ARCHIVE_WALK_STALL` after the first failure, or after the walk's start when nothing has failed;
+each page the writer records moves it to `ARCHIVE_WALK_STALL` after that page, so a healthy long
+walk is never stopped; and a walk run at the bound after a permanent failure gets
+`ARCHIVE_WALK_RETRY` to record a page, so a grant fixed within the hour still keeps trading. So a
+dead audit trades on for at most `ARCHIVE_WALK_STALL` plus `ARCHIVE_WALK_RETRY`. The walk's
+read-only connection is bounded too: `ArchiveReader::connect`, its setup statement included,
+fails after `fbx_budget::CONNECT_BOUND` (5 s), the bound the exchange's other connections use
+(`main.rs`, `CONNECT_TIMEOUT`); before this, a database that accepted and never answered held
+the walk for ever. `a_walk_held_past_the_stall_bound_stops_the_writer` (fbx-api `http`: a
+test-util hold before the walk's first page, a ManualClock; trading 1 ms short of the bound, 503
+`stopped` naming the stall at it) and `an_archive_reader_that_gets_no_answer_fails_within_the_connect_bound`
+(fbx-io `bounded_start`: a listener that accepts and never answers) go red without it.
 
 **The walk proves the rows join, up to the acknowledged point (Codex round 1, finding 1).**
 Today's start, on `main`, compared every row with its object but never checked that the rows
@@ -395,6 +608,32 @@ regression gate for the incident:
 
 Slice 3 keeps the smoke and W8 changes.
 
+### What `START_BOUND` promises, and when (Codex round 1, finding 3)
+
+The 60 s (decision 2) is promised only when all of these hold: (1) chrony is trusted within a
+new budget `CLOCK_START_BOUND` (recommended 10 s) of the spawn; (2) Postgres and the bucket
+answer within their existing bounds (`CONNECT_TIMEOUT`, `main.rs`, and the statement and get
+bounds); (3) a usable snapshot exists at most `SNAPSHOT_EVERY` (1 h,
+`crates/fbx-budget/src/lib.rs`) before the tail; (4) for a format-2 journal, slice 4 has landed
+and its measurement is under a tenth of `START_BOUND`. Outside these the start never hangs
+silent, but the bound is not promised:
+
+- Slice 2 moves `wait_for_trusted_clock` (today `main.rs:1384`, before bind at `:1389`) after
+  bind, so a clock wait answers 503 `starting` from bind, and it logs
+  `start bound not promised: the clock is not trusted after <s> s` once `CLOCK_START_BOUND`
+  passes.
+- A start with no usable snapshot replays from launch (section 7) and logs
+  `start bound not promised: no usable snapshot`.
+- The snapshot search pages (today "Later, small") moves before slice 3, so slice 3's gate
+  measures a bounded search (`db.rs` `snapshot_records` reads every snapshot record).
+- Slice 3's gate claims the bound for format 1 at once and for format 2 only after slice 4.
+
+Checks (planned): `a_start_with_an_untrusted_clock_answers_starting_from_bind` (red today: the
+clock wait is before bind, so nothing answers); `a_start_with_no_usable_snapshot_says_the_bound_is_not_promised`;
+`a_start_after_a_long_downtime_serves_within_the_start_bound` (the journal stopped for more
+than `SNAPSHOT_EVERY`; the first `/v1/markets` 200 within `START_BOUND`; missed times caught up
+after it under `resuming`).
+
 ### Production go-live conditions (review round 1, finding D)
 
 Slice 1 may serve certification as it is. Production does not go live until both of these
@@ -436,8 +675,30 @@ tracked as an issue. The line numbers are in
    `main` did. Nothing stored says its put was acknowledged: the `segment` row has no put mark
    (slice 6's `version_id` is deferred), and the last segment has no next one. Under record
    format 2 a `segment_confirmed` naming it is such evidence for a segment that holds an outcome.
-   Decided 2026-11-29: not built in this slice; refusing a start on it goes to slice 4 (format 2's
-   confirmation check), tracked as an issue. Nothing finds the format 1 case.
+   **Built (hardening item 5, issue #243 item 2):** `check_confirmations` refuses a start whose
+   journal holds a `segment_confirmed` naming a segment that ends past the probe's acknowledged
+   point, as an integrity breach naming the key ("confirmed after its put but missing from the
+   bucket"). A confirmation is journaled only after its segment's put (`writer.rs` `confirm`),
+   so such a segment was in the bucket and is lost.
+   `a_start_refuses_a_confirmed_segment_missing_from_the_bucket` (fbx-server `writer`, a format 2
+   journal) goes red without it. Nothing finds the format 1 case, nor a segment holding no
+   outcome. **Expiry first (Codex round 1 on the hardening, finding 4):** on a bucket with an
+   expiry (certification), such a missing segment is first judged by the expiry rule
+   (`SegmentStore::expired_at`, with `ARCHIVE_EXPIRY_SKEW`) at the start's trusted time, counted
+   from the confirmation's own time, which comes after the put, so it can only excuse later,
+   never earlier. Past it, the segment expired as the lifecycle says and the start goes on;
+   short of it, the start refuses as above.
+   `a_start_excuses_a_confirmed_segment_past_the_bucket_expiry` and
+   `a_start_refuses_a_confirmed_segment_missing_just_short_of_the_expiry_margin` (fbx-server
+   `writer`) go red without it.
+3. **A confirmed segment deleted after the walk passed it (Codex round 1 on the hardening,
+   finding 3; not changed).** `check_confirmations` compares each confirmation only with the
+   acknowledged tail, so an older confirmed object deleted after the walk's mark passed it is
+   not found at start. This is the limit section 2 names ("The limit of that argument"): a
+   start no longer proves the segments behind the mark again. The periodic full check (slice 5)
+   revisits every segment, and it is production go-live condition 1 above, so production never
+   runs without it. Re-reading every confirmed object at start would undo the bound this plan
+   exists for.
 
 ### Slice 3: the gates (tier B, 2 rounds)
 
@@ -448,8 +709,16 @@ tracked as an issue. The line numbers are in
   `START_BOUND` after the restart. Before the hand-over, only a refused connection or 503
   `starting` is "starting". After it, `/v1/markets` can still answer 503 `resuming` or
   `records_unavailable` while missed times are journaled (`http.rs:4436-4449`); those are retried
-  inside the same bound. Anything else, or no 200 within the bound, fails. W8 notes the seconds
-  from the container's `StartedAt` to the first 200.
+  inside the same bound. Anything else, or no 200 within the bound, fails. W8 judges the bound
+  against the container's real start, not its own wait (Codex round 1, finding 7). Before the
+  play it records the exchange container's id and `StartedAt` (`docker inspect`). While the play
+  runs it polls `https://$domain/v1/markets` once a second in the background and records each
+  answer with its time. After the play it reads the new container's `StartedAt`. It fails if the
+  container did not restart (same id and `StartedAt`), if the first 200 at or after the new
+  `StartedAt` came more than `START_BOUND` after it, or if none came within `START_BOUND` of it.
+  Its wait after the play is only the rest of `START_BOUND` counted from `StartedAt`. The host's
+  `StartedAt` and the build machine's poll times are compared only when both clocks are
+  chrony-trusted and the host's offset (`chronyc tracking`) is under 1 s; else W8 fails.
 - **Checks:**
 
 | Check | Red how |
@@ -458,6 +727,8 @@ tracked as an issue. The line numbers are in
 | `w8_fails_any_other_503_while_starting` (fake answers 503 `clock`) | today W8 retries any non-200 |
 | `the_smoke_reads_the_start_bound_from_the_budget` (selftest: budget without `START_BOUND` stops the smoke) | today the smoke's 120 s is a literal |
 | `the_binary_serves_within_the_start_bound_over_an_old_journal` (CI, the real binary on the test env: a journal seeded with 20,000 segments and one hour of tail after the last snapshot; container start to first `/v1/markets` 200 under `START_BOUND`) | today: `reconcile` alone is 138 s locally (P3) |
+| `w8_fails_a_start_whose_first_200_came_late_during_the_play` (selftest: the fake container started 70 s before the play returned and first answered 200 at 65 s after its start; today's W8 passes it) | today W8 starts its clock after the play (`pilot-rollout.sh:206-209`) |
+| `w8_fails_when_the_container_did_not_restart` (same id and `StartedAt` before and after) | today W8 passes on any 200 |
 
 - **The regression gate has two parts.** The deterministic one is slice 1's trace count
   (`a_start_over_many_segments_reads_at_most_two`): it does not depend on runner speed. The timing
@@ -472,27 +743,56 @@ tracked as an issue. The line numbers are in
   active chain, one `segment_row` statement each. Under format 2 every outcome segment gets one,
   about 7,250 an hour at a 0.5 s seal. The pilot moves to format 2 at the W10 relaunch (plan
   1zb), so this is the next linear walk. Statement time on the host: **unmeasured**.
-- **Change:** check only the confirmations whose record is after the snapshot's `covers.seq` (the
-  ones replay read; `kind_page` filters by record sequence). The snapshot holds no segment rows, so
-  the earlier ones are not "verified by the snapshot": they were checked by earlier starts, and the
-  walk checks them again. One statement a page (join the page to `segment`), not one a
-  confirmation. This changes a start rule of spec 1c (`specs/001c-record-format-2.md:39`: "the
-  writer checks each confirmation's `segment` and `last`... and refuses to start on a mismatch"),
-  so it needs a recorded amendment, owner decision 10.
+- **Change, in this order (Codex round 1, finding 4).** (1) The background walk gains today's
+  start rule as its own step: for each page of segments it walks, it joins every
+  `segment_confirmed` in that range to its `segment` row (`segment` and `last` equal, as
+  `check_confirmations` does today), one statement a page, and a mismatch is a breach, recorded
+  and stopping the writer as any other (4.2). (2) The first start after the upgrade has checked
+  no confirmation under the new rule, and a slice 1 mark may already be past them, so this
+  slice's migration adds a separate `confirmations_through` to `archive_walk`, starting at 0, and
+  the walk joins every confirmation once from launch. (3) Only after (1) and (2) are green does
+  the start check only the confirmations whose record is after the snapshot's `covers.seq` (the
+  ones replay read; `kind_page` filters by record sequence), one statement a page. The earlier
+  ones are **not** assumed checked by earlier starts; the walk checks them. This changes a start
+  rule of spec 1c (`specs/001c-record-format-2.md:39`), so it needs a recorded amendment, owner
+  decision 10. The lost-upload refusal (hardening item 5, 4.2 "Known limits" 2) stays a start
+  check: it compares with the probe's acknowledged point, which only the start knows.
 - **Also measured here:** `restore4`'s custody scan from launch (`restore4.rs:134-143`) and replay's
   three reads per confirmation, on 20,000 confirmations. If either is over a tenth of
   `START_BOUND`, this slice bounds it too.
-- **Checks:** `a_format_2_start_checks_only_confirmations_after_the_snapshot` (trace: statements
-  for 2,000 confirmations before the snapshot do not grow it; red today: 2,000 statements);
-  `a_confirmation_after_the_snapshot_that_names_another_last_refuses_the_start` (kept rule);
-  `the_walk_finds_a_bad_confirmation_before_the_snapshot` (red without the walk part).
+- **Checks:** `the_walk_finds_a_bad_confirmation_before_the_snapshot` (red without step 1);
+  `the_first_walk_after_the_upgrade_joins_every_earlier_confirmation` (a journal whose slice 1
+  mark is past a bad confirmation; red without step 2's reset);
+  `a_format_2_start_checks_only_confirmations_after_the_snapshot` (trace: 2,000 confirmations
+  before the snapshot do not grow the start's statements; red today: 2,000 statements);
+  `a_confirmation_after_the_snapshot_that_names_another_last_refuses_the_start` (kept rule).
 - **Migrations / IAM:** none. **Rollout:** an image deploy; with the W10 relaunch or after it.
   **Owner decision:** 10.
 
 ### Slice 5: the audit, faster and on demand (tier B, 2 rounds)
 
-- `fbx-exchange check-archive`: the background walk as a command, read-only, no lease, exit 0
-  only when nothing is breached. It names every expired and breached key.
+- `fbx-exchange check-archive --full` (Codex round 1, finding 6): walks from segment 1 of the
+  active chain to the acknowledged point, **ignoring** `archive_walk`'s mark, read-only, no
+  lease, writing nothing; it also runs slice 4's confirmation join over the whole range. Exit 0
+  only when nothing is breached; it names every expired and breached key. Without `--full` it
+  walks from the mark, as the background walk does.
+- **Schedule:** a systemd timer on the exchange host runs `check-archive --full` weekly,
+  `OnCalendar=Sun *-*-* 02:00:00 UTC` (recommended), `Persistent=true`, so a run missed while
+  the host was down runs at the next boot. Production runs it from the verifier's host
+  (spec 1n) on the same schedule.
+- **Monitoring:** each run logs one line, `check-archive full: <n> checked, <e> expired, <b>
+  breached, done in <ms>`. The unit's `OnFailure=` sends a mail through the existing SNS alerts
+  topic on a non-zero exit. A missed run is caught by a check of the timer's last success: no
+  success line for 8 days mails the same topic.
+- **Failure response:** exit 1 mails the on-call. The runbook's step "A recorded archive
+  breach" first stops the exchange, then records the breach with a new
+  `fbx-exchange note-breach <generation>/<first> <why>`, which takes the lease (the exchange is
+  stopped) and writes the row through `fbx_note_walk`, so every later start refuses until the
+  breach is cleared (go-live condition 2).
+- **Checks (slice 5):** `check_archive_full_finds_a_change_behind_the_saved_mark` (an object
+  behind the mark given a delete marker and a new version with other bytes; red: the from-mark
+  walk passes it); `a_missed_weekly_full_check_mails` (self-test on a recorded timer state 8 days
+  old); `note_breach_makes_the_next_start_refuse`.
 - Gets in the walk run `ARCHIVE_WALK_CONCURRENCY` at once (a budget, 16 recommended), each body
   still bounded. Slice 5 measures, on the test env, the walk at 20,000 segments with 1 and 16 at
   once, and records both numbers here before it claims a speed-up.
@@ -521,7 +821,8 @@ Draft 5 section 3, unchanged: `snapshot_records()` reads every `snapshot` record
    bucket and the database tail" as the tail check, with the run's body kept by the lock, the
    writer's order and the audit. **Recommended: yes.** The alternative is (c): linear, about 9 min
    a day.
-2. **The start target.** `START_BOUND` from container start to the first 200, after any uptime.
+2. **The start target.** `START_BOUND` from container start to the first 200, after any uptime,
+   under the preconditions of "What `START_BOUND` promises".
    It covers the lease wait (`LEASE_CONNECT_BOUND` 15 s), the clock wait, the probe, the snapshot
    and up to an hour of replay. The number is set after slice 3 measures it. **Recommended target:
    60 s.** **Approved by the owner, 2026-11-28: 60 s.** `START_BOUND` lands in slice 1 (below).
@@ -575,7 +876,7 @@ No tool replaces the probe. It uses code already in the repo.
 
 - D1, request rates (https://docs.aws.amazon.com/AmazonS3/latest/userguide/optimizing-performance.html):
   "Amazon S3 supports at least 3,500 PUT/COPY/POST/DELETE or 11,000 GET/HEAD requests per second
-  per partitioned prefix".
+  per partitioned prefix and automatically scales to higher request rates as your traffic grows."
 - D2, expiration in a versioned bucket (https://docs.aws.amazon.com/AmazonS3/latest/userguide/lifecycle-expire-general-considerations.html):
   "If the current object version is not a delete marker, Amazon S3 adds a delete marker with a
   unique version ID." and "You can't use a bucket policy to prevent deletions or transitions by an

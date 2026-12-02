@@ -56,6 +56,7 @@ enum Kind {
     Engine(EngineError),
     Clear(ClearError),
     Unexpected(String),
+    AuditStalled(String),
 }
 
 impl WriterError {
@@ -91,7 +92,8 @@ impl WriterError {
             | Kind::Commit(_)
             | Kind::Engine(_)
             | Kind::Clear(_)
-            | Kind::Unexpected(_)) => Self { kind },
+            | Kind::Unexpected(_)
+            | Kind::AuditStalled(_)) => Self { kind },
         }
     }
 
@@ -111,7 +113,8 @@ impl WriterError {
             | Kind::Commit(_)
             | Kind::Engine(_)
             | Kind::Clear(_)
-            | Kind::Unexpected(_)) => Self { kind },
+            | Kind::Unexpected(_)
+            | Kind::AuditStalled(_)) => Self { kind },
         }
     }
 
@@ -140,7 +143,8 @@ impl WriterError {
             | Kind::Commit(_)
             | Kind::Engine(_)
             | Kind::Clear(_)
-            | Kind::Unexpected(_) => self,
+            | Kind::Unexpected(_)
+            | Kind::AuditStalled(_) => self,
         }
     }
 
@@ -153,6 +157,12 @@ impl WriterError {
     pub(crate) fn unexpected(detail: impl fmt::Display) -> Self {
         Self {
             kind: Kind::Unexpected(detail.to_string()),
+        }
+    }
+
+    pub(crate) fn audit_stalled(detail: impl fmt::Display) -> Self {
+        Self {
+            kind: Kind::AuditStalled(detail.to_string()),
         }
     }
 
@@ -184,7 +194,8 @@ impl WriterError {
             | Kind::Commit(_)
             | Kind::Engine(_)
             | Kind::Clear(_)
-            | Kind::Unexpected(_) => None,
+            | Kind::Unexpected(_)
+            | Kind::AuditStalled(_) => None,
         }
     }
 
@@ -203,7 +214,8 @@ impl WriterError {
             | Kind::Commit(_)
             | Kind::Engine(_)
             | Kind::Clear(_)
-            | Kind::Unexpected(_) => None,
+            | Kind::Unexpected(_)
+            | Kind::AuditStalled(_) => None,
         }
     }
 
@@ -253,6 +265,27 @@ impl WriterError {
         matches!(&self.kind, Kind::Io(e) if e.is_expired())
     }
 
+    /// The call may succeed if made again: a connection, timeout or serialization failure of
+    /// the journal database, judged by type and SQLSTATE (plan 1j hardening item 3).
+    #[must_use]
+    pub fn is_transient(&self) -> bool {
+        matches!(&self.kind, Kind::Io(e) if e.is_transient())
+    }
+
+    /// An integrity breach whose row could not be recorded, so no later start would refuse on
+    /// it (plan 1j hardening item 4).
+    #[must_use]
+    pub const fn is_unrecorded_breach(&self) -> bool {
+        matches!(&self.kind, Kind::Io(e) if e.is_unrecorded_breach())
+    }
+
+    /// The background archive walk recorded no progress for `ARCHIVE_WALK_STALL`, so the writer
+    /// stopped rather than trade on without its audit (plan 1j hardening item 3).
+    #[must_use]
+    pub const fn is_audit_stalled(&self) -> bool {
+        matches!(self.kind, Kind::AuditStalled(_))
+    }
+
     /// A reader asked for another generation than the active one (spec 1n section 3).
     #[must_use]
     pub const fn is_generation_changed(&self) -> bool {
@@ -280,6 +313,7 @@ impl fmt::Display for WriterError {
             Kind::Engine(e) => write!(f, "{e}"),
             Kind::Clear(e) => write!(f, "{e}"),
             Kind::Unexpected(detail) => write!(f, "unexpected: {detail}"),
+            Kind::AuditStalled(detail) => write!(f, "{detail}"),
         }
     }
 }

@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -1185,7 +1186,10 @@ struct AppState {
     answer_wait_for_test: Mutex<Option<Duration>>,
     #[cfg(feature = "test-util")]
     turns: Arc<Mutex<Vec<(u64, u64)>>>,
+    #[cfg(feature = "test-util")]
+    walk_hold: Arc<WalkHold>,
     cause: Arc<Mutex<Option<String>>>,
+    unrecorded: Arc<AtomicBool>,
     stop: watch::Sender<bool>,
     ended: watch::Receiver<Option<Ended>>,
     commands: mpsc::Sender<Command>,
@@ -1563,6 +1567,10 @@ enum Command {
         page: fbx_io::WalkPage,
         reply: oneshot::Sender<Result<(), Walked>>,
     },
+    WalkStalled {
+        why: String,
+        reply: oneshot::Sender<String>,
+    },
     SegmentDefinitions {
         generation: Option<Generation>,
         after: u64,
@@ -1605,6 +1613,26 @@ enum Command {
         read: Read,
         reply: Replier,
     },
+}
+
+/// Brings the key store up to the journal's keys, `journal_keys`, at start: a generation that
+/// began with a region-loss recovery first sweeps the keys to the journal's, then the catch-up
+/// returns the revocations the journal still has to record.
+async fn caught_up_keys(
+    keys: &Keys,
+    journal: &Client,
+    journal_keys: Vec<fbx_server::KeyView>,
+    current: u128,
+) -> Result<Vec<([u8; 16], AccountId)>, String> {
+    let first = generation_first(journal, current).await?;
+    if first.as_deref() == Some("region_loss_recovery") {
+        keys.recover(current, &journal_keys)
+            .await
+            .map_err(|e| format!("the recovery's key sweep: {e}"))?;
+    }
+    keys.catch_up(&journal_keys)
+        .await
+        .map_err(|e| format!("key catch-up: {e}"))
 }
 
 async fn generation_first(journal: &Client, generation: u128) -> Result<Option<String>, String> {
@@ -1988,17 +2016,7 @@ impl App {
         check_start(&writer, &backup, &config)?;
         let rails = writer.custody_rails();
         let current = writer.head().generation().get();
-        let first = generation_first(&journal, current).await?;
-        if first.as_deref() == Some("region_loss_recovery") {
-            keys.recover(current, &writer.keys())
-                .await
-                .map_err(|e| format!("the recovery's key sweep: {e}"))?;
-        }
-        let journal_keys = writer.keys();
-        let revocations = keys
-            .catch_up(&journal_keys)
-            .await
-            .map_err(|e| format!("key catch-up: {e}"))?;
+        let revocations = caught_up_keys(&keys, &journal, writer.keys(), current).await?;
         let generation = format!("{current:032x}");
         let (commands, rx) = mpsc::channel(config.request_queue);
         let wakes = Arc::clone(&clock);
@@ -2025,6 +2043,7 @@ impl App {
         let (out, watches) = Outlets::new(&service, &mono);
         let (stop, stop_rx) = watch::channel(false);
         let cause = Arc::clone(&out.cause);
+        let unrecorded = Arc::clone(&out.unrecorded);
         #[cfg(feature = "test-util")]
         let turns = Arc::clone(&out.turns);
         tokio::spawn(run(service, wakes, rx, stop_rx, out));
@@ -2034,7 +2053,10 @@ impl App {
                 answer_wait_for_test: Mutex::new(None),
                 #[cfg(feature = "test-util")]
                 turns,
+                #[cfg(feature = "test-util")]
+                walk_hold: Arc::new(WalkHold::new()),
                 cause,
+                unrecorded,
                 stop,
                 ended: watches.ended,
                 commands,
@@ -2274,10 +2296,15 @@ impl App {
     /// expiry by `clock`; a page on an untrusted reading fails the walk. Only each
     /// page's verdict goes through the service loop, which records it under the lease, so no
     /// bucket read holds up a request or a seal. It walks once at once, then at each 00:00 UTC
-    /// by `clock`; a walk that fails short of a breach is tried again after
-    /// `ARCHIVE_WALK_RETRY`. Each walk ends with `archive walk: <n> checked, <e> expired, done
-    /// in <ms> ms` to `report`. It ends, giving why, once the writer has stopped, as it does
-    /// right after a breach is recorded.
+    /// by `clock`; a walk that fails short of a breach for a transient reason is tried again
+    /// after `ARCHIVE_WALK_RETRY`, and one the writer cannot record for a permanent reason is not
+    /// tried again (plan 1j hardening item 3). Once `ARCHIVE_WALK_STALL` has passed since its
+    /// first failure with no page recorded since, it stops the writer; the same deadline runs
+    /// beside a walk in progress, counted from the walk's start when nothing has failed and
+    /// moved on by each page recorded, so a walk that hangs stops the writer too, and a walk at
+    /// the bound gets `ARCHIVE_WALK_RETRY` to record a page. Each walk ends with
+    /// `archive walk: <n> checked, <e> expired, done in <ms> ms` to `report`. It ends, giving
+    /// why, once the writer has stopped, as it does right after a breach is recorded.
     pub fn archive_walk<C: Clock + 'static>(
         &self,
         journal_url: String,
@@ -2286,18 +2313,54 @@ impl App {
         report: impl Fn(&str) + Send + Sync + 'static,
     ) -> impl Future<Output = String> + Send + 'static {
         let commands = self.state.commands.clone();
+        #[cfg(feature = "test-util")]
+        let hold = Arc::clone(&self.state.walk_hold);
         async move {
+            let mut failing: Option<Duration> = None;
             loop {
                 let began = clock.monotonic();
-                let wait = match walk_once(&commands, &journal_url, &store, &clock).await {
+                let mut noted = false;
+                let deadline = watch::Sender::new(
+                    failing
+                        .unwrap_or(began)
+                        .saturating_add(fbx_budget::ARCHIVE_WALK_STALL)
+                        .max(began.saturating_add(fbx_budget::ARCHIVE_WALK_RETRY)),
+                );
+                let walked = tokio::select! {
+                    biased;
+                    walked = walk_once(
+                        &commands,
+                        &journal_url,
+                        &store,
+                        &clock,
+                        &deadline,
+                        &mut noted,
+                        #[cfg(feature = "test-util")]
+                        &hold,
+                    ) => walked,
+                    () = stall_deadline(&clock, deadline.subscribe()) => Err(Walked::Hung(
+                        "the walk was still in progress at the stall bound".to_owned(),
+                    )),
+                };
+                if noted {
+                    failing = None;
+                }
+                let wait = match walked {
                     Ok((checked, expired)) => {
                         let took = clock.monotonic().saturating_sub(began).as_millis();
                         report(&format!(
                             "archive walk: {checked} checked, {expired} expired, done in {took} ms"
                         ));
+                        failing = None;
                         until_next_walk(clock.now())
                     }
                     Err(Walked::Stopped(why)) => return why,
+                    Err(Walked::Hung(why)) => return stalled(&commands, &why).await,
+                    Err(Walked::Failed(why) | Walked::Broken(why))
+                        if stall_passed(&mut failing, &clock) =>
+                    {
+                        return stalled(&commands, &why).await;
+                    }
                     Err(Walked::Failed(why)) => {
                         report(&format!(
                             "archive walk: failed, tried again in {} s: {why}",
@@ -2305,10 +2368,25 @@ impl App {
                         ));
                         fbx_budget::ARCHIVE_WALK_RETRY
                     }
+                    Err(Walked::Broken(why)) => {
+                        report(&format!("archive walk: stopped, not retried: {why}"));
+                        failing
+                            .map_or(fbx_budget::ARCHIVE_WALK_STALL, |since| {
+                                since.saturating_add(fbx_budget::ARCHIVE_WALK_STALL)
+                            })
+                            .saturating_sub(clock.monotonic())
+                    }
                 };
                 clock.wake_at(clock.monotonic().saturating_add(wait)).await;
             }
         }
+    }
+
+    /// Whether the writer stopped on an integrity breach it could not record (plan 1j hardening
+    /// item 4): no later start would refuse on it, so the process must not exit to be restarted.
+    #[must_use]
+    pub fn stopped_on_an_unrecorded_breach(&self) -> bool {
+        self.state.unrecorded.load(Ordering::SeqCst)
     }
 
     /// Waits until the service task has ended: the writer stopped after a failure and answers
@@ -2365,6 +2443,19 @@ impl App {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    /// Holds the archive walk before its next page while `held`, or lets it go on.
+    #[cfg(feature = "test-util")]
+    pub fn hold_walk_for_test(&self, held: bool) {
+        self.state.walk_hold.held.send_replace(held);
+    }
+
+    /// Ready once an archive walk waits at the hold [`App::hold_walk_for_test`] set.
+    #[cfg(feature = "test-util")]
+    pub async fn walk_held_for_test(&self) {
+        let mut waiting = self.state.walk_hold.waiting.subscribe();
+        let _ = waiting.wait_for(|w| *w).await;
     }
 
     /// Whether the service loop has ended: it has sent its end result, or its sender is gone.
@@ -2551,6 +2642,7 @@ struct Outlets {
     markets: watch::Sender<Markets>,
     band: watch::Sender<Band>,
     cause: Arc<Mutex<Option<String>>>,
+    unrecorded: Arc<AtomicBool>,
     ended: watch::Sender<Option<Ended>>,
     #[cfg(feature = "test-util")]
     turns: Arc<Mutex<Vec<(u64, u64)>>>,
@@ -2574,9 +2666,10 @@ type Band = (
     fbx_core::Collar,
 );
 
-/// What the loop publishes after each turn beside the service: whether the writer is behind
-/// (`resuming`) and the price band (`/v1/markets`).
+/// What the loop publishes after each turn: the service's beat and markets, whether the writer
+/// is behind (`resuming`) and the price band (`/v1/markets`), in that order.
 fn publish_turn<C: Clock + 'static, F: Feed>(service: &Service<C, F>, out: &Outlets) {
+    publish_service(service, &out.mono, &out.beat, &out.markets);
     out.resuming.send_if_modified(|was| {
         let now = service.behind();
         let changed = *was != now;
@@ -2620,6 +2713,7 @@ impl Outlets {
             markets,
             band,
             cause: Arc::new(Mutex::new(None)),
+            unrecorded: Arc::new(AtomicBool::new(false)),
             ended,
             #[cfg(feature = "test-util")]
             turns: Arc::new(Mutex::new(Vec::new())),
@@ -2648,6 +2742,55 @@ fn cause_text(cause: &Mutex<Option<String>>) -> String {
 enum Walked {
     Stopped(String),
     Failed(String),
+    Broken(String),
+    Hung(String),
+}
+
+/// Ready once the clock reaches the deadline `at` holds, as it stands then: a recorded page
+/// moves it on, and the wait follows.
+async fn stall_deadline<C: Clock>(clock: &C, mut at: watch::Receiver<Duration>) {
+    loop {
+        let due = *at.borrow_and_update();
+        tokio::select! {
+            () = clock.wake_at(due) => {
+                if !at.has_changed().unwrap_or(false) {
+                    return;
+                }
+            }
+            moved = at.changed() => {
+                if moved.is_err() {
+                    clock.wake_at(due).await;
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Holds the archive walk before each page while held, for tests (`App::hold_walk_for_test`).
+#[cfg(feature = "test-util")]
+struct WalkHold {
+    held: watch::Sender<bool>,
+    waiting: watch::Sender<bool>,
+}
+
+#[cfg(feature = "test-util")]
+impl WalkHold {
+    fn new() -> Self {
+        Self {
+            held: watch::Sender::new(false),
+            waiting: watch::Sender::new(false),
+        }
+    }
+
+    async fn pass(&self) {
+        let mut held = self.held.subscribe();
+        if *held.borrow_and_update() {
+            self.waiting.send_replace(true);
+            let _ = held.wait_for(|h| !*h).await;
+            self.waiting.send_replace(false);
+        }
+    }
 }
 
 fn until_next_walk(now: fbx_journal::UtcMicros) -> Duration {
@@ -2661,11 +2804,45 @@ fn until_next_walk(now: fbx_journal::UtcMicros) -> Duration {
     Duration::from_micros(next.saturating_sub(now.get()))
 }
 
+/// Notes a failed walk: the stall count starts at the first failure after the last recorded
+/// page, read now, and answers whether `ARCHIVE_WALK_STALL` has passed since then.
+fn stall_passed<C: Clock>(failing: &mut Option<Duration>, clock: &C) -> bool {
+    let now = clock.monotonic();
+    let since = *failing.get_or_insert(now);
+    now >= since.saturating_add(fbx_budget::ARCHIVE_WALK_STALL)
+}
+
+/// Stops the writer on a walk that recorded no progress for `ARCHIVE_WALK_STALL`, and gives the
+/// stop's cause.
+async fn stalled(commands: &mpsc::Sender<Command>, why: &str) -> String {
+    let why = format!(
+        "the archive walk made no progress for {} s: {why}",
+        fbx_budget::ARCHIVE_WALK_STALL.as_secs()
+    );
+    let (reply, answer) = oneshot::channel();
+    if commands
+        .send(Command::WalkStalled {
+            why: why.clone(),
+            reply,
+        })
+        .await
+        .is_err()
+    {
+        return format!("{why}; the service loop has ended");
+    }
+    answer
+        .await
+        .unwrap_or_else(|_e| format!("{why}; the service loop has ended"))
+}
+
 async fn walk_once<C: Clock>(
     commands: &mpsc::Sender<Command>,
     journal_url: &str,
     store: &SegmentStore,
     clock: &C,
+    deadline: &watch::Sender<Duration>,
+    noted: &mut bool,
+    #[cfg(feature = "test-util")] hold: &WalkHold,
 ) -> Result<(u64, u64), Walked> {
     let ended = |_e| Walked::Stopped("the service loop has ended".to_owned());
     let failed = |e: fbx_io::IoError| Walked::Failed(e.to_string());
@@ -2681,6 +2858,8 @@ async fn walk_once<C: Clock>(
     let mut from = reader.walk_mark().await.map_err(failed)?.through;
     let (mut checked, mut expired) = (0_u64, 0_u64);
     loop {
+        #[cfg(feature = "test-util")]
+        hold.pass().await;
         let (now, health) = clock.reading();
         if health.is_fault() {
             return Err(Walked::Failed(
@@ -2702,6 +2881,12 @@ async fn walk_once<C: Clock>(
                 .await
                 .map_err(|_e| Walked::Stopped("the service loop has ended".to_owned()))?;
             answer.await.map_err(ended)??;
+            *noted = true;
+            deadline.send_replace(
+                clock
+                    .monotonic()
+                    .saturating_add(fbx_budget::ARCHIVE_WALK_STALL),
+            );
         }
         if done || breached {
             return Ok((checked, expired));
@@ -2744,6 +2929,9 @@ async fn run<C: Clock + 'static, F: Feed>(
             busy = true;
             if let Err(e) = service.step().await {
                 *out.cause.lock().unwrap_or_else(PoisonError::into_inner) = Some(e.to_string());
+                if service.writer().stopped_on_an_unrecorded_breach() {
+                    out.unrecorded.store(true, Ordering::SeqCst);
+                }
                 stopped = true;
             }
             steps = steps.saturating_add(1);
@@ -2787,14 +2975,17 @@ async fn run<C: Clock + 'static, F: Feed>(
                 stopped,
                 &mut pending,
                 &out.cause,
+                &out.unrecorded,
                 #[cfg(feature = "test-util")]
                 &mut replies_paused,
             )
             .await;
         }
-        publish_service(&service, &out.mono, &out.beat, &out.markets);
         publish_turn(&service, &out);
         stopped = stopped || service.writer().is_stopped();
+        if service.writer().stopped_on_an_unrecorded_breach() {
+            out.unrecorded.store(true, Ordering::SeqCst);
+        }
         if stopped {
             fail_and_gate(&mut pending, &out.gate, true);
             continue;
@@ -2854,6 +3045,7 @@ async fn dispatch<C: Clock + 'static, F: Feed>(
     stopped: bool,
     pending: &mut Vec<PendingAnswer>,
     cause: &Arc<Mutex<Option<String>>>,
+    unrecorded: &AtomicBool,
     #[cfg(feature = "test-util")] replies_paused: &mut bool,
 ) {
     match command {
@@ -3146,16 +3338,27 @@ async fn dispatch<C: Clock + 'static, F: Feed>(
             let _ = reply.send(Ok(service.writer().acknowledged()));
         }
         Command::NoteWalk { page, reply } => {
-            let noted = service.note_walk(&page).await.map_err(|e| {
+            let noted = service.note_walk(&page).await;
+            if service.writer().stopped_on_an_unrecorded_breach() {
+                unrecorded.store(true, Ordering::SeqCst);
+            }
+            let noted = noted.map_err(|e| {
                 let why = e.to_string();
                 if service.writer().is_stopped() {
                     *cause.lock().unwrap_or_else(PoisonError::into_inner) = Some(why.clone());
                     Walked::Stopped(why)
-                } else {
+                } else if e.is_transient() {
                     Walked::Failed(format!("the writer could not record the page: {why}"))
+                } else {
+                    Walked::Broken(format!("the writer cannot record the page: {why}"))
                 }
             });
             let _ = reply.send(noted);
+        }
+        Command::WalkStalled { why, reply } => {
+            let why = service.stop_for_stalled_walk(&why).to_string();
+            *cause.lock().unwrap_or_else(PoisonError::into_inner) = Some(why.clone());
+            let _ = reply.send(why);
         }
         Command::SegmentDefinitions {
             generation,
@@ -4260,6 +4463,10 @@ impl Command {
             }
             Self::NoteWalk { reply, .. } => {
                 let _ = reply.send(Err(Walked::Stopped("the writer has stopped".to_owned())));
+                return;
+            }
+            Self::WalkStalled { reply, .. } => {
+                let _ = reply.send("the writer has stopped".to_owned());
                 return;
             }
             Self::CreateKey { reply, .. } => {

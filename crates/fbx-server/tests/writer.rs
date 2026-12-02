@@ -15,7 +15,9 @@ use fbx_core::engine::{
 };
 use fbx_core::{AccountId, Lots, OrderId, Price, Rotation, Side};
 use fbx_io::trace::{Event, Trace};
-use fbx_io::{ArchiveReader, Archiver, JournalBounds, JournalDb, SegmentStore, install};
+use fbx_io::{
+    ArchiveReader, Archiver, BreachMarker, JournalBounds, JournalDb, SegmentStore, install,
+};
 use fbx_journal::{
     AdjustReason, Asset, AssetLimits, AttemptKind, Block, Body, BroadcastResult, Chain, Checkpoint,
     Credit, Custody, CustodyBalance, CustodyEvent, Feed, FinalOut, Generation, Identity, Ledger,
@@ -12268,6 +12270,149 @@ async fn a_start_refuses_a_confirmation_whose_last_is_not_its_segments_row() {
 }
 
 #[tokio::test]
+async fn a_start_refuses_a_confirmed_segment_missing_from_the_bucket() {
+    let w = world().await;
+    let mut writer = settled_writer(&w, 300_000).await;
+    writer.set_stamp(|| None);
+    assert!(writer.archive().await.is_err(), "put, unconfirmed");
+    let (key, last) = newest_segment_row(&w).await;
+    writer
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
+    w.forge_in(
+        RecordFormat::Two,
+        vec![(
+            None,
+            Body::SegmentConfirmed {
+                segment: key,
+                last: Position::new(key.generation(), last),
+                clock_error_ns: 300_000,
+            },
+        )],
+    )
+    .await;
+    test_s3()
+        .delete_object()
+        .bucket(&w.bucket)
+        .key(key.to_string())
+        .send()
+        .await
+        .expect("a lock allows a delete marker");
+    let refused = w
+        .start_format_2_with("c", signed_custody(regtest()))
+        .await
+        .expect_err("a confirmed segment the bucket no longer holds");
+    assert!(
+        refused.is_integrity_breach(),
+        "a lost upload is an integrity breach: {refused}"
+    );
+    let said = refused.to_string();
+    assert!(
+        said.contains(&key.to_string()) && said.contains("missing from the bucket"),
+        "the start names the segment and the loss: {said}"
+    );
+}
+
+/// A format 2 journal whose newest segment holds an outcome, put and confirmed at
+/// `confirmed_at`, and then gone from the bucket; with the time a bucket expiring objects after
+/// `expiry` excuses it from, by the rule of `SegmentStore::expired_at`.
+async fn a_confirmed_segment_gone(w: &World, expiry: Duration) -> (SegmentKey, u64) {
+    let mut writer = settled_writer(w, 300_000).await;
+    writer.set_stamp(|| None);
+    assert!(writer.archive().await.is_err(), "put, unconfirmed");
+    let (key, last) = newest_segment_row(w).await;
+    writer
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
+    let confirmed_at = UtcMicros::new(T0 + 200_000_000);
+    let mut db = JournalDb::connect(&w.writer_url, "confirmer", LEASE)
+        .await
+        .expect("the lease is free");
+    let mut chain = Chain::resume(
+        db.tail().await.expect("tail").expect("a journal"),
+        RecordFormat::Two,
+    );
+    let confirmation = chain
+        .append(
+            confirmed_at,
+            None,
+            Body::SegmentConfirmed {
+                segment: key,
+                last: Position::new(key.generation(), last),
+                clock_error_ns: 300_000,
+            },
+        )
+        .expect("a chained record");
+    db.append(&[confirmation])
+        .await
+        .expect("the confirmation is journaled");
+    db.release().await.expect("the lease is given back");
+    test_s3()
+        .delete_object()
+        .bucket(&w.bucket)
+        .key(key.to_string())
+        .send()
+        .await
+        .expect("a lock allows a delete marker");
+    let day = u64::try_from(fbx_budget::RETENTION_DAY.as_micros()).expect("a day");
+    let skew = u64::try_from(fbx_budget::ARCHIVE_EXPIRY_SKEW.as_micros()).expect("a margin");
+    let expiry = u64::try_from(expiry.as_micros()).expect("an expiry");
+    let due = ((confirmed_at.get() + skew + expiry) / day + 1) * day + skew;
+    (key, due)
+}
+
+async fn start_expiring_at(w: &World, expiry: Duration, now: u64) -> Result<Writer, WriterError> {
+    let db = JournalDb::connect(&w.writer_url, "c", LEASE)
+        .await
+        .expect("the lease is free");
+    let now = UtcMicros::new(now);
+    Writer::start_format_2_stamped(
+        db,
+        w.store.clone().with_expiry(expiry),
+        G2,
+        now,
+        TEST_CLOCK_ERROR_NS,
+        signed_custody(regtest()),
+        move || Some((now, TEST_CLOCK_ERROR_NS)),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_start_excuses_a_confirmed_segment_past_the_bucket_expiry() {
+    let w = world().await;
+    let expiry = Duration::from_hours(48);
+    let (key, due) = Box::pin(a_confirmed_segment_gone(&w, expiry)).await;
+    let writer = start_expiring_at(&w, expiry, due).await;
+    assert!(
+        writer.is_ok(),
+        "segment {key} is past its expiry and margin, so the lifecycle removed it: {:?}",
+        writer.err()
+    );
+}
+
+#[tokio::test]
+async fn a_start_refuses_a_confirmed_segment_missing_just_short_of_the_expiry_margin() {
+    let w = world().await;
+    let expiry = Duration::from_hours(48);
+    let (key, due) = Box::pin(a_confirmed_segment_gone(&w, expiry)).await;
+    let refused = start_expiring_at(&w, expiry, due - 1)
+        .await
+        .expect_err("short of the margin the segment is lost, not expired");
+    assert!(
+        refused.is_integrity_breach(),
+        "a lost upload is an integrity breach: {refused}"
+    );
+    let said = refused.to_string();
+    assert!(
+        said.contains(&key.to_string()) && said.contains("missing from the bucket"),
+        "the start names the segment and the loss: {said}"
+    );
+}
+
+#[tokio::test]
 async fn an_outcome_is_published_only_once_its_confirmation_commits() {
     let w = world().await;
     let mut writer = settled_writer(&w, 300_000).await;
@@ -15488,6 +15633,98 @@ async fn a_database_error_recording_a_clean_walk_page_keeps_trading_and_the_walk
     );
 }
 
+/// Makes every update of the `archive_walk` row raise `code`, a real error of the database
+/// through the real `fbx_note_walk`, or, with `None`, lets it through again.
+async fn walk_row_raises(w: &World, code: Option<&str>) {
+    let change = code.map_or_else(
+        || "DROP TRIGGER IF EXISTS fbx_test_fault ON public.archive_walk".to_owned(),
+        |code| {
+            format!(
+                "CREATE OR REPLACE FUNCTION public.fbx_test_fault() RETURNS trigger LANGUAGE plpgsql AS $f$ \
+                 BEGIN RAISE EXCEPTION 'a test fault' USING ERRCODE = TG_ARGV[0]; END $f$; \
+                 DROP TRIGGER IF EXISTS fbx_test_fault ON public.archive_walk; \
+                 CREATE TRIGGER fbx_test_fault BEFORE UPDATE ON public.archive_walk FOR EACH ROW \
+                 EXECUTE FUNCTION public.fbx_test_fault('{code}')"
+            )
+        },
+    );
+    connect(&w.admin_url)
+        .await
+        .batch_execute(&change)
+        .await
+        .expect("the fault changes");
+}
+
+#[tokio::test]
+async fn a_transient_error_recording_a_clean_walk_page_is_retried_and_a_permanent_one_is_not() {
+    let w = world().await;
+    let mut writer = archived_segments(&w, 5).await;
+    let reader = reader(&w).await;
+    let page = Archiver::walk_page(
+        &reader,
+        &w.store,
+        None,
+        writer.acknowledged(),
+        trusted_now(),
+    )
+    .await
+    .expect("a page");
+    assert!(page.breach.is_none(), "{page:?}");
+    for (code, transient) in [
+        ("08006", true),
+        ("08001", true),
+        ("40001", true),
+        ("40P01", true),
+        ("53300", true),
+        ("55P03", true),
+        ("57014", true),
+        ("57P01", true),
+        ("57P03", true),
+        ("57P05", true),
+        ("25006", true),
+        ("40003", true),
+        ("58030", true),
+        ("23514", false),
+        ("22023", false),
+        ("XX000", false),
+    ] {
+        walk_row_raises(&w, Some(code)).await;
+        let e = writer
+            .note_walk(&page)
+            .await
+            .expect_err("the row cannot be written");
+        assert_eq!(
+            e.is_transient(),
+            transient,
+            "SQLSTATE {code} is {}: {e}",
+            if transient { "transient" } else { "permanent" }
+        );
+        assert!(
+            !writer.is_stopped() && !e.is_integrity_breach() && !e.is_fenced(),
+            "a clean page the writer cannot record does not stop it: {code}: {e}"
+        );
+    }
+    walk_row_raises(&w, None).await;
+    note_walk_allowed(&w, false).await;
+    let e = writer.note_walk(&page).await.expect_err("a missing grant");
+    assert!(!e.is_transient(), "a missing grant is permanent: {e}");
+    assert!(!writer.is_stopped(), "{e}");
+    assert_eq!(
+        reader.walk_mark().await.expect("the mark").through,
+        None,
+        "the mark did not move"
+    );
+    note_walk_allowed(&w, true).await;
+    writer
+        .note_walk(&page)
+        .await
+        .expect("the page is recorded once the fault is gone");
+    assert_eq!(
+        reader.walk_mark().await.expect("the mark").through,
+        page.through
+    );
+}
+
 #[tokio::test]
 async fn a_breach_the_writer_cannot_record_stops_it_saying_so() {
     let w = world().await;
@@ -15568,4 +15805,278 @@ async fn a_breach_found_while_archiving_that_cannot_be_recorded_says_so() {
         reader(&w).await.walk_mark().await.expect("the mark").breach,
         None
     );
+}
+
+struct StateDir(std::path::PathBuf);
+
+impl StateDir {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "fbx-writer-state-{:032x}",
+            rand::rng().random::<u128>()
+        ));
+        std::fs::create_dir(&path).expect("a fresh state directory");
+        Self(path)
+    }
+
+    fn marker(&self) -> BreachMarker {
+        BreachMarker::open(&self.0).expect("a writable state directory")
+    }
+
+    fn mode(&self, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(mode))
+            .expect("the mode changes");
+    }
+}
+
+impl Drop for StateDir {
+    fn drop(&mut self) {
+        self.mode(0o700);
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+async fn unrecordable_walk_breach(w: &World, writer: &mut Writer) -> (SegmentKey, WriterError) {
+    let key = segment_key(w, 1).await;
+    test_s3()
+        .delete_object()
+        .bucket(&w.bucket)
+        .key(key.to_string())
+        .send()
+        .await
+        .expect("a lock allows a delete marker");
+    let reader = reader(w).await;
+    let page = Archiver::walk_page(
+        &reader,
+        &w.store,
+        None,
+        writer.acknowledged(),
+        trusted_now(),
+    )
+    .await
+    .expect("a page");
+    note_walk_allowed(w, false).await;
+    let e = writer
+        .note_walk(&page)
+        .await
+        .expect_err("a breach stops the writer");
+    (key, e)
+}
+
+#[tokio::test]
+async fn a_breach_the_writer_cannot_record_is_marked_on_disk_for_every_later_start() {
+    let w = world().await;
+    let mut writer = archived_segments(&w, 5).await;
+    let state = StateDir::new();
+    writer.mark_breaches_in(state.marker());
+    let (key, e) = unrecordable_walk_breach(&w, &mut writer).await;
+    assert!(e.is_unrecorded_breach(), "an unrecorded breach, not {e}");
+    assert!(
+        !e.to_string().contains("marker could not be written"),
+        "the marker was written: {e}"
+    );
+    assert!(writer.stopped_on_an_unrecorded_breach());
+    let refused = state
+        .marker()
+        .refuse_if_marked()
+        .expect_err("the marker refuses every later start");
+    assert!(refused.is_marked_breach(), "{refused}");
+    assert!(refused.to_string().contains(&key.to_string()), "{refused}");
+}
+
+#[tokio::test]
+async fn a_breach_marker_the_writer_cannot_write_is_said_and_the_writer_still_holds() {
+    let w = world().await;
+    let mut writer = archived_segments(&w, 5).await;
+    let state = StateDir::new();
+    writer.mark_breaches_in(state.marker());
+    state.mode(0o500);
+    let (key, e) = unrecordable_walk_breach(&w, &mut writer).await;
+    assert!(
+        e.is_unrecorded_breach(),
+        "still an unrecorded breach, not {e}"
+    );
+    let said = e.to_string();
+    assert!(
+        said.contains(&key.to_string()) && said.contains("the marker could not be written"),
+        "the stop names the key and the failed marker: {said}"
+    );
+    assert!(writer.is_stopped());
+    assert!(
+        writer.stopped_on_an_unrecorded_breach(),
+        "the process still holds"
+    );
+}
+
+#[tokio::test]
+async fn a_breach_found_while_archiving_that_cannot_be_recorded_is_marked_on_disk() {
+    let w = world().await;
+    let mut writer = archived_segments(&w, 3).await;
+    let state = StateDir::new();
+    writer.mark_breaches_in(state.marker());
+    handle(&mut writer, Request::Faucet(A, 50)).await;
+    let next = writer
+        .acknowledged()
+        .expect("archived")
+        .position
+        .seq()
+        .checked_add(1)
+        .expect("a next record");
+    let key = SegmentKey::new(writer.head().generation(), next);
+    test_s3()
+        .put_object()
+        .bucket(&w.bucket)
+        .key(key.to_string())
+        .body(aws_sdk_s3::primitives::ByteStream::from_static(
+            b"not the segment\n",
+        ))
+        .send()
+        .await
+        .expect("other bytes under the next key");
+    note_walk_allowed(&w, false).await;
+    let e = writer
+        .archive()
+        .await
+        .expect_err("other bytes under the key it puts");
+    assert!(e.is_unrecorded_breach(), "an unrecorded breach, not {e}");
+    let refused = state
+        .marker()
+        .refuse_if_marked()
+        .expect_err("the marker refuses every later start");
+    assert!(refused.to_string().contains(&key.to_string()), "{refused}");
+}
+
+#[tokio::test]
+async fn a_recorded_walk_breach_keeps_the_marker_written_before_its_row() {
+    let w = world().await;
+    let mut writer = archived_segments(&w, 5).await;
+    let state = StateDir::new();
+    writer.mark_breaches_in(state.marker());
+    let key = segment_key(&w, 1).await;
+    test_s3()
+        .delete_object()
+        .bucket(&w.bucket)
+        .key(key.to_string())
+        .send()
+        .await
+        .expect("a lock allows a delete marker");
+    let reader = reader(&w).await;
+    let page = Archiver::walk_page(
+        &reader,
+        &w.store,
+        None,
+        writer.acknowledged(),
+        trusted_now(),
+    )
+    .await
+    .expect("a page");
+    let e = writer
+        .note_walk(&page)
+        .await
+        .expect_err("a breach stops the writer");
+    assert!(e.is_integrity_breach(), "an integrity breach, not {e}");
+    assert!(!e.is_unrecorded_breach(), "the row is written: {e}");
+    assert_eq!(
+        reader
+            .walk_mark()
+            .await
+            .expect("the mark")
+            .breach
+            .map(|b| b.key),
+        Some(key)
+    );
+    let refused = state
+        .marker()
+        .refuse_if_marked()
+        .expect_err("the marker written before the row stays");
+    assert!(refused.is_marked_breach(), "{refused}");
+    assert!(refused.to_string().contains(&key.to_string()), "{refused}");
+}
+
+#[tokio::test]
+async fn a_breach_found_while_archiving_is_marked_before_its_row_is_written_and_stays_marked() {
+    let w = world().await;
+    let mut writer = archived_segments(&w, 3).await;
+    let state = StateDir::new();
+    writer.mark_breaches_in(state.marker());
+    handle(&mut writer, Request::Faucet(A, 50)).await;
+    let next = writer
+        .acknowledged()
+        .expect("archived")
+        .position
+        .seq()
+        .checked_add(1)
+        .expect("a next record");
+    let key = SegmentKey::new(writer.head().generation(), next);
+    test_s3()
+        .put_object()
+        .bucket(&w.bucket)
+        .key(key.to_string())
+        .body(aws_sdk_s3::primitives::ByteStream::from_static(
+            b"not the segment\n",
+        ))
+        .send()
+        .await
+        .expect("other bytes under the next key");
+    let admin = connect(&w.admin_url).await;
+    admin
+        .batch_execute("BEGIN; SELECT 1 FROM archive_walk FOR UPDATE")
+        .await
+        .expect("the walk's row is locked, so the breach row's write waits");
+    let watch = connect(&w.admin_url).await;
+    let state_marker = state.marker();
+    let observe = async {
+        let mut waiting = false;
+        for _ in 0..200 {
+            let count: i64 = watch
+                .query_one(
+                    "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'",
+                    &[],
+                )
+                .await
+                .expect("the waits")
+                .get(0);
+            if count > 0 {
+                waiting = true;
+                break;
+            }
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "polls every 100 ms until the writer waits to write the breach row"
+            )]
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let refusal = state_marker.refuse_if_marked();
+        admin
+            .batch_execute("ROLLBACK")
+            .await
+            .expect("the lock ends");
+        (waiting, refusal)
+    };
+    let (archived, (waiting, refusal)) = tokio::join!(writer.archive(), observe);
+    assert!(waiting, "the writer waits on the breach row within 20 s");
+    let seen = refusal.expect_err("the marker is on disk while the breach row waits");
+    assert!(seen.is_marked_breach(), "{seen}");
+    let e = archived.expect_err("other bytes under the key it puts");
+    assert!(e.is_integrity_breach(), "an integrity breach, not {e}");
+    assert!(
+        !e.is_unrecorded_breach(),
+        "the row is written once the lock ends: {e}"
+    );
+    assert_eq!(
+        reader(&w)
+            .await
+            .walk_mark()
+            .await
+            .expect("the mark")
+            .breach
+            .map(|b| b.key),
+        Some(key)
+    );
+    let kept = state
+        .marker()
+        .refuse_if_marked()
+        .expect_err("the marker stays after the row is written");
+    assert!(kept.is_marked_breach(), "{kept}");
 }

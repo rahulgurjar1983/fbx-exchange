@@ -18886,10 +18886,29 @@ async fn the_archive_walk_judges_expiry_by_the_service_clock() {
     assert_eq!(mark.breach, None, "no breach is recorded");
 }
 
-#[tokio::test]
-async fn a_walk_page_the_writer_cannot_record_is_retried_and_trading_goes_on() {
-    let p = parts().await;
-    let writer = seeded(&p, 5).await;
+/// Makes every update of the `archive_walk` row raise `code`, a real error of the database
+/// through the real `fbx_note_walk`, or, with `None`, lets it through again.
+async fn walk_row_raises(p: &Parts, code: Option<&str>) {
+    let change = code.map_or_else(
+        || "DROP TRIGGER IF EXISTS fbx_test_fault ON public.archive_walk".to_owned(),
+        |code| {
+            format!(
+                "CREATE OR REPLACE FUNCTION public.fbx_test_fault() RETURNS trigger LANGUAGE plpgsql AS $f$ \
+                 BEGIN RAISE EXCEPTION 'a test fault' USING ERRCODE = TG_ARGV[0]; END $f$; \
+                 DROP TRIGGER IF EXISTS fbx_test_fault ON public.archive_walk; \
+                 CREATE TRIGGER fbx_test_fault BEFORE UPDATE ON public.archive_walk FOR EACH ROW \
+                 EXECUTE FUNCTION public.fbx_test_fault('{code}')"
+            )
+        },
+    );
+    connect(&p.journal_admin)
+        .await
+        .batch_execute(&change)
+        .await
+        .expect("the fault changes");
+}
+
+async fn walk_note_revoked(p: &Parts) {
     connect(&p.journal_admin)
         .await
         .batch_execute(&format!(
@@ -18898,27 +18917,251 @@ async fn a_walk_page_the_writer_cannot_record_is_retried_and_trading_goes_on() {
         ))
         .await
         .expect("the writer may no longer record the walk");
-    let clock = Arc::new(SystemClock::with_health(HEALTHY));
+}
+
+async fn walk_line(rx: &mut tokio::sync::mpsc::UnboundedReceiver<String>) -> String {
+    tokio::time::timeout(Duration::from_secs(20), rx.recv())
+        .await
+        .expect("a walk line within 20 s")
+        .expect("a line")
+}
+
+#[tokio::test]
+async fn a_walk_page_the_writer_cannot_record_is_retried_and_trading_goes_on() {
+    let p = parts().await;
+    let writer = seeded(&p, 5).await;
+    walk_row_raises(&p, Some("40001")).await;
+    let clock = Arc::new(ManualClock::new(now_micros(), HEALTHY));
     let s = Box::pin(serve_writer(p, Arc::clone(&clock), config(), writer)).await;
-    let b = trader(&s, B).await;
     let (report, mut lines) = walk_lines();
     let walk = tokio::spawn(s.app.archive_walk(
         s.parts.journal_url.clone(),
         s.parts.store.clone(),
-        clock,
+        Arc::clone(&clock),
         report,
     ));
-    let line = tokio::time::timeout(Duration::from_secs(20), lines.recv())
-        .await
-        .expect("a walk line within 20 s")
-        .expect("a line");
+    let line = walk_line(&mut lines).await;
     assert!(
         line.starts_with("archive walk: failed, tried again in "),
-        "a page the writer cannot record is a retry: {line}"
+        "a page the writer cannot record for a transient reason is a retry: {line}"
     );
     assert!(!walk.is_finished(), "the walk goes on");
-    let (status, v) = s.call(&b, "GET", "/v1/balance", Value::Null).await;
-    assert_eq!(status, 200, "trading goes on: {v}");
+    let stopped = tokio::time::timeout(Duration::from_millis(500), s.app.stopped()).await;
+    assert!(stopped.is_err(), "trading goes on: {stopped:?}");
+    walk_row_raises(&s.parts, None).await;
+    walk_note_revoked(&s.parts).await;
+    clock.advance(fbx_budget::ARCHIVE_WALK_RETRY);
+    let line = walk_line(&mut lines).await;
+    assert!(
+        line.starts_with("archive walk: stopped, not retried: "),
+        "a missing grant is permanent, so the walk is not tried again: {line}"
+    );
+    clock.advance(fbx_budget::ARCHIVE_WALK_RETRY);
+    let again = tokio::time::timeout(Duration::from_millis(500), lines.recv()).await;
+    assert!(
+        again.is_err(),
+        "no retry after a permanent failure: {again:?}"
+    );
+    assert!(!walk.is_finished(), "the walk waits out the stall bound");
+    let stopped = tokio::time::timeout(Duration::from_millis(500), s.app.stopped()).await;
+    assert!(stopped.is_err(), "trading goes on: {stopped:?}");
+}
+
+async fn stops_after_the_stall_bound(
+    s: &Server,
+    clock: &ManualClock,
+    walk: tokio::task::JoinHandle<String>,
+    advanced: Duration,
+) {
+    clock.advance(
+        fbx_budget::ARCHIVE_WALK_STALL
+            .checked_sub(advanced)
+            .and_then(|d| d.checked_sub(Duration::from_millis(1)))
+            .expect("short of the bound"),
+    );
+    let early = tokio::time::timeout(Duration::from_millis(500), s.app.stopped()).await;
+    assert!(
+        early.is_err(),
+        "the writer trades on short of the bound: {early:?}"
+    );
+    clock.advance(Duration::from_millis(1));
+    let ended = tokio::time::timeout(Duration::from_secs(20), walk)
+        .await
+        .expect("the walk ends at the stall bound")
+        .expect("the walk task");
+    let cause = tokio::time::timeout(Duration::from_secs(20), s.app.stopped())
+        .await
+        .expect("the writer stops");
+    for said in [&ended, &cause] {
+        assert!(
+            said.contains(&format!(
+                "the archive walk made no progress for {} s",
+                fbx_budget::ARCHIVE_WALK_STALL.as_secs()
+            )),
+            "the stop names the stalled audit: {said}"
+        );
+    }
+    let (_, v) = until("a stopped answer", || async {
+        let (status, v) = s.call_unsigned("GET", "/v1/markets").await;
+        (status == 503 && v["code"] == "stopped").then_some((status, v))
+    })
+    .await;
+    assert_eq!(v["message"], "the writer has stopped", "{v}");
+}
+
+#[tokio::test]
+async fn a_walk_that_cannot_record_stops_the_writer_after_the_stall_bound() {
+    let p = parts().await;
+    let writer = seeded(&p, 5).await;
+    walk_note_revoked(&p).await;
+    let clock = Arc::new(ManualClock::new(now_micros(), HEALTHY));
+    let s = Box::pin(serve_writer(p, Arc::clone(&clock), config(), writer)).await;
+    let (report, mut lines) = walk_lines();
+    let walk = tokio::spawn(s.app.archive_walk(
+        s.parts.journal_url.clone(),
+        s.parts.store.clone(),
+        Arc::clone(&clock),
+        report,
+    ));
+    let line = walk_line(&mut lines).await;
+    assert!(
+        line.starts_with("archive walk: stopped, not retried: "),
+        "{line}"
+    );
+    stops_after_the_stall_bound(&s, &clock, walk, Duration::ZERO).await;
+}
+
+#[tokio::test]
+async fn a_permanent_walk_failure_fixed_within_the_stall_bound_keeps_trading() {
+    let p = parts().await;
+    let writer = seeded(&p, 5).await;
+    walk_note_revoked(&p).await;
+    let clock = Arc::new(ManualClock::new(now_micros(), HEALTHY));
+    let s = Box::pin(serve_writer(p, Arc::clone(&clock), config(), writer)).await;
+    let (report, mut lines) = walk_lines();
+    let walk = tokio::spawn(s.app.archive_walk(
+        s.parts.journal_url.clone(),
+        s.parts.store.clone(),
+        Arc::clone(&clock),
+        report,
+    ));
+    let line = walk_line(&mut lines).await;
+    assert!(
+        line.starts_with("archive walk: stopped, not retried: "),
+        "{line}"
+    );
+    connect(&s.parts.journal_admin)
+        .await
+        .batch_execute(&format!(
+            "GRANT EXECUTE ON FUNCTION public.fbx_note_walk(bigint, bigint, bytea, bigint, bytea, text) TO \"{}\"",
+            s.parts.role
+        ))
+        .await
+        .expect("the grant is fixed");
+    clock.advance(fbx_budget::ARCHIVE_WALK_STALL);
+    let line = walk_line(&mut lines).await;
+    assert!(
+        line.starts_with("archive walk: ") && line.contains(" checked, "),
+        "fixed within the bound, the walk at the bound records and goes on: {line}"
+    );
+    let stopped = tokio::time::timeout(Duration::from_millis(500), s.app.stopped()).await;
+    assert!(stopped.is_err(), "trading goes on: {stopped:?}");
+    assert!(!walk.is_finished(), "the walk goes on");
+}
+
+#[tokio::test]
+async fn a_walk_that_keeps_failing_transiently_stops_the_writer_after_the_stall_bound() {
+    let p = parts().await;
+    let writer = seeded(&p, 5).await;
+    walk_row_raises(&p, Some("40001")).await;
+    let clock = Arc::new(ManualClock::new(now_micros(), HEALTHY));
+    let s = Box::pin(serve_writer(p, Arc::clone(&clock), config(), writer)).await;
+    let (report, mut lines) = walk_lines();
+    let walk = tokio::spawn(s.app.archive_walk(
+        s.parts.journal_url.clone(),
+        s.parts.store.clone(),
+        Arc::clone(&clock),
+        report,
+    ));
+    let retries =
+        fbx_budget::ARCHIVE_WALK_STALL.as_secs() / fbx_budget::ARCHIVE_WALK_RETRY.as_secs();
+    let mut advanced = Duration::ZERO;
+    for _ in 1..retries {
+        let line = walk_line(&mut lines).await;
+        assert!(
+            line.starts_with("archive walk: failed, tried again in "),
+            "{line}"
+        );
+        clock.advance(fbx_budget::ARCHIVE_WALK_RETRY);
+        advanced += fbx_budget::ARCHIVE_WALK_RETRY;
+    }
+    let line = walk_line(&mut lines).await;
+    assert!(
+        line.starts_with("archive walk: failed, tried again in "),
+        "{line}"
+    );
+    stops_after_the_stall_bound(&s, &clock, walk, advanced).await;
+}
+
+async fn held_walk(
+    s: &Server,
+    clock: &Arc<ManualClock>,
+) -> (
+    tokio::task::JoinHandle<String>,
+    tokio::sync::mpsc::UnboundedReceiver<String>,
+) {
+    s.app.hold_walk_for_test(true);
+    let (report, lines) = walk_lines();
+    let walk = tokio::spawn(s.app.archive_walk(
+        s.parts.journal_url.clone(),
+        s.parts.store.clone(),
+        Arc::clone(clock),
+        report,
+    ));
+    tokio::time::timeout(Duration::from_secs(20), s.app.walk_held_for_test())
+        .await
+        .expect("the walk waits at its hold within 20 s");
+    (walk, lines)
+}
+
+#[tokio::test]
+async fn a_walk_held_past_the_stall_bound_stops_the_writer() {
+    let p = parts().await;
+    let writer = seeded(&p, 5).await;
+    let clock = Arc::new(ManualClock::new(now_micros(), HEALTHY));
+    let s = Box::pin(serve_writer(p, Arc::clone(&clock), config(), writer)).await;
+    let (walk, _lines) = held_walk(&s, &clock).await;
+    stops_after_the_stall_bound(&s, &clock, walk, Duration::ZERO).await;
+}
+
+#[tokio::test]
+async fn a_walk_failing_late_counts_the_stall_from_the_failure() {
+    let p = parts().await;
+    let writer = seeded(&p, 5).await;
+    let clock = Arc::new(ManualClock::new(now_micros(), HEALTHY));
+    let s = Box::pin(serve_writer(p, Arc::clone(&clock), config(), writer)).await;
+    let (walk, mut lines) = held_walk(&s, &clock).await;
+    clock.advance(
+        fbx_budget::ARCHIVE_WALK_STALL
+            .checked_sub(Duration::from_millis(1))
+            .expect("short of the bound"),
+    );
+    walk_row_raises(&s.parts, Some("40001")).await;
+    s.app.hold_walk_for_test(false);
+    let line = walk_line(&mut lines).await;
+    assert!(
+        line.starts_with("archive walk: failed, tried again in "),
+        "a transient failure 1 ms short of the bound from the walk's start is a retry: {line}"
+    );
+    clock.advance(fbx_budget::ARCHIVE_WALK_RETRY);
+    let line = walk_line(&mut lines).await;
+    assert!(
+        line.starts_with("archive walk: failed, tried again in "),
+        "the stall counts from the failure, so the retry a minute later is a retry again: {line}"
+    );
+    let stopped = tokio::time::timeout(Duration::from_millis(500), s.app.stopped()).await;
+    assert!(stopped.is_err(), "trading goes on: {stopped:?}");
+    assert!(!walk.is_finished(), "the walk goes on");
 }
 
 #[tokio::test]

@@ -74,22 +74,5 @@
     state: started
     enabled: true
 
-- name: The fbx user owns the secrets
-  ansible.builtin.user:
-    name: fbx
-    system: true
-    shell: /usr/sbin/nologin
-    create_home: false
-  register: fbx_user
-
-- name: Directories
-  ansible.builtin.file:
-    path: "{{ item.path }}"
-    state: directory
-    owner: "{{ item.owner }}"
-    group: "{{ item.owner }}"
-    mode: "{{ item.mode }}"
-  loop:
-    - { path: /opt/fbx, owner: root, mode: "0755" }
-    - { path: /opt/fbx/deploy, owner: root, mode: "0755" }
-    - { path: /opt/fbx/state, owner: fbx, mode: "0700" }
+- name: The fbx user and the host's directories, with the exchange's state directory
+  ansible.builtin.import_tasks: pilot-dirs.yml

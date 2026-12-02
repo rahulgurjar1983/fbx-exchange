@@ -4,6 +4,7 @@
 mod archive;
 mod db;
 mod error;
+mod marker;
 mod reader;
 mod store;
 #[cfg(feature = "test-util")]
@@ -20,5 +21,6 @@ pub use db::{
     launches_mainnet,
 };
 pub use error::IoError;
+pub use marker::BreachMarker;
 pub use reader::ArchiveReader;
 pub use store::{Put, SegmentStore};

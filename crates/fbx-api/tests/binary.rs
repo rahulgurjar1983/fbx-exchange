@@ -319,8 +319,11 @@ async fn exchange_with_keys(
     let master = write(dir.path(), "master.key", &"ab".repeat(32));
     let ca = write(dir.path(), "feed-ca.pem", &ca);
     let chronyc = chronyc(dir.path(), tracking);
+    let state = dir.path().join("state");
+    std::fs::create_dir(&state).expect("the state directory");
     let path = |p: &Path| p.display().to_string();
     let mut settings: Vec<(String, String)> = [
+        ("FBX_STATE_DIR", path(&state)),
         ("FBX_JOURNAL_URL", journal_url.clone()),
         ("FBX_KEYS_URL", keys_url),
         ("FBX_MASTER_KEY_FILE", path(&master)),
@@ -6671,4 +6674,531 @@ async fn the_binary_serves_within_the_start_bound_over_an_old_journal() {
         "the exchange still serves while the walk runs"
     );
     x.killed().await;
+}
+
+async fn first_segment(x: &Exchange, at_least: i64) -> fbx_journal::SegmentKey {
+    let admin = connect(&x.journal_admin()).await;
+    for _ in 0..200 {
+        let count: i64 = admin
+            .query_one("SELECT count(*) FROM segment", &[])
+            .await
+            .expect("the segment count")
+            .get(0);
+        if count >= at_least {
+            let row = admin
+                .query_one(
+                    "SELECT generation, first FROM segment ORDER BY first LIMIT 1",
+                    &[],
+                )
+                .await
+                .expect("the first segment");
+            let generation: Vec<u8> = row.get(0);
+            let first: i64 = row.get(1);
+            return fbx_journal::SegmentKey::new(
+                fbx_journal::Generation::new(u128::from_be_bytes(
+                    generation.try_into().expect("16 bytes"),
+                )),
+                u64::try_from(first).expect("a sequence"),
+            );
+        }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "polls every 100 ms until the writer has defined the segments"
+        )]
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("fewer than {at_least} segments within 20 s");
+}
+
+#[tokio::test]
+async fn a_breach_the_binary_cannot_record_holds_the_process_and_exits_3_on_sigterm() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let fifo = dir.path().join("walk");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo")
+            .success()
+    );
+    let pause = format!("archive_walk:{}", fifo.display());
+    let mut x = exchange_with(SYNCED, &[("FBX_TEST_PAUSE", pause.as_str())]).await;
+    x.serving().await;
+    let key = first_segment(&x, 3).await;
+    connect(&x.journal_admin())
+        .await
+        .batch_execute(&format!(
+            "REVOKE EXECUTE ON FUNCTION public.fbx_note_walk(bigint, bigint, bytea, bigint, bytea, text) FROM \"{}\"",
+            x.role
+        ))
+        .await
+        .expect("the writer may no longer record the walk");
+    s3().delete_object()
+        .bucket(setting(&x, "FBX_BUCKET"))
+        .key(key.to_string())
+        .send()
+        .await
+        .expect("a lock allows a delete marker");
+    release(fifo).await;
+    let addr = x.addr().await;
+    let mut stopped = false;
+    for _ in 0..200 {
+        if let Some(report) = x.died().await {
+            panic!("the process must hold on a breach it could not record: {report}");
+        }
+        if markets_answer(addr).await == Some((503, "stopped".to_owned())) {
+            stopped = true;
+            break;
+        }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "polls every 100 ms until the writer has stopped on the breach"
+        )]
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(stopped, "the writer stops on the breach within 20 s");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "gives a process that would exit on the stop 2 s to do so"
+    )]
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    if let Some(report) = x.died().await {
+        panic!("the process must hold on a breach it could not record: {report}");
+    }
+    assert_eq!(
+        markets_answer(addr).await,
+        Some((503, "stopped".to_owned())),
+        "while it holds, it answers as a stopped writer"
+    );
+    x.signal("TERM");
+    let exit = tokio::time::timeout(Duration::from_secs(30), x.child.wait())
+        .await
+        .expect("it exits within 30 s of SIGTERM")
+        .expect("an exit status");
+    let mut stderr = String::new();
+    x.child
+        .stderr
+        .take()
+        .expect("stderr")
+        .read_to_string(&mut stderr)
+        .await
+        .expect("stderr reads");
+    assert_eq!(
+        exit.code(),
+        Some(3),
+        "the distinct status: {exit}: {stderr}"
+    );
+    assert!(
+        stderr.contains("fbx-exchange: breach_not_recorded: ")
+            && stderr.contains(&key.to_string())
+            && stderr.contains("could not be recorded"),
+        "it logs the unrecorded breach and its key once: {stderr}"
+    );
+}
+
+#[tokio::test]
+async fn a_signal_while_a_breach_cannot_be_recorded_exits_3_at_once() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let fifo = dir.path().join("walk");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo")
+            .success()
+    );
+    let pause = format!("archive_walk:{}", fifo.display());
+    let mut x = exchange_with(SYNCED, &[("FBX_TEST_PAUSE", pause.as_str())]).await;
+    x.serving().await;
+    let key = first_segment(&x, 3).await;
+    let admin = connect(&x.journal_admin()).await;
+    admin
+        .batch_execute("BEGIN; SELECT 1 FROM archive_walk FOR UPDATE")
+        .await
+        .expect("the walk's row is locked, so no breach row can be written");
+    s3().delete_object()
+        .bucket(setting(&x, "FBX_BUCKET"))
+        .key(key.to_string())
+        .send()
+        .await
+        .expect("a lock allows a delete marker");
+    release(fifo).await;
+    let watch = connect(&x.journal_admin()).await;
+    let mut waiting = false;
+    for _ in 0..200 {
+        if let Some(report) = x.died().await {
+            panic!("the process must not end before the signal: {report}");
+        }
+        let count: i64 = watch
+            .query_one(
+                "SELECT count(*) FROM pg_stat_activity WHERE usename = $1 AND wait_event_type = 'Lock'",
+                &[&x.role],
+            )
+            .await
+            .expect("the waits")
+            .get(0);
+        if count > 0 {
+            waiting = true;
+            break;
+        }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "polls every 100 ms until the writer waits to write the breach row"
+        )]
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(waiting, "the writer waits on the breach row within 20 s");
+    x.signal("TERM");
+    let exit = tokio::time::timeout(Duration::from_secs(30), x.child.wait())
+        .await
+        .expect("one SIGTERM ends it within 30 s, with no second signal")
+        .expect("an exit status");
+    admin
+        .batch_execute("ROLLBACK")
+        .await
+        .expect("the lock ends");
+    let mut stderr = String::new();
+    x.child
+        .stderr
+        .take()
+        .expect("stderr")
+        .read_to_string(&mut stderr)
+        .await
+        .expect("stderr reads");
+    assert_eq!(
+        exit.code(),
+        Some(3),
+        "the distinct status: {exit}: {stderr}"
+    );
+    assert!(
+        stderr.contains("fbx-exchange: breach_not_recorded: ")
+            && stderr.contains(&key.to_string())
+            && stderr.contains("could not be recorded"),
+        "it logs the unrecorded breach and its key: {stderr}"
+    );
+}
+
+#[tokio::test]
+async fn an_unrecorded_breach_survives_a_kill_9_and_the_next_start_refuses_on_its_marker() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let fifo = dir.path().join("walk");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo")
+            .success()
+    );
+    let pause = format!("archive_walk:{}", fifo.display());
+    let mut x = exchange_with(SYNCED, &[("FBX_TEST_PAUSE", pause.as_str())]).await;
+    x.serving().await;
+    let key = first_segment(&x, 3).await;
+    let role = x.role.clone();
+    let grant = |verb: &str, to: &str| {
+        format!(
+            "{verb} EXECUTE ON FUNCTION public.fbx_note_walk(bigint, bigint, bytea, bigint, bytea, text) {to} \"{role}\""
+        )
+    };
+    connect(&x.journal_admin())
+        .await
+        .batch_execute(&grant("REVOKE", "FROM"))
+        .await
+        .expect("the writer may no longer record the walk");
+    s3().delete_object()
+        .bucket(setting(&x, "FBX_BUCKET"))
+        .key(key.to_string())
+        .send()
+        .await
+        .expect("a lock allows a delete marker");
+    release(fifo).await;
+    let addr = x.addr().await;
+    let mut stopped = false;
+    for _ in 0..200 {
+        if let Some(report) = x.died().await {
+            panic!("the process must hold on a breach it could not record: {report}");
+        }
+        if markets_answer(addr).await == Some((503, "stopped".to_owned())) {
+            stopped = true;
+            break;
+        }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "polls every 100 ms until the writer has stopped on the breach"
+        )]
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(stopped, "the writer stops on the breach within 20 s");
+    let killed = x.killed().await;
+    assert!(killed.contains("SIGKILL"), "killed with signal 9: {killed}");
+    connect(&x.journal_admin())
+        .await
+        .batch_execute(&grant("GRANT", "TO"))
+        .await
+        .expect("the writer may record the walk again, so only the marker can refuse");
+    x.settings.retain(|(k, _)| k != "FBX_TEST_PAUSE");
+    x.start_again(SYNCED).await;
+    let exit = tokio::time::timeout(Duration::from_secs(30), x.child.wait())
+        .await
+        .expect("the restart exits within 30 s")
+        .expect("an exit status");
+    let mut stderr = String::new();
+    x.child
+        .stderr
+        .take()
+        .expect("stderr")
+        .read_to_string(&mut stderr)
+        .await
+        .expect("stderr reads");
+    assert_eq!(exit.code(), Some(1), "refused: {exit}: {stderr}");
+    assert!(
+        stderr.contains(&key.to_string())
+            && stderr.contains("\"Clearing a breach marker\" in docs/pilot-runbook.md"),
+        "the refusal names the key and the runbook section: {stderr}"
+    );
+    assert!(
+        x.announced("FBX_LISTEN").is_none(),
+        "the refused start never listened: {stderr}"
+    );
+}
+
+#[tokio::test]
+async fn a_kill_9_while_the_breach_row_waits_leaves_its_marker_and_the_next_start_refuses() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let fifo = dir.path().join("walk");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo")
+            .success()
+    );
+    let pause = format!("archive_walk:{}", fifo.display());
+    let mut x = exchange_with(SYNCED, &[("FBX_TEST_PAUSE", pause.as_str())]).await;
+    x.serving().await;
+    let key = first_segment(&x, 3).await;
+    let marker = std::path::Path::new(&setting(&x, "FBX_STATE_DIR")).join("breach-not-recorded");
+    let admin = connect(&x.journal_admin()).await;
+    admin
+        .batch_execute("BEGIN; SELECT 1 FROM archive_walk FOR UPDATE")
+        .await
+        .expect("the walk's row is locked, so the breach row's write waits");
+    s3().delete_object()
+        .bucket(setting(&x, "FBX_BUCKET"))
+        .key(key.to_string())
+        .send()
+        .await
+        .expect("a lock allows a delete marker");
+    release(fifo).await;
+    let watch = connect(&x.journal_admin()).await;
+    let mut waiting = false;
+    for _ in 0..200 {
+        if let Some(report) = x.died().await {
+            panic!("the process must not end while the breach row waits: {report}");
+        }
+        let count: i64 = watch
+            .query_one(
+                "SELECT count(*) FROM pg_stat_activity WHERE usename = $1 AND wait_event_type = 'Lock'",
+                &[&x.role],
+            )
+            .await
+            .expect("the waits")
+            .get(0);
+        if count > 0 {
+            waiting = true;
+            break;
+        }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "polls every 100 ms until the writer waits to write the breach row"
+        )]
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(waiting, "the writer waits on the breach row within 20 s");
+    let body = std::fs::read_to_string(&marker).unwrap_or_else(|e| {
+        panic!(
+            "the marker {} is on disk before the breach row is written: {e}",
+            marker.display()
+        )
+    });
+    assert!(
+        body.contains(&key.to_string()),
+        "the marker names the key: {body}"
+    );
+    let killed = x.killed().await;
+    assert!(killed.contains("SIGKILL"), "killed with signal 9: {killed}");
+    x.settings.retain(|(k, _)| k != "FBX_TEST_PAUSE");
+    x.start_again(SYNCED).await;
+    let exit = tokio::time::timeout(Duration::from_secs(30), x.child.wait())
+        .await
+        .expect("the restart exits within 30 s")
+        .expect("an exit status");
+    admin
+        .batch_execute("ROLLBACK")
+        .await
+        .expect("the lock ends");
+    let mut stderr = String::new();
+    x.child
+        .stderr
+        .take()
+        .expect("stderr")
+        .read_to_string(&mut stderr)
+        .await
+        .expect("stderr reads");
+    assert_eq!(exit.code(), Some(1), "refused: {exit}: {stderr}");
+    assert!(
+        stderr.contains(&key.to_string())
+            && stderr.contains("\"Clearing a breach marker\" in docs/pilot-runbook.md"),
+        "the refusal names the key and the runbook section: {stderr}"
+    );
+    assert!(
+        x.announced("FBX_LISTEN").is_none(),
+        "the refused start never listened: {stderr}"
+    );
+}
+
+#[tokio::test]
+async fn certification_needs_a_writable_state_dir_and_a_clean_one_serves() {
+    let mut x = exchange_without(SYNCED, &[], &["FBX_STATE_DIR"]).await;
+    let stderr = x.exit().await;
+    assert!(
+        stderr.contains("FBX_STATE_DIR must be set"),
+        "certification without a state directory: {stderr}"
+    );
+    let missing = tempfile::tempdir()
+        .expect("a directory")
+        .path()
+        .join("missing");
+    let missing = missing.display().to_string();
+    let mut x = exchange_with(SYNCED, &[("FBX_STATE_DIR", missing.as_str())]).await;
+    let stderr = x.exit().await;
+    assert!(
+        stderr.contains("FBX_STATE_DIR") && stderr.contains(&missing),
+        "a missing state directory is refused, naming it: {stderr}"
+    );
+    let mut x = exchange_with(SYNCED, &[]).await;
+    x.serving().await;
+    let state = setting(&x, "FBX_STATE_DIR");
+    assert_eq!(
+        std::fs::read_dir(&state)
+            .expect("the state directory")
+            .count(),
+        0,
+        "a clean start keeps nothing in {state}"
+    );
+}
+
+async fn until_marked(x: &mut Exchange, marker: &Path) {
+    for _ in 0..200 {
+        if marker.exists() {
+            return;
+        }
+        if let Some(report) = x.died().await {
+            panic!("the standby must wait while the writer holds the lease: {report}");
+        }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "polls every 100 ms until the writer has marked the breach it found"
+        )]
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("the writer marks the breach within 20 s");
+}
+
+async fn ended_within(x: &mut Exchange, bound: Duration) -> (std::process::ExitStatus, String) {
+    let exit = tokio::time::timeout(bound, x.child.wait())
+        .await
+        .expect("the process ends within its bound")
+        .expect("an exit status");
+    let mut stderr = String::new();
+    x.child
+        .stderr
+        .take()
+        .expect("stderr")
+        .read_to_string(&mut stderr)
+        .await
+        .expect("stderr reads");
+    (exit, stderr)
+}
+
+#[tokio::test]
+async fn an_unrecorded_breach_marked_while_a_standby_waits_refuses_its_takeover() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let fifo = dir.path().join("walk");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo")
+            .success()
+    );
+    let pause = format!("archive_walk:{}", fifo.display());
+    let mut x = exchange_with(
+        SYNCED,
+        &[
+            ("FBX_TEST_PAUSE", pause.as_str()),
+            ("FBX_HOLDER", "writer-a"),
+        ],
+    )
+    .await;
+    x.serving().await;
+    let key = first_segment(&x, 3).await;
+    let marker = std::path::Path::new(&setting(&x, "FBX_STATE_DIR")).join("breach-not-recorded");
+    x.settings.retain(|(k, _)| k != "FBX_TEST_PAUSE");
+    let (mut writer, _writer_out) = x.beside("standby-b");
+    answers_standby(&mut x).await;
+    let (epoch, holder) = lease_row(&x).await;
+    assert_eq!(
+        holder, "writer-a",
+        "the standby waits while the writer serves"
+    );
+    let role = x.role.clone();
+    let grant = |verb: &str, to: &str| {
+        format!(
+            "{verb} EXECUTE ON FUNCTION public.fbx_note_walk(bigint, bigint, bytea, bigint, bytea, text) {to} \"{role}\""
+        )
+    };
+    connect(&x.journal_admin())
+        .await
+        .batch_execute(&grant("REVOKE", "FROM"))
+        .await
+        .expect("the writer may no longer record the walk");
+    s3().delete_object()
+        .bucket(setting(&x, "FBX_BUCKET"))
+        .key(key.to_string())
+        .send()
+        .await
+        .expect("a lock allows a delete marker");
+    release(fifo).await;
+    until_marked(&mut x, &marker).await;
+    writer.kill().await.expect("the writer is killed");
+    connect(&x.journal_admin())
+        .await
+        .batch_execute(&grant("GRANT", "TO"))
+        .await
+        .expect("the writer may record the walk again, so only the marker can refuse");
+    let (exit, stderr) = ended_within(
+        &mut x,
+        fbx_budget::MIN_LEASE
+            .saturating_add(fbx_budget::TAKEOVER_BOUND)
+            .saturating_mul(2),
+    )
+    .await;
+    assert_eq!(exit.code(), Some(1), "refused: {exit}: {stderr}");
+    assert!(
+        stderr.contains(&format!(
+            "takeover: epoch {} from writer-a by standby-b",
+            epoch + 1
+        )),
+        "the standby took the lease before it refused: {stderr}"
+    );
+    assert!(
+        stderr.contains(&key.to_string())
+            && stderr.contains("\"Clearing a breach marker\" in docs/pilot-runbook.md"),
+        "the takeover is refused on the marker, naming the key and the runbook section: {stderr}"
+    );
+    assert_eq!(
+        lease_released(&x).await,
+        ((epoch + 1, "standby-b".to_owned()), true),
+        "the refused takeover gives the lease back: {stderr}"
+    );
 }

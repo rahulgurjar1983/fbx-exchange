@@ -6,8 +6,8 @@ use fbx_budget::{Op, Threshold};
 use fbx_core::engine::{Answer, Engine, Place};
 use fbx_core::{AccountId, Lots, OrderId, Price};
 use fbx_io::{
-    Archiver, Breach, JournalDb, Published, SegmentDefinitions, SegmentStore, Stopped, WalkMark,
-    WalkPage,
+    Archiver, Breach, BreachMarker, IoError, JournalDb, Published, SegmentDefinitions,
+    SegmentStore, Stopped, WalkMark, WalkPage,
 };
 use fbx_journal::{
     Asset, Block, Body, BroadcastResult, Chain, Checkpoint, Custody, CustodyEvent, Feed,
@@ -110,9 +110,10 @@ pub struct Writer {
     restored_from: Option<Position>,
     passed_over: Vec<(Position, String)>,
     stop: Stop,
+    unrecorded: bool,
     launched: bool,
     found: Position,
-    asks: BTreeMap<String, BTreeSet<AccountId>>,
+    aside: Box<Aside>,
     pending: Option<Stopped>,
     stamp: Option<Box<Stamp>>,
 }
@@ -120,6 +121,13 @@ pub struct Writer {
 /// A trusted clock reading for a `segment_confirmed`: its time and error, or `None` while the
 /// clock is not trusted (spec 1 Records 7).
 type Stamp = dyn FnMut() -> Option<(UtcMicros, u64)> + Send;
+
+/// The writer's state kept on the heap, so the writer stays small enough to move in a future.
+#[derive(Default)]
+struct Aside {
+    asks: BTreeMap<String, BTreeSet<AccountId>>,
+    marker: Option<BreachMarker>,
+}
 
 mod stop {
     use crate::error::WriterError;
@@ -472,16 +480,17 @@ impl Writer {
             restored_from,
             passed_over,
             stop: Stop::running(),
+            unrecorded: false,
             launched,
             found: Position::new(generation, 0),
-            asks: BTreeMap::new(),
+            aside: Box::default(),
             pending: None,
             stamp,
         };
         writer.renew_now().await?;
         writer.found = writer.head();
         if writer.chain.format() == RecordFormat::Two {
-            writer.check_confirmations().await?;
+            writer.check_confirmations(now).await?;
             writer.catch_up().await?;
         }
         if writer.book.is_sealed() {
@@ -629,9 +638,29 @@ impl Writer {
                 }
                 Err(e) if e.is_integrity_breach() => {
                     let _ = self.stop.latch();
+                    let first = self
+                        .archiver
+                        .acknowledged()
+                        .map_or(Some(1), |c| c.position.seq().checked_add(1))
+                        .map_or_else(
+                            || "unknown".to_owned(),
+                            |f| format!("unknown (the breached segment starts at sequence {f})"),
+                        );
+                    self.mark_first(&first, &e);
                     match self.note_archive_breach(e.to_string()).await {
                         Ok(()) => Err(e),
-                        Err(why) => Err(e.not_recorded(why)),
+                        Err((key, why)) => {
+                            let key = key.map_or_else(
+                                || {
+                                    "unknown (the breached segment's row could not be read)"
+                                        .to_owned()
+                                },
+                                |k| k.to_string(),
+                            );
+                            let why = self.mark(&key, &e, why);
+                            self.unrecorded = true;
+                            Err(e.not_recorded(why))
+                        }
                     }
                 }
                 other => other,
@@ -647,30 +676,48 @@ impl Writer {
     }
 
     /// Records one page of the background archive walk under the lease (plan 1j section 4.2):
-    /// how far the walk has compared the bucket with the rows, and any breach it found there. A
-    /// page with a breach is recorded first; then the writer stops, so it trades no more, and
-    /// every later start refuses on the recorded breach.
+    /// how far the walk has compared the bucket with the rows, and any breach it found there.
+    /// The writer latches its stop first, so nothing goes out while it records; a page with a
+    /// breach then leaves it stopped, whether or not the row was written, and every later start
+    /// refuses on a recorded breach. Given a state directory ([`Writer::mark_breaches_in`]), a
+    /// page with a breach is marked there before its row is tried.
     ///
     /// # Errors
     ///
     /// Fails with [`WriterError::is_integrity_breach`] on a page with a breach, recorded or not
     /// (the error then says it could not be recorded, and why), and with
-    /// [`WriterError::is_fenced`] on a lost lease; each of them stops the writer. A database
-    /// error recording a clean page fails the call but leaves the writer trading, so the walk
-    /// tries the page again.
+    /// [`WriterError::is_fenced`] on a lost lease; each of them stops the writer. Any other
+    /// error recording a clean page fails the call but leaves the writer trading: the walk tries
+    /// the page again only when [`WriterError::is_transient`], and otherwise stops walking
+    /// (plan 1j hardening item 3).
     pub async fn note_walk(&mut self, page: &WalkPage) -> Result<(), WriterError> {
         self.running()?;
         let latch = self.stop.latch();
+        if let Some(breach) = &page.breach {
+            self.mark_first(&breach.key.to_string(), &breach.to_error());
+        }
         let noted = self.record_walk(page).await;
         match (&page.breach, noted) {
             (Some(breach), Ok(())) => Err(breach.to_error().into()),
-            (Some(breach), Err(e)) => Err(breach.to_error().not_recorded(e).into()),
+            (Some(breach), Err(e)) => {
+                let error = breach.to_error();
+                let why = self.mark(&breach.key.to_string(), &error, e.to_string());
+                self.unrecorded = true;
+                Err(error.not_recorded(why).into())
+            }
             (None, Err(e)) if e.is_fenced() => Err(e),
             (None, noted) => {
                 self.stop.unlatch(latch);
                 noted
             }
         }
+    }
+
+    /// Stops the writer because the background archive walk recorded no progress for
+    /// `ARCHIVE_WALK_STALL` (plan 1j hardening item 3), and gives the stop's cause, `why`.
+    pub fn stop_for_stalled_walk(&mut self, why: &str) -> WriterError {
+        let _ = self.stop.latch();
+        WriterError::audit_stalled(why)
     }
 
     async fn record_walk(&mut self, page: &WalkPage) -> Result<(), WriterError> {
@@ -684,42 +731,48 @@ impl Writer {
         Ok(())
     }
 
-    async fn note_archive_breach(&mut self, why: String) -> Result<(), String> {
+    async fn note_archive_breach(
+        &mut self,
+        why: String,
+    ) -> Result<(), (Option<SegmentKey>, String)> {
         let first = self
             .archiver
             .acknowledged()
             .map_or(Some(1), |c| c.position.seq().checked_add(1))
-            .ok_or("the breached segment's first record is past the last sequence")?;
+            .ok_or_else(|| {
+                (
+                    None,
+                    "the breached segment's first record is past the last sequence".to_owned(),
+                )
+            })?;
         check(&mut self.db, Threshold::Unit)
             .await
-            .map_err(|e| format!("the lease check: {e}"))?;
+            .map_err(|e| (None, format!("the lease check: {e}")))?;
         let (generation, _) = self
             .db
             .segment_row(first)
             .await
-            .map_err(|e| format!("reading segment {first}'s row: {e}"))?
-            .ok_or_else(|| format!("no segment is defined at {first}"))?;
+            .map_err(|e| (None, format!("reading segment {first}'s row: {e}")))?
+            .ok_or_else(|| (None, format!("no segment is defined at {first}")))?;
+        let key = SegmentKey::new(generation, first);
         check(&mut self.db, Threshold::Unit)
             .await
-            .map_err(|e| format!("the lease check: {e}"))?;
+            .map_err(|e| (Some(key), format!("the lease check: {e}")))?;
         let mark = self
             .db
             .walk_mark()
             .await
-            .map_err(|e| format!("reading the walk mark: {e}"))?;
+            .map_err(|e| (Some(key), format!("reading the walk mark: {e}")))?;
         check(&mut self.db, Threshold::Unit)
             .await
-            .map_err(|e| format!("the lease check: {e}"))?;
+            .map_err(|e| (Some(key), format!("the lease check: {e}")))?;
         self.db
             .note_walk(&WalkMark {
                 through: mark.through,
-                breach: Some(Breach {
-                    key: SegmentKey::new(generation, first),
-                    why,
-                }),
+                breach: Some(Breach { key, why }),
             })
             .await
-            .map_err(|e| format!("writing the breach row: {e}"))
+            .map_err(|e| (Some(key), format!("writing the breach row: {e}")))
     }
 
     /// Sets where confirmations get their trusted readings (record format 2, section 2): the
@@ -732,8 +785,12 @@ impl Writer {
     /// Checks every `segment_confirmed` on the active chain against its segment's row, a page at
     /// a time with a lease check before each read (record format 2, section 2): one that names
     /// no defined segment, or another last record than the row's, refuses the start, naming the
-    /// segment.
-    async fn check_confirmations(&mut self) -> Result<(), WriterError> {
+    /// segment. One whose segment ends past the archive's acknowledged point refuses it as an
+    /// integrity breach: that segment was put before it was confirmed, so the bucket lost it
+    /// (plan 1j hardening item 5), unless the bucket's expiry rule excuses it at `now`, the
+    /// trusted time the writer starts at, counted from the confirmation's own time, which comes
+    /// after the put (Codex round 1 on the hardening, finding 4).
+    async fn check_confirmations(&mut self, now: UtcMicros) -> Result<(), WriterError> {
         let through = self.chain.head().position.seq();
         let mut after = 0;
         loop {
@@ -757,6 +814,12 @@ impl Writer {
                         "the segment_confirmed at {} names segment {segment} ending at {last}, which is not its row's",
                         r.position
                     )));
+                }
+                let acknowledged = self.archiver.acknowledged().map_or(0, |c| c.position.seq());
+                if last.seq() > acknowledged && !self.store.expired_at(r.time, now) {
+                    return Err(
+                        IoError::confirmed_but_missing(segment, last.seq(), acknowledged).into(),
+                    );
                 }
             }
         }
@@ -1285,6 +1348,44 @@ impl Writer {
         self.stop.is_stopped()
     }
 
+    /// Keeps a durable marker in `marker` for any breach this writer finds (plan 1j hardening,
+    /// Codex round 1 finding 1): it is written and synced before the breach row is tried, and
+    /// again before the stop goes out when the row fails, so a kill -9 or a host reboot cannot
+    /// undo it. A breach whose row is written keeps its marker.
+    pub fn mark_breaches_in(&mut self, marker: BreachMarker) {
+        self.aside.marker = Some(marker);
+    }
+
+    /// Writes the marker for `breach` before its row is tried (Codex round 2 on the hardening,
+    /// finding 1), so a kill while the row's write waits still leaves it. A marker that cannot
+    /// be written here is not said: a written row refuses every start anyway, and a failed row
+    /// writes the marker again and says whether that failed.
+    fn mark_first(&self, key: &str, breach: &impl std::fmt::Display) {
+        if let Some(marker) = &self.aside.marker {
+            let _ = marker.write(key, &format!("{breach}; marked before its row is written"));
+        }
+    }
+
+    fn mark(&self, key: &str, breach: &impl std::fmt::Display, why: String) -> String {
+        let Some(marker) = &self.aside.marker else {
+            return why;
+        };
+        match marker.write(
+            key,
+            &format!("{breach}; the breach could not be recorded: {why}"),
+        ) {
+            Ok(()) => why,
+            Err(e) => format!("{why}; and the marker could not be written: {e}"),
+        }
+    }
+
+    /// Whether the writer stopped on an integrity breach whose row it could not write, so no
+    /// later start would refuse on it (plan 1j hardening item 4).
+    #[must_use]
+    pub const fn stopped_on_an_unrecorded_breach(&self) -> bool {
+        self.unrecorded && self.stop.is_stopped()
+    }
+
     /// Whether this writer launched the journal: it found it empty and wrote the launch record.
     #[must_use]
     pub const fn launched(&self) -> bool {
@@ -1380,7 +1481,8 @@ impl Writer {
         if let Some((address, _)) = ledgers.bound(account, rail) {
             return Ok(AddressAsk::Bound(address.clone()));
         }
-        self.asks
+        self.aside
+            .asks
             .entry(rail.to_owned())
             .or_default()
             .insert(account);
@@ -1503,7 +1605,8 @@ impl Writer {
     /// The accounts waiting for a deposit address on the rail, by id.
     #[must_use]
     pub fn address_requests(&self, rail: &str) -> Vec<AccountId> {
-        self.asks
+        self.aside
+            .asks
             .get(rail)
             .map(|s| s.iter().copied().collect())
             .unwrap_or_default()
@@ -1524,7 +1627,11 @@ impl Writer {
         address: String,
         now: UtcMicros,
     ) -> Result<Position, WriterError> {
-        let queued = self.asks.get(rail).is_some_and(|s| s.contains(&account));
+        let queued = self
+            .aside
+            .asks
+            .get(rail)
+            .is_some_and(|s| s.contains(&account));
         let bound = self
             .book
             .ledgers
@@ -1537,7 +1644,7 @@ impl Writer {
         let position = self
             .custody_call(now, |book, tx| book.address(tx, account, rail, &address))
             .await?;
-        if let Some(waiting) = self.asks.get_mut(rail) {
+        if let Some(waiting) = self.aside.asks.get_mut(rail) {
             waiting.remove(&account);
         }
         Ok(position)

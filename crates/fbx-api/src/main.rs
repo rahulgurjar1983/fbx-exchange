@@ -40,6 +40,13 @@
 //!   Coinbase's level-1 book), `FBX_FEED_CA` (a PEM file to trust instead of the system's
 //!   authorities), `FBX_CHRONYC` (default `chronyc`) and `FBX_S3_PATH_STYLE` (`1` for
 //!   path-style bucket addresses, `0` otherwise).
+//! - `FBX_STATE_DIR`: a directory this process can write, outside the container, for the marker
+//!   of a breach that could not be recorded in the journal (plan 1j hardening). Certification
+//!   and production need it; `local` may leave it unset, and then nothing is marked. A start
+//!   refuses, before anything connects, if the directory is missing or not writable, or holds
+//!   the marker; a standby asks again once it has taken the lease, and a marker then refuses
+//!   the take and releases the lease. Only the on-call clears it (`docs/pilot-runbook.md`,
+//!   "Clearing a breach marker").
 //! - Optional: `FBX_REGISTRATION_INVITES`, the path to the registration invite file; requires Kratos.
 //! - Optional: `FBX_LAUNCH_TERMS`, the path to a test journal's custody terms (spec 1z): an
 //!   owner-only JSON file of `operators`, `rails` and, both or neither, `limits` and `markets`.
@@ -148,7 +155,7 @@ use fbx_api::{
     Quote, ServiceConfig, SystemClock, check_trust, read_chronyc,
 };
 use fbx_core::AccountId;
-use fbx_io::{JournalDb, SegmentStore};
+use fbx_io::{BreachMarker, JournalDb, SegmentStore};
 use fbx_journal::{Checkpoint, Generation, Position, Stop, UtcMicros, walk};
 use fbx_server::Writer;
 use ipnet::IpNet;
@@ -169,6 +176,9 @@ const CHECK_FEED_NOT_USABLE: u8 = 2;
 const CHECK_FEED_NO_QUOTE: u8 = 3;
 const CHECK_RECORDS_SETUP: u8 = 2;
 const LAUNCH_TERMS_REFUSED: u8 = 2;
+/// The exit status after the writer stopped on a breach it could not record (plan 1j hardening
+/// item 4): the process held, serving nothing, until it was told to stop.
+const BREACH_NOT_RECORDED: u8 = 3;
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -225,6 +235,7 @@ struct Settings {
     pilot: Option<(String, String, String, String, String)>,
     kratos: Option<(Kratos, SessionConfig)>,
     registration_invites: Option<std::path::PathBuf>,
+    state: Option<BreachMarker>,
 }
 
 fn setting(name: &str) -> Result<Option<String>, String> {
@@ -385,6 +396,24 @@ fn retention(environment: &str) -> Result<Retention, String> {
     retention_for(environment, &required("FBX_RETENTION_DAYS")?).map_err(|e| e.to_string())
 }
 
+fn state_dir(environment: &str) -> Result<Option<BreachMarker>, String> {
+    match setting("FBX_STATE_DIR")? {
+        None if environment == "local" => Ok(None),
+        None => Err(format!(
+            "FBX_STATE_DIR must be set in {environment}: the directory that keeps the marker of \
+             a breach that could not be recorded"
+        )),
+        Some(dir) => {
+            let marker =
+                BreachMarker::open(&dir).map_err(|e| format!("FBX_STATE_DIR {dir}: {e}"))?;
+            marker
+                .refuse_if_marked()
+                .map_err(|e| format!("the start is refused: {e}"))?;
+            Ok(Some(marker))
+        }
+    }
+}
+
 fn flag(name: &str) -> Result<bool, String> {
     match optional(name, "0")?.as_str() {
         "0" => Ok(false),
@@ -490,6 +519,7 @@ impl Settings {
         let archive_expiry =
             archive_expiry_for(&environment, setting("FBX_ARCHIVE_EXPIRY_DAYS")?.as_deref())
                 .map_err(|e| e.to_string())?;
+        let state = state_dir(&environment)?;
         let listen = required("FBX_LISTEN")?;
         let public: SocketAddr = listen
             .parse()
@@ -571,6 +601,7 @@ impl Settings {
             kratos: kratos()?,
             registration_invites: setting("FBX_REGISTRATION_INVITES")?
                 .map(std::path::PathBuf::from),
+            state,
         };
         if let Some(path) = &settings.registration_invites {
             if settings.kratos.is_none() {
@@ -1504,6 +1535,7 @@ async fn leased(
     bound: &[listeners::Bound],
 ) -> Result<Result<(JournalDb, launch_terms::Start, tokio::time::Instant), String>, StartEnded> {
     let (db, deadline) = standby(s, bound).await?;
+    let db = unmarked_after_the_take(s.state.as_ref(), db, deadline).await?;
     let launched = by(deadline, "the launch record read", async {
         #[cfg(feature = "test-util")]
         pause_for_test("take_record").await?;
@@ -1526,6 +1558,28 @@ async fn leased(
         backup,
     )?;
     Ok(Ok((db, start, deadline)))
+}
+
+/// Asks `FBX_STATE_DIR` for a breach marker again once the lease is taken (plan 1j hardening): a
+/// standby passed the check at its start, and a writer may have marked a breach it could not
+/// record since. A marker refuses the take as it refuses a start; the lease is released in the
+/// time left before `deadline`.
+async fn unmarked_after_the_take(
+    state: Option<&BreachMarker>,
+    db: JournalDb,
+    deadline: tokio::time::Instant,
+) -> Result<JournalDb, StartEnded> {
+    let Some(Err(e)) = state.map(BreachMarker::refuse_if_marked) else {
+        return Ok(db);
+    };
+    let why = format!("after the take: the start is refused: {e}");
+    released_by(db, deadline)
+        .await
+        .map_err(|ended| match ended {
+            StartEnded::Failed(e) => StartEnded::Failed(format!("{why}; {e}")),
+            late @ StartEnded::Late(_) => late,
+        })?;
+    Err(StartEnded::Failed(why))
 }
 
 /// Releases the lease at a refusal reached within `deadline`, in the time left before it: a
@@ -1609,6 +1663,7 @@ async fn start_writer(
     store: SegmentStore,
     clock: &Arc<SystemClock>,
     start: launch_terms::Start,
+    marker: Option<BreachMarker>,
 ) -> Result<Writer, String> {
     let generation = Generation::new(rand::rng().random());
     let (now, health) = clock.reading();
@@ -1627,6 +1682,12 @@ async fn start_writer(
                 .await
         }
     }
+    .map(|mut writer| {
+        if let Some(marker) = marker {
+            writer.mark_breaches_in(marker);
+        }
+        writer
+    })
     .map_err(|e| format!("the writer: {e}"))
 }
 
@@ -1695,7 +1756,7 @@ async fn run() -> Result<ExitCode, String> {
     .await?;
     trusted_after_the_take(&mut db, &clock, deadline).await?;
     let epoch = db.epoch();
-    let writer = Box::pin(start_writer(db, store, &clock, start)).await?;
+    let writer = Box::pin(start_writer(db, store, &clock, start, s.state.clone())).await?;
     let config = app_config(&s);
     let keys = Box::pin(fenced_keys(
         keys_db,
@@ -1721,9 +1782,7 @@ async fn run() -> Result<ExitCode, String> {
     let walk =
         held_for_test(app.archive_walk(s.journal_url.clone(), walk_store, walk_clock, report_line));
     let kratos = s.kratos.map(|(kratos, _)| (kratos, s.registration_invites));
-    serve(kratos, s.listeners, listeners, app, watched, walk)
-        .await
-        .map(|()| ExitCode::SUCCESS)
+    Box::pin(serve(kratos, s.listeners, listeners, app, watched, walk)).await
 }
 
 /// The archive walk, held first at the `archive_walk` test stop point.
@@ -1790,7 +1849,7 @@ async fn serve(
     app: App,
     mut watched: tokio::task::JoinSet<String>,
     walk: impl Future<Output = String> + Send + 'static,
-) -> Result<(), String> {
+) -> Result<ExitCode, String> {
     let mut public = app.router();
     if let Some((kratos, invites)) = kratos {
         let proxy = auth_proxy(kratos, &app, invites)?;
@@ -1805,23 +1864,56 @@ async fn serve(
     )?;
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(|e| format!("shutdown signal: {e}"))?;
+    let held = std::cell::Cell::new(false);
+    let mut signalled = false;
     listeners::serve(listeners, routers, async {
         watched.spawn(async move { format!("the archive walk ended: {}", walk.await) });
-        tokio::select! {
+        let ended = tokio::select! {
             result = tokio::signal::ctrl_c() => match result {
-                Ok(()) => app.shutdown().await,
+                Ok(()) => {
+                    signalled = true;
+                    app.shutdown().await
+                }
                 Err(e) => Err(format!("shutdown signal: {e}")),
             },
-            _ = terminate.recv() => app.shutdown().await,
+            _ = terminate.recv() => {
+                signalled = true;
+                app.shutdown().await
+            }
             cause = app.stopped() => Err(format!("the writer stopped: {cause}")),
             ended = watched.join_next() => Err(match ended {
                 Some(Ok(why)) => why,
                 Some(Err(e)) => format!("a watched task failed: {e}"),
                 None => "no watched task is left".to_owned(),
             }),
+        };
+        match ended {
+            Err(why) if signalled && app.stopped_on_an_unrecorded_breach() => {
+                eprintln!("fbx-exchange: breach_not_recorded: {why}");
+                held.set(true);
+                Ok(())
+            }
+            Err(why) if app.stopped_on_an_unrecorded_breach() => {
+                eprintln!(
+                    "fbx-exchange: breach_not_recorded: {why}; not exiting, so no restart serves \
+                     on it: follow \"A breach that could not be recorded\" in docs/pilot-runbook.md"
+                );
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = terminate.recv() => {}
+                }
+                held.set(true);
+                Ok(())
+            }
+            other => other,
         }
     })
-    .await
+    .await?;
+    Ok(if held.get() {
+        ExitCode::from(BREACH_NOT_RECORDED)
+    } else {
+        ExitCode::SUCCESS
+    })
 }
 
 async fn fenced_keys(
