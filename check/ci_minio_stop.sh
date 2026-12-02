@@ -2,7 +2,7 @@
 set -euo pipefail
 
 command -v pgrep >/dev/null || { echo "pgrep is required" >&2; exit 1; }
-data="${FBX_CI_MINIO_DATA:-/dev/shm/minio-data}"
+data="${FBX_CI_MINIO_DATA:?FBX_CI_MINIO_DATA is required: check/ci_slot.sh sets the MinIO data dir of the slot}"
 path="$(printf '%s' "$data" | sed 's/[][\.*^$()+?{}|]/\\&/g')"
 minio="(^|/)minio server ${path}( |\$)"
 pkill -u "$(id -u)" -f -- "$minio" || true

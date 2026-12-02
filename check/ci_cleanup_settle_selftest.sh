@@ -8,7 +8,7 @@ here="$(cd "$(dirname "$0")" && pwd -P)"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/bin" "$work/ws" "$work/check"
-cp "$here/ci_cleanup.sh" "$here/ci_minio_stop.sh" "$work/check/"
+cp "$here"/ci_*.sh "$here/test_env.sh" "$work/check/"
 cat >"$work/check/ci_leftover_stop.sh" <<'STUB'
 #!/bin/sh
 echo "PASS: stopped $STUB_STOPPED process(es) an earlier job of this runner left"
@@ -46,6 +46,7 @@ run 2 first
 grep -Eq "^Docker answered in [0-9]+ s after 2 leftover process\(es\) were stopped \(settle bound 6 s\)$" "$work/out" \
   || { echo "FAIL: the clean-up did not print how long Docker took to answer after the stop" >&2; show; exit 1; }
 grep -q "^PASS: removed 1 Compose project" "$work/out" || { echo "FAIL: the clean-up did not go on to take down the project after Docker answered" >&2; show; exit 1; }
+grep -q "stopped its test_env.sh environment" "$work/out" || { echo "FAIL: after the settle wait the clean-up did not stop its checkout's test_env.sh environment" >&2; show; exit 1; }
 echo "PASS: after 2 leftovers were stopped, Docker's slow first answer (2 s) is waited for within the settle bound, and its time is printed"
 
 run 0 first

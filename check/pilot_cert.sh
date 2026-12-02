@@ -268,7 +268,11 @@ smp_sha=53f51fcc67314a4bf85888a38a3967cd41f8d0f28a60a9469a63acf935ba713e
 downloads="${FBX_CI_TOOLS:-$HOME/.cache/fbx-ci}/downloads"
 mkdir -p "$downloads"
 smp_deb="$downloads/session-manager-plugin-1.2.896.0.deb"
-[ -f "$smp_deb" ] || { curl -sSfL --retry 10 --retry-all-errors -o "$smp_deb.part" "$smp_url" && mv "$smp_deb.part" "$smp_deb"; }
+if [ ! -f "$smp_deb" ]; then
+  smp_part="$(mktemp "$smp_deb.XXXXXX.part")"
+  curl -sSfL --retry 10 --retry-all-errors -o "$smp_part" "$smp_url" || { rm -f "$smp_part"; echo "FAIL: could not download $smp_url" >&2; exit 1; }
+  mv "$smp_part" "$smp_deb"
+fi
 echo "$smp_sha  $smp_deb" | sha256sum -c --quiet - || { rm -f "$smp_deb"; echo "FAIL: $smp_url does not have the pinned SHA-256" >&2; exit 1; }
 dpkg-deb -x "$smp_deb" "$fake/smp"
 ln -s "$fake/smp/usr/local/sessionmanagerplugin/bin/session-manager-plugin" "$fake/bin/session-manager-plugin"
