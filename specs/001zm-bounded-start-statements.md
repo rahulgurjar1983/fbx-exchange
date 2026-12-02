@@ -118,7 +118,7 @@ p5 did (W1, W8); expect the start to log "migrations applied" once; no wipe, no 
 
 | Claim | Command | Pass |
 |---|---|---|
-| Items 1 and 2 | `env=$(check/test_env.sh) && eval "$env"`, then `cargo test -p fbx-io --locked --test db -- bounded_read && cargo test -p fbx-server --locked --test writer -- bounded_read` | exit 0 |
+| Items 1 and 2 | `env=$(check/test_env.sh) && eval "$env"`, then `cargo test -p fbx-io --locked --test db -- bounded_read && cargo test -p fbx-server --locked --test writer -- bounded_` | exit 0 |
 
 ## Slice 2: no transaction at start writes or reads an unbounded number of rows
 
@@ -157,6 +157,12 @@ snapshot; a snapshot 570 k rows behind) failed in both releases on the single-st
    then checks every record's position, `prev` hash and body against what it writes, across page
    ends as anywhere else.
 
+3. **Generation starts with no bound on `seq`.** Slice 1's `kind IN (...) AND seq <= $1` let the
+   planner walk `journal_pkey` up to `$1` with a filter when the bound is small next to the
+   table (a snapshot early in the journal): the takeover test read 106 rows it did not return.
+   `generations_through` and `generation_first_kind` now read every generation start, a handful
+   of rows through `journal_kind_seq`, and filter by `seq` or generation in Rust.
+
 ### Still unbounded (not in this slice)
 
 - An `outcome` transaction holds a record per order and fill of its batch: it grows with the
@@ -165,6 +171,8 @@ snapshot; a snapshot 570 k rows behind) failed in both releases on the single-st
 - A start with no snapshot replays the whole journal: each transaction is bounded, the start's
   time is not (plan 1j; the snapshot-age alarm of #303 is a follow-up).
 - `check_confirmations` (format 2), as section 6.
+- `Writer::finals_since` reads every record from `first` in one statement; nothing in the
+  exchange calls it today (tests only), so it is left for the slice that gives it a caller.
 
 ### Tests
 
