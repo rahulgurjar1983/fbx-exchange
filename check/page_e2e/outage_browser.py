@@ -203,6 +203,8 @@ def keeps_session(t):
     stand.rules = [(anything, lost(stand))]
     expect(connection(page)).to_contain_text("temporarily unavailable")
     expect(connection(page)).to_contain_text("you stay signed in")
+    expect(page.get_by_label("Connection", exact=True)).to_have_text("Unavailable")
+    shade(page, "outage band and connection state", ("#connection", "#live span"))
     armed = time.monotonic()
     wait_for(page, "two /v1/status polls during the outage", lambda: len(entries(stand, "GET", STATUS, armed)) >= 2)
     b.heading(page, "Trading")
@@ -776,9 +778,9 @@ def wakes(t):
 def tidy(t):
     page = t.page
     b.settled(page)
-    b.write(page, page.get_by_role("button", name="Cancel all"))
+    b.cancel_all(page)
     expect(b.status_line(page)).to_contain_text("cancelled")
-    expect(page.get_by_role("table", name="Open orders").locator("tbody tr")).to_have_count(0)
+    expect(page.get_by_role("list", name="Open orders").get_by_role("listitem")).to_have_count(0)
 
 
 CHECKS = [
