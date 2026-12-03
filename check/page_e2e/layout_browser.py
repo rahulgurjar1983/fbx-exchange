@@ -13,7 +13,7 @@ DROP = "**/v1/orders"
 IOC_HINT = "Takes part in the next batch result only, even if that batch holds or makes no trade; anything unfilled is then cancelled."
 OPERATOR = ("Operator test liquidity: the exchange runs a bot that quotes on this market with test funds, around Coinbase's "
             "BTC-USDT price. It can set the batch price and may trade with you.")
-OPERATOR_SHORT = "Operator test liquidity: an exchange bot on test funds, priced from Coinbase. It may trade with you."
+OPERATOR_SHORT = "Operator test bot; it may trade with you."
 OPERATOR_OFF = '<meta name="fbx-operator-liquidity" content="off">'
 OPERATOR_ON = '<meta name="fbx-operator-liquidity" content="on">'
 PLACES = """
