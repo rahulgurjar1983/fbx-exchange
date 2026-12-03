@@ -26,6 +26,7 @@ jobs:
 
 SLOT = "      - run: check/ci_slot.sh\n"
 NIGHT = "[self-hosted, dl380-night]"
+LIGHT = "[self-hosted, fbx-light]"
 FLEET = "[self-hosted, dl380]"
 PORTS = "    services:\n      postgres:\n        image: postgres:17.6@sha256:" + "b" * 64 + "\n        ports:\n          - {}\n    steps:\n"
 OPTIONS = "    services:\n      postgres:\n        image: postgres:17.6@sha256:" + "b" * 64 + "\n        options: {}\n    steps:\n"
@@ -219,7 +220,7 @@ defaults:
     shell: {SHELL}
 jobs:
   changes:
-    runs-on: [self-hosted, dl380]
+    runs-on: [self-hosted, fbx-light]
     timeout-minutes: 10
     outputs:
       skip: ${{{{ steps.decide.outputs.skip }}}}
@@ -236,7 +237,7 @@ jobs:
           HEAD: ${{{{ github.event.pull_request.head.sha }}}}
         run: {DECIDE}
   docs:
-    runs-on: [self-hosted, dl380]
+    runs-on: [self-hosted, fbx-light]
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@{PIN}
@@ -254,7 +255,7 @@ jobs:
   ci-gate:
     {GATE_NEEDS}
     if: always()
-    runs-on: [self-hosted, dl380]
+    runs-on: [self-hosted, fbx-light]
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@{PIN}
@@ -340,6 +341,33 @@ GATED_PLANTS = {
     "a gated scheduled workflow with no concurrency group": GATED.replace("concurrency:\n  group: ci-${{ github.event_name }}-${{ github.ref }}\n", "concurrency:\n"),
     "a gated scheduled workflow with write at the top": GATED.replace("permissions:\n  contents: read\nconcurrency", "permissions:\n  contents: write\nconcurrency"),
     "a gated scheduled workflow with a schedule entry in a time zone": GATED.replace('    - cron: "17 23 * * *"\n', '    - cron: "17 23 * * *"\n      timezone: Asia/Kolkata\n'),
+}
+
+DOCS_STEPS = "      - run: python3 check/repodocs.py check\n"
+LIGHT_PLANTS = {
+    "changes on the heavy fleet, where it waits behind heavy jobs": GATED.replace("  changes:\n    runs-on: " + LIGHT, "  changes:\n    runs-on: " + FLEET),
+    "docs on the heavy fleet": GATED.replace("  docs:\n    runs-on: " + LIGHT, "  docs:\n    runs-on: " + FLEET),
+    "ci-gate on the heavy fleet": GATED.replace("    if: always()\n    runs-on: " + LIGHT, "    if: always()\n    runs-on: " + FLEET),
+    "a light job also labelled for the heavy fleet": GATED.replace("  docs:\n    runs-on: " + LIGHT, "  docs:\n    runs-on: [self-hosted, fbx-light, dl380]"),
+    "a light job on the light label alone, which the heavy runners could match": GATED.replace("  docs:\n    runs-on: " + LIGHT, "  docs:\n    runs-on: [fbx-light]"),
+    "check on the light lane": GATED.replace("    if: " + decided_if("check") + "\n    runs-on: " + FLEET,
+                                             "    if: " + decided_if("check") + "\n    runs-on: " + LIGHT),
+    "deploy-records on the light lane": GATED.replace("    if: " + decided_if("deploy-records") + "\n    runs-on: " + FLEET,
+                                                      "    if: " + decided_if("deploy-records") + "\n    runs-on: " + LIGHT),
+    "a light job that runs cargo": GATED.replace(DOCS_STEPS, DOCS_STEPS + "      - run: cargo test --workspace --locked\n"),
+    "a light job that runs cargo through its toolchain name": GATED.replace(DOCS_STEPS, DOCS_STEPS + "      - run: cargo +1.96.0 clippy --workspace\n"),
+    "a light job that runs docker": GATED.replace(DOCS_STEPS, DOCS_STEPS + "      - run: docker build -t x .\n"),
+    "a light job that starts the test environment": GATED.replace(DOCS_STEPS, DOCS_STEPS + '      - run: env_out="$(check/test_env.sh)"\n'),
+    "a light job that runs the Docker smoke": GATED.replace(DOCS_STEPS, DOCS_STEPS + "      - run: check/docker_smoke.sh\n"),
+    "a light job that runs an offline deployment suite": GATED.replace(DOCS_STEPS, DOCS_STEPS + "      - run: check/pilot_deploy.sh\n"),
+    "a light job that runs the browser suite": GATED.replace(DOCS_STEPS, DOCS_STEPS + "      - run: python3 -I check/page_e2e.py main-check\n"),
+    "a light job with a service": GATED.replace("  docs:\n    runs-on: " + LIGHT + "\n    timeout-minutes: 15\n",
+        "  docs:\n    runs-on: " + LIGHT + "\n    timeout-minutes: 15\n    services:\n      postgres:\n        image: postgres:17.6@sha256:" + "b" * 64 + "\n"),
+    "a light job in a container": GATED.replace("  docs:\n    runs-on: " + LIGHT + "\n    timeout-minutes: 15\n",
+        "  docs:\n    runs-on: " + LIGHT + "\n    timeout-minutes: 15\n    container: alpine@sha256:" + "a" * 64 + "\n"),
+    "a light job installing cargo tools": GATED.replace(DOCS_STEPS, DOCS_STEPS + "      - uses: taiki-e/install-action@" + PIN + "\n"),
+    "a light job using a docker action": GATED.replace(DOCS_STEPS, DOCS_STEPS + "      - uses: docker://alpine@sha256:" + "a" * 64 + "\n"),
+    "a scheduled workflow on the light lane": SCHEDULED.replace(FLEET, LIGHT, 1),
 }
 
 TABLE = """[classes]
@@ -485,6 +513,14 @@ def main():
             if r.returncode == 0:
                 fails += 1
                 print(f"FAIL {what} is taken")
+        for what, text in LIGHT_PLANTS.items():
+            if text in (GATED, SCHEDULED):
+                fails += 1
+                print(f"FAIL the plant {what!r} changes nothing")
+            r = run_tree(text, None, "yml", tmp, TABLE)
+            if r.returncode == 0:
+                fails += 1
+                print(f"FAIL {what} is taken")
         for what, table in TABLE_PLANTS.items():
             r = run_tree(GATED, None, "yml", tmp, table)
             if r.returncode == 0:
@@ -496,7 +532,7 @@ def main():
             print("FAIL a gated workflow with no class table is taken")
     if fails:
         sys.exit(f"{fails} failed")
-    total = len(PLANTS) + len(SCHEDULED_PLANTS) + len(COMPOSITE_PLANTS) + len(GATED_PLANTS) + len(TABLE_PLANTS) + 2
+    total = len(PLANTS) + len(SCHEDULED_PLANTS) + len(COMPOSITE_PLANTS) + len(GATED_PLANTS) + len(LIGHT_PLANTS) + len(TABLE_PLANTS) + 2
     print(f"PASS: the CI job check refuses {total} planted workflows, class tables and actions and passes two fleet trees, {len(GOOD_VARIANTS)} workflows that name only dynamic ports and slot paths, a gated pull request tree with its nightly FULL schedule and class table, and two scheduled DL380 workflows, one per filing command")
 
 

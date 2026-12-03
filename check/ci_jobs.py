@@ -14,6 +14,9 @@ except ImportError:
 
 ROOT = Path(__file__).resolve().parent.parent
 FLEET = ["self-hosted", "dl380"]
+LIGHT = ["self-hosted", "fbx-light"]
+LIGHT_USES = {"actions/checkout", "dtolnay/rust-toolchain", "re-actors/alls-green"}
+HEAVY_RUN = re.compile(r"\b(?:cargo|docker|compose)\b|test_env|docker_smoke|pilot_|page_e2e|kratos|fuzz_journal|minio_lock_race|try_page")
 SLOT_STEP = "check/ci_slot.sh"
 SLOT_KEYS = {"CARGO_HOME", "RUSTUP_HOME", "FBX_CI_TOOLS", "FBX_CI_MINIO_DATA", "FBX_SLOT"}
 SHARED = [
@@ -353,6 +356,23 @@ def changes_problems(jobs, name):
     return found
 
 
+def light_problems(job, where):
+    found = []
+    for key in ("container", "services"):
+        if key in job:
+            found.append(f"{where}: a light job has a {key}, which needs Docker")
+    for step in job.get("steps") or []:
+        if not isinstance(step, dict):
+            continue
+        label = step.get("name") or step.get("run") or step.get("uses")
+        uses = str(step.get("uses", ""))
+        if "uses" in step and (uses.startswith("docker://") or uses.partition("@")[0] not in LIGHT_USES):
+            found.append(f"{where} step {label!r}: a light job uses {uses}; only {sorted(LIGHT_USES)} are allowed there")
+        if "run" in step and HEAVY_RUN.search(str(step["run"])):
+            found.append(f"{where} step {label!r}: a light job runs a heavy step (cargo, Docker, Compose, the test environment or a suite): {str(step['run']).strip()[:120]!r}")
+    return found
+
+
 def decided_problems(jobs, name):
     found = []
     docs = jobs.get(DOCS)
@@ -420,6 +440,7 @@ def workflow_problems(workflow, name, root=ROOT):
                 found.append(f"{name} job {job_id}: the gated workflow also runs on pull requests, so no job in it may ask for permissions")
     if "pull_request" in on or "pull_request_target" in on:
         found += pull_request_problems(jobs, name, root)
+    gated = "pull_request" in on or "pull_request_target" in on
     for job_id, job in jobs.items():
         where = f"{name} job {job_id}"
         timeout = job.get("timeout-minutes") if isinstance(job, dict) else None
@@ -430,8 +451,11 @@ def workflow_problems(workflow, name, root=ROOT):
         for step in job.get("steps") or []:
             if isinstance(step, dict) and "continue-on-error" in step:
                 found.append(f"{where} step {step.get('name') or step.get('run') or step.get('uses')!r}: continue-on-error lets a failed step count as passed")
-        if job.get("runs-on") != FLEET:
-            found.append(f"{where}: runs on {job.get('runs-on')!r}, not {FLEET!r}")
+        lane = LIGHT if gated and job_id in ALWAYS else FLEET
+        if job.get("runs-on") != lane:
+            found.append(f"{where}: runs on {job.get('runs-on')!r}, not {lane!r}")
+        if lane == LIGHT:
+            found += light_problems(job, where)
         container = job.get("container")
         if container is not None:
             found += image_problems(container.get("image") if isinstance(container, dict) else container, f"{where} container")
@@ -508,7 +532,7 @@ def main():
     if fails:
         sys.exit(f"{len(fails)} failed")
     print(
-        f"PASS: every job in {len(workflows)} workflow file(s) runs on {FLEET!r} with a time limit and may not fail softly, a scheduled one with a schedule, a queue and least permissions, "
+        f"PASS: every job in {len(workflows)} workflow file(s) runs on {FLEET!r}, but {sorted(ALWAYS)} of a pull request workflow on {LIGHT!r} with no heavy step, with a time limit and may not fail softly, a scheduled one with a schedule, a queue and least permissions, "
         f"a pull request one behind {GATE!r} with every job but {sorted(ALWAYS)} skipped only by the class decision of {CHANGES!r} over {CLASS_TABLE}, its class full running every decided job and {len(FULL_PATHS)} class A paths full, "
         f"every job but a scheduled filing job sets its slot with {SLOT_STEP!r} first, no step names a fixed port, a /dev/shm path or a slot's tool home, every workflow run step runs in {STEP_SHELL!r}, and no step there or in "
         f"{len(actions)} local action(s) uses a setup or cache action or an unpinned action, and every step, service and job image is pinned"

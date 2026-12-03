@@ -59,6 +59,17 @@ for key in FBX_CI_TOOLS CARGO_HOME RUSTUP_HOME FBX_CI_MINIO_DATA; do
   case "$got" in "${first[FBX_CI_TOOLS]}" | "${first[FBX_CI_TOOLS]}"/*) fail "slot r2's $key $got is inside slot r1's tool home" ;; esac
 done
 
+register "$host" fbx-exchange-l1 fbx-exchange-dl380-7-l1 fbx-exchange
+slot "$host" RUNNER_NAME=fbx-exchange-dl380-7-l1
+[ "$rc" = 0 ] || fail "the slot of the light runner fbx-exchange-dl380-7-l1 was refused (exit $rc)"
+[ "$(value FBX_SLOT "$work/out")" = l1 ] || fail "runner fbx-exchange-dl380-7-l1 did not get slot l1"
+[ "$(value FBX_CI_TOOLS "$work/out")" = "$host/.cache/fbx-ci-l1" ] || fail "slot l1's tool home is $(value FBX_CI_TOOLS "$work/out"), not $host/.cache/fbx-ci-l1"
+[ "$(value FBX_CI_MINIO_DATA "$work/out")" = /dev/shm/fbx-l1-minio-data ] || fail "slot l1's MinIO data is $(value FBX_CI_MINIO_DATA "$work/out")"
+for key in FBX_CI_TOOLS CARGO_HOME RUSTUP_HOME FBX_CI_MINIO_DATA; do
+  got="$(value "$key" "$work/out")"
+  [ -n "$got" ] && [ "$got" != "${first[$key]}" ] || fail "slots r1 and l1 share $key ${first[$key]}"
+done
+
 slot "$host" FBX_SLOT=a1
 [ "$rc" = 0 ] && [ "$(value FBX_SLOT "$work/out")" = a1 ] || fail "agent slot a1 was refused outside a runner job (exit $rc)"
 [ "$(value CARGO_HOME "$work/out")" = "$host/.cache/fbx-ci-a1/cargo" ] || fail "agent slot a1 did not get its own Cargo home"
@@ -78,6 +89,7 @@ refused "an unknown slot name" "a1 or a2" "$host" FBX_SLOT=r9
 refused "FBX_SLOT set inside a runner job" "from its name" "$host" RUNNER_NAME=fbx-exchange-dl380-7 FBX_SLOT=r2
 refused "a runner name with no slot rule" "fbx-exchange-m93p-4" "$host" RUNNER_NAME=fbx-exchange-m93p-4
 refused "a fifth slot" "fbx-exchange-dl380-7-r5" "$host" RUNNER_NAME=fbx-exchange-dl380-7-r5
+refused "a second light slot" "fbx-exchange-dl380-7-l2" "$host" RUNNER_NAME=fbx-exchange-dl380-7-l2
 refused "a runner not registered on this host" "fbx-exchange-dl380-8" "$host" RUNNER_NAME=fbx-exchange-dl380-8
 
 clash="$work/clash"
@@ -86,4 +98,4 @@ register "$clash" fbx-exchange-b fbx-exchange-dl380-8 fbx-exchange
 refused "two runners on one host that hold slot r1" "$clash/actions-runner-fbx-exchange/.runner" "$clash" RUNNER_NAME=fbx-exchange-dl380-7
 grep -qF "$clash/actions-runner-fbx-exchange-b/.runner" "$work/err" || fail "ci_slot.sh did not name the other runner's registration that holds slot r1"
 
-echo "PASS: ci_slot.sh gives slot r1 main's tool, Cargo and rustup homes and MinIO data, each other runner slot and agent slot its own tool, Cargo and rustup homes and MinIO data, writes them for the job, and refuses an unset, unknown or doubly held slot"
+echo "PASS: ci_slot.sh gives slot r1 main's tool, Cargo and rustup homes and MinIO data, each other runner slot, the light slot l1 and each agent slot its own tool, Cargo and rustup homes and MinIO data, writes them for the job, and refuses an unset, unknown or doubly held slot"
