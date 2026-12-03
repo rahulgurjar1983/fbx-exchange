@@ -720,6 +720,7 @@ def review(page, to, amount):
 
 TICKS = []
 CONTRAST = b.Contrast()
+LAYOUT = __import__("layout_browser")
 
 
 def confirm(page, to, amount):
@@ -733,6 +734,9 @@ def confirm(page, to, amount):
         for scheme in ("light", "dark"):
             page.emulate_media(color_scheme=scheme)
             CONTRAST.measure(page, scheme, "withdrawal confirmation on the Funds view", ("label", "button", ".pill-test", ".topnav a[aria-current]", ".balances dd"))
+            n, bad = page.evaluate(LAYOUT.GAPS, LAYOUT.form_token(page))
+            if bad or not n:
+                CONTRAST.problems.append(f"FL1 labels_keep_clear_of_their_fields on the Funds withdrawal confirmation, {scheme}: {n} labels; {bad}")
         page.emulate_media(color_scheme="no-override")
     tick.check()
 

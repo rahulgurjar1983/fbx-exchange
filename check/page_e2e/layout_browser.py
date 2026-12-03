@@ -21,8 +21,16 @@ PLACES = """
     if (!e) return [s, "missing"];
     if (!e.checkVisibility()) return [s, "hidden"];
     const r = e.getBoundingClientRect();
-    if (r.height === 0 || r.top < bar.bottom - 0.5 || r.bottom > low + 0.5 || r.left < -0.5 || r.right > innerWidth + 0.5) {
-      return [s, `at x ${Math.round(r.left)}-${Math.round(r.right)}, y ${Math.round(r.top)}-${Math.round(r.bottom)}; clear area y ${Math.round(bar.bottom)}-${Math.round(low)}`];
+    let top = bar.bottom, bottom = low;
+    for (let n = e.parentElement; n && n !== document.body; n = n.parentElement) {
+      if (["auto", "scroll", "hidden", "clip"].includes(getComputedStyle(n).overflowY)) {
+        const c = n.getBoundingClientRect();
+        top = Math.max(top, c.top);
+        bottom = Math.min(bottom, c.bottom);
+      }
+    }
+    if (r.height === 0 || r.top < top - 0.5 || r.bottom > bottom + 0.5 || r.left < -0.5 || r.right > innerWidth + 0.5) {
+      return [s, `at x ${Math.round(r.left)}-${Math.round(r.right)}, y ${Math.round(r.top)}-${Math.round(r.bottom)}; clear area y ${Math.round(top)}-${Math.round(bottom)}`];
     }
     return [s, null];
   });
@@ -41,6 +49,47 @@ FOCUSED = """
   const name = e.tagName === "INPUT" || e.tagName === "SELECT" ? `${e.type} ${e.name} ${e.id}` : (e.getAttribute("aria-label") || e.textContent || e.id || "").trim().slice(0, 40);
   return { inBar: false, what: `${e.tagName.toLowerCase()} ${name}`,
     top: r.top, bottom: r.bottom, clearTop: top, clearBottom: low };
+}
+"""
+WORDMARK = """
+() => {
+  const mark = document.querySelector(".wordmark");
+  const head = document.querySelector("body > header").getBoundingClientRect();
+  const r = mark.getBoundingClientRect();
+  const found = [];
+  if (r.top < head.top - 0.5 || r.bottom > head.bottom + 0.5 || r.left < head.left - 0.5 || r.right > head.right + 0.5) {
+    found.push(`the wordmark at y ${Math.round(r.top)}-${Math.round(r.bottom)} leaves the header at y ${Math.round(head.top)}-${Math.round(head.bottom)}`);
+  }
+  for (const e of document.querySelectorAll("body *")) {
+    if (e.closest(".brand") || e.contains(mark) || !e.checkVisibility()) continue;
+    const o = e.getBoundingClientRect();
+    if (o.width && o.height && o.left < r.right && o.right > r.left && o.top < r.bottom && o.bottom > r.top) {
+      found.push(`${e.tagName.toLowerCase()}${e.id ? "#" + e.id : ""} overlaps the wordmark`);
+    }
+  }
+  for (let i = 1; i < 6; i += 1) {
+    for (let j = 1; j < 4; j += 1) {
+      const x = r.left + (r.width * i) / 6, y = r.top + (r.height * j) / 4;
+      const hit = document.elementFromPoint(x, y);
+      if (!hit || !hit.closest(".brand")) found.push(`at ${Math.round(x)},${Math.round(y)} the top element is ${hit ? hit.tagName.toLowerCase() + (hit.id ? "#" + hit.id : "") : "none"}`);
+    }
+  }
+  return found;
+}
+"""
+GAPS = """
+(least) => {
+  const found = [];
+  let n = 0;
+  for (const label of document.querySelectorAll("label[for]")) {
+    const field = document.getElementById(label.htmlFor);
+    if (!field || !label.checkVisibility() || !field.checkVisibility()) continue;
+    n += 1;
+    const a = label.getBoundingClientRect(), b = field.getBoundingClientRect();
+    const gap = Math.max(b.top - a.bottom, a.top - b.bottom, b.left - a.right, a.left - b.right);
+    if (gap < least - 0.5) found.push(`${label.textContent.trim().slice(0, 40)}: ${gap.toFixed(1)} px from its field`);
+  }
+  return [n, found];
 }
 """
 CORE = ["#p-reference .ref-price", "#b-usdt_available", "#b-btc_available", "fieldset.side", "#price", "#size", ".quick",
@@ -227,9 +276,15 @@ def one_screen(page):
     page.set_viewport_size(PHONE)
     top(page)
     found = misplaced(page, PHONE_CORE)
-    if found:
-        b.fail(f"OP1 ticket_buy_and_outcome_visible_at_390x844_zero_scroll: {found}")
-    b.passed("OP1 ticket_buy_and_outcome_visible_at_390x844_zero_scroll: the reference price, the ticket, Buy BTC and its outcome line sit between the top bar and the bottom bar at scroll 0")
+    height = page.evaluate("document.documentElement.scrollHeight")
+    b.place(page, "buy", "90000.00", "0.0001")
+    expect(b.status_line(page)).to_contain_text("accepted as order")
+    top(page)
+    found += [f"with a message: {f}" for f in misplaced(page, PHONE_CORE + ["#status"])]
+    told = page.evaluate("document.documentElement.scrollHeight")
+    if found or height > PHONE["height"] or told > PHONE["height"]:
+        b.fail(f"OP1 ticket_buy_and_outcome_visible_at_390x844_zero_scroll: {found}; document {height} px tall, {told} px with a message")
+    b.passed(f"OP1 ticket_buy_and_outcome_visible_at_390x844_zero_scroll: the reference price, the ticket, Buy BTC and its outcome line sit between the top bar and the bottom bar at scroll 0, also with a status message showing; the Trade view is {height} px tall, {told} px with the message, on an 844 px screen")
     page.set_viewport_size(DESKTOP)
 
 
@@ -555,6 +610,100 @@ def reflow(page):
     b.passed("OP4a every_view_reflows_at_320px: Trade, Orders, History, Funds and Account have no sideways scroll at 320 px")
 
 
+def gaps(page, where, least):
+    n, found = page.evaluate(GAPS, least)
+    return n, [f"{where}: {f}" for f in found]
+
+
+def form_token(page):
+    return page.evaluate("parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--space-1')) * parseFloat(getComputedStyle(document.documentElement).fontSize)")
+
+
+def labels_clear(page):
+    least = form_token(page)
+    page.set_viewport_size(DESKTOP)
+    found, counted = [], {}
+    for scheme in ("light", "dark"):
+        page.emulate_media(color_scheme=scheme)
+        for view in ("Account", "Funds"):
+            b.show(page, view)
+            n, bad = gaps(page, f"{scheme} {view}", least)
+            counted[view] = n
+            found += bad
+        b.show(page, "Account")
+        b.write(page, page.get_by_role("button", name="Change password", exact=True))
+        b.heading(page, "Change password")
+        n, bad = gaps(page, f"{scheme} Change password", least)
+        counted["Change password"] = n
+        found += bad
+        b.write(page, page.get_by_role("button", name="Back to trading", exact=True))
+        b.heading(page, "Trading")
+    page.emulate_media(color_scheme="no-override")
+    b.show(page, "Trade")
+    if found or not counted["Account"] or not counted["Change password"]:
+        b.fail(f"FL1 labels_keep_clear_of_their_fields: {counted}; {found}")
+    b.passed(f"FL1 labels_keep_clear_of_their_fields: every visible label on Account, Funds and Change password is at least {least:.0f} px (the --space-1 form token) from its field, in light and dark; labels measured {counted}")
+    b.show(page, "Account")
+    expect(page.get_by_text("No API keys yet.", exact=False)).to_be_visible()
+    expect(page.get_by_role("table", name="API keys")).to_be_hidden()
+    b.show(page, "Trade")
+    b.passed("KE1 an_empty_key_list_says_so: with no keys the Account view says No API keys yet. instead of bare column headers")
+
+
+def wordmark_clear(page):
+    found = []
+    for size in (PHONE, NARROW):
+        page.set_viewport_size(size)
+        b.place(page, "buy", "90000.00", "0.0001")
+        expect(b.status_line(page)).to_contain_text("accepted as order")
+        found += [f"{size['width']} px Trade: {f}" for f in page.evaluate(WORDMARK)]
+        b.show(page, "Funds")
+        b.write(page, page.get_by_role("button", name="Claim faucet"))
+        expect(b.status_line(page)).not_to_have_text("")
+        found += [f"{size['width']} px Funds: {f}" for f in page.evaluate(WORDMARK)]
+    page.set_viewport_size(DESKTOP)
+    b.cancel_all(page)
+    b.settled(page)
+    if found:
+        b.fail(f"WM1 status_message_never_covers_the_wordmark: {found[:8]}")
+    b.passed("WM1 status_message_never_covers_the_wordmark: with a status message showing on Trade and Funds at 390x844 and 320 wide, the wordmark stays inside the header, no other element overlaps it, and it is the top element at 15 points across it")
+
+
+def message_cleared(page):
+    page.set_viewport_size(DESKTOP)
+    b.place(page, "buy", "90000.00", "0.0001")
+    expect(b.status_line(page)).to_contain_text("accepted as order")
+    b.settled(page)
+    b.show(page, "Account")
+    expect(b.status_line(page)).to_have_text("")
+    b.cancel_all(page)
+    expect(b.status_line(page)).to_contain_text("cancelled")
+    b.settled(page)
+    b.show(page, "History")
+    expect(b.status_line(page)).to_have_text("")
+    b.show(page, "Trade")
+    b.passed("SM1 a_status_message_is_cleared_on_view_change: 'accepted as order' from Trade is gone once Account shows, and the cancel's words once History shows")
+
+
+def fits_while_unavailable(page):
+    page.set_viewport_size(DESKTOP)
+    b.show(page, "Trade")
+    top(page)
+    balance = b.Switch(page, "**/v1/balance")
+    balance.act = lambda route: route.fulfill(status=503, headers={"Retry-After": "1", "Cache-Control": "no-store"},
+                                              json={"code": "resuming", "message": "catching up"})
+    expect(page.locator("#connection")).to_contain_text("temporarily unavailable")
+    expect(page.get_by_label("Connection", exact=True)).to_have_text("Unavailable")
+    found = misplaced(page, ["#go", "#order-outcome"])
+    scrolled = page.evaluate("scrollY")
+    balance.off()
+    page.unroute("**/v1/balance")
+    expect(page.locator("#connection")).to_have_text("")
+    if found or scrolled:
+        b.fail(f"OU1 trade_fits_1280x800_while_unavailable: {found}; scrollY {scrolled}")
+    b.passed("OU1 trade_fits_1280x800_while_unavailable: with the unavailable band showing at 1280x800 and scroll 0, Buy BTC and the outcome line under it are inside the viewport and inside their column")
+
+
 def checks(run):
     ctx, page = run.context(viewport=DESKTOP)
     signed_out_routes(run, page)
@@ -570,6 +719,10 @@ def checks(run):
     quick_sizes(page)
     ticket_words(page)
     reference_and_states(page)
+    fits_while_unavailable(page)
+    message_cleared(page)
+    wordmark_clear(page)
+    labels_clear(page)
     focus_clear(page)
     reflow(page)
     run.close(ctx)

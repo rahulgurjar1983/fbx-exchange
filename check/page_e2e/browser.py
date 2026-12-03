@@ -2387,7 +2387,7 @@ def rendered_views(page, c, scheme):
     show(page, "Funds")
     c.measure(page, scheme, "Funds view", ("h3", ".balances dt", ".balances dd", "#funds-card p"))
     show(page, "Account")
-    c.measure(page, scheme, "Account view", ("h3", "th", "label", "select#scope", "input#ranges", "button[type=submit]", "button:not([type=submit])"))
+    c.measure(page, scheme, "Account view", ("h3", "th, #keys-empty", "label", "select#scope", "input#ranges", "button[type=submit]", "button:not([type=submit])"))
     before = page.viewport_size
     page.set_viewport_size({"width": 390, "height": 844})
     show(page, "Trade")
