@@ -8,30 +8,53 @@ GRANDFATHERED = {
     "crates/fbx-api/migrations": [f"V{n}" for n in range(1, 10)],
     "crates/fbx-io/migrations": [f"V{n}" for n in range(1, 21)],
 }
-ALLOW = re.compile(r"^[ \t]*--[ \t]*additive:[ \t]*\S.*$", re.M)
+MARKER = re.compile(r"^--[ \t]*(additive|contract):[ \t]*(\S.*)$")
 NAME = r'(?:"[^"]+"|[A-Za-z_][A-Za-z0-9_$]*)(?:\.(?:"[^"]+"|[A-Za-z_][A-Za-z0-9_$]*))?'
 FUNCTION = re.compile(rf"^CREATE\s+(OR\s+REPLACE\s+)?FUNCTION\s+({NAME})\s*\(([^)]*)\)", re.I | re.S)
+TABLE = re.compile(rf"^CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?({NAME})", re.I)
+INDEX = re.compile(rf"^CREATE\s+(UNIQUE\s+)?INDEX\s.*?\sON\s+(?:ONLY\s+)?({NAME})", re.I | re.S)
 ALTER_ADD = re.compile(rf"^ALTER\s+TABLE\s+(?:ONLY\s+)?(?:IF\s+EXISTS\s+)?{NAME}\s+(.*)$", re.I | re.S)
 ADD_COLUMN = re.compile(r"^ADD\s+COLUMN\s+(?:IF\s+NOT\s+EXISTS\s+)?\S+\s+(.*)$", re.I | re.S)
-SIMPLE = [
-    re.compile(r"^CREATE\s+TABLE\s", re.I),
-    re.compile(r"^CREATE\s+(UNIQUE\s+)?INDEX\s", re.I),
-    re.compile(r"^COMMENT\s+ON\s", re.I),
-    re.compile(r"^GRANT\s", re.I),
-]
+CONSTRAINED = re.compile(r"\b(REFERENCES|CHECK|UNIQUE|PRIMARY\s+KEY|GENERATED)\b", re.I)
+REAL_DEFAULT = re.compile(r"\bDEFAULT\s+(?!NULL\b)\S", re.I)
+FLOOR = re.compile(r"^INSERT\s+INTO\s+(?:public\.)?schema_floor\s*\(\s*release\s*\)\s*VALUES\s*\(\s*(\d+)\s*\)$", re.I)
+SIMPLE = [re.compile(r"^COMMENT\s+ON\s", re.I), re.compile(r"^GRANT\s", re.I)]
 
 
 def statements(sql):
-    out, cur, i, n = [], [], 0, len(sql)
+    out, cur, markers, i, n = [], [], [], 0, len(sql)
+
+    def close():
+        text = " ".join("".join(cur).split())
+        if text:
+            out.append((text, list(markers)))
+        cur.clear()
+        markers.clear()
+
     while i < n:
         if sql.startswith("--", i):
             j = sql.find("\n", i)
-            i = n if j < 0 else j + 1
+            j = n if j < 0 else j
+            if not "".join(cur).strip():
+                m = MARKER.match(sql[i:j].strip())
+                if m:
+                    markers.append((m.group(1), m.group(2)))
+            i = j + 1
+            continue
+        if sql.startswith("/*", i):
+            j = sql.find("*/", i + 2)
+            i = n if j < 0 else j + 2
+            cur.append(" ")
             continue
         if sql[i] == "'":
             j = i + 1
-            while j < n and not (sql[j] == "'" and not sql.startswith("''", j)):
-                j += 2 if sql.startswith("''", j) else 1
+            while j < n:
+                if sql.startswith("''", j):
+                    j += 2
+                elif sql[j] == "'":
+                    break
+                else:
+                    j += 1
             cur.append(sql[i:j + 1])
             i = j + 1
             continue
@@ -44,13 +67,12 @@ def statements(sql):
             i = j
             continue
         if sql[i] == ";":
-            out.append("".join(cur).strip())
-            cur = []
+            close()
         else:
             cur.append(sql[i])
         i += 1
-    out.append("".join(cur).strip())
-    return [" ".join(s.split()) for s in out if s.strip()]
+    close()
+    return out
 
 
 def top_level_commas(text):
@@ -73,43 +95,64 @@ def signature(args):
     return " ".join(args.lower().split())
 
 
+def bare(name):
+    name = name.lower().replace('"', "")
+    return name.split(".", 1)[1] if name.startswith("public.") else name
+
+
 def functions(sql):
     found = {}
-    for s in statements(sql):
+    for s, _ in statements(sql):
         m = FUNCTION.match(s)
         if m:
-            found.setdefault(m.group(2).lower(), set()).add(signature(m.group(3)))
+            found.setdefault(bare(m.group(2)), set()).add(signature(m.group(3)))
     return found
 
 
-def problems_of(sql, earlier):
-    found = []
-    for s in statements(sql):
-        head = s[:80]
-        if any(p.match(s) for p in SIMPLE):
-            continue
-        m = FUNCTION.match(s)
-        if m:
-            name, sig = m.group(2).lower(), signature(m.group(3))
-            known = earlier.get(name)
-            if known and sig not in known:
-                found.append(f"{head}: replaces {name} with another argument list ({sig}; earlier {sorted(known)})")
-            elif known and not m.group(1):
-                found.append(f"{head}: CREATE FUNCTION of a name an earlier migration defines")
-            continue
-        m = ALTER_ADD.match(s)
-        if m:
-            bad = []
-            for clause in top_level_commas(m.group(1)):
-                c = ADD_COLUMN.match(clause)
-                if not c:
-                    bad.append(clause[:60])
-                elif re.search(r"\bNOT\s+NULL\b", c.group(1), re.I) and not re.search(r"\bDEFAULT\b", c.group(1), re.I):
-                    bad.append(f"{clause[:60]} (NOT NULL without DEFAULT)")
-            if bad:
-                found.append(f"{head}: only ADD COLUMN, nullable or with a DEFAULT: {bad}")
-            continue
-        found.append(f"{head}: not an additive statement")
+def judged(s, earlier, created):
+    m = TABLE.match(s)
+    if m:
+        created.add(bare(m.group(1)))
+        return None
+    m = INDEX.match(s)
+    if m:
+        if m.group(1) and bare(m.group(2)) not in created:
+            return "a unique index on a table an earlier release writes can refuse its inserts"
+        return None
+    if any(p.match(s) for p in SIMPLE) or FLOOR.match(s):
+        return None
+    m = FUNCTION.match(s)
+    if m:
+        name, sig = bare(m.group(2)), signature(m.group(3))
+        if name in earlier:
+            return f"replaces {name} ({sig}; earlier {sorted(earlier[name])}), whose behaviour the previous release relies on"
+        return None
+    m = ALTER_ADD.match(s)
+    if m:
+        bad = []
+        for clause in top_level_commas(m.group(1)):
+            c = ADD_COLUMN.match(clause)
+            if not c:
+                bad.append(clause[:60])
+            elif CONSTRAINED.search(c.group(1)):
+                bad.append(f"{clause[:60]} (a constraint an old insert can break)")
+            elif re.search(r"\bNOT\s+NULL\b", c.group(1), re.I) and not REAL_DEFAULT.search(c.group(1)):
+                bad.append(f"{clause[:60]} (NOT NULL without a DEFAULT)")
+        return f"only ADD COLUMN, nullable or with a DEFAULT and no constraint: {bad}" if bad else None
+    return "not an additive statement"
+
+
+def problems_of(sql, earlier, version_number=None):
+    found, created = [], set()
+    parsed = statements(sql)
+    floors = {int(f.group(1)) for f in (FLOOR.match(s) for s, _ in parsed) if f}
+    for s, markers in parsed:
+        why = judged(s, earlier, created)
+        kinds = {k for k, _ in markers}
+        if "contract" in kinds and version_number is not None and version_number not in floors:
+            found.append(f"{s[:80]}: a contract must raise the floor: INSERT INTO public.schema_floor (release) VALUES ({version_number})")
+        if why and not kinds:
+            found.append(f"{s[:80]}: {why}")
     return found
 
 
@@ -130,8 +173,7 @@ def check(root):
             sql = f.read_text(encoding="utf-8")
             if f"V{version(f)}" not in GRANDFATHERED[d]:
                 checked += 1
-                if not ALLOW.search(sql):
-                    fails += [f"{d}/{f.name}: {p}" for p in problems_of(sql, earlier)]
+                fails += [f"{d}/{f.name}: {p}" for p in problems_of(sql, earlier, version(f))]
             for name, sigs in functions(sql).items():
                 earlier.setdefault(name, set()).update(sigs)
     return fails, checked
@@ -144,7 +186,7 @@ def main():
     if fails:
         return 1
     grand = sum(len(v) for v in GRANDFATHERED.values())
-    print(f"PASS M1 migrations_are_additive_for_one_release: {checked} new migration(s) hold only additive statements or carry an '-- additive:' reason; {grand} grandfathered (plan 1zn)")
+    print(f"PASS M1 migrations_are_additive_for_one_release: {checked} new migration(s) hold only additive statements, each other one reviewed by an '-- additive:' or '-- contract:' line that raises the floor; {grand} grandfathered (plan 1zn)")
     return 0
 
 
