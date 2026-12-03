@@ -7269,9 +7269,10 @@ async fn journal_usdt(x: &Exchange, account: &str) -> (String, String) {
     let row = connect(&x.journal_admin())
         .await
         .query_one(
-            "SELECT line::jsonb ->> 'available', line::jsonb ->> 'reserved' FROM journal \
-             WHERE (line::jsonb ->> 'kind') = 'balance' AND (line::jsonb ->> 'account') = $1 \
-             AND upper(line::jsonb ->> 'asset') = 'USDT' ORDER BY seq DESC LIMIT 1",
+            "SELECT line::jsonb -> 'body' ->> 'available', line::jsonb -> 'body' ->> 'reserved' \
+             FROM journal WHERE (line::jsonb ->> 'kind') = 'balance' \
+             AND (line::jsonb ->> 'account') = $1 \
+             AND upper(line::jsonb -> 'body' ->> 'asset') = 'USDT' ORDER BY seq DESC LIMIT 1",
             &[&account],
         )
         .await
