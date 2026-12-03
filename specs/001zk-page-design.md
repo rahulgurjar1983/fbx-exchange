@@ -233,6 +233,8 @@ testers are asked once whether they can tell the sides apart (section 8, M1).
 
 ## 6. Layouts
 
+The trading layouts below (phone and laptop) are replaced by `specs/001zk-page-design-layout.md`, the one-screen plan the owner approved on 2026-12-02; the sign-in layouts stay.
+
 ### Sign in, sign up, verify, second factor, authenticator code, password change
 
 - One centred card, 24 rem wide, 16 px gutters on a phone; the "FbatchEx" wordmark (section 15)
