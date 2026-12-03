@@ -988,6 +988,8 @@ def keys_section(run, page):
 
 def cancel_after_keys(run, page):
     show(page, "Account")
+    token = session(page)["csrf"]
+    start = len(run.requests)
     timed = page.get_by_label("Cancel-after timer (trade keys only)")
     page.get_by_label("Scope").select_option("read")
     timed.check()
@@ -1026,6 +1028,9 @@ def cancel_after_keys(run, page):
     status, v = disarm(1)
     if (status, v.get("state"), v.get("arm")) != (200, "disarmed", 2):
         fail(f"a disarm after the page gave the cancel-after option again answered {status}: {v}")
+    writes = [r for r in run.requests[start:] if "/v1/keys" in r.url and r.method != "GET"]
+    if len(writes) < 3 or any(r.headers.get("x-csrf-token") != token for r in writes):
+        fail(f"the timed key's creation and its Cancel-after edits were not all sent with the session's CSRF token: {[(r.method, r.url) for r in writes]}")
     passed("a read key with the cancel-after timer ticked is refused on the page with nothing sent; a trade key made with it ticked is listed on and disarms its timer, and the list's Cancel-after off and on buttons take and give the option back; on an account of its own, so the key-management limit is spent as a client spends it")
 
 

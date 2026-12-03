@@ -22214,7 +22214,30 @@ async fn the_start_s_timer_load_returns_at_most_a_page_of_rows_in_any_transactio
     let rows = counter.take();
     let page = u64::try_from(fbx_budget::TIMERS_PAGE).expect("a page");
     assert!(
+        rows.len() >= 3 && rows.iter().sum::<u64>() >= 1_200,
+        "the load is measured: its transactions returned {rows:?}"
+    );
+    assert!(
         rows.iter().all(|n| *n <= page),
         "no transaction of the load returns more than {page} rows: {rows:?}"
+    );
+    let plan: Vec<String> = connect(&s.parts.identity_admin)
+        .await
+        .query(
+            "EXPLAIN SELECT * FROM cancel_after WHERE state <> 'disarmed' AND account > $1 \
+             ORDER BY account LIMIT $2",
+            &[
+                &Vec::<u8>::new().as_slice(),
+                &i64::try_from(page).expect("a page"),
+            ],
+        )
+        .await
+        .expect("the page's plan")
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    assert!(
+        plan.iter().any(|l| l.contains("cancel_after_live")),
+        "a page walks only the live timers' index, so it examines no disarmed row: {plan:?}"
     );
 }

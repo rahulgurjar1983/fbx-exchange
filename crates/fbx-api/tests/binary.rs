@@ -7258,7 +7258,38 @@ async fn a_key_store_silent_at_the_start_s_timer_load_ends_the_start_inside_a_le
 async fn open_orders(addr: SocketAddr, key: &MadeKey, n: u64) -> Vec<Value> {
     let (status, v) = signed(addr, key, n, ("GET", "/v1/orders/open", "")).await;
     assert_eq!(status, 200, "the open orders are read: {v}");
-    v["orders"].as_array().cloned().unwrap_or_default()
+    v["orders"]
+        .as_array()
+        .cloned()
+        .unwrap_or_else(|| panic!("the open orders are an array: {v}"))
+}
+
+/// The newest `balance` record the journal holds for `account`'s USDT: available and reserved.
+async fn journal_usdt(x: &Exchange, account: &str) -> (String, String) {
+    let row = connect(&x.journal_admin())
+        .await
+        .query_one(
+            "SELECT line::jsonb ->> 'available', line::jsonb ->> 'reserved' FROM journal \
+             WHERE (line::jsonb ->> 'kind') = 'balance' AND (line::jsonb ->> 'account') = $1 \
+             AND upper(line::jsonb ->> 'asset') = 'USDT' ORDER BY seq DESC LIMIT 1",
+            &[&account],
+        )
+        .await
+        .expect("the account's newest USDT balance record");
+    (row.get(0), row.get(1))
+}
+
+/// Asserts that the USDT balance `served` equals the journal's newest balance record.
+async fn usdt_is_journal(x: &Exchange, served: &Value, account: &str) {
+    let (available, reserved) = journal_usdt(x, account).await;
+    assert_eq!(
+        (
+            served["usdt_available"].as_str(),
+            served["usdt_reserved"].as_str()
+        ),
+        (Some(available.as_str()), Some(reserved.as_str())),
+        "the served USDT balance is the journal's newest balance record: {served}"
+    );
 }
 
 /// The account's balances at `addr`, read by `key` as request `n`, without the watermark.
@@ -7295,6 +7326,11 @@ async fn a_bot_that_stops_re_arming_has_its_orders_cancelled_stays_held_across_a
         "both resting orders are cancelled"
     );
     let before = balances(addr, &key, n + 1).await;
+    assert_eq!(
+        journal_usdt(&x, &account).await.1,
+        "0",
+        "the journal shows no USDT reserved once both orders are cancelled"
+    );
     let (epoch, _) = lease_row(&x).await;
     x.child.kill().await.expect("the writer is killed");
     fbx_test_db::advance_lease_clock(&x.journal_admin(), LEASE_GONE).await;
@@ -7322,6 +7358,7 @@ async fn a_bot_that_stops_re_arming_has_its_orders_cancelled_stays_held_across_a
         1,
         "no cancel-all is added by the restart"
     );
+    usdt_is_journal(&x, &before, &account).await;
     let ms = u64::try_from(fbx_budget::CANCEL_AFTER_MIN.as_millis()).expect("ms");
     let late = cancel_after_body(ms, 1, &format!("{:032x}", rand::rng().random::<u128>()));
     let (status, v) = signed(
@@ -7366,6 +7403,7 @@ async fn a_bot_that_stops_re_arming_has_its_orders_cancelled_stays_held_across_a
         before,
         "with nothing resting the reserves are released and the balances are as before"
     );
+    usdt_is_journal(&x, &balances(addr, &key, n + 8).await, &account).await;
     assert_eq!(
         lease_row(&x).await.0,
         epoch + 1,
