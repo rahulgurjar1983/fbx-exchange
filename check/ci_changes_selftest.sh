@@ -97,6 +97,12 @@ pr() { expect "$1" "$2" pull_request "$base" "$head"; }
 fresh; put deploy/front/site/app.css "body { margin: 0 }"; head="$(commit page)"
 pr "(a) only deploy/front/site/app.css: the page class, none of check, deploy or fuzz" "page-main page-funds"
 
+fresh; put deploy/front/site/index.html; head="$(commit page-index)"
+pr "the page's index.html, which the records suite's pilot front check serves and fingerprints" "page-main page-funds deploy-records"
+
+fresh; put deploy/front/site/vendor/qrcode.js; head="$(commit page-vendor)"
+pr "a vendored page file, which the records suite's pilot front check serves" "page-main page-funds deploy-records"
+
 fresh; put specs/x.md; head="$(commit docs)"
 pr "(b) only specs/x.md: the docs class" ""
 
