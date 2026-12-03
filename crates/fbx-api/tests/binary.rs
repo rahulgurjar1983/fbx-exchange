@@ -7253,3 +7253,122 @@ async fn a_key_store_silent_at_the_start_s_timer_load_ends_the_start_inside_a_le
         "a start whose timer load timed out gives the writer lease back, so a standby need not wait a lease"
     );
 }
+
+/// The account's open orders at `addr`, read by `key` as request `n`.
+async fn open_orders(addr: SocketAddr, key: &MadeKey, n: u64) -> Vec<Value> {
+    let (status, v) = signed(addr, key, n, ("GET", "/v1/orders/open", "")).await;
+    assert_eq!(status, 200, "the open orders are read: {v}");
+    v["orders"].as_array().cloned().unwrap_or_default()
+}
+
+/// The account's balances at `addr`, read by `key` as request `n`, without the watermark.
+async fn balances(addr: SocketAddr, key: &MadeKey, n: u64) -> Value {
+    let (status, mut v) = signed(addr, key, n, ("GET", "/v1/balance", "")).await;
+    assert_eq!(status, 200, "the balance is read: {v}");
+    if let Some(fields) = v.as_object_mut() {
+        fields.remove("watermark");
+        fields.remove("generation");
+    }
+    v
+}
+
+#[tokio::test]
+async fn a_bot_that_stops_re_arming_has_its_orders_cancelled_stays_held_across_a_restart_and_trades_again_after_re_arming()
+ {
+    let mut x = exchange_with(SYNCED, &[("FBX_HOLDER", "writer-a")]).await;
+    x.serving().await;
+    let addr = x.addr().await;
+    let (key, account) = timed_account(&mut x, 1).await;
+    let second = r#"{"client_id":2,"lots":1,"price":5900000,"side":"buy","tif":"gtc"}"#;
+    let (status, v) = signed(addr, &key, 3, ("POST", "/v1/orders", second)).await;
+    assert_eq!(status, 200, "a second buy rests: {v}");
+    assert_eq!(open_orders(addr, &key, 4).await.len(), 2, "two orders rest");
+    let deadline = armed(addr, &key, 5, 0).await;
+    wall_at(deadline + 1).await;
+    place_held(addr, &key, 6).await;
+    let (state, lapse, _) = held_in_store(&mut x, &account).await;
+    assert_eq!(state, "held");
+    assert_eq!(cancel_alls(&x, &account).await, 1, "one cancel-all");
+    let n = 6 + RESUMING_TRIES;
+    assert!(
+        open_orders(addr, &key, n).await.is_empty(),
+        "both resting orders are cancelled"
+    );
+    let before = balances(addr, &key, n + 1).await;
+    let (epoch, _) = lease_row(&x).await;
+    x.child.kill().await.expect("the writer is killed");
+    fbx_test_db::advance_lease_clock(&x.journal_admin(), LEASE_GONE).await;
+    x.respawn();
+    x.serving_after_a_killed_writer().await;
+    let addr = x.addr().await;
+    place_held(addr, &key, n + 2).await;
+    let n = n + 2 + RESUMING_TRIES;
+    assert!(
+        open_orders(addr, &key, n).await.is_empty(),
+        "nothing is re-opened by the restart"
+    );
+    assert_eq!(
+        timer_row(&x, &account).await.0,
+        "held",
+        "the account is still held after the restart"
+    );
+    assert_eq!(
+        balances(addr, &key, n + 1).await,
+        before,
+        "the balances the successor rebuilt from the journal equal those served before"
+    );
+    assert_eq!(
+        cancel_alls(&x, &account).await,
+        1,
+        "no cancel-all is added by the restart"
+    );
+    let ms = u64::try_from(fbx_budget::CANCEL_AFTER_MIN.as_millis()).expect("ms");
+    let late = cancel_after_body(ms, 1, &format!("{:032x}", rand::rng().random::<u128>()));
+    let (status, v) = signed(
+        addr,
+        &key,
+        n + 2,
+        ("POST", "/v1/orders/cancel-after", &late),
+    )
+    .await;
+    assert_eq!(
+        (status, v["code"].as_str()),
+        (409, Some("timer_lapsed")),
+        "a re-arm naming the lapsed arm is refused with the row: {v}"
+    );
+    let now_arm = v["timer"]["arm"].as_u64().expect("the row's arm");
+    assert_eq!(i64::try_from(now_arm).expect("an arm"), lapse);
+    let rearm = cancel_after_body(
+        u64::try_from(fbx_budget::CANCEL_AFTER_MAX.as_millis()).expect("ms"),
+        now_arm,
+        &format!("{:032x}", rand::rng().random::<u128>()),
+    );
+    let (status, v) = signed(
+        addr,
+        &key,
+        n + 3,
+        ("POST", "/v1/orders/cancel-after", &rearm),
+    )
+    .await;
+    assert_eq!(
+        (status, v["state"].as_str()),
+        (200, Some("armed")),
+        "the client re-arms from held, as the documented rule says: {v}"
+    );
+    let third = r#"{"client_id":3,"lots":1,"price":5800000,"side":"buy","tif":"gtc"}"#;
+    let (status, v) = signed(addr, &key, n + 4, ("POST", "/v1/orders", third)).await;
+    assert_eq!(status, 200, "the account trades again: {v}");
+    assert_eq!(open_orders(addr, &key, n + 5).await.len(), 1);
+    let (status, v) = signed(addr, &key, n + 6, ("DELETE", "/v1/orders", "")).await;
+    assert_eq!(status, 200, "the client cancels its new order: {v}");
+    assert_eq!(
+        balances(addr, &key, n + 7).await,
+        before,
+        "with nothing resting the reserves are released and the balances are as before"
+    );
+    assert_eq!(
+        lease_row(&x).await.0,
+        epoch + 1,
+        "one restart, one new lease epoch"
+    );
+}
