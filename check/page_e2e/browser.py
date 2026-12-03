@@ -1,4 +1,5 @@
 import base64
+import calendar
 import hashlib
 import hmac
 import json
@@ -440,7 +441,7 @@ def heading(page, name):
 
 DISCLOSURE = [
     "Your sign-in details are kept apart from the trading records and cannot be rebuilt from them.",
-    "If you lose your password, the operator sets a new one and tells you by phone, and you keep your account; the page cannot change a password.",
+    "If you lose your password, the operator sets a new one and tells you by phone, and you keep your account; once signed in, you can change your password on this page.",
     "If you lose your authenticator after your account opens, you can only get a new account.",
     "If you ask for a fresh account instead, the old account and its faucet balance are lost.",
     "A session lasts 24 hours; then you sign in again.",
@@ -1070,10 +1071,275 @@ def next_account(page):
     sign_in(page, email, password)
     heading(page, "Second factor")
     secret = page.get_by_label("Authenticator secret").inner_text().strip()
-    page.get_by_label("Code").fill(totp(secret, step_after(0)))
+    step = step_after(0)
+    page.get_by_label("Code").fill(totp(secret, step))
     page.get_by_role("button", name="Enrol").click()
     heading(page, "Trading")
     expect(history_items(page, "Account opened")).to_have_count(1)
+    return email, password, secret, step
+
+
+PASSWORD_CHANGED = "your password is changed"
+PASSWORDS_DIFFER = "The two new passwords are not the same; type the same new password twice."
+PASSWORD_REFRESH = "To change your password, sign in again: a password change needs a sign-in from the last few minutes."
+PASSWORD_UNKNOWN = "The answer could not be read, so the change may have gone through. When you next sign in, try the new password first, then the old one."
+PASSWORD_CHANGED_BUT = "your password is changed, but "
+PASSWORD_DONE = "your password is changed; your other signed-in sessions are signed out; your API keys still work"
+SETTINGS_SUBMIT = re.compile(r".*/auth/self-service/settings\?flow=.*")
+SETTINGS_START = re.compile(r".*/auth/self-service/settings/browser$")
+MARKETS = re.compile(r".*/v1/markets$")
+KEYS = re.compile(r".*/v1/keys$")
+SESSION_READ = re.compile(r".*/v1/session$")
+
+
+def password_fields(page):
+    return [page.get_by_label(name, exact=True).input_value() for name in ("New password", "Repeat the new password")]
+
+
+def enrolled_account(page):
+    email = f"page-{secrets.token_hex(6)}@example.test"
+    password = secrets.token_urlsafe(18)
+    page.goto("/")
+    heading(page, "Sign in")
+    page.get_by_role("button", name="Create an account").click()
+    heading(page, "Sign up")
+    page.get_by_label("Email").fill(email)
+    page.get_by_label("Password").fill(password)
+    page.get_by_role("button", name="Sign up").click()
+    heading(page, "Verify your email")
+    verify(page, mail_codes(email, 1)[-1])
+    sign_in(page, email, password)
+    heading(page, "Second factor")
+    secret = page.get_by_label("Authenticator secret").inner_text().strip()
+    step = step_after(0)
+    page.get_by_label("Code").fill(totp(secret, step))
+    page.get_by_role("button", name="Enrol").click()
+    heading(page, "Trading")
+    return email, password, secret, step
+
+
+def password_form(page, new, again):
+    heading(page, "Change password")
+    page.get_by_label("New password", exact=True).fill(new)
+    page.get_by_label("Repeat the new password", exact=True).fill(again)
+    write(page, page.get_by_role("button", name="Change password"))
+
+
+def open_password_change(page):
+    heading(page, "Trading")
+    write(page, page.get_by_role("button", name="Change password"))
+    heading(page, "Change password")
+
+
+def settings_posts(run, start):
+    return [r for r in run.requests[start:] if r.method == "POST" and SETTINGS_SUBMIT.fullmatch(r.url)]
+
+
+def kept_out(run, page, words):
+    for secret in words:
+        if any(secret in r.url for r in run.requests):
+            fail("a password reached a request URL")
+        if any(secret in line for line in run.console):
+            fail("a password reached the browser console")
+    stored = page.evaluate("JSON.stringify([Object.keys(localStorage), Object.keys(sessionStorage)])")
+    if stored != "[[],[]]":
+        fail(f"the page stored something in the browser: {stored}")
+
+
+def authenticated_at(page):
+    answer = page.request.get("/auth/sessions/whoami")
+    if answer.status != 200:
+        fail(f"whoami from a signed-in browser answered {answer.status}")
+    return calendar.timegm(time.strptime(answer.json()["authenticated_at"][:19], "%Y-%m-%dT%H:%M:%S"))
+
+
+def password_change(run):
+    ctx, page = run.context()
+    email, password, secret, step = enrolled_account(page)
+    other_ctx, other = run.context()
+    other.goto("/")
+    sign_in(other, email, password)
+    step = second_factor(other, secret, step)
+    other_sent, other_reads = {}, []
+    other.on("request", lambda r: other_sent.__setitem__(id(r), time.monotonic()))
+    other.on("response", lambda r: other_reads.append((other_sent.get(id(r.request), 0.0), r.status)) if r.request.method == "GET" and "/v1/" in r.url else None)
+    page.get_by_label("Scope").select_option("trade")
+    write(page, page.get_by_role("button", name="Create key"))
+    expect(page.get_by_text("this is shown once; store it now")).to_be_visible()
+    key = {"id": page.get_by_label("Key id").inner_text().strip(), "secret": page.get_by_label("Key secret").inner_text().strip()}
+
+    open_password_change(page)
+    start = len(run.requests)
+    password_form(page, "first-" + password, "second-" + password)
+    expect(page.get_by_role("alert")).to_have_text(PASSWORDS_DIFFER)
+    if settings_posts(run, start):
+        fail("two different new passwords were sent to Kratos")
+    passed("password_change_refuses_two_different_new_passwords_before_any_request: the page says so and sends no settings submission")
+
+    typed = secrets.token_urlsafe(18)
+    page.route(SETTINGS_START, lambda route: route.abort())
+    start = len(run.requests)
+    password_form(page, typed, typed)
+    expect(status_line(page)).to_have_text("the exchange is not answering; try again shortly")
+    expect(page.get_by_role("alert")).to_have_text("")
+    page.unroute(SETTINGS_START)
+    if password_fields(page) != [typed, typed]:
+        fail("a flow that could not start cleared the typed passwords")
+    if settings_posts(run, start):
+        fail("a password change whose flow could not start was submitted")
+    passed("password_change_clears_an_earlier_alert_and_keeps_the_fields_when_the_flow_cannot_start: the mismatch alert is gone, the outage words show, both fields keep what was typed, and nothing is submitted")
+
+    for weak, words in (("abc", "at least 8 characters"), (email, "too similar")):
+        start = len(run.requests)
+        password_form(page, weak, weak)
+        expect(page.get_by_role("alert")).to_contain_text(words)
+        if len(settings_posts(run, start)) != 1:
+            fail("a new password Kratos refuses was not sent exactly once")
+        heading(page, "Change password")
+    passed("password_change_shows_kratos_password_rules_as_text: a 3-character password and the email as password show Kratos's own rule and stay on the screen")
+
+    page.route(SETTINGS_SUBMIT, lambda route: route.fulfill(status=429, headers={"Cache-Control": "no-store"}, json={"code": "rate", "message": "too many requests"}))
+    new = secrets.token_urlsafe(18)
+    password_form(page, new, new)
+    expect(page.get_by_role("alert")).to_have_text("too many requests; wait a moment")
+    page.unroute(SETTINGS_SUBMIT)
+    heading(page, "Change password")
+    passed("password_change_shows_a_429_as_too_many_requests: the screen stays and says to wait")
+
+    upstream = []
+    accepted_at = []
+
+    def answered_by_kratos(route):
+        answer = route.fetch()
+        try:
+            state = answer.json().get("state")
+        except Exception:
+            state = None
+        upstream.append((answer.status, state))
+        if (answer.status, state) == (200, "success"):
+            accepted_at.append(time.monotonic())
+
+    def lose(route):
+        answered_by_kratos(route)
+        route.abort()
+
+    def bad_gateway(route):
+        answered_by_kratos(route)
+        route.fulfill(status=502, headers={"Cache-Control": "no-store"}, body="bad gateway")
+
+    def unreadable(route):
+        answered_by_kratos(route)
+        route.fulfill(status=200, headers={"Cache-Control": "no-store", "Content-Type": "application/json"}, body="{not json")
+
+    unknown = []
+    for name, handler in (("lost", lose), ("502", bad_gateway), ("unreadable 200", unreadable)):
+        changed = secrets.token_urlsafe(18)
+        unknown.append(changed)
+        upstream.clear()
+        page.route(SETTINGS_SUBMIT, handler)
+        start = len(run.requests)
+        password_form(page, changed, changed)
+        expect(page.get_by_role("alert")).to_have_text(PASSWORD_UNKNOWN)
+        page.unroute(SETTINGS_SUBMIT)
+        if upstream != [(200, "success")]:
+            fail(f"the {name} answer's submission was not accepted by Kratos, so the check proves nothing: {upstream}")
+        if password_fields(page) != ["", ""]:
+            fail(f"after a {name} answer to a password change the typed passwords stay in the form")
+        if len(settings_posts(run, start)) != 1:
+            fail(f"a password change answered {name} was not sent exactly once")
+    passed("password_change_with_a_lost_answer_says_the_change_may_have_gone_through: Kratos accepted each submission, and with its answer dropped, replaced by a 502 or by an unreadable 200 body, the fields are empty and the alert says to try the new password first, then the old one")
+
+    heading(other, "Sign in")
+    expect(status_line(other)).to_have_text("your session ended; sign in again")
+    later = [status for at, status in other_reads if at > accepted_at[0]]
+    if not later or later[0] != 401:
+        fail(f"the other signed-in page's reads after the first accepted change answered {later[:3]}, not 401 at the next read")
+    if other.request.get("/v1/session").status != 401:
+        fail("another session of the identity still reads /v1/session after the password change")
+
+    def changed_but(route_pattern, handler, reason, screen):
+        changed = secrets.token_urlsafe(18)
+        page.route(route_pattern, handler)
+        start = len(run.requests)
+        password_form(page, changed, changed)
+        expect(status_line(page)).to_have_text(PASSWORD_CHANGED_BUT + reason)
+        heading(page, screen)
+        page.unroute(route_pattern)
+        if len(settings_posts(run, start)) != 1:
+            fail("a password change was not sent exactly once")
+        return changed
+
+    unavailable = {"status": 503, "headers": {"Cache-Control": "no-store"}, "json": {"code": "unavailable", "message": "the exchange is not answering"}}
+    changed_but(MARKETS, lambda route: route.fulfill(**unavailable), "the exchange is restarting; you stay signed in", "Temporarily unavailable")
+    heading(page, "Trading")
+    expect(status_line(page)).to_have_text(PASSWORD_DONE)
+    open_password_change(page)
+    changed_but(KEYS, lambda route: route.abort(), "the keys could not be read; refresh to try again", "Trading")
+    open_password_change(page)
+    new = changed_but(SESSION_READ, lambda route: route.fulfill(status=401, headers={"Cache-Control": "no-store"}, json={"code": "session", "message": "no active session"}),
+                      "your session ended; sign in again", "Sign in")
+    page.reload()
+    heading(page, "Trading")
+    passed("password_change_that_cannot_reopen_trading_says_both_facts: when /v1/markets answers 503, the keys read fails or a session read answers 401 right after the change, the status says the password is changed and what failed, on the screen that failure leaves (Temporarily unavailable, Trading, Sign in), never the success line alone; after the 503 the page reopens Trading by itself with the success words")
+    if page.request.get("/v1/session").status != 200:
+        fail("the session that changed the password no longer reads /v1/session")
+    status, answer = signed(key, "GET", "/v1/balance")
+    if status != 200:
+        fail(f"the API key made before the password change answered {status}: {answer}")
+    new = secrets.token_urlsafe(18)
+    open_password_change(page)
+    password_form(page, new, new)
+    heading(page, "Trading")
+    expect(status_line(page)).to_have_text(PASSWORD_DONE)
+    other_ctx.close()
+    passed("password_change_signs_out_the_other_sessions_and_keeps_this_one: the identity's other signed-in page shows Sign in and 'your session ended; sign in again' at its first read after Kratos accepted the change, the changing session keeps reading /v1/session, the API key made before the change still answers 200, and the status says so")
+
+    page.get_by_role("button", name="Sign out").click()
+    heading(page, "Sign in")
+    sign_in(page, email, password)
+    expect(page.get_by_role("alert")).to_contain_text("credentials are invalid")
+    page.get_by_label("Password").fill(new)
+    page.get_by_role("button", name="Sign in").click()
+    step = second_factor(page, secret, step)
+    kept_out(run, page, (password, *unknown, new))
+    passed("password_change_replaces_the_old_password: the old one is refused, the new one and TOTP sign in, and no password reached a URL, the console or browser storage")
+    since = authenticated_at(page)
+    page.close()
+    return {"ctx": ctx, "email": email, "password": new, "secret": secret, "step": step, "since": since}
+
+
+def password_change_stale(run, held):
+    email, password, secret = held["email"], held["password"], held["secret"]
+    max_age = int(os.environ["FBX_PRIVILEGED_SESSION_S"])
+    deadline = held["since"] + max_age + 2
+    while time.time() < deadline:
+        time.sleep(1)
+    page = held["ctx"].new_page()
+    page.set_default_timeout(WAIT_MS)
+    page.goto("/")
+    open_password_change(page)
+    newer = secrets.token_urlsafe(18)
+    start = len(run.requests)
+    password_form(page, newer, newer)
+    heading(page, "Sign in")
+    expect(status_line(page)).to_have_text(PASSWORD_REFRESH)
+    if len(settings_posts(run, start)) != 1:
+        fail("the stale password change was not sent exactly once")
+    if page.request.get("/v1/balance").status != 401:
+        fail("after the page asked to sign in again the old session still reads /v1/balance")
+    sign_in(page, email, newer)
+    expect(page.get_by_role("alert")).to_contain_text("credentials are invalid")
+    page.get_by_label("Password").fill(password)
+    page.get_by_role("button", name="Sign in").click()
+    step = second_factor(page, secret, held["step"])
+    open_password_change(page)
+    password_form(page, newer, newer)
+    heading(page, "Trading")
+    expect(status_line(page)).to_contain_text(PASSWORD_CHANGED)
+    kept_out(run, page, (password, newer))
+    passed(f"password_change_with_a_stale_session_asks_to_sign_in_again: older than privileged_session_max_age ({max_age} s), Kratos refuses the change, the password stays, the page signs out and says to sign in again, and after the fresh sign-in the change succeeds")
+    held["ctx"].close()
+    return step
 
 
 def stale_session(run, page):
@@ -1251,7 +1517,8 @@ def price_hints(run, page):
 
     place(page, "buy", "95000.00", "0.0001")
     expect(open_rows(page, "95000.00")).to_have_count(1)
-    expect(page.get_by_label("USDT reserved")).not_to_have_text("0.000000")
+    expect(page.get_by_label("USDT reserved")).to_have_text(usdt(9_500_000))
+    expect(page.get_by_label("Fee reserved")).to_have_text("0.000000")
     settled(page)
     shown = page.get_by_label("USDT available").inner_text()
     reserved = units(page.get_by_label("USDT reserved").inner_text(), 6)
@@ -1265,7 +1532,7 @@ def price_hints(run, page):
     with_reserved = min((available + reserved - fee) // 9_500_000, int(real["max_lots"]))
     if with_reserved == lots:
         fail("the resting buy's reserve is too small to tell the available balance from the total")
-    passed(f"P5 the_available_balance_excludes_reserved_funds: with {reserved} micro-USDT reserved by a resting buy, the panel shows the available {shown} USDT and the most it can buy is floor((available - fee) / price) lots")
+    passed(f"P5 the_available_balance_excludes_reserved_funds: once the resting buy's entry batch seals and its fee reserve comes back, with {reserved} micro-USDT reserved by it, the panel shows the available {shown} USDT and the most it can buy is floor((available - fee) / price) lots")
 
     place(page, "buy", "1.00", "0.0001")
     expect(page.get_by_label("Order note", exact=True)).to_have_text("No sell can match this price now: " + SELL_EDGE + ".")
@@ -1744,8 +2011,9 @@ def headers(run):
     for path in ("/", "/app.js", "/app.css"):
         answer = page.request.get(path)
         h = answer.headers
-        got = (answer.status, h.get("content-security-policy"), h.get("x-content-type-options"), h.get("referrer-policy"))
-        if got != (200, CSP, "nosniff", "no-referrer"):
+        got = (answer.status, h.get("content-security-policy"), h.get("x-content-type-options"), h.get("referrer-policy"),
+               h.get("cache-control"))
+        if got != (200, CSP, "nosniff", "no-referrer", "no-cache"):
             fail(f"{path} answered {got}")
     stale = []
     for method, url, status, control in run.answers:
@@ -1758,7 +2026,7 @@ def headers(run):
     ctx.close()
     if stale:
         fail(f"signed-in answers without no-store: {stale[:5]}")
-    passed("the page's files carry the CSP, nosniff and no-referrer headers exactly; every /v1 answer to the session and every /auth/ answer is no-store")
+    passed("the page's files carry the CSP, nosniff, no-referrer and Cache-Control no-cache headers exactly; every /v1 answer to the session and every /auth/ answer is no-store")
 
 
 def small_controls(page):
@@ -1858,9 +2126,13 @@ def design_trading(run, page, problems):
     problems += sizes_and_reflow(page, "Trading")
     write(page, row.get_by_role("button", name="Cancel"))
     expect(open_rows(page, "95000.00")).to_have_count(0)
+    open_password_change(page)
+    problems += sizes_and_reflow(page, "Change password")
+    write(page, page.get_by_role("button", name="Back to trading"))
+    heading(page, "Trading")
     if problems:
         fail(f"V2 targets_are_at_least_44px: {problems}")
-    passed(f"V2 targets_are_at_least_44px: every visible button, field and select on Sign in, Sign up and Trading (with an open order's Cancel) is at least {TARGET_PX} px each way at 360 and 1280 px, and no screen scrolls sideways at 360 or 320 px")
+    passed(f"V2 targets_are_at_least_44px: every visible button, field and select on Sign in, Sign up, Trading (with an open order's Cancel) and Change password is at least {TARGET_PX} px each way at 360 and 1280 px, and no screen scrolls sideways at 360 or 320 px")
 
 
 def wordmark(page, where):
@@ -2080,6 +2352,16 @@ def rendered_trading(run, page, c, scheme):
     page.get_by_label("Price").fill("")
     page.get_by_label("Size").fill("")
     settled(page)
+    open_password_change(page)
+    c.measure(page, scheme, "Change password", ("h2", "label", "input#new-password", "input#new-password-again", "button[type=submit]",
+                                                 "button:not([type=submit])"))
+    c.focus(page, scheme, "Change password focus", 4)
+    password_form(page, "one-new-password-1", "another-new-password-2")
+    expect(page.get_by_role("alert")).to_have_text(PASSWORDS_DIFFER)
+    c.measure(page, scheme, "Change password alert", ("[role=alert] p",))
+    write(page, page.get_by_role("button", name="Back to trading"))
+    heading(page, "Trading")
+    settled(page)
 
 
 def rendered_contrast(run, page):
@@ -2151,7 +2433,13 @@ def main():
     with sync_playwright() as p:
         browser = p.chromium.launch(ignore_default_args=["--disable-back-forward-cache"])
         run = Run(browser, seller)
+        if os.environ.get("FBX_PAGE_ONLY") == "password":
+            password_change_stale(run, password_change(run))
+            origins(run)
+            browser.close()
+            return
         ctx, page, email, password, secret, step, opened = main_flow(run)
+        held = password_change(run)
         refusals(run, page)
         lost_places(run, page, opened)
         price_hints(run, page)
@@ -2186,6 +2474,7 @@ def main():
         fallback_verification(run)
         unverified_sign_in(run)
         text_only(run)
+        password_change_stale(run, held)
         origins(run)
         headers(run)
         no_csp_violation(run)

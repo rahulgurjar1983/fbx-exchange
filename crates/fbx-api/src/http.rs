@@ -1608,15 +1608,9 @@ enum Command {
 }
 
 async fn generation_first(journal: &Client, generation: u128) -> Result<Option<String>, String> {
-    Ok(journal
-        .query_opt(
-            "SELECT (line::jsonb ->> 'kind') FROM journal WHERE generation = $1 \
-             ORDER BY seq LIMIT 1",
-            &[&generation.to_be_bytes().as_slice()],
-        )
+    fbx_io::generation_first_kind(journal, Generation::new(generation))
         .await
-        .map_err(|e| format!("the journal's first record of this generation: {e}"))?
-        .and_then(|row| row.get::<_, Option<String>>(0)))
+        .map_err(|e| format!("the journal's first record of this generation: {e}"))
 }
 
 fn withdrawal_limiter(config: &AppConfig, clock: MonoClock) -> Mutex<KeyManagement> {
@@ -2372,6 +2366,14 @@ impl App {
     #[must_use]
     pub fn loop_ended_for_test(&self) -> bool {
         self.state.ended.borrow().is_some() || self.state.ended.has_changed().is_err()
+    }
+
+    /// Ready once the service loop has beaten at or after `at` on the service's monotonic
+    /// clock, so a request's gate judges the loop from a turn taken after a clock moved to `at`.
+    #[cfg(feature = "test-util")]
+    pub async fn beat_at_for_test(&self, at: Duration) {
+        let mut beat = self.state.beat.clone();
+        let _ = beat.wait_for(|(beaten, _)| *beaten >= at).await;
     }
 
     /// Serves the routes on `listener` until it fails. The routes read each client's address

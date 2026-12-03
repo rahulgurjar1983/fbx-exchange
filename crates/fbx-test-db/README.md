@@ -11,3 +11,7 @@ instead of waiting for it (spec 1s section 1). Only the database owner can move 
 A test that must not lose its lease while it does slow work under a short one stops the clock
 with [`freeze_lease_clock`], so only [`advance_lease_clock`] moves it, or stops it just inside
 the lease with [`hold_lease_clock`]; either way only [`advance_lease_clock`] moves it on.
+
+A test that bounds how much of the journal a path reads counts the rows with
+[`journal_rows_read`]: the rows Postgres's own statistics say every session of the database has
+read, after each other session has ended (plan 1zm). It is a count of rows, not a time.
