@@ -70,6 +70,7 @@ def tree(tmp, extra=None, drop=None):
         (root / drop).unlink()
     if extra:
         (root / "crates/fbx-io/migrations/V900__lease_release.sql").write_text(
+            "-- additive: the fixture's own replacement, so later files meet an earlier definition\n"
             "CREATE OR REPLACE FUNCTION public.fbx_release(p_epoch bigint) RETURNS void LANGUAGE sql AS $$ SELECT 1 $$;\n", encoding="utf-8")
         (root / "crates/fbx-io/migrations/V901__next.sql").write_text(extra, encoding="utf-8")
     return root
