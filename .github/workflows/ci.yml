@@ -105,6 +105,25 @@ jobs:
         run: check/ci_tools.sh
         env:
           FBX_CI_TARGET: ${{ github.event_name == 'pull_request' && 'pr' || 'main' }}
+      - name: this checkout's test PostgreSQL and MinIO on ports Docker and MinIO pick, the database writing without waiting for the disk (plan 1zh)
+        run: |
+          env_out="$(check/test_env.sh)"
+          eval "$env_out"
+          for v in FBX_TEST_DATABASE_URL FBX_TEST_S3_ENDPOINT FBX_TEST_S3_ACCESS_KEY FBX_TEST_S3_SECRET_KEY; do
+            [ -n "${!v:-}" ] || { echo "check/test_env.sh gave no $v" >&2; exit 1; }
+            echo "$v=${!v}" >> "$GITHUB_ENV"
+          done
+          mapfile -t pg < <(docker ps -q --filter "label=fbx.test-env.root=$(pwd -P)")
+          [ "${#pg[@]}" = 1 ] || { echo "found ${#pg[@]} test databases of this checkout, not 1" >&2; exit 1; }
+          echo "FBX_TEST_PG=${pg[0]}" >> "$GITHUB_ENV"
+          tmpfs="$(docker inspect -f '{{json .HostConfig.Tmpfs}}' "${pg[0]}")"
+          grep -q '"/var/lib/postgresql/data"' <<<"$tmpfs" || { echo "the test database's data is not on a tmpfs: $tmpfs" >&2; exit 1; }
+          for setting in fsync synchronous_commit full_page_writes; do
+            got="$(docker exec "${pg[0]}" psql -U postgres -tAc "SHOW $setting")"
+            [ "$got" = off ] || { echo "$setting is $got, not off" >&2; exit 1; }
+          done
+          got="$(docker exec "${pg[0]}" psql -U postgres -tAc "SHOW log_line_prefix")"
+          [ "$got" = '%m [%p] %d %u ' ] || { echo "log_line_prefix is '$got', so the server log cannot name a session's database" >&2; exit 1; }
       - name: rustfmt
         run: cargo +1.96.0 fmt --all --check
       - name: clippy
@@ -116,6 +135,8 @@ jobs:
           set -o pipefail
           cargo +1.96.0 test --workspace --lib --bins --locked 2>&1 | tee "$RUNNER_TEMP/cargo-test.log"
           python3 check/test_inventory.py "$RUNNER_TEMP/cargo-test.log" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: every test drops the database it made (#86)
+        run: check/test_db_leftovers.sh "$FBX_TEST_PG"
       - name: timings come from the budget
         run: python3 check/timing_literals.py
       - name: remove what this run started, even when it was cancelled (spec 1f)
