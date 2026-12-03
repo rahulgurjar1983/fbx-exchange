@@ -864,20 +864,9 @@ def keys_section(run, page):
     start = len(run.requests)
     logs = []
     page.on("console", lambda m: logs.append(m.text))
-    timed = page.get_by_label("Cancel-after timer (trade keys only)")
-    page.get_by_label("Scope").select_option("read")
-    timed.check()
-    creates = len([r for r in run.requests if r.method == "POST" and r.url == BASE + "/v1/keys"])
-    write(page, page.get_by_role("button", name="Create key"))
-    expect(status_line(page)).to_have_text("only a trade key can carry the cancel-after timer")
-    if len([r for r in run.requests if r.method == "POST" and r.url == BASE + "/v1/keys"]) != creates:
-        fail("a read key with the cancel-after timer ticked sent a key creation")
     page.get_by_label("Scope").select_option("trade")
     write(page, page.get_by_role("button", name="Create key"))
     expect(page.get_by_text("this is shown once; store it now")).to_be_visible()
-    timed.uncheck()
-    if bodies(run, "POST", "/v1/keys")[-1].get("cancel_after") is not True:
-        fail(f"the key creation with the cancel-after timer ticked sent {bodies(run, 'POST', '/v1/keys')[-1]}")
     key_id = page.get_by_label("Key id").inner_text().strip()
     secret = page.get_by_label("Key secret").inner_text().strip()
     if not re.fullmatch(r"[0-9a-f]{32}", key_id) or not re.fullmatch(r"[0-9a-f]{64}", secret):
@@ -893,26 +882,6 @@ def keys_section(run, page):
     row = page.get_by_role("row").filter(has_text=key_id)
     expect(row.get_by_label("State")).to_have_text("active")
     expect(row.get_by_label("Addresses")).not_to_have_text("none")
-    expect(row.get_by_label("Cancel-after")).to_have_text("on")
-
-    def disarm(expect_arm):
-        return signed(key, "POST", "/v1/orders/cancel-after",
-                      {"timeout_ms": 0, "expect": expect_arm, "op": {"id": secrets.token_hex(16), "at": int(time.time() * 1000)}})
-
-    status, v = disarm(0)
-    if (status, v.get("state"), v.get("arm")) != (200, "disarmed", 1):
-        fail(f"a disarm with the page's cancel-after key answered {status}: {v}")
-    write(page, row.get_by_role("button", name="Cancel-after off"))
-    expect(row.get_by_label("Cancel-after")).to_have_text("off")
-    expect(status_line(page)).to_have_text("cancel-after timer off")
-    status, v = disarm(1)
-    if (status, v.get("code")) != (403, "scope"):
-        fail(f"a disarm after the page took the cancel-after option answered {status}: {v}")
-    write(page, row.get_by_role("button", name="Cancel-after on"))
-    expect(row.get_by_label("Cancel-after")).to_have_text("on")
-    status, v = disarm(1)
-    if (status, v.get("state"), v.get("arm")) != (200, "disarmed", 2):
-        fail(f"a disarm after the page gave the cancel-after option again answered {status}: {v}")
     if secret in page.content():
         fail("the key's secret is still on the page after the list was read again")
     listing = page.request.get("/v1/keys")
@@ -925,7 +894,7 @@ def keys_section(run, page):
     status, v = signed(key, "GET", "/v1/balance")
     if (status, v.get("code")) != (401, "nonce"):
         fail(f"the revoked key's next request answered {status}: {v}")
-    passed("the page makes a key and shows its secret once; the key trades, is listed with its remembered address, has its addresses cleared, and once revoked is refused; a read key with the cancel-after timer ticked is refused on the page with nothing sent; a trade key made with it ticked is listed on and disarms its timer, and the list's Cancel-after off and on buttons take and give the option back")
+    passed("the page makes a key and shows its secret once; the key trades, is listed with its remembered address, has its addresses cleared, and once revoked is refused")
 
     def lost(route):
         if route.request.method != "POST":
@@ -1015,6 +984,49 @@ def keys_section(run, page):
         pass
     expect(page.get_by_label("Key secret")).to_be_visible()
     passed("a suspended key is shown with a Confirm button that sends the session's token, and is active after it; every key write carries that token; a key made while the screen's first read is still running keeps its secret on screen; key fields carrying markup are shown as text; a key id that is not 32 hex digits is never shown or sent; the secret never reaches the console")
+
+
+def cancel_after_keys(run, page):
+    show(page, "Account")
+    timed = page.get_by_label("Cancel-after timer (trade keys only)")
+    page.get_by_label("Scope").select_option("read")
+    timed.check()
+    creates = len([r for r in run.requests if r.method == "POST" and r.url == BASE + "/v1/keys"])
+    write(page, page.get_by_role("button", name="Create key"))
+    expect(status_line(page)).to_have_text("only a trade key can carry the cancel-after timer")
+    if len([r for r in run.requests if r.method == "POST" and r.url == BASE + "/v1/keys"]) != creates:
+        fail("a read key with the cancel-after timer ticked sent a key creation")
+    page.get_by_label("Scope").select_option("trade")
+    write(page, page.get_by_role("button", name="Create key"))
+    expect(page.get_by_text("this is shown once; store it now")).to_be_visible()
+    timed.uncheck()
+    if bodies(run, "POST", "/v1/keys")[-1].get("cancel_after") is not True:
+        fail(f"the key creation with the cancel-after timer ticked sent {bodies(run, 'POST', '/v1/keys')[-1]}")
+    key_id = page.get_by_label("Key id").inner_text().strip()
+    key = {"id": key_id, "secret": page.get_by_label("Key secret").inner_text().strip()}
+    page.get_by_role("button", name="Refresh keys").click()
+    row = page.get_by_role("row").filter(has_text=key_id)
+    expect(row.get_by_label("Cancel-after")).to_have_text("on")
+
+    def disarm(expect_arm):
+        return signed(key, "POST", "/v1/orders/cancel-after",
+                      {"timeout_ms": 0, "expect": expect_arm, "op": {"id": secrets.token_hex(16), "at": int(time.time() * 1000)}})
+
+    status, v = disarm(0)
+    if (status, v.get("state"), v.get("arm")) != (200, "disarmed", 1):
+        fail(f"a disarm with the page's cancel-after key answered {status}: {v}")
+    write(page, row.get_by_role("button", name="Cancel-after off"))
+    expect(row.get_by_label("Cancel-after")).to_have_text("off")
+    expect(status_line(page)).to_have_text("cancel-after timer off")
+    status, v = disarm(1)
+    if (status, v.get("code")) != (403, "scope"):
+        fail(f"a disarm after the page took the cancel-after option answered {status}: {v}")
+    write(page, row.get_by_role("button", name="Cancel-after on"))
+    expect(row.get_by_label("Cancel-after")).to_have_text("on")
+    status, v = disarm(1)
+    if (status, v.get("state"), v.get("arm")) != (200, "disarmed", 2):
+        fail(f"a disarm after the page gave the cancel-after option again answered {status}: {v}")
+    passed("a read key with the cancel-after timer ticked is refused on the page with nothing sent; a trade key made with it ticked is listed on and disarms its timer, and the list's Cancel-after off and on buttons take and give the option back; on an account of its own, so the key-management limit is spent as a client spends it")
 
 
 def ended_session_keys(run, page):
@@ -2589,6 +2601,7 @@ def main():
         refusal_words(page)
         keys_section(run, page)
         ended_session_keys(run, page)
+        cancel_after_keys(run, page)
         double_clicks(run, page)
         busy_while_writing(run, page)
         layout_browser.checks(run)
