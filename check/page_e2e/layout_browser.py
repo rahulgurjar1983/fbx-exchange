@@ -313,8 +313,9 @@ def outside_price(page):
         b.fail(f"OL5 outside_price_shown_when_on: /v1/markets serves no outside quote: {m.get('outside')!r}")
     whole, _, frac = m["outside"]["price"].partition(".")
     words = re.compile(rf"^Outside price: {re.escape(whole)}\.{(frac + '00')[:2]} USDT, from \d\d:\d\d:\d\d UTC\.$")
-    line = page.get_by_label("Outside price", exact=True)
+    line = page.locator("#p-outside")
     expect(line).to_have_text(words)
+    expect(page.get_by_label("Price")).to_have_count(1)
     found = misplaced(page, ["#p-outside"])
     if found:
         b.fail(f"OL5 outside_price_shown_when_on: {found}")
