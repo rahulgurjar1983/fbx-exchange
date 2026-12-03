@@ -13,7 +13,8 @@ DROP = "**/v1/orders"
 IOC_HINT = "Takes part in the next batch result only, even if that batch holds or makes no trade; anything unfilled is then cancelled."
 OPERATOR = ("Operator test liquidity: the exchange runs a bot that quotes on this market with test funds, around Coinbase's "
             "BTC-USDT price. It can set the batch price and may trade with you.")
-OPERATOR_SHORT = "Operator test bot; it may trade with you."
+OPERATOR_SHORT = "Exchange's own test bot: you may trade with it."
+OPERATOR_MORE = "It quotes around Coinbase's BTC-USDT price with test funds, and its quotes can set the batch price."
 OPERATOR_OFF = '<meta name="fbx-operator-liquidity" content="off">'
 OPERATOR_ON = '<meta name="fbx-operator-liquidity" content="on">'
 PLACES = """
@@ -326,15 +327,56 @@ def outside_price(page):
         body["outside"] = None
         route.fulfill(response=answer, json=body)
 
-    page.route("**/v1/markets", no_outside)
-    page.reload()
-    b.heading(page, "Trading")
-    expect(line).to_have_text("Outside price not current.")
-    page.unroute("**/v1/markets")
+    def zero_outside(route):
+        answer = route.fetch()
+        body = answer.json()
+        body["outside"]["price"] = "0"
+        route.fulfill(response=answer, json=body)
+
+    for change in (no_outside, zero_outside):
+        page.route("**/v1/markets", change)
+        page.reload()
+        b.heading(page, "Trading")
+        expect(line).to_have_text("Outside price not current.")
+        page.unroute("**/v1/markets")
     page.reload()
     b.heading(page, "Trading")
     expect(line).to_have_text(words)
-    b.passed(f"OL5 outside_price_shown_when_on: with the setting on the strip says \"Outside price: {whole}.{(frac + '00')[:2]} USDT, from HH:MM:SS UTC.\" from /v1/markets' outside quote, and \"Outside price not current.\" when the exchange serves none")
+    b.passed(f"OL5 outside_price_shown_when_on: with the setting on the strip says \"Outside price: {whole}.{(frac + '00')[:2]} USDT, from HH:MM:SS UTC.\" from /v1/markets' outside quote, and \"Outside price not current.\" when the exchange serves none or a zero price")
+
+
+def outside_ages_while_shown(page, on):
+    tab = page.context.new_page()
+    tab.set_viewport_size(DESKTOP)
+    tab.clock.install()
+    served, held = [], []
+
+    def first_then_hold(route):
+        if served:
+            held.append(route)
+            return
+        answer = route.fetch()
+        body = answer.json()
+        if not body.get("outside"):
+            b.fail(f"OL6 outside_price_ages_while_shown: /v1/markets serves no outside quote: {body.get('outside')!r}")
+        body["outside"]["age_ms"] = 9000
+        served.append(body["outside"]["price"])
+        route.fulfill(response=answer, json=body)
+
+    tab.route(b.BASE + "/", on)
+    tab.route("**/v1/markets", first_then_hold)
+    tab.goto("/")
+    b.heading(tab, "Trading")
+    line = tab.locator("#p-outside")
+    expect(line).to_have_text(re.compile(r"^Outside price: \d+\.\d\d USDT, from "))
+    tab.clock.run_for(500)
+    expect(line).to_have_text(re.compile(r"^Outside price: \d+\.\d\d USDT, from "))
+    tab.clock.run_for(1000)
+    expect(line).to_have_text("Outside price not current.")
+    for route in held:
+        route.abort()
+    tab.close()
+    b.passed("OL6 outside_price_ages_while_shown: a quote 9 s old when read still shows 0.5 s later and shows \"Outside price not current.\" 1.5 s later, by the page's monotonic clock, with no new read")
 
 
 def operator_line(page):
@@ -361,12 +403,19 @@ def operator_line(page):
         words, other = (OPERATOR_SHORT, OPERATOR) if size is PHONE else (OPERATOR, OPERATOR_SHORT)
         expect(note.get_by_text(words, exact=True)).to_be_visible()
         expect(note.get_by_text(other, exact=True)).to_be_hidden()
+        expect(note.get_by_text(OPERATOR_MORE, exact=True)).to_be_hidden()
         found = misplaced(page, ["#p-operator", "#p-reference .ref-price"])
         if found:
             b.fail(f"OL2 operator_line_shown_when_on: at {size['width']}x{size['height']} {found}")
         shown.append(f"{size['width']}x{size['height']}")
+    more = note.get_by_text(OPERATOR_SHORT, exact=True)
+    more.click()
+    expect(note.get_by_text(OPERATOR_MORE, exact=True)).to_be_visible()
+    more.click()
+    expect(note.get_by_text(OPERATOR_MORE, exact=True)).to_be_hidden()
     outside_price(page)
-    b.passed(f"OL2 operator_line_shown_when_on: with the setting on, the Trade view says \"{OPERATOR}\" beside the reference (on a phone \"{OPERATOR_SHORT}\"), visible at scroll 0 at {', '.join(shown)}")
+    outside_ages_while_shown(page, on)
+    b.passed(f"OL2 operator_line_shown_when_on: with the setting on, the Trade view says \"{OPERATOR}\" beside the reference (on a phone \"{OPERATOR_SHORT}\", which opens to \"{OPERATOR_MORE}\"), visible at scroll 0 at {', '.join(shown)}")
     one_screen(page)
     b.passed("OL3 operator_line_keeps_the_one_screen_layout: OS1, OS2 and OP1 pass above with the line showing")
     page.unroute(b.BASE + "/")

@@ -19071,8 +19071,48 @@ async fn markets_states_the_outside_quote_and_its_time() {
     let v = markets_of(&s).await;
     assert_eq!(
         v["outside"],
-        json!({"price": "80641.4", "time": time_text(at)}),
+        json!({"price": "80641.4", "time": time_text(at), "age_ms": 0}),
         "{v}"
+    );
+}
+
+#[tokio::test]
+async fn markets_ages_the_outside_quote_when_it_answers_and_drops_it_past_rule_3_without_a_turn() {
+    let (s, clock, feed) = band_server().await;
+    let at = clock.now_utc();
+    feed.set(Some(quote_at(8_064_140, at)));
+    after_a_published_turn(&s).await;
+    assert_eq!(markets_of(&s).await["outside"]["age_ms"], 0);
+    let later = |by: Duration| UtcMicros::new(at.get() + micros_of(by));
+    clock.set_now(later(Duration::from_secs(3)));
+    let v = markets_of(&s).await;
+    assert_eq!(
+        v["outside"],
+        json!({"price": "80641.4", "time": time_text(at), "age_ms": 3000}),
+        "a wall step wakes no service turn, so the answer judged the quote itself: {v}"
+    );
+    clock.set_now(later(fbx_budget::QUOTE_AGE));
+    let v = markets_of(&s).await;
+    assert_eq!(
+        v.get("outside"),
+        Some(&Value::Null),
+        "the quote turned stale after the loop published it: {v}"
+    );
+}
+
+#[tokio::test]
+async fn markets_never_serves_a_zero_price_as_the_outside_quote() {
+    let (s, clock, feed) = band_server().await;
+    feed.set(Some(quote_at(8_064_140, clock.now_utc())));
+    after_a_published_turn(&s).await;
+    assert_eq!(markets_of(&s).await["outside"]["price"], "80641.4");
+    feed.set(Some(quote_at(0, clock.now_utc())));
+    after_a_published_turn(&s).await;
+    let v = markets_of(&s).await;
+    assert_eq!(
+        (v.get("outside"), v.get("reference")),
+        (Some(&Value::Null), Some(&Value::Null)),
+        "a zero mid is no quote: {v}"
     );
 }
 
@@ -19088,6 +19128,9 @@ async fn markets_says_no_outside_quote_when_the_feed_has_none() {
 #[tokio::test]
 async fn markets_says_no_outside_quote_once_rule_3_counts_it_stale() {
     let (s, clock, feed) = band_server().await;
+    feed.set(Some(quote_at(8_064_140, clock.now_utc())));
+    after_a_published_turn(&s).await;
+    assert_eq!(markets_of(&s).await["outside"]["price"], "80641.4");
     let old = UtcMicros::new(
         clock
             .now_utc()
@@ -19270,7 +19313,7 @@ async fn a_clear_is_served_only_once_public(format: RecordFormat) {
     );
     assert_eq!(
         withheld["outside"],
-        json!({"price": "100000", "time": time_text(UtcMicros::new(seal))}),
+        json!({"price": "100000", "time": time_text(UtcMicros::new(seal)), "age_ms": 1}),
         "the outside quote is the feed's: {withheld}"
     );
     s.parts.cut.mend();
