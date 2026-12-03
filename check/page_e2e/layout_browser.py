@@ -13,6 +13,7 @@ DROP = "**/v1/orders"
 IOC_HINT = "Takes part in the next batch result only, even if that batch holds or makes no trade; anything unfilled is then cancelled."
 OPERATOR = ("Operator test liquidity: the exchange runs a bot that quotes on this market with test funds, around Coinbase's "
             "BTC-USDT price. It can set the batch price and may trade with you.")
+OPERATOR_SHORT = "Operator test liquidity: an exchange bot on test funds, priced from Coinbase. It may trade with you."
 OPERATOR_OFF = '<meta name="fbx-operator-liquidity" content="off">'
 OPERATOR_ON = '<meta name="fbx-operator-liquidity" content="on">'
 PLACES = """
@@ -320,18 +321,20 @@ def operator_line(page):
     b.heading(page, "Trading")
     b.settled(page)
     note = page.get_by_role("note", name="Operator test liquidity", exact=True)
-    expect(note).to_have_text(OPERATOR)
     shown = []
     for size in (DESKTOP, TABLET, PHONE):
         page.set_viewport_size(size)
         b.show(page, "Trade")
         top(page)
         expect(note).to_be_visible()
+        words, other = (OPERATOR_SHORT, OPERATOR) if size is PHONE else (OPERATOR, OPERATOR_SHORT)
+        expect(note.get_by_text(words, exact=True)).to_be_visible()
+        expect(note.get_by_text(other, exact=True)).to_be_hidden()
         found = misplaced(page, ["#p-operator", "#p-reference .ref-price"])
         if found:
             b.fail(f"OL2 operator_line_shown_when_on: at {size['width']}x{size['height']} {found}")
         shown.append(f"{size['width']}x{size['height']}")
-    b.passed(f"OL2 operator_line_shown_when_on: with the setting on, the Trade view says \"{OPERATOR}\" beside the reference, visible at scroll 0 at {', '.join(shown)}")
+    b.passed(f"OL2 operator_line_shown_when_on: with the setting on, the Trade view says \"{OPERATOR}\" beside the reference (on a phone \"{OPERATOR_SHORT}\"), visible at scroll 0 at {', '.join(shown)}")
     one_screen(page)
     b.passed("OL3 operator_line_keeps_the_one_screen_layout: OS1, OS2 and OP1 pass above with the line showing")
     page.unroute(b.BASE + "/")
