@@ -33,9 +33,15 @@ it with the binary's own migrations:
   migration this release should have);
 - a version the binary knows, not applied, below the database's newest: **refuse** (a hole);
 - versions above the binary's newest: **tolerate**, and say so: `key store schema is at V11;
-  this release knows up to V9; continuing`.
+  this release knows up to V9; continuing`;
+- a `schema_floor` above the binary's newest: **refuse** (a later migration contracted the
+  schema; roll forward). The floor is a one-column table a contracting migration creates and
+  raises (Codex round 1, finding 1): additive migrations stay compatible with every older
+  release, so only a contract needs a floor, however many releases ahead it is.
 
-Only then does refinery run, with `set_abort_missing(false)` when the database is ahead (the
+The judgement and the run hold one PostgreSQL advisory lock that every migrator (the exchange,
+`fbx-exchange key`, the install job) takes, so the history cannot change between them (Codex
+round 1, finding 3). Only then does refinery run, with `set_abort_missing(false)` when the database is ahead (the
 check above already refused every hole and unknown older version) and `set_abort_divergent(true)`
 always. The exchange checks the key store before it asks for the lease and refuses there, so a
 refused start never holds the lease; a key-store failure after the take releases the lease in the
@@ -51,11 +57,15 @@ working: new tables and indexes, new columns that are nullable or have a default
 replaced with the same signature. A release that drops, renames or narrows (contract) needs its
 own plan, and ships one release after the expand that made the old shape unused.
 `check/migrations_additive.py` enforces what a static check can: a migration file not on its
-grandfathered list may hold only `CREATE TABLE`, `CREATE [UNIQUE] INDEX`, `ALTER TABLE ... ADD
-COLUMN` that is nullable or has a `DEFAULT`, `CREATE OR REPLACE FUNCTION` of a name and argument
-list no earlier migration defines differently, `COMMENT ON`, `GRANT`; any other statement needs an
-`-- additive: <reason>` line naming why the previous release still works. It cannot prove a
-query's meaning is unchanged; review does.
+grandfathered list may hold only `CREATE TABLE`, `CREATE INDEX` (a unique one only on a table the
+same file creates), `ALTER TABLE ... ADD COLUMN` with no constraint (`CHECK`, `REFERENCES`,
+`UNIQUE`, `PRIMARY KEY`, `GENERATED`) that is nullable or has a real `DEFAULT`, `CREATE FUNCTION`
+of a new name, `COMMENT ON`, `GRANT`, and the floor's insert. Any other statement, a replaced
+function included (its behaviour may change), needs a comment line right before it: `--
+additive: <reason>` (why the previous release still works) or `-- contract: <reason>`, and a
+contract's file must raise the floor to its own version. Markers count only as real comments,
+for the next statement only (Codex round 1, finding 5). It cannot prove a query's meaning is
+unchanged; review does.
 
 ## 4. Checks (each fails first; wrong builds for the refusals and the lease)
 
@@ -68,4 +78,17 @@ Real test PostgreSQL, the real binary (`crates/fbx-api/tests/binary.rs`) and `fb
 4. Either refusal leaves the lease row untouched (no take); a wrong build that checks after the
    take goes red.
 5. `check/migrations_additive_selftest.py`: each forbidden statement fails, each allowed passes,
-   the allow-line passes, and every existing migration is listed.
+   a marker counts only as a real comment before its statement, a contract without the floor
+   fails, and every existing migration is listed.
+6. A floor above the release refuses (key store, before the lease; journal install), and an
+   unknown version below the release's newest is refused.
+
+## 5. Codex review round 1 and answers
+
+`mig-codex1.txt` (design-review directory). Fixed: the floor (1); the checker's unique indexes,
+constrained columns, `DEFAULT NULL` and function replacements (2); the advisory lock (3); markers
+parsed as real comments and scoped (5); the floor and unknown-version tests (6). Answered (4): a
+standby checks before the lease and the install after the take judges again under the lock; a
+refusal there releases the lease in the time left, and only a step that overruns the deadline
+leaves the lease to lapse, as every post-take failure does. Answered (6): a two-binary proof is
+the X2 rehearsal's T7 run again with this release as the old image.

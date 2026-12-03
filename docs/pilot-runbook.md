@@ -727,11 +727,12 @@ databases: its start line says `key store schema is at V<n>; this release knows 
 continuing`, and the install job's says the same of the journal. That is safe because every
 migration is additive for one release (`check/migrations_additive.py`). It is not safe, and the
 start refuses, when a migration the previous release knows was changed (`divergent`) or one it
-knows is missing below the newest (`a hole`): roll forward instead. It is not safe either when the
-newer release's migration carries an `-- additive:` line, or when that release contracted the
-schema (dropped, renamed or narrowed anything the previous release reads): such a release needs
-its own plan, its rollback in it, and ships only one release after the expand that stopped the
-use. Going back two releases is not covered.
+knows is missing below the newest (`a hole`): roll forward instead. A release that contracts the
+schema (drops, renames or narrows anything an older release reads) marks the migration `--
+contract:` and raises `schema_floor`; every release below the floor then refuses to start
+(`the schema floor is V<n> ... roll forward`). Such a release needs its own plan with its
+rollback in it, and ships one release after the expand that stopped the use. A migration with an
+`-- additive:` line was judged safe by review only: read its reason before going back.
 
 To wipe the host's state (spec 1x section 6, R1): `ssh admin@<ip> sudo /opt/fbx/deploy/pilot-wipe.sh`.
 Identity resets for testers (spec 1x section 6):
