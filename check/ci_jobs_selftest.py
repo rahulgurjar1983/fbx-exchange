@@ -191,16 +191,29 @@ FUZZ_FILING = SCHEDULED.replace("      - run: python3 -I check/daily_audit.py fi
 
 ALLS_GREEN = "re-actors/alls-green@b5b5b37504aa4183270bd3d855c52a67f212be35"
 GATE_JOBS = "${{ toJSON(needs) }}"
-GATE_SKIPS = "${{ needs.changes.outputs.deploy == 'skip' && 'deploy-offline' || '' }}"
-DECIDED_IF = "needs.changes.outputs.deploy != 'skip'"
+GATE_SKIPS = "${{ join(fromJSON(needs.changes.outputs.skip || '[]'), ',') }}"
+
+
+def decided_if(job):
+    return "${{ !contains(fromJSON(needs.changes.outputs.skip || '[]'), '" + job + "') }}"
+
+
+DECIDE = 'check/ci_changes.sh "$GITHUB_EVENT_NAME" "$BASE" "$HEAD"'
+GATE_NEEDS = "needs: [changes, docs, check, deploy-records]"
 
 GATED = f"""
 on:
   pull_request:
   push:
     branches: [main]
+  schedule:
+    - cron: "17 23 * * *"
+  workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: ci-${{{{ github.event_name }}}}-${{{{ github.ref }}}}
+  cancel-in-progress: ${{{{ github.event_name == 'pull_request' || github.event_name == 'push' }}}}
 defaults:
   run:
     shell: {SHELL}
@@ -209,7 +222,7 @@ jobs:
     runs-on: [self-hosted, dl380]
     timeout-minutes: 10
     outputs:
-      deploy: ${{{{ steps.decide.outputs.deploy }}}}
+      skip: ${{{{ steps.decide.outputs.skip }}}}
     steps:
       - uses: actions/checkout@{PIN}
         with:
@@ -221,18 +234,25 @@ jobs:
         env:
           BASE: ${{{{ github.event.pull_request.base.sha }}}}
           HEAD: ${{{{ github.event.pull_request.head.sha }}}}
-        run: check/ci_changes.sh "$GITHUB_EVENT_NAME" "$BASE" "$HEAD"
-  deploy-offline:
-    needs: changes
-    if: {DECIDED_IF}
+        run: {DECIDE}
+  docs:
     runs-on: [self-hosted, dl380]
-    timeout-minutes: 80
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@{PIN}
+      - run: check/ci_slot.sh
+      - run: python3 check/repodocs.py check
+  deploy-records:
+    needs: changes
+    if: {decided_if("deploy-records")}
+    runs-on: [self-hosted, dl380]
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@{PIN}
       - run: check/ci_slot.sh
       - run: check/pilot_deploy.sh
   ci-gate:
-    needs: [changes, check, deploy-offline]
+    {GATE_NEEDS}
     if: always()
     runs-on: [self-hosted, dl380]
     timeout-minutes: 5
@@ -251,71 +271,123 @@ jobs:
           jobs: {GATE_JOBS}
           allowed-skips: {GATE_SKIPS}
   check:
+    needs: changes
+    if: {decided_if("check")}
     runs-on: [self-hosted, dl380]
-    timeout-minutes: 65
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@{PIN}
       - run: check/ci_slot.sh
       - run: true
 """
 
+CHECK_IF = f"    needs: changes\n    if: {decided_if('check')}\n"
+RECORDS_IF = f"    if: {decided_if('deploy-records')}\n"
+LINK = "      - name: python for alls-green\n        run: |\n          mkdir -p \"$RUNNER_TEMP/python-link\"\n          ln -sf /usr/bin/python3 \"$RUNNER_TEMP/python-link/python\"\n          echo \"$RUNNER_TEMP/python-link\" >> \"$GITHUB_PATH\"\n"
+DECIDE_STEP = "      - name: decide\n        id: decide\n        env:\n          BASE: ${{ github.event.pull_request.base.sha }}\n          HEAD: ${{ github.event.pull_request.head.sha }}\n        run: " + DECIDE + "\n"
+
 GATED_PLANTS = {
-    "ci-gate without a job it must wait for": GATED.replace("needs: [changes, check, deploy-offline]", "needs: [changes, deploy-offline]"),
-    "ci-gate waiting on a job that does not exist": GATED.replace("needs: [changes, check, deploy-offline]", "needs: [changes, check, deploy-offline, smoke]"),
+    "ci-gate without a job it must wait for": GATED.replace(GATE_NEEDS, "needs: [changes, docs, deploy-records]"),
+    "ci-gate without docs": GATED.replace(GATE_NEEDS, "needs: [changes, check, deploy-records]"),
+    "ci-gate waiting on a job that does not exist": GATED.replace(GATE_NEEDS, "needs: [changes, docs, check, deploy-records, smoke]"),
     "ci-gate without if: always()": GATED.replace("    if: always()\n", ""),
     "ci-gate with if: success()": GATED.replace("if: always()", "if: success()"),
     "ci-gate with if: !cancelled()": GATED.replace("if: always()", "if: ${{ !cancelled() }}"),
-    "ci-gate with a static allowed-skips": GATED.replace(GATE_SKIPS, "deploy-offline"),
-    "ci-gate allowing check to be skipped": GATED.replace("'deploy-offline' || ''", "'deploy-offline,check' || ''"),
-    "ci-gate allowing failures": GATED.replace(f"          allowed-skips: {GATE_SKIPS}\n", f"          allowed-skips: {GATE_SKIPS}\n          allowed-failures: deploy-offline\n"),
+    "ci-gate with a static allowed-skips": GATED.replace(GATE_SKIPS, "deploy-records"),
+    "ci-gate allowing check to be skipped on every event": GATED.replace(GATE_SKIPS, "${{ join(fromJSON(needs.changes.outputs.skip || '[]'), ',') }},check"),
+    "ci-gate allowing every job to be skipped when the decision is missing": GATED.replace(GATE_SKIPS, "${{ join(fromJSON(needs.changes.outputs.skip || '[\"check\",\"deploy-records\"]'), ',') }}"),
+    "ci-gate allowing failures": GATED.replace(f"          allowed-skips: {GATE_SKIPS}\n", f"          allowed-skips: {GATE_SKIPS}\n          allowed-failures: check\n"),
     "ci-gate on alls-green by tag": GATED.replace(ALLS_GREEN, "re-actors/alls-green@v1.3.0"),
     "ci-gate on alls-green at another commit": GATED.replace(ALLS_GREEN, "re-actors/alls-green@" + "a" * 40),
     "ci-gate on another action": GATED.replace(ALLS_GREEN, "someone/all-green@b5b5b37504aa4183270bd3d855c52a67f212be35"),
     "ci-gate with jobs from a subset": GATED.replace(GATE_JOBS, "${{ toJSON(needs.check) }}"),
     "ci-gate with an extra step": GATED.replace("      - uses: " + ALLS_GREEN, "      - run: exit 0\n      - uses: " + ALLS_GREEN),
-    "ci-gate without its checkout, so the step shell is missing": GATED.replace("      - uses: actions/checkout@" + PIN + "\n        with:\n          persist-credentials: false\n" + SLOT + "      - name: python", SLOT + "      - name: python"),
-    "ci-gate without its slot step": GATED.replace("          persist-credentials: false\n" + SLOT + "      - name: python", "          persist-credentials: false\n      - name: python"),
-    "ci-gate with its slot step after the python link": GATED.replace(SLOT + "      - name: python for alls-green\n        run: |\n          mkdir -p \"$RUNNER_TEMP/python-link\"\n          ln -sf /usr/bin/python3 \"$RUNNER_TEMP/python-link/python\"\n          echo \"$RUNNER_TEMP/python-link\" >> \"$GITHUB_PATH\"\n", "      - name: python for alls-green\n        run: |\n          mkdir -p \"$RUNNER_TEMP/python-link\"\n          ln -sf /usr/bin/python3 \"$RUNNER_TEMP/python-link/python\"\n          echo \"$RUNNER_TEMP/python-link\" >> \"$GITHUB_PATH\"\n" + SLOT),
-    "ci-gate with a second slot step in place of the python link": GATED.replace("      - name: python for alls-green\n        run: |\n          mkdir -p \"$RUNNER_TEMP/python-link\"\n          ln -sf /usr/bin/python3 \"$RUNNER_TEMP/python-link/python\"\n          echo \"$RUNNER_TEMP/python-link\" >> \"$GITHUB_PATH\"\n", SLOT),
+    "ci-gate without its checkout, so the step shell is missing": GATED.replace("      - uses: actions/checkout@" + PIN + "\n        with:\n          persist-credentials: false\n" + SLOT + LINK, SLOT + LINK),
+    "ci-gate without its slot step": GATED.replace("          persist-credentials: false\n" + SLOT + LINK, "          persist-credentials: false\n" + LINK),
+    "ci-gate with its slot step after the python link": GATED.replace(SLOT + LINK, LINK + SLOT),
+    "ci-gate with a second slot step in place of the python link": GATED.replace(LINK, SLOT),
     "ci-gate with no gate step": GATED.replace("      - uses: " + ALLS_GREEN + "\n        with:\n          jobs: " + GATE_JOBS + "\n          allowed-skips: " + GATE_SKIPS + "\n", ""),
     "ci-gate whose alls-green step may fail": GATED.replace("      - uses: " + ALLS_GREEN, "      - continue-on-error: true\n        uses: " + ALLS_GREEN),
-    "check with a job-level if": GATED.replace("  check:\n    runs-on:", "  check:\n    if: github.event_name == 'push'\n    runs-on:"),
-    "check skipped by the path decision": GATED.replace("  check:\n    runs-on:", f"  check:\n    needs: changes\n    if: {DECIDED_IF}\n    runs-on:"),
-    "deploy-offline with if: always()": GATED.replace(f"    if: {DECIDED_IF}\n", "    if: always()\n"),
-    "deploy-offline skipped on 'false' rather than 'skip'": GATED.replace(DECIDED_IF, "needs.changes.outputs.deploy == 'run'"),
-    "deploy-offline without needs changes": GATED.replace("    needs: changes\n    if:", "    if:"),
-    "deploy-offline with no if": GATED.replace(f"    if: {DECIDED_IF}\n", ""),
-    "a job that may fail": GATED.replace("  check:\n    runs-on:", "  check:\n    continue-on-error: true\n    runs-on:"),
+    "check with a push-only if": GATED.replace(CHECK_IF, "    needs: changes\n    if: github.event_name == 'push'\n"),
+    "check with no if": GATED.replace(CHECK_IF, "    needs: changes\n"),
+    "check with if: always(), so a failed decision still runs it and a skip is not the decision's": GATED.replace(CHECK_IF, "    needs: changes\n    if: always()\n"),
+    "check skipped by another job's decision": GATED.replace(CHECK_IF, f"    needs: changes\n    if: {decided_if('deploy-records')}\n"),
+    "check skipped on a missing decision": GATED.replace(CHECK_IF, "    needs: changes\n    if: ${{ contains(needs.changes.outputs.skip, 'run-check') }}\n"),
+    "check without needs changes": GATED.replace(CHECK_IF, f"    if: {decided_if('check')}\n"),
+    "deploy-records with if: always()": GATED.replace(RECORDS_IF, "    if: always()\n"),
+    "deploy-records with no if": GATED.replace(RECORDS_IF, ""),
+    "deploy-records without needs changes": GATED.replace("    needs: changes\n" + RECORDS_IF, RECORDS_IF),
+    "docs skipped by the decision": GATED.replace("  docs:\n    runs-on:", f"  docs:\n    needs: changes\n    if: {decided_if('docs')}\n    runs-on:"),
+    "docs waiting on the decision": GATED.replace("  docs:\n    runs-on:", "  docs:\n    needs: changes\n    runs-on:"),
+    "no docs job": GATED.replace("  docs:\n", "  docs-renamed:\n").replace(GATE_NEEDS, "needs: [changes, docs-renamed, check, deploy-records]"),
+    "a job that may fail": GATED.replace("  check:\n    needs:", "  check:\n    continue-on-error: true\n    needs:"),
     "a step that may fail": GATED.replace("      - run: true\n", "      - run: true\n        continue-on-error: true\n"),
     "changes with a shallow checkout": GATED.replace("          fetch-depth: 0\n", "          fetch-depth: 1\n"),
     "changes with no fetch depth": GATED.replace("          fetch-depth: 0\n", ""),
     "changes keeping the token in git": GATED.replace("          fetch-depth: 0\n          persist-credentials: false\n", "          fetch-depth: 0\n"),
-    "changes running another command": GATED.replace('run: check/ci_changes.sh "$GITHUB_EVENT_NAME" "$BASE" "$HEAD"', 'run: echo deploy=skip >> "$GITHUB_OUTPUT"'),
-    "changes answering after its decision": GATED.replace('run: check/ci_changes.sh "$GITHUB_EVENT_NAME" "$BASE" "$HEAD"', 'run: check/ci_changes.sh "$GITHUB_EVENT_NAME" "$BASE" "$HEAD" || echo deploy=skip >> "$GITHUB_OUTPUT"'),
+    "changes running another command": GATED.replace("run: " + DECIDE, 'run: echo \'skip=["check","deploy-records"]\' >> "$GITHUB_OUTPUT"'),
+    "changes answering after its decision": GATED.replace("run: " + DECIDE, "run: " + DECIDE + ' || echo \'skip=["check"]\' >> "$GITHUB_OUTPUT"'),
     "changes comparing with the last push": GATED.replace("github.event.pull_request.base.sha", "github.event.before"),
-    "changes without its slot step": GATED.replace("          persist-credentials: false\n" + SLOT + "      - name: decide\n", "          persist-credentials: false\n      - name: decide\n"),
-    "changes with its slot step after its decision": GATED.replace(SLOT + "      - name: decide\n        id: decide\n        env:\n          BASE: ${{ github.event.pull_request.base.sha }}\n          HEAD: ${{ github.event.pull_request.head.sha }}\n        run: check/ci_changes.sh \"$GITHUB_EVENT_NAME\" \"$BASE\" \"$HEAD\"\n", "      - name: decide\n        id: decide\n        env:\n          BASE: ${{ github.event.pull_request.base.sha }}\n          HEAD: ${{ github.event.pull_request.head.sha }}\n        run: check/ci_changes.sh \"$GITHUB_EVENT_NAME\" \"$BASE\" \"$HEAD\"\n" + SLOT),
-    "changes with an extra step": GATED.replace(SLOT + "      - name: decide\n", SLOT + "      - run: exit 0\n      - name: decide\n"),
+    "changes without its slot step": GATED.replace("          persist-credentials: false\n" + SLOT + DECIDE_STEP, "          persist-credentials: false\n" + DECIDE_STEP),
+    "changes with its slot step after its decision": GATED.replace(SLOT + DECIDE_STEP, DECIDE_STEP + SLOT),
+    "changes with an extra step": GATED.replace(SLOT + DECIDE_STEP, SLOT + "      - run: exit 0\n" + DECIDE_STEP),
     "changes with an if": GATED.replace("  changes:\n    runs-on:", "  changes:\n    if: github.event_name == 'pull_request'\n    runs-on:"),
-    "changes with its output from another step": GATED.replace("steps.decide.outputs.deploy", "steps.other.outputs.deploy"),
+    "changes with its output from another step": GATED.replace("steps.decide.outputs.skip", "steps.other.outputs.skip"),
+    "changes with the old deploy output": GATED.replace("      skip: ${{ steps.decide.outputs.skip }}\n", "      deploy: ${{ steps.decide.outputs.deploy }}\n"),
     "no changes job": GATED.replace("  changes:\n", "  changes-renamed:\n"),
-    "a gated workflow job with no time limit": GATED.replace("    timeout-minutes: 80\n", ""),
+    "a gated workflow job with no time limit": GATED.replace("    timeout-minutes: 50\n", ""),
+    "a gated workflow job asking for permissions": GATED.replace("    timeout-minutes: 45\n", "    timeout-minutes: 45\n    permissions:\n      contents: read\n"),
+    "a gated scheduled workflow with no concurrency group": GATED.replace("concurrency:\n  group: ci-${{ github.event_name }}-${{ github.ref }}\n", "concurrency:\n"),
+    "a gated scheduled workflow with write at the top": GATED.replace("permissions:\n  contents: read\nconcurrency", "permissions:\n  contents: write\nconcurrency"),
+    "a gated scheduled workflow with a schedule entry in a time zone": GATED.replace('    - cron: "17 23 * * *"\n', '    - cron: "17 23 * * *"\n      timezone: Asia/Kolkata\n'),
 }
 
-PATHS = ".cargo\n.github/workflows/ci.yml\ncheck\ncrates\ndeploy\nCargo.toml\n"
-PATH_PLANTS = {
-    "an empty path list": "",
-    "a path list of blank lines": "\n\n",
-    "a path list without the workflow file": PATHS.replace(".github/workflows/ci.yml\n", ""),
-    "a path list without crates": PATHS.replace("crates\n", ""),
-    "a path list without check": PATHS.replace("check\n", ""),
-    "a path list without deploy": PATHS.replace("deploy\n", ""),
-    "a path list without .cargo, whose config the exchange build reads": PATHS.replace(".cargo\n", ""),
-    "a path list with a glob": PATHS + "docs/*.md\n",
-    "a path list with pathspec magic": PATHS + ":(glob)specs\n",
-    "a path list naming a path that does not exist": PATHS + "deploy-typo\n",
-    "a path list leaving the tree": PATHS + "../outside\n",
-    "a path list with an absolute path": PATHS + "/etc\n",
+TABLE = """[classes]
+docs = []
+rust = ["check"]
+deploy = ["deploy-records"]
+main = ["check"]
+full = ["check", "deploy-records"]
+
+[paths]
+"specs" = "docs"
+"README.md" = "docs"
+"crates" = "full"
+"crates/fbx-api" = "rust"
+"crates/fbx-api/migrations" = "full"
+"crates/fbx-api/src/internal_tls.rs" = "full"
+"crates/fbx-api/src/retention.rs" = "full"
+"deploy/aws" = "deploy"
+"""
+TABLE_PLANTS = {
+    "an empty class table": "",
+    "a class table with no paths": TABLE[:TABLE.index("[paths]")],
+    "a class table with no full class": TABLE.replace('full = ["check", "deploy-records"]\n', ""),
+    "a class table with no main class": TABLE.replace('main = ["check"]\n', ""),
+    "a class table whose main class runs nothing": TABLE.replace('main = ["check"]', "main = []"),
+    "a full class missing a decided job": TABLE.replace('full = ["check", "deploy-records"]', 'full = ["check"]').replace('deploy = ["deploy-records"]', "deploy = []"),
+    "a class naming a job the workflow does not have": TABLE.replace('deploy = ["deploy-records"]', 'deploy = ["deploy-records", "deploy-all"]').replace('full = ["check", "deploy-records"]', 'full = ["check", "deploy-records", "deploy-all"]'),
+    "a full class not running a job another class runs": TABLE.replace('deploy = ["deploy-records"]', 'deploy = ["deploy-records", "fuzz-smoke"]'),
+    "a path naming a class that does not exist": TABLE + '"fuzz" = "fuzzing"\n',
+    "a glob in a path": TABLE + '"specs/*.md" = "docs"\n',
+    "pathspec magic in a path": TABLE + '":(glob)specs" = "docs"\n',
+    "a path leaving the tree": TABLE + '"../outside" = "docs"\n',
+    "an absolute path": TABLE + '"/etc" = "docs"\n',
+    "a path with a trailing slash": TABLE + '"docs/" = "docs"\n',
+    "the workflow in a lower class": TABLE + '".github" = "docs"\n',
+    "a workflow file in a lower class": TABLE + '".github/workflows/ci.yml" = "rust"\n',
+    "the decision script in a lower class": TABLE + '"check/ci_changes.sh" = "docs"\n',
+    "the class table itself in a lower class": TABLE + '"check/ci_classes.toml" = "docs"\n',
+    "every check script in a lower class": TABLE + '"check" = "rust"\n',
+    "Cargo.lock in a lower class, so cargo audit and deny would not run": TABLE + '"Cargo.lock" = "rust"\n',
+    "a migration in a lower class": TABLE + '"crates/fbx-io" = "rust"\n',
+    "an fbx-api migration in a lower class": TABLE.replace('"crates/fbx-api/migrations" = "full"\n', ""),
+    "fbx-core in a lower class": TABLE + '"crates/fbx-core" = "rust"\n',
+    "fbx-journal's record formats in a lower class": TABLE + '"crates/fbx-journal/src" = "rust"\n',
+    "the custody link in a lower class": TABLE.replace('"crates/fbx-api/src/internal_tls.rs" = "full"\n', ""),
+    "a new crate in a lower class": TABLE.replace('"crates" = "full"', '"crates" = "rust"'),
+    "an unknown top-level path in a lower class": TABLE + '"new-top-level" = "docs"\n',
+    "a class table that does not parse": TABLE + "[paths\n",
 }
 
 COMPOSITE_GOOD = f"""
@@ -340,10 +412,8 @@ def run_tree(workflow, composite, yaml_suffix, tmp, paths=None):
     (root / ".github" / "workflows").mkdir(parents=True)
     (root / ".github" / "workflows" / f"ci.{yaml_suffix}").write_text(workflow)
     if paths is not None:
-        for d in ("check", "crates", "deploy"):
-            (root / d).mkdir()
-        (root / "Cargo.toml").write_text("")
-        (root / "check" / "ci_deploy_paths.txt").write_text(paths)
+        (root / "check").mkdir()
+        (root / "check" / "ci_classes.toml").write_text(paths)
     if composite is not None:
         (root / ".github" / "actions" / "tools").mkdir(parents=True)
         (root / ".github" / "actions" / "tools" / "action.yml").write_text(composite)
@@ -406,28 +476,28 @@ def main():
             if r.returncode == 0:
                 fails += 1
                 print(f"FAIL {what} is taken")
-        gated = run_tree(GATED, None, "yml", tmp, PATHS)
+        gated = run_tree(GATED, None, "yml", tmp, TABLE)
         if gated.returncode != 0:
             fails += 1
-            print(f"FAIL a gated pull request workflow with its path list is refused: {gated.stdout}{gated.stderr}")
+            print(f"FAIL a gated pull request workflow with its class table is refused: {gated.stdout}{gated.stderr}")
         for what, text in GATED_PLANTS.items():
-            r = run_tree(text, None, "yml", tmp, PATHS)
+            r = run_tree(text, None, "yml", tmp, TABLE)
             if r.returncode == 0:
                 fails += 1
                 print(f"FAIL {what} is taken")
-        for what, paths in PATH_PLANTS.items():
-            r = run_tree(GATED, None, "yml", tmp, paths)
+        for what, table in TABLE_PLANTS.items():
+            r = run_tree(GATED, None, "yml", tmp, table)
             if r.returncode == 0:
                 fails += 1
                 print(f"FAIL {what} is taken")
         r = run_tree(GATED, None, "yml", tmp)
         if r.returncode == 0:
             fails += 1
-            print("FAIL a gated workflow with no path list is taken")
+            print("FAIL a gated workflow with no class table is taken")
     if fails:
         sys.exit(f"{fails} failed")
-    total = len(PLANTS) + len(SCHEDULED_PLANTS) + len(COMPOSITE_PLANTS) + len(GATED_PLANTS) + len(PATH_PLANTS) + 2
-    print(f"PASS: the CI job check refuses {total} planted workflows, path lists and actions and passes two fleet trees, {len(GOOD_VARIANTS)} workflows that name only dynamic ports and slot paths, a gated pull request tree and two scheduled DL380 workflows, one per filing command")
+    total = len(PLANTS) + len(SCHEDULED_PLANTS) + len(COMPOSITE_PLANTS) + len(GATED_PLANTS) + len(TABLE_PLANTS) + 2
+    print(f"PASS: the CI job check refuses {total} planted workflows, class tables and actions and passes two fleet trees, {len(GOOD_VARIANTS)} workflows that name only dynamic ports and slot paths, a gated pull request tree with its nightly FULL schedule and class table, and two scheduled DL380 workflows, one per filing command")
 
 
 if __name__ == "__main__":

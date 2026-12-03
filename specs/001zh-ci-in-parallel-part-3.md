@@ -1,0 +1,143 @@
+# Plan 1zh part 3: a pull request runs only what its change can break
+
+Status: plan, 2026-12-03. Class B (CI tooling). It replaces part 2's single path decision
+(`check/ci_deploy_paths.txt`, removed) with change classes. Owner, 2026-12-03: "what you have in
+CICD is overkill, and killing velocity".
+
+## 1. Why, in numbers
+
+Runs 47012989357 (PR) and 47012948062 (push), `gh api repos/rahulgurjar1983/fbx-exchange/actions/runs/<id>/jobs`,
+step `completed_at − started_at`: `check` 2554 s and 2832 s, of which "spec checks" 1212 s and 1248 s
+(`check/journal_lines_selftest.py` alone 851 s, from the job log's timestamps); `deploy-offline`
+3169 s and 2863 s; `docker-smoke` 2629 s and 2434 s (browser suite 1705 s and 1739 s). Every PR ran all
+of it, then `main` ran it again. Unit tests (`--lib --bins`) take 23 s of the 792 s of test binaries.
+
+## 2. Change classes
+
+`check/ci_classes.toml` maps a path to one class by its longest listed prefix (a file or a
+directory); a path no entry names is `full`. A class is a set of jobs; a pull request runs the union
+of its changed paths' classes, from the merge base, renames as two paths.
+
+| Class | Paths (main ones) | Jobs |
+|---|---|---|
+| docs | `specs/`, `docs/`, `README.md`, `.gitignore` | none beyond `docs` |
+| page | `deploy/front/site/`, page checks (`page_contrast*`, `page_logo*`, `try_page*`, `check/page_e2e.*.compose.yaml`) | `page-main`, `page-funds` |
+| page-pilot | `deploy/front/site/index.html`, `icon.svg`, `vendor/` (the records suite's `check/pilot_front.py:41`, `:280` serves and fingerprints them) | page jobs, `deploy-records` |
+| page-stack | `check/page_e2e.py`, `check/page_e2e/`, `check/page_e2e.compose.yaml` (the identity check imports them) | page jobs, `docker-smoke` |
+| rust | crate READMEs, `crates/fbx-test-db`, `clippy.toml` | `check` |
+| api | `crates/fbx-api` except below | `check`, `docker-smoke`, `page-main`, `page-funds` |
+| fuzz | `fuzz/` | `fuzz-smoke` |
+| deploy-records / -node / -cert | each suite's own scripts | that suite's job alone |
+| pilot-node, pilot-cert, deploy | `deploy/pilot`, `deploy/pilot-cert` and `specs/001zb…`, shared pilot helpers | the suites that read them |
+| aws | `deploy/aws` | the three suites, `docker-smoke`, `page-main`, `selftests` |
+| runbook | `docs/pilot-runbook.md` (a Rust test and the records suite read it) | `check`, `deploy-records` |
+| full | `.github`, all other `check/` (the `ci_*` scripts included), `Cargo.*`, `rust-toolchain.toml`, `.cargo`, `deny.toml`, `Dockerfile`, `deploy/` other than above, `crates/` other than above (fbx-core, fbx-journal, fbx-io, fbx-server, fbx-budget, fbx-verifier, every migration, fbx-api's custody link, retention, recovery and launch terms), any unknown path | all |
+
+How the API rule was decided: the browser suite reads refusal codes from `fbx-api`, `fbx-server`,
+`fbx-core` and `fbx-journal` (`check/page_e2e.py:225-251`), so the page calls `fbx-api` and the
+others are class A anyway; any `fbx-api` change runs the browser. The page and deploy carve-outs come
+from which suite's scripts name which files (`git grep` over `check/`, `deploy/`, `crates/`, run
+2026-12-03); when two suites read a path, both run.
+
+Events: `pull_request` by paths; `push` to `main` the class `main` = `quick`; `schedule`,
+`workflow_dispatch` and any other event `full`. An empty diff or unrelated histories: `full`.
+
+## 3. Jobs
+
+`changes` and `docs` run on every event. `docs` (about 2 min) is the first result: repodocs and the
+CI tooling's own checks (`ci_jobs.py` and its selftest, `ci_changes_selftest.sh`,
+`ci_release_evidence_selftest.py`). Every other job has
+`if: ${{ !contains(fromJSON(needs.changes.outputs.skip || '[]'), '<job>') }}`; `ci-gate` passes
+alls-green `allowed-skips: join(skip, ',')`. A selected job is never in `skip`, so its failure,
+cancel or skip is red (alls-green spike, part 2 section 4); a failed `changes` leaves `skip` empty, so
+every skip is red.
+
+- `quick` (push to `main` only): rustfmt, both clippy passes, `cargo test --workspace --lib --bins`
+  with the inventory check, `timing_literals.py`. About 5 min warm.
+- `check`: as before minus "spec checks" and repodocs; keeps lints, all tests, hack, udeps, audit,
+  deny, `timing_literals.py`, the test-env checks.
+- `selftests` (new): the old "spec checks" lines that read no Rust source: the Python oracles and the
+  self-tests of check scripts, `journal_lines_selftest.py` among them. They run in `full` and `aws`.
+- `page-main`: page static checks, `page_e2e.py main-check` (main page, cache, invite), `try_page.py`.
+- `page-funds`: `page_e2e.py funds-check` (funds page and the custody driver selftest). `page_e2e.py`
+  with no argument still runs both, unchanged.
+- `docker-smoke`: image smoke, Kratos, Caddy, identity resets.
+- `deploy-records`, `deploy-node`, `deploy-cert`: part 2's `deploy-offline`, one suite each.
+
+Not split: `check` into lint and test jobs. With one runner per server a second heavy job of the same
+run takes the other slot, so the split saves at most the lint minutes (about 4) and costs a second
+warm build per server. Revisit with two slots per server.
+
+## 4. Main and the release evidence
+
+Push to `main`: `changes`, `docs`, `quick`. FULL runs nightly at 23:17 UTC and on demand
+(`gh workflow run ci.yml --ref main`), concurrency group per event, so a push never cancels it.
+
+Rule: commit T may be rolled out when T is on `main`, and the latest completed FULL run of `ci.yml`
+on `main` whose commit E is T or an ancestor of T succeeded with every FULL job green, and every path
+changed from E to T is class `docs` or `page` (the owner's class C). Otherwise dispatch FULL on T
+first. `check/ci_release_evidence.sh <sha>` answers `yes:`/`no:` with reasons (exit 0/1, 2 when the
+API cannot answer), from `gh api`; its selftest runs it on recorded answers
+(`check/fixtures/ci_release_evidence/`, recorded 2026-12-03, varied in the selftest). Wiring it into
+`deploy/aws/pilot-rollout.sh` is not in this PR.
+
+Build versus buy (2026-12-03): GitHub environments offer reviewers and wait timers; a custom
+deployment protection rule is a GitHub App and needs Enterprise for a private repository
+(docs.github.com, "Configure custom protection rules"). Path filters and changed-file actions were
+weighed in part 2 section 4; the same git-diff choice stands.
+
+## 5. Expected wall time, excluding queue
+
+From the steps in section 1, warm caches, plus about 20 s setup per job; LPT packing. Estimates, not
+measurements.
+
+| Class | Jobs (min) | 1 runner per server | 2 per server |
+|---|---|---|---|
+| docs | docs 2 | 3 | 3 |
+| page | docs 2, page-main 12, page-funds 18 | 19 | 19 |
+| rust | docs 2, check 22 | 23 | 23 |
+| api | + docker-smoke 15, page jobs | 36 | 23 |
+| fuzz | fuzz-smoke 3 | 4 | 4 |
+| one deploy suite | records 28 / node 4 / cert 21 | 29 / 5 / 22 | same |
+| aws | 3 suites, docker-smoke, page-main, selftests 20 | 53 | 29 |
+| push to main | docs 2, quick 5 | 6 | 6 |
+| full (nightly) | all, about 150 runner-min | 76 | 39 |
+
+Today every PR is "full" plus queue: 1.5 to 3 hours.
+
+## 6. What moved or was dropped
+
+Moved to FULL and `aws` only: the check-script self-tests and Python oracles (about 20 min of
+`check`). Moved to `docs`: repodocs. Not run on a PR any more unless the class selects it: offline
+deployment suites for a Rust change, the browser suite for a non-API Rust change, everything on
+`main` after a merge but `quick`. Dropped: nothing; every step still runs in FULL.
+
+## 7. Codex review, round 1, and rulings
+
+File `~/claude/fbx-next/design-review-2026-11-18/ci-risk-codex1.txt`. It found no way for `ci-gate`
+to pass a failed, cancelled or wrongly skipped selected job.
+
+1. P1, a page change skips `check/pilot_front.py` in `deploy-records`. ACCEPTED in part: the files it
+   serves by name and fingerprints (`index.html`, `icon.svg`, `vendor/`) are class `page-pilot`, which
+   also runs `deploy-records`, and the release rule does not let them follow a FULL run. REBUTTED for
+   `app.css`, `app.js` and the logos: `page-main`'s cache check serves the same files through
+   `deploy/front/Caddyfile` and checks status, `no-cache` and the `?v=<sha256>` names; the pilot's
+   Caddyfile is class `aws`.
+2. P1, the release rule is advisory. ACCEPTED as stated in section 4: wiring it into the rollout is
+   the owner's call (open question), not this PR.
+3. P2, `test_db_leftovers.sh` no longer runs after the selftests. REBUTTED: on `main` it ran right
+   after the Rust tests and before "spec checks" (`git show origin/main:.github/workflows/ci.yml`,
+   lines 94-95 and 112), as it does now in `check`; no context was lost.
+
+## 8. Verification
+
+| Check | Command | Red how |
+|---|---|---|
+| Classes and their fail-safes, examples (a)-(g), every tracked path in one class | `check/ci_changes_selftest.sh` | on `main`'s code: no `ci_classes.py` |
+| Workflow shape, gate expression, class table rules, (h) by construction | `python3 check/ci_jobs.py && python3 check/ci_jobs_selftest.py` | on `main`'s code: the new plants pass |
+| Release evidence rule | `python3 -I check/ci_release_evidence_selftest.py` | no script |
+| Live | this PR (FULL by its own rule) and two throwaway PRs (app.css; a spec) | — |
+
+Risks, stated: a reader the audit missed (a check that reads a path in a lower class) is caught only
+by the nightly FULL and the release rule; FULL runs nightly, so a red can land in `main` for up to a
+day; `quick` does not run integration tests on `main`.
