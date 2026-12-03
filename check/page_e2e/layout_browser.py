@@ -1,0 +1,728 @@
+import json
+import re
+import time
+
+import browser as b
+from playwright.sync_api import expect
+
+DESKTOP = {"width": 1280, "height": 800}
+TABLET = {"width": 820, "height": 1180}
+PHONE = {"width": 390, "height": 844}
+NARROW = {"width": 320, "height": 800}
+DROP = "**/v1/orders"
+IOC_HINT = "Takes part in the next batch result only, even if that batch holds or makes no trade; anything unfilled is then cancelled."
+PLACES = """
+(sels) => {
+  const bar = document.querySelector("body > header").getBoundingClientRect();
+  const tabs = document.getElementById("tabs");
+  const low = tabs && tabs.checkVisibility() ? tabs.getBoundingClientRect().top : innerHeight;
+  return sels.map((s) => {
+    const e = document.querySelector(s);
+    if (!e) return [s, "missing"];
+    if (!e.checkVisibility()) return [s, "hidden"];
+    const r = e.getBoundingClientRect();
+    let top = bar.bottom, bottom = low;
+    for (let n = e.parentElement; n && n !== document.body; n = n.parentElement) {
+      if (["auto", "scroll", "hidden", "clip"].includes(getComputedStyle(n).overflowY)) {
+        const c = n.getBoundingClientRect();
+        top = Math.max(top, c.top);
+        bottom = Math.min(bottom, c.bottom);
+      }
+    }
+    if (r.height === 0 || r.top < top - 0.5 || r.bottom > bottom + 0.5 || r.left < -0.5 || r.right > innerWidth + 0.5) {
+      return [s, `at x ${Math.round(r.left)}-${Math.round(r.right)}, y ${Math.round(r.top)}-${Math.round(r.bottom)}; clear area y ${Math.round(top)}-${Math.round(bottom)}`];
+    }
+    return [s, null];
+  });
+}
+"""
+FOCUSED = """
+() => {
+  const e = document.activeElement;
+  if (!e || e === document.body) return null;
+  const bar = document.querySelector("body > header");
+  const tabs = document.getElementById("tabs");
+  if (bar.contains(e) || tabs.contains(e)) return { inBar: true };
+  const r = e.getBoundingClientRect();
+  const top = bar.getBoundingClientRect().bottom;
+  const low = tabs.checkVisibility() ? tabs.getBoundingClientRect().top : innerHeight;
+  const name = e.tagName === "INPUT" || e.tagName === "SELECT" ? `${e.type} ${e.name} ${e.id}` : (e.getAttribute("aria-label") || e.textContent || e.id || "").trim().slice(0, 40);
+  return { inBar: false, what: `${e.tagName.toLowerCase()} ${name}`,
+    top: r.top, bottom: r.bottom, clearTop: top, clearBottom: low };
+}
+"""
+WORDMARK = """
+() => {
+  const mark = document.querySelector(".wordmark");
+  const head = document.querySelector("body > header").getBoundingClientRect();
+  const r = mark.getBoundingClientRect();
+  const found = [];
+  if (r.top < head.top - 0.5 || r.bottom > head.bottom + 0.5 || r.left < head.left - 0.5 || r.right > head.right + 0.5) {
+    found.push(`the wordmark at y ${Math.round(r.top)}-${Math.round(r.bottom)} leaves the header at y ${Math.round(head.top)}-${Math.round(head.bottom)}`);
+  }
+  for (const e of document.querySelectorAll("body *")) {
+    if (e.closest(".brand") || e.contains(mark) || !e.checkVisibility()) continue;
+    const o = e.getBoundingClientRect();
+    if (o.width && o.height && o.left < r.right && o.right > r.left && o.top < r.bottom && o.bottom > r.top) {
+      found.push(`${e.tagName.toLowerCase()}${e.id ? "#" + e.id : ""} overlaps the wordmark`);
+    }
+  }
+  for (let i = 1; i < 6; i += 1) {
+    for (let j = 1; j < 4; j += 1) {
+      const x = r.left + (r.width * i) / 6, y = r.top + (r.height * j) / 4;
+      const hit = document.elementFromPoint(x, y);
+      if (!hit || !hit.closest(".brand")) found.push(`at ${Math.round(x)},${Math.round(y)} the top element is ${hit ? hit.tagName.toLowerCase() + (hit.id ? "#" + hit.id : "") : "none"}`);
+    }
+  }
+  return found;
+}
+"""
+GAPS = """
+(least) => {
+  const found = [];
+  let n = 0;
+  for (const label of document.querySelectorAll("label[for]")) {
+    const field = document.getElementById(label.htmlFor);
+    if (!field || !label.checkVisibility() || !field.checkVisibility()) continue;
+    n += 1;
+    const a = label.getBoundingClientRect(), b = field.getBoundingClientRect();
+    const gap = Math.max(b.top - a.bottom, a.top - b.bottom, b.left - a.right, a.left - b.right);
+    if (gap < least - 0.5) found.push(`${label.textContent.trim().slice(0, 40)}: ${gap.toFixed(1)} px from its field`);
+  }
+  return [n, found];
+}
+"""
+CORE = ["#p-reference .ref-price", "#b-usdt_available", "#b-btc_available", "fieldset.side", "#price", "#size", ".quick",
+        "fieldset.seg:not(.side)", "#go", "#order-outcome", "#open-orders li"]
+PHONE_CORE = ["#p-reference .ref-price", "fieldset.side", "#price", "#size", ".quick", "fieldset.seg:not(.side)", "#go", "#order-outcome"]
+
+
+def link(page, view):
+    return page.get_by_role("navigation", name="Views").get_by_role("link", name=view, exact=True)
+
+
+def current(page, view):
+    expect(link(page, view)).to_have_attribute("aria-current", "page")
+
+
+def misplaced(page, sels):
+    return [f"{s} {why}" for s, why in page.evaluate(PLACES, sels) if why]
+
+
+def top(page):
+    page.evaluate("window.scrollTo(0, 0)")
+    page.wait_for_timeout(100)
+
+
+def deletes(run):
+    return [r for r in run.requests if r.method == "DELETE" and r.url == b.BASE + "/v1/orders"]
+
+
+def posts(run, start=0):
+    return [r for r in run.requests[start:] if r.method == "POST" and r.url == b.BASE + "/v1/orders"]
+
+
+def signed_out_routes(run, page):
+    page.goto("/#account")
+    b.heading(page, "Sign in")
+    if page.url != b.BASE + "/":
+        b.fail(f"AR1 signed_out_any_hash_shows_sign_in_then_trade: signed out, /#account shows Sign in but keeps {page.url}")
+    account = b.enrolled_account(page)
+    current(page, "Trade")
+    if page.url != b.BASE + "/":
+        b.fail(f"AR1 signed_out_any_hash_shows_sign_in_then_trade: after sign-in the page is at {page.url}, not Trade at /")
+    b.passed("AR1 signed_out_any_hash_shows_sign_in_then_trade: signed out, /#account shows Sign in and the hash is cleared; after sign-in the page opens Trade")
+    return account
+
+
+def views_one_step(page):
+    page.set_viewport_size(DESKTOP)
+    b.show(page, "Trade")
+    for name in ("Create key", "Change password"):
+        if page.get_by_role("button", name=name, exact=True).count():
+            b.fail(f"NV1 occasional_tasks_are_not_on_trade: {name} shows on Trade")
+    for role, name in (("region", "Funds"), ("list", "History"), ("table", "API keys")):
+        if page.get_by_role(role, name=name, exact=True).count():
+            b.fail(f"NV1 occasional_tasks_are_not_on_trade: the {role} {name} shows on Trade")
+    b.passed("NV1 occasional_tasks_are_not_on_trade: API keys, Change password, deposits and withdrawals and the full history are not on Trade at 1280x800")
+    sizes = []
+    for size, views in ((DESKTOP, (("Funds", "region", "Funds"), ("History", "heading", "History"), ("Account", "heading", "API keys"))),
+                        (PHONE, (("Orders", "heading", "Open orders"), ("History", "heading", "History"), ("Funds", "region", "Funds"),
+                                 ("Account", "heading", "API keys")))):
+        page.set_viewport_size(size)
+        for view, role, name in views:
+            b.show(page, "Trade")
+            link(page, view).click()
+            current(page, view)
+            expect(page.get_by_role(role, name=re.compile("^" + name), exact=False).first).to_be_visible()
+            if link(page, "Trade").get_attribute("aria-current") is not None:
+                b.fail(f"NV2 each_view_is_one_interaction_from_trade: Trade is still marked current on {view}")
+            link(page, "Trade").click()
+            current(page, "Trade")
+        sizes.append(f"{size['width']}x{size['height']}")
+    b.passed(f"NV2 each_view_is_one_interaction_from_trade: at {' and '.join(sizes)}, one click from Trade shows each view's heading and moves aria-current, and one click returns")
+    page.set_viewport_size(DESKTOP)
+    link(page, "History").click()
+    current(page, "History")
+    link(page, "Account").click()
+    current(page, "Account")
+    page.go_back()
+    current(page, "History")
+    page.go_back()
+    current(page, "Trade")
+    page.go_forward()
+    current(page, "History")
+    b.show(page, "Trade")
+    b.passed("NV3 back_returns_to_the_previous_view: Trade, History, Account, then Back shows History and Trade, and Forward History again")
+
+
+def phone_bar(page):
+    page.set_viewport_size(PHONE)
+    bar = page.get_by_role("navigation", name="Views")
+    expect(bar).to_have_count(1)
+    links = bar.get_by_role("link")
+    found = []
+    n = links.count()
+    if not 1 <= n <= 5:
+        found.append(f"{n} links")
+    for i in range(n):
+        box = links.nth(i).bounding_box()
+        words = links.nth(i).inner_text().strip()
+        if not words or box["height"] < b.TARGET_PX or box["width"] < b.TARGET_PX:
+            found.append(f"{words!r} {box['width']:.0f}x{box['height']:.0f}")
+    marked = bar.locator("a[aria-current=page]").count()
+    edge = page.evaluate("(() => { const r = document.getElementById('tabs').getBoundingClientRect(); return [r.bottom, innerHeight, getComputedStyle(document.getElementById('tabs')).position]; })()")
+    if marked != 1 or edge[2] != "fixed" or abs(edge[0] - edge[1]) > 0.5:
+        found.append(f"{marked} marked current; bar bottom {edge}")
+    if found:
+        b.fail(f"NV4 phone_bar_has_at_most_5_labelled_targets_44px_tall: {found}")
+    labels = [links.nth(i).inner_text().strip() for i in range(n)]
+    b.passed(f"NV4 phone_bar_has_at_most_5_labelled_targets_44px_tall: at 390x844 the fixed bottom bar holds {n} labelled links {labels}, each at least {b.TARGET_PX} px, one marked current")
+    page.set_viewport_size(DESKTOP)
+
+
+def reference_text(page):
+    m = page.request.get("/v1/markets").json()
+    whole, _, frac = m["reference"]["price"].partition(".")
+    return f"{whole}.{(frac + '00')[:2]}", m
+
+
+def buy_in_three(run, page):
+    if run.seller:
+        status, v = b.signed(run.seller, "DELETE", "/v1/orders")
+        if status != 200:
+            b.fail(f"the second account's cancel all answered {status}: {v}")
+    ref, _ = reference_text(page)
+    done = []
+    for size in (DESKTOP, TABLET, PHONE):
+        page.set_viewport_size(size)
+        b.show(page, "Trade")
+        b.settled(page)
+        page.get_by_label("Price").fill("")
+        page.get_by_label("Size").fill("")
+        top(page)
+        use = page.get_by_role("button", name=f"Use reference {ref} as my limit", exact=True)
+        expect(use).to_be_enabled()
+        before = len(run.requests)
+        scrolled = []
+        use.click()
+        scrolled.append(page.evaluate("scrollY"))
+        page.get_by_label("Size").fill("0.001")
+        scrolled.append(page.evaluate("scrollY"))
+        with page.expect_response(lambda r: r.url == b.BASE + "/v1/orders" and r.request.method == "POST"):
+            page.get_by_role("button", name="Buy BTC", exact=True).click()
+        scrolled.append(page.evaluate("scrollY"))
+        b.settled(page)
+        outcome = page.get_by_label("Order outcome", exact=True)
+        expect(outcome).to_contain_text("accepted as order")
+        order = re.search(r"accepted as order (\d+)", outcome.inner_text()).group(1)
+        scrolled.append(page.evaluate("scrollY"))
+        sent = posts(run, before)
+        if len(sent) != 1 or json.loads(sent[0].post_data or "{}").get("lots") != 10:
+            b.fail(f"IA1 buy_0001_btc_takes_at_most_4_interactions_and_0_scrolls: {len(sent)} orders sent at {size}: {[r.post_data for r in sent]}")
+        if any(scrolled):
+            b.fail(f"IA1 buy_0001_btc_takes_at_most_4_interactions_and_0_scrolls: the page scrolled to {scrolled} at {size}")
+        if size is PHONE:
+            expect(page.locator("#orders-summary")).to_contain_text("open order")
+            b.show(page, "Orders")
+        rows = page.get_by_role("list", name="Open orders").get_by_role("listitem").filter(has_text=f"order {order} ")
+        expect(rows).to_have_count(1)
+        expect(rows).to_contain_text(f"{ref} × 0.00100000 BTC")
+        done.append(f"{size['width']}x{size['height']} order {order}")
+    page.set_viewport_size(DESKTOP)
+    b.show(page, "Trade")
+    b.passed(f"IA1 buy_0001_btc_takes_at_most_4_interactions_and_0_scrolls: Use reference, type 0.001 and Buy BTC (3 interactions) placed one order each at {', '.join(done)}, with scrollY 0 after every step, each then in Open orders")
+
+
+def one_screen(page):
+    page.set_viewport_size(DESKTOP)
+    page.reload()
+    b.heading(page, "Trading")
+    b.settled(page)
+    expect(page.locator("#open-orders li").first).to_be_visible()
+    expect(page.get_by_role("status")).to_have_text("")
+    top(page)
+    found = misplaced(page, CORE)
+    height = page.evaluate("document.documentElement.scrollHeight")
+    if found or height > DESKTOP["height"]:
+        b.fail(f"OS1 trade_core_visible_at_1280x800_zero_scroll: {found}; document {height} px tall")
+    b.passed(f"OS1 trade_core_visible_at_1280x800_zero_scroll: the reference price, both available balances, the whole ticket with Buy BTC and its outcome line and the first open order are inside the viewport below the bar at scroll 0, and the document is {height} px tall")
+    page.set_viewport_size(TABLET)
+    top(page)
+    found = misplaced(page, CORE)
+    if found:
+        b.fail(f"OS2 trade_core_visible_at_820x1180_zero_scroll: {found}")
+    b.passed("OS2 trade_core_visible_at_820x1180_zero_scroll: the same set is inside the viewport at scroll 0")
+    page.set_viewport_size(PHONE)
+    top(page)
+    found = misplaced(page, PHONE_CORE)
+    height = page.evaluate("document.documentElement.scrollHeight")
+    b.place(page, "buy", "90000.00", "0.0001")
+    expect(b.status_line(page)).to_contain_text("accepted as order")
+    top(page)
+    found += [f"with a message: {f}" for f in misplaced(page, PHONE_CORE + ["#status"])]
+    told = page.evaluate("document.documentElement.scrollHeight")
+    if found or height > PHONE["height"] or told > PHONE["height"]:
+        b.fail(f"OP1 ticket_buy_and_outcome_visible_at_390x844_zero_scroll: {found}; document {height} px tall, {told} px with a message")
+    b.passed(f"OP1 ticket_buy_and_outcome_visible_at_390x844_zero_scroll: the reference price, the ticket, Buy BTC and its outcome line sit between the top bar and the bottom bar at scroll 0, also with a status message showing; the Trade view is {height} px tall, {told} px with the message, on an 844 px screen")
+    page.set_viewport_size(DESKTOP)
+
+
+def pending_across_views(run, page, opened):
+    seen = {"history": True, "dropped": []}
+
+    def drop(route):
+        if route.request.method != "POST":
+            route.continue_()
+            return
+        answer = route.fetch()
+        seen["dropped"].append(answer.json())
+        route.abort()
+
+    def history_gate(route):
+        if seen["history"]:
+            route.continue_()
+        else:
+            route.fulfill(status=200, headers={"Cache-Control": "no-store"}, json={"entries": [], "next": None})
+
+    b.settled(page)
+    start = len(run.requests)
+    page.route(b.HISTORY, history_gate)
+    page.route(DROP, drop)
+    seen["history"] = False
+    b.place(page, "buy", "91000.00", "0.0001")
+    expect(b.status_line(page)).to_contain_text("outcome unknown")
+    page.unroute(DROP)
+    order = seen["dropped"][-1]["order"]
+    link(page, "History").click()
+    current(page, "History")
+    link(page, "Account").click()
+    current(page, "Account")
+    seen["history"] = True
+    expect(b.status_line(page)).to_contain_text(f"accepted as order {order}")
+    current(page, "Account")
+    link(page, "Trade").click()
+    current(page, "Trade")
+    expect(page.get_by_label("Order outcome", exact=True)).to_contain_text(f"accepted as order {order}")
+    expect(b.open_rows(page, "91000.00")).to_have_count(1)
+    expect(b.history_items(page, f"Order accepted: order {order},")).to_have_count(1)
+    page.unroute(b.HISTORY)
+    b.show(page, "Trade")
+    sent = posts(run, start)
+    if len(sent) != 1:
+        b.fail(f"RC1 order_pending_while_changing_views_resolves_once: {len(sent)} POST /v1/orders, not one")
+    b.passed(f"RC1 order_pending_while_changing_views_resolves_once: a buy whose answer was lost, with history reads answering nothing new, was found as order {order} by the reads that kept running while the Account view was shown; its outcome shows under Buy BTC on Trade, one History entry, one POST")
+
+
+def cancel_all_asks(run, page):
+    page.set_viewport_size(DESKTOP)
+    b.show(page, "Trade")
+    b.settled(page)
+    rows = page.get_by_role("list", name="Open orders").get_by_role("listitem")
+    n = rows.count()
+    if n < 2:
+        b.fail(f"CA1 cancel_all_asks_with_its_count_and_sends_once: only {n} open orders to cancel")
+    before = len(deletes(run))
+    ask = page.get_by_role("button", name="Cancel all…", exact=True)
+    ask.click()
+    expect(page.get_by_text(f"Cancel all {n} open orders?", exact=True)).to_be_visible()
+    yes = page.get_by_role("button", name=f"Yes, cancel {n}", exact=True)
+    expect(yes).to_be_visible()
+    keep = page.get_by_role("button", name="Keep", exact=True)
+    expect(keep).to_be_focused()
+    page.wait_for_timeout(1000)
+    if len(deletes(run)) != before:
+        b.fail("CA1 cancel_all_asks_with_its_count_and_sends_once: Cancel all… sent a cancel before Yes")
+    keep.click()
+    expect(ask).to_be_visible()
+    expect(ask).to_be_focused()
+    expect(yes).to_have_count(0)
+    page.wait_for_timeout(1000)
+    expect(rows).to_have_count(n)
+    if len(deletes(run)) != before:
+        b.fail("CA1 cancel_all_asks_with_its_count_and_sends_once: Keep sent a cancel")
+    b.write(page, ask)
+    b.write(page, page.get_by_role("button", name=f"Yes, cancel {n}", exact=True))
+    expect(b.status_line(page)).to_have_text(re.compile(r"^\d+ cancelled, \d+ queued until the batch outcome$"))
+    expect(rows).to_have_count(0)
+    expect(ask).to_be_visible()
+    b.settled(page)
+    if len(deletes(run)) != before + 1:
+        b.fail(f"CA1 cancel_all_asks_with_its_count_and_sends_once: Yes sent {len(deletes(run)) - before} cancels, not one")
+    b.passed(f"CA1 cancel_all_asks_with_its_count_and_sends_once: Cancel all… asks 'Cancel all {n} open orders?' inline with focus on Keep; Keep sends nothing and keeps the {n} orders; Yes, cancel {n} sends one DELETE and empties the list")
+
+
+def lots_text(lots):
+    return f"{lots // 10_000}.{lots % 10_000:04d}"
+
+
+def most(side, q, balance, markets, ticks, cost=None):
+    if side == "sell":
+        lots = int(balance["btc_available"]) * q // 100 // 10_000
+    else:
+        budget = max(0, int(balance["usdt_available"]) - int(markets["taker_fee_micros"]))
+        lots = budget * q // 100 // ticks
+    cap = int(markets["max_lots"])
+    if cost is not None and ticks:
+        cap = min(cap, cost // ticks)
+    return min(lots, cap)
+
+
+QUICK = ((25, "25%"), (50, "50%"), (75, "75%"), (100, "Max"))
+
+
+def quick_sizes(page):
+    page.set_viewport_size(DESKTOP)
+    b.show(page, "Trade")
+    b.settled(page)
+    balance = page.request.get("/v1/balance").json()
+    markets = page.request.get("/v1/markets").json()
+    expect(page.get_by_label("USDT available")).to_have_text(b.usdt(balance["usdt_available"]))
+    expect(page.get_by_label("BTC available")).to_have_text(b.btc(balance["btc_available"]))
+    size = page.get_by_label("Size")
+    hint = page.locator("#size-hint")
+    seen = []
+    b.choose_side(page, "buy")
+    page.get_by_label("Price").fill("95000.00")
+    for q, words in QUICK:
+        page.get_by_role("button", name=words, exact=True).click()
+        want = lots_text(most("buy", q, balance, markets, 9_500_000))
+        expect(size).to_have_value(want)
+        seen.append(f"buy {words} {want}")
+    b.choose_side(page, "sell")
+    page.get_by_label("Price").fill("")
+    for q, words in QUICK:
+        page.get_by_role("button", name=words, exact=True).click()
+        want = lots_text(most("sell", q, balance, markets, None))
+        expect(size).to_have_value(want)
+        seen.append(f"sell {words} {want}")
+    b.choose_side(page, "buy")
+    for typed in ("", "120000.00", "95000.005"):
+        page.get_by_label("Price").fill(typed)
+        size.fill("0.0003")
+        page.get_by_role("button", name="25%", exact=True).click()
+        expect(hint).to_have_text("Type a price to see the most you can buy.")
+        expect(size).to_have_value("0.0003")
+    markets_switch = b.Switch(page, b.MARKETS)
+    balance_switch = b.Switch(page, "**/v1/balance")
+
+    def capped(body):
+        body["limits"]["cost"]["max"] = "50"
+
+    markets_switch.act = b.altered(capped)
+    page.get_by_label("Price").fill("100000.00")
+    expect(page.get_by_label("Available to spend")).to_have_text(re.compile(r"At 100000\.00 USDT you can buy at most 0\.0005 BTC\.$"))
+    for q, words in QUICK:
+        page.get_by_role("button", name=words, exact=True).click()
+        want = lots_text(most("buy", q, balance, markets, 10_000_000, cost=50_000_000))
+        expect(size).to_have_value(want)
+        seen.append(f"buy capped {words} {want}")
+    markets_switch.off()
+
+    def poor(body):
+        body["usdt_available"] = "1000"
+        body["btc_available"] = "0"
+
+    balance_switch.act = b.altered(poor)
+    expect(page.get_by_label("USDT available")).to_have_text("0.001000")
+    size.fill("0.0003")
+    page.get_by_role("button", name="Max", exact=True).click()
+    expect(size).to_have_value("")
+    expect(hint).to_have_text("Not enough USDT for 0.0001 BTC at this price.")
+    b.choose_side(page, "sell")
+    size.fill("0.0003")
+    page.get_by_role("button", name="50%", exact=True).click()
+    expect(size).to_have_value("")
+    expect(hint).to_have_text("Not enough BTC for 0.0001 BTC.")
+    balance_switch.off()
+    expect(page.get_by_label("USDT available")).to_have_text(b.usdt(balance["usdt_available"]))
+    b.choose_side(page, "buy")
+    page.get_by_label("Price").fill("")
+    size.fill("")
+    page.unroute(b.MARKETS)
+    page.unroute("**/v1/balance")
+    b.passed(f"QS1 quick_sizes_follow_the_integer_formula: {'; '.join(seen)}; with no price, a price over the accepted buy edge or an off-tick price a buy's 25% leaves Size alone and asks for a price; 0 lots empties Size and says not enough USDT or BTC")
+
+
+def ticket_words(page):
+    b.show(page, "Trade")
+    _, markets = reference_text(page)
+    fee = b.usdt(markets["taker_fee_micros"])
+    rule = f"Fee {fee} USDT, once, only if it fills in the batch it joins; fills in later batches are free."
+    b.choose_side(page, "buy")
+    page.get_by_label("Price").fill("95000.00")
+    page.get_by_label("Size").fill("0.0001")
+    expect(page.locator("#amount-label")).to_have_text("Pay if filled, before fees")
+    expect(page.locator("#amount")).to_have_text("at most 9.500000 USDT")
+    expect(page.locator("#fee-rule")).to_have_text(rule)
+    expect(page.get_by_role("button", name="Buy BTC", exact=True)).to_be_visible()
+    b.choose_side(page, "sell")
+    expect(page.locator("#amount-label")).to_have_text("Receive if filled, before fees")
+    expect(page.locator("#amount")).to_have_text("at least 9.500000 USDT")
+    expect(page.locator("#fee-rule")).to_have_text(rule + " A sell's fee is never more than it receives.")
+    expect(page.get_by_role("button", name="Sell BTC", exact=True)).to_be_visible()
+    strip = page.locator(".strip")
+    expect(strip).to_contain_text(f"{fee} USDT once per order, first batch only")
+    b.passed(f"FE1 fee_rule_in_full_and_before_fees_on_the_amount: 95000.00 x 0.0001 shows 'at most 9.500000 USDT' to pay or 'at least 9.500000 USDT' to receive, before fees; the fee rule names {fee} USDT once, first batch only, with the sell cap on a sell; the strip says once per order, first batch only; the button says Buy BTC or Sell BTC")
+    hint = page.locator("#tif-hint")
+    expect(hint).to_be_hidden()
+    b.choose_tif(page, "IOC")
+    expect(hint).to_be_visible()
+    expect(hint).to_have_text(IOC_HINT)
+    b.choose_tif(page, "GTC")
+    expect(hint).to_be_hidden()
+    b.choose_side(page, "buy")
+    page.get_by_label("Price").fill("")
+    page.get_by_label("Size").fill("")
+    b.passed("TF1 next_batch_only_explains_expiry: time in force is Good till cancelled or Next batch only; Next batch only shows that anything unfilled is cancelled after the next batch result, even a hold or no trade")
+
+
+def reference_and_states(page):
+    b.show(page, "Trade")
+    ref, markets = reference_text(page)
+    window_s = 3 * max(1000, int(markets["seal_interval_ms"])) / 1000
+    state = page.get_by_label("Connection", exact=True)
+    use = page.locator("#use-ref")
+    expect(state).to_contain_text("Live")
+    expect(state).to_contain_text(re.compile(r"updated \d\d:\d\d:\d\d UTC"))
+    b.passed("LV1 live_after_a_fresh_markets_read: the bar says Live, updated HH:MM:SS UTC, after markets reads answer 200 with a reference")
+    page.get_by_label("Price").fill("")
+    expect(use).to_have_text(f"Use reference {ref} as my limit")
+    use.click()
+    expect(page.get_by_label("Price")).to_have_value(ref)
+    expect(page.locator("#p-limit")).to_have_text("Your price is a limit: a buy can pay up to it, never more.")
+    b.choose_side(page, "sell")
+    expect(page.locator("#p-limit")).to_have_text("Your price is a limit: a sell can get down to it, never lower.")
+    b.choose_side(page, "buy")
+    page.get_by_label("Price").fill("")
+    b.passed(f"UR1 use_reference_fills_a_limit: 'Use reference {ref} as my limit' fills Price with {ref} in one click, and the hint calls the price a limit, not a prediction")
+    switch = b.Switch(page, b.MARKETS)
+    switch.act = b.altered(lambda body: body.update(reference=None, accepted=None))
+    expect(state).to_contain_text("No reference price")
+    expect(use).to_be_disabled()
+    expect(use).to_have_text("No reference to use")
+    b.passed("LV3 no_reference_state: a markets answer with no reference shows No reference price in the bar and disables Use reference")
+    switch.off()
+    expect(state).to_contain_text("Live")
+    held = []
+    switch.act = held.append
+    armed = time.monotonic()
+    expect(state).to_contain_text("Prices not current", timeout=b.WAIT_MS)
+    took = time.monotonic() - armed
+    expect(use).to_be_disabled()
+    expect(use).to_have_text("Reference not current")
+    switch.off()
+    for route in held:
+        route.fallback()
+    expect(state).to_contain_text("Live")
+    expect(use).to_be_enabled()
+    if took < window_s - 1.5 or took > window_s + 3:
+        b.fail(f"LV2 prices_not_current_after_W: Prices not current showed {took:.1f} s after markets reads were held, not within W = {window_s:.1f} s of the last read")
+    b.passed(f"LV2 prices_not_current_after_W: with markets reads held, Prices not current showed {took:.1f} s later (W = {window_s:.1f} s, reads every second) and Use reference was disabled; answers back, Live again")
+    UR2 = "UR2 use_reference_disabled_when_stale_or_absent"
+    b.passed(f"{UR2}: disabled with no reference and when prices are not current, enabled again when live")
+    balance = b.Switch(page, "**/v1/balance")
+    balance.act = lambda route: route.fulfill(status=503, headers={"Retry-After": "1", "Cache-Control": "no-store"},
+                                              json={"code": "resuming", "message": "catching up"})
+    expect(page.locator("#connection")).to_contain_text("temporarily unavailable")
+    expect(state).to_have_text("Unavailable")
+    expect(use).to_be_disabled()
+    for view in ("Funds", "History", "Account"):
+        b.show(page, view)
+        expect(page.locator("#connection")).to_be_visible()
+        expect(state).to_be_visible()
+    b.show(page, "Trade")
+    balance.off()
+    expect(page.locator("#connection")).to_have_text("")
+    expect(state).to_contain_text("Live")
+    page.unroute(b.MARKETS)
+    page.unroute("**/v1/balance")
+    b.passed("LV4 outage_state_uses_1zg_words: a 503 resuming shows 1zg's temporarily unavailable line and Unavailable in the bar on every view, Use reference disabled; serving again, Live")
+
+
+def focus_clear(page):
+    page.set_viewport_size(PHONE)
+    b.place(page, "buy", "90000.00", "0.0001")
+    found, count, per = [], 0, {}
+    for view in ("Trade", "Orders", "History", "Funds", "Account"):
+        b.show(page, view)
+        top(page)
+        page.locator("body").click(position={"x": 200, "y": 1})
+        seen = set()
+        for _ in range(80):
+            page.keyboard.press("Tab")
+            got = page.evaluate(FOCUSED)
+            if got is None:
+                continue
+            if got["inBar"]:
+                if seen:
+                    break
+                continue
+            key = got["what"]
+            if key in seen:
+                break
+            seen.add(key)
+            count += 1
+            per[view] = per.get(view, 0) + 1
+            if got["top"] < got["clearTop"] - 0.5 or got["bottom"] > got["clearBottom"] + 0.5:
+                found.append(f"{view}: {key} at y {got['top']:.0f}-{got['bottom']:.0f}, clear {got['clearTop']:.0f}-{got['clearBottom']:.0f}")
+    page.set_viewport_size(DESKTOP)
+    b.cancel_all(page)
+    b.show(page, "Trade")
+    if found or not per.get("Trade") or not per.get("Account"):
+        b.fail(f"OP3a focused_controls_clear_both_bars_at_390x844: {count} controls; {found}")
+    b.passed(f"OP3a focused_controls_clear_both_bars_at_390x844: Tab reached {count} controls ({per}) over Trade, Orders, History, Funds and Account, and each focused one was below the top bar and above the bottom bar")
+
+
+def reflow(page):
+    found = []
+    for size, views in ((NARROW, ("Trade", "Orders", "History", "Funds", "Account")),):
+        page.set_viewport_size(size)
+        for view in views:
+            b.show(page, view)
+            over = page.evaluate("document.documentElement.scrollWidth - innerWidth")
+            if over > 0:
+                found.append(f"{view} scrolls sideways by {over} px")
+    page.set_viewport_size(DESKTOP)
+    b.show(page, "Trade")
+    if found:
+        b.fail(f"OP4a every_view_reflows_at_320px: {found}")
+    b.passed("OP4a every_view_reflows_at_320px: Trade, Orders, History, Funds and Account have no sideways scroll at 320 px")
+
+
+def gaps(page, where, least):
+    n, found = page.evaluate(GAPS, least)
+    return n, [f"{where}: {f}" for f in found]
+
+
+def form_token(page):
+    return page.evaluate("parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--space-1')) * parseFloat(getComputedStyle(document.documentElement).fontSize)")
+
+
+def labels_clear(page):
+    least = form_token(page)
+    page.set_viewport_size(DESKTOP)
+    found, counted = [], {}
+    for scheme in ("light", "dark"):
+        page.emulate_media(color_scheme=scheme)
+        for view in ("Account", "Funds"):
+            b.show(page, view)
+            n, bad = gaps(page, f"{scheme} {view}", least)
+            counted[view] = n
+            found += bad
+        b.show(page, "Account")
+        b.write(page, page.get_by_role("button", name="Change password", exact=True))
+        b.heading(page, "Change password")
+        n, bad = gaps(page, f"{scheme} Change password", least)
+        counted["Change password"] = n
+        found += bad
+        b.write(page, page.get_by_role("button", name="Back to trading", exact=True))
+        b.heading(page, "Trading")
+    page.emulate_media(color_scheme="no-override")
+    b.show(page, "Trade")
+    if found or not counted["Account"] or not counted["Change password"]:
+        b.fail(f"FL1 labels_keep_clear_of_their_fields: {counted}; {found}")
+    b.passed(f"FL1 labels_keep_clear_of_their_fields: every visible label on Account, Funds and Change password is at least {least:.0f} px (the --space-1 form token) from its field, in light and dark; labels measured {counted}")
+    b.show(page, "Account")
+    expect(page.get_by_text("No API keys yet.", exact=False)).to_be_visible()
+    expect(page.get_by_role("table", name="API keys")).to_be_hidden()
+    b.show(page, "Trade")
+    b.passed("KE1 an_empty_key_list_says_so: with no keys the Account view says No API keys yet. instead of bare column headers")
+
+
+def wordmark_clear(page):
+    found = []
+    for size in (PHONE, NARROW):
+        page.set_viewport_size(size)
+        b.place(page, "buy", "90000.00", "0.0001")
+        expect(b.status_line(page)).to_contain_text("accepted as order")
+        found += [f"{size['width']} px Trade: {f}" for f in page.evaluate(WORDMARK)]
+        b.show(page, "Funds")
+        b.write(page, page.get_by_role("button", name="Claim faucet"))
+        expect(b.status_line(page)).not_to_have_text("")
+        found += [f"{size['width']} px Funds: {f}" for f in page.evaluate(WORDMARK)]
+    page.set_viewport_size(DESKTOP)
+    b.cancel_all(page)
+    b.settled(page)
+    if found:
+        b.fail(f"WM1 status_message_never_covers_the_wordmark: {found[:8]}")
+    b.passed("WM1 status_message_never_covers_the_wordmark: with a status message showing on Trade and Funds at 390x844 and 320 wide, the wordmark stays inside the header, no other element overlaps it, and it is the top element at 15 points across it")
+
+
+def message_cleared(page):
+    page.set_viewport_size(DESKTOP)
+    b.place(page, "buy", "90000.00", "0.0001")
+    expect(b.status_line(page)).to_contain_text("accepted as order")
+    b.settled(page)
+    b.show(page, "Account")
+    expect(b.status_line(page)).to_have_text("")
+    b.cancel_all(page)
+    expect(b.status_line(page)).to_contain_text("cancelled")
+    b.settled(page)
+    b.show(page, "History")
+    expect(b.status_line(page)).to_have_text("")
+    b.show(page, "Trade")
+    b.passed("SM1 a_status_message_is_cleared_on_view_change: 'accepted as order' from Trade is gone once Account shows, and the cancel's words once History shows")
+
+
+def fits_while_unavailable(page):
+    page.set_viewport_size(DESKTOP)
+    b.show(page, "Trade")
+    top(page)
+    balance = b.Switch(page, "**/v1/balance")
+    balance.act = lambda route: route.fulfill(status=503, headers={"Retry-After": "1", "Cache-Control": "no-store"},
+                                              json={"code": "resuming", "message": "catching up"})
+    expect(page.locator("#connection")).to_contain_text("temporarily unavailable")
+    expect(page.get_by_label("Connection", exact=True)).to_have_text("Unavailable")
+    found = misplaced(page, ["#go", "#order-outcome"])
+    scrolled = page.evaluate("scrollY")
+    balance.off()
+    page.unroute("**/v1/balance")
+    expect(page.locator("#connection")).to_have_text("")
+    if found or scrolled:
+        b.fail(f"OU1 trade_fits_1280x800_while_unavailable: {found}; scrollY {scrolled}")
+    b.passed("OU1 trade_fits_1280x800_while_unavailable: with the unavailable band showing at 1280x800 and scroll 0, Buy BTC and the outcome line under it are inside the viewport and inside their column")
+
+
+def checks(run):
+    ctx, page = run.context(viewport=DESKTOP)
+    signed_out_routes(run, page)
+    b.write(page, page.get_by_role("button", name="Claim faucet"))
+    expect(page.get_by_label("USDT available")).to_have_text("10000.000000")
+    opened = b.session(page)["opened"]
+    views_one_step(page)
+    phone_bar(page)
+    buy_in_three(run, page)
+    one_screen(page)
+    pending_across_views(run, page, opened)
+    cancel_all_asks(run, page)
+    quick_sizes(page)
+    ticket_words(page)
+    reference_and_states(page)
+    fits_while_unavailable(page)
+    message_cleared(page)
+    wordmark_clear(page)
+    labels_clear(page)
+    focus_clear(page)
+    reflow(page)
+    run.close(ctx)

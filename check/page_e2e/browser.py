@@ -511,23 +511,56 @@ def history(page, opened):
         cursor = v["next"]
 
 
+SIDES = {"buy": "Buy", "sell": "Sell"}
+TIFS = {"GTC": "Good till cancelled", "IOC": "Next batch only"}
+
+
+def show(page, view):
+    link = page.get_by_role("navigation", name="Views").get_by_role("link", name=view, exact=True)
+    hash = page.evaluate("location.hash")
+    if link.get_attribute("aria-current") != "page" or hash != ("" if view == "Trade" else f"#{view.lower()}"):
+        link.click()
+    expect(link).to_have_attribute("aria-current", "page")
+
+
+def choose_side(page, side):
+    page.get_by_role("radio", name=SIDES[side], exact=True).check()
+
+
+def choose_tif(page, tif):
+    page.get_by_role("radio", name=TIFS[tif], exact=True).check()
+
+
 def place(page, side, price_text, size_text, tif="GTC", settle=True):
-    page.get_by_label("Side").select_option(side)
+    show(page, "Trade")
+    choose_side(page, side)
     page.get_by_label("Price").fill(price_text)
     page.get_by_label("Size").fill(size_text)
-    page.get_by_label("Time in force").select_option(tif)
-    button = page.get_by_role("button", name="Place order")
+    choose_tif(page, tif)
+    button = page.get_by_role("button", name=f"{SIDES[side]} BTC", exact=True)
     if settle:
         write(page, button)
     else:
         button.click()
 
 
+def cancel_all(page, settle=True):
+    show(page, "Trade")
+    ask = page.get_by_role("button", name="Cancel all")
+    if settle:
+        write(page, ask)
+    else:
+        ask.click()
+    page.get_by_role("button", name=re.compile(r"^Yes, cancel")).click()
+
+
 def open_rows(page, text):
-    return page.get_by_role("table", name="Open orders").get_by_role("row").filter(has_text=text)
+    show(page, "Trade")
+    return page.get_by_role("list", name="Open orders").get_by_role("listitem").filter(has_text=text)
 
 
 def history_items(page, text):
+    show(page, "History")
     return page.get_by_role("list", name="History").get_by_role("listitem").filter(has_text=text)
 
 
@@ -826,6 +859,7 @@ def recovery_and_throttling(run, page, opened):
 
 
 def keys_section(run, page):
+    show(page, "Account")
     token = session(page)["csrf"]
     start = len(run.requests)
     logs = []
@@ -938,6 +972,7 @@ def keys_section(run, page):
     page.reload()
     heading(page, "Trading")
     until(page, "window.__sendHeld > 0")
+    show(page, "Account")
     page.get_by_label("Scope").select_option("read")
     write(page, page.get_by_role("button", name="Create key"))
     expect(page.get_by_label("Key secret")).to_be_visible()
@@ -955,6 +990,7 @@ def ended_session_keys(run, page):
     mine = [k["id"] for k in page.request.get("/v1/keys").json()["keys"]]
     if not mine:
         fail("the account has no keys for this step to hold")
+    show(page, "Account")
     page.evaluate("window.__holdKind('keys')")
     page.get_by_role("button", name="Refresh keys").click()
     until(page, "window.__held > 0")
@@ -971,6 +1007,7 @@ def ended_session_keys(run, page):
     page.evaluate("window.__release()")
     until(page, "window.__consumed > 0")
     page.evaluate("new Promise((done) => setTimeout(done, 0))")
+    show(page, "Account")
     for key in mine:
         if page.get_by_role("row").filter(has_text=key).count():
             fail(f"after a 401 ended one session and another account signed in, the page shows the first account's key {key}")
@@ -979,6 +1016,7 @@ def ended_session_keys(run, page):
 
 def stale_key(run, page):
     settled(page)
+    show(page, "Account")
     page.evaluate("window.__holdKind('write')")
     page.get_by_label("Scope").select_option("read")
     write(page, page.get_by_role("button", name="Create key"))
@@ -992,6 +1030,7 @@ def stale_key(run, page):
     page.evaluate("new Promise((done) => setTimeout(done, 0))")
     if page.get_by_label("Key secret").count() or page.get_by_text("this is shown once; store it now").count():
         fail("a key created by the account that signed out was shown to the next account to sign in, with its secret")
+    show(page, "Account")
     page.get_by_role("button", name="Refresh keys").click()
     expect(page.get_by_role("row").filter(has_text=re.compile(r"[0-9a-f]{32}"))).to_have_count(0)
     passed("a key creation still in flight at sign-out is dropped: the next account to sign in never sees its id or secret")
@@ -1000,8 +1039,10 @@ def stale_key(run, page):
 def double_clicks(run, page):
     settled(page)
     before = len([r for r in run.requests if r.method == "DELETE" and r.url == BASE + "/v1/orders"])
+    show(page, "Trade")
+    page.get_by_role("button", name="Cancel all").click()
     page.evaluate("window.__holdKind('write')")
-    page.get_by_role("button", name="Cancel all").dblclick()
+    page.get_by_role("button", name=re.compile(r"^Yes, cancel")).dblclick()
     expect(status_line(page)).to_contain_text("wait for your last request's answer")
     sent = len([r for r in run.requests if r.method == "DELETE" and r.url == BASE + "/v1/orders"]) - before
     page.evaluate("window.__hold = null; window.__release()")
@@ -1009,14 +1050,14 @@ def double_clicks(run, page):
     if sent != 1:
         fail(f"a double click on Cancel all sent {sent} writes while the first was unanswered, not one")
     settled(page)
-    passed("a double click on Cancel all sends one write: a write control waits for its answer")
+    passed("a double click on Cancel all's Yes sends one write: a write control waits for its answer")
 
 
 def busy_while_writing(run, page):
     settled(page)
     faucets = lambda: len([r for r in run.requests if r.method == "POST" and r.url == BASE + "/v1/faucet"])
     page.evaluate("window.__holdKind('write')")
-    write(page, page.get_by_role("button", name="Cancel all"))
+    cancel_all(page)
     until(page, "window.__held > 0")
     expect(page.locator("#app")).to_have_attribute("aria-busy", "true")
     before = faucets()
@@ -1076,6 +1117,7 @@ def next_account(page):
     page.get_by_role("button", name="Enrol").click()
     heading(page, "Trading")
     expect(history_items(page, "Account opened")).to_have_count(1)
+    show(page, "Trade")
     return email, password, secret, step
 
 
@@ -1127,6 +1169,7 @@ def password_form(page, new, again):
 
 def open_password_change(page):
     heading(page, "Trading")
+    show(page, "Account")
     write(page, page.get_by_role("button", name="Change password"))
     heading(page, "Change password")
 
@@ -1163,6 +1206,7 @@ def password_change(run):
     other_sent, other_reads = {}, []
     other.on("request", lambda r: other_sent.__setitem__(id(r), time.monotonic()))
     other.on("response", lambda r: other_reads.append((other_sent.get(id(r.request), 0.0), r.status)) if r.request.method == "GET" and "/v1/" in r.url else None)
+    show(page, "Account")
     page.get_by_label("Scope").select_option("trade")
     write(page, page.get_by_role("button", name="Create key"))
     expect(page.get_by_text("this is shown once; store it now")).to_be_visible()
@@ -1485,7 +1529,7 @@ def price_hints(run, page):
     balance = Switch(page, "**/v1/balance")
     orders = Switch(page, "**/v1/orders")
     settled(page)
-    write(page, page.get_by_role("button", name="Cancel all"))
+    cancel_all(page)
     expect(page.get_by_label("USDT reserved")).to_have_text("0.000000")
     expect(page.get_by_label("Fee reserved")).to_have_text("0.000000")
     settled(page)
@@ -1495,9 +1539,9 @@ def price_hints(run, page):
     expect(page.get_by_label("Reference", exact=True)).to_have_text(re.compile(r"^Reference price: 100000\.00 USDT, from " + UTC_TIME + r", as last published\.$"))
     passed("P1 the_order_form_shows_the_reference_price_and_its_time: the price panel shows the reference /v1/markets serves, with its time in UTC, as last published")
 
-    page.get_by_label("Side").select_option("sell")
+    choose_side(page, "sell")
     expect(accepted_line(page)).to_have_text("Lowest sell price accepted at the last published reference: 90000.00 USDT.")
-    page.get_by_label("Side").select_option("buy")
+    choose_side(page, "buy")
     expect(accepted_line(page)).to_have_text("Highest buy price accepted at the last published reference: 110000.00 USDT.")
     passed("P2 the_accepted_price_follows_the_side: a sell shows the lowest sell price accepted at the last published reference, a buy the highest buy price, from /v1/markets accepted")
 
@@ -1508,7 +1552,7 @@ def price_hints(run, page):
     btc = units(page.get_by_label("BTC available").inner_text(), 8)
     most = btc // 10_000
     most_text = f"{most // 10_000}.{most % 10_000:04d}"
-    page.get_by_label("Side").select_option("sell")
+    choose_side(page, "sell")
     page.get_by_label("Price").fill("100000.00")
     expect(page.get_by_label("Available to spend")).to_have_text(
         f"Available: {page.get_by_label('BTC available').inner_text()} BTC. At 100000.00 USDT you can sell at most {most_text} BTC.")
@@ -1524,7 +1568,7 @@ def price_hints(run, page):
     reserved = units(page.get_by_label("USDT reserved").inner_text(), 6)
     available = units(shown, 6)
     fee = int(real["taker_fee_micros"])
-    page.get_by_label("Side").select_option("buy")
+    choose_side(page, "buy")
     page.get_by_label("Price").fill("95000.00")
     lots = min((available - fee) // 9_500_000, int(real["max_lots"]))
     expect(page.get_by_label("Available to spend")).to_have_text(
@@ -1542,11 +1586,11 @@ def price_hints(run, page):
     expect(page.get_by_label("Order note", exact=True)).to_have_text("No buy can match this price now: " + BUY_EDGE + ".")
     expect(status_line(page)).to_contain_text("accepted as order")
     expect(open_rows(page, "120000.00")).to_have_count(1)
-    page.get_by_label("Side").select_option("buy")
+    choose_side(page, "buy")
     page.get_by_label("Price").fill("100000.00")
     expect(page.get_by_label("Order note", exact=True)).to_have_text("")
     passed("P6 an_order_that_cannot_fill_now_is_sent_with_a_note: a buy at 1.00 says no sell can match it and a sell at 120000.00 says no buy can match it; both are sent and accepted, as the engine accepts them")
-    write(page, page.get_by_role("button", name="Cancel all"))
+    cancel_all(page)
     expect(open_rows(page, "120000.00")).to_have_count(0)
 
     state = {"stale": True}
@@ -1587,7 +1631,7 @@ def price_hints(run, page):
         body["accepted"] = {"buy_max": "101000", "sell_min": "99000"}
 
     markets.act = altered(narrow)
-    page.get_by_label("Side").select_option("sell")
+    choose_side(page, "sell")
     expect(accepted_line(page)).to_have_text("Lowest sell price accepted at the last published reference: 99000.00 USDT.")
     before = warned(run, page, "sell", "95000.00", "0.0001",
                     "the price is too far from the reference; the lowest sell price accepted at the last published reference is 99000.00 USDT")
@@ -1598,11 +1642,11 @@ def price_hints(run, page):
     order = sent_once(run, before, "Send anyway on a stale too-narrow band")
     if (order["side"], order["price"], order["lots"]) != ("sell", 9_500_000, 1):
         fail(f"Send anyway did not send the order unchanged: {order}")
-    write(page, page.get_by_role("button", name="Cancel all"))
+    cancel_all(page)
     settled(page)
     passed("P9 send_anyway_lets_the_server_accept: with a stale too-narrow band the sell at 95000.00 warns; Send anyway sends it once, unchanged, and the server accepts it")
 
-    page.get_by_label("Side").select_option("sell")
+    choose_side(page, "sell")
     expect(accepted_line(page)).to_have_text("Lowest sell price accepted at the last published reference: 90000.00 USDT.")
     before = warned(run, page, "sell", "89999.99", "0.0001", "the price is too far from the reference; " + SELL_EDGE)
     write(page, page.get_by_role("button", name="Send anyway"))
@@ -1616,13 +1660,13 @@ def price_hints(run, page):
 
     markets.act = altered(capped)
     for side in ("buy", "sell"):
-        page.get_by_label("Side").select_option(side)
+        choose_side(page, side)
         page.get_by_label("Price").fill("100000.00")
         expect(page.get_by_label("Available to spend")).to_have_text(re.compile(r"At 100000\.00 USDT you can " + side + r" at most 0\.0005 BTC\.$"))
         warned(run, page, side, "100000.00", "0.0006",
                "the order's value (price times size) is above the market's limit; at 100000.00 USDT the most is 0.0005 BTC")
         sent_plainly(run, page, side, "100000.00", "0.0005", f"a {side} at the value limit")
-        write(page, page.get_by_role("button", name="Cancel all"))
+        cancel_all(page)
         settled(page)
     markets.off()
     passed("P11 the_most_lots_keeps_to_the_value_limit_on_both_sides: with a value limit of 50 USDT, at 100000.00 the most is 0.0005 BTC for a buy and a sell; 0.0005 BTC is sent with no warning and 0.0006 BTC warns, each side")
@@ -1631,14 +1675,14 @@ def price_hints(run, page):
         body["limits"]["price"] = {"min": "1000", "max": "200000"}
 
     markets.act = altered(ranged)
-    page.get_by_label("Side").select_option("buy")
+    choose_side(page, "buy")
     page.get_by_label("Price").fill("999.99")
     expect(page.get_by_label("Available to spend")).to_have_text(re.compile(r"999\.99 USDT is outside the market's allowed range, 1000\.00 to 200000\.00 USDT\.$"))
     warned(run, page, "buy", "999.99", "0.0001", "the price is outside the market's allowed range, 1000.00 to 200000.00 USDT")
     page.get_by_label("Price").fill("1000.00")
     expect(page.get_by_label("Available to spend")).to_have_text(re.compile(r"At 1000\.00 USDT you can buy at most "))
     sent_plainly(run, page, "buy", "1000.00", "0.0001", "a buy at the lowest allowed price")
-    write(page, page.get_by_role("button", name="Cancel all"))
+    cancel_all(page)
     settled(page)
     markets.off()
     passed("P12 a_price_outside_the_limits_warns_with_the_range: a buy at 999.99 under a 1000.00 lowest price names the range in the panel and warns with it; 1000.00 is sent with no warning")
@@ -1663,7 +1707,7 @@ def price_hints(run, page):
 
     collar = "the price is too far from the reference; " + SELL_EDGE
     before = warned(run, page, "sell", "89999.99", "0.0001", collar)
-    page.get_by_label("Time in force").select_option("IOC")
+    choose_tif(page, "IOC")
     expect(status_line(page)).not_to_have_text(re.compile(r"^not sent yet"))
     expect(page.get_by_role("button", name="Send anyway")).to_have_count(0)
     settled(page)
@@ -1679,7 +1723,7 @@ def price_hints(run, page):
     passed("P15 an_edit_to_time_in_force_clears_the_warning: choosing IOC after a warning clears it and its Send anyway and sends nothing; placed again it warns, and Send anyway sends ioc")
 
     before = warned(run, page, "sell", "89999.99", "0.0001", collar)
-    page.evaluate("document.getElementById('tif').value = 'IOC'")
+    page.evaluate("document.querySelector('input[name=\"tif\"][value=\"IOC\"]').checked = true")
     write(page, page.get_by_role("button", name="Send anyway"))
     expect(status_line(page)).to_have_text("rejected: " + collar)
     settled(page)
@@ -1892,7 +1936,7 @@ def failures(run, email, password, secret, step):
     heading(page, "Trading")
     expect(page.locator("#app")).to_have_attribute("aria-busy", "true")
     before = len(run.requests)
-    page.get_by_role("button", name="Cancel all").click()
+    cancel_all(page, settle=False)
     place(page, "buy", "100000.005", "0.0001", settle=False)
     page.evaluate("new Promise((done) => setTimeout(done, 0))")
     expect(status_line(page)).to_have_text("sign-out failed: your session may still be active")
@@ -2117,13 +2161,25 @@ def signed_out_targets(run):
     return problems
 
 
+VIEW_NAMES = ("Trade", "Funds", "History", "Account")
+
+
 def design_trading(run, page, problems):
     settled(page)
     heading(page, "Trading")
     place(page, "buy", "95000.00", "0.0001")
     row = open_rows(page, "95000.00")
     expect(row).to_have_count(1)
-    problems += sizes_and_reflow(page, "Trading")
+    for view in VIEW_NAMES:
+        show(page, view)
+        problems += sizes_and_reflow(page, f"Trading, {view} view")
+    before = page.viewport_size
+    page.set_viewport_size({"width": WIDTHS[0][0], "height": WIDTHS[0][1]})
+    show(page, "Orders")
+    problems += [p for p in sizes_and_reflow(page, "Trading, Orders view") if " at 1280 px" not in p]
+    show(page, "Trade")
+    page.set_viewport_size(before)
+    row = open_rows(page, "95000.00")
     write(page, row.get_by_role("button", name="Cancel"))
     expect(open_rows(page, "95000.00")).to_have_count(0)
     open_password_change(page)
@@ -2132,7 +2188,7 @@ def design_trading(run, page, problems):
     heading(page, "Trading")
     if problems:
         fail(f"V2 targets_are_at_least_44px: {problems}")
-    passed(f"V2 targets_are_at_least_44px: every visible button, field and select on Sign in, Sign up, Trading (with an open order's Cancel) and Change password is at least {TARGET_PX} px each way at 360 and 1280 px, and no screen scrolls sideways at 360 or 320 px")
+    passed(f"V2 targets_are_at_least_44px: every visible button, field, select and link on Sign in, Sign up, each Trading view (Trade with an open order's Cancel, Funds, History, Account, and Orders on a phone) and Change password is at least {TARGET_PX} px each way at 360 and 1280 px, and no screen scrolls sideways at 360 or 320 px")
 
 
 def wordmark(page, where):
@@ -2269,9 +2325,11 @@ class Contrast:
         self.exempt = set()
         self.links = 0
         self.count = 0
+        self.named = set()
 
     def measure(self, page, scheme, state, required=(), focus=False):
         got = page.evaluate(RENDERED, [list(required), focus])
+        self.named.update(s for s in required if s not in got["missing"])
         self.problems += [f"{scheme} {state}: {p}" for p in got["problems"]]
         self.problems += [f"{scheme} {state}: nothing matching {s} was measured" for s in got["missing"]]
         self.exempt.update(f"{state}: {e}" for e in got["exempt"])
@@ -2313,22 +2371,56 @@ def rendered_signed_out(run, c, scheme):
     run.close(ctx)
 
 
+def rendered_views(page, c, scheme):
+    place(page, "buy", "95000.00", "0.0001")
+    expect(open_rows(page, "95000.00")).to_have_count(1)
+    show(page, "Trade")
+    cancel = page.get_by_role("button", name="Cancel all")
+    cancel.click()
+    expect(page.get_by_role("button", name=re.compile(r"^Yes, cancel"))).to_be_visible()
+    c.measure(page, scheme, "Trade view with Cancel all asking", (".pill-test", ".topnav a[aria-current]", ".topnav a:not([aria-current])", "#live span",
+                                                                  ".strip dt", ".strip dd", ".market", ".ref-price", ".tag", ".what .sub",
+                                                                  "#cancel-question", "#cancel-yes", "#cancel-keep", "#recent li", "summary"))
+    page.get_by_role("button", name="Keep").click()
+    show(page, "History")
+    c.measure(page, scheme, "History view", ("h3", "#history-list li", "#history-count"))
+    show(page, "Funds")
+    c.measure(page, scheme, "Funds view", ("h3", ".balances dt", ".balances dd", "#funds-card p"))
+    show(page, "Account")
+    c.measure(page, scheme, "Account view", ("h3", "th, #keys-empty", "label", "select#scope", "input#ranges", "button[type=submit]", "button:not([type=submit])"))
+    before = page.viewport_size
+    page.set_viewport_size({"width": 390, "height": 844})
+    show(page, "Trade")
+    c.measure(page, scheme, "phone Trade view", (".tabs a", ".orders-line a", "#orders-summary", ".ref-price"))
+    show(page, "Orders")
+    c.measure(page, scheme, "phone Orders view", (".tabs a[aria-current]", ".tag", ".what .sub", "#cancel-all"))
+    show(page, "Account")
+    c.measure(page, scheme, "phone Account view", (".tabs a", "h3", "button"))
+    page.set_viewport_size(before)
+    cancel_all(page)
+    expect(open_rows(page, "95000.00")).to_have_count(0)
+    settled(page)
+
+
 def rendered_trading(run, page, c, scheme):
     page.emulate_media(color_scheme=scheme)
     settled(page)
     heading(page, "Trading")
+    rendered_views(page, c, scheme)
+    show(page, "Trade")
     say_empty = page.get_by_role("status")
-    page.get_by_label("Side").select_option("buy")
+    choose_side(page, "buy")
     page.get_by_label("Price").fill("1.00")
     page.get_by_label("Size").fill("0.0001")
     expect(page.get_by_label("Order note", exact=True)).to_contain_text("No sell can match this price now")
-    c.measure(page, scheme, "Trading with the price panel", ("h3", "th", "label", "input#price", "select#side", "#p-reference", "#p-accepted",
-                                                           "#p-spend", "#p-note", "button[type=submit]", "button:not([type=submit])"))
+    c.measure(page, scheme, "Trading with the price panel", ("h3", "label", "input#price", "fieldset.side label span", "fieldset.seg label span", "#p-reference", "#p-accepted",
+                                                           "#p-spend", "#p-note", "#p-limit", "#fee-rule", "#amount", "#amount-label", "#use-ref",
+                                                           ".quick button", "button[type=submit]", "button:not([type=submit])"))
     c.focus(page, scheme, "Trading focus", 8)
     place(page, "sell", "89999.99", "0.0001")
     expect(say_empty).to_contain_text("not sent yet: ")
     expect(page.get_by_role("button", name="Send anyway")).to_be_visible()
-    c.measure(page, scheme, "pre-send warning", ("#status", "#actions button"))
+    c.measure(page, scheme, "pre-send warning", ("#status", "#actions button", "#order-outcome"))
     write(page, page.get_by_role("button", name="Send anyway"))
     expect(say_empty).to_contain_text("rejected: ")
     c.measure(page, scheme, "refusal", ("#status",))
@@ -2370,7 +2462,7 @@ def rendered_contrast(run, page):
         rendered_signed_out(run, c, scheme)
         rendered_trading(run, page, c, scheme)
     page.emulate_media(color_scheme="no-override")
-    if page.get_by_text(re.compile("test money", re.I)).count():
+    if page.get_by_text(re.compile("test money", re.I)).count() and ".pill-test" not in c.named:
         c.problems.append("a test-money banner is on the page but no state of this check names it")
     if c.problems:
         fail(f"V4 page_text_meets_wcag_aa_as_rendered: {c.problems[:12]}")
@@ -2438,6 +2530,13 @@ def main():
             origins(run)
             browser.close()
             return
+        import layout_browser
+        if os.environ.get("FBX_PAGE_ONLY") == "layout":
+            layout_browser.checks(run)
+            origins(run)
+            no_csp_violation(run)
+            browser.close()
+            return
         ctx, page, email, password, secret, step, opened = main_flow(run)
         held = password_change(run)
         refusals(run, page)
@@ -2456,6 +2555,7 @@ def main():
         ended_session_keys(run, page)
         double_clicks(run, page)
         busy_while_writing(run, page)
+        layout_browser.checks(run)
         focus_ring(run)
         reduced_motion(run)
         design_trading(run, page, signed_out_targets(run))
