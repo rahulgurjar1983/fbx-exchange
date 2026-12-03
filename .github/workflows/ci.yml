@@ -35,7 +35,7 @@ env:
 
 jobs:
   changes:
-    runs-on: [self-hosted, dl380]
+    runs-on: [self-hosted, fbx-light]
     timeout-minutes: 10
     outputs:
       skip: ${{ steps.decide.outputs.skip }}
@@ -54,7 +54,7 @@ jobs:
         run: check/ci_changes.sh "$GITHUB_EVENT_NAME" "$BASE" "$HEAD"
 
   docs:
-    runs-on: [self-hosted, dl380]
+    runs-on: [self-hosted, fbx-light]
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
@@ -563,7 +563,7 @@ jobs:
   ci-gate:
     needs: [changes, docs, quick, check, selftests, docker-smoke, page-main, page-funds, deploy-records, deploy-node, deploy-cert, fuzz-smoke]
     if: always()
-    runs-on: [self-hosted, dl380]
+    runs-on: [self-hosted, fbx-light]
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
