@@ -19082,7 +19082,7 @@ async fn markets_says_no_outside_quote_when_the_feed_has_none() {
     feed.set(None);
     after_a_published_turn(&s).await;
     let v = markets_of(&s).await;
-    assert_eq!(v["outside"], Value::Null, "{v}");
+    assert_eq!(v.get("outside"), Some(&Value::Null), "the field is served, null: {v}");
 }
 
 #[tokio::test]
@@ -19098,9 +19098,9 @@ async fn markets_says_no_outside_quote_once_rule_3_counts_it_stale() {
     after_a_published_turn(&s).await;
     let v = markets_of(&s).await;
     assert_eq!(
-        (v["outside"].clone(), v["reference"].clone()),
-        (Value::Null, Value::Null),
-        "{v}"
+        (v.get("outside"), v.get("reference")),
+        (Some(&Value::Null), Some(&Value::Null)),
+        "both fields are served, null: {v}"
     );
 }
 
