@@ -1,6 +1,6 @@
 //! The HTTP API (spec 1 part 2, "Endpoints", "Signing a request", "Limits").
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -17,20 +17,23 @@ use fbx_core::{AccountId, Lots, OrderId, Price, Side};
 use fbx_io::SegmentStore;
 use fbx_journal::{
     Asset, Block, BroadcastResult, CustodyEvent, Generation, Identity, MAX_JSON_INT, MarketLimits,
-    OperatorKey, Position, reject_name,
+    OperatorKey, Position, UtcMicros, reject_name,
 };
-use fbx_server::{Handled, Markets, Request, Writer};
+use fbx_server::{Handled, KeyView, Markets, Request, Writer};
 use hmac::Mac;
 use ipnet::IpNet;
 use serde_json::{Value, json};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio_postgres::Client;
 
 use crate::clock::Clock;
 use crate::feed::Feed;
 use crate::keys::{Admission, KeyError, KeyState, Keys, Permissions, Scope};
+use crate::service::Lapsed;
 use crate::service::{BackupSource, Refusal, Service, ServiceConfig};
 use crate::signing::{self, Headers, SignError};
+use crate::timer_protocol::{Answer as StoreAnswer, Lapse, Reading};
+use crate::timers::{At, Change, Changed, Op, TimerError, TimerState, Timers, Who};
 use crate::unavailable::{State as Serving, Unavailable};
 
 const TICK: Duration = fbx_budget::TICK;
@@ -138,6 +141,8 @@ pub enum TrustedHop {
 pub struct Startup {
     /// The signing keys, fenced to this writer's generation.
     pub keys: Keys,
+    /// The cancel-after timers, on their own key-store connection, fenced as the keys are.
+    pub timers: Timers,
     /// The API's journal connection.
     pub journal: Client,
     /// The API's settings.
@@ -1159,6 +1164,9 @@ enum Fail {
 
 pub(crate) type Mono = Arc<dyn Fn() -> Duration + Send + Sync>;
 
+/// The service clock's trusted wall time with its health, read together.
+type Wall = Arc<dyn Fn() -> (fbx_journal::UtcMicros, crate::ClockHealth) + Send + Sync>;
+
 /// The service clock's monotonic time, as a `governor` clock, so a limiter refills on the clock
 /// the service runs on (spec 1k section 2).
 #[derive(Clone)]
@@ -1180,9 +1188,14 @@ impl governor::clock::Clock for MonoClock {
 
 type KeyManagement = crate::sign_in::Keyed<AccountId>;
 
+#[cfg(feature = "test-util")]
+type WritePause = (AccountId, oneshot::Sender<()>, oneshot::Receiver<()>);
+
 struct AppState {
     #[cfg(feature = "test-util")]
     answer_wait_for_test: Mutex<Option<Duration>>,
+    #[cfg(feature = "test-util")]
+    write_pause_for_test: Mutex<Option<WritePause>>,
     #[cfg(feature = "test-util")]
     turns: Arc<Mutex<Vec<(u64, u64)>>>,
     cause: Arc<Mutex<Option<String>>>,
@@ -1196,8 +1209,15 @@ struct AppState {
     beat: watch::Receiver<(Duration, Duration)>,
     resuming: watch::Receiver<bool>,
     mono: Mono,
+    wall: Wall,
     peers: Mutex<Buckets<IpAddr>>,
     keys: Keys,
+    timers: Timers,
+    timer_progress: watch::Sender<(Duration, u64, u64)>,
+    timer_records: watch::Sender<usize>,
+    timer_changes: Arc<tokio::sync::Semaphore>,
+    #[cfg(feature = "test-util")]
+    timer_messages: watch::Sender<bool>,
     journal: Client,
     generation: String,
     seal_interval_ms: u64,
@@ -1600,6 +1620,27 @@ enum Command {
         request: Request,
         reply: Replier,
     },
+    Timer {
+        account: AccountId,
+        arm: u64,
+        deadline: Option<(UtcMicros, Duration)>,
+        reply: oneshot::Sender<()>,
+    },
+    Adopt {
+        timers: Vec<crate::timers::Timer>,
+        reply: oneshot::Sender<()>,
+    },
+    TimerLapsed {
+        account: AccountId,
+        arm: u64,
+        at: (UtcMicros, crate::ClockHealth, Duration),
+        reply: oneshot::Sender<bool>,
+    },
+    LapseAnswer {
+        account: AccountId,
+        arm: u64,
+        answer: crate::timer_protocol::Answer,
+    },
     Read {
         account: AccountId,
         read: Read,
@@ -1975,6 +2016,7 @@ impl App {
     {
         let Startup {
             keys,
+            timers,
             journal,
             config,
             backup,
@@ -1982,50 +2024,37 @@ impl App {
         check_start(&writer, &backup, &config)?;
         let rails = writer.custody_rails();
         let current = writer.head().generation().get();
-        let first = generation_first(&journal, current).await?;
-        if first.as_deref() == Some("region_loss_recovery") {
-            keys.recover(current, &writer.keys())
-                .await
-                .map_err(|e| format!("the recovery's key sweep: {e}"))?;
-        }
-        let journal_keys = writer.keys();
-        let revocations = keys
-            .catch_up(&journal_keys)
-            .await
-            .map_err(|e| format!("key catch-up: {e}"))?;
+        let (recovery, revocations) = keys_level(&keys, &writer.keys(), &journal, current).await?;
         let generation = format!("{current:032x}");
         let (commands, rx) = mpsc::channel(config.request_queue);
         let wakes = Arc::clone(&clock);
         let ticks = Arc::clone(&clock);
         let mono: Mono = Arc::new(move || ticks.monotonic());
+        let walls = Arc::clone(&clock);
+        let wall: Wall = Arc::new(move || walls.reading());
+        let timer_clock = Arc::clone(&clock);
+        let (lapsed, lapsed_rx) = mpsc::unbounded_channel();
         let key_clock = MonoClock(Arc::clone(&mono));
         let withdrawal_clock = MonoClock(Arc::clone(&mono));
         let seal_interval_ms =
             u64::try_from(service.seal_interval.as_millis()).expect("a seal interval in range");
         let custody_lease_ms =
             u64::try_from(service.custody_lease.as_millis()).map_err(|e| e.to_string())?;
-        let mut service = Service::new(writer, clock, feed, service);
-        service
-            .restore_clears()
-            .await
-            .map_err(|e| format!("the clears inside rule 3's window: {e}"))?;
-        service.configure(backup);
-        for (id, account) in revocations {
-            service
-                .revoke_key(account, id)
-                .await
-                .map_err(|e| format!("key catch-up revocation: {e}"))?;
-        }
-        let (out, watches) = Outlets::new(&service, &mono);
+        let service = Box::new(Service::new(writer, clock, feed, service));
+        let service = before_the_loop(service, backup, &timers, recovery, revocations).await?;
+        let timer_changes = Arc::new(Semaphore::new(fbx_budget::TIMER_CHANGES_WAITING));
+        let (out, watches) = Outlets::new(&service, &mono, lapsed);
         let (stop, stop_rx) = watch::channel(false);
         let cause = Arc::clone(&out.cause);
         #[cfg(feature = "test-util")]
         let turns = Arc::clone(&out.turns);
-        tokio::spawn(run(service, wakes, rx, stop_rx, out));
+        tokio::spawn(run(*service, wakes, rx, stop_rx, out));
         let app = Self {
             state: Arc::new(AppState {
                 #[cfg(feature = "test-util")]
                 answer_wait_for_test: Mutex::new(None),
+                #[cfg(feature = "test-util")]
+                write_pause_for_test: Mutex::new(None),
                 #[cfg(feature = "test-util")]
                 turns,
                 cause,
@@ -2039,8 +2068,15 @@ impl App {
                 beat: watches.beat,
                 resuming: watches.resuming,
                 mono,
+                wall,
                 peers: Mutex::new(Buckets::default()),
                 keys,
+                timers,
+                timer_progress: watch::channel((Duration::ZERO, 0, 0)).0,
+                timer_records: watch::channel(0).0,
+                timer_changes,
+                #[cfg(feature = "test-util")]
+                timer_messages: watch::channel(true).0,
                 journal,
                 generation,
                 seal_interval_ms,
@@ -2070,6 +2106,11 @@ impl App {
         app.resume_changes()
             .await
             .map_err(|e| format!("key changes: {e}"))?;
+        tokio::spawn(record_lapses(
+            Arc::clone(&app.state),
+            timer_clock,
+            lapsed_rx,
+        ));
         Ok(app)
     }
 
@@ -2339,6 +2380,48 @@ impl App {
         }
     }
 
+    /// Pauses the next order request of `account` once it has passed every API check, before
+    /// it is sent to the writer: the first receiver is ready when it has reached the pause, and
+    /// sending on the sender lets it go on.
+    #[cfg(feature = "test-util")]
+    #[must_use]
+    pub fn pause_writes_for_test(
+        &self,
+        account: AccountId,
+    ) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (reached, reached_rx) = oneshot::channel();
+        let (resume, resume_rx) = oneshot::channel();
+        *self
+            .state
+            .write_pause_for_test
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some((account, reached, resume_rx));
+        (reached_rx, resume)
+    }
+
+    /// The timer task's progress: the monotonic time of the last service step whose reports it
+    /// has fully recorded (each record due by then tried once), the lapses it has recorded
+    /// `held`, and the cancel-alls the service has journaled for lapses. It only reads.
+    #[cfg(feature = "test-util")]
+    #[must_use]
+    pub fn timer_progress_for_test(&self) -> watch::Receiver<(Duration, u64, u64)> {
+        self.state.timer_progress.subscribe()
+    }
+
+    /// Holds, or lets go, every committed cancel-after change's message to the service, so a test
+    /// can run the service and the timer task between a store commit and its delivery.
+    #[cfg(feature = "test-util")]
+    pub fn hold_timer_messages_for_test(&self, hold: bool) {
+        self.state.timer_messages.send_replace(!hold);
+    }
+
+    /// The lapse records the timer task still holds, as of its last look. It only reads.
+    #[cfg(feature = "test-util")]
+    #[must_use]
+    pub fn timer_records_for_test(&self) -> watch::Receiver<usize> {
+        self.state.timer_records.subscribe()
+    }
+
     /// The commands waiting in the service task's queue. It only reads.
     #[cfg(feature = "test-util")]
     #[must_use]
@@ -2410,6 +2493,7 @@ impl App {
             )
             .route("/v1/orders/open", get(open_orders))
             .route("/v1/orders", post(place).delete(cancel_all))
+            .route("/v1/orders/cancel-after", post(cancel_after))
             .route(
                 "/v1/orders/{id}",
                 axum::routing::patch(modify).delete(cancel),
@@ -2437,6 +2521,10 @@ impl App {
                 .route(
                     "/v1/keys/{id}/addresses",
                     axum::routing::delete(key_addresses_clear),
+                )
+                .route(
+                    "/v1/keys/{id}/cancel-after",
+                    axum::routing::put(key_cancel_after),
                 )
         } else {
             routes
@@ -2546,6 +2634,7 @@ struct Outlets {
     band: watch::Sender<Band>,
     cause: Arc<Mutex<Option<String>>>,
     ended: watch::Sender<Option<Ended>>,
+    lapsed: mpsc::UnboundedSender<Lapsed>,
     #[cfg(feature = "test-util")]
     turns: Arc<Mutex<Vec<(u64, u64)>>>,
 }
@@ -2593,7 +2682,11 @@ fn band_of<C: Clock + 'static, F: Feed>(service: &Service<C, F>) -> Band {
 }
 
 impl Outlets {
-    fn new<C: Clock + 'static, F: Feed>(service: &Service<C, F>, mono: &Mono) -> (Self, Watches) {
+    fn new<C: Clock + 'static, F: Feed>(
+        service: &Service<C, F>,
+        mono: &Mono,
+        lapsed: mpsc::UnboundedSender<Lapsed>,
+    ) -> (Self, Watches) {
         let (acked, acknowledged) =
             watch::channel(service.writer().acknowledged().map(|c| c.position));
         let (gate, gate_rx) = watch::channel(gate_of(service));
@@ -2615,6 +2708,7 @@ impl Outlets {
             band,
             cause: Arc::new(Mutex::new(None)),
             ended,
+            lapsed,
             #[cfg(feature = "test-util")]
             turns: Arc::new(Mutex::new(Vec::new())),
         };
@@ -2704,6 +2798,339 @@ async fn walk_once<C: Clock>(
     }
 }
 
+/// A lapse the timer task has still to record in the key store: the arm whose deadline fired,
+/// the journal head at the fire (the recovery fence), its cancel-all once journaled, whether the
+/// `lapsing` record is made, and the monotonic time before which it is not tried again.
+#[derive(Debug, Clone, Copy)]
+struct Record {
+    arm: u64,
+    head: Position,
+    cancel: Option<Position>,
+    lapsed: bool,
+    retry: Duration,
+}
+
+impl Record {
+    const fn fresh(arm: u64, head: Position, cancel: Option<Position>) -> Self {
+        Self {
+            arm,
+            head,
+            cancel,
+            lapsed: false,
+            retry: Duration::ZERO,
+        }
+    }
+
+    /// Whether it has a store call to make: the `lapsing` record, or `held` once its cancel-all
+    /// is known.
+    const fn waiting(&self) -> bool {
+        !self.lapsed || self.cancel.is_some()
+    }
+}
+
+/// The timer task's state: at most one record per account, the last service step it has heard
+/// of, the last one whose records it has all tried, and its counts.
+#[derive(Debug, Default)]
+struct Records {
+    pending: BTreeMap<AccountId, Record>,
+    seen: Duration,
+    looked: Duration,
+    reconciled: Duration,
+    held: u64,
+    cancels: u64,
+}
+
+impl Records {
+    /// Takes one of the service's notes: a newer arm replaces an account's record, an older one
+    /// is dropped, and a cancel-all completes the record of its arm.
+    fn take(&mut self, note: Lapsed) {
+        match note {
+            Lapsed::Stepped { mono, cancels } => {
+                self.seen = mono;
+                self.cancels = cancels;
+            }
+            Lapsed::Fired { account, arm, head } => {
+                if self.pending.get(&account).is_none_or(|r| r.arm < arm) {
+                    self.pending.insert(account, Record::fresh(arm, head, None));
+                }
+            }
+            Lapsed::Cancelled {
+                account,
+                arm,
+                cancel,
+            } => match self.pending.get_mut(&account) {
+                Some(r) if r.arm == arm => r.cancel = Some(cancel),
+                Some(r) if r.arm > arm => {}
+                _ => {
+                    self.pending
+                        .insert(account, Record::fresh(arm, cancel, Some(cancel)));
+                }
+            },
+        }
+    }
+}
+
+/// What one key-store call made of a record.
+enum Recorded {
+    Next(Record),
+    Held,
+    Superseded,
+    Stopped,
+    Failed,
+}
+
+/// One key-store call for `record`: the compare-and-set from `armed` to `lapsing`, or the move
+/// from `lapsing` to `held` with the cancel-all's position. A lost compare-and-set (a newer
+/// change committed) supersedes the record. Answers what it made of the record and, for a
+/// compare-and-set, the store's answer the service takes (plan 1zl section 7.1, "The protocol",
+/// rule (b)).
+async fn record_one(
+    timers: &Timers,
+    account: AccountId,
+    record: Record,
+) -> (Recorded, Option<StoreAnswer>) {
+    if record.lapsed {
+        let Some(cancel) = record.cancel else {
+            return (Recorded::Next(record), None);
+        };
+        let recorded = match timers
+            .mark_held(account, record.arm.saturating_add(1), cancel, false)
+            .await
+        {
+            Ok(true) => Recorded::Held,
+            Ok(false) => Recorded::Superseded,
+            Err(TimerError::Stopped) => Recorded::Stopped,
+            Err(_) => Recorded::Failed,
+        };
+        return (recorded, None);
+    }
+    match timers.lapse_row(account, record.arm, record.head).await {
+        Ok(Lapse::Taken(_) | Lapse::Again(_)) => (
+            Recorded::Next(Record {
+                lapsed: true,
+                ..record
+            }),
+            Some(StoreAnswer::Taken),
+        ),
+        Ok(Lapse::Superseded(row)) => (Recorded::Superseded, Some(StoreAnswer::Superseded(row))),
+        Err(TimerError::Stopped) => (Recorded::Stopped, None),
+        Err(_) => (Recorded::Failed, Some(StoreAnswer::Failed)),
+    }
+}
+
+/// Sends the service every `armed` timer in the key store, for it to take those of accounts it
+/// has no entry for (a first arm whose message was lost), each step bounded by the lookup bound.
+/// A store or a service that does not answer leaves it to the next look; the timer task ends
+/// only by its own checks.
+async fn reconcile(state: &AppState) {
+    let Ok(Ok(live)) = tokio::time::timeout(state.config.lookup_bound, state.timers.live()).await
+    else {
+        return;
+    };
+    let timers: Vec<crate::timers::Timer> = live
+        .into_iter()
+        .filter(|t| t.state == TimerState::Armed)
+        .collect();
+    if timers.is_empty() {
+        return;
+    }
+    let (reply, answer) = oneshot::channel();
+    let adopted = async {
+        if state
+            .commands
+            .send(Command::Adopt { timers, reply })
+            .await
+            .is_ok()
+        {
+            let _ = answer.await;
+        }
+    };
+    let _ = tokio::time::timeout(state.config.lookup_bound, adopted).await;
+}
+
+/// The key store brought level with the journal before the service starts: after a region-loss
+/// recovery its keys are swept to the journal's, then the keys the journal revoked that the store
+/// still holds are found. Answers whether this generation began with a region-loss recovery, and
+/// the revocations still to journal.
+async fn keys_level(
+    keys: &Keys,
+    journal_keys: &[KeyView],
+    journal: &Client,
+    current: u128,
+) -> Result<(bool, Vec<([u8; 16], AccountId)>), String> {
+    let recovery =
+        generation_first(journal, current).await?.as_deref() == Some("region_loss_recovery");
+    if recovery {
+        keys.recover(current, journal_keys)
+            .await
+            .map_err(|e| format!("the recovery's key sweep: {e}"))?;
+    }
+    let revocations = keys
+        .catch_up(journal_keys)
+        .await
+        .map_err(|e| format!("key catch-up: {e}"))?;
+    Ok((recovery, revocations))
+}
+
+/// What a start does to the service before its run loop takes any request: the clears inside
+/// rule 3's window are restored and the backup source set; every cancel-after timer that is not
+/// disarmed is read from the key store into the deadline table (plan 1zl section 7.1,
+/// "Leadership"), all of them due after a region-loss recovery, inside `LOOKUP_BOUND`; and the key
+/// catch-up's revocations are journaled. A key store that cannot be read in the bound ends the
+/// start, so a silent network ends it rather than holding it while the lease runs out; a start
+/// that ends here gives the writer lease back first, so a standby takes over at once (review
+/// Q5).
+async fn before_the_loop<C: Clock + 'static, F: Feed>(
+    mut service: Box<Service<C, F>>,
+    backup: BackupSource,
+    timers: &Timers,
+    recovery: bool,
+    revocations: Vec<([u8; 16], AccountId)>,
+) -> Result<Box<Service<C, F>>, String> {
+    match Box::pin(prepared(
+        &mut service,
+        backup,
+        timers,
+        recovery,
+        revocations,
+    ))
+    .await
+    {
+        Ok(()) => Ok(service),
+        Err(e) => Err(match Box::pin(service.release()).await {
+            Ok(()) => e,
+            Err(released) => format!("{e}; the lease was not given back: {released}"),
+        }),
+    }
+}
+
+async fn prepared<C: Clock + 'static, F: Feed>(
+    service: &mut Service<C, F>,
+    backup: BackupSource,
+    timers: &Timers,
+    recovery: bool,
+    revocations: Vec<([u8; 16], AccountId)>,
+) -> Result<(), String> {
+    service
+        .restore_clears()
+        .await
+        .map_err(|e| format!("the clears inside rule 3's window: {e}"))?;
+    service.configure(backup);
+    let live = tokio::time::timeout(fbx_budget::LOOKUP_BOUND, timers.live())
+        .await
+        .map_err(|_e| "cancel-after timers at the start: no answer in the lookup bound".to_owned())?
+        .map_err(|e| format!("cancel-after timers at the start: {e}"))?;
+    service.load_timers(&live, recovery);
+    for (id, account) in revocations {
+        service
+            .revoke_key(account, id)
+            .await
+            .map_err(|e| format!("key catch-up revocation: {e}"))?;
+    }
+    Ok(())
+}
+
+/// The timer task (plan 1zl section 7.1, "The rule", item 2). The service enforces every
+/// deadline; this task only records in the key store what the service reports, for `GET`, the
+/// key list and the client's next `expect`. It makes one store call at a time, each bounded by
+/// the lookup bound; a store error tries that record again after `TIMER_RETRY`; a superseded
+/// record ends. Once per `TIMER_RETRY` of service steps it also sends the service the store's
+/// `armed` timers ([`reconcile`]), so a first arm whose message was lost is enforced. It runs
+/// beside the service loop and ends with it, or when the fence moves.
+async fn record_lapses<C: Clock + 'static>(
+    state: Arc<AppState>,
+    clock: Arc<C>,
+    mut notes: mpsc::UnboundedReceiver<Lapsed>,
+) {
+    let mut records = Records::default();
+    let mut ended = state.ended.clone();
+    loop {
+        if ended.borrow().is_some() || state.commands.is_closed() {
+            return;
+        }
+        while let Ok(note) = notes.try_recv() {
+            records.take(note);
+        }
+        let mono = clock.monotonic();
+        let due = records
+            .pending
+            .iter()
+            .find(|(_, r)| r.waiting() && r.retry <= mono)
+            .map(|(account, r)| (*account, *r));
+        if let Some((account, record)) = due {
+            let (recorded, answer) = tokio::time::timeout(
+                state.config.lookup_bound,
+                record_one(&state.timers, account, record),
+            )
+            .await
+            .unwrap_or((
+                Recorded::Failed,
+                (!record.lapsed).then_some(StoreAnswer::Failed),
+            ));
+            if let Some(answer) = answer {
+                let arm = record.arm;
+                let _ = tokio::time::timeout(
+                    state.config.lookup_bound,
+                    state.commands.send(Command::LapseAnswer {
+                        account,
+                        arm,
+                        answer,
+                    }),
+                )
+                .await;
+            }
+            match recorded {
+                Recorded::Next(next) => {
+                    records.pending.insert(account, next);
+                }
+                Recorded::Held => {
+                    records.held = records.held.saturating_add(1);
+                    records.pending.remove(&account);
+                }
+                Recorded::Superseded => {
+                    records.pending.remove(&account);
+                }
+                Recorded::Failed => {
+                    let retry = clock.monotonic().saturating_add(fbx_budget::TIMER_RETRY);
+                    records.pending.insert(account, Record { retry, ..record });
+                }
+                Recorded::Stopped => return,
+            }
+            continue;
+        }
+        if records.seen >= records.reconciled {
+            let at = records.seen;
+            reconcile(&state).await;
+            records.reconciled = at.saturating_add(fbx_budget::TIMER_RETRY);
+        }
+        records.looked = records.seen;
+        state.timer_records.send_replace(records.pending.len());
+        state
+            .timer_progress
+            .send_replace((records.looked, records.held, records.cancels));
+        let next = records
+            .pending
+            .values()
+            .filter(|r| r.waiting())
+            .map(|r| r.retry)
+            .min();
+        tokio::select! {
+            biased;
+            _ = ended.changed() => {}
+            note = notes.recv() => match note {
+                Some(note) => records.take(note),
+                None => return,
+            },
+            () = async {
+                match next {
+                    Some(at) => clock.wake_at(at).await,
+                    None => std::future::pending().await,
+                }
+            } => {}
+        }
+    }
+}
+
 enum Woke {
     Stop,
     Wake,
@@ -2788,6 +3215,9 @@ async fn run<C: Clock + 'static, F: Feed>(
         }
         publish_service(&service, &out.mono, &out.beat, &out.markets);
         publish_turn(&service, &out);
+        for note in service.take_lapsed() {
+            let _ = out.lapsed.send(note);
+        }
         stopped = stopped || service.writer().is_stopped();
         if stopped {
             fail_and_gate(&mut pending, &out.gate, true);
@@ -3207,6 +3637,37 @@ async fn dispatch<C: Clock + 'static, F: Feed>(
         ),
         Command::Write { request, reply } => {
             queued_write(service, request, reply, pending, cause).await;
+        }
+        Command::Timer {
+            account,
+            arm,
+            deadline,
+            reply,
+        } => {
+            match deadline {
+                Some((wall, mono)) => service.arm_timer(account, arm, wall, mono),
+                None => service.disarm_timer(account, arm),
+            }
+            let _ = reply.send(());
+        }
+        Command::Adopt { timers, reply } => {
+            service.adopt_timers(&timers);
+            let _ = reply.send(());
+        }
+        Command::TimerLapsed {
+            account,
+            arm,
+            at,
+            reply,
+        } => {
+            let _ = reply.send(service.timer_lapsed(account, arm, at));
+        }
+        Command::LapseAnswer {
+            account,
+            arm,
+            answer,
+        } => {
+            let _ = service.lapse_answered(account, arm, &answer).await;
         }
         Command::Read { reply, .. } if service.outage() => refuse_outage_read(reply),
         Command::Read {
@@ -4264,6 +4725,9 @@ impl Command {
                 let _ = reply.send(Err("the writer has stopped".to_owned()));
                 return;
             }
+            Self::Timer { reply, .. } | Self::Adopt { reply, .. } => return drop(reply),
+            Self::TimerLapsed { reply, .. } => return drop(reply),
+            Self::LapseAnswer { .. } => return,
             Self::CancelWithdrawal { reply, .. }
             | Self::Withdrawal { reply, .. }
             | Self::Write { reply, .. }
@@ -4692,6 +5156,7 @@ impl From<Refusal> for ApiError {
                     fbx_server::Reason::Closing => (StatusCode::CONFLICT, "rail_closing"),
                     fbx_server::Reason::Mainnet => (StatusCode::CONFLICT, "mainnet_unavailable"),
                     fbx_server::Reason::FaucetClosed => (StatusCode::CONFLICT, "faucet_closed"),
+                    fbx_server::Reason::Held => (StatusCode::CONFLICT, "held"),
                 };
                 Self::new(status, code, code)
             }
@@ -4868,6 +5333,75 @@ impl AppState {
             .await
     }
 
+    /// Gives the service `account`'s timer at `arm`: armed with its deadline on both clocks, or
+    /// disarmed with `None` (plan 1zl section 7.1, "The deadline, in the writer").
+    async fn timer(
+        &self,
+        account: AccountId,
+        arm: u64,
+        deadline: Option<(UtcMicros, Duration)>,
+    ) -> Result<(), Fail> {
+        let (reply, answer) = oneshot::channel();
+        self.commands
+            .send(Command::Timer {
+                account,
+                arm,
+                deadline,
+                reply,
+            })
+            .await
+            .map_err(|_e| Fail::Stopped)?;
+        answer.await.map_err(|_e| Fail::Stopped)
+    }
+
+    /// Asks the service whether `account`'s arm `arm` has passed at the change's reading `at`
+    /// (plan 1zl section 7.1, "The rule", item 3), judged in its serialized step.
+    async fn timer_lapsed(
+        &self,
+        account: AccountId,
+        arm: u64,
+        at: (UtcMicros, crate::ClockHealth, Duration),
+    ) -> Result<bool, Fail> {
+        let (reply, answer) = oneshot::channel();
+        self.commands
+            .send(Command::TimerLapsed {
+                account,
+                arm,
+                at,
+                reply,
+            })
+            .await
+            .map_err(|_e| Fail::Stopped)?;
+        answer.await.map_err(|_e| Fail::Stopped)
+    }
+
+    #[cfg(feature = "test-util")]
+    async fn paused_write_for_test(&self, request: &Request) {
+        let account = match *request {
+            Request::Place(Place { account, .. })
+            | Request::Modify { account, .. }
+            | Request::Cancel { account, .. }
+            | Request::CancelAll(account)
+            | Request::OpenAccount(account)
+            | Request::Faucet(account, _) => account,
+        };
+        let pause = {
+            let mut paused = self
+                .write_pause_for_test
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if paused.as_ref().is_some_and(|(held, _, _)| *held == account) {
+                paused.take()
+            } else {
+                None
+            }
+        };
+        if let Some((_, reached, resume)) = pause {
+            let _ = reached.send(());
+            let _ = resume.await;
+        }
+    }
+
     async fn write_after_open(&self, account: AccountId, request: Request) -> Result<Answer, Fail> {
         open_then(&self.commands, account, request).await
     }
@@ -4913,6 +5447,30 @@ impl AppState {
                 .map(|(account, _)| account);
         }
         self.signed(method, uri, headers, body, peer, need).await
+    }
+
+    /// As [`AppState::auth`], naming who asked: the session, or the key that signed.
+    async fn auth_who(
+        self: &Arc<Self>,
+        method: &Method,
+        uri: &Uri,
+        headers: &HeaderMap,
+        body: &[u8],
+        peer: SocketAddr,
+        need: Scope,
+    ) -> Result<(AccountId, Who), ApiError> {
+        if let Some(sessions) = &self.config.sessions
+            && !headers.contains_key("fbx-key")
+            && headers.contains_key(header::COOKIE)
+        {
+            return self
+                .signed_in(sessions, headers, peer, need)
+                .await
+                .map(|(account, _)| (account, Who::Session));
+        }
+        self.signed_key(method, uri, headers, body, peer, need)
+            .await
+            .map(|(account, key)| (account, Who::Key(key)))
     }
 
     async fn signed_in(
@@ -5081,6 +5639,20 @@ impl AppState {
         peer: SocketAddr,
         need: Scope,
     ) -> Result<AccountId, ApiError> {
+        self.signed_key(method, uri, headers, body, peer, need)
+            .await
+            .map(|(account, _)| account)
+    }
+
+    async fn signed_key(
+        &self,
+        method: &Method,
+        uri: &Uri,
+        headers: &HeaderMap,
+        body: &[u8],
+        peer: SocketAddr,
+        need: Scope,
+    ) -> Result<(AccountId, [u8; 16]), ApiError> {
         let target = uri.path_and_query().map_or("", |p| p.as_str());
         if !signing::target_ok(target) {
             return Err(SignError::Target.into());
@@ -5173,7 +5745,7 @@ impl AppState {
             Admission::Admitted { open: true } => self.remembered(key.id, ip).await?,
             Admission::Admitted { open: false } => (),
         }
-        Ok(key.account)
+        Ok((key.account, key.id))
     }
 }
 
@@ -5773,6 +6345,8 @@ async fn write(st: &AppState, request: Result<Request, ApiError>) -> Response {
     if let Err(e) = st.gate() {
         return st.error(e);
     }
+    #[cfg(feature = "test-util")]
+    st.paused_write_for_test(&request).await;
     match st.write(request).await {
         Ok(a) => st.answer(a),
         Err(r) => st.error(r.into()),
@@ -6267,6 +6841,196 @@ async fn cancel_all(
     }
 }
 
+/// A cancel-after request's fields (plan 1zl section 7.1, "Request").
+struct TimerAsk {
+    change: Change,
+    expect: u64,
+    op: Op,
+}
+
+fn timer_form(body: &[u8], now_ms: u64) -> Result<TimerAsk, ApiError> {
+    let v = parse_json(body)?;
+    if !v.is_object() {
+        return Err(bad_body("the body is a JSON object"));
+    }
+    let expect = number(&v, "expect")?;
+    let change = match (v.get("resume"), v.get("timeout_ms")) {
+        (Some(Value::Bool(true)), None) => Change::Resume,
+        (None, Some(_)) => {
+            let n = number(&v, "timeout_ms")?;
+            let min = u64::try_from(fbx_budget::CANCEL_AFTER_MIN.as_millis()).unwrap_or(u64::MAX);
+            let max = u64::try_from(fbx_budget::CANCEL_AFTER_MAX.as_millis()).unwrap_or(0);
+            if n == 0 {
+                Change::Disarm
+            } else if (min..=max).contains(&n) {
+                Change::Arm(n)
+            } else {
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "range",
+                    format!("timeout_ms is 0 or from {min} to {max}"),
+                ));
+            }
+        }
+        _ => return Err(bad_body("the body has timeout_ms, or resume: true")),
+    };
+    let op = v.get("op").ok_or_else(|| bad_body("op is missing"))?;
+    let id = op
+        .get("id")
+        .and_then(Value::as_str)
+        .and_then(key_id)
+        .ok_or_else(|| bad_body("op.id is 32 lowercase hex digits"))?;
+    let at = number(op, "at")?;
+    let window = u64::try_from(fbx_budget::OP_WINDOW.as_millis()).unwrap_or(u64::MAX);
+    let ahead = u64::try_from(fbx_budget::SIGNED_REQUEST_WINDOW.as_millis()).unwrap_or(0);
+    if at < now_ms.saturating_sub(window) || at > now_ms.saturating_add(ahead) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "op_expired",
+            "op.at is older than the operation window or ahead of the signing window",
+        ));
+    }
+    Ok(TimerAsk {
+        change,
+        expect,
+        op: Op { id, at },
+    })
+}
+
+fn timer_error(e: &TimerError) -> ApiError {
+    let refused = |code: &'static str, message: &str, timer: &crate::timers::Timer| {
+        ApiError::new(StatusCode::CONFLICT, code, message).with("timer", timer.json())
+    };
+    match e {
+        TimerError::Stopped => ApiError::stopped(),
+        TimerError::Scope => ApiError::new(
+            StatusCode::FORBIDDEN,
+            "scope",
+            "this key lacks the cancel_after option",
+        ),
+        TimerError::Stale(timer) => refused("arm_stale", "expect is not the arm number", timer),
+        TimerError::Lapsed(timer) => refused(
+            "timer_lapsed",
+            "the timer lapsed: its cancel-all cancels the account's orders",
+            timer,
+        ),
+        TimerError::Held(timer) => refused(
+            "held",
+            "the timer lapsed and holds the account's places until a new arm or a resume",
+            timer,
+        ),
+        TimerError::NotHeld(timer) => {
+            refused("not_held", "a resume takes only a held timer", timer)
+        }
+        TimerError::OpConflict => ApiError::new(
+            StatusCode::CONFLICT,
+            "op_conflict",
+            "the operation id names another change",
+        ),
+        TimerError::Undecided(_) => ApiError::unavailable(
+            "the deadline passed by the exchange's clock and the key store has not decided the lapse yet; send the same op again",
+        ),
+        TimerError::Clock => ApiError::down(
+            Unavailable::Clock,
+            "the clock cannot be trusted, so no timer is armed or disarmed",
+        ),
+        TimerError::Other(_) => ApiError::unavailable("the key store is unavailable"),
+    }
+}
+
+async fn cancel_after(
+    State(st): Shared,
+    ConnectInfo(peer): Peer,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let (account, who) = match st
+        .auth_who(&method, &uri, &headers, &body, peer, Scope::Trade)
+        .await
+    {
+        Ok(asker) => asker,
+        Err(e) => return st.error(e),
+    };
+    let ask = match timer_form(&body, now_millis()) {
+        Ok(ask) => ask,
+        Err(e) => return st.error(e),
+    };
+    let (now, health) = (st.wall)();
+    let mono = (st.mono)();
+    if matches!(ask.change, Change::Arm(_) | Change::Disarm) && health.is_fault() {
+        return st.error(timer_error(&TimerError::Clock));
+    }
+    let Ok(waiting) = Arc::clone(&st.timer_changes).try_acquire_owned() else {
+        return st.error(ApiError::unavailable("the key store is unavailable"));
+    };
+    let committing = Arc::clone(&st);
+    let change = tokio::spawn(async move {
+        let _waiting = waiting;
+        let checked = match ask.change {
+            Change::Arm(_) | Change::Disarm => committing
+                .timer_lapsed(account, ask.expect, (now, health, mono))
+                .await
+                .map_err(ApiError::from)?,
+            Change::Resume => false,
+        };
+        #[cfg(feature = "test-util")]
+        let _ = crate::test_pause::pause_for_test("timer_commit").await;
+        let clock = Arc::clone(&committing);
+        let read = move || {
+            let (wall, health) = (clock.wall)();
+            Reading {
+                wall,
+                mono: (clock.mono)(),
+                health,
+            }
+        };
+        let (changed, judged) = committing
+            .timers
+            .change(
+                account,
+                who,
+                ask.change,
+                ask.expect,
+                ask.op,
+                At {
+                    asked: Reading {
+                        wall: now,
+                        mono,
+                        health,
+                    },
+                    checked,
+                    now: &read,
+                },
+            )
+            .await
+            .map_err(|e| timer_error(&e))?;
+        let (answer, timer) = match changed {
+            Changed::New { timer, .. } => (timer.json(), timer),
+            Changed::Repeat { answer, timer } => (answer, timer),
+        };
+        let deadline = judged.message(&timer);
+        #[cfg(feature = "test-util")]
+        {
+            let mut open = committing.timer_messages.subscribe();
+            let _ = open.wait_for(|open| *open).await;
+        }
+        if let Some(deadline) = deadline {
+            committing
+                .timer(account, timer.arm, deadline)
+                .await
+                .map_err(ApiError::from)?;
+        }
+        Ok::<Value, ApiError>(answer)
+    });
+    match tokio::time::timeout(st.config.lookup_bound, change).await {
+        Ok(Ok(Ok(answer))) => st.keys_answer(answer),
+        Ok(Ok(Err(e))) => st.error(e),
+        Ok(Err(_)) | Err(_) => st.error(ApiError::unavailable("the key store is unavailable")),
+    }
+}
+
 impl AppState {
     async fn remembered(&self, key: [u8; 16], ip: IpAddr) -> Result<(), ApiError> {
         let remembered = self
@@ -6426,6 +7190,7 @@ async fn keys_list(State(st): Shared, ConnectInfo(peer): Peer, headers: HeaderMa
                         "ranges": k.ranges.iter().map(ToString::to_string).collect::<Vec<_>>(),
                         "state": state_name(k.state),
                         "addresses": k.addresses.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                        "cancel_after": k.cancel_after,
                     })
                 })
                 .collect();
@@ -6435,13 +7200,23 @@ async fn keys_list(State(st): Shared, ConnectInfo(peer): Peer, headers: HeaderMa
     }
 }
 
-fn key_form(body: &[u8]) -> Result<(Scope, Vec<IpNet>), ApiError> {
+fn key_form(body: &[u8]) -> Result<(Scope, Vec<IpNet>, bool), ApiError> {
     let bad = |m: &str| ApiError::new(StatusCode::BAD_REQUEST, "body", m);
     let v: Value = serde_json::from_slice(body).map_err(|_e| bad("the body is not JSON"))?;
     let fields = v.as_object().ok_or_else(|| bad("a key is a JSON object"))?;
-    if fields.len() != 2 || !fields.contains_key("scope") || !fields.contains_key("ranges") {
+    let cancel_after = match fields.get("cancel_after") {
+        None => false,
+        Some(Value::Bool(on)) => *on,
+        Some(_) => return Err(bad("cancel_after is true or false")),
+    };
+    let named = if fields.contains_key("cancel_after") {
+        3
+    } else {
+        2
+    };
+    if fields.len() != named || !fields.contains_key("scope") || !fields.contains_key("ranges") {
         return Err(bad(
-            "a key names its scope and its ranges, and nothing else",
+            "a key names its scope, its ranges and, if asked, the cancel_after option, and nothing else",
         ));
     }
     let scope = match v["scope"].as_str() {
@@ -6456,7 +7231,7 @@ fn key_form(body: &[u8]) -> Result<(Scope, Vec<IpNet>), ApiError> {
         .map(|r| r.as_str().and_then(|r| r.parse::<IpNet>().ok()))
         .collect::<Option<Vec<_>>>()
         .ok_or_else(|| bad("each range is an address range, such as 203.0.113.0/24"))?;
-    Ok((scope, ranges))
+    Ok((scope, ranges, cancel_after))
 }
 
 async fn keys_make(
@@ -6487,14 +7262,15 @@ async fn keys_make_inner(
     if !st.config.make_keys {
         return production_make(&st, account, &body).await;
     }
-    let (scope, ranges) = match key_form(&body) {
+    let (scope, ranges, cancel_after) = match key_form(&body) {
         Ok(f) => f,
         Err(e) => return st.error(e),
     };
     match st
         .bounded(
             "the key store is unavailable",
-            st.keys.create_active(account, scope, &ranges),
+            st.keys
+                .create_active_with_cancel_after(account, scope, &ranges, cancel_after),
         )
         .await
     {
@@ -6505,7 +7281,9 @@ async fn keys_make_inner(
     }
 }
 
-fn production_form(body: &[u8]) -> Result<([u8; 16], Permissions, Vec<IpNet>), ApiError> {
+type ProductionForm = ([u8; 16], Permissions, Vec<IpNet>, bool);
+
+fn production_form(body: &[u8]) -> Result<ProductionForm, ApiError> {
     let bad = || {
         ApiError::new(
             StatusCode::BAD_REQUEST,
@@ -6515,7 +7293,17 @@ fn production_form(body: &[u8]) -> Result<([u8; 16], Permissions, Vec<IpNet>), A
     };
     let v: Value = serde_json::from_slice(body).map_err(|_error| bad())?;
     let fields = v.as_object().ok_or_else(bad)?;
-    if fields.len() != 4
+    let cancel_after = match fields.get("cancel_after") {
+        None => false,
+        Some(Value::Bool(on)) => *on,
+        Some(_) => return Err(bad()),
+    };
+    let size = if fields.contains_key("cancel_after") {
+        5
+    } else {
+        4
+    };
+    if fields.len() != size
         || !["operation_id", "permissions", "ip_ranges", "withdraw"]
             .iter()
             .all(|k| fields.contains_key(*k))
@@ -6544,19 +7332,24 @@ fn production_form(body: &[u8]) -> Result<([u8; 16], Permissions, Vec<IpNet>), A
         .map(|r| r.as_str().and_then(|s| s.parse().ok()))
         .collect::<Option<Vec<_>>>()
         .ok_or_else(bad)?;
-    Ok((operation, permissions, ranges))
+    Ok((operation, permissions, ranges, cancel_after))
 }
 
 async fn production_make(st: &Arc<AppState>, account: AccountId, body: &[u8]) -> Response {
-    let (operation, permissions, ranges) = match production_form(body) {
+    let (operation, permissions, ranges, cancel_after) = match production_form(body) {
         Ok(form) => form,
         Err(e) => return st.error(e),
     };
     let made = match st
         .bounded(
             "the key store is unavailable",
-            st.keys
-                .create_production(account, operation, permissions, &ranges),
+            st.keys.create_production_with_cancel_after(
+                account,
+                operation,
+                permissions,
+                &ranges,
+                cancel_after,
+            ),
         )
         .await
     {
@@ -6612,7 +7405,7 @@ fn scopes_form(body: &[u8]) -> Result<(Permissions, Vec<IpNet>), ApiError> {
     let bad = || ApiError::new(StatusCode::BAD_REQUEST, "body", "invalid key request");
     let mut form: Value = serde_json::from_slice(body).map_err(|_error| bad())?;
     let fields = form.as_object_mut().ok_or_else(bad)?;
-    if fields.contains_key("operation_id") {
+    if fields.contains_key("operation_id") || fields.contains_key("cancel_after") {
         return Err(bad());
     }
     fields.insert(
@@ -6620,7 +7413,7 @@ fn scopes_form(body: &[u8]) -> Result<(Permissions, Vec<IpNet>), ApiError> {
         json!("00000000000000000000000000000000"),
     );
     let encoded = serde_json::to_vec(&form).map_err(|_error| bad())?;
-    let (_, permissions, mut ranges) = production_form(&encoded)?;
+    let (_, permissions, mut ranges, _) = production_form(&encoded)?;
     ranges.sort_unstable_by_key(ToString::to_string);
     ranges.dedup();
     Ok((permissions, ranges))
@@ -6789,6 +7582,50 @@ async fn key_revoke(
         st.keys_answer(json!({"done": true}))
     } else {
         (StatusCode::ACCEPTED, Json(json!({"done": false}))).into_response()
+    }
+}
+
+/// `PUT /v1/keys/{id}/cancel-after`: gives or takes the key's `cancel_after` option (plan 1zl
+/// section 7.1), for the session's own key that is not revoked; giving it to a key without
+/// trade is 400 `permissions`.
+async fn key_cancel_after(
+    State(st): Shared,
+    ConnectInfo(peer): Peer,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let account = match st.page_account(&headers, peer, Scope::Trade).await {
+        Ok(account) => account,
+        Err(e) => return st.error(e),
+    };
+    if let Err(e) = st.take_key_management(account) {
+        return st.error(e);
+    }
+    let none = || ApiError::new(StatusCode::NOT_FOUND, "not_found", "no such key");
+    let Some(key) = key_id(&id) else {
+        return st.error(none());
+    };
+    let on = match serde_json::from_slice::<Value>(&body) {
+        Ok(Value::Object(fields)) if fields.len() == 1 => match fields.get("cancel_after") {
+            Some(Value::Bool(on)) => *on,
+            _ => return st.error(bad_body("the body is {\"cancel_after\": true or false}")),
+        },
+        _ => return st.error(bad_body("the body is {\"cancel_after\": true or false}")),
+    };
+    if let Err(e) = st.gate() {
+        return st.error(e);
+    }
+    match st
+        .bounded(
+            "the key store is unavailable",
+            st.keys.set_cancel_after(key, account, on),
+        )
+        .await
+    {
+        Ok(true) => st.keys_answer(json!({"id": id, "cancel_after": on})),
+        Ok(false) => st.error(none()),
+        Err(e) => st.error(e),
     }
 }
 

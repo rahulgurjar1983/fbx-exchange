@@ -49,6 +49,7 @@
     rail_closing: "a deposit and withdrawal route is closing, so orders are not taken",
     state: "the request no longer applies: the order or withdrawal has moved on",
     withdrawal: "there is no such withdrawal",
+    held: "your cancel-after timer ran out, so your orders are being cancelled unless the key store finds it was re-armed in time; once they are, arm it again or resume it to place orders",
   };
   const ORDER_REFUSED = "the exchange refused the request";
   const INVITATION = "Sign-up is by invitation, and this address cannot sign up. Check that you typed the exact address you were invited with.";
@@ -135,6 +136,7 @@
     state: "Too late: the withdrawal is already being sent.",
     withdrawal: "There is no such withdrawal.",
     faucet_closed: "The faucet is closed on this exchange; test funds come from the operator.",
+    held: "Your cancel-after timer ran out; arm it again or resume it before you trade.",
   };
   const FUNDS_REFUSED = "The exchange refused this request.";
   const BECH32 = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
@@ -1158,12 +1160,14 @@
         head("c-keys", ["API keys"]),
         form(() => once(createKey),
           el("p", {}, el("label", { for: "scope", text: "Scope" }), " ", el("select", { id: "scope", name: "scope" }, el("option", { value: "read", text: "read" }), el("option", { value: "trade", text: "trade" }))),
+          el("p", {}, el("input", { type: "checkbox", id: "cancel-after", name: "cancel-after" }), el("label", { for: "cancel-after", text: "Cancel-after timer (trade keys only)" })),
+          el("p", { class: "hint", text: "A re-arm counts only once the exchange commits it before the deadline, and an answer can take up to 2.5 seconds: re-arm well before the deadline. A late re-arm is refused, the timer lapses and your orders are cancelled." }),
           field("Address ranges (optional, comma-separated)", "ranges", "text", { autocomplete: "off" }),
           el("button", { type: "submit", text: "Create key" })),
         el("div", { id: "new-key" }),
         el("button", { type: "button", text: "Refresh keys", on: { click: () => once(() => readKeys(false)) } }),
         el("p", { class: "empty", id: "keys-empty", text: "No API keys yet. A key lets a program read or trade for this account." }),
-        el("table", { "aria-label": "API keys", id: "keys-table", hidden: "" }, el("thead", {}, el("tr", {}, ...["Key", "Scope", "State", "Ranges", "Addresses", ""].map((h) => el("th", { text: h })))), el("tbody", { id: "keys" }))),
+        el("table", { "aria-label": "API keys", id: "keys-table", hidden: "" }, el("thead", {}, el("tr", {}, ...["Key", "Scope", "State", "Ranges", "Addresses", "Cancel-after", ""].map((h) => el("th", { text: h })))), el("tbody", { id: "keys" }))),
       card("c-security", "account",
         head("c-security", ["Security"]),
         el("p", {}, el("button", { type: "button", text: "Change password", on: { click: () => once(async () => showChangePassword()) } })),
@@ -2783,6 +2787,8 @@
       const buttons = [];
       if (k.state === "suspended") buttons.push(el("button", { type: "button", text: "Confirm", on: { click: () => once(() => keyAction("POST", `/v1/keys/${k.id}/confirm`, "key confirmed")) } }));
       if (addresses.length) buttons.push(el("button", { type: "button", text: "Clear addresses", on: { click: () => once(() => keyAction("DELETE", `/v1/keys/${k.id}/addresses`, "addresses cleared")) } }));
+      const timed = k.cancel_after === true;
+      if (k.state !== "revoked" && k.scope === "trade") buttons.push(el("button", { type: "button", text: timed ? "Cancel-after off" : "Cancel-after on", on: { click: () => once(() => keyAction("PUT", `/v1/keys/${k.id}/cancel-after`, timed ? "cancel-after timer off" : "cancel-after timer on", { cancel_after: !timed })) } }));
       if (k.state !== "revoked") buttons.push(el("button", { type: "button", text: "Revoke", on: { click: () => once(() => keyAction("DELETE", `/v1/keys/${k.id}`, "key revoked")) } }));
       return el("tr", {},
         el("td", { text: k.id }),
@@ -2790,6 +2796,7 @@
         el("td", { "aria-label": "State", text: String(k.state) }),
         el("td", { text: ranges.length ? ranges.join(", ") : "any" }),
         el("td", { "aria-label": "Addresses", text: addresses.length ? addresses.join(", ") : "none" }),
+        el("td", { "aria-label": "Cancel-after", text: timed ? "on" : "off" }),
         el("td", {}, ...buttons));
     }));
   }
@@ -2799,10 +2806,12 @@
     const raw = value("ranges").trim();
     const ranges = raw ? raw.split(",").map((r) => r.trim()) : [];
     if (ranges.some((r) => !r)) return say("each address range must be written out, separated by commas");
+    const cancelAfter = document.getElementById("cancel-after")?.checked === true;
+    if (cancelAfter && scope !== "trade") return say("only a trade key can carry the cancel-after timer");
     const mine = s;
     let r;
     try {
-      r = await write("POST", "/v1/keys", { scope, ranges });
+      r = await write("POST", "/v1/keys", { scope, ranges, cancel_after: cancelAfter });
     } catch (e) {
       if (s !== mine) return;
       say("outcome unknown: revoke any key you do not recognise and create it again");
@@ -2824,11 +2833,11 @@
     return afterWriteError(r);
   }
 
-  async function keyAction(method, path, done) {
+  async function keyAction(method, path, done, body) {
     const mine = s;
     let r;
     try {
-      r = await write(method, path);
+      r = await write(method, path, body);
     } catch (e) {
       if (s !== mine) return;
       say("outcome unknown: the list shows what happened");

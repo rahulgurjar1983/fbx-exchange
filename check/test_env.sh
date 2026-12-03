@@ -75,6 +75,7 @@ command -v sed >/dev/null || { echo "sed is required" >&2; exit 1; }
 command -v flock >/dev/null || { echo "flock is required" >&2; exit 1; }
 [ -x "$minio_bin" ] || { echo "MinIO is required at $minio_bin (crates/fbx-io/README.md)" >&2; exit 1; }
 command -v sha256sum >/dev/null || { echo "sha256sum is required" >&2; exit 1; }
+command -v getconf >/dev/null || { echo "getconf is required" >&2; exit 1; }
 minio_commit=9e49d5e7a648f00e26f2246f4dc28e6b07f8c84a
 minio_sha256=ac0e948b4a1a1bbeab417ae50468a0a20d4f211f516576df7fd1042a14ef5fcb
 minio_got="$(sha256sum "$minio_bin" | cut -d ' ' -f 1)"
@@ -82,9 +83,16 @@ minio_got="$(sha256sum "$minio_bin" | cut -d ' ' -f 1)"
   || { echo "$minio_bin has sha256 $minio_got, not $minio_sha256: build MinIO commit $minio_commit with check/minio-getconfig-race.patch (crates/fbx-io/README.md)" >&2; exit 1; }
 
 stop_pg
+tests_at_once="${RUST_TEST_THREADS:-$(getconf _NPROCESSORS_ONLN)}"
+most_per_test=16
+root_per_test=2
+superuser_reserved=3
+max_connections=$((tests_at_once * (most_per_test + root_per_test) + superuser_reserved))
 docker run -d --name "$pg" --label "fbx.test-env.root=$root" --tmpfs /var/lib/postgresql/data:rw,size=1g \
   -e POSTGRES_PASSWORD=fbxtest -p 127.0.0.1::5432 postgres:17.6@sha256:00bc86618629af00d2937fdc5a5d63db3ff8450acf52f0636ec813c7f4902929 \
-  -c fsync=off -c synchronous_commit=off -c full_page_writes=off -c "log_line_prefix=%m [%p] %d %u " >/dev/null
+  -c fsync=off -c synchronous_commit=off -c full_page_writes=off -c "log_line_prefix=%m [%p] %d %u " \
+  -c "max_connections=$max_connections" -c "superuser_reserved_connections=$superuser_reserved" \
+  -c log_connections=on -c log_disconnections=on >/dev/null
 pg_port="$(docker port "$pg" 5432/tcp | sed -n 's|^127\.0\.0\.1:\([0-9]*\)$|\1|p' | head -n 1)"
 [ -n "$pg_port" ] || { echo "docker gave $pg no port on 127.0.0.1" >&2; exit 1; }
 

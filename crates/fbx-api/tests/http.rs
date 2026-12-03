@@ -16,6 +16,7 @@ use fbx_api::auth::Holdings;
 use fbx_api::http::{App, AppConfig, CsrfKeys, SessionConfig, Startup, TrustedHop};
 use fbx_api::keys::{Fence, FenceHook, FencePoint, Keys, MasterKey, Permissions, Scope};
 use fbx_api::signing::{hex, sign};
+use fbx_api::timers::Timers;
 use fbx_api::{
     BackupSource, Clock, ClockHealth, CustodyError, FixedFeed, ManualClock, Quote, Refusal,
     ServiceConfig, SystemClock,
@@ -29,7 +30,7 @@ use fbx_journal::{
     Stop, UtcMicros, walk,
 };
 use fbx_server::{Landing, Request, Writer};
-use fbx_test_db::Dropped;
+use fbx_test_db::{Dropped, advance_lease_clock};
 use rand::RngExt;
 use serde_json::{Value, json};
 use tokio_postgres::{Client, NoTls};
@@ -338,6 +339,7 @@ struct Server {
     nonce: std::sync::atomic::AtomicU64,
     http: reqwest_lite::Client,
     parts: Parts,
+    feed: Arc<FixedFeed>,
 }
 
 mod reqwest_lite {
@@ -422,6 +424,33 @@ fn config() -> AppConfig {
     }
 }
 
+/// The test services' seal interval.
+const SEAL_INTERVAL: Duration = Duration::from_hours(1);
+
+/// A manual clock half a seal interval past a seal time, so no seal falls inside a test however
+/// long it runs and whenever it starts, and every run starts at the same phase.
+fn timer_clock() -> Arc<ManualClock> {
+    let every = u64::try_from(SEAL_INTERVAL.as_micros()).expect("micros");
+    let next = (now_micros().get() / every + 1) * every;
+    Arc::new(ManualClock::new(UtcMicros::new(next + every / 2), HEALTHY))
+}
+
+/// Serves on `clock` with the writer started at the clock's time, so a restart's next seal is
+/// the one after the clock's now.
+async fn serve_from<C: Clock + Send + Sync + 'static>(
+    p: Parts,
+    clock: Arc<C>,
+    config: AppConfig,
+) -> Server {
+    let db = JournalDb::connect(&p.journal_url, "http", p.lease)
+        .await
+        .expect("the lease is free");
+    let writer = Writer::start(db, p.store.clone(), G1, clock.now(), TEST_CLOCK_ERROR_NS)
+        .await
+        .expect("start");
+    Box::pin(serve_writer(p, clock, config, writer)).await
+}
+
 async fn serve_on<C: Clock + Send + Sync + 'static>(p: Parts, clock: Arc<C>) -> Server {
     serve_with(p, clock, config()).await
 }
@@ -461,6 +490,20 @@ async fn fenced_keys(p: &Parts, generation: u128) -> Keys {
     keys
 }
 
+/// The App's cancel-after timers on their own key-store connection, fenced as its keys are.
+async fn fenced_timers(p: &Parts, generation: u128) -> Timers {
+    let epoch: i64 = connect(&p.journal_admin)
+        .await
+        .query_one("SELECT epoch FROM lease WHERE id = 1", &[])
+        .await
+        .expect("the lease")
+        .get(0);
+    Timers::with_fence(
+        connect(&p.identity_admin).await,
+        Fence { generation, epoch },
+    )
+}
+
 /// Serves `writer` with no position source on a test journal, and with a verifier's on a
 /// mainnet journal, the only source its start takes (spec 1o section 1).
 async fn serve_writer<C: Clock + Send + Sync + 'static>(
@@ -491,7 +534,7 @@ async fn serve_writer_with<C: Clock + Send + Sync + 'static>(
         writer,
         backup,
         ServiceConfig {
-            seal_interval: Duration::from_hours(1),
+            seal_interval: SEAL_INTERVAL,
             custody_lease: fbx_budget::CUSTODY_LEASE,
         },
     ))
@@ -534,10 +577,11 @@ async fn serve_writer_with_feed<C: Clock + Send + Sync + 'static>(
     let app = App::start(
         writer,
         clock,
-        feed,
+        Arc::clone(&feed),
         service,
         Startup {
             keys: fenced_keys(&p, fence_generation).await,
+            timers: fenced_timers(&p, fence_generation).await,
             journal: connect(&p.api_journal_url).await,
             config,
             backup,
@@ -566,6 +610,7 @@ async fn serve_writer_with_feed<C: Clock + Send + Sync + 'static>(
         nonce: std::sync::atomic::AtomicU64::new(1),
         http: reqwest_lite::Client::new(),
         parts: p,
+        feed,
     }
 }
 
@@ -1877,6 +1922,7 @@ async fn markets_states_the_acknowledged_position_before_the_first_step() {
                 connect(&p.identity_admin).await,
                 MasterKey::from_bytes([9; 32]),
             ),
+            timers: Timers::new(connect(&p.identity_admin).await),
             journal: connect(&p.journal_url).await,
             config: config(),
             backup: BackupSource::None,
@@ -16820,6 +16866,7 @@ async fn start_with_backup(p: &Parts, writer: Writer, backup: BackupSource) -> R
         },
         Startup {
             keys: fenced_keys(p, generation).await,
+            timers: fenced_timers(p, generation).await,
             journal: connect(&p.api_journal_url).await,
             config: config(),
             backup,
@@ -18029,6 +18076,7 @@ async fn a_request_queue_of_zero_is_refused_at_start() {
         },
         Startup {
             keys: fenced_keys(&p, generation).await,
+            timers: fenced_timers(&p, generation).await,
             journal: connect(&p.api_journal_url).await,
             config: AppConfig {
                 request_queue: 0,
@@ -19624,4 +19672,2572 @@ async fn every_markets_answer_is_no_store_without_credentials() {
     })
     .await;
     assert_eq!(refused["cache"], json!(["no-store"]), "{refused}");
+}
+
+const CANCEL_AFTER: &str = "/v1/orders/cancel-after";
+
+fn timer_op(id: u128, at: u64) -> Value {
+    json!({"id": format!("{id:032x}"), "at": at})
+}
+
+fn arm_body(timeout_ms: u64, expect: u64, op: u128) -> Value {
+    json!({"timeout_ms": timeout_ms, "expect": expect, "op": timer_op(op, now_millis())})
+}
+
+fn resume_body(expect: u64, op: u128) -> Value {
+    json!({"resume": true, "expect": expect, "op": timer_op(op, now_millis())})
+}
+
+async fn timer_key(s: &Server, account: AccountId) -> Key {
+    let key = trader(s, account).await;
+    assert!(
+        s.keys
+            .set_cancel_after(key.id, account, true)
+            .await
+            .expect("the option is set"),
+        "a trade key takes the cancel_after option"
+    );
+    key
+}
+
+fn millis_of(v: &Value) -> u64 {
+    v.as_u64()
+        .unwrap_or_else(|| panic!("a number of milliseconds, not {v}"))
+}
+
+#[tokio::test]
+async fn cancel_after_arms_rearms_and_disarms_with_a_rising_arm_number() {
+    let s = server().await;
+    let key = timer_key(&s, A).await;
+    let before = now_millis();
+    let (status, v) = s
+        .call(&key, "POST", CANCEL_AFTER, arm_body(30_000, 0, 1))
+        .await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["arm"], 1, "{v}");
+    assert_eq!(v["state"], "armed", "{v}");
+    assert_eq!(v["timeout_ms"], 30_000, "{v}");
+    let deadline = millis_of(&v["deadline"]);
+    assert!(
+        deadline >= before.saturating_add(30_000)
+            && deadline <= now_millis().saturating_add(30_000),
+        "the deadline is the arm's wall time plus the timeout: {v}"
+    );
+    assert_eq!(v["generation"], s.generation, "{v}");
+    let (status, v) = s
+        .call(&key, "POST", CANCEL_AFTER, arm_body(10_000, 1, 2))
+        .await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(
+        (v["arm"].clone(), v["state"].clone()),
+        (json!(2), json!("armed"))
+    );
+    assert_eq!(v["timeout_ms"], 10_000, "{v}");
+    let (status, v) = s.call(&key, "POST", CANCEL_AFTER, arm_body(0, 2, 3)).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["arm"], 3, "{v}");
+    assert_eq!(v["state"], "disarmed", "{v}");
+    assert_eq!(
+        v["deadline"],
+        Value::Null,
+        "a disarmed timer has no deadline: {v}"
+    );
+}
+
+#[tokio::test]
+async fn a_cancel_after_with_a_stale_arm_number_is_refused_arm_stale_with_the_row() {
+    let s = server().await;
+    let key = timer_key(&s, A).await;
+    let (status, v) = s
+        .call(&key, "POST", CANCEL_AFTER, arm_body(30_000, 0, 1))
+        .await;
+    assert_eq!(status, 200, "{v}");
+    for (expect, op) in [(0, 2), (5, 3)] {
+        let (status, v) = s
+            .call(&key, "POST", CANCEL_AFTER, arm_body(20_000, expect, op))
+            .await;
+        assert_eq!(status, 409, "{v}");
+        assert_eq!(v["code"], "arm_stale", "{v}");
+        assert_eq!(
+            v["timer"]["arm"], 1,
+            "the answer carries the row as it is: {v}"
+        );
+        assert_eq!(v["timer"]["state"], "armed", "{v}");
+        assert_eq!(v["timer"]["timeout_ms"], 30_000, "nothing changed: {v}");
+    }
+    let (status, v) = s.call(&key, "POST", CANCEL_AFTER, arm_body(0, 0, 4)).await;
+    assert_eq!(
+        (status, v["code"].clone()),
+        (409, json!("arm_stale")),
+        "{v}"
+    );
+}
+
+#[tokio::test]
+async fn a_repeated_cancel_after_op_returns_its_first_answer_and_another_body_conflicts() {
+    let s = server().await;
+    let key = timer_key(&s, A).await;
+    let first = arm_body(30_000, 0, 7);
+    let (status, answer) = s.call(&key, "POST", CANCEL_AFTER, first.clone()).await;
+    assert_eq!(status, 200, "{answer}");
+    let (status, again) = s.call(&key, "POST", CANCEL_AFTER, first.clone()).await;
+    assert_eq!(status, 200, "{again}");
+    for field in ["arm", "state", "deadline", "timeout_ms"] {
+        assert_eq!(
+            again[field], answer[field],
+            "a repeat is the first answer: {again}"
+        );
+    }
+    let mut other = first.clone();
+    other["timeout_ms"] = json!(40_000);
+    let (status, v) = s.call(&key, "POST", CANCEL_AFTER, other).await;
+    assert_eq!(
+        (status, v["code"].clone()),
+        (409, json!("op_conflict")),
+        "{v}"
+    );
+    let (status, v) = s
+        .call(&key, "POST", CANCEL_AFTER, arm_body(20_000, 1, 8))
+        .await;
+    assert_eq!((status, v["arm"].clone()), (200, json!(2)), "{v}");
+    let (status, late) = s.call(&key, "POST", CANCEL_AFTER, first).await;
+    assert_eq!(status, 200, "{late}");
+    assert_eq!(
+        (late["arm"].clone(), late["deadline"].clone()),
+        (answer["arm"].clone(), answer["deadline"].clone()),
+        "a lost answer is read again after a later change: {late}"
+    );
+}
+
+#[tokio::test]
+async fn a_cancel_after_op_older_than_the_window_or_ahead_of_signing_is_refused_op_expired() {
+    let s = server().await;
+    let key = timer_key(&s, A).await;
+    let window = u64::try_from(fbx_budget::OP_WINDOW.as_millis()).expect("ms");
+    let ahead = u64::try_from(fbx_budget::SIGNED_REQUEST_WINDOW.as_millis()).expect("ms");
+    for at in [
+        now_millis().saturating_sub(window).saturating_sub(60_000),
+        now_millis().saturating_add(ahead).saturating_add(60_000),
+    ] {
+        let body = json!({"timeout_ms": 30_000, "expect": 0, "op": timer_op(9, at)});
+        let (status, v) = s.call(&key, "POST", CANCEL_AFTER, body).await;
+        assert_eq!(
+            (status, v["code"].clone()),
+            (400, json!("op_expired")),
+            "{v}"
+        );
+    }
+    let (status, v) = s
+        .call(&key, "POST", CANCEL_AFTER, arm_body(30_000, 0, 9))
+        .await;
+    assert_eq!(
+        (status, v["arm"].clone()),
+        (200, json!(1)),
+        "the refusals changed nothing: {v}"
+    );
+}
+
+#[tokio::test]
+async fn the_seventeenth_cancel_after_op_evicts_the_oldest() {
+    let s = server().await;
+    let key = timer_key(&s, A).await;
+    let kept = u64::try_from(fbx_budget::TIMER_OPS_KEPT).expect("a count");
+    let mut bodies = Vec::new();
+    for n in 0..=kept {
+        let body = arm_body(30_000, n, u128::from(n).saturating_add(100));
+        let (status, v) = s.call(&key, "POST", CANCEL_AFTER, body.clone()).await;
+        assert_eq!((status, v["arm"].clone()), (200, json!(n + 1)), "{v}");
+        bodies.push(body);
+    }
+    let (status, v) = s.call(&key, "POST", CANCEL_AFTER, bodies[1].clone()).await;
+    assert_eq!(
+        (status, v["arm"].clone()),
+        (200, json!(2)),
+        "the second op is still one of the last {kept}: {v}"
+    );
+    let (status, v) = s.call(&key, "POST", CANCEL_AFTER, bodies[0].clone()).await;
+    assert_eq!(
+        (status, v["code"].clone()),
+        (409, json!("arm_stale")),
+        "the oldest op was evicted, so its repeat is a new change its arm number refuses: {v}"
+    );
+}
+
+#[tokio::test]
+async fn cancel_after_bounds_are_named_and_a_timeout_outside_them_is_refused_as_range() {
+    let s = server().await;
+    let key = timer_key(&s, A).await;
+    let min = u64::try_from(fbx_budget::CANCEL_AFTER_MIN.as_millis()).expect("ms");
+    let max = u64::try_from(fbx_budget::CANCEL_AFTER_MAX.as_millis()).expect("ms");
+    assert_eq!((min, max), (5_000, 600_000), "plan 1zl section 7.1");
+    for (n, timeout) in [min - 1, max + 1].into_iter().enumerate() {
+        let op = u128::try_from(n).expect("small").saturating_add(1);
+        let (status, v) = s
+            .call(&key, "POST", CANCEL_AFTER, arm_body(timeout, 0, op))
+            .await;
+        assert_eq!(
+            (status, v["code"].clone()),
+            (400, json!("range")),
+            "{timeout}: {v}"
+        );
+    }
+    let (status, v) = s
+        .call(&key, "POST", CANCEL_AFTER, arm_body(min, 0, 3))
+        .await;
+    assert_eq!((status, v["arm"].clone()), (200, json!(1)), "{v}");
+    let (status, v) = s
+        .call(&key, "POST", CANCEL_AFTER, arm_body(max, 1, 4))
+        .await;
+    assert_eq!((status, v["arm"].clone()), (200, json!(2)), "{v}");
+}
+
+#[tokio::test]
+async fn a_key_without_the_cancel_after_option_or_a_read_key_cannot_arm_or_disarm() {
+    let s = server().await;
+    let armer = timer_key(&s, A).await;
+    let plain = s.key(A, Scope::Trade, &[]).await;
+    let read = s.key(A, Scope::Read, &[]).await;
+    assert!(
+        s.keys.set_cancel_after(read.id, A, true).await.is_err(),
+        "only a trade key carries the option"
+    );
+    let (status, v) = s
+        .call(&armer, "POST", CANCEL_AFTER, arm_body(30_000, 0, 1))
+        .await;
+    assert_eq!(status, 200, "{v}");
+    for (who, key) in [
+        ("a trade key without the option", &plain),
+        ("a read key", &read),
+    ] {
+        for (n, body) in [arm_body(30_000, 1, 2), arm_body(0, 1, 3)]
+            .into_iter()
+            .enumerate()
+        {
+            let (status, v) = s.call(key, "POST", CANCEL_AFTER, body).await;
+            assert_eq!(
+                (status, v["code"].clone()),
+                (403, json!("scope")),
+                "{who} {n}: {v}"
+            );
+        }
+    }
+    let (status, v) = s
+        .call(&armer, "POST", CANCEL_AFTER, arm_body(0, 1, 4))
+        .await;
+    assert_eq!(
+        (status, v["state"].clone()),
+        (200, json!("disarmed")),
+        "the refused calls changed nothing: {v}"
+    );
+}
+
+#[tokio::test]
+async fn an_accounts_signed_in_session_arms_and_disarms_its_timer() {
+    let sessions: Sessions = Arc::default();
+    sessions.lock().expect("sessions").insert(
+        "ory_kratos_session=s1".to_owned(),
+        kratos_session("sess-1", IDENTITY_X, "aal2", true, true),
+    );
+    let s = session_server(&sessions, None).await;
+    let write = [
+        ("x-csrf-token", csrf_for(&CSRF_KEY, "sess-1")),
+        ("origin", ORIGIN.to_owned()),
+    ];
+    let (status, v, _) = s
+        .with_cookie(
+            "ory_kratos_session=s1",
+            "GET",
+            "/v1/session",
+            &[],
+            &Value::Null,
+        )
+        .await;
+    assert_eq!(status, 200, "{v}");
+    let (status, v, _) = s
+        .with_cookie(
+            "ory_kratos_session=s1",
+            "POST",
+            CANCEL_AFTER,
+            &write,
+            &arm_body(30_000, 0, 1),
+        )
+        .await;
+    assert_eq!((status, v["state"].clone()), (200, json!("armed")), "{v}");
+    let (status, v, _) = s
+        .with_cookie(
+            "ory_kratos_session=s1",
+            "POST",
+            CANCEL_AFTER,
+            &write,
+            &arm_body(0, 1, 2),
+        )
+        .await;
+    assert_eq!(
+        (status, v["state"].clone()),
+        (200, json!("disarmed")),
+        "{v}"
+    );
+}
+
+#[tokio::test]
+async fn an_arm_or_a_disarm_is_refused_clock_while_wall_time_is_untrusted_ahead_or_behind() {
+    for ahead in [true, false] {
+        let clock = timer_clock();
+        let s = serve_from(parts().await, Arc::clone(&clock), config()).await;
+        let key = ticking(&clock, timer_key(&s, A)).await;
+        let (status, v) = ticking(
+            &clock,
+            s.call(&key, "POST", CANCEL_AFTER, arm_body(30_000, 0, 1)),
+        )
+        .await;
+        assert_eq!(status, 200, "{v}");
+        let now = clock.now_utc().get();
+        let minute = u64::try_from(Duration::from_mins(1).as_micros()).expect("micros");
+        clock.set_now(UtcMicros::new(if ahead {
+            now + minute
+        } else {
+            now - minute
+        }));
+        clock.set_health(ClockHealth {
+            synced: false,
+            ..HEALTHY
+        });
+        let (status, v) = s
+            .call(&key, "POST", CANCEL_AFTER, arm_body(30_000, 1, 2))
+            .await;
+        assert_eq!(
+            (status, v["code"].clone()),
+            (503, json!("clock")),
+            "an arm, wall clock ahead {ahead}: {v}"
+        );
+        let (status, v) = s.call(&key, "POST", CANCEL_AFTER, arm_body(0, 1, 3)).await;
+        assert_eq!(
+            (status, v["code"].clone()),
+            (503, json!("clock")),
+            "a disarm, wall clock ahead {ahead}: {v}"
+        );
+        let (status, v) = s.call(&key, "POST", CANCEL_AFTER, resume_body(1, 4)).await;
+        assert_eq!(
+            (status, v["code"].clone()),
+            (409, json!("not_held")),
+            "a resume takes only a held timer: {v}"
+        );
+    }
+}
+
+fn quote_now(s: &Server, clock: &ManualClock) {
+    s.feed.set(Some(quote_at(10_000_000, clock.now_utc())));
+}
+
+async fn timer_server() -> (Server, Arc<ManualClock>) {
+    let clock = timer_clock();
+    let s = serve_from(parts().await, Arc::clone(&clock), config()).await;
+    ticking(&clock, until_archived(&s)).await;
+    (s, clock)
+}
+
+async fn stored_timer(s: &Server, account: AccountId) -> fbx_api::timers::Timer {
+    Timers::new(connect(&s.parts.identity_admin).await)
+        .read(account)
+        .await
+        .expect("the timer row")
+}
+
+async fn until_lapses_held(s: &Server, clock: &Arc<ManualClock>, held: u64) {
+    let mut progress = s.app.timer_progress_for_test();
+    ticking(clock, async {
+        tokio::time::timeout(
+            Duration::from_mins(1),
+            progress.wait_for(|(_, n, _)| *n >= held),
+        )
+        .await
+        .expect("the lapses are held within a minute")
+        .expect("the timer task runs");
+    })
+    .await;
+}
+
+async fn until_timers_looked(s: &Server, clock: &ManualClock) {
+    let at = clock.monotonic();
+    let mut progress = s.app.timer_progress_for_test();
+    tokio::time::timeout(
+        Duration::from_mins(1),
+        progress.wait_for(|(looked, _, _)| *looked >= at),
+    )
+    .await
+    .expect("the timer task looks within a minute")
+    .expect("the timer task runs");
+}
+
+async fn until_open_orders_empty(s: &Server, clock: &Arc<ManualClock>, key: &Key) {
+    ticking(
+        clock,
+        until("the account's orders cancelled", || async {
+            let (status, open) = s.call(key, "GET", "/v1/orders/open", Value::Null).await;
+            (status == 200 && open["orders"] == json!([])).then_some((status, open))
+        }),
+    )
+    .await;
+}
+
+async fn place_answer(
+    s: &Server,
+    clock: &Arc<ManualClock>,
+    key: &Key,
+    client_id: u64,
+) -> (u16, Value) {
+    quote_now(s, clock);
+    ticking(
+        clock,
+        s.call(
+            key,
+            "POST",
+            "/v1/orders",
+            order(client_id, "buy", 10_000_000, 1),
+        ),
+    )
+    .await
+}
+
+async fn until_place_held(s: &Server, clock: &Arc<ManualClock>, key: &Key, client_id: u64) {
+    ticking(
+        clock,
+        until("a place refused held", || async {
+            quote_now(s, clock);
+            let (status, v) = s
+                .call(
+                    key,
+                    "POST",
+                    "/v1/orders",
+                    order(client_id, "buy", 10_000_000, 1),
+                )
+                .await;
+            assert_ne!(status, 200, "a place past the deadline is never taken: {v}");
+            (status == 409 && v["code"] == "held").then_some((status, v))
+        }),
+    )
+    .await;
+}
+
+async fn store_stall(s: &Server) -> Client {
+    let stall = connect(&s.parts.identity_admin).await;
+    stall
+        .batch_execute("BEGIN; LOCK TABLE cancel_after IN ACCESS EXCLUSIVE MODE")
+        .await
+        .expect("the timer table is locked");
+    stall
+}
+
+async fn cancel_alls_of(s: &Server, account: AccountId) -> i64 {
+    connect(&s.parts.journal_admin)
+        .await
+        .query_one(
+            "SELECT count(*) FROM journal WHERE (line::jsonb ->> 'kind') = 'cancel_all' \
+             AND (line::jsonb ->> 'account') = $1",
+            &[&format!("{:032x}", account.get())],
+        )
+        .await
+        .expect("a count")
+        .get(0)
+}
+
+async fn armed_trader(
+    s: &Server,
+    clock: &Arc<ManualClock>,
+    account: AccountId,
+    timeout_ms: u64,
+) -> Key {
+    let key = ticking(clock, timer_key(s, account)).await;
+    quote_now(s, clock);
+    let (status, v) = ticking(
+        clock,
+        s.call(&key, "POST", "/v1/orders", order(1, "buy", 10_000_000, 2)),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+    let (status, v) = s
+        .call(&key, "POST", CANCEL_AFTER, arm_body(timeout_ms, 0, 1))
+        .await;
+    assert_eq!((status, v["state"].clone()), (200, json!("armed")), "{v}");
+    key
+}
+
+#[tokio::test]
+async fn a_stopped_heartbeat_gives_one_cancel_all_and_a_hold_and_a_new_arm_lets_places_in_again() {
+    let (s, clock) = timer_server().await;
+    let key = armed_trader(&s, &clock, A, 5_000).await;
+    clock.advance(Duration::from_millis(4_900));
+    until_timers_looked(&s, &clock).await;
+    assert_eq!(
+        stored_timer(&s, A).await.state.name(),
+        "armed",
+        "not due yet"
+    );
+    clock.advance(Duration::from_millis(200));
+    until_lapses_held(&s, &clock, 1).await;
+    let timer = stored_timer(&s, A).await;
+    assert_eq!(timer.state.name(), "held", "{timer:?}");
+    assert_eq!(
+        (timer.arm, timer.lapse),
+        (2, Some(2)),
+        "the lapse took arm 2: {timer:?}"
+    );
+    assert!(timer.cancel.is_some() && timer.fence.is_some(), "{timer:?}");
+    assert_eq!(cancel_alls_of(&s, A).await, 1, "one ordinary cancel_all");
+    let (status, open) = ticking(&clock, s.call(&key, "GET", "/v1/orders/open", Value::Null)).await;
+    assert_eq!((status, open["orders"].clone()), (200, json!([])), "{open}");
+    quote_now(&s, &clock);
+    let (status, v) = ticking(
+        &clock,
+        s.call(&key, "POST", "/v1/orders", order(2, "buy", 10_000_000, 1)),
+    )
+    .await;
+    assert_eq!((status, v["code"].clone()), (409, json!("held")), "{v}");
+    let (status, v) = s.call(&key, "POST", CANCEL_AFTER, arm_body(0, 2, 2)).await;
+    assert_eq!(
+        (status, v["code"].clone()),
+        (409, json!("held")),
+        "a disarm does not end a hold: {v}"
+    );
+    let (status, v) = s
+        .call(&key, "POST", CANCEL_AFTER, arm_body(30_000, 1, 3))
+        .await;
+    assert_eq!(
+        (status, v["code"].clone()),
+        (409, json!("timer_lapsed")),
+        "{v}"
+    );
+    assert_eq!(v["timer"]["lapse"], 2, "{v}");
+    let (status, v) = s
+        .call(&key, "POST", CANCEL_AFTER, arm_body(30_000, 2, 4))
+        .await;
+    assert_eq!((status, v["state"].clone()), (200, json!("armed")), "{v}");
+    quote_now(&s, &clock);
+    let (status, v) = ticking(
+        &clock,
+        s.call(&key, "POST", "/v1/orders", order(3, "buy", 10_000_000, 1)),
+    )
+    .await;
+    assert_eq!(
+        (status, v["reply"].clone()),
+        (200, json!("accepted")),
+        "{v}"
+    );
+}
+
+#[tokio::test]
+async fn a_resume_of_a_held_timer_disarms_it_and_lets_places_in_again() {
+    let (s, clock) = timer_server().await;
+    let key = armed_trader(&s, &clock, A, 5_000).await;
+    clock.advance(Duration::from_millis(5_100));
+    until_lapses_held(&s, &clock, 1).await;
+    let (status, v) = s.call(&key, "POST", CANCEL_AFTER, resume_body(2, 2)).await;
+    assert_eq!(
+        (status, v["state"].clone(), v["arm"].clone()),
+        (200, json!("disarmed"), json!(3)),
+        "{v}"
+    );
+    quote_now(&s, &clock);
+    let (status, v) = ticking(
+        &clock,
+        s.call(&key, "POST", "/v1/orders", order(2, "buy", 10_000_000, 1)),
+    )
+    .await;
+    assert_eq!(
+        (status, v["reply"].clone()),
+        (200, json!("accepted")),
+        "{v}"
+    );
+}
+
+#[tokio::test]
+async fn a_lapse_committed_before_a_rearm_wins_and_the_rearm_gets_timer_lapsed() {
+    let (s, clock) = timer_server().await;
+    let key = armed_trader(&s, &clock, A, 30_000).await;
+    let generation = u128::from_str_radix(&s.generation, 16).expect("hex");
+    let timers = fenced_timers(&s.parts, generation).await;
+    let head = Position::new(Generation::new(generation), 1);
+    let lapsed = timers
+        .lapse(A, 1, head)
+        .await
+        .expect("the store answers")
+        .expect("the lapse wins the compare-and-set");
+    assert_eq!(
+        (lapsed.arm, lapsed.state.name()),
+        (2, "lapsing"),
+        "{lapsed:?}"
+    );
+    let (status, v) = s
+        .call(&key, "POST", CANCEL_AFTER, arm_body(30_000, 1, 2))
+        .await;
+    assert_eq!(
+        (status, v["code"].clone()),
+        (409, json!("timer_lapsed")),
+        "{v}"
+    );
+    assert_eq!(v["timer"]["state"], "lapsing", "{v}");
+    let (status, v) = s
+        .call(&key, "POST", CANCEL_AFTER, arm_body(30_000, 2, 3))
+        .await;
+    assert_eq!(
+        (status, v["code"].clone()),
+        (409, json!("held")),
+        "no arm while the lapse's cancel-all is not taken: {v}"
+    );
+}
+
+#[tokio::test]
+async fn a_rearm_committed_before_a_lapse_wins_and_the_lapse_changes_nothing() {
+    let (s, clock) = timer_server().await;
+    let key = armed_trader(&s, &clock, A, 5_000).await;
+    let generation = u128::from_str_radix(&s.generation, 16).expect("hex");
+    let timers = fenced_timers(&s.parts, generation).await;
+    clock.advance(Duration::from_secs(4));
+    let (status, v) = s
+        .call(&key, "POST", CANCEL_AFTER, arm_body(5_000, 1, 2))
+        .await;
+    assert_eq!((status, v["arm"].clone()), (200, json!(2)), "{v}");
+    let head = Position::new(Generation::new(generation), 1);
+    assert_eq!(
+        timers.lapse(A, 1, head).await.expect("the store answers"),
+        None,
+        "a lapse of the old arm loses the compare-and-set"
+    );
+    clock.advance(Duration::from_secs(2));
+    until_timers_looked(&s, &clock).await;
+    let timer = stored_timer(&s, A).await;
+    assert_eq!(
+        (timer.arm, timer.state.name()),
+        (2, "armed"),
+        "the re-arm prevented the lapse: {timer:?}"
+    );
+    assert_eq!(cancel_alls_of(&s, A).await, 0);
+}
+
+async fn lapses_after(
+    s: &Server,
+    clock: &Arc<ManualClock>,
+    step: impl FnOnce(&ManualClock),
+) -> String {
+    step(clock);
+    clock.advance(fbx_budget::TICK);
+    until_timers_looked(s, clock).await;
+    stored_timer(s, A).await.state.name().to_owned()
+}
+
+#[tokio::test]
+async fn a_wall_step_forward_past_the_deadline_fires_the_timer() {
+    let (s, clock) = timer_server().await;
+    armed_trader(&s, &clock, A, 300_000).await;
+    let state = lapses_after(&s, &clock, |c| {
+        c.set_now(UtcMicros::new(c.now_utc().get() + 301_000_000));
+    })
+    .await;
+    assert_ne!(state, "armed", "the wall clock is the authority");
+}
+
+#[tokio::test]
+async fn a_wall_step_back_does_not_hold_off_the_monotonic_deadline() {
+    let (s, clock) = timer_server().await;
+    armed_trader(&s, &clock, A, 5_000).await;
+    clock.set_now(UtcMicros::new(clock.now_utc().get() - 500_000));
+    let state = lapses_after(&s, &clock, |c| c.advance(Duration::from_millis(4_900))).await;
+    assert_eq!(
+        state, "armed",
+        "neither clock is due, and they differ by under the bound"
+    );
+    let state = lapses_after(&s, &clock, |c| c.advance(Duration::from_millis(200))).await;
+    assert_ne!(
+        state, "armed",
+        "the monotonic witness fires first, half a second before the wall"
+    );
+}
+
+#[tokio::test]
+async fn a_wall_clock_ahead_by_under_the_bound_fires_at_the_wall_deadline_first() {
+    let (s, clock) = timer_server().await;
+    armed_trader(&s, &clock, A, 5_000).await;
+    clock.set_now(UtcMicros::new(clock.now_utc().get() + 500_000));
+    let state = lapses_after(&s, &clock, |c| c.advance(Duration::from_millis(4_400))).await;
+    assert_eq!(state, "armed");
+    let state = lapses_after(&s, &clock, |c| c.advance(Duration::from_millis(200))).await;
+    assert_ne!(
+        state, "armed",
+        "the wall deadline passed before the monotonic one"
+    );
+}
+
+#[tokio::test]
+async fn clocks_that_drift_apart_by_more_than_the_witness_bound_fire_every_armed_timer() {
+    let (s, clock) = timer_server().await;
+    armed_trader(&s, &clock, A, 600_000).await;
+    armed_trader(&s, &clock, B, 600_000).await;
+    let bound = u64::try_from(fbx_budget::TIMER_WITNESS_BOUND.as_micros()).expect("micros");
+    clock.set_now(UtcMicros::new(clock.now_utc().get() + bound + 100_000));
+    clock.advance(Duration::from_millis(1));
+    until_lapses_held(&s, &clock, 2).await;
+    for account in [A, B] {
+        assert_eq!(
+            stored_timer(&s, account).await.state.name(),
+            "held",
+            "{account:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn while_wall_time_is_untrusted_a_timer_fires_at_its_monotonic_deadline_only() {
+    let (s, clock) = timer_server().await;
+    let key = armed_trader(&s, &clock, A, 5_000).await;
+    clock.set_health(ClockHealth {
+        synced: false,
+        ..HEALTHY
+    });
+    let (status, v) = s
+        .call(&key, "POST", CANCEL_AFTER, arm_body(5_000, 1, 2))
+        .await;
+    assert_eq!((status, v["code"].clone()), (503, json!("clock")), "{v}");
+    let state = lapses_after(&s, &clock, |c| {
+        c.set_now(UtcMicros::new(c.now_utc().get() + 100_000_000));
+    })
+    .await;
+    assert_eq!(
+        state, "armed",
+        "an untrusted wall clock fires nothing, nor does its fault"
+    );
+    let state = lapses_after(&s, &clock, |c| c.advance(Duration::from_millis(5_100))).await;
+    assert_ne!(state, "armed", "the monotonic deadline still fires");
+}
+
+async fn sealing_timer_server() -> (Server, Arc<ManualClock>) {
+    let p = parts().await;
+    let clock = Arc::new(ManualClock::new(now_micros(), HEALTHY));
+    let db = JournalDb::connect(&p.journal_url, "http", p.lease)
+        .await
+        .expect("the lease is free");
+    let writer = Writer::start(db, p.store.clone(), G1, now_micros(), TEST_CLOCK_ERROR_NS)
+        .await
+        .expect("start");
+    let s = Box::pin(serve_writer_with_service(
+        p,
+        Arc::clone(&clock),
+        config(),
+        writer,
+        BackupSource::None,
+        ServiceConfig {
+            seal_interval: fbx_budget::MIN_SEAL_INTERVAL,
+            custody_lease: fbx_budget::CUSTODY_LEASE,
+        },
+    ))
+    .await;
+    ticking(&clock, until_archived(&s)).await;
+    (s, clock)
+}
+
+async fn late_skips(s: &Server) -> i64 {
+    connect(&s.parts.journal_admin)
+        .await
+        .query_one(
+            "SELECT count(*) FROM journal WHERE (line::jsonb ->> 'kind') = 'seal_skipped' \
+             AND (line::jsonb -> 'body' ->> 'reason') = 'late'",
+            &[],
+        )
+        .await
+        .expect("a count")
+        .get(0)
+}
+
+#[tokio::test]
+async fn a_burst_of_lapses_at_the_per_second_bound_keeps_seals_on_time_and_refuses_waiting_places()
+{
+    let (s, clock) = sealing_timer_server().await;
+    let bound = u64::from(fbx_budget::LAPSES_PER_SECOND);
+    let waiting = 8_u64;
+    let mut keys = Vec::new();
+    for n in 0..bound + waiting {
+        let account = AccountId::new(u128::from(n) + 100);
+        keys.push((account, armed_trader(&s, &clock, account, 600_000).await));
+    }
+    let skipped = late_skips(&s).await;
+    let witness = u64::try_from(fbx_budget::TIMER_WITNESS_BOUND.as_micros()).expect("micros");
+    clock.set_now(UtcMicros::new(clock.now_utc().get() - witness - 100_000));
+    clock.advance(fbx_budget::TICK);
+    let mut progress = s.app.timer_progress_for_test();
+    tokio::time::timeout(
+        Duration::from_mins(1),
+        progress.wait_for(|(_, _, submitted)| *submitted >= bound),
+    )
+    .await
+    .expect("a second's lapses are submitted while the monotonic clock stands")
+    .expect("the timer task runs");
+    until_timers_looked(&s, &clock).await;
+    let mut lapsing = Vec::new();
+    for (account, key) in &keys {
+        let timer = stored_timer(&s, *account).await;
+        assert_ne!(timer.state.name(), "armed", "every timer is due: {timer:?}");
+        if cancel_alls_of(&s, *account).await == 0 {
+            lapsing.push((account, key));
+        }
+    }
+    assert_eq!(
+        u64::try_from(lapsing.len()).expect("a count"),
+        waiting,
+        "the bound held the rest back while the second stands"
+    );
+    for (account, key) in lapsing {
+        assert_eq!(stored_timer(&s, *account).await.state.name(), "lapsing");
+        quote_now(&s, &clock);
+        let (status, v) = s
+            .call(key, "POST", "/v1/orders", order(9, "buy", 10_000_000, 1))
+            .await;
+        assert_eq!(
+            (status, v["code"].clone()),
+            (409, json!("held")),
+            "{account:?}: {v}"
+        );
+    }
+    until_lapses_held(&s, &clock, bound + waiting).await;
+    assert_eq!(
+        late_skips(&s).await,
+        skipped,
+        "no seal was late while the lapses ran"
+    );
+}
+
+#[tokio::test]
+async fn a_place_past_the_api_check_when_the_deadline_passes_is_refused_held_before_the_timer_task_runs()
+ {
+    let (s, clock) = timer_server().await;
+    let key = armed_trader(&s, &clock, A, 5_000).await;
+    quote_now(&s, &clock);
+    let (reached, resume) = s.app.pause_writes_for_test(A);
+    let call = s.call(&key, "POST", "/v1/orders", order(2, "buy", 10_000_000, 1));
+    let deadline = async {
+        reached
+            .await
+            .expect("the place passed the API check and paused");
+        resume.send(()).expect("the paused place waits");
+        clock.advance(Duration::from_millis(5_100));
+    };
+    let ((status, v), ()) = tokio::join!(call, deadline);
+    assert_eq!(
+        (status, v["code"].clone()),
+        (409, json!("held")),
+        "the writer's own reading is past the deadline: {v}"
+    );
+    until_open_orders_empty(&s, &clock, &key).await;
+    assert_eq!(cancel_alls_of(&s, A).await, 1);
+}
+
+#[tokio::test]
+async fn a_deadline_passed_with_the_key_store_stalled_holds_and_cancels_the_account() {
+    let (s, clock) = timer_server().await;
+    let key = armed_trader(&s, &clock, A, 5_000).await;
+    let stall = store_stall(&s).await;
+    clock.advance(Duration::from_millis(5_100));
+    until_place_held(&s, &clock, &key, 2).await;
+    until_open_orders_empty(&s, &clock, &key).await;
+    assert_eq!(cancel_alls_of(&s, A).await, 1);
+    stall
+        .batch_execute("ROLLBACK")
+        .await
+        .expect("the store is back");
+    until_lapses_held(&s, &clock, 1).await;
+    assert_eq!(stored_timer(&s, A).await.state.name(), "held");
+}
+
+#[tokio::test]
+async fn a_rearm_after_a_fired_deadline_is_refused_timer_lapsed_and_taken_once_the_lapse_is_held() {
+    let (s, clock) = timer_server().await;
+    let key = armed_trader(&s, &clock, A, 5_000).await;
+    lapse_fault(&s, true).await;
+    clock.advance(Duration::from_millis(5_100));
+    until_timers_looked(&s, &clock).await;
+    let (status, v) = place_answer(&s, &clock, &key, 2).await;
+    assert_eq!((status, v["code"].clone()), (409, json!("held")), "{v}");
+    until_open_orders_empty(&s, &clock, &key).await;
+    let (status, v) = s
+        .call(&key, "POST", CANCEL_AFTER, arm_body(30_000, 1, 2))
+        .await;
+    assert_eq!(
+        (status, v["code"].clone(), v["timer"]["state"].clone()),
+        (409, json!("timer_lapsed"), json!("armed")),
+        "no change over a passed armed row: {v}"
+    );
+    let timer = stored_timer(&s, A).await;
+    assert_eq!((timer.arm, timer.state.name()), (1, "armed"), "{timer:?}");
+    lapse_fault(&s, false).await;
+    until_lapses_held(&s, &clock, 1).await;
+    let (status, v) = s
+        .call(&key, "POST", CANCEL_AFTER, arm_body(30_000, 2, 3))
+        .await;
+    assert_eq!((status, v["arm"].clone()), (200, json!(3)), "{v}");
+    let (status, v) = place_answer(&s, &clock, &key, 3).await;
+    assert_eq!(
+        (status, v["reply"].clone()),
+        (200, json!("accepted")),
+        "{v}"
+    );
+    assert_eq!(cancel_alls_of(&s, A).await, 1);
+}
+
+#[tokio::test]
+async fn a_superseded_lapse_record_ends_and_another_accounts_later_lapse_is_still_recorded() {
+    let (s, clock) = timer_server().await;
+    armed_trader(&s, &clock, A, 5_000).await;
+    armed_trader(&s, &clock, B, 10_000).await;
+    lapse_fault(&s, true).await;
+    clock.advance(Duration::from_millis(5_100));
+    until_timers_looked(&s, &clock).await;
+    connect(&s.parts.identity_admin)
+        .await
+        .execute(
+            "UPDATE cancel_after SET arm = 2, state = 'disarmed', deadline = NULL, \
+             timeout_ms = NULL WHERE account = $1",
+            &[&A.get().to_be_bytes().as_slice()],
+        )
+        .await
+        .expect("a disarm checked before the fire and committed after it");
+    lapse_fault(&s, false).await;
+    clock.advance(Duration::from_secs(5));
+    until_lapses_held(&s, &clock, 1).await;
+    assert_eq!(stored_timer(&s, A).await.state.name(), "disarmed");
+    assert_eq!(stored_timer(&s, B).await.state.name(), "held");
+    assert_eq!(
+        *s.app.timer_records_for_test().borrow(),
+        0,
+        "A's superseded record ended"
+    );
+}
+
+#[tokio::test]
+async fn an_arm_the_service_never_heard_of_supersedes_the_older_deadline_s_fire_and_its_own_deadline_fires()
+ {
+    let (s, clock) = timer_server().await;
+    let key = armed_trader(&s, &clock, A, 5_000).await;
+    connect(&s.parts.identity_admin)
+        .await
+        .execute(
+            "UPDATE cancel_after SET arm = 2, deadline = deadline + 30000000, \
+             timeout_ms = 30000 WHERE account = $1",
+            &[&A.get().to_be_bytes().as_slice()],
+        )
+        .await
+        .expect("an arm whose message was lost");
+    clock.advance(Duration::from_millis(5_100));
+    until_timers_looked(&s, &clock).await;
+    let (status, v) = place_answer(&s, &clock, &key, 2).await;
+    assert_eq!(
+        (status, v["reply"].clone()),
+        (200, json!("accepted")),
+        "the store's newer arm superseded the older deadline's fire: {v}"
+    );
+    assert_eq!(
+        cancel_alls_of(&s, A).await,
+        0,
+        "nothing is cancelled for a fire the store superseded"
+    );
+    let timer = stored_timer(&s, A).await;
+    assert_eq!((timer.arm, timer.state.name()), (2, "armed"), "{timer:?}");
+    ticking(&clock, until_archived(&s)).await;
+    clock.advance(Duration::from_secs(30));
+    tokio::time::timeout(GIVE_UP, s.app.beat_at_for_test(clock.monotonic()))
+        .await
+        .expect("the loop beats on the advanced clock");
+    let (status, v) = place_answer(&s, &clock, &key, 3).await;
+    assert_eq!((status, v["code"].clone()), (409, json!("held")), "{v}");
+    until_open_orders_empty(&s, &clock, &key).await;
+    assert_eq!(
+        cancel_alls_of(&s, A).await,
+        1,
+        "the store's arm fires at its own deadline"
+    );
+}
+
+#[tokio::test]
+async fn a_restart_with_armed_timers_and_a_stalled_key_store_serves_only_after_loading_them() {
+    let (s, clock) = timer_server().await;
+    let key = armed_trader(&s, &clock, A, 5_000).await;
+    let stall = store_stall(&s).await;
+    let Server {
+        app, parts, nonce, ..
+    } = s;
+    app.shutdown()
+        .await
+        .expect("a clean stop gives the lease back");
+    let mut start = Box::pin(serve_from(parts, Arc::clone(&clock), config()));
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), &mut start)
+            .await
+            .is_err(),
+        "the start waits for the store"
+    );
+    stall
+        .batch_execute("ROLLBACK")
+        .await
+        .expect("the store is back");
+    let mut s = start.await;
+    s.nonce = nonce;
+    clock.advance(Duration::from_millis(5_100));
+    until_place_held(&s, &clock, &key, 2).await;
+    until_open_orders_empty(&s, &clock, &key).await;
+}
+
+#[tokio::test]
+async fn a_thousand_armed_accounts_lapse_with_the_live_tasks_bounded_while_the_key_store_stalls() {
+    let (s, clock) = timer_server().await;
+    let accounts: Vec<AccountId> = (0..1_000_u128)
+        .map(|n| AccountId::new(10_000 + n))
+        .collect();
+    ticking(&clock, async {
+        let mut left = accounts.clone();
+        for _ in 0..10 {
+            let opens: Vec<_> = left.iter().map(|a| (*a, open_in_task(&s, *a))).collect();
+            left.clear();
+            for (account, open) in opens {
+                if open.await.expect("the open's task").is_err() {
+                    left.push(account);
+                }
+            }
+            if left.is_empty() {
+                break;
+            }
+        }
+        assert!(left.is_empty(), "accounts not opened: {}", left.len());
+    })
+    .await;
+    let deadline = i64::try_from(clock.now_utc().get() + 5_000_000).expect("micros");
+    connect(&s.parts.identity_admin)
+        .await
+        .execute(
+            "INSERT INTO cancel_after (account, arm, state, timeout_ms, deadline) \
+             SELECT decode(lpad(to_hex(10000 + g), 32, '0'), 'hex'), 1, 'armed', 5000, $1 \
+             FROM generate_series(0, 999) AS g",
+            &[&deadline],
+        )
+        .await
+        .expect("a thousand armed timers");
+    let s = restarted(s, Arc::clone(&clock)).await;
+    let stall = store_stall(&s).await;
+    let tasks = || {
+        tokio::runtime::Handle::current()
+            .metrics()
+            .num_alive_tasks()
+    };
+    let before = tasks();
+    clock.advance(Duration::from_millis(5_100));
+    let journal = connect(&s.parts.journal_admin).await;
+    let mut most = before;
+    ticking(&clock, async {
+        tokio::time::timeout(Duration::from_mins(2), async {
+            loop {
+                most = most.max(tasks());
+                let n: i64 = journal
+                    .query_one(
+                        "SELECT count(*) FROM journal WHERE (line::jsonb ->> 'kind') = 'cancel_all'",
+                        &[],
+                    )
+                    .await
+                    .expect("a count")
+                    .get(0);
+                if n >= 1_000 {
+                    break;
+                }
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "the 100 ms poll of the cancel-all count while the clock ticks"
+                )]
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("a thousand cancel-alls at the per-second bound");
+    })
+    .await;
+    assert!(
+        most <= before + 16,
+        "live tasks {most}, {before} before: nothing is spawned per lapse"
+    );
+    stall
+        .batch_execute("ROLLBACK")
+        .await
+        .expect("the store is back");
+    until_lapses_held(&s, &clock, 1_000).await;
+    assert_eq!(*s.app.timer_records_for_test().borrow(), 0);
+    assert!(tasks() <= before + 16, "{} live tasks", tasks());
+}
+
+async fn restarted<C: Clock + Send + Sync + 'static>(s: Server, clock: Arc<C>) -> Server {
+    let Server {
+        app, parts, nonce, ..
+    } = s;
+    app.shutdown()
+        .await
+        .expect("a clean stop gives the lease back");
+    let mut next = serve_from(parts, clock, config()).await;
+    next.nonce = nonce;
+    next
+}
+
+async fn lapsed_in_store(s: &Server, account: AccountId, arm: u64) -> u64 {
+    let generation = u128::from_str_radix(&s.generation, 16).expect("hex");
+    let head: i64 = connect(&s.parts.journal_admin)
+        .await
+        .query_one("SELECT max(seq) FROM journal", &[])
+        .await
+        .expect("the head")
+        .get(0);
+    fenced_timers(&s.parts, generation)
+        .await
+        .lapse(
+            account,
+            arm,
+            Position::new(
+                Generation::new(generation),
+                u64::try_from(head).expect("a seq"),
+            ),
+        )
+        .await
+        .expect("the store answers")
+        .expect("the lapse wins")
+        .arm
+}
+
+async fn events_of(s: &Server, account: AccountId) -> Vec<String> {
+    connect(&s.parts.identity_admin)
+        .await
+        .query(
+            "SELECT how FROM cancel_after_event WHERE account = $1 ORDER BY seq",
+            &[&account.get().to_be_bytes().as_slice()],
+        )
+        .await
+        .expect("the events")
+        .iter()
+        .map(|row| row.get(0))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_lapse_in_a_records_outage_stays_lapsing_refuses_places_and_its_cancel_all_is_the_first_taken_after()
+ {
+    let (s, clock) = timer_server().await;
+    let key = ticking(&clock, timer_key(&s, A)).await;
+    quote_now(&s, &clock);
+    let (status, v) = ticking(
+        &clock,
+        s.call(&key, "POST", "/v1/orders", order(1, "buy", 10_000_000, 2)),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+    let fence: i64 = connect(&s.parts.journal_admin)
+        .await
+        .query_one("SELECT max(seq) FROM journal", &[])
+        .await
+        .expect("the head")
+        .get(0);
+    s.parts.cut.cut();
+    let (status, v) = s
+        .call(&key, "POST", CANCEL_AFTER, arm_body(5_000, 0, 1))
+        .await;
+    assert_eq!(
+        status, 200,
+        "the timer lives in the key store, not the bucket: {v}"
+    );
+    clock.advance(Duration::from_millis(5_100));
+    ticking(
+        &clock,
+        until("the lapse in the outage", || async {
+            (stored_timer(&s, A).await.state.name() == "lapsing").then_some((200, Value::Null))
+        }),
+    )
+    .await;
+    let (status, v) = place_answer(&s, &clock, &key, 2).await;
+    assert!(
+        (status == 409 && v["code"] == "held")
+            || (status == 503 && v["code"] == "records_unavailable"),
+        "a place is refused while the lapse waits, held or for the outage: {status} {v}"
+    );
+    s.parts.cut.mend();
+    ticking(
+        &clock,
+        until("the lapse held after the outage", || async {
+            (stored_timer(&s, A).await.state.name() == "held").then_some((200, Value::Null))
+        }),
+    )
+    .await;
+    let kinds: Vec<String> = connect(&s.parts.journal_admin)
+        .await
+        .query(
+            "SELECT line::jsonb ->> 'kind' FROM journal WHERE seq > $1 \
+             AND (line::jsonb ->> 'account') = $2 ORDER BY seq",
+            &[&fence, &format!("{:032x}", A.get())],
+        )
+        .await
+        .expect("the account's records")
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(
+        kinds.first().map(String::as_str),
+        Some("cancel_all"),
+        "the cancel-all-and-hold is the account's first record after the fence: {kinds:?}"
+    );
+    assert!(
+        !kinds
+            .iter()
+            .any(|k| k == "order_accepted" || k == "order_replaced"),
+        "{kinds:?}"
+    );
+    let (status, open) = ticking(&clock, s.call(&key, "GET", "/v1/orders/open", Value::Null)).await;
+    assert_eq!((status, open["orders"].clone()), (200, json!([])), "{open}");
+}
+
+#[tokio::test]
+async fn a_restart_before_the_cancel_all_was_journaled_submits_it() {
+    let clock = Arc::new(SystemClock::with_health(HEALTHY));
+    let s = serve_on(parts().await, Arc::clone(&clock)).await;
+    let key = timer_key(&s, A).await;
+    s.call(&key, "POST", "/v1/orders", order(1, "buy", 10_000_000, 2))
+        .await;
+    let (status, v) = s
+        .call(&key, "POST", CANCEL_AFTER, arm_body(600_000, 0, 1))
+        .await;
+    assert_eq!(status, 200, "{v}");
+    lapsed_in_store(&s, A, 1).await;
+    let s = restarted(s, clock).await;
+    let (status, v) = s
+        .call(&key, "POST", "/v1/orders", order(2, "buy", 10_000_000, 1))
+        .await;
+    assert_eq!(
+        (status, v["code"].clone()),
+        (409, json!("held")),
+        "the restart held the account before it served: {v}"
+    );
+    until("the submitted lapse held", || async {
+        (stored_timer(&s, A).await.state.name() == "held").then_some((200, Value::Null))
+    })
+    .await;
+    assert_eq!(cancel_alls_of(&s, A).await, 1);
+    assert_eq!(
+        events_of(&s, A).await.last().map(String::as_str),
+        Some("submit")
+    );
+    let (status, open) = s.call(&key, "GET", "/v1/orders/open", Value::Null).await;
+    assert_eq!((status, open["orders"].clone()), (200, json!([])), "{open}");
+}
+
+#[tokio::test]
+async fn a_restart_with_an_order_accepted_after_the_cancel_all_submits_another() {
+    let clock = Arc::new(SystemClock::with_health(HEALTHY));
+    let s = serve_on(parts().await, Arc::clone(&clock)).await;
+    let key = timer_key(&s, A).await;
+    let (status, v) = s
+        .call(&key, "POST", CANCEL_AFTER, arm_body(600_000, 0, 1))
+        .await;
+    assert_eq!(status, 200, "{v}");
+    lapsed_in_store(&s, A, 1).await;
+    let (status, v) = s.call(&key, "DELETE", "/v1/orders", Value::Null).await;
+    assert_eq!(status, 200, "a cancel-all after the fence: {v}");
+    let (status, v) = s
+        .call(&key, "POST", "/v1/orders", order(1, "buy", 10_000_000, 2))
+        .await;
+    assert_eq!(
+        (status, v["reply"].clone()),
+        (200, json!("accepted")),
+        "a place in flight from before the hold: {v}"
+    );
+    let s = restarted(s, clock).await;
+    until("the submitted lapse held", || async {
+        (stored_timer(&s, A).await.state.name() == "held").then_some((200, Value::Null))
+    })
+    .await;
+    assert_eq!(
+        cancel_alls_of(&s, A).await,
+        2,
+        "an order accepted after the cancel-all forces a new one"
+    );
+    let (status, open) = s.call(&key, "GET", "/v1/orders/open", Value::Null).await;
+    assert_eq!((status, open["orders"].clone()), (200, json!([])), "{open}");
+}
+
+async fn deposed_call(
+    addr: SocketAddr,
+    generation: &str,
+    key: &Key,
+    method: &str,
+    target: &str,
+    body: &Value,
+) -> u16 {
+    let bytes = if body.is_null() {
+        Vec::new()
+    } else {
+        serde_json::to_vec(body).expect("json")
+    };
+    let (ts, nonce) = (now_millis(), now_millis());
+    let sig = sign(&key.secret, generation, ts, nonce, method, target, &bytes);
+    reqwest::Client::new()
+        .request(
+            method.parse().expect("a method"),
+            format!("http://{addr}{target}"),
+        )
+        .header("fbx-key", hex(&key.id))
+        .header("fbx-generation", generation)
+        .header("fbx-timestamp", ts.to_string())
+        .header("fbx-nonce", nonce.to_string())
+        .header("fbx-signature", sig)
+        .header("content-type", "application/json")
+        .body(bytes)
+        .send()
+        .await
+        .expect("an answer")
+        .status()
+        .as_u16()
+}
+
+/// A cancel-after key for each of `accounts`, each with one resting buy taken.
+async fn timer_keys_with_orders(
+    s: &Server,
+    clock: &Arc<ManualClock>,
+    accounts: &[AccountId],
+) -> Vec<Key> {
+    let mut keys = Vec::new();
+    for &account in accounts {
+        let key = ticking(clock, timer_key(s, account)).await;
+        quote_now(s, clock);
+        let (status, v) = ticking(
+            clock,
+            s.call(&key, "POST", "/v1/orders", order(1, "buy", 10_000_000, 1)),
+        )
+        .await;
+        assert_eq!(status, 200, "{v}");
+        keys.push(key);
+    }
+    keys
+}
+
+/// Asserts that a deposed process at `old_addr` neither releases `release` with the first key
+/// nor cancels with the third, and journals nothing.
+async fn deposed_changes_nothing(
+    journal: &tokio_postgres::Client,
+    (old_addr, old_generation): (SocketAddr, &str),
+    keys: &[Key],
+    release: &Value,
+) {
+    let count = || async {
+        journal
+            .query_one("SELECT count(*) FROM journal", &[])
+            .await
+            .expect("a count")
+            .get::<_, i64>(0)
+    };
+    let before = count().await;
+    assert_ne!(
+        deposed_call(
+            old_addr,
+            old_generation,
+            &keys[0],
+            "POST",
+            CANCEL_AFTER,
+            release
+        )
+        .await,
+        200,
+        "the deposed process releases nothing"
+    );
+    assert_ne!(
+        deposed_call(
+            old_addr,
+            old_generation,
+            &keys[2],
+            "DELETE",
+            "/v1/orders",
+            &Value::Null
+        )
+        .await,
+        200,
+        "nor cancels"
+    );
+    assert_eq!(
+        count().await,
+        before,
+        "the deposed process journals nothing"
+    );
+}
+
+#[tokio::test]
+async fn a_successor_reasserts_held_and_lapsing_timers_and_fires_due_ones_before_it_serves_and_the_deposed_process_changes_nothing()
+ {
+    let (s, clock) = timer_server().await;
+    let keys = timer_keys_with_orders(&s, &clock, &[A, B, C]).await;
+    let millis = |d: Duration| u64::try_from(d.as_millis()).expect("ms");
+    for key in &keys[..2] {
+        let (status, v) = s
+            .call(
+                key,
+                "POST",
+                CANCEL_AFTER,
+                arm_body(millis(fbx_budget::CANCEL_AFTER_MAX), 0, 1),
+            )
+            .await;
+        assert_eq!(status, 200, "{v}");
+    }
+    let lapse = lapsed_in_store(&s, A, 1).await;
+    let (status, v) = ticking(
+        &clock,
+        s.call(&keys[0], "DELETE", "/v1/orders", Value::Null),
+    )
+    .await;
+    assert_eq!(status, 200, "A's cancel-all is journaled: {v}");
+    let generation = u128::from_str_radix(&s.generation, 16).expect("hex");
+    assert!(
+        fenced_timers(&s.parts, generation)
+            .await
+            .mark_held(
+                A,
+                lapse,
+                Position::new(Generation::new(generation), 1),
+                false
+            )
+            .await
+            .expect("the store answers")
+    );
+    lapsed_in_store(&s, B, 1).await;
+    let (status, v) = s
+        .call(
+            &keys[2],
+            "POST",
+            CANCEL_AFTER,
+            arm_body(millis(fbx_budget::CANCEL_AFTER_MIN), 0, 1),
+        )
+        .await;
+    assert_eq!(status, 200, "{v}");
+    clock
+        .advance(fbx_budget::CANCEL_AFTER_MIN.saturating_sub(fbx_budget::TIMER_RESTART_MARGIN / 2));
+    let journal = connect(&s.parts.journal_admin).await;
+    let Server {
+        app: old,
+        addr: old_addr,
+        generation: old_generation,
+        parts,
+        nonce,
+        ..
+    } = s;
+    advance_lease_clock(&parts.journal_admin, parts.lease).await;
+    let mut successor = serve_from(parts, Arc::clone(&clock), config()).await;
+    successor.nonce = nonce;
+    for (account, key) in [(A, &keys[0]), (B, &keys[1]), (C, &keys[2])] {
+        let (status, v) = successor
+            .call(key, "POST", "/v1/orders", order(2, "buy", 10_000_000, 1))
+            .await;
+        assert_eq!(
+            (status, v["code"].clone()),
+            (409, json!("held")),
+            "{account:?} is held before the successor serves it: {v}"
+        );
+    }
+    deposed_changes_nothing(
+        &journal,
+        (old_addr, &old_generation),
+        &keys,
+        &arm_body(30_000, lapse, 2),
+    )
+    .await;
+    ticking(
+        &clock,
+        until("B's lapse and C's due timer are held", || async {
+            let b = stored_timer(&successor, B).await.state.name() == "held";
+            let c = stored_timer(&successor, C).await.state.name() == "held";
+            (b && c).then_some((200, Value::Null))
+        }),
+    )
+    .await;
+    assert_eq!(stored_timer(&successor, A).await.state.name(), "held");
+    drop(old);
+}
+
+#[tokio::test]
+async fn a_restart_lapses_an_armed_timer_due_within_the_restart_margin_before_it_serves() {
+    let (s, clock) = timer_server().await;
+    let key = armed_trader(&s, &clock, A, 5_000).await;
+    let early = Duration::from_secs(5).saturating_sub(fbx_budget::TIMER_RESTART_MARGIN / 2);
+    clock.advance(early);
+    until_timers_looked(&s, &clock).await;
+    assert_eq!(
+        stored_timer(&s, A).await.state.name(),
+        "armed",
+        "not due while running"
+    );
+    let s = restarted(s, Arc::clone(&clock)).await;
+    quote_now(&s, &clock);
+    let (status, v) = ticking(
+        &clock,
+        s.call(&key, "POST", "/v1/orders", order(2, "buy", 10_000_000, 1)),
+    )
+    .await;
+    assert_eq!((status, v["code"].clone()), (409, json!("held")), "{v}");
+    until_lapses_held(&s, &clock, 1).await;
+    let (status, open) = ticking(&clock, s.call(&key, "GET", "/v1/orders/open", Value::Null)).await;
+    assert_eq!((status, open["orders"].clone()), (200, json!([])), "{open}");
+}
+
+async fn lapse_fault(s: &Server, on: bool) {
+    let admin = connect(&s.parts.identity_admin).await;
+    let sql = if on {
+        "CREATE FUNCTION lapse_fault() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN RAISE EXCEPTION 'a key-store fault on the lapse'; END $$; \
+         CREATE TRIGGER lapse_fault BEFORE UPDATE ON cancel_after FOR EACH ROW \
+         WHEN (NEW.state = 'lapsing') EXECUTE FUNCTION lapse_fault()"
+    } else {
+        "DROP TRIGGER lapse_fault ON cancel_after; DROP FUNCTION lapse_fault()"
+    };
+    admin.batch_execute(sql).await.expect("the fault is set");
+}
+
+#[tokio::test]
+async fn a_lapse_the_key_store_fails_is_retried_and_holds_the_account_once_the_store_answers() {
+    let (s, clock) = timer_server().await;
+    let key = armed_trader(&s, &clock, A, 5_000).await;
+    lapse_fault(&s, true).await;
+    clock.advance(Duration::from_millis(5_100));
+    until_timers_looked(&s, &clock).await;
+    assert_eq!(
+        stored_timer(&s, A).await.state.name(),
+        "armed",
+        "the store refused the lapse"
+    );
+    quote_now(&s, &clock);
+    let (status, v) = ticking(
+        &clock,
+        s.call(&key, "POST", "/v1/orders", order(2, "buy", 10_000_000, 1)),
+    )
+    .await;
+    assert_eq!(
+        (status, v["code"].clone()),
+        (409, json!("held")),
+        "a due account is held while the store refuses its lapse: {v}"
+    );
+    ticking(
+        &clock,
+        until("the due account's orders cancelled", || async {
+            let (status, open) = s.call(&key, "GET", "/v1/orders/open", Value::Null).await;
+            (status == 200 && open["orders"] == json!([])).then_some((status, open))
+        }),
+    )
+    .await;
+    clock.advance(fbx_budget::TIMER_RETRY);
+    until_timers_looked(&s, &clock).await;
+    assert_eq!(
+        stored_timer(&s, A).await.state.name(),
+        "armed",
+        "the store still refuses the lapse"
+    );
+    lapse_fault(&s, false).await;
+    until_lapses_held(&s, &clock, 1).await;
+    let timer = stored_timer(&s, A).await;
+    assert_eq!(
+        (timer.state.name(), timer.lapse),
+        ("held", Some(2)),
+        "the retried lapse took arm 2: {timer:?}"
+    );
+    assert_eq!(
+        cancel_alls_of(&s, A).await,
+        1,
+        "one ordinary cancel_all at the deadline; the store's late record sends none"
+    );
+    let (status, open) = ticking(&clock, s.call(&key, "GET", "/v1/orders/open", Value::Null)).await;
+    assert_eq!((status, open["orders"].clone()), (200, json!([])), "{open}");
+    quote_now(&s, &clock);
+    let (status, v) = ticking(
+        &clock,
+        s.call(&key, "POST", "/v1/orders", order(3, "buy", 10_000_000, 1)),
+    )
+    .await;
+    assert_eq!((status, v["code"].clone()), (409, json!("held")), "{v}");
+}
+
+#[tokio::test]
+async fn a_cancel_all_and_hold_failed_by_a_declared_records_outage_is_sent_again_and_held_after_it()
+{
+    let s = server().await;
+    let key = timer_key(&s, A).await;
+    let (status, v) = s
+        .call(&key, "POST", "/v1/orders", order(1, "buy", 10_000_000, 2))
+        .await;
+    assert_eq!(status, 200, "{v}");
+    s.parts.cut.cut();
+    let ms = u64::try_from(fbx_budget::CANCEL_AFTER_MIN.as_millis()).expect("ms");
+    let (status, v) = s.call(&key, "POST", CANCEL_AFTER, arm_body(ms, 0, 1)).await;
+    assert_eq!(status, 200, "{v}");
+    until("the lapse in the outage", || async {
+        (stored_timer(&s, A).await.state.name() == "lapsing").then_some((200, Value::Null))
+    })
+    .await;
+    until("the outage declared", || async {
+        let (status, v) = s.call(&key, "GET", "/v1/balance", Value::Null).await;
+        (status == 503 && v["code"] == "records_unavailable").then_some((status, v))
+    })
+    .await;
+    assert_eq!(
+        stored_timer(&s, A).await.state.name(),
+        "lapsing",
+        "the outage failed the first cancel-all-and-hold's answer"
+    );
+    s.parts.cut.mend();
+    until("the lapse held after the outage", || async {
+        (stored_timer(&s, A).await.state.name() == "held").then_some((200, Value::Null))
+    })
+    .await;
+    let (status, open) = s.call(&key, "GET", "/v1/orders/open", Value::Null).await;
+    assert_eq!((status, open["orders"].clone()), (200, json!([])), "{open}");
+}
+
+impl Page {
+    async fn put(&self, target: &str, body: &Value) -> (u16, Value) {
+        let (status, v, _) = self
+            .s
+            .with_cookie(&self.cookie, "PUT", target, &self.write, body)
+            .await;
+        (status, v)
+    }
+
+    async fn made(&self, body: &Value) -> Key {
+        let (status, v) = self.make(body).await;
+        assert_eq!(status, 200, "{v}");
+        Key {
+            id: unhex(v["id"].as_str().expect("an id")),
+            secret: unhex(v["secret"].as_str().expect("a secret")),
+        }
+    }
+
+    async fn listed_option(&self, key: &Key) -> Value {
+        let id = hex(&key.id);
+        self.list()
+            .await
+            .into_iter()
+            .find(|k| k["id"] == id.as_str())
+            .map(|k| k["cancel_after"].clone())
+            .expect("the key is listed")
+    }
+}
+
+#[tokio::test]
+async fn a_page_key_made_with_the_cancel_after_option_arms_its_timer_and_the_list_shows_the_option()
+{
+    let p = page_server(true).await;
+    let timed = p
+        .made(&json!({"scope": "trade", "ranges": [], "cancel_after": true}))
+        .await;
+    let plain = p
+        .made(&json!({"scope": "trade", "ranges": [], "cancel_after": false}))
+        .await;
+    let unsaid = p.made(&json!({"scope": "trade", "ranges": []})).await;
+    assert_eq!(p.listed_option(&timed).await, json!(true));
+    assert_eq!(p.listed_option(&plain).await, json!(false));
+    assert_eq!(
+        p.listed_option(&unsaid).await,
+        json!(false),
+        "off by default"
+    );
+    let (status, v) =
+        p.s.call(&timed, "POST", CANCEL_AFTER, arm_body(30_000, 0, 1))
+            .await;
+    assert_eq!((status, v["state"].clone()), (200, json!("armed")), "{v}");
+    for key in [&plain, &unsaid] {
+        let (status, v) = p.s.call(key, "POST", CANCEL_AFTER, arm_body(0, 1, 2)).await;
+        assert_eq!((status, v["code"].clone()), (403, json!("scope")), "{v}");
+    }
+    let before = p.list().await.len();
+    let (status, v) = p
+        .make(&json!({"scope": "read", "ranges": [], "cancel_after": true}))
+        .await;
+    assert_eq!(
+        (status, v["code"].clone()),
+        (400, json!("permissions")),
+        "only a trade key carries the option: {v}"
+    );
+    assert_eq!(p.list().await.len(), before, "no key was made");
+}
+
+#[tokio::test]
+async fn the_cancel_after_option_is_given_and_taken_by_editing_the_key() {
+    let p = page_server(true).await;
+    let key = p.made(&json!({"scope": "trade", "ranges": []})).await;
+    let option = format!("/v1/keys/{}/cancel-after", hex(&key.id));
+    let (status, v) = p.put(&option, &json!({"cancel_after": true})).await;
+    assert_eq!(
+        (status, v["cancel_after"].clone()),
+        (200, json!(true)),
+        "{v}"
+    );
+    assert_eq!(p.listed_option(&key).await, json!(true));
+    let (status, v) =
+        p.s.call(&key, "POST", CANCEL_AFTER, arm_body(30_000, 0, 1))
+            .await;
+    assert_eq!((status, v["state"].clone()), (200, json!("armed")), "{v}");
+    let (status, v) = p.put(&option, &json!({"cancel_after": false})).await;
+    assert_eq!(
+        (status, v["cancel_after"].clone()),
+        (200, json!(false)),
+        "{v}"
+    );
+    assert_eq!(p.listed_option(&key).await, json!(false));
+    let (status, v) =
+        p.s.call(&key, "POST", CANCEL_AFTER, arm_body(0, 1, 2))
+            .await;
+    assert_eq!(
+        (status, v["code"].clone()),
+        (403, json!("scope")),
+        "a key whose option was taken cannot disarm: {v}"
+    );
+    let (status, v) = p.put(&option, &json!({"cancel_after": "yes"})).await;
+    assert_eq!((status, v["code"].clone()), (400, json!("body")), "{v}");
+}
+
+#[tokio::test]
+async fn a_read_key_or_another_accounts_key_cannot_be_given_the_cancel_after_option() {
+    let p = page_server(true).await;
+    let read = p.made(&json!({"scope": "read", "ranges": []})).await;
+    let (status, v) = p
+        .put(
+            &format!("/v1/keys/{}/cancel-after", hex(&read.id)),
+            &json!({"cancel_after": true}),
+        )
+        .await;
+    assert_eq!(
+        (status, v["code"].clone()),
+        (400, json!("permissions")),
+        "{v}"
+    );
+    assert_eq!(p.listed_option(&read).await, json!(false));
+    let mine = p.made(&json!({"scope": "trade", "ranges": []})).await;
+    let (status, other, _) =
+        p.s.with_cookie(
+            "ory_kratos_session=k2",
+            "GET",
+            "/v1/session",
+            &[],
+            &Value::Null,
+        )
+        .await;
+    assert_eq!(status, 200, "{other}");
+    let (status, v, _) =
+        p.s.with_cookie(
+            "ory_kratos_session=k2",
+            "PUT",
+            &format!("/v1/keys/{}/cancel-after", hex(&mine.id)),
+            &[
+                (
+                    "x-csrf-token",
+                    other["csrf"].as_str().expect("a token").to_owned(),
+                ),
+                ("origin", ORIGIN.to_owned()),
+            ],
+            &json!({"cancel_after": true}),
+        )
+        .await;
+    assert_eq!(
+        (status, v["code"].as_str()),
+        (404, Some("not_found")),
+        "{v}"
+    );
+    assert_eq!(p.listed_option(&mine).await, json!(false));
+}
+
+async fn store_trigger(s: &Server, table: &str, when: &str, body: &str) {
+    connect(&s.parts.identity_admin)
+        .await
+        .batch_execute(&format!(
+            "CREATE FUNCTION store_trigger() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN {body} END $$; \
+             CREATE TRIGGER store_trigger BEFORE INSERT OR UPDATE ON {table} FOR EACH ROW \
+             WHEN ({when}) EXECUTE FUNCTION store_trigger()"
+        ))
+        .await
+        .expect("the trigger is set");
+}
+
+#[tokio::test]
+async fn an_old_arm_fired_between_a_rearm_s_commit_and_its_message_waits_for_the_store_and_cancels_nothing()
+ {
+    let clock = timer_clock();
+    let s = serve_from(
+        parts().await,
+        Arc::clone(&clock),
+        AppConfig {
+            lookup_bound: Duration::from_mins(1),
+            ..config()
+        },
+    )
+    .await;
+    ticking(&clock, until_archived(&s)).await;
+    let key = armed_trader(&s, &clock, A, 5_000).await;
+    ticking(&clock, until_timers_looked(&s, &clock)).await;
+    s.app.hold_timer_messages_for_test(true);
+    let (answer, ()) = tokio::join!(
+        s.call(&key, "POST", CANCEL_AFTER, arm_body(30_000, 1, 2)),
+        async {
+            until("the re-arm committed, its message held", || async {
+                (stored_timer(&s, A).await.arm == 2).then_some((200, Value::Null))
+            })
+            .await;
+            let holder = connect(&s.parts.identity_admin).await;
+            holder
+                .batch_execute(&format!(
+                    "BEGIN; SELECT 1 FROM cancel_after \
+                     WHERE account = decode('{:032x}', 'hex') FOR UPDATE",
+                    A.get()
+                ))
+                .await
+                .expect("the test holds the row the lapse call waits on");
+            clock.advance(Duration::from_millis(5_100));
+            quote_now(&s, &clock);
+            for _ in 0..4 {
+                clock.advance(fbx_budget::TICK);
+                let _ = s.call(&key, "GET", "/v1/balance", Value::Null).await;
+            }
+            until("the old arm's lapse call waits on the row the test holds", || async {
+                let waiting: bool = connect(&s.parts.identity_admin)
+                    .await
+                    .query_one(
+                        "SELECT count(*) > 0 FROM pg_stat_activity \
+                         WHERE query LIKE 'SELECT * FROM cancel_after WHERE account = $1 FOR UPDATE%' \
+                         AND wait_event_type = 'Lock'",
+                        &[],
+                    )
+                    .await
+                    .expect("the activity")
+                    .get(0);
+                waiting.then_some((200, Value::Null))
+            })
+            .await;
+            assert_eq!(
+                cancel_alls_of(&s, A).await,
+                0,
+                "steps past the old deadline, the store not answering: a provisional fire journals nothing"
+            );
+            let (status, v) = s
+                .call(&key, "POST", "/v1/orders", order(2, "buy", 10_000_000, 1))
+                .await;
+            assert_eq!(
+                (status, v["code"].clone()),
+                (409, json!("held")),
+                "the old arm fired: the writer has neither the re-arm's message nor the store's answer: {v}"
+            );
+            holder
+                .batch_execute("ROLLBACK")
+                .await
+                .expect("the lapse call goes on");
+            let mut id = 3;
+            let (status, v) = until("the store's answer releases the hold", || {
+                id += 1;
+                let request = order(id, "buy", 10_000_000, 1);
+                let s = &s;
+                let key = &key;
+                let clock = &clock;
+                async move {
+                    let (status, v) =
+                        ticking(clock, s.call(key, "POST", "/v1/orders", request)).await;
+                    (v["code"] != json!("held")).then_some((status, v))
+                }
+            })
+            .await;
+            assert_eq!(
+                status, 200,
+                "the place is taken once the hold is released: {v}"
+            );
+            assert_eq!(
+                cancel_alls_of(&s, A).await,
+                0,
+                "a fire the store superseded cancels nothing"
+            );
+            assert_eq!(stored_timer(&s, A).await.arm, 2);
+            s.app.hold_timer_messages_for_test(false);
+        }
+    );
+    assert_eq!(
+        answer.0, 200,
+        "the re-arm is answered once delivered: {}",
+        answer.1
+    );
+}
+
+#[tokio::test]
+async fn a_place_sent_while_the_lapse_commits_is_refused_held() {
+    let (s, clock) = timer_server().await;
+    let key = armed_trader(&s, &clock, A, 5_000).await;
+    let holder = connect(&s.parts.identity_admin).await;
+    holder
+        .execute("SELECT pg_advisory_lock(260)", &[])
+        .await
+        .expect("the test holds the lock the lapse waits on");
+    store_trigger(
+        &s,
+        "cancel_after",
+        "NEW.state = 'lapsing'",
+        "PERFORM pg_advisory_xact_lock(260); RETURN NEW;",
+    )
+    .await;
+    clock.advance(Duration::from_millis(5_100));
+    until("the lapse is committing", || async {
+        let busy: bool = connect(&s.parts.identity_admin)
+            .await
+            .query_one(
+                "SELECT count(*) > 0 FROM pg_stat_activity WHERE query LIKE 'UPDATE cancel_after%' \
+                 AND wait_event_type = 'Lock' AND wait_event = 'advisory'",
+                &[],
+            )
+            .await
+            .expect("the activity")
+            .get(0);
+        busy.then_some((200, Value::Null))
+    })
+    .await;
+    quote_now(&s, &clock);
+    let (status, v) = s
+        .call(&key, "POST", "/v1/orders", order(2, "buy", 10_000_000, 1))
+        .await;
+    assert_eq!(
+        (status, v["code"].clone()),
+        (409, json!("held")),
+        "the account is held before its lapse commits: {v}"
+    );
+    assert_eq!(
+        stored_timer(&s, A).await.state.name(),
+        "armed",
+        "the place was handled while the lapse was not committed"
+    );
+    holder
+        .execute("SELECT pg_advisory_unlock(260)", &[])
+        .await
+        .expect("the lapse may commit");
+    until_lapses_held(&s, &clock, 1).await;
+}
+
+#[tokio::test]
+async fn an_arm_committed_after_its_answer_timed_out_is_still_watched_and_fires() {
+    let clock = timer_clock();
+    let s = serve_from(
+        parts().await,
+        Arc::clone(&clock),
+        AppConfig {
+            lookup_bound: Duration::from_millis(500),
+            ..config()
+        },
+    )
+    .await;
+    ticking(&clock, until_archived(&s)).await;
+    let key = ticking(&clock, timer_key(&s, A)).await;
+    quote_now(&s, &clock);
+    let (status, v) = ticking(
+        &clock,
+        s.call(&key, "POST", "/v1/orders", order(1, "buy", 10_000_000, 2)),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+    connect(&s.parts.identity_admin)
+        .await
+        .batch_execute(
+            "CREATE FUNCTION slow_commit() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN PERFORM pg_sleep(2); RETURN NULL; END $$; \
+             CREATE CONSTRAINT TRIGGER slow_commit AFTER INSERT ON cancel_after_event \
+             DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.how = 'arm') \
+             EXECUTE FUNCTION slow_commit()",
+        )
+        .await
+        .expect("the commit is slowed");
+    let (status, v) = s
+        .call(&key, "POST", CANCEL_AFTER, arm_body(5_000, 0, 1))
+        .await;
+    assert_eq!(
+        (status, v["code"].clone()),
+        (503, json!("unavailable")),
+        "the answer ran out before the commit: {v}"
+    );
+    until("the arm committed", || async {
+        (stored_timer(&s, A).await.state.name() == "armed").then_some((200, Value::Null))
+    })
+    .await;
+    clock.advance(Duration::from_millis(5_100));
+    until_lapses_held(&s, &clock, 1).await;
+    assert_eq!(stored_timer(&s, A).await.state.name(), "held");
+}
+
+#[tokio::test]
+async fn a_lapse_whose_commit_answer_was_lost_is_taken_up_by_the_retry() {
+    let (s, clock) = timer_server().await;
+    let key = armed_trader(&s, &clock, A, 5_000).await;
+    let lapse = lapsed_in_store(&s, A, 1).await;
+    assert_eq!(lapse, 2);
+    clock.advance(Duration::from_millis(5_100));
+    until_lapses_held(&s, &clock, 1).await;
+    let timer = stored_timer(&s, A).await;
+    assert_eq!(
+        (timer.state.name(), timer.lapse),
+        ("held", Some(2)),
+        "{timer:?}"
+    );
+    let (status, open) = ticking(&clock, s.call(&key, "GET", "/v1/orders/open", Value::Null)).await;
+    assert_eq!((status, open["orders"].clone()), (200, json!([])), "{open}");
+}
+
+#[tokio::test]
+async fn a_disarm_the_service_never_heard_of_supersedes_the_deadline_s_fire_and_cancels_nothing() {
+    let (s, clock) = timer_server().await;
+    let key = armed_trader(&s, &clock, A, 5_000).await;
+    connect(&s.parts.identity_admin)
+        .await
+        .execute(
+            "UPDATE cancel_after SET arm = 2, state = 'disarmed', deadline = NULL, \
+             timeout_ms = NULL WHERE account = $1",
+            &[&A.get().to_be_bytes().as_slice()],
+        )
+        .await
+        .expect("a disarm whose message was lost");
+    clock.advance(Duration::from_millis(5_100));
+    until_timers_looked(&s, &clock).await;
+    assert_eq!(stored_timer(&s, A).await.state.name(), "disarmed");
+    let (status, v) = place_answer(&s, &clock, &key, 2).await;
+    assert_eq!(
+        (status, v["reply"].clone()),
+        (200, json!("accepted")),
+        "the store's disarm superseded the fire: {v}"
+    );
+    assert_eq!(cancel_alls_of(&s, A).await, 0, "nothing is cancelled");
+}
+
+async fn armed_in_store_only(s: &Server, account: AccountId, deadline: UtcMicros) {
+    connect(&s.parts.identity_admin)
+        .await
+        .execute(
+            "INSERT INTO cancel_after (account, arm, state, timeout_ms, deadline) \
+             VALUES ($1, 1, 'armed', 5000, $2)",
+            &[
+                &account.get().to_be_bytes().as_slice(),
+                &i64::try_from(deadline.get()).expect("micros"),
+            ],
+        )
+        .await
+        .expect("a first arm the store committed and the service never heard of");
+}
+
+#[tokio::test]
+async fn a_first_arm_the_service_never_heard_of_still_fires_at_its_deadline() {
+    let (s, clock) = timer_server().await;
+    let key = ticking(&clock, timer_key(&s, A)).await;
+    quote_now(&s, &clock);
+    let (status, v) = ticking(
+        &clock,
+        s.call(&key, "POST", "/v1/orders", order(1, "buy", 10_000_000, 2)),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+    armed_in_store_only(&s, A, UtcMicros::new(clock.now_utc().get() + 5_000_000)).await;
+    clock.advance(fbx_budget::TIMER_RETRY);
+    until_timers_looked(&s, &clock).await;
+    let (status, v) = place_answer(&s, &clock, &key, 3).await;
+    assert_eq!(
+        (status, v["reply"].clone()),
+        (200, json!("accepted")),
+        "the adopted arm is not due before its deadline: {v}"
+    );
+    clock.advance(Duration::from_millis(5_100));
+    until_timers_looked(&s, &clock).await;
+    let (status, v) = place_answer(&s, &clock, &key, 2).await;
+    assert_eq!(
+        (status, v["code"].clone()),
+        (409, json!("held")),
+        "the store's arm fires without its message: {v}"
+    );
+    until_open_orders_empty(&s, &clock, &key).await;
+    assert_eq!(cancel_alls_of(&s, A).await, 1);
+    until_lapses_held(&s, &clock, 1).await;
+    assert_eq!(stored_timer(&s, A).await.state.name(), "held");
+}
+
+#[tokio::test]
+async fn a_first_arm_the_service_never_heard_of_whose_deadline_passed_is_due_at_once() {
+    let (s, clock) = timer_server().await;
+    let key = ticking(&clock, timer_key(&s, A)).await;
+    quote_now(&s, &clock);
+    let (status, v) = ticking(
+        &clock,
+        s.call(&key, "POST", "/v1/orders", order(1, "buy", 10_000_000, 2)),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+    armed_in_store_only(&s, A, UtcMicros::new(clock.now_utc().get() - 1_000_000)).await;
+    clock.advance(fbx_budget::TIMER_RETRY);
+    until_timers_looked(&s, &clock).await;
+    let (status, v) = place_answer(&s, &clock, &key, 2).await;
+    assert_eq!(
+        (status, v["code"].clone()),
+        (409, json!("held")),
+        "an unknown arm past its deadline is due at once: {v}"
+    );
+    until_open_orders_empty(&s, &clock, &key).await;
+    assert_eq!(cancel_alls_of(&s, A).await, 1);
+}
+
+#[tokio::test]
+async fn timed_out_cancel_after_changes_leave_at_most_the_cap_of_tasks_waiting_on_a_stalled_store()
+{
+    let s = serve_with(
+        parts().await,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        AppConfig {
+            lookup_bound: Duration::from_millis(500),
+            ..config()
+        },
+    )
+    .await;
+    let key = timer_key(&s, A).await;
+    let tasks = || {
+        tokio::runtime::Handle::current()
+            .metrics()
+            .num_alive_tasks()
+    };
+    let stall = store_stall(&s).await;
+    let before = tasks();
+    let cap = fbx_budget::TIMER_CHANGES_WAITING;
+    let mut most = before;
+    for op in 1..=u128::try_from(cap * 2).expect("ops") {
+        let (status, v) = s
+            .call(&key, "POST", CANCEL_AFTER, arm_body(30_000, 0, op))
+            .await;
+        assert_eq!(
+            (status, v["code"].clone()),
+            (503, json!("unavailable")),
+            "the stalled store answers nothing: {v}"
+        );
+        most = most.max(tasks());
+    }
+    assert!(
+        most <= before + cap + 8,
+        "live tasks {most}, {before} before: at most {cap} changes wait on the store"
+    );
+    stall
+        .batch_execute("ROLLBACK")
+        .await
+        .expect("the store is back");
+    let (status, v) = until("a change taken once the waiting ones end", || async {
+        let (status, v) = s
+            .call(&key, "POST", CANCEL_AFTER, arm_body(30_000, 1, 9_999))
+            .await;
+        (status == 200).then_some((status, v))
+    })
+    .await;
+    assert_eq!((status, v["state"].clone()), (200, json!("armed")), "{v}");
+}
+
+async fn slow_commits(s: &Server, when: &str) {
+    connect(&s.parts.identity_admin)
+        .await
+        .batch_execute(&format!(
+            "CREATE FUNCTION slow_change() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN PERFORM pg_sleep(2); RETURN NULL; END $$; \
+             CREATE CONSTRAINT TRIGGER slow_change AFTER INSERT ON cancel_after_event \
+             DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN ({when}) \
+             EXECUTE FUNCTION slow_change()"
+        ))
+        .await
+        .expect("the commit is slowed");
+}
+
+#[tokio::test]
+async fn a_disarm_after_a_lapse_the_store_failed_is_refused_and_the_account_stays_held() {
+    let (s, clock) = timer_server().await;
+    let key = armed_trader(&s, &clock, A, 5_000).await;
+    lapse_fault(&s, true).await;
+    clock.advance(Duration::from_millis(5_100));
+    until_timers_looked(&s, &clock).await;
+    let (status, v) = s.call(&key, "POST", CANCEL_AFTER, arm_body(0, 1, 2)).await;
+    assert_eq!(
+        (status, v["code"].clone()),
+        (409, json!("timer_lapsed")),
+        "{v}"
+    );
+    let (status, v) = place_answer(&s, &clock, &key, 2).await;
+    assert_eq!(
+        (status, v["code"].clone()),
+        (409, json!("held")),
+        "the lapse the store has not recorded still holds: {v}"
+    );
+    lapse_fault(&s, false).await;
+    until_lapses_held(&s, &clock, 1).await;
+    assert_eq!(stored_timer(&s, A).await.state.name(), "held");
+}
+
+#[tokio::test]
+async fn the_store_refuses_an_arm_or_disarm_over_an_armed_row_whose_deadline_passed() {
+    let (s, clock) = timer_server().await;
+    let key = ticking(&clock, timer_key(&s, A)).await;
+    armed_in_store_only(&s, A, UtcMicros::new(clock.now_utc().get() - 1_000_000)).await;
+    for (body, op) in [(arm_body(30_000, 1, 1), 1), (arm_body(0, 1, 2), 2)] {
+        let (status, v) = s.call(&key, "POST", CANCEL_AFTER, body).await;
+        assert_eq!(
+            (status, v["code"].clone(), v["timer"]["arm"].clone()),
+            (409, json!("timer_lapsed"), json!(1)),
+            "op {op}: the store judges a row the service never heard of: {v}"
+        );
+    }
+    let timer = stored_timer(&s, A).await;
+    assert_eq!((timer.arm, timer.state.name()), (1, "armed"), "{timer:?}");
+}
+
+#[tokio::test]
+async fn a_resume_committed_after_its_answer_timed_out_still_lets_places_in() {
+    let clock = timer_clock();
+    let s = serve_from(
+        parts().await,
+        Arc::clone(&clock),
+        AppConfig {
+            lookup_bound: Duration::from_millis(500),
+            ..config()
+        },
+    )
+    .await;
+    ticking(&clock, until_archived(&s)).await;
+    let key = armed_trader(&s, &clock, A, 5_000).await;
+    clock.advance(Duration::from_millis(5_100));
+    until_lapses_held(&s, &clock, 1).await;
+    slow_commits(&s, "NEW.lapse IS NULL").await;
+    let (status, v) = s.call(&key, "POST", CANCEL_AFTER, resume_body(2, 2)).await;
+    assert_eq!(
+        (status, v["code"].clone()),
+        (503, json!("unavailable")),
+        "the answer ran out before the commit: {v}"
+    );
+    until("the resume committed", || async {
+        (stored_timer(&s, A).await.state.name() == "disarmed").then_some((200, Value::Null))
+    })
+    .await;
+    quote_now(&s, &clock);
+    let placed = ticking(&clock, async {
+        until("a place is taken after the resume", || async {
+            let (status, v) = s
+                .call(&key, "POST", "/v1/orders", order(2, "buy", 10_000_000, 1))
+                .await;
+            (status == 200).then_some((status, v))
+        })
+        .await
+    })
+    .await;
+    assert_eq!(placed.1["reply"], "accepted", "{placed:?}");
+}
+
+#[tokio::test]
+async fn a_stalled_lapse_of_one_account_does_not_keep_another_due_account_unheld() {
+    let clock = timer_clock();
+    let s = serve_from(
+        parts().await,
+        Arc::clone(&clock),
+        AppConfig {
+            lookup_bound: Duration::from_millis(500),
+            ..config()
+        },
+    )
+    .await;
+    ticking(&clock, until_archived(&s)).await;
+    let _a = armed_trader(&s, &clock, A, 5_000).await;
+    let b = armed_trader(&s, &clock, B, 5_000).await;
+    let mut admin = connect(&s.parts.identity_admin).await;
+    let stall = admin.transaction().await.expect("a transaction");
+    stall
+        .execute(
+            "SELECT 1 FROM cancel_after WHERE account = $1 FOR UPDATE",
+            &[&A.get().to_be_bytes().as_slice()],
+        )
+        .await
+        .expect("A's row is locked");
+    clock.advance(Duration::from_millis(5_100));
+    quote_now(&s, &clock);
+    let placed = ticking(&clock, async {
+        until("B is held while A's lapse stalls", || async {
+            let (status, v) = s
+                .call(&b, "POST", "/v1/orders", order(2, "buy", 10_000_000, 1))
+                .await;
+            (status == 409 && v["code"] == "held").then_some((status, v))
+        })
+        .await
+    })
+    .await;
+    assert_eq!(placed.0, 409);
+    ticking(
+        &clock,
+        until("B's orders cancelled", || async {
+            let (status, open) = s.call(&b, "GET", "/v1/orders/open", Value::Null).await;
+            (status == 200 && open["orders"] == json!([])).then_some((status, open))
+        }),
+    )
+    .await;
+    stall.rollback().await.expect("A's row is free");
+    until_lapses_held(&s, &clock, 2).await;
+}
+
+#[tokio::test]
+async fn an_emergency_cancel_a_records_outage_refused_is_sent_again_while_the_store_still_fails() {
+    let clock = Arc::new(SystemClock::with_health(HEALTHY));
+    let s = serve_on(parts().await, Arc::clone(&clock)).await;
+    let key = timer_key(&s, A).await;
+    let (status, v) = s
+        .call(&key, "POST", "/v1/orders", order(1, "buy", 10_000_000, 2))
+        .await;
+    assert_eq!(status, 200, "{v}");
+    lapse_fault(&s, true).await;
+    s.parts.cut.cut();
+    let (status, v) = s
+        .call(&key, "POST", "/v1/orders", order(2, "buy", 10_000_000, 1))
+        .await;
+    assert_eq!(status, 503, "{v}");
+    until("the outage declared", || async {
+        let (status, v) = s.call(&key, "GET", "/v1/balance", Value::Null).await;
+        (status == 503 && v["code"] == "records_unavailable").then_some((status, v))
+    })
+    .await;
+    let ms = u64::try_from(fbx_budget::CANCEL_AFTER_MIN.as_millis()).expect("ms");
+    let (status, v) = s.call(&key, "POST", CANCEL_AFTER, arm_body(ms, 0, 1)).await;
+    assert_eq!(status, 200, "{v}");
+    let due = clock
+        .monotonic()
+        .saturating_add(fbx_budget::CANCEL_AFTER_MIN)
+        .saturating_add(fbx_budget::TIMER_RETRY);
+    let mut progress = s.app.timer_progress_for_test();
+    tokio::time::timeout(
+        Duration::from_mins(1),
+        progress.wait_for(|(looked, _, _)| *looked >= due),
+    )
+    .await
+    .expect("the timer task looks past the deadline")
+    .expect("the timer task runs");
+    s.parts.cut.mend();
+    until(
+        "the account's orders cancelled while the store still fails",
+        || async {
+            let (status, open) = s.call(&key, "GET", "/v1/orders/open", Value::Null).await;
+            (status == 200 && open["orders"] == json!([])).then_some((status, open))
+        },
+    )
+    .await;
+    assert_eq!(stored_timer(&s, A).await.state.name(), "armed");
+}
+
+fn production_trade_form(operation: &str, cancel_after: Option<bool>) -> Value {
+    let mut form = json!({"operation_id": operation, "permissions": ["read", "trade"], "ip_ranges": [], "withdraw": false});
+    if let Some(on) = cancel_after {
+        form["cancel_after"] = json!(on);
+    }
+    form
+}
+
+#[tokio::test]
+async fn a_production_key_made_with_the_cancel_after_option_is_live_with_it_and_arms_its_timer() {
+    let p = Box::pin(production_page_with_limit(None, 5, 5)).await;
+    let (status, made) = p
+        .make(&production_trade_form(
+            "02020202020202020202020202020202",
+            Some(true),
+        ))
+        .await;
+    assert_eq!(status, 201, "{made}");
+    let id = made["key_id"].as_str().expect("an id").to_owned();
+    let key = Key {
+        id: unhex(&id),
+        secret: unhex(made["secret"].as_str().expect("a secret")),
+    };
+    assert_eq!(
+        p.listed_option(&key).await,
+        json!(true),
+        "the key is active with its option"
+    );
+    let (status, v) =
+        p.s.call(&key, "POST", CANCEL_AFTER, arm_body(30_000, 0, 1))
+            .await;
+    assert_eq!((status, v["state"].clone()), (200, json!("armed")), "{v}");
+    let (status, again) = p
+        .make(&production_trade_form(
+            "02020202020202020202020202020202",
+            Some(true),
+        ))
+        .await;
+    assert_eq!(
+        (status, again["key_id"].clone()),
+        (200, json!(id)),
+        "a repeat names the same key: {again}"
+    );
+    let (status, v) = p
+        .make(&production_trade_form(
+            "02020202020202020202020202020202",
+            None,
+        ))
+        .await;
+    assert_eq!(
+        (status, v["code"].clone()),
+        (409, json!("conflict")),
+        "the same operation without the option is another request: {v}"
+    );
+}
+
+#[tokio::test]
+async fn a_production_key_without_trade_cannot_be_made_with_the_cancel_after_option() {
+    let p = Box::pin(production_page_with_limit(None, 5, 5)).await;
+    let before = p.list().await;
+    let (status, v) = p
+        .make(&json!({"operation_id": "03030303030303030303030303030303", "permissions": ["read"], "ip_ranges": [], "withdraw": false, "cancel_after": true}))
+        .await;
+    assert_eq!(
+        (status, v["code"].clone()),
+        (400, json!("permissions")),
+        "{v}"
+    );
+    let (status, v) = p
+        .make(&json!({"operation_id": "04040404040404040404040404040404", "permissions": ["read", "trade"], "ip_ranges": [], "withdraw": false, "cancel_after": "yes"}))
+        .await;
+    assert_eq!((status, v["code"].clone()), (400, json!("body")), "{v}");
+    assert_eq!(p.list().await, before, "no key was made");
+    let (status, made) = p
+        .make(&production_trade_form(
+            "05050505050505050505050505050505",
+            None,
+        ))
+        .await;
+    assert_eq!(status, 201, "{made}");
+    let key = Key {
+        id: unhex(made["key_id"].as_str().expect("an id")),
+        secret: unhex(made["secret"].as_str().expect("a secret")),
+    };
+    assert_eq!(p.listed_option(&key).await, json!(false), "off by default");
+}
+
+#[tokio::test]
+async fn a_look_the_stopped_writer_never_answers_leaves_the_timer_task_recording_an_earlier_lapse()
+{
+    let clock = timer_clock();
+    let bound = Duration::from_millis(500);
+    let s = serve_from(
+        parts().await,
+        Arc::clone(&clock),
+        AppConfig {
+            lookup_bound: bound,
+            ..config()
+        },
+    )
+    .await;
+    ticking(&clock, until_archived(&s)).await;
+    let a = armed_trader(&s, &clock, A, 5_000).await;
+    armed_trader(&s, &clock, C, 10_000).await;
+    let admin = connect(&s.parts.identity_admin).await;
+    admin
+        .batch_execute(&format!(
+            "CREATE FUNCTION refuse_a() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+             IF NEW.account = decode('{:032x}', 'hex') THEN RAISE EXCEPTION 'A refused'; \
+             END IF; RETURN NEW; END $$; \
+             CREATE TRIGGER refuse_a BEFORE UPDATE ON cancel_after \
+             FOR EACH ROW EXECUTE FUNCTION refuse_a()",
+            A.get()
+        ))
+        .await
+        .expect("the store refuses every change of A's row");
+    clock.advance(Duration::from_millis(5_100));
+    quote_now(&s, &clock);
+    ticking(
+        &clock,
+        until("A's orders cancelled", || async {
+            let (status, open) = s.call(&a, "GET", "/v1/orders/open", Value::Null).await;
+            (status == 200 && open["orders"] == json!([])).then_some((status, open))
+        }),
+    )
+    .await;
+    connect(&env("FBX_TEST_DATABASE_URL"))
+        .await
+        .execute(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = $1",
+            &[&s.parts.role],
+        )
+        .await
+        .expect("the writer's sessions end");
+    clock.advance(Duration::from_secs(10));
+    quote_now(&s, &clock);
+    until("the writer stopped at C's cancel-all", || async {
+        let (status, v) = s.call(&a, "GET", "/v1/balance", Value::Null).await;
+        (status == 503 && v["code"] == "stopped").then_some((status, v))
+    })
+    .await;
+    until("C's lapse recorded, then the look", || async {
+        (stored_timer(&s, C).await.state.name() == "lapsing").then_some((200, Value::Null))
+    })
+    .await;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "two lookup bounds: the look after C's record, bounded by them, is over"
+    )]
+    tokio::time::sleep(bound * 2).await;
+    assert_eq!(stored_timer(&s, A).await.state.name(), "armed");
+    admin
+        .batch_execute("DROP TRIGGER refuse_a ON cancel_after")
+        .await
+        .expect("the store takes A's changes again");
+    ticking(
+        &clock,
+        until("A's lapse recorded after the writer stopped", || async {
+            (stored_timer(&s, A).await.state.name() != "armed").then_some((200, Value::Null))
+        }),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn the_start_s_timer_load_returns_at_most_a_page_of_rows_in_any_transaction() {
+    let (s, _clock) = timer_server().await;
+    connect(&s.parts.identity_admin)
+        .await
+        .batch_execute(
+            "INSERT INTO cancel_after (account, arm, state, timeout_ms, deadline) \
+             SELECT decode(lpad(to_hex(g), 32, '0'), 'hex'), 1, 'armed', 30000, 4102444800000000 \
+             FROM generate_series(100000, 101199) g; \
+             INSERT INTO cancel_after (account, arm, state) \
+             SELECT decode(lpad(to_hex(g), 32, '0'), 'hex'), 2, 'disarmed' \
+             FROM generate_series(200000, 202999) g; \
+             ANALYZE cancel_after",
+        )
+        .await
+        .expect("live and disarmed timers are stored");
+    let counter = fbx_test_db::RowCounter::start(&s.parts.identity_admin).await;
+    let live = Timers::new(connect(counter.url()).await)
+        .live()
+        .await
+        .expect("the timers load");
+    let armed = live
+        .iter()
+        .filter(|t| t.account.get() >= 100_000 && t.account.get() <= 101_199)
+        .count();
+    assert_eq!(armed, 1_200, "every live timer is loaded");
+    let rows = counter.take();
+    let page = u64::try_from(fbx_budget::TIMERS_PAGE).expect("a page");
+    assert!(
+        rows.len() >= 3 && rows.iter().sum::<u64>() >= 1_200,
+        "the load is measured: its transactions returned {rows:?}"
+    );
+    assert!(
+        rows.iter().all(|n| *n <= page),
+        "no transaction of the load returns more than {page} rows: {rows:?}"
+    );
+    let plan: Vec<String> = connect(&s.parts.identity_admin)
+        .await
+        .query(
+            "EXPLAIN SELECT * FROM cancel_after WHERE state <> 'disarmed' AND account > $1 \
+             ORDER BY account LIMIT $2",
+            &[
+                &Vec::<u8>::new().as_slice(),
+                &i64::try_from(page).expect("a page"),
+            ],
+        )
+        .await
+        .expect("the page's plan")
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    assert!(
+        plan.iter().any(|l| l.contains("cancel_after_live")),
+        "a page walks only the live timers' index, so it examines no disarmed row: {plan:?}"
+    );
 }

@@ -125,6 +125,9 @@
 mod internal_tls;
 mod listeners;
 
+#[cfg(feature = "test-util")]
+use fbx_api::test_pause::{pause_for_test, pause_here_for_test};
+
 use std::io::Write;
 use std::net::SocketAddr;
 use std::process::ExitCode;
@@ -1542,8 +1545,13 @@ async fn released_by(db: JournalDb, deadline: tokio::time::Instant) -> Result<()
     .await
 }
 
-/// After the take, opens the API journal and key store connections, installs the key store's
-/// schema and asks the archive checks again, each in the time left before `deadline` (plan 1zg
+/// The key store's two connections after the take: the keys', with its schema installed, and
+/// the cancel-after timers' (plan 1zl section 7.1).
+type KeyStore = (tokio_postgres::Client, tokio_postgres::Client);
+
+/// After the take, opens the API journal connection and the key store's two (the keys' and the
+/// cancel-after timers', plan 1zl section 7.1), installs the key store's schema and asks the
+/// archive checks again, each in the time left before `deadline` (plan 1zg
 /// section 5.1). Either step late ends the start as late, an archive refusal included, so no
 /// release is sent after the deadline; a refusal with both steps ended in time releases the
 /// lease in the time left.
@@ -1552,14 +1560,15 @@ async fn opened_after_the_take(
     pilot: Option<&PilotBuckets>,
     (db, deadline): (JournalDb, tokio::time::Instant),
     watched: &mut tokio::task::JoinSet<String>,
-) -> Result<(JournalDb, tokio_postgres::Client, tokio_postgres::Client), StartEnded> {
+) -> Result<(JournalDb, tokio_postgres::Client, KeyStore), StartEnded> {
     let (opened, archive) = tokio::join!(
         by(deadline, "FBX_JOURNAL_URL and FBX_KEYS_URL", async {
             #[cfg(feature = "test-util")]
             pause_for_test("take_connect").await?;
             let api_journal = connect(&s.journal_url, "FBX_JOURNAL_URL", watched).await?;
             let keys_db = key_store(&s.keys_url, watched).await?;
-            Ok::<_, String>((api_journal, keys_db))
+            let timers_db = connect(&s.keys_url, "FBX_KEYS_URL", watched).await?;
+            Ok::<_, String>((api_journal, (keys_db, timers_db)))
         }),
         by(deadline, "the archive checks", check_archive(s, pilot))
     );
@@ -1577,8 +1586,8 @@ async fn opened_after_the_take(
             Err(StartEnded::Failed(format!("after the take: {why}")))
         }
         (Ok(()), opened) => {
-            let (api_journal, keys_db) = opened?;
-            Ok((db, api_journal, keys_db))
+            let (api_journal, key_store) = opened?;
+            Ok((db, api_journal, key_store))
         }
     }
 }
@@ -1686,7 +1695,7 @@ async fn run() -> Result<ExitCode, String> {
             Ok(leased) => leased,
             Err(why) => return Ok(launch_terms_refused(&why)),
         };
-    let (mut db, api_journal, keys_db) = Box::pin(opened_after_the_take(
+    let (mut db, api_journal, (keys_db, timers_db)) = Box::pin(opened_after_the_take(
         &s,
         pilot.as_ref(),
         (db, deadline),
@@ -1697,13 +1706,8 @@ async fn run() -> Result<ExitCode, String> {
     let epoch = db.epoch();
     let writer = Box::pin(start_writer(db, store, &clock, start)).await?;
     let config = app_config(&s);
-    let keys = Box::pin(fenced_keys(
-        keys_db,
-        s.master,
-        writer.head().generation().get(),
-        epoch,
-    ))
-    .await?;
+    let writer_generation = writer.head().generation().get();
+    let keys = Box::pin(fenced_keys(keys_db, s.master, writer_generation, epoch)).await?;
     let walk_clock = Arc::clone(&clock);
     let app = App::start(
         writer,
@@ -1712,6 +1716,7 @@ async fn run() -> Result<ExitCode, String> {
         service,
         Startup {
             keys,
+            timers: fenced_timers(timers_db, writer_generation, epoch),
             journal: api_journal,
             config,
             backup,
@@ -1743,44 +1748,6 @@ fn held_for_test(
 #[cfg(not(feature = "test-util"))]
 const fn held_for_test<W>(walk: W) -> W {
     walk
-}
-
-/// Waits at `point` when `FBX_TEST_PAUSE` names it, as one or more `<point>:<fifo>` separated by
-/// commas: the binary opens the FIFO to read, which waits for a writer, and goes on once the
-/// writer closes it. The wait is on a thread of its own, not the runtime's, so a bound that runs
-/// out while the binary is held there can still end the process. Built for tests only.
-#[cfg(feature = "test-util")]
-async fn pause_for_test(point: &'static str) -> Result<(), String> {
-    let (done, paused) = tokio::sync::oneshot::channel();
-    std::thread::Builder::new()
-        .name("test-pause".to_owned())
-        .spawn(move || {
-            let _ = done.send(pause_here_for_test(point));
-        })
-        .map_err(|e| format!("FBX_TEST_PAUSE: {e}"))?;
-    paused.await.map_err(|e| format!("FBX_TEST_PAUSE: {e}"))?
-}
-
-/// [`pause_for_test`] on the calling thread, for a stop point inside a blocking step.
-#[cfg(feature = "test-util")]
-fn pause_here_for_test(point: &str) -> Result<(), String> {
-    use std::io::Read;
-    let Some(value) = setting("FBX_TEST_PAUSE")? else {
-        return Ok(());
-    };
-    for one in value.split(',') {
-        let (at, fifo) = one
-            .split_once(':')
-            .ok_or_else(|| format!("FBX_TEST_PAUSE {value} is not <point>:<fifo>[,...]"))?;
-        if at == point {
-            let mut held = Vec::new();
-            return std::fs::File::open(fifo)
-                .and_then(|mut file| file.read_to_end(&mut held))
-                .map(|_| ())
-                .map_err(|e| format!("FBX_TEST_PAUSE {fifo}: {e}"));
-        }
-    }
-    Ok(())
 }
 
 async fn serve(
@@ -1836,6 +1803,14 @@ async fn fenced_keys(
         .await
         .map_err(|e| format!("the key fence: {e}"))?;
     Ok(keys)
+}
+
+fn fenced_timers(
+    client: tokio_postgres::Client,
+    generation: u128,
+    epoch: i64,
+) -> fbx_api::timers::Timers {
+    fbx_api::timers::Timers::with_fence(client, Fence { generation, epoch })
 }
 
 fn database_limits() -> String {

@@ -136,6 +136,8 @@ pub struct Listed {
     /// The address units it has been used from, in the order it first was (a key with ranges
     /// remembers none).
     pub addresses: Vec<IpAddr>,
+    /// Whether it carries the `cancel_after` option (plan 1zl section 7.1).
+    pub cancel_after: bool,
 }
 
 /// A key's state.
@@ -432,7 +434,68 @@ fn matches_journal(row: &Row, journal: &[KeyView], master: &[u8; 32]) -> bool {
         && open_secret(master, &id, row).is_ok()
 }
 
+/// Checks, inside `tx`, that the key store's fence still names `fence`, and holds the fence row
+/// shared until `tx` ends, so no successor's advance commits in between.
+///
+/// # Errors
+///
+/// Fails with [`KeyError::Stopped`] once the fence names another writer, and on a database
+/// error.
+pub(crate) async fn fenced(tx: &Transaction<'_>, fence: Fence) -> Result<(), KeyError> {
+    let row = tx
+        .query_opt(
+            "SELECT 1 FROM key_fence WHERE generation = $1 AND epoch = $2 FOR SHARE",
+            &[&fence.generation.to_be_bytes().as_slice(), &fence.epoch],
+        )
+        .await?;
+    if row.is_none() {
+        return Err(KeyError::Stopped);
+    }
+    Ok(())
+}
+
 impl Keys {
+    /// Gives or takes the `cancel_after` option of an owned, non-revoked trade key (plan 1zl
+    /// section 7.1): a key with it may arm and disarm its account's cancel-after timer. It is a
+    /// key-store setting outside the journaled permissions. `false` if the account has no such
+    /// key.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`KeyError::InvalidPermission`] when giving it to a key without trade, if
+    /// the fence moved, or on a database error.
+    pub async fn set_cancel_after(
+        &self,
+        id: [u8; 16],
+        account: AccountId,
+        on: bool,
+    ) -> Result<bool, KeyError> {
+        let mut client = self.client.lock().await;
+        let tx = client.transaction().await?;
+        let Some(row) = tx
+            .query_opt(
+                "SELECT permissions FROM api_key WHERE id = $1 AND account = $2 \
+                 AND state <> 'revoked' FOR UPDATE",
+                &[&id.as_slice(), &account.get().to_be_bytes().as_slice()],
+            )
+            .await?
+        else {
+            self.finish(tx).await?;
+            return Ok(false);
+        };
+        let permissions: Vec<String> = row.get(0);
+        if on && !read_permissions(&permissions)?.can_trade() {
+            return Err(KeyError::InvalidPermission("cancel_after".to_owned()));
+        }
+        tx.execute(
+            "UPDATE api_key SET cancel_after = $2 WHERE id = $1",
+            &[&id.as_slice(), &on],
+        )
+        .await?;
+        self.finish(tx).await?;
+        Ok(true)
+    }
+
     /// Creates the key table in an identity database.
     ///
     /// # Errors
@@ -515,15 +578,7 @@ impl Keys {
             if let Some(hook) = &self.hook {
                 hook(FencePoint::Before).await;
             }
-            let row = tx
-                .query_opt(
-                    "SELECT 1 FROM key_fence WHERE generation = $1 AND epoch = $2 FOR SHARE",
-                    &[&fence.generation.to_be_bytes().as_slice(), &fence.epoch],
-                )
-                .await?;
-            if row.is_none() {
-                return Err(KeyError::Stopped);
-            }
+            fenced(&tx, fence).await?;
             if let Some(hook) = &self.hook {
                 hook(FencePoint::Locked).await;
             }
@@ -544,7 +599,7 @@ impl Keys {
         permissions: impl Into<Permissions>,
         ranges: &[IpNet],
     ) -> Result<([u8; 16], [u8; 32]), KeyError> {
-        self.insert(account, permissions.into(), ranges, Made::Creating)
+        self.insert(account, permissions.into(), ranges, Made::Creating, false)
             .await
     }
 
@@ -560,7 +615,30 @@ impl Keys {
         permissions: Permissions,
         ranges: &[IpNet],
     ) -> Result<ProductionCreation, KeyError> {
+        self.create_production_with_cancel_after(account, operation_id, permissions, ranges, false)
+            .await
+    }
+
+    /// As [`Keys::create_production`], with the `cancel_after` option set to `cancel_after` in
+    /// the same insert and kept with the creation request (plan 1zl section 7.1), so a repeat of
+    /// the operation with another value conflicts.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`KeyError::InvalidPermission`] when the option is asked for a key without
+    /// trade, and as [`Keys::create_production`] does.
+    pub async fn create_production_with_cancel_after(
+        &self,
+        account: AccountId,
+        operation_id: [u8; 16],
+        permissions: Permissions,
+        ranges: &[IpNet],
+        cancel_after: bool,
+    ) -> Result<ProductionCreation, KeyError> {
         permissions.validate_ranges(ranges)?;
+        if cancel_after && !permissions.can_trade() {
+            return Err(KeyError::InvalidPermission("cancel_after".to_owned()));
+        }
         if self.fence.is_none() {
             return Err(KeyError::Other("no key fence".into()));
         }
@@ -580,8 +658,9 @@ impl Keys {
         let inserted = tx
             .execute(
                 "INSERT INTO api_key (id, account, operation_id, permissions, ranges, wrap_nonce, \
-             wrapped_key, secret_nonce, secret, state, origin, creation_permissions, creation_ranges) \
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'creating','production',$4,$5) \
+             wrapped_key, secret_nonce, secret, state, origin, creation_permissions, creation_ranges, \
+             cancel_after, creation_cancel_after) \
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'creating','production',$4,$5,$10,$10) \
              ON CONFLICT (account, operation_id) DO NOTHING",
                 &[
                     &id.as_slice(),
@@ -593,6 +672,7 @@ impl Keys {
                     &wrapped,
                     &secret_nonce.as_slice(),
                     &sealed,
+                    &cancel_after,
                 ],
             )
             .await?
@@ -607,7 +687,8 @@ impl Keys {
         } else {
             let row = tx
                 .query_one(
-                    "SELECT id, state, creation_permissions, creation_ranges FROM api_key \
+                    "SELECT id, state, creation_permissions, creation_ranges, creation_cancel_after \
+                 FROM api_key \
                  WHERE account = $1 AND operation_id = $2 FOR UPDATE",
                     &[
                         &account.get().to_be_bytes().as_slice(),
@@ -617,7 +698,10 @@ impl Keys {
                 .await?;
             let existing_permissions: Vec<String> = row.get(2);
             let existing_ranges: Vec<String> = row.get(3);
-            if read_permissions(&existing_permissions)? != permissions || existing_ranges != ranges
+            let existing_cancel_after: bool = row.get(4);
+            if read_permissions(&existing_permissions)? != permissions
+                || existing_ranges != ranges
+                || existing_cancel_after != cancel_after
             {
                 return Err(KeyError::Conflict);
             }
@@ -648,8 +732,32 @@ impl Keys {
         permissions: impl Into<Permissions>,
         ranges: &[IpNet],
     ) -> Result<([u8; 16], [u8; 32]), KeyError> {
-        self.insert(account, permissions.into(), ranges, Made::Active)
+        self.insert(account, permissions.into(), ranges, Made::Active, false)
             .await
+    }
+
+    /// Makes a key already `active`, as [`Keys::create_active`] does, with the `cancel_after`
+    /// option set to `cancel_after` in the same statement (plan 1zl section 7.1).
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`KeyError::InvalidPermission`] when the option is asked for a key without
+    /// trade, and on a database error.
+    pub async fn create_active_with_cancel_after(
+        &self,
+        account: AccountId,
+        permissions: impl Into<Permissions>,
+        ranges: &[IpNet],
+        cancel_after: bool,
+    ) -> Result<([u8; 16], [u8; 32]), KeyError> {
+        self.insert(
+            account,
+            permissions.into(),
+            ranges,
+            Made::Active,
+            cancel_after,
+        )
+        .await
     }
 
     /// Sweeps once per generation and returns the number of keys suspended or creating keys
@@ -774,8 +882,12 @@ impl Keys {
         permissions: Permissions,
         ranges: &[IpNet],
         state: Made,
+        cancel_after: bool,
     ) -> Result<([u8; 16], [u8; 32]), KeyError> {
         permissions.validate_ranges(ranges)?;
+        if cancel_after && !permissions.can_trade() {
+            return Err(KeyError::InvalidPermission("cancel_after".to_owned()));
+        }
         let mut client = self.client.lock().await;
         let tx = client.transaction().await?;
         let mut id = [0u8; 16];
@@ -789,7 +901,8 @@ impl Keys {
         let ranges: Vec<String> = ranges.iter().map(ToString::to_string).collect();
         tx.execute(
             "INSERT INTO api_key (id, account, permissions, ranges, wrap_nonce, wrapped_key, \
-                 secret_nonce, secret, state) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+                 secret_nonce, secret, state, cancel_after) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
             &[
                 &id.as_slice(),
                 &account.get().to_be_bytes().as_slice(),
@@ -803,6 +916,7 @@ impl Keys {
                     Made::Creating => "creating",
                     Made::Active => "active",
                 },
+                &cancel_after,
             ],
         )
         .await?;
@@ -907,7 +1021,8 @@ impl Keys {
         let tx = client.transaction().await?;
         let n = tx
             .execute(
-                "UPDATE api_key SET permissions = $3, ranges = $4 \
+                "UPDATE api_key SET permissions = $3, ranges = $4, \
+             cancel_after = cancel_after AND 'trade' = ANY ($3::text[]) \
              WHERE id = $1 AND account = $2 AND state <> 'revoked'",
                 &[
                     &id.as_slice(),
@@ -1012,7 +1127,7 @@ impl Keys {
             &old_ranges
         };
         tx.execute(
-            "UPDATE api_key SET permissions = $2, ranges = $3, pending_kind = 'scopes', pending_permissions = $4, pending_ranges = $5 WHERE id = $1",
+            "UPDATE api_key SET permissions = $2, ranges = $3, cancel_after = cancel_after AND 'trade' = ANY ($2::text[]), pending_kind = 'scopes', pending_permissions = $4, pending_ranges = $5 WHERE id = $1",
             &[&id.as_slice(), &effective, &effective_ranges, &permissions.names(), &target],
         ).await?;
         self.finish(tx).await?;
@@ -1344,7 +1459,8 @@ impl Keys {
             .client.lock().await
             .query(
                 "SELECT k.id, k.permissions, k.ranges, k.state, \
-                 coalesce(array_agg(a.address ORDER BY a.slot) FILTER (WHERE a.address IS NOT NULL), '{}') \
+                 coalesce(array_agg(a.address ORDER BY a.slot) FILTER (WHERE a.address IS NOT NULL), '{}'), \
+                 k.cancel_after \
                  FROM api_key k LEFT JOIN api_key_address a ON a.key = k.id \
                  WHERE k.account = $1 GROUP BY k.id ORDER BY k.id",
                 &[&account.get().to_be_bytes().as_slice()],
@@ -1370,6 +1486,7 @@ impl Keys {
                         .collect::<Result<_, _>>()?,
                     state: state.parse()?,
                     addresses: row.get(4),
+                    cancel_after: row.get(5),
                 })
             })
             .collect()

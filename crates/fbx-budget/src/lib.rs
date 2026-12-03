@@ -87,6 +87,9 @@ pub const SKIPS_PER_TRANSACTION: usize = 50;
 /// The most journal rows one statement of a start reads when it reads the records to replay
 /// (plan 1zm slice 2).
 pub const RECORDS_PAGE: usize = 500;
+/// The most cancel-after timer rows one statement of a start reads when it loads the live timers
+/// (plan 1zl section 7.1, "Leadership"; plan 1zm slice 2's rule).
+pub const TIMERS_PAGE: usize = 500;
 /// The most queued requests the server loop takes in one turn, after its due step: a seal waits
 /// at most this many requests after its time is due (spec 1s section 3).
 pub const REQUESTS_PER_TURN: usize = 1;
@@ -216,6 +219,31 @@ pub const UNCERTAIN_ABOVE: Duration = ms(1);
 pub const LEASE_ACQUIRE_BOUND: Duration = ms(8_000);
 /// The server-side statement, lock and transaction bound on the API's database sessions.
 pub const SESSION_BOUND: Duration = ms(5_000);
+/// The shortest cancel-after timeout an account may arm (plan 1zl section 7.1).
+pub const CANCEL_AFTER_MIN: Duration = ms(5_000);
+/// The longest cancel-after timeout an account may arm (plan 1zl section 7.1).
+pub const CANCEL_AFTER_MAX: Duration = ms(600_000);
+/// The cancel-after operations kept per account, so a lost answer can be read again after a
+/// later change (plan 1zl section 7.1).
+pub const TIMER_OPS_KEPT: usize = 16;
+/// An operation whose client timestamp is older than this is refused `op_expired` (plan 1zl
+/// section 7.2).
+pub const OP_WINDOW: Duration = ms(86_400_000);
+/// A wall clock and a monotonic clock that drift apart by more than this since an arm fire
+/// every armed timer (plan 1zl section 7.1, "Clock").
+pub const TIMER_WITNESS_BOUND: Duration = ms(1_000);
+/// At a start, every armed deadline at or before now plus this fires (plan 1zl section 7.1,
+/// "Leadership").
+pub const TIMER_RESTART_MARGIN: Duration = ms(1_000);
+/// The most lapse cancel-alls the service journals in a second (plan 1zl section 7.1, "Capacity").
+pub const LAPSES_PER_SECOND: u32 = 32;
+/// The most cancel-after changes waiting on the key store at once, answered or timed out: one
+/// more is refused 503 `unavailable` at once (plan 1zl section 7.1, "Capacity").
+pub const TIMER_CHANGES_WAITING: usize = 16;
+/// The window `LAPSES_PER_SECOND` counts submissions in: one second.
+pub const LAPSE_WINDOW: Duration = ms(1_000);
+/// How long the timer task waits before it tries again a lapse record the key store failed.
+pub const TIMER_RETRY: Duration = ms(250);
 
 /// How often the verifier runs a pass over the backup (spec 1n section 2).
 pub const VERIFIER_EVERY: Duration = ms(10_000);

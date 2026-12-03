@@ -398,11 +398,12 @@ key, or an AAL2 session (whose writes carry `X-CSRF-Token`, Identity item 4).
 | `GET /v1/orders/open` | read | built | → `{orders: [{id, side, price, lots, tif, batch, seq, fee_reserved, queued: [...]}]}` |
 | `GET /v1/history?from_gen=&from_seq=&limit=` | read | built; `fmt` builds | → `{entries: [{position, time, kind, fmt, body}], next}`, at most 1,000: only records whose account is the caller's, with `kind`, `fmt` and `body` exactly as the journal's lines have them |
 | `POST /v1/orders` | trade | built | `{client_id, side, price, lots, tif}` → `{reply, order}` with `reply` `accepted` or `queued`; a rejection is 409 (below) |
+| `POST /v1/orders/cancel-after` | a trade key with the `cancel_after` option, or the account's AAL2 session | built (plan 1zl X2) | `{timeout_ms, expect, op: {id, at}}` or `{resume: true, expect, op}` → `{arm, state, timeout_ms, deadline, lapse}`; item 6 |
 | `PATCH /v1/orders/{id}` | trade | built | `{price, lots, expected}` → `{reply, order, new?}` with `reply` `modified`, `replaced` or `queued` |
 | `DELETE /v1/orders/{id}` | trade | built | `{}` → `{reply, order}` with `reply` `cancelled` or `queued` |
 | `DELETE /v1/orders` | trade | built | `{}` → `{cancelled: [...], queued: [...]}` |
 | `POST /v1/faucet` | trade | built | → `{reply: "done"}`; outside production only (local and certification; rule 16); opens the account first if it is not open |
-| `POST /v1/keys`, `GET /v1/keys`, `DELETE /v1/keys/{id}` | AAL2 session | this part builds | create (`{scope, ranges}` → `{id, secret}`, once; in production 403 `environment`), list (`{keys: [{id, scope, ranges, state, addresses}]}`, `addresses` the remembered addresses, `[]` for a key with ranges), revoke (→ `{done: true}`); `POST /v1/keys/{id}/confirm` for a suspended key (→ `{done: true}`; any other state 409 `state`); and `DELETE /v1/keys/{id}/addresses` clearing the remembered addresses (→ `{done: true}`) |
+| `POST /v1/keys`, `GET /v1/keys`, `DELETE /v1/keys/{id}` | AAL2 session | this part builds | create (`{scope, ranges, cancel_after?}` → `{id, secret}`, once; in production 403 `environment`), list (`{keys: [{id, scope, ranges, state, addresses, cancel_after}]}`, `addresses` the remembered addresses, `[]` for a key with ranges), revoke (→ `{done: true}`); `POST /v1/keys/{id}/confirm` for a suspended key (→ `{done: true}`; any other state 409 `state`); `DELETE /v1/keys/{id}/addresses` clearing the remembered addresses (→ `{done: true}`); and `PUT /v1/keys/{id}/cancel-after` `{cancel_after}` giving or taking the item 6 option (→ `{id, cancel_after}`) |
 | `/auth/…` | as the table above | this part builds | Kratos, its logout flow included |
 | `GET /v1/status` | anyone, on every listener | plan 1zg slice 1 | 200 `{state: "serving", generation}` only while this process holds the lease and serves; otherwise 503 `{state, code, message, outcome}` with `state` `resuming`, `paused` or `stopped` (item 6) |
 | `GET /v1/live` | anyone, on every listener | plan 1zg slice 1 | 200 `{state}` in every state: it says only that this process answers |
@@ -459,7 +460,8 @@ section 9). `side` is `buy` or `sell`, `tif` is `gtc` or `ioc`. Every answer als
    (under `/auth/` a step-up answer also carries `flow`, the AAL2 login flow id, and Kratos's
    `Set-Cookie` from that flow; under `/v1` it carries neither, and the page steps up through
    `/auth/`), `csrf`, `environment` (key creation in production) (403);
-   `not_found` (404); `off_chain`, `state` (a key confirmed that is not `suspended`) (409); `rate` (429); `records_unavailable`,
+   `not_found` (404); `off_chain`, `state` (a key confirmed that is not `suspended`), `held`,
+   `arm_stale`, `timer_lapsed`, `not_held`, `op_conflict` (item 6) (409); `op_expired` (400); `rate` (429); `records_unavailable`,
    `records_unavailable_pending`, `opening`, `resuming` (the writer is still journaling the
    scheduled times it missed), `clock`, `stopped` (the writer has lost its lease and stopped), `unavailable` (503).
 6. **Not serving right now** (plan 1zg slice 1). Every 503 carries `Retry-After` in whole
@@ -479,6 +481,24 @@ section 9). `side` is `buy` or `sell`, `tif` is `gtc` or `ioc`. Every answer als
    - on a new generation reads `GET /v1/markets` again before it signs.
    `/auth/…` and `GET /v1/backup-position` answer 503 `stopped` once this process has lost its
    lease, as the other routes do.
+
+6. **The cancel-after timer** (plan 1zl section 7.1; built). One timer per account, in the key
+   store, not the journal. `timeout_ms` is 0 (disarm) or from `CANCEL_AFTER_MIN` (5,000) to
+   `CANCEL_AFTER_MAX` (600,000), else 400 `range`; `expect` must be the timer's arm number,
+   which rises with every change and every lapse (409 `arm_stale`, or `timer_lapsed` when a
+   lapse took that arm; both carry `timer`). `op.id` is 32 hex and `op.at` the client's Unix
+   milliseconds, within `OP_WINDOW` before and the signing window after now (else 400
+   `op_expired`); the last `TIMER_OPS_KEPT` (16) operations of the account are kept, and a
+   repeat with the same body returns the first answer (another body: 409 `op_conflict`). An
+   arm is refused 503 `clock` while the clock is not trusted. When a timer is due, its account's
+   places and modifies are refused 409 `held` and one ordinary `cancel_all` is journaled; the
+   account stays held until a new arm or `resume` (409 `not_held` if it is not held); a disarm
+   of a held timer is 409 `held`. A key without the option, or a read key, is 403 `scope`.
+   The option is off by default; it is given at create (`cancel_after: true`, in the production
+   form too) or by `PUT
+   /v1/keys/{id}/cancel-after`, for any key that is not revoked, a production key included;
+   giving it to a key without trade is 400 `permissions`, and a key of another account is 404
+   `not_found`.
 
 ## The writer's new operations
 

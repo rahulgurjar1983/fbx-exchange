@@ -6696,3 +6696,719 @@ async fn the_binary_serves_within_the_start_bound_over_an_old_journal() {
     );
     x.killed().await;
 }
+
+/// A trade key made by the key command on a new account, given the cancel-after option in the
+/// key store before its first use (plan 1zl section 7.1, "Request"), credited by the faucet,
+/// with one resting buy taken. Answers the key and its account in 32 hex digits. Its requests
+/// sign from request number `n`; it uses `n` and `n + 1`.
+async fn timed_account(x: &mut Exchange, n: u64) -> (MadeKey, String) {
+    let (key, out) = made_key(x, &["create", "--account", "new", "--scope", "trade"]).await;
+    let line: Value = serde_json::from_slice(&out.stdout).expect("one JSON line");
+    let account = line["account"].as_str().expect("an account").to_owned();
+    let changed = connect(&setting(x, "FBX_KEYS_URL"))
+        .await
+        .execute(
+            "UPDATE api_key SET cancel_after = true WHERE encode(id, 'hex') = $1",
+            &[&key.id],
+        )
+        .await
+        .expect("the option is set");
+    assert_eq!(changed, 1, "one key takes the cancel-after option");
+    let addr = x.addr().await;
+    let (status, v) = signed(addr, &key, n, ("POST", "/v1/faucet", "")).await;
+    assert_eq!(status, 200, "the faucet credits the account: {v}");
+    let (status, v) = signed(addr, &key, n + 1, ("POST", "/v1/orders", ORDER)).await;
+    assert_eq!(status, 200, "a buy rests: {v}");
+    (key, account)
+}
+
+/// Arms the key's account for `CANCEL_AFTER_MIN` at `addr` as request `n`, expecting arm
+/// `expect`; answers the deadline in Unix milliseconds.
+async fn armed(addr: SocketAddr, key: &MadeKey, n: u64, expect: u64) -> u64 {
+    let body = json!({
+        "timeout_ms": u64::try_from(fbx_budget::CANCEL_AFTER_MIN.as_millis()).expect("ms"),
+        "expect": expect,
+        "op": {"id": format!("{:032x}", rand::rng().random::<u128>()), "at": now_millis_for_test()},
+    })
+    .to_string();
+    let (status, v) = signed(addr, key, n, ("POST", "/v1/orders/cancel-after", &body)).await;
+    assert_eq!(
+        (status, v["state"].as_str()),
+        (200, Some("armed")),
+        "the arm is taken: {v}"
+    );
+    v["deadline"].as_u64().expect("a deadline")
+}
+
+/// Waits a tick at a time until the wall clock reads at or after `at`, Unix milliseconds.
+async fn wall_at(at: u64) {
+    while now_millis_for_test() < at {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "waits a tick at a time for a wall time"
+        )]
+        tokio::time::sleep(fbx_budget::TICK).await;
+    }
+}
+
+/// The journal's `cancel_all` records of `account`.
+async fn cancel_alls(x: &Exchange, account: &str) -> i64 {
+    connect(&x.journal_admin())
+        .await
+        .query_one(
+            "SELECT count(*) FROM journal WHERE (line::jsonb ->> 'kind') = 'cancel_all' \
+             AND (line::jsonb ->> 'account') = $1",
+            &[&account],
+        )
+        .await
+        .expect("a count")
+        .get(0)
+}
+
+/// The key store's timer row of `account`: its state, arm and the epoch of the process that
+/// set its last lapse.
+async fn timer_row(x: &Exchange, account: &str) -> (String, i64, Option<i64>) {
+    let row = connect(&setting(x, "FBX_KEYS_URL"))
+        .await
+        .query_one(
+            "SELECT state, arm, epoch FROM cancel_after WHERE encode(account, 'hex') = $1",
+            &[&account],
+        )
+        .await
+        .expect("the timer row");
+    (row.get(0), row.get(1), row.get(2))
+}
+
+/// Waits until the key store shows `account`'s timer `held`, or the process dies.
+async fn held_in_store(x: &mut Exchange, account: &str) -> (String, i64, Option<i64>) {
+    for _ in 0..600 {
+        let row = timer_row(x, account).await;
+        if row.0 == "held" {
+            return row;
+        }
+        if let Some(report) = x.died().await {
+            panic!("{account} held: {report}");
+        }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "polls every 100 ms until the store shows the lapse held; 600 polls are the failure bound"
+        )]
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let report = x.killed().await;
+    panic!(
+        "{account} never held in the store: {:?} {report}",
+        timer_row(x, account).await
+    );
+}
+
+/// A buy by `key` at `addr` as request `n` and on: never taken; answered 409 `held`, after any
+/// 503 `records_unavailable` while the new writer archives what the old one left.
+async fn place_held(addr: SocketAddr, key: &MadeKey, n: u64) {
+    for i in 0..RESUMING_TRIES {
+        let (status, v) = signed(addr, key, n + i, ("POST", "/v1/orders", ORDER)).await;
+        assert_ne!(status, 200, "no place is taken for a lapsed account: {v}");
+        if (status, v["code"].as_str()) != (503, Some("records_unavailable")) {
+            assert_eq!(
+                (status, v["code"].as_str()),
+                (409, Some("held")),
+                "the place is refused held: {v}"
+            );
+            return;
+        }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "asks again every 100 ms while the records are unavailable"
+        )]
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("the place still answered 503 records_unavailable after {RESUMING_TRIES} tries");
+}
+
+/// Ends every session of the key store: a standby's connections die while it waits.
+async fn key_store_sessions_end(x: &Exchange) {
+    connect(&setting(x, "FBX_KEYS_URL"))
+        .await
+        .execute(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
+             WHERE datname = current_database() AND pid <> pg_backend_pid()",
+            &[],
+        )
+        .await
+        .expect("every other session of the key store is ended");
+}
+
+#[tokio::test]
+async fn a_takeover_whose_cancel_after_deadline_passes_during_the_take_holds_before_any_place_and_cancels_once()
+ {
+    let mut x = exchange_with(SYNCED, &[("FBX_HOLDER", "writer-a")]).await;
+    x.serving().await;
+    let writer_addr = x.addr().await;
+    let (key, account) = timed_account(&mut x, 1).await;
+    let (epoch, _) = lease_row(&x).await;
+    let fifo = x.dir.path().join("take_connect");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo")
+            .success()
+    );
+    x.settings.push((
+        "FBX_TEST_PAUSE".to_owned(),
+        format!("take_connect:{}", fifo.display()),
+    ));
+    let (mut writer, _writer_out) = x.beside("standby-b");
+    answers_standby(&mut x).await;
+    let deadline = armed(writer_addr, &key, 3, 0).await;
+    key_store_sessions_end(&x).await;
+    writer.kill().await.expect("the writer is killed");
+    fbx_test_db::advance_lease_clock(&x.journal_admin(), LEASE_GONE).await;
+    let held = holding(&fifo, fbx_budget::MIN_LEASE).await;
+    assert!(
+        now_millis_for_test() < deadline,
+        "the lease is taken before the deadline"
+    );
+    assert_eq!(lease_row(&x).await, (epoch + 1, "standby-b".to_owned()));
+    assert_eq!(
+        cancel_alls(&x, &account).await,
+        0,
+        "nothing is cancelled before the deadline"
+    );
+    wall_at(deadline + 1).await;
+    drop(held);
+    x.serving_after_standby().await;
+    place_held(x.addr().await, &key, 4).await;
+    let (_, _, lapsed_by) = held_in_store(&mut x, &account).await;
+    assert_eq!(
+        lapsed_by,
+        Some(epoch + 1),
+        "the new writer recorded the lapse"
+    );
+    assert_eq!(
+        cancel_alls(&x, &account).await,
+        1,
+        "the deadline that passed in the take is cancelled once"
+    );
+}
+
+#[tokio::test]
+async fn a_takeover_after_cancel_after_deadlines_passed_holds_before_any_place_and_cancels_each_once()
+ {
+    let mut x = exchange_with(SYNCED, &[("FBX_HOLDER", "writer-a")]).await;
+    x.serving().await;
+    let writer_addr = x.addr().await;
+    let (fired, fired_account) = timed_account(&mut x, 1).await;
+    let (owed, owed_account) = timed_account(&mut x, 1).await;
+    let (epoch, _) = lease_row(&x).await;
+    armed(writer_addr, &fired, 3, 0).await;
+    let (_, _, lapsed_by) = held_in_store(&mut x, &fired_account).await;
+    assert_eq!(
+        lapsed_by,
+        Some(epoch),
+        "the old writer fired its own deadline"
+    );
+    let (mut writer, _writer_out) = x.beside("standby-b");
+    answers_standby(&mut x).await;
+    let deadline = armed(writer_addr, &owed, 3, 0).await;
+    key_store_sessions_end(&x).await;
+    writer.kill().await.expect("the writer is killed");
+    wall_at(deadline + 1).await;
+    answers_standby(&mut x).await;
+    assert_eq!(
+        (
+            timer_row(&x, &owed_account).await.0,
+            cancel_alls(&x, &owed_account).await
+        ),
+        ("armed".to_owned(), 0),
+        "a standby fires nothing past a deadline"
+    );
+    fbx_test_db::advance_lease_clock(&x.journal_admin(), LEASE_GONE).await;
+    x.serving_after_standby().await;
+    let addr = x.addr().await;
+    place_held(addr, &owed, 4).await;
+    place_held(addr, &fired, 4).await;
+    let (_, _, lapsed_by) = held_in_store(&mut x, &owed_account).await;
+    assert_eq!(
+        lapsed_by,
+        Some(epoch + 1),
+        "the new writer recorded the owed lapse"
+    );
+    assert_eq!(
+        (
+            cancel_alls(&x, &fired_account).await,
+            cancel_alls(&x, &owed_account).await
+        ),
+        (1, 1),
+        "the old writer's cancel-all is not sent again and the owed one is sent once"
+    );
+}
+
+#[tokio::test]
+async fn a_standby_with_a_cancel_after_deadline_due_journals_nothing_and_moves_no_timer() {
+    let mut x = exchange_with(SYNCED, &[("FBX_HOLDER", "writer-a")]).await;
+    x.serving().await;
+    let writer_addr = x.addr().await;
+    let (key, account) = timed_account(&mut x, 1).await;
+    let lease = lease_row(&x).await;
+    let (mut writer, _writer_out) = x.beside("standby-b");
+    answers_standby(&mut x).await;
+    let deadline = armed(writer_addr, &key, 3, 0).await;
+    let holder = connect(&x.journal_admin()).await;
+    holder
+        .batch_execute("BEGIN; SELECT 1 FROM lease WHERE id = 1 FOR SHARE")
+        .await
+        .expect("a superuser session holds the lease row");
+    writer.kill().await.expect("the writer is killed");
+    let row = timer_row(&x, &account).await;
+    assert_eq!(
+        row,
+        ("armed".to_owned(), 1, None),
+        "the timer is armed when the writer is killed"
+    );
+    let records = x.records().await.len();
+    fbx_test_db::advance_lease_clock(&x.journal_admin(), LEASE_GONE).await;
+    wall_at(deadline + u64::try_from(fbx_budget::LAPSE_WINDOW.as_millis()).expect("ms")).await;
+    answers_standby(&mut x).await;
+    assert_eq!(
+        lease_row(&x).await,
+        lease,
+        "the standby never took the lease"
+    );
+    assert_eq!(
+        (x.records().await.len(), timer_row(&x, &account).await),
+        (records, row),
+        "a standby past a due deadline journals nothing and moves no timer"
+    );
+    assert_eq!(cancel_alls(&x, &account).await, 0);
+    x.killed().await;
+    holder
+        .batch_execute("COMMIT")
+        .await
+        .expect("the row is let go");
+}
+
+/// A cancel-after body: `timeout_ms` from `expect`, as operation `op`.
+fn cancel_after_body(timeout_ms: u64, expect: u64, op: &str) -> String {
+    json!({
+        "timeout_ms": timeout_ms,
+        "expect": expect,
+        "op": {"id": op, "at": now_millis_for_test()},
+    })
+    .to_string()
+}
+
+/// Makes a FIFO stop point named `name` in `dir`.
+fn stop_point(dir: &Path, name: &str) -> PathBuf {
+    let fifo = dir.join(name);
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo")
+            .success()
+    );
+    fifo
+}
+
+/// Writer A on a real clock, with two stop points: `timer_commit` (a cancel-after change, after
+/// the service's check and before the key store) and `lapse_cancel` (the service, before it
+/// journals a lapse's cancel-all). The account is armed for `CANCEL_AFTER_MIN`; a re-arm for
+/// `CANCEL_AFTER_MAX` is sent a second before the deadline, so its check passes, and is held at
+/// `timer_commit` until the deadline has passed and A, having fired, is held at `lapse_cancel`.
+/// Then the re-arm goes on to the store, and the test waits until it committed or a lookup bound
+/// passed (plan 1zl section 7.1, "The protocol": the review's P1 walk). Answers the exchange
+/// (still driving A), the key, the account, A's lease epoch, the re-arm's body to send again,
+/// and A held at `lapse_cancel` by the returned writer end of its FIFO.
+async fn rearm_checked_in_time_and_committed_late(
+    fifos: &Path,
+) -> (Exchange, MadeKey, String, i64, String, std::fs::File) {
+    rearm_committed_late_with(fifos).await.0
+}
+
+/// [`rearm_checked_in_time_and_committed_late`], with the `timer_commit` stop point's FIFO,
+/// which A still has for every later change.
+async fn rearm_committed_late_with(
+    fifos: &Path,
+) -> (
+    (Exchange, MadeKey, String, i64, String, std::fs::File),
+    PathBuf,
+) {
+    let commit = stop_point(fifos, "timer_commit");
+    let lapse = stop_point(fifos, "lapse_cancel");
+    let pause = format!(
+        "timer_commit:{},lapse_cancel:{}",
+        commit.display(),
+        lapse.display()
+    );
+    let mut x = exchange_with(
+        SYNCED,
+        &[
+            ("FBX_HOLDER", "writer-a"),
+            ("FBX_TEST_PAUSE", pause.as_str()),
+        ],
+    )
+    .await;
+    x.serving().await;
+    let addr = x.addr().await;
+    let (key, account) = timed_account(&mut x, 1).await;
+    let (epoch, _) = lease_row(&x).await;
+    x.settings.retain(|(k, _)| k != "FBX_TEST_PAUSE");
+    let (deadline, ()) = tokio::join!(armed(addr, &key, 3, 0), async {
+        drop(holding(&commit, fbx_budget::MIN_LEASE).await);
+    });
+    let second = u64::try_from(Duration::from_secs(1).as_millis()).expect("ms");
+    wall_at(deadline - second).await;
+    let op = format!("{:032x}", rand::rng().random::<u128>());
+    let ms = u64::try_from(fbx_budget::CANCEL_AFTER_MAX.as_millis()).expect("ms");
+    let body = cancel_after_body(ms, 1, &op);
+    let (_, in_store) = tokio::join!(
+        signed(addr, &key, 4, ("POST", "/v1/orders/cancel-after", &body)),
+        async {
+            let in_store = holding(&commit, fbx_budget::MIN_LEASE).await;
+            assert!(
+                now_millis_for_test() < deadline,
+                "the re-arm was checked before the deadline"
+            );
+            in_store
+        }
+    );
+    wall_at(deadline + 1).await;
+    let held = holding(&lapse, fbx_budget::MIN_LEASE).await;
+    drop(in_store);
+    let keys = connect(&setting(&x, "FBX_KEYS_URL")).await;
+    let from = std::time::Instant::now();
+    while from.elapsed() < fbx_budget::LOOKUP_BOUND {
+        let kept: i64 = keys
+            .query_one(
+                "SELECT count(*) FROM cancel_after_op WHERE encode(id, 'hex') = $1",
+                &[&op],
+            )
+            .await
+            .expect("a count")
+            .get(0);
+        if kept > 0 {
+            break;
+        }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "asks a tick at a time, for at most a lookup bound, whether the re-arm committed"
+        )]
+        tokio::time::sleep(fbx_budget::TICK).await;
+    }
+    ((x, key, account, epoch, body, held), commit)
+}
+
+/// The outcome the protocol owes, whoever serves: the re-arm that committed after the deadline
+/// is refused `timer_lapsed` when sent again, the account's places are refused `held`, the
+/// lapse recorded by the process of lease epoch `epoch` is `held` in the store, and the resting
+/// order was cancelled once. `commit` is the `timer_commit` stop point the serving process still
+/// has, if it does: the change sent again is let through it.
+async fn rearm_refused_and_old_orders_cancelled(
+    x: &mut Exchange,
+    (key, account, epoch, body): (&MadeKey, &str, i64, &str),
+    commit: Option<&Path>,
+) {
+    let addr = x.addr().await;
+    place_held(addr, key, 5).await;
+    let (_, _, lapsed_by) = held_in_store(x, account).await;
+    assert_eq!(lapsed_by, Some(epoch), "the lapse is recorded by A");
+    assert_eq!(
+        cancel_alls(x, account).await,
+        1,
+        "the resting order is cancelled once"
+    );
+    let ((status, v), ()) = tokio::join!(
+        signed(addr, key, 6, ("POST", "/v1/orders/cancel-after", body)),
+        async {
+            if let Some(fifo) = commit {
+                drop(holding(fifo, fbx_budget::MIN_LEASE).await);
+            }
+        }
+    );
+    assert_eq!(
+        (status, v["code"].as_str()),
+        (409, Some("timer_lapsed")),
+        "the re-arm that would have committed after the deadline is refused: {v}"
+    );
+}
+
+#[tokio::test]
+async fn a_rearm_checked_before_the_deadline_and_committed_after_it_is_refused_and_the_old_orders_are_cancelled()
+ {
+    let fifos = tempfile::tempdir().expect("a directory");
+    let ((mut x, key, account, epoch, body, held), commit) =
+        rearm_committed_late_with(fifos.path()).await;
+    drop(held);
+    rearm_refused_and_old_orders_cancelled(&mut x, (&key, &account, epoch, &body), Some(&commit))
+        .await;
+}
+
+#[tokio::test]
+async fn a_rearm_checked_before_the_deadline_and_committed_after_it_is_refused_and_a_takeover_cancels_the_old_orders()
+ {
+    let fifos = tempfile::tempdir().expect("a directory");
+    let (mut x, key, account, epoch, body, held) =
+        rearm_checked_in_time_and_committed_late(fifos.path()).await;
+    let (mut writer, _writer_out) = x.beside("standby-b");
+    answers_standby(&mut x).await;
+    writer.kill().await.expect("the writer is killed");
+    drop(held);
+    fbx_test_db::advance_lease_clock(&x.journal_admin(), LEASE_GONE).await;
+    x.serving_after_standby().await;
+    rearm_refused_and_old_orders_cancelled(&mut x, (&key, &account, epoch, &body), None).await;
+}
+
+#[tokio::test]
+async fn a_rearm_checked_before_the_deadline_and_committed_after_it_is_refused_and_a_restart_cancels_the_old_orders()
+ {
+    let fifos = tempfile::tempdir().expect("a directory");
+    let (mut x, key, account, epoch, body, held) =
+        rearm_checked_in_time_and_committed_late(fifos.path()).await;
+    x.child.kill().await.expect("the writer is killed");
+    drop(held);
+    fbx_test_db::advance_lease_clock(&x.journal_admin(), LEASE_GONE).await;
+    x.respawn();
+    x.serving_after_a_killed_writer().await;
+    rearm_refused_and_old_orders_cancelled(&mut x, (&key, &account, epoch, &body), None).await;
+}
+
+/// A `PostgreSQL` path that forwards both ways until the client sends a message holding
+/// `needle`; from then on it forwards nothing and never closes, as a silently dead network.
+async fn falls_silent_at(upstream: String, needle: &'static [u8]) -> SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a port");
+    let addr = listener.local_addr().expect("an address");
+    tokio::spawn(async move {
+        while let Ok((inbound, _)) = listener.accept().await {
+            let upstream = upstream.clone();
+            tokio::spawn(async move {
+                let Ok(out) = tokio::net::TcpStream::connect(upstream).await else {
+                    return;
+                };
+                let (mut from_client, mut to_client) = inbound.into_split();
+                let (mut from_server, mut to_server) = out.into_split();
+                let silent = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let hushed = std::sync::Arc::clone(&silent);
+                tokio::spawn(async move {
+                    let mut buf = [0_u8; 8192];
+                    while let Ok(n) = from_client.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        if buf[..n].windows(needle.len()).any(|w| w == needle) {
+                            hushed.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        if !hushed.load(std::sync::atomic::Ordering::SeqCst)
+                            && to_server.write_all(&buf[..n]).await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                    std::future::pending::<()>().await;
+                });
+                let mut buf = [0_u8; 8192];
+                while let Ok(n) = from_server.read(&mut buf).await {
+                    if n == 0 || silent.load(std::sync::atomic::Ordering::SeqCst) {
+                        break;
+                    }
+                    if to_client.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+                std::future::pending::<()>().await;
+            });
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn a_key_store_silent_at_the_start_s_timer_load_ends_the_start_inside_a_lease_and_gives_the_lease_back()
+ {
+    let tag: u64 = rand::rng().random();
+    let (real, _silent) = database(tag, "silent").await;
+    let proxy = falls_silent_at(host_port(&real), b"ORDER BY account LIMIT").await;
+    let url = through(&real, proxy);
+    let mut x = exchange_with(SYNCED, &[("FBX_KEYS_URL", url.as_str())]).await;
+    let stderr = tokio::time::timeout(fbx_budget::MIN_LEASE, x.exit())
+        .await
+        .expect("the start ends inside a lease instead of waiting on a silent key store");
+    assert!(
+        stderr.contains("cancel-after timers at the start"),
+        "{stderr}"
+    );
+    let free: bool = connect(&x.journal_admin())
+        .await
+        .query_one(
+            "SELECT expires_at <= clock_timestamp() FROM lease WHERE id = 1",
+            &[],
+        )
+        .await
+        .expect("the writer lease row")
+        .get(0);
+    assert!(
+        free,
+        "a start whose timer load timed out gives the writer lease back, so a standby need not wait a lease"
+    );
+}
+
+/// The account's open orders at `addr`, read by `key` as request `n`.
+async fn open_orders(addr: SocketAddr, key: &MadeKey, n: u64) -> Vec<Value> {
+    let (status, v) = signed(addr, key, n, ("GET", "/v1/orders/open", "")).await;
+    assert_eq!(status, 200, "the open orders are read: {v}");
+    v["orders"]
+        .as_array()
+        .cloned()
+        .unwrap_or_else(|| panic!("the open orders are an array: {v}"))
+}
+
+/// The newest `balance` record the journal holds for `account`'s USDT: available and reserved.
+async fn journal_usdt(x: &Exchange, account: &str) -> (String, String) {
+    let row = connect(&x.journal_admin())
+        .await
+        .query_one(
+            "SELECT line::jsonb -> 'body' ->> 'available', line::jsonb -> 'body' ->> 'reserved' \
+             FROM journal WHERE (line::jsonb ->> 'kind') = 'balance' \
+             AND (line::jsonb ->> 'account') = $1 \
+             AND upper(line::jsonb -> 'body' ->> 'asset') = 'USDT' ORDER BY seq DESC LIMIT 1",
+            &[&account],
+        )
+        .await
+        .expect("the account's newest USDT balance record");
+    (row.get(0), row.get(1))
+}
+
+/// Asserts that the USDT balance `served` equals the journal's newest balance record.
+async fn usdt_is_journal(x: &Exchange, served: &Value, account: &str) {
+    let (available, reserved) = journal_usdt(x, account).await;
+    assert_eq!(
+        (
+            served["usdt_available"].as_str(),
+            served["usdt_reserved"].as_str()
+        ),
+        (Some(available.as_str()), Some(reserved.as_str())),
+        "the served USDT balance is the journal's newest balance record: {served}"
+    );
+}
+
+/// The account's balances at `addr`, read by `key` as request `n`, without the watermark.
+async fn balances(addr: SocketAddr, key: &MadeKey, n: u64) -> Value {
+    let (status, mut v) = signed(addr, key, n, ("GET", "/v1/balance", "")).await;
+    assert_eq!(status, 200, "the balance is read: {v}");
+    if let Some(fields) = v.as_object_mut() {
+        fields.remove("watermark");
+        fields.remove("generation");
+    }
+    v
+}
+
+/// The documented re-arm after a lapse, by `key` at `addr` as requests `n` and `n + 1`: a re-arm
+/// naming the lapsed arm is refused `timer_lapsed` with the row, whose arm is `lapse`, and a re-arm
+/// from that arm is taken.
+async fn rearmed_from_held(addr: SocketAddr, key: &MadeKey, n: u64, lapse: i64) {
+    let ms = u64::try_from(fbx_budget::CANCEL_AFTER_MIN.as_millis()).expect("ms");
+    let late = cancel_after_body(ms, 1, &format!("{:032x}", rand::rng().random::<u128>()));
+    let (status, v) = signed(addr, key, n, ("POST", "/v1/orders/cancel-after", &late)).await;
+    assert_eq!(
+        (status, v["code"].as_str()),
+        (409, Some("timer_lapsed")),
+        "a re-arm naming the lapsed arm is refused with the row: {v}"
+    );
+    let now_arm = v["timer"]["arm"].as_u64().expect("the row's arm");
+    assert_eq!(i64::try_from(now_arm).expect("an arm"), lapse);
+    let rearm = cancel_after_body(
+        u64::try_from(fbx_budget::CANCEL_AFTER_MAX.as_millis()).expect("ms"),
+        now_arm,
+        &format!("{:032x}", rand::rng().random::<u128>()),
+    );
+    let (status, v) = signed(
+        addr,
+        key,
+        n + 1,
+        ("POST", "/v1/orders/cancel-after", &rearm),
+    )
+    .await;
+    assert_eq!(
+        (status, v["state"].as_str()),
+        (200, Some("armed")),
+        "the client re-arms from held, as the documented rule says: {v}"
+    );
+}
+
+#[tokio::test]
+async fn a_bot_that_stops_re_arming_has_its_orders_cancelled_stays_held_across_a_restart_and_trades_again_after_re_arming()
+ {
+    let mut x = exchange_with(SYNCED, &[("FBX_HOLDER", "writer-a")]).await;
+    x.serving().await;
+    let addr = x.addr().await;
+    let (key, account) = timed_account(&mut x, 1).await;
+    let second = r#"{"client_id":2,"lots":1,"price":5900000,"side":"buy","tif":"gtc"}"#;
+    let (status, v) = signed(addr, &key, 3, ("POST", "/v1/orders", second)).await;
+    assert_eq!(status, 200, "a second buy rests: {v}");
+    assert_eq!(open_orders(addr, &key, 4).await.len(), 2, "two orders rest");
+    let deadline = armed(addr, &key, 5, 0).await;
+    wall_at(deadline + 1).await;
+    place_held(addr, &key, 6).await;
+    let (state, lapse, _) = held_in_store(&mut x, &account).await;
+    assert_eq!(state, "held");
+    assert_eq!(cancel_alls(&x, &account).await, 1, "one cancel-all");
+    let n = 6 + RESUMING_TRIES;
+    assert!(
+        open_orders(addr, &key, n).await.is_empty(),
+        "both resting orders are cancelled"
+    );
+    let before = balances(addr, &key, n + 1).await;
+    assert_eq!(
+        journal_usdt(&x, &account).await.1,
+        "0",
+        "the journal shows no USDT reserved once both orders are cancelled"
+    );
+    let (epoch, _) = lease_row(&x).await;
+    x.child.kill().await.expect("the writer is killed");
+    fbx_test_db::advance_lease_clock(&x.journal_admin(), LEASE_GONE).await;
+    x.respawn();
+    x.serving_after_a_killed_writer().await;
+    let addr = x.addr().await;
+    place_held(addr, &key, n + 2).await;
+    let n = n + 2 + RESUMING_TRIES;
+    assert!(
+        open_orders(addr, &key, n).await.is_empty(),
+        "nothing is re-opened by the restart"
+    );
+    assert_eq!(
+        timer_row(&x, &account).await.0,
+        "held",
+        "the account is still held after the restart"
+    );
+    assert_eq!(
+        balances(addr, &key, n + 1).await,
+        before,
+        "the balances the successor rebuilt from the journal equal those served before"
+    );
+    assert_eq!(
+        cancel_alls(&x, &account).await,
+        1,
+        "no cancel-all is added by the restart"
+    );
+    usdt_is_journal(&x, &before, &account).await;
+    rearmed_from_held(addr, &key, n + 2, lapse).await;
+    let third = r#"{"client_id":3,"lots":1,"price":5800000,"side":"buy","tif":"gtc"}"#;
+    let (status, v) = signed(addr, &key, n + 4, ("POST", "/v1/orders", third)).await;
+    assert_eq!(status, 200, "the account trades again: {v}");
+    assert_eq!(open_orders(addr, &key, n + 5).await.len(), 1);
+    let (status, v) = signed(addr, &key, n + 6, ("DELETE", "/v1/orders", "")).await;
+    assert_eq!(status, 200, "the client cancels its new order: {v}");
+    assert_eq!(
+        balances(addr, &key, n + 7).await,
+        before,
+        "with nothing resting the reserves are released and the balances are as before"
+    );
+    usdt_is_journal(&x, &balances(addr, &key, n + 8).await, &account).await;
+    assert_eq!(
+        lease_row(&x).await.0,
+        epoch + 1,
+        "one restart, one new lease epoch"
+    );
+}
