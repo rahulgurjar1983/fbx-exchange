@@ -75,7 +75,7 @@ command -v sed >/dev/null || { echo "sed is required" >&2; exit 1; }
 command -v flock >/dev/null || { echo "flock is required" >&2; exit 1; }
 [ -x "$minio_bin" ] || { echo "MinIO is required at $minio_bin (crates/fbx-io/README.md)" >&2; exit 1; }
 command -v sha256sum >/dev/null || { echo "sha256sum is required" >&2; exit 1; }
-command -v nproc >/dev/null || { echo "nproc is required" >&2; exit 1; }
+command -v getconf >/dev/null || { echo "getconf is required" >&2; exit 1; }
 minio_commit=9e49d5e7a648f00e26f2246f4dc28e6b07f8c84a
 minio_sha256=ac0e948b4a1a1bbeab417ae50468a0a20d4f211f516576df7fd1042a14ef5fcb
 minio_got="$(sha256sum "$minio_bin" | cut -d ' ' -f 1)"
@@ -83,9 +83,9 @@ minio_got="$(sha256sum "$minio_bin" | cut -d ' ' -f 1)"
   || { echo "$minio_bin has sha256 $minio_got, not $minio_sha256: build MinIO commit $minio_commit with check/minio-getconfig-race.patch (crates/fbx-io/README.md)" >&2; exit 1; }
 
 stop_pg
-tests_at_once="${RUST_TEST_THREADS:-$(nproc)}"
+tests_at_once="${RUST_TEST_THREADS:-$(getconf _NPROCESSORS_ONLN)}"
 most_per_test=16
-root_per_test=1
+root_per_test=2
 superuser_reserved=3
 max_connections=$((tests_at_once * (most_per_test + root_per_test) + superuser_reserved))
 docker run -d --name "$pg" --label "fbx.test-env.root=$root" --tmpfs /var/lib/postgresql/data:rw,size=1g \
