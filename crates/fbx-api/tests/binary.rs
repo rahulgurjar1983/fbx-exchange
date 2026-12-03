@@ -1162,6 +1162,30 @@ async fn an_interrupted_exchange_releases_its_lease_and_the_next_starts_at_once(
     released_on("INT").await;
 }
 
+#[tokio::test]
+async fn an_exchange_interrupted_as_soon_as_it_answers_releases_its_lease_and_the_next_starts_at_once()
+ {
+    let fifos = tempfile::tempdir().expect("a directory");
+    let fifo = fifos.path().join("serving");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo")
+            .success()
+    );
+    let pause = format!("serving:{}", fifo.display());
+    let mut x = exchange_with(SYNCED, &[("FBX_TEST_PAUSE", pause.as_str())]).await;
+    let held = holding(&fifo, fbx_budget::START_BOUND).await;
+    x.serving().await;
+    x.signal("INT");
+    drop(held);
+    x.exits_cleanly().await;
+    x.settings.retain(|(k, _)| k != "FBX_TEST_PAUSE");
+    x.respawn();
+    x.serving().await;
+}
+
 /// One raw answer: its status, its `Retry-After` in whole seconds if it has one, and its JSON
 /// body, or `None` when nothing answers.
 async fn told(addr: SocketAddr, method: &str, path: &str) -> Option<(u16, Option<u64>, Value)> {

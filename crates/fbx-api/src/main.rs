@@ -1805,13 +1805,14 @@ async fn serve(
     )?;
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(|e| format!("shutdown signal: {e}"))?;
+    let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+        .map_err(|e| format!("shutdown signal: {e}"))?;
     listeners::serve(listeners, routers, async {
+        #[cfg(feature = "test-util")]
+        pause_for_test("serving").await?;
         watched.spawn(async move { format!("the archive walk ended: {}", walk.await) });
         tokio::select! {
-            result = tokio::signal::ctrl_c() => match result {
-                Ok(()) => app.shutdown().await,
-                Err(e) => Err(format!("shutdown signal: {e}")),
-            },
+            _ = interrupt.recv() => app.shutdown().await,
             _ = terminate.recv() => app.shutdown().await,
             cause = app.stopped() => Err(format!("the writer stopped: {cause}")),
             ended = watched.join_next() => Err(match ended {
