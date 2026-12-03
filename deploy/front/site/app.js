@@ -1104,7 +1104,7 @@
     const strip = el("div", { class: "strip", "data-views": "trade" },
       el("p", { class: "market", text: String(m.market) }),
       el("p", { id: "p-reference", "aria-label": "Reference" }),
-      ...(OPERATOR_ON ? [el("p", { id: "p-outside", "aria-label": "Outside price" })] : []),
+      ...(OPERATOR_ON ? [el("p", { id: "p-outside" })] : []),
       ...(OPERATOR_ON ? [el("p", { id: "p-operator", class: "operator-note", role: "note", "aria-label": "Operator test liquidity" },
         el("span", { class: "operator-long", text: OPERATOR_WORDS }), el("span", { class: "operator-short", text: OPERATOR_SHORT }))] : []),
       el("dl", { class: "facts" },
