@@ -22,6 +22,7 @@ of its changed paths' classes, from the merge base, renames as two paths.
 |---|---|---|
 | docs | `specs/`, `docs/`, `README.md`, `.gitignore` | none beyond `docs` |
 | page | `deploy/front/site/`, page checks (`page_contrast*`, `page_logo*`, `try_page*`, `check/page_e2e.*.compose.yaml`) | `page-main`, `page-funds` |
+| page-pilot | `deploy/front/site/index.html`, `icon.svg`, `vendor/` (the records suite's `check/pilot_front.py:41`, `:280` serves and fingerprints them) | page jobs, `deploy-records` |
 | page-stack | `check/page_e2e.py`, `check/page_e2e/`, `check/page_e2e.compose.yaml` (the identity check imports them) | page jobs, `docker-smoke` |
 | rust | crate READMEs, `crates/fbx-test-db`, `clippy.toml` | `check` |
 | api | `crates/fbx-api` except below | `check`, `docker-smoke`, `page-main`, `page-funds` |
@@ -111,7 +112,24 @@ Moved to FULL and `aws` only: the check-script self-tests and Python oracles (ab
 deployment suites for a Rust change, the browser suite for a non-API Rust change, everything on
 `main` after a merge but `quick`. Dropped: nothing; every step still runs in FULL.
 
-## 7. Verification
+## 7. Codex review, round 1, and rulings
+
+File `~/claude/fbx-next/design-review-2026-11-18/ci-risk-codex1.txt`. It found no way for `ci-gate`
+to pass a failed, cancelled or wrongly skipped selected job.
+
+1. P1, a page change skips `check/pilot_front.py` in `deploy-records`. ACCEPTED in part: the files it
+   serves by name and fingerprints (`index.html`, `icon.svg`, `vendor/`) are class `page-pilot`, which
+   also runs `deploy-records`, and the release rule does not let them follow a FULL run. REBUTTED for
+   `app.css`, `app.js` and the logos: `page-main`'s cache check serves the same files through
+   `deploy/front/Caddyfile` and checks status, `no-cache` and the `?v=<sha256>` names; the pilot's
+   Caddyfile is class `aws`.
+2. P1, the release rule is advisory. ACCEPTED as stated in section 4: wiring it into the rollout is
+   the owner's call (open question), not this PR.
+3. P2, `test_db_leftovers.sh` no longer runs after the selftests. REBUTTED: on `main` it ran right
+   after the Rust tests and before "spec checks" (`git show origin/main:.github/workflows/ci.yml`,
+   lines 94-95 and 112), as it does now in `check`; no context was lost.
+
+## 8. Verification
 
 | Check | Command | Red how |
 |---|---|---|
