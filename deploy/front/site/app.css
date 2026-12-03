@@ -646,6 +646,13 @@ code {
   font-size: var(--text-sm);
 }
 
+.operator-note {
+  flex-basis: 100%;
+  color: var(--color-text-muted);
+  font-size: var(--text-xs);
+  line-height: var(--leading-tight);
+}
+
 .ref-price {
   font-size: var(--text-2xl);
   font-weight: var(--weight-bold);

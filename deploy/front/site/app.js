@@ -5,6 +5,8 @@
   const HISTORY_SHOWN = 1000;
   const RECENT_SHOWN = 5;
   const VIEWS = ["trade", "orders", "history", "funds", "account"];
+  const OPERATOR_WORDS = "Operator test liquidity: the exchange runs a bot that quotes on this market with test funds, around Coinbase's BTC-USDT price. It can set the batch price and may trade with you.";
+  const OPERATOR_ON = document.querySelector('meta[name="fbx-operator-liquidity"]')?.content === "on";
   const NAV = [["trade", "Trade"], ["orders", "Orders"], ["history", "History"], ["funds", "Funds"], ["account", "Account"]];
   const ICONS = {
     trade: ["M4 17l5-5 4 4 7-8", "M15 8h5v5"],
@@ -1097,6 +1099,7 @@
     const strip = el("div", { class: "strip", "data-views": "trade" },
       el("p", { class: "market", text: String(m.market) }),
       el("p", { id: "p-reference", "aria-label": "Reference" }),
+      ...(OPERATOR_ON ? [el("p", { id: "p-operator", class: "operator-note", role: "note", "aria-label": "Operator test liquidity", text: OPERATOR_WORDS })] : []),
       el("dl", { class: "facts" },
         fact("Buy price accepted now", "f-buy"), fact("Sell price accepted now", "f-sell"),
         fact("Batch", null, `every ${seconds(s.sealMs)}`), fact("Tick · lot", null, `${m.tick} · ${m.lot}`),
