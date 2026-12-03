@@ -664,6 +664,7 @@
 
   function screen(title, ...children) {
     trading = null;
+    shownView = "";
     chrome(false);
     app.replaceChildren(el("section", {}, el("h2", { text: title }), ...children));
   }
@@ -1114,13 +1115,14 @@
       el("p", { id: "size-hint" }),
       choices("tif", "Time in force", [["GTC", "Good till cancelled"], ["IOC", "Next batch only"]], "seg"),
       el("p", { id: "tif-hint", hidden: "", text: IOC_HINT }),
-      el("dl", { class: "summary" }, el("dt", { id: "amount-label" }), el("dd", { id: "amount" })),
-      el("p", { id: "fee-rule", class: "hint" }),
-      el("button", { type: "submit", id: "go", class: "go", text: "Buy BTC" }),
-      el("p", { id: "order-outcome", class: "outcome", "aria-label": "Order outcome" }),
-      el("p", { id: "pending-order", "aria-label": "Pending order" }),
-      el("p", { id: "p-note", "aria-label": "Order note" }),
-      el("p", { id: "p-check", "aria-label": "Pre-check" }),
+      el("div", { class: "ticket-foot" },
+        el("dl", { class: "summary" }, el("dt", { id: "amount-label" }), el("dd", { id: "amount" })),
+        el("p", { id: "fee-rule", class: "hint" }),
+        el("button", { type: "submit", id: "go", class: "go", text: "Buy BTC" }),
+        el("p", { id: "order-outcome", class: "outcome", "aria-label": "Order outcome" }),
+        el("p", { id: "pending-order", "aria-label": "Pending order" }),
+        el("p", { id: "p-note", "aria-label": "Order note" }),
+        el("p", { id: "p-check", "aria-label": "Pre-check" })),
       el("p", { class: "orders-line phone-only" }, el("span", { id: "orders-summary", text: "No open orders" }), el("a", { href: "#orders", text: "View" })));
     ticket.classList.add("ticket");
     const views = el("div", { class: "views" }, strip,
@@ -1160,7 +1162,8 @@
           el("button", { type: "submit", text: "Create key" })),
         el("div", { id: "new-key" }),
         el("button", { type: "button", text: "Refresh keys", on: { click: () => once(() => readKeys(false)) } }),
-        el("table", { "aria-label": "API keys" }, el("thead", {}, el("tr", {}, ...["Key", "Scope", "State", "Ranges", "Addresses", ""].map((h) => el("th", { text: h })))), el("tbody", { id: "keys" }))),
+        el("p", { class: "empty", id: "keys-empty", text: "No API keys yet. A key lets a program read or trade for this account." }),
+        el("table", { "aria-label": "API keys", id: "keys-table", hidden: "" }, el("thead", {}, el("tr", {}, ...["Key", "Scope", "State", "Ranges", "Addresses", ""].map((h) => el("th", { text: h })))), el("tbody", { id: "keys" }))),
       card("c-security", "account",
         head("c-security", ["Security"]),
         el("p", {}, el("button", { type: "button", text: "Change password", on: { click: () => once(async () => showChangePassword()) } })),
@@ -1199,7 +1202,10 @@
       if (a.dataset.view === v) a.setAttribute("aria-current", "page");
       else a.removeAttribute("aria-current");
     }
-    if (v !== shownView) window.scrollTo(0, 0);
+    if (v !== shownView) {
+      window.scrollTo(0, 0);
+      if (shownView && !s.pending.size) say("");
+    }
     shownView = v;
   }
 
@@ -2768,7 +2774,10 @@
   function renderKeys(keys) {
     const body = document.getElementById("keys");
     if (!body) return;
-    body.replaceChildren(...keys.filter((k) => KEY_ID.test(k.id)).map((k) => {
+    const shown = keys.filter((k) => KEY_ID.test(k.id));
+    document.getElementById("keys-table").hidden = !shown.length;
+    document.getElementById("keys-empty").hidden = shown.length > 0;
+    body.replaceChildren(...shown.map((k) => {
       const addresses = Array.isArray(k.addresses) ? k.addresses.map(String) : [];
       const ranges = Array.isArray(k.ranges) ? k.ranges.map(String) : [];
       const buttons = [];

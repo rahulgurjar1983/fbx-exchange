@@ -367,11 +367,12 @@ body > header {
 
 .message {
   display: flex;
-  flex: 1 1 16rem;
   flex-wrap: wrap;
   align-items: center;
-  gap: 0 var(--space-3);
-  min-width: 0;
+  gap: var(--space-1) var(--space-3);
+  max-width: var(--width-page);
+  margin: 0 auto;
+  padding: 0 var(--space-4);
   font-size: var(--text-sm);
 }
 
@@ -380,8 +381,13 @@ body > header {
   overflow-wrap: anywhere;
 }
 
-.message:has(#status:empty) {
-  flex-basis: 0;
+.message button {
+  margin: 0;
+}
+
+.message:has(#status:not(:empty)) {
+  padding-top: var(--space-2);
+  padding-bottom: var(--space-1);
 }
 
 main {
@@ -392,8 +398,32 @@ main {
 
 label {
   display: inline-block;
-  min-width: 8rem;
   font-weight: var(--weight-medium);
+}
+
+main form {
+  max-width: var(--width-auth);
+}
+
+main form.ticket {
+  max-width: none;
+}
+
+p:has(> label + input),
+p:has(> label + select),
+p:has(> label + textarea) {
+  display: grid;
+  gap: var(--space-1);
+}
+
+p:has(> label + input) input,
+p:has(> label + select) select {
+  width: 100%;
+  margin: 0;
+}
+
+input[type="checkbox"] + label {
+  margin-left: var(--space-2);
 }
 
 input,
@@ -539,6 +569,7 @@ code {
   flex-direction: column;
   gap: var(--space-4);
   max-width: var(--width-view);
+  margin: 0 auto;
   padding-top: var(--space-3);
 }
 
@@ -696,6 +727,17 @@ code {
 
 .ticket p:empty {
   display: none;
+}
+
+.ticket-foot {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  position: sticky;
+  bottom: 0;
+  padding-bottom: var(--space-1);
+  color: var(--color-text);
+  background: var(--color-surface);
 }
 
 .ticket input[type="text"] {
@@ -1061,12 +1103,48 @@ details.how p,
   .phone-only {
     display: none;
   }
+
+  body:has(.view-trade),
+  body:has(.view-orders) {
+    display: flex;
+    flex-direction: column;
+    height: 100dvh;
+    overflow: hidden;
+  }
+
+  body:has(.view-trade) main,
+  body:has(.view-orders) main {
+    flex: 1 1 auto;
+    width: 100%;
+    min-height: 0;
+    padding-bottom: var(--space-3);
+  }
+
+  .view-trade,
+  .view-orders {
+    height: 100%;
+  }
+
+  .view-trade .views,
+  .view-orders .views {
+    height: 100%;
+    grid-template-rows: auto auto minmax(0, 1fr);
+  }
+
+  .view-trade .col,
+  .view-orders .col {
+    min-height: 0;
+    max-height: 100%;
+    overflow-y: auto;
+    padding: var(--space-1);
+  }
 }
 
 @media (min-width: 64rem) {
   .view-trade .views,
   .view-orders .views {
     grid-template-columns: var(--width-side) var(--width-ticket) minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
   }
 
   .view-trade .c1,
@@ -1119,12 +1197,27 @@ details.how p,
   }
 
   main {
-    padding-bottom: calc(var(--size-tabs) + var(--space-6) + env(safe-area-inset-bottom));
+    padding-bottom: calc(var(--size-tabs) + env(safe-area-inset-bottom));
   }
 
   .views {
-    padding-top: var(--space-2);
+    padding-top: var(--space-1);
     gap: var(--space-2);
+  }
+
+  .market {
+    display: none;
+  }
+
+  .field-row {
+    margin: 0;
+  }
+
+  .ticket-foot {
+    position: static;
+    padding-bottom: 0;
+    color: var(--color-text);
+    background: var(--color-bg);
   }
 
   .view-trade [data-views~="desk"]:not([data-views~="trade"]),
