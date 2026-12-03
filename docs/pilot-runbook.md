@@ -645,6 +645,26 @@ and end in `~/.config/fbx/pilot-rollout-<id>.jsonl`, and its `rollback` reads on
 - `AWS_PROFILE=default` works for the management account 361248982964; W3 and R3 write the one NS
   record there.
 
+**CI evidence, before W1.** W1 and W8 run `check/ci_release_evidence.sh <commit>` first and refuse
+the commit unless the latest FULL CI run on it, or on an ancestor with only docs and page changes
+since, is green in every job (plan 1zh part 3). The script reads GitHub with `gh`, which takes the
+token from `gh auth login` or from `GH_TOKEN` (`set -a; . ~/.config/fbx/env-host-gh.env; set +a`),
+and resolves the repository from this checkout's `origin`. When GitHub cannot be reached, W1 and W8
+refuse. FULL runs every night at 23:17 UTC on `main`; for a newer commit, start one and wait for it:
+
+```
+gh workflow run ci.yml --repo rahulgurjar1983/fbx-exchange --ref main
+gh run list --repo rahulgurjar1983/fbx-exchange --workflow ci.yml --event workflow_dispatch --limit 1
+gh run watch --repo rahulgurjar1983/fbx-exchange <run id> --exit-status
+check/ci_release_evidence.sh "$(git rev-parse HEAD)"
+```
+
+`--ref main` runs `main`'s head, so the commit to deploy is `main`'s head when the run starts. A FULL
+run is about 150 runner-minutes; on 3 slots expect about 55 to 75 minutes when nothing else queues
+(run 47079854501: 2 h 10 min on 2 slots beside other runs). To roll out without evidence anyway,
+set `FBX_ROLLOUT_WITHOUT_EVIDENCE="<why>"` for W1 and W8; the step records `"evidence":"override"`,
+the reason and the script's answer in its `begin` line.
+
 **Steps.**
 
 1. **Offline.** `check/pilot_deploy.sh` and `python3 -I check/pilot_identity_local.py`. Gate: every
