@@ -8,32 +8,21 @@ base="$2"
 head="$3"
 here="$(cd "$(dirname "$0")" && pwd -P)"
 root="$(cd "$here/.." && pwd -P)"
-list="$here/ci_deploy_paths.txt"
+command -v python3 >/dev/null || { echo "FAIL: python3 is required" >&2; exit 1; }
 
 answer() {
-  echo "deploy=$1"
+  local out
+  out="$(python3 -I "$here/ci_classes.py" decide "$1")"
+  [[ "$out" =~ ^skip=\[.*\]$ ]] || { echo "FAIL: ci_classes.py answered '$out', not one skip=[...] line" >&2; exit 1; }
+  echo "$out"
   if [ -n "${GITHUB_OUTPUT:-}" ]; then
-    echo "deploy=$1" >> "$GITHUB_OUTPUT"
+    echo "$out" >> "$GITHUB_OUTPUT"
   fi
-  echo "ci_changes: deploy=$1: $2" >&2
+  echo "ci_changes: $2" >&2
 }
 
-[ -f "$list" ] || { echo "FAIL: the path list $list is missing" >&2; exit 1; }
-specs=()
-while IFS= read -r line || [ -n "$line" ]; do
-  [ -n "$line" ] || continue
-  case "$line" in
-    *[\*\?\[\]\\]* | :* | /* | ../* | */../* | .. | */..)
-      echo "FAIL: $list: '$line' is not a literal path inside the tree" >&2
-      exit 1
-      ;;
-  esac
-  specs+=(":(top,literal)$line")
-done < "$list"
-[ "${#specs[@]}" -gt 0 ] || { echo "FAIL: the path list $list is empty" >&2; exit 1; }
-
 if [ "$event" != pull_request ]; then
-  answer run "a $event event always runs everything"
+  answer "$event" "a $event event is decided by its event alone" </dev/null
   exit 0
 fi
 
@@ -49,19 +38,12 @@ merge_base="$(git -C "$root" merge-base "$base" "$head")"
 status=$?
 set -e
 if [ "$status" = 1 ] && [ -z "$merge_base" ]; then
-  answer run "the head $head shares no history with the base $base"
+  answer full "the head $head shares no history with the base $base" </dev/null
   exit 0
 fi
 [ "$status" = 0 ] || { echo "FAIL: git merge-base $base $head exited $status" >&2; exit 1; }
 
-changed="$(git -C "$root" diff --no-renames --name-only -z "$merge_base" "$head" | tr '\0' '\n' | wc -l)"
-if [ "$changed" = 0 ]; then
-  answer run "the pull request changes no file"
-  exit 0
-fi
-hits="$(git -C "$root" diff --no-renames --name-only "$merge_base" "$head" -- "${specs[@]}")"
-if [ -n "$hits" ]; then
-  answer run "$(wc -l <<<"$hits") of $changed changed files are under a listed path, first $(head -n 1 <<<"$hits")"
-  exit 0
-fi
-answer skip "none of $changed changed files is under a path in check/ci_deploy_paths.txt"
+list="$(mktemp)"
+trap 'rm -f "$list"' EXIT
+git -C "$root" diff --no-renames --name-only -z "$merge_base" "$head" > "$list"
+answer pull_request "$(tr -cd '\0' < "$list" | wc -c) changed file(s) from the merge base $merge_base" < "$list"

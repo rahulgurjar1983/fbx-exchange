@@ -435,15 +435,24 @@ def cache_page():
     print("PASS: after a swap of the front, an ordinary reload and a new tab show one release's HTML, stylesheet and script", flush=True)
 
 
-def main():
+def main_check():
     tools()
     main_page()
     cache_page()
     invited_page()
+
+
+def funds_check():
+    tools()
     funds_page()
     funds = subprocess.run([sys.executable, "-I", str(ROOT / "check" / "page_e2e" / "custody_driver_selftest.py")], timeout=3600)
     if funds.returncode != 0:
         fail(f"the funds stack's custody driver self-test exited {funds.returncode}")
+
+
+def main():
+    main_check()
+    funds_check()
 
 
 def outage_page(repeat):
@@ -497,6 +506,10 @@ def main_stack(page_test):
 if __name__ == "__main__":
     if len(sys.argv) == 1:
         main()
+    elif sys.argv[1:] == ["main-check"]:
+        main_check()
+    elif sys.argv[1:] == ["funds-check"]:
+        funds_check()
     elif sys.argv[1:] == ["password-check"]:
         tools()
         main_page(only="password")
@@ -516,4 +529,4 @@ if __name__ == "__main__":
         tools()
         outage_page(int(sys.argv[2]))
     else:
-        fail("usage: page_e2e.py [order-check | password-check | cache-check | invite-check | funds-check NAME REPEAT | outage-check REPEAT]")
+        fail("usage: page_e2e.py [main-check | funds-check | order-check | password-check | cache-check | invite-check | funds-check NAME REPEAT | outage-check REPEAT]")

@@ -4,6 +4,9 @@ import shlex
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import ci_classes
+
 try:
     import yaml
 except ImportError:
@@ -30,21 +33,28 @@ DIGEST = re.compile(r"@sha256:[0-9a-f]{64}")
 STEP_SHELL = "bash --noprofile --norc check/ci_step_shell.sh {0}"
 GATE = "ci-gate"
 CHANGES = "changes"
-PATH_DECIDED = {"deploy-offline": "needs.changes.outputs.deploy != 'skip'"}
+DOCS = "docs"
+ALWAYS = {CHANGES, DOCS, GATE}
+DECIDED_IF = "${{{{ !contains(fromJSON(needs.changes.outputs.skip || '[]'), '{}') }}}}"
 ALLS_GREEN = "re-actors/alls-green@b5b5b37504aa4183270bd3d855c52a67f212be35"
 GATE_WITH = {
     "jobs": "${{ toJSON(needs) }}",
-    "allowed-skips": "${{ needs.changes.outputs.deploy == 'skip' && 'deploy-offline' || '' }}",
+    "allowed-skips": "${{ join(fromJSON(needs.changes.outputs.skip || '[]'), ',') }}",
 }
 PYTHON_LINK = 'mkdir -p "$RUNNER_TEMP/python-link"\nln -sf /usr/bin/python3 "$RUNNER_TEMP/python-link/python"\necho "$RUNNER_TEMP/python-link" >> "$GITHUB_PATH"'
 CHANGES_RUN = 'check/ci_changes.sh "$GITHUB_EVENT_NAME" "$BASE" "$HEAD"'
 CHANGES_ENV = {"BASE": "${{ github.event.pull_request.base.sha }}", "HEAD": "${{ github.event.pull_request.head.sha }}"}
-CHANGES_OUTPUTS = {"deploy": "${{ steps.decide.outputs.deploy }}"}
+CHANGES_OUTPUTS = {"skip": "${{ steps.decide.outputs.skip }}"}
 CHECKOUT = "actions/checkout"
-DEPLOY_PATHS = Path("check") / "ci_deploy_paths.txt"
-DEPLOY_PATHS_REQUIRED = {".cargo", ".github/workflows/ci.yml", "check", "crates", "deploy"}
-DEPLOY_PATHS_RESERVED = {".cargo"}
-NOT_LITERAL = re.compile(r"[*?\[\]\\]")
+CLASS_TABLE = Path("check") / "ci_classes.toml"
+FULL_PATHS = [
+    ".github/workflows/ci.yml", ".github/workflows/new.yml", "check/ci_changes.sh", "check/ci_classes.py", "check/ci_classes.toml",
+    "check/ci_jobs.py", "check/ci_slot.sh", "check/ci_tools.sh", "check/new_helper.py", "Cargo.lock", "Cargo.toml", "rust-toolchain.toml",
+    ".cargo/config.toml", "deny.toml", "Dockerfile", "deploy/compose.yaml", "crates/fbx-io/migrations/V99__next.sql",
+    "crates/fbx-api/migrations/V99__next.sql", "crates/fbx-core/src/engine.rs", "crates/fbx-journal/src/record.rs",
+    "crates/fbx-server/src/ledgers.rs", "crates/fbx-io/src/archive.rs", "crates/fbx-api/src/internal_tls.rs",
+    "crates/fbx-api/src/retention.rs", "crates/fbx-new/src/lib.rs", "new-top-level/file",
+]
 
 
 def step_problems(steps, where):
@@ -345,43 +355,44 @@ def changes_problems(jobs, name):
 
 def decided_problems(jobs, name):
     found = []
+    docs = jobs.get(DOCS)
+    if not isinstance(docs, dict):
+        found.append(f"{name}: a pull request workflow needs a job {DOCS!r} that runs on every event, the first result")
+    elif "needs" in docs:
+        found.append(f"{name} job {DOCS}: has needs, so a failed decision would skip it")
     for job_id, job in jobs.items():
         where = f"{name} job {job_id}"
         condition = job.get("if") if isinstance(job, dict) else None
-        if job_id in PATH_DECIDED:
-            if condition != PATH_DECIDED[job_id]:
-                found.append(f"{where}: if is {condition!r}, not {PATH_DECIDED[job_id]!r}")
-            if CHANGES not in needs_of(job):
-                found.append(f"{where}: does not need {CHANGES!r}, whose answer decides it")
-        elif job_id != GATE and condition is not None:
-            found.append(f"{where}: has if {condition!r}; only {sorted(PATH_DECIDED)} may be skipped, by the path decision")
+        if job_id in ALWAYS:
+            if job_id != GATE and condition is not None:
+                found.append(f"{where}: has if {condition!r}; {sorted(ALWAYS - {GATE})} run on every event")
+            continue
+        if condition != DECIDED_IF.format(job_id):
+            found.append(f"{where}: if is {condition!r}, not {DECIDED_IF.format(job_id)!r}, so it could be skipped other than by the class decision")
+        if CHANGES not in needs_of(job):
+            found.append(f"{where}: does not need {CHANGES!r}, whose answer decides it")
     return found
 
 
-def path_list_problems(root):
-    path = root / DEPLOY_PATHS
+def class_table_problems(jobs, root):
     try:
-        lines = path.read_text().splitlines()
-    except OSError as e:
-        return [f"{DEPLOY_PATHS}: unreadable: {e}"]
-    entries = [line for line in lines if line]
-    if not entries:
-        return [f"{DEPLOY_PATHS}: empty, so no change would run the offline deployment checks"]
+        classes, paths = ci_classes.load(root / CLASS_TABLE)
+    except ci_classes.TableError as e:
+        return [str(e)]
     found = []
-    for entry in entries:
-        parts = Path(entry).parts
-        if NOT_LITERAL.search(entry) or entry.startswith((":", "/")) or ".." in parts or entry != entry.strip():
-            found.append(f"{DEPLOY_PATHS}: {entry!r} is not a literal path inside the tree")
-        elif entry not in DEPLOY_PATHS_RESERVED and not (root / entry).exists():
-            found.append(f"{DEPLOY_PATHS}: {entry!r} does not exist, so it matches nothing")
-    missing = DEPLOY_PATHS_REQUIRED - set(entries)
-    if missing:
-        found.append(f"{DEPLOY_PATHS}: does not list {sorted(missing)}")
+    decided = set(jobs) - ALWAYS
+    full = set(classes[ci_classes.FULL])
+    if decided != full:
+        found.append(f"{CLASS_TABLE}: class full runs {sorted(full)}, not every decided job of the workflow {sorted(decided)}")
+    for path in FULL_PATHS:
+        got, entry = ci_classes.classify(path, paths)
+        if got != ci_classes.FULL:
+            found.append(f"{CLASS_TABLE}: {path} is class {got!r} by the entry {entry!r}, not full")
     return found
 
 
 def pull_request_problems(jobs, name, root):
-    return gate_problems(jobs, name) + changes_problems(jobs, name) + decided_problems(jobs, name) + path_list_problems(root)
+    return gate_problems(jobs, name) + changes_problems(jobs, name) + decided_problems(jobs, name) + class_table_problems(jobs, root)
 
 
 def workflow_problems(workflow, name, root=ROOT):
@@ -398,10 +409,15 @@ def workflow_problems(workflow, name, root=ROOT):
     found += env_problems(workflow, name)
     on = triggers(workflow)
     scheduled = bool(on) and set(on) <= SCHEDULED_TRIGGERS
-    if "schedule" in on and not scheduled:
-        found.append(f"{name}: a scheduled workflow also runs on {sorted(set(on) - SCHEDULED_TRIGGERS)!r}; it may run only on {sorted(SCHEDULED_TRIGGERS)!r}")
-    if scheduled:
+    gated_full = "schedule" in on and "pull_request" in on
+    if "schedule" in on and not scheduled and not gated_full:
+        found.append(f"{name}: a scheduled workflow also runs on {sorted(set(on) - SCHEDULED_TRIGGERS)!r}; it may run only on {sorted(SCHEDULED_TRIGGERS)!r}, or be the gated pull request workflow")
+    if scheduled or gated_full:
         found += scheduled_problems(workflow, on, name)
+    if gated_full:
+        for job_id, job in jobs.items():
+            if isinstance(job, dict) and "permissions" in job:
+                found.append(f"{name} job {job_id}: the gated workflow also runs on pull requests, so no job in it may ask for permissions")
     if "pull_request" in on or "pull_request_target" in on:
         found += pull_request_problems(jobs, name, root)
     for job_id, job in jobs.items():
@@ -493,7 +509,7 @@ def main():
         sys.exit(f"{len(fails)} failed")
     print(
         f"PASS: every job in {len(workflows)} workflow file(s) runs on {FLEET!r} with a time limit and may not fail softly, a scheduled one with a schedule, a queue and least permissions, "
-        f"a pull request one behind {GATE!r} with only {sorted(PATH_DECIDED)} skipped by the path decision of {CHANGES!r} over {DEPLOY_PATHS}, "
+        f"a pull request one behind {GATE!r} with every job but {sorted(ALWAYS)} skipped only by the class decision of {CHANGES!r} over {CLASS_TABLE}, its class full running every decided job and {len(FULL_PATHS)} class A paths full, "
         f"every job but a scheduled filing job sets its slot with {SLOT_STEP!r} first, no step names a fixed port, a /dev/shm path or a slot's tool home, every workflow run step runs in {STEP_SHELL!r}, and no step there or in "
         f"{len(actions)} local action(s) uses a setup or cache action or an unpinned action, and every step, service and job image is pinned"
     )
