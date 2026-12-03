@@ -5,11 +5,12 @@ import shutil
 import subprocess
 import sys
 
-AUTH = re.compile(r"^\S+ \S+ \S+ \[(\d+)\] .*connection authorized: user=(\S+) database=(\S+)")
+AUTH = re.compile(r"^\S+ \S+ \S+ \[(\d+)\] .*connection authorized: user=(\S+) database=(.*?)(?: application_name=.*)?$")
 GONE = re.compile(r"^\S+ \S+ \S+ \[(\d+)\] .*disconnection: ")
 READY = "database system is ready to accept connections"
-SLOTS = re.compile(r"53300|remaining connection slots|too many clients")
-TAG = re.compile(r"[0-9a-f]{16}$")
+SLOTS = re.compile(r" FATAL:  (remaining connection slots are reserved|sorry, too many clients already)")
+TAG = re.compile(r"[0-9a-f]{16}")
+ROOT_PER_TEST = 2
 
 
 def fail(why):
@@ -38,12 +39,13 @@ def main():
     for setting in ("log_connections", "log_disconnections"):
         if show(container, setting) != "on":
             fail(f"{setting} is not on, so the server log cannot show each test's connections")
-    tests_at_once = int(os.environ.get("RUST_TEST_THREADS") or len(os.sched_getaffinity(0)))
+    tests_at_once = int(os.environ.get("RUST_TEST_THREADS") or os.cpu_count() or 0)
     if tests_at_once < 1:
         fail("could not tell how many tests run at once")
     max_connections = int(show(container, "max_connections"))
     reserved = int(show(container, "superuser_reserved_connections")) + int(show(container, "reserved_connections"))
-    per_test = (max_connections - reserved) // tests_at_once - 1
+    usable = max_connections - reserved
+    per_test = usable // tests_at_once - ROOT_PER_TEST
     logs = subprocess.run(["docker", "logs", container], capture_output=True, text=True, check=False)
     if logs.returncode != 0:
         fail(f"could not read the log of {container}: {logs.stderr.strip()}")
@@ -55,6 +57,7 @@ def main():
     peak = collections.Counter()
     opened = 0
     refused = sum(1 for line in lines if SLOTS.search(line))
+    most = 0
     for line in lines:
         m = AUTH.match(line)
         if m:
@@ -65,6 +68,7 @@ def main():
             live[m.group(1)] = group
             now[group] += 1
             peak[group] = max(peak[group], now[group])
+            most = max(most, len(live))
             continue
         m = GONE.match(line)
         if m and m.group(1) in live:
@@ -78,14 +82,17 @@ def main():
     if over:
         fail(
             f"{len(over)} test database(s) held more than {per_test} connections at once, the most "
-            f"({max_connections} - {reserved} reserved) / {tests_at_once} tests at once - 1 root "
+            f"({max_connections} - {reserved} reserved) / {tests_at_once} tests at once - {ROOT_PER_TEST} root "
             f"leaves each: {over[:10]}"
         )
-    if root > tests_at_once:
-        fail(f"{root} connections to the postgres database at once, more than one per test ({tests_at_once})")
+    if root > ROOT_PER_TEST * tests_at_once:
+        fail(f"{root} connections to the postgres database at once, more than {ROOT_PER_TEST} per test ({tests_at_once} at once)")
+    if most > usable - per_test:
+        fail(f"{most} connections at once left fewer than one test's {per_test} of the {usable} usable slots spare")
     print(
         f"PASS: {opened} connections; the busiest of {len(peak)} test databases held {max(peak.values(), default=0)} "
-        f"at once, within {per_test} each; the postgres database held {root}, within {tests_at_once}"
+        f"at once, within {per_test} each; the postgres database held {root}, within {ROOT_PER_TEST * tests_at_once}; "
+        f"{most} at once in all, within {usable - per_test}"
     )
 
 
