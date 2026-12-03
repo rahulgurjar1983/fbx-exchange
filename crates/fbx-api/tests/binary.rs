@@ -7229,7 +7229,7 @@ async fn a_key_store_silent_at_the_start_s_timer_load_ends_the_start_inside_a_le
  {
     let tag: u64 = rand::rng().random();
     let (real, _silent) = database(tag, "silent").await;
-    let proxy = falls_silent_at(host_port(&real), b"WHERE state <> 'disarmed'").await;
+    let proxy = falls_silent_at(host_port(&real), b"ORDER BY account LIMIT").await;
     let url = through(&real, proxy);
     let mut x = exchange_with(SYNCED, &[("FBX_KEYS_URL", url.as_str())]).await;
     let stderr = tokio::time::timeout(fbx_budget::MIN_LEASE, x.exit())
