@@ -97,6 +97,37 @@ case "$(basename "$0") $*" in
 esac
 exit 0
 """
+FAKE_GH = r"""#!/usr/bin/env python3
+import json, os, sys
+path = os.path.join(os.environ["FAKE"], "gh.json")
+with open(os.path.join(os.environ["FAKE"], "log"), "a") as log:
+    log.write("gh " + " ".join(sys.argv[1:]) + "\n")
+if not os.path.exists(path):
+    sys.exit("error connecting to api.github.com")
+answers = json.load(open(path))
+if sys.argv[1:2] != ["api"] or len(sys.argv) != 3 or sys.argv[2] not in answers:
+    sys.exit(f"gh: Not Found (HTTP 404) {sys.argv[1:]}")
+print(json.dumps(answers[sys.argv[2]]))
+"""
+EVIDENCE_FILES = ("ci_release_evidence.sh", "ci_release_evidence.py", "ci_classes.py", "ci_classes.toml")
+GH_REPO = "repos/{owner}/{repo}"
+GH_RUNS = f"{GH_REPO}/actions/workflows/ci.yml/runs?branch=main&status=completed&per_page=100"
+
+
+def full_jobs():
+    import tomllib
+    return ["changes", "docs", "ci-gate", *tomllib.loads((ROOT / "check" / "ci_classes.toml").read_text())["classes"]["full"]]
+
+
+def evidence(green=True):
+    runs = [{"id": 7, "event": "schedule", "head_branch": "main", "head_sha": COMMIT, "path": ".github/workflows/ci.yml",
+             "status": "completed", "conclusion": "success", "created_at": "2026-12-03T23:17:00Z"}] if green else []
+    return {f"{GH_REPO}/compare/{COMMIT}...main": {"status": "identical", "files": []},
+            GH_RUNS: {"total_count": len(runs), "workflow_runs": runs},
+            f"{GH_REPO}/actions/runs/7/jobs?per_page=100": {"jobs": [{"name": n, "conclusion": "success"} for n in full_jobs()]},
+            f"{GH_REPO}/compare/{COMMIT}...{COMMIT}": {"status": "identical", "files": []}}
+
+
 FAKE_TOOLS = {
     "dig": r"""#!/usr/bin/env bash
 printf 'dig %s\n' "$*" >> "$FAKE/log"
@@ -166,6 +197,12 @@ class Rig:
         (self.bin / "aws").write_text(FAKE_AWS)
         for name, text in FAKE_TOOLS.items():
             (self.bin / name).write_text(text)
+        (self.bin / "gh").write_text(FAKE_GH)
+        (tmp / "repo" / "check").mkdir()
+        for name in EVIDENCE_FILES:
+            if (ROOT / "check" / name).is_file():
+                shutil.copy(ROOT / "check" / name, tmp / "repo" / "check" / name)
+        (self.fake / "gh.json").write_text(json.dumps(evidence()))
         for f in [*self.bin.iterdir(), *self.repo.glob("*.sh")]:
             f.chmod(0o755)
         (self.fake / "account").write_text("688090942172\n")
@@ -729,6 +766,43 @@ def w8_keeps_the_first_host_record(rig):
     check("B.16", "w8_keeps_the_first_host_record", problems)
 
 
+def rollout_needs_ci_evidence(rig):
+    problems = []
+    (rig.fake / "images").touch()
+    rc, _, err = rig.run("yes", "W1", COMMIT)
+    begin = [l for l in rig.record("yes") if l["event"] == "begin"]
+    if rc != 0 or not begin or begin[0].get("evidence") != "yes" or f"push-images.sh {COMMIT} pilot" not in rig.log():
+        problems.append(f"with a green FULL run on the commit W1 did not proceed and record evidence yes: {rc} {begin} {err[-300:]}")
+    (rig.fake / "gh.json").write_text(json.dumps(evidence(green=False)))
+    for step in ("W1", "W8"):
+        rc, _, err = rig.run(f"no-{step.lower()}", step, COMMIT)
+        if rc == 0 or "no CI evidence" not in err or "no completed FULL run" not in err or rig.record(f"no-{step.lower()}") \
+                or "push-images.sh" in rig.log() or "host-key.sh" in rig.log() or "pilot-play.sh" in rig.log():
+            problems.append(f"with no FULL run {step} did not refuse before acting, naming the script's reason: {rc} {rig.record(f'no-{step.lower()}')} {err[-300:]}")
+    os.environ["FBX_ROLLOUT_WITHOUT_EVIDENCE"] = "hotfix \"cancel\" path, owner asked 2026-12-04"
+    try:
+        rc, _, err = rig.run("over", "W1", COMMIT)
+    finally:
+        os.environ.pop("FBX_ROLLOUT_WITHOUT_EVIDENCE", None)
+    begin = [l for l in rig.record("over") if l["event"] == "begin"]
+    if rc != 0 or not begin or begin[0].get("evidence") != "override" \
+            or begin[0].get("override_reason") != "hotfix \"cancel\" path, owner asked 2026-12-04" \
+            or not str(begin[0].get("evidence_answer", "")).startswith("no: ") or "push-images.sh" not in rig.log():
+        problems.append(f"an override naming its reason did not proceed and record the reason and the script's answer: {rc} {begin} {err[-300:]}")
+    os.environ["FBX_ROLLOUT_WITHOUT_EVIDENCE"] = ""
+    try:
+        rc, _, err = rig.run("blank", "W1", COMMIT)
+    finally:
+        os.environ.pop("FBX_ROLLOUT_WITHOUT_EVIDENCE", None)
+    if rc == 0 or rig.record("blank"):
+        problems.append(f"an override with no reason was taken: {rc} {err[-300:]}")
+    (rig.fake / "gh.json").unlink()
+    rc, _, err = rig.run("down", "W1", COMMIT)
+    if rc == 0 or "could not be read" not in err or "api.github.com" not in err or rig.record("down") or "push-images.sh" in rig.log():
+        problems.append(f"with the GitHub API unreachable W1 did not refuse naming the failure: {rc} {rig.record('down')} {err[-300:]}")
+    check("E.1", "rollout_needs_ci_evidence", problems)
+
+
 def main():
     for tool in ("bash", "awk", "sed", "paste", "python3", "sha256sum"):
         if shutil.which(tool) is None:
@@ -737,7 +811,7 @@ def main():
              r4_keeps_a_bucket_from_before, r3_restores_only_its_own, failures_fail, w6_key_journal, rule_set_restore,
              r4_needs_this_stacks_state, w8_pins_the_host_key_before_its_first_ssh, w8_waits_for_the_front_within_a_bound,
              w8_needs_the_exchange_behind_the_front, w8_gives_both_routes_one_bound,
-             w8_holds_past_the_records_outage_window, w8_keeps_the_first_host_record)
+             w8_holds_past_the_records_outage_window, w8_keeps_the_first_host_record, rollout_needs_ci_evidence)
     for test in tests:
         with tempfile.TemporaryDirectory() as tmp:
             test(Rig(Path(tmp)))
