@@ -1162,6 +1162,17 @@ pub(crate) type Mono = Arc<dyn Fn() -> Duration + Send + Sync>;
 /// The service clock's wall time and whether it is in a fault, read when an answer is made.
 type Wall = Arc<dyn Fn() -> (fbx_journal::UtcMicros, bool) + Send + Sync>;
 
+/// The service clock as the handlers read it: its monotonic time, and its wall time with
+/// whether it is in a fault.
+fn clocks<C: Clock + 'static>(clock: &Arc<C>) -> (Mono, Wall) {
+    let ticks = Arc::clone(clock);
+    let walls = Arc::clone(clock);
+    (
+        Arc::new(move || ticks.monotonic()),
+        Arc::new(move || (walls.now(), walls.health().is_fault())),
+    )
+}
+
 /// The service clock's monotonic time, as a `governor` clock, so a limiter refills on the clock
 /// the service runs on (spec 1k section 2).
 #[derive(Clone)]
@@ -2000,10 +2011,7 @@ impl App {
         let generation = format!("{current:032x}");
         let (commands, rx) = mpsc::channel(config.request_queue);
         let wakes = Arc::clone(&clock);
-        let ticks = Arc::clone(&clock);
-        let mono: Mono = Arc::new(move || ticks.monotonic());
-        let walls = Arc::clone(&clock);
-        let wall: Wall = Arc::new(move || (walls.now(), walls.health().is_fault()));
+        let (mono, wall) = clocks(&clock);
         let key_clock = MonoClock(Arc::clone(&mono));
         let withdrawal_clock = MonoClock(Arc::clone(&mono));
         let seal_interval_ms =
