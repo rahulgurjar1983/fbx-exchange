@@ -7303,6 +7303,39 @@ async fn balances(addr: SocketAddr, key: &MadeKey, n: u64) -> Value {
     v
 }
 
+/// The documented re-arm after a lapse, by `key` at `addr` as requests `n` and `n + 1`: a re-arm
+/// naming the lapsed arm is refused `timer_lapsed` with the row, whose arm is `lapse`, and a re-arm
+/// from that arm is taken.
+async fn rearmed_from_held(addr: SocketAddr, key: &MadeKey, n: u64, lapse: i64) {
+    let ms = u64::try_from(fbx_budget::CANCEL_AFTER_MIN.as_millis()).expect("ms");
+    let late = cancel_after_body(ms, 1, &format!("{:032x}", rand::rng().random::<u128>()));
+    let (status, v) = signed(addr, key, n, ("POST", "/v1/orders/cancel-after", &late)).await;
+    assert_eq!(
+        (status, v["code"].as_str()),
+        (409, Some("timer_lapsed")),
+        "a re-arm naming the lapsed arm is refused with the row: {v}"
+    );
+    let now_arm = v["timer"]["arm"].as_u64().expect("the row's arm");
+    assert_eq!(i64::try_from(now_arm).expect("an arm"), lapse);
+    let rearm = cancel_after_body(
+        u64::try_from(fbx_budget::CANCEL_AFTER_MAX.as_millis()).expect("ms"),
+        now_arm,
+        &format!("{:032x}", rand::rng().random::<u128>()),
+    );
+    let (status, v) = signed(
+        addr,
+        key,
+        n + 1,
+        ("POST", "/v1/orders/cancel-after", &rearm),
+    )
+    .await;
+    assert_eq!(
+        (status, v["state"].as_str()),
+        (200, Some("armed")),
+        "the client re-arms from held, as the documented rule says: {v}"
+    );
+}
+
 #[tokio::test]
 async fn a_bot_that_stops_re_arming_has_its_orders_cancelled_stays_held_across_a_restart_and_trades_again_after_re_arming()
  {
@@ -7359,39 +7392,7 @@ async fn a_bot_that_stops_re_arming_has_its_orders_cancelled_stays_held_across_a
         "no cancel-all is added by the restart"
     );
     usdt_is_journal(&x, &before, &account).await;
-    let ms = u64::try_from(fbx_budget::CANCEL_AFTER_MIN.as_millis()).expect("ms");
-    let late = cancel_after_body(ms, 1, &format!("{:032x}", rand::rng().random::<u128>()));
-    let (status, v) = signed(
-        addr,
-        &key,
-        n + 2,
-        ("POST", "/v1/orders/cancel-after", &late),
-    )
-    .await;
-    assert_eq!(
-        (status, v["code"].as_str()),
-        (409, Some("timer_lapsed")),
-        "a re-arm naming the lapsed arm is refused with the row: {v}"
-    );
-    let now_arm = v["timer"]["arm"].as_u64().expect("the row's arm");
-    assert_eq!(i64::try_from(now_arm).expect("an arm"), lapse);
-    let rearm = cancel_after_body(
-        u64::try_from(fbx_budget::CANCEL_AFTER_MAX.as_millis()).expect("ms"),
-        now_arm,
-        &format!("{:032x}", rand::rng().random::<u128>()),
-    );
-    let (status, v) = signed(
-        addr,
-        &key,
-        n + 3,
-        ("POST", "/v1/orders/cancel-after", &rearm),
-    )
-    .await;
-    assert_eq!(
-        (status, v["state"].as_str()),
-        (200, Some("armed")),
-        "the client re-arms from held, as the documented rule says: {v}"
-    );
+    rearmed_from_held(addr, &key, n + 2, lapse).await;
     let third = r#"{"client_id":3,"lots":1,"price":5800000,"side":"buy","tif":"gtc"}"#;
     let (status, v) = signed(addr, &key, n + 4, ("POST", "/v1/orders", third)).await;
     assert_eq!(status, 200, "the account trades again: {v}");
