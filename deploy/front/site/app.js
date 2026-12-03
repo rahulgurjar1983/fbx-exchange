@@ -6,7 +6,7 @@
   const RECENT_SHOWN = 5;
   const VIEWS = ["trade", "orders", "history", "funds", "account"];
   const OPERATOR_WORDS = "Operator test liquidity: the exchange runs a bot that quotes on this market with test funds, around Coinbase's BTC-USDT price. It can set the batch price and may trade with you.";
-  const OPERATOR_SHORT = "Operator test liquidity: an exchange bot on test funds, priced from Coinbase. It may trade with you.";
+  const OPERATOR_SHORT = "Operator test bot; it may trade with you.";
   const OPERATOR_ON = document.querySelector('meta[name="fbx-operator-liquidity"]')?.content === "on";
   const NAV = [["trade", "Trade"], ["orders", "Orders"], ["history", "History"], ["funds", "Funds"], ["account", "Account"]];
   const ICONS = {
