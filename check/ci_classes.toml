@@ -1,6 +1,7 @@
 [classes]
 docs = []
 page = ["page-main", "page-funds"]
+page-pilot = ["page-main", "page-funds", "deploy-records"]
 page-stack = ["page-main", "page-funds", "docker-smoke"]
 rust = ["check"]
 api = ["check", "docker-smoke", "page-main", "page-funds"]
@@ -45,6 +46,9 @@ full = ["quick", "check", "selftests", "docker-smoke", "page-main", "page-funds"
 "crates/fbx-verifier/README.md" = "rust"
 "deploy" = "full"
 "deploy/front/site" = "page"
+"deploy/front/site/index.html" = "page-pilot"
+"deploy/front/site/icon.svg" = "page-pilot"
+"deploy/front/site/vendor" = "page-pilot"
 "deploy/aws" = "aws"
 "deploy/pilot" = "pilot-node"
 "deploy/pilot-cert" = "pilot-cert"
