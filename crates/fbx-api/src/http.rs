@@ -1159,6 +1159,9 @@ enum Fail {
 
 pub(crate) type Mono = Arc<dyn Fn() -> Duration + Send + Sync>;
 
+/// The service clock's wall time and whether it is in a fault, read when an answer is made.
+type Wall = Arc<dyn Fn() -> (fbx_journal::UtcMicros, bool) + Send + Sync>;
+
 /// The service clock's monotonic time, as a `governor` clock, so a limiter refills on the clock
 /// the service runs on (spec 1k section 2).
 #[derive(Clone)]
@@ -1196,6 +1199,7 @@ struct AppState {
     beat: watch::Receiver<(Duration, Duration)>,
     resuming: watch::Receiver<bool>,
     mono: Mono,
+    wall: Wall,
     peers: Mutex<Buckets<IpAddr>>,
     keys: Keys,
     journal: Client,
@@ -1998,6 +2002,8 @@ impl App {
         let wakes = Arc::clone(&clock);
         let ticks = Arc::clone(&clock);
         let mono: Mono = Arc::new(move || ticks.monotonic());
+        let walls = Arc::clone(&clock);
+        let wall: Wall = Arc::new(move || (walls.now(), walls.health().is_fault()));
         let key_clock = MonoClock(Arc::clone(&mono));
         let withdrawal_clock = MonoClock(Arc::clone(&mono));
         let seal_interval_ms =
@@ -2039,6 +2045,7 @@ impl App {
                 beat: watches.beat,
                 resuming: watches.resuming,
                 mono,
+                wall,
                 peers: Mutex::new(Buckets::default()),
                 keys,
                 journal,
@@ -5486,6 +5493,11 @@ async fn markets_answer(st: &AppState) -> Response {
         Err(e) => return st.error(e),
     };
     let (reference, collar, outside) = *st.band.borrow();
+    let (now, fault) = (st.wall)();
+    let outside = outside.and_then(|(mid, time)| {
+        (!fault && crate::reference::usable(&crate::feed::Quote { mid, time }, now))
+            .then(|| (mid, time, now.get().saturating_sub(time.get()) / 1_000))
+    });
     let mut body = markets_json(&latest);
     let listing = fbx_journal::format_1_listing();
     if let Value::Object(map) = &mut body {
@@ -5508,8 +5520,8 @@ async fn markets_answer(st: &AppState) -> Response {
             ),
             (
                 "outside".to_owned(),
-                outside.map_or(Value::Null, |(price, at)| {
-                    json!({"price": decimal(u128::from(price.ticks()), 2), "time": crate::internal_protocol::time_text(at)})
+                outside.map_or(Value::Null, |(price, at, age_ms)| {
+                    json!({"price": decimal(u128::from(price.ticks()), 2), "time": crate::internal_protocol::time_text(at), "age_ms": age_ms})
                 }),
             ),
             (

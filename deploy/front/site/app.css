@@ -658,6 +658,14 @@ code {
   display: none;
 }
 
+.operator-note p {
+  margin: 0;
+}
+
+.operator-short summary {
+  cursor: pointer;
+}
+
 .ref-price {
   font-size: var(--text-2xl);
   font-weight: var(--weight-bold);
@@ -1195,7 +1203,7 @@ details.how p,
   }
 
   .operator-short {
-    display: inline;
+    display: block;
   }
 
   html {
