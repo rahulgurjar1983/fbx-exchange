@@ -11,6 +11,10 @@ PHONE = {"width": 390, "height": 844}
 NARROW = {"width": 320, "height": 800}
 DROP = "**/v1/orders"
 IOC_HINT = "Takes part in the next batch result only, even if that batch holds or makes no trade; anything unfilled is then cancelled."
+OPERATOR = ("Operator test liquidity: the exchange runs a bot that quotes on this market with test funds, around Coinbase's "
+            "BTC-USDT price. It can set the batch price and may trade with you.")
+OPERATOR_OFF = '<meta name="fbx-operator-liquidity" content="off">'
+OPERATOR_ON = '<meta name="fbx-operator-liquidity" content="on">'
 PLACES = """
 (sels) => {
   const bar = document.querySelector("body > header").getBoundingClientRect();
@@ -286,6 +290,52 @@ def one_screen(page):
         b.fail(f"OP1 ticket_buy_and_outcome_visible_at_390x844_zero_scroll: {found}; document {height} px tall, {told} px with a message")
     b.passed(f"OP1 ticket_buy_and_outcome_visible_at_390x844_zero_scroll: the reference price, the ticket, Buy BTC and its outcome line sit between the top bar and the bottom bar at scroll 0, also with a status message showing; the Trade view is {height} px tall, {told} px with the message, on an 844 px screen")
     page.set_viewport_size(DESKTOP)
+
+
+def operator_absent(page, label):
+    page.set_viewport_size(DESKTOP)
+    page.reload()
+    b.heading(page, "Trading")
+    b.settled(page)
+    meta = page.evaluate("document.querySelector('meta[name=\"fbx-operator-liquidity\"]')?.content ?? null")
+    if meta != "off":
+        b.fail(f"{label} operator_line_absent_when_off: the page's fbx-operator-liquidity setting is {meta!r}, not off")
+    expect(page.locator("#p-operator")).to_have_count(0)
+    expect(page.get_by_text("Operator test liquidity", exact=False)).to_have_count(0)
+    b.passed(f"{label} operator_line_absent_when_off: with the deploy setting off the Trade view has no operator-liquidity line")
+
+
+def operator_line(page):
+    operator_absent(page, "OL1")
+
+    def on(route):
+        answer = route.fetch()
+        body = answer.text()
+        if body.count(OPERATOR_OFF) != 1:
+            b.fail(f"OL2 operator_line_shown_when_on: index.html carries {body.count(OPERATOR_OFF)} copies of {OPERATOR_OFF}, not one")
+        route.fulfill(response=answer, body=body.replace(OPERATOR_OFF, OPERATOR_ON))
+
+    page.route(b.BASE + "/", on)
+    page.reload()
+    b.heading(page, "Trading")
+    b.settled(page)
+    note = page.get_by_role("note", name="Operator test liquidity", exact=True)
+    expect(note).to_have_text(OPERATOR)
+    shown = []
+    for size in (DESKTOP, TABLET, PHONE):
+        page.set_viewport_size(size)
+        b.show(page, "Trade")
+        top(page)
+        expect(note).to_be_visible()
+        found = misplaced(page, ["#p-operator", "#p-reference .ref-price"])
+        if found:
+            b.fail(f"OL2 operator_line_shown_when_on: at {size['width']}x{size['height']} {found}")
+        shown.append(f"{size['width']}x{size['height']}")
+    b.passed(f"OL2 operator_line_shown_when_on: with the setting on, the Trade view says \"{OPERATOR}\" beside the reference, visible at scroll 0 at {', '.join(shown)}")
+    one_screen(page)
+    b.passed("OL3 operator_line_keeps_the_one_screen_layout: OS1, OS2 and OP1 pass above with the line showing")
+    page.unroute(b.BASE + "/")
+    operator_absent(page, "OL4")
 
 
 def pending_across_views(run, page, opened):
@@ -714,6 +764,7 @@ def checks(run):
     phone_bar(page)
     buy_in_three(run, page)
     one_screen(page)
+    operator_line(page)
     pending_across_views(run, page, opened)
     cancel_all_asks(run, page)
     quick_sizes(page)
