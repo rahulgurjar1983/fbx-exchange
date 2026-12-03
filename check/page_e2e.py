@@ -311,8 +311,18 @@ def tools():
             fail(f"{tool} is required")
 
 
-def main_page(stage=None):
-    main_stack(["-e", f"FBX_REFUSAL_CODES={json.dumps(refusal_codes())}", "-e", f"FBX_PAGE_STAGE={stage or ''}", "page-test"])
+def privileged_seconds():
+    found = re.findall(r"^\s*privileged_session_max_age:\s*(\d+)(s|m)\s*$", (ROOT / "deploy" / "kratos" / "kratos.yml").read_text(), re.M)
+    if len(found) != 1:
+        fail("deploy/kratos/kratos.yml names no single privileged_session_max_age in seconds or minutes")
+    number, unit = found[0]
+    return int(number) * (60 if unit == "m" else 1)
+
+
+def main_page(stage=None, only=None):
+    chosen = ["-e", f"FBX_PAGE_ONLY={only}"] if only else []
+    main_stack(["-e", f"FBX_REFUSAL_CODES={json.dumps(refusal_codes())}", "-e", f"FBX_PRIVILEGED_SESSION_S={privileged_seconds()}",
+                *chosen, "-e", f"FBX_PAGE_STAGE={stage or ''}", "page-test"])
 
 
 CACHE_OLD = ROOT / "check" / "page_e2e" / "cache_old"
@@ -487,6 +497,9 @@ def main_stack(page_test):
 if __name__ == "__main__":
     if len(sys.argv) == 1:
         main()
+    elif sys.argv[1:] == ["password-check"]:
+        tools()
+        main_page(only="password")
     elif sys.argv[1:] == ["order-check"]:
         tools()
         main_page("order")
@@ -503,4 +516,4 @@ if __name__ == "__main__":
         tools()
         outage_page(int(sys.argv[2]))
     else:
-        fail("usage: page_e2e.py [order-check | cache-check | invite-check | funds-check NAME REPEAT | outage-check REPEAT]")
+        fail("usage: page_e2e.py [order-check | password-check | cache-check | invite-check | funds-check NAME REPEAT | outage-check REPEAT]")
