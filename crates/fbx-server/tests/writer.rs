@@ -9,7 +9,7 @@ use aws_sdk_s3::types::{
     ObjectLockRule,
 };
 use ed25519_dalek::{Signer, SigningKey};
-use fbx_budget::{COMMIT_MARGIN, CONFIRMED_WITHIN, MAX_LEASE};
+use fbx_budget::{COMMIT_MARGIN, CONFIRMED_WITHIN, MAX_LEASE, RECORDS_PAGE, SKIPS_PER_TRANSACTION};
 use fbx_core::engine::{
     BTC_FAUCET_SATS, Funds, Place, Reject, Reply, TimeInForce, USDT_FAUCET_MICROS,
 };
@@ -29,7 +29,9 @@ use fbx_server::{
     Landing, Markets, Reason, Request, Resume, SNAPSHOT_FORMAT, Watch, WithdrawalState, Writer,
     WriterError,
 };
-use fbx_test_db::{Dropped, advance_lease_clock, freeze_lease_clock};
+use fbx_test_db::{
+    Dropped, RowCounter, advance_lease_clock, freeze_lease_clock, journal_rows_read,
+};
 use rand::Rng;
 use tokio_postgres::{Client, NoTls};
 
@@ -1016,6 +1018,344 @@ async fn each_fill_record_carries_the_fee_charged_and_a_restart_rebuilds_the_fee
     let second = w.start("b").await;
     assert_eq!(second.engine(), &before);
     assert_eq!(second.engine().fee_account(), 8_000);
+}
+
+/// What a start through a [`RowCounter`] did: the most rows one transaction returned, every
+/// row returned, the transactions, and the journal rows Postgres counts as read.
+struct Measured {
+    most: u64,
+    returned: u64,
+    transactions: u64,
+    read: i64,
+}
+
+async fn samples(writer: &mut Writer, from: u64, count: u64) {
+    for i in from..from + count {
+        writer
+            .clock_sample(UtcMicros::new(T0 + i * 1_000), 0, i)
+            .await
+            .expect("a clock sample");
+    }
+}
+
+async fn measured_start(w: &World, holder: &str) -> (Measured, Option<Position>) {
+    connect(&w.admin_url)
+        .await
+        .batch_execute("ANALYZE public.journal")
+        .await
+        .expect("analyze");
+    let before = journal_rows_read(&w.admin_url).await;
+    let counter = RowCounter::start(&w.writer_url).await;
+    let db = JournalDb::connect(counter.url(), holder, LEASE)
+        .await
+        .expect("the lease is free");
+    let second = Writer::start(
+        db,
+        w.store.clone(),
+        G1,
+        UtcMicros::new(T0),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("start");
+    let restored = second.restored_from();
+    second.release().await.expect("released");
+    let read = journal_rows_read(&w.admin_url).await - before;
+    let ended = counter.take();
+    (
+        Measured {
+            most: ended.iter().copied().max().unwrap_or(0),
+            returned: ended.iter().sum(),
+            transactions: u64::try_from(ended.len()).expect("a count"),
+            read,
+        },
+        restored,
+    )
+}
+
+fn page() -> u64 {
+    u64::try_from(RECORDS_PAGE).expect("a page in u64")
+}
+
+/// The journal rows a start reads besides its tail, whatever the tail's length: the newest
+/// snapshot record, the generation starts, the head, and the planner's probes of each paged
+/// read's bound.
+const BESIDES_THE_TAIL: u64 = 64;
+
+fn assert_paged(m: &Measured, tail: u64) {
+    assert!(
+        m.returned >= tail,
+        "the proxy saw the tail: {} rows returned for a {tail}-row tail",
+        m.returned
+    );
+    assert!(
+        u64::try_from(m.read).expect("a count") <= tail + BESIDES_THE_TAIL,
+        "the start reads its tail and a bounded number of other journal rows: read {} for a \
+         {tail}-row tail",
+        m.read
+    );
+    assert!(
+        m.most <= page(),
+        "no transaction of the start returns more than {} rows; the largest returned {} of a \
+         {tail}-row tail",
+        RECORDS_PAGE,
+        m.most
+    );
+    assert!(
+        u64::try_from(m.read).expect("a count") <= m.returned + 2 * m.transactions,
+        "no statement reads more journal rows than it returns, but for the planner's probes: \
+         read {}, returned {} in {} transactions",
+        m.read,
+        m.returned,
+        m.transactions
+    );
+}
+
+#[tokio::test]
+async fn a_restart_from_a_recent_snapshot_reads_the_tail_in_bounded_transactions() {
+    let w = world().await;
+    let mut first = w.start("a").await;
+    samples(&mut first, 1, 100).await;
+    let covers = first
+        .snapshot(UtcMicros::new(T0 + 100 * 1_000))
+        .await
+        .expect("a snapshot");
+    samples(&mut first, 101, 700).await;
+    first.release().await.expect("released");
+    let (m, restored) = measured_start(&w, "b").await;
+    assert_eq!(restored, Some(covers), "it starts from the snapshot");
+    assert_paged(&m, 700);
+}
+
+#[tokio::test]
+async fn a_takeover_from_a_snapshot_far_behind_reads_the_tail_in_bounded_transactions() {
+    let w = world().await;
+    let mut first = w.start("a").await;
+    samples(&mut first, 1, 100).await;
+    let covers = first
+        .snapshot(UtcMicros::new(T0 + 100 * 1_000))
+        .await
+        .expect("a snapshot");
+    samples(&mut first, 101, SAMPLES).await;
+    drop(first);
+    advance_lease_clock(&w.admin_url, LEASE).await;
+    let (m, restored) = measured_start(&w, "b").await;
+    assert_eq!(restored, Some(covers), "it starts from the old snapshot");
+    assert_paged(&m, SAMPLES);
+}
+
+#[tokio::test]
+async fn a_restart_with_no_snapshot_reads_the_journal_in_bounded_transactions() {
+    let w = world().await;
+    let mut first = w.start("a").await;
+    samples(&mut first, 1, SAMPLES).await;
+    first.release().await.expect("released");
+    let (m, restored) = measured_start(&w, "b").await;
+    assert_eq!(restored, None, "there is no snapshot");
+    assert_paged(&m, SAMPLES);
+}
+
+#[tokio::test]
+async fn a_long_outage_backlog_is_journaled_in_bounded_transactions() {
+    let w = world().await;
+    let mut first = w.start("a").await;
+    let head = first.head().seq();
+    let missed: Vec<UtcMicros> = (1..=1_000_u64)
+        .map(|i| UtcMicros::new(T0 + i * 500_000))
+        .collect();
+    first
+        .seals_skipped(
+            UtcMicros::new(T0 + 1_001 * 500_000),
+            &missed,
+            SkipReason::Records,
+        )
+        .await
+        .expect("the missed seals are journaled");
+    first.release().await.expect("released");
+    let admin = connect(&w.admin_url).await;
+    let row = admin
+        .query_one(
+            "SELECT count(*), coalesce(max(n), 0) FROM (SELECT count(*) AS n FROM journal \
+             WHERE seq > $1 GROUP BY xmin::text) AS t",
+            &[&i64::try_from(head).expect("a seq")],
+        )
+        .await
+        .expect("rows per writing transaction");
+    let (transactions, most): (i64, i64) = (row.get(0), row.get(1));
+    assert_eq!(
+        admin
+            .query_one(
+                "SELECT count(*) FROM journal WHERE kind = 'seal_skipped'",
+                &[]
+            )
+            .await
+            .expect("count")
+            .get::<_, i64>(0),
+        1_000,
+        "every missed seal is journaled"
+    );
+    assert!(
+        most <= i64::try_from(SKIPS_PER_TRANSACTION).expect("a count"),
+        "no transaction writes more than {SKIPS_PER_TRANSACTION} rows; the largest wrote {most} \
+         in {transactions} transactions"
+    );
+    let second = w.start("b").await;
+    assert_eq!(
+        second.last_scheduled(),
+        missed.last().copied(),
+        "a restart replays every skipped seal"
+    );
+}
+
+#[tokio::test]
+async fn a_backlog_cut_by_a_lost_lease_keeps_its_journaled_prefix_and_resumes_after_it() {
+    let w = world().await;
+    let mut first = w.start("a").await;
+    let missed: Vec<UtcMicros> = (1..=1_000_u64)
+        .map(|i| UtcMicros::new(T0 + i * 500_000))
+        .collect();
+    let cut = i64::try_from(SKIPS_PER_TRANSACTION).expect("a count");
+    connect(&w.admin_url)
+        .await
+        .batch_execute(&format!(
+            "CREATE FUNCTION public.fbx_test_fence() RETURNS trigger LANGUAGE plpgsql \
+             SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$ BEGIN \
+             IF (SELECT count(*) FROM public.journal WHERE kind = 'seal_skipped') = {cut} THEN \
+             UPDATE public.lease SET epoch = epoch + 1; END IF; RETURN NULL; END $$; \
+             CREATE TRIGGER fbx_test_fence AFTER INSERT ON public.journal \
+             FOR EACH ROW EXECUTE FUNCTION public.fbx_test_fence()"
+        ))
+        .await
+        .expect("a trigger that fences the writer once its first transaction of skips lands");
+    let e = first
+        .seals_skipped(
+            UtcMicros::new(T0 + 1_001 * 500_000),
+            &missed,
+            SkipReason::Records,
+        )
+        .await
+        .expect_err("the second transaction of skips is fenced");
+    assert!(e.is_fenced(), "fenced: {e}");
+    let admin = connect(&w.admin_url).await;
+    admin
+        .batch_execute("DROP TRIGGER fbx_test_fence ON public.journal")
+        .await
+        .expect("drop the trigger");
+    let journaled: i64 = admin
+        .query_one(
+            "SELECT count(*) FROM journal WHERE kind = 'seal_skipped'",
+            &[],
+        )
+        .await
+        .expect("count")
+        .get(0);
+    assert_eq!(
+        journaled, cut,
+        "the transaction before the lost lease stays, the one after it never lands"
+    );
+    drop(first);
+    advance_lease_clock(&w.admin_url, LEASE).await;
+    let mut second = w.start("b").await;
+    let done = usize::try_from(cut).expect("a count");
+    assert_eq!(
+        second.last_scheduled(),
+        missed.get(done - 1).copied(),
+        "a restart resumes after the last skipped seal the journal holds"
+    );
+    second
+        .seals_skipped(
+            UtcMicros::new(T0 + 1_001 * 500_000),
+            missed.get(done..).expect("the rest"),
+            SkipReason::Records,
+        )
+        .await
+        .expect("the rest of the backlog");
+    assert_eq!(second.last_scheduled(), missed.last().copied());
+}
+
+const SAMPLES: u64 = 3_000;
+const SNAPSHOT_EVERY: u64 = 100;
+const AFTER: u64 = 5;
+/// The one `journal_pkey` entry the planner reads for each range bound on `seq` it plans
+/// (`get_actual_variable_range`), which Postgres counts with the rows a statement reads.
+const PROBE: i64 = 1;
+
+async fn sampled_with_snapshots(w: &World) -> (Writer, u64) {
+    let mut first = w.start("a").await;
+    let mut covers = 0;
+    for i in 1..=SAMPLES {
+        let now = UtcMicros::new(T0 + i * 1_000);
+        first.clock_sample(now, 0, i).await.expect("a clock sample");
+        if i % SNAPSHOT_EVERY == 0 {
+            covers = first.snapshot(now).await.expect("a snapshot").seq();
+        }
+    }
+    for i in 1..=AFTER {
+        let now = UtcMicros::new(T0 + (SAMPLES + i) * 1_000);
+        first
+            .clock_sample(now, 0, i)
+            .await
+            .expect("a sample after the snapshot");
+    }
+    (first, covers)
+}
+
+async fn rows_read_by_the_start(w: &World, holder: &str, covers: u64) -> (i64, u64) {
+    connect(&w.admin_url)
+        .await
+        .batch_execute("ANALYZE public.journal")
+        .await
+        .expect("analyze");
+    let before = journal_rows_read(&w.admin_url).await;
+    let second = w.start(holder).await;
+    assert_eq!(
+        second.restored_from().map(Position::seq),
+        Some(covers),
+        "it starts from the newest snapshot"
+    );
+    let head = second.head().seq();
+    second.release().await.expect("released");
+    (journal_rows_read(&w.admin_url).await - before, head)
+}
+
+fn tail_rows(covers: u64, head: u64) -> i64 {
+    i64::try_from(head - covers + 1).expect("a small tail")
+}
+
+#[tokio::test]
+async fn a_restart_from_a_snapshot_is_a_bounded_read_of_the_journal_after_it() {
+    let w = world().await;
+    let (first, covers) = sampled_with_snapshots(&w).await;
+    first
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
+    let (read, head) = rows_read_by_the_start(&w, "b", covers).await;
+    assert_eq!(
+        read,
+        tail_rows(covers, head) + 1 + 1 + 3 * PROBE,
+        "the rows from the snapshot's record to the head, the newest snapshot record, the launch \
+         and one `journal_pkey` entry the planner reads for each of the three bounds on seq, not \
+         the {head} rows of the journal nor its {} snapshot records",
+        SAMPLES / SNAPSHOT_EVERY
+    );
+}
+
+#[tokio::test]
+async fn a_takeover_from_a_snapshot_is_a_bounded_read_of_the_journal_after_it() {
+    let w = world().await;
+    let (first, covers) = sampled_with_snapshots(&w).await;
+    drop(first);
+    advance_lease_clock(&w.admin_url, LEASE).await;
+    let (read, head) = rows_read_by_the_start(&w, "b", covers).await;
+    assert_eq!(
+        read,
+        tail_rows(covers, head) + 1 + 1 + 3 * PROBE,
+        "the rows from the snapshot's record to the head, the newest snapshot record, the launch \
+         and one `journal_pkey` entry the planner reads for each of the three bounds on seq, not \
+         the {head} rows of the journal nor its {} snapshot records",
+        SAMPLES / SNAPSHOT_EVERY
+    );
 }
 
 const SNAP: UtcMicros = UtcMicros::new(T0 + 3_600_000_000);

@@ -50,6 +50,7 @@ print(word)
 print(json.dumps(body))
 ')"
     expect "$(admin PUT "/admin/identities/$id" "$(tail -n +2 <<<"$pair")")" 200 "setting the one-time password"
+    expect "$(admin DELETE "/admin/identities/$id/sessions")" 204 "revoking the sessions"
     echo "one-time password for $address: $(head -1 <<<"$pair")"
     ;;
   abandon)

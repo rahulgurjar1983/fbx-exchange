@@ -51,6 +51,11 @@ CSP_WATCH = """
 """
 
 
+def trading(page):
+    b.heading(page, "Trading")
+    b.show(page, "Funds")
+
+
 def funds(page):
     return page.get_by_role("region", name="Funds", exact=True)
 
@@ -90,7 +95,7 @@ def isolate(t):
         page.evaluate("window.__hold = null; window.__holdSend = null; window.__release(); window.__releaseSend()")
         page.unroute_all()
         page.reload()
-        b.heading(page, "Trading")
+        trading(page)
         expect(withdraw(page).get_by_role("button", name="Review", exact=True).or_(check_button(page))
                .or_(withdraw(page).get_by_role("button", name="Done", exact=True))).to_be_visible()
         if check_button(page).count():
@@ -188,7 +193,7 @@ def pending_address(t):
         page.clock.install()
         steps.append(("page opened", time.monotonic(), None))
         page.goto("/")
-        b.heading(page, "Trading")
+        trading(page)
         region = funds(page)
         expect(region.get_by_text(BEING_MADE, exact=True)).to_be_visible()
         start = page.evaluate("Date.now()")
@@ -614,7 +619,7 @@ def lately(ctx):
 
 
 def app_pages(ctx, but=None):
-    return [p for p in ctx.pages if p is not but and p.url == b.BASE + "/"]
+    return [p for p in ctx.pages if p is not but and p.url.split("#")[0] == b.BASE + "/"]
 
 
 def screen_of(page):
@@ -715,6 +720,7 @@ def review(page, to, amount):
 
 TICKS = []
 CONTRAST = b.Contrast()
+LAYOUT = __import__("layout_browser")
 
 
 def confirm(page, to, amount):
@@ -727,7 +733,10 @@ def confirm(page, to, amount):
     if not CONTRAST.count:
         for scheme in ("light", "dark"):
             page.emulate_media(color_scheme=scheme)
-            CONTRAST.measure(page, scheme, "withdrawal confirmation", ("label", "button"))
+            CONTRAST.measure(page, scheme, "withdrawal confirmation on the Funds view", ("label", "button", ".pill-test", ".topnav a[aria-current]", ".balances dd"))
+            n, bad = page.evaluate(LAYOUT.GAPS, LAYOUT.form_token(page))
+            if bad or not n:
+                CONTRAST.problems.append(f"FL1 labels_keep_clear_of_their_fields on the Funds withdrawal confirmation, {scheme}: {n} labels; {bad}")
         page.emulate_media(color_scheme="no-override")
     tick.check()
 
@@ -912,13 +921,14 @@ def make_account(page):
     step = b.step_after(0)
     page.get_by_label("Code").fill(b.totp(secret, step))
     page.get_by_role("button", name="Enrol").click()
-    b.heading(page, "Trading")
+    trading(page)
     return {"email": email, "password": password, "secret": secret, "step": step}
 
 
 def sign_in_again(page, creds):
     b.sign_in(page, creds["email"], creds["password"])
     creds["step"] = b.second_factor(page, creds["secret"], creds["step"])
+    b.show(page, "Funds")
 
 
 def sign_out(page):
@@ -1058,7 +1068,7 @@ def edit_or_leave(t):
     expect(send(page)).to_have_count(0)
     confirm(page, DESTS[1], "0.0001")
     page.reload()
-    b.heading(page, "Trading")
+    trading(page)
     expect(withdraw(page).get_by_role("button", name="Review", exact=True)).to_be_visible()
     expect(send(page)).to_have_count(0)
     page.wait_for_timeout(500)
@@ -1070,7 +1080,7 @@ def second_tab_warns(t):
     other = t.ctx.new_page()
     try:
         other.goto("/")
-        b.heading(other, "Trading")
+        trading(other)
         review(other, DESTS[0], "0.0001")
         expect(says(other, f"You already have withdrawal {t.x} of 0.0001 BTC to this address. Send another?")).to_be_visible()
         withdraw(other).get_by_role("button", name="Edit", exact=True).click()
@@ -1239,7 +1249,7 @@ def held_answer_clear(t):
     other = t.ctx.new_page()
     try:
         other.goto("/")
-        b.heading(other, "Trading")
+        trading(other)
         before, made = len(posts(t)), len(listed(page))
         confirm(other, DESTS[6], "0.0001")
         confirm(page, DESTS[6], "0.0001")
@@ -1271,7 +1281,7 @@ def two_at_once(t):
     holder = t.ctx.new_page()
     try:
         other.goto("/")
-        b.heading(other, "Trading")
+        trading(other)
         holder.goto("/app.css")
         before, made = len(posts(t)), len(listed(page))
         confirm(page, DESTS[7], "0.0001")
@@ -1374,7 +1384,7 @@ def held_history_read(t):
 
     try:
         other.goto("/")
-        b.heading(other, "Trading")
+        trading(other)
         before, made = len(posts(t)), len(listed(page))
         confirm(page, DESTS[6], "0.0002")
         other.route(WITHDRAWALS, hold)
@@ -1424,7 +1434,7 @@ def counter_write_fails(t):
     counter = f"fbx-withdrawal-gen:{t.account}"
     try:
         other.goto("/")
-        b.heading(other, "Trading")
+        trading(other)
         before, made = len(posts(t)), len(listed(page))
         confirm(other, DESTS[5], "0.0002")
         page.evaluate(COUNTER_FAILS, counter)
@@ -1435,7 +1445,7 @@ def counter_write_fails(t):
         if stored is None or len(posts(t)) != before:
             b.fail(f"a failed counter write at the store sent {len(posts(t)) - before} requests and kept {stored}")
         page.reload()
-        b.heading(page, "Trading")
+        trading(page)
         page.evaluate(COUNTER_FAILS, counter)
         answer = taken(t, page, check_button(page))
         if answer.status not in (200, 201):
@@ -1459,7 +1469,7 @@ def counter_write_fails(t):
     finally:
         other.close()
         page.reload()
-        b.heading(page, "Trading")
+        trading(page)
     review_button = withdraw(page).get_by_role("button", name="Review", exact=True)
     done = withdraw(page).get_by_role("button", name="Done", exact=True)
     expect(review_button.or_(done)).to_be_visible(timeout=90_000)
@@ -1476,13 +1486,13 @@ def session_switched(t):
     blind = lambda route: route.abort() if route.request.method == "GET" and not route.request.url.endswith("/v1/session") else route.continue_()
     try:
         other.goto("/")
-        b.heading(other, "Trading")
+        trading(other)
         before = len(posts(t))
         confirm(page, DESTS[2], "0.0001")
         page.route(reads, blind)
         sign_out(other)
         sign_in_again(other, t.b.creds)
-        b.heading(other, "Trading")
+        trading(other)
         if b.session(other)["account"] != t.b.account:
             b.fail("the second tab did not sign in as the other account")
         btc = lambda: {k: v for k, v in other.request.get("/v1/balance").json().items() if k.startswith("btc_")}
@@ -1505,7 +1515,7 @@ def session_switched(t):
         other.close()
         page.reload()
         sign_in_again(page, t.creds)
-        b.heading(page, "Trading")
+        trading(page)
 
 
 def btc_of(page):
@@ -1563,7 +1573,7 @@ def switched_mid_send(t, how):
             b.fail(f"a session switched {how} changed the intent from {stored} to {intent(page, t.account)}")
         session_of(t, own)
         page.reload()
-        b.heading(page, "Trading")
+        trading(page)
         if len(listed(page)) != made_a:
             b.fail(f"a session switched {how} made a withdrawal under the signed-in account")
         expect(check_button(page)).to_be_visible()
@@ -1576,7 +1586,7 @@ def switched_mid_send(t, how):
         t.ctx.add_cookies(own)
         if not page.get_by_role("heading", name="Trading", exact=True).count():
             page.reload()
-            b.heading(page, "Trading")
+            trading(page)
 
 
 def session_switch_mid_send(t):
@@ -1615,7 +1625,7 @@ def storage_unreadable(t):
     try:
         other.add_init_script(GET_FAILS)
         other.goto("/")
-        b.heading(other, "Trading")
+        trading(other)
         expect(says(other, UNREADABLE)).to_be_visible()
         read_withdrawals(other, 2)
         region = withdraw(other)
@@ -1648,7 +1658,7 @@ def storage_unreadable(t):
     if got.status not in (200, 201) and not resumed:
         b.fail(f"the held Check answered {got.status}: {got.text()}")
     page.reload()
-    b.heading(page, "Trading")
+    trading(page)
     if resumed:
         t.resuming += 1
         expect(check_button(page)).to_be_visible()
@@ -1696,7 +1706,7 @@ def other_history_same_id(t):
         if back.status != 200:
             b.fail(f"cancelling the other account's withdrawal answered {back.status}: {back.text()}")
     page.reload()
-    b.heading(page, "Trading")
+    trading(page)
     expect(says(page, unknown("0.0001", DESTS[4]))).to_be_visible()
     pace(t, 1)
     taken(t, page, check_button(page))
@@ -1711,7 +1721,7 @@ def check_waits(t):
     other = t.ctx.new_page()
     try:
         other.goto("/")
-        b.heading(other, "Trading")
+        trading(other)
         before = len(posts(t))
         confirm(page, DESTS[0], "0.0003")
         hold_answer(page)
@@ -1816,7 +1826,7 @@ def no_review_while_unresolved(t):
     for tab in (page, None):
         if tab is None:
             page.reload()
-            b.heading(page, "Trading")
+            trading(page)
         expect(check_button(page)).to_be_visible()
         expect(withdraw(page).get_by_role("button", name="Review", exact=True)).to_have_count(0)
         expect(withdraw(page).get_by_label(TO_LABEL, exact=True)).to_have_count(0)
@@ -1839,7 +1849,7 @@ def reload_mid_send(t):
     page.route(WITHDRAWALS, lambda route: route.abort() if route.request.method == "GET" else route.continue_())
     try:
         page.reload()
-        b.heading(page, "Trading")
+        trading(page)
         expect(says(page, unknown("0.0002", DESTS[4]))).to_be_visible()
         if intent(page, t.account) != stored:
             b.fail("the intent changed across the reload")
@@ -1948,7 +1958,7 @@ def sign_out_held(t):
     other = t.ctx.new_page()
     try:
         other.goto("/")
-        b.heading(other, "Trading")
+        trading(other)
         made, before = len(listed(page)), len(posts(t))
         confirm(page, DESTS[1], "0.0003")
         blind = lambda route: route.abort() if route.request.method == "GET" else route.continue_()
@@ -1981,7 +1991,7 @@ def sign_out_held(t):
         release_answer(page)
         other.close()
     page.reload()
-    b.heading(page, "Trading")
+    trading(page)
 
 
 def no_locks(t):
@@ -1993,7 +2003,7 @@ def no_locks(t):
         sent = []
         page.on("request", lambda r: sent.append(r.url) if r.method == "POST" else None)
         page.goto("/")
-        b.heading(page, "Trading")
+        trading(page)
         expect(withdraw(page).get_by_role("heading", name=WITHDRAW, exact=True)).to_be_visible()
         expect(says(page, NO_LOCKS)).to_be_visible()
         expect(withdraw(page).get_by_label(TO_LABEL, exact=True)).to_have_count(0)
@@ -2038,7 +2048,7 @@ def hostile(t):
         page.route(DEPOSITS_READ, deposits_list)
         page.route(WITHDRAWALS, withdrawals)
         page.goto("/")
-        b.heading(page, "Trading")
+        trading(page)
         region = funds(page)
         expect(region.get_by_text(f'{script} on {script}" is not supported on this page.', exact=True)).to_be_visible()
         expect(region.get_by_label("Your deposit address", exact=True)).to_have_text(script)
@@ -2152,7 +2162,7 @@ def tab_after_a_read_burst(t):
         holder.close()
         with tab.expect_response(lambda r: r.request.method == "GET" and WITHDRAWALS.match(r.url)):
             tab.goto("/")
-        b.heading(tab, "Trading")
+        trading(tab)
         start = list(seen)
     finally:
         if not holder.is_closed():
@@ -2187,7 +2197,7 @@ def start_read_refused(t, path):
     tab.route(read, refuse_once)
     try:
         tab.goto("/")
-        b.heading(tab, "Trading")
+        trading(tab)
         deadline = time.monotonic() + b.WAIT_MS / 1000
         while not any(status == 200 for _, status in seen[1:]):
             if time.monotonic() > deadline:
@@ -2276,7 +2286,8 @@ def keys_retries_kept_to_one(t):
     tab.route(KEYS_READ, lambda route: route.fulfill(status=429, headers=NO_STORE, json=REFUSED))
     try:
         tab.goto("/")
-        b.heading(tab, "Trading")
+        trading(tab)
+        b.show(tab, "Account")
         refresh = tab.get_by_role("button", name="Refresh keys")
         for _ in range(KEYS_CLICKS):
             with tab.expect_response(lambda r: r.request.method == "GET" and KEYS_READ.match(r.url)):
@@ -2411,7 +2422,7 @@ def sends_nothing_after(t, other, before, what):
 def resolve_kept(t, to, amount):
     page = t.page
     page.reload()
-    b.heading(page, "Trading")
+    trading(page)
     expect(says(page, unknown(amount, to))).to_be_visible()
     stored = intent(page, t.account)
     pace(t, 1)
@@ -2427,7 +2438,7 @@ def later_read_fails(t):
     other = t.ctx.new_page()
     try:
         other.goto("/")
-        b.heading(other, "Trading")
+        trading(other)
         confirm(other, DESTS[6], "0.0001")
         before = len(posts(t))
         other.evaluate(LATER_FAILS, "send")
@@ -2442,7 +2453,7 @@ def later_read_fails(t):
     other = t.ctx.new_page()
     try:
         other.goto("/")
-        b.heading(other, "Trading")
+        trading(other)
         expect(says(other, unknown("0.0001", DESTS[7]))).to_be_visible()
         before = len(posts(t))
         other.evaluate(LATER_FAILS, "check")
@@ -2464,7 +2475,7 @@ def counter_unreadable(t):
     try:
         other.add_init_script(GEN_FAILS)
         other.goto("/")
-        b.heading(other, "Trading")
+        trading(other)
         expect(says(other, UNREADABLE)).to_be_visible()
         region = withdraw(other)
         shown = (region.get_by_role("button").count(), region.get_by_label(TO_LABEL, exact=True).count())
@@ -2476,7 +2487,7 @@ def counter_unreadable(t):
     other = t.ctx.new_page()
     try:
         other.goto("/")
-        b.heading(other, "Trading")
+        trading(other)
         expect(says(other, unknown("0.0001", DESTS[5]))).to_be_visible()
         before = len(posts(t))
         other.evaluate(GEN_FAILS)
@@ -2502,7 +2513,7 @@ def older_other_account(t):
         if made.status != 201:
             b.fail(f"a withdrawal made to page the history answered {made.status}: {made.text()}")
     page.reload()
-    b.heading(page, "Trading")
+    trading(page)
     older = page.locator("#withdrawals-older")
     expect(older).to_be_visible()
     first = page.get_by_role("list", name="Withdrawals").get_by_role("listitem").count()
@@ -2528,7 +2539,7 @@ def older_other_account(t):
         page.unroute(first_page)
         t.ctx.add_cookies(own)
         page.reload()
-        b.heading(page, "Trading")
+        trading(page)
 
 
 RECORDER = """(() => {
@@ -2598,7 +2609,7 @@ def recorder_sees(t, address, txid):
     page = recorded_page(t)
     try:
         page.goto("/")
-        b.heading(page, "Trading")
+        trading(page)
         expect(funds(page).get_by_label("Your deposit address", exact=True)).to_have_text(address)
         expect(deposit(page, txid)).to_have_count(1)
         texts, qrs = recorded(page)
@@ -2638,7 +2649,7 @@ def never_shown(what, seen, needles):
 
 def back_to_trading(t):
     t.page.reload()
-    b.heading(t.page, "Trading")
+    trading(t.page)
 
 
 def other_address_never_shown(t):
@@ -2681,7 +2692,7 @@ def other_rows_never_shown(t):
     first_page = re.compile(r".*/v1/deposits\?limit=\d+$")
     try:
         page.goto("/")
-        b.heading(page, "Trading")
+        trading(page)
         older = page.locator("#deposits-older")
         expect(older).to_be_visible()
         page.evaluate(OLDER_DEPOSITS_HOLD)
@@ -2801,6 +2812,7 @@ def main():
         b.heading(page, "Sign in")
         creds = make_account(page)
         expect(b.history_items(page, "Account opened")).to_have_count(1)
+        b.show(page, "Funds")
         t = types.SimpleNamespace(browser=browser, run=run, ctx=ctx, page=page, failed=[], account=b.session(page)["account"], creds=creds, resuming=0,
                                   driver=cd.Driver(cd.CUSTODY_PORT, FUNDS, HOST),
                                   operator=cd.Driver(cd.OPERATOR_PORT, FUNDS, HOST, role="operator"))

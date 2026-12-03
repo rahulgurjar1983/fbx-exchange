@@ -9,7 +9,9 @@ use fbx_journal::{
     Asset, Body, Chain, Custody, CustodyBalance, Generation, OperatorKey, Rail, Record,
     RecordFormat, Segment, UtcMicros,
 };
-use fbx_test_db::{Dropped, advance_lease_clock, freeze_lease_clock, hold_lease_clock};
+use fbx_test_db::{
+    Dropped, advance_lease_clock, freeze_lease_clock, hold_lease_clock, journal_rows_read,
+};
 use rand::Rng;
 use serde_json::json;
 use tokio_postgres::{Client, NoTls};
@@ -1855,6 +1857,110 @@ async fn the_database_lists_every_generation_it_holds() {
         w.generations_through(3).await.expect("generations"),
         std::collections::BTreeSet::from([G1]),
         "only the generations at or before the position"
+    );
+}
+
+const PADDING: u64 = 3_000;
+const G2: Generation = Generation::new(2);
+
+async fn padded_then_recovered(db: &Db) -> u64 {
+    let mut w = writer(db, "a", Duration::from_secs(30)).await;
+    for chunk in records(PADDING).chunks(500) {
+        w.append(chunk).await.expect("format 1");
+    }
+    let tail = w.tail().await.expect("tail").expect("a tail");
+    let (_, recovery) = Chain::recover(
+        G2,
+        tail,
+        RecordFormat::One,
+        vec![],
+        UtcMicros::new(T0 + PADDING * 1000),
+    )
+    .expect("recover");
+    let head = recovery.position.seq();
+    w.append(&[recovery]).await.expect("a recovery");
+    w.release().await.expect("released");
+    head
+}
+
+async fn analyzed(db: &Db) -> i64 {
+    connect(&db.admin_url)
+        .await
+        .batch_execute("ANALYZE public.journal")
+        .await
+        .expect("analyze");
+    journal_rows_read(&db.admin_url).await
+}
+
+#[tokio::test]
+async fn generations_through_is_a_bounded_read_of_each_generations_first_record() {
+    let db = fresh().await;
+    let head = padded_then_recovered(&db).await;
+    let before = analyzed(&db).await;
+    let w = writer(&db, "b", Duration::from_secs(30)).await;
+    let generations = w.generations_through(head).await.expect("generations");
+    w.release().await.expect("released");
+    let read = journal_rows_read(&db.admin_url).await - before;
+    assert_eq!(generations, std::collections::BTreeSet::from([G1, G2]));
+    assert_eq!(
+        read, 2,
+        "the launch and the recovery, read with no bound on seq the planner could walk \
+         `journal_pkey` for, not the {head} rows of the journal"
+    );
+}
+
+#[tokio::test]
+async fn a_recoverys_new_generation_check_is_a_bounded_read() {
+    let db = fresh().await;
+    padded_then_recovered(&db).await;
+    let before = analyzed(&db).await;
+    let mut w = writer(&db, "b", Duration::from_secs(30)).await;
+    let tail = w.tail().await.expect("tail").expect("a tail");
+    let (_, recovery) = Chain::recover(
+        Generation::new(3),
+        tail,
+        RecordFormat::One,
+        vec![],
+        UtcMicros::new(T0 + PADDING * 1000 + 1000),
+    )
+    .expect("recover");
+    w.append(&[recovery])
+        .await
+        .expect("a recovery into a new generation");
+    w.release().await.expect("released");
+    let read = journal_rows_read(&db.admin_url).await - before;
+    assert_eq!(
+        read,
+        2 + 2,
+        "the tail twice (the writer's and the append's) and the two generation starts, not the \
+         {PADDING} rows before them"
+    );
+}
+
+#[tokio::test]
+async fn the_first_record_of_a_generation_is_a_bounded_read() {
+    let db = fresh().await;
+    padded_then_recovered(&db).await;
+    let before = analyzed(&db).await;
+    let client = connect(&db.writer_url).await;
+    let first = fbx_io::generation_first_kind(&client, G2)
+        .await
+        .expect("the generation's first record");
+    let launch = fbx_io::generation_first_kind(&client, G1)
+        .await
+        .expect("the launch");
+    let none = fbx_io::generation_first_kind(&client, Generation::new(9))
+        .await
+        .expect("no record");
+    drop(client);
+    let read = journal_rows_read(&db.admin_url).await - before;
+    assert_eq!(first.as_deref(), Some("region_loss_recovery"));
+    assert_eq!(launch.as_deref(), Some("launch"));
+    assert_eq!(none, None);
+    assert!(
+        read <= 3 * 2,
+        "each lookup reads at most the two generation starts, not the {PADDING} rows before the \
+         recovery: read {read}"
     );
 }
 

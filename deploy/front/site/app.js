@@ -3,6 +3,20 @@
 (() => {
   const MAX_SAFE = 9007199254740991n;
   const HISTORY_SHOWN = 1000;
+  const RECENT_SHOWN = 5;
+  const VIEWS = ["trade", "orders", "history", "funds", "account"];
+  const NAV = [["trade", "Trade"], ["orders", "Orders"], ["history", "History"], ["funds", "Funds"], ["account", "Account"]];
+  const ICONS = {
+    trade: ["M4 17l5-5 4 4 7-8", "M15 8h5v5"],
+    orders: ["M8 6h12M8 12h12M8 18h12", "M4 6h.01M4 12h.01M4 18h.01"],
+    history: ["M12 4a8 8 0 1 0 0 16a8 8 0 1 0 0-16z", "M12 8v4l3 2"],
+    funds: ["M5 6h14a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2z", "M16 12.5h.01M3 10h18"],
+    account: ["M12 4a4 4 0 1 0 0 8a4 4 0 1 0 0-8z", "M4 20c1.5-4 4.5-6 8-6s6.5 2 8 6"],
+  };
+  const LIVE_WORDS = { live: "Live", stale: "Prices not current", noref: "No reference price", outage: "Unavailable" };
+  const QUICK = [[25n, "25%"], [50n, "50%"], [75n, "75%"], [100n, "Max"]];
+  const TIF_WORDS = { gtc: "good till cancelled", ioc: "next batch only" };
+  const IOC_HINT = "Takes part in the next batch result only, even if that batch holds or makes no trade; anything unfilled is then cancelled.";
   const REJECTS = {
     no_reference: "no reference price is available, so orders are paused",
     collar: "the price is too far from the reference",
@@ -40,6 +54,11 @@
   const ORDER_REFUSED = "the exchange refused the request";
   const INVITATION = "Sign-up is by invitation, and this address cannot sign up. Check that you typed the exact address you were invited with.";
   const TOTP_ISSUER = "FBX";
+  const PASSWORD_CHANGED = "your password is changed; your other signed-in sessions are signed out; your API keys still work";
+  const PASSWORDS_DIFFER = "The two new passwords are not the same; type the same new password twice.";
+  const PASSWORD_CHANGED_BUT = "your password is changed, but ";
+  const PASSWORD_UNKNOWN = "The answer could not be read, so the change may have gone through. When you next sign in, try the new password first, then the old one.";
+  const PASSWORD_REFRESH = "To change your password, sign in again: a password change needs a sign-in from the last few minutes.";
   const UNAVAILABLE = {
     records_unavailable: "trading paused: records unavailable",
     clock: "orders paused: the clock is not trusted; cancels still work",
@@ -129,6 +148,12 @@
   const statusLine = document.getElementById("status");
   const actions = document.getElementById("actions");
   const connection = document.getElementById("connection");
+  const live = document.getElementById("live");
+  const topnav = document.getElementById("topnav");
+  const tabs = document.getElementById("tabs");
+  const barEnd = document.getElementById("bar-end");
+  let trading = null;
+  let shownView = "";
 
   let s = fresh();
 
@@ -151,6 +176,9 @@
       market: null,
       marketGood: false,
       marketAt: 0,
+      marketMono: 0,
+      liveTimer: null,
+      openCount: 0,
       balance: null,
       heldAt: 0,
       freshTimer: null,
@@ -340,6 +368,7 @@
     if (s.warned) {
       s.warned = false;
       say("");
+      setText("order-outcome", "");
     }
     renderPrices();
   }
@@ -365,20 +394,24 @@
   function renderPrices() {
     if (!document.getElementById("p-reference")) return;
     const m = s.market;
-    const side = value("side");
+    const side = sideOf();
     const ticks = typedTicks();
     const b = band();
     const pricesOld = s.marketGood && !recent(s.marketAt) ? ` Out of date since ${utcAt(s.marketAt)} UTC.` : "";
     if (!s.marketGood) {
       setText("p-reference", "Prices not current.");
     } else if (m.reference && typeof m.reference.price === "string" && exact(m.reference.price, 2) !== null) {
-      setText("p-reference", `Reference price: ${price(exact(m.reference.price, 2))} USDT, from ${String(m.reference.time).slice(11, 19)} UTC, as last published.${pricesOld}`);
+      document.getElementById("p-reference").replaceChildren(el("span", { class: "ref-words", text: "Reference price: " }),
+        el("span", { class: "ref-price", text: price(exact(m.reference.price, 2)) }), ` USDT, from ${String(m.reference.time).slice(11, 19)} UTC`,
+        el("span", { class: "ref-words", text: ", as last published." }), pricesOld);
     } else {
       setText("p-reference", `Reference price: none published; the exchange refuses orders while it has none.${pricesOld}`);
     }
     if (!s.marketGood) setText("p-accepted", "");
     else if (!b) setText("p-accepted", "No accepted prices are published.");
     else setText("p-accepted", side === "sell" ? `Lowest sell price accepted at the last published reference: ${price(b.sellMin)} USDT.` : `Highest buy price accepted at the last published reference: ${price(b.buyMax)} USDT.`);
+    setText("f-buy", b ? `up to ${price(b.buyMax)}` : "none now");
+    setText("f-sell", b ? `from ${price(b.sellMin)}` : "none now");
     const bal = s.balance;
     if (!bal || !m) {
       setText("p-spend", "");
@@ -408,6 +441,8 @@
     if (b && ticks !== null && side === "buy" && ticks < b.sellMin) note = `No sell can match this price now: ${edge("sell", b)}.`;
     if (b && ticks !== null && side === "sell" && ticks > b.buyMax) note = `No buy can match this price now: ${edge("buy", b)}.`;
     setText("p-note", note);
+    renderTicket();
+    renderLive();
     watchFresh();
   }
 
@@ -424,6 +459,7 @@
       mine.market = m.data;
       mine.marketGood = true;
       mine.marketAt = Date.now();
+      mine.marketMono = performance.now();
     } else {
       mine.marketGood = false;
     }
@@ -518,6 +554,7 @@
     if (s !== mine || !mine.outage) return;
     const words = mine.outage.seen === null ? RESTARTING : OUTAGE_WORDS[mine.outage.seen];
     connection.textContent = `temporarily unavailable: ${words}; retrying by itself`;
+    renderLive();
   }
 
   function outage(r, status, resume) {
@@ -581,6 +618,7 @@
     mine.outage = null;
     if (o.timer) clearTimeout(o.timer);
     connection.textContent = "";
+    renderLive();
     if (o.resume) return Promise.resolve(o.resume()).then(() => changed && wake(mine));
     if (changed) wake(mine);
     readSoon(mine);
@@ -627,6 +665,9 @@
   }
 
   function screen(title, ...children) {
+    trading = null;
+    shownView = "";
+    chrome(false);
     app.replaceChildren(el("section", {}, el("h2", { text: title }), ...children));
   }
 
@@ -706,10 +747,11 @@
   }
 
   function showSignUp() {
+    forgetView();
     screen("Sign up",
       el("aside", { role: "note", "aria-label": "Before you sign up" },
         el("p", { text: "Your sign-in details are kept apart from the trading records and cannot be rebuilt from them." }),
-        el("p", { text: "If you lose your password, the operator sets a new one and tells you by phone, and you keep your account; the page cannot change a password." }),
+        el("p", { text: "If you lose your password, the operator sets a new one and tells you by phone, and you keep your account; once signed in, you can change your password on this page." }),
         el("p", { text: "If you lose your authenticator after your account opens, you can only get a new account." }),
         el("p", { text: "If you ask for a fresh account instead, the old account and its faucet balance are lost." }),
         el("p", { text: "A session lasts 24 hours; then you sign in again." })),
@@ -756,6 +798,7 @@
   }
 
   function showVerify() {
+    forgetView();
     screen("Verify your email",
       form(verify, field("Code", "code", "text", { inputmode: "numeric", autocomplete: "one-time-code", required: "" }),
         alertBox(), el("button", { type: "submit", text: "Verify" })),
@@ -789,6 +832,7 @@
 
   function showSignIn() {
     stop();
+    forgetView();
     screen("Sign in",
       form(signIn, field("Email", "email", "email", { autocomplete: "username", required: "" }),
         field("Password", "password", "password", { autocomplete: "current-password", required: "" }),
@@ -852,6 +896,7 @@
 
   async function showTotpLogin(id) {
     stop();
+    forgetView();
     screen("Authenticator code",
       form(() => totpLogin(id), field("Code", "code", "text", { inputmode: "numeric", autocomplete: "one-time-code", required: "" }),
         alertBox(), el("button", { type: "submit", text: "Continue" })));
@@ -896,6 +941,7 @@
     const traits = (flow.data.identity && flow.data.identity.traits) || {};
     const account = typeof traits.email === "string" ? traits.email : "";
     const uri = `otpauth://totp/${encodeURIComponent(TOTP_ISSUER)}:${encodeURIComponent(account)}?secret=${encodeURIComponent(secret)}&issuer=${encodeURIComponent(TOTP_ISSUER)}`;
+    forgetView();
     screen("Second factor",
       el("p", { text: "Scan this QR code with your authenticator app, or type the key below into it; then enter the code it shows." }),
       qrCode(uri, "Authenticator key as a QR image", "The QR code could not be drawn; type the key instead."),
@@ -984,6 +1030,7 @@
       s.market = m.data;
       s.marketGood = true;
       s.marketAt = Date.now();
+      s.marketMono = performance.now();
       s.sealMs = Number(m.data.seal_interval_ms) || 1000;
       s.interval = Math.max(1000, s.sealMs);
     } catch (e) {
@@ -1003,6 +1050,8 @@
     s.timer = null;
     if (s.keysTimer) clearTimeout(s.keysTimer);
     s.keysTimer = null;
+    if (s.liveTimer) clearTimeout(s.liveTimer);
+    s.liveTimer = null;
     stopFunds();
   }
 
@@ -1021,53 +1070,396 @@
     return n === 1 ? "1 second" : `${n} seconds`;
   }
 
+  function fact(term, id, text) {
+    return el("div", {}, el("dt", { text: term }), el("dd", id ? { id } : {}, text || ""));
+  }
+
+  function choices(name, legend, options, kind) {
+    return el("fieldset", { class: kind }, el("legend", { class: "vh", text: legend }),
+      ...options.map(([v, words, tone], i) => el("label", tone ? { class: tone } : {},
+        el("input", { type: "radio", name, value: v, ...(i === 0 ? { checked: "" } : {}), on: { change: edited } }), el("span", { text: words }))));
+  }
+
+  function card(kind, views, ...children) {
+    return el("section", { class: `card ${kind}`, "aria-labelledby": `h-${kind}`, "data-views": views }, ...children);
+  }
+
+  function head(kind, words, ...extra) {
+    return el("div", { class: "card-head" }, el("h3", { id: `h-${kind}` }, ...words), ...extra);
+  }
+
   function renderTrading() {
     const m = s.market;
-    const balances = el("dl", { "aria-label": "Balances" });
+    const balances = el("dl", { class: "balances", "aria-label": "Balances" });
     for (const [name, id] of [["USDT available", "usdt_available"], ["USDT reserved", "usdt_reserved"],
       ["BTC available", "btc_available"], ["BTC reserved", "btc_reserved"], ["BTC held for withdrawals", "btc_held"], ["Fee reserved", "fee_reserved"]]) {
       balances.append(el("dt", { text: name }), el("dd", { "aria-label": name, id: `b-${id}`, text: "…" }));
     }
-    const sideSelect = el("select", { id: "side", name: "side", on: { change: edited } }, el("option", { value: "buy", text: "buy" }), el("option", { value: "sell", text: "sell" }));
-    const tifSelect = el("select", { id: "tif", name: "tif", on: { change: edited } }, el("option", { value: "GTC", text: "GTC" }), el("option", { value: "IOC", text: "IOC" }));
-    screen("Trading",
-      el("p", { text: `${m.market}: tick ${m.tick} USDT, lot ${m.lot} BTC, fee ${point(String(m.taker_fee_micros), 6)} USDT per fill, a seal every ${seconds(s.sealMs)}.` }),
-      el("h3", { text: "Balances" }), balances,
-      el("p", { id: "balance-freshness", "aria-label": "Balance freshness" }),
-      el("button", { type: "button", text: "Claim faucet", on: { click: () => once(faucet) } }),
-      fundsPart(),
-      el("h3", { text: "Order" }),
-      form(() => once(placeFromForm),
-        el("p", {}, el("label", { for: "side", text: "Side" }), sideSelect),
-        field("Price", "price", "text", { inputmode: "decimal", autocomplete: "off", on: { input: edited } }),
-        field("Size", "size", "text", { inputmode: "decimal", autocomplete: "off", on: { input: edited } }),
-        el("p", {}, el("label", { for: "tif", text: "Time in force" }), tifSelect),
-        el("button", { type: "submit", text: "Place order" })),
-      el("p", { id: "pending-order", "aria-label": "Pending order" }),
-      el("div", { id: "prices" },
-        el("p", { id: "p-reference", "aria-label": "Reference" }),
-        el("p", { id: "p-accepted", "aria-label": "Accepted now" }),
-        el("p", { id: "p-spend", "aria-label": "Available to spend" }),
+    const fee = point(String(m.taker_fee_micros), 6);
+    const strip = el("div", { class: "strip", "data-views": "trade" },
+      el("p", { class: "market", text: String(m.market) }),
+      el("p", { id: "p-reference", "aria-label": "Reference" }),
+      el("dl", { class: "facts" },
+        fact("Buy price accepted now", "f-buy"), fact("Sell price accepted now", "f-sell"),
+        fact("Batch", null, `every ${seconds(s.sealMs)}`), fact("Tick · lot", null, `${m.tick} · ${m.lot}`),
+        fact("Fee", null, `${fee} USDT once per order, first batch only`)));
+    const ticket = form(() => once(placeFromForm),
+      choices("side", "Side", [["buy", "Buy", "buy"], ["sell", "Sell", "sell"]], "seg side"),
+      el("p", { class: "field-row" }, el("label", { for: "price", text: "Price" }),
+        el("button", { type: "button", id: "use-ref", class: "linkbutton", text: "Reference not current", disabled: "", on: { click: useReference } })),
+      el("input", { id: "price", name: "price", type: "text", inputmode: "decimal", autocomplete: "off", "aria-describedby": "p-limit p-accepted", on: { input: edited } }),
+      el("div", { class: "limit-hints" }, el("p", { id: "p-limit" }), " ", el("p", { id: "p-accepted", "aria-label": "Accepted now" })),
+      el("p", { class: "field-row" }, el("label", { for: "size", text: "Size" })),
+      el("input", { id: "size", name: "size", type: "text", inputmode: "decimal", autocomplete: "off", "aria-describedby": "p-spend size-hint", on: { input: edited } }),
+      el("div", { class: "quick", role: "group", "aria-label": "Share of your balance" },
+        ...QUICK.map(([q, words]) => el("button", { type: "button", text: words, on: { click: () => quick(q) } }))),
+      el("p", { id: "p-spend", "aria-label": "Available to spend" }),
+      el("p", { id: "size-hint" }),
+      choices("tif", "Time in force", [["GTC", "Good till cancelled"], ["IOC", "Next batch only"]], "seg"),
+      el("p", { id: "tif-hint", hidden: "", text: IOC_HINT }),
+      el("div", { class: "ticket-foot" },
+        el("dl", { class: "summary" }, el("dt", { id: "amount-label" }), el("dd", { id: "amount" })),
+        el("p", { id: "fee-rule", class: "hint" }),
+        el("button", { type: "submit", id: "go", class: "go", text: "Buy BTC" }),
+        el("p", { id: "order-outcome", class: "outcome", "aria-label": "Order outcome" }),
+        el("p", { id: "pending-order", "aria-label": "Pending order" }),
         el("p", { id: "p-note", "aria-label": "Order note" }),
         el("p", { id: "p-check", "aria-label": "Pre-check" })),
-      el("p", { text: "Everyone in a batch gets one price; when resting orders fill, a buyer pays up to their limit, so treat your limit as the price you will pay." }),
-      el("p", { text: "Arriving first in a batch earns no better price; speed still matters for getting in before the seal and for reacting to outside prices." }),
-      el("h3", { text: "Open orders" }),
-      el("table", { "aria-label": "Open orders" }, el("thead", {}, el("tr", {}, ...["Order", "Seq", "Side", "Price", "Size", "Time in force", "Batch", "Queued", "Fee reserve", ""].map((h) => el("th", { text: h })))), el("tbody", { id: "orders" })),
-      el("button", { type: "button", text: "Cancel all", on: { click: () => once(cancelAll) } }),
-      el("h3", { text: "API keys" }),
-      form(() => once(createKey),
-        el("p", {}, el("label", { for: "scope", text: "Scope" }), el("select", { id: "scope", name: "scope" }, el("option", { value: "read", text: "read" }), el("option", { value: "trade", text: "trade" }))),
-        el("p", {}, el("input", { id: "cancel-after", name: "cancel-after", type: "checkbox" }), el("label", { for: "cancel-after", text: "Cancel-after timer (trade keys only)" })),
-        el("p", { class: "hint", text: "A re-arm counts only once the exchange commits it before the deadline, and an answer can take up to 2.5 seconds: re-arm well before the deadline. A late re-arm is refused, the timer lapses and your orders are cancelled." }),
-        field("Address ranges (optional, comma-separated)", "ranges", "text", { autocomplete: "off" }),
-        el("button", { type: "submit", text: "Create key" })),
-      el("div", { id: "new-key" }),
-      el("button", { type: "button", text: "Refresh keys", on: { click: () => once(() => readKeys(false)) } }),
-      el("table", { "aria-label": "API keys" }, el("thead", {}, el("tr", {}, ...["Key", "Scope", "State", "Ranges", "Addresses", "Cancel-after", ""].map((h) => el("th", { text: h })))), el("tbody", { id: "keys" })),
-      el("h3", { text: "History" }),
-      el("ul", { "aria-label": "History", id: "history" }),
-      el("button", { type: "button", text: "Sign out", on: { click: signOut } }));
+      el("p", { class: "orders-line phone-only" }, el("span", { id: "orders-summary", text: "No open orders" }), el("a", { href: "#orders", text: "View" })));
+    ticket.classList.add("ticket");
+    const views = el("div", { class: "views" }, strip,
+      el("div", { class: "col c1" },
+        card("c-bal", "desk funds",
+          head("c-bal", ["Balances"], el("button", { type: "button", text: "Claim faucet", on: { click: () => once(faucet) } })),
+          balances, el("p", { id: "balance-freshness", "aria-label": "Balance freshness" })),
+        card("c-how", "desk",
+          head("c-how", ["How this market works"]),
+          el("p", { class: "how-line", text: `Everyone in a batch gets one price, a seal every ${seconds(s.sealMs)}.` }),
+          el("details", { class: "how" }, el("summary", { text: "Learn more" }),
+            el("p", { text: "Everyone in a batch gets one price; when resting orders fill, a buyer pays up to their limit, so treat your limit as the price you will pay." }),
+            el("p", { text: "Arriving first in a batch earns no better price; speed still matters for getting in before the seal and for reacting to outside prices." })))),
+      el("div", { class: "col c2" },
+        card("c-ticket", "trade", el("h3", { id: "h-c-ticket", class: "vh", text: "Place an order" }), ticket)),
+      el("div", { class: "col c3" },
+        card("c-orders", "desk orders",
+          head("c-orders", ["Open orders ", el("span", { class: "count", id: "orders-count" })],
+            el("button", { type: "button", id: "cancel-all", text: "Cancel all…", on: { click: askCancelAll } })),
+          el("div", { class: "confirm", id: "cancel-confirm", hidden: "" }, el("span", { id: "cancel-question" }),
+            el("button", { type: "button", id: "cancel-yes", class: "danger", on: { click: () => once(confirmCancelAll) } }),
+            el("button", { type: "button", id: "cancel-keep", text: "Keep", on: { click: keepOrders } })),
+          el("ul", { class: "list orders", id: "open-orders", "aria-label": "Open orders" }),
+          el("p", { class: "empty", id: "orders-empty", text: "No open orders." })),
+        card("c-recent", "desk",
+          head("c-recent", ["Recent activity"], el("a", { href: "#history", id: "show-all", text: "Show all" })),
+          el("ul", { class: "list", id: "recent", "aria-label": "Recent activity" }))),
+      card("c-history", "history",
+        head("c-history", ["History"], el("span", { class: "hint", id: "history-count" })),
+        el("ul", { class: "list", "aria-label": "History", id: "history-list" })),
+      fundsPart(),
+      card("c-keys", "account",
+        head("c-keys", ["API keys"]),
+        form(() => once(createKey),
+          el("p", {}, el("label", { for: "scope", text: "Scope" }), " ", el("select", { id: "scope", name: "scope" }, el("option", { value: "read", text: "read" }), el("option", { value: "trade", text: "trade" }))),
+          el("p", {}, el("input", { type: "checkbox", id: "cancel-after", name: "cancel-after" }), el("label", { for: "cancel-after", text: "Cancel-after timer (trade keys only)" })),
+          el("p", { class: "hint", text: "A re-arm counts only once the exchange commits it before the deadline, and an answer can take up to 2.5 seconds: re-arm well before the deadline. A late re-arm is refused, the timer lapses and your orders are cancelled." }),
+          field("Address ranges (optional, comma-separated)", "ranges", "text", { autocomplete: "off" }),
+          el("button", { type: "submit", text: "Create key" })),
+        el("div", { id: "new-key" }),
+        el("button", { type: "button", text: "Refresh keys", on: { click: () => once(() => readKeys(false)) } }),
+        el("p", { class: "empty", id: "keys-empty", text: "No API keys yet. A key lets a program read or trade for this account." }),
+        el("table", { "aria-label": "API keys", id: "keys-table", hidden: "" }, el("thead", {}, el("tr", {}, ...["Key", "Scope", "State", "Ranges", "Addresses", "Cancel-after", ""].map((h) => el("th", { text: h })))), el("tbody", { id: "keys" }))),
+      card("c-security", "account",
+        head("c-security", ["Security"]),
+        el("p", {}, el("button", { type: "button", text: "Change password", on: { click: () => once(async () => showChangePassword()) } })),
+        el("p", { class: "phone-only" }, el("button", { type: "button", text: "Sign out", on: { click: signOut } }))));
+    trading = el("section", { class: "trading view-trade" }, el("h2", { class: "vh", text: "Trading" }), views);
+    app.replaceChildren(trading);
+    chrome(true);
+    applyView();
+    renderTicket();
+    renderLive();
+  }
+
+  function chrome(on) {
+    for (const node of [topnav, tabs, live, barEnd]) node.hidden = !on;
+  }
+
+  function forgetView() {
+    if (location.hash) history.replaceState(null, "", location.pathname + location.search);
+  }
+
+  function viewName() {
+    const v = location.hash.slice(1);
+    return VIEWS.includes(v) ? v : "trade";
+  }
+
+  function applyView() {
+    if (!trading) return forgetView();
+    const v = viewName();
+    if (location.hash && v === "trade") forgetView();
+    trading.className = `trading view-${v}`;
+    for (const a of topnav.querySelectorAll("a")) {
+      if (a.dataset.view === v || (v === "orders" && a.dataset.view === "trade")) a.setAttribute("aria-current", "page");
+      else a.removeAttribute("aria-current");
+    }
+    for (const a of tabs.querySelectorAll("a")) {
+      if (a.dataset.view === v) a.setAttribute("aria-current", "page");
+      else a.removeAttribute("aria-current");
+    }
+    if (v !== shownView) {
+      window.scrollTo(0, 0);
+      if (shownView && !s.pending.size) say("");
+    }
+    shownView = v;
+  }
+
+  function icon(view) {
+    const svg = document.createElementNS(SVG, "svg");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("aria-hidden", "true");
+    for (const d of ICONS[view]) {
+      const path = document.createElementNS(SVG, "path");
+      path.setAttribute("d", d);
+      svg.append(path);
+    }
+    return svg;
+  }
+
+  function buildChrome() {
+    for (const [view, words] of NAV) {
+      if (view !== "orders") topnav.append(el("a", { href: `#${view}`, "data-view": view, text: words }));
+      tabs.append(el("a", { href: `#${view}`, "data-view": view }, icon(view), words));
+    }
+    barEnd.append(el("button", { type: "button", text: "Sign out", on: { click: signOut } }));
+    window.addEventListener("hashchange", applyView);
+  }
+
+  const sideOf = () => {
+    const c = document.querySelector('input[name="side"]:checked');
+    return c ? c.value : "buy";
+  };
+
+  const tifOf = () => {
+    const c = document.querySelector('input[name="tif"]:checked');
+    return c ? c.value : "GTC";
+  };
+
+  function refTicks() {
+    const m = s.market;
+    return m && m.reference && typeof m.reference.price === "string" ? exact(m.reference.price, 2) : null;
+  }
+
+  const windowMs = () => 3 * Math.max(1000, s.sealMs);
+
+  function liveState() {
+    if (s.outage) return "outage";
+    if (s.leaving) return "stale";
+    if (!s.marketMono || performance.now() - s.marketMono >= windowMs()) return "stale";
+    return refTicks() === null ? "noref" : "live";
+  }
+
+  function renderLive() {
+    if (!trading) return;
+    const mine = s;
+    const state = liveState();
+    live.dataset.state = state;
+    const when = state === "outage" || !mine.marketAt ? [] : [el("span", { class: "live-time", text: `${state === "live" ? "updated" : "last read"} ${utcAt(mine.marketAt)} UTC` })];
+    live.replaceChildren(el("span", { text: LIVE_WORDS[state] }), ...when);
+    const use = document.getElementById("use-ref");
+    if (use) {
+      use.disabled = state !== "live";
+      use.textContent = state === "live" ? `Use reference ${price(refTicks())} as my limit` : state === "noref" ? "No reference to use" : "Reference not current";
+    }
+    if (mine.liveTimer) clearTimeout(mine.liveTimer);
+    mine.liveTimer = null;
+    if (state === "live" || state === "noref") {
+      const left = windowMs() - (performance.now() - mine.marketMono);
+      mine.liveTimer = setTimeout(() => {
+        if (s === mine) renderLive();
+      }, Math.max(0, left) + 1);
+    }
+  }
+
+  function useReference() {
+    const t = refTicks();
+    if (liveState() !== "live" || t === null) return renderLive();
+    document.getElementById("price").value = price(t);
+    edited();
+  }
+
+  function typedLots() {
+    const node = document.getElementById("size");
+    const lots = node ? amounts.lots(node.value) : null;
+    return lots === null ? null : BigInt(lots);
+  }
+
+  function renderTicket() {
+    const go = document.getElementById("go");
+    if (!go || !s.market) return;
+    const side = sideOf();
+    const base = String(s.market.market).split(/[-/]/)[0] || "BTC";
+    go.textContent = `${side === "sell" ? "Sell" : "Buy"} ${base}`;
+    go.className = side === "sell" ? "go sell" : "go";
+    setText("p-limit", side === "sell" ? "Your price is a limit: a sell can get down to it, never lower." : "Your price is a limit: a buy can pay up to it, never more.");
+    const t = typedTicks();
+    const l = typedLots();
+    setText("amount-label", side === "sell" ? "Receive if filled, before fees" : "Pay if filled, before fees");
+    setText("amount", t !== null && l !== null ? `${side === "sell" ? "at least" : "at most"} ${amounts.usdt(t * l)} USDT` : "—");
+    const fee = point(String(s.market.taker_fee_micros), 6);
+    setText("fee-rule", `Fee ${fee} USDT, once, only if it fills in the batch it joins; fills in later batches are free.${side === "sell" ? " A sell's fee is never more than it receives." : ""}`);
+    const hint = document.getElementById("tif-hint");
+    if (hint) hint.hidden = tifOf() !== "IOC";
+  }
+
+  function usablePrice(ticks) {
+    if (ticks === null || outside(ticks)) return false;
+    const b = band();
+    return !(b && ticks > b.buyMax);
+  }
+
+  function quick(q) {
+    const side = sideOf();
+    setText("size-hint", "");
+    const b = s.balance;
+    const m = s.market;
+    if (!b || !m) return setText("size-hint", "Your balance is not read yet; type a size.");
+    const held = exact(side === "sell" ? b.btc_available : b.usdt_available, 0);
+    const fee = exact(String(m.taker_fee_micros), 0);
+    const most = exact(String(m.max_lots), 0);
+    if (held === null || fee === null || most === null) return setText("size-hint", "Your balance is not read yet; type a size.");
+    const ticks = typedTicks();
+    let lots;
+    if (side === "sell") {
+      lots = held * q / 100n / 10000n;
+    } else {
+      if (!usablePrice(ticks)) return setText("size-hint", "Type a price to see the most you can buy.");
+      const budget = held > fee ? held - fee : 0n;
+      lots = budget * q / 100n / ticks;
+    }
+    let cap = most;
+    const { cost } = limitsOf();
+    if (cost !== null && ticks !== null && ticks > 0n && cost / ticks < cap) cap = cost / ticks;
+    if (lots > cap) lots = cap;
+    const input = document.getElementById("size");
+    if (lots === 0n) {
+      input.value = "";
+      edited();
+      return setText("size-hint", side === "sell" ? "Not enough BTC for 0.0001 BTC." : "Not enough USDT for 0.0001 BTC at this price.");
+    }
+    input.value = lotsText(lots);
+    edited();
+    if (!recent(s.heldAt)) setText("size-hint", "Worked out by your last balance read, which is not current.");
+  }
+
+  function askWords() {
+    const n = s.openCount;
+    setText("cancel-question", n > 0 ? `Cancel all ${n} open order${n === 1 ? "" : "s"}?` : "No open orders are shown. Cancel any the exchange holds?");
+    setText("cancel-yes", n > 0 ? `Yes, cancel ${n}` : "Yes, cancel them");
+  }
+
+  function askCancelAll() {
+    askWords();
+    document.getElementById("cancel-confirm").hidden = false;
+    document.getElementById("cancel-all").hidden = true;
+    document.getElementById("cancel-keep").focus();
+  }
+
+  function keepOrders() {
+    const box = document.getElementById("cancel-confirm");
+    if (!box) return;
+    box.hidden = true;
+    const all = document.getElementById("cancel-all");
+    all.hidden = false;
+    all.focus();
+  }
+
+  async function confirmCancelAll() {
+    await cancelAll();
+    const box = document.getElementById("cancel-confirm");
+    if (!box || box.hidden) return;
+    const had = box.contains(document.activeElement);
+    box.hidden = true;
+    const all = document.getElementById("cancel-all");
+    all.hidden = false;
+    if (had) all.focus();
+  }
+
+  function orderSay(text) {
+    say(text);
+    setText("order-outcome", text);
+  }
+
+  function orderSayWith(text, label, fn) {
+    sayWith(text, label, fn);
+    setText("order-outcome", text);
+  }
+
+  function showChangePassword() {
+    stop();
+    say("");
+    screen("Change password",
+      form(() => once(changePassword),
+        field("New password", "new-password", "password", { autocomplete: "new-password", required: "" }),
+        field("Repeat the new password", "new-password-again", "password", { autocomplete: "new-password", required: "" }),
+        alertBox(), el("button", { type: "submit", text: "Change password" })),
+      el("button", { type: "button", text: "Back to trading", on: { click: () => once(enterTrading) } }));
+  }
+
+  function refreshRequired(r) {
+    const error = r.data && r.data.error;
+    return r.status === 403 && Boolean(error) && error.id === "session_refresh_required";
+  }
+
+  function clearPasswords() {
+    for (const id of ["new-password", "new-password-again"]) {
+      const input = document.getElementById(id);
+      if (input) input.value = "";
+    }
+  }
+
+  async function enterAfterChange() {
+    await enterTrading();
+    if (s.outage && s.outage.resume === enterTrading) s.outage.resume = enterAfterChange;
+    const failed = statusLine.textContent || (s.outage ? RESTARTING : "");
+    say(failed ? PASSWORD_CHANGED_BUT + failed : PASSWORD_CHANGED);
+  }
+
+  async function changePassword() {
+    showAlert([]);
+    say("");
+    const password = value("new-password");
+    if (password !== value("new-password-again")) return showAlert([PASSWORDS_DIFFER]);
+    try {
+      const flow = await kratos("GET", "/self-service/settings/browser");
+      if (flow.status === 401) return sessionEnded();
+      if (flow.status === 403 && flow.data && flow.data.code === "aal" && uuid(flow.data.flow)) return showTotpLogin(flow.data.flow);
+      if (refreshRequired(flow)) return leave(PASSWORD_REFRESH);
+      if (flow.status === 429) return showAlert([errorText(flow)]);
+      if (flow.status !== 200 || !uuid(flow.data && flow.data.id)) return unreachable();
+      let r;
+      try {
+        r = await kratos("POST", `/self-service/settings?flow=${flow.data.id}`,
+          { method: "password", password, csrf_token: csrfOf(flow.data) });
+      } catch (e) {
+        clearPasswords();
+        return showAlert([PASSWORD_UNKNOWN]);
+      }
+      if (r.status === 200 && r.data && r.data.state === "success") {
+        clearPasswords();
+        return enterAfterChange();
+      }
+      if (r.status === 400 && r.data && r.data.ui) return showAlert(messages(r.data));
+      if (r.status === 401) return sessionEnded();
+      if (refreshRequired(r)) return leave(PASSWORD_REFRESH);
+      if (r.status === 403 && r.data && r.data.code === "aal" && uuid(r.data.flow)) return showTotpLogin(r.data.flow);
+      if (r.status === 429) return showAlert([errorText(r)]);
+      if (r.status === 410) return unreachable();
+      clearPasswords();
+      showAlert([PASSWORD_UNKNOWN]);
+    } catch (e) {
+      unreachable();
+    }
   }
 
   async function refresh(started) {
@@ -1133,7 +1525,7 @@
   }
 
   function fundsPart() {
-    return el("section", { "aria-label": "Funds", id: "funds" },
+    return el("section", { class: "card c-funds", "aria-label": "Funds", id: "funds-card", "data-views": "funds" },
       el("h3", { text: "Funds" }),
       el("div", { id: "funds-rails" }),
       el("div", { id: "funds-blocks", hidden: "" },
@@ -2050,16 +2442,28 @@
     return false;
   }
 
+  function orderWords(o) {
+    const queued = (o.queued || []).map((q) => (q && q.request) || "request");
+    return [`order ${o.id}`, `seq ${o.seq}`, TIF_WORDS[String(o.tif)] || String(o.tif),
+      o.batch === null || o.batch === undefined ? "in the open batch" : `batch ${o.batch}`,
+      ...(queued.length ? [`queued: ${queued.join(", ")}`] : []), `fee reserve ${amounts.usdt(o.fee_reserved)}`].join(" · ");
+  }
+
   function renderOrders(orders) {
-    const body = document.getElementById("orders");
-    if (!body) return;
-    body.replaceChildren(...orders.map((o) => el("tr", {},
-      el("td", { text: `order ${o.id}` }), el("td", { text: `seq ${o.seq}` }), el("td", { text: String(o.side) }), el("td", { text: price(o.price) }),
-      el("td", { text: size(o.lots) }), el("td", { text: String(o.tif) }),
-      el("td", { text: o.batch === null || o.batch === undefined ? "in the open batch" : `batch ${o.batch}` }),
-      el("td", { text: (o.queued || []).map((q) => (q && q.request) || "request").join(", ") }),
-      el("td", { text: amounts.usdt(o.fee_reserved) }),
-      el("td", {}, el("button", { type: "button", text: "Cancel", on: { click: () => once(() => cancel(o.id)) } })))));
+    s.openCount = orders.length;
+    const list = document.getElementById("open-orders");
+    if (!list) return;
+    list.replaceChildren(...orders.map((o) => el("li", {},
+      el("span", { class: `tag ${o.side === "sell" ? "sell" : "buy"}`, text: o.side === "sell" ? "Sell" : "Buy" }),
+      el("span", { class: "what" }, el("span", { class: "main", text: `${price(o.price)} × ${size(o.lots)} BTC` }), el("span", { class: "sub", text: orderWords(o) })),
+      el("button", { type: "button", text: "Cancel", "aria-label": `Cancel order ${o.id}`, on: { click: () => once(() => cancel(o.id)) } }))));
+    const n = orders.length;
+    setText("orders-count", String(n));
+    const box = document.getElementById("cancel-confirm");
+    if (box && !box.hidden) askWords();
+    const empty = document.getElementById("orders-empty");
+    if (empty) empty.hidden = n > 0;
+    setText("orders-summary", n ? `${n} open order${n === 1 ? "" : "s"} · ${price(orders[0].price)} × ${size(orders[0].lots)}` : "No open orders");
   }
 
   async function readHistory(mine) {
@@ -2134,10 +2538,13 @@
   }
 
   function renderHistory() {
-    const list = document.getElementById("history");
+    const list = document.getElementById("history-list");
     if (!list) return;
     const shown = [...s.entries.values()].sort((a, b) => b.position.seq - a.position.seq).slice(0, HISTORY_SHOWN);
     list.replaceChildren(...shown.map((e) => el("li", { text: describe(e) })));
+    document.getElementById("recent").replaceChildren(...shown.slice(0, RECENT_SHOWN).map((e) => el("li", { text: describe(e) })));
+    setText("show-all", `Show all ${s.entries.size}`);
+    setText("history-count", `${s.entries.size} entr${s.entries.size === 1 ? "y" : "ies"}, newest first`);
   }
 
   function outcomeOf(e) {
@@ -2151,7 +2558,7 @@
       if (!e) continue;
       if (p.timer) clearTimeout(p.timer);
       s.pending.delete(id);
-      if (p.unknown || p.auto) say(`order found: ${outcomeOf(e)}`);
+      if (p.unknown || p.auto) orderSay(`order found: ${outcomeOf(e)}`);
     }
     renderPending();
   }
@@ -2193,10 +2600,10 @@
   async function placeFromForm() {
     s.warned = false;
     const unknown = [...s.pending].find(([, p]) => p.unknown);
-    if (unknown) return sayWith("an earlier order's outcome is still unknown: retry it, or wait until it is found", "Retry", () => once(() => retry(unknown[0])));
-    if (s.pending.size) return say("wait for your last order's answer");
+    if (unknown) return orderSayWith("an earlier order's outcome is still unknown: retry it, or wait until it is found", "Retry", () => once(() => retry(unknown[0])));
+    if (s.pending.size) return orderSay("wait for your last order's answer");
     const f = formOrder();
-    if (f.refusal) return say(f.refusal);
+    if (f.refusal) return orderSay(f.refusal);
     if (f.warning) return warn(f.warning);
     await sendNew(f.fields);
   }
@@ -2206,14 +2613,14 @@
     if (ticks === null) return { refusal: "the price must be a whole number of 0.01 USDT, above zero" };
     const lots = amounts.lots(value("size"));
     if (lots === null) return { refusal: `the size must be a whole number of 0.0001 BTC, above zero and at most ${size(s.market.max_lots)} BTC` };
-    const side = value("side");
-    const fields = { side, price: Number(ticks), lots: Number(lots), tif: value("tif").toLowerCase() };
+    const side = sideOf();
+    const fields = { side, price: Number(ticks), lots: Number(lots), tif: tifOf().toLowerCase() };
     return { fields, warning: precheck(side, BigInt(ticks), BigInt(lots)) };
   }
 
   function warn(warning) {
     const mine = s;
-    sayWith(`not sent yet: ${warning}. Send anyway to let the exchange decide.`, "Send anyway", () => {
+    orderSayWith(`not sent yet: ${warning}. Send anyway to let the exchange decide.`, "Send anyway", () => {
       if (s === mine) once(() => sendAnyway(warning));
     });
     mine.warned = true;
@@ -2221,16 +2628,16 @@
 
   async function sendAnyway(shown) {
     const f = formOrder();
-    if (f.refusal) return say(f.refusal);
+    if (f.refusal) return orderSay(f.refusal);
     if (f.warning && f.warning !== shown) return warn(f.warning);
     await sendNew(f.fields);
   }
 
   async function sendNew(fields) {
     s.warned = false;
-    if (s.pending.size) return say("wait for your last order's answer");
+    if (s.pending.size) return orderSay("wait for your last order's answer");
     const id = drawId();
-    if (id === null) return say("no free order id could be drawn; try again");
+    if (id === null) return orderSay("no free order id could be drawn; try again");
     const order = { client_id: id, ...fields };
     s.pending.set(id, { order, account: s.account, unknown: false, auto: false, attempt: 0, timer: null, backoff: 0, rateUntil: 0 });
     await sendPlace(id);
@@ -2239,7 +2646,7 @@
   function retry(id) {
     const p = s.pending.get(id);
     const wait = p ? p.rateUntil - performance.now() : 0;
-    if (wait > 0) return say(`too many requests: the order not confirmed yet is sent again on the same order number by itself in ${seconds(Math.ceil(wait / 1000) * 1000)}`);
+    if (wait > 0) return orderSay(`too many requests: the order not confirmed yet is sent again on the same order number by itself in ${seconds(Math.ceil(wait / 1000) * 1000)}`);
     return sendPlace(id);
   }
 
@@ -2252,7 +2659,7 @@
     if (p.account !== mine.account) {
       mine.pending.delete(id);
       renderPending();
-      return say("order not sent: you are now signed in as a different account");
+      return orderSay("order not sent: you are now signed in as a different account");
     }
     p.attempt += 1;
     const attempt = p.attempt;
@@ -2265,18 +2672,18 @@
         const wait = waitAfter(r, p);
         p.rateUntil = performance.now() + wait;
         p.timer = setTimeout(() => sendPlace(id), wait);
-        say("too many requests: the order not confirmed yet is sent again on the same order number by itself");
+        orderSay("too many requests: the order not confirmed yet is sent again on the same order number by itself");
         return;
       }
       afterWriteError(r);
-      if (mine.pending.has(id)) sayWith("outcome unknown: your order may or may not be placed", "Retry", () => once(() => retry(id)));
+      if (mine.pending.has(id)) orderSayWith("outcome unknown: your order may or may not be placed", "Retry", () => once(() => retry(id)));
       return;
     }
     if (r !== null && r.status < 500) {
       mine.pending.delete(id);
       renderPending();
-      if (r.status === 200 && r.data.reply === "accepted") say(`accepted as order ${r.data.order}`);
-      else if (r.status === 409) say(`rejected: ${await orderRefusal(r.data && r.data.code, p.order)}`);
+      if (r.status === 200 && r.data.reply === "accepted") orderSay(`accepted as order ${r.data.order}`);
+      else if (r.status === 409) orderSay(`rejected: ${await orderRefusal(r.data && r.data.code, p.order)}`);
       else return afterWriteError(r);
       await readSoon(mine);
       return;
@@ -2291,9 +2698,9 @@
     }
     if (stateOf(status) === "serving" && !mine.outage && !p.auto) {
       renderPending();
-      say("outcome unknown: reading your orders and history");
+      orderSay("outcome unknown: reading your orders and history");
       await refresh();
-      if (mine.pending.has(id)) sayWith("outcome unknown: your order may or may not be placed", "Retry", () => once(() => retry(id)));
+      if (mine.pending.has(id)) orderSayWith("outcome unknown: your order may or may not be placed", "Retry", () => once(() => retry(id)));
       return;
     }
     p.auto = true;
@@ -2301,12 +2708,12 @@
     renderPending();
     const known = p.unknown ? "outcome unknown" : "not placed yet";
     if (stateOf(status) === "serving") {
-      say(`order not confirmed yet: ${known}; the page reads your history and sends it again on the same order number by itself`);
+      orderSay(`order not confirmed yet: ${known}; the page reads your history and sends it again on the same order number by itself`);
       if (!mine.outage) return readSoon(mine);
       if (!observe(mine, status)) armPoll(mine, status);
       return;
     }
-    say(`order not confirmed yet: ${known}; the exchange is not serving, so the page sends it again on the same order number by itself`);
+    orderSay(`order not confirmed yet: ${known}; the exchange is not serving, so the page sends it again on the same order number by itself`);
     outage(r, status);
   }
 
@@ -2322,6 +2729,10 @@
     if (r.status !== 403 || !r.data || r.data.code !== "csrf") return r;
     try {
       const fresh = await request("GET", "/v1/session");
+      if (fresh.status === 401) {
+        if (s === mine) sessionEnded();
+        return null;
+      }
       if (fresh.status !== 200) return null;
       if (!fresh.data || fresh.data.account !== mine.account) {
         if (s === mine) sessionEnded();
@@ -2367,7 +2778,10 @@
   function renderKeys(keys) {
     const body = document.getElementById("keys");
     if (!body) return;
-    body.replaceChildren(...keys.filter((k) => KEY_ID.test(k.id)).map((k) => {
+    const shown = keys.filter((k) => KEY_ID.test(k.id));
+    document.getElementById("keys-table").hidden = !shown.length;
+    document.getElementById("keys-empty").hidden = shown.length > 0;
+    body.replaceChildren(...shown.map((k) => {
       const addresses = Array.isArray(k.addresses) ? k.addresses.map(String) : [];
       const ranges = Array.isArray(k.ranges) ? k.ranges.map(String) : [];
       const buttons = [];
@@ -2489,7 +2903,11 @@
     await refresh();
   }
 
-  async function signOut() {
+  function signOut() {
+    return leave("signed out");
+  }
+
+  async function leave(done) {
     stop();
     const attempt = {};
     s.leaving = attempt;
@@ -2501,7 +2919,8 @@
       const end = await kratos("GET", `/self-service/logout?token=${encodeURIComponent(start.data.logout_token)}`, undefined, attempt);
       if (end.status !== 204 && end.status !== 200) throw new Error("logout");
     } catch (e) {
-      sayWith("sign-out failed: your session may still be active", "Try again", signOut);
+      sayWith("sign-out failed: your session may still be active", "Try again", () => leave(done));
+      renderLive();
       return;
     }
     stop();
@@ -2509,7 +2928,7 @@
     showBusy();
     connection.textContent = "";
     showSignIn();
-    say("signed out");
+    say(done);
   }
 
   window.addEventListener("pageshow", (e) => {
@@ -2518,10 +2937,13 @@
     renew();
     showBusy();
     app.replaceChildren();
+    trading = null;
+    chrome(false);
     say("");
     connection.textContent = "";
     boot();
   });
 
+  buildChrome();
   boot();
 })();

@@ -1,6 +1,8 @@
 use fbx_budget::{Op, Threshold};
 use fbx_io::{JournalDb, SegmentStore};
-use fbx_journal::{Body, Chain, Checkpoint, Position, Record, SNAPSHOT_FORMAT_2, SNAPSHOT_FORMATS};
+use fbx_journal::{
+    Body, Chain, Checkpoint, MAX_JSON_INT, Position, Record, SNAPSHOT_FORMAT_2, SNAPSHOT_FORMATS,
+};
 use sha2::{Digest, Sha256};
 
 use crate::book::Book;
@@ -38,14 +40,21 @@ pub(crate) struct Restored {
 /// Rebuilds the writer from the newest snapshot the journal names whose bytes match its
 /// digest and whose position and hash lie on the journal, then writes the records after it
 /// again (spec 1 Records 6, "Restart"). A named snapshot that does not fit is passed over and
-/// reported, and an older one is tried; with none, the caller replays from the launch.
+/// reported, and an older one is tried; with none, the caller replays from the launch. Each
+/// snapshot record is read alone, newest first, when it is tried, so a start reads one record
+/// per snapshot tried, not every snapshot the journal names (plan 1zm).
 pub(crate) async fn restore(
     db: &mut JournalDb,
     store: &SegmentStore,
 ) -> Result<Restored, WriterError> {
     let mut passed_over = Vec::new();
-    crate::writer::check(db, Threshold::Unit).await?;
-    for named in db.snapshot_records().await? {
+    let mut through = MAX_JSON_INT;
+    loop {
+        crate::writer::check(db, Threshold::Unit).await?;
+        let Some(named) = db.newest_of_kind("snapshot", 0, through).await? else {
+            break;
+        };
+        through = named.position.seq().saturating_sub(1);
         let Body::Snapshot {
             covers,
             digest: named_digest,
@@ -119,8 +128,7 @@ async fn load(
         Ok(parts) => parts,
         Err(why) => return Ok(Err(why)),
     };
-    crate::writer::check(db, Threshold::Unit).await?;
-    let records = db.records(covers.seq()).await?;
+    let records = crate::replay::tail_from(db, covers.seq()).await?;
     let Some(first) = records.first().filter(|r| r.position == covers) else {
         return Ok(Err("its position is not in the journal".to_owned()));
     };

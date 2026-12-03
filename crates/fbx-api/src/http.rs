@@ -1649,15 +1649,9 @@ enum Command {
 }
 
 async fn generation_first(journal: &Client, generation: u128) -> Result<Option<String>, String> {
-    Ok(journal
-        .query_opt(
-            "SELECT (line::jsonb ->> 'kind') FROM journal WHERE generation = $1 \
-             ORDER BY seq LIMIT 1",
-            &[&generation.to_be_bytes().as_slice()],
-        )
+    fbx_io::generation_first_kind(journal, Generation::new(generation))
         .await
-        .map_err(|e| format!("the journal's first record of this generation: {e}"))?
-        .and_then(|row| row.get::<_, Option<String>>(0)))
+        .map_err(|e| format!("the journal's first record of this generation: {e}"))
 }
 
 fn withdrawal_limiter(config: &AppConfig, clock: MonoClock) -> Mutex<KeyManagement> {
