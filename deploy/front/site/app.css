@@ -641,9 +641,29 @@ code {
   font-weight: var(--weight-bold);
 }
 
-#p-reference {
+#p-reference,
+#p-outside {
   color: var(--color-text-muted);
   font-size: var(--text-sm);
+}
+
+.operator-note {
+  flex-basis: 100%;
+  color: var(--color-text-muted);
+  font-size: var(--text-xs);
+  line-height: var(--leading-tight);
+}
+
+.operator-short {
+  display: none;
+}
+
+.operator-note p {
+  margin: 0;
+}
+
+.operator-short summary {
+  cursor: pointer;
 }
 
 .ref-price {
@@ -1174,6 +1194,18 @@ details.how p,
 }
 
 @media (max-width: 39.999rem) {
+  #p-outside {
+    font-size: var(--text-xs);
+  }
+
+  .operator-long {
+    display: none;
+  }
+
+  .operator-short {
+    display: block;
+  }
+
   html {
     scroll-padding: calc(var(--size-bar-phone) + var(--space-2)) 0 calc(var(--size-tabs) + var(--space-2));
   }

@@ -5,6 +5,11 @@
   const HISTORY_SHOWN = 1000;
   const RECENT_SHOWN = 5;
   const VIEWS = ["trade", "orders", "history", "funds", "account"];
+  const OPERATOR_WORDS = "Operator test liquidity: the exchange runs a bot that quotes on this market with test funds, around Coinbase's BTC-USDT price. It can set the batch price and may trade with you.";
+  const OPERATOR_SHORT = "Exchange's own test bot: you may trade with it.";
+  const OPERATOR_MORE = "It quotes around Coinbase's BTC-USDT price with test funds, and its quotes can set the batch price.";
+  const OUTSIDE_FRESH_MS = 10000;
+  const OPERATOR_ON = document.querySelector('meta[name="fbx-operator-liquidity"]')?.content === "on";
   const NAV = [["trade", "Trade"], ["orders", "Orders"], ["history", "History"], ["funds", "Funds"], ["account", "Account"]];
   const ICONS = {
     trade: ["M4 17l5-5 4 4 7-8", "M15 8h5v5"],
@@ -389,6 +394,25 @@
     }, Math.min(...due));
   }
 
+  function outsideNow() {
+    const o = s.marketGood && s.market && s.market.outside;
+    if (!o || typeof o.price !== "string" || !Number.isSafeInteger(o.age_ms) || o.age_ms < 0 || !s.marketMono) return null;
+    const ticks = exact(o.price, 2);
+    if (ticks === null || ticks <= 0n) return null;
+    const left = OUTSIDE_FRESH_MS - o.age_ms - (performance.now() - s.marketMono);
+    return left > 0 ? { ticks, left, time: String(o.time).slice(11, 19) } : null;
+  }
+
+  function renderOutside() {
+    const mine = s;
+    const now = outsideNow();
+    setText("p-outside", now === null ? "Outside price not current." : `Outside price: ${price(now.ticks)} USDT, from ${now.time} UTC.`);
+    if (mine.outsideTimer) clearTimeout(mine.outsideTimer);
+    mine.outsideTimer = now === null ? null : setTimeout(() => {
+      if (s === mine && document.getElementById("p-outside")) renderOutside();
+    }, Math.ceil(now.left) + 1);
+  }
+
   function renderPrices() {
     if (!document.getElementById("p-reference")) return;
     const m = s.market;
@@ -405,6 +429,7 @@
     } else {
       setText("p-reference", `Reference price: none published; the exchange refuses orders while it has none.${pricesOld}`);
     }
+    if (document.getElementById("p-outside")) renderOutside();
     if (!s.marketGood) setText("p-accepted", "");
     else if (!b) setText("p-accepted", "No accepted prices are published.");
     else setText("p-accepted", side === "sell" ? `Lowest sell price accepted at the last published reference: ${price(b.sellMin)} USDT.` : `Highest buy price accepted at the last published reference: ${price(b.buyMax)} USDT.`);
@@ -1097,6 +1122,10 @@
     const strip = el("div", { class: "strip", "data-views": "trade" },
       el("p", { class: "market", text: String(m.market) }),
       el("p", { id: "p-reference", "aria-label": "Reference" }),
+      ...(OPERATOR_ON ? [el("p", { id: "p-outside" })] : []),
+      ...(OPERATOR_ON ? [el("div", { id: "p-operator", class: "operator-note", role: "note", "aria-label": "Operator test liquidity" },
+        el("p", { class: "operator-long", text: OPERATOR_WORDS }),
+        el("details", { class: "operator-short" }, el("summary", { text: OPERATOR_SHORT }), el("p", { text: OPERATOR_MORE })))] : []),
       el("dl", { class: "facts" },
         fact("Buy price accepted now", "f-buy"), fact("Sell price accepted now", "f-sell"),
         fact("Batch", null, `every ${seconds(s.sealMs)}`), fact("Tick · lot", null, `${m.tick} · ${m.lot}`),

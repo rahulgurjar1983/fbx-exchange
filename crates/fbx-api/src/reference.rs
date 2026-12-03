@@ -71,5 +71,5 @@ pub(crate) fn usable(q: &Quote, now: UtcMicros) -> bool {
         Duration::from_micros(now.get().saturating_sub(q.time.get())) < fbx_budget::QUOTE_AGE;
     let not_ahead =
         Duration::from_micros(q.time.get().saturating_sub(now.get())) <= fbx_budget::QUOTE_AHEAD;
-    fresh && not_ahead && q.mid.ticks() <= MAX_JSON_INT
+    fresh && not_ahead && q.mid.ticks() > 0 && q.mid.ticks() <= MAX_JSON_INT
 }
