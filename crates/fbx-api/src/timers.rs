@@ -374,30 +374,45 @@ impl Timers {
         )
     }
 
-    /// Every timer that is not disarmed.
+    /// Every timer that is not disarmed, read in pages of at most `TIMERS_PAGE` rows by account,
+    /// each page its own statement through the live timers' index, so no statement of a start
+    /// reads more than a page however many timers there are (plan 1zm slice 2's rule).
     ///
     /// # Errors
     ///
     /// Fails on a database error.
     pub async fn live(&self) -> Result<Vec<Timer>, TimerError> {
-        let rows = self
-            .client
-            .lock()
-            .await
-            .query(
-                "SELECT * FROM cancel_after WHERE state <> 'disarmed' ORDER BY account",
-                &[],
-            )
-            .await?;
-        rows.iter()
-            .map(|row| {
+        let page = i64::try_from(fbx_budget::TIMERS_PAGE).unwrap_or(i64::MAX);
+        let mut timers = Vec::new();
+        let mut after: Vec<u8> = Vec::new();
+        loop {
+            let rows = self
+                .client
+                .lock()
+                .await
+                .query(
+                    "SELECT * FROM cancel_after WHERE state <> 'disarmed' AND account > $1 \
+                     ORDER BY account LIMIT $2",
+                    &[&after.as_slice(), &page],
+                )
+                .await?;
+            let full = rows.len() == fbx_budget::TIMERS_PAGE;
+            for row in &rows {
                 let id: Vec<u8> = row.get("account");
-                let id: [u8; 16] = id
+                let account: [u8; 16] = id
+                    .clone()
                     .try_into()
                     .map_err(|_e| TimerError::Other("an account of the wrong length".into()))?;
-                Timer::from_row(AccountId::new(u128::from_be_bytes(id)), row)
-            })
-            .collect()
+                timers.push(Timer::from_row(
+                    AccountId::new(u128::from_be_bytes(account)),
+                    row,
+                )?);
+                after = id;
+            }
+            if !full {
+                return Ok(timers);
+            }
+        }
     }
 
     /// Applies `change` if `expect` is the arm number, at `at` (plan 1zl section 7.1, "Request"),

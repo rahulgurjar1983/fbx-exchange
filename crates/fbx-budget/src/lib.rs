@@ -87,6 +87,9 @@ pub const SKIPS_PER_TRANSACTION: usize = 50;
 /// The most journal rows one statement of a start reads when it reads the records to replay
 /// (plan 1zm slice 2).
 pub const RECORDS_PAGE: usize = 500;
+/// The most cancel-after timer rows one statement of a start reads when it loads the live timers
+/// (plan 1zl section 7.1, "Leadership"; plan 1zm slice 2's rule).
+pub const TIMERS_PAGE: usize = 500;
 /// The most queued requests the server loop takes in one turn, after its due step: a seal waits
 /// at most this many requests after its time is due (spec 1s section 3).
 pub const REQUESTS_PER_TURN: usize = 1;
