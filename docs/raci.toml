@@ -44,7 +44,7 @@ expects = ["Holds every email the local stack sends, and sends nothing on"]
 expects = ["Selects a trusted source from its configured NTP servers", "Reports its error bound truthfully"]
 
 [actors.ci]
-expects = ["Runs every check on every pull request, against real PostgreSQL and MinIO", "Fails hard when a tool is missing"]
+expects = ["Runs every check a change class can break on its pull request, and every check nightly, against real PostgreSQL and MinIO", "Fails hard when a tool is missing"]
 
 [[activity]]
 name = "Trade on the market"

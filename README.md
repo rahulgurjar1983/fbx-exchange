@@ -153,7 +153,7 @@ graph LR
       style 27 fill:#ffffff,stroke:#444444,color:#444444
       28["<div style='font-weight: bold'>Clock</div><div style='font-size: 70%; margin-top: 0px'>[Container: chrony]</div><div style='font-size: 80%; margin-top:10px'>chronyd: measures the clock<br />and reports its error; it<br />does not set it</div>"]
       style 28 fill:#ffffff,stroke:#444444,color:#444444
-      29["<div style='font-weight: bold'>CI</div><div style='font-size: 70%; margin-top: 0px'>[Container: GitHub Actions]</div><div style='font-size: 80%; margin-top:10px'>Format, lints, tests against<br />real PostgreSQL and MinIO,<br />spec checks, and the Docker<br />smoke and a seeded journal<br />fuzz smoke on each push; the<br />daily dependency audit and<br />journal fuzzing on the DL380<br />runner, one issue per<br />advisory or crash</div>"]
+      29["<div style='font-weight: bold'>CI</div><div style='font-size: 70%; margin-top: 0px'>[Container: GitHub Actions]</div><div style='font-size: 80%; margin-top:10px'>On a pull request only the<br />jobs its change class needs<br />(format, lints, tests against<br />real PostgreSQL and MinIO,<br />spec checks, the browser<br />suite, the Docker smoke, the<br />offline deployment suites, a<br />seeded journal fuzz smoke); a<br />quick job on each push to<br />main; everything nightly; the<br />daily dependency audit and<br />journal fuzzing on the DL380<br />runner, one issue per<br />advisory or crash</div>"]
       style 29 fill:#ffffff,stroke:#444444,color:#444444
     end
 
@@ -439,7 +439,7 @@ graph LR
 | Identity | Container | Ory Kratos v26.2.0, in the local stack only until spec 2: sign-up with a verified email, password and TOTP; headless, on private networks | Gives no session until the email is verified; Asks for TOTP once an identity has it; Keeps its ports off every network but the one it shares with the exchange (and the front in its namespace) |
 | Mail sink | Container | Mailpit: holds the local stack's emails, such as verification codes, for the developer and the tests | Holds every email the local stack sends, and sends nothing on |
 | Clock | Container | chronyd: measures the clock and reports its error; it does not set it | Selects a trusted source from its configured NTP servers; Reports its error bound truthfully |
-| CI | Container | Format, lints, tests against real PostgreSQL and MinIO, spec checks, and the Docker smoke and a seeded journal fuzz smoke on each push; the daily dependency audit and journal fuzzing on the DL380 runner, one issue per advisory or crash | Runs every check on every pull request, against real PostgreSQL and MinIO; Fails hard when a tool is missing |
+| CI | Container | On a pull request only the jobs its change class needs (format, lints, tests against real PostgreSQL and MinIO, spec checks, the browser suite, the Docker smoke, the offline deployment suites, a seeded journal fuzz smoke); a quick job on each push to main; everything nightly; the daily dependency audit and journal fuzzing on the DL380 runner, one issue per advisory or crash | Runs every check a change class can break on its pull request, and every check nightly, against real PostgreSQL and MinIO; Fails hard when a tool is missing |
 <!-- [[[end]]] -->
 
 <!-- [[[cog import repodocs; cog.out(repodocs.raci()) ]]] -->
