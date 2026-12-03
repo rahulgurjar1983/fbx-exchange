@@ -2566,6 +2566,7 @@ struct Watches {
 type Band = (
     Option<(fbx_core::Price, fbx_journal::UtcMicros)>,
     fbx_core::Collar,
+    Option<(fbx_core::Price, fbx_journal::UtcMicros)>,
 );
 
 /// What the loop publishes after each turn beside the service: whether the writer is behind
@@ -2589,6 +2590,7 @@ fn band_of<C: Clock + 'static, F: Feed>(service: &Service<C, F>) -> Band {
     (
         service.public_reference_at(),
         service.writer().engine().config().collar,
+        service.outside_at(),
     )
 }
 
@@ -5483,7 +5485,7 @@ async fn markets_answer(st: &AppState) -> Response {
         Ok(read) => read,
         Err(e) => return st.error(e),
     };
-    let (reference, collar) = *st.band.borrow();
+    let (reference, collar, outside) = *st.band.borrow();
     let mut body = markets_json(&latest);
     let listing = fbx_journal::format_1_listing();
     if let Value::Object(map) = &mut body {
@@ -5501,6 +5503,12 @@ async fn markets_answer(st: &AppState) -> Response {
             (
                 "reference".to_owned(),
                 reference.map_or(Value::Null, |(price, at)| {
+                    json!({"price": decimal(u128::from(price.ticks()), 2), "time": crate::internal_protocol::time_text(at)})
+                }),
+            ),
+            (
+                "outside".to_owned(),
+                outside.map_or(Value::Null, |(price, at)| {
                     json!({"price": decimal(u128::from(price.ticks()), 2), "time": crate::internal_protocol::time_text(at)})
                 }),
             ),

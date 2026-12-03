@@ -408,6 +408,10 @@
     } else {
       setText("p-reference", `Reference price: none published; the exchange refuses orders while it has none.${pricesOld}`);
     }
+    if (document.getElementById("p-outside")) {
+      const outside = s.marketGood && recent(s.marketAt) && m.outside && typeof m.outside.price === "string" ? exact(m.outside.price, 2) : null;
+      setText("p-outside", outside === null ? "Outside price not current." : `Outside price: ${price(outside)} USDT, from ${String(m.outside.time).slice(11, 19)} UTC.`);
+    }
     if (!s.marketGood) setText("p-accepted", "");
     else if (!b) setText("p-accepted", "No accepted prices are published.");
     else setText("p-accepted", side === "sell" ? `Lowest sell price accepted at the last published reference: ${price(b.sellMin)} USDT.` : `Highest buy price accepted at the last published reference: ${price(b.buyMax)} USDT.`);
@@ -1100,6 +1104,7 @@
     const strip = el("div", { class: "strip", "data-views": "trade" },
       el("p", { class: "market", text: String(m.market) }),
       el("p", { id: "p-reference", "aria-label": "Reference" }),
+      ...(OPERATOR_ON ? [el("p", { id: "p-outside", "aria-label": "Outside price" })] : []),
       ...(OPERATOR_ON ? [el("p", { id: "p-operator", class: "operator-note", role: "note", "aria-label": "Operator test liquidity" },
         el("span", { class: "operator-long", text: OPERATOR_WORDS }), el("span", { class: "operator-short", text: OPERATOR_SHORT }))] : []),
       el("dl", { class: "facts" },

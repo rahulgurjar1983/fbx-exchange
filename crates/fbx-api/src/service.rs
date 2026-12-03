@@ -1514,6 +1514,23 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
         self.reference_from(clear)
     }
 
+    /// The exchange's outside quote now (plan 1zl E2): the feed's mid with the feed's own time,
+    /// while spec 1 rule 3 counts it usable, whether or not a clear is the reference. While the
+    /// clock is in a fault it is judged on the wall time the monotonic clock gives.
+    #[must_use]
+    pub fn outside_at(&self) -> Option<(Price, UtcMicros)> {
+        let r = self.read();
+        let now = if r.fault() {
+            UtcMicros::new(self.wall_now(r.mono)?)
+        } else {
+            r.wall
+        };
+        self.feed
+            .latest()
+            .filter(|q| crate::reference::usable(q, now))
+            .map(|q| (q.mid, q.time))
+    }
+
     fn reference_from(&self, clear: Option<(Price, UtcMicros)>) -> Option<(Price, UtcMicros)> {
         let r = self.read();
         let now = if r.fault() {

@@ -641,7 +641,8 @@ code {
   font-weight: var(--weight-bold);
 }
 
-#p-reference {
+#p-reference,
+#p-outside {
   color: var(--color-text-muted);
   font-size: var(--text-sm);
 }
