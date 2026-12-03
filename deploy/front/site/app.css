@@ -1186,6 +1186,10 @@ details.how p,
 }
 
 @media (max-width: 39.999rem) {
+  #p-outside {
+    font-size: var(--text-xs);
+  }
+
   .operator-long {
     display: none;
   }
