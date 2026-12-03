@@ -22184,3 +22184,37 @@ async fn a_look_the_stopped_writer_never_answers_leaves_the_timer_task_recording
     )
     .await;
 }
+
+#[tokio::test]
+async fn the_start_s_timer_load_returns_at_most_a_page_of_rows_in_any_transaction() {
+    let (s, _clock) = timer_server().await;
+    connect(&s.parts.identity_admin)
+        .await
+        .batch_execute(
+            "INSERT INTO cancel_after (account, arm, state, timeout_ms, deadline) \
+             SELECT decode(lpad(to_hex(g), 32, '0'), 'hex'), 1, 'armed', 30000, 4102444800000000 \
+             FROM generate_series(100000, 101199) g; \
+             INSERT INTO cancel_after (account, arm, state) \
+             SELECT decode(lpad(to_hex(g), 32, '0'), 'hex'), 2, 'disarmed' \
+             FROM generate_series(200000, 202999) g; \
+             ANALYZE cancel_after",
+        )
+        .await
+        .expect("live and disarmed timers are stored");
+    let counter = fbx_test_db::RowCounter::start(&s.parts.identity_admin).await;
+    let live = Timers::new(connect(counter.url()).await)
+        .live()
+        .await
+        .expect("the timers load");
+    let armed = live
+        .iter()
+        .filter(|t| t.account.get() >= 100_000 && t.account.get() <= 101_199)
+        .count();
+    assert_eq!(armed, 1_200, "every live timer is loaded");
+    let rows = counter.take();
+    let page = u64::try_from(fbx_budget::TIMERS_PAGE).expect("a page");
+    assert!(
+        rows.iter().all(|n| *n <= page),
+        "no transaction of the load returns more than {page} rows: {rows:?}"
+    );
+}
