@@ -93,6 +93,8 @@ jobs:
           python3 check/test_inventory.py "$RUNNER_TEMP/cargo-test.log" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: every test drops the database it made (#86)
         run: check/test_db_leftovers.sh "$FBX_TEST_PG"
+      - name: each test's PostgreSQL connections fit the test server's slots at this runner's parallelism (#260)
+        run: python3 -I check/test_db_connections.py "$FBX_TEST_PG"
       - name: seal speed (Done when 9, core alone)
         run: cargo +1.96.0 run --release --locked -p fbx-core --example seal_speed
       - name: cargo-hack

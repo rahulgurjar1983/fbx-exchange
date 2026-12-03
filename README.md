@@ -482,6 +482,7 @@ each test binary and how many tests passed.
 | Standby and takeover (plan 1zg slice 2): a second process answers 503 `standby` on every listener and `/v1/live` 200, takes the lease once it is free, survives dead connections, re-runs its checks after the take, and an old writer's held transaction never commits; `C4m` prints the take to an accepted order over plan 1j's old journal, with the test PostgreSQL and MinIO | `env=$(check/test_env.sh) && eval "$env"`, then `cargo test -p fbx-api --features test-util --locked --test binary -- --nocapture a_successor_waits a_standby_ an_old_writer_is_fenced a_takeover_` | exit 0; one `C4m:` line, under `TAKEOVER_BOUND` |
 | The verifier's passes and hourly audit, with the test PostgreSQL and MinIO | `env=$(check/test_env.sh) && eval "$env"`, then `cargo test -p fbx-verifier --locked` | exit 0 |
 | Every test drops its database | `check/test_db_leftovers.sh <postgres container>` | `PASS` |
+| Each test's connections fit the test PostgreSQL's slots at the box's parallelism, measured from the server log | `python3 -I check/test_db_connections.py <postgres container>` | `PASS` |
 | Seal speed | `cargo run --release --locked -p fbx-core --example seal_speed` | exit 0 |
 | Lints stop a plain build, and the wildcard lint (`clippy::wildcard_enum_match_arm`) stops a wildcard arm in each file that denies it | `python3 check/lints_deny.py` | last line starts `PASS` |
 | Supply chain | `cargo hack check --workspace --each-feature --locked && cargo audit --deny warnings && cargo deny check` | exit 0 |
