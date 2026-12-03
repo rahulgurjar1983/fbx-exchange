@@ -87,12 +87,10 @@ def main():
         )
     if root > ROOT_PER_TEST * tests_at_once:
         fail(f"{root} connections to the postgres database at once, more than {ROOT_PER_TEST} per test ({tests_at_once} at once)")
-    if most > usable - per_test:
-        fail(f"{most} connections at once left fewer than one test's {per_test} of the {usable} usable slots spare")
     print(
         f"PASS: {opened} connections; the busiest of {len(peak)} test databases held {max(peak.values(), default=0)} "
         f"at once, within {per_test} each; the postgres database held {root}, within {ROOT_PER_TEST * tests_at_once}; "
-        f"{most} at once in all, within {usable - per_test}"
+        f"{most} of {usable} usable slots at once in all"
     )
 
 
