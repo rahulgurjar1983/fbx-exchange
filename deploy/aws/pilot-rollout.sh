@@ -2,7 +2,7 @@
 set -euo pipefail
 shopt -s inherit_errexit
 umask 077
-for tool in aws base64 bash curl cut date dig grep mktemp paste python3 sed sha256sum sort ssh shred stat tr; do command -v "$tool" >/dev/null || { echo "$tool is required" >&2; exit 1; }; done
+for tool in aws base64 bash curl cut date dig gh grep mktemp paste python3 sed sha256sum sort ssh shred stat tr; do command -v "$tool" >/dev/null || { echo "$tool is required" >&2; exit 1; }; done
 usage="usage: deploy/aws/pilot-rollout.sh <rollout id> W1 <commit> | W2 | W3 | W4 | W5 | W6 | W7 | W8 <commit> | rollback"
 id="${1:?$usage}"
 step="${2:?$usage}"
@@ -221,11 +221,29 @@ w8() {
   pass "https://$domain/ and https://$domain/v1/markets, through the front to the exchange, answer 200 with a verified certificate, and /v1/markets still does after RECORDS_OUTAGE ($outage_ms ms)"
 }
 
+json_text() { python3 -I -c 'import json, sys; print(json.dumps(sys.argv[1]))' "$1"; }
+evidence() {
+  local commit="$1" answer rc=0
+  answer="$(cd "$here/../.." && bash check/ci_release_evidence.sh "$commit" 2>&1)" || rc=$?
+  if [ "$rc" = 0 ]; then
+    echo "$answer" >&2
+    printf ',"evidence":"yes"'
+    return 0
+  fi
+  if [ -z "${FBX_ROLLOUT_WITHOUT_EVIDENCE:-}" ]; then
+    echo "FAIL $step: no CI evidence for $commit (check/ci_release_evidence.sh exited $rc): $answer" >&2
+    echo "FAIL $step: run a FULL CI run on it (docs/pilot-runbook.md), or set FBX_ROLLOUT_WITHOUT_EVIDENCE to the reason, which the record keeps" >&2
+    return 1
+  fi
+  echo "$step: rolling out $commit without CI evidence: $FBX_ROLLOUT_WITHOUT_EVIDENCE; the script said: $answer" >&2
+  printf ',"evidence":"override","override_reason":%s,"evidence_answer":%s' "$(json_text "$FBX_ROLLOUT_WITHOUT_EVIDENCE")" "$(json_text "$answer")"
+}
+
 run() {
   local fn="$1" rc=0 extra=""
   shift
   case "$step" in
-    W1 | W8) extra=",\"commit\":\"$1\"" ;;
+    W1 | W8) extra=",\"commit\":\"$1\"$(evidence "${1:?$step needs the commit}")" || exit 1 ;;
     W2) extra=",\"resources\":[$(sed -nE 's/^resource "([a-z0-9_]+)" "([a-z0-9_]+)".*/"\1.\2"/p' "$here/terraform/pilot/stack.tf" | paste -sd, -)]" ;;
   esac
   if [ "$step" = W8 ]; then
