@@ -19062,6 +19062,48 @@ async fn markets_says_no_reference_when_the_exchange_has_none() {
     assert_eq!(v["collar_percent"], "10", "{v}");
 }
 
+#[tokio::test]
+async fn markets_states_the_outside_quote_and_its_time() {
+    let (s, clock, feed) = band_server().await;
+    let at = clock.now_utc();
+    feed.set(Some(quote_at(8_064_140, at)));
+    after_a_published_turn(&s).await;
+    let v = markets_of(&s).await;
+    assert_eq!(
+        v["outside"],
+        json!({"price": "80641.4", "time": time_text(at)}),
+        "{v}"
+    );
+}
+
+#[tokio::test]
+async fn markets_says_no_outside_quote_when_the_feed_has_none() {
+    let (s, _clock, feed) = band_server().await;
+    feed.set(None);
+    after_a_published_turn(&s).await;
+    let v = markets_of(&s).await;
+    assert_eq!(v["outside"], Value::Null, "{v}");
+}
+
+#[tokio::test]
+async fn markets_says_no_outside_quote_once_rule_3_counts_it_stale() {
+    let (s, clock, feed) = band_server().await;
+    let old = UtcMicros::new(
+        clock
+            .now_utc()
+            .get()
+            .saturating_sub(micros_of(fbx_budget::QUOTE_AGE)),
+    );
+    feed.set(Some(quote_at(8_064_140, old)));
+    after_a_published_turn(&s).await;
+    let v = markets_of(&s).await;
+    assert_eq!(
+        (v["outside"].clone(), v["reference"].clone()),
+        (Value::Null, Value::Null),
+        "{v}"
+    );
+}
+
 fn ticks_of(text: &Value) -> u64 {
     let text = text.as_str().expect("a decimal string");
     let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
@@ -19225,6 +19267,11 @@ async fn a_clear_is_served_only_once_public(format: RecordFormat) {
             json!({"buy_max": "110000", "sell_min": "90000"}),
         ),
         "the clear's outcome is not public yet, so the feed's reference and band are served: {withheld}"
+    );
+    assert_eq!(
+        withheld["outside"],
+        json!({"price": "100000", "time": time_text(UtcMicros::new(seal))}),
+        "the outside quote is the feed's: {withheld}"
     );
     s.parts.cut.mend();
     let (_, public) = ticking(

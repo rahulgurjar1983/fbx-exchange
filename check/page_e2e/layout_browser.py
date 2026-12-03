@@ -302,8 +302,38 @@ def operator_absent(page, label):
     if meta != "off":
         b.fail(f"{label} operator_line_absent_when_off: the page's fbx-operator-liquidity setting is {meta!r}, not off")
     expect(page.locator("#p-operator")).to_have_count(0)
+    expect(page.locator("#p-outside")).to_have_count(0)
     expect(page.get_by_text("Operator test liquidity", exact=False)).to_have_count(0)
-    b.passed(f"{label} operator_line_absent_when_off: with the deploy setting off the Trade view has no operator-liquidity line")
+    b.passed(f"{label} operator_line_absent_when_off: with the deploy setting off the Trade view has no operator-liquidity line and no outside price")
+
+
+def outside_price(page):
+    m = page.request.get("/v1/markets").json()
+    if not m.get("outside"):
+        b.fail(f"OL5 outside_price_shown_when_on: /v1/markets serves no outside quote: {m.get('outside')!r}")
+    whole, _, frac = m["outside"]["price"].partition(".")
+    words = re.compile(rf"^Outside price: {re.escape(whole)}\.{(frac + '00')[:2]} USDT, from \d\d:\d\d:\d\d UTC\.$")
+    line = page.get_by_label("Outside price", exact=True)
+    expect(line).to_have_text(words)
+    found = misplaced(page, ["#p-outside"])
+    if found:
+        b.fail(f"OL5 outside_price_shown_when_on: {found}")
+
+    def no_outside(route):
+        answer = route.fetch()
+        body = answer.json()
+        body["outside"] = None
+        route.fulfill(response=answer, json=body)
+
+    page.route("**/v1/markets", no_outside)
+    page.reload()
+    b.heading(page, "Trading")
+    expect(line).to_have_text("Outside price not current.")
+    page.unroute("**/v1/markets")
+    page.reload()
+    b.heading(page, "Trading")
+    expect(line).to_have_text(words)
+    b.passed(f"OL5 outside_price_shown_when_on: with the setting on the strip says \"Outside price: {whole}.{(frac + '00')[:2]} USDT, from HH:MM:SS UTC.\" from /v1/markets' outside quote, and \"Outside price not current.\" when the exchange serves none")
 
 
 def operator_line(page):
@@ -334,6 +364,7 @@ def operator_line(page):
         if found:
             b.fail(f"OL2 operator_line_shown_when_on: at {size['width']}x{size['height']} {found}")
         shown.append(f"{size['width']}x{size['height']}")
+    outside_price(page)
     b.passed(f"OL2 operator_line_shown_when_on: with the setting on, the Trade view says \"{OPERATOR}\" beside the reference (on a phone \"{OPERATOR_SHORT}\"), visible at scroll 0 at {', '.join(shown)}")
     one_screen(page)
     b.passed("OL3 operator_line_keeps_the_one_screen_layout: OS1, OS2 and OP1 pass above with the line showing")
