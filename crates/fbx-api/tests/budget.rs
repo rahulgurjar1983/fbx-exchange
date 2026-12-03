@@ -543,7 +543,10 @@ async fn a_replay_longer_than_a_chunk_checks_the_lease_before_every_chunk() {
         second.restored_from().is_none(),
         "it replayed from the launch"
     );
-    let mut expected = vec![(U, Op::Statement), (U, Op::Statement)];
+    let pages = records / fbx_budget::RECORDS_PAGE + 1;
+    assert!(pages >= 3, "{records} records make at least three pages");
+    let mut expected = vec![(U, Op::Statement)];
+    expected.extend(std::iter::repeat_n((U, Op::Statement), pages));
     expected.extend(std::iter::repeat_n((U, Op::ReplayChunk), chunks));
     expected.extend([
         (U, Op::Statement),

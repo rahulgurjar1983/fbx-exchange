@@ -128,8 +128,7 @@ async fn load(
         Ok(parts) => parts,
         Err(why) => return Ok(Err(why)),
     };
-    crate::writer::check(db, Threshold::Unit).await?;
-    let records = db.records(covers.seq()).await?;
+    let records = crate::replay::tail_from(db, covers.seq()).await?;
     let Some(first) = records.first().filter(|r| r.position == covers) else {
         return Ok(Err("its position is not in the journal".to_owned()));
     };

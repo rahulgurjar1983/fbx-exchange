@@ -48,6 +48,30 @@ impl Pace for Lease<'_> {
     }
 }
 
+/// Every record from sequence number `first` on, in order, read in pages of at most
+/// [`fbx_budget::RECORDS_PAGE`] rows, each page its own statement after a lease check, so no
+/// transaction of a start reads more than a page however long the tail (plan 1zm slice 2).
+///
+/// While this writer holds the lease nothing else appends and no row changes or goes, so the
+/// pages joined are the rows one read from `first` would return, in the same order; replay
+/// checks each record's position, `prev` hash and body across page ends as anywhere else.
+pub(crate) async fn tail_from(db: &mut JournalDb, first: u64) -> Result<Vec<Record>, WriterError> {
+    let mut records = Vec::new();
+    let mut after = first.saturating_sub(1);
+    loop {
+        crate::writer::check(db, Threshold::Unit).await?;
+        let page = db.records_page(after, fbx_budget::RECORDS_PAGE).await?;
+        let full = page.len() >= fbx_budget::RECORDS_PAGE;
+        if let Some(last) = page.last() {
+            after = last.position.seq();
+        }
+        records.extend(page);
+        if !full {
+            return Ok(records);
+        }
+    }
+}
+
 pub(crate) async fn replay(
     records: &[Record],
     pace: &mut impl Pace,

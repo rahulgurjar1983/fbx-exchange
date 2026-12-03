@@ -15,3 +15,7 @@ the lease with [`hold_lease_clock`]; either way only [`advance_lease_clock`] mov
 A test that bounds how much of the journal a path reads counts the rows with
 [`journal_rows_read`]: the rows Postgres's own statistics say every session of the database has
 read, after each other session has ended (plan 1zm). It is a count of rows, not a time.
+
+A test that bounds what one transaction reads puts a [`RowCounter`] between the writer and the
+server: it counts the rows (`DataRow` messages) the server sends in each transaction, ended by a
+`ReadyForQuery` that reports the session idle (plan 1zm slice 2).

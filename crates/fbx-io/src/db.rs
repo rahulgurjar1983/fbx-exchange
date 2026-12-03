@@ -660,11 +660,11 @@ impl JournalDb {
         self.statement();
         let last = seq_param(last)?;
         bounded(self.bounds.statement, async {
-            self.client
-                .query(GENERATIONS_THROUGH, &[&last])
+            generation_starts(&self.client)
                 .await?
-                .iter()
-                .map(|r| generation(r.get(0)))
+                .into_iter()
+                .filter(|(_, seq, _)| *seq <= last)
+                .map(|(g, _, _)| Ok(g))
                 .collect()
         })
         .await
@@ -759,6 +759,19 @@ impl JournalDb {
                 .collect()
         })
         .await
+    }
+
+    /// The records after sequence number `after`, at most `limit` of them, by sequence number: one
+    /// page of a start's read of the records it replays, a range of `journal_pkey` (plan 1zm
+    /// slice 2).
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error or a line that is not a record.
+    pub async fn records_page(&self, after: u64, limit: usize) -> Result<Vec<Record>, IoError> {
+        let limit = i64::try_from(limit).map_err(|_e| IoError::invalid("a page past i64::MAX"))?;
+        self.lines(RECORDS_PAGE, &[&seq_param(after)?, &limit])
+            .await
     }
 
     /// The records of `kind` after sequence number `after` and at or before `through`, at most
@@ -1456,12 +1469,9 @@ const KIND_PAGE: &str = "SELECT line FROM journal WHERE kind = $1 AND seq > $2 A
 const NEWEST_OF_KIND: &str = "SELECT line FROM journal WHERE kind = $1 AND seq > $2 \
                               AND seq <= $3 ORDER BY seq DESC LIMIT 1";
 const RECORD_AT: &str = "SELECT line FROM journal WHERE seq = $1";
-const GENERATIONS_THROUGH: &str = "SELECT generation FROM journal \
-                                   WHERE kind IN ('launch', 'region_loss_recovery', 'format_upgrade') \
-                                   AND seq <= $1";
-const GENERATION_FIRST_KIND: &str = "SELECT kind FROM journal WHERE generation = $1 \
-                                     AND kind IN ('launch', 'region_loss_recovery', 'format_upgrade') \
-                                     ORDER BY seq LIMIT 1";
+const RECORDS_PAGE: &str = "SELECT line FROM journal WHERE seq > $1 ORDER BY seq LIMIT $2";
+const GENERATION_STARTS: &str = "SELECT generation, seq, kind FROM journal \
+                                 WHERE kind IN ('launch', 'region_loss_recovery', 'format_upgrade')";
 /// The most outcomes one published page may hold.
 const MAX_PUBLISHED_PAGE: i64 = 1_000;
 const PUBLISHED_PAGE: &str = "SELECT c.line, o.seq, o.generation, EXISTS (\
@@ -1559,14 +1569,29 @@ pub async fn generation_first_kind(
     client: &Client,
     generation: Generation,
 ) -> Result<Option<String>, IoError> {
-    let raw = generation.get().to_be_bytes();
     bounded(fbx_budget::STATEMENT_BOUND, async {
-        Ok(client
-            .query_opt(GENERATION_FIRST_KIND, &[&raw.as_slice()])
+        Ok(generation_starts(client)
             .await?
-            .and_then(|row| row.get::<_, Option<String>>(0)))
+            .into_iter()
+            .filter(|(g, _, _)| *g == generation)
+            .min_by_key(|(_, seq, _)| *seq)
+            .map(|(_, _, kind)| kind))
     })
     .await
+}
+
+/// Every record that starts a generation, its generation, sequence number and kind: the only
+/// read of them, so its plan can be nothing but `journal_kind_seq`'s three kinds, with no bound on
+/// `seq` that would let the planner walk `journal_pkey` instead (plan 1zm slice 2).
+async fn generation_starts(
+    client: &impl GenericClient,
+) -> Result<Vec<(Generation, i64, String)>, IoError> {
+    client
+        .query(GENERATION_STARTS, &[])
+        .await?
+        .iter()
+        .map(|r| Ok((generation(r.get(0))?, r.get(1), r.get(2))))
+        .collect()
 }
 
 /// Whether `launch`, a journal's record at `seq` 1, launches a mainnet journal.
