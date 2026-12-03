@@ -150,7 +150,28 @@ and refuse on any answer but yes, printing its reasons; a GitHub error refuses t
 `begin` line. Selftest: `check/pilot_rollout_selftest.py` E.1, with the real evidence script and a
 stand-in `gh`.
 
-## 10. Verification
+## 10. The light lane
+
+Measured: #308's gate waited 49 min and #310's 35 min for a free heavy runner after every job had
+finished (runs 47079860368, 47187967743). `changes`, `docs` and `ci-gate` now run on
+`[self-hosted, fbx-light]`, served by one more runner process on each server,
+`fbx-exchange-dl380-1-l1` and `fbx-exchange-dl380-2-l1`, registered with the label `fbx-light` and
+without `dl380`, so no heavy job can land on them and two servers keep the lane up when one is
+down. Their slot is `l1` (`check/ci_slot.sh`): own tool, Cargo and rustup homes under
+`~/.cache/fbx-ci-l1` and MinIO data `/dev/shm/fbx-l1-minio-data`.
+
+What they need: `changes` and `ci-gate` only Git and Python 3. `docs` runs `repodocs.py check`, which
+calls `cargo metadata` (no build) and the pinned Structurizr image under Docker for seconds, and the
+CI self-tests (Python, Git, PyYAML from `check/ci_tools.sh`). So the light lane is on the servers,
+which have Docker and the toolchain, and not on `fbx-exchange-m93p-4`: its laptop disk stalled
+Docker behind cargo write-back (retired 2026-11-27), and `docs` needs Docker.
+
+Rule (`check/ci_jobs.py`, selftest first): in a pull request workflow `changes`, `docs` and
+`ci-gate` run on exactly `[self-hosted, fbx-light]`, every other job on `[self-hosted, dl380]`; a
+light job has no service or container, uses only checkout, the Rust toolchain action and
+alls-green, and no run step names cargo, Docker, Compose, the test environment or a suite.
+
+## 11. Verification
 
 | Check | Command | Red how |
 |---|---|---|
