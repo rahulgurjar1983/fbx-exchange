@@ -79,7 +79,7 @@ changed from E to T is class `docs` or `page` (the owner's class C). Otherwise d
 first. `check/ci_release_evidence.sh <sha>` answers `yes:`/`no:` with reasons (exit 0/1, 2 when the
 API cannot answer), from `gh api`; its selftest runs it on recorded answers
 (`check/fixtures/ci_release_evidence/`, recorded 2026-12-03, varied in the selftest). Wiring it into
-`deploy/aws/pilot-rollout.sh` is not in this PR.
+`deploy/aws/pilot-rollout.sh` follows in section 9.
 
 Build versus buy (2026-12-03): GitHub environments offer reviewers and wait timers; a custom
 deployment protection rule is a GitHub App and needs Enterprise for a private repository
@@ -129,7 +129,28 @@ to pass a failed, cancelled or wrongly skipped selected job.
    after the Rust tests and before "spec checks" (`git show origin/main:.github/workflows/ci.yml`,
    lines 94-95 and 112), as it does now in `check`; no context was lost.
 
-## 8. Verification
+## 8. Capacity, measured 2026-12-03
+
+Run 47108788011 ran `check` on slot `fbx-exchange-dl380-2-r2` while `selftests` (`dl380-2`) and
+`page-funds`, then `quick` (`dl380-2-r3`) ran on the same server: three heavy jobs at once.
+`a_live_writer_is_refused_and_nothing_changes` (`crates/fbx-api/tests/recover_at.rs:1066`, a 30 s
+wait for the exchange to serve) failed. With `-r3` out of rotation, two heavy jobs at once on
+server 2, the rerun passed, as it did in run 47079854501 with one job per server. So the slots are
+2 on server 2 (`dl380-2`, `dl380-2-r2`) and 1 on server 1 until slice 5 measures more; the test's
+wait stays as it is.
+
+The first push to `main` under this plan (run 47185328312): `changes` 17 s, `docs` 79 s, `quick`
+388 s, gate 15 s; 7 min 10 s from creation to gate.
+
+## 9. Rollouts need the evidence
+
+`deploy/aws/pilot-rollout.sh` W1 and W8 run `check/ci_release_evidence.sh <commit>` before they act
+and refuse on any answer but yes, printing its reasons; a GitHub error refuses too. The override
+`FBX_ROLLOUT_WITHOUT_EVIDENCE="<why>"` proceeds and records the reason and the answer in the step's
+`begin` line. Selftest: `check/pilot_rollout_selftest.py` E.1, with the real evidence script and a
+stand-in `gh`.
+
+## 10. Verification
 
 | Check | Command | Red how |
 |---|---|---|
