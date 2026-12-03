@@ -2751,7 +2751,7 @@ async fn a_key_store_that_falls_silent_after_the_take_ends_the_start_inside_the_
     x.serving().await;
     let (epoch, _) = lease_row(&x).await;
     let keys = setting(&x, "FBX_KEYS_URL");
-    let silent = through(&keys, falls_silent_after(host_port(&keys), 2).await);
+    let silent = through(&keys, falls_silent_after(host_port(&keys), 4).await);
     x.settings.retain(|(k, _)| k != "FBX_KEYS_URL");
     x.settings.push(("FBX_KEYS_URL".to_owned(), silent));
     let (mut writer, _writer_out) = x.beside("standby-b");
@@ -6804,6 +6804,21 @@ async fn a_key_store_missing_an_older_migration_is_refused_before_the_lease() {
     let stderr = refused_on_keys("DELETE FROM refinery_schema_history WHERE version = 2").await;
     assert!(
         stderr.contains("FBX_KEYS_URL") && stderr.contains("V2") && stderr.contains("hole"),
+        "{stderr}"
+    );
+}
+
+#[tokio::test]
+async fn a_key_store_whose_floor_is_above_this_release_is_refused_before_the_lease() {
+    let stderr = refused_on_keys(
+        "CREATE TABLE public.schema_floor (release integer NOT NULL); \
+         INSERT INTO public.schema_floor (release) VALUES (1000); \
+         INSERT INTO refinery_schema_history (version, name, applied_on, checksum) \
+         VALUES (1000, 'contract', '2026-12-04T00:00:00Z', '1')",
+    )
+    .await;
+    assert!(
+        stderr.contains("FBX_KEYS_URL") && stderr.contains("floor") && stderr.contains("V1000"),
         "{stderr}"
     );
 }

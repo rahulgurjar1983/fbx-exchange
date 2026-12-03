@@ -3084,3 +3084,39 @@ async fn install_refuses_a_journal_missing_an_older_migration() {
         .to_string();
     assert!(refused.contains("V2") && refused.contains("hole"), "{refused}");
 }
+
+#[tokio::test]
+async fn install_refuses_a_journal_with_a_version_this_release_lacks_below_its_newest() {
+    let (db, password, mut admin) = changed_journal(
+        "INSERT INTO refinery_schema_history (version, name, applied_on, checksum) \
+         VALUES (0, 'ghost', '2026-12-04T00:00:00Z', '1')",
+    )
+    .await;
+    let refused = install(&mut admin, &db.role, &password)
+        .await
+        .expect_err("an unknown older migration is refused")
+        .to_string();
+    assert!(
+        refused.contains("V0__ghost") && refused.contains("does not have it"),
+        "{refused}"
+    );
+}
+
+#[tokio::test]
+async fn install_refuses_a_journal_whose_floor_is_above_this_release() {
+    let (db, password, mut admin) = changed_journal(
+        "CREATE TABLE public.schema_floor (release integer NOT NULL); \
+         INSERT INTO public.schema_floor (release) VALUES (1000); \
+         INSERT INTO refinery_schema_history (version, name, applied_on, checksum) \
+         VALUES (1000, 'contract', '2026-12-04T00:00:00Z', '1')",
+    )
+    .await;
+    let refused = install(&mut admin, &db.role, &password)
+        .await
+        .expect_err("a release below the floor is refused")
+        .to_string();
+    assert!(
+        refused.contains("floor") && refused.contains("V1000"),
+        "{refused}"
+    );
+}
