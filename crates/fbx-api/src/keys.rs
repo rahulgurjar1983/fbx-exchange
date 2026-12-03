@@ -433,17 +433,29 @@ fn matches_journal(row: &Row, journal: &[KeyView], master: &[u8; 32]) -> bool {
 }
 
 impl Keys {
-    /// Creates the key table in an identity database.
+    /// Creates the key table in an identity database, or brings it up to this release; a key
+    /// store the next release migrated is taken as it is (plan 1zn). Answers how its schema
+    /// stands.
     ///
     /// # Errors
     ///
-    /// Fails on a database error.
-    pub async fn install(admin: &mut Client) -> Result<(), KeyError> {
-        embedded::migrations::runner()
-            .run_async(admin)
+    /// Fails on a database error, or as [`Keys::schema`] refuses.
+    pub async fn install(admin: &mut Client) -> Result<fbx_io::Schema, KeyError> {
+        fbx_io::migrate(admin, embedded::migrations::runner())
             .await
-            .map_err(|e| KeyError::Other(e.to_string()))?;
-        Ok(())
+            .map_err(KeyError::Other)
+    }
+
+    /// How the key store's schema stands against this release, read only (plan 1zn).
+    ///
+    /// # Errors
+    ///
+    /// Refuses a migration this release knows that was changed, or is missing below the key
+    /// store's newest; fails on a database error.
+    pub async fn schema(client: &Client) -> Result<fbx_io::Schema, KeyError> {
+        fbx_io::schema_against(client, embedded::migrations::runner().get_migrations())
+            .await
+            .map_err(KeyError::Other)
     }
 
     /// Uses `client` with `master` to wrap and unwrap data keys.
