@@ -125,7 +125,7 @@ impl SegmentStore {
     }
 
     /// Every generation that has a segment key in the bucket, one listing page per thousand
-    /// prefixes.
+    /// prefixes. A bucket that does not exist holds none.
     ///
     /// # Errors
     ///
@@ -141,7 +141,14 @@ impl SegmentStore {
             .send();
         while let Some(page) = pages.next().await {
             self.log(Op::BucketList);
-            for prefix in page.map_err(IoError::storage)?.common_prefixes() {
+            let page = match page {
+                Ok(page) => page,
+                Err(e) if e.as_service_error().is_some_and(|s| s.is_no_such_bucket()) => {
+                    return Ok(out);
+                }
+                Err(e) => return Err(IoError::storage(e)),
+            };
+            for prefix in page.common_prefixes() {
                 let Some(hex) = prefix.prefix().and_then(|p| p.strip_suffix('/')) else {
                     continue;
                 };
