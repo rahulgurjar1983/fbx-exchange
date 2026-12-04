@@ -8,12 +8,6 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from pathlib import Path
-
-sys.path.insert(0, str(Path(__file__).resolve().parent / "page_e2e"))
-import clients
-
-BUDGET = Path(__file__).resolve().parent.parent / "crates" / "fbx-budget" / "src" / "lib.rs"
 
 USAGE = "usage: fbx_request.py <https://host> <key file> <METHOD> <target> [body]"
 
@@ -50,23 +44,9 @@ def call(base, method, target, body=b"", headers=None):
         return e.code, json.loads(e.read() or b"null")
 
 
-def asked(base, method, target, body=b"", headers=None):
-    text = BUDGET.read_text()
-    status, answer, _ = clients.until_answered(lambda: (*call(base, method, target, body, headers), {}),
-                                               clients.tries(text), clients.budget_seconds(text, "RETRY_AFTER"))
-    return status, answer
-
-
-def signed_ready(base, key_file, method, target, body=b""):
-    text = BUDGET.read_text()
-    status, answer, _ = clients.until_answered(lambda: (*signed(base, key_file, method, target, body), {}),
-                                               clients.tries(text), clients.budget_seconds(text, "RETRY_AFTER"))
-    return status, answer
-
-
 def signed(base, key_file, method, target, body=b""):
     key_id, secret = read_key(key_file)
-    status, markets = asked(base, "GET", "/v1/markets")
+    status, markets = call(base, "GET", "/v1/markets")
     if status != 200:
         sys.exit(f"fbx_request: /v1/markets answered {status}: {markets}")
     generation = markets["generation"]
