@@ -87,8 +87,8 @@ class Stack:
             return None, None
         path = keys / f"{account}-{secrets.token_hex(4)}.json"
         page_e2e.private(path, r.stdout.strip())
-        _, orders = fbx_request.signed(self.base, str(path), "GET", "/v1/orders/open")
-        _, balance = fbx_request.signed(self.base, str(path), "GET", "/v1/balance")
+        _, orders = fbx_request.signed_ready(self.base, str(path), "GET", "/v1/orders/open")
+        _, balance = fbx_request.signed_ready(self.base, str(path), "GET", "/v1/balance")
         return orders.get("orders") if isinstance(orders, dict) else None, balance
 
 
@@ -164,10 +164,10 @@ def second_factor(c, secret, after):
 
 def v1(stack, c, method, path, body=None):
     client = k.Client(stack.base, c.jar)
-    status, session = client.call("GET", "/v1/session")
+    status, session = client.ready("GET", "/v1/session")
     if method == "GET" or status != 200:
-        return (status, session) if path == "/v1/session" else client.call("GET", path)
-    return client.call(method, path, body, extra={"Origin": ORIGIN, "X-CSRF-Token": session["csrf"]})
+        return (status, session) if path == "/v1/session" else client.ready("GET", path)
+    return client.ready(method, path, body, extra={"Origin": ORIGIN, "X-CSRF-Token": session["csrf"]})
 
 
 def enrolled_user(stack, label):

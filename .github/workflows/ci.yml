@@ -361,6 +361,7 @@ jobs:
           python3 -I check/page_logo_selftest.py
           python3 -I check/front_fingerprint_selftest.py
           python3 -I check/page_e2e/waits_selftest.py
+          python3 -I check/page_e2e/clients_selftest.py
           python3 -I check/try_page_selftest.py
           python3 -I check/try_page_sync_selftest.py
       - name: the web page in a real browser, its sign-in, trading, password, outage, cache and invite journeys (spec 1h, phase 1)

@@ -111,7 +111,7 @@ def invited_enrols_by_qr(run, invited):
 
 def seal_interval_shown(page):
     want = int(os.environ["FBX_SEAL_INTERVAL_MS"])
-    status, markets = b.call("GET", "/v1/markets")
+    status, markets = b.asked("GET", "/v1/markets")
     if status != 200 or markets.get("seal_interval_ms") != want:
         b.fail(f"/v1/markets answered {status} with seal_interval_ms {markets.get('seal_interval_ms')}, not this stack's {want}")
     seconds = f"{want / 1000:g}"

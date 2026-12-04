@@ -11,6 +11,8 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "check" / "page_e2e"))
+import clients
 FILES = ["-f", str(ROOT / "deploy" / "compose.yaml"), "-f", str(ROOT / "deploy" / "compose.identity.yaml"),
          "-f", str(ROOT / "check" / "smoke.compose.yaml"), "-f", str(ROOT / "check" / "page_e2e.compose.yaml")]
 FUNDS_FILES = [*FILES, "-f", str(ROOT / "check" / "page_e2e.funds.compose.yaml")]
@@ -30,6 +32,15 @@ PILOT_SEAL_INTERVAL_MS = "500"
 
 def fail(message):
     sys.exit(f"FAIL: {message}")
+
+
+def retry_env():
+    text = (ROOT / "crates" / "fbx-budget" / "src" / "lib.rs").read_text()
+    try:
+        tries, wait = clients.tries(text), clients.budget_seconds(text, "RETRY_AFTER")
+    except ValueError as e:
+        fail(str(e))
+    return ["-e", f"FBX_RETRY_TRIES={tries}", "-e", f"FBX_RETRY_AFTER_S={wait:g}"]
 
 
 def compose(project, env, *args, check=True, timeout=600, capture=True, files=FILES):
@@ -183,7 +194,7 @@ def funds_page(only=None, repeat=1):
                 fail(f"the funds stack did not come up: {r.stderr[-2000:]}\n{logs[-4000:]}")
             stores_in_memory(project, env, files=FUNDS_FILES)
             chosen = ["-e", f"FBX_FUNDS_CHECK={only}", "-e", f"FBX_FUNDS_REPEAT={repeat}"] if only else []
-            r = compose(project, env, "run", "--rm", "--no-deps", "-T", *chosen, "page-test", check=False, timeout=1800,
+            r = compose(project, env, "run", "--rm", "--no-deps", "-T", *retry_env(), *chosen, "page-test", check=False, timeout=1800,
                         capture=False, files=FUNDS_FILES)
             rc = r.returncode
             if rc != 0:
@@ -276,7 +287,7 @@ def invited_page():
                 logs = compose(project, env, "logs", "--no-color", "--tail", "60", check=False, files=INVITE_FILES).stdout
                 fail(f"the invite stack did not come up: {r.stderr[-2000:]}\n{logs[-4000:]}")
             stores_in_memory(project, env, files=INVITE_FILES)
-            r = compose(project, env, "run", "--rm", "--no-deps", "-T", "-e", f"FBX_INVITED={invited}",
+            r = compose(project, env, "run", "--rm", "--no-deps", "-T", *retry_env(), "-e", f"FBX_INVITED={invited}",
                         "-e", f"FBX_SEAL_INTERVAL_MS={PILOT_SEAL_INTERVAL_MS}", "page-test", check=False, timeout=1800,
                         capture=False, files=INVITE_FILES)
             rc = r.returncode
@@ -489,7 +500,7 @@ def main_stack(page_test):
             if set(json.loads(line)) != {"account", "id", "scope", "secret"}:
                 fail("the key command printed something other than one key line")
             private(fixture / "seller.json", line)
-            r = compose(project, env, "run", "--rm", "--no-deps", "-T", "-e", f"FBX_CADDY_LOST={lost}", *page_test,
+            r = compose(project, env, "run", "--rm", "--no-deps", "-T", *retry_env(), "-e", f"FBX_CADDY_LOST={lost}", *page_test,
                         check=False, timeout=1800, capture=False)
             rc = r.returncode
             if rc != 0:
