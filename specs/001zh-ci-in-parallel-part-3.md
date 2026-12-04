@@ -220,6 +220,22 @@ measured yet: whether aux Docker test hosts, which sit outside the runner's CPU 
 heavy lane's real-time tests; the first week's `recover_at` and page results decide (issue #274's
 measure).
 
+Codex review, round 1 (`~/claude/fbx-next/design-review-2026-11-18/ci-aux-codex1.txt`):
+
+1. P1, aux Docker test hosts sit outside the runner's CPU weight. ACCEPTED: the privileged test
+   hosts of `check/pilot_play.py` and `check/pilot_cert_play.py` start with `--cpu-shares 205`
+   (cgroup v2 weight about 8, against 39 for a default container such as the page stacks' and 100
+   for a runner); image builds through the Docker daemon stay unweighted and are cached unless
+   crates changed.
+2. P1, the scheduled fuzz run (3 targets x 4 forks for 4 h) at weight 20 may miss its 900 s build
+   budget under contention. ACCEPTED as a risk, not changed: it now runs at 13:23 UTC (AEDT
+   midnight), when PR traffic is lowest, and a missed budget fails it loudly; before, it held a
+   heavy runner at full weight in the working day.
+3. P2, the cap is incomplete: `cargo test` threads and Docker builds are not bounded by
+   `CARGO_BUILD_JOBS`. ACCEPTED as stated; the 16-thread sum holds for cargo builds only.
+4. P2, the queue arithmetic is an upper bound on throughput; packing, contention and the night
+   fuzz run make it optimistic. ACCEPTED: the numbers above are that bound, to be measured.
+
 ## 12. Verification
 
 | Check | Command | Red how |
