@@ -439,9 +439,10 @@ pub fn describe(request: &Request) -> Result<String, Error> {
             field("seat")
         ),
         "owner_wallet_added" => format!(
-            "This adds {} to the owner's wallets on {rail} ({net}); withdrawals may go there from {}.",
+            "This adds {} to the owner's wallets on {rail} ({net}); withdrawals may go there from {}. Its ownership proof: {}.",
             field("address"),
-            field("active_at")
+            field("active_at"),
+            field("evidence")
         ),
         "owner_wallet_removed" => format!(
             "This removes {} from the owner's wallets on {rail} ({net}) at once.",
@@ -453,8 +454,9 @@ pub fn describe(request: &Request) -> Result<String, Error> {
             field("recovery")
         ),
         "house_address" => format!(
-            "This makes {} a house address of {rail} ({net}): change and cancels go there.",
-            field("address")
+            "This makes {} a house address of {rail} ({net}) for {}: change and cancels go there.",
+            field("address"),
+            field("asset")
         ),
         "rail_paused" => format!(
             "This pauses the rail {rail} ({net}): no deposit is credited and no new withdrawal leaves until both operators resume it."
@@ -464,7 +466,7 @@ pub fn describe(request: &Request) -> Result<String, Error> {
         ),
         "rail_closing" => format!("This closes the rail {rail} ({net}) for good."),
         "attempt_resolved" => format!(
-            "This resolves attempt {} of withdrawal {} as {} (occurrence {}), read at block {}. Evidence: {}.",
+            "This resolves attempt {} of withdrawal {} as {} (occurrence {}), read at block {} ({}). Evidence: {}.",
             field("attempt"),
             field("id"),
             if field("outcome") == "paid" {
@@ -476,6 +478,10 @@ pub fn describe(request: &Request) -> Result<String, Error> {
             b.get("block")
                 .and_then(|v| v.get("height"))
                 .map_or_else(|| String::from("?"), ToString::to_string),
+            b.get("block")
+                .and_then(|v| v.get("hash"))
+                .and_then(Value::as_str)
+                .unwrap_or("?"),
             field("evidence")
         ),
         other => format!("This writes a {other} record."),
@@ -556,6 +562,7 @@ pub struct Agent {
 }
 
 const SIGN_REQUEST: u8 = 13;
+const LONGEST_ANSWER: usize = 64 * 1024;
 const SIGN_RESPONSE: u8 = 14;
 
 impl Agent {
@@ -607,6 +614,11 @@ impl Agent {
             .map_err(|e| refuse(format!("reading the ssh-agent: {e}")))?;
         let len = usize::try_from(u32::from_be_bytes(len))
             .map_err(|e| refuse(format!("the ssh-agent's answer: {e}")))?;
+        if len > LONGEST_ANSWER {
+            return Err(refuse(format!(
+                "the ssh-agent's answer is too long ({len} bytes) for a signature"
+            )));
+        }
         let mut answer = vec![0_u8; len];
         stream
             .read_exact(&mut answer)
@@ -640,6 +652,16 @@ pub struct Tls {
     pub key: PathBuf,
 }
 
+fn https(server: &str) -> Result<(), Error> {
+    if server.starts_with("https://") {
+        Ok(())
+    } else {
+        Err(refuse(format!(
+            "{server}: the operator listener is reached over https only"
+        )))
+    }
+}
+
 fn client(tls: &Tls) -> Result<reqwest::Client, Error> {
     let read =
         |p: &Path| std::fs::read(p).map_err(|e| refuse(format!("reading {}: {e}", p.display())));
@@ -647,6 +669,7 @@ fn client(tls: &Tls) -> Result<reqwest::Client, Error> {
     identity.extend_from_slice(&read(&tls.key)?);
     reqwest::Client::builder()
         .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .add_root_certificate(
             reqwest::Certificate::from_pem(&read(&tls.ca)?)
                 .map_err(|e| refuse(format!("the CA: {e}")))?,
@@ -665,6 +688,7 @@ fn client(tls: &Tls) -> Result<reqwest::Client, Error> {
 ///
 /// Fails when the listener cannot be reached or answers anything but a pin.
 pub async fn identity(server: &str, tls: &Tls) -> Result<Pin, Error> {
+    https(server)?;
     let answer = client(tls)?
         .get(format!("{server}/operator/v1/identity"))
         .send()
@@ -696,6 +720,7 @@ pub async fn submit(
     tls: &Tls,
 ) -> Result<String, Error> {
     verify(request, pin)?;
+    https(server)?;
     let answer = client(tls)?
         .post(format!("{server}/operator/v1/pilot/{}", request.kind))
         .header("content-type", "application/json")
