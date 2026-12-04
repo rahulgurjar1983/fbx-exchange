@@ -420,6 +420,29 @@ exists and G5 waits for S6.
   `house_address` does. So the named check's plant is one operator's signature beside a stranger
   key's, and a reused nonce; the one-signature line is refused by the grammar check.
 
+**S1 build choices (2026-12-05).**
+
+- **The old mainnet vectors stay until the writer writes the new form.** The writer's replay
+  writes every record again and compares it with the journal's (`crates/fbx-server/src/replay.rs`,
+  `same(records, i, &tx.records)`). A `record_lines_mainnet.json` with seat addresses' `index`,
+  `nonce` and `operators`, completions' `gas` and resolutions' `gas` and `network_fee` would fail
+  every writer and API test that replays it until the writer writes those fields: S2 (seat
+  addresses and house indices), S4 (gas) and S6 (the `address` call with signatures). So S1 parses
+  every pilot-rules line and the S0 exception for that one file stands; the slice whose writer
+  first writes a field regenerates the file with it in its tests commit, and S4's tests commit
+  regenerates it in the whole pilot-rules form and removes the exception. Tried on this branch:
+  the regenerated file and its three snapshot fixtures pass `check/journal_lines.py` with the
+  exception removed, so the oracle side is ready; only the writer is not. No money can move in
+  the meantime: the writer launches no mainnet journal (`launch_terms.rs`) and G5 waits for S6.
+- **The writer refuses every plan 1zr record and every rehearsal launch until the slice that
+  books it** (S2 for the rehearsal journal, S3 for sweeps and top-ups, S4 for failed executions
+  and gas), naming the reason, in test and mainnet journals alike.
+- **A house account on an attempt kind.** The record grammar now takes a user or a house ledger
+  on the attempt kinds, because a house operation's records name its house (section 4); a
+  record naming a house and no house operation of that house is the writer's refusal, as before.
+- **The database's `record_kind`** gains the three new kinds in the slice whose writer first
+  writes one (S3), as 1c's migration did for its kinds.
+
 Total 22 agent-days, against the plan's 15 for "the USDT format gate and writer side" (plan,
 Variant M, "What to build"). The difference is the rehearsal journal (section 3, about 3 days in
 S0 to S2), sender recovery (1 day) and the API (S6), which the plan did not price. The manual adapter itself is not here.
