@@ -51,26 +51,37 @@ fn pilot_signatures_bind_kind_launch_and_generation() {
     let mut kinds = std::collections::BTreeSet::new();
     for record in &records {
         if let Some(event) = signed(record) {
-            event
-                .verify_mainnet_operators(&keys, launch, record.position.generation())
-                .expect("published signature");
             let value: Value =
                 serde_json::from_str(&record.to_line().expect("line")).expect("json");
+            let verify = |launch, generation| match record.account {
+                Some(account) if value["kind"] == "deposit_address" => {
+                    event.verify_seat_operators(&keys, launch, generation, account)
+                }
+                _ => event.verify_mainnet_operators(&keys, launch, generation),
+            };
+            verify(launch, record.position.generation()).expect("published signature");
             if value["body"]["operators"]
                 .as_array()
                 .is_some_and(|operators| !operators.is_empty())
             {
                 kinds.insert(value["kind"].as_str().expect("a kind").to_owned());
-                event
-                    .verify_mainnet_operators(
-                        &keys,
-                        fbx_journal::RecordHash::ZERO,
-                        record.position.generation(),
-                    )
+                verify(fbx_journal::RecordHash::ZERO, record.position.generation())
                     .expect_err("launch bound");
-                event
-                    .verify_mainnet_operators(&keys, launch, Generation::new(0))
-                    .expect_err("generation bound");
+                verify(launch, Generation::new(0)).expect_err("generation bound");
+                if value["kind"] == "deposit_address" {
+                    let account = record.account.expect("a seat");
+                    event
+                        .verify_seat_operators(
+                            &keys,
+                            launch,
+                            record.position.generation(),
+                            fbx_core::AccountId::new(account.get().wrapping_add(1)),
+                        )
+                        .expect_err("account bound");
+                    event
+                        .verify_mainnet_operators(&keys, launch, record.position.generation())
+                        .expect_err("a seat address is verified only with its account");
+                }
             }
         }
     }
@@ -89,6 +100,7 @@ fn pilot_signatures_bind_kind_launch_and_generation() {
                 "house_address",
                 "house_adjusted",
                 "limits_changed",
+                "deposit_address",
             ]
             .map(str::to_owned)
         ),

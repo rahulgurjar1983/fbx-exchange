@@ -4,7 +4,7 @@
     "gen": "4b8c7c5799043a999d058e36513fc1a7",
     "seq": 29
   },
-  "hash": "85a177e7fe05ff67e5f7ea15668ec9f1892e7869a29efbb5eb2c196a319ef19b",
+  "hash": "052b53c6bd3fdc2bec92285d8830a03be594aaa4a2d2a733dd760f3ae0e7983a",
   "rule_version": 2,
   "record_format": 2,
   "assets": [
@@ -225,12 +225,12 @@
       ],
       [
         "ETH/ethereum",
-        "0x1996b6b0a9a4326aa783d0cbe950adcc87c5bd35",
+        "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
         "ETH"
       ],
       [
         "USDT/ethereum",
-        "0x1996b6b0a9a4326aa783d0cbe950adcc87c5bd35",
+        "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
         "USDT"
       ]
     ],
@@ -352,13 +352,15 @@
     "nonces": [
       "2a9faea831aef867e1baf89973454053",
       "3e26cf5acaa2e5850b3f58d325322062",
-      "85a7d81e6389726b02ea6cf151ed2348",
+      "6eaf935f22bed220ac3fcf3735626f3a",
       "939b3afdc3120e09bd7ff7d5fe1dc6ff",
       "991a95de512a86090a535eea916d7fb8",
       "994d06aa65de824bec97e74de010229d",
+      "a67d642605adb26511b50d0f48622181",
+      "c06070d9e1454da135355c03d3aab29e",
       "c722b0c938cc2c46b380ff778760cdb6",
       "caf9b5aa9bbca4443f6f945ccb98606d",
-      "f7384c86deb52606b73760b6c4ed0fa8"
+      "e15184ef978f4dc4135566a77e2a2368"
     ],
     "reconciled": [],
     "paused": [],
@@ -510,7 +512,7 @@
       ],
       [
         "ETH/ethereum",
-        "0x1996b6b0a9a4326aa783d0cbe950adcc87c5bd35",
+        "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
         "ETH",
         {
           "gen": "4b8c7c5799043a999d058e36513fc1a7",
@@ -519,7 +521,7 @@
       ],
       [
         "USDT/ethereum",
-        "0x1996b6b0a9a4326aa783d0cbe950adcc87c5bd35",
+        "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
         "USDT",
         {
           "gen": "4b8c7c5799043a999d058e36513fc1a7",

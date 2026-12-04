@@ -4960,14 +4960,30 @@ mod tests {
         let mainnet = pilot_eth_journal(0);
         let first = mainnet
             .iter()
-            .position(|r| r.to_line().expect("line").contains("\"index\""))
-            .expect("a house address with its index");
+            .position(|r| {
+                let line = r.to_line().expect("line");
+                line.contains("\"gas\"")
+                    || [
+                        "sweep_requested",
+                        "top_up_requested",
+                        "attempt_execution_failed",
+                    ]
+                    .iter()
+                    .any(|kind| line.contains(&format!("\"kind\":\"{kind}\"")))
+            })
+            .expect("a record of slice S3 or S4");
+        assert!(
+            mainnet[..first]
+                .iter()
+                .any(|r| r.to_line().expect("line").contains("\"index\"")),
+            "the records before it hold slice S2's indexed addresses"
+        );
         crate::replay::replay(&mainnet[..first], &mut Free)
             .await
-            .expect("the records before the first plan 1zr record replay");
+            .expect("the records before the first record of a later slice replay");
         let refused = crate::replay::replay(&mainnet[..=first], &mut Free)
             .await
-            .expect_err("a plan 1zr record in a mainnet journal");
+            .expect_err("a record of a later slice in a mainnet journal");
         assert!(refused.to_string().contains(ZR_LATER), "{refused}");
         let rehearsal = pilot_eth_journal(1);
         let refused = crate::replay::replay(&rehearsal[..2], &mut Free)
@@ -5836,38 +5852,6 @@ mod tests {
         let bytes = value.to_be_bytes();
         let skip = bytes.iter().take_while(|byte| **byte == 0).count();
         rlp_string(&bytes[skip..])
-    }
-
-    fn ethereum_cancel(
-        nonce: u128,
-        to: [u8; 20],
-        gas: u128,
-        max_fee: u128,
-    ) -> (Vec<u8>, [u8; 32], u128) {
-        let items = [
-            uint(1),
-            uint(nonce),
-            uint(1_000_000_000),
-            uint(max_fee),
-            uint(gas),
-            rlp_string(&to),
-            uint(0),
-            rlp_string(&[]),
-            rlp_list(&[]),
-            uint(0),
-            uint(1),
-            uint(1),
-        ];
-        let mut tx = vec![2];
-        tx.extend_from_slice(&rlp_list(&items));
-        let parsed =
-            fbx_journal::ethereum_transaction(&tx).expect("a canonical type-2 transaction");
-        let mut txid = [0; 32];
-        for (byte, chunk) in txid.iter_mut().zip(parsed.txid.as_bytes().chunks_exact(2)) {
-            *byte = u8::from_str_radix(std::str::from_utf8(chunk).expect("hex"), 16)
-                .expect("hex digit");
-        }
-        (tx, txid, gas.checked_mul(max_fee).expect("network fee"))
     }
 
     #[tokio::test]
@@ -6798,7 +6782,7 @@ mod tests {
             fbx_journal::InputsOrNonce::Nonce(7),
         )
         .expect("send");
-        let house = "0x1996b6b0a9a4326aa783d0cbe950adcc87c5bd35";
+        let house = zr::HOUSE;
         let time = record_at(28).time;
         l.houses.insert(
             ("USDT/ethereum".to_owned(), house.to_owned()),
@@ -6822,31 +6806,35 @@ mod tests {
             .remove(&("USDT/ethereum".to_owned(), String::new()));
         l.prepare_check(1, 2, AttemptKind::Cancel)
             .expect("the safety cancel's state");
-        let mut to = [0_u8; 20];
-        for (byte, chunk) in to.iter_mut().zip(
-            house
-                .strip_prefix("0x")
-                .expect("0x")
-                .as_bytes()
-                .chunks_exact(2),
-        ) {
-            *byte = u8::from_str_radix(std::str::from_utf8(chunk).expect("hex"), 16)
-                .expect("hex digit");
-        }
-        let (tx, txid, network_fee) = ethereum_cancel(7, to, 21_000, 1_000_000_000);
-        let preparation = CustodyEvent::Pilot(Box::new(fbx_journal::PilotEvent::Prepared {
-            base: Box::new(CustodyEvent::WithdrawalPrepared {
-                id: 1,
-                attempt: 2,
-                kind: AttemptKind::Cancel,
-                change: None,
-                expiry: None,
-                network_fee,
-                tx,
-                txid,
-            }),
-            fence: 1,
-        }));
+        let signed = |key: &str| {
+            let (tx, txid) = zr::signed_tx(key, 1, 7, house, &[]);
+            let txid: [u8; 32] = zr::bytes_of(&format!("0x{txid}"))
+                .try_into()
+                .expect("a txid");
+            CustodyEvent::Pilot(Box::new(fbx_journal::PilotEvent::Prepared {
+                base: Box::new(CustodyEvent::WithdrawalPrepared {
+                    id: 1,
+                    attempt: 2,
+                    kind: AttemptKind::Cancel,
+                    change: None,
+                    expiry: None,
+                    network_fee: 2_400_000_000_000_000,
+                    tx: zr::bytes_of(&format!("0x{tx}")),
+                    txid,
+                }),
+                fence: 1,
+            }))
+        };
+        let stranger = l
+            .prepare_event_check(&signed(zr::SEAT_KEY), time)
+            .expect_err("a safety cancel signed by a key that is not the house's");
+        assert!(
+            stranger
+                .to_string()
+                .contains("an Ethereum preparation's signer is the operation's sender"),
+            "{stranger}"
+        );
+        let preparation = signed(zr::HOUSE_KEY);
         l.prepare_event_check(&preparation, time)
             .expect("a safety cancel with its signed terms and no active destination wallet");
         let mut send = preparation.clone();
@@ -7315,8 +7303,15 @@ mod tests {
             .expect_err("closing survives resume");
         assert!(error.to_string().contains("closing"), "{error}");
         assert!(tx.records.is_empty(), "no record for a refused address");
-        book.address(&mut tx, account, "USDT/ethereum", USDT_ADDRESS)
-            .expect("resume cleared the pause and funding stop is off");
+        let unsigned = book
+            .address(&mut tx, account, "USDT/ethereum", USDT_ADDRESS)
+            .expect_err("a pilot-rules seat address is written only signed");
+        assert!(
+            unsigned
+                .to_string()
+                .contains("a pilot-rules deposit address carries both operators' signatures"),
+            "resume cleared the pause and funding stop is off, so only the missing signatures refuse: {unsigned}"
+        );
     }
 
     async fn replay_flag_journal() -> (fbx_journal::Chain, crate::book::Book) {
@@ -8493,4 +8488,6 @@ mod tests {
         let result = book.unfail(&mut tx, 1, 1);
         assert_not_a_refusal(result, "a failure reversal");
     }
+
+    mod zr;
 }
