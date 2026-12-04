@@ -268,7 +268,8 @@ fn amended(kind: &'static str, value: &Value) -> Result<(), JournalError> {
                 })?,
             )]);
             check_signers(&signers(&signed)?)?;
-            addressed(kind, &Value::Object(raw))?;
+            let base = addressed(kind, &Value::Object(raw))?;
+            base.check_fields()?;
         }
         "house_address" => {
             let mut raw = f.clone();
@@ -301,7 +302,9 @@ fn amended(kind: &'static str, value: &Value) -> Result<(), JournalError> {
                     ));
                 }
             }
-            attempt_money(kind, &Value::Object(raw))?;
+            let base = attempt_money(kind, &Value::Object(raw))?;
+            base.check_fields()?;
+            base.check_amounts()?;
         }
         "attempt_resolved" => {
             let mut raw = f.clone();
@@ -353,6 +356,8 @@ fn failed(kind: &'static str, f: &Map<String, Value>) -> Result<(), JournalError
             }
         }
     }
-    attempt_money(kind, &Value::Object(raw))?;
+    let base = attempt_money(kind, &Value::Object(raw))?;
+    base.check_fields()?;
+    base.check_amounts()?;
     Ok(())
 }

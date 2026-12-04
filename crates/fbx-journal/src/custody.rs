@@ -577,6 +577,12 @@ impl Custody {
     ///
     /// Fails if an asset is not `BTC` or `USDT`, or the list is not by id rising and unique.
     pub fn with_faucet_assets(self, assets: Vec<Asset>) -> Result<Self, JournalError> {
+        if self.pilot_rules {
+            return Err(JournalError::new(
+                "a rehearsal launch carries no faucet",
+                "faucet_assets",
+            ));
+        }
         if let Some(other) = assets.iter().find(|a| !FAUCET_ASSETS.contains(a)) {
             return Err(JournalError::new(
                 "a faucet asset other than BTC or USDT",
