@@ -1510,6 +1510,7 @@ class Replay:
         checks["withdrawal_completed from sending or in_flight (the state machine)"] = w.state in ("sending", "in_flight") or (gen.mainnet and w.state == "ambiguous")
         for f in w.live(w.failures) if w.state == "ambiguous" else []:
             f["live"] = False
+            f["ended_at"] = record["seq"]
         checks["withdrawal_completed names a prepared send or bump with its txid"] = a is not None and a["kind"] in ("send", "bump") and a["txid"] == body["txid"]
         if gen.zr:
             self.final_gas(checks, w, body, gen)
@@ -1685,6 +1686,7 @@ class Replay:
         checks["a failure's occurrence is one past the withdrawal's last"] = body["occurrence"] == len(w.failures) + 1
         for f in w.live(w.failures):
             f["live"] = False
+            f["ended_at"] = record["seq"]
         booked = {s["txid"] for e in body["proof"] for s in e["spenders"] if s.get("gas") is not None}
         w.failures.append({"occurrence": body["occurrence"], "live": True, "network_fee": int(body["network_fee"]), "spent": spent_ours, "booked": booked, "started_at": record["seq"], "ended_at": None})
         w.failure_proofs[body["occurrence"]] = body["proof"]
@@ -1957,6 +1959,7 @@ class Replay:
         total = w.amount + w.fee
         if paid:
             live[0]["live"] = False
+            live[0]["ended_at"] = record["seq"]
             entry["after"] = "completed"
             w.completions.append(entry)
             w.state = "completed"
