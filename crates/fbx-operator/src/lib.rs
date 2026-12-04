@@ -251,7 +251,7 @@ pub fn draft(
         generation: pin.generation,
         body: Value::Object(body),
     };
-    event(&request)?;
+    unsigned_event(&request)?;
     Ok(request)
 }
 
@@ -265,13 +265,31 @@ pub fn event(request: &Request) -> Result<CustodyEvent, Error> {
         .map_err(|e| refuse(format!("{}: {e}", request.kind)))
 }
 
+/// The request's event with its signatures set aside: the grammar takes a signed kind only with
+/// two signatures (a pause with at most one), so the message is built from the body with two
+/// blank placeholders, which the message leaves out.
+fn unsigned_event(request: &Request) -> Result<CustodyEvent, Error> {
+    let mut body = request.body.clone();
+    let blank = |n: u8| json!({"operator": hex(&[[0_u8; 31].as_slice(), &[n]].concat()), "signature": hex(&[0_u8; 64])});
+    let placeholders = if request.kind == "rail_paused" {
+        Vec::new()
+    } else {
+        vec![blank(1), blank(2)]
+    };
+    body.as_object_mut()
+        .ok_or_else(|| refuse("a body that is not an object"))?
+        .insert("operators".to_owned(), Value::Array(placeholders));
+    CustodyEvent::from_operator_body(&request.kind, &body)
+        .map_err(|e| refuse(format!("{}: {e}", request.kind)))
+}
+
 /// How many operator signatures the record needs: one for an operator's pause, two otherwise.
 ///
 /// # Errors
 ///
 /// Fails for a kind an operator does not sign.
 pub fn needed(request: &Request) -> Result<usize, Error> {
-    event(request)?;
+    unsigned_event(request)?;
     Ok(if request.kind == "rail_paused" { 1 } else { 2 })
 }
 
@@ -282,7 +300,7 @@ pub fn needed(request: &Request) -> Result<usize, Error> {
 ///
 /// Fails for a body the journal cannot sign.
 pub fn message(request: &Request) -> Result<Vec<u8>, Error> {
-    event(request)?
+    unsigned_event(request)?
         .mainnet_signed_message(request.launch_hash, request.generation)
         .map_err(|e| refuse(format!("{}: {e}", request.kind)))
 }
