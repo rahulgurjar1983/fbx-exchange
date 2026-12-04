@@ -2709,7 +2709,25 @@ def other_rows_never_shown(t):
     recorder_sees(t, cd.BOUND, "f0" * 32)
 
 
+REAL_WORDS = ["REAL MONEY", "Bitcoin mainnet", "USDT on Ethereum", "owner's list"]
+
+
+def certification_words(t):
+    page = t.page
+    expect(page.locator("header #money")).to_have_text("TEST MONEY")
+    names = [n.strip() for n in page.get_by_role("navigation", name="Views").first.get_by_role("link").all_inner_texts()]
+    for view in [v for v in ("Trade", "Orders", "History", "Funds", "Account") if v in names]:
+        b.show(page, view)
+        page.wait_for_timeout(300)
+        text = page.locator("body").inner_text()
+        found = [w for w in REAL_WORDS if w in text]
+        if found:
+            sys.exit(f"FAIL: the certification page's {view} view shows {found}")
+    b.show(page, "Funds")
+
+
 CHECKS = [
+    ("certification_mode_says_test_money_and_no_real_money_words", certification_words),
     ("deposit_block_says_testnet_coins_have_no_value_and_real_bitcoin_is_lost", deposit_block),
     ("other_btc_and_non_btc_rails_show_not_supported_and_ask_for_no_address", other_rails),
     ("the_vendored_qr_file_has_the_pinned_sha256", vendored_qr),
