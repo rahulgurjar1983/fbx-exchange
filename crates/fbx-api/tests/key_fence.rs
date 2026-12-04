@@ -782,3 +782,19 @@ async fn the_catch_up_names_live_journal_keys_the_store_lost_or_revoked_and_clea
         assert!(changes.iter().any(|change| change.id == journal_revoked.id));
     }
 }
+
+#[tokio::test]
+async fn the_catch_up_revokes_a_restored_active_key_the_journal_revoked_after_the_backup() {
+    let (url, _db, keys) = recovery_store().await;
+    let mut restored = production(&keys, 1).await;
+    keys.activate(restored.id).await.expect("activate");
+    restored.revoked = true;
+    let kept = production(&keys, 2).await;
+    keys.activate(kept.id).await.expect("activate");
+    let journal = [restored.clone(), kept.clone()];
+    for _ in 0..2 {
+        assert_eq!(keys.catch_up(&journal).await.expect("catch up"), Vec::new());
+        assert_eq!(state(&url, restored.id).await, "revoked");
+        assert_eq!(state(&url, kept.id).await, "active");
+    }
+}
