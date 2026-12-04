@@ -547,7 +547,9 @@ impl Book {
             {
                 self.balances(&before, tx, false)?;
             }
-            self.house_block(tx, settles)?;
+            if settles.amount != 0 || settles.network_fee != 0 {
+                self.house_block(tx, settles)?;
+            }
         }
         Ok(at)
     }

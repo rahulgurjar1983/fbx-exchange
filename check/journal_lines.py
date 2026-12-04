@@ -1352,7 +1352,7 @@ class Replay:
         checks["withdrawal_failure_reversed from failed, naming the live failure (the state machine)"] = w.state == "failed" and bool(live)
         if gen.mainnet:
             checks["a failure both operators made from an ambiguous one is not reversed by a custody report (plan 1zo)"] = not any(r["live"] and r["outcome"] == "not_paid" and r["before"] == "ambiguous" for r in w.resolutions)
-        if not live:
+        if not live or w.state != "failed":
             return
         live[0]["live"] = False
         w.state = "in_flight"
