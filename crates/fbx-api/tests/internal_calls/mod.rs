@@ -31,9 +31,10 @@ pub enum Journal {
     Mainnet,
     /// Both, because the call's mainnet rule differs.
     Both,
-    /// A mainnet record the matrix's journal never reaches the state for (a recovery's
-    /// suspended wallet, an uncertain or ambiguous attempt); the operator tests of plan 1zq and
-    /// plan 1zo journal it.
+    /// A mainnet record whose state the matrix's journal never reaches.
+    ///
+    /// A recovery's suspended wallet, or an uncertain or ambiguous attempt: the operator tests
+    /// of plans 1zq and 1zo journal it.
     Elsewhere,
 }
 
