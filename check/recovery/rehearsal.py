@@ -52,7 +52,7 @@ START_LOAD = {}
 
 
 def start():
-    t = start()
+    t = now()
     START_LOAD[t] = load_average()
     return t
 
