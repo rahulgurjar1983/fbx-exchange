@@ -2521,7 +2521,14 @@ fn read_command<C: Clock + 'static, F: Feed>(
     };
     pending.push((
         reply,
-        read_answer(service.writer(), account, read, &rows, &confirmations),
+        read_answer(
+            service.writer(),
+            account,
+            read,
+            &rows,
+            &confirmations,
+            service.trusted_now(),
+        ),
         false,
     ));
 }
@@ -2561,15 +2568,86 @@ struct Watches {
     ended: watch::Receiver<Option<Ended>>,
 }
 
-/// The public reference price now with the time it is from (plan 1zj section 4.1), and the
-/// collar in force, as the service loop last published them (each turn, so at most a step old).
+/// The public reference price now with the time it is from (plan 1zj section 4.1), the collar
+/// in force and the venue's rails (plan 1zp), as the service loop last published them (each
+/// turn, so at most a step old).
 type Band = (
     Option<(fbx_core::Price, fbx_journal::UtcMicros)>,
     fbx_core::Collar,
+    Venue,
 );
 
+/// Whether the journal is mainnet, and its BTC and USDT rails as `/v1/markets` shows them: each
+/// with its network, state, minimum and finality, and on a mainnet journal the owner-wallet delay
+/// (plan 1zp section 2). Nothing about any account.
+type Venue = (bool, Vec<Value>);
+
+fn venue_of<C: Clock + 'static, F: Feed>(service: &Service<C, F>) -> Venue {
+    let writer = service.writer();
+    let mainnet = writer.mainnet();
+    let rails = writer
+        .custody_rails()
+        .iter()
+        .filter_map(|rail| {
+            let (asset, scale) = rail_asset_scale(rail.asset())?;
+            let mut row = json!({
+                "asset": rail.asset(),
+                "network": rail.network(),
+                "state": rail_state_name(writer, &rail.id, asset),
+                "minimum": decimal(rail.minimum, scale),
+                "finality": finality(rail.network()),
+            });
+            if mainnet && let Value::Object(map) = &mut row {
+                map.insert(
+                    "owner_wallet_delay_hours".to_owned(),
+                    json!(fbx_server::OWNER_WALLET_DELAY_MICROS / MICROS_PER_HOUR),
+                );
+            }
+            Some(row)
+        })
+        .collect();
+    (mainnet, rails)
+}
+
+const MICROS_PER_HOUR: u64 = 3_600_000_000;
+
+const fn rail_asset_scale(asset: &str) -> Option<(Asset, usize)> {
+    match asset.as_bytes() {
+        b"BTC" => Some((Asset::Btc, 8)),
+        b"USDT" => Some((Asset::Usdt, 6)),
+        _ => None,
+    }
+}
+
+/// The rail's strictest state: `paused` (a journaled pause, or the asset's reconciliation
+/// pause), then `closing`, then `funding_stop`, else `open` (spec 1m section 5).
+fn rail_state_name(writer: &Writer, rail: &str, asset: Asset) -> &'static str {
+    let state = writer.rail_state(rail);
+    if !state.paused.is_empty() || writer.paused(asset) {
+        "paused"
+    } else if state.closing {
+        "closing"
+    } else if state.funding_stop {
+        "funding_stop"
+    } else {
+        "open"
+    }
+}
+
+/// When a deposit on the network is final: 6 confirmations on Bitcoin (fbx-custody spec 3a-1),
+/// the finalized block on Ethereum (spec 1m section 4); `null` elsewhere.
+fn finality(network: &str) -> Value {
+    if network == "bitcoin" || network.starts_with("bitcoin-") {
+        json!({"confirmations": 6})
+    } else if network == "ethereum" || network.starts_with("ethereum-") {
+        json!({"finalized": true})
+    } else {
+        Value::Null
+    }
+}
+
 /// What the loop publishes after each turn beside the service: whether the writer is behind
-/// (`resuming`) and the price band (`/v1/markets`).
+/// (`resuming`) and the price band with the venue's rails (`/v1/markets`).
 fn publish_turn<C: Clock + 'static, F: Feed>(service: &Service<C, F>, out: &Outlets) {
     out.resuming.send_if_modified(|was| {
         let now = service.behind();
@@ -2589,6 +2667,7 @@ fn band_of<C: Clock + 'static, F: Feed>(service: &Service<C, F>) -> Band {
     (
         service.public_reference_at(),
         service.writer().engine().config().collar,
+        venue_of(service),
     )
 }
 
@@ -4333,27 +4412,41 @@ fn pending_for_read<C: Clock + 'static, F: Feed>(
     }
 }
 
-fn rails_answer(writer: &Writer) -> Value {
+/// The journal's BTC and USDT rails for `account`: limits in force, and, when the clock is
+/// trusted (`now`), what the account and the exchange can still withdraw on that UTC day (plan
+/// 1zp section 2).
+fn rails_answer(writer: &Writer, account: AccountId, now: Option<fbx_journal::UtcMicros>) -> Value {
+    let day = now.map(fbx_server::utc_day);
     let rails: Vec<_> = writer
         .custody_rails()
         .iter()
         .filter_map(|rail| {
-            let (asset, scale) = match rail.asset() {
-                "BTC" => (Asset::Btc, 8),
-                "USDT" => (Asset::Usdt, 6),
-                _ => return None,
-            };
+            let (asset, scale) = rail_asset_scale(rail.asset())?;
             let limits = writer.asset_limits(asset)?;
+            let left = day.and_then(|d| writer.day_left(account, asset, d));
             Some(json!({
                 "asset": rail.asset(),
                 "network": rail.network(),
                 "minimum": decimal(rail.minimum, scale),
                 "account_day_limit": limits.day.map(|d| decimal(d, scale)),
                 "exchange_day_limit": limits.exchange_day.map(|d| decimal(d, scale)),
+                "state": rail_state_name(writer, &rail.id, asset),
+                "finality": finality(rail.network()),
+                "day": now.map(day_text),
+                "account_day_left": left.map(|(mine, _)| decimal(mine, scale)),
+                "exchange_day_left": left.and_then(|(_, all)| all.map(|a| decimal(a, scale))),
             }))
         })
         .collect();
     json!({ "rails": rails })
+}
+
+/// The UTC date of `time`, as `YYYY-MM-DD`.
+fn day_text(time: fbx_journal::UtcMicros) -> String {
+    crate::internal_protocol::time_text(time)
+        .get(..10)
+        .unwrap_or_default()
+        .to_owned()
 }
 
 fn read_answer(
@@ -4362,6 +4455,7 @@ fn read_answer(
     read: &Read,
     pending: &[crate::service::PendingRow],
     confirmations: &std::collections::BTreeMap<(String, u64, u64), u64>,
+    now: Option<fbx_journal::UtcMicros>,
 ) -> Answer {
     let engine = writer.engine();
     let open = engine.open_orders(account);
@@ -4380,7 +4474,7 @@ fn read_answer(
             })
         }
         Read::DepositAddress(_) => unreachable!(),
-        Read::Rails => rails_answer(writer),
+        Read::Rails => rails_answer(writer, account, now),
         Read::Deposits(before, limit) => {
             deposit_list(writer, account, before.as_ref(), *limit, pending)
         }
@@ -5484,7 +5578,7 @@ async fn markets_answer(st: &AppState) -> Response {
         Ok(read) => read,
         Err(e) => return st.error(e),
     };
-    let (reference, collar) = *st.band.borrow();
+    let (reference, collar, (mainnet, rails)) = st.band.borrow().clone();
     let mut body = markets_json(&latest);
     let listing = fbx_journal::format_1_listing();
     if let Value::Object(map) = &mut body {
@@ -5532,6 +5626,12 @@ async fn markets_answer(st: &AppState) -> Response {
                 position_json(watermark, &st.generation),
             ),
             ("generation".to_owned(), json!(st.generation)),
+            (
+                "mode".to_owned(),
+                json!(if mainnet { "mainnet" } else { "certification" }),
+            ),
+            ("faucet".to_owned(), json!(st.config.faucet && !mainnet)),
+            ("rails".to_owned(), Value::Array(rails)),
         ]);
     }
     (StatusCode::OK, Json(body)).into_response()

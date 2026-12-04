@@ -1454,6 +1454,12 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
         self.next_seal.map(UtcMicros::new)
     }
 
+    /// The trusted wall time now, if the clock has been trusted since the start.
+    #[must_use]
+    pub fn trusted_now(&self) -> Option<UtcMicros> {
+        self.wall_now(self.clock.monotonic()).map(UtcMicros::new)
+    }
+
     /// Whether scheduled times passed while the writer could not seal them are still being
     /// journaled, so a request other than a cancel is refused `Opening` (plan 1zg, `resuming`).
     #[must_use]
