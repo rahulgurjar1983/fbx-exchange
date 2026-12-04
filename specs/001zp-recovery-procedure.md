@@ -413,8 +413,9 @@ P3 RTO excludes provisioning and AWS (stated above).
   operator keys (the scheme of PR #322), and its rehearsal. Loss bound: everything after the
   backup bucket's last verified contiguous segment, acknowledged orders included; normally
   seconds, 99.9% within 15 minutes under RTC, unbounded while replication is down.
-- Host backup, metric and sealing timers: issue #325.
-- The `fbx-postgres` image in the pilot's registry and rollout: issue #326.
+- Host backup, metric and sealing timers (issue #325) and the `fbx-postgres` image in the
+  pilot's registry and rollout (issue #326) were moved INTO this gate by the witness's ruling
+  (section 8) and are built (code and offline checks; not applied).
 
 ## 7. Attempt 6: the rehearsal under witness (2026-12-04, DL380 server 1)
 
@@ -443,3 +444,43 @@ and `g14-rehearsal-attempt6.log`; every number below re-derives with the command
   valid credentials and empty volumes it refused: "this journal has archived nothing, but the
   bucket holds segments of generation 33e29ab2…"; the bucket holds one generation before and
   after.
+
+## 8. The witness's conditions on attempt 6 and what changed (2026-12-05)
+
+The witness reproduced every number of attempt 6 and passed it with conditions; the gate stayed
+open until these were done and attempt 7 ran.
+
+- **P1, the runbook on the real host.** The play now installs every host file the recovery
+  section names (`/opt/fbx/deploy/recovery/*.sh`, `database-backup.sh`, the backup overlay
+  `compose.backup.yaml` + `compose.pilot-backup.yaml` in the unit and in both drop-ins), the
+  backup, metric and sealing timers, the owner's age recipients and the pgBackRest cipher pass;
+  `fbx-postgres` is the fifth image (Terraform repository, `push-images.sh`, `pilot-play.sh`,
+  rollout W1 and W7, IAM check); `stack_running=false` keeps the unit and timers stopped for
+  R3; every step names where it runs, its credentials, its bucket and its image.
+  `check/pilot_deploy.sh` fails if a host path the runbook names is not installed.
+- **P2a.** Every stop line stops: each restore step's check is a function the selftest
+  (`check/recovery/rehearsal_selftest.py`, run by `check/pilot_deploy.sh`) feeds a planted
+  failure, and the driver ends the restore at the first one, before serving.
+- **P2b.** The fence variant: the old host's disk is kept at the disaster; after the restore the
+  old stack restarts with its data and its old credentials (A), with its data and valid
+  credentials (B: refused, "behind the archive"), and with empty volumes and valid credentials
+  (C); an order is sent to it each time; its log lines carry timestamps compared with the first
+  order of the restored stack; its journal rows past the archive head must not be in the bucket.
+  The rig models IAM's `TokenIssueTime` deny by disabling the old host's own MinIO user (each
+  "host" has its own records user, as each EC2 host gets its own role session); not proven until
+  AWS: IAM's evaluation of `aws:TokenIssueTime` and `ec2:SourceInstanceARN`, the 6-hour life of
+  instance credentials, Object Lock on AWS; and the rig's old host can still push WAL to the
+  database backup repository with the shared rig key (on AWS the same R1 deny covers it).
+- **P2c.** Inside the loss window (after a forced WAL switch, before the kill): a new
+  registration with an account, a faucet credit and an order; a new API key; a key revocation;
+  a password change. R8 reports the lost owner (`lost-owner`, prove-accounts.sh `--cut`), and the
+  runbook gives exactly one answer per difference.
+- **P2d.** R2 reads the whole archive: 1.8 ms a record on the rig; at the pilot's ~350,000
+  records a day that is about 11 minutes per day of history (5.5 hours after 30 days). Above 30
+  minutes it is replaced by the verifier's checkpoint plus a walk of the segments after it
+  (runbook R2).
+- **P3.** Invites come from the operator's copy, not the destroyed host; the records secret is
+  per host, so nothing is rewritten after R4; the disaster time is taken before the kill;
+  sign-in and key answers are kept raw (`r9-raw.json`); the replay's vector-only seal check is
+  excluded and nothing else recomputes commitments: issue #331. Re-linking a lost owner:
+  issue #330.

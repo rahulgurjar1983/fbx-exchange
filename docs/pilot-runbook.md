@@ -852,6 +852,13 @@ sudo docker run --rm -e AWS_REGION="$FBX_PRIMARY_REGION" -e FBX_BUCKET="$FBX_REC
 Expected: `stop: end`, no `not on the chain` line, exit 0; write down `end: <gen>:<seq> <hash>`
 as `H_archive`. **Stop on a gap, a mismatch or several launch segments.**
 
+R2 reads every segment from the first. Measured on the rehearsal rig: 170.9 s for 92,818 records
+(about 1.8 ms a record, plan 1zp section 8); the pilot journal grows by about 350,000 records a
+day, so R2 takes about 11 minutes per day of history, about 5.5 hours after a month. Until the
+verifier host (spec 1n) runs, use R2 as written within the RTO; when R2 would take more than 30
+minutes, replace it with the verifier's verified run (its checkpoint names the newest segment it
+walked) plus `restore check` from that checkpoint, which reads only the segments after it.
+
 **R3 (operator, then new host). A new host, stack stopped.** Apply Terraform for the new host
 (`deploy/aws/pilot-tf.sh plan` and `apply`, as in "Apply"), then run the play with the stack and
 its backup timers left stopped and disabled:
@@ -940,16 +947,25 @@ archive, so skipping this step cannot fork the archive.
    identity is a Kratos identity; each owner's balances at the head are listed:
 
    ```bash
-   sudo -E /opt/fbx/deploy/recovery/prove-accounts.sh
+   sudo -E /opt/fbx/deploy/recovery/prove-accounts.sh --cut <R6's journal head>
    ```
 
    Expected: one `account <id> identity <uuid> kratos yes balances BTC=<available>/<reserved>
-   USDT=...` line per account and `PASS <n> accounts, each owned by exactly one identity that
-   Kratos holds`; the witness compares each line's balances with the archive's last `balance`
-   record for that account at `H_archive`, and the owners with the list kept before the disaster
-   (or the testers' own accounts). An account opened in the last minute before the disaster may
-   have no owner row: the script fails naming it; contact its owner, its balance stays in the
-   journal.
+   USDT=...` line per account, a `lost-owner <id> opened at <seq> after the database cut <cut>`
+   line for each account opened after the backup's cut, and `PASS ...`. The witness compares
+   each line's balances with the archive's last `balance` record for that account at
+   `H_archive`, and the owners with the list kept before the disaster.
+
+   Each difference has exactly one answer:
+
+   | What R8 or R9 shows | Answer |
+   | --- | --- |
+   | `lost-owner`: an account opened after the cut has no owner (its registration was lost) | Go on. Write the account and its balances into the evidence; the owner is contacted after reopening and registers again; the account stays unreachable but its balance stays in the journal until a re-link exists (issue #330). |
+   | any `FAIL` line: an account opened before the cut without exactly one owner held by Kratos | **Stop.** |
+   | R9: a password changed after the cut is the old one again | Go on. The owner is told to change it again. |
+   | R9: an API key made after the cut is unknown (401) | Go on. The owner makes it again. |
+   | R9: a certification API key revoked after the cut works again | Go on. Its owner revokes it again before reopening (certification keys are not journaled); a production key revoked after the cut is revoked by the start, from the journal. |
+   | any other R8 or R9 answer than the expected one | **Stop.** |
 3. Balances: after R9's start, each account's `/v1/balance` equals the last `balance` record of
    that account and asset in the archive.
 
