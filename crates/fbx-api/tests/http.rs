@@ -6252,6 +6252,30 @@ fn rail_row(asset: &str, network: &str, minimum: &str, day: &str, exchange: Opti
     })
 }
 
+/// Each rail's minimum and limits from a `/v1/rails` answer, without the fields plan 1zp added
+/// (state, finality and the day's remainder), which their own tests check.
+fn limit_rows(rails: &Value) -> Value {
+    let keys = [
+        "asset",
+        "network",
+        "minimum",
+        "account_day_limit",
+        "exchange_day_limit",
+    ];
+    Value::Array(
+        rails
+            .as_array()
+            .expect("rails")
+            .iter()
+            .map(|r| {
+                keys.iter()
+                    .map(|k| ((*k).to_owned(), r[*k].clone()))
+                    .collect()
+            })
+            .collect(),
+    )
+}
+
 fn asset_limits_change_call(nonce: u128, asset: Asset, limits: fbx_journal::AssetLimits) -> Value {
     let event = CustodyEvent::LimitsChanged {
         limits: Box::new(Limits::certification().with(asset, limits)),
@@ -6308,7 +6332,7 @@ async fn rails_route_lists_each_user_rail_with_minimum_and_live_asset_limits() {
     let (status, v) = rails_of(&s, 1).await;
     assert_eq!(status, 200, "{v}");
     assert_eq!(
-        v["rails"],
+        limit_rows(&v["rails"]),
         json!([
             rail_row("BTC", "bitcoin-regtest", "0.0001", "0.05", None),
             rail_row("USDT", "ethereum-anvil", "1", "5000", None),
@@ -6334,7 +6358,7 @@ async fn rails_route_shows_a_changed_limit_after_limits_changed() {
     let (status, before) = rails_of(&s, 1).await;
     assert_eq!(status, 200, "{before}");
     assert_eq!(
-        before["rails"],
+        limit_rows(&before["rails"]),
         json!([rail_row("BTC", "bitcoin-regtest", "0.0001", "0.05", None)]),
         "{before}"
     );
@@ -6355,7 +6379,7 @@ async fn rails_route_shows_a_changed_limit_after_limits_changed() {
     let (status, after) = rails_of(&s, 2).await;
     assert_eq!(status, 200, "{after}");
     assert_eq!(
-        after["rails"],
+        limit_rows(&after["rails"]),
         json!([rail_row(
             "BTC",
             "bitcoin-regtest",
@@ -19652,4 +19676,106 @@ async fn every_markets_answer_is_no_store_without_credentials() {
     })
     .await;
     assert_eq!(refused["cache"], json!(["no-store"]), "{refused}");
+}
+
+/// `/v1/markets` once the replayed journal's records are in the bucket, as the page reads it.
+async fn markets_once_archived(s: &Server, clock: &Arc<ManualClock>) -> Value {
+    for _ in 0..40 {
+        let (status, m) = ticking(clock, s.call_unsigned("GET", "/v1/markets")).await;
+        if status == 200 {
+            return m;
+        }
+        assert_eq!(m["code"], "records_unavailable", "{m}");
+    }
+    panic!("/v1/markets never answered 200");
+}
+
+fn rail_of<'a>(rails: &'a Value, network: &str) -> &'a Value {
+    rails
+        .as_array()
+        .and_then(|all| all.iter().find(|r| r["network"] == network))
+        .unwrap_or_else(|| panic!("a {network} rail in {rails}"))
+}
+
+#[tokio::test]
+async fn markets_on_a_mainnet_journal_name_the_mode_its_rails_and_no_faucet() {
+    let p = parts().await;
+    let (writer, _) = pilot_writer(&p, 63).await;
+    let (s, clock) = pilot_server(p, writer).await;
+    let m = markets_once_archived(&s, &clock).await;
+    assert_eq!(m["mode"], "mainnet", "{m}");
+    assert_eq!(m["faucet"], false, "a mainnet journal has no faucet: {m}");
+    let rails = &m["rails"];
+    assert_eq!(
+        rails.as_array().map(Vec::len),
+        Some(2),
+        "BTC and USDT only: {m}"
+    );
+    assert_eq!(
+        rail_of(rails, "bitcoin"),
+        &json!({"asset": "BTC", "network": "bitcoin", "state": "open", "minimum": "0.0001",
+                "finality": {"confirmations": 6}, "owner_wallet_delay_hours": 24}),
+    );
+    assert_eq!(
+        rail_of(rails, "ethereum"),
+        &json!({"asset": "USDT", "network": "ethereum", "state": "open", "minimum": "1",
+                "finality": {"finalized": true}, "owner_wallet_delay_hours": 24}),
+    );
+    let text = m.to_string();
+    assert!(
+        !text.contains("a001") && !text.contains("account"),
+        "nothing about an account: {text}"
+    );
+}
+
+#[tokio::test]
+async fn markets_name_a_closing_mainnet_rail_closing() {
+    let p = parts().await;
+    let (writer, records) = pilot_writer(&p, pilot_records().len()).await;
+    assert!(records.len() > 63);
+    let (s, clock) = pilot_server(p, writer).await;
+    let m = markets_once_archived(&s, &clock).await;
+    assert_eq!(rail_of(&m["rails"], "bitcoin")["state"], "closing", "{m}");
+    assert_eq!(rail_of(&m["rails"], "ethereum")["state"], "open", "{m}");
+}
+
+#[tokio::test]
+async fn markets_on_a_certification_journal_name_the_mode_its_rails_and_the_faucet() {
+    let p = parts().await;
+    let writer = custody_address_writer(&p).await;
+    let s = served_rails(writer, p).await;
+    let (status, m) = s.call_unsigned("GET", "/v1/markets").await;
+    assert_eq!(status, 200, "{m}");
+    assert_eq!(m["mode"], "certification", "{m}");
+    assert_eq!(m["faucet"], true, "{m}");
+    assert_eq!(
+        m["rails"],
+        json!([{"asset": "BTC", "network": "bitcoin-regtest", "state": "open", "minimum": "0.0001",
+                "finality": {"confirmations": 6}}]),
+    );
+}
+
+#[tokio::test]
+async fn rails_tell_a_mainnet_seat_what_it_can_still_withdraw_today() {
+    let p = parts().await;
+    let (writer, _) = pilot_writer(&p, 63).await;
+    let (s, clock) = pilot_server(p, writer).await;
+    let key = s.key(PILOT_A001, Scope::Read, &[]).await;
+    let (status, v) = ticking(&clock, s.call(&key, "GET", "/v1/rails", Value::Null)).await;
+    assert_eq!(status, 200, "{v}");
+    let btc = rail_of(&v["rails"], "bitcoin");
+    assert_eq!(btc["state"], "open", "{v}");
+    assert_eq!(btc["finality"], json!({"confirmations": 6}), "{v}");
+    assert_eq!(btc["day"], "2026-11-21", "{v}");
+    assert_eq!(
+        (&btc["account_day_left"], &btc["exchange_day_left"]),
+        (&json!("0.0003"), &json!("0.0002")),
+        "50,000 and 40,000 satoshis a day, 20,000 withdrawn today: {v}"
+    );
+    let usdt = rail_of(&v["rails"], "ethereum");
+    assert_eq!(
+        (&usdt["account_day_left"], &usdt["exchange_day_left"]),
+        (&json!("40"), &json!("40")),
+        "50 USDT a day, 10 withdrawn today: {v}"
+    );
 }
