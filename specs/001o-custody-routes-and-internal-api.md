@@ -454,6 +454,19 @@ repeat after a pause still answers. `authorize` answers `position` and `first` b
 `fence`, as every write does, and a test journal refuses it (3a-3 runs a test journal with no
 authorization between plan and sign).
 
+**Plan 1zr (pilot-rules journals: mainnet and rehearsal).** The custody listener gains
+`POST /internal/v1/sweep {rail, source, amount, client_id}`, `POST /internal/v1/top_up {rail,
+destination, amount, client_id, sweep}` and `POST /internal/v1/execution_failed {id, attempt, txid,
+block, gas}`; the operator listener routes none of them. A sweep or top-up whose `client_id` a
+house operation holds is answered with that record when every field is equal and refused when one
+differs. `completed` and `paid_twice` take `gas` on an Ethereum rail. `authorize`, `prepared`,
+`broadcast`, `sent`, `failed`, `failure_reversed`, `reopened` and `paid_twice_reversed` take a house
+operation's `id`. `withdrawals(rail)` and `watch(rail)` list house operations beside withdrawals,
+each with its `kind`, and `watch` lists failed executions. `address_requests(rail)` returns the
+index the writer will take; `address` takes that `index` with a `nonce` and both operators'
+signatures (spec 1c section 4, plan 1zr) and refuses a stale index, so the caller reads again. A
+test journal keeps every shape above.
+
 ## 4. The custody lease
 
 One custody service writes at a time (spec 3, "One custody service runs at a time"; spec 1m

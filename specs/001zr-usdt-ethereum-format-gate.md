@@ -401,6 +401,25 @@ the slice's code; each must turn at least one named test red.
 | S6 | Internal API routes and reads (spec 1o) | `the_custody_listener_routes_sweeps_top_ups_and_failed_executions`, `a_stale_index_is_refused_and_read_again`, `watch_lists_house_operations_and_failed_executions` | route `sweep` on the operator listener; answer a different-body repeat with the first | 2 |
 | R | Rehearsal on Sepolia through the custody listener with a test device: deposit, top-up, sweep, withdraw, a replacement, a cancel, a reconciliation | the journey record; its journal passes `check/journal_lines.py` | none (evidence run) | 2 |
 
+**S0 build choices (2026-12-04).** Three points of this plan meet the code differently from how
+the text reads; each choice below cannot lose or strand money, because no pilot-rules journal
+exists and G5 waits for S6.
+
+- **The old mainnet vectors until S1.** S0 changes no Rust, so `record_lines_mainnet.json` keeps
+  its 1m form until S1's tests commit regenerates it. Until then `check/journal_lines.py` checks
+  that file (its third argument) under 1c and 1m alone, and every other journal, the new
+  `record_lines_pilot_eth.json` (its fifth argument) included, under this plan. S1 removes that
+  exception in the same commit that regenerates the file, so from S1 a mainnet journal is always
+  checked under this plan. The rule cannot be read from a journal, only from the file slot, so
+  the exception must not outlive S1.
+- **Encoding 4 until S5.** The `pilot` map's four new keys are taken only all together (section 5's
+  order). A map without them stays the 1m form that the Rust encoder writes today; S5 makes them
+  required when the Rust encoder writes them.
+- **The plant "one signature" on a seat address.** A `deposit_address` with one signature fails
+  the `operators` grammar (two signatures, rising) before any named check runs, as a 1m
+  `house_address` does. So the named check's plant is one operator's signature beside a stranger
+  key's, and a reused nonce; the one-signature line is refused by the grammar check.
+
 Total 22 agent-days, against the plan's 15 for "the USDT format gate and writer side" (plan,
 Variant M, "What to build"). The difference is the rehearsal journal (section 3, about 3 days in
 S0 to S2), sender recovery (1 day) and the API (S6), which the plan did not price. The manual adapter itself is not here.
