@@ -95,6 +95,7 @@
   const REAL_FEE = "Fee: 0 BTC. The exchange pays the network fee.";
   const NEW_ADDRESS = "This is a new address. Type its last 4 characters to confirm.";
   const UNKNOWN_SENDER = "it came from a wallet that is not on the owner's list. Contact us.";
+  const UNKNOWN_STATUS = `Received, not credited: ${UNKNOWN_SENDER}`;
   const AMBIGUOUS = "Under review: custody reported this withdrawal as failed, but we could not confirm it. The amount stays held until the operators check the chain. It is not lost.";
   let MODE = null;
   const mainnet = () => MODE === "mainnet";
@@ -271,6 +272,15 @@
     if (n <= 0n || n > MAX_SAFE) return null;
     return n;
   }
+
+  function fixed(text, places) {
+    if (typeof text !== "string" || !/^\d+(\.\d+)?$/.test(text)) return String(text);
+    const [whole, frac = ""] = text.split(".");
+    if (frac.length > places) return text;
+    return `${BigInt(whole)}.${(frac + "0".repeat(places)).slice(0, places)}`;
+  }
+
+  const scaleOf = (asset) => (asset === "BTC" ? 8 : 6);
 
   function point(text, places) {
     if (typeof text !== "string" || !/^\d+$/.test(text)) return "?";
@@ -1535,7 +1545,7 @@
         armBalance(mine);
         for (const id of ["usdt_available", "usdt_reserved", "fee_reserved"]) setText(`b-${id}`, amounts.usdt(b.data[id]));
         for (const id of ["btc_available", "btc_reserved"]) setText(`b-${id}`, amounts.btc(b.data[id]));
-        setText("b-btc_held", typeof b.data.btc_held === "string" ? b.data.btc_held : "?");
+        setText("b-btc_held", typeof b.data.btc_held === "string" ? fixed(b.data.btc_held, 8) : "?");
         mine.balance = b.data;
         mine.heldAt = Date.now();
         if (started && round === 0) renderPrices();
@@ -1578,12 +1588,12 @@
       el("h3", { text: "Funds" }),
       el("div", { id: "funds-rails" }),
       el("div", { id: "funds-blocks", hidden: "" },
-        el("section", { "aria-label": "Deposit" },
+        el("p", { id: "rail-state", hidden: "" }),
+        el("section", { "aria-label": "Deposit", id: "deposit-block" },
           el("h4", { text: `Deposit BTC on ${fundsName()}` }),
           el("p", { text: mainnet() ? REAL_DEPOSIT : TESTNET_WARNING }),
-          el("p", { id: "rail-state", hidden: "" }),
           el("div", { id: "deposit-address" })),
-        el("section", { "aria-label": "Withdraw" },
+        el("section", { "aria-label": "Withdraw", id: "withdraw-block" },
           el("h4", { text: `Withdraw BTC on ${fundsName()}` }),
           el("p", { text: mainnet() ? REAL_OWNERS : "Testnet coins only. Testnet coins have no value." }),
           el("div", { id: "withdraw" }),
@@ -1591,10 +1601,10 @@
         el("section", { "aria-label": "Funds history" },
           el("h4", { text: "Funds history" }),
           el("p", { id: "pending-more" }),
-          el("ul", { id: "deposits", "aria-label": "Deposits" }),
+          el("ul", { id: "deposits", "aria-label": "Deposits", ...(mainnet() ? { class: "list" } : {}) }),
           el("button", { type: "button", id: "deposits-older", text: "Show older", hidden: "", on: { click: showOlder } }),
           el("p", { id: "w-cancel" }),
-          el("ul", { id: "withdrawals", "aria-label": "Withdrawals" }),
+          el("ul", { id: "withdrawals", "aria-label": "Withdrawals", ...(mainnet() ? { class: "list" } : {}) }),
           el("button", { type: "button", id: "withdrawals-older", text: "Show older", hidden: "", on: { click: showOlderWithdrawals } }))),
       el("p", { id: "funds-freshness", "aria-label": "Funds freshness" }),
       el("p", { id: "funds-stale" }));
@@ -1751,14 +1761,18 @@
     if (!rail) lines.unshift(el("p", { text: "Deposits and withdrawals are not open on this exchange." }));
     box.replaceChildren(...lines);
     blocks.hidden = !rail;
-    const state = document.getElementById("rail-state");
-    const stateWords = rail && STATE_WORDS[rail.state];
-    if (state) {
-      state.textContent = stateWords ? stateWords(fundsName()) : "";
-      state.hidden = !stateWords;
+    if (mainnet()) {
+      const state = document.getElementById("rail-state");
+      const stateWords = rail && STATE_WORDS[rail.state];
+      if (state) {
+        state.textContent = stateWords ? stateWords(fundsName()) : "";
+        state.hidden = !stateWords;
+      }
+      const deposit = document.getElementById("deposit-block");
+      if (deposit) deposit.hidden = Boolean(stateWords);
+      const withdrawing = document.getElementById("withdraw-block");
+      if (withdrawing) withdrawing.hidden = Boolean(rail && rail.state === "paused");
     }
-    const address = document.getElementById("deposit-address");
-    if (address) address.hidden = Boolean(stateWords);
     renderLimits(f, rail);
   }
 
@@ -1782,9 +1796,9 @@
     if (mainnet()) {
       const left = rail.account_day_left;
       const all = rail.exchange_day_left;
-      const mine = left === null || left === undefined || typeof rail.day !== "string" ? "" : ` On ${rail.day} (UTC) you can withdraw up to ${String(left)} BTC more`;
-      const whole = all === null || all === undefined ? "." : `; the exchange as a whole up to ${String(all)} BTC more.`;
-      line.textContent = `At least ${String(rail.minimum)} BTC.${mine}${mine ? whole : ""} As of ${f.railsAt} UTC. ${REAL_FEE}${f.railsStale ? " (not current)" : ""}`;
+      const mine = left === null || left === undefined || typeof rail.day !== "string" ? "" : ` On ${rail.day} (UTC) you can withdraw up to ${fixed(String(left), 8)} BTC more`;
+      const whole = all === null || all === undefined ? "." : `; the exchange as a whole up to ${fixed(String(all), 8)} BTC more.`;
+      line.textContent = `At least ${fixed(String(rail.minimum), 8)} BTC.${mine}${mine ? whole : ""} As of ${f.railsAt} UTC. ${REAL_FEE}${f.railsStale ? " (not current)" : ""}`;
       return;
     }
     const day = rail.account_day_limit;
@@ -1879,7 +1893,50 @@
     renderDeposits(f);
   }
 
+  function shortId(full, label) {
+    const text = String(full);
+    if (text.length <= 20) return el("code", { "data-cell": label, text });
+    const copied = el("button", { type: "button", text: "Copy", on: { click: (e) => copyText(e.currentTarget, text) } });
+    return el("details", { class: "short-id", "data-cell": label },
+      el("summary", { text: `${text.slice(0, 8)}…${text.slice(-8)}` }), el("code", { text }), " ", copied);
+  }
+
+  async function copyText(button, text) {
+    try {
+      await navigator.clipboard.writeText(text);
+      button.textContent = "Copied";
+    } catch (e) {
+      button.textContent = "Copy failed; select it";
+    }
+    setTimeout(() => {
+      button.textContent = "Copy";
+    }, COPIED_MS);
+  }
+
+  function fundsRow(kind, amountText, asset, status, when, id, more) {
+    return el("li", { class: "funds-row" },
+      el("span", { "data-cell": "kind", text: kind }),
+      el("span", { "data-cell": "amount", text: `${fixed(String(amountText), scaleOf(asset))} ${String(asset)}` }),
+      el("span", { "data-cell": "status", text: status }),
+      el("span", { "data-cell": "when", text: when }),
+      shortId(id, "id"), ...(more || []));
+  }
+
+  function depositRow(d, pending) {
+    const n = d.confirmations;
+    const block = d.block && d.block.height !== undefined ? `block ${String(d.block.height)}` : "pending";
+    let status;
+    if (pending) status = `Pending, ${n === 1 ? "1 confirmation" : `${String(n)} confirmations`}; not spendable yet`;
+    else if (d.state === "credited") status = "Credited";
+    else if (d.state === "suspense" && d.reason === "unknown_origin") status = UNKNOWN_STATUS;
+    else if (d.state === "suspense") status = `Received, not credited (${wordFor(SUSPENSE, d.reason)}); the operators review it`;
+    else if (d.state === "removed") status = "Removed: the block was replaced; it may come back as pending";
+    else status = "Recorded";
+    return fundsRow("Deposit", d.amount, d.asset, status, pending ? "pending" : block, d.txid);
+  }
+
   function depositLine(d, pending) {
+    if (mainnet()) return depositRow(d, pending);
     const amount = `${String(d.amount)} ${String(d.asset)}`;
     let words;
     if (pending) {
@@ -2140,7 +2197,7 @@
       const tick = el("input", { type: "checkbox", id: "w-tick", name: "w-tick" });
       const sendButton = el("button", { type: "button", text: "Send withdrawal", disabled: "", on: { click: () => once(() => sendWithdrawal(f, w, tick)) } });
       const lines = mainnet()
-        ? [el("p", { text: `Send ${w.amount} BTC on Bitcoin mainnet to ${w.to}? ${REAL_FEE} This cannot be undone once it is sent.` })]
+        ? [el("p", { text: `Send ${fixed(w.amount, 8)} BTC on Bitcoin mainnet to ${w.to}? ${REAL_FEE} This cannot be undone once it is sent.` })]
         : [el("p", { text: `Send ${w.amount} BTC on Bitcoin testnet4 to ${w.to}? Fee: none. This cannot be undone once it is sent.` }),
           el("p", { text: W_NETWORKS })];
       if (w.live) lines.push(el("p", { text: `You already have withdrawal ${w.live.id} of ${w.live.amount} BTC to this address. Send another?` }));
@@ -2460,7 +2517,45 @@
 
   window.fbxWithdrawalWords = withdrawalWords;
 
+  function withdrawalStatus(x) {
+    switch (x.state) {
+      case "requested":
+        return "Requested: waiting to be sent";
+      case "sending":
+        return "Being sent";
+      case "in_flight": {
+        const sent = attemptsOf(x).filter((a) => a.txid !== null && a.txid !== undefined)
+          .sort((a, b) => Number(b.attempt) - Number(a.attempt))[0];
+        const n = sent && sent.confirmations;
+        return !sent ? "Being sent" : n === null || n === undefined ? "Sent, not yet confirmed" : `Sent, ${n === 1 ? "1 confirmation" : `${String(n)} confirmations`}`;
+      }
+      case "completed":
+        return "Completed";
+      case "cancelled":
+        return "Cancelled: the amount is back in your available balance";
+      case "failed":
+        return "Failed: the held amount is back in your available balance";
+      case "ambiguous":
+        return AMBIGUOUS;
+      default:
+        return "Recorded";
+    }
+  }
+  window.fbxFundsStatus = withdrawalStatus;
+
+  function withdrawalRow(x) {
+    const attempts = attemptsOf(x);
+    const landed = attempts.find((a) => a.block && typeof a.block === "object");
+    const sent = attempts.filter((a) => a.txid !== null && a.txid !== undefined).sort((a, b) => Number(b.attempt) - Number(a.attempt))[0];
+    const when = landed ? `block ${String(landed.block.height)}` : "not in a block yet";
+    const id = (landed && landed.txid) || (sent && sent.txid) || `withdrawal ${String(x.id)}`;
+    const more = [el("span", { class: "fr-to" }, "to ", shortId(x.to, "to"))];
+    if (x.state === "requested") more.push(el("button", { type: "button", text: "Cancel", on: { click: () => once(() => cancelWithdrawal(x.id)) } }));
+    return fundsRow("Withdrawal", x.amount, x.asset, withdrawalStatus(x), when, id, more);
+  }
+
   function withdrawalLine(x) {
+    if (mainnet()) return withdrawalRow(x);
     const li = el("li", {}, el("span", { text: `Withdrawal ${x.id}: ${String(x.amount)} ${String(x.asset)} to ${String(x.to)}. ${withdrawalWords(x)}` }));
     if (x.state === "requested") li.append(" ", el("button", { type: "button", text: "Cancel", on: { click: () => once(() => cancelWithdrawal(x.id)) } }));
     return li;
@@ -2635,8 +2730,35 @@
       case "rotation":
         return `Tie rotation number ${b.number}`;
       default:
-        return String(e.kind);
+        return custodyWords(e.kind, b);
     }
+  }
+
+  const CUSTODY_WORDS = {
+    deposit_address: "Deposit address made",
+    deposit_credited: "Deposit credited",
+    deposit_suspense: "Deposit received, not credited",
+    deposit_quarantined: "Deposit received, not credited",
+    deposit_removed: "Deposit removed: the block was replaced",
+    suspense_credited: "Held deposit credited",
+    withdrawal_requested: "Withdrawal requested",
+    withdrawal_cancelled: "Withdrawal cancelled",
+    attempt_authorized: "Withdrawal authorized",
+    withdrawal_prepared: "Withdrawal prepared",
+    withdrawal_broadcast: "Withdrawal broadcast",
+    withdrawal_sent: "Withdrawal sent",
+    withdrawal_completed: "Withdrawal completed",
+    withdrawal_failed: "Withdrawal failed",
+    withdrawal_reopened: "Withdrawal reopened",
+    attempt_resolved: "Withdrawal checked by the operators",
+  };
+
+  function custodyWords(kind, b) {
+    const words = Object.hasOwn(CUSTODY_WORDS, kind) ? CUSTODY_WORDS[kind] : "Account record";
+    const units = b && (b.amount !== undefined ? b.amount : b.identity && b.identity.amount);
+    const asset = b && (b.asset || (typeof b.rail === "string" ? b.rail.split("/")[0] : null));
+    if (units === undefined || units === null || (asset !== "BTC" && asset !== "USDT")) return words;
+    return `${words}: ${asset === "BTC" ? amounts.btc(units) : amounts.usdt(units)} ${asset}`;
   }
 
   function renderHistory() {

@@ -1002,6 +1002,45 @@ code {
   border-top: 0;
 }
 
+.c-funds {
+  overflow-wrap: anywhere;
+}
+
+.funds-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-1) var(--space-3);
+}
+
+.funds-row [data-cell="status"] {
+  flex: 1 1 100%;
+}
+
+.funds-row [data-cell="amount"] {
+  font-variant-numeric: var(--font-numeric);
+}
+
+.funds-row details,
+.funds-row .fr-to {
+  display: inline-block;
+}
+
+.funds-row code,
+.short-id summary {
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+}
+
+.short-id summary {
+  cursor: pointer;
+}
+
+.short-id code {
+  display: block;
+  overflow-wrap: anywhere;
+}
+
 .orders li {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr) auto;
