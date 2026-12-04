@@ -483,3 +483,85 @@ fn a_dry_run_of_each_command_writes_nothing_asks_no_agent_and_sends_nothing() {
         assert!(!text.contains("PRIVATE KEY"), "no secret printed: {text}");
     }
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_server_that_is_not_https_is_refused_before_anything_is_read_or_sent() {
+    let pin = vector_pin();
+    let h = Harness::new(&[0]);
+    let mut pause =
+        fbx_operator::draft("rail_paused", &fields(&[("rail", "BTC/bitcoin")]), &pin, 14)
+            .expect("a draft");
+    fbx_operator::sign(&mut pause, &pin, &h.agent(), &h.key(0)).expect("one key");
+    let tls = fbx_operator::Tls {
+        ca: PathBuf::from("/nonexistent"),
+        cert: PathBuf::from("/nonexistent"),
+        key: PathBuf::from("/nonexistent"),
+    };
+    let error = fbx_operator::submit(&pause, &pin, "http://127.0.0.1:1", &tls)
+        .await
+        .expect_err("plain http");
+    assert!(error.to_string().contains("https"), "{error}");
+    let error = fbx_operator::identity("http://127.0.0.1:1", &tls)
+        .await
+        .expect_err("plain http");
+    assert!(error.to_string().contains("https"), "{error}");
+}
+
+#[test]
+fn the_plain_words_show_every_field_an_operator_signs() {
+    let pin = vector_pin();
+    for request in every_kind(&pin) {
+        let words = fbx_operator::describe(&request).expect("words");
+        for (name, value) in request.body.as_object().expect("a body") {
+            if name == "operators" || name == "nonce" || name == "cause" {
+                continue;
+            }
+            let shown: Vec<String> = match value {
+                serde_json::Value::Object(inner) => inner
+                    .values()
+                    .map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_owned))
+                    .collect(),
+                other => vec![
+                    other
+                        .as_str()
+                        .map_or_else(|| other.to_string(), str::to_owned),
+                ],
+            };
+            for text in shown {
+                assert!(
+                    words.contains(&text),
+                    "{}: {name} = {text} is not shown in: {words}",
+                    request.kind
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn an_agent_answer_longer_than_any_signature_is_refused_without_reading_it() {
+    let dir = tempfile::Builder::new()
+        .prefix("op")
+        .tempdir()
+        .expect("a directory");
+    let socket = dir.path().join("a");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).expect("a socket");
+    let server = std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        let (mut stream, _) = listener.accept().expect("a client");
+        let mut length = [0_u8; 4];
+        stream.read_exact(&mut length).expect("a request length");
+        let mut request = vec![0_u8; usize::try_from(u32::from_be_bytes(length)).expect("small")];
+        stream.read_exact(&mut request).expect("a request");
+        stream
+            .write_all(&0xFFFF_FFF0_u32.to_be_bytes())
+            .expect("a huge length");
+        stream.write_all(&[14]).expect("one byte");
+    });
+    let pin = vector_pin();
+    let error = Agent::new(&socket)
+        .sign(&pin.operators[0], b"a message")
+        .expect_err("a frame no signature needs");
+    assert!(error.to_string().contains("too long"), "{error}");
+    server.join().expect("the fake agent");
+}
