@@ -220,6 +220,14 @@ measured yet: whether aux Docker test hosts, which sit outside the runner's CPU 
 heavy lane's real-time tests; the first week's `recover_at` and page results decide (issue #274's
 measure).
 
+Measured on server 2 during this PR's run, 15:13-15:30 UTC (per-runner cgroup `cpu.stat` and
+`/proc/stat` every 10 s, a sampler in a user unit): the aux jobs are not idle. `selftests` on
+`x2` used up to 9.0 cores and `deploy-node` on `x1` up to 10.9, saturating the host (16 of 16)
+with load up to 37.6 while the heavy runners' jobs ran. So each aux runner is also capped,
+`CPUQuota=400%` beside `CPUWeight=20` (systemd drop-in `20-aux-cpu-weight.conf`): the aux lane uses
+at most 8 cores and the two heavy jobs keep at least 8. The privileged test hosts ran with
+`CpuShares` 205 (`docker inspect`, 15:40:50 UTC).
+
 Codex review, round 1 (`~/claude/fbx-next/design-review-2026-11-18/ci-aux-codex1.txt`):
 
 1. P1, aux Docker test hosts sit outside the runner's CPU weight. ACCEPTED: the privileged test
