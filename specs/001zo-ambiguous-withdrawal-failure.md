@@ -119,6 +119,15 @@ operators check the chain. It is not lost." Operators need the same list with th
 That a relating spender is really final (the writer still sees no chain: a hostile service can
 claim our cancel is final while the send is). The reconciliation shortage and G11's alarm are the
 backstop. The custody service's handling of `ambiguous` (fbx-custody) and the operator command
-line (G4). Whether the writer should pause the rail on an ambiguous report itself (owner question;
-default: no, the service already pauses on a stranger's spend and reconciliation pauses on a
-shortage).
+line (G4).
+
+## Decision: the writer does not pause the rail on an ambiguous report
+
+Decided 2026-12-04 (coordinator, for the owner): an ambiguous report does not pause the rail by
+itself, for now. Reason: the report moves no money, so nothing is at risk while the hold stays;
+the custody service already pauses with `uncertain_send` when it sees a stranger's spend (spec
+3a-3, "Spenders first"); and if the payment really went out, the next reconciliation shows a
+shortage of the paid amount and its fee, and a shortage pauses the rail (1c section 4, 1m section
+5). The backstop for a faulty service that neither pauses nor reconciles is the daily
+reconciliation alarm, gate G11, which pages a person. A writer-side pause would need a new pause
+cause in the record format; revisit it if G11's alarm proves too slow.
