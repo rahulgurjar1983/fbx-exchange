@@ -152,12 +152,11 @@ async fn run(args: &Args) -> Result<(), Error> {
                 return Ok(());
             }
             let pin = fbx_operator::identity(server, &args.tls()?).await?;
-            match args.optional("out") {
-                Some(out) => write(Path::new(out), &pin.to_json()),
-                None => {
-                    println!("{}", pin.to_json());
-                    Ok(())
-                }
+            if let Some(out) = args.optional("out") {
+                write(Path::new(out), &pin.to_json())
+            } else {
+                println!("{}", pin.to_json());
+                Ok(())
             }
         }
         Some("draft") => {
@@ -168,12 +167,11 @@ async fn run(args: &Args) -> Result<(), Error> {
                 println!("dry run: nothing written");
                 return Ok(());
             }
-            match args.optional("out") {
-                Some(out) => write(Path::new(out), &request.to_json()),
-                None => {
-                    println!("{}", request.to_json());
-                    Ok(())
-                }
+            if let Some(out) = args.optional("out") {
+                write(Path::new(out), &request.to_json())
+            } else {
+                println!("{}", request.to_json());
+                Ok(())
             }
         }
         Some("show") => {
