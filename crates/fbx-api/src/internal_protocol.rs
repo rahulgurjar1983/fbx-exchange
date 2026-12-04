@@ -1680,6 +1680,7 @@ const fn state_name(state: fbx_server::WithdrawalState) -> &'static str {
         fbx_server::WithdrawalState::InFlight => "in_flight",
         fbx_server::WithdrawalState::Completed => "completed",
         fbx_server::WithdrawalState::Failed => "failed",
+        fbx_server::WithdrawalState::Ambiguous => "ambiguous",
     }
 }
 

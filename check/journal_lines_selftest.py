@@ -1195,7 +1195,6 @@ def mainnet_plants():
     usdt_failed = lambda proof, network_fee: mk("withdrawal_failed", {"id": Seq("usdt request"), "network_fee": str(network_fee), "occurrence": 1, "proof": proof}, at(1589), SEAT_A)
     btc_failed = lambda attempts: [
         mk("withdrawal_failed", {"id": Seq("btc request"), "network_fee": "0", "occurrence": 1, "proof": [{"attempt": n, "spenders": [{"block": block("btc spend", 870008), "txid": label_hex("a spend not ours")}]} for n in attempts]}, at(1508), SEAT_A),
-        balance(SEAT_A, "BTC", 30000, at(1508)),
     ]
     btc_without_completion = drop("btc completed", "btc completed balance", "btc completed house", "order", "order balance", "gain", "gain balance")
     eth_reconciliation = lambda cut, owed: mk("reconciliation", {
@@ -1269,6 +1268,18 @@ def mainnet_plants():
             del specs[find(specs, name) + 1:]
         return step
     no_early_house = drop("house usdt", "house eth")
+    btc_spend = lambda txid: [{"block": block("btc spend", 870008), "txid": txid}]
+    btc_fail = lambda occurrence, txid, network_fee, name=None, attempts=(1,): mk("withdrawal_failed", {"id": Seq("btc request"), "network_fee": str(network_fee), "occurrence": occurrence, "proof": [{"attempt": n, "spenders": btc_spend(txid)} for n in attempts]}, at(1508), SEAT_A, name)
+    stranger_spend = label_hex("a spend not ours")
+    tail = lambda spec: dict(spec, name="tail")
+    ambiguous = [btc_without_completion, after("btc sent", btc_fail(1, stranger_spend, 0, "ambiguous"))]
+    cancel_at = lambda attempt: [mk("attempt_authorized", dict(cancel_terms, attempt=attempt), at(1507), SEAT_A), mk("withdrawal_prepared", dict(cancel_prepared, attempt=attempt), at(1507), SEAT_A)]
+    btc_cancel = cancel_at(2)
+    btc_resolved = lambda outcome, signers=None: dict(signed("attempt_resolved", "resolve ambiguous " + outcome, at(1509), attempt=1, block=block("btc read", 870009), evidence="both operators read the chain", id=Seq("btc request"), occurrence=1, outcome=outcome), account=SEAT_A, **({} if signers is None else {"signers": signers}))
+    released = lambda network_fee, time=at(1509): [balance(SEAT_A, "BTC", 30000, time), tail(balance(btc_house_ledger, "BTC", -network_fee, time))] if network_fee else [tail(balance(SEAT_A, "BTC", 30000, time))]
+    relating = lambda attempts=(1,): [btc_fail(1, cancel_txid, 2000, attempts=attempts), balance(SEAT_A, "BTC", 30000, at(1508)), balance(btc_house_ledger, "BTC", -2000, at(1508))]
+    reopened_paid = [mk("withdrawal_reopened", {"attempt": 1, "id": Seq("btc request"), "occurrence": 1}, at(1531), SEAT_A), balance(SEAT_A, "BTC", 10000, at(1531), held=20000), balance(btc_house_ledger, "BTC", 0, at(1531))]
+    ambiguity = "from ambiguous only a failure whose proof relates to our own attempts is taken"
     house_check = "an Ethereum authorization has a journaled house address on its network"
     refused = {
         "an Ethereum authorization before any network house address": (mutated(no_early_house, after("usdt authorized", early_house), end_at("early house")), house_check),
@@ -1290,7 +1301,7 @@ def mainnet_plants():
         "an Ethereum send reusing a dead nonce": (mutated(*not_paid, after("stopped out", usdt_auth(2, "send", 0))), "an authorized attempt conflicts with every live earlier attempt"),
         "an Ethereum bump at a dead nonce": (mutated(*not_paid, after("stopped out", usdt_auth(2, "bump", 0))), "an authorized attempt conflicts with every live earlier attempt"),
         "a Bitcoin failure whose proof misses an authorized attempt never prepared": (mutated(btc_without_completion, after("btc sent", btc_auth(2, "bump", SPENT), *btc_failed([1]))), "a mainnet failure's proof names every live authorized send and bump"),
-        "an Ethereum failure whose proof names a dead attempt": (mutated(*not_paid, after("stopped out", *send_2[:2], usdt_auth(3, "cancel", 1), usdt_prepared(3, "cancel", cancel_1, cancel_1_id, fee), usdt_failed([eth_proof(1, cancel_1_id), eth_proof(2, cancel_1_id)], fee), balance(SEAT_A, "USDT", 46000000, at(1589)), paid_house(-2 * fee))), "a mainnet failure's proof names every live authorized send and bump"),
+        "an Ethereum failure whose proof names a dead attempt": (mutated(*not_paid, after("stopped out", *send_2[:2], usdt_auth(3, "cancel", 1), usdt_prepared(3, "cancel", cancel_1, cancel_1_id, fee), usdt_failed([eth_proof(1, cancel_1_id), eth_proof(2, cancel_1_id)], fee), balance(SEAT_A, "USDT", 46000000, at(1589)), paid_house(-2 * fee))), "a mainnet failure's proof names every live authorized send and bump", ["a format-2 balance record is caused by the record before it", "the balance is the one before plus its cause's move"]),
         "a resolution of a revived attempt while a later nonce is live": (mutated(*not_paid, after("stopped out", *send_2, *reopened_1, pause("USDT/ethereum", "pause k", "uncertain_send"), *resolve(1, 2, -fee))), "the resolved attempt is live and every other live attempt of the withdrawal has its nonce"),
         "a resolution of the later attempt while a revived nonce is live": (mutated(*not_paid, after("stopped out", *send_2, *reopened_1, pause("USDT/ethereum", "pause k", "uncertain_send"), *resolve(2, 1, -fee))), "the resolved attempt is live and every other live attempt of the withdrawal has its nonce"),
         "a resolution of a revived attempt after a recovery between the send and the reopening": (mutated(*not_paid, after("stopped out", *send_2, mk("region_loss_recovery", {}, at(1587), gen=label_hex("mainnet generation 3", 32)), *reopened_1, *resolve(1, 2, -fee))), "the resolved attempt is live and every other live attempt of the withdrawal has its nonce"),
@@ -1314,7 +1325,9 @@ def mainnet_plants():
             *not_paid,
             after("stopped out",
                 *send_2[:2],
-                usdt_failed([eth_proof(2, usdt_send_2_id)], fee),
+                usdt_auth(3, "cancel", 1),
+                usdt_prepared(3, "cancel", cancel_1, cancel_1_id, fee),
+                usdt_failed([eth_proof(2, cancel_1_id)], fee),
                 balance(SEAT_A, "USDT", 46000000, at(1589)),
                 paid_house(-2 * fee),
                 reopen_usdt(1),
@@ -1476,19 +1489,28 @@ def mainnet_plants():
         "a funding stop turned off while off": (mutated(drop("stop on")), "funding_stop turns the rail's funding stop on when it is off"),
         "a second rail_closing of one rail": (mutated(after("closing btc", signed("rail_closing", "closing again", at(1810), rail="BTC/bitcoin"))), "a rail_closing key is once per journal"),
         "an enrolment for an unknown seat": (mutated(fields("enrol B", seat="retail-3")), "pilot_account_enrolled.seat has its type and grammar"),
+        "a failure naming a stranger's spender that returns the hold": (mutated(btc_without_completion, after("btc sent", btc_fail(1, stranger_spend, 0), tail(balance(SEAT_A, "BTC", 30000, at(1508)))), end_at("tail")), "the balance is the one before plus its cause's move", ["a format-2 balance record is caused by the record before it"]),
+        "a failure naming the paid send itself, after its completion was reopened, that returns the hold": (mutated(after("btc completed house", *reopened_paid, dict(btc_fail(1, btc_txid, 1410), time=at(1531)), balance(SEAT_A, "BTC", 30000, at(1531)), tail(balance(btc_house_ledger, "BTC", -1410, at(1531)))), end_at("tail")), "the balance is the one before plus its cause's move", ["a format-2 balance record is caused by the record before it"]),
+        "a second unrelated failure of an ambiguous withdrawal": (mutated(*ambiguous, after("ambiguous", tail(btc_fail(2, label_hex("another spend not ours"), 0))), end_at("tail")), ambiguity),
+        "a reversal of an ambiguous failure": (mutated(*ambiguous, after("ambiguous", tail(mk("withdrawal_failure_reversed", {"id": Seq("btc request"), "occurrence": 1}, at(1509), SEAT_A))), end_at("tail")), "withdrawal_failure_reversed from failed"),
+        "a bump of an ambiguous withdrawal": (mutated(*ambiguous, after("ambiguous", tail(btc_auth(2, "bump", SPENT))), end_at("tail")), "attempt_authorized follows the withdrawal_prepared state machine"),
+        "a resolution of an ambiguous withdrawal signed by one operator": (mutated(*ambiguous, after("ambiguous", tail(btc_resolved("not_paid", [0]))), end_at("tail")), "attempt_resolved.operators has its type and grammar"),
+        "a relating failure after an ambiguous one that returns the hold twice": (mutated(btc_without_completion, after("btc sent", *btc_cancel, btc_fail(1, stranger_spend, 0, "ambiguous"), btc_fail(2, cancel_txid, 2000), balance(SEAT_A, "BTC", 50000, at(1508)), tail(balance(btc_house_ledger, "BTC", -2000, at(1508)))), end_at("tail")), "the balance is the one before plus its cause's move"),
+        "a reversal of the failure a not_paid resolution made from ambiguous": (mutated(*ambiguous, after("ambiguous", btc_resolved("not_paid"), balance(SEAT_A, "BTC", 30000, at(1509)), mk("withdrawal_failure_reversed", {"id": Seq("btc request"), "occurrence": 1}, at(1510), SEAT_A), tail(balance(SEAT_A, "BTC", 10000, at(1510), held=20000))), end_at("tail")), "a failure both operators made from an ambiguous one is not reversed by a custody report"),
+        "a not_paid resolution made from ambiguous, reopened": (mutated(*ambiguous, after("ambiguous", btc_resolved("not_paid"), balance(SEAT_A, "BTC", 30000, at(1509)), tail(mk("withdrawal_reopened", {"attempt": 1, "id": Seq("btc request"), "occurrence": 1}, at(1510), SEAT_A))), end_at("tail")), "a not_paid resolution made from ambiguous is not reopened"),
     }
     taken = {
         "an Ethereum authorization after the other rail journals the network house": mutated(drop("house usdt")),
         "two Ethereum authorizations at consecutive nonces after the network house address": mutated(before("usdt authorized", *early_request), end_at("usdt authorized"), after("usdt authorized", early_auth(1))),
         "an unknown_origin entry with an input of no address and one from an active owner wallet": mutated(after("credit btc", *no_address(("deposit_suspense", "unknown", {"asset": "BTC", "reason": "unknown_origin"}), 10000, 0, btc_suspense))),
-        "a coin reused after the other withdrawal failed with its proof": mutated(btc_without_completion, after("btc sent", *btc_failed([1]), *btc_request_2(at(1508), 20000, 10000), btc_auth_2(at(1508)))),
-        "a withdrawal only authorized, failed from requested with its proof": mutated(*only_authorized, after("btc authorized", *btc_failed([1]))),
+        "a coin reused after the other withdrawal failed with its proof": mutated(btc_without_completion, after("btc sent", *btc_cancel, *relating(), *btc_request_2(at(1508), 20000, 10000), btc_auth_2(at(1508)))),
+        "a withdrawal only authorized, failed from requested with its proof": mutated(*only_authorized, after("btc authorized", *btc_cancel, *relating())),
         "a removal, then a safety cancel authorized and prepared from requested": mutated(*only_authorized, after("btc authorized", removal_w1, mk("attempt_authorized", cancel_terms, at(1507), SEAT_A), mk("withdrawal_prepared", cancel_prepared, at(1507), SEAT_A))),
         "a removal, then a safety cancel authorized and prepared from sending before any result": mutated(after("btc prepared", removal_w1, mk("attempt_authorized", cancel_terms, at(1506), SEAT_A), mk("withdrawal_prepared", cancel_prepared, at(1506), SEAT_A)), drop("btc sent")),
         "the same broadcast result again after a different one": mutated(after("btc broadcast", broadcast_1("unknown"), broadcast_1("broadcast"))),
         "an Ethereum send at a new nonce after a not_paid resolution": mutated(*not_paid, after("stopped out", *send_2)),
         "a Bitcoin second send that shares an outpoint": mutated(after("btc sent", btc_auth(2, "send", SPENT))),
-        "a Bitcoin failure proving an authorized attempt never prepared dead too": mutated(btc_without_completion, after("btc sent", btc_auth(2, "bump", SPENT), *btc_failed([1, 2]))),
+        "a Bitcoin failure proving an authorized attempt never prepared dead too": mutated(btc_without_completion, after("btc sent", btc_auth(2, "bump", SPENT), *cancel_at(3), *relating((1, 2)))),
         "an Ethereum failure after a not_paid resolution, a new send and a cancel at its nonce": mutated(*not_paid, after("stopped out", *send_2[:2], usdt_auth(3, "cancel", 1), usdt_prepared(3, "cancel", cancel_1, cancel_1_id, fee), usdt_failed([eth_proof(2, cancel_1_id)], fee), balance(SEAT_A, "USDT", 46000000, at(1589)), paid_house(-2 * fee))),
         "a revived nonce and a later one, each cancelled, then a failure with both proofs": mutated(*not_paid, after("stopped out", *send_2, *reopened_1, *eth_cancels, usdt_failed([eth_proof(1, cancel_0_id), eth_proof(2, cancel_1_id)], 2 * fee), balance(SEAT_A, "USDT", 46000000, at(1589)), paid_house(-2 * fee))),
         "a revived nonce, the later attempt completed, then the revived one paid twice": mutated(*not_paid, after("stopped out", *send_2, *reopened_1,
@@ -1520,6 +1542,15 @@ def mainnet_plants():
         "a deposit address after a reconciliation with no difference": mutated(after("btc completed", reconciliation(0), address_b)),
         "a resolution not_paid, which keeps the hold and books the gas": mutated(drop("resolved balance", "credit out"), lambda specs: specs.__delitem__(find(specs, "credit out suspense") - 1), drop("credit out suspense"), fields("resolved", outcome="not_paid"), fields("stopped out balance", held="10000000")),
     }
+    taken.update({
+        "a failure naming a stranger's spender leaves the hold ambiguous, with no balance block": mutated(*ambiguous, end_at("ambiguous")),
+        "a failure naming the paid send itself, after its completion was reopened, leaves the hold ambiguous": mutated(after("btc completed house", *reopened_paid, tail(dict(btc_fail(1, btc_txid, 1410), time=at(1531)))), end_at("tail")),
+        "a failure spent by our own cancel returns the hold": mutated(btc_without_completion, after("btc sent", *btc_cancel, btc_fail(1, cancel_txid, 2000), *released(2000, at(1508))), end_at("tail")),
+        "an ambiguous failure, then a failure spent by our own cancel, returns the hold once": mutated(btc_without_completion, after("btc sent", *btc_cancel, btc_fail(1, stranger_spend, 0), btc_fail(2, cancel_txid, 2000), *released(2000, at(1508))), end_at("tail")),
+        "an ambiguous failure, then a completion": mutated(*ambiguous, after("ambiguous", mk("withdrawal_completed", {"attempt": 1, "block": block("btc 2", 870007), "id": Seq("btc request"), "network_fee": "1410", "occurrence": 1, "txid": btc_txid}, at(1509), SEAT_A), balance(SEAT_A, "BTC", 10000, at(1509)), tail(balance(btc_house_ledger, "BTC", -1410, at(1509)))), end_at("tail")),
+        "an ambiguous failure resolved not_paid by both operators returns the hold": mutated(*ambiguous, after("ambiguous", btc_resolved("not_paid"), *released(0)), end_at("tail")),
+        "an ambiguous failure resolved paid by both operators completes it": mutated(*ambiguous, after("ambiguous", btc_resolved("paid"), balance(SEAT_A, "BTC", 10000, at(1509)), tail(balance(btc_house_ledger, "BTC", -1410, at(1509)))), end_at("tail")),
+    })
     return refused, taken
 
 

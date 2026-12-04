@@ -15909,3 +15909,387 @@ async fn a_breach_found_while_archiving_that_cannot_be_recorded_says_so() {
         None
     );
 }
+
+const W27: u64 = 27;
+const W27_SEND_TXID: &str = "3b3b16a5a1b969cd0b3735af1beb9817eb70da874ec726d8bdf33f1c04258d8f";
+const W27_COIN: &str = "276af67889ad6bca21a584cf9795bff67f58e383ab06bc2c06b1f58f6f068ad3";
+const BTC_HOUSE_MAINNET: &str = "bc1q7qjvwcn0ae943qldvawkmhaatfvtgxes7mym2g";
+const W27_CANCEL_TX: &str = "02000000000101d38a066f8ff5b1062cbc06ab83e3587ff6bf9597cf84a521ca6bad8978f66a270000000000fdffffff01606d000000000000160014f024c7626fee4b5883ed675d6ddfbd5a58b41b300247307bca8c236050041956911135acf6b87960f8ca1097c8becb680f827413c8449a635411ea35e8b291014f23a077c92caca0ce69996e5846559359835fc92227aa2671ec390aa62102384c07f79d6df7f1926200332c286003fec68a81933b40ecf6d3116b979ffeb400000000";
+const W27_CANCEL_TXID: &str = "d6c0254988b9868a66516e9ed77b189d7dc7e3c39036b0c6c5e82d3d3bcd7770";
+const W27_SENT_AT: usize = 32;
+const W27_COMPLETED_AT: usize = 35;
+const STRANGER_SPEND: [u8; 32] = [0x99; 32];
+
+fn txid32(text: &str) -> [u8; 32] {
+    unhex(text).try_into().expect("32 bytes")
+}
+
+fn pilot_now() -> UtcMicros {
+    UtcMicros::new(PILOT_NOW)
+}
+
+/// A proof that attempt 1 of withdrawal 27, the journal's only live send, is dead: spent by
+/// `spender`.
+fn w27_proof(spender: [u8; 32]) -> Vec<ProofAttempt> {
+    vec![ProofAttempt {
+        attempt: 1,
+        spenders: vec![Spender {
+            block: block(870_008),
+            txid: spender,
+        }],
+    }]
+}
+
+/// Withdrawal 27's state, `a001`'s funds and BTC hold, and what the journal owes in BTC: the
+/// books each case compares before and after a report, so a report that credits a claim or
+/// books a fee the rule does not allow shows here.
+fn w27_books(writer: &mut Writer) -> (WithdrawalState, Funds, u128, i128) {
+    let state = writer
+        .account_withdrawals(PILOT_A001)
+        .into_iter()
+        .find(|v| v.id == W27)
+        .expect("withdrawal 27")
+        .state;
+    let funds = writer.engine().funds(PILOT_A001);
+    let held = writer.held(PILOT_A001, Asset::Btc);
+    let owed = writer.cut(Asset::Btc).expect("a cut").owed;
+    (state, funds, held, owed)
+}
+
+/// What a restart must reproduce: the BTC rail's watch, `a001`'s withdrawals, funds and hold.
+fn w27_reads(writer: &Writer) -> String {
+    format!(
+        "{:?}\n{:?}\n{:?}\n{}",
+        writer.watch("BTC/bitcoin"),
+        writer.account_withdrawals(PILOT_A001),
+        writer.engine().funds(PILOT_A001),
+        writer.held(PILOT_A001, Asset::Btc)
+    )
+}
+
+/// Asserts a writer replayed from the launch of the same journal reads as `writer` did.
+async fn replays_alike(w: &World, writer: Writer) {
+    let reads = w27_reads(&writer);
+    writer.release().await.expect("a clean stop");
+    let db = JournalDb::connect(&w.writer_url, "replay", LEASE)
+        .await
+        .expect("the lease is free");
+    let replayed = Writer::start_from_launch(
+        db,
+        w.store.clone(),
+        mainnet_journal()[0].position.generation(),
+        pilot_now(),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("a replay from the launch");
+    assert_eq!(
+        w27_reads(&replayed),
+        reads,
+        "a replay reaches the same state"
+    );
+}
+
+/// Writes the cancel of withdrawal 27's coin to the BTC house, authorized and prepared.
+async fn w27_cancel(writer: &mut Writer) {
+    writer
+        .authorize(
+            PilotKind::AttemptAuthorized {
+                amount: "0".to_owned(),
+                attempt: 2,
+                destination: BTC_HOUSE_MAINNET.to_owned(),
+                fence: 2,
+                id: W27,
+                inputs_or_nonce: fbx_journal::InputsOrNonce::Outpoints(vec![
+                    fbx_journal::Outpoint {
+                        txid: W27_COIN.to_owned(),
+                        vout: 0,
+                    },
+                ]),
+                kind: "cancel".to_owned(),
+            },
+            pilot_now(),
+        )
+        .await
+        .expect("a cancel of the send's coin");
+    writer
+        .prepared(
+            CustodyEvent::Pilot(Box::new(PilotEvent::Prepared {
+                base: Box::new(CustodyEvent::WithdrawalPrepared {
+                    id: W27,
+                    attempt: 2,
+                    kind: AttemptKind::Cancel,
+                    change: None,
+                    expiry: None,
+                    network_fee: 2_000,
+                    tx: unhex(W27_CANCEL_TX),
+                    txid: txid32(W27_CANCEL_TXID),
+                }),
+                fence: 2,
+            })),
+            pilot_now(),
+        )
+        .await
+        .expect("the cancel's signed bytes");
+}
+
+/// Writes an `attempt_resolved` of withdrawal 27's attempt 1 signed by `keys`.
+async fn w27_resolved(
+    writer: &mut Writer,
+    outcome: &str,
+    occurrence: u64,
+    keys: &[SigningKey],
+    nonce: &str,
+) -> Result<Position, WriterError> {
+    let launch = writer.launch_hash().await.expect("the launch hash");
+    let kind = |operators| PilotKind::AttemptResolved {
+        attempt: 1,
+        block: fbx_journal::PilotBlock {
+            hash: "ab".repeat(32),
+            height: 870_009,
+        },
+        evidence: "both operators read the chain".to_owned(),
+        id: W27,
+        nonce: nonce.to_owned(),
+        occurrence,
+        operators,
+        outcome: outcome.to_owned(),
+    };
+    let message = CustodyEvent::Pilot(Box::new(PilotEvent::Kind(kind(Vec::new()))))
+        .mainnet_signed_message(launch, mainnet_journal()[0].position.generation())
+        .expect("a signed mainnet kind");
+    let mut signatures: Vec<PilotSignature> = keys
+        .iter()
+        .map(|key| PilotSignature {
+            operator: operator_key(key).to_string(),
+            signature: signature_hex(key.sign(&message).to_bytes()),
+        })
+        .collect();
+    signatures.sort_by(|a, b| a.operator.cmp(&b.operator));
+    writer
+        .pilot_inventory(
+            CustodyEvent::Pilot(Box::new(PilotEvent::Kind(kind(signatures)))),
+            pilot_now(),
+        )
+        .await
+}
+
+/// Writes withdrawal 27's failure with `proof` and `network_fee`, and asserts it is journaled
+/// alone, moves nothing, and leaves the withdrawal ambiguous with its hold.
+async fn w27_ambiguous(
+    writer: &mut Writer,
+    proof: Vec<ProofAttempt>,
+    network_fee: u128,
+) -> Position {
+    let (_, funds, held, owed) = w27_books(writer);
+    let count = writer.records().await.expect("records").len();
+    let position = writer
+        .failed(W27, proof, network_fee, pilot_now())
+        .await
+        .expect("the report is journaled");
+    let records = writer.records().await.expect("records");
+    assert_eq!(
+        new_records(&records, count).len(),
+        1,
+        "the report alone: no balance block"
+    );
+    assert_eq!(
+        w27_books(writer),
+        (WithdrawalState::Ambiguous, funds, held, owed),
+        "nothing credited back, no fee booked, the hold kept"
+    );
+    assert_eq!(held, 20_000);
+    position
+}
+
+#[tokio::test]
+async fn a_failure_naming_the_paid_send_after_its_completion_leaves_the_hold_ambiguous() {
+    let w = world().await;
+    let mut writer = mainnet_writer(&w, W27_COMPLETED_AT).await;
+    writer
+        .reopened(W27, 1, 1, pilot_now())
+        .await
+        .expect("the completion's block left the chain");
+    w27_ambiguous(&mut writer, w27_proof(txid32(W27_SEND_TXID)), 1_410).await;
+    replays_alike(&w, writer).await;
+}
+
+#[tokio::test]
+async fn a_failure_naming_a_strangers_spender_leaves_the_hold_ambiguous() {
+    let w = world().await;
+    let mut writer = mainnet_writer(&w, W27_SENT_AT).await;
+    let first = w27_ambiguous(&mut writer, w27_proof(STRANGER_SPEND), 0).await;
+    assert_eq!(
+        writer
+            .failed(W27, w27_proof(STRANGER_SPEND), 0, pilot_now())
+            .await
+            .expect("a repeat"),
+        first
+    );
+    refused(
+        "another report the writer cannot relate",
+        writer
+            .failed(W27, w27_proof([0x98; 32]), 0, pilot_now())
+            .await,
+    );
+    refused(
+        "a reversal of an ambiguous failure",
+        writer.failure_reversed(W27, 1, pilot_now()).await,
+    );
+    assert_eq!(w27_books(&mut writer).0, WithdrawalState::Ambiguous);
+    replays_alike(&w, writer).await;
+}
+
+#[tokio::test]
+async fn a_failure_spent_by_our_own_cancel_releases_the_hold_once() {
+    let w = world().await;
+    let mut writer = mainnet_writer(&w, W27_SENT_AT).await;
+    w27_cancel(&mut writer).await;
+    let (_, funds, _, owed) = w27_books(&mut writer);
+    let failure = writer
+        .failed(W27, w27_proof(txid32(W27_CANCEL_TXID)), 2_000, pilot_now())
+        .await
+        .expect("dead by our own cancel");
+    let released = Funds {
+        btc_available: funds.btc_available + 20_000,
+        ..funds
+    };
+    assert_eq!(
+        w27_books(&mut writer),
+        (WithdrawalState::Failed, released, 0, owed - 2_000),
+        "the hold returns once and the house pays the cancel's fee"
+    );
+    assert_eq!(
+        writer
+            .failed(W27, w27_proof(txid32(W27_CANCEL_TXID)), 2_000, pilot_now())
+            .await
+            .expect("a repeat"),
+        failure
+    );
+    assert_eq!(
+        w27_books(&mut writer),
+        (WithdrawalState::Failed, released, 0, owed - 2_000),
+        "a repeat returns nothing more"
+    );
+    replays_alike(&w, writer).await;
+}
+
+#[tokio::test]
+async fn an_ambiguous_withdrawal_fails_on_a_later_proof_that_relates() {
+    let w = world().await;
+    let mut writer = mainnet_writer(&w, W27_SENT_AT).await;
+    w27_cancel(&mut writer).await;
+    w27_ambiguous(&mut writer, w27_proof(STRANGER_SPEND), 0).await;
+    let (_, funds, _, owed) = w27_books(&mut writer);
+    writer
+        .failed(W27, w27_proof(txid32(W27_CANCEL_TXID)), 2_000, pilot_now())
+        .await
+        .expect("a proof that relates");
+    let released = Funds {
+        btc_available: funds.btc_available + 20_000,
+        ..funds
+    };
+    assert_eq!(
+        w27_books(&mut writer),
+        (WithdrawalState::Failed, released, 0, owed - 2_000),
+        "the hold returns once"
+    );
+    assert_eq!(writer.failure_occurrence(W27).expect("withdrawal"), Some(2));
+    replays_alike(&w, writer).await;
+}
+
+#[tokio::test]
+async fn an_ambiguous_withdrawal_needs_both_operators_to_resolve() {
+    let w = world().await;
+    let mut writer = mainnet_writer(&w, W27_SENT_AT).await;
+    w27_ambiguous(&mut writer, w27_proof(STRANGER_SPEND), 0).await;
+    let keys = operators();
+    for (name, signers) in [
+        ("one operator", &keys[..1]),
+        ("the other operator", &keys[1..]),
+    ] {
+        refused(
+            name,
+            w27_resolved(&mut writer, "not_paid", 1, signers, &"1".repeat(32)).await,
+        );
+    }
+    assert_eq!(w27_books(&mut writer).0, WithdrawalState::Ambiguous);
+    let (_, funds, _, owed) = w27_books(&mut writer);
+    w27_resolved(&mut writer, "not_paid", 1, &keys, &"2".repeat(32))
+        .await
+        .expect("both operators found that nothing paid");
+    assert_eq!(
+        w27_books(&mut writer),
+        (
+            WithdrawalState::Failed,
+            Funds {
+                btc_available: funds.btc_available + 20_000,
+                ..funds
+            },
+            0,
+            owed
+        ),
+        "the hold returns and no fee is booked"
+    );
+    refused(
+        "one custody report reversing the failure both operators made",
+        writer.failure_reversed(W27, 1, pilot_now()).await,
+    );
+    refused(
+        "a reopening of the operators' not_paid resolution",
+        writer.reopened(W27, 1, 1, pilot_now()).await,
+    );
+    replays_alike(&w, writer).await;
+}
+
+#[tokio::test]
+async fn an_ambiguous_withdrawal_resolved_paid_by_both_operators_completes() {
+    let w = world().await;
+    let mut writer = mainnet_writer(&w, W27_SENT_AT).await;
+    w27_ambiguous(&mut writer, w27_proof(STRANGER_SPEND), 0).await;
+    let (_, funds, _, owed) = w27_books(&mut writer);
+    w27_resolved(&mut writer, "paid", 1, &operators(), &"3".repeat(32))
+        .await
+        .expect("both operators found the send final");
+    assert_eq!(
+        w27_books(&mut writer),
+        (WithdrawalState::Completed, funds, 0, owed - 21_410),
+        "the hold leaves as paid and the house pays the send's fee"
+    );
+    replays_alike(&w, writer).await;
+}
+
+#[tokio::test]
+async fn an_ambiguous_report_with_a_fee_resolved_not_paid_books_its_fee_once_with_the_house_balance()
+ {
+    let w = world().await;
+    let mut writer = mainnet_writer(&w, W27_SENT_AT).await;
+    w27_ambiguous(&mut writer, w27_proof(txid32(W27_SEND_TXID)), 1_410).await;
+    let (_, funds, _, owed) = w27_books(&mut writer);
+    let count = writer.records().await.expect("records").len();
+    w27_resolved(&mut writer, "not_paid", 1, &operators(), &"4".repeat(32))
+        .await
+        .expect("both operators found that nothing paid");
+    let records = writer.records().await.expect("records");
+    let added = new_records(&records, count);
+    assert_eq!(
+        added.len(),
+        3,
+        "the resolution, the account's balance and the BTC house's: {added:?}"
+    );
+    assert_eq!(added[2].0, Some(ledger_id(Ledger::House, Asset::Btc)));
+    assert_eq!(
+        w27_books(&mut writer),
+        (
+            WithdrawalState::Failed,
+            Funds {
+                btc_available: funds.btc_available + 20_000,
+                ..funds
+            },
+            0,
+            owed - 1_410
+        ),
+        "the hold returns and the report's fee is booked once"
+    );
+    replays_alike(&w, writer).await;
+}

@@ -57,7 +57,7 @@ Encoding 3's enums stand, and:
 | --- | --- |
 | `reject` | encoding 3's sixteen, `frozen` (record format 2, section 2), and `price_range` and `value_too_large` (section 9; amended 2026-11-13: an account's answers keep a version-2 rejection, so encoding 4 must hold it) |
 | `disposition` | `credited`, `suspense`, `house`, `foreign`, `quarantined` |
-| `state` | `requested`, `cancelled`, `sending`, `in_flight`, `completed`, `failed` |
+| `state` | `requested`, `cancelled`, `sending`, `in_flight`, `completed`, `failed`, `ambiguous` (mainnet only, plan 1zo) |
 | `attempt_kind` | `send`, `bump`, `cancel` |
 | `result` | `broadcast`, `refused`, `unknown` |
 | `feed` | `deposits` |
@@ -191,7 +191,7 @@ In mainnet withdrawals append `newest_broadcast`, pairs [`attempt`, `result`] so
 exactly the newest result of each attempt with a broadcast. `broadcasts` retains all results in
 journal order: whether an attempt has *ever* broadcast is also needed when a rail is paused. Append
 `resolutions`, maps sorted by attempt then occurrence, with `attempt`, `occurrence`, `outcome`
-(text `paid` or `not_paid`), `block`, `network_fee`, `before` (text `sending` or `in_flight`),
+(text `paid` or `not_paid`), `block`, `network_fee`, `before` (text `sending`, `in_flight` or, mainnet only, `ambiguous`),
 `started_at` (`position`), `ended_at` (`position` or null), and `untouched` (bool, whether no later
 record naming this withdrawal has been journaled). A null end means the resolution is live. An
 ended resolution has `untouched` false. A paid resolution has a matching completion with the same
@@ -251,7 +251,7 @@ and these, and the encoder refuses a state that breaks one:
   paid-twice record names a `send` or `bump` attempt, with that attempt's `txid` and `network_fee`;
   each attempt's completion and paid-twice occurrences together are 1 to n, and the failures'
   occurrences 1 to n; exactly one completion is live in `completed` and none otherwise; exactly
-  one failure is live in `failed` and none otherwise; a live paid-twice record exists only in `completed`
+  one failure is live in `failed` or `ambiguous` and none otherwise; a live paid-twice record exists only in `completed`
   (a reopening resolves one in its own transaction), names no live completion's attempt, and no
   attempt has two; in a test journal the live failure's proof names exactly the `send` and `bump` attempts, rising,
   and a reversed failure's names those of its time (the first k of them, since a reversal returns
