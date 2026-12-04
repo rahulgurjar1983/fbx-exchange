@@ -37,7 +37,8 @@ impl Archiver {
     /// between renewals holds more than one of them.
     ///
     /// It also refuses, before anything is put, a database behind the archive (the bucket holds
-    /// a segment after the last defined one) and a journal that has archived nothing while the
+    /// a segment after the last defined one in its generation, and no recovery record has moved
+    /// the journal to a new generation since, which leaves those segments orphaned) and a journal that has archived nothing while the
     /// bucket holds another journal's segments (plan 1zp). A bucket that cannot be listed at
     /// start leaves the second check to the first archive step, so a start still serves into a
     /// records outage.
@@ -474,6 +475,14 @@ async fn refuse_a_database_behind(
 ) -> Result<(), IoError> {
     unit(db).await?;
     if let Some(next) = store.after(last).await? {
+        unit(db).await?;
+        if db
+            .tail()
+            .await?
+            .is_some_and(|tail| tail.position.generation() != last.generation())
+        {
+            return Ok(());
+        }
         return Err(IoError::chain_break(format!(
             "the bucket holds segment {next} after {last}, this database's last defined segment: \
              the database is behind the archive (restored from a backup?), and a start would \
