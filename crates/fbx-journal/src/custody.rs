@@ -12,6 +12,21 @@ use crate::record::hex;
 /// Mainnet rails allowed by the pilot.
 pub const MAINNET_RAILS: [&str; 3] = ["BTC/bitcoin", "ETH/ethereum", "USDT/ethereum"];
 
+/// The rail sets a rehearsal journal launches with: testnet4 and Sepolia, or the CI set of
+/// regtest and anvil (plan 1zr section 3).
+pub const REHEARSAL_RAILS: [[&str; 3]; 2] = [
+    [
+        "BTC/bitcoin-testnet4",
+        "ETH/ethereum-sepolia",
+        "USDT/ethereum-sepolia",
+    ],
+    [
+        "BTC/bitcoin-regtest",
+        "ETH/ethereum-anvil",
+        "USDT/ethereum-anvil",
+    ],
+];
+
 /// The pinned Ethereum mainnet Tether contract.
 pub const TETHER_CONTRACT: &str = "0xdac17f958d2ee523a2206206994597c13d831ec7";
 
@@ -414,6 +429,7 @@ pub struct Custody {
     operators: [OperatorKey; 2],
     limits: Limits,
     faucet: Option<Vec<Asset>>,
+    pilot_rules: bool,
 }
 
 impl Custody {
@@ -510,7 +526,47 @@ impl Custody {
             operators,
             limits: Limits::certification(),
             faucet: None,
+            pilot_rules: false,
         })
+    }
+
+    /// These terms as a rehearsal journal's: `pilot_rules` on a rehearsal rail set, with no
+    /// faucet (plan 1zr section 3).
+    ///
+    /// # Errors
+    ///
+    /// Fails unless the rails are exactly one of [`REHEARSAL_RAILS`] and the faucet pays nothing.
+    pub fn with_pilot_rules(self) -> Result<Self, JournalError> {
+        let ids: Vec<&str> = self.rails.iter().map(|r| r.id.as_str()).collect();
+        if !REHEARSAL_RAILS.iter().any(|set| ids == set) {
+            return Err(JournalError::new(
+                "pilot_rules launches only the rehearsal rail sets",
+                ids.join(","),
+            ));
+        }
+        if self.faucet.is_some() {
+            return Err(JournalError::new(
+                "a rehearsal launch carries no faucet",
+                "faucet_assets",
+            ));
+        }
+        Ok(Self {
+            pilot_rules: true,
+            ..self
+        })
+    }
+
+    /// Whether these are a rehearsal journal's terms (plan 1zr section 3).
+    #[must_use]
+    pub const fn is_rehearsal(&self) -> bool {
+        self.pilot_rules
+    }
+
+    /// Whether every pilot rule holds: a mainnet journal or a rehearsal journal (plan 1zr
+    /// section 2).
+    #[must_use]
+    pub fn is_pilot_rules(&self) -> bool {
+        self.pilot_rules || self.is_mainnet()
     }
 
     /// These terms with the faucet paying exactly `assets`, at record format 1's amounts: an

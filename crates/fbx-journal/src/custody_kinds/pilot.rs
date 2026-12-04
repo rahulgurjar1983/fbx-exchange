@@ -198,6 +198,8 @@ pub enum PilotEvent {
         /// The positive fence value.
         fence: u64,
     },
+    /// A record of plan 1zr in its pilot-rules form.
+    Zr(Box<super::zr::ZrEvent>),
     /// A house address signed by both operators.
     HouseAddress {
         /// The existing house address body.
@@ -224,6 +226,9 @@ const KINDS: &[&str] = &[
 
 impl PilotEvent {
     pub(super) fn parse(kind: &str, value: &Value) -> Option<Result<Self, JournalError>> {
+        if super::zr::ZrEvent::applies(kind, value) {
+            return Some(super::zr::ZrEvent::parse(kind, value).map(|e| Self::Zr(Box::new(e))));
+        }
         if KINDS.contains(&kind) {
             return Some(Self::new_kind(kind, value));
         }
@@ -441,6 +446,7 @@ impl PilotEvent {
                 PilotKind::RailClosing { .. } => "rail_closing",
                 PilotKind::FundingStop { .. } => "funding_stop",
             },
+            Self::Zr(event) => event.kind(),
             Self::Deposit { base, .. }
             | Self::Prepared { base, .. }
             | Self::HouseAddress { base, .. } => base.kind(),
@@ -459,6 +465,7 @@ impl PilotEvent {
                 | PilotKind::FundingStop { rail, .. },
             ) => vec![rail],
             Self::Kind(_) => Vec::new(),
+            Self::Zr(event) => event.rails(),
             Self::Deposit { base, .. }
             | Self::Prepared { base, .. }
             | Self::HouseAddress { base, .. } => base.rails(),
@@ -470,6 +477,7 @@ impl PilotEvent {
             Self::Kind(event) => Ok(serde_json::to_value(event)
                 .map_err(|e| JournalError::new("cannot encode pilot", e))?["body"]
                 .clone()),
+            Self::Zr(event) => Ok(event.body().clone()),
             Self::Deposit { base, origin } => {
                 let mut body = base.to_value()?;
                 body["origin"] = json!(origin);
@@ -501,7 +509,7 @@ impl PilotEvent {
                     PilotKind::AttemptAuthorized { .. } | PilotKind::AttemptResolved { .. }
                 );
                 if if user {
-                    account.is_none_or(|a| ledger_of(a).is_some())
+                    !super::zr::user_or_house(account)
                 } else {
                     account.is_some()
                 } {
@@ -510,9 +518,21 @@ impl PilotEvent {
                 Self::new_kind(self.kind(), &self.value()?)?;
                 Ok(())
             }
-            Self::Deposit { base, .. }
-            | Self::Prepared { base, .. }
-            | Self::HouseAddress { base, .. } => {
+            Self::Zr(event) => event.check(account),
+            Self::Prepared { base, .. } => {
+                if !super::zr::user_or_house(account) {
+                    return Err(JournalError::new("wrong pilot record account", self.kind()));
+                }
+                for rail in base.rails() {
+                    check_rail(rail)?;
+                }
+                base.check_fields()?;
+                base.check_amounts()?;
+                base.check_identity()?;
+                Self::amendment(self.kind(), &self.value()?)?;
+                Ok(())
+            }
+            Self::Deposit { base, .. } | Self::HouseAddress { base, .. } => {
                 base.check_account(account)?;
                 for rail in base.rails() {
                     check_rail(rail)?;

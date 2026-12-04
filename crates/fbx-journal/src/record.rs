@@ -317,6 +317,8 @@ struct Launch2Wire {
     limits: BTreeMap<String, LimitWire>,
     markets: BTreeMap<String, MarketWire>,
     operators: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pilot_rules: Option<bool>,
     rails: Vec<RailWire>,
     rule_version: u32,
 }
@@ -559,6 +561,7 @@ impl Body {
                     limits,
                     markets,
                     operators,
+                    pilot_rules: custody.is_rehearsal().then_some(true),
                     rails,
                     rule_version: *rule_version,
                 })
@@ -678,15 +681,26 @@ impl Body {
                 "launch",
             ));
         }
+        let custody = Custody::from_wire(
+            w.rails,
+            &w.operators,
+            &w.limits,
+            &w.markets,
+            w.faucet_assets.as_deref(),
+        )?;
+        let custody = match w.pilot_rules {
+            None => custody,
+            Some(true) => custody.with_pilot_rules()?,
+            Some(false) => {
+                return Err(JournalError::new(
+                    "pilot_rules is true when present",
+                    "launch",
+                ));
+            }
+        };
         Ok(Self::Launch {
             rule_version: w.rule_version,
-            custody: Some(Custody::from_wire(
-                w.rails,
-                &w.operators,
-                &w.limits,
-                &w.markets,
-                w.faucet_assets.as_deref(),
-            )?),
+            custody: Some(custody),
         })
     }
 

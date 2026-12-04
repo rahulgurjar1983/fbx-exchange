@@ -649,6 +649,9 @@ fn hex(bytes: &[u8]) -> String {
     })
 }
 
+/// Why the writer refuses a plan 1zr record before the slice that books it.
+pub(crate) const ZR_LATER: &str = "a plan 1zr record waits for that plan's later slices";
+
 /// The base preparation and fence of a mainnet `withdrawal_prepared` event.
 fn mainnet_preparation(event: &CustodyEvent) -> Result<(&CustodyEvent, u64), WriterError> {
     let CustodyEvent::Pilot(pilot) = event else {
@@ -1030,6 +1033,11 @@ fn check_pilot_caps(limits: &Limits, exact: bool) -> Result<(), WriterError> {
 }
 
 pub(crate) fn check_pilot_launch(terms: &Custody, launch: bool) -> Result<(), WriterError> {
+    if terms.is_rehearsal() {
+        return Err(WriterError::refused(
+            "a rehearsal journal waits for plan 1zr's later slices",
+        ));
+    }
     if terms.is_mainnet() {
         if !launch {
             return Err(WriterError::refused(
@@ -1627,6 +1635,7 @@ impl Ledgers {
         };
         self.inventory_tick(time);
         match pilot.as_ref() {
+            PilotEvent::Zr(_) => Err(WriterError::refused(ZR_LATER)),
             PilotEvent::Kind(PilotKind::AttemptAuthorized {
                 id,
                 attempt,
@@ -2869,7 +2878,8 @@ impl Ledgers {
                 fbx_journal::PilotEvent::Prepared { base, .. } => base.as_ref(),
                 fbx_journal::PilotEvent::Kind(_)
                 | fbx_journal::PilotEvent::Deposit { .. }
-                | fbx_journal::PilotEvent::HouseAddress { .. } => {
+                | fbx_journal::PilotEvent::HouseAddress { .. }
+                | fbx_journal::PilotEvent::Zr(_) => {
                     return Err(WriterError::unexpected("not a withdrawal_prepared"));
                 }
             },

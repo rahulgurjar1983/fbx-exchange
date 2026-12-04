@@ -1,6 +1,8 @@
 mod pilot;
+mod zr;
 
 pub use pilot::{InputsOrNonce, Outpoint, PilotBlock, PilotEvent, PilotKind, PilotSignature};
+pub use zr::{GAS_FLOOR, INDEX_TOP, ZrEvent};
 
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use fbx_core::AccountId;
@@ -1228,7 +1230,10 @@ impl CustodyEvent {
             | Self::DepositCredited { .. }
             | Self::SuspenseCredited { .. }
             | Self::WithdrawalRequested { .. }
-            | Self::WithdrawalCancelled { .. }
+            | Self::KeyCreated { .. }
+            | Self::KeyScopesChanged { .. }
+            | Self::KeyRevoked { .. } => account.is_some_and(|a| ledger_of(a).is_none()),
+            Self::WithdrawalCancelled { .. }
             | Self::WithdrawalPrepared { .. }
             | Self::WithdrawalSent { .. }
             | Self::WithdrawalBroadcast { .. }
@@ -1237,10 +1242,7 @@ impl CustodyEvent {
             | Self::WithdrawalPaidTwice { .. }
             | Self::WithdrawalPaidTwiceReversed { .. }
             | Self::WithdrawalFailed { .. }
-            | Self::WithdrawalFailureReversed { .. }
-            | Self::KeyCreated { .. }
-            | Self::KeyScopesChanged { .. }
-            | Self::KeyRevoked { .. } => account.is_some_and(|a| ledger_of(a).is_none()),
+            | Self::WithdrawalFailureReversed { .. } => zr::user_or_house(account),
         };
         if wanted {
             Ok(())
