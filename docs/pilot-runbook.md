@@ -803,7 +803,7 @@ Two people (or a person and an agent) take part: the **operator**, who runs the 
 | --- | --- | --- | --- | --- |
 | The host is gone, its disk unreadable, or the instance terminated | D1 host or disk lost | stop or terminate, revoke sessions | R2-R10 onto a new host | no |
 | The host answers but PostgreSQL will not start, or its data fails its checks | D2 database corrupted, host alive | stop the host, revoke sessions; keep its volume, never restart its stack | R2-R10 onto a new host, never in place | no |
-| us-east-1 is down for hours, the primary bucket unreadable | D3 region lost | revoke sessions (instances unreachable) | R2-R10 in us-west-2, the journal from the backup bucket's verified run, then `restore new-generation` (not built yet: plan 1zp section 3.7) | yes |
+| us-east-1 is down for hours, the primary bucket unreadable | D3 region lost | revoke sessions (instances unreachable) | **not covered by this procedure** (issue #324): see "Not yet true" | yes |
 
 Record the time you decided (`T_d`, UTC) and the disaster in the evidence file
 `recovery-<date>.txt`; write every command's output there.
@@ -965,6 +965,17 @@ terminated.
   journaled and reconciled at start.
 - A certification journal's archive expires after 2 days (until the operator change below), so
   only the database backup can restore it; it cannot be rebuilt from the archive alone.
+
+### Not yet true
+
+- **Region loss (D3) is outside this procedure** (issue #324). A client's success waits only for
+  the primary region's bucket, so losing us-east-1 loses every record after the backup bucket's
+  last verified contiguous segment, acknowledged orders included: normally seconds, 99.9% within
+  15 minutes under Replication Time Control, unbounded during a replication outage.
+  `restore new-generation` and its two signed approvals are not built.
+- Nothing on the pilot host runs the database backups, the freshness metric or the sealing yet
+  (issue #325).
+- The `fbx-postgres` image is not in the pilot's registry or rollout (issue #326).
 
 ### Operator changes still to apply (not done here)
 

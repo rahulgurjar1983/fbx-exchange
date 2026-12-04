@@ -406,3 +406,12 @@ the newest seal across hosts (fixed: name the old host's seal); P2 R8 counts, no
 (open); P2 the harness checked acknowledged orders by position and account only (the witness
 checks the order id: the archive record at each acknowledged position is `order_accepted`);
 P3 RTO excludes provisioning and AWS (stated above).
+
+## 6. Outside this gate (coordinator ruling, 2026-12-04)
+
+- **Region loss (D3)**, issue #324: `restore new-generation`, two signed approvals by distinct
+  operator keys (the scheme of PR #322), and its rehearsal. Loss bound: everything after the
+  backup bucket's last verified contiguous segment, acknowledged orders included; normally
+  seconds, 99.9% within 15 minutes under RTC, unbounded while replication is down.
+- Host backup, metric and sealing timers: issue #325.
+- The `fbx-postgres` image in the pilot's registry and rollout: issue #326.
