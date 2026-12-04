@@ -817,16 +817,20 @@ aws ec2 stop-instances --region us-east-1 --instance-ids <old instance>
 aws ec2 describe-iam-instance-profile-associations --region us-east-1 --filters Name=instance-id,Values=<old instance> --query 'IamInstanceProfileAssociations[].AssociationId' --output text
 aws ec2 disassociate-iam-instance-profile --region us-east-1 --association-id <id>
 FENCE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+OLD="arn:aws:ec2:us-east-1:688090942172:instance/<old instance>"
 for role in fbx-pilot-cert-writer fbx-pilot-writer; do
   aws iam put-role-policy --role-name "$role" --policy-name recovery-fence --policy-document \
-    '{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"*","Resource":"*","Condition":{"DateLessThan":{"aws:TokenIssueTime":"'"$FENCE"'"}}}]}'
+    '{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"*","Resource":"*","Condition":{"DateLessThan":{"aws:TokenIssueTime":"'"$FENCE"'"}}},{"Effect":"Deny","Action":"*","Resource":"*","Condition":{"StringEquals":{"ec2:SourceInstanceARN":"'"$OLD"'"}}}]}'
 done
+aws ec2 wait instance-stopped --region us-east-1 --instance-ids <old instance>
 ```
 
-Expected: the instance `stopping` or `stopped`; no association left; both `put-role-policy`
-calls silent. **Stop if any call fails.** Instance credentials live up to 6 hours, so the session
-revocation is the fence, not the stop. (Rig equivalent: the records MinIO user's secret is
-rotated.)
+Expected: the instance `stopped`; no association left; both `put-role-policy` calls silent.
+**Stop if any call fails, or the instance does not reach `stopped` (D1, D2).** Instance
+credentials live up to 6 hours, so the session revocation is the fence, not the stop; the second
+statement also refuses fresh credentials the old instance might still obtain (D3, where it cannot
+be stopped). Never remove `recovery-fence` while the old instance exists. (Rig equivalent: the
+records MinIO user's secret is rotated.)
 
 **R2. Read the archive's head, after the fence.** On the operator's machine or the new host:
 
@@ -847,8 +851,12 @@ shows no `fbx_postgres`. **Stop if it exists.**
 the owner (it is never kept on a host):
 
 ```bash
-sudo -u fbx deploy/recovery/unseal-secrets.sh fbx-pilot-database-backup-688090942172-us-west-2-an newest <identity file> /opt/fbx/state/secrets
+aws s3api list-objects-v2 --bucket fbx-pilot-database-backup-688090942172-us-west-2-an --prefix "secrets/<old host name>-" --query 'sort_by(Contents,&LastModified)[-1].Key' --output text
+sudo -u fbx deploy/recovery/unseal-secrets.sh fbx-pilot-database-backup-688090942172-us-west-2-an <that key> <identity file> /opt/fbx/state/secrets
 ```
+
+Name the old host's newest sealed file, never `newest` across hosts: after a key rotation or an
+earlier recovery, another host's seal can hold another wrapping key.
 
 Expected: `unsealed secrets/<host>-<time>.tar.age into /opt/fbx/state/secrets: <n> files`, and
 `master_key`, `kratos.env`, `pgbackrest.env` among them. Then shred the identity file copy.
