@@ -1,0 +1,447 @@
+# Plan 1zo: manual signing and the owner's flow caps (an amendment to spec 1m)
+
+Status: plan, 2026-12-04. Class A (money, custody, lease, record format). It amends spec 1m (the
+mainnet pilot, approved 2026-11-13) and, through it, spec 1c (record format 2) and spec 1o (the
+internal API). Spec 1m is edited in the same change so the two agree. Nothing here is built.
+Facts about code are measured on fbx-exchange `origin/main` 9c1181b4 and fbx-custody `origin/main`
+7febc6b. The real-money plan this serves is the design review's `real-money-pilot/plan.md`
+(sections 1, 3 gate G1, 4 "Variant M", 5 decisions 2 and 5).
+
+## 1. Decisions recorded (owner, 2026-12-04)
+
+These are settled. This plan only makes them precise.
+
+1. **Scope O only:** the owner's own money. **Variant M:** the pilot's custody keys are on his
+   hardware wallet; a manual adapter is the custody client of the existing listener. No spending
+   key is on any server.
+2. **Flow caps.** In: 100 USDT and 180,000 sat per account per UTC day. Out: 1,000 USDT and
+   1,800,000 sat per account per UTC day, and the same for the whole venue per UTC day. The BTC
+   figures are fixed in satoshis; both operator keys reset them when BTC moves more than 20%.
+3. **Holdings stop** US$100 for the first 14 days; then US$500, but only after one full withdrawal
+   and the return of the whole balance. A **lifetime funding budget** of US$300 for the first phase.
+   Never refill after an unexplained difference. The venue's `net` is 50 USDT and 90,000 sat while
+   the stop is US$100.
+4. **The operator market-maker bot** may trade the owner's real money as the ordinary `maker` seat:
+   at most 25 USDT and 45,000 sat funded, and a 10 USDT daily loss stop.
+
+## 2. Part A: manual signing
+
+### 2.1 What spec 1m says today, and the code behind it
+
+- The custody lease is 30 seconds: `CUSTODY_LEASE` (`crates/fbx-budget/src/lib.rs:427`).
+- A renewal by the same holder keeps the token; a new holder raises it by one. The service grants
+  with `grant = persisted != Some(holder)` (`crates/fbx-api/src/service.rs:390`), and the database
+  adds one to the token only on a grant (`crates/fbx-io/migrations/V15__custody_lease.sql:19-24`).
+- Every fenced call checks holder, token and the monotonic expiry first (`check_custody`,
+  `crates/fbx-api/src/service.rs:411-420`; called by `custody_prepared` at `:660` and by
+  `custody_authorize` at `:690`). The record's `fence` is the call's token (`:661-665`, `:691`).
+- The writer refuses an `attempt_authorized` or a `withdrawal_prepared` whose fence is below the
+  highest journaled (`crates/fbx-server/src/ledgers.rs:1550-1556`, `:2573-2578`, `:2729`). A
+  preparation must name the newest authorization (`:2743-2748`), go to an active owner wallet unless
+  it is a cancel (`:2757-2761`), and carry exactly the authorized terms (`:2762-2766`).
+- A later holder may prepare an attempt an earlier holder authorized (spec 1o, done-when 35).
+- **The time bound that does not fit a person.** The custody service starts `sign` only with at
+  least 10 seconds of lease left (`SIGN_LEFT`, fbx-custody `crates/fbx-custody-service/src/pass.rs:32`,
+  checked at `:1764`) and abandons a signature after 5 seconds (`SIGN_BOUND`, `:35`, used at
+  `:1766`). The wallet is unlocked for one call of at most 5 seconds (`UNLOCK_SECONDS`,
+  `crates/fbx-custody-node/src/lib.rs:52-54`). A person reading a hardware wallet's screen takes
+  longer than 5 seconds.
+
+### 2.2 What stays exactly as it is
+
+Each item below holds for the manual adapter as it does for the custody service. None is relaxed.
+
+1. **The writer's fence** at `attempt_authorized` and `withdrawal_prepared`, and the lease check at
+   every fenced call (2.1). This is still the guarantee that only the current holder reaches the
+   journal.
+2. **Authorization before signing,** and a preparation whose bytes differ from its authorization is
+   refused (spec 1m section 2, "The signing boundary").
+3. **The backup gates:** the device is asked to sign only once the `attempt_authorized` record is
+   inside the verified run, and bytes are broadcast only once their `withdrawal_prepared` is inside
+   it; a verified position older than 5 minutes stops both (spec 1m section 5).
+4. **The owner inventory** at the request, the authorization and the preparation.
+5. **No `withdrawal_cancelled` once any attempt is authorized** (spec 1c, "Withdrawals"), so the
+   hold stays until the chain proves how the withdrawal ended.
+6. **Every later attempt conflicts** with each earlier one that could still be mined: it shares an
+   outpoint on Bitcoin, or takes the live nonce on Ethereum (spec 1c, "Authorization";
+   `ledgers.rs:1530-1548`). So at most one attempt of a withdrawal is ever mined.
+7. **The lease length** (30 seconds), **the fee cap before signing**, and **broadcast only of
+   journaled bytes**.
+8. **The custody service's rules.** `SIGN_LEFT` and `SIGN_BOUND` stay for the automated service.
+   This plan adds a second kind of signer; it does not change the first.
+
+### 2.3 What is replaced, and by what
+
+**Replaced, for the manual adapter only:** "the service signs only with at least 10 of the lease's
+30 seconds left, and abandons a signing call after 5 seconds."
+
+The old bound did two jobs. It kept a slow signature from reaching the journal after a new holder
+had started, and it kept the hot wallet unlocked for at most 5 seconds. In Variant M there is no hot
+wallet, so the second job is gone. The first job is done by four mechanisms instead of a clock:
+
+1. **Continuous lease.** The adapter is one long-running process with a fresh random holder id
+   (a version 4 UUID) made at each start and never stored. It renews the lease every 10 seconds,
+   a third of the lease. It holds the lease from the `authorize` call through the `prepared` call,
+   and the owner's time at the device does not count against anything.
+2. **Discard on any lease change.** If a renewal is refused, fails, or answers a token other than
+   the one it holds, the adapter has lost the lease. It throws away every signature it holds that is
+   not yet journaled, never posts or broadcasts one, and exits. Its next start is a new holder: a
+   grant, so the token rises (V15:19-24). The writer's fence then refuses anything the old process
+   might still send (2.2 item 1).
+3. **No copy of a signature outside the adapter and the journal.** The device returns signed bytes
+   to the adapter's memory only. The adapter writes them nowhere but the `prepared` call. The
+   signing tools are ones that sign without broadcasting (section 5). So a crash loses the
+   signature with the process.
+4. **A maximum age for an unprepared attempt,** checked by the writer and by replay (2.4). After it,
+   no signature of that attempt can ever enter the journal, and the only way on is a cancel.
+
+**What now bounds the risk.** A signature that exists but was never journaled can pay only the
+withdrawal's own `amount`, only to an address that was an active owner wallet at its authorization,
+only from inputs (or a nonce) that every later attempt conflicts with. The hold stays meanwhile. So a
+stray signature can move the owner's money only to his own wallet, and at most once. The loss bound
+is still the holdings, as in spec 1m section 6. What the age bounds is how long a withdrawal can sit
+stuck: 60 minutes, then the writer forces the cancel path (2.4).
+
+### 2.4 An authorized attempt that was never prepared
+
+**The age.** For an authorized `send` or `bump` with no `withdrawal_prepared`, its age at a record
+is that record's `time` minus the `time` of its `attempt_authorized` record. Both are the writer's
+trusted clock (spec 1m section 2, "Trusted time"), so replay computes the same age.
+**`UNPREPARED_MAX` is 60 minutes.**
+
+**New writer and replay rules,** in a mainnet journal:
+
+- **R1.** A `withdrawal_prepared` of a `send` or `bump` is refused when its age is more than 60
+  minutes. A `cancel` has no age limit: it pays only the house.
+- **R2.** While a withdrawal has an expired attempt (R1), an `attempt_authorized` for it other than
+  a `cancel` is refused.
+- **R3.** While any withdrawal on a rail has an expired attempt, a `withdrawal_requested` on that
+  rail is refused with reason `limit`. This makes the owner clear it before anything else moves.
+
+An attempt that R1 expired is still **live** (spec 1c, "Live and dead attempts"). It stays live
+until the withdrawal ends.
+
+**After a crash inside the 60 minutes.** The new adapter process may resume: it asks the device to
+sign the same journaled terms and prepares them under its own, higher token. Spec 1o already allows
+this (done-when 35). A second signature of the same terms spends the same inputs or nonce, so only
+one can be mined.
+
+**What the operator must do once an attempt has expired.** The monitor pages at 30 minutes and again
+at 60.
+
+1. Authorize a `cancel` over the expired attempt's inputs. On `BTC/bitcoin` it spends at least one of
+   its outpoints, and in practice all of them, to the house. On Ethereum it is a zero-value self-send
+   from the house at the same nonce. Spec 1c already takes a cancel from `requested` over an
+   attempt never prepared.
+2. Sign it on the device, prepare it, and broadcast it under the backup gates.
+3. Wait for finality (6 confirmations; the agreed finalized cut on Ethereum).
+4. Both operators end the withdrawal with `withdrawal_failed`, whose `proof` names the cancel as the
+   final spender (spec 1c, "Failure"). The hold returns and R3 lifts.
+
+**Left over, accepted.** If a copy of the expired signature leaked (only possible by breaking
+section 2.3 item 3) and is mined before the cancel, the money reached the owner's own wallet with
+no record. Reconciliation shows the shortage and pauses the rail (spec 1m section 5). Both operators
+then close the books by hand with `house_adjusted`, as spec 1c already does for its other
+"left to hands" cases. The loss is bounded by one withdrawal's `amount`, and that money is in the
+owner's own wallet.
+
+**Snapshot.** Encoding 4's `pilot.authorizations` entries gain `time` (the authorization record's
+time), so a restore computes the age as replay does. This is a step-0 format change (slice 0).
+
+## 3. Part B: the caps
+
+### 3.1 Can today's keys express each number?
+
+Today each asset's `limits` has exactly four keys: `ceiling`, `day`, `exchange_day`, `net`
+(spec 1c section 2; `AssetLimits`, `crates/fbx-journal/src/custody.rs:129-140`). In a mainnet
+journal the writer pins `day`, `exchange_day` and `net` to at most 50,000 sat and 50,000,000
+micro-USDT, and requires those exact values at launch (`check_pilot_caps`,
+`crates/fbx-server/src/ledgers.rs:986-997`; launch at `:1007`; `limits_changed` at `:2031`).
+The line checker pins the same numbers (`check/journal_lines.py:103`, `:543-544`).
+
+| Cap | Value | Key today? | Change needed |
+| --- | --- | --- | --- |
+| In, per account per UTC day | 100 USDT; 180,000 sat | **No key.** `net` is venue-wide and net of withdrawals (spec 1c section 3, "Net deposits") | **New key `deposit_day`** (3.2) |
+| Out, per account per UTC day | 1,000 USDT; 1,800,000 sat | `day` (`ledgers.rs:2461-2468`) | New pilot values (3.3) |
+| Out, venue per UTC day | 1,000 USDT; 1,800,000 sat | `exchange_day` (`ledgers.rs:2469-2475`) | New pilot values (3.3) |
+| Venue net deposits while the stop is US$100 | 50 USDT; 90,000 sat | `net` (`ledgers.rs:2087-2096`) | New pilot values: 90,000 sat is above today's maximum |
+| Holdings stop US$100, then US$500 | US$ | **No key and none possible:** it is in dollars across assets, priced by the monitor | Monitor code plus a procedure (3.5) |
+| Lifetime funding budget US$300 | US$ | **No key and none possible**, for the same reason | Procedure (3.6) |
+| Bot funding 25 USDT and 45,000 sat; loss stop 10 USDT | | **No key:** the journal does not know which deposit is the bot's | Bot code and a procedure (3.7) |
+
+### 3.2 The new key `deposit_day`
+
+**Meaning.** The most one account may have credited in an asset per UTC day: the sum of the amounts
+of its `deposit_credited` records and of the `suspense_credited` records crediting it, by the UTC
+day of each record's `time` (`utc_day`, `ledgers.rs:812-815`).
+
+**Where it exists.** Only in a mainnet journal, like spec 1m's ten pilot kinds (spec 1c, "Kinds and
+signatures"). In a mainnet journal's `launch` and every `limits_changed`, each asset's object has
+exactly five keys: `ceiling`, `day`, `deposit_day`, `exchange_day`, `net`. In a test journal it
+keeps exactly four, and `deposit_day` is refused there. So every format-2 test journal, the
+certification journal and `record_lines_format2.json` stay byte for byte as they are.
+
+**Encoding.** An amount (spec 1c section 4's decimal grammar), or `null`. In canonical JSON like
+the rest of the line: keys sorted, so `deposit_day` sits between `day` and `exchange_day`. For `BTC`
+and `USDT` it is never `null` in a mainnet journal and at most the ceiling. For `ETH` and `TRX` it
+is `null`. It is signed as part of `limits` in `limits_changed`, so the operators' signatures cover
+it without a new tag.
+
+**Enforcement point: the disposition.** The classification of spec 1c ("Origin") gains one step.
+For the rail's own token to an account's deposit address on the rail, in this order:
+
+1. `below_minimum` under the minimum;
+2. else `unknown_origin` when the origin is not inventory;
+3. else `over_limit` when N plus the amount would pass `net`;
+4. **else `over_limit` when the account's credits of the asset for the record's UTC day plus the
+   amount would pass `deposit_day`** (new);
+5. else `rail_stopped` when the rail is paused or closing;
+6. else `deposit_credited`.
+
+An over-cap deposit goes to suspense as `over_limit`, per the 2026-11-12 decision ("over-limit
+deposit to suspense"). No new suspense reason is needed: `over_limit` already means "a limit had no
+room", and it is credited out by the same rule. The writer's place is `transfer_kind`
+(`ledgers.rs:4005`, the account branch at `:4046-4061`), called from `classify` (`:4079`), which already has the record's `time`.
+
+**Credit out.** `suspense_credited` of an `over_limit` or `rail_stopped` entry is refused when it
+would pass `net` (today, `ledgers.rs:2285-2289`) **or** the receiving account's `deposit_day` for the
+UTC day of the `suspense_credited` record (new). The credit counts toward that day. An entry larger
+than `deposit_day` itself can never be credited and waits for spec 3e, as an entry larger than `net`
+already does (spec 1m section 9).
+
+**UTC-day rollover.** The writer keeps, per (account, asset), the pair (day, sum) of the newest
+credit, as `daily` does for withdrawals (`same_day`, `ledgers.rs:807-810`). A credit on a later day
+starts at 0. A record's `time` never goes backwards (the service stamps each step no earlier than the
+one before, `crates/fbx-api/src/service.rs:280`), so days only move forward. Nothing ever lowers a
+day's sum: a `deposit_removed` of a credit (a reorganisation) does not give room back, as a cancelled
+withdrawal does not for `day` (spec 1c section 2, "cancelled ones included"). That errs toward less
+room.
+
+**Limits in force.** The value at each record is the last `limits_changed` before it, else the
+launch's (spec 1c, "`limits_changed`"). A lowered `deposit_day` does not undo credits already
+journaled.
+
+**Replay.** Replay keeps the same (day, sum) pairs from the records and re-decides step 4 at the
+disposition's position, against the limits in force there. A `deposit_credited` that step 4 would
+have sent to `over_limit` is refused; an `over_limit` entry is refused when neither `net` (step 3)
+nor `deposit_day` (step 4) lacked room at its position.
+
+**Snapshot.** Encoding 4's `pilot` map (mainnet state, `crates/fbx-server/src/encoding4.rs:1624-1667`)
+gains two fields, in this order after `highest_fence`: `deposit_day` (pairs [`asset`, `amount`] for
+`BTC` and `USDT`: the values in force) and `deposit_daily` (pairs [`account`, `asset`, map `day`
+(uint), `amount`]: the sum for the UTC day of the account's newest credit of the asset; no entry
+before its first credit). The top-level `limits` stays four members wide, so test-journal snapshots
+do not change. A restore checks both against replay, as it does `daily` (spec 1c section 6).
+
+**Line checker and vectors.** `check/journal_lines.py` gains: the five-key mainnet `limits` grammar
+and the four-key test grammar with `deposit_day` refused; step 4 of the classification; the credit
+out rule; the (day, sum) state, record by record; and the new pilot maxima (3.3). The mainnet vectors
+(`crates/fbx-journal/tests/record_lines_mainnet.json`) gain a journal in which: the launch carries
+the 2026-12-04 values; one account takes two USDT credits in one UTC day that reach `deposit_day`
+exactly while `net` has room; a third that day is `over_limit`; it is credited out the next UTC day;
+and a `limits_changed` lowers then restores BTC's `deposit_day` (a BTC reset).
+
+### 3.3 The pilot's values and maxima
+
+All amounts are base units: satoshis and micro-USDT. **Launch** values are required exactly at a
+mainnet launch. A `limits_changed` may set any value from 0 (0 stops that flow; for `deposit_day` an
+over-cap deposit goes to suspense) up to the **maximum**, never `null`. This replaces the
+50,000 / 50,000,000 pins of spec 1m section 1.
+
+| Key | BTC launch | BTC maximum | USDT launch | USDT maximum |
+| --- | --- | --- | --- | --- |
+| `deposit_day` | 180,000 | 270,000 | 100,000,000 | 100,000,000 |
+| `day` | 1,800,000 | 2,700,000 | 1,000,000,000 | 1,000,000,000 |
+| `exchange_day` | 1,800,000 | 2,700,000 | 1,000,000,000 | 1,000,000,000 |
+| `net` | 90,000 | 450,000 | 50,000,000 | 250,000,000 |
+
+**Why the BTC maxima are 1.5 times the launch values** for the flow keys: decision 2 resets BTC
+figures when BTC moves more than 20%. A fall needs more satoshis for the same dollars. 1.5 times
+covers BTC down to about US$35,364 (US$53,046 ÷ 1.5, the plan's 2026-12-03 price). Below that, a
+further reset needs another amendment. **`net` has no such headroom:** it is the journal's backstop
+for the holdings stop, and a BTC fall only makes it tighter in dollars. Its maxima are the phase-2
+values (3.5), which the owner has not yet set; 250 USDT and 450,000 sat (about US$489) are this
+plan's recommendation (open question 1).
+
+**The BTC reset (procedure).** The writer cannot see a dollar price it could replay, so the "more
+than 20%" condition is a procedure: both operators sign the reset only when two public sources (the
+two spec 1m section 3 uses) show BTC more than 20% from the price of the last reset. The new BTC
+value is the USDT value × 10^8 ÷ price, rounded down to a multiple of 10,000 sat, and at most the
+maximum. The signed `limits_changed` is the record of it.
+
+**Which cap binds.** While `net` is 50 USDT and 90,000 sat (about US$98), `net` binds before any
+flow cap. The 100 a day in and 1,000 a day out matter only once `net` is raised.
+
+### 3.4 What is not capped by any key
+
+- **`house_funded`** (the owner paying the house's fees) is no deposit to an account, so neither
+  `deposit_day` nor `net` counts it (spec 1c, "Net deposits"). It is bounded only by the holdings
+  stop and by the runbook (about 20,000 sat of fee float, plan section 2a).
+- **Suspense** (`unknown_origin`, `over_limit`, and the rest) counts in holdings but not in N.
+- **A deposit already shown** can still arrive during a funding stop (spec 1m section 3).
+
+So the holdings stop, not any flow key, is the real bound, as spec 1m says.
+
+### 3.5 The holdings stop: code, with a procedure for the phase change
+
+**Code.** In Variant M the unattended monitor prices all holdings each minute and posts
+`funding_stop` (spec 1m section 3), as the custody service would. Its threshold is a constant with
+two allowed values, US$100 and US$500 (resume under US$90 and US$450). It starts at US$100.
+Replay cannot check the dollar figure (spec 1c, "What replay cannot check").
+
+**Procedure for US$500.** Phase 2 starts only when all of these hold, and the owner signs the
+checklist that names their evidence:
+
+1. at least 14 days since the first `deposit_credited`;
+2. one full withdrawal and return: every seat withdrew its whole balance to the owner's inventory,
+   every reconciliation after it showed no difference, and the owner sent it back;
+3. no unexplained reconciliation difference or page in those 14 days.
+
+**Who checks.** An agent that did not run the pilot reads the journal (record positions for 1 to 3)
+and writes the evidence. The owner signs. Then both operators sign a `limits_changed` raising `net`
+(at most 3.3's maxima), and the monitor's threshold is switched to US$500 in the same change. The
+order is fixed: the `limits_changed` second, so `net` is never above the stop.
+
+### 3.6 The lifetime funding budget: a procedure, plainly
+
+The US$300 budget is not enforced by code: no key can sum two assets in dollars, and no part of
+our system can stop the owner from sending. It is a **procedure**:
+
+- **The record:** a read-only report, run daily by the monitor's host, lists every disposition whose
+  origin is an owner wallet (`deposit_credited`, `deposit_suspense` with an inventory origin) and
+  every `house_funded`, each priced at its day's price by spec 1m section 3's rule, with a running
+  total against US$300.
+- **Who checks:** the owner reads it before every transfer he sends. At 80% it pages. Above 100% the
+  owner sends nothing more, and the operators lower `deposit_day` to 0 by `limits_changed`, so that
+  anything further goes to suspense.
+- **Never refill after an unexplained difference:** any non-zero reconciliation pauses the rail
+  (spec 1m section 5). The runbook adds: no transfer in until the difference is explained in
+  writing and the rail resumed by both keys.
+
+### 3.7 The bot's limits: bot code and a procedure
+
+The `maker` seat is an ordinary enrolled account with a trade-only key (spec 1k). The journal does
+not limit it more than any seat. The limits are the bot's own (plan 1zl, policy v2):
+
+- **Funding (procedure, then code):** the owner funds the `maker` seat with at most 25 USDT and
+  45,000 sat. The bot refuses to start, and stops, when its account's total balance passes those
+  amounts (bot code, plan 1zl).
+- **Daily loss stop (code):** the bot cancels all and stops when its marked loss for the UTC day
+  passes 10 USDT, and keeps that across restarts (plan section 2b).
+- **Who checks:** the owner at funding; the bot's own test suite in plan 1zl.
+
+## 4. Slices, in order
+
+Each slice is plan → failing tests (their own commit) → code. Each test below fails on today's main
+for the reason given. Days are agent-days, Codex rounds included (class A caps at four).
+
+### Slice 0: the format gate (Python only; fbx-exchange `check/` and vectors), 3 days
+
+Tests, in `check/journal_lines_selftest.py` and the mainnet vectors:
+- `mainnet_launch_takes_the_2026_12_04_caps` (fails: `PILOT_CAPS` pins 50,000, `journal_lines.py:103`).
+- `mainnet_limits_without_deposit_day_are_refused` and `test_journal_limits_with_deposit_day_are_refused`.
+- `a_third_credit_past_deposit_day_is_over_limit_while_net_has_room`.
+- `an_over_limit_entry_is_credited_out_on_the_next_utc_day`.
+- `a_removed_credit_gives_no_deposit_day_room_back`.
+- `an_unprepared_send_older_than_an_hour_is_never_prepared` (R1), `only_a_cancel_follows_an_expired_send` (R2),
+  `a_request_on_a_rail_with_an_expired_attempt_is_refused` (R3), `a_late_cancel_is_taken`.
+- The encoding-4 oracle: `pilot` with `deposit_day`, `deposit_daily` and authorization `time`.
+
+Wrong builds to try (each must turn a test red): count removals as giving room back; use the day of
+arrival, not the record's `time`; apply step 4 before `unknown_origin`; let a `suspense_credited`
+skip `deposit_day`; measure the age from the `withdrawal_prepared`'s parent instead of the
+authorization's `time`; apply R1 to a cancel; keep the 50,000 maxima.
+
+### Slice 1: the writer's caps (fbx-journal, fbx-server, fbx-api), 3 days
+
+`AssetLimits` gains `deposit_day` (mainnet only), the wire parser (`internal_protocol.rs:707-748`)
+takes it, `check_pilot_caps` uses 3.3's table, `transfer_kind` and `credit_out_check` (`ledgers.rs:2239`) add step 4,
+the state and encoding 4 carry it, and replay agrees with slice 0.
+
+Tests: `a_mainnet_launch_with_the_new_caps_is_taken_and_one_above_is_refused`;
+`a_second_usdt_credit_past_100_in_a_utc_day_goes_to_over_limit`;
+`the_day_rolls_over_at_utc_midnight_by_record_time`;
+`a_limits_changed_above_the_maximum_is_refused`; `a_btc_reset_lowers_and_restores_deposit_day`;
+`a_snapshot_restore_keeps_deposit_daily`. They fail today because no `deposit_day` exists and
+`check_pilot_caps` refuses anything above 50,000 (`ledgers.rs:986-997`). The tests that pin 50,000
+today (`ledgers.rs:4684-4706`, `crates/fbx-api/tests/launch_terms/mod.rs:80-83`) are replaced in the
+tests commit by these, because this plan changes the rule they test; that is a spec change, not a
+test edited to pass.
+
+Wrong builds: the same as slice 0, against Rust.
+
+### Slice 2: the unprepared age (fbx-server), 2 days
+
+R1 to R3 in `prepare_event_check` (`ledgers.rs:2718`), the authorization check (`authorize`, `:1472-1560`) and
+`request_check` (`:2418`); the authorization's `time` in state and encoding 4.
+
+Tests: `a_preparation_61_minutes_after_its_authorization_is_refused`;
+`a_preparation_59_minutes_after_is_taken_under_a_new_holders_token`;
+`after_expiry_only_a_cancel_is_authorized`;
+`a_new_request_on_the_rail_waits_until_the_expired_withdrawal_ends`;
+`the_cancel_then_a_failure_with_its_proof_ends_it_and_lifts_the_wait`;
+`a_restore_computes_the_same_age`. They fail today: nothing reads an authorization's age
+(`ledgers.rs:2718-2770`).
+
+Wrong builds: age from the writer's wall clock at the call instead of record times; R3 per account
+instead of per rail; R1 on a cancel.
+
+### Slice 3: the caps on the page's read (fbx-api, class B), 0.5 day
+
+`rails_answer` (`crates/fbx-api/src/http.rs:4335-4356`) adds `account_deposit_day_limit` and, in the
+account read, what is left today in and out. Test: `a_mainnet_rails_read_shows_deposit_day`.
+Fails today: the read has only `account_day_limit` and `exchange_day_limit`.
+
+### Slice 4: the adapter's signing protocol (fbx-custody, a new crate), 3 days
+
+This is the part of Variant M's adapter (plan section 4, 10 days) that this plan governs. Tests run
+on regtest and Sepolia with device **emulators** (HWI supports the Trezor emulator; Ledger has
+Speculos), not mocks.
+
+Tests: `renews_every_ten_seconds_while_the_owner_signs_for_five_minutes`;
+`a_lost_lease_discards_the_signature_and_nothing_is_posted_or_broadcast`;
+`asks_the_device_only_after_the_authorization_is_verified`;
+`broadcasts_only_after_the_preparation_is_verified`;
+`a_restart_resumes_the_same_terms_under_a_higher_token`;
+`refuses_to_ask_the_device_for_an_attempt_older_than_fifty_minutes`;
+`never_writes_signed_bytes_to_disk` (the test reads the adapter's whole data directory after a run);
+`a_signed_transaction_with_other_terms_or_a_fee_above_the_cap_is_refused_before_posting`.
+They fail today because the crate does not exist.
+
+Wrong builds: renew only when asked to sign; keep the signature after a token change; broadcast on
+`prepared`'s answer before the verified run passes it.
+
+### Slice 5: procedures and the report, 1 day
+
+The runbook rows for 3.3 (BTC reset), 3.5 (phase change), 3.6 (budget), 3.7 (bot funding) and 2.4
+(an expired attempt). The daily funding report (3.6), with a test that a planted fourth deposit
+crosses 80% and pages. Fails today: there is no report.
+
+**Total: 12.5 agent-days.** Slices 0 to 2 are gate G1 of the plan (it priced 5 days for the cap key
+alone; the age rule adds the rest). Slice 4 sits inside Variant M's adapter estimate.
+
+## 5. Build or buy
+
+| Need | Considered | Choice |
+| --- | --- | --- |
+| Signing a Bitcoin PSBT on a hardware wallet with no broadcast | Our own device code; vendor apps (they can broadcast); Bitcoin Core's external signer with HWI | **HWI** (Bitcoin Core's Hardware Wallet Interface, 2.0 or newer, which Bitcoin Core's `-signer` uses) to sign a PSBT our watch-only wallet made. Sources: [HWI with Bitcoin Core](https://hwi.readthedocs.io/en/latest/examples/bitcoin-core-usage.html), [Bitcoin Core external signer](https://github.com/bitcoin/bitcoin/blob/master/doc/external-signer.md). **Not spiked:** slice 4 runs it against the emulator first and pins its real output |
+| Signing an EIP-1559 transaction on a hardware wallet with no broadcast | Our own Ledger APDU code; Foundry's `cast mktx --ledger` / `--trezor` | **`cast mktx`**, which "builds and signs a transaction, without publishing it" ([Foundry](https://getfoundry.sh/cast/reference/cast-mktx)). **Not spiked** |
+| A per-account daily deposit cap | A provider's limits; an outside rate limiter | **A journal key:** only the journal can make replay reach the same answer years later |
+| The lifetime budget in dollars | A key per asset | **A procedure with a report:** two per-asset keys would not add up to dollars, and a second format change is not worth it for a US$300 phase |
+
+## 6. Open questions, with the recommended answer
+
+1. **Phase-2 `net`.** Recommend 250 USDT and 450,000 sat (about US$489 at US$53,046), the maxima in
+   3.3.
+2. **Where the adapter runs.** The custody listener takes mutual TLS (spec 1o). Recommend the adapter
+   on a small always-on host the owner controls, with the device attached only during signing; the
+   listener's reachability from there is **not verified**.
+3. **`deposit_day` in certification.** It is mainnet-only, so the testnet rehearsal cannot exercise it.
+   Recommend: accept, and prove it with the mainnet vectors and Rust tests; a test-journal key would
+   change the certification journal's format.
+4. **`UNPREPARED_MAX` of 60 minutes.** Recommend 60: long enough for a restart and a second attempt
+   at the device, short enough that a hold is not stuck for a day.
+
+## 7. Review
+
+Adversarial review by Codex: see the PR for each finding and its ruling.
