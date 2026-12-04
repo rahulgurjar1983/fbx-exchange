@@ -156,10 +156,10 @@ run "daily_snapshots_of_the_exchange_disk_keep_seven" {
       aws_dlm_lifecycle_policy.exchange_disk.policy_details[0].target_tags == tomap({ "fbx-backup" = "daily" }) &&
       aws_dlm_lifecycle_policy.exchange_disk.policy_details[0].schedule[0].create_rule[0].interval == 24 &&
       aws_dlm_lifecycle_policy.exchange_disk.policy_details[0].schedule[0].retain_rule[0].count == 7 &&
-      aws_dlm_lifecycle_policy.exchange_disk.execution_role_arn == "arn:aws:iam::688090942172:role/fbx-pilot-dlm" && aws_iam_role.dlm.name == "fbx-pilot-dlm" && aws_iam_role_policy_attachment.dlm.role == "fbx-pilot-dlm" &&
-      aws_iam_role_policy_attachment.dlm.policy_arn == "arn:aws:iam::aws:policy/service-role/AWSDataLifecycleManagerServiceRole"
+      aws_dlm_lifecycle_policy.exchange_disk.execution_role_arn == "arn:aws:iam::688090942172:role/fbx-pilot-dlm" && aws_iam_role.dlm.name == "fbx-pilot-dlm" && aws_iam_role_policy.dlm.role == "fbx-pilot-dlm" &&
+      toset(flatten([for st in jsondecode(aws_iam_role_policy.dlm.policy).Statement : flatten([st.Action]) if st.Effect == "Allow"])) == toset(["ec2:CreateSnapshot", "ec2:CreateSnapshots", "ec2:DeleteSnapshot", "ec2:DescribeInstances", "ec2:DescribeVolumes", "ec2:DescribeSnapshots", "ec2:CreateTags"])
     )
-    error_message = "Data Lifecycle Manager must snapshot volumes tagged fbx-backup=daily every 24 hours and keep seven."
+    error_message = "Data Lifecycle Manager must snapshot volumes tagged fbx-backup=daily every 24 hours and keep seven, with an inline policy of exactly the snapshot actions (no AWS-managed policy the IAM check cannot judge)."
   }
   assert {
     condition     = aws_instance.exchange.root_block_device[0].tags["fbx-backup"] == "daily"
