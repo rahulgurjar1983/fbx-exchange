@@ -16254,3 +16254,38 @@ async fn an_ambiguous_withdrawal_resolved_paid_by_both_operators_completes() {
     );
     replays_alike(&w, writer).await;
 }
+
+#[tokio::test]
+async fn an_ambiguous_report_with_a_fee_resolved_not_paid_books_its_fee_once_with_the_house_balance()
+{
+    let w = world().await;
+    let mut writer = mainnet_writer(&w, W27_SENT_AT).await;
+    w27_ambiguous(&mut writer, w27_proof(txid32(W27_SEND_TXID)), 1_410).await;
+    let (_, funds, _, owed) = w27_books(&mut writer);
+    let count = writer.records().await.expect("records").len();
+    w27_resolved(&mut writer, "not_paid", 1, &operators(), &"4".repeat(32))
+        .await
+        .expect("both operators found that nothing paid");
+    let records = writer.records().await.expect("records");
+    let added = new_records(&records, count);
+    assert_eq!(
+        added.len(),
+        3,
+        "the resolution, the account's balance and the BTC house's: {added:?}"
+    );
+    assert_eq!(added[2].0, Some(ledger_id(Ledger::House, Asset::Btc)));
+    assert_eq!(
+        w27_books(&mut writer),
+        (
+            WithdrawalState::Failed,
+            Funds {
+                btc_available: funds.btc_available + 20_000,
+                ..funds
+            },
+            0,
+            owed - 1_410
+        ),
+        "the hold returns and the report's fee is booked once"
+    );
+    replays_alike(&w, writer).await;
+}
