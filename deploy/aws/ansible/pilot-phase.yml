@@ -215,7 +215,7 @@
       ExecStop=/usr/bin/docker compose -p fbx {{ open_files }} down
     mode: "0644"
   vars:
-    open_files: "-f compose.yaml -f compose.identity.yaml -f compose.cert.yaml -f compose.pilot.yaml -f compose.pilot-identity.yaml -f compose.pilot-open-registration.yaml -f compose.backup.yaml -f compose.pilot-backup.yaml"
+    open_files: "-f compose.yaml -f compose.identity.yaml -f compose.cert.yaml -f compose.pilot.yaml -f compose.pilot-identity.yaml -f compose.backup.yaml -f compose.pilot-backup.yaml -f compose.pilot-open-registration.yaml"
   when: not (invites_enforced | default(true) | bool)
   notify: Restart the stack
 

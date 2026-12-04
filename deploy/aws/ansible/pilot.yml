@@ -194,7 +194,7 @@
           ExecStop=/usr/bin/docker compose -p fbx {{ custody_files }} down
         mode: "0644"
       vars:
-        custody_files: "-f compose.yaml -f compose.identity.yaml -f compose.invites.yaml -f compose.cert.yaml -f compose.pilot.yaml -f compose.pilot-identity.yaml -f compose.pilot-custody.yaml {{ backup_files }}"
+        custody_files: "-f compose.yaml -f compose.identity.yaml -f compose.invites.yaml -f compose.cert.yaml -f compose.pilot.yaml -f compose.pilot-identity.yaml {{ backup_files }} -f compose.pilot-custody.yaml"
       when: custody_listeners is defined
       notify: Restart the stack
 
