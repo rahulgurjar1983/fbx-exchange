@@ -616,11 +616,14 @@ impl Book {
             .ok_or_else(|| WriterError::refused("a custody record before record format 2"))
     }
 
-    fn require_pilot_state(&self) -> Result<(), WriterError> {
+    /// Refuses, typed [`Reason::Mainnet`], a request a mainnet journal does not take: the
+    /// faucet, since a mainnet journal pays out no free money, and a modify, whose replacement
+    /// is a new order that a queued modify would place after a rail closes (plan 1zn section 5).
+    fn refuse_on_mainnet(&self) -> Result<(), WriterError> {
         if self.ledgers.as_ref().is_some_and(Ledgers::is_pilot_rules) {
             return Err(WriterError::refused_as(
                 Reason::Mainnet,
-                "mainnet custody state is not implemented",
+                "a mainnet journal takes no faucet claim and no modify",
             ));
         }
         Ok(())
@@ -1908,8 +1911,14 @@ impl Book {
         request: Request,
         reference: Option<Price>,
     ) -> Result<Answer, WriterError> {
-        if !matches!(&request, Request::OpenAccount(_) | Request::Place(_)) {
-            self.require_pilot_state()?;
+        match &request {
+            Request::Faucet(..) | Request::Modify { .. } => self.refuse_on_mainnet()?,
+            Request::Cancel { account, .. } | Request::CancelAll(account) => {
+                if let Some(ledgers) = self.ledgers.as_ref() {
+                    ledgers.require_enrolled(*account)?;
+                }
+            }
+            Request::OpenAccount(_) | Request::Place(_) => {}
         }
         let seq = Seq::new(tx.next()?);
         match request {
