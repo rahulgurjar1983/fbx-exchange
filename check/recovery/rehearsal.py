@@ -575,15 +575,20 @@ def phase_fence():
     before = generations()
     compose(PRIMARY, env, "up", "-d", "postgres", "databases", "kratos-database", "kratos-migrate", "kratos", "mailpit", timeout=1800, check=False)
     one = compose(PRIMARY, env, "up", "-d", "--wait", "exchange", timeout=600, check=False)
-    time.sleep(30)
-    logs_one = compose(PRIMARY, env, "logs", "--no-color", "--tail", "40", "install", "exchange", check=False).stdout
+    deadline = now() + 180
+    while now() < deadline and not re.search(r"Access Denied|InvalidAccessKeyId|SignatureDoesNotMatch|has archived nothing",
+                                               compose(PRIMARY, env, "logs", "--no-color", "exchange", check=False).stdout):
+        time.sleep(5)
+    logs_one = compose(PRIMARY, env, "logs", "--no-color", "install", "exchange", check=False).stdout
     compose(PRIMARY, env, "stop", "exchange", timeout=300, check=False)
     exchange_env = RIG / "old-host" / "secrets" / "exchange.env"
     exchange_env.write_text("".join(f"AWS_SECRET_ACCESS_KEY={state['rotated_s3_secret']}\n" if l.startswith("AWS_SECRET_ACCESS_KEY=") else l + "\n"
                                     for l in exchange_env.read_text().splitlines()))
     compose(PRIMARY, env, "up", "-d", "--wait", "exchange", timeout=600, check=False)
-    time.sleep(30)
-    logs_two = compose(PRIMARY, env, "logs", "--no-color", "--tail", "40", "exchange", check=False).stdout
+    deadline = now() + 180
+    while now() < deadline and "has archived nothing" not in compose(PRIMARY, env, "logs", "--no-color", "exchange", check=False).stdout:
+        time.sleep(5)
+    logs_two = compose(PRIMARY, env, "logs", "--no-color", "exchange", check=False).stdout
     compose(PRIMARY, env, "down", "-v", "--remove-orphans", timeout=600, check=False)
     after = generations()
     refused_auth = "Access Denied" in logs_one or "InvalidAccessKeyId" in logs_one or "SignatureDoesNotMatch" in logs_one or one.returncode != 0

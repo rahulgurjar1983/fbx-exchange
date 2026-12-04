@@ -361,3 +361,48 @@ and the pgBackRest cipher pass comes back before the database restore that needs
 `deploy/recovery/allowed_signers`; the host timers for backups, the freshness metric and sealing;
 the `fbx-postgres` image in ECR and in `push-images.sh` and the rollout's digests (five images);
 a test for the deferred used-bucket check at the first put.
+
+## 5. The rehearsal (DL380 server 1, MinIO standing in for S3)
+
+Harness `check/recovery/rehearsal.py` (driver `rehearse.sh`), production-shaped stack of the
+repo's compose files with `compose.backup.yaml`: PostgreSQL with WAL archiving to a TLS MinIO
+"backup region" bucket (versioned, COMPLIANCE lock), the records bucket on a second MinIO,
+Kratos with TOTP, 6 users through the real registration, verification, TOTP and key flows, 10
+API keys (2 revoked), 12 resting orders, 30 minutes of signed order traffic, a full and a
+differential backup and a sealed secrets copy; then every primary container, volume and the
+secrets directory destroyed, and runbook R1-R10 run into a fresh project.
+
+| Attempt | Result | What it changed |
+| --- | --- | --- |
+| 1 | harness: a fixed resting price fell outside the 10% collar (seed) | resting orders 5% under the live reference |
+| 2 | harness bug at R1, before any restore step; the fence phase then showed the old stack with valid credentials and empty volumes refusing (`attempt2-old-stack-valid-credentials-empty-volumes.log`) | R1 call fixed |
+| 3 | **procedure failure**: `restore-database.sh` exited 0 having restored nothing (an apostrophe in a `${:?}` message opened a quote that swallowed the script); PostgreSQL made an empty cluster and R7's catch-up refused | script fixed (6b55c338); shellcheck of the recovery scripts in `check/pilot_deploy.sh` (619d7e06); the harness enforces every stop line; runbook R6 proves the restored cluster holds the journal (27d1b240) |
+| 4 | first full restore: head equal to the archive, RTO 278.7 s; harness measurement errors (resting orders matched by a field the API does not return, balances compared at the wrong position, fence counted the restored stack's own writes) | measurement fixed (b4be0548) |
+| 5 | every restore step and proof passed; the fence step saw no write but its 30 s window caught no refusal line | fence waits for the refusal (this commit) |
+
+Attempt 5, measured (evidence `g14-rehearsal/attempt5/evidence.tgz`, `WITNESS.txt`):
+
+- Journal 91,778 records at the disaster (8,882 segments), 17,113 acknowledged orders.
+- RPO, journal: 0 acknowledged records lost (every acknowledged position is in the archive with
+  its account; the restored head `4074…:91778` equals the archive walk's end, hash included).
+- RPO, key store and Kratos: the WAL cut ended at the record of 10:30:49.7Z, 63 s before the
+  disaster (10:31:52.9Z); stated about 60 s. Catch-up appended 2,715 records from the archive.
+- RTO: 280.9 s from the disaster to the first new order accepted (stated 60 min; the rig has no
+  host to provision, no DNS, no AWS). Steps: R1 3.2 s, R2 155.3 s (archive walk), R4 9.5 s,
+  R5 46.1 s, R6 6.9 s, R7 24.9 s, R8 1.2 s, R9a 22.2 s.
+- 6 of 6 users signed in with their old password and TOTP; 10 of 10 keys worked; 2 of 2 revoked
+  keys refused; 12 of 12 resting orders present; 6 of 6 balances equal the archive's balance
+  records at the served watermark; the independent Python replay found no failure (one check
+  that accepts only test-vector seal commitments excluded, named in the record); the first new
+  order is in its archived segment.
+- Load (server 1, 16 threads) at each step's start: in `steps.jsonl`, between 2 and 12.
+
+Astra review of attempt 4 (`g14-astra1.txt`): P1 a key revoked in the journal after the backup
+stayed active in the restored key store (fixed: `Keys::catch_up` revokes it, test first,
+c0afd611/e70e1675); P1 a region loss can lose acknowledged orders past the replica's verified
+run (by design, spec 1 Records 3; D3 and `new-generation` are not built or rehearsed); P1 the
+fence (fixed in the runbook: deny the old instance by ARN, wait for `stopped`); P2 R4 picked
+the newest seal across hosts (fixed: name the old host's seal); P2 R8 counts, not ownership
+(open); P2 the harness checked acknowledged orders by position and account only (the witness
+checks the order id: the archive record at each acknowledged position is `order_accepted`);
+P3 RTO excludes provisioning and AWS (stated above).
