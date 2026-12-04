@@ -2751,7 +2751,7 @@ async fn a_key_store_that_falls_silent_after_the_take_ends_the_start_inside_the_
     x.serving().await;
     let (epoch, _) = lease_row(&x).await;
     let keys = setting(&x, "FBX_KEYS_URL");
-    let silent = through(&keys, falls_silent_after(host_port(&keys), 5).await);
+    let silent = through(&keys, falls_silent_after(host_port(&keys), 8).await);
     x.settings.retain(|(k, _)| k != "FBX_KEYS_URL");
     x.settings.push(("FBX_KEYS_URL".to_owned(), silent));
     let (mut writer, _writer_out) = x.beside("standby-b");
@@ -6728,7 +6728,9 @@ async fn exchange_on_changed_keys(sql: &str) -> Exchange {
     Keys::install(&mut keys)
         .await
         .expect("this release's key store");
-    keys.batch_execute(sql).await.expect("the key store changed");
+    keys.batch_execute(sql)
+        .await
+        .expect("the key store changed");
     exchange_with_keys(
         SYNCED,
         (journal_url, role),
@@ -6753,7 +6755,11 @@ async fn an_exchange_starts_on_a_key_store_the_next_release_migrated_and_says_so
     let (status, v) = signed(addr, &key, 1, ("POST", "/v1/faucet", "")).await;
     assert_eq!(status, 200, "the faucet: {v}");
     let (status, v) = signed(addr, &key, 2, ("POST", "/v1/orders", ORDER)).await;
-    assert_eq!((status, v["reply"].as_str()), (200, Some("accepted")), "a place: {v}");
+    assert_eq!(
+        (status, v["reply"].as_str()),
+        (200, Some("accepted")),
+        "a place: {v}"
+    );
     let order = v["order"].as_u64().expect("an order id");
     let (status, v) = signed(
         addr,
@@ -6762,7 +6768,11 @@ async fn an_exchange_starts_on_a_key_store_the_next_release_migrated_and_says_so
         ("DELETE", &format!("/v1/orders/{order}"), "{}"),
     )
     .await;
-    assert_eq!((status, v["reply"].as_str()), (200, Some("cancelled")), "a cancel: {v}");
+    assert_eq!(
+        (status, v["reply"].as_str()),
+        (200, Some("cancelled")),
+        "a cancel: {v}"
+    );
     x.killed().await;
     let said = format!(
         "key store schema is at V1000; this release knows up to V{}; continuing",

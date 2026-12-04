@@ -3082,7 +3082,10 @@ async fn install_refuses_a_journal_missing_an_older_migration() {
         .await
         .expect_err("a hole is refused even when the journal is ahead")
         .to_string();
-    assert!(refused.contains("V2") && refused.contains("hole"), "{refused}");
+    assert!(
+        refused.contains("V2") && refused.contains("hole"),
+        "{refused}"
+    );
 }
 
 #[tokio::test]
