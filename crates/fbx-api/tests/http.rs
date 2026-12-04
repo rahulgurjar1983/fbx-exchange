@@ -10465,27 +10465,23 @@ async fn segmented_journal(p: &Parts) -> Segmented {
     let mut db = JournalDb::connect(&p.journal_url, "segment-recovery", p.lease)
         .await
         .expect("the lease is free");
-    let (_, recovery) = Chain::recover(
-        SEGMENT_G2,
-        parent,
-        RecordFormat::Two,
-        Vec::new(),
-        now_micros(),
-    )
-    .expect("a recovery record");
+    let recovered = off_the_hour();
+    let (_, recovery) =
+        Chain::recover(SEGMENT_G2, parent, RecordFormat::Two, Vec::new(), recovered)
+            .expect("a recovery record");
     db.append(&[recovery]).await.expect("append the recovery");
     drop(db);
     expire_segment_leases(&p.journal_admin).await;
     let db = JournalDb::connect(&p.journal_url, "segment-g2", p.lease)
         .await
         .expect("the lease is free");
-    let mut writer = Writer::start(db, p.store.clone(), G1, now_micros(), TEST_CLOCK_ERROR_NS)
+    let mut writer = Writer::start(db, p.store.clone(), G1, recovered, TEST_CLOCK_ERROR_NS)
         .await
         .expect("the recovery replays");
     archive_all(&mut writer).await;
     for id in 4_u128..=6 {
         writer
-            .handle(Request::OpenAccount(AccountId::new(id)), now_micros(), None)
+            .handle(Request::OpenAccount(AccountId::new(id)), recovered, None)
             .await
             .expect("an account");
     }
@@ -10500,13 +10496,31 @@ async fn segmented_journal(p: &Parts) -> Segmented {
 async fn segmented_server() -> (Server, Segmented) {
     let p = parts().await;
     let segmented = Box::pin(segmented_journal(&p)).await;
+    let recovered = segmented.records[5].time;
     let db = JournalDb::connect(&p.journal_url, "segment-serve", p.lease)
         .await
         .expect("the lease is free");
-    let writer = Writer::start(db, p.store.clone(), G1, now_micros(), TEST_CLOCK_ERROR_NS)
+    let now = UtcMicros::new(
+        recovered
+            .get()
+            .checked_add(1_000_000)
+            .expect("a second later"),
+    );
+    let writer = Writer::start(db, p.store.clone(), G1, now, TEST_CLOCK_ERROR_NS)
         .await
         .expect("the journal replays");
-    let clock = Arc::new(SystemClock::with_health(HEALTHY));
+    let clock = Arc::new(ManualClock::new(now, HEALTHY));
+    let ticks = Arc::clone(&clock);
+    tokio::spawn(async move {
+        loop {
+            ticks.advance(Duration::from_millis(50));
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "moves the manual clock 50 ms per 50 ms of real time for the server's life"
+            )]
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    });
     let s = Box::pin(serve_writer_with(
         p,
         clock,
@@ -10516,6 +10530,20 @@ async fn segmented_server() -> (Server, Segmented) {
     ))
     .await;
     (s, segmented)
+}
+
+/// One minute past the next whole hour: `serve_writer_with` seals every hour on the hour from a
+/// region-loss recovery's time, so a generation recovered here, served on a clock that starts
+/// here, seals nothing for 59 minutes, whatever the wall time the test runs at.
+fn off_the_hour() -> UtcMicros {
+    const HOUR: u64 = 3_600_000_000;
+    let next = now_micros()
+        .get()
+        .checked_div(HOUR)
+        .and_then(|h| h.checked_add(1))
+        .and_then(|h| h.checked_mul(HOUR))
+        .expect("an hour");
+    UtcMicros::new(next.checked_add(60_000_000).expect("a minute past"))
 }
 
 async fn segment_page(s: &Server, query: &str) -> (u16, Value) {
