@@ -1582,6 +1582,32 @@ def mainnet_generic_plants():
 
 
 PILOT_ETH = TESTS / "record_lines_pilot_eth.json"
+ZR_NAMES = {
+    "above": "a send's nonce is above the sender's consumed nonces (plan 1zr check 5)",
+    "chain": "the chain id is the rail network's (plan 1zr section 3)",
+    "deposit_index": "an Ethereum deposit address takes the network's next index from 1 (plan 1zr section 4)",
+    "exec": 'a failed execution keeps the hold and kills its nonce (plan 1zr check 7)',
+    "gas": 'network_fee is gas used times effective price, within the bound (plan 1zr check 6)',
+    "house_index": 'an Ethereum house address has index 0 on both rails (plan 1zr section 4)',
+    "killed": 'a failure proof names attempts killed by a failed execution or a not_paid resolution (plan 1zr section 4)',
+    "launch": 'pilot_rules launches only the rehearsal rail sets (plan 1zr section 3)',
+    "once": "a failure proof counts each spender's gas once (plan 1zr section 4)",
+    "pays": "a house operation's transaction pays only our own address (plan 1zr check 4)",
+    "per_sender": 'a nonce is reserved per sender (plan 1zr check 5)',
+    "principal": 'house operations move no principal (plan 1zr section 4)',
+    "recon": "reconciliation lists house operations' gas, never their principal (plan 1zr check 12)",
+    "reopen": 'a reopening returns exactly what it booked, once (plan 1zr check 9)',
+    "revived": 'a reopened failed execution re-reserves its nonce in every state (plan 1zr check 9)',
+    "signed": "a pilot-rules deposit address carries both operators' signatures (plan 1zr section 4)",
+    "signer": "an Ethereum preparation's signer is the operation's sender (plan 1zr check 5a)",
+    "source": "a sweep's source is a bound deposit address on its rail (plan 1zr check 1)",
+    "spender_gas": "a failure proof's spenders carry gas on an Ethereum rail and no gas on a Bitcoin rail (plan 1zr section 4)",
+    "sweepable": "a sweep is at most its source's sweepable amount (plan 1zr check 1)",
+    "test": 'a pilot-rules kind is refused in a test journal (plan 1zr section 2)',
+    "token": "the token is the rail's (plan 1zr section 3)",
+    "top_up": 'a top-up pays a seat address of its network within the cap (plan 1zr check 2)',
+    "waits": "a sweep's send waits for its open top-up (plan 1zr check 3)",
+}
 ANVIL = [
     "ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
     "59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d",
@@ -1666,7 +1692,7 @@ def with_txs(value, built):
 
 def pilot_journal(name, specs):
     jl, _, ed = modules()
-    tags = dict(jl.MAINNET_TAGS, **jl.ZR_TAGS)
+    tags = dict(jl.MAINNET_TAGS, deposit_address=b"fbx-deposit-address-v1")
     keys = sorted((ed.secret_to_public(bytes.fromhex(s)).hex(), bytes.fromhex(s)) for s in SECRETS)
     built = {}
     for r in recipes([s["body"] for s in specs], {}).values():
@@ -1921,7 +1947,7 @@ def pilot_eth_plants():
     E, U = jl.ledger_id("01", "ETH"), jl.ledger_id("01", "USDT")
     H, SA, SB = ANVIL_ADDRESSES[:3]
     W2 = eth_address("rahul wallet 2")
-    ZR = jl.ZR
+    ZR = ZR_NAMES
     g = gas(45000, 30 * GWEI)
     gc = gas(21000, 55 * GWEI)
     t1 = 21000 * 30 * GWEI
@@ -2645,7 +2671,7 @@ def main():
         cert_sweep["journals"][0]["lines"] = rechain(cert_sweep["journals"][0]["lines"], len(cert_sweep["journals"][0]["lines"]) - 1)
         path = Path(tmp) / "fmt2-sweep.json"
         path.write_text(json.dumps(cert_sweep))
-        outcome = refused_exactly([LINES, path, MAINNET], modules()[0].ZR["test"], ["a record names a ledger id only in a ledger's own kinds"])
+        outcome = refused_exactly([LINES, path, MAINNET], ZR_NAMES["test"], ["a record names a ledger id only in a ledger's own kinds"])
         if outcome:
             fails += 1
             print(f"FAIL sweep_requested in the cert_sweep shape: {outcome}")
