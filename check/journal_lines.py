@@ -2666,19 +2666,25 @@ def run_doc(doc, names, snapshot_states=(), legacy=False):
     return fails
 
 
-def main():
-    args = sys.argv[1:]
-    if len(args) not in (0, 2, 3, 4, 5):
-        sys.exit("usage: journal_lines.py [FORMAT_1_LINES FORMAT_2_LINES [MAINNET_LINES [FAUCET_LINES [PILOT_ETH_LINES]]]]")
-    lines, lines_2, lines_mainnet, lines_faucet, lines_pilot_eth = [Path(a) for a in args] + [LINES, LINES_FORMAT_2, LINES_MAINNET, LINES_FAUCET, LINES_PILOT_ETH][len(args):]
-    fails = run(Journal("format 1"), json.loads(lines.read_text()))
-    doc = json.loads(lines_2.read_text())
-    fails += run_doc(doc, [f"journal {n}" for n in range(2, 2 + len(doc["journals"]))])
-    faucet = json.loads(lines_faucet.read_text())
-    fails += run_doc(faucet, [f"faucet journal {n}" for n in range(1, 1 + len(faucet["journals"]))])
-    mainnet = json.loads(lines_mainnet.read_text())
+def check_format_1(path):
+    return run(Journal("format 1"), json.loads(path.read_text()))
+
+
+def check_format_2(path):
+    doc = json.loads(path.read_text())
+    return run_doc(doc, [f"journal {n}" for n in range(2, 2 + len(doc["journals"]))])
+
+
+def check_faucet(path):
+    faucet = json.loads(path.read_text())
+    return run_doc(faucet, [f"faucet journal {n}" for n in range(1, 1 + len(faucet["journals"]))])
+
+
+def check_mainnet(path):
+    fails = 0
+    mainnet = json.loads(path.read_text())
     fixtures = []
-    if lines_mainnet == LINES_MAINNET:
+    if path == LINES_MAINNET:
         here = Path(__file__).resolve().parent
         for name in ("snapshot_encoding_4_mainnet_early_state.json", "snapshot_encoding_4_mainnet_state.json"):
             state = json.loads((here / name).read_text())
@@ -2689,12 +2695,28 @@ def main():
                 print(f"{'PASS' if valid else 'FAIL'} mainnet snapshot fixture: encoded bytes and digest match")
                 fails += not valid
             fixtures.append((name, state))
-    fails += run_doc(mainnet, [f"mainnet journal {n}" for n in range(1, 1 + len(mainnet["journals"]))], fixtures, legacy=True)
-    pilot_eth = json.loads(lines_pilot_eth.read_text())
-    fails += run_doc(pilot_eth, [f"pilot-eth journal {j['name']}" for j in pilot_eth["journals"]])
+    return fails + run_doc(mainnet, [f"mainnet journal {n}" for n in range(1, 1 + len(mainnet["journals"]))], fixtures, legacy=True)
+
+
+def check_pilot_eth(path):
+    pilot_eth = json.loads(path.read_text())
+    return run_doc(pilot_eth, [f"pilot-eth journal {j['name']}" for j in pilot_eth["journals"]])
+
+
+def checks(args):
+    lines, lines_2, lines_mainnet, lines_faucet, lines_pilot_eth = [Path(a) for a in args] + [LINES, LINES_FORMAT_2, LINES_MAINNET, LINES_FAUCET, LINES_PILOT_ETH][len(args):]
+    return [(check_format_1, lines), (check_format_2, lines_2), (check_faucet, lines_faucet), (check_mainnet, lines_mainnet), (check_pilot_eth, lines_pilot_eth)]
+
+
+def main():
+    args = sys.argv[1:]
+    if len(args) not in (0, 2, 3, 4, 5):
+        sys.exit("usage: journal_lines.py [FORMAT_1_LINES FORMAT_2_LINES [MAINNET_LINES [FAUCET_LINES [PILOT_ETH_LINES]]]]")
+    fails = 0
+    for check, path in checks(args):
+        fails += check(path)
     if fails:
         sys.exit(f"{fails} failed")
-
 
 if __name__ == "__main__":
     main()
