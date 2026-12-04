@@ -473,11 +473,19 @@ def phase_restore():
     if catch.returncode not in (0, 4) or after.get("head") != h_archive:
         raise RuntimeError("R7 stop line: catch-up refused or its head is not the archive's")
     t = start()
-    q = lambda db, sql: compose(RESTORED, env, "exec", "-T", "postgres", "psql", "-X", "-At", "-U", "postgres", "-d", db, "-c", sql).stdout.strip()
-    opened = int(q("journal", "SELECT count(*) FROM journal WHERE line::jsonb->>'kind' = 'account_opened'"))
-    rows = int(q("identity", "SELECT count(*) FROM account WHERE state = 'open'"))
-    identities = int(q("kratos", "SELECT count(*) FROM identities"))
-    record("R8.prove", t, 0 if opened == rows else 1, accounts_opened=opened, account_rows=rows, kratos_identities=identities)
+    proof = run([str(DEPLOY / "recovery" / "prove-accounts.sh")], env={**env, "FBX_COMPOSE": compose_text(RESTORED)}, check=False, timeout=1800)
+    (RIG / "evidence" / "R8-prove-accounts.txt").write_text(proof.stdout + proof.stderr)
+    owners = {}
+    for line in proof.stdout.splitlines():
+        parts = line.split()
+        if parts[:1] == ["account"] and len(parts) >= 6:
+            owners[parts[1]] = {"identity": parts[3], "kratos": parts[5], "balances": parts[7:]}
+    expected = {u["account"]: u["identity"] for u in state["users"]}
+    wrong = [a for a, i in expected.items() if owners.get(a, {}).get("identity") != i or owners.get(a, {}).get("kratos") != "yes"]
+    state["r8_owners"] = owners
+    save(state)
+    record("R8.prove", t, 0 if proof.returncode == 0 and "PASS" in proof.stdout and not wrong else 1, script_rc=proof.returncode,
+           accounts=len(owners), users_with_wrong_owner=wrong, tail=proof.stdout.strip()[-300:])
     t = start()
     compose(RESTORED, env, "up", "-d", "--wait", "front", "mailpit", timeout=2400)
     stack = stack_handle(RESTORED, env, RIG / "primary" / "invites" / "invites")
@@ -556,10 +564,21 @@ def phase_restore():
         if not same:
             differ.append({"user": user["label"], "served": balance, "journal": want})
     (RIG / "evidence" / "balance-differences.json").write_text(json.dumps(differ, sort_keys=True))
-    ok = not missing and not unmatched and fails == 0 and equal == len(state["users"]) and copied_head == h_archive
+    at_head = balances_at(items, int(h_archive.split(":")[1]))
+    r8_differ = []
+    for account, owner in state.get("r8_owners", {}).items():
+        for entry in owner["balances"]:
+            asset, values = entry.split("=", 1)
+            available, reserved = values.split("/")
+            want = at_head.get((account, asset))
+            if want is None or (want["available"], want["reserved"]) != (available, reserved):
+                r8_differ.append({"account": account, "asset": asset, "r8": values, "archive": want})
+    (RIG / "evidence" / "r8-balance-differences.json").write_text(json.dumps(r8_differ, sort_keys=True))
+    ok = (not missing and not unmatched and fails == 0 and equal == len(state["users"]) and copied_head == h_archive
+          and not r8_differ and state.get("r8_owners"))
     record("P.archive_proofs", t, 0 if ok else 1, archive_records=len(cut), excluded_checks=sorted(NOT_FOR_LIVE_JOURNALS), copied_head_equals_walk=copied_head == h_archive,
            oracle_fails=fails, oracle_failed_checks=names, acked=len(acked), acked_past_head=len(missing), acked_without_record=unmatched,
-           balances_equal=equal, users=len(state["users"]))
+           balances_equal=equal, users=len(state["users"]), r8_balances_differ=len(r8_differ))
     t = start()
     r = run([str(DEPLOY / "database-backup.sh"), "full"], env={**env, "FBX_POSTGRES_CONTAINER": f"{RESTORED}-postgres-1"}, check=False, timeout=3600)
     s = run([str(DEPLOY / "recovery" / "seal-secrets.sh"), str(RIG / "restored" / "secrets"), str(RIG / "owner" / "recipients"),
