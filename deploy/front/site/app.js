@@ -45,6 +45,7 @@
     limit: "it is over a limit for today (UTC)",
     mainnet_unavailable: "this exchange does not take this request yet",
     not_enrolled: "your account is not enrolled on this exchange yet; ask the operator",
+    owner_wallet: "that address is not on the owner's wallet list, or was added less than 24 hours ago",
     paused: "this is paused by the exchange; try later",
     rail_closing: "a deposit and withdrawal route is closing, so orders are not taken",
     state: "the request no longer applies: the order or withdrawal has moved on",
@@ -78,7 +79,28 @@
   };
 
   const FUNDS_ASSET = "BTC";
-  const FUNDS_NETWORK = "bitcoin-testnet4";
+  const RAIL_NAMES = {
+    "BTC/bitcoin": "Bitcoin mainnet",
+    "USDT/ethereum": "USDT on Ethereum",
+    "BTC/bitcoin-testnet4": "Bitcoin testnet4",
+  };
+  const MAINNET_RAILS = ["BTC/bitcoin", "USDT/ethereum"];
+  const STATE_WORDS = {
+    paused: (name) => `${name} is paused: deposits are not credited and withdrawals are not sent until it resumes.`,
+    closing: (name) => `${name} is closing: no new deposits; withdrawals continue.`,
+    funding_stop: (name) => `${name} is not taking new deposits right now; withdrawals continue.`,
+  };
+  const REAL_DEPOSIT = "Send only BTC on the Bitcoin network to this address. Coins sent on another network are lost.";
+  const REAL_OWNERS = "Withdrawals go only to a wallet on the owner's list. A wallet added to the list can be used 24 hours later.";
+  const REAL_FEE = "Fee: 0 BTC. The exchange pays the network fee.";
+  const NEW_ADDRESS = "This is a new address. Type its last 4 characters to confirm.";
+  const UNKNOWN_SENDER = "it came from a wallet that is not on the owner's list. Contact us.";
+  const AMBIGUOUS = "Under review: custody reported this withdrawal as failed, but we could not confirm it. The amount stays held until the operators check the chain. It is not lost.";
+  let MODE = null;
+  const mainnet = () => MODE === "mainnet";
+  const fundsNetwork = () => (mainnet() ? "bitcoin" : "bitcoin-testnet4");
+  const railName = (asset, network) => RAIL_NAMES[`${asset}/${network}`] || `${String(asset)} on ${String(network)}`;
+  const fundsName = () => railName(FUNDS_ASSET, fundsNetwork());
   const FUNDS_POLL_MS = 5000;
   const FUNDS_BACKOFF_MS = 60000;
   const READ_BACKOFF_MS = 60000;
@@ -110,6 +132,11 @@
     mainnet: "This is a real-bitcoin address. Only testnet4 addresses are taken here.",
     invalid: "This is not a Bitcoin testnet4 address.",
   };
+  const W_ADDRESS_REAL = {
+    testnet: "This is a test-network address. Only Bitcoin mainnet addresses are taken here.",
+    legacy: "Use a bc1 address: older Bitcoin address types are not taken here.",
+    invalid: "This is not a Bitcoin mainnet address.",
+  };
   const W_FORMAT = "The amount must be a number of BTC with at most 8 decimal places.";
   const W_STALE = "Your balance is not current; wait for it to update.";
   const W_CHANGED = "Your withdrawals changed; review again.";
@@ -131,6 +158,7 @@
     expect_account: "This request was made for another account; sign in again.",
     mainnet_unavailable: "Withdrawals are not open on this exchange.",
     not_enrolled: "Your account is not enrolled for withdrawals yet; tell the operator.",
+    owner_wallet: "This address is not on the owner's wallet list, or was added less than 24 hours ago.",
     rail_closing: "This withdrawal route is closing.",
     state: "Too late: the withdrawal is already being sent.",
     withdrawal: "There is no such withdrawal.",
@@ -206,7 +234,7 @@
   const utcAt = (ms) => new Date(ms).toISOString().slice(11, 19);
   const refusals = {
     order: (code) => (Object.hasOwn(REJECTS, code) ? REJECTS[code] : ORDER_REFUSED),
-    funds: (code) => (Object.hasOwn(W_REFUSALS, code) ? W_REFUSALS[code] : FUNDS_REFUSED),
+    funds: (code) => (code === "address" && mainnet() ? "The exchange refused this address for Bitcoin mainnet." : Object.hasOwn(W_REFUSALS, code) ? W_REFUSALS[code] : FUNDS_REFUSED),
   };
   window.fbxRefusals = refusals;
 
@@ -455,6 +483,7 @@
     if (s !== mine) return;
     if (m && m.status === 200 && m.data && exact(String(m.data.max_lots), 0) !== null && exact(String(m.data.taker_fee_micros), 0) !== null) {
       mine.market = m.data;
+      learnMode(m.data);
       mine.marketGood = true;
       mine.marketAt = Date.now();
       mine.marketMono = performance.now();
@@ -716,6 +745,26 @@
     old.end();
   }
 
+  function learnMode(data) {
+    if (!data || (data.mode !== "mainnet" && data.mode !== "certification") || MODE === data.mode) return;
+    MODE = data.mode;
+    const pill = document.getElementById("money");
+    if (!pill) return;
+    pill.textContent = mainnet() ? "REAL MONEY" : "TEST MONEY";
+    pill.className = mainnet() ? "pill-real" : "pill-test";
+    pill.hidden = false;
+  }
+
+  async function readMode() {
+    try {
+      const r = await fetch("/v1/markets", { credentials: "same-origin", cache: "no-store", redirect: "error",
+        headers: { Accept: "application/json" }, signal: AbortSignal.timeout(5000) });
+      if (r.ok) learnMode(await r.json());
+    } catch (e) {
+      return;
+    }
+  }
+
   async function boot() {
     stop();
     renew();
@@ -729,7 +778,10 @@
     if (w.status >= 500) return restarting(w);
     if (w.status === 200 && w.data && w.data.authenticator_assurance_level === "aal2") {
       await enterTrading();
-    } else if (w.status === 200) {
+      return;
+    }
+    await readMode();
+    if (w.status === 200) {
       await showSecondFactor();
     } else if (w.status === 403 && w.data && w.data.code === "aal" && uuid(w.data.flow)) {
       await showTotpLogin(w.data.flow);
@@ -751,7 +803,7 @@
         el("p", { text: "Your sign-in details are kept apart from the trading records and cannot be rebuilt from them." }),
         el("p", { text: "If you lose your password, the operator sets a new one and tells you by phone, and you keep your account; once signed in, you can change your password on this page." }),
         el("p", { text: "If you lose your authenticator after your account opens, you can only get a new account." }),
-        el("p", { text: "If you ask for a fresh account instead, the old account and its faucet balance are lost." }),
+        el("p", { text: MODE === "certification" ? "If you ask for a fresh account instead, the old account and its faucet balance are lost." : "If you ask for a fresh account instead, the old account and its balances are lost." }),
         el("p", { text: "A session lasts 24 hours; then you sign in again." })),
       form(signUp, field("Email", "email", "email", { autocomplete: "username", required: "" }),
         field("Password", "password", "password", { autocomplete: "new-password", required: "" }),
@@ -1026,6 +1078,7 @@
       if (m.status >= 500) return restarting(m, enterTrading);
       if (m.status !== 200) return say(errorText(m));
       s.market = m.data;
+      learnMode(m.data);
       s.marketGood = true;
       s.marketAt = Date.now();
       s.marketMono = performance.now();
@@ -1128,7 +1181,7 @@
     const views = el("div", { class: "views" }, strip,
       el("div", { class: "col c1" },
         card("c-bal", "desk funds",
-          head("c-bal", ["Balances"], el("button", { type: "button", text: "Claim faucet", on: { click: () => once(faucet) } })),
+          head("c-bal", ["Balances"], ...(s.market && s.market.faucet === true ? [el("button", { type: "button", text: "Claim faucet", on: { click: () => once(faucet) } })] : [])),
           balances, el("p", { id: "balance-freshness", "aria-label": "Balance freshness" })),
         card("c-how", "desk",
           head("c-how", ["How this market works"]),
@@ -1526,12 +1579,13 @@
       el("div", { id: "funds-rails" }),
       el("div", { id: "funds-blocks", hidden: "" },
         el("section", { "aria-label": "Deposit" },
-          el("h4", { text: "Deposit BTC on Bitcoin testnet4" }),
-          el("p", { text: TESTNET_WARNING }),
+          el("h4", { text: `Deposit BTC on ${fundsName()}` }),
+          el("p", { text: mainnet() ? REAL_DEPOSIT : TESTNET_WARNING }),
+          el("p", { id: "rail-state", hidden: "" }),
           el("div", { id: "deposit-address" })),
         el("section", { "aria-label": "Withdraw" },
-          el("h4", { text: "Withdraw BTC on Bitcoin testnet4" }),
-          el("p", { text: "Testnet coins only. Testnet coins have no value." }),
+          el("h4", { text: `Withdraw BTC on ${fundsName()}` }),
+          el("p", { text: mainnet() ? REAL_OWNERS : "Testnet coins only. Testnet coins have no value." }),
           el("div", { id: "withdraw" }),
           el("p", { id: "funds-limits", "aria-label": "Withdrawal limits" })),
         el("section", { "aria-label": "Funds history" },
@@ -1624,7 +1678,7 @@
     return false;
   }
 
-  const supportedRail = (rails) => (rails || []).find((r) => r && r.asset === FUNDS_ASSET && r.network === FUNDS_NETWORK) || null;
+  const supportedRail = (rails) => (rails || []).find((r) => r && r.asset === FUNDS_ASSET && r.network === fundsNetwork()) || null;
 
   async function readFunds(mine, f) {
     let r;
@@ -1649,7 +1703,7 @@
     renderRails(f);
     if (!supportedRail(f.rails)) return "closed";
     if (!f.address || f.address.state !== "ready") {
-      const a = await request("GET", `/v1/deposit-address?asset=${FUNDS_ASSET}&network=${FUNDS_NETWORK}`);
+      const a = await request("GET", `/v1/deposit-address?asset=${FUNDS_ASSET}&network=${fundsNetwork()}`);
       if (s !== mine || s.funds !== f) return false;
       if (a.status === 400 && a.data && a.data.code === "rail") {
         f.address = { state: "closed" };
@@ -1691,18 +1745,48 @@
       box.replaceChildren(el("p", { text: "Deposits and withdrawals could not be loaded; they will be tried again." }));
       return;
     }
-    const lines = f.rails.filter((r) => r !== supportedRail(f.rails))
-      .map((r) => el("p", { text: `${String(r && r.asset)} on ${String(r && r.network)} is not supported on this page.` }));
     const rail = supportedRail(f.rails);
+    const lines = mainnet() ? realRailLines(f.rails, rail) : f.rails.filter((r) => r !== rail)
+      .map((r) => el("p", { text: `${String(r && r.asset)} on ${String(r && r.network)} is not supported on this page.` }));
     if (!rail) lines.unshift(el("p", { text: "Deposits and withdrawals are not open on this exchange." }));
     box.replaceChildren(...lines);
     blocks.hidden = !rail;
+    const state = document.getElementById("rail-state");
+    const stateWords = rail && STATE_WORDS[rail.state];
+    if (state) {
+      state.textContent = stateWords ? stateWords(fundsName()) : "";
+      state.hidden = !stateWords;
+    }
+    const address = document.getElementById("deposit-address");
+    if (address) address.hidden = Boolean(stateWords);
     renderLimits(f, rail);
+  }
+
+  function realRailLines(rails, rail) {
+    const lines = [];
+    for (const key of MAINNET_RAILS) {
+      const [asset, network] = key.split("/");
+      const found = (rails || []).find((r) => r && r.asset === asset && r.network === network);
+      if (found === rail) continue;
+      const name = RAIL_NAMES[key];
+      if (!found) lines.push(el("p", { text: `${name} is not open on this exchange.` }));
+      else if (STATE_WORDS[found.state]) lines.push(el("p", { text: STATE_WORDS[found.state](name) }));
+      else lines.push(el("p", { text: `${name} is not open on this page yet.` }));
+    }
+    return lines;
   }
 
   function renderLimits(f, rail) {
     const line = document.getElementById("funds-limits");
     if (!line || !rail) return;
+    if (mainnet()) {
+      const left = rail.account_day_left;
+      const all = rail.exchange_day_left;
+      const mine = left === null || left === undefined || typeof rail.day !== "string" ? "" : ` On ${rail.day} (UTC) you can withdraw up to ${String(left)} BTC more`;
+      const whole = all === null || all === undefined ? "." : `; the exchange as a whole up to ${String(all)} BTC more.`;
+      line.textContent = `At least ${String(rail.minimum)} BTC.${mine}${mine ? whole : ""} As of ${f.railsAt} UTC. ${REAL_FEE}${f.railsStale ? " (not current)" : ""}`;
+      return;
+    }
     const day = rail.account_day_limit;
     const limit = day === null || day === undefined
       ? `You have no BTC day limit, as of ${f.railsAt} UTC.`
@@ -1724,7 +1808,7 @@
         el("p", {}, el("button", { type: "button", text: "Copy address", on: { click: (e) => copyAddress(e.currentTarget, address) } })),
         el("p", { id: "copy-result" }),
         qrCode(address, "QR code of your deposit address", "The QR code could not be drawn; copy the address instead."),
-        el("p", { text: "Credited after the network confirms it. The time varies; it can take an hour or more." }));
+        el("p", { text: mainnet() ? "Credited after 6 confirmations." : "Credited after the network confirms it. The time varies; it can take an hour or more." }));
       return;
     }
     f.shown = null;
@@ -1804,7 +1888,9 @@
     } else if (d.state === "credited") {
       words = `Credited: ${amount}, in block ${String(d.block && d.block.height)}.`;
     } else if (d.state === "suspense") {
-      words = `Needs operator review: ${amount}, not credited (${wordFor(SUSPENSE, d.reason)}).`;
+      words = mainnet() && d.reason === "unknown_origin"
+        ? `Received, not credited: ${amount}; ${UNKNOWN_SENDER}`
+        : `Needs operator review: ${amount}, not credited (${wordFor(SUSPENSE, d.reason)}).`;
     } else if (d.state === "removed") {
       words = `Removed: ${amount}. The block was replaced; it may come back as pending.`;
     } else {
@@ -1969,7 +2055,7 @@
     } catch (e) {
       throw new Unreadable();
     }
-    if (!v || !Number.isSafeInteger(v.client_id) || v.client_id <= 0 || v.asset !== FUNDS_ASSET || v.network !== FUNDS_NETWORK
+    if (!v || !Number.isSafeInteger(v.client_id) || v.client_id <= 0 || v.asset !== FUNDS_ASSET || v.network !== fundsNetwork()
       || typeof v.to !== "string" || typeof v.amount !== "string") throw new Unreadable();
     return { client_id: v.client_id, asset: v.asset, network: v.network, to: v.to, amount: v.amount };
   }
@@ -2053,14 +2139,22 @@
     if (w.view === "confirm") {
       const tick = el("input", { type: "checkbox", id: "w-tick", name: "w-tick" });
       const sendButton = el("button", { type: "button", text: "Send withdrawal", disabled: "", on: { click: () => once(() => sendWithdrawal(f, w, tick)) } });
-      tick.addEventListener("change", () => {
-        sendButton.disabled = !tick.checked;
-      });
-      const lines = [el("p", { text: `Send ${w.amount} BTC on Bitcoin testnet4 to ${w.to}? Fee: none. This cannot be undone once it is sent.` }),
-        el("p", { text: W_NETWORKS })];
+      const lines = mainnet()
+        ? [el("p", { text: `Send ${w.amount} BTC on Bitcoin mainnet to ${w.to}? ${REAL_FEE} This cannot be undone once it is sent.` })]
+        : [el("p", { text: `Send ${w.amount} BTC on Bitcoin testnet4 to ${w.to}? Fee: none. This cannot be undone once it is sent.` }),
+          el("p", { text: W_NETWORKS })];
       if (w.live) lines.push(el("p", { text: `You already have withdrawal ${w.live.id} of ${w.live.amount} BTC to this address. Send another?` }));
+      const typed = el("input", { id: "w-last4", name: "w-last4", type: "text", autocomplete: "off", spellcheck: "false", maxlength: "4" });
+      const ready = () => tick.checked && (!w.fresh || typed.value === w.to.slice(-4));
+      tick.addEventListener("change", () => {
+        sendButton.disabled = !ready();
+      });
+      typed.addEventListener("input", () => {
+        sendButton.disabled = !ready();
+      });
+      if (w.fresh) lines.push(el("p", {}, el("label", { for: "w-last4", text: NEW_ADDRESS }), typed));
       box.replaceChildren(...lines,
-        el("p", {}, tick, el("label", { for: "w-tick", text: "This address is from my testnet4 wallet" })),
+        el("p", {}, tick, el("label", { for: "w-tick", text: mainnet() ? "This address is from my own wallet" : "This address is from my testnet4 wallet" })),
         el("p", {}, sendButton, " ", el("button", { type: "button", text: "Edit", on: { click: () => {
           if (f.w !== w) return;
           f.w = formView("", w.typed);
@@ -2097,7 +2191,7 @@
     to.value = v.to;
     sum.value = v.amount;
     box.replaceChildren(form(() => once(() => reviewWithdrawal(f)),
-      el("p", {}, el("label", { for: "w-to", text: "Address (Bitcoin testnet4)" }), to),
+      el("p", {}, el("label", { for: "w-to", text: `Address (${fundsName()})` }), to),
       el("p", { id: "w-to-error" }),
       el("p", {}, el("label", { for: "w-amount", text: "Amount (BTC)" }), sum),
       el("p", { id: "w-amount-error" }),
@@ -2148,8 +2242,11 @@
     if (!rail) return;
     const kind = await addressKind(toText);
     if (!still()) return;
-    if (kind !== "testnet") return setText("w-to-error", W_ADDRESS[kind] || W_ADDRESS.invalid);
-    const to = /^tb1/i.test(toText) ? toText.toLowerCase() : toText;
+    if (mainnet()) {
+      if (kind !== "mainnet") return setText("w-to-error", W_ADDRESS_REAL[kind] || W_ADDRESS_REAL.invalid);
+      if (!/^bc1/i.test(toText)) return setText("w-to-error", W_ADDRESS_REAL.legacy);
+    } else if (kind !== "testnet") return setText("w-to-error", W_ADDRESS[kind] || W_ADDRESS.invalid);
+    const to = /^(tb1|bc1)/i.test(toText) ? toText.toLowerCase() : toText;
     const sats = amount(amountText, 8);
     if (sats === null) return setText("w-amount-error", W_FORMAT);
     const minimum = amount(String(rail.minimum), 8);
@@ -2180,19 +2277,24 @@
     const live = listed.data.withdrawals.find((x) => x && LIVE.has(x.state) && x.to === to && amount(String(x.amount), 8) === sats);
     if (readIntent(mine.account)) return showIntent(f, "");
     if (readGen(mine.account) !== g) return setText("w-note", W_CHANGED);
+    const used = [...listed.data.withdrawals, ...(f.wOlder || [])].some((x) => x && x.to === to && x.state === "completed");
     f.w = { view: "confirm", to, amount: plain(sats), g, typed: { to: toText, amount: amountText },
-      live: live ? { id: String(live.id), amount: String(live.amount) } : null };
+      live: live ? { id: String(live.id), amount: String(live.amount) } : null, fresh: mainnet() && !used };
     renderWithdraw(f);
   }
 
   async function sendWithdrawal(f, w, tick) {
     const mine = s;
     if (s.funds !== f || f.w !== w || !tick.checked) return;
+    const typed = document.getElementById("w-last4");
+    if (w.fresh && (!typed || typed.value !== w.to.slice(-4))) return;
     await navigator.locks.request(LOCK, () => sending(mine, f, w, tick).catch((e) => unread(f, e)));
   }
 
   async function sending(mine, f, w, tick) {
-    const open = () => s === mine && s.funds === f && !s.leaving && f.w === w && tick.checked;
+    const typed = document.getElementById("w-last4");
+    const open = () => s === mine && s.funds === f && !s.leaving && f.w === w && tick.checked
+      && (!w.fresh || (typed !== null && typed.value === w.to.slice(-4)));
     if (!open()) return;
     if (!(await sameAccount(mine)) || !open()) return;
     const account = mine.account;
@@ -2208,7 +2310,7 @@
       renderWithdraw(f);
       return;
     }
-    const intent = { client_id: id, asset: FUNDS_ASSET, network: FUNDS_NETWORK, to: w.to, amount: w.amount };
+    const intent = { client_id: id, asset: FUNDS_ASSET, network: fundsNetwork(), to: w.to, amount: w.amount };
     try {
       storeIntent(account, intent);
     } catch (e) {
@@ -2349,10 +2451,14 @@
         return "Cancelled: the amount is back in your available balance.";
       case "failed":
         return "Failed. The held amount is back in your available balance.";
+      case "ambiguous":
+        return AMBIGUOUS;
       default:
         return `${String(x.state)}.`;
     }
   }
+
+  window.fbxWithdrawalWords = withdrawalWords;
 
   function withdrawalLine(x) {
     const li = el("li", {}, el("span", { text: `Withdrawal ${x.id}: ${String(x.amount)} ${String(x.asset)} to ${String(x.to)}. ${withdrawalWords(x)}` }));
