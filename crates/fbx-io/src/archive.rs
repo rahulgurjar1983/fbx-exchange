@@ -21,6 +21,7 @@ use crate::store::SegmentStore;
 #[derive(Debug, Clone)]
 pub struct Archiver {
     acknowledged: Option<Checkpoint>,
+    unchecked: bool,
 }
 
 impl Archiver {
@@ -34,6 +35,12 @@ impl Archiver {
     /// the next segment's definition (plan 1j section 4.2). Before every statement and get it
     /// checks the lease `db` holds at a tenth of its length (fbx-exchange spec 2), so no gap
     /// between renewals holds more than one of them.
+    ///
+    /// It also refuses, before anything is put, a database behind the archive (the bucket holds
+    /// a segment after the last defined one) and a journal that has archived nothing while the
+    /// bucket holds another journal's segments (plan 1zp). A bucket that cannot be listed at
+    /// start leaves the second check to the first archive step, so a start still serves into a
+    /// records outage.
     ///
     /// # Errors
     ///
@@ -60,9 +67,13 @@ impl Archiver {
         for key in &tail {
             held.push(Held::read(db, store, *key).await?);
         }
+        let mut unchecked = false;
         let acknowledged = match held.as_slice() {
             [] => {
-                refuse_another_journal(db, store).await?;
+                match refuse_another_journal(db, store).await {
+                    Err(e) if e.is_storage() => unchecked = true,
+                    other => other?,
+                }
                 None
             }
             [only] => only.present.then(|| end(&only.segment)),
@@ -101,7 +112,10 @@ impl Archiver {
         if let Some(last) = held.first().filter(|last| last.present) {
             refuse_a_database_behind(db, store, last.segment.key()).await?;
         }
-        Ok(Self { acknowledged })
+        Ok(Self {
+            acknowledged,
+            unchecked,
+        })
     }
 
     /// The last acknowledged record: the end of the unbroken run in the bucket.
@@ -159,6 +173,10 @@ impl Archiver {
         stops: &mut (dyn FnMut(&Segment) -> bool + Send),
         acked: &mut (dyn FnMut(u64) + Send),
     ) -> Result<Option<Stopped>, IoError> {
+        if self.unchecked {
+            refuse_another_journal(db, store).await?;
+            self.unchecked = false;
+        }
         let done = self.acknowledged.map_or(0, |c| c.position.seq());
         unit(db).await?;
         for key in db.segments_from(done.saturating_add(1)).await? {

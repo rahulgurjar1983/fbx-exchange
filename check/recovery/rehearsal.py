@@ -182,7 +182,8 @@ def phase_up():
     t = start()
     run(["docker", "network", "create", NETWORK], check=False)
     s3env = {**stack_env(RIG / "s3" / "secrets", RIG / "primary" / "invites")}
-    s3_compose(s3env, "up", "-d", "--wait", "minio", "storage", "dbbackup")
+    s3_compose(s3env, "up", "-d", "--wait", "minio", "dbbackup")
+    s3_compose(s3env, "run", "--rm", "storage")
     state["dbbackup_port"] = int(s3_compose(s3env, "port", "dbbackup", "9000").stdout.strip().rsplit(":", 1)[1])
     aws_cli(env, "s3api", "create-bucket", "--bucket", BACKUP_BUCKET, "--object-lock-enabled-for-bucket")
     aws_cli(env, "s3api", "put-object-lock-configuration", "--bucket", BACKUP_BUCKET, "--object-lock-configuration",
@@ -442,7 +443,7 @@ def phase_restore():
     if r.returncode:
         raise RuntimeError("R5 failed")
     t = start()
-    compose(RESTORED, env, "up", "-d", "--wait", "postgres", timeout=1800)
+    compose(RESTORED, env, "up", "-d", "postgres", timeout=1800)
     deadline = now() + 600
     while now() < deadline:
         r = compose(RESTORED, env, "exec", "-T", "postgres", "psql", "-X", "-At", "-U", "postgres", "-c", "SELECT pg_is_in_recovery()", check=False)
@@ -451,7 +452,7 @@ def phase_restore():
         time.sleep(2)
     record("R6.postgres", t, 0 if r.stdout.strip() == "f" else 1, in_recovery=r.stdout.strip())
     t = start()
-    compose(RESTORED, env, "up", "--wait", "databases", "install", timeout=1800, check=False)
+    compose(RESTORED, env, "run", "--rm", "install", timeout=1800)
     check = compose(RESTORED, env, "run", "--rm", "--no-deps", "-T", "exchange", "restore", "check", check=False, timeout=3600)
     catch = compose(RESTORED, env, "run", "--rm", "--no-deps", "-T", "exchange", "restore", "catch-up", check=False, timeout=7200)
     after = json.loads(catch.stdout.strip().splitlines()[-1]) if catch.returncode in (0, 4) and catch.stdout.strip() else {}
@@ -472,7 +473,7 @@ def phase_restore():
     unmatched = 0
     for a in acked:
         line = lines_by_seq.get(a["seq"])
-        if line is None or json.loads(line)["gen"] != a["gen"]:
+        if line is None or json.loads(line)["gen"] != a["gen"] or json.loads(line)["account"] != a["account"]:
             unmatched += 1
     db_lines = q("journal", f"SELECT count(*) FROM journal WHERE seq <= {head_seq}")
     (RIG / "evidence" / "oracle-balances.json").write_text(json.dumps({f"{a}|{s}": v for (a, s), v in balances.items()}, sort_keys=True))
@@ -487,18 +488,6 @@ def phase_restore():
     results = {"signed_in": 0, "keys_ok": 0, "revoked_refused": 0, "resting_present": 0, "balances_equal": 0, "users": len(state["users"])}
     problems = []
     for user in state["users"]:
-        c, status, _ = pil.password_login(stack, user["address"], user["password"])
-        status, who, user["step"] = pil.second_factor(c, user["secret"], user["step"])
-        if status == 200 and who.get("authenticator_assurance_level") == "aal2":
-            results["signed_in"] += 1
-        else:
-            problems.append(f"{user['label']} sign-in {status}")
-        for key in user["keys"]:
-            status, balance = fbx_request.signed(stack.base, key, "GET", "/v1/balance")
-            if status == 200:
-                results["keys_ok"] += 1
-            else:
-                problems.append(f"{user['label']} key {status}")
         status, open_orders = fbx_request.signed(stack.base, user["keys"][0], "GET", "/v1/orders/open")
         ids = {o.get("client_id") for o in (open_orders.get("orders") or [])} if isinstance(open_orders, dict) else set()
         results["resting_present"] += sum(1 for r in user["resting"] if r["client_id"] in ids)
@@ -511,19 +500,32 @@ def phase_restore():
         results["balances_equal"] += same
         if not same:
             problems.append(f"{user['label']} balance {balance} vs journal {want}")
-    for key in state["revoked"]:
-        status, _ = fbx_request.signed(stack.base, key, "GET", "/v1/balance")
-        results["revoked_refused"] += status == 401
-    price = try_host.coinbase_ticks()
     body = json.dumps({"client_id": 777_000_001, "side": "buy", "price": RESTING - 5000, "lots": 1, "tif": "gtc"}).encode()
     status, answer = fbx_request.signed(stack.base, state["users"][0]["keys"][0], "POST", "/v1/orders", body)
     first_new = answer if isinstance(answer, dict) else {"raw": str(answer)}
     state["first_new"] = {"status": status, **first_new, "at": now()}
     save(state)
+    record("R9a.first_new_order", t, 0 if status == 200 and first_new.get("reply") == "accepted" else 1, answer=state["first_new"])
+    t = start()
+    for user in state["users"]:
+        c, status, _ = pil.password_login(stack, user["address"], user["password"])
+        status, who, user["step"] = pil.second_factor(c, user["secret"], user["step"])
+        if status == 200 and who.get("authenticator_assurance_level") == "aal2":
+            results["signed_in"] += 1
+        else:
+            problems.append(f"{user['label']} sign-in {status}")
+        for key in user["keys"]:
+            status, balance = fbx_request.signed(stack.base, key, "GET", "/v1/balance")
+            if status == 200:
+                results["keys_ok"] += 1
+            else:
+                problems.append(f"{user['label']} key {status}")
+    for key in state["revoked"]:
+        status, _ = fbx_request.signed(stack.base, key, "GET", "/v1/balance")
+        results["revoked_refused"] += status == 401
     ok = (results["signed_in"] == results["users"] and results["revoked_refused"] == len(state["revoked"])
-          and results["resting_present"] == 2 * results["users"] and results["balances_equal"] == results["users"]
-          and status == 200 and first_new.get("reply") == "accepted")
-    record("R9.serve", t, 0 if ok else 1, price=price, first_new_order=state["first_new"], problems=problems[:20], **results)
+          and results["resting_present"] == 2 * results["users"] and results["balances_equal"] == results["users"])
+    record("R9.serve", t, 0 if ok else 1, problems=problems[:20], **results)
     t = start()
     compose(RESTORED, env, "stop", "exchange", timeout=300)
     after_new = compose(RESTORED, env, "run", "--rm", "--no-deps", "-T", "exchange", "restore", "check", check=False, timeout=3600)
