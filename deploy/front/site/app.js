@@ -99,6 +99,8 @@
   const AMBIGUOUS = "Under review: custody reported this withdrawal as failed, but we could not confirm it. The amount stays held until the operators check the chain. It is not lost.";
   let MODE = null;
   const mainnet = () => MODE === "mainnet";
+  const certification = () => MODE === "certification";
+  const MODE_UNKNOWN = "This exchange did not say whether it holds real money, so deposits and withdrawals are not shown here. Reload later.";
   const fundsNetwork = () => (mainnet() ? "bitcoin" : "bitcoin-testnet4");
   const railName = (asset, network) => RAIL_NAMES[`${asset}/${network}`] || `${String(asset)} on ${String(network)}`;
   const fundsName = () => railName(FUNDS_ASSET, fundsNetwork());
@@ -756,13 +758,15 @@
   }
 
   function learnMode(data) {
-    if (!data || (data.mode !== "mainnet" && data.mode !== "certification") || MODE === data.mode) return;
-    MODE = data.mode;
+    if (!data || typeof data !== "object") return;
+    const mode = data.mode === "mainnet" || data.mode === "certification" ? data.mode : "unknown";
+    if (MODE === mode) return;
+    MODE = mode;
     const pill = document.getElementById("money");
     if (!pill) return;
-    pill.textContent = mainnet() ? "REAL MONEY" : "TEST MONEY";
+    pill.textContent = mainnet() ? "REAL MONEY" : certification() ? "TEST MONEY" : "";
     pill.className = mainnet() ? "pill-real" : "pill-test";
-    pill.hidden = false;
+    pill.hidden = !mainnet() && !certification();
   }
 
   async function readMode() {
@@ -1584,6 +1588,10 @@
   }
 
   function fundsPart() {
+    if (!mainnet() && !certification()) {
+      return el("section", { class: "card c-funds", "aria-label": "Funds", id: "funds-card", "data-views": "funds" },
+        el("h3", { text: "Funds" }), el("p", { text: MODE_UNKNOWN }));
+    }
     return el("section", { class: "card c-funds", "aria-label": "Funds", id: "funds-card", "data-views": "funds" },
       el("h3", { text: "Funds" }),
       el("div", { id: "funds-rails" }),
@@ -1612,7 +1620,7 @@
 
   function startFunds() {
     stopFunds();
-    if (s.leaving) return;
+    if (s.leaving || (!mainnet() && !certification())) return;
     const f = { rails: null, railsAt: "", railsStale: false, address: null, shown: null, pendingSince: null, first: null, firstKey: "",
       older: [], next: null, goodAt: "", interval: FUNDS_POLL_MS, polling: false, olderBusy: false, timer: null, staleTimer: null,
       w: null, wFirst: null, wKey: "", wOlder: [], wNext: null, wOlderBusy: false, resolving: false };
@@ -1919,7 +1927,7 @@
       el("span", { "data-cell": "amount", text: `${fixed(String(amountText), scaleOf(asset))} ${String(asset)}` }),
       el("span", { "data-cell": "status", text: status }),
       el("span", { "data-cell": "when", text: when }),
-      shortId(id, "id"), ...(more || []));
+      id === null ? el("span", { "data-cell": "id", text: "No transaction yet" }) : shortId(id, "id"), ...(more || []));
   }
 
   function depositRow(d, pending) {
@@ -2548,7 +2556,7 @@
     const landed = attempts.find((a) => a.block && typeof a.block === "object");
     const sent = attempts.filter((a) => a.txid !== null && a.txid !== undefined).sort((a, b) => Number(b.attempt) - Number(a.attempt))[0];
     const when = landed ? `block ${String(landed.block.height)}` : "not in a block yet";
-    const id = (landed && landed.txid) || (sent && sent.txid) || `withdrawal ${String(x.id)}`;
+    const id = (landed && landed.txid) || (sent && sent.txid) || null;
     const more = [el("span", { class: "fr-to" }, "to ", shortId(x.to, "to"))];
     if (x.state === "requested") more.push(el("button", { type: "button", text: "Cancel", on: { click: () => once(() => cancelWithdrawal(x.id)) } }));
     return fundsRow("Withdrawal", x.amount, x.asset, withdrawalStatus(x), when, id, more);
@@ -2766,7 +2774,8 @@
     if (!list) return;
     const shown = [...s.entries.values()].sort((a, b) => b.position.seq - a.position.seq).slice(0, HISTORY_SHOWN);
     list.replaceChildren(...shown.map((e) => el("li", { text: describe(e) })));
-    document.getElementById("recent").replaceChildren(...shown.slice(0, RECENT_SHOWN).map((e) => el("li", { text: describe(e) })));
+    const recent = mainnet() ? shown.filter((e) => e.kind !== "balance") : shown;
+    document.getElementById("recent").replaceChildren(...recent.slice(0, RECENT_SHOWN).map((e) => el("li", { text: describe(e) })));
     setText("show-all", `Show all ${s.entries.size}`);
     setText("history-count", `${s.entries.size} entr${s.entries.size === 1 ? "y" : "ies"}, newest first`);
   }
