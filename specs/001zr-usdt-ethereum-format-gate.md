@@ -434,6 +434,10 @@ exists and G5 waits for S6.
   the regenerated file and its three snapshot fixtures pass `check/journal_lines.py` with the
   exception removed, so the oracle side is ready; only the writer is not. No money can move in
   the meantime: the writer launches no mainnet journal (`launch_terms.rs`) and G5 waits for S6.
+  The two cannot coexist by accident: `check/journal_lines.py` states the exception as
+  `LEGACY_MAINNET_FILE = True`, and `fbx-api`'s test
+  `the_oracles_old_mainnet_form_and_a_launchable_mainnet_never_coexist` fails while it is `True`
+  unless the launch path still refuses a mainnet journal's terms; S4 sets it `False`.
 - **The writer refuses every plan 1zr record and every rehearsal launch until the slice that
   books it** (S2 for the rehearsal journal, S3 for sweeps and top-ups, S4 for failed executions
   and gas), naming the reason, in test and mainnet journals alike.
