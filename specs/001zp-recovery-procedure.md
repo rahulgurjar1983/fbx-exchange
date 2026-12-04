@@ -415,3 +415,31 @@ P3 RTO excludes provisioning and AWS (stated above).
   seconds, 99.9% within 15 minutes under RTC, unbounded while replication is down.
 - Host backup, metric and sealing timers: issue #325.
 - The `fbx-postgres` image in the pilot's registry and rollout: issue #326.
+
+## 7. Attempt 6: the rehearsal under witness (2026-12-04, DL380 server 1)
+
+Branch head d1b460ea, with every fix above: R8 by owner (`deploy/recovery/prove-accounts.sh`),
+the key-revocation catch-up, the fence step waiting for the refusal. In the same run first:
+`the_catch_up_revokes_a_restored_active_key_the_journal_revoked_after_the_backup` failed with the
+fix reverted (red) and passed with it (green, 21 of 21 `key_fence` tests), clippy clean, the
+whole workspace's tests passed. Evidence: `design-review-2026-11-18/g14-rehearsal/attempt6/`
+and `g14-rehearsal-attempt6.log`; every number below re-derives with the commands in
+`g14-rehearsal/WITNESS.txt`.
+
+- Journal 92,818 records at the cut, one unbroken hash chain from seq 1; 17,040 acknowledged
+  orders, 0 missing (each is an `order_accepted` record at its position, account and order id).
+- Restored head `33e29ab2…:92818` equals the archive walk's end, hash included; last
+  acknowledged position 92,798.
+- RPO: journal 0 acknowledged records; key store and Kratos cut at record 90,103 (14:38:36.0Z),
+  54.6 s before the disaster (14:39:30.6Z); catch-up appended the remaining 2,715 records.
+- RTO 289.7 s to the first new order (seq 93,408, archived). R1 2.8 s, R2 170.9 s, R4 9.2 s,
+  R5 45.3 s, R6 6.5 s, R7 21.7 s, R8 2.1 s, R9a 21.7 s. Load at step starts 2.18-10.54
+  (restore steps 2.18-4.92).
+- R8: 6 accounts, each owned by the identity recorded before the disaster and held by Kratos;
+  every balance equals the archive's at the cut. Served balances 6 of 6 equal at their
+  watermark; 6 of 6 sign-ins with old password and TOTP; keys 10 of 10; revoked 2 of 2 refused;
+  resting orders 12 of 12; independent replay 0 failures (one vector-only check excluded).
+- Fence: the old stack restarted with the old credentials was refused by the bucket, and with
+  valid credentials and empty volumes it refused: "this journal has archived nothing, but the
+  bucket holds segments of generation 33e29ab2…"; the bucket holds one generation before and
+  after.
