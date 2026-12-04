@@ -785,3 +785,174 @@ private halves. One kind of key serves both the journal's signed records and rec
    not built yet), so keep the file.
 
 Add `--dry-run` to any command to see what it would do; it writes, signs and sends nothing.
+
+## Recovery (plan 1zp)
+
+Use this when the exchange host's disk, its database or its region is lost. It restores the
+journal, the key store and Kratos from the database backup (pgBackRest), the host secrets from
+the sealed copy (age), and proves the journal against the archive before anything serves.
+`fbx-recover-at` is a test fixture and is never part of it. Every step has a command, what it
+must print, and a stop line: on a stop line, stop, keep everything, and tell the owner.
+
+Two people (or a person and an agent) take part: the **operator**, who runs the steps, and the
+**witness**, who repeats the proofs of R8 from the evidence alone. Reopening needs both (R11).
+
+### Decide which disaster it is
+
+| Seen | Disaster | Fence (R1) | Restore | New generation |
+| --- | --- | --- | --- | --- |
+| The host is gone, its disk unreadable, or the instance terminated | D1 host or disk lost | stop or terminate, revoke sessions | R2-R10 onto a new host | no |
+| The host answers but PostgreSQL will not start, or its data fails its checks | D2 database corrupted, host alive | stop the host, revoke sessions; keep its volume, never restart its stack | R2-R10 onto a new host, never in place | no |
+| us-east-1 is down for hours, the primary bucket unreadable | D3 region lost | revoke sessions (instances unreachable) | R2-R10 in us-west-2, the journal from the backup bucket's verified run, then `restore new-generation` (not built yet: plan 1zp section 3.7) | yes |
+
+Record the time you decided (`T_d`, UTC) and the disaster in the evidence file
+`recovery-<date>.txt`; write every command's output there.
+
+### The steps
+
+**R1. Fence the old host (stop line).** It must never write to the bucket again.
+
+```bash
+aws ec2 stop-instances --region us-east-1 --instance-ids <old instance>
+aws ec2 describe-iam-instance-profile-associations --region us-east-1 --filters Name=instance-id,Values=<old instance> --query 'IamInstanceProfileAssociations[].AssociationId' --output text
+aws ec2 disassociate-iam-instance-profile --region us-east-1 --association-id <id>
+FENCE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+for role in fbx-pilot-cert-writer fbx-pilot-writer; do
+  aws iam put-role-policy --role-name "$role" --policy-name recovery-fence --policy-document \
+    '{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"*","Resource":"*","Condition":{"DateLessThan":{"aws:TokenIssueTime":"'"$FENCE"'"}}}]}'
+done
+```
+
+Expected: the instance `stopping` or `stopped`; no association left; both `put-role-policy`
+calls silent. **Stop if any call fails.** Instance credentials live up to 6 hours, so the session
+revocation is the fence, not the stop. (Rig equivalent: the records MinIO user's secret is
+rotated.)
+
+**R2. Read the archive's head, after the fence.** On the operator's machine or the new host:
+
+```bash
+docker run --rm -e AWS_REGION=us-east-1 -e FBX_BUCKET=<records bucket> <exchange image> check-records
+```
+
+Expected: `stop: end`, no `not on the chain` line, exit 0; write down `end: <gen>:<seq> <hash>`
+as `H_archive`. **Stop on a gap, a mismatch or several launch segments.**
+
+**R3. A new host, stack stopped.** Apply Terraform for the new host and run
+`deploy/aws/pilot-play.sh <deployed commit>` with the unit disabled, so nothing starts; the play
+writes the stack files and makes a fresh secrets directory. Then move that directory aside:
+`sudo mv /opt/fbx/state/secrets /opt/fbx/state/secrets.fresh`. Expected: `docker volume ls`
+shows no `fbx_postgres`. **Stop if it exists.**
+
+**R4. Unseal the host secrets.** On the new host, with the owner's age identity file brought by
+the owner (it is never kept on a host):
+
+```bash
+sudo -u fbx deploy/recovery/unseal-secrets.sh fbx-pilot-database-backup-688090942172-us-west-2-an newest <identity file> /opt/fbx/state/secrets
+```
+
+Expected: `unsealed secrets/<host>-<time>.tar.age into /opt/fbx/state/secrets: <n> files`, and
+`master_key`, `kratos.env`, `pgbackrest.env` among them. Then shred the identity file copy.
+**Stop if no sealed file is found.**
+
+**R5. Restore the database cluster.** Journal, key store and Kratos come back at one point:
+
+```bash
+export FBX_COMPOSE="-p fbx -f compose.yaml -f compose.identity.yaml -f compose.invites.yaml -f compose.cert.yaml -f compose.pilot.yaml -f compose.pilot-identity.yaml -f compose.backup.yaml"
+cd /opt/fbx/deploy && set -a && . /opt/fbx/host.env && set +a
+deploy/recovery/restore-database.sh newest
+```
+
+Expected: pgBackRest's `restore command end: completed successfully` and `restored into
+fbx_postgres in <n> s`. For a point in time instead of the newest WAL, pass
+`'YYYY-MM-DD HH:MM:SS+00'`; if the repository was tampered with, add the repository time from
+before the tampering as the second argument (`--repo-target-time`). **Stop on any error.**
+
+**R6. Start PostgreSQL alone and wait for it to finish recovery.**
+
+```bash
+docker compose $FBX_COMPOSE up -d --wait postgres
+docker compose $FBX_COMPOSE exec -T postgres psql -X -At -U postgres -c 'SELECT pg_is_in_recovery()'
+```
+
+Expected: `f`. **Stop if it stays `t` for 10 minutes.**
+
+**R7. Bring the journal level with the archive.**
+
+```bash
+docker compose $FBX_COMPOSE up --wait databases install
+docker compose $FBX_COMPOSE run --rm --no-deps exchange restore check
+docker compose $FBX_COMPOSE run --rm --no-deps exchange restore catch-up
+```
+
+Expected: `check` exits 3 (`"state":"behind"`, the archived segments after the restored
+database's last) or 0; `catch-up` exits 0 with `"state":"level"` and a `head` equal to
+`H_archive` from R2 (generation, sequence and hash). Exit 4 (`ahead`) after catch-up means
+rows past the archive that no client was ever told of: they are archived at the first start.
+**Stop on exit 2, or a head other than `H_archive`.** A start refuses a database behind the
+archive, so skipping this step cannot fork the archive.
+
+**R8. Prove, before anything serves (the witness repeats this).**
+
+1. Chain: R2's walk ends at `H_archive`; R7's head equals it.
+2. Accounts and identities: every `account_opened` in the journal has an `account` row and a
+   Kratos identity:
+
+   ```bash
+   docker compose $FBX_COMPOSE exec -T postgres psql -X -At -U postgres -d journal -c "SELECT count(*) FROM journal WHERE line::jsonb->>'kind' = 'account_opened'"
+   docker compose $FBX_COMPOSE exec -T postgres psql -X -At -U postgres -d identity -c "SELECT count(*) FROM account WHERE state = 'open'"
+   ```
+
+   Expected: equal counts (an account opened in the last minute before the disaster may be
+   missing from the key store: list it, contact its owner; its balance stays in the journal).
+3. Balances: after R9's start, each account's `/v1/balance` equals the last `balance` record of
+   that account and asset in the archive.
+
+**Stop on any difference.**
+
+**R9. Start the stack.** `sudo systemctl enable --now fbx-pilot`. Expected: the exchange logs
+`archive walk: <n> checked`, and `https://pilot.fbatchex.com/v1/markets` answers 200. Never set
+`FBX_LAUNCH_BESIDE` here: it is for a deliberate new journal after a certification wipe only.
+Then: a known tester signs in with password and TOTP; one of their API keys reads
+`/v1/balance`; a revoked key answers 401; their resting orders are listed; one new order is
+accepted and `restore check` (stack stopped, or from a second host) shows it archived.
+
+**R10. Backups again.** `deploy/database-backup.sh full` on the new host (a new timeline in the
+same repository), then `deploy/recovery/seal-secrets.sh /opt/fbx/state/secrets
+/opt/fbx/recovery-recipients <database backup bucket>`. Expected: `completed successfully` and
+`sealed s3://...`.
+
+**R11. Two approvals, then reopen.** The operator and the witness each sign the evidence file:
+
+```bash
+ssh-keygen -Y sign -f <own key> -n fbx-recovery recovery-<date>.txt
+ssh-keygen -Y verify -f deploy/recovery/allowed_signers -I <signer> -n fbx-recovery -s recovery-<date>.txt.sig < recovery-<date>.txt
+```
+
+Two different listed keys must verify. **Today both keys would be the owner's**: a known
+weakness that the real-money plan lists as "second key holder before testers". The owner
+decides reopening for production; certification reopens after both signatures.
+
+**R12. The old host.** Never start its stack again. In D2 keep its volume for evidence, the
+unit disabled (`systemctl disable --now fbx-pilot`), the fence policy in place until the host is
+terminated.
+
+### What can be lost
+
+- Journal: nothing a client was told succeeded (a reply waits for its segment in the bucket).
+  Rows the database held that were never archived were never acknowledged.
+- Key store and Kratos: changes in the last WAL interval (about 60 s) before the disaster:
+  a registration, a password or TOTP change, a certification key made or revoked (certification
+  keys are not journaled, so their revocations have no second copy). Production keys are
+  journaled and reconciled at start.
+- A certification journal's archive expires after 2 days (until the operator change below), so
+  only the database backup can restore it; it cannot be rebuilt from the archive alone.
+
+### Operator changes still to apply (not done here)
+
+- `terraform apply` of `deploy/aws/terraform/pilot/recovery.tf` (database backup bucket, rights,
+  freshness alarms, daily disk snapshots).
+- The test bucket's expiry (`stack.tf` `test_expiry_days`, the exchange's
+  `FBX_ARCHIVE_EXPIRY_DAYS`): the owner decided (2026-12-04) that the next test journal keeps
+  its whole archive; a deploy setting change for the operator, not applied.
+- The pilot host: `fbx-postgres` image in ECR, `compose.backup.yaml` in the unit, the backup and
+  sealing timers, and the owner's age recipients file at `/opt/fbx/recovery-recipients`.

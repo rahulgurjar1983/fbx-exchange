@@ -1,0 +1,33 @@
+services:
+  minio:
+    networks:
+      default: {}
+      s3:
+        aliases: [minio]
+  dbbackup:
+    image: fbx-minio:${FBX_TAG:-local}
+    pull_policy: never
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    user: "1000:1000"
+    command: ["server", "/data", "--address", ":9000", "--certs-dir", "/certs"]
+    environment:
+      MINIO_ROOT_USER: fbx-backup
+    env_file: ${FBX_RIG_DIR:?FBX_RIG_DIR must name the rig directory}/s3/dbbackup.env
+    volumes:
+      - dbbackup:/data
+      - ${FBX_RIG_DIR}/s3/certs:/certs:ro
+    ports:
+      - "127.0.0.1::9000"
+    networks:
+      s3:
+        aliases: [dbbackup]
+    restart: unless-stopped
+
+networks:
+  s3:
+    external: true
+    name: ${FBX_RIG_NETWORK:?FBX_RIG_NETWORK must name the rig's shared S3 network}
+
+volumes:
+  dbbackup:

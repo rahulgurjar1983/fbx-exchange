@@ -1,0 +1,31 @@
+services:
+  minio:
+    profiles: !override ["local-store"]
+  storage:
+    profiles: !override ["local-store"]
+  postgres:
+    networks:
+      default: {}
+      identity-store: {}
+      s3: {}
+  install:
+    depends_on: !override
+      databases: { condition: service_completed_successfully }
+    networks:
+      default: {}
+      s3: {}
+  exchange:
+    depends_on: !override
+      install: { condition: service_completed_successfully }
+      chrony: { condition: service_started }
+      kratos: { condition: service_started }
+    networks:
+      default: {}
+      clock: {}
+      identity-admin: {}
+      s3: {}
+
+networks:
+  s3:
+    external: true
+    name: ${FBX_RIG_NETWORK:?FBX_RIG_NETWORK must name the rig's shared S3 network}
