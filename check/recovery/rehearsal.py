@@ -423,8 +423,9 @@ def phase_restore():
     t = start()
     r = run([str(DEPLOY / "recovery" / "unseal-secrets.sh"), BACKUP_BUCKET, "newest", str(RIG / "owner" / "identity"),
              str(RIG / "restored" / "secrets")], env=seal_env(env, state), check=False)
-    record("R4.unseal", t, r.returncode, out=(r.stdout + r.stderr).strip()[-400:])
-    if r.returncode:
+    expected = "unsealed secrets/" in r.stdout and (RIG / "restored" / "secrets" / "master_key").exists()
+    record("R4.unseal", t, 0 if r.returncode == 0 and expected else 1, out=(r.stdout + r.stderr).strip()[-400:])
+    if r.returncode or not expected:
         raise RuntimeError("R4 failed")
     for name, key in (("exchange.env", "AWS_SECRET_ACCESS_KEY"), ("storage.env", "FBX_S3_SECRET")):
         path = RIG / "restored" / "secrets" / name
@@ -432,8 +433,10 @@ def phase_restore():
     t = start()
     r = run([str(DEPLOY / "recovery" / "restore-database.sh"), "newest"], env={**env, "FBX_COMPOSE": compose_text(RESTORED)},
             check=False, timeout=7200)
-    record("R5.restore_database", t, r.returncode, out=(r.stdout + r.stderr).strip()[-600:])
-    if r.returncode:
+    said = r.stdout + r.stderr
+    expected = "restore command end: completed successfully" in said and "restored into" in said
+    record("R5.restore_database", t, 0 if r.returncode == 0 and expected else 1, script_rc=r.returncode, out=said.strip()[-600:])
+    if r.returncode or not expected:
         raise RuntimeError("R5 failed")
     t = start()
     compose(RESTORED, env, "up", "-d", "postgres", timeout=1800)
@@ -444,6 +447,8 @@ def phase_restore():
             break
         time.sleep(2)
     record("R6.postgres", t, 0 if r.stdout.strip() == "f" else 1, in_recovery=r.stdout.strip())
+    if r.stdout.strip() != "f":
+        raise RuntimeError("R6 stop line: PostgreSQL did not leave recovery")
     t = start()
     compose(RESTORED, env, "run", "--rm", "install", timeout=1800)
     check = compose(RESTORED, env, "run", "--rm", "--no-deps", "-T", "exchange", "restore", "check", check=False, timeout=3600)
@@ -453,6 +458,8 @@ def phase_restore():
     save(state)
     record("R7.catch_up", t, catch.returncode, check_rc=check.returncode, check=check.stdout.strip()[-500:],
            catch_up=catch.stdout.strip()[-500:], stderr=(check.stderr + catch.stderr)[-500:], head_equals_archive=after.get("head") == h_archive)
+    if catch.returncode not in (0, 4) or after.get("head") != h_archive:
+        raise RuntimeError("R7 stop line: catch-up refused or its head is not the archive's")
     t = start()
     q = lambda db, sql: compose(RESTORED, env, "exec", "-T", "postgres", "psql", "-X", "-At", "-U", "postgres", "-d", db, "-c", sql).stdout.strip()
     opened = int(q("journal", "SELECT count(*) FROM journal WHERE line::jsonb->>'kind' = 'account_opened'"))
