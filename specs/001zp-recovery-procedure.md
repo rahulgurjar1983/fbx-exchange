@@ -335,3 +335,29 @@ session revocation), AWS's Object Lock and its interaction with lifecycle rules,
 latency and cost, and instance-role credentials (`repo1-s3-key-type=auto`) in a container with
 IMDSv2 hop limit 2. These are checked offline by `terraform test` (policy text) and live by the
 operator at rollout (IAM simulation as in runbook row 11).
+
+## 4. What was built (part 3)
+
+Owner decisions of 2026-12-04: the test pilot keeps its whole archive from the next journal (an
+operator change, not applied); the daily disk snapshot stays as the second line; `new-generation`
+needs two distinct listed approver keys, both the owner's today (a known weakness: "second key
+holder before testers" in the real-money plan).
+
+| Part | Where | Checked by |
+| --- | --- | --- |
+| A start refuses a database behind the archive, naming `restore catch-up` | `fbx_io::Archiver::reconcile`, one listing after the last defined key | `a_start_whose_database_is_behind_the_archive_is_refused_and_puts_nothing` |
+| A journal that has archived nothing refuses a bucket holding other journals' segments, unless `FBX_LAUNCH_BESIDE` names them (refused in production) | `reconcile`; a bucket that cannot be listed at start defers the check to the first put, so a fresh journal still serves into a records outage | `an_empty_journal_refuses_a_bucket_that_holds_another_journal`, `..._launches_beside_generations_it_was_told_of`, `..._on_an_empty_bucket_starts_as_before`, binary `production_refuses_a_launch_beside_...`, `a_launch_beside_names_only_generations`; the existing `a_bucket_that_never_answers_is_a_records_outage_the_loop_journals` caught the first version, which refused that start |
+| `fbx-exchange restore check|catch-up [--generation]` | `fbx_io::restore`, `fbx-api` main | `catch_up_brings_a_database_behind_...`, `catch_up_rebuilds_an_empty_journal_from_the_archive_alone`, `catch_up_refuses_an_archived_object_that_is_not_the_next_segment_...`, binary `restore_refuses_a_malformed_command_before_it_connects` |
+| The reconcile path's budget gains a bucket listing step | `fbx-budget` `Op::BucketList`, `PATHS` "reconcile" | `fbx-budget` tests |
+| Database backup bucket (us-west-2, COMPLIANCE 35 days), writer rights, freshness alarms, daily disk snapshots | `deploy/aws/terraform/pilot/recovery.tf` | `tests/recovery.tftest.hcl` (6 runs) |
+| PostgreSQL image with pgBackRest and age; WAL archiving overlay; backup script; sealed secrets; database restore | `deploy/postgres/Dockerfile`, `deploy/compose.backup.yaml`, `deploy/database-backup.sh`, `deploy/recovery/*.sh` | the rehearsal (section 5) |
+| Runbook | `docs/pilot-runbook.md`, "Recovery (plan 1zp)" | the rehearsal follows it |
+
+**Change from the design (3.2, B2):** the sealed copy holds the whole secrets directory, not a
+list: the restored databases keep their role passwords, so the restore needs no password reset,
+and the pgBackRest cipher pass comes back before the database restore that needs it.
+
+**Not built yet:** `restore new-generation` (D3, region loss) with the signed approvals file and
+`deploy/recovery/allowed_signers`; the host timers for backups, the freshness metric and sealing;
+the `fbx-postgres` image in ECR and in `push-images.sh` and the rollout's digests (five images);
+a test for the deferred used-bucket check at the first put.
