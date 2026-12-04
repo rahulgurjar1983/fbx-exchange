@@ -59,8 +59,7 @@ def kind(records, name):
 
 def btc(sats):
     whole, frac = divmod(sats, 100_000_000)
-    text = f"{whole}.{frac:08d}".rstrip("0").rstrip(".")
-    return text
+    return f"{whole}.{frac:08d}"
 
 
 def post_checkpoints(stop):
@@ -169,8 +168,8 @@ def expected_limits(records, today, extra=0):
     return btc(int(limits["day"]) - mine), btc(int(limits["exchange_day"]) - everyone)
 
 
-LIMITS = re.compile(r"^At least 0\.0001 BTC\. On (\d{4}-\d\d-\d\d) \(UTC\) you can withdraw up to ([0-9.]+) BTC more; the exchange "
-                    r"as a whole up to ([0-9.]+) BTC more\. As of \d\d:\d\d:\d\d UTC\. " + re.escape(FEE) + "$")
+LIMITS = re.compile(r"^At least 0\.00010000 BTC\. On (\d{4}-\d\d-\d\d) \(UTC\) you can withdraw up to (\d+\.\d{8}) BTC more; the exchange "
+                    r"as a whole up to (\d+\.\d{8}) BTC more\. As of \d\d:\d\d:\d\d UTC\. " + re.escape(FEE) + "$")
 
 
 def limits_say(page, records, extra=0):
@@ -188,23 +187,99 @@ def limits_today(t):
     limits_say(t.page, t.records)
 
 
+UNKNOWN_STATUS = "Received, not credited: it came from a wallet that is not on the owner's list. Contact us."
+RAW_KIND = re.compile(r"\b[a-z]+_[a-z_]+\b")
+BTC_FIXED = re.compile(r"^\d+\.\d{8}$")
+USDT_FIXED = re.compile(r"^\d+\.\d{6}$")
+
+
+def short(full):
+    return f"{full[:8]}…{full[-8:]}"
+
+
+def rows(page, name):
+    return page.get_by_role("list", name=name).locator("li.funds-row")
+
+
+def cell(row, name):
+    shown = f"[data-cell={name}] summary" if name in ("id", "to") else f"[data-cell={name}]"
+    return row.locator(shown)
+
+
+def row_with(page, name, **cells):
+    found = rows(page, name)
+    for key, text in cells.items():
+        shown = f"[data-cell={key}] summary" if key in ("id", "to") else f"[data-cell={key}]"
+        found = found.filter(has=page.locator(shown, has_text=re.compile("^" + re.escape(text) + "$")))
+    return found
+
+
 def unknown_sender_not_credited(t):
     stranger = [r for r in kind(t.records, "deposit_suspense") if r["body"]["reason"] == "unknown_origin"][0]["body"]["identity"]
-    amount = str(int(stranger["amount"]) // 1_000_000)
-    line = (f"Received, not credited: {amount} USDT; it came from a wallet that is not on the owner's list. Contact us.")
-    expect(t.page.get_by_role("list", name="Deposits").get_by_text(line, exact=True)).to_be_visible()
+    amount = f"{int(stranger['amount']) // 1_000_000}.{int(stranger['amount']) % 1_000_000:06d} USDT"
+    row = row_with(t.page, "Deposits", kind="Deposit", amount=amount, status=UNKNOWN_STATUS, id=short(stranger["txid"]))
+    expect(row).to_have_count(1)
+    row.locator("[data-cell=id] summary").click()
+    expect(row.locator("[data-cell=id] code")).to_have_text(stranger["txid"])
+    row.locator("[data-cell=id] summary").click()
 
 
 def history_states(t):
-    rows = t.page.get_by_role("list", name="Withdrawals").get_by_role("listitem")
-    expect(rows.filter(has_text=re.compile(r"BTC to .*\. Completed: transaction [0-9a-f]{64}, in block 870007\."))).to_have_count(1)
-    expect(rows.filter(has_text=re.compile(r"USDT to .*\. Completed"))).to_have_count(1)
+    sent = [r["body"] for r in kind(t.records, "withdrawal_completed")]
+    btc_tx = [b["txid"] for b in sent if b["block"]["height"] == 870007][0]
+    expect(row_with(t.page, "Withdrawals", kind="Withdrawal", amount="0.00020000 BTC", status="Completed",
+                    when="block 870007", id=short(btc_tx))).to_have_count(1)
+    expect(row_with(t.page, "Withdrawals", kind="Withdrawal", amount="10.000000 USDT", status="Completed")).to_have_count(1)
 
 
 def ambiguous_words(t):
-    said = t.page.evaluate("window.fbxWithdrawalWords({state: 'ambiguous'})")
+    said = t.page.evaluate("window.fbxFundsStatus({state: 'ambiguous'})")
     if said != AMBIGUOUS:
-        sys.exit(f"an ambiguous withdrawal reads {said!r}")
+        sys.exit(f"an ambiguous withdrawal row reads {said!r}")
+
+
+def one_precision_per_asset(t):
+    page = t.page
+    b.show(page, "Funds")
+    for label in ("BTC available", "BTC reserved", "BTC held for withdrawals"):
+        expect(page.get_by_label(label, exact=True)).to_have_text(BTC_FIXED)
+    for label in ("USDT available", "USDT reserved", "Fee reserved"):
+        expect(page.get_by_label(label, exact=True)).to_have_text(USDT_FIXED)
+    for name in ("Deposits", "Withdrawals"):
+        for text in rows(page, name).locator("[data-cell=amount]").all_inner_texts():
+            number, asset = text.rsplit(" ", 1)
+            if not (BTC_FIXED if asset == "BTC" else USDT_FIXED).match(number):
+                sys.exit(f"the {name} row amount {text!r} is not at the asset's one precision")
+
+
+def no_raw_record_names(t):
+    page = t.page
+    b.show(page, "Trade")
+    recent = page.get_by_role("list", name="Recent activity").get_by_role("listitem")
+    expect(recent.first).to_be_visible()
+    shown = recent.all_inner_texts()
+    b.show(page, "History")
+    page.wait_for_timeout(500)
+    shown += page.get_by_role("list", name="History").get_by_role("listitem").all_inner_texts()
+    raw = [line for line in shown if RAW_KIND.search(line)]
+    if raw:
+        sys.exit(f"activity shows raw record names: {raw[:5]}")
+    b.show(page, "Funds")
+
+
+def nothing_overflows_at_390_px(t):
+    page = t.page
+    page.set_viewport_size(SIZES["phone"])
+    try:
+        for view in views(page):
+            b.show(page, view)
+            page.wait_for_timeout(500)
+            wide = page.evaluate("[document.scrollingElement.scrollWidth, document.scrollingElement.clientWidth]")
+            if wide[0] > wide[1]:
+                sys.exit(f"the {view} view is {wide[0]} px wide in a {wide[1]} px window")
+    finally:
+        page.set_viewport_size(SIZES["desktop"])
+        b.show(page, "Funds")
 
 
 def review(page, to, amount):
@@ -244,7 +319,7 @@ def new_address_step_and_fee(t):
     page = t.page
     review(page, FRESH_BC1, "0.0001")
     region = withdraw(page)
-    expect(region.get_by_text(f"Send 0.0001 BTC on Bitcoin mainnet to {FRESH_BC1}? {FEE} This cannot be undone once it is sent.",
+    expect(region.get_by_text(f"Send 0.00010000 BTC on Bitcoin mainnet to {FRESH_BC1}? {FEE} This cannot be undone once it is sent.",
                               exact=True)).to_be_visible()
     send = region.get_by_role("button", name="Send withdrawal", exact=True)
     region.get_by_label(TICK, exact=True).check()
@@ -271,13 +346,18 @@ def known_address_sends(t):
     owner = [r for r in kind(t.records, "owner_wallet_added") if r["body"]["rail"] == RAIL][0]["body"]["address"]
     review(page, owner, "0.0001")
     region = withdraw(page)
-    expect(region.get_by_text(f"Send 0.0001 BTC on Bitcoin mainnet to {owner}? {FEE} This cannot be undone once it is sent.",
+    expect(region.get_by_text(f"Send 0.00010000 BTC on Bitcoin mainnet to {owner}? {FEE} This cannot be undone once it is sent.",
                               exact=True)).to_be_visible()
     expect(region.get_by_label(NEW_ADDRESS, exact=True)).to_have_count(0)
     region.get_by_label(TICK, exact=True).check()
     b.write(page, region.get_by_role("button", name="Send withdrawal", exact=True))
-    rows = page.get_by_role("list", name="Withdrawals").get_by_role("listitem")
-    expect(rows.filter(has_text=re.compile(r"0\.0001 BTC to " + re.escape(owner) + r"\. Requested: waiting to be sent\."))).to_have_count(1)
+    newest = rows(page, "Withdrawals").first
+    expect(cell(newest, "amount")).to_have_text("0.00010000 BTC")
+    expect(cell(newest, "status")).to_have_text("Requested: waiting to be sent")
+    expect(cell(newest, "to")).to_have_text(short(owner))
+    expect(newest.get_by_role("button", name="Cancel", exact=True)).to_be_visible()
+    btc_rows = rows(page, "Deposits").filter(has=page.locator("[data-cell=amount]", has_text=re.compile(r" BTC$")))
+    expect(cell(btc_rows.first, "amount")).to_have_text("0.00020000 BTC")
     limits_say(page, t.records, extra=10_000)
 
 
@@ -288,6 +368,9 @@ def paused_rail(t):
     region = funds(t.page)
     expect(region.get_by_text(PAUSED, exact=True)).to_be_visible()
     expect(region.locator("#deposit-address")).to_be_hidden()
+    expect(region.get_by_text(REAL_DEPOSIT, exact=True)).to_be_hidden()
+    expect(region.get_by_label(TO_LABEL, exact=True)).to_be_hidden()
+    expect(region.get_by_role("button", name="Review", exact=True)).to_be_hidden()
 
 
 def screenshots(t):
@@ -346,7 +429,10 @@ CHECKS = [
     ("a_testnet_legacy_or_mistyped_address_sends_nothing", address_checks),
     ("a_new_address_needs_its_last_4_characters_and_the_fee_shows_first", new_address_step_and_fee),
     ("a_known_owner_address_sends_and_the_limit_line_counts_it", known_address_sends),
-    ("a_paused_rail_says_so_and_hides_the_address", paused_rail),
+    ("each_asset_shows_one_precision_in_balances_and_funds_rows", one_precision_per_asset),
+    ("recent_activity_and_history_show_no_raw_record_names", no_raw_record_names),
+    ("no_view_overflows_sideways_at_390_px", nothing_overflows_at_390_px),
+    ("a_paused_rail_shows_only_its_pause_line", paused_rail),
     ("screenshots_show_no_test_words_in_either_theme_or_size", screenshots),
 ]
 

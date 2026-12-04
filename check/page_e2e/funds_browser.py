@@ -369,7 +369,7 @@ def history_to_the_end(t):
 
 def held(t):
     page = t.page
-    expect(page.get_by_label("BTC held for withdrawals")).to_have_text("0")
+    expect(page.get_by_label("BTC held for withdrawals")).to_have_text("0.00000000")
     csrf = b.session(page)["csrf"]
     body = {"asset": "BTC", "network": "bitcoin-testnet4", "to": "tb1pqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqkgkkf5",
             "amount": "0.0001", "client_id": 4242}
@@ -384,7 +384,7 @@ def held(t):
     given = page.request.get("/v1/balance").json()["btc_held"]
     if given != "0.0001":
         b.fail(f"the exchange gives btc_held {given!r}")
-    expect(page.get_by_label("BTC held for withdrawals")).to_have_text(given)
+    expect(page.get_by_label("BTC held for withdrawals")).to_have_text(btc8(given))
     expect(page.get_by_label("BTC available")).to_have_text("0.00030000")
 
 
@@ -1144,7 +1144,7 @@ def failed(t):
     t.held_after_failed = page.request.get("/v1/balance").json()["btc_held"]
     if t.held_after_failed == held:
         b.fail(f"the failed withdrawal's hold did not return: btc_held stayed {held}")
-    expect(page.get_by_label("BTC held for withdrawals")).to_have_text(t.held_after_failed)
+    expect(page.get_by_label("BTC held for withdrawals")).to_have_text(btc8(t.held_after_failed))
 
 
 def reversal(t):
@@ -1158,7 +1158,7 @@ def reversal(t):
     given = page.request.get("/v1/balance").json()["btc_held"]
     if given == t.held_after_failed:
         b.fail("the failure reversal did not take the hold again")
-    expect(page.get_by_label("BTC held for withdrawals")).to_have_text(given)
+    expect(page.get_by_label("BTC held for withdrawals")).to_have_text(btc8(given))
 
 
 def two_attempts(t):
@@ -2709,6 +2709,11 @@ def other_rows_never_shown(t):
     recorder_sees(t, cd.BOUND, "f0" * 32)
 
 
+def btc8(text):
+    whole, _, frac = text.partition(".")
+    return f"{int(whole)}.{(frac + '0' * 8)[:8]}"
+
+
 REAL_WORDS = ["REAL MONEY", "Bitcoin mainnet", "USDT on Ethereum", "owner's list"]
 
 
@@ -2739,7 +2744,7 @@ CHECKS = [
     ("a_removed_then_reincluded_deposit_shows_removed_then_pending", removed_then_reincluded),
     ("suspense_shows_operator_review_and_is_not_available", suspense),
     ("deposit_history_follows_next_to_the_end", history_to_the_end),
-    ("held_btc_shows_as_given_and_nonzero_after_a_request", held),
+    ("held_btc_shows_at_8_decimals_and_nonzero_after_a_request", held),
     ("a_failed_funds_read_shows_last_updated_then_not_current_after_30_s", failed_read),
     ("a_limit_change_shows_without_navigation_and_a_failed_rails_read_marks_it_not_current", limit_change),
     ("a_failed_balance_read_marks_balances_not_current_while_funds_reads_succeed", balance_stale),
