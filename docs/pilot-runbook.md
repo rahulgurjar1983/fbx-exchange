@@ -742,3 +742,30 @@ the identity holds no exchange account (`totp`). Once it holds one, `totp` refus
 account: tell the tester a lost device on an open account means a new account and its faucet
 balance is lost, have them cancel open orders, then run `abandon`. A way back in that keeps the
 account is issue #187.
+
+## Operator keys and signed records (plan 1zq)
+
+The owner makes these himself, on his own devices; no agent, server or repository ever holds the
+private halves. One kind of key serves both the journal's signed records and recovery approvals
+(plan 1zp's `ssh-keygen -Y sign -n fbx-recovery`).
+
+1. On the first device: `ssh-keygen -t ed25519 -C fbx-operator-1 -f ~/.ssh/fbx-operator-1`, with a
+   passphrase. On the second device: the same with `fbx-operator-2`. Not `-t ed25519-sk`: a FIDO
+   key's signatures do not verify as the journal's plain Ed25519.
+2. Copy each passphrase-protected private file once to an offline USB stick; keep the two sticks
+   in different places. A lost key cannot be replaced in a running journal.
+3. Send only the two `.pub` lines. `fbx-operator key fbx-operator-1.pub` prints the 64 hex
+   characters the launch terms' `operators` name; the same lines go into
+   `deploy/recovery/allowed_signers`.
+4. After launch, read the journal's identity once and keep it:
+   `fbx-operator identity --server https://localhost:9444 --ca ca.pem --cert op.pem --key op-key.pem --out journal.pin`
+   (through the Session Manager forward); check its launch hash against the launch ceremony's
+   record.
+5. To sign: `ssh-add ~/.ssh/fbx-operator-1`, then `fbx-operator sign request.json --pin journal.pin --public-key ~/.ssh/fbx-operator-1.pub`,
+   then `ssh-add -d ~/.ssh/fbx-operator-1`. Send the file to the other device for the second
+   signature where two are needed, then `fbx-operator submit request.json --pin journal.pin --server … --ca … --cert … --key …`.
+6. To stop a rail at once with either key alone:
+   `fbx-operator pause --rail BTC/bitcoin --pin journal.pin --public-key ~/.ssh/fbx-operator-1.pub --server … --ca … --cert … --key …`.
+   Resuming needs both keys.
+
+Add `--dry-run` to any command to see what it would do; it writes, signs and sends nothing.
