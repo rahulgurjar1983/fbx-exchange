@@ -1,0 +1,26 @@
+[package]
+name = "fbx-operator"
+description = "The FBX operator's command line: builds a signed pilot record, shows it in plain words, signs it through ssh-agent and submits it to the operator listener"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "fbx-operator"
+path = "src/main.rs"
+
+[dependencies]
+base64 = "0.22"
+fbx-journal = { path = "../fbx-journal" }
+rand = "0.9"
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt"] }
+
+[dev-dependencies]
+ed25519-dalek = "3"
+tempfile = "3"

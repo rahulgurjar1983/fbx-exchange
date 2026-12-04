@@ -23,6 +23,7 @@ num-bigint = "0.4"
 
 [dev-dependencies]
 bitcoin = "0.32"
+fbx-operator = { path = "../fbx-operator" }
 fbx-io = { path = "../fbx-io", features = ["test-util"] }
 fbx-test-db = { path = "../fbx-test-db" }
 ed25519-dalek = "3"

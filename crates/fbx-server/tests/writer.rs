@@ -16874,3 +16874,156 @@ async fn an_ambiguous_report_with_a_fee_resolved_not_paid_books_its_fee_once_wit
     );
     replays_alike(&w, writer).await;
 }
+
+/// The pin of the writer's journal: its launch hash, its generation now and its two keys.
+async fn tool_pin(writer: &mut Writer) -> fbx_operator::Pin {
+    let mut operators =
+        operators().map(|k| OperatorKey::from_bytes(k.verifying_key().to_bytes()));
+    operators.sort();
+    fbx_operator::Pin {
+        launch_hash: writer.launch_hash().await.expect("the launch hash"),
+        generation: writer.head().generation(),
+        mainnet: true,
+        operators,
+    }
+}
+
+/// A record the operator tool drafts and adds the named operators' signatures to.
+fn tool_event(
+    pin: &fbx_operator::Pin,
+    kind: &str,
+    fields: &[(&str, &str)],
+    nonce: u128,
+    signers: &[usize],
+) -> CustodyEvent {
+    let fields: Vec<(String, String)> = fields
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect();
+    let mut request = fbx_operator::draft(kind, &fields, pin, nonce).expect("a draft");
+    let message = fbx_operator::message(&request).expect("the message");
+    let keys = operators();
+    for n in signers {
+        fbx_operator::add_signature(
+            &mut request,
+            operator_key(&keys[*n]),
+            keys[*n].sign(&message).to_bytes(),
+        )
+        .expect("a signature");
+    }
+    fbx_operator::event(&request).expect("an event")
+}
+
+fn operator_reads(writer: &Writer) -> String {
+    format!(
+        "{:?}\n{:?}\n{:?}\n{}",
+        ["BTC/bitcoin", "ETH/ethereum", "USDT/ethereum"].map(|r| writer.rail_state(r)),
+        writer.watch("BTC/bitcoin"),
+        writer.account_withdrawals(PILOT_A001),
+        writer.owner_wallet_active(
+            "USDT/ethereum",
+            "0x000000000000000000000000000000000000dead",
+            UtcMicros::new(PILOT_NOW + 26 * 3_600_000_000)
+        )
+    )
+}
+
+#[tokio::test]
+async fn operator_records_the_tool_signs_are_taken_by_the_writer_and_a_replay_reads_the_same() {
+    let w = world().await;
+    let mut writer = mainnet_writer(&w, mainnet_journal().len()).await;
+    let pin = tool_pin(&mut writer).await;
+    let now = pilot_now();
+    for (nonce, (kind, fields, signers)) in (0x4000_u128..).zip([
+        (
+            "pilot_account_enrolled",
+            vec![("account", "0000000000000000000000000000a003"), ("seat", "maker")],
+            vec![0, 1],
+        ),
+        (
+            "owner_wallet_added",
+            vec![
+                ("rail", "USDT/ethereum"),
+                ("address", "0x000000000000000000000000000000000000dead"),
+                ("active_at", "2026-11-22T23:26:40.000000Z"),
+                ("evidence", "an EIP-191 proof"),
+            ],
+            vec![0, 1],
+        ),
+        ("rail_paused", vec![("rail", "ETH/ethereum")], vec![0]),
+    ]) {
+        writer
+            .pilot_inventory(tool_event(&pin, kind, &fields, nonce, &signers), now)
+            .await
+            .unwrap_or_else(|e| panic!("{kind}: {e}"));
+    }
+    assert!(!writer.rail_state("ETH/ethereum").paused.is_empty(), "one key paused it");
+    refused(
+        "a resume with one key",
+        writer
+            .pilot_inventory(tool_event(&pin, "rail_resumed", &[("rail", "ETH/ethereum")], 0x4010, &[1]), now)
+            .await,
+    );
+    writer
+        .pilot_inventory(tool_event(&pin, "rail_resumed", &[("rail", "ETH/ethereum")], 0x4011, &[0, 1]), now)
+        .await
+        .expect("both keys resume");
+    let mut other = pin.clone();
+    other.generation = Generation::new(pin.generation.get() ^ 1);
+    refused(
+        "a record signed for another generation",
+        writer
+            .pilot_inventory(tool_event(&other, "rail_closing", &[("rail", "ETH/ethereum")], 0x4012, &[0, 1]), now)
+            .await,
+    );
+    let reads = operator_reads(&writer);
+    writer.release().await.expect("a clean stop");
+    let db = JournalDb::connect(&w.writer_url, "replay", LEASE)
+        .await
+        .expect("the lease is free");
+    let replayed = Writer::start_from_launch(
+        db,
+        w.store.clone(),
+        mainnet_journal()[0].position.generation(),
+        pilot_now(),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("a replay from the launch");
+    assert_eq!(operator_reads(&replayed), reads, "a replay reaches the same state");
+}
+
+#[tokio::test]
+async fn an_ambiguous_withdrawal_resolved_with_the_tool_s_record_returns_the_hold() {
+    let w = world().await;
+    let mut writer = mainnet_writer(&w, W27_SENT_AT).await;
+    w27_ambiguous(&mut writer, w27_proof(STRANGER_SPEND), 0).await;
+    let pin = tool_pin(&mut writer).await;
+    let resolution = |signers: &[usize], nonce| {
+        tool_event(
+            &pin,
+            "attempt_resolved",
+            &[
+                ("id", "27"),
+                ("attempt", "1"),
+                ("occurrence", "1"),
+                ("outcome", "not_paid"),
+                ("block.hash", &"ab".repeat(32)),
+                ("block.height", "870009"),
+                ("evidence", "both operators read the chain"),
+            ],
+            nonce,
+            signers,
+        )
+    };
+    refused(
+        "one operator",
+        writer.pilot_inventory(resolution(&[0], 0x5001), pilot_now()).await,
+    );
+    writer
+        .pilot_inventory(resolution(&[0, 1], 0x5002), pilot_now())
+        .await
+        .expect("both operators");
+    assert_eq!(w27_books(&mut writer).0, WithdrawalState::Failed);
+    replays_alike(&w, writer).await;
+}

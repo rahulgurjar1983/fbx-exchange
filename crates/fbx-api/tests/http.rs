@@ -19815,3 +19815,208 @@ async fn a_mainnet_withdrawal_to_an_address_off_the_owner_list_is_answered_owner
     assert_head(&s, head, "a refused withdrawal writes nothing").await;
     next_request_served(&s, &clock, &key).await;
 }
+
+const PILOT_OPERATOR_SECRETS: [&str; 2] = [
+    "14fccbaaa7255c078b5b5e2f9a5ec60c07203b626d43ca0f45b981142b9b00d8",
+    "490f5dbe7691ae36109623d12506fbbd4582b1603ac948d012cd15dbac16104d",
+];
+
+fn pilot_operator(n: usize) -> SigningKey {
+    let secret = PILOT_OPERATOR_SECRETS[n];
+    let bytes: Vec<u8> = (0..secret.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&secret[i..i + 2], 16).expect("hex"))
+        .collect();
+    SigningKey::from_bytes(&bytes.try_into().expect("32 bytes"))
+}
+
+/// A record the operator tool drafts for the served journal and signs with the named vector
+/// operators: the tool builds the signed message, each key signs it, the tool adds the signature.
+fn tool_record(
+    pin: &fbx_operator::Pin,
+    kind: &str,
+    fields: &[(&str, &str)],
+    nonce: u128,
+    signers: &[usize],
+) -> fbx_operator::Request {
+    let fields: Vec<(String, String)> = fields
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect();
+    let mut request = fbx_operator::draft(kind, &fields, pin, nonce).expect("the tool drafts it");
+    let message = fbx_operator::message(&request).expect("the signed message");
+    for n in signers {
+        let key = pilot_operator(*n);
+        fbx_operator::add_signature(
+            &mut request,
+            OperatorKey::from_bytes(key.verifying_key().to_bytes()),
+            key.sign(&message).to_bytes(),
+        )
+        .expect("a signature the tool takes");
+    }
+    request
+}
+
+async fn operator_identity(s: &Server) -> (u16, Value) {
+    use axum::body::Body as HttpBody;
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+    let request = axum::http::Request::builder()
+        .method("GET")
+        .uri("/operator/v1/identity")
+        .body(HttpBody::empty())
+        .expect("request");
+    let response = fbx_api::internal::operator_api(s.app.service_handle())
+        .oneshot(request)
+        .await
+        .expect("response");
+    let status = response.status().as_u16();
+    let body = response
+        .into_body()
+        .collect()
+        .await
+        .expect("a body")
+        .to_bytes();
+    (
+        status,
+        serde_json::from_slice(&body).unwrap_or(Value::Null),
+    )
+}
+
+#[tokio::test]
+async fn every_signed_pilot_record_the_tool_builds_is_taken_on_its_operator_route() {
+    let p = parts().await;
+    let (writer, records) = pilot_writer(&p, pilot_records().len()).await;
+    let (s, clock) = pilot_server(p, writer).await;
+    let (status, identity) = ticking(&clock, operator_identity(&s)).await;
+    assert_eq!(status, 200, "{identity}");
+    let pin = fbx_operator::Pin::parse(&identity.to_string()).expect("the identity is a pin");
+    assert_eq!(pin.launch_hash, records[0].hash().expect("the launch hash"));
+    assert_eq!(
+        pin.generation,
+        records.last().expect("a record").position.generation()
+    );
+    assert!(pin.mainnet);
+    let operator = || fbx_api::internal::operator_api(s.app.service_handle());
+    let taken = [
+        tool_record(
+            &pin,
+            "pilot_account_enrolled",
+            &[("account", "0000000000000000000000000000a003"), ("seat", "maker")],
+            0x2001,
+            &[0, 1],
+        ),
+        tool_record(
+            &pin,
+            "owner_wallet_added",
+            &[
+                ("rail", "USDT/ethereum"),
+                ("address", "0x000000000000000000000000000000000000dead"),
+                ("active_at", "2026-11-22T23:26:40.000000Z"),
+                ("evidence", "an EIP-191 proof"),
+            ],
+            0x2002,
+            &[0, 1],
+        ),
+        tool_record(
+            &pin,
+            "owner_wallet_removed",
+            &[("rail", "USDT/ethereum"), ("address", PILOT_OWNER_WALLET)],
+            0x2003,
+            &[0, 1],
+        ),
+        tool_record(
+            &pin,
+            "house_address",
+            &[
+                ("rail", "BTC/bitcoin"),
+                ("asset", "BTC"),
+                ("address", "bc1qpctyyuvqjvnka5w0y4pca2dtr25hvvtkpc9t35"),
+            ],
+            0x2004,
+            &[0, 1],
+        ),
+        tool_record(&pin, "rail_paused", &[("rail", "ETH/ethereum")], 0x2005, &[1]),
+        tool_record(&pin, "rail_resumed", &[("rail", "ETH/ethereum")], 0x2006, &[0, 1]),
+        tool_record(&pin, "rail_closing", &[("rail", "USDT/ethereum")], 0x2007, &[0, 1]),
+    ];
+    for request in taken {
+        let head = journal_head(&s).await;
+        let path = format!("/operator/v1/pilot/{}", request.kind);
+        let (status, answer) =
+            ticking(&clock, post_json(operator(), &path, request.body.clone())).await;
+        assert_eq!(status, 200, "{}: {answer}", request.kind);
+        assert_eq!(answer["first"], true, "{}: {answer}", request.kind);
+        let written = requested_after(&s, head).await;
+        assert!(
+            written.iter().any(|r| r.to_line().expect("a line").contains(&format!(
+                "\"kind\":\"{}\"",
+                request.kind
+            ))),
+            "{}: the record is journaled",
+            request.kind
+        );
+    }
+    let rail = ticking(
+        &clock,
+        s.app.service_handle().rail_state("ETH/ethereum".to_owned()),
+    )
+    .await
+    .expect("the rail state");
+    assert!(rail.paused.is_empty(), "paused by one key, resumed by both");
+}
+
+#[tokio::test]
+async fn an_operator_route_refuses_one_key_where_two_are_needed_a_service_cause_and_another_kind() {
+    let p = parts().await;
+    let (writer, _) = pilot_writer(&p, pilot_records().len()).await;
+    let (s, clock) = pilot_server(p, writer).await;
+    let (_, identity) = ticking(&clock, operator_identity(&s)).await;
+    let pin = fbx_operator::Pin::parse(&identity.to_string()).expect("a pin");
+    let operator = || fbx_api::internal::operator_api(s.app.service_handle());
+    let mut service_cause = tool_record(&pin, "rail_paused", &[("rail", "ETH/ethereum")], 0x3003, &[]);
+    service_cause.body["cause"] = json!("node");
+    let refused = [
+        (
+            "/operator/v1/pilot/rail_resumed",
+            tool_record(&pin, "rail_resumed", &[("rail", "BTC/bitcoin")], 0x3001, &[0]).body,
+        ),
+        (
+            "/operator/v1/pilot/rail_closing",
+            tool_record(&pin, "rail_closing", &[("rail", "ETH/ethereum")], 0x3002, &[1]).body,
+        ),
+        ("/operator/v1/pilot/rail_paused", service_cause.body),
+        (
+            "/operator/v1/pilot/rail_closing",
+            tool_record(&pin, "rail_resumed", &[("rail", "BTC/bitcoin")], 0x3004, &[0, 1]).body,
+        ),
+        (
+            "/operator/v1/pilot/attempt_resolved",
+            tool_record(
+                &pin,
+                "attempt_resolved",
+                &[
+                    ("id", "27"),
+                    ("attempt", "1"),
+                    ("occurrence", "2"),
+                    ("outcome", "not_paid"),
+                    ("block.hash", &"ab".repeat(32)),
+                    ("block.height", "870009"),
+                    ("evidence", "a completed withdrawal is not ambiguous"),
+                ],
+                0x3005,
+                &[0, 1],
+            )
+            .body,
+        ),
+    ];
+    for (path, body) in refused {
+        let head = journal_head(&s).await;
+        let (status, answer) = ticking(&clock, post_json(operator(), path, body)).await;
+        assert!(
+            (400..500).contains(&status),
+            "{path} refuses: {status} {answer}"
+        );
+        assert_head(&s, head, "a refused operator record writes nothing").await;
+    }
+}

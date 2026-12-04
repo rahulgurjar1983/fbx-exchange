@@ -1,0 +1,435 @@
+#![doc = "The operator tool against a real `ssh-agent` and `ssh-keygen` (plan 1zq): every signed pilot record it builds verifies as the writer verifies it, a two-key record with one signature is refused, a record for another journal is refused before the agent is asked, and a dry run changes nothing."]
+
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
+
+use base64::Engine;
+use fbx_journal::{Generation, OperatorKey, Record, RecordHash};
+use fbx_operator::{Agent, Pin, Request};
+
+const SECRETS: [&str; 2] = [
+    "14fccbaaa7255c078b5b5e2f9a5ec60c07203b626d43ca0f45b981142b9b00d8",
+    "490f5dbe7691ae36109623d12506fbbd4582b1603ac948d012cd15dbac16104d",
+];
+
+fn required(tool: &str) {
+    let found = Command::new(tool)
+        .arg("-h")
+        .output()
+        .unwrap_or_else(|e| panic!("{tool} is required for these tests: {e}"));
+    drop(found);
+}
+
+fn ssh_string(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend_from_slice(&u32::try_from(bytes.len()).expect("short").to_be_bytes());
+    out.extend_from_slice(bytes);
+}
+
+/// The OpenSSH private key file and public key line of an Ed25519 key from its 32-byte secret,
+/// unencrypted, as `ssh-keygen -t ed25519 -N ''` writes one.
+fn openssh_key(secret_hex: &str, comment: &str) -> (String, String) {
+    let seed: [u8; 32] = (0..32)
+        .map(|i| u8::from_str_radix(&secret_hex[2 * i..2 * i + 2], 16).expect("hex"))
+        .collect::<Vec<_>>()
+        .try_into()
+        .expect("32 bytes");
+    let public = ed25519_dalek::SigningKey::from_bytes(&seed)
+        .verifying_key()
+        .to_bytes();
+    let mut blob = Vec::new();
+    ssh_string(&mut blob, b"ssh-ed25519");
+    ssh_string(&mut blob, &public);
+    let mut private = Vec::new();
+    private.extend_from_slice(&[0, 0, 0, 7, 0, 0, 0, 7]);
+    ssh_string(&mut private, b"ssh-ed25519");
+    ssh_string(&mut private, &public);
+    ssh_string(&mut private, &[seed.as_slice(), public.as_slice()].concat());
+    ssh_string(&mut private, comment.as_bytes());
+    let mut pad = 1_u8;
+    while private.len() % 8 != 0 {
+        private.push(pad);
+        pad += 1;
+    }
+    let mut file = b"openssh-key-v1\0".to_vec();
+    ssh_string(&mut file, b"none");
+    ssh_string(&mut file, b"none");
+    ssh_string(&mut file, b"");
+    file.extend_from_slice(&1_u32.to_be_bytes());
+    ssh_string(&mut file, &blob);
+    ssh_string(&mut file, &private);
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&file);
+    let wrapped: Vec<&str> = b64
+        .as_bytes()
+        .chunks(70)
+        .map(|c| std::str::from_utf8(c).expect("base64"))
+        .collect();
+    (
+        format!(
+            "-----BEGIN OPENSSH PRIVATE KEY-----\n{}\n-----END OPENSSH PRIVATE KEY-----\n",
+            wrapped.join("\n")
+        ),
+        format!(
+            "ssh-ed25519 {} {comment}\n",
+            base64::engine::general_purpose::STANDARD.encode(&blob)
+        ),
+    )
+}
+
+/// A real `ssh-agent` in its own directory holding the named operator keys, stopped on drop.
+struct Harness {
+    dir: tempfile::TempDir,
+    agent: Child,
+    socket: PathBuf,
+}
+
+impl Harness {
+    fn new(keys: &[usize]) -> Self {
+        required("ssh-agent");
+        required("ssh-add");
+        let dir = tempfile::Builder::new()
+            .prefix("op")
+            .tempdir()
+            .expect("a directory");
+        let socket = dir.path().join("a");
+        let agent = Command::new("ssh-agent")
+            .arg("-D")
+            .arg("-a")
+            .arg(&socket)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("ssh-agent starts");
+        for _ in 0..200 {
+            if socket.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(socket.exists(), "ssh-agent made its socket");
+        let h = Self {
+            dir,
+            agent,
+            socket,
+        };
+        for n in 0..2 {
+            let (private, public) = openssh_key(SECRETS[n], &format!("fbx-operator-{}", n + 1));
+            let path = h.dir.path().join(format!("op{}", n + 1));
+            std::fs::write(&path, private).expect("key file");
+            std::fs::write(path.with_extension("pub"), public).expect("public key file");
+            set_owner_only(&path);
+            if keys.contains(&n) {
+                let status = Command::new("ssh-add")
+                    .arg("-q")
+                    .arg(&path)
+                    .env("SSH_AUTH_SOCK", &h.socket)
+                    .status()
+                    .expect("ssh-add runs");
+                assert!(status.success(), "ssh-add took key {n}");
+            }
+        }
+        h
+    }
+
+    fn public(&self, n: usize) -> PathBuf {
+        self.dir.path().join(format!("op{}.pub", n + 1))
+    }
+
+    fn key(&self, n: usize) -> OperatorKey {
+        fbx_operator::operator_key(&std::fs::read_to_string(self.public(n)).expect("pub"))
+            .expect("an operator key")
+    }
+
+    fn agent(&self) -> Agent {
+        Agent::new(&self.socket)
+    }
+}
+
+impl Drop for Harness {
+    fn drop(&mut self) {
+        drop(self.agent.kill());
+        drop(self.agent.wait());
+    }
+}
+
+fn set_owner_only(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).expect("0600");
+}
+
+/// The mainnet vector journal's launch hash and its current generation, with its two keys.
+fn vector_pin() -> Pin {
+    let doc: serde_json::Value = serde_json::from_str(include_str!(
+        "../../fbx-journal/tests/record_lines_mainnet.json"
+    ))
+    .expect("the mainnet vectors");
+    let lines = doc["journals"][0]["lines"].as_array().expect("lines");
+    let parse =
+        |v: &serde_json::Value| Record::parse_line(v["line"].as_str().expect("a line")).expect("a record");
+    let launch = parse(&lines[0]);
+    let last = parse(lines.last().expect("a last line"));
+    let operators: Vec<OperatorKey> = doc["operator_secrets"]
+        .as_array()
+        .expect("secrets")
+        .iter()
+        .map(|s| {
+            fbx_operator::operator_key(&openssh_key(s.as_str().expect("hex"), "k").1)
+                .expect("a key")
+        })
+        .collect();
+    let mut operators: [OperatorKey; 2] = operators.try_into().expect("two keys");
+    operators.sort();
+    Pin {
+        launch_hash: launch.hash().expect("the launch hash"),
+        generation: last.position.generation(),
+        mainnet: true,
+        operators,
+    }
+}
+
+fn fields(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+    pairs
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect()
+}
+
+/// One request of every kind the operator listener takes, as the tool drafts them.
+fn every_kind(pin: &Pin) -> Vec<Request> {
+    let drafts: Vec<(&str, Vec<(String, String)>)> = vec![
+        (
+            "pilot_account_enrolled",
+            fields(&[
+                ("account", "0000000000000000000000000000a003"),
+                ("seat", "maker"),
+            ]),
+        ),
+        (
+            "owner_wallet_added",
+            fields(&[
+                ("rail", "BTC/bitcoin"),
+                ("address", "bc1qaszr7lea5eecl0xvr6vlyz926ujlg3raajzva3"),
+                ("active_at", "2026-11-30T00:00:00.000000Z"),
+                ("evidence", "a BIP-322 proof"),
+            ]),
+        ),
+        (
+            "owner_wallet_removed",
+            fields(&[
+                ("rail", "BTC/bitcoin"),
+                ("address", "bc1qjs22q3axflnc3p46jayf92vp7ejtr4mr0yyxme"),
+            ]),
+        ),
+        (
+            "house_address",
+            fields(&[
+                ("rail", "BTC/bitcoin"),
+                ("asset", "BTC"),
+                ("address", "bc1qgrpwwpudufy6ed46ysxcgcy6njtc4jukq3s3ca"),
+            ]),
+        ),
+        ("rail_paused", fields(&[("rail", "ETH/ethereum")])),
+        ("rail_resumed", fields(&[("rail", "ETH/ethereum")])),
+        ("rail_closing", fields(&[("rail", "ETH/ethereum")])),
+        (
+            "attempt_resolved",
+            fields(&[
+                ("id", "27"),
+                ("attempt", "1"),
+                ("occurrence", "2"),
+                ("outcome", "not_paid"),
+                ("block.hash", &"ab".repeat(32)),
+                ("block.height", "870009"),
+                ("evidence", "both operators read the chain"),
+            ]),
+        ),
+    ];
+    drafts
+        .into_iter()
+        .enumerate()
+        .map(|(n, (kind, f))| {
+            fbx_operator::draft(kind, &f, pin, 0x1000 + u128::try_from(n).expect("small"))
+                .unwrap_or_else(|e| panic!("{kind} drafts: {e}"))
+        })
+        .collect()
+}
+
+#[test]
+fn every_record_the_tool_signs_through_the_agent_verifies_as_the_writer_verifies_it() {
+    let pin = vector_pin();
+    let h = Harness::new(&[0, 1]);
+    for mut request in every_kind(&pin) {
+        let one = request.kind == "rail_paused";
+        let signers: &[usize] = if one { &[1] } else { &[0, 1] };
+        for n in signers {
+            fbx_operator::sign(&mut request, &pin, &h.agent(), &h.key(*n))
+                .unwrap_or_else(|e| panic!("{}: {e}", request.kind));
+        }
+        fbx_operator::verify(&request, &pin)
+            .unwrap_or_else(|e| panic!("{} verifies: {e}", request.kind));
+        fbx_operator::event(&request)
+            .expect("an event")
+            .verify_mainnet_operators(&pin.operators, pin.launch_hash, pin.generation)
+            .unwrap_or_else(|e| panic!("{}: the journal's own check: {e}", request.kind));
+        assert_eq!(
+            fbx_operator::needed(&request).expect("a count"),
+            if one { 1 } else { 2 }
+        );
+    }
+}
+
+#[test]
+fn a_two_key_record_with_one_signature_is_refused_and_a_one_key_pause_is_taken() {
+    let pin = vector_pin();
+    let h = Harness::new(&[0]);
+    for kind in ["rail_resumed", "rail_closing"] {
+        let mut request = fbx_operator::draft(kind, &fields(&[("rail", "BTC/bitcoin")]), &pin, 7)
+            .expect("a draft");
+        fbx_operator::sign(&mut request, &pin, &h.agent(), &h.key(0)).expect("one signature");
+        let error = fbx_operator::verify(&request, &pin).expect_err("one of two signatures");
+        assert!(error.to_string().contains("2 signatures"), "{error}");
+        fbx_operator::sign(&mut request, &pin, &h.agent(), &h.key(1))
+            .expect_err("the second key is not in this agent");
+    }
+    let mut pause = fbx_operator::draft("rail_paused", &fields(&[("rail", "BTC/bitcoin")]), &pin, 8)
+        .expect("a draft");
+    fbx_operator::sign(&mut pause, &pin, &h.agent(), &h.key(0)).expect("one key pauses");
+    fbx_operator::verify(&pause, &pin).expect("a pause needs one signature");
+    assert_eq!(pause.body["cause"], "operator");
+}
+
+#[test]
+fn a_record_for_another_journal_generation_or_a_test_rail_is_refused_before_the_agent_is_asked() {
+    let pin = vector_pin();
+    let nowhere = Agent::new(Path::new("/nonexistent/agent.sock"));
+    let key = pin.operators[0];
+    let mut other_launch = pin.clone();
+    other_launch.launch_hash = RecordHash::ZERO;
+    let mut other_generation = pin.clone();
+    other_generation.generation = Generation::new(pin.generation.get() ^ 1);
+    let request = fbx_operator::draft("rail_resumed", &fields(&[("rail", "BTC/bitcoin")]), &pin, 9)
+        .expect("a draft");
+    for (name, mine) in [("launch", &other_launch), ("generation", &other_generation)] {
+        let error = fbx_operator::sign(&mut request.clone(), mine, &nowhere, &key)
+            .expect_err("another journal");
+        assert!(error.to_string().contains(name), "{name}: {error}");
+        assert!(!error.to_string().contains("agent"), "{name}: asked the agent: {error}");
+    }
+    let test_rail =
+        fbx_operator::draft("rail_resumed", &fields(&[("rail", "BTC/bitcoin-regtest")]), &pin, 10);
+    let error = match test_rail {
+        Err(e) => e,
+        Ok(mut r) => fbx_operator::sign(&mut r, &pin, &nowhere, &key).expect_err("a test rail"),
+    };
+    assert!(error.to_string().contains("mainnet"), "{error}");
+    assert!(!error.to_string().contains("agent"), "{error}");
+    let mut test_pin = pin.clone();
+    test_pin.mainnet = false;
+    let error = fbx_operator::draft("rail_resumed", &fields(&[("rail", "BTC/bitcoin")]), &test_pin, 11)
+        .expect_err("a test journal");
+    assert!(error.to_string().contains("mainnet"), "{error}");
+}
+
+#[test]
+fn the_plain_words_name_the_record_the_rail_the_journal_and_the_signatures_still_needed() {
+    let pin = vector_pin();
+    let request = fbx_operator::draft("rail_resumed", &fields(&[("rail", "BTC/bitcoin")]), &pin, 12)
+        .expect("a draft");
+    let words = fbx_operator::describe(&request).expect("words");
+    for needed in [
+        "resumes",
+        "BTC/bitcoin",
+        "Bitcoin mainnet",
+        &pin.launch_hash.to_string()[..12],
+        &format!("{:032x}", pin.generation.get())[..12],
+        "both operators",
+        "has 0",
+    ] {
+        assert!(words.contains(needed), "{needed:?} missing from: {words}");
+    }
+}
+
+#[test]
+fn key_prints_the_journal_operator_key_of_an_openssh_public_key() {
+    let h = Harness::new(&[]);
+    let output = Command::new(env!("CARGO_BIN_EXE_fbx-operator"))
+        .arg("key")
+        .arg(h.public(0))
+        .output()
+        .expect("runs");
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        String::from_utf8(output.stdout).expect("text").trim(),
+        h.key(0).to_string()
+    );
+    assert_eq!(
+        h.key(0).to_string(),
+        "e7854856b004a426f694186fd7f7f0595a0a32b0d6296c3f2de6dbf669d69683",
+        "the vectors' operator key"
+    );
+}
+
+#[test]
+fn a_dry_run_of_each_command_writes_nothing_asks_no_agent_and_sends_nothing() {
+    let pin = vector_pin();
+    let dir = tempfile::tempdir().expect("a directory");
+    let pin_file = dir.path().join("journal.pin");
+    std::fs::write(&pin_file, pin.to_json()).expect("pin");
+    let out = dir.path().join("request.json");
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_fbx-operator"))
+            .args(args)
+            .env("SSH_AUTH_SOCK", "/nonexistent/agent.sock")
+            .output()
+            .expect("runs")
+    };
+    let pin_arg = pin_file.to_str().expect("path");
+    let out_arg = out.to_str().expect("path");
+    let draft = run(&[
+        "draft", "rail_resumed", "--pin", pin_arg, "--set", "rail=BTC/bitcoin", "--out", out_arg,
+        "--dry-run",
+    ]);
+    assert!(draft.status.success(), "{draft:?}");
+    assert!(!out.exists(), "a dry-run draft writes no file");
+    assert!(String::from_utf8_lossy(&draft.stdout).contains("resumes"));
+    let request = fbx_operator::draft("rail_paused", &fields(&[("rail", "BTC/bitcoin")]), &pin, 13)
+        .expect("a draft");
+    std::fs::write(&out, request.to_json()).expect("request");
+    let before = std::fs::read(&out).expect("request");
+    let key = dir.path().join("op1.pub");
+    std::fs::write(&key, openssh_key(SECRETS[0], "k").1).expect("key");
+    let sign = run(&[
+        "sign", out_arg, "--pin", pin_arg, "--public-key", key.to_str().expect("path"), "--dry-run",
+    ]);
+    assert!(sign.status.success(), "a dry-run sign asks no agent: {sign:?}");
+    assert_eq!(std::fs::read(&out).expect("request"), before, "and changes no file");
+    let submit_args = |file: &str| {
+        run(&[
+            "submit", file, "--pin", pin_arg, "--server", "https://127.0.0.1:1", "--ca",
+            "/nonexistent", "--cert", "/nonexistent", "--key", "/nonexistent", "--dry-run",
+        ])
+    };
+    let unsigned = submit_args(out_arg);
+    assert!(
+        !unsigned.status.success(),
+        "an unsigned pause is refused before it is sent, even on a dry run: {unsigned:?}"
+    );
+    assert!(String::from_utf8_lossy(&unsigned.stderr).contains("1 signature"));
+    let h = Harness::new(&[0]);
+    let mut signed = request.clone();
+    fbx_operator::sign(&mut signed, &pin, &h.agent(), &h.key(0)).expect("one key");
+    let signed_file = dir.path().join("signed.json");
+    std::fs::write(&signed_file, signed.to_json()).expect("signed");
+    let submit = submit_args(signed_file.to_str().expect("path"));
+    assert!(
+        submit.status.success(),
+        "a dry-run submit of a signed pause reaches no server (nothing listens on port 1) and succeeds: {submit:?}"
+    );
+    assert!(String::from_utf8_lossy(&submit.stdout).contains("would send"));
+    for output in [&draft, &sign, &unsigned, &submit] {
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!text.contains("PRIVATE KEY"), "no secret printed: {text}");
+    }
+}

@@ -55,6 +55,7 @@ hex = "0.4"
 [dev-dependencies]
 fbx-api = { path = ".", features = ["test-util"] }
 ed25519-dalek = "3"
+fbx-operator = { path = "../fbx-operator" }
 fbx-test-db = { path = "../fbx-test-db" }
 http-body = "1"
 http-body-util = "0.1"
