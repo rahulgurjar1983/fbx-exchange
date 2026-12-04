@@ -1,6 +1,6 @@
 # Plan 1zp: the production recovery procedure (gate G14, issue #268)
 
-Status: plan, part 1 (inventory and gaps). Class A. The design, the backups, the runbook and the
+Status: plan, parts 1 (inventory and gaps) and 2 (design, spike). Class A. The backups, the runbook and the
 rehearsal follow in later parts of this file.
 
 `fbx-recover-at` is a test fixture (spec 1y section 3). It is not this procedure, it is never
@@ -95,3 +95,243 @@ bucket the writer role cannot delete from; **age** (a standard file encryption t
 the host secrets to a recipient whose private key never lives on the host. The journal's own
 archive stays the proof: a database backup cannot prove an auction's replay; the restored
 journal is accepted only if it equals the archive's chain and replays.
+
+### 1.5 Interim copy (coordinator, 2026-12-04)
+
+The coordinator took one EBS snapshot of the pilot exchange host's root volume (tag
+`Name=fbx-pilot-exchange-interim-20261204`). It is a crash-consistent off-host copy of the whole
+disk, secrets included, in the same account and region. It is **interim only**: section 3
+replaces it, and it is not a tested restore.
+
+## 2. Build or buy: the spike
+
+Recorded in section 2 above; the spike that pins pgBackRest's answers is in 3.12.
+
+## 3. The design (part 2)
+
+### 3.1 What is the truth, and what each copy is for
+
+- **The journal's truth is the archive.** Every acknowledged record is in the primary bucket
+  before its reply (1.2). A restored journal is accepted only when its rows hash-chain into the
+  archive's segments and its newest segment equals the archive's newest segment of the active
+  generation. A database backup cannot prove an auction replay; the archive plus replay can.
+- **The key store's and identity's truth is a database backup.** Neither is in the journal,
+  except the journal's own records of key creation, revocation and account opening, which
+  reconcile them (3.6).
+- **Secrets are not recreated where they protect old data.** `master_key` (API key secrets) and
+  Kratos's `SECRETS_CIPHER` are backed up, encrypted; everything else in the secrets directory is
+  made again by `make-secrets.sh` and set in the restored databases.
+
+### 3.2 The backups (built in part 3, applied later by an operator)
+
+| Backup | Tool | Where | Lock | Freshness | Verified by |
+| --- | --- | --- | --- | --- | --- |
+| B1 PostgreSQL cluster (journal, identity, kratos in one cut) | pgBackRest: weekly full (`repo1-retention-full=5`), daily differential, continuous WAL (`archive_timeout=60`), `zst`, `aes-256-cbc` repository cipher | New bucket `fbx-pilot-pgbackrest-<acct>-us-west-2-an`, **in the backup region** | Versioning + Object Lock COMPLIANCE 35 days default; host role may put, get, list and add delete markers, never delete a version, change retention, lifecycle or policy | WAL: about 60 s; full set: 7 days | `pgbackrest check` after each backup; `pgbackrest verify` daily; a restore in each rehearsal |
+| B2 Host secrets: `master_key`, `kratos.env` (cookie and cipher), `csrf_key`, the pgBackRest cipher pass | `age` to the owner's recipient (public key on the host; private key offline, two copies) | Same bucket, prefix `secrets/` | As B1 | On change (made once per host; checked daily) | `age -d` in each rehearsal; the daily check compares the sha256 of the sealed copy's source with the host file |
+| B3 Disk (second line) | EBS snapshots by Data Lifecycle Manager, daily, keep 7 | us-east-1, same account | none (EBS snapshot lock is possible, not planned) | 24 h | none beyond the restore in 3.9 |
+| Journal | the exchange's own archive | records buckets | as today | 0 acknowledged | probe, walk, verifier |
+
+**Freshness alarm.** A host timer runs `pgbackrest check` and writes a heartbeat; a CloudWatch
+alarm pages through `fbx-pilot-alerts` when the newest archived WAL is older than 5 minutes or
+the newest full is older than 8 days (custom metric put by the host, missing data breaching).
+
+**Why the backup region.** A disk or host loss is covered by either region; a us-east-1 loss
+keeps B1 and B2 only if they are elsewhere. The host writes across regions; nothing in trading
+waits for it.
+
+**B3, Data Lifecycle Manager.** Keep it as a cheap second line: a single-volume snapshot is
+crash-consistent at one instant, and the three databases are one PostgreSQL cluster on one
+volume with one WAL, so crash recovery brings all three to the same instant. This rests on
+PostgreSQL's crash-recovery guarantee for one data directory; the rehearsal stands in for it by
+copying the rig's stopped-mid-write data directory and starting it (an EBS snapshot cannot be
+taken on a DL380). What it does
+not give: a point in time between snapshots (RPO 24 h), protection from an account-level mistake
+or compromise (same account; an administrator can delete it), a region loss (no cross-region
+copy planned), and any proof about the journal. Cost: EBS snapshot storage $0.05/GB-month of
+changed blocks; about 5 GB used now plus about 0.5 GB of change a day kept 7 days gives about
+$0.45 a month; DLM itself is free.
+
+### 3.3 Cost of B1 and B2
+
+Rates (us-west-2 S3 Standard): storage $0.023/GB-month, PUT $0.005 per 1,000, inter-region
+transfer from us-east-1 $0.02/GB. Workload measured on the pilot: journal database 1.29 GB after
+5 days (1.3). Estimate, to be replaced by the rehearsal's measured WAL bytes (3.12): WAL about
+0.5 GB/day raw, about 0.15 GB/day after `zst`; a 35-day window holds about 5 GB of WAL plus two
+fulls of about 0.5 GB each: about $0.15/month storage; WAL pushes one object a minute at most,
+about 43,000 PUTs: $0.22; transfer about $0.10. **Total B1 + B2 about $0.50/month; B3 about
+$0.45; alarm $0.10 + metric $0.30.** About $1.35 a month in all.
+
+### 3.4 Restore order (every disaster that loses the database)
+
+1. **Fence** (3.5) before anything is restored.
+2. **New host** from Terraform and `pilot-play.sh` at the deployed commit, stack stopped.
+3. **Secrets**: `make-secrets.sh` makes a fresh set; `age -d` overwrites `master_key`,
+   `kratos.env`'s cookie and cipher, `csrf_key` with the sealed copies.
+4. **Database**: `pgbackrest restore --type=time --target=<T>` where T is the disaster time (or
+   the newest WAL); all three databases come back at one cut T. Role passwords are reset to the
+   fresh set's.
+5. **Journal catch-up**: `fbx-exchange restore check` compares the restored journal with the
+   archive; `fbx-exchange restore catch-up` appends every archived segment past the database's
+   last segment (3.7). The restored journal then ends exactly at the archive's newest segment.
+6. **Prove** (3.8), before the exchange serves: chain equal to the archive, balances and open
+   orders equal to an independent replay, keys and identities reconciled.
+7. **Start** the exchange; it takes a new lease epoch in the restored database and runs the
+   archive walk. With `region_loss_recovery` (3.7) its key sweep suspends every API key until its
+   owner confirms it at AAL2.
+8. **Reopen** only after two approvals by different people or agents (3.11).
+
+### 3.5 Fencing: the old host can never write again
+
+The lease is inside the database (1, row 4), so it fences nothing across databases. Three
+fences, all before step 2:
+
+1. Stop the old instance (`aws ec2 stop-instances`) and disassociate its instance profile.
+2. Revoke every live session of the writer role: an inline policy denying all actions when
+   `aws:TokenIssueTime` is before the fence time (what the console's "Revoke active sessions"
+   writes). Instance credentials live up to 6 h, so step 1 alone is not enough.
+3. In the restored database the lease epoch moves on at the first start; the old database is
+   gone or, if the host is alive (disaster 2), its `fbx-pilot` unit is disabled and its
+   PostgreSQL volume kept read-only for evidence.
+
+What remains: segments the old host put after the archive's newest segment we read and before
+the fence. The restore reads the bucket's newest segment **after** the fence, so they are
+included; anything the old host could still put is refused by fence 2.
+
+### 3.6 Identity and keys at the cut
+
+B1 restores journal, key store and Kratos at one time T. The archive then carries the journal to
+its head H ≥ T (step 5). Between T and H (at most about 60 s of WAL):
+
+- Accounts opened after T: `account_opened` in the journal, no `account` row and no Kratos
+  identity. The tool lists them; the owner contacts each one; their balances stay in the journal.
+- Keys made after T: `key_created` in the journal, no row: `Keys::catch_up` already lists them as
+  missing; they are revoked (a key whose secret is gone cannot work).
+- Keys revoked after T: `key_revoked` in the journal and an `active` row: the journal wins; the
+  sweep and `catch_up` mark them revoked.
+- Password and TOTP changes after T are lost; the owner tells the affected users (Kratos has no
+  journal; the risk is 60 s).
+- Sessions: all end (a new cookie key would end them anyway; the restore keeps the old key only
+  so that nothing else changes).
+
+### 3.7 The restore tool (production replacement for the test fixture)
+
+`fbx-exchange restore <check|catch-up|rebuild|new-generation>`, in the production image, reading
+the same settings as `fbx-exchange` (`FBX_ADMIN_URL`, `FBX_JOURNAL_URL`, bucket settings,
+`FBX_ENVIRONMENT`). It never deletes a journal row. Under the new database's writer lease:
+
+- `check`: read-only. Reports the database's last defined segment, the archive's newest segment
+  of the same generation (a list of keys after it), every gap, and whether the database is equal,
+  behind (n segments) or ahead (unarchived rows, never acknowledged). Exit 0 equal, 3 behind,
+  4 ahead, 2 refused.
+- `catch-up`: appends the rows of every archived segment past the database's last one through
+  `fbx_append` (the same lines, so the same hashes) and defines each segment with
+  `fbx_define_segment` at the archive's boundaries, checking each segment's bytes and lock as the
+  probe does. Refuses a database ahead of the archive whose extra rows disagree with an archived
+  segment, and any gap.
+- `rebuild`: the same from an empty journal, from the `launch` at sequence 1: the path when B1 is
+  lost. Production only in effect: it refuses when the oldest segment is missing (a certification
+  bucket past its expiry).
+- `new-generation --cut <gen>:<seq>:<hash> --approvals <file>`: for a region loss, where the
+  backup bucket's verified run ends before the primary's head. Writes one `region_loss_recovery`
+  record (parent = the cut, `orphaned` = the primary's segments past it, read after the fence)
+  through `fbx_append`, the only path the database accepts for a new generation. It refuses
+  without an approvals file holding two `ssh-keygen -Y sign` signatures (namespace
+  `fbx-recovery`) over the cut, by two different keys in `deploy/recovery/allowed_signers`; the
+  file is put under lock beside the records as `recoveries/<new generation>.json`. The record's
+  format is unchanged (its body has no room for signatures; the manifest's key is derived from
+  the record).
+
+It is not `fbx-recover-at`: it never deletes rows and never moves a cut backwards inside a
+database. Records it writes: the archived lines (unchanged) and, only for `new-generation`, one
+`region_loss_recovery`.
+
+**A start must refuse a database behind the archive.** Today the probe reads only the
+database's last two segments (spec 1j 4.1), so a restored database that is behind the archive
+starts, appends a different record at the next sequence number, and its next put either fails on
+`if-none-match` (a records outage that never ends) or, at a different boundary, writes a forked
+segment beside an acknowledged one. Part 3 adds a check of the key after the database's last
+segment to the probe: present means refuse, naming `restore catch-up`. Likewise an empty journal
+must refuse a bucket that already holds segments of another generation, so a restarted old stack
+with empty volumes cannot launch a second journal into the records bucket.
+
+### 3.8 Proofs before reopening
+
+1. Chain: `restore check` exits 0; the head's (gen, seq, hash) equals the archive's newest
+   segment's end and the last acknowledged position the clients saw (rehearsal: the traffic
+   driver's highest watermark).
+2. Balances, reserves and open orders: the restored writer's state at H equals a replay of the
+   archive from the newest snapshot, and equals an independent replay from the oldest snapshot
+   (two different starting points; the verifier's walk proves the chain between them).
+3. Identity: every account of the journal opened before T has an `account` row and a Kratos
+   identity; each rehearsal user signs in with its old password and TOTP.
+4. Keys: every key active at T and not revoked in the journal works after its owner confirms it;
+   every revoked key is refused.
+5. Fence: the old stack, restarted by mistake, writes nothing to the bucket (rehearsal: its
+   credentials are revoked and its empty journal refuses the bucket).
+
+### 3.9 Disasters
+
+| Disaster | Fence | Restore from | New generation | Stated RPO | Stated RTO |
+| --- | --- | --- | --- | --- | --- |
+| D1 host or disk lost | 3.5 1-2 | B1 at newest WAL + archive catch-up | no | journal 0 acknowledged records; identity and keys about 60 s | 60 min |
+| D2 database corrupted, host alive | 3.5 1-3 (keep the old volume for evidence) | as D1, onto a new host (never in place) | no | as D1 | 60 min |
+| D3 region us-east-1 lost | 3.5 2 (instances unreachable) | B1 and B2 (us-west-2) + backup bucket's verified run, catch-up to it, then `new-generation` at it | yes | journal: records past the backup's verified run (seconds; at most the replication lag, RTC 15 min); identity about 60 s | 4 h (new region host, DNS, SES) |
+
+### 3.10 The real-money instance
+
+Separate from the test-money pilot, from its first record:
+
+- `FBX_ENVIRONMENT=production`, retention 2557 days COMPLIANCE (`RECORD_RETENTION` 2555 days per
+  object), no lifecycle expiry, versioning, replication with RTC to the backup region with lock.
+- `FBX_BACKUP_POSITION=verifier` and the verifier host in the backup region, running before the
+  first deposit.
+- B1, B2, B3 and the freshness alarm in place and one rehearsal of 3.4 passed on that deployment
+  before the first deposit.
+- `fbx-exchange restore` in its image; `fbx-recover-at` absent (it is built only with
+  `test-util`).
+- `deploy/recovery/allowed_signers` holding the two approvers' keys.
+
+**The test-money pilot.** Its bucket expires records after 2 days and is not replicated, so its
+journal cannot be rebuilt from the archive alone; with B1 it can be restored from the database
+backup plus catch-up. Keeping the whole archive costs little: the bucket grew by about 0.48 GB
+and about 80,000-260,000 objects a day (CloudWatch `BucketSizeBytes` 1,651,023,242 to
+2,129,381,588 between 2026-12-02 and 12-03; requests are paid today whether objects expire or
+not: 5.2 million PUTs a month is $26). Not expiring adds storage only: about 14.4 GB a month,
+**about $0.33 a month more for each month kept** (month 12: about $4). Recommendation: stop the
+expiry for the pilot's next journal (a Terraform change to `stack.tf` and the exchange's
+`FBX_ARCHIVE_EXPIRY_DAYS`, an owner decision), without replication; the current journal's
+records 1-630662 are already gone and stay recoverable only from B1 once it exists. Until then
+the runbook states: a certification journal is unrecoverable from the archive beyond 2 days.
+
+### 3.11 Who approves reopening
+
+Two checks by different people or agents, each signing the proof record of 3.8 with its own key
+(`ssh-keygen -Y sign`, namespace `fbx-recovery`): the operator who ran the restore and a second
+person or agent who repeats 3.8's checks from the evidence alone. The owner decides for
+production.
+
+### 3.12 The spike (pgBackRest and Object Lock), run 2026-12-04 on DL380 server 2
+
+Script and output: `design-review-2026-11-18/g14-spike/spike.sh` and `spike-run4.txt` (git
+commit in that folder). PostgreSQL 17.6 (the stack's image) with pgBackRest 2.60.1 and age 1.2.1
+from the image's PGDG source; MinIO (the repo's patched binary) over TLS, bucket versioned with
+Object Lock COMPLIANCE default 1 day; repository cipher `aes-256-cbc`, `zst`, three databases.
+
+| Step | Answer |
+| --- | --- |
+| `stanza-create`, full backup, WAL `archive-push` into a locked bucket | exit 0; 6 WAL archived; 4 pushes failed before the stanza existed (PostgreSQL kept them and retried) |
+| Delete a locked version (as any principal) | refused: `Object is WORM protected and cannot be overwritten`; retention `COMPLIANCE` |
+| Second full with `repo-retention-full=1` | **its own automatic expire removed the first full at once** (delete markers): retention must keep at least two fulls; the design keeps five weekly fulls (35 days) |
+| Primary data directory destroyed; restore to the end of the archived WAL | exit 0 in 66.7 s (44 MB); journal 3000 rows, identity `{1,2,3}`: both databases at one cut |
+| `expire` run as a compromised host could (1,872 delete markers) | the repository now lists only the newest full |
+| PITR to a cut inside the expired range, `--repo-target-time` before the markers | exit 0; journal 2000 rows, identity `{1,2}`: the cut, consistent across databases, recovered from the locked versions |
+| age round trip | the plaintext came back |
+
+So the host may hold delete rights (markers only) and still cannot destroy a backup inside the
+lock; a restore after tampering reads the repository as it was (`--repo-target-time`).
+
+**Not proven by MinIO:** AWS IAM (the writer role's exact rights, the bucket policy's denies,
+session revocation), AWS's Object Lock and its interaction with lifecycle rules, cross-region
+latency and cost, and instance-role credentials (`repo1-s3-key-type=auto`) in a container with
+IMDSv2 hop limit 2. These are checked offline by `terraform test` (policy text) and live by the
+operator at rollout (IAM simulation as in runbook row 11).
