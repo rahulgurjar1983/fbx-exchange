@@ -31,6 +31,12 @@ The rule per kind is record format 2's "Pilot signatures" and spec 1m sections 2
 | `rail_closing` | `.../pilot/rail_closing` | both | 2 | the rail closes for good |
 | `attempt_resolved` | `.../pilot/attempt_resolved` | both | 2 | books an uncertain or ambiguous attempt paid or not paid (spec 1m s.4, plan 1zo) |
 | `house_adjusted`, `limits_changed` | existing `house_adjust`, `limits_change` | both | 2 | unchanged here |
+| `deposit_address` under pilot rules (plan 1zr, spec 001zs) | not built here | both | 2 | a seat's deposit address; plan 1zr adds its `nonce` and `operators` (tag `fbx-deposit-address-v1`), so its route and the tool's draft come with that format change |
+
+Spec 001zs's manual flow also has both operators end an expired attempt's withdrawal with
+`withdrawal_failed` after a final cancel; that record is the custody side's (the manual adapter,
+G7b), not this tool's, and an operator's 60-minute expiry (001zs R1-R3) changes nothing here: the
+tool signs records, never transactions.
 
 Each route takes the record's body exactly as it is journaled (`operators` included) and refuses a
 body of another kind than its path, a `rail_paused` whose cause is not `operator` (the service's
