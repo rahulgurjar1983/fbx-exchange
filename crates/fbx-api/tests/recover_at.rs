@@ -657,22 +657,54 @@ impl Journal {
         spawn(&settings)
     }
 
+    /// Writes house address `n` and gives the exchange's answer. A house address is the same
+    /// record however often it is sent, so a 503 for a writer that is catching up, or whose
+    /// answer waited too long for the bucket (`outcome` `unknown`), sends it again (plan 1zg
+    /// section 5.4), every 100 ms up to 300 times. After an `unknown` answer the record may be
+    /// from that try, so `first` then says whether the record lies past the journal's end
+    /// before the first try, as the exchange's own `first` would have.
     async fn house_address(&self, x: &mut Exchange, n: u32) -> serde_json::Value {
         let operator = x.listening("FBX_OPERATOR_LISTEN").await;
-        let response = self
-            .internal
-            .operator
-            .post(format!(
-                "https://localhost:{}/operator/v1/house_address",
-                operator.port()
-            ))
-            .header("content-type", "application/json")
-            .body(serde_json::json!({"rail": RAIL, "address": house(n)}).to_string())
-            .send()
-            .await
-            .expect("the operator listener answers");
-        assert_eq!(response.status().as_u16(), 200, "a house address is taken");
-        serde_json::from_str(&response.text().await.expect("an answer")).expect("an answer")
+        let before = self.tail().await.position.seq();
+        let mut unsure = false;
+        for _ in 0..300 {
+            let response = self
+                .internal
+                .operator
+                .post(format!(
+                    "https://localhost:{}/operator/v1/house_address",
+                    operator.port()
+                ))
+                .header("content-type", "application/json")
+                .body(serde_json::json!({"rail": RAIL, "address": house(n)}).to_string())
+                .send()
+                .await
+                .expect("the operator listener answers");
+            let status = response.status().as_u16();
+            let mut answer: serde_json::Value =
+                serde_json::from_str(&response.text().await.expect("an answer"))
+                    .expect("an answer");
+            if status == 200 {
+                if unsure {
+                    answer["first"] = serde_json::Value::Bool(answered_at(&answer).seq() > before);
+                }
+                return answer;
+            }
+            let unknown =
+                status == 503 && answer["code"] == "unavailable" && answer["outcome"] == "unknown";
+            assert!(
+                unknown || catching_up(status, &answer),
+                "a house address is taken: {status} {answer}"
+            );
+            unsure |= unknown;
+            x.alive().await;
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "sends again every 100 ms while the writer catches up or its answer is unknown"
+            )]
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("house address {n} was never taken");
     }
 
     async fn custody_post(
@@ -682,65 +714,108 @@ impl Journal {
         body: serde_json::Value,
     ) -> (u16, serde_json::Value) {
         let custody = x.listening("FBX_CUSTODY_LISTEN").await;
-        let response = self
-            .internal
-            .custody
-            .post(format!("https://localhost:{}{path}", custody.port()))
-            .header("content-type", "application/json")
-            .body(body.to_string())
-            .send()
-            .await
-            .expect("the custody listener answers");
-        let status = response.status().as_u16();
-        let text = response.text().await.expect("an answer");
-        (status, serde_json::from_str(&text).expect("a JSON answer"))
+        for _ in 0..300 {
+            let response = self
+                .internal
+                .custody
+                .post(format!("https://localhost:{}{path}", custody.port()))
+                .header("content-type", "application/json")
+                .body(body.to_string())
+                .send()
+                .await
+                .expect("the custody listener answers");
+            let status = response.status().as_u16();
+            let text = response.text().await.expect("an answer");
+            let answer: serde_json::Value = serde_json::from_str(&text).expect("a JSON answer");
+            if !catching_up(status, &answer) {
+                return (status, answer);
+            }
+            x.alive().await;
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "sends again every 100 ms while the writer catches up"
+            )]
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("{path} still answered 503 while the writer caught up after 300 tries");
     }
 
     async fn verified_run(&self, x: &mut Exchange) -> (u16, serde_json::Value) {
         let custody = x.listening("FBX_CUSTODY_LISTEN").await;
-        let response = self
-            .internal
-            .custody
-            .get(format!(
-                "https://localhost:{}/internal/v1/verified_run",
-                custody.port()
-            ))
-            .send()
-            .await
-            .expect("the custody listener answers");
-        let status = response.status().as_u16();
-        let text = response.text().await.expect("an answer");
-        (status, serde_json::from_str(&text).expect("a JSON answer"))
+        for _ in 0..300 {
+            let response = self
+                .internal
+                .custody
+                .get(format!(
+                    "https://localhost:{}/internal/v1/verified_run",
+                    custody.port()
+                ))
+                .send()
+                .await
+                .expect("the custody listener answers");
+            let status = response.status().as_u16();
+            let text = response.text().await.expect("an answer");
+            let answer: serde_json::Value = serde_json::from_str(&text).expect("a JSON answer");
+            if !catching_up(status, &answer) {
+                return (status, answer);
+            }
+            x.alive().await;
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "reads again every 100 ms while the writer catches up"
+            )]
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("the verified run still answered 503 while the writer caught up after 300 tries");
     }
 
+    /// Posts `checkpoint` as the verifier would. The same checkpoint is the same verified run
+    /// however often it is posted, so a 503 for a writer that is catching up, or whose answer is
+    /// `unknown`, posts it again, every 100 ms up to 300 times.
     async fn post_checkpoint(&self, x: &mut Exchange, checkpoint: Checkpoint) {
         let verifier = x.listening("FBX_VERIFIER_LISTEN").await;
-        let response = self
-            .internal
-            .verifier
-            .post(format!(
-                "https://localhost:{}/internal/v1/verified_run",
-                verifier.port()
-            ))
-            .header("content-type", "application/json")
-            .body(
-                serde_json::json!({
-                    "bucket": BACKUP_BUCKET,
-                    "generation": hex_generation(checkpoint.position.generation()),
-                    "seq": checkpoint.position.seq(),
-                    "hash": checkpoint.hash.to_string(),
-                    "verified_at": verified_at(),
-                })
-                .to_string(),
-            )
-            .send()
-            .await
-            .expect("the verifier listener answers");
-        assert_eq!(
-            response.status().as_u16(),
-            200,
-            "the exchange takes the test's checkpoint"
-        );
+        let body = serde_json::json!({
+            "bucket": BACKUP_BUCKET,
+            "generation": hex_generation(checkpoint.position.generation()),
+            "seq": checkpoint.position.seq(),
+            "hash": checkpoint.hash.to_string(),
+            "verified_at": verified_at(),
+        })
+        .to_string();
+        for _ in 0..300 {
+            let response = self
+                .internal
+                .verifier
+                .post(format!(
+                    "https://localhost:{}/internal/v1/verified_run",
+                    verifier.port()
+                ))
+                .header("content-type", "application/json")
+                .body(body.clone())
+                .send()
+                .await
+                .expect("the verifier listener answers");
+            let status = response.status().as_u16();
+            if status == 200 {
+                return;
+            }
+            let answer: serde_json::Value =
+                serde_json::from_str(&response.text().await.expect("an answer"))
+                    .unwrap_or_default();
+            let unknown =
+                status == 503 && answer["code"] == "unavailable" && answer["outcome"] == "unknown";
+            assert!(
+                unknown || catching_up(status, &answer),
+                "the exchange takes the test's checkpoint: {status} {answer}"
+            );
+            x.alive().await;
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "posts again every 100 ms while the writer catches up or its answer is unknown"
+            )]
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("the exchange never took the test's checkpoint");
     }
 
     /// Waits until the bucket holds the unbroken run through `seq`.
@@ -1250,6 +1325,19 @@ fn orphaned(report: &serde_json::Value) -> Vec<SegmentKey> {
             )
         })
         .collect()
+}
+
+/// Whether an answer is a 503 the writer gives while it catches up, for a request it did not
+/// take: `resuming` (it journals the scheduled times it missed) or `records_unavailable` (the
+/// bucket is behind), both `not_applied` (spec 1 part 2, Errors; plan 1zg section 5.4), so the
+/// request may be sent again. A loaded host makes a running writer fall into both for a while
+/// after it first served.
+fn catching_up(status: u16, answer: &serde_json::Value) -> bool {
+    status == 503
+        && matches!(
+            answer["code"].as_str(),
+            Some("resuming" | "records_unavailable")
+        )
 }
 
 fn answered_at(answer: &serde_json::Value) -> Position {
