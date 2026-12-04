@@ -2,12 +2,14 @@ import base64
 import copy
 import datetime
 import contextlib
+import functools
 import hashlib
 import io
 import json
 import subprocess
 import sys
 import tempfile
+import traceback
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -740,6 +742,32 @@ def modules():
     import ed25519_rfc8032
     import journal_lines
     return journal_lines, bech32_bip350, ed25519_rfc8032
+
+
+ORACLE = {}
+
+
+def oracle(paths):
+    jl = modules()[0]
+    if not hasattr(jl.ed25519_rfc8032.verify, "cache_info"):
+        jl.ed25519_rfc8032.verify = functools.cache(jl.ed25519_rfc8032.verify)
+        jl.secp256k1_sec1.recover = functools.cache(jl.secp256k1_sec1.recover)
+    out, failed = [], 0
+    for check, path in jl.checks([str(p) for p in paths]):
+        key = (check.__name__, path == jl.LINES_MAINNET, path.read_bytes())
+        if key not in ORACLE:
+            printed = io.StringIO()
+            try:
+                with contextlib.redirect_stdout(printed):
+                    ORACLE[key] = (check(path), printed.getvalue(), "")
+            except Exception:
+                ORACLE[key] = (0, printed.getvalue(), traceback.format_exc())
+        fails, stdout, crash = ORACLE[key]
+        out.append(stdout)
+        if crash:
+            return subprocess.CompletedProcess(paths, 1, "".join(out), crash)
+        failed += fails
+    return subprocess.CompletedProcess(paths, 1 if failed else 0, "".join(out), f"{failed} failed\n" if failed else "")
 
 
 def codec_problems():
@@ -2057,7 +2085,7 @@ CONFIRMED = {"refused": 0, "taken": 0, "mainnet refused": 0, "mainnet taken": 0,
 
 
 def pilot_eth_taken(path):
-    r = subprocess.run([sys.executable, "-I", str(CHECK), str(LINES), str(LINES_FORMAT_2), str(LINES_MAINNET), str(LINES_FAUCET), str(path)], capture_output=True, text=True)
+    r = oracle([str(LINES), str(LINES_FORMAT_2), str(LINES_MAINNET), str(LINES_FAUCET), str(path)])
     if r.returncode == 0:
         return None
     return [line for line in r.stdout.splitlines() if line.startswith("FAIL")][:3] or r.stderr.strip().splitlines()[-1:]
@@ -2103,7 +2131,7 @@ def launch_markets(markets):
 
 
 def refused(path_1, path_2, fragment):
-    r = subprocess.run([sys.executable, "-I", str(CHECK), str(path_1), str(path_2)], capture_output=True, text=True)
+    r = oracle([str(path_1), str(path_2)])
     if "Traceback" in r.stderr:
         return f"the oracle crashed: {r.stderr.strip().splitlines()[-1]}"
     if r.returncode == 0:
@@ -2116,7 +2144,7 @@ def refused(path_1, path_2, fragment):
 
 
 def failing_checks(paths):
-    r = subprocess.run([sys.executable, "-I", str(CHECK)] + [str(p) for p in paths], capture_output=True, text=True)
+    r = oracle(paths)
     if "Traceback" in r.stderr:
         return None, f"the oracle crashed: {r.stderr.strip().splitlines()[-1]}"
     if r.returncode == 0:
@@ -2146,7 +2174,7 @@ def refused_only(path_1, path_2, fragment):
     outcome = refused(path_1, path_2, fragment)
     if outcome:
         return outcome
-    r = subprocess.run([sys.executable, "-I", str(CHECK), str(path_1), str(path_2)], capture_output=True, text=True)
+    r = oracle([str(path_1), str(path_2)])
     others = [line for line in r.stdout.splitlines() if line.startswith("FAIL") and fragment not in line]
     return f"refused by other checks too: {others[:2]}" if others else None
 
@@ -2449,6 +2477,10 @@ def main():
         if good.returncode != 0:
             fails += 1
             print(f"FAIL the published vectors are refused: {good.stdout[-2000:]}")
+        same = oracle([str(LINES), str(LINES_FORMAT_2)])
+        if (same.returncode, sorted(same.stdout.splitlines())) != (good.returncode, sorted(good.stdout.splitlines())):
+            fails += 1
+            print("FAIL the in-process oracle the plants use does not print the lines the oracle's own process prints for the published vectors")
         frozen = copy.deepcopy(fmt1)
         record = json.loads(frozen[rejected]["line"])
         record["body"]["reason"] = "frozen"
@@ -2520,7 +2552,7 @@ def main():
         }.items():
             path = Path(tmp) / "taken.json"
             path.write_text(json.dumps(build(doc)))
-            r = subprocess.run([sys.executable, "-I", str(CHECK), str(LINES), str(path)], capture_output=True, text=True)
+            r = oracle([str(LINES), str(path)])
             if r.returncode != 0:
                 fails += 1
                 named = [line for line in r.stdout.splitlines() if line.startswith("FAIL")][:3] or r.stderr.strip().splitlines()[-1:]
@@ -2593,7 +2625,7 @@ def main():
             kind = "key_created" if what == "a read-only creation" else "key_scopes_changed"
             path = Path(tmp) / "key-good.json"
             path.write_text(json.dumps(plant(doc, 0, kind, change)))
-            result = subprocess.run([sys.executable, "-I", str(CHECK), str(LINES), str(path)], capture_output=True, text=True)
+            result = oracle([str(LINES), str(path)])
             if result.returncode:
                 fails += 1
                 print(f"FAIL {what}: {result.stdout[-1000:]}")
@@ -2651,7 +2683,7 @@ def main():
         for what, build in taking.items():
             path = Path(tmp) / "mainnet-taken.json"
             path.write_text(json.dumps(build()))
-            r = subprocess.run([sys.executable, "-I", str(CHECK), str(LINES), str(LINES_FORMAT_2), str(path)], capture_output=True, text=True)
+            r = oracle([str(LINES), str(LINES_FORMAT_2), str(path)])
             if r.returncode != 0:
                 fails += 1
                 named = [line for line in r.stdout.splitlines() if line.startswith("FAIL")][:3] or r.stderr.strip().splitlines()[-1:]
