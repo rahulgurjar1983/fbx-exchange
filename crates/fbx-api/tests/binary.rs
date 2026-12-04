@@ -6917,3 +6917,31 @@ async fn a_key_store_whose_floor_is_above_this_release_is_refused_before_the_lea
         "{stderr}"
     );
 }
+
+#[tokio::test]
+async fn production_refuses_a_launch_beside_other_journals_before_it_connects() {
+    let mut overrides = PILOT.to_vec();
+    overrides.push(("FBX_LAUNCH_BESIDE", "5a0e7c2193b44d188e6f0a2b3c4d5e6f"));
+    let mut x = exchange_with(SYNCED, &overrides).await;
+    let stderr = x.exit().await;
+    assert!(
+        stderr.contains("FBX_LAUNCH_BESIDE is refused in production"),
+        "production with a launch beside: {stderr}"
+    );
+    assert!(
+        !stderr.contains("pilot requires"),
+        "production with a launch beside reached the bucket checks: {stderr}"
+    );
+}
+
+#[tokio::test]
+async fn a_launch_beside_names_only_generations() {
+    for value in ["5a0e7c21", "5a0e7c2193b44d188e6f0a2b3c4d5e6g", "5a0e7c2193b44d188e6f0a2b3c4d5e6f,"] {
+        let mut x = exchange_with(SYNCED, &[("FBX_LAUNCH_BESIDE", value)]).await;
+        let stderr = x.exit().await;
+        assert!(
+            stderr.contains("FBX_LAUNCH_BESIDE") && stderr.contains("32 hex digits"),
+            "{value:?}: {stderr}"
+        );
+    }
+}
