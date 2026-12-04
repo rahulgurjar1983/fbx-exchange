@@ -3192,7 +3192,9 @@ impl Ledgers {
             .get(&attempt)
             .filter(|a| matches!(a.kind, AttemptKind::Send | AttemptKind::Bump));
         if paid && prepared.is_none() {
-            return Err(WriterError::refused("resolution requires a prepared send or bump"));
+            return Err(WriterError::refused(
+                "resolution requires a prepared send or bump",
+            ));
         }
         if w.resolutions
             .iter()
