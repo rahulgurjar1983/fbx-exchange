@@ -3150,7 +3150,11 @@ async fn falls_silent_after(upstream: String, answers: usize) -> SocketAddr {
 
 /// A proxy to `upstream` whose first `whole` connections pass every message, and whose later
 /// ones fall silent after `answers` `ReadyForQuery` messages each.
-async fn falls_silent_after_the_first(upstream: String, whole: usize, answers: usize) -> SocketAddr {
+async fn falls_silent_after_the_first(
+    upstream: String,
+    whole: usize,
+    answers: usize,
+) -> SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("a port");
@@ -3159,7 +3163,11 @@ async fn falls_silent_after_the_first(upstream: String, whole: usize, answers: u
         let mut accepted = 0_usize;
         while let Ok((inbound, _)) = listener.accept().await {
             let upstream = upstream.clone();
-            let answers = if accepted < whole { usize::MAX } else { answers };
+            let answers = if accepted < whole {
+                usize::MAX
+            } else {
+                answers
+            };
             accepted += 1;
             tokio::spawn(async move {
                 let Ok(out) = tokio::net::TcpStream::connect(upstream).await else {
