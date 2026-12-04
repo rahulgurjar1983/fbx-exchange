@@ -579,13 +579,13 @@ def limits_consistent(state):
         need(entry == {"day": latest, "amount": same}, f"exchange_daily: {asset_id}'s {entry} is not the accounts' latest day {latest} and its sum {same}")
 
 
-def proof(v):
+def proof(v, ethereum=False):
     need(isinstance(v, list) and v, "proof: not a non-empty array")
     rising(v, lambda e: e.get("attempt") if isinstance(e, dict) else None, "proof")
     def spenders(s):
         need(isinstance(s, list) and s, "proof: spenders is empty")
         rising(s, lambda x: x.get("txid") if isinstance(x, dict) else None, "spenders")
-        fields = [("block", block), ("gas", lambda g: null_or(g, gas)), ("txid", txid)] if PILOT_RULES["on"] else [("block", block), ("txid", txid)]
+        fields = [("block", block), ("gas", lambda g: null_or(g, gas)), ("txid", txid)] if PILOT_RULES["on"] and ethereum else [("block", block), ("txid", txid)]
         return array(s, lambda x: cmap(x, fields, "spender"))
     return array(v, lambda e: cmap(e, [("attempt", attempt_number), ("spenders", spenders)], "proof entry"))
 
@@ -631,16 +631,16 @@ def settled(v, what):
     return array(v, lambda e: cmap(e, fields, what))
 
 
-def failures(v):
+def failures(v, ethereum=False):
     rising(v, lambda e: e.get("occurrence") if isinstance(e, dict) else None, "failures")
-    return array(v, lambda e: cmap(e, [("occurrence", occurrence), ("live", lambda b: boolean(b, "live")), ("proof", proof), ("network_fee", amount)], "failure"))
+    return array(v, lambda e: cmap(e, [("occurrence", occurrence), ("live", lambda b: boolean(b, "live")), ("proof", lambda x: proof(x, ethereum)), ("network_fee", amount)], "failure"))
 
 
-def attempt_fields(mainnet):
+def attempt_fields(mainnet, ethereum=False):
     fields = [
             ("attempts", lambda a: pairs(a, [attempt_number], attempt, "prepared attempts") if mainnet else array(a, attempt)),
             ("broadcasts", lambda b: array(b, broadcast)), ("completions", lambda c: settled(c, "completions")),
-            ("paid_twice", lambda p: settled(p, "paid_twice")), ("failures", failures),
+            ("paid_twice", lambda p: settled(p, "paid_twice")), ("failures", lambda f: failures(f, ethereum)),
         ]
     if mainnet:
         fields += [("newest_broadcast", lambda x: pairs(x, [attempt_number], lambda r: text(r, RESULT, "newest broadcast result"), "newest broadcast")), ("resolutions", resolutions)]
@@ -652,7 +652,8 @@ def withdrawal(v, mainnet=False):
             ("account", account), ("rail", rail), ("to", address), ("amount", amount), ("fee", amount), ("client_id", client_id),
             ("state", lambda s: text(s, STATES, "state")),
         ]
-    return cmap(v, fields + attempt_fields(mainnet), "withdrawal")
+    ethereum = isinstance(v, dict) and isinstance(v.get("rail"), str) and "/" in v["rail"] and network_of(v["rail"]).split("-", 1)[0] == "ethereum"
+    return cmap(v, fields + attempt_fields(mainnet, ethereum), "withdrawal")
 
 
 def house_operation(v):
@@ -660,7 +661,7 @@ def house_operation(v):
             ("kind", lambda k: text(k, ["sweep", "top_up"], "house operation kind")), ("client_id", client_id), ("rail", rail), ("address", address), ("amount", positive("house operation amount")),
             ("sweep", lambda x: null_or(x, seq)), ("state", lambda s: text(s, STATES, "state")),
         ]
-    out = cmap(v, fields + attempt_fields(True), "house operation")
+    out = cmap(v, fields + attempt_fields(True, True), "house operation")
     need((v["kind"] == "top_up") == (v["sweep"] is not None), "house operation: a top-up names its sweep, a sweep names none")
     need(asset_of(v["rail"]) == ("USDT" if v["kind"] == "sweep" else "ETH") and network_of(v["rail"]).split("-", 1)[0] == "ethereum", "house operation: not on its asset's Ethereum rail")
     return out
