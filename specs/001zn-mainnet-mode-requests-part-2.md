@@ -35,7 +35,9 @@ is wrong with the order.
 
 Replay runs the same `Book::place`, so replay of a mainnet journal now refuses an
 `order_rejected` of an account not enrolled or one written while a rail is closing. No mainnet
-journal exists yet, and the mainnet fixture holds no `order_rejected`.
+journal exists yet: a mainnet launch comes only from the key ceremony (`launch_terms.rs` refuses a
+mainnet rail in the settings), and the ceremony (gate G13) has not run. The mainnet fixture holds
+no `order_rejected`. From the first mainnet launch on, this rule is part of the journal's history.
 
 **The clone.** The clone existed only to decide whether to run the check. With the check first
 and unconditional, it has no use and is removed. Issue #296 lists it among other costs; its
@@ -52,7 +54,8 @@ memory (`crates/fbx-journal/tests/record_lines_mainnet.json`): before its `rail_
   account's valid order is accepted and its unpaid one is journaled `order_rejected` (the engine's
   reasons still apply to enrolled accounts).
 - P2 a closing rail answers `Closing` to every order: a valid one, one it cannot pay for and one
-  outside the collar; nothing is written.
+  outside the collar; nothing is written. A repeated client order id of an order accepted before
+  the closing still answers its first answer and writes nothing (rule 15).
 
 Each fails on `main` for the right reason: the engine's rejection is answered and journaled.
 
