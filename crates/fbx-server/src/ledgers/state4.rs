@@ -122,6 +122,7 @@ const fn state_text(s: State) -> &'static str {
         State::InFlight => "in_flight",
         State::Completed => "completed",
         State::Failed => "failed",
+        State::Ambiguous => "ambiguous",
     }
 }
 
@@ -1139,6 +1140,7 @@ fn state_of(v: &Value) -> Result<State, String> {
         "in_flight" => State::InFlight,
         "completed" => State::Completed,
         "failed" => State::Failed,
+        "ambiguous" => State::Ambiguous,
         other => return Err(format!("state {other}")),
     })
 }
@@ -1196,6 +1198,7 @@ fn before_of(v: &Value) -> Result<State, String> {
     match text_str(v) {
         "sending" => Ok(State::Sending),
         "in_flight" => Ok(State::InFlight),
+        "ambiguous" => Ok(State::Ambiguous),
         other => Err(format!("a resolution's before state {other}")),
     }
 }
@@ -1634,7 +1637,11 @@ impl Ledgers {
                 add(&mut outflow, w.asset, signed(w.amount)?)?;
                 add(&mut outflow, coin, signed(o.network_fee)?)?;
             }
-            for f in w.failures.iter().filter(|f| f.ended.is_none()) {
+            for f in w
+                .failures
+                .iter()
+                .filter(|f| f.ended.is_none() && w.state != State::Ambiguous)
+            {
                 add(&mut outflow, coin, signed(f.network_fee)?)?;
             }
             for r in w

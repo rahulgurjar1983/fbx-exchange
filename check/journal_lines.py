@@ -722,6 +722,7 @@ class Withdrawal:
         self.paid_twice = []
         self.failures = []
         self.resolutions = []
+        self.failure_proofs = {}
         self.touched = 0
 
     def occurrences(self, attempt):
@@ -1219,7 +1220,9 @@ class Replay:
         if not w:
             return
         a = w.attempts.get(body["attempt"])
-        checks["withdrawal_completed from sending or in_flight (the state machine)"] = w.state in ("sending", "in_flight")
+        checks["withdrawal_completed from sending or in_flight (the state machine)"] = w.state in ("sending", "in_flight") or (gen.mainnet and w.state == "ambiguous")
+        for f in w.live(w.failures) if w.state == "ambiguous" else []:
+            f["live"] = False
         checks["withdrawal_completed names a prepared send or bump with its txid"] = a is not None and a["kind"] in ("send", "bump") and a["txid"] == body["txid"]
         checks["a completion's network_fee is its attempt's prepared network_fee (section 4, network fees)"] = a is not None and int(body["network_fee"]) == a["network_fee"]
         checks["no completion of an attempt a live paid-twice record names"] = not w.live(w.paid_twice, attempt=body["attempt"])
@@ -1246,6 +1249,7 @@ class Replay:
             checks["withdrawal_reopened from completed, naming its live completion (the state machine)"] = w.state == "completed" and bool(live)
         if failed:
             entry = failed[0]
+            checks["a not_paid resolution made from ambiguous is not reopened: its failure is reversed instead (plan 1zo)"] = entry["before"] != "ambiguous"
             entry["live"] = False
             entry["ended_at"] = record["seq"]
             if w.touched == entry["touched"] + 1:
@@ -1257,7 +1261,7 @@ class Replay:
         live[0]["live"] = False
         if "outcome" in live[0]:
             live[0]["ended_at"] = record["seq"]
-        w.state = live[0]["before"] if "outcome" in live[0] and w.touched == live[0]["touched"] + 1 else "in_flight"
+        w.state = live[0]["before"] if "outcome" in live[0] and w.touched == live[0]["touched"] + 1 and live[0]["before"] != "ambiguous" else "in_flight"
         total = w.amount + w.fee
         self.move(account, asset_of(w.rail), held=total)
         self.fees[asset_of(w.rail)] -= w.fee
@@ -1308,8 +1312,11 @@ class Replay:
         w = self.withdrawal(checks, body, account)
         if not w:
             return
+        relates = not gen.mainnet or self.relates(w, body["proof"])
+        ambiguous = w.state == "ambiguous"
         if gen.mainnet:
-            checks["withdrawal_failed from sending or in_flight, or in a mainnet journal from requested once an attempt is authorized (the state machine, spec 1m section 2)"] = w.state in ("sending", "in_flight") or (w.state == "requested" and bool(w.authorized))
+            checks["withdrawal_failed from sending or in_flight, or in a mainnet journal from requested once an attempt is authorized (the state machine, spec 1m section 2)"] = w.state in ("sending", "in_flight", "ambiguous") or (w.state == "requested" and bool(w.authorized))
+            checks["from ambiguous only a failure whose proof relates to our own attempts is taken (plan 1zo)"] = relates or not ambiguous
         else:
             checks["withdrawal_failed from sending or in_flight (the state machine)"] = w.state in ("sending", "in_flight")
         if gen.mainnet:
@@ -1324,7 +1331,13 @@ class Replay:
         spent = {s["txid"] for e in body["proof"] for s in e["spenders"]}
         checks["a failure's network_fee is the prepared network_fee of our attempts among its spenders (section 4, network fees)"] = int(body["network_fee"]) == sum(ours[t] for t in spent if t in ours)
         checks["a failure's occurrence is one past the withdrawal's last"] = body["occurrence"] == len(w.failures) + 1
+        for f in w.live(w.failures):
+            f["live"] = False
         w.failures.append({"occurrence": body["occurrence"], "live": True, "network_fee": int(body["network_fee"])})
+        w.failure_proofs[body["occurrence"]] = body["proof"]
+        if not relates:
+            w.state = "ambiguous"
+            return
         w.state = "failed"
         total = w.amount + w.fee
         self.move(account, asset_of(w.rail), available=total, held=-total)
@@ -1512,6 +1525,56 @@ class Replay:
         else:
             flags.discard("funding_stop")
 
+    def relates(self, w, proof):
+        net = network_of(w.rail)
+        prepared = {}
+        for other in self.withdrawals.values():
+            if network_of(other.rail) != net:
+                continue
+            for n, a in other.attempts.items():
+                prepared.setdefault(a["txid"], []).append((other, n, a["kind"]))
+        held = lambda t: {canonical(o) for o in t} if isinstance(t, list) else {canonical(t)}
+        for entry in proof:
+            terms = w.authorized.get(entry["attempt"])
+            if terms is None:
+                return False
+            mine = held(terms["inputs_or_nonce"])
+            for spender in entry["spenders"]:
+                if not any(
+                    not (o is w and kind in ("send", "bump")) and n in o.authorized and held(o.authorized[n]["inputs_or_nonce"]) & mine
+                    for o, n, kind in prepared.get(spender["txid"], [])
+                ):
+                    return False
+        return True
+
+    def resolve_ambiguous(self, checks, record, body, account, w, attempt, a):
+        live = w.live(w.failures)
+        named = bool(live) and any(e["attempt"] == attempt for e in w.failure_proofs[live[0]["occurrence"]])
+        paid = body["outcome"] == "paid"
+        checks["a resolution of an ambiguous withdrawal names an attempt its live failure's proof names, and a paid one a prepared send or bump (plan 1zo)"] = named and (not paid or (a is not None and a["kind"] in ("send", "bump")))
+        checks["no second resolution while one of the attempt is live (spec 1m section 4)"] = not w.live(w.resolutions, attempt=attempt)
+        checks["no resolution of an attempt a live paid-twice record names"] = not w.live(w.paid_twice, attempt=attempt)
+        checks["a resolution's occurrence is one past its attempt's last completion, paid-twice or resolution (spec 1m section 4)"] = body["occurrence"] == max(w.occurrences(attempt), default=0) + 1
+        if not named or (paid and a is None):
+            return
+        fee = a["network_fee"] if paid else 0
+        entry = {"attempt": attempt, "occurrence": body["occurrence"], "live": True, "network_fee": fee, "outcome": body["outcome"], "before": "ambiguous", "touched": w.touched, "started_at": record["seq"], "ended_at": None}
+        w.resolutions.append(entry)
+        total = w.amount + w.fee
+        if paid:
+            live[0]["live"] = False
+            entry["after"] = "completed"
+            w.completions.append(entry)
+            w.state = "completed"
+            self.move(account, asset_of(w.rail), held=-total)
+            self.fees[asset_of(w.rail)] += w.fee
+            self.settle(checks, w, account, 1, w.amount, fee)
+        else:
+            entry["after"] = "failed"
+            w.state = "failed"
+            self.move(account, asset_of(w.rail), available=total, held=-total)
+            self.settle(checks, w, account, 1, 0, live[0]["network_fee"])
+
     def live_attempts(self, w):
         if network_of(w.rail) == "bitcoin":
             return set(w.authorized)
@@ -1588,6 +1651,9 @@ class Replay:
             return
         attempt = body["attempt"]
         a = w.attempts.get(attempt)
+        if w.state == "ambiguous":
+            self.resolve_ambiguous(checks, record, body, account, w, attempt, a)
+            return
         checks["only a USDT/ethereum send is resolved: an uncertain send is a status-1 receipt with odd evidence (spec 1m section 4)"] = w.rail == "USDT/ethereum"
         ok = w.state in ("sending", "in_flight") and a is not None and a["kind"] in ("send", "bump")
         checks["attempt_resolved names a prepared send or bump of a withdrawal still sending or in flight (spec 1m section 4)"] = ok

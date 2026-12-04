@@ -324,6 +324,9 @@ enum State {
     InFlight,
     Completed,
     Failed,
+    /// A mainnet failure whose proof the writer could not relate to its own attempts: the hold
+    /// stays until a proof that relates, a completion or both operators' resolution (plan 1zo).
+    Ambiguous,
 }
 
 /// A journaled attempt: its `withdrawal_prepared` and what followed it.
@@ -356,6 +359,9 @@ pub enum WithdrawalState {
     Completed,
     /// Every attempt dead, the hold returned.
     Failed,
+    /// Reported failed with a proof the writer could not relate to its own attempts: the hold
+    /// stays until a proof that relates, a completion or both operators' resolution (plan 1zo).
+    Ambiguous,
 }
 
 /// A rail's state for the custody service (spec 1o section 3, `rail_state`).
@@ -694,6 +700,31 @@ fn ethereum_terms(
 }
 
 /// Whether two authorizations spend one outpoint or nonce.
+/// A resolution's block hash from its 64 hex characters.
+fn hash_of(text: &str) -> Result<[u8; 32], WriterError> {
+    let mut hash = [0; 32];
+    if text.len() != 64 {
+        return Err(WriterError::refused("invalid resolution block"));
+    }
+    for (byte, chunk) in hash.iter_mut().zip(text.as_bytes().chunks_exact(2)) {
+        let chunk = std::str::from_utf8(chunk)
+            .map_err(|_error| WriterError::refused("invalid resolution block"))?;
+        *byte = u8::from_str_radix(chunk, 16)
+            .map_err(|_error| WriterError::refused("invalid resolution block"))?;
+    }
+    Ok(hash)
+}
+
+/// Ends an `ambiguous` withdrawal's live failure at `position`: a completion, a resolution or a
+/// failure that relates took its place (plan 1zo).
+fn end_ambiguity(w: &mut Withdrawal, position: Position) {
+    if w.state == State::Ambiguous {
+        for f in w.failures.iter_mut().filter(|f| f.ended.is_none()) {
+            f.ended = Some(position);
+        }
+    }
+}
+
 fn resources_overlap(a: &fbx_journal::InputsOrNonce, b: &fbx_journal::InputsOrNonce) -> bool {
     use fbx_journal::InputsOrNonce;
     match (a, b) {
@@ -710,7 +741,7 @@ fn may_authorize(w: &Withdrawal, kind: &str, attempt: u64) -> bool {
         State::Requested => (kind == "send" && attempt == 1) || (kind == "cancel" && attempt > 1),
         State::InFlight => true,
         State::Sending => kind == "cancel" || may_prepare(w),
-        State::Cancelled(_) | State::Completed | State::Failed => false,
+        State::Cancelled(_) | State::Completed | State::Failed | State::Ambiguous => false,
     }
 }
 
@@ -724,7 +755,7 @@ fn may_prepare(w: &Withdrawal) -> bool {
             .next_back()
             .and_then(|a| a.broadcasts.last())
             .is_some_and(|(result, _)| *result == BroadcastResult::Refused),
-        State::Cancelled(_) | State::Completed | State::Failed => false,
+        State::Cancelled(_) | State::Completed | State::Failed | State::Ambiguous => false,
     }
 }
 
@@ -744,6 +775,7 @@ fn view(id: u64, w: &Withdrawal, mainnet: bool) -> WithdrawalView {
             State::InFlight => WithdrawalState::InFlight,
             State::Completed => WithdrawalState::Completed,
             State::Failed => WithdrawalState::Failed,
+            State::Ambiguous => WithdrawalState::Ambiguous,
         },
         may_prepare: may_prepare(w),
         attempts: w
@@ -2557,12 +2589,14 @@ impl Ledgers {
             State::Requested if w.authorized.is_empty() => Ok(Cancel::New(w.asset, w.held)),
             State::Requested => Err(WriterError::refused("a cancel after an authorization")),
             State::Cancelled(first) => Ok(Cancel::Repeat(first)),
-            State::Sending | State::InFlight | State::Completed | State::Failed => {
-                Err(WriterError::refused_as(
-                    Reason::NotRequested,
-                    "a cancel of a withdrawal no longer requested",
-                ))
-            }
+            State::Sending
+            | State::InFlight
+            | State::Completed
+            | State::Failed
+            | State::Ambiguous => Err(WriterError::refused_as(
+                Reason::NotRequested,
+                "a cancel of a withdrawal no longer requested",
+            )),
         }
     }
 
@@ -2665,7 +2699,7 @@ impl Ledgers {
             }
             State::Sending => mainnet_cancel || may_prepare(w),
             State::InFlight => true,
-            State::Cancelled(_) | State::Completed | State::Failed => false,
+            State::Cancelled(_) | State::Completed | State::Failed | State::Ambiguous => false,
         };
         if !allowed {
             return Err(WriterError::refused(
@@ -3035,6 +3069,9 @@ impl Ledgers {
         position: Position,
     ) -> Result<(), WriterError> {
         let w = self.withdrawal(id)?;
+        if w.state == State::Ambiguous {
+            return self.resolve_ambiguous(id, attempt, occurrence, outcome, block, position);
+        }
         if w.rail != "USDT/ethereum" || !matches!(w.state, State::Sending | State::InFlight) {
             return Err(WriterError::refused(
                 "resolution requires a sending or in-flight USDT/ethereum withdrawal",
@@ -3078,16 +3115,7 @@ impl Ledgers {
             "not_paid" => false,
             _ => return Err(WriterError::refused("invalid resolution outcome")),
         };
-        let mut hash = [0; 32];
-        if block.hash.len() != 64 {
-            return Err(WriterError::refused("invalid resolution block"));
-        }
-        for (byte, chunk) in hash.iter_mut().zip(block.hash.as_bytes().chunks_exact(2)) {
-            let chunk = std::str::from_utf8(chunk)
-                .map_err(|_error| WriterError::refused("invalid resolution block"))?;
-            *byte = u8::from_str_radix(chunk, 16)
-                .map_err(|_error| WriterError::refused("invalid resolution block"))?;
-        }
+        let hash = hash_of(&block.hash)?;
         let landing = Landing {
             attempt,
             txid: a.txid,
@@ -3126,6 +3154,128 @@ impl Ledgers {
             settles.amount = 0;
         }
         self.settle(settles, 1)
+    }
+
+    /// Books both operators' `attempt_resolved` of an `ambiguous` withdrawal, on any rail,
+    /// paused or not (plan 1zo): the attempt is one its live failure's proof names; `paid` needs
+    /// a prepared send or bump and books it as a completion, `not_paid` makes the live failure
+    /// the withdrawal's failure: the hold returns and the fee coin's house pays that failure's
+    /// network fee, as a failure that relates would (the resolution's own fee is 0). Either
+    /// ends the ambiguity.
+    fn resolve_ambiguous(
+        &mut self,
+        id: u64,
+        attempt: u64,
+        occurrence: u64,
+        outcome: &str,
+        block: &fbx_journal::PilotBlock,
+        position: Position,
+    ) -> Result<(), WriterError> {
+        let w = self.withdrawal(id)?;
+        let paid = match outcome {
+            "paid" => true,
+            "not_paid" => false,
+            _ => return Err(WriterError::refused("invalid resolution outcome")),
+        };
+        if !w
+            .failures
+            .iter()
+            .find(|f| f.ended.is_none())
+            .is_some_and(|f| f.proof.iter().any(|e| e.attempt == attempt))
+        {
+            return Err(WriterError::refused(
+                "resolution of an attempt the ambiguous failure does not name",
+            ));
+        }
+        let prepared = w
+            .attempts
+            .get(&attempt)
+            .filter(|a| matches!(a.kind, AttemptKind::Send | AttemptKind::Bump));
+        if paid && prepared.is_none() {
+            return Err(WriterError::refused("resolution requires a prepared send or bump"));
+        }
+        if w.resolutions
+            .iter()
+            .any(|r| r.attempt == attempt && r.ended.is_none())
+            || w.paid_twice
+                .iter()
+                .any(|r| r.attempt == attempt && r.ended.is_none())
+        {
+            return Err(WriterError::refused(
+                "resolution of an attempt with a live outcome",
+            ));
+        }
+        if occurrence != Self::next_occurrence(w, attempt)? {
+            return Err(WriterError::refused("resolution occurrence is not next"));
+        }
+        let block = Block {
+            hash: hash_of(&block.hash)?,
+            height: block.height,
+        };
+        let landing = Landing {
+            attempt,
+            txid: prepared.map_or([0; 32], |a| a.txid),
+            block,
+            network_fee: if paid {
+                prepared.map_or(0, |a| a.network_fee)
+            } else {
+                0
+            },
+        };
+        let w = self.withdrawal_mut(id)?;
+        let touched = w.touched;
+        w.resolutions.push(Resolution {
+            attempt,
+            occurrence,
+            paid,
+            network_fee: landing.network_fee,
+            before: State::Ambiguous,
+            touched,
+            block,
+            position,
+            ended: None,
+        });
+        let held = w.held;
+        let failure_fee = w
+            .failures
+            .iter()
+            .find(|f| f.ended.is_none())
+            .map_or(0, |f| f.network_fee);
+        let mut settles = Self::settles(
+            w,
+            if paid {
+                landing.network_fee
+            } else {
+                failure_fee
+            },
+        )?;
+        if paid {
+            end_ambiguity(w, position);
+            w.completions
+                .push(self::outcome(landing, occurrence, position));
+            w.state = State::Completed;
+        } else {
+            w.state = State::Failed;
+            settles.amount = 0;
+        }
+        self.hold_by(settles.account, settles.asset, held, false)?;
+        self.settle(settles, 1)
+    }
+
+    /// The hold a resolution returned to the account: a `not_paid` resolution of an
+    /// `ambiguous` withdrawal returns it (plan 1zo); every other resolution returns none.
+    pub(crate) fn resolution_release(
+        &self,
+        id: u64,
+        attempt: u64,
+        occurrence: u64,
+    ) -> Result<u128, WriterError> {
+        let w = self.withdrawal(id)?;
+        Ok(w.resolutions
+            .iter()
+            .find(|r| r.attempt == attempt && r.occurrence == occurrence)
+            .filter(|r| !r.paid && r.before == State::Ambiguous)
+            .map_or(0, |_| w.held))
     }
 
     pub(crate) fn resolution_settles(
@@ -3191,7 +3341,7 @@ impl Ledgers {
                 ))
             };
         }
-        if !matches!(w.state, State::Sending | State::InFlight) {
+        if !matches!(w.state, State::Sending | State::InFlight | State::Ambiguous) {
             return Err(WriterError::refused(
                 "a completion from a state other than sending or in_flight",
             ));
@@ -3214,6 +3364,7 @@ impl Ledgers {
         position: Position,
     ) -> Result<Settles, WriterError> {
         let w = self.withdrawal_mut(id)?;
+        end_ambiguity(w, position);
         w.completions.push(outcome(f, occurrence, position));
         w.state = State::Completed;
         let held = w.held;
@@ -3308,6 +3459,11 @@ impl Ledgers {
             .iter()
             .find(|r| !r.paid && r.attempt == attempt && r.occurrence == occurrence)
         {
+            if r.before == State::Ambiguous && r.ended.is_none() {
+                return Err(WriterError::refused(
+                    "a not_paid resolution of an ambiguous failure is not reopened",
+                ));
+            }
             return Ok((
                 r.ended
                     .map_or(Outcomes::New(w.account, occurrence), Outcomes::Repeat),
@@ -3359,7 +3515,7 @@ impl Ledgers {
             (
                 r.paid,
                 r.before,
-                r.touched.checked_add(1) == Some(w.touched),
+                r.before != State::Ambiguous && r.touched.checked_add(1) == Some(w.touched),
                 r.network_fee,
             )
         } else {
@@ -3557,27 +3713,60 @@ impl Ledgers {
         self.net_by(s.asset, amount.saturating_mul(sign).saturating_neg())
     }
 
+    /// Whether every spender of every entry of `proof` is one of our own prepared attempts on
+    /// the withdrawal's network that is not a send or bump of the withdrawal and whose
+    /// authorized outpoints or nonce overlap the entry's attempt's (plan 1zo). A test journal's
+    /// proofs always relate.
+    fn relates(&self, w: &Withdrawal, proof: &[ProofAttempt]) -> bool {
+        if !self.is_mainnet() {
+            return true;
+        }
+        proof.iter().all(|entry| {
+            let Some(mine) = w.authorized.get(&entry.attempt) else {
+                return false;
+            };
+            entry.spenders.iter().all(|spender| {
+                self.withdrawals.values().any(|other| {
+                    network(&other.rail) == network(&w.rail)
+                        && other.attempts.iter().any(|(n, a)| {
+                            a.txid == spender.txid
+                                && !(std::ptr::eq(other, w)
+                                    && matches!(a.kind, AttemptKind::Send | AttemptKind::Bump))
+                                && other
+                                    .authorized
+                                    .get(n)
+                                    .is_some_and(|t| resources_overlap(&t.input, &mine.input))
+                        })
+                })
+            })
+        })
+    }
+
     /// Checks a `failed` call (sections 4 and 5): the live failure answers a call with its proof
-    /// and network fee and refuses any other; otherwise the withdrawal is `sending` or
-    /// `in_flight`, the proof names every prepared send and bump, and `network_fee` is the sum of
-    /// the prepared network fees of our attempts among its spenders. Changes nothing.
+    /// and network fee and refuses any other, except that an `ambiguous` withdrawal takes a new
+    /// proof that relates; otherwise the withdrawal is `sending` or `in_flight`, the proof names
+    /// every prepared send and bump, and `network_fee` is the sum of the prepared network fees
+    /// of our attempts among its spenders. Returns, for a new failure, whether its proof relates
+    /// and so returns the hold (plan 1zo). Changes nothing.
     pub(crate) fn fail_check(
         &self,
         id: u64,
         proof: &[ProofAttempt],
         network_fee: u128,
-    ) -> Result<Outcomes, WriterError> {
+    ) -> Result<(Outcomes, bool), WriterError> {
         let w = self.withdrawal(id)?;
+        let relates = self.relates(w, proof);
         if let Some(live) = w.failures.iter().find(|f| f.ended.is_none()) {
-            return if live.proof == proof && live.network_fee == network_fee {
-                Ok(Outcomes::Repeat(live.position))
-            } else {
-                Err(WriterError::refused(
+            if live.proof == proof && live.network_fee == network_fee {
+                return Ok((Outcomes::Repeat(live.position), false));
+            }
+            if !(w.state == State::Ambiguous && relates) {
+                return Err(WriterError::refused(
                     "a failure while another is live with other fields",
-                ))
-            };
+                ));
+            }
         }
-        if !(matches!(w.state, State::Sending | State::InFlight)
+        if !(matches!(w.state, State::Sending | State::InFlight | State::Ambiguous)
             || (self.is_mainnet() && w.state == State::Requested && !w.authorized.is_empty()))
         {
             return Err(WriterError::refused(
@@ -3626,12 +3815,14 @@ impl Ledgers {
         let occurrence = u64::try_from(w.failures.len())
             .map_err(WriterError::unexpected)?
             .saturating_add(1);
-        Ok(Outcomes::New(w.account, occurrence))
+        Ok((Outcomes::New(w.account, occurrence), relates))
     }
 
-    /// Books a failure [`Self::fail_check`] checked, journaled at `position`: the hold leaves
-    /// `held` (the caller returns it to the account's `available`), and the fee coin's house pays
-    /// the network fee. Returns the money the failure moves and the hold.
+    /// Books a failure [`Self::fail_check`] checked, journaled at `position`. A failure from
+    /// `ambiguous` ends the ambiguous one. When its proof relates, the hold leaves `held` (the
+    /// caller returns it to the account's `available`), and the fee coin's house pays the
+    /// network fee: returns the money the failure moves and the hold. When it does not, nothing
+    /// moves, the withdrawal is `ambiguous`, and it returns `None` (plan 1zo).
     pub(crate) fn failed(
         &mut self,
         id: u64,
@@ -3639,8 +3830,12 @@ impl Ledgers {
         proof: &[ProofAttempt],
         network_fee: u128,
         position: Position,
-    ) -> Result<(Settles, u128), WriterError> {
+    ) -> Result<Option<(Settles, u128)>, WriterError> {
+        let relates = self.relates(self.withdrawal(id)?, proof);
         let w = self.withdrawal_mut(id)?;
+        for f in w.failures.iter_mut().filter(|f| f.ended.is_none()) {
+            f.ended = Some(position);
+        }
         w.failures.push(Failure {
             occurrence,
             proof: proof.to_vec(),
@@ -3648,6 +3843,10 @@ impl Ledgers {
             position,
             ended: None,
         });
+        if !relates {
+            w.state = State::Ambiguous;
+            return Ok(None);
+        }
         w.state = State::Failed;
         let held = w.held;
         let settles = Settles {
@@ -3656,7 +3855,7 @@ impl Ledgers {
         };
         self.hold_by(settles.account, settles.asset, held, false)?;
         self.settle(settles, 1)?;
-        Ok((settles, held))
+        Ok(Some((settles, held)))
     }
 
     /// Checks a `failure_reversed` call: a journaled reversal of the occurrence answers it;

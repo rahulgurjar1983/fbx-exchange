@@ -4405,6 +4405,7 @@ fn read_answer(
                     fbx_server::WithdrawalState::Completed => "completed",
                     fbx_server::WithdrawalState::Cancelled => "cancelled",
                     fbx_server::WithdrawalState::Failed => "failed",
+                    fbx_server::WithdrawalState::Ambiguous => "ambiguous",
                 };
                 let attempts: Vec<_> = item.attempts.iter().map(|attempt| {
                     let block = item.outcomes.iter().find(|outcome| outcome.attempt == attempt.attempt && outcome.live && !outcome.paid_twice).map(|outcome| json!({"hash": hex_bytes(&outcome.block.hash), "height": outcome.block.height}));

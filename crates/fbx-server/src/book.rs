@@ -529,7 +529,20 @@ impl Book {
                 .custody()
                 .and_then(|l| l.resolution_settles(id, attempt, occurrence))
                 .map_err(WriterError::after_change)?;
-            if settles.amount != 0
+            let released = self
+                .custody()
+                .and_then(|l| l.resolution_release(id, attempt, occurrence))
+                .map_err(WriterError::after_change)?;
+            if released != 0 {
+                credit_user(
+                    &mut self.engine,
+                    settles.account,
+                    settles.asset,
+                    released,
+                    "a resolution's released hold",
+                )?;
+            }
+            if (settles.amount != 0 || released != 0)
                 && let Some(before) = before
             {
                 self.balances(&before, tx, false)?;
@@ -1561,7 +1574,9 @@ impl Book {
     /// Writes `withdrawal_failed`: every attempt of the withdrawal is dead, so the hold returns to
     /// the account (paying any debt first) and the fee coin's house pays the network fee of our
     /// attempts among the spenders (record format 2, sections 4 and 5); a repeat answers the live
-    /// failure. A refusal changes nothing.
+    /// failure. In a mainnet journal a proof the writer cannot relate to its own attempts is
+    /// journaled alone and moves nothing: the withdrawal is `ambiguous` (plan 1zo). A refusal
+    /// changes nothing.
     pub(crate) fn fail(
         &mut self,
         tx: &mut Tx,
@@ -1569,7 +1584,7 @@ impl Book {
         proof: &[ProofAttempt],
         network_fee: u128,
     ) -> Result<Position, WriterError> {
-        let (account, occurrence) = match self.custody()?.fail_check(id, proof, network_fee)? {
+        let (account, occurrence) = match self.custody()?.fail_check(id, proof, network_fee)?.0 {
             Outcomes::Repeat(first) => return Ok(first),
             Outcomes::New(account, occurrence) => (account, occurrence),
         };
@@ -1585,10 +1600,13 @@ impl Book {
             )
             .map_err(WriterError::refused)?;
         let before = self.funds([account]);
-        let (settles, hold) = self
+        let Some((settles, hold)) = self
             .ledgers_mut()?
             .failed(id, occurrence, proof, network_fee, position)
-            .map_err(WriterError::after_change)?;
+            .map_err(WriterError::after_change)?
+        else {
+            return Ok(position);
+        };
         credit_user(
             &mut self.engine,
             account,

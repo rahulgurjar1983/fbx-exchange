@@ -40,7 +40,7 @@ MINIMUM = {"BTC": 10000, "USDT": 1000000, "ETH": 0, "TRX": 0}
 HARD_MAXIMUM = {"BTC": 21_000_000 * 10**8, "ETH": 10**27, "TRX": 10**18, "USDT": 10**18}
 FEE_COIN = {"bitcoin": "BTC", "ethereum": "ETH", "tron": "TRX"}
 DISPOSITION = ["credited", "suspense", "house", "foreign", "quarantined"]
-STATES = ["requested", "cancelled", "sending", "in_flight", "completed", "failed"]
+STATES = ["requested", "cancelled", "sending", "in_flight", "completed", "failed", "ambiguous"]
 ATTEMPT_KIND = ["send", "bump", "cancel"]
 RESULT = ["broadcast", "refused", "unknown"]
 FEED = ["deposits"]
@@ -657,7 +657,7 @@ def origin(v):
 
 
 def resolutions(v):
-    out = array(v, lambda e: cmap(e, [("attempt", attempt_number), ("occurrence", occurrence), ("outcome", lambda x: text(x, ["paid", "not_paid"], "resolution outcome")), ("block", block), ("network_fee", amount), ("before", lambda x: text(x, ["sending", "in_flight"], "resolution before")), ("started_at", position), ("ended_at", lambda x: null_or(x, position)), ("untouched", lambda x: boolean(x, "resolution untouched"))], "resolution"))
+    out = array(v, lambda e: cmap(e, [("attempt", attempt_number), ("occurrence", occurrence), ("outcome", lambda x: text(x, ["paid", "not_paid"], "resolution outcome")), ("block", block), ("network_fee", amount), ("before", lambda x: text(x, ["sending", "in_flight", "ambiguous"], "resolution before")), ("started_at", position), ("ended_at", lambda x: null_or(x, position)), ("untouched", lambda x: boolean(x, "resolution untouched"))], "resolution"))
     rising(v, lambda e: (e["attempt"], e["occurrence"]), "resolutions")
     return out
 
@@ -991,7 +991,7 @@ def custody_consistent(state):
         need(p is None or p["seq"] <= at, "a confirmed position is after the snapshot's position")
     holds = {}
     for i, w in c["withdrawals"]:
-        if w["state"] in ("requested", "sending", "in_flight"):
+        if w["state"] in ("requested", "sending", "in_flight", "ambiguous"):
             key = (w["account"], asset_of(w["rail"]))
             holds[key] = holds.get(key, 0) + w["amount"] + w["fee"]
         attempts = dict(w["attempts"]) if is_mainnet else {k + 1: a for k, a in enumerate(w["attempts"])}
@@ -1008,8 +1008,11 @@ def custody_consistent(state):
             need(w["newest_broadcast"] == [[n, newest[n]] for n in sorted(newest)], f"withdrawal {i}: newest broadcast does not match broadcast history")
             for res in w["resolutions"]:
                 n_ = res["attempt"]
-                need(w["rail"] == "USDT/ethereum" and n_ in attempts and attempts[n_]["kind"] in ("send", "bump"), f"withdrawal {i}: resolution requires a prepared Ethereum send or bump")
-                need(res["network_fee"] == attempts[n_]["network_fee"], f"withdrawal {i}: resolution fee differs from prepared attempt")
+                if res["before"] == "ambiguous" and res["outcome"] == "not_paid":
+                    need(res["network_fee"] == 0, f"withdrawal {i}: a not_paid resolution of an ambiguous failure books a fee")
+                else:
+                    need((w["rail"] == "USDT/ethereum" or res["before"] == "ambiguous") and n_ in attempts and attempts[n_]["kind"] in ("send", "bump"), f"withdrawal {i}: resolution requires a prepared Ethereum send or bump")
+                    need(res["network_fee"] == attempts[n_]["network_fee"], f"withdrawal {i}: resolution fee differs from prepared attempt")
                 start = res["started_at"]["seq"]
                 end = None if res["ended_at"] is None else res["ended_at"]["seq"]
                 need(i < start <= at and (end is None or start < end <= at), f"withdrawal {i}: resolution positions outside snapshot or out of order")
@@ -1055,7 +1058,7 @@ def custody_consistent(state):
         need(not live_p or w["state"] == "completed", f"withdrawal {i}: a live paid-twice record outside completed")
         need(w["fee"] == 0, f"withdrawal {i}: a fee other than 0 (format 2)")
         live_f = [e for e in w["failures"] if e["live"]]
-        need(len(live_f) == (1 if w["state"] == "failed" else 0), f"withdrawal {i}: {len(live_f)} live failures in {w['state']}")
+        need(len(live_f) == (1 if w["state"] in ("failed", "ambiguous") else 0), f"withdrawal {i}: {len(live_f)} live failures in {w['state']}")
         sends = [k for k, a in attempts.items() if a["kind"] in ("send", "bump")]
         if is_mainnet:
             sends = [k for wid, k, a in state["pilot"]["authorizations"] if wid == i and a["kind"] in ("send", "bump")]
@@ -1135,7 +1138,7 @@ def custody_consistent(state):
                     outflow += w["amount"] if asset_of(w["rail"]) == a else 0
                     outflow += e["network_fee"] if fee_coin(w["rail"]) == a else 0
             for e in w["failures"]:
-                if e["live"] and fee_coin(w["rail"]) == a:
+                if e["live"] and w["state"] != "ambiguous" and fee_coin(w["rail"]) == a:
                     outflow += e["network_fee"]
             if is_mainnet and fee_coin(w["rail"]) == a:
                 outflow += sum(r["network_fee"] for r in w["resolutions"] if r["outcome"] == "not_paid" and r["ended_at"] is None)
