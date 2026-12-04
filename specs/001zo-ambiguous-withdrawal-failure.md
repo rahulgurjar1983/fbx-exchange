@@ -53,8 +53,10 @@ signed).
    ambiguous failure, a new attempt or preparation, a cancel by the user, a one-key resolution.
 4. A resolution made from `ambiguous` is undone only as follows: a `paid` one is reopened as a
    paid resolution is today, but the withdrawal goes to `in_flight`, never back to `ambiguous`; a
-   `not_paid` one is not reopened (its failure is reversed with `withdrawal_failure_reversed`,
-   which takes the hold back).
+   `not_paid` one is not reopened, and the failure it made is not reversed by a
+   `withdrawal_failure_reversed`: both operators decided it, so one custody report cannot take
+   the hold back or free the attempt again (Codex review 1, P1); a correction is the
+   operators' `house_adjusted`.
 5. Test journals are unchanged: no real money, and spec 3a-3's test-journal rule fails an attempt
    a stranger's spend killed.
 
