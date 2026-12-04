@@ -2751,7 +2751,10 @@ async fn a_key_store_that_falls_silent_after_the_take_ends_the_start_inside_the_
     x.serving().await;
     let (epoch, _) = lease_row(&x).await;
     let keys = setting(&x, "FBX_KEYS_URL");
-    let silent = through(&keys, falls_silent_after(host_port(&keys), 8).await);
+    let silent = through(
+        &keys,
+        falls_silent_after_the_first(host_port(&keys), 1, 2).await,
+    );
     x.settings.retain(|(k, _)| k != "FBX_KEYS_URL");
     x.settings.push(("FBX_KEYS_URL".to_owned(), silent));
     let (mut writer, _writer_out) = x.beside("standby-b");
@@ -3142,13 +3145,22 @@ async fn a_lost_key_store_connection_stops_the_process_naming_it() {
 }
 
 async fn falls_silent_after(upstream: String, answers: usize) -> SocketAddr {
+    falls_silent_after_the_first(upstream, 0, answers).await
+}
+
+/// A proxy to `upstream` whose first `whole` connections pass every message, and whose later
+/// ones fall silent after `answers` `ReadyForQuery` messages each.
+async fn falls_silent_after_the_first(upstream: String, whole: usize, answers: usize) -> SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("a port");
     let addr = listener.local_addr().expect("an address");
     tokio::spawn(async move {
+        let mut accepted = 0_usize;
         while let Ok((inbound, _)) = listener.accept().await {
             let upstream = upstream.clone();
+            let answers = if accepted < whole { usize::MAX } else { answers };
+            accepted += 1;
             tokio::spawn(async move {
                 let Ok(out) = tokio::net::TcpStream::connect(upstream).await else {
                     return;
