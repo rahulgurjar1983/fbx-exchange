@@ -1119,6 +1119,48 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
         Ok(position)
     }
 
+    /// Writes an operator-signed pilot record in one service turn (plan 1zq).
+    ///
+    /// # Errors
+    /// Refuses a rejected write or a failed writer.
+    pub async fn pilot_record(&mut self, event: CustodyEvent) -> Result<Position, CustodyError> {
+        let reading = self.read();
+        let (now, _) = self.stamp(&reading);
+        let position = self
+            .writer
+            .pilot_inventory(event, now)
+            .await
+            .map_err(|e| custody_failure(&e))?;
+        self.wrote();
+        Ok(position)
+    }
+
+    /// The journal an operator signs for: its launch hash, the generation records are written
+    /// in now, whether it is mainnet, and its operator keys (plan 1zq, `identity`).
+    ///
+    /// # Errors
+    /// Refuses a journal before record format 2 or a failed read of its launch.
+    pub async fn operator_identity(&mut self) -> Result<serde_json::Value, CustodyError> {
+        let operators = self
+            .writer
+            .custody_terms()
+            .map(|t| t.operators().map(|k| k.to_string()))
+            .ok_or_else(|| {
+                CustodyError::Refused("no operators before record format 2".to_owned())
+            })?;
+        let launch = self
+            .writer
+            .launch_hash()
+            .await
+            .map_err(|e| custody_failure(&e))?;
+        Ok(serde_json::json!({
+            "launch_hash": launch.to_string(),
+            "generation": format!("{:032x}", self.writer.head().generation().get()),
+            "mainnet": self.writer.mainnet(),
+            "operators": operators,
+        }))
+    }
+
     /// Writes the operators' limits change in one service turn.
     ///
     /// # Errors

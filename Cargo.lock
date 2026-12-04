@@ -1147,6 +1147,7 @@ dependencies = [
  "fbx-core",
  "fbx-io",
  "fbx-journal",
+ "fbx-operator",
  "fbx-server",
  "fbx-test-db",
  "governor",
@@ -1228,6 +1229,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "fbx-operator"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "ed25519-dalek",
+ "fbx-journal",
+ "rand 0.9.5",
+ "reqwest",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "fbx-server"
 version = "0.1.0"
 dependencies = [
@@ -1240,6 +1255,7 @@ dependencies = [
  "fbx-core",
  "fbx-io",
  "fbx-journal",
+ "fbx-operator",
  "fbx-test-db",
  "num-bigint",
  "rand 0.9.5",
