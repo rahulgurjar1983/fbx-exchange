@@ -19880,6 +19880,77 @@ async fn operator_identity(s: &Server) -> (u16, Value) {
     (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
 }
 
+/// One record of each operator-signed kind the mainnet vector journal takes now, as the tool
+/// drafts and signs them.
+fn operator_records_taken(pin: &fbx_operator::Pin) -> Vec<fbx_operator::Request> {
+    vec![
+        tool_record(
+            pin,
+            "pilot_account_enrolled",
+            &[
+                ("account", "0000000000000000000000000000a003"),
+                ("seat", "maker"),
+            ],
+            0x2001,
+            &[0, 1],
+        ),
+        tool_record(
+            pin,
+            "owner_wallet_added",
+            &[
+                ("rail", "USDT/ethereum"),
+                ("address", "0x000000000000000000000000000000000000dead"),
+                ("active_at", "2026-11-22T23:26:40.000000Z"),
+                (
+                    "evidence",
+                    "0x84f23c5d9433d65103a59de235b469db2d42e681626e76b5dc3225f355aa32d24cf339eb4197f977642761fe84d961b9f011cc7d66d3d5c48491d5ab8c3f93d91b",
+                ),
+            ],
+            0x2002,
+            &[0, 1],
+        ),
+        tool_record(
+            pin,
+            "owner_wallet_removed",
+            &[("rail", "USDT/ethereum"), ("address", PILOT_OWNER_WALLET)],
+            0x2003,
+            &[0, 1],
+        ),
+        tool_record(
+            pin,
+            "house_address",
+            &[
+                ("rail", "BTC/bitcoin"),
+                ("asset", "BTC"),
+                ("address", "bc1qpctyyuvqjvnka5w0y4pca2dtr25hvvtkpc9t35"),
+            ],
+            0x2004,
+            &[0, 1],
+        ),
+        tool_record(
+            pin,
+            "rail_paused",
+            &[("rail", "ETH/ethereum")],
+            0x2005,
+            &[1],
+        ),
+        tool_record(
+            pin,
+            "rail_resumed",
+            &[("rail", "ETH/ethereum")],
+            0x2006,
+            &[0, 1],
+        ),
+        tool_record(
+            pin,
+            "rail_closing",
+            &[("rail", "USDT/ethereum")],
+            0x2007,
+            &[0, 1],
+        ),
+    ]
+}
+
 #[tokio::test]
 async fn every_signed_pilot_record_the_tool_builds_is_taken_on_its_operator_route() {
     let p = parts().await;
@@ -19895,73 +19966,7 @@ async fn every_signed_pilot_record_the_tool_builds_is_taken_on_its_operator_rout
     );
     assert!(pin.mainnet);
     let operator = || fbx_api::internal::operator_api(s.app.service_handle());
-    let taken = [
-        tool_record(
-            &pin,
-            "pilot_account_enrolled",
-            &[
-                ("account", "0000000000000000000000000000a003"),
-                ("seat", "maker"),
-            ],
-            0x2001,
-            &[0, 1],
-        ),
-        tool_record(
-            &pin,
-            "owner_wallet_added",
-            &[
-                ("rail", "USDT/ethereum"),
-                ("address", "0x000000000000000000000000000000000000dead"),
-                ("active_at", "2026-11-22T23:26:40.000000Z"),
-                (
-                    "evidence",
-                    "0x84f23c5d9433d65103a59de235b469db2d42e681626e76b5dc3225f355aa32d24cf339eb4197f977642761fe84d961b9f011cc7d66d3d5c48491d5ab8c3f93d91b",
-                ),
-            ],
-            0x2002,
-            &[0, 1],
-        ),
-        tool_record(
-            &pin,
-            "owner_wallet_removed",
-            &[("rail", "USDT/ethereum"), ("address", PILOT_OWNER_WALLET)],
-            0x2003,
-            &[0, 1],
-        ),
-        tool_record(
-            &pin,
-            "house_address",
-            &[
-                ("rail", "BTC/bitcoin"),
-                ("asset", "BTC"),
-                ("address", "bc1qpctyyuvqjvnka5w0y4pca2dtr25hvvtkpc9t35"),
-            ],
-            0x2004,
-            &[0, 1],
-        ),
-        tool_record(
-            &pin,
-            "rail_paused",
-            &[("rail", "ETH/ethereum")],
-            0x2005,
-            &[1],
-        ),
-        tool_record(
-            &pin,
-            "rail_resumed",
-            &[("rail", "ETH/ethereum")],
-            0x2006,
-            &[0, 1],
-        ),
-        tool_record(
-            &pin,
-            "rail_closing",
-            &[("rail", "USDT/ethereum")],
-            0x2007,
-            &[0, 1],
-        ),
-    ];
-    for request in taken {
+    for request in operator_records_taken(&pin) {
         let head = journal_head(&s).await;
         let path = format!("/operator/v1/pilot/{}", request.kind);
         let (status, answer) =
