@@ -15983,7 +15983,11 @@ async fn replays_alike(w: &World, writer: Writer) {
     )
     .await
     .expect("a replay from the launch");
-    assert_eq!(w27_reads(&replayed), reads, "a replay reaches the same state");
+    assert_eq!(
+        w27_reads(&replayed),
+        reads,
+        "a replay reaches the same state"
+    );
 }
 
 /// Writes the cancel of withdrawal 27's coin to the BTC house, authorized and prepared.
@@ -16257,7 +16261,7 @@ async fn an_ambiguous_withdrawal_resolved_paid_by_both_operators_completes() {
 
 #[tokio::test]
 async fn an_ambiguous_report_with_a_fee_resolved_not_paid_books_its_fee_once_with_the_house_balance()
-{
+ {
     let w = world().await;
     let mut writer = mainnet_writer(&w, W27_SENT_AT).await;
     w27_ambiguous(&mut writer, w27_proof(txid32(W27_SEND_TXID)), 1_410).await;
