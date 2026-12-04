@@ -287,6 +287,27 @@ impl Ledgers {
         use fbx_journal::{PilotEvent, PilotKind};
         let at = r.position;
         match pilot {
+            PilotEvent::Zr(zr) if matches!(zr.kind(), "deposit_address" | "house_address") => {
+                let event = CustodyEvent::Pilot(Box::new(pilot.clone()));
+                let hash = self.pilot_hash()?;
+                if zr.kind() == "house_address" {
+                    self.consume_pilot_signature(&event, hash, at.generation())?;
+                    return self.add_zr_house_address(zr, at);
+                }
+                let account = r
+                    .account
+                    .ok_or_else(|| WriterError::refused("a deposit_address of no account"))?;
+                let (rail, address, index) = crate::ledgers::zr_address(zr)?;
+                if self.check_address(account, &rail, &address)?.is_some() {
+                    return Err(WriterError::refused(
+                        "a second deposit_address of a bound address",
+                    ));
+                }
+                self.check_seat_index(&rail, index)?;
+                self.consume_seat_signature(&event, hash, at.generation(), account)?;
+                self.bind(account, &rail, &address, at);
+                Ok(())
+            }
             PilotEvent::Zr(_) => Err(WriterError::refused(crate::ledgers::ZR_LATER)),
             PilotEvent::Deposit { base, origin } => {
                 let (rail, block, identity) = match base.as_ref() {
@@ -341,15 +362,9 @@ impl Ledgers {
             PilotEvent::Prepared { .. } => {
                 self.prepared(&CustodyEvent::Pilot(Box::new(pilot.clone())), at)
             }
-            PilotEvent::HouseAddress { base, .. } => {
-                let hash = self.pilot_hash()?;
-                self.consume_pilot_signature(
-                    &CustodyEvent::Pilot(Box::new(pilot.clone())),
-                    hash,
-                    at.generation(),
-                )?;
-                self.add_mainnet_house_address(base.as_ref(), at)
-            }
+            PilotEvent::HouseAddress { .. } => Err(WriterError::refused(
+                "a pilot-rules house address carries its index",
+            )),
             PilotEvent::Kind(kind) => {
                 let event = CustodyEvent::Pilot(Box::new(pilot.clone()));
                 if !matches!(
@@ -531,7 +546,7 @@ impl Ledgers {
             ("nonces", nonces),
             ("reconciliations", reconciled),
         ];
-        if self.is_mainnet() {
+        if self.is_pilot_rules() {
             parts.push(("owner wallets", self.owner_wallets_value()?));
             parts.push(("enrolled seats", self.enrolled_value()));
             parts.push(("rail flags", self.rail_flags_value()));

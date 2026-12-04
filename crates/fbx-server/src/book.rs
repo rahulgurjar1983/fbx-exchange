@@ -498,7 +498,24 @@ impl Book {
                     "pilot records require a pilot-rules journal: a pilot-rules kind is refused in a test journal",
                 ));
             }
-            PilotEvent::Zr(_) => return Err(WriterError::refused(crate::ledgers::ZR_LATER)),
+            PilotEvent::Zr(zr) => match zr.kind() {
+                "house_address" => {
+                    let (rail, _, _) = crate::ledgers::zr_address(zr)?;
+                    let asset = rail_asset(&rail)
+                        .ok_or_else(|| WriterError::refused("an unknown asset"))?;
+                    Some(ledger_id(Ledger::House, asset))
+                }
+                "deposit_address" => {
+                    return Err(WriterError::refused(
+                        "a seat address is written with its account by the signed address call",
+                    ));
+                }
+                "sweep_requested" | "top_up_requested" => {
+                    self.custody()?.house_pair(zr)?;
+                    return Err(WriterError::refused(crate::ledgers::ZR_LATER));
+                }
+                _ => return Err(WriterError::refused(crate::ledgers::ZR_LATER)),
+            },
         };
         let resolution = match pilot.as_ref() {
             PilotEvent::Kind(PilotKind::AttemptResolved {
@@ -600,7 +617,7 @@ impl Book {
     }
 
     fn require_pilot_state(&self) -> Result<(), WriterError> {
-        if self.ledgers.as_ref().is_some_and(Ledgers::is_mainnet) {
+        if self.ledgers.as_ref().is_some_and(Ledgers::is_pilot_rules) {
             return Err(WriterError::refused_as(
                 Reason::Mainnet,
                 "mainnet custody state is not implemented",
@@ -624,6 +641,9 @@ impl Book {
         if let Some(first) = self.custody()?.check_address(account, rail, address)? {
             return Ok(first);
         }
+        if self.custody()?.is_pilot_rules() {
+            return Err(WriterError::refused(crate::ledgers::SEAT_SIGNED));
+        }
         let position = tx
             .push(
                 Some(account),
@@ -639,6 +659,48 @@ impl Book {
         Ok(position)
     }
 
+    /// Writes a pilot-rules `deposit_address` (plan 1zr section 4, "Address bindings"): the
+    /// account's address on the rail with its index and both operators' signatures, whose nonce
+    /// joins the signed kinds' nonce set. A refusal changes nothing.
+    pub(crate) fn signed_address(
+        &mut self,
+        tx: &mut Tx,
+        account: AccountId,
+        event: CustodyEvent,
+    ) -> Result<Position, WriterError> {
+        let zr = crate::ledgers::zr_of(&event)
+            .filter(|zr| zr.kind() == "deposit_address")
+            .ok_or_else(|| WriterError::refused("not a pilot-rules deposit address"))?;
+        let (rail, address, index) = crate::ledgers::zr_address(zr)?;
+        if !self.engine.has_account(account) {
+            return Err(WriterError::refused("no such account"));
+        }
+        let mut next = self
+            .ledgers
+            .clone()
+            .ok_or_else(|| WriterError::refused("a custody record before record format 2"))?;
+        if !next.is_pilot_rules() {
+            return Err(WriterError::refused(
+                "pilot records require a pilot-rules journal: a pilot-rules kind is refused in a test journal",
+            ));
+        }
+        if next.check_address(account, &rail, &address)?.is_some() {
+            return Err(WriterError::refused(
+                "a second deposit_address of a bound address",
+            ));
+        }
+        next.check_seat_index(&rail, index)?;
+        let hash = next.pilot_hash()?;
+        next.consume_seat_signature(&event, hash, tx.chain.head().position.generation(), account)
+            .map_err(|e| WriterError::refused(format!("{}: {e}", crate::ledgers::SEAT_SIGNED)))?;
+        let position = tx
+            .push(Some(account), Body::Custody(event))
+            .map_err(WriterError::refused)?;
+        next.bind(account, &rail, &address, position);
+        self.ledgers = Some(next);
+        Ok(position)
+    }
+
     /// Writes `house_address` for the rail's asset, or answers the first record of a repeat.
     pub(crate) fn house_address(
         &mut self,
@@ -646,7 +708,7 @@ impl Book {
         rail: &str,
         address: &str,
     ) -> Result<Position, WriterError> {
-        if self.custody()?.is_mainnet() {
+        if self.custody()?.is_pilot_rules() {
             return Err(WriterError::refused(
                 "mainnet house addresses require operator signatures",
             ));
@@ -1177,7 +1239,7 @@ impl Book {
         if ledger_of(account).is_some() {
             return Err(WriterError::refused("a withdrawal by no user's account"));
         }
-        if self.custody()?.is_mainnet() && !self.custody()?.active_wallet(rail, to, tx.time) {
+        if self.custody()?.is_pilot_rules() && !self.custody()?.active_wallet(rail, to, tx.time) {
             return Err(WriterError::refused_as(
                 Reason::NotOwnerWallet,
                 "a withdrawal to an inactive owner wallet",
@@ -1252,7 +1314,7 @@ impl Book {
                     return Err(WriterError::refused("not a withdrawal_prepared"));
                 }
             },
-            _ if self.custody()?.is_mainnet() => {
+            _ if self.custody()?.is_pilot_rules() => {
                 return Err(WriterError::refused("mainnet preparation requires a fence"));
             }
             CustodyEvent::DepositAddress { .. }
@@ -1930,7 +1992,7 @@ impl Book {
     /// need and touch only their houses; an empty list refuses every claim, typed
     /// [`Reason::FaucetClosed`] (plan 1zb section 16, slice FA).
     fn faucet(&mut self, tx: &mut Tx, account: AccountId, day: u32) -> Result<Answer, WriterError> {
-        if self.ledgers.as_ref().is_some_and(Ledgers::is_mainnet) {
+        if self.ledgers.as_ref().is_some_and(Ledgers::is_pilot_rules) {
             return Err(WriterError::refused("the faucet is unavailable on mainnet"));
         }
         let listed = self.ledgers.as_ref().and_then(Ledgers::faucet_assets);
@@ -2001,7 +2063,7 @@ impl Book {
         if let Some(first) = self.engine.remembered(place.account, place.client_id) {
             return Ok(first.clone());
         }
-        if let Some(ledgers) = self.ledgers.as_ref().filter(|l| l.is_mainnet()) {
+        if let Some(ledgers) = self.ledgers.as_ref().filter(|l| l.is_pilot_rules()) {
             ledgers.order_accepted_check(place.account)?;
         }
         let before = self.funds([place.account]);
