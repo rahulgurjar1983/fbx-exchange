@@ -127,7 +127,9 @@
 //! segment, never acknowledged), the head as `<generation>:<seq>:<hash>` and the keys. `catch-up`
 //! first appends every archived segment past the database's last one, from the archive alone
 //! with `--generation` on an empty journal (plan 1zp section 3.7); it never deletes a row. Exit 0
-//! level, 3 behind, 4 ahead, 2 refused.
+//! level, 3 behind, 4 ahead, 2 refused. `restore suspend-keys` (`FBX_JOURNAL_URL`,
+//! `FBX_KEYS_URL`, `FBX_MASTER_KEY_FILE`) suspends every live API key for the journal's
+//! generation, so none authenticates until its owner confirms it, and prints `{"suspended": n}`.
 //!
 //! `fbx-exchange key create --account new|<32 hex> --scope trade|read [--range <CIDR>]...` makes
 //! an active API key and prints one JSON line, `{"account","id","scope","secret"}`, with the
@@ -187,7 +189,7 @@ const LAUNCH_TERMS_REFUSED: u8 = 2;
 const RESTORE_REFUSED: u8 = 2;
 const RESTORE_BEHIND: u8 = 3;
 const RESTORE_AHEAD: u8 = 4;
-const RESTORE_USAGE: &str = "usage: fbx-exchange restore check [--generation <32 hex>] | fbx-exchange restore catch-up [--generation <32 hex>]";
+const RESTORE_USAGE: &str = "usage: fbx-exchange restore check [--generation <32 hex>] | fbx-exchange restore catch-up [--generation <32 hex>] | fbx-exchange restore suspend-keys";
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -792,6 +794,9 @@ async fn restore(args: &[&str]) -> Result<ExitCode, String> {
         eprintln!("fbx-exchange: {e}");
         Ok(ExitCode::from(RESTORE_REFUSED))
     };
+    if args == ["suspend-keys"] {
+        return suspend_keys().await.or_else(refused);
+    }
     let (catch_up, generation) = match restore_args(args) {
         Ok(parsed) => parsed,
         Err(e) => return refused(e),
@@ -848,6 +853,42 @@ async fn restore(args: &[&str]) -> Result<ExitCode, String> {
         "ahead" => ExitCode::from(RESTORE_AHEAD),
         _ => ExitCode::SUCCESS,
     })
+}
+
+async fn suspend_keys() -> Result<ExitCode, String> {
+    let url = required("FBX_JOURNAL_URL")?;
+    let keys_url = required("FBX_KEYS_URL")?;
+    let master_file = required("FBX_MASTER_KEY_FILE")?;
+    let master_hex = std::fs::read_to_string(&master_file)
+        .map_err(|e| format!("FBX_MASTER_KEY_FILE {master_file}: {e}"))?;
+    let master = MasterKey::from_bytes(hex_bytes("the master key", &master_hex)?);
+    let db = JournalDb::connect(&url, "fbx-exchange-restore", INSTALL_LEASE)
+        .await
+        .map_err(|e| format!("FBX_JOURNAL_URL: {e}; stop the exchange first"))?;
+    let generation = db
+        .tail()
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "the journal is empty: nothing to recover".to_owned())?
+        .position
+        .generation()
+        .get();
+    db.release().await.map_err(|e| e.to_string())?;
+    let (client, connection) =
+        tokio::time::timeout(CONNECT_TIMEOUT, tokio_postgres::connect(&keys_url, NoTls))
+            .await
+            .map_err(|_e| "FBX_KEYS_URL: no answer in 5 s".to_owned())?
+            .map_err(|e| format!("FBX_KEYS_URL: {e}"))?;
+    tokio::spawn(connection);
+    let suspended = Keys::new(client, master)
+        .suspend_for_recovery(generation)
+        .await
+        .map_err(|e| format!("suspending the keys: {e}"))?;
+    println!(
+        "{}",
+        serde_json::json!({"suspended": suspended, "generation": format!("{generation:032x}")})
+    );
+    Ok(ExitCode::SUCCESS)
 }
 
 enum KeyCommand {

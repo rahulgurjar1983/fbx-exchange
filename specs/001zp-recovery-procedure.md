@@ -520,3 +520,40 @@ re-derivable with `g14-rehearsal/WITNESS.txt`):
   C, empty volumes and valid credentials, refused at 22:33:14Z ("has archived nothing"). The
   order sent to it each time got no answer (not listening); its 2 journal rows past the archive
   head are not in the bucket; the bucket holds one generation before and after.
+
+## 10. The witness's rulings on attempt 8 (2026-12-05)
+
+**Keys and sessions after any recovery.** A key revoked inside the loss window came back. Two
+rules were weighed:
+
+- Journal every key revocation so the archive carries it (the loss window becomes empty for
+  revocations). Production keys already are journaled: a revocation's reply waits for its
+  record in the archive, and `Keys::catch_up` revokes a restored row the journal revoked
+  (c0afd611/e70e1675). Certification keys are not, and journaling them is a record-format change.
+- Suspend every key at every recovery until its owner, signed in with password and TOTP,
+  confirms it (`POST /v1/keys/<id>/confirm`, which exists for region-loss recoveries).
+
+Chosen: suspend every key (`fbx-exchange restore suspend-keys`, runbook R7b), because it closes
+the hole for both phases and for every kind of key change in the window (a revocation, a scope
+change, a key made after the cut) with one small statement and no format change; its cost is
+that every owner re-enables their keys once. Passwords: a change lost in the window cannot be
+detected, so every Kratos session ends at R7b (a session from before the disaster answers 401)
+and the R9 notice tells users to change a password changed in the hour before `T_d`. The page
+has no key screen today; owners use the API, whose list shows `suspended`.
+
+**R2 bounded.** The whole-archive walk left the critical path. Before serving: the start's probe
+(two segment gets), and R7, which lists the segments after the restored database's last one and
+checks each (bytes, chain link, definition) as it appends it, and a `restore check` that must
+then be `level`. The cost is the segments written after the database's cut: at most the WAL
+interval (60 s) of writes, about 240 records (16 segments) at the pilot's 350,000 a day, and
+about 4,600 records (300 segments, 16.7 s measured in attempt 8) at the rig's rate, whatever the
+history's length. After serving, the exchange's background walk compares the segments from the
+database's verified point (`archive_walk`, advanced after every start and at 00:00 UTC, so at
+most a day: about 350,000 records, about 10 minutes at 1.7 ms a record) and stops the writer on
+a breach; the whole walk from the first record runs after reopening (R12). What this gives up:
+rows between the walk's mark and the database's tail are trusted from the backup until the
+background walk reaches them (minutes), the same trade the owner accepted for the bounded start.
+
+**Rig fence of the backup repository.** Each rig host has its own database backup user, and R1
+disables the old host's: the old host's WAL pushes after the fence are refused, checked as no
+timeline-1 WAL object newer than the fence in the repository.

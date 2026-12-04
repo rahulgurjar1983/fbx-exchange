@@ -801,8 +801,8 @@ Two people (or a person and an agent) take part: the **operator**, who runs the 
 
 | Seen | Disaster | Fence (R1) | Restore | New generation |
 | --- | --- | --- | --- | --- |
-| The host is gone, its disk unreadable, or the instance terminated | D1 host or disk lost | stop or terminate, revoke sessions | R2-R10 onto a new host | no |
-| The host answers but PostgreSQL will not start, or its data fails its checks | D2 database corrupted, host alive | stop the host, revoke sessions; keep its volume, never restart its stack | R2-R10 onto a new host, never in place | no |
+| The host is gone, its disk unreadable, or the instance terminated | D1 host or disk lost | stop or terminate, revoke sessions | R3-R10 onto a new host | no |
+| The host answers but PostgreSQL will not start, or its data fails its checks | D2 database corrupted, host alive | stop the host, revoke sessions; keep its volume, never restart its stack | R3-R10 onto a new host, never in place | no |
 | us-east-1 is down for hours, the primary bucket unreadable | D3 region lost | revoke sessions (instances unreachable) | **not covered by this procedure** (issue #324): see "Not yet true" | yes |
 
 Record the time you decided (`T_d`, UTC) and the disaster in the evidence file
@@ -842,23 +842,6 @@ statement also refuses fresh credentials the old instance might still obtain (D3
 be stopped). Never remove `recovery-fence` while the old instance exists. (Rig equivalent: the
 records MinIO user's secret is rotated.)
 
-**R2 (new host, after R3's play). Read the archive's head, after the fence.**
-
-```bash
-cd /opt/fbx/deploy && set -a && . /opt/fbx/host.env && set +a
-sudo docker run --rm -e AWS_REGION="$FBX_PRIMARY_REGION" -e FBX_BUCKET="$FBX_RECORDS_BUCKET" "$FBX_EXCHANGE_IMAGE" check-records
-```
-
-Expected: `stop: end`, no `not on the chain` line, exit 0; write down `end: <gen>:<seq> <hash>`
-as `H_archive`. **Stop on a gap, a mismatch or several launch segments.**
-
-R2 reads every segment from the first. Measured on the rehearsal rig: 170.9 s for 92,818 records
-(about 1.8 ms a record, plan 1zp section 8); the pilot journal grows by about 350,000 records a
-day, so R2 takes about 11 minutes per day of history, about 5.5 hours after a month. Until the
-verifier host (spec 1n) runs, use R2 as written within the RTO; when R2 would take more than 30
-minutes, replace it with the verifier's verified run (its checkpoint names the newest segment it
-walked) plus `restore check` from that checkpoint, which reads only the segments after it.
-
 **R3 (operator, then new host). A new host, stack stopped.** Apply Terraform for the new host
 (`deploy/aws/pilot-tf.sh plan` and `apply`, as in "Apply"), then run the play with the stack and
 its backup timers left stopped and disabled:
@@ -876,7 +859,12 @@ systemctl is-enabled fbx-pilot; sudo docker volume ls -q --filter name=fbx_postg
 ```
 
 Expected: `disabled`, and no `fbx_postgres`. **Stop if the unit is enabled or the volume exists.**
-Then run R2.
+
+There is no whole-archive walk before serving (it grows with history: 1.7 ms a record, about 11
+minutes per day of the pilot's history). The archive's head is read and every segment after the
+restored database is checked in R7; the walk from the database's last verified point runs in
+the background after R9 and stops the exchange on a breach (as at every start); the whole walk
+runs after reopening (R12).
 
 **R4 (operator, then new host). Unseal the host secrets.** The operator names the old host's
 newest seal (first command); on the new host, with the owner's age identity file brought by the
@@ -920,7 +908,7 @@ sudo -E docker compose $FBX_COMPOSE exec -T postgres psql -X -At -U postgres -c 
 sudo -E docker compose $FBX_COMPOSE exec -T postgres psql -X -At -U postgres -d journal -c 'SELECT max(seq) FROM journal'
 ```
 
-Expected: `f`, then a sequence number close to `H_archive`'s. **Stop if it stays `t` for 10
+Expected: `f`, then a sequence number a minute or so of writes behind the archive's head. **Stop if it stays `t` for 10
 minutes, or if the second command fails (`database "journal" does not exist`): R5 restored
 nothing and PostgreSQL made a new, empty cluster.** (Rehearsal attempt 3: a broken R5 exited 0
 and R6 alone did not show it.)
@@ -931,18 +919,33 @@ and R6 alone did not show it.)
 sudo -E docker compose $FBX_COMPOSE run --rm install
 sudo -E docker compose $FBX_COMPOSE run --rm --no-deps exchange restore check
 sudo -E docker compose $FBX_COMPOSE run --rm --no-deps exchange restore catch-up
+sudo -E docker compose $FBX_COMPOSE run --rm --no-deps exchange restore check
 ```
 
 Expected: `check` exits 3 (`"state":"behind"`, the archived segments after the restored
 database's last) or 0; `catch-up` exits 0 with `"state":"level"` and a `head` equal to
-`H_archive` from R2 (generation, sequence and hash). Exit 4 (`ahead`) after catch-up means
+the last `check`'s `head` (exit 0, `"state":"level"`): write it down as `H_archive`. Exit 4 (`ahead`) after catch-up means
 rows past the archive that no client was ever told of: they are archived at the first start.
-**Stop on exit 2, or a head other than `H_archive`.** A start refuses a database behind the
-archive, so skipping this step cannot fork the archive.
+**Stop on exit 2, or on a last `check` that is not `level` with the catch-up's head.** A start
+refuses a database behind the archive, so skipping this step cannot fork the archive. Cost:
+one listing plus one get per segment archived after the database's cut, about a minute of
+writes (the backup's WAL interval), whatever the history's length.
+
+**R7b (new host). Suspend every API key and end every session.** The key store and Kratos come
+from a backup that may miss the last minute: a key revoked or a password changed in it would
+work again. So no key from before the recovery authenticates until its owner re-enables it, and
+nobody stays signed in:
+
+```bash
+sudo -E docker compose $FBX_COMPOSE run --rm --no-deps exchange restore suspend-keys
+sudo -E docker compose $FBX_COMPOSE exec -T postgres psql -X -At -U postgres -d kratos -c 'TRUNCATE sessions CASCADE; SELECT count(*) FROM sessions'
+```
+
+Expected: `{"suspended": <n>, ...}` with `n` the live keys, and `0`. **Stop on any error.**
 
 **R8. Prove, before anything serves (the witness repeats this).**
 
-1. Chain: R2's walk ends at `H_archive`; R7's head equals it.
+1. Chain: R7's catch-up head equals the last `check`'s `H_archive`.
 2. Owners: every account the journal opened has exactly one open `account` row, and that row's
    identity is a Kratos identity; each owner's balances at the head are listed:
 
@@ -962,16 +965,25 @@ archive, so skipping this step cannot fork the archive.
    | --- | --- |
    | `lost-owner`: an account opened after the cut has no owner (its registration was lost) | Go on. Write the account and its balances into the evidence; the owner is contacted after reopening and registers again; the account stays unreachable but its balance stays in the journal until a re-link exists (issue #330). |
    | any `FAIL` line: an account opened before the cut without exactly one owner held by Kratos | **Stop.** |
-   | R9: a password changed after the cut is the old one again | Go on. The owner is told to change it again. |
+   | R9: a password changed after the cut is the old one again | Go on. Every session was ended in R7b; the notice (R9) tells every user to change their password if they changed it in the hour before `T_d`. |
    | R9: an API key made after the cut is unknown (401) | Go on. The owner makes it again. |
-   | R9: a certification API key revoked after the cut works again | Go on. Its owner revokes it again before reopening (certification keys are not journaled); a production key revoked after the cut is revoked by the start, from the journal. |
+   | R9: an API key revoked after the cut | Nothing to do: R7b suspended every key; it works only if its owner re-enables it, and the notice tells owners to re-enable only the keys they still want. |
    | any other R8 or R9 answer than the expected one | **Stop.** |
 3. Balances: after R9's start, each account's `/v1/balance` equals the last `balance` record of
    that account and asset in the archive.
 
 **Stop on any difference.**
 
-**R9 (new host). Start the stack.** `sudo systemctl enable --now fbx-pilot`. Expected: the exchange logs
+**R9 (new host). Start the stack and tell every user.** `sudo systemctl enable --now fbx-pilot`.
+Send every account holder, and put on the status page, these words (fill `T_d`):
+
+> The exchange was restored from its records after an outage at `T_d` UTC. No order or trade
+> you were told was accepted is lost. For your safety we signed everyone out and suspended every
+> API key. Sign in with your password and authenticator code; list your keys (`GET /v1/keys`,
+> state `suspended`) and re-enable each one you still use (`POST /v1/keys/<id>/confirm`); revoke
+> any you do not (`DELETE /v1/keys/<id>`). If you changed your password or registered in the hour
+> before `T_d`, that change may be lost: change your password again, or register again and
+> write to us so we can link your account. Expected: the exchange logs
 `archive walk: <n> checked`, and `https://pilot.fbatchex.com/v1/markets` answers 200. Never set
 `FBX_LAUNCH_BESIDE` here: it is for a deliberate new journal after a certification wipe only.
 Then: a known tester signs in with password and TOTP; one of their API keys reads
@@ -995,7 +1007,14 @@ Two different listed keys must verify. **Today both keys would be the owner's**:
 weakness that the real-money plan lists as "second key holder before testers". The owner
 decides reopening for production; certification reopens after both signatures.
 
-**R12. The old host.** Never start its stack again. In D2 keep its volume for evidence, the
+**R12. After reopening: the whole archive.** Run the full walk off the critical path and keep
+its output with the evidence: `sudo docker run --rm -e AWS_REGION="$FBX_PRIMARY_REGION" -e
+FBX_BUCKET="$FBX_RECORDS_BUCKET" "$FBX_EXCHANGE_IMAGE" check-records`. Expected: `stop: end`, no
+`not on the chain` line; its end is at or after `H_archive`. The exchange's own background walk
+logs `archive walk: <n> checked, ...` when it has compared the segments from the database's
+verified point to the head; a breach stops it (see "A recorded archive breach").
+
+**R13. The old host.** Never start its stack again. In D2 keep its volume for evidence, the
 unit disabled (`systemctl disable --now fbx-pilot`), the fence policy in place until the host is
 terminated.
 

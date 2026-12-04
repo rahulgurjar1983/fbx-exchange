@@ -769,6 +769,30 @@ impl Keys {
         Ok(result)
     }
 
+    /// Suspends every live key for `generation` at a recovery (plan 1zp): a key `active` or
+    /// already `suspended` becomes `suspended` for it, so it authenticates again only once its
+    /// owner, signed in with password and second factor, confirms it ([`Keys::confirm`]). The key
+    /// store is restored from a backup that may miss the last changes, a revocation among them, so
+    /// no key that existed at the backup is trusted. Returns the keys suspended; a revoked key
+    /// stays revoked.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error.
+    pub async fn suspend_for_recovery(&self, generation: u128) -> Result<u64, KeyError> {
+        let mut client = self.client.lock().await;
+        let tx = client.transaction().await?;
+        let n = tx
+            .execute(
+                "UPDATE api_key SET state = 'suspended', suspended_for = $1 \
+                 WHERE state IN ('active', 'suspended')",
+                &[&generation.to_be_bytes().as_slice()],
+            )
+            .await?;
+        self.finish(tx).await?;
+        Ok(n)
+    }
+
     /// Confirms a key `suspended` for `generation`: `active` again. `false` if the key is in any
     /// other state, or was suspended for another generation (a confirm from before a later
     /// recovery).
