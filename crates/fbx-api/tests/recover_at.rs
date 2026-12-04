@@ -678,8 +678,14 @@ impl Journal {
                 .header("content-type", "application/json")
                 .body(serde_json::json!({"rail": RAIL, "address": house(n)}).to_string())
                 .send()
-                .await
-                .expect("the operator listener answers");
+                .await;
+            let response = match response {
+                Ok(response) => response,
+                Err(e) => {
+                    x.alive().await;
+                    panic!("the operator listener answers: {e}");
+                }
+            };
             let status = response.status().as_u16();
             let mut answer: serde_json::Value =
                 serde_json::from_str(&response.text().await.expect("an answer"))
@@ -722,8 +728,14 @@ impl Journal {
                 .header("content-type", "application/json")
                 .body(body.to_string())
                 .send()
-                .await
-                .expect("the custody listener answers");
+                .await;
+            let response = match response {
+                Ok(response) => response,
+                Err(e) => {
+                    x.alive().await;
+                    panic!("the custody listener answers: {e}");
+                }
+            };
             let status = response.status().as_u16();
             let text = response.text().await.expect("an answer");
             let answer: serde_json::Value = serde_json::from_str(&text).expect("a JSON answer");
@@ -751,8 +763,14 @@ impl Journal {
                     custody.port()
                 ))
                 .send()
-                .await
-                .expect("the custody listener answers");
+                .await;
+            let response = match response {
+                Ok(response) => response,
+                Err(e) => {
+                    x.alive().await;
+                    panic!("the custody listener answers: {e}");
+                }
+            };
             let status = response.status().as_u16();
             let text = response.text().await.expect("an answer");
             let answer: serde_json::Value = serde_json::from_str(&text).expect("a JSON answer");
@@ -793,8 +811,14 @@ impl Journal {
                 .header("content-type", "application/json")
                 .body(body.clone())
                 .send()
-                .await
-                .expect("the verifier listener answers");
+                .await;
+            let response = match response {
+                Ok(response) => response,
+                Err(e) => {
+                    x.alive().await;
+                    panic!("the verifier listener answers: {e}");
+                }
+            };
             let status = response.status().as_u16();
             if status == 200 {
                 return;
