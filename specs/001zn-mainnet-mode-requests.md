@@ -115,17 +115,21 @@ replayed from the fixture's first 63 records (both seats enrolled, every rail op
 and resting a sell). `a002` is funded by a real `deposit_credited` from an active owner wallet
 through `Writer::pilot_inventory`, the custody service's call. No faucet.
 
-1. `a002` gets a deposit address and 20,000 satoshis from the inventory.
+1. `a002` gets a deposit address and 30,000 satoshis from the inventory.
 2. `a001` places two resting buys; `a002` sells one lot that crosses one of them; seal and
    outcome: one fill.
 3. `a001` cancels a resting buy: its USDT reserve and fee reserve come back exactly.
 4. A modify is refused `Mainnet` and writes nothing; the faucet is refused `Mainnet`.
-5. `a001` places a buy, the batch seals, `a001` cancels it: `request_queued`; at the outcome the
-   cancel applies with `queued_at`.
-6. Restart from the journal: open orders, balances and reserves are equal before and after.
+5. `a001` places two buys and `a002` a sell that crosses one; the batch seals; `a001` cancels
+   both: two `request_queued`.
+6. Restart with the batch sealed and the cancels queued: open orders, queued requests, balances
+   and reserves are equal before and after. The outcome after the restart applies the cancel of
+   the order that did not trade and refuses the one of the order that filled. A second cancel of
+   an order already cancelled is refused (`request_refused`). Restart again: equal.
 7. `a001` places a buy; the batch seals; `a001` places another; both operators sign
    `rail_closing` on each rail; a new order is refused `Closing`; each seat cancels all: the open
-   one at once, the sealed ones queued; at the outcome they apply.
+   one at once, the sealed ones queued. Restart before the outcome: equal; the outcome applies the
+   queued cancels.
 8. Closeout: no open order, every reserve 0; `a002` requests a withdrawal of its 10,000 satoshis to
    an active owner wallet and it is taken.
 9. Restart again: the same state. Conservation is recomputed from the journal alone: per asset,
@@ -162,6 +166,10 @@ Each is applied to the code, the named tests run, and each must go red; logs in
 - Modify on mainnet (section 5).
 - Issue #296: the engine clone per mainnet place. Reported, not changed.
 - The page's test-money wording in mainnet mode. Reported for the next slice.
+- **Rollback.** A build before this plan refuses a cancel when it replays a mainnet journal. Once
+  a mainnet journal holds a cancel or a cancel-all, rolling the exchange back to such a build
+  stops it at start. No mainnet journal exists yet; from its launch, a rollback goes only to a
+  build that holds this plan.
 
 ## 9. Build or buy
 
