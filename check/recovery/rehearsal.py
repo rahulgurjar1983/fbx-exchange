@@ -695,7 +695,8 @@ def phase_restore():
         raw["u3 revokes it again (runbook R9)"] = pil.v1(stack, c, "DELETE", f"/v1/keys/{key_id}")[0]
         raw["late revoked key (u3), after"] = fbx_request.signed(stack.base, late["revoked_key"]["path"], "GET", "/v1/balance")[0]
         u4 = {u["label"]: u for u in state["users"]}["u4"]
-        raw["u4 old password"] = pil.password_login(stack, u4["address"], u4["password"])[1]
+        c, status, who = signed_in(stack, u4)
+        raw["u4 old password"] = who.get("authenticator_assurance_level") if status == 200 else status
         raw["u4 new password"] = pil.password_login(stack, u4["address"], late["password_change"]["new_password"])[1]
         (RIG / "evidence" / "r9-raw.json").write_text(json.dumps(raw, indent=1, sort_keys=True))
         expected = {f"sign_in {u['label']}": "aal2" for u in state["users"]}
@@ -704,7 +705,7 @@ def phase_restore():
         expected.update({f"revoked before the window {Path(k_).stem}": 401 for k_ in state["revoked"]})
         expected.update({"late user signs in": 400, "late new key (u2)": 401, "late revoked key (u3), back": 200,
                          "u3 revokes it again (runbook R9)": (200, 204), "late revoked key (u3), after": 401,
-                         "u4 old password": 200, "u4 new password": 400})
+                         "u4 old password": "aal2", "u4 new password": 400})
         verify_r9(raw, expected)
         return {"answers": len(raw)}
 
