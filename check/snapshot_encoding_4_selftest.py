@@ -523,6 +523,19 @@ def pilot_rules_tests(out):
         "a failure spender without its gas": (lambda s: house(s)[1][1]["failures"][0]["proof"][0]["spenders"][0].pop("gas"), "spender: keys"),
         "gas used below 21,000": (lambda s: s["pilot"]["executions"][0][3]["gas"].update(used=20999), "gas: used below 21,000"),
     }
+    def btc_failure(gas_key):
+        def change(s):
+            spender = {"block": {"hash": "77" * 32, "height": 870009}, "txid": "88" * 32}
+            if gas_key:
+                spender["gas"] = None
+            dict(s["custody"]["withdrawals"])[27]["failures"].append({"occurrence": 1, "live": False, "proof": [{"attempt": 1, "spenders": [spender]}], "network_fee": 0})
+        return change
+    taken = copy.deepcopy(state)
+    btc_failure(False)(taken)
+    r = run(taken, out)
+    if r.returncode != 0:
+        failures.append(f"pilot-rules state with a Bitcoin failure proof in the 1c form is refused: {r.stdout.strip()}")
+    plants["a Bitcoin failure spender carrying a gas key"] = (btc_failure(True), "spender: keys")
     for name, (change, fragment) in plants.items():
         changed = copy.deepcopy(state)
         change(changed)
