@@ -26,7 +26,6 @@ USERS = int(os.environ.get("FBX_RIG_USERS", "6"))
 TRAFFIC_S = int(os.environ.get("FBX_RIG_TRAFFIC_S", "1800"))
 BACKUP_BUCKET = "fbx-database-backup"
 STACK_FILES = ["compose.yaml", "compose.identity.yaml", "compose.invites.yaml", "compose.backup.yaml"]
-RESTING = pil.RESTING_PRICE
 STEPS = RIG / "steps.jsonl"
 STATE = RIG / "state.json"
 LOCK = threading.Lock()
@@ -197,7 +196,7 @@ def phase_up():
     record("backup.full.1", t, 0, tail=r.stdout[-600:])
 
 
-def make_user(stack, label):
+def make_user(stack, label, resting_base):
     user, error = pil.funded_user(stack, label, rest_order=False)
     if error:
         raise RuntimeError(error)
@@ -215,7 +214,7 @@ def make_user(stack, label):
     for n in range(2):
         cid = 900_000 + n
         status, answer = pil.v1(stack, c, "POST", "/v1/orders",
-                                {"client_id": cid, "side": "buy", "price": RESTING - 1000 * n, "lots": 1, "tif": "gtc"})
+                                {"client_id": cid, "side": "buy", "price": resting_base - 1000 * n, "lots": 1, "tif": "gtc"})
         if status != 200 or answer.get("reply") != "accepted":
             raise RuntimeError(f"{label}'s resting order answered {status}: {answer}")
         resting.append({"client_id": cid, "order": answer["order"], "watermark": answer.get("watermark")})
@@ -229,8 +228,9 @@ def phase_seed():
     stack = stack_handle(PRIMARY, env, RIG / "primary" / "invites" / "invites")
     t = start()
     users = []
+    state["resting_base"] = round(try_host.coinbase_ticks() * 0.95)
     for n in range(USERS):
-        users.append(make_user(stack, f"u{n}"))
+        users.append(make_user(stack, f"u{n}", state["resting_base"]))
         say(f"user u{n} ready: account {users[-1]['account']}")
     revoked = []
     for user in users[:2]:
@@ -472,7 +472,7 @@ def phase_restore():
         status, balance = fbx_request.signed(stack.base, user["keys"][0], "GET", "/v1/balance")
         (RIG / "evidence" / f"served-{user['label']}.json").write_text(json.dumps({"balance": balance, "open": open_orders}, sort_keys=True))
         served[user["account"]] = balance
-    body = json.dumps({"client_id": 777_000_001, "side": "buy", "price": RESTING - 5000, "lots": 1, "tif": "gtc"}).encode()
+    body = json.dumps({"client_id": 777_000_001, "side": "buy", "price": state["resting_base"] - 5000, "lots": 1, "tif": "gtc"}).encode()
     status, answer = fbx_request.signed(stack.base, state["users"][0]["keys"][0], "POST", "/v1/orders", body)
     first_new = answer if isinstance(answer, dict) else {"raw": str(answer)}
     state["first_new"] = {"status": status, **first_new, "at": now()}
