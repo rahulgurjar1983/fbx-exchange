@@ -49,7 +49,7 @@ read, the header shows no money label at all.
 | Rail name | "Bitcoin testnet4" | "Bitcoin mainnet", "USDT on Ethereum" |
 | Deposit warning | today's testnet warning | "Send only BTC on the Bitcoin network to this address. Coins sent on another network are lost." (USDT: "Send only USDT on Ethereum to this address. Any other token or network is lost.") |
 | Finality | "Credited after the network confirms it ..." | "Credited after 6 confirmations." / "Credited once the block is finalized on Ethereum." |
-| Limits | today's line | "At least M BTC. On D (UTC) you can withdraw up to L BTC more; the exchange as a whole up to E BTC more. As of T UTC. Fee: 0 BTC. The exchange pays the network fee." (D is the server's UTC day of that read) |
+| Limits | today's line | "At least M BTC (8 decimals). On D (UTC) you can withdraw up to L BTC more; the exchange as a whole up to E BTC more. As of T UTC. Fee: 0 BTC. The exchange pays the network fee." (D is the server's UTC day of that read) |
 | Inventory delay | none | "Withdrawals go only to a wallet on the owner's list. A wallet added to the list can be used 24 hours later." |
 | Rail not in the journal or not open | "... not supported" | "USDT on Ethereum is not open on this exchange." / "Bitcoin mainnet is paused: deposits are not credited and withdrawals are not sent until it resumes." (closing: "Bitcoin mainnet is closing: no new deposits; withdrawals continue.") (funding stop: "Bitcoin mainnet is not taking new deposits right now; withdrawals continue.") |
 | Withdrawal address | testnet4 only | BTC: bech32 or bech32m with `bc` (checksum checked, BIP-173/350); USDT: `0x` and 40 hex, EIP-55 checksum checked when mixed case, sent lower case |
@@ -57,6 +57,24 @@ read, the header shows no money label at all.
 | New address | none | one extra step (section 4) |
 | Unknown sender deposit | "from an unknown sender" | "Received, not credited: it came from a wallet that is not on the owner's list. Contact us." |
 | Withdrawal state `ambiguous` | raw word | "Under review: custody reported this withdrawal as failed, but we could not confirm it. The amount stays held until the operators check the chain. It is not lost." (plan 1zo, PR #318) |
+
+Funds in mainnet mode, after the owner's review of the first screenshots (2026-12-04):
+
+- **No sideways overflow.** At 390 px no view is wider than the window. A transaction id or an
+  address in a row shows its first 8 and last 8 characters; the full value opens below it and can
+  be copied. Every text in the Funds card wraps anywhere, in both modes.
+- **One precision per asset.** BTC always with 8 decimals, USDT with 6: the balances card (BTC
+  held for withdrawals too, in both modes), the limit line, the confirmation and every row.
+- **Rows, as in History.** Deposits and withdrawals are each a list of rows, newest first
+  (deposits in the server's order: by block, newest first on each chain; the API gives no time
+  that orders a Bitcoin block against an Ethereum one, so the two chains are not interleaved):
+  kind,
+  amount, status in words, block (or "pending"), the short id; a withdrawal also shows its short
+  address, and a requested one its Cancel button on the row.
+- **A paused rail** shows its pause line only: no deposit instruction, no address, no withdrawal
+  form. A closing rail or a funding stop hides the deposit block and keeps withdrawals.
+- **Recent activity and History** name every record in words; a record with no words of its own
+  reads "Account record", never its record name.
 
 The phone tab bar, the one-screen layout rules and the 39-item checklist (plan 1zk) are kept.
 

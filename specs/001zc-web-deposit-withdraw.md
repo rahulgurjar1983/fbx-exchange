@@ -394,7 +394,7 @@ Each slice is a draft PR: plan, failing tests, code. Every touched test is red w
 
 **F3 browser checks** (funds stack). Each is red because there is no Funds part, address or QR:
 - `deposit_block_says_testnet_coins_have_no_value_and_real_bitcoin_is_lost`, `the_vendored_qr_file_has_the_pinned_sha256`,
-  `the_faucet_says_it_is_empty_in_words`, `held_btc_shows_as_given_and_nonzero_after_a_request`
+  `the_faucet_says_it_is_empty_in_words`, `held_btc_shows_at_8_decimals_and_nonzero_after_a_request`
 - `other_btc_and_non_btc_rails_show_not_supported_and_ask_for_no_address` (a launch with
   `BTC/bitcoin-regtest` and `USDT/ethereum-sepolia` beside testnet4)
 - `deposit_address_waits_as_pending_then_says_the_service_may_be_stopped` (page clock + 2 min)
