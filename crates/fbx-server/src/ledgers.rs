@@ -3862,6 +3862,15 @@ impl Ledgers {
     /// otherwise the withdrawal is `failed` and the failure it names is live. Changes nothing.
     pub(crate) fn unfail_check(&self, id: u64, occurrence: u64) -> Result<Outcomes, WriterError> {
         let w = self.withdrawal(id)?;
+        if w.state == State::Failed
+            && w.resolutions
+                .iter()
+                .any(|r| !r.paid && r.before == State::Ambiguous && r.ended.is_none())
+        {
+            return Err(WriterError::refused(
+                "a failure both operators made from an ambiguous one is not reversed by a custody report",
+            ));
+        }
         match w.failures.iter().find(|f| f.occurrence == occurrence) {
             Some(Failure {
                 ended: Some(at), ..
