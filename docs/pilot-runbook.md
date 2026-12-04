@@ -874,7 +874,14 @@ docker compose $FBX_COMPOSE up -d --wait postgres
 docker compose $FBX_COMPOSE exec -T postgres psql -X -At -U postgres -c 'SELECT pg_is_in_recovery()'
 ```
 
-Expected: `f`. **Stop if it stays `t` for 10 minutes.**
+```bash
+docker compose $FBX_COMPOSE exec -T postgres psql -X -At -U postgres -d journal -c 'SELECT max(seq) FROM journal'
+```
+
+Expected: `f`, then a sequence number close to `H_archive`'s. **Stop if it stays `t` for 10
+minutes, or if the second command fails (`database "journal" does not exist`): R5 restored
+nothing and PostgreSQL made a new, empty cluster.** (Rehearsal attempt 3: a broken R5 exited 0
+and R6 alone did not show it.)
 
 **R7. Bring the journal level with the archive.**
 
