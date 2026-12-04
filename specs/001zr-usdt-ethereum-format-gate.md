@@ -1,0 +1,455 @@
+# Plan 1zr: the USDT on Ethereum format gate
+
+Status: draft plan, 2026-12-04, for review. Risk tier A: money, the journal, custody. It amends
+spec 1c (record format 2) and spec 1o (the internal API). It is gate G8's format gate in the
+real-money plan (`~/claude/fbx-next/design-review-2026-11-18/real-money-pilot/plan.md`, section 3)
+under the owner's choice of **Variant M**: the pilot's Ethereum keys live on a hardware wallet he
+holds, an operator-run manual adapter is the custody listener's client, and no automated Ethereum
+custody service runs yet. It adds no production code; the slices below do.
+
+## 1. Problem
+
+USDT withdrawals leave the Ethereum house address, so USDT that arrives at a seat's deposit address
+must be **swept** to the house, and the seat address first needs ETH for gas, a **top-up** from the
+house. Spec 1c has no record for either. It says so three times: "Sweeps and gas top-ups (spec 3b)
+join this gate later, with their own records" (`specs/001c-record-format-2.md:74`); "A failed
+execution (a final receipt with status 0) has no record in this amendment"
+(`specs/001c-record-format-2.md:200`); and a completion books the prepared bound, gas limit times
+max fee per gas, "not the gas the chain took" (`specs/001c-record-format-2.md:287`). Spec 3b's
+records table (fbx-custody `specs/003b-ethereum-usdt.md`, "Exchange format 2 amendment", read at
+fbx-custody `origin/main` 7febc6b) lists the rows but leaves their encoding, replay and snapshot to
+this amendment.
+
+What the code does today, measured on fbx-exchange `origin/main` 9c1181b4:
+
+| Fact | Where |
+| --- | --- |
+| The custody listener routes address, credit, authorize, prepared, broadcast, sent, completed, failed, paid-twice, reopen, cursor, cut, reconcile and the rest; there is no sweep, top-up or failed-execution route | `crates/fbx-api/src/internal.rs:132-162` |
+| The operator listener routes only `house_address`, `suspense_credit`, `house_adjust`, `limits_change` | `crates/fbx-api/src/internal.rs:164-169` |
+| The EIP-1559 parser refuses every chain id but 1 | `crates/fbx-journal/src/transaction.rs:253`; the line checker likewise, `check/journal_lines.py:356` |
+| A preparation's Ethereum terms name Tether's contract as a constant, not the rail's `token`, and require `network_fee` to equal the gas limit times the max fee | `crates/fbx-server/src/ledgers.rs:678-690` |
+| A completion's `network_fee` must equal the prepared one | `crates/fbx-server/src/ledgers.rs:611-626` |
+| An Ethereum cancel's destination must be a house address | `crates/fbx-server/src/ledgers.rs:1515-1524` |
+| A nonce is reserved against every other withdrawal **on the same network**, whatever its sender | `crates/fbx-server/src/ledgers.rs:1563-1583` |
+| A gas asset's rail takes no deposit address | `crates/fbx-server/src/ledgers.rs:3917-3921` |
+| An address is owned per network: a second binding of a bound address on the same network is refused, even for the same account | `crates/fbx-server/src/ledgers.rs:3944-3951`, `3957-3968` |
+| A mainnet journal has one house address per Ethereum network | `crates/fbx-server/src/ledgers.rs:1456-1466` |
+| The writer launches test journals only | `crates/fbx-api/src/launch_terms.rs:124-128` |
+| A `format_upgrade` whose rails hold a mainnet rail is refused, by the record parser and the chain walk | `crates/fbx-journal/src/record.rs:708-717`, `crates/fbx-journal/src/chain.rs:113-121` |
+| Encoding 4 has a mainnet-only `pilot` map (wallets, seats, flags, authorizations, fence) | `check/snapshot_encoding_4.md:94-115` |
+
+## 2. How this enters a running format
+
+- **The format number stays 2.** Every new kind and every changed field below exists only in a
+  **pilot-rules journal**: a mainnet journal (1c section 2) or a rehearsal journal (section 3).
+  Replay refuses each of them in any other journal, as 1c already does for the ten pilot kinds
+  (`specs/001c-record-format-2.md:74`). A test journal keeps every rule of 1c unchanged, so the
+  certification journal that runs today is untouched.
+- **No pilot-rules journal exists**, so changing the mainnet form of a kind breaks no journal: the
+  writer refuses to launch a mainnet journal (`launch_terms.rs:124-128`) and the rehearsal journal
+  is new here.
+- **A mainnet journal can never gain a kind later.** A mainnet journal is born at format 2 by a
+  `launch` (1c section 2). A `format_upgrade` carries the journal's `rails`, so on a mainnet journal
+  it would name a mainnet rail, and that is refused (`record.rs:708-717`, `chain.rs:113-121`); and
+  format 2 defines an upgrade only from format 1 (`specs/001c-record-format-2.md:109`). So
+  everything in this plan must be in the writer **before** the real-money journal is launched.
+  Adding it afterwards means a second journal and a second key ceremony.
+- **Ordering rule.** Gate G5 (the mainnet launch path) does not merge before slices S0 to S6 of this
+  plan are merged. G5's preflight, run on the release binary, replays `record_lines_pilot_eth.json`
+  (section 7) and every plant of `check/journal_lines_selftest.py`'s pilot-eth set, each after its
+  valid control, through the release's replay. It refuses the launch when a valid journal or a
+  control is refused, or a plant is taken or refused with any reason but its named check's. The format itself cannot see a build: `Chain::launch_format_2`
+  (`crates/fbx-journal/src/chain.rs:51-60`) launches whatever terms it is given, and only
+  `launch_terms.rs:124-128` refuses mainnet today. So the guarantee is this order plus the
+  preflight, not a record.
+- **Readers.** The writer and `check/journal_lines.py` are the only readers of a pilot-rules
+  journal's lines (the custody side reads through the internal API, 1c section 1); both change
+  together, so no readers-first gate is needed. An older binary refuses the new kinds by name.
+
+## 3. The rehearsal journal (certification on Sepolia)
+
+Spec 1m asks that "the whole pilot works on testnet" (`specs/001m-mainnet-pilot.md:424`), and
+Variant M rehearses on testnet4 and Sepolia with test devices. Today it cannot: the pilot kinds
+are refused in a test journal (`specs/001c-record-format-2.md:74`) and the parser accepts only
+chain id 1 (`transaction.rs:253`).
+
+- **Definition.** A format-2 `launch` may carry the optional key `pilot_rules` with the value
+  `true`, as `faucet_assets` is optional today (`check/journal_lines.py:551`, `faucet_list_ok`). It is
+  taken only when the `rails` are exactly `BTC/bitcoin-testnet4`, `ETH/ethereum-sepolia` and
+  `USDT/ethereum-sepolia`, or the CI set `BTC/bitcoin-regtest`, `ETH/ethereum-anvil` and
+  `USDT/ethereum-anvil`. Such a journal is a **rehearsal journal**. It is a test journal for the
+  launch path, so `launch_terms.rs` may launch it today.
+- **Rules.** Every check of 1c's "Checks on replay in a mainnet journal" and of this plan holds,
+  with three substitutions: the chain id is the network's (`ethereum` 1, `ethereum-sepolia`
+  11,155,111, `ethereum-anvil` 31,337); the token is the rail's `token` from the `launch`, not
+  Tether's constant; a canonical Bitcoin address has the human-readable part `tb` on testnet4 and
+  `bcrt` on regtest. The launch caps are the pilot's exact values, and the faucet is refused.
+- **No crossing.** A mainnet journal refuses a transaction whose chain id is not 1; a rehearsal
+  journal refuses chain id 1. A `pilot_rules` key on any other rail set, or with any value but
+  `true`, is refused.
+
+## 4. Records
+
+All bodies are canonical JSON as every record (1c section 1: keys sorted, decimal strings for
+amounts, no duplicates). "Ethereum rail" means `USDT/*` or `ETH/*` on an `ethereum` or
+`ethereum-*` network. Grammars are 1c section 4's, and these:
+
+- **Index:** an integer from 0 to 2^31 − 1, the last non-hardened level of `m/44'/60'/0'/0/<i>`
+  (BIP 44, SLIP-44 coin type 60; spec 1m section 4, `specs/001m-mainnet-pilot.md:171-174`).
+- **Gas:** `{"effective_price": decimal string, "used": decimal string}`, the receipt's
+  `effectiveGasPrice` in wei and `gasUsed`. `used` is from 21,000 to the attempt's gas limit;
+  `effective_price` is from 1 to the attempt's max fee per gas; their product is the record's
+  `network_fee`, at most 2^126.
+- **House operation:** a `sweep_requested` or `top_up_requested`. Its **id** is its record's
+  sequence number, as a withdrawal's is (`specs/001c-record-format-2.md:85`). Sequence numbers are
+  unique, so one `id` space names withdrawals and house operations, and no attempt kind needs a new
+  field to say which. Its **sender** is the address that signs its transactions: the seat's
+  deposit address for a sweep, the network's house address for a top-up and for a withdrawal.
+
+### New kinds
+
+| Kind | `account` | Body fields (JSON type) | Key |
+| --- | --- | --- | --- |
+| `sweep_requested` | the USDT house id | `amount` (decimal string, micro-USDT, at least 1), `client_id` (integer 0 to 2^53 − 1), `rail` (a `USDT/*` Ethereum rail), `source` (address) | `client_id`, one space with `top_up_requested` |
+| `top_up_requested` | the ETH house id | `amount` (decimal string, wei, at least 1), `client_id`, `destination` (address), `rail` (an `ETH/*` Ethereum rail), `sweep` (integer: a sweep's id) | `client_id`, one space with `sweep_requested` |
+| `attempt_execution_failed` | the operation's account | `attempt` (integer), `block` (block), `gas` (gas), `id` (integer), `network_fee` (decimal string, wei), `occurrence` (integer), `txid` (64 hex) | (id, attempt, occurrence), the counter shared with completions, paid-twice records and resolutions |
+
+**Who writes them.** All three are service records: the custody listener's client holding the
+custody lease writes them (the manual adapter under Variant M; the custody service later). None
+carries a signature: the owner's device signature on the transaction is the authorization that
+moves coins, and the writer journals `attempt_authorized` with its `fence` before any signing, as
+for withdrawals (`specs/001c-record-format-2.md:180-181`).
+
+**Repeats.** A request whose `client_id` a journaled house operation holds is answered with that
+record when every body field is equal, and refused when any differs. A replay that meets a second
+record with a seen `client_id` refuses it. `attempt_execution_failed` repeats as a completion does
+(1c section 5, `completed`): a call naming the attempt's live failed execution with the same
+`txid`, `block` and `gas` answers it; any other call is refused until its reopening.
+
+### Changed kinds (pilot-rules journals only)
+
+| Kind | Change |
+| --- | --- |
+| `launch` | optional `pilot_rules` (`true`), section 3 |
+| `deposit_address` | gains `index`: an index on an Ethereum rail, `null` on a Bitcoin rail; and, on every rail, `nonce` (32 hex) and `operators` (pilot signatures, tag `fbx-deposit-address-v1`), as a mainnet `house_address` is signed (`specs/001c-record-format-2.md:76`). Its nonce joins the shared nonce set of the signed kinds |
+| `house_address` | gains `index`: `0` on an Ethereum rail, `null` on a Bitcoin rail; it is in the signed body (tag `fbx-house-address-v1`) |
+| `withdrawal_completed`, `withdrawal_paid_twice` | gain `gas`: gas on an Ethereum rail, `null` on a Bitcoin rail. On an Ethereum rail `network_fee` is `used × effective_price`, at most the attempt's prepared `network_fee` (the bound), not equal to it |
+| `attempt_resolved` | gains `gas` (gas) and `network_fee` (decimal string, their product, at most the bound); it now names any operation on an Ethereum rail, not only a withdrawal on `USDT/ethereum` |
+| `withdrawal_failed` | on an Ethereum rail each proof spender gains `gas`: gas when the spender's `txid` is a prepared attempt of the operation whose gas no live completion, paid-twice record, resolution or failed execution has booked, `null` otherwise. A spender `txid` that appears under several attempts carries the same `block` and `gas` each time and counts once: `network_fee` is the sum of the products over the distinct non-null spenders. Its `proof` also names every authorized `send` or `bump` killed by a live failed execution or a live `not_paid` resolution, with that record's own transaction as the spender (`gas` `null`: already booked), so a reorg of that block reverses the failure through 1c's watch of proof blocks. This replaces 1c's "and no dead one" (`specs/001c-record-format-2.md:179`) in pilot-rules journals |
+| every attempt kind | `attempt_authorized`, `withdrawal_prepared`, `withdrawal_broadcast`, `withdrawal_sent`, `withdrawal_cancelled`, `withdrawal_completed`, `withdrawal_reopened`, `withdrawal_paid_twice`, `withdrawal_paid_twice_reversed`, `withdrawal_failed`, `withdrawal_failure_reversed` and `attempt_resolved` may name a house operation by `id`; their `account` is then the operation's house id |
+
+Spec 1c's sentence "No record but a ledger's own kinds and its `balance` records names a ledger
+id" (`specs/001c-record-format-2.md:54`) gains: "and, in a pilot-rules journal, the house
+operations and the attempt kinds that name one".
+
+### Address bindings
+
+- **Seat addresses.** On an Ethereum network a `deposit_address`'s `index` is one past the highest
+  index of the network's `deposit_address` records, starting at 1. Index 0, a gap, a reuse and a
+  second index for one account on the network are refused.
+- **The ETH rail takes no deposit address.** Spec 3b asked for a second `deposit_address` on the
+  gas rail; that is refused today (`ledgers.rs:3917-3921`) and stays refused. The USDT binding
+  already owns the address on the whole network (`ledgers.rs:3957-3968`), so a top-up's
+  `destination` is checked against it. No second index, no second record.
+- **House pair.** Each Ethereum network of the journal has exactly one house address, already
+  enforced (`ledgers.rs:1456-1466`), with index 0, journaled on both its rails (the USDT rail and
+  the ETH rail, two records as today, `specs/001c-record-format-2.md:111`). A house operation is
+  refused until both records of its network are journaled.
+- **Both operators sign every seat address.** A wrong binding is the one way a journaled top-up
+  could pay an address we do not control, so a pilot-rules `deposit_address` is signed by both
+  operators after the owner has seen the address on the device's screen for its path (Variant M,
+  "Risks of its own"). The custody client can no longer bind an address alone: the `address` call
+  carries the two signatures (section 6). Four seats mean four signing sessions.
+- **What replay cannot check:** that an index derives its address. Replay holds no public key; the
+  signatures stand for the owner's check on the device. Open question 2.
+
+### Replay checks (each one named check in `check/journal_lines.py`)
+
+1. **Sweep request.** `source` holds a `deposit_address` on `rail`; `amount` is at most the
+   source's **sweepable** amount: the sum of the live `deposit_credited` and `deposit_suspense`
+   records on the rail whose `identity.to` is the source, minus the `amount` of every sweep from
+   the source that is open or has a live completion or live `paid` resolution, minus each live
+   paid-twice record of such a sweep. Quarantined and foreign transfers are not sweepable. Refused
+   while the rail is paused (1m section 5: "Paused" refuses sweeps), taken while closing or under
+   funding stop.
+2. **Top-up request.** `destination` holds a `deposit_address` on a `USDT/*` rail of the same
+   network; `sweep` names an open sweep whose source is the destination; `amount`, plus the amount
+   of every other top-up of that sweep that is open or has a live completion, live `paid`
+   resolution or live paid-twice record (each counted once per live record), is at most the
+   **top-up cap**, 10^16 wei (0.01 ETH, spec 1m section 3 and 3b's default; Open question 3).
+   Refused while the rail is paused.
+3. **Sweep waits for its gas.** A sweep's `send` authorization is refused while a top-up of it is
+   open (spec 3b: "Wait for final top-up settlement before planning the sweep").
+4. **Terms of a house operation.** Every `attempt_authorized` and `withdrawal_prepared` follows
+   1c's rules (`specs/001c-record-format-2.md:180-182`) with these terms. A sweep's `send` or
+   `bump`: `destination` the network's house address, `amount` the sweep's; the transaction's `to`
+   is the rail's `token`, `value` 0, `data` the ERC-20 `transfer` call to the house for `amount`.
+   A top-up's `send` or `bump`: `destination` the top-up's, `amount` the top-up's; the
+   transaction's `to` is the destination, `value` the amount, `data` empty. A cancel of either: a
+   zero-value, empty-data transaction to the operation's sender (the source for a sweep, the house
+   for a top-up). So every transaction of a house operation pays only an address the journal holds
+   as ours. Chain id and token follow section 3.
+5. **Nonces per sender.** The nonce rules of 1c, "Authorization", apply per (network, sender), not
+   per network: a nonce is refused when a live authorized attempt of **another operation with the
+   same sender** holds it, and taken when only other senders hold it. A `send`'s nonce must be
+   above every nonce the same sender consumed by any live final record of ours: a completion, a
+   paid-twice record, a failed execution, a resolution, or a live failure's spender that is one of
+   our prepared attempts. A reversal of that record takes its nonce out of the set again. A
+   withdrawal and a top-up share the house's nonces; each seat address has its own.
+5a. **The sender is the operation's.** The writer and replay recover the signer of every Ethereum
+   `withdrawal_prepared` from its `tx` (secp256k1 public key recovery over the EIP-1559 signing
+   hash, then the Keccak-256 address) and refuse a preparation whose signer is not the operation's
+   sender. So a seat nonce is never consumed by a house signature, and a sweep signed by the house
+   (a self-transfer that moves no seat token) is refused before broadcast. This replaces
+   "Replay does not verify ... nor recover an Ethereum transaction's sender"
+   (`specs/001c-record-format-2.md:182`) for pilot-rules journals.
+6. **Actual gas.** On an Ethereum rail of a pilot-rules journal, `withdrawal_completed`,
+   `withdrawal_paid_twice`, `attempt_execution_failed` and `attempt_resolved` carry `gas`, whose
+   product is `network_fee`, `used` at most the attempt's gas limit and `effective_price` at most
+   its max fee per gas (both read from the prepared `tx`). This replaces "equal to the attempt's
+   prepared `network_fee`" (`specs/001c-record-format-2.md:153`) on those rails. Bitcoin rails keep
+   equality.
+7. **Failed execution.** `attempt_execution_failed` names a prepared `send` or `bump` of an
+   operation that is `sending` or `in_flight`, with that `txid`, and is refused while the attempt
+   has a live completion, paid-twice record, resolution or failed execution. It consumes the
+   attempt's nonce: every authorized attempt of the operation at that nonce is **dead** while it is
+   live, as a `not_paid` resolution makes them (`specs/001c-record-format-2.md:178`). The
+   operation goes to `in_flight`, so a new `send` at a new nonce may follow. A withdrawal's hold
+   stays.
+8. **Uncertain receipts.** `attempt_resolved` follows 1c (`specs/001c-record-format-2.md:183`):
+   the rail paused, both operators' signatures, every other live attempt at its nonce. It now
+   names any operation on an Ethereum rail. `paid` books as a completion with its own `gas`;
+   `not_paid` books as a failed execution with its own `gas`.
+9. **Reorg reversals.** `withdrawal_reopened {id, attempt, occurrence}` names a live completion, a
+   live resolution or a live failed execution of the operation and undoes exactly what it booked;
+   a re-inclusion takes the next occurrence. This reuses 1c's undo of a resolution, which needs no
+   new kind (`specs/001c-record-format-2.md:183`). A reopened failed execution revives its
+   attempts and their nonce in every state, `failed` and `completed` included, so the nonce is
+   reserved again for every operation of its sender, as 1c does for a reopened resolution
+   (`specs/001c-record-format-2.md:180`). The operation returns to the state the failure replaced
+   only when no later record names its `id`. A revived attempt cannot pay behind a released hold:
+   a later `withdrawal_failed` had to name it in its proof with the failed execution's own
+   transaction as spender (changed kinds, above), and so had an attempt a `not_paid` resolution killed, so the same
+   block's removal also reverses that failure (`withdrawal_failure_reversed`, the hold back, into debt if need be), and the rail stays
+   paused until the operators resolve the live attempts.
+10. **A credit removed after its sweep.** `deposit_removed` stays a fact, taken whatever sweeps
+    exist (1c section 4). A source whose sweepable amount is then below zero takes no new sweep
+    until it is back at zero or above. The user's debt follows 1c's rule; the house's USDT on chain
+    no longer matches, and reconciliation pauses the rail (check 12).
+11. **Our own transactions are not deposits.** 1c already refuses a disposition whose `txid` is a
+    prepared transaction's (`specs/001c-record-format-2.md:175`). It now covers sweeps (a
+    `Transfer` to the house) and top-ups (ETH to a seat address) by the same rule; the check names
+    both.
+12. **Reconciliation.** A house operation's principal never appears in `final_unjournaled_out`
+    and never in O. Its gas appears in the ETH record as `amount` equal to its actual gas, once per
+    final execution not yet journaled at W. Replay refuses an entry for a house operation in the
+    USDT record.
+
+### Money moves and conservation
+
+| Record | Moves |
+| --- | --- |
+| `sweep_requested`, `top_up_requested`, authorizations, preparations, broadcasts, sends, a house operation's `withdrawal_cancelled` | nothing; no block |
+| `withdrawal_completed` of a house operation, or a `paid` resolution of one | ETH house −`network_fee` (actual). No principal: the tokens or ETH stay ours, at another of our addresses |
+| `withdrawal_completed` of a USDT withdrawal on Ethereum | as 1c, with the actual `network_fee` from the ETH house |
+| `attempt_execution_failed`, a `not_paid` resolution (any operation) | ETH house −`network_fee`; a withdrawal's hold stays |
+| `withdrawal_paid_twice` of a house operation | ETH house −`network_fee`; no principal |
+| `withdrawal_failed` of a house operation | ETH house −`network_fee` (our spenders' gas); no hold to return |
+| `withdrawal_reopened` of any of the above, `withdrawal_failure_reversed`, `withdrawal_paid_twice_reversed` | the exact reverse, once |
+
+**Who bears gas.** The ETH house ledger, `ff010000000000000000000000455448` (1c's ledger id rule,
+`specs/001c-record-format-2.md:54`; `ETH` is `455448`), pays every network fee on every Ethereum
+rail: withdrawals, sweeps, top-ups, cancels and failed executions. No user is charged: a
+withdrawal's `fee` stays `"0"` (`specs/001c-record-format-2.md:58`). The ETH house may go below
+zero through these records too, added to 1c's list (`specs/001c-record-format-2.md:55`); its
+funding is `house_funded` from the owner's wallet.
+
+**Conservation** (1c section 4) is unchanged in form. O(ETH) gains the `network_fee` of every live
+house-operation completion, paid-twice record, failure, failed execution and resolution, and of
+every live failed execution and live resolution of a withdrawal. O never counts a house
+operation's `amount`. G counts every such `network_fee` once, and each reversal, as 1c counts a
+completion's network fee (`specs/001c-record-format-2.md:59`). N, `day` and `exchange_day` do not
+move.
+
+### What replay cannot check (added to 1c's list)
+
+- That a reconciliation entry's gas is a real final execution unjournaled at W: as for every
+  `final_unjournaled_out` entry, that is the service's reading, which the equation then tests
+  (`specs/001c-record-format-2.md:165`). Replay refuses an entry naming an attempt whose gas a
+  record live **at the cut W** had booked, the same rule 1c applies to resolutions at W
+  (`specs/001c-record-format-2.md:184`); a booking after W or reopened after W does not decide it.
+- That `gas` is what the chain charged: the adapter reads both providers' receipts. Reconciliation
+  finds a wrong value, and every difference pauses a mainnet rail.
+- The top-up formula `max(0, 1.5 × bound − ETH balance)` (spec 1m section 3): replay holds only the
+  cap. A stranger's ETH to a seat address is unjournaled; it shows as a surplus, which pauses the
+  ETH rail until the operators book a `house_adjusted` gain.
+
+## 5. Snapshot (encoding 4, `pilot` map)
+
+The mainnet `pilot` map (`check/snapshot_encoding_4.md:94-115`) gains, appended in this order:
+`house_operations` (pairs [`id`, map `kind` (`sweep` or `top_up`), `client_id`, `rail`, `address`
+(source or destination), `amount`, `sweep` (id or null), `state`, and the attempt fields of
+`custody.withdrawals`]); `executions` (arrays [`id`, `attempt`, `occurrence`, map `txid`, `block`,
+`gas`, `network_fee`, `live`, `state_before`]: `state_before` is the operation's state the failed
+execution replaced, which a reopening needs); `indices` (pairs [`network`, next index]); `sender_nonces` (pairs
+[`network`, `address`, highest consumed nonce]). Completions, paid-twice records and resolutions
+carry their `gas`. A rehearsal journal's snapshot carries the `pilot` map as a mainnet one does.
+The exact CBOR schema is written into `check/snapshot_encoding_4.md` in slice S0 and encoded by
+`check/snapshot_encoding_4.py` before any Rust, as 1c did (`specs/001c-record-format-2.md:267`).
+
+## 6. Internal API (spec 1o amendment)
+
+New custody-listener calls: `POST /internal/v1/sweep {rail, source, amount, client_id}`,
+`POST /internal/v1/top_up {rail, destination, amount, client_id, sweep}` and
+`POST /internal/v1/execution_failed {id, attempt, txid, block, gas}`. `completed` and
+`paid_twice` take `gas` on an Ethereum rail. `authorize`, `prepared`, `broadcast`, `sent`,
+`failed`, `failure_reversed`, `reopened`, `paid_twice_reversed` take a house operation's `id`.
+`withdrawals(rail)` and `watch(rail)` list house operations beside withdrawals, each with its
+`kind`, and `watch` lists failed executions. `address_requests(rail)` returns the index the writer
+will take; in a pilot-rules journal `address` takes that `index` with `nonce` and both operators'
+signatures, and refuses a stale index, so the caller reads again (3b, "Needs another spec", item
+1). The operator route for `attempt_resolved` is gate G4's, not this
+plan's.
+
+## 7. Line checker and vectors (spec 1c section 7)
+
+New file **`crates/fbx-journal/tests/record_lines_pilot_eth.json`**, shaped like
+`record_lines_mainnet.json` (`operator_secrets`, the same two test keys, `journals`), generated by
+`python3 -I check/journal_lines_selftest.py --write-pilot-eth`; a plain selftest run refuses a file
+that differs. Two journals:
+
+- **`mainnet_usdt`:** a mainnet launch, the two Ethereum house records at index 0, two enrolled
+  seats with addresses at index 1 and 2, a USDT credit to seat 1, a sweep and its top-up, the
+  top-up completed with gas below its bound, the sweep authorized after it, completed, reopened by
+  a reorg and completed again at occurrence 2; a second sweep whose first attempt ends in
+  `attempt_execution_failed` and whose second, at a new nonce, completes; a withdrawal from the
+  house and a top-up at different house nonces, a seat sweep at nonce 0 while the house holds
+  nonce 0; an uncertain sweep resolved `paid` on a paused rail; a cancel of a stuck top-up, failed
+  with its spender's gas; a credit removed after its sweep, and the refused-in-plant sweep after
+  it; a reconciliation of ETH listing one unjournaled sweep gas entry.
+- **`rehearsal_sepolia`:** a `launch` with `pilot_rules` and the Sepolia set, a tUSDT token, the
+  same journey in short, every transaction with chain id 11,155,111.
+
+`record_lines_mainnet.json` is regenerated with the changed fields (`index`, `gas`) in S1's tests
+commit.
+
+**Named checks** added to `check/journal_lines.py`, each refused by one planted journal in
+`check/journal_lines_selftest.py`:
+
+| Check | A plant it refuses |
+| --- | --- |
+| `pilot_rules launches only the rehearsal rail sets` | `pilot_rules` with the mainnet rails |
+| `the chain id is the rail network's` | chain id 1 in the rehearsal; 11,155,111 in mainnet |
+| `the token is the rail's` | a sweep `to` Tether in the rehearsal |
+| `an Ethereum deposit address takes the network's next index from 1` | index 0; index 3 after 1 |
+| `an Ethereum house address has index 0 on both rails` | index 1; the ETH record missing at a sweep |
+| `a sweep's source is a bound deposit address on its rail` | a source no account holds |
+| `a sweep is at most its source's sweepable amount` | 2 USDT swept from 1 credited |
+| `a top-up pays a seat address of its network within the cap` | an outside destination; 10^16 + 1 wei |
+| `a sweep's send waits for its open top-up` | send authorized while the top-up is `sending` |
+| `a house operation's transaction pays only our own address` | sweep `data` to the owner's wallet |
+| `a nonce is reserved per sender` | top-up at a nonce a live withdrawal holds; also the taken plant of a seat at the house's nonce |
+| `a send's nonce is above the sender's consumed nonces` | a send at a completed nonce |
+| `network_fee is gas used times effective price, within the bound` | product off by 1 wei; used above the limit |
+| `a failed execution keeps the hold and kills its nonce` | a balance block returning the hold |
+| `a reopening returns exactly what it booked, once` | a reopened sweep completion returning 2 × gas |
+| `house operations move no principal` | a sweep completion debiting the USDT house |
+| `reconciliation lists house operations' gas, never their principal` | a sweep's amount in the USDT entry |
+| `a pilot-rules kind is refused in a test journal` | `sweep_requested` in the certification shape |
+| `a pilot-rules deposit address carries both operators' signatures` | one signature; a reused nonce |
+| `an Ethereum preparation's signer is the operation's sender` | a sweep signed by the house key; a top-up signed by a seat key |
+| `a failure proof counts each spender's gas once` | one cancel listed under a send and a bump, its gas summed twice |
+| `a failure proof names attempts killed by a failed execution or a not_paid resolution` | a failure whose proof omits an attempt dead by either |
+| `a reopened failed execution re-reserves its nonce in every state` | a later operation's send at that nonce after the reopening |
+
+## 8. Build or buy
+
+Searched 2026-12-04. Sweeping and gas top-ups are a common custody pattern (Fireblocks Gas Station,
+Dfns deposit sweeping, Cobo and Safeheron auto-sweep, Turnkey's sweeper example), but each is a
+hosted service or an Ethers.js example, and none journals or reconciles the bookkeeping, which is
+this plan's whole content. So the records are ours, and every piece they rest on is a standard or
+code already in the repo:
+
+| Part | Uses |
+| --- | --- |
+| Transaction bytes | EIP-1559 type 2 and RLP, already parsed by `fbx_journal::ethereum_transaction` (`transaction.rs:209-283`) and `ethereum_tx` (`check/journal_lines.py:342`). Reused; the chain id becomes a parameter instead of the constant at `transaction.rs:253` |
+| Hashes | Keccak-256 from RustCrypto `sha3` (`transaction.rs:3`) and the checker's own (`check/journal_lines.py:234`). Reused |
+| Token call | EIP-20 `transfer(address,uint256)`, selector `a9059cbb`, already built (`ledgers.rs:681`, `check/journal_lines.py:106`). Reused for sweeps |
+| Actual gas | the receipt fields `gasUsed` and `effectiveGasPrice` of the Ethereum JSON-RPC spec (EIP-1559 defines the effective price). Grammar only; no code |
+| Index | BIP 44 path with SLIP-44 coin type 60, as spec 1m fixes it. Grammar only |
+| Sweep mechanism | plain EOAs, as spec 3b chose over sweeper contracts. Unchanged |
+| Sender recovery (check 5a) | `k256` (RustCrypto, the same family as the `sha3` already used) in Rust, its `ecdsa::VerifyingKey::recover_from_prehash`; alloy-consensus and reth recover senders with it but bring the Alloy tree spec 3b ruled out. Python's standard library has no secp256k1, so the checker carries SEC 1 section 4.1.6 public key recovery in pure Python, as it carries RFC 8032 (`check/ed25519_rfc8032.py`), proved on signed transactions whose senders are known (anvil's fixed test accounts) |
+
+## 9. Slices
+
+Each slice commits its failing tests first, then the code (brief rule). A refusal test is red
+on main for the intended reason, not because the kind is unknown: each one first runs its valid
+control (the same journal without the planted fault) and asserts it is taken, then asserts the
+plant is refused with the named check's exact reason text. On main the control is refused, so the
+test fails at its control; after the slice, a wrong build that drops the rule fails at the plant.
+Tests that check a money move assert the exact `balance` records against the vectors. "Wrong builds" are the mutations a reviewer applies to
+the slice's code; each must turn at least one named test red.
+
+| Slice | Builds | Tests (outcome-named) | Wrong builds to try | Days |
+| --- | --- | --- | --- | --- |
+| S0 | Spec text into 1c section 4 to 7 and 1o section 3; line checker, selftest plants, `record_lines_pilot_eth.json`, encoding-4 schema and `.hex`. Python only | the named checks of section 7; `python3 -I check/journal_lines.py` all PASS; `python3 -I check/journal_lines_selftest.py` exit 0 | each plant of section 7 taken | 5 |
+| S1 | Rust lines for the new kinds and changed fields; the rehearsal launch | `pilot_eth_lines_round_trip_exactly`, `pilot_kinds_are_refused_in_a_test_journal`, `rehearsal_launch_takes_only_its_rail_sets` | accept `pilot_rules` on test rails; drop `gas` from a Bitcoin-null check | 2 |
+| S2 | Indices, signed seat addresses, house pair, chain id and token from the rail, per-sender nonces, sender recovery | `a_seat_address_needs_both_operator_signatures`, `a_preparation_signed_by_the_wrong_key_is_refused`, `ethereum_deposit_addresses_take_the_next_index`, `a_house_operation_waits_for_both_house_records`, `a_mainnet_transaction_with_a_test_chain_id_is_refused`, `rehearsal_transactions_use_the_rail_token`, `nonces_are_reserved_per_sender_not_per_network` (today refused: `ledgers.rs:1563-1583`) | reserve by network alone; by sender alone across networks; accept index 0; skip the signer check for cancels | 3 |
+| S3 | Sweep and top-up requests, their terms, sweepable, the cap, no principal | `a_sweep_moves_no_ledger_principal`, `a_sweep_beyond_its_sweepable_amount_is_refused`, `a_top_up_to_an_outside_address_is_refused`, `a_top_up_above_the_cap_is_refused`, `a_sweep_waits_for_its_top_up`, `a_sweep_paying_anyone_but_the_house_is_refused`, `a_sweep_cancel_self_sends_from_its_source` (today refused: `ledgers.rs:1515-1524`) | debit the USDT house on a sweep completion; debit the ETH house by amount plus gas on a top-up; count a sweep in O; let a cancel pay the house from a seat | 3 |
+| S4 | Actual gas, failed executions, resolutions of any operation, reorg reversals, removal after sweep, reconciliation | `a_completion_books_actual_gas_not_the_bound` (today the bound: `ledgers.rs:611-626`), `a_failed_execution_keeps_the_hold_and_frees_the_nonce`, `a_reorged_failed_execution_returns_its_gas_once`, `a_reorged_sweep_reopens_and_recompletes_once`, `an_uncertain_sweep_needs_two_operators_on_a_paused_rail`, `a_removed_credit_stops_further_sweeps_from_its_address`, `a_reorged_failed_execution_under_a_failure_restores_the_hold`, `reconciliation_counts_house_gas_not_principal` | release the hold on a failed execution; keep its nonce live; return gas twice on a reopening; book the bound; let a sweep from a negative sweepable through; sum a shared spender's gas twice; leave a revived nonce free after a failure | 3 |
+| S5 | Encoding 4 additions, restore checks, replay from launch and from a snapshot | `house_operations_survive_restart_and_snapshot`, `a_snapshot_with_a_wrong_sweepable_or_nonce_is_refused` | omit `sender_nonces`; restore executions as live after their reopening | 2 |
+| S6 | Internal API routes and reads (spec 1o) | `the_custody_listener_routes_sweeps_top_ups_and_failed_executions`, `a_stale_index_is_refused_and_read_again`, `watch_lists_house_operations_and_failed_executions` | route `sweep` on the operator listener; answer a different-body repeat with the first | 2 |
+| R | Rehearsal on Sepolia through the custody listener with a test device: deposit, top-up, sweep, withdraw, a replacement, a cancel, a reconciliation | the journey record; its journal passes `check/journal_lines.py` | none (evidence run) | 2 |
+
+Total 22 agent-days, against the plan's 15 for "the USDT format gate and writer side" (plan,
+Variant M, "What to build"). The difference is the rehearsal journal (section 3, about 3 days in
+S0 to S2), sender recovery (1 day) and the API (S6), which the plan did not price. The manual adapter itself is not here.
+
+## 10. Out of scope
+
+- The automated Ethereum custody service: spec 3b slices 7d to 7j. These records serve it later;
+  3b's slice table must then take a rehearsal journal for its Sepolia certification.
+- Tron: no rail, no records (`USDT/tron-*` keep 1c's test rules).
+- The manual adapter, its commands and checks, the funding monitor, and spec 1m's manual-signing
+  amendment of the lease timing (plan, Variant M).
+- The operator routes and command line for `attempt_resolved` and the rest (G4), and the mainnet
+  launch path (G5), which waits on this plan (section 2).
+- Origin of ETH house funding: `house_funded` carries no `origin` today; spec 3b's "only from an
+  owner inventory address" stays the custody side's rule.
+- On-chain returns of suspense or of a stranger's ETH (spec 3e).
+
+## 11. Open questions for the owner
+
+1. **The rehearsal journal** (section 3): a launch key `pilot_rules` that runs every pilot rule on
+   testnet4 and Sepolia. Recommended: yes; without it nothing tests the pilot's records on a real
+   test chain before real money.
+2. **Index proof.** Should the launch carry the Ethereum account's extended public key, so replay
+   proves each index derives its address? Recommended: no for Variant M: both operators sign each
+   seat address after reading it on the device's screen, and an extended public key in the journal
+   ties every seat address together publicly.
+3. **Top-up cap.** 10^16 wei (0.01 ETH, about US$16 by the plan's prices, section 2a) per sweep, as
+   a format constant. Recommended: yes.
+4. **Signed seat addresses.** Both operators sign every pilot-rules `deposit_address`, Bitcoin
+   included (section 4). Recommended: yes; it costs four signing sessions and closes the one path
+   where a journaled top-up pays an address we do not hold.
+
+## 12. Not verified
+
+- How spec 3a-3's G7b tests "run on regtest under pilot rules" (plan, G7b): not found in the
+  exchange repo; this plan's rehearsal journal may overlap it.
+- The Sepolia chain id 11,155,111 and anvil's 31,337 are from EIP-155 registries and spec 3b, not
+  measured here.
+- That Ledger and Trezor sign an ERC-20 `transfer` from a non-zero index with a custom nonce:
+  the plan states it (line 327); no device was tested.
+
+## Review
+
+Codex (`gpt-6.1-terra`, high effort, read-only), two rounds, 2026-12-04. Round 1, nine findings:
+seat addresses now signed by both operators; the launch order covers S0 to S6 with a release
+preflight; failure proofs name attempts a failed execution killed; a shared spender's gas counts
+once; the top-up cap counts paid resolutions and paid-twice records; the writer and replay recover
+the signer (check 5a); consumed nonces include paid-twice records; refusal tests run a valid control
+and assert the reason; snapshot executions keep `state_before`. Rebutted in part: a reconciliation
+entry's gas stays the service's reading, as for every entry (1c:165). Round 2, three findings, all
+taken: proofs also name attempts a `not_paid` resolution killed; the booked-gas rule is judged at
+the cut W; the preflight runs each plant's control and requires its reason.
