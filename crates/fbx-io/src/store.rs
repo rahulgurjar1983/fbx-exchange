@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use aws_sdk_s3::Client;
 use aws_sdk_s3::primitives::ByteStream;
@@ -32,6 +32,7 @@ pub struct SegmentStore {
     clock: fn() -> UtcMicros,
     retention: std::time::Duration,
     expiry: Option<std::time::Duration>,
+    beside: BTreeSet<Generation>,
 }
 
 impl SegmentStore {
@@ -46,7 +47,79 @@ impl SegmentStore {
             clock: system_now,
             retention: fbx_budget::RECORD_RETENTION,
             expiry: None,
+            beside: BTreeSet::new(),
         }
+    }
+
+    /// The same store, accepting segments of `generations` in the bucket beside a journal that
+    /// has archived nothing yet (`FBX_LAUNCH_BESIDE`): earlier journals an operator chose to
+    /// launch next to. Without it an empty journal refuses a bucket holding any segment.
+    #[must_use]
+    pub fn with_beside(mut self, generations: BTreeSet<Generation>) -> Self {
+        self.beside = generations;
+        self
+    }
+
+    /// The generations an empty journal may find in the bucket.
+    #[must_use]
+    pub const fn beside(&self) -> &BTreeSet<Generation> {
+        &self.beside
+    }
+
+    /// The first segment key of `key`'s generation after `key` in the bucket, if any: one page
+    /// of at most one key.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a storage error.
+    pub async fn after(&self, key: SegmentKey) -> Result<Option<SegmentKey>, IoError> {
+        self.log(Op::BucketList);
+        let page = self
+            .client
+            .list_objects_v2()
+            .bucket(self.bucket.as_ref())
+            .prefix(format!("{:032x}/", key.generation().get()))
+            .start_after(key.to_string())
+            .max_keys(1)
+            .send()
+            .await
+            .map_err(IoError::storage)?;
+        Ok(page
+            .contents()
+            .iter()
+            .find_map(|object| object.key().and_then(|k| k.parse::<SegmentKey>().ok())))
+    }
+
+    /// Every generation that has a segment key in the bucket, one listing page per thousand
+    /// prefixes.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a storage error.
+    pub async fn generations(&self) -> Result<BTreeSet<Generation>, IoError> {
+        let mut out = BTreeSet::new();
+        let mut pages = self
+            .client
+            .list_objects_v2()
+            .bucket(self.bucket.as_ref())
+            .delimiter("/")
+            .into_paginator()
+            .send();
+        while let Some(page) = pages.next().await {
+            self.log(Op::BucketList);
+            for prefix in page.map_err(IoError::storage)?.common_prefixes() {
+                let Some(hex) = prefix.prefix().and_then(|p| p.strip_suffix('/')) else {
+                    continue;
+                };
+                if hex.len() == 32
+                    && hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                    && let Ok(value) = u128::from_str_radix(hex, 16)
+                {
+                    out.insert(Generation::new(value));
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// The same store over a bucket whose lifecycle expires objects `expiry` after creation

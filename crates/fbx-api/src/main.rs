@@ -27,6 +27,12 @@
 //!   pass 2). A segment missing past them, counted to the next 00:00 UTC, is expired, not a
 //!   breach (plan 1j section 4.2). Every phase but production needs it, and production refuses
 //!   it, both before anything connects; in production every missing segment is a breach.
+//! - Optional: `FBX_LAUNCH_BESIDE`, comma-separated generations (32 hex digits each) a journal
+//!   that has archived nothing may find in its bucket: earlier journals an operator chose to
+//!   launch beside, after a certification wipe. Without it such a journal refuses a bucket that
+//!   holds any segment, so empty volumes never launch a second journal into a used bucket (plan
+//!   1zp); a journal whose database is behind the bucket refuses too, naming
+//!   `fbx-exchange restore catch-up`. Production refuses the setting.
 //! - `FBX_LISTEN`: the address to serve on. It must be a loopback address: the API is plain
 //!   HTTP and a front on the same machine terminates TLS (spec 1 part 2, Transport). Serve
 //!   mode prints one `listening <SETTING> <address>` line per listener once every bind has
@@ -205,6 +211,7 @@ struct Settings {
     bucket: String,
     retention: Retention,
     archive_expiry: Option<Duration>,
+    beside: std::collections::BTreeSet<fbx_journal::Generation>,
     faucet: bool,
     make_keys: bool,
     listen: SocketAddr,
@@ -225,6 +232,38 @@ struct Settings {
     pilot: Option<(String, String, String, String, String)>,
     kratos: Option<(Kratos, SessionConfig)>,
     registration_invites: Option<std::path::PathBuf>,
+}
+
+fn launch_beside(
+    production: bool,
+) -> Result<std::collections::BTreeSet<fbx_journal::Generation>, String> {
+    let Some(value) = setting("FBX_LAUNCH_BESIDE")? else {
+        return Ok(std::collections::BTreeSet::new());
+    };
+    if production {
+        return Err("FBX_LAUNCH_BESIDE is refused in production: a production bucket holds one \
+                    journal"
+            .to_owned());
+    }
+    value
+        .split(',')
+        .map(|hex| {
+            let hex = hex.trim();
+            if hex.len() == 32
+                && hex
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                && let Ok(value) = u128::from_str_radix(hex, 16)
+            {
+                Ok(fbx_journal::Generation::new(value))
+            } else {
+                Err(format!(
+                    "FBX_LAUNCH_BESIDE takes generations, each 32 hex digits, comma-separated: \
+                     {hex:?}"
+                ))
+            }
+        })
+        .collect()
 }
 
 fn setting(name: &str) -> Result<Option<String>, String> {
@@ -490,6 +529,7 @@ impl Settings {
         let archive_expiry =
             archive_expiry_for(&environment, setting("FBX_ARCHIVE_EXPIRY_DAYS")?.as_deref())
                 .map_err(|e| e.to_string())?;
+        let beside = launch_beside(production)?;
         let listen = required("FBX_LISTEN")?;
         let public: SocketAddr = listen
             .parse()
@@ -509,6 +549,7 @@ impl Settings {
             bucket: required("FBX_BUCKET")?,
             retention,
             archive_expiry,
+            beside,
             faucet: !production,
             make_keys: !production,
             listen: public,
@@ -1205,7 +1246,8 @@ async fn archive_store(s: &Settings) -> Result<(SegmentStore, Option<PilotBucket
     };
     let store = SegmentStore::new(s3, &s.bucket)
         .with_body_limit(bucket_attempt(s.lease))
-        .with_retention(s.retention.record);
+        .with_retention(s.retention.record)
+        .with_beside(s.beside.clone());
     let store = match s.archive_expiry {
         Some(expiry) => store.with_expiry(expiry),
         None => store,

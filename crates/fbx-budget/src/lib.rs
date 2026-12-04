@@ -296,6 +296,8 @@ pub enum Op {
     Statement,
     /// One bucket get, its body included.
     BucketGet,
+    /// One page of a bucket listing.
+    BucketList,
     /// One bucket put, the get after a 412 included.
     BucketPut,
     /// One chrony read.
@@ -311,7 +313,7 @@ pub enum Op {
 pub const fn op_bound(op: Op, lease: Duration) -> Duration {
     match op {
         Op::Statement => STATEMENT_BOUND,
-        Op::BucketGet => bucket_get(lease),
+        Op::BucketGet | Op::BucketList => bucket_get(lease),
         Op::BucketPut => bucket_put(lease),
         Op::ChronyRead => CHRONY_READ_BOUND,
         Op::Decode => DECODE_BOUND,
@@ -345,6 +347,7 @@ const COMMIT: Step = step(Threshold::Commit, Op::Statement);
 const CHRONY: Step = step(Threshold::Commit, Op::ChronyRead);
 const UNIT: Step = step(Threshold::Unit, Op::Statement);
 const GET: Step = step(Threshold::Unit, Op::BucketGet);
+const LIST: Step = step(Threshold::Unit, Op::BucketList);
 const PUT: Step = step(Threshold::Unit, Op::BucketPut);
 const TRUST: Step = step(Threshold::Unit, Op::ChronyRead);
 const STAMP: Step = step(Threshold::Renewal, Op::ChronyRead);
@@ -384,7 +387,7 @@ pub const PATHS: &[Path] = &[
     },
     Path {
         name: "reconcile",
-        steps: &[UNIT, GET],
+        steps: &[UNIT, GET, LIST],
     },
     Path {
         name: "start",

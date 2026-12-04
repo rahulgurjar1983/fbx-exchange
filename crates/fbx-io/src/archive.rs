@@ -61,7 +61,10 @@ impl Archiver {
             held.push(Held::read(db, store, *key).await?);
         }
         let acknowledged = match held.as_slice() {
-            [] => None,
+            [] => {
+                refuse_another_journal(db, store).await?;
+                None
+            }
             [only] => only.present.then(|| end(&only.segment)),
             [last, before, ..] => match (last.present, before.present) {
                 (true, true) => Some(end(&last.segment)),
@@ -95,6 +98,9 @@ impl Archiver {
                 }
             },
         };
+        if let Some(last) = held.first().filter(|last| last.present) {
+            refuse_a_database_behind(db, store, last.segment.key()).await?;
+        }
         Ok(Self { acknowledged })
     }
 
@@ -441,4 +447,42 @@ fn end(segment: &Segment) -> Checkpoint {
         Position::new(segment.key().generation(), segment.last()),
         segment.end_hash(),
     )
+}
+
+async fn refuse_a_database_behind(
+    db: &mut JournalDb,
+    store: &SegmentStore,
+    last: SegmentKey,
+) -> Result<(), IoError> {
+    unit(db).await?;
+    if let Some(next) = store.after(last).await? {
+        return Err(IoError::chain_break(format!(
+            "the bucket holds segment {next} after {last}, this database's last defined segment: \
+             the database is behind the archive (restored from a backup?), and a start would \
+             write a different record at the same position; run fbx-exchange restore catch-up \
+             (docs/pilot-runbook.md, Recovery)"
+        )));
+    }
+    Ok(())
+}
+
+async fn refuse_another_journal(db: &mut JournalDb, store: &SegmentStore) -> Result<(), IoError> {
+    unit(db).await?;
+    let found: Vec<String> = store
+        .generations()
+        .await?
+        .into_iter()
+        .filter(|generation| !store.beside().contains(generation))
+        .map(|generation| format!("{:032x}", generation.get()))
+        .collect();
+    if found.is_empty() {
+        return Ok(());
+    }
+    Err(IoError::chain_break(format!(
+        "this journal has archived nothing, but the bucket holds segments of generation {}: \
+         empty volumes started against a used bucket would launch a second journal beside it; \
+         restore the database (docs/pilot-runbook.md, Recovery), or, to launch a new journal \
+         beside those on purpose (certification only), name each in FBX_LAUNCH_BESIDE",
+        found.join(", ")
+    )))
 }
