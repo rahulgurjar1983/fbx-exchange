@@ -16948,7 +16948,7 @@ async fn operator_records_the_tool_signs_are_taken_by_the_writer_and_a_replay_re
                 ("rail", "USDT/ethereum"),
                 ("address", "0x000000000000000000000000000000000000dead"),
                 ("active_at", "2026-11-22T23:26:40.000000Z"),
-                ("evidence", "an EIP-191 proof"),
+                ("evidence", "0x84f23c5d9433d65103a59de235b469db2d42e681626e76b5dc3225f355aa32d24cf339eb4197f977642761fe84d961b9f011cc7d66d3d5c48491d5ab8c3f93d91b"),
             ],
             vec![0, 1],
         ),
