@@ -72,9 +72,8 @@ fn pilot_eth_lines_round_trip_exactly() {
     round_trips(&bitcoin).expect("a completion whose gas is null keeps its null");
 }
 
-#[test]
-fn pilot_rules_lines_refuse_a_broken_grammar() {
-    let cases: Vec<(&str, Value)> = vec![
+fn broken_lines() -> Vec<(&'static str, Value)> {
+    vec![
         ("a sweep with an extra field", {
             let mut r = record_of("sweep_requested", 0);
             r["body"]["extra"] = json!(1);
@@ -144,6 +143,11 @@ fn pilot_rules_lines_refuse_a_broken_grammar() {
                 .remove("gas");
             r
         }),
+    ]
+}
+
+fn broken_accounts() -> Vec<(&'static str, Value)> {
+    vec![
         ("a sweep naming a user account", {
             let mut r = record_of("sweep_requested", 0);
             r["account"] = json!("0000000000000000000000000000a001");
@@ -175,7 +179,11 @@ fn pilot_rules_lines_refuse_a_broken_grammar() {
             r["account"] = json!("ff020000000000000000000055534454");
             r
         }),
-    ];
+    ]
+}
+
+#[test]
+fn pilot_rules_lines_refuse_a_broken_grammar() {
     for kind in [
         "sweep_requested",
         "top_up_requested",
@@ -187,7 +195,7 @@ fn pilot_rules_lines_refuse_a_broken_grammar() {
     ] {
         round_trips(&record_of(kind, 0)).unwrap_or_else(|e| panic!("the {kind} control: {e}"));
     }
-    for (what, record) in cases {
+    for (what, record) in broken_lines().into_iter().chain(broken_accounts()) {
         assert!(round_trips(&record).is_err(), "{what} is taken");
     }
 }
