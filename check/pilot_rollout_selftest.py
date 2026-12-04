@@ -347,8 +347,8 @@ def rollback_follows_the_record(rig):
     (rig.fake / f"bucket-{TEST_BUCKET}").unlink()
     (rig.fake / f"bucket-{MAIL_BUCKET}").unlink()
     rc, out, err = rig.run("full", "rollback")
-    if rc != 0 or rig.log().count("batch-delete-image") != 4 or len(list(rig.fake.glob("gone-fbx-*"))) != 4:
-        problems.append(f"after state was cleared the rerun did not finish with R6 deleting the commit in four repositories: {rc} {err[-300:]}")
+    if rc != 0 or rig.log().count("batch-delete-image") != 5 or len(list(rig.fake.glob("gone-fbx-*"))) != 5:
+        problems.append(f"after state was cleared the rerun did not finish with R6 deleting the commit in five repositories: {rc} {err[-300:]}")
     order = [l["step"] for l in rig.record("full") if l["event"] == "rollback"]
     if order[-6:] != ["R1", "R2", "R3", "R4", "R5", "R6"]:
         problems.append(f"the rerun's R steps ran in the order {order[-6:]}")

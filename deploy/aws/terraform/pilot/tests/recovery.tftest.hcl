@@ -166,3 +166,11 @@ run "daily_snapshots_of_the_exchange_disk_keep_seven" {
     error_message = "the exchange host's root volume is not tagged for the daily snapshot."
   }
 }
+
+run "the_database_backup_bucket_is_an_output_for_the_play" {
+  command = plan
+  assert {
+    condition     = output.database_backup_bucket == "fbx-pilot-database-backup-688090942172-us-west-2-an"
+    error_message = "terraform output database_backup_bucket, which pilot-play.sh reads for host.env, is missing or wrong."
+  }
+}
