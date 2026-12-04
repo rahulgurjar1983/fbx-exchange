@@ -819,13 +819,82 @@
           "address": "0x70997970c51812dc3a010c7d01b50e0d17dc79c8",
           "amount": 5000000000000000,
           "sweep": 900,
-          "state": "requested",
-          "attempts": [],
-          "broadcasts": [],
+          "state": "failed",
+          "attempts": [
+            [
+              1,
+              {
+                "kind": "send",
+                "tx": "02",
+                "txid": "5555555555555555555555555555555555555555555555555555555555555555",
+                "network_fee": 840000000000000,
+                "change": null,
+                "expiry": null,
+                "sent": true
+              }
+            ],
+            [
+              2,
+              {
+                "kind": "cancel",
+                "tx": "03",
+                "txid": "6666666666666666666666666666666666666666666666666666666666666666",
+                "network_fee": 1260000000000000,
+                "change": null,
+                "expiry": null,
+                "sent": true
+              }
+            ]
+          ],
+          "broadcasts": [
+            {
+              "attempt": 1,
+              "result": "broadcast",
+              "reason": null
+            },
+            {
+              "attempt": 2,
+              "result": "broadcast",
+              "reason": null
+            }
+          ],
           "completions": [],
           "paid_twice": [],
-          "failures": [],
-          "newest_broadcast": [],
+          "failures": [
+            {
+              "occurrence": 1,
+              "live": true,
+              "proof": [
+                {
+                  "attempt": 1,
+                  "spenders": [
+                    {
+                      "block": {
+                        "hash": "4444444444444444444444444444444444444444444444444444444444444444",
+                        "height": 26404300
+                      },
+                      "gas": {
+                        "effective_price": 55000000000,
+                        "used": 21000
+                      },
+                      "txid": "6666666666666666666666666666666666666666666666666666666666666666"
+                    }
+                  ]
+                }
+              ],
+              "network_fee": 1155000000000000
+            }
+          ],
+          "newest_broadcast": [
+            [
+              1,
+              "broadcast"
+            ],
+            [
+              2,
+              "broadcast"
+            ]
+          ],
           "resolutions": []
         }
       ]

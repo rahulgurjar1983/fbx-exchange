@@ -1962,6 +1962,25 @@ def pilot_eth_plants():
         "asset": "USDT", "cut": {"gen": PILOT_GEN[main], "seq": Seq("removal balance")}, "difference": "0", "final_unjournaled_in": [], "final_unjournaled_out": [], "foreign": [],
         "heights": [{"block": block("usdt reconciled", 26404410), "rail": "USDT/ethereum"}], "holdings": "25000000", "owed": "25000000",
     }, at(1590)))
+    btc_identity_a = identity(30000, 0, "bitcoin", btc_address("deposit A btc"), None, "deposit A btc 1")
+    btc_tx_a, btc_txid_a = bitcoin_tx([(btc_identity_a["txid"], 0)], [(btc_address("rahul wallet 1"), 20000), (btc_address("btc house"), 8590)])
+    btc_failure = lambda with_gas: [
+        mk("deposit_credited", {"block": block("btc credit", 870001), "identity": btc_identity_a, "occurrence": 1, "origin": [btc_address("rahul wallet 1")], "rail": "BTC/bitcoin"}, at(1590), SEAT_A),
+        balance(SEAT_A, "BTC", 30000, at(1590)),
+        mk("withdrawal_requested", {"amount": "20000", "client_id": 2, "fee": "0", "rail": "BTC/bitcoin", "to": btc_address("rahul wallet 1")}, at(1591), SEAT_A, "btc request"),
+        balance(SEAT_A, "BTC", 10000, at(1591), held=20000),
+        attempt("send", "btc request", SEAT_A, 1, btc_address("rahul wallet 1"), 20000, [{"txid": btc_identity_a["txid"], "vout": 0}], at(1592)),
+        mk("withdrawal_prepared", {"attempt": 1, "change": 1, "expiry": None, "fence": 2, "id": Seq("btc request"), "kind": "send", "network_fee": "1410", "tx": btc_tx_a, "txid": btc_txid_a}, at(1592), SEAT_A),
+        mk("withdrawal_broadcast", {"attempt": 1, "id": Seq("btc request"), "reason": None, "result": "broadcast"}, at(1592), SEAT_A),
+        mk("withdrawal_sent", {"attempt": 1, "id": Seq("btc request"), "txid": btc_txid_a}, at(1592), SEAT_A),
+        mk("withdrawal_failed", {"id": Seq("btc request"), "network_fee": "0", "occurrence": 1, "proof": [{"attempt": 1, "spenders": [dict({"block": block("btc spend", 870008), "txid": label_hex("a spend not ours")}, **({"gas": None} if with_gas else {}))]}]}, at(1593), SEAT_A),
+        balance(SEAT_A, "BTC", 30000, at(1593)),
+    ]
+    eth_recon = lambda entry: appended_with_house(lambda house: [mk("reconciliation", {
+        "asset": "ETH", "cut": {"gen": PILOT_GEN[main], "seq": Seq("reconciliation")}, "difference": "0", "final_unjournaled_in": [],
+        "final_unjournaled_out": [{"amount": str(gas_total(gc)), "attempt": 3, "id": Seq("top-up 2")}] if entry else [], "foreign": [],
+        "heights": [{"block": block("eth reconciled again", 26404500), "rail": "ETH/ethereum"}], "holdings": str(house - (gas_total(gc) if entry else 0)), "owed": str(house),
+    }, at(1595))])
     sweep_after_removal = mk("sweep_requested", {"amount": "1000000", "client_id": 7, "rail": "USDT/ethereum", "source": SA}, at(1590), U, "sweep 5")
     balance_check = ["a format-2 balance record is caused by the record before it", "the balance is the one before plus its cause's move"]
     refused = {
@@ -1995,6 +2014,9 @@ def pilot_eth_plants():
         "a top-up signed by a seat key": (main, [end_with("top-up 1 prepared")], [recipe_of("top-up 1 prepared", key=1)], ZR["signer"]),
         "one cancel under a send and a bump with its gas summed twice": (main, [end_with("top-up 2 failed")], [fields("top-up 2 failed", network_fee=str(2 * gas_total(gc))), shifted("top-up 2 failed balance", -gas_total(gc))], ZR["once"]),
         "a failure whose proof omits an attempt a failed execution killed": (main, [end_with("sweep 2 execution failed"), appended_with_house(killed(True))], [end_with("sweep 2 execution failed"), appended_with_house(killed(False))], ZR["killed"]),
+        "a Bitcoin failure proof whose spender carries gas": (main, [append(*btc_failure(False))], [lambda specs: specs.__delitem__(slice(len(specs) - 10, None)), append(*btc_failure(True))], ZR["spender_gas"]),
+        "an Ethereum failure proof whose spender has no gas": (main, [end_with("top-up 2 failed")], [edit("top-up 2 failed", lambda s: [sp.pop("gas") for e in s["body"]["proof"] for sp in e["spenders"]])], ZR["spender_gas"]),
+        "a reconciliation listing gas a live failure booked at its cut": (main, [eth_recon(False)], [lambda specs: specs.pop(), eth_recon(True)], "no out entry names an attempt whose gas a record live at the cut had booked"),
         "a later operation's send at a reopened failed execution's nonce": (main, [end_with("sweep 2 execution failed"), appended_with_house(revived(2))], [end_with("sweep 2 execution failed"), appended_with_house(revived(1))], ZR["revived"]),
     }
     refused = {what: (spec[0], spec[1], spec[2], spec[3], spec[4] if len(spec) > 4 else []) for what, spec in refused.items()}

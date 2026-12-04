@@ -520,6 +520,7 @@ def pilot_rules_tests(out):
         "an execution without state_before": (lambda s: s["pilot"]["executions"][0][3].pop("state_before"), "execution: keys"),
         "an index 0 as the next index": (lambda s: s["pilot"]["indices"][0].__setitem__(1, 0), "next index"),
         "sender nonces out of order": (lambda s: s["pilot"]["sender_nonces"].reverse(), "sender_nonces"),
+        "a failure spender without its gas": (lambda s: house(s)[1][1]["failures"][0]["proof"][0]["spenders"][0].pop("gas"), "spender: keys"),
         "gas used below 21,000": (lambda s: s["pilot"]["executions"][0][3]["gas"].update(used=20999), "gas: used below 21,000"),
     }
     for name, (change, fragment) in plants.items():
