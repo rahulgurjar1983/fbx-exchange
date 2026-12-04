@@ -19779,3 +19779,27 @@ async fn rails_tell_a_mainnet_seat_what_it_can_still_withdraw_today() {
         "50 USDT a day, 10 withdrawn today: {v}"
     );
 }
+
+#[tokio::test]
+async fn a_mainnet_withdrawal_to_an_address_off_the_owner_list_is_answered_owner_wallet() {
+    let p = parts().await;
+    let (writer, _) = pilot_writer(&p, 63).await;
+    let (s, clock) = pilot_server(p, writer).await;
+    let key = s.withdraw_key(PILOT_A001, &["127.0.0.1/32"]).await;
+    let head = journal_head(&s).await;
+    let body = json!({
+        "client_id": 9,
+        "asset": "USDT",
+        "network": "ethereum",
+        "to": "0x1111111111111111111111111111111111111112",
+        "amount": "1",
+    });
+    let (status, answer) = ticking(&clock, s.call(&key, "POST", "/v1/withdrawals", body)).await;
+    assert_eq!(
+        (status, answer["code"].as_str()),
+        (409, Some("owner_wallet")),
+        "{answer}"
+    );
+    assert_head(&s, head, "a refused withdrawal writes nothing").await;
+    next_request_served(&s, &clock, &key).await;
+}
