@@ -1,9 +1,9 @@
 # Spec 1m: the mainnet pilot
 
 Status: approved by Rahul at gate 1, 2026-11-13 ("Agree with your recommendations on all decisions"), with every recommendation below; draft 5, after Codex rounds 1 to 4 (the cap for a money spec). Slice 2 of the pilot plan Rahul
-approved on 2026-11-13. **Amended 2026-12-04 by plan 1zo** (owner's decisions of that day: Variant M
+approved on 2026-11-13. **Amended 2026-12-04 by plan 1zs** (owner's decisions of that day: Variant M
 manual signing, the flow caps, the holdings stop phases, the lifetime budget and the bot's funding);
-where the two differ, plan 1zo wins. It amends spec 1c (record format 2) and fbx-custody's spec 3 (testnet
+where the two differ, plan 1zs wins. It amends spec 1c (record format 2) and fbx-custody's spec 3 (testnet
 custody). Both stay as they are for test journals.
 
 ## Why
@@ -38,11 +38,11 @@ accepts that loss.
   that rises with each holder. The writer journals an `attempt_authorized` and a
   `withdrawal_prepared` only from the current token. The service signs only while its own monotonic
   clock says at least 10 of the lease's 30 seconds remain, and abandons a signing call after 5
-  seconds, discarding whatever it returns. **A manual adapter** (plan 1zo section 2, Variant M) is
+  seconds, discarding whatever it returns. **A manual adapter** (plan 1zs section 2, Variant M) is
 instead held by continuous renewal, discards any signature on a lease change, keeps no copy
 outside its memory and the journal, and cannot prepare a `send` or `bump` more than 60 minutes after
 its authorization, except to journal bytes already mined while the rail is paused, never to be
-broadcast (plan 1zo R1x); the 10 and 5 second rules bind the custody service only. A correctly running service broadcasts only bytes that are
+broadcast (plan 1zs R1x); the 10 and 5 second rules bind the custody service only. A correctly running service broadcasts only bytes that are
   journaled and inside the verified run. **What this guarantees:** fenced authorization and journal
   admission, not that two processes can never produce a signature: a stalled old call may still
   return one after a new holder starts. Those bytes are never journaled and never broadcast by a
@@ -59,10 +59,11 @@ broadcast (plan 1zo R1x); the 10 and 5 second rules bind the custody service onl
   `faucet_credit` in a mainnet journal.
 - **Caps always on.** In a mainnet journal, `day`, `deposit_day`, `exchange_day` and `net` are
   never `null` for BTC and USDT, at launch or in any `limits_changed`. `deposit_day` is one
-  account's credits per UTC day, a mainnet-only key (plan 1zo section 3.2). The launch carries
-  exactly plan 1zo's launch values (`deposit_day` 180,000 sat and 100 USDT; `day` and
+  account's credits per UTC day, a key of pilot-rules journals, mainnet and rehearsal (plan 1zs
+  section 3.2; plan 1zr section 3). The launch carries
+  exactly plan 1zs's launch values (`deposit_day` 180,000 sat and 100 USDT; `day` and
   `exchange_day` 1,800,000 sat and 1,000 USDT; `net` 90,000 sat and 50 USDT). A `limits_changed`
-  may set any value from 0 up to plan 1zo's maxima (section 3.3), never above. Raising a maximum
+  may set any value from 0 up to plan 1zs's maxima (section 3.3), never above. Raising a maximum
   needs a new amendment.
 - **Enrolled accounts.** Pilot registration is invite-only (spec 1l). Each seat's account is
   admitted by `pilot_account_enrolled {account, seat, nonce, operators}`, signed by both operators.
@@ -156,12 +157,12 @@ active.
   high on two public price sources; USDT at 1; ETH at the higher of two public sources. A price older
   than 5 minutes, or one source missing, counts as no price.
 - **The funding stop.** When holdings are worth more than the stop (US$100 at first; US$500 only
-  after plan 1zo section 3.5's procedure, resuming under US$450), or cannot be priced, the rail
+  after plan 1zs section 3.5's procedure, resuming under US$450), or cannot be priced, the rail
   enters **funding stop** (section 5): no new addresses are shown and pages go out. Addresses
   already shown can still receive coins; those are credited or held by the rules above. Withdrawals
   stay open, so Rahul can bring the total down. The stop lifts by itself when holdings are back
   under US$90 (US$450 in phase 2) and priced. The lifetime funding budget (US$300 for the first phase) is a procedure,
-  not code (plan 1zo section 3.6).
+  not code (plan 1zs section 3.6).
 - **Gas.** The ETH house is funded only up to 0.01 ETH, and a gas top-up to a deposit address is
   1.5 times the sweep's estimated fee. ETH counts in holdings like the rest.
 
@@ -360,7 +361,7 @@ is in the line checker, its self-test and the vectors before any Rust.
 3. **Production rules hold.** A mainnet start with the faucet, certification liquidity or the key
    command configured is refused; replay refuses `faucet_credit`.
 4. **Only Tether's contract is USDT,** and **the caps stay on:** a null cap, a launch other than plan
-   1zo's launch values and a cap above plan 1zo's maxima are refused.
+   1zs's launch values and a cap above plan 1zs's maxima are refused.
 5. **Inventory records verify.** A wrong tag, a missing signature, a reused nonce, a proof for
    another launch hash, `active_at` under 24 hours, a non-canonical address, a duplicate add and a
    removal of an inactive address are each refused.
@@ -415,7 +416,7 @@ is in the line checker, its self-test and the vectors before any Rust.
     suspended, a confirmation after a removal, a confirmation for another recovery) is refused;
     replay and a snapshot restore give the same state at every position.
 26. **Fencing holds.** A signing call that spans a lease loss is abandoned and never reaches the
-    journal, for the service and for the manual adapter (plan 1zo slice 4); a stale service's `attempt_authorized` and `withdrawal_prepared` are refused; failover
+    journal, for the service and for the manual adapter (plan 1zs slice 4); a stale service's `attempt_authorized` and `withdrawal_prepared` are refused; failover
     isolates the old instance first.
 27. **Safety cancels follow the chain view.** During a pause a safety cancel runs when both sources
     agree, and waits and pages when they do not.
@@ -436,10 +437,10 @@ is in the line checker, its self-test and the vectors before any Rust.
 33. **The whole pilot works on testnet.** In certification, every seat runs its journey with
     production configuration, both assets, trading, withdrawals, a reconciliation, a restart and a
     restore, before any real money.
-34. **The per-account deposit cap holds** (plan 1zo slices 0 and 1). A credit past `deposit_day` for
+34. **The per-account deposit cap holds** (plan 1zs slices 0 and 1). A credit past `deposit_day` for
     its UTC day is `over_limit`, is credited out only with room on the day of the credit out, and
     replay and a snapshot restore agree.
-35. **An unprepared attempt expires** (plan 1zo slice 2). A `send` or `bump` is never prepared more
+35. **An unprepared attempt expires** (plan 1zs slice 2). A `send` or `bump` is never prepared more
     than 60 minutes after its authorization, except as a never-broadcast recovery preparation (R1x); then only a cancel is authorized, and the rail takes no
     new request until the withdrawal ends.
 
@@ -463,7 +464,7 @@ is in the line checker, its self-test and the vectors before any Rust.
     with host compromise). Spec 1p's failover starts a replacement signer only after the EC2 API
     shows the old instance stopped or terminated; otherwise it escalates.
 
-## Decisions of 2026-12-04 (owner; plan 1zo)
+## Decisions of 2026-12-04 (owner; plan 1zs)
 
 1. Scope O only. Variant M: custody keys on the owner's hardware wallet; a manual adapter posts to
    the existing custody listener.

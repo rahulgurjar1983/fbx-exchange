@@ -1,11 +1,47 @@
-# Plan 1zo: manual signing and the owner's flow caps (an amendment to spec 1m)
+# Plan 1zs: manual signing and the owner's flow caps (an amendment to spec 1m)
 
 Status: plan, 2026-12-04. Class A (money, custody, lease, record format). It amends spec 1m (the
 mainnet pilot, approved 2026-11-13) and, through it, spec 1c (record format 2) and spec 1o (the
 internal API). Spec 1m is edited in the same change so the two agree. Nothing here is built.
 Facts about code are measured on fbx-exchange `origin/main` 9c1181b4 and fbx-custody `origin/main`
 7febc6b. The real-money plan this serves is the design review's `real-money-pilot/plan.md`
-(sections 1, 3 gate G1, 4 "Variant M", 5 decisions 2 and 5).
+(sections 1, 3 gate G1, 4 "Variant M", 5 decisions 2 and 5). It uses plan 1zr's terms
+(`specs/001zr-usdt-ethereum-format-gate.md`, PR #320): a **pilot-rules journal** is a mainnet
+journal or a **rehearsal journal** (a format-2 `launch` carrying `pilot_rules` `true` on 1zr's
+testnet4/Sepolia or regtest/anvil rail sets, 1zr section 3). Every rule below that says "pilot-rules
+journal" holds in both, so the Sepolia and testnet4 rehearsal exercises it.
+
+## 0. One format gate with plan 1zr
+
+A mainnet journal can never gain a key or kind after its launch (1zr section 2, "A mainnet journal
+can never gain a kind later"). So this plan's slice 0 and 1zr's S0 are one format gate, built in
+this order: **1zr S0 first, then this plan's slice 0 on top of it**, and then their Rust slices.
+**Both land before gate G5** (the mainnet launch path); 1zr's G5 preflight, which replays its
+vectors and plants through the release binary, also replays this plan's (slice 0).
+
+| Owned by | Records, keys and state |
+| --- | --- |
+| **1zr** | `launch.pilot_rules` and the rehearsal journal's definition; `sweep_requested`, `top_up_requested`, `attempt_execution_failed`; `index`, `nonce` and `operators` on `deposit_address`; `index` on `house_address`; `gas` on completions, paid-twice records, resolutions and failure spenders; house operations on the attempt kinds; per-sender nonces; encoding-4 `pilot` fields `house_operations`, `executions`, `indices`, `sender_nonces`; `record_lines_pilot_eth.json` |
+| **1zs (this plan)** | the `limits` key `deposit_day`; the pilot launch values and maxima of `deposit_day`, `day`, `exchange_day` and `net` (section 3.3; they replace 1m's 50,000 pins, which 1zr's vectors use until this plan's slice 0); classification step 4 and the credit-out rule; R1, R1x, R2, R3 and the high-water time; encoding-4 `pilot` fields `time_high`, `deposit_day`, `deposit_daily`, and `time` on each `pilot.authorizations` entry |
+
+**No contradiction with 1zr, by construction:**
+
+- **Limit keys.** 1zr adds no limit key; this plan adds only `deposit_day`. 1zr's rehearsal launch
+  carries "the pilot's exact values" (1zr section 3): after this plan's slice 0 those are section
+  3.3's launch values, five keys per asset, in both kinds of pilot-rules journal.
+- **Launch fields.** 1zr adds `pilot_rules`; this plan adds none (only the `limits` member).
+- **Encoding 4.** This plan's three `pilot` fields are appended after 1zr's four (`sender_nonces`
+  last), so 1zr's order stands.
+- **Vectors.** Slice 0 regenerates, in its tests commit, `record_lines_mainnet.json` (after 1zr's S1
+  regeneration) and both journals of `record_lines_pilot_eth.json` (`mainnet_usdt`,
+  `rehearsal_sepolia`) with five-key `limits` and the new launch values, and adds the `deposit_day`
+  journal of 3.2 to `record_lines_pilot_eth.json` as a third, rehearsal, journal. Each new named check
+  gets a plant in 1zr's pilot-eth plant set, with its valid control, per 1zr section 9's rule.
+- **House operations.** 1zr's sweeps and top-ups move no N, `day` or `exchange_day` (1zr section 4),
+  and they move no `deposit_day` either: they are not credits to an account. R1 to R3 apply to
+  withdrawals only: a house operation's every transaction pays only our own address (1zr check 4),
+  so a stray signature of one moves nothing out, and R3 never blocks a sweep or top-up.
+
 
 ## 1. Decisions recorded (owner, 2026-12-04)
 
@@ -130,7 +166,7 @@ the same age. Record times are not monotone across service steps (`last_stamp` i
 step forward expires it early, for good: both are safe.
 **`UNPREPARED_MAX` is 60 minutes.**
 
-**New writer and replay rules,** in a mainnet journal:
+**New writer and replay rules,** in a pilot-rules journal:
 
 - **R1.** A `withdrawal_prepared` of a `send` or `bump` is refused when its age is more than 60
   minutes, with one exception, R1x. A `cancel` has no age limit: it pays only the house.
@@ -216,15 +252,16 @@ The line checker pins the same numbers (`check/journal_lines.py:103`, `:543-544`
 of its `deposit_credited` records and of the `suspense_credited` records crediting it, by the UTC
 day of each record's `time` (`utc_day`, `ledgers.rs:812-815`).
 
-**Where it exists.** Only in a mainnet journal, like spec 1m's ten pilot kinds (spec 1c, "Kinds and
-signatures"). In a mainnet journal's `launch` and every `limits_changed`, each asset's object has
-exactly five keys: `ceiling`, `day`, `deposit_day`, `exchange_day`, `net`. In a test journal it
-keeps exactly four, and `deposit_day` is refused there. So every format-2 test journal, the
-certification journal and `record_lines_format2.json` stay byte for byte as they are.
+**Where it exists.** Only in a pilot-rules journal (a mainnet or rehearsal journal, 1zr section 3),
+like 1zr's kinds. In a pilot-rules journal's `launch` and every `limits_changed`, each asset's
+object has exactly five keys: `ceiling`, `day`, `deposit_day`, `exchange_day`, `net`. In any other
+journal it keeps exactly four, and `deposit_day` is refused there. So the certification journal and
+`record_lines_format2.json` stay byte for byte as they are, while the testnet4 and Sepolia
+rehearsal exercises the cap.
 
 **Encoding.** An amount (spec 1c section 4's decimal grammar), or `null`. In canonical JSON like
 the rest of the line: keys sorted, so `deposit_day` sits between `day` and `exchange_day`. For `BTC`
-and `USDT` it is never `null` in a mainnet journal and at most the ceiling. For `ETH` and `TRX` it
+and `USDT` it is never `null` in a pilot-rules journal and at most the ceiling. For `ETH` and `TRX` it
 is `null`. It is signed as part of `limits` in `limits_changed`, so the operators' signatures cover
 it without a new tag.
 
@@ -270,17 +307,19 @@ disposition's position, against the limits in force there. A `deposit_credited` 
 have sent to `over_limit` is refused; an `over_limit` entry is refused when neither `net` (step 3)
 nor `deposit_day` (step 4) lacked room at its position.
 
-**Snapshot.** Encoding 4's `pilot` map (mainnet state, `crates/fbx-server/src/encoding4.rs:1624-1667`)
-gains three fields, in this order after `highest_fence`: `time_high` (2.4), `deposit_day` (pairs [`asset`, `amount`] for
+**Snapshot.** Encoding 4's `pilot` map (pilot-rules state, `crates/fbx-server/src/encoding4.rs:1624-1667`;
+a rehearsal journal's snapshot carries it too, 1zr section 5) gains three fields, appended after
+1zr's `sender_nonces`: `time_high` (2.4), `deposit_day` (pairs [`asset`, `amount`] for
 `BTC` and `USDT`: the values in force) and `deposit_daily` (pairs [`account`, `asset`, map `day`
 (uint), `amount`]: the sum for the UTC day of the account's newest credit of the asset; no entry
 before its first credit). The top-level `limits` stays four members wide, so test-journal snapshots
 do not change. A restore checks both against replay, as it does `daily` (spec 1c section 6).
 
-**Line checker and vectors.** `check/journal_lines.py` gains: the five-key mainnet `limits` grammar
-and the four-key test grammar with `deposit_day` refused; step 4 of the classification; the credit
-out rule; the (day, sum) state, record by record; and the new pilot maxima (3.3). The mainnet vectors
-(`crates/fbx-journal/tests/record_lines_mainnet.json`) gain a journal in which: the launch carries
+**Line checker and vectors.** `check/journal_lines.py` gains: the five-key pilot-rules `limits` grammar
+and the four-key grammar with `deposit_day` refused in every other journal; step 4 of the classification; the credit
+out rule; the (day, sum) state, record by record; and the new pilot maxima (3.3). The pilot-eth vectors
+(`crates/fbx-journal/tests/record_lines_pilot_eth.json`, 1zr section 7) gain a rehearsal journal
+on the regtest/anvil set, and `record_lines_mainnet.json` the same journey on mainnet rails, in which: the launch carries
 the 2026-12-04 values; one account takes two USDT credits in one UTC day that reach `deposit_day`
 exactly while `net` has room; a third that day is `over_limit`; it is credited out the next UTC day;
 and a `limits_changed` lowers then restores BTC's `deposit_day` (a BTC reset).
@@ -288,7 +327,7 @@ and a `limits_changed` lowers then restores BTC's `deposit_day` (a BTC reset).
 ### 3.3 The pilot's values and maxima
 
 All amounts are base units: satoshis and micro-USDT. **Launch** values are required exactly at a
-mainnet launch. A `limits_changed` may set any value from 0 up to the **maximum**, never `null`. A `day` or
+pilot-rules launch, mainnet or rehearsal (1zr section 3: "the pilot's exact values"). A `limits_changed` may set any value from 0 up to the **maximum**, never `null`. A `day` or
 `exchange_day` of 0 stops withdrawals; a `deposit_day` of 0 sends every further credit to suspense as
 `over_limit`. **A `net` of 0 does not stop credits:** N can be negative (withdrawals of BTC bought by
 trading), and a credit is taken while N plus it stays at or under `net` (spec 1c section 3). To stop
@@ -307,8 +346,7 @@ figures when BTC moves more than 20%. A fall needs more satoshis for the same do
 covers BTC down to about US$35,364 (US$53,046 ÷ 1.5, the plan's 2026-12-03 price). Below that, a
 further reset needs another amendment. **`net` has no such headroom:** it is the journal's backstop
 for the holdings stop, and a BTC fall only makes it tighter in dollars. Its maxima are the phase-2
-values (3.5), which the owner has not yet set; 250 USDT and 450,000 sat (about US$489) are this
-plan's recommendation (open question 1).
+values (3.5): 250 USDT and 450,000 sat (about US$489), **decided by the owner 2026-12-04**.
 
 **The BTC reset (procedure).** The writer cannot see a dollar price it could replay, so the "more
 than 20%" condition is a procedure: both operators sign the reset only when two public sources (the
@@ -392,9 +430,13 @@ for the reason given. Days are agent-days, Codex rounds included (class A caps a
 
 ### Slice 0: the format gate (Python only; fbx-exchange `check/` and vectors), 3 days
 
-Tests, in `check/journal_lines_selftest.py` and the mainnet vectors:
-- `mainnet_launch_takes_the_2026_12_04_caps` (fails: `PILOT_CAPS` pins 50,000, `journal_lines.py:103`).
-- `mainnet_limits_without_deposit_day_are_refused` and `test_journal_limits_with_deposit_day_are_refused`.
+Built on top of 1zr S0 (section 0). Tests, in `check/journal_lines_selftest.py` (1zr's pilot-eth
+plant set, each plant after its valid control) and the regenerated vectors:
+- `mainnet_launch_takes_the_2026_12_04_caps` and `rehearsal_launch_takes_the_2026_12_04_caps` (fail:
+  `PILOT_CAPS` pins 50,000, `journal_lines.py:103`).
+- `pilot_rules_limits_without_deposit_day_are_refused` and `test_journal_limits_with_deposit_day_are_refused`.
+- `a_rehearsal_credit_past_deposit_day_is_over_limit` (the cap on the testnet4/Sepolia shape).
+- `a_sweep_moves_no_deposit_day` and `r3_never_blocks_a_sweep_or_top_up`.
 - `a_third_credit_past_deposit_day_is_over_limit_while_net_has_room`.
 - `an_over_limit_entry_is_credited_out_on_the_next_utc_day`.
 - `a_removed_credit_gives_no_deposit_day_room_back`; `a_clock_step_back_over_midnight_adds_to_the_newer_day`.
@@ -409,7 +451,7 @@ authorization's `time`; apply R1 to a cancel; keep the 50,000 maxima.
 
 ### Slice 1: the writer's caps (fbx-journal, fbx-server, fbx-api), 3 days
 
-`AssetLimits` gains `deposit_day` (mainnet only), the wire parser (`internal_protocol.rs:707-748`)
+`AssetLimits` gains `deposit_day` (pilot-rules journals only), the wire parser (`internal_protocol.rs:707-748`)
 takes it, `check_pilot_caps` uses 3.3's table, `transfer_kind` and `credit_out_check` (`ledgers.rs:2239`) add step 4,
 the state and encoding 4 carry it, and replay agrees with slice 0.
 
@@ -417,7 +459,7 @@ Tests: `a_mainnet_launch_with_the_new_caps_is_taken_and_one_above_is_refused`;
 `a_second_usdt_credit_past_100_in_a_utc_day_goes_to_over_limit`;
 `the_day_rolls_over_at_utc_midnight_by_record_time`;
 `a_limits_changed_above_the_maximum_is_refused`; `a_btc_reset_lowers_and_restores_deposit_day`;
-`a_snapshot_restore_keeps_deposit_daily`. They fail today because no `deposit_day` exists and
+`a_snapshot_restore_keeps_deposit_daily`; `a_rehearsal_journal_enforces_deposit_day`. They fail today because no `deposit_day` exists and
 `check_pilot_caps` refuses anything above 50,000 (`ledgers.rs:986-997`). The tests that pin 50,000
 today (`ledgers.rs:4684-4706`, `crates/fbx-api/tests/launch_terms/mod.rs:80-83`) are replaced in the
 tests commit by these, because this plan changes the rule they test; that is a spec change, not a
@@ -452,7 +494,7 @@ instead of per rail; R1 on a cancel.
 account read, what is left today in and out. Test: `a_mainnet_rails_read_shows_deposit_day`.
 Fails today: the read has only `account_day_limit` and `exchange_day_limit`.
 
-### Slice 4: the adapter's signing protocol (fbx-custody, a new crate), 3 days
+### Slice 4: the adapter's signing protocol (fbx-custody, a new crate), 3.5 days
 
 This is the part of Variant M's adapter (plan section 4, 10 days) that this plan governs. Tests run
 on regtest and Sepolia with device **emulators** (HWI supports the Trezor emulator; Ledger has
@@ -470,6 +512,12 @@ Tests: `renews_every_ten_seconds_while_the_owner_signs_for_five_minutes`;
 `a_signed_transaction_with_other_terms_or_a_fee_above_the_cap_is_refused_before_posting`.
 They fail today because the crate does not exist.
 
+**Acceptance step (before anything else in the slice is called done):** from the owner's small
+host, the adapter takes the custody lease over mutual TLS and reads `rail_state` and
+`verified_run` from the pilot's custody listener (on the rehearsal deployment first). The route
+from that host to the listener is **not verified** until this step's record exists
+(`the_adapter_host_reaches_the_custody_listener`).
+
 Wrong builds: renew only when asked to sign; keep the signature after a token change; broadcast on
 `prepared`'s answer before the verified run passes it.
 
@@ -480,7 +528,7 @@ The runbook rows for 3.3 (BTC reset), 3.5 (phase change), 3.6 (budget), 3.7 (bot
 crosses 80% and pages, and that an unconfirmed transfer and a reservation count, also for two sends before the watch sees
 either. Fails today: there is no report.
 
-**Total: 13.5 agent-days.** Slices 0 to 2 are gate G1 of the plan (it priced 5 days for the cap key
+**Total: 14 agent-days.** Slices 0 to 2 are gate G1 of the plan (it priced 5 days for the cap key
 alone; the age rule adds the rest). Slice 4 sits inside Variant M's adapter estimate.
 
 ## 5. Build or buy
@@ -492,18 +540,15 @@ alone; the age rule adds the rest). Slice 4 sits inside Variant M's adapter esti
 | A per-account daily deposit cap | A provider's limits; an outside rate limiter | **A journal key:** only the journal can make replay reach the same answer years later |
 | The lifetime budget in dollars | A key per asset | **A procedure with a report:** two per-asset keys would not add up to dollars, and a second format change is not worth it for a US$300 phase |
 
-## 6. Open questions, with the recommended answer
+## 6. Owner rulings (2026-12-04, through the coordinator)
 
-1. **Phase-2 `net`.** Recommend 250 USDT and 450,000 sat (about US$489 at US$53,046), the maxima in
-   3.3.
-2. **Where the adapter runs.** The custody listener takes mutual TLS (spec 1o). Recommend the adapter
-   on a small always-on host the owner controls, with the device attached only during signing; the
-   listener's reachability from there is **not verified**.
-3. **`deposit_day` in certification.** It is mainnet-only, so the testnet rehearsal cannot exercise it.
-   Recommend: accept, and prove it with the mainnet vectors and Rust tests; a test-journal key would
-   change the certification journal's format.
-4. **`UNPREPARED_MAX` of 60 minutes.** Recommend 60: long enough for a restart and a second attempt
-   at the device, short enough that a hold is not stuck for a day.
+1. **Phase-2 `net`:** 250 USDT and 450,000 sat. Yes.
+2. **The adapter** runs on a small host the owner controls, with the device attached only during
+   signing. Yes; the route to the custody listener stays **not verified** until slice 4's
+   acceptance step.
+3. **A cap that cannot be rehearsed is not acceptable for class A.** So `deposit_day` holds in
+   rehearsal journals as well as mainnet ones (section 3.2, using plan 1zr's rehearsal journal).
+4. **`UNPREPARED_MAX`:** 60 minutes. Yes.
 
 ## 7. Review
 
