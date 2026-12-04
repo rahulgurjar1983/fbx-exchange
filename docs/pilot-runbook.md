@@ -909,16 +909,20 @@ archive, so skipping this step cannot fork the archive.
 **R8. Prove, before anything serves (the witness repeats this).**
 
 1. Chain: R2's walk ends at `H_archive`; R7's head equals it.
-2. Accounts and identities: every `account_opened` in the journal has an `account` row and a
-   Kratos identity:
+2. Owners: every account the journal opened has exactly one open `account` row, and that row's
+   identity is a Kratos identity; each owner's balances at the head are listed:
 
    ```bash
-   docker compose $FBX_COMPOSE exec -T postgres psql -X -At -U postgres -d journal -c "SELECT count(*) FROM journal WHERE line::jsonb->>'kind' = 'account_opened'"
-   docker compose $FBX_COMPOSE exec -T postgres psql -X -At -U postgres -d identity -c "SELECT count(*) FROM account WHERE state = 'open'"
+   deploy/recovery/prove-accounts.sh
    ```
 
-   Expected: equal counts (an account opened in the last minute before the disaster may be
-   missing from the key store: list it, contact its owner; its balance stays in the journal).
+   Expected: one `account <id> identity <uuid> kratos yes balances BTC=<available>/<reserved>
+   USDT=...` line per account and `PASS <n> accounts, each owned by exactly one identity that
+   Kratos holds`; the witness compares each line's balances with the archive's last `balance`
+   record for that account at `H_archive`, and the owners with the list kept before the disaster
+   (or the testers' own accounts). An account opened in the last minute before the disaster may
+   have no owner row: the script fails naming it; contact its owner, its balance stays in the
+   journal.
 3. Balances: after R9's start, each account's `/v1/balance` equals the last `balance` record of
    that account and asset in the archive.
 
