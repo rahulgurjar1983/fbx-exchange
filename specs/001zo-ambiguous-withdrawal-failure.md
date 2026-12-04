@@ -44,9 +44,10 @@ signed).
      signed pilot kind but a service `rail_paused` needs both keys, `custody_kinds.rs:1063`), on
      any rail, paused or not. It names an attempt of the ambiguous failure's proof. `paid` needs a
      prepared `send` or `bump` and books it as a completion (the ambiguous failure ends,
-     `completed`). `not_paid` makes the ambiguous failure the withdrawal's failure: `failed`, the
-     hold returns, no network fee is booked (the operators found no attempt of ours paid; a
-     stranger's spend of our coins is a house loss, booked with `house_adjusted`);
+     `completed`). `not_paid` makes the ambiguous failure the withdrawal's failure, booked as one that
+     relates: `failed`, the hold returns, the house pays that failure's `network_fee` once (the
+     resolution's own fee is 0). A stranger's spend of our coins is a house loss, booked with
+     `house_adjusted`;
    - `withdrawal_broadcast` (any state, as today).
    Everything else is refused: a different proof that does not relate, a reversal of the
    ambiguous failure, a new attempt or preparation, a cancel by the user, a one-key resolution.
