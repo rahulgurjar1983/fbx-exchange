@@ -1,0 +1,105 @@
+import shutil
+import sys
+import tempfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import migrations_additive as m
+
+TIMER_V10 = """ALTER TABLE public.api_key ADD COLUMN cancel_after boolean NOT NULL DEFAULT false;
+ALTER TABLE public.api_key ADD COLUMN creation_cancel_after boolean NOT NULL DEFAULT false;
+CREATE TABLE public.cancel_after (
+    account bytea PRIMARY KEY CHECK (octet_length(account) = 16),
+    state text NOT NULL CHECK (state IN ('disarmed', 'armed', 'lapsing', 'held'))
+);
+"""
+TIMER_V11 = "CREATE INDEX cancel_after_live ON public.cancel_after (account) WHERE state <> 'disarmed';\n"
+FUNCTION_BODY = """CREATE OR REPLACE FUNCTION public.fbx_release(p_epoch bigint) RETURNS void
+    LANGUAGE plpgsql AS $$
+BEGIN
+    UPDATE public.lease SET holder = '' WHERE id = 1; DROP TABLE nothing;
+END $$;
+"""
+PASSING = {
+    "the timer's V10": TIMER_V10,
+    "the timer's V11": TIMER_V11,
+    "a nullable column": "ALTER TABLE public.api_key ADD COLUMN note text;",
+    "two columns in one ALTER": "ALTER TABLE public.api_key ADD COLUMN a text, ADD COLUMN b int NOT NULL DEFAULT 0;",
+    "a unique index on a table this file creates": "CREATE TABLE public.t (id int); CREATE UNIQUE INDEX x ON public.t (id);",
+    "a comment and a grant": "COMMENT ON TABLE public.api_key IS 'keys; and more'; GRANT SELECT ON public.api_key TO fbx_keys;",
+    "a function replaced with its own arguments and a reviewed reason, ; and DROP inside its body": "-- additive: the body keeps what the previous release relies on\n" + FUNCTION_BODY,
+    "a new function": "CREATE FUNCTION public.fbx_new(a bigint) RETURNS bigint LANGUAGE sql AS $$ SELECT a $$;",
+    "a reviewed statement": "-- additive: the previous release never reads old_note\nALTER TABLE public.api_key DROP COLUMN old_note;",
+    "a contract that raises the floor": "-- contract: drops secret, which releases before V901 read\nALTER TABLE public.api_key DROP COLUMN secret;\nCREATE TABLE IF NOT EXISTS public.schema_floor (release integer NOT NULL);\nINSERT INTO public.schema_floor (release) VALUES (901);",
+    "a statement in a comment": "-- DROP TABLE x;\nCREATE TABLE y (id int);",
+}
+FAILING = {
+    "DROP TABLE": "DROP TABLE public.api_key;",
+    "DROP COLUMN": "ALTER TABLE public.api_key DROP COLUMN secret;",
+    "a column renamed": "ALTER TABLE public.api_key RENAME COLUMN state TO status;",
+    "a type changed": "ALTER TABLE public.api_key ALTER COLUMN state TYPE int USING 0;",
+    "NOT NULL without DEFAULT": "ALTER TABLE public.api_key ADD COLUMN must text NOT NULL;",
+    "NOT NULL set on an old column": "ALTER TABLE public.api_key ALTER COLUMN note SET NOT NULL;",
+    "a constraint added": "ALTER TABLE public.api_key ADD CONSTRAINT c CHECK (true);",
+    "an UPDATE of old rows": "UPDATE public.api_key SET state = 'revoked';",
+    "a DELETE": "DELETE FROM public.api_key;",
+    "a function's arguments changed": "CREATE OR REPLACE FUNCTION public.fbx_release(p_epoch bigint, p_more int) RETURNS void LANGUAGE sql AS $$ SELECT 1 $$;",
+    "a function defined again without REPLACE": "CREATE FUNCTION public.fbx_release(p_epoch bigint) RETURNS void LANGUAGE sql AS $$ SELECT 1 $$;",
+    "an empty reason": "-- additive:\nDROP TABLE public.api_key;",
+    "a unique index on an old table": "CREATE UNIQUE INDEX x ON public.api_key (id);",
+    "NOT NULL DEFAULT NULL": "ALTER TABLE public.api_key ADD COLUMN must text NOT NULL DEFAULT NULL;",
+    "a new column with a CHECK": "ALTER TABLE public.api_key ADD COLUMN n int DEFAULT 0 CHECK (n > 5);",
+    "a new column that REFERENCES": "ALTER TABLE public.api_key ADD COLUMN a bytea REFERENCES public.account (id);",
+    "a new UNIQUE column": "ALTER TABLE public.api_key ADD COLUMN u int UNIQUE;",
+    "a function replaced without a reviewed reason": FUNCTION_BODY,
+    "a marker inside a function body": "CREATE FUNCTION public.f() RETURNS void LANGUAGE sql AS $$\n-- additive: forged\nSELECT 1 $$;\nDROP TABLE public.api_key;",
+    "a marker inside a block comment": "/*\n-- additive: forged\n*/\nDROP TABLE public.api_key;",
+    "a marker excuses only the next statement": "-- additive: the note column is unused\nALTER TABLE public.api_key DROP COLUMN note;\nDROP TABLE public.api_key;",
+    "a contract that does not raise the floor": "-- contract: drops secret\nALTER TABLE public.api_key DROP COLUMN secret;",
+    "a DO block": "DO $$ BEGIN DROP TABLE public.api_key; END $$;",
+    "a dropped index": "DROP INDEX public.x;",
+    "a truncate": "TRUNCATE public.api_key;",
+}
+
+
+def tree(tmp, extra=None, drop=None):
+    root = Path(tmp) / "repo"
+    for d in m.DIRS:
+        shutil.copytree(m.ROOT / d, root / d)
+    if drop:
+        (root / drop).unlink()
+    if extra:
+        (root / "crates/fbx-io/migrations/V900__lease_release.sql").write_text(
+            "-- additive: the fixture's own replacement, so later files meet an earlier definition\n"
+            "CREATE OR REPLACE FUNCTION public.fbx_release(p_epoch bigint) RETURNS void LANGUAGE sql AS $$ SELECT 1 $$;\n", encoding="utf-8")
+        (root / "crates/fbx-io/migrations/V901__next.sql").write_text(extra, encoding="utf-8")
+    return root
+
+
+def main():
+    fails = []
+    real, checked = m.check(m.ROOT)
+    if real or checked != 0:
+        fails.append(f"the repo as it is: {real}, {checked} checked (want none and 0: every existing migration is grandfathered)")
+    with tempfile.TemporaryDirectory() as tmp:
+        for name, sql in PASSING.items():
+            problems, checked = m.check(tree(f"{tmp}/{len(fails)}p{abs(hash(name))}", sql))
+            if problems or checked != 2:
+                fails.append(f"passing case '{name}' failed: {problems}")
+        for name, sql in FAILING.items():
+            problems, _ = m.check(tree(f"{tmp}/{len(fails)}f{abs(hash(name))}", sql))
+            if not problems:
+                fails.append(f"failing case '{name}' passed")
+        problems, _ = m.check(tree(f"{tmp}/stale", drop="crates/fbx-api/migrations/V9__pending_change_position.sql"))
+        if not any("grandfathered V9" in p for p in problems):
+            fails.append(f"a grandfathered migration that is gone was not named: {problems}")
+    for f in fails:
+        print(f"FAIL: {f}")
+    if fails:
+        return 1
+    print(f"PASS migrations_additive_selftest: the repo passes with every existing migration grandfathered; {len(PASSING)} additive files pass (the timer's V10 and V11 among them) and {len(FAILING)} planted ones fail, and a stale grandfathered name fails")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -11,6 +11,7 @@ from playwright.sync_api import expect, sync_playwright
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import browser as b
+import clients
 
 API = re.compile(r"^http://127\.0\.0\.1:8080/(?:v1|auth)(?:[/?]|$)")
 STATUS = "/v1/status"
@@ -57,9 +58,11 @@ class Stand:
         self.rules = []
         self.log = []
         self.answered = []
+        self.requests = {}
         self.lost = caddy_lost()
         page.route(API, self.handle)
         page.on("response", self.response)
+        page.on("requestfailed", self.failed)
 
     def path(self, url):
         return url.removeprefix(b.BASE)
@@ -67,6 +70,12 @@ class Stand:
     def response(self, r):
         if API.match(r.url):
             self.answered.append((time.monotonic(), r.request.method, self.path(r.url), r.status))
+            if r.request in self.requests:
+                self.requests[r.request]["outcome"] = r.status
+
+    def failed(self, request):
+        if request in self.requests:
+            self.requests[request]["outcome"] = "failed"
 
     def handle(self, route):
         r = route.request
@@ -75,9 +84,11 @@ class Stand:
         for match, act in self.rules:
             if match(r.method, path):
                 self.log.append((at, r.method, path, act.__name__))
+                self.requests[r] = {"sent": at, "method": r.method, "path": path, "act": act.__name__, "outcome": None}
                 act(route)
                 return
         self.log.append((at, r.method, path, "passed"))
+        self.requests[r] = {"sent": at, "method": r.method, "path": path, "act": "passed", "outcome": None}
         route.continue_()
 
     def clear(self):
@@ -546,8 +557,6 @@ def password_change_elsewhere(t, csrf):
     expect(page.get_by_label("USDT available")).to_have_text("10000.000000")
     u = types.SimpleNamespace(run=t.run, ctx=ctx, page=page, stand=Stand(page), opened=b.session(page)["opened"])
     stand = u.stand
-    cut = []
-    page.on("requestfailed", lambda r: cut.append(time.monotonic()) if r.method == "POST" and r.url == b.BASE + "/v1/orders" else None)
     start = pending_in_outage(u, "84000.00" if csrf else "84500.00")
     client_id = order_bodies(u, start)[0]["client_id"]
     other_ctx, other = t.run.context()
@@ -581,7 +590,6 @@ def password_change_elsewhere(t, csrf):
     wait_for(page, "two balance reads after signing in again", lambda: len(entries(stand, "GET", "/v1/balance", back)) >= 2)
     expect(pending_line(page)).to_have_text("")
     posts = [e for e in stand.since(cleared) if e[1] == "POST" and e[2] == "/v1/orders" and e[0] < signed_out]
-    answers = [e[3] for e in stand.answered if e[1] == "POST" and e[2] == "/v1/orders" and e[0] >= cleared]
     after = [e for e in stand.since(signed_out) if e[1] == "POST" and e[2] == "/v1/orders"]
     if after:
         b.fail(f"after the page showed Sign in, the ended session's pending order was sent: {after}")
@@ -592,10 +600,12 @@ def password_change_elsewhere(t, csrf):
             b.fail(f"the order posts answered 403 csrf were not followed by a session read answered 401 and Sign in: posts {posts}, session reads sent {asked}, answered {refreshes}")
         case = f"{len(posts)} order post(s) answered 403 csrf, a session read answered 401, then Sign in and nothing more"
     elif posts:
-        ended = [at for at in cut if at >= cleared]
-        if not answers or any(status != 401 for status in answers) or len(answers) + len(ended) != len(posts):
-            b.fail(f"order posts after the change were answered {answers} with {len(ended)} cut off by the page, not each 401 or cut off: {posts}")
-        case = f"{len(posts)} order post(s) after the change: {len(answers)} answered 401, {len(ended)} cut off by the page as it ended the session"
+        orders = [r for r in stand.requests.values() if r["method"] == "POST" and r["path"] == "/v1/orders" and r["sent"] < signed_out]
+        problems = clients.old_session_order_problems(orders, cleared)
+        if problems:
+            b.fail(f"after the password change was acknowledged an order post of the old session was not answered 401 or left uncompleted: {problems}; {orders}")
+        mine = [r for r in orders if r["sent"] >= cleared and r["act"] == "passed"]
+        case = f"{len(mine)} order post(s) after the change: {sum(r['outcome'] == 401 for r in mine)} answered 401, {sum(r['outcome'] != 401 for r in mine)} never completed"
     else:
         case = "no order post after the change; a read's 401 ended the session first"
     placed = [e for e in b.history(page, u.opened) if e["kind"] in ("order_accepted", "order_rejected") and e["body"].get("client_id") == client_id]

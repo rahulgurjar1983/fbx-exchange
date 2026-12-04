@@ -15,6 +15,9 @@ except ImportError:
 ROOT = Path(__file__).resolve().parent.parent
 FLEET = ["self-hosted", "dl380"]
 LIGHT = ["self-hosted", "fbx-light"]
+AUX = ["self-hosted", "fbx-aux"]
+AUX_JOBS = {"selftests", "deploy-records", "deploy-node", "deploy-cert", "fuzz-smoke"}
+CARGO_CAP = {"heavy": 6, "aux": 2}
 LIGHT_USES = {"actions/checkout", "dtolnay/rust-toolchain", "re-actors/alls-green"}
 HEAVY_RUN = re.compile(r"\b(?:cargo|docker|compose)\b|test_env|docker_smoke|pilot_|page_e2e|kratos|fuzz_journal|minio_lock_race|try_page")
 SLOT_STEP = "check/ci_slot.sh"
@@ -451,11 +454,21 @@ def workflow_problems(workflow, name, root=ROOT):
         for step in job.get("steps") or []:
             if isinstance(step, dict) and "continue-on-error" in step:
                 found.append(f"{where} step {step.get('name') or step.get('run') or step.get('uses')!r}: continue-on-error lets a failed step count as passed")
-        lane = LIGHT if gated and job_id in ALWAYS else FLEET
+        if gated and job_id in ALWAYS:
+            lane = LIGHT
+        elif (gated and job_id in AUX_JOBS) or scheduled:
+            lane = AUX
+        else:
+            lane = FLEET
         if job.get("runs-on") != lane:
             found.append(f"{where}: runs on {job.get('runs-on')!r}, not {lane!r}")
         if lane == LIGHT:
             found += light_problems(job, where)
+        elif gated:
+            cap = CARGO_CAP["aux" if lane == AUX else "heavy"]
+            jobs_set = env_of(job).get("CARGO_BUILD_JOBS")
+            if not (isinstance(jobs_set, str) and jobs_set.isdigit() and 1 <= int(jobs_set) <= cap):
+                found.append(f"{where}: env CARGO_BUILD_JOBS is {jobs_set!r}, not a whole number from 1 to {cap}, so its builds could take the threads the other jobs on its server need")
         container = job.get("container")
         if container is not None:
             found += image_problems(container.get("image") if isinstance(container, dict) else container, f"{where} container")
@@ -532,7 +545,7 @@ def main():
     if fails:
         sys.exit(f"{len(fails)} failed")
     print(
-        f"PASS: every job in {len(workflows)} workflow file(s) runs on {FLEET!r}, but {sorted(ALWAYS)} of a pull request workflow on {LIGHT!r} with no heavy step, with a time limit and may not fail softly, a scheduled one with a schedule, a queue and least permissions, "
+        f"PASS: every job in {len(workflows)} workflow file(s) runs on {FLEET!r}, but {sorted(ALWAYS)} of a pull request workflow on {LIGHT!r} with no heavy step, its {sorted(AUX_JOBS)} and every scheduled job on {AUX!r}, each gated job's cargo capped at {CARGO_CAP}, with a time limit and may not fail softly, a scheduled one with a schedule, a queue and least permissions, "
         f"a pull request one behind {GATE!r} with every job but {sorted(ALWAYS)} skipped only by the class decision of {CHANGES!r} over {CLASS_TABLE}, its class full running every decided job and {len(FULL_PATHS)} class A paths full, "
         f"every job but a scheduled filing job sets its slot with {SLOT_STEP!r} first, no step names a fixed port, a /dev/shm path or a slot's tool home, every workflow run step runs in {STEP_SHELL!r}, and no step there or in "
         f"{len(actions)} local action(s) uses a setup or cache action or an unpinned action, and every step, service and job image is pinned"

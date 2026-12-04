@@ -5,6 +5,7 @@ mod archive;
 mod db;
 mod error;
 mod reader;
+mod schema;
 mod store;
 #[cfg(feature = "test-util")]
 pub mod trace;
@@ -21,4 +22,5 @@ pub use db::{
 };
 pub use error::IoError;
 pub use reader::ArchiveReader;
+pub use schema::{Schema, migrate, schema_against};
 pub use store::{Put, SegmentStore};

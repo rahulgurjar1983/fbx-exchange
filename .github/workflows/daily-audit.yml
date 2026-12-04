@@ -2,7 +2,7 @@ name: daily-audit
 
 on:
   schedule:
-    - cron: "17 3 * * *"
+    - cron: "17 12 * * *"
   workflow_dispatch:
 
 permissions:
@@ -23,7 +23,7 @@ env:
 jobs:
   daily-audit:
     if: github.ref == 'refs/heads/main'
-    runs-on: [self-hosted, dl380]
+    runs-on: [self-hosted, fbx-aux]
     timeout-minutes: 30
     outputs:
       outcome: ${{ steps.scan.outputs.outcome }}
@@ -55,7 +55,7 @@ jobs:
   daily-audit-file:
     needs: daily-audit
     if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
-    runs-on: [self-hosted, dl380]
+    runs-on: [self-hosted, fbx-aux]
     timeout-minutes: 10
     permissions:
       contents: read

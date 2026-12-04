@@ -804,7 +804,7 @@ async fn key(args: &[&str]) -> Result<(), String> {
         .map_err(|e| format!("FBX_MASTER_KEY_FILE {master_file}: {e}"))?;
     let master = MasterKey::from_bytes(hex_bytes("the master key", &master_hex)?);
     let mut watched = tokio::task::JoinSet::new();
-    let keys = Keys::new(key_store(&keys_url, &mut watched).await?, master);
+    let keys = Keys::new(key_store(&keys_url, &mut watched).await?.0, master);
     match command {
         KeyCommand::Create {
             account,
@@ -869,9 +869,12 @@ async fn install() -> Result<(), String> {
         )
         .await
         .map_err(|e| format!("the journal database: {e}"))?;
-    fbx_io::install(&mut admin, &role, &password)
+    let schema = fbx_io::install(&mut admin, &role, &password)
         .await
         .map_err(|e| format!("the journal database: {e}"))?;
+    if let Some(line) = schema.ahead_line("journal") {
+        println!("{line}");
+    }
     if installed.get::<_, bool>(0) && installed.get::<_, bool>(1) {
         println!(
             "journal: already installed; migrations applied, writer role {role} brought up to date"
@@ -1127,13 +1130,13 @@ async fn connect(
 async fn key_store(
     url: &str,
     watched: &mut tokio::task::JoinSet<String>,
-) -> Result<tokio_postgres::Client, String> {
+) -> Result<(tokio_postgres::Client, fbx_io::Schema), String> {
     let mut client = connect(url, "FBX_KEYS_URL", watched).await?;
-    tokio::time::timeout(INSTALL_TIMEOUT, Keys::install(&mut client))
+    let schema = tokio::time::timeout(INSTALL_TIMEOUT, Keys::install(&mut client))
         .await
         .map_err(|_e| "FBX_KEYS_URL: the key store's schema was not installed in 15 s".to_owned())?
         .map_err(|e| format!("FBX_KEYS_URL: {e}"))?;
-    Ok(client)
+    Ok((client, schema))
 }
 
 fn app_config(s: &Settings) -> AppConfig {
@@ -1321,7 +1324,8 @@ async fn launch_terms_setting() -> Result<Option<fbx_journal::Custody>, String> 
 }
 
 /// The checks a start makes before it asks for the lease: the launch record and `terms`, the
-/// backup position, and that the key store answers; its schema is installed only after the take,
+/// backup position, and that the key store answers with a schema this release can run on (plan
+/// 1zn: read only, so a refused start never takes the lease); its schema is installed only after the take,
 /// so a standby never changes the live writer's key store. Their connections close after them, so a standby that
 /// waits keeps none that can die; the take opens them again. Answers why `FBX_LAUNCH_TERMS` is
 /// refused, if it is.
@@ -1342,7 +1346,12 @@ async fn checked_before_the_lease(
         launched.as_ref().is_some_and(fbx_io::launches_mainnet),
         backup,
     )?;
-    connect(&s.keys_url, "FBX_KEYS_URL", &mut checking).await?;
+    let keys = connect(&s.keys_url, "FBX_KEYS_URL", &mut checking).await?;
+    tokio::time::timeout(INSTALL_TIMEOUT, Keys::schema(&keys))
+        .await
+        .map_err(|_e| "FBX_KEYS_URL: the key store's schema was not read in 15 s".to_owned())?
+        .map_err(|e| format!("FBX_KEYS_URL: {e}"))?;
+    drop(keys);
     drop(api_journal);
     checking.shutdown().await;
     Ok(Ok(()))
@@ -1545,8 +1554,8 @@ async fn released_by(db: JournalDb, deadline: tokio::time::Instant) -> Result<()
 /// After the take, opens the API journal and key store connections, installs the key store's
 /// schema and asks the archive checks again, each in the time left before `deadline` (plan 1zg
 /// section 5.1). Either step late ends the start as late, an archive refusal included, so no
-/// release is sent after the deadline; a refusal with both steps ended in time releases the
-/// lease in the time left.
+/// release is sent after the deadline; a refusal of either with both steps ended in time, a
+/// key store that cannot be installed included (plan 1zn), releases the lease in the time left.
 async fn opened_after_the_take(
     s: &Settings,
     pilot: Option<&PilotBuckets>,
@@ -1558,14 +1567,17 @@ async fn opened_after_the_take(
             #[cfg(feature = "test-util")]
             pause_for_test("take_connect").await?;
             let api_journal = connect(&s.journal_url, "FBX_JOURNAL_URL", watched).await?;
-            let keys_db = key_store(&s.keys_url, watched).await?;
+            let (keys_db, schema) = key_store(&s.keys_url, watched).await?;
+            if let Some(line) = schema.ahead_line("key store") {
+                println!("{line}");
+            }
             Ok::<_, String>((api_journal, keys_db))
         }),
         by(deadline, "the archive checks", check_archive(s, pilot))
     );
     match (archive, opened) {
         (Err(late @ StartEnded::Late(_)), _) | (_, Err(late @ StartEnded::Late(_))) => Err(late),
-        (Err(StartEnded::Failed(why)), _) => {
+        (Err(StartEnded::Failed(why)), _) | (Ok(()), Err(StartEnded::Failed(why))) => {
             released_by(db, deadline)
                 .await
                 .map_err(|ended| match ended {
@@ -1576,10 +1588,7 @@ async fn opened_after_the_take(
                 })?;
             Err(StartEnded::Failed(format!("after the take: {why}")))
         }
-        (Ok(()), opened) => {
-            let (api_journal, keys_db) = opened?;
-            Ok((db, api_journal, keys_db))
-        }
+        (Ok(()), Ok((api_journal, keys_db))) => Ok((db, api_journal, keys_db)),
     }
 }
 

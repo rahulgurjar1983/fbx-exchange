@@ -5,7 +5,7 @@ on:
   push:
     branches: [main]
   schedule:
-    - cron: "17 23 * * *"
+    - cron: "17 15 * * *"
   workflow_dispatch:
 
 permissions:
@@ -89,6 +89,8 @@ jobs:
     if: ${{ !contains(fromJSON(needs.changes.outputs.skip || '[]'), 'quick') }}
     runs-on: [self-hosted, dl380]
     timeout-minutes: 20
+    env:
+      CARGO_BUILD_JOBS: "6"
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
@@ -124,6 +126,10 @@ jobs:
           done
           got="$(docker exec "${pg[0]}" psql -U postgres -tAc "SHOW log_line_prefix")"
           [ "$got" = '%m [%p] %d %u ' ] || { echo "log_line_prefix is '$got', so the server log cannot name a session's database" >&2; exit 1; }
+      - name: migrations are additive for one release, so the previous release starts on them (plan 1zn)
+        run: |
+          python3 -I check/migrations_additive.py
+          python3 -I check/migrations_additive_selftest.py
       - name: rustfmt
         run: cargo +1.96.0 fmt --all --check
       - name: clippy
@@ -148,6 +154,8 @@ jobs:
     if: ${{ !contains(fromJSON(needs.changes.outputs.skip || '[]'), 'check') }}
     runs-on: [self-hosted, dl380]
     timeout-minutes: 45
+    env:
+      CARGO_BUILD_JOBS: "6"
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
@@ -233,8 +241,10 @@ jobs:
   selftests:
     needs: changes
     if: ${{ !contains(fromJSON(needs.changes.outputs.skip || '[]'), 'selftests') }}
-    runs-on: [self-hosted, dl380]
+    runs-on: [self-hosted, fbx-aux]
     timeout-minutes: 45
+    env:
+      CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
@@ -311,6 +321,8 @@ jobs:
     if: ${{ !contains(fromJSON(needs.changes.outputs.skip || '[]'), 'docker-smoke') }}
     runs-on: [self-hosted, dl380]
     timeout-minutes: 40
+    env:
+      CARGO_BUILD_JOBS: "6"
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
@@ -336,6 +348,8 @@ jobs:
     if: ${{ !contains(fromJSON(needs.changes.outputs.skip || '[]'), 'page-main') }}
     runs-on: [self-hosted, dl380]
     timeout-minutes: 40
+    env:
+      CARGO_BUILD_JOBS: "6"
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
@@ -357,6 +371,7 @@ jobs:
           python3 -I check/page_logo_selftest.py
           python3 -I check/front_fingerprint_selftest.py
           python3 -I check/page_e2e/waits_selftest.py
+          python3 -I check/page_e2e/clients_selftest.py
           python3 -I check/try_page_selftest.py
           python3 -I check/try_page_sync_selftest.py
       - name: the web page in a real browser, its sign-in, trading, password, outage, cache and invite journeys (spec 1h, phase 1)
@@ -372,6 +387,8 @@ jobs:
     if: ${{ !contains(fromJSON(needs.changes.outputs.skip || '[]'), 'page-funds') }}
     runs-on: [self-hosted, dl380]
     timeout-minutes: 40
+    env:
+      CARGO_BUILD_JOBS: "6"
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
@@ -389,8 +406,10 @@ jobs:
   deploy-records:
     needs: changes
     if: ${{ !contains(fromJSON(needs.changes.outputs.skip || '[]'), 'deploy-records') }}
-    runs-on: [self-hosted, dl380]
+    runs-on: [self-hosted, fbx-aux]
     timeout-minutes: 50
+    env:
+      CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
@@ -435,8 +454,10 @@ jobs:
   deploy-node:
     needs: changes
     if: ${{ !contains(fromJSON(needs.changes.outputs.skip || '[]'), 'deploy-node') }}
-    runs-on: [self-hosted, dl380]
+    runs-on: [self-hosted, fbx-aux]
     timeout-minutes: 20
+    env:
+      CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
@@ -481,8 +502,10 @@ jobs:
   deploy-cert:
     needs: changes
     if: ${{ !contains(fromJSON(needs.changes.outputs.skip || '[]'), 'deploy-cert') }}
-    runs-on: [self-hosted, dl380]
+    runs-on: [self-hosted, fbx-aux]
     timeout-minutes: 40
+    env:
+      CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
@@ -527,9 +550,10 @@ jobs:
   fuzz-smoke:
     needs: changes
     if: ${{ !contains(fromJSON(needs.changes.outputs.skip || '[]'), 'fuzz-smoke') }}
-    runs-on: [self-hosted, dl380]
+    runs-on: [self-hosted, fbx-aux]
     timeout-minutes: 30
     env:
+      CARGO_BUILD_JOBS: "2"
       FUZZ_NIGHTLY: nightly-2026-08-04
       CARGO_FUZZ_VERSION: 0.13.2
     steps:

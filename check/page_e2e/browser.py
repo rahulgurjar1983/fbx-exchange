@@ -18,6 +18,7 @@ from playwright.sync_api import expect, sync_playwright
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import waits
+import clients
 
 BASE = "http://127.0.0.1:8080"
 MAIL = "http://127.0.0.1:8025"
@@ -267,9 +268,28 @@ def call(method, path, body=None, headers=None):
         return e.code, json.loads(e.read() or b"null")
 
 
+def retry_budget():
+    try:
+        return int(os.environ["FBX_RETRY_TRIES"]), float(os.environ["FBX_RETRY_AFTER_S"])
+    except (KeyError, ValueError) as e:
+        fail(f"page_e2e.py passes FBX_RETRY_TRIES and FBX_RETRY_AFTER_S from fbx-budget: {e!r}")
+
+
+def asked(method, path, body=None, headers=None):
+    tries, wait = retry_budget()
+    status, answer, _ = clients.until_answered(lambda: (*call(method, path, body, headers), {}), tries, wait)
+    return status, answer
+
+
 def signed(key, method, target, body=None):
+    tries, wait = retry_budget()
+    status, answer, _ = clients.until_answered(lambda: (*signed_once(key, method, target, body), {}), tries, wait)
+    return status, answer
+
+
+def signed_once(key, method, target, body=None):
     raw = b"" if body is None else json.dumps(body).encode()
-    status, markets = call("GET", "/v1/markets")
+    status, markets = asked("GET", "/v1/markets")
     if status != 200:
         fail(f"/v1/markets answered {status}: {markets}")
     generation = markets["generation"]
