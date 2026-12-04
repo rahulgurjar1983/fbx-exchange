@@ -1657,7 +1657,7 @@ class Replay:
         w = self.withdrawal(checks, body, account)
         if not w:
             return
-        relates = not gen.mainnet or self.relates(w, body["proof"])
+        relates = not gen.mainnet or self.relates(w, body["proof"], gen.zr)
         ambiguous = w.state == "ambiguous"
         if gen.mainnet:
             checks["withdrawal_failed from sending or in_flight, or in a mainnet journal from requested once an attempt is authorized (the state machine, spec 1m section 2)"] = w.state in ("sending", "in_flight", "ambiguous") or (w.state == "requested" and bool(w.authorized))
@@ -1921,8 +1921,10 @@ class Replay:
         else:
             flags.discard("funding_stop")
 
-    def relates(self, w, proof):
+    def relates(self, w, proof, zr=False):
         net = network_of(w.rail)
+        dead = [r for r in w.resolutions if r["outcome"] == "not_paid"] + w.executions
+        killers = {w.attempts[e["attempt"]]["txid"] for e in dead if zr and e["live"] and e["attempt"] in w.attempts}
         prepared = {}
         for other in self.withdrawals.values():
             if network_of(other.rail) != net:
@@ -1936,6 +1938,8 @@ class Replay:
                 return False
             mine = held(terms["inputs_or_nonce"])
             for spender in entry["spenders"]:
+                if spender["txid"] in killers:
+                    continue
                 if not any(
                     not (o is w and kind in ("send", "bump")) and n in o.authorized and held(o.authorized[n]["inputs_or_nonce"]) & mine
                     for o, n, kind in prepared.get(spender["txid"], [])
