@@ -143,7 +143,7 @@ impl SegmentStore {
             self.log(Op::BucketList);
             let page = match page {
                 Ok(page) => page,
-                Err(e) if e.as_service_error().is_some_and(|s| s.is_no_such_bucket()) => {
+                Err(e) if e.as_service_error().is_some_and(aws_sdk_s3::operation::list_objects_v2::ListObjectsV2Error::is_no_such_bucket) => {
                     return Ok(out);
                 }
                 Err(e) => return Err(IoError::storage(e)),
