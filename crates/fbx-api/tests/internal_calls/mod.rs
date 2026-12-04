@@ -73,7 +73,7 @@ pub type Call = (
 
 /// The one list of internal calls the acceptance matrix runs (spec 1o Done when 15, 17, 20 and
 /// 22), in the order its journaled calls run.
-pub const CALLS: [Call; 34] = [
+pub const CALLS: [Call; 44] = [
     (
         Listener::Custody,
         "POST",
