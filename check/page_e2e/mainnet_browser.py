@@ -233,9 +233,65 @@ def history_states(t):
 
 
 def ambiguous_words(t):
-    said = t.page.evaluate("window.fbxFundsStatus({state: 'ambiguous'})")
-    if said != AMBIGUOUS:
-        sys.exit(f"an ambiguous withdrawal row reads {said!r}")
+    failed = [r for r in kind(t.records, "withdrawal_failed")]
+    if len(failed) != 1:
+        sys.exit(f"the stack's journal holds {len(failed)} withdrawal_failed records, not the one ambiguous failure")
+    sent = [r["body"]["txid"] for r in kind(t.records, "withdrawal_sent") if r["body"]["id"] == failed[0]["body"]["id"]]
+    row = row_with(t.page, "Withdrawals", kind="Withdrawal", amount="0.00010000 BTC", status=AMBIGUOUS, id=short(sent[0]))
+    expect(row).to_have_count(1)
+
+
+MODE_UNKNOWN = ("This exchange did not say whether it holds real money, so deposits and withdrawals are not shown here. "
+                "Reload later.")
+MONEY_WORDS = [*NEVER, "REAL MONEY", "Bitcoin mainnet", "USDT on Ethereum", "no value", "owner's list"]
+
+
+def mode_changed(change):
+    def handle(route):
+        answer = route.fetch()
+        body = answer.json()
+        change(body)
+        route.fulfill(response=answer, json=body)
+    return handle
+
+
+def unknown_mode_fails_closed(t):
+    page = t.page
+    changes = {"missing": lambda m: m.pop("mode", None), "empty": lambda m: m.update(mode=""),
+               "unknown": lambda m: m.update(mode="mainnet-beta")}
+    for label, change in changes.items():
+        handle = mode_changed(change)
+        page.route("**/v1/markets", handle)
+        try:
+            page.reload()
+            b.heading(page, "Trading")
+            b.show(page, "Funds")
+            region = funds(page)
+            expect(region.get_by_text(MODE_UNKNOWN, exact=True)).to_be_visible()
+            expect(page.locator("header #money")).to_be_hidden()
+            expect(page.get_by_label("Your deposit address", exact=True)).to_have_count(0)
+            expect(page.get_by_role("region", name="Withdraw")).to_have_count(0)
+            expect(page.get_by_role("region", name="Deposit")).to_have_count(0)
+            expect(page.get_by_role("button", name="Claim faucet")).to_have_count(0)
+            for view in views(page):
+                b.show(page, view)
+                page.wait_for_timeout(300)
+                text = body_text(page)
+                found = [w for w in MONEY_WORDS if w in text]
+                if found:
+                    sys.exit(f"with the mode {label}, the {view} view shows {found}")
+        finally:
+            page.unroute("**/v1/markets", handle)
+    page.reload()
+    b.heading(page, "Trading")
+    b.show(page, "Funds")
+    expect(page.locator("header #money")).to_have_text("REAL MONEY")
+
+
+def sent_to(posts):
+    if not posts:
+        sys.exit("no withdrawal request was sent")
+    return json.loads(posts[-1].post_data)["to"]
 
 
 def one_precision_per_asset(t):
@@ -258,12 +314,19 @@ def no_raw_record_names(t):
     recent = page.get_by_role("list", name="Recent activity").get_by_role("listitem")
     expect(recent.first).to_be_visible()
     shown = recent.all_inner_texts()
+    recent_texts = list(shown)
     b.show(page, "History")
     page.wait_for_timeout(500)
     shown += page.get_by_role("list", name="History").get_by_role("listitem").all_inner_texts()
     raw = [line for line in shown if RAW_KIND.search(line)]
     if raw:
         sys.exit(f"activity shows raw record names: {raw[:5]}")
+    history = page.get_by_role("list", name="History").get_by_role("listitem").all_inner_texts()
+    if not any(line.startswith("Balance ") for line in history[:len(recent_texts) + 2]):
+        sys.exit(f"the newest history holds no balance record, so Recent activity proves nothing: {history[:6]}")
+    balances = [line for line in recent_texts if line.startswith("Balance ")]
+    if balances:
+        sys.exit(f"Recent activity lists balance records: {balances[:3]}")
     b.show(page, "Funds")
 
 
@@ -339,6 +402,8 @@ def new_address_step_and_fee(t):
     expect(send).to_be_enabled()
     b.write(page, send)
     expect(region.get_by_text(OFF_LIST, exact=True)).to_be_visible()
+    if sent_to(posts) != FRESH_BC1:
+        sys.exit(f"the request after the last-4 confirmation went to {sent_to(posts)!r}, not the reviewed {FRESH_BC1!r}")
 
 
 def known_address_sends(t):
@@ -350,8 +415,13 @@ def known_address_sends(t):
                               exact=True)).to_be_visible()
     expect(region.get_by_label(NEW_ADDRESS, exact=True)).to_have_count(0)
     region.get_by_label(TICK, exact=True).check()
-    b.write(page, region.get_by_role("button", name="Send withdrawal", exact=True))
+    with page.expect_request(lambda r: r.method == "POST" and r.url.endswith("/v1/withdrawals")) as sent:
+        b.write(page, region.get_by_role("button", name="Send withdrawal", exact=True))
+    if sent_to([sent.value]) != owner:
+        sys.exit(f"the request went to {sent_to([sent.value])!r}, not the reviewed {owner!r}")
     newest = rows(page, "Withdrawals").first
+    expect(cell(newest, "status")).to_have_text("Requested: waiting to be sent")
+    expect(newest.locator("[data-cell=id]")).to_have_text("No transaction yet")
     expect(cell(newest, "amount")).to_have_text("0.00010000 BTC")
     expect(cell(newest, "status")).to_have_text("Requested: waiting to be sent")
     expect(cell(newest, "to")).to_have_text(short(owner))
@@ -433,6 +503,7 @@ CHECKS = [
     ("recent_activity_and_history_show_no_raw_record_names", no_raw_record_names),
     ("no_view_overflows_sideways_at_390_px", nothing_overflows_at_390_px),
     ("a_paused_rail_shows_only_its_pause_line", paused_rail),
+    ("an_unknown_mode_shows_no_money_words_no_faucet_and_no_funds_forms", unknown_mode_fails_closed),
     ("screenshots_show_no_test_words_in_either_theme_or_size", screenshots),
 ]
 

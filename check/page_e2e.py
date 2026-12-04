@@ -18,7 +18,7 @@ FILES = ["-f", str(ROOT / "deploy" / "compose.yaml"), "-f", str(ROOT / "deploy" 
 FUNDS_FILES = [*FILES, "-f", str(ROOT / "check" / "page_e2e.funds.compose.yaml")]
 MAINNET_FILES = [*FILES, "-f", str(ROOT / "check" / "page_e2e.mainnet.compose.yaml")]
 MAINNET_SEAL_INTERVAL_MS = "5000"
-MAINNET_HOURS_BACK = 28
+MAINNET_HOURS_BACK = 29
 MAINNET_BUCKET = "backup"
 FUNDS_LIMIT_SATS = "50000"
 FUNDS_MINIMUM_SATS = "10000"
@@ -222,8 +222,17 @@ def mainnet_journal(funds):
     base = datetime.datetime.now(datetime.UTC).replace(tzinfo=None, microsecond=0) - datetime.timedelta(hours=MAINNET_HOURS_BACK)
     generator.at = lambda minutes, micro=0: (base + datetime.timedelta(minutes=minutes, microseconds=micro)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
     specs = generator.mainnet_specs()
-    specs = specs[:generator.find(specs, "recovery")]
-    lines = [item["line"] for item in generator.mainnet_doc(specs)["journals"][0]["lines"]]
+    specs = specs[:generator.find(specs, "recovery")] + ambiguous_withdrawal(generator)
+    doc = generator.mainnet_doc(specs)
+    checked = Path(funds) / "mainnet-doc.json"
+    private(checked, json.dumps(doc))
+    tests = ROOT / "crates" / "fbx-journal" / "tests"
+    oracle = subprocess.run([sys.executable, "-I", str(ROOT / "check" / "journal_lines.py"), str(tests / "record_lines.json"),
+                             str(tests / "record_lines_format2.json"), str(checked)], capture_output=True, text=True, timeout=600)
+    if oracle.returncode != 0:
+        failing = [line for line in oracle.stdout.splitlines() if line.startswith("FAIL")]
+        fail(f"the mainnet page journal fails the line checker: {failing[:8]} {oracle.stderr[-500:]}")
+    lines = [item["line"] for item in doc["journals"][0]["lines"]]
     last = json.loads(lines[-1])
     if any(json.loads(line)["time"] > datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ") for line in lines):
         fail("the mainnet page journal has a record in the future")
@@ -237,6 +246,31 @@ def mainnet_journal(funds):
     private(funds / "checkpoint.json", json.dumps(head))
     private(funds / "mainnet-lines.json", json.dumps(lines))
     return lines
+
+
+def ambiguous_withdrawal(g):
+    a, seat = g.ADDRESSES, g.SEAT_A
+    deposit = g.identity(10000, 0, "bitcoin", a["deposit A btc"], None, "deposit btc for the ambiguous withdrawal")
+    tx, txid = g.bitcoin_tx([(deposit["txid"], 0)], [(a["W1"], 10000)])
+    request = g.Seq("ambiguous request")
+    return [
+        g.mk("deposit_credited", {"block": g.block("btc ambiguous deposit", 870010), "identity": deposit, "occurrence": 1,
+                                  "origin": [a["W1"]], "rail": "BTC/bitcoin"}, g.at(1690), seat),
+        g.balance(seat, "BTC", 10000, g.at(1690), reserved=10000),
+        g.mk("withdrawal_requested", {"amount": "10000", "client_id": 3, "fee": "0", "rail": "BTC/bitcoin", "to": a["W1"]},
+             g.at(1691), seat, "ambiguous request"),
+        g.balance(seat, "BTC", 0, g.at(1691), held=10000, reserved=10000),
+        g.mk("attempt_authorized", {"amount": "10000", "attempt": 1, "destination": a["W1"], "fence": 3, "id": request,
+                                    "inputs_or_nonce": [{"txid": deposit["txid"], "vout": 0}], "kind": "send"}, g.at(1692), seat),
+        g.mk("withdrawal_prepared", {"attempt": 1, "change": None, "expiry": None, "fence": 3, "id": request, "kind": "send",
+                                     "network_fee": "500", "tx": tx, "txid": txid}, g.at(1692), seat),
+        g.mk("withdrawal_broadcast", {"attempt": 1, "id": request, "reason": None, "result": "broadcast"}, g.at(1693), seat),
+        g.mk("withdrawal_sent", {"attempt": 1, "id": request, "txid": txid}, g.at(1693), seat),
+        g.mk("withdrawal_failed", {"id": request, "network_fee": "0", "occurrence": 1,
+                                   "proof": [{"attempt": 1, "spenders": [{"block": g.block("btc spend not ours", 870011),
+                                                                           "txid": g.label_hex("a spend not ours, for the page")}]}]},
+             g.at(1694), seat),
+    ]
 
 
 def mainnet_page():
