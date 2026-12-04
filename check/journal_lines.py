@@ -788,7 +788,7 @@ ZR_SCHEMAS = {
     "house_address": dict(MAINNET_SCHEMAS["house_address"], index=INDEX),
     "withdrawal_completed": dict(SCHEMAS["withdrawal_completed"], gas=GAS_OR_NULL),
     "withdrawal_paid_twice": dict(SCHEMAS["withdrawal_paid_twice"], gas=GAS_OR_NULL),
-    "withdrawal_failed": dict(SCHEMAS["withdrawal_failed"], proof=lambda v: not proof_problems(v, True)),
+    "withdrawal_failed": dict(SCHEMAS["withdrawal_failed"], proof=lambda v: not proof_problems(v, True) or not proof_problems(v, False)),
     "attempt_resolved": dict(SCHEMAS["attempt_resolved"], gas=is_gas, network_fee=is_decimal),
     "sweep_requested": {"amount": is_decimal, "client_id": lambda v: is_int(v, 0, LIMIT), "rail": is_rail_id, "source": is_address},
     "top_up_requested": {"amount": is_decimal, "client_id": lambda v: is_int(v, 0, LIMIT), "destination": is_address, "rail": is_rail_id, "sweep": ID},
@@ -835,6 +835,7 @@ ZR = {
     "rail": "a house operation's rail is an Ethereum rail of its asset: USDT for a sweep, ETH for a top-up (plan 1zr section 4)",
     "bitcoin_gas": "gas is null on a Bitcoin rail, where the network_fee stays the prepared one (plan 1zr check 6)",
     "faucet": "a rehearsal launch carries no faucet (plan 1zr section 3)",
+    "spender_gas": "a failure proof's spenders carry gas on an Ethereum rail and no gas on a Bitcoin rail (plan 1zr section 4)",
 }
 OPEN = ("requested", "sending", "in_flight")
 
@@ -1663,8 +1664,11 @@ class Replay:
         else:
             checks["withdrawal_failed from sending or in_flight (the state machine)"] = w.state in ("sending", "in_flight")
         spent_ours = set()
+        if gen.zr:
+            checks[ZR["spender_gas"]] = not proof_problems(body["proof"], is_ethereum(w.rail))
         if gen.zr and is_ethereum(w.rail):
-            spent_ours = self.zr_failure(checks, w, body)
+            if checks[ZR["spender_gas"]]:
+                spent_ours = self.zr_failure(checks, w, body)
         else:
             if gen.mainnet:
                 live = self.live_attempts(w)
@@ -1681,7 +1685,8 @@ class Replay:
         checks["a failure's occurrence is one past the withdrawal's last"] = body["occurrence"] == len(w.failures) + 1
         for f in w.live(w.failures):
             f["live"] = False
-        w.failures.append({"occurrence": body["occurrence"], "live": True, "network_fee": int(body["network_fee"]), "spent": spent_ours})
+        booked = {s["txid"] for e in body["proof"] for s in e["spenders"] if s.get("gas") is not None}
+        w.failures.append({"occurrence": body["occurrence"], "live": True, "network_fee": int(body["network_fee"]), "spent": spent_ours, "booked": booked, "started_at": record["seq"], "ended_at": None})
         w.failure_proofs[body["occurrence"]] = body["proof"]
         if not relates:
             w.state = "ambiguous"
@@ -1706,6 +1711,7 @@ class Replay:
         if not live or w.state != "failed":
             return
         live[0]["live"] = False
+        live[0]["ended_at"] = record["seq"]
         w.state = "in_flight"
         if gen.zr:
             self.move_rule = ZR["reopen"]
@@ -1785,8 +1791,11 @@ class Replay:
             houses = [o for o in body["final_unjournaled_out"] if o["id"] in self.withdrawals and self.withdrawals[o["id"]].house]
             checks[ZR["recon"]] = all(fee_coin(self.withdrawals[o["id"]].rail) == asset for o in houses)
             at_cut = lambda e: e["started_at"] <= cut["seq"] and (e["ended_at"] is None or cut["seq"] < e["ended_at"])
+            def failure_booked(w, n):
+                txid = w.attempts.get(n, {}).get("txid")
+                return any(txid in f.get("booked", ()) and at_cut(f) for f in w.failures)
             checks["no out entry names an attempt whose gas a record live at the cut had booked (plan 1zr section 4)"] = not any(
-                any(e["attempt"] == o["attempt"] and at_cut(e) for e in w.completions + w.paid_twice + w.resolutions + w.executions)
+                any(e["attempt"] == o["attempt"] and at_cut(e) for e in w.completions + w.paid_twice + w.resolutions + w.executions) or failure_booked(w, o["attempt"])
                 for o in body["final_unjournaled_out"] for w in [self.withdrawals.get(o["id"])] if w is not None and fee_coin(w.rail) == asset
             )
         elif gen.mainnet:

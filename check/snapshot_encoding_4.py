@@ -585,7 +585,8 @@ def proof(v):
     def spenders(s):
         need(isinstance(s, list) and s, "proof: spenders is empty")
         rising(s, lambda x: x.get("txid") if isinstance(x, dict) else None, "spenders")
-        return array(s, lambda x: cmap(x, [("block", block), ("txid", txid)], "spender"))
+        fields = [("block", block), ("gas", lambda g: null_or(g, gas)), ("txid", txid)] if PILOT_RULES["on"] else [("block", block), ("txid", txid)]
+        return array(s, lambda x: cmap(x, fields, "spender"))
     return array(v, lambda e: cmap(e, [("attempt", attempt_number), ("spenders", spenders)], "proof entry"))
 
 
