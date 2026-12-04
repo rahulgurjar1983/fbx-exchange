@@ -120,6 +120,15 @@
 //! `FBX_WRITER_ROLE`, `FBX_WRITER_PASSWORD_FILE`, `FBX_BUCKET` and `FBX_RETENTION_DAYS`, with
 //! `FBX_S3_PATH_STYLE` and the AWS SDK's own settings as above.
 //!
+//! `fbx-exchange restore check|catch-up [--generation <32 hex>]` compares the journal database
+//! (`FBX_JOURNAL_URL`, as the writer, while no exchange holds the lease) with the archive
+//! (`FBX_BUCKET`, `FBX_S3_PATH_STYLE`) and prints one JSON line: `state` `level`, `behind`
+//! (segments archived after the database's last defined one) or `ahead` (records not yet in a
+//! segment, never acknowledged), the head as `<generation>:<seq>:<hash>` and the keys. `catch-up`
+//! first appends every archived segment past the database's last one, from the archive alone
+//! with `--generation` on an empty journal (plan 1zp section 3.7); it never deletes a row. Exit 0
+//! level, 3 behind, 4 ahead, 2 refused.
+//!
 //! `fbx-exchange key create --account new|<32 hex> --scope trade|read [--range <CIDR>]...` makes
 //! an active API key and prints one JSON line, `{"account","id","scope","secret"}`, with the
 //! secret shown this once; `new` draws a random account and no `--range` means any address.
@@ -175,6 +184,10 @@ const CHECK_FEED_NOT_USABLE: u8 = 2;
 const CHECK_FEED_NO_QUOTE: u8 = 3;
 const CHECK_RECORDS_SETUP: u8 = 2;
 const LAUNCH_TERMS_REFUSED: u8 = 2;
+const RESTORE_REFUSED: u8 = 2;
+const RESTORE_BEHIND: u8 = 3;
+const RESTORE_AHEAD: u8 = 4;
+const RESTORE_USAGE: &str = "usage: fbx-exchange restore check [--generation <32 hex>] | fbx-exchange restore catch-up [--generation <32 hex>]";
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -186,8 +199,9 @@ async fn main() -> ExitCode {
         ["check-feed"] => check_feed().await,
         ["key", rest @ ..] => key(rest).await.map(|()| ExitCode::SUCCESS),
         ["check-records", rest @ ..] => check_records(rest).await,
+        ["restore", rest @ ..] => restore(rest).await,
         _ => Err(
-            "usage: fbx-exchange [install | check-feed | key create | key revoke | check-records [<generation>:<seq> ...]]"
+            "usage: fbx-exchange [install | check-feed | key create | key revoke | check-records [<generation>:<seq> ...] | restore check|catch-up [--generation <32 hex>]]"
                 .to_owned(),
         ),
     };
@@ -755,6 +769,85 @@ async fn check_records(args: &[&str]) -> Result<ExitCode, String> {
             ExitCode::FAILURE
         },
     )
+}
+
+fn restore_args(args: &[&str]) -> Result<(bool, Option<fbx_journal::Generation>), String> {
+    let (catch_up, rest) = match args {
+        ["check", rest @ ..] => (false, rest),
+        ["catch-up", rest @ ..] => (true, rest),
+        _ => return Err(RESTORE_USAGE.to_owned()),
+    };
+    let generation = match rest {
+        [] => None,
+        ["--generation", hex] => Some(fbx_journal::Generation::new(u128::from_be_bytes(
+            lower_hex_16("--generation", hex).map_err(|e| format!("{e}; {RESTORE_USAGE}"))?,
+        ))),
+        _ => return Err(RESTORE_USAGE.to_owned()),
+    };
+    Ok((catch_up, generation))
+}
+
+async fn restore(args: &[&str]) -> Result<ExitCode, String> {
+    let refused = |e: String| {
+        eprintln!("fbx-exchange: {e}");
+        Ok(ExitCode::from(RESTORE_REFUSED))
+    };
+    let (catch_up, generation) = match restore_args(args) {
+        Ok(parsed) => parsed,
+        Err(e) => return refused(e),
+    };
+    let (url, bucket, path_style) = match (
+        required("FBX_JOURNAL_URL"),
+        required("FBX_BUCKET"),
+        flag("FBX_S3_PATH_STYLE"),
+    ) {
+        (Ok(url), Ok(bucket), Ok(path_style)) => (url, bucket, path_style),
+        (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => return refused(e),
+    };
+    let store = SegmentStore::new(s3_client(path_style, INSTALL_LEASE).await, &bucket)
+        .with_body_limit(bucket_attempt(INSTALL_LEASE));
+    let mut db = match JournalDb::connect(&url, "fbx-exchange-restore", INSTALL_LEASE).await {
+        Ok(db) => db,
+        Err(e) => return refused(format!("FBX_JOURNAL_URL: {e}; stop the exchange first")),
+    };
+    let added = if catch_up {
+        match fbx_io::restore::catch_up(&mut db, &store, generation).await {
+            Ok(added) => added,
+            Err(e) => return refused(format!("catch-up stopped: {e}")),
+        }
+    } else {
+        Vec::new()
+    };
+    let compared = match fbx_io::restore::compare(&db, &store, generation).await {
+        Ok(c) => c,
+        Err(e) => return refused(format!("compare: {e}")),
+    };
+    let tail = db.tail().await.map_err(|e| e.to_string())?;
+    let defined_through = db.last_defined().await.map_err(|e| e.to_string())?;
+    db.release().await.map_err(|e| e.to_string())?;
+    let state = if !compared.archived_after.is_empty() {
+        "behind"
+    } else if tail.is_some_and(|t| t.position.seq() > defined_through) {
+        "ahead"
+    } else {
+        "level"
+    };
+    println!(
+        "{}",
+        serde_json::json!({
+            "state": state,
+            "added": added.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            "last_defined": compared.last_defined.map(|k| k.to_string()),
+            "defined_through": defined_through,
+            "archived_after": compared.archived_after.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            "head": tail.map(|t| format!("{:032x}:{}:{}", t.position.generation().get(), t.position.seq(), t.hash)),
+        })
+    );
+    Ok(match state {
+        "behind" => ExitCode::from(RESTORE_BEHIND),
+        "ahead" => ExitCode::from(RESTORE_AHEAD),
+        _ => ExitCode::SUCCESS,
+    })
 }
 
 enum KeyCommand {
