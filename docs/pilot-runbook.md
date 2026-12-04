@@ -671,7 +671,7 @@ the reason and the script's answer in its `begin` line.
    line `PASS`, both exit 0.
 2. **Read the plan.** `deploy/aws/pilot-tf.sh plan`. Gate: it adds the spec 1x resources, changes
    the exchange's instance profile, and destroys nothing.
-3. **W1.** `deploy/aws/pilot-rollout.sh <id> W1 <commit>`. Gate: `PASS W1: four digests`.
+3. **W1.** `deploy/aws/pilot-rollout.sh <id> W1 <commit>`. Gate: `PASS W1: five digests`.
 4. **W2.** `deploy/aws/pilot-rollout.sh <id> W2` applies the saved plan. Gate: `PASS W2: the plan
    is empty after the apply`.
 5. **W3.** `deploy/aws/pilot-rollout.sh <id> W3`. Gate: `PASS W3: the parent zone delegates
@@ -685,10 +685,10 @@ the reason and the script's answer in its `begin` line.
    `~/.config/fbx/pilot-ses-smtp.yml` holds a key another rollout made: rotate or remove it first.
    It also stops, saying `ownership unclear`, if an earlier W6 died while making a key and IAM
    now holds a key nobody journaled: find out whose it is before you delete it.
-9. **W7.** `deploy/aws/pilot-rollout.sh <id> W7`. Gate: twelve `PASS` lines (4.7 three
+9. **W7.** `deploy/aws/pilot-rollout.sh <id> W7`. Gate: thirteen `PASS` lines (4.7 three
    `explicitDeny`; 4.9 four `allowed`, `s3:PutObject` and `s3:PutObjectRetention` for each writer role
-   on its own bucket; 4.8 four `allowed` and one `implicitDeny`), then `PASS W7`. `check/pilot_deploy.sh`
-   counts the twelve against `deploy/aws/pilot-iam-check.sh`.
+   on its own bucket; 4.8 five `allowed` and one `implicitDeny`), then `PASS W7`. `check/pilot_deploy.sh`
+   counts the thirteen against `deploy/aws/pilot-iam-check.sh`.
 10. **W8 and W9.** Start spike 3's memory log on the host, then
     `deploy/aws/pilot-rollout.sh <id> W8 <commit>`. Gate: `PASS W8: https://pilot.fbatchex.com/
     answers 200 with a verified certificate`. Then `FBX_PILOT_DOMAIN=pilot.fbatchex.com
@@ -810,9 +810,19 @@ Record the time you decided (`T_d`, UTC) and the disaster in the evidence file
 
 ### The steps
 
-**R1. Fence the old host (stop line).** It must never write to the bucket again.
+Where things come from: commands marked *operator* run on the operator's machine with
+`export AWS_PROFILE=fbx-pilot` (the pilot account, as in "Prerequisites"), from a clean checkout
+of the deployed commit; commands marked *new host* run there over SSH as `admin` with `sudo`, in
+`/opt/fbx/deploy`, where the play installs every script named below. On the new host AWS calls
+use its instance role (fresh credentials, issued after R1's fence), the records and database
+backup buckets come from `/opt/fbx/host.env` (`FBX_RECORDS_BUCKET`, `FBX_DATABASE_BACKUP_BUCKET`),
+and images are the digests in `host.env` (`FBX_EXCHANGE_IMAGE`, `FBX_POSTGRES_IMAGE`), pulled
+from the pilot's ECR by the host's credential helper.
+
+**R1 (operator). Fence the old host (stop line).** It must never write to the bucket again.
 
 ```bash
+export AWS_PROFILE=fbx-pilot
 aws ec2 stop-instances --region us-east-1 --instance-ids <old instance>
 aws ec2 describe-iam-instance-profile-associations --region us-east-1 --filters Name=instance-id,Values=<old instance> --query 'IamInstanceProfileAssociations[].AssociationId' --output text
 aws ec2 disassociate-iam-instance-profile --region us-east-1 --association-id <id>
@@ -832,27 +842,44 @@ statement also refuses fresh credentials the old instance might still obtain (D3
 be stopped). Never remove `recovery-fence` while the old instance exists. (Rig equivalent: the
 records MinIO user's secret is rotated.)
 
-**R2. Read the archive's head, after the fence.** On the operator's machine or the new host:
+**R2 (new host, after R3's play). Read the archive's head, after the fence.**
 
 ```bash
-docker run --rm -e AWS_REGION=us-east-1 -e FBX_BUCKET=<records bucket> <exchange image> check-records
+cd /opt/fbx/deploy && set -a && . /opt/fbx/host.env && set +a
+sudo docker run --rm -e AWS_REGION="$FBX_PRIMARY_REGION" -e FBX_BUCKET="$FBX_RECORDS_BUCKET" "$FBX_EXCHANGE_IMAGE" check-records
 ```
 
 Expected: `stop: end`, no `not on the chain` line, exit 0; write down `end: <gen>:<seq> <hash>`
 as `H_archive`. **Stop on a gap, a mismatch or several launch segments.**
 
-**R3. A new host, stack stopped.** Apply Terraform for the new host and run
-`deploy/aws/pilot-play.sh <deployed commit>` with the unit disabled, so nothing starts; the play
-writes the stack files and makes a fresh secrets directory. Then move that directory aside:
-`sudo mv /opt/fbx/state/secrets /opt/fbx/state/secrets.fresh`. Expected: `docker volume ls`
-shows no `fbx_postgres`. **Stop if it exists.**
-
-**R4. Unseal the host secrets.** On the new host, with the owner's age identity file brought by
-the owner (it is never kept on a host):
+**R3 (operator, then new host). A new host, stack stopped.** Apply Terraform for the new host
+(`deploy/aws/pilot-tf.sh plan` and `apply`, as in "Apply"), then run the play with the stack and
+its backup timers left stopped and disabled:
 
 ```bash
-aws s3api list-objects-v2 --bucket fbx-pilot-database-backup-688090942172-us-west-2-an --prefix "secrets/<old host name>-" --query 'sort_by(Contents,&LastModified)[-1].Key' --output text
-sudo -u fbx deploy/recovery/unseal-secrets.sh fbx-pilot-database-backup-688090942172-us-west-2-an <that key> <identity file> /opt/fbx/state/secrets
+FBX_PILOT_DOMAIN=pilot.fbatchex.com FBX_PILOT_PHASE=certification deploy/aws/pilot-play.sh <deployed commit> stack_running=false
+```
+
+The play writes the stack files, the recovery scripts these steps run and a fresh
+secrets directory. On the new host, move that directory aside and check:
+
+```bash
+sudo mv /opt/fbx/state/secrets /opt/fbx/state/secrets.fresh
+systemctl is-enabled fbx-pilot; sudo docker volume ls -q --filter name=fbx_postgres
+```
+
+Expected: `disabled`, and no `fbx_postgres`. **Stop if the unit is enabled or the volume exists.**
+Then run R2.
+
+**R4 (operator, then new host). Unseal the host secrets.** The operator names the old host's
+newest seal (first command); on the new host, with the owner's age identity file brought by the
+owner (it is never kept on a host), unseal it (second):
+
+```bash
+aws s3api list-objects-v2 --region us-west-2 --bucket fbx-pilot-database-backup-688090942172-us-west-2-an --prefix "secrets/<old host name>-" --query 'sort_by(Contents,&LastModified)[-1].Key' --output text
+cd /opt/fbx/deploy && set -a && . /opt/fbx/host.env && set +a
+sudo env AWS_REGION="$FBX_DATABASE_BACKUP_REGION" FBX_POSTGRES_IMAGE="$FBX_POSTGRES_IMAGE" /opt/fbx/deploy/recovery/unseal-secrets.sh "$FBX_DATABASE_BACKUP_BUCKET" <that key> <identity file> /opt/fbx/state/secrets
+sudo chown -R fbx:fbx /opt/fbx/state/secrets
 ```
 
 Name the old host's newest sealed file, never `newest` across hosts: after a key rotation or an
@@ -862,12 +889,12 @@ Expected: `unsealed secrets/<host>-<time>.tar.age into /opt/fbx/state/secrets: <
 `master_key`, `kratos.env`, `pgbackrest.env` among them. Then shred the identity file copy.
 **Stop if no sealed file is found.**
 
-**R5. Restore the database cluster.** Journal, key store and Kratos come back at one point:
+**R5 (new host). Restore the database cluster.** Journal, key store and Kratos come back at one point:
 
 ```bash
-export FBX_COMPOSE="-p fbx -f compose.yaml -f compose.identity.yaml -f compose.invites.yaml -f compose.cert.yaml -f compose.pilot.yaml -f compose.pilot-identity.yaml -f compose.backup.yaml"
+export FBX_COMPOSE="-p fbx -f compose.yaml -f compose.identity.yaml -f compose.invites.yaml -f compose.cert.yaml -f compose.pilot.yaml -f compose.pilot-identity.yaml -f compose.backup.yaml -f compose.pilot-backup.yaml"
 cd /opt/fbx/deploy && set -a && . /opt/fbx/host.env && set +a
-deploy/recovery/restore-database.sh newest
+sudo -E /opt/fbx/deploy/recovery/restore-database.sh newest
 ```
 
 Expected: pgBackRest's `restore command end: completed successfully` and `restored into
@@ -875,15 +902,15 @@ fbx_postgres in <n> s`. For a point in time instead of the newest WAL, pass
 `'YYYY-MM-DD HH:MM:SS+00'`; if the repository was tampered with, add the repository time from
 before the tampering as the second argument (`--repo-target-time`). **Stop on any error.**
 
-**R6. Start PostgreSQL alone and wait for it to finish recovery.**
+**R6 (new host). Start PostgreSQL alone and wait for it to finish recovery.**
 
 ```bash
-docker compose $FBX_COMPOSE up -d --wait postgres
-docker compose $FBX_COMPOSE exec -T postgres psql -X -At -U postgres -c 'SELECT pg_is_in_recovery()'
+sudo -E docker compose $FBX_COMPOSE up -d --wait postgres
+sudo -E docker compose $FBX_COMPOSE exec -T postgres psql -X -At -U postgres -c 'SELECT pg_is_in_recovery()'
 ```
 
 ```bash
-docker compose $FBX_COMPOSE exec -T postgres psql -X -At -U postgres -d journal -c 'SELECT max(seq) FROM journal'
+sudo -E docker compose $FBX_COMPOSE exec -T postgres psql -X -At -U postgres -d journal -c 'SELECT max(seq) FROM journal'
 ```
 
 Expected: `f`, then a sequence number close to `H_archive`'s. **Stop if it stays `t` for 10
@@ -891,12 +918,12 @@ minutes, or if the second command fails (`database "journal" does not exist`): R
 nothing and PostgreSQL made a new, empty cluster.** (Rehearsal attempt 3: a broken R5 exited 0
 and R6 alone did not show it.)
 
-**R7. Bring the journal level with the archive.**
+**R7 (new host). Bring the journal level with the archive.**
 
 ```bash
-docker compose $FBX_COMPOSE up --wait databases install
-docker compose $FBX_COMPOSE run --rm --no-deps exchange restore check
-docker compose $FBX_COMPOSE run --rm --no-deps exchange restore catch-up
+sudo -E docker compose $FBX_COMPOSE run --rm install
+sudo -E docker compose $FBX_COMPOSE run --rm --no-deps exchange restore check
+sudo -E docker compose $FBX_COMPOSE run --rm --no-deps exchange restore catch-up
 ```
 
 Expected: `check` exits 3 (`"state":"behind"`, the archived segments after the restored
@@ -913,7 +940,7 @@ archive, so skipping this step cannot fork the archive.
    identity is a Kratos identity; each owner's balances at the head are listed:
 
    ```bash
-   deploy/recovery/prove-accounts.sh
+   sudo -E /opt/fbx/deploy/recovery/prove-accounts.sh
    ```
 
    Expected: one `account <id> identity <uuid> kratos yes balances BTC=<available>/<reserved>
@@ -928,23 +955,24 @@ archive, so skipping this step cannot fork the archive.
 
 **Stop on any difference.**
 
-**R9. Start the stack.** `sudo systemctl enable --now fbx-pilot`. Expected: the exchange logs
+**R9 (new host). Start the stack.** `sudo systemctl enable --now fbx-pilot`. Expected: the exchange logs
 `archive walk: <n> checked`, and `https://pilot.fbatchex.com/v1/markets` answers 200. Never set
 `FBX_LAUNCH_BESIDE` here: it is for a deliberate new journal after a certification wipe only.
 Then: a known tester signs in with password and TOTP; one of their API keys reads
 `/v1/balance`; a revoked key answers 401; their resting orders are listed; one new order is
 accepted and `restore check` (stack stopped, or from a second host) shows it archived.
 
-**R10. Backups again.** `deploy/database-backup.sh full` on the new host (a new timeline in the
-same repository), then `deploy/recovery/seal-secrets.sh /opt/fbx/state/secrets
-/opt/fbx/recovery-recipients <database backup bucket>`. Expected: `completed successfully` and
-`sealed s3://...`.
+**R10 (new host). Backups again.** `sudo /opt/fbx/deploy/database-backup.sh full` (a new
+timeline in the same repository), then `sudo systemctl start fbx-seal-secrets.service` and
+`sudo journalctl -u fbx-seal-secrets.service -n 3`, and re-run the play without
+`stack_running=false` so the unit and the timers are enabled. Expected: `completed
+successfully`, `sealed s3://...`, and `systemctl list-timers 'fbx-*'` lists the four timers.
 
 **R11. Two approvals, then reopen.** The operator and the witness each sign the evidence file:
 
 ```bash
 ssh-keygen -Y sign -f <own key> -n fbx-recovery recovery-<date>.txt
-ssh-keygen -Y verify -f deploy/recovery/allowed_signers -I <signer> -n fbx-recovery -s recovery-<date>.txt.sig < recovery-<date>.txt
+ssh-keygen -Y verify -f ~/.config/fbx/recovery-allowed-signers -I <signer> -n fbx-recovery -s recovery-<date>.txt.sig < recovery-<date>.txt
 ```
 
 Two different listed keys must verify. **Today both keys would be the owner's**: a known
@@ -973,9 +1001,8 @@ terminated.
   last verified contiguous segment, acknowledged orders included: normally seconds, 99.9% within
   15 minutes under Replication Time Control, unbounded during a replication outage.
   `restore new-generation` and its two signed approvals are not built.
-- Nothing on the pilot host runs the database backups, the freshness metric or the sealing yet
-  (issue #325).
-- The `fbx-postgres` image is not in the pilot's registry or rollout (issue #326).
+- The backup timers, the freshness metric, the sealing and the `fbx-postgres` image are built
+  (issues #325 and #326) but not yet applied to the pilot: the operator applies them (below).
 
 ### Operator changes still to apply (not done here)
 

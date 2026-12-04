@@ -1,0 +1,6 @@
+services:
+  postgres:
+    image: ${FBX_POSTGRES_IMAGE:?FBX_POSTGRES_IMAGE must name the postgres image by digest}
+    build: !reset null
+    environment:
+      PGBACKREST_REPO1_S3_KEY_TYPE: auto

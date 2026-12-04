@@ -54,7 +54,7 @@ for pair in "fbx-pilot-cert-writer $test_bucket $cert_days" "fbx-pilot-writer $p
       "ContextKeyName=aws:SecureTransport,ContextKeyValues=true,ContextKeyType=boolean"
   done
 done
-for repository in fbx-exchange fbx-minio fbx-chrony fbx-front; do
+for repository in fbx-exchange fbx-minio fbx-chrony fbx-front fbx-postgres; do
   decide 4.8 certification_role_pulls_only_the_pilot_repositories fbx-pilot-cert-writer ecr:BatchGetImage "arn:aws:ecr:$region:$pilot_account:repository/$repository" allowed
 done
 decide 4.8 certification_role_pulls_only_the_pilot_repositories fbx-pilot-cert-writer ecr:BatchGetImage "arn:aws:ecr:$region:$pilot_account:repository/fbx-other" implicitDeny

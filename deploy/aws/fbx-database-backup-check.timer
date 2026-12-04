@@ -1,0 +1,10 @@
+[Unit]
+Description=The fbx pilot's database backup freshness metric, every 5 minutes
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=5min
+Unit=fbx-database-backup-check.service
+
+[Install]
+WantedBy=timers.target

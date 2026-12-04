@@ -12,7 +12,7 @@ pilot_account=688090942172
 default_account=361248982964
 parent_zone=Z10157617EFPV9KWVD16
 domain=pilot.fbatchex.com
-repos=(fbx-exchange fbx-minio fbx-chrony fbx-front)
+repos=(fbx-exchange fbx-minio fbx-chrony fbx-front fbx-postgres)
 test_bucket=fbx-pilot-test-records-688090942172-us-east-1-an
 mail_bucket=fbx-pilot-mail-688090942172-us-east-1-an
 rule_set=fbx-pilot
@@ -93,7 +93,7 @@ w1() {
     digest="$(aws ecr describe-images --region us-east-1 --repository-name "$repo" --image-ids "imageTag=$commit" --query 'imageDetails[0].imageDigest' --output text)"
     [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || refuse "$repo has no image $commit"
   done
-  pass "four digests for $commit"
+  pass "five digests for $commit"
 }
 w2() {
   local rc=0 test_held mail_held prior name
@@ -188,7 +188,7 @@ w6() {
 }
 w7() {
   bash "$here/pilot-iam-check.sh"
-  pass "every cross write is denied and only the four repositories pull"
+  pass "every cross write is denied and only the five repositories pull"
 }
 host_state() {
   on_host sudo -n sh -s <<'HOST'

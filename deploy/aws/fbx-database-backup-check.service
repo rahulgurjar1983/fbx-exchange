@@ -1,0 +1,9 @@
+[Unit]
+Description=The fbx pilot's database backup freshness metric
+Requires=docker.service
+After=docker.service fbx-pilot.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=/opt/fbx/host.env
+ExecStart=/opt/fbx/deploy/database-backup-metrics.sh

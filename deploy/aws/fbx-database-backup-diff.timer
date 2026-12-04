@@ -1,0 +1,10 @@
+[Unit]
+Description=The fbx pilot's daily differential database backup
+
+[Timer]
+OnCalendar=Mon..Sat *-*-* 03:00:00 UTC
+Persistent=true
+Unit=fbx-database-backup@diff.service
+
+[Install]
+WantedBy=timers.target
