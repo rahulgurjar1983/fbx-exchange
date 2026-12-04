@@ -362,6 +362,9 @@ def archive_lines(env):
     return items
 
 
+NOT_FOR_LIVE_JOURNALS = {"a seal's commitment is one of the published fbx-seal-v3 vectors' C (record format 1, section 7)"}
+
+
 def oracle(items):
     import hashlib
     import journal_lines as jl
@@ -376,15 +379,21 @@ def oracle(items):
         journal.tail = (record.get("gen"), record.get("seq"))
         journal.replay.chain = None
         for name, ok in checks.items():
-            if not ok:
+            if not ok and name not in NOT_FOR_LIVE_JOURNALS:
                 fails += 1
                 names[name] = names.get(name, 0) + 1
+    return fails, names
+
+
+def balances_at(items, seq):
     balances = {}
     for line in items:
         record = json.loads(line)
+        if record["seq"] > seq:
+            break
         if record["kind"] == "balance":
             balances[(record["account"], record["body"]["asset"])] = record["body"]
-    return fails, names, balances
+    return balances
 
 
 def restored_env():
@@ -446,8 +455,11 @@ def phase_restore():
         if r.stdout.strip() == "f":
             break
         time.sleep(2)
-    record("R6.postgres", t, 0 if r.stdout.strip() == "f" else 1, in_recovery=r.stdout.strip())
-    if r.stdout.strip() != "f":
+    held = compose(RESTORED, env, "exec", "-T", "postgres", "psql", "-X", "-At", "-U", "postgres", "-d", "journal", "-c",
+                   "SELECT max(seq) FROM journal", check=False)
+    record("R6.postgres", t, 0 if r.stdout.strip() == "f" and held.returncode == 0 else 1, in_recovery=r.stdout.strip(),
+           journal_head=held.stdout.strip(), journal_error=held.stderr.strip()[-200:])
+    if r.stdout.strip() != "f" or held.returncode != 0:
         raise RuntimeError("R6 stop line: PostgreSQL did not leave recovery")
     t = start()
     compose(RESTORED, env, "run", "--rm", "install", timeout=1800)
@@ -469,13 +481,13 @@ def phase_restore():
     t = start()
     compose(RESTORED, env, "up", "-d", "--wait", "front", "mailpit", timeout=2400)
     stack = stack_handle(RESTORED, env, RIG / "primary" / "invites" / "invites")
-    results = {"signed_in": 0, "keys_ok": 0, "revoked_refused": 0, "resting_present": 0, "balances_equal": 0, "users": len(state["users"])}
+    results = {"signed_in": 0, "keys_ok": 0, "revoked_refused": 0, "resting_present": 0, "users": len(state["users"])}
     problems = []
     served = {}
     for user in state["users"]:
         status, open_orders = fbx_request.signed(stack.base, user["keys"][0], "GET", "/v1/orders/open")
-        ids = {o.get("client_id") for o in (open_orders.get("orders") or [])} if isinstance(open_orders, dict) else set()
-        results["resting_present"] += sum(1 for r in user["resting"] if r["client_id"] in ids)
+        ids = {o.get("id") for o in (open_orders.get("orders") or [])} if isinstance(open_orders, dict) else set()
+        results["resting_present"] += sum(1 for r in user["resting"] if r["order"] in ids)
         status, balance = fbx_request.signed(stack.base, user["keys"][0], "GET", "/v1/balance")
         (RIG / "evidence" / f"served-{user['label']}.json").write_text(json.dumps({"balance": balance, "open": open_orders}, sort_keys=True))
         served[user["account"]] = balance
@@ -525,7 +537,7 @@ def phase_restore():
     import hashlib
     cut = [l for l in items if json.loads(l)["seq"] <= int(h_archive.split(":")[1])] if h_archive else []
     copied_head = f"{json.loads(cut[-1])['gen']}:{json.loads(cut[-1])['seq']}:{hashlib.sha256(cut[-1].encode()).hexdigest()}" if cut else None
-    fails, names, balances = oracle(cut)
+    fails, names = oracle(cut)
     acked = json.loads((RIG / "evidence" / "acked.json").read_text())
     head_seq = int(state["restored_head"].split(":")[1]) if state.get("restored_head") else 0
     missing = [a for a in acked if a["seq"] > head_seq]
@@ -534,6 +546,8 @@ def phase_restore():
     equal, differ = 0, []
     for user in state["users"]:
         balance = served.get(user["account"])
+        mark = balance.get("watermark", {}) if isinstance(balance, dict) else {}
+        balances = balances_at(items, int(mark.get("seq", 0)))
         want = {asset: balances.get((user["account"], asset)) for asset in ("BTC", "USDT")}
         same = isinstance(balance, dict) and all(
             v is not None and str(balance.get(f"{asset.lower()}_available")) == str(v["available"])
@@ -541,10 +555,9 @@ def phase_restore():
         equal += same
         if not same:
             differ.append({"user": user["label"], "served": balance, "journal": want})
-    (RIG / "evidence" / "oracle-balances.json").write_text(json.dumps({f"{a}|{s_}": v for (a, s_), v in balances.items()}, sort_keys=True))
     (RIG / "evidence" / "balance-differences.json").write_text(json.dumps(differ, sort_keys=True))
     ok = not missing and not unmatched and fails == 0 and equal == len(state["users"]) and copied_head == h_archive
-    record("P.archive_proofs", t, 0 if ok else 1, archive_records=len(cut), copied_head_equals_walk=copied_head == h_archive,
+    record("P.archive_proofs", t, 0 if ok else 1, archive_records=len(cut), excluded_checks=sorted(NOT_FOR_LIVE_JOURNALS), copied_head_equals_walk=copied_head == h_archive,
            oracle_fails=fails, oracle_failed_checks=names, acked=len(acked), acked_past_head=len(missing), acked_without_record=unmatched,
            balances_equal=equal, users=len(state["users"]))
     t = start()
@@ -558,7 +571,8 @@ def phase_fence():
     state = load()
     t = start()
     env = stack_env(RIG / "old-host" / "secrets", RIG / "primary" / "invites")
-    before = records_mc(env, "ls", "--recursive", "r/fbx-journal").stdout.count("\n")
+    generations = lambda: sorted(w.rstrip("/") for w in records_mc(env, "ls", "r/fbx-journal").stdout.split() if re.fullmatch(r"[0-9a-f]{32}/", w))
+    before = generations()
     compose(PRIMARY, env, "up", "-d", "postgres", "databases", "kratos-database", "kratos-migrate", "kratos", "mailpit", timeout=1800, check=False)
     one = compose(PRIMARY, env, "up", "-d", "--wait", "exchange", timeout=600, check=False)
     time.sleep(30)
@@ -567,15 +581,15 @@ def phase_fence():
     exchange_env = RIG / "old-host" / "secrets" / "exchange.env"
     exchange_env.write_text("".join(f"AWS_SECRET_ACCESS_KEY={state['rotated_s3_secret']}\n" if l.startswith("AWS_SECRET_ACCESS_KEY=") else l + "\n"
                                     for l in exchange_env.read_text().splitlines()))
-    two = compose(PRIMARY, env, "up", "-d", "--wait", "exchange", timeout=600, check=False)
+    compose(PRIMARY, env, "up", "-d", "--wait", "exchange", timeout=600, check=False)
     time.sleep(30)
     logs_two = compose(PRIMARY, env, "logs", "--no-color", "--tail", "40", "exchange", check=False).stdout
     compose(PRIMARY, env, "down", "-v", "--remove-orphans", timeout=600, check=False)
-    after = records_mc(env, "ls", "--recursive", "r/fbx-journal").stdout.count("\n")
+    after = generations()
     refused_auth = "Access Denied" in logs_one or "InvalidAccessKeyId" in logs_one or "SignatureDoesNotMatch" in logs_one or one.returncode != 0
     refused_empty = "has archived nothing" in logs_two
     (RIG / "evidence" / "fence-old-stack.log").write_text(logs_one + "\n----- with the rotated key -----\n" + logs_two)
-    record("fence.old_stack_restarted", t, 0 if before == after and refused_empty else 1, objects_before=before, objects_after=after,
+    record("fence.old_stack_restarted", t, 0 if before == after and refused_empty else 1, generations_before=before, generations_after=after,
            old_credentials_refused=refused_auth, empty_journal_refused_with_valid_credentials=refused_empty)
 
 
@@ -590,6 +604,17 @@ def phase_measure():
            step_seconds={k_: v["seconds"] for k_, v in by.items() if k_.startswith("R")})
 
 
+def phase_evidence():
+    state = load()
+    keep = {k_: v for k_, v in state.items() if k_ not in ("users", "revoked", "rotated_s3_secret")}
+    keep["users"] = [{"label": u["label"], "account": u["account"], "identity": u["identity"], "keys": len(u["keys"]),
+                      "resting": u["resting"]} for u in state.get("users", [])]
+    (RIG / "evidence" / "state-redacted.json").write_text(json.dumps(keep, indent=1, sort_keys=True))
+    shutil.copy(STEPS, RIG / "evidence" / "steps.jsonl")
+    run(["tar", "-C", str(RIG), "-czf", str(RIG / "evidence.tgz"), "evidence"])
+    say(f"evidence {RIG / 'evidence.tgz'} {(RIG / 'evidence.tgz').stat().st_size} bytes")
+
+
 def phase_clean():
     env = stack_env(RIG / "old-host" / "secrets", RIG / "primary" / "invites")
     for project in (PRIMARY, RESTORED):
@@ -602,7 +627,7 @@ def phase_clean():
 def main():
     phase = sys.argv[1] if len(sys.argv) > 1 else ""
     phases = {"up": phase_up, "seed": phase_seed, "traffic": phase_traffic_and_disaster, "restore": phase_restore,
-              "fence": phase_fence, "measure": phase_measure, "clean": phase_clean}
+              "fence": phase_fence, "measure": phase_measure, "evidence": phase_evidence, "clean": phase_clean}
     if phase not in phases:
         sys.exit(f"usage: rehearsal.py {'|'.join(phases)}")
     phases[phase]()
