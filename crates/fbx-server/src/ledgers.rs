@@ -6516,22 +6516,63 @@ mod tests {
     }
 
     #[test]
-    fn failure_proofs_name_every_live_send_and_bump_but_the_writer_cannot_check_the_spenders() {
-        let l = live_send_and_bump();
+    fn failure_proofs_name_every_live_send_and_bump_and_a_spender_the_writer_cannot_relate_is_ambiguous()
+     {
+        let mut l = live_send_and_bump();
         l.fail_check(1, &[], 0)
             .expect_err("a proof that omits both live attempts");
         l.fail_check(1, &proof(&[(1, [2; 32])]), 0)
             .expect_err("a proof that omits the bump");
-        l.fail_check(1, &proof(&[(1, [2; 32]), (2, [2; 32])]), 0)
-            .expect("a proof whose spenders the writer cannot relate to the attempts");
-        l.fail_check(1, &proof(&[(1, [3; 32]), (2, [4; 32])]), 24)
-            .expect("the sum of both prepared network fees");
+        let ambiguous = |l: &Ledgers, p: &[ProofAttempt], fee: u128, what: &str| {
+            let (_, releases) = l.fail_check(1, p, fee).expect(what);
+            assert!(!releases, "{what}: the hold stays");
+        };
+        ambiguous(
+            &l,
+            &proof(&[(1, [2; 32]), (2, [2; 32])]),
+            0,
+            "a proof whose spenders the writer cannot relate to the attempts",
+        );
+        ambiguous(
+            &l,
+            &proof(&[(1, [3; 32]), (2, [4; 32])]),
+            24,
+            "a proof naming the send and the bump as their own spenders: a payment",
+        );
         l.fail_check(1, &proof(&[(1, [3; 32]), (2, [4; 32])]), 11)
             .expect_err("a network fee below the sum");
-        l.fail_check(1, &proof(&[(1, [2; 32]), (2, [4; 32])]), 13)
-            .expect("only the bump's fee among the spenders");
+        ambiguous(
+            &l,
+            &proof(&[(1, [2; 32]), (2, [4; 32])]),
+            13,
+            "only the bump's fee among the spenders",
+        );
         l.fail_check(1, &proof(&[(1, [2; 32]), (2, [4; 32])]), 24)
             .expect_err("a network fee for an attempt whose transaction is not among the spenders");
+        authorize(
+            &mut l,
+            1,
+            3,
+            1,
+            "cancel",
+            fbx_journal::InputsOrNonce::Nonce(7),
+        )
+        .expect("a cancel at the nonce");
+        l.prepared(
+            &withdrawal_prepared(1, 3, AttemptKind::Cancel, [5; 32], 7),
+            Position::new(Generation::new(0), 34),
+        )
+        .expect("prepared cancel");
+        let (_, releases) = l
+            .fail_check(1, &proof(&[(1, [5; 32]), (2, [5; 32])]), 7)
+            .expect("both attempts dead by our own cancel at their nonce");
+        assert!(releases, "a proof that relates releases the hold");
+        ambiguous(
+            &l,
+            &proof(&[(1, [5; 32]), (2, [4; 32])]),
+            20,
+            "the bump named as its own spender beside the cancel",
+        );
     }
 
     #[test]
