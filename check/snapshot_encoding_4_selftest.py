@@ -501,6 +501,36 @@ def decode_snapshot(data):
     return state
 
 
+def pilot_rules_tests(out):
+    state = json.loads((HERE / "snapshot_encoding_4_pilot_eth_state.json").read_text())
+    r = run(state, out)
+    if r.returncode != 0 or out.read_text() != (HERE / "snapshot_encoding_4_pilot_eth.hex").read_text():
+        return [f"pilot-rules fixture does not encode to snapshot_encoding_4_pilot_eth.hex: {r.stdout.strip()}"]
+    failures = []
+    def house(s):
+        return s["pilot"]["house_operations"]
+    plants = {
+        "the pilot map with three of plan 1zr's four keys": (lambda s: s["pilot"].pop("sender_nonces"), "pilot: keys"),
+        "a completion without its gas": (lambda s: s["custody"]["withdrawals"][1][1]["completions"][0].pop("gas"), "completions: keys"),
+        "a resolution with a null gas": (lambda s: s["custody"]["withdrawals"][1][1]["resolutions"][0].update(gas=None), "gas: None is not a map"),
+        "a house operation's completion without its gas": (lambda s: house(s)[0][1]["completions"][0].pop("gas"), "completions: keys"),
+        "a top-up naming no sweep": (lambda s: house(s)[1][1].update(sweep=None), "a top-up names its sweep"),
+        "a sweep on the ETH rail": (lambda s: house(s)[0][1].update(rail="ETH/ethereum"), "not on its asset's Ethereum rail"),
+        "an execution whose network_fee is not its gas product": (lambda s: s["pilot"]["executions"][0][3].update(network_fee=1), "network_fee is not gas used times effective price"),
+        "an execution without state_before": (lambda s: s["pilot"]["executions"][0][3].pop("state_before"), "execution: keys"),
+        "an index 0 as the next index": (lambda s: s["pilot"]["indices"][0].__setitem__(1, 0), "next index"),
+        "sender nonces out of order": (lambda s: s["pilot"]["sender_nonces"].reverse(), "sender_nonces"),
+        "gas used below 21,000": (lambda s: s["pilot"]["executions"][0][3]["gas"].update(used=20999), "gas: used below 21,000"),
+    }
+    for name, (change, fragment) in plants.items():
+        changed = copy.deepcopy(state)
+        change(changed)
+        r = run(changed, out)
+        if r.returncode == 0 or fragment not in r.stdout:
+            failures.append(f"pilot-rules plant {name}: {r.stdout.strip()}")
+    return failures
+
+
 def mainnet_tests(out, cases=None):
     failures = []
     def json_state(value):
@@ -867,6 +897,7 @@ def main():
     with tempfile.TemporaryDirectory() as work:
         out = Path(work) / "out.hex"
         failures.extend(mainnet_tests(out))
+        failures.extend(pilot_rules_tests(out))
         r = run(STATE, out)
         if r.returncode != 0 or out.read_text() != (HERE / "snapshot_encoding_4.hex").read_text():
             failures.append(f"the fixed state does not encode to the committed snapshot_encoding_4.hex: {r.stdout.strip()}")
