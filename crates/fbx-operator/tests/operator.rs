@@ -110,8 +110,8 @@ impl Harness {
         }
         assert!(socket.exists(), "ssh-agent made its socket");
         let h = Self { dir, agent, socket };
-        for n in 0..2 {
-            let (private, public) = openssh_key(SECRETS[n], &format!("fbx-operator-{}", n + 1));
+        for (n, secret) in SECRETS.iter().enumerate() {
+            let (private, public) = openssh_key(secret, &format!("fbx-operator-{}", n + 1));
             let path = h.dir.path().join(format!("op{}", n + 1));
             std::fs::write(&path, private).expect("key file");
             std::fs::write(path.with_extension("pub"), public).expect("public key file");
