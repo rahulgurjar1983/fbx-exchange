@@ -466,7 +466,7 @@ pub fn describe(request: &Request) -> Result<String, Error> {
         ),
         "rail_closing" => format!("This closes the rail {rail} ({net}) for good."),
         "attempt_resolved" => format!(
-            "This resolves attempt {} of withdrawal {} as {} (occurrence {}), read at block {} ({}). Evidence: {}.",
+            "This resolves attempt {} of withdrawal {} as {} ({}) (occurrence {}), read at block {} ({}). Evidence: {}.",
             field("attempt"),
             field("id"),
             if field("outcome") == "paid" {
@@ -474,6 +474,7 @@ pub fn describe(request: &Request) -> Result<String, Error> {
             } else {
                 "not paid"
             },
+            field("outcome"),
             field("occurrence"),
             b.get("block")
                 .and_then(|v| v.get("height"))
