@@ -16227,6 +16227,14 @@ async fn an_ambiguous_withdrawal_needs_both_operators_to_resolve() {
         ),
         "the hold returns and no fee is booked"
     );
+    refused(
+        "one custody report reversing the failure both operators made",
+        writer.failure_reversed(W27, 1, pilot_now()).await,
+    );
+    refused(
+        "a reopening of the operators' not_paid resolution",
+        writer.reopened(W27, 1, 1, pilot_now()).await,
+    );
     replays_alike(&w, writer).await;
 }
 
