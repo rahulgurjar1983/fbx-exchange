@@ -1,0 +1,132 @@
+use fbx_core::engine::{Place, Reject, Reply, TimeInForce};
+use fbx_core::{AccountId, Lots, Price, Side};
+use fbx_journal::{Body, Record, UtcMicros};
+
+use super::{Book, Tx};
+use crate::error::Reason;
+use crate::ledgers::Ledgers;
+use crate::writer::Request;
+
+const NOW: UtcMicros = UtcMicros::new(1_795_300_000_000_000);
+const REFERENCE: Option<Price> = Some(Price::new(10_200_000));
+const ENROLLED: AccountId = AccountId::new(0xa001);
+const NOT_ENROLLED: AccountId = AccountId::new(0xa003);
+const OPEN: usize = 63;
+
+struct Free;
+
+impl crate::replay::Pace for Free {
+    async fn pace(&mut self, _op: fbx_budget::Op) -> Result<(), crate::error::WriterError> {
+        Ok(())
+    }
+
+    fn journal(&mut self) -> Option<&mut fbx_io::JournalDb> {
+        None
+    }
+}
+
+/// The mainnet fixture's records: `a001` enrolled and holding 46 USDT, `a003` opened and not
+/// enrolled; a rail closes at record 63.
+fn records() -> Vec<Record> {
+    let doc: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../fbx-journal/tests/record_lines_mainnet.json"
+    ))
+    .expect("the mainnet fixture");
+    doc["journals"][0]["lines"]
+        .as_array()
+        .expect("lines")
+        .iter()
+        .map(|line| Record::parse_line(line["line"].as_str().expect("line")).expect("a record"))
+        .collect()
+}
+
+async fn mainnet(lines: usize) -> (Book, Tx) {
+    let records = records();
+    let (chain, book) = crate::replay::replay(&records[..lines], &mut Free)
+        .await
+        .expect("the mainnet fixture replays");
+    assert!(book.ledgers.as_ref().is_some_and(Ledgers::is_mainnet));
+    (book, Tx::new(chain, NOW))
+}
+
+fn buy(account: AccountId, client_id: u64, price: u64, lots: u64) -> Request {
+    Request::Place(Place {
+        account,
+        client_id,
+        side: Side::Buy,
+        price: Price::new(price),
+        lots: Lots::new(lots),
+        tif: TimeInForce::GoodTillCancelled,
+    })
+}
+
+/// A valid one-lot buy, one the account cannot pay for, and one outside the collar.
+fn orders(account: AccountId) -> [(&'static str, Request); 3] {
+    [
+        ("valid", buy(account, 101, 10_100_000, 1)),
+        ("unpaid", buy(account, 102, 10_100_000, 1_000)),
+        ("outside the collar", buy(account, 103, 13_000_000, 1)),
+    ]
+}
+
+fn refused_writing_nothing(
+    book: &mut Book,
+    tx: &mut Tx,
+    request: Request,
+    reason: Reason,
+    label: &str,
+) {
+    let written = tx.records.len();
+    let error = book.request(tx, request, REFERENCE).expect_err(label);
+    assert!(error.is_refused(), "{label}: {error}");
+    assert_eq!(error.reason(), Some(reason), "{label}: {error}");
+    assert_eq!(
+        tx.records.len(),
+        written,
+        "{label}: a refusal writes nothing"
+    );
+}
+
+#[tokio::test]
+async fn an_account_not_enrolled_gets_no_order_record_on_a_mainnet_journal() {
+    let (mut book, mut tx) = mainnet(OPEN).await;
+    for (label, request) in orders(NOT_ENROLLED) {
+        refused_writing_nothing(&mut book, &mut tx, request, Reason::NotEnrolled, label);
+    }
+    let [(_, valid), (_, unpaid), (_, collar)] = orders(ENROLLED);
+    let accepted = book
+        .request(&mut tx, valid, REFERENCE)
+        .expect("an enrolled order");
+    assert!(
+        matches!(accepted.reply, Reply::Accepted { .. }),
+        "{accepted:?}"
+    );
+    for (request, reason) in [(unpaid, Reject::Funds), (collar, Reject::Collar)] {
+        let answer = book
+            .request(&mut tx, request, REFERENCE)
+            .expect("an enrolled order");
+        assert_eq!(answer.reply, Reply::Rejected(reason));
+    }
+    let rejected = tx
+        .records
+        .iter()
+        .filter(|r| matches!(r.body, Body::OrderRejected { .. }))
+        .count();
+    assert_eq!(
+        rejected, 2,
+        "an enrolled account's rejections are still journaled"
+    );
+    assert!(
+        tx.records.iter().all(|r| r.account != Some(NOT_ENROLLED)),
+        "no record names the account not enrolled"
+    );
+}
+
+#[tokio::test]
+async fn a_closing_rail_answers_closing_to_every_order_whatever_else_is_wrong() {
+    let (mut book, mut tx) = mainnet(records().len()).await;
+    for (label, request) in orders(ENROLLED) {
+        refused_writing_nothing(&mut book, &mut tx, request, Reason::Closing, label);
+    }
+    assert!(tx.records.is_empty());
+}
