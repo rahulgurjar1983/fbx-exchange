@@ -10919,7 +10919,7 @@ const PILOT_RESUMED: usize = 63;
 const PILOT_OWNER_BTC: &str = "bc1qjs22q3axflnc3p46jayf92vp7ejtr4mr0yyxme";
 const PILOT_A002_BTC: &str = "bc1q5qp2qq4qq2sq9gqz5qp2qq4qq2sq9gqz72pvtg";
 const PILOT_RAILS: [&str; 3] = ["BTC/bitcoin", "USDT/ethereum", "ETH/ethereum"];
-const JOURNEY_SATS: i128 = 20_000;
+const JOURNEY_SATS: i128 = 30_000;
 
 /// Each seat's funds, open orders and withdrawal holds, as the writer holds them.
 fn seats(
@@ -11022,6 +11022,42 @@ async fn journey_restart(w: &World, writer: Writer, name: &str, j: &mut Journey)
     restarted
 }
 
+/// Stops `writer` with a batch sealed and starts it again: the start journals the batch's
+/// outcome and the queued requests' final answers (Records 4), which it returns.
+async fn journey_restart_sealed(
+    w: &World,
+    writer: Writer,
+    name: &str,
+    j: &mut Journey,
+) -> (Writer, Vec<fbx_server::Final>) {
+    let head = writer.head();
+    writer
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
+    let db = JournalDb::connect(&w.writer_url, name, LEASE)
+        .await
+        .expect("the lease is free");
+    let restarted = Writer::start_from_launch(
+        db,
+        w.store.clone(),
+        mainnet_journal()[0].position.generation(),
+        j.next(),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("a restart replays the mainnet journal and journals the sealed batch's outcome");
+    let finals = restarted
+        .records()
+        .await
+        .expect("records")
+        .iter()
+        .filter(|r| r.position.seq() > head.seq())
+        .filter_map(fbx_server::Final::from_record)
+        .collect();
+    (restarted, finals)
+}
+
 fn closing(
     rail: &str,
     nonce: &str,
@@ -11089,7 +11125,7 @@ async fn a_funded_mainnet_seat_trades_cancels_restarts_and_closes_out_with_nothi
         .expect("a002 is credited from an owner wallet");
     assert_eq!(
         writer.engine().funds(PILOT_A002).btc_available,
-        20_000,
+        30_000,
         "a002 is funded"
     );
 
@@ -11134,7 +11170,7 @@ async fn a_funded_mainnet_seat_trades_cancels_restarts_and_closes_out_with_nothi
         fills.contains(&u64::try_from(filled.get()).expect("an id")),
         "a001's buy fills against a002's sell: {fills:?}"
     );
-    assert_eq!(writer.engine().funds(PILOT_A002).btc_available, 10_000);
+    assert_eq!(writer.engine().funds(PILOT_A002).btc_available, 20_000);
 
     let before = writer.engine().funds(PILOT_A001);
     assert_eq!(
@@ -11194,43 +11230,88 @@ async fn a_funded_mainnet_seat_trades_cancels_restarts_and_closes_out_with_nothi
         place(PILOT_A001, 5, Side::Buy, 9_900_000, 1),
     )
     .await;
+    let fills_first = journey_accepted(
+        &mut writer,
+        &mut j,
+        place(PILOT_A001, 6, Side::Buy, 10_000_000, 1),
+    )
+    .await;
+    journey_accepted(
+        &mut writer,
+        &mut j,
+        place(PILOT_A002, 2, Side::Sell, 9_950_000, 1),
+    )
+    .await;
     let scheduled = j.next();
     writer
         .seal(scheduled, j.next(), PILOT_REF)
         .await
         .expect("a seal");
-    assert_eq!(
-        journey_reply(
-            &mut writer,
-            &mut j,
-            Request::Cancel {
-                account: PILOT_A001,
-                order: behind_seal,
-            }
-        )
-        .await,
-        Reply::Queued { order: behind_seal },
-        "a cancel of a sealed order waits for the outcome"
-    );
-    let settled = writer
-        .outcome(j.next(), TEST_CLOCK_ERROR_NS)
-        .await
-        .expect("an outcome");
-    assert!(
-        settled
-            .answers
-            .iter()
-            .any(|a| a.order == behind_seal && a.reply == Reply::Cancelled { order: behind_seal }),
-        "the queued cancel applies at the outcome: {:?}",
-        settled.answers
-    );
+    for order in [behind_seal, fills_first] {
+        assert_eq!(
+            journey_reply(
+                &mut writer,
+                &mut j,
+                Request::Cancel {
+                    account: PILOT_A001,
+                    order,
+                }
+            )
+            .await,
+            Reply::Queued { order },
+            "a cancel of a sealed order waits for the outcome"
+        );
+    }
 
-    let mut writer = journey_restart(&w, writer, "restart-1", &mut j).await;
+    let (mut writer, finals) = journey_restart_sealed(&w, writer, "restart-1", &mut j).await;
+    let answer = |order: OrderId| {
+        finals
+            .iter()
+            .find(|a| a.order == order)
+            .map(|a| a.reply.clone())
+    };
+    assert_eq!(
+        answer(behind_seal),
+        Some(Reply::Cancelled { order: behind_seal }),
+        "the queued cancel applies at the outcome the restart journals: {finals:?}"
+    );
+    assert!(
+        matches!(answer(fills_first), Some(Reply::Rejected(_))),
+        "a queued cancel of an order that filled is refused: {finals:?}"
+    );
+    assert_eq!(
+        writer
+            .engine()
+            .open_orders(PILOT_A001)
+            .iter()
+            .map(|o| o.id)
+            .collect::<Vec<_>>(),
+        vec![OrderId::new(56)],
+        "only the fixture's sell rests"
+    );
+    assert_eq!(writer.engine().funds(PILOT_A001).usdt_reserved, 0);
+    assert_eq!(writer.engine().funds(PILOT_A002).btc_available, 10_000);
+    assert!(
+        matches!(
+            journey_reply(
+                &mut writer,
+                &mut j,
+                Request::Cancel {
+                    account: PILOT_A001,
+                    order: resting,
+                }
+            )
+            .await,
+            Reply::Rejected(_)
+        ),
+        "a cancel of a cancelled order is refused"
+    );
+    let mut writer = journey_restart(&w, writer, "restart-2", &mut j).await;
 
     let sealed_buy = journey_accepted(
         &mut writer,
         &mut j,
-        place(PILOT_A001, 6, Side::Buy, 9_900_000, 1),
+        place(PILOT_A001, 7, Side::Buy, 9_900_000, 1),
     )
     .await;
     let scheduled = j.next();
@@ -11241,7 +11322,7 @@ async fn a_funded_mainnet_seat_trades_cancels_restarts_and_closes_out_with_nothi
     let open_buy = journey_accepted(
         &mut writer,
         &mut j,
-        place(PILOT_A001, 7, Side::Buy, 9_800_000, 1),
+        place(PILOT_A001, 8, Side::Buy, 9_800_000, 1),
     )
     .await;
     let launch = fixture[0].hash().expect("the launch hash");
@@ -11258,7 +11339,7 @@ async fn a_funded_mainnet_seat_trades_cancels_restarts_and_closes_out_with_nothi
     }
     refused_and_running(
         &mut writer,
-        place(PILOT_A001, 8, Side::Buy, 9_800_000, 1),
+        place(PILOT_A002, 3, Side::Sell, 10_300_000, 1),
         Reason::Closing,
     )
     .await;
@@ -11279,10 +11360,19 @@ async fn a_funded_mainnet_seat_trades_cancels_restarts_and_closes_out_with_nothi
             queued: Vec::new(),
         }
     );
-    writer
-        .outcome(j.next(), TEST_CLOCK_ERROR_NS)
-        .await
-        .expect("the sealed batch ends at its outcome");
+    let (mut writer, finals) = journey_restart_sealed(&w, writer, "restart-3", &mut j).await;
+    let mut applied: Vec<OrderId> = finals
+        .iter()
+        .filter(|a| a.reply == Reply::Cancelled { order: a.order })
+        .map(|a| a.order)
+        .collect();
+    applied.sort();
+    let mut sealed = vec![OrderId::new(56), sealed_buy];
+    sealed.sort();
+    assert_eq!(
+        applied, sealed,
+        "the sealed batch ends at its outcome and the queued cancels apply: {finals:?}"
+    );
 
     for (account, funds, open, _, _) in seats(&writer) {
         assert!(open.is_empty(), "{account:?} has no open order: {open:?}");
@@ -11306,7 +11396,7 @@ async fn a_funded_mainnet_seat_trades_cancels_restarts_and_closes_out_with_nothi
     assert_eq!(writer.held(PILOT_A002, Asset::Btc), 10_000);
     assert_eq!(writer.engine().funds(PILOT_A002).btc_available, 0);
 
-    let writer = journey_restart(&w, writer, "restart-2", &mut j).await;
+    let writer = journey_restart(&w, writer, "restart-4", &mut j).await;
     let end = journal_holdings(&writer.records().await.expect("records"));
     for asset in [Asset::Btc, Asset::Usdt, Asset::Eth] {
         let credited = if asset == Asset::Btc { JOURNEY_SATS } else { 0 };

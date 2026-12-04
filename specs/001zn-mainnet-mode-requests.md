@@ -122,14 +122,15 @@ through `Writer::pilot_inventory`, the custody service's call. No faucet.
 4. A modify is refused `Mainnet` and writes nothing; the faucet is refused `Mainnet`.
 5. `a001` places two buys and `a002` a sell that crosses one; the batch seals; `a001` cancels
    both: two `request_queued`.
-6. Restart with the batch sealed and the cancels queued: open orders, queued requests, balances
-   and reserves are equal before and after. The outcome after the restart applies the cancel of
-   the order that did not trade and refuses the one of the order that filled. A second cancel of
-   an order already cancelled is refused (`request_refused`). Restart again: equal.
+6. Restart with the batch sealed and the cancels queued: the start journals the batch's outcome
+   (spec 1 Records 4), which applies the cancel of the order that did not trade and refuses the
+   one of the order that filled; only the fixture's sell rests. A second cancel of an order
+   already cancelled is refused (`request_refused`). Restart again with no batch sealed: open
+   orders, queued requests, balances, reserves and holds are equal before and after.
 7. `a001` places a buy; the batch seals; `a001` places another; both operators sign
    `rail_closing` on each rail; a new order is refused `Closing`; each seat cancels all: the open
-   one at once, the sealed ones queued. Restart before the outcome: equal; the outcome applies the
-   queued cancels.
+   one at once, the sealed ones queued. Restart before the outcome: the start journals it and the
+   queued cancels apply.
 8. Closeout: no open order, every reserve 0; `a002` requests a withdrawal of its 10,000 satoshis to
    an active owner wallet and it is taken.
 9. Restart again: the same state. Conservation is recomputed from the journal alone: per asset,
