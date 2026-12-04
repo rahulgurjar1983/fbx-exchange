@@ -24,9 +24,11 @@ pub struct Comparison {
     pub archived_after: Vec<SegmentKey>,
 }
 
-/// Compares the database with the archive: its last defined segment, its last record and the
-/// segments the bucket holds after that segment in its generation. With no segment defined,
-/// `generation` names the archive to read, from its first key.
+/// Compares the database with the archive.
+///
+/// It reads the database's last defined segment, its last record and the segments the bucket
+/// holds after that segment in its generation. With no segment defined, `generation` names the
+/// archive to read, from its first key.
 ///
 /// # Errors
 ///
@@ -39,17 +41,16 @@ pub async fn compare(
 ) -> Result<Comparison, IoError> {
     let last_defined = db.tail_segments().await?.first().copied();
     let tail = db.tail().await?.map(|c| c.position);
-    let archived_after = match last_defined {
-        Some(last) => store.all_after(last.generation(), Some(last)).await?,
-        None => {
-            let generation = generation.ok_or_else(|| {
-                IoError::chain_break(
-                    "this journal has no defined segment: name the archive's generation to \
-                     rebuild it from",
-                )
-            })?;
-            store.all_after(generation, None).await?
-        }
+    let archived_after = if let Some(last) = last_defined {
+        store.all_after(last.generation(), Some(last)).await?
+    } else {
+        let generation = generation.ok_or_else(|| {
+            IoError::chain_break(
+                "this journal has no defined segment: name the archive's generation to rebuild \
+                 it from",
+            )
+        })?;
+        store.all_after(generation, None).await?
     };
     Ok(Comparison {
         last_defined,
@@ -97,7 +98,7 @@ pub async fn catch_up(
         }
         let held = db.tail().await?.map_or(0, |c| c.position.seq());
         let mut fresh = Vec::new();
-        for record in records.iter() {
+        for record in &records {
             if record.position.seq() <= held {
                 let row = db.record_at(record.position.seq()).await?;
                 let same = match &row {
