@@ -133,3 +133,12 @@ variable "mail_bucket" {
     error_message = "mail_bucket is in the pilot account's regional namespace: <name>-688090942172-<primary_region>-an."
   }
 }
+
+variable "database_backup_bucket" {
+  type    = string
+  default = "fbx-pilot-database-backup-688090942172-us-west-2-an"
+  validation {
+    condition     = endswith(var.database_backup_bucket, "-688090942172-${var.backup_region}-an")
+    error_message = "database_backup_bucket is in the pilot account's regional namespace in the backup region: <name>-688090942172-<backup_region>-an."
+  }
+}

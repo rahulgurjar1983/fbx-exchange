@@ -802,6 +802,9 @@ resource "aws_instance" "exchange" {
     volume_type = "gp3"
     volume_size = 20
     encrypted   = true
+    tags = {
+      "fbx-backup" = "daily"
+    }
   }
 
   tags = {
