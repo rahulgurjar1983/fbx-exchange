@@ -31,9 +31,11 @@ pub fn refusal(text: impl Into<String>) -> Error {
     refuse(text)
 }
 
-/// The journal an operator signs for: its launch hash, the generation records are written in
-/// now, whether it is a mainnet journal, and its two operator keys. An operator keeps one, read
-/// once from the operator listener and checked against the launch ceremony's record.
+/// The journal an operator signs for.
+///
+/// Its launch hash, the generation records are written in now, whether it is a mainnet journal,
+/// and its two operator keys. An operator keeps one, read once from the operator listener and
+/// checked against the launch ceremony's record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pin {
     /// The SHA-256 of the journal's `launch` line.
@@ -191,9 +193,10 @@ fn network_words(rail: &str) -> &'static str {
     }
 }
 
-/// Builds the unsigned body of a `kind` record from `fields` (`name=value`, `block.hash` and
-/// `block.height` for a resolution's block) with `nonce`, for the journal `pin` names. A
-/// `rail_paused` is an operator's pause.
+/// Builds the unsigned body of a `kind` record for the journal `pin` names.
+///
+/// `fields` are `name=value` pairs (`block.hash` and `block.height` for a resolution's block);
+/// `nonce` is the record's nonce. A `rail_paused` is an operator's pause.
 ///
 /// # Errors
 ///
