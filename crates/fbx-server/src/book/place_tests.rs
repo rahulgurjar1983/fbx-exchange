@@ -128,5 +128,23 @@ async fn a_closing_rail_answers_closing_to_every_order_whatever_else_is_wrong() 
     for (label, request) in orders(ENROLLED) {
         refused_writing_nothing(&mut book, &mut tx, request, Reason::Closing, label);
     }
-    assert!(tx.records.is_empty());
+    let repeat = Request::Place(Place {
+        account: ENROLLED,
+        client_id: 1,
+        side: Side::Sell,
+        price: Price::new(10_200_000),
+        lots: Lots::new(1),
+        tif: TimeInForce::GoodTillCancelled,
+    });
+    let first = book
+        .request(&mut tx, repeat, REFERENCE)
+        .expect("a repeated client order id answers its first answer");
+    assert_eq!(
+        first.reply,
+        Reply::Accepted {
+            order: fbx_core::OrderId::new(56)
+        },
+        "the order accepted before the closing"
+    );
+    assert!(tx.records.is_empty(), "nothing is written");
 }
