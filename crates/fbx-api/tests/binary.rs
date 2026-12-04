@@ -2751,7 +2751,10 @@ async fn a_key_store_that_falls_silent_after_the_take_ends_the_start_inside_the_
     x.serving().await;
     let (epoch, _) = lease_row(&x).await;
     let keys = setting(&x, "FBX_KEYS_URL");
-    let silent = through(&keys, falls_silent_after(host_port(&keys), 2).await);
+    let silent = through(
+        &keys,
+        falls_silent_after_the_first(host_port(&keys), 1, 2).await,
+    );
     x.settings.retain(|(k, _)| k != "FBX_KEYS_URL");
     x.settings.push(("FBX_KEYS_URL".to_owned(), silent));
     let (mut writer, _writer_out) = x.beside("standby-b");
@@ -3142,13 +3145,30 @@ async fn a_lost_key_store_connection_stops_the_process_naming_it() {
 }
 
 async fn falls_silent_after(upstream: String, answers: usize) -> SocketAddr {
+    falls_silent_after_the_first(upstream, 0, answers).await
+}
+
+/// A proxy to `upstream` whose first `whole` connections pass every message, and whose later
+/// ones fall silent after `answers` `ReadyForQuery` messages each.
+async fn falls_silent_after_the_first(
+    upstream: String,
+    whole: usize,
+    answers: usize,
+) -> SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("a port");
     let addr = listener.local_addr().expect("an address");
     tokio::spawn(async move {
+        let mut accepted = 0_usize;
         while let Ok((inbound, _)) = listener.accept().await {
             let upstream = upstream.clone();
+            let answers = if accepted < whole {
+                usize::MAX
+            } else {
+                answers
+            };
+            accepted += 1;
             tokio::spawn(async move {
                 let Ok(out) = tokio::net::TcpStream::connect(upstream).await else {
                     return;
@@ -6695,4 +6715,140 @@ async fn the_binary_serves_within_the_start_bound_over_an_old_journal() {
         "the exchange still serves while the walk runs"
     );
     x.killed().await;
+}
+
+/// The newest key-store migration this build carries, read from its migrations directory.
+fn release_keys_version() -> u32 {
+    std::fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations"))
+        .expect("the migrations directory")
+        .filter_map(|entry| {
+            let name = entry.expect("an entry").file_name().into_string().ok()?;
+            name.strip_prefix('V')?.split_once("__")?.0.parse().ok()
+        })
+        .max()
+        .expect("a migration")
+}
+
+/// An exchange whose key store this release installed and `sql` then changed, as another
+/// release's migrations or a damaged history would (plan 1zn).
+async fn exchange_on_changed_keys(sql: &str) -> Exchange {
+    let tag: u64 = rand::rng().random();
+    let (journal_admin, journal_db) = database(tag, "journal").await;
+    let mut admin = connect(&journal_admin).await;
+    let role = format!("fbx_writer_{tag:016x}");
+    let password = format!("pw{tag:016x}");
+    install(&mut admin, &role, &password)
+        .await
+        .expect("install");
+    let journal_url = with_role(&journal_admin, &role, &password);
+    let bucket = bucket(tag).await;
+    let dir = tempfile::tempdir().expect("a directory");
+    let (keys_url, keys_db) = database(tag, "identity").await;
+    let mut keys = connect(&keys_url).await;
+    Keys::install(&mut keys)
+        .await
+        .expect("this release's key store");
+    keys.batch_execute(sql)
+        .await
+        .expect("the key store changed");
+    exchange_with_keys(
+        SYNCED,
+        (journal_url, role),
+        bucket,
+        (journal_db, (keys_url, keys_db)),
+        dir,
+        (&[], &[]),
+    )
+    .await
+}
+
+const NEXT_RELEASE_KEYS: &str = "ALTER TABLE api_key ADD COLUMN future_note text; \
+     INSERT INTO refinery_schema_history (version, name, applied_on, checksum) \
+     VALUES (1000, 'future_note', '2026-12-04T00:00:00Z', '1')";
+
+#[tokio::test]
+async fn an_exchange_starts_on_a_key_store_the_next_release_migrated_and_says_so() {
+    let mut x = exchange_on_changed_keys(NEXT_RELEASE_KEYS).await;
+    x.serving().await;
+    let (key, _) = made_key(&x, &["create", "--account", "new", "--scope", "trade"]).await;
+    let addr = x.addr().await;
+    let (status, v) = signed(addr, &key, 1, ("POST", "/v1/faucet", "")).await;
+    assert_eq!(status, 200, "the faucet: {v}");
+    let (status, v) = signed(addr, &key, 2, ("POST", "/v1/orders", ORDER)).await;
+    assert_eq!(
+        (status, v["reply"].as_str()),
+        (200, Some("accepted")),
+        "a place: {v}"
+    );
+    let order = v["order"].as_u64().expect("an order id");
+    let (status, v) = signed(
+        addr,
+        &key,
+        3,
+        ("DELETE", &format!("/v1/orders/{order}"), "{}"),
+    )
+    .await;
+    assert_eq!(
+        (status, v["reply"].as_str()),
+        (200, Some("cancelled")),
+        "a cancel: {v}"
+    );
+    x.killed().await;
+    let said = format!(
+        "key store schema is at V1000; this release knows up to V{}; continuing",
+        release_keys_version()
+    );
+    let printed = x.printed().await;
+    assert!(
+        printed.iter().any(|line| line == &said),
+        "the start says the key store is ahead: {printed:?}"
+    );
+}
+
+/// Starts on a key store `sql` damaged, and answers the refusal's standard error once the
+/// process has exited, asserting the lease was never taken.
+async fn refused_on_keys(sql: &str) -> String {
+    let mut x = exchange_on_changed_keys(sql).await;
+    let stderr = x.exit().await;
+    assert_eq!(
+        lease_row(&x).await,
+        (0, String::new()),
+        "a start refused for its key store's schema never took the lease: {stderr}"
+    );
+    stderr
+}
+
+#[tokio::test]
+async fn a_key_store_whose_known_migration_changed_is_refused_before_the_lease() {
+    let stderr =
+        refused_on_keys("UPDATE refinery_schema_history SET checksum = '1' WHERE version = 1")
+            .await;
+    assert!(
+        stderr.contains("FBX_KEYS_URL") && stderr.contains("V1") && stderr.contains("divergent"),
+        "{stderr}"
+    );
+}
+
+#[tokio::test]
+async fn a_key_store_missing_an_older_migration_is_refused_before_the_lease() {
+    let stderr = refused_on_keys("DELETE FROM refinery_schema_history WHERE version = 2").await;
+    assert!(
+        stderr.contains("FBX_KEYS_URL") && stderr.contains("V2") && stderr.contains("hole"),
+        "{stderr}"
+    );
+}
+
+#[tokio::test]
+async fn a_key_store_whose_floor_is_above_this_release_is_refused_before_the_lease() {
+    let stderr = refused_on_keys(
+        "CREATE TABLE public.schema_floor (release integer NOT NULL); \
+         INSERT INTO public.schema_floor (release) VALUES (1000); \
+         INSERT INTO refinery_schema_history (version, name, applied_on, checksum) \
+         VALUES (1000, 'contract', '2026-12-04T00:00:00Z', '1')",
+    )
+    .await;
+    assert!(
+        stderr.contains("FBX_KEYS_URL") && stderr.contains("floor") && stderr.contains("V1000"),
+        "{stderr}"
+    );
 }

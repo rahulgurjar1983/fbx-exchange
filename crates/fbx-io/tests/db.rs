@@ -2993,3 +2993,133 @@ async fn only_a_lost_or_refused_connection_is_a_connection_error() {
     assert_eq!(refused.code(), None, "a refused socket has no SQLSTATE");
     assert!(fbx_io::IoError::from(refused).is_connection());
 }
+
+/// The newest journal migration this build carries, read from its migrations directory.
+fn release_journal_version() -> u32 {
+    std::fs::read_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations"))
+        .expect("the migrations directory")
+        .filter_map(|entry| {
+            let name = entry.expect("an entry").file_name().into_string().ok()?;
+            name.strip_prefix('V')?.split_once("__")?.0.parse().ok()
+        })
+        .max()
+        .expect("a migration")
+}
+
+/// A journal this release installed, its role's password, and an admin client on it that `sql`
+/// then changed, as another release's migration or a damaged history would (plan 1zn).
+async fn changed_journal(sql: &str) -> (Db, String, Client) {
+    let tag: u64 = rand::rng().random();
+    let password = format!("pw{tag:016x}");
+    let db = fresh_named(
+        &format!("fbx_test_{tag:016x}"),
+        &format!("fbx_writer_{tag:016x}"),
+        &password,
+    )
+    .await;
+    let admin = connect(&db.admin_url).await;
+    admin.batch_execute(sql).await.expect("the journal changed");
+    (db, password, admin)
+}
+
+#[tokio::test]
+async fn install_on_a_journal_the_next_release_migrated_goes_on_and_says_so() {
+    let (db, password, mut admin) = changed_journal(
+        "CREATE TABLE public.future_note (id bigint PRIMARY KEY); \
+         INSERT INTO refinery_schema_history (version, name, applied_on, checksum) \
+         VALUES (1000, 'future_note', '2026-12-04T00:00:00Z', '1')",
+    )
+    .await;
+    let schema = install(&mut admin, &db.role, &password)
+        .await
+        .expect("an install one release back goes on");
+    assert_eq!(
+        schema.ahead_line("journal"),
+        Some(format!(
+            "journal schema is at V1000; this release knows up to V{}; continuing",
+            release_journal_version()
+        ))
+    );
+    let mut w = writer(&db, "a", Duration::from_secs(30)).await;
+    w.append(&records(3))
+        .await
+        .expect("the writer works on the newer schema");
+}
+
+#[tokio::test]
+async fn install_says_nothing_of_a_journal_at_its_own_version() {
+    let (db, password, mut admin) = changed_journal("SELECT 1").await;
+    let schema = install(&mut admin, &db.role, &password)
+        .await
+        .expect("install again");
+    assert_eq!(schema.ahead_line("journal"), None);
+}
+
+#[tokio::test]
+async fn install_refuses_a_journal_whose_known_migration_changed() {
+    let (db, password, mut admin) =
+        changed_journal("UPDATE refinery_schema_history SET checksum = '1' WHERE version = 1")
+            .await;
+    let refused = install(&mut admin, &db.role, &password)
+        .await
+        .expect_err("a changed migration is refused")
+        .to_string();
+    assert!(
+        refused.contains("V1") && refused.contains("divergent"),
+        "{refused}"
+    );
+}
+
+#[tokio::test]
+async fn install_refuses_a_journal_missing_an_older_migration() {
+    let (db, password, mut admin) = changed_journal(
+        "DELETE FROM refinery_schema_history WHERE version = 2; \
+         INSERT INTO refinery_schema_history (version, name, applied_on, checksum) \
+         VALUES (1000, 'future_note', '2026-12-04T00:00:00Z', '1')",
+    )
+    .await;
+    let refused = install(&mut admin, &db.role, &password)
+        .await
+        .expect_err("a hole is refused even when the journal is ahead")
+        .to_string();
+    assert!(
+        refused.contains("V2") && refused.contains("hole"),
+        "{refused}"
+    );
+}
+
+#[tokio::test]
+async fn install_refuses_a_journal_with_a_version_this_release_lacks_below_its_newest() {
+    let (db, password, mut admin) = changed_journal(
+        "INSERT INTO refinery_schema_history (version, name, applied_on, checksum) \
+         VALUES (0, 'ghost', '2026-12-04T00:00:00Z', '1')",
+    )
+    .await;
+    let refused = install(&mut admin, &db.role, &password)
+        .await
+        .expect_err("an unknown older migration is refused")
+        .to_string();
+    assert!(
+        refused.contains("V0__ghost") && refused.contains("does not have it"),
+        "{refused}"
+    );
+}
+
+#[tokio::test]
+async fn install_refuses_a_journal_whose_floor_is_above_this_release() {
+    let (db, password, mut admin) = changed_journal(
+        "CREATE TABLE public.schema_floor (release integer NOT NULL); \
+         INSERT INTO public.schema_floor (release) VALUES (1000); \
+         INSERT INTO refinery_schema_history (version, name, applied_on, checksum) \
+         VALUES (1000, 'contract', '2026-12-04T00:00:00Z', '1')",
+    )
+    .await;
+    let refused = install(&mut admin, &db.role, &password)
+        .await
+        .expect_err("a release below the floor is refused")
+        .to_string();
+    assert!(
+        refused.contains("floor") && refused.contains("V1000"),
+        "{refused}"
+    );
+}

@@ -473,6 +473,8 @@ each test binary and how many tests passed.
 
 | What | Command | Expected |
 | --- | --- | --- |
+| Every migration is additive for one release, so the previous release starts on the newer schema (plan 1zn) | `python3 -I check/migrations_additive.py && python3 -I check/migrations_additive_selftest.py` | two lines starting `PASS` |
+| A release starts on a key store and a journal the next release migrated, and refuses a changed or missing older migration before the lease (plan 1zn), with the test PostgreSQL and MinIO | `env=$(check/test_env.sh) && eval "$env"`, then `cargo test -p fbx-io --locked --test db -- install_ && cargo test -p fbx-api --features test-util --locked --test binary -- key_store` | exit 0 |
 | Format, lints and docs | `cargo fmt --all --check && cargo clippy --workspace --all-targets --locked -- -D warnings && cargo doc --workspace --no-deps --locked` | exit 0 |
 | Every Rust test, with the test PostgreSQL and MinIO | `env=$(check/test_env.sh) && eval "$env"`, then `cargo test --workspace --locked > test.log 2>&1 && python3 check/test_inventory.py test.log` | `PASS`: no test failed, ignored or filtered out, and every binary reported |
 | The recovery test fixture `fbx-recover-at` (spec 1y), with the test PostgreSQL and MinIO | `env=$(check/test_env.sh) && eval "$env"`, then `cargo test -p fbx-api --features test-util --locked --test recover_at && cargo test -p fbx-api --features test-util --locked --lib recover_at` | exit 0 |

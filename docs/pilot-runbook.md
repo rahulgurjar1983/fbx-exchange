@@ -722,6 +722,18 @@ bucket was there before W2, is not the one this stack's state names, or is older
 with exit 3 on R4 while a version is still locked, and on R5 while state holds a spec 1x resource.
 Any AWS error other than "not found" stops the step too. Fix that and run it again.
 
+**Going back one release** (plan 1zn). The previous image starts against the newer release's
+databases: its start line says `key store schema is at V<n>; this release knows up to V<m>;
+continuing`, and the install job's says the same of the journal. That is safe because every
+migration is additive for one release (`check/migrations_additive.py`). It is not safe, and the
+start refuses, when a migration the previous release knows was changed (`divergent`) or one it
+knows is missing below the newest (`a hole`): roll forward instead. A release that contracts the
+schema (drops, renames or narrows anything an older release reads) marks the migration `--
+contract:` and raises `schema_floor`; every release below the floor then refuses to start
+(`the schema floor is V<n> ... roll forward`). Such a release needs its own plan with its
+rollback in it, and ships one release after the expand that stopped the use. A migration with an
+`-- additive:` line was judged safe by review only: read its reason before going back.
+
 To wipe the host's state (spec 1x section 6, R1): `ssh admin@<ip> sudo /opt/fbx/deploy/pilot-wipe.sh`.
 Identity resets for testers (spec 1x section 6):
 `ssh admin@<ip> sudo /opt/fbx/deploy/pilot-reset-identity.sh totp|password|revoke|abandon <address>`.
