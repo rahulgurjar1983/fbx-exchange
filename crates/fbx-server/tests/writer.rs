@@ -16894,7 +16894,7 @@ fn tool_event(
     fields: &[(&str, &str)],
     nonce: u128,
     signers: &[usize],
-) -> CustodyEvent {
+) -> Result<CustodyEvent, fbx_operator::Error> {
     let fields: Vec<(String, String)> = fields
         .iter()
         .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
@@ -16910,7 +16910,7 @@ fn tool_event(
         )
         .expect("a signature");
     }
-    fbx_operator::event(&request).expect("an event")
+    fbx_operator::event(&request)
 }
 
 fn operator_reads(writer: &Writer) -> String {
@@ -16955,7 +16955,10 @@ async fn operator_records_the_tool_signs_are_taken_by_the_writer_and_a_replay_re
         ("rail_paused", vec![("rail", "ETH/ethereum")], vec![0]),
     ]) {
         writer
-            .pilot_inventory(tool_event(&pin, kind, &fields, nonce, &signers), now)
+            .pilot_inventory(
+                tool_event(&pin, kind, &fields, nonce, &signers).expect("an event"),
+                now,
+            )
             .await
             .unwrap_or_else(|e| panic!("{kind}: {e}"));
     }
@@ -16963,21 +16966,14 @@ async fn operator_records_the_tool_signs_are_taken_by_the_writer_and_a_replay_re
         !writer.rail_state("ETH/ethereum").paused.is_empty(),
         "one key paused it"
     );
-    refused(
-        "a resume with one key",
-        writer
-            .pilot_inventory(
-                tool_event(
-                    &pin,
-                    "rail_resumed",
-                    &[("rail", "ETH/ethereum")],
-                    0x4010,
-                    &[1],
-                ),
-                now,
-            )
-            .await,
-    );
+    tool_event(
+        &pin,
+        "rail_resumed",
+        &[("rail", "ETH/ethereum")],
+        0x4010,
+        &[1],
+    )
+    .expect_err("the journal's grammar takes no resume with one key");
     writer
         .pilot_inventory(
             tool_event(
@@ -16986,7 +16982,8 @@ async fn operator_records_the_tool_signs_are_taken_by_the_writer_and_a_replay_re
                 &[("rail", "ETH/ethereum")],
                 0x4011,
                 &[0, 1],
-            ),
+            )
+            .expect("an event"),
             now,
         )
         .await
@@ -17003,7 +17000,8 @@ async fn operator_records_the_tool_signs_are_taken_by_the_writer_and_a_replay_re
                     &[("rail", "ETH/ethereum")],
                     0x4012,
                     &[0, 1],
-                ),
+                )
+                .expect("an event"),
                 now,
             )
             .await,
@@ -17052,14 +17050,9 @@ async fn an_ambiguous_withdrawal_resolved_with_the_tool_s_record_returns_the_hol
             signers,
         )
     };
-    refused(
-        "one operator",
-        writer
-            .pilot_inventory(resolution(&[0], 0x5001), pilot_now())
-            .await,
-    );
+    resolution(&[0], 0x5001).expect_err("the journal's grammar takes no resolution with one key");
     writer
-        .pilot_inventory(resolution(&[0, 1], 0x5002), pilot_now())
+        .pilot_inventory(resolution(&[0, 1], 0x5002).expect("an event"), pilot_now())
         .await
         .expect("both operators");
     assert_eq!(w27_books(&mut writer).0, WithdrawalState::Failed);
