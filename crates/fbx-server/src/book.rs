@@ -1972,14 +1972,8 @@ impl Book {
         if let Some(first) = self.engine.remembered(place.account, place.client_id) {
             return Ok(first.clone());
         }
-        if self.ledgers.as_ref().is_some_and(Ledgers::is_mainnet) {
-            let mut probe = self.engine.clone();
-            if matches!(
-                probe.place(place, seq, reference).reply,
-                Reply::Accepted { .. }
-            ) {
-                self.custody()?.order_accepted_check(place.account)?;
-            }
+        if let Some(ledgers) = self.ledgers.as_ref().filter(|l| l.is_mainnet()) {
+            ledgers.order_accepted_check(place.account)?;
         }
         let before = self.funds([place.account]);
         let answer = self.engine.place(place, seq, reference);

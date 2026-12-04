@@ -1094,8 +1094,8 @@ impl Ledgers {
         Ok(())
     }
 
-    /// Checks an `order_accepted` by `account` (spec 1m section 9): the account is enrolled and
-    /// no rail is closing.
+    /// Checks an order by `account` before the engine sees it (spec 1m sections 1 and 9; plan
+    /// 1zn part 2): the account is enrolled, then no rail is closing.
     pub(crate) fn order_accepted_check(&self, account: AccountId) -> Result<(), WriterError> {
         self.require_enrolled(account)?;
         if self
