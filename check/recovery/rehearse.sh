@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+set -uo pipefail
+root="$(cd "$(dirname "$0")/../.." && pwd -P)"
+: "${FBX_RIG_DIR:?FBX_RIG_DIR must name an empty rig directory}"
+for tool in docker python3 openssl awk; do command -v "$tool" >/dev/null || { echo "$tool is required" >&2; exit 1; }; done
+rc=0
+for phase in up seed traffic restore fence measure; do
+  echo "== phase $phase $(date -u +%FT%TZ) load $(cut -d' ' -f1 /proc/loadavg)"
+  if ! python3 -u "$root/check/recovery/rehearsal.py" "$phase"; then
+    echo "== phase $phase FAILED"
+    rc=1
+    [ "$phase" = restore ] || [ "$phase" = fence ] || break
+  fi
+done
+echo "== steps"
+cat "$FBX_RIG_DIR/steps.jsonl"
+exit "$rc"

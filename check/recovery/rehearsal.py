@@ -527,13 +527,20 @@ def phase_restore():
           and results["resting_present"] == 2 * results["users"] and results["balances_equal"] == results["users"])
     record("R9.serve", t, 0 if ok else 1, problems=problems[:20], **results)
     t = start()
-    compose(RESTORED, env, "stop", "exchange", timeout=300)
-    after_new = compose(RESTORED, env, "run", "--rm", "--no-deps", "-T", "exchange", "restore", "check", check=False, timeout=3600)
-    compose(RESTORED, env, "up", "-d", "--wait", "exchange", timeout=1200)
-    head_after = json.loads(after_new.stdout.strip().splitlines()[-1]).get("head") if after_new.stdout.strip() else None
-    archived = bool(head_after) and int(head_after.split(":")[1]) >= int(first_new.get("watermark", {}).get("seq", 1 << 62))
-    record("R9b.first_order_archived", t, 0 if archived and after_new.returncode == 0 else 1, check_rc=after_new.returncode,
-           head=head_after, order_watermark=first_new.get("watermark"))
+    mark = first_new.get("watermark") or {}
+    archived, holder = False, None
+    deadline = now() + 60
+    while now() < deadline and not archived and mark:
+        listing = records_mc(env, "ls", f"r/fbx-journal/{mark['gen']}/").stdout.split()
+        firsts = sorted(int(w.rstrip("/")) for w in listing if re.fullmatch(r"\d{20}", w.rstrip("/")))
+        candidates = [f for f in firsts if f <= mark["seq"]]
+        if candidates:
+            holder = f"{mark['gen']}/{candidates[-1]:020d}"
+            body_text = records_mc(env, "cat", f"r/fbx-journal/{holder}").stdout
+            archived = any(json.loads(l).get("seq") == mark["seq"] for l in body_text.rstrip("\n").split("\n")[:-1])
+        if not archived:
+            time.sleep(2)
+    record("R9b.first_order_archived", t, 0 if archived else 1, segment=holder, order_watermark=mark)
     t = start()
     r = run([str(DEPLOY / "database-backup.sh"), "full"], env={**env, "FBX_POSTGRES_CONTAINER": f"{RESTORED}-postgres-1"}, check=False, timeout=3600)
     s = run([str(DEPLOY / "recovery" / "seal-secrets.sh"), str(RIG / "restored" / "secrets"), str(RIG / "owner" / "recipients"),
