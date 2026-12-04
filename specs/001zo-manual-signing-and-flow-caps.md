@@ -120,11 +120,14 @@ the owner's device or, if it is lost, his seed words loaded into a second device
 ### 2.4 An authorized attempt that was never prepared
 
 **The age.** For an authorized `send` or `bump` with no `withdrawal_prepared`, its age at a record
-is that record's `time` minus the `time` of its `attempt_authorized` record, or 0 when that is
-negative. Both are the writer's trusted clock (spec 1m section 2, "Trusted time"), so replay computes
+is the journal's **high-water time** at that record (the latest record `time` from the
+authorization up to and including that record) minus the `time` of its `attempt_authorized` record.
+It never goes down, so once an attempt has expired it stays expired, even after a clock step back.
+Replay keeps the high-water time as one number, and encoding 4's `pilot` map carries it
+(`time_high`). Both are the writer's trusted clock (spec 1m section 2, "Trusted time"), so replay computes
 the same age. Record times are not monotone across service steps (`last_stamp` is reset each step,
 `crates/fbx-api/src/service.rs:1146`), so a clock step back only makes an attempt look younger, and a
-step forward expires it early: both are safe.
+step forward expires it early, for good: both are safe.
 **`UNPREPARED_MAX` is 60 minutes.**
 
 **New writer and replay rules,** in a mainnet journal:
@@ -133,12 +136,16 @@ step forward expires it early: both are safe.
   minutes, with one exception, R1x. A `cancel` has no age limit: it pays only the house.
 - **R1x (a mined expired attempt).** While the withdrawal's rail is paused and the withdrawal has no
   live completion, a `withdrawal_prepared` of an expired `send` or `bump` is taken even when it is
-  no longer the newest authorization and whatever the withdrawal's state (`requested` or
-  `sending`), and despite the pause's refusal of preparations (spec 1c, "What each flag
-  refuses"). Its `tx` must still carry exactly the authorized terms. While paused it cannot be
-  broadcast (a first broadcast other than a cancel's is refused then), so this exists only to
-  journal bytes the chain already holds, read from our node, so the normal `withdrawal_completed`
-  can book the payment and consume the hold. The custody report of the completion is trusted as
+  no longer the newest authorization, from `requested`, `sending` or `in_flight`, and despite the
+  pause's refusal of preparations (spec 1c, "What each flag refuses"). Its `tx` must carry exactly
+  the authorized terms, and its destination is checked against the authorization (active then),
+  not the inventory now. Such a **recovery preparation** (any preparation of an attempt whose age
+  at it is over 60 minutes) is **never broadcast**: the writer and replay refuse a
+  `withdrawal_broadcast` and a `withdrawal_sent` of it, on any rail state, for ever. The attempt
+  stays expired for R2 and R3 until the withdrawal ends. So R1x only journals bytes the chain
+  already holds, read from our node, so the normal `withdrawal_completed` can book the payment and
+  consume the hold. If the bytes were not in fact mined, they never leave through us, and the
+  cancel path ends the withdrawal as usual. The custody report of the completion is trusted as
   every completion is (spec 1o).
 - **R2.** While a withdrawal has an expired attempt (R1), an `attempt_authorized` for it other than
   a `cancel` is refused.
@@ -159,12 +166,13 @@ at 60.
 1. Authorize a `cancel` that conflicts with **every** live authorized attempt of the withdrawal,
    not only the expired one: on `BTC/bitcoin` it spends at least one outpoint of each (the writer
    already requires this, `ledgers.rs:1530-1548`), and in practice all of them, to the house; on
-   Ethereum it is a zero-value self-send from the house at the live nonce. Spec 1c already takes a cancel from `requested` over an
+   Ethereum it is a zero-value self-send from the house at a live nonce, **one cancel for each live
+   nonce** when a reopened resolution left two live (spec 1c, "Resolution"). Spec 1c already takes a cancel from `requested` over an
    attempt never prepared.
 2. Sign it on the device, prepare it, and broadcast it under the backup gates.
 3. Wait for finality (6 confirmations; the agreed finalized cut on Ethereum).
 4. Both operators end the withdrawal with `withdrawal_failed`, whose `proof` names every live
-   authorized `send` and `bump` with the cancel as its final spender (spec 1c, "Failure"). The hold
+   authorized `send` and `bump` with the cancel at its outpoints or nonce as its final spender (spec 1c, "Failure"). The hold
    returns and R3 lifts.
 5. If the cancel cannot be mined because an earlier attempt was mined instead, step 4 is wrong:
    follow the next paragraph.
@@ -263,7 +271,7 @@ have sent to `over_limit` is refused; an `over_limit` entry is refused when neit
 nor `deposit_day` (step 4) lacked room at its position.
 
 **Snapshot.** Encoding 4's `pilot` map (mainnet state, `crates/fbx-server/src/encoding4.rs:1624-1667`)
-gains two fields, in this order after `highest_fence`: `deposit_day` (pairs [`asset`, `amount`] for
+gains three fields, in this order after `highest_fence`: `time_high` (2.4), `deposit_day` (pairs [`asset`, `amount`] for
 `BTC` and `USDT`: the values in force) and `deposit_daily` (pairs [`account`, `asset`, map `day`
 (uint), `amount`]: the sum for the UTC day of the account's newest credit of the asset; no entry
 before its first credit). The top-level `limits` stays four members wide, so test-journal snapshots
@@ -354,7 +362,9 @@ our system can stop the owner from sending. It is a **procedure**:
   inventory origin) and every `house_funded`, once per transfer identity (a removal and re-inclusion
   counts once), each priced at the higher of its day's high and today's price by spec 1m section 3's
   rule; plus every transfer the watch sees from an owner wallet that has no disposition yet; plus the
-  transfer the owner is about to send, entered by him as a reservation. Its total is against US$300.
+  transfer the owner is about to send, entered by him as a reservation. Reservations are kept in
+  the report's own file until each is matched to a transfer identity, so a send the watch has not
+  yet seen still counts. Its total is against US$300.
 - **Who checks:** the owner runs it immediately before every transfer he sends, and sends only if
   the total with that transfer stays at or under US$300. At 80% it pages. Above 100% the
   owner sends nothing more, and the operators lower `deposit_day` to 0 by `limits_changed`, so that
@@ -415,7 +425,7 @@ test edited to pass.
 
 Wrong builds: the same as slice 0, against Rust.
 
-### Slice 2: the unprepared age (fbx-server), 2.5 days
+### Slice 2: the unprepared age (fbx-server), 3 days
 
 R1, R1x, R2 and R3 in `prepare_event_check` (`ledgers.rs:2718`), the authorization check (`authorize`, `:1472-1560`) and
 `request_check` (`:2418`); the authorization's `time` in state and encoding 4.
@@ -426,7 +436,10 @@ Tests: `a_preparation_61_minutes_after_its_authorization_is_refused`;
 `a_new_request_on_the_rail_waits_until_the_expired_withdrawal_ends`;
 `the_cancel_then_a_failure_with_its_proof_ends_it_and_lifts_the_wait`;
 `a_mined_expired_send_is_prepared_from_chain_bytes_while_paused_and_completed`;
-`a_mined_expired_send_is_refused_while_the_rail_is_open`; `a_negative_age_is_zero`;
+`a_mined_expired_send_is_refused_while_the_rail_is_open`;
+`a_recovery_preparation_is_never_broadcast_after_resume_and_keeps_r3`;
+`a_recovery_preparation_from_in_flight_to_a_since_removed_wallet_is_taken`;
+`expiry_survives_a_clock_step_back`; `two_live_nonces_need_two_cancels`; `a_negative_age_is_zero`;
 `a_restore_computes_the_same_age`. They fail today: nothing reads an authorization's age
 (`ledgers.rs:2718-2770`).
 
@@ -464,9 +477,10 @@ Wrong builds: renew only when asked to sign; keep the signature after a token ch
 
 The runbook rows for 3.3 (BTC reset), 3.5 (phase change), 3.6 (budget), 3.7 (bot funding) and 2.4
 (an expired attempt). The daily funding report (3.6), with a test that a planted fourth deposit
-crosses 80% and pages, and that an unconfirmed transfer and a reservation count. Fails today: there is no report.
+crosses 80% and pages, and that an unconfirmed transfer and a reservation count, also for two sends before the watch sees
+either. Fails today: there is no report.
 
-**Total: 13 agent-days.** Slices 0 to 2 are gate G1 of the plan (it priced 5 days for the cap key
+**Total: 13.5 agent-days.** Slices 0 to 2 are gate G1 of the plan (it priced 5 days for the cap key
 alone; the age rule adds the rest). Slice 4 sits inside Variant M's adapter estimate.
 
 ## 5. Build or buy
@@ -493,4 +507,23 @@ alone; the age rule adds the rest). Slice 4 sits inside Variant M's adapter esti
 
 ## 7. Review
 
-Adversarial review by Codex: see the PR for each finding and its ruling.
+Codex (`gpt-6.1-terra`, high effort, read-only), two rounds, 2026-12-04. Every finding was accepted
+and fixed; none was rebutted.
+
+| Round | Finding | Ruling |
+| --- | --- | --- |
+| 1 P1 | The full transaction and fee are not authorized before signing | Fixed in the adapter (2.3 item 4). A digest in `attempt_authorized` was declined: a format change for a check the adapter and the device screen already make |
+| 1 P1 | A mined expired attempt had no record; `house_adjusted` cannot end the withdrawal | Fixed: R1x journals the chain's bytes while paused and the completion ends it |
+| 1 P1 | Record times are not monotone across steps | Fixed: deposit days never move back (3.2); ages use the high-water time (2.4) |
+| 1 P2 | Expiry does not bound how long a hold is stuck | Fixed: the claim now says liveness rests on the device or the seed-word recovery signer |
+| 1 P2 | One cancel may not cover every live attempt | Fixed: the cancel conflicts with each live attempt |
+| 1 P2 | The budget report can be stale | Fixed: run before each transfer, with unseen transfers and a reservation |
+| 1 P2 | `net` 0 does not stop credits; cycling makes room | Fixed: text corrected; `deposit_day` 0 stops credits |
+| 1 P3 | Phase-2 resume threshold contradicted spec 1m | Fixed in spec 1m |
+| 2 P1 | An R1x preparation could be broadcast after resume | Fixed: a recovery preparation is never broadcast, and R3 stays until the withdrawal ends |
+| 2 P2 | Expiry could reverse after a clock step back | Fixed: the high-water time |
+| 2 P2 | R1x missed `in_flight` and a since-removed destination | Fixed |
+| 2 P2 | Two live Ethereum nonces need two cancels | Fixed |
+| 2 P2 | A send not yet seen could fall out of the report | Fixed: reservations persist until matched |
+
+The round-2 fixes were not reviewed again (two rounds were the cap for this task).

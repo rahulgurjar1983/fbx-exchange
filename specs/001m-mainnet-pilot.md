@@ -41,7 +41,8 @@ accepts that loss.
   seconds, discarding whatever it returns. **A manual adapter** (plan 1zo section 2, Variant M) is
 instead held by continuous renewal, discards any signature on a lease change, keeps no copy
 outside its memory and the journal, and cannot prepare a `send` or `bump` more than 60 minutes after
-its authorization; the 10 and 5 second rules bind the custody service only. A correctly running service broadcasts only bytes that are
+its authorization, except to journal bytes already mined while the rail is paused, never to be
+broadcast (plan 1zo R1x); the 10 and 5 second rules bind the custody service only. A correctly running service broadcasts only bytes that are
   journaled and inside the verified run. **What this guarantees:** fenced authorization and journal
   admission, not that two processes can never produce a signature: a stalled old call may still
   return one after a new holder starts. Those bytes are never journaled and never broadcast by a
@@ -439,7 +440,7 @@ is in the line checker, its self-test and the vectors before any Rust.
     its UTC day is `over_limit`, is credited out only with room on the day of the credit out, and
     replay and a snapshot restore agree.
 35. **An unprepared attempt expires** (plan 1zo slice 2). A `send` or `bump` is never prepared more
-    than 60 minutes after its authorization; then only a cancel is authorized, and the rail takes no
+    than 60 minutes after its authorization, except as a never-broadcast recovery preparation (R1x); then only a cancel is authorized, and the rail takes no
     new request until the withdrawal ends.
 
 ## Decisions for Rahul at gate 1
