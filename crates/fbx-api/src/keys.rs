@@ -717,8 +717,9 @@ impl Keys {
         Ok(count)
     }
 
-    /// Clears pending revocations absent from the journal. Returns live journal keys whose rows
-    /// are missing or revoked without a pending revocation, ordered by id. Pending revocations
+    /// Clears pending revocations absent from the journal, and revokes a row the journal revoked
+    /// while the row, restored from an older backup, still holds it (plan 1zp). Returns live
+    /// journal keys whose rows are missing or revoked without a pending revocation, ordered by id. Pending revocations
     /// for keys present in the journal are left alone and omitted.
     ///
     /// # Errors
@@ -742,6 +743,15 @@ impl Keys {
                 && !journal.iter().any(|key| key.id.as_slice() == id)
             {
                 tx.execute("UPDATE api_key SET pending_kind = NULL, pending_generation = NULL, pending_seq = NULL WHERE id = $1", &[&id]).await?;
+            }
+            if pending.is_none()
+                && row.get::<_, &str>(1) != "revoked"
+                && journal
+                    .iter()
+                    .any(|key| key.revoked && key.id.as_slice() == id)
+            {
+                tx.execute("UPDATE api_key SET state = 'revoked' WHERE id = $1", &[&id])
+                    .await?;
             }
         }
         let mut result = Vec::new();
