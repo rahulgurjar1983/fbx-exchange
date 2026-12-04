@@ -207,10 +207,27 @@ resource "aws_iam_role" "dlm" {
   })
 }
 
-resource "aws_iam_role_policy_attachment" "dlm" {
-  provider   = aws.primary
-  role       = aws_iam_role.dlm.name
-  policy_arn = "arn:aws:iam::aws:policy/service-role/AWSDataLifecycleManagerServiceRole"
+resource "aws_iam_role_policy" "dlm" {
+  provider = aws.primary
+  name     = "fbx-pilot-dlm-snapshots"
+  role     = aws_iam_role.dlm.name
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Sid      = "Snapshots"
+        Effect   = "Allow"
+        Action   = ["ec2:CreateSnapshot", "ec2:CreateSnapshots", "ec2:DeleteSnapshot", "ec2:DescribeInstances", "ec2:DescribeVolumes", "ec2:DescribeSnapshots"]
+        Resource = ["*"]
+      },
+      {
+        Sid      = "TagSnapshots"
+        Effect   = "Allow"
+        Action   = ["ec2:CreateTags"]
+        Resource = ["arn:aws:ec2:*::snapshot/*"]
+      },
+    ]
+  })
 }
 
 resource "aws_dlm_lifecycle_policy" "exchange_disk" {
@@ -236,5 +253,5 @@ resource "aws_dlm_lifecycle_policy" "exchange_disk" {
       }
     }
   }
-  depends_on = [aws_iam_role_policy_attachment.dlm]
+  depends_on = [aws_iam_role_policy.dlm]
 }
