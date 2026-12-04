@@ -132,11 +132,17 @@ wallet, so the second job is gone. The first job is done by five mechanisms inst
    amount and inputs or nonce, not the full transaction or its fee (spec 1c, "What replay cannot
    check"), and a format change to authorize a digest is not worth it here. So before the device is
    asked, the adapter decodes the unsigned transaction itself (rust-bitcoin; Alloy for Ethereum) and
-   refuses it unless: on Bitcoin, the inputs are exactly the authorized outpoints, one output pays
-   exactly `amount` to `destination`, any other output pays the journaled house address, and the
-   fee, from input values read on our own node, is at most the cap; on Ethereum, chain id 1, the
-   house as sender, the authorized nonce, `to` the pinned Tether contract, calldata exactly
-   `transfer(destination, amount)`, value 0, and the fee bound at most the cap. The owner checks
+   refuses it unless it matches its attempt kind and rail. Every kind: the inputs are exactly the
+   authorized outpoints (Bitcoin) or the sender and nonce are the authorized ones (Ethereum), and
+   the fee, from input values read on our own node or the fee bound, is at most the cap. The chain
+   id and token are the rail's, per plan 1zr section 3: chain id 1 and Tether's pinned contract on
+   a mainnet journal, the network's chain id (11,155,111 Sepolia, 31,337 anvil) and the rail's
+   `token` on a rehearsal journal; `tb` or `bcrt` Bitcoin addresses there. **`send` or `bump` of a
+   withdrawal:** on Bitcoin one output pays exactly `amount` to `destination` and any other pays
+   the journaled house address; on Ethereum the house is the sender, `to` is the token,
+   calldata exactly `transfer(destination, amount)`, value 0. **`cancel`:** on Bitcoin every output
+   pays the journaled house address; on Ethereum a zero-value, empty-data transaction from the
+   house to itself. **House operations** (1zr sweeps and top-ups) follow 1zr check 4's terms. The owner checks
    destination, amount and fee again on the device's own screen. After signing, the adapter decodes
    the signed transaction and refuses it unless its unsigned part is byte for byte the one it made.
 5. **A maximum age for an unprepared attempt,** checked by the writer and by replay (2.4). After it,
@@ -170,19 +176,24 @@ step forward expires it early, for good: both are safe.
 
 - **R1.** A `withdrawal_prepared` of a `send` or `bump` is refused when its age is more than 60
   minutes, with one exception, R1x. A `cancel` has no age limit: it pays only the house.
-- **R1x (a mined expired attempt).** While the withdrawal's rail is paused and the withdrawal has no
-  live completion, a `withdrawal_prepared` of an expired `send` or `bump` is taken even when it is
+- **R1x (a mined expired attempt).** While the withdrawal's rail is paused, the withdrawal has no
+  live completion, and it has only one live nonce (on Ethereum; always on Bitcoin), a
+  `withdrawal_prepared` of an expired `send` or `bump` is taken even when it is
   no longer the newest authorization, from `requested`, `sending` or `in_flight`, and despite the
   pause's refusal of preparations (spec 1c, "What each flag refuses"). Its `tx` must carry exactly
   the authorized terms, and its destination is checked against the authorization (active then),
   not the inventory now. Such a **recovery preparation** (any preparation of an attempt whose age
   at it is over 60 minutes) is **never broadcast**: the writer and replay refuse a
   `withdrawal_broadcast` and a `withdrawal_sent` of it, on any rail state, for ever. The attempt
-  stays expired for R2 and R3 until the withdrawal ends. So R1x only journals bytes the chain
-  already holds, read from our node, so the normal `withdrawal_completed` can book the payment and
-  consume the hold. If the bytes were not in fact mined, they never leave through us, and the
-  cancel path ends the withdrawal as usual. The custody report of the completion is trusted as
-  every completion is (spec 1o).
+  stays expired for R2 and R3 until the withdrawal ends. **The bytes enter the journal only with their final inclusion:** an R1x preparation is
+  taken only in the same writer transaction as a `withdrawal_completed` of that attempt, which
+  follows it; the internal call takes both together (the completion's block at the rail's
+  finality: 6 confirmations, or the agreed finalized cut on Ethereum, read by the adapter from our
+  node or both providers), and the writer and replay refuse an R1x preparation not followed in its
+  transaction by that completion. So a journal reader never sees bytes that are not already final
+  on chain, and nothing can race the cancel with them. The completion books the payment and
+  consumes the hold. The custody report of the completion is trusted as every completion is
+  (spec 1o).
 - **R2.** While a withdrawal has an expired attempt (R1), an `attempt_authorized` for it other than
   a `cancel` is refused.
 - **R3.** While any withdrawal on a rail has an expired attempt, a `withdrawal_requested` on that
@@ -217,8 +228,12 @@ at 60.
 breaking section 2.3 item 3, or by a crash after a broadcast that no correct adapter makes),
 reconciliation shows the outflow as a shortage and pauses the rail (spec 1m section 5). The adapter
 then reads the mined transaction from our node and prepares it under R1x; the completion books the
-payment, consumes the hold and ends the withdrawal; any cancel authorized for it dies as a
-conflicting spend. The hold is never returned for a payment that landed. A reorganisation reopens
+payment, consumes the hold and ends the withdrawal; a cancel authorized at the same outpoints or
+nonce dies as a conflicting spend. **Two live Ethereum nonces** (a reopened resolution, spec 1c,
+"Resolution") are out of R1x's reach: a cancel at the other nonce does not conflict and could still
+be mined with gas no record books. That case keeps spec 1c's existing "left to hands" path: the
+rail stays paused and the operators close it by hand. It needs a reorganisation below the
+finalized cut and a leaked signature together. The hold is never returned for a payment that landed. A reorganisation reopens
 the completion as for any completion (spec 1c). Both operators resume the rail once reconciliation
 is clean.
 
@@ -480,6 +495,8 @@ Tests: `a_preparation_61_minutes_after_its_authorization_is_refused`;
 `a_mined_expired_send_is_prepared_from_chain_bytes_while_paused_and_completed`;
 `a_mined_expired_send_is_refused_while_the_rail_is_open`;
 `a_recovery_preparation_is_never_broadcast_after_resume_and_keeps_r3`;
+`a_recovery_preparation_without_its_final_completion_in_the_same_transaction_is_refused`;
+`r1x_is_refused_with_two_live_nonces`;
 `a_recovery_preparation_from_in_flight_to_a_since_removed_wallet_is_taken`;
 `expiry_survives_a_clock_step_back`; `two_live_nonces_need_two_cancels`; `a_negative_age_is_zero`;
 `a_restore_computes_the_same_age`. They fail today: nothing reads an authorization's age
@@ -507,6 +524,7 @@ Tests: `renews_every_ten_seconds_while_the_owner_signs_for_five_minutes`;
 `a_restart_resumes_the_same_terms_under_a_higher_token`;
 `refuses_to_ask_the_device_for_an_attempt_older_than_fifty_minutes`;
 `refuses_an_unsigned_transaction_with_an_extra_output_or_wrong_calldata`;
+`signs_a_bitcoin_and_an_ethereum_cancel`; `a_rehearsal_transaction_uses_the_network_chain_id_and_rail_token`;
 `the_recovery_signer_from_seed_words_signs_a_cancel`;
 `never_writes_signed_bytes_to_disk` (the test reads the adapter's whole data directory after a run);
 `a_signed_transaction_with_other_terms_or_a_fee_above_the_cap_is_refused_before_posting`.
@@ -552,8 +570,8 @@ alone; the age rule adds the rest). Slice 4 sits inside Variant M's adapter esti
 
 ## 7. Review
 
-Codex (`gpt-6.1-terra`, high effort, read-only), two rounds, 2026-12-04. Every finding was accepted
-and fixed; none was rebutted.
+Codex (`gpt-6.1-terra`, high effort, read-only), three rounds, 2026-12-04. Every finding was accepted
+and fixed, one (round 3, two nonces) in part.
 
 | Round | Finding | Ruling |
 | --- | --- | --- |
@@ -571,4 +589,9 @@ and fixed; none was rebutted.
 | 2 P2 | Two live Ethereum nonces need two cancels | Fixed |
 | 2 P2 | A send not yet seen could fall out of the report | Fixed: reservations persist until matched |
 
-The round-2 fixes were not reviewed again (two rounds were the cap for this task).
+| 3 P1 | R1x bytes in the journal could be broadcast by a journal reader and race the cancel | Fixed: an R1x preparation is taken only in one transaction with its final completion |
+| 3 P2 | The adapter's checks covered only sends on mainnet | Fixed: checks by attempt kind and rail, cancels and rehearsal chain ids and tokens included |
+| 3 P2 | With two live Ethereum nonces a completion does not kill the other cancel | Fixed in part: R1x is refused then, and that case keeps spec 1c's "left to hands" path; per-nonce booking of a stray cancel's gas was declined as out of proportion to a case needing a deep reorg and a leaked signature together |
+
+Round 3 (coordinator's request) covered the round-2 fixes, the rehearsal-journal change and the
+shared format gate with plan 1zr. Its fixes were not reviewed again.
