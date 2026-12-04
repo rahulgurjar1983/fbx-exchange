@@ -51,6 +51,7 @@ DSN=postgres://kratos:$kratos@postgres:5432/kratos?sslmode=disable
 SECRETS_COOKIE=$(openssl rand -hex 32)
 SECRETS_CIPHER=$(openssl rand -hex 16)
 ENV
+printf 'PGBACKREST_REPO1_CIPHER_PASS=%s\n' "$(openssl rand -hex 32)" > "$tmp/pgbackrest.env"
 printf '*\n' > "$tmp/.gitignore"
 chmod 600 "$tmp"/* "$tmp/.gitignore"
 chmod 700 "$tmp"
