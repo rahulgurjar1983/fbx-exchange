@@ -6949,3 +6949,31 @@ async fn a_launch_beside_names_only_generations() {
         );
     }
 }
+
+#[tokio::test]
+async fn restore_refuses_a_malformed_command_before_it_connects() {
+    for args in [
+        vec!["restore"],
+        vec!["restore", "rewind"],
+        vec!["restore", "catch-up", "--generation", "5a0e7c21"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_fbx-exchange"))
+            .args(&args)
+            .env_clear()
+            .env("FBX_JOURNAL_URL", "postgres://unused@127.0.0.1:1/unused")
+            .env("FBX_BUCKET", "unused")
+            .output()
+            .await
+            .expect("the binary runs");
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("restore check") && stderr.contains("restore catch-up"),
+            "{args:?}: {stderr}"
+        );
+        assert!(
+            !stderr.contains("no answer"),
+            "{args:?} connected: {stderr}"
+        );
+    }
+}
