@@ -15,6 +15,10 @@ services:
       default: {}
       s3: {}
   exchange:
+    environment:
+      AWS_ACCESS_KEY_ID: ${FBX_RIG_S3_USER:?FBX_RIG_S3_USER must name this host's records user}
+    env_file:
+      - ${FBX_RIG_HOST_S3:?FBX_RIG_HOST_S3 must name this host's records credentials}
     depends_on: !override
       install: { condition: service_completed_successfully }
       chrony: { condition: service_started }

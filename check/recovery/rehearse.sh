@@ -5,11 +5,14 @@ root="$(cd "$(dirname "$0")/../.." && pwd -P)"
 for tool in docker python3 openssl awk; do command -v "$tool" >/dev/null || { echo "$tool is required" >&2; exit 1; }; done
 rc=0
 for phase in up seed traffic restore fence measure evidence; do
+  if [ "$rc" != 0 ] && [ "$phase" != measure ] && [ "$phase" != evidence ]; then
+    echo "== phase $phase not run: an earlier phase stopped"
+    continue
+  fi
   echo "== phase $phase $(date -u +%FT%TZ) load $(cut -d' ' -f1 /proc/loadavg)"
   if ! python3 -u "$root/check/recovery/rehearsal.py" "$phase"; then
     echo "== phase $phase FAILED"
     rc=1
-    [ "$phase" = restore ] || [ "$phase" = fence ] || [ "$phase" = measure ] || break
   fi
 done
 echo "== steps"

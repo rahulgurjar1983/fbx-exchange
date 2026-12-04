@@ -91,7 +91,10 @@ def files(extra=()):
     return out
 
 
-def stack_env(secrets_dir, invites_dir):
+HOST_USERS = {"primary": "fbx-exchange-primary", "restored": "fbx-exchange-restored"}
+
+
+def stack_env(secrets_dir, invites_dir, host="primary"):
     e = {k_: v for k_, v in os.environ.items() if not k_.startswith(("FBX_", "AWS_", "PGBACKREST_"))}
     e.update({
         "FBX_SECRETS": str(secrets_dir), "FBX_INVITES_DIR": str(invites_dir), "FBX_ENVIRONMENT": "certification",
@@ -101,8 +104,28 @@ def stack_env(secrets_dir, invites_dir):
         "FBX_RIG_NETWORK": NETWORK, "FBX_RIG_DIR": str(RIG),
         "FBX_DATABASE_BACKUP_BUCKET": BACKUP_BUCKET, "FBX_DATABASE_BACKUP_REGION": "us-west-2",
         "FBX_DATABASE_BACKUP_ENDPOINT": "dbbackup",
+        "FBX_RIG_S3_USER": HOST_USERS[host], "FBX_RIG_HOST_S3": str(RIG / "hosts" / host / "s3.env"),
     })
     return e
+
+
+class StopLine(Exception):
+    pass
+
+
+def stop_unless(ok, why):
+    if not ok:
+        raise StopLine(why)
+
+
+def host_user(env, host):
+    secret = secrets.token_hex(24)
+    records_mc(env, "admin", "user", "add", "r", HOST_USERS[host], secret)
+    records_mc(env, "admin", "policy", "attach", "r", "fbx-journal", "--user", HOST_USERS[host])
+    path = RIG / "hosts" / host / "s3.env"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"AWS_SECRET_ACCESS_KEY={secret}\n")
+    os.chmod(path, 0o600)
 
 
 def compose(project, env, *args, extra=(), timeout=1800, check=True):
@@ -153,7 +176,7 @@ def phase_up():
     if RIG.exists() and any(p.name not in ("rehearsal.log",) for p in RIG.iterdir()):
         raise RuntimeError(f"{RIG} is not empty: run clean first")
     RIG.mkdir(parents=True, exist_ok=True)
-    for d in ("owner", "s3/certs", "primary", "old-host", "restored", "keys", "evidence"):
+    for d in ("owner", "s3/certs", "primary", "old-host", "restored", "keys", "evidence", "operator/invites", "hosts"):
         (RIG / d).mkdir(parents=True, exist_ok=True)
     run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "3", "-subj", "/CN=dbbackup",
          "-addext", "subjectAltName=DNS:dbbackup,IP:127.0.0.1", "-keyout", str(RIG / "s3/certs/private.key"),
@@ -179,9 +202,10 @@ def phase_up():
                                               "pgbackrest version; age --version"]).stdout.strip())
     t = start()
     run(["docker", "network", "create", NETWORK], check=False)
-    s3env = {**stack_env(RIG / "s3" / "secrets", RIG / "primary" / "invites")}
+    s3env = stack_env(RIG / "s3" / "secrets", RIG / "primary" / "invites")
     s3_compose(s3env, "up", "-d", "--wait", "minio", "dbbackup")
     s3_compose(s3env, "run", "--rm", "storage")
+    host_user(env, "primary")
     state["dbbackup_port"] = int(s3_compose(s3env, "port", "dbbackup", "9000").stdout.strip().rsplit(":", 1)[1])
     aws_cli(env, "s3api", "create-bucket", "--bucket", BACKUP_BUCKET, "--object-lock-enabled-for-bucket")
     aws_cli(env, "s3api", "put-object-lock-configuration", "--bucket", BACKUP_BUCKET, "--object-lock-configuration",
@@ -246,6 +270,7 @@ def phase_seed():
             raise RuntimeError(f"a revoked key still answers {status}")
     state.update({"users": users, "revoked": revoked})
     save(state)
+    shutil.copy(RIG / "primary" / "invites" / "invites", RIG / "operator" / "invites" / "invites")
     record("seed", t, 0, users=len(users), keys=sum(len(u["keys"]) for u in users), revoked=len(revoked))
     t = start()
     r = run([str(DEPLOY / "recovery" / "seal-secrets.sh"), str(RIG / "primary" / "secrets"), str(RIG / "owner" / "recipients"),
@@ -320,22 +345,95 @@ def phase_traffic_and_disaster():
     head = run(["docker", "exec", f"{PRIMARY}-postgres-1", "psql", "-X", "-At", "-U", "postgres", "-d", "journal", "-c",
                 "SELECT max(seq) FROM journal"]).stdout.strip()
     record("traffic", t, 0, attempts=driver.attempts, acked=len(driver.acked), failures=driver.failures, journal_head=head)
+    late_changes(state, env, stack)
     td = start()
-    run(["docker", "compose", "-p", PRIMARY, *files(), "kill"], env=env, timeout=300)
     disaster_at = now()
+    run(["docker", "compose", "-p", PRIMARY, *files(), "kill"], env=env, timeout=300)
+    killed_at = now()
     driver.stop.set()
     for th in driver.threads:
         th.join(timeout=60)
-    acked_before = [a for a in driver.acked if a["at"] <= disaster_at]
+    acked_before = [a for a in driver.acked if a["at"] <= killed_at]
+    run(["docker", "volume", "create", "g14-old-host-postgres"])
+    run(["docker", "run", "--rm", "-v", f"{PRIMARY}_postgres:/from:ro", "-v", "g14-old-host-postgres:/to", "alpine", "sh", "-c", "cp -a /from/. /to/"])
     compose(PRIMARY, env, "down", "-v", "--remove-orphans", timeout=600)
     shutil.rmtree(RIG / "primary" / "secrets")
     left = run(["docker", "volume", "ls", "-q", "--filter", f"label=com.docker.compose.project={PRIMARY}"]).stdout.split()
     (RIG / "evidence" / "acked.json").write_text(json.dumps(acked_before))
     last = max(acked_before, key=lambda a: a["seq"]) if acked_before else None
-    state.update({"disaster_at": disaster_at, "last_acked": last, "acked_count": len(acked_before)})
+    state.update({"disaster_at": disaster_at, "killed_at": killed_at, "last_acked": last, "acked_count": len(acked_before)})
     save(state)
-    record("disaster", td, 0, killed_at=utc(disaster_at), volumes_left=left, secrets_left=(RIG / "primary" / "secrets").exists(),
-           acked=len(acked_before), last_acked_seq=last and last["seq"])
+    record("disaster", td, 0, disaster_at=utc(disaster_at), killed_at=utc(killed_at), volumes_left=left,
+           secrets_left=(RIG / "primary" / "secrets").exists(), acked=len(acked_before), last_acked_seq=last and last["seq"],
+           old_host_disk_kept_for_the_fence_variant="g14-old-host-postgres")
+
+
+def signed_in(stack, user):
+    c, status, _ = pil.password_login(stack, user["address"], user["password"])
+    status, who, user["step"] = pil.second_factor(c, user["secret"], user["step"])
+    return c, status, who
+
+
+def late_changes(state, env, stack):
+    users = {u["label"]: u for u in state["users"]}
+    sessions = {}
+    for label in ("u2", "u3", "u4"):
+        c, status, who = signed_in(stack, users[label])
+        if status != 200 or who.get("authenticator_assurance_level") != "aal2":
+            raise RuntimeError(f"{label} could not reach aal2 before the late changes: {status}")
+        sessions[label] = c
+    t = start()
+    pg = lambda sql: run(["docker", "exec", f"{PRIMARY}-postgres-1", "psql", "-X", "-At", "-U", "postgres", "-c", sql]).stdout.strip()
+    switched = pg("SELECT pg_walfile_name(pg_switch_wal())")
+    deadline = now() + 60
+    while now() < deadline and pg("SELECT coalesce(last_archived_wal, '') FROM pg_stat_archiver") < switched:
+        time.sleep(1)
+    archived = pg("SELECT coalesce(last_archived_wal, '') FROM pg_stat_archiver")
+    window_from = now()
+    late = {"switched_wal": switched, "archived_wal": archived, "window_from": utc(window_from)}
+    address = f"late-{secrets.token_hex(4)}@example.test"
+    k_invites = [RIG / "primary" / "invites" / "invites", RIG / "operator" / "invites" / "invites"]
+    for path in k_invites:
+        with path.open("a") as f:
+            f.write(address + "\n")
+    password = secrets.token_urlsafe(18)
+    c = pil.register(stack, address, password)
+    if c is None:
+        raise RuntimeError("the late user could not register")
+    c, status, _ = pil.password_login(stack, address, password)
+    secret, step = pil.enrol(c, 0)
+    if secret is None:
+        raise RuntimeError(f"the late user could not enrol TOTP: {step}")
+    status, session = pil.v1(stack, c, "GET", "/v1/session")
+    late_account = session.get("account") if isinstance(session, dict) else None
+    pil.v1(stack, c, "POST", "/v1/faucet")
+    status, answer = pil.v1(stack, c, "POST", "/v1/orders", {"client_id": 1, "side": "buy", "price": state["resting_base"] - 7000, "lots": 1, "tif": "gtc"})
+    late["user"] = {"address": address, "password": password, "secret": secret, "step": step, "account": late_account,
+                    "order_status": status, "order": answer if isinstance(answer, dict) else str(answer)}
+    status, key = pil.v1(stack, sessions["u2"], "POST", "/v1/keys", {"scope": "trade", "ranges": []})
+    path = RIG / "keys" / "u2-late.json"
+    path.write_text(json.dumps({"account": users["u2"]["account"], "id": key.get("id"), "scope": "trade", "secret": key.get("secret")}))
+    os.chmod(path, 0o600)
+    late["new_key"] = {"user": "u2", "status": status, "path": str(path), "works_before": fbx_request.signed(stack.base, str(path), "GET", "/v1/balance")[0]}
+    revoked = users["u3"]["keys"][1]
+    key_id = json.loads(Path(revoked).read_text())["id"]
+    status, _ = pil.v1(stack, sessions["u3"], "DELETE", f"/v1/keys/{key_id}")
+    late["revoked_key"] = {"user": "u3", "status": status, "path": revoked, "refused_before": fbx_request.signed(stack.base, revoked, "GET", "/v1/balance")[0]}
+    new_password = secrets.token_urlsafe(18)
+    flow = pil.k.start(sessions["u4"], "settings")
+    status, answer = pil.k.submit(sessions["u4"], "settings", flow, {"method": "password", "password": new_password})
+    late["password_change"] = {"user": "u4", "status": status, "state": answer.get("state") if isinstance(answer, dict) else None,
+                               "new_password": new_password}
+    late["window_to"] = utc(now())
+    late["window_seconds"] = round(now() - window_from, 1)
+    state["late"] = late
+    save(state)
+    ok = (late["user"]["order_status"] == 200 and late["new_key"]["works_before"] == 200 and late["revoked_key"]["refused_before"] == 401
+          and late["password_change"]["state"] == "success" and late["window_seconds"] < 55 and archived >= switched)
+    record("late.changes", t, 0 if ok else 1, **{k_: v for k_, v in late.items() if k_ != "user"},
+           late_user_account=late_account, late_order_status=late["user"]["order_status"])
+    if not ok:
+        raise RuntimeError("the late changes did not all happen inside the loss window")
 
 
 def records_mc(env, *args, check=True):
@@ -397,224 +495,372 @@ def balances_at(items, seq):
 
 
 def restored_env():
-    return stack_env(RIG / "restored" / "secrets", RIG / "primary" / "invites")
+    return stack_env(RIG / "restored" / "secrets", RIG / "operator" / "invites", "restored")
 
 
 def compose_text(project):
     return " ".join(["-p", project, *files()])
 
 
+def verify_r1(user_info):
+    stop_unless("disabled" in user_info, f"R1: the old host's records user is not disabled: {user_info[-200:]}")
+
+
+def verify_r2(rc, stdout):
+    end = re.search(r"^end: (\S+) (\S+)$", stdout, re.M)
+    stop_unless(rc == 0 and end and re.search(r"^stop: end$", stdout, re.M) and re.search(r", 0 not on the chain$", stdout, re.M)
+                and not re.search(r"^not on the chain: ", stdout, re.M),
+                f"R2: the archive walk did not end cleanly (exit {rc}): {stdout[-300:]}")
+    return f"{end.group(1)}:{end.group(2)}"
+
+
+def verify_r3(volumes, invites_from):
+    stop_unless(not volumes, f"R3: the new stack already has volumes {volumes}")
+    stop_unless("operator" in str(invites_from), f"R3: the invite list does not come from the operator's copy: {invites_from}")
+
+
+def verify_r4(rc, stdout, master_key_present):
+    stop_unless(rc == 0 and "unsealed secrets/" in stdout and master_key_present, f"R4: unseal failed (exit {rc}): {stdout[-300:]}")
+
+
+def verify_r5(rc, said):
+    stop_unless(rc == 0 and "restore command end: completed successfully" in said and "restored into" in said,
+                f"R5: the database restore did not report success (exit {rc}): {said[-300:]}")
+
+
+def verify_r6(in_recovery, head_rc, head):
+    stop_unless(in_recovery == "f" and head_rc == 0 and head.isdigit(),
+                f"R6: PostgreSQL is in recovery ({in_recovery}) or the restored cluster holds no journal ({head_rc} {head!r})")
+
+
+def verify_r7(rc, head, h_archive):
+    stop_unless(rc in (0, 4) and head == h_archive, f"R7: catch-up exit {rc}, head {head} is not the archive's {h_archive}")
+
+
+def verify_r8(rc, stdout, lost_expected):
+    lost = sorted(re.findall(r"^lost-owner (\S+) ", stdout, re.M))
+    stop_unless(rc == 0 and re.search(r"^PASS ", stdout, re.M), f"R8: prove-accounts refused (exit {rc}): {stdout[-400:]}")
+    stop_unless(lost == sorted(lost_expected), f"R8: lost owners {lost}, expected exactly {sorted(lost_expected)}")
+
+
+def verify_r9a(status, answer):
+    stop_unless(status == 200 and isinstance(answer, dict) and answer.get("reply") == "accepted",
+                f"R9: the first new order was not accepted: {status} {str(answer)[:200]}")
+
+
+def verify_r9(raw, expected):
+    wrong = {k_: (raw.get(k_), v) for k_, v in expected.items() if raw.get(k_) not in (v if isinstance(v, tuple) else (v,))}
+    stop_unless(not wrong, f"R9: answers differ from the runbook's expectations: {wrong}")
+
+
+def verify_r9b(archived):
+    stop_unless(archived, "R9: the first new order is not in an archived segment")
+
+
+def verify_p(problems):
+    stop_unless(not problems, f"proofs: {problems}")
+
+
+def restore_steps(steps):
+    for name, step in steps:
+        t = start()
+        try:
+            extra = step() or {}
+        except StopLine as e:
+            record(name, t, 1, stop_line=str(e))
+            raise SystemExit(f"STOP at {name}: {e}")
+        record(name, t, 0, **extra)
+
+
 def phase_restore():
     state = load()
     env = restored_env()
-    t = start()
-    new_secret = secrets.token_hex(24)
-    records_mc(env, "admin", "user", "add", "r", "fbx-exchange", new_secret)
-    state["rotated_s3_secret"] = new_secret
-    save(state)
-    record("R1.fence", t, 0, how="records MinIO user fbx-exchange secret rotated (rig stand-in for revoking the writer role's sessions)")
-    t = start()
-    root = [l.split("=", 1)[1] for l in (RIG / "s3" / "secrets" / "minio.env").read_text().splitlines() if l.startswith("MINIO_ROOT_PASSWORD=")][0]
-    walk = run(["docker", "run", "--rm", "--network", NETWORK, "-e", "FBX_BUCKET=fbx-journal", "-e", "AWS_ENDPOINT_URL=http://minio:9000",
-                "-e", "FBX_S3_PATH_STYLE=1", "-e", "AWS_ACCESS_KEY_ID=fbx", "-e", f"AWS_SECRET_ACCESS_KEY={root}", "-e", "AWS_REGION=us-east-1",
-                "fbx-exchange:g14", "check-records"], env=env, check=False, timeout=3600)
-    (RIG / "evidence" / "R2-check-records.txt").write_text(walk.stdout + walk.stderr)
-    end = re.search(r"^end: (\S+) (\S+)$", walk.stdout, re.M)
-    h_archive = end and f"{end.group(1)}:{end.group(2)}"
-    state["h_archive"] = h_archive
-    save(state)
-    record("R2.archive_head", t, walk.returncode, h_archive=h_archive, walk=walk.stdout.strip()[-400:])
-    t = start()
-    if (RIG / "restored" / "secrets").exists():
-        raise RuntimeError("restored secrets already exist")
-    left = run(["docker", "volume", "ls", "-q", "--filter", f"label=com.docker.compose.project={RESTORED}"]).stdout.split()
-    record("R3.new_stack", t, 0 if not left else 1, volumes=left)
-    t = start()
-    r = run([str(DEPLOY / "recovery" / "unseal-secrets.sh"), BACKUP_BUCKET, "newest", str(RIG / "owner" / "identity"),
-             str(RIG / "restored" / "secrets")], env=seal_env(env, state), check=False)
-    expected = "unsealed secrets/" in r.stdout and (RIG / "restored" / "secrets" / "master_key").exists()
-    record("R4.unseal", t, 0 if r.returncode == 0 and expected else 1, out=(r.stdout + r.stderr).strip()[-400:])
-    if r.returncode or not expected:
-        raise RuntimeError("R4 failed")
-    for name, key in (("exchange.env", "AWS_SECRET_ACCESS_KEY"), ("storage.env", "FBX_S3_SECRET")):
-        path = RIG / "restored" / "secrets" / name
-        path.write_text("".join(f"{key}={new_secret}\n" if l.startswith(key + "=") else l + "\n" for l in path.read_text().splitlines()))
-    t = start()
-    r = run([str(DEPLOY / "recovery" / "restore-database.sh"), "newest"], env={**env, "FBX_COMPOSE": compose_text(RESTORED)},
-            check=False, timeout=7200)
-    said = r.stdout + r.stderr
-    expected = "restore command end: completed successfully" in said and "restored into" in said
-    record("R5.restore_database", t, 0 if r.returncode == 0 and expected else 1, script_rc=r.returncode, out=said.strip()[-600:])
-    if r.returncode or not expected:
-        raise RuntimeError("R5 failed")
-    t = start()
-    compose(RESTORED, env, "up", "-d", "postgres", timeout=1800)
-    deadline = now() + 600
-    while now() < deadline:
-        r = compose(RESTORED, env, "exec", "-T", "postgres", "psql", "-X", "-At", "-U", "postgres", "-c", "SELECT pg_is_in_recovery()", check=False)
-        if r.stdout.strip() == "f":
-            break
-        time.sleep(2)
-    held = compose(RESTORED, env, "exec", "-T", "postgres", "psql", "-X", "-At", "-U", "postgres", "-d", "journal", "-c",
-                   "SELECT max(seq) FROM journal", check=False)
-    record("R6.postgres", t, 0 if r.stdout.strip() == "f" and held.returncode == 0 else 1, in_recovery=r.stdout.strip(),
-           journal_head=held.stdout.strip(), journal_error=held.stderr.strip()[-200:])
-    if r.stdout.strip() != "f" or held.returncode != 0:
-        raise RuntimeError("R6 stop line: PostgreSQL did not leave recovery")
-    t = start()
-    compose(RESTORED, env, "run", "--rm", "install", timeout=1800)
-    check = compose(RESTORED, env, "run", "--rm", "--no-deps", "-T", "exchange", "restore", "check", check=False, timeout=3600)
-    catch = compose(RESTORED, env, "run", "--rm", "--no-deps", "-T", "exchange", "restore", "catch-up", check=False, timeout=7200)
-    after = json.loads(catch.stdout.strip().splitlines()[-1]) if catch.returncode in (0, 4) and catch.stdout.strip() else {}
-    state["restored_head"] = after.get("head")
-    save(state)
-    record("R7.catch_up", t, catch.returncode, check_rc=check.returncode, check=check.stdout.strip()[-500:],
-           catch_up=catch.stdout.strip()[-500:], stderr=(check.stderr + catch.stderr)[-500:], head_equals_archive=after.get("head") == h_archive)
-    if catch.returncode not in (0, 4) or after.get("head") != h_archive:
-        raise RuntimeError("R7 stop line: catch-up refused or its head is not the archive's")
-    t = start()
-    proof = run([str(DEPLOY / "recovery" / "prove-accounts.sh")], env={**env, "FBX_COMPOSE": compose_text(RESTORED)}, check=False, timeout=1800)
-    (RIG / "evidence" / "R8-prove-accounts.txt").write_text(proof.stdout + proof.stderr)
-    owners = {}
-    for line in proof.stdout.splitlines():
-        parts = line.split()
-        if parts[:1] == ["account"] and len(parts) >= 6:
-            owners[parts[1]] = {"identity": parts[3], "kratos": parts[5], "balances": parts[7:]}
-    expected = {u["account"]: u["identity"] for u in state["users"]}
-    wrong = [a for a, i in expected.items() if owners.get(a, {}).get("identity") != i or owners.get(a, {}).get("kratos") != "yes"]
-    state["r8_owners"] = owners
-    save(state)
-    record("R8.prove", t, 0 if proof.returncode == 0 and "PASS" in proof.stdout and not wrong else 1, script_rc=proof.returncode,
-           accounts=len(owners), users_with_wrong_owner=wrong, tail=proof.stdout.strip()[-300:])
-    t = start()
-    compose(RESTORED, env, "up", "-d", "--wait", "front", "mailpit", timeout=2400)
-    stack = stack_handle(RESTORED, env, RIG / "primary" / "invites" / "invites")
-    results = {"signed_in": 0, "keys_ok": 0, "revoked_refused": 0, "resting_present": 0, "users": len(state["users"])}
-    problems = []
-    served = {}
-    for user in state["users"]:
-        status, open_orders = fbx_request.signed(stack.base, user["keys"][0], "GET", "/v1/orders/open")
-        ids = {o.get("id") for o in (open_orders.get("orders") or [])} if isinstance(open_orders, dict) else set()
-        results["resting_present"] += sum(1 for r in user["resting"] if r["order"] in ids)
-        status, balance = fbx_request.signed(stack.base, user["keys"][0], "GET", "/v1/balance")
-        (RIG / "evidence" / f"served-{user['label']}.json").write_text(json.dumps({"balance": balance, "open": open_orders}, sort_keys=True))
-        served[user["account"]] = balance
-    body = json.dumps({"client_id": 777_000_001, "side": "buy", "price": state["resting_base"] - 5000, "lots": 1, "tif": "gtc"}).encode()
-    status, answer = fbx_request.signed(stack.base, state["users"][0]["keys"][0], "POST", "/v1/orders", body)
-    first_new = answer if isinstance(answer, dict) else {"raw": str(answer)}
-    state["first_new"] = {"status": status, **first_new, "at": now()}
-    save(state)
-    record("R9a.first_new_order", t, 0 if status == 200 and first_new.get("reply") == "accepted" else 1, answer=state["first_new"])
-    t = start()
-    for user in state["users"]:
-        c, status, _ = pil.password_login(stack, user["address"], user["password"])
-        status, who, user["step"] = pil.second_factor(c, user["secret"], user["step"])
-        if status == 200 and who.get("authenticator_assurance_level") == "aal2":
-            results["signed_in"] += 1
-        else:
-            problems.append(f"{user['label']} sign-in {status}")
-        for key in user["keys"]:
-            status, balance = fbx_request.signed(stack.base, key, "GET", "/v1/balance")
-            if status == 200:
-                results["keys_ok"] += 1
-            else:
-                problems.append(f"{user['label']} key {status}")
-    for key in state["revoked"]:
-        status, _ = fbx_request.signed(stack.base, key, "GET", "/v1/balance")
-        results["revoked_refused"] += status == 401
-    ok = (results["signed_in"] == results["users"] and results["revoked_refused"] == len(state["revoked"])
-          and results["resting_present"] == 2 * results["users"])
-    record("R9.serve", t, 0 if ok else 1, problems=problems[:20], **results)
-    t = start()
-    mark = first_new.get("watermark") or {}
-    archived, holder = False, None
-    deadline = now() + 60
-    while now() < deadline and not archived and mark:
-        listing = records_mc(env, "ls", f"r/fbx-journal/{mark['gen']}/").stdout.split()
-        firsts = sorted(int(w.rstrip("/")) for w in listing if re.fullmatch(r"\d{20}", w.rstrip("/")))
-        candidates = [f for f in firsts if f <= mark["seq"]]
-        if candidates:
-            holder = f"{mark['gen']}/{candidates[-1]:020d}"
-            body_text = records_mc(env, "cat", f"r/fbx-journal/{holder}").stdout
-            archived = any(json.loads(l).get("seq") == mark["seq"] for l in body_text.rstrip("\n").split("\n")[:-1])
-        if not archived:
+    ctx = {}
+
+    def r1():
+        records_mc(env, "admin", "user", "disable", "r", HOST_USERS["primary"])
+        info = records_mc(env, "admin", "user", "info", "r", HOST_USERS["primary"]).stdout
+        state["fence_at"] = now()
+        save(state)
+        verify_r1(info.lower())
+        return {"how": "the old host's records user disabled (rig stand-in for revoking the writer role's sessions issued before the fence)"}
+
+    def r3():
+        host_user(env, "restored")
+        volumes = run(["docker", "volume", "ls", "-q", "--filter", f"label=com.docker.compose.project={RESTORED}"]).stdout.split()
+        verify_r3(volumes, env["FBX_INVITES_DIR"])
+        return {"volumes": volumes, "invites": env["FBX_INVITES_DIR"], "host_user": HOST_USERS["restored"]}
+
+    def r2():
+        secret = (RIG / "hosts" / "restored" / "s3.env").read_text().split("=", 1)[1].strip()
+        walk = run(["docker", "run", "--rm", "--network", NETWORK, "-e", "FBX_BUCKET=fbx-journal", "-e", "AWS_ENDPOINT_URL=http://minio:9000",
+                    "-e", "FBX_S3_PATH_STYLE=1", "-e", f"AWS_ACCESS_KEY_ID={HOST_USERS['restored']}", "-e", f"AWS_SECRET_ACCESS_KEY={secret}",
+                    "-e", "AWS_REGION=us-east-1", "fbx-exchange:g14", "check-records"], env=env, check=False, timeout=3600)
+        (RIG / "evidence" / "R2-check-records.txt").write_text(walk.stdout + walk.stderr)
+        ctx["h_archive"] = state["h_archive"] = verify_r2(walk.returncode, walk.stdout)
+        save(state)
+        return {"h_archive": ctx["h_archive"], "walk": walk.stdout.strip()[-300:]}
+
+    def r4():
+        if (RIG / "restored" / "secrets").exists():
+            raise StopLine("R4: restored secrets already exist")
+        r = run([str(DEPLOY / "recovery" / "unseal-secrets.sh"), BACKUP_BUCKET, "newest", str(RIG / "owner" / "identity"),
+                 str(RIG / "restored" / "secrets")], env=seal_env(env, state), check=False)
+        verify_r4(r.returncode, r.stdout, (RIG / "restored" / "secrets" / "master_key").exists())
+        return {"out": r.stdout.strip()[-300:]}
+
+    def r5():
+        r = run([str(DEPLOY / "recovery" / "restore-database.sh"), "newest"], env={**env, "FBX_COMPOSE": compose_text(RESTORED)},
+                check=False, timeout=7200)
+        verify_r5(r.returncode, r.stdout + r.stderr)
+        return {"out": (r.stdout + r.stderr).strip()[-300:]}
+
+    def r6():
+        compose(RESTORED, env, "up", "-d", "postgres", timeout=1800)
+        deadline = now() + 600
+        while now() < deadline:
+            r = compose(RESTORED, env, "exec", "-T", "postgres", "psql", "-X", "-At", "-U", "postgres", "-c", "SELECT pg_is_in_recovery()", check=False)
+            if r.stdout.strip() == "f":
+                break
             time.sleep(2)
-    record("R9b.first_order_archived", t, 0 if archived else 1, segment=holder, order_watermark=mark)
-    t = start()
-    items = archive_lines(env)
-    import hashlib
-    cut = [l for l in items if json.loads(l)["seq"] <= int(h_archive.split(":")[1])] if h_archive else []
-    copied_head = f"{json.loads(cut[-1])['gen']}:{json.loads(cut[-1])['seq']}:{hashlib.sha256(cut[-1].encode()).hexdigest()}" if cut else None
-    fails, names = oracle(cut)
-    acked = json.loads((RIG / "evidence" / "acked.json").read_text())
-    head_seq = int(state["restored_head"].split(":")[1]) if state.get("restored_head") else 0
-    missing = [a for a in acked if a["seq"] > head_seq]
-    by_seq = {json.loads(l)["seq"]: json.loads(l) for l in cut}
-    unmatched = sum(1 for a in acked if by_seq.get(a["seq"]) is None or by_seq[a["seq"]]["gen"] != a["gen"] or by_seq[a["seq"]]["account"] != a["account"])
-    equal, differ = 0, []
-    for user in state["users"]:
-        balance = served.get(user["account"])
-        mark = balance.get("watermark", {}) if isinstance(balance, dict) else {}
-        balances = balances_at(items, int(mark.get("seq", 0)))
-        want = {asset: balances.get((user["account"], asset)) for asset in ("BTC", "USDT")}
-        same = isinstance(balance, dict) and all(
-            v is not None and str(balance.get(f"{asset.lower()}_available")) == str(v["available"])
-            and str(balance.get(f"{asset.lower()}_reserved")) == str(v["reserved"]) for asset, v in want.items())
-        equal += same
-        if not same:
-            differ.append({"user": user["label"], "served": balance, "journal": want})
-    (RIG / "evidence" / "balance-differences.json").write_text(json.dumps(differ, sort_keys=True))
-    at_head = balances_at(items, int(h_archive.split(":")[1]))
-    r8_differ = []
-    for account, owner in state.get("r8_owners", {}).items():
-        for entry in owner["balances"]:
-            asset, values = entry.split("=", 1)
-            available, reserved = values.split("/")
-            want = at_head.get((account, asset))
-            if want is None or (want["available"], want["reserved"]) != (available, reserved):
-                r8_differ.append({"account": account, "asset": asset, "r8": values, "archive": want})
-    (RIG / "evidence" / "r8-balance-differences.json").write_text(json.dumps(r8_differ, sort_keys=True))
-    ok = (not missing and not unmatched and fails == 0 and equal == len(state["users"]) and copied_head == h_archive
-          and not r8_differ and state.get("r8_owners"))
-    record("P.archive_proofs", t, 0 if ok else 1, archive_records=len(cut), excluded_checks=sorted(NOT_FOR_LIVE_JOURNALS), copied_head_equals_walk=copied_head == h_archive,
-           oracle_fails=fails, oracle_failed_checks=names, acked=len(acked), acked_past_head=len(missing), acked_without_record=unmatched,
-           balances_equal=equal, users=len(state["users"]), r8_balances_differ=len(r8_differ))
-    t = start()
-    r = run([str(DEPLOY / "database-backup.sh"), "full"], env={**env, "FBX_POSTGRES_CONTAINER": f"{RESTORED}-postgres-1"}, check=False, timeout=3600)
-    s = run([str(DEPLOY / "recovery" / "seal-secrets.sh"), str(RIG / "restored" / "secrets"), str(RIG / "owner" / "recipients"),
-             BACKUP_BUCKET], env=seal_env(env, state), check=False)
-    record("R10.backups_again", t, r.returncode or s.returncode, backup=r.stdout[-300:] + r.stderr[-300:], seal=s.stdout.strip())
+        held = compose(RESTORED, env, "exec", "-T", "postgres", "psql", "-X", "-At", "-U", "postgres", "-d", "journal", "-c",
+                       "SELECT max(seq) FROM journal", check=False)
+        verify_r6(r.stdout.strip(), held.returncode, held.stdout.strip())
+        ctx["cut"] = state["database_cut"] = int(held.stdout.strip())
+        save(state)
+        return {"in_recovery": r.stdout.strip(), "journal_head": held.stdout.strip()}
+
+    def r7():
+        compose(RESTORED, env, "run", "--rm", "install", timeout=1800)
+        check = compose(RESTORED, env, "run", "--rm", "--no-deps", "-T", "exchange", "restore", "check", check=False, timeout=3600)
+        catch = compose(RESTORED, env, "run", "--rm", "--no-deps", "-T", "exchange", "restore", "catch-up", check=False, timeout=7200)
+        after = json.loads(catch.stdout.strip().splitlines()[-1]) if catch.stdout.strip() else {}
+        state["restored_head"] = after.get("head")
+        save(state)
+        verify_r7(catch.returncode, after.get("head"), ctx["h_archive"])
+        return {"check_rc": check.returncode, "check": check.stdout.strip()[-300:], "catch_up": catch.stdout.strip()[-300:]}
+
+    def r8():
+        proof = run([str(DEPLOY / "recovery" / "prove-accounts.sh"), "--cut", str(ctx["cut"])],
+                    env={**env, "FBX_COMPOSE": compose_text(RESTORED)}, check=False, timeout=1800)
+        (RIG / "evidence" / "R8-prove-accounts.txt").write_text(proof.stdout + proof.stderr)
+        owners = {}
+        for line in proof.stdout.splitlines():
+            parts = line.split()
+            if parts[:1] == ["account"] and len(parts) >= 6:
+                owners[parts[1]] = {"identity": parts[3], "kratos": parts[5], "balances": parts[7:]}
+        state["r8_owners"] = owners
+        save(state)
+        expected = {u["account"]: u["identity"] for u in state["users"]}
+        wrong = [a for a, i in expected.items() if owners.get(a, {}).get("identity") != i or owners.get(a, {}).get("kratos") != "yes"]
+        verify_r8(proof.returncode, proof.stdout, [state["late"]["user"]["account"]])
+        stop_unless(not wrong, f"R8: accounts whose owner is not the one recorded before the disaster: {wrong}")
+        return {"accounts": len(owners), "lost_owners": re.findall(r"^lost-owner (\S+) ", proof.stdout, re.M), "tail": proof.stdout.strip()[-300:]}
+
+    def r9a():
+        compose(RESTORED, env, "up", "-d", "--wait", "front", "mailpit", timeout=2400)
+        stack = ctx["stack"] = stack_handle(RESTORED, env, RIG / "operator" / "invites" / "invites")
+        served = ctx["served"] = {}
+        for user in state["users"]:
+            status, open_orders = fbx_request.signed(stack.base, user["keys"][0], "GET", "/v1/orders/open")
+            status_b, balance = fbx_request.signed(stack.base, user["keys"][0], "GET", "/v1/balance")
+            served[user["account"]] = {"open": open_orders, "balance": balance}
+            (RIG / "evidence" / f"served-{user['label']}.json").write_text(json.dumps({"balance": balance, "open": open_orders}, sort_keys=True))
+        body = json.dumps({"client_id": 777_000_001, "side": "buy", "price": state["resting_base"] - 5000, "lots": 1, "tif": "gtc"}).encode()
+        status, answer = fbx_request.signed(stack.base, state["users"][0]["keys"][0], "POST", "/v1/orders", body)
+        state["first_new"] = {"status": status, **(answer if isinstance(answer, dict) else {"raw": str(answer)}), "at": now()}
+        save(state)
+        verify_r9a(status, answer)
+        return {"answer": state["first_new"]}
+
+    def r9():
+        stack = ctx["stack"]
+        raw = {}
+        for user in state["users"]:
+            c, status, who = signed_in(stack, user)
+            raw[f"sign_in {user['label']}"] = who.get("authenticator_assurance_level") if status == 200 else status
+            for key in user["keys"]:
+                raw[f"key {Path(key).stem}"] = fbx_request.signed(stack.base, key, "GET", "/v1/balance")[0]
+            ids = {o.get("id") for o in (ctx["served"][user["account"]]["open"].get("orders") or [])}
+            raw[f"resting {user['label']}"] = sum(1 for r in user["resting"] if r["order"] in ids)
+        for key in state["revoked"]:
+            raw[f"revoked before the window {Path(key).stem}"] = fbx_request.signed(stack.base, key, "GET", "/v1/balance")[0]
+        late = state["late"]
+        raw["late user signs in"] = pil.password_login(stack, late["user"]["address"], late["user"]["password"])[1]
+        raw["late new key (u2)"] = fbx_request.signed(stack.base, late["new_key"]["path"], "GET", "/v1/balance")[0]
+        raw["late revoked key (u3), back"] = fbx_request.signed(stack.base, late["revoked_key"]["path"], "GET", "/v1/balance")[0]
+        u3 = {u["label"]: u for u in state["users"]}["u3"]
+        c, status, who = signed_in(stack, u3)
+        key_id = json.loads(Path(late["revoked_key"]["path"]).read_text())["id"]
+        raw["u3 revokes it again (runbook R9)"] = pil.v1(stack, c, "DELETE", f"/v1/keys/{key_id}")[0]
+        raw["late revoked key (u3), after"] = fbx_request.signed(stack.base, late["revoked_key"]["path"], "GET", "/v1/balance")[0]
+        u4 = {u["label"]: u for u in state["users"]}["u4"]
+        raw["u4 old password"] = pil.password_login(stack, u4["address"], u4["password"])[1]
+        raw["u4 new password"] = pil.password_login(stack, u4["address"], late["password_change"]["new_password"])[1]
+        (RIG / "evidence" / "r9-raw.json").write_text(json.dumps(raw, indent=1, sort_keys=True))
+        expected = {f"sign_in {u['label']}": "aal2" for u in state["users"]}
+        expected.update({f"key {Path(k_).stem}": 200 for u in state["users"] for k_ in u["keys"] if k_ != late["revoked_key"]["path"]})
+        expected.update({f"resting {u['label']}": len(u["resting"]) for u in state["users"]})
+        expected.update({f"revoked before the window {Path(k_).stem}": 401 for k_ in state["revoked"]})
+        expected.update({"late user signs in": 400, "late new key (u2)": 401, "late revoked key (u3), back": 200,
+                         "u3 revokes it again (runbook R9)": (200, 204), "late revoked key (u3), after": 401,
+                         "u4 old password": 200, "u4 new password": 400})
+        verify_r9(raw, expected)
+        return {"answers": len(raw)}
+
+    def r9b():
+        mark = state["first_new"].get("watermark") or {}
+        archived, holder = False, None
+        deadline = now() + 60
+        while now() < deadline and not archived and mark:
+            listing = records_mc(env, "ls", f"r/fbx-journal/{mark['gen']}/").stdout.split()
+            firsts = sorted(int(w.rstrip("/")) for w in listing if re.fullmatch(r"\d{20}", w.rstrip("/")))
+            candidates = [f for f in firsts if f <= mark["seq"]]
+            if candidates:
+                holder = f"{mark['gen']}/{candidates[-1]:020d}"
+                text = records_mc(env, "cat", f"r/fbx-journal/{holder}").stdout
+                archived = any(json.loads(l).get("seq") == mark["seq"] for l in text.rstrip("\n").split("\n")[:-1])
+            if not archived:
+                time.sleep(2)
+        verify_r9b(archived)
+        return {"segment": holder, "order_watermark": mark}
+
+    def proofs():
+        import hashlib
+        items = archive_lines(env)
+        h_archive = ctx["h_archive"]
+        cut = [l for l in items if json.loads(l)["seq"] <= int(h_archive.split(":")[1])]
+        copied = f"{json.loads(cut[-1])['gen']}:{json.loads(cut[-1])['seq']}:{hashlib.sha256(cut[-1].encode()).hexdigest()}" if cut else None
+        fails, names = oracle(cut)
+        acked = json.loads((RIG / "evidence" / "acked.json").read_text())
+        head_seq = int(state["restored_head"].split(":")[1])
+        by_seq = {json.loads(l)["seq"]: json.loads(l) for l in cut}
+        missing = [a for a in acked if a["seq"] > head_seq]
+        unmatched = [a for a in acked if by_seq.get(a["seq"]) is None or by_seq[a["seq"]]["gen"] != a["gen"]
+                     or by_seq[a["seq"]]["account"] != a["account"] or by_seq[a["seq"]]["kind"] != "order_accepted" or a["order"] != a["seq"]]
+        problems, differ = [], []
+        for user in state["users"]:
+            balance = ctx["served"][user["account"]]["balance"]
+            mark = balance.get("watermark", {}) if isinstance(balance, dict) else {}
+            at = balances_at(items, int(mark.get("seq", 0)))
+            for asset in ("BTC", "USDT"):
+                want = at.get((user["account"], asset))
+                if want is None or str(balance.get(f"{asset.lower()}_available")) != want["available"] or str(balance.get(f"{asset.lower()}_reserved")) != want["reserved"]:
+                    differ.append({"user": user["label"], "asset": asset, "served": balance, "archive": want})
+        at_head = balances_at(items, int(h_archive.split(":")[1]))
+        for account, owner in state.get("r8_owners", {}).items():
+            for entry in owner["balances"]:
+                asset, values = entry.split("=", 1)
+                available, reserved = values.split("/")
+                want = at_head.get((account, asset))
+                if want is None or (want["available"], want["reserved"]) != (available, reserved):
+                    differ.append({"account": account, "asset": asset, "r8": values, "archive": want})
+        late_account = state["late"]["user"]["account"]
+        late_order = state["late"]["user"]["order"]
+        late_seq = late_order.get("watermark", {}).get("seq") if isinstance(late_order, dict) else None
+        late_in_journal = late_seq is not None and by_seq.get(late_seq, {}).get("account") == late_account and late_seq > ctx["cut"]
+        opened = [s_ for s_, r in by_seq.items() if r["kind"] == "account_opened" and r["account"] == late_account]
+        (RIG / "evidence" / "balance-differences.json").write_text(json.dumps(differ, sort_keys=True))
+        if copied != h_archive:
+            problems.append("the copied archive's end is not R2's")
+        if fails:
+            problems.append(f"replay failures {names}")
+        if missing or unmatched:
+            problems.append(f"acknowledged orders missing {len(missing)} or different {len(unmatched)}")
+        if differ:
+            problems.append(f"{len(differ)} balance differences")
+        if not late_in_journal or not opened or min(opened) <= ctx["cut"]:
+            problems.append("the late user's account and order are not in the journal after the database cut")
+        verify_p(problems)
+        return {"archive_records": len(cut), "acked": len(acked), "missing": len(missing), "different": len(unmatched), "oracle_fails": fails,
+                "excluded_checks": sorted(NOT_FOR_LIVE_JOURNALS), "balance_differences": len(differ),
+                "late_account_opened_at": opened, "database_cut": ctx["cut"], "late_order_seq": late_seq}
+
+    def r10():
+        r = run([str(DEPLOY / "database-backup.sh"), "full"], env={**env, "FBX_POSTGRES_CONTAINER": f"{RESTORED}-postgres-1"}, check=False, timeout=3600)
+        s_ = run([str(DEPLOY / "recovery" / "seal-secrets.sh"), str(RIG / "restored" / "secrets"), str(RIG / "owner" / "recipients"),
+                  BACKUP_BUCKET], env=seal_env(env, state), check=False)
+        stop_unless(r.returncode == 0 and "completed successfully" in r.stdout + r.stderr and s_.returncode == 0,
+                    f"R10: backup {r.returncode} or seal {s_.returncode} failed")
+        return {"backup": (r.stdout + r.stderr)[-200:], "seal": s_.stdout.strip()}
+
+    restore_steps([("R1.fence", r1), ("R3.new_stack", r3), ("R2.archive_head", r2), ("R4.unseal", r4), ("R5.restore_database", r5),
+                   ("R6.postgres", r6), ("R7.catch_up", r7), ("R8.prove", r8), ("R9a.first_new_order", r9a), ("R9.serve", r9),
+                   ("R9b.first_order_archived", r9b), ("P.archive_proofs", proofs), ("R10.backups_again", r10)])
+
+
+def timestamped_logs(project, env, service):
+    return compose(project, env, "logs", "--no-color", "--timestamps", service, check=False).stdout
 
 
 def phase_fence():
     state = load()
     t = start()
-    env = stack_env(RIG / "old-host" / "secrets", RIG / "primary" / "invites")
-    generations = lambda: sorted(w.rstrip("/") for w in records_mc(env, "ls", "r/fbx-journal").stdout.split() if re.fullmatch(r"[0-9a-f]{32}/", w))
+    fence_env = {"old credentials": stack_env(RIG / "old-host" / "secrets", RIG / "primary" / "invites", "primary"),
+                 "valid credentials": stack_env(RIG / "old-host" / "secrets", RIG / "primary" / "invites", "restored")}
+    generations = lambda: sorted(w.rstrip("/") for w in records_mc(fence_env["old credentials"], "ls", "r/fbx-journal").stdout.split()
+                                 if re.fullmatch(r"[0-9a-f]{32}/", w))
     before = generations()
-    compose(PRIMARY, env, "up", "-d", "postgres", "databases", "kratos-database", "kratos-migrate", "kratos", "mailpit", timeout=1800, check=False)
-    one = compose(PRIMARY, env, "up", "-d", "--wait", "exchange", timeout=600, check=False)
-    deadline = now() + 180
-    while now() < deadline and not re.search(r"Access Denied|InvalidAccessKeyId|SignatureDoesNotMatch|has archived nothing",
-                                               compose(PRIMARY, env, "logs", "--no-color", "exchange", check=False).stdout):
-        time.sleep(5)
-    logs_one = compose(PRIMARY, env, "logs", "--no-color", "install", "exchange", check=False).stdout
-    compose(PRIMARY, env, "stop", "exchange", timeout=300, check=False)
-    exchange_env = RIG / "old-host" / "secrets" / "exchange.env"
-    exchange_env.write_text("".join(f"AWS_SECRET_ACCESS_KEY={state['rotated_s3_secret']}\n" if l.startswith("AWS_SECRET_ACCESS_KEY=") else l + "\n"
-                                    for l in exchange_env.read_text().splitlines()))
-    compose(PRIMARY, env, "up", "-d", "--wait", "exchange", timeout=600, check=False)
-    deadline = now() + 180
-    while now() < deadline and "has archived nothing" not in compose(PRIMARY, env, "logs", "--no-color", "exchange", check=False).stdout:
-        time.sleep(5)
-    logs_two = compose(PRIMARY, env, "logs", "--no-color", "exchange", check=False).stdout
-    compose(PRIMARY, env, "down", "-v", "--remove-orphans", timeout=600, check=False)
+    head_seq = int(state["h_archive"].split(":")[1])
+    results, logs = {}, []
+    u0_key = state["users"][0]["keys"][0]
+    for mode, data, creds, refusal in (("A", "old data", "old credentials", r"(?i)access denied|accessdenied|invalidaccesskeyid|does not exist in our records|signaturedoesnotmatch|forbidden"),
+                                       ("B", "old data", "valid credentials", r"behind the archive"),
+                                       ("C", "empty volumes", "valid credentials", r"has archived nothing")):
+        env = fence_env[creds]
+        compose(PRIMARY, env, "down", "-v", "--remove-orphans", timeout=600, check=False)
+        if data == "old data":
+            compose(PRIMARY, env, "create", "postgres", timeout=600)
+            run(["docker", "run", "--rm", "-v", "g14-old-host-postgres:/from:ro", "-v", f"{PRIMARY}_postgres:/to", "alpine", "sh", "-c",
+                 "rm -rf /to/* && cp -a /from/. /to/"])
+        started = now()
+        compose(PRIMARY, env, "up", "-d", "--wait", "front", "mailpit", timeout=600, check=False)
+        deadline = now() + 180
+        text = ""
+        while now() < deadline:
+            text = timestamped_logs(PRIMARY, env, "exchange")
+            if re.search(refusal, text):
+                break
+            time.sleep(5)
+        try:
+            base = f"http://127.0.0.1:{published(PRIMARY, env, 'exchange', 8081)}"
+            order_status, order_answer = fbx_request.signed(base, u0_key, "POST", "/v1/orders",
+                                                            json.dumps({"client_id": 888_000_000 + ord(mode), "side": "buy", "price": state["resting_base"] - 9000, "lots": 1, "tif": "gtc"}).encode())
+        except Exception as e:
+            order_status, order_answer = 0, f"not listening: {e}"
+        time.sleep(10)
+        old_rows = []
+        if data == "old data":
+            q = compose(PRIMARY, env, "exec", "-T", "postgres", "psql", "-X", "-At", "-U", "postgres", "-d", "journal", "-c",
+                        f"SELECT seq, line FROM journal WHERE seq > {head_seq} ORDER BY seq", check=False)
+            old_rows = [l.split("|", 1) for l in q.stdout.splitlines() if "|" in l]
+        text = timestamped_logs(PRIMARY, env, "exchange")
+        lines = [l for l in text.splitlines() if re.search(refusal, l)]
+        logs.append(f"===== mode {mode}: {data}, {creds}, started {utc(started)} =====\n{text}")
+        results[mode] = {"data": data, "credentials": creds, "refusal_lines": len(lines), "first_refusal": lines[0][:300] if lines else None,
+                         "order_status": order_status, "order_answer": str(order_answer)[:200], "old_rows_past_the_archive_head": len(old_rows),
+                         "started": utc(started)}
+        results[mode]["old_rows"] = old_rows
+        compose(PRIMARY, env, "down", "-v", "--remove-orphans", timeout=600, check=False)
     after = generations()
-    refused_auth = "Access Denied" in logs_one or "InvalidAccessKeyId" in logs_one or "SignatureDoesNotMatch" in logs_one or one.returncode != 0
-    refused_empty = "has archived nothing" in logs_two
-    (RIG / "evidence" / "fence-old-stack.log").write_text(logs_one + "\n----- with the rotated key -----\n" + logs_two)
-    record("fence.old_stack_restarted", t, 0 if before == after and refused_empty else 1, generations_before=before, generations_after=after,
-           old_credentials_refused=refused_auth, empty_journal_refused_with_valid_credentials=refused_empty)
+    items = archive_lines(fence_env["valid credentials"])
+    bucket = {json.loads(l)["seq"]: l for l in items}
+    archived_old = [(m, seq) for m, r in results.items() for seq, line in r.pop("old_rows") if bucket.get(int(seq)) == line]
+    r9a = datetime_of(state["first_new"]["at"])
+    (RIG / "evidence" / "fence-old-stack.log").write_text("\n".join(logs))
+    refused = all(r["refusal_lines"] > 0 and r["order_status"] != 200 for r in results.values())
+    stamp = lambda line: (re.search(r"\d{4}-\d\d-\d\dT[\d:.]+Z", line or "") or re.search("$", "")).group(0)
+    after_restore = all(r["first_refusal"] and stamp(r["first_refusal"]) > r9a for r in results.values())
+    ok = before == after and refused and not archived_old and after_restore
+    record("fence.old_stack_restarted", t, 0 if ok else 1, generations_before=before, generations_after=after,
+           old_rows_found_in_the_bucket=archived_old, first_new_order_at=r9a, refusals_after_the_restore=after_restore, modes=results,
+           unproven_until_aws="IAM TokenIssueTime and ec2:SourceInstanceARN evaluation, instance-role credential lifetime (up to 6 h), S3 Object Lock and create-only puts on AWS")
+    if not ok:
+        raise SystemExit("the fence did not hold")
+
+
+def datetime_of(t):
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(t)) + f".{int(t % 1 * 1e9):09d}Z"
 
 
 def phase_measure():
@@ -622,15 +868,20 @@ def phase_measure():
     steps = [json.loads(l) for l in STEPS.read_text().splitlines()]
     by = {s["step"]: s for s in steps}
     rto = state["first_new"]["at"] - state["disaster_at"] if state.get("first_new") else None
+    archive_bytes = sum(p.stat().st_size for p in (RIG / "evidence" / "archive").rglob("*") if p.is_file()) if (RIG / "evidence" / "archive").exists() else None
     last = state.get("last_acked")
     record("measure", start(), 0, rto_seconds=rto and round(rto, 1), acked_before_disaster=state.get("acked_count"),
            last_acked=last and f"{last['gen']}:{last['seq']}", restored_head=state.get("restored_head"), h_archive=state.get("h_archive"),
-           step_seconds={k_: v["seconds"] for k_, v in by.items() if k_.startswith("R")})
+           step_seconds={k_: v["seconds"] for k_, v in by.items() if k_.startswith("R")}, archive_bytes=archive_bytes,
+           r2_seconds_per_thousand_records=round(by["R2.archive_head"]["seconds"] / (int(state["h_archive"].split(":")[1]) / 1000), 3) if state.get("h_archive") and "R2.archive_head" in by else None)
 
 
 def phase_evidence():
     state = load()
-    keep = {k_: v for k_, v in state.items() if k_ not in ("users", "revoked", "rotated_s3_secret")}
+    keep = {k_: v for k_, v in state.items() if k_ not in ("users", "revoked", "late")}
+    late = state.get("late", {})
+    keep["late"] = {**{k_: v for k_, v in late.items() if k_ not in ("user", "password_change", "new_key", "revoked_key")},
+                    "user_account": late.get("user", {}).get("account"), "user_order": late.get("user", {}).get("order")}
     keep["users"] = [{"label": u["label"], "account": u["account"], "identity": u["identity"], "keys": len(u["keys"]),
                       "resting": u["resting"]} for u in state.get("users", [])]
     (RIG / "evidence" / "state-redacted.json").write_text(json.dumps(keep, indent=1, sort_keys=True))

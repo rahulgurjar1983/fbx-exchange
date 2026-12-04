@@ -23,9 +23,9 @@ def check(number, name, problems):
 def play(host, **extra):
     base = {
         "phase": "certification",
-        "images": {f"fbx-{s}": f"registry.example.test/fbx-{s}@{pilot_play.DIGEST}" for s in ("exchange", "minio", "chrony", "front")},
+        "images": {f"fbx-{s}": f"registry.example.test/fbx-{s}@{pilot_play.DIGEST}" for s in ("exchange", "minio", "chrony", "front", "postgres")},
         "primary_bucket": pilot_play.PRIMARY_BUCKET, "backup_bucket": "fbx-pilot-records-backup-688090942172-us-west-2-an",
-        "test_bucket": pilot_play.TEST_BUCKET, "primary_region": "us-east-1", "backup_region": "us-west-2",
+        "test_bucket": pilot_play.TEST_BUCKET, "database_backup_bucket": "fbx-pilot-database-backup-688090942172-us-west-2-an", "primary_region": "us-east-1", "backup_region": "us-west-2",
         "aws_account_id": "688090942172", "pilot_domain": "pilot.example.test",
         "invites_file": pilot_play.INVITES, "smtp_file": pilot_play.SMTP,
     }

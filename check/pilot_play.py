@@ -81,9 +81,9 @@ class Host:
     def play(self, phase):
         extra = {
             "phase": phase,
-            "images": {f"fbx-{s}": f"registry.example.test/fbx-{s}@{DIGEST}" for s in ("exchange", "minio", "chrony", "front")},
+            "images": {f"fbx-{s}": f"registry.example.test/fbx-{s}@{DIGEST}" for s in ("exchange", "minio", "chrony", "front", "postgres")},
             "primary_bucket": PRIMARY_BUCKET, "backup_bucket": "fbx-pilot-records-backup-688090942172-us-west-2-an",
-            "test_bucket": TEST_BUCKET, "primary_region": "us-east-1", "backup_region": "us-west-2",
+            "test_bucket": TEST_BUCKET, "database_backup_bucket": "fbx-pilot-database-backup-688090942172-us-west-2-an", "primary_region": "us-east-1", "backup_region": "us-west-2",
             "aws_account_id": "688090942172", "pilot_domain": "pilot.example.test",
             "invites_file": INVITES, "smtp_file": SMTP,
         }
