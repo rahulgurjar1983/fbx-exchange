@@ -1356,3 +1356,66 @@ async fn an_empty_journal_on_an_empty_bucket_starts_as_before() {
     let archiver = result.expect("nothing to refuse");
     assert_eq!(acknowledged_seq(&archiver), None);
 }
+
+#[tokio::test]
+async fn catch_up_brings_a_database_behind_the_archive_level_and_the_start_then_serves() {
+    let w = world().await;
+    let store = w.store();
+    let mut ahead = w.writer().await;
+    let mut journal = Journal::new();
+    journal.segments(&mut ahead, &store, 10, true).await;
+    let restored = world_with(Some(w.bucket.clone())).await;
+    let mut behind = restored.writer().await;
+    Journal::new().segments(&mut behind, &store, 10, true).await;
+    journal.segments(&mut ahead, &store, 2, true).await;
+    let before = fbx_io::restore::compare(&behind, &store, None).await.expect("compare");
+    assert_eq!(before.last_defined, Some(key(10)));
+    assert_eq!(before.archived_after, vec![key(11), key(12)]);
+    let added = fbx_io::restore::catch_up(&mut behind, &store, None).await.expect("catch up");
+    assert_eq!(added, vec![key(11), key(12)]);
+    let after = fbx_io::restore::compare(&behind, &store, None).await.expect("compare");
+    assert!(after.archived_after.is_empty(), "{after:?}");
+    assert_eq!(
+        behind.tail().await.expect("tail"),
+        ahead.tail().await.expect("tail"),
+        "the caught-up head is the archive's head, hash included"
+    );
+    let (_, result, _, _) = traced_reconcile(behind, &store).await;
+    let archiver = result.expect("level with the archive");
+    assert_eq!(acknowledged_seq(&archiver), Some(end_of(12)));
+}
+
+#[tokio::test]
+async fn catch_up_rebuilds_an_empty_journal_from_the_archive_alone() {
+    let w = world().await;
+    let store = w.store();
+    let mut old = w.writer().await;
+    Journal::new().segments(&mut old, &store, 5, true).await;
+    let fresh = world_with(Some(w.bucket.clone())).await;
+    let mut db = fresh.writer().await;
+    let refused = fbx_io::restore::catch_up(&mut db, &store, None).await;
+    assert!(refused.is_err(), "an empty journal needs the generation named");
+    let added = fbx_io::restore::catch_up(&mut db, &store, Some(G1)).await.expect("rebuild");
+    assert_eq!(added, (1..=5).map(key).collect::<Vec<_>>());
+    assert_eq!(db.tail().await.expect("tail"), old.tail().await.expect("tail"));
+    let (_, result, _, _) = traced_reconcile(db, &store).await;
+    assert_eq!(acknowledged_seq(&result.expect("rebuilt")), Some(end_of(5)));
+}
+
+#[tokio::test]
+async fn catch_up_refuses_an_archived_object_that_is_not_the_next_segment_and_appends_nothing() {
+    let w = world().await;
+    let store = w.store();
+    let mut db = w.writer().await;
+    Journal::new().segments(&mut db, &store, 10, true).await;
+    w.other_version(key(11), None).await;
+    let error = fbx_io::restore::catch_up(&mut db, &store, None)
+        .await
+        .expect_err("the object at the next key is not a segment of this chain");
+    assert!(error.to_string().contains(&key(11).to_string()), "{error}");
+    assert_eq!(
+        db.tail().await.expect("tail").map(|c| c.position.seq()),
+        Some(end_of(10)),
+        "nothing was appended"
+    );
+}
