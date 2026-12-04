@@ -15,7 +15,6 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 sys.path.insert(0, str(ROOT / "check"))
 import fbx_request
-import kratos_flows as k
 import pilot_identity_local as pil
 import try_host
 
@@ -355,7 +354,7 @@ def archive_lines(env):
                                                                  if l.startswith("MINIO_ROOT_PASSWORD=")][0] + "@minio:9000",
          "--entrypoint", "mc", "fbx-minio:g14", "mirror", "--quiet", "r/fbx-journal", "/out"], env=env, timeout=3600)
     items = []
-    for path in sorted(p for p in out.rglob("*") if p.is_file() and re.fullmatch(r"[0-9a-f]{32}", p.parent.name)):
+    for path in sorted(p for p in out.rglob("*") if p.is_file() and re.fullmatch(r"[0-9a-f]{32}", p.parent.name) and "snapshots" not in p.parts):
         lines = path.read_text().rstrip("\n").split("\n")[:-1]
         for line in lines:
             items.append(line)
@@ -412,16 +411,10 @@ def phase_restore():
                 "fbx-exchange:g14", "check-records"], env=env, check=False, timeout=3600)
     (RIG / "evidence" / "R2-check-records.txt").write_text(walk.stdout + walk.stderr)
     end = re.search(r"^end: (\S+) (\S+)$", walk.stdout, re.M)
-    items = archive_lines(env)
-    last = json.loads(items[-1]) if items else None
-    import hashlib
-    h_archive = f"{last['gen']}:{last['seq']}:{hashlib.sha256(items[-1].encode()).hexdigest()}" if last else None
+    h_archive = end and f"{end.group(1)}:{end.group(2)}"
     state["h_archive"] = h_archive
     save(state)
-    walk_end = end and f"{end.group(1)}:{end.group(2)}"
-    state["walk_end"] = walk_end
-    save(state)
-    record("R2.archive_head", t, walk.returncode, h_archive=h_archive, walk_end=walk_end, walk=walk.stdout.strip()[-400:], records=len(items))
+    record("R2.archive_head", t, walk.returncode, h_archive=h_archive, walk=walk.stdout.strip()[-400:])
     t = start()
     if (RIG / "restored" / "secrets").exists():
         raise RuntimeError("restored secrets already exist")
@@ -461,45 +454,24 @@ def phase_restore():
     record("R7.catch_up", t, catch.returncode, check_rc=check.returncode, check=check.stdout.strip()[-500:],
            catch_up=catch.stdout.strip()[-500:], stderr=(check.stderr + catch.stderr)[-500:], head_equals_archive=after.get("head") == h_archive)
     t = start()
-    fails, names, balances = oracle(items)
     q = lambda db, sql: compose(RESTORED, env, "exec", "-T", "postgres", "psql", "-X", "-At", "-U", "postgres", "-d", db, "-c", sql).stdout.strip()
     opened = int(q("journal", "SELECT count(*) FROM journal WHERE line::jsonb->>'kind' = 'account_opened'"))
     rows = int(q("identity", "SELECT count(*) FROM account WHERE state = 'open'"))
     identities = int(q("kratos", "SELECT count(*) FROM identities"))
-    acked = json.loads((RIG / "evidence" / "acked.json").read_text())
-    head_seq = int(state["restored_head"].split(":")[1]) if state.get("restored_head") else 0
-    missing = [a for a in acked if a["seq"] > head_seq]
-    lines_by_seq = {json.loads(l)["seq"]: l for l in items}
-    unmatched = 0
-    for a in acked:
-        line = lines_by_seq.get(a["seq"])
-        if line is None or json.loads(line)["gen"] != a["gen"] or json.loads(line)["account"] != a["account"]:
-            unmatched += 1
-    db_lines = q("journal", f"SELECT count(*) FROM journal WHERE seq <= {head_seq}")
-    (RIG / "evidence" / "oracle-balances.json").write_text(json.dumps({f"{a}|{s}": v for (a, s), v in balances.items()}, sort_keys=True))
-    state["oracle_fails"] = fails
-    save(state)
-    record("R8.prove", t, 0 if not missing and not unmatched and fails == 0 and opened == rows else 1, oracle_fails=fails,
-           oracle_failed_checks=names, accounts_opened=opened, account_rows=rows, kratos_identities=identities,
-           acked=len(acked), acked_past_head=len(missing), acked_without_record=unmatched, db_rows_to_head=db_lines)
+    record("R8.prove", t, 0 if opened == rows else 1, accounts_opened=opened, account_rows=rows, kratos_identities=identities)
     t = start()
     compose(RESTORED, env, "up", "-d", "--wait", "front", "mailpit", timeout=2400)
     stack = stack_handle(RESTORED, env, RIG / "primary" / "invites" / "invites")
     results = {"signed_in": 0, "keys_ok": 0, "revoked_refused": 0, "resting_present": 0, "balances_equal": 0, "users": len(state["users"])}
     problems = []
+    served = {}
     for user in state["users"]:
         status, open_orders = fbx_request.signed(stack.base, user["keys"][0], "GET", "/v1/orders/open")
         ids = {o.get("client_id") for o in (open_orders.get("orders") or [])} if isinstance(open_orders, dict) else set()
         results["resting_present"] += sum(1 for r in user["resting"] if r["client_id"] in ids)
         status, balance = fbx_request.signed(stack.base, user["keys"][0], "GET", "/v1/balance")
         (RIG / "evidence" / f"served-{user['label']}.json").write_text(json.dumps({"balance": balance, "open": open_orders}, sort_keys=True))
-        want = {asset: balances.get((user["account"], asset)) for asset in ("BTC", "USDT")}
-        same = isinstance(balance, dict) and all(
-            v is not None and str(balance.get(f"{asset.lower()}_available")) == str(v["available"])
-            and str(balance.get(f"{asset.lower()}_reserved")) == str(v["reserved"]) for asset, v in want.items())
-        results["balances_equal"] += same
-        if not same:
-            problems.append(f"{user['label']} balance {balance} vs journal {want}")
+        served[user["account"]] = balance
     body = json.dumps({"client_id": 777_000_001, "side": "buy", "price": RESTING - 5000, "lots": 1, "tif": "gtc"}).encode()
     status, answer = fbx_request.signed(stack.base, state["users"][0]["keys"][0], "POST", "/v1/orders", body)
     first_new = answer if isinstance(answer, dict) else {"raw": str(answer)}
@@ -524,7 +496,7 @@ def phase_restore():
         status, _ = fbx_request.signed(stack.base, key, "GET", "/v1/balance")
         results["revoked_refused"] += status == 401
     ok = (results["signed_in"] == results["users"] and results["revoked_refused"] == len(state["revoked"])
-          and results["resting_present"] == 2 * results["users"] and results["balances_equal"] == results["users"])
+          and results["resting_present"] == 2 * results["users"])
     record("R9.serve", t, 0 if ok else 1, problems=problems[:20], **results)
     t = start()
     mark = first_new.get("watermark") or {}
@@ -541,6 +513,33 @@ def phase_restore():
         if not archived:
             time.sleep(2)
     record("R9b.first_order_archived", t, 0 if archived else 1, segment=holder, order_watermark=mark)
+    t = start()
+    items = archive_lines(env)
+    import hashlib
+    cut = [l for l in items if json.loads(l)["seq"] <= int(h_archive.split(":")[1])] if h_archive else []
+    copied_head = f"{json.loads(cut[-1])['gen']}:{json.loads(cut[-1])['seq']}:{hashlib.sha256(cut[-1].encode()).hexdigest()}" if cut else None
+    fails, names, balances = oracle(cut)
+    acked = json.loads((RIG / "evidence" / "acked.json").read_text())
+    head_seq = int(state["restored_head"].split(":")[1]) if state.get("restored_head") else 0
+    missing = [a for a in acked if a["seq"] > head_seq]
+    by_seq = {json.loads(l)["seq"]: json.loads(l) for l in cut}
+    unmatched = sum(1 for a in acked if by_seq.get(a["seq"]) is None or by_seq[a["seq"]]["gen"] != a["gen"] or by_seq[a["seq"]]["account"] != a["account"])
+    equal, differ = 0, []
+    for user in state["users"]:
+        balance = served.get(user["account"])
+        want = {asset: balances.get((user["account"], asset)) for asset in ("BTC", "USDT")}
+        same = isinstance(balance, dict) and all(
+            v is not None and str(balance.get(f"{asset.lower()}_available")) == str(v["available"])
+            and str(balance.get(f"{asset.lower()}_reserved")) == str(v["reserved"]) for asset, v in want.items())
+        equal += same
+        if not same:
+            differ.append({"user": user["label"], "served": balance, "journal": want})
+    (RIG / "evidence" / "oracle-balances.json").write_text(json.dumps({f"{a}|{s_}": v for (a, s_), v in balances.items()}, sort_keys=True))
+    (RIG / "evidence" / "balance-differences.json").write_text(json.dumps(differ, sort_keys=True))
+    ok = not missing and not unmatched and fails == 0 and equal == len(state["users"]) and copied_head == h_archive
+    record("P.archive_proofs", t, 0 if ok else 1, archive_records=len(cut), copied_head_equals_walk=copied_head == h_archive,
+           oracle_fails=fails, oracle_failed_checks=names, acked=len(acked), acked_past_head=len(missing), acked_without_record=unmatched,
+           balances_equal=equal, users=len(state["users"]))
     t = start()
     r = run([str(DEPLOY / "database-backup.sh"), "full"], env={**env, "FBX_POSTGRES_CONTAINER": f"{RESTORED}-postgres-1"}, check=False, timeout=3600)
     s = run([str(DEPLOY / "recovery" / "seal-secrets.sh"), str(RIG / "restored" / "secrets"), str(RIG / "owner" / "recipients"),
