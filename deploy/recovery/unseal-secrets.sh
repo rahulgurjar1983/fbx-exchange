@@ -27,4 +27,4 @@ docker run --rm --network none -u "$(id -u):$(id -g)" -v "$work/sealed:/in:ro" -
   -v "$(cd "$dir" && pwd -P):/out" --entrypoint sh "$tools" -c 'age -d -i /k /in | tar -C /out -xf -'
 [ -f "$dir/master_key" ] || { echo "the sealed file held no master_key" >&2; exit 1; }
 chmod 700 "$dir"
-echo "unsealed $which into $dir: $(ls -A "$dir" | wc -l) files"
+echo "unsealed $which into $dir: $(find "$dir" -mindepth 1 -maxdepth 1 | wc -l) files"

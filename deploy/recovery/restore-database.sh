@@ -4,7 +4,7 @@ usage="usage: deploy/recovery/restore-database.sh newest | <UTC time, YYYY-MM-DD
 target="${1:?$usage}"
 repo_time="${2:-}"
 command -v docker >/dev/null || { echo "docker is required" >&2; exit 1; }
-: "${FBX_COMPOSE:?FBX_COMPOSE must hold the stack's compose arguments, as its unit runs them}"
+: "${FBX_COMPOSE:?FBX_COMPOSE must hold the compose arguments the unit runs the stack with}"
 read -r -a compose <<<"$FBX_COMPOSE"
 running="$(docker compose "${compose[@]}" ps -q)"
 [ -z "$running" ] || { echo "the stack runs; stop it before a restore" >&2; exit 1; }
