@@ -154,6 +154,22 @@ fn pilot_rules_lines_refuse_a_broken_grammar() {
             r["account"] = json!("ff010000000000000000000055534454");
             r
         }),
+        ("a failure proof naming one attempt twice", {
+            let mut r = record_of("withdrawal_failed", 0);
+            let first = r["body"]["proof"][0].clone();
+            r["body"]["proof"][1] = first;
+            r
+        }),
+        ("a failure proof with no spenders", {
+            let mut r = record_of("withdrawal_failed", 0);
+            r["body"]["proof"][1]["spenders"] = json!([]);
+            r
+        }),
+        ("a signed seat address on the gas rail", {
+            let mut r = record_of("deposit_address", 0);
+            r["body"]["rail"] = json!("ETH/ethereum");
+            r
+        }),
         ("an attempt naming the USDT suspense", {
             let mut r = record_of("withdrawal_completed", 0);
             r["account"] = json!("ff020000000000000000000055534454");
@@ -218,4 +234,18 @@ fn rehearsal_launch_takes_only_its_rail_sets() {
     for (what, record) in refused {
         assert!(round_trips(&record).is_err(), "{what} is taken");
     }
+    let text = serde_json::to_string(&rehearsal).expect("JSON");
+    let fbx_journal::Body::Launch {
+        custody: Some(terms),
+        ..
+    } = Record::parse_line(&text).expect("rehearsal").body
+    else {
+        panic!("a format-2 launch")
+    };
+    assert!(
+        terms
+            .with_faucet_assets(vec![fbx_journal::Asset::Usdt])
+            .is_err(),
+        "a rehearsal journal's terms take a faucet"
+    );
 }

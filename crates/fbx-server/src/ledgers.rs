@@ -4919,6 +4919,45 @@ mod tests {
         }
     }
 
+    fn pilot_eth_journal(journal: usize) -> Vec<Record> {
+        let doc: serde_json::Value = serde_json::from_str(include_str!(
+            "../../fbx-journal/tests/record_lines_pilot_eth.json"
+        ))
+        .expect("fixture");
+        doc["journals"][journal]["lines"]
+            .as_array()
+            .expect("lines")
+            .iter()
+            .map(|line| Record::parse_line(line["line"].as_str().expect("line")).expect("record"))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn the_writer_refuses_plan_1zr_records_and_rehearsals_until_their_slices() {
+        let mainnet = pilot_eth_journal(0);
+        let first = mainnet
+            .iter()
+            .position(|r| r.to_line().expect("line").contains("\"index\""))
+            .expect("a house address with its index");
+        crate::replay::replay(&mainnet[..first], &mut Free)
+            .await
+            .expect("the records before the first plan 1zr record replay");
+        let refused = crate::replay::replay(&mainnet[..=first], &mut Free)
+            .await
+            .expect_err("a plan 1zr record in a mainnet journal");
+        assert!(refused.to_string().contains(ZR_LATER), "{refused}");
+        let rehearsal = pilot_eth_journal(1);
+        let refused = crate::replay::replay(&rehearsal[..2], &mut Free)
+            .await
+            .expect_err("a rehearsal journal");
+        assert!(
+            refused
+                .to_string()
+                .contains("a rehearsal journal waits for plan 1zr's later slices"),
+            "{refused}"
+        );
+    }
+
     #[test]
     fn mainnet_launch_enforces_rails_and_caps() {
         let records = pilot_records();
