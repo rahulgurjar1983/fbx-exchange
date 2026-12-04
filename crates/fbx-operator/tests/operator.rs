@@ -102,6 +102,10 @@ impl Harness {
             if socket.exists() {
                 break;
             }
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "polls every 10 ms until ssh-agent has made its socket"
+            )]
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert!(socket.exists(), "ssh-agent made its socket");
