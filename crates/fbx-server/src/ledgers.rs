@@ -3290,7 +3290,15 @@ impl Ledgers {
             .iter()
             .find(|r| r.attempt == attempt && r.occurrence == occurrence)
             .ok_or_else(|| WriterError::unexpected("missing resolution"))?;
-        let mut settles = Self::settles(w, r.network_fee)?;
+        let fee = if !r.paid && r.before == State::Ambiguous {
+            w.failures
+                .iter()
+                .find(|f| f.ended.is_none())
+                .map_or(0, |f| f.network_fee)
+        } else {
+            r.network_fee
+        };
+        let mut settles = Self::settles(w, fee)?;
         if !r.paid {
             settles.amount = 0;
         }
