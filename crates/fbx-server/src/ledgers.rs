@@ -4842,6 +4842,73 @@ mod tests {
             .collect()
     }
 
+    fn pilot_eth_record(kind: &str) -> Record {
+        let doc: serde_json::Value = serde_json::from_str(include_str!(
+            "../../fbx-journal/tests/record_lines_pilot_eth.json"
+        ))
+        .expect("fixture");
+        doc["journals"][0]["lines"]
+            .as_array()
+            .expect("lines")
+            .iter()
+            .map(|line| line["line"].as_str().expect("line"))
+            .find(|line| line.contains(&format!("\"kind\":\"{kind}\"")))
+            .map(|line| Record::parse_line(line).expect("a plan 1zr record parses"))
+            .expect("the vectors hold the kind")
+    }
+
+    #[tokio::test]
+    async fn pilot_kinds_are_refused_in_a_test_journal() {
+        let doc: serde_json::Value = serde_json::from_str(include_str!(
+            "../../fbx-journal/tests/record_lines_format2.json"
+        ))
+        .expect("fixture");
+        let launch = Record::parse_line(
+            doc["journals"][1]["lines"][0]["line"]
+                .as_str()
+                .expect("line"),
+        )
+        .expect("launch");
+        let Body::Launch {
+            custody: Some(terms),
+            ..
+        } = &launch.body
+        else {
+            panic!("a format-2 launch")
+        };
+        assert!(
+            !terms.is_mainnet(),
+            "the certification shape is a test journal"
+        );
+        for kind in [
+            "sweep_requested",
+            "top_up_requested",
+            "attempt_execution_failed",
+        ] {
+            let (mut chain, first) = fbx_journal::Chain::launch_format_2(
+                launch.position.generation(),
+                launch.time,
+                2,
+                terms.clone(),
+            )
+            .expect("chain");
+            let listed = chain
+                .append(launch.time, None, Body::BookListed)
+                .expect("listed");
+            let pilot = pilot_eth_record(kind);
+            let planted = chain
+                .append(launch.time, pilot.account, pilot.body.clone())
+                .expect("a plan 1zr record appends");
+            let refused = crate::replay::replay(&[first, listed, planted], &mut Free)
+                .await
+                .expect_err("a plan 1zr kind in a test journal");
+            assert!(
+                refused.to_string().contains("pilot records require"),
+                "{kind}: {refused}"
+            );
+        }
+    }
+
     #[test]
     fn mainnet_launch_enforces_rails_and_caps() {
         let records = pilot_records();
