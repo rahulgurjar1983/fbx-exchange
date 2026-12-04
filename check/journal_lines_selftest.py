@@ -2028,7 +2028,6 @@ def pilot_eth_plants():
         mk("withdrawal_broadcast", {"attempt": 1, "id": Seq("btc request"), "reason": None, "result": "broadcast"}, at(1592), SEAT_A),
         mk("withdrawal_sent", {"attempt": 1, "id": Seq("btc request"), "txid": btc_txid_a}, at(1592), SEAT_A),
         mk("withdrawal_failed", {"id": Seq("btc request"), "network_fee": "0", "occurrence": 1, "proof": [{"attempt": 1, "spenders": [dict({"block": block("btc spend", 870008), "txid": label_hex("a spend not ours")}, **({"gas": None} if with_gas else {}))]}]}, at(1593), SEAT_A),
-        balance(SEAT_A, "BTC", 30000, at(1593)),
     ]
     eth_recon = lambda entry: appended_with_house(lambda house: [mk("reconciliation", {
         "asset": "ETH", "cut": {"gen": PILOT_GEN[main], "seq": Seq("reconciliation")}, "difference": "0", "final_unjournaled_in": [],
@@ -2068,7 +2067,7 @@ def pilot_eth_plants():
         "a top-up signed by a seat key": (main, [end_with("top-up 1 prepared")], [recipe_of("top-up 1 prepared", key=1)], ZR["signer"]),
         "one cancel under a send and a bump with its gas summed twice": (main, [end_with("top-up 2 failed")], [fields("top-up 2 failed", network_fee=str(2 * gas_total(gc))), shifted("top-up 2 failed balance", -gas_total(gc))], ZR["once"]),
         "a failure whose proof omits an attempt a failed execution killed": (main, [end_with("sweep 2 execution failed"), appended_with_house(killed(True))], [end_with("sweep 2 execution failed"), appended_with_house(killed(False))], ZR["killed"]),
-        "a Bitcoin failure proof whose spender carries gas": (main, [append(*btc_failure(False))], [lambda specs: specs.__delitem__(slice(len(specs) - 10, None)), append(*btc_failure(True))], ZR["spender_gas"]),
+        "a Bitcoin failure proof whose spender carries gas": (main, [append(*btc_failure(False))], [lambda specs: specs.__delitem__(slice(len(specs) - len(btc_failure(False)), None)), append(*btc_failure(True))], ZR["spender_gas"]),
         "an Ethereum failure proof whose spender has no gas": (main, [end_with("top-up 2 failed")], [edit("top-up 2 failed", lambda s: [sp.pop("gas") for e in s["body"]["proof"] for sp in e["spenders"]])], ZR["spender_gas"]),
         "a reconciliation listing gas a live failure booked at its cut": (main, [eth_recon(False)], [lambda specs: specs.pop(), eth_recon(True)], "no out entry names an attempt whose gas a record live at the cut had booked"),
         "a later operation's send at a reopened failed execution's nonce": (main, [end_with("sweep 2 execution failed"), appended_with_house(revived(2))], [end_with("sweep 2 execution failed"), appended_with_house(revived(1))], ZR["revived"]),
