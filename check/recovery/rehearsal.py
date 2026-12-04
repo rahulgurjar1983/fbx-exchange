@@ -400,7 +400,7 @@ def phase_restore():
     env = restored_env()
     t = start()
     new_secret = secrets.token_hex(24)
-    records_mc(env, "admin", "user", "add", "r", "fbx-exchange", new_secret, stdin=None)
+    records_mc(env, "admin", "user", "add", "r", "fbx-exchange", new_secret)
     state["rotated_s3_secret"] = new_secret
     save(state)
     record("R1.fence", t, 0, how="records MinIO user fbx-exchange secret rotated (rig stand-in for revoking the writer role's sessions)")
