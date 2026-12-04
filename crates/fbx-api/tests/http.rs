@@ -19877,10 +19877,7 @@ async fn operator_identity(s: &Server) -> (u16, Value) {
         .await
         .expect("a body")
         .to_bytes();
-    (
-        status,
-        serde_json::from_slice(&body).unwrap_or(Value::Null),
-    )
+    (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
 }
 
 #[tokio::test]
@@ -19902,7 +19899,10 @@ async fn every_signed_pilot_record_the_tool_builds_is_taken_on_its_operator_rout
         tool_record(
             &pin,
             "pilot_account_enrolled",
-            &[("account", "0000000000000000000000000000a003"), ("seat", "maker")],
+            &[
+                ("account", "0000000000000000000000000000a003"),
+                ("seat", "maker"),
+            ],
             0x2001,
             &[0, 1],
         ),
@@ -19936,9 +19936,27 @@ async fn every_signed_pilot_record_the_tool_builds_is_taken_on_its_operator_rout
             0x2004,
             &[0, 1],
         ),
-        tool_record(&pin, "rail_paused", &[("rail", "ETH/ethereum")], 0x2005, &[1]),
-        tool_record(&pin, "rail_resumed", &[("rail", "ETH/ethereum")], 0x2006, &[0, 1]),
-        tool_record(&pin, "rail_closing", &[("rail", "USDT/ethereum")], 0x2007, &[0, 1]),
+        tool_record(
+            &pin,
+            "rail_paused",
+            &[("rail", "ETH/ethereum")],
+            0x2005,
+            &[1],
+        ),
+        tool_record(
+            &pin,
+            "rail_resumed",
+            &[("rail", "ETH/ethereum")],
+            0x2006,
+            &[0, 1],
+        ),
+        tool_record(
+            &pin,
+            "rail_closing",
+            &[("rail", "USDT/ethereum")],
+            0x2007,
+            &[0, 1],
+        ),
     ];
     for request in taken {
         let head = journal_head(&s).await;
@@ -19949,10 +19967,10 @@ async fn every_signed_pilot_record_the_tool_builds_is_taken_on_its_operator_rout
         assert_eq!(answer["first"], true, "{}: {answer}", request.kind);
         let written = requested_after(&s, head).await;
         assert!(
-            written.iter().any(|r| r.to_line().expect("a line").contains(&format!(
-                "\"kind\":\"{}\"",
-                request.kind
-            ))),
+            written.iter().any(|r| r
+                .to_line()
+                .expect("a line")
+                .contains(&format!("\"kind\":\"{}\"", request.kind))),
             "{}: the record is journaled",
             request.kind
         );
@@ -19974,21 +19992,48 @@ async fn an_operator_route_refuses_one_key_where_two_are_needed_a_service_cause_
     let (_, identity) = ticking(&clock, operator_identity(&s)).await;
     let pin = fbx_operator::Pin::parse(&identity.to_string()).expect("a pin");
     let operator = || fbx_api::internal::operator_api(s.app.service_handle());
-    let mut service_cause = tool_record(&pin, "rail_paused", &[("rail", "ETH/ethereum")], 0x3003, &[]);
+    let mut service_cause = tool_record(
+        &pin,
+        "rail_paused",
+        &[("rail", "ETH/ethereum")],
+        0x3003,
+        &[],
+    );
     service_cause.body["cause"] = json!("node");
     let refused = [
         (
             "/operator/v1/pilot/rail_resumed",
-            tool_record(&pin, "rail_resumed", &[("rail", "BTC/bitcoin")], 0x3001, &[0]).body,
+            tool_record(
+                &pin,
+                "rail_resumed",
+                &[("rail", "BTC/bitcoin")],
+                0x3001,
+                &[0],
+            )
+            .body,
         ),
         (
             "/operator/v1/pilot/rail_closing",
-            tool_record(&pin, "rail_closing", &[("rail", "ETH/ethereum")], 0x3002, &[1]).body,
+            tool_record(
+                &pin,
+                "rail_closing",
+                &[("rail", "ETH/ethereum")],
+                0x3002,
+                &[1],
+            )
+            .body,
         ),
         ("/operator/v1/pilot/rail_paused", service_cause.body),
         (
             "/operator/v1/pilot/rail_closing",
-            tool_record(&pin, "rail_resumed", &[("rail", "BTC/bitcoin")], 0x3004, &[0, 1]).body,
+            tool_record(
+                &pin,
+                "rail_resumed",
+                &[("rail", "BTC/bitcoin")],
+                0x3004,
+                &[0, 1],
+            )
+            .body,
         ),
         (
             "/operator/v1/pilot/attempt_resolved",

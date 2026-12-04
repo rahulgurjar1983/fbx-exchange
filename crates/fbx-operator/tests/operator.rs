@@ -109,11 +109,7 @@ impl Harness {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert!(socket.exists(), "ssh-agent made its socket");
-        let h = Self {
-            dir,
-            agent,
-            socket,
-        };
+        let h = Self { dir, agent, socket };
         for n in 0..2 {
             let (private, public) = openssh_key(SECRETS[n], &format!("fbx-operator-{}", n + 1));
             let path = h.dir.path().join(format!("op{}", n + 1));
@@ -166,8 +162,9 @@ fn vector_pin() -> Pin {
     ))
     .expect("the mainnet vectors");
     let lines = doc["journals"][0]["lines"].as_array().expect("lines");
-    let parse =
-        |v: &serde_json::Value| Record::parse_line(v["line"].as_str().expect("a line")).expect("a record");
+    let parse = |v: &serde_json::Value| {
+        Record::parse_line(v["line"].as_str().expect("a line")).expect("a record")
+    };
     let launch = parse(&lines[0]);
     let last = parse(lines.last().expect("a last line"));
     let operators: Vec<OperatorKey> = doc["operator_secrets"]
@@ -293,8 +290,9 @@ fn a_two_key_record_with_one_signature_is_refused_and_a_one_key_pause_is_taken()
         fbx_operator::sign(&mut request, &pin, &h.agent(), &h.key(1))
             .expect_err("the second key is not in this agent");
     }
-    let mut pause = fbx_operator::draft("rail_paused", &fields(&[("rail", "BTC/bitcoin")]), &pin, 8)
-        .expect("a draft");
+    let mut pause =
+        fbx_operator::draft("rail_paused", &fields(&[("rail", "BTC/bitcoin")]), &pin, 8)
+            .expect("a draft");
     fbx_operator::sign(&mut pause, &pin, &h.agent(), &h.key(0)).expect("one key pauses");
     fbx_operator::verify(&pause, &pin).expect("a pause needs one signature");
     assert_eq!(pause.body["cause"], "operator");
@@ -315,10 +313,17 @@ fn a_record_for_another_journal_generation_or_a_test_rail_is_refused_before_the_
         let error = fbx_operator::sign(&mut request.clone(), mine, &nowhere, &key)
             .expect_err("another journal");
         assert!(error.to_string().contains(name), "{name}: {error}");
-        assert!(!error.to_string().contains("agent"), "{name}: asked the agent: {error}");
+        assert!(
+            !error.to_string().contains("agent"),
+            "{name}: asked the agent: {error}"
+        );
     }
-    let test_rail =
-        fbx_operator::draft("rail_resumed", &fields(&[("rail", "BTC/bitcoin-regtest")]), &pin, 10);
+    let test_rail = fbx_operator::draft(
+        "rail_resumed",
+        &fields(&[("rail", "BTC/bitcoin-regtest")]),
+        &pin,
+        10,
+    );
     let error = match test_rail {
         Err(e) => e,
         Ok(mut r) => fbx_operator::sign(&mut r, &pin, &nowhere, &key).expect_err("a test rail"),
@@ -327,16 +332,26 @@ fn a_record_for_another_journal_generation_or_a_test_rail_is_refused_before_the_
     assert!(!error.to_string().contains("agent"), "{error}");
     let mut test_pin = pin.clone();
     test_pin.mainnet = false;
-    let error = fbx_operator::draft("rail_resumed", &fields(&[("rail", "BTC/bitcoin")]), &test_pin, 11)
-        .expect_err("a test journal");
+    let error = fbx_operator::draft(
+        "rail_resumed",
+        &fields(&[("rail", "BTC/bitcoin")]),
+        &test_pin,
+        11,
+    )
+    .expect_err("a test journal");
     assert!(error.to_string().contains("mainnet"), "{error}");
 }
 
 #[test]
 fn the_plain_words_name_the_record_the_rail_the_journal_and_the_signatures_still_needed() {
     let pin = vector_pin();
-    let request = fbx_operator::draft("rail_resumed", &fields(&[("rail", "BTC/bitcoin")]), &pin, 12)
-        .expect("a draft");
+    let request = fbx_operator::draft(
+        "rail_resumed",
+        &fields(&[("rail", "BTC/bitcoin")]),
+        &pin,
+        12,
+    )
+    .expect("a draft");
     let words = fbx_operator::describe(&request).expect("words");
     for needed in [
         "resumes",
@@ -388,7 +403,14 @@ fn a_dry_run_of_each_command_writes_nothing_asks_no_agent_and_sends_nothing() {
     let pin_arg = pin_file.to_str().expect("path");
     let out_arg = out.to_str().expect("path");
     let draft = run(&[
-        "draft", "rail_resumed", "--pin", pin_arg, "--set", "rail=BTC/bitcoin", "--out", out_arg,
+        "draft",
+        "rail_resumed",
+        "--pin",
+        pin_arg,
+        "--set",
+        "rail=BTC/bitcoin",
+        "--out",
+        out_arg,
         "--dry-run",
     ]);
     assert!(draft.status.success(), "{draft:?}");
@@ -401,14 +423,38 @@ fn a_dry_run_of_each_command_writes_nothing_asks_no_agent_and_sends_nothing() {
     let key = dir.path().join("op1.pub");
     std::fs::write(&key, openssh_key(SECRETS[0], "k").1).expect("key");
     let sign = run(&[
-        "sign", out_arg, "--pin", pin_arg, "--public-key", key.to_str().expect("path"), "--dry-run",
+        "sign",
+        out_arg,
+        "--pin",
+        pin_arg,
+        "--public-key",
+        key.to_str().expect("path"),
+        "--dry-run",
     ]);
-    assert!(sign.status.success(), "a dry-run sign asks no agent: {sign:?}");
-    assert_eq!(std::fs::read(&out).expect("request"), before, "and changes no file");
+    assert!(
+        sign.status.success(),
+        "a dry-run sign asks no agent: {sign:?}"
+    );
+    assert_eq!(
+        std::fs::read(&out).expect("request"),
+        before,
+        "and changes no file"
+    );
     let submit_args = |file: &str| {
         run(&[
-            "submit", file, "--pin", pin_arg, "--server", "https://127.0.0.1:1", "--ca",
-            "/nonexistent", "--cert", "/nonexistent", "--key", "/nonexistent", "--dry-run",
+            "submit",
+            file,
+            "--pin",
+            pin_arg,
+            "--server",
+            "https://127.0.0.1:1",
+            "--ca",
+            "/nonexistent",
+            "--cert",
+            "/nonexistent",
+            "--key",
+            "/nonexistent",
+            "--dry-run",
         ])
     };
     let unsigned = submit_args(out_arg);

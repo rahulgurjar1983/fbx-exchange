@@ -16877,8 +16877,7 @@ async fn an_ambiguous_report_with_a_fee_resolved_not_paid_books_its_fee_once_wit
 
 /// The pin of the writer's journal: its launch hash, its generation now and its two keys.
 async fn tool_pin(writer: &mut Writer) -> fbx_operator::Pin {
-    let mut operators =
-        operators().map(|k| OperatorKey::from_bytes(k.verifying_key().to_bytes()));
+    let mut operators = operators().map(|k| OperatorKey::from_bytes(k.verifying_key().to_bytes()));
     operators.sort();
     fbx_operator::Pin {
         launch_hash: writer.launch_hash().await.expect("the launch hash"),
@@ -16937,7 +16936,10 @@ async fn operator_records_the_tool_signs_are_taken_by_the_writer_and_a_replay_re
     for (nonce, (kind, fields, signers)) in (0x4000_u128..).zip([
         (
             "pilot_account_enrolled",
-            vec![("account", "0000000000000000000000000000a003"), ("seat", "maker")],
+            vec![
+                ("account", "0000000000000000000000000000a003"),
+                ("seat", "maker"),
+            ],
             vec![0, 1],
         ),
         (
@@ -16957,15 +16959,36 @@ async fn operator_records_the_tool_signs_are_taken_by_the_writer_and_a_replay_re
             .await
             .unwrap_or_else(|e| panic!("{kind}: {e}"));
     }
-    assert!(!writer.rail_state("ETH/ethereum").paused.is_empty(), "one key paused it");
+    assert!(
+        !writer.rail_state("ETH/ethereum").paused.is_empty(),
+        "one key paused it"
+    );
     refused(
         "a resume with one key",
         writer
-            .pilot_inventory(tool_event(&pin, "rail_resumed", &[("rail", "ETH/ethereum")], 0x4010, &[1]), now)
+            .pilot_inventory(
+                tool_event(
+                    &pin,
+                    "rail_resumed",
+                    &[("rail", "ETH/ethereum")],
+                    0x4010,
+                    &[1],
+                ),
+                now,
+            )
             .await,
     );
     writer
-        .pilot_inventory(tool_event(&pin, "rail_resumed", &[("rail", "ETH/ethereum")], 0x4011, &[0, 1]), now)
+        .pilot_inventory(
+            tool_event(
+                &pin,
+                "rail_resumed",
+                &[("rail", "ETH/ethereum")],
+                0x4011,
+                &[0, 1],
+            ),
+            now,
+        )
         .await
         .expect("both keys resume");
     let mut other = pin.clone();
@@ -16973,7 +16996,16 @@ async fn operator_records_the_tool_signs_are_taken_by_the_writer_and_a_replay_re
     refused(
         "a record signed for another generation",
         writer
-            .pilot_inventory(tool_event(&other, "rail_closing", &[("rail", "ETH/ethereum")], 0x4012, &[0, 1]), now)
+            .pilot_inventory(
+                tool_event(
+                    &other,
+                    "rail_closing",
+                    &[("rail", "ETH/ethereum")],
+                    0x4012,
+                    &[0, 1],
+                ),
+                now,
+            )
             .await,
     );
     let reads = operator_reads(&writer);
@@ -16990,7 +17022,11 @@ async fn operator_records_the_tool_signs_are_taken_by_the_writer_and_a_replay_re
     )
     .await
     .expect("a replay from the launch");
-    assert_eq!(operator_reads(&replayed), reads, "a replay reaches the same state");
+    assert_eq!(
+        operator_reads(&replayed),
+        reads,
+        "a replay reaches the same state"
+    );
 }
 
 #[tokio::test]
@@ -17018,7 +17054,9 @@ async fn an_ambiguous_withdrawal_resolved_with_the_tool_s_record_returns_the_hol
     };
     refused(
         "one operator",
-        writer.pilot_inventory(resolution(&[0], 0x5001), pilot_now()).await,
+        writer
+            .pilot_inventory(resolution(&[0], 0x5001), pilot_now())
+            .await,
     );
     writer
         .pilot_inventory(resolution(&[0, 1], 0x5002), pilot_now())
