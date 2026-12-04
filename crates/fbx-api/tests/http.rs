@@ -17201,8 +17201,29 @@ fn mainnet_matrix_body(path: &str, records: &[Record], (holder, token): (&str, i
         "/internal/v1/broadcast" => body_of(31),
         "/internal/v1/rail_pause" => pause_call(holder, token, "USDT/ethereum", "node"),
         "/internal/v1/funding_stop" => funding_call(holder, token, "USDT/ethereum", &json!(true)),
-        other => panic!("{other}: the matrix has no mainnet body for this call"),
+        operator => matrix_operator_body(operator, records),
     }
+}
+
+/// The tool-signed body of an operator call for the matrix's mainnet journal (plan 1zq).
+fn matrix_operator_body(path: &str, records: &[Record]) -> Value {
+    let mut operators =
+        [0, 1].map(|n| OperatorKey::from_bytes(pilot_operator(n).verifying_key().to_bytes()));
+    operators.sort();
+    let pin = fbx_operator::Pin {
+        launch_hash: records[0].hash().expect("the launch hash"),
+        generation: records[0].position.generation(),
+        mainnet: true,
+        operators,
+    };
+    let kind = path
+        .strip_prefix("/operator/v1/pilot/")
+        .unwrap_or_else(|| panic!("{path}: the matrix has no mainnet body for this call"));
+    operator_records_taken(&pin)
+        .into_iter()
+        .find(|r| r.kind == kind)
+        .unwrap_or_else(|| panic!("{path}: no tool record of this kind"))
+        .body
 }
 
 fn router_on(s: &Server, listener: internal_calls::Listener) -> axum::Router {
@@ -17652,6 +17673,7 @@ async fn every_journaled_call_returns_its_record_and_waits_for_its_watermark() {
                     internal_calls::Journal::Test => (true, false),
                     internal_calls::Journal::Mainnet => (false, true),
                     internal_calls::Journal::Both => (true, true),
+                    internal_calls::Journal::Elsewhere => (false, false),
                 },
                 "{path} ran on the journals the list names"
             );
