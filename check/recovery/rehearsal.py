@@ -24,6 +24,7 @@ NETWORK = os.environ.get("FBX_RIG_NETWORK", "g14-rig-s3")
 PRIMARY, RESTORED, S3 = "g14p", "g14r", "g14s3"
 USERS = int(os.environ.get("FBX_RIG_USERS", "6"))
 TRAFFIC_S = int(os.environ.get("FBX_RIG_TRAFFIC_S", "1800"))
+GROW_TO = int(os.environ.get("FBX_RIG_GROW_TO", "0"))
 BACKUP_BUCKET = "fbx-database-backup"
 STACK_FILES = ["compose.yaml", "compose.identity.yaml", "compose.invites.yaml", "compose.backup.yaml"]
 STEPS = RIG / "steps.jsonl"
@@ -92,6 +93,7 @@ def files(extra=()):
 
 
 HOST_USERS = {"primary": "fbx-exchange-primary", "restored": "fbx-exchange-restored"}
+BACKUP_USERS = {"primary": "fbx-backup-primary", "restored": "fbx-backup-restored"}
 
 
 def stack_env(secrets_dir, invites_dir, host="primary"):
@@ -105,6 +107,8 @@ def stack_env(secrets_dir, invites_dir, host="primary"):
         "FBX_DATABASE_BACKUP_BUCKET": BACKUP_BUCKET, "FBX_DATABASE_BACKUP_REGION": "us-west-2",
         "FBX_DATABASE_BACKUP_ENDPOINT": "dbbackup",
         "FBX_RIG_S3_USER": HOST_USERS[host], "FBX_RIG_HOST_S3": str(RIG / "hosts" / host / "s3.env"),
+        "FBX_RIG_HOST_BACKUP": str(RIG / "hosts" / host / "backup.env"),
+        "FBX_RIG_RATE": "1000" if GROW_TO else "20", "FBX_RIG_PEER_RATE": "100000" if GROW_TO else "100",
     })
     return e
 
@@ -116,6 +120,25 @@ class StopLine(Exception):
 def stop_unless(ok, why):
     if not ok:
         raise StopLine(why)
+
+
+def dbbackup_mc(env, script):
+    root = (RIG / "s3" / "dbbackup.env").read_text().split("=", 1)[1].strip()
+    return run(["docker", "run", "--rm", "--network", NETWORK, "-e", f"MC_HOST_b=https://fbx-backup:{root}@dbbackup:9000",
+                "-e", "MC_CONFIG_DIR=/tmp/mc", "--entrypoint", "sh", "fbx-minio:g14", "-c", script], env=env)
+
+
+def backup_user(env, host):
+    secret = secrets.token_hex(24)
+    policy = json.dumps({"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Action": ["s3:*"],
+                         "Resource": [f"arn:aws:s3:::{BACKUP_BUCKET}", f"arn:aws:s3:::{BACKUP_BUCKET}/*"]}]})
+    dbbackup_mc(env, f"printf '%s' '{policy}' > /tmp/p.json && mc --insecure admin policy create b fbx-dbbackup /tmp/p.json >/dev/null "
+                     f"&& mc --insecure admin user add b {BACKUP_USERS[host]} {secret} >/dev/null "
+                     f"&& mc --insecure admin policy attach b fbx-dbbackup --user {BACKUP_USERS[host]} >/dev/null")
+    path = RIG / "hosts" / host / "backup.env"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"PGBACKREST_REPO1_S3_KEY={BACKUP_USERS[host]}\nPGBACKREST_REPO1_S3_KEY_SECRET={secret}\n")
+    os.chmod(path, 0o600)
 
 
 def host_user(env, host):
@@ -163,9 +186,9 @@ def aws_cli(env, *args, check=True):
                 "public.ecr.aws/aws-cli/aws-cli:2.22.0", "--endpoint-url", "https://dbbackup:9000", *args], env=env, check=check)
 
 
-def seal_env(env, state):
-    secret = (RIG / "s3" / "dbbackup.env").read_text().split("=", 1)[1].strip()
-    return {**env, "AWS_ACCESS_KEY_ID": "fbx-backup", "AWS_SECRET_ACCESS_KEY": secret, "AWS_REGION": "us-west-2",
+def seal_env(env, state, host="primary"):
+    values = dict(l.split("=", 1) for l in (RIG / "hosts" / host / "backup.env").read_text().splitlines() if "=" in l)
+    return {**env, "AWS_ACCESS_KEY_ID": values["PGBACKREST_REPO1_S3_KEY"], "AWS_SECRET_ACCESS_KEY": values["PGBACKREST_REPO1_S3_KEY_SECRET"], "AWS_REGION": "us-west-2",
             "FBX_S3_ENDPOINT": f"https://127.0.0.1:{state['dbbackup_port']}", "FBX_S3_CA": str(RIG / "s3" / "certs" / "public.crt"),
             "AWS_CA_BUNDLE": str(RIG / "s3" / "certs" / "public.crt"), "FBX_POSTGRES_IMAGE": "fbx-postgres:g14"}
 
@@ -186,10 +209,6 @@ def phase_up():
     run([str(DEPLOY / "make-secrets.sh"), str(RIG / "primary" / "secrets")])
     (RIG / "primary" / "invites").mkdir()
     (RIG / "primary" / "invites" / "invites").write_text("")
-    backup_secret = (RIG / "s3" / "dbbackup.env").read_text().split("=", 1)[1].strip()
-    with (RIG / "primary" / "secrets" / "pgbackrest.env").open("a") as f:
-        f.write(f"PGBACKREST_REPO1_S3_KEY=fbx-backup\nPGBACKREST_REPO1_S3_KEY_SECRET={backup_secret}\nPGBACKREST_REPO1_S3_KEY_TYPE=shared\n"
-                "PGBACKREST_REPO1_S3_URI_STYLE=path\nPGBACKREST_REPO1_STORAGE_PORT=9000\nPGBACKREST_REPO1_STORAGE_VERIFY_TLS=n\n")
     shutil.copytree(RIG / "primary" / "secrets", RIG / "s3" / "secrets")
     shutil.copytree(RIG / "primary" / "secrets", RIG / "old-host" / "secrets")
     env = stack_env(RIG / "primary" / "secrets", RIG / "primary" / "invites")
@@ -210,6 +229,7 @@ def phase_up():
     aws_cli(env, "s3api", "create-bucket", "--bucket", BACKUP_BUCKET, "--object-lock-enabled-for-bucket")
     aws_cli(env, "s3api", "put-object-lock-configuration", "--bucket", BACKUP_BUCKET, "--object-lock-configuration",
             '{"ObjectLockEnabled":"Enabled","Rule":{"DefaultRetention":{"Mode":"COMPLIANCE","Days":1}}}')
+    backup_user(env, "primary")
     record("rig.s3", t, 0, dbbackup_port=state["dbbackup_port"])
     save(state)
     t = start()
@@ -279,8 +299,8 @@ def phase_seed():
 
 
 class Driver:
-    def __init__(self, base, users):
-        self.base, self.users = base, users
+    def __init__(self, base, users, fast=False):
+        self.base, self.users, self.fast = base, users, fast
         self.lock = threading.Lock()
         self.acked = []
         self.failures = 0
@@ -299,7 +319,7 @@ class Driver:
             body = json.dumps({"client_id": cid, "side": side, "price": price, "lots": 1, "tif": tif}).encode()
             started = now()
             try:
-                status, answer = fbx_request.signed(self.base, key, "POST", "/v1/orders", body)
+                status, answer = self.signed(key, "POST", "/v1/orders", body) if self.fast else fbx_request.signed(self.base, key, "POST", "/v1/orders", body)
             except Exception as e:
                 status, answer = 0, str(e)
             with self.lock:
@@ -315,16 +335,60 @@ class Driver:
                     fbx_request.signed(self.base, key, "DELETE", f"/v1/orders/{answer['order']}")
                 except Exception:
                     pass
-            time.sleep(rnd.uniform(0.05, 0.25))
+            if not self.fast:
+                time.sleep(rnd.uniform(0.05, 0.25))
 
-    def start(self):
+    def signed(self, key, method, target, body):
+        key_id, secret = fbx_request.read_key(key)
+        now_us = time.time_ns() // 1000
+        signature = fbx_request.sign(secret, self.generation, now_us // 1000, now_us, method, target, body)
+        return fbx_request.call(self.base, method, target, body, {"fbx-key": key_id, "fbx-generation": self.generation,
+                                                                  "fbx-timestamp": str(now_us // 1000), "fbx-nonce": str(now_us), "fbx-signature": signature})
+
+    def start(self, per_key=1):
         self.price = try_host.coinbase_ticks()
+        self.generation = fbx_request.call(self.base, "GET", "/v1/markets")[1]["generation"]
         self.threads = []
         for n, user in enumerate(self.users):
             for m, key in enumerate(user["keys"]):
-                th = threading.Thread(target=self.worker, args=(user, key, 1 + n * 10 + m), daemon=True)
-                th.start()
-                self.threads.append(th)
+                for t in range(per_key):
+                    th = threading.Thread(target=self.worker, args=(user, key, 1 + n * 100 + m * 10 + t), daemon=True)
+                    th.start()
+                    self.threads.append(th)
+
+
+def journal_head():
+    return int(run(["docker", "exec", f"{PRIMARY}-postgres-1", "psql", "-X", "-At", "-U", "postgres", "-d", "journal", "-c",
+                    "SELECT coalesce(max(seq), 0) FROM journal"]).stdout.strip())
+
+
+def phase_grow():
+    state = load()
+    if not GROW_TO:
+        say("no growth asked (FBX_RIG_GROW_TO unset)")
+        return
+    env = stack_env(RIG / "primary" / "secrets", RIG / "primary" / "invites")
+    stack = stack_handle(PRIMARY, env, RIG / "primary" / "invites" / "invites")
+    driver = Driver(stack.base, state["users"], fast=True)
+    t = start()
+    first = journal_head()
+    driver.start(per_key=4)
+    last_report = now()
+    while journal_head() < GROW_TO:
+        time.sleep(15)
+        if now() - last_report > 300:
+            say(f"grow: journal head {journal_head()}, acked {len(driver.acked)}")
+            last_report = now()
+    driver.stop.set()
+    for th in driver.threads:
+        th.join(timeout=60)
+    head = journal_head()
+    with (RIG / "evidence" / "acked-grow.json").open("w") as f:
+        json.dump(driver.acked, f)
+    state["grown_to"] = head
+    save(state)
+    record("grow", t, 0, journal_from=first, journal_to=head, records_per_second=round((head - first) / (now() - t), 1),
+           acked=len(driver.acked), failures=driver.failures)
 
 
 def phase_traffic_and_disaster():
@@ -354,6 +418,9 @@ def phase_traffic_and_disaster():
     for th in driver.threads:
         th.join(timeout=60)
     acked_before = [a for a in driver.acked if a["at"] <= killed_at]
+    grown = RIG / "evidence" / "acked-grow.json"
+    if grown.exists():
+        acked_before = json.loads(grown.read_text()) + acked_before
     run(["docker", "volume", "create", "g14-old-host-postgres"])
     run(["docker", "run", "--rm", "-v", f"{PRIMARY}_postgres:/from:ro", "-v", "g14-old-host-postgres:/to", "alpine", "sh", "-c", "cp -a /from/. /to/"])
     compose(PRIMARY, env, "down", "-v", "--remove-orphans", timeout=600)
@@ -382,6 +449,7 @@ def late_changes(state, env, stack):
         if status != 200 or who.get("authenticator_assurance_level") != "aal2":
             raise RuntimeError(f"{label} could not reach aal2 before the late changes: {status}")
         sessions[label] = c
+    state["pre_disaster_session"] = {"user": "u2", "cookies": {ck.name: ck.value for ck in sessions["u2"].jar}}
     t = start()
     pg = lambda sql: run(["docker", "exec", f"{PRIMARY}-postgres-1", "psql", "-X", "-At", "-U", "postgres", "-c", sql]).stdout.strip()
     switched = pg("SELECT pg_walfile_name(pg_switch_wal())")
@@ -579,14 +647,18 @@ def phase_restore():
 
     def r1():
         records_mc(env, "admin", "user", "disable", "r", HOST_USERS["primary"])
+        dbbackup_mc(env, f"mc --insecure admin user disable b {BACKUP_USERS['primary']} >/dev/null")
         info = records_mc(env, "admin", "user", "info", "r", HOST_USERS["primary"]).stdout
+        info += dbbackup_mc(env, f"mc --insecure admin user info b {BACKUP_USERS['primary']}").stdout
         state["fence_at"] = now()
         save(state)
         verify_r1(info.lower())
-        return {"how": "the old host's records user disabled (rig stand-in for revoking the writer role's sessions issued before the fence)"}
+        stop_unless(info.lower().count("disabled") >= 2, "R1: the old host's database backup user is not disabled")
+        return {"how": "the old host's records and database backup users disabled (rig stand-in for revoking the writer role's sessions issued before the fence)"}
 
     def r3():
         host_user(env, "restored")
+        backup_user(env, "restored")
         volumes = run(["docker", "volume", "ls", "-q", "--filter", f"label=com.docker.compose.project={RESTORED}"]).stdout.split()
         verify_r3(volumes, env["FBX_INVITES_DIR"])
         return {"volumes": volumes, "invites": env["FBX_INVITES_DIR"], "host_user": HOST_USERS["restored"]}
@@ -605,7 +677,7 @@ def phase_restore():
         if (RIG / "restored" / "secrets").exists():
             raise StopLine("R4: restored secrets already exist")
         r = run([str(DEPLOY / "recovery" / "unseal-secrets.sh"), BACKUP_BUCKET, "newest", str(RIG / "owner" / "identity"),
-                 str(RIG / "restored" / "secrets")], env=seal_env(env, state), check=False)
+                 str(RIG / "restored" / "secrets")], env=seal_env(env, state, "restored"), check=False)
         verify_r4(r.returncode, r.stdout, (RIG / "restored" / "secrets" / "master_key").exists())
         return {"out": r.stdout.strip()[-300:]}
 
@@ -635,10 +707,24 @@ def phase_restore():
         check = compose(RESTORED, env, "run", "--rm", "--no-deps", "-T", "exchange", "restore", "check", check=False, timeout=3600)
         catch = compose(RESTORED, env, "run", "--rm", "--no-deps", "-T", "exchange", "restore", "catch-up", check=False, timeout=7200)
         after = json.loads(catch.stdout.strip().splitlines()[-1]) if catch.stdout.strip() else {}
+        again = compose(RESTORED, env, "run", "--rm", "--no-deps", "-T", "exchange", "restore", "check", check=False, timeout=3600)
+        level = json.loads(again.stdout.strip().splitlines()[-1]) if again.stdout.strip() else {}
         state["restored_head"] = after.get("head")
+        ctx["h_archive"] = state["h_archive"] = level.get("head") if again.returncode == 0 and level.get("state") == "level" else None
         save(state)
         verify_r7(catch.returncode, after.get("head"), ctx["h_archive"])
-        return {"check_rc": check.returncode, "check": check.stdout.strip()[-300:], "catch_up": catch.stdout.strip()[-300:]}
+        return {"check_rc": check.returncode, "check": check.stdout.strip()[-300:], "catch_up": catch.stdout.strip()[-300:],
+                "level_after": again.stdout.strip()[-300:], "h_archive": ctx["h_archive"],
+                "appended": len(after.get("added") or [])}
+
+    def r7b():
+        suspend = compose(RESTORED, env, "run", "--rm", "--no-deps", "-T", "exchange", "restore", "suspend-keys", check=False, timeout=600)
+        ended = compose(RESTORED, env, "exec", "-T", "postgres", "psql", "-X", "-At", "-U", "postgres", "-d", "kratos", "-c",
+                        "TRUNCATE sessions CASCADE; SELECT count(*) FROM sessions", check=False)
+        said = json.loads(suspend.stdout.strip().splitlines()[-1]) if suspend.returncode == 0 and suspend.stdout.strip() else {}
+        stop_unless(suspend.returncode == 0 and said.get("suspended", 0) > 0, f"R7b: suspend-keys failed: {suspend.stdout[-200:]} {suspend.stderr[-300:]}")
+        stop_unless(ended.returncode == 0 and ended.stdout.strip().splitlines()[-1] == "0", f"R7b: sessions not ended: {ended.stdout} {ended.stderr[-200:]}")
+        return {"suspend": said, "sessions_left": ended.stdout.strip().splitlines()[-1]}
 
     def r8():
         proof = run([str(DEPLOY / "recovery" / "prove-accounts.sh"), "--cut", str(ctx["cut"])],
@@ -676,35 +762,45 @@ def phase_restore():
     def r9():
         stack = ctx["stack"]
         raw = {}
+        late = state["late"]
+        users = {u["label"]: u for u in state["users"]}
+        cookies = state["pre_disaster_session"]["cookies"]
+        old_session = pil.k.Client(stack.auth)
+        for name, value in cookies.items():
+            old_session.jar.set_cookie(__import__("http.cookiejar").cookiejar.Cookie(0, name, value, None, False, "127.0.0.1", False, False, "/", True, False, None, False, None, None, {}))
+        raw["a session from before the disaster"] = old_session.call("GET", "/sessions/whoami")[0]
+        for user in state["users"]:
+            for key in user["keys"]:
+                raw[f"key {Path(key).stem} before its owner confirms"] = fbx_request.signed(stack.base, key, "GET", "/v1/balance")[0]
         for user in state["users"]:
             c, status, who = signed_in(stack, user)
             raw[f"sign_in {user['label']}"] = who.get("authenticator_assurance_level") if status == 200 else status
             for key in user["keys"]:
-                raw[f"key {Path(key).stem}"] = fbx_request.signed(stack.base, key, "GET", "/v1/balance")[0]
+                if key == late["revoked_key"]["path"]:
+                    continue
+                key_id = json.loads(Path(key).read_text())["id"]
+                raw[f"key {Path(key).stem} confirmed by its owner"] = pil.v1(stack, c, "POST", f"/v1/keys/{key_id}/confirm")[0]
+                raw[f"key {Path(key).stem} after"] = fbx_request.signed(stack.base, key, "GET", "/v1/balance")[0]
             ids = {o.get("id") for o in (ctx["served"][user["account"]]["open"].get("orders") or [])}
             raw[f"resting {user['label']}"] = sum(1 for r in user["resting"] if r["order"] in ids)
         for key in state["revoked"]:
             raw[f"revoked before the window {Path(key).stem}"] = fbx_request.signed(stack.base, key, "GET", "/v1/balance")[0]
-        late = state["late"]
         raw["late user signs in"] = pil.password_login(stack, late["user"]["address"], late["user"]["password"])[1]
         raw["late new key (u2)"] = fbx_request.signed(stack.base, late["new_key"]["path"], "GET", "/v1/balance")[0]
-        raw["late revoked key (u3), back"] = fbx_request.signed(stack.base, late["revoked_key"]["path"], "GET", "/v1/balance")[0]
-        u3 = {u["label"]: u for u in state["users"]}["u3"]
-        c, status, who = signed_in(stack, u3)
-        key_id = json.loads(Path(late["revoked_key"]["path"]).read_text())["id"]
-        raw["u3 revokes it again (runbook R9)"] = pil.v1(stack, c, "DELETE", f"/v1/keys/{key_id}")[0]
-        raw["late revoked key (u3), after"] = fbx_request.signed(stack.base, late["revoked_key"]["path"], "GET", "/v1/balance")[0]
-        u4 = {u["label"]: u for u in state["users"]}["u4"]
-        c, status, who = signed_in(stack, u4)
+        raw["late revoked key (u3), not confirmed"] = fbx_request.signed(stack.base, late["revoked_key"]["path"], "GET", "/v1/balance")[0]
+        c, status, who = signed_in(stack, users["u4"])
         raw["u4 old password"] = who.get("authenticator_assurance_level") if status == 200 else status
-        raw["u4 new password"] = pil.password_login(stack, u4["address"], late["password_change"]["new_password"])[1]
+        raw["u4 new password"] = pil.password_login(stack, users["u4"]["address"], late["password_change"]["new_password"])[1]
         (RIG / "evidence" / "r9-raw.json").write_text(json.dumps(raw, indent=1, sort_keys=True))
-        expected = {f"sign_in {u['label']}": "aal2" for u in state["users"]}
-        expected.update({f"key {Path(k_).stem}": 200 for u in state["users"] for k_ in u["keys"] if k_ != late["revoked_key"]["path"]})
+        kept = [k_ for u in state["users"] for k_ in u["keys"] if k_ != late["revoked_key"]["path"]]
+        expected = {"a session from before the disaster": 401}
+        expected.update({f"key {Path(k_).stem} before its owner confirms": 401 for u in state["users"] for k_ in u["keys"]})
+        expected.update({f"sign_in {u['label']}": "aal2" for u in state["users"]})
+        expected.update({f"key {Path(k_).stem} confirmed by its owner": (200, 204) for k_ in kept})
+        expected.update({f"key {Path(k_).stem} after": 200 for k_ in kept})
         expected.update({f"resting {u['label']}": len(u["resting"]) for u in state["users"]})
         expected.update({f"revoked before the window {Path(k_).stem}": 401 for k_ in state["revoked"]})
-        expected.update({"late user signs in": 400, "late new key (u2)": 401, "late revoked key (u3), back": 200,
-                         "u3 revokes it again (runbook R9)": (200, 204), "late revoked key (u3), after": 401,
+        expected.update({"late user signs in": 400, "late new key (u2)": 401, "late revoked key (u3), not confirmed": 401,
                          "u4 old password": "aal2", "u4 new password": 400})
         verify_r9(raw, expected)
         return {"answers": len(raw)}
@@ -780,14 +876,38 @@ def phase_restore():
     def r10():
         r = run([str(DEPLOY / "database-backup.sh"), "full"], env={**env, "FBX_POSTGRES_CONTAINER": f"{RESTORED}-postgres-1"}, check=False, timeout=3600)
         s_ = run([str(DEPLOY / "recovery" / "seal-secrets.sh"), str(RIG / "restored" / "secrets"), str(RIG / "owner" / "recipients"),
-                  BACKUP_BUCKET], env=seal_env(env, state), check=False)
+                  BACKUP_BUCKET], env=seal_env(env, state, "restored"), check=False)
         stop_unless(r.returncode == 0 and "completed successfully" in r.stdout + r.stderr and s_.returncode == 0,
                     f"R10: backup {r.returncode} or seal {s_.returncode} failed")
         return {"backup": (r.stdout + r.stderr)[-200:], "seal": s_.stdout.strip()}
 
-    restore_steps([("R1.fence", r1), ("R3.new_stack", r3), ("R2.archive_head", r2), ("R4.unseal", r4), ("R5.restore_database", r5),
-                   ("R6.postgres", r6), ("R7.catch_up", r7), ("R8.prove", r8), ("R9a.first_new_order", r9a), ("R9.serve", r9),
-                   ("R9b.first_order_archived", r9b), ("P.archive_proofs", proofs), ("R10.backups_again", r10)])
+    def background_walk():
+        deadline = now() + 3 * 3600
+        line = None
+        while now() < deadline:
+            logs = compose(RESTORED, env, "logs", "--no-color", "--timestamps", "exchange", check=False).stdout
+            found = re.findall(r"^.*archive walk: \d+ checked.*$", logs, re.M)
+            breach = re.findall(r"^.*breach.*$", logs, re.M)
+            if found or breach:
+                line = (found or breach)[-1]
+                break
+            time.sleep(30)
+        stop_unless(line and not re.search(r"breach", line), f"the background walk after serving did not finish cleanly: {line}")
+        return {"line": line}
+
+    def full_walk():
+        kept = ctx["h_archive"]
+        r2()
+        walked = ctx["h_archive"]
+        ctx["h_archive"] = state["h_archive"] = kept
+        save(state)
+        stop_unless(int(walked.split(":")[1]) >= int(kept.split(":")[1]), f"the full walk ends at {walked}, before the restored head {kept}")
+        return {"full_walk_end": walked, "restored_head": kept}
+
+    restore_steps([("R1.fence", r1), ("R3.new_stack", r3), ("R4.unseal", r4), ("R5.restore_database", r5),
+                   ("R6.postgres", r6), ("R7.catch_up", r7), ("R7b.keys_and_sessions", r7b), ("R8.prove", r8), ("R9a.first_new_order", r9a),
+                   ("R9.serve", r9), ("R9b.first_order_archived", r9b), ("P.archive_proofs", proofs), ("R10.backups_again", r10),
+                   ("after.background_walk", background_walk), ("after.full_walk_off_the_critical_path", full_walk)])
 
 
 def timestamped_logs(project, env, service):
@@ -798,7 +918,8 @@ def phase_fence():
     state = load()
     t = start()
     fence_env = {"old credentials": stack_env(RIG / "old-host" / "secrets", RIG / "primary" / "invites", "primary"),
-                 "valid credentials": stack_env(RIG / "old-host" / "secrets", RIG / "primary" / "invites", "restored")}
+                 "valid credentials": {**stack_env(RIG / "old-host" / "secrets", RIG / "primary" / "invites", "restored"),
+                                       "FBX_RIG_HOST_BACKUP": str(RIG / "hosts" / "primary" / "backup.env")}}
     generations = lambda: sorted(w.rstrip("/") for w in records_mc(fence_env["old credentials"], "ls", "r/fbx-journal").stdout.split()
                                  if re.fullmatch(r"[0-9a-f]{32}/", w))
     before = generations()
@@ -844,6 +965,10 @@ def phase_fence():
         results[mode]["old_rows"] = old_rows
         compose(PRIMARY, env, "down", "-v", "--remove-orphans", timeout=600, check=False)
     after = generations()
+    fence_iso = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(state["fence_at"]))
+    pushed = aws_cli(fence_env["old credentials"], "s3api", "list-objects-v2", "--bucket", BACKUP_BUCKET, "--prefix", "pgbackrest/archive/",
+                     "--query", f"Contents[?LastModified>'{fence_iso}'].Key", "--output", "json", check=False)
+    old_timeline_pushes = [k_ for k_ in (json.loads(pushed.stdout or "[]") or []) if re.search(r"/00000001[0-9A-F]{16}-", k_)]
     items = archive_lines(fence_env["valid credentials"])
     bucket = {json.loads(l)["seq"]: l for l in items}
     archived_old = [(m, seq) for m, r in results.items() for seq, line in r.pop("old_rows") if bucket.get(int(seq)) == line]
@@ -852,10 +977,10 @@ def phase_fence():
     refused = all(r["refusal_lines"] > 0 and r["order_status"] != 200 for r in results.values())
     stamp = lambda line: (re.search(r"\d{4}-\d\d-\d\dT[\d:.]+Z", line or "") or re.search("$", "")).group(0)
     after_restore = all(r["first_refusal"] and stamp(r["first_refusal"]) > r9a for r in results.values())
-    ok = before == after and refused and not archived_old and after_restore
+    ok = before == after and refused and not archived_old and after_restore and not old_timeline_pushes and pushed.returncode == 0
     record("fence.old_stack_restarted", t, 0 if ok else 1, generations_before=before, generations_after=after,
-           old_rows_found_in_the_bucket=archived_old, first_new_order_at=r9a, refusals_after_the_restore=after_restore, modes=results,
-           unproven_until_aws="IAM TokenIssueTime and ec2:SourceInstanceARN evaluation, instance-role credential lifetime (up to 6 h), S3 Object Lock and create-only puts on AWS")
+           old_rows_found_in_the_bucket=archived_old, old_timeline_wal_pushed_after_the_fence=old_timeline_pushes, first_new_order_at=r9a, refusals_after_the_restore=after_restore, modes=results,
+           unproven_until_aws="IAM TokenIssueTime and ec2:SourceInstanceARN evaluation, instance-role credential lifetime (up to 6 h), S3 Object Lock and create-only puts on AWS; the rig fences each host's own records and backup users")
     if not ok:
         raise SystemExit("the fence did not hold")
 
@@ -874,7 +999,10 @@ def phase_measure():
     record("measure", start(), 0, rto_seconds=rto and round(rto, 1), acked_before_disaster=state.get("acked_count"),
            last_acked=last and f"{last['gen']}:{last['seq']}", restored_head=state.get("restored_head"), h_archive=state.get("h_archive"),
            step_seconds={k_: v["seconds"] for k_, v in by.items() if k_.startswith("R")}, archive_bytes=archive_bytes,
-           r2_seconds_per_thousand_records=round(by["R2.archive_head"]["seconds"] / (int(state["h_archive"].split(":")[1]) / 1000), 3) if state.get("h_archive") and "R2.archive_head" in by else None)
+           grown_to=state.get("grown_to"),
+           critical_path_seconds={k_: by[k_]["seconds"] for k_ in ("R5.restore_database", "R7.catch_up") if k_ in by},
+           full_walk_seconds_per_thousand_records=round(by["after.full_walk_off_the_critical_path"]["seconds"] / (int(state["h_archive"].split(":")[1]) / 1000), 3)
+           if state.get("h_archive") and "after.full_walk_off_the_critical_path" in by else None)
 
 
 def phase_evidence():
@@ -902,7 +1030,7 @@ def phase_clean():
 
 def main():
     phase = sys.argv[1] if len(sys.argv) > 1 else ""
-    phases = {"up": phase_up, "seed": phase_seed, "traffic": phase_traffic_and_disaster, "restore": phase_restore,
+    phases = {"up": phase_up, "seed": phase_seed, "grow": phase_grow, "traffic": phase_traffic_and_disaster, "restore": phase_restore,
               "fence": phase_fence, "measure": phase_measure, "evidence": phase_evidence, "clean": phase_clean}
     if phase not in phases:
         sys.exit(f"usage: rehearsal.py {'|'.join(phases)}")

@@ -4,6 +4,13 @@ services:
   storage:
     profiles: !override ["local-store"]
   postgres:
+    environment:
+      PGBACKREST_REPO1_S3_KEY_TYPE: shared
+      PGBACKREST_REPO1_S3_URI_STYLE: path
+      PGBACKREST_REPO1_STORAGE_PORT: "9000"
+      PGBACKREST_REPO1_STORAGE_VERIFY_TLS: "n"
+    env_file:
+      - ${FBX_RIG_HOST_BACKUP:?FBX_RIG_HOST_BACKUP must name this host's database backup credentials}
     networks:
       default: {}
       identity-store: {}
@@ -17,6 +24,8 @@ services:
   exchange:
     environment:
       AWS_ACCESS_KEY_ID: ${FBX_RIG_S3_USER:?FBX_RIG_S3_USER must name this host's records user}
+      FBX_RATE: ${FBX_RIG_RATE:-20}
+      FBX_PEER_RATE: ${FBX_RIG_PEER_RATE:-100}
     env_file:
       - ${FBX_RIG_HOST_S3:?FBX_RIG_HOST_S3 must name this host's records credentials}
     depends_on: !override
