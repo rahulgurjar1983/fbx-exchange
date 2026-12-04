@@ -150,3 +150,18 @@ Wrong builds: the route skips the signature count; `sign` skips the pin check; d
 The Session Manager path to the listener, a hardware card behind `gpg-agent`, and a second
 operator who is a different person (both keys are the owner's: key separation, not two-person
 control, 1m s.6).
+
+## Review
+
+Codex review 1 (2026-12-04, `design-review-2026-11-18/g4-codex1.txt`): no P1. Three P2s.
+- A signed record could leave mutual TLS over a plain `http://` server or a redirect: fixed, the
+  tool refuses any server that is not `https://` before it reads a file or connects, and follows
+  no redirect (test `a_server_that_is_not_https_is_refused_before_anything_is_read_or_sent`).
+- The plain words left out signed fields (a resolution's block hash, a wallet's proof, a house
+  address's asset): fixed, every signed field but the nonce is shown
+  (`the_plain_words_show_every_field_an_operator_signs`).
+- A hostile agent could announce a 4 GiB answer or never answer: the answer is bounded at 64 KiB
+  (`an_agent_answer_longer_than_any_signature_is_refused_without_reading_it`). A time limit is
+  not added: a hardware card's PIN prompt has no fixed length, the agent is the operator's own
+  process on his own device, a stuck one shows as a command that waits (Ctrl-C ends it), and
+  either key alone can pause from the other device.
