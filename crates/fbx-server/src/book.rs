@@ -1171,7 +1171,8 @@ impl Book {
             return Err(WriterError::refused("a withdrawal by no user's account"));
         }
         if self.custody()?.is_mainnet() && !self.custody()?.active_wallet(rail, to, tx.time) {
-            return Err(WriterError::refused(
+            return Err(WriterError::refused_as(
+                Reason::NotOwnerWallet,
                 "a withdrawal to an inactive owner wallet",
             ));
         }
