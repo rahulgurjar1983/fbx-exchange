@@ -395,7 +395,7 @@ Attempt 5, measured (evidence `g14-rehearsal/attempt5/evidence.tgz`, `WITNESS.tx
   records at the served watermark; the independent Python replay found no failure (one check
   that accepts only test-vector seal commitments excluded, named in the record); the first new
   order is in its archived segment.
-- Load (server 1, 16 threads) at each step's start: in `steps.jsonl`, between 2 and 12.
+- Load (server 1, 16 threads) at each step's start: in `steps.jsonl`, 2.17 to 13.73; R1-R2 started at 12.91 (the disaster's teardown), R3-R10 at 4.49 to 8.81.
 
 Astra review of attempt 4 (`g14-astra1.txt`): P1 a key revoked in the journal after the backup
 stayed active in the restored key store (fixed: `Keys::catch_up` revokes it, test first,
