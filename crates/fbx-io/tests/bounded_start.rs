@@ -1295,9 +1295,18 @@ async fn a_start_whose_database_is_behind_the_archive_is_refused_and_puts_nothin
     let error = result.expect_err("the bucket holds segments past the database's last one");
     assert!(error.is_chain_break(), "{error}");
     let message = error.to_string();
-    assert!(message.contains(&key(11).to_string()), "names the first segment the database lacks: {message}");
-    assert!(message.contains(&key(10).to_string()), "names the database's last segment: {message}");
-    assert!(message.contains("restore catch-up"), "names the way out: {message}");
+    assert!(
+        message.contains(&key(11).to_string()),
+        "names the first segment the database lacks: {message}"
+    );
+    assert!(
+        message.contains(&key(10).to_string()),
+        "names the database's last segment: {message}"
+    );
+    assert!(
+        message.contains("restore catch-up"),
+        "names the way out: {message}"
+    );
     assert_eq!(count(&events, Op::BucketPut), 0, "{events:?}");
     assert!(count(&events, Op::BucketGet) <= 2, "{events:?}");
 }
@@ -1312,7 +1321,11 @@ async fn a_start_level_with_the_archive_still_serves_after_the_check() {
     let (_, result, events, _) = traced_reconcile(db, &store).await;
     let archiver = result.expect("nothing in the bucket after the last defined segment");
     assert_eq!(acknowledged_seq(&archiver), Some(end_of(10)));
-    assert_eq!(count(&events, Op::BucketList), 1, "one listing after the last key: {events:?}");
+    assert_eq!(
+        count(&events, Op::BucketList),
+        1,
+        "one listing after the last key: {events:?}"
+    );
 }
 
 #[tokio::test]
@@ -1328,8 +1341,14 @@ async fn an_empty_journal_refuses_a_bucket_that_holds_another_journal() {
     let error = result.expect_err("empty volumes against a used bucket");
     assert!(error.is_chain_break(), "{error}");
     let message = error.to_string();
-    assert!(message.contains(&format!("{:032x}", G1.get())), "names the generation found: {message}");
-    assert!(message.contains("FBX_LAUNCH_BESIDE"), "names the deliberate way: {message}");
+    assert!(
+        message.contains(&format!("{:032x}", G1.get())),
+        "names the generation found: {message}"
+    );
+    assert!(
+        message.contains("FBX_LAUNCH_BESIDE"),
+        "names the deliberate way: {message}"
+    );
     assert_eq!(count(&events, Op::BucketPut), 0, "{events:?}");
 }
 
@@ -1368,12 +1387,18 @@ async fn catch_up_brings_a_database_behind_the_archive_level_and_the_start_then_
     let mut behind = restored.writer().await;
     Journal::new().segments(&mut behind, &store, 10, true).await;
     journal.segments(&mut ahead, &store, 2, true).await;
-    let before = fbx_io::restore::compare(&behind, &store, None).await.expect("compare");
+    let before = fbx_io::restore::compare(&behind, &store, None)
+        .await
+        .expect("compare");
     assert_eq!(before.last_defined, Some(key(10)));
     assert_eq!(before.archived_after, vec![key(11), key(12)]);
-    let added = fbx_io::restore::catch_up(&mut behind, &store, None).await.expect("catch up");
+    let added = fbx_io::restore::catch_up(&mut behind, &store, None)
+        .await
+        .expect("catch up");
     assert_eq!(added, vec![key(11), key(12)]);
-    let after = fbx_io::restore::compare(&behind, &store, None).await.expect("compare");
+    let after = fbx_io::restore::compare(&behind, &store, None)
+        .await
+        .expect("compare");
     assert!(after.archived_after.is_empty(), "{after:?}");
     assert_eq!(
         behind.tail().await.expect("tail"),
@@ -1394,10 +1419,18 @@ async fn catch_up_rebuilds_an_empty_journal_from_the_archive_alone() {
     let fresh = world_with(Some(w.bucket.clone())).await;
     let mut db = fresh.writer().await;
     let refused = fbx_io::restore::catch_up(&mut db, &store, None).await;
-    assert!(refused.is_err(), "an empty journal needs the generation named");
-    let added = fbx_io::restore::catch_up(&mut db, &store, Some(G1)).await.expect("rebuild");
+    assert!(
+        refused.is_err(),
+        "an empty journal needs the generation named"
+    );
+    let added = fbx_io::restore::catch_up(&mut db, &store, Some(G1))
+        .await
+        .expect("rebuild");
     assert_eq!(added, (1..=5).map(key).collect::<Vec<_>>());
-    assert_eq!(db.tail().await.expect("tail"), old.tail().await.expect("tail"));
+    assert_eq!(
+        db.tail().await.expect("tail"),
+        old.tail().await.expect("tail")
+    );
     let (_, result, _, _) = traced_reconcile(db, &store).await;
     assert_eq!(acknowledged_seq(&result.expect("rebuilt")), Some(end_of(5)));
 }

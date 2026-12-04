@@ -241,9 +241,11 @@ fn launch_beside(
         return Ok(std::collections::BTreeSet::new());
     };
     if production {
-        return Err("FBX_LAUNCH_BESIDE is refused in production: a production bucket holds one \
+        return Err(
+            "FBX_LAUNCH_BESIDE is refused in production: a production bucket holds one \
                     journal"
-            .to_owned());
+                .to_owned(),
+        );
     }
     value
         .split(',')

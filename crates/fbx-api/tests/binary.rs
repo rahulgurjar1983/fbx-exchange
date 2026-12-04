@@ -6936,7 +6936,11 @@ async fn production_refuses_a_launch_beside_other_journals_before_it_connects() 
 
 #[tokio::test]
 async fn a_launch_beside_names_only_generations() {
-    for value in ["5a0e7c21", "5a0e7c2193b44d188e6f0a2b3c4d5e6g", "5a0e7c2193b44d188e6f0a2b3c4d5e6f,"] {
+    for value in [
+        "5a0e7c21",
+        "5a0e7c2193b44d188e6f0a2b3c4d5e6g",
+        "5a0e7c2193b44d188e6f0a2b3c4d5e6f,",
+    ] {
         let mut x = exchange_with(SYNCED, &[("FBX_LAUNCH_BESIDE", value)]).await;
         let stderr = x.exit().await;
         assert!(
