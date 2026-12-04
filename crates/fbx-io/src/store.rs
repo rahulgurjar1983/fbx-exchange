@@ -90,6 +90,40 @@ impl SegmentStore {
             .find_map(|object| object.key().and_then(|k| k.parse::<SegmentKey>().ok())))
     }
 
+    /// Every segment key of `generation` in the bucket after `after` (from its first key with
+    /// none), in order, one listing page per thousand keys.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a storage error.
+    pub async fn all_after(
+        &self,
+        generation: Generation,
+        after: Option<SegmentKey>,
+    ) -> Result<Vec<SegmentKey>, IoError> {
+        let prefix = format!("{:032x}/", generation.get());
+        let mut pages = self
+            .client
+            .list_objects_v2()
+            .bucket(self.bucket.as_ref())
+            .prefix(prefix.clone())
+            .start_after(after.map_or(prefix, |key| key.to_string()))
+            .into_paginator()
+            .send();
+        let mut out = Vec::new();
+        while let Some(page) = pages.next().await {
+            self.log(Op::BucketList);
+            out.extend(
+                page.map_err(IoError::storage)?
+                    .contents()
+                    .iter()
+                    .filter_map(|object| object.key().and_then(|k| k.parse::<SegmentKey>().ok())),
+            );
+        }
+        out.sort_unstable_by_key(|key| key.first());
+        Ok(out)
+    }
+
     /// Every generation that has a segment key in the bucket, one listing page per thousand
     /// prefixes.
     ///
@@ -112,7 +146,9 @@ impl SegmentStore {
                     continue;
                 };
                 if hex.len() == 32
-                    && hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                    && hex
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
                     && let Ok(value) = u128::from_str_radix(hex, 16)
                 {
                     out.insert(Generation::new(value));

@@ -6,6 +6,7 @@ mod db;
 mod error;
 mod reader;
 mod schema;
+pub mod restore;
 mod store;
 #[cfg(feature = "test-util")]
 pub mod trace;
