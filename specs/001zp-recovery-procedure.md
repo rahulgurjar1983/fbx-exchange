@@ -484,3 +484,39 @@ open until these were done and attempt 7 ran.
   sign-in and key answers are kept raw (`r9-raw.json`); the replay's vector-only seal check is
   excluded and nothing else recomputes commitments: issue #331. Re-linking a lost owner:
   issue #330.
+
+## 9. Attempts 7 and 8 (2026-12-05, DL380 server 1)
+
+Attempt 7 ran the offline checks first (`check/pilot_deploy.sh`, push-images, compose and
+rollout selftests: two pre-check runs stopped there, on the open-registration drop-in's file
+order and on the snapshot role's AWS-managed policy, which the IAM check cannot judge; both
+fixed) and then the rehearsal, which restored and STOPPED at R9 on its own stop line: a TOTP
+user's old password answers 422 (second factor required), not the 200 the harness expected.
+Serving had started at R9a; nothing after R9 ran. The expectation was corrected and the
+rehearsal run again from the top.
+
+Attempt 8 (head fc59a20d; evidence `g14-rehearsal/attempt8/`, `g14-rehearsal-attempt8.log`,
+re-derivable with `g14-rehearsal/WITNESS.txt`):
+
+- Journal 137,148 records at the cut, one hash chain from seq 1; 26,426 acknowledged orders,
+  0 missing (position, account, kind and order id). Restored head equals the archive walk's
+  end, hash included; last acknowledged 137,132.
+- Loss window: a forced WAL switch archived segment 25, then within 4.5 s a new registration
+  with an account (opened at 137,036), a faucet credit and an order (137,075), a new API key, a
+  key revocation and a password change; the database cut is 136,838. R8 printed exactly one
+  `lost-owner` (the new account, with its balance) and PASS for the six others; R9: the new user
+  cannot sign in (400), the new key is unknown (401), the revoked key works again (200) until its
+  owner revokes it again (then 401), the old password works with TOTP (aal2) and the new one
+  does not (400), as the runbook's table says.
+- RTO 380.7 s to the first new order (seq 137,913, archived). R1 6.1 s, R3 7.4 s, R2 228.4 s,
+  R4 10.7 s, R5 49.0 s, R6 8.9 s, R7 16.7 s, R8 2.7 s, R9a 25.8 s; load 1.9-3.2 at those steps
+  (other agents' runs raised it to 23-30 during the later proofs).
+- Served balances 6 of 6 and R8's balances equal the archive's; replay 0 failures (one
+  vector-only check excluded, issue #331); 6 of 6 sign-ins at aal2, 10 keys 200, the 2 keys
+  revoked before the window 401, 12 resting orders.
+- Fence, each after the restored stack's first order (22:26:58Z): A, the old host's data and
+  its fenced credentials, refused by the bucket at 22:30:54Z ("Your account is disabled"); B,
+  its data and valid credentials, refused at 22:32:06Z ("the database is behind the archive");
+  C, empty volumes and valid credentials, refused at 22:33:14Z ("has archived nothing"). The
+  order sent to it each time got no answer (not listening); its 2 journal rows past the archive
+  head are not in the bucket; the bucket holds one generation before and after.
