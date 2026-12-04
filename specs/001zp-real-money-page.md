@@ -74,7 +74,16 @@ Funds in mainnet mode, after the owner's review of the first screenshots (2026-1
 - **A paused rail** shows its pause line only: no deposit instruction, no address, no withdrawal
   form. A closing rail or a funding stop hides the deposit block and keeps withdrawals.
 - **Recent activity and History** name every record in words; a record with no words of its own
-  reads "Account record", never its record name.
+  reads "Account record", never its record name. Recent activity leaves out balance records.
+- **A withdrawal with no transaction yet** shows "No transaction yet" in its id cell.
+- **An unknown mode fails closed.** When `/v1/markets` gives no `mode`, an empty one or one the
+  page does not know (a mixed-version deploy), the page shows no money label, no faucet, no deposit
+  or withdraw block and no mode-specific money words; Funds says: "This exchange did not say
+  whether it holds real money, so deposits and withdrawals are not shown here. Reload later."
+- **The stack's ambiguous withdrawal is real**: the harness journal adds a BTC withdrawal whose
+  failure names a stranger's spend (plan 1zo), checked by the line checker before it is loaded,
+  and the browser asserts its row. Each withdrawal request's body names exactly the address shown
+  on review.
 
 The phone tab bar, the one-screen layout rules and the 39-item checklist (plan 1zk) are kept.
 
