@@ -159,7 +159,7 @@ active.
   enters **funding stop** (section 5): no new addresses are shown and pages go out. Addresses
   already shown can still receive coins; those are credited or held by the rules above. Withdrawals
   stay open, so Rahul can bring the total down. The stop lifts by itself when holdings are back
-  under US$90 and priced. The lifetime funding budget (US$300 for the first phase) is a procedure,
+  under US$90 (US$450 in phase 2) and priced. The lifetime funding budget (US$300 for the first phase) is a procedure,
   not code (plan 1zo section 3.6).
 - **Gas.** The ETH house is funded only up to 0.01 ETH, and a gas top-up to a deposit address is
   1.5 times the sweep's estimated fee. ETH counts in holdings like the rest.
@@ -245,7 +245,7 @@ strictest flag that is set: paused, then closing, then funding stop; with none s
 | State | Entered by | Stops | Keeps | Left by |
 | --- | --- | --- | --- | --- |
 | Open | launch | nothing | everything | - |
-| Funding stop | `funding_stop` on, by the service: holdings over the target or unpriced | address display | everything else | `funding_stop` off, by the service: holdings under US$90 and priced |
+| Funding stop | `funding_stop` on, by the service: holdings over the target or unpriced | address display | everything else | `funding_stop` off, by the service: holdings under US$90 (US$450 in phase 2) and priced |
 | Closing | `rail_closing`, both operators | address display; credits except Rahul's own over-limit suspense | withdrawals, sweeps, top-ups, chain watching | never (the pilot ends) |
 | Paused | `rail_paused`: the service on any cause below, or one operator by hand | credits, address display, new prepares, sweeps, top-ups, bumps, first broadcasts | chain watching, removals, the status of attempts in flight, rebroadcasting an attempt already broadcast (the same bytes), and safety cancels (below) | `rail_resumed`, both operators, once the cause is clear |
 
