@@ -1,0 +1,47 @@
+import math
+import re
+import time
+
+CATCHING_UP = ("opening", "resuming", "records_unavailable")
+
+
+def budget_seconds(text, name):
+    found = re.findall(rf"^pub const {name}: Duration = ms\(([0-9_]+)\);$", text, re.M)
+    if len(found) != 1:
+        raise ValueError(f"crates/fbx-budget/src/lib.rs defines {name} as ms(...) {len(found)} times, not once")
+    return int(found[0].replace("_", "")) / 1000
+
+
+def tries(text):
+    return math.ceil(budget_seconds(text, "RETRY_AFTER_HELD") / budget_seconds(text, "RETRY_AFTER"))
+
+
+def retryable(status, answer):
+    if status == 429:
+        return True
+    return status == 503 and isinstance(answer, dict) and answer.get("code") in CATCHING_UP
+
+
+def wait_s(headers, default):
+    given = {k.lower(): v for k, v in (headers or {}).items()}.get("retry-after", "")
+    return float(given) if str(given).isdigit() else default
+
+
+def until_answered(ask, tries, wait):
+    status, answer, headers = ask()
+    for _ in range(tries - 1):
+        if not retryable(status, answer):
+            break
+        time.sleep(wait_s(headers, wait))
+        status, answer, headers = ask()
+    return status, answer, headers
+
+
+def old_session_order_problems(posts, cleared):
+    problems = []
+    for p in posts:
+        if p["sent"] < cleared or p["act"] != "passed":
+            continue
+        if p["outcome"] not in (401, "failed", None):
+            problems.append(f"an order post of the old session sent {p['sent'] - cleared:.3f} s after the change was answered {p['outcome']}, not 401 or never completed")
+    return problems

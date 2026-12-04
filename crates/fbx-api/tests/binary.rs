@@ -3845,28 +3845,53 @@ async fn http(addr: SocketAddr, request: &str) -> (u16, serde_json::Value) {
     (status, body)
 }
 
+/// Whether `answer` is a 503 the writer gives while it catches up, for a request it did not take:
+/// `resuming` (it journals the scheduled times it missed) or `records_unavailable` (the bucket is
+/// behind), both `not_applied` (spec 1 part 2, Errors; plan 1zg section 5.4), so the client may
+/// send the request again. `records_unavailable_pending` may have been recorded and is not one.
+/// A loaded host makes a running writer fall into both for a while after it first served.
+fn catching_up(answer: &(u16, serde_json::Value)) -> bool {
+    answer.0 == 503
+        && matches!(
+            answer.1["code"].as_str(),
+            Some("resuming" | "records_unavailable")
+        )
+}
+
 async fn generation(addr: SocketAddr) -> String {
-    let (status, v) = http(
-        addr,
-        "GET /v1/markets HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-    )
-    .await;
-    assert_eq!(status, 200, "{v}");
-    v["watermark"]["gen"]
-        .as_str()
-        .expect("a generation")
-        .to_owned()
+    for _ in 0..RESUMING_TRIES {
+        let answer = http(
+            addr,
+            "GET /v1/markets HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        if !catching_up(&answer) {
+            let (status, v) = answer;
+            assert_eq!(status, 200, "{v}");
+            return v["watermark"]["gen"]
+                .as_str()
+                .expect("a generation")
+                .to_owned();
+        }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "reads again every 100 ms while the writer catches up"
+        )]
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("/v1/markets still answered 503 while catching up after {RESUMING_TRIES} tries");
 }
 
 const RESUMING_TRIES: u64 = 100;
 
-/// Signs `request` as the key's `n`th request and sends it. A 503 `resuming` answer means the
-/// write was not taken (spec 1 part 2, Errors), and spec 1h tells the client to try again. The
+/// Signs `request` as the key's `n`th request and sends it. A 503 `resuming` or
+/// `records_unavailable` answer with `outcome` `not_applied` ([`catching_up`]) means the write
+/// was not taken (spec 1 part 2, Errors), and spec 1h tells the client to try again. The
 /// try may still have left traces: admission used up its nonce, and a faucet claim may have
 /// opened its account before the credit was refused. Opening an open account records nothing,
 /// so trying again is safe. The request is signed again with the next nonce, up to
-/// `RESUMING_TRIES` times, and the test fails naming the request if the exchange still answers
-/// `resuming`. Any other answer is returned at once. Request `n` signs nonces from
+/// `RESUMING_TRIES` times, and the test fails naming the request if the exchange is still
+/// catching up. Any other answer is returned at once. Request `n` signs nonces from
 /// `n * RESUMING_TRIES`, so every try of a later request carries a larger nonce than every try
 /// of an earlier one.
 async fn signed(
@@ -3877,19 +3902,24 @@ async fn signed(
 ) -> (u16, serde_json::Value) {
     let first = n.checked_mul(RESUMING_TRIES).expect("a nonce in range");
     let last = first.checked_add(RESUMING_TRIES).expect("a nonce in range");
+    let mut code = String::new();
     for nonce in first..last {
         let answer = signed_once(addr, key, nonce, request).await;
-        if (answer.0, answer.1["code"].as_str()) != (503, Some("resuming")) {
+        if !catching_up(&answer) {
             return answer;
         }
+        answer.1["code"]
+            .as_str()
+            .unwrap_or_default()
+            .clone_into(&mut code);
         #[expect(
             clippy::disallowed_methods,
-            reason = "retries every 100 ms while the server answers resuming"
+            reason = "retries every 100 ms while the server catches up"
         )]
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     let (method, target, _) = request;
-    panic!("{method} {target} still answered 503 resuming after {RESUMING_TRIES} tries");
+    panic!("{method} {target} still answered 503 {code} after {RESUMING_TRIES} tries");
 }
 
 async fn signed_once(
@@ -4020,6 +4050,41 @@ async fn a_write_answered_resuming_is_signed_again_with_a_larger_nonce_and_any_o
     assert!(
         nonces.windows(2).all(|w| w[0] < w[1]),
         "every try signs a larger nonce than the one before, as spec 1 signing item 4 asks: {nonces:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_write_answered_records_unavailable_is_signed_again_and_a_pending_answer_is_kept() {
+    let (addr, nonces) = stand_in(|n| match n {
+        0 => (
+            503,
+            r#"{"code":"records_unavailable","message":"trading paused: records unavailable","outcome":"not_applied"}"#,
+        ),
+        1 => (503, RESUMING),
+        2 => (200, r#"{"reply":"done"}"#),
+        _ => (
+            503,
+            r#"{"code":"records_unavailable_pending","message":"the request may have been recorded"}"#,
+        ),
+    })
+    .await;
+    let key = stand_in_key();
+    let (status, v) = signed(addr, &key, 1, ("POST", "/v1/orders", ORDER)).await;
+    assert_eq!(
+        (status, v["reply"].as_str()),
+        (200, Some("done")),
+        "a write refused while the writer catches up, paused then resuming, is signed again until it is taken: {v}"
+    );
+    let (status, v) = signed(addr, &key, 2, ("POST", "/v1/orders", ORDER)).await;
+    assert_eq!(
+        (status, v["code"].as_str()),
+        (503, Some("records_unavailable_pending")),
+        "an answer that may have been recorded is kept, never sent again: {v}"
+    );
+    assert_eq!(
+        nonces.lock().expect("the nonces").len(),
+        4,
+        "three tries of the first write and one of the second"
     );
 }
 
