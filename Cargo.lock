@@ -1235,7 +1235,7 @@ dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
  "fbx-journal",
- "rand 0.9.5",
+ "rand 0.10.3",
  "reqwest",
  "serde_json",
  "tempfile",

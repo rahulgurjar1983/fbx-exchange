@@ -16,7 +16,7 @@ path = "src/main.rs"
 [dependencies]
 base64 = "0.22"
 fbx-journal = { path = "../fbx-journal" }
-rand = "0.9"
+rand = "0.10"
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt"] }
