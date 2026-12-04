@@ -28,6 +28,7 @@ SLOT = "      - run: check/ci_slot.sh\n"
 NIGHT = "[self-hosted, dl380-night]"
 LIGHT = "[self-hosted, fbx-light]"
 FLEET = "[self-hosted, dl380]"
+AUX = "[self-hosted, fbx-aux]"
 PORTS = "    services:\n      postgres:\n        image: postgres:17.6@sha256:" + "b" * 64 + "\n        ports:\n          - {}\n    steps:\n"
 OPTIONS = "    services:\n      postgres:\n        image: postgres:17.6@sha256:" + "b" * 64 + "\n        options: {}\n    steps:\n"
 CONTAINER_OPTIONS = "    container:\n      image: alpine@sha256:" + "a" * 64 + "\n      options: {}\n    steps:\n"
@@ -141,14 +142,14 @@ defaults:
     shell: {SHELL}
 jobs:
   scan:
-    runs-on: [self-hosted, dl380]
+    runs-on: [self-hosted, fbx-aux]
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@{PIN}
       - run: check/ci_slot.sh
       - run: true
   file:
-    runs-on: [self-hosted, dl380]
+    runs-on: [self-hosted, fbx-aux]
     timeout-minutes: 10
     permissions:
       contents: read
@@ -160,10 +161,10 @@ jobs:
 
 SCHEDULED_PLANTS = {
     "a scheduled workflow that also runs on push": SCHEDULED.replace("  workflow_dispatch:\n", "  workflow_dispatch:\n  push:\n"),
-    "a scheduled workflow on the m93p label": SCHEDULED.replace(FLEET, "[self-hosted, fbx-heavy]"),
-    "a scheduled workflow on a hosted runner": SCHEDULED.replace(FLEET, "ubuntu-24.04", 1),
-    "a scheduled job on the night label no runner has yet": SCHEDULED.replace(FLEET, NIGHT, 1),
-    "a scheduled filing job on the night label no runner has yet": SCHEDULED.replace(f"  file:\n    runs-on: {FLEET}\n", f"  file:\n    runs-on: {NIGHT}\n"),
+    "a scheduled workflow on the m93p label": SCHEDULED.replace(AUX, "[self-hosted, fbx-heavy]"),
+    "a scheduled workflow on a hosted runner": SCHEDULED.replace(AUX, "ubuntu-24.04", 1),
+    "a scheduled job on the night label no runner has yet": SCHEDULED.replace(AUX, NIGHT, 1),
+    "a scheduled filing job on the night label no runner has yet": SCHEDULED.replace(f"  file:\n    runs-on: {AUX}\n", f"  file:\n    runs-on: {NIGHT}\n"),
     "a scheduled job with no slot step": SCHEDULED.replace(SLOT, ""),
     "a scheduled workflow with no concurrency group": SCHEDULED.replace("concurrency:\n  group: daily-audit\n  cancel-in-progress: false\n", ""),
     "a scheduled job with no timeout": SCHEDULED.replace("    timeout-minutes: 30\n", ""),
@@ -246,8 +247,10 @@ jobs:
   deploy-records:
     needs: changes
     if: {decided_if("deploy-records")}
-    runs-on: [self-hosted, dl380]
+    runs-on: [self-hosted, fbx-aux]
     timeout-minutes: 50
+    env:
+      CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@{PIN}
       - run: check/ci_slot.sh
@@ -276,6 +279,8 @@ jobs:
     if: {decided_if("check")}
     runs-on: [self-hosted, dl380]
     timeout-minutes: 45
+    env:
+      CARGO_BUILD_JOBS: "6"
     steps:
       - uses: actions/checkout@{PIN}
       - run: check/ci_slot.sh
@@ -344,6 +349,17 @@ GATED_PLANTS = {
 }
 
 DOCS_STEPS = "      - run: python3 check/repodocs.py check\n"
+LANE_PLANTS = {
+    "deploy-records on the heavy fleet, where it holds a heavy runner for an offline suite": GATED.replace("    if: " + decided_if("deploy-records") + "\n    runs-on: " + AUX, "    if: " + decided_if("deploy-records") + "\n    runs-on: " + FLEET),
+    "check on the aux lane, beside other jobs it would starve or be starved by": GATED.replace("    if: " + decided_if("check") + "\n    runs-on: " + FLEET, "    if: " + decided_if("check") + "\n    runs-on: " + AUX),
+    "an aux job with no cargo cap": GATED.replace("    timeout-minutes: 50\n    env:\n      CARGO_BUILD_JOBS: \"2\"\n", "    timeout-minutes: 50\n"),
+    "an aux job with a cargo cap above 2": GATED.replace('CARGO_BUILD_JOBS: "2"', 'CARGO_BUILD_JOBS: "8"'),
+    "a heavy job with no cargo cap": GATED.replace("    timeout-minutes: 45\n    env:\n      CARGO_BUILD_JOBS: \"6\"\n", "    timeout-minutes: 45\n"),
+    "a heavy job with a cargo cap above 6": GATED.replace('CARGO_BUILD_JOBS: "6"', 'CARGO_BUILD_JOBS: "16"'),
+    "a heavy job with a cargo cap that is not a number": GATED.replace('CARGO_BUILD_JOBS: "6"', 'CARGO_BUILD_JOBS: "${{ inputs.jobs }}"'),
+    "a scheduled workflow on the heavy fleet, where a 4 h fuzz run holds a heavy runner": SCHEDULED.replace(AUX, FLEET, 1),
+}
+
 LIGHT_PLANTS = {
     "changes on the heavy fleet, where it waits behind heavy jobs": GATED.replace("  changes:\n    runs-on: " + LIGHT, "  changes:\n    runs-on: " + FLEET),
     "docs on the heavy fleet": GATED.replace("  docs:\n    runs-on: " + LIGHT, "  docs:\n    runs-on: " + FLEET),
@@ -352,7 +368,7 @@ LIGHT_PLANTS = {
     "a light job on the light label alone, which the heavy runners could match": GATED.replace("  docs:\n    runs-on: " + LIGHT, "  docs:\n    runs-on: [fbx-light]"),
     "check on the light lane": GATED.replace("    if: " + decided_if("check") + "\n    runs-on: " + FLEET,
                                              "    if: " + decided_if("check") + "\n    runs-on: " + LIGHT),
-    "deploy-records on the light lane": GATED.replace("    if: " + decided_if("deploy-records") + "\n    runs-on: " + FLEET,
+    "deploy-records on the light lane": GATED.replace("    if: " + decided_if("deploy-records") + "\n    runs-on: " + AUX,
                                                       "    if: " + decided_if("deploy-records") + "\n    runs-on: " + LIGHT),
     "a light job that runs cargo": GATED.replace(DOCS_STEPS, DOCS_STEPS + "      - run: cargo test --workspace --locked\n"),
     "a light job that runs cargo through its toolchain name": GATED.replace(DOCS_STEPS, DOCS_STEPS + "      - run: cargo +1.96.0 clippy --workspace\n"),
@@ -367,7 +383,7 @@ LIGHT_PLANTS = {
         "  docs:\n    runs-on: " + LIGHT + "\n    timeout-minutes: 15\n    container: alpine@sha256:" + "a" * 64 + "\n"),
     "a light job installing cargo tools": GATED.replace(DOCS_STEPS, DOCS_STEPS + "      - uses: taiki-e/install-action@" + PIN + "\n"),
     "a light job using a docker action": GATED.replace(DOCS_STEPS, DOCS_STEPS + "      - uses: docker://alpine@sha256:" + "a" * 64 + "\n"),
-    "a scheduled workflow on the light lane": SCHEDULED.replace(FLEET, LIGHT, 1),
+    "a scheduled workflow on the light lane": SCHEDULED.replace(AUX, LIGHT, 1),
 }
 
 TABLE = """[classes]
@@ -513,6 +529,14 @@ def main():
             if r.returncode == 0:
                 fails += 1
                 print(f"FAIL {what} is taken")
+        for what, text in LANE_PLANTS.items():
+            if text in (GATED, SCHEDULED):
+                fails += 1
+                print(f"FAIL the plant {what!r} changes nothing")
+            r = run_tree(text, None, "yml", tmp, TABLE) if text.startswith(GATED[:20]) else run(text, tmp, "lane")
+            if r.returncode == 0:
+                fails += 1
+                print(f"FAIL {what} is taken")
         for what, text in LIGHT_PLANTS.items():
             if text in (GATED, SCHEDULED):
                 fails += 1
@@ -532,7 +556,7 @@ def main():
             print("FAIL a gated workflow with no class table is taken")
     if fails:
         sys.exit(f"{fails} failed")
-    total = len(PLANTS) + len(SCHEDULED_PLANTS) + len(COMPOSITE_PLANTS) + len(GATED_PLANTS) + len(LIGHT_PLANTS) + len(TABLE_PLANTS) + 2
+    total = len(PLANTS) + len(SCHEDULED_PLANTS) + len(COMPOSITE_PLANTS) + len(GATED_PLANTS) + len(LANE_PLANTS) + len(LIGHT_PLANTS) + len(TABLE_PLANTS) + 2
     print(f"PASS: the CI job check refuses {total} planted workflows, class tables and actions and passes two fleet trees, {len(GOOD_VARIANTS)} workflows that name only dynamic ports and slot paths, a gated pull request tree with its nightly FULL schedule and class table, and two scheduled DL380 workflows, one per filing command")
 
 

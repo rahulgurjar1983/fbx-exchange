@@ -171,7 +171,80 @@ Rule (`check/ci_jobs.py`, selftest first): in a pull request workflow `changes`,
 light job has no service or container, uses only checkout, the Rust toolchain action and
 alls-green, and no run step names cargo, Docker, Compose, the test environment or a suite.
 
-## 11. Verification
+## 11. The aux lane (2026-12-04)
+
+Measured, 35 latest completed `ci` runs (`gh api .../actions/runs/<id>/jobs`, successful jobs,
+minutes, wall and queue = started minus created):
+
+| Job | n | wall median | wall max | queue median | queue max |
+|---|---|---|---|---|---|
+| deploy-records | 14 | 26.1 | 37.7 | 20.8 | 121.5 |
+| check | 10 | 23.8 | 42.4 | 20.9 | 115.2 |
+| deploy-cert | 12 | 21.9 | 32.7 | 27.0 | 141.2 |
+| selftests | 13 | 20.3 | 29.5 | 13.2 | 143.7 |
+| page-funds | 15 | 18.9 | 25.9 | 11.4 | 138.1 |
+| page-main | 16 | 14.1 | 23.1 | 23.0 | 121.4 |
+| docker-smoke | 15 | 12.5 | 41.3 | 44.4 | 143.1 |
+| deploy-node | 13 | 4.3 | 6.8 | 26.6 | 118.6 |
+| fuzz-smoke | 12 | 3.4 | 10.5 | 18.1 | 142.3 |
+| quick | 16 | 2.9 | 12.0 | 13.2 | 141.1 |
+
+At 15:05 UTC seven runs were queued, the oldest 5 h, while server 2's load was 3 to 8 of 16 threads:
+the two heavy runners, not the CPU, were the limit. The scheduled `fuzz-journal` (cron 05:23 UTC,
+created 06:05) held heavy runner `dl380-2` from 07:56 to 12:02, four hours of daytime capacity; the
+04:11 run was `daily-audit` (cron 03:17) and the 11:32 one this workflow's FULL (cron 23:17,
+created 12 h late). GitHub starts scheduled runs late under load; none should not exist.
+
+Change:
+
+- Lane `fbx-aux`: two more runners on server 2, `fbx-exchange-dl380-2-x1` and `-x2` (slots `x1`,
+  `x2`), labels `fbx-aux` only, with `CPUWeight=20` on their units against the default 100, so the
+  kernel gives heavy jobs the CPU first. They take `selftests`, `deploy-records`, `deploy-node`,
+  `deploy-cert`, `fuzz-smoke` (single-threaded Python, offline suites in their own test hosts, a
+  short fuzz build) and the scheduled `daily-audit` and `fuzz-journal`. The heavy lane keeps the
+  jobs that build and run the exchange against real time: `check`, `quick`, `docker-smoke`,
+  `page-main`, `page-funds`.
+- Cargo caps: `CARGO_BUILD_JOBS` 6 on each heavy job and 2 on each aux job, so two heavy jobs and
+  two aux jobs ask for at most 16 build threads. `check/ci_jobs.py` requires both (selftest first).
+- Crons into the owner's night (AEDT): FULL 15:17 UTC, `fuzz-journal` 13:23, `daily-audit` 12:17.
+- Superseded runs already cancel: the concurrency group is per event and ref with
+  `cancel-in-progress` for pull requests and pushes (section 4).
+
+Expected queue, by heavy-lane work per FULL run (wall medians above): before, all ten heavy jobs =
+148 min on 2 heavy runners = 74 min per run; after, heavy `check` + `quick` + `docker-smoke` +
+`page-main` + `page-funds` = 72 min = 36 min per run, aux 76 min on 2 aux runners = 38 min per run,
+in parallel. Throughput about doubles (0.8 to 1.6 FULL runs an hour). Seven queued FULL-sized runs
+drain in about 7 x 38 = 4.4 h instead of 7 x 74 = 8.6 h; one run alone still takes its longest
+chain (about 26 min, `deploy-records`). The fuzz run no longer takes a heavy runner. Not
+measured yet: whether aux Docker test hosts, which sit outside the runner's CPU weight, slow the
+heavy lane's real-time tests; the first week's `recover_at` and page results decide (issue #274's
+measure).
+
+Measured on server 2 during this PR's run, 15:13-15:30 UTC (per-runner cgroup `cpu.stat` and
+`/proc/stat` every 10 s, a sampler in a user unit): the aux jobs are not idle. `selftests` on
+`x2` used up to 9.0 cores and `deploy-node` on `x1` up to 10.9, saturating the host (16 of 16)
+with load up to 37.6 while the heavy runners' jobs ran. So each aux runner is also capped,
+`CPUQuota=400%` beside `CPUWeight=20` (systemd drop-in `20-aux-cpu-weight.conf`): the aux lane uses
+at most 8 cores and the two heavy jobs keep at least 8. The privileged test hosts ran with
+`CpuShares` 205 (`docker inspect`, 15:40:50 UTC).
+
+Codex review, round 1 (`~/claude/fbx-next/design-review-2026-11-18/ci-aux-codex1.txt`):
+
+1. P1, aux Docker test hosts sit outside the runner's CPU weight. ACCEPTED: the privileged test
+   hosts of `check/pilot_play.py` and `check/pilot_cert_play.py` start with `--cpu-shares 205`
+   (cgroup v2 weight about 8, against 39 for a default container such as the page stacks' and 100
+   for a runner); image builds through the Docker daemon stay unweighted and are cached unless
+   crates changed.
+2. P1, the scheduled fuzz run (3 targets x 4 forks for 4 h) at weight 20 may miss its 900 s build
+   budget under contention. ACCEPTED as a risk, not changed: it now runs at 13:23 UTC (AEDT
+   midnight), when PR traffic is lowest, and a missed budget fails it loudly; before, it held a
+   heavy runner at full weight in the working day.
+3. P2, the cap is incomplete: `cargo test` threads and Docker builds are not bounded by
+   `CARGO_BUILD_JOBS`. ACCEPTED as stated; the 16-thread sum holds for cargo builds only.
+4. P2, the queue arithmetic is an upper bound on throughput; packing, contention and the night
+   fuzz run make it optimistic. ACCEPTED: the numbers above are that bound, to be measured.
+
+## 12. Verification
 
 | Check | Command | Red how |
 |---|---|---|

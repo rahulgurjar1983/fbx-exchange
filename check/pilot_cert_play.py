@@ -56,6 +56,7 @@ USER = "bitcoin-testnet4"
 LABEL = "fbx-cert-data"
 DISK_NODES = re.compile(r"^(sd|hd|vd|xvd|nvme|mmcblk|md|dm-|nbd|zram|sr)")
 BOUND_S = 120
+TEST_HOST_CPU_SHARES = 205
 AWS_CLI = "/usr/local/lib/fbx/aws-cli"
 OTHER_ZIP = "/var/lib/fbx-test/awscli-exe-linux-x86_64-other.zip"
 RESOLVED_DIR = "/etc/systemd/resolved.conf.d"
@@ -114,7 +115,7 @@ class Host:
     def __init__(self, run, image, extra=()):
         self.name = f"{run}-node"
         self.loops = []
-        docker("run", "-d", "--name", self.name, "--privileged", "--cgroupns=private", "--tmpfs", "/run", "--tmpfs", "/run/lock",
+        docker("run", "-d", "--name", self.name, "--cpu-shares", str(TEST_HOST_CPU_SHARES), "--privileged", "--cgroupns=private", "--tmpfs", "/run", "--tmpfs", "/run/lock",
                "-v", f"{ROOT}:/repo:ro", *extra, image)
         up = self.sh(f"for i in $(seq 1 {BOUND_S}); do s=$(systemctl is-system-running 2>/dev/null || true); "
                      "case $s in running|degraded) echo $s; exit 0 ;; esac; sleep 1; done; systemctl list-jobs; exit 1", check=False, timeout=BOUND_S + 30)

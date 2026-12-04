@@ -7,7 +7,7 @@ home="${HOME:?HOME is required}"
 slot_of() {
   if [[ "$1" =~ ^fbx-exchange-dl380-[0-9]+$ ]]; then
     printf 'r1\n'
-  elif [[ "$1" =~ ^fbx-exchange-dl380-[0-9]+-(r[1-4]|l1)$ ]]; then
+  elif [[ "$1" =~ ^fbx-exchange-dl380-[0-9]+-(r[1-4]|l1|x[12])$ ]]; then
     printf '%s\n' "${BASH_REMATCH[1]}"
   else
     return 1
@@ -21,7 +21,7 @@ registered_name() {
 if [ -n "${RUNNER_NAME:-}" ]; then
   [ -z "${FBX_SLOT:-}" ] || { echo "FBX_SLOT is $FBX_SLOT in a runner job; a runner's slot comes from its name ($RUNNER_NAME)" >&2; exit 1; }
   slot="$(slot_of "$RUNNER_NAME")" \
-    || { echo "runner $RUNNER_NAME has no slot: a slot runner is named fbx-exchange-dl380-<server> (slot r1), fbx-exchange-dl380-<server>-r<2-4> or the light runner fbx-exchange-dl380-<server>-l1" >&2; exit 1; }
+    || { echo "runner $RUNNER_NAME has no slot: a slot runner is named fbx-exchange-dl380-<server> (slot r1), fbx-exchange-dl380-<server>-r<2-4> the light runner fbx-exchange-dl380-<server>-l1 or the aux runners fbx-exchange-dl380-<server>-x<1-2>" >&2; exit 1; }
   own=""
   holders=()
   for reg in "$home"/actions-runner-*/.runner; do
