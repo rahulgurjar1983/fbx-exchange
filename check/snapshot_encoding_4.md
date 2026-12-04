@@ -115,7 +115,11 @@ times are microseconds since the epoch, as in encoding 3.
 **Plan 1zr's form.** The last four keys come together or not at all. With them, `gas` is appended
 to every `completions` and `paid_twice` entry (a map `effective_price`, `used`, both `amount`,
 `used` at least 21,000 and `effective_price` at least 1, or null on a Bitcoin rail) and to every
-`resolutions` entry (a gas map), in `custody.withdrawals` and in `house_operations` alike. Without
+`resolutions` entry (a gas map), in `custody.withdrawals` and in `house_operations` alike; and on an
+Ethereum rail (every house operation, and a withdrawal whose rail's network is `ethereum` or
+`ethereum-*`) each failure proof spender is the map `block`, `gas` (a gas map, or null for a
+spender that is not one of our unbooked attempts), `txid`, in that order. A Bitcoin withdrawal's
+spender keeps `block`, `txid`. Without
 them the map is spec 1m's form above, which the Rust writer encodes until plan 1zr's slice S5; S5
 makes the plan 1zr form the only mainnet and rehearsal form. A rehearsal journal's snapshot carries
 the `pilot` map as a mainnet one does. Fixture: `snapshot_encoding_4_pilot_eth_state.json`, encoded
