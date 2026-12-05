@@ -597,3 +597,9 @@ shows 137,242 records and 21,101 acknowledged orders. The baseline was restarted
 with the new checkout and the saved acknowledgements. The primary had not been destroyed.
 `grep 'STEP R2.baseline' attempt10-baseline.log` reports exit 0 in 74.6 s at head 137,485.
 R2 checked 8,750 segments and `137,485 - 3 = 137,482 records`.
+
+The small run's retry proved the three exchange refusals and then failed the backup proof.
+`smoke-fence-retry/evidence/fence-old-stack.log` shows pgBackRest exited 32 before any S3
+request, because the probe used a relative WAL path from `/`. Run it from the PostgreSQL data
+directory as PostgreSQL does. The fence still requires a storage denial and zero new timeline-1
+WAL objects after R1.
