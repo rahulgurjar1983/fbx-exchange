@@ -493,6 +493,12 @@ impl Book {
             PilotEvent::Deposit { .. } | PilotEvent::Prepared { .. } => {
                 return Err(WriterError::refused("pilot transition is not implemented"));
             }
+            PilotEvent::Zr(_) if !self.custody()?.terms().is_pilot_rules() => {
+                return Err(WriterError::refused(
+                    "pilot records require a pilot-rules journal: a pilot-rules kind is refused in a test journal",
+                ));
+            }
+            PilotEvent::Zr(_) => return Err(WriterError::refused(crate::ledgers::ZR_LATER)),
         };
         let resolution = match pilot.as_ref() {
             PilotEvent::Kind(PilotKind::AttemptResolved {
@@ -504,7 +510,8 @@ impl Book {
             PilotEvent::Kind(_)
             | PilotEvent::Deposit { .. }
             | PilotEvent::Prepared { .. }
-            | PilotEvent::HouseAddress { .. } => None,
+            | PilotEvent::HouseAddress { .. }
+            | PilotEvent::Zr(_) => None,
         };
         let before = account.map(|account| self.funds([account]));
         let mut next = self
@@ -1240,7 +1247,8 @@ impl Book {
                 }
                 fbx_journal::PilotEvent::Kind(_)
                 | fbx_journal::PilotEvent::Deposit { .. }
-                | fbx_journal::PilotEvent::HouseAddress { .. } => {
+                | fbx_journal::PilotEvent::HouseAddress { .. }
+                | fbx_journal::PilotEvent::Zr(_) => {
                     return Err(WriterError::refused("not a withdrawal_prepared"));
                 }
             },

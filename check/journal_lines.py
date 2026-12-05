@@ -20,6 +20,7 @@ LINES_FORMAT_2 = TESTS / "record_lines_format2.json"
 LINES_MAINNET = TESTS / "record_lines_mainnet.json"
 LINES_FAUCET = TESTS / "record_lines_faucet.json"
 LINES_PILOT_ETH = TESTS / "record_lines_pilot_eth.json"
+LEGACY_MAINNET_FILE = True
 VECTORS = TESTS / "seal_commitment.json"
 COMMITMENTS = {v["commitment"] for v in json.loads(VECTORS.read_text())}
 LIMIT = 2**53 - 1
@@ -2702,7 +2703,7 @@ def check_mainnet(path):
                 print(f"{'PASS' if valid else 'FAIL'} mainnet snapshot fixture: encoded bytes and digest match")
                 fails += not valid
             fixtures.append((name, state))
-    return fails + run_doc(mainnet, [f"mainnet journal {n}" for n in range(1, 1 + len(mainnet["journals"]))], fixtures, legacy=True)
+    return fails + run_doc(mainnet, [f"mainnet journal {n}" for n in range(1, 1 + len(mainnet["journals"]))], fixtures, legacy=LEGACY_MAINNET_FILE)
 
 
 def check_pilot_eth(path):

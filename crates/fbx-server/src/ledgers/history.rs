@@ -287,6 +287,7 @@ impl Ledgers {
         use fbx_journal::{PilotEvent, PilotKind};
         let at = r.position;
         match pilot {
+            PilotEvent::Zr(_) => Err(WriterError::refused(crate::ledgers::ZR_LATER)),
             PilotEvent::Deposit { base, origin } => {
                 let (rail, block, identity) = match base.as_ref() {
                     CustodyEvent::DepositCredited {

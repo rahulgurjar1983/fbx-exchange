@@ -653,6 +653,9 @@ fn hex(bytes: &[u8]) -> String {
     })
 }
 
+/// Why the writer refuses a plan 1zr record before the slice that books it.
+pub(crate) const ZR_LATER: &str = "a plan 1zr record waits for that plan's later slices";
+
 /// The base preparation and fence of a mainnet `withdrawal_prepared` event.
 fn mainnet_preparation(event: &CustodyEvent) -> Result<(&CustodyEvent, u64), WriterError> {
     let CustodyEvent::Pilot(pilot) = event else {
@@ -1034,6 +1037,11 @@ fn check_pilot_caps(limits: &Limits, exact: bool) -> Result<(), WriterError> {
 }
 
 pub(crate) fn check_pilot_launch(terms: &Custody, launch: bool) -> Result<(), WriterError> {
+    if terms.is_rehearsal() {
+        return Err(WriterError::refused(
+            "a rehearsal journal waits for plan 1zr's later slices",
+        ));
+    }
     if terms.is_mainnet() {
         if !launch {
             return Err(WriterError::refused(
@@ -1631,6 +1639,7 @@ impl Ledgers {
         };
         self.inventory_tick(time);
         match pilot.as_ref() {
+            PilotEvent::Zr(_) => Err(WriterError::refused(ZR_LATER)),
             PilotEvent::Kind(PilotKind::AttemptAuthorized {
                 id,
                 attempt,
@@ -2892,7 +2901,8 @@ impl Ledgers {
                 fbx_journal::PilotEvent::Prepared { base, .. } => base.as_ref(),
                 fbx_journal::PilotEvent::Kind(_)
                 | fbx_journal::PilotEvent::Deposit { .. }
-                | fbx_journal::PilotEvent::HouseAddress { .. } => {
+                | fbx_journal::PilotEvent::HouseAddress { .. }
+                | fbx_journal::PilotEvent::Zr(_) => {
                     return Err(WriterError::unexpected("not a withdrawal_prepared"));
                 }
             },
@@ -4863,6 +4873,112 @@ mod tests {
             .iter()
             .map(|line| Record::parse_line(line["line"].as_str().expect("line")).expect("record"))
             .collect()
+    }
+
+    fn pilot_eth_record(kind: &str) -> Record {
+        let doc: serde_json::Value = serde_json::from_str(include_str!(
+            "../../fbx-journal/tests/record_lines_pilot_eth.json"
+        ))
+        .expect("fixture");
+        doc["journals"][0]["lines"]
+            .as_array()
+            .expect("lines")
+            .iter()
+            .map(|line| line["line"].as_str().expect("line"))
+            .find(|line| line.contains(&format!("\"kind\":\"{kind}\"")))
+            .map(|line| Record::parse_line(line).expect("a plan 1zr record parses"))
+            .expect("the vectors hold the kind")
+    }
+
+    #[tokio::test]
+    async fn pilot_kinds_are_refused_in_a_test_journal() {
+        let doc: serde_json::Value = serde_json::from_str(include_str!(
+            "../../fbx-journal/tests/record_lines_format2.json"
+        ))
+        .expect("fixture");
+        let launch = Record::parse_line(
+            doc["journals"][1]["lines"][0]["line"]
+                .as_str()
+                .expect("line"),
+        )
+        .expect("launch");
+        let Body::Launch {
+            custody: Some(terms),
+            ..
+        } = &launch.body
+        else {
+            panic!("a format-2 launch")
+        };
+        assert!(
+            !terms.is_mainnet(),
+            "the certification shape is a test journal"
+        );
+        for kind in [
+            "sweep_requested",
+            "top_up_requested",
+            "attempt_execution_failed",
+        ] {
+            let (mut chain, first) = fbx_journal::Chain::launch_format_2(
+                launch.position.generation(),
+                launch.time,
+                2,
+                terms.clone(),
+            )
+            .expect("chain");
+            let listed = chain
+                .append(launch.time, None, Body::BookListed)
+                .expect("listed");
+            let pilot = pilot_eth_record(kind);
+            let planted = chain
+                .append(launch.time, pilot.account, pilot.body.clone())
+                .expect("a plan 1zr record appends");
+            let refused = crate::replay::replay(&[first, listed, planted], &mut Free)
+                .await
+                .expect_err("a plan 1zr kind in a test journal");
+            assert!(
+                refused.to_string().contains("pilot records require"),
+                "{kind}: {refused}"
+            );
+        }
+    }
+
+    fn pilot_eth_journal(journal: usize) -> Vec<Record> {
+        let doc: serde_json::Value = serde_json::from_str(include_str!(
+            "../../fbx-journal/tests/record_lines_pilot_eth.json"
+        ))
+        .expect("fixture");
+        doc["journals"][journal]["lines"]
+            .as_array()
+            .expect("lines")
+            .iter()
+            .map(|line| Record::parse_line(line["line"].as_str().expect("line")).expect("record"))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn the_writer_refuses_plan_1zr_records_and_rehearsals_until_their_slices() {
+        let mainnet = pilot_eth_journal(0);
+        let first = mainnet
+            .iter()
+            .position(|r| r.to_line().expect("line").contains("\"index\""))
+            .expect("a house address with its index");
+        crate::replay::replay(&mainnet[..first], &mut Free)
+            .await
+            .expect("the records before the first plan 1zr record replay");
+        let refused = crate::replay::replay(&mainnet[..=first], &mut Free)
+            .await
+            .expect_err("a plan 1zr record in a mainnet journal");
+        assert!(refused.to_string().contains(ZR_LATER), "{refused}");
+        let rehearsal = pilot_eth_journal(1);
+        let refused = crate::replay::replay(&rehearsal[..2], &mut Free)
+            .await
+            .expect_err("a rehearsal journal");
+        assert!(
+            refused
+                .to_string()
+                .contains("a rehearsal journal waits for plan 1zr's later slices"),
+            "{refused}"
+        );
     }
 
     #[test]

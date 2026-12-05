@@ -184,4 +184,42 @@ mod tests {
             .expect_err("a file of another owner is refused");
         assert!(refused.contains("owned by uid 0"), "{refused}");
     }
+
+    #[test]
+    fn the_oracles_old_mainnet_form_and_a_launchable_mainnet_never_coexist() {
+        let oracle = include_str!("../../../check/journal_lines.py");
+        let old_form = oracle.contains("\nLEGACY_MAINNET_FILE = True\n");
+        assert!(
+            old_form || oracle.contains("\nLEGACY_MAINNET_FILE = False\n"),
+            "check/journal_lines.py states whether its old mainnet form (plan 1zr section 9) stands"
+        );
+        if !old_form {
+            return;
+        }
+        let doc: serde_json::Value = serde_json::from_str(include_str!(
+            "../../fbx-journal/tests/record_lines_mainnet.json"
+        ))
+        .expect("the mainnet vectors");
+        let launch: serde_json::Value = serde_json::from_str(
+            doc["journals"][0]["lines"][0]["line"]
+                .as_str()
+                .expect("line"),
+        )
+        .expect("the launch");
+        let body = &launch["body"];
+        let terms = serde_json::json!({
+            "limits": body["limits"],
+            "markets": body["markets"],
+            "operators": body["operators"],
+            "rails": body["rails"],
+        });
+        let dir = tempfile::tempdir().expect("a directory");
+        let path = dir.path().join("mainnet-terms.json");
+        std::fs::write(&path, terms.to_string()).expect("written");
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .expect("owner-only");
+        let refused = super::read(super::open(&path).expect("opens"))
+            .expect_err("a mainnet launch while the oracle keeps the old mainnet form");
+        assert!(refused.contains("launches test journals only"), "{refused}");
+    }
 }
