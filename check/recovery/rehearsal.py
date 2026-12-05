@@ -1,13 +1,16 @@
+import http.client
 import json
 import os
 import random
 import re
 import secrets
 import shutil
+import ssl
 import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -306,10 +309,14 @@ def phase_seed():
 class Driver:
     def __init__(self, base, users, fast=False):
         self.base, self.users, self.fast = base, users, fast
+        self.local = threading.local()
+        self.context = ssl.create_default_context()
         self.lock = threading.Lock()
         self.acked = []
         self.failures = 0
         self.attempts = 0
+        self.statuses = {}
+        self.waited = 0.0
         self.stop = threading.Event()
         self.last_ok = None
 
@@ -329,6 +336,8 @@ class Driver:
                 status, answer = 0, str(e)
             with self.lock:
                 self.attempts += 1
+                self.statuses[status] = self.statuses.get(status, 0) + 1
+                self.waited += now() - started
                 if status == 200 and isinstance(answer, dict) and answer.get("reply") == "accepted":
                     self.acked.append({"account": user["account"], "client_id": cid, "order": answer["order"],
                                        "gen": answer["watermark"]["gen"], "seq": answer["watermark"]["seq"], "sent": started, "at": now()})
@@ -337,18 +346,41 @@ class Driver:
                     self.failures += 1
             if tif == "gtc" and status == 200 and isinstance(answer, dict) and answer.get("reply") == "accepted" and rnd.random() < 0.7:
                 try:
-                    fbx_request.signed(self.base, key, "DELETE", f"/v1/orders/{answer['order']}")
+                    if self.fast:
+                        self.signed(key, "DELETE", f"/v1/orders/{answer['order']}", b"")
+                    else:
+                        fbx_request.signed(self.base, key, "DELETE", f"/v1/orders/{answer['order']}")
                 except Exception:
                     pass
             if not self.fast:
                 time.sleep(rnd.uniform(0.05, 0.25))
+            elif not (status == 200 and isinstance(answer, dict) and answer.get("reply") == "accepted"):
+                time.sleep(0.2)
 
     def signed(self, key, method, target, body):
-        key_id, secret = fbx_request.read_key(key)
+        keys = self.__dict__.setdefault("keys", {})
+        if key not in keys:
+            keys[key] = fbx_request.read_key(key)
+        key_id, secret = keys[key]
         now_us = time.time_ns() // 1000
         signature = fbx_request.sign(secret, self.generation, now_us // 1000, now_us, method, target, body)
-        return fbx_request.call(self.base, method, target, body, {"fbx-key": key_id, "fbx-generation": self.generation,
-                                                                  "fbx-timestamp": str(now_us // 1000), "fbx-nonce": str(now_us), "fbx-signature": signature})
+        headers = {"fbx-key": key_id, "fbx-generation": self.generation, "fbx-timestamp": str(now_us // 1000),
+                   "fbx-nonce": str(now_us), "fbx-signature": signature, "Content-Type": "application/json"}
+        for attempt in (1, 2):
+            conn = getattr(self.local, "conn", None)
+            if conn is None:
+                url = urllib.parse.urlsplit(self.base)
+                conn = self.local.conn = http.client.HTTPSConnection(url.hostname, url.port or 443, timeout=30, context=self.context)
+            try:
+                conn.request(method, target, body=body or None, headers=headers)
+                answer = conn.getresponse()
+                data = answer.read()
+                return answer.status, json.loads(data or b"null")
+            except (http.client.HTTPException, OSError):
+                conn.close()
+                self.local.conn = None
+                if attempt == 2:
+                    raise
 
     def start(self, per_key=1):
         self.price = try_host.coinbase_ticks()
@@ -357,7 +389,7 @@ class Driver:
         for n, user in enumerate(self.users):
             for m, key in enumerate(user["keys"]):
                 for t in range(per_key):
-                    th = threading.Thread(target=self.worker, args=(user, key, 1 + n * 100 + m * 10 + t), daemon=True)
+                    th = threading.Thread(target=self.worker, args=(user, key, 1 + n * 10_000 + m * 1_000 + t), daemon=True)
                     th.start()
                     self.threads.append(th)
 
@@ -377,12 +409,13 @@ def phase_grow():
     driver = Driver(stack.base, state["users"], fast=True)
     t = start()
     first = journal_head()
-    driver.start(per_key=int(os.environ.get("FBX_RIG_GROW_THREADS_PER_KEY", "40")))
+    driver.start(per_key=int(os.environ.get("FBX_RIG_GROW_THREADS_PER_KEY", "8")))
     last_report = now()
     while journal_head() < GROW_TO:
         time.sleep(15)
-        if now() - last_report > 300:
-            say(f"grow: journal head {journal_head()}, acked {len(driver.acked)}")
+        if now() - last_report > 120:
+            say(f"grow: journal head {journal_head()}, acked {len(driver.acked)}, answers {driver.statuses}, "
+                f"mean wait {round(driver.waited / max(driver.attempts, 1), 3)} s")
             last_report = now()
     driver.stop.set()
     for th in driver.threads:
