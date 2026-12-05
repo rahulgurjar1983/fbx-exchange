@@ -1229,7 +1229,7 @@
           el("button", { type: "submit", text: "Create key" })),
         el("div", { id: "new-key" }),
         el("button", { type: "button", text: "Refresh keys", on: { click: () => once(() => readKeys(false)) } }),
-        el("p", { id: "keys-suspended", hidden: "", text: "Suspended keys cannot access your account. Sign in with your password and authenticator code to re-enable each key you still use. Revoke keys you no longer use or do not recognise." }),
+        el("p", { id: "keys-suspended", hidden: "", text: "Suspended keys cannot access your account. Sign in with your password and authenticator code to re-enable each key you still use. If you revoked a key before the outage, revoke it again. Revoke keys you no longer use or do not recognise." }),
         el("p", { class: "empty", id: "keys-empty", text: "No API keys yet. A key lets a program read or trade for this account." }),
         el("table", { "aria-label": "API keys", id: "keys-table", hidden: "" }, el("thead", {}, el("tr", {}, ...["Key", "Scope", "State", "Ranges", "Addresses", ""].map((h) => el("th", { text: h })))), el("tbody", { id: "keys" }))),
       card("c-security", "account",

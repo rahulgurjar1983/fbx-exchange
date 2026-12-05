@@ -976,7 +976,7 @@ recorded breach. **Stop on any error or unexpected result.**
    | any `FAIL` line: an account opened before the cut without exactly one owner held by Kratos | **Stop.** |
    | R9: a password changed after the cut is the old one again | Go on. Every session was ended in R7b; the notice (R9) tells every user to change their password if they changed it in the hour before `T_d`. |
    | R9: an API key made after the cut is unknown (401) | Go on. The owner makes it again. |
-   | R9: an API key revoked after the cut | Nothing to do: R7b suspended every key; it works only if its owner re-enables it, and the notice tells owners to re-enable only the keys they still want. |
+   | R9: an API key revoked after the cut appears suspended | Go on. The notice tells owners to revoke the key again. |
    | any other R8 or R9 answer than the expected one | **Stop.** |
 3. Balances: after R9's start, each account's `/v1/balance` equals the last `balance` record of
    that account and asset in the archive.
@@ -989,8 +989,8 @@ Send every account holder, and put on the status page, these words (fill `T_d`):
 > The exchange was restored from its records after an outage at `T_d` UTC. No order or trade
 > you were told was accepted is lost. For your safety we signed everyone out and suspended every
 > API key. Sign in with your password and authenticator code. Open Account → API keys and
-> choose Re-enable for each key you still use. Choose Revoke for keys you no longer use or
-> do not recognise. If you changed your password or registered in the hour
+> choose Re-enable for each key you still use. If you revoked a key before the outage, revoke
+> it again. Revoke keys you no longer use or do not recognise. If you changed your password or registered in the hour
 > before `T_d`, that change may be lost: change your password again, or register again and
 > write to us so we can link your account.
 
