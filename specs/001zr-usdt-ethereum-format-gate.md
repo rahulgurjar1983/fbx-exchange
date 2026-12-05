@@ -521,6 +521,43 @@ exists and G5 waits for S6.
   refused with `a house operation waits for both house records` until both house records of its
   network are journaled; with both, it is still refused as waiting for S3.
 
+**S3 build choices (2026-12-05).**
+
+- **A house operation rides the withdrawal map.** It needs the same attempts, nonces, broadcasts,
+  completions and liveness, and its `id` shares their sequence-number space, so the writer keeps
+  it in the same map with a kind (`sweep` or `top_up`) and, for a sweep, its `source`; a top-up
+  keeps the `sweep` it serves. `held` is 0, because no user's money is held, and its `account` is
+  the house of section 4. Nothing is serialised: a snapshot of a pilot-rules journal that holds a
+  house operation is refused until S5 writes section 5's `pilot` map. No journal can reach that
+  snapshot: a mainnet journal may not launch (S2's refusal) and a rehearsal journal is refused
+  (S5), so the refusal cannot strand a running journal.
+- **S3 books 1c's completion form; S4 books actual gas.** Section 4 gives a completion `gas` on
+  an Ethereum rail, and S1's grammar requires it there, but S2's stage refuses `gas` until S4. So
+  S3 books a house operation's completion, paid-twice record and resolution in 1c's form: no
+  `gas`, and `network_fee` equal to the attempt's prepared bound. S4 replaces that with the
+  product of gas used and effective price. The completion's money is already final in S3: only
+  the ETH house pays the fee and no principal moves.
+- **Failures, resolutions and reversals of a house operation wait for S4.** Section 4 books
+  `withdrawal_failed` of a house operation from the spenders' gas and `withdrawal_reopened` of
+  its completion as a reorg reversal; both are S4's. S3 refuses them with
+  `a plan 1zr record waits for that plan's later slices`, so no journal can book a failure's fee
+  before the slice that reads the chain's receipts.
+- **The per-sender rule is tested with a real second sender.** S2 could only drive it with
+  fixture house addresses. In the pilot-eth vectors the first sweep is signed by seat 1 at
+  nonce 0 and the top-up by the house at nonce 0, and a later sweep by seat 1 at nonce 1 while
+  the house holds nonce 1 (lines 46-49): replay takes both, and a plant that moves the house's
+  nonce to the seat is refused, so S3's test drives `a nonce is reserved per sender` through
+  real preparations.
+- **House operations' `client_id`s are one space.** A sweep and a top-up name no user account,
+  so the key cannot be an account's; the writer keeps one map from `client_id` to the record's
+  position, shared by both kinds, as section 4's key column says. A replay that meets a second
+  record with a seen `client_id` refuses it; answering an equal repeat is the request call's,
+  which S6 adds.
+- **The three kinds reach the database in S3.** `record_kind` gains `sweep_requested`,
+  `top_up_requested` and `attempt_execution_failed` in migration `V21`, and `fbx_append` is
+  redefined to know them as format-2 kinds, so a format-1 line naming one is refused as a
+  format-2 kind, as 1c's migration did for its kinds.
+
 Total 22 agent-days, against the plan's 15 for "the USDT format gate and writer side" (plan,
 Variant M, "What to build"). The difference is the rehearsal journal (section 3, about 3 days in
 S0 to S2), sender recovery (1 day) and the API (S6), which the plan did not price. The manual adapter itself is not here.
