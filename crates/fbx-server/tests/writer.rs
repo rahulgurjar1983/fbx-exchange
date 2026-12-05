@@ -10757,12 +10757,32 @@ const RAIL_CLOSING_AT: usize = 63;
 /// A writer replayed from the launch of the mainnet journal's first `lines` records.
 async fn mainnet_writer(w: &World, lines: usize) -> Writer {
     let records = mainnet_journal();
+    mainnet_writer_with(w, &records[..lines], &[]).await
+}
+
+async fn mainnet_writer_with(
+    w: &World,
+    records: &[Record],
+    additional: &[(Option<AccountId>, Body)],
+) -> Writer {
     let mut db = JournalDb::connect(&w.writer_url, "fixture", LEASE)
         .await
         .expect("the lease is free");
-    db.append(&records[..lines])
-        .await
-        .expect("the mainnet journal");
+    db.append(records).await.expect("the mainnet journal");
+    let mut chain = Chain::resume(
+        db.tail().await.expect("tail").expect("a tail"),
+        RecordFormat::Two,
+    );
+    for (account, body) in additional {
+        let record = chain
+            .append(
+                UtcMicros::new(PILOT_NOW),
+                *account,
+                body.clone(),
+            )
+            .expect("an additional mainnet fixture record");
+        db.append(&[record]).await.expect("an additional record");
+    }
     db.release()
         .await
         .expect("a clean stop gives the lease back");
@@ -10920,6 +10940,55 @@ const PILOT_OWNER_BTC: &str = "bc1qjs22q3axflnc3p46jayf92vp7ejtr4mr0yyxme";
 const PILOT_A002_BTC: &str = "bc1q5qp2qq4qq2sq9gqz5qp2qq4qq2sq9gqz72pvtg";
 const PILOT_RAILS: [&str; 3] = ["BTC/bitcoin", "USDT/ethereum", "ETH/ethereum"];
 const JOURNEY_SATS: i128 = 30_000;
+
+fn signed_journey_address(fixture: &[Record]) -> Body {
+    let template = fixture
+        .iter()
+        .find(|r| {
+            r.account == Some(PILOT_A001)
+                && matches!(
+                    &r.body,
+                    Body::Custody(CustodyEvent::Pilot(pilot))
+                        if matches!(
+                            pilot.as_ref(),
+                            PilotEvent::Zr(zr)
+                                if zr.kind() == "deposit_address"
+                                    && zr.body()["rail"] == "BTC/bitcoin"
+                        )
+                )
+        })
+        .expect("the S2 BTC seat address");
+    let mut line: serde_json::Value =
+        serde_json::from_str(&template.to_line().expect("line")).expect("json");
+    line["account"] = format!("{:032x}", PILOT_A002.get()).into();
+    line["body"]["address"] = PILOT_A002_BTC.into();
+    line["body"]["nonce"] = "0000000000000000000000000000a002".into();
+    let parsed = Record::parse_line(&line.to_string()).expect("the changed S2 address");
+    let Body::Custody(event) = &parsed.body else {
+        panic!("custody")
+    };
+    let message = event
+        .seat_signed_message(
+            fixture[0].hash().expect("launch hash"),
+            fixture[0].position.generation(),
+            PILOT_A002,
+        )
+        .expect("a signed seat address");
+    let mut operators: Vec<serde_json::Value> = operators()
+        .iter()
+        .map(|key| {
+            serde_json::json!({
+                "operator": operator_key(key).to_string(),
+                "signature": signature_hex(key.sign(&message).to_bytes()),
+            })
+        })
+        .collect();
+    operators.sort_by_key(|o| o["operator"].as_str().expect("key").to_owned());
+    line["body"]["operators"] = serde_json::Value::Array(operators);
+    Record::parse_line(&line.to_string())
+        .expect("the signed S2 address")
+        .body
+}
 
 /// Each seat's funds, open orders and withdrawal holds, as the writer holds them.
 fn seats(
@@ -11084,24 +11153,21 @@ async fn a_funded_mainnet_seat_trades_cancels_restarts_and_closes_out_with_nothi
     let w = world().await;
     let fixture = mainnet_journal();
     let mut j = Journey { now: PILOT_NOW };
-    let mut writer = mainnet_writer(&w, PILOT_RESUMED).await;
+    let address = signed_journey_address(&fixture);
+    let mut writer = mainnet_writer_with(
+        &w,
+        &fixture[..PILOT_RESUMED],
+        &[(Some(PILOT_A002), address)],
+    )
+    .await;
     let cut = journal_holdings(&writer.records().await.expect("records"));
 
     assert_eq!(
         writer
             .request_address(PILOT_A002, "BTC/bitcoin")
             .expect("an address ask"),
-        AddressAsk::Queued
+        AddressAsk::Bound(PILOT_A002_BTC.to_owned())
     );
-    writer
-        .address(
-            PILOT_A002,
-            "BTC/bitcoin",
-            PILOT_A002_BTC.to_owned(),
-            j.next(),
-        )
-        .await
-        .expect("a002's deposit address");
     let identity = Identity {
         amount: u128::try_from(JOURNEY_SATS).expect("sats").into(),
         k: 0,
