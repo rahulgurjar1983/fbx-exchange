@@ -546,12 +546,13 @@ start's two-segment probe and page walker (plans 1j and 1zp). `restore verify` t
 lease, checks the stored `archive_walk` checkpoint against the journal, probes the archive head,
 and compares the segments from the checkpoint through the reconciled head. It refuses a recorded
 breach or a distance over 350,000 records, so it never walks more than 350,000 segments even at
-one record per segment. The verification has 20 minutes after it takes the lease. The pilot's
-nominal interval between daily checkpoints holds `350,000 records/day × 1 day = 350,000 records`.
-At attempt 8's rig rate, `350,000 × 228.4 s / 137,148 ≈ 583 s`. Plan 1j P3 and P4 measured
-about 48 ms per segment and 7,250 segments per hour on the pilot. At that rate the deadline
-allows `1,200 s / 0.048 s ≈ 25,000 segments`, or about `25,000 / 7,250 ≈ 3.4 hours` of history.
-The daily checkpoint alone cannot guarantee that a pilot suffix fits the deadline. The rig
+one record per segment. The verification has 20 minutes after it takes the lease. Plan 1j P3
+and P4 measured about 48 ms per segment and 7,250 segments per hour on the pilot. At that rate
+the deadline allows `1,200 s / 0.048 s ≈ 25,000 segments`, or about `25,000 / 7,250 ≈ 3.4 hours`
+of history. Advance the background checkpoint at each UTC hour using `ARCHIVE_WALK_EVERY`.
+At the pilot rate that hour holds `350,000 / 24 ≈ 14,583 records` and the measured segment rate
+estimates `7,250 × 0.048 s = 348 s` to verify it. The bounds still apply if the periodic walk was
+delayed. The rig
 reports the actual distance, segments and wall time for the attempt-8-sized history and a
 history of at least `10 × 137,148 = 1,371,480` records.
 R7 still handles the WAL gap separately: `350,000 / 86,400 × 60 ≈ 243` records at the pilot rate.
