@@ -566,3 +566,12 @@ second disaster occurs before the restarted full walk has re-verified enough of 
 **Rig fence of the backup repository.** Each rig host has its own database backup user, and R1
 disables the old host's: the old host's WAL pushes after the fence are refused, checked as no
 timeline-1 WAL object newer than the fence in the repository.
+
+## 11. Attempt 9 on DL380 server 1
+
+Attempt 9 used `e5ba33f7`. The session ended during the first growth batch before the batch
+saved client acknowledgements. Only the build, seed and backup steps completed. The last
+reported journal head was 105,815, from `tail -n 1 attempt9-grow-1.log`. The original growth
+process's exit code was unavailable. Check `jq -r '[.step,.rc] | @tsv' attempt9/evidence/steps.jsonl`
+for the exit codes of the steps that did complete. Attempt 9 failed to complete, so attempt 10
+starts on fresh volumes to account for every client acknowledgement.
