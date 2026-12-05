@@ -852,6 +852,23 @@ def restore_steps(steps):
         record(name, t, 0, **extra)
 
 
+def wait_for_recovery_ready(base, generation, deadline):
+    for target, expected in (("/v1/markets", 200), ("/auth/sessions/whoami", 401)):
+        while (remaining := deadline - time.monotonic()) > 0:
+            try:
+                status, body = fbx_request.call(base, "GET", target, timeout=min(2, remaining))
+            except (OSError, http.client.HTTPException):
+                status, body = 0, None
+            if status == expected:
+                if target == "/v1/markets":
+                    stop_unless(body.get("generation") == generation, "R9: markets reports another generation")
+                break
+            stop_unless(status in (0, 502, 503), f"R9: readiness {target} returned {status}")
+            time.sleep(min(0.25, max(0, deadline - time.monotonic())))
+        else:
+            raise StopLine(f"R9: {target} did not become ready within the stack startup budget")
+
+
 def recovery_read(label, request):
     deadline = time.monotonic() + 30
     while (remaining := deadline - time.monotonic()) > 0:
@@ -996,8 +1013,13 @@ def restore_serving(state, env):
         return {"answer": state["first_new"]}
 
     def r9():
-        compose(RESTORED, env, "up", "-d", "--wait", "front", "mailpit", timeout=2400)
+        startup_seconds = 2400
+        starting = time.monotonic()
+        compose(RESTORED, env, "up", "-d", "--wait", "front", "mailpit", timeout=startup_seconds)
         stack = ctx["stack"] = stack_handle(RESTORED, env, RIG / "operator" / "invites" / "invites")
+        generation, _, _ = ctx["h_archive"].split(":")
+        wait_for_recovery_ready(stack.base, generation, starting + startup_seconds)
+        ready_seconds = round(time.monotonic() - starting, 1)
         raw = {}
         served = ctx["served"] = {}
         late = state["late"]
@@ -1005,7 +1027,6 @@ def restore_serving(state, env):
         raw["a session from before the disaster"] = old_session_status(stack.auth, state["pre_disaster_session"]["cookies"])
         expected = {"a session from before the disaster": 401}
         all_keys = [key for user in state["users"] for key in user["keys"] + state.get("growth_keys", {}).get(user["label"], [])]
-        generation, _, _ = ctx["h_archive"].split(":")
         for key in all_keys:
             label = f"key {Path(key).stem} before its owner confirms"
             raw[label] = recovery_read(label, lambda timeout: fbx_request.signed(
@@ -1063,7 +1084,7 @@ def restore_serving(state, env):
                          "another owner cannot re-enable u3's key": 404, "password-only confirmation": [403, "aal"],
                          "u4 old password": "aal2", "u4 new password": 400})
         verify_r9(raw, expected)
-        return {"answers": len(raw)}
+        return {"answers": len(raw), "ready_seconds": ready_seconds}
 
     def r9b():
         mark = state["first_new"].get("watermark") or {}
