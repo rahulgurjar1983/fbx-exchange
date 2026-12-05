@@ -303,6 +303,7 @@ jobs:
           python3 -I check/fuzz_journal_selftest.py
           python3 check/test_inventory_selftest.py
           check/ci_minio_stop_selftest.sh
+          check/test_env_minio_log_selftest.sh
           check/ci_slot_selftest.sh
           check/ci_tools_download_selftest.sh
           check/minio_lock_race_selftest.sh
