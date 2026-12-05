@@ -576,3 +576,9 @@ reported journal head was 105,815, from `tail -n 1 attempt9-grow-1.log`. The ori
 process's exit code was unavailable. Check `jq -r '[.step,.rc] | @tsv' attempt9/evidence/steps.jsonl`
 for the exit codes of the steps that did complete. Attempt 9 failed to complete, so attempt 10
 starts on fresh volumes to account for every client acknowledgement.
+
+A small server-1 recovery passed through R12 and stopped at the old-host order probe. The
+client exited when `/v1/markets` answered 503 before it could send the order. The probe uses
+the generation already recorded for R2 and sends the order directly. Keep PostgreSQL off
+the records network so old and restored exchange processes have separate DNS names for their
+local PostgreSQL service. The backup bucket joins its own network for both PostgreSQL clients.
