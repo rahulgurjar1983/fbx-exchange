@@ -112,6 +112,7 @@ def stack_env(secrets_dir, invites_dir, host="primary"):
         "FBX_RIG_S3_USER": HOST_USERS[host], "FBX_RIG_HOST_S3": str(RIG / "hosts" / host / "s3.env"),
         "FBX_RIG_HOST_BACKUP": str(RIG / "hosts" / host / "backup.env"),
         "FBX_RIG_RATE": "1000" if GROW_TO else "20", "FBX_RIG_PEER_RATE": "100000" if GROW_TO else "100",
+        "FBX_RIG_KEY_BURST": "200" if GROW_TO else "5",
     })
     return e
 
@@ -420,7 +421,12 @@ def phase_grow():
             raise RuntimeError(f"{user['label']} could not reach aal2 to make growth keys: {status}")
         keys = []
         for _ in range(per_user):
-            status, key = pil.v1(stack, c, "POST", "/v1/keys", {"scope": "trade", "ranges": []})
+            deadline = now() + 900
+            while True:
+                status, key = pil.v1(stack, c, "POST", "/v1/keys", {"scope": "trade", "ranges": []})
+                if not (status == 429 and key.get("code") == "rate" and now() < deadline):
+                    break
+                time.sleep(5)
             if status != 200:
                 raise RuntimeError(f"{user['label']}'s growth key answered {status}: {key}")
             path = RIG / "keys" / f"grow-{user['label']}-{key['id'][:8]}.json"
