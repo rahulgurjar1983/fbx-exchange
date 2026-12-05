@@ -813,6 +813,7 @@ async fn a_recovery_suspends_every_live_key_until_its_owner_confirms_it_and_revo
     let revoked = production(&keys, 3).await;
     keys.activate(revoked.id).await.expect("activate");
     keys.revoke(revoked.id).await.expect("revoke");
+    let creating = production(&keys, 4).await;
     assert_eq!(
         keys.suspend_for_recovery(generation)
             .await
@@ -837,4 +838,9 @@ async fn a_recovery_suspends_every_live_key_until_its_owner_confirms_it_and_revo
     assert!(!keys.confirm(revoked.id, generation).await.expect("confirm"));
     assert_eq!(state(&url, revoked.id).await, "revoked");
     assert_eq!(state(&url, journaled.id).await, "suspended");
+    assert_eq!(state(&url, creating.id).await, "creating");
+    keys.activate(creating.id)
+        .await
+        .expect("replay confirms creation");
+    assert_eq!(state(&url, creating.id).await, "suspended");
 }

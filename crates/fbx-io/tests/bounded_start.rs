@@ -1418,9 +1418,12 @@ async fn recovery_verifies_only_the_bounded_suffix_and_latches_a_breach() {
     let mut journal = Journal::new();
     journal.segments(&mut db, &store, 5, true).await;
     let from = acknowledged(&mut db, &store).await;
-    db.note_walk(&WalkMark { through: from, breach: None })
-        .await
-        .expect("checkpoint the verified prefix");
+    db.note_walk(&WalkMark {
+        through: from,
+        breach: None,
+    })
+    .await
+    .expect("checkpoint the verified prefix");
     journal.segments(&mut db, &store, 5, true).await;
     w.other_version(key(2), None).await;
     let reader = reader(&w).await;
@@ -1433,14 +1436,25 @@ async fn recovery_verifies_only_the_bounded_suffix_and_latches_a_breach() {
         .await
         .expect("only segments after the checkpoint are verified");
     assert_eq!(verified.from, from);
-    assert_eq!(verified.head, db.tail().await.expect("head").expect("nonempty"));
+    assert_eq!(
+        verified.head,
+        db.tail().await.expect("head").expect("nonempty")
+    );
     assert_eq!(verified.segments, 5);
     w.other_version(key(7), None).await;
     let refused = fbx_io::restore::verify(&mut db, &reader, &store, trusted_now(), bound)
         .await
         .expect_err("a breach in the suffix blocks recovery");
     assert!(refused.is_integrity_breach(), "{refused}");
-    assert_eq!(db.walk_mark().await.expect("mark").breach.expect("latched").key, key(7));
+    assert_eq!(
+        db.walk_mark()
+            .await
+            .expect("mark")
+            .breach
+            .expect("latched")
+            .key,
+        key(7)
+    );
     let refused = Archiver::reconcile(&mut db, &store, trusted_now())
         .await
         .expect_err("the latched breach blocks startup");
