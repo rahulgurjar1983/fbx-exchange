@@ -538,21 +538,25 @@ the hole for both phases and for every kind of key change in the window (a revoc
 change, a key made after the cut) with one small statement and no format change; its cost is
 that every owner re-enables their keys once. Passwords: a change lost in the window cannot be
 detected, so every Kratos session ends at R7b (a session from before the disaster answers 401)
-and the R9 notice tells users to change a password changed in the hour before `T_d`. The page
-has no key screen today; owners use the API, whose list shows `suspended`.
+and the R9 notice tells users to change a password changed in the hour before `T_d`. Account →
+API keys explains suspension and gives each suspended key a Re-enable and a Revoke action.
 
-**R2 bounded.** The whole-archive walk left the critical path. Before serving: the start's probe
-(two segment gets), and R7, which lists the segments after the restored database's last one and
-checks each (bytes, chain link, definition) as it appends it, and a `restore check` that must
-then be `level`. The cost is the segments written after the database's cut: at most the WAL
-interval (60 s) of writes, about 240 records (16 segments) at the pilot's 350,000 a day, and
-about 4,600 records (300 segments, 16.7 s measured in attempt 8) at the rig's rate, whatever the
-history's length. After serving, the exchange's background walk compares the segments from the
-database's verified point (`archive_walk`, advanced after every start and at 00:00 UTC, so at
-most a day: about 350,000 records, about 10 minutes at 1.7 ms a record) and stops the writer on
-a breach; the whole walk from the first record runs after reopening (R12). What this gives up:
-rows between the walk's mark and the database's tail are trusted from the backup until the
-background walk reaches them (minutes), the same trade the owner accepted for the bounded start.
+**R2 bounded.** Run R2 after catch-up and before the keys and sessions step. Reuse the bounded
+start's two-segment probe and page walker (plans 1j and 1zp). `restore verify` takes the journal
+lease, checks the stored `archive_walk` checkpoint against the journal, probes the archive head,
+and compares the segments from the checkpoint through the reconciled head. It refuses a recorded
+breach or a distance over 350,000 records, so it never walks more than 350,000 segments even at
+one record per segment. The daily checkpoint normally covers all but `350,000 records/day ×
+1 day` at the pilot rate. At attempt 8's `228.4 s / 137,148 records`, that tail would take about
+583 s at the same rate. This is an estimate. Record the actual distance, segments and wall time
+for both the attempt-8-sized history and a history of at least `10 × 137,148 = 1,371,480` records.
+R7 still handles the WAL gap separately: `350,000 / 86,400 × 60 ≈ 243` records at the pilot rate.
+
+Once R2 passes, reset the walk's progress under stopped PostgreSQL clients, leaving any breach
+latched. Normal startup serves after its two-segment probe and runs the whole DB-to-bucket walk
+in the background. The first breach is written to `archive_walk`, stops the writer and blocks
+further starts. R12 independently reads the archive after reopening. If R2 refuses for age, keep
+the service stopped and investigate the checkpoint before proceeding.
 
 **Rig fence of the backup repository.** Each rig host has its own database backup user, and R1
 disables the old host's: the old host's WAL pushes after the fence are refused, checked as no
