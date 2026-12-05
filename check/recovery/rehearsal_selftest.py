@@ -1,6 +1,9 @@
+import json
 import os
 import sys
 import tempfile
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -54,7 +57,7 @@ for step in GOOD:
     except r.StopLine:
         print(f"PASS {step}: a planted failure stops")
 ran = []
-order = ["R1", "R3", "R4", "R5", "R6", "R7", "R2", "R7b", "R8", "R9", "R9a", "R9b", "R10", "P"]
+order = ["R1", "R3", "R4", "R5", "R6", "R7", "R2", "R7b", "R8", "R9", "R9a", "R9b", "P", "R10"]
 
 
 def stepper(name, planted):
@@ -82,5 +85,37 @@ for planted in order:
             print(f"FAIL driver: a failed {planted} reached serving")
         else:
             print(f"PASS driver: a planted {planted} stops the restore; nothing after it runs, serving included")
+
+
+class Standby(BaseHTTPRequestHandler):
+    def reply(self, code):
+        self.send_response(503)
+        self.end_headers()
+        self.wfile.write(json.dumps({"code": code}).encode())
+
+    def do_GET(self):
+        self.reply("markets")
+
+    def do_POST(self):
+        self.reply("standby" if self.path == "/v1/orders" and self.headers["fbx-generation"] == generation else "wrong-probe")
+
+
+generation = "01" * 16
+key = r.STEPS.parent / "test-key.json"
+key.write_text(json.dumps({"account": "02" * 16, "id": "03" * 16, "scope": "trade", "secret": "04" * 32}))
+key.chmod(0o600)
+with ThreadingHTTPServer(("127.0.0.1", 0), Standby) as server:
+    worker = threading.Thread(target=server.serve_forever)
+    worker.start()
+    try:
+        refused = r.fbx_request.signed(f"http://127.0.0.1:{server.server_port}", key, "POST", "/v1/orders", b"{}", generation=generation)
+        if refused != (503, {"code": "standby"}):
+            failures += 1
+            print(f"FAIL old-host probe: expected the order refusal, got {refused}")
+        else:
+            print("PASS old-host probe: the order is sent even when markets cannot serve")
+    finally:
+        server.shutdown()
+        worker.join()
 if failures:
     sys.exit(f"{failures} failed")
