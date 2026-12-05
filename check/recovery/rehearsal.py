@@ -12,6 +12,7 @@ import sys
 import threading
 import time
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 
@@ -331,6 +332,7 @@ class Driver:
         self.attempts = 0
         self.statuses = {}
         self.last_error = None
+        self.last_refusal = None
         self.waited = 0.0
         self.stop = threading.Event()
         self.last_ok = None
@@ -342,7 +344,7 @@ class Driver:
             cid += 1
             price = self.price + rnd.randint(-200, 200)
             side = rnd.choice(("buy", "sell"))
-            tif = rnd.choice(("ioc", "ioc", "ioc", "gtc"))
+            tif = "ioc" if self.fast else rnd.choice(("ioc", "ioc", "ioc", "gtc"))
             body = json.dumps({"client_id": cid, "side": side, "price": price, "lots": 1, "tif": tif}).encode()
             started = now()
             try:
@@ -358,8 +360,11 @@ class Driver:
                     self.acked.append({"account": user["account"], "client_id": cid, "order": answer["order"],
                                        "gen": answer["watermark"]["gen"], "seq": answer["watermark"]["seq"], "sent": started, "at": now()})
                     self.last_ok = now()
-                elif status not in (409, 429):
-                    self.failures += 1
+                else:
+                    if isinstance(answer, dict):
+                        self.last_refusal = answer.get("code") or answer.get("reason")
+                    if status not in (409, 429):
+                        self.failures += 1
             if tif == "gtc" and status == 200 and isinstance(answer, dict) and answer.get("reply") == "accepted" and rnd.random() < 0.7:
                 try:
                     if self.fast:
@@ -419,6 +424,24 @@ def journal_head():
                     "SELECT coalesce(max(seq), 0) FROM journal"]).stdout.strip())
 
 
+def growth_order_ids(book, resting):
+    keep = {order["order"] for order in resting}
+    return [order["id"] for order in book["orders"] if order["id"] not in keep]
+
+
+def clear_growth_orders(stack, user):
+    key = user["keys"][0]
+    status, book = fbx_request.signed(stack.base, key, "GET", "/v1/orders/open")
+    stop_unless(status == 200, f"{user['label']}'s open orders answered {status}")
+    extra = growth_order_ids(book, user["resting"])
+    for order in extra:
+        fbx_request.signed(stack.base, key, "DELETE", f"/v1/orders/{order}")
+    status, book = fbx_request.signed(stack.base, key, "GET", "/v1/orders/open")
+    stop_unless(status == 200 and not growth_order_ids(book, user["resting"]),
+                f"{user['label']} still has open growth orders")
+    return len(extra)
+
+
 def phase_grow():
     state = load()
     if not GROW_TO:
@@ -427,6 +450,17 @@ def phase_grow():
     stop_unless(GROW_TO >= ATTEMPT8_RECORDS * 10, "the grown archive must be at least ten times attempt 8")
     env = stack_env(RIG / "primary" / "secrets", RIG / "primary" / "invites")
     stack = stack_handle(PRIMARY, env, RIG / "primary" / "invites" / "invites")
+    deadline = now() + 120
+    market_status = 0
+    while now() < deadline:
+        try:
+            market_status, _ = fbx_request.call(stack.base, "GET", "/v1/markets")
+        except OSError:
+            pass
+        if market_status == 200:
+            break
+        time.sleep(2)
+    stop_unless(market_status == 200, f"the primary did not become ready for growth: {market_status}")
     per_user = int(os.environ.get("FBX_RIG_GROW_KEYS_PER_USER", "16"))
     if "growth_keys" not in state:
         growth_keys = {}
@@ -450,6 +484,10 @@ def phase_grow():
             growth_keys[user["label"]] = keys
         state["growth_keys"] = growth_keys
     growers = [{**user, "keys": state["growth_keys"][user["label"]]} for user in state["users"]]
+    if state.get("growth_batch"):
+        with ThreadPoolExecutor(max_workers=len(state["users"])) as pool:
+            cleared = sum(pool.map(lambda user: clear_growth_orders(stack, user), state["users"]))
+        say(f"growth cleanup: cleared {cleared} open orders")
     state["growth_batch"] = state.get("growth_batch", 0) + 1
     save(state)
     driver = Driver(stack.base, growers, fast=True, batch=state["growth_batch"])
@@ -464,7 +502,8 @@ def phase_grow():
         time.sleep(15)
         if now() - last_report > 120:
             say(f"grow: journal head {journal_head()}, acked {len(driver.acked)}, answers {driver.statuses}, "
-                f"mean wait {round(driver.waited / max(driver.attempts, 1), 3)} s, last error {driver.last_error}")
+                f"mean wait {round(driver.waited / max(driver.attempts, 1), 3)} s, last error {driver.last_error}, "
+                f"last refusal {driver.last_refusal}")
             last_report = now()
     driver.stop.set()
     for th in driver.threads:
