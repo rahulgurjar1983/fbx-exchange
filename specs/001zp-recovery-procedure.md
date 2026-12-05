@@ -589,3 +589,11 @@ time included 1,004 `too_many_open` refusals and 819 `self_trade` refusals. The 
 immediate-or-cancel, and the next batch cancels open orders left by earlier growth while
 keeping the two seeded resting orders per user. The initial batch's acknowledgements stay
 with the same rig.
+
+Attempt 10's first growth command exited 1 after saving the batch. A checkout sync replaced
+the Compose overlay while the old process was still using it, before the baseline measurement.
+`jq -r 'select(.step == "grow") | [.journal_to,.acked] | @tsv' attempt10-interrupted/evidence/steps.jsonl`
+shows 137,242 records and 21,101 acknowledged orders. The baseline was restarted on that rig
+with the new checkout and the saved acknowledgements. The primary had not been destroyed.
+`grep 'STEP R2.baseline' attempt10-baseline.log` reports exit 0 in 74.6 s at head 137,485.
+R2 checked 8,750 segments and `137,485 - 3 = 137,482 records`.
