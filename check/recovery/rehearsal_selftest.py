@@ -4,6 +4,7 @@ import socket
 import sys
 import tempfile
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -149,6 +150,39 @@ with ThreadingHTTPServer(("127.0.0.1", 0), StartingAuth) as server:
         assert r.old_session_status(auth, {"session": "test"}) == 200
         assert StartingAuth.requests == 3
         print("PASS R9 retries a transport failure and keeps the first HTTP verdict")
+    finally:
+        server.shutdown()
+        worker.join()
+
+class Readiness(BaseHTTPRequestHandler):
+    paths = []
+
+    def do_GET(self):
+        self.paths.append(self.path)
+        if self.path == "/v1/markets":
+            first = self.paths.count(self.path) == 1
+            status, body = (503, {"code": "resuming"}) if first else (200, {"generation": generation})
+        else:
+            status, body = 401, {}
+        self.send_response(status)
+        self.end_headers()
+        self.wfile.write(json.dumps(body).encode())
+
+
+with ThreadingHTTPServer(("127.0.0.1", 0), Readiness) as server:
+    worker = threading.Thread(target=server.serve_forever)
+    worker.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_port}"
+        r.wait_for_recovery_ready(base, generation, time.monotonic() + 3)
+        assert Readiness.paths == ["/v1/markets", "/v1/markets", "/auth/sessions/whoami"]
+        try:
+            r.wait_for_recovery_ready(base, "02" * 16, time.monotonic() + 3)
+        except r.StopLine:
+            assert Readiness.paths[-1] == "/v1/markets"
+        else:
+            raise AssertionError("R9 accepted a different generation")
+        print("PASS R9 waits for HTTP during startup and refuses another generation")
     finally:
         server.shutdown()
         worker.join()
