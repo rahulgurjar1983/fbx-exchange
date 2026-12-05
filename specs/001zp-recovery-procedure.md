@@ -582,3 +582,10 @@ client exited when `/v1/markets` answered 503 before it could send the order. Th
 the generation already recorded for R2 and sends the order directly. Keep PostgreSQL off
 the records network so old and restored exchange processes have separate DNS names for their
 local PostgreSQL service. The backup bucket joins its own network for both PostgreSQL clients.
+
+Growth reached the account open-order cap in attempt 10. The last 2,000 journal rows at the
+time included 1,004 `too_many_open` refusals and 819 `self_trade` refusals. The SQL is in
+`fence-commands.txt` and the rows by reason are in `rig-diagnosis.log`. Growth orders now use
+immediate-or-cancel, and the next batch cancels open orders left by earlier growth while
+keeping the two seeded resting orders per user. The initial batch's acknowledgements stay
+with the same rig.
