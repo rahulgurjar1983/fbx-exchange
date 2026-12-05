@@ -830,11 +830,19 @@ def lost_places(run, page, opened):
     page.route("**/v1/balance", fail_balance)
     expect(page.locator("#connection")).to_contain_text("a part of the exchange is not answering")
     markets_held = []
-    page.route(MARKETS, markets_held.append)
+
+    def hold_markets(route):
+        markets_held.append(route)
+
+    page.route(MARKETS, hold_markets)
     page.unroute("**/v1/balance")
     expect(page.get_by_label("Reference", exact=True)).to_contain_text("Out of date")
     held = []
-    page.route(HISTORY, held.append)
+
+    def hold_history(route):
+        held.append(route)
+
+    page.route(HISTORY, hold_history)
     lost = []
 
     def lose_first(route):
