@@ -10970,7 +10970,7 @@ fn signed_journey_address(fixture: &[Record]) -> Body {
     let message = event
         .seat_signed_message(
             fixture[0].hash().expect("launch hash"),
-            fixture[0].position.generation(),
+            fixture[PILOT_RESUMED - 1].position.generation(),
             PILOT_A002,
         )
         .expect("a signed seat address");
