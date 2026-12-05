@@ -62,6 +62,20 @@ stop_pg() {
   fi
 }
 
+minio_died() {
+  local rc=0 how
+  wait "$started_pid" 2>/dev/null || rc=$?
+  if [ "$rc" -gt 128 ]; then
+    how="was killed by signal $((rc - 128))"
+  else
+    how="exited with status $rc"
+  fi
+  echo "MinIO log $minio_log, its last 40 lines:" >&2
+  tail -n 40 "$minio_log" 2>/dev/null | sed 's/^/minio log: /' >&2 || true
+  echo "MinIO space: $(df -h /dev/shm 2>/dev/null | tail -n 1)" >&2
+  echo "MinIO pid $started_pid $how" >&2
+}
+
 if [ "${1:-}" = stop ]; then
   stop_pg
   stop_minio
@@ -101,7 +115,7 @@ printf '%s\n' "$started_pid" >"$minio_pid"
 ready=0
 minio_port=""
 for _ in $(seq 1 60); do
-  kill -0 "$started_pid" 2>/dev/null || { echo "MinIO exited; see $minio_log" >&2; exit 1; }
+  kill -0 "$started_pid" 2>/dev/null || { minio_died; echo "MinIO exited; see $minio_log" >&2; exit 1; }
   minio_port="$(minio_api_port "$minio_log")" || minio_port=""
   if [ -n "$minio_port" ] && docker exec "$pg" pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1 \
     && curl -sf -o /dev/null "http://127.0.0.1:$minio_port/minio/health/live"; then
