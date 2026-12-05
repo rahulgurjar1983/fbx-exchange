@@ -603,3 +603,9 @@ The small run's retry proved the three exchange refusals and then failed the bac
 request, because the probe used a relative WAL path from `/`. Run it from the PostgreSQL data
 directory as PostgreSQL does. The fence still requires a storage denial and zero new timeline-1
 WAL objects after R1.
+
+The fence rerun exited 0. In `smoke-fence-wal/evidence/steps.jsonl`, use
+`jq -c 'select(.step == "fence.old_stack_restarted" and .rc == 0)'` to see a direct WAL push exit
+103 with a storage denial, zero post-fence timeline-1 objects, and a refusal in each of the
+three modes. This small run restored 8,083 records and re-derived all 1,485 acknowledged orders
+from the archive with none missing or different (`P.archive_proofs` in the same file).
