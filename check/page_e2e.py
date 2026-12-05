@@ -16,6 +16,10 @@ import clients
 FILES = ["-f", str(ROOT / "deploy" / "compose.yaml"), "-f", str(ROOT / "deploy" / "compose.identity.yaml"),
          "-f", str(ROOT / "check" / "smoke.compose.yaml"), "-f", str(ROOT / "check" / "page_e2e.compose.yaml")]
 FUNDS_FILES = [*FILES, "-f", str(ROOT / "check" / "page_e2e.funds.compose.yaml")]
+MAINNET_FILES = [*FILES, "-f", str(ROOT / "check" / "page_e2e.mainnet.compose.yaml")]
+MAINNET_SEAL_INTERVAL_MS = "5000"
+MAINNET_HOURS_BACK = 29
+MAINNET_BUCKET = "backup"
 FUNDS_LIMIT_SATS = "50000"
 FUNDS_MINIMUM_SATS = "10000"
 FUNDS_CHANGED_DAY_SATS = "40000"
@@ -43,9 +47,9 @@ def retry_env():
     return ["-e", f"FBX_RETRY_TRIES={tries}", "-e", f"FBX_RETRY_AFTER_S={wait:g}"]
 
 
-def compose(project, env, *args, check=True, timeout=600, capture=True, files=FILES):
+def compose(project, env, *args, check=True, timeout=600, capture=True, files=FILES, stdin=None):
     return subprocess.run(["docker", "compose", "-p", project, *files, *args], env=env, capture_output=capture,
-                          text=True, check=check, timeout=timeout)
+                          text=True, check=check, timeout=timeout, input=stdin)
 
 
 def private(path, text):
@@ -135,20 +139,21 @@ def funds_terms(funds):
 
 
 def custody_certificates(funds):
-    for ca in ("ca", "client-ca", "operator-ca"):
+    for ca in ("ca", "client-ca", "operator-ca", "verifier-ca"):
         openssl("req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", str(funds / f"{ca}.key"),
                 "-out", str(funds / f"{ca}.pem"), "-days", "2", "-subj", f"/CN=fbx page check custody {ca}",
                 "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign")
     for name, usage, names, ca in (("server", "serverAuth", "IP:127.0.0.1,DNS:localhost,DNS:exchange", "ca"),
                                    ("client", "clientAuth", "DNS:custody", "client-ca"),
-                                   ("operator", "clientAuth", "DNS:operator", "operator-ca")):
+                                   ("operator", "clientAuth", "DNS:operator", "operator-ca"),
+                                   ("verifier", "clientAuth", "DNS:verifier", "verifier-ca")):
         (funds / f"{name}.ext").write_text(f"subjectAltName={names}\nbasicConstraints=critical,CA:FALSE\nextendedKeyUsage={usage}\n")
         openssl("req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", str(funds / f"{name}.key"),
                 "-out", str(funds / f"{name}.csr"), "-subj", f"/CN={name}")
         openssl("x509", "-req", "-in", str(funds / f"{name}.csr"), "-CA", str(funds / f"{ca}.pem"), "-CAkey", str(funds / f"{ca}.key"),
                 "-CAcreateserial", "-out", str(funds / f"{name}.pem"), "-days", "2", "-extfile", str(funds / f"{name}.ext"))
     spki = {}
-    for name in ("client", "operator"):
+    for name in ("client", "operator", "verifier"):
         public = subprocess.run(["openssl", "x509", "-in", str(funds / f"{name}.pem"), "-pubkey", "-noout"], capture_output=True,
                                 timeout=60, check=True).stdout
         der = subprocess.run(["openssl", "pkey", "-pubin", "-outform", "DER"], input=public, capture_output=True, timeout=60,
@@ -207,6 +212,146 @@ def funds_page(only=None, repeat=1):
             fail(f"the funds stack was not taken down: {down.stderr[-2000:]}")
         if rc != 0:
             fail(f"the funds browser run exited {rc}")
+
+
+def mainnet_journal(funds):
+    sys.path.insert(0, str(ROOT / "check"))
+    import datetime
+
+    import journal_lines_selftest as generator
+    base = datetime.datetime.now(datetime.UTC).replace(tzinfo=None, microsecond=0) - datetime.timedelta(hours=MAINNET_HOURS_BACK)
+    generator.at = lambda minutes, micro=0: (base + datetime.timedelta(minutes=minutes, microseconds=micro)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    specs = generator.mainnet_specs()
+    specs = specs[:generator.find(specs, "recovery")] + ambiguous_withdrawal(generator)
+    doc = generator.mainnet_doc(specs)
+    checked = Path(funds) / "mainnet-doc.json"
+    private(checked, json.dumps(doc))
+    tests = ROOT / "crates" / "fbx-journal" / "tests"
+    oracle = subprocess.run([sys.executable, "-I", str(ROOT / "check" / "journal_lines.py"), str(tests / "record_lines.json"),
+                             str(tests / "record_lines_format2.json"), str(checked)], capture_output=True, text=True, timeout=600)
+    if oracle.returncode != 0:
+        failing = [line for line in oracle.stdout.splitlines() if line.startswith("FAIL")]
+        fail(f"the mainnet page journal fails the line checker: {failing[:8]} {oracle.stderr[-500:]}")
+    lines = [item["line"] for item in doc["journals"][0]["lines"]]
+    last = json.loads(lines[-1])
+    if any(json.loads(line)["time"] > datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ") for line in lines):
+        fail("the mainnet page journal has a record in the future")
+    private(funds / "journal.sql", "".join([
+        "\\set ON_ERROR_STOP on\n",
+        "SELECT fbx_acquire('page-fixture', 10000) AS epoch \\gset\n",
+        "SELECT fbx_append(:epoch, ARRAY[", ",".join(f"$fbx${line}$fbx$" for line in lines), "]);\n",
+        "SELECT fbx_release(:epoch);\n"]))
+    head = {"generation": last["gen"], "seq": last["seq"], "hash": hashlib.sha256(lines[-1].encode()).hexdigest(),
+            "bucket": MAINNET_BUCKET}
+    private(funds / "checkpoint.json", json.dumps(head))
+    private(funds / "mainnet-lines.json", json.dumps(lines))
+    return lines
+
+
+def ambiguous_withdrawal(g):
+    a, seat = g.ADDRESSES, g.SEAT_A
+    deposit = g.identity(10000, 0, "bitcoin", a["deposit A btc"], None, "deposit btc for the ambiguous withdrawal")
+    tx, txid = g.bitcoin_tx([(deposit["txid"], 0)], [(a["W1"], 10000)])
+    request = g.Seq("ambiguous request")
+    return [
+        g.mk("deposit_credited", {"block": g.block("btc ambiguous deposit", 870010), "identity": deposit, "occurrence": 1,
+                                  "origin": [a["W1"]], "rail": "BTC/bitcoin"}, g.at(1690), seat),
+        g.balance(seat, "BTC", 10000, g.at(1690), reserved=10000),
+        g.mk("withdrawal_requested", {"amount": "10000", "client_id": 3, "fee": "0", "rail": "BTC/bitcoin", "to": a["W1"]},
+             g.at(1691), seat, "ambiguous request"),
+        g.balance(seat, "BTC", 0, g.at(1691), held=10000, reserved=10000),
+        g.mk("attempt_authorized", {"amount": "10000", "attempt": 1, "destination": a["W1"], "fence": 3, "id": request,
+                                    "inputs_or_nonce": [{"txid": deposit["txid"], "vout": 0}], "kind": "send"}, g.at(1692), seat),
+        g.mk("withdrawal_prepared", {"attempt": 1, "change": None, "expiry": None, "fence": 3, "id": request, "kind": "send",
+                                     "network_fee": "500", "tx": tx, "txid": txid}, g.at(1692), seat),
+        g.mk("withdrawal_broadcast", {"attempt": 1, "id": request, "reason": None, "result": "broadcast"}, g.at(1693), seat),
+        g.mk("withdrawal_sent", {"attempt": 1, "id": request, "txid": txid}, g.at(1693), seat),
+        g.mk("withdrawal_failed", {"id": request, "network_fee": "0", "occurrence": 1,
+                                   "proof": [{"attempt": 1, "spenders": [{"block": g.block("btc spend not ours", 870011),
+                                                                           "txid": g.label_hex("a spend not ours, for the page")}]}]},
+             g.at(1694), seat),
+    ]
+
+
+def mainnet_page():
+    with tempfile.TemporaryDirectory() as tmp:
+        project, env, _, funds = funds_fixture(Path(tmp), "fbx-mainnet-page")
+        lines = mainnet_journal(funds)
+        spki = {}
+        for name in ("verifier",):
+            public = subprocess.run(["openssl", "x509", "-in", str(funds / f"{name}.pem"), "-pubkey", "-noout"], capture_output=True,
+                                    timeout=60, check=True).stdout
+            der = subprocess.run(["openssl", "pkey", "-pubin", "-outform", "DER"], input=public, capture_output=True, timeout=60,
+                                 check=True).stdout
+            spki[name] = hashlib.sha256(der).hexdigest()
+        shots = Path(os.environ.get("FBX_MAINNET_SHOTS") or Path(tmp) / "shots")
+        shots.mkdir(parents=True, exist_ok=True)
+        env = {**env, "FBX_VERIFIER_LEAF_KEYS": spki["verifier"], "FBX_SEAL_INTERVAL_MS": MAINNET_SEAL_INTERVAL_MS,
+               "FBX_MAINNET_BUCKET": MAINNET_BUCKET, "FBX_MAINNET_SHOTS": str(shots)}
+        rc = 1
+        try:
+            r = compose(project, env, "up", "-d", "--quiet-pull", "--build", "install", check=False, timeout=2400, files=MAINNET_FILES)
+            if r.returncode != 0:
+                fail(f"the mainnet stack's install did not start: {r.stderr[-2000:]}")
+            r = compose(project, env, "wait", "install", check=False, timeout=600, files=MAINNET_FILES)
+            if r.returncode != 0:
+                logs = compose(project, env, "logs", "--no-color", "--tail", "60", check=False, files=MAINNET_FILES).stdout
+                fail(f"the mainnet stack's install failed: {r.stdout.strip()[-300:]} {logs[-3000:]}")
+            sql = (funds / "journal.sql").read_text()
+            r = compose(project, env, "exec", "-T", "postgres", "psql", "-q", "-U", "postgres", "-d", "journal", check=False, timeout=120,
+                        files=MAINNET_FILES, stdin=sql)
+            if r.returncode != 0:
+                fail(f"the mainnet journal did not load: {r.stderr[-2000:]}")
+            print(f"PASS: a mainnet journal of {len(lines)} records, launched {MAINNET_HOURS_BACK} h ago, is in the page stack's journal",
+                  flush=True)
+            r = compose(project, env, "up", "-d", "--wait", "--quiet-pull", "--build", "front", "page-origin", "mailpit",
+                        check=False, timeout=2400, files=MAINNET_FILES)
+            if r.returncode != 0:
+                logs = compose(project, env, "logs", "--no-color", "--tail", "60", check=False, files=MAINNET_FILES).stdout
+                fail(f"the mainnet stack did not come up: {r.stderr[-2000:]}\n{logs[-4000:]}")
+            stores_in_memory(project, env, files=MAINNET_FILES)
+            rc = mainnet_browser(project, env)
+            if rc != 0:
+                logs = compose(project, env, "logs", "--no-color", "--tail", "40", "exchange", "front", check=False,
+                               files=MAINNET_FILES).stdout
+                print(logs[-4000:], file=sys.stderr)
+        finally:
+            down = compose(project, env, "down", "-v", "--remove-orphans", "--timeout", "5", check=False, files=MAINNET_FILES)
+        if down.returncode != 0:
+            fail(f"the mainnet stack was not taken down: {down.stderr[-2000:]}")
+        if rc != 0:
+            fail(f"the mainnet browser run exited {rc}")
+
+
+SEAT_A = "a001"
+
+
+def seat_sql(identity):
+    if not re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", identity):
+        fail(f"the browser named no identity: {identity!r}")
+    return ("\\set ON_ERROR_STOP on\n"
+            f"\\set identity {identity}\n"
+            f"UPDATE account SET account = decode('{int(SEAT_A, 16):032x}', 'hex'), state = 'open' WHERE identity = :'identity';\n"
+            f"SELECT 1 / (count(*) = 1)::int FROM account WHERE identity = :'identity' "
+            f"AND account = decode('{int(SEAT_A, 16):032x}', 'hex');\n")
+
+
+def mainnet_browser(project, env):
+    args = ["docker", "compose", "-p", project, *MAINNET_FILES, "--profile", "page-test", "run", "--rm", "--no-deps", "-T", *retry_env(), "page-test"]
+    browser = subprocess.Popen(args, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    for line in browser.stdout:
+        print(line, end="", flush=True)
+        if line.startswith("SEAT "):
+            r = compose(project, env, "exec", "-T", "postgres", "psql", "-q", "-U", "postgres", "-d", "identity", check=False,
+                        timeout=60, files=MAINNET_FILES, stdin=seat_sql(line.split(" ", 1)[1].strip()))
+            if r.returncode != 0:
+                rows = compose(project, env, "exec", "-T", "postgres", "psql", "-q", "-U", "postgres", "-d", "identity", "-c",
+                               "SELECT identity, encode(account, 'hex'), state FROM account", check=False, timeout=60,
+                               files=MAINNET_FILES)
+                print(f"the identity database's accounts: {rows.stdout.strip()[-1500:]} {rows.stderr.strip()[-500:]}", flush=True)
+            browser.stdin.write("SEATED\n" if r.returncode == 0 else f"NOT SEATED {r.stderr.strip()[-300:]}\n")
+            browser.stdin.flush()
+    return browser.wait()
 
 
 def variants(path, name):
@@ -456,6 +601,7 @@ def main_check():
 def funds_check():
     tools()
     funds_page()
+    mainnet_page()
     funds = subprocess.run([sys.executable, "-I", str(ROOT / "check" / "page_e2e" / "custody_driver_selftest.py")], timeout=3600)
     if funds.returncode != 0:
         fail(f"the funds stack's custody driver self-test exited {funds.returncode}")
@@ -530,6 +676,9 @@ if __name__ == "__main__":
     elif sys.argv[1:] == ["order-check"]:
         tools()
         main_page("order")
+    elif sys.argv[1:] == ["mainnet-check"]:
+        tools()
+        mainnet_page()
     elif sys.argv[1:] == ["cache-check"]:
         tools()
         cache_page()
@@ -543,4 +692,4 @@ if __name__ == "__main__":
         tools()
         outage_page(int(sys.argv[2]))
     else:
-        fail("usage: page_e2e.py [main-check | funds-check | layout-check | order-check | password-check | cache-check | invite-check | funds-check NAME REPEAT | outage-check REPEAT]")
+        fail("usage: page_e2e.py [main-check | funds-check | mainnet-check | layout-check | order-check | password-check | cache-check | invite-check | funds-check NAME REPEAT | outage-check REPEAT]")

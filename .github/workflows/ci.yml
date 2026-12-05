@@ -387,7 +387,7 @@ jobs:
     needs: changes
     if: ${{ !contains(fromJSON(needs.changes.outputs.skip || '[]'), 'page-funds') }}
     runs-on: [self-hosted, dl380]
-    timeout-minutes: 40
+    timeout-minutes: 70
     env:
       CARGO_BUILD_JOBS: "6"
     steps:
@@ -398,7 +398,7 @@ jobs:
         run: check/ci_slot.sh
       - name: remove what an earlier cancelled run of this repo left (spec 1f)
         run: check/ci_cleanup.sh
-      - name: the funds page in a real browser and the funds stack's custody driver (plans 1x, 1zb, 1zd)
+      - name: the funds page in a real browser, the funds stack's custody driver and the page on a mainnet-mode stack (plans 1x, 1zb, 1zd, 1zp)
         run: python3 -I check/page_e2e.py funds-check
       - name: remove what this run started, even when it was cancelled (spec 1f)
         if: always()

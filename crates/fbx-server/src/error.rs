@@ -37,6 +37,9 @@ pub enum Reason {
     NotEnrolled,
     /// A rail is closing, so a mainnet journal accepts no order.
     Closing,
+    /// A mainnet withdrawal names an address that is not an active owner wallet of its rail
+    /// (spec 1m section 2).
+    NotOwnerWallet,
     /// A mainnet journal takes only account openings and orders from accounts.
     Mainnet,
     /// The journal's terms list no asset for the faucet to pay (plan 1zb section 16, slice FA).

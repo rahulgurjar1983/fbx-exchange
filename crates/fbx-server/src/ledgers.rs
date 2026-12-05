@@ -126,6 +126,10 @@ struct InventoryWallet {
 
 const INVENTORY_DELAY: u64 = 86_400_000_000;
 
+/// How long after its `owner_wallet_added` an owner wallet becomes usable, in microseconds
+/// (spec 1m section 2, "The delay").
+pub const OWNER_WALLET_DELAY_MICROS: u64 = INVENTORY_DELAY;
+
 type KeyCreation = ([u8; 16], Vec<String>, Vec<String>, Position);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2447,6 +2451,25 @@ impl Ledgers {
     /// (section 3, "Gross flow"), a day no earlier than the asset's newest request's, and the
     /// day's sums of the account's requests and of every account's, cancelled ones included,
     /// within the asset's `day` and `exchange_day` in force. Returns the asset; changes nothing.
+    /// What `account` can still withdraw of `asset` on UTC `day` under the limits in force, as
+    /// [`Self::request_check`] counts it: its own `day` less its requests of that day (a `null`
+    /// `day` leaves nothing), and the exchange's `exchange_day` less every account's requests of
+    /// that day, `None` when the exchange has none. Cancelled requests still count.
+    pub(crate) fn day_left(
+        &self,
+        account: AccountId,
+        asset: Asset,
+        day: u64,
+    ) -> (u128, Option<u128>) {
+        let limits = self.limits.get(asset);
+        let mine = same_day(self.daily.get(&(account, asset)).copied(), day);
+        let all = same_day(self.exchange_daily.get(&asset).copied(), day);
+        (
+            limits.day.unwrap_or(0).saturating_sub(mine),
+            limits.exchange_day.map(|cap| cap.saturating_sub(all)),
+        )
+    }
+
     pub(crate) fn request_check(
         &self,
         account: AccountId,

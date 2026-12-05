@@ -1991,6 +1991,22 @@ impl Writer {
             .map_or(0, |l| l.held(account, asset))
     }
 
+    /// What `account` can still withdraw of `asset` on UTC `day`: its own day limit's remainder
+    /// and the exchange's (`None` when the exchange has no day limit). `None` on a journal with no
+    /// custody terms.
+    #[must_use]
+    pub fn day_left(
+        &self,
+        account: AccountId,
+        asset: Asset,
+        day: u64,
+    ) -> Option<(u128, Option<u128>)> {
+        self.book
+            .ledgers
+            .as_ref()
+            .map(|l| l.day_left(account, asset, day))
+    }
+
     /// The asset's business limits in force (record format 2, section 2): the launch's, or the
     /// latest `limits_changed`. `None` on a journal with no custody terms.
     #[must_use]
