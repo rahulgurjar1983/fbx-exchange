@@ -1203,8 +1203,8 @@ def phase_fence():
             stop_unless(wal.returncode == 0 and re.fullmatch(r"[0-9A-F]{24}", wal.stdout.strip().splitlines()[-1]),
                         "the fenced PostgreSQL instance could not create a test WAL segment")
             wal_name = wal.stdout.strip().splitlines()[-1]
-            push = compose(PRIMARY, env, "exec", "-T", "-u", "postgres", "postgres", "pgbackrest", "archive-push",
-                           f"pg_wal/{wal_name}", check=False, timeout=120)
+            push = compose(PRIMARY, env, "exec", "-T", "-u", "postgres", "-w", "/var/lib/postgresql/data", "postgres",
+                           "pgbackrest", "archive-push", f"pg_wal/{wal_name}", check=False, timeout=120)
             logs.append(f"===== old database WAL push {wal_name}, exit {push.returncode} =====\n{push.stdout}{push.stderr}")
             backup_refusal = {"wal": wal_name, "rc": push.returncode, "denied": bool(re.search(r"403|AccessDenied|InvalidAccessKeyId", push.stdout + push.stderr))}
         old_rows = []
