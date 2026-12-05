@@ -2310,7 +2310,7 @@ impl App {
     /// `store`, a page of `REPLAY_CHUNK` keys at a time, never the segment in flight, judging
     /// expiry by `clock`; a page on an untrusted reading fails the walk. Only each
     /// page's verdict goes through the service loop, which records it under the lease, so no
-    /// bucket read holds up a request or a seal. It walks once at once, then at each 00:00 UTC
+    /// bucket read holds up a request or a seal. It walks once at once, then at each UTC hour
     /// by `clock`; a walk that fails short of a breach is tried again after
     /// `ARCHIVE_WALK_RETRY`. Each walk ends with `archive walk: <n> checked, <e> expired, done
     /// in <ms> ms` to `report`. It ends, giving why, once the writer has stopped, as it does
@@ -2771,8 +2771,8 @@ fn until_next_walk(now: fbx_journal::UtcMicros) -> Duration {
     let next = now
         .get()
         .checked_div(every)
-        .and_then(|days| days.checked_add(1))
-        .and_then(|days| days.checked_mul(every))
+        .and_then(|hours| hours.checked_add(1))
+        .and_then(|hours| hours.checked_mul(every))
         .unwrap_or(u64::MAX);
     Duration::from_micros(next.saturating_sub(now.get()))
 }

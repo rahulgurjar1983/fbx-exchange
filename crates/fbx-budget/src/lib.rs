@@ -34,9 +34,8 @@ pub const SAMPLE_EVERY: Duration = ms(60_000);
 pub const SNAPSHOT_EVERY: Duration = ms(3_600_000);
 /// How long after a failed snapshot the writer tries again (spec 1 Records 6).
 pub const SNAPSHOT_RETRY: Duration = ms(60_000);
-/// How far apart the background archive walk runs: after every start, then at each 00:00 UTC,
-/// with the midnight snapshot (plan 1j section 4.2).
-pub const ARCHIVE_WALK_EVERY: Duration = ms(86_400_000);
+/// The background archive walk runs after every start and at each UTC hour (plan 1zp section 10).
+pub const ARCHIVE_WALK_EVERY: Duration = ms(3_600_000);
 /// How long after a walk that failed short of a breach (a database or bucket error) it tries
 /// again (plan 1j section 4.2).
 pub const ARCHIVE_WALK_RETRY: Duration = ms(60_000);

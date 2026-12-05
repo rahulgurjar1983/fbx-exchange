@@ -87,7 +87,7 @@
 //!
 //! The start reads only the archive's last two segments (plan 1j section 4.1). Once it serves,
 //! the background archive walk compares the older segments with the bucket on a read-only
-//! journal connection of its own, after every start and at each 00:00 UTC, and prints
+//! journal connection of its own, after every start and at each UTC hour, and prints
 //! `archive walk: <n> checked, <e> expired, done in <ms> ms` to stderr. A breach it finds is
 //! recorded under the lease, the writer stops, the process exits naming the key, and every
 //! later start refuses on it.
