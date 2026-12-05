@@ -1636,11 +1636,11 @@ pub fn launches_mainnet(launch: &Record) -> bool {
     )
 }
 
-fn seq_param(seq: u64) -> Result<i64, IoError> {
+pub(crate) fn seq_param(seq: u64) -> Result<i64, IoError> {
     i64::try_from(seq).map_err(|_e| IoError::invalid("a sequence number above i64::MAX"))
 }
 
-fn seq_value(seq: i64) -> Result<u64, IoError> {
+pub(crate) fn seq_value(seq: i64) -> Result<u64, IoError> {
     u64::try_from(seq).map_err(|_e| IoError::invalid("a negative sequence number"))
 }
 

@@ -122,7 +122,7 @@ async fn checkpoint(
         return Ok(None);
     }
     match store.get_checked(&segment).await {
-        Ok(held) => Ok(held.map(|()| mark)),
+        Ok(matching) => Ok(matching.map(|()| mark)),
         Err(e) if e.is_integrity_breach() => Ok(None),
         Err(e) => Err(e),
     }
