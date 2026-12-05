@@ -546,7 +546,7 @@ start's two-segment probe and page walker (plans 1j and 1zp). `restore verify` t
 lease, checks the stored `archive_walk` checkpoint against the journal, probes the archive head,
 and compares the segments from the checkpoint through the reconciled head. It refuses a recorded
 breach or a distance over 350,000 records, so it never walks more than 350,000 segments even at
-one record per segment. The daily checkpoint normally covers all but `350,000 records/day ×
+one record per segment, and stops after 20 minutes. The daily checkpoint normally covers all but `350,000 records/day ×
 1 day` at the pilot rate. At attempt 8's `228.4 s / 137,148 records`, that tail would take about
 583 s at the same rate. This is an estimate. Record the actual distance, segments and wall time
 for both the attempt-8-sized history and a history of at least `10 × 137,148 = 1,371,480` records.
