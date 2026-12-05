@@ -835,7 +835,7 @@ def lost_places(run, page, opened):
 
     page.route(STATUS, hold_status)
     page.route("**/v1/balance", fail_balance)
-    expect(page.locator("#connection")).to_contain_text("a part of the exchange is not answering")
+    expect(page.locator("#connection")).to_contain_text("temporarily unavailable")
     deadline = time.monotonic() + 30
     while not statuses:
         if time.monotonic() > deadline:
