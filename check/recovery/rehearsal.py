@@ -316,6 +316,7 @@ class Driver:
         self.failures = 0
         self.attempts = 0
         self.statuses = {}
+        self.last_error = None
         self.waited = 0.0
         self.stop = threading.Event()
         self.last_ok = None
@@ -334,6 +335,7 @@ class Driver:
                 status, answer = self.signed(key, "POST", "/v1/orders", body) if self.fast else fbx_request.signed(self.base, key, "POST", "/v1/orders", body)
             except Exception as e:
                 status, answer = 0, str(e)
+                self.last_error = repr(e)[:200]
             with self.lock:
                 self.attempts += 1
                 self.statuses[status] = self.statuses.get(status, 0) + 1
@@ -370,7 +372,11 @@ class Driver:
             conn = getattr(self.local, "conn", None)
             if conn is None:
                 url = urllib.parse.urlsplit(self.base)
-                conn = self.local.conn = http.client.HTTPSConnection(url.hostname, url.port or 443, timeout=30, context=self.context)
+                if url.scheme == "https":
+                    conn = http.client.HTTPSConnection(url.hostname, url.port or 443, timeout=30, context=self.context)
+                else:
+                    conn = http.client.HTTPConnection(url.hostname, url.port or 80, timeout=30)
+                self.local.conn = conn
             try:
                 conn.request(method, target, body=body or None, headers=headers)
                 answer = conn.getresponse()
@@ -406,16 +412,33 @@ def phase_grow():
         return
     env = stack_env(RIG / "primary" / "secrets", RIG / "primary" / "invites")
     stack = stack_handle(PRIMARY, env, RIG / "primary" / "invites" / "invites")
-    driver = Driver(stack.base, state["users"], fast=True)
+    per_user = int(os.environ.get("FBX_RIG_GROW_KEYS_PER_USER", "16"))
+    growers = []
+    for user in state["users"]:
+        c, status, who = signed_in(stack, user)
+        if status != 200 or who.get("authenticator_assurance_level") != "aal2":
+            raise RuntimeError(f"{user['label']} could not reach aal2 to make growth keys: {status}")
+        keys = []
+        for _ in range(per_user):
+            status, key = pil.v1(stack, c, "POST", "/v1/keys", {"scope": "trade", "ranges": []})
+            if status != 200:
+                raise RuntimeError(f"{user['label']}'s growth key answered {status}: {key}")
+            path = RIG / "keys" / f"grow-{user['label']}-{key['id'][:8]}.json"
+            path.write_text(json.dumps({"account": user["account"], "id": key["id"], "scope": "trade", "secret": key["secret"]}))
+            os.chmod(path, 0o600)
+            keys.append(str(path))
+        growers.append({**user, "keys": keys})
+    save(state)
+    driver = Driver(stack.base, growers, fast=True)
     t = start()
     first = journal_head()
-    driver.start(per_key=int(os.environ.get("FBX_RIG_GROW_THREADS_PER_KEY", "8")))
+    driver.start(per_key=1)
     last_report = now()
     while journal_head() < GROW_TO:
         time.sleep(15)
         if now() - last_report > 120:
             say(f"grow: journal head {journal_head()}, acked {len(driver.acked)}, answers {driver.statuses}, "
-                f"mean wait {round(driver.waited / max(driver.attempts, 1), 3)} s")
+                f"mean wait {round(driver.waited / max(driver.attempts, 1), 3)} s, last error {driver.last_error}")
             last_report = now()
     driver.stop.set()
     for th in driver.threads:
