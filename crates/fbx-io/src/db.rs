@@ -149,7 +149,8 @@ pub async fn install(admin: &mut Client, role: &str, password: &str) -> Result<S
                             public.fbx_append(bigint, text[]), \
                             public.fbx_define_segment(bigint, bigint, bigint), \
                             public.fbx_custody_lease(bigint, uuid, boolean), \
-                            public.fbx_note_walk(bigint, bigint, bytea, bigint, bytea, text) TO %I', $1::text)",
+                            public.fbx_note_walk(bigint, bigint, bytea, bigint, bytea, text), \
+                            public.fbx_latch_archive_breach(bigint, bigint, bytea, text) TO %I', $1::text)",
             &[
                 &role,
                 &password,
@@ -1076,6 +1077,28 @@ impl JournalDb {
                         &breach_generation,
                         &why,
                     ],
+                )
+                .await
+                .map_err(IoError::from_database)?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Latches the first archive breach under the lease, independently of cached walk progress.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the lease is lost or the database refuses the write.
+    pub async fn latch_archive_breach(&mut self, breach: &Breach) -> Result<(), IoError> {
+        self.statement();
+        let first = seq_param(breach.key.first())?;
+        let generation = breach.key.generation().get().to_be_bytes();
+        bounded(self.bounds.statement, async {
+            self.client
+                .execute(
+                    "SELECT fbx_latch_archive_breach($1, $2, $3, $4)",
+                    &[&self.epoch, &first, &generation.as_slice(), &breach.why],
                 )
                 .await
                 .map_err(IoError::from_database)?;

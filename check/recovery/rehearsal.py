@@ -36,7 +36,7 @@ OLD_DISK = f"{TAG}-old-host-postgres"
 USERS = int(os.environ.get("FBX_RIG_USERS", "6"))
 TRAFFIC_S = int(os.environ.get("FBX_RIG_TRAFFIC_S", "1800"))
 GROW_TO = int(os.environ.get("FBX_RIG_GROW_TO", "0"))
-ATTEMPT8_RECORDS = 137_148
+CORRUPT_PREFIX = os.environ.get("FBX_RIG_CORRUPT_PREFIX") == "1"
 BACKUP_BUCKET = "fbx-database-backup"
 STACK_FILES = ["compose.yaml", "compose.identity.yaml", "compose.invites.yaml", "compose.backup.yaml"]
 STEPS = RIG / "steps.jsonl"
@@ -447,7 +447,6 @@ def phase_grow():
     if not GROW_TO:
         say("no growth asked (FBX_RIG_GROW_TO unset)")
         return
-    stop_unless(GROW_TO >= ATTEMPT8_RECORDS * 10, "the grown archive must be at least ten times attempt 8")
     env = stack_env(RIG / "primary" / "secrets", RIG / "primary" / "invites")
     stack = stack_handle(PRIMARY, env, RIG / "primary" / "invites" / "invites")
     deadline = now() + 120
@@ -493,7 +492,7 @@ def phase_grow():
     driver = Driver(stack.base, growers, fast=True, batch=state["growth_batch"])
     t = start()
     first = journal_head()
-    target = GROW_TO if state.get("baseline_verified") else ATTEMPT8_RECORDS
+    target = GROW_TO
     slice_seconds = int(os.environ.get("FBX_RIG_GROW_SLICE_S", "0"))
     deadline = t + slice_seconds if slice_seconds else float("inf")
     driver.start(per_key=1)
@@ -517,12 +516,6 @@ def phase_grow():
     record("grow", t, 0, journal_from=first, journal_to=head, records_per_second=round((head - first) / (now() - t), 1),
            acked=len(driver.acked), failures=driver.failures, target=target)
     stop_unless(head > first or head >= target, "journal growth made no progress")
-    if head >= ATTEMPT8_RECORDS and not state.get("baseline_verified"):
-        compose(PRIMARY, env, "stop", "front", "exchange")
-        restore_steps([("R2.baseline", lambda: recovery_verify(PRIMARY, env, "R2-baseline.json"))])
-        state["baseline_verified"] = True
-        save(state)
-        compose(PRIMARY, env, "up", "-d", "--wait", "front", "mailpit", timeout=2400)
 
 
 def phase_checkpoint():
@@ -535,24 +528,32 @@ def phase_checkpoint():
     compose(PRIMARY, env, "stop", "front", "exchange")
     compose(PRIMARY, env, "up", "-d", "--wait", "front", "mailpit", timeout=2400)
     t = start()
+    generation = postgres(PRIMARY, env, "journal", "SELECT encode(generation, 'hex') FROM journal ORDER BY seq DESC LIMIT 1")
+    stop_unless(generation.returncode == 0 and re.fullmatch(r"[0-9a-f]{32}", generation.stdout.strip()),
+                "the primary journal has no generation")
+    prefix = f"r/fbx-journal/audit-checkpoints/{generation.stdout.strip()}/"
+    checkpoint = {}
     while now() < t + 3600:
-        held = postgres(PRIMARY, env, "journal", "SELECT through FROM archive_walk WHERE breach IS NULL")
-        mark = held.stdout.strip()
-        if held.returncode == 0 and mark.isdigit() and int(mark) >= threshold:
-            break
+        listed = records_mc(env, "ls", "--json", prefix)
+        keys = sorted(item["key"] for line in listed.stdout.splitlines()
+                      if (item := json.loads(line)).get("status") == "success" and item.get("key"))
+        if keys:
+            checkpoint = json.loads(records_mc(env, "cat", prefix + keys[0]).stdout)
+            if checkpoint["sequence"] >= threshold:
+                break
         time.sleep(10)
-    stop_unless(held.returncode == 0 and mark.isdigit() and int(mark) >= threshold,
-                "the primary's background walk did not reach the grown history")
-    state["growth_checkpoint"] = int(mark)
+    stop_unless(checkpoint.get("sequence", 0) >= threshold, "the primary audit did not publish a checkpoint for the grown history")
+    state["growth_checkpoint"] = checkpoint["sequence"]
     save(state)
-    record("grow.checkpoint", t, 0, checkpoint=int(mark), target=threshold)
+    (RIG / "evidence" / "archive-checkpoint.json").write_text(json.dumps(checkpoint) + "\n")
+    record("grow.checkpoint", t, 0, checkpoint=checkpoint["sequence"], target=threshold)
 
 
 def phase_traffic_and_disaster():
     state = load()
     if GROW_TO:
-        stop_unless(state.get("growth_checkpoint", 0) >= GROW_TO and state.get("baseline_verified"),
-                    "finish the baseline verification and archive growth before the disaster")
+        stop_unless(state.get("growth_checkpoint", 0) >= GROW_TO,
+                    "finish archive growth and publish its checkpoint before the disaster")
     env = stack_env(RIG / "primary" / "secrets", RIG / "primary" / "invites")
     stack = stack_handle(PRIMARY, env, RIG / "primary" / "invites" / "invites")
     driver = Driver(stack.base, state["users"])
@@ -675,10 +676,10 @@ def late_changes(state, env, stack):
         raise RuntimeError("the late changes did not all happen inside the loss window")
 
 
-def records_mc(env, *args, check=True):
+def records_mc(env, *args, check=True, stdin=None):
     secret = [l.split("=", 1)[1] for l in (RIG / "s3" / "secrets" / "minio.env").read_text().splitlines() if l.startswith("MINIO_ROOT_PASSWORD=")][0]
-    return run(["docker", "run", "--rm", "--network", NETWORK, "-e", f"MC_HOST_r=http://fbx:{secret}@minio:9000", "--entrypoint", "mc",
-                f"fbx-minio:{TAG}", *args], env=env, check=check)
+    return run(["docker", "run", "--rm", "-i", "--network", NETWORK, "-e", f"MC_HOST_r=http://fbx:{secret}@minio:9000", "--entrypoint", "mc",
+                f"fbx-minio:{TAG}", *args], env=env, check=check, stdin=stdin)
 
 
 def archive_lines(env):
@@ -755,7 +756,7 @@ def verify_full_walk(rc, stdout):
     end = re.search(r"^end: (\S+) (\S+)$", stdout, re.M)
     stop_unless(rc == 0 and end and re.search(r"^stop: end$", stdout, re.M) and re.search(r", 0 not on the chain$", stdout, re.M)
                 and not re.search(r"^not on the chain: ", stdout, re.M),
-                f"R2: the archive walk did not end cleanly (exit {rc}): {stdout[-300:]}")
+                f"R12: the archive walk did not end cleanly (exit {rc}): {stdout[-300:]}")
     return f"{end.group(1)}:{end.group(2)}"
 
 
@@ -805,11 +806,10 @@ def verify_r7(rc, head, h_archive):
                 f"R7: catch-up exit {rc}, head {head} is not the archive's {h_archive}")
 
 
-def verify_r7b(suspended_rc, suspended, sessions_rc, sessions, audit_rc, checkpoint):
+def verify_r7b(suspended_rc, suspended, sessions_rc, sessions):
     count = suspended.get("suspended")
-    stop_unless(suspended_rc == 0 and isinstance(count, int) and count >= 0, "R7b: key suspension failed")
-    stop_unless(sessions_rc == 0 and sessions == "0", "R7b: sessions were not all ended")
-    stop_unless(audit_rc == 0 and checkpoint == "0", "R7b: the audit was not scheduled, or there is a recorded breach")
+    stop_unless(suspended_rc == 0 and isinstance(count, int) and count >= 0, "R8: key suspension failed")
+    stop_unless(sessions_rc == 0 and sessions == "0", "R8: sessions were not all ended")
 
 
 def verify_r10(rc, stdout, seal_rc):
@@ -914,7 +914,12 @@ def phase_restore():
         return {"volumes": volumes, "invites": env["FBX_INVITES_DIR"], "host_user": HOST_USERS["restored"]}
 
     def r2():
-        return recovery_verify(RESTORED, env, "R2-restore.json", ctx["h_archive"])
+        result = recovery_verify(RESTORED, env, "R7-restore.json", ctx["h_archive"])
+        if GROW_TO:
+            checkpoint = result.get("checkpoint")
+            stop_unless(checkpoint and int(checkpoint.split(":")[1]) >= GROW_TO,
+                        "R7: recovery did not use the grown archive checkpoint")
+        return result
 
     def r4():
         if (RIG / "restored" / "secrets").exists():
@@ -964,18 +969,16 @@ def phase_restore():
     def r7b():
         suspend = compose(RESTORED, env, "run", "--rm", "--no-deps", "-T", "exchange", "restore", "suspend-keys", check=False, timeout=600)
         said = json.loads(suspend.stdout.strip().splitlines()[-1]) if suspend.returncode == 0 and suspend.stdout.strip() else {}
-        verify_r7b(suspend.returncode, said, 0, "0", 0, "0")
+        verify_r7b(suspend.returncode, said, 0, "0")
         session_id = state["pre_disaster_session"]["id"]
         stop_unless(re.fullmatch(r"[a-f0-9-]{36}", session_id), "R7b: the old session ID is invalid")
         existing = postgres(RESTORED, env, "kratos", f"SELECT count(*) FROM sessions WHERE id = '{session_id}'")
         stop_unless(existing.returncode == 0 and existing.stdout.strip() == "1", "R7b: the test session was absent before truncation")
         ended = postgres(RESTORED, env, "kratos", "TRUNCATE sessions CASCADE; SELECT count(*) FROM sessions")
         sessions = ended.stdout.strip().splitlines()[-1] if ended.stdout.strip() else None
-        verify_r7b(suspend.returncode, said, ended.returncode, sessions, 0, "0")
-        audited = postgres(RESTORED, env, "journal", "UPDATE archive_walk SET through = 0, through_generation = NULL, through_hash = NULL WHERE id = 1 AND breach IS NULL RETURNING through")
-        checkpoint = audited.stdout.strip().splitlines()[0] if audited.stdout.strip() else None
-        verify_r7b(suspend.returncode, said, ended.returncode, sessions, audited.returncode, checkpoint)
-        return {"suspend": said, "sessions_left": int(sessions), "audit_from": int(checkpoint), "old_session_restored": True}
+        verify_r7b(suspend.returncode, said, ended.returncode, sessions)
+        return {"suspend": said, "sessions_left": int(sessions), "old_session_restored": True}
+
 
     def r8():
         proof = run([str(DEPLOY / "recovery" / "prove-accounts.sh"), "--cut", str(ctx["cut"])],
@@ -994,10 +997,15 @@ def phase_restore():
         stop_unless(not wrong, f"R8: accounts whose owner is not the one recorded before the disaster: {wrong}")
         return {"accounts": len(owners), "lost_owners": re.findall(r"^lost-owner (\S+) ", proof.stdout, re.M), "tail": proof.stdout.strip()[-300:]}
 
-    restore_steps([("R1.fence", r1), ("R3.new_stack", r3), ("R4.unseal", r4), ("R5.restore_database", r5),
-                   ("R6.postgres", r6), ("R7.catch_up", r7), ("R2.verify_checkpoint", r2), ("R7b.keys_and_sessions", r7b),
-                   ("R8.prove", r8)])
-    restore_serving(state, env)
+    restore_steps([("R1.fence", r1), ("R2.new_stack", r3), ("R3.unseal", r4), ("R4.restore_database", r5),
+                   ("R5.postgres", r6), ("R6.catch_up", r7)])
+    if CORRUPT_PREFIX:
+        restore_steps([("plant.archive_prefix", lambda: plant_archive_prefix(env, state))])
+    restore_steps([("R7.verify_checkpoint", r2), ("R8.keys_and_sessions", r7b), ("R8.prove", r8)])
+    if CORRUPT_PREFIX:
+        prove_corrupt_prefix_stops_rails(env, state)
+    else:
+        restore_serving(state, env)
 
 
 def restore_serving(state, env):
@@ -1174,51 +1182,116 @@ def restore_serving(state, env):
         raise
 
 
+def verify_rail_release(restored_head, full_walk_end):
+    generation, seq, _ = restored_head.split(":")
+    walked = full_walk_end.split(":") if full_walk_end else ()
+    stop_unless(len(walked) == 3 and walked[0] == generation and walked[1].isdigit()
+                and (full_walk_end == restored_head or int(walked[1]) > int(seq)),
+                "R13: both rails stay paused until R12 independently verifies the recovered head")
+
+
+def verify_early_rail_stop(restored_head):
+    try:
+        verify_rail_release(restored_head, None)
+    except StopLine as blocked:
+        return {"pause": str(blocked), "enforcement": "harness stop line"}
+    raise StopLine("R13: the harness permitted early rail release")
+
+
+def run_full_walk(env):
+    name = f"{RESTORED}-r12"
+    try:
+        walk = compose(RESTORED, env, "run", "--name", name, "--rm", "--no-deps", "-T", "exchange",
+                       "check-records", check=False, timeout=3600)
+    except RuntimeError:
+        removed = run(["docker", "rm", "-f", name], check=False, timeout=10)
+        say(f"remove the independent walk container: exit {removed.returncode}")
+        raise
+    (RIG / "evidence" / "R12-check-records.txt").write_text(walk.stdout + walk.stderr)
+    return walk
+
+
+def wait_for_background(env):
+    deadline = now() + 3 * 3600
+    while now() < deadline:
+        logs = timestamped_logs(RESTORED, env, "exchange")
+        found = re.findall(r"^.*archive walk: \d+ checked.*$", logs, re.M)
+        if found or re.search(r"breach", logs):
+            break
+        time.sleep(10 if CORRUPT_PREFIX else 30)
+    (RIG / "evidence" / "restored-archive-walk.log").write_text(logs)
+    return found[-1] if found else None
+
+
 def phase_audit():
     state = load()
     env = restored_env()
     kept = state["h_archive"]
 
     def background_walk():
-        deadline = now() + 3 * 3600
-        line = None
-        while now() < deadline:
-            logs = timestamped_logs(RESTORED, env, "exchange")
-            found = re.findall(r"^.*archive walk: \d+ checked.*$", logs, re.M)
-            if found or re.search(r"breach", logs):
-                line = found[-1] if found else None
-                break
-            time.sleep(30)
-        (RIG / "evidence" / "restored-archive-walk.log").write_text(logs)
+        line = wait_for_background(env)
         mark = postgres(RESTORED, env, "journal", "SELECT through FROM archive_walk WHERE breach IS NULL")
-        stop_unless(line and mark.returncode == 0 and mark.stdout.strip().isdigit()
+        duration = re.search(r"done in (\d+) ms", line or "")
+        stop_unless(duration and mark.returncode == 0 and mark.stdout.strip().isdigit()
                     and int(mark.stdout.strip()) >= int(kept.split(":")[1]),
                     f"the background walk did not cleanly reach the restored head: {line}")
-        return {"line": line, "verified_through": int(mark.stdout.strip())}
-
-    restore_steps([("after.background_walk", background_walk)])
-    phase_full_walk()
-
-
-def phase_full_walk():
-    env = restored_env()
-    kept = load()["h_archive"]
+        return {"line": line, "walk_ms": int(duration.group(1)), "verified_through": int(mark.stdout.strip())}
 
     def full_walk():
-        name = f"{RESTORED}-r12"
-        try:
-            walk = compose(RESTORED, env, "run", "--name", name, "--rm", "--no-deps", "-T", "exchange",
-                           "check-records", check=False, timeout=3600)
-        except RuntimeError:
-            removed = run(["docker", "rm", "-f", name], check=False, timeout=10)
-            say(f"remove the independent walk container: exit {removed.returncode}")
-            raise
-        (RIG / "evidence" / "R12-check-records.txt").write_text(walk.stdout + walk.stderr)
+        walk = run_full_walk(env)
         walked = verify_full_walk(walk.returncode, walk.stdout)
-        stop_unless(int(walked.split(":")[1]) >= int(kept.split(":")[1]), f"the full walk ends at {walked}, before the restored head {kept}")
+        verify_rail_release(kept, walked)
+        state["full_walk_end"] = walked
+        save(state)
         return {"full_walk_end": walked, "restored_head": kept}
 
-    restore_steps([("R12.full_walk", full_walk)])
+    def rail_release():
+        verify_rail_release(kept, state.get("full_walk_end"))
+        return {"enforcement": "harness stop line", "rail_release_allowed": True}
+
+    restore_steps([("R13.early_resume_refused", lambda: verify_early_rail_stop(kept)),
+                   ("after.background_walk", background_walk), ("R12.full_walk", full_walk),
+                   ("R13.rail_release_gate", rail_release)])
+
+
+def plant_archive_prefix(env, state):
+    generation = state["h_archive"].split(":")[0]
+    earliest = postgres(RESTORED, env, "journal", "SELECT min(first) FROM segment")
+    stop_unless(earliest.returncode == 0 and earliest.stdout.strip().isdigit(), "the restored journal has no prefix")
+    first = int(earliest.stdout.strip())
+    stop_unless(first < state["growth_checkpoint"], "the corruption must be before the archive checkpoint")
+    key = f"{generation}/{first:020d}"
+    path = f"r/fbx-journal/{key}"
+    original = records_mc(env, "cat", path).stdout
+    _, rest = original.split("\n", 1)
+    planted = '{"corrupt":true}\n' + rest
+    records_mc(env, "pipe", path, stdin=planted)
+    stop_unless(records_mc(env, "cat", path).stdout == planted, "the archive prefix was not corrupted")
+    state["corrupt_segment"] = key
+    save(state)
+    return {"segment": key, "first_record": first, "checkpoint": state["growth_checkpoint"]}
+
+
+def prove_corrupt_prefix_stops_rails(env, state):
+    kept = state["h_archive"]
+
+    def background_refuses():
+        compose(RESTORED, env, "up", "-d", "exchange", timeout=2400)
+        wait_for_background(env)
+        breach = postgres(RESTORED, env, "journal",
+                          "SELECT lpad(breach_first::text, 20, '0') FROM archive_walk WHERE breach IS NOT NULL")
+        stop_unless(breach.returncode == 0 and breach.stdout.strip() == state["corrupt_segment"].split("/")[1], "the background audit did not latch the planted prefix breach")
+        return {"segment": state["corrupt_segment"]}
+
+    def independent_refuses():
+        walk = run_full_walk(env)
+        stop_unless(walk.returncode != 0 and state["corrupt_segment"] in walk.stdout + walk.stderr,
+                    "R12 did not refuse the planted prefix")
+        return {"check_records_rc": walk.returncode, "segment": state["corrupt_segment"]}
+
+    restore_steps([("after.background_breach", background_refuses),
+                   ("R12.planted_prefix_refused", independent_refuses),
+                   ("R13.rail_release_refused", lambda: verify_early_rail_stop(kept))])
 
 
 def timestamped_logs(project, env, service):
@@ -1326,7 +1399,7 @@ def phase_measure():
            last_acked=last and f"{last['gen']}:{last['seq']}", restored_head=state.get("restored_head"), h_archive=state.get("h_archive"),
            step_seconds={k_: v["seconds"] for k_, v in by.items() if k_.startswith("R")}, archive_bytes=archive_bytes,
            grown_to=state.get("grown_to"),
-           critical_path_seconds={k_: by[k_]["seconds"] for k_ in ("R5.restore_database", "R7.catch_up", "R2.verify_checkpoint") if k_ in by})
+           critical_path_seconds={k_: by[k_]["seconds"] for k_ in ("R4.restore_database", "R6.catch_up", "R7.verify_checkpoint") if k_ in by})
 
 
 def phase_evidence():

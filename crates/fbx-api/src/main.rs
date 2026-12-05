@@ -189,7 +189,7 @@ const LAUNCH_TERMS_REFUSED: u8 = 2;
 const RESTORE_REFUSED: u8 = 2;
 const RESTORE_BEHIND: u8 = 3;
 const RESTORE_AHEAD: u8 = 4;
-const RESTORE_USAGE: &str = "usage: fbx-exchange restore check [--generation <32 hex>] | fbx-exchange restore catch-up [--generation <32 hex>] | fbx-exchange restore verify | fbx-exchange restore suspend-keys";
+const RESTORE_USAGE: &str = "usage: fbx-exchange restore check [--generation <32 hex>] | fbx-exchange restore catch-up [--generation <32 hex>] | fbx-exchange restore verify | fbx-exchange restore audit | fbx-exchange restore suspend-keys";
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -797,8 +797,8 @@ async fn restore(args: &[&str]) -> Result<ExitCode, String> {
     if args == ["suspend-keys"] {
         return suspend_keys().await.or_else(refused);
     }
-    if args == ["verify"] {
-        return verify_recovery().await.or_else(refused);
+    if args == ["verify"] || args == ["audit"] {
+        return verify_recovery(args == ["audit"]).await.or_else(refused);
     }
     let (catch_up, generation) = match restore_args(args) {
         Ok(parsed) => parsed,
@@ -867,8 +867,8 @@ fn restore_checkpoint(checkpoint: Checkpoint) -> String {
     )
 }
 
-/// Checks the archived suffix through the restored head from the durable verified checkpoint.
-async fn verify_recovery() -> Result<ExitCode, String> {
+/// Verifies the archived suffix, or audits from genesis with the exchange stopped.
+async fn verify_recovery(full: bool) -> Result<ExitCode, String> {
     const MAX_RECORDS: u64 = 350_000;
     let url = required("FBX_JOURNAL_URL")?;
     let bucket = required("FBX_BUCKET")?;
@@ -880,16 +880,32 @@ async fn verify_recovery() -> Result<ExitCode, String> {
     let mut db = JournalDb::connect(&url, "fbx-exchange-restore", INSTALL_LEASE)
         .await
         .map_err(|e| format!("FBX_JOURNAL_URL: {e}; stop the exchange first"))?;
-    let verified = tokio::time::timeout(Duration::from_mins(20), async {
+    let verify = async {
         let reader = fbx_io::ArchiveReader::connect(&url).await?;
         let now = UtcMicros::new(now_unix_millis().saturating_mul(1_000));
-        fbx_io::restore::verify(&mut db, &reader, &store, now, MAX_RECORDS).await
-    })
-    .await;
+        if full {
+            Box::pin(fbx_io::restore::audit(&mut db, &reader, &store, now)).await
+        } else {
+            Box::pin(fbx_io::restore::verify(
+                &mut db,
+                &reader,
+                &store,
+                now,
+                MAX_RECORDS,
+            ))
+            .await
+        }
+    };
+    let verified = if full {
+        verify.await.map_err(|e| e.to_string())
+    } else {
+        match tokio::time::timeout(Duration::from_mins(20), verify).await {
+            Ok(result) => result.map_err(|e| e.to_string()),
+            Err(_) => Err("recovery verification exceeded 20 minutes".to_owned()),
+        }
+    };
     let released = db.release().await;
-    let verified = verified
-        .map_err(|_e| "recovery verification exceeded 20 minutes".to_owned())?
-        .map_err(|e| e.to_string())?;
+    let verified = verified?;
     released.map_err(|e| e.to_string())?;
     let records =
         verified.head.position.seq() - verified.from.map_or(0, |mark| mark.position.seq());
@@ -897,7 +913,7 @@ async fn verify_recovery() -> Result<ExitCode, String> {
         "{}",
         serde_json::json!({
             "checkpoint": verified.from.map(restore_checkpoint), "head": restore_checkpoint(verified.head),
-            "records": records, "segments": verified.segments, "limit": MAX_RECORDS,
+            "records": records, "segments": verified.segments, "limit": (!full).then_some(MAX_RECORDS),
         })
     );
     Ok(ExitCode::SUCCESS)

@@ -3579,6 +3579,7 @@ async fn a_second_install_applies_a_new_writer_password_and_a_missing_migration(
              'pilot_account_enrolled', 'owner_wallet_added', 'owner_wallet_removed', \
              'owner_wallet_confirmed', 'attempt_authorized', 'attempt_resolved', \
              'rail_paused', 'rail_resumed', 'rail_closing', 'funding_stop'); \
+             DROP FUNCTION IF EXISTS public.fbx_latch_archive_breach(bigint, bigint, bytea, text); \
              DROP FUNCTION public.fbx_note_walk(bigint, bigint, bytea, bigint, bytea, text); \
              DROP TABLE public.archive_walk; \
              ALTER TABLE public.segment DROP COLUMN defined_at; \

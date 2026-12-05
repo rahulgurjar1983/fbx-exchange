@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use fbx_budget::Op;
-use fbx_journal::{Segment, SegmentKey, UtcMicros};
+use fbx_journal::{Position, Segment, SegmentKey, UtcMicros};
 use tokio_postgres::{Client, NoTls};
 
 use crate::db::{WalkMark, bounded, next_defined_at, segment_at, segment_page, walk_mark};
@@ -75,6 +75,32 @@ impl ArchiveReader {
     pub async fn walk_mark(&self) -> Result<WalkMark, IoError> {
         self.statement();
         bounded(self.statement, walk_mark(&self.client)).await
+    }
+
+    /// Finds the defined segment ending at an audited journal position.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error or if no segment ends at the position.
+    pub async fn segment_ending_at(&self, position: Position) -> Result<SegmentKey, IoError> {
+        self.statement();
+        let seq =
+            i64::try_from(position.seq()).map_err(|_| IoError::invalid("sequence overflow"))?;
+        let generation = position.generation();
+        let bytes = generation.get().to_be_bytes();
+        bounded(self.statement, async {
+            let row = self
+                .client
+                .query_one(
+                    "SELECT first FROM segment WHERE last = $1 AND generation = $2",
+                    &[&seq, &bytes.as_slice()],
+                )
+                .await?;
+            let first = u64::try_from(row.get::<_, i64>(0))
+                .map_err(|_| IoError::invalid("segment starts at a negative sequence"))?;
+            Ok(SegmentKey::new(generation, first))
+        })
+        .await
     }
 
     pub(crate) async fn segment(&self, first: u64) -> Result<Option<Segment>, IoError> {

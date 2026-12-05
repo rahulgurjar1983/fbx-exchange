@@ -3,7 +3,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use aws_sdk_s3::Client;
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::types::{ChecksumAlgorithm, ObjectLockMode};
-use fbx_journal::{Generation, Position, Segment, SegmentKey, UtcMicros};
+use fbx_journal::{Checkpoint, Generation, Position, RecordHash, Segment, SegmentKey, UtcMicros};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use fbx_budget::Op;
 
@@ -17,6 +19,39 @@ pub enum Put {
     Created,
     /// An object with these exact bytes was already at the key.
     AlreadyThere,
+}
+
+#[derive(Deserialize, Serialize)]
+struct AuditObject {
+    version: u8,
+    sequence: u64,
+    segment: String,
+    hash: String,
+    verified_at_micros: u64,
+    audit_run: String,
+    previous: Option<AuditLink>,
+}
+
+#[derive(Deserialize, PartialEq, Serialize)]
+struct AuditLink {
+    key: String,
+    sha256: String,
+}
+
+fn audit_prefix(generation: Generation) -> String {
+    format!("audit-checkpoints/{:032x}/", generation.get())
+}
+
+fn audit_key(generation: Generation, at: UtcMicros) -> String {
+    format!(
+        "{}{:020}",
+        audit_prefix(generation),
+        u64::MAX.saturating_sub(at.get())
+    )
+}
+
+fn audit_id(generation: Generation, at: UtcMicros) -> String {
+    format!("{:032x}:{}", generation.get(), at.get())
 }
 
 /// A write-once bucket of segments (spec 1 Records 3 and 5).
@@ -308,6 +343,128 @@ impl SegmentStore {
         }
         out.sort_by_key(|p| (p.seq(), p.generation()));
         Ok(out)
+    }
+
+    /// Publishes the end of a completed archive audit under Compliance retention.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the record does not name the segment's generation or storage refuses the write.
+    pub async fn publish_audit_checkpoint(
+        &self,
+        through: Checkpoint,
+        key: SegmentKey,
+        at: UtcMicros,
+    ) -> Result<(), IoError> {
+        let generation = through.position.generation();
+        if key.generation() != generation || key.first() > through.position.seq() {
+            return Err(IoError::invalid(
+                "audit checkpoint does not name its segment",
+            ));
+        }
+        let checkpoint_key = audit_key(generation, at);
+        let keys = self.audit_keys(generation).await?;
+        if keys.first().is_some_and(|latest| *latest <= checkpoint_key) {
+            return Ok(());
+        }
+        let previous =
+            match keys.first() {
+                Some(key) => Some(self.audit_link(key).await?.ok_or_else(|| {
+                    IoError::invalid("the previous archive checkpoint disappeared")
+                })?),
+                None => None,
+            };
+        let audit = AuditObject {
+            version: 1,
+            sequence: through.position.seq(),
+            segment: key.to_string(),
+            hash: through.hash.to_string(),
+            verified_at_micros: at.get(),
+            audit_run: audit_id(generation, at),
+            previous,
+        };
+        let bytes = serde_json::to_vec(&audit).map_err(IoError::storage)?;
+        self.log(Op::BucketPut);
+        Box::pin(self.put_once(&checkpoint_key, &bytes, at)).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn audit_checkpoint(
+        &self,
+        generation: Generation,
+        now: UtcMicros,
+    ) -> Result<Option<(Checkpoint, SegmentKey)>, IoError> {
+        let keys = self.audit_keys(generation).await?;
+        let Some(key) = keys.first() else {
+            return Ok(None);
+        };
+        self.log(Op::BucketGet);
+        let Some((bytes, mode, until)) = Box::pin(self.get_with_retention(key)).await? else {
+            return Ok(None);
+        };
+        let Ok(audit) = serde_json::from_slice::<AuditObject>(&bytes) else {
+            return Ok(None);
+        };
+        let at = UtcMicros::new(audit.verified_at_micros);
+        if audit.version != 1
+            || at > now
+            || audit.sequence == 0
+            || *key != audit_key(generation, at)
+            || audit.audit_run != audit_id(generation, at)
+            || mode != Some(ObjectLockMode::Compliance)
+            || until.is_none_or(|date| {
+                date.secs() < retention_deadline(at, self.retention).unwrap_or(i64::MAX)
+            })
+        {
+            return Ok(None);
+        }
+        match (&audit.previous, keys.get(1)) {
+            (None, None) => {}
+            (Some(link), Some(previous)) if link.key == *previous => {
+                if self.audit_link(previous).await?.as_ref() != Some(link) {
+                    return Ok(None);
+                }
+            }
+            _ => return Ok(None),
+        }
+        let (Ok(segment), Ok(hash)) = (audit.segment.parse::<SegmentKey>(), audit.hash.parse())
+        else {
+            return Ok(None);
+        };
+        if segment.generation() != generation || segment.first() > audit.sequence {
+            return Ok(None);
+        }
+        Ok(Some((
+            Checkpoint::new(Position::new(generation, audit.sequence), hash),
+            segment,
+        )))
+    }
+
+    async fn audit_keys(&self, generation: Generation) -> Result<Vec<String>, IoError> {
+        self.log(Op::BucketList);
+        let prefix = audit_prefix(generation);
+        let page = self
+            .client
+            .list_objects_v2()
+            .bucket(self.bucket.as_ref())
+            .prefix(prefix)
+            .max_keys(2)
+            .send()
+            .await
+            .map_err(IoError::storage)?;
+        Ok(page
+            .contents()
+            .iter()
+            .filter_map(|object| object.key().map(str::to_owned))
+            .collect())
+    }
+
+    async fn audit_link(&self, key: &str) -> Result<Option<AuditLink>, IoError> {
+        self.log(Op::BucketGet);
+        Ok(self.get_key(key).await?.map(|bytes| AuditLink {
+            key: key.to_owned(),
+            sha256: RecordHash::from_bytes(Sha256::digest(bytes).into()).to_string(),
+        }))
     }
 
     async fn put_once(&self, key: &str, bytes: &[u8], last: UtcMicros) -> Result<Put, IoError> {

@@ -674,12 +674,19 @@ impl Writer {
 
     async fn record_walk(&mut self, page: &WalkPage) -> Result<(), WriterError> {
         check(&mut self.db, Threshold::Unit).await?;
-        self.db
+        let noted = self
+            .db
             .note_walk(&WalkMark {
                 through: page.through,
                 breach: page.breach.clone(),
             })
-            .await?;
+            .await;
+        match (noted, &page.breach) {
+            (Err(e), Some(breach)) if e.is_chain_break() => {
+                self.db.latch_archive_breach(breach).await?;
+            }
+            (result, _) => result?,
+        }
         Ok(())
     }
 

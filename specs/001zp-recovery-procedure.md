@@ -542,9 +542,10 @@ and the R9 notice tells users to change a password changed in the hour before `T
 API keys explains suspension and gives each suspended key a Re-enable and a Revoke action.
 
 **R2 bounded.** Run R2 after catch-up and before the keys and sessions step. Reuse the bounded
-start's two-segment probe and page walker (plans 1j and 1zp). `restore verify` takes the journal
-lease, checks the stored `archive_walk` checkpoint against the journal, probes the archive head,
-and compares the segments from the checkpoint through the reconciled head. It refuses a recorded
+start's two-segment probe and page walker (plans 1j and 1zp). `restore verify` takes the journal lease, probes the archive head and checks the latest
+archive audit checkpoint against both the restored journal and its archived segment. It
+compares the segments from that checkpoint through the reconciled head, or starts at genesis
+without a matching checkpoint. It refuses a recorded
 breach or a distance over 350,000 records, so it never walks more than 350,000 segments even at
 one record per segment. The verification has 20 minutes after it takes the lease. Plan 1j P3
 and P4 measured about 48 ms per segment and 7,250 segments per hour on the pilot. At that rate
@@ -557,12 +558,12 @@ reports the actual distance, segments and wall time for the attempt-8-sized hist
 history of at least `10 × 137,148 = 1,371,480` records.
 R7 still handles the WAL gap separately: `350,000 / 86,400 × 60 ≈ 243` records at the pilot rate.
 
-Once R2 passes, reset the walk's progress under stopped PostgreSQL clients, leaving any breach
-latched. Normal startup serves after its two-segment probe and runs the whole DB-to-bucket walk
-in the background. The first breach is written to `archive_walk`, stops the writer and blocks
-further starts. R12 independently reads the archive after reopening. If R2 refuses for age, keep
-the service stopped and investigate the checkpoint before proceeding. This can also happen if a
-second disaster occurs before the restarted full walk has re-verified enough of the archive.
+The restarted exchange runs the whole DB-to-bucket walk in the background from genesis.
+The database stores the first breach and stops further starts. For a distance or time
+refusal, keep the exchange stopped and run `restore audit` before repeating bounded
+verification. Trading can reopen after the trading stop lines pass. Require an independent
+full R12 walk before the two-key rail resume. See runbook R7 for the R2 timing gate and
+R12–R13 for the separate money-movement gate.
 
 **Rig fence of the backup repository.** Each rig host has its own database backup user, and R1
 disables the old host's: the old host's WAL pushes after the fence are refused, checked as no
@@ -612,8 +613,8 @@ from the archive with none missing or different (`P.archive_proofs` in the same 
 
 ## 12. Attempt 10 at full scale
 
-The resumed primary grew to 1,373,749 records. R2 passed in 17.4 s at 1,476,371
-records, checking 22,092 records in 2,109 segments from checkpoint 1,454,279.
+The resumed primary grew to 1,373,749 records. R2 checked 22,092 records in 2,109 segments
+after checkpoint 1,454,279 in 17.4 s.
 See `jq -c 'select(.step == "grow.checkpoint" or .step == "R2.verify_checkpoint")'
 attempt10/evidence/steps.jsonl`. R9 stopped on a transport timeout after Compose
 started the services. The evidence has no R9 response file and no new test order.
@@ -639,7 +640,8 @@ failure and any unexpected authenticated verdict both stop recovery.
 
 R9 then passed after 44.7 s to HTTP readiness. The first new order was accepted
 and archived, all saved acknowledgements matched, and R10 completed.
-The restored background walk compared 85,614 segments in 561.479 s. R12 still
+The restored background walk compared 85,614 segments in 561,479 ms (561.479 s).
+The harness's 61.0 s step measured only the observer's wait. R12 still
 hit its 3,600 s bound. The one-off process had used over an hour of CPU
 (`tail -n 6 sol3-r12-diagnosis.log`). The chain walk rescanned and cloned the
 parsed prefix for each segment when looking for unreadable objects.
@@ -658,15 +660,11 @@ Use `jq -c 'select(.step == "after.background_walk" or .step == "R12.full_walk"
 or .step == "fence.old_stack_restarted")' attempt10/evidence/steps.jsonl`
 and `grep -E '^(segments|records|end|stop):' attempt10/evidence/R12-check-records.txt`.
 
-The baseline R2 took 74.6 s at 137,485 records
-(137,482 checked). The full-scale R2 took 17.4 s
-at 1,476,371 records (10.76 times attempt 8, 22,092 checked).
-The last recorded client watermark was within the recovered cut. Replay matched
-248,623 saved client acknowledgements with 0 missing and
-0 different. Independently matching the surviving primary's
-digest covered 250,091 records, including
-37,519 accepted orders from interrupted growth.
-The client log for that batch did not preserve individual receipts.
+The baseline R2 checked 137,482 records after its checkpoint in 74.6 s. The full-scale R2
+checked 22,092 records after its checkpoint in 17.4 s. The last recorded client watermark was
+within the recovered cut. Replay matched 211,104 independently saved client acknowledgements,
+with zero missing or different. Another 37,519 batch-4 acknowledgements came from the primary
+database and were checked against the archive. Batch 4 had no independently saved receipts.
 
 Sequence 1,483,429 was the first accepted order on the replacement. The
 elapsed time from disaster was 2,842.5 s, including both R9 stops and the

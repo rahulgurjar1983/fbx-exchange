@@ -431,7 +431,7 @@ python3 -I "$root/check/iam_param_reads.py" "$module"
 shellcheck "$aws/pilot-tf.sh" "$aws/pilot-play.sh" "$aws/push-images.sh" "$aws/pilot-iam-check.sh" "$aws/ses-smtp-key.sh" "$aws/pilot-rollout.sh" "$root/check/pilot_deploy.sh" "$root/check/push_images_selftest.sh"
 shellcheck -e SC2034 "$aws/pilot-kratos-admin.sh"
 shellcheck -e SC1091,SC2154 "$aws/pilot-smoke-invite.sh" "$aws/pilot-smoke-cleanup.sh" "$aws/pilot-reset-identity.sh"
-python3 -I "$root/check/recovery/rehearsal_selftest.py" | grep -v '^\[' 
+python3 -I "$root/check/recovery/rehearsal_selftest.py" | grep -v '^\['
 echo "PASS: the rehearsal's stop lines stop on a planted failure at every step, and a failed step never reaches serving"
 shellcheck "$aws/database-backup-metrics.sh" "$root/deploy/database-backup.sh" "$root/deploy/recovery/seal-secrets.sh" "$root/deploy/recovery/unseal-secrets.sh" "$root/deploy/recovery/restore-database.sh" "$root/deploy/recovery/prove-accounts.sh" "$root/check/recovery/rehearse.sh"
 echo "PASS: shellcheck database-backup.sh and the recovery scripts seal-secrets.sh, unseal-secrets.sh, restore-database.sh, prove-accounts.sh and rehearse.sh"

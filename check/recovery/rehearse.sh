@@ -5,9 +5,9 @@ root="$(cd "$(dirname "$0")/../.." && pwd -P)"
 for tool in docker python3 openssl awk; do command -v "$tool" >/dev/null || { echo "$tool is required" >&2; exit 1; }; done
 rc=0
 if [ "$#" -eq 0 ]; then
-  set -- up seed grow
-  if [ -n "${FBX_RIG_GROW_TO:-}" ]; then set -- "$@" grow checkpoint; fi
-  set -- "$@" traffic restore audit fence measure evidence
+  set -- up seed grow checkpoint traffic restore
+  if [ "${FBX_RIG_CORRUPT_PREFIX:-0}" != 1 ]; then set -- "$@" audit fence; fi
+  set -- "$@" measure evidence
 fi
 for phase in "$@"; do
   if [ "$rc" != 0 ] && [ "$phase" != measure ] && [ "$phase" != evidence ]; then

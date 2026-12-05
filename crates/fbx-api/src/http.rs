@@ -2305,8 +2305,8 @@ impl App {
     /// The background archive walk (plan 1j section 4.2).
     ///
     /// Each walk connects a read-only, lease-free reader to `journal_url`, reads the walk's
-    /// recorded mark and asks the service loop for the writer's acknowledged point, then
-    /// compares every segment between them with
+    /// reporting cache and asks the service loop for the writer's acknowledged point, then
+    /// compares every segment from genesis on startup or from this process's last verified point with
     /// `store`, a page of `REPLAY_CHUNK` keys at a time, never the segment in flight, judging
     /// expiry by `clock`; a page on an untrusted reading fails the walk. Only each
     /// page's verdict goes through the service loop, which records it under the lease, so no
@@ -2314,7 +2314,7 @@ impl App {
     /// by `clock`; a walk that fails short of a breach is tried again after
     /// `ARCHIVE_WALK_RETRY`. Each walk ends with `archive walk: <n> checked, <e> expired, done
     /// in <ms> ms` to `report`. It ends, giving why, once the writer has stopped, as it does
-    /// right after a breach is recorded.
+    /// right after a breach is recorded. A complete audit publishes an archive checkpoint.
     pub fn archive_walk<C: Clock + 'static>(
         &self,
         journal_url: String,
@@ -2324,10 +2324,23 @@ impl App {
     ) -> impl Future<Output = String> + Send + 'static {
         let commands = self.state.commands.clone();
         async move {
+            let mut from = None;
+            let mut complete_prefix = true;
             loop {
                 let began = clock.monotonic();
-                let wait = match walk_once(&commands, &journal_url, &store, &clock).await {
-                    Ok((checked, expired)) => {
+                let wait = match walk_once(
+                    &commands,
+                    &journal_url,
+                    &store,
+                    &clock,
+                    from,
+                    complete_prefix,
+                )
+                .await
+                {
+                    Ok((checked, expired, through)) => {
+                        from = through;
+                        complete_prefix &= expired == 0;
                         let took = clock.monotonic().saturating_sub(began).as_millis();
                         report(&format!(
                             "archive walk: {checked} checked, {expired} expired, done in {took} ms"
@@ -2782,7 +2795,9 @@ async fn walk_once<C: Clock>(
     journal_url: &str,
     store: &SegmentStore,
     clock: &C,
-) -> Result<(u64, u64), Walked> {
+    mut from: Option<fbx_journal::Checkpoint>,
+    complete_prefix: bool,
+) -> Result<(u64, u64, Option<fbx_journal::Checkpoint>), Walked> {
     let ended = |_e| Walked::Stopped("the service loop has ended".to_owned());
     let failed = |e: fbx_io::IoError| Walked::Failed(e.to_string());
     let reader = fbx_io::ArchiveReader::connect(journal_url)
@@ -2794,7 +2809,12 @@ async fn walk_once<C: Clock>(
         .await
         .map_err(|_e| Walked::Stopped("the service loop has ended".to_owned()))?;
     let upto = answer.await.map_err(ended)?.map_err(Walked::Stopped)?;
-    let mut from = reader.walk_mark().await.map_err(failed)?.through;
+    let cached = reader
+        .walk_mark()
+        .await
+        .map_err(failed)?
+        .through
+        .map_or(0, |mark| mark.position.seq());
     let (mut checked, mut expired) = (0_u64, 0_u64);
     loop {
         let (now, health) = clock.reading();
@@ -2811,7 +2831,8 @@ async fn walk_once<C: Clock>(
         let breached = page.breach.is_some();
         let done = page.done;
         let through = page.through;
-        if through != from || breached {
+        if (through != from && through.is_some_and(|mark| mark.position.seq() > cached)) || breached
+        {
             let (reply, answer) = oneshot::channel();
             commands
                 .send(Command::NoteWalk { page, reply })
@@ -2819,8 +2840,28 @@ async fn walk_once<C: Clock>(
                 .map_err(|_e| Walked::Stopped("the service loop has ended".to_owned()))?;
             answer.await.map_err(ended)??;
         }
-        if done || breached {
-            return Ok((checked, expired));
+        if done {
+            if through != upto {
+                return Err(Walked::Failed(
+                    "the audit did not reach the acknowledged head".to_owned(),
+                ));
+            }
+            if let Some(mark) = through.filter(|_| complete_prefix && expired == 0) {
+                let (at, health) = clock.reading();
+                if health.is_fault() {
+                    return Err(Walked::Failed(
+                        "the checkpoint time is untrusted".to_owned(),
+                    ));
+                }
+                let key = reader
+                    .segment_ending_at(mark.position)
+                    .await
+                    .map_err(failed)?;
+                Box::pin(store.publish_audit_checkpoint(mark, key, at))
+                    .await
+                    .map_err(failed)?;
+            }
+            return Ok((checked, expired, through));
         }
         from = through;
     }

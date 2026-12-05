@@ -12,7 +12,7 @@ use std::time::Duration;
 use fbx_journal::{Checkpoint, Generation, Position, Segment, SegmentKey, UtcMicros};
 
 use crate::archive::Archiver;
-use crate::db::{JournalDb, WalkMark};
+use crate::db::JournalDb;
 use crate::error::IoError;
 use crate::reader::ArchiveReader;
 use crate::store::SegmentStore;
@@ -39,13 +39,13 @@ pub struct Verification {
     pub segments: u64,
 }
 
-/// Verifies the archived suffix of a stopped, caught-up journal from its durable walk mark.
-/// The full background audit starts separately. The mark's progress stays unchanged here.
+/// Verifies the stopped, caught-up journal from the latest usable archive checkpoint.
+/// Without a matching checkpoint the walk starts at genesis, subject to the same record bound.
 ///
 /// # Errors
 ///
-/// Refuses a missing or mismatched head, an invalid checkpoint, a suffix over `max_records`,
-/// a recorded breach, and database or storage failures. A breach found by the walk is latched.
+/// Refuses an unaligned head, a walk over `max_records`, a recorded breach, and database or
+/// storage failures. A breach found by the walk is latched.
 pub async fn verify(
     db: &mut JournalDb,
     reader: &ArchiveReader,
@@ -53,7 +53,35 @@ pub async fn verify(
     now: UtcMicros,
     max_records: u64,
 ) -> Result<Verification, IoError> {
-    let from = db.walk_mark().await?.through;
+    let head = reconciled_head(db, store, now).await?;
+    let from = keep_lease(db, checkpoint(reader, store, head, now)).await?;
+    walk(db, reader, store, head, now, from, max_records).await
+}
+
+/// Audits a stopped, caught-up journal from genesis and publishes an archive checkpoint.
+///
+/// # Errors
+///
+/// Fails on an unaligned head, a breach, a missing archived segment or a storage or database
+/// failure. A breach found by the walk is latched.
+pub async fn audit(
+    db: &mut JournalDb,
+    reader: &ArchiveReader,
+    store: &SegmentStore,
+    now: UtcMicros,
+) -> Result<Verification, IoError> {
+    let head = reconciled_head(db, store, now).await?;
+    let verified = walk(db, reader, store, head, now, None, u64::MAX).await?;
+    let key = reader.segment_ending_at(head.position).await?;
+    keep_lease(db, store.publish_audit_checkpoint(head, key, now)).await?;
+    Ok(verified)
+}
+
+async fn reconciled_head(
+    db: &mut JournalDb,
+    store: &SegmentStore,
+    now: UtcMicros,
+) -> Result<Checkpoint, IoError> {
     let archiver = Archiver::reconcile(db, store, now).await?;
     let head = archiver
         .acknowledged()
@@ -63,39 +91,85 @@ pub async fn verify(
             "the journal is not level with the archive",
         ));
     }
-    if let Some(mark) = from {
-        let row = db.record_at(mark.position.seq()).await?;
-        if !matches!(row, Some(row) if row.position == mark.position && row.hash()? == mark.hash) {
-            return Err(IoError::chain_break(
-                "the verified checkpoint differs from the journal",
-            ));
+    Ok(head)
+}
+
+async fn checkpoint(
+    reader: &ArchiveReader,
+    store: &SegmentStore,
+    head: Checkpoint,
+    now: UtcMicros,
+) -> Result<Option<Checkpoint>, IoError> {
+    let Some((mark, key)) = store
+        .audit_checkpoint(head.position.generation(), now)
+        .await?
+    else {
+        return Ok(None);
+    };
+    if mark.position.seq() > head.position.seq() {
+        return Ok(None);
+    }
+    let segment = match reader.segment(key.first()).await {
+        Ok(Some(segment)) => segment,
+        Ok(None) => return Ok(None),
+        Err(e) if e.is_chain_break() => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if segment.key() != key
+        || segment.last() != mark.position.seq()
+        || segment.end_hash() != mark.hash
+    {
+        return Ok(None);
+    }
+    match store.get_checked(&segment).await {
+        Ok(held) => Ok(held.map(|()| mark)),
+        Err(e) if e.is_integrity_breach() => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+async fn keep_lease<T>(
+    db: &mut JournalDb,
+    future: impl Future<Output = Result<T, IoError>>,
+) -> Result<T, IoError> {
+    tokio::pin!(future);
+    loop {
+        match tokio::time::timeout(Duration::from_secs(1), &mut future).await {
+            Ok(result) => return result,
+            Err(_elapsed) => db.renew().await?,
         }
     }
+}
+
+async fn walk(
+    db: &mut JournalDb,
+    reader: &ArchiveReader,
+    store: &SegmentStore,
+    head: Checkpoint,
+    now: UtcMicros,
+    from: Option<Checkpoint>,
+    max_records: u64,
+) -> Result<Verification, IoError> {
     let start = from.map_or(0, |mark| mark.position.seq());
     if head.position.seq().saturating_sub(start) > max_records {
         return Err(IoError::chain_break(format!(
-            "the verified checkpoint at {start} is more than the {max_records}-record bound behind the archived head"
+            "the verified checkpoint at {start} is more than the {max_records}-record bound behind the archived head; keep the exchange stopped and run restore audit"
         )));
     }
     let mut through = from;
     let mut segments = 0_u64;
     loop {
-        let page = Archiver::walk_page(reader, store, through, Some(head), now);
-        tokio::pin!(page);
-        let page = loop {
-            match tokio::time::timeout(Duration::from_secs(1), &mut page).await {
-                Ok(page) => break page?,
-                Err(_elapsed) => db.renew().await?,
-            }
-        };
+        let page = keep_lease(
+            db,
+            Archiver::walk_page(reader, store, through, Some(head), now),
+        )
+        .await?;
         if let Some(breach) = page.breach {
             let error = breach.to_error();
-            db.note_walk(&WalkMark {
-                through: from,
-                breach: Some(breach),
-            })
-            .await?;
-            return Err(error);
+            return Err(match db.latch_archive_breach(&breach).await {
+                Ok(()) => error,
+                Err(e) => error.not_recorded(e),
+            });
         }
         segments = segments.saturating_add(page.checked);
         through = page.through;
