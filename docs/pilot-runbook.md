@@ -1073,11 +1073,20 @@ gives `30 × 350,000 × 348.3 / 1,509,742 ≈ 2,422 s` (40.4 min) and
 `90 × 350,000 × 348.3 / 1,509,742 ≈ 7,267 s` (121.1 min), plus approvals. These are
 extrapolations from the rig measurement, and the AWS time remains unmeasured.
 
+**Trading and money reopen at different times, on purpose.** Trading reopens after the
+bounded R2, before the full audit finishes. Deposits and withdrawals do not: they stay
+behind the startup genesis audit and the two-key resume below. So until the full audit ends,
+orders may trade on a ledger whose early history is unverified; no money can leave; a breach
+latches the writer and stops trading.
+
 **R13. Resume both rails with two keys.** Only after R12 passes, have both rail operators
 sign and archive a `rail_resumed` for each of the BTC and USDT rails under spec 1m. Then
 release the corresponding custody holds. The R13 stop line checks the R12 evidence; the
-rig enforces that order in the harness. The rig does not send withdrawals or credit
-mainnet deposits, and the rail command itself does not check the R12 artifact.
+rig enforces that order in the harness. **The exchange itself also refuses a resume** until
+this process has seen its startup genesis audit complete cleanly (plan 1zp section 13): a
+`rail_resumed` sent before that is refused with a plain message and writes nothing, and the
+refusal stays for ever after a latched breach, across restarts. The rig does not send
+withdrawals or credit mainnet deposits.
 
 **R14. The old host.** Never start its stack again. In D2 keep its volume for evidence, the
 unit disabled (`systemctl disable --now fbx-pilot`), and the fence policy in place until the
@@ -1103,6 +1112,12 @@ credential lifetime, S3 Object Lock and cross-region replication. Prove real pgB
 backup and restore to S3, DNS cutover and the status-page notice. Exercise independent
 operator and witness keys and the real custody pause and two-key resume.
 
+The rig's Object Lock is recorded and tested each rehearsal (`object-lock.json` in the
+evidence): the bucket's lock configuration, and whether an overwrite and a delete of an
+existing checkpoint object and of an archive segment are refused. MinIO's answer stands in
+for S3; where MinIO cannot enforce a case it is marked unproven until AWS, and the runbook
+says so per case in that file's `enforced_by_minio` field.
+
 ### Not yet true
 
 - **Region loss (D3) is outside this procedure** (issue #324). A client's success waits only for
@@ -1112,6 +1127,13 @@ operator and witness keys and the real custody pause and two-key resume.
   `restore new-generation` and its two signed approvals are not built.
 - The backup timers, the freshness metric, the sealing and the `fbx-postgres` image are built
   (issues #325 and #326) but not yet applied to the pilot: the operator applies them (below).
+- **Archive checkpoints are not signed, so they are only as trustworthy as the bucket's write
+  role** (plan 1zp section 15). A principal able to add an object to the archive bucket — the
+  exchange host's archive write role — can add a self-consistent forged newer checkpoint that
+  makes the bounded R2 check nothing. Under the writer gate (section 13) and the two-stage
+  reopening that can only reopen trading early; it cannot release money. **Signed checkpoints,
+  written by the separate verifier of spec 1n, are required before any tester's money
+  (Scope T).** Not built here.
 
 ### Operator changes still to apply (not done here)
 

@@ -672,3 +672,139 @@ operator's diagnosis and retries. The uninterrupted rig recovery time remains
 unmeasured at this scale. See `jq -c 'select(.step == "P.archive_proofs" or
 .step == "R9a.first_new_order" or .step == "measure")' attempt10/evidence/steps.jsonl`
 and the recomputation in WITNESS.txt. The final resume controller exited 0.
+
+## 13. Attempt 11's witness and the two-stage reopening it requires (2026-12-05)
+
+The independent witness (`g14-witness11-deepseek.txt`) reproduced attempt 11's numbers and
+failed it on one code gap (its P3): a rail resume was refused only by the harness and the
+runbook, never by the exchange. `crates/fbx-server/src/ledgers.rs:1898` checked only that the
+rail was paused, so a two-operator `rail_resumed` reached the writer while this process had
+never finished its start-up genesis audit, and while the archive might hold a prefix breach
+that the bounded R2 (a suffix walk) cannot see. The runbook admitted it: "the rail command
+itself does not check the R12 artifact" (`docs/pilot-runbook.md:1037`). The same run showed
+trading is **not** gated on the audit either: the first order was accepted 201.96 s after the
+disaster, before the background walk (`archive walk: … done in …`) finished.
+
+Ruling: a **writer-side** refusal closes the money gap.
+
+### 13.1 What the start-up audit reports, and where
+
+`App::archive_walk` (`crates/fbx-api/src/http.rs:2275`) walks from genesis once at start and
+then each UTC hour. `walk_once` (`http.rs:2750`) returns `(checked, expired, through)`; the
+walk is **clean from genesis** exactly when it returns `Ok` with `done == true`,
+`through == upto` (the acknowledged head), and `complete_prefix && expired == 0` at the final
+page (`http.rs:2789-2820`). `complete_prefix` (`http.rs:2285`) starts `true` and is cleared by
+any expired segment in any page, so it carries the whole prefix's verdict in-process. A
+**breach** (`page.breach`) is handed to the writer's `note_walk` (`writer.rs:660`), which
+records it under the lease and stops the writer; `Archiver::reconcile` (`archive.rs:52`) then
+refuses every later start, and the durable row is `archive_walk.breach` (migration V19/V21).
+Today nothing in the process tells a caller "this process completed a clean genesis audit":
+`complete_prefix` and `from` are locals of the walk future. There is also no durable
+"completed cleanly from genesis" bit: `through` alone cannot express it, because a prefix with
+an expired segment still advances `through`.
+
+### 13.2 The design: a writer-side gate, carried like the existing latches
+
+Add a shared **audit latch** (`Arc<AuditLatch>`) of two booleans, created next to `stop` in
+`App::start` (`http.rs:2020`), passed on `Startup` to the writer and to `archive_walk`. The
+walk sets `complete = true` on its first clean-from-genesis completion (13.1); a breach sets
+`latched = true` (and the writer already stops on it). The writer refuses a rail resume when
+`!complete || latched`, in plain words, before it changes anything. This is the shape the
+existing latches already use: `Stop` (`writer.rs:124-178`) for a stopped writer, `cause`
+(`Arc<Mutex<Option<String>>>`, `http.rs:2708`) for the stop reason, and `stamp`
+(`writer.rs:734`) for a value the API hands the writer at start.
+
+**Why the writer, not only the harness.** The witness's P3 is that a resume reaches the
+writer with no audit state. Putting the check in `Writer::rail_flag_transition`
+(`ledgers.rs:1885`) or in the resume entry (`pilot_inventory`, `writer.rs:2179`) makes the
+refusal independent of which client sends the resume.
+
+**Why no new journal record kind and no format change.** A mainnet journal's format is frozen
+before launch (`specs/001c-record-format-2.md:74`). This is a writer-side refusal of a record
+the journal already has (`rail_resumed`, spec 1c section 4); the record is unchanged.
+
+**Why replay cannot re-prove it, and why that is acceptable.** The audit latch is process
+state, not journal state, so a replay (which rebuilds the engine from records only) does not
+carry it, and a restarted process begins again with `complete = false` until its own genesis
+walk finishes. This is correct and cannot strand money: a restart after a recovery must learn
+its prefix is sound before it releases money, and re-walking from genesis is exactly that. A
+`rail_resumed` is a two-operator signed act (spec 1m section 5); the operators sign it because
+they have read the R12 evidence, and the writer's refusal is a second, independent check that
+this process itself sees a clean audit. The record replays (its signatures verify), but the
+resume's *effect* on money is a live-write gate, and replay re-establishes the same latch by
+nothing — the writer starts closed. No acknowledged state is lost: the gate only delays a
+release, never a deposit or a withdrawal cancel.
+
+**Trading is not gated by this latch** (ruling 2, section 14): the writer gate stops only
+`rail_resumed`. Orders keep trading after the bounded R2.
+
+### 13.3 Tests (failing first)
+
+1. A resume before the audit completes is refused, plain words, nothing written.
+2. After a clean audit completes in the process, the same resume is accepted.
+3. A planted prefix breach latches the writer and refuses every start, and the resume stays
+   refused across a restart.
+4. Trading requests (a place, a cancel) are unaffected by the gate at every stage above.
+
+### 13.4 Plan choices where this section meets the code
+
+The brief's rule: where the plan is ambiguous or meets the code differently, choose the reading
+that cannot lose or strand money and record it here.
+
+- **"Money must not move" is narrowed to what leaves or enters as money.** It covers a
+  `rail_resumed` (which releases deposits, withdrawals, sweeps, top-ups and prepares on a rail)
+  and leaves orders alone (section 14). It also covers nothing about a deposit or withdrawal
+  cancel already in flight: refusing a resume never strands a hold, because the rails stay
+  paused and the holds stay put until the audit passes.
+- **"This process has not yet seen its start-up genesis audit complete cleanly" is in-memory,
+  not durable.** A durable "completed cleanly" bit would let a stale completion from a previous
+  process satisfy the gate after a restart, which is exactly the state the witness found
+  unproven; the in-memory latch cannot. A restart therefore starts with the resume refused
+  until its own walk completes. The cost (a resume delayed by one genesis walk per process) is
+  the safe side, and re-walking is what the R12 step asks for anyway.
+- **The latch is armed only by a `test-util`-independent path.** The gate uses the walk result
+  the process actually computed; it never trusts a fixed setting, so a build cannot be started
+  "already audited".
+
+## 14. Accepted design: trading reopens before the full audit; money does not
+
+Ruling on attempt 11: **trading** reopens after the bounded check R2 (`fbx-exchange restore
+verify`, 20 minutes / 350,000 records), before the full genesis audit finishes. **Deposits
+and withdrawals do not**: they wait for the writer gate of section 13, and spec 1m's recovery
+pause keeps both rails paused until the two-key `rail_resumed`.
+
+Worst case until the full audit ends: **orders may trade on a ledger whose early history is
+unverified.** No money can leave. A breach latches the writer and stops trading. This is a
+deliberate, recorded trade-off: the alternative — no trading until genesis is walked — costs
+the RTO by the full walk time (attempt 10: 348.3 s at 1,509,742 records; about 40 minutes at
+30 days and 121 minutes at 90 days of the pilot's planning rate), and the money gate does not
+need it.
+
+## 15. Known limitation: unauthenticated checkpoints (ruling 3)
+
+A checkpoint object in the archive bucket (`audit-checkpoints/<gen>/<u64::MAX−verified_at>`,
+`store.rs:41-51`) is authenticated **only by its hash link to the previous object**
+(`store.rs:421-429`): there is no signature and no key. A principal able to **add** objects to
+the archive bucket can therefore add a self-consistent forged NEWER checkpoint naming the
+journal head (a smaller key sorts first, `store.rs:392-401`), and R2 (`restore::verify`,
+`restore.rs:56-57`) trusts it without checking the prefix, so R2 checks nothing.
+
+- **Who can exploit it:** the exchange host's **archive write role** — the same role that
+  already puts segments. It is not an outside attacker who cannot write the bucket.
+- **What it gains them:** under rulings 1 and 2 it can only **reopen trading early** (a forged
+  checkpoint makes R2 pass so trading starts before the full audit); it **cannot release
+  money**, because a rail resume still needs this process's clean genesis audit (section 13)
+  and two operator signatures.
+- **What is required before any tester's money (Scope T):** **signed checkpoints**, written by
+  the separate verifier of spec 1n, so a checkpoint is bound to a key the host does not hold.
+  That is not built here; it is listed in the runbook's "not yet true" section. The rig test
+  in `crates/fbx-io/tests/bounded_start.rs` records today's behaviour: a self-consistent
+  forged newer checkpoint makes R2 pass, the genesis audit still walks everything, and a rail
+  resume stays refused until that audit completes.
+
+## 16. Rig evidence for Object Lock (ruling 4)
+
+The rehearsal records and proves the bucket's object-lock configuration and tests an overwrite
+and a delete of an existing checkpoint object and of an archive segment. Both results are
+saved in the harness's evidence (`object-lock.json`), and a refusal that MinIO cannot enforce
+is marked unproven until AWS. Ruling: if MinIO in the rig cannot enforce it, say so plainly.
