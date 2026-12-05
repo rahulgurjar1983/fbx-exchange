@@ -2765,16 +2765,30 @@ async fn the_service_passes_a_refusals_reason_on_and_answers_a_bare_refusal_ledg
     let w = world(true).await;
     let mut r = pilot_run(&w).await;
     r.advance(Duration::from_millis(300)).await;
+    let modify = Request::Modify {
+        account: AccountId::new(0xa001),
+        order: OrderId::new(56),
+        price: Price::new(10_300_000),
+        lots: Lots::new(1),
+        expected: Lots::new(1),
+    };
+    assert_eq!(
+        r.handle(modify).await,
+        Err(Refusal::Typed(Reason::Mainnet)),
+        "a refused modify carries its reason"
+    );
+    assert!(!r.service.writer().is_stopped(), "the writer runs");
     let cancel = Request::Cancel {
         account: AccountId::new(0xa001),
         order: OrderId::new(56),
     };
     assert_eq!(
         r.handle(cancel).await,
-        Err(Refusal::Typed(Reason::Mainnet)),
-        "a refused cancel carries its reason"
+        Ok(Reply::Cancelled {
+            order: OrderId::new(56)
+        }),
+        "a mainnet cancel is served"
     );
-    assert!(!r.service.writer().is_stopped(), "the writer runs");
     let ledger = AccountId::new(0xff00_0000_0000_0000_0000_0000_0000_0001);
     assert_eq!(
         r.handle(Request::OpenAccount(ledger)).await,

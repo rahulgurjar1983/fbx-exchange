@@ -15129,20 +15129,32 @@ async fn next_request_served(s: &Server, clock: &Arc<ManualClock>, key: &Key) {
 }
 
 #[tokio::test]
-async fn a_mainnet_cancel_is_answered_mainnet_unavailable_and_the_next_request_is_served() {
+async fn a_mainnet_modify_is_answered_mainnet_unavailable_and_a_cancel_is_served() {
     let p = parts().await;
     let (writer, _) = pilot_writer(&p, pilot_records().len()).await;
     let (s, clock) = pilot_server(p, writer).await;
     let key = s.key(PILOT_A001, Scope::Trade, &[]).await;
     let head = journal_head(&s).await;
-    let (status, answer) =
-        ticking(&clock, s.call(&key, "DELETE", "/v1/orders/56", Value::Null)).await;
+    let (status, answer) = ticking(
+        &clock,
+        s.call(
+            &key,
+            "PATCH",
+            "/v1/orders/56",
+            json!({"price": 10_300_000, "lots": 1, "expected": 1}),
+        ),
+    )
+    .await;
     assert_eq!(
         (status, answer["code"].as_str()),
         (409, Some("mainnet_unavailable")),
         "{answer}"
     );
-    assert_head(&s, head, "a refused cancel writes nothing").await;
+    assert_head(&s, head, "a refused modify writes nothing").await;
+    let (status, answer) =
+        ticking(&clock, s.call(&key, "DELETE", "/v1/orders/56", Value::Null)).await;
+    assert_eq!(status, 200, "a mainnet cancel is served: {answer}");
+    assert_eq!(answer["reply"], "cancelled", "{answer}");
     next_request_served(&s, &clock, &key).await;
 }
 

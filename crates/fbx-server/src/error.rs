@@ -40,7 +40,7 @@ pub enum Reason {
     /// A mainnet withdrawal names an address that is not an active owner wallet of its rail
     /// (spec 1m section 2).
     NotOwnerWallet,
-    /// A mainnet journal takes only account openings and orders from accounts.
+    /// A mainnet journal takes no faucet claim and no modify (plan 1zn section 5).
     Mainnet,
     /// The journal's terms list no asset for the faucet to pay (plan 1zb section 16, slice FA).
     FaucetClosed,
