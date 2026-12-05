@@ -829,8 +829,10 @@ def lost_places(run, page, opened):
 
     page.route("**/v1/balance", fail_balance)
     expect(page.locator("#connection")).to_contain_text("a part of the exchange is not answering")
-    expect(page.get_by_label("Reference", exact=True)).to_contain_text("Out of date")
+    markets_held = []
+    page.route(MARKETS, markets_held.append)
     page.unroute("**/v1/balance")
+    expect(page.get_by_label("Reference", exact=True)).to_contain_text("Out of date")
     held = []
     page.route(HISTORY, held.append)
     lost = []
@@ -855,6 +857,9 @@ def lost_places(run, page, opened):
     sent = bodies(run, "POST", "/v1/orders")
     if len(sent) != before + 2 or sent[-1] != sent[-2]:
         fail(f"the outage did not resend the lost place once with the same order and client id: {sent[before:]}")
+    for route in markets_held:
+        route.continue_()
+    page.unroute(MARKETS)
     for route in held:
         route.continue_()
     page.unroute(HISTORY)
