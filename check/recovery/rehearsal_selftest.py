@@ -1,5 +1,6 @@
 import json
 import os
+import socket
 import sys
 import tempfile
 import threading
@@ -123,5 +124,34 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Standby) as server:
     finally:
         server.shutdown()
         worker.join()
+class StartingAuth(BaseHTTPRequestHandler):
+    requests = 0
+
+    def do_GET(self):
+        type(self).requests += 1
+        if self.path == "/sessions/whoami" and self.headers.get("Cookie") == "session=test":
+            if self.requests == 1:
+                self.connection.shutdown(socket.SHUT_RDWR)
+                return
+            self.send_response(401 if self.requests == 2 else 200)
+        else:
+            self.send_response(400)
+        self.end_headers()
+
+
+with ThreadingHTTPServer(("127.0.0.1", 0), StartingAuth) as server:
+    worker = threading.Thread(target=server.serve_forever)
+    worker.start()
+    try:
+        auth = f"http://127.0.0.1:{server.server_port}"
+        assert r.old_session_status(auth, {"session": "test"}) == 401
+        assert StartingAuth.requests == 2
+        assert r.old_session_status(auth, {"session": "test"}) == 200
+        assert StartingAuth.requests == 3
+        print("PASS R9 retries a transport failure and keeps the first HTTP verdict")
+    finally:
+        server.shutdown()
+        worker.join()
+
 if failures:
     sys.exit(f"{failures} failed")
