@@ -1000,7 +1000,38 @@ impl CustodyEvent {
         launch_hash: crate::RecordHash,
         generation: Generation,
     ) -> Result<Vec<u8>, JournalError> {
+        self.signed_message_of(launch_hash, generation, None)
+    }
+
+    /// The bytes both operators sign for a pilot-rules `deposit_address`: a mainnet signed
+    /// kind's, with the seat's account after the generation, so a signature binds the address to
+    /// its account (plan 1zr section 4, "Both operators sign every seat address").
+    ///
+    /// # Errors
+    ///
+    /// Fails if the record is not a pilot-rules `deposit_address`.
+    pub fn seat_signed_message(
+        &self,
+        launch_hash: crate::RecordHash,
+        generation: Generation,
+        account: AccountId,
+    ) -> Result<Vec<u8>, JournalError> {
+        self.signed_message_of(launch_hash, generation, Some(account))
+    }
+
+    fn signed_message_of(
+        &self,
+        launch_hash: crate::RecordHash,
+        generation: Generation,
+        account: Option<AccountId>,
+    ) -> Result<Vec<u8>, JournalError> {
         let kind = self.kind();
+        if (kind == "deposit_address") != account.is_some() {
+            return Err(JournalError::new(
+                "a seat address, and only a seat address, is signed with its account",
+                kind,
+            ));
+        }
         if ![
             "pilot_account_enrolled",
             "owner_wallet_added",
@@ -1013,6 +1044,7 @@ impl CustodyEvent {
             "house_address",
             "house_adjusted",
             "limits_changed",
+            "deposit_address",
         ]
         .contains(&kind)
         {
@@ -1028,6 +1060,9 @@ impl CustodyEvent {
         self.mainnet_nonce()?;
         let tag = format!("fbx-{}-v1", kind.replace('_', "-"));
         let mut message = format!("{tag}{launch_hash}{:032x}", generation.get()).into_bytes();
+        if let Some(account) = account {
+            message.extend_from_slice(format!("{:032x}", account.get()).as_bytes());
+        }
         message.extend_from_slice(canonical_text(&body)?.as_bytes());
         Ok(message)
     }
@@ -1044,6 +1079,32 @@ impl CustodyEvent {
         generation: Generation,
     ) -> Result<(), JournalError> {
         let message = self.mainnet_signed_message(launch_hash, generation)?;
+        self.verify_signed_by(keys, &message)
+    }
+
+    /// Checks both operators' signatures on a pilot-rules `deposit_address` over
+    /// [`Self::seat_signed_message`].
+    ///
+    /// # Errors
+    ///
+    /// Fails if the record is no pilot-rules seat address, or its signer set, keys or signatures
+    /// are invalid.
+    pub fn verify_seat_operators(
+        &self,
+        keys: &[OperatorKey; 2],
+        launch_hash: crate::RecordHash,
+        generation: Generation,
+        account: AccountId,
+    ) -> Result<(), JournalError> {
+        let message = self.seat_signed_message(launch_hash, generation, account)?;
+        self.verify_signed_by(keys, &message)
+    }
+
+    fn verify_signed_by(
+        &self,
+        keys: &[OperatorKey; 2],
+        message: &[u8],
+    ) -> Result<(), JournalError> {
         let value = self.to_value()?;
         let signatures = value
             .get("operators")
@@ -1075,7 +1136,7 @@ impl CustodyEvent {
             }
             let key = VerifyingKey::from_bytes(operator.as_bytes())
                 .map_err(|e| JournalError::new("invalid operator", e))?;
-            key.verify(&message, &Signature::from_bytes(&signature))
+            key.verify(message, &Signature::from_bytes(&signature))
                 .map_err(|e| JournalError::new("invalid operator signature", e))?;
             given.push(operator);
         }

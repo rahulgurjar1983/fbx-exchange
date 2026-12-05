@@ -313,6 +313,16 @@ fn custody_again(
         {
             book.prepare(tx, event).map(|_| ()).map_err(again)
         }
+        CustodyEvent::Pilot(_)
+            if crate::ledgers::zr_of(event).is_some_and(|zr| zr.kind() == "deposit_address") =>
+        {
+            let account = r.account.ok_or_else(|| {
+                WriterError::replay(r.position, "a deposit_address of no account")
+            })?;
+            book.signed_address(tx, account, event.clone())
+                .map(|_| ())
+                .map_err(again)
+        }
         CustodyEvent::Pilot(_) => book
             .pilot_inventory(tx, event.clone())
             .map(|_| ())

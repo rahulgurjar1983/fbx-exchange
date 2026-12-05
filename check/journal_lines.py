@@ -20,7 +20,8 @@ LINES_FORMAT_2 = TESTS / "record_lines_format2.json"
 LINES_MAINNET = TESTS / "record_lines_mainnet.json"
 LINES_FAUCET = TESTS / "record_lines_faucet.json"
 LINES_PILOT_ETH = TESTS / "record_lines_pilot_eth.json"
-LEGACY_MAINNET_FILE = True
+STAGES = ("S1", "S2", "final")
+MAINNET_FILE_STAGE = "S2"
 VECTORS = TESTS / "seal_commitment.json"
 COMMITMENTS = {v["commitment"] for v in json.loads(VECTORS.read_text())}
 LIMIT = 2**53 - 1
@@ -618,7 +619,8 @@ def rehearsal_rails(rails):
 
 
 class Generation:
-    def __init__(self, fmt, rails, operators, launch_hash=None, faucet=None, pilot_rules=None, legacy=False):
+    def __init__(self, fmt, rails, operators, launch_hash=None, faucet=None, pilot_rules=None, stage="final"):
+        legacy = stage == "S1"
         self.fmt = fmt
         self.faucet = faucet
         self.rails = {r["rail"]: r for r in (rails if isinstance(rails, list) else []) if isinstance(r, dict) and isinstance(r.get("rail"), str)}
@@ -627,6 +629,8 @@ class Generation:
         self.rehearsal = not legacy and pilot_rules is True and rehearsal_rails(rails)
         self.mainnet = self.mainnet_rails or self.rehearsal
         self.zr = self.mainnet and not legacy
+        self.gas = self.zr and stage == "final"
+        self.stage = stage
         self.pilot_rules = pilot_rules
         self.legacy = legacy
         self.launch_hash = launch_hash
@@ -795,6 +799,7 @@ ZR_SCHEMAS = {
     "top_up_requested": {"amount": is_decimal, "client_id": lambda v: is_int(v, 0, LIMIT), "destination": is_address, "rail": is_rail_id, "sweep": ID},
     "attempt_execution_failed": {"attempt": ID, "block": is_block, "gas": is_gas, "id": ID, "network_fee": is_decimal, "occurrence": ID, "txid": HASH},
 }
+GAS_KINDS = {"withdrawal_completed", "withdrawal_paid_twice", "withdrawal_failed", "attempt_resolved"}
 NULL_ACCOUNT = {
     "format_upgrade", "foreign_received", "deposit_quarantined", "limits_changed", "custody_cursor", "reconciliation", "segment_confirmed",
     "pilot_account_enrolled", "owner_wallet_added", "owner_wallet_removed", "owner_wallet_confirmed", "rail_paused", "rail_resumed", "rail_closing", "funding_stop",
@@ -837,6 +842,7 @@ ZR = {
     "bitcoin_gas": "gas is null on a Bitcoin rail, where the network_fee stays the prepared one (plan 1zr check 6)",
     "faucet": "a rehearsal launch carries no faucet (plan 1zr section 3)",
     "spender_gas": "a failure proof's spenders carry gas on an Ethereum rail and no gas on a Bitcoin rail (plan 1zr section 4)",
+    "stage": "a staged mainnet journal holds only the forms its stage has reached (plan 1zr section 9)",
 }
 OPEN = ("requested", "sending", "in_flight")
 
@@ -1513,7 +1519,7 @@ class Replay:
             f["live"] = False
             f["ended_at"] = record["seq"]
         checks["withdrawal_completed names a prepared send or bump with its txid"] = a is not None and a["kind"] in ("send", "bump") and a["txid"] == body["txid"]
-        if gen.zr:
+        if gen.gas:
             self.final_gas(checks, w, body, gen)
         else:
             checks["a completion's network_fee is its attempt's prepared network_fee (section 4, network fees)"] = a is not None and int(body["network_fee"]) == a["network_fee"]
@@ -1539,7 +1545,7 @@ class Replay:
         live = w.live(w.completions, attempt=body["attempt"], occurrence=body["occurrence"])
         failed = [r for r in w.live(w.resolutions, attempt=body["attempt"], occurrence=body["occurrence"]) if r["outcome"] == "not_paid"]
         failed += w.live(w.executions, attempt=body["attempt"], occurrence=body["occurrence"])
-        if gen.zr:
+        if gen.gas:
             checks["withdrawal_reopened names a live completion from completed, a live resolution or a live failed execution (the state machine, plan 1zr check 9)"] = (w.state == "completed" and bool(live)) or bool(failed)
             self.move_rule = ZR["reopen"]
         elif gen.mainnet:
@@ -1569,7 +1575,7 @@ class Replay:
         if others:
             p = others[0]
             completion = {"id": body["id"], "attempt": p["attempt"], "occurrence": max(w.occurrences(p["attempt"])) + 1, "txid": p["txid"], "block": p["block"], "network_fee": str(p["network_fee"])}
-            if gen.zr:
+            if gen.gas:
                 completion["gas"] = p["gas"]
             self.expect = [
                 ("withdrawal_paid_twice_reversed", {"id": body["id"], "attempt": p["attempt"], "occurrence": p["occurrence"]}),
@@ -1590,7 +1596,7 @@ class Replay:
         if gen.mainnet:
             checks["no completion or paid-twice of an attempt a live resolution names (spec 1m section 4)"] = not w.live(w.resolutions, attempt=body["attempt"])
         checks["a paid-twice amount is its withdrawal's"] = int(body["amount"]) == w.amount
-        if gen.zr:
+        if gen.gas:
             self.final_gas(checks, w, body, gen)
         else:
             checks["a paid-twice network_fee is its attempt's prepared network_fee (section 4, network fees)"] = a is not None and int(body["network_fee"]) == a["network_fee"]
@@ -1613,7 +1619,7 @@ class Replay:
             return
         live[0]["live"] = False
         live[0]["ended_at"] = record["seq"]
-        if gen.zr:
+        if gen.gas:
             self.move_rule = ZR["reopen"]
         if not w.house:
             self.move(account, asset_of(w.rail), available=w.amount)
@@ -1666,9 +1672,9 @@ class Replay:
         else:
             checks["withdrawal_failed from sending or in_flight (the state machine)"] = w.state in ("sending", "in_flight")
         spent_ours = set()
-        if gen.zr:
+        if gen.gas:
             checks[ZR["spender_gas"]] = not proof_problems(body["proof"], is_ethereum(w.rail))
-        if gen.zr and is_ethereum(w.rail):
+        if gen.gas and is_ethereum(w.rail):
             if checks[ZR["spender_gas"]]:
                 spent_ours = self.zr_failure(checks, w, body)
         else:
@@ -1716,7 +1722,7 @@ class Replay:
         live[0]["live"] = False
         live[0]["ended_at"] = record["seq"]
         w.state = "in_flight"
-        if gen.zr:
+        if gen.gas:
             self.move_rule = ZR["reopen"]
         if not w.house:
             total = w.amount + w.fee
@@ -1785,12 +1791,12 @@ class Replay:
             a = w.attempts.get(o["attempt"]) if w else None
             if a is None or not (asset_of(w.rail) == asset or fee_coin(w.rail) == asset):
                 outs_ok = False
-            elif gen.zr and is_ethereum(w.rail) and fee_coin(w.rail) == asset:
+            elif gen.gas and is_ethereum(w.rail) and fee_coin(w.rail) == asset:
                 outs_ok = outs_ok and int(o["amount"]) <= a["network_fee"]
             elif a["kind"] == "cancel" and (fee_coin(w.rail) != asset or int(o["amount"]) != a["network_fee"]):
                 outs_ok = False
         checks["every out entry names a prepared attempt on the asset's rails or whose fee coin it is; a cancel's is its network fee, in the fee coin's record"] = outs_ok
-        if gen.zr:
+        if gen.gas:
             houses = [o for o in body["final_unjournaled_out"] if o["id"] in self.withdrawals and self.withdrawals[o["id"]].house]
             checks[ZR["recon"]] = all(fee_coin(self.withdrawals[o["id"]].rail) == asset for o in houses)
             at_cut = lambda e: e["started_at"] <= cut["seq"] and (e["ended_at"] is None or cut["seq"] < e["ended_at"])
@@ -2082,7 +2088,7 @@ class Replay:
         if w.state == "ambiguous":
             self.resolve_ambiguous(checks, record, body, account, w, attempt, a)
             return
-        if gen.zr:
+        if gen.gas:
             checks["an attempt_resolved names an operation on an Ethereum rail (plan 1zr check 8)"] = is_ethereum(w.rail)
             checks[ZR["one_live"]] = not w.booked(attempt)
             self.gas_check(checks, a, body["gas"], int(body["network_fee"]))
@@ -2101,7 +2107,7 @@ class Replay:
         checks["a resolution's occurrence is one past its attempt's last completion, paid-twice or resolution (spec 1m section 4)"] = body["occurrence"] == max(w.occurrences(attempt), default=0) + 1
         if not ok:
             return
-        fee = int(body["network_fee"]) if gen.zr else a["network_fee"]
+        fee = int(body["network_fee"]) if gen.gas else a["network_fee"]
         entry = {"attempt": attempt, "occurrence": body["occurrence"], "live": True, "network_fee": fee, "outcome": body["outcome"], "before": w.state, "touched": w.touched, "started_at": record["seq"], "ended_at": None, "block": body["block"]}
         w.resolutions.append(entry)
         if w.house:
@@ -2132,7 +2138,10 @@ def custody_checks(j, record, gen):
         checks[ZR["test"]] = gen.zr
         if not gen.zr:
             return checks, False
-    if gen.zr and kind in ZR_SCHEMAS:
+        checks[ZR["stage"]] = gen.gas
+        if not gen.gas:
+            return checks, False
+    if gen.zr and kind in ZR_SCHEMAS and (gen.gas or kind not in GAS_KINDS):
         schema = ZR_SCHEMAS[kind]
     else:
         schema = MAINNET_SCHEMAS.get(kind, SCHEMAS[kind]) if gen.mainnet else SCHEMAS[kind]
@@ -2167,8 +2176,10 @@ def custody_checks(j, record, gen):
         asset = "USDT" if kind == "sweep_requested" else "ETH"
         checks[f"{kind}'s account is the {asset} house (plan 1zr section 4)"] = account == ledger_id("01", asset)
         checks[ZR["rail"]] = asset_of(rail) == asset and is_ethereum(rail)
-    elif gen.zr and kind in ATTEMPT_KINDS:
+    elif gen.gas and kind in ATTEMPT_KINDS:
         checks[f"{kind}'s account is a user, or the house of a house operation (plan 1zr section 4)"] = isinstance(account, str) and LEDGERS.get(account, ("01",))[0] == "01"
+    elif gen.zr and kind in ATTEMPT_KINDS and account in LEDGERS:
+        checks[ZR["stage"]] = False
     else:
         checks[f"{kind}'s account is a user, not a ledger"] = isinstance(account, str) and account not in LEDGERS
     if kind in ("house_address", "house_funded"):
@@ -2215,7 +2226,8 @@ def custody_checks(j, record, gen):
             checks["both of the generation's operator keys sign"] = sorted(s["operator"] for s in sigs) == gen.operators
         unsigned = {k: v for k, v in body.items() if k != "operators"}
         if gen.mainnet:
-            message = dict(MAINNET_TAGS, **ZR_TAGS)[kind] + (gen.launch_hash or "").encode() + record["gen"].encode() + canonical(unsigned).encode()
+            seat = account.encode() if kind == "deposit_address" and isinstance(account, str) else b""
+            message = dict(MAINNET_TAGS, **ZR_TAGS)[kind] + (gen.launch_hash or "").encode() + record["gen"].encode() + seat + canonical(unsigned).encode()
         else:
             tag = b"fbx-limits-changed-v1" if kind == "limits_changed" else b"fbx-house-adjusted-v1"
             message = tag + canonical(unsigned).encode()
@@ -2333,9 +2345,10 @@ def balance_checks(record, fmt):
 
 
 class Journal:
-    def __init__(self, name, legacy=False):
+    def __init__(self, name, stage="final"):
         self.name = name
-        self.legacy = legacy
+        self.stage = stage
+        self.legacy = stage == "S1"
         self.hashes = {}
         self.records = {}
         self.orphaned = set()
@@ -2417,7 +2430,7 @@ def journal_checks(j, record, item):
     if kind in ("launch", "format_upgrade", "region_loss_recovery"):
         if kind == "region_loss_recovery":
             parent = j.generations.get(body.get("parent_gen"))
-            gen = Generation(record["fmt"], list(parent.rails.values()) if parent else [], parent.operators if parent else [], parent.launch_hash if parent else None, parent.faucet if parent else None, parent.pilot_rules if parent else None, j.legacy)
+            gen = Generation(record["fmt"], list(parent.rails.values()) if parent else [], parent.operators if parent else [], parent.launch_hash if parent else None, parent.faucet if parent else None, parent.pilot_rules if parent else None, j.stage)
             checks["a recovery keeps its parent's format (record format 2, section 1)"] = parent is not None and parent.fmt == record["fmt"]
             checks["a recovery's parent is on the active chain"] = j.active(body.get("parent_gen"), body.get("parent_seq")) is not None
             for (g, s) in list(j.records):
@@ -2430,7 +2443,7 @@ def journal_checks(j, record, item):
         else:
             if kind == "launch":
                 j.launch_hash = item["hash"]
-            gen = Generation(record["fmt"], body.get("rails"), body.get("operators"), j.launch_hash, body.get("faucet_assets") if faucet_list_ok(body) else None, body.get("pilot_rules") if kind == "launch" else None, j.legacy)
+            gen = Generation(record["fmt"], body.get("rails"), body.get("operators"), j.launch_hash, body.get("faucet_assets") if faucet_list_ok(body) else None, body.get("pilot_rules") if kind == "launch" else None, j.stage)
         checks["a generation starts once"] = record["gen"] not in j.generations
         j.generations.setdefault(record["gen"], gen)
     if gen is None:
@@ -2503,7 +2516,7 @@ def journal_checks(j, record, item):
         checks["the reject names price_range and value_too_large exist only in a version-2 batch (section 9)"] = fmt == 2 and r.version == 2
     if kind == "account_opened":
         checks.update(account_opened_checks(record, fmt))
-    if fmt == 2 and record["account"] in LEDGERS and kind not in LEDGER_KINDS and not (gen.zr and kind in ZR_KINDS | ATTEMPT_KINDS):
+    if fmt == 2 and record["account"] in LEDGERS and kind not in LEDGER_KINDS and not (gen.gas and kind in ZR_KINDS | ATTEMPT_KINDS):
         checks["a record names a ledger id only in a ledger's own kinds and balances (section 3)"] = False
     if kind in NO_BOOK:
         checks["a record about no book has no book field"] = "book" not in body
@@ -2654,7 +2667,7 @@ def snapshot_pilot_checks(journal, state):
     }
 
 
-def run_doc(doc, names, snapshot_states=(), legacy=False):
+def run_doc(doc, names, snapshot_states=(), stage="final"):
     fails = 0
     keys = sorted(ed25519_rfc8032.secret_to_public(bytes.fromhex(s)).hex() for s in doc["operator_secrets"])
     for name, journal in zip(names, doc["journals"]):
@@ -2664,7 +2677,7 @@ def run_doc(doc, names, snapshot_states=(), legacy=False):
         ok = named == keys
         fails += not ok
         print(f"{'PASS' if ok else 'FAIL'} {name}: its operator keys are the file's two test keys")
-        replayed = Journal(name, legacy)
+        replayed = Journal(name, stage)
         fails += run(replayed, journal["lines"])
         for label, state in snapshot_states:
             checks = snapshot_pilot_checks(replayed, state)
@@ -2703,7 +2716,7 @@ def check_mainnet(path):
                 print(f"{'PASS' if valid else 'FAIL'} mainnet snapshot fixture: encoded bytes and digest match")
                 fails += not valid
             fixtures.append((name, state))
-    return fails + run_doc(mainnet, [f"mainnet journal {n}" for n in range(1, 1 + len(mainnet["journals"]))], fixtures, legacy=LEGACY_MAINNET_FILE)
+    return fails + run_doc(mainnet, [f"mainnet journal {n}" for n in range(1, 1 + len(mainnet["journals"]))], fixtures, stage=MAINNET_FILE_STAGE)
 
 
 def check_pilot_eth(path):

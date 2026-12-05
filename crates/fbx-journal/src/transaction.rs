@@ -52,6 +52,12 @@ pub struct EthereumTransaction {
     pub max_priority_fee_per_gas: BigUint,
     /// The gas limit multiplied by the maximum fee per gas.
     pub fee: BigUint,
+    /// The chain id it is signed for (EIP-155).
+    pub chain_id: BigUint,
+    /// The address that signed it: secp256k1 public key recovery over its EIP-1559 signing
+    /// hash, then the last 20 bytes of the key's Keccak-256 (plan 1zr check 5a). `None` when no
+    /// key recovers.
+    pub signer: Option<[u8; 20]>,
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -207,6 +213,52 @@ fn rlp(c: &mut Cursor<'_>) -> Option<(bool, Vec<u8>)> {
 /// Parse a whole canonical EIP-1559 type-2 transaction on Ethereum mainnet.
 #[must_use]
 pub fn ethereum_transaction(raw: &[u8]) -> Option<EthereumTransaction> {
+    ethereum_transaction_on_any_chain(raw).filter(|t| t.chain_id == BigUint::from(1u8))
+}
+
+/// The RLP list head of a payload of `size` bytes.
+fn rlp_list_head(size: usize) -> Vec<u8> {
+    if let Ok(short @ 0..=55) = u8::try_from(size) {
+        return vec![0xc0_u8.saturating_add(short)];
+    }
+    let bytes: Vec<u8> = size
+        .to_be_bytes()
+        .into_iter()
+        .skip_while(|b| *b == 0)
+        .collect();
+    let width = u8::try_from(bytes.len()).unwrap_or(u8::MAX);
+    let mut head = vec![0xf7_u8.saturating_add(width)];
+    head.extend(bytes);
+    head
+}
+
+/// The address whose key signed `digest` with signature (`parity`, `r`, `s`).
+fn recover_signer(digest: [u8; 32], parity: &BigUint, r: &[u8], s: &[u8]) -> Option<[u8; 20]> {
+    use bitcoin::secp256k1::ecdsa::{RecoverableSignature, RecoveryId};
+    use bitcoin::secp256k1::{Message, Secp256k1};
+    let mut compact = [0u8; 64];
+    compact
+        .get_mut(32_usize.checked_sub(r.len())?..32)?
+        .copy_from_slice(r);
+    compact
+        .get_mut(64_usize.checked_sub(s.len())?..)?
+        .copy_from_slice(s);
+    let id = RecoveryId::from_i32(i32::from(u8::try_from(parity).ok()?)).ok()?;
+    let signature = RecoverableSignature::from_compact(&compact, id).ok()?;
+    let key = Secp256k1::verification_only()
+        .recover_ecdsa(&Message::from_digest(digest), &signature)
+        .ok()?;
+    let point = key.serialize_uncompressed();
+    Keccak256::digest(point.get(1..)?)
+        .get(12..)?
+        .try_into()
+        .ok()
+}
+
+/// Parse a whole canonical EIP-1559 type-2 transaction signed for any chain, and recover its
+/// signer (plan 1zr sections 3 and 4, check 5a).
+#[must_use]
+pub fn ethereum_transaction_on_any_chain(raw: &[u8]) -> Option<EthereumTransaction> {
     let mut c = Cursor { raw, pos: 0 };
     if c.take(1)? != [2] {
         return None;
@@ -220,8 +272,10 @@ pub fn ethereum_transaction(raw: &[u8]) -> Option<EthereumTransaction> {
         pos: 0,
     };
     let mut items = Vec::new();
+    let mut ends = Vec::new();
     while fields.pos < payload.len() {
         items.push(rlp(&mut fields)?);
+        ends.push(fields.pos);
     }
     if items.len() != 12 {
         return None;
@@ -250,8 +304,7 @@ pub fn ethereum_transaction(raw: &[u8]) -> Option<EthereumTransaction> {
         b"7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0",
         16,
     )?;
-    if chain != BigUint::from(1u8)
-        || parity > BigUint::from(1u8)
+    if parity > BigUint::from(1u8)
         || r == BigUint::from(0u8)
         || r >= order
         || s == BigUint::from(0u8)
@@ -269,6 +322,12 @@ pub fn ethereum_transaction(raw: &[u8]) -> Option<EthereumTransaction> {
     }
     let to = to_bytes.as_slice().try_into().ok()?;
     let fee = std::ops::Mul::mul(&gas, &cap);
+    let unsigned = payload.get(..*ends.get(8)?)?;
+    let mut signing = vec![2_u8];
+    signing.extend(rlp_list_head(unsigned.len()));
+    signing.extend_from_slice(unsigned);
+    let digest: [u8; 32] = Keccak256::digest(&signing).into();
+    let signer = recover_signer(digest, &parity, &items.get(10)?.1, &items.get(11)?.1);
     Some(EthereumTransaction {
         txid: hex(&Keccak256::digest(raw)),
         nonce,
@@ -279,6 +338,8 @@ pub fn ethereum_transaction(raw: &[u8]) -> Option<EthereumTransaction> {
         max_fee_per_gas: cap,
         max_priority_fee_per_gas: tip,
         fee,
+        chain_id: chain,
+        signer,
     })
 }
 

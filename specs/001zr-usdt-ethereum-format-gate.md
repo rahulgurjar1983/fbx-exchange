@@ -447,6 +447,80 @@ exists and G5 waits for S6.
 - **The database's `record_kind`** gains the three new kinds in the slice whose writer first
   writes one (S3), as 1c's migration did for its kinds.
 
+**S2 build choices (2026-12-05).**
+
+- **A staged mainnet form (owner's ruling, 2026-12-05).** The writer's replay writes every record
+  again and compares it (`replay.rs`, `same`), so once S2's writer writes seat addresses with
+  `index`, `nonce` and `operators`, `record_lines_mainnet.json` must carry them; but S1's old form
+  refused them. So `check/journal_lines.py` replaces `LEGACY_MAINNET_FILE` with
+  `MAINNET_FILE_STAGE`, one of `STAGES = ("S1", "S2", "final")`, and checks the mainnet vectors
+  (its third argument) at that stage; every other journal is checked at `final`. At each stage
+  exactly one form is valid:
+  - `S1`: 1c and 1m only; S2's fields are refused (`has exactly its fields`).
+  - `S2`: S2's fields and checks are required: a seat address's `index`, `nonce` and both
+    operators' signatures, a house address's `index`, the chain id and token from the rail,
+    nonces per sender and above the sender's consumed nonces, and the signer of every Ethereum
+    preparation. The gas form is refused: a completion, paid-twice record or resolution keeps
+    1c's fields and its prepared `network_fee`, a failure's spenders carry no `gas`, and the
+    three new kinds and a house account on an attempt kind are refused by the named check
+    `a staged mainnet journal holds only the forms its stage has reached`.
+  - `final`: every rule of this plan, as `record_lines_pilot_eth.json` is checked today.
+
+  S3 adds kinds the mainnet vectors do not hold and changes none of their lines, so it keeps
+  `S2`; S4 sets `final` and regenerates the file with `gas` in its tests commit. The selftest
+  writes the mainnet journal in each stage's form and requires each stage to take its own form and
+  refuse the forms before and after it, by the named check. The Rust writer takes one form at a
+  time: from S2 it refuses an unsigned or unindexed seat address and an unindexed house address in
+  a pilot-rules journal, and it refuses `gas` until S4 (S1's refusal, unchanged).
+- **The guard against coexistence widens.** `fbx-api`'s test
+  `the_oracles_staged_mainnet_form_and_a_launchable_pilot_journal_never_coexist` (S1's test,
+  renamed) reads `MAINNET_FILE_STAGE` and, at any stage short of `final`, requires the launch path
+  to refuse a mainnet journal's terms and a rehearsal journal's terms alike.
+- **The mainnet vectors' Ethereum house is anvil's account 0.** Sender recovery (check 5a) needs
+  a preparation signed by a known key, so the generator's house address on `ethereum` becomes
+  `0xf39f…2266` and its USDT preparation is signed by that key (RFC 6979, as the pilot-eth
+  vectors). The three snapshot fixtures follow the regenerated file.
+- **Signer recovery uses libsecp256k1, already in the tree.** `fbx-journal` depends on `bitcoin`
+  0.32, whose default feature `secp-recovery` enables `secp256k1`'s `recovery` (Bitcoin Core's
+  C library), measured with
+  `grep -n 'secp-recovery' ~/.cargo/registry/src/*/bitcoin-0.32.102/Cargo.toml`. So no `k256`
+  (section 8's first choice) is added: no new crate, no second secp256k1 implementation, and
+  `cargo deny`'s one-version rule is untouched. The checker keeps its pure-Python SEC 1 recovery,
+  so the two sides are independent implementations, and the vectors' signatures come from the
+  Python side.
+- **The next index needs no new snapshot state.** On an Ethereum network the indices run 1, 2, 3
+  with no gap, one per account, and a binding is never removed, so the next index is one past the
+  number of the network's bound seat addresses. The writer derives it from its bindings, which
+  encoding 4 already restores; S5's `indices` must equal that count.
+- **Seat addresses enter only signed.** In a pilot-rules journal the writer takes a
+  `deposit_address` only with its index and both operators' signatures (tag
+  `fbx-deposit-address-v1`, bound to the launch hash and the generation as every signed mainnet
+  kind), and its nonce joins the shared nonce set. The record's account is outside its body, so
+  the signed bytes carry it: tag, launch hash, generation, then the account's 32 hex digits,
+  then the body without `operators`; a signature made for one seat does not bind an address to
+  another (Codex review round 1). The restore history books a seat address only after the
+  writer's own address checks, so a snapshot cannot restore a binding replay refuses. The
+  unsigned `address` call is refused there; S6 adds the call with signatures.
+- **Per-sender nonces before there is a second sender.** In S2 every Ethereum operation is a
+  withdrawal, whose sender is the house address of its rail, and a network has one house address
+  (`ledgers.rs`, `add_mainnet_house_address`). So reservation by (network, sender) cannot differ
+  from reservation by network in a journal until S3 adds a seat as sender. S2 builds the keyed
+  reservation and the consumed-nonce rule (a `send` above every nonce its sender consumed by a
+  live completion, paid-twice record, resolution or failure spender of ours), and the test
+  `nonces_are_reserved_per_sender_not_per_network` drives the writer's `authorize` with fixture
+  house addresses, as the module's other nonce tests do; the same test drives the consumed-nonce
+  rule.
+- **The rehearsal journal stays refused until its snapshot exists.** The writer's pilot rules now
+  read the chain id from the rail's network and the token from the rail (section 3), for mainnet
+  and rehearsal terms alike, and the tests drive them with ledgers started from the rehearsal
+  vectors' terms. But a rehearsal journal's snapshot has no `pilot` map until S5
+  (`check/snapshot_encoding_4.py` requires it exactly for mainnet rails), and a restore without it
+  would replay differently from the journal; and the Bitcoin `tb` and `bcrt` forms are not built.
+  So the writer still refuses to launch or replay a rehearsal journal, now naming S5.
+- **The house pair before a house operation.** A `sweep_requested` or `top_up_requested` is
+  refused with `a house operation waits for both house records` until both house records of its
+  network are journaled; with both, it is still refused as waiting for S3.
+
 Total 22 agent-days, against the plan's 15 for "the USDT format gate and writer side" (plan,
 Variant M, "What to build"). The difference is the rehearsal journal (section 3, about 3 days in
 S0 to S2), sender recovery (1 day) and the API (S6), which the plan did not price. The manual adapter itself is not here.

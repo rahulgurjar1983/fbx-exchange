@@ -1414,7 +1414,10 @@ impl Writer {
     /// Whether the journal's rails are mainnet rails (spec 1m section 1, "One kind per journal").
     #[must_use]
     pub fn mainnet(&self) -> bool {
-        self.book.ledgers.as_ref().is_some_and(Ledgers::is_mainnet)
+        self.book
+            .ledgers
+            .as_ref()
+            .is_some_and(Ledgers::is_pilot_rules)
     }
 
     /// The rail's flags, the causes of its pause, its first house address and its owner

@@ -45,7 +45,7 @@ async fn mainnet(lines: usize) -> (Book, Tx) {
     let (chain, book) = crate::replay::replay(&records[..lines], &mut Free)
         .await
         .expect("the mainnet fixture replays");
-    assert!(book.ledgers.as_ref().is_some_and(Ledgers::is_mainnet));
+    assert!(book.ledgers.as_ref().is_some_and(Ledgers::is_pilot_rules));
     (book, Tx::new(chain, NOW))
 }
 

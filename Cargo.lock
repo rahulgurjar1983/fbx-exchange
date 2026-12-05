@@ -1233,6 +1233,7 @@ version = "0.1.0"
 dependencies = [
  "aws-sdk-s3",
  "base64 0.22.1",
+ "bitcoin",
  "ciborium",
  "ed25519-dalek",
  "fbx-budget",
@@ -1245,6 +1246,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.1",
+ "sha3",
  "tokio",
  "tokio-postgres",
 ]

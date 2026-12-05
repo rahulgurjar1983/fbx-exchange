@@ -80,6 +80,14 @@ fn pilot_fields_reject_invalid_shapes() {
             {
                 continue;
             }
+            if kind == "house_address" && key == "index" {
+                let mut old = value.clone();
+                old["body"].as_object_mut().expect("body").remove(key);
+                Record::parse_line(&encoded(&old)).expect(
+                    "a house address without index is spec 1m's form: the grammar reads it, the writer refuses it",
+                );
+                continue;
+            }
             let mut bad = value.clone();
             bad["body"].as_object_mut().expect("body").remove(key);
             assert!(

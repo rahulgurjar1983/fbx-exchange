@@ -13,8 +13,8 @@ use fbx_journal::{
 
 use super::{
     Attempt, Authorization, Disposition, Failure, InventoryWallet, Kind, Ledgers, Outcome,
-    RailFlag, Reconciled, Resolution, State, WalletEvent, WalletEventKind, WalletStatus,
-    Withdrawal, units,
+    REHEARSAL_LATER, RailFlag, Reconciled, Resolution, State, WalletEvent, WalletEventKind,
+    WalletStatus, Withdrawal, units,
 };
 use crate::encoding4::build::{amount, asset, block, hex, int, map, pairs, position, signed, text};
 use crate::encoding4::{self, Value, get, list, number, order, pair, signed_value, text_str};
@@ -368,6 +368,9 @@ fn nonzero(m: &BTreeMap<Asset, i128>) -> Value {
 impl Ledgers {
     /// The custody state and the generation's terms in encoding 4's JSON form.
     pub(crate) fn encoding_4(&self) -> Result<Parts, String> {
+        if self.terms.is_rehearsal() {
+            return Err(REHEARSAL_LATER.to_owned());
+        }
         Ok(Parts {
             listed: self.listed,
             rails: self.rails_value()?,
@@ -377,7 +380,11 @@ impl Ledgers {
             markets_next: null_or(self.markets_next(), market)?,
             custody: self.custody_value()?,
             keys: self.key_value(),
-            pilot: self.is_mainnet().then(|| self.pilot_value()).transpose()?,
+            pilot: self
+                .terms
+                .is_mainnet()
+                .then(|| self.pilot_value())
+                .transpose()?,
         })
     }
 
@@ -459,7 +466,7 @@ impl Ledgers {
     }
 
     fn restore_pilot(&mut self, p: &Value) -> Result<(), String> {
-        if !self.is_mainnet() {
+        if !self.terms.is_mainnet() {
             return Ok(());
         }
         for e in list(get(p, "owner_wallets")) {
@@ -791,7 +798,7 @@ impl Ledgers {
     }
 
     pub(super) fn dispositions_value(&self) -> Built {
-        let mainnet = self.is_mainnet();
+        let mainnet = self.terms.is_mainnet();
         Ok(pairs(
             self.dispositions
                 .iter()
@@ -853,7 +860,10 @@ impl Ledgers {
                 .iter()
                 .map(|(id, w)| {
                     let client = client_of.get(id).copied().unwrap_or(0);
-                    Ok((vec![int(*id)], withdrawal(w, client, self.is_mainnet())?))
+                    Ok((
+                        vec![int(*id)],
+                        withdrawal(w, client, self.terms.is_mainnet())?,
+                    ))
                 })
                 .collect::<Result<_, String>>()?,
         );
