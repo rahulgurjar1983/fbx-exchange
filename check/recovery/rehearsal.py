@@ -377,7 +377,7 @@ def phase_grow():
     driver = Driver(stack.base, state["users"], fast=True)
     t = start()
     first = journal_head()
-    driver.start(per_key=4)
+    driver.start(per_key=int(os.environ.get("FBX_RIG_GROW_THREADS_PER_KEY", "40")))
     last_report = now()
     while journal_head() < GROW_TO:
         time.sleep(15)
