@@ -107,6 +107,24 @@ times are microseconds since the epoch, as in encoding 3.
 | `authorizations` | arrays [`withdrawal_id`, `attempt`, map], by id then attempt, with every authorized attempt, including live unprepared attempts and dead attempts. The map has `kind`, `destination` (`address`), `amount`, `inputs_or_nonce`, `fence`, `position`, `live`, in that order. `inputs_or_nonce` is a nonempty array of maps `txid` (32 bytes), `vout` (uint up to 2^32 − 1), sorted by txid then vout and unique, for Bitcoin; for Ethereum it is a uint from 0 to 2^53 − 1. `fence` is a uint from 1 to 2^53 − 1. `live` is bool, false for an ended withdrawal. |
 | `highest_fence` | null before any authorization or preparation, otherwise the highest fence journaled by either kind, a uint from 1 to 2^53 − 1. It can exceed every authorization's fence. |
 | `launch_hash` | 32 bytes, the launch record's hash, retained for mainnet signature verification. |
+| `house_operations` | Plan 1zr. Pairs [`id` (uint, the request's sequence), map], by id. The map has, in order, `kind` (text `sweep` or `top_up`), `client_id`, `rail` (a `USDT` Ethereum rail for a sweep, an `ETH` one for a top-up), `address` (the sweep's source or the top-up's destination), `amount` (positive), `sweep` (the swept operation's id for a top-up, null for a sweep), `state` (as a withdrawal's), then the attempt fields of a mainnet withdrawal: `attempts`, `broadcasts`, `completions`, `paid_twice`, `failures`, `newest_broadcast`, `resolutions`. |
+| `executions` | Plan 1zr. Arrays [`id`, `attempt`, `occurrence`, map], by id, attempt and occurrence, every `attempt_execution_failed` of any operation, live or reopened. The map has `txid`, `block`, `gas`, `network_fee` (equal to its gas used times effective price), `live` (bool) and `state_before` (text `sending` or `in_flight`: the state the failed execution replaced, which a reopening needs). |
+| `indices` | Plan 1zr. Pairs [`network` (text `ethereum`, `ethereum-sepolia` or `ethereum-anvil`), next index (uint 1 to 2^31)], by network: the index the network's next `deposit_address` takes. |
+| `sender_nonces` | Plan 1zr. Arrays [`network`, `address`, nonce (uint up to 2^53 − 1)], by network then address: each sender's highest nonce consumed by a live final record of ours. |
+
+**Plan 1zr's form.** The last four keys come together or not at all. With them, `gas` is appended
+to every `completions` and `paid_twice` entry (a map `effective_price`, `used`, both `amount`,
+`used` at least 21,000 and `effective_price` at least 1, or null on a Bitcoin rail) and to every
+`resolutions` entry (a gas map), in `custody.withdrawals` and in `house_operations` alike; and on an
+Ethereum rail (every house operation, and a withdrawal whose rail's network is `ethereum` or
+`ethereum-*`) each failure proof spender is the map `block`, `gas` (a gas map, or null for a
+spender that is not one of our unbooked attempts), `txid`, in that order. A Bitcoin withdrawal's
+spender keeps `block`, `txid`. Without
+them the map is spec 1m's form above, which the Rust writer encodes until plan 1zr's slice S5; S5
+makes the plan 1zr form the only mainnet and rehearsal form. A rehearsal journal's snapshot carries
+the `pilot` map as a mainnet one does. Fixture: `snapshot_encoding_4_pilot_eth_state.json`, encoded
+to `snapshot_encoding_4_pilot_eth.hex`; `snapshot_encoding_4_selftest.py` checks both bytes and the
+plants that break each rule above.
 
 Mainnet inventory and house addresses use the canonical mainnet address rules of spec 1c section 2;
 Ethereum house entries share one address. Inventory is on user rails, its activation is at least
