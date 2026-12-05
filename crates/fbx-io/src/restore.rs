@@ -7,10 +7,14 @@
 //! so the rows hash exactly as archived and each new segment's bytes must equal the object. It
 //! never deletes a row.
 
-use fbx_journal::{Generation, Position, Segment, SegmentKey};
+use std::time::Duration;
 
-use crate::db::JournalDb;
+use fbx_journal::{Checkpoint, Generation, Position, Segment, SegmentKey, UtcMicros};
+
+use crate::archive::Archiver;
+use crate::db::{JournalDb, WalkMark};
 use crate::error::IoError;
+use crate::reader::ArchiveReader;
 use crate::store::SegmentStore;
 
 /// How a journal database stands against the archive.
@@ -22,6 +26,92 @@ pub struct Comparison {
     pub tail: Option<Position>,
     /// The archived segments of the same generation after the last defined one, in order.
     pub archived_after: Vec<SegmentKey>,
+}
+
+/// The checkpoint and archived head bounding a completed recovery verification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Verification {
+    /// The previous audit's verified checkpoint, or genesis when no audit has run.
+    pub from: Option<Checkpoint>,
+    /// The database tail reconciled with the archive.
+    pub head: Checkpoint,
+    /// The number of segments compared after the checkpoint.
+    pub segments: u64,
+}
+
+/// Verifies the archived suffix of a stopped, caught-up journal from its durable walk mark.
+/// The full background audit starts separately. The mark's progress stays unchanged here.
+///
+/// # Errors
+///
+/// Refuses a missing or mismatched head, an invalid checkpoint, a suffix over `max_records`,
+/// a recorded breach, and database or storage failures. A breach found by the walk is latched.
+pub async fn verify(
+    db: &mut JournalDb,
+    reader: &ArchiveReader,
+    store: &SegmentStore,
+    now: UtcMicros,
+    max_records: u64,
+) -> Result<Verification, IoError> {
+    let from = db.walk_mark().await?.through;
+    let archiver = Archiver::reconcile(db, store, now).await?;
+    let head = archiver
+        .acknowledged()
+        .ok_or_else(|| IoError::chain_break("recovery verification requires an archived head"))?;
+    if db.tail().await? != Some(head) {
+        return Err(IoError::chain_break(
+            "the journal is not level with the archive",
+        ));
+    }
+    if let Some(mark) = from {
+        let row = db.record_at(mark.position.seq()).await?;
+        if !matches!(row, Some(row) if row.position == mark.position && row.hash()? == mark.hash) {
+            return Err(IoError::chain_break(
+                "the verified checkpoint differs from the journal",
+            ));
+        }
+    }
+    let start = from.map_or(0, |mark| mark.position.seq());
+    if head.position.seq().saturating_sub(start) > max_records {
+        return Err(IoError::chain_break(format!(
+            "the verified checkpoint at {start} is more than the {max_records}-record bound behind the archived head"
+        )));
+    }
+    let mut through = from;
+    let mut segments = 0_u64;
+    loop {
+        let page = Archiver::walk_page(reader, store, through, Some(head), now);
+        tokio::pin!(page);
+        let page = loop {
+            match tokio::time::timeout(Duration::from_secs(1), &mut page).await {
+                Ok(page) => break page?,
+                Err(_elapsed) => db.renew().await?,
+            }
+        };
+        if let Some(breach) = page.breach {
+            let error = breach.to_error();
+            db.note_walk(&WalkMark {
+                through: from,
+                breach: Some(breach),
+            })
+            .await?;
+            return Err(error);
+        }
+        segments = segments.saturating_add(page.checked);
+        through = page.through;
+        if page.done {
+            if through != Some(head) {
+                return Err(IoError::chain_break(
+                    "the recovery walk did not reach the archived head",
+                ));
+            }
+            return Ok(Verification {
+                from,
+                head,
+                segments,
+            });
+        }
+    }
 }
 
 /// Compares the database with the archive.

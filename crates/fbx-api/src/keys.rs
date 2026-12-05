@@ -773,8 +773,8 @@ impl Keys {
     /// already `suspended` becomes `suspended` for it, so it authenticates again only once its
     /// owner, signed in with password and second factor, confirms it ([`Keys::confirm`]). The key
     /// store is restored from a backup that may miss the last changes, a revocation among them, so
-    /// no key that existed at the backup is trusted. Returns the keys suspended; a revoked key
-    /// stays revoked.
+    /// no key that existed at the backup is trusted. An unfinished creation stays unfinished
+    /// until replay confirms it, then becomes suspended. Returns the live keys suspended.
     ///
     /// # Errors
     ///
@@ -789,6 +789,11 @@ impl Keys {
                 &[&generation.to_be_bytes().as_slice()],
             )
             .await?;
+        tx.execute(
+            "UPDATE api_key SET suspended_for = $1 WHERE state = 'creating'",
+            &[&generation.to_be_bytes().as_slice()],
+        )
+        .await?;
         self.finish(tx).await?;
         Ok(n)
     }

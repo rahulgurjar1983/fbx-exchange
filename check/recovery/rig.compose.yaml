@@ -27,6 +27,7 @@ services:
       FBX_RATE: ${FBX_RIG_RATE:-20}
       FBX_PEER_RATE: ${FBX_RIG_PEER_RATE:-100}
       FBX_KEY_MANAGEMENT_BURST: ${FBX_RIG_KEY_BURST:-5}
+      FBX_KEY_MANAGEMENT_PER_MINUTE: ${FBX_RIG_KEY_BURST:-5}
     env_file:
       - ${FBX_RIG_HOST_S3:?FBX_RIG_HOST_S3 must name this host's records credentials}
     depends_on: !override
