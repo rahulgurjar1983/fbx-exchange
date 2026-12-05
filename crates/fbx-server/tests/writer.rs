@@ -10775,11 +10775,7 @@ async fn mainnet_writer_with(
     );
     for (account, body) in additional {
         let record = chain
-            .append(
-                UtcMicros::new(PILOT_NOW),
-                *account,
-                body.clone(),
-            )
+            .append(UtcMicros::new(PILOT_NOW), *account, body.clone())
             .expect("an additional mainnet fixture record");
         db.append(&[record]).await.expect("an additional record");
     }
