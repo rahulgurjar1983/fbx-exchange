@@ -403,7 +403,7 @@ async fn mainnet(lines: usize) -> (Book, Tx) {
         .await
         .expect("the mainnet fixture replays");
     assert!(
-        book.ledgers.as_ref().is_some_and(Ledgers::is_mainnet),
+        book.ledgers.as_ref().is_some_and(Ledgers::is_pilot_rules),
         "a mainnet book"
     );
     (book, Tx::new(chain, PILOT_NOW))
