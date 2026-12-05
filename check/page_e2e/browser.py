@@ -807,6 +807,37 @@ def lost_places(run, page, opened):
     expect(open_rows(page, "93000.00")).to_have_count(1)
     passed("a write answered with a redirect, even to its own origin, is not followed; it is outcome unknown, and its retry places it")
 
+    failed = {"balance": False}
+
+    def fail_balance(route):
+        if failed["balance"]:
+            route.continue_()
+            return
+        failed["balance"] = True
+        route.abort()
+
+    page.route("**/v1/balance", fail_balance)
+    expect(page.locator("#connection")).to_contain_text("a part of the exchange is not answering")
+    page.unroute("**/v1/balance")
+    held = []
+    page.route(HISTORY, held.append)
+    lost = []
+
+    def lose_first(route):
+        if route.request.method != "POST" or lost:
+            route.continue_()
+            return
+        answer = route.fetch()
+        lost.append(answer.json())
+        route.abort()
+
+    page.route("**/v1/orders", lose_first)
+    before = len(bodies(run, "POST", "/v1/orders"))
+    place(page, "buy", "92000.00", "0.0001")
+    expect(status_line(page)).to_contain_text("outcome unknown")
+    expect(status_line(page)).to_contain_text("by itself")
+    expect(page.get_by_role("button", name="Retry")).to_be_visible()
+
 
 def recovery_and_throttling(run, page, opened):
     state = {"off_chain": 1, "throttle": 0, "handled": [], "answered": None}
