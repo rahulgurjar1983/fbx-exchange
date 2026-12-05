@@ -1196,14 +1196,29 @@ def phase_audit():
                     f"the background walk did not cleanly reach the restored head: {line}")
         return {"line": line, "verified_through": int(mark.stdout.strip())}
 
+    restore_steps([("after.background_walk", background_walk)])
+    phase_full_walk()
+
+
+def phase_full_walk():
+    env = restored_env()
+    kept = load()["h_archive"]
+
     def full_walk():
-        walk = compose(RESTORED, env, "run", "--rm", "--no-deps", "-T", "exchange", "check-records", check=False, timeout=3600)
+        name = f"{RESTORED}-r12"
+        try:
+            walk = compose(RESTORED, env, "run", "--name", name, "--rm", "--no-deps", "-T", "exchange",
+                           "check-records", check=False, timeout=3600)
+        except RuntimeError:
+            removed = run(["docker", "rm", "-f", name], check=False, timeout=10)
+            say(f"remove the independent walk container: exit {removed.returncode}")
+            raise
         (RIG / "evidence" / "R12-check-records.txt").write_text(walk.stdout + walk.stderr)
         walked = verify_full_walk(walk.returncode, walk.stdout)
         stop_unless(int(walked.split(":")[1]) >= int(kept.split(":")[1]), f"the full walk ends at {walked}, before the restored head {kept}")
         return {"full_walk_end": walked, "restored_head": kept}
 
-    restore_steps([("after.background_walk", background_walk), ("R12.full_walk", full_walk)])
+    restore_steps([("R12.full_walk", full_walk)])
 
 
 def timestamped_logs(project, env, service):
