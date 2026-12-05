@@ -18873,12 +18873,6 @@ async fn next_walk(rx: &mut tokio::sync::mpsc::UnboundedReceiver<String>) -> u64
     checked.unwrap_or_else(|| panic!("not a walk line: {line}"))
 }
 
-fn until_midnight(now: UtcMicros) -> Duration {
-    let day = u64::try_from(fbx_budget::ARCHIVE_WALK_EVERY.as_micros()).expect("a day");
-    let next = (now.get() / day + 1) * day;
-    Duration::from_micros(next - now.get())
-}
-
 #[tokio::test]
 async fn the_archive_walk_records_a_breach_and_the_writer_stops_trading() {
     let p = parts().await;
@@ -19008,10 +19002,12 @@ async fn a_walk_page_the_writer_cannot_record_is_retried_and_trading_goes_on() {
 }
 
 #[tokio::test]
-async fn the_archive_walk_runs_at_start_and_again_at_midnight_utc_on_the_service_clock() {
+async fn the_archive_walk_runs_at_start_and_on_the_next_utc_hour() {
+    const DAY: u64 = 86_400_000_000;
+    const HOUR: u64 = 3_600_000_000;
     let p = parts().await;
     let writer = seeded(&p, 5).await;
-    let start = now_micros();
+    let start = UtcMicros::new((now_micros().get() / DAY + 1) * DAY + HOUR);
     let clock = Arc::new(ManualClock::new(start, HEALTHY));
     let s = Box::pin(serve_writer(p, Arc::clone(&clock), config(), writer)).await;
     let (report, mut lines) = walk_lines();
@@ -19026,16 +19022,11 @@ async fn the_archive_walk_runs_at_start_and_again_at_midnight_utc_on_the_service
         first >= 5,
         "the start's walk compares every seeded segment: {first}"
     );
-    let to_midnight = until_midnight(start);
-    clock.advance(
-        to_midnight
-            .checked_sub(Duration::from_millis(1))
-            .expect("a millisecond before midnight"),
-    );
+    clock.advance(Duration::from_micros(HOUR - 1_000));
     let early = tokio::time::timeout(Duration::from_millis(500), lines.recv()).await;
     assert!(
         early.is_err(),
-        "no walk before 00:00 UTC on the service clock: {early:?}"
+        "no walk before 02:00 UTC on the service clock: {early:?}"
     );
     let reader = ArchiveReader::connect(&s.parts.journal_url)
         .await
@@ -19062,7 +19053,7 @@ async fn the_archive_walk_runs_at_start_and_again_at_midnight_utc_on_the_service
     assert_eq!(
         first + second,
         u64::try_from(walked).expect("a count"),
-        "the midnight walk starts where the first ended: {first} then {second}"
+        "the hourly walk starts where the first ended: {first} then {second}"
     );
 }
 
