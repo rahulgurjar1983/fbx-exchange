@@ -141,8 +141,9 @@ active.
   never credited:** in a mainnet journal the writer and replay refuse `suspense_credited` for an
   `unknown_origin` entry, forever, whatever the inventory later holds. Of the other suspense
   reasons, only `over_limit` from an inventory origin is credited, once there is room (spec 1c),
-  and `rail_stopped` from an inventory origin, once its rail is open again (spec 1c's mainnet
-  amendment; on a closing rail it waits for the hand return);
+  and `rail_stopped` from an inventory origin, once its rail is not paused or closing and deposits
+  are resumed, to its original bound seat under plan 1zt's finality, binding and cap checks;
+  any suspense arrival with a bound seat can be credited only to that seat (plan 1zt, issue #334);
   `below_minimum`, `unassigned` and `wrong_asset` stay in suspense for spec 3e like
   `unknown_origin`.
 - **The snapshot.** Encoding 4 gains `owner_wallets` (with each entry's state and `active_at`),
@@ -248,7 +249,7 @@ strictest flag that is set: paused, then closing, then funding stop; with none s
 | --- | --- | --- | --- | --- |
 | Open | launch | nothing | everything | - |
 | Funding stop | `funding_stop` on, by the service: holdings over the target or unpriced | address display | everything else | `funding_stop` off, by the service: holdings under US$90 (US$450 in phase 2) and priced |
-| Closing | `rail_closing`, both operators | address display; credits except Rahul's own over-limit suspense | withdrawals, sweeps, top-ups, chain watching | never (the pilot ends) |
+| Closing | `rail_closing`, both operators, only after the deposits stop is off and held arrivals on the rail have been admitted (plan 1zt) | address display; credits except Rahul's own over-limit suspense | withdrawals, sweeps, top-ups, chain watching | never (the pilot ends) |
 | Paused | `rail_paused`: the service on any cause below, or one operator by hand | credits, address display, new prepares, sweeps, top-ups, bumps, first broadcasts | chain watching, removals, the status of attempts in flight, rebroadcasting an attempt already broadcast (the same bytes), and safety cancels (below) | `rail_resumed`, both operators, once the cause is clear |
 
 - **Safety cancels during a pause.** A cancel after a removal (section 2) may be prepared and
@@ -284,7 +285,7 @@ strictest flag that is set: paused, then closing, then funding stop; with none s
 | A hosted provider lies, lags or fails | Both must agree at a fresh finalized cut; fail closed | Both wrong in the same way |
 | Wrong chain or token | Chain id, contract, code hash pinned and checked every minute | None known |
 | Tether pauses, blacklists, charges a fee or deprecates | Checked every minute; a failed send is booked as failed | Funds frozen by Tether; accepted |
-| An operator key is lost or stolen | Both keys sign every inventory, pause, limit and adjustment change | Both are Rahul's: key separation, not two-person approval. A lost key means a new journal |
+| An operator key is lost or stolen | Both keys sign inventory, limit and adjustment changes and resumes; one operator key can pause a rail or stop a plan 1zt switch | Both are Rahul's: key separation, not two-person approval. A lost key means a new journal |
 | A withdrawal to a stranger | The inventory, checked by the writer and replay at the request and at preparation | A broken-into host can sign anything; an attempt prepared just before a removal |
 | An odd USDT receipt | Status 1 with odd evidence is uncertain: paused, held, resolved by both operators | None, if the operators judge it right |
 | Money from a stranger | Credited only from Rahul's wallets; others to `unknown_origin` | It sits in suspense until spec 3e |
@@ -318,7 +319,9 @@ strictest flag that is set: paused, then closing, then funding stop; with none s
 
 ## 9. Closing the pilot
 
-1. Both operators sign `rail_closing` on each rail: no new addresses, no new credits except
+1. Resume any deposits stop with both keys and admit all held arrivals first (plan 1zt);
+   `rail_closing` is refused while the stop is active or held arrivals remain on that rail.
+   Both operators then sign `rail_closing` on each rail: no new addresses, no new credits except
    Rahul's own over-limit suspense; withdrawals, sweeps and top-ups go on. While any rail is
    closing, the writer refuses new orders in a mainnet journal.
 2. Each seat cancels all its orders (cancel-all); a sealed batch ends at its outcome as usual, and
