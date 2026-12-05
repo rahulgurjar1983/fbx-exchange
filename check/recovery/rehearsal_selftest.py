@@ -104,6 +104,12 @@ generation = "01" * 16
 key = r.STEPS.parent / "test-key.json"
 key.write_text(json.dumps({"account": "02" * 16, "id": "03" * 16, "scope": "trade", "secret": "04" * 32}))
 key.chmod(0o600)
+extra_orders = r.growth_order_ids({"orders": [{"id": 5}, {"id": 7}, {"id": 9}]}, [{"order": 5}, {"order": 9}])
+if extra_orders != [7]:
+    failures += 1
+    print(f"FAIL growth cleanup: expected to cancel only order 7, got {extra_orders}")
+else:
+    print("PASS growth cleanup: seeded resting orders survive")
 with ThreadingHTTPServer(("127.0.0.1", 0), Standby) as server:
     worker = threading.Thread(target=server.serve_forever)
     worker.start()
