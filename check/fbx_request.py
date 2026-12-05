@@ -44,12 +44,13 @@ def call(base, method, target, body=b"", headers=None):
         return e.code, json.loads(e.read() or b"null")
 
 
-def signed(base, key_file, method, target, body=b""):
+def signed(base, key_file, method, target, body=b"", *, generation=None):
     key_id, secret = read_key(key_file)
-    status, markets = call(base, "GET", "/v1/markets")
-    if status != 200:
-        sys.exit(f"fbx_request: /v1/markets answered {status}: {markets}")
-    generation = markets["generation"]
+    if generation is None:
+        status, markets = call(base, "GET", "/v1/markets")
+        if status != 200:
+            sys.exit(f"fbx_request: /v1/markets answered {status}: {markets}")
+        generation = markets["generation"]
     now_us = time.time_ns() // 1000
     timestamp = now_us // 1000
     signature = sign(secret, generation, timestamp, now_us, method, target, body)

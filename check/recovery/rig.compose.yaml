@@ -14,7 +14,7 @@ services:
     networks:
       default: {}
       identity-store: {}
-      s3: {}
+      backup: {}
   install:
     depends_on: !override
       databases: { condition: service_completed_successfully }
@@ -44,3 +44,6 @@ networks:
   s3:
     external: true
     name: ${FBX_RIG_NETWORK:?FBX_RIG_NETWORK must name the rig's shared S3 network}
+  backup:
+    external: true
+    name: ${FBX_RIG_BACKUP_NETWORK:?FBX_RIG_BACKUP_NETWORK must name the rig's backup network}

@@ -22,12 +22,17 @@ services:
     networks:
       s3:
         aliases: [dbbackup]
+      backup:
+        aliases: [dbbackup]
     restart: unless-stopped
 
 networks:
   s3:
     external: true
     name: ${FBX_RIG_NETWORK:?FBX_RIG_NETWORK must name the rig's shared S3 network}
+  backup:
+    external: true
+    name: ${FBX_RIG_BACKUP_NETWORK:?FBX_RIG_BACKUP_NETWORK must name the rig's backup network}
 
 volumes:
   dbbackup:

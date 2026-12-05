@@ -29,6 +29,7 @@ TAG = os.environ.get("FBX_RIG_NAME", "g14")
 if not re.fullmatch(r"[a-z0-9]{1,24}", TAG):
     sys.exit("FBX_RIG_NAME must be 1 to 24 lowercase letters or digits")
 NETWORK = os.environ.get("FBX_RIG_NETWORK", f"{TAG}-rig-s3")
+BACKUP_NETWORK = f"{NETWORK}-backup"
 PRIMARY, RESTORED, S3 = f"{TAG}p", f"{TAG}r", f"{TAG}s3"
 OLD_DISK = f"{TAG}-old-host-postgres"
 USERS = int(os.environ.get("FBX_RIG_USERS", "6"))
@@ -116,7 +117,7 @@ def stack_env(secrets_dir, invites_dir, host="primary"):
         "FBX_RETENTION_DAYS": "1", "FBX_ARCHIVE_EXPIRY_DAYS": "2", "FBX_SEAL_INTERVAL_MS": "500",
         "FBX_UID": str(os.getuid()), "FBX_GID": str(os.getgid()), "FBX_PORT": "", "FBX_MAIL_PORT": "",
         "FBX_TAG": TAG, "FBX_SMOKE_CHRONYC": str(ROOT / "check" / "fixtures" / "trusted-chronyc"),
-        "FBX_RIG_NETWORK": NETWORK, "FBX_RIG_DIR": str(RIG),
+        "FBX_RIG_NETWORK": NETWORK, "FBX_RIG_BACKUP_NETWORK": BACKUP_NETWORK, "FBX_RIG_DIR": str(RIG),
         "FBX_DATABASE_BACKUP_BUCKET": BACKUP_BUCKET, "FBX_DATABASE_BACKUP_REGION": "us-west-2",
         "FBX_DATABASE_BACKUP_ENDPOINT": "dbbackup",
         "FBX_RIG_S3_USER": HOST_USERS[host], "FBX_RIG_HOST_S3": str(RIG / "hosts" / host / "s3.env"),
@@ -235,6 +236,7 @@ def phase_up():
                                               "pgbackrest version; age --version"]).stdout.strip())
     t = start()
     run(["docker", "network", "create", NETWORK], check=False)
+    run(["docker", "network", "create", BACKUP_NETWORK])
     s3env = stack_env(RIG / "s3" / "secrets", RIG / "primary" / "invites")
     s3_compose(s3env, "up", "-d", "--wait", "minio", "dbbackup")
     s3_compose(s3env, "run", "--rm", "storage")
@@ -1127,11 +1129,12 @@ def phase_fence():
     generations = lambda: sorted(w.rstrip("/") for w in records_mc(fence_env["old credentials"], "ls", "r/fbx-journal").stdout.split()
                                  if re.fullmatch(r"[0-9a-f]{32}/", w))
     before = generations()
-    head_seq = int(state["h_archive"].split(":")[1])
+    generation, head, _ = state["h_archive"].split(":")
+    head_seq = int(head)
     results, logs = {}, []
     backup_refusal = None
     u0_key = state["users"][0]["keys"][0]
-    for mode, data, creds, refusal in (("A", "old data", "old credentials", r"(?i)access denied|accessdenied|invalidaccesskeyid|does not exist in our records|signaturedoesnotmatch|forbidden"),
+    for mode, data, creds, refusal in (("A", "old data", "old credentials", r"(?i)access denied|accessdenied|invalidaccesskeyid|does not exist in our records|signaturedoesnotmatch|forbidden|account is disabled"),
                                        ("B", "old data", "valid credentials", r"behind the archive"),
                                        ("C", "empty volumes", "valid credentials", r"has archived nothing")):
         env = fence_env[creds]
@@ -1151,8 +1154,8 @@ def phase_fence():
             time.sleep(5)
         try:
             base = f"http://127.0.0.1:{published(PRIMARY, env, 'exchange', 8081)}"
-            order_status, order_answer = fbx_request.signed(base, u0_key, "POST", "/v1/orders",
-                                                            json.dumps({"client_id": 888_000_000 + ord(mode), "side": "buy", "price": state["resting_base"] - 9000, "lots": 1, "tif": "gtc"}).encode())
+            order_body = json.dumps({"client_id": 888_000_000 + ord(mode), "side": "buy", "price": state["resting_base"] - 9000, "lots": 1, "tif": "gtc"}).encode()
+            order_status, order_answer = fbx_request.signed(base, u0_key, "POST", "/v1/orders", order_body, generation=generation)
         except Exception as e:
             order_status, order_answer = 0, f"not listening: {e}"
         time.sleep(10)
@@ -1241,7 +1244,7 @@ def phase_clean():
         subprocess.run(["docker", "compose", "-p", project, *files(), "down", "-v", "--remove-orphans"], env=env, capture_output=True, timeout=600)
     subprocess.run(["docker", "compose", "-p", S3, "-f", str(DEPLOY / "compose.yaml"), "-f", str(HERE / "s3.compose.yaml"), "down", "-v"],
                    env=env, capture_output=True, timeout=600)
-    subprocess.run(["docker", "network", "rm", NETWORK], capture_output=True)
+    subprocess.run(["docker", "network", "rm", NETWORK, BACKUP_NETWORK], capture_output=True)
     subprocess.run(["docker", "volume", "rm", OLD_DISK], capture_output=True)
 
 
