@@ -636,3 +636,15 @@ markets in the recovered generation and a 401 from the anonymous session
 endpoint within the existing 2,400 s stack startup budget, including Compose.
 Then check the old session under its original 30 s request budget. A readiness
 failure and any unexpected authenticated verdict both stop recovery.
+
+R9 then passed after 44.7 s to HTTP readiness. The first new order was accepted
+and archived, all saved acknowledgements matched, and R10 completed.
+The restored background walk compared 85,614 segments in 561.479 s. R12 still
+hit its 3,600 s bound. The one-off process had used over an hour of CPU
+(`tail -n 6 sol3-r12-diagnosis.log`). The chain walk rescanned and cloned the
+parsed prefix for each segment when looking for unreadable objects.
+At 85,614 segments that is about `85,614 × 85,615 / 2 ≈ 3.66 billion` prefix
+lookups. Record the first unreadable key by generation during the existing
+overlap pass and consult that index at each boundary. Keep the first
+unreadable-key, overlap and branch verdicts and the 3,600 s command limit.
+Remove the independent walk's one-off container if the command times out.
