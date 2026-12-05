@@ -852,6 +852,26 @@ def restore_steps(steps):
         record(name, t, 0, **extra)
 
 
+def recovery_read(label, request):
+    deadline = time.monotonic() + 30
+    while (remaining := deadline - time.monotonic()) > 0:
+        try:
+            return request(min(2, remaining))
+        except (OSError, http.client.HTTPException):
+            time.sleep(min(0.25, max(0, deadline - time.monotonic())))
+    raise StopLine(f"R9: {label} did not answer within 30 seconds")
+
+
+def old_session_status(auth, cookies):
+    session = pil.k.Client(auth)
+    for name, value in cookies.items():
+        session.jar.set_cookie(http.cookiejar.Cookie(
+            version=0, name=name, value=value, port=None, port_specified=False, domain="127.0.0.1",
+            domain_specified=False, domain_initial_dot=False, path="/", path_specified=True,
+            secure=False, expires=None, discard=False, comment=None, comment_url=None, rest={}))
+    return recovery_read("old session", lambda timeout: session.call("GET", "/sessions/whoami", timeout=timeout)[0])
+
+
 def phase_restore():
     state = load()
     env = restored_env()
@@ -957,6 +977,15 @@ def phase_restore():
         stop_unless(not wrong, f"R8: accounts whose owner is not the one recorded before the disaster: {wrong}")
         return {"accounts": len(owners), "lost_owners": re.findall(r"^lost-owner (\S+) ", proof.stdout, re.M), "tail": proof.stdout.strip()[-300:]}
 
+    restore_steps([("R1.fence", r1), ("R3.new_stack", r3), ("R4.unseal", r4), ("R5.restore_database", r5),
+                   ("R6.postgres", r6), ("R7.catch_up", r7), ("R2.verify_checkpoint", r2), ("R7b.keys_and_sessions", r7b),
+                   ("R8.prove", r8)])
+    restore_serving(state, env)
+
+
+def restore_serving(state, env):
+    ctx = {"cut": state["database_cut"], "h_archive": state["h_archive"]}
+
     def r9a():
         stack = ctx["stack"]
         body = json.dumps({"client_id": 777_000_001, "side": "buy", "price": state["resting_base"] - 5000, "lots": 1, "tif": "gtc"}).encode()
@@ -973,16 +1002,14 @@ def phase_restore():
         served = ctx["served"] = {}
         late = state["late"]
         users = {u["label"]: u for u in state["users"]}
-        cookies = state["pre_disaster_session"]["cookies"]
-        old_session = pil.k.Client(stack.auth)
-        for name, value in cookies.items():
-            old_session.jar.set_cookie(http.cookiejar.Cookie(0, name, value, None, False, "127.0.0.1", False, False, "/", True, False, None, False, None, None, {}))
-        raw["a session from before the disaster"] = old_session.call("GET", "/sessions/whoami")[0]
+        raw["a session from before the disaster"] = old_session_status(stack.auth, state["pre_disaster_session"]["cookies"])
         expected = {"a session from before the disaster": 401}
         all_keys = [key for user in state["users"] for key in user["keys"] + state.get("growth_keys", {}).get(user["label"], [])]
+        generation, _, _ = ctx["h_archive"].split(":")
         for key in all_keys:
             label = f"key {Path(key).stem} before its owner confirms"
-            raw[label] = fbx_request.signed(stack.base, key, "GET", "/v1/balance")[0]
+            raw[label] = recovery_read(label, lambda timeout: fbx_request.signed(
+                stack.base, key, "GET", "/v1/balance", generation=generation, timeout=timeout)[0])
             expected[label] = 401
         (RIG / "evidence" / "r9-raw.json").write_text(json.dumps(raw, indent=1, sort_keys=True))
         verify_r9(raw, expected)
@@ -1117,10 +1144,13 @@ def phase_restore():
         verify_r10(r.returncode, r.stdout + r.stderr, s_.returncode)
         return {"backup": (r.stdout + r.stderr)[-200:], "seal": s_.stdout.strip()}
 
-    restore_steps([("R1.fence", r1), ("R3.new_stack", r3), ("R4.unseal", r4), ("R5.restore_database", r5),
-                   ("R6.postgres", r6), ("R7.catch_up", r7), ("R2.verify_checkpoint", r2), ("R7b.keys_and_sessions", r7b),
-                   ("R8.prove", r8), ("R9.serve", r9), ("R9a.first_new_order", r9a), ("R9b.first_order_archived", r9b),
-                   ("P.archive_proofs", proofs), ("R10.backups_again", r10)])
+    try:
+        restore_steps([("R9.serve", r9), ("R9a.first_new_order", r9a), ("R9b.first_order_archived", r9b),
+                       ("P.archive_proofs", proofs), ("R10.backups_again", r10)])
+    except SystemExit:
+        stopped = compose(RESTORED, env, "stop", "front", "exchange", check=False, timeout=600)
+        say(f"stop front and exchange after recovery check failure: exit {stopped.returncode}")
+        raise
 
 
 def phase_audit():

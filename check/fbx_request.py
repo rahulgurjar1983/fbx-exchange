@@ -30,7 +30,7 @@ def read_key(path):
     return key["id"], bytes.fromhex(key["secret"])
 
 
-def call(base, method, target, body=b"", headers=None):
+def call(base, method, target, body=b"", headers=None, *, timeout=30):
     request = urllib.request.Request(base + target, data=body or None, method=method)
     for name, value in (headers or {}).items():
         request.add_header(name, value)
@@ -38,16 +38,16 @@ def call(base, method, target, body=b"", headers=None):
         request.add_header("Content-Type", "application/json")
     context = ssl.create_default_context()
     try:
-        with urllib.request.urlopen(request, timeout=30, context=context) as answer:
+        with urllib.request.urlopen(request, timeout=timeout, context=context) as answer:
             return answer.status, json.loads(answer.read() or b"null")
     except urllib.error.HTTPError as e:
         return e.code, json.loads(e.read() or b"null")
 
 
-def signed(base, key_file, method, target, body=b"", *, generation=None):
+def signed(base, key_file, method, target, body=b"", *, generation=None, timeout=30):
     key_id, secret = read_key(key_file)
     if generation is None:
-        status, markets = call(base, "GET", "/v1/markets")
+        status, markets = call(base, "GET", "/v1/markets", timeout=timeout)
         if status != 200:
             sys.exit(f"fbx_request: /v1/markets answered {status}: {markets}")
         generation = markets["generation"]
@@ -66,6 +66,7 @@ def signed(base, key_file, method, target, body=b"", *, generation=None):
             "fbx-nonce": str(now_us),
             "fbx-signature": signature,
         },
+        timeout=timeout,
     )
 
 
