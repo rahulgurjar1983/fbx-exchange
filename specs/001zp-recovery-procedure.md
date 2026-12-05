@@ -648,3 +648,29 @@ lookups. Record the first unreadable key by generation during the existing
 overlap pass and consult that index at each boundary. Keep the first
 unreadable-key, overlap and branch verdicts and the 3,600 s command limit.
 Remove the independent walk's one-off container if the command times out.
+
+After the prefix fix, R12 exited 0 in 348.3 s at sequence
+1,509,742. `R12-check-records.txt` shows
+98,404 segments, zero off-chain and `stop: end`. The delayed fence ran all
+three modes, recorded no old archived rows, and saw a direct old-host WAL
+push denied with exit 103. No timeline-1 WAL object appeared after the fence.
+Use `jq -c 'select(.step == "after.background_walk" or .step == "R12.full_walk"
+or .step == "fence.old_stack_restarted")' attempt10/evidence/steps.jsonl`
+and `grep -E '^(segments|records|end|stop):' attempt10/evidence/R12-check-records.txt`.
+
+The baseline R2 took 74.6 s at 137,485 records
+(137,482 checked). The full-scale R2 took 17.4 s
+at 1,476,371 records (10.76 times attempt 8, 22,092 checked).
+The last recorded client watermark was within the recovered cut. Replay matched
+248,623 saved client acknowledgements with 0 missing and
+0 different. Independently matching the surviving primary's
+digest covered 250,091 records, including
+37,519 accepted orders from interrupted growth.
+The client log for that batch did not preserve individual receipts.
+
+Sequence 1,483,429 was the first accepted order on the replacement. The
+elapsed time from disaster was 2,842.5 s, including both R9 stops and the
+operator's diagnosis and retries. The uninterrupted rig recovery time remains
+unmeasured at this scale. See `jq -c 'select(.step == "P.archive_proofs" or
+.step == "R9a.first_new_order" or .step == "measure")' attempt10/evidence/steps.jsonl`
+and the recomputation in WITNESS.txt. The final resume controller exited 0.
