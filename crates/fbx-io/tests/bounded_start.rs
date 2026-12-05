@@ -1411,6 +1411,43 @@ async fn catch_up_brings_a_database_behind_the_archive_level_and_the_start_then_
 }
 
 #[tokio::test]
+async fn recovery_verifies_only_the_bounded_suffix_and_latches_a_breach() {
+    let w = world().await;
+    let store = w.store();
+    let mut db = w.writer().await;
+    let mut journal = Journal::new();
+    journal.segments(&mut db, &store, 5, true).await;
+    let from = acknowledged(&mut db, &store).await;
+    db.note_walk(&WalkMark { through: from, breach: None })
+        .await
+        .expect("checkpoint the verified prefix");
+    journal.segments(&mut db, &store, 5, true).await;
+    w.other_version(key(2), None).await;
+    let reader = reader(&w).await;
+    let bound = 5 * PER_SEGMENT;
+    let refused = fbx_io::restore::verify(&mut db, &reader, &store, trusted_now(), bound - 1)
+        .await
+        .expect_err("the suffix is beyond the record bound");
+    assert!(refused.to_string().contains("bound"), "{refused}");
+    let verified = fbx_io::restore::verify(&mut db, &reader, &store, trusted_now(), bound)
+        .await
+        .expect("only segments after the checkpoint are verified");
+    assert_eq!(verified.from, from);
+    assert_eq!(verified.head, db.tail().await.expect("head").expect("nonempty"));
+    assert_eq!(verified.segments, 5);
+    w.other_version(key(7), None).await;
+    let refused = fbx_io::restore::verify(&mut db, &reader, &store, trusted_now(), bound)
+        .await
+        .expect_err("a breach in the suffix blocks recovery");
+    assert!(refused.is_integrity_breach(), "{refused}");
+    assert_eq!(db.walk_mark().await.expect("mark").breach.expect("latched").key, key(7));
+    let refused = Archiver::reconcile(&mut db, &store, trusted_now())
+        .await
+        .expect_err("the latched breach blocks startup");
+    assert!(refused.is_integrity_breach(), "{refused}");
+}
+
+#[tokio::test]
 async fn catch_up_rebuilds_an_empty_journal_from_the_archive_alone() {
     let w = world().await;
     let store = w.store();

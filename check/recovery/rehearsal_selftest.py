@@ -10,30 +10,34 @@ import rehearsal as r
 
 GOOD = {
     "R1": lambda: r.verify_r1("status: disabled"),
-    "R2": lambda: r.verify_r2(0, "segments: 3 read, 0 not on the chain\nend: g:3 h\nstop: end\n"),
+    "R2": lambda: r.verify_r2(0, {"head": "g:3:h", "checkpoint": "g:1:a", "records": 2, "segments": 1, "limit": 350000}, "g:3:h"),
     "R3": lambda: r.verify_r3([], "/rig/operator/invites"),
     "R4": lambda: r.verify_r4(0, "unsealed secrets/x.tar.age into /s: 15 files", True),
     "R5": lambda: r.verify_r5(0, "P00 INFO: restore command end: completed successfully\nrestored into g14r_postgres in 40.0 s"),
     "R6": lambda: r.verify_r6("f", 0, "90103"),
     "R7": lambda: r.verify_r7(0, "g:3:h", "g:3:h"),
+    "R7b": lambda: r.verify_r7b(0, {"suspended": 6}, 0, "0", 0, "0"),
     "R8": lambda: r.verify_r8(0, "lost-owner aa opened at 5 after the database cut 4\nPASS 2 accounts", ["aa"]),
     "R9a": lambda: r.verify_r9a(200, {"reply": "accepted"}),
     "R9": lambda: r.verify_r9({"a": 200, "b": 204}, {"a": 200, "b": (200, 204)}),
     "R9b": lambda: r.verify_r9b(True),
+    "R10": lambda: r.verify_r10(0, "backup command end: completed successfully", 0),
     "P": lambda: r.verify_p([]),
 }
 PLANTED = {
     "R1": lambda: r.verify_r1("status: enabled"),
-    "R2": lambda: r.verify_r2(0, "segments: 3 read, 1 not on the chain\nend: g:3 h\nstop: gap at 2\n"),
+    "R2": lambda: r.verify_r2(0, {"head": "g:2:x", "checkpoint": "g:1:a", "records": 1, "segments": 1, "limit": 350000}, "g:3:h"),
     "R3": lambda: r.verify_r3(["g14r_postgres"], "/rig/operator/invites"),
     "R4": lambda: r.verify_r4(0, "unsealed secrets/x.tar.age into /s: 15 files", False),
     "R5": lambda: r.verify_r5(0, ""),
     "R6": lambda: r.verify_r6("f", 1, 'database "journal" does not exist'),
     "R7": lambda: r.verify_r7(0, "g:2:x", "g:3:h"),
+    "R7b": lambda: r.verify_r7b(0, {"suspended": 6}, 0, "1", 0, "0"),
     "R8": lambda: r.verify_r8(1, "account aa identity none kratos no\nFAIL aa has 0 owner rows", ["aa"]),
     "R9a": lambda: r.verify_r9a(503, {"code": "records_unavailable"}),
     "R9": lambda: r.verify_r9({"late revoked key (u3), after": 200}, {"late revoked key (u3), after": 401}),
     "R9b": lambda: r.verify_r9b(False),
+    "R10": lambda: r.verify_r10(0, "verification failed", 0),
     "P": lambda: r.verify_p(["1 balance differences"]),
 }
 failures = 0
@@ -50,7 +54,7 @@ for step in GOOD:
     except r.StopLine:
         print(f"PASS {step}: a planted failure stops")
 ran = []
-order = ["R1", "R2", "R8", "R9a", "R9"]
+order = ["R1", "R3", "R4", "R5", "R6", "R7", "R2", "R7b", "R8", "R9", "R9a", "R9b", "R10", "P"]
 
 
 def stepper(name, planted):
@@ -73,7 +77,7 @@ for planted in order:
         if after or "STOP at " + planted not in str(e):
             failures += 1
             print(f"FAIL driver: after a planted {planted} these still ran: {after}")
-        elif planted in ("R1", "R2", "R8") and "R9a" in ran:
+        elif order.index(planted) < order.index("R9a") and "R9a" in ran:
             failures += 1
             print(f"FAIL driver: a failed {planted} reached serving")
         else:
