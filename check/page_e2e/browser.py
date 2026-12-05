@@ -247,6 +247,7 @@ async ([href, cap, boxes, w, h]) => {
 }
 """
 HISTORY = re.compile(r".*/v1/history\?.*")
+STATUS = re.compile(r".*/v1/status$")
 
 
 def fail(message):
@@ -687,7 +688,7 @@ def main_flow(run):
 
 
 def lost_places(run, page, opened):
-    seen = {"history": True, "dropped": []}
+    seen = {"history": True, "held": [], "dropped": []}
 
     def drop(route):
         if route.request.method != "POST":
@@ -701,11 +702,22 @@ def lost_places(run, page, opened):
         if seen["history"]:
             route.continue_()
         else:
-            route.abort()
+            seen["held"].append(route)
+
+    def release_history():
+        seen["history"] = True
+        for route in seen["held"]:
+            route.continue_()
+        seen["held"].clear()
 
     page.route(HISTORY, history_gate)
-    page.route("**/v1/orders", drop)
     seen["history"] = False
+    deadline = time.monotonic() + 30
+    while not seen["held"]:
+        if time.monotonic() > deadline:
+            fail("the page sent no history read to hold before the lost place")
+        page.wait_for_timeout(100)
+    page.route("**/v1/orders", drop)
     place(page, "buy", "95000.00", "0.0001")
     expect(status_line(page)).to_contain_text("outcome unknown")
     expect(page.get_by_role("button", name="Retry")).to_be_visible()
@@ -724,7 +736,7 @@ def lost_places(run, page, opened):
         fail(f"the retry did not resend the same order and client id: {sent[-2]} then {sent[-1]}")
     order = seen["dropped"][-1]["order"]
     expect(status_line(page)).to_contain_text(f"accepted as order {order}")
-    seen["history"] = True
+    release_history()
     rows = open_rows(page, "95000.00")
     expect(rows).to_have_count(1)
     expect(rows).to_contain_text(str(order))
@@ -738,7 +750,7 @@ def lost_places(run, page, opened):
     seen["history"] = False
     place(page, "buy", "100000.00", "0.0001")
     expect(status_line(page)).to_contain_text("outcome unknown")
-    seen["history"] = True
+    release_history()
     order = seen["dropped"][-1]["order"]
     expect(status_line(page)).to_contain_text(f"accepted as order {order}")
     expect(history_items(page, f"Fill of order {order}:")).to_have_count(1)
@@ -763,7 +775,7 @@ def lost_places(run, page, opened):
     place(page, "buy", "100000.00", "0.2000")
     expect(status_line(page)).to_contain_text("outcome unknown")
     page.unroute("**/v1/balance")
-    seen["history"] = True
+    release_history()
     if seen["dropped"][-1].get("code") != "funds":
         fail(f"the oversized buy was not rejected for funds: {seen['dropped'][-1]}")
     expect(status_line(page)).to_contain_text("rejected: not enough balance")
@@ -806,6 +818,76 @@ def lost_places(run, page, opened):
         write(page, page.get_by_role("button", name="Retry"))
     expect(open_rows(page, "93000.00")).to_have_count(1)
     passed("a write answered with a redirect, even to its own origin, is not followed; it is outcome unknown, and its retry places it")
+
+    statuses = []
+
+    def hold_status(route):
+        statuses.append(route)
+
+    failed = {"balance": False}
+
+    def fail_balance(route):
+        if failed["balance"]:
+            route.continue_()
+            return
+        failed["balance"] = True
+        route.abort()
+
+    page.route(STATUS, hold_status)
+    page.route("**/v1/balance", fail_balance)
+    expect(page.locator("#connection")).to_contain_text("temporarily unavailable")
+    deadline = time.monotonic() + 30
+    while not statuses:
+        if time.monotonic() > deadline:
+            fail("the read outage sent no status poll to hold before the lost place")
+        page.wait_for_timeout(100)
+    page.unroute("**/v1/balance")
+    held = []
+
+    def hold_history(route):
+        held.append(route)
+
+    page.route(HISTORY, hold_history)
+    lost = []
+
+    def lose_first(route):
+        if route.request.method != "POST" or lost:
+            route.continue_()
+            return
+        answer = route.fetch()
+        lost.append(answer.json())
+        route.abort()
+
+    page.route("**/v1/orders", lose_first)
+    before = len(bodies(run, "POST", "/v1/orders"))
+    place(page, "buy", "92000.00", "0.0001")
+    deadline = time.monotonic() + 30
+    while len(statuses) < 2:
+        if time.monotonic() > deadline:
+            fail(f"the lost place sent no status read to release during the read outage: {len(statuses)} status reads, {len(lost)} lost places")
+        page.wait_for_timeout(100)
+    statuses[1].continue_()
+    expect(status_line(page)).to_contain_text("outcome unknown")
+    expect(status_line(page)).to_contain_text("by itself")
+    expect(page.get_by_role("button", name="Retry")).to_have_count(0)
+    page.unroute("**/v1/orders")
+    statuses[0].continue_()
+    page.unroute(STATUS, hold_status)
+    deadline = time.monotonic() + 30
+    while len(bodies(run, "POST", "/v1/orders")) < before + 2:
+        if time.monotonic() > deadline:
+            fail("the outage did not resend the lost place")
+        page.wait_for_timeout(100)
+    sent = bodies(run, "POST", "/v1/orders")
+    if len(sent) != before + 2 or sent[-1] != sent[-2]:
+        fail(f"the outage did not resend the lost place once with the same order and client id: {sent[before:]}")
+    for route in held:
+        route.continue_()
+    page.unroute(HISTORY)
+    order = lost[0]["order"]
+    expect(status_line(page)).to_contain_text(f"accepted as order {order}")
+    expect(open_rows(page, "92000.00")).to_have_count(1)
+    passed("a failed balance read before a lost place says Unavailable; the page offers no Retry, sends the same order and client id once by itself, and shows it accepted")
 
 
 def recovery_and_throttling(run, page, opened):
