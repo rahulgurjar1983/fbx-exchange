@@ -687,7 +687,7 @@ def main_flow(run):
 
 
 def lost_places(run, page, opened):
-    seen = {"history": True, "dropped": []}
+    seen = {"history": True, "held": [], "dropped": []}
 
     def drop(route):
         if route.request.method != "POST":
@@ -701,11 +701,22 @@ def lost_places(run, page, opened):
         if seen["history"]:
             route.continue_()
         else:
-            route.abort()
+            seen["held"].append(route)
+
+    def release_history():
+        seen["history"] = True
+        for route in seen["held"]:
+            route.continue_()
+        seen["held"].clear()
 
     page.route(HISTORY, history_gate)
-    page.route("**/v1/orders", drop)
     seen["history"] = False
+    deadline = time.monotonic() + 30
+    while not seen["held"]:
+        if time.monotonic() > deadline:
+            fail("the page sent no history read to hold before the lost place")
+        page.wait_for_timeout(100)
+    page.route("**/v1/orders", drop)
     place(page, "buy", "95000.00", "0.0001")
     expect(status_line(page)).to_contain_text("outcome unknown")
     expect(page.get_by_role("button", name="Retry")).to_be_visible()
@@ -724,7 +735,7 @@ def lost_places(run, page, opened):
         fail(f"the retry did not resend the same order and client id: {sent[-2]} then {sent[-1]}")
     order = seen["dropped"][-1]["order"]
     expect(status_line(page)).to_contain_text(f"accepted as order {order}")
-    seen["history"] = True
+    release_history()
     rows = open_rows(page, "95000.00")
     expect(rows).to_have_count(1)
     expect(rows).to_contain_text(str(order))
@@ -738,7 +749,7 @@ def lost_places(run, page, opened):
     seen["history"] = False
     place(page, "buy", "100000.00", "0.0001")
     expect(status_line(page)).to_contain_text("outcome unknown")
-    seen["history"] = True
+    release_history()
     order = seen["dropped"][-1]["order"]
     expect(status_line(page)).to_contain_text(f"accepted as order {order}")
     expect(history_items(page, f"Fill of order {order}:")).to_have_count(1)
@@ -763,7 +774,7 @@ def lost_places(run, page, opened):
     place(page, "buy", "100000.00", "0.2000")
     expect(status_line(page)).to_contain_text("outcome unknown")
     page.unroute("**/v1/balance")
-    seen["history"] = True
+    release_history()
     if seen["dropped"][-1].get("code") != "funds":
         fail(f"the oversized buy was not rejected for funds: {seen['dropped'][-1]}")
     expect(status_line(page)).to_contain_text("rejected: not enough balance")
@@ -818,6 +829,7 @@ def lost_places(run, page, opened):
 
     page.route("**/v1/balance", fail_balance)
     expect(page.locator("#connection")).to_contain_text("a part of the exchange is not answering")
+    expect(page.get_by_label("Reference", exact=True)).to_contain_text("Out of date")
     page.unroute("**/v1/balance")
     held = []
     page.route(HISTORY, held.append)
@@ -836,7 +848,20 @@ def lost_places(run, page, opened):
     place(page, "buy", "92000.00", "0.0001")
     expect(status_line(page)).to_contain_text("outcome unknown")
     expect(status_line(page)).to_contain_text("by itself")
-    expect(page.get_by_role("button", name="Retry")).to_be_visible()
+    expect(page.get_by_role("button", name="Retry")).to_have_count(0)
+    page.unroute("**/v1/orders")
+    with page.expect_response(lambda r: r.url == BASE + "/v1/orders" and r.request.method == "POST"):
+        pass
+    sent = bodies(run, "POST", "/v1/orders")
+    if len(sent) != before + 2 or sent[-1] != sent[-2]:
+        fail(f"the outage did not resend the lost place once with the same order and client id: {sent[before:]}")
+    for route in held:
+        route.continue_()
+    page.unroute(HISTORY)
+    order = lost[0]["order"]
+    expect(status_line(page)).to_contain_text(f"accepted as order {order}")
+    expect(open_rows(page, "92000.00")).to_have_count(1)
+    passed("a failed balance read before a lost place says Unavailable and marks prices out of date; the page offers no Retry, sends the same order and client id once by itself, and shows it accepted")
 
 
 def recovery_and_throttling(run, page, opened):
