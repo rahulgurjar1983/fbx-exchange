@@ -609,3 +609,20 @@ The fence rerun exited 0. In `smoke-fence-wal/evidence/steps.jsonl`, use
 103 with a storage denial, zero post-fence timeline-1 objects, and a refusal in each of the
 three modes. This small run restored 8,083 records and re-derived all 1,485 acknowledged orders
 from the archive with none missing or different (`P.archive_proofs` in the same file).
+
+## 12. Attempt 10 at full scale
+
+The resumed primary grew to 1,373,749 records. R2 passed in 17.4 s at 1,476,371
+records, checking 22,092 records in 2,109 segments from checkpoint 1,454,279.
+See `jq -c 'select(.step == "grow.checkpoint" or .step == "R2.verify_checkpoint")'
+attempt10/evidence/steps.jsonl`. R9 stopped on a transport timeout after Compose
+started the services. The evidence has no R9 response file and no new test order.
+The diagnostics found HTTP 401 for the old session and every one of the 106 keys
+after startup. Those observations do not turn the failed R9 into a pass.
+
+Retry transport failures on the first old-session read within its existing
+30-second budget, preserving the first HTTP response as the verdict. Keep each
+socket attempt short enough to retry within that budget. Stop the serving
+containers if a recovery check fails after starting them. Re-run the serving
+checks on the same restored cut only after confirming that no journal record was
+added and nothing reached a credential write.
