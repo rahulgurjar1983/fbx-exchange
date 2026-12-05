@@ -257,8 +257,13 @@ def make_user(stack, label, resting_base):
     resting = []
     for n in range(2):
         cid = 900_000 + n
-        status, answer = pil.v1(stack, c, "POST", "/v1/orders",
-                                {"client_id": cid, "side": "buy", "price": resting_base - 1000 * n, "lots": 1, "tif": "gtc"})
+        deadline = now() + 120
+        while True:
+            status, answer = pil.v1(stack, c, "POST", "/v1/orders",
+                                    {"client_id": cid, "side": "buy", "price": resting_base - 1000 * n, "lots": 1, "tif": "gtc"})
+            if not (status == 503 and answer.get("code") == "resuming" and answer.get("outcome") == "not_applied" and now() < deadline):
+                break
+            time.sleep(2)
         if status != 200 or answer.get("reply") != "accepted":
             raise RuntimeError(f"{label}'s resting order answered {status}: {answer}")
         resting.append({"client_id": cid, "order": answer["order"], "watermark": answer.get("watermark")})
