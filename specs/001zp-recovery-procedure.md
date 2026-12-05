@@ -624,5 +624,15 @@ Retry transport failures on the first old-session read within its existing
 30-second budget, preserving the first HTTP response as the verdict. Keep each
 socket attempt short enough to retry within that budget. Stop the serving
 containers if a recovery check fails after starting them. Re-run the serving
-checks on the same restored cut only after confirming that no journal record was
-added and nothing reached a credential write.
+checks on the same restored cut only after verifying the original cut hash,
+checking the journal for only automatic records since the cut, and proving zero
+sessions and active keys.
+
+
+The first R9 retry confirmed the old-session transport deadline could expire
+during startup. Compose had reported running and the exchange had bound its
+listener, while the HTTP handler had yet to answer. Check readiness by requiring
+markets in the recovered generation and a 401 from the anonymous session
+endpoint within the existing 2,400 s stack startup budget, including Compose.
+Then check the old session under its original 30 s request budget. A readiness
+failure and any unexpected authenticated verdict both stop recovery.
