@@ -1410,8 +1410,31 @@ async fn catch_up_brings_a_database_behind_the_archive_level_and_the_start_then_
     assert_eq!(acknowledged_seq(&archiver), Some(end_of(12)));
 }
 
+async fn archive_checkpoint(w: &World, segment: SegmentKey, hash: fbx_journal::RecordHash) {
+    let at = trusted_now().get().saturating_sub(1);
+    let key = format!("audit-checkpoints/{:032x}/{:020}", G1.get(), u64::MAX - at);
+    let body = serde_json::json!({
+        "version": 1,
+        "sequence": end_of(5),
+        "segment": segment.to_string(),
+        "hash": hash.to_string(),
+        "verified_at_micros": at,
+        "audit_run": format!("{:032x}:{at}", G1.get()),
+        "previous": null,
+    });
+    w.s3.put_object()
+        .bucket(&w.bucket)
+        .key(key)
+        .body(ByteStream::from(body.to_string().into_bytes()))
+        .object_lock_mode(ObjectLockMode::Compliance)
+        .object_lock_retain_until_date(DateTime::from_secs(4_102_444_800))
+        .send()
+        .await
+        .expect("a checkpoint in the locked archive");
+}
+
 #[tokio::test]
-async fn recovery_verifies_only_the_bounded_suffix_and_latches_a_breach() {
+async fn recovery_ignores_the_database_checkpoint_without_an_archive_checkpoint() {
     let w = world().await;
     let store = w.store();
     let mut db = w.writer().await;
@@ -1423,8 +1446,68 @@ async fn recovery_verifies_only_the_bounded_suffix_and_latches_a_breach() {
         breach: None,
     })
     .await
-    .expect("checkpoint the verified prefix");
+    .expect("database mark");
     journal.segments(&mut db, &store, 5, true).await;
+    w.other_version(key(2), None).await;
+    let error = fbx_io::restore::verify(
+        &mut db,
+        &reader(&w).await,
+        &store,
+        trusted_now(),
+        10 * PER_SEGMENT,
+    )
+    .await
+    .expect_err("without an archive checkpoint the bad prefix must be walked");
+    assert!(error.is_integrity_breach(), "{error}");
+}
+
+#[tokio::test]
+async fn recovery_refuses_the_prefix_breach_when_the_archive_checkpoint_hash_is_forged() {
+    let w = world().await;
+    let store = w.store();
+    let mut db = w.writer().await;
+    let mut journal = Journal::new();
+    journal.segments(&mut db, &store, 5, true).await;
+    let from = acknowledged(&mut db, &store).await;
+    db.note_walk(&WalkMark {
+        through: from,
+        breach: None,
+    })
+    .await
+    .expect("database mark");
+    archive_checkpoint(&w, key(5), fbx_journal::RecordHash::ZERO).await;
+    journal.segments(&mut db, &store, 5, true).await;
+    let reader = reader(&w).await;
+    let walked = fbx_io::restore::verify(&mut db, &reader, &store, trusted_now(), 10 * PER_SEGMENT)
+        .await
+        .expect("the intact archive can still be verified from genesis");
+    w.other_version(key(2), None).await;
+    let error = fbx_io::restore::verify(&mut db, &reader, &store, trusted_now(), 10 * PER_SEGMENT)
+        .await
+        .expect_err("the forged hash cannot hide a prefix breach");
+    assert!(error.is_integrity_breach(), "{error}");
+    assert_eq!(walked.from, None);
+    assert_eq!(walked.segments, 10);
+}
+
+#[tokio::test]
+async fn recovery_verifies_only_the_bounded_suffix_and_latches_a_breach() {
+    let w = world().await;
+    let store = w.store();
+    let mut db = w.writer().await;
+    let mut journal = Journal::new();
+    journal.segments(&mut db, &store, 5, true).await;
+    let from = acknowledged(&mut db, &store).await;
+    archive_checkpoint(&w, key(5), from.expect("archived head").hash).await;
+    journal.segments(&mut db, &store, 5, true).await;
+    let admin = connect(&w.admin_url).await;
+    admin
+        .batch_execute(
+            "UPDATE archive_walk SET through = s.last, through_generation = s.generation, \
+         through_hash = s.end_hash FROM segment s WHERE s.last = 20",
+        )
+        .await
+        .expect("tamper with the cache to skip the whole suffix");
     w.other_version(key(2), None).await;
     let reader = reader(&w).await;
     let bound = 5 * PER_SEGMENT;

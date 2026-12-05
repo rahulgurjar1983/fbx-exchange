@@ -21,7 +21,7 @@ GOOD = {
     "R5": lambda: r.verify_r5(0, "P00 INFO: restore command end: completed successfully\nrestored into g14r_postgres in 40.0 s"),
     "R6": lambda: r.verify_r6("f", 0, "90103"),
     "R7": lambda: r.verify_r7(0, "g:3:h", "g:3:h"),
-    "R7b": lambda: r.verify_r7b(0, {"suspended": 6}, 0, "0", 0, "0"),
+    "R7b": lambda: r.verify_r7b(0, {"suspended": 6}, 0, "0"),
     "R8": lambda: r.verify_r8(0, "lost-owner aa opened at 5 after the database cut 4\nPASS 2 accounts", ["aa"]),
     "R9a": lambda: r.verify_r9a(200, {"reply": "accepted"}),
     "R9": lambda: r.verify_r9({"a": 200, "b": 204}, {"a": 200, "b": (200, 204)}),
@@ -37,7 +37,7 @@ PLANTED = {
     "R5": lambda: r.verify_r5(0, ""),
     "R6": lambda: r.verify_r6("f", 1, 'database "journal" does not exist'),
     "R7": lambda: r.verify_r7(0, "g:2:x", "g:3:h"),
-    "R7b": lambda: r.verify_r7b(0, {"suspended": 6}, 0, "1", 0, "0"),
+    "R7b": lambda: r.verify_r7b(0, {"suspended": 6}, 0, "1"),
     "R8": lambda: r.verify_r8(1, "account aa identity none kratos no\nFAIL aa has 0 owner rows", ["aa"]),
     "R9a": lambda: r.verify_r9a(503, {"code": "records_unavailable"}),
     "R9": lambda: r.verify_r9({"late revoked key (u3), after": 200}, {"late revoked key (u3), after": 401}),
@@ -46,6 +46,16 @@ PLANTED = {
     "P": lambda: r.verify_p(["1 balance differences"]),
 }
 failures = 0
+for walked, passed in ((None, False), ("g:2:x", False), ("g:3:h", True), ("g:4:y", True)):
+    try:
+        r.verify_rail_release("g:3:h", walked)
+    except (r.StopLine, AttributeError):
+        accepted = False
+    else:
+        accepted = True
+    if accepted != passed:
+        failures += 1
+        print(f"FAIL R13: full-walk result {walked!r} gave rail release {accepted}")
 for step in GOOD:
     try:
         GOOD[step]()
