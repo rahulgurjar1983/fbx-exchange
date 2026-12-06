@@ -31,6 +31,7 @@ FUNDS_RAILS = [{"minimum": FUNDS_MINIMUM_SATS, "rail": "BTC/bitcoin-regtest", "t
                {"minimum": "1000000", "rail": "USDT/ethereum-sepolia", "token": "0x5fbdb2315678afecb367f032d93f642f64180aa3"}]
 LIMITS_CHANGED_TAG = b"fbx-limits-changed-v1"
 INVITE_FILES = [*FILES, "-f", str(ROOT / "deploy" / "compose.invites.yaml"), "-f", str(ROOT / "check" / "page_e2e.invites.compose.yaml")]
+OPEN_FILES = [*FILES, "-f", str(ROOT / "check" / "page_e2e.open.compose.yaml")]
 PILOT_SEAL_INTERVAL_MS = "500"
 
 
@@ -448,6 +449,77 @@ def invited_page():
             fail(f"the invite browser run exited {rc}")
 
 
+def open_sign_ups_before_refusal():
+    found = re.findall(r"^pub const OPEN_REGISTRATIONS_PER_UNIT: u32 = (\d+);$", (ROOT / "crates" / "fbx-budget" / "src" / "lib.rs").read_text(), re.M)
+    if len(found) != 1:
+        fail("crates/fbx-budget/src/lib.rs names OPEN_REGISTRATIONS_PER_UNIT not once")
+    return found[0]
+
+
+def open_page():
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        project = f"fbx-open-page-{os.getpid()}"
+        secrets_dir, fixture = tmp / "secrets", tmp / "fixture"
+        fixture.mkdir(mode=0o700)
+        subprocess.run([str(ROOT / "deploy" / "make-secrets.sh"), str(secrets_dir)], check=True, capture_output=True)
+        feed_certificates(fixture)
+        private(fixture / "seller.json", "{}")
+        shots = Path(os.environ.get("FBX_OPEN_SHOTS") or tmp / "shots")
+        shots.mkdir(parents=True, exist_ok=True)
+        env = {**os.environ, "FBX_SECRETS": str(secrets_dir), "FBX_ENVIRONMENT": "local",
+               "FBX_UID": str(os.getuid()), "FBX_GID": str(os.getgid()), "FBX_PORT": "", "FBX_MAIL_PORT": "",
+               "FBX_TAG": project, "FBX_PAGE_FIXTURE": str(fixture), "FBX_OPEN_SHOTS": str(shots),
+               "FBX_SEAL_INTERVAL_MS": PILOT_SEAL_INTERVAL_MS,
+               "FBX_SMOKE_CHRONYC": str(ROOT / "check" / "fixtures" / "trusted-chronyc")}
+        rc = 1
+        try:
+            r = compose(project, env, "up", "-d", "--wait", "--quiet-pull", "--build", "front", "page-origin", "mailpit",
+                        check=False, timeout=2400, files=OPEN_FILES)
+            if r.returncode != 0:
+                logs = compose(project, env, "logs", "--no-color", "--tail", "60", check=False, files=OPEN_FILES).stdout
+                fail(f"the open sign-up stack did not come up: {r.stderr[-2000:]}\n{logs[-4000:]}")
+            stores_in_memory(project, env, files=OPEN_FILES)
+            r = compose(project, env, "run", "--rm", "--no-deps", "-T", *retry_env(), "-e",
+                        f"FBX_OPEN_SIGN_UPS_BEFORE_REFUSAL={open_sign_ups_before_refusal()}", "page-test", check=False, timeout=1800,
+                        capture=False, files=OPEN_FILES)
+            rc = r.returncode
+            if rc != 0:
+                logs = compose(project, env, "logs", "--no-color", "--tail", "40", "exchange", "front", check=False,
+                               files=OPEN_FILES).stdout
+                print(logs[-4000:], file=sys.stderr)
+            else:
+                operator_reads_the_feedback(project, env, shots)
+        finally:
+            down = compose(project, env, "down", "-v", "--remove-orphans", "--timeout", "5", check=False, files=OPEN_FILES)
+        if down.returncode != 0:
+            fail(f"the open sign-up stack was not taken down: {down.stderr[-2000:]}")
+        if rc != 0:
+            fail(f"the open sign-up browser run exited {rc}")
+
+
+def operator_reads_the_feedback(project, env, shots):
+    said = (shots / "words.txt").read_text().splitlines()
+    (shots / "words.txt").unlink()
+    r = compose(project, env, "exec", "-T", "exchange", "fbx-exchange", "feedback", check=False, timeout=120, files=OPEN_FILES)
+    if r.returncode != 0:
+        fail(f"the operator's feedback command exited {r.returncode}: {r.stderr[-1000:]}")
+    rows = [json.loads(line) for line in r.stdout.splitlines()]
+    by = {row["message"]: row for row in rows}
+    if sorted(by) != sorted(said):
+        fail(f"the operator's feedback command listed {sorted(by)}, not the two messages the browser sent {sorted(said)}")
+    signed, visitor = by[said[0]], by[said[1]]
+    if not (signed["may_reply"] is True and signed["view"] == "account" and re.fullmatch(r"[0-9a-f-]{36}", signed["identity"] or "")
+            and re.fullmatch(r"[0-9a-f]{32}", signed["account"] or "") and signed["agent"]):
+        fail(f"the signed-in feedback is not stored with its tick, view, identity, account and browser: {signed}")
+    if not (visitor["may_reply"] is False and visitor["view"] == "sign-in" and visitor["identity"] is None and visitor["agent"]):
+        fail(f"the signed-out feedback is not stored as a visitor's: {visitor}")
+    again = compose(project, env, "exec", "-T", "exchange", "fbx-exchange", "feedback", check=False, timeout=120, files=OPEN_FILES)
+    if again.returncode != 0 or again.stdout.strip():
+        fail(f"the operator's second read listed feedback again: {again.stdout[-300:]} {again.stderr[-300:]}")
+    print("PASS: the_operator_reads_each_new_feedback_once_with_its_account_view_browser_and_reply_tick_after_the_browser_sent_it", flush=True)
+
+
 CADDY_LOST = re.compile(r"handle @lost \{.*?header Retry-After (\d+)\s+respond `(\{.*?\})` 502", re.S)
 
 
@@ -596,6 +668,7 @@ def main_check():
     main_page()
     cache_page()
     invited_page()
+    open_page()
 
 
 def funds_check():
@@ -685,6 +758,9 @@ if __name__ == "__main__":
     elif sys.argv[1:] == ["invite-check"]:
         tools()
         invited_page()
+    elif sys.argv[1:] == ["open-check"]:
+        tools()
+        open_page()
     elif len(sys.argv) == 4 and sys.argv[1] == "funds-check":
         tools()
         funds_page(sys.argv[2], int(sys.argv[3]))
@@ -692,4 +768,4 @@ if __name__ == "__main__":
         tools()
         outage_page(int(sys.argv[2]))
     else:
-        fail("usage: page_e2e.py [main-check | funds-check | mainnet-check | layout-check | order-check | password-check | cache-check | invite-check | funds-check NAME REPEAT | outage-check REPEAT]")
+        fail("usage: page_e2e.py [main-check | funds-check | mainnet-check | layout-check | order-check | password-check | cache-check | invite-check | open-check | funds-check NAME REPEAT | outage-check REPEAT]")

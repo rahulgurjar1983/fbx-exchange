@@ -36,17 +36,7 @@ def play(host, **extra):
     return r.returncode, r.stdout + r.stderr
 
 
-def drop_in_files(text):
-    lines = {}
-    for line in text.splitlines():
-        key, _, value = line.partition("=")
-        if key in ("ExecStart", "ExecStop") and value:
-            words = value.split()
-            lines[key] = [words[i + 1] for i, w in enumerate(words) if w == "-f"]
-    return lines, [l for l in text.splitlines() if l in ("ExecStart=", "ExecStop=")]
-
-
-def merged(*lists):
+def merged(open_registration):
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         deploy, secrets_dir, invites = tmp / "deploy", tmp / "secrets", tmp / "invites"
@@ -59,27 +49,28 @@ def merged(*lists):
         for dest, src in pilot_compose.shipped().items():
             if src.is_file():
                 shutil.copy(src, deploy / dest)
-        overlay = pilot_compose.AWS / OVERLAY
-        if overlay.is_file():
-            shutil.copy(overlay, deploy / OVERLAY)
-        models = []
-        for files in lists:
-            args = ["docker", "compose", "-p", "fbx"]
-            for f in files:
-                args += ["-f", f]
-            r = subprocess.run([*args, "config", "--format", "json"], cwd=deploy,
-                               env=pilot_compose.host_env(secrets_dir, invites, "certification"),
-                               capture_output=True, text=True, timeout=120, check=False)
-            if r.returncode != 0:
-                return None, r.stderr.strip()[-400:]
-            models.append(json.loads(r.stdout))
-        return models, None
+        args = ["docker", "compose", "-p", "fbx"]
+        for f in pilot_compose.ORDER:
+            args += ["-f", f]
+        env = pilot_compose.host_env(secrets_dir, invites, "certification")
+        if open_registration is not None:
+            env["FBX_OPEN_REGISTRATION"] = open_registration
+        r = subprocess.run([*args, "config", "--format", "json"], cwd=deploy, env=env,
+                           capture_output=True, text=True, timeout=120, check=False)
+        if r.returncode != 0:
+            return None, r.stderr.strip()[-400:]
+        return json.loads(r.stdout), None
 
 
-def invites_of(m):
-    exchange = m["services"]["exchange"]
+def exchange_of(model):
+    exchange = model["services"]["exchange"]
     env = exchange.get("environment") or {}
-    return "FBX_REGISTRATION_INVITES" in env, "/run/fbx-invites" in {v.get("target") for v in exchange.get("volumes") or []}, env
+    return env, "/run/fbx-invites" in {v.get("target") for v in exchange.get("volumes") or []}
+
+
+def host_env_of(host):
+    r = pilot_play.sh(host.name, "cat /opt/fbx/host.env", check=False)
+    return dict(l.partition("=")[::2] for l in r.stdout.splitlines() if "=" in l)
 
 
 def switch(run, image):
@@ -90,41 +81,36 @@ def switch(run, image):
     if rc != 0:
         check("5.1b", "invites_enforced_false_opens_registration_and_true_closes_it", [f"the play with invites_enforced=false exited {rc}: {out[-600:]}"])
         return
-    r = pilot_play.sh(host.name, f"cat {DROP_IN}", check=False)
-    if r.returncode != 0:
-        problems.append(f"invites_enforced=false wrote no {DROP_IN}")
-    else:
-        files, resets = drop_in_files(r.stdout)
-        if resets != ["ExecStart=", "ExecStop="]:
-            problems.append(f"the drop-in does not clear ExecStart and ExecStop first: {resets}")
-        want = [f for f in pilot_compose.ORDER if f != "compose.invites.yaml"] + [OVERLAY]
-        for key in ("ExecStart", "ExecStop"):
-            if files.get(key) != want:
-                problems.append(f"the drop-in's {key} merges {files.get(key)}, not {want}")
-        models, error = merged(files.get("ExecStart") or want, pilot_compose.ORDER)
+    if host_env_of(host).get("FBX_OPEN_REGISTRATION") != "true":
+        problems.append(f"invites_enforced=false did not write FBX_OPEN_REGISTRATION=true to host.env: {host_env_of(host).get('FBX_OPEN_REGISTRATION')}")
+    if host.exists(DROP_IN):
+        problems.append(f"invites_enforced=false wrote {DROP_IN}: the unit's own start must stay the only start, so no later file can undo or fork it")
+    if host.exists(f"/opt/fbx/deploy/{OVERLAY}"):
+        problems.append(f"the play left {OVERLAY} on the host: an overlay that copies the exchange's environment drifts from the unit's")
+    if (pilot_compose.AWS / OVERLAY).exists():
+        problems.append(f"{OVERLAY} is still in the repository")
+    for want, label in (("true", "invites_enforced=false"), ("false", "invites_enforced=true")):
+        model, error = merged(want)
         if error is not None:
-            problems.append(f"the drop-in's files do not merge: {error}")
-        else:
-            m, unit = models
-            listed, mounted, env = invites_of(m)
-            if listed or mounted:
-                problems.append("with invites_enforced=false the exchange still reads or mounts the invite list")
-            want_env = {k: v for k, v in (unit["services"]["exchange"].get("environment") or {}).items() if k != "FBX_REGISTRATION_INVITES"}
-            if env != want_env:
-                changed = sorted(k for k in set(env) | set(want_env) if env.get(k) != want_env.get(k))
-                problems.append(f"with invites_enforced=false the exchange's environment differs from the unit's in more than the invite list: {changed}")
-    if pilot_play.sh(host.name, f"cmp -s /repo/deploy/aws/{OVERLAY} /opt/fbx/deploy/{OVERLAY}", check=False).returncode != 0:
-        problems.append(f"the play did not copy {OVERLAY} to /opt/fbx/deploy")
-    models, error = merged(pilot_compose.ORDER)
-    if error is not None or not all(invites_of(models[0])[:2]):
-        problems.append(f"the unit's own six files do not read and mount the invite list: {error}")
+            problems.append(f"the unit's own files do not merge with FBX_OPEN_REGISTRATION={want}: {error}")
+            continue
+        env, mounted = exchange_of(model)
+        if env.get("FBX_OPEN_REGISTRATION") != want:
+            problems.append(f"{label}: the exchange gets FBX_OPEN_REGISTRATION={env.get('FBX_OPEN_REGISTRATION')}, not {want}")
+        if "FBX_REGISTRATION_INVITES" not in env or not mounted:
+            problems.append(f"{label}: the exchange no longer reads and mounts the invite list, which must stay in both modes")
+    model, error = merged(None)
+    if error is None and exchange_of(model)[0].get("FBX_OPEN_REGISTRATION") != "false":
+        problems.append("with no host setting the exchange does not default to FBX_OPEN_REGISTRATION=false")
     for case, extra in (("invites_enforced=true", {"invites_enforced": "true"}), ("no invites_enforced", {})):
         pilot_play.sh(host.name, f"mkdir -p $(dirname {DROP_IN}); printf '[Service]\\n' > {DROP_IN}", check=False)
         rc, out = play(host, **extra)
         if rc != 0:
             problems.append(f"the play with {case} exited {rc}: {out[-300:]}")
         if host.exists(DROP_IN):
-            problems.append(f"the play with {case} left {DROP_IN}")
+            problems.append(f"the play with {case} left {DROP_IN}, which an older release wrote")
+        if host_env_of(host).get("FBX_OPEN_REGISTRATION") != "false":
+            problems.append(f"the play with {case} did not write FBX_OPEN_REGISTRATION=false to host.env")
     check("5.1b", "invites_enforced_false_opens_registration_and_true_closes_it", problems)
 
 

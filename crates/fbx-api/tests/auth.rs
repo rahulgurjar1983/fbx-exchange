@@ -9,6 +9,7 @@ use axum::body::{Body, Bytes};
 use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use fbx_api::auth::{Call, Holdings, Kratos, Limits, Proxy, Reply, Transport};
+use fbx_api::sign_up::{Ceilings, Count, Open, OpenLimits};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
@@ -1712,4 +1713,482 @@ async fn a_kratos_5xx_reaches_the_client_as_a_typed_503_with_retry_after_and_an_
             );
         }
     }
+}
+
+#[derive(Debug, Default)]
+struct Days(Mutex<std::collections::HashMap<Count, u32>>);
+
+impl Days {
+    fn used(&self, count: Count) -> u32 {
+        self.0
+            .lock()
+            .expect("the days")
+            .get(&count)
+            .copied()
+            .unwrap_or(0)
+    }
+}
+
+impl Ceilings for Days {
+    fn take<'a>(
+        &'a self,
+        count: Count,
+        ceiling: u32,
+    ) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + 'a>> {
+        Box::pin(async move {
+            let mut days = self.0.lock().expect("the days");
+            let used = days.entry(count).or_default();
+            if *used >= ceiling {
+                return Ok(false);
+            }
+            *used += 1;
+            Ok(true)
+        })
+    }
+
+    fn give_back<'a>(
+        &'a self,
+        count: Count,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
+            let mut days = self.0.lock().expect("the days");
+            let used = days.entry(count).or_default();
+            *used = used.saturating_sub(1);
+            Ok(())
+        })
+    }
+}
+
+#[derive(Debug)]
+struct Dial {
+    started: std::time::Instant,
+    skipped: Mutex<std::time::Duration>,
+}
+
+impl Dial {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            started: std::time::Instant::now(),
+            skipped: Mutex::new(std::time::Duration::ZERO),
+        })
+    }
+
+    fn skip(&self, by: std::time::Duration) {
+        *self.skipped.lock().expect("the dial") += by;
+    }
+}
+
+impl Holdings for Arc<Dial> {
+    fn holds_account<'a>(
+        &'a self,
+        _identity: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, String>> + Send + 'a>>
+    {
+        Box::pin(async { Ok(false) })
+    }
+
+    fn monotonic(&self) -> std::time::Duration {
+        self.started.elapsed() + *self.skipped.lock().expect("the dial")
+    }
+}
+
+struct Opened {
+    front: Front,
+    days: Arc<Days>,
+    dial: Arc<Dial>,
+}
+
+impl Opened {
+    async fn start(public: &Stub, admin: &Stub, limits: OpenLimits) -> Self {
+        let days = Arc::new(Days::default());
+        let dial = Dial::new();
+        let proxy = Proxy::new(
+            Kratos {
+                public: public.url.parse().expect("a URL"),
+                admin: admin.url.parse().expect("a URL"),
+            },
+            Arc::new(Arc::clone(&dial)),
+        )
+        .expect("the proxy builds")
+        .with_open_registration(Open::new(Arc::clone(&days) as Arc<dyn Ceilings>).with_limits(limits))
+        .expect("open registration builds");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a port");
+        let url = format!("http://{}", listener.local_addr().expect("an address"));
+        let app = proxy
+            .router()
+            .into_make_service_with_connect_info::<std::net::SocketAddr>();
+        tokio::spawn(async move { axum::serve(listener, app).await.expect("the proxy serves") });
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("a client");
+        Self {
+            front: Front { url, client },
+            days,
+            dial,
+        }
+    }
+
+    async fn register(&self, from: &str, address: &str) -> (StatusCode, Value) {
+        let body = json!({"method": "password", "traits": {"email": address}, "password": "a-long-enough-password"});
+        self.submit(from, "registration", &body).await
+    }
+
+    async fn resend(&self, from: &str, address: &str) -> (StatusCode, Value) {
+        self.submit(from, "verification", &json!({"method": "code", "email": address}))
+            .await
+    }
+
+    async fn code(&self, from: &str) -> (StatusCode, Value) {
+        self.submit(from, "verification", &json!({"method": "code", "code": "123456"}))
+            .await
+    }
+
+    async fn submit(&self, from: &str, flow: &str, body: &Value) -> (StatusCode, Value) {
+        let (status, _, answer) = self
+            .front
+            .send(
+                Method::POST,
+                &format!("/auth/self-service/{flow}?flow=f"),
+                &[("content-type", "application/json"), ("x-forwarded-for", from)],
+                body.to_string().as_bytes(),
+            )
+            .await;
+        (status, serde_json::from_slice(&answer).unwrap_or(Value::Null))
+    }
+}
+
+fn weak_passwords_refused() -> Answer {
+    Arc::new(|s| {
+        if s.method == Method::POST
+            && std::str::from_utf8(&s.body).is_ok_and(|b| b.contains("weak@"))
+        {
+            return json_answer(StatusCode::BAD_REQUEST, &json!({"ui": {"messages": []}}));
+        }
+        json_answer(StatusCode::OK, &json!({"id": "flow-1", "ui": {"nodes": []}}))
+    })
+}
+
+fn posts(stub: &Stub) -> usize {
+    stub.targets()
+        .iter()
+        .filter(|t| t.starts_with("POST "))
+        .count()
+}
+
+const HOUR: std::time::Duration = fbx_budget::OPEN_WINDOW;
+
+#[tokio::test]
+async fn open_registration_lets_an_address_that_no_list_holds_register_verify_and_resend_with_the_default_limits()
+ {
+    let public = Stub::start(weak_passwords_refused()).await;
+    let admin = Stub::start(identity(&[])).await;
+    let open = Opened::start(&public, &admin, OpenLimits::default()).await;
+    let from = "203.0.113.7";
+    assert_eq!(
+        open.register(from, "stranger@example.test").await.0,
+        StatusCode::OK
+    );
+    assert_eq!(open.code(from).await.0, StatusCode::OK);
+    assert_eq!(
+        open.resend(from, "stranger@example.test").await.0,
+        StatusCode::OK
+    );
+    assert_eq!(open.code(from).await.0, StatusCode::OK);
+    assert_eq!(posts(&public), 4, "{:?}", public.targets());
+}
+
+#[tokio::test]
+async fn an_invite_list_and_open_registration_are_two_modes_and_cannot_be_set_together() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let path = dir.path().join("invites");
+    std::fs::write(&path, "listed@example.test\n").expect("invites");
+    let public = Stub::start(ok_flow()).await;
+    let admin = Stub::start(identity(&[])).await;
+    let proxy = Proxy::new(
+        Kratos {
+            public: public.url.parse().expect("a URL"),
+            admin: admin.url.parse().expect("a URL"),
+        },
+        Arc::new(Held::new(false)),
+    )
+    .expect("the proxy builds")
+    .with_invites(path)
+    .expect("invites load");
+    let refused = proxy.with_open_registration(Open::new(Arc::new(Days::default())));
+    assert!(refused.is_err(), "both modes were accepted");
+}
+
+#[tokio::test]
+async fn open_registration_refuses_the_sign_up_over_one_networks_hourly_limit_in_plain_words_and_takes_another_network_and_the_next_hour()
+ {
+    let public = Stub::start(weak_passwords_refused()).await;
+    let admin = Stub::start(identity(&[])).await;
+    let open = Opened::start(
+        &public,
+        &admin,
+        OpenLimits {
+            registrations_per_unit: 2,
+            ..OpenLimits::default()
+        },
+    )
+    .await;
+    let from = "203.0.113.7";
+    for n in 0..2 {
+        assert_eq!(
+            open.register(from, &format!("person{n}@example.test")).await.0,
+            StatusCode::OK
+        );
+    }
+    let (status, v) = open.register(from, "person2@example.test").await;
+    assert_eq!(
+        (status, v["code"].as_str()),
+        (StatusCode::TOO_MANY_REQUESTS, Some("signup_rate")),
+        "{v}"
+    );
+    let words = v["message"].as_str().expect("words");
+    assert!(
+        words.contains("your network") && words.contains("hour"),
+        "{words}"
+    );
+    assert_eq!(posts(&public), 2, "the refused sign-up reached Kratos");
+    assert_eq!(
+        open.register("203.0.113.8", "person3@example.test").await.0,
+        StatusCode::OK,
+        "another network is not held back"
+    );
+    open.dial.skip(HOUR);
+    assert_eq!(
+        open.register(from, "person4@example.test").await.0,
+        StatusCode::OK,
+        "an hour later the network signs up again"
+    );
+}
+
+#[tokio::test]
+async fn open_registration_sends_one_address_no_more_codes_than_its_hourly_limit_whatever_its_case() {
+    let public = Stub::start(weak_passwords_refused()).await;
+    let admin = Stub::start(identity(&[])).await;
+    let open = Opened::start(
+        &public,
+        &admin,
+        OpenLimits {
+            emails_per_address: 3,
+            ..OpenLimits::default()
+        },
+    )
+    .await;
+    assert_eq!(
+        open.register("203.0.113.1", "one@example.test").await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        open.resend("203.0.113.2", "ONE@example.test").await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        open.resend("203.0.113.3", "one@example.test").await.0,
+        StatusCode::OK
+    );
+    let (status, v) = open.resend("203.0.113.4", "One@Example.Test").await;
+    assert_eq!(
+        (status, v["code"].as_str()),
+        (StatusCode::TOO_MANY_REQUESTS, Some("email_address_rate")),
+        "{v}"
+    );
+    let words = v["message"].as_str().expect("words");
+    assert!(
+        words.contains("that address") && words.contains("hour"),
+        "{words}"
+    );
+    assert_eq!(posts(&public), 3, "a fourth code request reached Kratos");
+    assert_eq!(
+        open.resend("203.0.113.4", "two@example.test").await.0,
+        StatusCode::OK,
+        "another address is not held back"
+    );
+    open.dial.skip(HOUR);
+    assert_eq!(
+        open.resend("203.0.113.4", "one@example.test").await.0,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn open_registration_sends_one_network_no_more_codes_than_its_hourly_limit_across_addresses() {
+    let public = Stub::start(weak_passwords_refused()).await;
+    let admin = Stub::start(identity(&[])).await;
+    let open = Opened::start(
+        &public,
+        &admin,
+        OpenLimits {
+            emails_per_unit: 3,
+            ..OpenLimits::default()
+        },
+    )
+    .await;
+    let from = "203.0.113.9";
+    for n in 0..3 {
+        assert_eq!(
+            open.resend(from, &format!("a{n}@example.test")).await.0,
+            StatusCode::OK
+        );
+    }
+    let (status, v) = open.resend(from, "a3@example.test").await;
+    assert_eq!(
+        (status, v["code"].as_str()),
+        (StatusCode::TOO_MANY_REQUESTS, Some("email_network_rate")),
+        "{v}"
+    );
+    assert!(
+        v["message"].as_str().expect("words").contains("your network"),
+        "{v}"
+    );
+    assert_eq!(posts(&public), 3);
+    assert_eq!(
+        open.code(from).await.0,
+        StatusCode::OK,
+        "typing the emailed code is not a send and is never held back by this limit"
+    );
+    assert_eq!(
+        open.resend("203.0.113.10", "a3@example.test").await.0,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn a_registration_counts_its_own_code_email_against_the_address() {
+    let public = Stub::start(weak_passwords_refused()).await;
+    let admin = Stub::start(identity(&[])).await;
+    let open = Opened::start(
+        &public,
+        &admin,
+        OpenLimits {
+            emails_per_address: 2,
+            ..OpenLimits::default()
+        },
+    )
+    .await;
+    assert_eq!(
+        open.register("203.0.113.1", "me@example.test").await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        open.resend("203.0.113.1", "me@example.test").await.0,
+        StatusCode::OK
+    );
+    let (status, v) = open.resend("203.0.113.1", "me@example.test").await;
+    assert_eq!(
+        (status, v["code"].as_str()),
+        (StatusCode::TOO_MANY_REQUESTS, Some("email_address_rate")),
+        "{v}"
+    );
+}
+
+#[tokio::test]
+async fn open_registration_pauses_at_the_days_ceiling_and_a_refused_sign_up_does_not_use_the_day() {
+    let public = Stub::start(weak_passwords_refused()).await;
+    let admin = Stub::start(identity(&[])).await;
+    let open = Opened::start(
+        &public,
+        &admin,
+        OpenLimits {
+            registrations_per_day: 2,
+            ..OpenLimits::default()
+        },
+    )
+    .await;
+    for n in 0..3 {
+        let (status, _) = open
+            .register("203.0.113.5", &format!("weak@example.test{n}"))
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+    assert_eq!(
+        open.days.used(Count::Registrations),
+        0,
+        "a sign-up Kratos refused took a place in the day"
+    );
+    for n in 0..2 {
+        assert_eq!(
+            open.register("203.0.113.5", &format!("p{n}@example.test")).await.0,
+            StatusCode::OK
+        );
+    }
+    let (status, v) = open.register("203.0.113.6", "late@example.test").await;
+    assert_eq!(
+        (status, v["code"].as_str()),
+        (StatusCode::TOO_MANY_REQUESTS, Some("signup_paused")),
+        "{v}"
+    );
+    assert_eq!(
+        v["message"].as_str(),
+        Some("sign-up is paused for today; try again tomorrow")
+    );
+    assert_eq!(posts(&public), 5, "the paused sign-up reached Kratos");
+    assert_eq!(open.days.used(Count::Registrations), 2);
+}
+
+#[tokio::test]
+async fn open_registration_pauses_emailed_codes_at_the_days_ceiling_and_a_typed_code_still_passes() {
+    let public = Stub::start(weak_passwords_refused()).await;
+    let admin = Stub::start(identity(&[])).await;
+    let open = Opened::start(
+        &public,
+        &admin,
+        OpenLimits {
+            emails_per_day: 2,
+            ..OpenLimits::default()
+        },
+    )
+    .await;
+    for n in 0..2 {
+        assert_eq!(
+            open.resend("203.0.113.1", &format!("p{n}@example.test")).await.0,
+            StatusCode::OK
+        );
+    }
+    let (status, v) = open.resend("203.0.113.2", "p9@example.test").await;
+    assert_eq!(
+        (status, v["code"].as_str()),
+        (StatusCode::TOO_MANY_REQUESTS, Some("email_paused")),
+        "{v}"
+    );
+    assert_eq!(
+        v["message"].as_str(),
+        Some("emailed codes are paused for today; try again tomorrow")
+    );
+    assert_eq!(open.code("203.0.113.2").await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_sign_up_refused_for_the_days_codes_gives_back_its_place_in_the_days_sign_ups() {
+    let public = Stub::start(weak_passwords_refused()).await;
+    let admin = Stub::start(identity(&[])).await;
+    let open = Opened::start(
+        &public,
+        &admin,
+        OpenLimits {
+            emails_per_day: 1,
+            ..OpenLimits::default()
+        },
+    )
+    .await;
+    assert_eq!(
+        open.register("203.0.113.1", "me@example.test").await.0,
+        StatusCode::OK
+    );
+    assert_eq!(open.days.used(Count::Registrations), 1);
+    assert_eq!(open.days.used(Count::Emails), 1);
+    let (status, v) = open.register("203.0.113.2", "you@example.test").await;
+    assert_eq!(
+        (status, v["code"].as_str()),
+        (StatusCode::TOO_MANY_REQUESTS, Some("email_paused")),
+        "{v}"
+    );
+    assert_eq!(open.days.used(Count::Registrations), 1);
+    assert_eq!(open.days.used(Count::Emails), 1);
+    assert_eq!(posts(&public), 1);
 }

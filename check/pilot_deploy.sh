@@ -327,7 +327,6 @@ grep '^ansible-playbook ' "$fake/log" | grep -qF -- "-e {\"custody_listeners\":{
   || { cat "$fake/log"; echo "FAIL: pilot-play.sh did not pass custody_listeners with the host's private address and both lists" >&2; exit 1; }
 for refused in "custody_leaf_keys=$custody" "operator_leaf_keys=$operator" "custody_leaf_keys=${custody:1} operator_leaf_keys=$operator" \
   "custody_leaf_keys=${custody^^} operator_leaf_keys=$operator" "custody_leaf_keys=$custody, operator_leaf_keys=$operator" \
-  "custody_leaf_keys=$custody operator_leaf_keys=$operator invites_enforced=false" "invites_enforced=false custody_leaf_keys=$custody operator_leaf_keys=$operator" \
   "custody_leaf_keys=$custody custody_leaf_keys=$custody operator_leaf_keys=$operator" "custody_listeners={} custody_leaf_keys=$custody operator_leaf_keys=$operator"; do
   : > "$fake/log"
   read -r -a play_args <<<"$refused"
@@ -357,7 +356,14 @@ for refused in "overlay=custody" "overlay=other custody_leaf_keys=$custody opera
 done
 play_args=()
 echo "PASS: pilot-play.sh overlay=custody runs deploy/aws/ansible/pilot-custody-overlay.yml alone with custody_listeners (W6); overlay=custody without both lists, another overlay or a repeat is refused before any call"
-echo "PASS: pilot-play.sh is W6's entry: custody_leaf_keys and operator_leaf_keys together, each 64-hex digests, become custody_listeners with the exchange host's private address from EC2; one list alone, a malformed list, a repeat, invites_enforced=false or a raw custody_listeners is refused before any call, and an address outside 172.31.0.0/16 before the play"
+for together in "custody_leaf_keys=$custody operator_leaf_keys=$operator invites_enforced=false" "invites_enforced=false custody_leaf_keys=$custody operator_leaf_keys=$operator"; do
+  : > "$fake/log"
+  read -r -a play_args <<<"$together"
+  playing > "$fake/out" 2>&1 || { cat "$fake/out"; echo "FAIL: pilot-play.sh refused $together: open registration is a setting in host.env and shares the unit's start with the custody overlay" >&2; exit 1; }
+  grep '^ansible-playbook ' "$fake/log" | grep -qF -- " -e invites_enforced=false" || { cat "$fake/log"; echo "FAIL: pilot-play.sh did not pass invites_enforced=false with the custody lists" >&2; exit 1; }
+done
+play_args=()
+echo "PASS: pilot-play.sh is W6's entry: custody_leaf_keys and operator_leaf_keys together, each 64-hex digests, become custody_listeners with the exchange host's private address from EC2, with or without invites_enforced=false; one list alone, a malformed list, a repeat or a raw custody_listeners is refused before any call, and an address outside 172.31.0.0/16 before the play"
 
 : > "$fake/log"
 as 688090942172 bash "$copy/push-images.sh" "$commit" pilot > "$fake/out"

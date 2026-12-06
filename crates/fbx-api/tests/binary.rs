@@ -4387,6 +4387,60 @@ async fn the_key_command_is_refused_in_production_before_it_connects() {
 
 const UNREACHABLE: &str = "postgres://fbx@127.0.0.1:1/nothing";
 
+async fn feedback_command(keys_url: &str, args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_fbx-exchange"))
+        .arg("feedback")
+        .args(args)
+        .env_clear()
+        .env("FBX_KEYS_URL", keys_url)
+        .output()
+        .await
+        .expect("the feedback command runs")
+}
+
+#[tokio::test]
+async fn the_feedback_command_prints_new_feedback_once_and_all_on_request_and_refuses_a_bad_argument() {
+    let (keys_url, _dir, _master, _keys) = bare_key_store().await;
+    let out = feedback_command(&keys_url, &[]).await;
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(out.stdout.is_empty(), "a store with no feedback prints nothing");
+    let keys = Keys::new(
+        connect(&keys_url).await,
+        fbx_api::keys::MasterKey::from_bytes([1; 32]),
+    );
+    keys.add_feedback(&fbx_api::support::NewFeedback {
+        identity: None,
+        view: "sign-in",
+        agent: "Browser/1.0",
+        message: "line one\nline two",
+        may_reply: false,
+    })
+    .await
+    .expect("stored");
+    let out = feedback_command(&keys_url, &[]).await;
+    assert!(out.status.success(), "{}", stderr(&out));
+    let lines: Vec<Value> = String::from_utf8(out.stdout)
+        .expect("text")
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("one JSON line each"))
+        .collect();
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0]["message"], "line one\nline two");
+    assert_eq!(lines[0]["view"], "sign-in");
+    assert_eq!(lines[0]["agent"], "Browser/1.0");
+    assert_eq!(lines[0]["may_reply"], false);
+    assert_eq!(lines[0]["identity"], Value::Null);
+    assert!(lines[0]["received_at"].as_str().is_some_and(|t| t.ends_with('Z')));
+    let again = feedback_command(&keys_url, &[]).await;
+    assert!(again.status.success() && again.stdout.is_empty(), "listed once");
+    let all = feedback_command(&keys_url, &["--all"]).await;
+    assert_eq!(String::from_utf8(all.stdout).expect("text").lines().count(), 1);
+    let bad = feedback_command(&keys_url, &["--everything"]).await;
+    assert!(!bad.status.success() && bad.stdout.is_empty());
+    assert!(stderr(&bad).contains("--everything"), "{}", stderr(&bad));
+}
+
+
 #[tokio::test]
 async fn the_key_command_refuses_a_bad_argument_by_name_before_it_connects() {
     let (_keys_url, _dir, master, _keys) = bare_key_store().await;
@@ -6299,6 +6353,57 @@ async fn an_invite_file_that_cannot_work_refuses_the_start_naming_the_setting() 
         assert!(stderr.contains("FBX_REGISTRATION_INVITES"), "{stderr}");
         assert!(!stderr.contains("not-an-address"), "{stderr}");
     }
+}
+
+#[tokio::test]
+async fn an_open_registration_setting_that_cannot_work_refuses_the_start_naming_the_setting() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let csrf = write(dir.path(), "csrf.key", &"cd".repeat(32));
+    let csrf = csrf.display().to_string();
+    let kratos = [
+        ("FBX_KRATOS_PUBLIC_URL", "http://127.0.0.1:1/"),
+        ("FBX_KRATOS_ADMIN_URL", "http://127.0.0.1:1/"),
+        ("FBX_CSRF_KEY_FILE", csrf.as_str()),
+        ("FBX_PAGE_ORIGIN", "http://127.0.0.1:8080"),
+    ];
+    for (value, with_kratos) in [("yes", true), ("TRUE", true), ("", true), ("true", false)] {
+        let mut overrides = vec![("FBX_OPEN_REGISTRATION", value)];
+        if with_kratos {
+            overrides.extend(kratos);
+        }
+        let mut x = exchange_with(SYNCED, &overrides).await;
+        let stderr = x.exit().await;
+        assert!(stderr.contains("FBX_OPEN_REGISTRATION"), "{value:?}: {stderr}");
+    }
+}
+
+#[tokio::test]
+async fn open_registration_starts_without_reading_an_invite_list_and_false_keeps_the_list() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let csrf = write(dir.path(), "csrf.key", &"cd".repeat(32));
+    let csrf = csrf.display().to_string();
+    let missing = dir.path().join("missing").display().to_string();
+    let kratos = [
+        ("FBX_KRATOS_PUBLIC_URL", "http://127.0.0.1:1/"),
+        ("FBX_KRATOS_ADMIN_URL", "http://127.0.0.1:1/"),
+        ("FBX_CSRF_KEY_FILE", csrf.as_str()),
+        ("FBX_PAGE_ORIGIN", "http://127.0.0.1:8080"),
+    ];
+    let mut open = vec![
+        ("FBX_OPEN_REGISTRATION", "true"),
+        ("FBX_REGISTRATION_INVITES", missing.as_str()),
+    ];
+    open.extend(kratos);
+    let mut x = exchange_with(SYNCED, &open).await;
+    x.serving().await;
+    let mut closed = vec![
+        ("FBX_OPEN_REGISTRATION", "false"),
+        ("FBX_REGISTRATION_INVITES", missing.as_str()),
+    ];
+    closed.extend(kratos);
+    let mut x = exchange_with(SYNCED, &closed).await;
+    let stderr = x.exit().await;
+    assert!(stderr.contains("FBX_REGISTRATION_INVITES"), "{stderr}");
 }
 
 #[tokio::test]
