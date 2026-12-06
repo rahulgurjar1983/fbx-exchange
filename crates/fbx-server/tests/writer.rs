@@ -10946,6 +10946,262 @@ const PILOT_A002_BTC: &str = "bc1q5qp2qq4qq2sq9gqz5qp2qq4qq2sq9gqz72pvtg";
 const PILOT_RAILS: [&str; 3] = ["BTC/bitcoin", "USDT/ethereum", "ETH/ethereum"];
 const JOURNEY_SATS: i128 = 30_000;
 
+fn recovery_resume(rail: &str) -> CustodyEvent {
+    mainnet_journal()
+        .into_iter()
+        .skip_while(|record| !matches!(record.body, Body::RegionLossRecovery { .. }))
+        .find_map(|record| match record.body {
+            Body::Custody(CustodyEvent::Pilot(pilot))
+                if matches!(pilot.as_ref(), PilotEvent::Kind(PilotKind::RailResumed { rail: named, .. }) if named == rail) =>
+            {
+                Some(CustodyEvent::Pilot(pilot))
+            }
+            _ => None,
+        })
+        .expect("the recovery fixture has a two-key resume for the rail")
+}
+
+async fn recovery_resume_refused(writer: &mut Writer, rail: &str) {
+    let before = writer.head();
+    let refusal = writer
+        .pilot_inventory(recovery_resume(rail), UtcMicros::new(PILOT_NOW))
+        .await
+        .expect_err("the writer has not finished its startup audit");
+    assert!(
+        refusal.is_refused() && refusal.reason().is_some(),
+        "{refusal}"
+    );
+    assert_eq!(
+        refusal.refusal_detail(),
+        Some(
+            "the rail stays paused until this exchange finishes checking the archive from the beginning"
+        )
+    );
+    assert_eq!(writer.head(), before, "the refusal writes nothing");
+    println!("{rail}: {refusal}; journal head unchanged at {before}");
+}
+
+async fn recovery_trade(writer: &mut Writer, client: u64) {
+    let mut j = Journey { now: PILOT_NOW };
+    let order = journey_accepted(
+        writer,
+        &mut j,
+        place(PILOT_A001, client, Side::Buy, 10_100_000, 1),
+    )
+    .await;
+    assert_eq!(
+        journey_reply(
+            writer,
+            &mut j,
+            Request::Cancel {
+                account: PILOT_A001,
+                order,
+            }
+        )
+        .await,
+        Reply::Cancelled { order }
+    );
+    writer
+        .archive()
+        .await
+        .expect("the trade requests are archived");
+}
+
+async fn recovery_genesis_audit(w: &World, writer: &mut Writer) {
+    let upto = writer.acknowledged().expect("the archived head");
+    let page = Archiver::walk_page(&reader(w).await, &w.store, None, Some(upto), trusted_now())
+        .await
+        .expect("the genesis audit");
+    let segments: i64 = connect(&w.admin_url)
+        .await
+        .query_one(
+            "SELECT count(*) FROM segment WHERE last <= $1",
+            &[&i64::try_from(upto.position.seq()).expect("a sequence")],
+        )
+        .await
+        .expect("the archive segment count")
+        .get(0);
+    assert_eq!(page.through, Some(upto));
+    assert!(
+        page.done && page.expired == 0 && page.breach.is_none(),
+        "{page:?}"
+    );
+    assert_eq!(
+        page.checked,
+        u64::try_from(segments).expect("segment count")
+    );
+    writer.note_walk(&page).await.expect("record the full walk");
+    println!(
+        "genesis audit checked {} segments through {}",
+        page.checked, upto.position
+    );
+}
+
+#[tokio::test]
+async fn recovery_rail_gate_refuses_a_forged_head_checkpoint_until_genesis_is_audited() {
+    let w = world().await;
+    let mut writer = mainnet_writer(&w, PILOT_RESUMED - PILOT_RAILS.len()).await;
+    let prior = writer.archive().await.expect("archive").expect("head");
+    let reader = reader(&w).await;
+    let prior_key = reader
+        .segment_ending_at(prior.position)
+        .await
+        .expect("segment");
+    let prior_time = trusted_now();
+    w.store
+        .publish_audit_checkpoint(prior, prior_key, prior_time)
+        .await
+        .expect("older checkpoint");
+    recovery_trade(&mut writer, 2).await;
+    let head = writer.acknowledged().expect("the newer head");
+    let key = reader
+        .segment_ending_at(head.position)
+        .await
+        .expect("segment");
+    assert!(head.position.seq() > prior.position.seq());
+    let at = UtcMicros::new(prior_time.get() + 1);
+    w.store
+        .publish_audit_checkpoint(head, key, at)
+        .await
+        .expect("add a newer, hash-linked checkpoint without auditing the archive");
+    writer
+        .release()
+        .await
+        .expect("let the recovery verifier hold the lease");
+
+    let mut db = JournalDb::connect(&w.writer_url, "r2", LEASE)
+        .await
+        .expect("lease");
+    let r2 = fbx_io::restore::verify(&mut db, &reader, &w.store, at, 0)
+        .await
+        .expect("R2 accepts the forged newest checkpoint");
+    assert_eq!(r2.from, Some(head));
+    assert_eq!(r2.head, head);
+    assert_eq!(r2.segments, 0);
+    println!(
+        "R2 accepted the forged checkpoint at {} and checked {} segments",
+        head.position, r2.segments
+    );
+    db.release().await.expect("release");
+    let db = JournalDb::connect(&w.writer_url, "restored", LEASE)
+        .await
+        .expect("lease");
+    let mut writer = Writer::start_from_launch(
+        db,
+        w.store.clone(),
+        head.position.generation(),
+        UtcMicros::new(PILOT_NOW),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("the restored writer starts");
+    recovery_resume_refused(&mut writer, "BTC/bitcoin").await;
+    recovery_trade(&mut writer, 3).await;
+    recovery_genesis_audit(&w, &mut writer).await;
+    let at = writer
+        .pilot_inventory(
+            recovery_resume("BTC/bitcoin"),
+            UtcMicros::new(PILOT_NOW + 2_000_000),
+        )
+        .await
+        .expect("the same signed resume is accepted after the clean audit");
+    assert_eq!(writer.head(), at);
+    println!("signed BTC resume accepted after the audit at {at}");
+    writer.archive().await.expect("archive the resume");
+    let mut j = Journey {
+        now: PILOT_NOW + 2_000_000,
+    };
+    let mut restarted = journey_restart(&w, writer, "restart", &mut j).await;
+    recovery_resume_refused(&mut restarted, "USDT/ethereum").await;
+    restarted.release().await.expect("release");
+}
+
+#[tokio::test]
+async fn recovery_rail_gate_stays_closed_after_a_planted_prefix_breach_and_restart() {
+    let w = world().await;
+    let mut writer = mainnet_writer(&w, PILOT_RESUMED - PILOT_RAILS.len()).await;
+    writer
+        .archive()
+        .await
+        .expect("archive the recovered journal");
+    recovery_resume_refused(&mut writer, "BTC/bitcoin").await;
+    recovery_trade(&mut writer, 2).await;
+    recovery_trade(&mut writer, 3).await;
+    let prefix = segment_key(&w, 0).await;
+    let s3 = test_s3();
+    let marker = s3
+        .delete_object()
+        .bucket(&w.bucket)
+        .key(prefix.to_string())
+        .send()
+        .await
+        .expect("plant a delete marker on the first segment");
+    let reader = reader(&w).await;
+    let page = Archiver::walk_page(
+        &reader,
+        &w.store,
+        None,
+        writer.acknowledged(),
+        trusted_now(),
+    )
+    .await
+    .expect("walk the prefix");
+    assert_eq!(page.breach.as_ref().map(|breach| breach.key), Some(prefix));
+    let error = writer
+        .note_walk(&page)
+        .await
+        .expect_err("the breach stops the writer");
+    assert!(error.is_integrity_breach(), "{error}");
+    let before = writer.head();
+    let refusal = writer
+        .pilot_inventory(
+            recovery_resume("BTC/bitcoin"),
+            UtcMicros::new(PILOT_NOW + 2_000_000),
+        )
+        .await
+        .expect_err("the stopped writer refuses the resume");
+    assert!(refusal.is_stopped(), "{refusal}");
+    assert_eq!(writer.head(), before);
+    let refusal = writer
+        .handle(
+            pilot_buy(),
+            UtcMicros::new(PILOT_NOW + 2_000_000),
+            PILOT_REF,
+        )
+        .await
+        .expect_err("the breach stops trading");
+    assert!(refusal.is_stopped(), "{refusal}");
+    drop(writer);
+
+    s3.delete_object()
+        .bucket(&w.bucket)
+        .key(prefix.to_string())
+        .version_id(marker.version_id().expect("marker version"))
+        .send()
+        .await
+        .expect("remove the marker so only the recorded breach blocks the restart");
+    advance_lease_clock(&w.admin_url, PAST_LEASE).await;
+    let db = JournalDb::connect(&w.writer_url, "restart", LEASE)
+        .await
+        .expect("lease");
+    let Err(refusal) = Writer::start_from_launch(
+        db,
+        w.store.clone(),
+        before.generation(),
+        UtcMicros::new(PILOT_NOW + 3_000_000),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    else {
+        panic!("the recorded prefix breach allowed the next writer to start");
+    };
+    assert!(
+        refusal.is_integrity_breach() && refusal.to_string().contains(&prefix.to_string()),
+        "{refusal}"
+    );
+    println!("restart refused: {refusal}");
+}
+
 fn signed_journey_address(fixture: &[Record]) -> Body {
     let template = fixture
         .iter()
