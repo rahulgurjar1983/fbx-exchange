@@ -10765,6 +10765,16 @@ async fn mainnet_writer_with(
     records: &[Record],
     additional: &[(Option<AccountId>, Body)],
 ) -> Writer {
+    try_mainnet_writer_with(w, records, additional)
+        .await
+        .expect("a replay from the launch")
+}
+
+async fn try_mainnet_writer_with(
+    w: &World,
+    records: &[Record],
+    additional: &[(Option<AccountId>, Body)],
+) -> Result<Writer, WriterError> {
     let mut db = JournalDb::connect(&w.writer_url, "fixture", LEASE)
         .await
         .expect("the lease is free");
@@ -10793,7 +10803,6 @@ async fn mainnet_writer_with(
         TEST_CLOCK_ERROR_NS,
     )
     .await
-    .expect("a replay from the launch")
 }
 
 /// A limit buy by `a001` with a client id it has not used, under its own sell at 10 200 000.
@@ -17057,4 +17066,106 @@ async fn an_ambiguous_withdrawal_resolved_with_the_tool_s_record_returns_the_hol
         .expect("both operators");
     assert_eq!(w27_books(&mut writer).0, WithdrawalState::Failed);
     replays_alike(&w, writer).await;
+}
+
+/// The pin of the fixture's journal at its record `PILOT_RESUMED`: its launch hash, that
+/// record's generation and its two keys.
+fn fixture_pin(fixture: &[Record]) -> fbx_operator::Pin {
+    let mut operators = operators().map(|k| operator_key(&k));
+    operators.sort();
+    fbx_operator::Pin {
+        launch_hash: fixture[0].hash().expect("the launch hash"),
+        generation: fixture[PILOT_RESUMED - 1].position.generation(),
+        mainnet: true,
+        operators,
+    }
+}
+
+/// A seat's `deposit_address` the operator tool drafts from `fields` and both operators sign.
+fn tool_seat_body(pin: &fbx_operator::Pin, fields: &[(&str, &str)], nonce: u128) -> Body {
+    let fields: Vec<(String, String)> = fields
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect();
+    let mut request =
+        fbx_operator::draft("deposit_address", &fields, pin, nonce).expect("a seat address");
+    let message = fbx_operator::message(&request).expect("the message");
+    let keys = operators();
+    for key in &keys {
+        fbx_operator::add_signature(
+            &mut request,
+            operator_key(key),
+            key.sign(&message).to_bytes(),
+        )
+        .expect("a signature");
+    }
+    Body::Custody(fbx_operator::event(&request).expect("an event"))
+}
+
+const A002_ETH: &str = "0x7a1f2b3c4d5e60718293a4b5c6d7e8f901234567";
+
+#[tokio::test]
+async fn a_seat_address_the_tool_signs_is_taken_on_replay_and_one_signed_for_another_seat_is_refused()
+ {
+    let fixture = mainnet_journal();
+    let pin = fixture_pin(&fixture);
+    let seat = |account: AccountId, rail: &str, address: &str, index: Option<&str>, nonce| {
+        let account = format!("{:032x}", account.get());
+        let mut fields = vec![
+            ("account", account.as_str()),
+            ("rail", rail),
+            ("address", address),
+        ];
+        fields.extend(index.map(|i| ("index", i)));
+        tool_seat_body(&pin, &fields, nonce)
+    };
+    let w = world().await;
+    let mut writer = try_mainnet_writer_with(
+        &w,
+        &fixture[..PILOT_RESUMED],
+        &[
+            (
+                Some(PILOT_A002),
+                seat(PILOT_A002, "BTC/bitcoin", PILOT_A002_BTC, None, 0x7001),
+            ),
+            (
+                Some(PILOT_A002),
+                seat(PILOT_A002, "USDT/ethereum", A002_ETH, Some("2"), 0x7002),
+            ),
+        ],
+    )
+    .await
+    .expect("the tool-signed seat addresses replay");
+    for (rail, address) in [("BTC/bitcoin", PILOT_A002_BTC), ("USDT/ethereum", A002_ETH)] {
+        assert_eq!(
+            writer.request_address(PILOT_A002, rail).expect("an ask"),
+            AddressAsk::Bound(address.to_owned()),
+            "{rail}: the writer holds the address the tool signed"
+        );
+    }
+    let other = world().await;
+    let refused = try_mainnet_writer_with(
+        &other,
+        &fixture[..PILOT_RESUMED],
+        &[(
+            Some(PILOT_A002),
+            seat(
+                AccountId::new(0xa003),
+                "BTC/bitcoin",
+                PILOT_A002_BTC,
+                None,
+                0x7003,
+            ),
+        )],
+    )
+    .await;
+    let Err(error) = refused else {
+        panic!("signatures made for a003 bound an address to a002");
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("carries both operators' signatures"),
+        "{error}"
+    );
 }

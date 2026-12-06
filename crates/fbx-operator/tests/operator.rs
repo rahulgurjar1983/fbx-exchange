@@ -565,3 +565,391 @@ fn an_agent_answer_longer_than_any_signature_is_refused_without_reading_it() {
     assert!(error.to_string().contains("too long"), "{error}");
     server.join().expect("the fake agent");
 }
+
+const A003: &str = "0000000000000000000000000000a003";
+const A003_BTC: &str = "bc1q5qp2qq4qq2sq9gqz5qp2qq4qq2sq9gqz72pvtg";
+const A003_ETH: &str = "0x7a1f2b3c4d5e60718293a4b5c6d7e8f901234567";
+
+fn vector_bodies(kind: &str) -> Vec<(String, serde_json::Value)> {
+    let doc: serde_json::Value = serde_json::from_str(include_str!(
+        "../../fbx-journal/tests/record_lines_mainnet.json"
+    ))
+    .expect("the mainnet vectors");
+    doc["journals"][0]["lines"]
+        .as_array()
+        .expect("lines")
+        .iter()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l["line"].as_str().expect("a line")))
+        .map(|l| l.expect("a line's JSON"))
+        .filter(|l| l["kind"] == kind)
+        .map(|l| {
+            (
+                l["account"].as_str().expect("an account").to_owned(),
+                l["body"].clone(),
+            )
+        })
+        .collect()
+}
+
+fn vector_request(kind: &str, account: &str, body: &serde_json::Value, pin: &Pin) -> Request {
+    let text = |name: &str| body[name].as_str().expect(name).to_owned();
+    let mut given = vec![
+        ("rail".to_owned(), text("rail")),
+        ("address".to_owned(), text("address")),
+    ];
+    if kind == "house_address" {
+        given.push(("asset".to_owned(), text("asset")));
+    } else {
+        given.push(("account".to_owned(), account.to_owned()));
+        if let Some(index) = body["index"].as_u64() {
+            given.push(("index".to_owned(), index.to_string()));
+        }
+    }
+    let nonce = u128::from_str_radix(&text("nonce"), 16).expect("a nonce");
+    fbx_operator::draft(kind, &given, pin, nonce).unwrap_or_else(|e| panic!("{kind} drafts: {e}"))
+}
+
+#[test]
+fn the_tool_reproduces_the_vectors_indexed_house_addresses_and_signed_seat_addresses_exactly() {
+    let pin = vector_pin();
+    let h = Harness::new(&[0, 1]);
+    let mut seen = Vec::new();
+    for kind in ["house_address", "deposit_address"] {
+        let vectors = vector_bodies(kind);
+        assert!(!vectors.is_empty(), "the vectors hold {kind} records");
+        for (account, body) in vectors {
+            let mut request = vector_request(kind, &account, &body, &pin);
+            for n in 0..2 {
+                fbx_operator::sign(&mut request, &pin, &h.agent(), &h.key(n))
+                    .unwrap_or_else(|e| panic!("{kind} signs: {e}"));
+            }
+            assert_eq!(
+                request.body, body,
+                "{kind} on {}: the body and both signatures the checker made",
+                body["rail"]
+            );
+            fbx_operator::verify(&request, &pin)
+                .unwrap_or_else(|e| panic!("{kind} on {} verifies: {e}", body["rail"]));
+            seen.push((kind, body["rail"].as_str().expect("a rail").to_owned()));
+        }
+    }
+    for wanted in [
+        ("house_address", "BTC/bitcoin"),
+        ("house_address", "USDT/ethereum"),
+        ("house_address", "ETH/ethereum"),
+        ("deposit_address", "BTC/bitcoin"),
+        ("deposit_address", "USDT/ethereum"),
+    ] {
+        assert!(
+            seen.iter().any(|(k, r)| (*k, r.as_str()) == wanted),
+            "{wanted:?} is among the vectors the tool reproduced: {seen:?}"
+        );
+    }
+}
+
+fn seat(pin: &Pin, nonce: u128) -> Request {
+    fbx_operator::draft(
+        "deposit_address",
+        &fields(&[
+            ("account", A003),
+            ("rail", "BTC/bitcoin"),
+            ("address", A003_BTC),
+        ]),
+        pin,
+        nonce,
+    )
+    .expect("a seat address drafts")
+}
+
+#[test]
+fn a_seat_address_with_one_signature_a_strangers_signature_or_another_seats_account_is_refused() {
+    let pin = vector_pin();
+    let h = Harness::new(&[0, 1]);
+    let mut one = seat(&pin, 0x5001);
+    fbx_operator::sign(&mut one, &pin, &h.agent(), &h.key(0)).expect("one signature");
+    let error = fbx_operator::verify(&one, &pin).expect_err("one of two signatures");
+    assert!(
+        error.to_string().contains("needs 2 signatures; it has 1"),
+        "{error}"
+    );
+    let mut both = seat(&pin, 0x5002);
+    for n in 0..2 {
+        fbx_operator::sign(&mut both, &pin, &h.agent(), &h.key(n)).expect("a signature");
+    }
+    fbx_operator::verify(&both, &pin).expect("both operators signed this seat's address");
+    let mut elsewhere: serde_json::Value =
+        serde_json::from_str(&both.to_json()).expect("the request file");
+    elsewhere["account"] = "0000000000000000000000000000a004".into();
+    let elsewhere = Request::parse(&elsewhere.to_string()).expect("a request file");
+    let error = fbx_operator::verify(&elsewhere, &pin)
+        .expect_err("a signature made for one seat binds no other");
+    assert!(error.to_string().contains("signature"), "{error}");
+    assert_ne!(
+        fbx_operator::message(&both).expect("a message"),
+        fbx_operator::message(&elsewhere).expect("a message"),
+        "the signed bytes name the seat"
+    );
+    let stranger = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+    let stranger_key = OperatorKey::from_bytes(stranger.verifying_key().to_bytes());
+    let mut forged = seat(&pin, 0x5003);
+    fbx_operator::sign(&mut forged, &pin, &h.agent(), &h.key(0)).expect("a real signature");
+    let message = fbx_operator::message(&forged).expect("a message");
+    {
+        use ed25519_dalek::Signer;
+        fbx_operator::add_signature(
+            &mut forged,
+            stranger_key,
+            stranger.sign(&message).to_bytes(),
+        )
+        .expect("the file takes it");
+    }
+    let error = fbx_operator::verify(&forged, &pin).expect_err("a stranger's key");
+    assert!(
+        error.to_string().contains("unknown or invalid operator"),
+        "{error}"
+    );
+    let nowhere = Agent::new(Path::new("/nonexistent/agent.sock"));
+    let error = fbx_operator::sign(&mut seat(&pin, 0x5004), &pin, &nowhere, &stranger_key)
+        .expect_err("not this journal's key");
+    assert!(
+        error
+            .to_string()
+            .contains("not one of this journal's operator keys"),
+        "{error}"
+    );
+}
+
+#[test]
+fn the_tool_sets_a_house_address_index_and_takes_a_seat_index_only_where_the_rail_needs_one() {
+    let pin = vector_pin();
+    let draft =
+        |kind: &str, pairs: &[(&str, &str)]| fbx_operator::draft(kind, &fields(pairs), &pin, 3);
+    let refused = |result: Result<Request, fbx_operator::Error>, words: &str| {
+        let error = result.expect_err(words);
+        assert!(error.to_string().contains(words), "{words}: {error}");
+    };
+    refused(
+        draft(
+            "house_address",
+            &[
+                ("rail", "BTC/bitcoin"),
+                ("asset", "BTC"),
+                ("address", A003_BTC),
+                ("index", "0"),
+            ],
+        ),
+        "the tool sets a house address's index",
+    );
+    refused(
+        draft(
+            "deposit_address",
+            &[
+                ("account", A003),
+                ("rail", "BTC/bitcoin"),
+                ("address", A003_BTC),
+                ("index", "1"),
+            ],
+        ),
+        "a Bitcoin seat address has no index",
+    );
+    refused(
+        draft(
+            "deposit_address",
+            &[
+                ("account", A003),
+                ("rail", "USDT/ethereum"),
+                ("address", A003_ETH),
+            ],
+        ),
+        "an Ethereum seat address needs its index",
+    );
+    refused(
+        draft(
+            "deposit_address",
+            &[
+                ("account", A003),
+                ("rail", "USDT/ethereum"),
+                ("address", A003_ETH),
+                ("index", "0"),
+            ],
+        ),
+        "index 0 is the house's",
+    );
+    refused(
+        draft(
+            "deposit_address",
+            &[("rail", "BTC/bitcoin"), ("address", A003_BTC)],
+        ),
+        "a seat address needs its account",
+    );
+    refused(
+        draft(
+            "deposit_address",
+            &[
+                ("account", "a003"),
+                ("rail", "BTC/bitcoin"),
+                ("address", A003_BTC),
+            ],
+        ),
+        "an account is 32 hex characters",
+    );
+    refused(
+        draft(
+            "pilot_account_enrolled",
+            &[("account", A003), ("seat", "maker"), ("index", "1")],
+        ),
+        "only a house or seat address has an index",
+    );
+    let house = draft(
+        "house_address",
+        &[
+            ("rail", "ETH/ethereum"),
+            ("asset", "ETH"),
+            ("address", A003_ETH),
+        ],
+    )
+    .expect("a house address");
+    assert_eq!(house.body["index"], 0, "the Ethereum house is index 0");
+    let seat = draft(
+        "deposit_address",
+        &[
+            ("account", A003),
+            ("rail", "USDT/ethereum"),
+            ("address", A003_ETH),
+            ("index", "2"),
+        ],
+    )
+    .expect("an Ethereum seat address");
+    assert_eq!(seat.body["index"], 2);
+    assert!(
+        seat.body.get("account").is_none(),
+        "the account is outside the body"
+    );
+}
+
+#[test]
+fn a_seat_address_is_shown_signed_and_dry_run_like_any_record_but_is_never_posted() {
+    let pin = vector_pin();
+    let words = fbx_operator::describe(
+        &fbx_operator::draft(
+            "deposit_address",
+            &fields(&[
+                ("account", A003),
+                ("rail", "USDT/ethereum"),
+                ("address", A003_ETH),
+                ("index", "2"),
+            ]),
+            &pin,
+            0x6001,
+        )
+        .expect("a draft"),
+    )
+    .expect("words");
+    for shown in [A003, A003_ETH, "USDT/ethereum", "index 2", "both operators"] {
+        assert!(words.contains(shown), "{shown} is in: {words}");
+    }
+    let house = fbx_operator::describe(
+        &fbx_operator::draft(
+            "house_address",
+            &fields(&[
+                ("rail", "BTC/bitcoin"),
+                ("asset", "BTC"),
+                ("address", A003_BTC),
+            ]),
+            &pin,
+            0x6002,
+        )
+        .expect("a draft"),
+    )
+    .expect("words");
+    assert!(house.contains("index null"), "{house}");
+
+    let dir = tempfile::tempdir().expect("a directory");
+    let pin_file = dir.path().join("journal.pin");
+    std::fs::write(&pin_file, pin.to_json()).expect("pin");
+    let out = dir.path().join("seat.json");
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_fbx-operator"))
+            .args(args)
+            .env("SSH_AUTH_SOCK", "/nonexistent/agent.sock")
+            .output()
+            .expect("runs")
+    };
+    let pin_arg = pin_file.to_str().expect("path");
+    let out_arg = out.to_str().expect("path");
+    let drafted = run(&[
+        "draft",
+        "deposit_address",
+        "--pin",
+        pin_arg,
+        "--set",
+        &format!("account={A003}"),
+        "--set",
+        "rail=BTC/bitcoin",
+        "--set",
+        &format!("address={A003_BTC}"),
+        "--out",
+        out_arg,
+        "--dry-run",
+    ]);
+    assert!(drafted.status.success(), "{drafted:?}");
+    assert!(!out.exists(), "a dry-run draft writes no file");
+    assert!(String::from_utf8_lossy(&drafted.stdout).contains(A003));
+    let h = Harness::new(&[0, 1]);
+    let mut signed = seat(&pin, 0x6003);
+    for n in 0..2 {
+        fbx_operator::sign(&mut signed, &pin, &h.agent(), &h.key(n)).expect("a signature");
+    }
+    std::fs::write(&out, signed.to_json()).expect("the signed file");
+    let before = std::fs::read(&out).expect("the file");
+    let key = dir.path().join("op1.pub");
+    std::fs::write(&key, openssh_key(SECRETS[0], "k").1).expect("key");
+    let dry_sign = run(&[
+        "sign",
+        out_arg,
+        "--pin",
+        pin_arg,
+        "--public-key",
+        key.to_str().expect("path"),
+        "--dry-run",
+    ]);
+    assert!(
+        dry_sign.status.success(),
+        "a dry-run sign asks no agent: {dry_sign:?}"
+    );
+    assert_eq!(
+        std::fs::read(&out).expect("the file"),
+        before,
+        "and changes no file"
+    );
+    for dry in [false, true] {
+        let mut args = vec![
+            "submit",
+            out_arg,
+            "--pin",
+            pin_arg,
+            "--server",
+            "https://127.0.0.1:1",
+            "--ca",
+            "/nonexistent",
+            "--cert",
+            "/nonexistent",
+            "--key",
+            "/nonexistent",
+        ];
+        if dry {
+            args.push("--dry-run");
+        }
+        let submit = run(&args);
+        assert!(
+            !submit.status.success(),
+            "a seat address is not posted: {submit:?}"
+        );
+        let stderr = String::from_utf8_lossy(&submit.stderr);
+        assert!(stderr.contains("address call"), "dry {dry}: {stderr}");
+        assert!(
+            !stderr.contains("reading"),
+            "dry {dry}: reached for a file: {stderr}"
+        );
+    }
+}
