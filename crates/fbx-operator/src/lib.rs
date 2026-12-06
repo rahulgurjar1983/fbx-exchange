@@ -117,9 +117,10 @@ fn generation_of(text: &str) -> Result<Generation, Error> {
 }
 
 /// A record on its way to the journal: its kind, the journal and generation it is signed for,
-/// and its body, `operators` holding the signatures collected so far. A seat's
-/// `deposit_address` also names the seat's account, which the journal holds outside the body and
-/// the signed bytes include.
+/// and its body, `operators` holding the signatures collected so far.
+///
+/// A seat's `deposit_address` also names the seat's account, which the journal holds outside the
+/// body and the signed bytes include.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request {
     /// The record kind.
@@ -409,9 +410,11 @@ pub fn needed(request: &Request) -> Result<usize, Error> {
     Ok(if request.kind == "rail_paused" { 1 } else { 2 })
 }
 
-/// The exact bytes each operator signs: the kind's tag, the launch hash, the generation, for a
-/// seat address the seat's account, and the body without `operators` (record format 2, "Pilot
-/// signatures"; plan 1zr section 4, "Both operators sign every seat address").
+/// The exact bytes each operator signs: the kind's tag, the launch hash, the generation and the
+/// body without `operators` (record format 2, "Pilot signatures").
+///
+/// A seat address's bytes also name the seat's account after the generation (plan 1zr section 4,
+/// "Both operators sign every seat address").
 ///
 /// # Errors
 ///
