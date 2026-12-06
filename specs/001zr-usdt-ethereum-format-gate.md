@@ -559,6 +559,15 @@ exists and G5 waits for S6.
   position, shared by both kinds, as section 4's key column says. A replay that meets a second
   record with a seen `client_id` refuses it; answering an equal repeat is the request call's,
   which S6 adds.
+- **What a request counts and where it stops.** A sweep's sweepable amount and a sweep's top-up
+  cap count an operation once while it is open (requested, sending or in flight) and once per
+  live completion; a paid-twice record or a `paid` resolution cannot count before S4 books
+  them. A request is refused while its own rail is paused, so a paused USDT rail still takes a
+  top-up. A top-up names an open sweep whose source is its destination, which also proves the
+  destination a bound seat address of the sweep's network. A request carries no signature: the
+  writer books it without the operators' signatures, as it books `attempt_authorized`. A house
+  operation's preparation needs no active owner wallet, since every destination it may pay is an
+  address of ours.
 - **The three kinds reach the database in S3.** `record_kind` gains `sweep_requested`,
   `top_up_requested` and `attempt_execution_failed` in migration `V21`, and `fbx_append` is
   redefined to know them as format-2 kinds, so a format-1 line naming one is refused as a
