@@ -11,7 +11,7 @@ FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f0
 ARG DEBIAN_SNAPSHOT
 COPY --from=snapshot --chmod=755 apt-snapshot /usr/local/sbin/apt-snapshot
 RUN apt-snapshot ca-certificates chrony
-RUN install -d -m 1777 /var/lib/fbx
+RUN install -d -m 0770 -o 65532 -g 65532 /var/lib/fbx
 COPY --from=build /src/target/release/fbx-exchange /usr/local/bin/fbx-exchange
 COPY --chmod=755 deploy/fbx-chronyc /usr/local/bin/fbx-chronyc
 USER 65532:65532

@@ -146,6 +146,7 @@ services:
   exchange:
     image: fbx-exchange:${FBX_TAG:-local}
     <<: [*hardened, *secrets-owner]
+    group_add: ["65532"]
     read_only: true
     tmpfs: [/tmp]
     depends_on:
