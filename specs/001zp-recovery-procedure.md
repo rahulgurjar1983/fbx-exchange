@@ -695,13 +695,17 @@ walk is **clean from genesis** exactly when it returns `Ok` with `done == true`,
 `through == upto` (the acknowledged head), and `complete_prefix && expired == 0` at the final
 page (`http.rs:2789-2820`). `complete_prefix` (`http.rs:2285`) starts `true` and is cleared by
 any expired segment in any page, so it carries the whole prefix's verdict in-process. A
-**breach** (`page.breach`) is handed to the writer's `note_walk` (`writer.rs:660`), which
-records it under the lease and stops the writer; `Archiver::reconcile` (`archive.rs:52`) then
-refuses every later start, and the durable row is `archive_walk.breach` (migration V19/V21).
-Today nothing in the process tells a caller "this process completed a clean genesis audit":
-`complete_prefix` and `from` are locals of the walk future. There is also no durable
-"completed cleanly from genesis" bit: `through` alone cannot express it, because a prefix with
-an expired segment still advances `through`.
+**breach** (`page.breach`) goes to the writer's `note_walk`. The writer places a local
+`archive-breach` marker before attempting to record the breach under its PostgreSQL lease,
+then stops. `Archiver::reconcile` refuses subsequent starts when `archive_walk.breach` is
+set. The local marker also blocks resumes after a failed database write, even when a later
+startup audit finishes cleanly. The independent R12 full walk must pass before an operator
+removes the marker using the runbook.
+
+The writer can tell whether this process completed a clean genesis audit. That verdict lives
+in the writer for the active generation. The database reporting mark `through` can advance
+across expired segments, so the writer derives its verdict from the pages read during this
+process.
 
 ### 13.2 The design: a writer-side gate, carried like the existing latches
 
@@ -710,9 +714,9 @@ walked to the writer over its existing `NoteWalk` service command. The writer co
 pages from genesis, discards progress across an expired segment, and marks the audit clean only
 when the last page reaches the walk's acknowledged head in the writer's generation. A database
 reporting mark can suppress a duplicate write of the mark. It cannot stand in for any page.
-The writer's existing stop latch handles a breach, and the persisted breach prevents every
-later start. Command serialization gives the audit verdict and the resume one ordering at the
-writer.
+The writer's existing stop latch handles a breach. PostgreSQL refuses later starts on a
+recorded breach, and the local marker independently keeps resumes blocked. Command
+serialization gives the audit verdict and the resume one ordering at the writer.
 
 `Writer::pilot_inventory` checks the process-local audit before applying a mainnet
 `rail_resumed`. The typed refusal leaves the rail paused and writes no record.
@@ -764,10 +768,17 @@ that cannot lose or strand money and record it here.
   reporting mark may be ahead of a startup page after a restart. That page still reaches the
   writer, and the database mark stays monotone. A checkpoint upload is a separate operation
   after the full read and its verdict.
-- **Use the existing writer call in the rehearsal.** The certification stack has no signed
-  rail-resume route. The harness runs the signed mainnet fixture after R2 and before it starts
-  the recovered certification exchange. The fixture calls the real writer with its genesis
-  audit pending and calls it again after the audit. This adds no operator route or bypass.
+- **Exercise the restored writer in the rehearsal.** The rig builds with `test-util` and adds
+  a route to the restored exchange's mTLS operator listener. The harness holds the existing
+  `FBX_TEST_PAUSE=archive_walk:<fifo>` hook, submits the signed fixture, and requires the
+  writer's pending-audit refusal before releasing the hook. The mainnet HTTP fixture verifies
+  that the same request is accepted after the real background walk and stays refused after a
+  breach.
+- **Persist the marker using the repository's file and directory sync pattern.** The
+  verifier checkpoint already uses both syncs. The marker needs the directory flush to
+  persist its name and uses create-only semantics to keep the first report.
+  [Rust File](https://doc.rust-lang.org/std/fs/struct.File.html),
+  [Linux fsync](https://man7.org/linux/man-pages/man2/fsync.2.html).
 - **Mutation checks for the new money transition.** The gate test
   `recovery_rail_gate_refuses_a_forged_head_checkpoint_until_genesis_is_audited` must fail
   if a resume bypasses the gate, the writer starts with an audited generation, or a clean

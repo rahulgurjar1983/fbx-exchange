@@ -16,6 +16,8 @@ services:
       identity-store: {}
       backup: {}
   install:
+    build:
+      dockerfile: check/recovery/exchange.Dockerfile
     depends_on: !override
       databases: { condition: service_completed_successfully }
     networks:

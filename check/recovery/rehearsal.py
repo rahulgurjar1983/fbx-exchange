@@ -179,8 +179,8 @@ def s3_compose(env, *args, timeout=900, check=True):
                env=env, timeout=timeout, check=check)
 
 
-def published(project, env, service, inner):
-    out = compose(project, env, "port", service, str(inner)).stdout.strip()
+def published(project, env, service, inner, *, extra=()):
+    out = compose(project, env, "port", service, str(inner), extra=extra).stdout.strip()
     m = re.fullmatch(r"127\.0\.0\.1:(\d+)", out)
     if not m:
         raise RuntimeError(f"{project} {service}:{inner} is not published on 127.0.0.1: {out!r}")
@@ -1094,25 +1094,60 @@ def phase_restore():
     if CORRUPT_PREFIX:
         prove_corrupt_prefix_stops_rails(env, state)
     else:
-        restore_steps([("R13.writer_early_resume_refused", verify_writer_early_resume)])
         restore_serving(state, env)
 
 
-def verify_writer_early_resume():
-    answer = run(["bash", "-c", 'trap "check/test_env.sh stop" EXIT; vars=$(check/test_env.sh) && eval "$vars" && '
-                  'cargo +1.96.0 test -j 8 --locked -p fbx-server --test writer '
-                  'recovery_rail_gate_refuses_a_forged_head_checkpoint_until_genesis_is_audited -- --exact --nocapture'],
-                 check=False)
-    (RIG / "evidence" / "R13-writer-early-resume.txt").write_text(answer.stdout + answer.stderr)
-    refused = "BTC/bitcoin: refused: the rail stays paused until this exchange finishes checking the archive from the beginning"
-    control = "signed BTC resume accepted after the audit"
-    stop_unless(answer.returncode == 0 and refused in answer.stdout and control in answer.stdout,
-                "R13: the writer must refuse the signed resume before the startup audit and accept it after")
-    return {"fixture": "signed mainnet recovery journal", "test_rc": answer.returncode, "refusal": refused}
+def restored_operator_env(env):
+    from page_e2e import custody_certificates
+
+    directory = RIG / "restored" / "operator"
+    directory.mkdir(mode=0o700)
+    spki = custody_certificates(directory)
+    os.mkfifo(directory / "audit", 0o600)
+    return {**env, "FBX_RIG_OPERATOR_DIR": str(directory), "FBX_RIG_OPERATOR_SPKI": spki["operator"]}
+
+
+def require_pending_resume_refusal(status, answer):
+    stop_unless(status == 409 and answer == {
+        "code": "refused",
+        "reason": "the rail stays paused until this exchange finishes checking the archive from the beginning",
+    }, f"R13: the restored writer did not refuse the early resume for a pending startup audit ({status} {answer})")
+
+
+def verify_writer_early_resume(env):
+    directory = Path(env["FBX_RIG_OPERATOR_DIR"])
+    port = published(RESTORED, env, "exchange", 9444, extra=(HERE / "operator.compose.yaml",))
+    tls = ssl.create_default_context(cafile=directory / "ca.pem")
+    tls.load_cert_chain(directory / "operator.pem", directory / "operator.key")
+    fixture = ROOT / "crates" / "fbx-journal" / "tests" / "record_lines_mainnet.json"
+    lines = json.loads(fixture.read_text())["journals"][0]["lines"]
+    records = [json.loads(item["line"]) for item in lines]
+    recovery = next(i for i, record in enumerate(records) if record["kind"] == "region_loss_recovery")
+    resume = next(record["body"] for record in records[recovery:] if record["kind"] == "rail_resumed")
+
+    def post(timeout):
+        client = http.client.HTTPSConnection("127.0.0.1", port, timeout=timeout, context=tls)
+        try:
+            client.request("POST", "/operator/v1/rail_resume", json.dumps(resume), {"Content-Type": "application/json"})
+            answer = client.getresponse()
+            return answer.status, json.loads(answer.read() or b"null")
+        finally:
+            client.close()
+
+    held = recovery_read("the restored archive audit hook", lambda _: os.open(directory / "audit", os.O_WRONLY | os.O_NONBLOCK))
+    try:
+        status, answer = recovery_read("the restored operator rail resume", post)
+        evidence = {"exchange": RESTORED, "rail": resume["rail"], "audit": "held before start", "status": status, "answer": answer}
+        (RIG / "evidence" / "R13-writer-early-resume.txt").write_text(json.dumps(evidence, indent=2) + "\n")
+        require_pending_resume_refusal(status, answer)
+        return evidence
+    finally:
+        os.close(held)
 
 
 def restore_serving(state, env):
     ctx = {"cut": state["database_cut"], "h_archive": state["h_archive"]}
+    env = restored_operator_env(env)
 
     def r9a():
         stack = ctx["stack"]
@@ -1126,11 +1161,13 @@ def restore_serving(state, env):
     def r9():
         startup_seconds = 2400
         starting = time.monotonic()
-        compose(RESTORED, env, "up", "-d", "--wait", "front", "mailpit", timeout=startup_seconds)
+        compose(RESTORED, env, "up", "-d", "--wait", "front", "mailpit",
+                extra=(HERE / "operator.compose.yaml",), timeout=startup_seconds)
         stack = ctx["stack"] = stack_handle(RESTORED, env, RIG / "operator" / "invites" / "invites")
         generation, _, _ = ctx["h_archive"].split(":")
         wait_for_recovery_ready(stack.base, generation, starting + startup_seconds)
         ready_seconds = round(time.monotonic() - starting, 1)
+        restore_steps([("R13.writer_early_resume_refused", lambda: verify_writer_early_resume(env))])
         raw = {}
         served = ctx["served"] = {}
         late = state["late"]

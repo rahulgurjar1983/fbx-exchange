@@ -1022,6 +1022,22 @@ impl ServiceHandle {
         self.wait_for_head(answer).await
     }
 
+    #[cfg(feature = "test-util")]
+    pub(crate) async fn rail_resume_answer(
+        &self,
+        event: CustodyEvent,
+    ) -> Result<crate::internal_protocol::WriteAnswer<()>, crate::CustodyError> {
+        let (reply, receive) = oneshot::channel();
+        self.commands
+            .send(Command::OperatorRailResumeAnswer { event, reply })
+            .await
+            .map_err(|e| crate::CustodyError::Failed(e.to_string()))?;
+        let answer = receive
+            .await
+            .map_err(|e| crate::CustodyError::Failed(e.to_string()))??;
+        self.wait_for_head(answer).await
+    }
+
     /// Dispatches an address write after checking its custody lease.
     ///
     /// # Errors
@@ -1558,6 +1574,12 @@ enum Command {
     },
     OperatorIdentity {
         reply: oneshot::Sender<Result<serde_json::Value, crate::CustodyError>>,
+    },
+    #[cfg(feature = "test-util")]
+    OperatorRailResumeAnswer {
+        event: CustodyEvent,
+        reply:
+            oneshot::Sender<Result<crate::internal_protocol::WriteAnswer<()>, crate::CustodyError>>,
     },
     #[cfg(feature = "test-util")]
     PauseRepliesForTest {
@@ -3271,6 +3293,10 @@ async fn dispatch<C: Clock + 'static, F: Feed>(
         Command::OperatorIdentity { reply } => {
             let _ = reply.send(service.operator_identity().await);
         }
+        #[cfg(feature = "test-util")]
+        Command::OperatorRailResumeAnswer { event, reply } => {
+            let _ = reply.send(operator_rail_resume(service, event).await);
+        }
         Command::PendingDepositAnswers { reply } => {
             let _ = reply.send(
                 pending
@@ -4171,6 +4197,27 @@ async fn operator_pilot_record<C: Clock + 'static, F: Feed>(
     ))
 }
 
+#[cfg(feature = "test-util")]
+async fn operator_rail_resume<C: Clock + 'static, F: Feed>(
+    service: &mut Service<C, F>,
+    event: CustodyEvent,
+) -> Result<crate::internal_protocol::WriteAnswer<()>, crate::CustodyError> {
+    if service.outage() || !service.writer().lease_valid() {
+        return Err(crate::CustodyError::Failed(
+            "records unavailable".to_owned(),
+        ));
+    }
+    let before = service.writer().head();
+    let position = service.rail_resume(event).await?;
+    let head = service.writer().head();
+    Ok(crate::internal_protocol::WriteAnswer::new(
+        position,
+        before != head,
+        head,
+        (),
+    ))
+}
+
 async fn queued_write<C: Clock + 'static, F: Feed>(
     service: &mut Service<C, F>,
     request: Request,
@@ -4415,6 +4462,8 @@ impl Command {
             Self::OperatorLimitsChangeAnswer { reply, .. }
             | Self::OperatorPilotRecordAnswer { reply, .. } => return stopped_custody(reply),
             Self::OperatorIdentity { reply } => return stopped_custody(reply),
+            #[cfg(feature = "test-util")]
+            Self::OperatorRailResumeAnswer { reply, .. } => return stopped_custody(reply),
             #[cfg(feature = "test-util")]
             Self::PauseRepliesForTest { reply, .. } | Self::ReplaceWriterForTest { reply, .. } => {
                 drop(reply);

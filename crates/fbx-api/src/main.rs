@@ -220,10 +220,14 @@ async fn main() -> ExitCode {
 /// Each configured listener requires its corresponding `FBX_<ROLE>_CA` and
 /// `FBX_<ROLE>_LEAF_KEYS`, a comma-separated list of SHA-256 SPKI hex digests.
 /// `FBX_INTERNAL_CERT` and `FBX_INTERNAL_KEY` name the shared server certificate and key.
+///
+/// `FBX_DATA_DIR` is the writable directory for the archive breach marker. It defaults to
+/// the directory holding `FBX_MASTER_KEY_FILE`.
 struct Settings {
     journal_url: String,
     keys_url: String,
     master: MasterKey,
+    data_dir: std::path::PathBuf,
     bucket: String,
     retention: Retention,
     archive_expiry: Option<Duration>,
@@ -535,6 +539,16 @@ impl Settings {
         let master_hex = std::fs::read_to_string(&master_file)
             .map_err(|e| format!("FBX_MASTER_KEY_FILE {master_file}: {e}"))?;
         let master = MasterKey::from_bytes(hex_bytes("the master key", &master_hex)?);
+        let data_dir = setting("FBX_DATA_DIR")?.map_or_else(
+            || {
+                std::path::Path::new(&master_file)
+                    .parent()
+                    .filter(|path| !path.as_os_str().is_empty())
+                    .unwrap_or_else(|| std::path::Path::new("."))
+                    .to_path_buf()
+            },
+            std::path::PathBuf::from,
+        );
         if setting("FBX_GENERATION")?.is_some() {
             return Err(
                 "FBX_GENERATION is not read: a launch draws its own generation (spec 1 Records 2)"
@@ -564,6 +578,7 @@ impl Settings {
             journal_url,
             keys_url,
             master,
+            data_dir,
             bucket: required("FBX_BUCKET")?,
             retention,
             archive_expiry,
@@ -1946,7 +1961,10 @@ async fn run() -> Result<ExitCode, String> {
     .await?;
     trusted_after_the_take(&mut db, &clock, deadline).await?;
     let epoch = db.epoch();
-    let writer = Box::pin(start_writer(db, store, &clock, start)).await?;
+    let writer = Box::pin(start_writer(db, store, &clock, start))
+        .await?
+        .with_archive_breach_marker(&s.data_dir)
+        .map_err(|e| format!("FBX_DATA_DIR: {e}"))?;
     let config = app_config(&s);
     let keys = Box::pin(fenced_keys(
         keys_db,

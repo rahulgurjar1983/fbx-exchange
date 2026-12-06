@@ -205,9 +205,13 @@ pub fn custody_calls() -> Vec<(&'static str, &'static str)> {
     custody().calls
 }
 
-/// The operator listener's implemented protocol routes.
+/// The operator listener's implemented protocol routes. A test build also serves the recovery
+/// rig's rail-resume probe.
 pub fn operator_api(service: crate::http::ServiceHandle) -> Router {
-    with_state_routes(operator().router).with_state(service)
+    let router = operator().router;
+    #[cfg(feature = "test-util")]
+    let router = router.route("/operator/v1/rail_resume", axum::routing::post(rail_resume));
+    with_state_routes(router).with_state(service)
 }
 
 /// The calls [`operator_api`] routes, each `(method, path)`, listed by the build of its router.
@@ -1090,6 +1094,41 @@ async fn limits_change(
         operators: request.operators.0,
     };
     match service.limits_change_answer(event).await {
+        Ok(answer) => answered(answer.position, answer.first),
+        Err(error) => failed(&error),
+    }
+}
+
+#[cfg(feature = "test-util")]
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RailResume {
+    rail: String,
+    nonce: String,
+    operators: [fbx_journal::PilotSignature; 2],
+}
+
+#[cfg(feature = "test-util")]
+async fn rail_resume(
+    State(service): State<crate::http::ServiceHandle>,
+    request: Result<axum::Json<RailResume>, JsonRejection>,
+) -> Reply {
+    let Ok(axum::Json(RailResume {
+        rail,
+        nonce,
+        operators,
+    })) = request
+    else {
+        return malformed();
+    };
+    let event = fbx_journal::CustodyEvent::Pilot(Box::new(fbx_journal::PilotEvent::Kind(
+        fbx_journal::PilotKind::RailResumed {
+            rail,
+            nonce,
+            operators: operators.into(),
+        },
+    )));
+    match service.rail_resume_answer(event).await {
         Ok(answer) => answered(answer.position, answer.first),
         Err(error) => failed(&error),
     }

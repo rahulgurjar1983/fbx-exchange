@@ -1079,16 +1079,34 @@ behind the startup genesis audit and the two-key resume below. So until the full
 orders may trade on a ledger whose early history is unverified; no money can leave; a breach
 latches the writer and stops trading.
 
+**Clear a local archive breach marker before R13, if present.** The exchange fsyncs
+`archive-breach` in its data directory before trying to record the breach in PostgreSQL.
+The Compose stack stores it at `/var/lib/fbx/archive-breach` in the persistent
+`exchange-data` volume. The startup log identifies the marker, and it keeps rail resumes
+blocked even after a clean startup audit.
+
+1. Stop the exchange. Keep a copy of the marker with the recovery evidence and have the owner
+   resolve the breach. If PostgreSQL recorded it, follow “A recorded archive breach” above.
+2. Run the independent R12 full walk again and keep its passing output. Require it to meet all
+   R12 stop lines for the recovered generation and head before clearing the marker.
+3. With the exchange still stopped, remove only the marker and flush the volume. Use the
+   recovered stack's Compose settings. Restart the exchange and wait for its own clean
+   startup audit before requesting R13.
+
+```bash
+sudo -E docker compose $FBX_COMPOSE run --rm --no-deps -T --entrypoint /bin/sh exchange \
+  -ec 'rm -- /var/lib/fbx/archive-breach && sync -f /var/lib/fbx'
+```
+
 **R13. Resume both rails with two keys.** Only after R12 passes, have both rail operators
 sign and archive a `rail_resumed` for each of the BTC and USDT rails under spec 1m. Then
 release the corresponding custody holds. The R13 stop line checks the R12 evidence; the
 rig enforces that order in the harness. **The exchange itself also refuses a resume** until
 this process has seen its startup genesis audit complete cleanly (plan 1zp section 13): a
 `rail_resumed` sent before that is refused with a plain message and writes nothing, and the
-refusal stays for ever after a latched breach, across restarts. The rig records the writer's
-refusal of a signed mainnet fixture in `R13-writer-early-resume.txt`. The certification
-exchange in the rehearsal has no signed rail-resume route. The rig does not send withdrawals
-or credit mainnet deposits.
+refusal survives a restart while a breach is latched. The rig holds the restored exchange's
+audit at the existing startup hook, submits a two-key fixture through its test-build operator
+listener, and records that exchange's pending-audit refusal in `R13-writer-early-resume.txt`.
 
 **R14. The old host.** Never start its stack again. In D2 keep its volume for evidence, the
 unit disabled (`systemctl disable --now fbx-pilot`), and the fence policy in place until the

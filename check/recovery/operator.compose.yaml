@@ -1,0 +1,16 @@
+services:
+  exchange:
+    environment:
+      FBX_OPERATOR_LISTEN: 0.0.0.0:9444
+      FBX_OPERATOR_CA: /run/fbx-operator/ca.pem
+      FBX_OPERATOR_LEAF_KEYS: ${FBX_RIG_OPERATOR_SPKI:?the rig must generate an operator certificate}
+      FBX_INTERNAL_CERT: /run/fbx-operator/server.pem
+      FBX_INTERNAL_KEY: /run/fbx-operator/server.key
+      FBX_TEST_PAUSE: archive_walk:/run/fbx-operator/audit
+    volumes:
+      - ${FBX_RIG_OPERATOR_DIR}/operator-ca.pem:/run/fbx-operator/ca.pem:ro
+      - ${FBX_RIG_OPERATOR_DIR}/server.pem:/run/fbx-operator/server.pem:ro
+      - ${FBX_RIG_OPERATOR_DIR}/server.key:/run/fbx-operator/server.key:ro
+      - ${FBX_RIG_OPERATOR_DIR}/audit:/run/fbx-operator/audit:ro
+    ports:
+      - "127.0.0.1::9444"
