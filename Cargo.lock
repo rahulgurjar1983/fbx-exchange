@@ -1234,6 +1234,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
+ "fbx-core",
  "fbx-journal",
  "rand 0.10.3",
  "reqwest",

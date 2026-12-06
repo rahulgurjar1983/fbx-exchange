@@ -1148,13 +1148,14 @@ impl CustodyEvent {
 
     /// Parses the body of a record an operator signs in a mainnet journal (record format 2,
     /// "Pilot signatures"), `operators` included, as the journal holds it: one of the eight
-    /// signed pilot kinds or the mainnet `house_address`.
+    /// signed pilot kinds, the mainnet `house_address` or a pilot-rules seat `deposit_address`
+    /// (plan 1zr section 4), whose account is outside the body.
     ///
     /// # Errors
     ///
     /// Fails for another kind, or a body its kind's grammar refuses.
     pub fn from_operator_body(kind: &str, body: &Value) -> Result<Self, JournalError> {
-        const SIGNED: [&str; 9] = [
+        const SIGNED: [&str; 10] = [
             "pilot_account_enrolled",
             "owner_wallet_added",
             "owner_wallet_removed",
@@ -1164,6 +1165,7 @@ impl CustodyEvent {
             "rail_resumed",
             "rail_closing",
             "house_address",
+            "deposit_address",
         ];
         if !SIGNED.contains(&kind) {
             return Err(JournalError::new("not an operator-signed pilot kind", kind));

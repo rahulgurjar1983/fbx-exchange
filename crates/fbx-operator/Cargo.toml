@@ -15,6 +15,7 @@ path = "src/main.rs"
 
 [dependencies]
 base64 = "0.22"
+fbx-core = { path = "../fbx-core" }
 fbx-journal = { path = "../fbx-journal" }
 rand = "0.10"
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }

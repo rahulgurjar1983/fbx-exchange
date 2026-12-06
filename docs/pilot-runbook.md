@@ -767,5 +767,13 @@ private halves. One kind of key serves both the journal's signed records and rec
 6. To stop a rail at once with either key alone:
    `fbx-operator pause --rail BTC/bitcoin --pin journal.pin --public-key ~/.ssh/fbx-operator-1.pub --server … --ca … --cert … --key …`.
    Resuming needs both keys.
+7. A house address needs both keys and carries its index, which the tool sets: 0 on an Ethereum
+   rail, null on a Bitcoin rail. `fbx-operator draft house_address --pin journal.pin --set rail=ETH/ethereum --set asset=ETH --set address=0x… --out request.json`.
+8. A seat's deposit address needs both keys too, and its signature names the seat's account, so it
+   binds the address to that seat only. The owner checks the address on the device's screen for
+   its path first. `fbx-operator draft deposit_address --pin journal.pin --set account=<32 hex> --set rail=USDT/ethereum --set address=0x… --set index=<next index from 1> --out seat.json`
+   (a Bitcoin rail takes no `--set index`). Sign it on both devices as in step 5. `fbx-operator submit`
+   refuses it: the custody client's `address` call delivers the signed file (plan 1zr slice S6,
+   not built yet), so keep the file.
 
 Add `--dry-run` to any command to see what it would do; it writes, signs and sends nothing.

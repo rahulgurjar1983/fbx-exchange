@@ -124,12 +124,10 @@ async fn submit_request(request: &Request, args: &Args) -> Result<(), Error> {
     let pin = pin(args)?;
     let server = args.get("server")?;
     fbx_operator::verify(request, &pin)?;
+    let path = fbx_operator::route(request)?;
     println!("{}", fbx_operator::describe(request)?);
     if args.dry_run {
-        println!(
-            "dry run: would send it to {server}/operator/v1/pilot/{}; nothing sent",
-            request.kind
-        );
+        println!("dry run: would send it to {server}{path}; nothing sent");
         return Ok(());
     }
     let answer = fbx_operator::submit(request, &pin, server, &args.tls()?).await?;

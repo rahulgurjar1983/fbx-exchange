@@ -6,7 +6,8 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 
 use base64::Engine;
-use fbx_journal::{CustodyEvent, Generation, OperatorKey, RecordHash};
+use fbx_core::AccountId;
+use fbx_journal::{CustodyEvent, Generation, INDEX_TOP, OperatorKey, RecordHash};
 use serde_json::{Map, Value, json};
 
 /// Why the tool refused, in words for the operator.
@@ -116,7 +117,9 @@ fn generation_of(text: &str) -> Result<Generation, Error> {
 }
 
 /// A record on its way to the journal: its kind, the journal and generation it is signed for,
-/// and its body, `operators` holding the signatures collected so far.
+/// and its body, `operators` holding the signatures collected so far. A seat's
+/// `deposit_address` also names the seat's account, which the journal holds outside the body and
+/// the signed bytes include.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request {
     /// The record kind.
@@ -127,6 +130,8 @@ pub struct Request {
     pub generation: Generation,
     /// The record's body as the journal holds it.
     pub body: Value,
+    /// The seat a `deposit_address` binds its address to; none for any other kind.
+    pub account: Option<AccountId>,
 }
 
 impl Request {
@@ -134,7 +139,8 @@ impl Request {
     ///
     /// # Errors
     ///
-    /// Fails for a file without `kind`, `launch_hash`, `generation` and `body`.
+    /// Fails for a file without `kind`, `launch_hash`, `generation` and `body`, or with an
+    /// `account` that is not 32 hex characters.
     pub fn parse(text: &str) -> Result<Self, Error> {
         let v: Value =
             serde_json::from_str(text).map_err(|e| refuse(format!("not a request: {e}")))?;
@@ -153,19 +159,30 @@ impl Request {
                 .get("body")
                 .cloned()
                 .ok_or_else(|| refuse("a request without body"))?,
+            account: v
+                .get("account")
+                .map(|a| {
+                    a.as_str()
+                        .ok_or_else(|| refuse("a request's account is not text"))
+                        .and_then(account_of)
+                })
+                .transpose()?,
         })
     }
 
     /// The request file's JSON.
     #[must_use]
     pub fn to_json(&self) -> String {
-        json!({
+        let mut file = json!({
             "kind": self.kind,
             "launch_hash": self.launch_hash.to_string(),
             "generation": format!("{:032x}", self.generation.get()),
             "body": self.body,
-        })
-        .to_string()
+        });
+        if let (Some(account), Some(map)) = (self.account, file.as_object_mut()) {
+            map.insert("account".to_owned(), Value::from(account_text(account)));
+        }
+        file.to_string()
     }
 
     fn signatures(&self) -> usize {
@@ -177,6 +194,38 @@ impl Request {
 }
 
 const NUMBERS: [&str; 4] = ["attempt", "id", "occurrence", "height"];
+
+fn account_text(account: AccountId) -> String {
+    format!("{:032x}", account.get())
+}
+
+fn account_of(text: &str) -> Result<AccountId, Error> {
+    if text.len() != 32 || !text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err(refuse(format!(
+            "an account is 32 hex characters (lower case), not {text}"
+        )));
+    }
+    u128::from_str_radix(text, 16)
+        .map(AccountId::new)
+        .map_err(|e| refuse(format!("an account: {e}")))
+}
+
+fn ethereum_rail(rail: &str) -> bool {
+    matches!(rail.split_once('/'), Some((_, "ethereum")))
+}
+
+/// The seat account of a `deposit_address` request, and none for any other kind.
+fn seat_account(request: &Request) -> Result<Option<AccountId>, Error> {
+    match (request.kind == "deposit_address", request.account) {
+        (true, Some(account)) => Ok(Some(account)),
+        (true, None) => Err(refuse("a seat address needs its account")),
+        (false, None) => Ok(None),
+        (false, Some(_)) => Err(refuse(format!(
+            "only a seat address names an account, not {}",
+            request.kind
+        ))),
+    }
+}
 
 fn mainnet_rail(rail: &str) -> Result<(), Error> {
     match rail.split_once('/') {
@@ -196,12 +245,16 @@ fn network_words(rail: &str) -> &'static str {
 /// Builds the unsigned body of a `kind` record for the journal `pin` names.
 ///
 /// `fields` are `name=value` pairs (`block.hash` and `block.height` for a resolution's block);
-/// `nonce` is the record's nonce. A `rail_paused` is an operator's pause.
+/// `nonce` is the record's nonce. A `rail_paused` is an operator's pause. A `house_address` gets
+/// its `index` from its rail (0 on an Ethereum rail, null on a Bitcoin rail). A `deposit_address`
+/// takes the seat's `account`, kept beside the body, and an `index` on an Ethereum rail only (from
+/// 1; null on a Bitcoin rail).
 ///
 /// # Errors
 ///
 /// Fails for a pin that is not a mainnet journal, a rail that is not a mainnet rail, a number
-/// field that is not a number, and a body its kind's grammar refuses.
+/// field that is not a number, an index where the kind or rail takes none or the wrong one, a
+/// seat address without its account, and a body its kind's grammar refuses.
 pub fn draft(
     kind: &str,
     fields: &[(String, String)],
@@ -212,7 +265,18 @@ pub fn draft(
         return Err(refuse("the pin is not a mainnet journal"));
     }
     let mut body = Map::new();
+    let seat = kind == "deposit_address";
+    let mut account = None;
+    let mut index = None;
     for (name, value) in fields {
+        if name == "index" {
+            index = Some(value.as_str());
+            continue;
+        }
+        if seat && name == "account" {
+            account = Some(account_of(value)?);
+            continue;
+        }
         let parsed = if NUMBERS.contains(&name.rsplit('.').next().unwrap_or(name)) {
             Value::from(
                 value
@@ -245,14 +309,65 @@ pub fn draft(
     if let Some(rail) = body.get("rail").and_then(Value::as_str) {
         mainnet_rail(rail)?;
     }
+    if seat && account.is_none() {
+        return Err(refuse("a seat address needs its account"));
+    }
+    if let Some(value) = address_index(kind, &body, index)? {
+        body.insert("index".to_owned(), value);
+    }
     let request = Request {
         kind: kind.to_owned(),
         launch_hash: pin.launch_hash,
         generation: pin.generation,
         body: Value::Object(body),
+        account,
     };
     unsigned_event(&request)?;
     Ok(request)
+}
+
+/// The `index` a house or seat address carries: the tool sets a house address's (0 on an Ethereum
+/// rail, null on a Bitcoin rail); a seat address's is null on a Bitcoin rail and the operator's
+/// own, from 1, on an Ethereum rail (plan 1zr section 4, "Address bindings"). Any other kind has
+/// none.
+fn address_index(
+    kind: &str,
+    body: &Map<String, Value>,
+    given: Option<&str>,
+) -> Result<Option<Value>, Error> {
+    let ethereum = body.get("rail").and_then(Value::as_str).map(ethereum_rail);
+    match (kind, ethereum, given) {
+        ("house_address", _, Some(_)) => Err(refuse("the tool sets a house address's index")),
+        ("house_address", Some(ethereum), None) => Ok(Some(if ethereum {
+            Value::from(0)
+        } else {
+            Value::Null
+        })),
+        ("deposit_address", Some(false), Some(_)) => {
+            Err(refuse("a Bitcoin seat address has no index"))
+        }
+        ("deposit_address", Some(false), None) => Ok(Some(Value::Null)),
+        ("deposit_address", Some(true), None) => {
+            Err(refuse("an Ethereum seat address needs its index"))
+        }
+        ("deposit_address", Some(true), Some(text)) => {
+            let index: u64 = text
+                .parse()
+                .map_err(|e| refuse(format!("index is a number: {e}")))?;
+            if index == 0 {
+                return Err(refuse(
+                    "index 0 is the house's: a seat address's index is from 1",
+                ));
+            }
+            if index > INDEX_TOP {
+                return Err(refuse(format!("index is at most {INDEX_TOP}")));
+            }
+            Ok(Some(Value::from(index)))
+        }
+        ("deposit_address", None, _) => Err(refuse("a seat address needs its rail")),
+        (_, _, Some(_)) => Err(refuse("only a house or seat address has an index")),
+        _ => Ok(None),
+    }
 }
 
 /// The journal event the request's body is.
@@ -269,6 +384,7 @@ pub fn event(request: &Request) -> Result<CustodyEvent, Error> {
 /// two signatures (a pause with at most one), so the message is built from the body with two
 /// blank placeholders, which the message leaves out.
 fn unsigned_event(request: &Request) -> Result<CustodyEvent, Error> {
+    seat_account(request)?;
     let mut body = request.body.clone();
     let blank = |n: u8| json!({"operator": hex(&[[0_u8; 31].as_slice(), &[n]].concat()), "signature": hex(&[0_u8; 64])});
     let placeholders = if request.kind == "rail_paused" {
@@ -293,16 +409,22 @@ pub fn needed(request: &Request) -> Result<usize, Error> {
     Ok(if request.kind == "rail_paused" { 1 } else { 2 })
 }
 
-/// The exact bytes each operator signs: the kind's tag, the launch hash, the generation and the
-/// body without `operators` (record format 2, "Pilot signatures").
+/// The exact bytes each operator signs: the kind's tag, the launch hash, the generation, for a
+/// seat address the seat's account, and the body without `operators` (record format 2, "Pilot
+/// signatures"; plan 1zr section 4, "Both operators sign every seat address").
 ///
 /// # Errors
 ///
 /// Fails for a body the journal cannot sign.
 pub fn message(request: &Request) -> Result<Vec<u8>, Error> {
-    unsigned_event(request)?
-        .mainnet_signed_message(request.launch_hash, request.generation)
-        .map_err(|e| refuse(format!("{}: {e}", request.kind)))
+    let event = unsigned_event(request)?;
+    match seat_account(request)? {
+        Some(account) => {
+            event.seat_signed_message(request.launch_hash, request.generation, account)
+        }
+        None => event.mainnet_signed_message(request.launch_hash, request.generation),
+    }
+    .map_err(|e| refuse(format!("{}: {e}", request.kind)))
 }
 
 /// Refuses a request that is not for the operator's own pinned journal: another launch hash,
@@ -410,9 +532,14 @@ pub fn verify(request: &Request, pin: &Pin) -> Result<(), Error> {
             request.kind
         )));
     }
-    event(request)?
-        .verify_mainnet_operators(&pin.operators, pin.launch_hash, pin.generation)
-        .map_err(|e| refuse(format!("{}: {e}", request.kind)))
+    let event = event(request)?;
+    match seat_account(request)? {
+        Some(account) => {
+            event.verify_seat_operators(&pin.operators, pin.launch_hash, pin.generation, account)
+        }
+        None => event.verify_mainnet_operators(&pin.operators, pin.launch_hash, pin.generation),
+    }
+    .map_err(|e| refuse(format!("{}: {e}", request.kind)))
 }
 
 /// What the request does, in plain words, with the journal it is for and the signatures it has.
@@ -454,9 +581,18 @@ pub fn describe(request: &Request) -> Result<String, Error> {
             field("recovery")
         ),
         "house_address" => format!(
-            "This makes {} a house address of {rail} ({net}) for {}: change and cancels go there.",
+            "This makes {} a house address of {rail} ({net}) for {}, index {}: change and cancels go there.",
             field("address"),
-            field("asset")
+            field("asset"),
+            field("index")
+        ),
+        "deposit_address" => format!(
+            "This binds {} on {rail} ({net}) to the seat account {} as its deposit address, index {}.",
+            field("address"),
+            request
+                .account
+                .map_or_else(|| String::from("?"), account_text),
+            field("index")
         ),
         "rail_paused" => format!(
             "This pauses the rail {rail} ({net}): no deposit is credited and no new withdrawal leaves until both operators resume it."
@@ -708,12 +844,28 @@ pub async fn identity(server: &str, tls: &Tls) -> Result<Pin, Error> {
     Pin::parse(&text)
 }
 
+/// The path of the operator listener's route for the request's kind.
+///
+/// # Errors
+///
+/// Fails for a seat's `deposit_address`: the operator listener has no route for it, since the
+/// custody client's `address` call carries it (plan 1zr section 6, slice S6).
+pub fn route(request: &Request) -> Result<String, Error> {
+    if request.kind == "deposit_address" {
+        return Err(refuse(
+            "a seat's deposit address is delivered by the custody client's address call (plan 1zr slice S6), not by the operator listener: keep the signed file for it",
+        ));
+    }
+    Ok(format!("/operator/v1/pilot/{}", request.kind))
+}
+
 /// Checks the request with [`verify`] and posts it to its route on the operator listener at
 /// `server`; returns the listener's answer.
 ///
 /// # Errors
 ///
-/// Fails before posting for a request [`verify`] refuses; fails when the listener refuses it.
+/// Fails before posting for a request [`verify`] refuses or [`route`] has no route for; fails when
+/// the listener refuses it.
 pub async fn submit(
     request: &Request,
     pin: &Pin,
@@ -721,9 +873,10 @@ pub async fn submit(
     tls: &Tls,
 ) -> Result<String, Error> {
     verify(request, pin)?;
+    let path = route(request)?;
     https(server)?;
     let answer = client(tls)?
-        .post(format!("{server}/operator/v1/pilot/{}", request.kind))
+        .post(format!("{server}{path}"))
         .header("content-type", "application/json")
         .body(request.body.to_string())
         .send()
