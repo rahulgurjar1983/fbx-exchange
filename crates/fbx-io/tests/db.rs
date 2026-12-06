@@ -2509,6 +2509,89 @@ async fn database_accepts_pilot_kinds_in_format_two() {
     );
 }
 
+/// The three plan 1zr S3 kinds' lines, from the pilot-eth vectors' mainnet journal.
+fn house_operation_lines() -> Vec<serde_json::Value> {
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../fbx-journal/tests/record_lines_pilot_eth.json"
+    ))
+    .expect("pilot-eth fixture");
+    let lines: Vec<serde_json::Value> = fixture["journals"][0]["lines"]
+        .as_array()
+        .expect("lines")
+        .iter()
+        .map(|line| serde_json::from_str(line["line"].as_str().expect("line")).expect("record"))
+        .collect();
+    [
+        "sweep_requested",
+        "top_up_requested",
+        "attempt_execution_failed",
+    ]
+    .iter()
+    .map(|kind| {
+        lines
+            .iter()
+            .find(|line| line["kind"] == *kind)
+            .unwrap_or_else(|| panic!("missing {kind}"))
+            .clone()
+    })
+    .collect()
+}
+
+#[tokio::test]
+async fn database_accepts_the_three_house_operation_kinds_in_format_two() {
+    let db = fresh().await;
+    let mut w = writer(&db, "pilot", Duration::from_secs(30)).await;
+    let (_, launch) = Chain::launch_format_2(G1, UtcMicros::new(T0), 2, custody()).expect("launch");
+    w.append(&[launch]).await.expect("format-2 launch");
+    let raw = connect(&db.writer_url).await;
+    for value in house_operation_lines() {
+        let kind = value["kind"].as_str().expect("kind").to_owned();
+        let tail = w.tail().await.expect("tail").expect("a tail");
+        let line = pilot_line(value, tail, 2);
+        raw.execute("SELECT fbx_append($1, $2)", &[&w.epoch(), &vec![line]])
+            .await
+            .unwrap_or_else(|e| panic!("{kind}: {e}"));
+    }
+    assert_eq!(
+        w.tail()
+            .await
+            .expect("tail")
+            .expect("a tail")
+            .position
+            .seq(),
+        4
+    );
+}
+
+#[tokio::test]
+async fn database_refuses_the_three_house_operation_kinds_in_format_one() {
+    let db = fresh().await;
+    let mut w = writer(&db, "pilot", Duration::from_secs(30)).await;
+    w.append(&records(3)).await.expect("format-1 records");
+    let tail = w.tail().await.expect("tail").expect("a tail");
+    let raw = connect(&db.writer_url).await;
+    for value in house_operation_lines() {
+        let kind = value["kind"].as_str().expect("kind").to_owned();
+        let line = pilot_line(value, tail, 1);
+        let err = raw
+            .execute("SELECT fbx_append($1, $2)", &[&w.epoch(), &vec![line]])
+            .await
+            .expect_err(&kind);
+        assert_eq!(
+            err.code().map(tokio_postgres::error::SqlState::code),
+            Some("FB003"),
+            "{kind}: {err}"
+        );
+        assert!(
+            err.as_db_error().is_some_and(|e| e
+                .message()
+                .contains(&format!("a {kind} record is a format-2 kind"))),
+            "{kind}: {err}"
+        );
+    }
+    assert_eq!(w.tail().await.expect("tail").expect("a tail"), tail);
+}
+
 #[tokio::test]
 async fn database_refuses_pilot_kinds_in_format_one() {
     let db = fresh().await;

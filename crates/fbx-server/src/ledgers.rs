@@ -5248,16 +5248,9 @@ mod tests {
             .iter()
             .position(|r| {
                 let line = r.to_line().expect("line");
-                line.contains("\"gas\"")
-                    || [
-                        "sweep_requested",
-                        "top_up_requested",
-                        "attempt_execution_failed",
-                    ]
-                    .iter()
-                    .any(|kind| line.contains(&format!("\"kind\":\"{kind}\"")))
+                line.contains("\"gas\"") || line.contains("\"kind\":\"attempt_execution_failed\"")
             })
-            .expect("a record of slice S3 or S4");
+            .expect("a record of slice S4");
         assert!(
             mainnet[..first]
                 .iter()
@@ -8775,5 +8768,6 @@ mod tests {
         assert_not_a_refusal(result, "a failure reversal");
     }
 
+    mod sweeps;
     mod zr;
 }
