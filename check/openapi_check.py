@@ -374,7 +374,15 @@ def problems_of_docs(t, desc, router, code):
             if ": " in line:
                 name, value = line.split(": ", 1)
                 h[name.lower()] = value
-        if any(name.lower() not in h for name in SIGNED_HEADERS):
+        path = target.split("?", 1)[0]
+        known = [p for p in router if re.fullmatch(re.sub(r"\{\w+\}", "[^/]+", p), path)]
+        if not known or method.lower() not in router[known[0]]:
+            problems.append(f"{method} {target} in docs/index.html is not a route of the router")
+            continue
+        present = [name for name in SIGNED_HEADERS if name.lower() in h]
+        if router[known[0]][method.lower()] == "none" and not present:
+            continue
+        if len(present) != len(SIGNED_HEADERS):
             problems.append(f"{method} {target} in docs/index.html lacks one of {SIGNED_HEADERS}")
             continue
         if h["fbx-key"] != fake_id.group(1):
@@ -384,10 +392,6 @@ def problems_of_docs(t, desc, router, code):
             problems.append(f"{method} {target} in docs/index.html shows the signature {h['fbx-signature']}, the scheme gives {want}")
         if h["fbx-timestamp"] != h["fbx-nonce"][:13]:
             problems.append(f"{method} {target} in docs/index.html has a nonce that does not start with its timestamp")
-        path = target.split("?", 1)[0]
-        known = [p for p in router if re.fullmatch(re.sub(r"\{\w+\}", "[^/]+", p), path)]
-        if not known or method.lower() not in router[known[0]]:
-            problems.append(f"{method} {target} in docs/index.html is not a route of the router")
     return problems
 
 
