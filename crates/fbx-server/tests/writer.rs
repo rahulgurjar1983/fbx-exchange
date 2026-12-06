@@ -11202,6 +11202,144 @@ async fn recovery_rail_gate_stays_closed_after_a_planted_prefix_breach_and_resta
     println!("restart refused: {refusal}");
 }
 
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the breach, restart and operator removal share one journal"
+)]
+async fn recovery_rail_gate_keeps_an_archive_breach_the_database_could_not_record() {
+    let w = world().await;
+    let data = std::env::temp_dir().join(format!("{}-data", w.bucket));
+    std::fs::create_dir(&data).expect("exchange data directory");
+    let mut writer = mainnet_writer(&w, PILOT_RESUMED - PILOT_RAILS.len())
+        .await
+        .with_archive_breach_marker(&data)
+        .expect("configure the archive breach marker");
+    let head = writer.archive().await.expect("archive").expect("head");
+    let key = segment_key(&w, 0).await;
+    let s3 = test_s3();
+    let missing = s3
+        .delete_object()
+        .bucket(&w.bucket)
+        .key(key.to_string())
+        .send()
+        .await
+        .expect("hide the original archive segment");
+    let reader = reader(&w).await;
+    let page = Archiver::walk_page(&reader, &w.store, None, Some(head), trusted_now())
+        .await
+        .expect("walk the archive");
+    assert_eq!(page.breach.as_ref().map(|breach| breach.key), Some(key));
+
+    advance_lease_clock(&w.admin_url, PAST_LEASE).await;
+    let new_lease = JournalDb::connect(&w.writer_url, "new lease", LEASE)
+        .await
+        .expect("take the lease before the old writer records the breach");
+    let refused = writer
+        .note_walk(&page)
+        .await
+        .expect_err("stop on the breach");
+    assert!(refused.is_integrity_breach(), "{refused}");
+    assert!(
+        refused.to_string().contains("could not be recorded"),
+        "{refused}"
+    );
+    assert!(writer.is_stopped());
+    assert!(
+        reader
+            .walk_mark()
+            .await
+            .expect("walk mark")
+            .breach
+            .is_none()
+    );
+    drop(writer);
+
+    let marker = data.join("archive-breach");
+    let evidence = std::fs::read_to_string(&marker).expect("durable breach evidence");
+    assert!(evidence.contains(&format!(
+        "generation={:032x}",
+        head.position.generation().get()
+    )));
+    assert!(evidence.contains(&format!("segment={key}")));
+    assert!(evidence.lines().any(|line| {
+        line.strip_prefix("time_unix_micros=")
+            .is_some_and(|time| time.parse::<u64>().is_ok_and(|time| time != 0))
+    }));
+    s3.delete_object()
+        .bucket(&w.bucket)
+        .key(key.to_string())
+        .version_id(missing.version_id().expect("delete marker version"))
+        .send()
+        .await
+        .expect("restore visibility of the original segment");
+
+    let now = UtcMicros::new(PILOT_NOW + 2_000_000);
+    let mut restarted = Writer::start_from_launch(
+        new_lease,
+        w.store.clone(),
+        head.position.generation(),
+        now,
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("restart with the same exchange data")
+    .with_archive_breach_marker(&data)
+    .expect("read the marker");
+    recovery_genesis_audit(&w, &mut restarted).await;
+    let before = restarted.head();
+    let refused = restarted
+        .pilot_inventory(recovery_resume("BTC/bitcoin"), now)
+        .await
+        .expect_err("a clean startup audit leaves the marker latched");
+    assert!(
+        refused.is_refused() && refused.to_string().contains("archive breach marker"),
+        "{refused}"
+    );
+    assert_eq!(restarted.head(), before);
+    restarted
+        .release()
+        .await
+        .expect("stop the exchange for the operator step");
+
+    let mut db = JournalDb::connect(&w.writer_url, "independent audit", LEASE)
+        .await
+        .expect("independent audit lease");
+    let audit = fbx_io::restore::audit(&mut db, &reader, &w.store, trusted_now())
+        .await
+        .expect("the independent full walk passes before removing the marker");
+    assert_eq!(audit.head, head);
+    db.release().await.expect("release the audit lease");
+    std::fs::remove_file(&marker).expect("operator removes the marker");
+    std::fs::File::open(&data)
+        .expect("data directory")
+        .sync_all()
+        .expect("persist removal");
+
+    let db = JournalDb::connect(&w.writer_url, "after operator removal", LEASE)
+        .await
+        .expect("take the lease");
+    let mut restarted = Writer::start_from_launch(
+        db,
+        w.store.clone(),
+        head.position.generation(),
+        now,
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("restart after the operator step")
+    .with_archive_breach_marker(&data)
+    .expect("check the marker");
+    recovery_genesis_audit(&w, &mut restarted).await;
+    let at = restarted
+        .pilot_inventory(recovery_resume("BTC/bitcoin"), now)
+        .await
+        .expect("accept the same signed resume after the operator step");
+    assert_eq!(restarted.head(), at);
+    restarted.release().await.expect("release");
+    std::fs::remove_dir(&data).expect("remove the exchange data fixture");
+}
+
 fn signed_journey_address(fixture: &[Record]) -> Body {
     let template = fixture
         .iter()

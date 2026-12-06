@@ -18874,6 +18874,114 @@ async fn next_walk(rx: &mut tokio::sync::mpsc::UnboundedReceiver<String>) -> u64
 }
 
 #[tokio::test]
+async fn startup_archive_walk_controls_operator_rail_resume() {
+    Box::pin(operator_resume_after_walk(false)).await;
+}
+
+#[tokio::test]
+async fn startup_archive_walk_breach_keeps_operator_rail_resume_refused() {
+    Box::pin(operator_resume_after_walk(true)).await;
+}
+
+async fn operator_resume_after_walk(corrupt: bool) {
+    use fbx_journal::{PilotEvent, PilotKind};
+
+    let p = parts().await;
+    let (cut, _) = pilot_records()
+        .into_iter()
+        .enumerate()
+        .skip_while(|(_, record)| !matches!(record.body, Body::RegionLossRecovery { .. }))
+        .find(|(_, record)| {
+            matches!(&record.body, Body::Custody(CustodyEvent::Pilot(event))
+                if matches!(event.as_ref(), PilotEvent::Kind(PilotKind::RailResumed { .. })))
+        })
+        .expect("the first two-key resume after recovery");
+    let (mut writer, records) = pilot_writer(&p, cut).await;
+    let record = record_json(&records[cut]);
+    let resume = &record["body"];
+    archive_all(&mut writer).await;
+    let head = writer.head();
+    let key = nth_segment(&p, 0).await;
+    if corrupt {
+        s3_at(&env("FBX_TEST_S3_ENDPOINT"))
+            .delete_object()
+            .bucket(&p.bucket)
+            .key(key.to_string())
+            .send()
+            .await
+            .expect("hide the first archived segment");
+    }
+    let (s, clock) = Box::pin(pilot_server(p, writer)).await;
+    let post = || {
+        internal_call(
+            fbx_api::internal::operator_api(s.app.service_handle()),
+            "POST",
+            "/operator/v1/rail_resume",
+            Some(resume),
+        )
+    };
+    let (status, answer) = ticking(&clock, post()).await;
+    assert_eq!(
+        status, 409,
+        "resume while the startup audit is pending: {answer}"
+    );
+    assert_eq!(
+        answer["reason"],
+        "the rail stays paused until this exchange finishes checking the archive from the beginning"
+    );
+
+    let (report, mut lines) = walk_lines();
+    let walk = tokio::spawn(s.app.archive_walk(
+        s.parts.journal_url.clone(),
+        s.parts.store.clone(),
+        Arc::clone(&clock),
+        report,
+    ));
+    if corrupt {
+        let ended = tokio::time::timeout(Duration::from_secs(20), walk)
+            .await
+            .expect("the walk ends on the breach")
+            .expect("the walk task");
+        assert!(
+            ended.contains("integrity breach") && ended.contains(&key.to_string()),
+            "{ended}"
+        );
+        let (status, answer) = ticking(&clock, post()).await;
+        assert_eq!(
+            status, 503,
+            "the stopped exchange refuses the same resume: {answer}"
+        );
+        let reader = ArchiveReader::connect(&s.parts.journal_url)
+            .await
+            .expect("a reader");
+        assert_eq!(
+            reader
+                .walk_mark()
+                .await
+                .expect("the mark")
+                .breach
+                .map(|b| b.key),
+            Some(key)
+        );
+    } else {
+        assert!(ticking(&clock, next_walk(&mut lines)).await > 0);
+        let (status, answer) = ticking(&clock, post()).await;
+        assert_eq!(
+            status, 200,
+            "a clean startup audit opens the gate: {answer}"
+        );
+        assert!(
+            answer["position"]["seq"]
+                .as_u64()
+                .is_some_and(|seq| seq > head.seq())
+        );
+        assert_eq!(answer["first"], true);
+        walk.abort();
+        s.app.shutdown().await.expect("release the writer lease");
+    }
+}
+
+#[tokio::test]
 async fn the_archive_walk_records_a_breach_and_the_writer_stops_trading() {
     let p = parts().await;
     let writer = seeded(&p, 5).await;

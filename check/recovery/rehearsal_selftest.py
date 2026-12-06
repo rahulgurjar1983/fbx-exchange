@@ -46,6 +46,22 @@ PLANTED = {
     "P": lambda: r.verify_p(["1 balance differences"]),
 }
 failures = 0
+for status, answer, passed in (
+    (409, {"code": "refused", "reason": "the rail stays paused until this exchange finishes checking the archive from the beginning"}, True),
+    (409, {"code": "refused", "reason": "the signatures do not verify"}, False),
+    (503, {"code": "stopped"}, False),
+    (200, {"position": {"seq": 4}}, False),
+):
+    try:
+        r.require_pending_resume_refusal(status, answer)
+    except (r.StopLine, AttributeError):
+        accepted = False
+    else:
+        accepted = True
+    if accepted != passed:
+        failures += 1
+        print(f"FAIL R13: operator response {status} {answer!r} gave {accepted}")
+
 for walked, passed in ((None, False), ("g:2:x", False), ("g:3:h", True), ("g:4:y", True)):
     try:
         r.verify_rail_release("g:3:h", walked)
