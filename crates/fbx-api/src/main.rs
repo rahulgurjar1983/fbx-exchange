@@ -914,7 +914,7 @@ async fn verify_recovery(full: bool) -> Result<ExitCode, String> {
     let verified = if full {
         verify.await.map_err(|e| e.to_string())
     } else {
-        match tokio::time::timeout(Duration::from_mins(20), verify).await {
+        match tokio::time::timeout(fbx_budget::RECOVERY_VERIFY_BOUND, verify).await {
             Ok(result) => result.map_err(|e| e.to_string()),
             Err(_) => Err("recovery verification exceeded 20 minutes".to_owned()),
         }

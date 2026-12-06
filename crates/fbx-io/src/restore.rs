@@ -7,8 +7,6 @@
 //! so the rows hash exactly as archived and each new segment's bytes must equal the object. It
 //! never deletes a row.
 
-use std::time::Duration;
-
 use fbx_journal::{Checkpoint, Generation, Position, Segment, SegmentKey, UtcMicros};
 
 use crate::archive::Archiver;
@@ -134,7 +132,7 @@ async fn keep_lease<T>(
 ) -> Result<T, IoError> {
     tokio::pin!(future);
     loop {
-        match tokio::time::timeout(Duration::from_secs(1), &mut future).await {
+        match tokio::time::timeout(fbx_budget::RESTORE_RENEW_EVERY, &mut future).await {
             Ok(result) => return result,
             Err(_elapsed) => db.renew().await?,
         }

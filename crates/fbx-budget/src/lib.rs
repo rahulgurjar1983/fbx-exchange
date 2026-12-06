@@ -78,6 +78,10 @@ pub const RETRY_AFTER_OUTAGE: Duration = RECORDS_OUTAGE;
 pub const RETRY_AFTER_HELD: Duration = ms(60_000);
 /// How long a key creation waits for delivery (spec 1k section 3).
 pub const KEY_DELIVERY_WAIT: Duration = ms(6_000);
+/// How long a recovery that checks only the last checkpoint waits for its verification (plan 1zp).
+pub const RECOVERY_VERIFY_BOUND: Duration = ms(1_200_000);
+/// How often a restore renews its lease while a long step runs (plan 1zp).
+pub const RESTORE_RENEW_EVERY: Duration = ms(1_000);
 /// The most missed scheduled times one step journals.
 pub const SKIPS_PER_STEP: usize = 1_000;
 /// The most `seal_skipped` records one transaction journals, so a catch-up after a long outage
