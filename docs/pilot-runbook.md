@@ -1085,8 +1085,10 @@ release the corresponding custody holds. The R13 stop line checks the R12 eviden
 rig enforces that order in the harness. **The exchange itself also refuses a resume** until
 this process has seen its startup genesis audit complete cleanly (plan 1zp section 13): a
 `rail_resumed` sent before that is refused with a plain message and writes nothing, and the
-refusal stays for ever after a latched breach, across restarts. The rig does not send
-withdrawals or credit mainnet deposits.
+refusal stays for ever after a latched breach, across restarts. The rig records the writer's
+refusal of a signed mainnet fixture in `R13-writer-early-resume.txt`. The certification
+exchange in the rehearsal has no signed rail-resume route. The rig does not send withdrawals
+or credit mainnet deposits.
 
 **R14. The old host.** Never start its stack again. In D2 keep its volume for evidence, the
 unit disabled (`systemctl disable --now fbx-pilot`), and the fence policy in place until the
@@ -1115,8 +1117,10 @@ operator and witness keys and the real custody pause and two-key resume.
 The rig's Object Lock is recorded and tested each rehearsal (`object-lock.json` in the
 evidence): the bucket's lock configuration, and whether an overwrite and a delete of an
 existing checkpoint object and of an archive segment are refused. MinIO's answer stands in
-for S3; where MinIO cannot enforce a case it is marked unproven until AWS, and the runbook
-says so per case in that file's `enforced_by_minio` field.
+for S3. The file records create-only and unconditional overwrites, deletion of the retained
+version, and deletion by key as the exchange role. Read `unproven_until_aws` for the cases
+the rig could not establish. Compliance retention protects the existing version, and the
+AWS bucket policy separately requires create-only writes and denies deletes.
 
 ### Not yet true
 

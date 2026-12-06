@@ -17,7 +17,7 @@ use fbx_journal::{
 };
 
 use crate::book::{Book, Confirmed, Final, Resume, Settled, Tx};
-use crate::error::WriterError;
+use crate::error::{Reason, WriterError};
 use crate::ledgers::{
     ChainReading, Cut, DepositView, KeyView, Landing, Ledgers, RailState, Watch, WithdrawalState,
     WithdrawalView, rail_asset,
@@ -110,11 +110,17 @@ pub struct Writer {
     restored_from: Option<Position>,
     passed_over: Vec<(Position, String)>,
     stop: Stop,
+    startup_audit: StartupAudit,
     launched: bool,
     found: Position,
     asks: BTreeMap<String, BTreeSet<AccountId>>,
     pending: Option<Stopped>,
     stamp: Option<Box<Stamp>>,
+}
+
+enum StartupAudit {
+    Pending(Option<Checkpoint>),
+    Clean(Generation),
 }
 
 /// A trusted clock reading for a `segment_confirmed`: its time and error, or `None` while the
@@ -471,6 +477,7 @@ impl Writer {
             restored_from,
             passed_over,
             stop: Stop::running(),
+            startup_audit: StartupAudit::Pending(None),
             launched,
             found: Position::new(generation, 0),
             asks: BTreeMap::new(),
@@ -648,7 +655,8 @@ impl Writer {
     /// Records one page of the background archive walk under the lease (plan 1j section 4.2):
     /// how far the walk has compared the bucket with the rows, and any breach it found there. A
     /// page with a breach is recorded first; then the writer stops, so it trades no more, and
-    /// every later start refuses on the recorded breach.
+    /// every later start refuses on the recorded breach. A clean page also advances this
+    /// writer's audit from genesis toward letting operators resume a paused rail.
     ///
     /// # Errors
     ///
@@ -667,9 +675,44 @@ impl Writer {
             (None, Err(e)) if e.is_fenced() => Err(e),
             (None, noted) => {
                 self.stop.unlatch(latch);
-                noted
+                noted?;
+                self.note_cached_walk(page)
             }
         }
+    }
+
+    /// Observes a clean walk page that is already covered by the database reporting mark.
+    /// The reporting mark does not advance this writer's audit. Only pages walked in this
+    /// process can advance it.
+    ///
+    /// # Errors
+    ///
+    /// Refuses a stopped writer or a page with a breach, which must go through [`Self::note_walk`].
+    pub fn note_cached_walk(&mut self, page: &WalkPage) -> Result<(), WriterError> {
+        self.running()?;
+        if page.breach.is_some() {
+            return Err(WriterError::refused(
+                "a breach must be recorded by the writer",
+            ));
+        }
+        if let StartupAudit::Pending(through) = &mut self.startup_audit {
+            if page.from().is_none() {
+                *through = None;
+            }
+            if page.expired != 0 {
+                *through = None;
+            } else if page.from() == *through && page.checked > 0 {
+                *through = page.through;
+                if page.done
+                    && page.through == page.upto()
+                    && let Some(end) = page.through
+                    && end.position.generation() == self.head().generation()
+                {
+                    self.startup_audit = StartupAudit::Clean(end.position.generation());
+                }
+            }
+        }
+        Ok(())
     }
 
     async fn record_walk(&mut self, page: &WalkPage) -> Result<(), WriterError> {
@@ -2176,13 +2219,32 @@ impl Writer {
     /// # Errors
     ///
     /// Refuses invalid signatures, reused nonces, conflicts and invalid state transitions.
+    /// A mainnet rail resume also requires this writer's clean startup archive audit.
     pub async fn pilot_inventory(
         &mut self,
         event: CustodyEvent,
         now: UtcMicros,
     ) -> Result<Position, WriterError> {
-        self.custody_call(now, |book, tx| book.pilot_inventory(tx, event))
-            .await
+        let audit_clean = matches!(
+            self.startup_audit,
+            StartupAudit::Clean(generation) if generation == self.head().generation()
+        );
+        self.custody_call(now, |book, tx| {
+            if !audit_clean
+                && let CustodyEvent::Pilot(pilot) = &event
+                && let PilotEvent::Kind(PilotKind::RailResumed { rail, .. }) = pilot.as_ref()
+                && let Some(ledgers) = &book.ledgers
+                && ledgers.is_pilot_rules()
+            {
+                ledgers.rail(rail)?;
+                return Err(WriterError::refused_as(
+                    Reason::ArchiveAuditPending,
+                    "the rail stays paused until this exchange finishes checking the archive from the beginning",
+                ));
+            }
+            book.pilot_inventory(tx, event)
+        })
+        .await
     }
 
     /// Whether an owner wallet is active at the given record time.

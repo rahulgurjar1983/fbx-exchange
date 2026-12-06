@@ -705,35 +705,28 @@ an expired segment still advances `through`.
 
 ### 13.2 The design: a writer-side gate, carried like the existing latches
 
-Add a shared **audit latch** (`Arc<AuditLatch>`) of two booleans, created next to `stop` in
-`App::start` (`http.rs:2020`), passed on `Startup` to the writer and to `archive_walk`. The
-walk sets `complete = true` on its first clean-from-genesis completion (13.1); a breach sets
-`latched = true` (and the writer already stops on it). The writer refuses a rail resume when
-`!complete || latched`, in plain words, before it changes anything. This is the shape the
-existing latches already use: `Stop` (`writer.rs:124-178`) for a stopped writer, `cause`
-(`Arc<Mutex<Option<String>>>`, `http.rs:2708`) for the stop reason, and `stamp`
-(`writer.rs:734`) for a value the API hands the writer at start.
+The writer owns the startup audit state. The background task sends the pages it actually
+walked to the writer over its existing `NoteWalk` service command. The writer counts contiguous
+pages from genesis, discards progress across an expired segment, and marks the audit clean only
+when the last page reaches the walk's acknowledged head in the writer's generation. A database
+reporting mark can suppress a duplicate write of the mark. It cannot stand in for any page.
+The writer's existing stop latch handles a breach, and the persisted breach prevents every
+later start. Command serialization gives the audit verdict and the resume one ordering at the
+writer.
 
-**Why the writer, not only the harness.** The witness's P3 is that a resume reaches the
-writer with no audit state. Putting the check in `Writer::rail_flag_transition`
-(`ledgers.rs:1885`) or in the resume entry (`pilot_inventory`, `writer.rs:2179`) makes the
-refusal independent of which client sends the resume.
+`Writer::pilot_inventory` checks the process-local audit before applying a mainnet
+`rail_resumed`. The typed refusal leaves the rail paused and writes no record.
 
 **Why no new journal record kind and no format change.** A mainnet journal's format is frozen
 before launch (`specs/001c-record-format-2.md:74`). This is a writer-side refusal of a record
 the journal already has (`rail_resumed`, spec 1c section 4); the record is unchanged.
 
-**Why replay cannot re-prove it, and why that is acceptable.** The audit latch is process
-state, not journal state, so a replay (which rebuilds the engine from records only) does not
-carry it, and a restarted process begins again with `complete = false` until its own genesis
-walk finishes. This is correct and cannot strand money: a restart after a recovery must learn
-its prefix is sound before it releases money, and re-walking from genesis is exactly that. A
-`rail_resumed` is a two-operator signed act (spec 1m section 5); the operators sign it because
-they have read the R12 evidence, and the writer's refusal is a second, independent check that
-this process itself sees a clean audit. The record replays (its signatures verify), but the
-resume's *effect* on money is a live-write gate, and replay re-establishes the same latch by
-nothing — the writer starts closed. No acknowledged state is lost: the gate only delays a
-release, never a deposit or a withdrawal cancel.
+**Why replay cannot re-prove it, and why that is acceptable.** The journal holds the signed
+`rail_resumed`. It has no record of the writer's startup audit state. Replay verifies the two
+operator signatures and restores the recorded rail flags. Operators sign after reading the R12
+evidence, and the live writer independently requires its own clean audit before accepting a
+new resume. A restart begins with the live resume gate closed. The recovery procedure relies on
+spec 1m's pause to keep the rails closed until the signed release.
 
 **Trading is not gated by this latch** (ruling 2, section 14): the writer gate stops only
 `rail_resumed`. Orders keep trading after the bounded R2.
@@ -765,6 +758,22 @@ that cannot lose or strand money and record it here.
 - **The latch is armed only by a `test-util`-independent path.** The gate uses the walk result
   the process actually computed; it never trusts a fixed setting, so a build cannot be started
   "already audited".
+
+- **One writer owns the audit and stop state.** Passing each fresh verdict through the existing
+  service command keeps the ordering of a breach and a new resume in the same task. The database
+  reporting mark may be ahead of a startup page after a restart. That page still reaches the
+  writer, and the database mark stays monotone. A checkpoint upload is a separate operation
+  after the full read and its verdict.
+- **Use the existing writer call in the rehearsal.** The certification stack has no signed
+  rail-resume route. The harness runs the signed mainnet fixture after R2 and before it starts
+  the recovered certification exchange. The fixture calls the real writer with its genesis
+  audit pending and calls it again after the audit. This adds no operator route or bypass.
+- **Mutation checks for the new money transition.** The gate test
+  `recovery_rail_gate_refuses_a_forged_head_checkpoint_until_genesis_is_audited` must fail
+  if a resume bypasses the gate, the writer starts with an audited generation, or a clean
+  genesis walk never arms the gate. The test
+  `recovery_rail_gate_stays_closed_after_a_planted_prefix_breach_and_restart` must fail
+  if reconciliation ignores the durable breach.
 
 ## 14. Accepted design: trading reopens before the full audit; money does not
 
@@ -808,3 +817,15 @@ The rehearsal records and proves the bucket's object-lock configuration and test
 and a delete of an existing checkpoint object and of an archive segment. Both results are
 saved in the harness's evidence (`object-lock.json`), and a refusal that MinIO cannot enforce
 is marked unproven until AWS. Ruling: if MinIO in the rig cannot enforce it, say so plainly.
+
+
+The rig uses the pinned AWS CLI's S3 API calls for the configuration and object operations.
+The option check, `docker run --rm public.ecr.aws/aws-cli/aws-cli:2.22.0 s3api put-object
+--generate-cli-skeleton`, shows `IfNoneMatch`. AWS documents
+[version retention and delete markers](https://docs.aws.amazon.com/us_en/AmazonS3/latest/userguide/object-lock.html)
+and [create-only writes](https://docs.aws.amazon.com/us_en/AmazonS3/latest/userguide/conditional-writes.html).
+For each object the harness records the existing version and compliance deadline. It attempts a
+create-only overwrite and an unconditioned overwrite as the rig exchange role, a version-specific
+delete as the rig bucket administrator, and a key delete as the rig exchange role. The overwrite
+attempts send the original bytes, so a MinIO that allows a new version cannot alter the ledger
+used by the rest of the rehearsal. AWS policy enforcement remains to be demonstrated on AWS.

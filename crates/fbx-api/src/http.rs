@@ -1604,6 +1604,7 @@ enum Command {
     },
     NoteWalk {
         page: fbx_io::WalkPage,
+        record: bool,
         reply: oneshot::Sender<Result<(), Walked>>,
     },
     SegmentDefinitions {
@@ -2831,11 +2832,15 @@ async fn walk_once<C: Clock>(
         let breached = page.breach.is_some();
         let done = page.done;
         let through = page.through;
-        if (through != from && through.is_some_and(|mark| mark.position.seq() > cached)) || breached
-        {
+        if through != from || breached {
+            let record = breached || through.is_some_and(|mark| mark.position.seq() > cached);
             let (reply, answer) = oneshot::channel();
             commands
-                .send(Command::NoteWalk { page, reply })
+                .send(Command::NoteWalk {
+                    page,
+                    record,
+                    reply,
+                })
                 .await
                 .map_err(|_e| Walked::Stopped("the service loop has ended".to_owned()))?;
             answer.await.map_err(ended)??;
@@ -3308,8 +3313,17 @@ async fn dispatch<C: Clock + 'static, F: Feed>(
         Command::WalkUpto { reply } => {
             let _ = reply.send(Ok(service.writer().acknowledged()));
         }
-        Command::NoteWalk { page, reply } => {
-            let noted = service.note_walk(&page).await.map_err(|e| {
+        Command::NoteWalk {
+            page,
+            record,
+            reply,
+        } => {
+            let result = if record {
+                service.note_walk(&page).await
+            } else {
+                service.note_cached_walk(&page)
+            };
+            let noted = result.map_err(|e| {
                 let why = e.to_string();
                 if service.writer().is_stopped() {
                     *cause.lock().unwrap_or_else(PoisonError::into_inner) = Some(why.clone());
@@ -4900,6 +4914,9 @@ impl From<Refusal> for ApiError {
                     fbx_server::Reason::NotOwnerWallet => (StatusCode::CONFLICT, "owner_wallet"),
                     fbx_server::Reason::Mainnet => (StatusCode::CONFLICT, "mainnet_unavailable"),
                     fbx_server::Reason::FaucetClosed => (StatusCode::CONFLICT, "faucet_closed"),
+                    fbx_server::Reason::ArchiveAuditPending => {
+                        (StatusCode::CONFLICT, "archive_audit_pending")
+                    }
                 };
                 Self::new(status, code, code)
             }

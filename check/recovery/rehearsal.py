@@ -1,3 +1,5 @@
+import base64
+import hashlib
 import http.client
 import http.cookiejar
 import json
@@ -38,6 +40,7 @@ TRAFFIC_S = int(os.environ.get("FBX_RIG_TRAFFIC_S", "1800"))
 GROW_TO = int(os.environ.get("FBX_RIG_GROW_TO", "0"))
 CORRUPT_PREFIX = os.environ.get("FBX_RIG_CORRUPT_PREFIX") == "1"
 BACKUP_BUCKET = "fbx-database-backup"
+ARCHIVE_BUCKET = "fbx-journal"
 STACK_FILES = ["compose.yaml", "compose.identity.yaml", "compose.invites.yaml", "compose.backup.yaml"]
 STEPS = RIG / "steps.jsonl"
 STATE = RIG / "state.json"
@@ -201,6 +204,92 @@ def aws_cli(env, *args, check=True):
                 "-e", f"AWS_SECRET_ACCESS_KEY={secret}", "-e", "AWS_REGION=us-west-2", "-e", "AWS_CA_BUNDLE=/ca.crt",
                 "public.ecr.aws/aws-cli/aws-cli:2.22.0", "--endpoint-url", "https://dbbackup:9000", *args], env=env, check=check)
 
+
+def archive_s3(env, *args, as_writer=False):
+    if as_writer:
+        credential = RIG / "hosts" / "primary" / "s3.env"
+        who = HOST_USERS["primary"]
+        secret = credential.read_text().strip().split("=", 1)[1]
+    else:
+        who = "fbx"
+        secret = next(line.split("=", 1)[1] for line in (RIG / "s3" / "secrets" / "minio.env").read_text().splitlines()
+                      if line.startswith("MINIO_ROOT_PASSWORD="))
+    body = RIG / "object-lock-probe.bin"
+    mount = ["-v", f"{body}:/object-lock-probe.bin:ro"] if body.exists() else []
+    return run(["docker", "run", "--rm", "--network", NETWORK, *mount,
+                "-e", f"AWS_ACCESS_KEY_ID={who}", "-e", f"AWS_SECRET_ACCESS_KEY={secret}",
+                "-e", "AWS_REGION=us-east-1", "public.ecr.aws/aws-cli/aws-cli:2.22.0",
+                "--endpoint-url", "http://minio:9000", "s3api", *args, "--bucket", ARCHIVE_BUCKET],
+               env=env, check=False)
+
+
+def s3_observation(answer, enforce_codes=()):
+    if answer.returncode == 0:
+        return {"exit": 0, "response": json.loads(answer.stdout) if answer.stdout.strip() else None,
+                "enforced_by_minio": False}
+    match = re.search(r"An error occurred \(([^)]+)\)", answer.stderr)
+    return {"exit": answer.returncode, "error": answer.stderr.strip(),
+            "enforced_by_minio": bool(match and match[1] in enforce_codes)}
+
+
+def prove_archive_object_lock(env, checkpoint_key, segment_key):
+    t = start()
+    config = s3_observation(archive_s3(env, "get-object-lock-configuration"))
+    default = (config.get("response") or {}).get("ObjectLockConfiguration", {})
+    locked = default.get("ObjectLockEnabled") == "Enabled" and default.get("Rule", {}).get("DefaultRetention", {}).get("Mode") == "COMPLIANCE"
+    evidence = {"bucket": ARCHIVE_BUCKET, "configuration": config, "objects": {}}
+    config["enforced_by_minio"] = locked
+    body = RIG / "object-lock-probe.bin"
+
+    def head(key, *extra, **kwargs):
+        return s3_observation(archive_s3(env, "head-object", "--key", key, *extra, **kwargs))
+
+    try:
+        for label, key in [("checkpoint", checkpoint_key), ("segment", segment_key)]:
+            initial = head(key, as_writer=True)
+            original = initial.get("response") or {}
+            evidence["objects"][label] = observed = {"key": key, "before": initial}
+            version = original.get("VersionId")
+            retain_until = original.get("ObjectLockRetainUntilDate")
+            if not locked or not version or original.get("ObjectLockMode") != "COMPLIANCE" or not retain_until:
+                observed["unproven_until_aws"] = "the bucket configuration or existing compliance version could not be verified"
+                continue
+            if datetime.fromisoformat(retain_until).timestamp() <= now():
+                observed["unproven_until_aws"] = "the existing version's retention has expired"
+                continue
+            data = records_mc(env, "cat", f"r/{ARCHIVE_BUCKET}/{key}").stdout.encode()
+            body.write_bytes(data)
+            checksum = base64.b64encode(hashlib.md5(data, usedforsecurity=False).digest()).decode()
+            put = ("put-object", "--key", key, "--body", "/object-lock-probe.bin", "--content-md5", checksum,
+                   "--object-lock-mode", "COMPLIANCE", "--object-lock-retain-until-date", retain_until)
+            overwrite = s3_observation(archive_s3(env, *put, "--if-none-match", "*", as_writer=True),
+                                       ("PreconditionFailed", "412"))
+            after_overwrite = head(key, as_writer=True)
+            overwrite["enforced_by_minio"] &= (after_overwrite.get("response") or {}).get("VersionId") == version
+            delete = s3_observation(archive_s3(env, "delete-object", "--key", key, "--version-id", version),
+                                    ("AccessDenied", "InvalidRequest"))
+            after_delete = head(key, "--version-id", version)
+            delete["enforced_by_minio"] &= (after_delete.get("response") or {}).get("VersionId") == version
+            delete_key = s3_observation(archive_s3(env, "delete-object", "--key", key, as_writer=True), ("AccessDenied",))
+            after_delete_key = head(key, as_writer=True)
+            delete_key["enforced_by_minio"] &= (after_delete_key.get("response") or {}).get("VersionId") == version
+            unconditional = s3_observation(archive_s3(env, *put, as_writer=True), ("AccessDenied", "PreconditionFailed"))
+            after_unconditional = head(key, as_writer=True)
+            unconditional["enforced_by_minio"] &= (after_unconditional.get("response") or {}).get("VersionId") == version
+            observed.update(conditional_overwrite=overwrite, after_conditional_overwrite=after_overwrite,
+                            delete_version=delete, after_delete_version=after_delete,
+                            delete_key_as_writer=delete_key, after_delete_key=after_delete_key,
+                            unconditional_overwrite=unconditional, after_unconditional_overwrite=after_unconditional)
+    finally:
+        body.unlink(missing_ok=True)
+        unproven = [f"{label}.{action}" for label, observed in evidence["objects"].items()
+                    for action in ("conditional_overwrite", "delete_version", "delete_key_as_writer", "unconditional_overwrite")
+                    if not observed.get(action, {}).get("enforced_by_minio")]
+        if not locked:
+            unproven.insert(0, "bucket_configuration")
+        evidence["unproven_until_aws"] = unproven
+        (RIG / "evidence" / "object-lock.json").write_text(json.dumps(evidence, indent=2, sort_keys=True) + "\n")
+    record("archive.object_lock", t, 0, unproven_until_aws=unproven)
 
 def seal_env(env, state, host="primary"):
     values = dict(l.split("=", 1) for l in (RIG / "hosts" / host / "backup.env").read_text().splitlines() if "=" in l)
@@ -519,14 +608,13 @@ def phase_grow():
 
 
 def phase_checkpoint():
-    if not GROW_TO:
-        return
     state = load()
     threshold = GROW_TO
     stop_unless(state.get("grown_to", 0) >= threshold, "finish growing the archive before refreshing its checkpoint")
     env = stack_env(RIG / "primary" / "secrets", RIG / "primary" / "invites")
-    compose(PRIMARY, env, "stop", "front", "exchange")
-    compose(PRIMARY, env, "up", "-d", "--wait", "front", "mailpit", timeout=2400)
+    if GROW_TO:
+        compose(PRIMARY, env, "stop", "front", "exchange")
+        compose(PRIMARY, env, "up", "-d", "--wait", "front", "mailpit", timeout=2400)
     t = start()
     generation = postgres(PRIMARY, env, "journal", "SELECT encode(generation, 'hex') FROM journal ORDER BY seq DESC LIMIT 1")
     stop_unless(generation.returncode == 0 and re.fullmatch(r"[0-9a-f]{32}", generation.stdout.strip()),
@@ -542,11 +630,12 @@ def phase_checkpoint():
             if checkpoint["sequence"] >= threshold:
                 break
         time.sleep(10)
-    stop_unless(checkpoint.get("sequence", 0) >= threshold, "the primary audit did not publish a checkpoint for the grown history")
+    stop_unless(checkpoint and checkpoint["sequence"] >= threshold, "the primary audit did not publish a checkpoint for the grown history")
     state["growth_checkpoint"] = checkpoint["sequence"]
     save(state)
     (RIG / "evidence" / "archive-checkpoint.json").write_text(json.dumps(checkpoint) + "\n")
     record("grow.checkpoint", t, 0, checkpoint=checkpoint["sequence"], target=threshold)
+    prove_archive_object_lock(env, f"audit-checkpoints/{generation.stdout.strip()}/{keys[0]}", checkpoint["segment"])
 
 
 def phase_traffic_and_disaster():
@@ -1005,7 +1094,21 @@ def phase_restore():
     if CORRUPT_PREFIX:
         prove_corrupt_prefix_stops_rails(env, state)
     else:
+        restore_steps([("R13.writer_early_resume_refused", verify_writer_early_resume)])
         restore_serving(state, env)
+
+
+def verify_writer_early_resume():
+    answer = run(["bash", "-c", 'trap "check/test_env.sh stop" EXIT; vars=$(check/test_env.sh) && eval "$vars" && '
+                  'cargo +1.96.0 test -j 8 --locked -p fbx-server --test writer '
+                  'recovery_rail_gate_refuses_a_forged_head_checkpoint_until_genesis_is_audited -- --exact --nocapture'],
+                 check=False)
+    (RIG / "evidence" / "R13-writer-early-resume.txt").write_text(answer.stdout + answer.stderr)
+    refused = "BTC/bitcoin: refused: the rail stays paused until this exchange finishes checking the archive from the beginning"
+    control = "signed BTC resume accepted after the audit"
+    stop_unless(answer.returncode == 0 and refused in answer.stdout and control in answer.stdout,
+                "R13: the writer must refuse the signed resume before the startup audit and accept it after")
+    return {"fixture": "signed mainnet recovery journal", "test_rc": answer.returncode, "refusal": refused}
 
 
 def restore_serving(state, env):
@@ -1211,7 +1314,7 @@ def run_full_walk(env):
     return walk
 
 
-def wait_for_background(env):
+def wait_for_background(env, log_name="restored-archive-walk.log"):
     deadline = now() + 3 * 3600
     while now() < deadline:
         logs = timestamped_logs(RESTORED, env, "exchange")
@@ -1219,7 +1322,7 @@ def wait_for_background(env):
         if found or re.search(r"breach", logs):
             break
         time.sleep(10 if CORRUPT_PREFIX else 30)
-    (RIG / "evidence" / "restored-archive-walk.log").write_text(logs)
+    (RIG / "evidence" / log_name).write_text(logs)
     return found[-1] if found else None
 
 
@@ -1289,8 +1392,17 @@ def prove_corrupt_prefix_stops_rails(env, state):
                     "R12 did not refuse the planted prefix")
         return {"check_records_rc": walk.returncode, "segment": state["corrupt_segment"]}
 
+    def restart_refuses():
+        compose(RESTORED, env, "up", "-d", "--force-recreate", "--no-deps", "exchange", timeout=2400)
+        wait_for_background(env, "restored-restart-breach.log")
+        logs = (RIG / "evidence" / "restored-restart-breach.log").read_text()
+        stop_unless("every start refuses" in logs and state["corrupt_segment"] in logs,
+                    "the restarted writer did not refuse on the latched breach")
+        return {"segment": state["corrupt_segment"], "every_start_refuses": True}
+
     restore_steps([("after.background_breach", background_refuses),
                    ("R12.planted_prefix_refused", independent_refuses),
+                   ("R13.restart_refused", restart_refuses),
                    ("R13.rail_release_refused", lambda: verify_early_rail_stop(kept))])
 
 

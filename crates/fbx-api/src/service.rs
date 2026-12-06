@@ -1624,6 +1624,15 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
         self.writer.note_walk(page).await
     }
 
+    /// As [`Writer::note_cached_walk`], observes a page already covered by the reporting mark.
+    ///
+    /// # Errors
+    ///
+    /// As [`Writer::note_cached_walk`].
+    pub fn note_cached_walk(&mut self, page: &fbx_io::WalkPage) -> Result<(), WriterError> {
+        self.writer.note_cached_walk(page)
+    }
+
     /// The writer.
     #[must_use]
     pub const fn writer(&self) -> &Writer {

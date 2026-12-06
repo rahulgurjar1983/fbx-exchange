@@ -44,6 +44,8 @@ pub enum Reason {
     Mainnet,
     /// The journal's terms list no asset for the faucet to pay (plan 1zb section 16, slice FA).
     FaucetClosed,
+    /// The exchange has yet to finish its startup archive audit for this generation.
+    ArchiveAuditPending,
 }
 
 #[derive(Debug)]

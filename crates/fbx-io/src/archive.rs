@@ -218,6 +218,8 @@ impl Archiver {
 /// there, and how many segments it compared and found expired.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WalkPage {
+    from: Option<Checkpoint>,
+    upto: Option<Checkpoint>,
     /// The end of the last segment compared clean or expired, or the mark it started from.
     pub through: Option<Checkpoint>,
     /// The first breach on this page; the walk stops at it.
@@ -228,6 +230,20 @@ pub struct WalkPage {
     pub expired: u64,
     /// Whether the walk has reached `upto`.
     pub done: bool,
+}
+
+impl WalkPage {
+    /// The point before this page, or genesis when absent.
+    #[must_use]
+    pub const fn from(&self) -> Option<Checkpoint> {
+        self.from
+    }
+
+    /// The acknowledged head selected at the start of this walk.
+    #[must_use]
+    pub const fn upto(&self) -> Option<Checkpoint> {
+        self.upto
+    }
 }
 
 impl Archiver {
@@ -253,6 +269,8 @@ impl Archiver {
         now: UtcMicros,
     ) -> Result<WalkPage, IoError> {
         let mut page = WalkPage {
+            from,
+            upto,
             through: from,
             breach: None,
             checked: 0,
