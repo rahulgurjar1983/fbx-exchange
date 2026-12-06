@@ -71,6 +71,17 @@ def unavailable_added(t, d):
     t["unavailable"] = t["unavailable"].replace('Self::Standby => "standby",', 'Self::Standby => "standby",\n            Self::Other => "other_wait",')
 
 
+def table_edited(t, d):
+    marker = "<!-- generated:refusals:begin -->\n"
+    if marker not in t["docs"]:
+        fail("the planted break expects the refusals marker in docs/index.html")
+    t["docs"] = t["docs"].replace(marker, marker + "<tr><td><code>zz</code></td><td>400</td><td>an extra row</td></tr>\n", 1)
+
+
+def meaning_changed(t, d):
+    d["x-refusals"]["funds"]["meaning"] = "changed words that the docs page does not have"
+
+
 def rate_changed(t, d):
     t["main"] = t["main"].replace('optional("FBX_RATE", "20")', 'optional("FBX_RATE", "21")')
 
@@ -126,6 +137,8 @@ BREAKS = {
     "an ApiError code added to http.rs": code_added,
     "a reject name added": reject_added,
     "an unavailable code added": unavailable_added,
+    "a row added by hand to a generated table in the docs page": table_edited,
+    "a meaning changed in the description but not in the docs page": meaning_changed,
     "a rate default that the description does not state": rate_changed,
     "a signing window that the description does not state": window_changed,
     "a history page size that differs": history_maximum,

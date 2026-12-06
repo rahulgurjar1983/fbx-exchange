@@ -273,6 +273,63 @@ def problems_of_numbers(t, desc):
     return problems
 
 
+WHO = {
+    "none": "anyone",
+    "read": "a read or trade key, or a session",
+    "trade": "a trade key, or a session",
+    "withdraw": "a key that may withdraw, or a session",
+    "session": "a signed-in session only (the page)",
+}
+BEGIN = "<!-- generated:{name}:begin -->"
+END = "<!-- generated:{name}:end -->"
+
+
+def rendered(desc):
+    rows = []
+    for path, item in desc["paths"].items():
+        for method, op in item.items():
+            if method in METHODS:
+                rows.append(
+                    f"<tr><td><code>{method.upper()} {html.escape(path)}</code></td><td>{html.escape(WHO[op['x-scope']])}</td>"
+                    f"<td>{html.escape(op['summary'])}</td></tr>")
+    codes = []
+    for code, said in sorted(desc["x-refusals"].items()):
+        status = ", ".join(str(n) for n in said["status"])
+        codes.append(f"<tr><td><code>{html.escape(code)}</code></td><td>{status}</td><td>{html.escape(said['meaning'])}</td></tr>")
+    return {"routes": "\n".join(rows), "refusals": "\n".join(codes)}
+
+
+def between(page, name):
+    begin, end = BEGIN.format(name=name), END.format(name=name)
+    if page.count(begin) != 1 or page.count(end) != 1 or page.index(begin) > page.index(end):
+        return None
+    return page[page.index(begin) + len(begin):page.index(end)].strip("\n")
+
+
+def problems_of_tables(t, desc):
+    problems = []
+    want = rendered(desc)
+    for name in want:
+        got = between(t["docs"], name)
+        if got is None:
+            problems.append(f"docs/index.html has no {BEGIN.format(name=name)} ... {END.format(name=name)} pair")
+        elif got != want[name]:
+            problems.append(f"the {name} table in docs/index.html is not what openapi.json gives: run python3 check/openapi_check.py gen")
+    return problems
+
+
+def generate():
+    t = load()
+    want = rendered(json.loads(t["openapi"]))
+    page = t["docs"]
+    for name, text in want.items():
+        begin, end = BEGIN.format(name=name), END.format(name=name)
+        if between(page, name) is None:
+            raise Broken(f"docs/index.html has no {begin} ... {end} pair to fill")
+        page = page[:page.index(begin) + len(begin)] + "\n" + text + "\n" + page[page.index(end):]
+    (ROOT / FILES["docs"]).write_text(page, encoding="utf-8")
+
+
 def request_blocks(page):
     blocks = []
     for raw in re.findall(r'<pre class="request"[^>]*>(.*?)</pre>', page, re.S):
@@ -362,12 +419,24 @@ def check(t):
     desc = json.loads(t["openapi"])
     problems, router, code = compare(t, desc)
     problems += problems_of_numbers(t, desc)
+    problems += problems_of_tables(t, desc)
     problems += problems_of_docs(t, desc, router, code)
     problems += problems_of_llms(t, desc)
     return problems, router, code
 
 
 def main():
+    if sys.argv[1:] == ["gen"]:
+        try:
+            generate()
+        except Broken as e:
+            print(f"FAIL: {e}")
+            return 1
+        print("generated the routes and refusals tables of docs/index.html from openapi.json")
+        return 0
+    if sys.argv[1:]:
+        print("usage: openapi_check.py [gen]")
+        return 1
     try:
         problems, router, code = check(load())
     except (Broken, json.JSONDecodeError) as e:
