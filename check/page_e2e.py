@@ -477,6 +477,10 @@ def privileged_seconds():
 
 def main_page(stage=None, only=None):
     chosen = ["-e", f"FBX_PAGE_ONLY={only}"] if only else []
+    if os.environ.get("FBX_DOCS_SHOTS"):
+        shots = Path(os.environ["FBX_DOCS_SHOTS"])
+        shots.mkdir(parents=True, exist_ok=True)
+        chosen += ["-v", f"{shots}:/shots"]
     main_stack(["-e", f"FBX_REFUSAL_CODES={json.dumps(refusal_codes())}", "-e", f"FBX_PRIVILEGED_SESSION_S={privileged_seconds()}",
                 *chosen, "-e", f"FBX_PAGE_STAGE={stage or ''}", "page-test"])
 
@@ -673,6 +677,9 @@ if __name__ == "__main__":
     elif sys.argv[1:] == ["layout-check"]:
         tools()
         main_page(only="layout")
+    elif sys.argv[1:] == ["docs-check"]:
+        tools()
+        main_page(only="docs")
     elif sys.argv[1:] == ["order-check"]:
         tools()
         main_page("order")
@@ -692,4 +699,4 @@ if __name__ == "__main__":
         tools()
         outage_page(int(sys.argv[2]))
     else:
-        fail("usage: page_e2e.py [main-check | funds-check | mainnet-check | layout-check | order-check | password-check | cache-check | invite-check | funds-check NAME REPEAT | outage-check REPEAT]")
+        fail("usage: page_e2e.py [main-check | funds-check | mainnet-check | layout-check | docs-check | order-check | password-check | cache-check | invite-check | funds-check NAME REPEAT | outage-check REPEAT]")

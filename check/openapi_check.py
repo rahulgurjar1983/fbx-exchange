@@ -1,0 +1,366 @@
+import hashlib
+import hmac
+import html
+import json
+import re
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+SITE = "deploy/front/site"
+FILES = {
+    "http": "crates/fbx-api/src/http.rs",
+    "unavailable": "crates/fbx-api/src/unavailable.rs",
+    "signing": "crates/fbx-api/src/signing.rs",
+    "kinds": "crates/fbx-journal/src/kinds.rs",
+    "caddy": "deploy/front/Caddyfile",
+    "openapi": f"{SITE}/openapi.json",
+    "llms": f"{SITE}/llms.txt",
+    "docs": f"{SITE}/docs/index.html",
+}
+METHODS = ("get", "post", "put", "patch", "delete", "head", "options")
+STATUS = {
+    "BAD_REQUEST": 400,
+    "UNAUTHORIZED": 401,
+    "FORBIDDEN": 403,
+    "NOT_FOUND": 404,
+    "CONFLICT": 409,
+    "TOO_MANY_REQUESTS": 429,
+    "SERVICE_UNAVAILABLE": 503,
+}
+SCOPES = {"none", "read", "trade", "withdraw", "session"}
+SIGNED_HEADERS = ["FBX-Key", "FBX-Generation", "FBX-Timestamp", "FBX-Nonce", "FBX-Signature"]
+
+
+class Broken(Exception):
+    pass
+
+
+def load():
+    out = {}
+    for name, rel in FILES.items():
+        path = ROOT / rel
+        if not path.is_file():
+            raise Broken(f"{rel} does not exist")
+        out[name] = path.read_text(encoding="utf-8")
+    return out
+
+
+def balanced(text, start):
+    depth, quoted, i = 1, False, start
+    while i < len(text):
+        c = text[i]
+        if quoted:
+            if c == "\\":
+                i += 1
+            elif c == '"':
+                quoted = False
+        elif c == '"':
+            quoted = True
+        elif c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+            if depth == 0:
+                return text[start:i]
+        i += 1
+    raise Broken("a .route( call in http.rs is never closed")
+
+
+def function_body(text, name):
+    m = re.search(rf"\nasync fn {re.escape(name)}\b", text)
+    if not m:
+        raise Broken(f"http.rs has no handler named {name}")
+    end = text.find("\n}\n", m.end())
+    if end < 0:
+        raise Broken(f"the handler {name} has no end")
+    return text[m.start():end]
+
+
+def scope_of(http, handler):
+    body = function_body(http, handler)
+    for inner in re.findall(r"\b(\w+_inner)\(", body):
+        body += function_body(http, inner)
+    if re.search(r"\b(page_account|owned_key|signed_in)\(", body):
+        return "session"
+    found = set(re.findall(r"Scope::(Read|Trade|Withdraw)\b", body))
+    if len(found) > 1:
+        raise Broken(f"the handler {handler} names more than one scope: {sorted(found)}")
+    return found.pop().lower() if found else "none"
+
+
+def routes(http):
+    start = http.find("pub fn router(&self) -> Router {")
+    end = http.find(".with_state(", start)
+    if start < 0 or end < 0:
+        raise Broken("http.rs has no `pub fn router(&self) -> Router` ending in .with_state(")
+    body = http[start:end]
+    found = {}
+    for m in re.finditer(r"\.route\(", body):
+        args = balanced(body, m.end())
+        head = re.match(r'\s*"([^"]+)"\s*,(.*)\Z', args, re.S)
+        if not head:
+            raise Broken(f"a .route( call in http.rs does not start with a path literal: {args[:60]!r}")
+        path, chain = head.groups()
+        for verb, handler in re.findall(r"\b(get|post|put|patch|delete|head|options)\(\s*(?:\w+::)*(\w+)\s*\)", chain):
+            found.setdefault(path, {})[verb] = scope_of(http, handler)
+    if not found:
+        raise Broken("the router lists no route")
+    return found
+
+
+def code_arms(text, start, arm):
+    m = re.search(start, text, re.S)
+    if not m:
+        raise Broken(f"no match for {start!r}")
+    pairs = re.findall(arm, m.group(1))
+    if not pairs:
+        raise Broken(f"no arm of the form {arm!r} under {start!r}")
+    return pairs
+
+
+def refusals(t):
+    http = t["http"].split("#[cfg(test)]\nmod tests", 1)[0]
+    found = {}
+
+    def add(code, status):
+        found.setdefault(code, set()).add(status)
+
+    for status, code in re.findall(r'StatusCode::([A-Z_]+),\s*"([a-z][a-z_0-9]*)"', http):
+        if status not in STATUS:
+            raise Broken(f"http.rs answers {code} with StatusCode::{status}, which this check has no number for")
+        add(code, STATUS[status])
+    for code in re.findall(r'withdrawal_error\("([a-z_]+)"\)', http):
+        add(code, 400)
+    if "if e == SignError::Target" not in http or "StatusCode::BAD_REQUEST" not in http:
+        raise Broken("http.rs no longer answers a SignError as 400 for Target and 401 for the rest")
+    for code in (c for _, c in code_arms(t["signing"], r"pub const fn code\(self\) -> &'static str \{\s*match self \{(.*?)\n        \}",
+                                         r'Self::(\w+) => "([a-z_]+)"')):
+        add(code, 400 if code == "target" else 401)
+    for code in (c for _, c in code_arms(t["unavailable"], r"pub const fn code\(self\) -> &'static str \{\s*match self \{(.*?)\n        \}",
+                                         r'Self::(\w+) => "([a-z_]+)"')):
+        add(code, 503)
+    for code in (c for _, c in code_arms(t["kinds"], r"pub fn reject_name\(reason: Reject\) -> &'static str \{\s*match reason \{(.*?)\n    \}",
+                                         r'Reject::(\w+) => "([a-z_]+)"')):
+        add(code, 409)
+    lost = re.search(r'"code":"([a-z_]+)".*?\}`\s*(\d{3})', t["caddy"], re.S)
+    if not lost:
+        raise Broken("the Caddyfile answers no typed code for a lost upstream")
+    add(lost.group(1), int(lost.group(2)))
+    return found
+
+
+def problems_of_description(desc):
+    problems = []
+    if desc.get("openapi") != "3.1.0":
+        problems.append(f"openapi is {desc.get('openapi')!r}, not '3.1.0'")
+    for key in ("title", "version", "description"):
+        if not isinstance(desc.get("info", {}).get(key), str) or not desc["info"][key].strip():
+            problems.append(f"info.{key} is missing")
+    if not desc.get("servers"):
+        problems.append("servers is missing")
+    schemes = desc.get("components", {}).get("securitySchemes", {})
+    refs = []
+
+    def walk(node):
+        if isinstance(node, dict):
+            for k, v in node.items():
+                if k == "$ref":
+                    refs.append(v)
+                else:
+                    walk(v)
+        elif isinstance(node, list):
+            for v in node:
+                walk(v)
+
+    walk(desc)
+    for ref in refs:
+        if not ref.startswith("#/"):
+            problems.append(f"{ref} is not a reference inside the file")
+            continue
+        node = desc
+        for part in ref[2:].split("/"):
+            node = node.get(part) if isinstance(node, dict) else None
+        if node is None:
+            problems.append(f"{ref} points at nothing")
+    ids = []
+    for path, item in desc.get("paths", {}).items():
+        wanted = set(re.findall(r"\{(\w+)\}", path))
+        for method, op in item.items():
+            if method not in METHODS:
+                continue
+            where = f"{method.upper()} {path}"
+            ids.append(op.get("operationId"))
+            if not op.get("summary") or not op.get("operationId"):
+                problems.append(f"{where} has no summary or operationId")
+            if not op.get("responses") or not any(str(c).startswith("2") for c in op["responses"]):
+                problems.append(f"{where} lists no success answer")
+            if op.get("x-scope") not in SCOPES:
+                problems.append(f"{where} has x-scope {op.get('x-scope')!r}, not one of {sorted(SCOPES)}")
+            if not isinstance(op.get("security"), list):
+                problems.append(f"{where} has no security list")
+            else:
+                for requirement in op["security"]:
+                    for name in requirement:
+                        if name not in schemes:
+                            problems.append(f"{where} names the security scheme {name}, which components do not define")
+            declared = {p["name"] for p in item.get("parameters", []) + op.get("parameters", []) if p.get("in") == "path"}
+            if declared != wanted:
+                problems.append(f"{where} declares path parameters {sorted(declared)}, the path has {sorted(wanted)}")
+    if len(ids) != len(set(ids)):
+        problems.append("two operations share an operationId")
+    return problems
+
+
+def compare(t, desc):
+    problems = problems_of_description(desc)
+    router = routes(t["http"])
+    described = {
+        path: {m: op.get("x-scope") for m, op in item.items() if m in METHODS}
+        for path, item in desc.get("paths", {}).items()
+    }
+    for path in sorted(set(router) | set(described)):
+        if path not in described:
+            problems.append(f"the router serves {path}, which openapi.json does not describe")
+        elif path not in router:
+            problems.append(f"openapi.json describes {path}, which the router does not serve")
+        else:
+            for method in sorted(set(router[path]) | set(described[path])):
+                if method not in described[path]:
+                    problems.append(f"the router serves {method.upper()} {path}, which openapi.json does not describe")
+                elif method not in router[path]:
+                    problems.append(f"openapi.json describes {method.upper()} {path}, which the router does not serve")
+                elif router[path][method] != described[path][method]:
+                    problems.append(
+                        f"{method.upper()} {path} takes {router[path][method]!r} in the code and x-scope {described[path][method]!r} in openapi.json")
+    code = refusals(t)
+    said = desc.get("x-refusals", {})
+    listed = desc.get("components", {}).get("schemas", {}).get("Error", {}).get("properties", {}).get("code", {}).get("enum")
+    for name in sorted(set(code) | set(said)):
+        if name not in said:
+            problems.append(f"the code answers {name} ({sorted(code[name])}), which x-refusals does not describe")
+        elif name not in code:
+            problems.append(f"x-refusals describes {name}, which no code answers")
+        else:
+            if sorted(said[name].get("status", [])) != sorted(code[name]):
+                problems.append(f"{name} is answered with {sorted(code[name])} in the code and {said[name].get('status')} in x-refusals")
+            if len(str(said[name].get("meaning", "")).split()) < 4:
+                problems.append(f"{name} has no plain-words meaning of its own in x-refusals")
+    if listed != sorted(code):
+        problems.append("the Error schema's code enum is not the sorted list of the codes the code answers")
+    return problems, router, code
+
+
+def request_blocks(page):
+    blocks = []
+    for raw in re.findall(r'<pre class="request"[^>]*>(.*?)</pre>', page, re.S):
+        blocks.append(html.unescape(re.sub(r"<[^>]+>", "", raw)))
+    return blocks
+
+
+def sign(secret, generation, timestamp, nonce, method, target, body):
+    message = "\n".join([generation, timestamp, nonce, method, target, hashlib.sha256(body).hexdigest()]).encode()
+    return hmac.new(secret, message, hashlib.sha256).hexdigest()
+
+
+def problems_of_docs(t, desc, router, code):
+    problems = []
+    page = t["docs"]
+    shown = set(re.findall(r"<code>([^<]+)</code>", page))
+    for path, methods in router.items():
+        for method in methods:
+            if f"{method.upper()} {path}" not in shown:
+                problems.append(f"docs/index.html does not show <code>{method.upper()} {path}</code>")
+    for name in sorted(code):
+        if name not in shown:
+            problems.append(f"docs/index.html does not show the refusal code <code>{name}</code>")
+    key = re.search(r'<code id="fake-secret">([0-9a-f]{64})</code>', page)
+    fake_id = re.search(r'<code id="fake-key">([0-9a-f]{32})</code>', page)
+    if not key or not fake_id:
+        problems.append("docs/index.html names no fake key (code#fake-key and code#fake-secret)")
+        return problems
+    blocks = request_blocks(page)
+    if not blocks:
+        problems.append("docs/index.html shows no <pre class=\"request\"> block")
+    for block in blocks:
+        head, _, rest = block.strip("\n").partition("\n")
+        m = re.fullmatch(r"([A-Z]+) (/v1/\S*) HTTP/1\.1", head)
+        if not m:
+            problems.append(f"a request block starts with {head!r}, not 'METHOD /v1/... HTTP/1.1'")
+            continue
+        method, target = m.groups()
+        meta, _, body = rest.partition("\n\n")
+        h = {}
+        for line in meta.splitlines():
+            if ": " in line:
+                name, value = line.split(": ", 1)
+                h[name.lower()] = value
+        if any(name.lower() not in h for name in SIGNED_HEADERS):
+            problems.append(f"{method} {target} in docs/index.html lacks one of {SIGNED_HEADERS}")
+            continue
+        if h["fbx-key"] != fake_id.group(1):
+            problems.append(f"{method} {target} in docs/index.html is not signed with the page's fake key")
+        want = sign(bytes.fromhex(key.group(1)), h["fbx-generation"], h["fbx-timestamp"], h["fbx-nonce"], method, target, body.strip("\n").encode())
+        if want != h["fbx-signature"]:
+            problems.append(f"{method} {target} in docs/index.html shows the signature {h['fbx-signature']}, the scheme gives {want}")
+        if h["fbx-timestamp"] != h["fbx-nonce"][:13]:
+            problems.append(f"{method} {target} in docs/index.html has a nonce that does not start with its timestamp")
+        path = target.split("?", 1)[0]
+        known = [p for p in router if re.fullmatch(re.sub(r"\{\w+\}", "[^/]+", p), path)]
+        if not known or method.lower() not in router[known[0]]:
+            problems.append(f"{method} {target} in docs/index.html is not a route of the router")
+    return problems
+
+
+def problems_of_llms(t, desc):
+    problems = []
+    lines = t["llms"].splitlines()
+    if not lines or not re.fullmatch(r"# \S.*", lines[0]):
+        problems.append("llms.txt does not start with one '# Name' line")
+    if not any(line.startswith("> ") for line in lines[:6]):
+        problems.append("llms.txt has no '> summary' block quote near its top")
+    links = re.findall(r"^- \[([^\]]+)\]\((/[^)\s]*)\)", t["llms"], re.M)
+    targets = {u for _, u in links}
+    for need in ("/openapi.json", "/docs/"):
+        if need not in targets:
+            problems.append(f"llms.txt does not link {need} in a '- [name](url)' list item")
+    if not any(line.startswith("## ") for line in lines):
+        problems.append("llms.txt has no '## ' section")
+    for word in ("batch", "reference", "limit", "FBX-Signature", "feedback", "not available", "test money"):
+        if word.lower() not in t["llms"].lower():
+            problems.append(f"llms.txt never says {word!r}")
+    for banned in ("real money", "mainnet"):
+        for line in lines:
+            if banned in line.lower() and not re.search(r"\b(no|not|never|without)\b", line.lower()):
+                problems.append(f"llms.txt says {banned!r} in a line that does not rule it out: {line.strip()!r}")
+    return problems
+
+
+def check(t):
+    desc = json.loads(t["openapi"])
+    problems, router, code = compare(t, desc)
+    problems += problems_of_docs(t, desc, router, code)
+    problems += problems_of_llms(t, desc)
+    return problems, router, code
+
+
+def main():
+    try:
+        problems, router, code = check(load())
+    except (Broken, json.JSONDecodeError) as e:
+        print(f"FAIL: {e}")
+        return 1
+    if problems:
+        for p in problems:
+            print(f"FAIL: {p}")
+        return 1
+    operations = sum(len(m) for m in router.values())
+    print(f"PASS: openapi.json describes the {len(router)} paths and {operations} operations of the router, each with the scope its handler takes")
+    print(f"PASS: openapi.json describes the {len(code)} refusal codes the code can answer, each with its status, and no other")
+    print("PASS: docs/index.html shows every route and code, and each signed example request carries the signature the scheme gives")
+    print("PASS: llms.txt follows llmstxt.org, links the description and the docs, and rules out real money")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
