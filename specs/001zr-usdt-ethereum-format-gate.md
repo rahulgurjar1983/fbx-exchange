@@ -533,15 +533,21 @@ exists and G5 waits for S6.
   (S5), so the refusal cannot strand a running journal.
 - **S3 books 1c's completion form; S4 books actual gas.** Section 4 gives a completion `gas` on
   an Ethereum rail, and S1's grammar requires it there, but S2's stage refuses `gas` until S4. So
-  S3 books a house operation's completion, paid-twice record and resolution in 1c's form: no
-  `gas`, and `network_fee` equal to the attempt's prepared bound. S4 replaces that with the
-  product of gas used and effective price. The completion's money is already final in S3: only
-  the ETH house pays the fee and no principal moves.
-- **Failures, resolutions and reversals of a house operation wait for S4.** Section 4 books
-  `withdrawal_failed` of a house operation from the spenders' gas and `withdrawal_reopened` of
-  its completion as a reorg reversal; both are S4's. S3 refuses them with
-  `a plan 1zr record waits for that plan's later slices`, so no journal can book a failure's fee
-  before the slice that reads the chain's receipts.
+  S3 books a house operation's completion in 1c's form: no `gas`, and `network_fee` equal to the
+  attempt's prepared bound. S4 replaces that with the product of gas used and effective price.
+  The completion's money is already final in S3: only the ETH house pays the fee and no principal
+  moves.
+- **Everything else that ends or undoes an operation waits for S4 (a reading that cannot lose
+  money).** The plan's text twice names the paid-twice record and the resolution: once as booked
+  in 1c's form in S3, once as waiting for S4, and S4's test list holds the uncertain sweep and the
+  reorged sweep. The paid-twice path takes the record's `amount` from the account's engine
+  balance as a user's principal (`book.rs`, `pay_twice`), which for a house ledger would book
+  principal that section 4 says never moves, and a `paid` resolution needs the attempt's actual
+  gas. So S3 refuses a house operation's paid-twice record, resolution, failure
+  (`withdrawal_failed`), reopening and `attempt_execution_failed` with `a plan 1zr record waits
+  for that plan's later slices`, so no journal can book a failure's fee, a reversal or a second
+  payment before the slice that reads the chain's receipts. A house operation that ends in S3
+  ends by its completion; one that cannot is left open.
 - **The per-sender rule is tested with a real second sender.** S2 could only drive it with
   fixture house addresses. In the pilot-eth vectors the first sweep is signed by seat 1 at
   nonce 0 and the top-up by the house at nonce 0, and a later sweep by seat 1 at nonce 1 while
