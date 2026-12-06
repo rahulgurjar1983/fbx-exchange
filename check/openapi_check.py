@@ -14,6 +14,8 @@ FILES = {
     "signing": "crates/fbx-api/src/signing.rs",
     "kinds": "crates/fbx-journal/src/kinds.rs",
     "caddy": "deploy/front/Caddyfile",
+    "main": "crates/fbx-api/src/main.rs",
+    "budget": "crates/fbx-budget/src/lib.rs",
     "openapi": f"{SITE}/openapi.json",
     "llms": f"{SITE}/llms.txt",
     "docs": f"{SITE}/docs/index.html",
@@ -251,6 +253,26 @@ def compare(t, desc):
     return problems, router, code
 
 
+def problems_of_numbers(t, desc):
+    problems = []
+    rate = re.search(r'optional\("FBX_RATE", "(\d+)"\)', t["main"])
+    peer = re.search(r'optional\(\s*"FBX_PEER_RATE",\s*"(\d+)"\)', t["main"])
+    window = re.search(r"pub const SIGNED_REQUEST_WINDOW: Duration = ms\((\d[\d_]*)\);", t["budget"])
+    page = re.search(r"pub const HISTORY_PAGE_MAX: u64 = (\d[\d_]*);", t["budget"])
+    if not (rate and peer and window and page):
+        raise Broken("main.rs or fbx-budget no longer states the rate defaults, the signing window or the history page size in the form this check reads")
+    seconds = int(window.group(1).replace("_", "")) // 1000
+    words = desc.get("info", {}).get("description", "")
+    for need in (f"{rate.group(1)} requests a second for each account", f"{peer.group(1)} requests a second from each address",
+                 f"{seconds} seconds"):
+        if need not in words:
+            problems.append(f"info.description does not say {need!r}, which the code's default or budget gives")
+    limit = [p for p in desc.get("paths", {}).get("/v1/history", {}).get("get", {}).get("parameters", []) if p.get("name") == "limit"]
+    if not limit or limit[0].get("schema", {}).get("maximum") != int(page.group(1).replace("_", "")):
+        problems.append("the /v1/history limit parameter's maximum is not the budget's HISTORY_PAGE_MAX")
+    return problems
+
+
 def request_blocks(page):
     blocks = []
     for raw in re.findall(r'<pre class="request"[^>]*>(.*?)</pre>', page, re.S):
@@ -339,6 +361,7 @@ def problems_of_llms(t, desc):
 def check(t):
     desc = json.loads(t["openapi"])
     problems, router, code = compare(t, desc)
+    problems += problems_of_numbers(t, desc)
     problems += problems_of_docs(t, desc, router, code)
     problems += problems_of_llms(t, desc)
     return problems, router, code

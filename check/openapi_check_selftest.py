@@ -71,6 +71,20 @@ def unavailable_added(t, d):
     t["unavailable"] = t["unavailable"].replace('Self::Standby => "standby",', 'Self::Standby => "standby",\n            Self::Other => "other_wait",')
 
 
+def rate_changed(t, d):
+    t["main"] = t["main"].replace('optional("FBX_RATE", "20")', 'optional("FBX_RATE", "21")')
+
+
+def window_changed(t, d):
+    t["budget"] = t["budget"].replace("SIGNED_REQUEST_WINDOW: Duration = ms(5_000)", "SIGNED_REQUEST_WINDOW: Duration = ms(7_000)")
+
+
+def history_maximum(t, d):
+    for p in d["paths"]["/v1/history"]["get"]["parameters"]:
+        if p["name"] == "limit":
+            p["schema"]["maximum"] = 999
+
+
 def docs_without(text):
     def plant(t, d):
         if text not in t["docs"]:
@@ -112,6 +126,9 @@ BREAKS = {
     "an ApiError code added to http.rs": code_added,
     "a reject name added": reject_added,
     "an unavailable code added": unavailable_added,
+    "a rate default that the description does not state": rate_changed,
+    "a signing window that the description does not state": window_changed,
+    "a history page size that differs": history_maximum,
     "a route missing from the docs page": docs_without("<code>GET /v1/balance</code>"),
     "a refusal code missing from the docs page": docs_without("<code>self_trade</code>"),
     "a signature in the docs that the scheme does not give": docs_signature,
