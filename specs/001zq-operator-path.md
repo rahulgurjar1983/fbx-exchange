@@ -1,7 +1,8 @@
 # Plan 1zq: the operator path (gate G4)
 
 Status: plan, 2026-12-04. Class A (custody records, money-moving overrides). Stacked on plan 1zo
-(`feat/g3-ambiguous-withdrawal`, PR #318) because it submits 1zo's `attempt_resolved`.
+(`feat/g3-ambiguous-withdrawal`, PR #318) because it submits 1zo's `attempt_resolved`. Updated 2026-12-07 for plan 1zr S2 (indexed house
+addresses, signed seat addresses), which landed on main while this plan waited.
 
 ## Problem
 
@@ -10,6 +11,12 @@ the operators, and `house_address` is signed too in a mainnet journal. The write
 every one (`Writer::pilot_inventory`, `CustodyEvent::verify_mainnet_operators`), but the operator
 listener routes only `house_address` (the test-journal form, which the writer refuses on
 mainnet), `suspense_credit`, `house_adjust` and `limits_change` (`fbx-api/src/internal.rs`).
+
+Since plan 1zr S2 (2026-12-05) a mainnet journal is a pilot-rules journal: its `house_address`
+carries an `index` (0 on an Ethereum rail, null on a Bitcoin rail) inside the signed body, and a
+seat's `deposit_address` is signed by both operators over bytes that include the seat's account
+(`CustodyEvent::seat_signed_message`). The writer refuses a `house_address` without its index
+(`a pilot-rules house address carries its index`).
 Nothing builds, shows, signs or submits the other records, so an operator can neither enrol the
 seats, add a wallet, resume a rail nor resolve an ambiguous withdrawal (spec 1p, "Not specified",
 items 1 and 2).
@@ -25,13 +32,13 @@ The rule per kind is record format 2's "Pilot signatures" and spec 1m sections 2
 | `owner_wallet_added` | `.../pilot/owner_wallet_added` | both | 2 | an owner address becomes pending; active 24 h later |
 | `owner_wallet_removed` | `.../pilot/owner_wallet_removed` | both | 2 | the address is removed at once; a live attempt to it gets a safety cancel |
 | `owner_wallet_confirmed` | `.../pilot/owner_wallet_confirmed` | both | 2 | an address a recovery suspended is active again |
-| `house_address` (mainnet form) | `.../pilot/house_address` | both | 2 | the rail's house address: change and cancels go there |
+| `house_address` (mainnet form, with `index`) | `.../pilot/house_address` | both | 2 | the rail's house address: change and cancels go there; the tool sets `index` to 0 on an Ethereum rail and null on a Bitcoin rail, as the writer requires |
 | `rail_paused`, cause `operator` | `.../pilot/rail_paused` | **either** operator | **1** | the rail is paused: no credits, no address display, no new prepares, bumps or first broadcasts |
 | `rail_resumed` | `.../pilot/rail_resumed` | both | 2 | clears paused (not closing, not funding stop) |
 | `rail_closing` | `.../pilot/rail_closing` | both | 2 | the rail closes for good |
 | `attempt_resolved` | `.../pilot/attempt_resolved` | both | 2 | books an uncertain or ambiguous attempt paid or not paid (spec 1m s.4, plan 1zo) |
 | `house_adjusted`, `limits_changed` | existing `house_adjust`, `limits_change` | both | 2 | unchanged here |
-| `deposit_address` under pilot rules (plan 1zr, spec 001zs) | not built here | both | 2 | a seat's deposit address; plan 1zr adds its `nonce` and `operators` (tag `fbx-deposit-address-v1`), so its route and the tool's draft come with that format change |
+| `deposit_address` under pilot rules (plan 1zr S2, spec 001zs) | none on the operator listener: the custody client's `address` call carries it (plan 1zr section 6, slice S6, not built) | both | 2 | a seat's deposit address with its `index` (null on a Bitcoin rail, the network's next index from 1 on an Ethereum rail), `nonce` and `operators` (tag `fbx-deposit-address-v1`); the signed bytes include the seat's account, so a signature binds the address to one seat. The tool drafts, shows, signs and verifies it; it does not submit it |
 
 Spec 001zs's manual flow also has both operators end an expired attempt's withdrawal with
 `withdrawal_failed` after a final cancel; that record is the custody side's (the manual adapter,
@@ -65,7 +72,12 @@ machine needs no server code and no server setting, and the binary holds nothing
   Session Manager forward) and writes the pin: launch hash, generation, network kind, operator
   keys. The operator compares the launch hash with the launch ceremony's record once.
 - `fbx-operator draft <kind> --pin journal.pin [fields] --out request.json` builds the unsigned
-  body with a fresh random nonce and writes it with the pin's launch hash and generation.
+  body with a fresh random nonce and writes it with the pin's launch hash and generation. A
+  `house_address` gets its `index` from its rail (the operator sets none: a given one is refused).
+  A `deposit_address` takes `account` (the seat, 32 hex), `rail`, `address` and, on an Ethereum
+  rail, `index`; the account is kept beside the body in the request file, since the journal
+  holds it outside the body, and is part of the signed bytes. A Bitcoin rail takes no `index`
+  (null), an Ethereum rail needs one from 1 to 2^31 - 1 (0 is the house's).
 - `fbx-operator show request.json` prints the record in plain words, for example "This resumes
   the rail BTC/bitcoin (Bitcoin mainnet) in the journal launched as 3f2a…, generation 4b8c…. It
   needs both operators' signatures; it has 1."
@@ -76,7 +88,10 @@ machine needs no server code and no server setting, and the binary holds nothing
   the same command on their own machine on the file the first one sends; signatures are kept by
   operator key, rising.
 - `fbx-operator submit request.json --server … --pin journal.pin` checks the signature count the
-  kind needs and verifies every signature against the pin's keys first, then posts.
+  kind needs and verifies every signature against the pin's keys first, then posts. A
+  `deposit_address` is verified the same way (the signed bytes with its account) but is never
+  posted: the operator listener has no route for it, and the tool says so before any network
+  call, dry run included.
 - `fbx-operator pause --rail R --pin … --public-key … --server …` drafts, signs and submits a
   one-key pause in one command.
 - `fbx-operator key op1.pub` prints the 64-hex operator key of an OpenSSH Ed25519 public key.
@@ -147,9 +162,30 @@ journal, whose operator keys are loaded into a real agent from the vector secret
 4. a one-key pause is taken with only one operator's key in the agent; a resume with that one key
    is refused;
 5. `--dry-run` of each command leaves no file, sends no request (no listener) and asks no agent;
-6. a `rail_paused` with a service cause is refused on the operator route.
+6. a `rail_paused` with a service cause is refused on the operator route;
+7. (plan 1zr S2 forms) the mainnet vectors' `house_address` and seat `deposit_address` records,
+   drafted from their own fields and nonce and signed by the tool through the agent, equal the
+   vectors' bodies and signatures byte for byte (Ed25519 is deterministic and the vectors'
+   signatures come from the checker's independent Python side); every route test's
+   `house_address` carries its index; a tool-signed seat address of another seat is taken by the
+   writer's replay, and the same signatures recorded for a different account are refused;
+8. a seat address with one signature, with a stranger key's signature, or checked for another
+   account than the one signed is refused by `verify`; `sign` refuses a key that is not the
+   journal's before the agent is asked; `draft` refuses an index on a Bitcoin rail, none or 0 on an
+   Ethereum rail, and any index on a house address; `submit` of a seat address names the missing
+   route and reaches no server; the plain words show the seat's account and the index.
 
-Wrong builds: the route skips the signature count; `sign` skips the pin check; dry-run posts.
+Wrong builds: the route skips the signature count; `sign` skips the pin check; dry-run posts; the
+seat's message leaves out the account; `draft` takes the house index from the operator; `submit`
+posts a seat address.
+
+## Not built until plan 1zr S6
+
+The delivery of a seat's signed `deposit_address`: the writer takes it only through the custody
+client's `address` call with `index`, `nonce` and both signatures (plan 1zr section 6), which S6
+builds, and `Writer` has no public call for it before then (it is read back by replay only). The
+tool signs it now so the owner can do the four signing sessions; the file waits for S6. This
+plan adds no operator route for it, because the plan's own call is the custody listener's.
 
 ## Not proven here
 
