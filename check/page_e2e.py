@@ -364,6 +364,7 @@ def variants(path, name):
     return names
 
 
+WRAPPED_ARM = re.compile(r'=>\s*\{\s*(\(StatusCode::\w+, "[a-z_]+"\))\s*\},?')
 DOWN_ARM = re.compile(r'=>\s*(?:\{\s*)?return Self::down\(Unavailable::\w+, "([a-z_]+)"\)(?:;\s*\})?,?')
 
 
@@ -373,6 +374,7 @@ def arms(path, start, arm):
     if not found:
         fail(f"{path.relative_to(ROOT)} has no {start!r}")
     body = DOWN_ARM.sub(r'=> (StatusCode::SERVICE_UNAVAILABLE, "\1"),', found.group(1))
+    body = WRAPPED_ARM.sub(r"=> \1,", body)
     if re.search(r"=>\s*[^\s(\"]", body) or "_ =>" in body:
         fail(f"{path.relative_to(ROOT)} maps a code other than as a plain string arm in {start!r}")
     return dict(re.findall(arm, body))
