@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 
 use base64::Engine;
+use ed25519_dalek::Signer;
 use fbx_journal::{Generation, OperatorKey, Record, RecordHash};
 use fbx_operator::{Agent, Pin, Request};
 
@@ -702,15 +703,12 @@ fn a_seat_address_with_one_signature_a_strangers_signature_or_another_seats_acco
     let mut forged = seat(&pin, 0x5003);
     fbx_operator::sign(&mut forged, &pin, &h.agent(), &h.key(0)).expect("a real signature");
     let message = fbx_operator::message(&forged).expect("a message");
-    {
-        use ed25519_dalek::Signer;
-        fbx_operator::add_signature(
-            &mut forged,
-            stranger_key,
-            stranger.sign(&message).to_bytes(),
-        )
-        .expect("the file takes it");
-    }
+    fbx_operator::add_signature(
+        &mut forged,
+        stranger_key,
+        stranger.sign(&message).to_bytes(),
+    )
+    .expect("the file takes it");
     let error = fbx_operator::verify(&forged, &pin).expect_err("a stranger's key");
     assert!(
         error.to_string().contains("unknown or invalid operator"),
@@ -808,6 +806,13 @@ fn the_tool_sets_a_house_address_index_and_takes_a_seat_index_only_where_the_rai
         ),
         "only a house or seat address has an index",
     );
+}
+
+#[test]
+fn an_ethereum_house_address_is_index_0_and_a_seat_index_is_outside_its_body_with_its_account() {
+    let pin = vector_pin();
+    let draft =
+        |kind: &str, pairs: &[(&str, &str)]| fbx_operator::draft(kind, &fields(pairs), &pin, 3);
     let house = draft(
         "house_address",
         &[
@@ -836,7 +841,7 @@ fn the_tool_sets_a_house_address_index_and_takes_a_seat_index_only_where_the_rai
 }
 
 #[test]
-fn a_seat_address_is_shown_signed_and_dry_run_like_any_record_but_is_never_posted() {
+fn a_seat_address_and_an_indexed_house_address_are_shown_in_plain_words() {
     let pin = vector_pin();
     let words = fbx_operator::describe(
         &fbx_operator::draft(
@@ -871,7 +876,11 @@ fn a_seat_address_is_shown_signed_and_dry_run_like_any_record_but_is_never_poste
     )
     .expect("words");
     assert!(house.contains("index null"), "{house}");
+}
 
+#[test]
+fn a_seat_address_is_dry_run_like_any_record_but_is_never_posted() {
+    let pin = vector_pin();
     let dir = tempfile::tempdir().expect("a directory");
     let pin_file = dir.path().join("journal.pin");
     std::fs::write(&pin_file, pin.to_json()).expect("pin");
