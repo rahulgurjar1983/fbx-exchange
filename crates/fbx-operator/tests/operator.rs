@@ -570,7 +570,7 @@ const A003: &str = "0000000000000000000000000000a003";
 const A003_BTC: &str = "bc1q5qp2qq4qq2sq9gqz5qp2qq4qq2sq9gqz72pvtg";
 const A003_ETH: &str = "0x7a1f2b3c4d5e60718293a4b5c6d7e8f901234567";
 
-fn vector_bodies(kind: &str) -> Vec<(String, serde_json::Value)> {
+fn vector_bodies(kind: &str) -> Vec<(String, Generation, serde_json::Value)> {
     let doc: serde_json::Value = serde_json::from_str(include_str!(
         "../../fbx-journal/tests/record_lines_mainnet.json"
     ))
@@ -585,6 +585,10 @@ fn vector_bodies(kind: &str) -> Vec<(String, serde_json::Value)> {
         .map(|l| {
             (
                 l["account"].as_str().expect("an account").to_owned(),
+                Generation::new(
+                    u128::from_str_radix(l["gen"].as_str().expect("a generation"), 16)
+                        .expect("a generation in hex"),
+                ),
                 l["body"].clone(),
             )
         })
@@ -617,7 +621,11 @@ fn the_tool_reproduces_the_vectors_indexed_house_addresses_and_signed_seat_addre
     for kind in ["house_address", "deposit_address"] {
         let vectors = vector_bodies(kind);
         assert!(!vectors.is_empty(), "the vectors hold {kind} records");
-        for (account, body) in vectors {
+        for (account, generation, body) in vectors {
+            let pin = Pin {
+                generation,
+                ..pin.clone()
+            };
             let mut request = vector_request(kind, &account, &body, &pin);
             for n in 0..2 {
                 fbx_operator::sign(&mut request, &pin, &h.agent(), &h.key(n))
