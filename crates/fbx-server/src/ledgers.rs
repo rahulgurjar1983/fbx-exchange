@@ -4,14 +4,17 @@ use fbx_core::engine::{Engine, EngineConfig};
 use fbx_core::{AccountId, Lots, Price};
 use fbx_journal::{
     AdjustReason, Asset, AttemptKind, Block, BroadcastResult, Credit, Custody, CustodyEvent, Feed,
-    FinalOut, Generation, Identity, Limits, MAX_JSON_INT, MarketLimits, Opening, PerAsset,
+    FinalOut, Generation, Identity, Ledger, Limits, MAX_JSON_INT, MarketLimits, Opening, PerAsset,
     Position, ProofAttempt, QuarantineReason, Rail, RailHeight, RecordHash, SuspenseReason,
-    UtcMicros, ledger_of,
+    UtcMicros, ledger_id, ledger_of,
 };
 
 use crate::error::{Reason, WriterError};
 
 const ASSETS: [Asset; 4] = [Asset::Btc, Asset::Eth, Asset::Trx, Asset::Usdt];
+
+/// A sweep's top-up cap: 10^16 wei, 0.01 ETH, per sweep (plan 1zr section 4, check 2).
+const TOP_UP_CAP: u128 = 10_000_000_000_000_000;
 
 /// A mainnet rail's flags (spec 1m section 5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -66,6 +69,9 @@ pub(crate) struct Ledgers {
     held: BTreeMap<(AccountId, Asset), u128>,
     withdrawals: BTreeMap<u64, Withdrawal>,
     client_ids: BTreeMap<(AccountId, u64), Position>,
+    /// One `client_id` space for house operations, which name no user account (plan 1zr section
+    /// 4, "House operation": its key is its `client_id`, one space with both kinds).
+    house_client_ids: BTreeMap<u64, Position>,
     daily: BTreeMap<(AccountId, Asset), (u64, u128)>,
     exchange_daily: BTreeMap<Asset, (u64, u128)>,
     net: BTreeMap<Asset, i128>,
@@ -177,10 +183,28 @@ struct Reconciled {
     adjusted_since: bool,
 }
 
+/// What a journaled operation is (plan 1zr section 4): a user's withdrawal, or a house operation,
+/// a sweep of a seat's USDT to the house or a gas top-up of a seat's ETH.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Operation {
+    Withdrawal,
+    /// A sweep, with the seat address that signs it and holds the tokens.
+    Sweep {
+        source: String,
+    },
+    /// A top-up, with the id of the sweep it serves.
+    TopUp {
+        sweep: u64,
+    },
+}
+
 /// A journaled withdrawal and where its state machine stands (record format 2, section 4, "The
-/// withdrawal state machine").
+/// withdrawal state machine"), or a house operation and where its own stands (plan 1zr section
+/// 4). A house operation's `account` is its house ledger, `held` is 0, and its `id` is the
+/// sequence number of its `sweep_requested` or `top_up_requested`, so the two share one space.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Withdrawal {
+    operation: Operation,
     account: AccountId,
     client_id: u64,
     rail: String,
@@ -200,6 +224,43 @@ struct Withdrawal {
     touched: u64,
     /// How many records each journaled reopening wrote, by (attempt, occurrence).
     reopenings: BTreeMap<(u64, u64), u64>,
+}
+
+impl Withdrawal {
+    fn is_house_operation(&self) -> bool {
+        self.operation != Operation::Withdrawal
+    }
+
+    /// Refuses what ends or undoes a house operation other than its completion: a paid-twice
+    /// record, a resolution, a failure and a reopening wait for S4 (plan 1zr section 9, S3
+    /// build choices).
+    fn refuse_house_until_s4(&self) -> Result<(), WriterError> {
+        if self.is_house_operation() {
+            return Err(WriterError::refused(ZR_LATER));
+        }
+        Ok(())
+    }
+
+    /// Whether the operation is still to end: requested, sending or in flight.
+    fn is_open(&self) -> bool {
+        matches!(
+            self.state,
+            State::Requested | State::Sending | State::InFlight
+        )
+    }
+
+    /// What a house operation still holds against its source's sweepable amount and its sweep's
+    /// cap: its amount once while it is open and once per live completion (plan 1zr section 4,
+    /// checks 1 and 2).
+    fn live_amount(&self) -> u128 {
+        let live = self
+            .completions
+            .iter()
+            .filter(|o| o.ended.is_none())
+            .count();
+        let times = u128::from(self.is_open()).saturating_add(u128::try_from(live).unwrap_or(0));
+        self.amount.saturating_mul(times)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1580,8 +1641,8 @@ impl Ledgers {
         )
     }
 
-    /// Books a plan 1zr record S2 takes, an indexed house address, and refuses the rest, a house
-    /// operation first until both house records of its network exist.
+    /// Books a plan 1zr record S3 takes, an indexed house address and a house operation, and
+    /// refuses the failed execution until S4.
     fn zr_transition(
         &mut self,
         zr: &fbx_journal::ZrEvent,
@@ -1589,12 +1650,184 @@ impl Ledgers {
     ) -> Result<(), WriterError> {
         match zr.kind() {
             "house_address" => self.add_zr_house_address(zr, at),
-            "sweep_requested" | "top_up_requested" => {
-                self.house_pair(zr)?;
-                Err(WriterError::refused(ZR_LATER))
-            }
+            "sweep_requested" | "top_up_requested" => self.house_request(zr, at),
             _ => Err(WriterError::refused(ZR_LATER)),
         }
+    }
+
+    /// Books a `sweep_requested` or a `top_up_requested` (plan 1zr section 4, checks 1 and 2):
+    /// its `id` is the record's sequence number, its sender is the seat address for a sweep and
+    /// the house for a top-up, and no money moves. A `client_id` another house operation used
+    /// is refused, since answering a repeat is the request call's (S6).
+    fn house_request(
+        &mut self,
+        zr: &fbx_journal::ZrEvent,
+        at: Position,
+    ) -> Result<(), WriterError> {
+        self.house_pair(zr)?;
+        let body = zr.body();
+        let text = |name: &str| {
+            body.get(name)
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| WriterError::refused(format!("a {} without its {name}", zr.kind())))
+        };
+        let rail = text("rail")?.to_owned();
+        let amount: u128 = text("amount")?
+            .parse()
+            .map_err(|_e| WriterError::refused("a house operation's amount"))?;
+        let client_id = body
+            .get("client_id")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| WriterError::refused("a house operation without its client_id"))?;
+        if self.flagged(&rail, RailFlag::Paused) {
+            return Err(WriterError::refused(
+                "a house operation is refused while its rail is paused",
+            ));
+        }
+        if self.house_client_ids.contains_key(&client_id) {
+            return Err(WriterError::refused(
+                "a house operation's client_id a journaled one already holds",
+            ));
+        }
+        let asset = rail_asset(&rail).ok_or_else(|| WriterError::refused("an unknown asset"))?;
+        let (operation, to) = if zr.kind() == "sweep_requested" {
+            self.sweep_terms(&rail, text("source")?, amount)?
+        } else {
+            let sweep = body
+                .get("sweep")
+                .and_then(serde_json::Value::as_u64)
+                .ok_or_else(|| WriterError::refused("a top-up without its sweep"))?;
+            self.top_up_terms(text("destination")?, sweep, amount)?
+        };
+        self.house_client_ids.insert(client_id, at);
+        self.withdrawals.insert(
+            at.seq(),
+            Withdrawal {
+                operation,
+                account: ledger_id(Ledger::House, asset),
+                client_id,
+                rail,
+                asset,
+                to,
+                amount,
+                held: 0,
+                state: State::Requested,
+                attempts: BTreeMap::new(),
+                authorized: BTreeMap::new(),
+                broadcasts: Vec::new(),
+                completions: Vec::new(),
+                paid_twice: Vec::new(),
+                failures: Vec::new(),
+                resolutions: Vec::new(),
+                touched: 0,
+                reopenings: BTreeMap::new(),
+            },
+        );
+        Ok(())
+    }
+
+    /// Checks a sweep's source and amount (plan 1zr section 4, check 1) and returns the sweep and
+    /// where it pays: the network's house address.
+    fn sweep_terms(
+        &self,
+        rail: &str,
+        source: &str,
+        amount: u128,
+    ) -> Result<(Operation, String), WriterError> {
+        if !self.bound_seat(rail, source) {
+            return Err(WriterError::refused(
+                "a sweep's source is a bound deposit address on its rail",
+            ));
+        }
+        if amount > self.sweepable(rail, source) {
+            return Err(WriterError::refused(
+                "a sweep is at most its source's sweepable amount",
+            ));
+        }
+        let house = self.house_of(network(rail)).ok_or_else(|| {
+            WriterError::refused("a house operation waits for both house records")
+        })?;
+        Ok((
+            Operation::Sweep {
+                source: source.to_owned(),
+            },
+            house,
+        ))
+    }
+
+    /// Checks a top-up's destination, sweep and amount (plan 1zr section 4, check 2) and returns
+    /// the top-up and where it pays: an open sweep's source, within the sweep's cap.
+    fn top_up_terms(
+        &self,
+        destination: &str,
+        sweep: u64,
+        amount: u128,
+    ) -> Result<(Operation, String), WriterError> {
+        let served = self.withdrawals.get(&sweep).is_some_and(|s| {
+            matches!(&s.operation, Operation::Sweep { source } if source == destination)
+                && s.is_open()
+        });
+        let sibling = self
+            .withdrawals
+            .values()
+            .filter(|o| o.operation == Operation::TopUp { sweep })
+            .fold(0_u128, |sum, o| sum.saturating_add(o.live_amount()));
+        if !served || amount.saturating_add(sibling) > TOP_UP_CAP {
+            return Err(WriterError::refused(
+                "a top-up pays a seat address of its network within the cap",
+            ));
+        }
+        Ok((Operation::TopUp { sweep }, destination.to_owned()))
+    }
+
+    /// Whether the journal holds a house operation, which encoding 4 cannot write until S5
+    /// (plan 1zr section 5).
+    pub(crate) fn holds_house_operation(&self) -> bool {
+        self.withdrawals
+            .values()
+            .any(Withdrawal::is_house_operation)
+    }
+
+    /// The house address of `network`: the journal's one house address on it, which its two
+    /// rails share (plan 1zr section 4, "House pair").
+    fn house_of(&self, network: &str) -> Option<String> {
+        self.houses
+            .keys()
+            .find(|(rail, _)| crate::ledgers::network(rail) == network)
+            .map(|(_, address)| address.clone())
+    }
+
+    /// Whether `address` is a seat's deposit address on `rail`.
+    fn bound_seat(&self, rail: &str, address: &str) -> bool {
+        self.bindings
+            .iter()
+            .any(|((r, _), (bound, _))| r == rail && bound == address)
+    }
+
+    /// A seat address's sweepable amount (plan 1zr check 1): the live credits and suspense
+    /// entries on `rail` to `source`, less every sweep from it that is open or has a live
+    /// completion.
+    fn sweepable(&self, rail: &str, source: &str) -> u128 {
+        let credited = self
+            .dispositions
+            .iter()
+            .filter(|(identity, d)| {
+                d.live
+                    && d.rail == rail
+                    && matches!(d.kind, Kind::Credited(..) | Kind::Suspense(..))
+                    && identity.to == source
+            })
+            .filter_map(|(identity, _)| units(identity))
+            .fold(0_u128, u128::saturating_add);
+        let swept = self
+            .withdrawals
+            .values()
+            .filter(|w| {
+                w.rail == rail
+                    && matches!(&w.operation, Operation::Sweep { source: s } if s == source)
+            })
+            .fold(0_u128, |sum, w| sum.saturating_add(w.live_amount()));
+        credited.saturating_sub(swept)
     }
 
     /// Checks a pilot-rules seat address's index (plan 1zr section 4, "Seat addresses"): on an
@@ -1693,7 +1926,9 @@ impl Ledgers {
                 ));
             }
         }
-        if kind == "cancel" {
+        if w.is_house_operation() {
+            self.house_authorization(id, w, kind, destination, amount)?;
+        } else if kind == "cancel" {
             if amount != "0"
                 || !self
                     .houses
@@ -1752,6 +1987,48 @@ impl Ledgers {
         self.withdrawal_mut(id)?
             .authorized
             .insert(attempt, authorization);
+        Ok(())
+    }
+
+    /// Checks a house operation's `attempt_authorized` terms (plan 1zr section 4, checks 3 and
+    /// 4): a sweep's send or bump pays the house its amount, a top-up's pays the destination its
+    /// amount, and either cancel names the operation's sender with nothing; a sweep's send is
+    /// refused while a top-up of it is open.
+    fn house_authorization(
+        &self,
+        id: u64,
+        w: &Withdrawal,
+        kind: &str,
+        destination: &str,
+        amount: &str,
+    ) -> Result<(), WriterError> {
+        let ours =
+            || WriterError::refused("a house operation's transaction pays only our own address");
+        if kind == "cancel" {
+            return if amount == "0" && Some(destination) == self.sender(w) {
+                Ok(())
+            } else {
+                Err(ours())
+            };
+        }
+        let wanted = match &w.operation {
+            Operation::Sweep { .. } => self.house_of(network(&w.rail)),
+            Operation::TopUp { .. } | Operation::Withdrawal => Some(w.to.clone()),
+        };
+        if amount.parse::<u128>().ok() != Some(w.amount) || wanted.as_deref() != Some(destination) {
+            return Err(ours());
+        }
+        if matches!(w.operation, Operation::Sweep { .. })
+            && kind == "send"
+            && self
+                .withdrawals
+                .values()
+                .any(|o| o.operation == Operation::TopUp { sweep: id } && o.is_open())
+        {
+            return Err(WriterError::refused(
+                "a sweep's send waits for its open top-up",
+            ));
+        }
         Ok(())
     }
 
@@ -2087,6 +2364,7 @@ impl Ledgers {
             held: BTreeMap::new(),
             withdrawals: BTreeMap::new(),
             client_ids: BTreeMap::new(),
+            house_client_ids: BTreeMap::new(),
             daily: BTreeMap::new(),
             exchange_daily: BTreeMap::new(),
             net: BTreeMap::new(),
@@ -2734,6 +3012,7 @@ impl Ledgers {
         self.withdrawals.insert(
             position.seq(),
             Withdrawal {
+                operation: Operation::Withdrawal,
                 account,
                 client_id,
                 rail: rail.clone(),
@@ -2973,7 +3252,10 @@ impl Ledgers {
         if auth.kind != kind_name {
             return Err(WriterError::refused("authorization kind differs"));
         }
-        if *kind != AttemptKind::Cancel && !self.active_wallet(&w.rail, &w.to, time) {
+        if *kind != AttemptKind::Cancel
+            && !w.is_house_operation()
+            && !self.active_wallet(&w.rail, &w.to, time)
+        {
             return Err(WriterError::refused(
                 "preparation destination is not an active owner wallet",
             ));
@@ -3030,23 +3312,30 @@ impl Ledgers {
             .rail(&w.rail)?
             .token
             .as_deref()
-            .and_then(|token| token.strip_prefix("0x"))
-            .ok_or_else(|| WriterError::refused("the token is the rail's"))?;
-        if kind != AttemptKind::Cancel && hex(&parsed.to) != token {
-            return Err(WriterError::refused("the token is the rail's"));
-        }
-        let (to, data) = if kind == AttemptKind::Cancel {
-            (destination.to_owned(), String::new())
-        } else {
-            (
-                token.to_owned(),
-                format!("a9059cbb{destination:0>64}{amount:064x}"),
-            )
+            .and_then(|token| token.strip_prefix("0x"));
+        let (to, value, data) = match (&w.operation, kind) {
+            (_, AttemptKind::Cancel) => (destination.to_owned(), 0, String::new()),
+            (Operation::TopUp { .. }, _) => (destination.to_owned(), amount, String::new()),
+            (Operation::Withdrawal | Operation::Sweep { .. }, _) => {
+                let token = token
+                    .filter(|token| hex(&parsed.to) == *token)
+                    .ok_or_else(|| WriterError::refused("the token is the rail's"))?;
+                (
+                    token.to_owned(),
+                    0,
+                    format!("a9059cbb{destination:0>64}{amount:064x}"),
+                )
+            }
         };
-        if parsed.nonce != nonce.into()
-            || hex(&parsed.to) != to
-            || parsed.value != 0_u8.into()
-            || hex(&parsed.data) != data
+        let pays =
+            hex(&parsed.to) == to && parsed.value == value.into() && hex(&parsed.data) == data;
+        if !pays && w.is_house_operation() {
+            return Err(WriterError::refused(
+                "a house operation's transaction pays only our own address",
+            ));
+        }
+        if !pays
+            || parsed.nonce != nonce.into()
             || parsed.fee != network_fee.into()
             || parsed.txid != hex(txid)
         {
@@ -3055,10 +3344,14 @@ impl Ledgers {
         Ok(())
     }
 
-    /// The address that signs an operation's transactions: for a withdrawal, the first house
-    /// address of its rail, else of its network (plan 1zr section 4, "House operation"). A
-    /// pilot-rules network has one house address, on both its rails.
-    fn sender(&self, w: &Withdrawal) -> Option<&str> {
+    /// The address that signs an operation's transactions: a sweep's source, the seat address
+    /// it moves USDT from; else the first house address of its rail, or of its network (plan
+    /// 1zr section 4, "House operation"). A pilot-rules network has one house address, on both
+    /// its rails.
+    fn sender<'a>(&'a self, w: &'a Withdrawal) -> Option<&'a str> {
+        if let Operation::Sweep { source } = &w.operation {
+            return Some(source.as_str());
+        }
         let first = |on_rail: bool| {
             self.houses
                 .iter()
@@ -3372,7 +3665,7 @@ impl Ledgers {
         Ok(Settles {
             account: w.account,
             asset: w.asset,
-            amount: w.amount,
+            amount: if w.is_house_operation() { 0 } else { w.amount },
             coin: fee_coin(&w.rail)?,
             network_fee,
         })
@@ -3388,6 +3681,7 @@ impl Ledgers {
         position: Position,
     ) -> Result<(), WriterError> {
         let w = self.withdrawal(id)?;
+        w.refuse_house_until_s4()?;
         if w.state == State::Ambiguous {
             return self.resolve_ambiguous(id, attempt, occurrence, outcome, block, position);
         }
@@ -3715,6 +4009,7 @@ impl Ledgers {
         amount: u128,
     ) -> Result<Outcomes, WriterError> {
         let w = self.withdrawal(id)?;
+        w.refuse_house_until_s4()?;
         if w.resolutions
             .iter()
             .any(|r| r.attempt == f.attempt && r.ended.is_none())
@@ -3783,6 +4078,7 @@ impl Ledgers {
         occurrence: u64,
     ) -> Result<(Outcomes, Option<(u64, u64)>), WriterError> {
         let w = self.withdrawal(id)?;
+        w.refuse_house_until_s4()?;
         if let Some(r) = w
             .resolutions
             .iter()
@@ -4084,6 +4380,7 @@ impl Ledgers {
         network_fee: u128,
     ) -> Result<(Outcomes, bool), WriterError> {
         let w = self.withdrawal(id)?;
+        w.refuse_house_until_s4()?;
         let relates = self.relates(w, proof);
         if let Some(live) = w.failures.iter().find(|f| f.ended.is_none()) {
             if live.proof == proof && live.network_fee == network_fee {
@@ -5865,6 +6162,7 @@ mod tests {
         ledgers.withdrawals.insert(
             id,
             Withdrawal {
+                operation: Operation::Withdrawal,
                 account: AccountId::new(0xa001),
                 client_id: id,
                 rail: rail.to_owned(),

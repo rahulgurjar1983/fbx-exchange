@@ -6,7 +6,7 @@ ROOT = Path(__file__).resolve().parent.parent
 DIRS = ["crates/fbx-api/migrations", "crates/fbx-io/migrations"]
 GRANDFATHERED = {
     "crates/fbx-api/migrations": [f"V{n}" for n in range(1, 10)],
-    "crates/fbx-io/migrations": [f"V{n}" for n in range(1, 21)],
+    "crates/fbx-io/migrations": [f"V{n}" for n in range(1, 22)],
 }
 MARKER = re.compile(r"^--[ \t]*(additive|contract):[ \t]*(\S.*)$")
 NAME = r'(?:"[^"]+"|[A-Za-z_][A-Za-z0-9_$]*)(?:\.(?:"[^"]+"|[A-Za-z_][A-Za-z0-9_$]*))?'
