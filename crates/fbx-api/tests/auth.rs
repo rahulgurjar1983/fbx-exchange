@@ -1778,7 +1778,9 @@ impl Dial {
     }
 }
 
-impl Holdings for Arc<Dial> {
+struct OnDial(Arc<Dial>);
+
+impl Holdings for OnDial {
     fn holds_account<'a>(
         &'a self,
         _identity: &'a str,
@@ -1788,7 +1790,7 @@ impl Holdings for Arc<Dial> {
     }
 
     fn monotonic(&self) -> std::time::Duration {
-        self.started.elapsed() + *self.skipped.lock().expect("the dial")
+        self.0.started.elapsed() + *self.0.skipped.lock().expect("the dial")
     }
 }
 
@@ -1807,7 +1809,7 @@ impl Opened {
                 public: public.url.parse().expect("a URL"),
                 admin: admin.url.parse().expect("a URL"),
             },
-            Arc::new(Arc::clone(&dial)),
+            Arc::new(OnDial(Arc::clone(&dial))),
         )
         .expect("the proxy builds")
         .with_open_registration(Open::new(Arc::clone(&days) as Arc<dyn Ceilings>).with_limits(limits))
@@ -2191,4 +2193,60 @@ async fn a_sign_up_refused_for_the_days_codes_gives_back_its_place_in_the_days_s
     assert_eq!(open.days.used(Count::Registrations), 1);
     assert_eq!(open.days.used(Count::Emails), 1);
     assert_eq!(posts(&public), 1);
+}
+
+#[tokio::test]
+async fn a_profile_email_change_is_an_emailed_code_and_counts_against_the_new_address() {
+    let public = Stub::start(whoami("aal2")).await;
+    let admin = Stub::start(identity(&["password", "totp"])).await;
+    let open = Opened::start(
+        &public,
+        &admin,
+        OpenLimits {
+            emails_per_address: 1,
+            ..OpenLimits::default()
+        },
+    )
+    .await;
+    let change = |address: &str| {
+        json!({"method": "profile", "traits": {"email": address}, "csrf_token": "t"}).to_string()
+    };
+    let send = |address: String| {
+        let front = &open.front;
+        async move {
+            front
+                .send(
+                    Method::POST,
+                    "/auth/self-service/settings?flow=s-1",
+                    &[
+                        ("content-type", "application/json"),
+                        ("cookie", "ory_kratos_session=abc"),
+                        ("x-forwarded-for", "203.0.113.30"),
+                    ],
+                    address.as_bytes(),
+                )
+                .await
+        }
+    };
+    let (status, _, _) = send(change("new@example.test")).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, answer) = send(change("NEW@example.test")).await;
+    assert_eq!(
+        (status, code(&answer).as_str()),
+        (StatusCode::TOO_MANY_REQUESTS, "email_address_rate")
+    );
+}
+
+#[test]
+fn the_words_of_a_limit_name_the_window_and_the_budgets_numbers() {
+    assert_eq!(
+        fbx_budget::OPEN_WINDOW.as_secs(),
+        3600,
+        "the refusals say an hour"
+    );
+    assert_eq!(fbx_budget::FEEDBACK_MAX_CHARS, 2000);
+    assert!(
+        fbx_api::support::Unfit::TooLong.words().contains("2,000"),
+        "the refusal for a long message names the budget's number"
+    );
 }
