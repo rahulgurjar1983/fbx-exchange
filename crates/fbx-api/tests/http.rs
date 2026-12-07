@@ -20168,17 +20168,18 @@ async fn the_faucet_pays_one_network_no_more_claims_than_its_limit_and_another_n
         s.app.open_account(account).await.expect("provisioned");
         keys.push(s.key(account, Scope::Trade, &[]).await);
     }
-    let claim = |key: &Key, from: &'static str| {
+    async fn claim(s: &Server, key: &Key, from: &str) -> (u16, Value) {
         let n = s.nonce.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let extra = [("x-forwarded-for", from.to_owned())];
         s.signed_with(key, n, "POST", "/v1/faucet", &Value::Null, &extra)
-    };
+            .await
+    }
     for key in &keys[..keys.len() - 1] {
-        let (status, v) = claim(key, "198.51.100.7").await;
+        let (status, v) = claim(&s, key, "198.51.100.7").await;
         assert_eq!(status, 200, "{v}");
     }
     let last = keys.last().expect("a key");
-    let (status, v) = claim(last, "198.51.100.7").await;
+    let (status, v) = claim(&s, last, "198.51.100.7").await;
     assert_eq!(
         (status, v["code"].as_str()),
         (429, Some("faucet_rate")),
@@ -20188,6 +20189,6 @@ async fn the_faucet_pays_one_network_no_more_claims_than_its_limit_and_another_n
         v["message"].as_str().expect("words").contains("your network"),
         "{v}"
     );
-    let (status, v) = claim(last, "198.51.100.8").await;
+    let (status, v) = claim(&s, last, "198.51.100.8").await;
     assert_eq!(status, 200, "another network is not held back: {v}");
 }
