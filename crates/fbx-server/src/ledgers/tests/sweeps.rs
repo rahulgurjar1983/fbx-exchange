@@ -1,0 +1,1250 @@
+//! Plan 1zr slice S3: sweeps and gas top-ups. Each test builds a journal from the pilot-eth
+//! vectors' first records, the transactions signed by anvil's accounts (the house is account 0,
+//! the seats accounts 1 and 2), and replays it through the writer: a valid control first, then
+//! the plant that must be refused for the named check's reason.
+
+use bitcoin::secp256k1::{Message, Secp256k1, SecretKey};
+use ed25519_dalek::Signer;
+use sha3::{Digest, Keccak256};
+
+use super::zr::{HOUSE, HOUSE_KEY, SEAT_KEY, bytes_of};
+use super::*;
+
+const SEAT_1: &str = "0x70997970c51812dc3a010c7d01b50e0d17dc79c8";
+const SEAT_2: &str = "0x3c44cdddb6a900fa2b585dd299e03d12fa4293bc";
+const SEAT_2_KEY: &str = "5de4111afa1a4b94908f83103eb1f1706367c2e68ca870fc3fb9a804cdab365a";
+const OUTSIDE: &str = "0x000000000000000000000000000000000000dead";
+const OWNER_WALLET: &str = "0x2dab38adbaa3000ba2e16914e86cb6b30445cb6b";
+const TETHER: &str = "0xdac17f958d2ee523a2206206994597c13d831ec7";
+const CAP: u128 = 10_000_000_000_000_000;
+const TOP_UP_FEE: u128 = 840_000_000_000_000;
+const SWEEP_FEE: u128 = 2_400_000_000_000_000;
+const CREDITED: u128 = 20_000_000;
+const FUNDED: u128 = 1_000_000_000_000_000_000;
+
+const SOURCE: &str = "a sweep's source is a bound deposit address on its rail";
+const SWEEPABLE: &str = "a sweep is at most its source's sweepable amount";
+const TOP_UP_TERMS: &str = "a top-up pays a seat address of its network within the cap";
+const OWN_ADDRESS: &str = "a house operation's transaction pays only our own address";
+const WAITS: &str = "a sweep's send waits for its open top-up";
+const CLIENT: &str = "a house operation's client_id a journaled one already holds";
+const PAUSED: &str = "a house operation is refused while its rail is paused";
+const RESERVED: &str = "a nonce is reserved per sender";
+const CONSUMED: &str = "a send's nonce is above the sender's consumed nonces";
+const TOKEN: &str = "the token is the rail's";
+const NETWORK: &str = "a top-up's network is its sweep's network";
+const CANCEL_LATER: &str = "a house operation's cancel waits for plan 1zr's slice S4";
+const SMALL: u128 = 1_000_000;
+
+fn house_ledger(asset: Asset) -> AccountId {
+    fbx_journal::ledger_id(fbx_journal::Ledger::House, asset)
+}
+
+fn suspense_ledger(asset: Asset) -> AccountId {
+    fbx_journal::ledger_id(fbx_journal::Ledger::Suspense, asset)
+}
+
+#[derive(Clone)]
+struct Op {
+    id: u64,
+    house: Asset,
+    destination: String,
+    amount: u128,
+}
+
+impl Op {
+    fn account(&self) -> AccountId {
+        house_ledger(self.house)
+    }
+}
+
+#[derive(Clone)]
+struct Script {
+    chain: fbx_journal::Chain,
+    records: Vec<Record>,
+    time: UtcMicros,
+    generation: u128,
+    eth: u128,
+}
+
+struct Tx {
+    raw: String,
+    id: String,
+    fee: u128,
+}
+
+fn eth_tx(key: &str, nonce: u64, to: &str, value: u128, data: &[u8], gas_limit: u128) -> Tx {
+    let unsigned = vec![
+        uint(1),
+        uint(u128::from(nonce)),
+        uint(2_000_000_000),
+        uint(40_000_000_000),
+        uint(gas_limit),
+        rlp_string(&bytes_of(to)),
+        uint(value),
+        rlp_string(data),
+        rlp_list(&[]),
+    ];
+    let mut signing = vec![2_u8];
+    signing.extend(rlp_list(&unsigned));
+    let digest: [u8; 32] = Keccak256::digest(&signing).into();
+    let secret = SecretKey::from_slice(&bytes_of(&format!("0x{key}"))).expect("a key");
+    let (id, compact) = Secp256k1::new()
+        .sign_ecdsa_recoverable(&Message::from_digest(digest), &secret)
+        .serialize_compact();
+    let strip = |b: &[u8]| {
+        b.iter()
+            .copied()
+            .skip_while(|x| *x == 0)
+            .collect::<Vec<u8>>()
+    };
+    let mut fields = unsigned;
+    fields.push(uint(u128::try_from(id.to_i32()).expect("0 or 1")));
+    fields.push(rlp_string(&strip(&compact[..32])));
+    fields.push(rlp_string(&strip(&compact[32..])));
+    let mut raw = vec![2_u8];
+    raw.extend(rlp_list(&fields));
+    Tx {
+        raw: hex(&raw),
+        id: hex(&Keccak256::digest(&raw)),
+        fee: gas_limit
+            .checked_mul(40_000_000_000)
+            .expect("a small gas limit"),
+    }
+}
+
+fn erc20_transfer(destination: &str, amount: u128) -> Vec<u8> {
+    let mut data = vec![0xa9, 0x05, 0x9c, 0xbb];
+    data.extend([0_u8; 12]);
+    data.extend(bytes_of(destination));
+    data.extend([0_u8; 16]);
+    data.extend(amount.to_be_bytes());
+    data
+}
+
+fn top_up_tx(nonce: u64, destination: &str, amount: u128) -> Tx {
+    eth_tx(HOUSE_KEY, nonce, destination, amount, &[], 21_000)
+}
+
+fn sweep_tx(key: &str, nonce: u64, destination: &str, amount: u128) -> Tx {
+    eth_tx(
+        key,
+        nonce,
+        TETHER,
+        0,
+        &erc20_transfer(destination, amount),
+        60_000,
+    )
+}
+
+async fn refused_with(records: &[Record], reason: &str) {
+    let refused = crate::replay::replay(records, &mut Free)
+        .await
+        .expect_err(reason);
+    assert!(refused.to_string().contains(reason), "{reason}: {refused}");
+}
+
+async fn taken(records: &[Record], what: &str) -> crate::book::Book {
+    match crate::replay::replay(records, &mut Free).await {
+        Ok((_, book)) => book,
+        Err(e) => panic!("{what} is taken: {e}"),
+    }
+}
+
+impl Script {
+    fn credited() -> Self {
+        let vectors = pilot_eth_journal(0);
+        let launch = &vectors[0];
+        let Body::Launch {
+            custody: Some(terms),
+            ..
+        } = &launch.body
+        else {
+            panic!("launch")
+        };
+        let (mut chain, first) = fbx_journal::Chain::launch_format_2(
+            launch.position.generation(),
+            launch.time,
+            2,
+            terms.clone(),
+        )
+        .expect("chain");
+        let mut records = vec![first];
+        for r in &vectors[1..18] {
+            records.push(
+                chain
+                    .append(r.time, r.account, r.body.clone())
+                    .expect("a vector record appends"),
+            );
+        }
+        assert_eq!(records, vectors[..18], "the vectors append again unchanged");
+        Self {
+            chain,
+            records,
+            time: vectors[17].time,
+            generation: launch.position.generation().get(),
+            eth: FUNDED,
+        }
+    }
+
+    fn push(&mut self, account: Option<AccountId>, kind: &str, body: serde_json::Value) -> u64 {
+        let mut line = serde_json::json!({
+            "account": account.map(|a| format!("{:032x}", a.get())),
+            "fmt": 2,
+            "gen": format!("{:032x}", self.generation),
+            "kind": kind,
+            "prev": "0".repeat(64),
+            "seq": 1,
+            "time": "2026-11-21T01:03:00.000000Z",
+        });
+        line["body"] = body;
+        let parsed = Record::parse_line(&line.to_string())
+            .unwrap_or_else(|e| panic!("a {kind} record parses: {e}"));
+        let record = self
+            .chain
+            .append(self.time, parsed.account, parsed.body)
+            .expect("a planted record appends");
+        let seq = record.position.seq();
+        self.records.push(record);
+        seq
+    }
+
+    fn vector(&mut self, kind: &str, also: &str) {
+        let vectors = pilot_eth_journal(0);
+        let found = vectors
+            .iter()
+            .find(|r| {
+                let line = r.to_line().expect("line");
+                line.contains(&format!("\"kind\":\"{kind}\"")) && line.contains(also)
+            })
+            .unwrap_or_else(|| panic!("the vectors hold a {kind} with {also}"));
+        self.records.push(
+            self.chain
+                .append(self.time, found.account, found.body.clone())
+                .expect("a vector record appends"),
+        );
+    }
+
+    fn credit_seat_1_again(&mut self) {
+        self.vector("deposit_credited", "\"k\":2");
+        self.vector("balance", "\"available\":\"23000000\"");
+    }
+
+    fn credit_seat_2(&mut self) {
+        self.vector("deposit_credited", "\"k\":3");
+        self.vector("balance", "\"available\":\"10000000\"");
+    }
+
+    fn sweep(&mut self, client: u64, source: &str, amount: u128) -> Op {
+        let id = self.push(
+            Some(house_ledger(Asset::Usdt)),
+            "sweep_requested",
+            serde_json::json!({
+                "amount": amount.to_string(),
+                "client_id": client,
+                "rail": "USDT/ethereum",
+                "source": source,
+            }),
+        );
+        Op {
+            id,
+            house: Asset::Usdt,
+            destination: HOUSE.to_owned(),
+            amount,
+        }
+    }
+
+    fn top_up(&mut self, client: u64, sweep: &Op, destination: &str, amount: u128) -> Op {
+        let id = self.push(
+            Some(house_ledger(Asset::Eth)),
+            "top_up_requested",
+            serde_json::json!({
+                "amount": amount.to_string(),
+                "client_id": client,
+                "destination": destination,
+                "rail": "ETH/ethereum",
+                "sweep": sweep.id,
+            }),
+        );
+        Op {
+            id,
+            house: Asset::Eth,
+            destination: destination.to_owned(),
+            amount,
+        }
+    }
+
+    fn authorize(&mut self, op: &Op, attempt: u64, kind: &str, destination: &str, nonce: u64) {
+        let amount = if kind == "cancel" { 0 } else { op.amount };
+        self.push(
+            Some(op.account()),
+            "attempt_authorized",
+            serde_json::json!({
+                "amount": amount.to_string(),
+                "attempt": attempt,
+                "destination": destination,
+                "fence": 2,
+                "id": op.id,
+                "inputs_or_nonce": nonce,
+                "kind": kind,
+            }),
+        );
+    }
+
+    fn prepare(&mut self, op: &Op, attempt: u64, kind: &str, tx: &Tx) {
+        self.push(
+            Some(op.account()),
+            "withdrawal_prepared",
+            serde_json::json!({
+                "attempt": attempt,
+                "change": null,
+                "expiry": null,
+                "fence": 2,
+                "id": op.id,
+                "kind": kind,
+                "network_fee": tx.fee.to_string(),
+                "tx": tx.raw,
+                "txid": tx.id,
+            }),
+        );
+    }
+
+    fn broadcast(&mut self, op: &Op, attempt: u64) {
+        self.push(
+            Some(op.account()),
+            "withdrawal_broadcast",
+            serde_json::json!({
+                "attempt": attempt,
+                "id": op.id,
+                "reason": null,
+                "result": "broadcast",
+            }),
+        );
+    }
+
+    fn sent(&mut self, op: &Op, attempt: u64, txid: &str) {
+        self.push(
+            Some(op.account()),
+            "withdrawal_sent",
+            serde_json::json!({"attempt": attempt, "id": op.id, "txid": txid}),
+        );
+    }
+
+    fn send_with(&mut self, op: &Op, attempt: u64, kind: &str, nonce: u64, tx: &Tx) {
+        self.authorize(op, attempt, kind, &op.destination.clone(), nonce);
+        self.prepare(op, attempt, kind, tx);
+        self.broadcast(op, attempt);
+        self.sent(op, attempt, &tx.id);
+    }
+
+    fn send_top_up(&mut self, op: &Op, nonce: u64) -> String {
+        let tx = top_up_tx(nonce, &op.destination, op.amount);
+        self.send_with(op, 1, "send", nonce, &tx);
+        tx.id
+    }
+
+    fn send_sweep(&mut self, op: &Op, key: &str, nonce: u64) -> String {
+        let tx = sweep_tx(key, nonce, &op.destination, op.amount);
+        self.send_with(op, 1, "send", nonce, &tx);
+        tx.id
+    }
+
+    fn complete(&mut self, op: &Op, attempt: u64, txid: &str, fee: u128) {
+        self.complete_showing(op, attempt, txid, fee, 0);
+    }
+
+    fn complete_showing(&mut self, op: &Op, attempt: u64, txid: &str, fee: u128, extra: u128) {
+        self.push(
+            Some(op.account()),
+            "withdrawal_completed",
+            serde_json::json!({
+                "attempt": attempt,
+                "block": {"hash": "11".repeat(32), "height": 26_404_001},
+                "id": op.id,
+                "network_fee": fee.to_string(),
+                "occurrence": 1,
+                "txid": txid,
+            }),
+        );
+        self.eth = self.eth.checked_sub(fee).expect("the house holds the fee");
+        let eth = self
+            .eth
+            .checked_sub(extra)
+            .expect("the house holds the fee");
+        self.eth_balance(eth);
+    }
+
+    fn suspense_to(&mut self, to: &str, amount: u128) {
+        self.push(
+            Some(suspense_ledger(Asset::Usdt)),
+            "deposit_suspense",
+            serde_json::json!({
+                "asset": "USDT",
+                "block": {"hash": "99".repeat(32), "height": 26_403_720},
+                "identity": {
+                    "amount": amount.to_string(),
+                    "k": 9,
+                    "network": "ethereum",
+                    "to": to,
+                    "token": TETHER,
+                    "txid": "98".repeat(32),
+                },
+                "occurrence": 1,
+                "origin": [OUTSIDE],
+                "rail": "USDT/ethereum",
+                "reason": "unknown_origin",
+            }),
+        );
+        self.push(
+            Some(suspense_ledger(Asset::Usdt)),
+            "balance",
+            serde_json::json!({
+                "asset": "USDT",
+                "available": amount.to_string(),
+                "book": null,
+                "held": "0",
+                "reserved": "0",
+            }),
+        );
+    }
+
+    fn quarantined_to(&mut self, to: &str, amount: u128) {
+        self.push(
+            None,
+            "deposit_quarantined",
+            serde_json::json!({
+                "asset": "USDT",
+                "block": {"hash": "22".repeat(32), "height": 26_403_710},
+                "identity": {
+                    "amount": amount.to_string(),
+                    "k": 8,
+                    "network": "ethereum",
+                    "to": to,
+                    "token": TETHER,
+                    "txid": "33".repeat(32),
+                },
+                "occurrence": 1,
+                "rail": "USDT/ethereum",
+                "reason": "over_ceiling",
+            }),
+        );
+    }
+
+    fn eth_balance(&mut self, available: u128) {
+        self.push(
+            Some(house_ledger(Asset::Eth)),
+            "balance",
+            serde_json::json!({
+                "asset": "ETH",
+                "available": available.to_string(),
+                "book": null,
+                "held": "0",
+                "reserved": "0",
+            }),
+        );
+    }
+
+    fn pause(&mut self, rail: &str, nonce: &str) {
+        self.push(
+            None,
+            "rail_paused",
+            serde_json::json!({
+                "cause": "uncertain_send",
+                "nonce": nonce,
+                "operators": [],
+                "rail": rail,
+            }),
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_sweep_moves_no_ledger_principal() {
+    let mut s = Script::credited();
+    let sweep = s.sweep(1, SEAT_1, CREDITED);
+    let top_up = s.top_up(2, &sweep, SEAT_1, 5_000_000_000_000_000);
+    let gas = s.send_top_up(&top_up, 0);
+    s.complete(&top_up, 1, &gas, TOP_UP_FEE);
+    let token = s.send_sweep(&sweep, SEAT_KEY, 0);
+    let flying = taken(&s.records, "a sweep sent from the seat after its top-up").await;
+    let before = flying.ledgers.as_ref().expect("custody");
+    let (net, flow) = (
+        before.net.get(&Asset::Usdt).copied(),
+        before.flow.get(&Asset::Usdt).copied(),
+    );
+    let mut off_by_one = s.clone();
+    off_by_one.complete_showing(&sweep, 1, &token, SWEEP_FEE, 1);
+    s.complete(&sweep, 1, &token, SWEEP_FEE);
+    let book = taken(&s.records, "the sweep completed").await;
+    let l = book.ledgers.as_ref().expect("custody");
+    assert_eq!(l.house(Asset::Usdt), 0, "the USDT house paid nothing");
+    assert_eq!(l.house(Asset::Eth), i128::try_from(s.eth).expect("small"));
+    assert_eq!(
+        l.outflow.get(&Asset::Usdt).copied().unwrap_or(0),
+        0,
+        "O never counts a sweep"
+    );
+    assert_eq!(
+        l.outflow.get(&Asset::Eth).copied(),
+        Some(i128::try_from(TOP_UP_FEE + SWEEP_FEE).expect("small")),
+        "O counts the two network fees"
+    );
+    assert_eq!(l.net.get(&Asset::Usdt).copied(), net, "N did not move");
+    assert_eq!(l.flow.get(&Asset::Usdt).copied(), flow, "G did not move");
+    assert!(l.held.is_empty(), "a sweep holds no user's money");
+    refused_with(&off_by_one.records, "the journal holds").await;
+    let mut principal = Script::credited();
+    let swept = principal.sweep(1, SEAT_1, CREDITED);
+    let token = principal.send_sweep(&swept, SEAT_KEY, 0);
+    principal.complete(&swept, 1, &token, SWEEP_FEE);
+    principal.push(
+        Some(house_ledger(Asset::Usdt)),
+        "balance",
+        serde_json::json!({
+            "asset": "USDT",
+            "available": "0",
+            "book": null,
+            "held": "0",
+            "reserved": "0",
+        }),
+    );
+    refused_with(
+        &principal.records,
+        "a record the writer writes only inside a transaction",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_sweep_beyond_its_sweepable_amount_is_refused() {
+    let mut s = Script::credited();
+    let mut whole = s.clone();
+    whole.sweep(1, SEAT_1, CREDITED);
+    taken(&whole.records, "a sweep of the whole credit").await;
+    let mut over = s.clone();
+    over.sweep(1, SEAT_1, CREDITED + 1);
+    refused_with(&over.records, SWEEPABLE).await;
+    let mut other = s.clone();
+    other.sweep(1, SEAT_2, 1);
+    refused_with(&other.records, SWEEPABLE).await;
+    let mut outside = s.clone();
+    outside.sweep(1, OUTSIDE, 1);
+    refused_with(&outside.records, SOURCE).await;
+    let mut house = s.clone();
+    house.sweep(1, HOUSE, 1);
+    refused_with(&house.records, SOURCE).await;
+
+    let first = s.sweep(1, SEAT_1, 12_000_000);
+    let mut twice = s.clone();
+    twice.sweep(2, SEAT_1, 8_000_000);
+    taken(
+        &twice.records,
+        "the rest of the credit beside an open sweep",
+    )
+    .await;
+    let mut beyond = s.clone();
+    beyond.sweep(2, SEAT_1, 8_000_001);
+    refused_with(&beyond.records, SWEEPABLE).await;
+
+    let token = s.send_sweep(&first, SEAT_KEY, 0);
+    s.complete(&first, 1, &token, SWEEP_FEE);
+    let mut done = s.clone();
+    done.sweep(2, SEAT_1, 8_000_000);
+    taken(&done.records, "the rest beside a completed sweep").await;
+    let mut again = s.clone();
+    again.sweep(2, SEAT_1, 8_000_001);
+    refused_with(&again.records, SWEEPABLE).await;
+    s.credit_seat_1_again();
+    let mut more = s.clone();
+    more.sweep(2, SEAT_1, 11_000_000);
+    taken(&more.records, "the rest and the new credit").await;
+    let mut beyond_more = s.clone();
+    beyond_more.sweep(2, SEAT_1, 11_000_001);
+    refused_with(&beyond_more.records, SWEEPABLE).await;
+}
+
+#[tokio::test]
+async fn only_credits_and_suspense_deposits_to_a_seat_are_sweepable() {
+    let mut s = Script::credited();
+    s.quarantined_to(SEAT_1, 2_000_000_000_000_000_000);
+    s.suspense_to(SEAT_1, 5_000_000);
+    let mut whole = s.clone();
+    whole.sweep(1, SEAT_1, CREDITED + 5_000_000);
+    taken(
+        &whole.records,
+        "the credit and the suspense deposit, beside a quarantined transfer",
+    )
+    .await;
+    let mut foreign = s.clone();
+    foreign.sweep(1, SEAT_1, CREDITED + 5_000_001);
+    refused_with(&foreign.records, SWEEPABLE).await;
+}
+
+#[tokio::test]
+async fn a_top_up_to_an_outside_address_is_refused() {
+    let mut s = Script::credited();
+    s.credit_seat_2();
+    let sweep = s.sweep(1, SEAT_1, CREDITED);
+    let other = s.sweep(2, SEAT_2, 1_000_000);
+    let mut paid = s.clone();
+    paid.top_up(3, &sweep, SEAT_1, 5_000_000_000_000_000);
+    taken(&paid.records, "a top-up to the sweep's own source").await;
+    for destination in [OUTSIDE, HOUSE, SEAT_2, OWNER_WALLET] {
+        let mut planted = s.clone();
+        planted.top_up(3, &sweep, destination, 5_000_000_000_000_000);
+        refused_with(&planted.records, TOP_UP_TERMS).await;
+    }
+    let mut elsewhere = s.clone();
+    elsewhere.top_up(3, &other, SEAT_1, 5_000_000_000_000_000);
+    refused_with(&elsewhere.records, TOP_UP_TERMS).await;
+    let mut paired = s.clone();
+    let top_up = paired.top_up(3, &sweep, SEAT_1, 5_000_000_000_000_000);
+    let mut of_a_top_up = paired.clone();
+    of_a_top_up.top_up(4, &top_up, SEAT_1, 1_000_000_000_000_000);
+    refused_with(&of_a_top_up.records, TOP_UP_TERMS).await;
+    let mut of_nothing = s.clone();
+    let mut missing = sweep.clone();
+    missing.id = 9_999;
+    of_nothing.top_up(4, &missing, SEAT_1, 1_000_000_000_000_000);
+    refused_with(&of_nothing.records, TOP_UP_TERMS).await;
+}
+
+#[tokio::test]
+async fn a_top_up_above_the_cap_is_refused() {
+    let mut s = Script::credited();
+    let sweep = s.sweep(1, SEAT_1, CREDITED);
+    let mut at_cap = s.clone();
+    at_cap.top_up(2, &sweep, SEAT_1, CAP);
+    taken(&at_cap.records, "a top-up of exactly the cap").await;
+    let mut above = s.clone();
+    above.top_up(2, &sweep, SEAT_1, CAP + 1);
+    refused_with(&above.records, TOP_UP_TERMS).await;
+    let first = s.top_up(2, &sweep, SEAT_1, 6_000_000_000_000_000);
+    let mut rest = s.clone();
+    rest.top_up(3, &sweep, SEAT_1, 4_000_000_000_000_000);
+    taken(&rest.records, "the rest of the cap beside an open top-up").await;
+    let mut beyond = s.clone();
+    beyond.top_up(3, &sweep, SEAT_1, 4_000_000_000_000_001);
+    refused_with(&beyond.records, TOP_UP_TERMS).await;
+    let gas = s.send_top_up(&first, 0);
+    s.complete(&first, 1, &gas, TOP_UP_FEE);
+    let mut done = s.clone();
+    done.top_up(3, &sweep, SEAT_1, 4_000_000_000_000_000);
+    taken(
+        &done.records,
+        "the rest of the cap beside a completed top-up",
+    )
+    .await;
+    let mut counted = s.clone();
+    counted.top_up(3, &sweep, SEAT_1, 4_000_000_000_000_001);
+    refused_with(&counted.records, TOP_UP_TERMS).await;
+}
+
+#[tokio::test]
+async fn a_sweep_waits_for_its_top_up() {
+    let mut s = Script::credited();
+    s.credit_seat_2();
+    let sweep = s.sweep(1, SEAT_1, CREDITED);
+    let unpaired = s.sweep(2, SEAT_2, 10_000_000);
+    let top_up = s.top_up(3, &sweep, SEAT_1, 5_000_000_000_000_000);
+    let token = sweep_tx(SEAT_KEY, 0, HOUSE, CREDITED);
+    let mut requested = s.clone();
+    requested.send_with(&sweep, 1, "send", 0, &token);
+    refused_with(&requested.records, WAITS).await;
+    let mut alone = s.clone();
+    let seat_2 = sweep_tx(SEAT_2_KEY, 0, HOUSE, 10_000_000);
+    alone.send_with(&unpaired, 1, "send", 0, &seat_2);
+    taken(&alone.records, "a sweep with no top-up needs none").await;
+    let gas = s.send_top_up(&top_up, 0);
+    let mut flying = s.clone();
+    flying.send_with(&sweep, 1, "send", 0, &token);
+    refused_with(&flying.records, WAITS).await;
+    s.complete(&top_up, 1, &gas, TOP_UP_FEE);
+    let mut paid = s.clone();
+    paid.send_with(&sweep, 1, "send", 0, &token);
+    taken(&paid.records, "a sweep after its top-up completed").await;
+}
+
+#[tokio::test]
+async fn a_sweep_paying_anyone_but_the_house_is_refused() {
+    let mut s = Script::credited();
+    s.credit_seat_2();
+    let sweep = s.sweep(1, SEAT_1, CREDITED);
+    let mut control = s.clone();
+    control.send_sweep(&sweep, SEAT_KEY, 0);
+    taken(&control.records, "a sweep to the house").await;
+    for destination in [OWNER_WALLET, SEAT_2, SEAT_1, OUTSIDE] {
+        let mut planted = s.clone();
+        planted.authorize(&sweep, 1, "send", destination, 0);
+        refused_with(&planted.records, OWN_ADDRESS).await;
+    }
+    let mut amount = s.clone();
+    let mut short = sweep.clone();
+    short.amount = CREDITED - 1;
+    amount.authorize(&short, 1, "send", HOUSE, 0);
+    refused_with(&amount.records, OWN_ADDRESS).await;
+
+    s.authorize(&sweep, 1, "send", HOUSE, 0);
+    let mut signed = s.clone();
+    signed.prepare(&sweep, 1, "send", &sweep_tx(SEAT_KEY, 0, HOUSE, CREDITED));
+    taken(&signed.records, "the sweep's own transfer to the house").await;
+    let sweeps = [
+        (
+            "a transfer to the owner's wallet",
+            sweep_tx(SEAT_KEY, 0, OWNER_WALLET, CREDITED),
+        ),
+        (
+            "a transfer to a seat",
+            sweep_tx(SEAT_KEY, 0, SEAT_2, CREDITED),
+        ),
+        ("another amount", sweep_tx(SEAT_KEY, 0, HOUSE, CREDITED - 1)),
+        (
+            "ether with the call",
+            eth_tx(
+                SEAT_KEY,
+                0,
+                TETHER,
+                1,
+                &erc20_transfer(HOUSE, CREDITED),
+                60_000,
+            ),
+        ),
+        (
+            "ether to the owner's wallet",
+            eth_tx(SEAT_KEY, 0, OWNER_WALLET, 1_000, &[], 60_000),
+        ),
+    ];
+    for (what, tx) in &sweeps {
+        let mut planted = s.clone();
+        planted.prepare(&sweep, 1, "send", tx);
+        let refused = crate::replay::replay(&planted.records, &mut Free)
+            .await
+            .expect_err(what);
+        assert!(
+            refused.to_string().contains(OWN_ADDRESS) || refused.to_string().contains(TOKEN),
+            "{what}: {refused}"
+        );
+    }
+    let mut elsewhere = s.clone();
+    elsewhere.prepare(
+        &sweep,
+        1,
+        "send",
+        &eth_tx(
+            SEAT_KEY,
+            0,
+            OUTSIDE,
+            0,
+            &erc20_transfer(HOUSE, CREDITED),
+            60_000,
+        ),
+    );
+    refused_with(&elsewhere.records, TOKEN).await;
+}
+
+#[tokio::test]
+async fn a_top_up_pays_only_its_seat_address() {
+    let mut t = Script::credited();
+    let swept = t.sweep(1, SEAT_1, CREDITED);
+    let top_up = t.top_up(2, &swept, SEAT_1, 5_000_000_000_000_000);
+    let mut wrong_destination = t.clone();
+    wrong_destination.authorize(&top_up, 1, "send", OUTSIDE, 0);
+    refused_with(&wrong_destination.records, OWN_ADDRESS).await;
+    t.authorize(&top_up, 1, "send", SEAT_1, 0);
+    let mut paid = t.clone();
+    paid.prepare(
+        &top_up,
+        1,
+        "send",
+        &top_up_tx(0, SEAT_1, 5_000_000_000_000_000),
+    );
+    taken(&paid.records, "a top-up of the seat's address").await;
+    let top_ups = [
+        (
+            "ether to the owner's wallet",
+            top_up_tx(0, OWNER_WALLET, 5_000_000_000_000_000),
+        ),
+        (
+            "another amount",
+            top_up_tx(0, SEAT_1, 5_000_000_000_000_001),
+        ),
+        (
+            "a call beside the ether",
+            eth_tx(HOUSE_KEY, 0, SEAT_1, 5_000_000_000_000_000, &[1], 21_000),
+        ),
+    ];
+    for (what, tx) in &top_ups {
+        let mut planted = t.clone();
+        planted.prepare(&top_up, 1, "send", tx);
+        refused_with_text(&planted.records, OWN_ADDRESS, what).await;
+    }
+}
+
+async fn refused_with_text(records: &[Record], reason: &str, what: &str) {
+    let refused = crate::replay::replay(records, &mut Free)
+        .await
+        .expect_err(what);
+    assert!(
+        refused.to_string().contains(reason),
+        "{what}: {reason}: {refused}"
+    );
+}
+
+#[tokio::test]
+async fn a_sweep_cancel_self_sends_from_its_source() {
+    let mut s = Script::credited();
+    let sweep = s.sweep(1, SEAT_1, CREDITED);
+    s.send_sweep(&sweep, SEAT_KEY, 0);
+    let mut at_source = s.clone();
+    at_source.authorize(&sweep, 2, "cancel", SEAT_1, 0);
+    refused_with(&at_source.records, CANCEL_LATER).await;
+    for destination in [HOUSE, OWNER_WALLET, OUTSIDE] {
+        let mut planted = s.clone();
+        planted.authorize(&sweep, 2, "cancel", destination, 0);
+        refused_with(&planted.records, OWN_ADDRESS).await;
+    }
+
+    let mut t = Script::credited();
+    let swept = t.sweep(1, SEAT_1, CREDITED);
+    let top_up = t.top_up(2, &swept, SEAT_1, 5_000_000_000_000_000);
+    t.send_top_up(&top_up, 0);
+    let mut at_house = t.clone();
+    at_house.authorize(&top_up, 2, "cancel", HOUSE, 0);
+    refused_with(&at_house.records, CANCEL_LATER).await;
+    let mut to_seat = t.clone();
+    to_seat.authorize(&top_up, 2, "cancel", SEAT_1, 0);
+    refused_with(&to_seat.records, OWN_ADDRESS).await;
+}
+
+#[tokio::test]
+async fn a_cancel_nothing_can_close_is_never_started() {
+    let mut s = Script::credited();
+    let sweep = s.sweep(1, SEAT_1, CREDITED);
+    let tx = sweep_tx(SEAT_KEY, 0, HOUSE, CREDITED);
+    s.authorize(&sweep, 1, "send", HOUSE, 0);
+    s.prepare(&sweep, 1, "send", &tx);
+    let mut sending = s.clone();
+    sending.authorize(&sweep, 2, "cancel", SEAT_1, 0);
+    refused_with(&sending.records, CANCEL_LATER).await;
+    s.broadcast(&sweep, 1);
+    s.sent(&sweep, 1, &tx.id);
+    let mut in_flight = s.clone();
+    in_flight.authorize(&sweep, 2, "cancel", SEAT_1, 0);
+    refused_with(&in_flight.records, CANCEL_LATER).await;
+    s.complete(&sweep, 1, &tx.id, SWEEP_FEE);
+    taken(
+        &s.records,
+        "the sweep ends by its completion, with no cancel",
+    )
+    .await;
+
+    let mut t = Script::credited();
+    let swept = t.sweep(1, SEAT_1, CREDITED);
+    let top_up = t.top_up(2, &swept, SEAT_1, 5_000_000_000_000_000);
+    let gas = t.send_top_up(&top_up, 0);
+    let mut cancelled = t.clone();
+    cancelled.authorize(&top_up, 2, "cancel", HOUSE, 0);
+    refused_with(&cancelled.records, CANCEL_LATER).await;
+    t.complete(&top_up, 1, &gas, TOP_UP_FEE);
+    taken(
+        &t.records,
+        "the top-up ends by its completion, with no cancel",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn nonces_are_reserved_per_sender_through_real_seat_senders() {
+    let mut s = Script::credited();
+    s.credit_seat_2();
+    let first = s.sweep(1, SEAT_1, CREDITED);
+    let second = s.sweep(2, SEAT_2, 4_000_000);
+    let third = s.sweep(3, SEAT_2, 4_000_000);
+    let gas = s.top_up(4, &first, SEAT_1, 5_000_000_000_000_000);
+    let gas_tx = s.send_top_up(&gas, 0);
+
+    let mut other_sender = s.clone();
+    other_sender.send_sweep(&second, SEAT_2_KEY, 0);
+    taken(
+        &other_sender.records,
+        "a seat's sweep at the nonce the house holds",
+    )
+    .await;
+
+    let mut house_again = s.clone();
+    let more = house_again.top_up(5, &first, SEAT_1, 5_000_000_000_000_000);
+    let tx = top_up_tx(0, SEAT_1, more.amount);
+    house_again.send_with(&more, 1, "send", 0, &tx);
+    refused_with(&house_again.records, RESERVED).await;
+    let mut house_next = s.clone();
+    let more = house_next.top_up(5, &first, SEAT_1, 5_000_000_000_000_000);
+    let tx = top_up_tx(1, SEAT_1, more.amount);
+    house_next.send_with(&more, 1, "send", 1, &tx);
+    taken(&house_next.records, "the house's next nonce").await;
+
+    let mut same_seat = other_sender.clone();
+    let tx = sweep_tx(SEAT_2_KEY, 0, HOUSE, third.amount);
+    same_seat.send_with(&third, 1, "send", 0, &tx);
+    refused_with(&same_seat.records, RESERVED).await;
+    let mut next_seat = other_sender.clone();
+    let tx = sweep_tx(SEAT_2_KEY, 1, HOUSE, third.amount);
+    next_seat.send_with(&third, 1, "send", 1, &tx);
+    taken(&next_seat.records, "the same seat's next nonce").await;
+
+    s.complete(&gas, 1, &gas_tx, TOP_UP_FEE);
+    let mut spent = s.clone();
+    let more = spent.top_up(5, &first, SEAT_1, 5_000_000_000_000_000);
+    let tx = top_up_tx(0, SEAT_1, more.amount);
+    spent.send_with(&more, 1, "send", 0, &tx);
+    refused_with(&spent.records, CONSUMED).await;
+    let mut after_spent = s.clone();
+    let more = after_spent.top_up(5, &first, SEAT_1, 5_000_000_000_000_000);
+    let tx = top_up_tx(1, SEAT_1, more.amount);
+    after_spent.send_with(&more, 1, "send", 1, &tx);
+    taken(
+        &after_spent.records,
+        "a nonce above the house's consumed one",
+    )
+    .await;
+
+    let token = s.send_sweep(&first, SEAT_KEY, 0);
+    taken(&s.records, "the seat's nonce 0 after the house consumed 0").await;
+    s.complete(&first, 1, &token, SWEEP_FEE);
+    s.credit_seat_1_again();
+    let fourth = s.sweep(6, SEAT_1, 3_000_000);
+    let mut seat_spent = s.clone();
+    let tx = sweep_tx(SEAT_KEY, 0, HOUSE, fourth.amount);
+    seat_spent.send_with(&fourth, 1, "send", 0, &tx);
+    refused_with(&seat_spent.records, CONSUMED).await;
+    let mut seat_next = s.clone();
+    let tx = sweep_tx(SEAT_KEY, 1, HOUSE, fourth.amount);
+    seat_next.send_with(&fourth, 1, "send", 1, &tx);
+    taken(&seat_next.records, "a nonce above the seat's consumed one").await;
+}
+
+#[tokio::test]
+async fn house_operations_share_one_client_id_space() {
+    let mut s = Script::credited();
+    let sweep = s.sweep(1, SEAT_1, 5_000_000);
+    let mut distinct = s.clone();
+    distinct.sweep(2, SEAT_1, 5_000_000);
+    distinct.top_up(3, &sweep, SEAT_1, 5_000_000_000_000_000);
+    taken(
+        &distinct.records,
+        "house operations with distinct client ids",
+    )
+    .await;
+    let mut repeated_sweep = s.clone();
+    repeated_sweep.sweep(1, SEAT_1, 5_000_000);
+    refused_with(&repeated_sweep.records, CLIENT).await;
+    let mut crossed = s.clone();
+    crossed.top_up(1, &sweep, SEAT_1, 5_000_000_000_000_000);
+    refused_with(&crossed.records, CLIENT).await;
+    s.top_up(2, &sweep, SEAT_1, 5_000_000_000_000_000);
+    let mut crossed_back = s.clone();
+    crossed_back.sweep(2, SEAT_1, 5_000_000);
+    refused_with(&crossed_back.records, CLIENT).await;
+}
+
+#[tokio::test]
+async fn a_house_operation_is_refused_while_its_rail_is_paused() {
+    let nonce = "0123456789abcdef0123456789abcdef";
+    let mut s = Script::credited();
+    let sweep = s.sweep(1, SEAT_1, 5_000_000);
+    let mut open = s.clone();
+    open.sweep(2, SEAT_1, 5_000_000);
+    open.top_up(3, &sweep, SEAT_1, 5_000_000_000_000_000);
+    taken(&open.records, "house operations on unpaused rails").await;
+    let mut usdt = s.clone();
+    usdt.pause("USDT/ethereum", nonce);
+    let mut paused_sweep = usdt.clone();
+    paused_sweep.sweep(2, SEAT_1, 5_000_000);
+    refused_with(&paused_sweep.records, PAUSED).await;
+    let mut eth = s.clone();
+    eth.pause("ETH/ethereum", nonce);
+    let mut paused_top_up = eth.clone();
+    paused_top_up.top_up(2, &sweep, SEAT_1, 5_000_000_000_000_000);
+    refused_with(&paused_top_up.records, PAUSED).await;
+    let mut other_rail = usdt.clone();
+    other_rail.top_up(2, &sweep, SEAT_1, 5_000_000_000_000_000);
+    taken(
+        &other_rail.records,
+        "a top-up while only the USDT rail is paused",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_house_operation_waits_for_what_only_the_later_slices_book() {
+    let later = crate::ledgers::ZR_LATER;
+    let mut s = Script::credited();
+    let sweep = s.sweep(1, SEAT_1, CREDITED);
+    let token = s.send_sweep(&sweep, SEAT_KEY, 0);
+    let account = Some(sweep.account());
+    let mut failed = s.clone();
+    failed.push(
+        account,
+        "withdrawal_failed",
+        serde_json::json!({
+            "id": sweep.id,
+            "network_fee": SWEEP_FEE.to_string(),
+            "occurrence": 1,
+            "proof": [{
+                "attempt": 1,
+                "spenders": [{
+                    "block": {"hash": "66".repeat(32), "height": 26_404_003},
+                    "txid": "77".repeat(32),
+                }],
+            }],
+        }),
+    );
+    refused_with(&failed.records, later).await;
+    let mut execution = s.clone();
+    execution.vector("attempt_execution_failed", "\"attempt\":1");
+    refused_with(&execution.records, later).await;
+    let mut paused = s.clone();
+    paused.pause("USDT/ethereum", "0123456789abcdef0123456789abcdef");
+    let resolution = signed_resolution(&paused, &sweep);
+    paused.push(account, "attempt_resolved", resolution);
+    refused_with(&paused.records, later).await;
+
+    let mut control = s.clone();
+    control.complete(&sweep, 1, &token, SWEEP_FEE);
+    taken(&control.records, "the sweep's completion").await;
+    s.complete(&sweep, 1, &token, SWEEP_FEE);
+    let mut reopened = s.clone();
+    reopened.push(
+        account,
+        "withdrawal_reopened",
+        serde_json::json!({"attempt": 1, "id": sweep.id, "occurrence": 1}),
+    );
+    refused_with(&reopened.records, later).await;
+    let mut paid_twice = s.clone();
+    paid_twice.push(
+        account,
+        "withdrawal_paid_twice",
+        serde_json::json!({
+            "amount": CREDITED.to_string(),
+            "attempt": 2,
+            "block": {"hash": "44".repeat(32), "height": 26_404_002},
+            "id": sweep.id,
+            "network_fee": SWEEP_FEE.to_string(),
+            "occurrence": 1,
+            "txid": "55".repeat(32),
+        }),
+    );
+    refused_with(&paid_twice.records, later).await;
+}
+
+fn signed_resolution(script: &Script, op: &Op) -> serde_json::Value {
+    let vectors = pilot_eth_journal(0);
+    let template = vectors
+        .iter()
+        .find(|r| {
+            r.to_line()
+                .expect("line")
+                .contains("\"kind\":\"attempt_resolved\"")
+        })
+        .expect("the vectors hold a resolution");
+    let template: serde_json::Value =
+        serde_json::from_str(&template.to_line().expect("line")).expect("json");
+    let mut body = serde_json::json!({
+        "attempt": 1,
+        "block": {"hash": "88".repeat(32), "height": 26_404_200},
+        "evidence": "receipt status 1 in block 26404200",
+        "id": op.id,
+        "nonce": "89abcdef0123456789abcdef01234567",
+        "occurrence": 1,
+        "operators": template["body"]["operators"].clone(),
+        "outcome": "paid",
+    });
+    let unsigned = Record::parse_line(
+        &serde_json::json!({
+            "account": format!("{:032x}", op.account().get()),
+            "body": body,
+            "fmt": 2,
+            "gen": format!("{:032x}", script.generation),
+            "kind": "attempt_resolved",
+            "prev": "0".repeat(64),
+            "seq": 1,
+            "time": "2026-11-21T01:03:00.000000Z",
+        })
+        .to_string(),
+    )
+    .expect("the unsigned resolution parses");
+    let Body::Custody(event) = &unsigned.body else {
+        panic!("custody")
+    };
+    let message = event
+        .mainnet_signed_message(
+            vectors[0].hash().expect("launch hash"),
+            vectors[0].position.generation(),
+        )
+        .expect("a signed kind");
+    let doc: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../fbx-journal/tests/record_lines_pilot_eth.json"
+    ))
+    .expect("fixture");
+    let mut operators: Vec<serde_json::Value> = doc["operator_secrets"]
+        .as_array()
+        .expect("secrets")
+        .iter()
+        .map(|secret| {
+            let key = ed25519_dalek::SigningKey::from_bytes(
+                &bytes_of(&format!("0x{}", secret.as_str().expect("hex")))
+                    .try_into()
+                    .expect("32 bytes"),
+            );
+            serde_json::json!({
+                "operator": hex(key.verifying_key().as_bytes()),
+                "signature": hex(&key.sign(&message).to_bytes()),
+            })
+        })
+        .collect();
+    operators.sort_by_key(|o| o["operator"].as_str().expect("key").to_owned());
+    body["operators"] = serde_json::Value::Array(operators);
+    body
+}
+
+#[tokio::test]
+async fn a_house_operation_snapshot_waits_for_the_pilot_map() {
+    let free = Script::credited();
+    let (chain, book) = crate::replay::replay(&free.records, &mut Free)
+        .await
+        .expect("the journal before any house operation");
+    crate::snapshot::encode_4(chain.head(), &book)
+        .expect("a snapshot of a journal with no house operation");
+    let mut held = free.clone();
+    held.sweep(1, SEAT_1, CREDITED);
+    let (chain, book) = crate::replay::replay(&held.records, &mut Free)
+        .await
+        .expect("a journal with a sweep");
+    let refused = crate::snapshot::encode_4(chain.head(), &book)
+        .expect_err("a snapshot of a house operation");
+    assert!(
+        refused
+            .to_string()
+            .contains("a snapshot of a house operation waits for plan 1zr's later slices"),
+        "{refused}"
+    );
+}
+
+#[tokio::test]
+async fn top_ups_of_many_small_sweeps_from_one_seat_share_one_cap() {
+    let mut s = Script::credited();
+    let first = s.sweep(1, SEAT_1, SMALL);
+    let second = s.sweep(2, SEAT_1, SMALL);
+    let third = s.sweep(3, SEAT_1, SMALL);
+    let top_up = s.top_up(4, &first, SEAT_1, 6_000_000_000_000_000);
+    let mut rest = s.clone();
+    rest.top_up(5, &second, SEAT_1, 4_000_000_000_000_000);
+    taken(
+        &rest.records,
+        "the rest of the seat's cap through another sweep",
+    )
+    .await;
+    let mut beyond = s.clone();
+    beyond.top_up(5, &second, SEAT_1, 4_000_000_000_000_001);
+    refused_with(&beyond.records, TOP_UP_TERMS).await;
+    s.top_up(5, &second, SEAT_1, 4_000_000_000_000_000);
+    let mut drained = s.clone();
+    drained.top_up(6, &third, SEAT_1, 1);
+    refused_with(&drained.records, TOP_UP_TERMS).await;
+    let gas = s.send_top_up(&top_up, 0);
+    s.complete(&top_up, 1, &gas, TOP_UP_FEE);
+    let mut completed = s.clone();
+    completed.top_up(6, &third, SEAT_1, 1);
+    refused_with(&completed.records, TOP_UP_TERMS).await;
+}
+
+#[tokio::test]
+async fn two_seats_each_take_their_own_top_up_cap() {
+    let mut s = Script::credited();
+    s.credit_seat_2();
+    let one = s.sweep(1, SEAT_1, SMALL);
+    let two = s.sweep(2, SEAT_2, SMALL);
+    s.top_up(3, &one, SEAT_1, CAP);
+    let mut other_seat = s.clone();
+    other_seat.top_up(4, &two, SEAT_2, CAP);
+    taken(&other_seat.records, "the second seat's own cap").await;
+    s.top_up(4, &two, SEAT_2, CAP);
+    let again_one = s.sweep(5, SEAT_1, SMALL);
+    let mut one_more = s.clone();
+    one_more.top_up(6, &again_one, SEAT_1, 1);
+    refused_with(&one_more.records, TOP_UP_TERMS).await;
+    let again_two = s.sweep(6, SEAT_2, SMALL);
+    let mut two_more = s.clone();
+    two_more.top_up(7, &again_two, SEAT_2, 1);
+    refused_with(&two_more.records, TOP_UP_TERMS).await;
+}
+
+#[tokio::test]
+async fn the_gas_a_completed_sweep_spent_frees_that_much_of_its_seats_cap() {
+    let mut s = Script::credited();
+    let first = s.sweep(1, SEAT_1, SMALL);
+    let second = s.sweep(2, SEAT_1, SMALL);
+    let top_up = s.top_up(3, &first, SEAT_1, CAP);
+    let gas = s.send_top_up(&top_up, 0);
+    s.complete(&top_up, 1, &gas, TOP_UP_FEE);
+    let mut full = s.clone();
+    full.top_up(4, &second, SEAT_1, 1);
+    refused_with(&full.records, TOP_UP_TERMS).await;
+    let token = s.send_sweep(&first, SEAT_KEY, 0);
+    s.complete(&first, 1, &token, SWEEP_FEE);
+    let mut spent = s.clone();
+    spent.top_up(4, &second, SEAT_1, SWEEP_FEE);
+    taken(&spent.records, "a top-up of the gas the seat spent").await;
+    let mut beyond = s.clone();
+    beyond.top_up(4, &second, SEAT_1, SWEEP_FEE + 1);
+    refused_with(&beyond.records, TOP_UP_TERMS).await;
+}
+
+#[tokio::test]
+async fn a_top_up_of_another_network_than_its_sweep_is_refused() {
+    let mut s = Script::credited();
+    let sweep = s.sweep(1, SEAT_1, CREDITED);
+    let book = taken(&s.records, "the sweep").await;
+    let before = book.ledgers.expect("custody");
+    s.top_up(2, &sweep, SEAT_1, 5_000_000_000_000_000);
+    let record = s.records.last().expect("the top-up");
+    let Body::Custody(CustodyEvent::Pilot(pilot)) = &record.body else {
+        panic!("a pilot record")
+    };
+    let fbx_journal::PilotEvent::Zr(zr) = pilot.as_ref() else {
+        panic!("a plan 1zr record")
+    };
+    let mut control = before.clone();
+    control
+        .house_request(zr, record.position)
+        .expect("the same network is taken");
+    let mut other = before;
+    other
+        .withdrawals
+        .get_mut(&sweep.id)
+        .expect("the sweep")
+        .rail = "USDT/ethereum-sepolia".to_owned();
+    let refused = other
+        .house_request(zr, record.position)
+        .expect_err("another network is refused");
+    assert!(refused.to_string().contains(NETWORK), "{refused}");
+}
+
+#[tokio::test]
+async fn a_sweeps_top_ups_stay_within_the_cap_the_line_checker_states() {
+    let mut s = Script::credited();
+    let first = s.sweep(1, SEAT_1, SMALL);
+    let second = s.sweep(2, SEAT_1, SMALL);
+    let token = s.send_sweep(&first, SEAT_KEY, 0);
+    s.complete(&first, 1, &token, SWEEP_FEE);
+    s.top_up(3, &second, SEAT_1, CAP - SWEEP_FEE * 3);
+    let mut within = s.clone();
+    within.top_up(4, &second, SEAT_1, SWEEP_FEE * 3);
+    taken(
+        &within.records,
+        "the rest of the sweep's cap, as the line checker counts it",
+    )
+    .await;
+    let mut beyond = s.clone();
+    beyond.top_up(4, &second, SEAT_1, SWEEP_FEE * 3 + 1);
+    refused_with(&beyond.records, TOP_UP_TERMS).await;
+}

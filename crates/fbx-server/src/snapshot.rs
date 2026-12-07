@@ -20,7 +20,16 @@ pub(crate) fn encode(head: Checkpoint, book: &Book) -> Result<Vec<u8>, WriterErr
 }
 
 /// Encodes a record format 2 writer's state in encoding 4 (record format 2, section 6).
+///
+/// A journal that holds a house operation is refused until S5 writes section 5's `pilot` map:
+/// no such journal can snapshot today, since a mainnet journal may not launch and a rehearsal
+/// journal is refused, so the refusal cannot strand one.
 pub(crate) fn encode_4(head: Checkpoint, book: &Book) -> Result<Vec<u8>, WriterError> {
+    if book.holds_house_operation() {
+        return Err(WriterError::refused(
+            "a snapshot of a house operation waits for plan 1zr's later slices: its pilot map (S5)",
+        ));
+    }
     let state = encoding4::state(head, book).map_err(WriterError::unexpected)?;
     encoding4::encode_state(&state).map_err(WriterError::unexpected)
 }

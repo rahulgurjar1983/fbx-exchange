@@ -510,10 +510,8 @@ impl Book {
                         "a seat address is written with its account by the signed address call",
                     ));
                 }
-                "sweep_requested" | "top_up_requested" => {
-                    self.custody()?.house_pair(zr)?;
-                    return Err(WriterError::refused(crate::ledgers::ZR_LATER));
-                }
+                "sweep_requested" => Some(ledger_id(Ledger::House, Asset::Usdt)),
+                "top_up_requested" => Some(ledger_id(Ledger::House, Asset::Eth)),
                 _ => return Err(WriterError::refused(crate::ledgers::ZR_LATER)),
             },
         };
@@ -535,10 +533,17 @@ impl Book {
             .ledgers
             .clone()
             .ok_or_else(|| WriterError::refused("pilot record before custody"))?;
-        if !matches!(
-            pilot.as_ref(),
-            PilotEvent::Kind(PilotKind::FundingStop { .. } | PilotKind::AttemptAuthorized { .. })
-        ) {
+        let unsigned = match pilot.as_ref() {
+            PilotEvent::Kind(
+                PilotKind::FundingStop { .. } | PilotKind::AttemptAuthorized { .. },
+            ) => true,
+            PilotEvent::Zr(zr) => matches!(zr.kind(), "sweep_requested" | "top_up_requested"),
+            PilotEvent::Kind(_)
+            | PilotEvent::Deposit { .. }
+            | PilotEvent::Prepared { .. }
+            | PilotEvent::HouseAddress { .. } => false,
+        };
+        if !unsigned {
             let hash = next.pilot_hash()?;
             next.consume_pilot_signature(&event, hash, tx.chain.head().position.generation())?;
         }
@@ -578,6 +583,14 @@ impl Book {
             }
         }
         Ok(at)
+    }
+
+    /// Whether the custodies hold a house operation, which encoding 4 cannot write until S5
+    /// (plan 1zr section 5).
+    pub(crate) fn holds_house_operation(&self) -> bool {
+        self.ledgers
+            .as_ref()
+            .is_some_and(Ledgers::holds_house_operation)
     }
 
     pub(crate) fn note_record_time(&mut self, time: UtcMicros) {

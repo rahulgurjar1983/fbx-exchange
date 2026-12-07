@@ -10760,6 +10760,30 @@ async fn mainnet_writer(w: &World, lines: usize) -> Writer {
     mainnet_writer_with(w, &records[..lines], &[]).await
 }
 
+async fn launched_pilot(w: &World, records: &[Record]) -> Writer {
+    let mut db = JournalDb::connect(&w.writer_url, "fixture", LEASE)
+        .await
+        .expect("the lease is free");
+    db.append(&records[..2])
+        .await
+        .expect("the launch and its listing");
+    db.release()
+        .await
+        .expect("a clean stop gives the lease back");
+    let db = JournalDb::connect(&w.writer_url, "pilot", LEASE)
+        .await
+        .expect("the lease is free");
+    Writer::start_from_launch(
+        db,
+        w.store.clone(),
+        records[0].position.generation(),
+        records[0].time,
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("a replay from the launch")
+}
+
 async fn mainnet_writer_with(
     w: &World,
     records: &[Record],
@@ -11602,28 +11626,9 @@ fn lacking_rail_flags() -> Vec<(&'static str, PilotKind)> {
 #[tokio::test]
 async fn a_pilot_flag_on_a_rail_the_journal_lacks_is_refused() {
     let records = mainnet_journal();
-    let Body::Launch {
-        custody: Some(terms),
-        ..
-    } = &records[0].body
-    else {
-        panic!("launch")
-    };
     let generation = records[0].position.generation();
     let w = world().await;
-    let db = JournalDb::connect(&w.writer_url, "pilot", LEASE)
-        .await
-        .expect("the lease is free");
-    let mut writer = Writer::start_format_2(
-        db,
-        w.store.clone(),
-        generation,
-        records[0].time,
-        TEST_CLOCK_ERROR_NS,
-        terms.clone(),
-    )
-    .await
-    .expect("launch");
+    let mut writer = launched_pilot(&w, &records).await;
     let launch = writer.records().await.expect("records")[0]
         .hash()
         .expect("hash");
@@ -11718,19 +11723,7 @@ async fn an_over_ceiling_arrival_after_a_lowered_ceiling_is_a_plain_quarantine()
     };
     let generation = records[0].position.generation();
     let w = world().await;
-    let db = JournalDb::connect(&w.writer_url, "pilot", LEASE)
-        .await
-        .expect("the lease is free");
-    let mut writer = Writer::start_format_2(
-        db,
-        w.store.clone(),
-        generation,
-        records[0].time,
-        TEST_CLOCK_ERROR_NS,
-        terms.clone(),
-    )
-    .await
-    .expect("launch");
+    let mut writer = launched_pilot(&w, &records).await;
     let launch = writer.records().await.expect("records")[0]
         .hash()
         .expect("hash");
@@ -16038,27 +16031,8 @@ async fn pilot_inventory_writes_and_survives_restart_by_replay() {
         .map(|line| Record::parse_line(line["line"].as_str().expect("line")).expect("record"))
         .collect();
     let launch = &records[0];
-    let Body::Launch {
-        custody: Some(terms),
-        ..
-    } = &launch.body
-    else {
-        panic!("launch")
-    };
     let w = world().await;
-    let db = JournalDb::connect(&w.writer_url, "pilot", LEASE)
-        .await
-        .expect("lease");
-    let mut writer = Writer::start_format_2(
-        db,
-        w.store.clone(),
-        launch.position.generation(),
-        launch.time,
-        TEST_CLOCK_ERROR_NS,
-        terms.clone(),
-    )
-    .await
-    .expect("launch");
+    let mut writer = launched_pilot(&w, &records).await;
     for record in records.iter().skip(2) {
         match &record.body {
             Body::AccountOpened => {
@@ -16882,6 +16856,55 @@ async fn an_ambiguous_report_with_a_fee_resolved_not_paid_books_its_fee_once_wit
         "the hold returns and the report's fee is booked once"
     );
     replays_alike(&w, writer).await;
+}
+
+#[tokio::test]
+async fn the_writer_launches_no_pilot_rules_journal() {
+    let rehearsal: serde_json::Value = serde_json::from_str(include_str!(
+        "../../fbx-journal/tests/record_lines_pilot_eth.json"
+    ))
+    .expect("the pilot-eth vectors");
+    let rehearsal_launch = Record::parse_line(
+        rehearsal["journals"][1]["lines"][0]["line"]
+            .as_str()
+            .expect("line"),
+    )
+    .expect("the rehearsal launch");
+    for (what, launch) in [
+        ("a mainnet journal", mainnet_journal().remove(0)),
+        ("a rehearsal journal", rehearsal_launch),
+    ] {
+        let Body::Launch {
+            custody: Some(terms),
+            ..
+        } = &launch.body
+        else {
+            panic!("{what} launches with terms")
+        };
+        let w = world().await;
+        let db = JournalDb::connect(&w.writer_url, "pilot", LEASE)
+            .await
+            .expect("the lease is free");
+        let Err(refused) = Writer::start_format_2(
+            db,
+            w.store.clone(),
+            launch.position.generation(),
+            launch.time,
+            TEST_CLOCK_ERROR_NS,
+            terms.clone(),
+        )
+        .await
+        else {
+            panic!("{what} launched")
+        };
+        assert!(
+            refused.is_refused()
+                && refused
+                    .to_string()
+                    .contains("a pilot-rules journal cannot launch until plan 1zr's slice S6"),
+            "{what}: {refused}"
+        );
+    }
 }
 
 /// The pin of the writer's journal: its launch hash, its generation now and its two keys.
