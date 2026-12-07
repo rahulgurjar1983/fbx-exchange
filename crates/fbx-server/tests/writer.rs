@@ -17169,3 +17169,96 @@ async fn a_seat_address_the_tool_signs_is_taken_on_replay_and_one_signed_for_ano
         "{error}"
     );
 }
+
+#[tokio::test]
+async fn a_signed_record_right_after_a_generation_change_is_taken_alike_by_the_writer_a_replay_and_a_restore()
+ {
+    let w = world().await;
+    let records = mainnet_journal();
+    let mut db = JournalDb::connect(&w.writer_url, "fixture", LEASE)
+        .await
+        .expect("the lease is free");
+    db.append(&records).await.expect("the mainnet journal");
+    let parent = db.tail().await.expect("tail").expect("a tail");
+    let g2 = Generation::new(0x7a2c_4f3b_0c9e_5a8f_1b2c_3d4e_5f60_7182);
+    let (_, recovery) = Chain::recover(g2, parent, RecordFormat::Two, Vec::new(), pilot_now())
+        .expect("a recovery record");
+    db.append(&[recovery]).await.expect("the recovery");
+    db.release()
+        .await
+        .expect("a clean stop gives the lease back");
+    let db = JournalDb::connect(&w.writer_url, "second", LEASE)
+        .await
+        .expect("the lease is free");
+    let mut writer = Writer::start_from_launch(
+        db,
+        w.store.clone(),
+        records[0].position.generation(),
+        pilot_now(),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("a replay across the generation change");
+    assert_eq!(writer.head().generation(), g2, "the head is in generation 2");
+    let covers = writer
+        .snapshot(pilot_now())
+        .await
+        .expect("a snapshot after the recovery");
+    let pin = tool_pin(&mut writer).await;
+    assert_eq!(pin.generation, g2, "the operators sign for generation 2");
+    for (nonce, (kind, fields, signers)) in (0x6000_u128..).zip([
+        (
+            "pilot_account_enrolled",
+            vec![
+                ("account", "0000000000000000000000000000a003"),
+                ("seat", "maker"),
+            ],
+            vec![0, 1],
+        ),
+        (
+            "owner_wallet_added",
+            vec![
+                ("rail", "USDT/ethereum"),
+                ("address", "0x000000000000000000000000000000000000dead"),
+                ("active_at", "2026-11-22T23:26:40.000000Z"),
+                ("evidence", "0x84f23c5d9433d65103a59de235b469db2d42e681626e76b5dc3225f355aa32d24cf339eb4197f977642761fe84d961b9f011cc7d66d3d5c48491d5ab8c3f93d91b"),
+            ],
+            vec![0, 1],
+        ),
+        ("rail_paused", vec![("rail", "ETH/ethereum")], vec![0]),
+    ]) {
+        writer
+            .pilot_inventory(
+                tool_event(&pin, kind, &fields, nonce, &signers).expect("an event"),
+                pilot_now(),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("the writer takes {kind} in generation 2: {e}"));
+    }
+    let reads = operator_reads(&writer);
+    writer.release().await.expect("a clean stop");
+    let db = JournalDb::connect(&w.writer_url, "replay", LEASE)
+        .await
+        .expect("the lease is free");
+    let replayed = Writer::start_from_launch(
+        db,
+        w.store.clone(),
+        records[0].position.generation(),
+        pilot_now(),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("a replay from the launch takes what the writer took");
+    assert_eq!(operator_reads(&replayed), reads, "a full replay reads the same");
+    replayed.release().await.expect("a clean stop");
+    let restored = w
+        .start_format_2_with("restore", signed_custody(deposit_rails()))
+        .await
+        .expect("a restore from the snapshot and its tail takes what the writer took");
+    assert_eq!(restored.restored_from(), Some(covers), "it used the snapshot");
+    assert_eq!(
+        operator_reads(&restored),
+        reads,
+        "a restore reads the same"
+    );
+}

@@ -1237,8 +1237,11 @@ dependencies = [
  "fbx-core",
  "fbx-journal",
  "rand 0.10.3",
+ "rcgen",
  "reqwest",
+ "rustls",
  "serde_json",
+ "sha2 0.11.1",
  "tempfile",
  "tokio",
 ]
