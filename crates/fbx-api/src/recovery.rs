@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use axum::Router;
 use axum::extract::{Request, State};
 use axum::middleware::{self, Next};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 
 use crate::http::ServiceHandle;
 use crate::unavailable::Unavailable;
@@ -107,8 +107,18 @@ async fn closed_until_paused(
     if gate.opened().await {
         next.run(request).await
     } else {
-        Unavailable::Recovering
-            .answer("this exchange was restored: it serves after every rail is paused")
+        let mut answer = (
+            Unavailable::STATUS,
+            axum::Json(serde_json::json!({
+                "state": "recovering",
+                "code": Unavailable::Recovering.code(),
+                "message": "this exchange was restored: it serves after every rail is paused",
+                "outcome": Unavailable::Recovering.outcome().name(),
+            })),
+        )
+            .into_response();
+        Unavailable::Recovering.mark(&mut answer);
+        answer
     }
 }
 

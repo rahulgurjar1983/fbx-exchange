@@ -1695,7 +1695,8 @@
               "resuming",
               "paused",
               "stopped",
-              "standby"
+              "standby",
+              "recovering"
             ]
           }
         },

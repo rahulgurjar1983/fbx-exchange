@@ -67,6 +67,7 @@
     opening: "your account is being opened",
     stopped: "the exchange is not answering; try again shortly",
     unavailable: "the exchange is not answering; try again shortly",
+    recovering: "The exchange is being restored. Trading and transfers are closed for now.",
   };
   const RESTARTING = "the exchange is restarting; you stay signed in";
   const OUTAGE_WORDS = {
@@ -77,6 +78,7 @@
     paused: "trading paused: records unavailable",
     stopped: RESTARTING,
     unreachable: RESTARTING,
+    recovering: "the exchange is being restored; trading and transfers are closed for now",
   };
 
   const FUNDS_ASSET = "BTC";
