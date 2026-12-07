@@ -562,16 +562,24 @@ fn an_agent_answer_longer_than_any_signature_is_refused_without_reading_it() {
         let mut request = vec![0_u8; usize::try_from(u32::from_be_bytes(length)).expect("small")];
         stream.read_exact(&mut request).expect("a request");
         stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(20)))
+            .expect("a timeout");
+        stream
             .write_all(&0xFFFF_FFF0_u32.to_be_bytes())
             .expect("a huge length");
-        stream.write_all(&[14]).expect("one byte");
+        let mut rest = Vec::new();
+        stream.read_to_end(&mut rest).map(|_| rest.len())
     });
     let pin = vector_pin();
     let error = Agent::new(&socket)
         .sign(&pin.operators[0], b"a message")
         .expect_err("a frame no signature needs");
     assert!(error.to_string().contains("too long"), "{error}");
-    server.join().expect("the fake agent");
+    assert_eq!(
+        server.join().expect("the fake agent").expect("the tool closed the socket"),
+        0,
+        "the tool refused on the length alone, with the answer unread and the agent still connected, and sent nothing more"
+    );
 }
 
 const A003: &str = "0000000000000000000000000000a003";
