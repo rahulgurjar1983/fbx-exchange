@@ -116,18 +116,17 @@ fn sign_file(path: &Path, args: &Args) -> Result<(), Error> {
         return Ok(());
     }
     let wanted = fbx_operator::confirmation(&request)?;
-    let given = match args.optional("yes-i-read-it") {
-        Some(given) => given.to_owned(),
-        None => {
-            println!(
-                "To sign with {key}, confirm you read it: type the last 6 characters of the signing hash and press Enter:"
-            );
-            let mut line = String::new();
-            std::io::stdin()
-                .read_line(&mut line)
-                .map_err(|e| fail(format!("reading your confirmation: {e}")))?;
-            line
-        }
+    let given = if let Some(given) = args.optional("yes-i-read-it") {
+        given.to_owned()
+    } else {
+        println!(
+            "To sign with {key}, confirm you read it: type the last 6 characters of the signing hash and press Enter:"
+        );
+        let mut line = String::new();
+        std::io::stdin()
+            .read_line(&mut line)
+            .map_err(|e| fail(format!("reading your confirmation: {e}")))?;
+        line
     };
     if given.trim() != wanted {
         return Err(fail(String::from(
