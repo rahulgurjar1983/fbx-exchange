@@ -903,7 +903,8 @@
       form(signIn, field("Email", "email", "email", { autocomplete: "username", required: "" }),
         field("Password", "password", "password", { autocomplete: "current-password", required: "" }),
         alertBox(), el("button", { type: "submit", text: "Sign in" })),
-      el("button", { type: "button", text: "Create an account", on: { click: () => { say(""); showSignUp(); } } }));
+      el("button", { type: "button", text: "Create an account", on: { click: () => { say(""); showSignUp(); } } }),
+      el("p", {}, el("a", { class: "docs-link", href: "/docs/", text: "API documentation" })));
   }
 
   async function signIn() {
@@ -1224,7 +1225,7 @@
         el("ul", { class: "list", "aria-label": "History", id: "history-list" })),
       fundsPart(),
       card("c-keys", "account",
-        head("c-keys", ["API keys"]),
+        head("c-keys", ["API keys"], el("a", { href: "/docs/", text: "API documentation" })),
         form(() => once(createKey),
           el("p", {}, el("label", { for: "scope", text: "Scope" }), " ", el("select", { id: "scope", name: "scope" }, el("option", { value: "read", text: "read" }), el("option", { value: "trade", text: "trade" }))),
           field("Address ranges (optional, comma-separated)", "ranges", "text", { autocomplete: "off" }),
