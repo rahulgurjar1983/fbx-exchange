@@ -20144,7 +20144,11 @@ async fn the_global_feedback_ceiling_stops_signed_out_senders_and_never_a_signed
         assert_eq!(post_feedback(&page.s, &from, &body, None).await.0, 200);
     }
     let (status, v) = post_feedback(&page.s, "203.0.113.60", &body, None).await;
-    assert_eq!((status, v["code"].as_str()), (429, Some("feedback_paused")), "{v}");
+    assert_eq!(
+        (status, v["code"].as_str()),
+        (429, Some("feedback_paused")),
+        "{v}"
+    );
     let (status, v) = post_feedback(
         &page.s,
         "203.0.113.61",
@@ -20167,7 +20171,8 @@ async fn claim(s: &Server, key: &Key, from: &str) -> (u16, Value) {
 }
 
 #[tokio::test]
-async fn the_faucet_pays_one_network_no_more_claims_than_its_limit_and_another_network_still_claims() {
+async fn the_faucet_pays_one_network_no_more_claims_than_its_limit_and_another_network_still_claims()
+ {
     let s = server().await;
     let mut keys = Vec::new();
     for n in 0..=fbx_budget::FAUCET_PER_UNIT {
@@ -20187,7 +20192,10 @@ async fn the_faucet_pays_one_network_no_more_claims_than_its_limit_and_another_n
         "{v}"
     );
     assert!(
-        v["message"].as_str().expect("words").contains("your network"),
+        v["message"]
+            .as_str()
+            .expect("words")
+            .contains("your network"),
         "{v}"
     );
     let (status, v) = claim(&s, last, "198.51.100.8").await;
