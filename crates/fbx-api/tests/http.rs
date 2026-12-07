@@ -418,6 +418,7 @@ fn config() -> AppConfig {
         make_keys: true,
         sessions: None,
         daily: fbx_api::sign_up::Daily::default(),
+        open_registration: false,
         lookup_bound: Duration::from_mins(1),
         request_queue: fbx_budget::REQUEST_QUEUE,
     }
@@ -20193,9 +20194,17 @@ async fn claim(s: &Server, key: &Key, from: &str) -> (u16, Value) {
 }
 
 #[tokio::test]
-async fn the_faucet_pays_one_network_no_more_claims_than_its_limit_and_another_network_still_claims()
+async fn with_open_registration_the_faucet_pays_one_network_no_more_claims_than_its_limit_and_another_network_still_claims()
  {
-    let s = server().await;
+    let s = serve_with(
+        parts().await,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        AppConfig {
+            open_registration: true,
+            ..config()
+        },
+    )
+    .await;
     let mut keys = Vec::new();
     for n in 0..=fbx_budget::FAUCET_PER_UNIT {
         let account = AccountId::new(u128::from(n) + 1);
@@ -20222,6 +20231,22 @@ async fn the_faucet_pays_one_network_no_more_claims_than_its_limit_and_another_n
     );
     let (status, v) = claim(&s, last, "198.51.100.8").await;
     assert_eq!(status, 200, "another network is not held back: {v}");
+}
+
+#[tokio::test]
+async fn with_invitations_enforced_the_faucet_has_no_per_network_limit() {
+    let s = server().await;
+    for n in 0..=fbx_budget::FAUCET_PER_UNIT {
+        let account = AccountId::new(u128::from(n) + 1);
+        s.app.open_account(account).await.expect("provisioned");
+        let key = s.key(account, Scope::Trade, &[]).await;
+        let (status, v) = claim(&s, &key, "198.51.100.7").await;
+        assert_eq!(
+            status, 200,
+            "claim {} from one network, with invitations enforced: {v}",
+            n + 1
+        );
+    }
 }
 
 const PILOT_OPERATOR_SECRETS: [&str; 2] = [
