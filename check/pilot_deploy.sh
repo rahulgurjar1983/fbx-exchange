@@ -313,6 +313,7 @@ for want in "host_key_checking = True" "pipelining = True"; do
   grep -qxF "$want" "$copy/ansible/ansible.cfg" || { echo "FAIL: deploy/aws/ansible/ansible.cfg lacks $want" >&2; exit 1; }
 done
 grep -q "^ansible-ssh-args -o UserKnownHostsFile=$fake/config/pilot-known_hosts -o StrictHostKeyChecking=yes " "$fake/log" || { cat "$fake/log"; echo "FAIL: pilot-play.sh did not pass its known hosts file and strict host key checking" >&2; exit 1; }
+grep -q "^ansible-ssh-args .* -o IdentitiesOnly=yes\( \|$\)" "$fake/log" || { cat "$fake/log"; echo "FAIL: pilot-play.sh did not pass -o IdentitiesOnly=yes to ssh" >&2; exit 1; }
 if grep -q '^ansible-playbook .*custody_listeners' "$fake/log"; then cat "$fake/log"; echo "FAIL: pilot-play.sh passed custody_listeners with no leaf keys" >&2; exit 1; fi
 echo "PASS: pilot-play.sh refuses a caller environment holding any ANSIBLE_* variable (exit 2) before any call, and runs Ansible with a fixed environment and ANSIBLE_CONFIG pinned to deploy/aws/ansible/ansible.cfg, which holds host key checking and pipelining"
 
