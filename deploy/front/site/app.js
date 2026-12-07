@@ -1300,7 +1300,7 @@
         head("c-feedback", ["Feedback"]),
         el("p", { text: "Tell us what worked and what did not." }),
         el("p", {}, el("button", { type: "button", text: "Send feedback", on: { click: () => once(async () => showFeedback("account")) } }), " ",
-          el("a", { class: "touch", href: TERMS_PATH, text: "About this test" })),
+          el("a", { class: "touch", href: TERMS_PATH, text: "About this test" }))),
       card("c-security", "account",
         head("c-security", ["Security"]),
         el("p", {}, el("button", { type: "button", text: "Change password", on: { click: () => once(async () => showChangePassword()) } })),
