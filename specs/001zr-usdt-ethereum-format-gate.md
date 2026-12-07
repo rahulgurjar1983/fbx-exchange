@@ -396,7 +396,7 @@ the slice's code; each must turn at least one named test red.
 | S1 | Rust lines for the new kinds and changed fields; the rehearsal launch | `pilot_eth_lines_round_trip_exactly`, `pilot_kinds_are_refused_in_a_test_journal`, `rehearsal_launch_takes_only_its_rail_sets` | accept `pilot_rules` on test rails; drop `gas` from a Bitcoin-null check | 2 |
 | S2 | Indices, signed seat addresses, house pair, chain id and token from the rail, per-sender nonces, sender recovery | `a_seat_address_needs_both_operator_signatures`, `a_preparation_signed_by_the_wrong_key_is_refused`, `ethereum_deposit_addresses_take_the_next_index`, `a_house_operation_waits_for_both_house_records`, `a_mainnet_transaction_with_a_test_chain_id_is_refused`, `rehearsal_transactions_use_the_rail_token`, `nonces_are_reserved_per_sender_not_per_network` (today refused: `ledgers.rs:1563-1583`) | reserve by network alone; by sender alone across networks; accept index 0; skip the signer check for cancels | 3 |
 | S3 | Sweep and top-up requests, their terms, sweepable, the cap, no principal | `a_sweep_moves_no_ledger_principal`, `a_sweep_beyond_its_sweepable_amount_is_refused`, `a_top_up_to_an_outside_address_is_refused`, `a_top_up_above_the_cap_is_refused`, `a_sweep_waits_for_its_top_up`, `a_sweep_paying_anyone_but_the_house_is_refused`, `a_sweep_cancel_self_sends_from_its_source` (today refused: `ledgers.rs:1515-1524`) | debit the USDT house on a sweep completion; debit the ETH house by amount plus gas on a top-up; count a sweep in O; let a cancel pay the house from a seat | 3 |
-| S4 | Actual gas, failed executions, resolutions of any operation, reorg reversals, removal after sweep, reconciliation | `a_completion_books_actual_gas_not_the_bound` (today the bound: `ledgers.rs:611-626`), `a_failed_execution_keeps_the_hold_and_frees_the_nonce`, `a_reorged_failed_execution_returns_its_gas_once`, `a_reorged_sweep_reopens_and_recompletes_once`, `an_uncertain_sweep_needs_two_operators_on_a_paused_rail`, `a_removed_credit_stops_further_sweeps_from_its_address`, `a_reorged_failed_execution_under_a_failure_restores_the_hold`, `reconciliation_counts_house_gas_not_principal` | release the hold on a failed execution; keep its nonce live; return gas twice on a reopening; book the bound; let a sweep from a negative sweepable through; sum a shared spender's gas twice; leave a revived nonce free after a failure | 3 |
+| S4 | Actual gas, failed executions, resolutions of any operation, the cancel of a house operation and its resolution, reorg reversals, removal after sweep, reconciliation, the checker's per-source top-up cap | `a_completion_books_actual_gas_not_the_bound` (today the bound: `ledgers.rs:611-626`), `a_failed_execution_keeps_the_hold_and_frees_the_nonce`, `a_reorged_failed_execution_returns_its_gas_once`, `a_reorged_sweep_reopens_and_recompletes_once`, `an_uncertain_sweep_needs_two_operators_on_a_paused_rail`, `a_removed_credit_stops_further_sweeps_from_its_address`, `a_reorged_failed_execution_under_a_failure_restores_the_hold`, `reconciliation_counts_house_gas_not_principal` | release the hold on a failed execution; keep its nonce live; return gas twice on a reopening; book the bound; let a sweep from a negative sweepable through; sum a shared spender's gas twice; leave a revived nonce free after a failure | 3 |
 | S5 | Encoding 4 additions, restore checks, replay from launch and from a snapshot | `house_operations_survive_restart_and_snapshot`, `a_snapshot_with_a_wrong_sweepable_or_nonce_is_refused` | omit `sender_nonces`; restore executions as live after their reopening | 2 |
 | S6 | Internal API routes and reads (spec 1o) | `the_custody_listener_routes_sweeps_top_ups_and_failed_executions`, `a_stale_index_is_refused_and_read_again`, `watch_lists_house_operations_and_failed_executions` | route `sweep` on the operator listener; answer a different-body repeat with the first | 2 |
 | R | Rehearsal on Sepolia through the custody listener with a test device: deposit, top-up, sweep, withdraw, a replacement, a cancel, a reconciliation | the journey record; its journal passes `check/journal_lines.py` | none (evidence run) | 2 |
@@ -572,6 +572,62 @@ exists and G5 waits for S6.
   `top_up_requested` and `attempt_execution_failed` in migration `V21`, and `fbx_append` is
   redefined to know them as format-2 kinds, so a format-1 line naming one is refused as a
   format-2 kind, as 1c's migration did for its kinds.
+
+**S3 review conditions (2026-12-07).** An independent review of the S3 slice found no blocker and
+five conditions; each is built as follows, tests first.
+
+- **The top-up cap is per source address, not per sweep.** A sweep can be one base unit, so a cap
+  per sweep let many open sweeps from one seat address each draw 0.01 ETH, and no record can move
+  that ETH back from the seat. The writer now counts, for a top-up of `destination`, every top-up
+  of any sweep whose source is `destination` (open, or with a live completion, each counted once
+  per live record), less the `network_fee` of every live completion of a sweep from that source,
+  because a completed sweep spent that much of the seat's gas. The top-up's `amount` plus that
+  outstanding sum is at most the cap, 10^16 wei. A seat address that has taken the cap and spent
+  none of it gets no more; each completed sweep frees what it paid. Two seat addresses are
+  independent. This is computed from state the writer already keeps (the operations' `operation`,
+  `amount`, `completions` and `network_fee`), with no new record kind and no format change. S3
+  books a completion's fee as the prepared bound, which is at least the gas used, so until S4 the
+  sum can be lower than the ETH the seat holds by the difference between bound and use; S4 books
+  the gas used and a failed execution's gas, and nets both. The independent checker
+  (`check/journal_lines.py`) still states check 2 per sweep, which is the weaker form: a journal
+  the writer books always passes it. The checker takes the per-source form in S4, with the gas
+  that makes it exact. The minimum-sweep alternative is not built: the cap is computable, and a
+  minimum would leave a seat's last dust unsweepable.
+- **A house operation's cancel is refused until S4.** Section 9's S3 row names
+  `a_sweep_cancel_self_sends_from_its_source`, so the plan does call for the cancel's terms in S3;
+  but a cancel closes an operation only by a `paid: false` resolution, which waits for S4 with the
+  rest of what ends an operation (S3 build choices above). A cancel started in S3 could never be
+  closed, and an operation with a live cancel and no way to end would stay open and hold its
+  source's sweepable amount for good. The reading that cannot strand funds: the writer checks a
+  cancel's terms as before (a cancel to anywhere but the operation's sender is refused as paying
+  an address that is not ours) and then refuses a cancel that meets them, naming
+  `a house operation's cancel waits for plan 1zr's slice S4`. A stuck sweep or top-up still ends
+  by a `bump` and its completion. The two plants that reach a cancel's preparation (a cancel
+  signed by the wrong key, a cancel transaction paying the house) cannot run until the cancel is
+  taken; they return in S4 with the resolution that closes it.
+- **S5 must not merge before S4.** S5 lets a snapshot hold a house operation (section 5). That is
+  safe only when every operation can end, which is S4's resolution and failed execution. S4 is
+  therefore a precondition of S5, and a reviewer of S5 checks that S4 is on main.
+- **The writer itself launches no pilot-rules journal.** Until now the refusal lived in
+  `crates/fbx-api/src/launch_terms.rs` (the setting) and, for a rehearsal journal, in
+  `check_pilot_launch`. The writer's launch from an empty journal (`Writer::start_format_2` and its
+  stamped form) now refuses any terms with pilot rules, a mainnet or a rehearsal journal,
+  naming `a pilot-rules journal cannot launch until plan 1zr's slice S6`. Replay of a journal that
+  already exists is not a launch and is unchanged, since the slice tests replay pilot-eth journals
+  through the writer. The staged-format guard test
+  `the_oracles_staged_mainnet_form_and_a_launchable_pilot_journal_never_coexist` now also requires
+  the writer's refusal, for the mainnet launch and each rehearsal set, at every stage short of
+  `final`. S6 removes the refusal, with the setting's, when the custody listener can bind
+  addresses with signatures (G5).
+- **A top-up's network is its sweep's network.** `top_up_terms` refuses a top-up whose rail's
+  network is not the network of the sweep it names. A journal holds one network's house pair, so
+  no journal reaches this today; the check is the rule's own statement and is tested by changing
+  the sweep's rail in the writer's state.
+- **A migration may be reviewed instead of grandfathered.** `check/migrations_additive.py` lists
+  `V21` no longer as grandfathered but as a reviewed exception: the migration, the statement kinds
+  it may hold (an `INSERT` into `record_kind` and a replacement of `fbx_append`), the reason, and
+  the SHA-256 of the file. A changed file, an added statement of another kind, or another
+  migration that redefines a function fails. Existing grandfathered entries are unchanged.
 
 Total 22 agent-days, against the plan's 15 for "the USDT format gate and writer side" (plan,
 Variant M, "What to build"). The difference is the rehearsal journal (section 3, about 3 days in
