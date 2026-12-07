@@ -761,9 +761,11 @@ impl Writer {
         }
     }
 
-    /// Observes a clean walk page that is already covered by the database reporting mark.
-    /// The reporting mark does not advance this writer's audit. Only pages walked in this
-    /// process can advance it.
+    /// Notes a clean walk page this process walked that the database's reporting mark already
+    /// covers: nothing is written to the database. The page advances this writer's startup audit
+    /// exactly as a recorded page does, when it continues the audit from where it stands and
+    /// reaches the end of the generation's archive. The database's mark alone never advances the
+    /// audit; only pages this process walks do.
     ///
     /// # Errors
     ///

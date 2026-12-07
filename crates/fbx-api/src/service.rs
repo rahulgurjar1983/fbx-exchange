@@ -1177,22 +1177,6 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
         Ok(position)
     }
 
-    #[cfg(feature = "test-util")]
-    pub(crate) async fn rail_resume(
-        &mut self,
-        event: CustodyEvent,
-    ) -> Result<Position, CustodyError> {
-        let reading = self.read();
-        let (now, _) = self.stamp(&reading);
-        let position = self
-            .writer
-            .pilot_inventory(event, now)
-            .await
-            .map_err(|e| custody_failure(&e))?;
-        self.wrote();
-        Ok(position)
-    }
-
     /// Does whatever is due now: the clock check, the times due (at most a thousand missed ones
     /// a step), a snapshot, the archive step and the lease.
     ///

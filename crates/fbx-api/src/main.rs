@@ -221,8 +221,9 @@ async fn main() -> ExitCode {
 /// `FBX_<ROLE>_LEAF_KEYS`, a comma-separated list of SHA-256 SPKI hex digests.
 /// `FBX_INTERNAL_CERT` and `FBX_INTERNAL_KEY` name the shared server certificate and key.
 ///
-/// `FBX_DATA_DIR` is the writable directory for the archive breach marker. It defaults to
-/// the directory holding `FBX_MASTER_KEY_FILE`.
+/// `FBX_DATA_DIR` is the writable directory for the archive breach marker and the recovery
+/// marker (`fbx-exchange restore` writes it; see `fbx_api::recovery`). It defaults to the
+/// directory holding `FBX_MASTER_KEY_FILE`.
 struct Settings {
     journal_url: String,
     keys_url: String,
@@ -526,6 +527,24 @@ fn listener_settings(public: SocketAddr) -> Result<ListenerSettings, String> {
     Ok(ListenerSettings { roles, tls })
 }
 
+fn data_dir() -> Result<std::path::PathBuf, String> {
+    if let Some(dir) = setting("FBX_DATA_DIR")? {
+        return Ok(std::path::PathBuf::from(dir));
+    }
+    let master_file = required("FBX_MASTER_KEY_FILE")?;
+    Ok(std::path::Path::new(&master_file)
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .to_path_buf())
+}
+
+fn mark_recovering() -> Result<(), String> {
+    let dir = data_dir()?;
+    fbx_api::recovery::mark(&dir)
+        .map_err(|e| format!("the recovery marker in {}: {e}", dir.display()))
+}
+
 fn report_line(line: &str) {
     eprintln!("{line}");
 }
@@ -539,16 +558,7 @@ impl Settings {
         let master_hex = std::fs::read_to_string(&master_file)
             .map_err(|e| format!("FBX_MASTER_KEY_FILE {master_file}: {e}"))?;
         let master = MasterKey::from_bytes(hex_bytes("the master key", &master_hex)?);
-        let data_dir = setting("FBX_DATA_DIR")?.map_or_else(
-            || {
-                std::path::Path::new(&master_file)
-                    .parent()
-                    .filter(|path| !path.as_os_str().is_empty())
-                    .unwrap_or_else(|| std::path::Path::new("."))
-                    .to_path_buf()
-            },
-            std::path::PathBuf::from,
-        );
+        let data_dir = data_dir()?;
         if setting("FBX_GENERATION")?.is_some() {
             return Err(
                 "FBX_GENERATION is not read: a launch draws its own generation (spec 1 Records 2)"
@@ -810,15 +820,24 @@ async fn restore(args: &[&str]) -> Result<ExitCode, String> {
         Ok(ExitCode::from(RESTORE_REFUSED))
     };
     if args == ["suspend-keys"] {
+        if let Err(e) = mark_recovering() {
+            return refused(e);
+        }
         return suspend_keys().await.or_else(refused);
     }
     if args == ["verify"] || args == ["audit"] {
+        if let Err(e) = mark_recovering() {
+            return refused(e);
+        }
         return verify_recovery(args == ["audit"]).await.or_else(refused);
     }
     let (catch_up, generation) = match restore_args(args) {
         Ok(parsed) => parsed,
         Err(e) => return refused(e),
     };
+    if let Err(e) = mark_recovering() {
+        return refused(e);
+    }
     let (url, bucket, path_style) = match (
         required("FBX_JOURNAL_URL"),
         required("FBX_BUCKET"),
@@ -1896,6 +1915,25 @@ async fn start_writer(
     .map_err(|e| format!("the writer: {e}"))
 }
 
+fn followers(
+    clock: &Arc<SystemClock>,
+    coinbase: Coinbase,
+) -> (tokio::task::JoinSet<String>, Arc<FixedFeed>) {
+    let mut watched = tokio::task::JoinSet::new();
+    let chrony = Arc::clone(clock);
+    watched.spawn(async move {
+        follow_chrony(chrony).await;
+        "the chrony follower stopped".to_owned()
+    });
+    let feed = Arc::new(FixedFeed::new(None));
+    let (quotes, feed_clock) = (Arc::clone(&feed), Arc::clone(clock));
+    watched.spawn(async move {
+        follow_feed(coinbase, quotes, feed_clock).await;
+        "the feed follower stopped".to_owned()
+    });
+    (watched, feed)
+}
+
 async fn run() -> Result<ExitCode, String> {
     let s = Settings::from_env()?;
     let backup = backup_source()?;
@@ -1921,18 +1959,7 @@ async fn run() -> Result<ExitCode, String> {
         s.chronyc.clone(),
         READING_MAX_AGE,
     ));
-    let mut watched = tokio::task::JoinSet::new();
-    let chrony = Arc::clone(&clock);
-    watched.spawn(async move {
-        follow_chrony(chrony).await;
-        "the chrony follower stopped".to_owned()
-    });
-    let feed = Arc::new(FixedFeed::new(None));
-    let (quotes, feed_clock) = (Arc::clone(&feed), Arc::clone(&clock));
-    watched.spawn(async move {
-        follow_feed(coinbase, quotes, feed_clock).await;
-        "the feed follower stopped".to_owned()
-    });
+    let (mut watched, feed) = followers(&clock, coinbase);
     let (store, pilot) = archive_store(&s).await?;
     check_archive(&s, pilot.as_ref()).await?;
     let walk_store = store.clone();
@@ -1965,6 +1992,7 @@ async fn run() -> Result<ExitCode, String> {
         .await?
         .with_archive_breach_marker(&s.data_dir)
         .map_err(|e| format!("FBX_DATA_DIR: {e}"))?;
+    let recovery = Recovery::of(&s, &writer);
     let config = app_config(&s);
     let keys = Box::pin(fenced_keys(
         keys_db,
@@ -1990,9 +2018,16 @@ async fn run() -> Result<ExitCode, String> {
     let walk =
         held_for_test(app.archive_walk(s.journal_url.clone(), walk_store, walk_clock, report_line));
     let kratos = s.kratos.map(|(kratos, _)| (kratos, s.registration_invites));
-    serve(kratos, s.listeners, listeners, app, watched, walk)
-        .await
-        .map(|()| ExitCode::SUCCESS)
+    serve(
+        kratos,
+        (s.listeners, recovery),
+        listeners,
+        app,
+        watched,
+        walk,
+    )
+    .await
+    .map(|()| ExitCode::SUCCESS)
 }
 
 /// The archive walk, held first at the `archive_walk` test stop point.
@@ -2052,9 +2087,27 @@ fn pause_here_for_test(point: &str) -> Result<(), String> {
     Ok(())
 }
 
+struct Recovery {
+    data_dir: std::path::PathBuf,
+    pilot_rules: bool,
+    rails: Vec<String>,
+    operator_listener: bool,
+}
+
+impl Recovery {
+    fn of(s: &Settings, writer: &Writer) -> Self {
+        Self {
+            data_dir: s.data_dir.clone(),
+            pilot_rules: writer.mainnet(),
+            rails: writer.custody_rails().into_iter().map(|r| r.id).collect(),
+            operator_listener: s.listeners.roles.iter().any(|role| role.name == "OPERATOR"),
+        }
+    }
+}
+
 async fn serve(
     kratos: Option<(Kratos, Option<std::path::PathBuf>)>,
-    settings: ListenerSettings,
+    (settings, recovery): (ListenerSettings, Recovery),
     listeners: Vec<listeners::Bound>,
     app: App,
     mut watched: tokio::task::JoinSet<String>,
@@ -2065,6 +2118,14 @@ async fn serve(
         let proxy = auth_proxy(kratos, &app, invites)?;
         public = public.merge(proxy.router());
     }
+    let public = fbx_api::recovery::guard(
+        public,
+        &recovery.data_dir,
+        recovery.pilot_rules,
+        recovery.rails,
+        recovery.operator_listener,
+        app.service_handle(),
+    )?;
     let routers = listeners::routers(
         public,
         settings.roles.into_iter().map(|role| role.name),

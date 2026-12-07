@@ -14,6 +14,7 @@ pub mod keys;
 pub mod launch_terms;
 #[cfg(feature = "test-util")]
 pub mod recover_at;
+pub mod recovery;
 mod reference;
 pub mod retention;
 mod service;

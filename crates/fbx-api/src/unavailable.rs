@@ -34,6 +34,9 @@ pub enum Unavailable {
     Price,
     /// This process holds no lease: it waits to take over from the writer (plan 1zg slice 2).
     Standby,
+    /// A recovered exchange keeps its public routes closed until every rail of its journal is
+    /// paused (plan 1zp section 14).
+    Recovering,
 }
 
 /// What the sender of a refused request may assume (plan 1zg section 5.4, "Which answers mean
@@ -63,7 +66,7 @@ impl Unavailable {
     pub const STATUS: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
 
     /// Every reason, so a test can answer each.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::Stopped,
         Self::Unavailable,
         Self::Clock,
@@ -76,6 +79,7 @@ impl Unavailable {
         Self::Backup,
         Self::Price,
         Self::Standby,
+        Self::Recovering,
     ];
 
     /// The answer's `code` field.
@@ -94,6 +98,7 @@ impl Unavailable {
             Self::Backup => "backup",
             Self::Price => "price",
             Self::Standby => "standby",
+            Self::Recovering => "recovering",
         }
     }
 
@@ -112,7 +117,7 @@ impl Unavailable {
             | Self::RecordsUnavailable
             | Self::RecordsUnavailablePending
             | Self::Records => fbx_budget::RETRY_AFTER_OUTAGE,
-            Self::Paused => fbx_budget::RETRY_AFTER_HELD,
+            Self::Paused | Self::Recovering => fbx_budget::RETRY_AFTER_HELD,
         }
     }
 
@@ -124,7 +129,8 @@ impl Unavailable {
             | Self::RecordsUnavailable
             | Self::Clock
             | Self::Paused
-            | Self::Standby => Outcome::NotApplied,
+            | Self::Standby
+            | Self::Recovering => Outcome::NotApplied,
             Self::Stopped
             | Self::Unavailable
             | Self::RecordsUnavailablePending
