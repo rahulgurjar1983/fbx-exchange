@@ -13,7 +13,8 @@ use crate::error::{Reason, WriterError};
 
 const ASSETS: [Asset; 4] = [Asset::Btc, Asset::Eth, Asset::Trx, Asset::Usdt];
 
-/// A sweep's top-up cap: 10^16 wei, 0.01 ETH, per sweep (plan 1zr section 4, check 2).
+/// A seat address's top-up cap: 10^16 wei, 0.01 ETH, outstanding per source address (plan 1zr
+/// section 9, S3 review conditions).
 const TOP_UP_CAP: u128 = 10_000_000_000_000_000;
 
 /// A mainnet rail's flags (spec 1m section 5).
@@ -239,6 +240,14 @@ impl Withdrawal {
             return Err(WriterError::refused(ZR_LATER));
         }
         Ok(())
+    }
+
+    /// What the live completions paid in network fees: for a sweep, the gas its seat spent.
+    fn live_fees(&self) -> u128 {
+        self.completions
+            .iter()
+            .filter(|o| o.ended.is_none())
+            .fold(0_u128, |sum, o| sum.saturating_add(o.network_fee))
     }
 
     /// Whether the operation is still to end: requested, sending or in flight.
@@ -716,6 +725,11 @@ fn hex(bytes: &[u8]) -> String {
 
 /// Why the writer refuses a plan 1zr record before the slice that books it.
 pub(crate) const ZR_LATER: &str = "a plan 1zr record waits for that plan's later slices";
+
+/// Why the writer refuses a house operation's cancel until the slice that can close it (plan 1zr
+/// section 9, S3 review conditions).
+pub(crate) const HOUSE_CANCEL_LATER: &str =
+    "a house operation's cancel waits for plan 1zr's slice S4";
 
 /// Why the writer refuses a rehearsal journal until its snapshot carries the `pilot` map (plan
 /// 1zr section 9, S2 build choices).
@@ -1697,7 +1711,7 @@ impl Ledgers {
                 .get("sweep")
                 .and_then(serde_json::Value::as_u64)
                 .ok_or_else(|| WriterError::refused("a top-up without its sweep"))?;
-            self.top_up_terms(text("destination")?, sweep, amount)?
+            self.top_up_terms(&rail, text("destination")?, sweep, amount)?
         };
         self.house_client_ids.insert(client_id, at);
         self.withdrawals.insert(
@@ -1755,24 +1769,47 @@ impl Ledgers {
         ))
     }
 
-    /// Checks a top-up's destination, sweep and amount (plan 1zr section 4, check 2) and returns
-    /// the top-up and where it pays: an open sweep's source, within the sweep's cap.
+    /// Checks a top-up's network, destination, sweep and amount (plan 1zr section 4, check 2, and
+    /// section 9, S3 review conditions) and returns the top-up and where it pays: an open sweep's
+    /// source, within its seat address's cap. A seat address's outstanding gas is every top-up of
+    /// any sweep from it that is open or has a live completion, less the network fees its live
+    /// completed sweeps paid.
     fn top_up_terms(
         &self,
+        rail: &str,
         destination: &str,
         sweep: u64,
         amount: u128,
     ) -> Result<(Operation, String), WriterError> {
-        let served = self.withdrawals.get(&sweep).is_some_and(|s| {
-            matches!(&s.operation, Operation::Sweep { source } if source == destination)
-                && s.is_open()
-        });
-        let sibling = self
+        let of_source = |operation: &Operation| matches!(operation, Operation::Sweep { source } if source == destination);
+        let served = self
+            .withdrawals
+            .get(&sweep)
+            .is_some_and(|s| of_source(&s.operation) && s.is_open());
+        if let Some(served) = self.withdrawals.get(&sweep)
+            && network(&served.rail) != network(rail)
+        {
+            return Err(WriterError::refused(
+                "a top-up's network is its sweep's network",
+            ));
+        }
+        let from_source = |id: &u64| {
+            self.withdrawals
+                .get(id)
+                .is_some_and(|s| of_source(&s.operation))
+        };
+        let topped = self
             .withdrawals
             .values()
-            .filter(|o| o.operation == Operation::TopUp { sweep })
+            .filter(|o| matches!(o.operation, Operation::TopUp { sweep } if from_source(&sweep)))
             .fold(0_u128, |sum, o| sum.saturating_add(o.live_amount()));
-        if !served || amount.saturating_add(sibling) > TOP_UP_CAP {
+        let spent = self
+            .withdrawals
+            .values()
+            .filter(|o| of_source(&o.operation))
+            .fold(0_u128, |sum, o| sum.saturating_add(o.live_fees()));
+        let outstanding = topped.saturating_sub(spent);
+        if !served || amount.saturating_add(outstanding) > TOP_UP_CAP {
             return Err(WriterError::refused(
                 "a top-up pays a seat address of its network within the cap",
             ));
@@ -1992,8 +2029,8 @@ impl Ledgers {
 
     /// Checks a house operation's `attempt_authorized` terms (plan 1zr section 4, checks 3 and
     /// 4): a sweep's send or bump pays the house its amount, a top-up's pays the destination its
-    /// amount, and either cancel names the operation's sender with nothing; a sweep's send is
-    /// refused while a top-up of it is open.
+    /// amount, and a cancel names the operation's sender with nothing, which is refused until S4;
+    /// a sweep's send is refused while a top-up of it is open.
     fn house_authorization(
         &self,
         id: u64,
@@ -2006,7 +2043,7 @@ impl Ledgers {
             || WriterError::refused("a house operation's transaction pays only our own address");
         if kind == "cancel" {
             return if amount == "0" && Some(destination) == self.sender(w) {
-                Ok(())
+                Err(WriterError::refused(HOUSE_CANCEL_LATER))
             } else {
                 Err(ours())
             };
