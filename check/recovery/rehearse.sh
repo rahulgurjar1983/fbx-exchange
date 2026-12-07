@@ -2,11 +2,11 @@
 set -uo pipefail
 root="$(cd "$(dirname "$0")/../.." && pwd -P)"
 : "${FBX_RIG_DIR:?FBX_RIG_DIR must name an empty rig directory}"
-for tool in docker python3 openssl awk; do command -v "$tool" >/dev/null || { echo "$tool is required" >&2; exit 1; }; done
+for tool in docker python3 openssl awk cargo ssh-agent ssh-add; do command -v "$tool" >/dev/null || { echo "$tool is required" >&2; exit 1; }; done
 rc=0
 if [ "$#" -eq 0 ]; then
   set -- up seed grow checkpoint traffic restore
-  if [ "${FBX_RIG_CORRUPT_PREFIX:-0}" != 1 ]; then set -- "$@" audit fence; fi
+  if [ "${FBX_RIG_CORRUPT_PREFIX:-0}" != 1 ]; then set -- "$@" audit fence rails; fi
   set -- "$@" measure evidence
 fi
 for phase in "$@"; do

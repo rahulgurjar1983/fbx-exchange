@@ -26,6 +26,9 @@ import fbx_request
 import pilot_identity_local as pil
 import try_host
 
+sys.path.insert(0, str(HERE))
+import rails
+
 DEPLOY = ROOT / "deploy"
 RIG = Path(os.environ.get("FBX_RIG_DIR") or sys.exit("FBX_RIG_DIR must name an empty rig directory")).resolve()
 TAG = os.environ.get("FBX_RIG_NAME", "g14")
@@ -823,6 +826,11 @@ def balances_at(items, seq):
     return balances
 
 
+def data_volume(env, script):
+    r = compose(RESTORED, env, "run", "--rm", "--no-deps", "-T", "--entrypoint", "/bin/sh", "exchange", "-ec", script, check=False, timeout=300)
+    return r.returncode, r.stdout + r.stderr
+
+
 def restored_env():
     return stack_env(RIG / "restored" / "secrets", RIG / "operator" / "invites", "restored")
 
@@ -1086,8 +1094,18 @@ def phase_restore():
         stop_unless(not wrong, f"R8: accounts whose owner is not the one recorded before the disaster: {wrong}")
         return {"accounts": len(owners), "lost_owners": re.findall(r"^lost-owner (\S+) ", proof.stdout, re.M), "tail": proof.stdout.strip()[-300:]}
 
+    def volume():
+        rc, out = data_volume(env, rails.WRITE_PROBE)
+        rails.verify_writable(rc, out)
+        return {"probe": rails.WRITE_PROBE}
+
+    def marked():
+        rc, _ = data_volume(env, f"test -f /var/lib/fbx/{rails.MARKER_FILE}")
+        rails.verify_marker(rc, True)
+        return {"marker": rails.MARKER_FILE}
+
     restore_steps([("R1.fence", r1), ("R2.new_stack", r3), ("R3.unseal", r4), ("R4.restore_database", r5),
-                   ("R5.postgres", r6), ("R6.catch_up", r7)])
+                   ("R5.postgres", r6), ("R5.data_volume_writable", volume), ("R6.catch_up", r7), ("R6.recovery_marked", marked)])
     if CORRUPT_PREFIX:
         restore_steps([("plant.archive_prefix", lambda: plant_archive_prefix(env, state))])
     restore_steps([("R7.verify_checkpoint", r2), ("R8.keys_and_sessions", r7b), ("R8.prove", r8)])
@@ -1097,57 +1115,8 @@ def phase_restore():
         restore_serving(state, env)
 
 
-def restored_operator_env(env):
-    from page_e2e import custody_certificates
-
-    directory = RIG / "restored" / "operator"
-    directory.mkdir(mode=0o700)
-    spki = custody_certificates(directory)
-    os.mkfifo(directory / "audit", 0o600)
-    return {**env, "FBX_RIG_OPERATOR_DIR": str(directory), "FBX_RIG_OPERATOR_SPKI": spki["operator"]}
-
-
-def require_pending_resume_refusal(status, answer):
-    stop_unless(status == 409 and answer == {
-        "code": "refused",
-        "reason": "the rail stays paused until this exchange finishes checking the archive from the beginning",
-    }, f"R13: the restored writer did not refuse the early resume for a pending startup audit ({status} {answer})")
-
-
-def verify_writer_early_resume(env):
-    directory = Path(env["FBX_RIG_OPERATOR_DIR"])
-    port = published(RESTORED, env, "exchange", 9444, extra=(HERE / "operator.compose.yaml",))
-    tls = ssl.create_default_context(cafile=directory / "ca.pem")
-    tls.load_cert_chain(directory / "operator.pem", directory / "operator.key")
-    fixture = ROOT / "crates" / "fbx-journal" / "tests" / "record_lines_mainnet.json"
-    lines = json.loads(fixture.read_text())["journals"][0]["lines"]
-    records = [json.loads(item["line"]) for item in lines]
-    recovery = next(i for i, record in enumerate(records) if record["kind"] == "region_loss_recovery")
-    resume = next(record["body"] for record in records[recovery:] if record["kind"] == "rail_resumed")
-
-    def post(timeout):
-        client = http.client.HTTPSConnection("127.0.0.1", port, timeout=timeout, context=tls)
-        try:
-            client.request("POST", "/operator/v1/rail_resume", json.dumps(resume), {"Content-Type": "application/json"})
-            answer = client.getresponse()
-            return answer.status, json.loads(answer.read() or b"null")
-        finally:
-            client.close()
-
-    held = recovery_read("the restored archive audit hook", lambda _: os.open(directory / "audit", os.O_WRONLY | os.O_NONBLOCK))
-    try:
-        status, answer = recovery_read("the restored operator rail resume", post)
-        evidence = {"exchange": RESTORED, "rail": resume["rail"], "audit": "held before start", "status": status, "answer": answer}
-        (RIG / "evidence" / "R13-writer-early-resume.txt").write_text(json.dumps(evidence, indent=2) + "\n")
-        require_pending_resume_refusal(status, answer)
-        return evidence
-    finally:
-        os.close(held)
-
-
 def restore_serving(state, env):
     ctx = {"cut": state["database_cut"], "h_archive": state["h_archive"]}
-    env = restored_operator_env(env)
 
     def r9a():
         stack = ctx["stack"]
@@ -1161,13 +1130,13 @@ def restore_serving(state, env):
     def r9():
         startup_seconds = 2400
         starting = time.monotonic()
-        compose(RESTORED, env, "up", "-d", "--wait", "front", "mailpit",
-                extra=(HERE / "operator.compose.yaml",), timeout=startup_seconds)
+        compose(RESTORED, env, "up", "-d", "--wait", "front", "mailpit", timeout=startup_seconds)
         stack = ctx["stack"] = stack_handle(RESTORED, env, RIG / "operator" / "invites" / "invites")
         generation, _, _ = ctx["h_archive"].split(":")
         wait_for_recovery_ready(stack.base, generation, starting + startup_seconds)
         ready_seconds = round(time.monotonic() - starting, 1)
-        restore_steps([("R13.writer_early_resume_refused", lambda: verify_writer_early_resume(env))])
+        gone_rc, _ = data_volume(env, f"test -f /var/lib/fbx/{rails.MARKER_FILE}")
+        rails.verify_marker(gone_rc, False)
         raw = {}
         served = ctx["served"] = {}
         late = state["late"]
@@ -1322,22 +1291,6 @@ def restore_serving(state, env):
         raise
 
 
-def verify_rail_release(restored_head, full_walk_end):
-    generation, seq, _ = restored_head.split(":")
-    walked = full_walk_end.split(":") if full_walk_end else ()
-    stop_unless(len(walked) == 3 and walked[0] == generation and walked[1].isdigit()
-                and (full_walk_end == restored_head or int(walked[1]) > int(seq)),
-                "R13: both rails stay paused until R12 independently verifies the recovered head")
-
-
-def verify_early_rail_stop(restored_head):
-    try:
-        verify_rail_release(restored_head, None)
-    except StopLine as blocked:
-        return {"pause": str(blocked), "enforcement": "harness stop line"}
-    raise StopLine("R13: the harness permitted early rail release")
-
-
 def run_full_walk(env):
     name = f"{RESTORED}-r12"
     try:
@@ -1380,18 +1333,11 @@ def phase_audit():
     def full_walk():
         walk = run_full_walk(env)
         walked = verify_full_walk(walk.returncode, walk.stdout)
-        verify_rail_release(kept, walked)
         state["full_walk_end"] = walked
         save(state)
         return {"full_walk_end": walked, "restored_head": kept}
 
-    def rail_release():
-        verify_rail_release(kept, state.get("full_walk_end"))
-        return {"enforcement": "harness stop line", "rail_release_allowed": True}
-
-    restore_steps([("R13.early_resume_refused", lambda: verify_early_rail_stop(kept)),
-                   ("after.background_walk", background_walk), ("R12.full_walk", full_walk),
-                   ("R13.rail_release_gate", rail_release)])
+    restore_steps([("after.background_walk", background_walk), ("R12.full_walk", full_walk)])
 
 
 def plant_archive_prefix(env, state):
@@ -1413,7 +1359,6 @@ def plant_archive_prefix(env, state):
 
 
 def prove_corrupt_prefix_stops_rails(env, state):
-    kept = state["h_archive"]
 
     def background_refuses():
         compose(RESTORED, env, "up", "-d", "exchange", timeout=2400)
@@ -1439,8 +1384,7 @@ def prove_corrupt_prefix_stops_rails(env, state):
 
     restore_steps([("after.background_breach", background_refuses),
                    ("R12.planted_prefix_refused", independent_refuses),
-                   ("R13.restart_refused", restart_refuses),
-                   ("R13.rail_release_refused", lambda: verify_early_rail_stop(kept))])
+                   ("R13.restart_refused", restart_refuses)])
 
 
 def timestamped_logs(project, env, service):
@@ -1565,20 +1509,36 @@ def phase_evidence():
     say(f"evidence {RIG / 'evidence.tgz'} {(RIG / 'evidence.tgz').stat().st_size} bytes")
 
 
+def phase_rails():
+    try:
+        rails.drill(sys.modules[__name__])
+    finally:
+        kept = RIG / "rails" / "evidence"
+        if kept.exists():
+            shutil.copytree(kept, RIG / "evidence" / "rails", dirs_exist_ok=True)
+
+
 def phase_clean():
     env = stack_env(RIG / "old-host" / "secrets", RIG / "primary" / "invites")
     for project in (PRIMARY, RESTORED):
         subprocess.run(["docker", "compose", "-p", project, *files(), "down", "-v", "--remove-orphans"], env=env, capture_output=True, timeout=600)
     subprocess.run(["docker", "compose", "-p", S3, "-f", str(DEPLOY / "compose.yaml"), "-f", str(HERE / "s3.compose.yaml"), "down", "-v"],
                    env=env, capture_output=True, timeout=600)
-    subprocess.run(["docker", "network", "rm", NETWORK, BACKUP_NETWORK], capture_output=True)
+    drill = f"{TAG}m"
+    held = subprocess.run(["docker", "ps", "-aq", "--filter", f"label=com.docker.compose.project={drill}"], capture_output=True, text=True).stdout.split()
+    if held:
+        subprocess.run(["docker", "rm", "-f", *held], capture_output=True, timeout=600)
+    volumes = subprocess.run(["docker", "volume", "ls", "-q", "--filter", f"label=com.docker.compose.project={drill}"], capture_output=True, text=True).stdout.split()
+    if volumes:
+        subprocess.run(["docker", "volume", "rm", *volumes], capture_output=True, timeout=600)
+    subprocess.run(["docker", "network", "rm", NETWORK, BACKUP_NETWORK, f"{drill}_default"], capture_output=True)
     subprocess.run(["docker", "volume", "rm", OLD_DISK], capture_output=True)
 
 
 def main():
     phase = sys.argv[1] if len(sys.argv) > 1 else ""
     phases = {"up": phase_up, "seed": phase_seed, "grow": phase_grow, "checkpoint": phase_checkpoint, "traffic": phase_traffic_and_disaster, "restore": phase_restore,
-              "fence": phase_fence, "audit": phase_audit, "measure": phase_measure, "evidence": phase_evidence, "clean": phase_clean}
+              "fence": phase_fence, "rails": phase_rails, "audit": phase_audit, "measure": phase_measure, "evidence": phase_evidence, "clean": phase_clean}
     if phase not in phases:
         sys.exit(f"usage: rehearsal.py {'|'.join(phases)}")
     phases[phase]()
