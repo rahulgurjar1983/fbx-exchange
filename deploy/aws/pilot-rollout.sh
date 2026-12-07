@@ -194,6 +194,7 @@ host_state() {
   on_host sudo -n sh -s <<'HOST'
 for p in /opt/fbx/phase /opt/fbx/state; do if [ -e "$p" ]; then echo "$p=true"; else echo "$p=false"; fi; done
 if docker volume inspect fbx_postgres >/dev/null 2>&1; then echo fbx_postgres=true; else echo fbx_postgres=false; fi
+if docker volume inspect fbx_exchange-data >/dev/null 2>&1; then echo fbx_exchange-data=true; else echo fbx_exchange-data=false; fi
 HOST
 }
 w8() {
@@ -253,7 +254,7 @@ run() {
     bash "$here/host-key.sh" "$(tf output -raw exchange_public_ip)" "$instance" "$config/pilot-exchange-known_hosts" us-east-1 || { echo "FAIL W8: host-key.sh could not pin the exchange host's key" >&2; exit 1; }
     if ! has W8 host; then
       state="$(host_state)" || { echo "FAIL W8: could not read the host's state before the play" >&2; exit 1; }
-      note W8 host ",\"phase_marker\":$(sed -n 's|^/opt/fbx/phase=||p' <<<"$state"),\"state_dir\":$(sed -n 's|^/opt/fbx/state=||p' <<<"$state"),\"postgres_volume\":$(sed -n 's|^fbx_postgres=||p' <<<"$state")"
+      note W8 host ",\"phase_marker\":$(sed -n 's|^/opt/fbx/phase=||p' <<<"$state"),\"state_dir\":$(sed -n 's|^/opt/fbx/state=||p' <<<"$state"),\"postgres_volume\":$(sed -n 's|^fbx_postgres=||p' <<<"$state"),\"exchange_data_volume\":$(sed -n 's|^fbx_exchange-data=||p' <<<"$state")"
     fi
   fi
   note "$step" begin "$extra"
@@ -267,13 +268,13 @@ run() {
 
 r1() {
   if ! began W8; then pass "W8 never began; nothing to wipe"; return; fi
-  if [ "$(field W8 host state_dir)" != false ] || [ "$(field W8 host postgres_volume)" != false ]; then
+  if [ "$(field W8 host state_dir)" != false ] || [ "$(field W8 host postgres_volume)" != false ] || [ "$(field W8 host exchange_data_volume)" != false ]; then
     echo "R1: host state existed before rollout $id; not wiped; the owner decides" >&2
     exit 1
   fi
   on_host sudo -n /opt/fbx/deploy/pilot-wipe.sh
-  on_host 'sudo -n sh -c "! systemctl is-active --quiet fbx-pilot && ! docker volume inspect fbx_postgres >/dev/null 2>&1 && [ ! -e /opt/fbx/state ]"' \
-    || refuse "the host still runs fbx-pilot or holds fbx_postgres or /opt/fbx/state"
+  on_host 'sudo -n sh -c "! systemctl is-active --quiet fbx-pilot && ! docker volume inspect fbx_postgres >/dev/null 2>&1 && ! docker volume inspect fbx_exchange-data >/dev/null 2>&1 && [ ! -e /opt/fbx/state ]"' \
+    || refuse "the host still runs fbx-pilot or holds fbx_postgres, fbx_exchange-data or /opt/fbx/state"
   pass "the host is wiped"
 }
 r2() {
