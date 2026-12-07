@@ -19226,6 +19226,46 @@ async fn serving_after_the_pauses(clock: &Arc<ManualClock>, name: &str, router: 
 }
 
 #[tokio::test]
+async fn a_restored_exchange_closes_every_public_route_feedback_included_until_every_rail_is_paused()
+ {
+    let p = parts().await;
+    let (writer, _) = pilot_writer(&p, pilot_records().len()).await;
+    let rails: Vec<String> = writer.custody_rails().into_iter().map(|r| r.id).collect();
+    let (s, clock) = pilot_server(p, writer).await;
+    let dir = tempfile::tempdir().expect("a directory");
+    fbx_api::recovery::mark(dir.path()).expect("the marker");
+    let guard =
+        fbx_api::recovery::Guard::new(dir.path(), true, rails, true, s.app.service_handle())
+            .expect("a guard");
+    let public = guard.public(s.app.router());
+    for (method, path) in [
+        ("POST", "/v1/feedback"),
+        ("GET", "/v1/status"),
+        ("GET", "/v1/markets"),
+        ("GET", "/v1/balance"),
+        ("GET", "/v1/deposit-address"),
+        ("GET", "/v1/rails"),
+        ("GET", "/v1/deposits"),
+        ("POST", "/v1/withdrawals"),
+        ("GET", "/v1/withdrawals"),
+        ("DELETE", "/v1/withdrawals/1"),
+        ("GET", "/v1/orders/open"),
+        ("POST", "/v1/orders"),
+        ("DELETE", "/v1/orders"),
+        ("PATCH", "/v1/orders/1"),
+        ("DELETE", "/v1/orders/1"),
+        ("GET", "/v1/history"),
+    ] {
+        let (status, body) = guarded_call(&clock, &public, method, path).await;
+        assert_eq!(
+            (status, body["code"].as_str(), body["outcome"].as_str()),
+            (503, Some("recovering"), Some("not_applied")),
+            "public {method} {path} answers recovering while a rail runs: {body}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_restored_exchange_closes_every_call_on_every_internal_listener_but_the_pause_until_every_rail_is_paused()
  {
     let p = parts().await;
