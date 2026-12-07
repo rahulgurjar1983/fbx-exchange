@@ -698,6 +698,7 @@ impl Body {
                 ));
             }
         };
+        custody.check_deposit_day_form()?;
         Ok(Self::Launch {
             rule_version: w.rule_version,
             custody: Some(custody),
@@ -719,6 +720,7 @@ impl Body {
             &w.markets,
             w.faucet_assets.as_deref(),
         )?;
+        custody.check_deposit_day_form()?;
         if custody
             .rails()
             .iter()
