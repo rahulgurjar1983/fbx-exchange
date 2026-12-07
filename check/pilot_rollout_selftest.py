@@ -192,6 +192,7 @@ class Rig:
         budget.mkdir(parents=True)
         shutil.copy(ROOT / "crates" / "fbx-budget" / "src" / "lib.rs", budget / "lib.rs")
         shutil.copy(AWS / "terraform" / "pilot" / "stack.tf", self.repo / "terraform" / "pilot" / "stack.tf")
+        shutil.copy(AWS / "pilot-host-state.sh", self.repo / "pilot-host-state.sh")
         for name in ("pilot-tf.sh", "push-images.sh", "ses-smtp-key.sh", "pilot-iam-check.sh", "pilot-play.sh", "host-key.sh"):
             (self.repo / name).write_text(STUB)
         (self.bin / "aws").write_text(FAKE_AWS)
