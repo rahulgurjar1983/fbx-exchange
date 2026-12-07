@@ -238,7 +238,10 @@ impl Held {
         }
         for count in self.counts {
             if let Err(e) = self.ceilings.give_back(count).await {
-                eprintln!("open registration: a place of the day's {} was not given back: {e}", count.kind());
+                eprintln!(
+                    "open registration: a place of the day's {} was not given back: {e}",
+                    count.kind()
+                );
             }
         }
     }
@@ -296,7 +299,10 @@ impl State {
                 _ => Refusal::EmailsPaused,
             }),
             Err(e) => {
-                eprintln!("open registration: the day's count of {} was not read: {e}", count.kind());
+                eprintln!(
+                    "open registration: the day's count of {} was not read: {e}",
+                    count.kind()
+                );
                 Err(Refusal::Unavailable)
             }
         }

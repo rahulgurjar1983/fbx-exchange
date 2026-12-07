@@ -984,9 +984,7 @@ impl Inner {
         }
         let answer = self.public(method, &target, cookie, form).await;
         if let Some(held) = held {
-            let used = answer
-                .as_ref()
-                .is_ok_and(|a| a.status == StatusCode::OK);
+            let used = answer.as_ref().is_ok_and(|a| a.status == StatusCode::OK);
             tokio::spawn(held.settle(used));
         }
         Ok(into_response(answer?))
@@ -994,9 +992,10 @@ impl Inner {
 }
 
 fn open_refusal(why: sign_up::Refusal) -> Halt {
-    why.answer().map_or_else(unavailable, |(status, code, message)| {
-        halt(status, code, message)
-    })
+    why.answer()
+        .map_or_else(unavailable, |(status, code, message)| {
+            halt(status, code, message)
+        })
 }
 
 async fn proxy(State(inner): State<Arc<Inner>>, request: axum::extract::Request) -> Response {

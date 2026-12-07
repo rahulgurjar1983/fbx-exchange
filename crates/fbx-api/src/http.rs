@@ -29,8 +29,8 @@ use tokio_postgres::Client;
 use crate::clock::Clock;
 use crate::feed::Feed;
 use crate::keys::{Admission, KeyError, KeyState, Keys, Permissions, Scope};
-use crate::sign_up::Count;
 use crate::service::{BackupSource, Refusal, Service, ServiceConfig};
+use crate::sign_up::Count;
 use crate::signing::{self, Headers, SignError};
 use crate::unavailable::{State as Serving, Unavailable};
 
@@ -5728,7 +5728,11 @@ async fn opened_at(st: &AppState, account: AccountId) -> Result<Value, ApiError>
 }
 
 impl crate::sign_up::Ceilings for App {
-    fn take(&self, count: crate::sign_up::Count, ceiling: u32) -> crate::sign_up::Settled<'_, bool> {
+    fn take(
+        &self,
+        count: crate::sign_up::Count,
+        ceiling: u32,
+    ) -> crate::sign_up::Settled<'_, bool> {
         Box::pin(async move {
             self.state
                 .bounded(STORE, self.state.keys.take_daily(count, ceiling))
@@ -7152,7 +7156,11 @@ async fn feedback(
         }
         Err(e) => return st.error(e),
     }
-    let agent = crate::support::clean_agent(headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()));
+    let agent = crate::support::clean_agent(
+        headers
+            .get(header::USER_AGENT)
+            .and_then(|v| v.to_str().ok()),
+    );
     let stored = st
         .bounded(
             STORE,
