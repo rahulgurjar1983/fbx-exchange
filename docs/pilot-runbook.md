@@ -761,14 +761,22 @@ private halves. One kind of key serves both the journal's signed records and rec
    `fbx-operator identity --server https://localhost:9444 --ca ca.pem --cert op.pem --key op-key.pem --out journal.pin`
    (through the Session Manager forward); check its launch hash against the launch ceremony's
    record.
-5. To sign: `ssh-add ~/.ssh/fbx-operator-1`, then `fbx-operator sign request.json --pin journal.pin --public-key ~/.ssh/fbx-operator-1.pub`,
-   then `ssh-add -d ~/.ssh/fbx-operator-1`. Send the file to the other device for the second
-   signature where two are needed, then `fbx-operator submit request.json --pin journal.pin --server … --ca … --cert … --key …`.
+   Read the identity again after any restart of the exchange, and compare the new file with the
+   pin you keep: the launch hash must be the same, and the generation may be higher. Keep the new
+   file as the pin only when the launch hash matches.
+5. To sign: `ssh-add -c -t 600 ~/.ssh/fbx-operator-1` (the agent asks you before each use and
+   forgets the key after ten minutes). Run `fbx-operator show request.json` first, always, on a
+   file the other key holder sent you. Then run
+   `fbx-operator sign request.json --pin journal.pin --public-key ~/.ssh/fbx-operator-1.pub`.
+   It shows the words and the signing hash. Type the last 6 characters of the hash to confirm, or
+   pass them as `--yes-i-read-it <last6>` in a script. Then run `ssh-add -d ~/.ssh/fbx-operator-1`.
+   Send the file to the other device for the second signature where two are needed. Then run
+   `fbx-operator submit request.json --pin journal.pin --server … --ca … --cert … --key …`.
 6. To stop a rail at once with either key alone:
    `fbx-operator pause --rail BTC/bitcoin --pin journal.pin --public-key ~/.ssh/fbx-operator-1.pub --server … --ca … --cert … --key …`.
    Resuming needs both keys.
 7. A house address needs both keys and carries its index, which the tool sets: 0 on an Ethereum
-   rail, null on a Bitcoin rail. `fbx-operator draft house_address --pin journal.pin --set rail=ETH/ethereum --set asset=ETH --set address=0x… --out request.json`.
+   rail (Sepolia and anvil included), null on a Bitcoin rail. `fbx-operator draft house_address --pin journal.pin --set rail=ETH/ethereum --set asset=ETH --set address=0x… --out request.json`.
 8. A seat's deposit address needs both keys too, and its signature names the seat's account, so it
    binds the address to that seat only. The owner checks the address on the device's screen for
    its path first. `fbx-operator draft deposit_address --pin journal.pin --set account=<32 hex> --set rail=USDT/ethereum --set address=0x… --set index=<next index from 1> --out seat.json`
