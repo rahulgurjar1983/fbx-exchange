@@ -405,6 +405,7 @@ def drill(m):
         records, backup = d.users("rails-primary")
         d.dc("up", "-d", "--wait", "postgres", timeout=1800)
         d.dc("run", "--rm", "install", timeout=1800)
+        d.dc("run", "--rm", "kratos-migrate", timeout=1800)
         loaded = d.dc("exec", "-T", "postgres", "psql", "-q", "-U", "postgres", "-d", "journal", stdin=journal_sql(), check=False)
         need(loaded.returncode == 0, f"the mainnet journal did not load: {loaded.stderr[-800:]}")
         probe_rc, probe_out = d.exchange_sh(WRITE_PROBE)
