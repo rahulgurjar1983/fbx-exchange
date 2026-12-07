@@ -2462,8 +2462,8 @@ impl App {
                 "/v1/orders/{id}",
                 axum::routing::patch(modify).delete(cancel),
             )
-            .route("/v1/history", get(history))
-            .route("/v1/feedback", post(feedback));
+            .route("/v1/history", get(history));
+        let routes = routes.route("/v1/feedback", post(feedback));
         let routes = if self.state.config.faucet {
             routes.route("/v1/faucet", post(faucet))
         } else {
@@ -7132,14 +7132,6 @@ async fn faucet(
     }
 }
 
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct FeedbackBody {
-    message: String,
-    may_reply: bool,
-    view: String,
-}
-
 fn give_back_later(st: &Arc<AppState>, count: Count) {
     let state = Arc::clone(st);
     tokio::spawn(async move {
@@ -7199,30 +7191,35 @@ async fn feedback(
             ),
         ));
     }
-    let sent: FeedbackBody = match serde_json::from_slice(&body) {
-        Ok(sent) => sent,
-        Err(_unfit) => {
-            return st.error(feedback_refused(
-                "send a message, whether we may reply, and the page you were on",
-            ));
-        }
+    let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    let exact = ["message", "may_reply", "view"]
+        .iter()
+        .all(|name| v.get(name).is_some())
+        && v.as_object().is_some_and(|fields| fields.len() == 3);
+    let (true, Some(message), Some(may_reply), Some(view)) = (
+        exact,
+        v.get("message").and_then(Value::as_str),
+        v.get("may_reply").and_then(Value::as_bool),
+        v.get("view").and_then(Value::as_str),
+    ) else {
+        return st.error(feedback_refused(
+            "send a message, whether we may reply, and the page you were on",
+        ));
     };
-    let message = match crate::support::clean_message(&sent.message) {
+    let message = match crate::support::clean_message(message) {
         Ok(message) => message,
         Err(unfit) => return st.error(feedback_refused(unfit.words())),
     };
-    if !crate::support::view_ok(&sent.view) {
+    if !crate::support::view_ok(view) {
         return st.error(feedback_refused("the page you were on is not one we know"));
     }
     let identity = signed_in_identity(&st, &headers).await;
-    let held_back = |code: &'static str, words: &'static str| {
-        st.error(ApiError::new(StatusCode::TOO_MANY_REQUESTS, code, words))
-    };
     if !st.feedback.take(client, identity.as_deref()) {
-        return held_back(
+        return st.error(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
             "feedback_rate",
             "you have sent a lot of feedback; try again in an hour",
-        );
+        ));
     }
     let day = st.config.daily.feedback;
     let counted = identity.is_none();
@@ -7233,10 +7230,11 @@ async fn feedback(
         {
             Ok(true) => (),
             Ok(false) => {
-                return held_back(
+                return st.error(ApiError::new(
+                    StatusCode::TOO_MANY_REQUESTS,
                     "feedback_paused",
                     "feedback is paused for today; try again tomorrow",
-                );
+                ));
             }
             Err(e) => return st.error(e),
         }
@@ -7251,10 +7249,10 @@ async fn feedback(
             STORE,
             st.keys.add_feedback(&crate::support::NewFeedback {
                 identity: identity.as_deref(),
-                view: &sent.view,
+                view,
                 agent: &agent,
                 message,
-                may_reply: sent.may_reply,
+                may_reply,
             }),
         )
         .await;

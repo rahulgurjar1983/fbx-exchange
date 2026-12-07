@@ -576,7 +576,7 @@
       "post": {
         "operationId": "claimFaucet",
         "summary": "Claim the day's test money",
-        "description": "Credits the account with the faucet's test USDT and BTC, once a day, and opens the account first if needed. A second claim the same day is `faucet_used`. Only present when `faucet` is true in `GET /v1/markets`.",
+        "description": "Credits the account with the faucet's test USDT and BTC, once a day, and opens the account first if needed. A second claim the same day is `faucet_used`. The faucet also stops for a network that claims too often (`faucet_rate`) and for the whole exchange at its daily limit (`faucet_paused`). Only present when `faucet` is true in `GET /v1/markets`.",
         "tags": [
           "Account"
         ],
@@ -611,6 +611,59 @@
           },
           "403": {
             "$ref": "#/components/responses/Forbidden"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/v1/feedback": {
+      "post": {
+        "operationId": "sendFeedback",
+        "summary": "Send feedback",
+        "description": "Tells the operator what worked and what did not. Needs no key and no sign-in: send `Content-Type: application/json` and the body below. If the browser also sends a signed-in session's cookie, the feedback carries that account, and `may_reply` says whether the operator may reply to its email; otherwise it is stored without one. The message is plain text of up to 2,000 characters with no `<`, `>` or control characters. Feedback is limited per account and per network in an hour, and for signed-out senders in a day; the faucet has no part in it.",
+        "tags": [
+          "Account"
+        ],
+        "x-scope": "none",
+        "security": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FeedbackRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Stored.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FeedbackReceived"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "415": {
+            "description": "The body is not `application/json`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           },
           "429": {
             "$ref": "#/components/responses/TooManyRequests"
@@ -1581,7 +1634,12 @@
               "expect_account",
               "faucet_closed",
               "faucet_empty",
+              "faucet_paused",
+              "faucet_rate",
               "faucet_used",
+              "feedback",
+              "feedback_paused",
+              "feedback_rate",
               "framing",
               "frozen",
               "funds",
@@ -2679,6 +2737,42 @@
         "required": [
           "done"
         ]
+      },
+      "FeedbackRequest": {
+        "type": "object",
+        "properties": {
+          "message": {
+            "type": "string",
+            "description": "What you want to say, up to 2,000 characters, with no `<`, `>` or control characters."
+          },
+          "may_reply": {
+            "type": "boolean",
+            "description": "Whether the operator may reply to the email of the signed-in account; ignored when you are not signed in."
+          },
+          "view": {
+            "type": "string",
+            "description": "The page you were on: lower-case letters and hyphens, at most 20, such as `account` or `sign-in`."
+          }
+        },
+        "required": [
+          "message",
+          "may_reply",
+          "view"
+        ],
+        "additionalProperties": false,
+        "description": "A feedback message."
+      },
+      "FeedbackReceived": {
+        "type": "object",
+        "properties": {
+          "received": {
+            "type": "boolean",
+            "description": "Always true."
+          }
+        },
+        "required": [
+          "received"
+        ]
       }
     }
   },
@@ -2805,11 +2899,42 @@
       ],
       "meaning": "The exchange's faucet account cannot cover the credit right now. Nothing was credited."
     },
+    "faucet_paused": {
+      "status": [
+        429
+      ],
+      "meaning": "The faucet has paid its limit for the whole exchange today. Try again tomorrow (UTC)."
+    },
+    "faucet_rate": {
+      "status": [
+        429
+      ],
+      "meaning": "Too many faucet claims from your network in a day. Try again tomorrow."
+    },
     "faucet_used": {
       "status": [
         409
       ],
       "meaning": "This account already claimed the faucet today."
+    },
+    "feedback": {
+      "status": [
+        400,
+        415
+      ],
+      "meaning": "400: the feedback is empty, over 2,000 characters, holds `<`, `>` or control characters, or the body or page view is not the one described. 415: the body is not JSON."
+    },
+    "feedback_paused": {
+      "status": [
+        429
+      ],
+      "meaning": "Signed-out feedback is paused for today. Try again tomorrow (UTC), or sign in."
+    },
+    "feedback_rate": {
+      "status": [
+        429
+      ],
+      "meaning": "You have sent a lot of feedback in the last hour. Try again later."
     },
     "framing": {
       "status": [

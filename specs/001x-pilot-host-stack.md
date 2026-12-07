@@ -296,8 +296,9 @@ gives 403 until the TOTP step makes it `aal2`.
   `pilot-reset-identity.sh password <address>` sets a one-time random password with
   `PUT /admin/identities/<id>`. Pinned: 200; `password` and `totp` both kept; the old password gives
   400; the new one gives `aal1`, `whoami` 403, then the kept TOTP device gives `aal2`; the identity
-  id is unchanged. The operator tells the tester the one-time password by phone, and the tester
-  signs in with it and keeps using it: the page has no settings screen and cannot change a
+  id is unchanged. There is no agreed way yet to give the tester the one-time password, so the page tells a
+  tester who lost a password that the account cannot be recovered yet and to use Send feedback; a
+  tester who is given one signs in with it and keeps using it: the page has no settings screen and cannot change a
   password (spec 1h has none; a page password change is not planned yet). The Sign up note says
   so. A tester who lost both runs both resets. Check L.3.
 - **Reset: the old account is abandoned.** Only at the tester's request for a fresh account,

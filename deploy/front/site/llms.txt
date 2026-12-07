@@ -24,7 +24,7 @@ Also: send each order with your own `client_id`; if an answer is lost, send the 
 
 ### Feedback
 
-Reply to your invitation email with what worked, what did not, and any request or answer that surprised you.
+Use Send feedback in the page's Account view, or `POST /v1/feedback`, to say what worked, what did not, and any request or answer that surprised you.
 
 ### Not available
 
