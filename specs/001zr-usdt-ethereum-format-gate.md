@@ -588,10 +588,13 @@ five conditions; each is built as follows, tests first.
   `amount`, `completions` and `network_fee`), with no new record kind and no format change. S3
   books a completion's fee as the prepared bound, which is at least the gas used, so until S4 the
   sum can be lower than the ETH the seat holds by the difference between bound and use; S4 books
-  the gas used and a failed execution's gas, and nets both. The independent checker
-  (`check/journal_lines.py`) still states check 2 per sweep, which is the weaker form: a journal
-  the writer books always passes it. The checker takes the per-source form in S4, with the gas
-  that makes it exact. The minimum-sweep alternative is not built: the cap is computable, and a
+  the gas used and a failed execution's gas, and nets both. The writer enforces both
+  caps: the per-source outstanding sum above and, as check 2 states it, a top-up's `amount` plus
+  every other top-up of the same sweep that is open or has a live completion at most the cap.
+  The per-source rule is the stricter writer rule: the independent checker
+  (`check/journal_lines.py`) still states only the per-sweep form, so the writer accepts a subset
+  of what the checker accepts and a journal the writer books always passes it. The checker
+  takes the per-source form in S4, with the gas that makes it exact. The minimum-sweep alternative is not built: the cap is computable, and a
   minimum would leave a seat's last dust unsweepable.
 - **A house operation's cancel is refused until S4.** Section 9's S3 row names
   `a_sweep_cancel_self_sends_from_its_source`, so the plan does call for the cancel's terms in S3;
@@ -601,8 +604,10 @@ five conditions; each is built as follows, tests first.
   source's sweepable amount for good. The reading that cannot strand funds: the writer checks a
   cancel's terms as before (a cancel to anywhere but the operation's sender is refused as paying
   an address that is not ours) and then refuses a cancel that meets them, naming
-  `a house operation's cancel waits for plan 1zr's slice S4`. A stuck sweep or top-up still ends
-  by a `bump` and its completion. The two plants that reach a cancel's preparation (a cancel
+  `a house operation's cancel waits for plan 1zr's slice S4`. A stuck sweep or top-up that is
+  never mined can still end by a `bump` and its completion. One that is mined but reverts
+  cannot end in S3, since an execution failure is refused until S4 (`refuse_house_until_s4`); it
+  stays open. That is acceptable only because no pilot-rules journal can launch before S6. The two plants that reach a cancel's preparation (a cancel
   signed by the wrong key, a cancel transaction paying the house) cannot run until the cancel is
   taken; they return in S4 with the resolution that closes it.
 - **S5 must not merge before S4.** S5 lets a snapshot hold a house operation (section 5). That is

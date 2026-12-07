@@ -1773,7 +1773,8 @@ impl Ledgers {
     /// section 9, S3 review conditions) and returns the top-up and where it pays: an open sweep's
     /// source, within its seat address's cap. A seat address's outstanding gas is every top-up of
     /// any sweep from it that is open or has a live completion, less the network fees its live
-    /// completed sweeps paid.
+    /// completed sweeps paid. The top-ups of the one sweep also stay within the cap, which is the
+    /// form the line checker states, so every journal the writer books passes the checker.
     fn top_up_terms(
         &self,
         rail: &str,
@@ -1809,7 +1810,15 @@ impl Ledgers {
             .filter(|o| of_source(&o.operation))
             .fold(0_u128, |sum, o| sum.saturating_add(o.live_fees()));
         let outstanding = topped.saturating_sub(spent);
-        if !served || amount.saturating_add(outstanding) > TOP_UP_CAP {
+        let of_sweep = self
+            .withdrawals
+            .values()
+            .filter(|o| o.operation == Operation::TopUp { sweep })
+            .fold(0_u128, |sum, o| sum.saturating_add(o.live_amount()));
+        if !served
+            || amount.saturating_add(outstanding) > TOP_UP_CAP
+            || amount.saturating_add(of_sweep) > TOP_UP_CAP
+        {
             return Err(WriterError::refused(
                 "a top-up pays a seat address of its network within the cap",
             ));
