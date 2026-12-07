@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import socket
 import sys
 import tempfile
@@ -257,6 +258,25 @@ for name in order:
             print(f"FAIL rails driver: after a planted {name} these still ran: {after}")
         else:
             print(f"PASS rails driver: a planted {name} stops the drill and nothing after it runs")
+
+refusal_lines = {
+    "A": "fbx-exchange: the writer: storage: service error: unhandled error (InvalidAccessKeyId): Your account is disabled",
+    "B": "fbx-exchange: the writer: does not continue the journal: the bucket holds segment g/00000000000000159461 after g/00000000000000159434, this database's last defined segment: the database is behind the archive",
+    "C": "fbx-exchange: the writer: does not continue the journal: this journal has archived nothing, but the bucket holds segments",
+}
+other_form = "fbx-exchange: the writer: integrity breach: the object at g/00000000000000158415 is not its defined segment"
+benign = "exchange-1  | listening FBX_LISTEN 127.0.0.1:8080"
+for mode, line in refusal_lines.items():
+    if not re.search(r.FENCE_REFUSALS[mode], line) or re.search(r.FENCE_REFUSALS[mode], benign):
+        failures += 1
+        print(f"FAIL fence: mode {mode}'s refusal pattern does not match its refusal line or matches a line that refuses nothing")
+    else:
+        print(f"PASS fence: mode {mode}'s refusal pattern matches its refusal and not a listening line")
+if not re.search(r.FENCE_REFUSALS["B"], other_form) or re.search(r.FENCE_REFUSALS["A"], other_form) or re.search(r.FENCE_REFUSALS["C"], other_form):
+    failures += 1
+    print("FAIL fence: mode B does not take the old database's own segment-mismatch refusal, or another mode takes it")
+else:
+    print("PASS fence: mode B takes the old database's segment-mismatch refusal as well as the behind-the-archive one")
 
 if failures:
     sys.exit(f"{failures} failed")
