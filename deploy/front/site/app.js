@@ -820,7 +820,7 @@
     forgetView();
     screen("Sign up",
       el("aside", { role: "note", "aria-label": "Before you sign up" },
-        el("p", {}, TEST_MONEY_LINE, el("a", { href: TERMS_PATH, text: TERMS_LINK })),
+        el("p", { class: "line" }, TEST_MONEY_LINE, el("a", { class: "touch", href: TERMS_PATH, text: TERMS_LINK })),
         el("p", { text: "Your sign-in details are kept apart from the trading records and cannot be rebuilt from them." }),
         el("p", { text: "If you lose your password, the operator sets a new one and tells you by phone, and you keep your account; once signed in, you can change your password on this page." }),
         el("p", { text: "If you lose your authenticator after your account opens, you can only get a new account." }),
@@ -919,7 +919,7 @@
       el("p", { class: "foot" },
         el("button", { type: "button", class: "linkbutton", text: "Send feedback", on: { click: () => showFeedback("sign-in") } }),
         " ",
-        el("a", { href: TERMS_PATH, text: "About this test" })));
+        el("a", { class: "touch", href: TERMS_PATH, text: "About this test" })));
   }
 
   function groups(n) {
@@ -1299,7 +1299,7 @@
         head("c-feedback", ["Feedback"]),
         el("p", { text: "Tell us what worked and what did not." }),
         el("p", {}, el("button", { type: "button", text: "Send feedback", on: { click: () => once(async () => showFeedback("account")) } }), " ",
-          el("a", { href: TERMS_PATH, text: "About this test" }))),
+          el("a", { class: "touch", href: TERMS_PATH, text: "About this test" }))),
       card("c-security", "account",
         head("c-security", ["Security"]),
         el("p", {}, el("button", { type: "button", text: "Change password", on: { click: () => once(async () => showChangePassword()) } })),
