@@ -1409,3 +1409,7 @@ main.plain {
 main.plain ul {
   padding-left: var(--space-5);
 }
+
+main a {
+  color: var(--color-text);
+}

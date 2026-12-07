@@ -931,6 +931,7 @@
     stop();
     say("");
     const counted = () => {
+      showAlert([]);
       document.getElementById("feedback-count").textContent = `${value("feedback").length} of ${groups(FEEDBACK_MAX)} characters`;
     };
     screen("Send feedback",
