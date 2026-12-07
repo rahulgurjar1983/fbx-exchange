@@ -67,6 +67,9 @@ signed message is built by the same code the writer verifies with) and `reqwest`
 version the workspace already uses). It is not a subcommand of `fbx-exchange`: the operator's
 machine needs no server code and no server setting, and the binary holds nothing secret.
 
+- The HTTPS client trusts **only** the CA in the pin file's `--ca`, not the system store or any
+  built-in root (reqwest 0.13's `tls_certs_only`; its `add_root_certificate` merges with the
+  platform verifier's roots).
 - `fbx-operator identity --server URL --ca F --cert F --key F > journal.pin` reads
   `GET /operator/v1/identity` over the operator listener's mutual TLS (spec 1p: through the
   Session Manager forward) and writes the pin: launch hash, generation, network kind, operator
@@ -83,10 +86,31 @@ machine needs no server code and no server setting, and the binary holds nothing
   needs both operators' signatures; it has 1."
 - `fbx-operator sign request.json --pin journal.pin --public-key op1.pub` refuses a request whose
   launch hash, generation or network differs from the operator's own pin, or a rail that is not a
-  mainnet rail, before it asks for a signature; then it asks the operator's **ssh-agent**
-  (`SSH_AUTH_SOCK`) to sign the exact message and adds the signature. A second operator runs
-  the same command on their own machine on the file the first one sends; signatures are kept by
-  operator key, rising.
+  pilot-rules rail, before it asks for a signature. It then prints the plain words and the
+  **signing hash** (the SHA-256 of the exact bytes the key will sign) and asks the operator to
+  type the hash's last 6 characters; `--yes-i-read-it LAST6` gives them for a script. No
+  confirmation, or a wrong one, means no request to the agent and no change to the file. Only then
+  it asks the operator's **ssh-agent** (`SSH_AUTH_SOCK`) to sign the exact message. The tool
+  checks the agent's answer against the public key and the exact bytes before it adds the
+  signature or writes the file; a signature that does not verify (a wrong key loaded under the
+  name, a foreign or damaged answer) is refused in plain words. A second operator runs the same
+  command on their own machine on the file the first one sends (after `show`); signatures are
+  kept by operator key, rising.
+- **Rail sets.** A pilot-rules journal is a mainnet journal or a rehearsal journal (plan 1zr
+  section 3), and its pin says `mainnet: true` either way. The tool takes the rails of every
+  such set: `BTC/bitcoin`, `ETH/ethereum`, `USDT/ethereum`; `BTC/bitcoin-testnet4`,
+  `ETH/ethereum-sepolia`, `USDT/ethereum-sepolia`; and the CI set `BTC/bitcoin-regtest`,
+  `ETH/ethereum-anvil`, `USDT/ethereum-anvil`. A `house_address` index is 0 on every
+  Ethereum-family rail (network `ethereum` or `ethereum-<name>`) and null on every Bitcoin-family
+  rail. The journal itself still refuses a rail its launch does not name. Today the writer refuses
+  to start a rehearsal journal (`ledgers.rs`, "waits for plan 1zr's later slices", snapshot S5), so
+  the tool's tests for those rails run against the journal crate's rehearsal vectors, not a
+  writer.
+- **Text the operator reads.** A request's text fields (evidence above all) may hold no control
+  character, no Unicode format character (bidirectional controls U+202A-202E, U+2066-2069,
+  U+200E/F, U+061C, zero-width characters, the byte order mark) and no line or paragraph
+  separator: `draft` and every read of a request file refuse them, so the plain words cannot be
+  made to read differently from the bytes signed.
 - `fbx-operator submit request.json --server … --pin journal.pin` checks the signature count the
   kind needs and verifies every signature against the pin's keys first, then posts. A
   `deposit_address` is verified the same way (the signed bytes with its account) but is never
@@ -137,8 +161,11 @@ Not done by agents; no key is created by this change.
 2. He sends only the two `.pub` lines. `fbx-operator key fbx-operator-1.pub` prints each as the 64
    hex characters the launch terms name; the same `.pub` lines go into
    `deploy/recovery/allowed_signers` for recovery approvals.
-3. To sign: `ssh-add ~/.ssh/fbx-operator-1` (the agent asks the passphrase), sign, then
-   `ssh-add -d ~/.ssh/fbx-operator-1`.
+3. To sign: `ssh-add -c -t 600 ~/.ssh/fbx-operator-1` (the agent asks the passphrase, asks again
+   for each use and forgets the key after 10 minutes), sign, then `ssh-add -d
+   ~/.ssh/fbx-operator-1`. After any exchange restart, read the journal identity again and
+   compare it with the pin; run `show` on every request file from the other key holder before
+   `sign`.
 4. A lost key cannot be replaced in a running journal: the launch names both keys, so a new
    journal is needed (1m s.6). That is why each has an offline copy.
 5. The operator listener's TLS client leaf (spec 1p) is a separate credential on the same
@@ -175,9 +202,30 @@ journal, whose operator keys are loaded into a real agent from the vector secret
    Ethereum rail, and any index on a house address; `submit` of a seat address names the missing
    route and reaches no server; the plain words show the seat's account and the index.
 
+9. (review 2, 2026-12-07) `draft`, `sign` and `verify` take every rail of the three sets, the
+   tool reproduces the rehearsal vectors' signed records byte for byte (house index 0 on
+   `ETH/ethereum-sepolia`, null on `BTC/bitcoin-testnet4`), and a rail of no set is refused;
+10. the command line's `sign` shows the plain words and the signing hash and signs only after the
+    last 6 characters (typed, or `--yes-i-read-it`); none, a wrong one or an empty input leaves the
+    file as it was and asks no agent;
+11. a stand-in agent that answers with a signature of another key or of other bytes is refused,
+    and the file is not written;
+12. a listener whose certificate chains to a CA other than the pinned one is refused even when
+    that CA is the system store (the child process runs with `SSL_CERT_FILE` naming it), and the
+    same listener pinned to its own CA is read;
+13. control, bidirectional and other format characters in any text field are refused by `draft`
+    and by every read of a request file, `show` included;
+14. a journal with a generation change (a `region_loss_recovery` record) and tool-signed pilot
+    records right after it is taken by the writer, by a replay from the launch and by a restore
+    from a snapshot taken after the recovery plus its tail, all three answering the same. Every
+    generation opens with a marker record (`launch`, `format_upgrade` or the recovery record, made
+    only by their constructors in `chain.rs`), so the writer's head generation and the replay's
+    record generation are the same number; the test pins that.
+
 Wrong builds: the route skips the signature count; `sign` skips the pin check; dry-run posts; the
 seat's message leaves out the account; `draft` takes the house index from the operator; `submit`
-posts a seat address.
+posts a seat address; `sign` skips the confirmation; the agent's signature is not verified
+locally; the client trusts the built-in roots; the house index is null on a Sepolia rail.
 
 ## Not built until plan 1zr S6
 
@@ -207,3 +255,16 @@ Codex review 1 (2026-12-04, `design-review-2026-11-18/g4-codex1.txt`): no P1. Th
   not added: a hardware card's PIN prompt has no fixed length, the agent is the operator's own
   process on his own device, a stuck one shows as a command that waits (Ctrl-C ends it), and
   either key alone can pause from the other device.
+
+Independent review 2 (2026-12-07): no blocker; seven conditions, all done in this plan: rehearsal
+rails and the Ethereum-family house index, a typed confirmation before `sign` asks the agent,
+local verification of the agent's signature, a client that trusts only the pinned CA, refusal of
+control and format characters, the generation test (item 14: no divergence; the test passes
+before and after, it records the agreement), and the runbook lines (`ssh-add -c -t 600`, re-read
+the identity after a restart, `show` before `sign`).
+
+Build or buy for the character check (searched 2026-12-07): `alint-rules`' `no_bidi_controls` is
+internal to a linter, `rtl-flip-detect` and `unicop` cover the nine bidirectional controls or a
+source-code scan, none the format category or a line separator; the standard library has
+`char::is_control` only. The check is a `matches!` over the Unicode format ranges (UAX #9, UTS
+#39), about twenty lines, with its tests.
