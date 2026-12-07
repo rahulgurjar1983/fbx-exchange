@@ -31,7 +31,21 @@ STATUS = {
     "SERVICE_UNAVAILABLE": 503,
 }
 SCOPES = {"none", "read", "trade", "withdraw", "session"}
+SECURITY = {
+    "none": [],
+    "read": [{"signature": []}, {"session": []}],
+    "trade": [{"signature": []}, {"session": []}],
+    "withdraw": [{"signature": []}, {"session": []}],
+    "session": [{"session": []}],
+}
 SIGNED_HEADERS = ["FBX-Key", "FBX-Generation", "FBX-Timestamp", "FBX-Nonce", "FBX-Signature"]
+
+
+HANDLERS = {}
+
+
+def handler_of(http, path, method):
+    return HANDLERS[(path, method)]
 
 
 class Broken(Exception):
@@ -106,9 +120,85 @@ def routes(http):
         path, chain = head.groups()
         for verb, handler in re.findall(r"\b(get|post|put|patch|delete|head|options)\(\s*(?:\w+::)*(\w+)\s*\)", chain):
             found.setdefault(path, {})[verb] = scope_of(http, handler)
+            HANDLERS[(path, verb)] = handler
     if not found:
         raise Broken("the router lists no route")
     return found
+
+
+def free_calls(http):
+    defs = set(re.findall(r"\n(?:async )?fn (\w+)", http))
+
+    def body(name):
+        m = re.search(rf"\n(?:async )?fn {name}\b", http)
+        return http[m.start():http.find("\n}\n", m.end())]
+
+    def closure(handler):
+        seen, todo, text = {handler}, [handler], ""
+        while todo:
+            text += body(todo.pop())
+            for n in re.findall(r"(?<![.\w:])(\w+)\(", text):
+                if n in defs and n not in seen:
+                    seen.add(n)
+                    todo.append(n)
+        return text
+
+    return closure
+
+
+def request_fields(http, handler):
+    text = free_calls(http)(handler)
+    receiver = r"(?<![\w.])(?:v|q|query|fields|form)"
+    refused = set(re.findall(r'(?<![!\w.])fields\.contains_key\("(\w+)"\)\s*\{\s*return Err', text))
+    refused |= set(re.findall(r'get\("(\w+)"\)\.is_some\(\) \{', text))
+    read = set(re.findall(r'\b(?:word|number)\(&?\w+, "(\w+)"\)', text))
+    read |= set(re.findall(receiver + r'\s*\.get\("(\w+)"\)', text))
+    read |= set(re.findall(receiver + r'\["(\w+)"\]', text))
+    read |= set(re.findall(r'contains_key\("(\w+)"\)', text))
+    read |= set(re.findall(r'query_number\(&?\w+, "(\w+)"\)', text))
+    must = set(re.findall(r'\b(?:word|number)\(&?\w+, "(\w+)"\)', text))
+    must |= set(re.findall(r'!\w+\.contains_key\("(\w+)"\)', text))
+    must |= set(re.findall(r'query_number\(&?\w+, "(\w+)"\)\?\s*\.ok_or', text))
+    for name in read:
+        if re.search(receiver + rf'\s*\.get\("{name}"\)(?:(?!;).){{0,250}}?ok_or', text, re.S):
+            must.add(name)
+    for group in re.findall(r'\[((?:"\w+",?\s*)+)\]\s*\.iter\(\)\s*\.all\(', text):
+        must |= set(re.findall(r'"(\w+)"', group))
+    for pair in re.findall(r'let \(Some\(\w+\), Some\(\w+\)\) = \(((?:\w+\.get\("\w+"\),?\s*)+)\)', text):
+        must |= set(re.findall(r'"(\w+)"', pair))
+    return read - refused, must - refused
+
+
+def schema_fields(desc, schema):
+    schema = desc["components"]["schemas"][schema["$ref"].rsplit("/", 1)[1]] if "$ref" in schema else schema
+    if "oneOf" in schema:
+        parts = [schema_fields(desc, part) for part in schema["oneOf"]]
+        return set().union(*(p[0] for p in parts)), set().union(*(p[1] for p in parts))
+    return set(schema.get("properties", {})), set(schema.get("required", []))
+
+
+def problems_of_fields(t, desc, router):
+    http = t["http"].split("#[cfg(test)]\nmod tests", 1)[0]
+    problems = []
+    for path, methods in router.items():
+        for method in methods:
+            handler = handler_of(http, path, method)
+            op = desc["paths"].get(path, {}).get(method)
+            if op is None:
+                continue
+            read, must = request_fields(http, handler)
+            where = f"{method.upper()} {path}"
+            if method == "get":
+                got = {p["name"] for p in op.get("parameters", []) if p["in"] == "query"}
+                need = {p["name"] for p in op.get("parameters", []) if p["in"] == "query" and p.get("required")}
+            else:
+                schema = op.get("requestBody", {}).get("content", {}).get("application/json", {}).get("schema")
+                got, need = schema_fields(desc, schema) if schema else (set(), set())
+            if got != read:
+                problems.append(f"{where}: the code reads {sorted(read)} and openapi.json describes {sorted(got)}")
+            elif need != must:
+                problems.append(f"{where}: the code demands {sorted(must)} and openapi.json requires {sorted(need)}")
+    return problems
 
 
 def code_arms(text, start, arm):
@@ -132,10 +222,17 @@ def refusals(t):
         if status not in STATUS:
             raise Broken(f"http.rs answers {code} with StatusCode::{status}, which this check has no number for")
         add(code, STATUS[status])
+    for status, code in re.findall(r'(?:ApiError|Self)::new\(\s*([^,]+?),\s*"([a-z][a-z_0-9]*)"', http):
+        if not status.startswith("StatusCode::"):
+            raise Broken(f"http.rs answers {code} with the status {status!r}, which this check cannot read: name a StatusCode")
+    for code in re.findall(r'\{"code":\s*"([a-z][a-z_0-9]*)"', http):
+        if code not in found:
+            raise Broken(f"http.rs sends the code {code} in a json! body with a status this check cannot read, and no other path answers it")
     for code in re.findall(r'withdrawal_error\("([a-z_]+)"\)', http):
         add(code, 400)
-    if "if e == SignError::Target" not in http or "StatusCode::BAD_REQUEST" not in http:
-        raise Broken("http.rs no longer answers a SignError as 400 for Target and 401 for the rest")
+    branch = r"impl From<SignError> for ApiError \{.*?let status = if e == SignError::Target \{\s*StatusCode::BAD_REQUEST\s*\} else \{\s*StatusCode::UNAUTHORIZED\s*\};"
+    if not re.search(branch, http, re.S):
+        raise Broken("http.rs no longer answers a SignError as 400 for Target and 401 for the rest, in the form this check reads")
     for code in (c for _, c in code_arms(t["signing"], r"pub const fn code\(self\) -> &'static str \{\s*match self \{(.*?)\n        \}",
                                          r'Self::(\w+) => "([a-z_]+)"')):
         add(code, 400 if code == "target" else 401)
@@ -199,8 +296,11 @@ def problems_of_description(desc):
                 problems.append(f"{where} lists no success answer")
             if op.get("x-scope") not in SCOPES:
                 problems.append(f"{where} has x-scope {op.get('x-scope')!r}, not one of {sorted(SCOPES)}")
+            want = SECURITY.get(op.get("x-scope"))
             if not isinstance(op.get("security"), list):
                 problems.append(f"{where} has no security list")
+            elif want is not None and op["security"] != want:
+                problems.append(f"{where} has x-scope {op.get('x-scope')!r} and security {op['security']}, which should be {want}")
             else:
                 for requirement in op["security"]:
                     for name in requirement:
@@ -263,6 +363,10 @@ def problems_of_numbers(t, desc):
         raise Broken("main.rs or fbx-budget no longer states the rate defaults, the signing window or the history page size in the form this check reads")
     seconds = int(window.group(1).replace("_", "")) // 1000
     words = desc.get("info", {}).get("description", "")
+    if "/auth/" not in words:
+        problems.append("info.description does not say that the /auth/ proxy is out of scope")
+    if "/auth/" not in t["docs"]:
+        problems.append("docs/index.html does not say that the /auth/ proxy is out of scope")
     for need in (f"{rate.group(1)} requests a second for each account", f"{peer.group(1)} requests a second from each address",
                  f"{seconds} seconds"):
         if need not in words:
@@ -422,6 +526,7 @@ def problems_of_llms(t, desc):
 def check(t):
     desc = json.loads(t["openapi"])
     problems, router, code = compare(t, desc)
+    problems += problems_of_fields(t, desc, router)
     problems += problems_of_numbers(t, desc)
     problems += problems_of_tables(t, desc)
     problems += problems_of_docs(t, desc, router, code)
@@ -451,7 +556,7 @@ def main():
             print(f"FAIL: {p}")
         return 1
     operations = sum(len(m) for m in router.values())
-    print(f"PASS: openapi.json describes the {len(router)} paths and {operations} operations of the router, each with the scope its handler takes")
+    print(f"PASS: openapi.json describes the {len(router)} paths and {operations} operations of the router, each with the scope and security its handler takes and the request fields its parser reads")
     print(f"PASS: openapi.json describes the {len(code)} refusal codes the code can answer, each with its status, and no other")
     print("PASS: docs/index.html shows every route and code, and each signed example request carries the signature the scheme gives")
     print("PASS: llms.txt follows llmstxt.org, links the description and the docs, and rules out real money")
