@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 
 use crate::http::MonoClock;
 use crate::sign_in::{self, Login, Refusal, Tables, Ticket};
+use crate::sign_up::{self, Held, Open};
 use crate::unavailable::Unavailable;
 
 const FLOWS: [&str; 3] = ["registration", "login", "verification"];
@@ -146,6 +147,7 @@ struct Inner {
     holdings: Arc<dyn Holdings>,
     tables: Tables,
     invites: Option<PathBuf>,
+    open: Option<sign_up::State>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -226,6 +228,7 @@ impl Proxy {
                 holdings,
                 tables: Tables::new(limits, secret, clock),
                 invites: None,
+                open: None,
             }),
         }
     }
@@ -240,6 +243,26 @@ impl Proxy {
         let inner = Arc::get_mut(&mut self.inner)
             .ok_or_else(|| ProxyError("the proxy is already shared".to_owned()))?;
         inner.invites = Some(path);
+        Ok(self)
+    }
+
+    /// Opens registration to any address, under the limits of [`crate::sign_up`].
+    ///
+    /// # Errors
+    ///
+    /// Fails if the proxy already checks an invite list, which is the other mode, or is already
+    /// shared.
+    pub fn with_open_registration(mut self, open: Open) -> Result<Self, ProxyError> {
+        let inner = Arc::get_mut(&mut self.inner)
+            .ok_or_else(|| ProxyError("the proxy is already shared".to_owned()))?;
+        if inner.invites.is_some() {
+            return Err(ProxyError(
+                "open registration and an invite list are two modes, not both".to_owned(),
+            ));
+        }
+        let holdings = Arc::clone(&inner.holdings);
+        let clock = MonoClock(Arc::new(move || holdings.monotonic()));
+        inner.open = Some(sign_up::State::new(open, &clock));
         Ok(self)
     }
 
@@ -830,6 +853,37 @@ impl Inner {
         }
     }
 
+    async fn open_gate(
+        &self,
+        client: IpAddr,
+        path: &str,
+        form: Option<&[u8]>,
+    ) -> Result<Option<Held>, Halt> {
+        let Some(open) = &self.open else {
+            return Ok(None);
+        };
+        let parsed: Value = form
+            .and_then(|b| serde_json::from_slice(b).ok())
+            .unwrap_or(Value::Null);
+        let taken = if path == "/self-service/registration" {
+            open.registration(
+                client,
+                parsed
+                    .get("traits")
+                    .and_then(|traits| traits.get("email"))
+                    .and_then(Value::as_str),
+            )
+            .await
+        } else if path == "/self-service/verification"
+            && let Some(email) = parsed.get("email").and_then(Value::as_str)
+        {
+            open.email(client, email).await
+        } else {
+            return Ok(None);
+        };
+        taken.map(Some).map_err(open_refusal)
+    }
+
     async fn serve(
         self: &Arc<Self>,
         method: Method,
@@ -863,6 +917,7 @@ impl Inner {
         } else {
             None
         };
+        let mut held: Option<Held> = None;
         if method == Method::POST && kind == Route::Flow {
             let client = self.client(headers, peer)?;
             if path == "/self-service/login" {
@@ -879,6 +934,7 @@ impl Inner {
             if !self.tables.join(client) {
                 return Err(rate());
             }
+            held = self.open_gate(client, path, form.as_deref()).await?;
             if self.invites.is_some() {
                 let parsed: Value = form
                     .as_deref()
@@ -911,6 +967,10 @@ impl Inner {
                     && let Some(email) = parsed.get("traits").and_then(|traits| traits.get("email"))
                 {
                     self.check_invite(Some(email)).await?;
+                    if let (Some(open), Some(address)) = (&self.open, email.as_str()) {
+                        let client = self.client(headers, peer)?;
+                        held = Some(open.email(client, address).await.map_err(open_refusal)?);
+                    }
                 }
                 if let Err(refused) = self.settings_allowed(&session, named, &parsed).await {
                     if matches!(session, Session::Aal1(_))
@@ -922,10 +982,20 @@ impl Inner {
                 }
             }
         }
-        Ok(into_response(
-            self.public(method, &target, cookie, form).await?,
-        ))
+        let answer = self.public(method, &target, cookie, form).await;
+        if let Some(held) = held {
+            let used = answer.as_ref().is_ok_and(|a| a.status == StatusCode::OK);
+            tokio::spawn(held.settle(used));
+        }
+        Ok(into_response(answer?))
     }
+}
+
+fn open_refusal(why: sign_up::Refusal) -> Halt {
+    why.answer()
+        .map_or_else(unavailable, |(status, code, message)| {
+            halt(status, code, message)
+        })
 }
 
 async fn proxy(State(inner): State<Arc<Inner>>, request: axum::extract::Request) -> Response {

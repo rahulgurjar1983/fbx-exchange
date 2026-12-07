@@ -10,9 +10,9 @@ for tool in ansible-playbook aws cat date git mktemp ssh tee terraform wc; do co
 commit="${1:?usage: deploy/aws/pilot-play.sh <commit> [invites_enforced|totp_enabled|seal_interval_ms|session_lifespan=<value>]... [[overlay=custody] custody_leaf_keys=<hex>[,<hex>]... operator_leaf_keys=<hex>[,<hex>]...]}"
 shift
 breaks=()
+invites_off=false
 custody_keys=""
 operator_keys=""
-invites_off=false
 playbook=pilot-site.yml
 leaf_keys='^[0-9a-f]{64}(,[0-9a-f]{64})*$'
 for setting in "$@"; do
@@ -44,7 +44,7 @@ for setting in "$@"; do
 done
 if [ -n "$custody_keys$operator_keys" ]; then
   [ -n "$custody_keys" ] && [ -n "$operator_keys" ] || { echo "custody_leaf_keys and operator_leaf_keys come together: the custody overlay needs both listeners' lists" >&2; exit 1; }
-  [ "$invites_off" = false ] || { echo "custody_leaf_keys refuses invites_enforced=false: both drop-ins set the unit's ExecStart" >&2; exit 1; }
+  [ "$invites_off" = false ] || { echo "custody_leaf_keys refuses invites_enforced=false: there is no decision yet to allow open sign-up on an instance with custody" >&2; exit 1; }
 fi
 if [ "$playbook" != pilot-site.yml ] && [ -z "$custody_keys" ]; then echo "overlay=custody needs custody_leaf_keys and operator_leaf_keys" >&2; exit 1; fi
 root="$(cd "$(dirname "$0")/../.." && pwd)"

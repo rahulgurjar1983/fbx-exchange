@@ -180,6 +180,46 @@ pub const SIGN_IN_REMEMBERED_PER_IDENTITY: usize = 8;
 /// The pending-lockout slots: identities whose sessions are still to be ended, and TOTP
 /// submissions in flight (spec 1i).
 pub const SIGN_IN_PENDING: usize = 10_000;
+/// The window of every open-registration and feedback limit: a token bucket refills its limit
+/// in it.
+pub const OPEN_WINDOW: Duration = ms(3_600_000);
+/// Registration submissions per address unit in `OPEN_WINDOW`, with registration open.
+pub const OPEN_REGISTRATIONS_PER_UNIT: u32 = 5;
+/// Registration submissions per IPv6 /48 in `OPEN_WINDOW`, with registration open.
+pub const OPEN_REGISTRATIONS_PER_WIDE: u32 = 20;
+/// Emailed verification codes per email address in `OPEN_WINDOW`: a registration and each
+/// request for a new code count one.
+pub const OPEN_EMAILS_PER_ADDRESS: u32 = 5;
+/// Emailed verification codes per address unit in `OPEN_WINDOW`.
+pub const OPEN_EMAILS_PER_UNIT: u32 = 15;
+/// Emailed verification codes per IPv6 /48 in `OPEN_WINDOW`.
+pub const OPEN_EMAILS_PER_WIDE: u32 = 60;
+/// New registrations the whole exchange takes in one UTC day, with registration open.
+pub const OPEN_REGISTRATIONS_PER_DAY: u32 = 200;
+/// Verification emails the whole exchange asks for in one UTC day, with registration open.
+pub const OPEN_EMAILS_PER_DAY: u32 = 1_000;
+/// Faucet claims the whole exchange pays in one UTC day, whatever the accounts.
+pub const FAUCET_CLAIMS_PER_DAY: u32 = 500;
+/// The window of the faucet's per-network limit.
+pub const FAUCET_WINDOW: Duration = ms(86_400_000);
+/// Faucet claims per address unit in `FAUCET_WINDOW`, whatever the accounts.
+pub const FAUCET_PER_UNIT: u32 = 20;
+/// Faucet claims per IPv6 /48 in `FAUCET_WINDOW`.
+pub const FAUCET_PER_WIDE: u32 = 80;
+/// Feedback messages one signed-in identity may send in `OPEN_WINDOW`.
+pub const FEEDBACK_PER_IDENTITY: u32 = 10;
+/// Feedback messages one address unit may send in `OPEN_WINDOW`.
+pub const FEEDBACK_PER_UNIT: u32 = 20;
+/// Feedback messages one IPv6 /48 may send in `OPEN_WINDOW`.
+pub const FEEDBACK_PER_WIDE: u32 = 60;
+/// Feedback messages the whole exchange stores in one UTC day.
+pub const FEEDBACK_PER_DAY: u32 = 2_000;
+/// The most characters one feedback message holds.
+pub const FEEDBACK_MAX_CHARS: usize = 2_000;
+/// The most characters of a browser's name a feedback message keeps.
+pub const FEEDBACK_AGENT_MAX_CHARS: usize = 300;
+/// The most characters of a page view's name a feedback message holds.
+pub const FEEDBACK_VIEW_MAX_CHARS: usize = 20;
 /// A Kratos session's lifespan, which `deploy/kratos/kratos.yml` states; the proxy remembers a
 /// session's identity this long.
 pub const KRATOS_SESSION_LIFESPAN: Duration = ms(86_400_000);
