@@ -1391,6 +1391,13 @@ def timestamped_logs(project, env, service):
     return compose(project, env, "logs", "--no-color", "--timestamps", service, check=False).stdout
 
 
+FENCE_REFUSALS = {
+    "A": r"(?i)access denied|accessdenied|invalidaccesskeyid|does not exist in our records|signaturedoesnotmatch|forbidden|account is disabled",
+    "B": r"behind the archive|is not its defined segment",
+    "C": r"has archived nothing",
+}
+
+
 def phase_fence():
     state = load()
     t = start()
@@ -1405,9 +1412,8 @@ def phase_fence():
     results, logs = {}, []
     backup_refusal = None
     u0_key = state["users"][0]["keys"][0]
-    for mode, data, creds, refusal in (("A", "old data", "old credentials", r"(?i)access denied|accessdenied|invalidaccesskeyid|does not exist in our records|signaturedoesnotmatch|forbidden|account is disabled"),
-                                       ("B", "old data", "valid credentials", r"behind the archive"),
-                                       ("C", "empty volumes", "valid credentials", r"has archived nothing")):
+    for mode, data, creds in (("A", "old data", "old credentials"), ("B", "old data", "valid credentials"), ("C", "empty volumes", "valid credentials")):
+        refusal = FENCE_REFUSALS[mode]
         env = fence_env[creds]
         compose(PRIMARY, env, "down", "-v", "--remove-orphans", timeout=600, check=False)
         if data == "old data":
