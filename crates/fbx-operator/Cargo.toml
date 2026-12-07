@@ -15,16 +15,16 @@ path = "src/main.rs"
 
 [dependencies]
 base64 = "0.22"
+ed25519-dalek = "3"
 fbx-core = { path = "../fbx-core" }
 fbx-journal = { path = "../fbx-journal" }
 rand = "0.10"
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 serde_json = "1"
+sha2 = "0.11"
 tokio = { version = "1", features = ["macros", "rt"] }
 
 [dev-dependencies]
-ed25519-dalek = "3"
 rcgen = "0.14"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
-sha2 = "0.11"
 tempfile = "3"

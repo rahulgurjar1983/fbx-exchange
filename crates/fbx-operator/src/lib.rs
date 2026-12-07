@@ -6,9 +6,11 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 
 use base64::Engine;
+use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use fbx_core::AccountId;
 use fbx_journal::{CustodyEvent, Generation, INDEX_TOP, OperatorKey, RecordHash};
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 
 /// Why the tool refused, in words for the operator.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -145,6 +147,7 @@ impl Request {
     pub fn parse(text: &str) -> Result<Self, Error> {
         let v: Value =
             serde_json::from_str(text).map_err(|e| refuse(format!("not a request: {e}")))?;
+        plain(&v, "a request")?;
         let text_of = |name: &str| {
             v.get(name)
                 .and_then(Value::as_str)
@@ -212,7 +215,52 @@ fn account_of(text: &str) -> Result<AccountId, Error> {
 }
 
 fn ethereum_rail(rail: &str) -> bool {
-    matches!(rail.split_once('/'), Some((_, "ethereum")))
+    matches!(rail.split_once('/'), Some((_, network)) if network == "ethereum" || network.starts_with("ethereum-"))
+}
+
+fn hidden(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{ad}'
+                | '\u{600}'..='\u{605}'
+                | '\u{61c}'
+                | '\u{6dd}'
+                | '\u{70f}'
+                | '\u{8e2}'
+                | '\u{180e}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}'
+                | '\u{feff}'
+                | '\u{fff9}'..='\u{fffb}'
+                | '\u{110bd}'
+                | '\u{110cd}'
+                | '\u{1d173}'..='\u{1d17a}'
+                | '\u{e0000}'..='\u{e007f}'
+        )
+}
+
+/// Refuses a control character, a Unicode format character (a bidirectional control, a
+/// zero-width character, a byte order mark) or a line separator in any text of `value`, so that
+/// the plain words cannot read differently from the bytes signed.
+fn plain(value: &Value, what: &str) -> Result<(), Error> {
+    let check = |text: &str| match text.chars().find(|c| hidden(*c)) {
+        Some(c) => Err(refuse(format!(
+            "{what} holds a control or invisible character (U+{:04X}): refused",
+            u32::from(c)
+        ))),
+        None => Ok(()),
+    };
+    match value {
+        Value::String(text) => check(text),
+        Value::Array(items) => items.iter().try_for_each(|item| plain(item, what)),
+        Value::Object(map) => map.iter().try_for_each(|(name, item)| {
+            check(name)?;
+            plain(item, what)
+        }),
+        _ => Ok(()),
+    }
 }
 
 /// The seat account of a `deposit_address` request, and none for any other kind.
@@ -228,10 +276,16 @@ fn seat_account(request: &Request) -> Result<Option<AccountId>, Error> {
     }
 }
 
-fn mainnet_rail(rail: &str) -> Result<(), Error> {
+fn pilot_rail(rail: &str) -> Result<(), Error> {
     match rail.split_once('/') {
-        Some((_, "bitcoin" | "ethereum")) => Ok(()),
-        _ => Err(refuse(format!("{rail} is not a mainnet rail"))),
+        Some((
+            _,
+            "bitcoin" | "ethereum" | "bitcoin-testnet4" | "ethereum-sepolia" | "bitcoin-regtest"
+            | "ethereum-anvil",
+        )) => Ok(()),
+        _ => Err(refuse(format!(
+            "{rail} is not a mainnet or rehearsal rail of a pilot-rules journal"
+        ))),
     }
 }
 
@@ -239,7 +293,11 @@ fn network_words(rail: &str) -> &'static str {
     match rail.split_once('/') {
         Some((_, "bitcoin")) => "Bitcoin mainnet",
         Some((_, "ethereum")) => "Ethereum mainnet",
-        _ => "not a mainnet network",
+        Some((_, "bitcoin-testnet4")) => "Bitcoin testnet4, a rehearsal",
+        Some((_, "ethereum-sepolia")) => "Ethereum Sepolia, a rehearsal",
+        Some((_, "bitcoin-regtest")) => "Bitcoin regtest, a rehearsal",
+        Some((_, "ethereum-anvil")) => "Ethereum anvil, a rehearsal",
+        _ => "not a pilot-rules network",
     }
 }
 
@@ -247,13 +305,15 @@ fn network_words(rail: &str) -> &'static str {
 ///
 /// `fields` are `name=value` pairs (`block.hash` and `block.height` for a resolution's block);
 /// `nonce` is the record's nonce. A `rail_paused` is an operator's pause. A `house_address` gets
-/// its `index` from its rail (0 on an Ethereum rail, null on a Bitcoin rail). A `deposit_address`
-/// takes the seat's `account`, kept beside the body, and an `index` on an Ethereum rail only (from
-/// 1; null on a Bitcoin rail).
+/// its `index` from its rail (0 on an Ethereum-family rail, null on a Bitcoin-family rail). A
+/// `deposit_address` takes the seat's `account`, kept beside the body, and an `index` on an
+/// Ethereum-family rail only (from 1; null on a Bitcoin-family rail). The rails are those of a
+/// pilot-rules journal: mainnet, the testnet4 and Sepolia rehearsal, and the regtest and anvil one.
 ///
 /// # Errors
 ///
-/// Fails for a pin that is not a mainnet journal, a rail that is not a mainnet rail, a number
+/// Fails for a pin that is not a pilot-rules journal, a rail of no such set, a text with a
+/// control or invisible character, a number
 /// field that is not a number, an index where the kind or rail takes none or the wrong one, a
 /// seat address without its account, and a body its kind's grammar refuses.
 pub fn draft(
@@ -270,6 +330,8 @@ pub fn draft(
     let mut account = None;
     let mut index = None;
     for (name, value) in fields {
+        plain(&Value::from(name.as_str()), "a field name")?;
+        plain(&Value::from(value.as_str()), name)?;
         if name == "index" {
             index = Some(value.as_str());
             continue;
@@ -308,7 +370,7 @@ pub fn draft(
     body.insert("nonce".to_owned(), Value::from(format!("{nonce:032x}")));
     body.insert("operators".to_owned(), Value::Array(Vec::new()));
     if let Some(rail) = body.get("rail").and_then(Value::as_str) {
-        mainnet_rail(rail)?;
+        pilot_rail(rail)?;
     }
     if seat && account.is_none() {
         return Err(refuse("a seat address needs its account"));
@@ -327,10 +389,10 @@ pub fn draft(
     Ok(request)
 }
 
-/// The `index` a house or seat address carries: the tool sets a house address's (0 on an Ethereum
-/// rail, null on a Bitcoin rail); a seat address's is null on a Bitcoin rail and the operator's
-/// own, from 1, on an Ethereum rail (plan 1zr section 4, "Address bindings"). Any other kind has
-/// none.
+/// The `index` a house or seat address carries: the tool sets a house address's (0 on an Ethereum-
+/// family rail, null on a Bitcoin-family rail); a seat address's is null on a Bitcoin-family rail
+/// and the operator's own, from 1, on an Ethereum-family rail (plan 1zr section 4, "Address
+/// bindings"). Any other kind has none.
 fn address_index(
     kind: &str,
     body: &Map<String, Value>,
@@ -431,7 +493,8 @@ pub fn message(request: &Request) -> Result<Vec<u8>, Error> {
 }
 
 /// Refuses a request that is not for the operator's own pinned journal: another launch hash,
-/// another generation, a journal that is not mainnet, or a rail that is not a mainnet rail.
+/// another generation, a journal that is not a pilot-rules journal, or a rail of no pilot-rules
+/// set.
 ///
 /// # Errors
 ///
@@ -454,9 +517,35 @@ pub fn check_pin(request: &Request, pin: &Pin) -> Result<(), Error> {
         )));
     }
     if let Some(rail) = request.body.get("rail").and_then(Value::as_str) {
-        mainnet_rail(rail)?;
+        pilot_rail(rail)?;
     }
     Ok(())
+}
+
+/// The SHA-256 of the exact bytes an operator signs for the request, in lower-case hex: the
+/// signing hash the operator reads before signing.
+///
+/// # Errors
+///
+/// Fails for a body the journal cannot sign.
+pub fn signing_hash(request: &Request) -> Result<String, Error> {
+    use fmt::Write as _;
+    Ok(Sha256::digest(message(request)?)
+        .iter()
+        .fold(String::new(), |mut out, b| {
+            let _ = write!(out, "{b:02x}");
+            out
+        }))
+}
+
+/// The last 6 characters of [`signing_hash`]: what the operator types to confirm a signature.
+///
+/// # Errors
+///
+/// Fails for a body the journal cannot sign.
+pub fn confirmation(request: &Request) -> Result<String, Error> {
+    let hash = signing_hash(request)?;
+    Ok(hash[hash.len().saturating_sub(6)..].to_owned())
 }
 
 /// Adds `operator`'s signature to the request, replacing an earlier one by the same key, and
@@ -500,7 +589,8 @@ fn hex(bytes: &[u8]) -> String {
 /// # Errors
 ///
 /// Fails before the agent is asked for a request that is not for the pinned journal or a key
-/// that is not one of its operators; fails when the agent cannot sign.
+/// that is not one of its operators; fails when the agent cannot sign, or answers a signature that
+/// does not verify against `key` for the exact bytes (nothing is added then).
 pub fn sign(
     request: &mut Request,
     pin: &Pin,
@@ -515,6 +605,14 @@ pub fn sign(
     }
     let bytes = message(request)?;
     let signature = agent.sign(key, &bytes)?;
+    let verifies = VerifyingKey::from_bytes(key.as_bytes())
+        .and_then(|public| public.verify(&bytes, &Signature::from_bytes(&signature)))
+        .is_ok();
+    if !verifies {
+        return Err(refuse(format!(
+            "the ssh-agent's signature does not verify against {key} for these exact bytes: nothing was added"
+        )));
+    }
     add_signature(request, *key, signature)
 }
 
@@ -810,10 +908,8 @@ fn client(tls: &Tls) -> Result<reqwest::Client, Error> {
     reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .add_root_certificate(
-            reqwest::Certificate::from_pem(&read(&tls.ca)?)
-                .map_err(|e| refuse(format!("the CA: {e}")))?,
-        )
+        .tls_certs_only([reqwest::Certificate::from_pem(&read(&tls.ca)?)
+            .map_err(|e| refuse(format!("the CA: {e}")))?])
         .identity(
             reqwest::Identity::from_pem(&identity)
                 .map_err(|e| refuse(format!("the client certificate: {e}")))?,

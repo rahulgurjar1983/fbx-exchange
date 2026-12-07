@@ -11,7 +11,7 @@ const USAGE: &str = "usage:
   fbx-operator identity --server URL --ca F --cert F --key F [--out PIN] [--dry-run]
   fbx-operator draft KIND --pin PIN [--set NAME=VALUE]... [--out REQUEST] [--dry-run]
   fbx-operator show REQUEST
-  fbx-operator sign REQUEST --pin PIN --public-key F [--dry-run]
+  fbx-operator sign REQUEST --pin PIN --public-key F [--yes-i-read-it LAST6] [--dry-run]
   fbx-operator submit REQUEST --pin PIN --server URL --ca F --cert F --key F [--dry-run]
   fbx-operator pause --rail RAIL --pin PIN --public-key F --server URL --ca F --cert F --key F [--dry-run]";
 
@@ -110,9 +110,29 @@ fn sign_file(path: &Path, args: &Args) -> Result<(), Error> {
     let mut request = Request::parse(&read(path)?)?;
     fbx_operator::check_pin(&request, &pin)?;
     println!("{}", fbx_operator::describe(&request)?);
+    println!("signing hash: {}", fbx_operator::signing_hash(&request)?);
     if args.dry_run {
         println!("dry run: would ask the ssh-agent to sign with {key}; nothing signed or written");
         return Ok(());
+    }
+    let wanted = fbx_operator::confirmation(&request)?;
+    let given = match args.optional("yes-i-read-it") {
+        Some(given) => given.to_owned(),
+        None => {
+            println!(
+                "To sign with {key}, confirm you read it: type the last 6 characters of the signing hash and press Enter:"
+            );
+            let mut line = String::new();
+            std::io::stdin()
+                .read_line(&mut line)
+                .map_err(|e| fail(format!("reading your confirmation: {e}")))?;
+            line
+        }
+    };
+    if given.trim() != wanted {
+        return Err(fail(String::from(
+            "the confirmation is not the last 6 characters of the signing hash: nothing signed",
+        )));
     }
     fbx_operator::sign(&mut request, &pin, &Agent::from_env()?, &key)?;
     write(path, &request.to_json())?;
