@@ -981,10 +981,12 @@ fn a_seat_address_is_dry_run_like_any_record_but_is_never_posted() {
 fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     use std::fmt::Write as _;
-    Sha256::digest(bytes).iter().fold(String::new(), |mut out, b| {
-        write!(out, "{b:02x}").expect("hex");
-        out
-    })
+    Sha256::digest(bytes)
+        .iter()
+        .fold(String::new(), |mut out, b| {
+            write!(out, "{b:02x}").expect("hex");
+            out
+        })
 }
 
 fn journal_pin(doc: &str, journal: usize) -> Pin {
@@ -1005,7 +1007,9 @@ fn journal_pin(doc: &str, journal: usize) -> Pin {
     operators.sort();
     Pin {
         launch_hash: parse(&lines[0]).hash().expect("the launch hash"),
-        generation: parse(lines.last().expect("a last line")).position.generation(),
+        generation: parse(lines.last().expect("a last line"))
+            .position
+            .generation(),
         mainnet: true,
         operators: operators.try_into().expect("two keys"),
     }
@@ -1090,7 +1094,10 @@ fn the_tool_reproduces_a_rehearsal_journals_signed_records_byte_for_byte_on_its_
         assert_eq!(request.body, v.body, "{} on {}", v.kind, v.body["rail"]);
         fbx_operator::verify(&request, &pin)
             .unwrap_or_else(|e| panic!("{} on {} verifies: {e}", v.kind, v.body["rail"]));
-        seen.insert((v.kind.clone(), v.body["rail"].as_str().unwrap_or("").to_owned()));
+        seen.insert((
+            v.kind.clone(),
+            v.body["rail"].as_str().unwrap_or("").to_owned(),
+        ));
     }
     for wanted in [
         ("pilot_account_enrolled", ""),
@@ -1215,9 +1222,13 @@ impl SignDir {
         let dir = tempfile::tempdir().expect("a directory");
         let pin_file = dir.path().join("journal.pin");
         std::fs::write(&pin_file, pin.to_json()).expect("pin");
-        let request =
-            fbx_operator::draft("rail_resumed", &fields(&[("rail", "BTC/bitcoin")]), pin, nonce)
-                .expect("a draft");
+        let request = fbx_operator::draft(
+            "rail_resumed",
+            &fields(&[("rail", "BTC/bitcoin")]),
+            pin,
+            nonce,
+        )
+        .expect("a draft");
         let file = dir.path().join("request.json");
         std::fs::write(&file, request.to_json()).expect("request");
         Self {
@@ -1272,7 +1283,11 @@ fn sign_shows_the_words_and_the_hash_and_signs_only_after_the_last_6_characters_
         ("an empty input", vec![], String::new()),
         ("a wrong typed answer", vec![], "000000\n".to_owned()),
         ("the whole hash", vec![], format!("{hash}\n")),
-        ("a wrong flag", vec!["--yes-i-read-it", "000000"], String::new()),
+        (
+            "a wrong flag",
+            vec!["--yes-i-read-it", "000000"],
+            String::new(),
+        ),
     ] {
         let output = case.sign(0, &h.socket, &extra, &stdin);
         assert!(!output.status.success(), "{name}: {output:?}");
@@ -1280,7 +1295,11 @@ fn sign_shows_the_words_and_the_hash_and_signs_only_after_the_last_6_characters_
         assert!(said.contains("resumes"), "{name}: the words: {said}");
         assert!(said.contains(&hash), "{name}: the hash: {said}");
         assert!(said.contains("confirm"), "{name}: {said}");
-        assert_eq!(std::fs::read(&case.file).expect("the file"), before, "{name}");
+        assert_eq!(
+            std::fs::read(&case.file).expect("the file"),
+            before,
+            "{name}"
+        );
     }
     let typed = case.sign(0, &h.socket, &[], &format!("{last6}\n"));
     assert!(typed.status.success(), "{typed:?}");
@@ -1288,8 +1307,8 @@ fn sign_shows_the_words_and_the_hash_and_signs_only_after_the_last_6_characters_
     let scripted = case.sign(1, &h.socket, &["--yes-i-read-it", last6], "");
     assert!(scripted.status.success(), "{scripted:?}");
     assert_eq!(case.signatures(), 2, "scripted: signed");
-    let signed = Request::parse(&std::fs::read_to_string(&case.file).expect("the file"))
-        .expect("a request");
+    let signed =
+        Request::parse(&std::fs::read_to_string(&case.file).expect("the file")).expect("a request");
     fbx_operator::verify(&signed, &pin).expect("both signatures verify");
 }
 
@@ -1334,7 +1353,10 @@ fn wrong_signatures(pin: &Pin) -> Vec<(&'static str, [u8; 64])> {
     let stranger = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
     vec![
         ("a stranger's key", stranger.sign(b"anything").to_bytes()),
-        ("the journal's key over other bytes", own.sign(b"other bytes").to_bytes()),
+        (
+            "the journal's key over other bytes",
+            own.sign(b"other bytes").to_bytes(),
+        ),
         ("zeros", [0; 64]),
     ]
 }
@@ -1343,16 +1365,24 @@ fn wrong_signatures(pin: &Pin) -> Vec<(&'static str, [u8; 64])> {
 fn a_signature_the_agent_returns_that_does_not_verify_is_refused_and_nothing_is_written() {
     let pin = vector_pin();
     let key = pin.operators[0];
-    let request = fbx_operator::draft("rail_resumed", &fields(&[("rail", "BTC/bitcoin")]), &pin, 0x7200)
-        .expect("a draft");
+    let request = fbx_operator::draft(
+        "rail_resumed",
+        &fields(&[("rail", "BTC/bitcoin")]),
+        &pin,
+        0x7200,
+    )
+    .expect("a draft");
     for (name, signature) in wrong_signatures(&pin) {
         let sock_dir = tempfile::tempdir().expect("a directory");
         let (socket, server) = standin_agent(sock_dir.path(), signature);
         let mut attempt = request.clone();
-        let error = fbx_operator::sign(&mut attempt, &pin, &Agent::new(&socket), &key)
-            .expect_err(name);
+        let error =
+            fbx_operator::sign(&mut attempt, &pin, &Agent::new(&socket), &key).expect_err(name);
         server.join().expect("the stand-in agent");
-        assert!(error.to_string().contains("does not verify"), "{name}: {error}");
+        assert!(
+            error.to_string().contains("does not verify"),
+            "{name}: {error}"
+        );
         assert_eq!(attempt, request, "{name}: no signature was added");
     }
     let case = SignDir::new(&pin, 0x7201);
@@ -1380,14 +1410,21 @@ fn a_signature_the_agent_returns_that_does_not_verify_is_refused_and_nothing_is_
         );
         server.join().expect("the stand-in agent");
         assert!(!output.status.success(), "{name}: {output:?}");
-        assert!(text(&output).contains("does not verify"), "{name}: {output:?}");
-        assert_eq!(std::fs::read(&case.file).expect("the file"), before, "{name}");
+        assert!(
+            text(&output).contains("does not verify"),
+            "{name}: {output:?}"
+        );
+        assert_eq!(
+            std::fs::read(&case.file).expect("the file"),
+            before,
+            "{name}"
+        );
     }
 }
 
 fn self_signed() -> (String, Vec<u8>, Vec<u8>, String) {
-    let made = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])
-        .expect("a certificate");
+    let made =
+        rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).expect("a certificate");
     (
         made.cert.pem(),
         made.cert.der().to_vec(),
@@ -1492,15 +1529,21 @@ fn the_client_trusts_only_the_pinned_ca_even_when_another_is_in_the_system_store
     );
     assert!(!text(&refused).contains(&pin.launch_hash.to_string()));
     let taken = read(pinned_port, &pinned_ca);
-    assert!(taken.status.success(), "the pinned CA's listener: {taken:?}");
+    assert!(
+        taken.status.success(),
+        "the pinned CA's listener: {taken:?}"
+    );
     assert!(text(&taken).contains(&pin.launch_hash.to_string()));
     let own = read(other_port, &other_ca);
-    assert!(own.status.success(), "pinned to its own CA it is read: {own:?}");
+    assert!(
+        own.status.success(),
+        "pinned to its own CA it is read: {own:?}"
+    );
 }
 
 const HIDDEN: [char; 12] = [
-    '\u{202e}', '\u{2066}', '\u{2069}', '\u{200b}', '\u{200f}', '\u{061c}', '\u{feff}',
-    '\u{2028}', '\u{85}', '\u{7f}', '\n', '\t',
+    '\u{202e}', '\u{2066}', '\u{2069}', '\u{200b}', '\u{200f}', '\u{061c}', '\u{feff}', '\u{2028}',
+    '\u{85}', '\u{7f}', '\n', '\t',
 ];
 
 #[test]
@@ -1556,7 +1599,11 @@ fn control_and_invisible_characters_in_any_text_are_refused_by_draft_and_by_ever
                     "",
                     &[],
                 );
-                assert!(!output.status.success(), "{} {path}: show refuses", request.kind);
+                assert!(
+                    !output.status.success(),
+                    "{} {path}: show refuses",
+                    request.kind
+                );
             }
         }
     }

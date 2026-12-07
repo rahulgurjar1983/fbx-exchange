@@ -17199,7 +17199,11 @@ async fn a_signed_record_right_after_a_generation_change_is_taken_alike_by_the_w
     )
     .await
     .expect("a replay across the generation change");
-    assert_eq!(writer.head().generation(), g2, "the head is in generation 2");
+    assert_eq!(
+        writer.head().generation(),
+        g2,
+        "the head is in generation 2"
+    );
     let covers = writer
         .snapshot(pilot_now())
         .await
@@ -17249,16 +17253,20 @@ async fn a_signed_record_right_after_a_generation_change_is_taken_alike_by_the_w
     )
     .await
     .expect("a replay from the launch takes what the writer took");
-    assert_eq!(operator_reads(&replayed), reads, "a full replay reads the same");
+    assert_eq!(
+        operator_reads(&replayed),
+        reads,
+        "a full replay reads the same"
+    );
     replayed.release().await.expect("a clean stop");
     let restored = w
         .start_format_2_with("restore", signed_custody(deposit_rails()))
         .await
         .expect("a restore from the snapshot and its tail takes what the writer took");
-    assert_eq!(restored.restored_from(), Some(covers), "it used the snapshot");
     assert_eq!(
-        operator_reads(&restored),
-        reads,
-        "a restore reads the same"
+        restored.restored_from(),
+        Some(covers),
+        "it used the snapshot"
     );
+    assert_eq!(operator_reads(&restored), reads, "a restore reads the same");
 }
