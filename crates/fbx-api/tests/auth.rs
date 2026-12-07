@@ -1778,6 +1778,7 @@ impl Dial {
     }
 }
 
+#[derive(Debug)]
 struct OnDial(Arc<Dial>);
 
 impl Holdings for OnDial {
