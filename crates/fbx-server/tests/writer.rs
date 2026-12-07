@@ -16876,7 +16876,7 @@ async fn the_writer_launches_no_pilot_rules_journal() {
         let db = JournalDb::connect(&w.writer_url, "pilot", LEASE)
             .await
             .expect("the lease is free");
-        let refused = match Writer::start_format_2(
+        let Err(refused) = Writer::start_format_2(
             db,
             w.store.clone(),
             launch.position.generation(),
@@ -16885,9 +16885,8 @@ async fn the_writer_launches_no_pilot_rules_journal() {
             terms.clone(),
         )
         .await
-        {
-            Ok(_) => panic!("{what} launched"),
-            Err(refused) => refused,
+        else {
+            panic!("{what} launched")
         };
         assert!(
             refused.is_refused()

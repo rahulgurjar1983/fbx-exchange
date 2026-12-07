@@ -31,7 +31,6 @@ const CLIENT: &str = "a house operation's client_id a journaled one already hold
 const PAUSED: &str = "a house operation is refused while its rail is paused";
 const RESERVED: &str = "a nonce is reserved per sender";
 const CONSUMED: &str = "a send's nonce is above the sender's consumed nonces";
-const SIGNER: &str = "an Ethereum preparation's signer is the operation's sender";
 const TOKEN: &str = "the token is the rail's";
 const NETWORK: &str = "a top-up's network is its sweep's network";
 const CANCEL_LATER: &str = "a house operation's cancel waits for plan 1zr's slice S4";
@@ -136,10 +135,6 @@ fn sweep_tx(key: &str, nonce: u64, destination: &str, amount: u128) -> Tx {
         &erc20_transfer(destination, amount),
         60_000,
     )
-}
-
-fn self_send(key: &str, nonce: u64, to: &str) -> Tx {
-    eth_tx(key, nonce, to, 0, &[], 21_000)
 }
 
 async fn refused_with(records: &[Record], reason: &str) {
