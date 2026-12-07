@@ -7225,7 +7225,8 @@ async fn a_restored_mainnet_journal_serves_only_after_the_operator_pauses_every_
             .await
             .expect("the custody listener answers");
         let status = answer.status().as_u16();
-        let body: serde_json::Value = answer.json().await.expect("a JSON answer");
+        let body: serde_json::Value =
+            serde_json::from_str(&answer.text().await.expect("an answer")).expect("a JSON answer");
         (status, body)
     };
     let (status, body) = custody_answer(
