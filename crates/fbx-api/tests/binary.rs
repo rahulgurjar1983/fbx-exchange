@@ -6449,6 +6449,58 @@ async fn exchange_on_records(
     String,
     Exchange,
 ) {
+    Box::pin(exchange_on_records_without(
+        records,
+        installed_keys,
+        overrides,
+        &[],
+    ))
+    .await
+}
+
+/// As [`exchange_on_fixture`], without the settings `removed` names.
+async fn exchange_on_fixture_without(
+    (fixture, index, lines): (&str, usize, usize),
+    installed_keys: bool,
+    overrides: &[(&str, &str)],
+    removed: &[&str],
+) -> (
+    Option<Vec<(&'static str, Vec<String>)>>,
+    String,
+    String,
+    Exchange,
+) {
+    let doc: serde_json::Value = serde_json::from_str(fixture).expect("the fixture");
+    let records: Vec<Record> = doc["journals"][index]["lines"]
+        .as_array()
+        .expect("lines")
+        .iter()
+        .take(lines)
+        .map(|line| Record::parse_line(line["line"].as_str().expect("a line")).expect("a record"))
+        .collect();
+    Box::pin(exchange_on_records_without(
+        &records,
+        installed_keys,
+        overrides,
+        removed,
+    ))
+    .await
+}
+
+/// As [`exchange_on_records`], without the settings `removed` names. `FBX_DATA_DIR` is the
+/// directory that holds the master key, as the deployed stack names its data volume, unless
+/// `overrides` names another.
+async fn exchange_on_records_without(
+    records: &[Record],
+    installed_keys: bool,
+    overrides: &[(&str, &str)],
+    removed: &[&str],
+) -> (
+    Option<Vec<(&'static str, Vec<String>)>>,
+    String,
+    String,
+    Exchange,
+) {
     let tag: u64 = rand::rng().random();
     let (journal_admin, journal_db) = database(tag, "journal").await;
     let mut admin = connect(&journal_admin).await;
@@ -6476,13 +6528,19 @@ async fn exchange_on_records(
     };
     let bucket = bucket(tag).await;
     let dir = tempfile::tempdir().expect("a directory");
+    let data_dir = dir.path().display().to_string();
+    let mut settings: Vec<(&str, &str)> = Vec::new();
+    if !overrides.iter().any(|(name, _)| *name == "FBX_DATA_DIR") {
+        settings.push(("FBX_DATA_DIR", data_dir.as_str()));
+    }
+    settings.extend_from_slice(overrides);
     let x = exchange_with_keys(
         SYNCED,
         (journal_url, role),
         bucket,
         (journal_db, (keys_url.clone(), keys_db)),
         dir,
-        (overrides, &[]),
+        (&settings, removed),
     )
     .await;
     (before, journal_admin, keys_url, x)
@@ -6984,6 +7042,98 @@ async fn every_restore_step_marks_the_data_directory_before_it_reads_anything() 
     }
 }
 
+#[tokio::test]
+async fn a_restore_step_without_fbx_data_dir_is_refused_and_marks_nothing() {
+    for args in [
+        vec!["restore", "check"],
+        vec!["restore", "catch-up"],
+        vec!["restore", "verify"],
+        vec!["restore", "audit"],
+        vec!["restore", "suspend-keys"],
+        vec!["restore", "mark"],
+    ] {
+        let dir = tempfile::tempdir().expect("a directory");
+        let master = write(dir.path(), "master.key", &"ab".repeat(32));
+        let output = Command::new(env!("CARGO_BIN_EXE_fbx-exchange"))
+            .args(&args)
+            .env_clear()
+            .env("FBX_JOURNAL_URL", "postgres://unused@127.0.0.1:1/unused")
+            .env("FBX_KEYS_URL", "postgres://unused@127.0.0.1:1/unused")
+            .env("FBX_BUCKET", "unused")
+            .env("FBX_ENVIRONMENT", "certification")
+            .env("FBX_MASTER_KEY_FILE", &master)
+            .output()
+            .await
+            .expect("the binary runs");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {stderr}");
+        assert!(stderr.contains("FBX_DATA_DIR"), "{args:?}: {stderr}");
+        assert!(
+            !dir.path().join("recovery-pending").exists(),
+            "{args:?}: no marker beside the master key"
+        );
+    }
+}
+
+#[tokio::test]
+async fn restore_mark_writes_the_marker_and_needs_no_database() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let output = Command::new(env!("CARGO_BIN_EXE_fbx-exchange"))
+        .args(["restore", "mark"])
+        .env_clear()
+        .env("FBX_DATA_DIR", dir.path())
+        .output()
+        .await
+        .expect("the binary runs");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{stdout} {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(dir.path().join("recovery-pending").exists(), "{stdout}");
+    let said: serde_json::Value = serde_json::from_str(stdout.trim()).expect("one JSON line");
+    assert_eq!(
+        said["marked"],
+        dir.path().join("recovery-pending").display().to_string(),
+        "{stdout}"
+    );
+}
+
+#[tokio::test]
+async fn a_pilot_rules_journal_refuses_to_start_without_fbx_data_dir_and_a_certification_one_falls_back()
+ {
+    let (before, journal_admin, keys_url, mut x) = Box::pin(exchange_on_fixture_without(
+        (MAINNET_LINES, 0, 28),
+        true,
+        &[
+            ("FBX_BACKUP_POSITION", "verifier"),
+            ("FBX_BACKUP_BUCKET", "backup"),
+        ],
+        &["FBX_DATA_DIR"],
+    ))
+    .await;
+    assert!(
+        !x.settings.iter().any(|(name, _)| name == "FBX_DATA_DIR"),
+        "the start names no data directory"
+    );
+    let stderr = x.exit().await;
+    assert!(
+        stderr.contains("FBX_DATA_DIR") && stderr.contains("pilot-rules"),
+        "{stderr}"
+    );
+    left_as_it_was(before, &journal_admin, &keys_url).await;
+    let mut certification = exchange_with(SYNCED, &[]).await;
+    assert!(
+        !certification
+            .settings
+            .iter()
+            .any(|(name, _)| name == "FBX_DATA_DIR"),
+        "the certification start names no data directory"
+    );
+    certification.serving().await;
+}
+
 const VECTOR_OPERATORS: [&str; 2] = [
     "14fccbaaa7255c078b5b5e2f9a5ec60c07203b626d43ca0f45b981142b9b00d8",
     "490f5dbe7691ae36109623d12506fbbd4582b1603ac948d012cd15dbac16104d",
@@ -7067,6 +7217,33 @@ async fn a_restored_mainnet_journal_serves_only_after_the_operator_pauses_every_
     let (_, _, _, mut x) =
         Box::pin(exchange_on_fixture((MAINNET_LINES, 0, 28), true, &settings)).await;
     recovering_or_open(&mut x, (503, "recovering")).await;
+    let custody = x.listening("FBX_CUSTODY_LISTEN").await.port();
+    let custody_answer = |client: reqwest::Client, path: &'static str| async move {
+        let answer = client
+            .get(internal_url(custody, path))
+            .send()
+            .await
+            .expect("the custody listener answers");
+        let status = answer.status().as_u16();
+        let body: serde_json::Value = answer.json().await.expect("a JSON answer");
+        (status, body)
+    };
+    let (status, body) = custody_answer(
+        setup.custody_client.clone(),
+        "/internal/v1/withdrawals?rail=BTC/bitcoin",
+    )
+    .await;
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (503, Some("recovering")),
+        "custody withdrawals are closed while a rail runs: {body}"
+    );
+    let (status, body) = custody_answer(setup.custody_client.clone(), "/v1/live").await;
+    assert_eq!(
+        (status, body["state"].as_str()),
+        (200, Some("recovering")),
+        "the custody listener's live says the process answers: {body}"
+    );
     let port = x.listening("FBX_OPERATOR_LISTEN").await.port();
     let identity = setup
         .operator_client
@@ -7095,6 +7272,12 @@ async fn a_restored_mainnet_journal_serves_only_after_the_operator_pauses_every_
         !data.join("recovery-pending").exists(),
         "the marker is removed when the exchange opens"
     );
+    let (status, body) = custody_answer(
+        setup.custody_client.clone(),
+        "/internal/v1/withdrawals?rail=BTC/bitcoin",
+    )
+    .await;
+    assert_eq!(status, 200, "custody is served after the pauses: {body}");
     x.killed().await;
     x.start_again(SYNCED).await;
     recovering_or_open(&mut x, (200, "")).await;

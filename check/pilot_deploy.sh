@@ -433,8 +433,9 @@ shellcheck -e SC2034 "$aws/pilot-kratos-admin.sh"
 shellcheck -e SC1091,SC2154 "$aws/pilot-smoke-invite.sh" "$aws/pilot-smoke-cleanup.sh" "$aws/pilot-reset-identity.sh"
 python3 -I "$root/check/recovery/rehearsal_selftest.py" | grep -v '^\['
 echo "PASS: the rehearsal's stop lines stop on a planted failure at every step, and a failed step never reaches serving"
-shellcheck "$aws/database-backup-metrics.sh" "$root/deploy/database-backup.sh" "$root/deploy/recovery/seal-secrets.sh" "$root/deploy/recovery/unseal-secrets.sh" "$root/deploy/recovery/restore-database.sh" "$root/deploy/recovery/prove-accounts.sh" "$root/check/recovery/rehearse.sh"
-echo "PASS: shellcheck database-backup.sh and the recovery scripts seal-secrets.sh, unseal-secrets.sh, restore-database.sh, prove-accounts.sh and rehearse.sh"
+bash "$root/check/recovery/restore_database_selftest.sh"
+shellcheck "$aws/database-backup-metrics.sh" "$root/deploy/database-backup.sh" "$root/deploy/recovery/seal-secrets.sh" "$root/deploy/recovery/unseal-secrets.sh" "$root/deploy/recovery/restore-database.sh" "$root/deploy/recovery/prove-accounts.sh" "$root/check/recovery/rehearse.sh" "$root/check/recovery/restore_database_selftest.sh"
+echo "PASS: shellcheck database-backup.sh and the recovery scripts seal-secrets.sh, unseal-secrets.sh, restore-database.sh, prove-accounts.sh, rehearse.sh and restore_database_selftest.sh"
 echo "PASS: shellcheck pilot-tf.sh pilot-play.sh push-images.sh pilot-iam-check.sh ses-smtp-key.sh pilot-rollout.sh pilot_deploy.sh push_images_selftest.sh, and the host's pilot-kratos-admin.sh, pilot-smoke-invite.sh, pilot-smoke-cleanup.sh and pilot-reset-identity.sh"
 
 python3 -I - "$root" <<'PY'

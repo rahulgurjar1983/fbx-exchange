@@ -19025,12 +19025,20 @@ async fn guarded_live(
     clock: &Arc<ManualClock>,
     public: &axum::Router,
 ) -> (u16, Value, Option<String>) {
+    guarded_get(clock, public, "/v1/live").await
+}
+
+async fn guarded_get(
+    clock: &Arc<ManualClock>,
+    public: &axum::Router,
+    path: &str,
+) -> (u16, Value, Option<String>) {
     use axum::body::Body as HttpBody;
     use http_body_util::BodyExt;
     use tower::ServiceExt;
     let request = axum::http::Request::builder()
         .method("GET")
-        .uri("/v1/live")
+        .uri(path)
         .body(HttpBody::empty())
         .expect("request");
     let response = ticking(clock, public.clone().oneshot(request))
@@ -19081,7 +19089,13 @@ async fn a_restored_exchange_answers_recovering_until_every_rail_is_paused_and_t
     .expect("a guarded router");
     let marker = dir.path().join("recovery-pending");
     for (nonce, rail) in (0x4000_u128..).zip(&rails) {
-        let (status, body, wait) = guarded_live(&clock, &public).await;
+        let (status, body, _) = guarded_live(&clock, &public).await;
+        assert_eq!(
+            (status, body["state"].as_str()),
+            (200, Some("recovering")),
+            "before {rail} is paused, live says the process answers and is recovering: {body}"
+        );
+        let (status, body, wait) = guarded_get(&clock, &public, "/v1/status").await;
         assert_eq!(
             (status, body["code"].as_str(), body["outcome"].as_str()),
             (503, Some("recovering"), Some("not_applied")),
@@ -19105,10 +19119,178 @@ async fn a_restored_exchange_answers_recovering_until_every_rail_is_paused_and_t
         .await;
         assert_eq!(status, 200, "{rail}: one key pauses it: {answer}");
     }
-    let (status, body, _) = guarded_live(&clock, &public).await;
+    let (status, body, _) = guarded_get(&clock, &public, "/v1/status").await;
     assert_eq!(status, 200, "every rail is paused: {body}");
     assert!(
         !marker.exists(),
+        "the marker goes when the last rail is paused"
+    );
+}
+
+async fn guarded_call(
+    clock: &Arc<ManualClock>,
+    router: &axum::Router,
+    method: &str,
+    path: &str,
+) -> (u16, Value) {
+    ticking(clock, internal_call(router.clone(), method, path, None)).await
+}
+
+#[tokio::test]
+async fn a_restored_exchange_closes_every_call_on_every_internal_listener_but_the_pause_until_every_rail_is_paused()
+ {
+    let p = parts().await;
+    let (writer, _) = pilot_writer(&p, pilot_records().len()).await;
+    let rails: Vec<String> = writer.custody_rails().into_iter().map(|r| r.id).collect();
+    let (s, clock) = pilot_server(p, writer).await;
+    let dir = tempfile::tempdir().expect("a directory");
+    fbx_api::recovery::mark(dir.path()).expect("the marker");
+    let guard = fbx_api::recovery::Guard::new(
+        dir.path(),
+        true,
+        rails.clone(),
+        true,
+        s.app.service_handle(),
+    )
+    .expect("a guard");
+    let custody = guard.custody(fbx_api::internal::custody_api(s.app.service_handle()));
+    let operator = guard.operator(fbx_api::internal::operator_api(s.app.service_handle()));
+    let verifier = guard.verifier(fbx_api::internal::verifier_api(s.app.service_handle()));
+    let open = fbx_api::recovery::OPERATOR_OPEN;
+    assert_eq!(
+        open.to_vec(),
+        vec![
+            ("GET", "/operator/v1/identity"),
+            ("POST", "/operator/v1/pilot/rail_paused")
+        ],
+        "only the pin read and the one-key pause stay open"
+    );
+    let listeners = [
+        ("custody", &custody, fbx_api::internal::custody_calls()),
+        ("operator", &operator, fbx_api::internal::operator_calls()),
+        ("verifier", &verifier, fbx_api::internal::verifier_calls()),
+    ];
+    for (name, router, calls) in &listeners {
+        assert!(!calls.is_empty(), "{name} lists its calls");
+        for (method, path) in calls.iter().copied().chain([("GET", "/v1/status")]) {
+            if *name == "operator" && open.contains(&(method, path)) {
+                continue;
+            }
+            let (status, body) = guarded_call(&clock, router, method, path).await;
+            assert_eq!(
+                (
+                    status,
+                    body["code"].as_str(),
+                    body["state"].as_str(),
+                    body["outcome"].as_str()
+                ),
+                (
+                    503,
+                    Some("recovering"),
+                    Some("recovering"),
+                    Some("not_applied")
+                ),
+                "{name} {method} {path} answers recovering while a rail runs: {body}"
+            );
+        }
+        let (status, body) = guarded_call(&clock, router, "GET", "/v1/live").await;
+        assert_eq!(
+            (status, body["state"].as_str()),
+            (200, Some("recovering")),
+            "{name}: live says the process answers: {body}"
+        );
+    }
+    for path in [
+        "/internal/v1/withdrawals?rail=BTC/bitcoin",
+        "/internal/v1/authorize",
+        "/internal/v1/credit",
+        "/internal/v1/broadcast",
+        "/internal/v1/sent",
+    ] {
+        let method = if path.contains("withdrawals") {
+            "GET"
+        } else {
+            "POST"
+        };
+        let (status, body) = guarded_call(&clock, &custody, method, path).await;
+        assert_eq!(
+            (status, body["code"].as_str()),
+            (503, Some("recovering")),
+            "custody {path} is closed: {body}"
+        );
+    }
+    let (status, identity) = guarded_call(&clock, &operator, "GET", "/operator/v1/identity").await;
+    assert_eq!(status, 200, "the pin read stays open: {identity}");
+    let pin = fbx_operator::Pin::parse(&identity.to_string()).expect("a pin");
+    let resume = tool_record(
+        &pin,
+        "rail_resumed",
+        &[("rail", &rails[0])],
+        0x6100,
+        &[0, 1],
+    );
+    let (status, answer) = ticking(
+        &clock,
+        post_json(
+            operator.clone(),
+            "/operator/v1/pilot/rail_resumed",
+            resume.body.clone(),
+        ),
+    )
+    .await;
+    assert_eq!(
+        (status, answer["code"].as_str()),
+        (503, Some("recovering")),
+        "a two-key resume is closed while recovering: {answer}"
+    );
+    for (nonce, rail) in (0x6000_u128..).zip(&rails) {
+        let (status, body) = guarded_call(
+            &clock,
+            &custody,
+            "GET",
+            &format!("/internal/v1/withdrawals?rail={rail}"),
+        )
+        .await;
+        assert_eq!(
+            (status, body["code"].as_str()),
+            (503, Some("recovering")),
+            "custody withdrawals stay closed before {rail} is paused: {body}"
+        );
+        let request = tool_record(&pin, "rail_paused", &[("rail", rail)], nonce, &[1]);
+        let (status, answer) = ticking(
+            &clock,
+            post_json(
+                operator.clone(),
+                "/operator/v1/pilot/rail_paused",
+                request.body.clone(),
+            ),
+        )
+        .await;
+        assert_eq!(status, 200, "{rail}: one key pauses it: {answer}");
+    }
+    for rail in &rails {
+        let (status, body) = guarded_call(
+            &clock,
+            &custody,
+            "GET",
+            &format!("/internal/v1/withdrawals?rail={rail}"),
+        )
+        .await;
+        assert_eq!(
+            status, 200,
+            "custody withdrawals for {rail} after the pauses: {body}"
+        );
+    }
+    for (name, router, _) in &listeners {
+        let (status, body) = guarded_call(&clock, router, "GET", "/v1/live").await;
+        assert_eq!(
+            (status, body["state"].as_str()),
+            (200, Some("serving")),
+            "{name}: live after the pauses: {body}"
+        );
+    }
+    assert!(
+        !dir.path().join("recovery-pending").exists(),
         "the marker goes when the last rail is paused"
     );
 }

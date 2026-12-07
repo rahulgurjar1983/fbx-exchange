@@ -59,6 +59,14 @@ GOOD.update({
     "rails.marker_present": lambda: rails.verify_marker(0, True),
     "rails.marker_absent": lambda: rails.verify_marker(1, False),
     "rails.writable": lambda: rails.verify_writable(0, ""),
+    "rails.live": lambda: rails.verify_live_recovering(200, {"state": "recovering"}),
+    "rails.custody_refused": lambda: rails.verify_custody_refused(503, {"code": "recovering", "state": "recovering", "outcome": "not_applied"}),
+    "rails.custody_served": lambda: rails.verify_custody_served(200, {"withdrawals": []}),
+    "rails.backed_up": lambda: rails.verify_backed_up(0, "P00 INFO: backup command end: completed successfully"),
+    "rails.ahead": lambda: rails.verify_archive_ahead_of_backup(28, 9031),
+    "rails.lost": lambda: rails.verify_lost([], False),
+    "rails.catch_up": lambda: rails.verify_catch_up(0, "g:9031:h", "g:9031:h", 9003),
+    "R12": lambda: r.verify_full_walk(0, "end: g:9031 h\nstop: end\n9031 checked, 0 not on the chain\n"),
 })
 PLANTED.update({
     "rails.recovering": lambda: rails.verify_recovering(200, {"markets": []}),
@@ -71,6 +79,14 @@ PLANTED.update({
     "rails.marker_present": lambda: rails.verify_marker(1, True),
     "rails.marker_absent": lambda: rails.verify_marker(0, False),
     "rails.writable": lambda: rails.verify_writable(1, "touch: cannot touch '/var/lib/fbx/probe': Permission denied"),
+    "rails.live": lambda: rails.verify_live_recovering(503, {"code": "recovering", "state": "recovering"}),
+    "rails.custody_refused": lambda: rails.verify_custody_refused(200, {"withdrawals": []}),
+    "rails.custody_served": lambda: rails.verify_custody_served(503, {"code": "recovering"}),
+    "rails.backed_up": lambda: rails.verify_backed_up(0, "ERROR: [082]: WAL segment was not archived before the 120000ms timeout"),
+    "rails.ahead": lambda: rails.verify_archive_ahead_of_backup(28, 28),
+    "rails.lost": lambda: rails.verify_lost(["g14m_postgres"], False),
+    "rails.catch_up": lambda: rails.verify_catch_up(0, "g:9031:h", "g:9031:h", 0),
+    "R12": lambda: r.verify_full_walk(1, "stop: segment g/1 is not its defined segment\n"),
 })
 for step in GOOD:
     try:
@@ -232,11 +248,19 @@ if journal.count("$fbx$") != 2 * rails.LINES or "fbx_acquire" not in journal:
     print("FAIL rails: the journal load does not append exactly the vector lines")
 else:
     print("PASS rails: the journal load appends the vector's first lines under one lease")
-order = ["rails.stack", "rails.restore_marked", "rails.serve_refused_while_rails_run", "rails.pause_by_tool_then_serve", "rails.early_resume_refused",
-         "rails.R12_full_walk", "rails.two_key_resume_accepted", "rails.breach_marker_written_database_write_fails",
-         "rails.marker_honoured_after_clean_audit", "rails.removal_then_resume_accepted"]
-planted_for = {n: PLANTED[k] for n, k in zip(order, ("rails.writable", "rails.marker_present", "rails.recovering", "rails.open", "rails.early", "rails.writable",
-                                                     "rails.accepted", "rails.unrecorded", "rails.marked", "rails.accepted"))}
+order = [name for name, _ in rails.ORDER]
+planted_for = {name: PLANTED[key] for name, key in rails.ORDER}
+for name in ("rails.R4_recovery_marked", "rails.custody_refused_while_recovering", "rails.custody_served_after_the_pauses", "rails.R4_restore_database",
+             "rails.R6_catch_up", "rails.R1_fence"):
+    if name not in order:
+        failures += 1
+        print(f"FAIL rails: the drill has no step {name}")
+if order.index("rails.R4_recovery_marked") != order.index("rails.R4_restore_database") + 1 or order.index("rails.R4_recovery_marked") > order.index("rails.R6_catch_up"):
+    failures += 1
+    print("FAIL rails: the marker is not checked right after R4, before R6 writes it again")
+if not order.index("rails.custody_refused_while_recovering") < order.index("rails.pause_by_tool_then_serve") < order.index("rails.custody_served_after_the_pauses"):
+    failures += 1
+    print("FAIL rails: custody is not refused before the pauses and served after them")
 for name in order:
     ran = []
 

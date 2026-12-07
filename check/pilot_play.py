@@ -377,6 +377,19 @@ def wipe_and_restart(run, image):
             problems.append(f"restart removed {volume}")
     if not host.exists("/opt/fbx/state/secrets/master_key"):
         problems.append("restart removed /opt/fbx/state")
+    probe = AWS / "pilot-host-state.sh"
+    expected = {"/opt/fbx/state": "true", "fbx_postgres": "true", "fbx_exchange-data": "true"}
+
+    def host_state():
+        r = docker("exec", "-i", host.name, "sh", "-s", stdin=probe.read_text(), check=False) if probe.is_file() else None
+        if r is None or r.returncode != 0:
+            problems.append(f"{probe.relative_to(ROOT)} did not run on the test host: {'missing' if r is None else (r.stdout + r.stderr)[-300:]}")
+            return {}
+        return dict(line.split("=", 1) for line in r.stdout.split() if "=" in line)
+
+    seen = host_state()
+    if any(seen.get(name) != value for name, value in expected.items()):
+        problems.append(f"before the wipe the rollout's host probe saw {seen}, not {expected}")
     wipe = AWS / "pilot-wipe.sh"
     if not wipe.is_file():
         problems.append(f"{wipe.relative_to(ROOT)} does not exist")
@@ -389,6 +402,9 @@ def wipe_and_restart(run, image):
                 problems.append(f"after the wipe {volume} is still there")
         if host.exists("/opt/fbx/state"):
             problems.append("after the wipe /opt/fbx/state is still there")
+        seen = host_state()
+        if any(seen.get(name) != "false" for name in expected):
+            problems.append(f"after the wipe the rollout's host probe saw {seen}, not all false")
         calls = sh(host.name, "cat /var/log/systemctl.calls", check=False).stdout.splitlines()
         if "stop fbx-pilot" not in calls:
             problems.append(f"the wipe did not stop the unit first: {calls}")
