@@ -19136,6 +19136,88 @@ async fn guarded_call(
     ticking(clock, internal_call(router.clone(), method, path, None)).await
 }
 
+async fn closed_while_recovering(
+    clock: &Arc<ManualClock>,
+    name: &str,
+    router: &axum::Router,
+    calls: &[(&'static str, &'static str)],
+    open: &[(&str, &str)],
+) {
+    assert!(!calls.is_empty(), "{name} lists its calls");
+    for (method, path) in calls.iter().copied().chain([("GET", "/v1/status")]) {
+        if open.contains(&(method, path)) {
+            continue;
+        }
+        let (status, body) = guarded_call(clock, router, method, path).await;
+        assert_eq!(
+            (
+                status,
+                body["code"].as_str(),
+                body["state"].as_str(),
+                body["outcome"].as_str()
+            ),
+            (
+                503,
+                Some("recovering"),
+                Some("recovering"),
+                Some("not_applied")
+            ),
+            "{name} {method} {path} answers recovering while a rail runs: {body}"
+        );
+    }
+    let (status, body) = guarded_call(clock, router, "GET", "/v1/live").await;
+    assert_eq!(
+        (status, body["state"].as_str()),
+        (200, Some("recovering")),
+        "{name}: live says the process answers: {body}"
+    );
+}
+
+async fn custody_withdrawals(
+    clock: &Arc<ManualClock>,
+    custody: &axum::Router,
+    rail: &str,
+) -> (u16, Value) {
+    guarded_call(
+        clock,
+        custody,
+        "GET",
+        &format!("/internal/v1/withdrawals?rail={rail}"),
+    )
+    .await
+}
+
+async fn named_money_calls_closed(clock: &Arc<ManualClock>, custody: &axum::Router) {
+    for path in [
+        "/internal/v1/withdrawals?rail=BTC/bitcoin",
+        "/internal/v1/authorize",
+        "/internal/v1/credit",
+        "/internal/v1/broadcast",
+        "/internal/v1/sent",
+    ] {
+        let method = if path.contains("withdrawals") {
+            "GET"
+        } else {
+            "POST"
+        };
+        let (status, body) = guarded_call(clock, custody, method, path).await;
+        assert_eq!(
+            (status, body["code"].as_str()),
+            (503, Some("recovering")),
+            "custody {path} is closed: {body}"
+        );
+    }
+}
+
+async fn serving_after_the_pauses(clock: &Arc<ManualClock>, name: &str, router: &axum::Router) {
+    let (status, body) = guarded_call(clock, router, "GET", "/v1/live").await;
+    assert_eq!(
+        (status, body["state"].as_str()),
+        (200, Some("serving")),
+        "{name}: live after the pauses: {body}"
+    );
+}
+
 #[tokio::test]
 async fn a_restored_exchange_closes_every_call_on_every_internal_listener_but_the_pause_until_every_rail_is_paused()
  {
@@ -19171,54 +19253,10 @@ async fn a_restored_exchange_closes_every_call_on_every_internal_listener_but_th
         ("verifier", &verifier, fbx_api::internal::verifier_calls()),
     ];
     for (name, router, calls) in &listeners {
-        assert!(!calls.is_empty(), "{name} lists its calls");
-        for (method, path) in calls.iter().copied().chain([("GET", "/v1/status")]) {
-            if *name == "operator" && open.contains(&(method, path)) {
-                continue;
-            }
-            let (status, body) = guarded_call(&clock, router, method, path).await;
-            assert_eq!(
-                (
-                    status,
-                    body["code"].as_str(),
-                    body["state"].as_str(),
-                    body["outcome"].as_str()
-                ),
-                (
-                    503,
-                    Some("recovering"),
-                    Some("recovering"),
-                    Some("not_applied")
-                ),
-                "{name} {method} {path} answers recovering while a rail runs: {body}"
-            );
-        }
-        let (status, body) = guarded_call(&clock, router, "GET", "/v1/live").await;
-        assert_eq!(
-            (status, body["state"].as_str()),
-            (200, Some("recovering")),
-            "{name}: live says the process answers: {body}"
-        );
+        let kept_open: &[(&str, &str)] = if *name == "operator" { &open } else { &[] };
+        closed_while_recovering(&clock, name, router, calls, kept_open).await;
     }
-    for path in [
-        "/internal/v1/withdrawals?rail=BTC/bitcoin",
-        "/internal/v1/authorize",
-        "/internal/v1/credit",
-        "/internal/v1/broadcast",
-        "/internal/v1/sent",
-    ] {
-        let method = if path.contains("withdrawals") {
-            "GET"
-        } else {
-            "POST"
-        };
-        let (status, body) = guarded_call(&clock, &custody, method, path).await;
-        assert_eq!(
-            (status, body["code"].as_str()),
-            (503, Some("recovering")),
-            "custody {path} is closed: {body}"
-        );
-    }
+    named_money_calls_closed(&clock, &custody).await;
     let (status, identity) = guarded_call(&clock, &operator, "GET", "/operator/v1/identity").await;
     assert_eq!(status, 200, "the pin read stays open: {identity}");
     let pin = fbx_operator::Pin::parse(&identity.to_string()).expect("a pin");
@@ -19244,13 +19282,7 @@ async fn a_restored_exchange_closes_every_call_on_every_internal_listener_but_th
         "a two-key resume is closed while recovering: {answer}"
     );
     for (nonce, rail) in (0x6000_u128..).zip(&rails) {
-        let (status, body) = guarded_call(
-            &clock,
-            &custody,
-            "GET",
-            &format!("/internal/v1/withdrawals?rail={rail}"),
-        )
-        .await;
+        let (status, body) = custody_withdrawals(&clock, &custody, rail).await;
         assert_eq!(
             (status, body["code"].as_str()),
             (503, Some("recovering")),
@@ -19269,25 +19301,14 @@ async fn a_restored_exchange_closes_every_call_on_every_internal_listener_but_th
         assert_eq!(status, 200, "{rail}: one key pauses it: {answer}");
     }
     for rail in &rails {
-        let (status, body) = guarded_call(
-            &clock,
-            &custody,
-            "GET",
-            &format!("/internal/v1/withdrawals?rail={rail}"),
-        )
-        .await;
+        let (status, body) = custody_withdrawals(&clock, &custody, rail).await;
         assert_eq!(
             status, 200,
             "custody withdrawals for {rail} after the pauses: {body}"
         );
     }
     for (name, router, _) in &listeners {
-        let (status, body) = guarded_call(&clock, router, "GET", "/v1/live").await;
-        assert_eq!(
-            (status, body["state"].as_str()),
-            (200, Some("serving")),
-            "{name}: live after the pauses: {body}"
-        );
+        serving_after_the_pauses(&clock, name, router).await;
     }
     assert!(
         !dir.path().join("recovery-pending").exists(),
