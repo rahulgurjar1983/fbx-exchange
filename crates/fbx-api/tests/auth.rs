@@ -1840,13 +1840,21 @@ impl Opened {
     }
 
     async fn resend(&self, from: &str, address: &str) -> (StatusCode, Value) {
-        self.submit(from, "verification", &json!({"method": "code", "email": address}))
-            .await
+        self.submit(
+            from,
+            "verification",
+            &json!({"method": "code", "email": address}),
+        )
+        .await
     }
 
     async fn code(&self, from: &str) -> (StatusCode, Value) {
-        self.submit(from, "verification", &json!({"method": "code", "code": "123456"}))
-            .await
+        self.submit(
+            from,
+            "verification",
+            &json!({"method": "code", "code": "123456"}),
+        )
+        .await
     }
 
     async fn submit(&self, from: &str, flow: &str, body: &Value) -> (StatusCode, Value) {
@@ -1855,11 +1863,17 @@ impl Opened {
             .send(
                 Method::POST,
                 &format!("/auth/self-service/{flow}?flow=f"),
-                &[("content-type", "application/json"), ("x-forwarded-for", from)],
+                &[
+                    ("content-type", "application/json"),
+                    ("x-forwarded-for", from),
+                ],
                 body.to_string().as_bytes(),
             )
             .await;
-        (status, serde_json::from_slice(&answer).unwrap_or(Value::Null))
+        (
+            status,
+            serde_json::from_slice(&answer).unwrap_or(Value::Null),
+        )
     }
 }
 
@@ -1870,7 +1884,10 @@ fn weak_passwords_refused() -> Answer {
         {
             return json_answer(StatusCode::BAD_REQUEST, &json!({"ui": {"messages": []}}));
         }
-        json_answer(StatusCode::OK, &json!({"id": "flow-1", "ui": {"nodes": []}}))
+        json_answer(
+            StatusCode::OK,
+            &json!({"id": "flow-1", "ui": {"nodes": []}}),
+        )
     })
 }
 
@@ -1941,7 +1958,9 @@ async fn open_registration_refuses_the_sign_up_over_one_networks_hourly_limit_in
     let from = "203.0.113.7";
     for n in 0..2 {
         assert_eq!(
-            open.register(from, &format!("person{n}@example.test")).await.0,
+            open.register(from, &format!("person{n}@example.test"))
+                .await
+                .0,
             StatusCode::OK
         );
     }
@@ -1971,7 +1990,8 @@ async fn open_registration_refuses_the_sign_up_over_one_networks_hourly_limit_in
 }
 
 #[tokio::test]
-async fn open_registration_sends_one_address_no_more_codes_than_its_hourly_limit_whatever_its_case() {
+async fn open_registration_sends_one_address_no_more_codes_than_its_hourly_limit_whatever_its_case()
+{
     let public = Stub::start(weak_passwords_refused()).await;
     let admin = Stub::start(identity(&[])).await;
     let open = Opened::start(
@@ -2020,7 +2040,8 @@ async fn open_registration_sends_one_address_no_more_codes_than_its_hourly_limit
 }
 
 #[tokio::test]
-async fn open_registration_sends_one_network_no_more_codes_than_its_hourly_limit_across_addresses() {
+async fn open_registration_sends_one_network_no_more_codes_than_its_hourly_limit_across_addresses()
+{
     let public = Stub::start(weak_passwords_refused()).await;
     let admin = Stub::start(identity(&[])).await;
     let open = Opened::start(
@@ -2046,7 +2067,10 @@ async fn open_registration_sends_one_network_no_more_codes_than_its_hourly_limit
         "{v}"
     );
     assert!(
-        v["message"].as_str().expect("words").contains("your network"),
+        v["message"]
+            .as_str()
+            .expect("words")
+            .contains("your network"),
         "{v}"
     );
     assert_eq!(posts(&public), 3);
@@ -2116,7 +2140,9 @@ async fn open_registration_pauses_at_the_days_ceiling_and_a_refused_sign_up_does
     );
     for n in 0..2 {
         assert_eq!(
-            open.register("203.0.113.5", &format!("p{n}@example.test")).await.0,
+            open.register("203.0.113.5", &format!("p{n}@example.test"))
+                .await
+                .0,
             StatusCode::OK
         );
     }
@@ -2135,7 +2161,8 @@ async fn open_registration_pauses_at_the_days_ceiling_and_a_refused_sign_up_does
 }
 
 #[tokio::test]
-async fn open_registration_pauses_emailed_codes_at_the_days_ceiling_and_a_typed_code_still_passes() {
+async fn open_registration_pauses_emailed_codes_at_the_days_ceiling_and_a_typed_code_still_passes()
+{
     let public = Stub::start(weak_passwords_refused()).await;
     let admin = Stub::start(identity(&[])).await;
     let open = Opened::start(
@@ -2149,7 +2176,9 @@ async fn open_registration_pauses_emailed_codes_at_the_days_ceiling_and_a_typed_
     .await;
     for n in 0..2 {
         assert_eq!(
-            open.resend("203.0.113.1", &format!("p{n}@example.test")).await.0,
+            open.resend("203.0.113.1", &format!("p{n}@example.test"))
+                .await
+                .0,
             StatusCode::OK
         );
     }

@@ -19902,7 +19902,10 @@ async fn feedback_refuses_nothing_to_say_too_long_markup_and_control_characters_
     let refused = [
         ("", "say something"),
         ("   \n ", "say something"),
-        (&"x".repeat(fbx_budget::FEEDBACK_MAX_CHARS + 1), "2,000 characters"),
+        (
+            &"x".repeat(fbx_budget::FEEDBACK_MAX_CHARS + 1),
+            "2,000 characters",
+        ),
         ("see <b>this</b>", "< or >"),
         ("a\u{7}bell", "control characters"),
         ("a\u{1b}[31mred", "control characters"),
@@ -19934,7 +19937,11 @@ async fn feedback_refuses_nothing_to_say_too_long_markup_and_control_characters_
         json!({"message": "ok", "may_reply": false, "view": "account", "extra": 1}),
     ] {
         let (status, v) = post_feedback(&s, "203.0.113.40", &body, None).await;
-        assert_eq!((status, v["code"].as_str()), (400, Some("feedback")), "{body}: {v}");
+        assert_eq!(
+            (status, v["code"].as_str()),
+            (400, Some("feedback")),
+            "{body}: {v}"
+        );
     }
     assert_eq!(
         stored_feedback(&s).await.len(),
@@ -19961,7 +19968,8 @@ async fn feedback_that_is_not_json_is_refused_and_a_browser_cannot_send_it_acros
 }
 
 #[tokio::test]
-async fn a_signed_in_testers_feedback_carries_their_account_and_a_stale_cookie_is_still_taken_without_one() {
+async fn a_signed_in_testers_feedback_carries_their_account_and_a_stale_cookie_is_still_taken_without_one()
+ {
     let page = page_server(false).await;
     let (status, v) = post_feedback(
         &page.s,
@@ -20026,7 +20034,11 @@ async fn feedback_is_limited_per_account_and_per_network_and_a_limit_names_the_w
         assert_eq!(status, 200, "{n}: {v}");
     }
     let (status, v) = post_feedback(&page.s, "203.0.113.77", &body, None).await;
-    assert_eq!((status, v["code"].as_str()), (429, Some("feedback_rate")), "{v}");
+    assert_eq!(
+        (status, v["code"].as_str()),
+        (429, Some("feedback_rate")),
+        "{v}"
+    );
     let (status, v) = post_feedback(&page.s, "203.0.113.78", &body, None).await;
     assert_eq!(status, 200, "another network is not held back: {v}");
 }
@@ -20052,7 +20064,11 @@ async fn feedback_pauses_at_the_days_ceiling() {
         assert_eq!(post_feedback(&s, &from, &body, None).await.0, 200);
     }
     let (status, v) = post_feedback(&s, "203.0.113.60", &body, None).await;
-    assert_eq!((status, v["code"].as_str()), (429, Some("feedback_paused")), "{v}");
+    assert_eq!(
+        (status, v["code"].as_str()),
+        (429, Some("feedback_paused")),
+        "{v}"
+    );
     assert_eq!(
         v["message"].as_str(),
         Some("feedback is paused for today; try again tomorrow")
@@ -20061,7 +20077,8 @@ async fn feedback_pauses_at_the_days_ceiling() {
 }
 
 #[tokio::test]
-async fn the_faucet_pays_no_more_claims_in_a_day_than_its_ceiling_and_a_refused_claim_keeps_no_place() {
+async fn the_faucet_pays_no_more_claims_in_a_day_than_its_ceiling_and_a_refused_claim_keeps_no_place()
+ {
     let p = parts().await;
     let s = serve_with(
         p,
@@ -20095,7 +20112,11 @@ async fn the_faucet_pays_no_more_claims_in_a_day_than_its_ceiling_and_a_refused_
         "the refused claim kept no place in the day: {v}"
     );
     let (status, v) = s.call(&keys[2], "POST", "/v1/faucet", Value::Null).await;
-    assert_eq!((status, v["code"].as_str()), (429, Some("faucet_paused")), "{v}");
+    assert_eq!(
+        (status, v["code"].as_str()),
+        (429, Some("faucet_paused")),
+        "{v}"
+    );
     assert_eq!(
         v["message"].as_str(),
         Some("the faucet has paid its limit for today; try again tomorrow")

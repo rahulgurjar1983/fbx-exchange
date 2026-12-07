@@ -4399,11 +4399,15 @@ async fn feedback_command(keys_url: &str, args: &[&str]) -> std::process::Output
 }
 
 #[tokio::test]
-async fn the_feedback_command_prints_new_feedback_once_and_all_on_request_and_refuses_a_bad_argument() {
+async fn the_feedback_command_prints_new_feedback_once_and_all_on_request_and_refuses_a_bad_argument()
+ {
     let (keys_url, _dir, _master, _keys) = bare_key_store().await;
     let out = feedback_command(&keys_url, &[]).await;
     assert!(out.status.success(), "{}", stderr(&out));
-    assert!(out.stdout.is_empty(), "a store with no feedback prints nothing");
+    assert!(
+        out.stdout.is_empty(),
+        "a store with no feedback prints nothing"
+    );
     let keys = Keys::new(
         connect(&keys_url).await,
         fbx_api::keys::MasterKey::from_bytes([1; 32]),
@@ -4430,16 +4434,25 @@ async fn the_feedback_command_prints_new_feedback_once_and_all_on_request_and_re
     assert_eq!(lines[0]["agent"], "Browser/1.0");
     assert_eq!(lines[0]["may_reply"], false);
     assert_eq!(lines[0]["identity"], Value::Null);
-    assert!(lines[0]["received_at"].as_str().is_some_and(|t| t.ends_with('Z')));
+    assert!(
+        lines[0]["received_at"]
+            .as_str()
+            .is_some_and(|t| t.ends_with('Z'))
+    );
     let again = feedback_command(&keys_url, &[]).await;
-    assert!(again.status.success() && again.stdout.is_empty(), "listed once");
+    assert!(
+        again.status.success() && again.stdout.is_empty(),
+        "listed once"
+    );
     let all = feedback_command(&keys_url, &["--all"]).await;
-    assert_eq!(String::from_utf8(all.stdout).expect("text").lines().count(), 1);
+    assert_eq!(
+        String::from_utf8(all.stdout).expect("text").lines().count(),
+        1
+    );
     let bad = feedback_command(&keys_url, &["--everything"]).await;
     assert!(!bad.status.success() && bad.stdout.is_empty());
     assert!(stderr(&bad).contains("--everything"), "{}", stderr(&bad));
 }
-
 
 #[tokio::test]
 async fn the_key_command_refuses_a_bad_argument_by_name_before_it_connects() {
@@ -6373,7 +6386,10 @@ async fn an_open_registration_setting_that_cannot_work_refuses_the_start_naming_
         }
         let mut x = exchange_with(SYNCED, &overrides).await;
         let stderr = x.exit().await;
-        assert!(stderr.contains("FBX_OPEN_REGISTRATION"), "{value:?}: {stderr}");
+        assert!(
+            stderr.contains("FBX_OPEN_REGISTRATION"),
+            "{value:?}: {stderr}"
+        );
     }
 }
 

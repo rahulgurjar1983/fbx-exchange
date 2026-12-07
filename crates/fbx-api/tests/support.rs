@@ -34,13 +34,25 @@ async fn keys(url: &str) -> Keys {
 }
 
 #[tokio::test]
-async fn a_daily_counter_takes_places_only_below_its_ceiling_and_a_given_back_place_is_free_again() {
+async fn a_daily_counter_takes_places_only_below_its_ceiling_and_a_given_back_place_is_free_again()
+{
     let (url, _db) = database().await;
     let keys = keys(&url).await;
-    assert!(keys.take_daily(Count::Registrations, 2).await.expect("take"));
-    assert!(keys.take_daily(Count::Registrations, 2).await.expect("take"));
     assert!(
-        !keys.take_daily(Count::Registrations, 2).await.expect("take"),
+        keys.take_daily(Count::Registrations, 2)
+            .await
+            .expect("take")
+    );
+    assert!(
+        keys.take_daily(Count::Registrations, 2)
+            .await
+            .expect("take")
+    );
+    assert!(
+        !keys
+            .take_daily(Count::Registrations, 2)
+            .await
+            .expect("take"),
         "a third place under a ceiling of two"
     );
     assert!(
@@ -50,8 +62,17 @@ async fn a_daily_counter_takes_places_only_below_its_ceiling_and_a_given_back_pl
     keys.give_back_daily(Count::Registrations)
         .await
         .expect("give back");
-    assert!(keys.take_daily(Count::Registrations, 2).await.expect("take"));
-    assert!(!keys.take_daily(Count::Registrations, 2).await.expect("take"));
+    assert!(
+        keys.take_daily(Count::Registrations, 2)
+            .await
+            .expect("take")
+    );
+    assert!(
+        !keys
+            .take_daily(Count::Registrations, 2)
+            .await
+            .expect("take")
+    );
 }
 
 #[tokio::test]
@@ -70,13 +91,12 @@ async fn a_daily_counter_starts_again_on_the_next_utc_day_and_never_goes_below_z
         "the next day's counter starts at zero"
     );
     for _ in 0..3 {
-        keys.give_back_daily(Count::Emails).await.expect("give back");
+        keys.give_back_daily(Count::Emails)
+            .await
+            .expect("give back");
     }
     let held: i32 = admin
-        .query_one(
-            "SELECT min(n) FROM daily_count WHERE kind = 'emails'",
-            &[],
-        )
+        .query_one("SELECT min(n) FROM daily_count WHERE kind = 'emails'", &[])
         .await
         .expect("a count")
         .get(0);
@@ -135,7 +155,10 @@ async fn feedback_is_stored_whole_with_its_account_and_listed_once_as_new() {
         Some(format!("{:032x}", account.get()).as_str())
     );
     assert!(new[0].may_reply);
-    assert_eq!((new[0].view.as_str(), new[0].agent.as_str()), ("account", "Browser/1.0"));
+    assert_eq!(
+        (new[0].view.as_str(), new[0].agent.as_str()),
+        ("account", "Browser/1.0")
+    );
     assert_eq!(new[1].identity, None);
     assert_eq!(new[1].account, None);
     assert!(!new[1].may_reply);
