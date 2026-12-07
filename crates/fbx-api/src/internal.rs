@@ -167,6 +167,25 @@ fn operator() -> Routes {
         .post("/operator/v1/suspense_credit", suspense_credit)
         .post("/operator/v1/house_adjust", house_adjust)
         .post("/operator/v1/limits_change", limits_change)
+        .get("/operator/v1/identity", identity)
+        .post(
+            "/operator/v1/pilot/pilot_account_enrolled",
+            pilot_account_enrolled,
+        )
+        .post("/operator/v1/pilot/owner_wallet_added", owner_wallet_added)
+        .post(
+            "/operator/v1/pilot/owner_wallet_removed",
+            owner_wallet_removed,
+        )
+        .post(
+            "/operator/v1/pilot/owner_wallet_confirmed",
+            owner_wallet_confirmed,
+        )
+        .post("/operator/v1/pilot/house_address", pilot_house_address)
+        .post("/operator/v1/pilot/rail_paused", rail_paused)
+        .post("/operator/v1/pilot/rail_resumed", rail_resumed)
+        .post("/operator/v1/pilot/rail_closing", rail_closing)
+        .post("/operator/v1/pilot/attempt_resolved", attempt_resolved)
 }
 
 fn verifier() -> Routes {
@@ -958,6 +977,104 @@ async fn house_adjust(
         Ok(answer) => answered(answer.position, answer.first),
         Err(error) => failed(&error),
     }
+}
+
+async fn identity(State(service): State<crate::http::ServiceHandle>) -> Reply {
+    match service.operator_identity().await {
+        Ok(answer) => (StatusCode::OK, axum::Json(answer)),
+        Err(error) => failed(&error),
+    }
+}
+
+/// Writes an operator-signed pilot record of `kind` from its journaled body (plan 1zq). A body
+/// the kind's grammar refuses is malformed; a `rail_paused` with a cause the custody service
+/// writes is refused here, since an operator's pause carries cause `operator`; the writer checks
+/// the signatures, their count and the nonce.
+async fn pilot_record(
+    service: &crate::http::ServiceHandle,
+    kind: &str,
+    request: Result<axum::Json<serde_json::Value>, JsonRejection>,
+) -> Reply {
+    let Ok(axum::Json(body)) = request else {
+        return malformed();
+    };
+    let Ok(event) = fbx_journal::CustodyEvent::from_operator_body(kind, &body) else {
+        return malformed();
+    };
+    if kind == "rail_paused"
+        && body.get("cause").and_then(serde_json::Value::as_str) != Some("operator")
+    {
+        return failed(&crate::CustodyError::Refused(
+            "an operator's pause has cause operator".to_owned(),
+        ));
+    }
+    match service.pilot_record_answer(event).await {
+        Ok(answer) => answered(answer.position, answer.first),
+        Err(error) => failed(&error),
+    }
+}
+
+async fn pilot_account_enrolled(
+    State(service): State<crate::http::ServiceHandle>,
+    request: Result<axum::Json<serde_json::Value>, JsonRejection>,
+) -> Reply {
+    pilot_record(&service, "pilot_account_enrolled", request).await
+}
+
+async fn owner_wallet_added(
+    State(service): State<crate::http::ServiceHandle>,
+    request: Result<axum::Json<serde_json::Value>, JsonRejection>,
+) -> Reply {
+    pilot_record(&service, "owner_wallet_added", request).await
+}
+
+async fn owner_wallet_removed(
+    State(service): State<crate::http::ServiceHandle>,
+    request: Result<axum::Json<serde_json::Value>, JsonRejection>,
+) -> Reply {
+    pilot_record(&service, "owner_wallet_removed", request).await
+}
+
+async fn owner_wallet_confirmed(
+    State(service): State<crate::http::ServiceHandle>,
+    request: Result<axum::Json<serde_json::Value>, JsonRejection>,
+) -> Reply {
+    pilot_record(&service, "owner_wallet_confirmed", request).await
+}
+
+async fn pilot_house_address(
+    State(service): State<crate::http::ServiceHandle>,
+    request: Result<axum::Json<serde_json::Value>, JsonRejection>,
+) -> Reply {
+    pilot_record(&service, "house_address", request).await
+}
+
+async fn rail_paused(
+    State(service): State<crate::http::ServiceHandle>,
+    request: Result<axum::Json<serde_json::Value>, JsonRejection>,
+) -> Reply {
+    pilot_record(&service, "rail_paused", request).await
+}
+
+async fn rail_resumed(
+    State(service): State<crate::http::ServiceHandle>,
+    request: Result<axum::Json<serde_json::Value>, JsonRejection>,
+) -> Reply {
+    pilot_record(&service, "rail_resumed", request).await
+}
+
+async fn rail_closing(
+    State(service): State<crate::http::ServiceHandle>,
+    request: Result<axum::Json<serde_json::Value>, JsonRejection>,
+) -> Reply {
+    pilot_record(&service, "rail_closing", request).await
+}
+
+async fn attempt_resolved(
+    State(service): State<crate::http::ServiceHandle>,
+    request: Result<axum::Json<serde_json::Value>, JsonRejection>,
+) -> Reply {
+    pilot_record(&service, "attempt_resolved", request).await
 }
 
 async fn limits_change(

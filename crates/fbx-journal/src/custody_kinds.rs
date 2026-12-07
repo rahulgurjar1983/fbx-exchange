@@ -1146,6 +1146,47 @@ impl CustodyEvent {
         Ok(())
     }
 
+    /// Parses the body of a record an operator signs in a mainnet journal (record format 2,
+    /// "Pilot signatures"), `operators` included, as the journal holds it: one of the eight
+    /// signed pilot kinds, the mainnet `house_address` or a pilot-rules seat `deposit_address`
+    /// (plan 1zr section 4), whose account is outside the body.
+    ///
+    /// # Errors
+    ///
+    /// Fails for another kind, or a body its kind's grammar refuses.
+    pub fn from_operator_body(kind: &str, body: &Value) -> Result<Self, JournalError> {
+        const SIGNED: [&str; 10] = [
+            "pilot_account_enrolled",
+            "owner_wallet_added",
+            "owner_wallet_removed",
+            "owner_wallet_confirmed",
+            "attempt_resolved",
+            "rail_paused",
+            "rail_resumed",
+            "rail_closing",
+            "house_address",
+            "deposit_address",
+        ];
+        if !SIGNED.contains(&kind) {
+            return Err(JournalError::new("not an operator-signed pilot kind", kind));
+        }
+        let event = Self::from_value(kind, body)
+            .ok_or_else(|| JournalError::new("not a mainnet operator body", kind))??;
+        if event.kind() != kind || !matches!(event, Self::Pilot(_)) {
+            return Err(JournalError::new("not a mainnet operator body", kind));
+        }
+        Ok(event)
+    }
+
+    /// The record's body as the journal writes it, `operators` included.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the event cannot be written as a body.
+    pub fn body_value(&self) -> Result<Value, JournalError> {
+        self.to_value()
+    }
+
     pub(crate) fn from_value(kind: &str, value: &Value) -> Option<Result<Self, JournalError>> {
         if let Some(event) = PilotEvent::parse(kind, value) {
             return Some(event.map(|event| Self::Pilot(Box::new(event))));

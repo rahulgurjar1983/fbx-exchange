@@ -75,6 +75,14 @@ workspace "fbx-exchange" "A frequent batch auction exchange: matching, API, reco
                     }
                 }
             }
+            tool = container "Operator tool" "The fbx-operator command line on an operator's own device: builds a signed pilot record, shows it in plain words, signs it through ssh-agent and submits it; it holds no server setting and never reads a private key" "Rust" {
+                opcli = component "fbx-operator" "Drafts each operator-signed pilot record, checks it against the operator's pinned journal, signs it through ssh-agent and posts it to the operator listener" "Rust" {
+                    properties {
+                        "crate" "fbx-operator"
+                        "patterns" "Keys stay with their holder: signatures come from the operator's ssh-agent, so the tool never sees a private key; Pin before sign: a record for another journal, generation or network is refused before anything is signed; Stop is easier than start: either key alone pauses a rail, resuming needs both"
+                    }
+                }
+            }
             setup = container "Shard setup" "One-shot jobs: the databases and key-store role, the journal, writer role and bucket, the exchange's bucket user, and in the local stack the Kratos role and database" "Rust, psql, mc" {
                 properties {
                     "compose" "databases, install, storage, kratos-database"
@@ -148,6 +156,9 @@ workspace "fbx-exchange" "A frequent batch auction exchange: matching, API, reco
         identity -> mail "Sends verification codes, never links" "SMTP"
         operator -> setup "Runs once per shard" "Docker Compose"
         operator -> server "Watches health, the clock and the logs" "logs, /v1/markets"
+        operator -> opcli "Reads, signs and submits signed pilot records" "command line, ssh-agent"
+        opcli -> api "Submits signed pilot records and reads the journal's identity" "HTTPS, mutual TLS, operator listener"
+        opcli -> journal "Builds each record's signed message and checks its signatures" "Rust"
         auditor -> bucket "Reads the archived records and checks the chain" "S3"
         builder -> common "Copies check/repodocs.py from" "git"
         builder -> github "Pushes branches and opens draft pull requests" "git, gh"
@@ -169,6 +180,10 @@ workspace "fbx-exchange" "A frequent batch auction exchange: matching, API, reco
             autolayout lr
         }
         component server "server" "Inside the exchange server: the crates and the order a request takes" {
+            include *
+            autolayout lr
+        }
+        component tool "tool" "Inside the operator tool: how a signed pilot record is built, signed and submitted" {
             include *
             autolayout lr
         }
