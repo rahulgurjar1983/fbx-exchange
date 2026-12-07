@@ -32,10 +32,11 @@ vectors and plants through the release binary, also replays this plan's (slice 0
 - **Launch fields.** 1zr adds `pilot_rules`; this plan adds none (only the `limits` member).
 - **Encoding 4.** This plan's three `pilot` fields are appended after 1zr's four (`sender_nonces`
   last), so 1zr's order stands.
-- **Vectors.** Slice 0 regenerates, in its tests commit, `record_lines_mainnet.json` (after 1zr's S1
-  regeneration) and both journals of `record_lines_pilot_eth.json` (`mainnet_usdt`,
-  `rehearsal_sepolia`) with five-key `limits` and the new launch values, and adds the `deposit_day`
-  journal of 3.2 to `record_lines_pilot_eth.json` as a third, rehearsal, journal. Each new named check
+- **Vectors.** Slice 0 regenerates, in its tests commit, the rehearsal journal of
+  `record_lines_pilot_eth.json` (`rehearsal_sepolia`) with five-key `limits` and the new launch
+  values, and adds the `deposit_day` journal of 3.2 to it as a third, rehearsal, journal. The
+  mainnet-rails journals (`record_lines_mainnet.json`, `mainnet_usdt`) keep their four-key form
+  until slice 1 (section 4, slice 0 build choices). Each new named check
   gets a plant in 1zr's pilot-eth plant set, with its valid control, per 1zr section 9's rule.
 - **House operations.** 1zr's sweeps and top-ups move no N, `day` or `exchange_day` (1zr section 4),
   and they move no `deposit_day` either: they are not credits to an account. R1 to R3 apply to
@@ -443,7 +444,7 @@ not limit it more than any seat. The limits are the bot's own (plan 1zl, policy 
 Each slice is plan → failing tests (their own commit) → code. Each test below fails on today's main
 for the reason given. Days are agent-days, Codex rounds included (class A caps at four).
 
-### Slice 0: the format gate (Python only; fbx-exchange `check/` and vectors), 3 days
+### Slice 0: the format gate (fbx-exchange `check/`, vectors, the journal crate's reading, the writer's refusal), 3 days
 
 Built on top of 1zr S0 (section 0). Tests, in `check/journal_lines_selftest.py` (1zr's pilot-eth
 plant set, each plant after its valid control) and the regenerated vectors:
@@ -463,6 +464,55 @@ Wrong builds to try (each must turn a test red): count removals as giving room b
 arrival, not the record's `time`; apply step 4 before `unknown_origin`; let a `suspense_credited`
 skip `deposit_day`; measure the age from the `withdrawal_prepared`'s parent instead of the
 authorization's `time`; apply R1 to a cancel; keep the 50,000 maxima.
+
+**Slice 0 build choices (2026-12-07).** Each choice below was made on the reading that cannot
+lose or strand money. No pilot-rules journal can launch before gate G5, which waits on slices 0
+and 1 (`crates/fbx-api/src/launch_terms.rs`, `read`: a mainnet journal's terms are refused).
+
+- **The stage decision: no new stage; a second, independent switch.** 1zr S2's `STAGES` are one
+  line, S1, S2, `final`, and 1zr S4 sets `final` when the writer books gas. This slice's form
+  cannot be a fourth stage on that line: the writer replays every mainnet vector and refuses a
+  launch whose caps are not today's 50,000 pins (`check_pilot_caps`, `ledgers.rs`), so a
+  five-key mainnet vector may land only in slice 1, which teaches the writer the new caps, and
+  slice 1 may land before or after 1zr S4. So `MAINNET_FILE_STAGE` stays `S2`, `STAGES` is
+  unchanged, and `check/journal_lines.py` states the new axis as `DEPOSIT_DAY_MAINNET_LATER =
+  True`. While it is true, a journal whose rails are mainnet keeps the four-key `limits` and the
+  50,000 pins at every stage (the four-key form is required, the five-key form refused), in
+  `record_lines_mainnet.json` and in the pilot-eth `mainnet_usdt` journal alike; a rehearsal
+  journal takes the five-key form and the 3.3 launch values at once. Slice 1 sets it `False`
+  and regenerates both mainnet-rails journals in the same commit that teaches the writer;
+  then a mainnet journal takes the five-key form only. The selftest takes a mainnet journal in
+  each form under each setting and requires the other form to be refused by the named check.
+  **The guard widens:** `the_oracles_staged_mainnet_form_and_a_launchable_pilot_journal_never_coexist`
+  also fails while the switch is `True` and the launch path takes a mainnet or rehearsal
+  journal's terms, even at stage `final`.
+- **The `rehearsal_sepolia` journal is regenerated with the five-key launch.**
+  The writer still refuses every rehearsal journal (1zr S2, naming S5), so this changes no Rust
+  test. A third journal, `rehearsal_deposit_day`, on the regtest/anvil set, is the 3.2 journey.
+- **`net` binds before `deposit_day` at the launch values.** `net` is 50 USDT, `deposit_day` 100
+  USDT: a first account's credits cannot reach 100 while `net` has no room. So the journey's
+  `limits_changed` first raises USDT's `net` to its phase-2 value (3.5, within 3.3's maximum),
+  then the credits reach `deposit_day` exactly with room in `net`.
+- **The high-water time is one number over every record from the first `attempt_authorized`.**
+  Section 2.4 defines the age per attempt, and "replay keeps the high-water time as one number".
+  One number cannot be per attempt, so `time_high` is the latest record `time` from the first
+  authorization to the record; an attempt authorized after a clock step back looks older, never
+  younger. That errs toward the cancel, which has no age limit, and cannot strand money. Null
+  before any authorization.
+- **R1x is slice 2's.** Slice 0 takes R1, R2 and R3 only. The line checker refuses every
+  `withdrawal_prepared` of a `send` or `bump` older than 60 minutes; slice 2 adds R1x's
+  recovery preparation, with its own vectors, in the same commit as the writer.
+- **Encoding 4: the three fields come with plan 1zr's four.** The `pilot` map's three new keys
+  and each authorization's `time` are required exactly when plan 1zr's four keys are present,
+  and refused without them. A map without all seven is spec 1m's form, which the Rust encoder
+  writes until 1zr's S5. A map with 1zr's four and not 1zs's three is refused, so the one
+  format gate cannot be built half.
+- **The journal crate reads and writes both forms; the writer refuses the new one.**
+  `Limits` keeps the five-key form beside the four-key form without a change to `AssetLimits`;
+  a launch or upgrade whose terms are not pilot-rules but carry `deposit_day` is refused by the
+  crate. `check_pilot_launch` and `change_limits` refuse a `limits` map with `deposit_day`,
+  naming slice 1 (`DEPOSIT_DAY_LATER`, `crates/fbx-server/src/ledgers.rs`), as the writer
+  refuses every plan 1zr record until its slice.
 
 ### Slice 1: the writer's caps (fbx-journal, fbx-server, fbx-api), 3 days
 
