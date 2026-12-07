@@ -103,7 +103,7 @@ done
 images="${images%,}}"
 cfg="$here/ansible/ansible.cfg"
 [ -f "$cfg" ] || { echo "$cfg is missing" >&2; exit 1; }
-ssh_args="-o UserKnownHostsFile=$known -o StrictHostKeyChecking=yes -o ControlMaster=auto -o ControlPersist=120s"
+ssh_args="-o UserKnownHostsFile=$known -o StrictHostKeyChecking=yes -o ControlMaster=auto -o ControlPersist=120s -o IdentitiesOnly=yes"
 if [ -n "${FBX_PILOT_SSH_PROXY:-}" ]; then ssh_args="$ssh_args -o ProxyCommand=\"$FBX_PILOT_SSH_PROXY\""; fi
 play=(env -i PATH="$PATH" HOME="$HOME" LANG=C.UTF-8 ANSIBLE_CONFIG="$cfg" ANSIBLE_PRIVATE_KEY_FILE="$config/try-host-ssh" ANSIBLE_SSH_ARGS="$ssh_args")
 for variable in AWS_PROFILE AWS_REGION AWS_DEFAULT_REGION AWS_CONFIG_FILE AWS_SHARED_CREDENTIALS_FILE AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN; do
