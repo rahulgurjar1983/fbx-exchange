@@ -7156,6 +7156,32 @@ fn feedback_refused(words: impl Into<String>) -> ApiError {
     ApiError::new(StatusCode::BAD_REQUEST, "feedback", words)
 }
 
+fn feedback_sent(body: &[u8]) -> Result<(String, bool, String), ApiError> {
+    let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+    let exact = ["message", "may_reply", "view"]
+        .iter()
+        .all(|name| v.get(name).is_some())
+        && v.as_object().is_some_and(|fields| fields.len() == 3);
+    let (true, Some(message), Some(may_reply), Some(view)) = (
+        exact,
+        v.get("message").and_then(Value::as_str),
+        v.get("may_reply").and_then(Value::as_bool),
+        v.get("view").and_then(Value::as_str),
+    ) else {
+        return Err(feedback_refused(
+            "send a message, whether we may reply, and the page you were on",
+        ));
+    };
+    let message = match crate::support::clean_message(message) {
+        Ok(message) => message,
+        Err(unfit) => return Err(feedback_refused(unfit.words())),
+    };
+    if !crate::support::view_ok(view) {
+        return Err(feedback_refused("the page you were on is not one we know"));
+    }
+    Ok((message.to_owned(), may_reply, view.to_owned()))
+}
+
 async fn feedback(
     State(st): Shared,
     ConnectInfo(peer): Peer,
@@ -7191,28 +7217,10 @@ async fn feedback(
             ),
         ));
     }
-    let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-    let exact = ["message", "may_reply", "view"]
-        .iter()
-        .all(|name| v.get(name).is_some())
-        && v.as_object().is_some_and(|fields| fields.len() == 3);
-    let (true, Some(message), Some(may_reply), Some(view)) = (
-        exact,
-        v.get("message").and_then(Value::as_str),
-        v.get("may_reply").and_then(Value::as_bool),
-        v.get("view").and_then(Value::as_str),
-    ) else {
-        return st.error(feedback_refused(
-            "send a message, whether we may reply, and the page you were on",
-        ));
+    let (message, may_reply, view) = match feedback_sent(&body) {
+        Ok(sent) => sent,
+        Err(e) => return st.error(e),
     };
-    let message = match crate::support::clean_message(message) {
-        Ok(message) => message,
-        Err(unfit) => return st.error(feedback_refused(unfit.words())),
-    };
-    if !crate::support::view_ok(view) {
-        return st.error(feedback_refused("the page you were on is not one we know"));
-    }
     let identity = signed_in_identity(&st, &headers).await;
     if !st.feedback.take(client, identity.as_deref()) {
         return st.error(ApiError::new(
@@ -7249,9 +7257,9 @@ async fn feedback(
             STORE,
             st.keys.add_feedback(&crate::support::NewFeedback {
                 identity: identity.as_deref(),
-                view,
+                view: &view,
                 agent: &agent,
-                message,
+                message: &message,
                 may_reply,
             }),
         )
