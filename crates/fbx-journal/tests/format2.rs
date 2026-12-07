@@ -1040,3 +1040,27 @@ fn an_upgrades_baseline_and_fees_hold_the_four_assets_with_gas_assets_at_zero() 
         );
     }
 }
+
+#[test]
+fn a_format_upgrade_with_deposit_day_is_refused() {
+    let j = journals();
+    let up = &j[0][2].line;
+    Record::parse_line(up).expect("the four-key upgrade control");
+    let five = planted(up, |v| {
+        for asset in ["BTC", "ETH", "TRX", "USDT"] {
+            let user = asset == "BTC" || asset == "USDT";
+            v["body"]["limits"][asset]["deposit_day"] = if user {
+                v["body"]["limits"][asset]["day"].clone()
+            } else {
+                Value::Null
+            };
+        }
+    });
+    let refused = Record::parse_line(&five).expect_err("a format_upgrade takes no deposit_day");
+    assert!(
+        refused
+            .to_string()
+            .contains("exists only in a pilot-rules journal"),
+        "{refused}"
+    );
+}

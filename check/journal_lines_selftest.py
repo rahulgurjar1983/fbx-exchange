@@ -943,6 +943,12 @@ PILOT_LIMITS = {
     "TRX": {"ceiling": "1000000000000000000", "day": None, "exchange_day": None, "net": None},
     "USDT": {"ceiling": "1000000000000000000", "day": "50000000", "exchange_day": "50000000", "net": "50000000"},
 }
+PILOT_FIVE_LIMITS = {
+    "BTC": {"ceiling": "2100000000000000", "day": "1800000", "deposit_day": "180000", "exchange_day": "1800000", "net": "90000"},
+    "ETH": {"ceiling": "1000000000000000000000000000", "day": None, "deposit_day": None, "exchange_day": None, "net": None},
+    "TRX": {"ceiling": "1000000000000000000", "day": None, "deposit_day": None, "exchange_day": None, "net": None},
+    "USDT": {"ceiling": "1000000000000000000", "day": "1000000000", "deposit_day": "100000000", "exchange_day": "1000000000", "net": "50000000"},
+}
 PILOT_MARKETS = {"BTC-USDT": {"max_lots": 10000, "max_open": 200, "max_price": 10000000000, "max_value": "1000000000000", "min_price": 1}}
 DEPOSIT_BTC = identity(30000, 0, "bitcoin", ADDRESSES["deposit A btc"], None, "deposit btc 1")
 STRANGER_USDT = identity(5000000, 3, "ethereum", ADDRESSES["deposit A usdt"], TETHER, "deposit usdt from a stranger")
@@ -1663,7 +1669,7 @@ ANVIL = [
 GWEI = 10**9
 FUND = 10**18
 SEPOLIA_TOKEN = eth_address("tusdt on sepolia")
-PILOT_GEN = {"mainnet_usdt": label_hex("pilot-eth mainnet generation", 32), "rehearsal_sepolia": label_hex("pilot-eth rehearsal generation", 32)}
+PILOT_GEN = {"mainnet_usdt": label_hex("pilot-eth mainnet generation", 32), "rehearsal_sepolia": label_hex("pilot-eth rehearsal generation", 32), "rehearsal_deposit_day": label_hex("pilot-eth deposit_day generation", 32)}
 
 
 def secp():
@@ -1809,6 +1815,8 @@ def gas_total(g):
 
 
 def pilot_specs(name):
+    if name == "rehearsal_deposit_day":
+        return deposit_day_specs()
     jl, bech, ed = modules()
     operators = sorted(ed.secret_to_public(bytes.fromhex(s)).hex() for s in SECRETS)
     rehearsal = name == "rehearsal_sepolia"
@@ -1824,6 +1832,7 @@ def pilot_specs(name):
     rails = [{"minimum": "10000", "rail": btc_rail, "token": None}, {"minimum": "0", "rail": eth_rail, "token": None}, {"minimum": "1000000", "rail": usdt_rail, "token": token}]
     launch = {"assets": jl.ASSETS_2, "limits": PILOT_LIMITS, "markets": PILOT_MARKETS, "operators": operators, "rails": rails, "rule_version": 2}
     if rehearsal:
+        launch["limits"] = copy.deepcopy(PILOT_FIVE_LIMITS)
         launch["pilot_rules"] = True
     credit = lambda amount, k, to, label, account, time, name: mk("deposit_credited", {"block": block(label, 26403700 + k), "identity": identity(amount, k, net, to, token, label), "occurrence": 1, "origin": [W2], "rail": usdt_rail}, time, account, name)
     g_t1, g_s1, g_s1b = gas(21000, 30 * GWEI), gas(50000, 30 * GWEI), gas(52000, 30 * GWEI)
@@ -1926,7 +1935,84 @@ def pilot_specs(name):
     ])
 
 
-PILOT_JOURNALS = ("mainnet_usdt", "rehearsal_sepolia")
+DEPOSIT_DAY_NETS = {"BTC": "450000", "USDT": "250000000"}
+DD_NET, DD_USDT, DD_BTC, DD_ETH = "ethereum-anvil", "USDT/ethereum-anvil", "BTC/bitcoin-regtest", "ETH/ethereum-anvil"
+
+
+def five_limits(**changes):
+    limits = copy.deepcopy(PILOT_FIVE_LIMITS)
+    for asset, values in changes.items():
+        limits[asset].update(values)
+    return limits
+
+
+def dd_limits_changed(label, time, limits):
+    return signed("limits_changed", label, time, label, limits=limits, markets=PILOT_MARKETS)
+
+
+def dd_credit(amount, k, to, label, account, time, name, net=DD_NET, rail=DD_USDT, origin=None):
+    origin = origin or eth_address("rahul wallet 2")
+    return mk("deposit_credited", {"block": block(label, 26403700 + k), "identity": identity(amount, k, net, to, SEPOLIA_TOKEN, label), "occurrence": 1, "origin": [origin], "rail": rail}, time, account, name)
+
+
+def dd_over(amount, k, to, label, time, name, net=DD_NET, rail=DD_USDT):
+    suspense = modules()[0].ledger_id("02", "USDT")
+    return mk("deposit_suspense", {"asset": "USDT", "block": block(label, 26403700 + k), "identity": identity(amount, k, net, to, SEPOLIA_TOKEN, label), "occurrence": 1, "origin": [eth_address("rahul wallet 2")], "rail": rail, "reason": "over_limit"}, time, suspense, name)
+
+
+def deposit_day_specs():
+    jl, bech, ed = modules()
+    operators = sorted(ed.secret_to_public(bytes.fromhex(s)).hex() for s in SECRETS)
+    btc = lambda label: bech.encode("bcrt", 0, hashlib.sha256(label.encode()).digest()[:20])
+    SA, SB = ANVIL_ADDRESSES[1], ANVIL_ADDRESSES[2]
+    W1 = btc("rahul wallet 1")
+    W2 = eth_address("rahul wallet 2")
+    suspense_btc = jl.ledger_id("02", "BTC")
+    suspense_usdt = jl.ledger_id("02", "USDT")
+    rails = [{"minimum": "10000", "rail": DD_BTC, "token": None}, {"minimum": "0", "rail": DD_ETH, "token": None}, {"minimum": "1000000", "rail": DD_USDT, "token": SEPOLIA_TOKEN}]
+    launch = {"assets": jl.ASSETS_2, "limits": copy.deepcopy(PILOT_FIVE_LIMITS), "markets": PILOT_MARKETS, "operators": operators, "pilot_rules": True, "rails": rails, "rule_version": 2}
+    raised = five_limits(BTC={"net": DEPOSIT_DAY_NETS["BTC"]}, USDT={"net": DEPOSIT_DAY_NETS["USDT"]})
+    btc_identity = lambda amount, k, label: identity(amount, k, "bitcoin-regtest", btc("deposit A btc"), None, label)
+    btc_in = mk("deposit_credited", {"block": block("btc credit", 870001), "identity": btc_identity(100000, 0, "btc credit"), "occurrence": 1, "origin": [W1], "rail": DD_BTC}, at(2890), SEAT_A, "btc credit")
+    btc_over = mk("deposit_suspense", {"asset": "BTC", "block": block("btc over", 870002), "identity": btc_identity(10000, 1, "btc over"), "occurrence": 1, "origin": [W1], "rail": DD_BTC, "reason": "over_limit"}, at(2892), suspense_btc, "btc over")
+    return copy.deepcopy([
+        mk("launch", launch, at(0), name="launch"),
+        mk("book_listed", dict(jl.LISTING, rule_version=2), at(0)),
+        mk("account_opened", {}, at(1), SEAT_A),
+        signed("pilot_account_enrolled", "enrol A", at(1), "enrol A", account=SEAT_A, seat="retail-1"),
+        mk("account_opened", {}, at(1), SEAT_B),
+        signed("pilot_account_enrolled", "enrol B", at(1), "enrol B", account=SEAT_B, seat="retail-2"),
+        wallet("owner_wallet_added", DD_BTC, W1, "add W1", at(2), "add W1", active_at=at(1442)),
+        wallet("owner_wallet_added", DD_USDT, W2, "add W2", at(2), "add W2", active_at=at(1442)),
+        seat_address(DD_BTC, SEAT_A, btc("deposit A btc"), None, "address A btc", at(1500), "address A btc"),
+        seat_address(DD_USDT, SEAT_A, SA, 1, "address A usdt", at(1500), "address A usdt"),
+        seat_address(DD_USDT, SEAT_B, SB, 2, "address B usdt", at(1500), "address B usdt"),
+        dd_limits_changed("raise nets", at(1501), raised),
+        dd_credit(60000000, 1, SA, "credit A 1", SEAT_A, at(1502), "credit A 1"),
+        balance(SEAT_A, "USDT", 60000000, at(1502)),
+        dd_credit(40000000, 2, SA, "credit A 2", SEAT_A, at(1503), "credit A 2"),
+        balance(SEAT_A, "USDT", 100000000, at(1503)),
+        dd_credit(30000000, 3, SB, "credit B 1", SEAT_B, at(1504), "credit B 1"),
+        balance(SEAT_B, "USDT", 30000000, at(1504)),
+        dd_over(5000000, 4, SA, "over A 1", at(1505), "over A 1"),
+        balance(suspense_usdt, "USDT", 5000000, at(1505)),
+        mk("deposit_removed", {"identity": identity(40000000, 2, DD_NET, SA, SEPOLIA_TOKEN, "credit A 2"), "occurrence": 1}, at(1506), SEAT_A, "removal"),
+        balance(SEAT_A, "USDT", 60000000, at(1506), name="removal balance"),
+        dd_over(10000000, 5, SA, "over A 2", at(1507), "over A 2"),
+        balance(suspense_usdt, "USDT", 15000000, at(1507), name="over A 2 balance"),
+        mk("suspense_credited", {"evidence": "Rahul's own over-limit deposit, credited on the next UTC day", "identity": identity(5000000, 4, DD_NET, SA, SEPOLIA_TOKEN, "over A 1"), "occurrence": 1, "operator": operators[0]}, at(2882), SEAT_A, "credit out"),
+        balance(SEAT_A, "USDT", 65000000, at(2882), name="credit out balance"),
+        balance(suspense_usdt, "USDT", 10000000, at(2882), name="credit out suspense"),
+        btc_in,
+        balance(SEAT_A, "BTC", 100000, at(2890), name="btc credit balance"),
+        dd_limits_changed("lower btc deposit_day", at(2891), five_limits(BTC={"net": DEPOSIT_DAY_NETS["BTC"], "deposit_day": "90000"}, USDT={"net": DEPOSIT_DAY_NETS["USDT"]})),
+        btc_over,
+        balance(suspense_btc, "BTC", 10000, at(2892), name="btc over balance"),
+        dd_limits_changed("restore btc deposit_day", at(2893), raised),
+    ])
+
+
+PILOT_JOURNALS = ("mainnet_usdt", "rehearsal_sepolia", "rehearsal_deposit_day")
 
 
 def pilot_mutated(journal, *steps):
@@ -2096,7 +2182,118 @@ def pilot_eth_plants():
         "a seat sweep at nonce 1 while the house's withdrawal holds nonce 1": (main, [end_with("sweep 2 sent")]),
         "a top-up at the house's next nonce while its withdrawal holds the nonce before": (main, [end_with("withdrawal sent"), append(*top_up_3(2))]),
     }
+    zs_refused, zs_taken = deposit_day_plants()
+    refused.update(zs_refused)
+    taken.update(zs_taken)
     return refused, taken
+
+
+ZS_NAMES = {
+    "five": "a pilot-rules journal's limits map has the five keys, deposit_day between day and exchange_day (plan 1zs section 3.2)",
+    "four": "only a pilot-rules journal carries deposit_day: any other journal's limits keeps its four keys (plan 1zs section 3.2)",
+    "launch": "a pilot-rules launch's BTC and USDT deposit_day, day, exchange_day and net are exactly the 2026-12-04 values (plan 1zs section 3.3)",
+    "maximum": "in a pilot-rules journal BTC's and USDT's deposit_day, day, exchange_day and net are never null and at most the 2026-12-04 maxima (plan 1zs section 3.3)",
+    "deposit_day": "a credit keeps its account's credits of the asset on the record's UTC day within the deposit_day in force (plan 1zs section 3.2)",
+    "credit_out": "a suspense_credited keeps the account's credits of the asset on its UTC day within the deposit_day in force (plan 1zs section 3.2)",
+    "age": "a send or bump is prepared at most 60 minutes after its authorization's time (plan 1zs R1)",
+    "r2": "while a withdrawal has an expired attempt only a cancel is authorized (plan 1zs R2)",
+    "r3": "a withdrawal_requested on a rail with an expired attempt is refused with reason limit (plan 1zs R3)",
+}
+LIMITS_GRAMMAR = "a limits map follows section 2"
+OVER_LIMIT = "an over_limit entry's address is bound, its amount at least the minimum"
+
+
+def deposit_day_plants():
+    jl = modules()[0]
+    Z = ZS_NAMES
+    dd, main, rehearsal = "rehearsal_deposit_day", "mainnet_usdt", "rehearsal_sepolia"
+    SA, SB = ANVIL_ADDRESSES[1], ANVIL_ADDRESSES[2]
+    suspense = jl.ledger_id("02", "USDT")
+    four = lambda limits: {a: {k: v for k, v in e.items() if k != "deposit_day"} for a, e in limits.items()}
+    raised = {"BTC": {"net": DEPOSIT_DAY_NETS["BTC"]}, "USDT": {"net": DEPOSIT_DAY_NETS["USDT"]}}
+    launch_with = lambda **changes: fields("launch", limits=five_limits(**changes))
+    raise_with = lambda **plants: fields("raise nets", limits=five_limits(**{a: dict(raised[a], **plants.get(a, {})) for a in raised}))
+    credit = lambda amount, k, label, time, name, account=SEAT_A, to=SA: dd_credit(amount, k, to, label, account, time, name)
+    stepped = lambda amount: [credit(amount, 6, "credit A 3", at(1510), "credit A 3"), balance(SEAT_A, "USDT", 65000000 + amount, at(1510), name="credit A 3 balance")]
+    resize = lambda amount: [fields("credit A 3", identity=identity(amount, 6, DD_NET, SA, SEPOLIA_TOKEN, "credit A 3")), fields("credit A 3 balance", available=str(65000000 + amount))]
+    btc_house = btc_address("btc house")
+    w1 = btc_address("rahul wallet 1")
+    btc_identity = identity(30000, 0, "bitcoin", btc_address("deposit A btc"), None, "deposit A btc 1")
+    outpoints = [{"txid": btc_identity["txid"], "vout": 0}]
+    send_tx, send_txid = bitcoin_tx([(btc_identity["txid"], 0)], [(w1, 20000), (btc_house, 8590)])
+    cancel_tx, cancel_txid = bitcoin_tx([(btc_identity["txid"], 0)], [(btc_house, 28590)])
+    sent_at = 1592
+    bitcoin_withdrawal = [
+        mk("deposit_credited", {"block": block("btc credit", 870001), "identity": btc_identity, "occurrence": 1, "origin": [w1], "rail": "BTC/bitcoin"}, at(1590), SEAT_A),
+        balance(SEAT_A, "BTC", 30000, at(1590)),
+        mk("withdrawal_requested", {"amount": "20000", "client_id": 2, "fee": "0", "rail": "BTC/bitcoin", "to": w1}, at(1591), SEAT_A, "btc request"),
+        balance(SEAT_A, "BTC", 10000, at(1591), held=20000),
+        attempt("send", "btc request", SEAT_A, 1, w1, 20000, outpoints, at(sent_at), "btc authorized"),
+    ]
+    send_prepared = lambda minutes: mk("withdrawal_prepared", {"attempt": 1, "change": 1, "expiry": None, "fence": 2, "id": Seq("btc request"), "kind": "send", "network_fee": "1410", "tx": send_tx, "txid": send_txid}, at(sent_at + minutes), SEAT_A, "btc prepared")
+    cancel_authorized = lambda minutes: attempt("cancel", "btc request", SEAT_A, 2, btc_house, 0, outpoints, at(sent_at + minutes), "btc cancel authorized")
+    cancel_prepared = lambda minutes: mk("withdrawal_prepared", {"attempt": 2, "change": None, "expiry": None, "fence": 2, "id": Seq("btc request"), "kind": "cancel", "network_fee": "1410", "tx": cancel_tx, "txid": cancel_txid}, at(sent_at + minutes), SEAT_A, "btc cancel prepared")
+    second_request = lambda minutes: [
+        mk("withdrawal_requested", {"amount": "10000", "client_id": 3, "fee": "0", "rail": "BTC/bitcoin", "to": w1}, at(sent_at + minutes), SEAT_A, "btc second request"),
+        balance(SEAT_A, "BTC", 0, at(sent_at + minutes), held=30000),
+    ]
+    replacement = lambda minutes: attempt("send", "btc request", SEAT_A, 2, w1, 20000, outpoints, at(sent_at + minutes), "btc replacement authorized")
+    sweep_state = [
+        mk("deposit_credited", {"block": block("credit B 2", 26403710), "identity": identity(3000000, 5, "ethereum", SB, TETHER, "credit B 2"), "occurrence": 1, "origin": [eth_address("rahul wallet 2")], "rail": "USDT/ethereum"}, at(1595), SEAT_B),
+        balance(SEAT_B, "USDT", 13000000, at(1595)),
+    ]
+    house_ops = lambda minutes: [
+        mk("sweep_requested", {"amount": "3000000", "client_id": 7, "rail": "USDT/ethereum", "source": SB}, at(sent_at + minutes), jl.ledger_id("01", "USDT"), "sweep 5"),
+        mk("top_up_requested", {"amount": str(10**15), "client_id": 8, "destination": SB, "rail": "ETH/ethereum", "sweep": Seq("sweep 4")}, at(sent_at + minutes), jl.ledger_id("01", "ETH"), "top-up 3"),
+    ]
+    raise_sepolia = lambda: [
+        dd_limits_changed("raise sepolia nets", at(1521), five_limits(**raised)),
+        dd_credit(80000000, 6, SA, "credit A 3", SEAT_A, at(1522), "credit A 3", net="ethereum-sepolia", rail="USDT/ethereum-sepolia"),
+        balance(SEAT_A, "USDT", 100000000, at(1522)),
+    ]
+    over_sepolia = lambda: [
+        dd_credit(1000000, 7, SA, "credit A 4", SEAT_A, at(1523), "credit A 4", net="ethereum-sepolia", rail="USDT/ethereum-sepolia"),
+        balance(SEAT_A, "USDT", 101000000, at(1523)),
+    ]
+    refused = {
+        "a rehearsal launch with the old 50 USDT caps": (dd, [], [launch_with(USDT={"day": "50000000", "exchange_day": "50000000", "net": "50000000"})], Z["launch"]),
+        "a rehearsal launch with BTC's deposit_day 1 above its launch value": (dd, [], [launch_with(BTC={"deposit_day": "180001"})], Z["launch"]),
+        "a rehearsal launch with BTC's day 1 below its launch value": (dd, [], [launch_with(BTC={"day": "1799999"})], Z["launch"]),
+        "a rehearsal launch with the four keys": (dd, [], [fields("launch", limits=four(five_limits()))], Z["five"]),
+        "a rehearsal limits_changed with the four keys": (dd, [end_with("raise nets")], [fields("raise nets", limits=four(five_limits(**raised)))], Z["five"]),
+        "a rehearsal limits_changed with USDT's net 1 above its maximum": (dd, [end_with("raise nets")], [raise_with(USDT={"net": "250000001"})], Z["maximum"]),
+        "a rehearsal limits_changed with USDT's deposit_day 1 above its maximum": (dd, [end_with("raise nets")], [raise_with(USDT={"deposit_day": "100000001"})], Z["maximum"]),
+        "a rehearsal limits_changed with BTC's deposit_day 1 above its maximum": (dd, [end_with("raise nets")], [raise_with(BTC={"deposit_day": "270001"})], Z["maximum"]),
+        "a rehearsal limits_changed with BTC's day 1 above its maximum": (dd, [end_with("raise nets")], [raise_with(BTC={"day": "2700001"})], Z["maximum"]),
+        "a rehearsal limits_changed with a null BTC deposit_day": (dd, [end_with("raise nets")], [raise_with(BTC={"deposit_day": None})], Z["maximum"], [LIMITS_GRAMMAR]),
+        "a rehearsal limits_changed with a negative BTC deposit_day": (dd, [end_with("raise nets")], [raise_with(BTC={"deposit_day": "-1"})], "limits_changed.limits has its type and grammar"),
+        "a rehearsal limits_changed with a non-canonical BTC deposit_day": (dd, [end_with("raise nets")], [raise_with(BTC={"deposit_day": "0100"})], "limits_changed.limits has its type and grammar"),
+        "a rehearsal limits_changed with a deposit_day for a gas asset": (dd, [end_with("raise nets")], [edit("raise nets", lambda s: s["body"]["limits"]["ETH"].update(deposit_day="1"))], LIMITS_GRAMMAR),
+        "a rehearsal credit past deposit_day taken as a credit": (dd, [end_with("credit B 1")], [append(credit(5000000, 6, "credit A 3", at(1505), "credit A 3"), balance(SEAT_A, "USDT", 105000000, at(1505)))], Z["deposit_day"]),
+        "a removed credit giving its deposit_day room back": (dd, [end_with("removal balance")], [append(credit(10000000, 6, "credit A 3", at(1510), "credit A 3"), balance(SEAT_A, "USDT", 70000000, at(1510)))], Z["deposit_day"]),
+        "an over_limit entry while both net and deposit_day have room": (dd, [end_with("credit B 1")], [append(dd_over(5000000, 6, SB, "over B 1", at(1505), "over B 1"), balance(suspense, "USDT", 5000000, at(1505)))], OVER_LIMIT),
+        "an over_limit entry from a stranger's origin past deposit_day": (dd, [end_with("credit B 1")], [append(put_origin(dd_over(5000000, 6, SA, "over A 3", at(1505), "over A 3"), eth_address("a stranger")), balance(suspense, "USDT", 5000000, at(1505)))], "a mainnet over_limit entry comes from an active owner-inventory origin"),
+        "a credit out on the UTC day the account's room is used": (dd, [end_with("credit out suspense")], [put("credit out", time=at(1508)), put("credit out balance", time=at(1508)), put("credit out suspense", time=at(1508))], Z["credit_out"]),
+        "a credit 1 above deposit_day under a stepped back time": (dd, [end_with("credit out suspense"), append(*stepped(90000000))], resize(96000000), Z["deposit_day"]),
+        "a credit after a sweep gave no room back": (rehearsal, [append(*raise_sepolia())], [append(*over_sepolia())], Z["deposit_day"]),
+        "a send prepared 61 minutes after its authorization": (main, [append(*bitcoin_withdrawal, send_prepared(59))], [put("btc prepared", time=at(sent_at + 61))], Z["age"]),
+        "a replacement send authorized after 61 minutes": (main, [append(*bitcoin_withdrawal, cancel_authorized(61))], [append(replacement(61)), drop("btc cancel authorized")], Z["r2"], ["attempt_authorized follows the withdrawal_prepared state machine"]),
+        "a request on a rail 61 minutes after an unprepared send": (main, [append(*bitcoin_withdrawal, *second_request(59))], [put("btc second request", time=at(sent_at + 61))], Z["r3"]),
+    }
+    taken = {
+        "a credit under a stepped back time added to the newer day": (dd, [end_with("credit out suspense"), append(*stepped(90000000))]),
+        "a cancel authorized and prepared long after an unprepared send": (main, [append(*bitcoin_withdrawal, cancel_authorized(120), cancel_prepared(200))]),
+        "a sweep and a top-up requested on a rail with an expired attempt": (main, [append(*bitcoin_withdrawal, *sweep_state, *house_ops(61))]),
+        "a credit up to deposit_day after a sweep": (rehearsal, [append(*raise_sepolia())]),
+    }
+    refused = {what: (*spec[:4], spec[4] if len(spec) > 4 else []) for what, spec in refused.items()}
+    return refused, taken
+
+
+def put_origin(record, origin):
+    record = copy.deepcopy(record)
+    record["body"]["origin"] = [origin]
+    return record
 
 
 CONFIRMED = {"stage": 0, "refused": 0, "taken": 0, "mainnet refused": 0, "mainnet taken": 0, "more than one check": 0, "pilot-eth refused": 0, "pilot-eth taken": 0}
@@ -2113,6 +2310,11 @@ def market(**changes):
     def change(record):
         record["body"]["markets"]["BTC-USDT"].update(changes)
     return change
+
+
+def with_deposit_day(record):
+    for asset, entry in record["body"]["limits"].items():
+        entry["deposit_day"] = entry["day"] if asset in ("BTC", "USDT") else None
 
 
 def as_rejection(reason):
@@ -2374,8 +2576,36 @@ def stage_problems():
     return found
 
 
+def deposit_day_stage_problems():
+    jl = modules()[0]
+    four = mainnet_specs()[:2]
+    five = copy.deepcopy(four)
+    five[0]["body"]["limits"] = copy.deepcopy(PILOT_FIVE_LIMITS)
+    forms = {"four": four, "five": five}
+    found, saved = [], jl.DEPOSIT_DAY_MAINNET_LATER
+    try:
+        for later in (True, False):
+            jl.DEPOSIT_DAY_MAINNET_LATER = later
+            for form, specs in forms.items():
+                fails, named = stage_outcome(mainnet_doc(specs), jl.MAINNET_FILE_STAGE)
+                if (form == "four") == later:
+                    if fails:
+                        found.append(f"with DEPOSIT_DAY_MAINNET_LATER {later} a mainnet launch with the {form}-key limits is refused: {named[:3]}")
+                    else:
+                        CONFIRMED["stage"] += 1
+                    continue
+                wanted = ZS_NAMES["four"] if form == "five" else ZS_NAMES["five"]
+                if not any(wanted in n for n in named):
+                    found.append(f"with DEPOSIT_DAY_MAINNET_LATER {later} a mainnet launch with the {form}-key limits is taken, or refused by other checks only: {named[:3]}")
+                else:
+                    CONFIRMED["stage"] += 1
+    finally:
+        jl.DEPOSIT_DAY_MAINNET_LATER = saved
+    return found
+
+
 def main():
-    staged = stage_problems()
+    staged = stage_problems() + deposit_day_stage_problems()
     for failure in staged:
         print(f"FAIL staged mainnet form: {failure}")
     if staged:
@@ -2759,6 +2989,9 @@ def main():
             "a format_upgrade to mainnet rails": (upgraded, "never moves a journal to mainnet rails"),
             "a spec 1m record in a test journal": (appended, "funding_stop exists only in a mainnet journal"),
             "an unknown_origin suspense entry in a test journal": (stranger, "deposit_suspense.reason has its type and grammar"),
+            "a limits_changed with deposit_day in a test journal": (plant(doc, 0, "limits_changed", with_deposit_day, 1), ZS_NAMES["four"], ["each limits_changed signature verifies against its operator key (Ed25519, RFC 8032)"]),
+            "a format_upgrade with deposit_day": (plant(doc, 0, "format_upgrade", with_deposit_day), ZS_NAMES["four"]),
+            "a format-2 launch with deposit_day in a test journal": (plant(doc, 1, "launch", with_deposit_day), ZS_NAMES["four"]),
         }.items():
             path = Path(tmp) / "fmt2-mainnet.json"
             path.write_text(json.dumps(planted))

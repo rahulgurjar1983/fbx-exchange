@@ -522,6 +522,19 @@ def pilot_rules_tests(out):
         "sender nonces out of order": (lambda s: s["pilot"]["sender_nonces"].reverse(), "sender_nonces"),
         "a failure spender without its gas": (lambda s: house(s)[1][1]["failures"][0]["proof"][0]["spenders"][0].pop("gas"), "spender: keys"),
         "gas used below 21,000": (lambda s: s["pilot"]["executions"][0][3]["gas"].update(used=20999), "gas: used below 21,000"),
+        "plan 1zr's four without plan 1zs's time_high": (lambda s: s["pilot"].pop("time_high"), "pilot: keys"),
+        "plan 1zr's four without plan 1zs's deposit_day": (lambda s: s["pilot"].pop("deposit_day"), "pilot: keys"),
+        "plan 1zr's four without plan 1zs's deposit_daily": (lambda s: s["pilot"].pop("deposit_daily"), "pilot: keys"),
+        "plan 1zr's four and none of plan 1zs's three": (lambda s: [s["pilot"].pop(k) for k in ("time_high", "deposit_day", "deposit_daily")], "pilot: keys"),
+        "an authorization without its time": (lambda s: s["pilot"]["authorizations"][0][2].pop("time"), "authorization: keys"),
+        "a deposit_day for ETH": (lambda s: s["pilot"]["deposit_day"].insert(1, ["ETH", 0]), "deposit_day asset"),
+        "a deposit_day for BTC alone": (lambda s: s["pilot"]["deposit_day"].pop(), "deposit_day: not exactly BTC and USDT"),
+        "a negative deposit_day": (lambda s: s["pilot"]["deposit_day"][0].__setitem__(1, -1), "amount"),
+        "a deposit_daily with a zero amount": (lambda s: s["pilot"]["deposit_daily"][0].__setitem__(3, 0), "a zero amount"),
+        "a deposit_daily out of order": (lambda s: s["pilot"]["deposit_daily"].insert(0, ["0000000000000000000000000000a002", "BTC", {"day": 1}, 1]), "deposit_daily"),
+        "a deposit_daily for a ledger": (lambda s: s["pilot"]["deposit_daily"][0].__setitem__(0, ENC.ledger_id("02", "USDT")), "deposit_daily"),
+        "a time_high before an authorization's time": (lambda s: s["pilot"].update(time_high=s["pilot"]["authorizations"][0][2]["time"] - 1), "time_high: before an authorization's time"),
+        "a null time_high after an authorization": (lambda s: s["pilot"].update(time_high=None), "time_high: null after an authorization"),
     }
     def btc_failure(gas_key):
         def change(s):

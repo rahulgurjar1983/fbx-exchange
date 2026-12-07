@@ -9066,6 +9066,7 @@ mod tests {
         assert_not_a_refusal(result, "a failure reversal");
     }
 
+    mod deposit_day;
     mod sweeps;
     mod zr;
 }
