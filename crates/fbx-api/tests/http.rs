@@ -19088,6 +19088,7 @@ async fn a_restored_exchange_answers_recovering_until_every_rail_is_paused_and_t
             "before {rail} is paused: {body}"
         );
         assert!(wait.is_some(), "the refusal carries Retry-After");
+        assert_eq!(body["state"], "recovering", "the status words the page reads: {body}");
         assert!(marker.exists(), "the marker stays while {rail} runs");
         let request = tool_record(&pin, "rail_paused", &[("rail", rail)], nonce, &[1]);
         let (status, answer) = ticking(
