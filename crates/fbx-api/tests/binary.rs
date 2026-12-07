@@ -6394,7 +6394,7 @@ async fn an_open_registration_setting_that_cannot_work_refuses_the_start_naming_
 }
 
 #[tokio::test]
-async fn open_registration_starts_without_reading_an_invite_list_and_false_keeps_the_list() {
+async fn open_registration_starts_without_reading_an_invite_list_and_false_or_unset_keeps_the_list() {
     let dir = tempfile::tempdir().expect("a directory");
     let csrf = write(dir.path(), "csrf.key", &"cd".repeat(32));
     let csrf = csrf.display().to_string();
@@ -6412,14 +6412,20 @@ async fn open_registration_starts_without_reading_an_invite_list_and_false_keeps
     open.extend(kratos);
     let mut x = exchange_with(SYNCED, &open).await;
     x.serving().await;
-    let mut closed = vec![
-        ("FBX_OPEN_REGISTRATION", "false"),
-        ("FBX_REGISTRATION_INVITES", missing.as_str()),
-    ];
-    closed.extend(kratos);
-    let mut x = exchange_with(SYNCED, &closed).await;
-    let stderr = x.exit().await;
-    assert!(stderr.contains("FBX_REGISTRATION_INVITES"), "{stderr}");
+    let unset = vec![("FBX_REGISTRATION_INVITES", missing.as_str())];
+    for setting in [Some("false"), None] {
+        let mut closed = unset.clone();
+        if let Some(value) = setting {
+            closed.push(("FBX_OPEN_REGISTRATION", value));
+        }
+        closed.extend(kratos);
+        let mut x = exchange_with(SYNCED, &closed).await;
+        let stderr = x.exit().await;
+        assert!(
+            stderr.contains("FBX_REGISTRATION_INVITES"),
+            "{setting:?}: {stderr}"
+        );
+    }
 }
 
 #[tokio::test]

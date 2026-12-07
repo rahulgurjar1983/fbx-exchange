@@ -111,6 +111,12 @@ def switch(run, image):
             problems.append(f"the play with {case} left {DROP_IN}, which an older release wrote")
         if host_env_of(host).get("FBX_OPEN_REGISTRATION") != "false":
             problems.append(f"the play with {case} did not write FBX_OPEN_REGISTRATION=false to host.env")
+    for typo in ("ture", "False ", "0", "no", ""):
+        rc, out = play(host, invites_enforced=typo)
+        if rc == 0:
+            problems.append(f"the play accepted invites_enforced={typo!r}, which is neither true nor false")
+        if host_env_of(host).get("FBX_OPEN_REGISTRATION") != "false":
+            problems.append(f"the play with invites_enforced={typo!r} left FBX_OPEN_REGISTRATION={host_env_of(host).get('FBX_OPEN_REGISTRATION')}: a typo must never open registration")
     check("5.1b", "invites_enforced_false_opens_registration_and_true_closes_it", problems)
 
 

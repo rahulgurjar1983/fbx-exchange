@@ -3889,6 +3889,10 @@ struct Page {
 }
 
 async fn page_server(make_keys: bool) -> Page {
+    page_server_with(make_keys, fbx_api::sign_up::Daily::default()).await
+}
+
+async fn page_server_with(make_keys: bool, daily: fbx_api::sign_up::Daily) -> Page {
     let sessions: Sessions = Arc::default();
     sessions.lock().expect("sessions").insert(
         "ory_kratos_session=k1".to_owned(),
@@ -3905,6 +3909,7 @@ async fn page_server(make_keys: bool) -> Page {
         AppConfig {
             requests_per_second: 1_000,
             make_keys,
+            daily,
             ..session_config(&kratos, None)
         },
     )
@@ -20121,4 +20126,68 @@ async fn the_faucet_pays_no_more_claims_in_a_day_than_its_ceiling_and_a_refused_
         v["message"].as_str(),
         Some("the faucet has paid its limit for today; try again tomorrow")
     );
+}
+
+#[tokio::test]
+async fn the_global_feedback_ceiling_stops_signed_out_senders_and_never_a_signed_in_tester() {
+    let page = page_server_with(
+        false,
+        fbx_api::sign_up::Daily {
+            feedback: 2,
+            ..fbx_api::sign_up::Daily::default()
+        },
+    )
+    .await;
+    let body = json!({"message": "Hello.", "may_reply": false, "view": "account"});
+    for n in 0..2 {
+        let from = format!("203.0.113.{}", 50 + n);
+        assert_eq!(post_feedback(&page.s, &from, &body, None).await.0, 200);
+    }
+    let (status, v) = post_feedback(&page.s, "203.0.113.60", &body, None).await;
+    assert_eq!((status, v["code"].as_str()), (429, Some("feedback_paused")), "{v}");
+    let (status, v) = post_feedback(
+        &page.s,
+        "203.0.113.61",
+        &body,
+        Some((&page.cookie, &page.write)),
+    )
+    .await;
+    assert_eq!(
+        (status, &v["received"]),
+        (200, &json!(true)),
+        "a signed-in tester is still heard when signed-out senders have filled the day: {v}"
+    );
+}
+
+#[tokio::test]
+async fn the_faucet_pays_one_network_no_more_claims_than_its_limit_and_another_network_still_claims() {
+    let s = server().await;
+    let mut keys = Vec::new();
+    for n in 0..=fbx_budget::FAUCET_PER_UNIT {
+        let account = AccountId::new(u128::from(n) + 1);
+        s.app.open_account(account).await.expect("provisioned");
+        keys.push(s.key(account, Scope::Trade, &[]).await);
+    }
+    let claim = |key: &Key, from: &'static str| {
+        let n = s.nonce.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let extra = [("x-forwarded-for", from.to_owned())];
+        s.signed_with(key, n, "POST", "/v1/faucet", &Value::Null, &extra)
+    };
+    for key in &keys[..keys.len() - 1] {
+        let (status, v) = claim(key, "198.51.100.7").await;
+        assert_eq!(status, 200, "{v}");
+    }
+    let last = keys.last().expect("a key");
+    let (status, v) = claim(last, "198.51.100.7").await;
+    assert_eq!(
+        (status, v["code"].as_str()),
+        (429, Some("faucet_rate")),
+        "{v}"
+    );
+    assert!(
+        v["message"].as_str().expect("words").contains("your network"),
+        "{v}"
+    );
+    let (status, v) = claim(last, "198.51.100.8").await;
+    assert_eq!(status, 200, "another network is not held back: {v}");
 }

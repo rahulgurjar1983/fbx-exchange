@@ -201,7 +201,7 @@ def unit_merges_seven():
         problems.append("pilot.yml has no task \"The custody listeners' settings are well formed\"")
     else:
         that = " ".join(gate.get("ansible.builtin.assert", {}).get("that") or [])
-        for needed in ("private_ip", "custody_leaf_keys", "operator_leaf_keys"):
+        for needed in ("invites_enforced", "private_ip", "custody_leaf_keys", "operator_leaf_keys"):
             if needed not in that:
                 problems.append(f"the custody settings' gate does not test {needed}")
         names = ["The custody listeners' settings are well formed", "The custody listeners' settings",

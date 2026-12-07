@@ -327,6 +327,7 @@ grep '^ansible-playbook ' "$fake/log" | grep -qF -- "-e {\"custody_listeners\":{
   || { cat "$fake/log"; echo "FAIL: pilot-play.sh did not pass custody_listeners with the host's private address and both lists" >&2; exit 1; }
 for refused in "custody_leaf_keys=$custody" "operator_leaf_keys=$operator" "custody_leaf_keys=${custody:1} operator_leaf_keys=$operator" \
   "custody_leaf_keys=${custody^^} operator_leaf_keys=$operator" "custody_leaf_keys=$custody, operator_leaf_keys=$operator" \
+  "custody_leaf_keys=$custody operator_leaf_keys=$operator invites_enforced=false" "invites_enforced=false custody_leaf_keys=$custody operator_leaf_keys=$operator" \
   "custody_leaf_keys=$custody custody_leaf_keys=$custody operator_leaf_keys=$operator" "custody_listeners={} custody_leaf_keys=$custody operator_leaf_keys=$operator"; do
   : > "$fake/log"
   read -r -a play_args <<<"$refused"
@@ -356,14 +357,7 @@ for refused in "overlay=custody" "overlay=other custody_leaf_keys=$custody opera
 done
 play_args=()
 echo "PASS: pilot-play.sh overlay=custody runs deploy/aws/ansible/pilot-custody-overlay.yml alone with custody_listeners (W6); overlay=custody without both lists, another overlay or a repeat is refused before any call"
-for together in "custody_leaf_keys=$custody operator_leaf_keys=$operator invites_enforced=false" "invites_enforced=false custody_leaf_keys=$custody operator_leaf_keys=$operator"; do
-  : > "$fake/log"
-  read -r -a play_args <<<"$together"
-  playing > "$fake/out" 2>&1 || { cat "$fake/out"; echo "FAIL: pilot-play.sh refused $together: open registration is a setting in host.env and shares the unit's start with the custody overlay" >&2; exit 1; }
-  grep '^ansible-playbook ' "$fake/log" | grep -qF -- " -e invites_enforced=false" || { cat "$fake/log"; echo "FAIL: pilot-play.sh did not pass invites_enforced=false with the custody lists" >&2; exit 1; }
-done
-play_args=()
-echo "PASS: pilot-play.sh is W6's entry: custody_leaf_keys and operator_leaf_keys together, each 64-hex digests, become custody_listeners with the exchange host's private address from EC2, with or without invites_enforced=false; one list alone, a malformed list, a repeat or a raw custody_listeners is refused before any call, and an address outside 172.31.0.0/16 before the play"
+echo "PASS: pilot-play.sh is W6's entry: custody_leaf_keys and operator_leaf_keys together, each 64-hex digests, become custody_listeners with the exchange host's private address from EC2; one list alone, a malformed list, a repeat, invites_enforced=false or a raw custody_listeners is refused before any call, and an address outside 172.31.0.0/16 before the play"
 
 : > "$fake/log"
 as 688090942172 bash "$copy/push-images.sh" "$commit" pilot > "$fake/out"
@@ -435,5 +429,6 @@ python3 -I "$root/check/iam_param_reads.py" "$module"
 
 shellcheck "$aws/pilot-tf.sh" "$aws/pilot-play.sh" "$aws/push-images.sh" "$aws/pilot-iam-check.sh" "$aws/ses-smtp-key.sh" "$aws/pilot-rollout.sh" "$root/check/pilot_deploy.sh" "$root/check/push_images_selftest.sh"
 shellcheck -e SC2034 "$aws/pilot-kratos-admin.sh"
+python3 -I "$root/check/pilot_feedback_selftest.py"
 shellcheck -e SC1091,SC2154 "$aws/pilot-smoke-invite.sh" "$aws/pilot-smoke-cleanup.sh" "$aws/pilot-reset-identity.sh" "$aws/pilot-feedback.sh"
 echo "PASS: shellcheck pilot-tf.sh pilot-play.sh push-images.sh pilot-iam-check.sh ses-smtp-key.sh pilot-rollout.sh pilot_deploy.sh push_images_selftest.sh, and the host's pilot-kratos-admin.sh, pilot-smoke-invite.sh, pilot-smoke-cleanup.sh and pilot-reset-identity.sh"
