@@ -309,9 +309,11 @@ async fn a_house_operation_waits_for_both_house_records() {
     let after = mainnet_with(after(eth), &planted);
     let refused = crate::replay::replay(&after, &mut Free)
         .await
-        .expect_err("a sweep waits for S3");
+        .expect_err("a sweep of an address no account holds");
     assert!(
-        refused.to_string().contains(ZR_LATER)
+        refused
+            .to_string()
+            .contains("a sweep's source is a bound deposit address on its rail")
             && !refused.to_string().contains("both house records"),
         "{refused}"
     );
