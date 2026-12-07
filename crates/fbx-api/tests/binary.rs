@@ -6394,7 +6394,8 @@ async fn an_open_registration_setting_that_cannot_work_refuses_the_start_naming_
 }
 
 #[tokio::test]
-async fn open_registration_starts_without_reading_an_invite_list_and_false_or_unset_keeps_the_list() {
+async fn open_registration_starts_without_reading_an_invite_list_and_false_or_unset_keeps_the_list()
+{
     let dir = tempfile::tempdir().expect("a directory");
     let csrf = write(dir.path(), "csrf.key", &"cd".repeat(32));
     let csrf = csrf.display().to_string();

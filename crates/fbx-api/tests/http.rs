@@ -20159,6 +20159,13 @@ async fn the_global_feedback_ceiling_stops_signed_out_senders_and_never_a_signed
     );
 }
 
+async fn claim(s: &Server, key: &Key, from: &str) -> (u16, Value) {
+    let n = s.nonce.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let extra = [("x-forwarded-for", from.to_owned())];
+    s.signed_with(key, n, "POST", "/v1/faucet", &Value::Null, &extra)
+        .await
+}
+
 #[tokio::test]
 async fn the_faucet_pays_one_network_no_more_claims_than_its_limit_and_another_network_still_claims() {
     let s = server().await;
@@ -20167,12 +20174,6 @@ async fn the_faucet_pays_one_network_no_more_claims_than_its_limit_and_another_n
         let account = AccountId::new(u128::from(n) + 1);
         s.app.open_account(account).await.expect("provisioned");
         keys.push(s.key(account, Scope::Trade, &[]).await);
-    }
-    async fn claim(s: &Server, key: &Key, from: &str) -> (u16, Value) {
-        let n = s.nonce.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let extra = [("x-forwarded-for", from.to_owned())];
-        s.signed_with(key, n, "POST", "/v1/faucet", &Value::Null, &extra)
-            .await
     }
     for key in &keys[..keys.len() - 1] {
         let (status, v) = claim(&s, key, "198.51.100.7").await;
