@@ -729,8 +729,9 @@ the journal already has (`rail_resumed`, spec 1c section 4); the record is uncha
 `rail_resumed`. It has no record of the writer's startup audit state. Replay verifies the two
 operator signatures and restores the recorded rail flags. Operators sign after reading the R12
 evidence, and the live writer independently requires its own clean audit before accepting a
-new resume. A restart begins with the live resume gate closed. The recovery procedure relies on
-spec 1m's pause to keep the rails closed until the signed release.
+new resume. A restart begins with the live resume gate closed. The rails are closed in a
+recovery because the restored exchange refuses to serve until every rail of its journal is
+paused (section 17), and a pause holds until a two-key `rail_resumed`.
 
 **Trading is not gated by this latch** (ruling 2, section 14): the writer gate stops only
 `rail_resumed`. Orders keep trading after the bounded R2.
@@ -790,8 +791,8 @@ that cannot lose or strand money and record it here.
 
 Ruling on attempt 11: **trading** reopens after the bounded check R2 (`fbx-exchange restore
 verify`, 20 minutes / 350,000 records), before the full genesis audit finishes. **Deposits
-and withdrawals do not**: they wait for the writer gate of section 13, and spec 1m's recovery
-pause keeps both rails paused until the two-key `rail_resumed`.
+and withdrawals do not**: they wait for the writer gate of section 13, and the recovery pause of
+section 17 keeps every rail paused until the two-key `rail_resumed`.
 
 Worst case until the full audit ends: **orders may trade on a ledger whose early history is
 unverified.** No money can leave. A breach latches the writer and stops trading. This is a
@@ -840,3 +841,65 @@ create-only overwrite and an unconditioned overwrite as the rig exchange role, a
 delete as the rig bucket administrator, and a key delete as the rig exchange role. The overwrite
 attempts send the original bytes, so a MinIO that allows a new version cannot alter the ledger
 used by the rest of the rehearsal. AWS policy enforcement remains to be demonstrated on AWS.
+
+## 17. The recovery pause: a restored exchange refuses to serve until every rail is paused
+
+Witness finding on attempt 13 (2026-12-07): nothing paused the rails in disasters D1 and D2
+(same generation). The earlier text said spec 1m's recovery pause did it, but the only
+automatic pause is the region-loss one, and region loss is not built. A restored exchange could
+have served with deposits and withdrawals running.
+
+**Decision: a start refusal, not a journaled pause (option b).** Option (a), the recovery
+start journaling its own `rail_paused`, needs a pause cause that is no operator's. The grammar
+allows five causes, `node`, `operator`, `provider`, `uncertain_send` and `usdt_check`
+(`crates/fbx-journal/src/custody_kinds/pilot.rs`, `check_specific`); each names a custody or
+operator event, and none says "the exchange was restored". A sixth value changes a record's
+grammar, and a mainnet journal's format is frozen before launch
+(`specs/001c-record-format-2.md:74`). Using `operator` with no signature would put a pause in
+the journal that no operator made. Option (b) writes nothing to the journal.
+
+**How a recovery start is recognised.** `fbx-exchange restore check`, `catch-up`, `verify`,
+`audit` and `suspend-keys` each write the marker `recovery-pending` in the exchange's data
+directory (`FBX_DATA_DIR`, the `exchange-data` volume) before they read anything. Every
+recovery runs `restore check` (R6), so a start after a restore finds the marker. A start that
+finds it:
+
+1. on a journal without pausable rails (a certification journal, or any journal that is not a
+   pilot-rules journal) removes the marker and serves, as before;
+2. on a pilot-rules journal answers every public request with the typed 503 `recovering`
+   (`outcome: not_applied`, `Retry-After`) while any rail of the journal has no live pause, and
+   serves the operator listener meanwhile, so the operator can pause each rail with ONE key
+   (`fbx-operator pause`, plan 1zq). When every rail has a live pause it removes the marker
+   (and refuses to open if it cannot) and opens;
+3. refuses to start, saying why, when the marker stands, the journal has rails and no operator
+   listener is set, because nothing could ever open it.
+
+The gate is `crates/fbx-api/src/recovery.rs`; `main.rs` guards the public router with it.
+The marker is a local file and never a record, so a restart after the exchange opened does not
+gate again, and a resume after R12 is a plain two-key `rail_resumed`.
+
+**Tests (failing first).** In-process (`tests/http.rs`): the gate answers 503 `recovering`
+while any of the vector journal's three rails runs, opens after the third one-key pause and
+removes the marker; it changes nothing without a marker, without rails, and refuses a start with
+no operator listener. Real binary (`tests/binary.rs`): every restore step writes the marker and
+a malformed one does not; a mainnet journal restarted with the marker answers 503 `recovering`,
+takes three one-key pauses through the operator listener over mutual TLS, serves and removes the
+marker, and serves after a restart; a certification journal serves and loses the marker.
+
+**Rig proof.** The rig's main journal is a certification journal, so it shows only that
+certification is unaffected: the marker is there after `restore catch-up` (`R6.recovery_marked`)
+and gone after the restored exchange serves (R9). The rails drill (`phase rails`,
+`check/recovery/rails.py`) restores a pilot-rules journal (the first 28 records of the mainnet
+vector journal, its published test operator keys held by an `ssh-agent` the harness starts) in a
+stack of its own and runs: `restore check`, `catch-up` and `check` end level and mark the volume;
+the public route answers `recovering` while the operator listener answers; three `fbx-operator
+pause` calls with one key each; the exchange serves and the marker goes; a two-key
+`fbx-operator` resume sent while the startup audit is held is refused (409, plain reason); R12 passes;
+after the audit the two-key resume is accepted; a planted archive breach with the database's
+recording right revoked leaves the breach marker and no database latch; after a clean audit the
+resume is refused because of the marker; the documented removal step, a clean audit and a resume
+accepted.
+
+**Unproven until AWS.** The drill replays a test journal; a real mainnet journal's operators,
+the IAM fence, and a real two-key ceremony on separate devices are not exercised.
+
