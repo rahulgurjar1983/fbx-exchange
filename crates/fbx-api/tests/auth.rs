@@ -1813,7 +1813,7 @@ impl Opened {
             Arc::new(OnDial(Arc::clone(&dial))),
         )
         .expect("the proxy builds")
-        .with_open_registration(Open::new(Arc::clone(&days)).with_limits(limits))
+        .with_open_registration(Open::new(Arc::<Days>::clone(&days)).with_limits(limits))
         .expect("open registration builds");
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
