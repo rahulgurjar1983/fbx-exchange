@@ -630,6 +630,13 @@ code {
   margin: 0;
 }
 
+.docs-link {
+  display: inline-flex;
+  align-items: center;
+  min-height: var(--size-target);
+  color: var(--color-text);
+}
+
 .view-trade [data-views]:not([data-views~="trade"]):not([data-views~="desk"]),
 .view-orders [data-views]:not([data-views~="trade"]):not([data-views~="desk"]),
 .view-history [data-views]:not([data-views~="history"]),

@@ -2632,7 +2632,15 @@ def main():
             origins(run)
             browser.close()
             return
+        import docs_browser
         import layout_browser
+        if os.environ.get("FBX_PAGE_ONLY") == "docs":
+            ctx, page, *_ = main_flow(run)
+            docs_browser.checks(run, page)
+            origins(run)
+            no_csp_violation(run)
+            browser.close()
+            return
         if os.environ.get("FBX_PAGE_ONLY") == "layout":
             layout_browser.checks(run)
             origins(run)
@@ -2654,6 +2662,7 @@ def main():
         amounts(page)
         refusal_words(page)
         keys_section(run, page)
+        docs_browser.checks(run, page)
         ended_session_keys(run, page)
         double_clicks(run, page)
         busy_while_writing(run, page)
