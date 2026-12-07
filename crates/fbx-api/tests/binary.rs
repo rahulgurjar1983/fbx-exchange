@@ -6952,6 +6952,194 @@ async fn a_launch_beside_names_only_generations() {
 }
 
 #[tokio::test]
+async fn every_restore_step_marks_the_data_directory_before_it_reads_anything() {
+    for args in [
+        vec!["restore", "check"],
+        vec!["restore", "catch-up"],
+        vec!["restore", "verify"],
+        vec!["restore", "audit"],
+        vec!["restore", "suspend-keys"],
+        vec!["restore", "rewind"],
+        vec!["restore"],
+    ] {
+        let dir = tempfile::tempdir().expect("a directory");
+        let output = Command::new(env!("CARGO_BIN_EXE_fbx-exchange"))
+            .args(&args)
+            .env_clear()
+            .env("FBX_JOURNAL_URL", "postgres://unused@127.0.0.1:1/unused")
+            .env("FBX_BUCKET", "unused")
+            .env("FBX_ENVIRONMENT", "certification")
+            .env("FBX_DATA_DIR", dir.path())
+            .output()
+            .await
+            .expect("the binary runs");
+        assert!(!output.status.success(), "{args:?}: no database answers");
+        let marked = dir.path().join("recovery-pending").exists();
+        assert_eq!(
+            marked,
+            !matches!(args[..], ["restore"] | ["restore", "rewind"]),
+            "{args:?}: the marker is written by a valid restore step and by no malformed one: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+const VECTOR_OPERATORS: [&str; 2] = [
+    "14fccbaaa7255c078b5b5e2f9a5ec60c07203b626d43ca0f45b981142b9b00d8",
+    "490f5dbe7691ae36109623d12506fbbd4582b1603ac948d012cd15dbac16104d",
+];
+
+fn vector_operator(n: usize) -> ed25519_dalek::SigningKey {
+    let bytes: Vec<u8> = (0..32)
+        .map(|i| u8::from_str_radix(&VECTOR_OPERATORS[n][2 * i..2 * i + 2], 16).expect("hex"))
+        .collect();
+    ed25519_dalek::SigningKey::from_bytes(&bytes.try_into().expect("32 bytes"))
+}
+
+async fn one_key_pause(
+    client: &reqwest::Client,
+    port: u16,
+    pin: &fbx_operator::Pin,
+    rail: &str,
+    nonce: u128,
+) -> u16 {
+    use ed25519_dalek::Signer;
+    let fields = vec![("rail".to_owned(), rail.to_owned())];
+    let mut request =
+        fbx_operator::draft("rail_paused", &fields, pin, nonce).expect("the tool drafts a pause");
+    let message = fbx_operator::message(&request).expect("the signed message");
+    let key = vector_operator(1);
+    fbx_operator::add_signature(
+        &mut request,
+        fbx_journal::OperatorKey::from_bytes(key.verifying_key().to_bytes()),
+        key.sign(&message).to_bytes(),
+    )
+    .expect("a signature the tool takes");
+    client
+        .post(internal_url(port, "/operator/v1/pilot/rail_paused"))
+        .header("content-type", "application/json")
+        .body(request.body.to_string())
+        .send()
+        .await
+        .expect("the operator listener answers")
+        .status()
+        .as_u16()
+}
+
+async fn recovering_or_open(x: &mut Exchange, wanted: (u16, &str)) {
+    for _ in 0..300 {
+        if let Some(addr) = x.announced("FBX_LISTEN")
+            && let Some((status, code)) = markets_answer(addr).await
+            && (status, code.as_str()) == wanted
+        {
+            return;
+        }
+        if let Some(report) = x.died().await {
+            panic!("the binary exited before it answered {wanted:?}: {report}");
+        }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "polls every 100 ms until the markets route answers; 300 polls are the failure bound"
+        )]
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("the markets route never answered {wanted:?}");
+}
+
+#[tokio::test]
+async fn a_restored_mainnet_journal_serves_only_after_the_operator_pauses_every_rail() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let data = dir.path().join("data");
+    std::fs::create_dir(&data).expect("the data directory");
+    fbx_api::recovery::mark(&data).expect("the marker");
+    let setup = verifier_setup(dir.path());
+    let data_dir = data.display().to_string();
+    let mut settings: Vec<(&str, &str)> = setup
+        .settings
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    settings.extend([
+        ("FBX_DATA_DIR", data_dir.as_str()),
+        ("FBX_BACKUP_POSITION", "verifier"),
+        ("FBX_BACKUP_BUCKET", "backup"),
+    ]);
+    let (_, _, _, mut x) =
+        Box::pin(exchange_on_fixture((MAINNET_LINES, 0, 28), true, &settings)).await;
+    recovering_or_open(&mut x, (503, "recovering")).await;
+    let port = x.listening("FBX_OPERATOR_LISTEN").await.port();
+    let identity = setup
+        .operator_client
+        .get(internal_url(port, "/operator/v1/identity"))
+        .send()
+        .await
+        .expect("the operator listener answers while the public routes are closed");
+    assert_eq!(identity.status().as_u16(), 200);
+    let pin = fbx_operator::Pin::parse(&identity.text().await.expect("an answer"))
+        .expect("the identity is a pin");
+    let rails = ["BTC/bitcoin", "ETH/ethereum", "USDT/ethereum"];
+    for (nonce, rail) in (0x5000_u128..).zip(rails) {
+        recovering_or_open(&mut x, (503, "recovering")).await;
+        assert!(
+            data.join("recovery-pending").exists(),
+            "{rail}: the marker stays while a rail is not paused"
+        );
+        assert_eq!(
+            one_key_pause(&setup.operator_client, port, &pin, rail, nonce).await,
+            200,
+            "{rail}: one key pauses it"
+        );
+    }
+    recovering_or_open(&mut x, (200, "")).await;
+    assert!(
+        !data.join("recovery-pending").exists(),
+        "the marker is removed when the exchange opens"
+    );
+    x.killed().await;
+    x.start_again(SYNCED).await;
+    recovering_or_open(&mut x, (200, "")).await;
+}
+
+#[tokio::test]
+async fn a_restored_journal_without_rails_serves_and_loses_the_marker() {
+    let dir = tempfile::tempdir().expect("a directory");
+    fbx_api::recovery::mark(dir.path()).expect("the marker");
+    let data = dir.path().display().to_string();
+    let mut x = exchange_with(SYNCED, &[("FBX_DATA_DIR", data.as_str())]).await;
+    x.serving().await;
+    assert!(
+        !dir.path().join("recovery-pending").exists(),
+        "a certification journal has no rail to pause: it serves and removes the marker"
+    );
+}
+
+#[tokio::test]
+async fn a_restored_mainnet_journal_without_an_operator_listener_refuses_to_start() {
+    let dir = tempfile::tempdir().expect("a directory");
+    fbx_api::recovery::mark(dir.path()).expect("the marker");
+    let data = dir.path().display().to_string();
+    let setup = verifier_setup(dir.path());
+    let mut settings: Vec<(&str, &str)> = setup
+        .settings
+        .iter()
+        .filter(|(k, _)| !k.starts_with("FBX_OPERATOR_"))
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    settings.extend([
+        ("FBX_DATA_DIR", data.as_str()),
+        ("FBX_BACKUP_POSITION", "verifier"),
+        ("FBX_BACKUP_BUCKET", "backup"),
+    ]);
+    let (_, _, _, mut x) =
+        Box::pin(exchange_on_fixture((MAINNET_LINES, 0, 28), true, &settings)).await;
+    let stderr = x.exit().await;
+    assert!(
+        stderr.contains("FBX_OPERATOR_LISTEN") && stderr.contains("recovery marker"),
+        "{stderr}"
+    );
+}
+
+#[tokio::test]
 async fn restore_refuses_a_malformed_command_before_it_connects() {
     for args in [
         vec!["restore"],

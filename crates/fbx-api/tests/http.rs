@@ -18916,7 +18916,7 @@ async fn operator_resume_after_walk(corrupt: bool) {
         internal_call(
             fbx_api::internal::operator_api(s.app.service_handle()),
             "POST",
-            "/operator/v1/rail_resume",
+            "/operator/v1/pilot/rail_resumed",
             Some(resume),
         )
     };
@@ -18979,6 +18979,177 @@ async fn operator_resume_after_walk(corrupt: bool) {
         walk.abort();
         s.app.shutdown().await.expect("release the writer lease");
     }
+}
+
+#[tokio::test]
+async fn the_operator_listener_serves_no_test_only_rail_resume_route() {
+    let p = parts().await;
+    let (writer, _) = pilot_writer(&p, pilot_records().len()).await;
+    let (s, clock) = pilot_server(p, writer).await;
+    for body in [json!({}), json!({"rail": "BTC/bitcoin"})] {
+        let (status, _) = ticking(
+            &clock,
+            internal_call(
+                fbx_api::internal::operator_api(s.app.service_handle()),
+                "POST",
+                "/operator/v1/rail_resume",
+                Some(&body),
+            ),
+        )
+        .await;
+        assert_eq!(status, 404, "{body}: the probe route is not served");
+    }
+    assert!(
+        !fbx_api::internal::operator_calls()
+            .iter()
+            .any(|(_, path)| *path == "/operator/v1/rail_resume"),
+        "the route list names no probe route"
+    );
+}
+
+async fn guarded_live(
+    clock: &Arc<ManualClock>,
+    public: &axum::Router,
+) -> (u16, Value, Option<String>) {
+    use axum::body::Body as HttpBody;
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+    let request = axum::http::Request::builder()
+        .method("GET")
+        .uri("/v1/live")
+        .body(HttpBody::empty())
+        .expect("request");
+    let response = ticking(clock, public.clone().oneshot(request))
+        .await
+        .expect("response");
+    let status = response.status().as_u16();
+    let wait = response
+        .headers()
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let body = response
+        .into_body()
+        .collect()
+        .await
+        .expect("a body")
+        .to_bytes();
+    (
+        status,
+        serde_json::from_slice(&body).unwrap_or(Value::Null),
+        wait,
+    )
+}
+
+#[tokio::test]
+async fn a_restored_exchange_answers_recovering_until_every_rail_is_paused_and_then_removes_its_marker()
+ {
+    let p = parts().await;
+    let (writer, _) = pilot_writer(&p, pilot_records().len()).await;
+    let rails: Vec<String> = writer.custody_rails().into_iter().map(|r| r.id).collect();
+    assert!(
+        rails.len() >= 3,
+        "the vector journal has several rails: {rails:?}"
+    );
+    let (s, clock) = pilot_server(p, writer).await;
+    let (_, identity) = ticking(&clock, operator_identity(&s)).await;
+    let pin = fbx_operator::Pin::parse(&identity.to_string()).expect("a pin");
+    let dir = tempfile::tempdir().expect("a directory");
+    fbx_api::recovery::mark(dir.path()).expect("the marker");
+    let public = fbx_api::recovery::guard(
+        s.app.router(),
+        dir.path(),
+        true,
+        rails.clone(),
+        true,
+        s.app.service_handle(),
+    )
+    .expect("a guarded router");
+    let marker = dir.path().join("recovery-pending");
+    for (nonce, rail) in (0x4000_u128..).zip(&rails) {
+        let (status, body, wait) = guarded_live(&clock, &public).await;
+        assert_eq!(
+            (status, body["code"].as_str(), body["outcome"].as_str()),
+            (503, Some("recovering"), Some("not_applied")),
+            "before {rail} is paused: {body}"
+        );
+        assert!(wait.is_some(), "the refusal carries Retry-After");
+        assert!(marker.exists(), "the marker stays while {rail} runs");
+        let request = tool_record(&pin, "rail_paused", &[("rail", rail)], nonce, &[1]);
+        let (status, answer) = ticking(
+            &clock,
+            post_json(
+                fbx_api::internal::operator_api(s.app.service_handle()),
+                "/operator/v1/pilot/rail_paused",
+                request.body.clone(),
+            ),
+        )
+        .await;
+        assert_eq!(status, 200, "{rail}: one key pauses it: {answer}");
+    }
+    let (status, body, _) = guarded_live(&clock, &public).await;
+    assert_eq!(status, 200, "every rail is paused: {body}");
+    assert!(
+        !marker.exists(),
+        "the marker goes when the last rail is paused"
+    );
+}
+
+#[tokio::test]
+async fn the_recovery_gate_changes_nothing_without_a_marker_or_without_rails() {
+    let p = parts().await;
+    let (writer, _) = pilot_writer(&p, pilot_records().len()).await;
+    let rails: Vec<String> = writer.custody_rails().into_iter().map(|r| r.id).collect();
+    let (s, clock) = pilot_server(p, writer).await;
+    let dir = tempfile::tempdir().expect("a directory");
+    let unmarked = fbx_api::recovery::guard(
+        s.app.router(),
+        dir.path(),
+        true,
+        rails,
+        true,
+        s.app.service_handle(),
+    )
+    .expect("a router");
+    assert_eq!(
+        guarded_live(&clock, &unmarked).await.0,
+        200,
+        "no marker, unpaused rails"
+    );
+    fbx_api::recovery::mark(dir.path()).expect("the marker");
+    let railless = fbx_api::recovery::guard(
+        s.app.router(),
+        dir.path(),
+        false,
+        Vec::new(),
+        false,
+        s.app.service_handle(),
+    )
+    .expect("a router");
+    assert_eq!(
+        guarded_live(&clock, &railless).await.0,
+        200,
+        "no rails to pause"
+    );
+    assert!(
+        !dir.path().join("recovery-pending").exists(),
+        "a journal without rails drops the marker"
+    );
+    fbx_api::recovery::mark(dir.path()).expect("the marker");
+    let refused = fbx_api::recovery::guard(
+        s.app.router(),
+        dir.path(),
+        true,
+        vec!["BTC/bitcoin".to_owned()],
+        false,
+        s.app.service_handle(),
+    );
+    assert!(
+        refused
+            .err()
+            .is_some_and(|why| why.contains("FBX_OPERATOR_LISTEN")),
+        "no operator listener, no way to open"
+    );
 }
 
 #[tokio::test]

@@ -11,6 +11,7 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 os.environ["FBX_RIG_DIR"] = tempfile.mkdtemp()
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import rails
 import rehearsal as r
 
 GOOD = {
@@ -46,43 +47,41 @@ PLANTED = {
     "P": lambda: r.verify_p(["1 balance differences"]),
 }
 failures = 0
-for status, answer, passed in (
-    (409, {"code": "refused", "reason": "the rail stays paused until this exchange finishes checking the archive from the beginning"}, True),
-    (409, {"code": "refused", "reason": "the signatures do not verify"}, False),
-    (503, {"code": "stopped"}, False),
-    (200, {"position": {"seq": 4}}, False),
-):
-    try:
-        r.require_pending_resume_refusal(status, answer)
-    except (r.StopLine, AttributeError):
-        accepted = False
-    else:
-        accepted = True
-    if accepted != passed:
-        failures += 1
-        print(f"FAIL R13: operator response {status} {answer!r} gave {accepted}")
-
-for walked, passed in ((None, False), ("g:2:x", False), ("g:3:h", True), ("g:4:y", True)):
-    try:
-        r.verify_rail_release("g:3:h", walked)
-    except (r.StopLine, AttributeError):
-        accepted = False
-    else:
-        accepted = True
-    if accepted != passed:
-        failures += 1
-        print(f"FAIL R13: full-walk result {walked!r} gave rail release {accepted}")
+GOOD.update({
+    "rails.recovering": lambda: rails.verify_recovering(503, {"code": "recovering", "outcome": "not_applied"}),
+    "rails.open": lambda: rails.verify_open(200),
+    "rails.paused": lambda: rails.verify_paused_records([json.dumps({"kind": "rail_paused", "body": {"rail": rail, "cause": "operator", "operators": [{}]}}) for rail in rails.RAILS]),
+    "rails.early": lambda: rails.verify_early_refusal(1, f"the operator listener refused it (409 Conflict): {rails.EARLY}"),
+    "rails.marked": lambda: rails.verify_marker_refusal(1, f"the operator listener refused it (409 Conflict): {rails.MARKED}"),
+    "rails.accepted": lambda: rails.verify_resume_accepted(0, 'journaled: {"first":true,"position":{"seq":9}}\n'),
+    "rails.unrecorded": lambda: rails.verify_breach_unrecorded(0, "0"),
+    "rails.marker_present": lambda: rails.verify_marker(0, True),
+    "rails.marker_absent": lambda: rails.verify_marker(1, False),
+    "rails.writable": lambda: rails.verify_writable(0, ""),
+})
+PLANTED.update({
+    "rails.recovering": lambda: rails.verify_recovering(200, {"markets": []}),
+    "rails.open": lambda: rails.verify_open(503),
+    "rails.paused": lambda: rails.verify_paused_records([json.dumps({"kind": "rail_paused", "body": {"rail": rails.RAILS[0], "cause": "operator", "operators": [{}]}})]),
+    "rails.early": lambda: rails.verify_early_refusal(0, 'journaled: {"first":true}'),
+    "rails.marked": lambda: rails.verify_marker_refusal(1, f"the operator listener refused it (409 Conflict): {rails.EARLY}"),
+    "rails.accepted": lambda: rails.verify_resume_accepted(1, f"the operator listener refused it (409 Conflict): {rails.EARLY}"),
+    "rails.unrecorded": lambda: rails.verify_breach_unrecorded(0, "1"),
+    "rails.marker_present": lambda: rails.verify_marker(1, True),
+    "rails.marker_absent": lambda: rails.verify_marker(0, False),
+    "rails.writable": lambda: rails.verify_writable(1, "touch: cannot touch '/var/lib/fbx/probe': Permission denied"),
+})
 for step in GOOD:
     try:
         GOOD[step]()
-    except r.StopLine as e:
+    except (r.StopLine, rails.Refused) as e:
         failures += 1
         print(f"FAIL {step}: a good observation stopped: {e}")
     try:
         PLANTED[step]()
         failures += 1
         print(f"FAIL {step}: a planted failure did not stop")
-    except r.StopLine:
+    except (r.StopLine, rails.Refused):
         print(f"PASS {step}: a planted failure stops")
 ran = []
 order = ["R1", "R3", "R4", "R5", "R6", "R7", "R2", "R7b", "R8", "R9", "R9a", "R9b", "P", "R10"]
@@ -212,6 +211,52 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Readiness) as server:
     finally:
         server.shutdown()
         worker.join()
+
+import subprocess
+
+for n, secret in enumerate(rails.VECTOR_OPERATORS):
+    private, public = rails.openssh_key(secret, f"fbx-rig-operator-{n}")
+    keyfile = r.STEPS.parent / f"op{n}"
+    keyfile.write_text(private)
+    keyfile.chmod(0o600)
+    derived = subprocess.run(["ssh-keygen", "-y", "-f", str(keyfile)], capture_output=True, text=True, check=True).stdout
+    if derived.split()[:2] != public.split()[:2]:
+        failures += 1
+        print(f"FAIL rails: the OpenSSH key made from vector operator {n} is not the key ssh-keygen reads from it")
+    else:
+        print(f"PASS rails: vector operator {n} makes an OpenSSH key ssh-keygen accepts")
+journal = rails.journal_sql()
+if journal.count("$fbx$") != 2 * rails.LINES or "fbx_acquire" not in journal:
+    failures += 1
+    print("FAIL rails: the journal load does not append exactly the vector lines")
+else:
+    print("PASS rails: the journal load appends the vector's first lines under one lease")
+order = ["rails.stack", "rails.restore_marked", "rails.serve_refused_while_rails_run", "rails.pause_by_tool_then_serve", "rails.early_resume_refused",
+         "rails.R12_full_walk", "rails.two_key_resume_accepted", "rails.breach_marker_written_database_write_fails",
+         "rails.marker_honoured_after_clean_audit", "rails.removal_then_resume_accepted"]
+planted_for = {n: PLANTED[k] for n, k in zip(order, ("rails.writable", "rails.marker_present", "rails.recovering", "rails.open", "rails.early", "rails.writable",
+                                                     "rails.accepted", "rails.unrecorded", "rails.marked", "rails.accepted"))}
+for name in order:
+    ran = []
+
+    def stepper(step):
+        def run_step():
+            ran.append(step)
+            if step == name:
+                planted_for[step]()
+        return run_step
+
+    try:
+        r.restore_steps([(n, stepper(n)) for n in order])
+        failures += 1
+        print(f"FAIL rails driver: a planted {name} did not end the drill")
+    except SystemExit as e:
+        after = ran[ran.index(name) + 1:]
+        if after or "STOP at " + name not in str(e):
+            failures += 1
+            print(f"FAIL rails driver: after a planted {name} these still ran: {after}")
+        else:
+            print(f"PASS rails driver: a planted {name} stops the drill and nothing after it runs")
 
 if failures:
     sys.exit(f"{failures} failed")

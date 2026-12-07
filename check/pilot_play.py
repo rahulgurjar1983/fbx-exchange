@@ -368,11 +368,13 @@ def wipe_and_restart(run, image):
     )
     docker("exec", "-i", host.name, "bash", "-c", "cat > /usr/local/bin/systemctl; chmod 755 /usr/local/bin/systemctl", stdin=shim)
     seed = ("docker volume create --label com.docker.compose.project=fbx --label com.docker.compose.volume=postgres fbx_postgres >/dev/null; "
+            "docker volume create --label com.docker.compose.project=fbx --label com.docker.compose.volume=exchange-data fbx_exchange-data >/dev/null; "
             "install -d -m 0700 /opt/fbx/state/secrets; echo key > /opt/fbx/state/secrets/master_key")
     sh(host.name, seed)
     sh(host.name, "systemctl restart fbx-pilot")
-    if sh(host.name, "docker volume inspect fbx_postgres", check=False).returncode != 0:
-        problems.append("restart removed fbx_postgres")
+    for volume in ("fbx_postgres", "fbx_exchange-data"):
+        if sh(host.name, f"docker volume inspect {volume}", check=False).returncode != 0:
+            problems.append(f"restart removed {volume}")
     if not host.exists("/opt/fbx/state/secrets/master_key"):
         problems.append("restart removed /opt/fbx/state")
     wipe = AWS / "pilot-wipe.sh"
@@ -382,8 +384,9 @@ def wipe_and_restart(run, image):
         r = sh(host.name, "/repo/deploy/aws/pilot-wipe.sh", check=False)
         if r.returncode != 0:
             problems.append(f"pilot-wipe.sh exited {r.returncode}: {(r.stdout + r.stderr)[-400:]}")
-        if sh(host.name, "docker volume inspect fbx_postgres", check=False).returncode == 0:
-            problems.append("after the wipe fbx_postgres is still there")
+        for volume in ("fbx_postgres", "fbx_exchange-data"):
+            if sh(host.name, f"docker volume inspect {volume}", check=False).returncode == 0:
+                problems.append(f"after the wipe {volume} is still there")
         if host.exists("/opt/fbx/state"):
             problems.append("after the wipe /opt/fbx/state is still there")
         calls = sh(host.name, "cat /var/log/systemctl.calls", check=False).stdout.splitlines()
