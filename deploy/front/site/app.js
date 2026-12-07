@@ -53,6 +53,12 @@
   };
   const ORDER_REFUSED = "the exchange refused the request";
   const INVITATION = "Sign-up is by invitation, and this address cannot sign up. Check that you typed the exact address you were invited with.";
+  const TEST_MONEY_LINE = "Test money only, no real funds. ";
+  const TERMS_LINK = "What we keep and how to ask for deletion";
+  const TERMS_PATH = "/terms/";
+  const FEEDBACK_MAX = 2000;
+  const FEEDBACK_SENT = "thank you; your feedback was sent";
+  const FEEDBACK_REFUSED = "your feedback was not sent; try again shortly";
   const TOTP_ISSUER = "FBX";
   const PASSWORD_CHANGED = "your password is changed; your other signed-in sessions are signed out; your API keys still work";
   const PASSWORDS_DIFFER = "The two new passwords are not the same; type the same new password twice.";
@@ -814,6 +820,7 @@
     forgetView();
     screen("Sign up",
       el("aside", { role: "note", "aria-label": "Before you sign up" },
+        el("p", {}, TEST_MONEY_LINE, el("a", { href: TERMS_PATH, text: TERMS_LINK })),
         el("p", { text: "Your sign-in details are kept apart from the trading records and cannot be rebuilt from them." }),
         el("p", { text: "If you lose your password, the operator sets a new one and tells you by phone, and you keep your account; once signed in, you can change your password on this page." }),
         el("p", { text: "If you lose your authenticator after your account opens, you can only get a new account." }),
@@ -835,6 +842,7 @@
         { method: "password", traits: { email }, password, csrf_token: csrfOf(flow.data) });
       if (r.status === 400) return showAlert(messages(r.data));
       if (r.status === 403 && r.data && r.data.code === "invite") return showAlert([INVITATION]);
+      if (r.status === 429) return showAlert([refusedWords(r)]);
       if (r.status !== 200) return unreachable();
       s.email = email;
       const next = ((r.data && r.data.continue_with) || []).find((c) => c.action === "show_verification_ui");
@@ -855,10 +863,15 @@
     if (flow.status !== 200 || !uuid(flow.data && flow.data.id)) return unreachable();
     const r = await kratos("POST", `/self-service/verification?flow=${flow.data.id}`,
       { method: "code", email: s.email, csrf_token: csrfOf(flow.data) });
+    if (r.status === 429) return showAlert([refusedWords(r)]);
     if (r.status !== 200) return showAlert(messages(r.data));
     s.verification = flow.data.id;
     showVerify();
     say("we sent a code to your email");
+  }
+
+  function refusedWords(r) {
+    return r.data && typeof r.data.message === "string" && r.data.message ? r.data.message : "too many requests; try again later";
   }
 
   function showVerify() {
@@ -888,6 +901,7 @@
         say("the code expired; we are sending a new one");
         return sendCode();
       }
+      if (r.status === 429) return showAlert([refusedWords(r)]);
       showAlert(messages(r.data));
     } catch (e) {
       unreachable();
@@ -901,7 +915,56 @@
       form(signIn, field("Email", "email", "email", { autocomplete: "username", required: "" }),
         field("Password", "password", "password", { autocomplete: "current-password", required: "" }),
         alertBox(), el("button", { type: "submit", text: "Sign in" })),
-      el("button", { type: "button", text: "Create an account", on: { click: () => { say(""); showSignUp(); } } }));
+      el("button", { type: "button", text: "Create an account", on: { click: () => { say(""); showSignUp(); } } }),
+      el("p", { class: "foot" },
+        el("button", { type: "button", class: "linkbutton", text: "Send feedback", on: { click: () => showFeedback("sign-in") } }),
+        " ",
+        el("a", { href: TERMS_PATH, text: "About this test" })));
+  }
+
+  function groups(n) {
+    return String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+  }
+
+  function showFeedback(from) {
+    const signedIn = from === "account";
+    stop();
+    say("");
+    const counted = () => {
+      document.getElementById("feedback-count").textContent = `${value("feedback").length} of ${groups(FEEDBACK_MAX)} characters`;
+    };
+    screen("Send feedback",
+      form(() => once(() => sendFeedback(from)),
+        el("p", {}, el("label", { for: "feedback", text: "Your feedback" }),
+          el("textarea", { id: "feedback", name: "feedback", maxlength: String(FEEDBACK_MAX), rows: "8", required: "", on: { input: counted } })),
+        el("p", { id: "feedback-count", class: "hint", text: `0 of ${groups(FEEDBACK_MAX)} characters` }),
+        signedIn
+          ? el("p", {}, el("input", { type: "checkbox", id: "may-reply", name: "may-reply" }),
+            el("label", { for: "may-reply", text: "You may reply to my account email" }))
+          : el("p", { class: "hint", text: "You are not signed in, so we cannot reply." }),
+        alertBox(), el("button", { type: "submit", text: "Send" })),
+      el("button", { type: "button", text: "Back", on: { click: () => (signedIn ? once(enterTrading) : showSignIn()) } }));
+  }
+
+  async function sendFeedback(from) {
+    showAlert([]);
+    const signedIn = from === "account";
+    const body = { message: value("feedback"), may_reply: signedIn && document.getElementById("may-reply").checked, view: from };
+    let r;
+    try {
+      r = signedIn ? await write("POST", "/v1/feedback", body) : await request("POST", "/v1/feedback", body);
+    } catch (e) {
+      return unreachable();
+    }
+    if (r.status === 200 && r.data && r.data.received === true) {
+      if (signedIn) await enterTrading();
+      else showSignIn();
+      say(FEEDBACK_SENT);
+      return;
+    }
+    if (r.status === 400 || r.status === 429) return showAlert([refusedWords(r)]);
+    if (r.status >= 500) return say(errorText(r));
+    showAlert([FEEDBACK_REFUSED]);
   }
 
   async function signIn() {
@@ -1231,6 +1294,11 @@
         el("button", { type: "button", text: "Refresh keys", on: { click: () => once(() => readKeys(false)) } }),
         el("p", { class: "empty", id: "keys-empty", text: "No API keys yet. A key lets a program read or trade for this account." }),
         el("table", { "aria-label": "API keys", id: "keys-table", hidden: "" }, el("thead", {}, el("tr", {}, ...["Key", "Scope", "State", "Ranges", "Addresses", ""].map((h) => el("th", { text: h })))), el("tbody", { id: "keys" }))),
+      card("c-feedback", "account",
+        head("c-feedback", ["Feedback"]),
+        el("p", { text: "Tell us what worked and what did not." }),
+        el("p", {}, el("button", { type: "button", text: "Send feedback", on: { click: () => once(async () => showFeedback("account")) } }), " ",
+          el("a", { href: TERMS_PATH, text: "About this test" }))),
       card("c-security", "account",
         head("c-security", ["Security"]),
         el("p", {}, el("button", { type: "button", text: "Change password", on: { click: () => once(async () => showChangePassword()) } })),

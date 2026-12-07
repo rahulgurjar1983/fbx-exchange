@@ -29,6 +29,7 @@ use tokio_postgres::Client;
 use crate::clock::Clock;
 use crate::feed::Feed;
 use crate::keys::{Admission, KeyError, KeyState, Keys, Permissions, Scope};
+use crate::sign_up::Count;
 use crate::service::{BackupSource, Refusal, Service, ServiceConfig};
 use crate::signing::{self, Headers, SignError};
 use crate::unavailable::{State as Serving, Unavailable};
@@ -115,6 +116,9 @@ pub struct AppConfig {
     /// Kratos sessions as a way to sign in on `/v1`, with `GET /v1/session`; `None` for keys
     /// alone.
     pub sessions: Option<SessionConfig>,
+    /// The ceilings for the whole exchange in one UTC day that the faucet and the feedback
+    /// endpoint hold.
+    pub daily: crate::sign_up::Daily,
     /// The bound on each database call a request makes: `LOOKUP_BOUND`.
     pub lookup_bound: Duration,
     /// The commands the service task's queue holds: `REQUEST_QUEUE` (spec 1s section 3).
@@ -1209,6 +1213,7 @@ struct AppState {
     config: AppConfig,
     kratos: reqwest::Client,
     opening: Mutex<std::collections::HashSet<String>>,
+    feedback: crate::sign_up::FeedbackLimits,
 }
 
 struct Opening {
@@ -1999,6 +2004,7 @@ impl App {
         let ticks = Arc::clone(&clock);
         let mono: Mono = Arc::new(move || ticks.monotonic());
         let key_clock = MonoClock(Arc::clone(&mono));
+        let feedback_clock = MonoClock(Arc::clone(&mono));
         let withdrawal_clock = MonoClock(Arc::clone(&mono));
         let seal_interval_ms =
             u64::try_from(service.seal_interval.as_millis()).expect("a seal interval in range");
@@ -2062,6 +2068,7 @@ impl App {
                     .build()
                     .expect("an HTTP client for Kratos"),
                 opening: Mutex::new(std::collections::HashSet::new()),
+                feedback: crate::sign_up::FeedbackLimits::new(&feedback_clock),
             }),
         };
         app.resume_provisioning()
@@ -2414,7 +2421,8 @@ impl App {
                 "/v1/orders/{id}",
                 axum::routing::patch(modify).delete(cancel),
             )
-            .route("/v1/history", get(history));
+            .route("/v1/history", get(history))
+            .route("/v1/feedback", post(feedback));
         let routes = if self.state.config.faucet {
             routes.route("/v1/faucet", post(faucet))
         } else {
@@ -5721,6 +5729,26 @@ async fn opened_at(st: &AppState, account: AccountId) -> Result<Value, ApiError>
     }))
 }
 
+impl crate::sign_up::Ceilings for App {
+    fn take(&self, count: crate::sign_up::Count, ceiling: u32) -> crate::sign_up::Settled<'_, bool> {
+        Box::pin(async move {
+            self.state
+                .bounded(STORE, self.state.keys.take_daily(count, ceiling))
+                .await
+                .map_err(|e| e.message)
+        })
+    }
+
+    fn give_back(&self, count: crate::sign_up::Count) -> crate::sign_up::Settled<'_, ()> {
+        Box::pin(async move {
+            self.state
+                .bounded(STORE, self.state.keys.give_back_daily(count))
+                .await
+                .map_err(|e| e.message)
+        })
+    }
+}
+
 impl crate::auth::Holdings for App {
     fn leased(&self) -> bool {
         self.state.leased().is_ok()
@@ -6988,12 +7016,160 @@ async fn faucet(
     if let Err(e) = st.gate() {
         return st.error(e);
     }
+    let day = st.config.daily.faucet_claims;
     match st
-        .write_after_open(account, Request::Faucet(account, 0))
+        .bounded(STORE, st.keys.take_daily(Count::Faucet, day))
         .await
     {
+        Ok(true) => (),
+        Ok(false) => {
+            return st.error(ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "faucet_paused",
+                "the faucet has paid its limit for today; try again tomorrow",
+            ));
+        }
+        Err(e) => return st.error(e),
+    }
+    let answered = st
+        .write_after_open(account, Request::Faucet(account, 0))
+        .await;
+    let paid = answered.as_ref().is_ok_and(|a| a.status.is_success());
+    let unknown = answered.as_ref().map_or_else(
+        |fail| matches!(fail, Fail::Pending),
+        |a| a.unavailable.is_some(),
+    );
+    if !paid && !unknown {
+        let state = Arc::clone(&st);
+        tokio::spawn(async move {
+            let _ = state
+                .bounded(STORE, state.keys.give_back_daily(Count::Faucet))
+                .await;
+        });
+    }
+    match answered {
         Ok(a) => st.answer(a),
         Err(r) => st.error(r.into()),
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FeedbackBody {
+    message: String,
+    may_reply: bool,
+    view: String,
+}
+
+fn feedback_refused(words: impl Into<String>) -> ApiError {
+    ApiError::new(StatusCode::BAD_REQUEST, "feedback", words)
+}
+
+async fn feedback(
+    State(st): Shared,
+    ConnectInfo(peer): Peer,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(e) = st.leased() {
+        return st.error(e);
+    }
+    let json = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("application/json"));
+    if !json {
+        return st.error(ApiError::new(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "feedback",
+            "feedback is sent as JSON",
+        ));
+    }
+    let client = match st.client(&headers, canonical(peer.ip())) {
+        Ok(client) => client,
+        Err(e) => return st.error(e),
+    };
+    if !st.take_peer(client) {
+        return st.error(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate",
+            format!(
+                "over {} requests a second from one address",
+                st.config.peer_requests_per_second
+            ),
+        ));
+    }
+    let sent: FeedbackBody = match serde_json::from_slice(&body) {
+        Ok(sent) => sent,
+        Err(_unfit) => {
+            return st.error(feedback_refused(
+                "send a message, whether we may reply, and the page you were on",
+            ));
+        }
+    };
+    let message = match crate::support::clean_message(&sent.message) {
+        Ok(message) => message,
+        Err(unfit) => return st.error(feedback_refused(unfit.words())),
+    };
+    if !crate::support::view_ok(&sent.view) {
+        return st.error(feedback_refused("the page you were on is not one we know"));
+    }
+    let identity = match (&st.config.sessions, headers.contains_key(header::COOKIE)) {
+        (Some(sessions), true) => st
+            .session(sessions, &headers)
+            .await
+            .ok()
+            .map(|(_, identity)| identity),
+        _ => None,
+    };
+    let held_back = |code: &'static str, words: &'static str| {
+        st.error(ApiError::new(StatusCode::TOO_MANY_REQUESTS, code, words))
+    };
+    if !st.feedback.take(client, identity.as_deref()) {
+        return held_back(
+            "feedback_rate",
+            "you have sent a lot of feedback; try again in an hour",
+        );
+    }
+    let day = st.config.daily.feedback;
+    match st
+        .bounded(STORE, st.keys.take_daily(Count::Feedback, day))
+        .await
+    {
+        Ok(true) => (),
+        Ok(false) => {
+            return held_back(
+                "feedback_paused",
+                "feedback is paused for today; try again tomorrow",
+            );
+        }
+        Err(e) => return st.error(e),
+    }
+    let agent = crate::support::clean_agent(headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()));
+    let stored = st
+        .bounded(
+            STORE,
+            st.keys.add_feedback(&crate::support::NewFeedback {
+                identity: identity.as_deref(),
+                view: &sent.view,
+                agent: &agent,
+                message,
+                may_reply: sent.may_reply,
+            }),
+        )
+        .await;
+    match stored {
+        Ok(_) => Json(json!({"received": true})).into_response(),
+        Err(e) => {
+            let state = Arc::clone(&st);
+            tokio::spawn(async move {
+                let _ = state
+                    .bounded(STORE, state.keys.give_back_daily(Count::Feedback))
+                    .await;
+            });
+            st.error(e)
+        }
     }
 }
 

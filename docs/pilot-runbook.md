@@ -742,3 +742,17 @@ the identity holds no exchange account (`totp`). Once it holds one, `totp` refus
 account: tell the tester a lost device on an open account means a new account and its faucet
 balance is lost, have them cancel open orders, then run `abandon`. A way back in that keeps the
 account is issue #187.
+
+Open registration (class B, 2026-12-04) is off unless the play says `invites_enforced=false`; that
+writes `FBX_OPEN_REGISTRATION=true` to `/opt/fbx/host.env` and restarts the stack, and any other
+play writes `false`. The invite list stays mounted and is not read while it is on. The limits
+that hold with it on (numbers in `crates/fbx-budget`, enforced in `crates/fbx-api/src/sign_up.rs`):
+sign-ups per network and per hour, emailed codes per address and per network and per hour, and
+for the whole exchange a day's ceiling for new sign-ups, for emailed codes, for faucet claims and
+for feedback. A full day answers "paused, try again tomorrow" until 00:00 UTC. Check SES sending
+statistics for the first days before widening anything.
+
+Feedback is in the identity database, not the journal. Read what is new, once:
+`ssh admin@<ip> sudo /opt/fbx/deploy/pilot-feedback.sh`; everything again with `... pilot-feedback.sh all`.
+A signed-in tester who ticked "may reply" shows their account email there; the verification email
+cannot be answered, so that is the only way to reply.

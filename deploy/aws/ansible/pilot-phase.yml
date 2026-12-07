@@ -171,6 +171,7 @@
       FBX_UID={{ fbx_user.uid }}
       FBX_GID={{ fbx_user.group }}
       FBX_SEAL_INTERVAL_MS={{ seal_interval_ms | default(500) }}
+      FBX_OPEN_REGISTRATION={{ 'false' if (invites_enforced | default(true) | bool) else 'true' }}
       FBX_EXCHANGE_IMAGE={{ images['fbx-exchange'] }}
       FBX_MINIO_IMAGE={{ images['fbx-minio'] }}
       FBX_CHRONY_IMAGE={{ images['fbx-chrony'] }}
@@ -188,36 +189,17 @@
       production: { environment: production, retention_days: 2557, backup_position: verifier, records_bucket: "{{ primary_bucket }}" }
   notify: Restart the stack
 
-- name: The open-registration overlay for break 5.1
-  ansible.builtin.copy:
-    src: "{{ aws }}/compose.pilot-open-registration.yaml"
-    dest: /opt/fbx/deploy/compose.pilot-open-registration.yaml
-    mode: "0644"
-
 - name: The unit's drop-in directory
   ansible.builtin.file:
     path: /etc/systemd/system/fbx-pilot.service.d
     state: directory
     mode: "0755"
 
-- name: Registration open to strangers, only with invites_enforced=false (break 5.1)
-  ansible.builtin.copy:
-    dest: /etc/systemd/system/fbx-pilot.service.d/open-registration.conf
-    content: |
-      [Service]
-      ExecStart=
-      ExecStart=/usr/bin/docker compose -p fbx {{ open_files }} up -d --no-build --remove-orphans
-      ExecStop=
-      ExecStop=/usr/bin/docker compose -p fbx {{ open_files }} down
-    mode: "0644"
-  vars:
-    open_files: "-f compose.yaml -f compose.identity.yaml -f compose.cert.yaml -f compose.pilot.yaml -f compose.pilot-identity.yaml -f compose.pilot-open-registration.yaml"
-  when: not (invites_enforced | default(true) | bool)
-  notify: Restart the stack
-
-- name: Registration by invite only
+- name: What an older release made for open registration is gone, the setting being FBX_OPEN_REGISTRATION in host.env now
   ansible.builtin.file:
-    path: /etc/systemd/system/fbx-pilot.service.d/open-registration.conf
+    path: "{{ item }}"
     state: absent
-  when: invites_enforced | default(true) | bool
+  loop:
+    - /etc/systemd/system/fbx-pilot.service.d/open-registration.conf
+    - /opt/fbx/deploy/compose.pilot-open-registration.yaml
   notify: Restart the stack

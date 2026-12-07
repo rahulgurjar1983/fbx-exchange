@@ -1390,3 +1390,22 @@ details.how p,
     fill: var(--color-print-ink) !important;
   }
 }
+
+.foot {
+  margin: var(--space-3) 0 0;
+  font-size: var(--text-sm);
+}
+
+.foot .linkbutton {
+  font-size: inherit;
+}
+
+main.plain {
+  max-width: var(--width-view);
+  padding-top: var(--space-5);
+  line-height: var(--leading-normal);
+}
+
+main.plain ul {
+  padding-left: var(--space-5);
+}
