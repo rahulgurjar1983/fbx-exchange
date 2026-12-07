@@ -20242,7 +20242,8 @@ async fn with_invitations_enforced_the_faucet_has_no_per_network_limit() {
         let key = s.key(account, Scope::Trade, &[]).await;
         let (status, v) = claim(&s, &key, "198.51.100.7").await;
         assert_eq!(
-            status, 200,
+            status,
+            200,
             "claim {} from one network, with invitations enforced: {v}",
             n + 1
         );
