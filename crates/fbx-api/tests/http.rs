@@ -20222,6 +20222,7 @@ async fn the_faucet_pays_one_network_no_more_claims_than_its_limit_and_another_n
     );
     let (status, v) = claim(&s, last, "198.51.100.8").await;
     assert_eq!(status, 200, "another network is not held back: {v}");
+}
 
 const PILOT_OPERATOR_SECRETS: [&str; 2] = [
     "14fccbaaa7255c078b5b5e2f9a5ec60c07203b626d43ca0f45b981142b9b00d8",
