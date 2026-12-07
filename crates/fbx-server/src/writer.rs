@@ -233,6 +233,24 @@ struct Begin {
 /// The most outcomes one [`Writer::published`] call returns.
 pub const PUBLISHED_PAGE: i64 = 100;
 
+/// Why the writer launches no journal that runs under pilot rules, a mainnet or a rehearsal
+/// journal, until plan 1zr's slice S6 lifts it (plan 1zr section 9, S3 review conditions).
+pub const PILOT_LAUNCH_LATER: &str =
+    "a pilot-rules journal cannot launch until plan 1zr's slice S6";
+
+/// Refuses terms that would launch a journal under pilot rules. A replay of a journal that
+/// already holds its launch does not come here.
+///
+/// # Errors
+///
+/// Refused with [`PILOT_LAUNCH_LATER`] when `terms` run under pilot rules.
+pub fn pilot_launch_refusal(terms: &Custody) -> Result<(), WriterError> {
+    if terms.is_pilot_rules() {
+        return Err(WriterError::refused(PILOT_LAUNCH_LATER));
+    }
+    Ok(())
+}
+
 /// The answer to an account's request for its deposit address on a rail (record format 2,
 /// section 5).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -470,6 +488,9 @@ impl Writer {
         } else {
             let records = crate::replay::tail_from(&mut db, 1).await?;
             if records.is_empty() {
+                if let Some(terms) = &custody {
+                    pilot_launch_refusal(terms)?;
+                }
                 let (mut chain, launch) = match custody.clone() {
                     Some(terms) => Chain::launch_format_2(generation, now, RULE_VERSION_2, terms)?,
                     None => Chain::launch(generation, now, RULE_VERSION)?,

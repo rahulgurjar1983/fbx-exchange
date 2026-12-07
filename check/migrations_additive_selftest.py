@@ -78,8 +78,38 @@ def tree(tmp, extra=None, drop=None):
     return root
 
 
+V21 = "crates/fbx-io/migrations/V21__house_operation_kinds.sql"
+REDEFINED_AGAIN = (
+    "CREATE OR REPLACE FUNCTION public.fbx_append(p_epoch bigint, p_lines text[]) RETURNS void LANGUAGE sql AS $$ SELECT 1 $$;\n"
+    "INSERT INTO public.record_kind (kind) VALUES ('another_kind');\n"
+)
+REVIEWED_V21_EDITS = {
+    "V21 with a line added": lambda text: text + "\n-- one more line\n",
+    "V21 with another insert of the allowed kind": lambda text: text + "\nINSERT INTO public.record_kind (kind) VALUES ('another_kind');\n",
+    "V21 with a statement of a kind its exception does not allow": lambda text: text + "\nUPDATE public.record_kind SET kind = kind;\n",
+    "V21 with its function body changed": lambda text: text.replace("CREATE OR REPLACE FUNCTION public.fbx_append", "CREATE OR REPLACE FUNCTION public.fbx_append ", 1),
+}
+
+
+def edited(tmp, edit=None, add=None):
+    root = Path(tmp) / "repo"
+    for d in m.DIRS:
+        shutil.copytree(m.ROOT / d, root / d)
+    if edit:
+        path = root / V21
+        path.write_text(edit(path.read_text(encoding="utf-8")), encoding="utf-8")
+    if add:
+        (root / "crates/fbx-io/migrations/V902__again.sql").write_text(add, encoding="utf-8")
+    return root
+
+
 def main():
     fails = []
+    reviewed = getattr(m, "REVIEWED", {}).get("crates/fbx-io/migrations", {})
+    if "V21" not in reviewed:
+        fails.append("V21 is not a reviewed exception: it names no statement kinds, reason and file hash")
+    if "V21" in m.GRANDFATHERED["crates/fbx-io/migrations"]:
+        fails.append("V21 is still grandfathered, so any later edit of it goes unchecked")
     real, baseline_checked = m.check(m.ROOT)
     if real:
         fails.append(f"the repo as it is: {real}")
@@ -92,6 +122,16 @@ def main():
             problems, _ = m.check(tree(f"{tmp}/{len(fails)}f{abs(hash(name))}", sql))
             if not problems:
                 fails.append(f"failing case '{name}' passed")
+        for name, edit in REVIEWED_V21_EDITS.items():
+            problems, _ = m.check(edited(f"{tmp}/e{abs(hash(name))}", edit=edit))
+            if not any("V21" in p for p in problems):
+                fails.append(f"a reviewed migration that changed was not caught: '{name}': {problems}")
+        problems, _ = m.check(edited(f"{tmp}/again", add=REDEFINED_AGAIN))
+        if not any("V902" in p and "fbx_append" in p for p in problems):
+            fails.append(f"a new migration that redefines V21's function without a reviewed exception was not caught: {problems}")
+        problems, checked = m.check(edited(f"{tmp}/as-is"))
+        if problems or checked != baseline_checked:
+            fails.append(f"the reviewed V21 as it is: {problems}, {checked} checked (want none and {baseline_checked})")
         problems, _ = m.check(tree(f"{tmp}/stale", drop="crates/fbx-api/migrations/V9__pending_change_position.sql"))
         if not any("grandfathered V9" in p for p in problems):
             fails.append(f"a grandfathered migration that is gone was not named: {problems}")
@@ -99,7 +139,7 @@ def main():
         print(f"FAIL: {f}")
     if fails:
         return 1
-    print(f"PASS migrations_additive_selftest: the repo passes; {len(PASSING)} additive files pass (the timer's V10 and V11 among them) and {len(FAILING)} planted ones fail, and a stale grandfathered name fails")
+    print(f"PASS migrations_additive_selftest: the repo passes with every migration grandfathered, reviewed (V21 by its file hash) or checked, a changed V21 and a new function redefinition fail; {len(PASSING)} additive files pass (the timer's V10 and V11 among them) and {len(FAILING)} planted ones fail, and a stale grandfathered name fails")
     return 0
 
 

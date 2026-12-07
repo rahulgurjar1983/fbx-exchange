@@ -12,9 +12,9 @@ use fbx_journal::{
 };
 
 use super::{
-    Attempt, Authorization, Disposition, Failure, InventoryWallet, Kind, Ledgers, Outcome,
-    REHEARSAL_LATER, RailFlag, Reconciled, Resolution, State, WalletEvent, WalletEventKind,
-    WalletStatus, Withdrawal, units,
+    Attempt, Authorization, Disposition, Failure, InventoryWallet, Kind, Ledgers, Operation,
+    Outcome, REHEARSAL_LATER, RailFlag, Reconciled, Resolution, State, WalletEvent,
+    WalletEventKind, WalletStatus, Withdrawal, units,
 };
 use crate::encoding4::build::{amount, asset, block, hex, int, map, pairs, position, signed, text};
 use crate::encoding4::{self, Value, get, list, number, order, pair, signed_value, text_str};
@@ -1246,6 +1246,7 @@ fn withdrawal_of(v: &Value, mainnet: bool) -> Result<Withdrawal, String> {
     };
     let amount = unsigned(get(v, "amount"))?;
     Ok(Withdrawal {
+        operation: Operation::Withdrawal,
         account: account_of(get(v, "account"))?,
         client_id: u64_of(get(v, "client_id"))?,
         asset: super::rail_asset(&rail).ok_or("a withdrawal of no asset")?,
