@@ -82,6 +82,75 @@ def meaning_changed(t, d):
     d["x-refusals"]["funds"]["meaning"] = "changed words that the docs page does not have"
 
 
+def security_dropped(t, d):
+    d["paths"]["/v1/orders"]["post"]["security"] = []
+
+
+def security_on_a_public_route(t, d):
+    d["paths"]["/v1/markets"]["get"]["security"] = [{"session": []}]
+
+
+def security_without_session_only(t, d):
+    d["paths"]["/v1/keys"]["get"]["security"] = [{"signature": []}, {"session": []}]
+
+
+def field_renamed(t, d):
+    schema = d["components"]["schemas"]["OrderRequest"]
+    schema["properties"]["time_in_force"] = schema["properties"].pop("tif")
+    schema["required"] = ["time_in_force" if n == "tif" else n for n in schema["required"]]
+
+
+def required_dropped(t, d):
+    d["components"]["schemas"]["OrderRequest"]["required"].remove("tif")
+
+
+def field_added(t, d):
+    d["components"]["schemas"]["ModifyRequest"]["properties"]["extra"] = {"type": "integer"}
+
+
+def optional_made_required(t, d):
+    d["components"]["schemas"]["WithdrawalRequest"]["required"].append("expect_account")
+
+
+def query_renamed(t, d):
+    for p in d["paths"]["/v1/history"]["get"]["parameters"]:
+        if p["name"] == "from_seq":
+            p["name"] = "seq"
+
+
+def query_optional(t, d):
+    for p in d["paths"]["/v1/history"]["get"]["parameters"]:
+        if p["name"] == "from_gen":
+            p["required"] = False
+
+
+def body_dropped(t, d):
+    del d["paths"]["/v1/withdrawals/{id}"]["delete"]["requestBody"]
+
+
+def variable_status(t, d):
+    t["http"] = t["http"].replace("fn bad_body(message: &str) -> ApiError {", 'fn bad_body(message: &str) -> ApiError {\n    let _ = ApiError::new(status, "brand_new_var", "x");')
+
+
+def json_code(t, d):
+    t["http"] = t["http"].replace("fn bad_body(message: &str) -> ApiError {", 'fn bad_body(message: &str) -> ApiError {\n    let _ = json!({"code": "brand_new_json"});')
+
+
+def sign_branch_changed(t, d):
+    old = "if e == SignError::Target {\n            StatusCode::BAD_REQUEST\n        } else {\n            StatusCode::UNAUTHORIZED\n        }"
+    if old not in t["http"]:
+        fail("the planted break expects the SignError status branch in http.rs")
+    t["http"] = t["http"].replace(old, "if e == SignError::Header {\n            StatusCode::BAD_REQUEST\n        } else {\n            StatusCode::UNAUTHORIZED\n        }")
+
+
+def auth_note_dropped(t, d):
+    d["info"]["description"] = d["info"]["description"].replace("/auth/", "/login/")
+
+
+def docs_auth_note_dropped(t, d):
+    t["docs"] = t["docs"].replace("/auth/", "/login/")
+
+
 def rate_changed(t, d):
     t["main"] = t["main"].replace('optional("FBX_RATE", "20")', 'optional("FBX_RATE", "21")')
 
@@ -139,6 +208,21 @@ BREAKS = {
     "an unavailable code added": unavailable_added,
     "a row added by hand to a generated table in the docs page": table_edited,
     "a meaning changed in the description but not in the docs page": meaning_changed,
+    "a security list dropped from a signed route": security_dropped,
+    "a session security on a public route": security_on_a_public_route,
+    "a key accepted on a session-only route": security_without_session_only,
+    "a request field renamed in the description": field_renamed,
+    "a required field dropped from the description": required_dropped,
+    "a request field the parser never reads": field_added,
+    "an optional field made required": optional_made_required,
+    "a query parameter renamed in the description": query_renamed,
+    "a required query parameter made optional": query_optional,
+    "a request body the parser reads left out": body_dropped,
+    "a code sent with a variable status": variable_status,
+    "a code in a json! body that no other path answers": json_code,
+    "a SignError status branch changed": sign_branch_changed,
+    "the /auth/ scope note dropped from the description": auth_note_dropped,
+    "the /auth/ scope note dropped from the docs page": docs_auth_note_dropped,
     "a rate default that the description does not state": rate_changed,
     "a signing window that the description does not state": window_changed,
     "a history page size that differs": history_maximum,
