@@ -980,10 +980,11 @@ fn a_seat_address_is_dry_run_like_any_record_but_is_never_posted() {
 
 fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
-    Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    use std::fmt::Write as _;
+    Sha256::digest(bytes).iter().fold(String::new(), |mut out, b| {
+        write!(out, "{b:02x}").expect("hex");
+        out
+    })
 }
 
 fn journal_pin(doc: &str, journal: usize) -> Pin {
@@ -1342,7 +1343,6 @@ fn wrong_signatures(pin: &Pin) -> Vec<(&'static str, [u8; 64])> {
 fn a_signature_the_agent_returns_that_does_not_verify_is_refused_and_nothing_is_written() {
     let pin = vector_pin();
     let key = pin.operators[0];
-    let dir = tempfile::tempdir().expect("a directory");
     let request = fbx_operator::draft("rail_resumed", &fields(&[("rail", "BTC/bitcoin")]), &pin, 0x7200)
         .expect("a draft");
     for (name, signature) in wrong_signatures(&pin) {
@@ -1418,7 +1418,7 @@ fn tls_listener(cert: Vec<u8>, key: Vec<u8>, answer: String) -> u16 {
     let port = listener.local_addr().expect("an address").port();
     std::thread::spawn(move || {
         for tcp in listener.incoming().flatten() {
-            let Ok(conn) = rustls::ServerConnection::new(config.clone()) else {
+            let Ok(conn) = rustls::ServerConnection::new(Arc::clone(&config)) else {
                 continue;
             };
             let mut tls = rustls::StreamOwned::new(conn, tcp);
