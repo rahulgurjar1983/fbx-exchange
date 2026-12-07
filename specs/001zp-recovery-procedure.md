@@ -903,3 +903,120 @@ accepted.
 **Unproven until AWS.** The drill replays a test journal; a real mainnet journal's operators,
 the IAM fence, and a real two-key ceremony on separate devices are not exercised.
 
+
+## 18. Witness 15's findings: the gate covers every listener, R4 marks first (plan, 2026-12-08)
+
+Witness 15 (`g14-witness15-opus.txt`) failed head 14b911ca on one P1 and four P2s. This section is
+the plan for each ruling (A-H). Tests are written first and must fail on 14b911ca.
+
+**A. The gate closes every listener, not only the public one (P1).** While the marker holds on a
+pilot-rules journal and a rail runs, every request on every listener answers the typed 503
+`recovering`, except the routes listed here as open. The routes come from the routers themselves
+(`internal::custody_calls()`, `operator_calls()`, `verifier_calls()`), so a route added later is
+closed by default.
+
+| Listener | Open while recovering | Why |
+| --- | --- | --- |
+| public | `GET /v1/live` (200, `state: recovering`) | read-only liveness (F) |
+| custody | `GET /v1/live` | read-only liveness. Every custody call, `credit`, `authorize`, `broadcast`, `sent`, `withdrawals`, `prepared`, `completed`, `failed`, `cut`, `lease`, `rail_pause` and the rest, is closed: each one either changes the journal or feeds a send. The custody service's own `rail_pause` is closed too: the recovery pause is the operator's, one key per rail (section 17), so nothing else can open the gate. |
+| operator | `GET /v1/live`, `GET /operator/v1/identity`, `POST /operator/v1/pilot/rail_paused` | the pin read and the one-key pause are the only way to open the gate. `rail_resumed`, `suspense_credit`, `house_adjust`, `limits_change` and every other operator call are closed until the gate opens. |
+| verifier | `GET /v1/live` | the verifier's publication can wait for the gate; nothing in recovery needs it. |
+
+`/v1/status` is closed on every listener: it would say `serving` while every other route is closed.
+
+Tests: in-process (`tests/http.rs`), every route each router lists answers 503 `recovering` while
+the gate holds, except the open ones above, and passes the gate after the last pause. Real binary
+(`tests/binary.rs`), the restored mainnet journal's custody listener answers `GET
+/internal/v1/withdrawals` 503 `recovering` before the pauses and 200 after them. Rig: the rails
+drill calls the custody listener with the custody client certificate before and after the pauses
+(`rails.custody_refused_while_recovering`, `rails.custody_served_after_the_pauses`), each with a
+planted failure in `rehearsal_selftest.py`.
+
+Runbook R9: keep custody stopped is a command with a check, before the start command: on the
+custody host `sudo systemctl disable --now fbx-custody`, then `systemctl is-active fbx-custody`
+prints `inactive` and `systemctl is-enabled fbx-custody` prints `disabled`; stop otherwise. R13
+starts it again after the two-key resume.
+
+**B. R4 marks the data volume before pgBackRest changes anything (P2).** A new subcommand
+`fbx-exchange restore mark` writes the marker and nothing else (it needs only `FBX_DATA_DIR`).
+`restore-database.sh` runs it through the stack's own `exchange` service after its refusals (stack
+running, volume present) and before `pgbackrest restore`; a failed mark ends the script with
+nothing restored. Tests: the binary writes the marker with no database and exits 0; a shell
+selftest (`check/recovery/restore_database_selftest.sh`, with `docker` replaced by a recorder on
+`PATH`) shows the mark comes before `pgbackrest` and that a failed mark stops the script before
+it; the rig checks the marker in the new volume right after R4 (`R4.recovery_marked`), before R6
+writes it again.
+
+**C. No silent fallback for a pilot-rules journal (P2).** `serve` reads the launch record before
+the lease (as the backup-position check does) and refuses to start, naming `FBX_DATA_DIR`, when
+the journal is pilot-rules (`Custody::is_pilot_rules`: mainnet or rehearsal) and `FBX_DATA_DIR`
+is unset. A certification journal keeps the fallback to the master key's directory. The `restore`
+subcommands require `FBX_DATA_DIR` for every journal: they write the marker before they read
+anything, so they cannot know the journal's kind, and a marker written elsewhere than where the
+restored exchange looks would let it serve ungated. This is stricter than the ruling ("may keep
+the fallback") on purpose. Tests (binary): a mainnet journal without `FBX_DATA_DIR` exits naming
+it before it writes, and a certification journal without it serves; a restore step without it
+exits 2 naming it and marks nothing. The fixture helper `exchange_on_records` now sets
+`FBX_DATA_DIR` to the directory the master key is in, which is the directory the fallback chose,
+so every other fixture test runs as before.
+
+**D. R2 gives the start for a restored real-money exchange (P2).** R2 runs the same plays the
+host was deployed with, with `stack_running=false`: the base play, then, for a journal with rails,
+the custody overlay (`overlay=custody`) with the deployed leaf-key lists, recomputed from the
+client certificates. `FBX_PILOT_PHASE` is the phase the host ran (`production` for real money).
+Expected: the unit's drop-in `custody-listeners.conf` names `compose.pilot-custody.yaml`, and
+`/opt/fbx/custody.env` holds the two lists. R4-R8 keep `FBX_COMPOSE` without the custody file (the
+restore steps open no listener); R9 starts the unit, which carries the overlay.
+
+**E. The drill goes through the real restore path, with the production image (P2 evidence).**
+The main rig journal stays a certification journal: the binary refuses to launch a pilot-rules
+journal (`launch_terms.rs`: a mainnet launch is the ceremony's, spec 1p, not built), and a
+pilot-rules journal refuses the faucet (`book.rs`, "the faucet is unavailable on mainnet"), which
+is how the rig's users get the funds that grow it to 150,000 records. So the rails drill becomes a
+second, small disaster on a pilot-rules journal: the vector journal's 28 lines (published test
+operator keys) in a full stack of the main rig's compose files with the custody overlay's
+listeners, its own records bucket in the rig's S3 and its own pgBackRest path in the rig's backup
+bucket. A full backup, the exchange runs (it journals the scheduled times since the vector's
+launch, thousands of records, archived), then the stack, its volumes and its secrets are lost.
+The restore runs the main run's steps: R1 fence (the drill's records and backup users disabled),
+R3 unseal by name, R4 `restore-database.sh` (marks first), R5, R6 check/catch-up/check (catch-up
+now appends the archived records the backup missed), R7 verify, R8 suspend-keys, then R9: the
+start answers `recovering` on the public and custody listeners, three one-key pauses by
+`fbx-operator`, the exchange opens, custody is served. Then the early resume refused, R12, the
+two-key resume accepted, and the breach-marker steps, as before. The drill's RTO is measured
+from its disaster to the public routes serving after the last pause, with the pause step reported
+on its own; the main run's RTO plus that pause step is reported as the estimate for a large
+pilot-rules journal.
+
+Images: both runs build the exchange from the production `Dockerfile` (which fails if the binary
+holds a test hook, `check/production_binary.sh`). One step needs a test build: the early resume
+must arrive while the startup audit still runs, and on a small journal the audit ends in
+milliseconds, so `rails.early_resume_refused` and `rails.two_key_resume_accepted` run a
+`test-util` image with `FBX_TEST_PAUSE=archive_walk:<fifo>` (`check/recovery/exchange.Dockerfile`,
+`rails.held.compose.yaml`). Other rig stand-ins, none of them in the binary: the trusted `chronyc`
+fixture (the rig has no NTP source the exchange trusts), MinIO for S3, and the vector journal
+loaded with `fbx_append`.
+
+**F. Small corrections (P3).** `recovery.rs` names section 17. The runbook says that any
+`restore` subcommand run against a live exchange's data volume makes its next start wait for the
+rail pauses. The recovering answer is built by one helper, `unavailable::refused(State)`, also used
+by `holding()`, with a new `State::Recovering`. Health while recovering: `GET /v1/live` answers
+200 `{"state":"recovering"}` on every listener (the process is alive: a monitor must not restart
+it), and `GET /v1/status` answers 503 `recovering` (it is not ready). The runbook's R9 and
+`openapi.json` say so; the deploy's readiness check (`/v1/markets` 200, W8) is not met until the
+pauses, and R9's own readiness loop waits for it.
+
+**G. The `exchange-data` volume in a deploy check (condition 5).** `pilot-wipe.sh` already runs
+for real in `check/pilot_play.py` check 3.7: a privileged Debian host with its own `dockerd`, both
+volumes created, the wipe run, both gone (only `systemctl` is a recorder there, as the test host
+has no `fbx-pilot` unit). `pilot-rollout.sh`'s host probe was a here-document sent over SSH, so
+only the selftest's fake ran it. It moves to `deploy/aws/pilot-host-state.sh`, which the rollout
+sends the same way (`sh -s`); check 3.7 runs that file on the test host before the wipe (`fbx_exchange-data=true`) and after it (`false`). What still needs AWS: the
+rollout's SSH and the real host's unit.
+
+**H.** `openapi.json` states `recovering` for `/v1/status` and `/v1/live`;
+`check/openapi_check.py` and its selftest pass.
+
+**Build-or-buy.** Nothing here is a new capability: an allow-list in an axum middleware
+([axum middleware](https://docs.rs/axum/latest/axum/middleware/index.html)), a subcommand on the
+existing marker, and moving a shell probe into a file.
