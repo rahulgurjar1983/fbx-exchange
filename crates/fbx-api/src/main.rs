@@ -209,6 +209,7 @@ async fn main() -> ExitCode {
 /// Each configured listener requires its corresponding `FBX_<ROLE>_CA` and
 /// `FBX_<ROLE>_LEAF_KEYS`, a comma-separated list of SHA-256 SPKI hex digests.
 /// `FBX_INTERNAL_CERT` and `FBX_INTERNAL_KEY` name the shared server certificate and key.
+#[expect(clippy::struct_excessive_bools, reason = "one flag for each setting")]
 struct Settings {
     journal_url: String,
     keys_url: String,
