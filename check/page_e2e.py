@@ -506,9 +506,9 @@ def daily_places_follow_real_kratos_answers(project, env):
         fail(f"the day's counts were not read: {r.stderr[-500:]}")
     held = dict(line.split("=") for line in r.stdout.split())
     made = open_sign_ups_before_refusal()
-    want = {"registrations": made, "emails": made, "feedback": "2"}
+    want = {"registrations": made, "emails": made, "feedback": "1"}
     if held != want:
-        fail(f"after {made} sign-ups answered by the real Kratos, one refused by the network limit and two feedback messages, the day's places are {held}, not {want}")
+        fail(f"after {made} sign-ups answered by the real Kratos, one refused by the network limit and one signed-out and one signed-in feedback message, the day's places are {held}, not {want}")
     print("PASS: the_days_places_equal_the_registrations_the_real_kratos_answered_200_to_and_a_refused_sign_up_took_none", flush=True)
 
 
