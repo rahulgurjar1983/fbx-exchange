@@ -103,20 +103,32 @@ def edited(tmp, edit=None, add=None):
     return root
 
 
+def own():
+    reviewed = getattr(m, "REVIEWED", {})
+    found = 0
+    for d in m.DIRS:
+        for f in (m.ROOT / d).glob("V*__*.sql"):
+            name = f"V{m.version(f)}"
+            if name not in m.GRANDFATHERED[d] and name not in reviewed.get(d, {}):
+                found += 1
+    return found
+
+
 def main():
     fails = []
+    new = own()
     reviewed = getattr(m, "REVIEWED", {}).get("crates/fbx-io/migrations", {})
     if "V21" not in reviewed:
         fails.append("V21 is not a reviewed exception: it names no statement kinds, reason and file hash")
     if "V21" in m.GRANDFATHERED["crates/fbx-io/migrations"]:
         fails.append("V21 is still grandfathered, so any later edit of it goes unchecked")
-    real, baseline_checked = m.check(m.ROOT)
-    if real:
-        fails.append(f"the repo as it is: {real}")
+    real, checked = m.check(m.ROOT)
+    if real or checked != new:
+        fails.append(f"the repo as it is: {real}, {checked} checked (want none and {new}: every migration but the {new} new ones is grandfathered or reviewed, and each new one is judged)")
     with tempfile.TemporaryDirectory() as tmp:
         for name, sql in PASSING.items():
             problems, checked = m.check(tree(f"{tmp}/{len(fails)}p{abs(hash(name))}", sql))
-            if problems or checked != baseline_checked + 2:
+            if problems or checked != new + 2:
                 fails.append(f"passing case '{name}' failed: {problems}")
         for name, sql in FAILING.items():
             problems, _ = m.check(tree(f"{tmp}/{len(fails)}f{abs(hash(name))}", sql))
@@ -130,8 +142,8 @@ def main():
         if not any("V902" in p and "fbx_append" in p for p in problems):
             fails.append(f"a new migration that redefines V21's function without a reviewed exception was not caught: {problems}")
         problems, checked = m.check(edited(f"{tmp}/as-is"))
-        if problems or checked != baseline_checked:
-            fails.append(f"the reviewed V21 as it is: {problems}, {checked} checked (want none and {baseline_checked})")
+        if problems or checked != new:
+            fails.append(f"the reviewed V21 as it is: {problems}, {checked} checked (want none and {new})")
         problems, _ = m.check(tree(f"{tmp}/stale", drop="crates/fbx-api/migrations/V9__pending_change_position.sql"))
         if not any("grandfathered V9" in p for p in problems):
             fails.append(f"a grandfathered migration that is gone was not named: {problems}")

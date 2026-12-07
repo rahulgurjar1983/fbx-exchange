@@ -19,7 +19,9 @@ mod reference;
 pub mod retention;
 mod service;
 mod sign_in;
+pub mod sign_up;
 pub mod signing;
+pub mod support;
 pub mod unavailable;
 mod verified_run;
 

@@ -1397,3 +1397,44 @@ details.how p,
     fill: var(--color-print-ink) !important;
   }
 }
+
+.foot {
+  margin: var(--space-3) 0 0;
+  font-size: var(--text-sm);
+}
+
+.foot .linkbutton {
+  font-size: inherit;
+}
+
+main.plain {
+  max-width: var(--width-view);
+  padding-top: var(--space-5);
+  line-height: var(--leading-normal);
+}
+
+main.plain ul {
+  padding-left: var(--space-5);
+}
+
+main a {
+  color: var(--color-text);
+}
+
+a.touch {
+  display: inline-flex;
+  align-items: center;
+  min-height: var(--size-target);
+}
+
+.foot,
+p.line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0 var(--space-3);
+}
+
+#feedback-count {
+  margin-bottom: var(--space-2);
+}

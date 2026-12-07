@@ -458,6 +458,10 @@ impl Keys {
             .map_err(KeyError::Other)
     }
 
+    pub(crate) const fn store(&self) -> &Mutex<Client> {
+        &self.client
+    }
+
     /// Uses `client` with `master` to wrap and unwrap data keys.
     #[must_use]
     pub fn new(client: Client, master: MasterKey) -> Self {

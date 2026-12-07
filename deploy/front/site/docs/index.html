@@ -25,7 +25,7 @@
 <main class="docs-main">
 <h1>FbatchEx API documentation</h1>
 <p>FbatchEx is a pilot exchange for BTC/USDT that uses test money only. A program, an AI agent or a person with a script can read the market and trade through a JSON API under <code>/v1</code>. This page is written from the same description a machine can read: <a href="/openapi.json">/openapi.json</a> (OpenAPI 3.1). A short summary for agents is at <a href="/llms.txt">/llms.txt</a>.</p>
-<p>Deposits and withdrawals are not available to pilot testers. Feedback: reply to your invitation email.</p>
+<p>Deposits and withdrawals are not available to pilot testers. Feedback: use Send feedback in the page&#x27;s Account view, or <code>POST /v1/feedback</code>.</p>
 
 <h2 id="start">Start here</h2>
 <h3>Get an API key</h3>
@@ -243,6 +243,7 @@ FBX-Signature: 1b66fef158ef75ea6962ebc568617126178bc8b8c1b254e84c4fbb31149f8e50<
 <tr><td><code>DELETE /v1/orders/{id}</code></td><td>a trade key, or a session</td><td>Cancel one order</td></tr>
 <tr><td><code>GET /v1/history</code></td><td>a read or trade key, or a session</td><td>The account&#x27;s records, oldest first</td></tr>
 <tr><td><code>POST /v1/faucet</code></td><td>a trade key, or a session</td><td>Claim the day&#x27;s test money</td></tr>
+<tr><td><code>POST /v1/feedback</code></td><td>anyone</td><td>Send feedback</td></tr>
 <tr><td><code>GET /v1/rails</code></td><td>a read or trade key, or a session</td><td>The deposit and withdrawal rails and their limits</td></tr>
 <tr><td><code>GET /v1/deposit-address</code></td><td>a read or trade key, or a session</td><td>Ask for a deposit address</td></tr>
 <tr><td><code>GET /v1/deposits</code></td><td>a read or trade key, or a session</td><td>List the account&#x27;s deposits</td></tr>
@@ -290,7 +291,12 @@ FBX-Signature: 1b66fef158ef75ea6962ebc568617126178bc8b8c1b254e84c4fbb31149f8e50<
 <tr><td><code>expect_account</code></td><td>400</td><td>expect_account is not an account id (32 lowercase hex characters).</td></tr>
 <tr><td><code>faucet_closed</code></td><td>409</td><td>The faucet has nothing to pay out on this exchange.</td></tr>
 <tr><td><code>faucet_empty</code></td><td>409</td><td>The exchange&#x27;s faucet account cannot cover the credit right now. Nothing was credited.</td></tr>
+<tr><td><code>faucet_paused</code></td><td>429</td><td>The faucet has paid its limit for the whole exchange today. Try again tomorrow (UTC).</td></tr>
+<tr><td><code>faucet_rate</code></td><td>429</td><td>Only while sign-up is open to anyone: too many faucet claims from your network in a day. Try again tomorrow.</td></tr>
 <tr><td><code>faucet_used</code></td><td>409</td><td>This account already claimed the faucet today.</td></tr>
+<tr><td><code>feedback</code></td><td>400, 415</td><td>400: the feedback is empty, over 2,000 characters, holds `&lt;`, `&gt;` or control characters, or the body or page view is not the one described. 415: the body is not JSON.</td></tr>
+<tr><td><code>feedback_paused</code></td><td>429</td><td>Signed-out feedback is paused for today. Try again tomorrow (UTC), or sign in.</td></tr>
+<tr><td><code>feedback_rate</code></td><td>429</td><td>You have sent a lot of feedback in the last hour. Try again later.</td></tr>
 <tr><td><code>framing</code></td><td>400</td><td>The request&#x27;s body framing is ambiguous (a Transfer-Encoding header), or the proxy&#x27;s address header is missing or malformed. Send a body with Content-Length only.</td></tr>
 <tr><td><code>frozen</code></td><td>403, 409</td><td>The account owes a debt, so it is frozen and cannot trade or take funds out.</td></tr>
 <tr><td><code>funds</code></td><td>409</td><td>The balance does not cover the order&#x27;s reserve: price times size for a buy plus the fee reserve, or the size for a sell.</td></tr>

@@ -417,6 +417,8 @@ fn config() -> AppConfig {
         faucet: true,
         make_keys: true,
         sessions: None,
+        daily: fbx_api::sign_up::Daily::default(),
+        open_registration: false,
         lookup_bound: Duration::from_mins(1),
         request_queue: fbx_budget::REQUEST_QUEUE,
     }
@@ -3888,6 +3890,10 @@ struct Page {
 }
 
 async fn page_server(make_keys: bool) -> Page {
+    page_server_with(make_keys, fbx_api::sign_up::Daily::default()).await
+}
+
+async fn page_server_with(make_keys: bool, daily: fbx_api::sign_up::Daily) -> Page {
     let sessions: Sessions = Arc::default();
     sessions.lock().expect("sessions").insert(
         "ory_kratos_session=k1".to_owned(),
@@ -3904,6 +3910,7 @@ async fn page_server(make_keys: bool) -> Page {
         AppConfig {
             requests_per_second: 1_000,
             make_keys,
+            daily,
             ..session_config(&kratos, None)
         },
     )
@@ -20327,6 +20334,411 @@ async fn a_mainnet_withdrawal_to_an_address_off_the_owner_list_is_answered_owner
     );
     assert_head(&s, head, "a refused withdrawal writes nothing").await;
     next_request_served(&s, &clock, &key).await;
+}
+
+async fn post_feedback(
+    s: &Server,
+    from: &str,
+    body: &Value,
+    cookie: Option<(&str, &[(&'static str, String)])>,
+) -> (u16, Value) {
+    let mut headers = vec![
+        ("content-type", "application/json".to_owned()),
+        ("x-forwarded-for", from.to_owned()),
+        ("user-agent", "Browser/1.0 (test)".to_owned()),
+    ];
+    if let Some((cookie, write)) = cookie {
+        headers.push(("cookie", cookie.to_owned()));
+        for (k, v) in write {
+            headers.push((*k, v.clone()));
+        }
+    }
+    let (status, bytes) = s
+        .http
+        .send(
+            s.addr,
+            "POST",
+            "/v1/feedback",
+            &headers,
+            serde_json::to_vec(body).expect("json"),
+        )
+        .await;
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+async fn stored_feedback(s: &Server) -> Vec<(String, Option<String>, String, String, bool)> {
+    connect(&s.parts.identity_admin)
+        .await
+        .query(
+            "SELECT message, identity, view, agent, may_reply FROM feedback ORDER BY id",
+            &[],
+        )
+        .await
+        .expect("feedback rows")
+        .iter()
+        .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4)))
+        .collect()
+}
+
+#[tokio::test]
+async fn feedback_from_a_visitor_is_stored_with_its_view_and_browser_and_no_account() {
+    let s = server().await;
+    let (status, v) = post_feedback(
+        &s,
+        "203.0.113.4",
+        &json!({"message": "The sign-up page is clear.", "may_reply": false, "view": "sign-in"}),
+        None,
+    )
+    .await;
+    assert_eq!((status, &v["received"]), (200, &json!(true)), "{v}");
+    assert_eq!(
+        stored_feedback(&s).await,
+        [(
+            "The sign-up page is clear.".to_owned(),
+            None,
+            "sign-in".to_owned(),
+            "Browser/1.0 (test)".to_owned(),
+            false
+        )]
+    );
+}
+
+#[tokio::test]
+async fn feedback_refuses_nothing_to_say_too_long_markup_and_control_characters_in_plain_words() {
+    let s = server().await;
+    let accepted = "é".repeat(fbx_budget::FEEDBACK_MAX_CHARS);
+    let (status, v) = post_feedback(
+        &s,
+        "203.0.113.4",
+        &json!({"message": accepted, "may_reply": true, "view": "account"}),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "a limit counts characters, not bytes: {v}");
+    let refused = [
+        ("", "say something"),
+        ("   \n ", "say something"),
+        (
+            &"x".repeat(fbx_budget::FEEDBACK_MAX_CHARS + 1),
+            "2,000 characters",
+        ),
+        ("see <b>this</b>", "< or >"),
+        ("a\u{7}bell", "control characters"),
+        ("a\u{1b}[31mred", "control characters"),
+        ("a\u{85}next line", "control characters"),
+    ];
+    for (n, (message, words)) in refused.into_iter().enumerate() {
+        let from = format!("203.0.113.{}", 20 + n);
+        let (status, v) = post_feedback(
+            &s,
+            &from,
+            &json!({"message": message, "may_reply": false, "view": "account"}),
+            None,
+        )
+        .await;
+        assert_eq!(
+            (status, v["code"].as_str()),
+            (400, Some("feedback")),
+            "{message:?}: {v}"
+        );
+        assert!(
+            v["message"].as_str().expect("words").contains(words),
+            "{message:?}: {v}"
+        );
+    }
+    for body in [
+        json!({"message": "ok", "may_reply": "yes", "view": "account"}),
+        json!({"message": "ok", "may_reply": false, "view": "Account<script>"}),
+        json!({"message": 7, "may_reply": false, "view": "account"}),
+        json!({"message": "ok", "may_reply": false, "view": "account", "extra": 1}),
+    ] {
+        let (status, v) = post_feedback(&s, "203.0.113.40", &body, None).await;
+        assert_eq!(
+            (status, v["code"].as_str()),
+            (400, Some("feedback")),
+            "{body}: {v}"
+        );
+    }
+    assert_eq!(
+        stored_feedback(&s).await.len(),
+        1,
+        "only the accepted one was stored"
+    );
+}
+
+#[tokio::test]
+async fn feedback_that_is_not_json_is_refused_and_a_browser_cannot_send_it_across_sites() {
+    let s = server().await;
+    let (status, bytes) = s
+        .http
+        .send(
+            s.addr,
+            "POST",
+            "/v1/feedback",
+            &[("content-type", "text/plain".to_owned())],
+            br#"{"message":"hi","may_reply":false,"view":"account"}"#.to_vec(),
+        )
+        .await;
+    assert_eq!(status, 415, "{}", String::from_utf8_lossy(&bytes));
+    assert!(stored_feedback(&s).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_signed_in_testers_feedback_carries_their_account_and_a_stale_cookie_is_still_taken_without_one()
+ {
+    let page = page_server(false).await;
+    let (status, v) = post_feedback(
+        &page.s,
+        "203.0.113.4",
+        &json!({"message": "Funds view is slow.", "may_reply": true, "view": "funds"}),
+        Some((&page.cookie, &page.write)),
+    )
+    .await;
+    assert_eq!((status, &v["received"]), (200, &json!(true)), "{v}");
+    let (status, v) = post_feedback(
+        &page.s,
+        "203.0.113.4",
+        &json!({"message": "Signed out by now.", "may_reply": false, "view": "sign-in"}),
+        Some(("ory_kratos_session=unknown", &page.write)),
+    )
+    .await;
+    assert_eq!((status, &v["received"]), (200, &json!(true)), "{v}");
+    let rows = stored_feedback(&page.s).await;
+    assert_eq!(rows[0].1.as_deref(), Some(IDENTITY_X));
+    assert!(rows[0].4);
+    assert_eq!(rows[1].1, None);
+    let listed = connect(&page.s.parts.identity_admin)
+        .await
+        .query_one(
+            "SELECT count(*) FROM feedback f JOIN account a ON a.identity = f.identity",
+            &[],
+        )
+        .await
+        .expect("a count")
+        .get::<_, i64>(0);
+    assert_eq!(listed, 1, "the signed-in row joins to an account");
+}
+
+#[tokio::test]
+async fn feedback_is_limited_per_account_and_per_network_and_a_limit_names_the_wait() {
+    let page = page_server(false).await;
+    let body = json!({"message": "Again.", "may_reply": false, "view": "account"});
+    for n in 0..fbx_budget::FEEDBACK_PER_IDENTITY {
+        let from = format!("198.51.100.{}", n + 1);
+        let (status, v) =
+            post_feedback(&page.s, &from, &body, Some((&page.cookie, &page.write))).await;
+        assert_eq!(status, 200, "{n}: {v}");
+    }
+    let (status, v) = post_feedback(
+        &page.s,
+        "198.51.100.200",
+        &body,
+        Some((&page.cookie, &page.write)),
+    )
+    .await;
+    assert_eq!(
+        (status, v["code"].as_str()),
+        (429, Some("feedback_rate")),
+        "{v}"
+    );
+    assert!(
+        v["message"].as_str().expect("words").contains("hour"),
+        "{v}"
+    );
+    for n in 0..fbx_budget::FEEDBACK_PER_UNIT {
+        let (status, v) = post_feedback(&page.s, "203.0.113.77", &body, None).await;
+        assert_eq!(status, 200, "{n}: {v}");
+    }
+    let (status, v) = post_feedback(&page.s, "203.0.113.77", &body, None).await;
+    assert_eq!(
+        (status, v["code"].as_str()),
+        (429, Some("feedback_rate")),
+        "{v}"
+    );
+    let (status, v) = post_feedback(&page.s, "203.0.113.78", &body, None).await;
+    assert_eq!(status, 200, "another network is not held back: {v}");
+}
+
+#[tokio::test]
+async fn feedback_pauses_at_the_days_ceiling() {
+    let p = parts().await;
+    let s = serve_with(
+        p,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        AppConfig {
+            daily: fbx_api::sign_up::Daily {
+                feedback: 2,
+                ..fbx_api::sign_up::Daily::default()
+            },
+            ..config()
+        },
+    )
+    .await;
+    let body = json!({"message": "Hello.", "may_reply": false, "view": "account"});
+    for n in 0..2 {
+        let from = format!("203.0.113.{}", 50 + n);
+        assert_eq!(post_feedback(&s, &from, &body, None).await.0, 200);
+    }
+    let (status, v) = post_feedback(&s, "203.0.113.60", &body, None).await;
+    assert_eq!(
+        (status, v["code"].as_str()),
+        (429, Some("feedback_paused")),
+        "{v}"
+    );
+    assert_eq!(
+        v["message"].as_str(),
+        Some("feedback is paused for today; try again tomorrow")
+    );
+    assert_eq!(stored_feedback(&s).await.len(), 2);
+}
+
+#[tokio::test]
+async fn the_faucet_pays_no_more_claims_in_a_day_than_its_ceiling_and_a_refused_claim_keeps_no_place()
+ {
+    let p = parts().await;
+    let s = serve_with(
+        p,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        AppConfig {
+            daily: fbx_api::sign_up::Daily {
+                faucet_claims: 2,
+                ..fbx_api::sign_up::Daily::default()
+            },
+            ..config()
+        },
+    )
+    .await;
+    let mut keys = Vec::new();
+    for account in [A, B, C] {
+        s.app.open_account(account).await.expect("provisioned");
+        keys.push(s.key(account, Scope::Trade, &[]).await);
+    }
+    let (status, v) = s.call(&keys[0], "POST", "/v1/faucet", Value::Null).await;
+    assert_eq!((status, v["reply"].as_str()), (200, Some("done")), "{v}");
+    let (status, v) = s.call(&keys[0], "POST", "/v1/faucet", Value::Null).await;
+    assert_eq!(
+        (status, v["code"].as_str()),
+        (409, Some("faucet_used")),
+        "the account's own once a day still holds: {v}"
+    );
+    let (status, v) = s.call(&keys[1], "POST", "/v1/faucet", Value::Null).await;
+    assert_eq!(
+        (status, v["reply"].as_str()),
+        (200, Some("done")),
+        "the refused claim kept no place in the day: {v}"
+    );
+    let (status, v) = s.call(&keys[2], "POST", "/v1/faucet", Value::Null).await;
+    assert_eq!(
+        (status, v["code"].as_str()),
+        (429, Some("faucet_paused")),
+        "{v}"
+    );
+    assert_eq!(
+        v["message"].as_str(),
+        Some("the faucet has paid its limit for today; try again tomorrow")
+    );
+}
+
+#[tokio::test]
+async fn the_global_feedback_ceiling_stops_signed_out_senders_and_never_a_signed_in_tester() {
+    let page = page_server_with(
+        false,
+        fbx_api::sign_up::Daily {
+            feedback: 2,
+            ..fbx_api::sign_up::Daily::default()
+        },
+    )
+    .await;
+    let body = json!({"message": "Hello.", "may_reply": false, "view": "account"});
+    for n in 0..2 {
+        let from = format!("203.0.113.{}", 50 + n);
+        assert_eq!(post_feedback(&page.s, &from, &body, None).await.0, 200);
+    }
+    let (status, v) = post_feedback(&page.s, "203.0.113.60", &body, None).await;
+    assert_eq!(
+        (status, v["code"].as_str()),
+        (429, Some("feedback_paused")),
+        "{v}"
+    );
+    let (status, v) = post_feedback(
+        &page.s,
+        "203.0.113.61",
+        &body,
+        Some((&page.cookie, &page.write)),
+    )
+    .await;
+    assert_eq!(
+        (status, &v["received"]),
+        (200, &json!(true)),
+        "a signed-in tester is still heard when signed-out senders have filled the day: {v}"
+    );
+}
+
+async fn claim(s: &Server, key: &Key, from: &str) -> (u16, Value) {
+    let n = s.nonce.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let extra = [("x-forwarded-for", from.to_owned())];
+    s.signed_with(key, n, "POST", "/v1/faucet", &Value::Null, &extra)
+        .await
+}
+
+#[tokio::test]
+async fn with_open_registration_the_faucet_pays_one_network_no_more_claims_than_its_limit_and_another_network_still_claims()
+ {
+    let s = serve_with(
+        parts().await,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        AppConfig {
+            open_registration: true,
+            ..config()
+        },
+    )
+    .await;
+    let mut keys = Vec::new();
+    for n in 0..=fbx_budget::FAUCET_PER_UNIT {
+        let account = AccountId::new(u128::from(n) + 1);
+        s.app.open_account(account).await.expect("provisioned");
+        keys.push(s.key(account, Scope::Trade, &[]).await);
+    }
+    for key in &keys[..keys.len() - 1] {
+        let (status, v) = claim(&s, key, "198.51.100.7").await;
+        assert_eq!(status, 200, "{v}");
+    }
+    let last = keys.last().expect("a key");
+    let (status, v) = claim(&s, last, "198.51.100.7").await;
+    assert_eq!(
+        (status, v["code"].as_str()),
+        (429, Some("faucet_rate")),
+        "{v}"
+    );
+    assert!(
+        v["message"]
+            .as_str()
+            .expect("words")
+            .contains("your network"),
+        "{v}"
+    );
+    let (status, v) = claim(&s, last, "198.51.100.8").await;
+    assert_eq!(status, 200, "another network is not held back: {v}");
+}
+
+#[tokio::test]
+async fn with_invitations_enforced_the_faucet_has_no_per_network_limit() {
+    let s = server().await;
+    for n in 0..=fbx_budget::FAUCET_PER_UNIT {
+        let account = AccountId::new(u128::from(n) + 1);
+        s.app.open_account(account).await.expect("provisioned");
+        let key = s.key(account, Scope::Trade, &[]).await;
+        let (status, v) = claim(&s, &key, "198.51.100.7").await;
+        assert_eq!(
+            status,
+            200,
+            "claim {} from one network, with invitations enforced: {v}",
+            n + 1
+        );
+    }
 }
 
 const PILOT_OPERATOR_SECRETS: [&str; 2] = [
