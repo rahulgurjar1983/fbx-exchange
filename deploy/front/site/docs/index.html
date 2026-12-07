@@ -1,0 +1,349 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FbatchEx API documentation</title>
+<meta name="description" content="How to read the market and trade on the FbatchEx test-money pilot through its signed JSON API.">
+<link rel="icon" type="image/svg+xml" href="/icon.svg">
+<link rel="stylesheet" href="/app.css">
+<link rel="stylesheet" href="/docs/docs.css">
+<link rel="alternate" type="application/json" href="/openapi.json" title="OpenAPI 3.1 description">
+</head>
+<body class="docs">
+<header>
+<a class="docs-home" href="/">FbatchEx</a>
+<span class="pill-test">test money</span>
+<nav class="docs-nav" aria-label="On this page">
+<a href="#start">Start</a>
+<a href="#sign">Signing</a>
+<a href="#example">Example</a>
+<a href="#routes">Routes</a>
+<a href="#refusals">Refusals</a>
+</nav>
+</header>
+<main class="docs-main">
+<h1>FbatchEx API documentation</h1>
+<p>FbatchEx is a pilot exchange for BTC/USDT that uses test money only. A program, an AI agent or a person with a script can read the market and trade through a JSON API under <code>/v1</code>. This page is written from the same description a machine can read: <a href="/openapi.json">/openapi.json</a> (OpenAPI 3.1). A short summary for agents is at <a href="/llms.txt">/llms.txt</a>.</p>
+<p>Deposits and withdrawals are not available to pilot testers. Feedback: reply to your invitation email.</p>
+
+<h2 id="start">Start here</h2>
+<h3>Get an API key</h3>
+<ol>
+<li>Open the exchange page and sign up with an email, a password and the code we email you.</li>
+<li>Sign in and set up the second factor with an authenticator app.</li>
+<li>Open the Account view. Under API keys choose a scope, <code>read</code> or <code>trade</code>, and press Create key.</li>
+<li>The page shows the key id and the secret once. Store the secret at once; it is never shown again. If you lose it, revoke the key and make another.</li>
+</ol>
+<p>Keys are made on the page only, not through the API.</p>
+
+<h3>How the market works</h3>
+<ul>
+<li><strong>Batches.</strong> The exchange collects orders and seals a batch every <code>seal_interval_ms</code> (read it from <code>GET /v1/markets</code>). If buys and sells cross, everything in the batch trades at one price. Arriving first inside a batch earns no better price.</li>
+<li><strong>Accepted is not traded.</strong> <code>accepted</code> means your order is on the book for the next seal. Read what happened from <code>GET /v1/orders/open</code> and <code>GET /v1/history</code>.</li>
+<li><strong>Limit orders only.</strong> Every order has a price, in ticks of 0.01 USDT (100000.00 USDT is <code>10000000</code>), and a size in lots of 0.0001 BTC.</li>
+<li><strong>Price band.</strong> An order priced too far from the reference price is refused. <code>GET /v1/markets</code> gives the <code>reference</code>, the <code>collar_percent</code> and the band <code>accepted</code> (<code>buy_max</code>, <code>sell_min</code>) as USDT decimal strings. Convert them to ticks. With no reference every order is refused.</li>
+<li><strong>Time in force.</strong> <code>gtc</code> rests until it fills or you cancel it. <code>ioc</code> takes part in the next batch only; any unfilled part is then cancelled.</li>
+<li><strong>Fee.</strong> <code>taker_fee_micros</code> (micro-USDT) is charged once to an order that arrives in a batch and fills in that same batch. An order that was already resting pays nothing. A buy reserves the fee with its funds.</li>
+<li><strong>Test money.</strong> <code>POST /v1/faucet</code> gives 10,000 USDT and 0.1 BTC a day, when <code>faucet</code> is true in <code>GET /v1/markets</code>.</li>
+</ul>
+
+<h2 id="sign">Signing a request</h2>
+<p>Every route except the public ones needs a key. Send five headers:</p>
+<table class="plain">
+<thead><tr><th>Header</th><th>Value</th></tr></thead>
+<tbody>
+<tr><td><code>FBX-Key</code></td><td>The key id, 32 lowercase hex characters.</td></tr>
+<tr><td><code>FBX-Generation</code></td><td>The <code>generation</code> of the latest answer (<code>GET /v1/markets</code> has it), 32 lowercase hex characters. After a recovery it changes; a request signed for an old one is refused <code>generation</code>.</td></tr>
+<tr><td><code>FBX-Timestamp</code></td><td>Unix time in milliseconds. It must be within 5 seconds of the exchange's clock.</td></tr>
+<tr><td><code>FBX-Nonce</code></td><td>A whole number from 1 to 2<sup>53</sup> - 1 above the last nonce your key used. The time in microseconds works.</td></tr>
+<tr><td><code>FBX-Signature</code></td><td>64 lowercase hex characters, as below.</td></tr>
+</tbody>
+</table>
+<p>The signature is HMAC-SHA256, keyed with the 32 bytes your 64-hex secret decodes to, over six fields joined by one line feed (<code>\n</code>) with none at the end: the generation, the timestamp, the nonce, the method in upper case, the request target exactly as sent (path and query), and the lowercase hex SHA-256 of the body (of nothing, when there is no body).</p>
+<p>The target must start with <code>/v1/</code> and may use only lowercase letters, digits, <code>/</code>, <code>_</code> and <code>-</code> in the path, and plain <code>key=value</code> pairs in the query with nothing percent-encoded. Do not send <code>Transfer-Encoding</code>.</p>
+<p>A signer in Python:</p>
+<pre class="code" tabindex="0">import hashlib, hmac, json, time, urllib.request
+
+def call(base, key_id, secret_hex, method, target, body=b""):
+    markets = json.load(urllib.request.urlopen(base + "/v1/markets"))
+    generation = markets["generation"]
+    now_us = time.time_ns() // 1000
+    timestamp, nonce = str(now_us // 1000), str(now_us)
+    message = "\n".join([generation, timestamp, nonce, method, target,
+                         hashlib.sha256(body).hexdigest()]).encode()
+    signature = hmac.new(bytes.fromhex(secret_hex), message, hashlib.sha256).hexdigest()
+    request = urllib.request.Request(base + target, data=body or None, method=method, headers={
+        "FBX-Key": key_id, "FBX-Generation": generation, "FBX-Timestamp": timestamp,
+        "FBX-Nonce": nonce, "FBX-Signature": signature, "Content-Type": "application/json"})
+    return json.load(urllib.request.urlopen(request))</pre>
+
+<h2 id="example">A worked example</h2>
+<p>Read the market, place a limit buy near the reference price, read what happened, and cancel it. The requests below use a fake key: the key id <code id="fake-key">00112233445566778899aabbccddeeff</code> and the secret <code id="fake-secret">000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f</code>, with the generation <code>6f1c3e2a9b8d4f7e0a1b2c3d4e5f6071</code>. Do not use them; they only show what a correct signature looks like, and this page's own check recomputes each one. Real requests carry the current time.</p>
+
+<h3>1. Get the market</h3>
+<p>No key is needed.</p>
+<pre class="request" tabindex="0">GET /v1/markets HTTP/1.1
+Host: your-exchange-host</pre>
+<p>An answer, shortened (your numbers will differ). The reference is 105100.00 USDT, so with a collar of 10 percent a buy is accepted up to 115610.00 USDT:</p>
+<pre class="response" tabindex="0">{
+  &quot;market&quot;: &quot;BTC/USDT&quot;,
+  &quot;tick&quot;: &quot;0.01&quot;,
+  &quot;lot&quot;: &quot;0.0001&quot;,
+  &quot;seal_interval_ms&quot;: 500,
+  &quot;taker_fee_micros&quot;: 4000,
+  &quot;max_lots&quot;: 10000,
+  &quot;reference&quot;: {
+    &quot;price&quot;: &quot;105100.00&quot;,
+    &quot;time&quot;: &quot;2026-12-04T03:14:07.250000Z&quot;
+  },
+  &quot;collar_percent&quot;: &quot;10&quot;,
+  &quot;accepted&quot;: {
+    &quot;buy_max&quot;: &quot;115610.00&quot;,
+    &quot;sell_min&quot;: &quot;94590.00&quot;
+  },
+  &quot;generation&quot;: &quot;6f1c3e2a9b8d4f7e0a1b2c3d4e5f6071&quot;,
+  &quot;faucet&quot;: true
+}</pre>
+
+<h3>2. Place a limit buy</h3>
+<p>A buy of 0.001 BTC (10 lots) at 105000.00 USDT (10500000 ticks), good until cancelled, near the reference. Our own <code>client_id</code> is 7.</p>
+<pre class="request" tabindex="0">POST /v1/orders HTTP/1.1
+Host: your-exchange-host
+FBX-Key: 00112233445566778899aabbccddeeff
+FBX-Generation: 6f1c3e2a9b8d4f7e0a1b2c3d4e5f6071
+FBX-Timestamp: 1793869200000
+FBX-Nonce: 1793869200000001
+FBX-Signature: 1252049a923d4498ca93d69a64e31427ff1122d43f8fc11f15dd8c6ccaed3d64
+Content-Type: application/json
+
+{&quot;client_id&quot;:7,&quot;side&quot;:&quot;buy&quot;,&quot;price&quot;:10500000,&quot;lots&quot;:10,&quot;tif&quot;:&quot;gtc&quot;}</pre>
+<pre class="response" tabindex="0">{
+  &quot;reply&quot;: &quot;accepted&quot;,
+  &quot;order&quot;: 412,
+  &quot;watermark&quot;: {
+    &quot;gen&quot;: &quot;6f1c3e2a9b8d4f7e0a1b2c3d4e5f6071&quot;,
+    &quot;seq&quot;: 412
+  },
+  &quot;generation&quot;: &quot;6f1c3e2a9b8d4f7e0a1b2c3d4e5f6071&quot;
+}</pre>
+<p><code>accepted</code> means the order is on the book for the next seal. Its id is <code>order</code>. If the answer is lost, send the same request again with the same <code>client_id</code>: the exchange returns the first answer and places nothing twice.</p>
+
+<h3>3. Read what happened</h3>
+<p>Open orders show what is still resting:</p>
+<pre class="request" tabindex="0">GET /v1/orders/open HTTP/1.1
+Host: your-exchange-host
+FBX-Key: 00112233445566778899aabbccddeeff
+FBX-Generation: 6f1c3e2a9b8d4f7e0a1b2c3d4e5f6071
+FBX-Timestamp: 1793869200000
+FBX-Nonce: 1793869200000002
+FBX-Signature: 4f5741b18a41a9abaeb2c79e101e5cdd382d446e89e58f282a9bd328d47518be</pre>
+<pre class="response" tabindex="0">{
+  &quot;orders&quot;: [
+    {
+      &quot;id&quot;: 412,
+      &quot;side&quot;: &quot;buy&quot;,
+      &quot;price&quot;: 10500000,
+      &quot;lots&quot;: 10,
+      &quot;tif&quot;: &quot;gtc&quot;,
+      &quot;batch&quot;: 87,
+      &quot;seq&quot;: 412,
+      &quot;fee_reserved&quot;: &quot;4000&quot;,
+      &quot;queued&quot;: []
+    }
+  ],
+  &quot;watermark&quot;: {
+    &quot;gen&quot;: &quot;6f1c3e2a9b8d4f7e0a1b2c3d4e5f6071&quot;,
+    &quot;seq&quot;: 412
+  },
+  &quot;generation&quot;: &quot;6f1c3e2a9b8d4f7e0a1b2c3d4e5f6071&quot;
+}</pre>
+<p>The history shows every record of the account, oldest first, including an order's fill with its price, size and fee. Start from the generation and a sequence number, and read on from <code>next</code>:</p>
+<pre class="request" tabindex="0">GET /v1/history?from_gen=6f1c3e2a9b8d4f7e0a1b2c3d4e5f6071&amp;from_seq=1&amp;limit=100 HTTP/1.1
+Host: your-exchange-host
+FBX-Key: 00112233445566778899aabbccddeeff
+FBX-Generation: 6f1c3e2a9b8d4f7e0a1b2c3d4e5f6071
+FBX-Timestamp: 1793869200000
+FBX-Nonce: 1793869200000003
+FBX-Signature: 510b3ab4cd764f43b1cc6c71fc0612c6fecdf8c2b5a6aa1ca50385e607c0a0b9</pre>
+<pre class="response" tabindex="0">{
+  &quot;entries&quot;: [
+    {
+      &quot;position&quot;: {
+        &quot;gen&quot;: &quot;6f1c3e2a9b8d4f7e0a1b2c3d4e5f6071&quot;,
+        &quot;seq&quot;: 412
+      },
+      &quot;time&quot;: &quot;2026-12-04T03:14:07.612345Z&quot;,
+      &quot;kind&quot;: &quot;order_accepted&quot;,
+      &quot;body&quot;: {
+        &quot;client_id&quot;: 7,
+        &quot;lots&quot;: 10,
+        &quot;price&quot;: 10500000,
+        &quot;reference&quot;: 10510000,
+        &quot;side&quot;: &quot;buy&quot;,
+        &quot;tif&quot;: &quot;gtc&quot;
+      }
+    }
+  ],
+  &quot;next&quot;: {
+    &quot;gen&quot;: &quot;6f1c3e2a9b8d4f7e0a1b2c3d4e5f6071&quot;,
+    &quot;seq&quot;: 413
+  },
+  &quot;watermark&quot;: {
+    &quot;gen&quot;: &quot;6f1c3e2a9b8d4f7e0a1b2c3d4e5f6071&quot;,
+    &quot;seq&quot;: 412
+  },
+  &quot;generation&quot;: &quot;6f1c3e2a9b8d4f7e0a1b2c3d4e5f6071&quot;
+}</pre>
+<p>When your order fills, a <code>fill</code> entry follows, for example <code>{"fee":4000,"lots":10,"order":412,"price":10500000}</code>: 10 lots at one price, with the fee in micro-USDT.</p>
+
+<h3>4. Cancel it</h3>
+<pre class="request" tabindex="0">DELETE /v1/orders/412 HTTP/1.1
+Host: your-exchange-host
+FBX-Key: 00112233445566778899aabbccddeeff
+FBX-Generation: 6f1c3e2a9b8d4f7e0a1b2c3d4e5f6071
+FBX-Timestamp: 1793869200000
+FBX-Nonce: 1793869200000004
+FBX-Signature: 1b66fef158ef75ea6962ebc568617126178bc8b8c1b254e84c4fbb31149f8e50</pre>
+<pre class="response" tabindex="0">{
+  &quot;reply&quot;: &quot;cancelled&quot;,
+  &quot;order&quot;: 412,
+  &quot;watermark&quot;: {
+    &quot;gen&quot;: &quot;6f1c3e2a9b8d4f7e0a1b2c3d4e5f6071&quot;,
+    &quot;seq&quot;: 414
+  },
+  &quot;generation&quot;: &quot;6f1c3e2a9b8d4f7e0a1b2c3d4e5f6071&quot;
+}</pre>
+<p>If the order was sealed into a batch whose outcome is not yet known, the answer is <code>queued</code>: the cancel is applied right after the outcome. A cancel of an order that already filled is refused <code>already_filled</code>.</p>
+
+<h2 id="answers">Answers and retries</h2>
+<ul>
+<li>Every answer is JSON and has <code>watermark</code> and <code>generation</code>. A refusal also has <code>code</code> and <code>message</code>. Use the <code>code</code>; the words are for people.</li>
+<li>A 503 has <code>Retry-After</code> (seconds) and <code>outcome</code>. <code>not_applied</code> means nothing changed: send it again. <code>unknown</code> means it may have been applied: for an order, send it again with the same <code>client_id</code>; for a cancel or modify, read your open orders and history first.</li>
+<li>A 429 <code>rate</code> means too many requests: there are 20 requests a second for each account and 100 requests a second from each address. Wait and send again.</li>
+<li>A 401 <code>nonce</code> means the nonce was not above the last one. Sign again with a larger one.</li>
+</ul>
+
+<h2 id="routes">Routes</h2>
+<p>Every public route, from <a href="/openapi.json">/openapi.json</a>. "Session" means the page's signed-in session; an agent uses a key.</p>
+<div class="scroll">
+<table class="plain">
+<thead><tr><th>Route</th><th>Who</th><th>What it does</th></tr></thead>
+<tbody>
+<!-- generated:routes:begin -->
+<tr><td><code>GET /v1/status</code></td><td>anyone</td><td>Is this process serving?</td></tr>
+<tr><td><code>GET /v1/live</code></td><td>anyone</td><td>Does this process answer?</td></tr>
+<tr><td><code>GET /v1/markets</code></td><td>anyone</td><td>The market, its rules and the price band</td></tr>
+<tr><td><code>GET /v1/backup-position</code></td><td>anyone</td><td>The newest verified backup position</td></tr>
+<tr><td><code>GET /v1/balance</code></td><td>a read or trade key, or a session</td><td>The account&#x27;s balances</td></tr>
+<tr><td><code>GET /v1/orders/open</code></td><td>a read or trade key, or a session</td><td>The account&#x27;s open orders</td></tr>
+<tr><td><code>POST /v1/orders</code></td><td>a trade key, or a session</td><td>Place a limit order</td></tr>
+<tr><td><code>DELETE /v1/orders</code></td><td>a trade key, or a session</td><td>Cancel every open order</td></tr>
+<tr><td><code>PATCH /v1/orders/{id}</code></td><td>a trade key, or a session</td><td>Change an order&#x27;s price or size</td></tr>
+<tr><td><code>DELETE /v1/orders/{id}</code></td><td>a trade key, or a session</td><td>Cancel one order</td></tr>
+<tr><td><code>GET /v1/history</code></td><td>a read or trade key, or a session</td><td>The account&#x27;s records, oldest first</td></tr>
+<tr><td><code>POST /v1/faucet</code></td><td>a trade key, or a session</td><td>Claim the day&#x27;s test money</td></tr>
+<tr><td><code>GET /v1/rails</code></td><td>a read or trade key, or a session</td><td>The deposit and withdrawal rails and their limits</td></tr>
+<tr><td><code>GET /v1/deposit-address</code></td><td>a read or trade key, or a session</td><td>Ask for a deposit address</td></tr>
+<tr><td><code>GET /v1/deposits</code></td><td>a read or trade key, or a session</td><td>List the account&#x27;s deposits</td></tr>
+<tr><td><code>GET /v1/withdrawals</code></td><td>a read or trade key, or a session</td><td>List the account&#x27;s withdrawals</td></tr>
+<tr><td><code>POST /v1/withdrawals</code></td><td>a key that may withdraw, or a session</td><td>Ask for a withdrawal</td></tr>
+<tr><td><code>DELETE /v1/withdrawals/{id}</code></td><td>a key that may withdraw, or a session</td><td>Cancel a withdrawal</td></tr>
+<tr><td><code>GET /v1/session</code></td><td>a signed-in session only (the page)</td><td>The signed-in session&#x27;s account and CSRF token</td></tr>
+<tr><td><code>GET /v1/keys</code></td><td>a signed-in session only (the page)</td><td>List the account&#x27;s API keys</td></tr>
+<tr><td><code>POST /v1/keys</code></td><td>a signed-in session only (the page)</td><td>Make an API key</td></tr>
+<tr><td><code>DELETE /v1/keys/{id}</code></td><td>a signed-in session only (the page)</td><td>Revoke an API key</td></tr>
+<tr><td><code>PATCH /v1/keys/{id}</code></td><td>a signed-in session only (the page)</td><td>Change an API key&#x27;s permissions and ranges</td></tr>
+<tr><td><code>POST /v1/keys/{id}/confirm</code></td><td>a signed-in session only (the page)</td><td>Confirm a suspended key</td></tr>
+<tr><td><code>DELETE /v1/keys/{id}/addresses</code></td><td>a signed-in session only (the page)</td><td>Forget the addresses a key was used from</td></tr>
+<!-- generated:routes:end -->
+</tbody>
+</table>
+</div>
+<p>The funds routes are in the software but are not offered to pilot testers. The <code>/auth/</code> routes (sign-up, verification, sign-in, second factor, password change) are a proxy to the identity service; they are out of scope here, because an agent uses a key made on the page.</p>
+
+<h2 id="refusals">Refusal codes</h2>
+<p>The <code>code</code> of every refusal, with its HTTP status and what it means.</p>
+<div class="scroll">
+<table class="plain">
+<thead><tr><th>Code</th><th>Status</th><th>Meaning</th></tr></thead>
+<tbody>
+<!-- generated:refusals:begin -->
+<tr><td><code>aal</code></td><td>403</td><td>The session has not completed the second factor. Sign in on the page again with your authenticator code.</td></tr>
+<tr><td><code>account</code></td><td>409</td><td>The request names another account in expect_account than the one these credentials belong to. Nothing was done.</td></tr>
+<tr><td><code>account_exists</code></td><td>409</td><td>This account already exists. Nothing was done.</td></tr>
+<tr><td><code>address</code></td><td>400, 403</td><td>400: the withdrawal address is not valid for that network. 403: this key may not be used from this network address, because the address is outside the key&#x27;s ranges or the key has already been used from 64 addresses; clear them on the Account view.</td></tr>
+<tr><td><code>already_cancelled</code></td><td>409</td><td>The order was cancelled before this request was applied.</td></tr>
+<tr><td><code>already_expired</code></td><td>409</td><td>The order expired before this request was applied. An immediate-or-cancel order does not outlive its batch.</td></tr>
+<tr><td><code>already_filled</code></td><td>409</td><td>The order was filled before this request was applied.</td></tr>
+<tr><td><code>amount</code></td><td>400</td><td>The withdrawal amount is not a valid decimal for the asset, is too small, or is more than the asset allows.</td></tr>
+<tr><td><code>backup</code></td><td>503</td><td>No verified backup position is known yet. Ask again after Retry-After.</td></tr>
+<tr><td><code>body</code></td><td>400</td><td>The body is not JSON of the shape this route takes, a field is missing or of the wrong kind, or a query value is missing. A modify, cancel or cancel-all that sends an op field is refused too.</td></tr>
+<tr><td><code>changed_by_fill</code></td><td>409</td><td>The order&#x27;s remaining size is not the size your modify expected, because a fill changed it. Read the open orders and decide again.</td></tr>
+<tr><td><code>client_id</code></td><td>400, 409</td><td>400: client_id is missing or out of range on a withdrawal. 409: this client_id was used before for a different withdrawal.</td></tr>
+<tr><td><code>clock</code></td><td>503</td><td>The exchange cannot trust its clock right now and wrote nothing. Ask again after Retry-After.</td></tr>
+<tr><td><code>collar</code></td><td>409</td><td>The price is outside the band around the reference price. Read accepted in GET /v1/markets and price inside it.</td></tr>
+<tr><td><code>conflict</code></td><td>409</td><td>The operation id names a different key request than the one made before. Nothing was changed.</td></tr>
+<tr><td><code>csrf</code></td><td>403</td><td>A session&#x27;s write must carry its CSRF token and the page&#x27;s Origin. Read GET /v1/session for the token.</td></tr>
+<tr><td><code>cursor</code></td><td>400</td><td>The before value is not one a previous page gave.</td></tr>
+<tr><td><code>expect_account</code></td><td>400</td><td>expect_account is not an account id (32 lowercase hex characters).</td></tr>
+<tr><td><code>faucet_closed</code></td><td>409</td><td>The faucet has nothing to pay out on this exchange.</td></tr>
+<tr><td><code>faucet_empty</code></td><td>409</td><td>The exchange&#x27;s faucet account cannot cover the credit right now. Nothing was credited.</td></tr>
+<tr><td><code>faucet_used</code></td><td>409</td><td>This account already claimed the faucet today.</td></tr>
+<tr><td><code>framing</code></td><td>400</td><td>The request&#x27;s body framing is ambiguous (a Transfer-Encoding header), or the proxy&#x27;s address header is missing or malformed. Send a body with Content-Length only.</td></tr>
+<tr><td><code>frozen</code></td><td>403, 409</td><td>The account owes a debt, so it is frozen and cannot trade or take funds out.</td></tr>
+<tr><td><code>funds</code></td><td>409</td><td>The balance does not cover the order&#x27;s reserve: price times size for a buy plus the fee reserve, or the size for a sell.</td></tr>
+<tr><td><code>generation</code></td><td>401</td><td>The request was signed for a generation that is not the newest. Read GET /v1/markets for the current generation and sign again.</td></tr>
+<tr><td><code>header</code></td><td>401</td><td>A signing header is missing, repeated or malformed.</td></tr>
+<tr><td><code>insufficient</code></td><td>409</td><td>The amount is more than the account has available.</td></tr>
+<tr><td><code>key</code></td><td>401</td><td>There is no API key with that id.</td></tr>
+<tr><td><code>ledger_id</code></td><td>409</td><td>An account id may not start with ff: that prefix is the exchange&#x27;s own ledgers.</td></tr>
+<tr><td><code>limit</code></td><td>400, 409</td><td>400: the limit value is not a whole number from 1 to 100. 409: the request would pass a daily or flow limit.</td></tr>
+<tr><td><code>mainnet_unavailable</code></td><td>409</td><td>This kind of request is switched off on this exchange. The pilot does not answer it.</td></tr>
+<tr><td><code>no_reference</code></td><td>409</td><td>There is no reference price right now, so no order can be priced against the band. Ask again later.</td></tr>
+<tr><td><code>nonce</code></td><td>401</td><td>The nonce is not above this key&#x27;s last one, or the key is not active. Sign again with a larger nonce.</td></tr>
+<tr><td><code>not_enrolled</code></td><td>409</td><td>The account is not enrolled for this kind of request.</td></tr>
+<tr><td><code>not_found</code></td><td>404</td><td>No such order, key or route for this account.</td></tr>
+<tr><td><code>off_chain</code></td><td>409</td><td>The position you read from is not on the active chain, because the exchange recovered. Read again from the position in recovery.</td></tr>
+<tr><td><code>opening</code></td><td>503</td><td>The account is being opened. Ask again after Retry-After; nothing was changed that you can rely on yet.</td></tr>
+<tr><td><code>outcome_pending</code></td><td>409</td><td>The last batch&#x27;s outcome is still being applied. Ask again in a moment.</td></tr>
+<tr><td><code>owner_wallet</code></td><td>409</td><td>The withdrawal address is not one the account may send to.</td></tr>
+<tr><td><code>paused</code></td><td>503</td><td>Withdrawals of this asset are paused by the exchange. Nothing was written. Ask again after Retry-After.</td></tr>
+<tr><td><code>pending</code></td><td>409</td><td>A change to this key is already waiting to be recorded. Try again shortly.</td></tr>
+<tr><td><code>permissions</code></td><td>400</td><td>The key&#x27;s permissions or address ranges are not valid.</td></tr>
+<tr><td><code>price</code></td><td>503</td><td>No reference price is known. The public routes do not give this code today; it is listed because the 503 type is shared with the exchange&#x27;s internal routes.</td></tr>
+<tr><td><code>price_range</code></td><td>409</td><td>The price is outside the market&#x27;s allowed range.</td></tr>
+<tr><td><code>rail</code></td><td>400</td><td>No such deposit or withdrawal rail for this asset and network.</td></tr>
+<tr><td><code>rail_closing</code></td><td>409</td><td>The rail is closing, so this request is not taken.</td></tr>
+<tr><td><code>range</code></td><td>400</td><td>A number is outside its range (a whole number from 0 to 2^53 - 1), or from_gen is not the generation at that position.</td></tr>
+<tr><td><code>rate</code></td><td>429</td><td>Over the request limit for the account, the address, or key and withdrawal management. Wait and send again.</td></tr>
+<tr><td><code>records</code></td><td>503</td><td>The archive of records is unavailable, so a funds read or write is refused. Ask again after Retry-After.</td></tr>
+<tr><td><code>records_unavailable</code></td><td>503</td><td>The records are unavailable, so trading is paused and nothing was written. Ask again after Retry-After.</td></tr>
+<tr><td><code>records_unavailable_pending</code></td><td>503</td><td>The records became unavailable while the request waited; it may have been applied. For an order, resend with the same client_id; otherwise read open orders and history first.</td></tr>
+<tr><td><code>resuming</code></td><td>503</td><td>The exchange is catching up on batches it missed. Only cancels are taken. Nothing was written. Ask again after Retry-After.</td></tr>
+<tr><td><code>revoked</code></td><td>409</td><td>The key is revoked.</td></tr>
+<tr><td><code>scope</code></td><td>403</td><td>The key lacks the permission this route needs, or a key was used on a route that takes a signed-in session.</td></tr>
+<tr><td><code>self_trade</code></td><td>409</td><td>The order would cross another open order of the same account. Cancel one first.</td></tr>
+<tr><td><code>session</code></td><td>401</td><td>There is no active, verified session behind the cookie.</td></tr>
+<tr><td><code>signature</code></td><td>401</td><td>The signature does not match. Check the message fields, their order, the target and the body bytes you signed.</td></tr>
+<tr><td><code>standby</code></td><td>503</td><td>This process is a standby and does not hold the writer lease. Ask again after Retry-After.</td></tr>
+<tr><td><code>state</code></td><td>409</td><td>The key is not in the state this change needs (only a suspended key is confirmed), or the withdrawal is already past requested.</td></tr>
+<tr><td><code>stopped</code></td><td>503</td><td>The writer has stopped or lost its lease. The request may have been applied; ask again after Retry-After and read before you resend.</td></tr>
+<tr><td><code>target</code></td><td>400</td><td>The request target is outside the allowed form: /v1/ then lowercase path, and a query of plain key=value pairs with nothing percent-encoded.</td></tr>
+<tr><td><code>timestamp</code></td><td>401</td><td>The timestamp is more than 5 seconds from the exchange&#x27;s clock. Sign again with the current time in milliseconds.</td></tr>
+<tr><td><code>too_large</code></td><td>409</td><td>The order is larger than the largest order the market allows.</td></tr>
+<tr><td><code>too_many_open</code></td><td>409</td><td>The account already has the most open orders it may have.</td></tr>
+<tr><td><code>unavailable</code></td><td>503</td><td>A part the request needs did not answer in time. The request may have been applied; ask again after Retry-After and read before you resend.</td></tr>
+<tr><td><code>unknown_account</code></td><td>409</td><td>There is no account with that id.</td></tr>
+<tr><td><code>unknown_order</code></td><td>409</td><td>No such open order for this account.</td></tr>
+<tr><td><code>upstream_lost</code></td><td>502</td><td>The front could not get an answer from the exchange. The outcome is unknown; read before you resend.</td></tr>
+<tr><td><code>value_too_large</code></td><td>409</td><td>The order&#x27;s value, price times size, is above the market&#x27;s limit.</td></tr>
+<tr><td><code>withdrawal</code></td><td>400, 404</td><td>No such withdrawal for this account (404), or the id is not a valid withdrawal id (400).</td></tr>
+<tr><td><code>zero_size</code></td><td>409</td><td>The size is zero.</td></tr>
+<!-- generated:refusals:end -->
+</tbody>
+</table>
+</div>
+</main>
+</body>
+</html>

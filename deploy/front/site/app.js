@@ -919,7 +919,8 @@
       el("p", { class: "foot" },
         el("button", { type: "button", class: "linkbutton", text: "Send feedback", on: { click: () => showFeedback("sign-in") } }),
         " ",
-        el("a", { class: "touch", href: TERMS_PATH, text: "About this test" })));
+        el("a", { class: "touch", href: TERMS_PATH, text: "About this test" })),
+      el("p", {}, el("a", { class: "docs-link", href: "/docs/", text: "API documentation" })));
   }
 
   function groups(n) {
@@ -1286,7 +1287,7 @@
         el("ul", { class: "list", "aria-label": "History", id: "history-list" })),
       fundsPart(),
       card("c-keys", "account",
-        head("c-keys", ["API keys"]),
+        head("c-keys", ["API keys"], el("a", { href: "/docs/", text: "API documentation" })),
         form(() => once(createKey),
           el("p", {}, el("label", { for: "scope", text: "Scope" }), " ", el("select", { id: "scope", name: "scope" }, el("option", { value: "read", text: "read" }), el("option", { value: "trade", text: "trade" }))),
           field("Address ranges (optional, comma-separated)", "ranges", "text", { autocomplete: "off" }),
@@ -1299,7 +1300,7 @@
         head("c-feedback", ["Feedback"]),
         el("p", { text: "Tell us what worked and what did not." }),
         el("p", {}, el("button", { type: "button", text: "Send feedback", on: { click: () => once(async () => showFeedback("account")) } }), " ",
-          el("a", { class: "touch", href: TERMS_PATH, text: "About this test" }))),
+          el("a", { class: "touch", href: TERMS_PATH, text: "About this test" })),
       card("c-security", "account",
         head("c-security", ["Security"]),
         el("p", {}, el("button", { type: "button", text: "Change password", on: { click: () => once(async () => showChangePassword()) } })),
