@@ -1220,6 +1220,7 @@ fn app_config(s: &Settings) -> AppConfig {
         make_keys: s.make_keys,
         sessions: s.kratos.as_ref().map(|(_, sessions)| sessions.clone()),
         daily: fbx_api::sign_up::Daily::default(),
+        open_registration: s.open_registration,
         lookup_bound: fbx_budget::LOOKUP_BOUND,
         request_queue: fbx_budget::REQUEST_QUEUE,
     }

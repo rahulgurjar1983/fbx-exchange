@@ -576,7 +576,7 @@
       "post": {
         "operationId": "claimFaucet",
         "summary": "Claim the day's test money",
-        "description": "Credits the account with the faucet's test USDT and BTC, once a day, and opens the account first if needed. A second claim the same day is `faucet_used`. The faucet also stops for a network that claims too often (`faucet_rate`) and for the whole exchange at its daily limit (`faucet_paused`). Only present when `faucet` is true in `GET /v1/markets`.",
+        "description": "Credits the account with the faucet's test USDT and BTC, once a day, and opens the account first if needed. A second claim the same day is `faucet_used`. The faucet also stops for the whole exchange at its daily limit (`faucet_paused`), and, while sign-up is open to anyone, for a network that claims too often (`faucet_rate`). Only present when `faucet` is true in `GET /v1/markets`.",
         "tags": [
           "Account"
         ],
@@ -2909,7 +2909,7 @@
       "status": [
         429
       ],
-      "meaning": "Too many faucet claims from your network in a day. Try again tomorrow."
+      "meaning": "Only while sign-up is open to anyone: too many faucet claims from your network in a day. Try again tomorrow."
     },
     "faucet_used": {
       "status": [

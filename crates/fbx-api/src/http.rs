@@ -119,6 +119,9 @@ pub struct AppConfig {
     /// The ceilings for the whole exchange in one UTC day that the faucet and the feedback
     /// endpoint hold.
     pub daily: crate::sign_up::Daily,
+    /// Whether sign-up is open to anyone (`FBX_OPEN_REGISTRATION`): then the faucet also limits
+    /// the claims one network may make; with invitations enforced it does not.
+    pub open_registration: bool,
     /// The bound on each database call a request makes: `LOOKUP_BOUND`.
     pub lookup_bound: Duration,
     /// The commands the service task's queue holds: `REQUEST_QUEUE` (spec 1s section 3).
@@ -7093,7 +7096,7 @@ async fn faucet(
         Ok(client) => client,
         Err(e) => return st.error(e),
     };
-    if !st.feedback.take_faucet(client) {
+    if st.config.open_registration && !st.feedback.take_faucet(client) {
         return st.error(ApiError::new(
             StatusCode::TOO_MANY_REQUESTS,
             "faucet_rate",
