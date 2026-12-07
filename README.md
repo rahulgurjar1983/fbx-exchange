@@ -141,41 +141,45 @@ graph LR
       style 14 fill:#ffffff,stroke:#444444,color:#444444
       15["<div style='font-weight: bold'>Exchange server</div><div style='font-size: 70%; margin-top: 0px'>[Container: Rust, tokio, hyper]</div><div style='font-size: 80%; margin-top:10px'>The fbx-exchange binary: API,<br />service loop, writer, clock<br />and feed</div>"]
       style 15 fill:#ffffff,stroke:#444444,color:#444444
-      23["<div style='font-weight: bold'>Shard setup</div><div style='font-size: 70%; margin-top: 0px'>[Container: Rust, psql, mc]</div><div style='font-size: 80%; margin-top:10px'>One-shot jobs: the databases<br />and key-store role, the<br />journal, writer role and<br />bucket, the exchange's bucket<br />user, and in the local stack<br />the Kratos role and database</div>"]
+      23["<div style='font-weight: bold'>Operator tool</div><div style='font-size: 70%; margin-top: 0px'>[Container: Rust]</div><div style='font-size: 80%; margin-top:10px'>The fbx-operator command line<br />on an operator's own device:<br />builds a signed pilot record,<br />shows it in plain words,<br />signs it through ssh-agent<br />and submits it; it holds no<br />server setting and never<br />reads a private key</div>"]
       style 23 fill:#ffffff,stroke:#444444,color:#444444
-      24["<div style='font-weight: bold'>Journal database</div><div style='font-size: 70%; margin-top: 0px'>[Container: PostgreSQL 17]</div><div style='font-size: 80%; margin-top:10px'>PostgreSQL: the journal with<br />its lease, and the key store</div>"]
-      style 24 fill:#ffffff,stroke:#444444,color:#444444
-      25["<div style='font-weight: bold'>Records bucket</div><div style='font-size: 70%; margin-top: 0px'>[Container: S3, MinIO]</div><div style='font-size: 80%; margin-top:10px'>S3 with Object Lock (MinIO in<br />the local stack): segments<br />and snapshots, write-once</div>"]
+      25["<div style='font-weight: bold'>Shard setup</div><div style='font-size: 70%; margin-top: 0px'>[Container: Rust, psql, mc]</div><div style='font-size: 80%; margin-top:10px'>One-shot jobs: the databases<br />and key-store role, the<br />journal, writer role and<br />bucket, the exchange's bucket<br />user, and in the local stack<br />the Kratos role and database</div>"]
       style 25 fill:#ffffff,stroke:#444444,color:#444444
-      26["<div style='font-weight: bold'>Identity</div><div style='font-size: 70%; margin-top: 0px'>[Container: Ory Kratos]</div><div style='font-size: 80%; margin-top:10px'>Ory Kratos v26.2.0, in the<br />local stack only until spec<br />2: sign-up with a verified<br />email, password and TOTP;<br />headless, on private networks</div>"]
+      26["<div style='font-weight: bold'>Journal database</div><div style='font-size: 70%; margin-top: 0px'>[Container: PostgreSQL 17]</div><div style='font-size: 80%; margin-top:10px'>PostgreSQL: the journal with<br />its lease, and the key store</div>"]
       style 26 fill:#ffffff,stroke:#444444,color:#444444
-      27["<div style='font-weight: bold'>Mail sink</div><div style='font-size: 70%; margin-top: 0px'>[Container: Mailpit]</div><div style='font-size: 80%; margin-top:10px'>Mailpit: holds the local<br />stack's emails, such as<br />verification codes, for the<br />developer and the tests</div>"]
+      27["<div style='font-weight: bold'>Records bucket</div><div style='font-size: 70%; margin-top: 0px'>[Container: S3, MinIO]</div><div style='font-size: 80%; margin-top:10px'>S3 with Object Lock (MinIO in<br />the local stack): segments<br />and snapshots, write-once</div>"]
       style 27 fill:#ffffff,stroke:#444444,color:#444444
-      28["<div style='font-weight: bold'>Clock</div><div style='font-size: 70%; margin-top: 0px'>[Container: chrony]</div><div style='font-size: 80%; margin-top:10px'>chronyd: measures the clock<br />and reports its error; it<br />does not set it</div>"]
+      28["<div style='font-weight: bold'>Identity</div><div style='font-size: 70%; margin-top: 0px'>[Container: Ory Kratos]</div><div style='font-size: 80%; margin-top:10px'>Ory Kratos v26.2.0, in the<br />local stack only until spec<br />2: sign-up with a verified<br />email, password and TOTP;<br />headless, on private networks</div>"]
       style 28 fill:#ffffff,stroke:#444444,color:#444444
-      29["<div style='font-weight: bold'>CI</div><div style='font-size: 70%; margin-top: 0px'>[Container: GitHub Actions]</div><div style='font-size: 80%; margin-top:10px'>On a pull request only the<br />jobs its change class needs<br />(format, lints, tests against<br />real PostgreSQL and MinIO,<br />spec checks, the browser<br />suite, the Docker smoke, the<br />offline deployment suites, a<br />seeded journal fuzz smoke); a<br />quick job on each push to<br />main; everything nightly; the<br />daily dependency audit and<br />journal fuzzing on the DL380<br />runner, one issue per<br />advisory or crash</div>"]
+      29["<div style='font-weight: bold'>Mail sink</div><div style='font-size: 70%; margin-top: 0px'>[Container: Mailpit]</div><div style='font-size: 80%; margin-top:10px'>Mailpit: holds the local<br />stack's emails, such as<br />verification codes, for the<br />developer and the tests</div>"]
       style 29 fill:#ffffff,stroke:#444444,color:#444444
+      30["<div style='font-weight: bold'>Clock</div><div style='font-size: 70%; margin-top: 0px'>[Container: chrony]</div><div style='font-size: 80%; margin-top:10px'>chronyd: measures the clock<br />and reports its error; it<br />does not set it</div>"]
+      style 30 fill:#ffffff,stroke:#444444,color:#444444
+      31["<div style='font-weight: bold'>CI</div><div style='font-size: 70%; margin-top: 0px'>[Container: GitHub Actions]</div><div style='font-size: 80%; margin-top:10px'>On a pull request only the<br />jobs its change class needs<br />(format, lints, tests against<br />real PostgreSQL and MinIO,<br />spec checks, the browser<br />suite, the Docker smoke, the<br />offline deployment suites, a<br />seeded journal fuzz smoke); a<br />quick job on each push to<br />main; everything nightly; the<br />daily dependency audit and<br />journal fuzzing on the DL380<br />runner, one issue per<br />advisory or crash</div>"]
+      style 31 fill:#ffffff,stroke:#444444,color:#444444
     end
 
     1-. "<div>Signs up and trades on the<br />web page, or places, modifies<br />and cancels orders with a<br />key; reads history</div><div style='font-size: 70%'>[HTTP, a session or signed requests; TLS at the edge is not built]</div>" .->14
     10-. "<div>Sends signed requests</div><div style='font-size: 70%'>[HTTP; TLS at the edge is not built]</div>" .->14
     14-. "<div>Passes requests on</div><div style='font-size: 70%'>[HTTP on loopback]</div>" .->15
-    15-. "<div>Reads keys and history</div><div style='font-size: 70%'>[SQL]</div>" .->24
-    15-. "<div>Reads the clock's error<br />before every seal</div><div style='font-size: 70%'>[chronyc]</div>" .->28
+    15-. "<div>Reads keys and history</div><div style='font-size: 70%'>[SQL]</div>" .->26
+    15-. "<div>Reads the clock's error<br />before every seal</div><div style='font-size: 70%'>[chronyc]</div>" .->30
     15-. "<div>Fetches the level-1 book for<br />the reference</div><div style='font-size: 70%'>[HTTPS]</div>" .->8
-    15-. "<div>Reads segments and their<br />versions for its checks</div><div style='font-size: 70%'>[S3]</div>" .->25
-    28-. "<div>Synchronises with</div><div style='font-size: 70%'>[NTP]</div>" .->9
-    23-. "<div>Creates the databases, roles<br />and journal</div><div style='font-size: 70%'>[SQL]</div>" .->24
-    23-. "<div>Creates the locked bucket and<br />the exchange's user</div><div style='font-size: 70%'>[S3]</div>" .->25
-    26-. "<div>Keeps identities and sessions<br />in its own database</div><div style='font-size: 70%'>[SQL]</div>" .->24
-    15-. "<div>Proxies sign-up and sign-in<br />under /auth/, and reads an<br />identity's factors</div><div style='font-size: 70%'>[HTTP on identity-admin]</div>" .->26
-    26-. "<div>Sends verification codes,<br />never links</div><div style='font-size: 70%'>[SMTP]</div>" .->27
-    3-. "<div>Runs once per shard</div><div style='font-size: 70%'>[Docker Compose]</div>" .->23
+    15-. "<div>Reads segments and their<br />versions for its checks</div><div style='font-size: 70%'>[S3]</div>" .->27
+    30-. "<div>Synchronises with</div><div style='font-size: 70%'>[NTP]</div>" .->9
+    25-. "<div>Creates the databases, roles<br />and journal</div><div style='font-size: 70%'>[SQL]</div>" .->26
+    25-. "<div>Creates the locked bucket and<br />the exchange's user</div><div style='font-size: 70%'>[S3]</div>" .->27
+    28-. "<div>Keeps identities and sessions<br />in its own database</div><div style='font-size: 70%'>[SQL]</div>" .->26
+    15-. "<div>Proxies sign-up and sign-in<br />under /auth/, and reads an<br />identity's factors</div><div style='font-size: 70%'>[HTTP on identity-admin]</div>" .->28
+    28-. "<div>Sends verification codes,<br />never links</div><div style='font-size: 70%'>[SMTP]</div>" .->29
+    3-. "<div>Runs once per shard</div><div style='font-size: 70%'>[Docker Compose]</div>" .->25
     3-. "<div>Watches health, the clock and<br />the logs</div><div style='font-size: 70%'>[logs, /v1/markets]</div>" .->15
-    4-. "<div>Reads the archived records<br />and checks the chain</div><div style='font-size: 70%'>[S3]</div>" .->25
-    12-. "<div>Runs on each push</div><div style='font-size: 70%'>[GitHub Actions]</div>" .->29
-    29-. "<div>Builds and tests</div><div style='font-size: 70%'>[cargo, Docker]</div>" .->15
-    29-. "<div>Drops each test's database on<br />the throwaway test server, a<br />PostgreSQL like the journal's</div><div style='font-size: 70%'>[SQL]</div>" .->24
+    3-. "<div>Reads, signs and submits<br />signed pilot records</div><div style='font-size: 70%'>[command line, ssh-agent]</div>" .->23
+    23-. "<div>Submits signed pilot records<br />and reads the journal's<br />identity</div><div style='font-size: 70%'>[HTTPS, mutual TLS, operator listener]</div>" .->15
+    4-. "<div>Reads the archived records<br />and checks the chain</div><div style='font-size: 70%'>[S3]</div>" .->27
+    12-. "<div>Runs on each push</div><div style='font-size: 70%'>[GitHub Actions]</div>" .->31
+    31-. "<div>Builds and tests</div><div style='font-size: 70%'>[cargo, Docker]</div>" .->15
+    31-. "<div>Drops each test's database on<br />the throwaway test server, a<br />PostgreSQL like the journal's</div><div style='font-size: 70%'>[SQL]</div>" .->26
 
   end
 ```
@@ -218,20 +222,22 @@ graph LR
 
       14["<div style='font-weight: bold'>Front</div><div style='font-size: 70%; margin-top: 0px'>[Container: Caddy]</div><div style='font-size: 80%; margin-top:10px'>Caddy: the public edge, and<br />the web page's static files;<br />the exchange itself listens<br />on loopback only</div>"]
       style 14 fill:#ffffff,stroke:#444444,color:#444444
-      24["<div style='font-weight: bold'>Journal database</div><div style='font-size: 70%; margin-top: 0px'>[Container: PostgreSQL 17]</div><div style='font-size: 80%; margin-top:10px'>PostgreSQL: the journal with<br />its lease, and the key store</div>"]
-      style 24 fill:#ffffff,stroke:#444444,color:#444444
-      25["<div style='font-weight: bold'>Records bucket</div><div style='font-size: 70%; margin-top: 0px'>[Container: S3, MinIO]</div><div style='font-size: 80%; margin-top:10px'>S3 with Object Lock (MinIO in<br />the local stack): segments<br />and snapshots, write-once</div>"]
-      style 25 fill:#ffffff,stroke:#444444,color:#444444
-      26["<div style='font-weight: bold'>Identity</div><div style='font-size: 70%; margin-top: 0px'>[Container: Ory Kratos]</div><div style='font-size: 80%; margin-top:10px'>Ory Kratos v26.2.0, in the<br />local stack only until spec<br />2: sign-up with a verified<br />email, password and TOTP;<br />headless, on private networks</div>"]
+      23["<div style='font-weight: bold'>Operator tool</div><div style='font-size: 70%; margin-top: 0px'>[Container: Rust]</div><div style='font-size: 80%; margin-top:10px'>The fbx-operator command line<br />on an operator's own device:<br />builds a signed pilot record,<br />shows it in plain words,<br />signs it through ssh-agent<br />and submits it; it holds no<br />server setting and never<br />reads a private key</div>"]
+      style 23 fill:#ffffff,stroke:#444444,color:#444444
+      26["<div style='font-weight: bold'>Journal database</div><div style='font-size: 70%; margin-top: 0px'>[Container: PostgreSQL 17]</div><div style='font-size: 80%; margin-top:10px'>PostgreSQL: the journal with<br />its lease, and the key store</div>"]
       style 26 fill:#ffffff,stroke:#444444,color:#444444
-      28["<div style='font-weight: bold'>Clock</div><div style='font-size: 70%; margin-top: 0px'>[Container: chrony]</div><div style='font-size: 80%; margin-top:10px'>chronyd: measures the clock<br />and reports its error; it<br />does not set it</div>"]
+      27["<div style='font-weight: bold'>Records bucket</div><div style='font-size: 70%; margin-top: 0px'>[Container: S3, MinIO]</div><div style='font-size: 80%; margin-top:10px'>S3 with Object Lock (MinIO in<br />the local stack): segments<br />and snapshots, write-once</div>"]
+      style 27 fill:#ffffff,stroke:#444444,color:#444444
+      28["<div style='font-weight: bold'>Identity</div><div style='font-size: 70%; margin-top: 0px'>[Container: Ory Kratos]</div><div style='font-size: 80%; margin-top:10px'>Ory Kratos v26.2.0, in the<br />local stack only until spec<br />2: sign-up with a verified<br />email, password and TOTP;<br />headless, on private networks</div>"]
       style 28 fill:#ffffff,stroke:#444444,color:#444444
+      30["<div style='font-weight: bold'>Clock</div><div style='font-size: 70%; margin-top: 0px'>[Container: chrony]</div><div style='font-size: 80%; margin-top:10px'>chronyd: measures the clock<br />and reports its error; it<br />does not set it</div>"]
+      style 30 fill:#ffffff,stroke:#444444,color:#444444
     end
 
     14-. "<div>Passes requests on</div><div style='font-size: 70%'>[HTTP on loopback]</div>" .->16
     16-. "<div>Submits each request in order<br />and drives the seals</div><div style='font-size: 70%'>[Rust]</div>" .->17
-    16-. "<div>Reads keys and history</div><div style='font-size: 70%'>[SQL]</div>" .->24
-    16-. "<div>Reads the clock's error<br />before every seal</div><div style='font-size: 70%'>[chronyc]</div>" .->28
+    16-. "<div>Reads keys and history</div><div style='font-size: 70%'>[SQL]</div>" .->26
+    16-. "<div>Reads the clock's error<br />before every seal</div><div style='font-size: 70%'>[chronyc]</div>" .->30
     16-. "<div>Fetches the level-1 book for<br />the reference</div><div style='font-size: 70%'>[HTTPS]</div>" .->8
     17-. "<div>Clears each batch</div><div style='font-size: 70%'>[Rust]</div>" .->18
     17-. "<div>Builds and chains each record</div><div style='font-size: 70%'>[Rust]</div>" .->19
@@ -241,12 +247,49 @@ graph LR
     20-. "<div>Reads its statement, bucket<br />and lease bounds from</div><div style='font-size: 70%'>[Rust]</div>" .->21
     22-. "<div>Parses records and segments<br />and walks the chain</div><div style='font-size: 70%'>[Rust]</div>" .->19
     22-. "<div>Reads its timing bounds from</div><div style='font-size: 70%'>[Rust]</div>" .->21
-    22-. "<div>Reads segments and their<br />versions for its checks</div><div style='font-size: 70%'>[S3]</div>" .->25
-    20-. "<div>Appends records and renews<br />the lease</div><div style='font-size: 70%'>[SQL]</div>" .->24
-    20-. "<div>Puts segments and snapshots<br />create-only</div><div style='font-size: 70%'>[S3]</div>" .->25
+    22-. "<div>Reads segments and their<br />versions for its checks</div><div style='font-size: 70%'>[S3]</div>" .->27
+    20-. "<div>Appends records and renews<br />the lease</div><div style='font-size: 70%'>[SQL]</div>" .->26
+    20-. "<div>Puts segments and snapshots<br />create-only</div><div style='font-size: 70%'>[S3]</div>" .->27
     19-. "<div>Uses the order and outcome<br />types</div><div style='font-size: 70%'>[Rust]</div>" .->18
-    26-. "<div>Keeps identities and sessions<br />in its own database</div><div style='font-size: 70%'>[SQL]</div>" .->24
-    16-. "<div>Proxies sign-up and sign-in<br />under /auth/, and reads an<br />identity's factors</div><div style='font-size: 70%'>[HTTP on identity-admin]</div>" .->26
+    28-. "<div>Keeps identities and sessions<br />in its own database</div><div style='font-size: 70%'>[SQL]</div>" .->26
+    16-. "<div>Proxies sign-up and sign-in<br />under /auth/, and reads an<br />identity's factors</div><div style='font-size: 70%'>[HTTP on identity-admin]</div>" .->28
+    23-. "<div>Submits signed pilot records<br />and reads the journal's<br />identity</div><div style='font-size: 70%'>[HTTPS, mutual TLS, operator listener]</div>" .->16
+    23-. "<div>Builds each record's signed<br />message and checks its<br />signatures</div><div style='font-size: 70%'>[Rust]</div>" .->19
+
+  end
+```
+
+### Component View: fbx-exchange - Operator tool
+
+Inside the operator tool: how a signed pilot record is built, signed and submitted
+
+```mermaid
+graph LR
+  linkStyle default fill:#ffffff
+
+  subgraph diagram ["Component View: fbx-exchange - Operator tool"]
+    style diagram fill:#ffffff,stroke:#ffffff
+
+    3["<div style='font-weight: bold'>Operator</div><div style='font-size: 70%; margin-top: 0px'>[Person]</div><div style='font-size: 80%; margin-top:10px'>Runs the venue: sets up each<br />shard, watches health and the<br />clock, answers pages</div>"]
+    style 3 fill:#ffffff,stroke:#444444,color:#444444
+
+    subgraph 13 ["fbx-exchange"]
+      style 13 fill:#ffffff,stroke:#444444,color:#444444
+
+      subgraph 23 ["Operator tool"]
+        style 23 fill:#ffffff,stroke:#444444,color:#444444
+
+        24["<div style='font-weight: bold'>fbx-operator</div><div style='font-size: 70%; margin-top: 0px'>[Component: Rust]</div><div style='font-size: 80%; margin-top:10px'>Drafts each operator-signed<br />pilot record, checks it<br />against the operator's pinned<br />journal, signs it through<br />ssh-agent and posts it to the<br />operator listener</div>"]
+        style 24 fill:#ffffff,stroke:#444444,color:#444444
+      end
+
+      15["<div style='font-weight: bold'>Exchange server</div><div style='font-size: 70%; margin-top: 0px'>[Container: Rust, tokio, hyper]</div><div style='font-size: 80%; margin-top:10px'>The fbx-exchange binary: API,<br />service loop, writer, clock<br />and feed</div>"]
+      style 15 fill:#ffffff,stroke:#444444,color:#444444
+    end
+
+    3-. "<div>Watches health, the clock and<br />the logs</div><div style='font-size: 70%'>[logs, /v1/markets]</div>" .->15
+    3-. "<div>Reads, signs and submits<br />signed pilot records</div><div style='font-size: 70%'>[command line, ssh-agent]</div>" .->24
+    24-. "<div>Submits signed pilot records<br />and reads the journal's<br />identity</div><div style='font-size: 70%'>[HTTPS, mutual TLS, operator listener]</div>" .->15
 
   end
 ```
@@ -265,18 +308,18 @@ graph LR
     subgraph 13 ["fbx-exchange"]
       style 13 fill:#ffffff,stroke:#444444,color:#444444
 
-      subgraph 29 ["CI"]
-        style 29 fill:#ffffff,stroke:#444444,color:#444444
+      subgraph 31 ["CI"]
+        style 31 fill:#ffffff,stroke:#444444,color:#444444
 
-        30["<div style='font-weight: bold'>fbx-test-db</div><div style='font-size: 70%; margin-top: 0px'>[Component: Rust]</div><div style='font-size: 80%; margin-top:10px'>The tests' databases, each<br />dropped when its test ends,<br />so the test server's data<br />fits in memory</div>"]
-        style 30 fill:#ffffff,stroke:#444444,color:#444444
+        32["<div style='font-weight: bold'>fbx-test-db</div><div style='font-size: 70%; margin-top: 0px'>[Component: Rust]</div><div style='font-size: 80%; margin-top:10px'>The tests' databases, each<br />dropped when its test ends,<br />so the test server's data<br />fits in memory</div>"]
+        style 32 fill:#ffffff,stroke:#444444,color:#444444
       end
 
-      24["<div style='font-weight: bold'>Journal database</div><div style='font-size: 70%; margin-top: 0px'>[Container: PostgreSQL 17]</div><div style='font-size: 80%; margin-top:10px'>PostgreSQL: the journal with<br />its lease, and the key store</div>"]
-      style 24 fill:#ffffff,stroke:#444444,color:#444444
+      26["<div style='font-weight: bold'>Journal database</div><div style='font-size: 70%; margin-top: 0px'>[Container: PostgreSQL 17]</div><div style='font-size: 80%; margin-top:10px'>PostgreSQL: the journal with<br />its lease, and the key store</div>"]
+      style 26 fill:#ffffff,stroke:#444444,color:#444444
     end
 
-    30-. "<div>Drops each test's database on<br />the throwaway test server, a<br />PostgreSQL like the journal's</div><div style='font-size: 70%'>[SQL]</div>" .->24
+    32-. "<div>Drops each test's database on<br />the throwaway test server, a<br />PostgreSQL like the journal's</div><div style='font-size: 70%'>[SQL]</div>" .->26
 
   end
 ```
@@ -313,32 +356,32 @@ graph LR
 
       14["<div style='font-weight: bold'>Front</div><div style='font-size: 70%; margin-top: 0px'>[Container: Caddy]</div><div style='font-size: 80%; margin-top:10px'>Caddy: the public edge, and<br />the web page's static files;<br />the exchange itself listens<br />on loopback only</div>"]
       style 14 fill:#ffffff,stroke:#444444,color:#444444
-      24["<div style='font-weight: bold'>Journal database</div><div style='font-size: 70%; margin-top: 0px'>[Container: PostgreSQL 17]</div><div style='font-size: 80%; margin-top:10px'>PostgreSQL: the journal with<br />its lease, and the key store</div>"]
-      style 24 fill:#ffffff,stroke:#444444,color:#444444
-      25["<div style='font-weight: bold'>Records bucket</div><div style='font-size: 70%; margin-top: 0px'>[Container: S3, MinIO]</div><div style='font-size: 80%; margin-top:10px'>S3 with Object Lock (MinIO in<br />the local stack): segments<br />and snapshots, write-once</div>"]
-      style 25 fill:#ffffff,stroke:#444444,color:#444444
-      28["<div style='font-weight: bold'>Clock</div><div style='font-size: 70%; margin-top: 0px'>[Container: chrony]</div><div style='font-size: 80%; margin-top:10px'>chronyd: measures the clock<br />and reports its error; it<br />does not set it</div>"]
-      style 28 fill:#ffffff,stroke:#444444,color:#444444
+      26["<div style='font-weight: bold'>Journal database</div><div style='font-size: 70%; margin-top: 0px'>[Container: PostgreSQL 17]</div><div style='font-size: 80%; margin-top:10px'>PostgreSQL: the journal with<br />its lease, and the key store</div>"]
+      style 26 fill:#ffffff,stroke:#444444,color:#444444
+      27["<div style='font-weight: bold'>Records bucket</div><div style='font-size: 70%; margin-top: 0px'>[Container: S3, MinIO]</div><div style='font-size: 80%; margin-top:10px'>S3 with Object Lock (MinIO in<br />the local stack): segments<br />and snapshots, write-once</div>"]
+      style 27 fill:#ffffff,stroke:#444444,color:#444444
+      30["<div style='font-weight: bold'>Clock</div><div style='font-size: 70%; margin-top: 0px'>[Container: chrony]</div><div style='font-size: 80%; margin-top:10px'>chronyd: measures the clock<br />and reports its error; it<br />does not set it</div>"]
+      style 30 fill:#ffffff,stroke:#444444,color:#444444
     end
 
     1["<div style='font-weight: bold'>Retail trader</div><div style='font-size: 70%; margin-top: 0px'>[Person]</div><div style='font-size: 80%; margin-top:10px'>Trades BTC/USDT through the<br />signed REST API with test<br />assets</div>"]
     style 1 fill:#ffffff,stroke:#444444,color:#444444
     14["<div style='font-weight: bold'>Front</div><div style='font-size: 70%; margin-top: 0px'>[Container: Caddy]</div><div style='font-size: 80%; margin-top:10px'>Caddy: the public edge, and<br />the web page's static files;<br />the exchange itself listens<br />on loopback only</div>"]
     style 14 fill:#ffffff,stroke:#444444,color:#444444
-    24["<div style='font-weight: bold'>Journal database</div><div style='font-size: 70%; margin-top: 0px'>[Container: PostgreSQL 17]</div><div style='font-size: 80%; margin-top:10px'>PostgreSQL: the journal with<br />its lease, and the key store</div>"]
-    style 24 fill:#ffffff,stroke:#444444,color:#444444
-    25["<div style='font-weight: bold'>Records bucket</div><div style='font-size: 70%; margin-top: 0px'>[Container: S3, MinIO]</div><div style='font-size: 80%; margin-top:10px'>S3 with Object Lock (MinIO in<br />the local stack): segments<br />and snapshots, write-once</div>"]
-    style 25 fill:#ffffff,stroke:#444444,color:#444444
-    28["<div style='font-weight: bold'>Clock</div><div style='font-size: 70%; margin-top: 0px'>[Container: chrony]</div><div style='font-size: 80%; margin-top:10px'>chronyd: measures the clock<br />and reports its error; it<br />does not set it</div>"]
-    style 28 fill:#ffffff,stroke:#444444,color:#444444
+    26["<div style='font-weight: bold'>Journal database</div><div style='font-size: 70%; margin-top: 0px'>[Container: PostgreSQL 17]</div><div style='font-size: 80%; margin-top:10px'>PostgreSQL: the journal with<br />its lease, and the key store</div>"]
+    style 26 fill:#ffffff,stroke:#444444,color:#444444
+    27["<div style='font-weight: bold'>Records bucket</div><div style='font-size: 70%; margin-top: 0px'>[Container: S3, MinIO]</div><div style='font-size: 80%; margin-top:10px'>S3 with Object Lock (MinIO in<br />the local stack): segments<br />and snapshots, write-once</div>"]
+    style 27 fill:#ffffff,stroke:#444444,color:#444444
+    30["<div style='font-weight: bold'>Clock</div><div style='font-size: 70%; margin-top: 0px'>[Container: chrony]</div><div style='font-size: 80%; margin-top:10px'>chronyd: measures the clock<br />and reports its error; it<br />does not set it</div>"]
+    style 30 fill:#ffffff,stroke:#444444,color:#444444
 
     1-. "<div>1. Sends a signed place</div><div style='font-size: 70%'>[HTTP, a session or signed requests; TLS at the edge is not built]</div>" .->14
     14-. "<div>2. Passes it on</div><div style='font-size: 70%'>[HTTP on loopback]</div>" .->16
     16-. "<div>3. Submits it; it joins the<br />open batch</div><div style='font-size: 70%'>[Rust]</div>" .->17
     17-. "<div>4. Appends its record under<br />the lease</div><div style='font-size: 70%'>[Rust]</div>" .->20
-    20-. "<div>5. Commits the record</div><div style='font-size: 70%'>[SQL]</div>" .->24
-    20-. "<div>6. Archives the segment; only<br />then is the order<br />acknowledged</div><div style='font-size: 70%'>[S3]</div>" .->25
-    16-. "<div>7. Reads the clock's error at<br />the scheduled time</div><div style='font-size: 70%'>[chronyc]</div>" .->28
+    20-. "<div>5. Commits the record</div><div style='font-size: 70%'>[SQL]</div>" .->26
+    20-. "<div>6. Archives the segment; only<br />then is the order<br />acknowledged</div><div style='font-size: 70%'>[S3]</div>" .->27
+    16-. "<div>7. Reads the clock's error at<br />the scheduled time</div><div style='font-size: 70%'>[chronyc]</div>" .->30
     16-. "<div>8. Seals the batch</div><div style='font-size: 70%'>[Rust]</div>" .->17
     17-. "<div>9. Clears it: one price,<br />allocation, tie rotation</div><div style='font-size: 70%'>[Rust]</div>" .->18
     17-. "<div>10. Appends the seal and the<br />outcome, then archives them</div><div style='font-size: 70%'>[Rust]</div>" .->20
@@ -359,34 +402,39 @@ graph LR
   c2["fbx-core"]
   c3["fbx-io"]
   c4["fbx-journal"]
-  c5["fbx-server"]
-  c6["fbx-test-db"]
-  c7["fbx-verifier"]
+  c5["fbx-operator"]
+  c6["fbx-server"]
+  c7["fbx-test-db"]
+  c8["fbx-verifier"]
   c0 --> c1
   c0 --> c2
   c0 --> c3
   c0 --> c4
-  c0 --> c5
+  c0 --> c6
   c0 -.->|tests| c0
   c0 -.->|tests| c3
-  c0 -.->|tests| c6
+  c0 -.->|tests| c5
+  c0 -.->|tests| c7
   c3 --> c1
   c3 --> c2
   c3 --> c4
   c3 -.->|tests| c3
-  c3 -.->|tests| c6
+  c3 -.->|tests| c7
   c4 --> c2
-  c5 --> c1
   c5 --> c2
-  c5 --> c3
   c5 --> c4
-  c5 -.->|tests| c3
-  c5 -.->|tests| c6
-  c7 --> c1
-  c7 --> c4
-  c7 -.->|tests| c2
-  c7 -.->|tests| c3
-  c7 -.->|tests| c6
+  c6 --> c1
+  c6 --> c2
+  c6 --> c3
+  c6 --> c4
+  c6 -.->|tests| c3
+  c6 -.->|tests| c5
+  c6 -.->|tests| c7
+  c8 --> c1
+  c8 --> c4
+  c8 -.->|tests| c2
+  c8 -.->|tests| c3
+  c8 -.->|tests| c7
 ```
 <!-- [[[end]]] -->
 
@@ -412,6 +460,9 @@ graph LR
 | fbx-budget | Timing budget | every timing lives in one table, and a gap model proves each lease-held path's worst gap is under the lease for every allowed lease |
 | fbx-verifier | Bounded pages | segment definitions and version listings are read a bounded page at a time |
 | fbx-verifier | Contiguous advance | the checkpoint moves only through a matching run, and stops at the first gap or mismatch |
+| fbx-operator | Keys stay with their holder | signatures come from the operator's ssh-agent, so the tool never sees a private key |
+| fbx-operator | Pin before sign | a record for another journal, generation or network is refused before anything is signed |
+| fbx-operator | Stop is easier than start | either key alone pauses a rail, resuming needs both |
 | Shard setup | Least privilege | the writer role writes only through the journal's functions, and the exchange's bucket user holds one bucket's policy |
 | Identity | Private admin API | Kratos binds its ports to its alias kratos-admin on an internal network that only it and the exchange (with the front in its namespace) join |
 | fbx-test-db | Clean room | every test drops the database it made, passing or failing, and a check after the run finds none left |
@@ -439,6 +490,7 @@ graph LR
 | Identity | Container | Ory Kratos v26.2.0, in the local stack only until spec 2: sign-up with a verified email, password and TOTP; headless, on private networks | Gives no session until the email is verified; Asks for TOTP once an identity has it; Keeps its ports off every network but the one it shares with the exchange (and the front in its namespace) |
 | Mail sink | Container | Mailpit: holds the local stack's emails, such as verification codes, for the developer and the tests | Holds every email the local stack sends, and sends nothing on |
 | Clock | Container | chronyd: measures the clock and reports its error; it does not set it | Selects a trusted source from its configured NTP servers; Reports its error bound truthfully |
+| Operator tool | Container | The fbx-operator command line on an operator's own device: builds a signed pilot record, shows it in plain words, signs it through ssh-agent and submits it; it holds no server setting and never reads a private key | Refuses a record for another journal, generation or network before anything is signed; Never reads a private key: signatures come from the operator's ssh-agent; Shows every signed field in plain words, and changes nothing on a dry run |
 | CI | Container | On a pull request only the jobs its change class needs (format, lints, tests against real PostgreSQL and MinIO, spec checks, the browser suite, the Docker smoke, the offline deployment suites, a seeded journal fuzz smoke); a quick job on each push to main; everything nightly; the daily dependency audit and journal fuzzing on the DL380 runner, one issue per advisory or crash | Runs every check a change class can break on its pull request, and every check nightly, against real PostgreSQL and MinIO; Fails hard when a tool is missing |
 <!-- [[[end]]] -->
 
@@ -463,6 +515,7 @@ R does the work, A answers for it (one per activity), C is asked first, I is tol
 | Check a pull request | CI | Builder |  | Reviewer |
 | Merge to main, on green CI and a READY review | Builder | Owner | Reviewer | Operator |
 | Sign up and sign in with a verified email, password and TOTP (local stack) | Identity, Mail sink | Builder |  | Owner |
+| Sign and submit an operator record (plan 1zq) | Operator, Operator tool | Owner | Exchange server | Auditor |
 <!-- [[[end]]] -->
 
 ## Verify

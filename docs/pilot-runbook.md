@@ -756,3 +756,46 @@ Feedback is in the identity database, not the journal. Read what is new, once:
 `ssh admin@<ip> sudo /opt/fbx/deploy/pilot-feedback.sh`; everything again with `... pilot-feedback.sh all`.
 A signed-in tester who ticked "may reply" shows their account email there; the verification email
 cannot be answered, so that is the only way to reply.
+
+## Operator keys and signed records (plan 1zq)
+
+The owner makes these himself, on his own devices; no agent, server or repository ever holds the
+private halves. One kind of key serves both the journal's signed records and recovery approvals
+(plan 1zp's `ssh-keygen -Y sign -n fbx-recovery`).
+
+1. On the first device: `ssh-keygen -t ed25519 -C fbx-operator-1 -f ~/.ssh/fbx-operator-1`, with a
+   passphrase. On the second device: the same with `fbx-operator-2`. Not `-t ed25519-sk`: a FIDO
+   key's signatures do not verify as the journal's plain Ed25519.
+2. Copy each passphrase-protected private file once to an offline USB stick; keep the two sticks
+   in different places. A lost key cannot be replaced in a running journal.
+3. Send only the two `.pub` lines. `fbx-operator key fbx-operator-1.pub` prints the 64 hex
+   characters the launch terms' `operators` name; the same lines go into
+   `deploy/recovery/allowed_signers`.
+4. After launch, read the journal's identity once and keep it:
+   `fbx-operator identity --server https://localhost:9444 --ca ca.pem --cert op.pem --key op-key.pem --out journal.pin`
+   (through the Session Manager forward); check its launch hash against the launch ceremony's
+   record.
+   Read the identity again after any restart of the exchange, and compare the new file with the
+   pin you keep: the launch hash must be the same, and the generation may be higher. Keep the new
+   file as the pin only when the launch hash matches.
+5. To sign: `ssh-add -c -t 600 ~/.ssh/fbx-operator-1` (the agent asks you before each use and
+   forgets the key after ten minutes). Run `fbx-operator show request.json` first, always, on a
+   file the other key holder sent you. Then run
+   `fbx-operator sign request.json --pin journal.pin --public-key ~/.ssh/fbx-operator-1.pub`.
+   It shows the words and the signing hash. Type the last 6 characters of the hash to confirm, or
+   pass them as `--yes-i-read-it <last6>` in a script. Then run `ssh-add -d ~/.ssh/fbx-operator-1`.
+   Send the file to the other device for the second signature where two are needed. Then run
+   `fbx-operator submit request.json --pin journal.pin --server … --ca … --cert … --key …`.
+6. To stop a rail at once with either key alone:
+   `fbx-operator pause --rail BTC/bitcoin --pin journal.pin --public-key ~/.ssh/fbx-operator-1.pub --server … --ca … --cert … --key …`.
+   Resuming needs both keys.
+7. A house address needs both keys and carries its index, which the tool sets: 0 on an Ethereum
+   rail (Sepolia and anvil included), null on a Bitcoin rail. `fbx-operator draft house_address --pin journal.pin --set rail=ETH/ethereum --set asset=ETH --set address=0x… --out request.json`.
+8. A seat's deposit address needs both keys too, and its signature names the seat's account, so it
+   binds the address to that seat only. The owner checks the address on the device's screen for
+   its path first. `fbx-operator draft deposit_address --pin journal.pin --set account=<32 hex> --set rail=USDT/ethereum --set address=0x… --set index=<next index from 1> --out seat.json`
+   (a Bitcoin rail takes no `--set index`). Sign it on both devices as in step 5. `fbx-operator submit`
+   refuses it: the custody client's `address` call delivers the signed file (plan 1zr slice S6,
+   not built yet), so keep the file.
+
+Add `--dry-run` to any command to see what it would do; it writes, signs and sends nothing.
