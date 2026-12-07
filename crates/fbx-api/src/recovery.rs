@@ -141,6 +141,14 @@ pub struct Guard {
     gate: Option<Arc<Gate>>,
 }
 
+impl std::fmt::Debug for Guard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Guard")
+            .field("closed", &self.gate.is_some())
+            .finish()
+    }
+}
+
 impl Guard {
     /// The guard of an exchange whose data directory is `data_dir`. It closes nothing unless
     /// `data_dir` carries the marker and the journal is a pilot-rules journal with rails; a
@@ -199,25 +207,21 @@ impl Guard {
     }
 
     /// The public listener's `router` as it is served.
-    #[must_use]
     pub fn public(&self, router: Router) -> Router {
         self.closed(router, &[])
     }
 
     /// The custody listener's `router` as it is served: every custody call closed.
-    #[must_use]
     pub fn custody(&self, router: Router) -> Router {
         self.closed(router, &[])
     }
 
     /// The operator listener's `router` as it is served: [`OPERATOR_OPEN`] stays open.
-    #[must_use]
     pub fn operator(&self, router: Router) -> Router {
         self.closed(router, &OPERATOR_OPEN)
     }
 
     /// The verifier listener's `router` as it is served: every call closed.
-    #[must_use]
     pub fn verifier(&self, router: Router) -> Router {
         self.closed(router, &[])
     }
