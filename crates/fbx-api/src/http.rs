@@ -2004,8 +2004,6 @@ impl App {
         let ticks = Arc::clone(&clock);
         let mono: Mono = Arc::new(move || ticks.monotonic());
         let key_clock = MonoClock(Arc::clone(&mono));
-        let feedback_clock = MonoClock(Arc::clone(&mono));
-        let withdrawal_clock = MonoClock(Arc::clone(&mono));
         let seal_interval_ms =
             u64::try_from(service.seal_interval.as_millis()).expect("a seal interval in range");
         let custody_lease_ms =
@@ -2058,9 +2056,9 @@ impl App {
                         config.key_management_burst,
                         fbx_budget::KEY_MANAGEMENT_WINDOW,
                     ),
-                    key_clock,
+                    key_clock.clone(),
                 )),
-                withdrawal: withdrawal_limiter(&config, withdrawal_clock),
+                withdrawal: withdrawal_limiter(&config, key_clock.clone()),
                 rails,
                 config,
                 kratos: reqwest::Client::builder()
@@ -2068,7 +2066,7 @@ impl App {
                     .build()
                     .expect("an HTTP client for Kratos"),
                 opening: Mutex::new(std::collections::HashSet::new()),
-                feedback: crate::sign_up::FeedbackLimits::new(&feedback_clock),
+                feedback: crate::sign_up::FeedbackLimits::new(&key_clock),
             }),
         };
         app.resume_provisioning()
@@ -7040,12 +7038,7 @@ async fn faucet(
         |a| a.unavailable.is_some(),
     );
     if !paid && !unknown {
-        let state = Arc::clone(&st);
-        tokio::spawn(async move {
-            let _ = state
-                .bounded(STORE, state.keys.give_back_daily(Count::Faucet))
-                .await;
-        });
+        give_back_later(&st, Count::Faucet);
     }
     match answered {
         Ok(a) => st.answer(a),
@@ -7059,6 +7052,26 @@ struct FeedbackBody {
     message: String,
     may_reply: bool,
     view: String,
+}
+
+fn give_back_later(st: &Arc<AppState>, count: Count) {
+    let state = Arc::clone(st);
+    tokio::spawn(async move {
+        let _ = state
+            .bounded(STORE, state.keys.give_back_daily(count))
+            .await;
+    });
+}
+
+async fn signed_in_identity(st: &Arc<AppState>, headers: &HeaderMap) -> Option<String> {
+    let sessions = st.config.sessions.as_ref()?;
+    if !headers.contains_key(header::COOKIE) {
+        return None;
+    }
+    st.session(sessions, headers)
+        .await
+        .ok()
+        .map(|(_, identity)| identity)
 }
 
 fn feedback_refused(words: impl Into<String>) -> ApiError {
@@ -7115,14 +7128,7 @@ async fn feedback(
     if !crate::support::view_ok(&sent.view) {
         return st.error(feedback_refused("the page you were on is not one we know"));
     }
-    let identity = match (&st.config.sessions, headers.contains_key(header::COOKIE)) {
-        (Some(sessions), true) => st
-            .session(sessions, &headers)
-            .await
-            .ok()
-            .map(|(_, identity)| identity),
-        _ => None,
-    };
+    let identity = signed_in_identity(&st, &headers).await;
     let held_back = |code: &'static str, words: &'static str| {
         st.error(ApiError::new(StatusCode::TOO_MANY_REQUESTS, code, words))
     };
@@ -7162,12 +7168,7 @@ async fn feedback(
     match stored {
         Ok(_) => Json(json!({"received": true})).into_response(),
         Err(e) => {
-            let state = Arc::clone(&st);
-            tokio::spawn(async move {
-                let _ = state
-                    .bounded(STORE, state.keys.give_back_daily(Count::Feedback))
-                    .await;
-            });
+            give_back_later(&st, Count::Feedback);
             st.error(e)
         }
     }
