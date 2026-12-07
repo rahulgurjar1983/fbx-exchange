@@ -1228,3 +1228,23 @@ async fn a_top_up_of_another_network_than_its_sweep_is_refused() {
         .expect_err("another network is refused");
     assert!(refused.to_string().contains(NETWORK), "{refused}");
 }
+
+#[tokio::test]
+async fn a_sweeps_top_ups_stay_within_the_cap_the_line_checker_states() {
+    let mut s = Script::credited();
+    let first = s.sweep(1, SEAT_1, SMALL);
+    let second = s.sweep(2, SEAT_1, SMALL);
+    let token = s.send_sweep(&first, SEAT_KEY, 0);
+    s.complete(&first, 1, &token, SWEEP_FEE);
+    s.top_up(3, &second, SEAT_1, CAP - SWEEP_FEE * 3);
+    let mut within = s.clone();
+    within.top_up(4, &second, SEAT_1, SWEEP_FEE * 3);
+    taken(
+        &within.records,
+        "the rest of the sweep's cap, as the line checker counts it",
+    )
+    .await;
+    let mut beyond = s.clone();
+    beyond.top_up(4, &second, SEAT_1, SWEEP_FEE * 3 + 1);
+    refused_with(&beyond.records, TOP_UP_TERMS).await;
+}
