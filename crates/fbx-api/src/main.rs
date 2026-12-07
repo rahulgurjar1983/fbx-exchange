@@ -233,7 +233,7 @@ struct Settings {
     keys_url: String,
     master: MasterKey,
     data_dir: std::path::PathBuf,
-    data_dir_named: bool,
+    data_dir_from: DataDirFrom,
     bucket: String,
     retention: Retention,
     archive_expiry: Option<Duration>,
@@ -532,11 +532,19 @@ fn listener_settings(public: SocketAddr) -> Result<ListenerSettings, String> {
     Ok(ListenerSettings { roles, tls })
 }
 
-/// The data directory, and whether `FBX_DATA_DIR` named it rather than the fallback beside the
-/// master key.
-fn data_dir() -> Result<(std::path::PathBuf, bool), String> {
+/// Where the data directory came from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DataDirFrom {
+    /// `FBX_DATA_DIR` named it.
+    Setting,
+    /// The fallback: the directory holding `FBX_MASTER_KEY_FILE`.
+    MasterKey,
+}
+
+/// The data directory, and where it came from.
+fn data_dir() -> Result<(std::path::PathBuf, DataDirFrom), String> {
     if let Some(dir) = setting("FBX_DATA_DIR")? {
-        return Ok((std::path::PathBuf::from(dir), true));
+        return Ok((std::path::PathBuf::from(dir), DataDirFrom::Setting));
     }
     let master_file = required("FBX_MASTER_KEY_FILE")?;
     Ok((
@@ -545,14 +553,14 @@ fn data_dir() -> Result<(std::path::PathBuf, bool), String> {
             .filter(|path| !path.as_os_str().is_empty())
             .unwrap_or_else(|| std::path::Path::new("."))
             .to_path_buf(),
-        false,
+        DataDirFrom::MasterKey,
     ))
 }
 
 /// Refuses a pilot-rules journal's start when `FBX_DATA_DIR` is unset: its recovery and archive
 /// breach markers must be where the restore wrote them, never in a fallback (plan 1zp section 18).
-fn check_data_dir(pilot_rules: bool, named: bool) -> Result<(), String> {
-    if pilot_rules && !named {
+fn check_data_dir(pilot_rules: bool, from: DataDirFrom) -> Result<(), String> {
+    if pilot_rules && from == DataDirFrom::MasterKey {
         return Err(
             "FBX_DATA_DIR is not set: a pilot-rules journal keeps its recovery and archive breach markers in its own data volume and does not fall back to the master key's directory; set FBX_DATA_DIR (the stack sets /var/lib/fbx)"
                 .to_owned(),
@@ -594,7 +602,7 @@ impl Settings {
         let master_hex = std::fs::read_to_string(&master_file)
             .map_err(|e| format!("FBX_MASTER_KEY_FILE {master_file}: {e}"))?;
         let master = MasterKey::from_bytes(hex_bytes("the master key", &master_hex)?);
-        let (data_dir, data_dir_named) = data_dir()?;
+        let (data_dir, data_dir_from) = data_dir()?;
         if setting("FBX_GENERATION")?.is_some() {
             return Err(
                 "FBX_GENERATION is not read: a launch draws its own generation (spec 1 Records 2)"
@@ -625,7 +633,7 @@ impl Settings {
             keys_url,
             master,
             data_dir,
-            data_dir_named,
+            data_dir_from,
             bucket: required("FBX_BUCKET")?,
             retention,
             archive_expiry,
@@ -1673,7 +1681,7 @@ async fn checked_before_the_lease(
     )?;
     check_data_dir(
         launched.as_ref().is_some_and(launches_pilot_rules),
-        s.data_dir_named,
+        s.data_dir_from,
     )?;
     let keys = connect(&s.keys_url, "FBX_KEYS_URL", &mut checking).await?;
     tokio::time::timeout(INSTALL_TIMEOUT, Keys::schema(&keys))
@@ -1865,7 +1873,7 @@ async fn leased(
     )?;
     check_data_dir(
         launched.as_ref().is_some_and(launches_pilot_rules),
-        s.data_dir_named,
+        s.data_dir_from,
     )?;
     Ok(Ok((db, start, deadline)))
 }
