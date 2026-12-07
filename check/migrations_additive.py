@@ -7,7 +7,7 @@ ROOT = Path(__file__).resolve().parent.parent
 DIRS = ["crates/fbx-api/migrations", "crates/fbx-io/migrations"]
 GRANDFATHERED = {
     "crates/fbx-api/migrations": [f"V{n}" for n in range(1, 10)],
-    "crates/fbx-io/migrations": [f"V{n}" for n in range(1, 22)],
+    "crates/fbx-io/migrations": [f"V{n}" for n in range(1, 21)],
 }
 REVIEWED = {
     "crates/fbx-io/migrations": {
