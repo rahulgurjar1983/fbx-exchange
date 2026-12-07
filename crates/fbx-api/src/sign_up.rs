@@ -401,8 +401,16 @@ impl EndpointLimits {
             units: hourly(fbx_budget::FEEDBACK_PER_UNIT, clock),
             wides: hourly(fbx_budget::FEEDBACK_PER_WIDE, clock),
             identities: hourly(fbx_budget::FEEDBACK_PER_IDENTITY, clock),
-            faucet_units: bucket(fbx_budget::FAUCET_PER_UNIT, fbx_budget::FAUCET_WINDOW, clock),
-            faucet_wides: bucket(fbx_budget::FAUCET_PER_WIDE, fbx_budget::FAUCET_WINDOW, clock),
+            faucet_units: bucket(
+                fbx_budget::FAUCET_PER_UNIT,
+                fbx_budget::FAUCET_WINDOW,
+                clock,
+            ),
+            faucet_wides: bucket(
+                fbx_budget::FAUCET_PER_WIDE,
+                fbx_budget::FAUCET_WINDOW,
+                clock,
+            ),
         }
     }
 
