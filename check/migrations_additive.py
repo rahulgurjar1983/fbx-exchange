@@ -1,3 +1,4 @@
+import hashlib
 import re
 import sys
 from pathlib import Path
@@ -7,6 +8,15 @@ DIRS = ["crates/fbx-api/migrations", "crates/fbx-io/migrations"]
 GRANDFATHERED = {
     "crates/fbx-api/migrations": [f"V{n}" for n in range(1, 10)],
     "crates/fbx-io/migrations": [f"V{n}" for n in range(1, 22)],
+}
+REVIEWED = {
+    "crates/fbx-io/migrations": {
+        "V21": {
+            "sha256": "e6fbd728d5a568c7db5b347fa66cf3fefa1759a9031076d9ba29b85287a7b4bf",
+            "statements": ["insert into record_kind", "replace function fbx_append"],
+            "reason": "plan 1zr S3 adds three record kinds to record_kind and to fbx_append's rule that keeps format-2 kinds out of a format-1 journal; the previous release writes none of them",
+        },
+    },
 }
 MARKER = re.compile(r"^--[ \t]*(additive|contract):[ \t]*(\S.*)$")
 NAME = r'(?:"[^"]+"|[A-Za-z_][A-Za-z0-9_$]*)(?:\.(?:"[^"]+"|[A-Za-z_][A-Za-z0-9_$]*))?'
@@ -142,6 +152,32 @@ def judged(s, earlier, created):
     return "not an additive statement"
 
 
+INSERT_KIND = re.compile(r"^INSERT\s+INTO\s+(?:public\.)?record_kind\b", re.I)
+
+
+def kind_of(s):
+    if INSERT_KIND.match(s):
+        return "insert into record_kind"
+    m = FUNCTION.match(s)
+    if m and m.group(1):
+        return f"replace function {bare(m.group(2))}"
+    return None
+
+
+def reviewed_problems(sql, entry, earlier):
+    found = []
+    digest = hashlib.sha256(sql.encode("utf-8")).hexdigest()
+    if digest != entry["sha256"]:
+        found.append(f"changed since it was reviewed: its hash is {digest}, the exception names {entry['sha256']}")
+        return found
+    created = set()
+    for s, _ in statements(sql):
+        why = judged(s, earlier, created)
+        if why and kind_of(s) not in entry["statements"]:
+            found.append(f"{s[:80]}: {why}, and it is not one of the statement kinds reviewed: {entry['statements']}")
+    return found
+
+
 def problems_of(sql, earlier, version_number=None):
     found, created = [], set()
     parsed = statements(sql)
@@ -169,9 +205,16 @@ def check(root):
             if old not in names:
                 fails.append(f"{d}: grandfathered {old} is not there; the list names only migrations that exist")
         earlier = {}
+        reviewed = REVIEWED.get(d, {})
+        for old in reviewed:
+            if old not in names:
+                fails.append(f"{d}: reviewed {old} is not there; the list names only migrations that exist")
         for f in files:
             sql = f.read_text(encoding="utf-8")
-            if f"V{version(f)}" not in GRANDFATHERED[d]:
+            name = f"V{version(f)}"
+            if name in reviewed:
+                fails += [f"{d}/{f.name}: {p}" for p in reviewed_problems(sql, reviewed[name], earlier)]
+            elif name not in GRANDFATHERED[d]:
                 checked += 1
                 fails += [f"{d}/{f.name}: {p}" for p in problems_of(sql, earlier, version(f))]
             for name, sigs in functions(sql).items():
@@ -186,7 +229,8 @@ def main():
     if fails:
         return 1
     grand = sum(len(v) for v in GRANDFATHERED.values())
-    print(f"PASS M1 migrations_are_additive_for_one_release: {checked} new migration(s) hold only additive statements, each other one reviewed by an '-- additive:' or '-- contract:' line that raises the floor; {grand} grandfathered (plan 1zn)")
+    reviewed = sum(len(v) for v in REVIEWED.values())
+    print(f"PASS M1 migrations_are_additive_for_one_release: {checked} new migration(s) hold only additive statements, each other one reviewed by an '-- additive:' or '-- contract:' line that raises the floor; {grand} grandfathered (plan 1zn); {reviewed} reviewed exception(s) held to their file hash and statement kinds (plan 1zr)")
     return 0
 
 

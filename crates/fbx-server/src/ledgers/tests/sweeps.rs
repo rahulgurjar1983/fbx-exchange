@@ -31,8 +31,10 @@ const CLIENT: &str = "a house operation's client_id a journaled one already hold
 const PAUSED: &str = "a house operation is refused while its rail is paused";
 const RESERVED: &str = "a nonce is reserved per sender";
 const CONSUMED: &str = "a send's nonce is above the sender's consumed nonces";
-const SIGNER: &str = "an Ethereum preparation's signer is the operation's sender";
 const TOKEN: &str = "the token is the rail's";
+const NETWORK: &str = "a top-up's network is its sweep's network";
+const CANCEL_LATER: &str = "a house operation's cancel waits for plan 1zr's slice S4";
+const SMALL: u128 = 1_000_000;
 
 fn house_ledger(asset: Asset) -> AccountId {
     fbx_journal::ledger_id(fbx_journal::Ledger::House, asset)
@@ -133,10 +135,6 @@ fn sweep_tx(key: &str, nonce: u64, destination: &str, amount: u128) -> Tx {
         &erc20_transfer(destination, amount),
         60_000,
     )
-}
-
-fn self_send(key: &str, nonce: u64, to: &str) -> Tx {
-    eth_tx(key, nonce, to, 0, &[], 21_000)
 }
 
 async fn refused_with(records: &[Record], reason: &str) {
@@ -510,12 +508,11 @@ async fn a_sweep_moves_no_ledger_principal() {
             "reserved": "0",
         }),
     );
-    assert!(
-        crate::replay::replay(&principal.records, &mut Free)
-            .await
-            .is_err(),
-        "a balance record of the USDT house after a sweep is a record the writer does not write"
-    );
+    refused_with(
+        &principal.records,
+        "a record the writer writes only inside a transaction",
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -800,21 +797,12 @@ async fn a_sweep_cancel_self_sends_from_its_source() {
     s.send_sweep(&sweep, SEAT_KEY, 0);
     let mut at_source = s.clone();
     at_source.authorize(&sweep, 2, "cancel", SEAT_1, 0);
-    at_source.prepare(&sweep, 2, "cancel", &self_send(SEAT_KEY, 0, SEAT_1));
-    taken(&at_source.records, "a cancel the seat sends to itself").await;
+    refused_with(&at_source.records, CANCEL_LATER).await;
     for destination in [HOUSE, OWNER_WALLET, OUTSIDE] {
         let mut planted = s.clone();
         planted.authorize(&sweep, 2, "cancel", destination, 0);
         refused_with(&planted.records, OWN_ADDRESS).await;
     }
-    let mut signed_by_house = s.clone();
-    signed_by_house.authorize(&sweep, 2, "cancel", SEAT_1, 0);
-    signed_by_house.prepare(&sweep, 2, "cancel", &self_send(HOUSE_KEY, 0, SEAT_1));
-    refused_with(&signed_by_house.records, SIGNER).await;
-    let mut to_house = s.clone();
-    to_house.authorize(&sweep, 2, "cancel", SEAT_1, 0);
-    to_house.prepare(&sweep, 2, "cancel", &self_send(SEAT_KEY, 0, HOUSE));
-    refused_with(&to_house.records, OWN_ADDRESS).await;
 
     let mut t = Script::credited();
     let swept = t.sweep(1, SEAT_1, CREDITED);
@@ -822,11 +810,47 @@ async fn a_sweep_cancel_self_sends_from_its_source() {
     t.send_top_up(&top_up, 0);
     let mut at_house = t.clone();
     at_house.authorize(&top_up, 2, "cancel", HOUSE, 0);
-    at_house.prepare(&top_up, 2, "cancel", &self_send(HOUSE_KEY, 0, HOUSE));
-    taken(&at_house.records, "a cancel the house sends to itself").await;
+    refused_with(&at_house.records, CANCEL_LATER).await;
     let mut to_seat = t.clone();
     to_seat.authorize(&top_up, 2, "cancel", SEAT_1, 0);
     refused_with(&to_seat.records, OWN_ADDRESS).await;
+}
+
+#[tokio::test]
+async fn a_cancel_nothing_can_close_is_never_started() {
+    let mut s = Script::credited();
+    let sweep = s.sweep(1, SEAT_1, CREDITED);
+    let tx = sweep_tx(SEAT_KEY, 0, HOUSE, CREDITED);
+    s.authorize(&sweep, 1, "send", HOUSE, 0);
+    s.prepare(&sweep, 1, "send", &tx);
+    let mut sending = s.clone();
+    sending.authorize(&sweep, 2, "cancel", SEAT_1, 0);
+    refused_with(&sending.records, CANCEL_LATER).await;
+    s.broadcast(&sweep, 1);
+    s.sent(&sweep, 1, &tx.id);
+    let mut in_flight = s.clone();
+    in_flight.authorize(&sweep, 2, "cancel", SEAT_1, 0);
+    refused_with(&in_flight.records, CANCEL_LATER).await;
+    s.complete(&sweep, 1, &tx.id, SWEEP_FEE);
+    taken(
+        &s.records,
+        "the sweep ends by its completion, with no cancel",
+    )
+    .await;
+
+    let mut t = Script::credited();
+    let swept = t.sweep(1, SEAT_1, CREDITED);
+    let top_up = t.top_up(2, &swept, SEAT_1, 5_000_000_000_000_000);
+    let gas = t.send_top_up(&top_up, 0);
+    let mut cancelled = t.clone();
+    cancelled.authorize(&top_up, 2, "cancel", HOUSE, 0);
+    refused_with(&cancelled.records, CANCEL_LATER).await;
+    t.complete(&top_up, 1, &gas, TOP_UP_FEE);
+    taken(
+        &t.records,
+        "the top-up ends by its completion, with no cancel",
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -1103,4 +1127,124 @@ async fn a_house_operation_snapshot_waits_for_the_pilot_map() {
             .contains("a snapshot of a house operation waits for plan 1zr's later slices"),
         "{refused}"
     );
+}
+
+#[tokio::test]
+async fn top_ups_of_many_small_sweeps_from_one_seat_share_one_cap() {
+    let mut s = Script::credited();
+    let first = s.sweep(1, SEAT_1, SMALL);
+    let second = s.sweep(2, SEAT_1, SMALL);
+    let third = s.sweep(3, SEAT_1, SMALL);
+    let top_up = s.top_up(4, &first, SEAT_1, 6_000_000_000_000_000);
+    let mut rest = s.clone();
+    rest.top_up(5, &second, SEAT_1, 4_000_000_000_000_000);
+    taken(
+        &rest.records,
+        "the rest of the seat's cap through another sweep",
+    )
+    .await;
+    let mut beyond = s.clone();
+    beyond.top_up(5, &second, SEAT_1, 4_000_000_000_000_001);
+    refused_with(&beyond.records, TOP_UP_TERMS).await;
+    s.top_up(5, &second, SEAT_1, 4_000_000_000_000_000);
+    let mut drained = s.clone();
+    drained.top_up(6, &third, SEAT_1, 1);
+    refused_with(&drained.records, TOP_UP_TERMS).await;
+    let gas = s.send_top_up(&top_up, 0);
+    s.complete(&top_up, 1, &gas, TOP_UP_FEE);
+    let mut completed = s.clone();
+    completed.top_up(6, &third, SEAT_1, 1);
+    refused_with(&completed.records, TOP_UP_TERMS).await;
+}
+
+#[tokio::test]
+async fn two_seats_each_take_their_own_top_up_cap() {
+    let mut s = Script::credited();
+    s.credit_seat_2();
+    let one = s.sweep(1, SEAT_1, SMALL);
+    let two = s.sweep(2, SEAT_2, SMALL);
+    s.top_up(3, &one, SEAT_1, CAP);
+    let mut other_seat = s.clone();
+    other_seat.top_up(4, &two, SEAT_2, CAP);
+    taken(&other_seat.records, "the second seat's own cap").await;
+    s.top_up(4, &two, SEAT_2, CAP);
+    let again_one = s.sweep(5, SEAT_1, SMALL);
+    let mut one_more = s.clone();
+    one_more.top_up(6, &again_one, SEAT_1, 1);
+    refused_with(&one_more.records, TOP_UP_TERMS).await;
+    let again_two = s.sweep(6, SEAT_2, SMALL);
+    let mut two_more = s.clone();
+    two_more.top_up(7, &again_two, SEAT_2, 1);
+    refused_with(&two_more.records, TOP_UP_TERMS).await;
+}
+
+#[tokio::test]
+async fn the_gas_a_completed_sweep_spent_frees_that_much_of_its_seats_cap() {
+    let mut s = Script::credited();
+    let first = s.sweep(1, SEAT_1, SMALL);
+    let second = s.sweep(2, SEAT_1, SMALL);
+    let top_up = s.top_up(3, &first, SEAT_1, CAP);
+    let gas = s.send_top_up(&top_up, 0);
+    s.complete(&top_up, 1, &gas, TOP_UP_FEE);
+    let mut full = s.clone();
+    full.top_up(4, &second, SEAT_1, 1);
+    refused_with(&full.records, TOP_UP_TERMS).await;
+    let token = s.send_sweep(&first, SEAT_KEY, 0);
+    s.complete(&first, 1, &token, SWEEP_FEE);
+    let mut spent = s.clone();
+    spent.top_up(4, &second, SEAT_1, SWEEP_FEE);
+    taken(&spent.records, "a top-up of the gas the seat spent").await;
+    let mut beyond = s.clone();
+    beyond.top_up(4, &second, SEAT_1, SWEEP_FEE + 1);
+    refused_with(&beyond.records, TOP_UP_TERMS).await;
+}
+
+#[tokio::test]
+async fn a_top_up_of_another_network_than_its_sweep_is_refused() {
+    let mut s = Script::credited();
+    let sweep = s.sweep(1, SEAT_1, CREDITED);
+    let book = taken(&s.records, "the sweep").await;
+    let before = book.ledgers.expect("custody");
+    s.top_up(2, &sweep, SEAT_1, 5_000_000_000_000_000);
+    let record = s.records.last().expect("the top-up");
+    let Body::Custody(CustodyEvent::Pilot(pilot)) = &record.body else {
+        panic!("a pilot record")
+    };
+    let fbx_journal::PilotEvent::Zr(zr) = pilot.as_ref() else {
+        panic!("a plan 1zr record")
+    };
+    let mut control = before.clone();
+    control
+        .house_request(zr, record.position)
+        .expect("the same network is taken");
+    let mut other = before;
+    other
+        .withdrawals
+        .get_mut(&sweep.id)
+        .expect("the sweep")
+        .rail = "USDT/ethereum-sepolia".to_owned();
+    let refused = other
+        .house_request(zr, record.position)
+        .expect_err("another network is refused");
+    assert!(refused.to_string().contains(NETWORK), "{refused}");
+}
+
+#[tokio::test]
+async fn a_sweeps_top_ups_stay_within_the_cap_the_line_checker_states() {
+    let mut s = Script::credited();
+    let first = s.sweep(1, SEAT_1, SMALL);
+    let second = s.sweep(2, SEAT_1, SMALL);
+    let token = s.send_sweep(&first, SEAT_KEY, 0);
+    s.complete(&first, 1, &token, SWEEP_FEE);
+    s.top_up(3, &second, SEAT_1, CAP - SWEEP_FEE * 3);
+    let mut within = s.clone();
+    within.top_up(4, &second, SEAT_1, SWEEP_FEE * 3);
+    taken(
+        &within.records,
+        "the rest of the sweep's cap, as the line checker counts it",
+    )
+    .await;
+    let mut beyond = s.clone();
+    beyond.top_up(4, &second, SEAT_1, SWEEP_FEE * 3 + 1);
+    refused_with(&beyond.records, TOP_UP_TERMS).await;
 }

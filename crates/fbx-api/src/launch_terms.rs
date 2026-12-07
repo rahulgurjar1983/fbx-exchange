@@ -265,6 +265,22 @@ mod tests {
                     "{what} is refused for its pilot rules, not another reason: {refused}"
                 ),
             }
+            let record = fbx_journal::Record::parse_line(&launch.to_string())
+                .expect("the launch line parses again");
+            let fbx_journal::Body::Launch {
+                custody: Some(custody),
+                ..
+            } = &record.body
+            else {
+                panic!("{what} launches with terms")
+            };
+            let refused = fbx_server::pilot_launch_refusal(custody).expect_err(&format!(
+                "the writer launches {what} while the oracle checks the mainnet vectors at stage {stage}"
+            ));
+            assert!(
+                refused.to_string().contains(fbx_server::PILOT_LAUNCH_LATER),
+                "{what} is refused by the writer for its pilot rules: {refused}"
+            );
         }
     }
 }

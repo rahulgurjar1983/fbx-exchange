@@ -371,6 +371,8 @@ jobs:
           python3 -I check/page_logo.py
           python3 -I check/page_logo_selftest.py
           python3 -I check/front_fingerprint_selftest.py
+          python3 -I check/openapi_check.py
+          python3 -I check/openapi_check_selftest.py
           python3 -I check/page_e2e/waits_selftest.py
           python3 -I check/page_e2e/clients_selftest.py
           python3 -I check/try_page_selftest.py
