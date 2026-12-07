@@ -2547,6 +2547,15 @@ def rendered_trading(run, page, c, scheme):
     c.measure(page, scheme, "restarting (503 resuming)", ("#connection",))
     balance.off()
     expect(page.locator("#connection")).to_have_text("")
+    restored = Switch(page, "**/v1/status")
+    answer_restored = lambda route: route.fulfill(status=503, headers={"Retry-After": "1", "Cache-Control": "no-store"},
+                                                  json={"code": "recovering", "state": "recovering", "message": "restored", "outcome": "not_applied"})
+    balance.act = answer_restored
+    restored.act = answer_restored
+    expect(page.locator("#connection")).to_contain_text("the exchange is being restored; trading and transfers are closed for now")
+    restored.off()
+    balance.off()
+    expect(page.locator("#connection")).to_have_text("")
     page.get_by_label("Price").fill("")
     page.get_by_label("Size").fill("")
     settled(page)
