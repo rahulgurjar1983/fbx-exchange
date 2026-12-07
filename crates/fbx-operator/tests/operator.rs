@@ -576,7 +576,10 @@ fn an_agent_answer_longer_than_any_signature_is_refused_without_reading_it() {
         .expect_err("a frame no signature needs");
     assert!(error.to_string().contains("too long"), "{error}");
     assert_eq!(
-        server.join().expect("the fake agent").expect("the tool closed the socket"),
+        server
+            .join()
+            .expect("the fake agent")
+            .expect("the tool closed the socket"),
         0,
         "the tool refused on the length alone, with the answer unread and the agent still connected, and sent nothing more"
     );
