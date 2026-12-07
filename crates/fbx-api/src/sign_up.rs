@@ -368,32 +368,41 @@ impl State {
     }
 }
 
-fn hourly<K: std::hash::Hash + Eq + Clone>(limit: u32, clock: &MonoClock) -> Keyed<K> {
-    governor::RateLimiter::hashmap_with_clock(
-        quota(limit, limit, fbx_budget::OPEN_WINDOW),
-        clock.clone(),
-    )
+fn bucket<K: std::hash::Hash + Eq + Clone>(
+    limit: u32,
+    window: Duration,
+    clock: &MonoClock,
+) -> Keyed<K> {
+    governor::RateLimiter::hashmap_with_clock(quota(limit, limit, window), clock.clone())
 }
 
-/// The limits on feedback messages: per signed-in identity and per network, in `OPEN_WINDOW`.
-pub(crate) struct FeedbackLimits {
+fn hourly<K: std::hash::Hash + Eq + Clone>(limit: u32, clock: &MonoClock) -> Keyed<K> {
+    bucket(limit, fbx_budget::OPEN_WINDOW, clock)
+}
+
+/// The limits on the public endpoints abuse reaches: feedback per signed-in identity and per network in `OPEN_WINDOW`, and faucet claims per network in `FAUCET_WINDOW`.
+pub(crate) struct EndpointLimits {
     units: Keyed<IpAddr>,
     wides: Keyed<IpAddr>,
     identities: Keyed<String>,
+    faucet_units: Keyed<IpAddr>,
+    faucet_wides: Keyed<IpAddr>,
 }
 
-impl std::fmt::Debug for FeedbackLimits {
+impl std::fmt::Debug for EndpointLimits {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("FeedbackLimits").finish_non_exhaustive()
+        f.debug_struct("EndpointLimits").finish_non_exhaustive()
     }
 }
 
-impl FeedbackLimits {
+impl EndpointLimits {
     pub(crate) fn new(clock: &MonoClock) -> Self {
         Self {
             units: hourly(fbx_budget::FEEDBACK_PER_UNIT, clock),
             wides: hourly(fbx_budget::FEEDBACK_PER_WIDE, clock),
             identities: hourly(fbx_budget::FEEDBACK_PER_IDENTITY, clock),
+            faucet_units: bucket(fbx_budget::FAUCET_PER_UNIT, fbx_budget::FAUCET_WINDOW, clock),
+            faucet_wides: bucket(fbx_budget::FAUCET_PER_WIDE, fbx_budget::FAUCET_WINDOW, clock),
         }
     }
 
@@ -401,5 +410,12 @@ impl FeedbackLimits {
         admitted(&self.units, &address_unit(client))
             && wide_unit(client).is_none_or(|wide| admitted(&self.wides, &wide))
             && identity.is_none_or(|id| admitted(&self.identities, &id.to_owned()))
+    }
+}
+
+impl EndpointLimits {
+    pub(crate) fn take_faucet(&self, client: IpAddr) -> bool {
+        admitted(&self.faucet_units, &address_unit(client))
+            && wide_unit(client).is_none_or(|wide| admitted(&self.faucet_wides, &wide))
     }
 }

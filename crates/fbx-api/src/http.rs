@@ -1213,7 +1213,7 @@ struct AppState {
     config: AppConfig,
     kratos: reqwest::Client,
     opening: Mutex<std::collections::HashSet<String>>,
-    feedback: crate::sign_up::FeedbackLimits,
+    feedback: crate::sign_up::EndpointLimits,
 }
 
 struct Opening {
@@ -2066,7 +2066,7 @@ impl App {
                     .build()
                     .expect("an HTTP client for Kratos"),
                 opening: Mutex::new(std::collections::HashSet::new()),
-                feedback: crate::sign_up::FeedbackLimits::new(&key_clock),
+                feedback: crate::sign_up::EndpointLimits::new(&key_clock),
             }),
         };
         app.resume_provisioning()
@@ -7018,6 +7018,17 @@ async fn faucet(
     if let Err(e) = st.gate() {
         return st.error(e);
     }
+    let client = match st.client(&headers, canonical(peer.ip())) {
+        Ok(client) => client,
+        Err(e) => return st.error(e),
+    };
+    if !st.feedback.take_faucet(client) {
+        return st.error(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "faucet_rate",
+            "too many faucet claims from your network; try again tomorrow",
+        ));
+    }
     let day = st.config.daily.faucet_claims;
     match st
         .bounded(STORE, st.keys.take_daily(Count::Faucet, day))
@@ -7143,18 +7154,21 @@ async fn feedback(
         );
     }
     let day = st.config.daily.feedback;
-    match st
-        .bounded(STORE, st.keys.take_daily(Count::Feedback, day))
-        .await
-    {
-        Ok(true) => (),
-        Ok(false) => {
-            return held_back(
-                "feedback_paused",
-                "feedback is paused for today; try again tomorrow",
-            );
+    let counted = identity.is_none();
+    if counted {
+        match st
+            .bounded(STORE, st.keys.take_daily(Count::Feedback, day))
+            .await
+        {
+            Ok(true) => (),
+            Ok(false) => {
+                return held_back(
+                    "feedback_paused",
+                    "feedback is paused for today; try again tomorrow",
+                );
+            }
+            Err(e) => return st.error(e),
         }
-        Err(e) => return st.error(e),
     }
     let agent = crate::support::clean_agent(
         headers
@@ -7176,7 +7190,9 @@ async fn feedback(
     match stored {
         Ok(_) => Json(json!({"received": true})).into_response(),
         Err(e) => {
-            give_back_later(&st, Count::Feedback);
+            if counted {
+                give_back_later(&st, Count::Feedback);
+            }
             st.error(e)
         }
     }

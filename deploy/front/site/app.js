@@ -822,7 +822,7 @@
       el("aside", { role: "note", "aria-label": "Before you sign up" },
         el("p", { class: "line" }, TEST_MONEY_LINE, el("a", { class: "touch", href: TERMS_PATH, text: TERMS_LINK })),
         el("p", { text: "Your sign-in details are kept apart from the trading records and cannot be rebuilt from them." }),
-        el("p", { text: "If you lose your password, the operator sets a new one and tells you by phone, and you keep your account; once signed in, you can change your password on this page." }),
+        el("p", { text: "If you lose your password, this account cannot be recovered yet; use Send feedback on the sign-in page to tell us. Once signed in, you can change your password on this page." }),
         el("p", { text: "If you lose your authenticator after your account opens, you can only get a new account." }),
         el("p", { text: MODE === "certification" ? "If you ask for a fresh account instead, the old account and its faucet balance are lost." : "If you ask for a fresh account instead, the old account and its balances are lost." }),
         el("p", { text: "A session lasts 24 hours; then you sign in again." })),

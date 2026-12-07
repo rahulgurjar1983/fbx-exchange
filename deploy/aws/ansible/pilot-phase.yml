@@ -156,6 +156,12 @@
       production: ""
   notify: Restart the stack
 
+- name: invites_enforced is exactly true or false, so a typo can never open registration
+  ansible.builtin.assert:
+    that: (invites_enforced | default(true)) in [true, false, 'true', 'false']
+    fail_msg: "invites_enforced must be true or false, not {{ invites_enforced | default(true) | to_json }}"
+    quiet: true
+
 - name: The stack's settings
   ansible.builtin.copy:
     dest: /opt/fbx/host.env
@@ -171,7 +177,7 @@
       FBX_UID={{ fbx_user.uid }}
       FBX_GID={{ fbx_user.group }}
       FBX_SEAL_INTERVAL_MS={{ seal_interval_ms | default(500) }}
-      FBX_OPEN_REGISTRATION={{ 'false' if (invites_enforced | default(true) | bool) else 'true' }}
+      FBX_OPEN_REGISTRATION={{ 'true' if (invites_enforced | default(true)) in [false, 'false'] else 'false' }}
       FBX_EXCHANGE_IMAGE={{ images['fbx-exchange'] }}
       FBX_MINIO_IMAGE={{ images['fbx-minio'] }}
       FBX_CHRONY_IMAGE={{ images['fbx-chrony'] }}

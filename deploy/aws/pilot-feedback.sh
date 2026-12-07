@@ -2,10 +2,11 @@
 set -euo pipefail
 shopt -s inherit_errexit
 umask 077
-usage="usage: pilot-feedback.sh [all]"
+usage="usage: pilot-feedback.sh [all]. A run marks the new feedback as listed before it prints it, so if a run is cut short, run it again with all to read everything."
 case "$#:${1-}" in
   0:) flag=() ;;
   1:all) flag=(--all) ;;
+  1:-h | 1:--help) echo "$usage"; exit 0 ;;
   *) echo "$usage" >&2; exit 1 ;;
 esac
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -23,7 +24,7 @@ while IFS= read -r line; do
     [[ "$identity" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || { echo "FAIL: the exchange gave an identity that is not a UUID" >&2; exit 1; }
     answer="$(admin GET "/admin/identities/$identity")"
     if [ "$(head -1 <<<"$answer")" = 200 ]; then
-      email="$(tail -n +2 <<<"$answer" | python3 -I -c 'import json, sys; print((json.load(sys.stdin).get("traits") or {}).get("email", ""))')"
+      email="$(tail -n +2 <<<"$answer" | python3 -I -c 'import json, sys; import re; print(re.sub(r"[\x00-\x1f\x7f-\x9f]", "", str((json.load(sys.stdin).get("traits") or {}).get("email", ""))))')"
     fi
   fi
   python3 -I -c '

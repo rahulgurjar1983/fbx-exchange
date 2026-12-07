@@ -10,6 +10,7 @@ for tool in ansible-playbook aws cat date git mktemp ssh tee terraform wc; do co
 commit="${1:?usage: deploy/aws/pilot-play.sh <commit> [invites_enforced|totp_enabled|seal_interval_ms|session_lifespan=<value>]... [[overlay=custody] custody_leaf_keys=<hex>[,<hex>]... operator_leaf_keys=<hex>[,<hex>]...]}"
 shift
 breaks=()
+invites_off=false
 custody_keys=""
 operator_keys=""
 playbook=pilot-site.yml
@@ -33,7 +34,8 @@ for setting in "$@"; do
       playbook=pilot-custody-overlay.yml
       continue
       ;;
-    invites_enforced=true | invites_enforced=false | totp_enabled=true | totp_enabled=false) ;;
+    invites_enforced=false) invites_off=true ;;
+    invites_enforced=true | totp_enabled=true | totp_enabled=false) ;;
     seal_interval_ms=[1-9]*) [[ "$setting" =~ ^seal_interval_ms=[1-9][0-9]*$ ]] || { echo "seal_interval_ms takes a whole number" >&2; exit 1; } ;;
     session_lifespan=[1-9]*) [[ "$setting" =~ ^session_lifespan=[1-9][0-9]*[mh]$ ]] || { echo "session_lifespan takes minutes or hours, as 2m or 24h" >&2; exit 1; } ;;
     *) echo "pilot-play.sh takes only invites_enforced, totp_enabled, seal_interval_ms, session_lifespan, overlay=custody, custody_leaf_keys and operator_leaf_keys after the commit, not $setting" >&2; exit 1 ;;
@@ -42,6 +44,7 @@ for setting in "$@"; do
 done
 if [ -n "$custody_keys$operator_keys" ]; then
   [ -n "$custody_keys" ] && [ -n "$operator_keys" ] || { echo "custody_leaf_keys and operator_leaf_keys come together: the custody overlay needs both listeners' lists" >&2; exit 1; }
+  [ "$invites_off" = false ] || { echo "custody_leaf_keys refuses invites_enforced=false: there is no decision yet to allow open sign-up on an instance with custody" >&2; exit 1; }
 fi
 if [ "$playbook" != pilot-site.yml ] && [ -z "$custody_keys" ]; then echo "overlay=custody needs custody_leaf_keys and operator_leaf_keys" >&2; exit 1; fi
 root="$(cd "$(dirname "$0")/../.." && pwd)"
