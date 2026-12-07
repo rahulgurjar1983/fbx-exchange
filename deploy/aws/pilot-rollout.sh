@@ -34,7 +34,7 @@ has() { grep -qF "\"step\":\"$1\",\"event\":\"$2\"" "$record"; }
 field() { grep -F "\"step\":\"$1\",\"event\":\"$2\"" "$record" | tail -1 | sed -nE "s/.*\"$3\":\"?([^\",}]*)\"?.*/\1/p"; }
 tf() { bash "$here/pilot-tf.sh" "$@"; }
 on_host() {
-  ssh -o UserKnownHostsFile="$config/pilot-exchange-known_hosts" -o StrictHostKeyChecking=yes -o BatchMode=yes \
+  ssh -o UserKnownHostsFile="$config/pilot-exchange-known_hosts" -o StrictHostKeyChecking=yes -o BatchMode=yes -o IdentitiesOnly=yes \
     -i "$config/try-host-ssh" "admin@$(tf output -raw exchange_public_ip)" "$@"
 }
 as_default() {
