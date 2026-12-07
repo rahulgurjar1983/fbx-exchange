@@ -17631,10 +17631,24 @@ async fn every_test_journal_write_keeps_its_rule() -> Vec<&'static str> {
     ran
 }
 
+async fn startup_audit_done(s: &Server, clock: &Arc<ManualClock>) {
+    let (report, mut lines) = walk_lines();
+    let walk = tokio::spawn(s.app.archive_walk(
+        s.parts.journal_url.clone(),
+        s.parts.store.clone(),
+        Arc::clone(clock),
+        report,
+    ));
+    assert!(ticking(clock, next_walk(&mut lines)).await > 0);
+    walk.abort();
+}
+
 async fn every_mainnet_write_keeps_its_rule() -> Vec<&'static str> {
     let p = parts().await;
-    let (writer, records) = pilot_writer(&p, 28).await;
+    let (mut writer, records) = pilot_writer(&p, 28).await;
+    archive_all(&mut writer).await;
     let (s, clock) = pilot_server(p, writer).await;
+    startup_audit_done(&s, &clock).await;
     let token = lease_for(&s, MATRIX_HOLDER).await;
     let mut ran = Vec::new();
     for &(listener, _, path, _, record, repeat) in &internal_calls::CALLS {
@@ -20246,8 +20260,10 @@ fn operator_records_taken(pin: &fbx_operator::Pin) -> Vec<fbx_operator::Request>
 #[tokio::test]
 async fn every_signed_pilot_record_the_tool_builds_is_taken_on_its_operator_route() {
     let p = parts().await;
-    let (writer, records) = pilot_writer(&p, pilot_records().len()).await;
+    let (mut writer, records) = pilot_writer(&p, pilot_records().len()).await;
+    archive_all(&mut writer).await;
     let (s, clock) = pilot_server(p, writer).await;
+    startup_audit_done(&s, &clock).await;
     let (status, identity) = ticking(&clock, operator_identity(&s)).await;
     assert_eq!(status, 200, "{identity}");
     let pin = fbx_operator::Pin::parse(&identity.to_string()).expect("the identity is a pin");

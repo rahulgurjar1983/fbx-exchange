@@ -17377,6 +17377,8 @@ async fn operator_records_the_tool_signs_are_taken_by_the_writer_and_a_replay_re
         &[1],
     )
     .expect_err("the journal's grammar takes no resume with one key");
+    writer.archive().await.expect("the records are archived");
+    recovery_genesis_audit(&w, &mut writer).await;
     writer
         .pilot_inventory(
             tool_event(
