@@ -410,9 +410,17 @@ def drill(m):
         need(loaded.returncode == 0, f"the mainnet journal did not load: {loaded.stderr[-800:]}")
         probe_rc, probe_out = d.exchange_sh(WRITE_PROBE)
         verify_writable(probe_rc, probe_out)
-        return {"journal_records": LINES, "bucket": BUCKET, "records_user": records, "backup_user": backup, "write_probe": probe_out.strip()[-120:]}
+        d.start(first=True)
+        d.until(200)
+        d.stop()
+        archived = d.psql("SELECT count(*) FROM segment").stdout.strip()
+        need(archived.isdigit() and int(archived) > 0, f"the drill's exchange archived no segment before the backup: {archived!r}")
+        return {"journal_records": LINES, "segments_before_the_backup": int(archived), "bucket": BUCKET, "records_user": records, "backup_user": backup, "write_probe": probe_out.strip()[-120:]}
 
     def backup():
+        head = d.psql("SELECT max(seq) FROM journal").stdout.strip()
+        need(head.isdigit(), f"the drill's journal has no head before the backup: {head!r}")
+        ctx["backup_head"] = int(head)
         r = m.run([str(m.DEPLOY / "database-backup.sh"), "full"], env={**d.stack_env, "FBX_POSTGRES_CONTAINER": f"{d.primary}-postgres-1"}, check=False, timeout=3600)
         (d.work / "evidence" / "backup-full.txt").write_text(r.stdout + r.stderr)
         verify_backed_up(r.returncode, r.stdout + r.stderr)
@@ -421,19 +429,20 @@ def drill(m):
         found = re.search(r"^sealed s3://\S+?/(secrets/\S+\.tar\.age) ", sealed.stdout, re.M)
         need(found, f"the drill's secrets were not sealed: {sealed.stdout[-300:]}")
         ctx["seal"] = found.group(1)
-        return {"backup": (r.stdout + r.stderr).strip()[-200:], "seal": sealed.stdout.strip(), "backup_head": LINES}
+        return {"backup": (r.stdout + r.stderr).strip()[-200:], "seal": sealed.stdout.strip(), "backup_head": ctx["backup_head"]}
 
     def ran():
-        d.start(first=True)
+        d.start()
         d.until(200)
+        time.sleep(30)
         status, body = d.custody("/internal/v1/withdrawals?rail=BTC/bitcoin")
         need(status == 200, f"the custody listener did not serve the drill's exchange before the disaster: {status} {body}")
         d.stop()
         head = d.psql("SELECT max(seq) FROM journal").stdout.strip()
         segments = d.psql("SELECT max(last) FROM segment").stdout.strip()
         journal_head = int(head) if head.isdigit() else None
-        verify_archive_ahead_of_backup(LINES, journal_head)
-        return {"journal_head": journal_head, "last_archived": segments}
+        verify_archive_ahead_of_backup(ctx["backup_head"], journal_head)
+        return {"backup_head": ctx["backup_head"], "journal_head": journal_head, "last_archived": segments}
 
     def disaster():
         ctx["disaster_at"] = m.now()
