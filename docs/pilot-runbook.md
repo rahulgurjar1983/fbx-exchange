@@ -879,21 +879,44 @@ bash deploy/aws/pilot-tf.sh output -raw exchange_instance_id
 Expected: `show` marks `aws_instance.exchange` as replaced (`-/+`); **stop** if it names a bucket,
 a role or the Elastic IP for destruction. `apply` ends `Apply complete!` and the last command
 prints an instance id that is not `$OLD_INSTANCE`. The old instance stays fenced until this apply
-replaces it. Then run the play with the stack and its backup timers left stopped and disabled:
+replaces it. Then run the plays the old host was deployed with, with the stack and its backup
+timers left stopped and disabled. `PHASE` is the phase the old host ran: `production` for the
+real-money exchange, `certification` for the test one.
 
 ```bash
-FBX_PILOT_DOMAIN=pilot.fbatchex.com FBX_PILOT_PHASE=certification deploy/aws/pilot-play.sh <deployed commit> stack_running=false
+PHASE=production
+FBX_PILOT_DOMAIN=pilot.fbatchex.com FBX_PILOT_PHASE=$PHASE deploy/aws/pilot-play.sh <deployed commit> stack_running=false
 ```
 
-The play writes the stack files, the recovery scripts these steps run and a fresh
+A journal with rails (every real-money journal) is restored with its operator and custody
+listeners, because the recovery pause in R9 is made through the operator listener: without it the
+restored exchange refuses to start. Run the custody overlay too, with the same two leaf-key lists
+the old host had. Each digest is the SHA-256 of a client certificate's public key, so recompute
+the lists from the certificates. Use the custody service's client certificate (on the custody
+host) and each operator's `op.pem` (on their machines). For certification,
+`deploy/pilot-cert/evidence/cert-artifacts.json` keeps both lists.
+
+```bash
+spki() { openssl x509 -in "$1" -pubkey -noout | openssl pkey -pubin -outform DER | sha256sum | cut -d' ' -f1; }
+CUSTODY_KEYS="$(spki custody-client.pem)"
+OPERATOR_KEYS="$(spki op1.pem),$(spki op2.pem)"
+FBX_PILOT_DOMAIN=pilot.fbatchex.com FBX_PILOT_PHASE=$PHASE deploy/aws/pilot-play.sh <deployed commit> stack_running=false overlay=custody custody_leaf_keys="$CUSTODY_KEYS" operator_leaf_keys="$OPERATOR_KEYS"
+```
+
+The plays write the stack files, the recovery scripts these steps run and a fresh
 secrets directory. On the new host, move that directory aside and check:
 
 ```bash
 sudo mv /opt/fbx/state/secrets /opt/fbx/state/secrets.fresh
 systemctl is-enabled fbx-pilot; sudo docker volume ls -q --filter name=fbx_postgres
+grep -c compose.pilot-custody.yaml /etc/systemd/system/fbx-pilot.service.d/custody-listeners.conf
+grep -E '^FBX_(CUSTODY|OPERATOR)_LEAF_KEYS=' /opt/fbx/custody.env
 ```
 
-Expected: `disabled`, and no `fbx_postgres`. **Stop if the unit is enabled or the volume exists.**
+Expected: `disabled`, no `fbx_postgres`, and (with the overlay) `2` and the two lists you passed.
+**Stop if the unit is enabled, the volume exists, or a journal with rails has no overlay.**
+R4 to R8 run the restore steps through `FBX_COMPOSE` without the custody file: they open no
+listener. R9 starts the unit, whose drop-in carries the overlay.
 
 **R3 (operator, then new host). Unseal the host secrets.** The operator names the old host's
 newest seal (first command, with `$OLD_HOST` from R1); on the new host, with the owner's age identity file brought by the
@@ -922,7 +945,10 @@ sudo -E /opt/fbx/deploy/recovery/restore-database.sh newest
 ```
 
 Expected: pgBackRest's `restore command end: completed successfully` and `restored into
-fbx_postgres in <n> s`. For a point in time instead of the newest WAL, pass
+fbx_postgres in <n> s`. Before pgBackRest changes anything, the script writes the recovery marker
+`recovery-pending` into the `exchange-data` volume (`fbx-exchange restore mark`, which prints
+`{"marked":"/var/lib/fbx/recovery-pending"}`); if it cannot, it stops with nothing restored. From
+here on, the restored exchange will not open until R9's pauses. For a point in time instead of the newest WAL, pass
 `'YYYY-MM-DD HH:MM:SS+00'`; if the repository was tampered with, add the repository time from
 before the tampering as the second argument (`--repo-target-time`). **Stop on any error.**
 
@@ -1024,16 +1050,32 @@ result.** The witness repeats the following proofs.
 
 **Stop on any difference.**
 
-**R9 (new host). Start the stack, pause every rail, then check readiness.** Keep custody
-stopped. The restored exchange refuses to serve until every rail of its journal is paused (plan
-1zp section 17): `restore check` in R6 marked its data volume, so after the start it answers every
-public request 503 `recovering`, while its operator listener answers. Pause each rail with ONE
-operator key through the Session Manager forward (the pin is the one kept under "Operator keys
-and signed records", step 4). Disable deposit credit and withdrawal sending at the custody
-service and hold all manual sends. Keep public trading closed until R11. From the start command,
-allow 2,400 seconds in total to start the stack, pause the rails, and get HTTP 200 from markets in
-the recovered generation and HTTP 401 from anonymous who-am-I. The generation is the first field
-of `H_archive`.
+**R9 (new host). Keep custody stopped, start the stack, pause every rail, then check
+readiness.** First, on the custody host, stop the custody service and keep it from starting:
+
+```bash
+sudo systemctl disable --now fbx-custody
+systemctl is-active fbx-custody; systemctl is-enabled fbx-custody
+```
+
+Expected: `inactive` and `disabled`. **Stop if either differs.** Hold all manual sends. Custody
+starts again only in R13.
+
+The restored exchange refuses to serve until every rail of its journal is paused (plan 1zp
+sections 17 and 18). R4 and R6 marked its data volume, so after the start every listener answers
+503 `recovering`, the custody listener included: `credit`, `authorize`, `broadcast`, `sent`,
+`withdrawals` and every other custody call. Only `GET /v1/live`, the operator listener's
+`identity` and the one-key `rail_paused` answer. Pause each rail with ONE operator key through
+the Session Manager forward (the pin is the one kept under "Operator keys and signed records",
+step 4). Keep public trading closed until R11. From the start command, allow 2,400 seconds in
+total to start the stack, pause the rails, and get HTTP 200 from markets in the recovered
+generation and HTTP 401 from anonymous who-am-I. The generation is the first field of
+`H_archive`.
+
+Health while it waits: `GET /v1/live` answers 200 `{"state":"recovering"}` on every listener
+(the process is alive: a monitor must not restart it), and `GET /v1/status` answers 503
+`recovering` with `Retry-After` (it is not ready). The rollout's readiness check (W8, `/v1/markets`
+200) fails until the last pause. Never run a rollout on a restored host before R9 ends.
 
 On the new host, in the shell that will also run the readiness loop below:
 
@@ -1186,7 +1228,8 @@ fbx-operator submit resume-btc.json --pin journal.pin --server https://localhost
 ```
 
 Expected: `journaled: {"first":true,...}`; the rail's `/v1/markets` state changes from `paused`.
-Then release the corresponding custody holds. **The exchange itself refuses** a resume until
+Then start custody again on the custody host (`sudo systemctl enable --now fbx-custody`, then
+`systemctl is-active fbx-custody` prints `active`) and release the corresponding custody holds. **The exchange itself refuses** a resume until
 this process has seen its startup audit complete cleanly (plan 1zp section 13): `submit` exits 1
 printing `409` and `the rail stays paused until this exchange finishes checking the archive from
 the beginning`, and a standing archive breach marker gives `the rail stays paused because the
@@ -1200,6 +1243,14 @@ acceptance after R12, and for the breach marker's refusal and removal.
 unit disabled (`systemctl disable --now fbx-pilot`), and the fence policy in place until the
 host is terminated.
 
+
+**A `restore` subcommand run against a live exchange's volume.** Every `fbx-exchange restore`
+step (`mark`, `check`, `catch-up`, `verify`, `audit`, `suspend-keys`) writes `recovery-pending`
+into `FBX_DATA_DIR` before it reads anything, and needs `FBX_DATA_DIR` to be set. Run against
+the volume of an exchange that is serving, it changes nothing now, but the next start of a
+journal with rails waits for a one-key pause of every rail (R9) before any listener serves.
+Rails paused that way stay paused until a two-key resume (R13). Run restore steps only in a
+recovery.
 
 ### What can be lost
 
@@ -1267,3 +1318,6 @@ AWS bucket policy separately requires create-only writes and denies deletes.
   that already held one.
 - The operator listener (`FBX_OPERATOR_LISTEN`, the custody overlay): a restored exchange on a
   journal with rails refuses to start without it, because the recovery pause is made through it.
+- `FBX_DATA_DIR`: a pilot-rules journal (mainnet or rehearsal) refuses to start without it, and
+  every `restore` step refuses without it; only a certification journal's start falls back to the
+  master key's directory (plan 1zp section 18).

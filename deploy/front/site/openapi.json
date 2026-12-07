@@ -37,7 +37,7 @@
       "get": {
         "operationId": "getStatus",
         "summary": "Is this process serving?",
-        "description": "200 only while this process holds the exchange's writer lease and serves. Otherwise the 503 a trading request would get now, with its `state` (`resuming`, `paused`, `stopped` or `standby`). Poll this while you wait out a `Retry-After`.",
+        "description": "200 only while this process holds the exchange's writer lease and serves. Otherwise the 503 a trading request would get now, with its `state` (`resuming`, `paused`, `stopped`, `standby` or `recovering`). A restored exchange answers 503 `recovering` until every rail of its journal is paused. Poll this while you wait out a `Retry-After`.",
         "tags": [
           "Health"
         ],
@@ -64,7 +64,7 @@
       "get": {
         "operationId": "getLive",
         "summary": "Does this process answer?",
-        "description": "200 with the process's `state` in every state: it says only that the process answers. A process that holds no lease answers 503 to everything else.",
+        "description": "200 with the process's `state` in every state, `recovering` included: it says only that the process answers. A process that holds no lease answers 503 to everything else.",
         "tags": [
           "Health"
         ],

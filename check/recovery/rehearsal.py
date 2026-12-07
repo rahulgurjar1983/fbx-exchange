@@ -323,6 +323,9 @@ def phase_up():
     record("rig.build", t, 0)
     t = start()
     compose(PRIMARY, env, "build", "--quiet", timeout=5400)
+    snapshot = re.search(r'^x-debian-snapshot: &debian-snapshot "(\w+)"$', (DEPLOY / "compose.yaml").read_text(), re.M).group(1)
+    run(["docker", "build", "--quiet", "-f", str(HERE / "exchange.Dockerfile"), "--build-context", f"snapshot={DEPLOY / 'snapshot'}",
+         "--build-arg", f"DEBIAN_SNAPSHOT={snapshot}", "-t", f"fbx-exchange-held:{TAG}", str(ROOT)], env=env, timeout=5400)
     run(["docker", "run", "--rm", "-v", f"{RIG / 'owner'}:/o", "--entrypoint", "sh", f"fbx-postgres:{TAG}", "-c",
          f"age-keygen -o /o/identity 2>/dev/null && age-keygen -y /o/identity > /o/recipients && chown {os.getuid()}:{os.getgid()} /o/identity /o/recipients"])
     record("rig.images", t, 0, postgres=run(["docker", "run", "--rm", "--entrypoint", "sh", f"fbx-postgres:{TAG}", "-c",
@@ -1104,7 +1107,7 @@ def phase_restore():
         rails.verify_marker(rc, True)
         return {"marker": rails.MARKER_FILE}
 
-    restore_steps([("R1.fence", r1), ("R2.new_stack", r3), ("R3.unseal", r4), ("R4.restore_database", r5),
+    restore_steps([("R1.fence", r1), ("R2.new_stack", r3), ("R3.unseal", r4), ("R4.restore_database", r5), ("R4.recovery_marked", marked),
                    ("R5.postgres", r6), ("R5.data_volume_writable", volume), ("R6.catch_up", r7), ("R6.recovery_marked", marked)])
     if CORRUPT_PREFIX:
         restore_steps([("plant.archive_prefix", lambda: plant_archive_prefix(env, state))])
@@ -1494,7 +1497,11 @@ def phase_measure():
     rto = state["first_new"]["at"] - state["disaster_at"] if state.get("first_new") else None
     archive_bytes = sum(p.stat().st_size for p in (RIG / "evidence" / "archive").rglob("*") if p.is_file()) if (RIG / "evidence" / "archive").exists() else None
     last = state.get("last_acked")
+    drill = state.get("rails_rto") or {}
+    pause = drill.get("pause_seconds")
     record("measure", start(), 0, rto_seconds=rto and round(rto, 1), acked_before_disaster=state.get("acked_count"),
+           rails_drill_rto_seconds=drill.get("rto_seconds"), rails_pause_seconds=pause,
+           rto_with_the_pause_seconds=round(rto + pause, 1) if rto is not None and pause is not None else None,
            last_acked=last and f"{last['gen']}:{last['seq']}", restored_head=state.get("restored_head"), h_archive=state.get("h_archive"),
            step_seconds={k_: v["seconds"] for k_, v in by.items() if k_.startswith("R")}, archive_bytes=archive_bytes,
            grown_to=state.get("grown_to"),
@@ -1530,15 +1537,20 @@ def phase_clean():
         subprocess.run(["docker", "compose", "-p", project, *files(), "down", "-v", "--remove-orphans"], env=env, capture_output=True, timeout=600)
     subprocess.run(["docker", "compose", "-p", S3, "-f", str(DEPLOY / "compose.yaml"), "-f", str(HERE / "s3.compose.yaml"), "down", "-v"],
                    env=env, capture_output=True, timeout=600)
-    drill = f"{TAG}m"
-    held = subprocess.run(["docker", "ps", "-aq", "--filter", f"label=com.docker.compose.project={drill}"], capture_output=True, text=True).stdout.split()
-    if held:
-        subprocess.run(["docker", "rm", "-f", *held], capture_output=True, timeout=600)
-    volumes = subprocess.run(["docker", "volume", "ls", "-q", "--filter", f"label=com.docker.compose.project={drill}"], capture_output=True, text=True).stdout.split()
-    if volumes:
-        subprocess.run(["docker", "volume", "rm", *volumes], capture_output=True, timeout=600)
-    subprocess.run(["docker", "network", "rm", NETWORK, BACKUP_NETWORK, f"{drill}_default"], capture_output=True)
+    for drill in (f"{TAG}m", f"{TAG}n"):
+        label = f"label=com.docker.compose.project={drill}"
+        held = subprocess.run(["docker", "ps", "-aq", "--filter", label], capture_output=True, text=True).stdout.split()
+        if held:
+            subprocess.run(["docker", "rm", "-f", *held], capture_output=True, timeout=600)
+        volumes = subprocess.run(["docker", "volume", "ls", "-q", "--filter", label], capture_output=True, text=True).stdout.split()
+        if volumes:
+            subprocess.run(["docker", "volume", "rm", *volumes], capture_output=True, timeout=600)
+        networks = subprocess.run(["docker", "network", "ls", "-q", "--filter", label], capture_output=True, text=True).stdout.split()
+        if networks:
+            subprocess.run(["docker", "network", "rm", *networks], capture_output=True, timeout=600)
+    subprocess.run(["docker", "network", "rm", NETWORK, BACKUP_NETWORK], capture_output=True)
     subprocess.run(["docker", "volume", "rm", OLD_DISK], capture_output=True)
+    subprocess.run(["docker", "image", "rm", f"fbx-exchange-held:{TAG}"], capture_output=True)
 
 
 def main():

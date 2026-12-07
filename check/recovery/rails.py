@@ -26,6 +26,17 @@ BREACH_FILE = "archive-breach"
 REMOVE_BREACH = "rm -- /var/lib/fbx/archive-breach && sync -f /var/lib/fbx"
 WRITE_PROBE = "touch /var/lib/fbx/probe && rm -- /var/lib/fbx/probe"
 NOTE_WALK = "public.fbx_note_walk(bigint, bigint, bytea, bigint, bytea, text)"
+BUCKET = "fbx-rails-journal"
+HOSTS = {"rails-primary": ("fbx-exchange-rails-p", "fbx-backup-rails-p"), "rails-restored": ("fbx-exchange-rails-r", "fbx-backup-rails-r")}
+ORDER = [("rails.stack", "rails.writable"), ("rails.backup", "rails.backed_up"), ("rails.ran_past_the_backup", "rails.ahead"),
+         ("rails.disaster", "rails.lost"), ("rails.R1_fence", "R1"), ("rails.R3_unseal", "R4"), ("rails.R4_restore_database", "R5"),
+         ("rails.R4_recovery_marked", "rails.marker_present"), ("rails.R5_postgres", "R6"), ("rails.R6_catch_up", "rails.catch_up"),
+         ("rails.R7_verify", "R2"), ("rails.R8_suspend_keys", "R7b"), ("rails.R9_serve_refused_while_rails_run", "rails.live"),
+         ("rails.custody_refused_while_recovering", "rails.custody_refused"), ("rails.pause_by_tool_then_serve", "rails.open"),
+         ("rails.custody_served_after_the_pauses", "rails.custody_served"), ("rails.early_resume_refused", "rails.early"),
+         ("rails.R12_full_walk", "R12"), ("rails.two_key_resume_accepted", "rails.accepted"),
+         ("rails.breach_marker_written_database_write_fails", "rails.unrecorded"), ("rails.marker_honoured_after_clean_audit", "rails.marked"),
+         ("rails.removal_then_resume_accepted", "rails.accepted")]
 
 
 class Refused(Exception):
@@ -83,6 +94,38 @@ def verify_writable(rc, out):
     need(rc == 0, f"the exchange user cannot create and remove a file in its data volume: {rc} {out[-300:]}")
 
 
+def verify_live_recovering(status, body):
+    need(status == 200 and isinstance(body, dict) and body.get("state") == "recovering",
+         f"GET /v1/live did not say the process answers and is recovering: {status} {body}")
+
+
+def verify_custody_refused(status, body):
+    need(status == 503 and isinstance(body, dict) and body.get("code") == "recovering" and body.get("outcome") == "not_applied",
+         f"the custody listener served a money call while a rail ran: {status} {body}")
+
+
+def verify_custody_served(status, body):
+    need(status == 200, f"the custody listener did not serve after every rail was paused: {status} {body}")
+
+
+def verify_backed_up(rc, out):
+    need(rc == 0 and "backup command end: completed successfully" in out, f"the drill's full backup failed: {rc} {out[-300:]}")
+
+
+def verify_archive_ahead_of_backup(backup_head, journal_head):
+    need(isinstance(journal_head, int) and journal_head > backup_head,
+         f"the exchange wrote nothing after the backup (backup head {backup_head}, journal head {journal_head}): catch-up would have nothing to fetch")
+
+
+def verify_lost(volumes, secrets_left):
+    need(not volumes and not secrets_left, f"the drill's primary still has volumes {volumes} or secrets ({secrets_left})")
+
+
+def verify_catch_up(rc, head, h_archive, appended):
+    need(rc == 0 and head is not None and head == h_archive and isinstance(appended, int) and appended > 0,
+         f"catch-up exit {rc}, head {head} against the archive's {h_archive}, {appended} records appended: the restore must fetch what the backup missed")
+
+
 def ssh_string(data):
     return len(data).to_bytes(4, "big") + data
 
@@ -120,38 +163,68 @@ def journal_sql():
 class Drill:
     def __init__(self, m):
         self.m = m
-        self.project = f"{m.TAG}m"
+        self.primary = f"{m.TAG}m"
+        self.restored = f"{m.TAG}n"
+        self.project = self.primary
+        self.host = "rails-primary"
         self.work = m.RIG / "rails"
         self.hold = None
         self.agent = None
+        self.held = False
         self.pin = self.work / "journal.pin"
 
-    def env(self, spki):
+    def env(self, host, secrets):
         m = self.m
-        env = {k: v for k, v in os.environ.items() if not k.startswith(("FBX_", "AWS_", "PGBACKREST_"))}
-        env.update({"FBX_SECRETS": str(self.work / "secrets"), "FBX_ENVIRONMENT": "certification", "FBX_RETENTION_DAYS": "1",
-                    "FBX_ARCHIVE_EXPIRY_DAYS": "2", "FBX_SEAL_INTERVAL_MS": "500", "FBX_UID": str(os.getuid()), "FBX_GID": str(os.getgid()),
-                    "FBX_PORT": "", "FBX_MAIL_PORT": "", "FBX_TAG": m.TAG, "FBX_SMOKE_CHRONYC": str(ROOT / "check" / "fixtures" / "trusted-chronyc"),
-                    "FBX_RAILS_DIR": str(self.work), "FBX_RAILS_CUSTODY_SPKI": spki["client"], "FBX_RAILS_OPERATOR_SPKI": spki["operator"],
-                    "FBX_RAILS_VERIFIER_SPKI": spki["verifier"]})
+        for name, (records, backup) in HOSTS.items():
+            m.HOST_USERS[name], m.BACKUP_USERS[name] = records, backup
+        env = m.stack_env(secrets, m.RIG / "primary" / "invites", host)
+        env.update({"FBX_RAILS_DIR": str(self.work), "FBX_RAILS_CUSTODY_SPKI": self.spki["client"],
+                    "FBX_RAILS_OPERATOR_SPKI": self.spki["operator"], "FBX_RAILS_VERIFIER_SPKI": self.spki["verifier"]})
         return env
 
-    def dc(self, *args, check=True, timeout=1800, stdin=None):
-        files = ["-f", str(ROOT / "deploy" / "compose.yaml"), "-f", str(ROOT / "check" / "smoke.compose.yaml"), "-f", str(HERE / "rails.compose.yaml")]
-        return self.m.run(["docker", "compose", "-p", self.project, *files, *args], env=self.stack_env, check=check, timeout=timeout, stdin=stdin)
+    def extra(self, held=None):
+        files = [HERE / "rails.compose.yaml"]
+        if self.held if held is None else held:
+            files.append(HERE / "rails.held.compose.yaml")
+        return files
+
+    def dc(self, *args, check=True, timeout=1800, stdin=None, project=None):
+        return self.m.run(["docker", "compose", "-p", project or self.project, *self.m.files(self.extra()), *args],
+                          env=self.stack_env, check=check, timeout=timeout, stdin=stdin)
+
+    def compose_text(self, project):
+        return " ".join(["-p", project, *self.m.files(self.extra(False))])
 
     def exchange_sh(self, script):
         r = self.dc("run", "--rm", "--no-deps", "-T", "--entrypoint", "/bin/sh", "exchange", "-ec", script, check=False, timeout=300)
         return r.returncode, r.stdout + r.stderr
 
+    def exchange(self, *args, timeout=3600):
+        return self.dc("run", "--rm", "--no-deps", "-T", "exchange", *args, check=False, timeout=timeout)
+
     def psql(self, statement, database="journal"):
         return self.dc("exec", "-T", "postgres", "psql", "-X", "-At", "-v", "ON_ERROR_STOP=1", "-U", "postgres", "-d", database, "-c", statement, check=False, timeout=300)
 
-    def mc(self, *args, stdin=None):
-        secret = next(line.split("=", 1)[1] for line in (self.work / "secrets" / "minio.env").read_text().splitlines() if line.startswith("MINIO_ROOT_PASSWORD="))
-        return self.m.run(["docker", "run", "--rm", "-i", "--network", f"{self.project}_default", "-e", "MC_CONFIG_DIR=/tmp/mc",
-                           "-e", f"MC_HOST_r=http://fbx:{secret}@minio:9000", "--entrypoint", "mc", f"fbx-minio:{self.m.TAG}", *args],
-                          env=self.stack_env, stdin=stdin)
+    def users(self, host):
+        m = self.m
+        records, backup = HOSTS[host]
+        secret = m.secrets.token_hex(24)
+        policy = json.dumps({"Version": "2012-10-17", "Statement": [
+            {"Effect": "Allow", "Action": ["s3:ListBucket"], "Resource": [f"arn:aws:s3:::{BUCKET}"]},
+            {"Effect": "Allow", "Action": ["s3:GetObject", "s3:PutObject", "s3:PutObjectRetention", "s3:GetObjectRetention"],
+             "Resource": [f"arn:aws:s3:::{BUCKET}/*"]}]})
+        root = next(line.split("=", 1)[1] for line in (m.RIG / "s3" / "secrets" / "minio.env").read_text().splitlines() if line.startswith("MINIO_ROOT_PASSWORD="))
+        m.run(["docker", "run", "--rm", "--network", m.NETWORK, "-e", f"MC_HOST_r=http://fbx:{root}@minio:9000", "-e", "MC_CONFIG_DIR=/tmp/mc",
+               "--entrypoint", "sh", f"fbx-minio:{m.TAG}", "-c",
+               f"printf '%s' '{policy}' > /tmp/p.json && mc admin policy create r {BUCKET} /tmp/p.json >/dev/null "
+               f"&& mc admin user add r {records} {secret} >/dev/null && mc admin policy attach r {BUCKET} --user {records} >/dev/null"],
+              env=self.stack_env)
+        path = m.RIG / "hosts" / host / "s3.env"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"AWS_SECRET_ACCESS_KEY={secret}\n")
+        os.chmod(path, 0o600)
+        m.backup_user(self.stack_env, host)
+        return records, backup
 
     def port(self, inner):
         answer = self.dc("port", "exchange", str(inner), check=False, timeout=120)
@@ -160,13 +233,32 @@ class Drill:
         need(answer.returncode == 0 and found, f"{self.project} exchange:{inner} is not published on 127.0.0.1: {out!r} {answer.stderr[-200:]}")
         return int(found.group(1))
 
-    def markets(self):
+    def public(self, path="/v1/markets"):
         import fbx_request
         base = f"http://127.0.0.1:{self.port(8081)}"
         try:
-            return fbx_request.call(base, "GET", "/v1/markets", timeout=2)
+            return fbx_request.call(base, "GET", path, timeout=2)
         except (OSError, ValueError, http.client.HTTPException):
             return 0, None
+
+    def markets(self):
+        return self.public()
+
+    def custody(self, path):
+        t = self.work / "tls"
+        context = ssl.create_default_context(cafile=str(t / "ca.pem"))
+        context.load_cert_chain(str(t / "client.pem"), str(t / "client.key"))
+        connection = http.client.HTTPSConnection("127.0.0.1", self.port(9443), context=context, timeout=10)
+        try:
+            connection.request("GET", path)
+            answer = connection.getresponse()
+            raw = answer.read()
+            try:
+                return answer.status, json.loads(raw)
+            except ValueError:
+                return answer.status, raw.decode(errors="replace")
+        finally:
+            connection.close()
 
     def until(self, status, code=None, seconds=300):
         deadline = time.monotonic() + seconds
@@ -226,20 +318,9 @@ class Drill:
         raise Refused("the exchange never waited at its audit hook")
 
     def release_audit(self):
-        if self.hold is not None:
-            os.close(self.hold)
-            self.hold = None
-            return
-        deadline = time.monotonic() + 120
-        while time.monotonic() < deadline:
-            try:
-                fd = os.open(self.work / "audit", os.O_WRONLY | os.O_NONBLOCK)
-            except OSError:
-                time.sleep(0.5)
-                continue
-            os.close(fd)
-            return
-        raise Refused("the exchange never waited at its audit hook")
+        need(self.hold is not None, "the audit hook is not held")
+        os.close(self.hold)
+        self.hold = None
 
     def walk_lines(self):
         logs = self.dc("logs", "--no-color", "--timestamps", "exchange", check=False).stdout
@@ -254,7 +335,8 @@ class Drill:
             time.sleep(2)
         raise Refused("the exchange's startup audit did not finish")
 
-    def start(self, first=False):
+    def start(self, first=False, held=False):
+        self.held = held
         self.dc("up", "-d", "--no-build", *([] if first else ["--no-deps"]), "front", "exchange", timeout=1800)
 
     def stop(self):
@@ -285,61 +367,188 @@ class Drill:
             self.agent.wait(timeout=30)
             self.agent = None
 
+    def logs(self, name):
+        logs = self.dc("logs", "--no-color", "--timestamps", "exchange", check=False, timeout=300)
+        (self.work / "evidence" / name).write_text(logs.stdout + logs.stderr)
+
+
+def last_json(text):
+    lines = [line for line in text.strip().splitlines() if line.startswith("{")]
+    try:
+        return json.loads(lines[-1]) if lines else {}
+    except ValueError:
+        return {}
+
 
 def drill(m):
     d = Drill(m)
     d.work.mkdir(mode=0o700)
-    for name in ("keys", "tls", "evidence"):
+    for name in ("keys", "tls", "evidence", "primary", "restored"):
         (d.work / name).mkdir(mode=0o700)
     from page_e2e import custody_certificates
-    spki = custody_certificates(d.work / "tls")
+    d.spki = custody_certificates(d.work / "tls")
     for n, secret in enumerate(VECTOR_OPERATORS):
         private, public = openssh_key(secret, f"fbx-rig-operator-{n}")
         (d.work / "keys" / f"op{n}").write_text(private)
         os.chmod(d.work / "keys" / f"op{n}", 0o600)
         (d.work / "keys" / f"op{n}.pub").write_text(public)
     os.mkfifo(d.work / "audit", 0o600)
-    m.run([str(ROOT / "deploy" / "make-secrets.sh"), str(d.work / "secrets")])
-    d.stack_env = d.env(spki)
+    secrets_dir = d.work / "primary" / "secrets"
+    shutil.copytree(m.RIG / "s3" / "secrets", secrets_dir)
+    d.stack_env = d.env("rails-primary", secrets_dir)
+    state = m.load()
     ctx = {}
 
     def stack():
         d.build_tool()
         d.agent_start()
+        records, backup = d.users("rails-primary")
+        d.dc("up", "-d", "--wait", "postgres", timeout=1800)
         d.dc("run", "--rm", "install", timeout=1800)
-        d.dc("run", "--rm", "storage", timeout=600)
         loaded = d.dc("exec", "-T", "postgres", "psql", "-q", "-U", "postgres", "-d", "journal", stdin=journal_sql(), check=False)
         need(loaded.returncode == 0, f"the mainnet journal did not load: {loaded.stderr[-800:]}")
-        d.start(first=True)
-        d.until(200)
-        d.stop()
         probe_rc, probe_out = d.exchange_sh(WRITE_PROBE)
         verify_writable(probe_rc, probe_out)
-        return {"journal_records": LINES, "write_probe": probe_out.strip()[-120:]}
+        return {"journal_records": LINES, "bucket": BUCKET, "records_user": records, "backup_user": backup, "write_probe": probe_out.strip()[-120:]}
 
-    def marked():
-        for args in (("restore", "check"), ("restore", "catch-up"), ("restore", "check")):
-            r = d.dc("run", "--rm", "--no-deps", "-T", "exchange", *args, check=False, timeout=600)
-            need(r.returncode == 0 and '"state":"level"' in r.stdout, f"{' '.join(args)} did not end level: {r.returncode} {r.stdout[-300:]} {r.stderr[-300:]}")
+    def backup():
+        r = m.run([str(m.DEPLOY / "database-backup.sh"), "full"], env={**d.stack_env, "FBX_POSTGRES_CONTAINER": f"{d.primary}-postgres-1"}, check=False, timeout=3600)
+        (d.work / "evidence" / "backup-full.txt").write_text(r.stdout + r.stderr)
+        verify_backed_up(r.returncode, r.stdout + r.stderr)
+        sealed = m.run([str(m.DEPLOY / "recovery" / "seal-secrets.sh"), str(secrets_dir), str(m.RIG / "owner" / "recipients"), m.BACKUP_BUCKET],
+                       env=m.seal_env(d.stack_env, state, "rails-primary"))
+        found = re.search(r"^sealed s3://\S+?/(secrets/\S+\.tar\.age) ", sealed.stdout, re.M)
+        need(found, f"the drill's secrets were not sealed: {sealed.stdout[-300:]}")
+        ctx["seal"] = found.group(1)
+        return {"backup": (r.stdout + r.stderr).strip()[-200:], "seal": sealed.stdout.strip(), "backup_head": LINES}
+
+    def ran():
+        d.start(first=True)
+        d.until(200)
+        status, body = d.custody("/internal/v1/withdrawals?rail=BTC/bitcoin")
+        need(status == 200, f"the custody listener did not serve the drill's exchange before the disaster: {status} {body}")
+        d.stop()
+        head = d.psql("SELECT max(seq) FROM journal").stdout.strip()
+        segments = d.psql("SELECT max(last) FROM segment").stdout.strip()
+        journal_head = int(head) if head.isdigit() else None
+        verify_archive_ahead_of_backup(LINES, journal_head)
+        return {"journal_head": journal_head, "last_archived": segments}
+
+    def disaster():
+        ctx["disaster_at"] = m.now()
+        d.dc("kill", timeout=300)
+        d.dc("down", "-v", "--remove-orphans", timeout=600)
+        shutil.rmtree(secrets_dir)
+        left = m.run(["docker", "volume", "ls", "-q", "--filter", f"label=com.docker.compose.project={d.primary}"]).stdout.split()
+        verify_lost(left, secrets_dir.exists())
+        return {"disaster_at": m.utc(ctx["disaster_at"]), "volumes_left": left, "secrets_left": secrets_dir.exists()}
+
+    def fence():
+        records, backup = HOSTS["rails-primary"]
+        m.records_mc(d.stack_env, "admin", "user", "disable", "r", records)
+        m.dbbackup_mc(d.stack_env, f"mc --insecure admin user disable b {backup} >/dev/null")
+        info = m.records_mc(d.stack_env, "admin", "user", "info", "r", records).stdout
+        backup_info = m.dbbackup_mc(d.stack_env, f"mc --insecure admin user info b {backup}").stdout
+        (d.work / "evidence" / "R1-fenced-users.txt").write_text(info + "\n" + backup_info)
+        m.verify_r1(info)
+        m.verify_r1(backup_info)
+        return {"records_user": records, "backup_user": backup}
+
+    def unseal():
+        restored_secrets = d.work / "restored" / "secrets"
+        d.stack_env = d.env("rails-restored", restored_secrets)
+        d.project = d.restored
+        records, backup = d.users("rails-restored")
+        r = m.run([str(m.DEPLOY / "recovery" / "unseal-secrets.sh"), m.BACKUP_BUCKET, ctx["seal"], str(m.RIG / "owner" / "identity"), str(restored_secrets)],
+                  env=m.seal_env(d.stack_env, state, "rails-restored"), check=False)
+        m.verify_r4(r.returncode, r.stdout, (restored_secrets / "master_key").exists())
+        return {"out": r.stdout.strip()[-300:], "records_user": records, "backup_user": backup}
+
+    def restore_database():
+        r = m.run([str(m.DEPLOY / "recovery" / "restore-database.sh"), "newest"], env={**d.stack_env, "FBX_COMPOSE": d.compose_text(d.restored)},
+                  check=False, timeout=7200)
+        (d.work / "evidence" / "R4-restore-database.txt").write_text(r.stdout + r.stderr)
+        m.verify_r5(r.returncode, r.stdout + r.stderr)
+        return {"out": (r.stdout + r.stderr).strip()[-300:]}
+
+    def restore_marked():
         present_rc, _ = d.exchange_sh(f"test -f /var/lib/fbx/{MARKER_FILE}")
         verify_marker(present_rc, True)
-        return {"marker": MARKER_FILE}
+        return {"marker": MARKER_FILE, "written_by": "restore-database.sh (restore mark), before pgBackRest and before R6"}
+
+    def postgres_up():
+        d.dc("up", "-d", "--wait", "postgres", timeout=1800)
+        deadline = m.now() + 600
+        while m.now() < deadline:
+            r = d.psql("SELECT pg_is_in_recovery()", "postgres")
+            if r.stdout.strip() == "f":
+                break
+            time.sleep(2)
+        held = d.psql("SELECT max(seq) FROM journal")
+        m.verify_r6(r.stdout.strip(), held.returncode, held.stdout.strip())
+        ctx["cut"] = int(held.stdout.strip())
+        return {"in_recovery": r.stdout.strip(), "journal_head": held.stdout.strip()}
+
+    def catch_up():
+        d.dc("run", "--rm", "install", timeout=1800)
+        check = d.exchange("restore", "check")
+        need(check.returncode in (0, 3), f"R6: the first check returned {check.returncode}: {check.stdout[-300:]} {check.stderr[-300:]}")
+        caught = d.exchange("restore", "catch-up", timeout=7200)
+        again = d.exchange("restore", "check")
+        after, level = last_json(caught.stdout), last_json(again.stdout)
+        ctx["h_archive"] = level.get("head") if again.returncode == 0 and level.get("state") == "level" else None
+        (d.work / "evidence" / "R6-catch-up.txt").write_text(check.stdout + caught.stdout + caught.stderr + again.stdout)
+        appended = len(after.get("added") or [])
+        verify_catch_up(caught.returncode, after.get("head"), ctx["h_archive"], appended)
+        return {"check_rc": check.returncode, "database_cut": ctx["cut"], "appended_segments": appended, "h_archive": ctx["h_archive"]}
+
+    def verify():
+        r = d.exchange("restore", "verify")
+        (d.work / "evidence" / "R7-restore.json").write_text(r.stdout + r.stderr)
+        result = last_json(r.stdout)
+        m.verify_r2(r.returncode, result, ctx["h_archive"])
+        return result
+
+    def suspend():
+        r = d.exchange("restore", "suspend-keys", timeout=600)
+        said = last_json(r.stdout) if r.returncode == 0 else {}
+        ended = d.psql("TRUNCATE sessions CASCADE; SELECT count(*) FROM sessions", "kratos")
+        sessions = ended.stdout.strip().splitlines()[-1] if ended.stdout.strip() else None
+        m.verify_r7b(r.returncode, said, ended.returncode, sessions)
+        return {"suspend": said, "sessions_left": sessions}
 
     def refused():
-        d.start()
+        d.start(first=True)
         got = []
         for _ in range(3):
-            status, body = d.until(503, "recovering", 300)
+            status, body = d.until(503, "recovering", 600)
             verify_recovering(status, body)
             got.append(body)
             time.sleep(1)
+        live = d.public("/v1/live")
+        verify_live_recovering(*live)
+        status = d.public("/v1/status")
+        verify_recovering(*status)
         identity = d.tool("identity", "--server", d.server(), *d.tls(), "--out", str(d.pin))
         need(identity.returncode == 0, f"the operator listener did not answer while the public routes were closed: {identity.stdout} {identity.stderr}")
         shutil.copy(d.pin, d.work / "evidence" / "journal.pin")
-        return {"public_answer": got[-1], "operator_listener": "answered identity while the public routes answered recovering"}
+        return {"public_answer": got[-1], "live": live[1], "status": status[1],
+                "operator_listener": "answered identity while the public routes answered recovering"}
+
+    def custody_refused():
+        answers = {}
+        for rail in RAILS:
+            status, body = d.custody(f"/internal/v1/withdrawals?rail={rail}")
+            verify_custody_refused(status, body)
+            answers[rail] = {"status": status, "body": body}
+        live = d.custody("/v1/live")
+        verify_live_recovering(*live)
+        (d.work / "evidence" / "custody-while-recovering.json").write_text(json.dumps({"withdrawals": answers, "live": live}, indent=1, sort_keys=True))
+        return {"withdrawals": answers[RAILS[0]], "live": live[1]}
 
     def paused():
         shown = []
+        t = m.now()
         for rail in RAILS:
             status, body = d.markets()
             verify_recovering(status, body)
@@ -348,27 +557,38 @@ def drill(m):
                 present_rc, _ = d.exchange_sh(f"test -f /var/lib/fbx/{MARKER_FILE}")
                 verify_marker(present_rc, True)
         verify_open(d.until(200)[0])
+        opened = m.now()
         records = d.psql("SELECT line FROM journal WHERE line LIKE '%\"kind\":\"rail_paused\"%' ORDER BY seq")
         verify_paused_records([line for line in records.stdout.splitlines() if line])
         present_rc, _ = d.exchange_sh(f"test -f /var/lib/fbx/{MARKER_FILE}")
         verify_marker(present_rc, False)
-        return {"paused": shown, "served_after": "the last pause"}
+        state["rails_rto"] = {"disaster_at": ctx["disaster_at"], "opened_at": opened, "rto_seconds": round(opened - ctx["disaster_at"], 1),
+                              "pause_seconds": round(opened - t, 1)}
+        m.save(state)
+        return {"paused": shown, "served_after": "the last pause", **state["rails_rto"]}
+
+    def custody_served():
+        answers = {}
+        for rail in RAILS:
+            status, body = d.custody(f"/internal/v1/withdrawals?rail={rail}")
+            verify_custody_served(status, body)
+            answers[rail] = {"status": status, "body": body}
+        (d.work / "evidence" / "custody-after-the-pauses.json").write_text(json.dumps(answers, indent=1, sort_keys=True))
+        return {"withdrawals": answers[RAILS[0]]}
 
     def early():
         d.stop()
-        d.start()
+        d.start(held=True)
         d.hold_audit()
         verify_open(d.until(200)[0])
         rc, text = d.resume(RAILS[0], "resume-early")
         verify_early_refusal(rc, text)
         (d.work / "evidence" / "early-resume.txt").write_text(text)
-        return {"refused": text.strip()[-200:]}
+        return {"refused": text.strip()[-200:], "image": "test-util (FBX_TEST_PAUSE=archive_walk) for this step and the next"}
 
     def walk():
         t = m.start()
-        walked = m.run(["docker", "compose", "-p", d.project, "-f", str(ROOT / "deploy" / "compose.yaml"), "-f", str(ROOT / "check" / "smoke.compose.yaml"),
-                        "-f", str(HERE / "rails.compose.yaml"), "run", "--rm", "--no-deps", "-T", "exchange", "check-records"],
-                       env=d.stack_env, check=False, timeout=3600)
+        walked = d.exchange("check-records")
         (d.work / "evidence" / "R12-check-records.txt").write_text(walked.stdout + walked.stderr)
         end = m.verify_full_walk(walked.returncode, walked.stdout)
         return {"full_walk_end": end, "seconds": round(m.now() - t, 1)}
@@ -384,18 +604,18 @@ def drill(m):
 
     def breach():
         d.pause(RAILS[0])
+        d.logs("held-exchange.log")
         d.stop()
         first = d.psql("SELECT min(first) FROM segment").stdout.strip()
         need(first.isdigit(), f"the journal holds no archived segment: {first!r}")
         generation = d.psql("SELECT encode(generation, 'hex') FROM segment ORDER BY first LIMIT 1").stdout.strip()
-        key = f"r/fbx-journal/{generation}/{int(first):020d}"
-        original = d.mc("cat", key).stdout
+        key = f"r/{BUCKET}/{generation}/{int(first):020d}"
+        original = m.records_mc(d.stack_env, "cat", key).stdout
         _, rest = original.split("\n", 1)
-        d.mc("pipe", key, stdin='{"corrupt":true}\n' + rest)
+        m.records_mc(d.stack_env, "pipe", key, stdin='{"corrupt":true}\n' + rest)
         fault = d.psql(f"REVOKE EXECUTE ON FUNCTION {NOTE_WALK} FROM fbx_writer")
         need(fault.returncode == 0, f"the harness could not remove the writer's right to record the walk: {fault.stderr}")
         d.start()
-        d.release_audit()
         deadline = time.monotonic() + 300
         while time.monotonic() < deadline:
             present_rc, _ = d.exchange_sh(f"test -f /var/lib/fbx/{BREACH_FILE}")
@@ -406,19 +626,17 @@ def drill(m):
         present_rc, _ = d.exchange_sh(f"test -f /var/lib/fbx/{BREACH_FILE}")
         latched = d.psql("SELECT count(*) FROM archive_walk WHERE breach IS NOT NULL").stdout.strip()
         verify_breach_unrecorded(present_rc, latched)
-        logs = d.dc("logs", "--no-color", "--timestamps", "exchange", check=False).stdout
-        (d.work / "evidence" / "breach-start.log").write_text(logs)
+        d.logs("breach-start.log")
         ctx["segment"], ctx["original"] = key, original
         return {"segment": key, "database_latches": latched}
 
     def honoured():
         key, original = ctx["segment"], ctx["original"]
-        d.mc("pipe", key, stdin=original)
+        m.records_mc(d.stack_env, "pipe", key, stdin=original)
         granted = d.psql(f"GRANT EXECUTE ON FUNCTION {NOTE_WALK} TO fbx_writer")
         need(granted.returncode == 0, f"the harness could not give the writer its right back: {granted.stderr}")
         before = d.walk_lines()[1]
         d.start()
-        d.release_audit()
         count, logs = d.walked(len(before))
         (d.work / "evidence" / "honoured-restart.log").write_text(logs)
         need("archive breach marker" in logs, "the restarted exchange did not say it found the breach marker")
@@ -434,20 +652,29 @@ def drill(m):
         need(present_rc != 0, "the breach marker is still there after the removal step")
         before = d.walk_lines()[1]
         d.start()
-        d.release_audit()
         count, logs = d.walked(len(before))
         (d.work / "evidence" / "removed-restart.log").write_text(logs)
         rc, text = d.resume(RAILS[0], "resume-cleared")
         verify_resume_accepted(rc, text)
         return {"clean_audits": count, "accepted": text.strip()[-200:]}
 
+    steps = {"rails.stack": stack, "rails.backup": backup, "rails.ran_past_the_backup": ran, "rails.disaster": disaster, "rails.R1_fence": fence,
+             "rails.R3_unseal": unseal, "rails.R4_restore_database": restore_database, "rails.R4_recovery_marked": restore_marked,
+             "rails.R5_postgres": postgres_up, "rails.R6_catch_up": catch_up, "rails.R7_verify": verify, "rails.R8_suspend_keys": suspend,
+             "rails.R9_serve_refused_while_rails_run": refused, "rails.custody_refused_while_recovering": custody_refused,
+             "rails.pause_by_tool_then_serve": paused, "rails.custody_served_after_the_pauses": custody_served,
+             "rails.early_resume_refused": early, "rails.R12_full_walk": walk, "rails.two_key_resume_accepted": accepted,
+             "rails.breach_marker_written_database_write_fails": breach, "rails.marker_honoured_after_clean_audit": honoured,
+             "rails.removal_then_resume_accepted": removed}
     try:
-        m.restore_steps([("rails.stack", stack), ("rails.restore_marked", marked), ("rails.serve_refused_while_rails_run", refused),
-                         ("rails.pause_by_tool_then_serve", paused), ("rails.early_resume_refused", early), ("rails.R12_full_walk", walk),
-                         ("rails.two_key_resume_accepted", accepted), ("rails.breach_marker_written_database_write_fails", breach),
-                         ("rails.marker_honoured_after_clean_audit", honoured), ("rails.removal_then_resume_accepted", removed)])
+        m.restore_steps([(name, steps[name]) for name, _ in ORDER])
     finally:
         d.agent_stop()
-        logs = d.dc("logs", "--no-color", "--timestamps", "exchange", check=False, timeout=300)
-        (d.work / "evidence" / "exchange.log").write_text(logs.stdout + logs.stderr)
-        d.dc("down", "-v", "--remove-orphans", check=False, timeout=600)
+        if d.hold is not None:
+            os.close(d.hold)
+            d.hold = None
+        for project in (d.primary, d.restored):
+            d.project = project
+            logs = d.dc("logs", "--no-color", "--timestamps", "exchange", check=False, timeout=300)
+            (d.work / "evidence" / f"exchange-{project}.log").write_text(logs.stdout + logs.stderr)
+            d.dc("down", "-v", "--remove-orphans", check=False, timeout=600)

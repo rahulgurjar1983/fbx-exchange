@@ -130,6 +130,9 @@
 //! level, 3 behind, 4 ahead, 2 refused. `restore suspend-keys` (`FBX_JOURNAL_URL`,
 //! `FBX_KEYS_URL`, `FBX_MASTER_KEY_FILE`) suspends every live API key for the journal's
 //! generation, so none authenticates until its owner confirms it, and prints `{"suspended": n}`.
+//! Every `restore` step first writes the recovery marker into `FBX_DATA_DIR`, which it requires
+//! (plan 1zp section 18); `restore mark` writes only the marker, reads nothing else, and prints
+//! `{"marked": <path>}`.
 //!
 //! `fbx-exchange key create --account new|<32 hex> --scope trade|read [--range <CIDR>]...` makes
 //! an active API key and prints one JSON line, `{"account","id","scope","secret"}`, with the
@@ -189,7 +192,7 @@ const LAUNCH_TERMS_REFUSED: u8 = 2;
 const RESTORE_REFUSED: u8 = 2;
 const RESTORE_BEHIND: u8 = 3;
 const RESTORE_AHEAD: u8 = 4;
-const RESTORE_USAGE: &str = "usage: fbx-exchange restore check [--generation <32 hex>] | fbx-exchange restore catch-up [--generation <32 hex>] | fbx-exchange restore verify | fbx-exchange restore audit | fbx-exchange restore suspend-keys";
+const RESTORE_USAGE: &str = "usage: fbx-exchange restore check [--generation <32 hex>] | fbx-exchange restore catch-up [--generation <32 hex>] | fbx-exchange restore verify | fbx-exchange restore audit | fbx-exchange restore suspend-keys | fbx-exchange restore mark";
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -222,13 +225,15 @@ async fn main() -> ExitCode {
 /// `FBX_INTERNAL_CERT` and `FBX_INTERNAL_KEY` name the shared server certificate and key.
 ///
 /// `FBX_DATA_DIR` is the writable directory for the archive breach marker and the recovery
-/// marker (`fbx-exchange restore` writes it; see `fbx_api::recovery`). It defaults to the
-/// directory holding `FBX_MASTER_KEY_FILE`.
+/// marker (`fbx-exchange restore` writes it; see `fbx_api::recovery`). On a certification
+/// journal it defaults to the directory holding `FBX_MASTER_KEY_FILE`; a pilot-rules journal
+/// refuses to start without it (plan 1zp section 18).
 struct Settings {
     journal_url: String,
     keys_url: String,
     master: MasterKey,
     data_dir: std::path::PathBuf,
+    data_dir_named: bool,
     bucket: String,
     retention: Retention,
     archive_expiry: Option<Duration>,
@@ -527,22 +532,53 @@ fn listener_settings(public: SocketAddr) -> Result<ListenerSettings, String> {
     Ok(ListenerSettings { roles, tls })
 }
 
-fn data_dir() -> Result<std::path::PathBuf, String> {
+/// The data directory, and whether `FBX_DATA_DIR` named it rather than the fallback beside the
+/// master key.
+fn data_dir() -> Result<(std::path::PathBuf, bool), String> {
     if let Some(dir) = setting("FBX_DATA_DIR")? {
-        return Ok(std::path::PathBuf::from(dir));
+        return Ok((std::path::PathBuf::from(dir), true));
     }
     let master_file = required("FBX_MASTER_KEY_FILE")?;
-    Ok(std::path::Path::new(&master_file)
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| std::path::Path::new("."))
-        .to_path_buf())
+    Ok((
+        std::path::Path::new(&master_file)
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .to_path_buf(),
+        false,
+    ))
 }
 
-fn mark_recovering() -> Result<(), String> {
-    let dir = data_dir()?;
+/// Refuses a pilot-rules journal's start when `FBX_DATA_DIR` is unset: its recovery and archive
+/// breach markers must be where the restore wrote them, never in a fallback (plan 1zp section 18).
+fn check_data_dir(pilot_rules: bool, named: bool) -> Result<(), String> {
+    if pilot_rules && !named {
+        return Err(
+            "FBX_DATA_DIR is not set: a pilot-rules journal keeps its recovery and archive breach markers in its own data volume and does not fall back to the master key's directory; set FBX_DATA_DIR (the stack sets /var/lib/fbx)"
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
+fn launches_pilot_rules(launch: &fbx_journal::Record) -> bool {
+    matches!(
+        launch.body,
+        fbx_journal::Body::Launch {
+            custody: Some(ref terms),
+            ..
+        } if terms.is_pilot_rules()
+    )
+}
+
+fn mark_recovering() -> Result<std::path::PathBuf, String> {
+    let dir = setting("FBX_DATA_DIR")?.ok_or_else(|| {
+        "FBX_DATA_DIR must name the exchange's data directory: a restore marks it for the restored exchange to read (plan 1zp section 18)".to_owned()
+    })?;
+    let dir = std::path::PathBuf::from(dir);
     fbx_api::recovery::mark(&dir)
-        .map_err(|e| format!("the recovery marker in {}: {e}", dir.display()))
+        .map_err(|e| format!("the recovery marker in {}: {e}", dir.display()))?;
+    Ok(dir.join(fbx_api::recovery::MARKER))
 }
 
 fn report_line(line: &str) {
@@ -558,7 +594,7 @@ impl Settings {
         let master_hex = std::fs::read_to_string(&master_file)
             .map_err(|e| format!("FBX_MASTER_KEY_FILE {master_file}: {e}"))?;
         let master = MasterKey::from_bytes(hex_bytes("the master key", &master_hex)?);
-        let data_dir = data_dir()?;
+        let (data_dir, data_dir_named) = data_dir()?;
         if setting("FBX_GENERATION")?.is_some() {
             return Err(
                 "FBX_GENERATION is not read: a launch draws its own generation (spec 1 Records 2)"
@@ -589,6 +625,7 @@ impl Settings {
             keys_url,
             master,
             data_dir,
+            data_dir_named,
             bucket: required("FBX_BUCKET")?,
             retention,
             archive_expiry,
@@ -819,6 +856,18 @@ async fn restore(args: &[&str]) -> Result<ExitCode, String> {
         eprintln!("fbx-exchange: {e}");
         Ok(ExitCode::from(RESTORE_REFUSED))
     };
+    if args == ["mark"] {
+        return match mark_recovering() {
+            Ok(marker) => {
+                println!(
+                    "{}",
+                    serde_json::json!({"marked": marker.display().to_string()})
+                );
+                Ok(ExitCode::SUCCESS)
+            }
+            Err(e) => refused(e),
+        };
+    }
     if args == ["suspend-keys"] {
         if let Err(e) = mark_recovering() {
             return refused(e);
@@ -1622,6 +1671,10 @@ async fn checked_before_the_lease(
         launched.as_ref().is_some_and(fbx_io::launches_mainnet),
         backup,
     )?;
+    check_data_dir(
+        launched.as_ref().is_some_and(launches_pilot_rules),
+        s.data_dir_named,
+    )?;
     let keys = connect(&s.keys_url, "FBX_KEYS_URL", &mut checking).await?;
     tokio::time::timeout(INSTALL_TIMEOUT, Keys::schema(&keys))
         .await
@@ -1809,6 +1862,10 @@ async fn leased(
     check_backup_position(
         launched.as_ref().is_some_and(fbx_io::launches_mainnet),
         backup,
+    )?;
+    check_data_dir(
+        launched.as_ref().is_some_and(launches_pilot_rules),
+        s.data_dir_named,
     )?;
     Ok(Ok((db, start, deadline)))
 }
@@ -2118,8 +2175,7 @@ async fn serve(
         let proxy = auth_proxy(kratos, &app, invites)?;
         public = public.merge(proxy.router());
     }
-    let public = fbx_api::recovery::guard(
-        public,
+    let guard = fbx_api::recovery::Guard::new(
         &recovery.data_dir,
         recovery.pilot_rules,
         recovery.rails,
@@ -2127,11 +2183,11 @@ async fn serve(
         app.service_handle(),
     )?;
     let routers = listeners::routers(
-        public,
+        guard.public(public),
         settings.roles.into_iter().map(|role| role.name),
-        &fbx_api::internal::custody_api(app.service_handle()),
-        &fbx_api::internal::operator_api(app.service_handle()),
-        &fbx_api::internal::verifier_api(app.service_handle()),
+        &guard.custody(fbx_api::internal::custody_api(app.service_handle())),
+        &guard.operator(fbx_api::internal::operator_api(app.service_handle())),
+        &guard.verifier(fbx_api::internal::verifier_api(app.service_handle())),
     )?;
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(|e| format!("shutdown signal: {e}"))?;

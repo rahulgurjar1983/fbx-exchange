@@ -191,11 +191,7 @@ w7() {
   pass "every cross write is denied and only the five repositories pull"
 }
 host_state() {
-  on_host sudo -n sh -s <<'HOST'
-for p in /opt/fbx/phase /opt/fbx/state; do if [ -e "$p" ]; then echo "$p=true"; else echo "$p=false"; fi; done
-if docker volume inspect fbx_postgres >/dev/null 2>&1; then echo fbx_postgres=true; else echo fbx_postgres=false; fi
-if docker volume inspect fbx_exchange-data >/dev/null 2>&1; then echo fbx_exchange-data=true; else echo fbx_exchange-data=false; fi
-HOST
+  on_host sudo -n sh -s < "$here/pilot-host-state.sh"
 }
 w8() {
   local commit="${1:?W8 needs the commit}" ip got answer wait_s every end url outage_ms first budget="$here/../../crates/fbx-budget/src/lib.rs"

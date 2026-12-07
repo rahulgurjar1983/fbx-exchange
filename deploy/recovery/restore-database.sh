@@ -12,6 +12,7 @@ volume="$(docker compose "${compose[@]}" config --format json | python3 -c 'impo
 if docker volume inspect "$volume" >/dev/null 2>&1; then
   echo "volume $volume exists; a restore goes into a new, empty volume only" >&2; exit 1
 fi
+docker compose "${compose[@]}" run --rm --no-deps -T exchange restore mark || { echo "the recovery marker could not be written into the exchange's data volume; nothing was restored" >&2; exit 1; }
 args=(restore)
 case "$target" in
   newest) ;;
