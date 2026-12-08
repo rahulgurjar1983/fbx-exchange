@@ -890,6 +890,21 @@ def running_lines(tag):
                    for name, repo in (("fbx-exchange-1", "fbx-exchange"), ("fbx-front-1", "fbx-front"), ("fbx-net-1", "fbx-front")))
 
 
+IDS = ["a1" * 8, "b2" * 8, "c3" * 8]
+SESSION = "d4" * 8
+NEW_ID = "e5" * 8
+ACCOUNTS = [f"{n:016x}" for n in range(19)]
+NOW_AFTER = 1765300000
+FAR = 4102444800
+
+
+def sessions_text(ids=IDS, sessions=((SESSION, FAR),), now=NOW_AFTER):
+    return (f"T x\nNOW {now}\nKRATOS_SESSIONS active {len(sessions)} total 3 identities_with_active {len(sessions)}\n"
+            + "".join(f"KRATOS_ACTIVE_SESSION {h} expires {e}\n" for h, e in sessions)
+            + f"KRATOS_IDENTITIES {len(ids)}\n" + "".join(f"KRATOS_IDENTITY {i}\n" for i in ids)
+            + "KRATOS running started=x restarts=0\nKRATOS_YML sha256 5d3c82b8 revoke_hook_lines 1\nDONE\n")
+
+
 FILES = {"Caddyfile.pilot": "8653e4e9", "compose.yaml": "11111111", "compose.identity.yaml": "22222222", "compose.invites.yaml": "33333333",
          "compose.cert.yaml": "44444444", "compose.pilot.yaml": "55555555", "compose.pilot-identity.yaml": "209668fa", "kratos.yml": "5d3c82b8",
          "invites": "66666666"}
@@ -907,6 +922,7 @@ def canned(phase, commit):
                   "WALK through 2712764 breach NULL\n"
                   f"REFINERY {21 if after else 20}\nKRATOS_IDENTITIES total 3 non_smoke 3 smoke 0\n"
                   "KEYSTORE_ACCOUNTS total 19 of_non_smoke_identities 19 of_smoke_identities 0 identity_gone 0\n"
+                  + "".join(f"KEYSTORE_ACCOUNT {a}\n" for a in ACCOUNTS) +
                   "OPEN_GTC_ORDERS total 1 tester 1 tester_order_ids [36341] tester_open_lots 20000 ioc_accepted 4\n"
                   "TESTER_ACCOUNTS_WITH_OPEN_ORDERS 1\nKRATOS_SESSIONS active 1\nJOURNAL_ACCOUNTS_OPENED 19 faucet_claims_total 3 faucet_claims_by_tester_accounts 3\n"
                   "EXCH x 2026-12-08T22:42:27Z 0\nUNIT active\nDONE\n",
@@ -915,8 +931,7 @@ def canned(phase, commit):
                     + "".join(f"FILE_SHA {name} {sha}\n" for name, sha in files.items())
                     + f"DROPINS none\nLEASE {lease}|holder-{lease}|2026-12-08\nDONE\n",
         "pgstate": f"T x\nJ_HEAD {head}\nSNAPSHOT_SEQ {head - 14000}\nLEASE {lease}|holder-{lease}\nSTAT journal seq_scan 212\nPG_START x\nREFINERY {versions}\nEXCH x\nDONE\n",
-        "sessions": "T x\nKRATOS_SESSIONS active 1 total 3 identities_with_active 1\nKRATOS_IDENTITIES 3\nKRATOS running started=x restarts=0\n"
-                    "KRATOS_YML sha256 5d3c82b8 revoke_hook_lines 1\nDONE\n",
+        "sessions": sessions_text(now=NOW_AFTER if after else NOW_AFTER - 3600),
         "snapshots": f"T x\nHEAD {head}\nNEWEST_SNAPSHOT seq {head - 14000} time x epoch {lease}\nEXCH started=x restarts=0\nSNAPSHOT_LOG_LINES:\nEXCH_LOG_LINES 1\nDONE\n",
         "chain": f"CHAIN count=11768 max={head} gaps=0 bad_hash=0 bad_prev=0 epochs=12..13\nDONE\n",
         "facts": f"FACT exchange_restarts 0\nFACT exchange_started 2026-12-08T22:42:27Z\nFACT watch_done {1 if after else 0}\n"
@@ -1413,9 +1428,18 @@ def roll_w8_and_compare(rig):
         ("head-went-back", 23, "after", "record", "J_HEAD 3041556 count 3041556", "J_HEAD 3000000 count 3000000"),
         ("generation", 23, "after", "record", "J_GEN 14640d6f", "J_GEN deadbeef"),
         ("walk-breach", 23, "after", "record", "breach NULL", "breach 2712000"),
-        ("identities", 24, "after", "record", "KRATOS_IDENTITIES total 3", "KRATOS_IDENTITIES total 4"),
-        ("accounts", 24, "after", "record", "KEYSTORE_ACCOUNTS total 19", "KEYSTORE_ACCOUNTS total 18"),
-        ("sessions", 25, "after", "sessions", "KRATOS_SESSIONS active 1", "KRATOS_SESSIONS active 0"),
+        ("identity-new-passes", 0, "after", "sessions", sessions_text(), sessions_text(ids=IDS + [NEW_ID])),
+        ("identity-lost", 24, "after", "sessions", sessions_text(), sessions_text(ids=IDS[1:])),
+        ("identity-list-short-of-its-count", 24, "after", "sessions", f"KRATOS_IDENTITY {IDS[0]}\n", ""),
+        ("accounts-count-not-the-list", 24, "after", "record", "KEYSTORE_ACCOUNTS total 19", "KEYSTORE_ACCOUNTS total 18"),
+        ("account-new-passes", 0, "after", "record", "KEYSTORE_ACCOUNTS total 19 of_non_smoke_identities 19 of_smoke_identities 0 identity_gone 0\n",
+         "KEYSTORE_ACCOUNTS total 20 of_non_smoke_identities 20 of_smoke_identities 0 identity_gone 0\nKEYSTORE_ACCOUNT 00000000000000ff\n"),
+        ("account-lost", 24, "after", "record", f"KEYSTORE_ACCOUNTS total 19 of_non_smoke_identities 19 of_smoke_identities 0 identity_gone 0\nKEYSTORE_ACCOUNT {ACCOUNTS[0]}\n",
+         "KEYSTORE_ACCOUNTS total 18 of_non_smoke_identities 18 of_smoke_identities 0 identity_gone 0\n"),
+        ("sessions-count-not-the-list", 25, "after", "sessions", "KRATOS_SESSIONS active 1", "KRATOS_SESSIONS active 0"),
+        ("session-new-passes", 0, "after", "sessions", sessions_text(), sessions_text(sessions=((SESSION, FAR), ("f6" * 8, FAR)))),
+        ("session-lost", 25, "after", "sessions", sessions_text(), sessions_text(sessions=())),
+        ("session-expired-passes", 0, "after", "sessions", sessions_text(), sessions_text(sessions=(), now=FAR + 60)),
         ("open-order-lost", 26, "after", "record", "OPEN_GTC_ORDERS total 1 tester 1 tester_order_ids [36341] tester_open_lots 20000", "OPEN_GTC_ORDERS total 0 tester 0 tester_order_ids [] tester_open_lots 0"),
         ("open-order-lots", 26, "after", "record", "tester_open_lots 20000", "tester_open_lots 10000"),
         ("signup-open", 27, "fake", "signup-status", None, "200"),
@@ -1479,7 +1503,7 @@ def roll_w8_and_compare(rig):
     if rc != 0:
         problems.append(f"with every plant put back U7 should pass again: {rc} {(out + err)[-250:]}")
     before = p.config / "pilot-rollout-r" / "before"
-    empty = [(23, "record", "J_GEN"), (23, "record", "J_HEAD"), (24, "record", "KRATOS_IDENTITIES"), (24, "record", "KEYSTORE_ACCOUNTS"),
+    empty = [(23, "record", "J_GEN"), (23, "record", "J_HEAD"), (24, "sessions", "KRATOS_IDENTITIES"), (24, "record", "KEYSTORE_ACCOUNTS"),
              (25, "sessions", "KRATOS_SESSIONS"), (26, "record", "OPEN_GTC_ORDERS"), (26, "record", "TESTER_ACCOUNTS_WITH_OPEN_ORDERS"),
              (29, "settings", "LEASE"), (30, "pgstate", "REFINERY"), (30, "facts", "FACT identity_migrations"),
              (31, "settings", "HOST_ENV_NAMES"), (31, "settings", "PHASE_ENV_NAMES"), (31, "settings", "EXCH_ENV_NAMES"),
@@ -1847,16 +1871,20 @@ def roll_waits_are_bounded(rig):
 
 def roll_close_recounts_and_reruns(rig):
     problems = []
-    r = RollRig(rig.tmp / "recount")
-    through(r)
-    (r.fake / "clock").write_text("5006000\n")
-    rc, out, err = r.go(step="F3")
-    if rc != 0:
-        problems.append(f"F3 did not pass: {rc} {(out + err)[-200:]}")
-    r.host("after", "sessions", lambda t: swap(t, "KRATOS_IDENTITIES 3", "KRATOS_IDENTITIES 4"))
-    rc, out, err = r.go()
-    if rc != 24 or (r.config / "rollout-r.txt").exists() or "gh pr" in r.log() or "3" not in out + err or "4" not in out + err:
-        problems.append(f"an identity made between the after-record and U12 should stop U12 with 24 before the record and PR: {rc} {(out + err)[-300:]}")
+    for name, at_u12, want in (("lost", IDS, 24), ("new", IDS + [NEW_ID, "f7" * 8], 0)):
+        r = RollRig(rig.tmp / f"recount-{name}")
+        r.host("after", "sessions", lambda t: sessions_text(ids=IDS + [NEW_ID]))
+        through(r)
+        (r.fake / "clock").write_text("5006000\n")
+        rc, out, err = r.go(step="F3")
+        if rc != 0 or not [l for l in r.record("r") if l["step"] == "U7" and l["event"] == "end" and l["exit"] == 0]:
+            problems.append(f"{name}: an identity made between U2 and U7 should pass U7, then F3: {rc} {(out + err)[-200:]}")
+        r.host("after", "sessions", lambda t, ids=at_u12: sessions_text(ids=ids))
+        rc, out, err = r.go()
+        if want == 24 and (rc != 24 or (r.config / "rollout-r.txt").exists() or "gh pr" in r.log() or "1 identities" not in out + err):
+            problems.append(f"an identity in U7's after-record and gone at U12 should stop U12 with 24, naming 1 lost, before the record and PR: {rc} {(out + err)[-300:]}")
+        if want == 0 and (rc != 0 or "1 new" not in out + err):
+            problems.append(f"an identity new since U7's after-record should pass U12 and print 1 new: {rc} {(out + err)[-300:]}")
     c = RollRig(rig.tmp / "partial")
     through(c)
     (c.fake / "clock").write_text("5006000\n")
@@ -1875,7 +1903,7 @@ def roll_close_recounts_and_reruns(rig):
     rc, out, err = c.go(step="U12")
     if rc != 0 or [l for l in c.log().splitlines() if l.startswith("gh pr create")]:
         problems.append(f"a third U12 should find the open PR and open none: {rc} {(out + err)[-200:]}")
-    check("R.19", "u12_recounts_identities_and_reruns_after_a_partial_push", problems)
+    check("R.19", "u12_finds_every_identity_of_u7s_after_record_and_reruns_after_a_partial_push", problems)
 
 
 def roll_outage_measured(rig):
@@ -1933,6 +1961,11 @@ def roll_probe(rig):
         if rc == 0 or f"PROBE {file} FAIL" not in out + err or says not in out + err or "PROBE disk PASS" not in out:
             problems.append(f"{name} in {file}.sh should fail the probe naming the script and the fact, and the probe go on: {rc} {(out + err)[-300:]}")
         (r.fake / "host" / "before" / f"{file}.txt").write_text(kept)
+    (r.fake / "ssh-fail-pgstate").touch()
+    rc, out, err = probe()
+    (r.fake / "ssh-fail-pgstate").unlink()
+    if rc == 0 or "chain" in r.ssh_names() or "PROBE chain FAIL" not in out + err:
+        problems.append(f"with pgstate failing the probe must not run chain.sh (it would hash the whole journal) and must count it failed: {rc} {r.ssh_names()} {(out + err)[-300:]}")
     check("P.1", "probe_runs_every_read_only_host_script_changes_nothing_and_fails_on_an_empty_fact", problems)
 
 
@@ -2013,7 +2046,21 @@ a = sys.argv[1:]
 db = a[a.index("-d") + 1]
 sql = a[a.index("-c") + 1] if "-c" in a else sys.stdin.read()
 if "BEGIN" in sql:
-    sys.exit("fake psql: this fake answers single statements only")
+    if "tx" not in st:
+        sys.exit("fake psql: this fake answers single statements only")
+    for stmt in [x.strip() for x in sql.split(";") if x.strip()]:
+        if stmt.startswith("BEGIN"):
+            print("BEGIN")
+        elif stmt == "COMMIT":
+            print("COMMIT")
+        else:
+            for key, out in st["tx"].items():
+                if key in stmt:
+                    if out == "FAIL":
+                        sys.exit("ERROR:  planted failure")
+                    print(out)
+                    break
+    sys.exit(0)
 j = st["journal"]
 h = lambda n: hashlib.sha256(f"row{n}".encode()).hexdigest()
 def seq(pattern):
@@ -2209,6 +2256,17 @@ def host_backup_takes_its_start_from_the_last_backup(rig):
             problems.append(f"{name}: backup.sh exited {rc} without saying {says!r}: {(out + err)[-300:]}")
         if name in ("no-previous", "other-journal", "head-behind") and list((x.tmp / "var" / "backups" / "fbx-r").glob("*.dump")):
             problems.append(f"{name}: backup.sh took dumps before refusing")
+    x = HostRig(rig.tmp / "gap-rerun")
+    x.previous(101, 200)
+    x.state["journal"].update({"skip": [201, 204]})
+    x.save()
+    rc1, out1, _ = x.run("backup", "r", "run")
+    x.state["journal"]["head"] = 350
+    x.save()
+    rc2, out2, err2 = x.run("backup", "r", "run")
+    left = sorted(f.name for f in (x.tmp / "var" / "backups" / "fbx-r").glob("journal-rows-from-*.copy"))
+    if rc1 == 0 or rc2 == 0 or "journal_rows_first FAIL" not in out2 or left:
+        problems.append(f"a refused backup must leave no copy a rerun takes as the previous backup: first {rc1}, rerun {rc2}, left {left}, {(out2 + err2)[-200:]}")
     x = HostRig(rig.tmp / "first")
     rc, out, err = x.run("backup", "r", "run", "first_backup")
     if rc != 0 or " first 1 last 300 " not in out:
@@ -2261,6 +2319,44 @@ def host_watcher_is_bounded_and_stoppable(rig):
         if p.poll() is None:
             os.killpg(p.pid, 9)
     check("H.4", "the_watcher_stops_at_its_bound_and_on_watch_sh_stop", problems)
+
+
+def host_chain_refuses_a_wide_window(rig):
+    problems = []
+    h = HostRig(rig.tmp / "chain")
+    bound = (("chain_rows_max=100000", "chain_rows_max=50"),)
+    for args, says in (((), ""), (("x1",), ""), (("0",), "chain_rows_max"), (("1",), "chain_rows_max"), (("200",), "chain_rows_max")):
+        rc, out, err = h.run("chain", *args, bounds=bound)
+        if rc == 0 or out.rstrip().endswith("DONE") or says not in out + err:
+            problems.append(f"chain.sh {list(args)} with the journal head at 300 and a 50-row window should refuse{' naming ' + says if says else ''}: {rc} {(out + err)[-160:]}")
+    if "chain_rows_max=100000" not in (AWS / "rollout" / "host" / "chain.sh").read_text():
+        problems.append("chain.sh does not name its window chain_rows_max=100000")
+    check("H.5", "chain_sh_refuses_a_missing_start_or_a_span_over_its_window", problems)
+
+
+def host_record_on_a_fresh_host(rig):
+    problems = []
+    h = HostRig(rig.tmp / "fresh")
+    h.state["containers"]["fbx-kratos-1"] = {}
+    h.state["tx"] = {"'J_HEAD '": "J_HEAD 0 count 0", "'J_GEN '": "J_GEN none", "'SEG '": "SEG 0 max_last 0", "'WALK through '": "WALK through 0 breach NULL",
+                     "'REFINERY '": "REFINERY 21", "'KRATOS_SESSIONS active '": "KRATOS_SESSIONS active 0 total 0 identities_with_active 0",
+                     "'NOW '": "NOW 1765300000", "'KRATOS_IDENTITIES '": "KRATOS_IDENTITIES 0"}
+    h.save()
+    rc, out, err = h.run("record")
+    for want in ("KRATOS_IDENTITIES total 0", "KEYSTORE_ACCOUNTS total 0", "OPEN_GTC_ORDERS total 0", "TESTER_ACCOUNTS_WITH_OPEN_ORDERS 0"):
+        if want not in out:
+            problems.append(f"record.sh on a host with no order, account or identity should print {want!r}: {rc} {(out + err)[-200:]}")
+    if rc != 0 or out.rstrip().splitlines()[-1:] != ["DONE"]:
+        problems.append(f"record.sh on a fresh host should finish with DONE: {rc} {(out + err)[-200:]}")
+    rc, out, err = h.run("sessions")
+    if rc != 0 or "KRATOS_IDENTITIES 0" not in out or "KRATOS_IDENTITY " in out or out.rstrip().splitlines()[-1:] != ["DONE"]:
+        problems.append(f"sessions.sh on a fresh host should print zero identities and DONE: {rc} {(out + err)[-200:]}")
+    h.state["tx"]["encode(account"] = "FAIL"
+    h.save()
+    rc, out, err = h.run("record")
+    if rc == 0 or out.rstrip().endswith("DONE"):
+        problems.append(f"record.sh with the account query failing should exit non-zero without DONE: {rc}")
+    check("H.6", "record_and_sessions_print_zero_on_a_fresh_host_and_fail_on_a_failed_query", problems)
 
 
 def roll_host_scripts_are_files(rig):
@@ -2316,7 +2412,7 @@ def main():
                 roll_smoke_and_feedback, roll_follow_up, roll_close_and_release_pr, roll_host_scripts_are_files, roll_pins_commit_and_input,
                 roll_backup_fresh_at_c2, roll_waits_are_bounded, roll_close_recounts_and_reruns, roll_outage_measured, roll_probe,
                 roll_host_script_arguments, host_scripts_fail_hard, host_facts_read_the_host, host_backup_takes_its_start_from_the_last_backup,
-                host_watcher_is_bounded_and_stoppable)
+                host_watcher_is_bounded_and_stoppable, host_chain_refuses_a_wide_window, host_record_on_a_fresh_host)
     for test in serial:
         run_one(test)
     from concurrent.futures import ThreadPoolExecutor
