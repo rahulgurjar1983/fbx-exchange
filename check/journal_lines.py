@@ -1572,6 +1572,8 @@ class Replay:
         return cap is None or kept + amount <= cap
 
     def count_credit(self, account, asset, day, amount):
+        if asset not in ("BTC", "USDT"):
+            return
         counted, kept = self.credited_on(account, asset, day)
         self.deposit_daily[(account, asset)] = (counted, kept + amount)
 
