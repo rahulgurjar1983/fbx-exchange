@@ -527,10 +527,11 @@ class Rehearsal:
         for name, new in PLANTS.items():
             self.plant_stage(name)
             expect |= new
-            snap = self.measure()
             restarted = restarted or name == "sign_up_open"
             stage = {**carried, "epoch_step": 1 if restarted else 0}
-            got = set(report(judge(control_after, snap, self.facts(stage)), f"plant {name}"))
+            observed = self.facts(stage)
+            snap = self.measure()
+            got = set(report(judge(control_after, snap, observed), f"plant {name}"))
             seen = got
             if got != expect:
                 die(f"plant {name}: red checks {sorted(got)}, want exactly {sorted(expect)}")
