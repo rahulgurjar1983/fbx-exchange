@@ -894,7 +894,7 @@ IDS = ["a1" * 8, "b2" * 8, "c3" * 8]
 SESSION = "d4" * 8
 NEW_ID = "e5" * 8
 ACCOUNTS = [f"{n:016x}" for n in range(19)]
-NOW_AFTER = 1765300000
+NOW_AFTER = 1796766296
 FAR = 4102444800
 
 
@@ -905,9 +905,11 @@ def sessions_text(ids=IDS, sessions=((SESSION, FAR),), now=NOW_AFTER):
             + "KRATOS running started=x restarts=0\nKRATOS_YML sha256 5d3c82b8 revoke_hook_lines 1\nDONE\n")
 
 
-FILES = {"Caddyfile.pilot": "8653e4e9", "compose.yaml": "11111111", "compose.identity.yaml": "22222222", "compose.invites.yaml": "33333333",
-         "compose.cert.yaml": "44444444", "compose.pilot.yaml": "55555555", "compose.pilot-identity.yaml": "209668fa", "kratos.yml": "5d3c82b8",
-         "invites": "66666666"}
+FILES = {"Caddyfile.pilot": "8653e4e9a0c3d2f1", "compose.yaml": "1111111111111111", "compose.identity.yaml": "2222222222222222",
+         "compose.invites.yaml": "3333333333333333", "compose.cert.yaml": "4444444444444444", "compose.pilot.yaml": "5555555555555555",
+         "compose.pilot-identity.yaml": "209668fa11223344", "kratos.yml": "5d3c82b8634158fd", "invites": "6666666666666666"}
+STARTED_BEFORE = "2026-12-07T22:42:27.293829813Z"
+STARTED_AFTER = "2026-12-08T21:38:14.016015085Z"
 
 
 def canned(phase, commit):
@@ -916,7 +918,7 @@ def canned(phase, commit):
     lease = 13 if after else 12
     versions = "18,19,20,21" if after else "18,19,20"
     settings = "FBX_A,FBX_B,FBX_OPEN_REGISTRATION" if after else "FBX_A,FBX_B"
-    files = {**FILES, **({"compose.pilot-identity.yaml": "7e57ab1e"} if after else {})}
+    files = {**FILES, **({"compose.pilot-identity.yaml": "7e57ab1e55667788"} if after else {})}
     return {
         "record": f"T 2026-12-08T21:56:10Z\nJ_HEAD {head} count {head}\nJ_GEN 14640d6f\nSEG 3 max_last {head - 30}\n"
                   "WALK through 2712764 breach NULL\n"
@@ -927,15 +929,17 @@ def canned(phase, commit):
                   "TESTER_ACCOUNTS_WITH_OPEN_ORDERS 1\nKRATOS_SESSIONS active 1\nJOURNAL_ACCOUNTS_OPENED 19 faucet_claims_total 3 faucet_claims_by_tester_accounts 3\n"
                   "EXCH x 2026-12-08T22:42:27Z 0\nUNIT active\nDONE\n",
         "settings": f"T x\nHOST_ENV_NAMES {settings}\nPHASE_ENV_NAMES FBX_PHASE_A\nEXCH_ENV_NAMES {settings},FBX_LISTEN\n"
-                    f"SET FBX_HOLDER 1\nSET FBX_LEASE_MS 1\nSET FBX_LAUNCH_TERMS 1\nSET FBX_FEED_URL 1\nSET FBX_OPEN_REGISTRATION {2 if after else 0}\n"
+                    f"SET FBX_HOLDER 0\nSET FBX_LEASE_MS 0\nSET FBX_LAUNCH_TERMS 0\nSET FBX_FEED_URL 0\nSET FBX_OPEN_REGISTRATION {2 if after else 0}\n"
                     + "".join(f"FILE_SHA {name} {sha}\n" for name, sha in files.items())
                     + f"DROPINS none\nLEASE {lease}|holder-{lease}|2026-12-08\nDONE\n",
         "pgstate": f"T x\nJ_HEAD {head}\nSNAPSHOT_SEQ {head - 14000}\nLEASE {lease}|holder-{lease}\nSTAT journal seq_scan 212\nPG_START x\nREFINERY {versions}\nEXCH x\nDONE\n",
         "sessions": sessions_text(now=NOW_AFTER if after else NOW_AFTER - 3600),
-        "snapshots": f"T x\nHEAD {head}\nNEWEST_SNAPSHOT seq {head - 14000} time x epoch {lease}\nEXCH started=x restarts=0\nSNAPSHOT_LOG_LINES:\nEXCH_LOG_LINES 1\nDONE\n",
+        "snapshots": f"T 2026-12-08T21:12:06.622Z\nHEAD {head}\nNEWEST_SNAPSHOT seq {head - 14000} time 2026-12-08T21:00:00.037745Z epoch {lease}\n"
+                     f"SNAPSHOTS_LAST_3 {head - 42000}@19:00:00 {head - 28000}@20:00:00 {head - 14000}@21:00:00\n"
+                     f"EXCH started={STARTED_AFTER if after else STARTED_BEFORE} restarts=0\nSNAPSHOT_LOG_LINES:\nEXCH_LOG_LINES 1\nDONE\n",
         "chain": f"CHAIN count=11768 max={head} gaps=0 bad_hash=0 bad_prev=0 epochs=12..13\nDONE\n",
-        "facts": f"FACT exchange_restarts 0\nFACT exchange_started 2026-12-08T22:42:27Z\nFACT watch_done {1 if after else 0}\n"
-                 + ("FACT serve_seconds 3.6\n" if after else "")
+        "facts": f"FACT exchange_restarts 0\nFACT exchange_started {STARTED_AFTER if after else STARTED_BEFORE}\nFACT watch_done {1 if after else 0}\n"
+                 + (f"FACT serve_seconds 3.6\nFACT serve_started {STARTED_AFTER}\n" if after else "")
                  + "FACT listeners *:8000,*:8443,127.0.0.1:8080\nFACT listen_settings none\nFACT open_registration false\n"
                  + f"FACT lease {lease}|holder-{lease}\nFACT identity_migrations {'1,9,10' if after else '1,9'}\n"
                  + "FACT exchange_listening FBX_LISTEN 127.0.0.1:8080\nFACT migrations_applied 1\nFACT sqlstate_25p04 0\n"
@@ -1458,10 +1462,11 @@ def roll_w8_and_compare(rig):
         ("settings-missing", 31, "after", "settings", "HOST_ENV_NAMES FBX_A,FBX_B,FBX_OPEN_REGISTRATION", "HOST_ENV_NAMES FBX_B,FBX_OPEN_REGISTRATION"),
         ("phase-setting-new", 31, "after", "settings", "PHASE_ENV_NAMES FBX_PHASE_A", "PHASE_ENV_NAMES FBX_PHASE_A,FBX_PHASE_B"),
         ("exchange-setting-new", 31, "after", "settings", "EXCH_ENV_NAMES FBX_A,FBX_B,FBX_OPEN_REGISTRATION,FBX_LISTEN", "EXCH_ENV_NAMES FBX_A,FBX_B,FBX_OPEN_REGISTRATION,FBX_LISTEN,FBX_SURPRISE"),
-        ("setting-set-twice", 31, "after", "settings", "SET FBX_HOLDER 1", "SET FBX_HOLDER 2"),
-        ("caddyfile-changed", 31, "after", "settings", "FILE_SHA Caddyfile.pilot 8653e4e9", "FILE_SHA Caddyfile.pilot deadbeef"),
-        ("invites-changed", 31, "after", "settings", "FILE_SHA invites 66666666", "FILE_SHA invites 77777777"),
-        ("file-gone", 31, "after", "settings", "FILE_SHA kratos.yml 5d3c82b8\n", ""),
+        ("setting-set-twice", 31, "after", "settings", "SET FBX_HOLDER 0", "SET FBX_HOLDER 1"),
+        ("caddyfile-changed", 31, "after", "settings", "FILE_SHA Caddyfile.pilot 8653e4e9a0c3d2f1", "FILE_SHA Caddyfile.pilot deadbeefa0c3d2f1"),
+        ("invites-changed", 31, "after", "settings", "FILE_SHA invites 6666666666666666", "FILE_SHA invites 7777777777777777"),
+        ("file-gone", 31, "after", "settings", "FILE_SHA kratos.yml 5d3c82b8634158fd\n", ""),
+        ("serve-measured-for-the-old-process", 22, "after", "facts", f"FACT serve_started {STARTED_AFTER}", f"FACT serve_started {STARTED_BEFORE}"),
         ("dropin-added", 31, "after", "settings", "DROPINS none", "DROPINS override.conf"),
         ("exchange-listens-elsewhere", 33, "after", "facts", "FACT exchange_listening FBX_LISTEN 127.0.0.1:8080", "FACT exchange_listening FBX_LISTEN 0.0.0.0:8080"),
         ("no-migrations-line", 33, "after", "facts", "FACT migrations_applied 1", "FACT migrations_applied 0"),
@@ -1489,6 +1494,7 @@ def roll_w8_and_compare(rig):
             target.write_text(new + "\n")
         else:
             p.host(phase, file, lambda t, o=filled(old), w=filled(new): swap(t, o, w))
+        (p.config / "pilot-rollout-r" / "after" / "taken").unlink(missing_ok=True)
         rc, out, err = p.go() if n == 0 else p.go(step="U7")
         ended = [l for l in p.record("r") if l["step"] == "U7" and l["event"] == "end"]
         if rc != code or not ended or ended[-1]["exit"] != code:
@@ -1499,6 +1505,7 @@ def roll_w8_and_compare(rig):
             target.unlink()
         else:
             target.write_text(kept)
+    (p.config / "pilot-rollout-r" / "after" / "taken").unlink(missing_ok=True)
     rc, out, err = p.go(step="U7")
     if rc != 0:
         problems.append(f"with every plant put back U7 should pass again: {rc} {(out + err)[-250:]}")
@@ -1516,6 +1523,7 @@ def roll_w8_and_compare(rig):
             problems.append(f"both-empty {prefix}: the canned {file} has no such line")
         b.write_text(blank(kb))
         a.write_text(blank(ka))
+        (p.config / "pilot-rollout-r" / "after" / "taken").unlink(missing_ok=True)
         rc, out, err = p.go(step="U7")
         if rc != code:
             problems.append(f"both sides empty for {prefix} ({file}): U7 exited {rc}, not {code}: {(out + err)[-200:]}")
@@ -2006,9 +2014,19 @@ with open(os.path.join(root, "docker.log"), "a") as log:
     log.write(" ".join(a) + "\n")
 if st.get("fail"):
     sys.exit("Cannot connect to the Docker daemon")
+phase = None
+if "restart" in st:
+    import time
+    r = st["restart"]
+    t = time.time() - r["t0"]
+    phase = "old" if t < r["gone"] else "absent" if t < r["new"] else "new"
 if a[0] == "inspect":
     fmt, name = a[2], a[3]
     c = st["containers"].get(name)
+    if name == "fbx-exchange-1" and phase == "absent":
+        sys.exit(f"Error: No such object: {name}")
+    if name == "fbx-exchange-1" and phase == "new":
+        c = {**c, "started": st["restart"]["new_started"]}
     if c is None:
         sys.exit(f"Error: No such object: {name}")
     out = fmt
@@ -2112,6 +2130,28 @@ TCP = ("  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrn
        "   0: 00000000000000000000000000000000:20FB 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000 65532 0 5 1\n")
 
 
+FAKE_UNIT = r"""#!/usr/bin/env python3
+import json, os, sys, time
+st = json.load(open(os.path.join(os.environ["FAKE_HOST"], "state.json")))
+r = st.get("restart")
+if not r:
+    print("active")
+    sys.exit(0)
+t = time.time() - r["t0"]
+print("active" if t < r["leave"] or t >= r["new"] else "deactivating")
+sys.exit(0 if t < r["leave"] or t >= r["new"] else 3)
+"""
+FAKE_NSENTER = r"""#!/usr/bin/env python3
+import json, os, sys, time
+st = json.load(open(os.path.join(os.environ["FAKE_HOST"], "state.json")))
+r = st["restart"]
+t = time.time() - r["t0"]
+up = t < r["gone"] or t >= r["serves"]
+sys.stdout.write("200" if up else "000")
+sys.exit(0 if up else 7)
+"""
+
+
 class HostRig:
     def __init__(self, tmp):
         self.tmp = tmp
@@ -2120,7 +2160,8 @@ class HostRig:
                   tmp / "var" / "tmp" / "fbx-r"):
             d.mkdir(parents=True, exist_ok=True)
         (self.bin / "docker").write_text(FAKE_DOCKER_HOST)
-        (self.bin / "systemctl").write_text("#!/usr/bin/env bash\necho active\n")
+        (self.bin / "systemctl").write_text(FAKE_UNIT)
+        (self.bin / "nsenter").write_text(FAKE_NSENTER)
         (self.pg / "psql").write_text(FAKE_PSQL)
         (self.pg / "pg_dump").write_text(FAKE_PG_DUMP)
         (self.pg / "pg_restore").write_text(FAKE_PG_RESTORE)
@@ -2283,6 +2324,80 @@ def host_backup_takes_its_start_from_the_last_backup(rig):
     check("H.3", "backup_starts_after_the_previous_backup_refuses_a_gap_and_bounds_pg_dump", problems)
 
 
+def host_watcher_times_the_new_exchange(rig):
+    problems = []
+    import time
+    from datetime import datetime, timezone
+    h = HostRig(rig.tmp / "restart")
+    h.state["containers"]["fbx-exchange-1"]["started"] = "2026-12-07T22:42:27.293829813Z"
+    h.state["containers"]["fbx-net-1"]["pid"] = 4242
+    t0 = time.time()
+    new = 4.5
+    h.state["restart"] = {"t0": t0, "leave": 1.5, "gone": 3.5, "new": new, "serves": new + 0.8,
+                          "new_started": datetime.fromtimestamp(t0 + new, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f000Z")}
+    h.save()
+    h.script("warm")
+    w = h.script("watch", bounds=(("watch_after_s=300", "watch_after_s=6"),))
+    p = subprocess.Popen(["bash", str(w)], env=h.env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    try:
+        rc = p.wait(timeout=40)
+    except subprocess.TimeoutExpired:
+        os.killpg(p.pid, 9)
+        rc = None
+    log = text(w.parent / "watch.log")
+    if rc != 0 or "WATCH end" not in log:
+        problems.append(f"the watcher did not end after the restart: {rc} {log[-300:]!r}")
+    if "000000" in log:
+        problems.append(f"the watcher logged a doubled 000 code: {[l for l in log.splitlines() if '000000' in l][:1]}")
+    first = [l for l in log.splitlines() if "FIRST markets 200" in l]
+    if len(first) != 1 or "2026-12-07T22:42:27" in first[0]:
+        problems.append(f"FIRST markets 200 must be the new exchange's, not the old one still answering while the unit deactivates: {first}")
+    rc, out, err = h.run("facts", "r")
+    serve = re.search(r"^FACT serve_seconds ([0-9.]+)$", out, re.M)
+    started = re.search(r"^FACT serve_started (\S+)$", out, re.M)
+    if rc != 0 or not serve or not 0 < float(serve.group(1)) < 5 or not started or started.group(1) != h.state["restart"]["new_started"]:
+        problems.append(f"facts.sh should time the new exchange from its start (about 0.8 s here), not the old one: {rc} "
+                        f"{serve.group(0) if serve else 'no serve_seconds'} {started.group(0) if started else 'no serve_started'}")
+    (w.parent / "watch.log").write_text(
+        "2026-12-08T21:37:54.661Z UNIT left active: deactivating; last keep-warm pass done\n"
+        "2026-12-08T21:37:54.836Z FIRST markets 200 (exchange running started=2026-12-07T22:42:27.29Z restarts=0)\n"
+        "2026-12-08T21:39:00.000Z WATCH end; rewarms=0\n")
+    rc, out, err = h.run("facts", "r")
+    if "FACT serve_seconds" in out:
+        problems.append(f"facts.sh took a FIRST line of an exchange started before the unit left active (the live p10 log): {out[:200]!r}")
+    check("H.7", "the_watcher_and_facts_time_only_the_exchange_started_after_the_unit_left_active", problems)
+
+
+def roll_u7_rerun_keeps_the_first_after_record(rig):
+    problems = []
+    a = RollRig(rig.tmp / "transient")
+    bad = run_to_w8(a)
+    a.go(step="W8")
+    a.host("after", "facts", lambda t: swap(t, "FACT watch_done 1", "FACT watch_done 0"))
+    rc, out, err = a.go(step="U7")
+    if rc != 22:
+        problems.append(f"a watcher that had not finished should stop U7 with 22: {bad} {rc} {(out + err)[-200:]}")
+    a.host("after", "facts", lambda t: swap(t, "FACT watch_done 0", "FACT watch_done 1"))
+    a.host("after", "sessions", lambda t: sessions_text(ids=IDS[1:]))
+    rc, out, err = a.go()
+    takes = [n for n in a.ssh_names() if n in ("record", "sessions", "settings", "pgstate", "snapshots", "chain")]
+    if rc != 75 or takes:
+        problems.append(f"a rerun of all after U7 stopped should take facts again and keep the first after-record (no {takes}), then pass U7: "
+                        f"{rc} {(out + err)[-300:]}")
+    b = RollRig(rig.tmp / "loss")
+    run_to_w8(b)
+    b.go(step="W8")
+    b.host("after", "sessions", lambda t: sessions_text(ids=IDS[1:]))
+    rc, out, err = b.go(step="U7")
+    if rc != 24:
+        problems.append(f"an identity gone at the first after-record should stop U7 with 24: {rc}")
+    b.host("after", "sessions", lambda t: sessions_text())
+    rc, out, err = b.go()
+    if rc != 24:
+        problems.append(f"a rerun must not replace the after-record taken right after the restart with a later one that hides a loss: {rc} {(out + err)[-200:]}")
+    check("R.22", "a_u7_rerun_retakes_facts_and_keeps_the_first_after_record", problems)
+
+
 def host_watcher_is_bounded_and_stoppable(rig):
     problems = []
     import time
@@ -2412,7 +2527,8 @@ def main():
                 roll_smoke_and_feedback, roll_follow_up, roll_close_and_release_pr, roll_host_scripts_are_files, roll_pins_commit_and_input,
                 roll_backup_fresh_at_c2, roll_waits_are_bounded, roll_close_recounts_and_reruns, roll_outage_measured, roll_probe,
                 roll_host_script_arguments, host_scripts_fail_hard, host_facts_read_the_host, host_backup_takes_its_start_from_the_last_backup,
-                host_watcher_is_bounded_and_stoppable, host_chain_refuses_a_wide_window, host_record_on_a_fresh_host)
+                host_watcher_is_bounded_and_stoppable, host_chain_refuses_a_wide_window, host_record_on_a_fresh_host,
+                host_watcher_times_the_new_exchange, roll_u7_rerun_keeps_the_first_after_record)
     for test in serial:
         run_one(test)
     from concurrent.futures import ThreadPoolExecutor
