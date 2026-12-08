@@ -325,7 +325,8 @@ fn a_five_key_limits_map_is_read_and_written_exactly() {
     round_trips(&changed).expect("the five-key limits_changed control");
     for record in [&launch, &changed] {
         for (what, planted) in five_key_plants(record) {
-            assert!(round_trips(&planted).is_err(), "{what} is taken");
+            let text = serde_json::to_string(&planted).expect("JSON");
+            assert!(Record::parse_line(&text).is_err(), "{what} is read");
         }
     }
     let four = record_of("launch", 0);
