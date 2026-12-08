@@ -36,20 +36,23 @@ while [ "$(unit)" = active ]; do
 done
 warm quick "$d/keepwarm.log"
 log "UNIT left active: $(unit); last keep-warm pass done; last SEQSCAN line: $(grep SEQSCAN "$d/keepwarm.log" | tail -1 || true)"
-tleft=$(date -u +%FT%TZ); end=$(( $(date +%s) + watch_after_s )); last=""; lastrc=""; first200=""; measured=""; rewarm=0
+left_s=$(date +%s.%N); end=$(( $(date +%s) + watch_after_s )); last=""; lastrc=""; first200=""; measured=""; rewarm=0
+after_left() { local at; at="$(date -u -d "$1" +%s.%N 2>/dev/null)" || return 1; awk -v a="$at" -v b="$left_s" 'BEGIN { exit !(a > b) }'; }
 while [ "$(date +%s)" -lt $end ]; do
   ex=$(docker inspect -f '{{.State.Status}} started={{.State.StartedAt}} restarts={{.RestartCount}}' fbx-exchange-1 2>/dev/null || echo absent)
   pid=$(docker inspect -f '{{.State.Pid}}' fbx-net-1 2>/dev/null || echo 0)
-  code=000; if [ "${pid:-0}" != 0 ]; then code=$(nsenter -t "$pid" -n curl -s -o /dev/null --max-time 1 -w '%{http_code}' http://127.0.0.1:8080/v1/markets 2>/dev/null || echo 000); fi
+  code=000; if [ "${pid:-0}" != 0 ]; then code=$(nsenter -t "$pid" -n curl -s -o /dev/null --max-time 1 -w '%{http_code}' http://127.0.0.1:8080/v1/markets 2>/dev/null) || true; fi
+  [[ "$code" =~ ^[0-9]{3}$ ]] || code=000
+  started=$(sed -nE 's/.*started=([^ ]+).*/\1/p' <<<"$ex")
   now="exch=[$ex] markets=$code unit=$(unit)"
   if [ "$now" != "$last" ]; then log "$now"; last="$now"; fi
-  if [ -z "$measured" ] && [ "$(docker inspect -f '{{.State.Health.Status}}' fbx-postgres-1 2>/dev/null || true)" = healthy ] && [[ "$(docker inspect -f '{{.State.StartedAt}}' fbx-postgres-1 2>/dev/null || true)" > "$tleft" ]]; then
+  if [ -z "$measured" ] && [ "$(docker inspect -f '{{.State.Health.Status}}' fbx-postgres-1 2>/dev/null || true)" = healthy ] && after_left "$(docker inspect -f '{{.State.StartedAt}}' fbx-postgres-1 2>/dev/null || true)"; then
     warm measure "$L"; measured=1
   fi
   rc=$(sed -nE 's/.*restarts=([0-9]+).*/\1/p' <<<"$ex")
   if [ -n "$rc" ] && [ -n "$lastrc" ] && [ "$rc" -gt "$lastrc" ]; then log "EXCHANGE RESTARTED ($lastrc -> $rc): re-warm indexes now"; warm indexes "$L"; rewarm=$((rewarm+1)); fi
   if [ -n "$rc" ]; then lastrc=$rc; fi
-  if [ -z "$first200" ] && [ "$code" = 200 ]; then first200=1; log "FIRST markets 200 (exchange $ex)"; fi
+  if [ -z "$first200" ] && [ "$code" = 200 ] && [ -n "$started" ] && after_left "$started"; then first200=1; log "FIRST markets 200 (exchange $ex)"; fi
   sleep 0.25
 done
 log "WATCH end; rewarms=$rewarm; SEQSCAN $(seqscan)"

@@ -747,7 +747,8 @@ A destructive migration is not checked here: the nightly `upgrade-rehearsal` job
 It stops at the first failure and says where; the journal `pilot-rollout-<id>.jsonl` holds each
 step's begin and end. Run the same command again to resume: finished steps are skipped. F1 to F3
 exit 75 until they are due; run it again then. Stop conditions of U7 are exit codes: 21 restart count
-not 0, 22 time to serve over `START_BOUND` or the watcher unfinished, 23 chain gap, bad hash or
+not 0, 22 time to serve over `START_BOUND`, not measured, measured for another process than the
+one running, or the watcher unfinished, 23 chain gap, bad hash or
 bad prev, head not the row count, generation or archive walk changed, 24 an identity or key store
 account of the before-record gone, 25 an active Kratos session of the before-record gone before it
 expires, 26 open orders changed, 27 an uninvited
@@ -771,6 +772,21 @@ and `after/record.txt` with the journal's `order_accepted`, `order_cancelled` an
 after the before-record's `J_HEAD`: if every difference is a tester's own order, nothing was
 lost and the owner decides how to go on; the command has no override. There is no rollback, wipe or open sign-up in this command; section G of the p9
 procedure stays a manual one-way door.
+
+The time to serve counts only an exchange started after the unit left active: while the unit is
+`deactivating` the old exchange still answers for a moment, and its 200 is not the new process's
+(p10's first run, 2026-12-08, stopped at U7 with 82,527 s for that reason; the true figure was
+3.83 s). `facts.sh` reports `serve_started`, and U7 needs it to be the running exchange's start.
+
+When U7 stops on a comparison, read `compare.txt` and the files under `after/`. Running the same
+`all` command again takes `facts.sh` again and compares again, so a fact that was not ready yet
+(the watcher still running) can pass; the rest of the after-record (record, settings, pgstate,
+sessions, snapshots, chain, sign-up), taken right after the restart, is kept, so a later take cannot
+hide a loss; the earlier `compare.txt` is kept beside it with its time. There is no flag that skips
+a check. The scripts come from the pinned commit, so a bug in a measurement script found during a
+rollout is not fixed in that rollout: the owner closes it by hand with the direct steps (U8 to U12,
+F1 to F3) and writes in the record file why U7 was passed by hand and what was checked instead; the
+fix ships in the next release.
 
 After the run, the owner reads the feedback and marks it read by hand on the host:
 `sudo /opt/fbx/deploy/pilot-feedback.sh`. It shows the smoke's rows too (tagged `rollout smoke`).

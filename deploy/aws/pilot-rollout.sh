@@ -723,13 +723,19 @@ u7() {
     sleep "$every"
   done
   printf '%s\n' "$facts" > "$rolldir/after/facts.txt"
-  for name in record settings pgstate sessions snapshots; do
-    host_script "$name" > "$rolldir/after/$name.txt"
-  done
-  head="$(sed -nE 's/^J_HEAD ([0-9]+) .*/\1/p' "$rolldir/before/record.txt")"
-  host_script chain "$((head > 1000 ? head - 1000 : 1))" > "$rolldir/after/chain.txt"
-  python3 -I "$root/check/pilot_signup_closed.py" "https://$domain" > "$rolldir/signup-after.txt" 2>&1 || true
-  AWS_PROFILE=fbx-pilot aws cloudwatch describe-alarms --region us-east-1 --query "MetricAlarms[?StateValue=='ALARM'].AlarmName" --output text > "$rolldir/alarms-after.txt"
+  if [ -f "$rolldir/after/taken" ]; then
+    echo "U7 runs again: facts.sh is taken again; the after-record of $(cat "$rolldir/after/taken") (record, settings, pgstate, sessions, snapshots, chain, sign-up) is kept"
+    cp "$rolldir/compare.txt" "$rolldir/compare-$(date -u +%Y%m%dT%H%M%SZ).txt"
+  else
+    for name in record settings pgstate sessions snapshots; do
+      host_script "$name" > "$rolldir/after/$name.txt"
+    done
+    head="$(sed -nE 's/^J_HEAD ([0-9]+) .*/\1/p' "$rolldir/before/record.txt")"
+    host_script chain "$((head > 1000 ? head - 1000 : 1))" > "$rolldir/after/chain.txt"
+    python3 -I "$root/check/pilot_signup_closed.py" "https://$domain" > "$rolldir/signup-after.txt" 2>&1 || true
+    AWS_PROFILE=fbx-pilot aws cloudwatch describe-alarms --region us-east-1 --query "MetricAlarms[?StateValue=='ALARM'].AlarmName" --output text > "$rolldir/alarms-after.txt"
+    date -u +%FT%TZ > "$rolldir/after/taken"
+  fi
   code=0
   python3 -I "$here/rollout/compare.py" "$rolldir" "$input" "$root/crates/fbx-budget/src/lib.rs" | tee "$rolldir/compare.txt" || code="${PIPESTATUS[0]}"
   [ "$code" = 0 ] || { echo "STOP U7: the comparison failed with exit $code" >&2; return "$code"; }
