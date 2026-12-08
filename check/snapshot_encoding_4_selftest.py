@@ -556,6 +556,14 @@ def pilot_rules_tests(out):
         r = run(changed, out)
         if r.returncode == 0 or fragment not in r.stdout:
             failures.append(f"pilot-rules plant {name}: {r.stdout.strip()}")
+    spec_1m = json.loads((HERE / "snapshot_encoding_4_mainnet_state.json").read_text())
+    r = run(spec_1m, out)
+    if r.returncode != 0:
+        failures.append(f"spec 1m's pilot map, the control for plan 1zs's two without plan 1zr's four, is refused: {r.stdout.strip()}")
+    spec_1m["pilot"].update(deposit_day=copy.deepcopy(state["pilot"]["deposit_day"]), deposit_daily=[])
+    r = run(spec_1m, out)
+    if r.returncode == 0 or "pilot: keys" not in r.stdout:
+        failures.append(f"pilot-rules plant plan 1zs's two without plan 1zr's four: {r.stdout.strip()}")
     return failures
 
 
