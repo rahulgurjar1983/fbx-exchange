@@ -2356,36 +2356,6 @@ impl App {
         }
     }
 
-    /// Deletes the feedback past `FEEDBACK_RETENTION` once at once, then every
-    /// `FEEDBACK_EXPIRY_EVERY`, `FEEDBACK_EXPIRY_BATCH` rows a statement (plan 1zw). A run that
-    /// deleted something reports `feedback expiry: <n> deleted`, a count only; one that failed
-    /// reports `feedback expiry: failed` and is tried again at the next turn. It never ends.
-    pub fn feedback_expiry(
-        &self,
-        report: impl Fn(&str) + Send + Sync + 'static,
-    ) -> impl Future<Output = String> + Send + 'static {
-        let state = Arc::clone(&self.state);
-        async move {
-            let mut every = tokio::time::interval(fbx_budget::FEEDBACK_EXPIRY_EVERY);
-            every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                every.tick().await;
-                match state
-                    .keys
-                    .expire_feedback(
-                        fbx_budget::FEEDBACK_RETENTION,
-                        fbx_budget::FEEDBACK_EXPIRY_BATCH,
-                    )
-                    .await
-                {
-                    Ok(0) => {}
-                    Ok(n) => report(&format!("feedback expiry: {n} deleted")),
-                    Err(_e) => report("feedback expiry: failed"),
-                }
-            }
-        }
-    }
-
     /// Waits until the service task has ended: the writer stopped after a failure and answers
     /// nothing more, so the process should exit and be started again. Gives the cause.
     pub async fn stopped(&self) -> String {

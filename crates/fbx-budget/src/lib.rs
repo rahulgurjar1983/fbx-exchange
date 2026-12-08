@@ -220,6 +220,11 @@ pub const FEEDBACK_RETENTION: Duration = ms(7_776_000_000);
 pub const FEEDBACK_EXPIRY_EVERY: Duration = ms(3_600_000);
 /// The most feedback rows one expiry statement deletes (plan 1zw).
 pub const FEEDBACK_EXPIRY_BATCH: i64 = 500;
+/// The server-side statement and lock timeout on the feedback expiry's own connection, a little
+/// under [`FEEDBACK_EXPIRY_WAIT`] so the server ends a stalled statement first (plan 1zw).
+pub const FEEDBACK_EXPIRY_BOUND: Duration = ms(2_000);
+/// The client bound on each statement of the feedback expiry (plan 1zw).
+pub const FEEDBACK_EXPIRY_WAIT: Duration = ms(2_500);
 /// The most characters one feedback message holds.
 pub const FEEDBACK_MAX_CHARS: usize = 2_000;
 /// The most characters of a browser's name a feedback message keeps.

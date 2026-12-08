@@ -1088,8 +1088,12 @@ async fn probe_chronyc(chronyc: &str) -> Result<(), String> {
     }
 }
 
-fn watch_feedback_expiry(app: &App, watched: &mut tokio::task::JoinSet<String>) {
-    let expiry = app.feedback_expiry(report_line);
+fn watch_feedback_expiry(
+    keys_url: String,
+    clock: Arc<SystemClock>,
+    watched: &mut tokio::task::JoinSet<String>,
+) {
+    let expiry = fbx_api::support::feedback_expiry(keys_url, clock, report_line);
     watched.spawn(async move {
         expiry.await;
         "the feedback expiry stopped".to_owned()
@@ -1797,6 +1801,7 @@ async fn run() -> Result<ExitCode, String> {
     ))
     .await?;
     let walk_clock = Arc::clone(&clock);
+    let expiry_clock = Arc::clone(&clock);
     let app = App::start(
         writer,
         clock,
@@ -1812,7 +1817,7 @@ async fn run() -> Result<ExitCode, String> {
     .await?;
     let walk =
         held_for_test(app.archive_walk(s.journal_url.clone(), walk_store, walk_clock, report_line));
-    watch_feedback_expiry(&app, &mut watched);
+    watch_feedback_expiry(s.keys_url.clone(), expiry_clock, &mut watched);
     let kratos = s
         .kratos
         .map(|(kratos, _)| (kratos, s.registration_invites, s.open_registration));
