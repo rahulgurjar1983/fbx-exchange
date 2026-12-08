@@ -5,6 +5,7 @@ import os
 import re
 import secrets
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -223,6 +224,14 @@ def start_bound_s():
     return int(found[0].replace("_", "")) / 1000
 
 
+def free_port():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
 def bare(x):
     if isinstance(x, dict):
         return {k: bare(v) for k, v in x.items() if k not in ("watermark", "generation")}
@@ -305,7 +314,7 @@ class Rehearsal:
         try:
             status, _, body = self.raw("GET", "/v1/markets")
             return status, json.loads(body or b"null")
-        except (OSError, ValueError):
+        except (OSError, ValueError, http.client.HTTPException):
             return None, None
 
     def populate(self):
@@ -425,9 +434,9 @@ class Rehearsal:
         r = self.compose("up", "-d", "--wait", "--no-build", "front", "mailpit", timeout=1800)
         if r.returncode != 0:
             die(f"the from stack did not come up: {r.stderr[-1500:]}\n{self.compose('logs', '--no-color', '--tail', '60').stdout[-3000:]}")
-        self.stack.base = f"http://127.0.0.1:{self.stack.port('exchange', 8081)}"
+        self.stack.base = f"http://127.0.0.1:{self.env['FBX_PORT']}"
         self.stack.auth = self.stack.base + "/auth"
-        self.stack.mailpit = f"http://127.0.0.1:{self.stack.port('mailpit', 8025)}"
+        self.stack.mailpit = f"http://127.0.0.1:{self.env['FBX_MAIL_PORT']}"
         self.populate()
         seq1 = self.psql("journal", "SELECT line FROM journal WHERE seq = 1")
         if '"kind":"launch"' not in seq1:
@@ -602,7 +611,7 @@ def main():
                  "-f", str(HERE / "upgrade_rehearsal.compose.yaml")]
         pil.FILES = files
         env = {**os.environ, "FBX_SECRETS": str(secrets_dir), "FBX_INVITES_DIR": str(invites_dir), "FBX_ENVIRONMENT": "certification",
-               "FBX_SEAL_INTERVAL_MS": "500", "FBX_UID": str(os.getuid()), "FBX_GID": str(os.getgid()), "FBX_PORT": "", "FBX_MAIL_PORT": "",
+               "FBX_SEAL_INTERVAL_MS": "500", "FBX_UID": str(os.getuid()), "FBX_GID": str(os.getgid()), "FBX_PORT": str(free_port()), "FBX_MAIL_PORT": str(free_port()),
                "FBX_TAG": project, "FBX_PAGE_FIXTURE": str(fixture), "FBX_SMOKE_CHRONYC": str(ROOT / "check" / "fixtures" / "trusted-chronyc")}
         for v in ("FBX_LAUNCH_TERMS", "FBX_HOLDER", "FBX_LEASE_MS", "FBX_OPEN_REGISTRATION"):
             env.pop(v, None)

@@ -665,6 +665,14 @@ run is about 150 runner-minutes; on 3 slots expect about 55 to 75 minutes when n
 set `FBX_ROLLOUT_WITHOUT_EVIDENCE="<why>"` for W1 and W8; the step records `"evidence":"override"`,
 the reason and the script's answer in its `begin` line.
 
+**The upgrade rehearsal is part of that evidence (plan 1zu).** The FULL class holds the job
+`upgrade-rehearsal`: it builds the release the pilot runs, named by the one commit in
+`deploy/aws/pilot-release`, and the commit under test, starts the first on volumes, stops it with
+the volumes kept, starts the second on them, and compares 15 named checks, then plants six breaks
+and needs each red. A pull request never runs it. After a rollout, change `deploy/aws/pilot-release`
+to the commit now live in a pull request of its own (docs class, no other job runs). To run it by
+hand on an idle box: `python3 -I check/upgrade_rehearsal.py --plants` (not between 10:30 and 13:30 AEDT).
+
 **Steps.**
 
 1. **Offline.** `check/pilot_deploy.sh` and `python3 -I check/pilot_identity_local.py`. Gate: every
