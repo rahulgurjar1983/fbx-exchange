@@ -2303,6 +2303,17 @@ def deposit_day_plants():
     return refused, taken
 
 
+def gas_credit_problems():
+    jl = modules()[0]
+    eth_in = mk("deposit_credited", {"block": block("eth credit", 26403790), "identity": identity(10**15, 9, DD_NET, ANVIL_ADDRESSES[1], None, "eth credit"), "occurrence": 1, "origin": [eth_address("rahul wallet 2")], "rail": DD_ETH}, at(1504), SEAT_A, "eth credit")
+    doc = pilot_mutated("rehearsal_deposit_day", end_with("credit B 1"), append(eth_in))()
+    journal = jl.Journal("gas credit", stage=jl.MAINNET_FILE_STAGE)
+    with contextlib.redirect_stdout(io.StringIO()):
+        jl.run(journal, doc["journals"][PILOT_JOURNALS.index("rehearsal_deposit_day")]["lines"])
+    counted = sorted({asset for _, asset in journal.replay.deposit_daily})
+    return [] if counted == ["USDT"] else [f"replay counts {counted} toward deposit_day after a USDT credit and an ETH credit, not USDT alone (plan 1zs, BTC and USDT only)"]
+
+
 def put_origin(record, origin):
     record = copy.deepcopy(record)
     record["body"]["origin"] = [origin]
@@ -3015,6 +3026,9 @@ def main():
         for failure in cross_rail_nonce_checks():
             fails += 1
             print(f"FAIL cross-rail nonce reservation: {failure}")
+        for failure in gas_credit_problems():
+            fails += 1
+            print(f"FAIL a gas-asset credit: {failure}")
         refusing, taking = mainnet_plants()
         refusing.update(mainnet_generic_plants())
         for what, (build, fragment, *also) in refusing.items():
