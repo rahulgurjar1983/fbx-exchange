@@ -313,6 +313,7 @@ for want in "host_key_checking = True" "pipelining = True"; do
   grep -qxF "$want" "$copy/ansible/ansible.cfg" || { echo "FAIL: deploy/aws/ansible/ansible.cfg lacks $want" >&2; exit 1; }
 done
 grep -q "^ansible-ssh-args -o UserKnownHostsFile=$fake/config/pilot-known_hosts -o StrictHostKeyChecking=yes " "$fake/log" || { cat "$fake/log"; echo "FAIL: pilot-play.sh did not pass its known hosts file and strict host key checking" >&2; exit 1; }
+grep -q "^ansible-ssh-args .* -o IdentitiesOnly=yes\( \|$\)" "$fake/log" || { cat "$fake/log"; echo "FAIL: pilot-play.sh did not pass -o IdentitiesOnly=yes to ssh" >&2; exit 1; }
 if grep -q '^ansible-playbook .*custody_listeners' "$fake/log"; then cat "$fake/log"; echo "FAIL: pilot-play.sh passed custody_listeners with no leaf keys" >&2; exit 1; fi
 echo "PASS: pilot-play.sh refuses a caller environment holding any ANSIBLE_* variable (exit 2) before any call, and runs Ansible with a fixed environment and ANSIBLE_CONFIG pinned to deploy/aws/ansible/ansible.cfg, which holds host key checking and pipelining"
 
@@ -429,5 +430,6 @@ python3 -I "$root/check/iam_param_reads.py" "$module"
 
 shellcheck "$aws/pilot-tf.sh" "$aws/pilot-play.sh" "$aws/push-images.sh" "$aws/pilot-iam-check.sh" "$aws/ses-smtp-key.sh" "$aws/pilot-rollout.sh" "$root/check/pilot_deploy.sh" "$root/check/push_images_selftest.sh"
 shellcheck -e SC2034 "$aws/pilot-kratos-admin.sh"
-shellcheck -e SC1091,SC2154 "$aws/pilot-smoke-invite.sh" "$aws/pilot-smoke-cleanup.sh" "$aws/pilot-reset-identity.sh"
+python3 -I "$root/check/pilot_feedback_selftest.py"
+shellcheck -e SC1091,SC2154 "$aws/pilot-smoke-invite.sh" "$aws/pilot-smoke-cleanup.sh" "$aws/pilot-reset-identity.sh" "$aws/pilot-feedback.sh"
 echo "PASS: shellcheck pilot-tf.sh pilot-play.sh push-images.sh pilot-iam-check.sh ses-smtp-key.sh pilot-rollout.sh pilot_deploy.sh push_images_selftest.sh, and the host's pilot-kratos-admin.sh, pilot-smoke-invite.sh, pilot-smoke-cleanup.sh and pilot-reset-identity.sh"

@@ -30,6 +30,8 @@ https://{{ pilot_domain }} {
 		}
 	}
 	handle {
+		@text path /llms.txt
+		header @text Content-Type "text/plain; charset=utf-8"
 		header {
 			Content-Security-Policy "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'"
 			X-Content-Type-Options nosniff

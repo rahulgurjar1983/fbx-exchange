@@ -41,6 +41,10 @@
 //!   authorities), `FBX_CHRONYC` (default `chronyc`) and `FBX_S3_PATH_STYLE` (`1` for
 //!   path-style bucket addresses, `0` otherwise).
 //! - Optional: `FBX_REGISTRATION_INVITES`, the path to the registration invite file; requires Kratos.
+//! - Optional: `FBX_OPEN_REGISTRATION`, `true` or `false` (default `false`); requires Kratos.
+//!   `true` lets any address register, under the per-network, per-address and daily limits of
+//!   `fbx_api::sign_up`, and then the invite file is not read. `false` keeps the invite file as
+//!   it is.
 //! - Optional: `FBX_LAUNCH_TERMS`, the path to a test journal's custody terms (spec 1z): an
 //!   owner-only JSON file of `operators`, `rails` and, both or neither, `limits` and `markets`.
 //!   An empty journal is launched at record format 2 with them; a journal launched with equal
@@ -122,6 +126,12 @@
 //! and are refused in production before they connect: production keys come from the page, which
 //! journals a key's creation first (spec 1b, section 1).
 
+//! `fbx-exchange feedback [--all]` prints the feedback testers sent, one JSON line each, oldest
+//! first, `{"id","received_at","identity","account","view","agent","may_reply","message"}`: only
+//! what no earlier run printed, which it marks printed, or all of it with `--all`, which marks
+//! nothing. It reads `FBX_KEYS_URL`, installs the key store's schema if it is missing, and
+//! touches no journal.
+
 mod internal_tls;
 mod listeners;
 
@@ -179,9 +189,10 @@ async fn main() -> ExitCode {
         ["install"] => install().await.map(|()| ExitCode::SUCCESS),
         ["check-feed"] => check_feed().await,
         ["key", rest @ ..] => key(rest).await.map(|()| ExitCode::SUCCESS),
+        ["feedback", rest @ ..] => feedback(rest).await.map(|()| ExitCode::SUCCESS),
         ["check-records", rest @ ..] => check_records(rest).await,
         _ => Err(
-            "usage: fbx-exchange [install | check-feed | key create | key revoke | check-records [<generation>:<seq> ...]]"
+            "usage: fbx-exchange [install | check-feed | key create | key revoke | feedback [--all] | check-records [<generation>:<seq> ...]]"
                 .to_owned(),
         ),
     };
@@ -198,6 +209,7 @@ async fn main() -> ExitCode {
 /// Each configured listener requires its corresponding `FBX_<ROLE>_CA` and
 /// `FBX_<ROLE>_LEAF_KEYS`, a comma-separated list of SHA-256 SPKI hex digests.
 /// `FBX_INTERNAL_CERT` and `FBX_INTERNAL_KEY` name the shared server certificate and key.
+#[expect(clippy::struct_excessive_bools, reason = "one flag for each setting")]
 struct Settings {
     journal_url: String,
     keys_url: String,
@@ -225,6 +237,7 @@ struct Settings {
     pilot: Option<(String, String, String, String, String)>,
     kratos: Option<(Kratos, SessionConfig)>,
     registration_invites: Option<std::path::PathBuf>,
+    open_registration: bool,
 }
 
 fn setting(name: &str) -> Result<Option<String>, String> {
@@ -571,8 +584,27 @@ impl Settings {
             kratos: kratos()?,
             registration_invites: setting("FBX_REGISTRATION_INVITES")?
                 .map(std::path::PathBuf::from),
+            open_registration: match setting("FBX_OPEN_REGISTRATION")?.as_deref() {
+                None | Some("false") => false,
+                Some("true") => true,
+                Some(other) => {
+                    return Err(format!(
+                        "FBX_OPEN_REGISTRATION must be true or false, not {other:?}"
+                    ));
+                }
+            },
         };
-        if let Some(path) = &settings.registration_invites {
+        if settings.open_registration && settings.kratos.is_none() {
+            return Err(
+                "FBX_OPEN_REGISTRATION needs FBX_KRATOS_PUBLIC_URL and FBX_KRATOS_ADMIN_URL"
+                    .to_owned(),
+            );
+        }
+        if let Some(path) = settings
+            .registration_invites
+            .as_ref()
+            .filter(|_| !settings.open_registration)
+        {
             if settings.kratos.is_none() {
                 return Err(
                     "FBX_REGISTRATION_INVITES needs FBX_KRATOS_PUBLIC_URL and FBX_KRATOS_ADMIN_URL"
@@ -786,6 +818,42 @@ fn key_command(args: &[&str]) -> Result<KeyCommand, String> {
             other.first().copied().unwrap_or("")
         )),
     }
+}
+
+async fn feedback(args: &[&str]) -> Result<(), String> {
+    let unlisted = match args {
+        [] => true,
+        ["--all"] => false,
+        [other, ..] => {
+            return Err(format!("feedback takes --all or nothing, not {other:?}"));
+        }
+    };
+    let keys_url = required("FBX_KEYS_URL")?;
+    let mut watched = tokio::task::JoinSet::new();
+    let keys = Keys::new(
+        key_store(&keys_url, &mut watched).await?.0,
+        MasterKey::from_bytes([0; 32]),
+    );
+    let listed = keys
+        .feedback(unlisted)
+        .await
+        .map_err(|e| format!("FBX_KEYS_URL: {e}"))?;
+    for f in listed {
+        println!(
+            "{}",
+            serde_json::json!({
+                "id": f.id,
+                "received_at": f.received_at,
+                "identity": f.identity,
+                "account": f.account,
+                "view": f.view,
+                "agent": f.agent,
+                "may_reply": f.may_reply,
+                "message": f.message,
+            })
+        );
+    }
+    Ok(())
 }
 
 async fn key(args: &[&str]) -> Result<(), String> {
@@ -1151,6 +1219,8 @@ fn app_config(s: &Settings) -> AppConfig {
         faucet: s.faucet,
         make_keys: s.make_keys,
         sessions: s.kratos.as_ref().map(|(_, sessions)| sessions.clone()),
+        daily: fbx_api::sign_up::Daily::default(),
+        open_registration: s.open_registration,
         lookup_bound: fbx_budget::LOOKUP_BOUND,
         request_queue: fbx_budget::REQUEST_QUEUE,
     }
@@ -1168,10 +1238,15 @@ fn auth_proxy(
     kratos: Kratos,
     app: &App,
     invites: Option<std::path::PathBuf>,
+    open: bool,
 ) -> Result<Proxy, String> {
     let proxy = Proxy::new(kratos, Arc::new(app.clone()))
         .map_err(|e| format!("FBX_KRATOS_PUBLIC_URL: {e}"))?;
-    if let Some(path) = invites {
+    if open {
+        proxy
+            .with_open_registration(fbx_api::sign_up::Open::new(Arc::new(app.clone())))
+            .map_err(|e| format!("FBX_OPEN_REGISTRATION: {e}"))
+    } else if let Some(path) = invites {
         proxy
             .with_invites(path)
             .map_err(|e| format!("FBX_REGISTRATION_INVITES: {e}"))
@@ -1729,7 +1804,9 @@ async fn run() -> Result<ExitCode, String> {
     .await?;
     let walk =
         held_for_test(app.archive_walk(s.journal_url.clone(), walk_store, walk_clock, report_line));
-    let kratos = s.kratos.map(|(kratos, _)| (kratos, s.registration_invites));
+    let kratos = s
+        .kratos
+        .map(|(kratos, _)| (kratos, s.registration_invites, s.open_registration));
     serve(kratos, s.listeners, listeners, app, watched, walk)
         .await
         .map(|()| ExitCode::SUCCESS)
@@ -1793,7 +1870,7 @@ fn pause_here_for_test(point: &str) -> Result<(), String> {
 }
 
 async fn serve(
-    kratos: Option<(Kratos, Option<std::path::PathBuf>)>,
+    kratos: Option<(Kratos, Option<std::path::PathBuf>, bool)>,
     settings: ListenerSettings,
     listeners: Vec<listeners::Bound>,
     app: App,
@@ -1801,8 +1878,8 @@ async fn serve(
     walk: impl Future<Output = String> + Send + 'static,
 ) -> Result<(), String> {
     let mut public = app.router();
-    if let Some((kratos, invites)) = kratos {
-        let proxy = auth_proxy(kratos, &app, invites)?;
+    if let Some((kratos, invites, open)) = kratos {
+        let proxy = auth_proxy(kratos, &app, invites, open)?;
         public = public.merge(proxy.router());
     }
     let routers = listeners::routers(

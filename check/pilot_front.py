@@ -38,7 +38,8 @@ PAGE_HEADERS = {
 }
 HSTS = "max-age=31536000"
 SITE = DEPLOY / "front" / "site"
-SITE_PATHS = ["/", "/app.js", "/app.css", "/icon.svg", "/vendor/qrcode.js"]
+SITE_PATHS = ["/", "/app.js", "/app.css", "/icon.svg", "/vendor/qrcode.js", "/llms.txt"]
+FRONT_TEXT_TYPE = re.search(r'header @text Content-Type "([^"]+)"', (DEPLOY / "front" / "Caddyfile").read_text()).group(1)
 results = []
 
 
@@ -307,6 +308,8 @@ def caddy_checks(run, tmp, front_image):
     for key, want in PAGE_HEADERS.items():
         if pages["/"][1].get(key) != want:
             problems.append(f"/ has {key} {pages['/'][1].get(key)!r}, not {want!r}")
+    if pages["/llms.txt"][1].get("content-type") != FRONT_TEXT_TYPE:
+        problems.append(f"/llms.txt has Content-Type {pages['/llms.txt'][1].get('content-type')!r}, not {FRONT_TEXT_TYPE!r}, the front Caddyfile's")
     for path in SITE_PATHS:
         if pages[path][1].get("cache-control") != "no-cache":
             problems.append(f"{path} has Cache-Control {pages[path][1].get('cache-control')!r}, not 'no-cache'")

@@ -10,9 +10,9 @@ for tool in ansible-playbook aws cat date git mktemp ssh tee terraform wc; do co
 commit="${1:?usage: deploy/aws/pilot-play.sh <commit> [invites_enforced|totp_enabled|seal_interval_ms|session_lifespan=<value>]... [[overlay=custody] custody_leaf_keys=<hex>[,<hex>]... operator_leaf_keys=<hex>[,<hex>]...]}"
 shift
 breaks=()
+invites_off=false
 custody_keys=""
 operator_keys=""
-invites_off=false
 playbook=pilot-site.yml
 leaf_keys='^[0-9a-f]{64}(,[0-9a-f]{64})*$'
 for setting in "$@"; do
@@ -44,7 +44,7 @@ for setting in "$@"; do
 done
 if [ -n "$custody_keys$operator_keys" ]; then
   [ -n "$custody_keys" ] && [ -n "$operator_keys" ] || { echo "custody_leaf_keys and operator_leaf_keys come together: the custody overlay needs both listeners' lists" >&2; exit 1; }
-  [ "$invites_off" = false ] || { echo "custody_leaf_keys refuses invites_enforced=false: both drop-ins set the unit's ExecStart" >&2; exit 1; }
+  [ "$invites_off" = false ] || { echo "custody_leaf_keys refuses invites_enforced=false: there is no decision yet to allow open sign-up on an instance with custody" >&2; exit 1; }
 fi
 if [ "$playbook" != pilot-site.yml ] && [ -z "$custody_keys" ]; then echo "overlay=custody needs custody_leaf_keys and operator_leaf_keys" >&2; exit 1; fi
 root="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -103,7 +103,7 @@ done
 images="${images%,}}"
 cfg="$here/ansible/ansible.cfg"
 [ -f "$cfg" ] || { echo "$cfg is missing" >&2; exit 1; }
-ssh_args="-o UserKnownHostsFile=$known -o StrictHostKeyChecking=yes -o ControlMaster=auto -o ControlPersist=120s"
+ssh_args="-o UserKnownHostsFile=$known -o StrictHostKeyChecking=yes -o ControlMaster=auto -o ControlPersist=120s -o IdentitiesOnly=yes"
 if [ -n "${FBX_PILOT_SSH_PROXY:-}" ]; then ssh_args="$ssh_args -o ProxyCommand=\"$FBX_PILOT_SSH_PROXY\""; fi
 play=(env -i PATH="$PATH" HOME="$HOME" LANG=C.UTF-8 ANSIBLE_CONFIG="$cfg" ANSIBLE_PRIVATE_KEY_FILE="$config/try-host-ssh" ANSIBLE_SSH_ARGS="$ssh_args")
 for variable in AWS_PROFILE AWS_REGION AWS_DEFAULT_REGION AWS_CONFIG_FILE AWS_SHARED_CREDENTIALS_FILE AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN; do

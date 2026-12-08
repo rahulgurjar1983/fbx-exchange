@@ -5,9 +5,8 @@ page of plan 1h and one Kratos hook (fact 7), and changes no proxy rule and no m
 
 ## 1. Why
 
-Today the page cannot change a password (issue #232, from #230 and #213 item 6). The operator
-sets a new one and tells the tester by phone, and that password then stays. The Sign up screen
-says so. After this plan, a signed-in person changes it on the page.
+Today the page cannot change a password (issue #232, from #230 and #213 item 6). A lost password cannot
+be recovered yet; the Sign up screen says so and points to Send feedback. After this plan, a signed-in person changes it on the page.
 
 ## 2. Tool (searched 2026-11-29)
 
@@ -109,9 +108,9 @@ with a registered, verified, TOTP-enrolled identity at AAL2. No password or code
 - 429: "too many requests; wait a moment", the page's existing words, on the same screen. 401:
   the session ended, Sign in. The proxy's 403 `aal`: the TOTP login. Anything else: the outage
   words.
-- The Sign up note's password line becomes: "If you lose your password, the operator sets a new
-  one and tells you by phone, and you keep your account; once signed in, you can change your
-  password on this page."
+- The Sign up note's password line becomes: "If you lose your password, this account cannot be
+  recovered yet; use Send feedback on the sign-in page to tell us. Once signed in, you can change
+  your password on this page."
 - The passwords live only in the form fields and the one request body. Nothing is logged or
   stored.
 
