@@ -111,17 +111,18 @@ times are microseconds since the epoch, as in encoding 3.
 | `executions` | Plan 1zr. Arrays [`id`, `attempt`, `occurrence`, map], by id, attempt and occurrence, every `attempt_execution_failed` of any operation, live or reopened. The map has `txid`, `block`, `gas`, `network_fee` (equal to its gas used times effective price), `live` (bool) and `state_before` (text `sending` or `in_flight`: the state the failed execution replaced, which a reopening needs). |
 | `indices` | Plan 1zr. Pairs [`network` (text `ethereum`, `ethereum-sepolia` or `ethereum-anvil`), next index (uint 1 to 2^31)], by network: the index the network's next `deposit_address` takes. |
 | `sender_nonces` | Plan 1zr. Arrays [`network`, `address`, nonce (uint up to 2^53 − 1)], by network then address: each sender's highest nonce consumed by a live final record of ours. |
-| `time_high` | Plan 1zs. The high-water time (plan 1zs section 2.4): the latest record `time` from the first `attempt_authorized` up to `position`, or null before any. A `time`. |
 | `deposit_day` | Plan 1zs. Pairs [`asset` (`BTC` or `USDT`), `amount`], by asset: each asset's `deposit_day` in force (plan 1zs section 3.2). |
 | `deposit_daily` | Plan 1zs. Arrays [`account`, `asset` (`BTC` or `USDT`), map `day` (uint), `amount`], by account then asset: the account's credits of the asset on the UTC day of its newest credit (plan 1zs section 3.2). No entry before its first credit. |
 
-**Plan 1zs's form.** The last three keys come with plan 1zr's four and not without them: a map
-with all seven, or a map with none of them (spec 1m's form). With them, each `authorizations` entry
-carries `time` (the `attempt_authorized` record's time) between `position` and `live`, so a restore
-computes an attempt's age as replay does, and `time_high` is at least every authorization's `time`
-and not null once an authorization exists. A map with plan 1zr's four and not plan 1zs's three is
-refused: the two plans share one format gate (plan 1zs section 0). The Rust encoder writes spec
-1m's form until plan 1zr's S5 makes the seven-key form the only one. The top-level `limits` stays
+**Plan 1zs's form.** The last two keys come with plan 1zr's four and not without them: a map
+with all six, or a map with none of them (spec 1m's form). With them, each `authorizations` entry
+carries `time` (the `attempt_authorized` record's time) and then `time_high` (its high-water time,
+plan 1zs section 2.4: the latest record `time` from the authorization up to `position`, or up to the
+attempt's `withdrawal_prepared` if it came first), between `position`
+and `live`, so a restore computes each attempt's age as replay does. `time_high` is at least its
+entry's `time`. A map with plan 1zr's four and not plan 1zs's two, or plan 1zs's two and not plan
+1zr's four, is refused: the two plans share one format gate (plan 1zs section 0). The Rust encoder
+writes spec 1m's form until plan 1zr's S5 makes the six-key form the only one. The top-level `limits` stays
 four members wide, so a test journal's snapshot does not change.
 
 **Plan 1zr's form.** The last four keys come together or not at all. With them, `gas` is appended
