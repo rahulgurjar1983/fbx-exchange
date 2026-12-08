@@ -15126,8 +15126,7 @@ async fn pilot_server(p: Parts, writer: Writer) -> (Server, Arc<ManualClock>) {
 async fn pilot_server_at(p: Parts, writer: Writer, now: UtcMicros) -> (Server, Arc<ManualClock>) {
     let clock = Arc::new(ManualClock::new(now, HEALTHY));
     let s = Box::pin(serve_writer(p, Arc::clone(&clock), config(), writer)).await;
-    #[expect(clippy::disallowed_methods, reason = "the served loop's first steps")]
-    ticking(&clock, tokio::time::sleep(fbx_budget::TICK * 2)).await;
+    archived_to_the_head(&s, &clock).await;
     (s, clock)
 }
 
