@@ -22,7 +22,7 @@ Judgement left for a person: go or no-go.
 | B6 W8 | exists; PR 2 runs it as a step |
 | B7 checks after the restart and the before and after comparison | PR 2: stop conditions become exit codes |
 | B7 public route checks | PR 2: from a tracked expectations file |
-| B8 temporary-identity smoke, mark smoke feedback read | PR 2 (API-level smoke; the browser journey stays in the page jobs) |
+| B8 temporary-identity smoke; count unread feedback (marking it read stays the owner's step) | PR 2 (API-level smoke; the browser journey stays in the page jobs) |
 | B9 snapshots at +15, +40, +70 min | PR 2: a resumable follow-up step |
 | B10 rollout record file | PR 2: written by the command |
 | G go back by hand | stays manual and unchanged: a documented one-way door, never scripted |
