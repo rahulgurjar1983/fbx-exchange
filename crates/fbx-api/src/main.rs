@@ -1088,6 +1088,14 @@ async fn probe_chronyc(chronyc: &str) -> Result<(), String> {
     }
 }
 
+fn watch_feedback_expiry(app: &App, watched: &mut tokio::task::JoinSet<String>) {
+    let expiry = app.feedback_expiry(report_line);
+    watched.spawn(async move {
+        expiry.await;
+        "the feedback expiry stopped".to_owned()
+    });
+}
+
 async fn follow_chrony(clock: Arc<SystemClock>) {
     let mut every = tokio::time::interval(CHRONY_EVERY);
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1804,11 +1812,7 @@ async fn run() -> Result<ExitCode, String> {
     .await?;
     let walk =
         held_for_test(app.archive_walk(s.journal_url.clone(), walk_store, walk_clock, report_line));
-    let expiry = app.feedback_expiry(report_line);
-    watched.spawn(async move {
-        expiry.await;
-        "the feedback expiry stopped".to_owned()
-    });
+    watch_feedback_expiry(&app, &mut watched);
     let kratos = s
         .kratos
         .map(|(kratos, _)| (kratos, s.registration_invites, s.open_registration));
