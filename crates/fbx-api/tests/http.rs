@@ -136,6 +136,7 @@ struct Cut {
     stalled: Arc<AtomicBool>,
     quiet: tokio::sync::watch::Sender<bool>,
     arrived: Arc<std::sync::atomic::AtomicUsize>,
+    refused: Arc<std::sync::atomic::AtomicUsize>,
     hold: tokio::sync::watch::Sender<bool>,
     links: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
 }
@@ -151,6 +152,8 @@ impl Cut {
         let links: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>> = Arc::default();
         let quiet = tokio::sync::watch::Sender::new(false);
         let arrived: Arc<std::sync::atomic::AtomicUsize> = Arc::default();
+        let refused: Arc<std::sync::atomic::AtomicUsize> = Arc::default();
+        let turned = Arc::clone(&refused);
         let seen = Arc::clone(&arrived);
         let pause = tokio::sync::watch::Sender::new(false);
         let holding = pause.clone();
@@ -168,6 +171,7 @@ impl Cut {
                     continue;
                 }
                 if c.load(Ordering::SeqCst) {
+                    turned.fetch_add(1, Ordering::SeqCst);
                     continue;
                 }
                 let upstream = upstream.clone();
@@ -194,6 +198,7 @@ impl Cut {
             stalled,
             quiet,
             arrived,
+            refused,
             hold: pause,
             links,
         }
@@ -19819,6 +19824,28 @@ async fn rails_tell_a_mainnet_seat_what_it_can_still_withdraw_today() {
         (&json!("40"), &json!("40")),
         "50 USDT a day, 10 withdrawn today: {v}"
     );
+}
+
+#[tokio::test]
+async fn a_started_mainnet_server_serves_rails_though_its_first_archive_put_failed_once() {
+    let p = parts().await;
+    let (writer, _) = pilot_writer(&p, 63).await;
+    p.cut.cut();
+    let (blocked, refused) = (Arc::clone(&p.cut.blocked), Arc::clone(&p.cut.refused));
+    let mender = async move {
+        while refused.load(Ordering::SeqCst) == 0 {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "polls every 10 ms until the first archive put has been refused"
+            )]
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        blocked.store(false, Ordering::SeqCst);
+    };
+    let ((s, clock), ()) = tokio::join!(pilot_server(p, writer), mender);
+    let key = s.key(PILOT_A001, Scope::Read, &[]).await;
+    let (status, v) = ticking(&clock, s.call(&key, "GET", "/v1/rails", Value::Null)).await;
+    assert_eq!(status, 200, "{v}");
 }
 
 #[tokio::test]
