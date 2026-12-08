@@ -122,6 +122,7 @@ PILOT_LAUNCH = {"BTC": {"deposit_day": 180_000, "day": 1_800_000, "exchange_day"
 PILOT_MAXIMUM = {"BTC": {"deposit_day": 270_000, "day": 2_700_000, "exchange_day": 2_700_000, "net": 450_000}, "USDT": {"deposit_day": 100_000_000, "day": 1_000_000_000, "exchange_day": 1_000_000_000, "net": 250_000_000}}
 UNPREPARED_MAX = datetime.timedelta(minutes=60)
 DEPOSIT_DAY_MAINNET_LATER = True
+UNPREPARED_AGE_WRITER_LATER = True
 SEATS = ("auditor", "maker", "retail-1", "retail-2")
 PAUSE_CAUSES = ("node", "operator", "provider", "uncertain_send", "usdt_check")
 TRANSFER = bytes.fromhex("a9059cbb")
