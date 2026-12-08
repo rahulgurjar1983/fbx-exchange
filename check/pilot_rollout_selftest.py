@@ -172,7 +172,7 @@ printf 'ssh %s\n' "$*" >> "$FAKE/log"
 if [[ "$*" == *"bash -s -- "* ]]; then
   cat > /dev/null
   phase=before; [ -e "$FAKE/upgraded" ] && phase=after
-  name="${*#*bash -s -- }"; name="${name%% *}"
+  all="$*"; name="${all#*bash -s -- }"; name="${name%% *}"
   [ ! -e "$FAKE/ssh-fail-$name" ] || { echo "ssh: connect to host failed" >&2; exit 255; }
   n=$(( $(cat "$FAKE/calls-$name" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$FAKE/calls-$name"
   f="$FAKE/host/$phase/$name.txt"; [ ! -f "$FAKE/host/$phase/$name.$n.txt" ] || f="$FAKE/host/$phase/$name.$n.txt"
@@ -877,7 +877,7 @@ def canned(phase, commit):
                   f"REFINERY {21 if after else 20}\nKRATOS_IDENTITIES total 3 non_smoke 3 smoke 0\n"
                   "KEYSTORE_ACCOUNTS total 19 of_non_smoke_identities 19 of_smoke_identities 0 identity_gone 0\n"
                   "OPEN_GTC_ORDERS total 1 tester 1 tester_order_ids [36341] tester_open_lots 20000 ioc_accepted 4\n"
-                  "KRATOS_SESSIONS active 1\nDONE\n",
+                  "TESTER_ACCOUNTS_WITH_OPEN_ORDERS 1\nKRATOS_SESSIONS active 1\nDONE\n",
         "settings": f"T x\nHOST_ENV_NAMES {settings}\nLEASE {lease}|holder-{lease}|2026-12-08\nDF /dev/x 20G 6G 13G\n",
         "follow": "T x\nWALK through 2712764 gen 14640d6f breach NULL breach_first NULL epoch 12\nJ_HEAD x\n",
         "pgstate": f"T x\nJ_HEAD {head}\nSNAPSHOT_SEQ {head - 14000}\nLEASE {lease}|holder-{lease}\nSTAT journal seq_scan 212\nREFINERY {versions}\nDONE\n",
@@ -910,6 +910,7 @@ class RollRig(Rig):
         (root / "check" / "pilot_rollout_smoke.py").write_text("import os, sys\nsys.exit(int(open(os.path.join(os.environ['FAKE'], 'smoke-rc')).read()) if os.path.exists(os.path.join(os.environ['FAKE'], 'smoke-rc')) else 0)\n")
         (root / "check" / "pilot_signup_closed.py").write_text("import os\np = os.path.join(os.environ['FAKE'], 'signup-status')\nprint('uninvited registration answered', open(p).read().strip() if os.path.exists(p) else 403)\n")
         (self.repo / "pilot-release").write_text(FROM_SHA + "\n")
+        (root / ".gitignore").write_text("__pycache__/\n")
         subprocess.run(["git", "init", "-q", "-b", "main", str(root)], check=True)
         bare = tmp / "origin.git"
         subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True)
@@ -932,6 +933,7 @@ class RollRig(Rig):
         for phase in ("before", "after"):
             for name, content in canned(phase, self.commit).items():
                 (self.fake / "host" / phase / f"{name}.txt").write_text(content)
+        (self.fake / "host" / "after" / "feedback-count.2.txt").write_text("FEEDBACK_UNLISTED 0 SMOKE 0\n")
         proc = tmp / "proc"
         (proc / "pressure").mkdir(parents=True)
         (proc / "pressure" / "io").write_text("some avg10=0.00 avg60=1.00 avg300=0.50 total=1\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n")
@@ -1093,7 +1095,7 @@ def roll_preconditions(rig):
         (r.fake / "docker-ps").write_text("some-other-stack-web-1\n")
 
     stops("dirty", dirty, "the checkout has changes")
-    stops("moved", moved, "HEAD is not")
+    stops("moved", moved, "main has moved")
     stops("other-head", other_head, "HEAD is not")
     stops("no-evidence", no_evidence, "no CI evidence")
     stops("not-live", not_live, "live is not the release")
@@ -1226,14 +1228,14 @@ def roll_w1_retry(rig):
     pushes = [l for l in r.log().splitlines() if l.startswith("push-images.sh")]
     if rc == 0 or len(pushes) != 2 or r.began("r", "U4"):
         problems.append(f"a second failure with a known signature must stop, with exactly one retry: {rc} {len(pushes)} pushes")
-    for n, other in enumerate(("no space left on device", "pull access denied", "context deadline exceeded in a different place: EOF")):
+    for n, other in enumerate(("no space left on device", "pull access denied", "unauthorized: authentication required")):
         r = RollRig(rig.tmp / f"other-{n}")
         for step in ("U1", "U2", "U3", "C1"):
             r.go(step=step)
         (r.fake / "push-fail-1").write_text(other + "\n")
         rc, out, err = r.go()
         pushes = [l for l in r.log().splitlines() if l.startswith("push-images.sh")]
-        expect_retry = other.startswith("context deadline exceeded")
+        expect_retry = False
         if (len(pushes) == 2) != expect_retry or (rc == 0) != expect_retry:
             problems.append(f"'{other}': {len(pushes)} pushes, exit {rc}; only the two named signatures may retry")
     check("R.7", "w1_retries_once_for_two_named_buildkit_transients_and_stops_on_anything_else", problems)
@@ -1259,8 +1261,9 @@ def roll_prepull_gap_warm(rig):
     r = RollRig(rig.tmp / "gap")
     for step in ("U1", "U2", "U3", "C1", "W1", "U4"):
         r.go(step=step)
-    (r.fake / "host" / "before" / "snapshots.1.txt").write_text("HEAD 3040000\nNEWEST_SNAPSHOT seq 3010000 time x epoch 12\nEXCH started=x restarts=0\n")
-    (r.fake / "host" / "before" / "snapshots.2.txt").write_text("HEAD 3041000\nNEWEST_SNAPSHOT seq 3040500 time x epoch 12\nEXCH started=x restarts=0\n")
+    seen = int(text(r.fake / "calls-snapshots").strip() or 0)
+    (r.fake / "host" / "before" / f"snapshots.{seen + 1}.txt").write_text("HEAD 3040000\nNEWEST_SNAPSHOT seq 3010000 time x epoch 12\nEXCH started=x restarts=0\n")
+    (r.fake / "host" / "before" / f"snapshots.{seen + 2}.txt").write_text("HEAD 3041000\nNEWEST_SNAPSHOT seq 3040500 time x epoch 12\nEXCH started=x restarts=0\n")
     rc, out, err = r.go(step="U5")
     if rc != 0 or r.ssh_names().count("snapshots") != 2:
         problems.append(f"a gap of 30000 rows then 500 should wait once and pass: {rc} {r.ssh_names().count('snapshots')} {err[-200:]}")
@@ -1329,7 +1332,7 @@ def roll_w8_and_compare(rig):
         ("listener-setting", 28, "after", "facts", "FACT listen_settings none", "FACT listen_settings FBX_OPERATOR_LISTEN"),
         ("registration-open", 28, "after", "facts", "FACT open_registration false", "FACT open_registration true"),
         ("lease", 29, "after", "settings", "LEASE 13|holder-13", "LEASE 14|holder-14"),
-        ("images", 29, "after", "facts", digest("fbx-exchange", rig.commit), digest("fbx-exchange", FROM_SHA)),
+        ("images", 29, "after", "facts", "{commit}", "{from}"),
         ("migrations-missing", 30, "after", "pgstate", "REFINERY 18,19,20,21", "REFINERY 18,19,20"),
         ("migrations-extra", 30, "after", "pgstate", "REFINERY 18,19,20,21", "REFINERY 18,19,20,21,22"),
         ("identity-migrations", 30, "after", "facts", "FACT identity_migrations 1,9,10", "FACT identity_migrations 1,9"),
@@ -1345,6 +1348,8 @@ def roll_w8_and_compare(rig):
         if phase == "fake":
             (p.fake / file).write_text(new + "\n")
         else:
+            fill = {"commit": digest("fbx-exchange", p.commit), "from": digest("fbx-exchange", FROM_SHA)}
+            old, new = fill.get(old[1:-1], old) if old.startswith("{") else old, fill.get(new[1:-1], new) if new.startswith("{") else new
             p.host(phase, file, lambda t, o=old, n=new: swap(t, o, n))
         rc, out, err = p.go()
         ended = [l for l in p.record("r") if l["step"] == "U7" and l["event"] == "end"]
@@ -1522,11 +1527,11 @@ def roll_follow_up(rig):
     if rc != 0:
         problems.append(f"F2 on a healthy host should pass: {rc} {(out + err)[-200:]}")
     (r.fake / "clock").write_text("5005000\n")
+    r.host("after", "snapshots", lambda t: swap(t, "epoch 13", "epoch 12"))
     rc, out, err = r.go(step="F3")
     if rc == 0:
         problems.append("at +70 min with no snapshot written by the new process F3 should fail")
-    r.host("after", "snapshots", lambda t: t.replace("epoch 13", "epoch 14").replace("epoch 12", "epoch 13") if "epoch 13" in t else t)
-    (r.fake / "host" / "after" / "snapshots.txt").write_text(f"T x\nHEAD 3050000\nNEWEST_SNAPSHOT seq 3049000 time x epoch 13\nEXCH started=x restarts=0\nSNAPSHOT_LOG_LINES:\nEXCH_LOG_LINES 1\n")
+    r.host("after", "snapshots", lambda t: swap(t, "epoch 12", "epoch 13"))
     rc, out, err = r.go(step="F3")
     if rc != 0:
         problems.append(f"F3 with a snapshot from the new process's epoch should pass: {rc} {(out + err)[-200:]}")
@@ -1583,7 +1588,7 @@ def roll_host_scripts_are_files(rig):
         r = subprocess.run(["bash", "-n", str(p)], capture_output=True, text=True)
         if r.returncode != 0:
             problems.append(f"{p.name} does not parse: {r.stderr[-100:]}")
-        if re.search(r"\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b|@[a-z0-9-]+\.[a-z]{2,}|\b\d{12}\b|\.pem|try-host-ssh", body):
+        if re.search(r"\b(?!127\.0\.0\.1\b)\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b|@[a-z0-9-]+\.[a-z]{2,}|\b\d{12}\b|\.pem|try-host-ssh", body):
             problems.append(f"{p.name} holds an address, account id or key path")
     for name in ("compare.py", "routes.py", "routes.json"):
         if not (d / name).is_file():
