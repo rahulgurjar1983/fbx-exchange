@@ -98,6 +98,7 @@ esac
 images="{"
 for service in exchange minio chrony front; do
   digest="$(aws ecr describe-images --region "$primary_region" --repository-name "fbx-$service" --image-ids "imageTag=$commit" --query 'imageDetails[0].imageDigest' --output text)"
+  [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "refused: fbx-$service has no image $commit in ECR (describe-images gave '$digest'); run W1 for $commit first" >&2; exit 1; }
   images="$images\"fbx-$service\":\"$registry/fbx-$service@$digest\","
 done
 images="${images%,}}"

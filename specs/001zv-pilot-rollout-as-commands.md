@@ -22,7 +22,7 @@ Judgement left for a person: go or no-go.
 | B6 W8 | exists; PR 2 runs it as a step |
 | B7 checks after the restart and the before and after comparison | PR 2: stop conditions become exit codes |
 | B7 public route checks | PR 2: from a tracked expectations file |
-| B8 temporary-identity smoke, mark smoke feedback read | PR 2 (API-level smoke; the browser journey stays in the page jobs) |
+| B8 temporary-identity smoke; count unread feedback (marking it read stays the owner's step) | PR 2 (API-level smoke; the browser journey stays in the page jobs) |
 | B9 snapshots at +15, +40, +70 min | PR 2: a resumable follow-up step |
 | B10 rollout record file | PR 2: written by the command |
 | G go back by hand | stays manual and unchanged: a documented one-way door, never scripted |
@@ -73,6 +73,9 @@ rehearsal on it (or an ancestor with only docs and page paths changed) is refuse
 `pilot-rollout.sh <id> all <commit> <input>` runs journaled, resumable steps in the order above
 and stops at the first failure with the journal showing where; a re-run skips finished steps.
 Per-rollout variation (expected changed tasks, routes, migrations) is the reviewed input file.
+Steps U1 to U12, C1, C2, F1 to F3 and their exit codes are in `docs/pilot-runbook.md`; W1 retries once, and
+only for BuildKit's `context deadline exceeded` and `lease does not exist`. The last step opens a draft
+`pilot-release` PR by `gh` and never merges.
 Every stop condition and every step is proved in `check/pilot_rollout_selftest.py` against the
 fake host, red first. `docs/pilot-runbook.md` says "run this command".
 
