@@ -898,6 +898,7 @@ class Withdrawal:
         self.to = body["to"]
         self.authorized = {}
         self.auth_time = {}
+        self.auth_high = {}
         self.amount = int(body["amount"])
         self.fee = int(body["fee"])
         self.state = "requested"
@@ -957,7 +958,7 @@ class Replay:
         self.client_ids = set()
         self.daily = {}
         self.deposit_daily = {}
-        self.time_high = None
+        self.aging = {}
         self.cursors = {}
         self.nonces = set()
         self.limits = {a: (HARD_MAXIMUM[a], None, None, None, None) for a in ASSET_IDS}
@@ -1486,7 +1487,7 @@ class Replay:
                 if gen.zr and parsed is not None and terms is not None:
                     self.zr_terms(checks, w, body["kind"], terms, parsed, gen)
             self.fenced(checks, body["fence"])
-            if terms is not None and body["kind"] != "cancel" and not w.house:
+            if terms is not None and body["kind"] != "cancel" and not w.house and attempt in w.auth_high:
                 checks[ZS["age"]] = self.attempt_age(w, attempt) <= UNPREPARED_MAX
         else:
             checks["an attempt is one past the withdrawal's last prepared attempt"] = attempt == newest + 1
@@ -1574,18 +1575,21 @@ class Replay:
         self.deposit_daily[(account, asset)] = (counted, kept + amount)
 
     def advance_time(self, record):
-        if self.time_high is None and record["kind"] != "attempt_authorized":
-            return
         at = instant(record["time"])
-        self.time_high = at if self.time_high is None else max(self.time_high, at)
+        for seq, w in list(self.aging.items()):
+            waiting = [n for n in w.auth_high if n not in w.attempts]
+            if not waiting:
+                del self.aging[seq]
+            for n in waiting:
+                w.auth_high[n] = max(w.auth_high[n], at)
 
     def attempt_age(self, w, attempt):
-        return self.time_high - instant(w.auth_time[attempt])
+        return w.auth_high[attempt] - w.auth_time[attempt]
 
     def expired(self, w):
         return [
             n for n, t in w.authorized.items()
-            if t["kind"] in ("send", "bump") and n not in w.attempts and self.attempt_age(w, n) > UNPREPARED_MAX
+            if t["kind"] in ("send", "bump") and n in w.auth_high and n not in w.attempts and self.attempt_age(w, n) > UNPREPARED_MAX
         ]
 
     def rail_expired(self):
@@ -2179,7 +2183,9 @@ class Replay:
             else:
                 checks["an authorized attempt reserves no outpoint or nonce that a live or reserved attempt of another withdrawal on the network from the same sender holds (spec 1m section 4, nonces)"] = not (mine & taken)
         w.authorized[attempt] = body
-        w.auth_time[attempt] = record.get("time")
+        if gen is not None and gen.mainnet and is_str(record.get("time"), TIME):
+            w.auth_time[attempt] = w.auth_high[attempt] = instant(record["time"])
+            self.aging[body["id"]] = w
 
     def on_attempt_resolved(self, checks, record, body, account, gen):
         self.fresh(checks, body["nonce"])

@@ -691,7 +691,7 @@ def pilot_rules_fields():
 
 
 DEPOSIT_DAY = {"on": False}
-DEPOSIT_DAY_KEYS = ["time_high", "deposit_day", "deposit_daily"]
+DEPOSIT_DAY_KEYS = ["deposit_day", "deposit_daily"]
 
 
 def deposit_day_fields():
@@ -705,7 +705,7 @@ def deposit_day_fields():
         out = array(xs, entry)
         rising(xs, lambda x: (x[0], x[1]), "deposit_daily")
         return out
-    return [("time_high", lambda x: null_or(x, time)), ("deposit_day", per_asset), ("deposit_daily", daily)]
+    return [("deposit_day", per_asset), ("deposit_daily", daily)]
 
 
 def disposition(v, mainnet=False):
@@ -790,7 +790,7 @@ def pilot(v):
     def authorization(a):
         fields = [("kind", lambda x: text(x, ATTEMPT_KIND, "authorization kind")), ("destination", address), ("amount", amount), ("inputs_or_nonce", inputs), ("fence", lambda x: uint(x, 1, MAX53, "authorization fence")), ("position", position)]
         if DEPOSIT_DAY["on"]:
-            fields.append(("time", time))
+            fields += [("time", time), ("time_high", time)]
         fields.append(("live", lambda x: boolean(x, "authorization live")))
         return cmap(a, fields, "authorization")
     fields = [("owner_wallets", wallets), ("enrolled", enrolled), ("rail_flags", flags), ("house_records", houses), ("authorizations", lambda x: pairs(x, [seq, attempt_number], authorization, "authorizations")), ("highest_fence", lambda x: null_or(x, lambda n: uint(n, 1, MAX53, "highest fence"))), ("launch_hash", lambda h: hexbytes(h, 32, "launch hash"))]
@@ -1042,8 +1042,7 @@ def deposit_day_consistent(state):
     accounts = [e[0] for e in p["deposit_daily"]]
     need(all(a not in LEDGERS for a in accounts), "deposit_daily: an account is a ledger")
     need(all(e[3] > 0 for e in p["deposit_daily"]), "deposit_daily: a zero amount has no entry")
-    need(p["time_high"] is not None or not p["authorizations"], "time_high: null after an authorization")
-    need(all(a[2]["time"] <= p["time_high"] for a in p["authorizations"]), "time_high: before an authorization's time")
+    need(all(a[2]["time"] <= a[2]["time_high"] for a in p["authorizations"]), "time_high: before its authorization's time")
 
 
 def custody_consistent(state):
