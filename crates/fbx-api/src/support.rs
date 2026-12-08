@@ -294,9 +294,9 @@ async fn answered<T>(
 }
 
 /// The feedback expiry's own connection to the identity database (plan 1zw): it never takes the
-/// key store's connection, so a run that waits on a lock delays no key lookup. Each statement
-/// and lock wait on it is bounded by [`fbx_budget::FEEDBACK_EXPIRY_BOUND`] in the server. It
-/// closes when dropped.
+/// key store's connection, so a run that waits on a lock delays no key lookup. Each lock wait
+/// on it is bounded by [`fbx_budget::FEEDBACK_EXPIRY_BOUND`] in the server, and each statement
+/// by twice that. It closes when dropped.
 #[derive(Debug)]
 pub struct FeedbackExpiry {
     client: Client,
@@ -304,7 +304,8 @@ pub struct FeedbackExpiry {
 
 impl FeedbackExpiry {
     /// Connects to the identity database at `url` within [`fbx_budget::CONNECT_BOUND`] and sets
-    /// the session's statement and lock timeouts to [`fbx_budget::FEEDBACK_EXPIRY_BOUND`].
+    /// the session's lock timeout to [`fbx_budget::FEEDBACK_EXPIRY_BOUND`] and its statement
+    /// timeout to twice that.
     ///
     /// # Errors
     ///
@@ -317,9 +318,10 @@ impl FeedbackExpiry {
         .await
         .map_err(|_e| ExpiryFailed::NoConnection)??;
         tokio::spawn(connection);
-        let bound = fbx_budget::FEEDBACK_EXPIRY_BOUND.as_millis();
+        let lock = fbx_budget::FEEDBACK_EXPIRY_BOUND.as_millis();
+        let statement = lock.saturating_mul(2);
         answered(client.batch_execute(&format!(
-            "SET statement_timeout = '{bound}ms'; SET lock_timeout = '{bound}ms'"
+            "SET statement_timeout = '{statement}ms'; SET lock_timeout = '{lock}ms'"
         )))
         .await?;
         Ok(Self { client })
