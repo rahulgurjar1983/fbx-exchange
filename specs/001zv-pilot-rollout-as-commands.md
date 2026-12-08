@@ -1,4 +1,4 @@
-# Plan 1zu: a pilot rollout is one command, the rehearsal is a CI job
+# Plan 1zv: a pilot rollout is one command, the rehearsal is a CI job
 
 Status: first revision, 2026-12-08. Class B (deploy tooling). Roll-forward only: no rollback, no wipe,
 no sign-up opening is added. The p6, p8 and p9 rollouts were run by an agent from a hand-written

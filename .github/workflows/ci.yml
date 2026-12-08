@@ -603,9 +603,9 @@ jobs:
         run: check/ci_slot.sh
       - name: remove what an earlier cancelled run of this repo left (spec 1f)
         run: check/ci_cleanup.sh
-      - name: the rehearsal's judge turns each planted break red after a green control (plan 1zu)
+      - name: the rehearsal's judge turns each planted break red after a green control (plan 1zv)
         run: python3 -I check/upgrade_rehearsal_selftest.py
-      - name: the pilot's release upgraded to this commit on its own volumes, then the same six breaks planted for real (plan 1zu)
+      - name: the pilot's release upgraded to this commit on its own volumes, then the same six breaks planted for real (plan 1zv)
         run: python3 -I check/upgrade_rehearsal.py --plants
       - name: remove what this run started, even when it was cancelled (spec 1f)
         if: always()

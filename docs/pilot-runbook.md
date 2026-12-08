@@ -665,7 +665,7 @@ run is about 150 runner-minutes; on 3 slots expect about 55 to 75 minutes when n
 set `FBX_ROLLOUT_WITHOUT_EVIDENCE="<why>"` for W1 and W8; the step records `"evidence":"override"`,
 the reason and the script's answer in its `begin` line.
 
-**The upgrade rehearsal is part of that evidence (plan 1zu).** The FULL class holds the job
+**The upgrade rehearsal is part of that evidence (plan 1zv).** The FULL class holds the job
 `upgrade-rehearsal`: it builds the release the pilot runs, named by the one commit in
 `deploy/aws/pilot-release`, and the commit under test, starts the first on volumes, stops it with
 the volumes kept, starts the second on them, and compares 15 named checks, then plants six breaks
