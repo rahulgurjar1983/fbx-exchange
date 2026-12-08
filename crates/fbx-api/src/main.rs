@@ -1804,6 +1804,11 @@ async fn run() -> Result<ExitCode, String> {
     .await?;
     let walk =
         held_for_test(app.archive_walk(s.journal_url.clone(), walk_store, walk_clock, report_line));
+    let expiry = app.feedback_expiry(report_line);
+    watched.spawn(async move {
+        expiry.await;
+        "the feedback expiry stopped".to_owned()
+    });
     let kratos = s
         .kratos
         .map(|(kratos, _)| (kratos, s.registration_invites, s.open_registration));

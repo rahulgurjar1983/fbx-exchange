@@ -244,4 +244,49 @@ impl Keys {
             })
             .collect())
     }
+
+    /// Deletes at most `batch` feedback rows received `retention` or more ago, oldest first, in
+    /// one statement, and answers how many it deleted.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error.
+    pub async fn expire_feedback_batch(
+        &self,
+        retention: std::time::Duration,
+        batch: i64,
+    ) -> Result<u64, KeyError> {
+        Ok(self
+            .store()
+            .lock()
+            .await
+            .execute(
+                "DELETE FROM feedback WHERE id IN (SELECT id FROM feedback \
+                 WHERE received_at <= now() - make_interval(secs => $1) \
+                 ORDER BY id LIMIT $2)",
+                &[&retention.as_secs_f64(), &batch],
+            )
+            .await?)
+    }
+
+    /// Deletes all feedback received `retention` or more ago, `batch` rows a statement, and
+    /// answers how many it deleted.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error.
+    pub async fn expire_feedback(
+        &self,
+        retention: std::time::Duration,
+        batch: i64,
+    ) -> Result<u64, KeyError> {
+        let mut total = 0_u64;
+        loop {
+            let deleted = self.expire_feedback_batch(retention, batch).await?;
+            total = total.saturating_add(deleted);
+            if i64::try_from(deleted).map_or(true, |d| d < batch) {
+                return Ok(total);
+            }
+        }
+    }
 }

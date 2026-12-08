@@ -214,6 +214,12 @@ pub const FEEDBACK_PER_UNIT: u32 = 20;
 pub const FEEDBACK_PER_WIDE: u32 = 60;
 /// Feedback messages the whole exchange stores in one UTC day.
 pub const FEEDBACK_PER_DAY: u32 = 2_000;
+/// How long feedback is kept after it is received, read or not (plan 1zw).
+pub const FEEDBACK_RETENTION: Duration = ms(7_776_000_000);
+/// How often the exchange deletes the feedback past `FEEDBACK_RETENTION` (plan 1zw).
+pub const FEEDBACK_EXPIRY_EVERY: Duration = ms(3_600_000);
+/// The most feedback rows one expiry statement deletes (plan 1zw).
+pub const FEEDBACK_EXPIRY_BATCH: i64 = 500;
 /// The most characters one feedback message holds.
 pub const FEEDBACK_MAX_CHARS: usize = 2_000;
 /// The most characters of a browser's name a feedback message keeps.
