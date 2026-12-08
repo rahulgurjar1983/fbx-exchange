@@ -233,7 +233,7 @@ jobs:
       - name: the test MinIO keeps a new bucket's Object Lock while buckets are listed (spec 1w, #179)
         run: check/minio_lock_race.sh
       - name: test databases live in memory and leave no volume behind (it stops MinIO, so it runs last)
-        run: check/test_db_volume_selftest.sh
+        run: check/test_db_volume_foreign_selftest.sh
       - name: remove what this run started, even when it was cancelled (spec 1f)
         if: always()
         run: check/ci_cleanup.sh
