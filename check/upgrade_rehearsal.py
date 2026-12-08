@@ -523,12 +523,13 @@ class Rehearsal:
             self.psql("kratos", f"UPDATE sessions SET active = false WHERE identity_id = '{ident}'")
 
     def run_plants(self, control_after, carried):
-        seen, expect = set(), set()
+        seen, expect, restarted = set(), set(), False
         for name, new in PLANTS.items():
             self.plant_stage(name)
             expect |= new
             snap = self.measure()
-            stage = {**carried, "epoch_step": 1 if name == "sign_up_open" else 0}
+            restarted = restarted or name == "sign_up_open"
+            stage = {**carried, "epoch_step": 1 if restarted else 0}
             got = set(report(judge(control_after, snap, self.facts(stage)), f"plant {name}"))
             seen = got
             if got != expect:
@@ -552,9 +553,9 @@ class Rehearsal:
 PLANTS = {
     "changed_balance": {"U11"},
     "lost_open_order": {"U10"},
+    "sign_up_open": {"U8", "U14"},
     "public_listener": {"U15"},
     "lost_session": {"U8", "U9"},
-    "sign_up_open": {"U14"},
     "destructive_migration": {"U6", "U12"},
 }
 
