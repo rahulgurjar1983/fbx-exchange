@@ -52,6 +52,8 @@ if [ "$mode" = check ]; then
 fi
 mkdir -p "$d"
 chmod 700 "$d"
+copy="$d/journal-rows-from-$from.copy"
+trap 'rm -f "$copy.part"' EXIT
 lease0="$(lease)"
 restarts0="$(restarts)"
 echo "T0 $(date -u +%FT%T.%3NZ) lease $lease0 restarts $restarts0"
@@ -63,7 +65,6 @@ for db in identity kratos; do
 done
 bounded pg_dump -Fc -Z 1 -d journal --exclude-table-data=journal </dev/null > "$d/journal-except-journal-rows.dump"
 if [ -s "$d/journal-except-journal-rows.dump" ]; then ok journal_dump bytes "$(stat -c %s "$d/journal-except-journal-rows.dump")"; else no journal_dump empty; fi
-copy="$d/journal-rows-from-$from.copy"
 bounded psql -X -v ON_ERROR_STOP=1 -d journal -c "COPY (SELECT seq, generation, line, hash, epoch FROM journal WHERE seq > $from ORDER BY seq) TO STDOUT" </dev/null > "$copy.part"
 first_seq="$(head -n 1 "$copy.part" | cut -f1)"
 last_seq="$(tail -n 1 "$copy.part" | cut -f1)"
@@ -76,7 +77,6 @@ else
   if [ "$first_seq" = "$((from + 1))" ] && [ -n "$hash" ] && [ "$prev" = "$hash" ]; then ok journal_rows_first seq "$first_seq" prev_matches yes; else no journal_rows_first seq "$first_seq" prev "$prev" hash "$hash"; fi
 fi
 [[ "$last_seq" =~ ^[0-9]+$ ]] || no journal_rows_last none
-mv "$copy.part" "$copy"
 sql "SELECT pg_get_functiondef('public.fbx_append(bigint,text[])'::regprocedure)" > "$d/fbx_append-current.sql"
 if [ -s "$d/fbx_append-current.sql" ]; then ok function_saved lines "$(wc -l < "$d/fbx_append-current.sql")"; else no function_saved empty; fi
 cp /opt/fbx/deploy/Caddyfile.pilot "$d/Caddyfile.pilot"
@@ -86,5 +86,6 @@ docker ps -a --format '{{.Names}}' | sort | while read -r c; do echo "$c $(docke
 if [ "$(lease)" = "$lease0" ]; then ok lease_unchanged; else no lease_unchanged; fi
 if [ "$(restarts)" = "$restarts0" ]; then ok restarts_unchanged; else no restarts_unchanged; fi
 [ "$bad" = 0 ] || exit 1
+mv "$copy.part" "$copy"
 echo "BACKUP_DONE dir $d first $first_seq last $last_seq rows $(wc -l < "$copy") seconds $(awk -v a="$(date +%s.%N)" -v b="$start" 'BEGIN {printf "%.1f", a - b}')"
 echo DONE

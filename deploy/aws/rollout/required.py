@@ -12,7 +12,7 @@ REQUIRED = {
                  "FILE_SHA compose.invites.yaml", "FILE_SHA compose.cert.yaml", "FILE_SHA compose.pilot.yaml", "FILE_SHA compose.pilot-identity.yaml",
                  "FILE_SHA kratos.yml", "FILE_SHA invites", "DROPINS", "LEASE"],
     "snapshots": ["HEAD", "NEWEST_SNAPSHOT", "EXCH", "EXCH_LOG_LINES"],
-    "sessions": ["KRATOS_SESSIONS", "KRATOS_IDENTITIES", "KRATOS", "KRATOS_YML"],
+    "sessions": ["NOW", "KRATOS_SESSIONS", "KRATOS_IDENTITIES", "KRATOS", "KRATOS_YML"],
     "pgstate": ["J_HEAD", "SNAPSHOT_SEQ", "LEASE", "STAT", "PG_START", "REFINERY", "EXCH"],
     "record": ["J_HEAD", "J_GEN", "SEG", "WALK", "REFINERY", "KRATOS_IDENTITIES", "KEYSTORE_ACCOUNTS", "JOURNAL_ACCOUNTS_OPENED", "OPEN_GTC_ORDERS",
                "TESTER_ACCOUNTS_WITH_OPEN_ORDERS", "KRATOS_SESSIONS", "EXCH", "UNIT"],

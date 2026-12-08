@@ -695,11 +695,15 @@ no key it does not list).
 
 The journal's first record pins the commit and the input's sha256. A later run under the same id
 with another commit or input stops at once with exit 42 and names both; a new commit takes a new id.
+`all` is the only supported path. W1 and W8 can be run directly without a pin; that is for recovery
+by someone who has read the journal `pilot-rollout-<id>.jsonl`, not for a rollout.
 
 `probe` runs every read-only host script (facts, chain, disk, feedback-count, settings, snapshots,
 sessions, pgstate, record, and the backup's checks without a backup), prints each one's output and
 `PROBE <script> PASS` only when it ran and returned every required fact non-empty
-(`deploy/aws/rollout/required.py`), and changes nothing: no journal step, no file on the host. Run it
+(`deploy/aws/rollout/required.py`), and changes nothing: no journal step, and on the host only
+`record.sh`'s temporary directory under `/tmp`, removed when it exits. When `pgstate.sh` gives no
+journal head the probe does not run `chain.sh` and counts it failed. Run it
 before the first rollout with these scripts. It checks these host-side assumptions: `python3` and
 `nsenter` on the host; `docker exec fbx-exchange-1 cat /proc/net/tcp` works in the exchange container;
 `refinery_schema_history` exists in the identity database; chain.sh's hash rule, `sha256(line)`,
@@ -744,8 +748,9 @@ It stops at the first failure and says where; the journal `pilot-rollout-<id>.js
 step's begin and end. Run the same command again to resume: finished steps are skipped. F1 to F3
 exit 75 until they are due; run it again then. Stop conditions of U7 are exit codes: 21 restart count
 not 0, 22 time to serve over `START_BOUND` or the watcher unfinished, 23 chain gap, bad hash or
-bad prev, head not the row count, generation or archive walk changed, 24 identities or key store
-accounts changed, 25 active Kratos sessions changed, 26 open orders changed, 27 an uninvited
+bad prev, head not the row count, generation or archive walk changed, 24 an identity or key store
+account of the before-record gone, 25 an active Kratos session of the before-record gone before it
+expires, 26 open orders changed, 27 an uninvited
 registration not refused (403), 28 listening sockets other than exactly `127.0.0.1:8080` (exchange)
 and `*:8000`, `*:8443` (Caddy), a `*_LISTEN` setting or open registration on, 29 `host.env` or a
 running container not on W1's digests or the lease not plus 1, 30 migrations not exactly the input's,
@@ -754,8 +759,17 @@ expect, 32 the play recap failed or changed other tasks than the input's, 33 the
 restart (above). A fact a family compares that is missing or empty, before or after, fails that
 family with its code. A host script that exits non-zero or does not end with `DONE` stops its step
 with exit 1. U10 exits 41 when an unread feedback row is not the smoke's; it prints only the count
-and marks nothing read. U12 exits 24 when Kratos holds another number of identities than the
-before-record. There is no rollback, wipe or open sign-up in this command; section G of the p9
+and marks nothing read. U12 exits 24 when an identity of U7's after-record is gone.
+
+Identities, key store accounts and sessions are compared as "none lost": every one in the earlier
+record must still be there; new ones (a tester invited or signing in during the run, which can
+last 75 minutes before W8) pass, and their count is printed (`NOTE` lines of `compare.txt`, and U12's
+line). The records hold only the first 16 hex digits of each one's SHA-256, never a session
+token, cookie or address. Open orders stay an exact comparison: an order a tester places or
+cancels between U2 and W8 stops U7 with 26. Then compare `OPEN_GTC_ORDERS` in `before/record.txt`
+and `after/record.txt` with the journal's `order_accepted`, `order_cancelled` and `fill` rows
+after the before-record's `J_HEAD`: if every difference is a tester's own order, nothing was
+lost and the owner decides how to go on; the command has no override. There is no rollback, wipe or open sign-up in this command; section G of the p9
 procedure stays a manual one-way door.
 
 After the run, the owner reads the feedback and marks it read by hand on the host:
@@ -776,7 +790,13 @@ no keepalive answer); `outage_poll_s` 0.5 and `outage_poll_timeout_s` 2 (as p9's
 play took 17 minutes with the restart about 7 minutes in, p9's 10.7; the watcher ends itself after 30
 minutes if no restart came) and `watch_after_s` 300 (five times `START_BOUND`, 60 s). In
 `deploy/aws/rollout/host/backup.sh`: `dump_max_s` 600 and `dump_kill_after_s` 10 for each `pg_dump`
-and the journal copy (p9's largest step, the copy of 1,549,483 rows, took 24.8 s).
+and the journal copy (p9's largest step, the copy of 1,549,483 rows, took 24.8 s); a copy moves
+into place only when every backup check passed, so a refused backup is never taken as the previous
+one. In `deploy/aws/rollout/host/chain.sh`: `chain_rows_max` 100000, the most rows it hashes; it
+refuses a start below 1 or more rows than that below the head. U7 asks from 1,000 rows below the
+before-record's head: those 1,000, plus at most `backup_rows_behind_max` (60,000) rows between the
+backup and W8, plus the rows written through W8 and U7 (p9: 11,511 from J_HEAD 3,030,045 to
+3,041,556), is about 72,500.
 
 **Steps.**
 

@@ -1,6 +1,6 @@
 set -euo pipefail
 t=$(mktemp -d); trap 'rm -rf "$t"' EXIT; chmod 700 "$t"
-q() { docker exec -i -u postgres fbx-postgres-1 psql -At -F '|' -v ON_ERROR_STOP=1 -d "$1" | grep -vxE 'BEGIN|COMMIT'; }
+q() { docker exec -i -u postgres fbx-postgres-1 psql -X -At -F '|' -v ON_ERROR_STOP=1 -d "$1" | sed '/^BEGIN$/d;/^COMMIT$/d'; }
 echo "T $(date -u +%FT%T.%3NZ)"
 q journal > "$t/orders" <<'SQL'
 BEGIN READ ONLY;
@@ -32,7 +32,7 @@ SELECT 'KRATOS_SESSIONS active ' || count(*) FILTER (WHERE active AND expires_at
 COMMIT;
 SQL
 python3 -I - "$t" <<'PY'
-import json, sys, collections
+import collections, hashlib, json, sys
 d = sys.argv[1]
 ids = dict(l.split("|") for l in open(f"{d}/ids").read().split())
 acc = [l.split("|") for l in open(f"{d}/acc").read().split()]
@@ -56,6 +56,8 @@ for line in open(f"{d}/orders"):
     elif k in ("order_modified", "order_replaced"): print("UNHANDLED", k); sys.exit(3)
 print("KRATOS_IDENTITIES total", len(ids), "non_smoke", sum(v == "other" for v in ids.values()), "smoke", sum(v == "smoke" for v in ids.values()))
 print("KEYSTORE_ACCOUNTS total", len(acc), "of_non_smoke_identities", len(tester_acc), "of_smoke_identities", len(smoke_acc), "identity_gone", len(orphan_acc))
+for a in sorted(hashlib.sha256(a.encode()).hexdigest()[:16] for a, i, s in acc):
+    print("KEYSTORE_ACCOUNT", a)
 print("JOURNAL_ACCOUNTS_OPENED", len(opened), "faucet_claims_total", sum(claims.values()), "faucet_claims_by_tester_accounts", sum(claims[a] for a in tester_acc))
 t_open = sorted(s for s, (a, l) in open_.items() if a in tester_acc)
 print("OPEN_GTC_ORDERS total", len(open_), "tester", len(t_open), "tester_order_ids", t_open, "tester_open_lots", sum(open_[s][1] for s in t_open), "ioc_accepted", ioc)

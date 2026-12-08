@@ -59,6 +59,7 @@ def changed_tasks(play):
 class Judge:
     def __init__(self):
         self.out = {name: [] for name in CODES}
+        self.notes = []
 
     def fail(self, family, message):
         self.out[family].append(message)
@@ -69,6 +70,25 @@ class Judge:
             self.fail(family, f"{what} is missing or empty {' and '.join(missing)}")
             return False
         return True
+
+
+def listed(text, key):
+    return [ln[len(key) + 1:].split(" ")[0] for ln in text.splitlines() if ln.startswith(key + " ")]
+
+
+def none_lost(j, family, what, count_key, item_key, text_b, text_a):
+    counts = []
+    for side, text in (("before", text_b), ("after", text_a)):
+        n = number(r"^(\d+)", value(text, count_key))
+        items = listed(text, item_key)
+        if n is None:
+            j.fail(family, f"{count_key} is missing or empty {side}")
+        elif n != len(items):
+            j.fail(family, f"{count_key} says {n} {side} but {len(items)} {item_key} lines are listed")
+        counts.append(set(items))
+    if j.out[family]:
+        return None, None
+    return counts
 
 
 def names(text, key):
@@ -108,14 +128,25 @@ def judge(directory, spec, budget):
         j.fail("chain", f"the generation changed: {gen_b} -> {gen_a}")
     if "breach NULL" not in (value(rec_a, "WALK") or ""):
         j.fail("chain", f"the archive walk reports {value(rec_a, 'WALK')}")
-    for key in ("KRATOS_IDENTITIES", "KEYSTORE_ACCOUNTS"):
-        b, a = value(rec_b, key), value(rec_a, key)
-        if j.both("identities", key, b, a) and b != a:
-            j.fail("identities", f"{key} {b} -> {a}")
-    ses_b, ses_a = value(read(directory, "before", "sessions"), "KRATOS_SESSIONS"), value(read(directory, "after", "sessions"), "KRATOS_SESSIONS")
-    active_b, active_a = number(r"active (\d+)", ses_b), number(r"active (\d+)", ses_a)
-    if j.both("sessions", "KRATOS_SESSIONS active", active_b, active_a) and active_a != active_b:
-        j.fail("sessions", f"active Kratos sessions {active_b} -> {active_a}")
+    sess_b, sess_a = read(directory, "before", "sessions"), read(directory, "after", "sessions")
+    for what, count_key, item_key, text_b, text_a in (("identities", "KRATOS_IDENTITIES", "KRATOS_IDENTITY", sess_b, sess_a),
+                                                      ("key store accounts", "KEYSTORE_ACCOUNTS total", "KEYSTORE_ACCOUNT", rec_b, rec_a)):
+        b, a = none_lost(j, "identities", what, count_key, item_key, text_b, text_a)
+        if b is None:
+            continue
+        if b - a:
+            j.fail("identities", f"{len(b - a)} {what} of the before-record are gone")
+        j.notes.append(f"{what}: {len(a - b)} new since the before-record")
+    b, a = none_lost(j, "sessions", "active sessions", "KRATOS_SESSIONS active", "KRATOS_ACTIVE_SESSION", sess_b, sess_a)
+    now_a = number(r"^(\d+)$", value(sess_a, "NOW"))
+    if b is not None and now_a is None:
+        j.fail("sessions", "NOW is missing or empty after")
+    elif b is not None:
+        expires = {ln.split()[1]: int(ln.split()[3]) for ln in sess_b.splitlines() if ln.startswith("KRATOS_ACTIVE_SESSION ") and len(ln.split()) == 4}
+        lost = [h for h in b - a if expires.get(h, 0) > now_a]
+        if lost:
+            j.fail("sessions", f"{len(lost)} active sessions of the before-record are gone before they expire")
+        j.notes.append(f"active sessions: {len(a - b)} new, {len(b - a) - len(lost)} expired since the before-record")
     strip = lambda ln: re.sub(r" ioc_accepted \d+", "", ln)
     for key in ("OPEN_GTC_ORDERS", "TESTER_ACCOUNTS_WITH_OPEN_ORDERS"):
         b, a = value(rec_b, key), value(rec_a, key)
@@ -199,14 +230,17 @@ def judge(directory, spec, budget):
     got, expected = changed_tasks(play), set(spec["expected_changed_tasks"])
     if got != expected:
         j.fail("play", f"changed tasks {sorted(got)}, want {sorted(expected)}")
-    return j.out
+    return j
 
 
 def main():
     if len(sys.argv) != 4:
         sys.exit("usage: compare.py <rollout directory> <input file> <fbx-budget lib.rs>")
     directory, spec = Path(sys.argv[1]), json.loads(Path(sys.argv[2]).read_text())
-    out = judge(directory, spec, sys.argv[3])
+    j = judge(directory, spec, sys.argv[3])
+    out = j.out
+    for note in j.notes:
+        print(f"NOTE {note}")
     first = 0
     for name, problems in out.items():
         print(f"{'FAIL' if problems else 'PASS'} {name}" + (f": {'; '.join(problems)}" if problems else ""))

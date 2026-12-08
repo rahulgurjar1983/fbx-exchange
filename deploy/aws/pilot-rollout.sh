@@ -786,13 +786,14 @@ f1() { follow 15 "$@"; }
 f2() { follow 40 "$@"; }
 f3() { follow 70 "$@"; }
 u12() {
-  local record_file="$config/rollout-$id.txt" branch url wt before now
+  local record_file="$config/rollout-$id.txt" branch url wt now lost new
   roll_args "$@"
-  before="$(sed -nE 's/^KRATOS_IDENTITIES ([0-9]+)$/\1/p' "$rolldir/before/sessions.txt")"
-  now="$(host_script sessions | sed -nE 's/^KRATOS_IDENTITIES ([0-9]+)$/\1/p')"
-  [[ "$before" =~ ^[0-9]+$ && "$now" =~ ^[0-9]+$ ]] || refuse "the before-record or the host gave no Kratos identity count"
-  if [ "$now" != "$before" ]; then
-    echo "FAIL $step: Kratos holds $now identities, the before-record $before: an identity was made after the after-record; no record file, no pull request" >&2
+  now="$(host_script sessions)"
+  printf '%s\n' "$now" > "$rolldir/sessions-close.txt"
+  python3 -I "$here/rollout/identities.py" "$rolldir/after/sessions.txt" "$rolldir/sessions-close.txt" > "$rolldir/identities-close.txt" || refuse "the after-record or the host gave no Kratos identity list that matches its count"
+  read -r lost new < "$rolldir/identities-close.txt"
+  if [ "$lost" != 0 ]; then
+    echo "FAIL $step: $lost identities of U7's after-record are gone; no record file, no pull request" >&2
     return 24
   fi
   {
@@ -803,7 +804,7 @@ u12() {
     echo "-- before and after"
     grep -hE '^(J_HEAD|J_GEN|WALK|KRATOS_IDENTITIES|KEYSTORE_ACCOUNTS|OPEN_GTC_ORDERS|KRATOS_SESSIONS)' "$rolldir/before/record.txt" | sed 's/^/before: /'
     grep -hE '^(J_HEAD|J_GEN|WALK|KRATOS_IDENTITIES|KEYSTORE_ACCOUNTS|OPEN_GTC_ORDERS|KRATOS_SESSIONS)' "$rolldir/after/record.txt" | sed 's/^/after: /'
-    echo "Kratos identities at close: $now (before: $before)"
+    echo "Kratos identities at close: none of U7's after-record lost, $new new"
     grep -h 'FACT serve_seconds' "$rolldir/after/facts.txt" || true
     echo "-- outage across W8, GET /v1/live from the operator box"; grep -h '^OUTAGE ' "$rolldir/w8-outage.txt" || echo "OUTAGE not measured"
     grep -h 'PLAY RECAP' -A1 "$rolldir/w8.log" || true
@@ -816,7 +817,7 @@ u12() {
   } > "$record_file"
   chmod 600 "$record_file"
   if [ "$(git -C "$root" show origin/main:deploy/aws/pilot-release 2>/dev/null)" = "$commit" ]; then
-    pass "the record is in $record_file and main already names $commit in deploy/aws/pilot-release"
+    pass "the record is in $record_file and main already names $commit in deploy/aws/pilot-release; identities: none lost since U7, $new new"
     return
   fi
   branch="pilot-release-$id"
@@ -842,7 +843,7 @@ u12() {
     url="$(cd "$root" && gh pr create --draft --base main --head "$branch" --title "pilot-release: the pilot runs ${commit:0:8}" --body-file "$rolldir/release-pr-body.txt")"
   fi
   echo "pilot-release PR #${url##*/}: $url (draft; merge it yourself)"
-  pass "the record is in $record_file and the pilot-release PR is open as a draft"
+  pass "the record is in $record_file and the pilot-release PR is open as a draft; identities: none lost since U7, $new new"
 }
 done_ok() { grep -qE "\"step\":\"$1\",\"event\":\"end\",.*\"exit\":0\}" "$record"; }
 w1_with_retry() {
@@ -894,7 +895,14 @@ probe_host() {
     case "$name" in
       facts) args=("$id") ;;
       backup) args=("$id" check) ;;
-      chain) args=("$(( ${head:-1} > 1000 ? ${head:-1} - 1000 : 1 ))") ;;
+      chain)
+        if [ -z "$head" ]; then
+          echo "PROBE chain FAIL: not run, because pgstate.sh gave no J_HEAD and chain.sh checks only a window below the head"
+          failed=1
+          continue
+        fi
+        args=("$(( head > 1000 ? head - 1000 : 1 ))")
+        ;;
       *) args=() ;;
     esac
     rc=0
