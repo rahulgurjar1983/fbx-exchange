@@ -241,7 +241,7 @@ pr "a glob in the class table" fail
 fresh; put specs/001a-plan.md changed; sed -i 's/^"specs" = "docs"$/"specs" = "doc"/' "$repo/check/ci_classes.toml"; head="$(commit docs)"
 pr "a path naming a class that does not exist" fail
 
-fresh; put specs/001a-plan.md changed; sed -i '/^full = /s/, "fuzz-smoke"\]$/]/' "$repo/check/ci_classes.toml"; head="$(commit docs)"
+fresh; put specs/001a-plan.md changed; sed -i '/^full = /s/"fuzz-smoke", //' "$repo/check/ci_classes.toml"; head="$(commit docs)"
 pr "a full class that drops a job a class runs" fail
 
 fresh; put specs/001a-plan.md changed; rm "$repo/check/ci_classes.toml"; head="$(commit docs)"
