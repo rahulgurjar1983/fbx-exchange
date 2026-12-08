@@ -1,7 +1,6 @@
-//! Plan 1zs slice 0: the writer refuses a limits map with `deposit_day` until slice 1 books it.
-
 use super::*;
 
+/// Plan 1zs slice 0: the writer refuses a limits map with `deposit_day` until slice 1 books it.
 const LATER: &str = "a limits map with deposit_day waits for plan 1zs's slice 1";
 
 fn with_deposit_day(record: &Record) -> Record {
