@@ -711,7 +711,7 @@ u6() {
   pass "warm.sh and watch.sh are on the host and the watcher is armed"
 }
 u7() {
-  local name facts end every="${FBX_PILOT_WATCH_EVERY:-$watch_every_s}" wait_s="${FBX_PILOT_WATCH_WAIT:-$watch_wait_s}" head code
+  local name facts end every="${FBX_PILOT_WATCH_EVERY:-$watch_every_s}" wait_s="${FBX_PILOT_WATCH_WAIT:-$watch_wait_s}" head code stamp
   roll_args "$@"
   has W8 end || refuse "W8 has not ended"
   mkdir -p "$rolldir/after"
@@ -722,17 +722,21 @@ u7() {
     [ "$(date +%s)" -lt "$end" ] || break
     sleep "$every"
   done
-  printf '%s\n' "$facts" > "$rolldir/after/facts.txt"
   if [ -f "$rolldir/after/taken" ]; then
-    echo "U7 runs again: facts.sh is taken again; the after-record of $(cat "$rolldir/after/taken") (record, settings, pgstate, sessions, snapshots, chain, sign-up) is kept"
-    cp "$rolldir/compare.txt" "$rolldir/compare-$(date -u +%Y%m%dT%H%M%SZ).txt"
-  else
+    stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+    echo "U7 runs again: facts.sh and the sign-up probe are taken again; the after-record of $(cat "$rolldir/after/taken") (record, settings, pgstate, sessions, snapshots, chain) is kept"
+    if [ -f "$rolldir/after/facts.txt" ]; then cp "$rolldir/after/facts.txt" "$rolldir/after/facts-$stamp.txt"; fi
+    if [ -f "$rolldir/signup-after.txt" ]; then cp "$rolldir/signup-after.txt" "$rolldir/signup-after-$stamp.txt"; fi
+    if [ -f "$rolldir/compare.txt" ]; then cp "$rolldir/compare.txt" "$rolldir/compare-$stamp.txt"; fi
+  fi
+  printf '%s\n' "$facts" > "$rolldir/after/facts.txt"
+  python3 -I "$root/check/pilot_signup_closed.py" "https://$domain" > "$rolldir/signup-after.txt" 2>&1 || true
+  if [ ! -f "$rolldir/after/taken" ]; then
     for name in record settings pgstate sessions snapshots; do
       host_script "$name" > "$rolldir/after/$name.txt"
     done
     head="$(sed -nE 's/^J_HEAD ([0-9]+) .*/\1/p' "$rolldir/before/record.txt")"
     host_script chain "$((head > 1000 ? head - 1000 : 1))" > "$rolldir/after/chain.txt"
-    python3 -I "$root/check/pilot_signup_closed.py" "https://$domain" > "$rolldir/signup-after.txt" 2>&1 || true
     AWS_PROFILE=fbx-pilot aws cloudwatch describe-alarms --region us-east-1 --query "MetricAlarms[?StateValue=='ALARM'].AlarmName" --output text > "$rolldir/alarms-after.txt"
     date -u +%FT%TZ > "$rolldir/after/taken"
   fi
