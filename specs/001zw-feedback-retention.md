@@ -34,9 +34,11 @@ archive walk's seam), so a test moves it with `ManualClock`.
 Each run opens its own connection to `FBX_KEYS_URL` within `CONNECT_BOUND` and closes it after.
 It never takes the key store's one connection (`Keys`), which every key lookup shares under the
 `LOOKUP_BOUND` of 2.5 s: a run waiting on a lock there would fail key-signed requests with "the
-key store is unavailable". On its own connection the session's `statement_timeout` and
-`lock_timeout` are both `FEEDBACK_EXPIRY_BOUND` (2 s), and the client waits at most
-`FEEDBACK_EXPIRY_WAIT` (2.5 s) for each statement, so the server ends a stalled statement first.
+key store is unavailable". On its own connection the session's `lock_timeout` is
+`FEEDBACK_EXPIRY_BOUND` (2 s) and its `statement_timeout` twice that (4 s): with the two equal,
+PostgreSQL ended the lock wait as a statement timeout (SQLSTATE 57014, measured in the first
+green run of this plan's tests), and its documentation says the same. The client waits at most
+`FEEDBACK_EXPIRY_WAIT` (5 s) for each statement, so the server ends a stalled statement first.
 
 Each statement deletes, oldest first, at most `FEEDBACK_EXPIRY_BATCH` (500) rows; the run
 repeats it until a statement deletes fewer. There is no index on `received_at` and no migration,
@@ -48,7 +50,7 @@ PostgreSQL 17 on server 1 (2026-12-09, `EXPLAIN (ANALYZE, BUFFERS)` of this stat
 rows of 200-character messages, none old, three runs): 12,000 shared buffers (94 MB of heap,
 102 MB with index and TOAST), 48.8 to 50.0 ms from cache; with 2,000-character messages the
 heap was smaller (TOAST) and took 33 to 58 ms. Reasoned, not measured: from a cold disk the
-same 94 MB read is well under the 2 s bound at sequential disk speed. A backlog of `b` old rows
+same 94 MB read is well under the 4 s statement bound at sequential disk speed. A backlog of `b` old rows
 takes `b / 500 + 1` statements, rounded down, each a full read.
 
 A run that deleted something logs `feedback expiry: <n> deleted`, a count only, and nothing when
