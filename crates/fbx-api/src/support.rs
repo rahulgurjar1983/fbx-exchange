@@ -248,7 +248,6 @@ impl Keys {
             })
             .collect())
     }
-
 }
 
 /// Why a feedback expiry run failed, as a code or a kind and never row content.
@@ -279,8 +278,9 @@ impl std::error::Error for ExpiryFailed {}
 
 impl From<tokio_postgres::Error> for ExpiryFailed {
     fn from(e: tokio_postgres::Error) -> Self {
-        e.code()
-            .map_or(Self::Connection, |code| Self::Sqlstate(code.code().to_owned()))
+        e.code().map_or(Self::Connection, |code| {
+            Self::Sqlstate(code.code().to_owned())
+        })
     }
 }
 

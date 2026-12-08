@@ -220,9 +220,10 @@ pub const FEEDBACK_RETENTION: Duration = ms(7_776_000_000);
 pub const FEEDBACK_EXPIRY_EVERY: Duration = ms(3_600_000);
 /// The most feedback rows one expiry statement deletes (plan 1zw).
 pub const FEEDBACK_EXPIRY_BATCH: i64 = 500;
-/// The server-side `lock_timeout` on the feedback expiry's own connection; its
-/// `statement_timeout` is twice this, since PostgreSQL ends a lock wait as a statement timeout
-/// when the two are equal (plan 1zw).
+/// The server-side `lock_timeout` on the feedback expiry's own connection (plan 1zw).
+///
+/// Its `statement_timeout` is twice this, since `PostgreSQL` ends a lock wait as a statement
+/// timeout when the two are equal.
 pub const FEEDBACK_EXPIRY_BOUND: Duration = ms(2_000);
 /// The client bound on each statement of the feedback expiry, over twice
 /// [`FEEDBACK_EXPIRY_BOUND`] so the server ends a stalled statement first (plan 1zw).
