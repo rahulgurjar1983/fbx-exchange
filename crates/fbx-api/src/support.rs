@@ -293,8 +293,10 @@ async fn answered<T>(
         .map_err(ExpiryFailed::from)
 }
 
-/// The feedback expiry's own connection to the identity database (plan 1zw): it never takes the
-/// key store's connection, so a run that waits on a lock delays no key lookup. Each lock wait
+/// The feedback expiry's own connection to the identity database (plan 1zw).
+///
+/// It never takes the key store's connection, so a run that waits on a lock delays no key
+/// lookup. Each lock wait
 /// on it is bounded by [`fbx_budget::FEEDBACK_EXPIRY_BOUND`] in the server, and each statement
 /// by twice that. It closes when dropped.
 #[derive(Debug)]
@@ -361,8 +363,9 @@ impl FeedbackExpiry {
     }
 }
 
-/// One expiry run (plan 1zw): opens a connection of its own to the identity database at
-/// `keys_url`, deletes the feedback past [`fbx_budget::FEEDBACK_RETENTION`],
+/// One feedback expiry run on a connection of its own (plan 1zw).
+///
+/// Connects to the identity database at `keys_url`, deletes the feedback past [`fbx_budget::FEEDBACK_RETENTION`],
 /// [`fbx_budget::FEEDBACK_EXPIRY_BATCH`] rows a statement, answers how many it deleted, and
 /// closes the connection.
 ///
@@ -379,28 +382,28 @@ pub async fn expire_feedback(keys_url: &str) -> Result<u64, ExpiryFailed> {
         .await
 }
 
+/// The feedback expiry task: one run at once, then one every interval (plan 1zw).
+///
 /// Deletes the feedback past [`fbx_budget::FEEDBACK_RETENTION`] in the identity database at
 /// `keys_url` at once, then every [`fbx_budget::FEEDBACK_EXPIRY_EVERY`] on `clock`, on a
 /// connection opened for each run and closed after it (plan 1zw). A run that deleted something
 /// reports `feedback expiry: <n> deleted`, a count only; one that failed reports
 /// `feedback expiry: failed: <code>`, a SQLSTATE or a kind, and the next interval runs again. It
 /// never ends.
-pub fn feedback_expiry<C: Clock + 'static>(
+pub async fn feedback_expiry<C: Clock + 'static>(
     keys_url: String,
     clock: C,
     report: impl Fn(&str) + Send + Sync + 'static,
-) -> impl Future<Output = String> + Send + 'static {
-    async move {
-        loop {
-            let next = clock
-                .monotonic()
-                .saturating_add(fbx_budget::FEEDBACK_EXPIRY_EVERY);
-            match expire_feedback(&keys_url).await {
-                Ok(0) => {}
-                Ok(n) => report(&format!("feedback expiry: {n} deleted")),
-                Err(e) => report(&format!("feedback expiry: failed: {e}")),
-            }
-            clock.wake_at(next).await;
+) -> String {
+    loop {
+        let next = clock
+            .monotonic()
+            .saturating_add(fbx_budget::FEEDBACK_EXPIRY_EVERY);
+        match expire_feedback(&keys_url).await {
+            Ok(0) => {}
+            Ok(n) => report(&format!("feedback expiry: {n} deleted")),
+            Err(e) => report(&format!("feedback expiry: failed: {e}")),
         }
+        clock.wake_at(next).await;
     }
 }
