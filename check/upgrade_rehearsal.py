@@ -552,10 +552,10 @@ class Rehearsal:
 PLANTS = {
     "changed_balance": {"U11"},
     "lost_open_order": {"U10"},
-    "destructive_migration": {"U6"},
     "public_listener": {"U15"},
     "lost_session": {"U8", "U9"},
     "sign_up_open": {"U14"},
+    "destructive_migration": {"U6", "U12"},
 }
 
 
