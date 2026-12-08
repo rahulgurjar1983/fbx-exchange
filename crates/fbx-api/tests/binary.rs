@@ -6925,6 +6925,12 @@ fn release_keys_version() -> u32 {
 /// An exchange whose key store this release installed and `sql` then changed, as another
 /// release's migrations or a damaged history would (plan 1zn).
 async fn exchange_on_changed_keys(sql: &str) -> Exchange {
+    exchange_holding_keys(sql, "").await.0
+}
+
+/// Starts on a key store `sql` changed, with `hold` run first on a connection the caller keeps,
+/// so a lock it takes is held while the exchange starts.
+async fn exchange_holding_keys(sql: &str, hold: &str) -> (Exchange, Client) {
     let tag: u64 = rand::rng().random();
     let (journal_admin, journal_db) = database(tag, "journal").await;
     let mut admin = connect(&journal_admin).await;
@@ -6944,7 +6950,9 @@ async fn exchange_on_changed_keys(sql: &str) -> Exchange {
     keys.batch_execute(sql)
         .await
         .expect("the key store changed");
-    exchange_with_keys(
+    let holder = connect(&keys_url).await;
+    holder.batch_execute(hold).await.expect("the hold");
+    let x = exchange_with_keys(
         SYNCED,
         (journal_url, role),
         bucket,
@@ -6952,7 +6960,78 @@ async fn exchange_on_changed_keys(sql: &str) -> Exchange {
         dir,
         (&[], &[]),
     )
+    .await;
+    (x, holder)
+}
+
+const AGED_FEEDBACK: &str = "INSERT INTO feedback (received_at, view, agent, message, may_reply) VALUES \
+     (now() - interval '91 days', 'account', 'Browser/1.0', 'an old message', false), \
+     (now() - interval '89 days', 'account', 'Browser/1.0', 'a younger message', false)";
+
+/// The first line the exchange writes to its log about the feedback expiry, read as it comes.
+async fn expiry_line(x: &mut Exchange) -> String {
+    let err = x.child.stderr.take().expect("stderr is read once");
+    let mut lines = tokio::io::BufReader::new(err).lines();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while let Some(line) = lines.next_line().await.expect("stderr reads") {
+            if line.starts_with("feedback expiry: ") {
+                return line;
+            }
+        }
+        panic!("the exchange ended before a feedback expiry line");
+    })
     .await
+    .expect("a feedback expiry line within 30 s of the start")
+}
+
+async fn feedback_messages(x: &Exchange) -> Vec<String> {
+    connect(&setting(x, "FBX_KEYS_URL"))
+        .await
+        .query("SELECT message FROM feedback ORDER BY id", &[])
+        .await
+        .expect("the feedback")
+        .iter()
+        .map(|row| row.get(0))
+        .collect()
+}
+
+#[tokio::test]
+async fn the_feedback_expiry_deletes_feedback_past_ninety_days_at_start_and_logs_the_count() {
+    let (mut x, _holder) = exchange_holding_keys(AGED_FEEDBACK, "").await;
+    x.serving().await;
+    assert_eq!(expiry_line(&mut x).await, "feedback expiry: 1 deleted");
+    assert_eq!(feedback_messages(&x).await, ["a younger message"]);
+}
+
+#[tokio::test]
+async fn a_failed_feedback_expiry_is_logged_with_its_code_and_the_exchange_keeps_serving_keyed_requests()
+ {
+    let (mut x, holder) = exchange_holding_keys(
+        AGED_FEEDBACK,
+        "BEGIN; LOCK TABLE feedback IN ACCESS EXCLUSIVE MODE",
+    )
+    .await;
+    x.serving().await;
+    let (key, _) = made_key(&x, &["create", "--account", "new", "--scope", "trade"]).await;
+    let addr = x.addr().await;
+    let (status, v) = signed(addr, &key, 1, ("POST", "/v1/faucet", "")).await;
+    assert_eq!(status, 200, "a keyed request beside the locked expiry: {v}");
+    assert_eq!(
+        expiry_line(&mut x).await,
+        "feedback expiry: failed: SQLSTATE 55P03"
+    );
+    holder.batch_execute("ROLLBACK").await.expect("released");
+    let (status, v) = signed(addr, &key, 2, ("GET", "/v1/balance", "")).await;
+    assert_eq!(status, 200, "a keyed request after the failed run: {v}");
+    assert!(
+        x.child.try_wait().expect("the child").is_none(),
+        "the exchange is still running"
+    );
+    assert_eq!(
+        feedback_messages(&x).await,
+        ["an old message", "a younger message"],
+        "the failed run deleted nothing"
+    );
 }
 
 const NEXT_RELEASE_KEYS: &str = "ALTER TABLE api_key ADD COLUMN future_note text; \
