@@ -375,10 +375,7 @@ async fn an_expiry_behind_a_locked_feedback_table_fails_within_its_bound_and_key
     let began = std::time::Instant::now();
     let found = keys.find([7; 16]).await;
     let took = began.elapsed();
-    assert!(
-        matches!(found, Ok(None)),
-        "the lookup answers: {found:?}"
-    );
+    assert!(matches!(found, Ok(None)), "the lookup answers: {found:?}");
     assert!(
         took < fbx_budget::LOOKUP_BOUND,
         "a key lookup answers within its bound while the expiry waits on the lock: {took:?}"
