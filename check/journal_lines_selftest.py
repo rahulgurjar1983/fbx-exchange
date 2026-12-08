@@ -1955,9 +1955,9 @@ def dd_credit(amount, k, to, label, account, time, name, net=DD_NET, rail=DD_USD
     return mk("deposit_credited", {"block": block(label, 26403700 + k), "identity": identity(amount, k, net, to, SEPOLIA_TOKEN, label), "occurrence": 1, "origin": [origin], "rail": rail}, time, account, name)
 
 
-def dd_over(amount, k, to, label, time, name, net=DD_NET, rail=DD_USDT):
+def dd_over(amount, k, to, label, time, name, net=DD_NET, rail=DD_USDT, reason="over_limit"):
     suspense = modules()[0].ledger_id("02", "USDT")
-    return mk("deposit_suspense", {"asset": "USDT", "block": block(label, 26403700 + k), "identity": identity(amount, k, net, to, SEPOLIA_TOKEN, label), "occurrence": 1, "origin": [eth_address("rahul wallet 2")], "rail": rail, "reason": "over_limit"}, time, suspense, name)
+    return mk("deposit_suspense", {"asset": "USDT", "block": block(label, 26403700 + k), "identity": identity(amount, k, net, to, SEPOLIA_TOKEN, label), "occurrence": 1, "origin": [eth_address("rahul wallet 2")], "rail": rail, "reason": reason}, time, suspense, name)
 
 
 def deposit_day_specs():
@@ -2245,6 +2245,21 @@ def deposit_day_plants():
         balance(SEAT_B, "USDT", 13000000, at(sent_at + minutes), name="late credit balance"),
     ]
     late = lambda minutes: [put("late credit", time=at(sent_at + minutes)), put("late credit balance", time=at(sent_at + minutes))]
+    w2 = eth_address("rahul wallet 2")
+    usdt_in_flight = [
+        mk("withdrawal_requested", {"amount": "5000000", "client_id": 9, "fee": "0", "rail": "USDT/ethereum", "to": w2}, at(1600), SEAT_A, "usdt request"),
+        balance(SEAT_A, "USDT", 10000000, at(1600), held=5000000),
+        attempt("send", "usdt request", SEAT_A, 1, w2, 5000000, 3, at(1600), "usdt authorized"),
+        prepared("send", "usdt request", SEAT_A, 1, "usdt send", 0, 3, TETHER, at(1600), "usdt prepared", data=usdt_transfer(w2, 5000000)),
+        *sent("usdt request", SEAT_A, 1, "usdt send", at(1600), "usdt sent"),
+        attempt("bump", "usdt request", SEAT_A, 2, w2, 5000000, 3, at(1601), "usdt bump 2"),
+    ]
+    usdt_bump_3 = lambda minutes: attempt("bump", "usdt request", SEAT_A, 3, w2, 5000000, 3, at(1601 + minutes), "usdt bump 3")
+    stopped = [
+        mk("rail_paused", {"cause": "node", "nonce": label_hex("nonce pause deposit_day usdt", 32), "operators": [], "rail": DD_USDT}, at(1505), name="pause dd usdt"),
+        dd_over(5000000, 6, SB, "stopped B", at(1505), "stopped B", reason="rail_stopped"),
+        balance(suspense, "USDT", 5000000, at(1505), name="stopped B balance"),
+    ]
     replacement = lambda minutes: attempt("send", "btc request", SEAT_A, 2, w1, 20000, outpoints, at(sent_at + minutes), "btc replacement authorized")
     sweep_state = [
         mk("deposit_credited", {"block": block("credit B 2", 26403710), "identity": identity(3000000, 5, "ethereum", SB, TETHER, "credit B 2"), "occurrence": 1, "origin": [eth_address("rahul wallet 2")], "rail": "USDT/ethereum"}, at(1595), SEAT_B),
@@ -2289,6 +2304,8 @@ def deposit_day_plants():
         "a request on a rail 61 minutes after an unprepared send": (main, [append(*bitcoin_withdrawal, *second_request(59))], [put("btc second request", time=at(sent_at + 61))], Z["r3"]),
         "a send prepared after a clock step back, expired by a record before the step": (main, [append(*bitcoin_withdrawal, *late_credit(59), send_prepared(30))], late(61), Z["age"]),
         "a request after a clock step back, its rail's send expired by a record before the step": (main, [append(*bitcoin_withdrawal, *late_credit(59), *second_request(30))], late(61), Z["r3"]),
+        "a bump from in_flight 61 minutes after an unprepared bump": (main, [append(*usdt_in_flight, usdt_bump_3(59))], [put("usdt bump 3", time=at(1601 + 61))], Z["r2"]),
+        "a rail_stopped entry while deposit_day has no room": (dd, [end_with("credit B 1"), append(*stopped)], [fields("stopped B", identity=identity(75000000, 6, DD_NET, SB, SEPOLIA_TOKEN, "stopped B")), fields("stopped B balance", available="75000000")], "a rail_stopped entry is a transfer every other rule would credit"),
     }
     taken = {
         "a credit under a stepped back time added to the newer day": (dd, [end_with("credit out suspense"), append(*stepped(90000000))]),
