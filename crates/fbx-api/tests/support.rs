@@ -173,3 +173,118 @@ async fn feedback_is_stored_whole_with_its_account_and_listed_once_as_new() {
         "everything stays stored"
     );
 }
+
+async fn feedback_aged(admin: &Client, keys: &Keys, age: &str) -> i64 {
+    let id = keys
+        .add_feedback(&NewFeedback {
+            identity: None,
+            view: "account",
+            agent: "Browser/1.0",
+            message: "a message",
+            may_reply: false,
+        })
+        .await
+        .expect("stored");
+    admin
+        .execute(
+            &format!("UPDATE feedback SET received_at = now() - interval '{age}' WHERE id = $1"),
+            &[&id],
+        )
+        .await
+        .expect("aged");
+    id
+}
+
+async fn feedback_ids(admin: &Client) -> Vec<i64> {
+    admin
+        .query("SELECT id FROM feedback ORDER BY id", &[])
+        .await
+        .expect("ids")
+        .iter()
+        .map(|r| r.get(0))
+        .collect()
+}
+
+#[test]
+fn feedback_is_kept_for_ninety_days() {
+    assert_eq!(
+        fbx_budget::FEEDBACK_RETENTION,
+        std::time::Duration::from_secs(90 * 86_400)
+    );
+}
+
+#[tokio::test]
+async fn feedback_older_than_ninety_days_is_gone_after_the_expiry_run_and_younger_stays() {
+    let (url, _db) = database().await;
+    let keys = keys(&url).await;
+    let admin = connect(&url).await;
+    let old = feedback_aged(&admin, &keys, "91 days").await;
+    let young = feedback_aged(&admin, &keys, "89 days").await;
+    let fresh = feedback_aged(&admin, &keys, "0 seconds").await;
+    let deleted = keys
+        .expire_feedback(
+            fbx_budget::FEEDBACK_RETENTION,
+            fbx_budget::FEEDBACK_EXPIRY_BATCH,
+        )
+        .await
+        .expect("expiry");
+    assert_eq!(deleted, 1);
+    assert_eq!(feedback_ids(&admin).await, vec![young, fresh]);
+    assert!(!feedback_ids(&admin).await.contains(&old));
+}
+
+#[tokio::test]
+async fn feedback_exactly_ninety_days_old_is_gone_and_one_minute_younger_stays() {
+    let (url, _db) = database().await;
+    let keys = keys(&url).await;
+    let admin = connect(&url).await;
+    feedback_aged(&admin, &keys, "90 days").await;
+    let younger = feedback_aged(&admin, &keys, "89 days 23 hours 59 minutes").await;
+    keys.expire_feedback(
+        fbx_budget::FEEDBACK_RETENTION,
+        fbx_budget::FEEDBACK_EXPIRY_BATCH,
+    )
+    .await
+    .expect("expiry");
+    assert_eq!(feedback_ids(&admin).await, vec![younger]);
+}
+
+#[tokio::test]
+async fn feedback_that_was_listed_is_deleted_at_the_same_age_as_feedback_never_read() {
+    let (url, _db) = database().await;
+    let keys = keys(&url).await;
+    let admin = connect(&url).await;
+    feedback_aged(&admin, &keys, "100 days").await;
+    keys.feedback(true).await.expect("listed");
+    feedback_aged(&admin, &keys, "100 days").await;
+    keys.expire_feedback(
+        fbx_budget::FEEDBACK_RETENTION,
+        fbx_budget::FEEDBACK_EXPIRY_BATCH,
+    )
+    .await
+    .expect("expiry");
+    assert!(feedback_ids(&admin).await.is_empty());
+}
+
+#[tokio::test]
+async fn an_expiry_statement_deletes_at_most_one_batch_and_a_backlog_goes_across_batches() {
+    let (url, _db) = database().await;
+    let keys = keys(&url).await;
+    let admin = connect(&url).await;
+    for _ in 0..25 {
+        feedback_aged(&admin, &keys, "120 days").await;
+    }
+    let kept = feedback_aged(&admin, &keys, "1 day").await;
+    let first = keys
+        .expire_feedback_batch(fbx_budget::FEEDBACK_RETENTION, 10)
+        .await
+        .expect("a batch");
+    assert_eq!(first, 10, "one statement deletes the bound, not the backlog");
+    assert_eq!(feedback_ids(&admin).await.len(), 16);
+    let rest = keys
+        .expire_feedback(fbx_budget::FEEDBACK_RETENTION, 10)
+        .await
+        .expect("the rest");
+    assert_eq!(rest, 15);
+    assert_eq!(feedback_ids(&admin).await, vec![kept]);
+}
