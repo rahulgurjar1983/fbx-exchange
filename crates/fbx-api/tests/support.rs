@@ -279,7 +279,10 @@ async fn an_expiry_statement_deletes_at_most_one_batch_and_a_backlog_goes_across
         .expire_feedback_batch(fbx_budget::FEEDBACK_RETENTION, 10)
         .await
         .expect("a batch");
-    assert_eq!(first, 10, "one statement deletes the bound, not the backlog");
+    assert_eq!(
+        first, 10,
+        "one statement deletes the bound, not the backlog"
+    );
     assert_eq!(feedback_ids(&admin).await.len(), 16);
     let rest = keys
         .expire_feedback(fbx_budget::FEEDBACK_RETENTION, 10)
