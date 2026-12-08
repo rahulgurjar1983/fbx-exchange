@@ -3003,6 +3003,8 @@ def main():
         mainnet_rails = [{"minimum": "10000", "rail": "BTC/bitcoin", "token": None}, {"minimum": "0", "rail": "ETH/ethereum", "token": None}, {"minimum": "1000000", "rail": "USDT/ethereum", "token": TETHER}]
         upgraded = plant(doc, 0, "format_upgrade", lambda r: r["body"].update(rails=mainnet_rails))
         upgraded["journals"][0]["lines"] = upgraded["journals"][0]["lines"][:3]
+        mainnet_upgrade_with_deposit_day = plant(doc, 0, "format_upgrade", lambda r: (r["body"].update(rails=mainnet_rails), with_deposit_day(r)))
+        mainnet_upgrade_with_deposit_day["journals"][0]["lines"] = mainnet_upgrade_with_deposit_day["journals"][0]["lines"][:3]
         stranger = copy.deepcopy(doc)
         tail = json.loads(stranger["journals"][0]["lines"][-1]["line"])
         entry = json.loads(stranger["journals"][0]["lines"][first(stranger["journals"][0]["lines"], "deposit_suspense")]["line"])
@@ -3015,6 +3017,7 @@ def main():
             "an unknown_origin suspense entry in a test journal": (stranger, "deposit_suspense.reason has its type and grammar"),
             "a limits_changed with deposit_day in a test journal": (plant(doc, 0, "limits_changed", with_deposit_day, 1), ZS_NAMES["four"], ["each limits_changed signature verifies against its operator key (Ed25519, RFC 8032)"]),
             "a format_upgrade with deposit_day": (plant(doc, 0, "format_upgrade", with_deposit_day), ZS_NAMES["four"]),
+            "a format_upgrade to mainnet rails with deposit_day": (mainnet_upgrade_with_deposit_day, ZS_NAMES["four"], ["never moves a journal to mainnet rails"]),
             "a format-2 launch with deposit_day in a test journal": (plant(doc, 1, "launch", with_deposit_day), ZS_NAMES["four"]),
         }.items():
             path = Path(tmp) / "fmt2-mainnet.json"

@@ -1064,3 +1064,38 @@ fn a_format_upgrade_with_deposit_day_is_refused() {
         "{refused}"
     );
 }
+
+#[test]
+fn a_format_upgrade_to_mainnet_rails_with_deposit_day_is_refused_for_its_deposit_day() {
+    let j = journals();
+    let up = &j[0][2].line;
+    let mainnet = planted(up, |v| {
+        v["body"]["rails"] = serde_json::json!([
+            {"minimum": "10000", "rail": "BTC/bitcoin", "token": null},
+            {"minimum": "0", "rail": "ETH/ethereum", "token": null},
+            {"minimum": "1000000", "rail": "USDT/ethereum", "token": "0xdac17f958d2ee523a2206206994597c13d831ec7"},
+        ]);
+    });
+    let control = Record::parse_line(&mainnet).expect_err("the four-key mainnet upgrade control");
+    assert!(
+        control.to_string().contains("names a mainnet rail"),
+        "{control}"
+    );
+    let five = planted(&mainnet, |v| {
+        for asset in ["BTC", "ETH", "TRX", "USDT"] {
+            let user = asset == "BTC" || asset == "USDT";
+            v["body"]["limits"][asset]["deposit_day"] = if user {
+                v["body"]["limits"][asset]["day"].clone()
+            } else {
+                Value::Null
+            };
+        }
+    });
+    let refused = Record::parse_line(&five).expect_err("a format_upgrade takes no deposit_day");
+    assert!(
+        refused
+            .to_string()
+            .contains("exists only in a pilot-rules journal"),
+        "{refused}"
+    );
+}
