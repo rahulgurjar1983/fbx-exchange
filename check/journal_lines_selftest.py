@@ -2223,20 +2223,28 @@ def deposit_day_plants():
     send_tx, send_txid = bitcoin_tx([(btc_identity["txid"], 0)], [(w1, 20000), (btc_house, 8590)])
     cancel_tx, cancel_txid = bitcoin_tx([(btc_identity["txid"], 0)], [(btc_house, 28590)])
     sent_at = 1592
-    bitcoin_withdrawal = [
-        mk("deposit_credited", {"block": block("btc credit", 870001), "identity": btc_identity, "occurrence": 1, "origin": [w1], "rail": "BTC/bitcoin"}, at(1590), SEAT_A),
-        balance(SEAT_A, "BTC", 30000, at(1590)),
-        mk("withdrawal_requested", {"amount": "20000", "client_id": 2, "fee": "0", "rail": "BTC/bitcoin", "to": w1}, at(1591), SEAT_A, "btc request"),
-        balance(SEAT_A, "BTC", 10000, at(1591), held=20000),
-        attempt("send", "btc request", SEAT_A, 1, w1, 20000, outpoints, at(sent_at), "btc authorized"),
+    bitcoin_at = lambda base: [
+        mk("deposit_credited", {"block": block("btc credit", 870001), "identity": btc_identity, "occurrence": 1, "origin": [w1], "rail": "BTC/bitcoin"}, at(base), SEAT_A),
+        balance(SEAT_A, "BTC", 30000, at(base)),
+        mk("withdrawal_requested", {"amount": "20000", "client_id": 2, "fee": "0", "rail": "BTC/bitcoin", "to": w1}, at(base + 1), SEAT_A, "btc request"),
+        balance(SEAT_A, "BTC", 10000, at(base + 1), held=20000),
+        attempt("send", "btc request", SEAT_A, 1, w1, 20000, outpoints, at(base + 2), "btc authorized"),
     ]
-    send_prepared = lambda minutes: mk("withdrawal_prepared", {"attempt": 1, "change": 1, "expiry": None, "fence": 2, "id": Seq("btc request"), "kind": "send", "network_fee": "1410", "tx": send_tx, "txid": send_txid}, at(sent_at + minutes), SEAT_A, "btc prepared")
+    bitcoin_withdrawal = bitcoin_at(sent_at - 2)
+    prepared_at = lambda time: mk("withdrawal_prepared", {"attempt": 1, "change": 1, "expiry": None, "fence": 2, "id": Seq("btc request"), "kind": "send", "network_fee": "1410", "tx": send_tx, "txid": send_txid}, at(time), SEAT_A, "btc prepared")
+    send_prepared = lambda minutes: prepared_at(sent_at + minutes)
     cancel_authorized = lambda minutes: attempt("cancel", "btc request", SEAT_A, 2, btc_house, 0, outpoints, at(sent_at + minutes), "btc cancel authorized")
     cancel_prepared = lambda minutes: mk("withdrawal_prepared", {"attempt": 2, "change": None, "expiry": None, "fence": 2, "id": Seq("btc request"), "kind": "cancel", "network_fee": "1410", "tx": cancel_tx, "txid": cancel_txid}, at(sent_at + minutes), SEAT_A, "btc cancel prepared")
-    second_request = lambda minutes: [
-        mk("withdrawal_requested", {"amount": "10000", "client_id": 3, "fee": "0", "rail": "BTC/bitcoin", "to": w1}, at(sent_at + minutes), SEAT_A, "btc second request"),
-        balance(SEAT_A, "BTC", 0, at(sent_at + minutes), held=30000),
+    second_request_at = lambda time: [
+        mk("withdrawal_requested", {"amount": "10000", "client_id": 3, "fee": "0", "rail": "BTC/bitcoin", "to": w1}, at(time), SEAT_A, "btc second request"),
+        balance(SEAT_A, "BTC", 0, at(time), held=30000),
     ]
+    second_request = lambda minutes: second_request_at(sent_at + minutes)
+    late_credit = lambda minutes: [
+        mk("deposit_credited", {"block": block("credit B 2", 26403710), "identity": identity(3000000, 5, "ethereum", SB, TETHER, "credit B 2"), "occurrence": 1, "origin": [eth_address("rahul wallet 2")], "rail": "USDT/ethereum"}, at(sent_at + minutes), SEAT_B, "late credit"),
+        balance(SEAT_B, "USDT", 13000000, at(sent_at + minutes), name="late credit balance"),
+    ]
+    late = lambda minutes: [put("late credit", time=at(sent_at + minutes)), put("late credit balance", time=at(sent_at + minutes))]
     replacement = lambda minutes: attempt("send", "btc request", SEAT_A, 2, w1, 20000, outpoints, at(sent_at + minutes), "btc replacement authorized")
     sweep_state = [
         mk("deposit_credited", {"block": block("credit B 2", 26403710), "identity": identity(3000000, 5, "ethereum", SB, TETHER, "credit B 2"), "occurrence": 1, "origin": [eth_address("rahul wallet 2")], "rail": "USDT/ethereum"}, at(1595), SEAT_B),
@@ -2279,12 +2287,17 @@ def deposit_day_plants():
         "a send prepared 61 minutes after its authorization": (main, [append(*bitcoin_withdrawal, send_prepared(59))], [put("btc prepared", time=at(sent_at + 61))], Z["age"]),
         "a replacement send authorized after 61 minutes": (main, [append(*bitcoin_withdrawal, cancel_authorized(61))], [append(replacement(61)), drop("btc cancel authorized")], Z["r2"], ["attempt_authorized follows the withdrawal_prepared state machine"]),
         "a request on a rail 61 minutes after an unprepared send": (main, [append(*bitcoin_withdrawal, *second_request(59))], [put("btc second request", time=at(sent_at + 61))], Z["r3"]),
+        "a send prepared after a clock step back, expired by a record before the step": (main, [append(*bitcoin_withdrawal, *late_credit(59), send_prepared(30))], late(61), Z["age"]),
+        "a request after a clock step back, its rail's send expired by a record before the step": (main, [append(*bitcoin_withdrawal, *late_credit(59), *second_request(30))], late(61), Z["r3"]),
     }
     taken = {
         "a credit under a stepped back time added to the newer day": (dd, [end_with("credit out suspense"), append(*stepped(90000000))]),
         "a cancel authorized and prepared long after an unprepared send": (main, [append(*bitcoin_withdrawal, cancel_authorized(120), cancel_prepared(200))]),
         "a sweep and a top-up requested on a rail with an expired attempt": (main, [append(*bitcoin_withdrawal, *sweep_state, *house_ops(61))]),
         "a credit up to deposit_day after a sweep": (rehearsal, [append(*raise_sepolia())]),
+        "a send authorized after a clock step back and prepared a minute later": (main, [append(*bitcoin_at(1500), prepared_at(1503))]),
+        "a request on the rail after a clock step back while its unprepared send is a minute old": (main, [append(*bitcoin_at(1500), *second_request_at(1503))]),
+        "a negative age: a send prepared after a clock step back to before its authorization": (main, [append(*bitcoin_withdrawal, prepared_at(sent_at - 30))]),
     }
     refused = {what: (*spec[:4], spec[4] if len(spec) > 4 else []) for what, spec in refused.items()}
     return refused, taken
