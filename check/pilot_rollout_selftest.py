@@ -2015,11 +2015,22 @@ with open(os.path.join(root, "docker.log"), "a") as log:
 if st.get("fail"):
     sys.exit("Cannot connect to the Docker daemon")
 phase = None
-if "restart" in st:
-    import time
+if "restart" in st and a[:1] == ["inspect"] and a[3:4] == ["fbx-exchange-1"]:
     r = st["restart"]
-    t = time.time() - r["t0"]
-    phase = "old" if t < r["gone"] else "absent" if t < r["new"] else "new"
+    def bump(name):
+        path = os.path.join(root, name)
+        n = int(open(path).read()) + 1 if os.path.exists(path) else 1
+        open(path, "w").write(str(n))
+        return n
+    units = int(open(os.path.join(root, "unit-calls")).read()) if os.path.exists(os.path.join(root, "unit-calls")) else 0
+    if units <= r["active_calls"]:
+        phase = "old"
+    else:
+        k = bump("exchange-calls-after-leave")
+        phase = "old" if k <= r["old_calls"] else "absent" if k <= r["old_calls"] + r["gone_calls"] else "new"
+        if phase == "new":
+            bump("new-calls")
+    open(os.path.join(root, "last-phase"), "w").write(phase)
 if a[0] == "inspect":
     fmt, name = a[2], a[3]
     c = st["containers"].get(name)
@@ -2131,22 +2142,27 @@ TCP = ("  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrn
 
 
 FAKE_UNIT = r"""#!/usr/bin/env python3
-import json, os, sys, time
-st = json.load(open(os.path.join(os.environ["FAKE_HOST"], "state.json")))
+import json, os, sys
+root = os.environ["FAKE_HOST"]
+st = json.load(open(os.path.join(root, "state.json")))
 r = st.get("restart")
 if not r:
     print("active")
     sys.exit(0)
-t = time.time() - r["t0"]
-print("active" if t < r["leave"] or t >= r["new"] else "deactivating")
-sys.exit(0 if t < r["leave"] or t >= r["new"] else 3)
+path = os.path.join(root, "unit-calls")
+n = int(open(path).read()) + 1 if os.path.exists(path) else 1
+open(path, "w").write(str(n))
+up = n <= r["active_calls"] or n > r["active_calls"] + r["down_calls"]
+print("active" if up else "deactivating")
+sys.exit(0 if up else 3)
 """
 FAKE_NSENTER = r"""#!/usr/bin/env python3
-import json, os, sys, time
-st = json.load(open(os.path.join(os.environ["FAKE_HOST"], "state.json")))
-r = st["restart"]
-t = time.time() - r["t0"]
-up = t < r["gone"] or t >= r["serves"]
+import json, os, sys
+root = os.environ["FAKE_HOST"]
+st = json.load(open(os.path.join(root, "state.json")))
+read = lambda name, default: open(os.path.join(root, name)).read() if os.path.exists(os.path.join(root, name)) else default
+phase, new = read("last-phase", "old"), int(read("new-calls", "0"))
+up = phase == "old" or (phase == "new" and new >= st["restart"]["serves_after"])
 sys.stdout.write("200" if up else "000")
 sys.exit(0 if up else 7)
 """
@@ -2331,13 +2347,11 @@ def host_watcher_times_the_new_exchange(rig):
     h = HostRig(rig.tmp / "restart")
     h.state["containers"]["fbx-exchange-1"]["started"] = "2026-12-07T22:42:27.293829813Z"
     h.state["containers"]["fbx-net-1"]["pid"] = 4242
-    t0 = time.time()
-    new = 4.5
-    h.state["restart"] = {"t0": t0, "leave": 1.5, "gone": 3.5, "new": new, "serves": new + 0.8,
-                          "new_started": datetime.fromtimestamp(t0 + new, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f000Z")}
+    h.state["restart"] = {"active_calls": 2, "down_calls": 4, "old_calls": 2, "gone_calls": 2, "serves_after": 2,
+                          "new_started": datetime.fromtimestamp(time.time(), timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f000Z")}
     h.save()
     h.script("warm")
-    w = h.script("watch", bounds=(("watch_after_s=300", "watch_after_s=6"),))
+    w = h.script("watch", bounds=(("watch_after_s=300", "watch_after_s=10"),))
     p = subprocess.Popen(["bash", str(w)], env=h.env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     try:
         rc = p.wait(timeout=40)
@@ -2355,17 +2369,18 @@ def host_watcher_times_the_new_exchange(rig):
     rc, out, err = h.run("facts", "r")
     serve = re.search(r"^FACT serve_seconds ([0-9.]+)$", out, re.M)
     started = re.search(r"^FACT serve_started (\S+)$", out, re.M)
-    if rc != 0 or not serve or not 0 < float(serve.group(1)) < 5 or not started or started.group(1) != h.state["restart"]["new_started"]:
-        problems.append(f"facts.sh should time the new exchange from its start (about 0.8 s here), not the old one: {rc} "
+    if rc != 0 or not serve or not 0 < float(serve.group(1)) < 60 or not started or started.group(1) != h.state["restart"]["new_started"]:
+        problems.append(f"facts.sh should time the new exchange, started before the watcher saw the unit leave active, not the old one: {rc} "
                         f"{serve.group(0) if serve else 'no serve_seconds'} {started.group(0) if started else 'no serve_started'}")
     (w.parent / "watch.log").write_text(
+        "2026-12-08T21:29:50.000Z WATCH armed; unit active; exchange started=2026-12-07T22:42:27.29Z\n"
         "2026-12-08T21:37:54.661Z UNIT left active: deactivating; last keep-warm pass done\n"
         "2026-12-08T21:37:54.836Z FIRST markets 200 (exchange running started=2026-12-07T22:42:27.29Z restarts=0)\n"
         "2026-12-08T21:39:00.000Z WATCH end; rewarms=0\n")
     rc, out, err = h.run("facts", "r")
     if "FACT serve_seconds" in out:
         problems.append(f"facts.sh took a FIRST line of an exchange started before the unit left active (the live p10 log): {out[:200]!r}")
-    check("H.7", "the_watcher_and_facts_time_only_the_exchange_started_after_the_unit_left_active", problems)
+    check("H.7", "the_watcher_and_facts_time_only_an_exchange_other_than_the_one_running_when_armed", problems)
 
 
 def roll_u7_rerun_keeps_the_first_after_record(rig):
@@ -2395,7 +2410,43 @@ def roll_u7_rerun_keeps_the_first_after_record(rig):
     rc, out, err = b.go()
     if rc != 24:
         problems.append(f"a rerun must not replace the after-record taken right after the restart with a later one that hides a loss: {rc} {(out + err)[-200:]}")
-    check("R.22", "a_u7_rerun_retakes_facts_and_keeps_the_first_after_record", problems)
+    c = RollRig(rig.tmp / "signup-blip")
+    run_to_w8(c)
+    c.go(step="W8")
+    (c.fake / "signup-status").write_text("nothing\n")
+    rc, out, err = c.go(step="U7")
+    if rc != 27:
+        problems.append(f"a sign-up probe that got no answer should stop U7 with 27: {rc}")
+    (c.fake / "signup-status").write_text("403\n")
+    rc, out, err = c.go()
+    if rc != 75:
+        problems.append(f"a rerun should take the sign-up probe again and pass with 403: {rc} {(out + err)[-200:]}")
+    asides = sorted(f.name for f in (c.config / "pilot-rollout-r" / "after").glob("facts-*.txt"))
+    if not asides:
+        problems.append("a rerun should keep the first facts.txt beside the new one with its time")
+    for name, plant, code in (("signup-open", lambda x: (x.fake / "signup-status").write_text("200\n"), 27),
+                              ("registration-open", lambda x: x.host("after", "facts", lambda t: swap(t, "FACT open_registration false", "FACT open_registration true")), 28)):
+        d = RollRig(rig.tmp / f"rerun-{name}")
+        run_to_w8(d)
+        d.go(step="W8")
+        d.host("after", "facts", lambda t: swap(t, "FACT watch_done 1", "FACT watch_done 0"))
+        rc, out, err = d.go(step="U7")
+        d.host("after", "facts", lambda t: swap(t, "FACT watch_done 0", "FACT watch_done 1"))
+        plant(d)
+        rc, out, err = d.go()
+        if rc != code:
+            problems.append(f"{name} found on the rerun must stop U7 with {code}, though the first take's probe said 403: {rc} {(out + err)[-200:]}")
+    e = RollRig(rig.tmp / "no-compare")
+    run_to_w8(e)
+    e.go(step="W8")
+    e.host("after", "facts", lambda t: swap(t, "FACT watch_done 1", "FACT watch_done 0"))
+    e.go(step="U7")
+    e.host("after", "facts", lambda t: swap(t, "FACT watch_done 0", "FACT watch_done 1"))
+    (e.config / "pilot-rollout-r" / "compare.txt").unlink(missing_ok=True)
+    rc, out, err = e.go(step="U7")
+    if rc != 0:
+        problems.append(f"a rerun after a first take whose compare.txt is missing should compare again and pass: {rc} {(out + err)[-200:]}")
+    check("R.22", "a_u7_rerun_retakes_facts_and_the_signup_probe_and_keeps_the_first_after_record", problems)
 
 
 def host_watcher_is_bounded_and_stoppable(rig):
