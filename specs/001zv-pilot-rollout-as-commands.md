@@ -1,0 +1,97 @@
+# Plan 1zv: a pilot rollout is one command, the rehearsal is a CI job
+
+Status: first revision, 2026-12-08. Class B (deploy tooling). Roll-forward only: no rollback, no wipe,
+no sign-up opening is added. The p6, p8 and p9 rollouts were run by an agent from a hand-written
+procedure with scripts kept outside the repo. This plan moves the mechanical parts into the repo.
+Judgement left for a person: go or no-go.
+
+## 1. Every step of the p9 procedure and its verdict
+
+| Step | Verdict |
+| --- | --- |
+| P0 idle box (no Timeshift, io avg60 under 20, no foreign container) | PR 2: a precondition of the command |
+| P1 live is the expected release | PR 2: live image digests against `deploy/aws/pilot-release` |
+| P2 checkout clean and at the commit, main not moved, changed-path list, `migrations_additive.py` | PR 2 |
+| P3 CI evidence | exists (`check/ci_release_evidence.sh`); PR 1 adds the rehearsal job to what it requires |
+| P4 upgrade rehearsal | PR 1: `check/upgrade_rehearsal.py`, a FULL-class CI job |
+| P5 owner agrees: roll forward, one tester may be signed in | stays manual: it is the go or no-go |
+| B1 before-record (record, settings, follow, pgstate, sessions, snapshots, outside, alarms) | PR 2 |
+| B2 backup and its checks | PR 2 |
+| B3 W1 build and push, one retry for named BuildKit transients | PR 2 |
+| B4 pre-pull, B5 snapshot-gap wait, warm loop and watcher | PR 2 |
+| B6 W8 | exists; PR 2 runs it as a step |
+| B7 checks after the restart and the before and after comparison | PR 2: stop conditions become exit codes |
+| B7 public route checks | PR 2: from a tracked expectations file |
+| B8 temporary-identity smoke, mark smoke feedback read | PR 2 (API-level smoke; the browser journey stays in the page jobs) |
+| B9 snapshots at +15, +40, +70 min | PR 2: a resumable follow-up step |
+| B10 rollout record file | PR 2: written by the command |
+| G go back by hand | stays manual and unchanged: a documented one-way door, never scripted |
+
+Dropped from `gate.py` (the agent's scaffolding, not a product check): the idle waits (a runner has
+neighbours; P0 belongs to the live command); the Caddyfile render and route probes, the feedback,
+faucet-abuse and browser steps (p9 features, owned by the page jobs and PR 2's route file); the V21
+and V10 literals (replaced by "every earlier version kept, each new one applied once"); statement
+timing capture; the whole REVERT phase (it rehearsed a rollback path); evidence and screenshot
+files.
+
+## 2. PR 1: the rehearsal
+
+`check/upgrade_rehearsal.py <from> <to>` builds the exchange and front images of `from` and `to`
+from git, starts a local pilot-shaped stack on `from`, makes four users, resting and crossing
+orders, API keys and a fill history, runs `compose down` (volumes kept), starts `to` on the same
+volumes and compares. Checks, each named: from serves; volumes kept; `to` image running, restarts
+0; serves within `START_BOUND` of the process start (read from `fbx-budget`); migration histories
+keep every earlier version once each in both databases; no table or column removed or retyped;
+chain gaps, bad hashes, bad prev all 0 and no fewer rows; lease epoch plus 1; accounts, API keys,
+Kratos identities and sessions equal; every user's session, open orders and balance equal; old keys
+still read; a new order is accepted; `/v1/status` and `/v1/live` unchanged, `/v1/markets` loses no
+field; uninvited sign-up refused as before and `FBX_OPEN_REGISTRATION` not true; only 8080 and 8081
+listen, no `*_LISTEN` setting but `FBX_LISTEN`, nothing published on all interfaces; no
+error, panic or fatal line.
+
+Planted breaks (selftest, one at a time on recorded measurements, after a green control): a
+destructive migration, a lost session, a lost open order, a changed balance, sign-up left open, a
+public operator listener. The same six are planted for real on the rehearsal stack after its
+control passes (`--plants`), and each must turn exactly its checks red.
+
+Source of `from`: the tracked file `deploy/aws/pilot-release`, one 40-hex commit, today
+`adb1249907fdad0ac01448ca0224188dac2c5695`. Why not a `pilot-*` tag: a tag is pushed outside review,
+needs the API or a fetch to read, and a scheduled run could not tell a stale tag from a real one;
+a file is reviewed, readable at any commit with `git show`, and needs no credential. PR 2's last
+step opens the PR that moves it, and PR 2's first precondition fails when live is not what the
+file says. The check also requires `from` to be an ancestor of `to`.
+
+CI: job `upgrade-rehearsal` in class `scheduled`, inside `full`. A pull request never runs it
+(`ci_classes.py decide` drops the `scheduled` jobs from `full` on a pull request); schedule and
+`workflow_dispatch` do. Per-PR minutes added: 0. FULL run: one more job on a DL380, about 25
+minutes with cold image layers (measured in the PR body), in parallel with the others.
+`ci_release_evidence.py` already requires every job of class `full`, so a candidate without a green
+rehearsal on it (or an ancestor with only docs and page paths changed) is refused by W1 and W8.
+
+## 3. PR 2: one command
+
+`pilot-rollout.sh <id> all <commit> <input>` runs journaled, resumable steps in the order above
+and stops at the first failure with the journal showing where; a re-run skips finished steps.
+Per-rollout variation (expected changed tasks, routes, migrations) is the reviewed input file.
+Every stop condition and every step is proved in `check/pilot_rollout_selftest.py` against the
+fake host, red first. `docs/pilot-runbook.md` says "run this command".
+
+## 4. Build or buy (searched 2026-12-08)
+
+- GitHub Actions environments with required reviewers plus OIDC to AWS, and SSM Run Command in
+  place of ssh, are the standard way to deploy from CI without long-lived keys. They fit the later
+  option below; they do not remove the rule that no credential reaches the DL380 runners.
+- `terraform plan -detailed-exitcode` and `ansible --check` find infrastructure drift; W2 already
+  uses the first. They do not rehearse a database upgrade on real volumes, so they do not replace
+  the rehearsal. Search for a generic compose upgrade-rehearsal tool found only vendor procedures
+  (clone volumes, run the new version, check health): the same shape as this check, none reusable.
+- Hand-rolled: the rehearsal (our own journal, chain and sessions) and the live comparison.
+
+## 5. Option for the owner, later: a `workflow_dispatch` deploy
+
+It would need: an IAM role trusted by GitHub's OIDC provider for this repository and one
+environment; a GitHub environment `pilot` with you as required reviewer, so every run waits for
+your approval; SSM Run Command (agent on the host, a tag-scoped policy) in place of the ssh key;
+the rollout running on a GitHub-hosted runner, not the DL380s; the config-dir inputs (known hosts,
+tokens) moved to the host or to terraform output. Cost: the role and policy, an SSM path to
+every step that uses ssh, and a second place the live procedure runs. Not decided here.

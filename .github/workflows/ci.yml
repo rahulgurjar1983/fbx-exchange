@@ -587,8 +587,32 @@ jobs:
         if: always()
         run: check/ci_cleanup.sh
 
+  upgrade-rehearsal:
+    needs: changes
+    if: ${{ !contains(fromJSON(needs.changes.outputs.skip || '[]'), 'upgrade-rehearsal') }}
+    runs-on: [self-hosted, dl380]
+    timeout-minutes: 60
+    env:
+      CARGO_BUILD_JOBS: "6"
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: this runner's slot, its own Rust, Cargo and tool homes and MinIO data (plan 1zh)
+        run: check/ci_slot.sh
+      - name: remove what an earlier cancelled run of this repo left (spec 1f)
+        run: check/ci_cleanup.sh
+      - name: the rehearsal's judge turns each planted break red after a green control (plan 1zv)
+        run: python3 -I check/upgrade_rehearsal_selftest.py
+      - name: the pilot's release upgraded to this commit on its own volumes, then the same six breaks planted for real (plan 1zv)
+        run: python3 -I check/upgrade_rehearsal.py --plants
+      - name: remove what this run started, even when it was cancelled (spec 1f)
+        if: always()
+        run: check/ci_cleanup.sh
+
   ci-gate:
-    needs: [changes, docs, quick, check, selftests, docker-smoke, page-main, page-funds, deploy-records, deploy-node, deploy-cert, fuzz-smoke]
+    needs: [changes, docs, quick, check, selftests, docker-smoke, page-main, page-funds, deploy-records, deploy-node, deploy-cert, fuzz-smoke, upgrade-rehearsal]
     if: always()
     runs-on: [self-hosted, fbx-light]
     timeout-minutes: 5

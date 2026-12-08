@@ -38,7 +38,7 @@ merge_base="$(git -C "$root" merge-base "$base" "$head")"
 status=$?
 set -e
 if [ "$status" = 1 ] && [ -z "$merge_base" ]; then
-  answer full "the head $head shares no history with the base $base" </dev/null
+  answer pull_request "the head $head shares no history with the base $base" </dev/null
   exit 0
 fi
 [ "$status" = 0 ] || { echo "FAIL: git merge-base $base $head exited $status" >&2; exit 1; }
