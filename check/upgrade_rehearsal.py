@@ -264,7 +264,7 @@ SCHEMA_SQL = ("SELECT string_agg(table_name || '.' || column_name || ':' || data
 HISTORY_SQL = "SELECT string_agg(version::text, ',' ORDER BY version) FROM refinery_schema_history"
 
 PLANT_SQL = {
-    "destructive_migration": ("journal", "ALTER TABLE public.segment DROP COLUMN last"),
+    "destructive_migration": ("identity", "SET lock_timeout = '20s'; ALTER TABLE public.api_key_address DROP COLUMN address"),
 }
 
 
@@ -450,6 +450,7 @@ class Rehearsal:
         for name, ref in to_images.items():
             self.tag(name, ref)
         t_up = time.monotonic()
+        t_up_wall = time.time()
         up = subprocess.Popen(["docker", "compose", "-p", self.project, *self.pil.FILES, "up", "-d", "--no-build", "front", "mailpit"],
                               env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         first_wall = None
@@ -479,7 +480,7 @@ class Rehearsal:
                    "bob_orders_before": len(before["users"]["bob"]["orders"].get("orders", [])),
                    "new_order_status": st, "new_order_reply": ans.get("reply") if isinstance(ans, dict) else None,
                    "probes_old": probes_old}
-        say(f"served {first_wall - epoch:.1f} s after the process started, {first_wall - t_up:.1f} s after compose up began")
+        say(f"served {first_wall - epoch:.1f} s after the process started, {first_wall - t_up_wall:.1f} s after compose up began")
         return before, after, self.facts(carried), carried
 
     def tag(self, name, ref):
