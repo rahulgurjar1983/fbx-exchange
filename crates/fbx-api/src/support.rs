@@ -1,8 +1,12 @@
 //! What the identity database keeps beside the keys: the day's counts of what the whole
 //! exchange may do, and the feedback testers send. Neither is in the journal.
 
+use std::fmt;
+use std::time::Duration;
+
 use tokio_postgres::Client;
 
+use crate::clock::Clock;
 use crate::keys::{KeyError, Keys};
 use crate::sign_up::Count;
 
@@ -243,5 +247,163 @@ impl Keys {
                 may_reply: r.get(7),
             })
             .collect())
+    }
+}
+
+/// Why a feedback expiry run failed, as a code or a kind and never row content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExpiryFailed {
+    /// No connection to the identity database within [`fbx_budget::CONNECT_BOUND`].
+    NoConnection,
+    /// No answer to a statement within [`fbx_budget::FEEDBACK_EXPIRY_WAIT`].
+    NoAnswer,
+    /// The database refused with this SQLSTATE.
+    Sqlstate(String),
+    /// The connection could not be made or failed, and the database gave no SQLSTATE.
+    Connection,
+}
+
+impl fmt::Display for ExpiryFailed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoConnection => f.write_str("no connection"),
+            Self::NoAnswer => f.write_str("no answer"),
+            Self::Sqlstate(code) => write!(f, "SQLSTATE {code}"),
+            Self::Connection => f.write_str("connection failed"),
+        }
+    }
+}
+
+impl std::error::Error for ExpiryFailed {}
+
+impl From<tokio_postgres::Error> for ExpiryFailed {
+    fn from(e: tokio_postgres::Error) -> Self {
+        e.code().map_or(Self::Connection, |code| {
+            Self::Sqlstate(code.code().to_owned())
+        })
+    }
+}
+
+async fn answered<T>(
+    work: impl Future<Output = Result<T, tokio_postgres::Error>>,
+) -> Result<T, ExpiryFailed> {
+    tokio::time::timeout(fbx_budget::FEEDBACK_EXPIRY_WAIT, work)
+        .await
+        .map_err(|_e| ExpiryFailed::NoAnswer)?
+        .map_err(ExpiryFailed::from)
+}
+
+/// The feedback expiry's own connection to the identity database (plan 1zw).
+///
+/// It never takes the key store's connection, so a run that waits on a lock delays no key
+/// lookup. Each lock wait
+/// on it is bounded by [`fbx_budget::FEEDBACK_EXPIRY_BOUND`] in the server, and each statement
+/// by twice that. It closes when dropped.
+#[derive(Debug)]
+pub struct FeedbackExpiry {
+    client: Client,
+}
+
+impl FeedbackExpiry {
+    /// Connects to the identity database at `url` within [`fbx_budget::CONNECT_BOUND`] and sets
+    /// the session's lock timeout to [`fbx_budget::FEEDBACK_EXPIRY_BOUND`] and its statement
+    /// timeout to twice that.
+    ///
+    /// # Errors
+    ///
+    /// Fails with no connection in the bound, or as the database refuses.
+    pub async fn connect(url: &str) -> Result<Self, ExpiryFailed> {
+        let (client, connection) = tokio::time::timeout(
+            fbx_budget::CONNECT_BOUND,
+            tokio_postgres::connect(url, tokio_postgres::NoTls),
+        )
+        .await
+        .map_err(|_e| ExpiryFailed::NoConnection)??;
+        tokio::spawn(connection);
+        let lock = fbx_budget::FEEDBACK_EXPIRY_BOUND.as_millis();
+        let statement = lock.saturating_mul(2);
+        answered(client.batch_execute(&format!(
+            "SET statement_timeout = '{statement}ms'; SET lock_timeout = '{lock}ms'"
+        )))
+        .await?;
+        Ok(Self { client })
+    }
+
+    /// Deletes at most `batch` feedback rows received `retention` or more ago, oldest first, in
+    /// one statement, and answers how many it deleted.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`ExpiryFailed`] says.
+    pub async fn batch(&self, retention: Duration, batch: i64) -> Result<u64, ExpiryFailed> {
+        answered(self.client.execute(
+            "DELETE FROM feedback WHERE id IN (SELECT id FROM feedback \
+             WHERE received_at <= now() - make_interval(secs => $1) \
+             ORDER BY id LIMIT $2)",
+            &[&retention.as_secs_f64(), &batch],
+        ))
+        .await
+    }
+
+    /// Deletes all feedback received `retention` or more ago, `batch` rows a statement, until a
+    /// statement deletes fewer, and answers how many it deleted.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`ExpiryFailed`] says, on the first statement that fails.
+    pub async fn run(&self, retention: Duration, batch: i64) -> Result<u64, ExpiryFailed> {
+        let mut total = 0_u64;
+        loop {
+            let deleted = self.batch(retention, batch).await?;
+            total = total.saturating_add(deleted);
+            if i64::try_from(deleted).map_or(true, |d| d < batch) {
+                return Ok(total);
+            }
+        }
+    }
+}
+
+/// One feedback expiry run on a connection of its own (plan 1zw).
+///
+/// Connects to the identity database at `keys_url`, deletes the feedback past [`fbx_budget::FEEDBACK_RETENTION`],
+/// [`fbx_budget::FEEDBACK_EXPIRY_BATCH`] rows a statement, answers how many it deleted, and
+/// closes the connection.
+///
+/// # Errors
+///
+/// Fails as [`ExpiryFailed`] says.
+pub async fn expire_feedback(keys_url: &str) -> Result<u64, ExpiryFailed> {
+    FeedbackExpiry::connect(keys_url)
+        .await?
+        .run(
+            fbx_budget::FEEDBACK_RETENTION,
+            fbx_budget::FEEDBACK_EXPIRY_BATCH,
+        )
+        .await
+}
+
+/// The feedback expiry task: one run at once, then one every interval (plan 1zw).
+///
+/// Deletes the feedback past [`fbx_budget::FEEDBACK_RETENTION`] in the identity database at
+/// `keys_url` at once, then every [`fbx_budget::FEEDBACK_EXPIRY_EVERY`] on `clock`, on a
+/// connection opened for each run and closed after it (plan 1zw). A run that deleted something
+/// reports `feedback expiry: <n> deleted`, a count only; one that failed reports
+/// `feedback expiry: failed: <code>`, a SQLSTATE or a kind, and the next interval runs again. It
+/// never ends.
+pub async fn feedback_expiry<C: Clock + 'static>(
+    keys_url: String,
+    clock: C,
+    report: impl Fn(&str) + Send + Sync + 'static,
+) -> String {
+    loop {
+        let next = clock
+            .monotonic()
+            .saturating_add(fbx_budget::FEEDBACK_EXPIRY_EVERY);
+        match expire_feedback(&keys_url).await {
+            Ok(0) => {}
+            Ok(n) => report(&format!("feedback expiry: {n} deleted")),
+            Err(e) => report(&format!("feedback expiry: failed: {e}")),
+        }
+        clock.wake_at(next).await;
     }
 }
