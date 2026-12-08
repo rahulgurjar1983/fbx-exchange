@@ -9,5 +9,8 @@ SELECT 'SNAPSHOTS_LAST_3 ' || string_agg(seq::text || '@' || substr(line::jsonb-
 COMMIT;
 SQL
 echo "EXCH $(docker inspect -f 'started={{.State.StartedAt}} restarts={{.RestartCount}}' fbx-exchange-1)"
-echo "SNAPSHOT_LOG_LINES:"; docker logs -t fbx-exchange-1 2>&1 | grep -iE 'snapshot' | tail -5 || true
-echo "EXCH_LOG_LINES $(docker logs fbx-exchange-1 2>&1 | wc -l)"
+logs="$(docker logs -t fbx-exchange-1 2>&1)"
+echo "SNAPSHOT_LOG_LINES:"
+grep -iE 'snapshot' <<<"$logs" | tail -5 || true
+echo "EXCH_LOG_LINES $(grep -c '' <<<"$logs" || true)"
+echo DONE

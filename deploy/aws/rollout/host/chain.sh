@@ -10,3 +10,4 @@ SELECT 'CHAIN count=' || count(*) || ' max=' || max(seq) || ' gaps=' || count(*)
 FROM (SELECT seq, hash, line, epoch, lag(seq) OVER (ORDER BY seq) ls, lag(hash) OVER (ORDER BY seq) lh FROM journal WHERE seq >= $from) t;
 COMMIT;
 SQL
+echo DONE

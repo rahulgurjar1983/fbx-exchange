@@ -1,9 +1,9 @@
 {
   "routes": [
     {"path": "/", "status": 200, "content_type": "text/html", "cache_control": "no-cache", "fingerprints": true},
-    {"path": "/v1/status", "status": 200, "content_type": "application/json"},
-    {"path": "/v1/live", "status": 200, "content_type": "application/json"},
-    {"path": "/v1/markets", "status": 200, "content_type": "application/json"},
+    {"path": "/v1/status", "status": 200, "content_type": "application/json", "shape": true},
+    {"path": "/v1/live", "status": 200, "content_type": "application/json", "shape": true},
+    {"path": "/v1/markets", "status": 200, "content_type": "application/json", "shape": true},
     {"path": "/openapi.json", "status": 200, "content_type": "application/json", "min_bytes": 90000},
     {"path": "/llms.txt", "status": 200, "content_type": "text/plain", "min_bytes": 1000},
     {"path": "/docs/", "status": 200, "content_type": "text/html"},

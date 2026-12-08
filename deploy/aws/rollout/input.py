@@ -3,8 +3,10 @@ import re
 import sys
 from pathlib import Path
 
-REQUIRED = {"from", "backup_from_seq", "expected_changed_tasks", "expected_migrations", "expected_new_settings"}
-ALLOWED = REQUIRED | {"new_routes"}
+REQUIRED = {"from", "expected_changed_tasks", "expected_migrations", "expected_new_settings", "expected_changed_files"}
+ALLOWED = REQUIRED | {"new_routes", "first_backup"}
+FILES = {"Caddyfile.pilot", "compose.yaml", "compose.identity.yaml", "compose.invites.yaml", "compose.cert.yaml", "compose.pilot.yaml",
+         "compose.pilot-identity.yaml", "kratos.yml", "invites"}
 
 
 def fail(message):
@@ -21,14 +23,14 @@ def main():
     if not isinstance(spec, dict):
         fail("is not a JSON object")
     if set(spec) - ALLOWED or REQUIRED - set(spec):
-        fail(f"has keys {sorted(spec)}; it takes exactly {sorted(REQUIRED)} and may add new_routes")
+        fail(f"has keys {sorted(spec)}; it takes exactly {sorted(REQUIRED)} and may add new_routes and first_backup")
     if not isinstance(spec["from"], str) or not re.fullmatch(r"[0-9a-f]{40}", spec["from"]):
         fail("names a from that is not a full 40-hex commit")
-    if type(spec["backup_from_seq"]) is not int or spec["backup_from_seq"] < 0:
-        fail("has a backup_from_seq that is not a whole number")
-    for key in ("expected_changed_tasks", "expected_new_settings"):
+    for key in ("expected_changed_tasks", "expected_new_settings", "expected_changed_files"):
         if not isinstance(spec[key], list) or not all(isinstance(v, str) and v for v in spec[key]):
             fail(f"has a {key} that is not a list of names")
+    if set(spec["expected_changed_files"]) - FILES:
+        fail(f"names files the settings record does not hold: {sorted(set(spec['expected_changed_files']) - FILES)}; it holds {sorted(FILES)}")
     migrations = spec["expected_migrations"]
     if not isinstance(migrations, dict) or set(migrations) != {"journal", "identity"} \
             or not all(isinstance(v, list) and all(type(n) is int and n > 0 for n in v) for v in migrations.values()):
@@ -36,8 +38,11 @@ def main():
     routes = spec.get("new_routes", [])
     if not isinstance(routes, list) or not all(isinstance(r, dict) and isinstance(r.get("path"), str) and isinstance(r.get("status"), int) for r in routes):
         fail("has new_routes that are not objects with a path and a status")
+    if "first_backup" in spec and spec["first_backup"] is not True:
+        fail("has a first_backup that is not true; leave it out when an earlier backup is on the host")
     if len(sys.argv) == 3:
-        print(spec[sys.argv[2]] if isinstance(spec[sys.argv[2]], (str, int)) else json.dumps(spec[sys.argv[2]]))
+        v = spec.get(sys.argv[2], "")
+        print(v if isinstance(v, (str, int)) else json.dumps(v))
 
 
 if __name__ == "__main__":

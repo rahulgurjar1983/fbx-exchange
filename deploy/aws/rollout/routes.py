@@ -35,7 +35,39 @@ def routes(standing, spec):
     return list(merged.values())
 
 
-def check(base, route):
+def schema(openapi, path):
+    doc = json.loads(Path(openapi).read_text())
+    try:
+        node = doc["paths"][path]["get"]["responses"]["200"]["content"]["application/json"]["schema"]
+        for _ in range(8):
+            if "$ref" not in node:
+                break
+            target = doc
+            for part in node["$ref"].removeprefix("#/").split("/"):
+                target = target[part]
+            node = target
+    except (KeyError, TypeError):
+        sys.exit(f"FAIL: {openapi} has no 200 application/json schema for GET {path}")
+    return set(node.get("required", [])), set(node.get("properties", {}))
+
+
+def shape(body, openapi, path):
+    try:
+        got = json.loads(body)
+    except ValueError:
+        return ["shape: the body is not JSON"]
+    if not isinstance(got, dict):
+        return ["shape: the body is not a JSON object"]
+    required, properties = schema(openapi, path)
+    problems = []
+    if required - set(got):
+        problems.append(f"shape: lacks {sorted(required - set(got))}, which the commit's openapi.json requires")
+    if set(got) - properties:
+        problems.append(f"shape: has {sorted(set(got) - properties)}, which the commit's openapi.json does not list")
+    return problems
+
+
+def check(base, route, openapi):
     problems = []
     status, headers, body = fetch(base, route["path"])
     if status != route["status"]:
@@ -44,6 +76,8 @@ def check(base, route):
         problems.append(f"content type {headers.get('content-type', '')!r}, want {route['content_type']!r}")
     if "cache_control" in route and headers.get("cache-control", "") != route["cache_control"]:
         problems.append(f"cache control {headers.get('cache-control', '')!r}, want {route['cache_control']!r}")
+    if route.get("shape"):
+        problems += shape(body, openapi, route["path"])
     if len(body) < route.get("min_bytes", 0):
         problems.append(f"{len(body)} bytes, want at least {route['min_bytes']}")
     if route.get("fingerprints"):
@@ -58,11 +92,11 @@ def check(base, route):
 
 
 def main():
-    if len(sys.argv) != 4:
-        sys.exit("usage: routes.py <origin> <routes file> <rollout input file>")
+    if len(sys.argv) != 5:
+        sys.exit("usage: routes.py <origin> <routes file> <rollout input file> <openapi.json of the commit>")
     base, failed = sys.argv[1].rstrip("/"), 0
     for route in routes(sys.argv[2], sys.argv[3]):
-        problems = check(base, route)
+        problems = check(base, route, sys.argv[4])
         failed += bool(problems)
         print(f"{'FAIL' if problems else 'PASS'} {route['path']}" + (f": {'; '.join(problems)}" if problems else ""))
     sys.exit(1 if failed else 0)

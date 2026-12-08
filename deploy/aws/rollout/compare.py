@@ -4,8 +4,13 @@ import sys
 from pathlib import Path
 
 CODES = {"restarts": 21, "serve": 22, "chain": 23, "identities": 24, "sessions": 25, "orders": 26, "signup": 27, "listeners": 28,
-         "images": 29, "migrations": 30, "settings": 31, "play": 32}
-LISTEN_PORTS = "8080,8081"
+         "images": 29, "migrations": 30, "settings": 31, "play": 32, "logs": 33}
+LISTENERS = "*:8000,*:8443,127.0.0.1:8080"
+EXCHANGE_LISTENING = "FBX_LISTEN 127.0.0.1:8080"
+RUNNING = {"fbx-exchange-1": "fbx-exchange", "fbx-front-1": "fbx-front", "fbx-net-1": "fbx-front"}
+FILES = ("Caddyfile.pilot", "compose.yaml", "compose.identity.yaml", "compose.invites.yaml", "compose.cert.yaml", "compose.pilot.yaml",
+         "compose.pilot-identity.yaml", "kratos.yml", "invites")
+SET_NAMES = ("FBX_HOLDER", "FBX_LEASE_MS", "FBX_LAUNCH_TERMS", "FBX_FEED_URL", "FBX_OPEN_REGISTRATION")
 
 
 def read(directory, phase, name):
@@ -16,18 +21,16 @@ def read(directory, phase, name):
         sys.exit(f"FAIL: {path} is unreadable: {e}")
 
 
-def line(text, prefix):
-    found = [ln for ln in text.splitlines() if ln.startswith(prefix)]
-    return found[0] if found else None
+def value(text, key):
+    for ln in text.splitlines():
+        if ln == key or ln.startswith(key + " "):
+            rest = ln[len(key):].strip()
+            return rest or None
+    return None
 
 
 def fact(text, name):
-    found = [ln.split(" ", 2)[2] for ln in text.splitlines() if ln.startswith(f"FACT {name} ")]
-    return found[0] if found else None
-
-
-def facts_images(text):
-    return sorted(ln.split(" ", 2)[2] for ln in text.splitlines() if ln.startswith("FACT image "))
+    return value(text, f"FACT {name}")
 
 
 def number(pattern, text):
@@ -42,11 +45,6 @@ def budget_seconds(path):
     return int(found[0].replace("_", "")) / 1000
 
 
-def versions(text, prefix):
-    ln = line(text, prefix)
-    return [int(v) for v in ln.split(" ", 1)[1].split(" ")[0].split(",") if v] if ln else None
-
-
 def changed_tasks(play):
     names, current = set(), None
     for ln in play.splitlines():
@@ -58,94 +56,150 @@ def changed_tasks(play):
     return names
 
 
+class Judge:
+    def __init__(self):
+        self.out = {name: [] for name in CODES}
+
+    def fail(self, family, message):
+        self.out[family].append(message)
+
+    def both(self, family, what, before, after):
+        missing = [side for side, v in (("before", before), ("after", after)) if v is None]
+        if missing:
+            self.fail(family, f"{what} is missing or empty {' and '.join(missing)}")
+            return False
+        return True
+
+
+def names(text, key):
+    v = value(text, key)
+    return None if v is None else set(v.split(","))
+
+
 def judge(directory, spec, budget):
-    out = {name: [] for name in CODES}
+    j = Judge()
     rec_b, rec_a = read(directory, "before", "record"), read(directory, "after", "record")
     fac_b, fac_a = read(directory, "before", "facts"), read(directory, "after", "facts")
+    set_b, set_a = read(directory, "before", "settings"), read(directory, "after", "settings")
     if fact(fac_a, "exchange_restarts") != "0":
-        out["restarts"].append(f"RestartCount {fact(fac_a, 'exchange_restarts')}, want 0")
+        j.fail("restarts", f"RestartCount {fact(fac_a, 'exchange_restarts')}, want 0")
     bound = budget_seconds(budget)
     serve = fact(fac_a, "serve_seconds")
     if fact(fac_a, "watch_done") != "1":
-        out["serve"].append("the watcher had not finished, so the time to serve is unknown")
+        j.fail("serve", "the watcher had not finished, so the time to serve is unknown")
     elif serve is None:
-        out["serve"].append("the watcher logged no first /v1/markets 200")
+        j.fail("serve", "the watcher logged no first /v1/markets 200")
     elif not float(serve) < bound:
-        out["serve"].append(f"served {serve} s after the process started, START_BOUND {bound:g} s")
+        j.fail("serve", f"served {serve} s after the process started, START_BOUND {bound:g} s")
     chain = read(directory, "after", "chain")
     for key in ("gaps", "bad_hash", "bad_prev"):
-        value = re.search(rf"{key}=(\d+)", chain)
-        if value is None or value.group(1) != "0":
-            out["chain"].append(f"{key} {value.group(1) if value else 'missing'}, want 0")
-    head_b, head_a = number(r"J_HEAD (\d+) ", rec_b), number(r"J_HEAD (\d+) ", rec_a)
-    count_a = number(r"J_HEAD \d+ count (\d+)", rec_a)
-    if head_a is None or head_a != count_a:
-        out["chain"].append(f"J_HEAD {head_a} is not the row count {count_a}: a gap")
-    if head_b is None or head_a is None or head_a < head_b:
-        out["chain"].append(f"the head went from {head_b} to {head_a}")
-    if line(rec_b, "J_GEN") != line(rec_a, "J_GEN"):
-        out["chain"].append(f"the generation changed: {line(rec_b, 'J_GEN')} -> {line(rec_a, 'J_GEN')}")
-    if "breach NULL" not in (line(rec_a, "WALK") or ""):
-        out["chain"].append(f"the archive walk reports {line(rec_a, 'WALK')}")
-    for prefix in ("KRATOS_IDENTITIES", "KEYSTORE_ACCOUNTS"):
-        if line(rec_b, prefix) != line(rec_a, prefix):
-            out["identities"].append(f"{line(rec_b, prefix)} -> {line(rec_a, prefix)}")
-    ses_b, ses_a = line(read(directory, "before", "sessions"), "KRATOS_SESSIONS"), line(read(directory, "after", "sessions"), "KRATOS_SESSIONS")
+        found = re.search(rf"{key}=(\d+)", chain)
+        if found is None or found.group(1) != "0":
+            j.fail("chain", f"{key} {found.group(1) if found else 'missing'}, want 0")
+    head_b, head_a = number(r"(?m)^J_HEAD (\d+) ", rec_b), number(r"(?m)^J_HEAD (\d+) ", rec_a)
+    count_a = number(r"(?m)^J_HEAD \d+ count (\d+)", rec_a)
+    if j.both("chain", "J_HEAD", head_b, head_a):
+        if head_a != count_a:
+            j.fail("chain", f"J_HEAD {head_a} is not the row count {count_a}: a gap")
+        if head_a < head_b:
+            j.fail("chain", f"the head went from {head_b} to {head_a}")
+    gen_b, gen_a = value(rec_b, "J_GEN"), value(rec_a, "J_GEN")
+    if j.both("chain", "J_GEN", gen_b, gen_a) and gen_b != gen_a:
+        j.fail("chain", f"the generation changed: {gen_b} -> {gen_a}")
+    if "breach NULL" not in (value(rec_a, "WALK") or ""):
+        j.fail("chain", f"the archive walk reports {value(rec_a, 'WALK')}")
+    for key in ("KRATOS_IDENTITIES", "KEYSTORE_ACCOUNTS"):
+        b, a = value(rec_b, key), value(rec_a, key)
+        if j.both("identities", key, b, a) and b != a:
+            j.fail("identities", f"{key} {b} -> {a}")
+    ses_b, ses_a = value(read(directory, "before", "sessions"), "KRATOS_SESSIONS"), value(read(directory, "after", "sessions"), "KRATOS_SESSIONS")
     active_b, active_a = number(r"active (\d+)", ses_b), number(r"active (\d+)", ses_a)
-    if active_b is None or active_a != active_b:
-        out["sessions"].append(f"active Kratos sessions {active_b} -> {active_a}")
-    strip = lambda ln: re.sub(r" ioc_accepted \d+", "", ln or "")
-    for prefix in ("OPEN_GTC_ORDERS", "TESTER_ACCOUNTS_WITH_OPEN_ORDERS"):
-        ob, oa = line(rec_b, prefix), line(rec_a, prefix)
-        if ob is None or strip(ob) != strip(oa):
-            out["orders"].append(f"{ob} -> {oa}")
+    if j.both("sessions", "KRATOS_SESSIONS active", active_b, active_a) and active_a != active_b:
+        j.fail("sessions", f"active Kratos sessions {active_b} -> {active_a}")
+    strip = lambda ln: re.sub(r" ioc_accepted \d+", "", ln)
+    for key in ("OPEN_GTC_ORDERS", "TESTER_ACCOUNTS_WITH_OPEN_ORDERS"):
+        b, a = value(rec_b, key), value(rec_a, key)
+        if j.both("orders", key, b, a) and strip(b) != strip(a):
+            j.fail("orders", f"{key} {b} -> {a}")
     try:
         signup = (directory / "signup-after.txt").read_text()
     except OSError:
         signup = ""
     if not re.search(r"answered 403\b", signup):
-        out["signup"].append(f"an uninvited registration did not answer 403: {signup.strip()[:120] or 'no answer'}")
-    if fact(fac_a, "listen_ports") != LISTEN_PORTS:
-        out["listeners"].append(f"listening ports {fact(fac_a, 'listen_ports')}, want {LISTEN_PORTS}")
+        j.fail("signup", f"an uninvited registration did not answer 403: {signup.strip()[:120] or 'no answer'}")
+    if fact(fac_a, "listeners") != LISTENERS:
+        j.fail("listeners", f"listening sockets {fact(fac_a, 'listeners')}, want exactly {LISTENERS}")
     if fact(fac_a, "listen_settings") != "none":
-        out["listeners"].append(f"listener settings {fact(fac_a, 'listen_settings')}")
+        j.fail("listeners", f"listener settings {fact(fac_a, 'listen_settings')}")
     if fact(fac_a, "open_registration") not in ("false", "unset"):
-        out["listeners"].append(f"FBX_OPEN_REGISTRATION is {fact(fac_a, 'open_registration')}")
+        j.fail("listeners", f"FBX_OPEN_REGISTRATION is {fact(fac_a, 'open_registration')}")
     try:
         w1 = sorted(ln for ln in (directory / "w1-images.env").read_text().split() if ln)
     except OSError:
         w1 = []
-    if not w1 or facts_images(fac_a) != w1:
-        out["images"].append(f"the host runs {facts_images(fac_a)}, W1 pushed {w1}")
-    lease_b, lease_a = number(r"LEASE (\d+)\|", line(read(directory, "before", "settings"), "LEASE")), number(r"LEASE (\d+)\|", line(read(directory, "after", "settings"), "LEASE"))
-    if lease_b is None or lease_a != lease_b + 1:
-        out["images"].append(f"lease epoch {lease_b} -> {lease_a}, want plus 1")
-    want = spec.get("expected_migrations", {})
-    jb, ja = versions(read(directory, "before", "pgstate"), "REFINERY "), versions(read(directory, "after", "pgstate"), "REFINERY ")
-    if jb is None or ja != sorted(set(jb) | set(want.get("journal", []))):
-        out["migrations"].append(f"journal history {jb} -> {ja}, want plus {want.get('journal', [])}")
-    ib, ia = fact(fac_b, "identity_migrations"), fact(fac_a, "identity_migrations")
-    ib_l = [int(v) for v in (ib or "").split(",") if v]
-    ia_l = [int(v) for v in (ia or "").split(",") if v]
-    if ia_l != sorted(set(ib_l) | set(want.get("identity", []))):
-        out["migrations"].append(f"identity history {ib_l} -> {ia_l}, want plus {want.get('identity', [])}")
-    names_b = set(((line(read(directory, "before", "settings"), "HOST_ENV_NAMES") or "").split(" ", 1) + [""])[1].split(","))
-    names_a = set(((line(read(directory, "after", "settings"), "HOST_ENV_NAMES") or "").split(" ", 1) + [""])[1].split(","))
-    new = names_a - names_b
-    gone = names_b - names_a
-    if new != set(spec.get("expected_new_settings", [])) or gone:
-        out["settings"].append(f"new setting names {sorted(new)} (want {sorted(spec.get('expected_new_settings', []))}), removed {sorted(gone)}")
+    host_images = sorted(ln.split(" ", 2)[2] for ln in fac_a.splitlines() if ln.startswith("FACT image ") and len(ln.split(" ", 2)) == 3)
+    if not w1 or host_images != w1:
+        j.fail("images", f"host.env names {host_images}, W1 pushed {w1}")
+    refs = {ln.split("=", 1)[1].split("@")[0].rsplit("/", 1)[-1]: ln.split("=", 1)[1] for ln in w1}
+    for container, repo in RUNNING.items():
+        got = (fact(fac_a, f"running {container}") or "").split()
+        if len(got) != 2 or got[0] != refs.get(repo) or got[1] != "yes":
+            j.fail("images", f"{container} runs {got or 'nothing'}, want {refs.get(repo)} with its image id")
+    lease_b, lease_a = number(r"^(\d+)\|", value(set_b, "LEASE")), number(r"^(\d+)\|", value(set_a, "LEASE"))
+    if j.both("images", "LEASE", lease_b, lease_a) and lease_a != lease_b + 1:
+        j.fail("images", f"lease epoch {lease_b} -> {lease_a}, want plus 1")
+    want = spec["expected_migrations"]
+    for family_key, text_b, text_a, read_versions in (
+            ("journal", read(directory, "before", "pgstate"), read(directory, "after", "pgstate"), lambda t: value(t, "REFINERY")),
+            ("identity", fac_b, fac_a, lambda t: fact(t, "identity_migrations"))):
+        vb, va = read_versions(text_b), read_versions(text_a)
+        if not j.both("migrations", f"{family_key} migration history", vb, va):
+            continue
+        if not re.fullmatch(r"\d+(,\d+)*", vb) or not re.fullmatch(r"\d+(,\d+)*", va):
+            j.fail("migrations", f"{family_key} migration history is not a list of versions: {vb} -> {va}")
+            continue
+        b = [int(v) for v in vb.split(",")]
+        a = [int(v) for v in va.split(",")]
+        if a != sorted(set(b) | set(want[family_key])):
+            j.fail("migrations", f"{family_key} history {b} -> {a}, want plus {want[family_key]}")
+    allowed = set(spec["expected_new_settings"])
+    for key, exact in (("HOST_ENV_NAMES", True), ("PHASE_ENV_NAMES", False), ("EXCH_ENV_NAMES", False)):
+        b, a = names(set_b, key), names(set_a, key)
+        if not j.both("settings", key, b, a):
+            continue
+        new, gone = a - b, b - a
+        if gone or (new != allowed if exact else not new <= allowed):
+            j.fail("settings", f"{key}: new {sorted(new)} (may be {sorted(allowed)}), removed {sorted(gone)}")
+    for name in SET_NAMES:
+        b, a = value(set_b, f"SET {name}"), value(set_a, f"SET {name}")
+        if j.both("settings", f"SET {name}", b, a) and b != a and name not in allowed:
+            j.fail("settings", f"{name} is set {b} -> {a} times")
+    files = set(spec["expected_changed_files"])
+    for name in FILES:
+        b, a = value(set_b, f"FILE_SHA {name}"), value(set_a, f"FILE_SHA {name}")
+        if j.both("settings", f"FILE_SHA {name}", b, a) and b != a and name not in files:
+            j.fail("settings", f"{name} changed ({b} -> {a}) and the input does not expect it")
+    b, a = value(set_b, "DROPINS"), value(set_a, "DROPINS")
+    if j.both("settings", "DROPINS", b, a) and b != a:
+        j.fail("settings", f"systemd drop-ins {b} -> {a}")
+    if fact(fac_a, "exchange_listening") != EXCHANGE_LISTENING:
+        j.fail("logs", f"the exchange log says listening {fact(fac_a, 'exchange_listening')}, want {EXCHANGE_LISTENING}")
+    applied = fact(fac_a, "migrations_applied") or ""
+    if not applied.isdigit() or int(applied) < 1:
+        j.fail("logs", f"the install log has {fact(fac_a, 'migrations_applied')} 'migrations applied' lines, want 1 or more")
+    if fact(fac_a, "sqlstate_25p04") != "0":
+        j.fail("logs", f"SQLSTATE 25P04 (idle-in-transaction timeout) appears {fact(fac_a, 'sqlstate_25p04')} times in the exchange and install logs")
     try:
         play = (directory / "w8.log").read_text()
     except OSError:
         play = ""
     recap = re.search(r"unreachable=(\d+)\s+failed=(\d+)", play)
     if recap is None or recap.group(1) != "0" or recap.group(2) != "0":
-        out["play"].append(f"the play recap is {recap.groups() if recap else 'missing'}, want unreachable=0 failed=0")
-    got, expected = changed_tasks(play), set(spec.get("expected_changed_tasks", []))
+        j.fail("play", f"the play recap is {recap.groups() if recap else 'missing'}, want unreachable=0 failed=0")
+    got, expected = changed_tasks(play), set(spec["expected_changed_tasks"])
     if got != expected:
-        out["play"].append(f"changed tasks {sorted(got)}, want {sorted(expected)}")
-    return out
+        j.fail("play", f"changed tasks {sorted(got)}, want {sorted(expected)}")
+    return j.out
 
 
 def main():

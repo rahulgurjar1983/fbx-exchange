@@ -678,28 +678,67 @@ and `AWS_PROFILE=fbx-pilot`, and a clean checkout detached at the commit:
 
 ```
 set -a; . ~/.config/fbx/env-host-gh.env; set +a
+deploy/aws/pilot-rollout.sh <rollout id> probe
 deploy/aws/pilot-rollout.sh <rollout id> all <commit> deploy/aws/rollout/inputs/<rollout id>.json
 ```
 
 The input file is reviewed in a pull request before the run. It holds exactly: `from` (the commit in
-`deploy/aws/pilot-release`), `backup_from_seq` (the last journal row an earlier backup copied),
-`expected_changed_tasks` (the Ansible tasks and handlers W8 may change), `expected_migrations`
-(`journal` and `identity` versions the release adds), `expected_new_settings` (names new in
-`host.env`) and, if the release adds routes, `new_routes` (path, status, content type). The standing
-route expectations are `deploy/aws/rollout/routes.json`.
+`deploy/aws/pilot-release`), `expected_changed_tasks` (the Ansible tasks and handlers W8 may change),
+`expected_migrations` (`journal` and `identity` versions the release adds), `expected_new_settings`
+(names new in `host.env`; they may also appear in the phase file and the exchange's environment),
+`expected_changed_files` (which of `Caddyfile.pilot`, the six compose files, `kratos.yml` and
+`invites` the release may change) and, if needed, `new_routes` (path, status, content type) and
+`"first_backup": true` (only when the host holds no earlier backup). The standing route
+expectations are `deploy/aws/rollout/routes.json`; `/v1/markets`, `/v1/status` and `/v1/live` must
+also have the shape the commit's `deploy/front/site/openapi.json` gives them (every required key,
+no key it does not list).
+
+The journal's first record pins the commit and the input's sha256. A later run under the same id
+with another commit or input stops at once with exit 42 and names both; a new commit takes a new id.
+
+`probe` runs every read-only host script (facts, chain, disk, feedback-count, settings, snapshots,
+sessions, pgstate, record, and the backup's checks without a backup), prints each one's output and
+`PROBE <script> PASS` only when it ran and returned every required fact non-empty
+(`deploy/aws/rollout/required.py`), and changes nothing: no journal step, no file on the host. Run it
+before the first rollout with these scripts. It checks these host-side assumptions: `python3` and
+`nsenter` on the host; `docker exec fbx-exchange-1 cat /proc/net/tcp` works in the exchange container;
+`refinery_schema_history` exists in the identity database; chain.sh's hash rule, `sha256(line)`,
+holds (`bad_hash=0`); `public.feedback.listed_at` exists; `timeout`, `ionice` and `pg_dump` exist in
+the postgres container; `df -Pk` gives a figure; an earlier backup with journal rows is on the host;
+and `TZ=Australia/Sydney` resolves on this box (`PROBE operator-tz`). `nsenter` is used only by the
+watcher after the restart; the probe sees it only if `facts.sh` reports a `serve_seconds` later.
 
 The command runs, in order, U1 preconditions (idle box, clean checkout at the commit, `origin/main`
-not past it, CI evidence yes, `pilot-release` equal to `from`, the host running `from`'s images),
-U2 before-record, U3 backup (the host needs more than 3 GiB free first; all six backup checks
-must pass), C1, W1 (one retry only when the output holds `context deadline exceeded` or `lease does
-not exist`; anything else stops), U4 pre-pull of the four digests, U5 wait for the snapshot gap to
-close under 20,000 rows, U6 warm loop and watcher, C2, W8, U7 after-record and comparison, U8 public
-routes, U9 temporary-identity smoke (API level: the browser journey is covered by the page jobs on
-the same commit), U10 mark the smoke's feedback read, F1, F2, F3 (15, 40 and 70 minutes after the
-restart: no restart, no failed snapshot, a snapshot from the new process), and U12 the record file
-`~/.config/fbx/rollout-<id>.txt` and a draft `pilot-release` pull request, whose number it prints.
-It never merges. C1 and C2 check the box again just before W1 and W8: not 10:30 to 13:30 AEDT, no
-Timeshift process, io pressure avg60 under 20, no container running.
+not past it, CI evidence yes, `pilot-release` equal to `from`, `host.env` naming `from`'s images
+and the running exchange, front and net containers on them by image id), U2 before-record, U3 backup,
+C1, W1 (one retry only when the output holds `context deadline exceeded` or `lease does not exist`,
+after the box is checked again; anything else stops), U4 pre-pull of the four digests, U5 wait for
+the snapshot gap to close under 20,000 rows, U6 warm loop and watcher, C2, W8, U7 after-record and
+comparison, U8 public routes, U9 temporary-identity smoke (API level: the browser journey is covered
+by the page jobs on the same commit), U10 feedback count, F1, F2, F3 (15, 40 and 70 minutes after the
+restart: no restart, no failed snapshot, a snapshot from the new process), and U12: Kratos
+identities counted again, the record file `~/.config/fbx/rollout-<id>.txt` and a draft
+`pilot-release` pull request, whose number it prints. It never merges. U12 can run again after a
+push without a pull request: it reuses the branch on `origin` and an open pull request.
+
+U3 needs more than 3 GiB free on the host. The backup starts after the last journal row of the
+newest earlier backup on the host (`/var/backups/fbx-*/journal-rows-from-*.copy`), checks that
+row's hash against the journal, and refuses when there is none (unless the input says
+`first_backup`), when the journal head is not past it, or when the copy's first row is not the next
+one (a gap). All six backup checks must pass. C1 and C2 check the box again just before W1 and W8:
+not 10:30 to 13:30 AEDT, `TZ=Australia/Sydney` resolving, no Timeshift process, io pressure avg60
+under 20, no container running. C2 also stops with exit 43 when the before-record is older than
+`before_age_max_s` or the journal head is more than `backup_rows_behind_max` rows past the backup's
+last row; then run U2 and U3 again by hand and the same `all` command. U5, U6 and C2 run again on
+every resume until W8 has ended; U6 stops any earlier watcher before it arms a new one, and a refused
+U6, C2 or W8, or an `all` run that stops before W8 ends, stops the watcher on the host.
+
+W8 polls `GET /v1/live` from this box through the play and writes the outage (first answer that is
+not 200 to the last 200) to `w8-outage.txt` and the record file; no bound is enforced, because no
+budget names one. U7 also reads the logs after the restart: the exchange says `listening FBX_LISTEN
+127.0.0.1:8080`, the install container says `migrations applied`, and neither holds SQLSTATE 25P04.
+A destructive migration is not checked here: the nightly `upgrade-rehearsal` job
+(`check/upgrade_rehearsal.py`), which the CI evidence needs, refuses one on the same commit.
 
 It stops at the first failure and says where; the journal `pilot-rollout-<id>.jsonl` holds each
 step's begin and end. Run the same command again to resume: finished steps are skipped. F1 to F3
@@ -707,12 +746,37 @@ exit 75 until they are due; run it again then. Stop conditions of U7 are exit co
 not 0, 22 time to serve over `START_BOUND` or the watcher unfinished, 23 chain gap, bad hash or
 bad prev, head not the row count, generation or archive walk changed, 24 identities or key store
 accounts changed, 25 active Kratos sessions changed, 26 open orders changed, 27 an uninvited
-registration not refused (403), 28 a listener other than 8080 and 8081, a `*_LISTEN` setting or open
-registration on, 29 the host's images not W1's digests or the lease not plus 1, 30 migrations not
-exactly the input's, 31 new `host.env` names not the input's, 32 the play recap failed or changed
-other tasks than the input's. U10 exits 41 when an unread feedback row is not the smoke's and marks
-nothing. There is no rollback, wipe or open sign-up in this command; section G of the p9 procedure
-stays a manual one-way door.
+registration not refused (403), 28 listening sockets other than exactly `127.0.0.1:8080` (exchange)
+and `*:8000`, `*:8443` (Caddy), a `*_LISTEN` setting or open registration on, 29 `host.env` or a
+running container not on W1's digests or the lease not plus 1, 30 migrations not exactly the input's,
+31 a setting name, a `SET` count, a file hash or a systemd drop-in changed that the input does not
+expect, 32 the play recap failed or changed other tasks than the input's, 33 the logs after the
+restart (above). A fact a family compares that is missing or empty, before or after, fails that
+family with its code. A host script that exits non-zero or does not end with `DONE` stops its step
+with exit 1. U10 exits 41 when an unread feedback row is not the smoke's; it prints only the count
+and marks nothing read. U12 exits 24 when Kratos holds another number of identities than the
+before-record. There is no rollback, wipe or open sign-up in this command; section G of the p9
+procedure stays a manual one-way door.
+
+After the run, the owner reads the feedback and marks it read by hand on the host:
+`sudo /opt/fbx/deploy/pilot-feedback.sh`. It shows the smoke's rows too (tagged `rollout smoke`).
+
+The waits and bounds are named variables. In `deploy/aws/pilot-rollout.sh`: `gap_wait_s` 4500 (the
+hourly snapshot, 3600 s, plus 900 s for it to be written and read) with `gap_every_s` 60 (one read a
+minute); `watch_wait_s` 420 (the watcher's `watch_after_s`, 300 s, plus 120 s for U7's reads) with
+`watch_every_s` 10; `ready_wait_s` 300 with `ready_every_s` 5 (the front and `/v1/markets` answer
+within 5 minutes of the play; p9's whole outage was 25.7 s); `before_age_max_s` 7200 (the longest
+designed path from U2 to C2: W1 with its retry, 26 minutes in p9, plus U5's full 4500 s plus about
+5 minutes, is 106 minutes; the next whole hour is 2 hours); `backup_rows_behind_max` 60000 (p9's
+journal grew 6,893 rows in 28.1 minutes, 245 rows a minute, from 3,030,483 at 21:58:51Z to
+3,037,376 at 22:26:56Z: about 29,400 rows in 7200 s, doubled for a busy hour and rounded up);
+`ssh_connect_s` 30, `ssh_alive_s` 15 and `ssh_alive_count` 4 (a dead connection ends after 60 s of
+no keepalive answer); `outage_poll_s` 0.5 and `outage_poll_timeout_s` 2 (as p9's poller). In
+`deploy/aws/rollout/host/watch.sh`: `watch_armed_max_s` 1800 (armed about a minute before W8; p8's
+play took 17 minutes with the restart about 7 minutes in, p9's 10.7; the watcher ends itself after 30
+minutes if no restart came) and `watch_after_s` 300 (five times `START_BOUND`, 60 s). In
+`deploy/aws/rollout/host/backup.sh`: `dump_max_s` 600 and `dump_kill_after_s` 10 for each `pg_dump`
+and the journal copy (p9's largest step, the copy of 1,549,483 rows, took 24.8 s).
 
 **Steps.**
 

@@ -1,4 +1,4 @@
-set -uo pipefail
+set -euo pipefail
 q() { docker exec -i -u postgres fbx-postgres-1 psql -X -At -F '|' -v ON_ERROR_STOP=1 -d journal; }
 echo "T $(date -u +%FT%T.%3NZ)"
 q <<'SQL'

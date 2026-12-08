@@ -8,3 +8,4 @@ COMMIT;
 SQL
 echo "KRATOS $(docker inspect -f '{{.State.Status}} started={{.State.StartedAt}} restarts={{.RestartCount}}' fbx-kratos-1)"
 echo "KRATOS_YML sha256 $(sha256sum /opt/fbx/deploy/kratos/kratos.yml | cut -c1-16) revoke_hook_lines $(grep -c revoke_active_sessions /opt/fbx/deploy/kratos/kratos.yml || true)"
+echo DONE

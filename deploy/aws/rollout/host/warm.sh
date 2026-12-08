@@ -1,6 +1,7 @@
-set -uo pipefail
+set -euo pipefail
 mode="${1:-full}"
-q() { docker exec -u postgres fbx-postgres-1 psql -X -At -d journal -c "$1"; }
+case "$mode" in full | quick | indexes | measure) ;; *) echo "usage: warm.sh full|quick|indexes|measure" >&2; exit 1 ;; esac
+q() { docker exec -u postgres fbx-postgres-1 psql -X -At -v ON_ERROR_STOP=1 -d journal -c "$1" </dev/null; }
 rels=$(q "SELECT r::text || ' ' || pg_relation_filepath(r) || ' ' || pg_relation_size(r)/1048576 FROM unnest('{journal,journal_kind_seq,journal_pkey,journal_hash_key}'::regclass[]) r")
 heap=$(echo "$rels" | awk '$1=="journal"{print $2}'); heapmb=$(echo "$rels" | awk '$1=="journal"{print $3}')
 kind=$(echo "$rels" | awk '$1=="journal_kind_seq"{print $2}'); pkey=$(echo "$rels" | awk '$1=="journal_pkey"{print $2}'); hkey=$(echo "$rels" | awk '$1=="journal_hash_key"{print $2}')
@@ -31,8 +32,8 @@ print("CACHED " + "; ".join(out))
 PY
 }
 echo "WARM_$mode T $(date -u +%FT%T.%3NZ) heap ${heapmb}MB $heap kind_seq $kind pkey $pkey hash_key $hkey"
-[ "$mode" = full ] && echo "BEFORE $(cached)"
-[ "$mode" = measure ] && { echo "NOW $(date -u +%FT%T.%3NZ) $(cached)"; exit 0; }
+if [ "$mode" = full ]; then echo "BEFORE $(cached)"; fi
+if [ "$mode" = measure ]; then echo "NOW $(date -u +%FT%T.%3NZ) $(cached)"; echo DONE; exit 0; fi
 s=$(date +%s.%N)
 if [ "$mode" = indexes ]; then heapcmd=":"; else
   last=$(docker exec -u postgres fbx-postgres-1 sh -c "cd \"\$PGDATA\"; ls $heap $heap.[0-9]* 2>/dev/null | sort -t. -k2 -n | tail -1")
@@ -40,8 +41,9 @@ if [ "$mode" = indexes ]; then heapcmd=":"; else
   skip=$(( lastmb > 64 ? lastmb - 64 : 0 ))
   heapcmd="dd if=$last of=/dev/null bs=1M skip=$skip status=none"
 fi
-docker exec -u postgres fbx-postgres-1 sh -c "set -e; cd \"\$PGDATA\"; $heapcmd; for f in $kind $kind.[0-9]* $pkey $pkey.[0-9]* $hkey $hkey.[0-9]*; do if [ -f \"\$f\" ]; then dd if=\"\$f\" of=/dev/null bs=1M status=none; fi; done"
-rc=$?
+rc=0
+docker exec -u postgres fbx-postgres-1 sh -c "set -e; cd \"\$PGDATA\"; $heapcmd; for f in $kind $kind.[0-9]* $pkey $pkey.[0-9]* $hkey $hkey.[0-9]*; do if [ -f \"\$f\" ]; then dd if=\"\$f\" of=/dev/null bs=1M status=none; fi; done" || rc=$?
 echo "WARM_$mode rc=$rc took $(awk -v a="$(date +%s.%N)" -v b="$s" 'BEGIN{printf "%.2f", a-b}') s heap_cmd: $heapcmd"
-[ "$mode" != quick ] && echo "AFTER $(cached)"
-exit $rc
+if [ "$mode" != quick ]; then echo "AFTER $(cached)"; fi
+[ "$rc" = 0 ] || exit "$rc"
+echo DONE
