@@ -646,6 +646,9 @@ def w8_pins_the_host_key_before_its_first_ssh(rig):
     ssh = [i for i, l in enumerate(log) if l.startswith("ssh ")]
     if rc != 0 or not pinned or not ssh or pinned[0] > ssh[0]:
         problems.append(f"W8 did not run host-key.sh with pilot-play.sh's arguments before its first ssh: {rc} {err[-200:]} {log}")
+    bare = [l for l in log if l.startswith("ssh ") and " -o IdentitiesOnly=yes " not in l]
+    if bare:
+        problems.append(f"W8 ran ssh without -o IdentitiesOnly=yes, so an agent offering many keys is refused: {bare}")
     (rig.fake / "fail-host-key").touch()
     rc, _, _ = rig.run("nokey", "W8", COMMIT)
     if rc == 0 or any(l.startswith("ssh ") for l in rig.log().splitlines()) or "pilot-play.sh" in rig.log():
