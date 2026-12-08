@@ -258,7 +258,12 @@ fn rehearsal_launch_takes_only_its_rail_sets() {
     );
 }
 
-fn five_key_plants(record: &Value) -> Vec<(&'static str, Value)> {
+const SOME_NOT_ALL: &str = "a limits map with deposit_day on some assets and not others";
+const DEPOSIT_DAY_RULE: &str =
+    "a deposit day that is null for a gas asset, or for BTC and USDT absent, or above the ceiling";
+const NOT_DECIMAL: &str = "not a decimal string";
+
+fn five_key_plants(record: &Value) -> Vec<(&'static str, Value, &'static str)> {
     let planted = |change: &dyn Fn(&mut Value)| {
         let mut r = record.clone();
         change(&mut r["body"]["limits"]);
@@ -273,34 +278,42 @@ fn five_key_plants(record: &Value) -> Vec<(&'static str, Value)> {
                     .expect("asset")
                     .remove("deposit_day");
             }),
+            SOME_NOT_ALL,
         ),
         (
             "a gas asset with a deposit_day",
             planted(&|l| l["ETH"]["deposit_day"] = json!("1")),
+            DEPOSIT_DAY_RULE,
         ),
         (
             "a null deposit_day for USDT",
             planted(&|l| l["USDT"]["deposit_day"] = Value::Null),
+            DEPOSIT_DAY_RULE,
         ),
         (
             "a deposit_day above its ceiling",
             planted(&|l| l["BTC"]["deposit_day"] = json!("2100000000000001")),
+            DEPOSIT_DAY_RULE,
         ),
         (
             "a negative deposit_day",
             planted(&|l| l["BTC"]["deposit_day"] = json!("-1")),
+            NOT_DECIMAL,
         ),
         (
             "a deposit_day with a leading zero",
             planted(&|l| l["BTC"]["deposit_day"] = json!("0180000")),
+            NOT_DECIMAL,
         ),
         (
             "a deposit_day in exponent form",
             planted(&|l| l["BTC"]["deposit_day"] = json!("18e4")),
+            NOT_DECIMAL,
         ),
         (
             "a deposit_day as a number",
             planted(&|l| l["BTC"]["deposit_day"] = json!(180_000)),
+            "invalid type: integer",
         ),
     ]
 }
@@ -324,9 +337,10 @@ fn a_five_key_limits_map_is_read_and_written_exactly() {
     let changed = record_of("limits_changed", 2);
     round_trips(&changed).expect("the five-key limits_changed control");
     for record in [&launch, &changed] {
-        for (what, planted) in five_key_plants(record) {
+        for (what, planted, refusal) in five_key_plants(record) {
             let text = serde_json::to_string(&planted).expect("JSON");
-            assert!(Record::parse_line(&text).is_err(), "{what} is read");
+            let refused = Record::parse_line(&text).expect_err(what).to_string();
+            assert!(refused.contains(refusal), "{what}: {refused}");
         }
     }
     let four = record_of("launch", 0);
