@@ -209,7 +209,7 @@ async fn feedback_ids(admin: &Client) -> Vec<i64> {
 fn feedback_is_kept_for_ninety_days() {
     assert_eq!(
         fbx_budget::FEEDBACK_RETENTION,
-        std::time::Duration::from_secs(90 * 86_400)
+        std::time::Duration::from_hours(90 * 24)
     );
 }
 
