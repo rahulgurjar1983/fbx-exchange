@@ -73,6 +73,9 @@ rehearsal on it (or an ancestor with only docs and page paths changed) is refuse
 `pilot-rollout.sh <id> all <commit> <input>` runs journaled, resumable steps in the order above
 and stops at the first failure with the journal showing where; a re-run skips finished steps.
 Per-rollout variation (expected changed tasks, routes, migrations) is the reviewed input file.
+Steps U1 to U12, C1, C2, F1 to F3 and their exit codes are in `docs/pilot-runbook.md`; W1 retries once, and
+only for BuildKit's `context deadline exceeded` and `lease does not exist`. The last step opens a draft
+`pilot-release` PR by `gh` and never merges.
 Every stop condition and every step is proved in `check/pilot_rollout_selftest.py` against the
 fake host, red first. `docs/pilot-runbook.md` says "run this command".
 

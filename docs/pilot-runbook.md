@@ -673,6 +673,47 @@ and needs each red. A pull request never runs it. After a rollout, change `deplo
 to the commit now live in a pull request of its own (docs class, no other job runs). To run it by
 hand on an idle box: `python3 -I check/upgrade_rehearsal.py --plants` (not between 10:30 and 13:30 AEDT).
 
+**An upgrade rollout is one command (plan 1zv).** From the owner's box, with the config directory
+and `AWS_PROFILE=fbx-pilot`, and a clean checkout detached at the commit:
+
+```
+set -a; . ~/.config/fbx/env-host-gh.env; set +a
+deploy/aws/pilot-rollout.sh <rollout id> all <commit> deploy/aws/rollout/inputs/<rollout id>.json
+```
+
+The input file is reviewed in a pull request before the run. It holds exactly: `from` (the commit in
+`deploy/aws/pilot-release`), `backup_from_seq` (the last journal row an earlier backup copied),
+`expected_changed_tasks` (the Ansible tasks and handlers W8 may change), `expected_migrations`
+(`journal` and `identity` versions the release adds), `expected_new_settings` (names new in
+`host.env`) and, if the release adds routes, `new_routes` (path, status, content type). The standing
+route expectations are `deploy/aws/rollout/routes.json`.
+
+The command runs, in order, U1 preconditions (idle box, clean checkout at the commit, `origin/main`
+not past it, CI evidence yes, `pilot-release` equal to `from`, the host running `from`'s images),
+U2 before-record, U3 backup (the host needs more than 3 GiB free first; all six backup checks
+must pass), C1, W1 (one retry only when the output holds `context deadline exceeded` or `lease does
+not exist`; anything else stops), U4 pre-pull of the four digests, U5 wait for the snapshot gap to
+close under 20,000 rows, U6 warm loop and watcher, C2, W8, U7 after-record and comparison, U8 public
+routes, U9 temporary-identity smoke (API level: the browser journey is covered by the page jobs on
+the same commit), U10 mark the smoke's feedback read, F1, F2, F3 (15, 40 and 70 minutes after the
+restart: no restart, no failed snapshot, a snapshot from the new process), and U12 the record file
+`~/.config/fbx/rollout-<id>.txt` and a draft `pilot-release` pull request, whose number it prints.
+It never merges. C1 and C2 check the box again just before W1 and W8: not 10:30 to 13:30 AEDT, no
+Timeshift process, io pressure avg60 under 20, no container running.
+
+It stops at the first failure and says where; the journal `pilot-rollout-<id>.jsonl` holds each
+step's begin and end. Run the same command again to resume: finished steps are skipped. F1 to F3
+exit 75 until they are due; run it again then. Stop conditions of U7 are exit codes: 21 restart count
+not 0, 22 time to serve over `START_BOUND` or the watcher unfinished, 23 chain gap, bad hash or
+bad prev, head not the row count, generation or archive walk changed, 24 identities or key store
+accounts changed, 25 active Kratos sessions changed, 26 open orders changed, 27 an uninvited
+registration not refused (403), 28 a listener other than 8080 and 8081, a `*_LISTEN` setting or open
+registration on, 29 the host's images not W1's digests or the lease not plus 1, 30 migrations not
+exactly the input's, 31 new `host.env` names not the input's, 32 the play recap failed or changed
+other tasks than the input's. U10 exits 41 when an unread feedback row is not the smoke's and marks
+nothing. There is no rollback, wipe or open sign-up in this command; section G of the p9 procedure
+stays a manual one-way door.
+
 **Steps.**
 
 1. **Offline.** `check/pilot_deploy.sh` and `python3 -I check/pilot_identity_local.py`. Gate: every

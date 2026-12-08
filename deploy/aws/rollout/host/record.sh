@@ -1,0 +1,69 @@
+set -euo pipefail
+t=$(mktemp -d); trap 'rm -rf "$t"' EXIT; chmod 700 "$t"
+q() { docker exec -i -u postgres fbx-postgres-1 psql -At -F '|' -v ON_ERROR_STOP=1 -d "$1" | grep -vxE 'BEGIN|COMMIT'; }
+echo "T $(date -u +%FT%T.%3NZ)"
+q journal > "$t/orders" <<'SQL'
+BEGIN READ ONLY;
+SELECT line FROM journal WHERE kind IN ('order_accepted','order_cancelled','cancel_all','order_expired','fill','order_modified','order_replaced','account_opened','faucet_credit') ORDER BY seq;
+COMMIT;
+SQL
+q journal <<'SQL'
+BEGIN READ ONLY;
+SELECT 'J_HEAD ' || max(seq) || ' count ' || count(*) FROM journal;
+SELECT 'J_GEN ' || string_agg(DISTINCT encode(generation,'hex'), ',') FROM journal;
+SELECT 'SEG ' || count(*) || ' max_last ' || max(last) FROM segment;
+SELECT 'WALK through ' || through || ' breach ' || coalesce(breach::text,'NULL') FROM archive_walk;
+SELECT 'REFINERY ' || max(version) FROM refinery_schema_history;
+COMMIT;
+SQL
+q identity > "$t/acc" <<'SQL'
+BEGIN READ ONLY;
+SELECT encode(account,'hex') || '|' || identity || '|' || state FROM account;
+COMMIT;
+SQL
+q kratos > "$t/ids" <<'SQL'
+BEGIN READ ONLY;
+SELECT i.id || '|' || CASE WHEN EXISTS (SELECT 1 FROM identity_verifiable_addresses a WHERE a.identity_id = i.id AND a.value LIKE 'smoke-%') THEN 'smoke' ELSE 'other' END FROM identities i;
+COMMIT;
+SQL
+q kratos <<'SQL'
+BEGIN READ ONLY;
+SELECT 'KRATOS_SESSIONS active ' || count(*) FILTER (WHERE active AND expires_at > now()) FROM sessions;
+COMMIT;
+SQL
+python3 -I - "$t" <<'PY'
+import json, sys, collections
+d = sys.argv[1]
+ids = dict(l.split("|") for l in open(f"{d}/ids").read().split())
+acc = [l.split("|") for l in open(f"{d}/acc").read().split()]
+tester_acc = {a for a, i, s in acc if ids.get(i) == "other"}
+smoke_acc = {a for a, i, s in acc if ids.get(i) == "smoke"}
+orphan_acc = {a for a, i, s in acc if i not in ids}
+opened, claims, open_, ioc = set(), collections.Counter(), {}, 0
+for line in open(f"{d}/orders"):
+    r = json.loads(line); k, b, a = r["kind"], r["body"], r.get("account")
+    if k == "account_opened": opened.add(a)
+    elif k == "faucet_credit": claims[a] += 1
+    elif k == "order_accepted":
+        if b["tif"] == "gtc": open_[r["seq"]] = [a, b["lots"]]
+        else: ioc += 1
+    elif k == "fill" and b["order"] in open_:
+        open_[b["order"]][1] -= b["lots"]
+        if open_[b["order"]][1] <= 0: del open_[b["order"]]
+    elif k in ("order_cancelled", "order_expired"): open_.pop(b["order"], None)
+    elif k == "cancel_all":
+        for o in b["cancelled"]: open_.pop(o, None)
+    elif k in ("order_modified", "order_replaced"): print("UNHANDLED", k); sys.exit(3)
+print("KRATOS_IDENTITIES total", len(ids), "non_smoke", sum(v == "other" for v in ids.values()), "smoke", sum(v == "smoke" for v in ids.values()))
+print("KEYSTORE_ACCOUNTS total", len(acc), "of_non_smoke_identities", len(tester_acc), "of_smoke_identities", len(smoke_acc), "identity_gone", len(orphan_acc))
+print("JOURNAL_ACCOUNTS_OPENED", len(opened), "faucet_claims_total", sum(claims.values()), "faucet_claims_by_tester_accounts", sum(claims[a] for a in tester_acc))
+t_open = sorted(s for s, (a, l) in open_.items() if a in tester_acc)
+print("OPEN_GTC_ORDERS total", len(open_), "tester", len(t_open), "tester_order_ids", t_open, "tester_open_lots", sum(open_[s][1] for s in t_open), "ioc_accepted", ioc)
+print("TESTER_ACCOUNTS_WITH_OPEN_ORDERS", len({open_[s][0] for s in t_open}))
+PY
+echo "PS:"; docker ps -a --format '{{.Names}} {{.Image}} {{.Status}}'
+echo "EXCH $(docker inspect -f '{{.Config.Image}} {{.State.StartedAt}} {{.RestartCount}}' fbx-exchange-1)"
+echo "DIGESTS:"; grep -E '^FBX_(EXCHANGE|MINIO|CHRONY|FRONT)_IMAGE=' /opt/fbx/host.env
+echo "UNIT $(systemctl is-active fbx-pilot)"
+echo "DF $(df -h / | tail -1)"
+echo DONE
