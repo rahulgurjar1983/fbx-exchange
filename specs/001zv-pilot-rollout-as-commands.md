@@ -142,14 +142,25 @@ play already exist, so the rollout only passes it. Nothing new is hand-rolled bu
   `open_registration` to be `true` after the play; `"invited"` expects `false` or `unset`, so an
   open host is closed by the next default rollout and proved closed. U7 notes the change
   (`sign-up: closed -> open`) so it is a named change, not a surprise.
-- The sign-up probe is read-only on the host's records. Closed: today's `check/pilot_signup_closed.py`
-  (an uninvited address must get 403 `invite`). Open: `check/pilot_signup_open.py` starts a
-  registration flow and submits an uninvited `.invalid` address with a one-character password. Open
-  sign-up passes it to Kratos, which refuses the password with 400 before any identity or mail
-  exists; closed sign-up would answer 403. The probe leaves one registration submission in the
-  proxy's in-memory per-network hourly count (limit `OPEN_REGISTRATIONS_PER_UNIT`) and no daily
-  count (the proxy gives the place back when Kratos does not accept the submission). It exits 1 on
-  any answer but 400, including 200, which would mean it had registered someone.
+- Both sign-up probes start a registration flow and submit one uninvited `.invalid` address with a
+  one-character password, which Kratos refuses, so neither can create an identity or send a mail
+  even on a host in the wrong state. Each prints `PROVED sign-up open` or `PROVED sign-up closed`
+  only on the exact answer, and U7 fails 27 without that line.
+  Closed (`check/pilot_signup_closed.py`): 403 whose body is the proxy's refusal with
+  `code` `invite`; any other 403 (a Kratos CSRF refusal has no `code`) or a Kratos 400 fails.
+  Open (`check/pilot_signup_open.py`): 400 whose body is a Kratos flow object, not a proxy refusal:
+  no `code` key, `id` equal to the flow the probe started, and the `password` node carrying a
+  message of type `error`. The proxy's own 400s (`framing`, `body`) are `{"code","message"}` and
+  fail, as do 403 `invite`, 200 and a flow object of another flow.
+- What the open probe uses: the proxy counts before it forwards, so one probe takes one place of the
+  per-network hourly registrations (`OPEN_REGISTRATIONS_PER_UNIT`, 5), one per-network and one
+  per-address emailed code (`OPEN_EMAILS_PER_UNIT` 15, `OPEN_EMAILS_PER_ADDRESS` 5), and one day's
+  registration and one day's email, which it gives back when Kratos does not answer 200
+  (`Held::settle` in `crates/fbx-api/src/sign_up.rs`). Only the day counts are given back. U9's
+  open smoke takes one more registration and two more emails (registration and the verification
+  request), and keeps the day counts because it succeeds. So each U7 and U9 pair takes 2 of the
+  5 hourly registrations of the operator's network: the third pair within an hour fails U9 with
+  429 `signup_rate`. Wait an hour, or restart the stack (the hourly counts are in memory).
 - Identities, key-store accounts and sessions keep today's rule: every one of the before-record must
   still be there; ones that appeared since are counted and never fail. A stranger's sign-up between
   the records is therefore not a loss; a missing before-record identity still is, open or not.
@@ -159,8 +170,15 @@ play already exist, so the rollout only passes it. Nothing new is hand-rolled bu
 - `pilot-play.sh` keeps refusing `invites_enforced=false` with custody keys. The rollout never passes
   custody keys, so U1 refuses `"open"` when the host's FACT `listen_settings` is not `none` (custody
   listeners set `FBX_*_LISTEN`), before anything changes; W8 with `"open"` refuses unless U1 ended.
+- W8 given an input file goes through the same pin as `all` and every U, C and F step: the commit and
+  the input's sha256. Another input than the pinned one exits 42 before the play runs and writes
+  nothing to the journal, so U1's custody check always judged the input W8 plays. W8 without an input
+  file keeps today's commit-only pin and plays invited.
 - `pilot-rollout.sh <id> probe` also prints `PROBE sign-up open` or `closed` from the host's facts.
 - The runbook says to set `sign_up` in the reviewed input file and lists what to watch in the first
   days: the sign-up, emailed-code, faucet and feedback day ceilings and SES sending statistics.
-- Left out: the orders comparison (`OPEN_GTC_ORDERS`) still fails when a stranger's order changes
-  it between the records; a rollout that opens sign-up runs on an idle box minutes after the play.
+- Left out, issue #371: the orders comparison (`compare.py`, `OPEN_GTC_ORDERS`, exit 26) and the
+  sessions comparison (exit 25) still fail when a stranger trades or logs out between the
+  before-record and the after-record. The fix there allows an order or session change only when
+  journal rows after the before-record or a Kratos logout explain it; it is needed before the second
+  rollout with sign-up open.
