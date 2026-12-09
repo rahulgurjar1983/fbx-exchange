@@ -3,10 +3,13 @@ set -euo pipefail
 shopt -s inherit_errexit
 umask 077
 for tool in awk aws base64 bash curl cut date dig docker gh git grep mktemp paste python3 sed sha256sum sort ssh shred stat tr; do command -v "$tool" >/dev/null || { echo "$tool is required" >&2; exit 1; }; done
-usage="usage: deploy/aws/pilot-rollout.sh <rollout id> W1 <commit> | W2 | W3 | W4 | W5 | W6 | W7 | W8 <commit> | rollback | probe | all <commit> <input file> | U1 .. U12, C1, C2, F1 .. F3 <commit> <input file>"
+usage="usage: deploy/aws/pilot-rollout.sh <rollout id> W1 <commit> | W2 | W3 | W4 | W5 | W6 | W7 | W8 <commit> | rollback | probe | all <commit> <input file> [--wait] | U1 .. U12, C1, C2 <commit> <input file> | F1 .. F3 <commit> <input file> [--wait]"
 id="${1:?$usage}"
 step="${2:?$usage}"
 shift 2
+for poll in FBX_PILOT_IO_EVERY FBX_PILOT_FOLLOW_EVERY; do
+  [ -z "${!poll+x}" ] || [[ "${!poll}" =~ ^[1-9][0-9]*$ ]] || { echo "FAIL $step: $poll must be a positive whole number of seconds, not '${!poll}'" >&2; exit 1; }
+done
 [[ "$id" =~ ^[a-z0-9][a-z0-9-]{0,39}$ ]] || { echo "the rollout id is lower-case letters, digits and dashes, at most 40" >&2; exit 1; }
 pilot_account=688090942172
 default_account=361248982964
@@ -20,6 +23,10 @@ gap_wait_s=4500
 gap_every_s=60
 watch_wait_s=420
 watch_every_s=10
+io_avg60_max=20
+io_calm_wait_s=300
+io_calm_every_s=10
+follow_every_s=30
 ready_wait_s=300
 ready_every_s=5
 before_age_max_s=7200
@@ -570,6 +577,13 @@ pin() {
     exit 42
   fi
 }
+extra_args() {
+  local allow="$1"
+  shift
+  [ "$#" -le 2 ] && return 0
+  [ "$allow" = wait ] && [ "$#" = 3 ] && [ "$3" = --wait ] && return 0
+  refuse "only --wait may follow the input file, and only on all and F1 to F3; got: ${*:3}"
+}
 pin_roll() {
   local commit="${1:?$step needs the commit}" input="${2:?$step needs the input file}"
   [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || refuse "$commit is not a full 40-hex commit"
@@ -585,6 +599,18 @@ roll_args() {
   mkdir -p "$rolldir"
   chmod 700 "$rolldir"
 }
+wait_io_calm() {
+  local proc="${FBX_PILOT_PROC:-/proc}" every="${FBX_PILOT_IO_EVERY-$io_calm_every_s}" wait_s="${FBX_PILOT_IO_WAIT:-$io_calm_wait_s}" end io
+  end=$(( $(date +%s) + wait_s ))
+  while :; do
+    io="$(sed -nE 's/^some .*avg60=([0-9.]+).*/\1/p' "$proc/pressure/io")"
+    [ -n "$io" ] || return 0
+    awk -v v="$io" -v m="$io_avg60_max" 'BEGIN { exit !(v < m) }' && return 0
+    [ "$(date +%s)" -lt "$end" ] || return 0
+    echo "io pressure avg60 is $io, not under $io_avg60_max; waiting for the build's own load to fall"
+    sleep "$every"
+  done
+}
 idle_box() {
   local proc="${FBX_PILOT_PROC:-/proc}" p io hhmm containers
   case "$(TZ=Australia/Sydney date +%z)" in +1000 | +1100) ;; *) refuse "TZ=Australia/Sydney does not resolve on this box (date +%z gives $(TZ=Australia/Sydney date +%z)); install tzdata" ;; esac
@@ -595,7 +621,7 @@ idle_box() {
   done
   io="$(sed -nE 's/^some .*avg60=([0-9.]+).*/\1/p' "$proc/pressure/io")"
   [ -n "$io" ] || refuse "there is no io pressure reading in $proc/pressure/io"
-  awk -v v="$io" 'BEGIN { exit !(v < 20) }' || refuse "io pressure avg60 is $io on this box, not under 20"
+  awk -v v="$io" -v m="$io_avg60_max" 'BEGIN { exit !(v < m) }' || refuse "io pressure avg60 is $io on this box, not under $io_avg60_max"
   containers="$(docker ps --format '{{.Names}}')" || refuse "docker ps failed on this box"
   [ -z "$containers" ] || refuse "containers are running on this box: $(tr '\n' ' ' <<<"$containers")"
 }
@@ -770,13 +796,22 @@ u10() {
   pass "$smoke unread feedback rows, all the smoke's; none marked read: the owner marks them by hand (docs/pilot-runbook.md)"
 }
 follow() {
-  local minutes="$1" base now due out epoch before_epoch
+  local minutes="$1" base now due out epoch before_epoch every="${FBX_PILOT_FOLLOW_EVERY-$follow_every_s}" left
   shift
   roll_args "$@"
   base="$(field U7 begin t)"
   [[ "$base" =~ ^[0-9]+$ ]] || refuse "U7 has not begun, so there is no restart to follow"
   now="$(date +%s)"
   due=$((base + minutes * 60))
+  if [ "${3:-}" = --wait ]; then
+    [ $((due - now)) -le $((minutes * 60)) ] || refuse "the clock stands $((due - now - minutes * 60)) s before U7 began, so the $minutes minute follow-up is further away than its offset"
+    while [ "$now" -lt "$due" ]; do
+      left=$((due - now))
+      echo "waiting $left s for the $minutes minute follow-up"
+      sleep "$((left < every ? left : every))"
+      now="$(date +%s)"
+    done
+  fi
   if [ "$now" -lt "$due" ]; then
     echo "not due: $minutes minutes after the restart is $((due - now)) s away; run the same command again then"
     return 75
@@ -857,13 +892,16 @@ u12() {
 }
 done_ok() { grep -qE "\"step\":\"$1\",\"event\":\"end\",.*\"exit\":0\}" "$record"; }
 w1_with_retry() {
-  local out rc=0
+  local out sig rc=0
   out="$(mktemp)"
   bash "$0" "$id" W1 "$commit" 2>&1 | tee "$out" || rc="${PIPESTATUS[0]}"
   if [ "$rc" != 0 ] && grep -qE 'context deadline exceeded|lease does not exist' "$out"; then
-    note W1 retry ",\"signature\":\"$(grep -oE 'context deadline exceeded|lease does not exist' "$out" | head -1)\""
+    sig="$(grep -oE 'context deadline exceeded|lease does not exist' "$out" | head -1)"
+    rm -f "$out"
     echo "W1 failed with a known BuildKit transient; retrying once after checking the box"
-    idle_box
+    wait_io_calm
+    (idle_box) || { note W1 retry_refused ",\"signature\":\"$sig\""; return 1; }
+    note W1 retry ",\"signature\":\"$sig\""
     rc=0
     bash "$0" "$id" W1 "$commit" || rc=$?
   fi
@@ -875,8 +913,9 @@ all_stopped() {
   if [ "$rc" != 0 ] && began U6 && ! done_ok W8; then stop_watcher; fi
 }
 all() {
-  local s rc
+  local s rc wait_flag=""
   roll_args "$@"
+  [ "${3:-}" != --wait ] || wait_flag=--wait
   trap all_stopped EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
@@ -889,6 +928,7 @@ all() {
     rc=0
     case "$s" in
       W1) w1_with_retry || rc=$? ;;
+      F1 | F2 | F3) bash "$0" "$id" "$s" "$commit" "$input" ${wait_flag:+"$wait_flag"} || rc=$? ;;
       *) bash "$0" "$id" "$s" "$commit" "$input" || rc=$? ;;
     esac
     if [ "$rc" != 0 ]; then
@@ -945,22 +985,22 @@ case "$step" in
   W9) echo "W9 runs inside W8: Caddy asks for the certificate when the play starts it" >&2; exit 1 ;;
   rollback) rollback ;;
   probe) probe_host ;;
-  all) pin_roll "$@"; all "$@" ;;
-  U1) pin_roll "$@"; run u1 "$@" ;;
-  U2) pin_roll "$@"; run u2 "$@" ;;
-  U3) pin_roll "$@"; run u3 "$@" ;;
-  C1) pin_roll "$@"; run c1 "$@" ;;
-  C2) pin_roll "$@"; run c2 "$@" ;;
-  U4) pin_roll "$@"; run u4 "$@" ;;
-  U5) pin_roll "$@"; run u5 "$@" ;;
-  U6) pin_roll "$@"; run u6 "$@" ;;
-  U7) pin_roll "$@"; run u7 "$@" ;;
-  U8) pin_roll "$@"; run u8 "$@" ;;
-  U9) pin_roll "$@"; run u9 "$@" ;;
-  U10) pin_roll "$@"; run u10 "$@" ;;
-  F1) pin_roll "$@"; run f1 "$@" ;;
-  F2) pin_roll "$@"; run f2 "$@" ;;
-  F3) pin_roll "$@"; run f3 "$@" ;;
-  U12) pin_roll "$@"; run u12 "$@" ;;
+  all) extra_args wait "$@"; pin_roll "$@"; all "$@" ;;
+  U1) extra_args none "$@"; pin_roll "$@"; run u1 "$@" ;;
+  U2) extra_args none "$@"; pin_roll "$@"; run u2 "$@" ;;
+  U3) extra_args none "$@"; pin_roll "$@"; run u3 "$@" ;;
+  C1) extra_args none "$@"; pin_roll "$@"; run c1 "$@" ;;
+  C2) extra_args none "$@"; pin_roll "$@"; run c2 "$@" ;;
+  U4) extra_args none "$@"; pin_roll "$@"; run u4 "$@" ;;
+  U5) extra_args none "$@"; pin_roll "$@"; run u5 "$@" ;;
+  U6) extra_args none "$@"; pin_roll "$@"; run u6 "$@" ;;
+  U7) extra_args none "$@"; pin_roll "$@"; run u7 "$@" ;;
+  U8) extra_args none "$@"; pin_roll "$@"; run u8 "$@" ;;
+  U9) extra_args none "$@"; pin_roll "$@"; run u9 "$@" ;;
+  U10) extra_args none "$@"; pin_roll "$@"; run u10 "$@" ;;
+  F1) extra_args wait "$@"; pin_roll "$@"; run f1 "$@" ;;
+  F2) extra_args wait "$@"; pin_roll "$@"; run f2 "$@" ;;
+  F3) extra_args wait "$@"; pin_roll "$@"; run f3 "$@" ;;
+  U12) extra_args none "$@"; pin_roll "$@"; run u12 "$@" ;;
   *) echo "$usage" >&2; exit 1 ;;
 esac
