@@ -92,6 +92,11 @@
         state: present
         update_cache: true
         cache_valid_time: 86400
+        update_cache_retries: 1
+      register: apt_packages
+      until: apt_packages is succeeded
+      retries: 5
+      delay: 10
 
     - name: Docker runs at boot
       ansible.builtin.systemd_service:
