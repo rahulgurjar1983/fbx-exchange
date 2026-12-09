@@ -809,11 +809,14 @@ select the smoke's, so the owner does it. After the run, the owner reads the fee
 The waits and bounds are named variables. In `deploy/aws/pilot-rollout.sh`: `gap_wait_s` 4500 (the
 hourly snapshot, 3600 s, plus 900 s for it to be written and read) with `gap_every_s` 60 (one read a
 minute); `watch_wait_s` 420 (the watcher's `watch_after_s`, 300 s, plus 120 s for U7's reads) with
-`watch_every_s` 10; `io_calm_wait_s` 300 with `io_calm_every_s` 10 (W1's retry; the longest path
-below becomes 111 minutes); `follow_every_s` 30; `ready_wait_s` 300 with `ready_every_s` 5 (the front and `/v1/markets` answer
+`watch_every_s` 10; `io_calm_wait_s` 300 with `io_calm_every_s` 10 (W1's retry waits up to 5 minutes
+for the build's own io load to fall); `follow_every_s` 30 (`FBX_PILOT_IO_EVERY` and
+`FBX_PILOT_FOLLOW_EVERY` must be positive whole seconds, else the command refuses before it starts);
+`ready_wait_s` 300 with `ready_every_s` 5 (the front and `/v1/markets` answer
 within 5 minutes of the play; p9's whole outage was 25.7 s); `before_age_max_s` 7200 (the longest
-designed path from U2 to C2: W1 with its retry, 26 minutes in p9, plus U5's full 4500 s plus about
-5 minutes, is 106 minutes; the next whole hour is 2 hours); `backup_rows_behind_max` 60000 (p9's
+designed path from U2 to C2: W1 with its retry, 26 minutes in p9, plus the retry's io wait of up to
+`io_calm_wait_s` (5 minutes), plus U5's full 4500 s (75 minutes) plus about 5 minutes, is
+26 + 5 + 75 + 5 = 111 minutes; the next whole hour is 2 hours); `backup_rows_behind_max` 60000 (p9's
 journal grew 6,893 rows in 28.1 minutes, 245 rows a minute, from 3,030,483 at 21:58:51Z to
 3,037,376 at 22:26:56Z: about 29,400 rows in 7200 s, doubled for a busy hour and rounded up);
 `ssh_connect_s` 30, `ssh_alive_s` 15 and `ssh_alive_count` 4 (a dead connection ends after 60 s of

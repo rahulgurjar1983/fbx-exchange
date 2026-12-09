@@ -119,3 +119,8 @@ Class B (deploy tooling). Proved only in `check/pilot_rollout_selftest.py` again
   `deploy/aws/pilot-feedback.sh`, marks every new row as listed and cannot select the smoke's;
   marking selected rows needs a new privileged write script on the host. The issue stays open.
 - #360: `facts.sh` takes the last `WATCH armed` line and only `FIRST markets 200` lines after it.
+
+Review of #367: each follow-up is proved at its own offset on the fake clock; only `--wait` may
+follow the input file, and only on `all` and F1 to F3, refused before the pin line; the two poll
+overrides must be positive whole seconds, refused before any step; the journal writes `W1 retry`
+when the retry starts and `W1 retry_refused` when the wait ends in refusal.
