@@ -136,10 +136,10 @@ print("\nmain(json.loads(%r))" % json.dumps(r))' "$request" ${journal:+"$journal
 }
 objects_are() {
   python3 -I -c 'import json, sys
-v = json.loads(sys.argv[1])
-if not isinstance(v, list) or [[o.get("kind"), o.get("path")] for o in v] != json.loads(sys.argv[2]):
+v = json.load(sys.stdin)
+if not isinstance(v, list) or [[o.get("kind"), o.get("path")] for o in v] != json.loads(sys.argv[1]):
     sys.exit("the host answered for other objects than the step names")
-print(json.dumps(v, sort_keys=True, separators=(",", ":")))' "$1" "$2"
+print(json.dumps(v, sort_keys=True, separators=(",", ":")))' "$2" <<<"$1"
 }
 snapshot() {
   local s="$1" host out
@@ -464,7 +464,7 @@ import json, sys
 sys.exit(0 if any(v.get("step") == "W10" and v.get("event") == "end" and v.get("exit") == 0 for v in map(json.loads, filter(None, open(sys.argv[1]).read().split("\n")))) else 1)
 PY
   for host in cert exchange; do
-    grep -F '"event":"prior"' "$record" | grep -qF "\"host\":\"$host\"" || continue
+    grep -F '"event":"prior"' "$record" | grep -F "\"host\":\"$host\"" >/dev/null || continue
     if out="$(host_py "$host" "{\"mode\":\"clean\",\"rollout\":\"$id\",\"host\":\"$host\"}")"; then
       python3 -I -c 'import json, sys
 for d in json.loads(sys.argv[1]).get("done", []):
