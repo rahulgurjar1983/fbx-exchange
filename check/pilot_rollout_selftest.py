@@ -1719,6 +1719,12 @@ def roll_follow_up(rig):
     if rc == 0:
         problems.append("a records snapshot failed line was taken at +40 min")
     r.host("after", "snapshots", lambda t: t.replace("2026 records snapshot failed: boom\n", ""))
+    long_line = "2026 records snapshot written: " + "x" * 1000000 + "\n"
+    r.host("after", "snapshots", lambda t: t.replace("SNAPSHOT_LOG_LINES:\n", "SNAPSHOT_LOG_LINES:\n2026 records snapshot failed: boom\n" + long_line))
+    rc, out, err = r.go(step="F2")
+    if rc == 0:
+        problems.append("a records snapshot failed line followed by a long log line was taken at +40 min")
+    r.host("after", "snapshots", lambda t: t.replace("2026 records snapshot failed: boom\n" + long_line, ""))
     r.host("after", "snapshots", lambda t: t.replace("restarts=0", "restarts=1"))
     rc, out, err = r.go(step="F2")
     if rc == 0:
