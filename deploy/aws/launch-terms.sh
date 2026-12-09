@@ -15,7 +15,7 @@ trap 'rm -f "$work"' EXIT
 python3 -I - "$work" "$1" "$2" <<'PY'
 import json, sys
 path, a, b = sys.argv[1:4]
-terms = {"limits": {
+terms = {"faucet_assets": ["USDT"], "limits": {
     "BTC": {"ceiling": "2100000000000000", "day": "50000", "exchange_day": "50000", "net": "50000"},
     "ETH": {"ceiling": "1000000000000000000000000000", "day": None, "exchange_day": None, "net": None},
     "TRX": {"ceiling": "1000000000000000000", "day": None, "exchange_day": None, "net": None},
@@ -34,4 +34,4 @@ fi
 mv -n "$work" "$out" || true
 [ ! -e "$work" ] || { echo "refused: another run wrote $out while this one ran; run it again to compare" >&2; exit 1; }
 [ -f "$out" ] && [ "$(stat -c %a "$out")" = 600 ] || { echo "FAIL: $out is not a 0600 file" >&2; exit 1; }
-echo "wrote $out (0600): plan 1z section 5's terms with the operators $(python3 -I -c 'import json, sys; print(" ".join(json.load(open(sys.argv[1]))["operators"]))' "$out")"
+echo "wrote $out (0600): plan 1z section 5's terms, the faucet paying USDT alone, with the operators $(python3 -I -c 'import json, sys; print(" ".join(json.load(open(sys.argv[1]))["operators"]))' "$out")"
