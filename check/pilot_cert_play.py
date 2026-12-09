@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parent.parent
 PILOT = ROOT / "deploy" / "pilot"
 PLAY = "/repo/deploy/pilot-cert/ansible/node.yml"
 CACHE = Path(os.environ.get("FBX_CI_TOOLS", Path.home() / ".cache" / "fbx-ci")) / "downloads"
+APT_PINS = ROOT / "check" / "pilot_cert_apt_pins.json"
 INSTANCE = "i-0123456789abcdef0"
 OTHER_INSTANCE = "i-0fedcba9876543210"
 MAINNET_INSTANCE = "i-011bee10bcf21df2a"
@@ -101,6 +102,10 @@ def fetch(url, name):
         finally:
             Path(part).unlink(missing_ok=True)
     return out
+
+
+def failure_summary(out):
+    return ""
 
 
 def volume(n):
@@ -230,7 +235,7 @@ def refused_before_mkfs(host, label, volume_id, links, said, fs_label=None, atta
     if rc == 0:
         problems.append(f"{label}: the play exited 0")
     if said not in out:
-        problems.append(f"{label}: the play did not say {said!r}: {out[-700:]}")
+        problems.append(f"{label}: the play did not say {said!r}: {failure_summary(out) or out[-700:]}")
     if "TASK [A blank data volume gets ext4" in out or re.search(r"formatted /dev/", out):
         problems.append(f"{label}: the play reached mkfs")
     for loop, print_ in before.items():
@@ -275,6 +280,20 @@ def volume_cases(host):
             problems.append("the right case: the decoy /dev/sdf, a blank disk no link names, changed")
     check("N.3", "the_play_formats_only_the_volume_named_by_id", problems)
     return rc == 0, out
+
+
+def packages_without_upstream(host, ok):
+    problems = []
+    if not ok:
+        problems.append("the right volume case failed, so no package step ran")
+    else:
+        if host.sh("getent hosts snapshot.ubuntu.com", check=False).stdout.split()[:1] != ["127.0.0.1"]:
+            problems.append("snapshot.ubuntu.com is reachable from the test host, so the package step was not tested without it")
+        for pin in json.loads(APT_PINS.read_text())["packages"]:
+            got = host.sh(f"dpkg-query -W -f '${{Version}}' {pin['name']}", check=False)
+            if got.returncode != 0 or got.stdout.strip() != pin["version"]:
+                problems.append(f"the play installed {pin['name']} {got.stdout.strip() or 'not at all'}, not the pinned {pin['version']}")
+    check("N.9", "the_package_step_needs_no_live_upstream", problems)
 
 
 def metadata_refusal(host):
@@ -506,6 +525,7 @@ def main():
         host.seed()
         metadata_refusal(host)
         ok, _ = volume_cases(host)
+        packages_without_upstream(host, ok)
         if ok:
             node_listens(host)
             cookie_only(host)
@@ -531,7 +551,7 @@ def main():
             print(f"FAIL {number} {name}: {'; '.join(problems)}")
         else:
             print(f"PASS {number} {name}")
-    want = {"N.1", "N.2", "N.3", "N.5", "N.6", "N.7", "N.8"}
+    want = {"N.1", "N.2", "N.3", "N.5", "N.6", "N.7", "N.8", "N.9"}
     if failed or {number for number, _, _ in results} != want or len({name for _, name, _ in results}) != len(results):
         sys.exit(1)
 
