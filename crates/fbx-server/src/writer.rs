@@ -188,6 +188,24 @@ struct Begin {
 /// The most outcomes one [`Writer::published`] call returns.
 pub const PUBLISHED_PAGE: i64 = 100;
 
+/// Why the writer launches no journal that runs under pilot rules, a mainnet or a rehearsal
+/// journal, until plan 1zr's slice S6 lifts it (plan 1zr section 9, S3 review conditions).
+pub const PILOT_LAUNCH_LATER: &str =
+    "a pilot-rules journal cannot launch until plan 1zr's slice S6";
+
+/// Refuses terms that would launch a journal under pilot rules. A replay of a journal that
+/// already holds its launch does not come here.
+///
+/// # Errors
+///
+/// Refused with [`PILOT_LAUNCH_LATER`] when `terms` run under pilot rules.
+pub fn pilot_launch_refusal(terms: &Custody) -> Result<(), WriterError> {
+    if terms.is_pilot_rules() {
+        return Err(WriterError::refused(PILOT_LAUNCH_LATER));
+    }
+    Ok(())
+}
+
 /// The answer to an account's request for its deposit address on a rail (record format 2,
 /// section 5).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -423,9 +441,11 @@ impl Writer {
         let (restored_from, chain, book) = if let Some((at, chain, book)) = restored.from {
             (Some(at), chain, book)
         } else {
-            check(&mut db, Threshold::Unit).await?;
-            let records = db.records(1).await?;
+            let records = crate::replay::tail_from(&mut db, 1).await?;
             if records.is_empty() {
+                if let Some(terms) = &custody {
+                    pilot_launch_refusal(terms)?;
+                }
                 let (mut chain, launch) = match custody.clone() {
                     Some(terms) => Chain::launch_format_2(generation, now, RULE_VERSION_2, terms)?,
                     None => Chain::launch(generation, now, RULE_VERSION)?,
@@ -1177,8 +1197,11 @@ impl Writer {
         self.seals_skipped(now, &[scheduled], reason).await
     }
 
-    /// Journals in one transaction that the seals `scheduled` for each time did not happen, all
-    /// for one reason. Returns the last record.
+    /// Journals that the seals `scheduled` for each time did not happen, all for one reason, in
+    /// order, in transactions of at most [`fbx_budget::SKIPS_PER_TRANSACTION`] records, each
+    /// fenced by the lease, so a long outage's backlog never outlasts the writer's transaction
+    /// bound (plan 1zm slice 2). A stop between two leaves the earlier times journaled, which a
+    /// restart resumes after. Returns the last record.
     ///
     /// # Errors
     ///
@@ -1199,14 +1222,17 @@ impl Writer {
         if let Some(first) = scheduled.first() {
             self.book.check_scheduled(*first)?;
         }
-        let latch = self.stop.latch();
-        let mut tx = Tx::new(self.chain.clone(), now);
-        for time in scheduled {
-            self.book.skipped(&mut tx, *time, reason)?;
+        let mut position = self.chain.head().position;
+        for chunk in scheduled.chunks(fbx_budget::SKIPS_PER_TRANSACTION) {
+            let latch = self.stop.latch();
+            let mut tx = Tx::new(self.chain.clone(), now);
+            for time in chunk {
+                self.book.skipped(&mut tx, *time, reason)?;
+            }
+            position = tx.chain.head().position;
+            self.commit(tx).await?;
+            self.stop.unlatch(latch);
         }
-        let position = tx.chain.head().position;
-        self.commit(tx).await?;
-        self.stop.unlatch(latch);
         Ok(position)
     }
 
@@ -1409,7 +1435,10 @@ impl Writer {
     /// Whether the journal's rails are mainnet rails (spec 1m section 1, "One kind per journal").
     #[must_use]
     pub fn mainnet(&self) -> bool {
-        self.book.ledgers.as_ref().is_some_and(Ledgers::is_mainnet)
+        self.book
+            .ledgers
+            .as_ref()
+            .is_some_and(Ledgers::is_pilot_rules)
     }
 
     /// The rail's flags, the causes of its pause, its first house address and its owner
@@ -1984,6 +2013,22 @@ impl Writer {
             .ledgers
             .as_ref()
             .map_or(0, |l| l.held(account, asset))
+    }
+
+    /// What `account` can still withdraw of `asset` on UTC `day`: its own day limit's remainder
+    /// and the exchange's (`None` when the exchange has no day limit). `None` on a journal with no
+    /// custody terms.
+    #[must_use]
+    pub fn day_left(
+        &self,
+        account: AccountId,
+        asset: Asset,
+        day: u64,
+    ) -> Option<(u128, Option<u128>)> {
+        self.book
+            .ledgers
+            .as_ref()
+            .map(|l| l.day_left(account, asset, day))
     }
 
     /// The asset's business limits in force (record format 2, section 2): the launch's, or the

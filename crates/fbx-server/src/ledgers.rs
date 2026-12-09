@@ -4,14 +4,18 @@ use fbx_core::engine::{Engine, EngineConfig};
 use fbx_core::{AccountId, Lots, Price};
 use fbx_journal::{
     AdjustReason, Asset, AttemptKind, Block, BroadcastResult, Credit, Custody, CustodyEvent, Feed,
-    FinalOut, Generation, Identity, Limits, MAX_JSON_INT, MarketLimits, Opening, PerAsset,
+    FinalOut, Generation, Identity, Ledger, Limits, MAX_JSON_INT, MarketLimits, Opening, PerAsset,
     Position, ProofAttempt, QuarantineReason, Rail, RailHeight, RecordHash, SuspenseReason,
-    UtcMicros, ledger_of,
+    UtcMicros, ledger_id, ledger_of,
 };
 
 use crate::error::{Reason, WriterError};
 
 const ASSETS: [Asset; 4] = [Asset::Btc, Asset::Eth, Asset::Trx, Asset::Usdt];
+
+/// A seat address's top-up cap: 10^16 wei, 0.01 ETH, outstanding per source address (plan 1zr
+/// section 9, S3 review conditions).
+const TOP_UP_CAP: u128 = 10_000_000_000_000_000;
 
 /// A mainnet rail's flags (spec 1m section 5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -66,6 +70,9 @@ pub(crate) struct Ledgers {
     held: BTreeMap<(AccountId, Asset), u128>,
     withdrawals: BTreeMap<u64, Withdrawal>,
     client_ids: BTreeMap<(AccountId, u64), Position>,
+    /// One `client_id` space for house operations, which name no user account (plan 1zr section
+    /// 4, "House operation": its key is its `client_id`, one space with both kinds).
+    house_client_ids: BTreeMap<u64, Position>,
     daily: BTreeMap<(AccountId, Asset), (u64, u128)>,
     exchange_daily: BTreeMap<Asset, (u64, u128)>,
     net: BTreeMap<Asset, i128>,
@@ -126,6 +133,10 @@ struct InventoryWallet {
 
 const INVENTORY_DELAY: u64 = 86_400_000_000;
 
+/// How long after its `owner_wallet_added` an owner wallet becomes usable, in microseconds
+/// (spec 1m section 2, "The delay").
+pub const OWNER_WALLET_DELAY_MICROS: u64 = INVENTORY_DELAY;
+
 type KeyCreation = ([u8; 16], Vec<String>, Vec<String>, Position);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -173,10 +184,28 @@ struct Reconciled {
     adjusted_since: bool,
 }
 
+/// What a journaled operation is (plan 1zr section 4): a user's withdrawal, or a house operation,
+/// a sweep of a seat's USDT to the house or a gas top-up of a seat's ETH.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Operation {
+    Withdrawal,
+    /// A sweep, with the seat address that signs it and holds the tokens.
+    Sweep {
+        source: String,
+    },
+    /// A top-up, with the id of the sweep it serves.
+    TopUp {
+        sweep: u64,
+    },
+}
+
 /// A journaled withdrawal and where its state machine stands (record format 2, section 4, "The
-/// withdrawal state machine").
+/// withdrawal state machine"), or a house operation and where its own stands (plan 1zr section
+/// 4). A house operation's `account` is its house ledger, `held` is 0, and its `id` is the
+/// sequence number of its `sweep_requested` or `top_up_requested`, so the two share one space.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Withdrawal {
+    operation: Operation,
     account: AccountId,
     client_id: u64,
     rail: String,
@@ -196,6 +225,51 @@ struct Withdrawal {
     touched: u64,
     /// How many records each journaled reopening wrote, by (attempt, occurrence).
     reopenings: BTreeMap<(u64, u64), u64>,
+}
+
+impl Withdrawal {
+    fn is_house_operation(&self) -> bool {
+        self.operation != Operation::Withdrawal
+    }
+
+    /// Refuses what ends or undoes a house operation other than its completion: a paid-twice
+    /// record, a resolution, a failure and a reopening wait for S4 (plan 1zr section 9, S3
+    /// build choices).
+    fn refuse_house_until_s4(&self) -> Result<(), WriterError> {
+        if self.is_house_operation() {
+            return Err(WriterError::refused(ZR_LATER));
+        }
+        Ok(())
+    }
+
+    /// What the live completions paid in network fees: for a sweep, the gas its seat spent.
+    fn live_fees(&self) -> u128 {
+        self.completions
+            .iter()
+            .filter(|o| o.ended.is_none())
+            .fold(0_u128, |sum, o| sum.saturating_add(o.network_fee))
+    }
+
+    /// Whether the operation is still to end: requested, sending or in flight.
+    fn is_open(&self) -> bool {
+        matches!(
+            self.state,
+            State::Requested | State::Sending | State::InFlight
+        )
+    }
+
+    /// What a house operation still holds against its source's sweepable amount and its sweep's
+    /// cap: its amount once while it is open and once per live completion (plan 1zr section 4,
+    /// checks 1 and 2).
+    fn live_amount(&self) -> u128 {
+        let live = self
+            .completions
+            .iter()
+            .filter(|o| o.ended.is_none())
+            .count();
+        let times = u128::from(self.is_open()).saturating_add(u128::try_from(live).unwrap_or(0));
+        self.amount.saturating_mul(times)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -324,6 +398,9 @@ enum State {
     InFlight,
     Completed,
     Failed,
+    /// A mainnet failure whose proof the writer could not relate to its own attempts: the hold
+    /// stays until a proof that relates, a completion or both operators' resolution (plan 1zo).
+    Ambiguous,
 }
 
 /// A journaled attempt: its `withdrawal_prepared` and what followed it.
@@ -356,6 +433,9 @@ pub enum WithdrawalState {
     Completed,
     /// Every attempt dead, the hold returned.
     Failed,
+    /// Reported failed with a proof the writer could not relate to its own attempts: the hold
+    /// stays until a proof that relates, a completion or both operators' resolution (plan 1zo).
+    Ambiguous,
 }
 
 /// A rail's state for the custody service (spec 1o section 3, `rail_state`).
@@ -643,6 +723,23 @@ fn hex(bytes: &[u8]) -> String {
     })
 }
 
+/// Why the writer refuses a plan 1zr record before the slice that books it.
+pub(crate) const ZR_LATER: &str = "a plan 1zr record waits for that plan's later slices";
+
+/// Why the writer refuses a house operation's cancel until the slice that can close it (plan 1zr
+/// section 9, S3 review conditions).
+pub(crate) const HOUSE_CANCEL_LATER: &str =
+    "a house operation's cancel waits for plan 1zr's slice S4";
+
+/// Why the writer refuses a rehearsal journal until its snapshot carries the `pilot` map (plan
+/// 1zr section 9, S2 build choices).
+pub(crate) const REHEARSAL_LATER: &str =
+    "a rehearsal journal waits for plan 1zr's later slices: its snapshot (S5)";
+
+/// The refusal of a pilot-rules `deposit_address` that is not signed by both operators.
+pub(crate) const SEAT_SIGNED: &str =
+    "a pilot-rules deposit address carries both operators' signatures";
+
 /// The base preparation and fence of a mainnet `withdrawal_prepared` event.
 fn mainnet_preparation(event: &CustodyEvent) -> Result<(&CustodyEvent, u64), WriterError> {
     let CustodyEvent::Pilot(pilot) = event else {
@@ -654,46 +751,81 @@ fn mainnet_preparation(event: &CustodyEvent) -> Result<(&CustodyEvent, u64), Wri
     Ok((base.as_ref(), *fence))
 }
 
-/// Checks the signed bytes of an Ethereum preparation against its authorization's terms
-/// (section 4, "Preparation"). Changes nothing.
-fn ethereum_terms(
-    auth: &Authorization,
-    kind: AttemptKind,
-    network_fee: u128,
-    tx: &[u8],
-    txid: &[u8; 32],
-) -> Result<(), WriterError> {
-    let amount = auth.amount.parse::<u128>().map_err(WriterError::refused)?;
-    let parsed = fbx_journal::ethereum_transaction(tx)
-        .ok_or_else(|| WriterError::refused("invalid Ethereum transaction"))?;
-    let fbx_journal::InputsOrNonce::Nonce(nonce) = auth.input else {
-        return Err(WriterError::refused("wrong authorization nonce"));
-    };
-    let destination = auth
-        .destination
-        .strip_prefix("0x")
-        .ok_or_else(|| WriterError::refused("invalid destination"))?;
-    let (to, data) = if kind == AttemptKind::Cancel {
-        (destination.to_owned(), String::new())
-    } else {
-        (
-            fbx_journal::TETHER_CONTRACT[2..].to_owned(),
-            format!("a9059cbb{destination:0>64}{amount:064x}"),
-        )
-    };
-    if parsed.nonce != nonce.into()
-        || hex(&parsed.to) != to
-        || parsed.value != 0_u8.into()
-        || hex(&parsed.data) != data
-        || parsed.fee != network_fee.into()
-        || parsed.txid != hex(txid)
-    {
-        return Err(WriterError::refused("Ethereum signed terms differ"));
+/// The chain id of an Ethereum network (plan 1zr section 3).
+fn chain_id(network: &str) -> Option<u64> {
+    match network {
+        "ethereum" => Some(1),
+        "ethereum-sepolia" => Some(11_155_111),
+        "ethereum-anvil" => Some(31_337),
+        _ => None,
     }
-    Ok(())
+}
+
+/// Whether a network is Ethereum's or one of its test networks.
+fn ethereum_network(network: &str) -> bool {
+    network == "ethereum" || network.starts_with("ethereum-")
+}
+
+/// The plan 1zr record a custody event carries, if it carries one.
+pub(crate) fn zr_of(event: &CustodyEvent) -> Option<&fbx_journal::ZrEvent> {
+    let CustodyEvent::Pilot(pilot) = event else {
+        return None;
+    };
+    let fbx_journal::PilotEvent::Zr(zr) = pilot.as_ref() else {
+        return None;
+    };
+    Some(zr)
+}
+
+/// The rail, address and index of a plan 1zr `deposit_address` or `house_address`.
+pub(crate) fn zr_address(
+    zr: &fbx_journal::ZrEvent,
+) -> Result<(String, String, Option<u64>), WriterError> {
+    let body = zr.body();
+    let text = |name: &str| {
+        body.get(name)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| WriterError::refused(format!("a {} without its {name}", zr.kind())))
+    };
+    let index = match body.get("index") {
+        Some(serde_json::Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_u64()
+                .ok_or_else(|| WriterError::refused("an index that is not an integer"))?,
+        ),
+        None => return Err(WriterError::refused("a plan 1zr address without its index")),
+    };
+    Ok((text("rail")?, text("address")?, index))
 }
 
 /// Whether two authorizations spend one outpoint or nonce.
+/// A resolution's block hash from its 64 hex characters.
+fn hash_of(text: &str) -> Result<[u8; 32], WriterError> {
+    let mut hash = [0; 32];
+    if text.len() != 64 {
+        return Err(WriterError::refused("invalid resolution block"));
+    }
+    for (byte, chunk) in hash.iter_mut().zip(text.as_bytes().chunks_exact(2)) {
+        let chunk = std::str::from_utf8(chunk)
+            .map_err(|_error| WriterError::refused("invalid resolution block"))?;
+        *byte = u8::from_str_radix(chunk, 16)
+            .map_err(|_error| WriterError::refused("invalid resolution block"))?;
+    }
+    Ok(hash)
+}
+
+/// Ends an `ambiguous` withdrawal's live failure at `position`: a completion, a resolution or a
+/// failure that relates took its place (plan 1zo).
+fn end_ambiguity(w: &mut Withdrawal, position: Position) {
+    if w.state == State::Ambiguous {
+        for f in w.failures.iter_mut().filter(|f| f.ended.is_none()) {
+            f.ended = Some(position);
+        }
+    }
+}
+
 fn resources_overlap(a: &fbx_journal::InputsOrNonce, b: &fbx_journal::InputsOrNonce) -> bool {
     use fbx_journal::InputsOrNonce;
     match (a, b) {
@@ -710,7 +842,7 @@ fn may_authorize(w: &Withdrawal, kind: &str, attempt: u64) -> bool {
         State::Requested => (kind == "send" && attempt == 1) || (kind == "cancel" && attempt > 1),
         State::InFlight => true,
         State::Sending => kind == "cancel" || may_prepare(w),
-        State::Cancelled(_) | State::Completed | State::Failed => false,
+        State::Cancelled(_) | State::Completed | State::Failed | State::Ambiguous => false,
     }
 }
 
@@ -724,7 +856,7 @@ fn may_prepare(w: &Withdrawal) -> bool {
             .next_back()
             .and_then(|a| a.broadcasts.last())
             .is_some_and(|(result, _)| *result == BroadcastResult::Refused),
-        State::Cancelled(_) | State::Completed | State::Failed => false,
+        State::Cancelled(_) | State::Completed | State::Failed | State::Ambiguous => false,
     }
 }
 
@@ -744,6 +876,7 @@ fn view(id: u64, w: &Withdrawal, mainnet: bool) -> WithdrawalView {
             State::InFlight => WithdrawalState::InFlight,
             State::Completed => WithdrawalState::Completed,
             State::Failed => WithdrawalState::Failed,
+            State::Ambiguous => WithdrawalState::Ambiguous,
         },
         may_prepare: may_prepare(w),
         attempts: w
@@ -998,6 +1131,9 @@ fn check_pilot_caps(limits: &Limits, exact: bool) -> Result<(), WriterError> {
 }
 
 pub(crate) fn check_pilot_launch(terms: &Custody, launch: bool) -> Result<(), WriterError> {
+    if terms.is_rehearsal() {
+        return Err(WriterError::refused(REHEARSAL_LATER));
+    }
     if terms.is_mainnet() {
         if !launch {
             return Err(WriterError::refused(
@@ -1010,18 +1146,20 @@ pub(crate) fn check_pilot_launch(terms: &Custody, launch: bool) -> Result<(), Wr
 }
 
 impl Ledgers {
-    pub(crate) fn is_mainnet(&self) -> bool {
-        self.terms.is_mainnet()
+    /// Whether every pilot rule holds: a mainnet journal or a rehearsal journal (plan 1zr
+    /// section 2).
+    pub(crate) fn is_pilot_rules(&self) -> bool {
+        self.terms.is_pilot_rules()
     }
 
     pub(crate) fn set_pilot_launch_hash(&mut self, hash: RecordHash) {
-        if self.is_mainnet() {
+        if self.is_pilot_rules() {
             self.key_state.pilot_launch_hash = Some(hash);
         }
     }
 
     pub(crate) fn pilot_hash(&self) -> Result<RecordHash, WriterError> {
-        if !self.is_mainnet() {
+        if !self.is_pilot_rules() {
             return Err(WriterError::refused(
                 "pilot records require a mainnet journal",
             ));
@@ -1050,7 +1188,7 @@ impl Ledgers {
 
     /// Refuses an action by an account a mainnet journal has not enrolled (spec 1m section 1).
     pub(crate) fn require_enrolled(&self, account: AccountId) -> Result<(), WriterError> {
-        if self.is_mainnet() && !self.key_state.enrolled.contains_key(&account) {
+        if self.is_pilot_rules() && !self.key_state.enrolled.contains_key(&account) {
             return Err(WriterError::refused_as(
                 Reason::NotEnrolled,
                 "a mainnet action by an account that is not enrolled",
@@ -1094,8 +1232,8 @@ impl Ledgers {
         Ok(())
     }
 
-    /// Checks an `order_accepted` by `account` (spec 1m section 9): the account is enrolled and
-    /// no rail is closing.
+    /// Checks an order by `account` before the engine sees it (spec 1m sections 1 and 9; plan
+    /// 1zn part 2): the account is enrolled, then no rail is closing.
     pub(crate) fn order_accepted_check(&self, account: AccountId) -> Result<(), WriterError> {
         self.require_enrolled(account)?;
         if self
@@ -1138,7 +1276,7 @@ impl Ledgers {
         event: &CustodyEvent,
         generation: Generation,
     ) -> Result<(), WriterError> {
-        if self.is_mainnet() {
+        if self.is_pilot_rules() {
             event
                 .verify_mainnet_operators(self.terms.operators(), self.pilot_hash()?, generation)
                 .map_err(WriterError::refused)
@@ -1155,7 +1293,7 @@ impl Ledgers {
         hash: RecordHash,
         generation: Generation,
     ) -> Result<(), WriterError> {
-        if !self.is_mainnet() {
+        if !self.is_pilot_rules() {
             return Err(WriterError::refused(
                 "pilot records require a mainnet journal",
             ));
@@ -1163,6 +1301,30 @@ impl Ledgers {
         event
             .verify_mainnet_operators(self.terms.operators(), hash, generation)
             .map_err(WriterError::refused)?;
+        self.consume_nonce(event)
+    }
+
+    /// Checks both operators' signatures on a pilot-rules `deposit_address` of `account`, bound
+    /// to the account (plan 1zr section 4), and consumes its nonce from the signed kinds' set.
+    pub(crate) fn consume_seat_signature(
+        &mut self,
+        event: &CustodyEvent,
+        hash: RecordHash,
+        generation: Generation,
+        account: AccountId,
+    ) -> Result<(), WriterError> {
+        if !self.is_pilot_rules() {
+            return Err(WriterError::refused(
+                "pilot records require a mainnet journal",
+            ));
+        }
+        event
+            .verify_seat_operators(self.terms.operators(), hash, generation, account)
+            .map_err(WriterError::refused)?;
+        self.consume_nonce(event)
+    }
+
+    fn consume_nonce(&mut self, event: &CustodyEvent) -> Result<(), WriterError> {
         let nonce = event.mainnet_nonce().map_err(WriterError::refused)?;
         if !self.nonces.insert(nonce) {
             return Err(WriterError::refused(
@@ -1172,7 +1334,7 @@ impl Ledgers {
         Ok(())
     }
     pub(crate) fn inventory_tick(&mut self, time: UtcMicros) {
-        if !self.is_mainnet() {
+        if !self.is_pilot_rules() {
             return;
         }
         self.key_state.last_record_time = Some(time);
@@ -1211,7 +1373,7 @@ impl Ledgers {
                 wallet.recovery = Some(generation);
             }
         }
-        if self.is_mainnet() {
+        if self.is_pilot_rules() {
             let rails: Vec<String> = self
                 .terms
                 .rails()
@@ -1235,7 +1397,7 @@ impl Ledgers {
     /// Notes a `region_loss_recovery` at `at` as a cause of every mainnet rail's pause, which
     /// [`Self::inventory_recovery`] sets.
     pub(crate) fn region_loss_paused(&mut self, at: Position) {
-        if self.is_mainnet() {
+        if self.is_pilot_rules() {
             let rails: Vec<String> = self
                 .terms
                 .rails()
@@ -1284,7 +1446,7 @@ impl Ledgers {
     }
 
     pub(crate) fn recover_inventory(&mut self, generation: Generation) -> Result<(), WriterError> {
-        if self.is_mainnet() {
+        if self.is_pilot_rules() {
             let cut = self
                 .key_state
                 .last_record_time
@@ -1469,6 +1631,304 @@ impl Ledgers {
         Ok(())
     }
 
+    /// Books a pilot-rules `house_address` (plan 1zr section 4, "House pair"): index 0 on an
+    /// Ethereum rail and null on a Bitcoin rail, then as a mainnet house address.
+    pub(crate) fn add_zr_house_address(
+        &mut self,
+        zr: &fbx_journal::ZrEvent,
+        at: Position,
+    ) -> Result<(), WriterError> {
+        let (rail, address, index) = zr_address(zr)?;
+        if index != ethereum_network(network(&rail)).then_some(0) {
+            return Err(WriterError::refused(
+                "an Ethereum house address has index 0 on both rails",
+            ));
+        }
+        let asset = rail_asset(&rail).ok_or_else(|| WriterError::refused("an unknown asset"))?;
+        self.add_mainnet_house_address(
+            &CustodyEvent::HouseAddress {
+                rail,
+                address,
+                asset,
+            },
+            at,
+        )
+    }
+
+    /// Books a plan 1zr record S3 takes, an indexed house address and a house operation, and
+    /// refuses the failed execution until S4.
+    fn zr_transition(
+        &mut self,
+        zr: &fbx_journal::ZrEvent,
+        at: Position,
+    ) -> Result<(), WriterError> {
+        match zr.kind() {
+            "house_address" => self.add_zr_house_address(zr, at),
+            "sweep_requested" | "top_up_requested" => self.house_request(zr, at),
+            _ => Err(WriterError::refused(ZR_LATER)),
+        }
+    }
+
+    /// Books a `sweep_requested` or a `top_up_requested` (plan 1zr section 4, checks 1 and 2):
+    /// its `id` is the record's sequence number, its sender is the seat address for a sweep and
+    /// the house for a top-up, and no money moves. A `client_id` another house operation used
+    /// is refused, since answering a repeat is the request call's (S6).
+    fn house_request(
+        &mut self,
+        zr: &fbx_journal::ZrEvent,
+        at: Position,
+    ) -> Result<(), WriterError> {
+        self.house_pair(zr)?;
+        let body = zr.body();
+        let text = |name: &str| {
+            body.get(name)
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| WriterError::refused(format!("a {} without its {name}", zr.kind())))
+        };
+        let rail = text("rail")?.to_owned();
+        let amount: u128 = text("amount")?
+            .parse()
+            .map_err(|_e| WriterError::refused("a house operation's amount"))?;
+        let client_id = body
+            .get("client_id")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| WriterError::refused("a house operation without its client_id"))?;
+        if self.flagged(&rail, RailFlag::Paused) {
+            return Err(WriterError::refused(
+                "a house operation is refused while its rail is paused",
+            ));
+        }
+        if self.house_client_ids.contains_key(&client_id) {
+            return Err(WriterError::refused(
+                "a house operation's client_id a journaled one already holds",
+            ));
+        }
+        let asset = rail_asset(&rail).ok_or_else(|| WriterError::refused("an unknown asset"))?;
+        let (operation, to) = if zr.kind() == "sweep_requested" {
+            self.sweep_terms(&rail, text("source")?, amount)?
+        } else {
+            let sweep = body
+                .get("sweep")
+                .and_then(serde_json::Value::as_u64)
+                .ok_or_else(|| WriterError::refused("a top-up without its sweep"))?;
+            self.top_up_terms(&rail, text("destination")?, sweep, amount)?
+        };
+        self.house_client_ids.insert(client_id, at);
+        self.withdrawals.insert(
+            at.seq(),
+            Withdrawal {
+                operation,
+                account: ledger_id(Ledger::House, asset),
+                client_id,
+                rail,
+                asset,
+                to,
+                amount,
+                held: 0,
+                state: State::Requested,
+                attempts: BTreeMap::new(),
+                authorized: BTreeMap::new(),
+                broadcasts: Vec::new(),
+                completions: Vec::new(),
+                paid_twice: Vec::new(),
+                failures: Vec::new(),
+                resolutions: Vec::new(),
+                touched: 0,
+                reopenings: BTreeMap::new(),
+            },
+        );
+        Ok(())
+    }
+
+    /// Checks a sweep's source and amount (plan 1zr section 4, check 1) and returns the sweep and
+    /// where it pays: the network's house address.
+    fn sweep_terms(
+        &self,
+        rail: &str,
+        source: &str,
+        amount: u128,
+    ) -> Result<(Operation, String), WriterError> {
+        if !self.bound_seat(rail, source) {
+            return Err(WriterError::refused(
+                "a sweep's source is a bound deposit address on its rail",
+            ));
+        }
+        if amount > self.sweepable(rail, source) {
+            return Err(WriterError::refused(
+                "a sweep is at most its source's sweepable amount",
+            ));
+        }
+        let house = self.house_of(network(rail)).ok_or_else(|| {
+            WriterError::refused("a house operation waits for both house records")
+        })?;
+        Ok((
+            Operation::Sweep {
+                source: source.to_owned(),
+            },
+            house,
+        ))
+    }
+
+    /// Checks a top-up's network, destination, sweep and amount (plan 1zr section 4, check 2, and
+    /// section 9, S3 review conditions) and returns the top-up and where it pays: an open sweep's
+    /// source, within its seat address's cap. A seat address's outstanding gas is every top-up of
+    /// any sweep from it that is open or has a live completion, less the network fees its live
+    /// completed sweeps paid. The top-ups of the one sweep also stay within the cap, which is the
+    /// form the line checker states, so every journal the writer books passes the checker.
+    fn top_up_terms(
+        &self,
+        rail: &str,
+        destination: &str,
+        sweep: u64,
+        amount: u128,
+    ) -> Result<(Operation, String), WriterError> {
+        let of_source = |operation: &Operation| matches!(operation, Operation::Sweep { source } if source == destination);
+        let served = self
+            .withdrawals
+            .get(&sweep)
+            .is_some_and(|s| of_source(&s.operation) && s.is_open());
+        if let Some(served) = self.withdrawals.get(&sweep)
+            && network(&served.rail) != network(rail)
+        {
+            return Err(WriterError::refused(
+                "a top-up's network is its sweep's network",
+            ));
+        }
+        let from_source = |id: &u64| {
+            self.withdrawals
+                .get(id)
+                .is_some_and(|s| of_source(&s.operation))
+        };
+        let topped = self
+            .withdrawals
+            .values()
+            .filter(|o| matches!(o.operation, Operation::TopUp { sweep } if from_source(&sweep)))
+            .fold(0_u128, |sum, o| sum.saturating_add(o.live_amount()));
+        let spent = self
+            .withdrawals
+            .values()
+            .filter(|o| of_source(&o.operation))
+            .fold(0_u128, |sum, o| sum.saturating_add(o.live_fees()));
+        let outstanding = topped.saturating_sub(spent);
+        let of_sweep = self
+            .withdrawals
+            .values()
+            .filter(|o| o.operation == Operation::TopUp { sweep })
+            .fold(0_u128, |sum, o| sum.saturating_add(o.live_amount()));
+        if !served
+            || amount.saturating_add(outstanding) > TOP_UP_CAP
+            || amount.saturating_add(of_sweep) > TOP_UP_CAP
+        {
+            return Err(WriterError::refused(
+                "a top-up pays a seat address of its network within the cap",
+            ));
+        }
+        Ok((Operation::TopUp { sweep }, destination.to_owned()))
+    }
+
+    /// Whether the journal holds a house operation, which encoding 4 cannot write until S5
+    /// (plan 1zr section 5).
+    pub(crate) fn holds_house_operation(&self) -> bool {
+        self.withdrawals
+            .values()
+            .any(Withdrawal::is_house_operation)
+    }
+
+    /// The house address of `network`: the journal's one house address on it, which its two
+    /// rails share (plan 1zr section 4, "House pair").
+    fn house_of(&self, network: &str) -> Option<String> {
+        self.houses
+            .keys()
+            .find(|(rail, _)| crate::ledgers::network(rail) == network)
+            .map(|(_, address)| address.clone())
+    }
+
+    /// Whether `address` is a seat's deposit address on `rail`.
+    fn bound_seat(&self, rail: &str, address: &str) -> bool {
+        self.bindings
+            .iter()
+            .any(|((r, _), (bound, _))| r == rail && bound == address)
+    }
+
+    /// A seat address's sweepable amount (plan 1zr check 1): the live credits and suspense
+    /// entries on `rail` to `source`, less every sweep from it that is open or has a live
+    /// completion.
+    fn sweepable(&self, rail: &str, source: &str) -> u128 {
+        let credited = self
+            .dispositions
+            .iter()
+            .filter(|(identity, d)| {
+                d.live
+                    && d.rail == rail
+                    && matches!(d.kind, Kind::Credited(..) | Kind::Suspense(..))
+                    && identity.to == source
+            })
+            .filter_map(|(identity, _)| units(identity))
+            .fold(0_u128, u128::saturating_add);
+        let swept = self
+            .withdrawals
+            .values()
+            .filter(|w| {
+                w.rail == rail
+                    && matches!(&w.operation, Operation::Sweep { source: s } if s == source)
+            })
+            .fold(0_u128, |sum, w| sum.saturating_add(w.live_amount()));
+        credited.saturating_sub(swept)
+    }
+
+    /// Checks a pilot-rules seat address's index (plan 1zr section 4, "Seat addresses"): on an
+    /// Ethereum network one past the number of the network's bound seat addresses, so the
+    /// indices run from 1 with no gap and no reuse; on a Bitcoin network null.
+    pub(crate) fn check_seat_index(
+        &self,
+        rail: &str,
+        index: Option<u64>,
+    ) -> Result<(), WriterError> {
+        let seat_network = network(rail);
+        let next = if ethereum_network(seat_network) {
+            let bound = self
+                .bindings
+                .keys()
+                .filter(|(r, _)| network(r) == seat_network)
+                .count();
+            Some(
+                u64::try_from(bound)
+                    .map_err(WriterError::refused)?
+                    .saturating_add(1),
+            )
+        } else {
+            None
+        };
+        if index != next {
+            return Err(WriterError::refused(
+                "an Ethereum deposit address takes the network's next index from 1",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Refuses a house operation until both house records of its network, the USDT rail's and
+    /// the ETH rail's, are journaled (plan 1zr section 4, "House pair").
+    pub(crate) fn house_pair(&self, zr: &fbx_journal::ZrEvent) -> Result<(), WriterError> {
+        let rail = zr
+            .body()
+            .get("rail")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| WriterError::refused("a house operation without its rail"))?;
+        let held: BTreeSet<Option<Asset>> = self
+            .houses
+            .keys()
+            .filter(|(r, _)| network(r) == network(rail))
+            .map(|(r, _)| rail_asset(r))
+            .collect();
+        if !held.contains(&Some(Asset::Usdt)) || !held.contains(&Some(Asset::Eth)) {
+            return Err(WriterError::refused(
+                "a house operation waits for both house records",
+            ));
+        }
+        Ok(())
+    }
+
     fn authorize(
         &mut self,
         id: u64,
@@ -1512,7 +1972,9 @@ impl Ledgers {
                 ));
             }
         }
-        if kind == "cancel" {
+        if w.is_house_operation() {
+            self.house_authorization(id, w, kind, destination, amount)?;
+        } else if kind == "cancel" {
             if amount != "0"
                 || !self
                     .houses
@@ -1551,12 +2013,68 @@ impl Ledgers {
             return Err(WriterError::refused("stale fence"));
         }
         if self.reservation_elsewhere(id, w, input, bitcoin) {
-            return Err(WriterError::refused("authorization resource reserved"));
+            return Err(WriterError::refused(if !bitcoin && self.is_pilot_rules() {
+                "a nonce is reserved per sender"
+            } else {
+                "authorization resource reserved"
+            }));
+        }
+        if let InputsOrNonce::Nonce(nonce) = input
+            && !bitcoin
+            && kind == "send"
+            && self.is_pilot_rules()
+            && self.consumed(w).is_some_and(|top| *nonce <= top)
+        {
+            return Err(WriterError::refused(
+                "a send's nonce is above the sender's consumed nonces",
+            ));
         }
         self.key_state.highest_fence = *fence;
         self.withdrawal_mut(id)?
             .authorized
             .insert(attempt, authorization);
+        Ok(())
+    }
+
+    /// Checks a house operation's `attempt_authorized` terms (plan 1zr section 4, checks 3 and
+    /// 4): a sweep's send or bump pays the house its amount, a top-up's pays the destination its
+    /// amount, and a cancel names the operation's sender with nothing, which is refused until S4;
+    /// a sweep's send is refused while a top-up of it is open.
+    fn house_authorization(
+        &self,
+        id: u64,
+        w: &Withdrawal,
+        kind: &str,
+        destination: &str,
+        amount: &str,
+    ) -> Result<(), WriterError> {
+        let ours =
+            || WriterError::refused("a house operation's transaction pays only our own address");
+        if kind == "cancel" {
+            return if amount == "0" && Some(destination) == self.sender(w) {
+                Err(WriterError::refused(HOUSE_CANCEL_LATER))
+            } else {
+                Err(ours())
+            };
+        }
+        let wanted = match &w.operation {
+            Operation::Sweep { .. } => self.house_of(network(&w.rail)),
+            Operation::TopUp { .. } | Operation::Withdrawal => Some(w.to.clone()),
+        };
+        if amount.parse::<u128>().ok() != Some(w.amount) || wanted.as_deref() != Some(destination) {
+            return Err(ours());
+        }
+        if matches!(w.operation, Operation::Sweep { .. })
+            && kind == "send"
+            && self
+                .withdrawals
+                .values()
+                .any(|o| o.operation == Operation::TopUp { sweep: id } && o.is_open())
+        {
+            return Err(WriterError::refused(
+                "a sweep's send waits for its open top-up",
+            ));
+        }
         Ok(())
     }
 
@@ -1567,12 +2085,14 @@ impl Ledgers {
         input: &fbx_journal::InputsOrNonce,
         bitcoin: bool,
     ) -> bool {
+        let pilot = self.is_pilot_rules();
         self.withdrawals.iter().any(|(other_id, other)| {
             *other_id != id
                 && if bitcoin {
                     other.rail == w.rail
                 } else {
                     network(&other.rail) == network(&w.rail)
+                        && (!pilot || self.sender(other) == self.sender(w))
                 }
                 && other.authorized.iter().any(|(n, old)| {
                     reserved_authorization(other, *n) && resources_overlap(input, &old.input)
@@ -1587,7 +2107,7 @@ impl Ledgers {
         time: UtcMicros,
     ) -> Result<(), WriterError> {
         use fbx_journal::{PilotEvent, PilotKind};
-        if !self.is_mainnet() {
+        if !self.is_pilot_rules() {
             return Err(WriterError::refused("pilot records require mainnet"));
         }
         let CustodyEvent::Pilot(pilot) = event else {
@@ -1595,6 +2115,7 @@ impl Ledgers {
         };
         self.inventory_tick(time);
         match pilot.as_ref() {
+            PilotEvent::Zr(zr) => self.zr_transition(zr, at),
             PilotEvent::Kind(PilotKind::AttemptAuthorized {
                 id,
                 attempt,
@@ -1659,9 +2180,9 @@ impl Ledgers {
                 );
                 Ok(())
             }
-            PilotEvent::HouseAddress { base, .. } => {
-                self.add_mainnet_house_address(base.as_ref(), at)
-            }
+            PilotEvent::HouseAddress { .. } => Err(WriterError::refused(
+                "a pilot-rules house address carries its index",
+            )),
             PilotEvent::Kind(PilotKind::RailPaused { rail, cause, .. }) => {
                 self.rail_flag_transition(rail, RailFlag::Paused, true)?;
                 self.pause_cause(rail, cause, at);
@@ -1889,6 +2410,7 @@ impl Ledgers {
             held: BTreeMap::new(),
             withdrawals: BTreeMap::new(),
             client_ids: BTreeMap::new(),
+            house_client_ids: BTreeMap::new(),
             daily: BTreeMap::new(),
             exchange_daily: BTreeMap::new(),
             net: BTreeMap::new(),
@@ -2027,7 +2549,7 @@ impl Ledgers {
         limits
             .check(self.terms.rails())
             .map_err(WriterError::refused)?;
-        if self.is_mainnet() {
+        if self.is_pilot_rules() {
             check_pilot_caps(limits, false)?;
         }
         if **limits == self.limits {
@@ -2266,7 +2788,7 @@ impl Ledgers {
         if d.credited_to.is_some() {
             return Err(WriterError::refused("the entry was credited out already"));
         }
-        if self.is_mainnet() {
+        if self.is_pilot_rules() {
             if reason == SuspenseReason::UnknownOrigin {
                 return Err(WriterError::refused(
                     "an unknown_origin entry is never credited",
@@ -2415,6 +2937,25 @@ impl Ledgers {
     /// (section 3, "Gross flow"), a day no earlier than the asset's newest request's, and the
     /// day's sums of the account's requests and of every account's, cancelled ones included,
     /// within the asset's `day` and `exchange_day` in force. Returns the asset; changes nothing.
+    /// What `account` can still withdraw of `asset` on UTC `day` under the limits in force, as
+    /// [`Self::request_check`] counts it: its own `day` less its requests of that day (a `null`
+    /// `day` leaves nothing), and the exchange's `exchange_day` less every account's requests of
+    /// that day, `None` when the exchange has none. Cancelled requests still count.
+    pub(crate) fn day_left(
+        &self,
+        account: AccountId,
+        asset: Asset,
+        day: u64,
+    ) -> (u128, Option<u128>) {
+        let limits = self.limits.get(asset);
+        let mine = same_day(self.daily.get(&(account, asset)).copied(), day);
+        let all = same_day(self.exchange_daily.get(&asset).copied(), day);
+        (
+            limits.day.unwrap_or(0).saturating_sub(mine),
+            limits.exchange_day.map(|cap| cap.saturating_sub(all)),
+        )
+    }
+
     pub(crate) fn request_check(
         &self,
         account: AccountId,
@@ -2517,6 +3058,7 @@ impl Ledgers {
         self.withdrawals.insert(
             position.seq(),
             Withdrawal {
+                operation: Operation::Withdrawal,
                 account,
                 client_id,
                 rail: rail.clone(),
@@ -2557,12 +3099,14 @@ impl Ledgers {
             State::Requested if w.authorized.is_empty() => Ok(Cancel::New(w.asset, w.held)),
             State::Requested => Err(WriterError::refused("a cancel after an authorization")),
             State::Cancelled(first) => Ok(Cancel::Repeat(first)),
-            State::Sending | State::InFlight | State::Completed | State::Failed => {
-                Err(WriterError::refused_as(
-                    Reason::NotRequested,
-                    "a cancel of a withdrawal no longer requested",
-                ))
-            }
+            State::Sending
+            | State::InFlight
+            | State::Completed
+            | State::Failed
+            | State::Ambiguous => Err(WriterError::refused_as(
+                Reason::NotRequested,
+                "a cancel of a withdrawal no longer requested",
+            )),
         }
     }
 
@@ -2644,7 +3188,7 @@ impl Ledgers {
         if let Some(a) = w.attempts.get(&attempt) {
             return Ok(Step::Repeat(a.prepared));
         }
-        let mainnet_cancel = self.is_mainnet() && kind == AttemptKind::Cancel;
+        let mainnet_cancel = self.is_pilot_rules() && kind == AttemptKind::Cancel;
         if self.paused(w.asset) && !mainnet_cancel {
             return Err(WriterError::refused("an attempt on a paused asset's rail"));
         }
@@ -2652,8 +3196,8 @@ impl Ledgers {
             return Err(WriterError::refused("an attempt on a paused rail"));
         }
         let newest = w.attempts.keys().next_back().copied().unwrap_or(0);
-        if (!self.is_mainnet() && newest.checked_add(1) != Some(attempt))
-            || (self.is_mainnet() && w.authorized.keys().next_back().copied() != Some(attempt))
+        if (!self.is_pilot_rules() && newest.checked_add(1) != Some(attempt))
+            || (self.is_pilot_rules() && w.authorized.keys().next_back().copied() != Some(attempt))
         {
             return Err(WriterError::refused(
                 "an attempt that is not one past the withdrawal's last",
@@ -2665,7 +3209,7 @@ impl Ledgers {
             }
             State::Sending => mainnet_cancel || may_prepare(w),
             State::InFlight => true,
-            State::Cancelled(_) | State::Completed | State::Failed => false,
+            State::Cancelled(_) | State::Completed | State::Failed | State::Ambiguous => false,
         };
         if !allowed {
             return Err(WriterError::refused(
@@ -2679,7 +3223,7 @@ impl Ledgers {
     /// record's terms (section 4, "Preparation"); a repeat with different terms is refused.
     /// Changes nothing.
     pub(crate) fn prepare_repeat_check(&self, event: &CustodyEvent) -> Result<(), WriterError> {
-        if !self.is_mainnet() {
+        if !self.is_pilot_rules() {
             return Ok(());
         }
         let (base, _) = mainnet_preparation(event)?;
@@ -2722,7 +3266,7 @@ impl Ledgers {
         event: &CustodyEvent,
         time: UtcMicros,
     ) -> Result<(), WriterError> {
-        if !self.is_mainnet() {
+        if !self.is_pilot_rules() {
             return Ok(());
         }
         let (base, fence) = mainnet_preparation(event)?;
@@ -2754,7 +3298,10 @@ impl Ledgers {
         if auth.kind != kind_name {
             return Err(WriterError::refused("authorization kind differs"));
         }
-        if *kind != AttemptKind::Cancel && !self.active_wallet(&w.rail, &w.to, time) {
+        if *kind != AttemptKind::Cancel
+            && !w.is_house_operation()
+            && !self.active_wallet(&w.rail, &w.to, time)
+        {
             return Err(WriterError::refused(
                 "preparation destination is not an active owner wallet",
             ));
@@ -2762,8 +3309,152 @@ impl Ledgers {
         if network(&w.rail) == "bitcoin" {
             self.bitcoin_terms(w, auth, *kind, *change, tx, txid)
         } else {
-            ethereum_terms(auth, *kind, *network_fee, tx, txid)
+            self.ethereum_terms(w, auth, *kind, *network_fee, tx, txid)
         }
+    }
+
+    /// Checks the signed bytes of an Ethereum preparation against its authorization's terms
+    /// (section 4, "Preparation"): the chain id is the rail network's and the token the rail's
+    /// (plan 1zr section 3), and its signer is the operation's sender (plan 1zr check 5a).
+    /// Changes nothing.
+    fn ethereum_terms(
+        &self,
+        w: &Withdrawal,
+        auth: &Authorization,
+        kind: AttemptKind,
+        network_fee: u128,
+        tx: &[u8],
+        txid: &[u8; 32],
+    ) -> Result<(), WriterError> {
+        let amount = auth.amount.parse::<u128>().map_err(WriterError::refused)?;
+        let parsed = fbx_journal::ethereum_transaction_on_any_chain(tx)
+            .ok_or_else(|| WriterError::refused("invalid Ethereum transaction"))?;
+        if chain_id(network(&w.rail)).map(num_bigint::BigUint::from)
+            != Some(parsed.chain_id.clone())
+        {
+            return Err(WriterError::refused("the chain id is the rail network's"));
+        }
+        let sender = self
+            .sender(w)
+            .ok_or_else(|| WriterError::refused("authorization resource or house address"))?;
+        if parsed
+            .signer
+            .map(|signer| format!("0x{}", hex(&signer)))
+            .as_deref()
+            != Some(sender)
+        {
+            return Err(WriterError::refused(
+                "an Ethereum preparation's signer is the operation's sender",
+            ));
+        }
+        let fbx_journal::InputsOrNonce::Nonce(nonce) = auth.input else {
+            return Err(WriterError::refused("wrong authorization nonce"));
+        };
+        let destination = auth
+            .destination
+            .strip_prefix("0x")
+            .ok_or_else(|| WriterError::refused("invalid destination"))?;
+        let token = self
+            .rail(&w.rail)?
+            .token
+            .as_deref()
+            .and_then(|token| token.strip_prefix("0x"));
+        let (to, value, data) = match (&w.operation, kind) {
+            (_, AttemptKind::Cancel) => (destination.to_owned(), 0, String::new()),
+            (Operation::TopUp { .. }, _) => (destination.to_owned(), amount, String::new()),
+            (Operation::Withdrawal | Operation::Sweep { .. }, _) => {
+                let token = token
+                    .filter(|token| hex(&parsed.to) == *token)
+                    .ok_or_else(|| WriterError::refused("the token is the rail's"))?;
+                (
+                    token.to_owned(),
+                    0,
+                    format!("a9059cbb{destination:0>64}{amount:064x}"),
+                )
+            }
+        };
+        let pays =
+            hex(&parsed.to) == to && parsed.value == value.into() && hex(&parsed.data) == data;
+        if !pays && w.is_house_operation() {
+            return Err(WriterError::refused(
+                "a house operation's transaction pays only our own address",
+            ));
+        }
+        if !pays
+            || parsed.nonce != nonce.into()
+            || parsed.fee != network_fee.into()
+            || parsed.txid != hex(txid)
+        {
+            return Err(WriterError::refused("Ethereum signed terms differ"));
+        }
+        Ok(())
+    }
+
+    /// The address that signs an operation's transactions: a sweep's source, the seat address
+    /// it moves USDT from; else the first house address of its rail, or of its network (plan
+    /// 1zr section 4, "House operation"). A pilot-rules network has one house address, on both
+    /// its rails.
+    fn sender<'a>(&'a self, w: &'a Withdrawal) -> Option<&'a str> {
+        if let Operation::Sweep { source } = &w.operation {
+            return Some(source.as_str());
+        }
+        let first = |on_rail: bool| {
+            self.houses
+                .iter()
+                .filter(|((rail, _), _)| {
+                    if on_rail {
+                        *rail == w.rail
+                    } else {
+                        network(rail) == network(&w.rail)
+                    }
+                })
+                .min_by_key(|(_, at)| at.seq())
+                .map(|((_, address), _)| address.as_str())
+        };
+        first(true).or_else(|| first(false))
+    }
+
+    /// The highest nonce the sender of `w` consumed on its network by a live completion,
+    /// paid-twice record, resolution or failure spender that is one of our prepared attempts
+    /// (plan 1zr check 5).
+    fn consumed(&self, w: &Withdrawal) -> Option<u64> {
+        let sender = self.sender(w);
+        self.withdrawals
+            .values()
+            .filter(|o| network(&o.rail) == network(&w.rail) && self.sender(o) == sender)
+            .flat_map(|o| {
+                let outcomes = o
+                    .completions
+                    .iter()
+                    .chain(&o.paid_twice)
+                    .filter(|e| e.ended.is_none())
+                    .map(|e| e.attempt);
+                let resolutions = o
+                    .resolutions
+                    .iter()
+                    .filter(|r| r.ended.is_none())
+                    .map(|r| r.attempt);
+                let spenders = o
+                    .failures
+                    .iter()
+                    .filter(|f| f.ended.is_none())
+                    .flat_map(|f| f.proof.iter().flat_map(|p| p.spenders.iter()))
+                    .filter_map(|s| {
+                        o.attempts
+                            .iter()
+                            .find(|(_, a)| a.txid == s.txid)
+                            .map(|(n, _)| *n)
+                    });
+                outcomes
+                    .chain(resolutions)
+                    .chain(spenders)
+                    .filter_map(|n| match o.authorized.get(&n)?.input {
+                        fbx_journal::InputsOrNonce::Nonce(nonce) => Some(nonce),
+                        fbx_journal::InputsOrNonce::Outpoints(_) => None,
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .max()
     }
 
     fn bitcoin_terms(
@@ -2835,7 +3526,8 @@ impl Ledgers {
                 fbx_journal::PilotEvent::Prepared { base, .. } => base.as_ref(),
                 fbx_journal::PilotEvent::Kind(_)
                 | fbx_journal::PilotEvent::Deposit { .. }
-                | fbx_journal::PilotEvent::HouseAddress { .. } => {
+                | fbx_journal::PilotEvent::HouseAddress { .. }
+                | fbx_journal::PilotEvent::Zr(_) => {
                     return Err(WriterError::unexpected("not a withdrawal_prepared"));
                 }
             },
@@ -2986,7 +3678,7 @@ impl Ledgers {
         attempt: u64,
         result: BroadcastResult,
     ) -> Option<Position> {
-        self.is_mainnet()
+        self.is_pilot_rules()
             .then(|| self.key_state.broadcast_positions.get(&(id, attempt)))
             .flatten()
             .filter(|(old, _)| *old == result)
@@ -3019,7 +3711,7 @@ impl Ledgers {
         Ok(Settles {
             account: w.account,
             asset: w.asset,
-            amount: w.amount,
+            amount: if w.is_house_operation() { 0 } else { w.amount },
             coin: fee_coin(&w.rail)?,
             network_fee,
         })
@@ -3035,6 +3727,10 @@ impl Ledgers {
         position: Position,
     ) -> Result<(), WriterError> {
         let w = self.withdrawal(id)?;
+        w.refuse_house_until_s4()?;
+        if w.state == State::Ambiguous {
+            return self.resolve_ambiguous(id, attempt, occurrence, outcome, block, position);
+        }
         if w.rail != "USDT/ethereum" || !matches!(w.state, State::Sending | State::InFlight) {
             return Err(WriterError::refused(
                 "resolution requires a sending or in-flight USDT/ethereum withdrawal",
@@ -3078,16 +3774,7 @@ impl Ledgers {
             "not_paid" => false,
             _ => return Err(WriterError::refused("invalid resolution outcome")),
         };
-        let mut hash = [0; 32];
-        if block.hash.len() != 64 {
-            return Err(WriterError::refused("invalid resolution block"));
-        }
-        for (byte, chunk) in hash.iter_mut().zip(block.hash.as_bytes().chunks_exact(2)) {
-            let chunk = std::str::from_utf8(chunk)
-                .map_err(|_error| WriterError::refused("invalid resolution block"))?;
-            *byte = u8::from_str_radix(chunk, 16)
-                .map_err(|_error| WriterError::refused("invalid resolution block"))?;
-        }
+        let hash = hash_of(&block.hash)?;
         let landing = Landing {
             attempt,
             txid: a.txid,
@@ -3128,6 +3815,130 @@ impl Ledgers {
         self.settle(settles, 1)
     }
 
+    /// Books both operators' `attempt_resolved` of an `ambiguous` withdrawal, on any rail,
+    /// paused or not (plan 1zo): the attempt is one its live failure's proof names; `paid` needs
+    /// a prepared send or bump and books it as a completion, `not_paid` makes the live failure
+    /// the withdrawal's failure: the hold returns and the fee coin's house pays that failure's
+    /// network fee, as a failure that relates would (the resolution's own fee is 0). Either
+    /// ends the ambiguity.
+    fn resolve_ambiguous(
+        &mut self,
+        id: u64,
+        attempt: u64,
+        occurrence: u64,
+        outcome: &str,
+        block: &fbx_journal::PilotBlock,
+        position: Position,
+    ) -> Result<(), WriterError> {
+        let w = self.withdrawal(id)?;
+        let paid = match outcome {
+            "paid" => true,
+            "not_paid" => false,
+            _ => return Err(WriterError::refused("invalid resolution outcome")),
+        };
+        if !w
+            .failures
+            .iter()
+            .find(|f| f.ended.is_none())
+            .is_some_and(|f| f.proof.iter().any(|e| e.attempt == attempt))
+        {
+            return Err(WriterError::refused(
+                "resolution of an attempt the ambiguous failure does not name",
+            ));
+        }
+        let prepared = w
+            .attempts
+            .get(&attempt)
+            .filter(|a| matches!(a.kind, AttemptKind::Send | AttemptKind::Bump));
+        if paid && prepared.is_none() {
+            return Err(WriterError::refused(
+                "resolution requires a prepared send or bump",
+            ));
+        }
+        if w.resolutions
+            .iter()
+            .any(|r| r.attempt == attempt && r.ended.is_none())
+            || w.paid_twice
+                .iter()
+                .any(|r| r.attempt == attempt && r.ended.is_none())
+        {
+            return Err(WriterError::refused(
+                "resolution of an attempt with a live outcome",
+            ));
+        }
+        if occurrence != Self::next_occurrence(w, attempt)? {
+            return Err(WriterError::refused("resolution occurrence is not next"));
+        }
+        let block = Block {
+            hash: hash_of(&block.hash)?,
+            height: block.height,
+        };
+        let landing = Landing {
+            attempt,
+            txid: prepared.map_or([0; 32], |a| a.txid),
+            block,
+            network_fee: if paid {
+                prepared.map_or(0, |a| a.network_fee)
+            } else {
+                0
+            },
+        };
+        let w = self.withdrawal_mut(id)?;
+        let touched = w.touched;
+        w.resolutions.push(Resolution {
+            attempt,
+            occurrence,
+            paid,
+            network_fee: landing.network_fee,
+            before: State::Ambiguous,
+            touched,
+            block,
+            position,
+            ended: None,
+        });
+        let held = w.held;
+        let failure_fee = w
+            .failures
+            .iter()
+            .find(|f| f.ended.is_none())
+            .map_or(0, |f| f.network_fee);
+        let mut settles = Self::settles(
+            w,
+            if paid {
+                landing.network_fee
+            } else {
+                failure_fee
+            },
+        )?;
+        if paid {
+            end_ambiguity(w, position);
+            w.completions
+                .push(self::outcome(landing, occurrence, position));
+            w.state = State::Completed;
+        } else {
+            w.state = State::Failed;
+            settles.amount = 0;
+        }
+        self.hold_by(settles.account, settles.asset, held, false)?;
+        self.settle(settles, 1)
+    }
+
+    /// The hold a resolution returned to the account: a `not_paid` resolution of an
+    /// `ambiguous` withdrawal returns it (plan 1zo); every other resolution returns none.
+    pub(crate) fn resolution_release(
+        &self,
+        id: u64,
+        attempt: u64,
+        occurrence: u64,
+    ) -> Result<u128, WriterError> {
+        let w = self.withdrawal(id)?;
+        Ok(w.resolutions
+            .iter()
+            .find(|r| r.attempt == attempt && r.occurrence == occurrence)
+            .filter(|r| !r.paid && r.before == State::Ambiguous)
+            .map_or(0, |_| w.held))
+    }
+
     pub(crate) fn resolution_settles(
         &self,
         id: u64,
@@ -3140,7 +3951,15 @@ impl Ledgers {
             .iter()
             .find(|r| r.attempt == attempt && r.occurrence == occurrence)
             .ok_or_else(|| WriterError::unexpected("missing resolution"))?;
-        let mut settles = Self::settles(w, r.network_fee)?;
+        let fee = if !r.paid && r.before == State::Ambiguous {
+            w.failures
+                .iter()
+                .find(|f| f.ended.is_none())
+                .map_or(0, |f| f.network_fee)
+        } else {
+            r.network_fee
+        };
+        let mut settles = Self::settles(w, fee)?;
         if !r.paid {
             settles.amount = 0;
         }
@@ -3191,7 +4010,7 @@ impl Ledgers {
                 ))
             };
         }
-        if !matches!(w.state, State::Sending | State::InFlight) {
+        if !matches!(w.state, State::Sending | State::InFlight | State::Ambiguous) {
             return Err(WriterError::refused(
                 "a completion from a state other than sending or in_flight",
             ));
@@ -3214,6 +4033,7 @@ impl Ledgers {
         position: Position,
     ) -> Result<Settles, WriterError> {
         let w = self.withdrawal_mut(id)?;
+        end_ambiguity(w, position);
         w.completions.push(outcome(f, occurrence, position));
         w.state = State::Completed;
         let held = w.held;
@@ -3235,6 +4055,7 @@ impl Ledgers {
         amount: u128,
     ) -> Result<Outcomes, WriterError> {
         let w = self.withdrawal(id)?;
+        w.refuse_house_until_s4()?;
         if w.resolutions
             .iter()
             .any(|r| r.attempt == f.attempt && r.ended.is_none())
@@ -3303,11 +4124,17 @@ impl Ledgers {
         occurrence: u64,
     ) -> Result<(Outcomes, Option<(u64, u64)>), WriterError> {
         let w = self.withdrawal(id)?;
+        w.refuse_house_until_s4()?;
         if let Some(r) = w
             .resolutions
             .iter()
             .find(|r| !r.paid && r.attempt == attempt && r.occurrence == occurrence)
         {
+            if r.before == State::Ambiguous && r.ended.is_none() {
+                return Err(WriterError::refused(
+                    "a not_paid resolution of an ambiguous failure is not reopened",
+                ));
+            }
             return Ok((
                 r.ended
                     .map_or(Outcomes::New(w.account, occurrence), Outcomes::Repeat),
@@ -3359,7 +4186,7 @@ impl Ledgers {
             (
                 r.paid,
                 r.before,
-                r.touched.checked_add(1) == Some(w.touched),
+                r.before != State::Ambiguous && r.touched.checked_add(1) == Some(w.touched),
                 r.network_fee,
             )
         } else {
@@ -3557,34 +4384,68 @@ impl Ledgers {
         self.net_by(s.asset, amount.saturating_mul(sign).saturating_neg())
     }
 
+    /// Whether every spender of every entry of `proof` is one of our own prepared attempts on
+    /// the withdrawal's network that is not a send or bump of the withdrawal and whose
+    /// authorized outpoints or nonce overlap the entry's attempt's (plan 1zo). A test journal's
+    /// proofs always relate.
+    fn relates(&self, w: &Withdrawal, proof: &[ProofAttempt]) -> bool {
+        if !self.is_pilot_rules() {
+            return true;
+        }
+        proof.iter().all(|entry| {
+            let Some(mine) = w.authorized.get(&entry.attempt) else {
+                return false;
+            };
+            entry.spenders.iter().all(|spender| {
+                self.withdrawals.values().any(|other| {
+                    network(&other.rail) == network(&w.rail)
+                        && other.attempts.iter().any(|(n, a)| {
+                            a.txid == spender.txid
+                                && !(std::ptr::eq(other, w)
+                                    && matches!(a.kind, AttemptKind::Send | AttemptKind::Bump))
+                                && other
+                                    .authorized
+                                    .get(n)
+                                    .is_some_and(|t| resources_overlap(&t.input, &mine.input))
+                        })
+                })
+            })
+        })
+    }
+
     /// Checks a `failed` call (sections 4 and 5): the live failure answers a call with its proof
-    /// and network fee and refuses any other; otherwise the withdrawal is `sending` or
-    /// `in_flight`, the proof names every prepared send and bump, and `network_fee` is the sum of
-    /// the prepared network fees of our attempts among its spenders. Changes nothing.
+    /// and network fee and refuses any other, except that an `ambiguous` withdrawal takes a new
+    /// proof that relates; otherwise the withdrawal is `sending` or `in_flight`, the proof names
+    /// every prepared send and bump, and `network_fee` is the sum of the prepared network fees
+    /// of our attempts among its spenders. Returns, for a new failure, whether its proof relates
+    /// and so returns the hold (plan 1zo). Changes nothing.
     pub(crate) fn fail_check(
         &self,
         id: u64,
         proof: &[ProofAttempt],
         network_fee: u128,
-    ) -> Result<Outcomes, WriterError> {
+    ) -> Result<(Outcomes, bool), WriterError> {
         let w = self.withdrawal(id)?;
+        w.refuse_house_until_s4()?;
+        let relates = self.relates(w, proof);
         if let Some(live) = w.failures.iter().find(|f| f.ended.is_none()) {
-            return if live.proof == proof && live.network_fee == network_fee {
-                Ok(Outcomes::Repeat(live.position))
-            } else {
-                Err(WriterError::refused(
+            if live.proof == proof && live.network_fee == network_fee {
+                return Ok((Outcomes::Repeat(live.position), false));
+            }
+            if !(w.state == State::Ambiguous && relates) {
+                return Err(WriterError::refused(
                     "a failure while another is live with other fields",
-                ))
-            };
+                ));
+            }
         }
-        if !(matches!(w.state, State::Sending | State::InFlight)
-            || (self.is_mainnet() && w.state == State::Requested && !w.authorized.is_empty()))
+        if !(matches!(w.state, State::Sending | State::InFlight | State::Ambiguous)
+            || (self.is_pilot_rules() && w.state == State::Requested && !w.authorized.is_empty()))
         {
             return Err(WriterError::refused(
                 "a failure from a state other than sending or in_flight",
             ));
         }
-        let paying: Vec<u64> = if self.is_mainnet() {
+        let paying: Vec<u64> = if self.is_pilot_rules() {
             w.authorized
                 .iter()
                 .filter(|(n, a)| {
@@ -3610,7 +4471,7 @@ impl Ledgers {
             .collect();
         let mut our_fees = BTreeMap::new();
         for (n, a) in &w.attempts {
-            if (!self.is_mainnet() || live_authorization(w, *n)) && spent.contains(&a.txid) {
+            if (!self.is_pilot_rules() || live_authorization(w, *n)) && spent.contains(&a.txid) {
                 our_fees.insert(a.txid, a.network_fee);
             }
         }
@@ -3626,12 +4487,14 @@ impl Ledgers {
         let occurrence = u64::try_from(w.failures.len())
             .map_err(WriterError::unexpected)?
             .saturating_add(1);
-        Ok(Outcomes::New(w.account, occurrence))
+        Ok((Outcomes::New(w.account, occurrence), relates))
     }
 
-    /// Books a failure [`Self::fail_check`] checked, journaled at `position`: the hold leaves
-    /// `held` (the caller returns it to the account's `available`), and the fee coin's house pays
-    /// the network fee. Returns the money the failure moves and the hold.
+    /// Books a failure [`Self::fail_check`] checked, journaled at `position`. A failure from
+    /// `ambiguous` ends the ambiguous one. When its proof relates, the hold leaves `held` (the
+    /// caller returns it to the account's `available`), and the fee coin's house pays the
+    /// network fee: returns the money the failure moves and the hold. When it does not, nothing
+    /// moves, the withdrawal is `ambiguous`, and it returns `None` (plan 1zo).
     pub(crate) fn failed(
         &mut self,
         id: u64,
@@ -3639,8 +4502,12 @@ impl Ledgers {
         proof: &[ProofAttempt],
         network_fee: u128,
         position: Position,
-    ) -> Result<(Settles, u128), WriterError> {
+    ) -> Result<Option<(Settles, u128)>, WriterError> {
+        let relates = self.relates(self.withdrawal(id)?, proof);
         let w = self.withdrawal_mut(id)?;
+        for f in w.failures.iter_mut().filter(|f| f.ended.is_none()) {
+            f.ended = Some(position);
+        }
         w.failures.push(Failure {
             occurrence,
             proof: proof.to_vec(),
@@ -3648,6 +4515,10 @@ impl Ledgers {
             position,
             ended: None,
         });
+        if !relates {
+            w.state = State::Ambiguous;
+            return Ok(None);
+        }
         w.state = State::Failed;
         let held = w.held;
         let settles = Settles {
@@ -3656,13 +4527,22 @@ impl Ledgers {
         };
         self.hold_by(settles.account, settles.asset, held, false)?;
         self.settle(settles, 1)?;
-        Ok((settles, held))
+        Ok(Some((settles, held)))
     }
 
     /// Checks a `failure_reversed` call: a journaled reversal of the occurrence answers it;
     /// otherwise the withdrawal is `failed` and the failure it names is live. Changes nothing.
     pub(crate) fn unfail_check(&self, id: u64, occurrence: u64) -> Result<Outcomes, WriterError> {
         let w = self.withdrawal(id)?;
+        if w.state == State::Failed
+            && w.resolutions
+                .iter()
+                .any(|r| !r.paid && r.before == State::Ambiguous && r.ended.is_none())
+        {
+            return Err(WriterError::refused(
+                "a failure both operators made from an ambiguous one is not reversed by a custody report",
+            ));
+        }
         match w.failures.iter().find(|f| f.occurrence == occurrence) {
             Some(Failure {
                 ended: Some(at), ..
@@ -3737,7 +4617,7 @@ impl Ledgers {
                 .withdrawals
                 .iter()
                 .filter(|(_, w)| w.rail == rail)
-                .map(|(id, w)| view(*id, w, self.is_mainnet()))
+                .map(|(id, w)| view(*id, w, self.is_pilot_rules()))
                 .collect(),
         }
     }
@@ -3747,7 +4627,7 @@ impl Ledgers {
         self.withdrawals
             .iter()
             .filter(|(_, w)| w.rail == rail)
-            .map(|(id, w)| view(*id, w, self.is_mainnet()))
+            .map(|(id, w)| view(*id, w, self.is_pilot_rules()))
             .filter(|v| states.contains(&v.state))
             .collect()
     }
@@ -3759,7 +4639,7 @@ impl Ledgers {
             .iter()
             .rev()
             .filter(|(_, w)| w.account == account)
-            .map(|(id, w)| view(*id, w, self.is_mainnet()))
+            .map(|(id, w)| view(*id, w, self.is_pilot_rules()))
             .collect()
     }
 
@@ -3907,7 +4787,7 @@ impl Ledgers {
     ) -> Result<Option<Position>, WriterError> {
         self.rail(rail)?;
         self.require_enrolled(account)?;
-        if self.is_mainnet()
+        if self.is_pilot_rules()
             && (!fbx_journal::canonical_address(rail, address)
                 || self.inventory_conflict(rail, address))
         {
@@ -3977,7 +4857,7 @@ impl Ledgers {
         address: &str,
     ) -> Result<Option<Position>, WriterError> {
         self.rail(rail)?;
-        if self.is_mainnet() && self.inventory_conflict(rail, address) {
+        if self.is_pilot_rules() && self.inventory_conflict(rail, address) {
             return Err(WriterError::refused(
                 "house address conflicts with inventory",
             ));
@@ -4051,7 +4931,7 @@ impl Ledgers {
                         Kind::Suspense(SuspenseReason::UnknownOrigin, asset)
                     } else if self.over_net(asset, units(identity)) {
                         Kind::Suspense(SuspenseReason::OverLimit, asset)
-                    } else if self.is_mainnet()
+                    } else if self.is_pilot_rules()
                         && (self.flagged(rail_id, RailFlag::Paused)
                             || self.flagged(rail_id, RailFlag::Closing))
                     {
@@ -4090,7 +4970,7 @@ impl Ledgers {
                 "an identity whose network is not its rail's",
             ));
         }
-        if self.is_mainnet() {
+        if self.is_pilot_rules() {
             if let Some(origin) = origin {
                 check_origin(rail_id, origin)?;
             }
@@ -4149,7 +5029,7 @@ impl Ledgers {
         inventory_origin: Option<bool>,
         txid: &[u8; 32],
     ) -> Result<RecordedOrigin, WriterError> {
-        let (origin, inventory_origin) = if self.is_mainnet()
+        let (origin, inventory_origin) = if self.is_pilot_rules()
             && matches!(kind, Kind::Credited(..) | Kind::Suspense(..))
         {
             let origin = origin.ok_or_else(|| {
@@ -4159,7 +5039,7 @@ impl Ledgers {
         } else {
             (None, None)
         };
-        if self.is_mainnet()
+        if self.is_pilot_rules()
             && matches!(
                 kind,
                 Kind::Credited(..) | Kind::Suspense(..) | Kind::House(..)
@@ -4506,7 +5386,7 @@ impl Ledgers {
                 adjusted_since: false,
             },
         );
-        if self.is_mainnet() && difference != 0 {
+        if self.is_pilot_rules() && difference != 0 {
             let rails: Vec<String> = self
                 .terms
                 .rails()
@@ -4622,6 +5502,121 @@ mod tests {
             .iter()
             .map(|line| Record::parse_line(line["line"].as_str().expect("line")).expect("record"))
             .collect()
+    }
+
+    fn pilot_eth_record(kind: &str) -> Record {
+        let doc: serde_json::Value = serde_json::from_str(include_str!(
+            "../../fbx-journal/tests/record_lines_pilot_eth.json"
+        ))
+        .expect("fixture");
+        doc["journals"][0]["lines"]
+            .as_array()
+            .expect("lines")
+            .iter()
+            .map(|line| line["line"].as_str().expect("line"))
+            .find(|line| line.contains(&format!("\"kind\":\"{kind}\"")))
+            .map(|line| Record::parse_line(line).expect("a plan 1zr record parses"))
+            .expect("the vectors hold the kind")
+    }
+
+    #[tokio::test]
+    async fn pilot_kinds_are_refused_in_a_test_journal() {
+        let doc: serde_json::Value = serde_json::from_str(include_str!(
+            "../../fbx-journal/tests/record_lines_format2.json"
+        ))
+        .expect("fixture");
+        let launch = Record::parse_line(
+            doc["journals"][1]["lines"][0]["line"]
+                .as_str()
+                .expect("line"),
+        )
+        .expect("launch");
+        let Body::Launch {
+            custody: Some(terms),
+            ..
+        } = &launch.body
+        else {
+            panic!("a format-2 launch")
+        };
+        assert!(
+            !terms.is_mainnet(),
+            "the certification shape is a test journal"
+        );
+        for kind in [
+            "sweep_requested",
+            "top_up_requested",
+            "attempt_execution_failed",
+        ] {
+            let (mut chain, first) = fbx_journal::Chain::launch_format_2(
+                launch.position.generation(),
+                launch.time,
+                2,
+                terms.clone(),
+            )
+            .expect("chain");
+            let listed = chain
+                .append(launch.time, None, Body::BookListed)
+                .expect("listed");
+            let pilot = pilot_eth_record(kind);
+            let planted = chain
+                .append(launch.time, pilot.account, pilot.body.clone())
+                .expect("a plan 1zr record appends");
+            let refused = crate::replay::replay(&[first, listed, planted], &mut Free)
+                .await
+                .expect_err("a plan 1zr kind in a test journal");
+            assert!(
+                refused.to_string().contains("pilot records require"),
+                "{kind}: {refused}"
+            );
+        }
+    }
+
+    fn pilot_eth_journal(journal: usize) -> Vec<Record> {
+        let doc: serde_json::Value = serde_json::from_str(include_str!(
+            "../../fbx-journal/tests/record_lines_pilot_eth.json"
+        ))
+        .expect("fixture");
+        doc["journals"][journal]["lines"]
+            .as_array()
+            .expect("lines")
+            .iter()
+            .map(|line| Record::parse_line(line["line"].as_str().expect("line")).expect("record"))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn the_writer_refuses_plan_1zr_records_and_rehearsals_until_their_slices() {
+        let mainnet = pilot_eth_journal(0);
+        let first = mainnet
+            .iter()
+            .position(|r| {
+                let line = r.to_line().expect("line");
+                line.contains("\"gas\"") || line.contains("\"kind\":\"attempt_execution_failed\"")
+            })
+            .expect("a record of slice S4");
+        assert!(
+            mainnet[..first]
+                .iter()
+                .any(|r| r.to_line().expect("line").contains("\"index\"")),
+            "the records before it hold slice S2's indexed addresses"
+        );
+        crate::replay::replay(&mainnet[..first], &mut Free)
+            .await
+            .expect("the records before the first record of a later slice replay");
+        let refused = crate::replay::replay(&mainnet[..=first], &mut Free)
+            .await
+            .expect_err("a record of a later slice in a mainnet journal");
+        assert!(refused.to_string().contains(ZR_LATER), "{refused}");
+        let rehearsal = pilot_eth_journal(1);
+        let refused = crate::replay::replay(&rehearsal[..2], &mut Free)
+            .await
+            .expect_err("a rehearsal journal");
+        assert!(
+            refused
+                .to_string()
+                .contains("a rehearsal journal waits for plan 1zr's later slices"),
+            "{refused}"
+        );
     }
 
     #[test]
@@ -5213,6 +6208,7 @@ mod tests {
         ledgers.withdrawals.insert(
             id,
             Withdrawal {
+                operation: Operation::Withdrawal,
                 account: AccountId::new(0xa001),
                 client_id: id,
                 rail: rail.to_owned(),
@@ -5479,38 +6475,6 @@ mod tests {
         let bytes = value.to_be_bytes();
         let skip = bytes.iter().take_while(|byte| **byte == 0).count();
         rlp_string(&bytes[skip..])
-    }
-
-    fn ethereum_cancel(
-        nonce: u128,
-        to: [u8; 20],
-        gas: u128,
-        max_fee: u128,
-    ) -> (Vec<u8>, [u8; 32], u128) {
-        let items = [
-            uint(1),
-            uint(nonce),
-            uint(1_000_000_000),
-            uint(max_fee),
-            uint(gas),
-            rlp_string(&to),
-            uint(0),
-            rlp_string(&[]),
-            rlp_list(&[]),
-            uint(0),
-            uint(1),
-            uint(1),
-        ];
-        let mut tx = vec![2];
-        tx.extend_from_slice(&rlp_list(&items));
-        let parsed =
-            fbx_journal::ethereum_transaction(&tx).expect("a canonical type-2 transaction");
-        let mut txid = [0; 32];
-        for (byte, chunk) in txid.iter_mut().zip(parsed.txid.as_bytes().chunks_exact(2)) {
-            *byte = u8::from_str_radix(std::str::from_utf8(chunk).expect("hex"), 16)
-                .expect("hex digit");
-        }
-        (tx, txid, gas.checked_mul(max_fee).expect("network fee"))
     }
 
     #[tokio::test]
@@ -6441,7 +7405,7 @@ mod tests {
             fbx_journal::InputsOrNonce::Nonce(7),
         )
         .expect("send");
-        let house = "0x1996b6b0a9a4326aa783d0cbe950adcc87c5bd35";
+        let house = zr::HOUSE;
         let time = record_at(28).time;
         l.houses.insert(
             ("USDT/ethereum".to_owned(), house.to_owned()),
@@ -6465,31 +7429,35 @@ mod tests {
             .remove(&("USDT/ethereum".to_owned(), String::new()));
         l.prepare_check(1, 2, AttemptKind::Cancel)
             .expect("the safety cancel's state");
-        let mut to = [0_u8; 20];
-        for (byte, chunk) in to.iter_mut().zip(
-            house
-                .strip_prefix("0x")
-                .expect("0x")
-                .as_bytes()
-                .chunks_exact(2),
-        ) {
-            *byte = u8::from_str_radix(std::str::from_utf8(chunk).expect("hex"), 16)
-                .expect("hex digit");
-        }
-        let (tx, txid, network_fee) = ethereum_cancel(7, to, 21_000, 1_000_000_000);
-        let preparation = CustodyEvent::Pilot(Box::new(fbx_journal::PilotEvent::Prepared {
-            base: Box::new(CustodyEvent::WithdrawalPrepared {
-                id: 1,
-                attempt: 2,
-                kind: AttemptKind::Cancel,
-                change: None,
-                expiry: None,
-                network_fee,
-                tx,
-                txid,
-            }),
-            fence: 1,
-        }));
+        let signed = |key: &str| {
+            let (tx, txid) = zr::signed_tx(key, 1, 7, house, &[]);
+            let txid: [u8; 32] = zr::bytes_of(&format!("0x{txid}"))
+                .try_into()
+                .expect("a txid");
+            CustodyEvent::Pilot(Box::new(fbx_journal::PilotEvent::Prepared {
+                base: Box::new(CustodyEvent::WithdrawalPrepared {
+                    id: 1,
+                    attempt: 2,
+                    kind: AttemptKind::Cancel,
+                    change: None,
+                    expiry: None,
+                    network_fee: 2_400_000_000_000_000,
+                    tx: zr::bytes_of(&format!("0x{tx}")),
+                    txid,
+                }),
+                fence: 1,
+            }))
+        };
+        let stranger = l
+            .prepare_event_check(&signed(zr::SEAT_KEY), time)
+            .expect_err("a safety cancel signed by a key that is not the house's");
+        assert!(
+            stranger
+                .to_string()
+                .contains("an Ethereum preparation's signer is the operation's sender"),
+            "{stranger}"
+        );
+        let preparation = signed(zr::HOUSE_KEY);
         l.prepare_event_check(&preparation, time)
             .expect("a safety cancel with its signed terms and no active destination wallet");
         let mut send = preparation.clone();
@@ -6516,22 +7484,63 @@ mod tests {
     }
 
     #[test]
-    fn failure_proofs_name_every_live_send_and_bump_but_the_writer_cannot_check_the_spenders() {
-        let l = live_send_and_bump();
+    fn failure_proofs_name_every_live_send_and_bump_and_a_spender_the_writer_cannot_relate_is_ambiguous()
+     {
+        let mut l = live_send_and_bump();
         l.fail_check(1, &[], 0)
             .expect_err("a proof that omits both live attempts");
         l.fail_check(1, &proof(&[(1, [2; 32])]), 0)
             .expect_err("a proof that omits the bump");
-        l.fail_check(1, &proof(&[(1, [2; 32]), (2, [2; 32])]), 0)
-            .expect("a proof whose spenders the writer cannot relate to the attempts");
-        l.fail_check(1, &proof(&[(1, [3; 32]), (2, [4; 32])]), 24)
-            .expect("the sum of both prepared network fees");
+        let ambiguous = |l: &Ledgers, p: &[ProofAttempt], fee: u128, what: &str| {
+            let (_, releases) = l.fail_check(1, p, fee).expect(what);
+            assert!(!releases, "{what}: the hold stays");
+        };
+        ambiguous(
+            &l,
+            &proof(&[(1, [2; 32]), (2, [2; 32])]),
+            0,
+            "a proof whose spenders the writer cannot relate to the attempts",
+        );
+        ambiguous(
+            &l,
+            &proof(&[(1, [3; 32]), (2, [4; 32])]),
+            24,
+            "a proof naming the send and the bump as their own spenders: a payment",
+        );
         l.fail_check(1, &proof(&[(1, [3; 32]), (2, [4; 32])]), 11)
             .expect_err("a network fee below the sum");
-        l.fail_check(1, &proof(&[(1, [2; 32]), (2, [4; 32])]), 13)
-            .expect("only the bump's fee among the spenders");
+        ambiguous(
+            &l,
+            &proof(&[(1, [2; 32]), (2, [4; 32])]),
+            13,
+            "only the bump's fee among the spenders",
+        );
         l.fail_check(1, &proof(&[(1, [2; 32]), (2, [4; 32])]), 24)
             .expect_err("a network fee for an attempt whose transaction is not among the spenders");
+        authorize(
+            &mut l,
+            1,
+            3,
+            1,
+            "cancel",
+            fbx_journal::InputsOrNonce::Nonce(7),
+        )
+        .expect("a cancel at the nonce");
+        l.prepared(
+            &withdrawal_prepared(1, 3, AttemptKind::Cancel, [5; 32], 7),
+            Position::new(Generation::new(0), 34),
+        )
+        .expect("prepared cancel");
+        let (_, releases) = l
+            .fail_check(1, &proof(&[(1, [5; 32]), (2, [5; 32])]), 7)
+            .expect("both attempts dead by our own cancel at their nonce");
+        assert!(releases, "a proof that relates releases the hold");
+        ambiguous(
+            &l,
+            &proof(&[(1, [5; 32]), (2, [4; 32])]),
+            20,
+            "the bump named as its own spender beside the cancel",
+        );
     }
 
     #[test]
@@ -6917,8 +7926,15 @@ mod tests {
             .expect_err("closing survives resume");
         assert!(error.to_string().contains("closing"), "{error}");
         assert!(tx.records.is_empty(), "no record for a refused address");
-        book.address(&mut tx, account, "USDT/ethereum", USDT_ADDRESS)
-            .expect("resume cleared the pause and funding stop is off");
+        let unsigned = book
+            .address(&mut tx, account, "USDT/ethereum", USDT_ADDRESS)
+            .expect_err("a pilot-rules seat address is written only signed");
+        assert!(
+            unsigned
+                .to_string()
+                .contains("a pilot-rules deposit address carries both operators' signatures"),
+            "resume cleared the pause and funding stop is off, so only the missing signatures refuse: {unsigned}"
+        );
     }
 
     async fn replay_flag_journal() -> (fbx_journal::Chain, crate::book::Book) {
@@ -8095,4 +9111,7 @@ mod tests {
         let result = book.unfail(&mut tx, 1, 1);
         assert_not_a_refusal(result, "a failure reversal");
     }
+
+    mod sweeps;
+    mod zr;
 }

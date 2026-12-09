@@ -54,12 +54,21 @@
       ansible.builtin.apt:
         update_cache: true
         cache_valid_time: 86400
+        update_cache_retries: 1
+      register: apt_lists
+      until: apt_lists is succeeded
+      retries: 5
+      delay: 10
       changed_when: false
 
     - name: Packages
       ansible.builtin.apt:
         name: [chrony, gnupg, python3, e2fsprogs, util-linux, iproute2, unzip, age]
         state: present
+      register: apt_packages
+      until: apt_packages is succeeded
+      retries: 5
+      delay: 10
 
     - name: Services present
       ansible.builtin.service_facts:

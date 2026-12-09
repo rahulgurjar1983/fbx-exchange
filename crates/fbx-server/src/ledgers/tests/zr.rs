@@ -1,0 +1,633 @@
+//! Plan 1zr slice S2: seat and house address indices, both operators' signatures on a seat
+//! address, the chain id and token of the rail, nonces per sender, and the signer of every
+//! Ethereum preparation.
+
+use bitcoin::secp256k1::{Message, Secp256k1, SecretKey};
+use ed25519_dalek::Signer;
+use sha3::{Digest, Keccak256};
+
+use super::*;
+
+pub(super) const HOUSE_KEY: &str =
+    "ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
+pub(super) const SEAT_KEY: &str =
+    "59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d";
+pub(super) const HOUSE: &str = "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266";
+const TETHER: &str = "0xdac17f958d2ee523a2206206994597c13d831ec7";
+const WALLET: &str = "0x1234567890abcdef1234567890abcdef12345678";
+const SEPOLIA: u64 = 11_155_111;
+const SIGNED: &str = "a pilot-rules deposit address carries both operators' signatures";
+
+fn operator_secrets() -> Vec<[u8; 32]> {
+    let doc: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../fbx-journal/tests/record_lines_mainnet.json"
+    ))
+    .expect("fixture");
+    doc["operator_secrets"]
+        .as_array()
+        .expect("secrets")
+        .iter()
+        .map(|s| {
+            bytes_of(&format!("0x{}", s.as_str().expect("hex")))
+                .try_into()
+                .expect("32 bytes")
+        })
+        .collect()
+}
+
+fn after(i: usize) -> usize {
+    i.checked_add(1).expect("an index")
+}
+
+fn find(records: &[Record], kind: &str, also: &str) -> usize {
+    records
+        .iter()
+        .position(|r| {
+            let line = r.to_line().expect("line");
+            line.contains(&format!("\"kind\":\"{kind}\"")) && line.contains(also)
+        })
+        .unwrap_or_else(|| panic!("the vectors hold a {kind} with {also}"))
+}
+
+/// The mainnet vectors' first `prefix` records written again on a fresh chain, then `planted`
+/// appended at the last one's time, so the planted records' hashes follow the journal's own.
+fn mainnet_with(prefix: usize, planted: &[(Option<AccountId>, Body)]) -> Vec<Record> {
+    let records = pilot_records();
+    let launch = &records[0];
+    let Body::Launch {
+        custody: Some(terms),
+        ..
+    } = &launch.body
+    else {
+        panic!("launch")
+    };
+    let (mut chain, first) = fbx_journal::Chain::launch_format_2(
+        launch.position.generation(),
+        launch.time,
+        2,
+        terms.clone(),
+    )
+    .expect("chain");
+    let mut out = vec![first];
+    for r in &records[1..prefix] {
+        out.push(
+            chain
+                .append(r.time, r.account, r.body.clone())
+                .expect("a vector record appends"),
+        );
+    }
+    assert_eq!(out, records[..prefix], "the vectors append again unchanged");
+    let time = records[prefix.checked_sub(1).expect("a prefix")].time;
+    for (account, body) in planted {
+        out.push(
+            chain
+                .append(time, *account, body.clone())
+                .expect("a planted record appends"),
+        );
+    }
+    out
+}
+
+/// `record` with its body changed by `change` and, when it carries `operators`, signed again by
+/// the operator secrets `signers` picks (an index past the two is a stranger's key).
+fn changed(
+    record: &Record,
+    signers: &[usize],
+    change: impl FnOnce(&mut serde_json::Value),
+) -> (Option<AccountId>, Body) {
+    changed_for(record, record.account, signers, change)
+}
+
+/// [`changed`], the record naming `account`; a seat address is signed for that account.
+fn changed_for(
+    record: &Record,
+    account: Option<AccountId>,
+    signers: &[usize],
+    change: impl FnOnce(&mut serde_json::Value),
+) -> (Option<AccountId>, Body) {
+    let mut line: serde_json::Value =
+        serde_json::from_str(&record.to_line().expect("line")).expect("json");
+    line["account"] = account.map_or(serde_json::Value::Null, |a| {
+        format!("{:032x}", a.get()).into()
+    });
+    change(&mut line["body"]);
+    let mut parsed = Record::parse_line(&line.to_string()).expect("the changed record parses");
+    if line["body"].get("operators").is_some() {
+        let records = pilot_records();
+        let Body::Custody(event) = &parsed.body else {
+            panic!("custody")
+        };
+        let launch = records[0].hash().expect("launch hash");
+        let generation = records[0].position.generation();
+        let message = match parsed.account {
+            Some(account) if line["kind"] == "deposit_address" => {
+                event.seat_signed_message(launch, generation, account)
+            }
+            _ => event.mainnet_signed_message(launch, generation),
+        }
+        .expect("a signed kind");
+        let mut secrets = operator_secrets();
+        secrets.push([7; 32]);
+        let mut operators: Vec<serde_json::Value> = signers
+            .iter()
+            .map(|i| {
+                let key = ed25519_dalek::SigningKey::from_bytes(&secrets[*i]);
+                serde_json::json!({
+                    "operator": hex(key.verifying_key().as_bytes()),
+                    "signature": hex(&key.sign(&message).to_bytes()),
+                })
+            })
+            .collect();
+        operators.sort_by_key(|o| o["operator"].as_str().expect("key").to_owned());
+        line["body"]["operators"] = serde_json::Value::Array(operators);
+        parsed = Record::parse_line(&line.to_string()).expect("the signed record parses");
+    }
+    (parsed.account, parsed.body)
+}
+
+pub(super) fn bytes_of(address: &str) -> Vec<u8> {
+    address
+        .as_bytes()
+        .get(2..)
+        .expect("0x")
+        .chunks(2)
+        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).expect("ascii"), 16).expect("hex"))
+        .collect()
+}
+
+/// An EIP-1559 transaction at the vectors' fees (gas limit 60,000, max fee 40 gwei), signed by
+/// `key` with libsecp256k1, and its txid.
+pub(super) fn signed_tx(
+    key: &str,
+    chain: u64,
+    nonce: u64,
+    to: &str,
+    data: &[u8],
+) -> (String, String) {
+    let unsigned = vec![
+        uint(u128::from(chain)),
+        uint(u128::from(nonce)),
+        uint(2_000_000_000),
+        uint(40_000_000_000),
+        uint(60_000),
+        rlp_string(&bytes_of(to)),
+        uint(0),
+        rlp_string(data),
+        rlp_list(&[]),
+    ];
+    let mut signing = vec![2_u8];
+    signing.extend(rlp_list(&unsigned));
+    let digest: [u8; 32] = Keccak256::digest(&signing).into();
+    let secret = SecretKey::from_slice(&bytes_of(&format!("0x{key}"))).expect("a key");
+    let (id, compact) = Secp256k1::new()
+        .sign_ecdsa_recoverable(&Message::from_digest(digest), &secret)
+        .serialize_compact();
+    let strip = |b: &[u8]| {
+        b.iter()
+            .copied()
+            .skip_while(|x| *x == 0)
+            .collect::<Vec<u8>>()
+    };
+    let mut fields = unsigned;
+    fields.push(uint(u128::try_from(id.to_i32()).expect("0 or 1")));
+    fields.push(rlp_string(&strip(&compact[..32])));
+    fields.push(rlp_string(&strip(&compact[32..])));
+    let mut raw = vec![2_u8];
+    raw.extend(rlp_list(&fields));
+    let txid = hex(&Keccak256::digest(&raw));
+    (hex(&raw), txid)
+}
+
+fn transfer(destination: &str, amount: u128) -> Vec<u8> {
+    let mut data = vec![0xa9, 0x05, 0x9c, 0xbb];
+    data.extend([0_u8; 12]);
+    data.extend(bytes_of(destination));
+    data.extend([0_u8; 16]);
+    data.extend(amount.to_be_bytes());
+    data
+}
+
+async fn refused_with(records: &[Record], reason: &str) {
+    let refused = crate::replay::replay(records, &mut Free)
+        .await
+        .expect_err(reason);
+    assert!(refused.to_string().contains(reason), "{reason}: {refused}");
+}
+
+async fn taken(records: &[Record], what: &str) {
+    if let Err(e) = crate::replay::replay(records, &mut Free).await {
+        panic!("{what} is taken: {e}");
+    }
+}
+
+#[tokio::test]
+async fn a_seat_address_needs_both_operator_signatures() {
+    let records = pilot_records();
+    let seat = find(&records, "deposit_address", "USDT/ethereum");
+    taken(
+        &records[..=seat],
+        "the vectors' seat address, both operators signing",
+    )
+    .await;
+    let stranger = changed(&records[seat], &[0, 2], |_| {});
+    refused_with(&mainnet_with(seat, &[stranger]), SIGNED).await;
+    let enrolled = &records[find(&records, "pilot_account_enrolled", "retail-1")];
+    let used = changed(&records[seat], &[0, 1], |body| {
+        body["nonce"] =
+            serde_json::from_str::<serde_json::Value>(&enrolled.to_line().expect("line"))
+                .expect("json")["body"]["nonce"]
+                .clone();
+    });
+    refused_with(&mainnet_with(seat, &[used]), SIGNED).await;
+    let unsigned = changed(&records[seat], &[], |body| {
+        let object = body.as_object_mut().expect("body");
+        for name in ["index", "nonce", "operators"] {
+            object.remove(name);
+        }
+    });
+    refused_with(&mainnet_with(seat, &[unsigned]), SIGNED).await;
+    let (_, signed_for_a) = changed(&records[seat], &[0, 1], |_| {});
+    refused_with(
+        &mainnet_with(seat, &[(Some(AccountId::new(0xa002)), signed_for_a)]),
+        SIGNED,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn ethereum_deposit_addresses_take_the_next_index() {
+    let records = pilot_records();
+    let seat = find(&records, "deposit_address", "USDT/ethereum");
+    let btc = find(&records, "deposit_address", "BTC/bitcoin");
+    let next = "an Ethereum deposit address takes the network's next index from 1";
+    for index in [0, 2] {
+        let planted = changed(&records[seat], &[0, 1], |body| body["index"] = index.into());
+        refused_with(&mainnet_with(seat, &[planted]), next).await;
+    }
+    let indexed = changed(&records[btc], &[0, 1], |body| body["index"] = 0.into());
+    refused_with(&mainnet_with(btc, &[indexed]), next).await;
+    let second = |index: u64| {
+        changed_for(
+            &records[seat],
+            Some(AccountId::new(0xa002)),
+            &[0, 1],
+            |body| {
+                body["address"] = "0x00000000000000000000000000000000000b0b02".into();
+                body["index"] = index.into();
+                body["nonce"] = "0000000000000000000000000000b0b2".into();
+            },
+        )
+    };
+    let (_, body) = second(2);
+    let seat_b = (Some(AccountId::new(0xa002)), body);
+    taken(
+        &mainnet_with(after(seat), std::slice::from_ref(&seat_b)),
+        "a second seat at index 2",
+    )
+    .await;
+    for index in [1, 3] {
+        let (_, body) = second(index);
+        refused_with(
+            &mainnet_with(after(seat), &[(Some(AccountId::new(0xa002)), body)]),
+            next,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn a_house_operation_waits_for_both_house_records() {
+    let records = pilot_records();
+    let sweep = pilot_eth_record("sweep_requested");
+    let planted = [(sweep.account, sweep.body.clone())];
+    let eth = find(&records, "house_address", "ETH/ethereum");
+    refused_with(
+        &mainnet_with(eth, &planted),
+        "a house operation waits for both house records",
+    )
+    .await;
+    let after = mainnet_with(after(eth), &planted);
+    let refused = crate::replay::replay(&after, &mut Free)
+        .await
+        .expect_err("a sweep of an address no account holds");
+    assert!(
+        refused
+            .to_string()
+            .contains("a sweep's source is a bound deposit address on its rail")
+            && !refused.to_string().contains("both house records"),
+        "{refused}"
+    );
+}
+
+fn preparation_with(record: &Record, tx: &(String, String)) -> (Option<AccountId>, Body) {
+    changed(record, &[], |body| {
+        body["tx"] = tx.0.clone().into();
+        body["txid"] = tx.1.clone().into();
+    })
+}
+
+#[tokio::test]
+async fn a_mainnet_transaction_with_a_test_chain_id_is_refused() {
+    let records = pilot_records();
+    let prepared = find(&records, "withdrawal_prepared", "\"fence\":3");
+    taken(
+        &records[..=prepared],
+        "the vectors' USDT preparation on chain 1",
+    )
+    .await;
+    let sepolia = signed_tx(HOUSE_KEY, SEPOLIA, 0, TETHER, &usdt_call(&records));
+    refused_with(
+        &mainnet_with(prepared, &[preparation_with(&records[prepared], &sepolia)]),
+        "the chain id is the rail network's",
+    )
+    .await;
+}
+
+fn usdt_call(records: &[Record]) -> Vec<u8> {
+    let prepared = &records[find(records, "withdrawal_prepared", "\"fence\":3")];
+    let line: serde_json::Value =
+        serde_json::from_str(&prepared.to_line().expect("line")).expect("json");
+    let parsed = fbx_journal::ethereum_transaction(&bytes_of(&format!(
+        "0x{}",
+        line["body"]["tx"].as_str().expect("tx")
+    )))
+    .expect("the vectors' USDT transaction");
+    parsed.data
+}
+
+#[tokio::test]
+async fn a_preparation_signed_by_the_wrong_key_is_refused() {
+    let records = pilot_records();
+    let prepared = find(&records, "withdrawal_prepared", "\"fence\":3");
+    let call = usdt_call(&records);
+    let seat_signed = signed_tx(SEAT_KEY, 1, 0, TETHER, &call);
+    let signer = "an Ethereum preparation's signer is the operation's sender";
+    refused_with(
+        &mainnet_with(
+            prepared,
+            &[preparation_with(&records[prepared], &seat_signed)],
+        ),
+        signer,
+    )
+    .await;
+    let sent = prepared
+        .checked_add(
+            records[prepared..]
+                .iter()
+                .position(|r| matches!(&r.body, Body::Custody(CustodyEvent::WithdrawalSent { .. })))
+                .expect("the USDT preparation is sent"),
+        )
+        .expect("an index");
+    let authorized = changed(
+        &records[prepared.checked_sub(1).expect("its authorization")],
+        &[],
+        |body| {
+            body["attempt"] = 2.into();
+            body["kind"] = "cancel".into();
+            body["amount"] = "0".into();
+            body["destination"] = HOUSE.into();
+        },
+    );
+    let cancel = |key: &str| {
+        let tx = signed_tx(key, 1, 0, HOUSE, &[]);
+        changed(&records[prepared], &[], |body| {
+            body["attempt"] = 2.into();
+            body["kind"] = "cancel".into();
+            body["tx"] = tx.0.clone().into();
+            body["txid"] = tx.1.clone().into();
+        })
+    };
+    taken(
+        &mainnet_with(after(sent), &[authorized.clone(), cancel(HOUSE_KEY)]),
+        "a cancel the house signs",
+    )
+    .await;
+    refused_with(
+        &mainnet_with(after(sent), &[authorized, cancel(SEAT_KEY)]),
+        signer,
+    )
+    .await;
+}
+
+/// Ledgers started from the rehearsal vectors' terms, holding a requested USDT withdrawal on
+/// Sepolia to an active owner wallet, the house address of anvil's account 0, and its send
+/// authorized at nonce 0.
+fn rehearsal_withdrawal() -> Ledgers {
+    let launch = &pilot_eth_journal(1)[0];
+    let Body::Launch {
+        custody: Some(terms),
+        ..
+    } = &launch.body
+    else {
+        panic!("launch")
+    };
+    assert!(terms.is_rehearsal(), "the rehearsal vectors' terms");
+    let mut l =
+        Ledgers::start(terms.clone(), &Engine::new(EngineConfig::spec1())).expect("ledgers");
+    l.set_pilot_launch_hash(launch.hash().expect("hash"));
+    let rail = "USDT/ethereum-sepolia";
+    insert_withdrawal(&mut l, 1, rail, Asset::Usdt, AttemptKind::Send, &[]);
+    let w = l.withdrawals.get_mut(&1).expect("withdrawal");
+    w.state = State::Requested;
+    w.attempts.clear();
+    w.to = WALLET.to_owned();
+    w.amount = 1_000_000;
+    w.authorized.insert(
+        1,
+        Authorization {
+            kind: "send".to_owned(),
+            destination: WALLET.to_owned(),
+            amount: "1000000".to_owned(),
+            input: fbx_journal::InputsOrNonce::Nonce(0),
+            fence: 1,
+            position: Position::new(Generation::new(0), 1),
+        },
+    );
+    let time = record_at(28).time;
+    l.key_state.wallets.insert(
+        (rail.to_owned(), WALLET.to_owned()),
+        InventoryWallet {
+            state: WalletStatus::Active,
+            added: time,
+            active_at: time,
+            recovery: None,
+            events: Vec::new(),
+        },
+    );
+    l.houses.insert(
+        (rail.to_owned(), HOUSE.to_owned()),
+        Position::new(Generation::new(0), 0),
+    );
+    l
+}
+
+fn rehearsal_preparation(tx: &(String, String)) -> CustodyEvent {
+    let records = pilot_records();
+    let (_, body) = changed(
+        &records[find(&records, "withdrawal_prepared", "\"fence\":3")],
+        &[],
+        |body| {
+            body["id"] = 1.into();
+            body["fence"] = 1.into();
+            body["tx"] = tx.0.clone().into();
+            body["txid"] = tx.1.clone().into();
+        },
+    );
+    let Body::Custody(event) = body else {
+        panic!("custody")
+    };
+    event
+}
+
+#[test]
+fn rehearsal_transactions_use_the_rail_token() {
+    let l = rehearsal_withdrawal();
+    let token = l
+        .rail("USDT/ethereum-sepolia")
+        .expect("rail")
+        .token
+        .clone()
+        .expect("a token");
+    assert_ne!(
+        token, TETHER,
+        "the rehearsal vectors' token is not Tether's"
+    );
+    let time = record_at(28).time;
+    let call = transfer(WALLET, 1_000_000);
+    l.prepare_event_check(
+        &rehearsal_preparation(&signed_tx(HOUSE_KEY, SEPOLIA, 0, &token, &call)),
+        time,
+    )
+    .expect("a transfer of the rail's token on Sepolia, signed by the house");
+    let tether = l
+        .prepare_event_check(
+            &rehearsal_preparation(&signed_tx(HOUSE_KEY, SEPOLIA, 0, TETHER, &call)),
+            time,
+        )
+        .expect_err("Tether's contract on a rehearsal rail");
+    assert!(
+        tether.to_string().contains("the token is the rail's"),
+        "{tether}"
+    );
+    let mainnet = l
+        .prepare_event_check(
+            &rehearsal_preparation(&signed_tx(HOUSE_KEY, 1, 0, &token, &call)),
+            time,
+        )
+        .expect_err("chain id 1 in a rehearsal journal");
+    assert!(
+        mainnet
+            .to_string()
+            .contains("the chain id is the rail network's"),
+        "{mainnet}"
+    );
+}
+
+/// A withdrawal `id` on `rail`, requested, whose rail's house address is `house`.
+fn sender_withdrawal(l: &mut Ledgers, id: u64, rail: &str, house: &str) {
+    let asset = rail_asset(rail).expect("asset");
+    insert_withdrawal(l, id, rail, asset, AttemptKind::Send, &[]);
+    let w = l.withdrawals.get_mut(&id).expect("withdrawal");
+    w.state = State::Requested;
+    w.attempts.clear();
+    let time = record_at(28).time;
+    l.key_state.wallets.insert(
+        (rail.to_owned(), String::new()),
+        InventoryWallet {
+            state: WalletStatus::Active,
+            added: time,
+            active_at: time,
+            recovery: None,
+            events: Vec::new(),
+        },
+    );
+    l.houses.insert(
+        (rail.to_owned(), house.to_owned()),
+        Position::new(Generation::new(0), id),
+    );
+}
+
+#[test]
+fn nonces_are_reserved_per_sender_not_per_network() {
+    let send = |l: &mut Ledgers, id: u64, nonce: u64| {
+        authorize(
+            l,
+            id,
+            1,
+            1,
+            "send",
+            fbx_journal::InputsOrNonce::Nonce(nonce),
+        )
+    };
+    let mut l = pilot_ledgers();
+    sender_withdrawal(&mut l, 1, "USDT/ethereum", "house-a");
+    sender_withdrawal(&mut l, 2, "ETH/ethereum", "house-b");
+    sender_withdrawal(&mut l, 3, "USDT/ethereum-sepolia", "house-a");
+    send(&mut l, 1, 7).expect("the first send at nonce 7");
+    send(&mut l, 2, 7).expect("another sender's send on the same network at nonce 7");
+    send(&mut l, 3, 7).expect("the same address's send on another network at nonce 7");
+    sender_withdrawal(&mut l, 4, "USDT/ethereum", "house-a");
+    let held = send(&mut l, 4, 7).expect_err("the same sender's nonce on the same network");
+    assert!(
+        held.to_string().contains("a nonce is reserved per sender"),
+        "{held}"
+    );
+    let w = l.withdrawals.get_mut(&1).expect("withdrawal 1");
+    w.state = State::Completed;
+    w.completions.push(Outcome {
+        attempt: 1,
+        occurrence: 1,
+        txid: [7; 32],
+        block: fbx_journal::Block {
+            hash: [7; 32],
+            height: 7,
+        },
+        network_fee: 1,
+        position: Position::new(Generation::new(0), 9),
+        ended: None,
+    });
+    for nonce in [6, 7] {
+        let consumed = send(&mut l, 4, nonce).expect_err("a send at or below a consumed nonce");
+        assert!(
+            consumed
+                .to_string()
+                .contains("a send's nonce is above the sender's consumed nonces"),
+            "{consumed}"
+        );
+    }
+    send(&mut l, 4, 8).expect("a send above the sender's consumed nonce");
+}
+
+#[tokio::test]
+async fn the_restore_history_refuses_a_seat_address_replay_refuses() {
+    let records = pilot_records();
+    let seat = find(&records, "deposit_address", "USDT/ethereum");
+    let mut history = pilot_ledgers();
+    for r in &records[..=seat] {
+        if let Body::Custody(event) = &r.body {
+            history
+                .book_history(r, event)
+                .unwrap_or_else(|e| panic!("the vectors' record at {}: {e}", r.position));
+        }
+    }
+    let planted = mainnet_with(
+        after(seat),
+        &[changed(&records[seat], &[0, 1], |body| {
+            body["address"] = "0x00000000000000000000000000000000000a0a02".into();
+            body["index"] = 2.into();
+            body["nonce"] = "0000000000000000000000000000a0a2".into();
+        })],
+    );
+    let second = planted.last().expect("the planted record");
+    let Body::Custody(event) = &second.body else {
+        panic!("custody")
+    };
+    let refused = history
+        .book_history(second, event)
+        .expect_err("a second Ethereum address for one seat");
+    assert!(
+        refused.contains("a second address for (account, rail)"),
+        "{refused}"
+    );
+    refused_with(&planted, "a second address for (account, rail)").await;
+}

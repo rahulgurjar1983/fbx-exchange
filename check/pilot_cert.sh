@@ -452,6 +452,9 @@ for evidence in '{"launch": ["1d2c", "x"]}' '{"launch": []}' 'not json'; do
 done
 echo "PASS W10 play.sh custody: play.sh <commit> custody sha256:<digest> [--check] runs custody.yml alone with the module's instance, the image by digest under the module's ECR repository and the one launch hash of deploy/pilot-cert/evidence/cert-artifacts.json and the restore evidence's two hashes; a malformed digest or another argument is its usage (exit 2) before any call; an inventory without exactly one well-formed launch hash is refused before any session"
 
+python3 -I "$root/check/pilot_cert_apt_selftest.py"
+python3 -I "$root/check/pilot_cert_play_message_selftest.py"
+python3 -I "$root/check/pilot_cert_apt_retries_selftest.py"
 python3 -I "$root/check/pilot_cert_play.py"
 python3 -I "$root/check/pilot_cert_rollout_selftest.py"
 python3 -I "$root/check/pilot_custody_compose.py"

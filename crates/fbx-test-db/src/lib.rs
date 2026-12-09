@@ -167,3 +167,163 @@ pub async fn hold_lease_clock(admin_url: &str) {
     drop(client);
     let _ = driven.await;
 }
+
+/// The journal rows every session of the database `admin_url` reaches has read so far (plan 1zm).
+///
+/// The count is the rows its sequential scans of `public.journal` returned (`seq_tup_read`) plus
+/// the entries its scans of the journal's indexes returned (`idx_tup_read`), from Postgres's
+/// cumulative statistics.
+///
+/// A session's counters reach the statistics when it ends, before it leaves
+/// `pg_stat_activity`, so this first ends every other client session of the database and waits
+/// for each to exit (`pg_terminate_backend` with a timeout), then checks none is left. Call it
+/// before and after the path under test and take the difference.
+///
+/// # Panics
+///
+/// Panics if a statement fails or a session is still there after the wait.
+pub async fn journal_rows_read(admin_url: &str) -> i64 {
+    let (client, connection) = tokio_postgres::connect(admin_url, tokio_postgres::NoTls)
+        .await
+        .expect("the database owner connects");
+    let driven = tokio::spawn(connection);
+    let others = "FROM pg_catalog.pg_stat_activity WHERE datname = pg_catalog.current_database() \
+                  AND backend_type = 'client backend' AND pid <> pg_catalog.pg_backend_pid()";
+    client
+        .query(
+            &format!("SELECT pg_catalog.pg_terminate_backend(pid, 60000) {others}"),
+            &[],
+        )
+        .await
+        .expect("the other sessions are ended");
+    let left: i64 = client
+        .query_one(&format!("SELECT count(*) {others}"), &[])
+        .await
+        .expect("the sessions are counted")
+        .get(0);
+    assert_eq!(left, 0, "every other session of the database has exited");
+    let read: i64 = client
+        .query_one(
+            "SELECT (coalesce((SELECT seq_tup_read FROM pg_catalog.pg_stat_user_tables \
+                               WHERE relid = 'public.journal'::regclass), 0) \
+                   + coalesce((SELECT sum(idx_tup_read) FROM pg_catalog.pg_stat_user_indexes \
+                               WHERE relid = 'public.journal'::regclass), 0))::bigint",
+            &[],
+        )
+        .await
+        .expect("the journal's read counters")
+        .get(0);
+    drop(client);
+    let _ = driven.await;
+    read
+}
+
+/// A proxy between a client and the test server that counts the rows the server returns in each
+/// transaction (plan 1zm slice 2).
+///
+/// It reads the server's side of the protocol: each `DataRow` (`D`) message is a row, and a
+/// `ReadyForQuery` (`Z`) message whose status is idle (`I`) ends the transaction, whether it was
+/// one statement or an explicit block. A transaction is counted before its last bytes reach the
+/// client, so the counts are complete once the client has its answers. Each connection through
+/// it is counted on its own.
+#[derive(Debug, Clone)]
+pub struct RowCounter {
+    url: String,
+    ended: std::sync::Arc<std::sync::Mutex<Vec<u64>>>,
+}
+
+impl RowCounter {
+    /// Starts a proxy to the server `url` names and answers the same URL through the proxy.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `url` names no `@host:port/`, or the proxy cannot listen.
+    pub async fn start(url: &str) -> Self {
+        let (head, rest) = url.rsplit_once('@').expect("a URL with credentials");
+        let (server, path) = rest.split_once('/').expect("a URL with a database");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("the proxy listens");
+        let port = listener.local_addr().expect("an address").port();
+        let ended = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let server = server.to_owned();
+        let counts = std::sync::Arc::clone(&ended);
+        tokio::spawn(async move {
+            while let Ok((client, _)) = listener.accept().await {
+                let upstream = tokio::net::TcpStream::connect(&server)
+                    .await
+                    .expect("the proxy reaches the server");
+                tokio::spawn(relay(client, upstream, std::sync::Arc::clone(&counts)));
+            }
+        });
+        Self {
+            url: format!("{head}@127.0.0.1:{port}/{path}"),
+            ended,
+        }
+    }
+
+    /// The server's URL through the proxy.
+    #[must_use]
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    /// The rows each ended transaction returned, in the order they ended, and forgets them.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a relay panicked while holding the counts.
+    #[must_use]
+    pub fn take(&self) -> Vec<u64> {
+        std::mem::take(&mut *self.ended.lock().expect("the counts"))
+    }
+}
+
+async fn relay(
+    client: tokio::net::TcpStream,
+    upstream: tokio::net::TcpStream,
+    ended: std::sync::Arc<std::sync::Mutex<Vec<u64>>>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (mut client_read, mut client_write) = client.into_split();
+    let (mut server_read, mut server_write) = upstream.into_split();
+    let to_server = tokio::spawn(async move {
+        let _ = tokio::io::copy(&mut client_read, &mut server_write).await;
+        let _ = server_write.shutdown().await;
+    });
+    let mut pending: Vec<u8> = Vec::new();
+    let mut rows = 0_u64;
+    let mut buffer = vec![0_u8; 64 * 1024];
+    loop {
+        let n = match server_read.read(&mut buffer).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        let Some(read) = buffer.get(..n) else { break };
+        pending.extend_from_slice(read);
+        let mut at = 0;
+        while let Some(header) = pending.get(at..at + 5) {
+            let kind = header[0];
+            let length = u32::from_be_bytes([header[1], header[2], header[3], header[4]]);
+            let end = at + 1 + usize::try_from(length).expect("a message length");
+            let Some(message) = pending.get(at..end) else {
+                break;
+            };
+            match kind {
+                b'D' => rows += 1,
+                b'Z' if message.get(5) == Some(&b'I') => {
+                    ended.lock().expect("the counts").push(rows);
+                    rows = 0;
+                }
+                _ => {}
+            }
+            at = end;
+        }
+        pending.drain(..at);
+        if client_write.write_all(read).await.is_err() {
+            break;
+        }
+    }
+    let _ = client_write.shutdown().await;
+    to_server.abort();
+}

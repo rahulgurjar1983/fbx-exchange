@@ -75,6 +75,14 @@ workspace "fbx-exchange" "A frequent batch auction exchange: matching, API, reco
                     }
                 }
             }
+            tool = container "Operator tool" "The fbx-operator command line on an operator's own device: builds a signed pilot record, shows it in plain words, signs it through ssh-agent and submits it; it holds no server setting and never reads a private key" "Rust" {
+                opcli = component "fbx-operator" "Drafts each operator-signed pilot record, checks it against the operator's pinned journal, signs it through ssh-agent and posts it to the operator listener" "Rust" {
+                    properties {
+                        "crate" "fbx-operator"
+                        "patterns" "Keys stay with their holder: signatures come from the operator's ssh-agent, so the tool never sees a private key; Pin before sign: a record for another journal, generation or network is refused before anything is signed; Stop is easier than start: either key alone pauses a rail, resuming needs both"
+                    }
+                }
+            }
             setup = container "Shard setup" "One-shot jobs: the databases and key-store role, the journal, writer role and bucket, the exchange's bucket user, and in the local stack the Kratos role and database" "Rust, psql, mc" {
                 properties {
                     "compose" "databases, install, storage, kratos-database"
@@ -107,9 +115,9 @@ workspace "fbx-exchange" "A frequent batch auction exchange: matching, API, reco
                     "compose" "chrony"
                 }
             }
-            ci = container "CI" "Format, lints, tests against real PostgreSQL and MinIO, spec checks, and the Docker smoke and a seeded journal fuzz smoke on each push; the daily dependency audit and journal fuzzing on the DL380 runner, one issue per advisory or crash" "GitHub Actions" {
+            ci = container "CI" "On a pull request only the jobs its change class needs (format, lints, tests against real PostgreSQL and MinIO, spec checks, the browser suite, the Docker smoke, the offline deployment suites, a seeded journal fuzz smoke); a quick job on each push to main; everything nightly, including the pilot release upgraded to the candidate on its own volumes; the daily dependency audit and journal fuzzing on the DL380 runner, one issue per advisory or crash" "GitHub Actions" {
                 properties {
-                    "ci" "changes, check, deploy-offline, fuzz-smoke, docker-smoke, ci-gate, daily-audit, daily-audit-file, fuzz-journal, fuzz-journal-file"
+                    "ci" "changes, docs, quick, check, selftests, docker-smoke, page-main, page-funds, deploy-records, deploy-node, deploy-cert, fuzz-smoke, upgrade-rehearsal, ci-gate, daily-audit, daily-audit-file, fuzz-journal, fuzz-journal-file"
                 }
                 testdb = component "fbx-test-db" "The tests' databases, each dropped when its test ends, so the test server's data fits in memory" "Rust" {
                     properties {
@@ -148,6 +156,9 @@ workspace "fbx-exchange" "A frequent batch auction exchange: matching, API, reco
         identity -> mail "Sends verification codes, never links" "SMTP"
         operator -> setup "Runs once per shard" "Docker Compose"
         operator -> server "Watches health, the clock and the logs" "logs, /v1/markets"
+        operator -> opcli "Reads, signs and submits signed pilot records" "command line, ssh-agent"
+        opcli -> api "Submits signed pilot records and reads the journal's identity" "HTTPS, mutual TLS, operator listener"
+        opcli -> journal "Builds each record's signed message and checks its signatures" "Rust"
         auditor -> bucket "Reads the archived records and checks the chain" "S3"
         builder -> common "Copies check/repodocs.py from" "git"
         builder -> github "Pushes branches and opens draft pull requests" "git, gh"
@@ -169,6 +180,10 @@ workspace "fbx-exchange" "A frequent batch auction exchange: matching, API, reco
             autolayout lr
         }
         component server "server" "Inside the exchange server: the crates and the order a request takes" {
+            include *
+            autolayout lr
+        }
+        component tool "tool" "Inside the operator tool: how a signed pilot record is built, signed and submitted" {
             include *
             autolayout lr
         }

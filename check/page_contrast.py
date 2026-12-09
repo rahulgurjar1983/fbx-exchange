@@ -23,6 +23,7 @@ FILLED = [("on-accent", "accent", "primary button"), ("on-accent", "accent-hover
           ("on-danger", "danger", "danger button (Revoke), Rejected badge"),
           ("on-danger", "danger-hover", "danger button, hover"), ("on-success", "success", "Accepted / Filled badge"),
           ("warning-text", "warning-bg", "TEST MONEY band, warning banner"),
+          ("real-text", "real-bg", "REAL MONEY band"),
           ("disabled-text", "disabled-bg", "disabled control label"), ("placeholder", "field-bg", "placeholder"),
           ("text", "field-bg", "typed value"), ("qr-dark", "qr-light", "QR on its plate")]
 FILLS = {"accent": "on-accent", "accent-hover": "on-accent", "buy": "on-buy", "buy-hover": "on-buy",

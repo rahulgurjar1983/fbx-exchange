@@ -1,0 +1,40 @@
+# FbatchEx
+
+> FbatchEx is a test-money pilot exchange for BTC/USDT with frequent batch auctions: orders are collected, and every few moments one price clears the whole batch. All balances are test money. This is not real money.
+
+A program or an AI agent can read the market and trade through a signed JSON API under `/v1`. The OpenAPI file below is the source of truth for routes, fields and refusal codes, and a check compares it with the exchange's code on every change.
+
+### Get an API key
+
+Open the web page and sign up with an email, a password and the code we email you. Sign in, then set up the second factor with an authenticator app. Open the Account view, find API keys, choose a scope (`read` or `trade`) and press Create key. The key id and its secret are shown once: store the secret at once. Keys are made on the page only, not through the API. If sign-up says it is by invitation, reply to your invitation email.
+
+### Sign a request
+
+Send five headers on each call that needs a key: `FBX-Key` (the key id), `FBX-Generation` (the `generation` from `GET /v1/markets`), `FBX-Timestamp` (Unix milliseconds), `FBX-Nonce` (a number above your key's last one; the time in microseconds works) and `FBX-Signature`. The signature is the lowercase hex HMAC-SHA256, keyed with the 32 bytes your 64-hex secret decodes to, over these six fields joined by a line feed: generation, timestamp, nonce, method in upper case, the target exactly as sent (path and query), and the hex SHA-256 of the body (of nothing, for no body). The docs page has a worked example with a signer in Python.
+
+### Five things to know to trade correctly
+
+1. Batch timing: a batch seals every `seal_interval_ms` (from `GET /v1/markets`). Everything accepted before the seal clears together at one price, so being first inside a batch earns nothing. A reply of `accepted` means the order is on the book, not that it traded. Read the result from `GET /v1/orders/open` and `GET /v1/history` (a `fill` entry).
+2. Price band: an order is refused (`collar`) if its price is too far from the `reference` price. `GET /v1/markets` gives `collar_percent` and the `accepted` band (`buy_max` for buys, `sell_min` for sells) as decimal USDT strings. With no reference price every order is refused (`no_reference`).
+3. Limit orders only: every order has a `price` in ticks (one tick is 0.01 USDT, so 100000.00 USDT is 10000000) and a size `lots` (one lot is 0.0001 BTC). There are no market orders. Treat your limit as the worst price you accept: when resting orders fill, one side can trade at the limit of the other.
+4. Time in force: `gtc` rests, batch after batch, until it fills or you cancel it; `ioc` takes part in the next batch only and any unfilled part is then cancelled.
+5. Fee rule: `taker_fee_micros` (micro-USDT) is charged once to an order that arrives in a batch and fills in that same batch. A resting order that fills in a later batch pays no fee. A buy reserves the fee with its funds; a sell's fee comes out of its proceeds.
+
+Also: send each order with your own `client_id`; if an answer is lost, send the same order again with the same `client_id` and it is never placed twice. A 503 with `outcome: not_applied` is safe to send again; with `unknown`, read your open orders and history first.
+
+### Feedback
+
+Use Send feedback in the page's Account view, or `POST /v1/feedback`, to say what worked, what did not, and any request or answer that surprised you. Feedback is deleted 90 days after you send it. Your account email is kept with your account.
+
+### Not available
+
+Deposits and withdrawals are not available to pilot testers, and nothing here is real money. There are no market orders and no streaming feed: poll the routes. Keys cannot be made through the API.
+
+## API
+
+- [OpenAPI 3.1 description](/openapi.json): every public route with its fields, its signing and scope, the batch rules, and every refusal `code` with its status and plain meaning
+- [Documentation](/docs/): the same facts for people, with one worked example: get the market, place a limit buy, read the outcome, cancel
+
+## Optional
+
+- [Agent summary](/llms.txt): this file

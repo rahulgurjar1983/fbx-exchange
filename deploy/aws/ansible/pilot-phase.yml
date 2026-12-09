@@ -59,6 +59,7 @@
       FBX_UID={{ fbx_user.uid }}
       FBX_GID={{ fbx_user.group }}
       FBX_SEAL_INTERVAL_MS={{ seal_interval_ms | default(500) }}
+      FBX_OPEN_REGISTRATION={{ 'true' if (invites_enforced | default(true)) in [false, 'false'] else 'false' }}
       FBX_EXCHANGE_IMAGE={{ images['fbx-exchange'] }}
       FBX_MINIO_IMAGE={{ images['fbx-minio'] }}
       FBX_CHRONY_IMAGE={{ images['fbx-chrony'] }}
@@ -205,9 +206,3 @@
     cmd: /opt/fbx/deploy/pilot-invites-replace.sh /opt/fbx/invites
   register: invites_replaced
   changed_when: "'replaced' in invites_replaced.stdout"
-
-- name: The open-registration overlay for break 5.1
-  ansible.builtin.copy:
-    src: "{{ aws }}/compose.pilot-open-registration.yaml"
-    dest: /opt/fbx/deploy/compose.pilot-open-registration.yaml
-    mode: "0644"

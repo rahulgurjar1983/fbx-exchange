@@ -31,6 +31,11 @@ pub enum Journal {
     Mainnet,
     /// Both, because the call's mainnet rule differs.
     Both,
+    /// A mainnet record whose state the matrix's journal never reaches.
+    ///
+    /// A recovery's suspended wallet, or an uncertain or ambiguous attempt: the operator tests
+    /// of plans 1zq and 1zo journal it.
+    Elsewhere,
 }
 
 /// What a second identical call does (spec 1o section 3's table).
@@ -68,7 +73,7 @@ pub type Call = (
 
 /// The one list of internal calls the acceptance matrix runs (spec 1o Done when 15, 17, 20 and
 /// 22), in the order its journaled calls run.
-pub const CALLS: [Call; 34] = [
+pub const CALLS: [Call; 44] = [
     (
         Listener::Custody,
         "POST",
@@ -323,6 +328,86 @@ pub const CALLS: [Call; 34] = [
         "/operator/v1/limits_change",
         Lease::Free,
         Some(("limits_changed", Journal::Test)),
+        Repeat::Refused,
+    ),
+    (
+        Listener::Operator,
+        "GET",
+        "/operator/v1/identity",
+        Lease::Free,
+        None,
+        Repeat::Read,
+    ),
+    (
+        Listener::Operator,
+        "POST",
+        "/operator/v1/pilot/pilot_account_enrolled",
+        Lease::Free,
+        Some(("pilot_account_enrolled", Journal::Mainnet)),
+        Repeat::Refused,
+    ),
+    (
+        Listener::Operator,
+        "POST",
+        "/operator/v1/pilot/owner_wallet_added",
+        Lease::Free,
+        Some(("owner_wallet_added", Journal::Mainnet)),
+        Repeat::Refused,
+    ),
+    (
+        Listener::Operator,
+        "POST",
+        "/operator/v1/pilot/owner_wallet_removed",
+        Lease::Free,
+        Some(("owner_wallet_removed", Journal::Mainnet)),
+        Repeat::Refused,
+    ),
+    (
+        Listener::Operator,
+        "POST",
+        "/operator/v1/pilot/house_address",
+        Lease::Free,
+        Some(("house_address", Journal::Mainnet)),
+        Repeat::Refused,
+    ),
+    (
+        Listener::Operator,
+        "POST",
+        "/operator/v1/pilot/rail_paused",
+        Lease::Free,
+        Some(("rail_paused", Journal::Mainnet)),
+        Repeat::Refused,
+    ),
+    (
+        Listener::Operator,
+        "POST",
+        "/operator/v1/pilot/rail_resumed",
+        Lease::Free,
+        Some(("rail_resumed", Journal::Mainnet)),
+        Repeat::Refused,
+    ),
+    (
+        Listener::Operator,
+        "POST",
+        "/operator/v1/pilot/rail_closing",
+        Lease::Free,
+        Some(("rail_closing", Journal::Mainnet)),
+        Repeat::Refused,
+    ),
+    (
+        Listener::Operator,
+        "POST",
+        "/operator/v1/pilot/owner_wallet_confirmed",
+        Lease::Free,
+        Some(("owner_wallet_confirmed", Journal::Elsewhere)),
+        Repeat::Refused,
+    ),
+    (
+        Listener::Operator,
+        "POST",
+        "/operator/v1/pilot/attempt_resolved",
+        Lease::Free,
+        Some(("attempt_resolved", Journal::Elsewhere)),
         Repeat::Refused,
     ),
     (

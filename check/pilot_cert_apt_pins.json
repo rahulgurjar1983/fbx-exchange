@@ -1,0 +1,11 @@
+{
+  "snapshot_url": "https://snapshot.ubuntu.com/ubuntu/20261101T000000Z",
+  "packages": [
+    {
+      "name": "age",
+      "version": "1.1.1-1ubuntu0.24.04.3",
+      "path": "pool/universe/a/age/age_1.1.1-1ubuntu0.24.04.3_amd64.deb",
+      "sha256": "22ed034e16d8a7662d94dbb8d9f644f01284c6d87bc6b619903e38ba91125337"
+    }
+  ]
+}

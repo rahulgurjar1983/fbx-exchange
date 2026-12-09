@@ -9,7 +9,7 @@ use aws_sdk_s3::types::{
     ObjectLockRule,
 };
 use ed25519_dalek::{Signer, SigningKey};
-use fbx_budget::{COMMIT_MARGIN, CONFIRMED_WITHIN, MAX_LEASE};
+use fbx_budget::{COMMIT_MARGIN, CONFIRMED_WITHIN, MAX_LEASE, RECORDS_PAGE, SKIPS_PER_TRANSACTION};
 use fbx_core::engine::{
     BTC_FAUCET_SATS, Funds, Place, Reject, Reply, TimeInForce, USDT_FAUCET_MICROS,
 };
@@ -29,7 +29,9 @@ use fbx_server::{
     Landing, Markets, Reason, Request, Resume, SNAPSHOT_FORMAT, Watch, WithdrawalState, Writer,
     WriterError,
 };
-use fbx_test_db::{Dropped, advance_lease_clock, freeze_lease_clock};
+use fbx_test_db::{
+    Dropped, RowCounter, advance_lease_clock, freeze_lease_clock, journal_rows_read,
+};
 use rand::Rng;
 use tokio_postgres::{Client, NoTls};
 
@@ -1016,6 +1018,344 @@ async fn each_fill_record_carries_the_fee_charged_and_a_restart_rebuilds_the_fee
     let second = w.start("b").await;
     assert_eq!(second.engine(), &before);
     assert_eq!(second.engine().fee_account(), 8_000);
+}
+
+/// What a start through a [`RowCounter`] did: the most rows one transaction returned, every
+/// row returned, the transactions, and the journal rows Postgres counts as read.
+struct Measured {
+    most: u64,
+    returned: u64,
+    transactions: u64,
+    read: i64,
+}
+
+async fn samples(writer: &mut Writer, from: u64, count: u64) {
+    for i in from..from + count {
+        writer
+            .clock_sample(UtcMicros::new(T0 + i * 1_000), 0, i)
+            .await
+            .expect("a clock sample");
+    }
+}
+
+async fn measured_start(w: &World, holder: &str) -> (Measured, Option<Position>) {
+    connect(&w.admin_url)
+        .await
+        .batch_execute("ANALYZE public.journal")
+        .await
+        .expect("analyze");
+    let before = journal_rows_read(&w.admin_url).await;
+    let counter = RowCounter::start(&w.writer_url).await;
+    let db = JournalDb::connect(counter.url(), holder, LEASE)
+        .await
+        .expect("the lease is free");
+    let second = Writer::start(
+        db,
+        w.store.clone(),
+        G1,
+        UtcMicros::new(T0),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("start");
+    let restored = second.restored_from();
+    second.release().await.expect("released");
+    let read = journal_rows_read(&w.admin_url).await - before;
+    let ended = counter.take();
+    (
+        Measured {
+            most: ended.iter().copied().max().unwrap_or(0),
+            returned: ended.iter().sum(),
+            transactions: u64::try_from(ended.len()).expect("a count"),
+            read,
+        },
+        restored,
+    )
+}
+
+fn page() -> u64 {
+    u64::try_from(RECORDS_PAGE).expect("a page in u64")
+}
+
+/// The journal rows a start reads besides its tail, whatever the tail's length: the newest
+/// snapshot record, the generation starts, the head, and the planner's probes of each paged
+/// read's bound.
+const BESIDES_THE_TAIL: u64 = 64;
+
+fn assert_paged(m: &Measured, tail: u64) {
+    assert!(
+        m.returned >= tail,
+        "the proxy saw the tail: {} rows returned for a {tail}-row tail",
+        m.returned
+    );
+    assert!(
+        u64::try_from(m.read).expect("a count") <= tail + BESIDES_THE_TAIL,
+        "the start reads its tail and a bounded number of other journal rows: read {} for a \
+         {tail}-row tail",
+        m.read
+    );
+    assert!(
+        m.most <= page(),
+        "no transaction of the start returns more than {} rows; the largest returned {} of a \
+         {tail}-row tail",
+        RECORDS_PAGE,
+        m.most
+    );
+    assert!(
+        u64::try_from(m.read).expect("a count") <= m.returned + 2 * m.transactions,
+        "no statement reads more journal rows than it returns, but for the planner's probes: \
+         read {}, returned {} in {} transactions",
+        m.read,
+        m.returned,
+        m.transactions
+    );
+}
+
+#[tokio::test]
+async fn a_restart_from_a_recent_snapshot_reads_the_tail_in_bounded_transactions() {
+    let w = world().await;
+    let mut first = w.start("a").await;
+    samples(&mut first, 1, 100).await;
+    let covers = first
+        .snapshot(UtcMicros::new(T0 + 100 * 1_000))
+        .await
+        .expect("a snapshot");
+    samples(&mut first, 101, 700).await;
+    first.release().await.expect("released");
+    let (m, restored) = measured_start(&w, "b").await;
+    assert_eq!(restored, Some(covers), "it starts from the snapshot");
+    assert_paged(&m, 700);
+}
+
+#[tokio::test]
+async fn a_takeover_from_a_snapshot_far_behind_reads_the_tail_in_bounded_transactions() {
+    let w = world().await;
+    let mut first = w.start("a").await;
+    samples(&mut first, 1, 100).await;
+    let covers = first
+        .snapshot(UtcMicros::new(T0 + 100 * 1_000))
+        .await
+        .expect("a snapshot");
+    samples(&mut first, 101, SAMPLES).await;
+    drop(first);
+    advance_lease_clock(&w.admin_url, LEASE).await;
+    let (m, restored) = measured_start(&w, "b").await;
+    assert_eq!(restored, Some(covers), "it starts from the old snapshot");
+    assert_paged(&m, SAMPLES);
+}
+
+#[tokio::test]
+async fn a_restart_with_no_snapshot_reads_the_journal_in_bounded_transactions() {
+    let w = world().await;
+    let mut first = w.start("a").await;
+    samples(&mut first, 1, SAMPLES).await;
+    first.release().await.expect("released");
+    let (m, restored) = measured_start(&w, "b").await;
+    assert_eq!(restored, None, "there is no snapshot");
+    assert_paged(&m, SAMPLES);
+}
+
+#[tokio::test]
+async fn a_long_outage_backlog_is_journaled_in_bounded_transactions() {
+    let w = world().await;
+    let mut first = w.start("a").await;
+    let head = first.head().seq();
+    let missed: Vec<UtcMicros> = (1..=1_000_u64)
+        .map(|i| UtcMicros::new(T0 + i * 500_000))
+        .collect();
+    first
+        .seals_skipped(
+            UtcMicros::new(T0 + 1_001 * 500_000),
+            &missed,
+            SkipReason::Records,
+        )
+        .await
+        .expect("the missed seals are journaled");
+    first.release().await.expect("released");
+    let admin = connect(&w.admin_url).await;
+    let row = admin
+        .query_one(
+            "SELECT count(*), coalesce(max(n), 0) FROM (SELECT count(*) AS n FROM journal \
+             WHERE seq > $1 GROUP BY xmin::text) AS t",
+            &[&i64::try_from(head).expect("a seq")],
+        )
+        .await
+        .expect("rows per writing transaction");
+    let (transactions, most): (i64, i64) = (row.get(0), row.get(1));
+    assert_eq!(
+        admin
+            .query_one(
+                "SELECT count(*) FROM journal WHERE kind = 'seal_skipped'",
+                &[]
+            )
+            .await
+            .expect("count")
+            .get::<_, i64>(0),
+        1_000,
+        "every missed seal is journaled"
+    );
+    assert!(
+        most <= i64::try_from(SKIPS_PER_TRANSACTION).expect("a count"),
+        "no transaction writes more than {SKIPS_PER_TRANSACTION} rows; the largest wrote {most} \
+         in {transactions} transactions"
+    );
+    let second = w.start("b").await;
+    assert_eq!(
+        second.last_scheduled(),
+        missed.last().copied(),
+        "a restart replays every skipped seal"
+    );
+}
+
+#[tokio::test]
+async fn a_backlog_cut_by_a_lost_lease_keeps_its_journaled_prefix_and_resumes_after_it() {
+    let w = world().await;
+    let mut first = w.start("a").await;
+    let missed: Vec<UtcMicros> = (1..=1_000_u64)
+        .map(|i| UtcMicros::new(T0 + i * 500_000))
+        .collect();
+    let cut = i64::try_from(SKIPS_PER_TRANSACTION).expect("a count");
+    connect(&w.admin_url)
+        .await
+        .batch_execute(&format!(
+            "CREATE FUNCTION public.fbx_test_fence() RETURNS trigger LANGUAGE plpgsql \
+             SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$ BEGIN \
+             IF (SELECT count(*) FROM public.journal WHERE kind = 'seal_skipped') = {cut} THEN \
+             UPDATE public.lease SET epoch = epoch + 1; END IF; RETURN NULL; END $$; \
+             CREATE TRIGGER fbx_test_fence AFTER INSERT ON public.journal \
+             FOR EACH ROW EXECUTE FUNCTION public.fbx_test_fence()"
+        ))
+        .await
+        .expect("a trigger that fences the writer once its first transaction of skips lands");
+    let e = first
+        .seals_skipped(
+            UtcMicros::new(T0 + 1_001 * 500_000),
+            &missed,
+            SkipReason::Records,
+        )
+        .await
+        .expect_err("the second transaction of skips is fenced");
+    assert!(e.is_fenced(), "fenced: {e}");
+    let admin = connect(&w.admin_url).await;
+    admin
+        .batch_execute("DROP TRIGGER fbx_test_fence ON public.journal")
+        .await
+        .expect("drop the trigger");
+    let journaled: i64 = admin
+        .query_one(
+            "SELECT count(*) FROM journal WHERE kind = 'seal_skipped'",
+            &[],
+        )
+        .await
+        .expect("count")
+        .get(0);
+    assert_eq!(
+        journaled, cut,
+        "the transaction before the lost lease stays, the one after it never lands"
+    );
+    drop(first);
+    advance_lease_clock(&w.admin_url, LEASE).await;
+    let mut second = w.start("b").await;
+    let done = usize::try_from(cut).expect("a count");
+    assert_eq!(
+        second.last_scheduled(),
+        missed.get(done - 1).copied(),
+        "a restart resumes after the last skipped seal the journal holds"
+    );
+    second
+        .seals_skipped(
+            UtcMicros::new(T0 + 1_001 * 500_000),
+            missed.get(done..).expect("the rest"),
+            SkipReason::Records,
+        )
+        .await
+        .expect("the rest of the backlog");
+    assert_eq!(second.last_scheduled(), missed.last().copied());
+}
+
+const SAMPLES: u64 = 3_000;
+const SNAPSHOT_EVERY: u64 = 100;
+const AFTER: u64 = 5;
+/// The one `journal_pkey` entry the planner reads for each range bound on `seq` it plans
+/// (`get_actual_variable_range`), which Postgres counts with the rows a statement reads.
+const PROBE: i64 = 1;
+
+async fn sampled_with_snapshots(w: &World) -> (Writer, u64) {
+    let mut first = w.start("a").await;
+    let mut covers = 0;
+    for i in 1..=SAMPLES {
+        let now = UtcMicros::new(T0 + i * 1_000);
+        first.clock_sample(now, 0, i).await.expect("a clock sample");
+        if i % SNAPSHOT_EVERY == 0 {
+            covers = first.snapshot(now).await.expect("a snapshot").seq();
+        }
+    }
+    for i in 1..=AFTER {
+        let now = UtcMicros::new(T0 + (SAMPLES + i) * 1_000);
+        first
+            .clock_sample(now, 0, i)
+            .await
+            .expect("a sample after the snapshot");
+    }
+    (first, covers)
+}
+
+async fn rows_read_by_the_start(w: &World, holder: &str, covers: u64) -> (i64, u64) {
+    connect(&w.admin_url)
+        .await
+        .batch_execute("ANALYZE public.journal")
+        .await
+        .expect("analyze");
+    let before = journal_rows_read(&w.admin_url).await;
+    let second = w.start(holder).await;
+    assert_eq!(
+        second.restored_from().map(Position::seq),
+        Some(covers),
+        "it starts from the newest snapshot"
+    );
+    let head = second.head().seq();
+    second.release().await.expect("released");
+    (journal_rows_read(&w.admin_url).await - before, head)
+}
+
+fn tail_rows(covers: u64, head: u64) -> i64 {
+    i64::try_from(head - covers + 1).expect("a small tail")
+}
+
+#[tokio::test]
+async fn a_restart_from_a_snapshot_is_a_bounded_read_of_the_journal_after_it() {
+    let w = world().await;
+    let (first, covers) = sampled_with_snapshots(&w).await;
+    first
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
+    let (read, head) = rows_read_by_the_start(&w, "b", covers).await;
+    assert_eq!(
+        read,
+        tail_rows(covers, head) + 1 + 1 + 3 * PROBE,
+        "the rows from the snapshot's record to the head, the newest snapshot record, the launch \
+         and one `journal_pkey` entry the planner reads for each of the three bounds on seq, not \
+         the {head} rows of the journal nor its {} snapshot records",
+        SAMPLES / SNAPSHOT_EVERY
+    );
+}
+
+#[tokio::test]
+async fn a_takeover_from_a_snapshot_is_a_bounded_read_of_the_journal_after_it() {
+    let w = world().await;
+    let (first, covers) = sampled_with_snapshots(&w).await;
+    drop(first);
+    advance_lease_clock(&w.admin_url, LEASE).await;
+    let (read, head) = rows_read_by_the_start(&w, "b", covers).await;
+    assert_eq!(
+        read,
+        tail_rows(covers, head) + 1 + 1 + 3 * PROBE,
+        "the rows from the snapshot's record to the head, the newest snapshot record, the launch \
+         and one `journal_pkey` entry the planner reads for each of the three bounds on seq, not \
+         the {head} rows of the journal nor its {} snapshot records",
+        SAMPLES / SNAPSHOT_EVERY
+    );
 }
 
 const SNAP: UtcMicros = UtcMicros::new(T0 + 3_600_000_000);
@@ -10417,12 +10757,62 @@ const RAIL_CLOSING_AT: usize = 63;
 /// A writer replayed from the launch of the mainnet journal's first `lines` records.
 async fn mainnet_writer(w: &World, lines: usize) -> Writer {
     let records = mainnet_journal();
+    mainnet_writer_with(w, &records[..lines], &[]).await
+}
+
+async fn launched_pilot(w: &World, records: &[Record]) -> Writer {
     let mut db = JournalDb::connect(&w.writer_url, "fixture", LEASE)
         .await
         .expect("the lease is free");
-    db.append(&records[..lines])
+    db.append(&records[..2])
         .await
-        .expect("the mainnet journal");
+        .expect("the launch and its listing");
+    db.release()
+        .await
+        .expect("a clean stop gives the lease back");
+    let db = JournalDb::connect(&w.writer_url, "pilot", LEASE)
+        .await
+        .expect("the lease is free");
+    Writer::start_from_launch(
+        db,
+        w.store.clone(),
+        records[0].position.generation(),
+        records[0].time,
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("a replay from the launch")
+}
+
+async fn mainnet_writer_with(
+    w: &World,
+    records: &[Record],
+    additional: &[(Option<AccountId>, Body)],
+) -> Writer {
+    try_mainnet_writer_with(w, records, additional)
+        .await
+        .expect("a replay from the launch")
+}
+
+async fn try_mainnet_writer_with(
+    w: &World,
+    records: &[Record],
+    additional: &[(Option<AccountId>, Body)],
+) -> Result<Writer, WriterError> {
+    let mut db = JournalDb::connect(&w.writer_url, "fixture", LEASE)
+        .await
+        .expect("the lease is free");
+    db.append(records).await.expect("the mainnet journal");
+    let mut chain = Chain::resume(
+        db.tail().await.expect("tail").expect("a tail"),
+        RecordFormat::Two,
+    );
+    for (account, body) in additional {
+        let record = chain
+            .append(UtcMicros::new(PILOT_NOW), *account, body.clone())
+            .expect("an additional mainnet fixture record");
+        db.append(&[record]).await.expect("an additional record");
+    }
     db.release()
         .await
         .expect("a clean stop gives the lease back");
@@ -10437,7 +10827,6 @@ async fn mainnet_writer(w: &World, lines: usize) -> Writer {
         TEST_CLOCK_ERROR_NS,
     )
     .await
-    .expect("a replay from the launch")
 }
 
 /// A limit buy by `a001` with a client id it has not used, under its own sell at 10 200 000.
@@ -10487,12 +10876,39 @@ fn pilot_cancel() -> Request {
     }
 }
 
+/// A modify of `a001`'s resting sell, which a mainnet journal refuses (plan 1zn section 5).
+fn pilot_modify() -> Request {
+    Request::Modify {
+        account: PILOT_A001,
+        order: OrderId::new(56),
+        price: Price::new(10_300_000),
+        lots: Lots::new(1),
+        expected: Lots::new(1),
+    }
+}
+
+/// Asserts the next request, a cancel of `a001`'s resting sell, is journaled.
+async fn next_cancel_journaled(writer: &mut Writer) {
+    let head = writer.head();
+    let handled = writer
+        .handle(pilot_cancel(), UtcMicros::new(PILOT_NOW), None)
+        .await
+        .expect("the next request");
+    assert_eq!(
+        handled.answer.reply,
+        Reply::Cancelled {
+            order: OrderId::new(56)
+        }
+    );
+    assert_ne!(writer.head(), head, "the cancel is journaled");
+}
+
 #[tokio::test]
 async fn a_refused_request_on_a_mainnet_journal_leaves_the_writer_running() {
     let w = world().await;
     let mut writer = mainnet_writer(&w, mainnet_journal().len()).await;
-    refused_and_running(&mut writer, pilot_cancel(), Reason::Mainnet).await;
-    next_request_journaled(&mut writer).await;
+    refused_and_running(&mut writer, pilot_modify(), Reason::Mainnet).await;
+    next_cancel_journaled(&mut writer).await;
 }
 
 #[tokio::test]
@@ -10520,7 +10936,7 @@ async fn an_order_while_a_mainnet_rail_is_closing_is_refused_and_the_writer_runs
 async fn a_failed_commit_after_a_refused_request_still_stops_the_writer() {
     let w = world().await;
     let mut writer = mainnet_writer(&w, mainnet_journal().len()).await;
-    refused_and_running(&mut writer, pilot_cancel(), Reason::Mainnet).await;
+    refused_and_running(&mut writer, pilot_modify(), Reason::Mainnet).await;
     connect(&w.admin_url)
         .await
         .batch_execute(
@@ -10531,11 +10947,7 @@ async fn a_failed_commit_after_a_refused_request_still_stops_the_writer() {
         .await
         .expect("a trigger that refuses any journal insert");
     let error = writer
-        .handle(
-            Request::OpenAccount(UNOPENED),
-            UtcMicros::new(PILOT_NOW),
-            None,
-        )
+        .handle(pilot_cancel(), UtcMicros::new(PILOT_NOW), None)
         .await
         .expect_err("the commit fails");
     assert!(
@@ -10549,6 +10961,548 @@ async fn a_failed_commit_after_a_refused_request_still_stops_the_writer() {
         "{error}"
     );
     assert!(writer.is_stopped(), "a failed commit stops the writer");
+}
+
+const PILOT_A002: AccountId = AccountId::new(0xa002);
+const PILOT_RESUMED: usize = 63;
+const PILOT_OWNER_BTC: &str = "bc1qjs22q3axflnc3p46jayf92vp7ejtr4mr0yyxme";
+const PILOT_A002_BTC: &str = "bc1q5qp2qq4qq2sq9gqz5qp2qq4qq2sq9gqz72pvtg";
+const PILOT_RAILS: [&str; 3] = ["BTC/bitcoin", "USDT/ethereum", "ETH/ethereum"];
+const JOURNEY_SATS: i128 = 30_000;
+
+fn signed_journey_address(fixture: &[Record]) -> Body {
+    let template = fixture
+        .iter()
+        .find(|r| {
+            r.account == Some(PILOT_A001)
+                && matches!(
+                    &r.body,
+                    Body::Custody(CustodyEvent::Pilot(pilot))
+                        if matches!(
+                            pilot.as_ref(),
+                            PilotEvent::Zr(zr)
+                                if zr.kind() == "deposit_address"
+                                    && zr.body()["rail"] == "BTC/bitcoin"
+                        )
+                )
+        })
+        .expect("the S2 BTC seat address");
+    let mut line: serde_json::Value =
+        serde_json::from_str(&template.to_line().expect("line")).expect("json");
+    line["account"] = format!("{:032x}", PILOT_A002.get()).into();
+    line["body"]["address"] = PILOT_A002_BTC.into();
+    line["body"]["nonce"] = "0000000000000000000000000000a002".into();
+    let parsed = Record::parse_line(&line.to_string()).expect("the changed S2 address");
+    let Body::Custody(event) = &parsed.body else {
+        panic!("custody")
+    };
+    let message = event
+        .seat_signed_message(
+            fixture[0].hash().expect("launch hash"),
+            fixture[PILOT_RESUMED - 1].position.generation(),
+            PILOT_A002,
+        )
+        .expect("a signed seat address");
+    let mut operators: Vec<serde_json::Value> = operators()
+        .iter()
+        .map(|key| {
+            serde_json::json!({
+                "operator": operator_key(key).to_string(),
+                "signature": signature_hex(key.sign(&message).to_bytes()),
+            })
+        })
+        .collect();
+    operators.sort_by_key(|o| o["operator"].as_str().expect("key").to_owned());
+    line["body"]["operators"] = serde_json::Value::Array(operators);
+    Record::parse_line(&line.to_string())
+        .expect("the signed S2 address")
+        .body
+}
+
+/// Each seat's funds, open orders and withdrawal holds, as the writer holds them.
+fn seats(
+    writer: &Writer,
+) -> Vec<(
+    AccountId,
+    Funds,
+    Vec<fbx_core::engine::OpenOrder>,
+    u128,
+    u128,
+)> {
+    [PILOT_A001, PILOT_A002]
+        .into_iter()
+        .map(|account| {
+            (
+                account,
+                writer.engine().funds(account),
+                writer.engine().open_orders(account),
+                writer.held(account, Asset::Btc),
+                writer.held(account, Asset::Usdt),
+            )
+        })
+        .collect()
+}
+
+/// Per asset, the sum over every account of the last `balance` record's available, held and
+/// reserved, read from the records alone.
+fn journal_holdings(records: &[Record]) -> std::collections::BTreeMap<Asset, i128> {
+    let mut last = std::collections::BTreeMap::new();
+    for record in records {
+        if let (Some(account), Body::CustodyBalance(b)) = (record.account, &record.body) {
+            let total = b
+                .available
+                .checked_add(i128::try_from(b.held).expect("held"))
+                .and_then(|v| v.checked_add(i128::try_from(b.reserved).expect("reserved")))
+                .expect("a holding");
+            last.insert((account, b.asset), total);
+        }
+    }
+    let mut sums = std::collections::BTreeMap::new();
+    for ((_, asset), total) in last {
+        let sum: &mut i128 = sums.entry(asset).or_insert(0);
+        *sum = sum.checked_add(total).expect("a sum");
+    }
+    sums
+}
+
+struct Journey {
+    now: u64,
+}
+
+impl Journey {
+    fn next(&mut self) -> UtcMicros {
+        self.now = self.now.checked_add(1_000_000).expect("a time");
+        UtcMicros::new(self.now)
+    }
+}
+
+async fn journey_reply(writer: &mut Writer, j: &mut Journey, request: Request) -> Reply {
+    writer
+        .handle(request, j.next(), PILOT_REF)
+        .await
+        .expect("handled")
+        .answer
+        .reply
+}
+
+async fn journey_accepted(writer: &mut Writer, j: &mut Journey, request: Request) -> OrderId {
+    match journey_reply(writer, j, request).await {
+        Reply::Accepted { order } => order,
+        other => panic!("not accepted: {other:?}"),
+    }
+}
+
+async fn journey_restart(w: &World, writer: Writer, name: &str, j: &mut Journey) -> Writer {
+    let before = seats(&writer);
+    let head = writer.head();
+    writer
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
+    let db = JournalDb::connect(&w.writer_url, name, LEASE)
+        .await
+        .expect("the lease is free");
+    let restarted = Writer::start_from_launch(
+        db,
+        w.store.clone(),
+        mainnet_journal()[0].position.generation(),
+        j.next(),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("a restart replays the mainnet journal");
+    assert_eq!(restarted.head(), head, "the restart writes nothing");
+    assert_eq!(
+        seats(&restarted),
+        before,
+        "open orders, balances, reserves and holds are equal across the restart"
+    );
+    restarted
+}
+
+/// Stops `writer` with a batch sealed and starts it again: the start journals the batch's
+/// outcome and the queued requests' final answers (Records 4), which it returns.
+async fn journey_restart_sealed(
+    w: &World,
+    writer: Writer,
+    name: &str,
+    j: &mut Journey,
+) -> (Writer, Vec<fbx_server::Final>) {
+    let head = writer.head();
+    writer
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
+    let db = JournalDb::connect(&w.writer_url, name, LEASE)
+        .await
+        .expect("the lease is free");
+    let restarted = Writer::start_from_launch(
+        db,
+        w.store.clone(),
+        mainnet_journal()[0].position.generation(),
+        j.next(),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("a restart replays the mainnet journal and journals the sealed batch's outcome");
+    let finals = restarted
+        .records()
+        .await
+        .expect("records")
+        .iter()
+        .filter(|r| r.position.seq() > head.seq())
+        .filter_map(fbx_server::Final::from_record)
+        .collect();
+    (restarted, finals)
+}
+
+fn closing(
+    rail: &str,
+    nonce: &str,
+    launch: fbx_journal::RecordHash,
+    at: Generation,
+) -> CustodyEvent {
+    flag_event(
+        PilotKind::RailClosing {
+            nonce: nonce.to_owned(),
+            operators: Vec::new(),
+            rail: rail.to_owned(),
+        },
+        launch,
+        at,
+    )
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one journey from funding to closeout, read in order"
+)]
+async fn a_funded_mainnet_seat_trades_cancels_restarts_and_closes_out_with_nothing_stranded() {
+    let w = world().await;
+    let fixture = mainnet_journal();
+    let mut j = Journey { now: PILOT_NOW };
+    let address = signed_journey_address(&fixture);
+    let mut writer = mainnet_writer_with(
+        &w,
+        &fixture[..PILOT_RESUMED],
+        &[(Some(PILOT_A002), address)],
+    )
+    .await;
+    let cut = journal_holdings(&writer.records().await.expect("records"));
+
+    assert_eq!(
+        writer
+            .request_address(PILOT_A002, "BTC/bitcoin")
+            .expect("an address ask"),
+        AddressAsk::Bound(PILOT_A002_BTC.to_owned())
+    );
+    let identity = Identity {
+        amount: u128::try_from(JOURNEY_SATS).expect("sats").into(),
+        k: 0,
+        network: "bitcoin".to_owned(),
+        to: PILOT_A002_BTC.to_owned(),
+        token: None,
+        txid: [0x1a; 32],
+    };
+    let credit = CustodyEvent::Pilot(Box::new(PilotEvent::Deposit {
+        base: Box::new(CustodyEvent::DepositCredited {
+            rail: "BTC/bitcoin".to_owned(),
+            block: block(870_010),
+            identity,
+            occurrence: 1,
+        }),
+        origin: vec![Some(PILOT_OWNER_BTC.to_owned())],
+    }));
+    writer
+        .pilot_inventory(credit, j.next())
+        .await
+        .expect("a002 is credited from an owner wallet");
+    assert_eq!(
+        writer.engine().funds(PILOT_A002).btc_available,
+        30_000,
+        "a002 is funded"
+    );
+
+    let filled = journey_accepted(
+        &mut writer,
+        &mut j,
+        place(PILOT_A001, 2, Side::Buy, 10_100_000, 1),
+    )
+    .await;
+    let resting = journey_accepted(
+        &mut writer,
+        &mut j,
+        place(PILOT_A001, 3, Side::Buy, 10_000_000, 1),
+    )
+    .await;
+    journey_accepted(
+        &mut writer,
+        &mut j,
+        place(PILOT_A002, 1, Side::Sell, 10_100_000, 1),
+    )
+    .await;
+    let scheduled = j.next();
+    writer
+        .seal(scheduled, j.next(), PILOT_REF)
+        .await
+        .expect("a seal");
+    writer
+        .outcome(j.next(), TEST_CLOCK_ERROR_NS)
+        .await
+        .expect("an outcome");
+    let fills: Vec<u64> = writer
+        .records()
+        .await
+        .expect("records")
+        .iter()
+        .filter_map(|r| match r.body {
+            Body::Fill { order, .. } => Some(order),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        fills.contains(&u64::try_from(filled.get()).expect("an id")),
+        "a001's buy fills against a002's sell: {fills:?}"
+    );
+    assert_eq!(writer.engine().funds(PILOT_A002).btc_available, 20_000);
+
+    let before = writer.engine().funds(PILOT_A001);
+    assert_eq!(
+        journey_reply(
+            &mut writer,
+            &mut j,
+            Request::Cancel {
+                account: PILOT_A001,
+                order: resting,
+            }
+        )
+        .await,
+        Reply::Cancelled { order: resting }
+    );
+    let after = writer.engine().funds(PILOT_A001);
+    assert_eq!(after.usdt_reserved, 0, "{before:?} {after:?}");
+    assert_eq!(
+        after.usdt_available,
+        before
+            .usdt_available
+            .checked_add(before.usdt_reserved)
+            .expect("a sum"),
+        "the whole reserve comes back"
+    );
+
+    let unfunded = writer.engine().funds(PILOT_A001);
+    let fee_held = journey_accepted(
+        &mut writer,
+        &mut j,
+        place(PILOT_A001, 4, Side::Buy, 10_000_000, 1),
+    )
+    .await;
+    assert_eq!(
+        journey_reply(
+            &mut writer,
+            &mut j,
+            Request::Cancel {
+                account: PILOT_A001,
+                order: fee_held,
+            }
+        )
+        .await,
+        Reply::Cancelled { order: fee_held }
+    );
+    assert_eq!(
+        writer.engine().funds(PILOT_A001),
+        unfunded,
+        "a buy's USDT and fee reserves come back exactly"
+    );
+
+    refused_and_running(&mut writer, pilot_modify(), Reason::Mainnet).await;
+    refused_and_running(&mut writer, Request::Faucet(PILOT_A001, 1), Reason::Mainnet).await;
+
+    let behind_seal = journey_accepted(
+        &mut writer,
+        &mut j,
+        place(PILOT_A001, 5, Side::Buy, 9_900_000, 1),
+    )
+    .await;
+    let fills_first = journey_accepted(
+        &mut writer,
+        &mut j,
+        place(PILOT_A001, 6, Side::Buy, 10_000_000, 1),
+    )
+    .await;
+    journey_accepted(
+        &mut writer,
+        &mut j,
+        place(PILOT_A002, 2, Side::Sell, 9_950_000, 1),
+    )
+    .await;
+    let scheduled = j.next();
+    writer
+        .seal(scheduled, j.next(), PILOT_REF)
+        .await
+        .expect("a seal");
+    for order in [behind_seal, fills_first] {
+        assert_eq!(
+            journey_reply(
+                &mut writer,
+                &mut j,
+                Request::Cancel {
+                    account: PILOT_A001,
+                    order,
+                }
+            )
+            .await,
+            Reply::Queued { order },
+            "a cancel of a sealed order waits for the outcome"
+        );
+    }
+
+    let (mut writer, finals) = journey_restart_sealed(&w, writer, "restart-1", &mut j).await;
+    let answer = |order: OrderId| {
+        finals
+            .iter()
+            .find(|a| a.order == order)
+            .map(|a| a.reply.clone())
+    };
+    assert_eq!(
+        answer(behind_seal),
+        Some(Reply::Cancelled { order: behind_seal }),
+        "the queued cancel applies at the outcome the restart journals: {finals:?}"
+    );
+    assert!(
+        matches!(answer(fills_first), Some(Reply::Rejected(_))),
+        "a queued cancel of an order that filled is refused: {finals:?}"
+    );
+    assert_eq!(
+        writer
+            .engine()
+            .open_orders(PILOT_A001)
+            .iter()
+            .map(|o| o.id)
+            .collect::<Vec<_>>(),
+        vec![OrderId::new(56)],
+        "only the fixture's sell rests"
+    );
+    assert_eq!(writer.engine().funds(PILOT_A001).usdt_reserved, 0);
+    assert_eq!(writer.engine().funds(PILOT_A002).btc_available, 10_000);
+    assert!(
+        matches!(
+            journey_reply(
+                &mut writer,
+                &mut j,
+                Request::Cancel {
+                    account: PILOT_A001,
+                    order: resting,
+                }
+            )
+            .await,
+            Reply::Rejected(_)
+        ),
+        "a cancel of a cancelled order is refused"
+    );
+    let mut writer = journey_restart(&w, writer, "restart-2", &mut j).await;
+
+    let sealed_buy = journey_accepted(
+        &mut writer,
+        &mut j,
+        place(PILOT_A001, 7, Side::Buy, 9_900_000, 1),
+    )
+    .await;
+    let scheduled = j.next();
+    writer
+        .seal(scheduled, j.next(), PILOT_REF)
+        .await
+        .expect("a seal");
+    let open_buy = journey_accepted(
+        &mut writer,
+        &mut j,
+        place(PILOT_A001, 8, Side::Buy, 9_800_000, 1),
+    )
+    .await;
+    let launch = fixture[0].hash().expect("the launch hash");
+    let generation = writer.head().generation();
+    for (rail, nonce) in PILOT_RAILS.into_iter().zip([
+        "000000000000000000000000001a0001",
+        "000000000000000000000000001a0002",
+        "000000000000000000000000001a0003",
+    ]) {
+        writer
+            .pilot_inventory(closing(rail, nonce, launch, generation), j.next())
+            .await
+            .unwrap_or_else(|e| panic!("{rail} closes: {e}"));
+    }
+    refused_and_running(
+        &mut writer,
+        place(PILOT_A002, 3, Side::Sell, 10_300_000, 1),
+        Reason::Closing,
+    )
+    .await;
+    let mut queued = vec![OrderId::new(56), sealed_buy];
+    queued.sort();
+    assert_eq!(
+        journey_reply(&mut writer, &mut j, Request::CancelAll(PILOT_A001)).await,
+        Reply::CancelAll {
+            cancelled: vec![open_buy],
+            queued,
+        },
+        "cancel-all cancels the open batch's order and queues every sealed one"
+    );
+    assert_eq!(
+        journey_reply(&mut writer, &mut j, Request::CancelAll(PILOT_A002)).await,
+        Reply::CancelAll {
+            cancelled: Vec::new(),
+            queued: Vec::new(),
+        }
+    );
+    let (mut writer, finals) = journey_restart_sealed(&w, writer, "restart-3", &mut j).await;
+    let mut applied: Vec<OrderId> = finals
+        .iter()
+        .filter(|a| a.reply == Reply::Cancelled { order: a.order })
+        .map(|a| a.order)
+        .collect();
+    applied.sort();
+    let mut sealed = vec![OrderId::new(56), sealed_buy];
+    sealed.sort();
+    assert_eq!(
+        applied, sealed,
+        "the sealed batch ends at its outcome and the queued cancels apply: {finals:?}"
+    );
+
+    for (account, funds, open, _, _) in seats(&writer) {
+        assert!(open.is_empty(), "{account:?} has no open order: {open:?}");
+        assert_eq!(
+            (funds.btc_reserved, funds.usdt_reserved),
+            (0, 0),
+            "{account:?} has no reserve"
+        );
+    }
+    writer
+        .request_withdrawal(
+            PILOT_A002,
+            "BTC/bitcoin",
+            PILOT_OWNER_BTC.to_owned(),
+            10_000,
+            1,
+            j.next(),
+        )
+        .await
+        .expect("a002's balance is withdrawable to the inventory while closing");
+    assert_eq!(writer.held(PILOT_A002, Asset::Btc), 10_000);
+    assert_eq!(writer.engine().funds(PILOT_A002).btc_available, 0);
+
+    let writer = journey_restart(&w, writer, "restart-4", &mut j).await;
+    let end = journal_holdings(&writer.records().await.expect("records"));
+    for asset in [Asset::Btc, Asset::Usdt, Asset::Eth] {
+        let credited = if asset == Asset::Btc { JOURNEY_SATS } else { 0 };
+        let was = cut.get(&asset).copied().unwrap_or(0);
+        let is = end.get(&asset).copied().unwrap_or(0);
+        assert_eq!(
+            is.checked_sub(was),
+            Some(credited),
+            "{asset:?}: every holding in the journal moved by the journey's credits only"
+        );
+    }
 }
 
 fn unhex(text: &str) -> Vec<u8> {
@@ -10672,28 +11626,9 @@ fn lacking_rail_flags() -> Vec<(&'static str, PilotKind)> {
 #[tokio::test]
 async fn a_pilot_flag_on_a_rail_the_journal_lacks_is_refused() {
     let records = mainnet_journal();
-    let Body::Launch {
-        custody: Some(terms),
-        ..
-    } = &records[0].body
-    else {
-        panic!("launch")
-    };
     let generation = records[0].position.generation();
     let w = world().await;
-    let db = JournalDb::connect(&w.writer_url, "pilot", LEASE)
-        .await
-        .expect("the lease is free");
-    let mut writer = Writer::start_format_2(
-        db,
-        w.store.clone(),
-        generation,
-        records[0].time,
-        TEST_CLOCK_ERROR_NS,
-        terms.clone(),
-    )
-    .await
-    .expect("launch");
+    let mut writer = launched_pilot(&w, &records).await;
     let launch = writer.records().await.expect("records")[0]
         .hash()
         .expect("hash");
@@ -10788,19 +11723,7 @@ async fn an_over_ceiling_arrival_after_a_lowered_ceiling_is_a_plain_quarantine()
     };
     let generation = records[0].position.generation();
     let w = world().await;
-    let db = JournalDb::connect(&w.writer_url, "pilot", LEASE)
-        .await
-        .expect("the lease is free");
-    let mut writer = Writer::start_format_2(
-        db,
-        w.store.clone(),
-        generation,
-        records[0].time,
-        TEST_CLOCK_ERROR_NS,
-        terms.clone(),
-    )
-    .await
-    .expect("launch");
+    let mut writer = launched_pilot(&w, &records).await;
     let launch = writer.records().await.expect("records")[0]
         .hash()
         .expect("hash");
@@ -15108,27 +16031,8 @@ async fn pilot_inventory_writes_and_survives_restart_by_replay() {
         .map(|line| Record::parse_line(line["line"].as_str().expect("line")).expect("record"))
         .collect();
     let launch = &records[0];
-    let Body::Launch {
-        custody: Some(terms),
-        ..
-    } = &launch.body
-    else {
-        panic!("launch")
-    };
     let w = world().await;
-    let db = JournalDb::connect(&w.writer_url, "pilot", LEASE)
-        .await
-        .expect("lease");
-    let mut writer = Writer::start_format_2(
-        db,
-        w.store.clone(),
-        launch.position.generation(),
-        launch.time,
-        TEST_CLOCK_ERROR_NS,
-        terms.clone(),
-    )
-    .await
-    .expect("launch");
+    let mut writer = launched_pilot(&w, &records).await;
     for record in records.iter().skip(2) {
         match &record.body {
             Body::AccountOpened => {
@@ -15568,4 +16472,824 @@ async fn a_breach_found_while_archiving_that_cannot_be_recorded_says_so() {
         reader(&w).await.walk_mark().await.expect("the mark").breach,
         None
     );
+}
+
+const W27: u64 = 27;
+const W27_SEND_TXID: &str = "3b3b16a5a1b969cd0b3735af1beb9817eb70da874ec726d8bdf33f1c04258d8f";
+const W27_COIN: &str = "276af67889ad6bca21a584cf9795bff67f58e383ab06bc2c06b1f58f6f068ad3";
+const BTC_HOUSE_MAINNET: &str = "bc1q7qjvwcn0ae943qldvawkmhaatfvtgxes7mym2g";
+const W27_CANCEL_TX: &str = "02000000000101d38a066f8ff5b1062cbc06ab83e3587ff6bf9597cf84a521ca6bad8978f66a270000000000fdffffff01606d000000000000160014f024c7626fee4b5883ed675d6ddfbd5a58b41b300247307bca8c236050041956911135acf6b87960f8ca1097c8becb680f827413c8449a635411ea35e8b291014f23a077c92caca0ce69996e5846559359835fc92227aa2671ec390aa62102384c07f79d6df7f1926200332c286003fec68a81933b40ecf6d3116b979ffeb400000000";
+const W27_CANCEL_TXID: &str = "d6c0254988b9868a66516e9ed77b189d7dc7e3c39036b0c6c5e82d3d3bcd7770";
+const W27_SENT_AT: usize = 32;
+const W27_COMPLETED_AT: usize = 35;
+const STRANGER_SPEND: [u8; 32] = [0x99; 32];
+
+fn txid32(text: &str) -> [u8; 32] {
+    unhex(text).try_into().expect("32 bytes")
+}
+
+fn pilot_now() -> UtcMicros {
+    UtcMicros::new(PILOT_NOW)
+}
+
+/// A proof that attempt 1 of withdrawal 27, the journal's only live send, is dead: spent by
+/// `spender`.
+fn w27_proof(spender: [u8; 32]) -> Vec<ProofAttempt> {
+    vec![ProofAttempt {
+        attempt: 1,
+        spenders: vec![Spender {
+            block: block(870_008),
+            txid: spender,
+        }],
+    }]
+}
+
+/// Withdrawal 27's state, `a001`'s funds and BTC hold, and what the journal owes in BTC: the
+/// books each case compares before and after a report, so a report that credits a claim or
+/// books a fee the rule does not allow shows here.
+fn w27_books(writer: &mut Writer) -> (WithdrawalState, Funds, u128, i128) {
+    let state = writer
+        .account_withdrawals(PILOT_A001)
+        .into_iter()
+        .find(|v| v.id == W27)
+        .expect("withdrawal 27")
+        .state;
+    let funds = writer.engine().funds(PILOT_A001);
+    let held = writer.held(PILOT_A001, Asset::Btc);
+    let owed = writer.cut(Asset::Btc).expect("a cut").owed;
+    (state, funds, held, owed)
+}
+
+/// What a restart must reproduce: the BTC rail's watch, `a001`'s withdrawals, funds and hold.
+fn w27_reads(writer: &Writer) -> String {
+    format!(
+        "{:?}\n{:?}\n{:?}\n{}",
+        writer.watch("BTC/bitcoin"),
+        writer.account_withdrawals(PILOT_A001),
+        writer.engine().funds(PILOT_A001),
+        writer.held(PILOT_A001, Asset::Btc)
+    )
+}
+
+/// Asserts a writer replayed from the launch of the same journal reads as `writer` did.
+async fn replays_alike(w: &World, writer: Writer) {
+    let reads = w27_reads(&writer);
+    writer.release().await.expect("a clean stop");
+    let db = JournalDb::connect(&w.writer_url, "replay", LEASE)
+        .await
+        .expect("the lease is free");
+    let replayed = Writer::start_from_launch(
+        db,
+        w.store.clone(),
+        mainnet_journal()[0].position.generation(),
+        pilot_now(),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("a replay from the launch");
+    assert_eq!(
+        w27_reads(&replayed),
+        reads,
+        "a replay reaches the same state"
+    );
+}
+
+/// Writes the cancel of withdrawal 27's coin to the BTC house, authorized and prepared.
+async fn w27_cancel(writer: &mut Writer) {
+    writer
+        .authorize(
+            PilotKind::AttemptAuthorized {
+                amount: "0".to_owned(),
+                attempt: 2,
+                destination: BTC_HOUSE_MAINNET.to_owned(),
+                fence: 2,
+                id: W27,
+                inputs_or_nonce: fbx_journal::InputsOrNonce::Outpoints(vec![
+                    fbx_journal::Outpoint {
+                        txid: W27_COIN.to_owned(),
+                        vout: 0,
+                    },
+                ]),
+                kind: "cancel".to_owned(),
+            },
+            pilot_now(),
+        )
+        .await
+        .expect("a cancel of the send's coin");
+    writer
+        .prepared(
+            CustodyEvent::Pilot(Box::new(PilotEvent::Prepared {
+                base: Box::new(CustodyEvent::WithdrawalPrepared {
+                    id: W27,
+                    attempt: 2,
+                    kind: AttemptKind::Cancel,
+                    change: None,
+                    expiry: None,
+                    network_fee: 2_000,
+                    tx: unhex(W27_CANCEL_TX),
+                    txid: txid32(W27_CANCEL_TXID),
+                }),
+                fence: 2,
+            })),
+            pilot_now(),
+        )
+        .await
+        .expect("the cancel's signed bytes");
+}
+
+/// Writes an `attempt_resolved` of withdrawal 27's attempt 1 signed by `keys`.
+async fn w27_resolved(
+    writer: &mut Writer,
+    outcome: &str,
+    occurrence: u64,
+    keys: &[SigningKey],
+    nonce: &str,
+) -> Result<Position, WriterError> {
+    let launch = writer.launch_hash().await.expect("the launch hash");
+    let kind = |operators| PilotKind::AttemptResolved {
+        attempt: 1,
+        block: fbx_journal::PilotBlock {
+            hash: "ab".repeat(32),
+            height: 870_009,
+        },
+        evidence: "both operators read the chain".to_owned(),
+        id: W27,
+        nonce: nonce.to_owned(),
+        occurrence,
+        operators,
+        outcome: outcome.to_owned(),
+    };
+    let message = CustodyEvent::Pilot(Box::new(PilotEvent::Kind(kind(Vec::new()))))
+        .mainnet_signed_message(launch, mainnet_journal()[0].position.generation())
+        .expect("a signed mainnet kind");
+    let mut signatures: Vec<PilotSignature> = keys
+        .iter()
+        .map(|key| PilotSignature {
+            operator: operator_key(key).to_string(),
+            signature: signature_hex(key.sign(&message).to_bytes()),
+        })
+        .collect();
+    signatures.sort_by(|a, b| a.operator.cmp(&b.operator));
+    writer
+        .pilot_inventory(
+            CustodyEvent::Pilot(Box::new(PilotEvent::Kind(kind(signatures)))),
+            pilot_now(),
+        )
+        .await
+}
+
+/// Writes withdrawal 27's failure with `proof` and `network_fee`, and asserts it is journaled
+/// alone, moves nothing, and leaves the withdrawal ambiguous with its hold.
+async fn w27_ambiguous(
+    writer: &mut Writer,
+    proof: Vec<ProofAttempt>,
+    network_fee: u128,
+) -> Position {
+    let (_, funds, held, owed) = w27_books(writer);
+    let count = writer.records().await.expect("records").len();
+    let position = writer
+        .failed(W27, proof, network_fee, pilot_now())
+        .await
+        .expect("the report is journaled");
+    let records = writer.records().await.expect("records");
+    assert_eq!(
+        new_records(&records, count).len(),
+        1,
+        "the report alone: no balance block"
+    );
+    assert_eq!(
+        w27_books(writer),
+        (WithdrawalState::Ambiguous, funds, held, owed),
+        "nothing credited back, no fee booked, the hold kept"
+    );
+    assert_eq!(held, 20_000);
+    position
+}
+
+#[tokio::test]
+async fn a_failure_naming_the_paid_send_after_its_completion_leaves_the_hold_ambiguous() {
+    let w = world().await;
+    let mut writer = mainnet_writer(&w, W27_COMPLETED_AT).await;
+    writer
+        .reopened(W27, 1, 1, pilot_now())
+        .await
+        .expect("the completion's block left the chain");
+    w27_ambiguous(&mut writer, w27_proof(txid32(W27_SEND_TXID)), 1_410).await;
+    replays_alike(&w, writer).await;
+}
+
+#[tokio::test]
+async fn a_failure_naming_a_strangers_spender_leaves_the_hold_ambiguous() {
+    let w = world().await;
+    let mut writer = mainnet_writer(&w, W27_SENT_AT).await;
+    let first = w27_ambiguous(&mut writer, w27_proof(STRANGER_SPEND), 0).await;
+    assert_eq!(
+        writer
+            .failed(W27, w27_proof(STRANGER_SPEND), 0, pilot_now())
+            .await
+            .expect("a repeat"),
+        first
+    );
+    refused(
+        "another report the writer cannot relate",
+        writer
+            .failed(W27, w27_proof([0x98; 32]), 0, pilot_now())
+            .await,
+    );
+    refused(
+        "a reversal of an ambiguous failure",
+        writer.failure_reversed(W27, 1, pilot_now()).await,
+    );
+    assert_eq!(w27_books(&mut writer).0, WithdrawalState::Ambiguous);
+    replays_alike(&w, writer).await;
+}
+
+#[tokio::test]
+async fn a_failure_spent_by_our_own_cancel_releases_the_hold_once() {
+    let w = world().await;
+    let mut writer = mainnet_writer(&w, W27_SENT_AT).await;
+    w27_cancel(&mut writer).await;
+    let (_, funds, _, owed) = w27_books(&mut writer);
+    let failure = writer
+        .failed(W27, w27_proof(txid32(W27_CANCEL_TXID)), 2_000, pilot_now())
+        .await
+        .expect("dead by our own cancel");
+    let released = Funds {
+        btc_available: funds.btc_available + 20_000,
+        ..funds
+    };
+    assert_eq!(
+        w27_books(&mut writer),
+        (WithdrawalState::Failed, released, 0, owed - 2_000),
+        "the hold returns once and the house pays the cancel's fee"
+    );
+    assert_eq!(
+        writer
+            .failed(W27, w27_proof(txid32(W27_CANCEL_TXID)), 2_000, pilot_now())
+            .await
+            .expect("a repeat"),
+        failure
+    );
+    assert_eq!(
+        w27_books(&mut writer),
+        (WithdrawalState::Failed, released, 0, owed - 2_000),
+        "a repeat returns nothing more"
+    );
+    replays_alike(&w, writer).await;
+}
+
+#[tokio::test]
+async fn an_ambiguous_withdrawal_fails_on_a_later_proof_that_relates() {
+    let w = world().await;
+    let mut writer = mainnet_writer(&w, W27_SENT_AT).await;
+    w27_cancel(&mut writer).await;
+    w27_ambiguous(&mut writer, w27_proof(STRANGER_SPEND), 0).await;
+    let (_, funds, _, owed) = w27_books(&mut writer);
+    writer
+        .failed(W27, w27_proof(txid32(W27_CANCEL_TXID)), 2_000, pilot_now())
+        .await
+        .expect("a proof that relates");
+    let released = Funds {
+        btc_available: funds.btc_available + 20_000,
+        ..funds
+    };
+    assert_eq!(
+        w27_books(&mut writer),
+        (WithdrawalState::Failed, released, 0, owed - 2_000),
+        "the hold returns once"
+    );
+    assert_eq!(writer.failure_occurrence(W27).expect("withdrawal"), Some(2));
+    replays_alike(&w, writer).await;
+}
+
+#[tokio::test]
+async fn an_ambiguous_withdrawal_needs_both_operators_to_resolve() {
+    let w = world().await;
+    let mut writer = mainnet_writer(&w, W27_SENT_AT).await;
+    w27_ambiguous(&mut writer, w27_proof(STRANGER_SPEND), 0).await;
+    let keys = operators();
+    for (name, signers) in [
+        ("one operator", &keys[..1]),
+        ("the other operator", &keys[1..]),
+    ] {
+        refused(
+            name,
+            w27_resolved(&mut writer, "not_paid", 1, signers, &"1".repeat(32)).await,
+        );
+    }
+    assert_eq!(w27_books(&mut writer).0, WithdrawalState::Ambiguous);
+    let (_, funds, _, owed) = w27_books(&mut writer);
+    w27_resolved(&mut writer, "not_paid", 1, &keys, &"2".repeat(32))
+        .await
+        .expect("both operators found that nothing paid");
+    assert_eq!(
+        w27_books(&mut writer),
+        (
+            WithdrawalState::Failed,
+            Funds {
+                btc_available: funds.btc_available + 20_000,
+                ..funds
+            },
+            0,
+            owed
+        ),
+        "the hold returns and no fee is booked"
+    );
+    refused(
+        "one custody report reversing the failure both operators made",
+        writer.failure_reversed(W27, 1, pilot_now()).await,
+    );
+    refused(
+        "a reopening of the operators' not_paid resolution",
+        writer.reopened(W27, 1, 1, pilot_now()).await,
+    );
+    replays_alike(&w, writer).await;
+}
+
+#[tokio::test]
+async fn an_ambiguous_withdrawal_resolved_paid_by_both_operators_completes() {
+    let w = world().await;
+    let mut writer = mainnet_writer(&w, W27_SENT_AT).await;
+    w27_ambiguous(&mut writer, w27_proof(STRANGER_SPEND), 0).await;
+    let (_, funds, _, owed) = w27_books(&mut writer);
+    w27_resolved(&mut writer, "paid", 1, &operators(), &"3".repeat(32))
+        .await
+        .expect("both operators found the send final");
+    assert_eq!(
+        w27_books(&mut writer),
+        (WithdrawalState::Completed, funds, 0, owed - 21_410),
+        "the hold leaves as paid and the house pays the send's fee"
+    );
+    replays_alike(&w, writer).await;
+}
+
+#[tokio::test]
+async fn an_ambiguous_report_with_a_fee_resolved_not_paid_books_its_fee_once_with_the_house_balance()
+ {
+    let w = world().await;
+    let mut writer = mainnet_writer(&w, W27_SENT_AT).await;
+    w27_ambiguous(&mut writer, w27_proof(txid32(W27_SEND_TXID)), 1_410).await;
+    let (_, funds, _, owed) = w27_books(&mut writer);
+    let count = writer.records().await.expect("records").len();
+    w27_resolved(&mut writer, "not_paid", 1, &operators(), &"4".repeat(32))
+        .await
+        .expect("both operators found that nothing paid");
+    let records = writer.records().await.expect("records");
+    let added = new_records(&records, count);
+    assert_eq!(
+        added.len(),
+        3,
+        "the resolution, the account's balance and the BTC house's: {added:?}"
+    );
+    assert_eq!(added[2].0, Some(ledger_id(Ledger::House, Asset::Btc)));
+    assert_eq!(
+        w27_books(&mut writer),
+        (
+            WithdrawalState::Failed,
+            Funds {
+                btc_available: funds.btc_available + 20_000,
+                ..funds
+            },
+            0,
+            owed - 1_410
+        ),
+        "the hold returns and the report's fee is booked once"
+    );
+    replays_alike(&w, writer).await;
+}
+
+#[tokio::test]
+async fn the_writer_launches_no_pilot_rules_journal() {
+    let rehearsal: serde_json::Value = serde_json::from_str(include_str!(
+        "../../fbx-journal/tests/record_lines_pilot_eth.json"
+    ))
+    .expect("the pilot-eth vectors");
+    let rehearsal_launch = Record::parse_line(
+        rehearsal["journals"][1]["lines"][0]["line"]
+            .as_str()
+            .expect("line"),
+    )
+    .expect("the rehearsal launch");
+    for (what, launch) in [
+        ("a mainnet journal", mainnet_journal().remove(0)),
+        ("a rehearsal journal", rehearsal_launch),
+    ] {
+        let Body::Launch {
+            custody: Some(terms),
+            ..
+        } = &launch.body
+        else {
+            panic!("{what} launches with terms")
+        };
+        let w = world().await;
+        let db = JournalDb::connect(&w.writer_url, "pilot", LEASE)
+            .await
+            .expect("the lease is free");
+        let Err(refused) = Writer::start_format_2(
+            db,
+            w.store.clone(),
+            launch.position.generation(),
+            launch.time,
+            TEST_CLOCK_ERROR_NS,
+            terms.clone(),
+        )
+        .await
+        else {
+            panic!("{what} launched")
+        };
+        assert!(
+            refused.is_refused()
+                && refused
+                    .to_string()
+                    .contains("a pilot-rules journal cannot launch until plan 1zr's slice S6"),
+            "{what}: {refused}"
+        );
+    }
+}
+
+/// The pin of the writer's journal: its launch hash, its generation now and its two keys.
+async fn tool_pin(writer: &mut Writer) -> fbx_operator::Pin {
+    let mut operators = operators().map(|k| OperatorKey::from_bytes(k.verifying_key().to_bytes()));
+    operators.sort();
+    fbx_operator::Pin {
+        launch_hash: writer.launch_hash().await.expect("the launch hash"),
+        generation: writer.head().generation(),
+        mainnet: true,
+        operators,
+    }
+}
+
+/// A record the operator tool drafts and adds the named operators' signatures to.
+fn tool_event(
+    pin: &fbx_operator::Pin,
+    kind: &str,
+    fields: &[(&str, &str)],
+    nonce: u128,
+    signers: &[usize],
+) -> Result<CustodyEvent, fbx_operator::Error> {
+    let fields: Vec<(String, String)> = fields
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect();
+    let mut request = fbx_operator::draft(kind, &fields, pin, nonce).expect("a draft");
+    let message = fbx_operator::message(&request).expect("the message");
+    let keys = operators();
+    for n in signers {
+        fbx_operator::add_signature(
+            &mut request,
+            operator_key(&keys[*n]),
+            keys[*n].sign(&message).to_bytes(),
+        )
+        .expect("a signature");
+    }
+    fbx_operator::event(&request)
+}
+
+fn operator_reads(writer: &Writer) -> String {
+    format!(
+        "{:?}\n{:?}\n{:?}\n{}",
+        ["BTC/bitcoin", "ETH/ethereum", "USDT/ethereum"].map(|r| writer.rail_state(r)),
+        writer.watch("BTC/bitcoin"),
+        writer.account_withdrawals(PILOT_A001),
+        writer.owner_wallet_active(
+            "USDT/ethereum",
+            "0x000000000000000000000000000000000000dead",
+            UtcMicros::new(PILOT_NOW + 26 * 3_600_000_000)
+        )
+    )
+}
+
+#[tokio::test]
+async fn operator_records_the_tool_signs_are_taken_by_the_writer_and_a_replay_reads_the_same() {
+    let w = world().await;
+    let mut writer = mainnet_writer(&w, mainnet_journal().len()).await;
+    let pin = tool_pin(&mut writer).await;
+    let now = pilot_now();
+    for (nonce, (kind, fields, signers)) in (0x4000_u128..).zip([
+        (
+            "pilot_account_enrolled",
+            vec![
+                ("account", "0000000000000000000000000000a003"),
+                ("seat", "maker"),
+            ],
+            vec![0, 1],
+        ),
+        (
+            "owner_wallet_added",
+            vec![
+                ("rail", "USDT/ethereum"),
+                ("address", "0x000000000000000000000000000000000000dead"),
+                ("active_at", "2026-11-22T23:26:40.000000Z"),
+                ("evidence", "0x84f23c5d9433d65103a59de235b469db2d42e681626e76b5dc3225f355aa32d24cf339eb4197f977642761fe84d961b9f011cc7d66d3d5c48491d5ab8c3f93d91b"),
+            ],
+            vec![0, 1],
+        ),
+        ("rail_paused", vec![("rail", "ETH/ethereum")], vec![0]),
+    ]) {
+        writer
+            .pilot_inventory(
+                tool_event(&pin, kind, &fields, nonce, &signers).expect("an event"),
+                now,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{kind}: {e}"));
+    }
+    assert!(
+        !writer.rail_state("ETH/ethereum").paused.is_empty(),
+        "one key paused it"
+    );
+    tool_event(
+        &pin,
+        "rail_resumed",
+        &[("rail", "ETH/ethereum")],
+        0x4010,
+        &[1],
+    )
+    .expect_err("the journal's grammar takes no resume with one key");
+    writer
+        .pilot_inventory(
+            tool_event(
+                &pin,
+                "rail_resumed",
+                &[("rail", "ETH/ethereum")],
+                0x4011,
+                &[0, 1],
+            )
+            .expect("an event"),
+            now,
+        )
+        .await
+        .expect("both keys resume");
+    let mut other = pin.clone();
+    other.generation = Generation::new(pin.generation.get() ^ 1);
+    refused(
+        "a record signed for another generation",
+        writer
+            .pilot_inventory(
+                tool_event(
+                    &other,
+                    "rail_closing",
+                    &[("rail", "ETH/ethereum")],
+                    0x4012,
+                    &[0, 1],
+                )
+                .expect("an event"),
+                now,
+            )
+            .await,
+    );
+    let reads = operator_reads(&writer);
+    writer.release().await.expect("a clean stop");
+    let db = JournalDb::connect(&w.writer_url, "replay", LEASE)
+        .await
+        .expect("the lease is free");
+    let replayed = Writer::start_from_launch(
+        db,
+        w.store.clone(),
+        mainnet_journal()[0].position.generation(),
+        pilot_now(),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("a replay from the launch");
+    assert_eq!(
+        operator_reads(&replayed),
+        reads,
+        "a replay reaches the same state"
+    );
+}
+
+#[tokio::test]
+async fn an_ambiguous_withdrawal_resolved_with_the_tool_s_record_returns_the_hold() {
+    let w = world().await;
+    let mut writer = mainnet_writer(&w, W27_SENT_AT).await;
+    w27_ambiguous(&mut writer, w27_proof(STRANGER_SPEND), 0).await;
+    let pin = tool_pin(&mut writer).await;
+    let resolution = |signers: &[usize], nonce| {
+        tool_event(
+            &pin,
+            "attempt_resolved",
+            &[
+                ("id", "27"),
+                ("attempt", "1"),
+                ("occurrence", "1"),
+                ("outcome", "not_paid"),
+                ("block.hash", &"ab".repeat(32)),
+                ("block.height", "870009"),
+                ("evidence", "both operators read the chain"),
+            ],
+            nonce,
+            signers,
+        )
+    };
+    resolution(&[0], 0x5001).expect_err("the journal's grammar takes no resolution with one key");
+    writer
+        .pilot_inventory(resolution(&[0, 1], 0x5002).expect("an event"), pilot_now())
+        .await
+        .expect("both operators");
+    assert_eq!(w27_books(&mut writer).0, WithdrawalState::Failed);
+    replays_alike(&w, writer).await;
+}
+
+/// The pin of the fixture's journal at its record `PILOT_RESUMED`: its launch hash, that
+/// record's generation and its two keys.
+fn fixture_pin(fixture: &[Record]) -> fbx_operator::Pin {
+    let mut operators = operators().map(|k| operator_key(&k));
+    operators.sort();
+    fbx_operator::Pin {
+        launch_hash: fixture[0].hash().expect("the launch hash"),
+        generation: fixture[PILOT_RESUMED - 1].position.generation(),
+        mainnet: true,
+        operators,
+    }
+}
+
+/// A seat's `deposit_address` the operator tool drafts from `fields` and both operators sign.
+fn tool_seat_body(pin: &fbx_operator::Pin, fields: &[(&str, &str)], nonce: u128) -> Body {
+    let fields: Vec<(String, String)> = fields
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect();
+    let mut request =
+        fbx_operator::draft("deposit_address", &fields, pin, nonce).expect("a seat address");
+    let message = fbx_operator::message(&request).expect("the message");
+    let keys = operators();
+    for key in &keys {
+        fbx_operator::add_signature(
+            &mut request,
+            operator_key(key),
+            key.sign(&message).to_bytes(),
+        )
+        .expect("a signature");
+    }
+    Body::Custody(fbx_operator::event(&request).expect("an event"))
+}
+
+const A002_ETH: &str = "0x7a1f2b3c4d5e60718293a4b5c6d7e8f901234567";
+
+#[tokio::test]
+async fn a_seat_address_the_tool_signs_is_taken_on_replay_and_one_signed_for_another_seat_is_refused()
+ {
+    let fixture = mainnet_journal();
+    let pin = fixture_pin(&fixture);
+    let seat = |account: AccountId, rail: &str, address: &str, index: Option<&str>, nonce| {
+        let account = format!("{:032x}", account.get());
+        let mut fields = vec![
+            ("account", account.as_str()),
+            ("rail", rail),
+            ("address", address),
+        ];
+        fields.extend(index.map(|i| ("index", i)));
+        tool_seat_body(&pin, &fields, nonce)
+    };
+    let w = world().await;
+    let mut writer = try_mainnet_writer_with(
+        &w,
+        &fixture[..PILOT_RESUMED],
+        &[
+            (
+                Some(PILOT_A002),
+                seat(PILOT_A002, "BTC/bitcoin", PILOT_A002_BTC, None, 0x7001),
+            ),
+            (
+                Some(PILOT_A002),
+                seat(PILOT_A002, "USDT/ethereum", A002_ETH, Some("2"), 0x7002),
+            ),
+        ],
+    )
+    .await
+    .expect("the tool-signed seat addresses replay");
+    for (rail, address) in [("BTC/bitcoin", PILOT_A002_BTC), ("USDT/ethereum", A002_ETH)] {
+        assert_eq!(
+            writer.request_address(PILOT_A002, rail).expect("an ask"),
+            AddressAsk::Bound(address.to_owned()),
+            "{rail}: the writer holds the address the tool signed"
+        );
+    }
+    let other = world().await;
+    let refused = try_mainnet_writer_with(
+        &other,
+        &fixture[..PILOT_RESUMED],
+        &[(
+            Some(PILOT_A002),
+            seat(
+                AccountId::new(0xa003),
+                "BTC/bitcoin",
+                PILOT_A002_BTC,
+                None,
+                0x7003,
+            ),
+        )],
+    )
+    .await;
+    let Err(error) = refused else {
+        panic!("signatures made for a003 bound an address to a002");
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("carries both operators' signatures"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn a_signed_record_right_after_a_generation_change_is_taken_alike_by_the_writer_a_replay_and_a_restore()
+ {
+    let w = world().await;
+    let records = mainnet_journal();
+    let mut db = JournalDb::connect(&w.writer_url, "fixture", LEASE)
+        .await
+        .expect("the lease is free");
+    db.append(&records).await.expect("the mainnet journal");
+    let parent = db.tail().await.expect("tail").expect("a tail");
+    let g2 = Generation::new(0x7a2c_4f3b_0c9e_5a8f_1b2c_3d4e_5f60_7182);
+    let (_, recovery) = Chain::recover(g2, parent, RecordFormat::Two, Vec::new(), pilot_now())
+        .expect("a recovery record");
+    db.append(&[recovery]).await.expect("the recovery");
+    db.release()
+        .await
+        .expect("a clean stop gives the lease back");
+    let db = JournalDb::connect(&w.writer_url, "second", LEASE)
+        .await
+        .expect("the lease is free");
+    let mut writer = Writer::start_from_launch(
+        db,
+        w.store.clone(),
+        records[0].position.generation(),
+        pilot_now(),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("a replay across the generation change");
+    assert_eq!(
+        writer.head().generation(),
+        g2,
+        "the head is in generation 2"
+    );
+    let covers = writer
+        .snapshot(pilot_now())
+        .await
+        .expect("a snapshot after the recovery");
+    let pin = tool_pin(&mut writer).await;
+    assert_eq!(pin.generation, g2, "the operators sign for generation 2");
+    for (nonce, (kind, fields, signers)) in (0x6000_u128..).zip([
+        (
+            "pilot_account_enrolled",
+            vec![
+                ("account", "0000000000000000000000000000a003"),
+                ("seat", "maker"),
+            ],
+            vec![0, 1],
+        ),
+        (
+            "owner_wallet_added",
+            vec![
+                ("rail", "USDT/ethereum"),
+                ("address", "0x000000000000000000000000000000000000dead"),
+                ("active_at", "2026-11-22T23:26:40.000000Z"),
+                ("evidence", "0x84f23c5d9433d65103a59de235b469db2d42e681626e76b5dc3225f355aa32d24cf339eb4197f977642761fe84d961b9f011cc7d66d3d5c48491d5ab8c3f93d91b"),
+            ],
+            vec![0, 1],
+        ),
+        ("rail_paused", vec![("rail", "ETH/ethereum")], vec![0]),
+    ]) {
+        writer
+            .pilot_inventory(
+                tool_event(&pin, kind, &fields, nonce, &signers).expect("an event"),
+                pilot_now(),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("the writer takes {kind} in generation 2: {e}"));
+    }
+    let reads = operator_reads(&writer);
+    writer.release().await.expect("a clean stop");
+    let db = JournalDb::connect(&w.writer_url, "replay", LEASE)
+        .await
+        .expect("the lease is free");
+    let replayed = Writer::start_from_launch(
+        db,
+        w.store.clone(),
+        records[0].position.generation(),
+        pilot_now(),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("a replay from the launch takes what the writer took");
+    assert_eq!(
+        operator_reads(&replayed),
+        reads,
+        "a full replay reads the same"
+    );
+    replayed.release().await.expect("a clean stop");
+    let restored = w
+        .start_format_2_with("restore", signed_custody(deposit_rails()))
+        .await
+        .expect("a restore from the snapshot and its tail takes what the writer took");
+    assert_eq!(
+        restored.restored_from(),
+        Some(covers),
+        "it used the snapshot"
+    );
+    assert_eq!(operator_reads(&restored), reads, "a restore reads the same");
 }

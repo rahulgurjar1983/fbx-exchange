@@ -1,0 +1,3243 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "FbatchEx pilot API",
+    "version": "1",
+    "summary": "The public /v1 API of a test-money BTC/USDT exchange with frequent batch auctions.",
+    "description": "The public API of the FbatchEx pilot: a test-money exchange for BTC/USDT that matches orders in frequent batch auctions. All balances are test money; nothing here moves real money. Deposits and withdrawals are not offered to pilot testers.\n\n## How a batch works\nOrders are not matched one by one. The exchange seals a batch on a fixed clock, every `seal_interval_ms` (read it from `GET /v1/markets`). Every order that was accepted before the seal takes part. If buys and sells cross, the whole batch trades at one clearing price, so arriving first inside a batch earns no better price. An order you place belongs to the batch that is open when the exchange accepts it. A reply of `accepted` means the order is on the book for the next seal; it does not mean it has traded. Read the result from `GET /v1/orders/open` (an order still resting) and `GET /v1/history` (its `fill`, with price, lots and fee).\n\n## Units\n- `price` is a whole number of ticks. One tick is 0.01 USDT, so 100000.00 USDT is 10000000.\n- `lots` is a whole number of lots. One lot is 0.0001 BTC.\n- Only limit orders exist: every order has a price. A buy is refused above the edge of the price band; a sell below it. `GET /v1/markets` gives the `reference` price, the `collar_percent` and the `accepted` band (`buy_max`, `sell_min`), as decimal strings in USDT. Convert them to ticks before you send.\n- `tif` is `gtc` (rests, batch after batch, until it fills or you cancel) or `ioc` (takes part in the next batch only, then any unfilled part is cancelled).\n- Balances come as strings: BTC in satoshis (0.00000001 BTC) and USDT in micro-USDT (0.000001 USDT) for the five balance fields. Whole numbers you send are integers from 0 to 2^53 - 1.\n- Fee: `taker_fee_micros` (micro-USDT) is charged once to an order that arrives in a batch and fills in that same batch. A resting order that fills in a later batch pays nothing. A buy reserves the fee with its funds; a sell's fee is taken from its proceeds and never exceeds them.\n\n## Signing a request\nSend these five headers on each call to a route that needs a key. Header names are not case sensitive.\n- `FBX-Key`: the key id, 32 lowercase hex characters.\n- `FBX-Generation`: the `generation` from your latest answer (every answer carries it; `GET /v1/markets` is the usual source), 32 lowercase hex characters. When the exchange recovers it starts a new generation, and requests signed for the old one are refused with `generation`: read `GET /v1/markets` again.\n- `FBX-Timestamp`: Unix time in milliseconds, in decimal. It must be within 5 seconds of the exchange's clock, or the request is refused with `timestamp`.\n- `FBX-Nonce`: a whole number from 1 to 2^53 - 1, in decimal, larger than the nonce of the last request your key sent. A good choice is the current time in microseconds. A repeat or an older one is refused with `nonce`; sign again with a new one. Requests sent at once need distinct, rising nonces.\n- `FBX-Signature`: 64 lowercase hex characters: HMAC-SHA256, keyed with the 32 bytes your 64-hex secret decodes to, over six fields joined by one line feed (byte 0x0A) with none at the end: the generation, the timestamp, the nonce, the HTTP method in upper case, the request target exactly as sent (path plus query), and the lowercase hex SHA-256 of the body bytes (of nothing, for a request with no body).\n\nThe request target must start `/v1/`, use only lowercase letters, digits, `/`, `_` and `-` in the path, and in the query only `key=value` pairs (keys of lowercase letters, digits and `_`; values of letters, digits, `_` and `-`), each key once, with nothing percent-encoded. Anything else is refused with `target`. Do not send `Transfer-Encoding`; frame the body with `Content-Length`.\n\nA key has a scope. `read` keys read; `trade` keys also place, change and cancel orders and claim the faucet. A key may be limited to address ranges, and a key with no ranges remembers up to 64 addresses it is used from. Your keys are made, listed, confirmed and revoked on the page (Account view) with a signed-in session, never with a key.\n\nThe page itself calls the same routes with a session cookie instead of a key; a write then carries the `X-CSRF-Token` the `GET /v1/session` answer gives and the page's `Origin`. An agent should use a key.\n\n## Answers and refusals\nEvery answer is JSON and carries `watermark` (the last record the answer reflects, `{gen, seq}`) and `generation`. A refusal is `{code, message, watermark, generation}` with a typed `code`; the full list, each with its status and plain meaning, is in `x-refusals` and in the `Error` schema. A 503 also carries `Retry-After` in whole seconds and `outcome`: `not_applied` means the request surely changed nothing, so send it again as it was; `unknown` means it may have been applied. Resend an order only with the same `client_id`, signed again with a fresh timestamp and nonce, which returns the first answer and places nothing twice. After an `unknown` answer to a modify, cancel or cancel-all, read `GET /v1/orders/open` and `GET /v1/history` first and never resend blind. A 502 `upstream_lost` from the front means the exchange did not answer and the outcome is unknown.\n\n## Limits\nThere are 20 requests a second for each account (all its keys and sessions together) and 100 requests a second from each address; over a limit the answer is 429 `rate`. An account may have a limited number of open orders (`max_open_orders` in `GET /v1/markets`), and the largest order and the price range are in `limits`.\n\n## Out of scope\nThe `/auth/` routes (sign-up, email verification, sign-in, the second factor, password change, sign-out) are a proxy to the identity service and are not described in this file. The page uses them; an agent uses a key, which is made on the page.\n\n## Test money\n`POST /v1/faucet` gives a test account 10,000 USDT and 0.1 BTC a day when the exchange has the faucet on (`faucet` in `GET /v1/markets`).\n"
+  },
+  "servers": [
+    {
+      "url": "/",
+      "description": "The host that serves this file."
+    }
+  ],
+  "tags": [
+    {
+      "name": "Market"
+    },
+    {
+      "name": "Trading"
+    },
+    {
+      "name": "Account"
+    },
+    {
+      "name": "Keys and session"
+    },
+    {
+      "name": "Health"
+    },
+    {
+      "name": "Funds (not offered)"
+    }
+  ],
+  "paths": {
+    "/v1/status": {
+      "get": {
+        "operationId": "getStatus",
+        "summary": "Is this process serving?",
+        "description": "200 only while this process holds the exchange's writer lease and serves. Otherwise the 503 a trading request would get now, with its `state` (`resuming`, `paused`, `stopped` or `standby`). Poll this while you wait out a `Retry-After`.",
+        "tags": [
+          "Health"
+        ],
+        "x-scope": "none",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Serving.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/v1/live": {
+      "get": {
+        "operationId": "getLive",
+        "summary": "Does this process answer?",
+        "description": "200 with the process's `state` in every state: it says only that the process answers. A process that holds no lease answers 503 to everything else.",
+        "tags": [
+          "Health"
+        ],
+        "x-scope": "none",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "The process answers.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Live"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/markets": {
+      "get": {
+        "operationId": "getMarkets",
+        "summary": "The market, its rules and the price band",
+        "description": "The one public read an agent starts from. It gives the market's tick and lot, the batch interval, the taker fee, the order limits in force, the public reference price with its time, the collar and the band of prices an order is accepted at, and the `generation` to sign for. Never cached.",
+        "tags": [
+          "Market"
+        ],
+        "x-scope": "none",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "The market.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Markets"
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/v1/backup-position": {
+      "get": {
+        "operationId": "getBackupPosition",
+        "summary": "The newest verified backup position",
+        "description": "Where the exchange's records are verified up to in the backup bucket. For monitoring. 503 `backup` until a usable position is known.",
+        "tags": [
+          "Health"
+        ],
+        "x-scope": "none",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "The position.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BackupPosition"
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/v1/balance": {
+      "get": {
+        "operationId": "getBalance",
+        "summary": "The account's balances",
+        "description": "The account's funds. The first five fields are whole-number strings: BTC in satoshis and USDT in micro-USDT. `btc_held` and `usdt_held` are decimal strings in whole units.",
+        "tags": [
+          "Account"
+        ],
+        "x-scope": "read",
+        "security": [
+          {
+            "signature": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The balances.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Balance"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/v1/orders/open": {
+      "get": {
+        "operationId": "getOpenOrders",
+        "summary": "The account's open orders",
+        "description": "Orders resting or waiting for their batch's seal, with the requests queued against them. An order that filled or was cancelled is no longer listed; its end is in the history.",
+        "tags": [
+          "Trading"
+        ],
+        "x-scope": "read",
+        "security": [
+          {
+            "signature": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The open orders.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenOrders"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/v1/orders": {
+      "post": {
+        "operationId": "placeOrder",
+        "summary": "Place a limit order",
+        "description": "Places one limit order in the open batch. `client_id` is yours: a repeat of the same `client_id` returns the first answer and places nothing new, so a lost answer is safe to ask again. The price must be inside the band `GET /v1/markets` gives (`collar`, `no_reference` when there is no reference price), the funds must cover the reserve (`funds`), and a buy and a sell of the same account may not cross (`self_trade`). A rejection is 409 with the reject name as `code`.",
+        "tags": [
+          "Trading"
+        ],
+        "x-scope": "trade",
+        "security": [
+          {
+            "signature": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OrderRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The order is on the book for the next seal.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OrderReply"
+                }
+              }
+            }
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      },
+      "delete": {
+        "operationId": "cancelAllOrders",
+        "summary": "Cancel every open order",
+        "description": "Cancels the account's open orders at once. An order already sealed into a batch that has no outcome yet cannot be cancelled until the outcome: its cancel is queued and applied right after, and is listed under `queued`. Send no body, or `{}`.",
+        "tags": [
+          "Trading"
+        ],
+        "x-scope": "trade",
+        "security": [
+          {
+            "signature": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {},
+                "description": "Empty, or no body at all."
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The orders cancelled now and the ones queued.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CancelAllReply"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/v1/orders/{id}": {
+      "patch": {
+        "operationId": "modifyOrder",
+        "summary": "Change an order's price or size",
+        "description": "Lowering an order's size keeps its place; changing its price or raising its size replaces it with a new order in the open batch and loses its place. `expected` is the remaining size you think the order has: if a fill changed it, the change is refused `changed_by_fill`. A modify of an order sealed into a batch without an outcome is `queued`. Never resend a modify whose answer was lost: read the open orders first.",
+        "tags": [
+          "Trading"
+        ],
+        "x-scope": "trade",
+        "security": [
+          {
+            "signature": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The order id: the whole number a placed order's `order` field gave.",
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ModifyRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The order was changed, replaced or queued.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OrderReply"
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      },
+      "delete": {
+        "operationId": "cancelOrder",
+        "summary": "Cancel one order",
+        "description": "Cancels one open order. If the order is sealed into a batch without an outcome the answer is `queued` and the cancel is applied right after the outcome, unless the outcome filled the order. Send no body, or `{}`.",
+        "tags": [
+          "Trading"
+        ],
+        "x-scope": "trade",
+        "security": [
+          {
+            "signature": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The order id: the whole number a placed order's `order` field gave.",
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {},
+                "description": "Empty, or no body at all."
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The order was cancelled or its cancel queued.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OrderReply"
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/v1/history": {
+      "get": {
+        "operationId": "getHistory",
+        "summary": "The account's records, oldest first",
+        "description": "Every record that belongs to the account: its accepted and rejected orders, fills with their fees, cancels, expiries, balances and faucet credits. Start at `from_gen` and `from_seq` (use the position of the account's first record, or one a previous page's `next` gave) and read on from each page's `next` until it is `null`. Read this to learn what a batch did to your orders: a `fill` entry's body has `order`, `lots`, `price` and `fee`.",
+        "tags": [
+          "Account"
+        ],
+        "x-scope": "read",
+        "security": [
+          {
+            "signature": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "from_gen",
+            "in": "query",
+            "required": true,
+            "description": "The generation of the position to start at, 32 lowercase hex.",
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{32}$"
+            }
+          },
+          {
+            "name": "from_seq",
+            "in": "query",
+            "required": true,
+            "description": "The sequence number to start at.",
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "The most entries to return (default and largest: the maximum).",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A page of records.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HistoryPage"
+                }
+              }
+            }
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/v1/faucet": {
+      "post": {
+        "operationId": "claimFaucet",
+        "summary": "Claim the day's test money",
+        "description": "Credits the account with the faucet's test USDT and BTC, once a day, and opens the account first if needed. A second claim the same day is `faucet_used`. The faucet also stops for the whole exchange at its daily limit (`faucet_paused`), and, while sign-up is open to anyone, for a network that claims too often (`faucet_rate`). Only present when `faucet` is true in `GET /v1/markets`.",
+        "tags": [
+          "Account"
+        ],
+        "x-scope": "trade",
+        "security": [
+          {
+            "signature": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Credited.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DoneReply"
+                }
+              }
+            }
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/v1/feedback": {
+      "post": {
+        "operationId": "sendFeedback",
+        "summary": "Send feedback",
+        "description": "Tells the operator what worked and what did not. Needs no key and no sign-in: send `Content-Type: application/json` and the body below. If the browser also sends a signed-in session's cookie, the feedback carries that account, and `may_reply` says whether the operator may reply to its email; otherwise it is stored without one. The message is plain text of up to 2,000 characters with no `<`, `>` or control characters. Feedback is limited per account and per network in an hour, and for signed-out senders in a day; the faucet has no part in it.",
+        "tags": [
+          "Account"
+        ],
+        "x-scope": "none",
+        "security": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FeedbackRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Stored.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FeedbackReceived"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "415": {
+            "description": "The body is not `application/json`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/v1/rails": {
+      "get": {
+        "operationId": "getRails",
+        "summary": "The deposit and withdrawal rails and their limits",
+        "description": "Not offered to pilot testers. Lists the rails an account could deposit to and withdraw from, with each rail's minimum, state and the day's remaining limits. Do not build on it.",
+        "tags": [
+          "Funds (not offered)"
+        ],
+        "x-scope": "read",
+        "security": [
+          {
+            "signature": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The rails.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Rails"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/v1/deposit-address": {
+      "get": {
+        "operationId": "getDepositAddress",
+        "summary": "Ask for a deposit address",
+        "description": "Not offered to pilot testers. Asks for the account's deposit address on a rail; the answer is `pending` until the address is ready.",
+        "tags": [
+          "Funds (not offered)"
+        ],
+        "x-scope": "read",
+        "security": [
+          {
+            "signature": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "asset",
+            "in": "query",
+            "required": true,
+            "description": "`BTC` or `USDT`.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "network",
+            "in": "query",
+            "required": true,
+            "description": "The rail's network.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The address, or `pending`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DepositAddress"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/v1/deposits": {
+      "get": {
+        "operationId": "listDeposits",
+        "summary": "List the account's deposits",
+        "description": "Not offered to pilot testers. Newest first, in pages: pass the previous page's `next` as `before`.",
+        "tags": [
+          "Funds (not offered)"
+        ],
+        "x-scope": "read",
+        "security": [
+          {
+            "signature": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "before",
+            "in": "query",
+            "required": false,
+            "description": "The `next` of the previous page.",
+            "schema": {
+              "type": "string",
+              "pattern": "^([0-9a-f]{2})+$"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "How many (default 50).",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A page of deposits.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DepositPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/v1/withdrawals": {
+      "get": {
+        "operationId": "listWithdrawals",
+        "summary": "List the account's withdrawals",
+        "description": "Not offered to pilot testers. Newest first, in pages: pass the previous page's `next` as `before`.",
+        "tags": [
+          "Funds (not offered)"
+        ],
+        "x-scope": "read",
+        "security": [
+          {
+            "signature": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "before",
+            "in": "query",
+            "required": false,
+            "description": "The `next` of the previous page.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "How many (default 50).",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A page of withdrawals.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WithdrawalPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      },
+      "post": {
+        "operationId": "createWithdrawal",
+        "summary": "Ask for a withdrawal",
+        "description": "Not offered to pilot testers. Needs a key with the withdraw permission, or a session. `client_id` makes a repeat safe: the same request again answers 200 with the same id.",
+        "tags": [
+          "Funds (not offered)"
+        ],
+        "x-scope": "withdraw",
+        "security": [
+          {
+            "signature": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WithdrawalRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Created.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WithdrawalCreated"
+                }
+              }
+            }
+          },
+          "200": {
+            "description": "The same request was made before.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WithdrawalCreated"
+                }
+              }
+            }
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/v1/withdrawals/{id}": {
+      "delete": {
+        "operationId": "cancelWithdrawal",
+        "summary": "Cancel a withdrawal",
+        "description": "Not offered to pilot testers. Cancels a withdrawal that is still `requested`.",
+        "tags": [
+          "Funds (not offered)"
+        ],
+        "x-scope": "withdraw",
+        "security": [
+          {
+            "signature": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The withdrawal id the create answer gave.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991
+            }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ExpectAccount"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Cancelled.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WithdrawalCancelled"
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/v1/session": {
+      "get": {
+        "operationId": "getSession",
+        "summary": "The signed-in session's account and CSRF token",
+        "description": "For the page. A signed-in session (second factor done) gets its account id, the `csrf` token its writes must carry, and the position its account was opened at. A key is refused (`scope`).",
+        "tags": [
+          "Keys and session"
+        ],
+        "x-scope": "session",
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The session.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Session"
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/v1/keys": {
+      "get": {
+        "operationId": "listKeys",
+        "summary": "List the account's API keys",
+        "description": "With a signed-in session only. Each key's id, scope, ranges, state and the addresses it has been used from. Secrets are never listed. Never cached.",
+        "tags": [
+          "Keys and session"
+        ],
+        "x-scope": "session",
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The keys.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/KeyList"
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      },
+      "post": {
+        "operationId": "createKey",
+        "summary": "Make an API key",
+        "description": "With a signed-in session only (send `X-CSRF-Token` and the page's `Origin`). On the pilot the body is `{scope, ranges}` and the answer carries the new key's `secret` once: store it now, it is never shown again. If the answer is lost, revoke that key and make another.",
+        "tags": [
+          "Keys and session"
+        ],
+        "x-scope": "session",
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/KeyRequest"
+                  },
+                  {
+                    "$ref": "#/components/schemas/KeyRequestWithPermissions"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The new key.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/KeyCreated"
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "The other form of key request: made and active, with its secret.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/KeyDelivered"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "The other form of key request: accepted, not yet active.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/KeyPending"
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/v1/keys/{id}": {
+      "delete": {
+        "operationId": "revokeKey",
+        "summary": "Revoke an API key",
+        "description": "With a signed-in session only. A revoked key refuses every request not yet admitted. 202 with `done: false` means the revoke is accepted but not yet confirmed in the records.",
+        "tags": [
+          "Keys and session"
+        ],
+        "x-scope": "session",
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The key id, 32 lowercase hex characters.",
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{32}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Revoked.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DoneFlag"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "Accepted; not yet confirmed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DoneFlag"
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      },
+      "patch": {
+        "operationId": "changeKeyScopes",
+        "summary": "Change an API key's permissions and ranges",
+        "description": "With a signed-in session only, on the form of key that carries `permissions`.",
+        "tags": [
+          "Keys and session"
+        ],
+        "x-scope": "session",
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The key id, 32 lowercase hex characters.",
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{32}$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/KeyScopesRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Changed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/KeyScopes"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "Accepted; not yet confirmed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/KeyScopes"
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/v1/keys/{id}/confirm": {
+      "post": {
+        "operationId": "confirmKey",
+        "summary": "Confirm a suspended key",
+        "description": "With a signed-in session only. After the exchange recovers from a regional loss every active key is suspended; confirming makes a key active again. Any other state is refused `state`.",
+        "tags": [
+          "Keys and session"
+        ],
+        "x-scope": "session",
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The key id, 32 lowercase hex characters.",
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{32}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Confirmed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DoneFlag"
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/v1/keys/{id}/addresses": {
+      "delete": {
+        "operationId": "clearKeyAddresses",
+        "summary": "Forget the addresses a key was used from",
+        "description": "With a signed-in session only. A key with no ranges remembers up to 64 addresses; clearing them lets it work from new ones.",
+        "tags": [
+          "Keys and session"
+        ],
+        "x-scope": "session",
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The key id, 32 lowercase hex characters.",
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{32}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Cleared.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DoneFlag"
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "signature": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "FBX-Key",
+        "description": "A signed request: five headers `FBX-Key`, `FBX-Generation`, `FBX-Timestamp`, `FBX-Nonce` and `FBX-Signature`. The signature is the lowercase hex HMAC-SHA256, keyed with the key's 32 secret bytes, over generation, timestamp, nonce, METHOD, target and the hex SHA-256 of the body, joined by one line feed. See the description at the top of this file."
+      },
+      "session": {
+        "type": "apiKey",
+        "in": "cookie",
+        "name": "ory_kratos_session",
+        "description": "The page's signed-in session cookie, with the second factor done. A write also sends `X-CSRF-Token` and the page's `Origin`. For people on the page, not for agents."
+      }
+    },
+    "responses": {
+      "BadRequest": {
+        "description": "The request is malformed: `target`, `framing`, `body`, `range` and the others in `x-refusals` with status 400.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "Unauthorized": {
+        "description": "The credentials were refused: `header`, `generation`, `timestamp`, `key`, `signature`, `nonce` or `session`.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "Forbidden": {
+        "description": "The credentials are fine but not allowed here: `scope`, `address`, `aal`, `csrf` or `frozen`.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "NotFound": {
+        "description": "No such order, key or withdrawal for this account.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "Conflict": {
+        "description": "The request was understood and refused: an order's reject name, or another 409 code in `x-refusals`.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "TooManyRequests": {
+        "description": "`rate`: over the account's or the address's request limit. Wait and send again.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "Unavailable": {
+        "description": "The exchange does not serve this request right now. `outcome` says whether it surely changed nothing. Wait `Retry-After` seconds.",
+        "headers": {
+          "Retry-After": {
+            "description": "Whole seconds to wait.",
+            "schema": {
+              "type": "integer"
+            }
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      }
+    },
+    "schemas": {
+      "Position": {
+        "type": "object",
+        "properties": {
+          "gen": {
+            "type": "string",
+            "description": "The generation, 32 lowercase hex.",
+            "pattern": "^[0-9a-f]{32}$"
+          },
+          "seq": {
+            "type": "integer",
+            "description": "The record's sequence number."
+          }
+        },
+        "required": [
+          "gen",
+          "seq"
+        ],
+        "description": "A place in the exchange's records."
+      },
+      "Error": {
+        "type": "object",
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "The typed refusal. Each code's status and meaning are in `x-refusals`.",
+            "enum": [
+              "aal",
+              "account",
+              "account_exists",
+              "address",
+              "already_cancelled",
+              "already_expired",
+              "already_filled",
+              "amount",
+              "backup",
+              "body",
+              "changed_by_fill",
+              "client_id",
+              "clock",
+              "collar",
+              "conflict",
+              "csrf",
+              "cursor",
+              "expect_account",
+              "faucet_closed",
+              "faucet_empty",
+              "faucet_paused",
+              "faucet_rate",
+              "faucet_used",
+              "feedback",
+              "feedback_paused",
+              "feedback_rate",
+              "framing",
+              "frozen",
+              "funds",
+              "generation",
+              "header",
+              "insufficient",
+              "key",
+              "ledger_id",
+              "limit",
+              "mainnet_unavailable",
+              "no_reference",
+              "nonce",
+              "not_enrolled",
+              "not_found",
+              "off_chain",
+              "opening",
+              "outcome_pending",
+              "owner_wallet",
+              "paused",
+              "pending",
+              "permissions",
+              "price",
+              "price_range",
+              "rail",
+              "rail_closing",
+              "range",
+              "rate",
+              "records",
+              "records_unavailable",
+              "records_unavailable_pending",
+              "resuming",
+              "revoked",
+              "scope",
+              "self_trade",
+              "session",
+              "signature",
+              "standby",
+              "state",
+              "stopped",
+              "target",
+              "timestamp",
+              "too_large",
+              "too_many_open",
+              "unavailable",
+              "unknown_account",
+              "unknown_order",
+              "upstream_lost",
+              "value_too_large",
+              "withdrawal",
+              "zero_size"
+            ]
+          },
+          "message": {
+            "type": "string",
+            "description": "Words for a person; do not parse them."
+          },
+          "watermark": {
+            "$ref": "#/components/schemas/Position"
+          },
+          "generation": {
+            "type": "string",
+            "description": "The generation to sign for, 32 lowercase hex."
+          },
+          "outcome": {
+            "type": "string",
+            "enum": [
+              "not_applied",
+              "unknown"
+            ],
+            "description": "On a 503: `not_applied` means the request surely changed nothing; `unknown` means it may have been applied."
+          },
+          "state": {
+            "type": "string",
+            "description": "On a 503 from `GET /v1/status`: what the process is doing."
+          },
+          "recovery": {
+            "$ref": "#/components/schemas/Position",
+            "description": "On `off_chain`: the position to read again from."
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "description": "Every refusal."
+      },
+      "Status": {
+        "type": "object",
+        "properties": {
+          "state": {
+            "type": "string",
+            "description": "`serving`."
+          },
+          "generation": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "state",
+          "generation"
+        ]
+      },
+      "Live": {
+        "type": "object",
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "serving",
+              "resuming",
+              "paused",
+              "stopped",
+              "standby"
+            ]
+          }
+        },
+        "required": [
+          "state"
+        ]
+      },
+      "BackupPosition": {
+        "type": "object",
+        "properties": {
+          "bucket": {
+            "type": "string"
+          },
+          "generation": {
+            "type": "string"
+          },
+          "seq": {
+            "type": "integer"
+          },
+          "hash": {
+            "type": "string"
+          },
+          "verified_at": {
+            "type": "string",
+            "description": "RFC 3339 UTC time."
+          }
+        },
+        "required": [
+          "bucket",
+          "generation",
+          "seq",
+          "hash",
+          "verified_at"
+        ]
+      },
+      "Money": {
+        "type": "object",
+        "properties": {
+          "price": {
+            "type": "string",
+            "description": "A decimal string in USDT."
+          },
+          "time": {
+            "type": "string",
+            "description": "RFC 3339 UTC time."
+          }
+        }
+      },
+      "Markets": {
+        "type": "object",
+        "properties": {
+          "market": {
+            "type": "string",
+            "description": "`BTC/USDT`."
+          },
+          "tick": {
+            "type": "string",
+            "description": "The price step in USDT: `0.01`."
+          },
+          "lot": {
+            "type": "string",
+            "description": "The size step in BTC: `0.0001`."
+          },
+          "seal_interval_ms": {
+            "type": "integer",
+            "description": "Milliseconds between batch seals."
+          },
+          "taker_fee_micros": {
+            "type": "integer",
+            "description": "The fee in micro-USDT an order pays when it arrives in a batch and fills in it."
+          },
+          "max_lots": {
+            "type": "integer",
+            "description": "The largest order, in lots."
+          },
+          "max_open_orders": {
+            "type": "integer",
+            "description": "The most open orders an account may hold."
+          },
+          "max_open_orders_next": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "The limit that starts with the next batch, if one is waiting."
+          },
+          "limits": {
+            "type": "object",
+            "description": "The order limits in force, in CCXT's key names: `amount`, `cost`, `leverage`, `price`, each with `min` and `max` as decimal strings or null."
+          },
+          "limits_next": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "The limits that start with the next batch, if any."
+          },
+          "book_listed": {
+            "type": "object",
+            "description": "The journal's listing of the book: `book`, `tick`, `lot`, `max_lots`."
+          },
+          "reference": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "The public reference price and its time, or null when there is none (every order is then refused `no_reference`).",
+            "properties": {
+              "price": {
+                "type": "string",
+                "description": "Decimal USDT per BTC."
+              },
+              "time": {
+                "type": "string"
+              }
+            }
+          },
+          "collar_percent": {
+            "type": "string",
+            "description": "How far from the reference an order may be priced, in percent, as a decimal string."
+          },
+          "accepted": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "The prices an order is accepted at now: a buy up to `buy_max`, a sell down to `sell_min`, decimal strings in USDT; null with no reference.",
+            "properties": {
+              "buy_max": {
+                "type": "string"
+              },
+              "sell_min": {
+                "type": "string"
+              }
+            }
+          },
+          "generation": {
+            "type": "string",
+            "description": "The generation to sign for, 32 lowercase hex."
+          },
+          "watermark": {
+            "$ref": "#/components/schemas/Position"
+          },
+          "mode": {
+            "type": "string",
+            "description": "The exchange's mode. The pilot says `certification`: test money only."
+          },
+          "faucet": {
+            "type": "boolean",
+            "description": "Whether `POST /v1/faucet` is on."
+          },
+          "rails": {
+            "type": "array",
+            "description": "The funding rails on offer. Pilot testers have none to use.",
+            "items": {
+              "type": "object"
+            }
+          }
+        },
+        "required": [
+          "market",
+          "tick",
+          "lot",
+          "seal_interval_ms",
+          "taker_fee_micros",
+          "max_lots",
+          "max_open_orders",
+          "limits",
+          "book_listed",
+          "reference",
+          "collar_percent",
+          "accepted",
+          "generation",
+          "watermark",
+          "mode",
+          "faucet",
+          "rails"
+        ]
+      },
+      "OrderRequest": {
+        "type": "object",
+        "properties": {
+          "client_id": {
+            "type": "integer",
+            "description": "Your id for this order, 0 to 2^53 - 1. A repeat returns the first answer and places nothing new.",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "side": {
+            "type": "string",
+            "enum": [
+              "buy",
+              "sell"
+            ]
+          },
+          "price": {
+            "type": "integer",
+            "description": "The limit price in ticks of 0.01 USDT.",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "lots": {
+            "type": "integer",
+            "description": "The size in lots of 0.0001 BTC.",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "tif": {
+            "type": "string",
+            "enum": [
+              "gtc",
+              "ioc"
+            ],
+            "description": "`gtc` rests until filled or cancelled; `ioc` takes part in the next batch only."
+          }
+        },
+        "required": [
+          "client_id",
+          "side",
+          "price",
+          "lots",
+          "tif"
+        ]
+      },
+      "ModifyRequest": {
+        "type": "object",
+        "properties": {
+          "price": {
+            "type": "integer",
+            "description": "The new limit price in ticks.",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "lots": {
+            "type": "integer",
+            "description": "The new size in lots.",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "expected": {
+            "type": "integer",
+            "description": "The remaining size in lots you expect the order to have now.",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          }
+        },
+        "required": [
+          "price",
+          "lots",
+          "expected"
+        ]
+      },
+      "OrderReply": {
+        "type": "object",
+        "properties": {
+          "reply": {
+            "type": "string",
+            "enum": [
+              "accepted",
+              "cancelled",
+              "modified",
+              "replaced",
+              "queued"
+            ]
+          },
+          "order": {
+            "type": "integer",
+            "description": "The order id (for `replaced`, the old order)."
+          },
+          "new": {
+            "type": "integer",
+            "description": "On `replaced`: the new order's id."
+          },
+          "watermark": {
+            "$ref": "#/components/schemas/Position"
+          },
+          "generation": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "reply",
+          "order",
+          "watermark",
+          "generation"
+        ]
+      },
+      "CancelAllReply": {
+        "type": "object",
+        "properties": {
+          "cancelled": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            }
+          },
+          "queued": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            }
+          },
+          "watermark": {
+            "$ref": "#/components/schemas/Position"
+          },
+          "generation": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "cancelled",
+          "queued",
+          "watermark",
+          "generation"
+        ]
+      },
+      "DoneReply": {
+        "type": "object",
+        "properties": {
+          "reply": {
+            "type": "string",
+            "enum": [
+              "done"
+            ]
+          },
+          "watermark": {
+            "$ref": "#/components/schemas/Position"
+          },
+          "generation": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "reply",
+          "watermark",
+          "generation"
+        ]
+      },
+      "Balance": {
+        "type": "object",
+        "properties": {
+          "usdt_available": {
+            "type": "string",
+            "description": "Micro-USDT, as a whole-number string."
+          },
+          "usdt_reserved": {
+            "type": "string",
+            "description": "Micro-USDT held by open orders."
+          },
+          "btc_available": {
+            "type": "string",
+            "description": "Satoshis, as a whole-number string."
+          },
+          "btc_reserved": {
+            "type": "string",
+            "description": "Satoshis held by open orders."
+          },
+          "btc_held": {
+            "type": "string",
+            "description": "BTC held for withdrawals, decimal."
+          },
+          "usdt_held": {
+            "type": "string",
+            "description": "USDT held for withdrawals, decimal."
+          },
+          "fee_reserved": {
+            "type": "string",
+            "description": "Micro-USDT reserved for fees on open buys."
+          },
+          "watermark": {
+            "$ref": "#/components/schemas/Position"
+          },
+          "generation": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "usdt_available",
+          "usdt_reserved",
+          "btc_available",
+          "btc_reserved",
+          "btc_held",
+          "usdt_held",
+          "fee_reserved",
+          "watermark",
+          "generation"
+        ]
+      },
+      "OpenOrder": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer"
+          },
+          "side": {
+            "type": "string",
+            "enum": [
+              "buy",
+              "sell"
+            ]
+          },
+          "price": {
+            "type": "integer",
+            "description": "Ticks."
+          },
+          "lots": {
+            "type": "integer",
+            "description": "Lots still open."
+          },
+          "tif": {
+            "type": "string",
+            "enum": [
+              "gtc",
+              "ioc"
+            ]
+          },
+          "batch": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "The batch the order took part in or waits for."
+          },
+          "seq": {
+            "type": "integer",
+            "description": "Its place in the writer's order."
+          },
+          "fee_reserved": {
+            "type": "string",
+            "description": "Micro-USDT, a whole-number string."
+          },
+          "queued": {
+            "type": "array",
+            "description": "Requests waiting for the batch's outcome.",
+            "items": {
+              "type": "object"
+            }
+          }
+        },
+        "required": [
+          "id",
+          "side",
+          "price",
+          "lots",
+          "tif",
+          "batch",
+          "seq",
+          "fee_reserved",
+          "queued"
+        ]
+      },
+      "OpenOrders": {
+        "type": "object",
+        "properties": {
+          "orders": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OpenOrder"
+            }
+          },
+          "watermark": {
+            "$ref": "#/components/schemas/Position"
+          },
+          "generation": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "orders",
+          "watermark",
+          "generation"
+        ]
+      },
+      "HistoryEntry": {
+        "type": "object",
+        "properties": {
+          "position": {
+            "$ref": "#/components/schemas/Position"
+          },
+          "time": {
+            "type": "string",
+            "description": "RFC 3339 UTC time."
+          },
+          "kind": {
+            "type": "string",
+            "description": "The record's kind, such as `order_accepted`, `order_rejected`, `fill`, `order_cancelled`, `order_expired`, `balance`, `faucet_credit`."
+          },
+          "body": {
+            "type": "object",
+            "description": "The record's fields as the journal has them. A `fill` has `order`, `lots`, `price` and `fee`."
+          }
+        },
+        "required": [
+          "position",
+          "time",
+          "kind",
+          "body"
+        ]
+      },
+      "HistoryPage": {
+        "type": "object",
+        "properties": {
+          "entries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/HistoryEntry"
+            }
+          },
+          "next": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Position"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Where to read on, or null when the page was empty."
+          },
+          "watermark": {
+            "$ref": "#/components/schemas/Position"
+          },
+          "generation": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "entries",
+          "next",
+          "watermark",
+          "generation"
+        ]
+      },
+      "Rails": {
+        "type": "object",
+        "properties": {
+          "rails": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "watermark": {
+            "$ref": "#/components/schemas/Position"
+          },
+          "generation": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "rails"
+        ]
+      },
+      "DepositAddress": {
+        "type": "object",
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "pending",
+              "ready"
+            ]
+          },
+          "address": {
+            "type": "string"
+          },
+          "account": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "state",
+          "account"
+        ]
+      },
+      "DepositPage": {
+        "type": "object",
+        "properties": {
+          "pending": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "deposits": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "next": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "account": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "deposits",
+          "next",
+          "account"
+        ]
+      },
+      "WithdrawalPage": {
+        "type": "object",
+        "properties": {
+          "withdrawals": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "next": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "account": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "withdrawals",
+          "next",
+          "account"
+        ]
+      },
+      "WithdrawalRequest": {
+        "type": "object",
+        "properties": {
+          "asset": {
+            "type": "string",
+            "description": "`BTC` or `USDT`."
+          },
+          "network": {
+            "type": "string"
+          },
+          "to": {
+            "type": "string",
+            "description": "The destination address."
+          },
+          "amount": {
+            "type": "string",
+            "description": "A decimal string."
+          },
+          "client_id": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "expect_account": {
+            "type": "string",
+            "description": "Optional: the account id you think you are acting for; a different one is refused `account`."
+          }
+        },
+        "required": [
+          "asset",
+          "network",
+          "to",
+          "amount",
+          "client_id"
+        ]
+      },
+      "ExpectAccount": {
+        "type": "object",
+        "properties": {
+          "expect_account": {
+            "type": "string",
+            "description": "Optional: the account id you think you are acting for; a different one is refused `account`."
+          }
+        },
+        "required": [],
+        "description": "Empty, or only `expect_account`."
+      },
+      "WithdrawalCreated": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer"
+          },
+          "watermark": {
+            "$ref": "#/components/schemas/Position"
+          },
+          "generation": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ]
+      },
+      "WithdrawalCancelled": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "cancelled"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "state"
+        ]
+      },
+      "Session": {
+        "type": "object",
+        "properties": {
+          "account": {
+            "type": "string",
+            "description": "The account id, 32 lowercase hex."
+          },
+          "csrf": {
+            "type": "string",
+            "description": "The token a session's writes send as `X-CSRF-Token`."
+          },
+          "opened": {
+            "$ref": "#/components/schemas/Position"
+          },
+          "watermark": {
+            "$ref": "#/components/schemas/Position"
+          },
+          "generation": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "account",
+          "csrf",
+          "opened",
+          "watermark",
+          "generation"
+        ]
+      },
+      "Key": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "scope": {
+            "type": "string",
+            "enum": [
+              "read",
+              "trade"
+            ]
+          },
+          "ranges": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "creating",
+              "active",
+              "suspended",
+              "revoked"
+            ]
+          },
+          "addresses": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "id",
+          "scope",
+          "ranges",
+          "state",
+          "addresses"
+        ]
+      },
+      "KeyList": {
+        "type": "object",
+        "properties": {
+          "keys": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Key"
+            }
+          },
+          "watermark": {
+            "$ref": "#/components/schemas/Position"
+          },
+          "generation": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "keys"
+        ]
+      },
+      "KeyRequest": {
+        "type": "object",
+        "properties": {
+          "scope": {
+            "type": "string",
+            "enum": [
+              "read",
+              "trade"
+            ]
+          },
+          "ranges": {
+            "type": "array",
+            "description": "Address ranges such as `203.0.113.0/24`; empty for none.",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "scope",
+          "ranges"
+        ],
+        "description": "The pilot's key request."
+      },
+      "KeyRequestWithPermissions": {
+        "type": "object",
+        "properties": {
+          "operation_id": {
+            "type": "string"
+          },
+          "permissions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "ip_ranges": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "withdraw": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "operation_id",
+          "permissions",
+          "ip_ranges",
+          "withdraw"
+        ],
+        "description": "The other form of key request, for deployments that make keys through a record first."
+      },
+      "KeyCreated": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "The key id, 32 lowercase hex."
+          },
+          "secret": {
+            "type": "string",
+            "description": "The secret, 64 lowercase hex, shown once."
+          },
+          "watermark": {
+            "$ref": "#/components/schemas/Position"
+          },
+          "generation": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "secret"
+        ]
+      },
+      "KeyDelivered": {
+        "type": "object",
+        "properties": {
+          "key_id": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          },
+          "secret": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "key_id",
+          "state"
+        ]
+      },
+      "KeyPending": {
+        "type": "object",
+        "properties": {
+          "key_id": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "key_id",
+          "state"
+        ]
+      },
+      "KeyScopesRequest": {
+        "type": "object",
+        "properties": {
+          "permissions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "ip_ranges": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "withdraw": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "permissions",
+          "ip_ranges",
+          "withdraw"
+        ]
+      },
+      "KeyScopes": {
+        "type": "object",
+        "properties": {
+          "key_id": {
+            "type": "string"
+          },
+          "permissions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "ip_ranges": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "withdraw": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "key_id",
+          "permissions",
+          "ip_ranges",
+          "withdraw"
+        ]
+      },
+      "DoneFlag": {
+        "type": "object",
+        "properties": {
+          "done": {
+            "type": "boolean"
+          },
+          "watermark": {
+            "$ref": "#/components/schemas/Position"
+          },
+          "generation": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "done"
+        ]
+      },
+      "FeedbackRequest": {
+        "type": "object",
+        "properties": {
+          "message": {
+            "type": "string",
+            "description": "What you want to say, up to 2,000 characters, with no `<`, `>` or control characters."
+          },
+          "may_reply": {
+            "type": "boolean",
+            "description": "Whether the operator may reply to the email of the signed-in account; ignored when you are not signed in."
+          },
+          "view": {
+            "type": "string",
+            "description": "The page you were on: lower-case letters and hyphens, at most 20, such as `account` or `sign-in`."
+          }
+        },
+        "required": [
+          "message",
+          "may_reply",
+          "view"
+        ],
+        "additionalProperties": false,
+        "description": "A feedback message."
+      },
+      "FeedbackReceived": {
+        "type": "object",
+        "properties": {
+          "received": {
+            "type": "boolean",
+            "description": "Always true."
+          }
+        },
+        "required": [
+          "received"
+        ]
+      }
+    }
+  },
+  "x-refusals": {
+    "aal": {
+      "status": [
+        403
+      ],
+      "meaning": "The session has not completed the second factor. Sign in on the page again with your authenticator code."
+    },
+    "account": {
+      "status": [
+        409
+      ],
+      "meaning": "The request names another account in expect_account than the one these credentials belong to. Nothing was done."
+    },
+    "account_exists": {
+      "status": [
+        409
+      ],
+      "meaning": "This account already exists. Nothing was done."
+    },
+    "address": {
+      "status": [
+        400,
+        403
+      ],
+      "meaning": "400: the withdrawal address is not valid for that network. 403: this key may not be used from this network address, because the address is outside the key's ranges or the key has already been used from 64 addresses; clear them on the Account view."
+    },
+    "already_cancelled": {
+      "status": [
+        409
+      ],
+      "meaning": "The order was cancelled before this request was applied."
+    },
+    "already_expired": {
+      "status": [
+        409
+      ],
+      "meaning": "The order expired before this request was applied. An immediate-or-cancel order does not outlive its batch."
+    },
+    "already_filled": {
+      "status": [
+        409
+      ],
+      "meaning": "The order was filled before this request was applied."
+    },
+    "amount": {
+      "status": [
+        400
+      ],
+      "meaning": "The withdrawal amount is not a valid decimal for the asset, is too small, or is more than the asset allows."
+    },
+    "backup": {
+      "status": [
+        503
+      ],
+      "meaning": "No verified backup position is known yet. Ask again after Retry-After."
+    },
+    "body": {
+      "status": [
+        400
+      ],
+      "meaning": "The body is not JSON of the shape this route takes, a field is missing or of the wrong kind, or a query value is missing. A modify, cancel or cancel-all that sends an op field is refused too."
+    },
+    "changed_by_fill": {
+      "status": [
+        409
+      ],
+      "meaning": "The order's remaining size is not the size your modify expected, because a fill changed it. Read the open orders and decide again."
+    },
+    "client_id": {
+      "status": [
+        400,
+        409
+      ],
+      "meaning": "400: client_id is missing or out of range on a withdrawal. 409: this client_id was used before for a different withdrawal."
+    },
+    "clock": {
+      "status": [
+        503
+      ],
+      "meaning": "The exchange cannot trust its clock right now and wrote nothing. Ask again after Retry-After."
+    },
+    "collar": {
+      "status": [
+        409
+      ],
+      "meaning": "The price is outside the band around the reference price. Read accepted in GET /v1/markets and price inside it."
+    },
+    "conflict": {
+      "status": [
+        409
+      ],
+      "meaning": "The operation id names a different key request than the one made before. Nothing was changed."
+    },
+    "csrf": {
+      "status": [
+        403
+      ],
+      "meaning": "A session's write must carry its CSRF token and the page's Origin. Read GET /v1/session for the token."
+    },
+    "cursor": {
+      "status": [
+        400
+      ],
+      "meaning": "The before value is not one a previous page gave."
+    },
+    "expect_account": {
+      "status": [
+        400
+      ],
+      "meaning": "expect_account is not an account id (32 lowercase hex characters)."
+    },
+    "faucet_closed": {
+      "status": [
+        409
+      ],
+      "meaning": "The faucet has nothing to pay out on this exchange."
+    },
+    "faucet_empty": {
+      "status": [
+        409
+      ],
+      "meaning": "The exchange's faucet account cannot cover the credit right now. Nothing was credited."
+    },
+    "faucet_paused": {
+      "status": [
+        429
+      ],
+      "meaning": "The faucet has paid its limit for the whole exchange today. Try again tomorrow (UTC)."
+    },
+    "faucet_rate": {
+      "status": [
+        429
+      ],
+      "meaning": "Only while sign-up is open to anyone: too many faucet claims from your network in a day. Try again tomorrow."
+    },
+    "faucet_used": {
+      "status": [
+        409
+      ],
+      "meaning": "This account already claimed the faucet today."
+    },
+    "feedback": {
+      "status": [
+        400,
+        415
+      ],
+      "meaning": "400: the feedback is empty, over 2,000 characters, holds `<`, `>` or control characters, or the body or page view is not the one described. 415: the body is not JSON."
+    },
+    "feedback_paused": {
+      "status": [
+        429
+      ],
+      "meaning": "Signed-out feedback is paused for today. Try again tomorrow (UTC), or sign in."
+    },
+    "feedback_rate": {
+      "status": [
+        429
+      ],
+      "meaning": "You have sent a lot of feedback in the last hour. Try again later."
+    },
+    "framing": {
+      "status": [
+        400
+      ],
+      "meaning": "The request's body framing is ambiguous (a Transfer-Encoding header), or the proxy's address header is missing or malformed. Send a body with Content-Length only."
+    },
+    "frozen": {
+      "status": [
+        403,
+        409
+      ],
+      "meaning": "The account owes a debt, so it is frozen and cannot trade or take funds out."
+    },
+    "funds": {
+      "status": [
+        409
+      ],
+      "meaning": "The balance does not cover the order's reserve: price times size for a buy plus the fee reserve, or the size for a sell."
+    },
+    "generation": {
+      "status": [
+        401
+      ],
+      "meaning": "The request was signed for a generation that is not the newest. Read GET /v1/markets for the current generation and sign again."
+    },
+    "header": {
+      "status": [
+        401
+      ],
+      "meaning": "A signing header is missing, repeated or malformed."
+    },
+    "insufficient": {
+      "status": [
+        409
+      ],
+      "meaning": "The amount is more than the account has available."
+    },
+    "key": {
+      "status": [
+        401
+      ],
+      "meaning": "There is no API key with that id."
+    },
+    "ledger_id": {
+      "status": [
+        409
+      ],
+      "meaning": "An account id may not start with ff: that prefix is the exchange's own ledgers."
+    },
+    "limit": {
+      "status": [
+        400,
+        409
+      ],
+      "meaning": "400: the limit value is not a whole number from 1 to 100. 409: the request would pass a daily or flow limit."
+    },
+    "mainnet_unavailable": {
+      "status": [
+        409
+      ],
+      "meaning": "This kind of request is switched off on this exchange. The pilot does not answer it."
+    },
+    "no_reference": {
+      "status": [
+        409
+      ],
+      "meaning": "There is no reference price right now, so no order can be priced against the band. Ask again later."
+    },
+    "nonce": {
+      "status": [
+        401
+      ],
+      "meaning": "The nonce is not above this key's last one, or the key is not active. Sign again with a larger nonce."
+    },
+    "not_enrolled": {
+      "status": [
+        409
+      ],
+      "meaning": "The account is not enrolled for this kind of request."
+    },
+    "not_found": {
+      "status": [
+        404
+      ],
+      "meaning": "No such order, key or route for this account."
+    },
+    "off_chain": {
+      "status": [
+        409
+      ],
+      "meaning": "The position you read from is not on the active chain, because the exchange recovered. Read again from the position in recovery."
+    },
+    "opening": {
+      "status": [
+        503
+      ],
+      "meaning": "The account is being opened. Ask again after Retry-After; nothing was changed that you can rely on yet."
+    },
+    "outcome_pending": {
+      "status": [
+        409
+      ],
+      "meaning": "The last batch's outcome is still being applied. Ask again in a moment."
+    },
+    "owner_wallet": {
+      "status": [
+        409
+      ],
+      "meaning": "The withdrawal address is not one the account may send to."
+    },
+    "paused": {
+      "status": [
+        503
+      ],
+      "meaning": "Withdrawals of this asset are paused by the exchange. Nothing was written. Ask again after Retry-After."
+    },
+    "pending": {
+      "status": [
+        409
+      ],
+      "meaning": "A change to this key is already waiting to be recorded. Try again shortly."
+    },
+    "permissions": {
+      "status": [
+        400
+      ],
+      "meaning": "The key's permissions or address ranges are not valid."
+    },
+    "price": {
+      "status": [
+        503
+      ],
+      "meaning": "No reference price is known. The public routes do not give this code today; it is listed because the 503 type is shared with the exchange's internal routes."
+    },
+    "price_range": {
+      "status": [
+        409
+      ],
+      "meaning": "The price is outside the market's allowed range."
+    },
+    "rail": {
+      "status": [
+        400
+      ],
+      "meaning": "No such deposit or withdrawal rail for this asset and network."
+    },
+    "rail_closing": {
+      "status": [
+        409
+      ],
+      "meaning": "The rail is closing, so this request is not taken."
+    },
+    "range": {
+      "status": [
+        400
+      ],
+      "meaning": "A number is outside its range (a whole number from 0 to 2^53 - 1), or from_gen is not the generation at that position."
+    },
+    "rate": {
+      "status": [
+        429
+      ],
+      "meaning": "Over the request limit for the account, the address, or key and withdrawal management. Wait and send again."
+    },
+    "records": {
+      "status": [
+        503
+      ],
+      "meaning": "The archive of records is unavailable, so a funds read or write is refused. Ask again after Retry-After."
+    },
+    "records_unavailable": {
+      "status": [
+        503
+      ],
+      "meaning": "The records are unavailable, so trading is paused and nothing was written. Ask again after Retry-After."
+    },
+    "records_unavailable_pending": {
+      "status": [
+        503
+      ],
+      "meaning": "The records became unavailable while the request waited; it may have been applied. For an order, resend with the same client_id; otherwise read open orders and history first."
+    },
+    "resuming": {
+      "status": [
+        503
+      ],
+      "meaning": "The exchange is catching up on batches it missed. Only cancels are taken. Nothing was written. Ask again after Retry-After."
+    },
+    "revoked": {
+      "status": [
+        409
+      ],
+      "meaning": "The key is revoked."
+    },
+    "scope": {
+      "status": [
+        403
+      ],
+      "meaning": "The key lacks the permission this route needs, or a key was used on a route that takes a signed-in session."
+    },
+    "self_trade": {
+      "status": [
+        409
+      ],
+      "meaning": "The order would cross another open order of the same account. Cancel one first."
+    },
+    "session": {
+      "status": [
+        401
+      ],
+      "meaning": "There is no active, verified session behind the cookie."
+    },
+    "signature": {
+      "status": [
+        401
+      ],
+      "meaning": "The signature does not match. Check the message fields, their order, the target and the body bytes you signed."
+    },
+    "standby": {
+      "status": [
+        503
+      ],
+      "meaning": "This process is a standby and does not hold the writer lease. Ask again after Retry-After."
+    },
+    "state": {
+      "status": [
+        409
+      ],
+      "meaning": "The key is not in the state this change needs (only a suspended key is confirmed), or the withdrawal is already past requested."
+    },
+    "stopped": {
+      "status": [
+        503
+      ],
+      "meaning": "The writer has stopped or lost its lease. The request may have been applied; ask again after Retry-After and read before you resend."
+    },
+    "target": {
+      "status": [
+        400
+      ],
+      "meaning": "The request target is outside the allowed form: /v1/ then lowercase path, and a query of plain key=value pairs with nothing percent-encoded."
+    },
+    "timestamp": {
+      "status": [
+        401
+      ],
+      "meaning": "The timestamp is more than 5 seconds from the exchange's clock. Sign again with the current time in milliseconds."
+    },
+    "too_large": {
+      "status": [
+        409
+      ],
+      "meaning": "The order is larger than the largest order the market allows."
+    },
+    "too_many_open": {
+      "status": [
+        409
+      ],
+      "meaning": "The account already has the most open orders it may have."
+    },
+    "unavailable": {
+      "status": [
+        503
+      ],
+      "meaning": "A part the request needs did not answer in time. The request may have been applied; ask again after Retry-After and read before you resend."
+    },
+    "unknown_account": {
+      "status": [
+        409
+      ],
+      "meaning": "There is no account with that id."
+    },
+    "unknown_order": {
+      "status": [
+        409
+      ],
+      "meaning": "No such open order for this account."
+    },
+    "upstream_lost": {
+      "status": [
+        502
+      ],
+      "meaning": "The front could not get an answer from the exchange. The outcome is unknown; read before you resend."
+    },
+    "value_too_large": {
+      "status": [
+        409
+      ],
+      "meaning": "The order's value, price times size, is above the market's limit."
+    },
+    "withdrawal": {
+      "status": [
+        400,
+        404
+      ],
+      "meaning": "No such withdrawal for this account (404), or the id is not a valid withdrawal id (400)."
+    },
+    "zero_size": {
+      "status": [
+        409
+      ],
+      "meaning": "The size is zero."
+    }
+  }
+}

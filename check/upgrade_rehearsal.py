@@ -1,0 +1,637 @@
+import argparse
+import http.client
+import json
+import os
+import re
+import secrets
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
+RELEASE_FILE = Path("deploy") / "aws" / "pilot-release"
+FULL_SHA = re.compile(r"[0-9a-f]{40}")
+SOCAT = "alpine/socat@sha256:7f9a06753033f2b7de18edc2353f2c15153413d95a039163c6db270fc7a6c3b0"
+LISTENERS = {8080, 8081}
+CYCLES = 40
+LABELS = ("alice", "bob", "carol", "dave")
+
+NAMES = {
+    "U2": "the volumes are kept across compose down",
+    "U3": "the new exchange image runs and was never restarted",
+    "U4": "the new exchange serves /v1/markets within START_BOUND of its process start",
+    "U5": "every earlier migration version is kept in order and each new one applied once, in both databases",
+    "U6": "no table or column of either database is removed or retyped",
+    "U7": "the journal chain has no gap, bad hash or bad prev, loses no row, and the lease epoch is plus 1",
+    "U8": "accounts, API keys, Kratos identities and active Kratos sessions are unchanged",
+    "U9": "every user's session, account and sign-in survive",
+    "U10": "every user's open orders are unchanged",
+    "U11": "every user's balance is unchanged",
+    "U12": "old API keys still read, and a new order is accepted",
+    "U13": "/v1/status and /v1/live are unchanged and /v1/markets loses no field",
+    "U14": "sign-up without an invite is refused as before and open registration is not on",
+    "U15": "only 8080 and 8081 listen, no extra listener setting, nothing published on all interfaces",
+    "U16": "the exchange log has no error, panic or fatal line",
+}
+CHECK_IDS = list(NAMES)
+
+
+class Refusal(Exception):
+    pass
+
+
+def git(root, *args):
+    r = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, check=False)
+    return r.returncode, r.stdout.strip(), r.stderr.strip()
+
+
+def release_pair(root, from_sha, to):
+    root = Path(root)
+    if from_sha is None:
+        path = root / RELEASE_FILE
+        try:
+            text = path.read_text()
+        except OSError as e:
+            raise Refusal(f"{RELEASE_FILE} is unreadable: {e}") from e
+        if not re.fullmatch(r"[0-9a-f]{40}\n", text):
+            raise Refusal(f"{RELEASE_FILE} must hold one full 40-hex commit and a newline, not {text[:60]!r}")
+        from_sha = text.strip()
+    for name, sha in (("from", from_sha), ("to", to)):
+        if not FULL_SHA.fullmatch(sha):
+            raise Refusal(f"the {name} release {sha!r} is not a full 40-hex commit")
+        if git(root, "cat-file", "-e", f"{sha}^{{commit}}")[0] != 0:
+            raise Refusal(f"the {name} release {sha} is not a commit in this clone; fetch the history")
+    rc, _, err = git(root, "merge-base", "--is-ancestor", from_sha, to)
+    if rc == 1:
+        raise Refusal(f"the pilot's release {from_sha} is not an ancestor of {to}: a rollout only goes forward")
+    if rc != 0:
+        raise Refusal(f"git merge-base --is-ancestor exited {rc}: {err}")
+    return from_sha, to
+
+
+def parse_chain(text):
+    return dict(p.split("=", 1) for p in text.split())
+
+
+def versions(text):
+    return [int(v) for v in text.split(",") if v]
+
+
+def judge(before, after, facts):
+    out = {i: [] for i in CHECK_IDS}
+    want = sorted([f"{facts['project']}_minio", f"{facts['project']}_postgres"])
+    if sorted(facts["volumes"]) != want:
+        out["U2"].append(f"volumes {sorted(facts['volumes'])}, want {want}")
+    if facts["running_image_id"] != facts["to_image_id"]:
+        out["U3"].append(f"the exchange runs {facts['running_image_id']}, not the to image {facts['to_image_id']}")
+    if facts["restarts"] != "0":
+        out["U3"].append(f"RestartCount {facts['restarts']}, want 0")
+    if not facts["from_start_s"] < facts["bound_s"]:
+        out["U4"].append(f"served {facts['from_start_s']:.1f} s after its process started, bound {facts['bound_s']:g} s")
+    for key in ("refinery_journal", "refinery_identity"):
+        b, a = versions(before[key]), versions(after[key])
+        extra = a[len(b):]
+        if a[:len(b)] != b:
+            out["U5"].append(f"{key}: {after[key]} does not keep {before[key]} in order")
+        elif extra != sorted(set(extra)) or (extra and extra[0] <= b[-1]):
+            out["U5"].append(f"{key}: new versions {extra} are not each applied once after {b[-1]}")
+    for key in ("schema_journal", "schema_identity"):
+        gone = sorted(set(before[key]) - set(after[key]))
+        if gone:
+            out["U6"].append(f"{key} lost {gone[:5]}")
+    cb, ca, cf = parse_chain(before["chain"]), parse_chain(after["chain"]), parse_chain(facts["final_chain"])
+    for label, c in (("after the upgrade", ca), ("after new traffic", cf)):
+        if c["gaps"] != "0" or c["bad_hash"] != "0" or c["bad_prev"] != "0" or c["count"] != c["max"]:
+            out["U7"].append(f"chain {label}: {c}")
+    if int(ca["count"]) < int(cb["count"]):
+        out["U7"].append(f"journal rows {cb['count']} -> {ca['count']}")
+    eb, ea = int(before["lease"].split("|")[0]), int(after["lease"].split("|")[0])
+    step = facts.get("epoch_step", 1)
+    if ea != eb + step:
+        out["U7"].append(f"lease epoch {eb} -> {ea}, want plus {step}")
+    for key in ("accounts", "api_keys", "kratos_identities", "kratos_sessions_active"):
+        if before[key] != after[key]:
+            out["U8"].append(f"{key} {before[key]} -> {after[key]}")
+    for name, b in before["users"].items():
+        a = after["users"][name]
+        for key in ("session", "account", "whoami"):
+            if a[key] != b[key]:
+                out["U9"].append(f"{name} {key} {b[key]} -> {a[key]}")
+        if (a["orders_status"], a["orders"]) != (b["orders_status"], b["orders"]):
+            out["U10"].append(f"{name} open orders {b['orders']} -> {a['orders']} ({a['orders_status']})")
+        if (a["balance_status"], a["balance"]) != (b["balance_status"], b["balance"]):
+            out["U11"].append(f"{name} balance {b['balance']} -> {a['balance']} ({a['balance_status']})")
+    if facts["read_key_status"] != 200 or not facts["read_key_same"]:
+        out["U12"].append(f"the read key made before reads {facts['read_key_status']}, same answer {facts['read_key_same']}")
+    if facts["trade_key_status"] != 200 or facts["trade_key_orders"] != facts["bob_orders_before"]:
+        out["U12"].append(f"the trade key reads {facts['trade_key_status']} with {facts['trade_key_orders']} orders, want {facts['bob_orders_before']}")
+    if facts["new_order_status"] != 200 or facts["new_order_reply"] != "accepted":
+        out["U12"].append(f"a new order answered {facts['new_order_status']} {facts['new_order_reply']}")
+    po, pn = facts["probes_old"], facts["probes_new"]
+    for path in ("/v1/status", "/v1/live"):
+        if po[path] != pn[path]:
+            out["U13"].append(f"{path} {po[path]} -> {pn[path]}")
+    lost = sorted(set(po["/v1/markets"]["shape"]) - set(pn["/v1/markets"]["shape"]))
+    if lost or pn["/v1/markets"]["status"] != 200:
+        out["U13"].append(f"/v1/markets status {pn['/v1/markets']['status']}, lost fields {lost}")
+    so, sn = po["uninvited_signup"], pn["uninvited_signup"]
+    if sn["status"] == 200 or sn != so:
+        out["U14"].append(f"uninvited sign-up answered {so} before and {sn} after")
+    env = facts["env"].splitlines()
+    if "FBX_OPEN_REGISTRATION=true" in env:
+        out["U14"].append("FBX_OPEN_REGISTRATION=true")
+    if not any(line.startswith("FBX_REGISTRATION_INVITES=") for line in env):
+        out["U14"].append("FBX_REGISTRATION_INVITES is not set")
+    if set(facts["ports"]) != LISTENERS:
+        out["U15"].append(f"listening ports {sorted(set(facts['ports']))}, want {sorted(LISTENERS)}")
+    extra = [line for line in env if "_LISTEN=" in line and not line.startswith("FBX_LISTEN=127.0.0.1:")]
+    if extra:
+        out["U15"].append(f"listener settings {[line.split('=')[0] for line in extra]}")
+    if re.search(r"0\.0\.0\.0:|:::", facts["published"]):
+        out["U15"].append(f"published on all interfaces: {facts['published']}")
+    if facts["log_bad"]:
+        out["U16"].append(f"{len(facts['log_bad'])} line(s): {facts['log_bad'][:2]}")
+    return out
+
+
+def report(results, stage):
+    for i in CHECK_IDS:
+        print(f"{'FAIL' if results[i] else 'PASS'} {stage} {i} {NAMES[i]}{': ' + '; '.join(results[i])[:400] if results[i] else ''}", flush=True)
+    return sorted(i for i in CHECK_IDS if results[i])
+
+
+def say(*a):
+    print(f"[{time.strftime('%H:%M:%S', time.gmtime())}Z]", *a, flush=True)
+
+
+def die(message):
+    sys.exit(f"FAIL: {message}")
+
+
+def docker(*args, timeout=600, input=None):
+    return subprocess.run(["docker", *args], capture_output=True, text=True, timeout=timeout, check=False, input=input)
+
+
+def tools():
+    for tool in ("docker", "git", "openssl", "tar", "bash"):
+        if shutil.which(tool) is None:
+            die(f"{tool} is required")
+    if docker("compose", "version").returncode != 0:
+        die("docker compose is required")
+    if docker("buildx", "version").returncode != 0:
+        die("docker buildx is required: docker build --build-context needs it")
+
+
+def snapshot_value(tree):
+    m = re.search(r'^x-debian-snapshot: &debian-snapshot "(\d{8}T\d{6}Z)"$', (tree / "deploy" / "compose.yaml").read_text(), re.M)
+    if not m:
+        die(f"{tree}/deploy/compose.yaml names no x-debian-snapshot")
+    return m.group(1)
+
+
+def build(tree, context, tag, dockerfile=None):
+    cmd = ["build", "--quiet", "-t", tag, "--build-arg", f"DEBIAN_SNAPSHOT={snapshot_value(tree)}",
+           "--build-context", f"snapshot={tree / 'deploy' / 'snapshot'}"]
+    if dockerfile:
+        cmd += ["-f", str(dockerfile)]
+    t0 = time.monotonic()
+    r = docker(*cmd, str(context), timeout=3600)
+    if r.returncode != 0:
+        die(f"docker build {tag} exited {r.returncode}: {(r.stdout + r.stderr)[-1500:]}")
+    say(f"built {tag} in {time.monotonic() - t0:.0f} s")
+
+
+def export_tree(sha, dest):
+    git_archive = subprocess.Popen(["git", "-C", str(ROOT), "archive", sha], stdout=subprocess.PIPE)
+    r = subprocess.run(["tar", "-x", "-C", str(dest)], stdin=git_archive.stdout, capture_output=True, check=False)
+    git_archive.stdout.close()
+    if git_archive.wait() != 0 or r.returncode != 0:
+        die(f"git archive {sha} | tar -x failed: {r.stderr.decode()[-300:]}")
+
+
+def start_bound_s():
+    text = (ROOT / "crates" / "fbx-budget" / "src" / "lib.rs").read_text()
+    found = re.findall(r"^pub const START_BOUND: Duration = ms\(([0-9_]+)\);$", text, re.M)
+    if len(found) != 1:
+        die("crates/fbx-budget/src/lib.rs does not define START_BOUND as ms(...) once")
+    return int(found[0].replace("_", "")) / 1000
+
+
+def free_port():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
+def bare(x):
+    if isinstance(x, dict):
+        return {k: bare(v) for k, v in x.items() if k not in ("watermark", "generation")}
+    if isinstance(x, list):
+        return [bare(v) for v in x]
+    return x
+
+
+def shape(x, prefix=""):
+    out = set()
+    if isinstance(x, dict):
+        for key, v in x.items():
+            out.add(prefix + "." + key)
+            out |= shape(v, prefix + "." + key)
+    elif isinstance(x, list):
+        for v in x[:1]:
+            out |= shape(v, prefix + "[]")
+    return out
+
+
+CHAIN_SQL = """
+SELECT 'count=' || count(*) || ' max=' || max(seq) || ' gaps=' || count(*) FILTER (WHERE ls IS NOT NULL AND seq <> ls + 1)
+ || ' bad_hash=' || count(*) FILTER (WHERE hash <> sha256(convert_to(line, 'UTF8')))
+ || ' bad_prev=' || count(*) FILTER (WHERE ls IS NOT NULL AND (line::jsonb)->>'prev' <> encode(lh, 'hex'))
+ || ' gens=' || count(DISTINCT generation) || ' epochs=' || min(epoch) || '..' || max(epoch)
+FROM (SELECT seq, hash, line, generation, epoch, lag(seq) OVER (ORDER BY seq) ls, lag(hash) OVER (ORDER BY seq) lh FROM journal) t
+"""
+SCHEMA_SQL = ("SELECT string_agg(table_name || '.' || column_name || ':' || data_type, E'\\n' ORDER BY table_name, column_name) "
+              "FROM information_schema.columns WHERE table_schema = 'public'")
+HISTORY_SQL = "SELECT string_agg(version::text, ',' ORDER BY version) FROM refinery_schema_history"
+
+PLANT_SQL = {
+    "destructive_migration": ("identity", "SET lock_timeout = '20s'; ALTER TABLE public.api_key_address DROP COLUMN address"),
+}
+
+
+class Rehearsal:
+    def __init__(self, pil, k, project, env, invites, keys, plants):
+        self.pil, self.k, self.project, self.env, self.invites, self.keys, self.plants = pil, k, project, env, invites, keys, plants
+        self.stack = pil.Stack(project, env, invites)
+        original = pil.v1
+
+        def retrying(stack, c, method, path, body=None):
+            deadline = time.monotonic() + 120
+            while True:
+                status, answer = original(stack, c, method, path, body)
+                held = status == 503 and isinstance(answer, dict) and answer.get("code") in ("resuming", "opening")
+                if not held or time.monotonic() > deadline:
+                    return status, answer
+                time.sleep(1)
+
+        pil.v1 = retrying
+        self.exchange = f"{project}-exchange-1"
+        self.users = {}
+        self.helpers = []
+
+    def compose(self, *args, timeout=600):
+        return self.stack.compose(*args, timeout=timeout)
+
+    def psql(self, db, sql):
+        r = self.compose("exec", "-T", "postgres", "psql", "-q", "-U", "postgres", "-d", db, "-tA", "-v", "ON_ERROR_STOP=1", "-c", sql)
+        if r.returncode != 0:
+            die(f"psql {db}: {r.stderr[-500:]}")
+        return r.stdout.strip()
+
+    def v1(self, c, method, path, body=None):
+        return self.pil.v1(self.stack, c, method, path, body)
+
+    def raw(self, method, path):
+        host, port = re.fullmatch(r"http://([^:]+):(\d+)", self.stack.base).groups()
+        conn = http.client.HTTPConnection(host, int(port), timeout=15)
+        try:
+            conn.request(method, path)
+            r = conn.getresponse()
+            return r.status, {a.lower(): v for a, v in r.getheaders()}, r.read()
+        finally:
+            conn.close()
+
+    def markets(self):
+        try:
+            status, _, body = self.raw("GET", "/v1/markets")
+            return status, json.loads(body or b"null")
+        except (OSError, ValueError, http.client.HTTPException):
+            return None, None
+
+    def populate(self):
+        status, m = None, None
+        deadline = time.monotonic() + 180
+        while time.monotonic() < deadline:
+            status, m = self.markets()
+            if status == 200 and ((m or {}).get("reference") or {}).get("price"):
+                break
+            time.sleep(2)
+        else:
+            die("the from release never served /v1/markets with a reference price")
+        ticks = int(float(m["reference"]["price"]) * 100)
+        self.ticks = ticks
+        for label in LABELS:
+            u, err = self.pil.enrolled_user(self.stack, label)
+            if err:
+                die(err)
+            _, sess = self.v1(u["client"], "GET", "/v1/session")
+            u["account"] = sess.get("account")
+            if not u["account"]:
+                die(f"{label}'s session opened no account")
+            if label != "dave":
+                st, _ = self.v1(u["client"], "POST", "/v1/faucet")
+                if st != 200:
+                    die(f"{label}'s faucet claim answered {st}")
+            self.users[label] = u
+        a, b, c = self.users["alice"], self.users["bob"], self.users["carol"]
+        self.order_ids = {}
+        for who, side, f, cid in ((a, "buy", 0.95, 1), (a, "buy", 0.94, 2), (b, "sell", 1.05, 3), (c, "buy", 0.97, 4)):
+            st, ans = self.v1(who["client"], "POST", "/v1/orders", {"client_id": cid, "side": side, "price": int(ticks * f), "lots": 2, "tif": "gtc"})
+            if st != 200 or ans.get("reply") != "accepted":
+                die(f"a resting {side} order answered {st} {ans}")
+            who.setdefault("orders", []).append(ans.get("order"))
+        st1, _ = self.v1(a["client"], "POST", "/v1/orders", {"client_id": 9, "side": "buy", "price": ticks, "lots": 1, "tif": "gtc"})
+        st2, _ = self.v1(b["client"], "POST", "/v1/orders", {"client_id": 9, "side": "sell", "price": ticks, "lots": 1, "tif": "gtc"})
+        if st1 != 200 or st2 != 200:
+            die(f"the crossing pair answered {st1} {st2}")
+        for i in range(CYCLES):
+            st, ans = self.v1(b["client"], "POST", "/v1/orders", {"client_id": 100 + i, "side": "sell", "price": int(ticks * 1.2), "lots": 1, "tif": "gtc"})
+            if st == 200 and isinstance(ans, dict) and ans.get("order"):
+                self.v1(b["client"], "DELETE", f"/v1/orders/{ans['order']}")
+        for who, scope, name in ((a, "read", "read"), (b, "trade", "trade")):
+            r = self.compose("exec", "-T", "exchange", "fbx-exchange", "key", "create", "--account", who["account"], "--scope", scope)
+            if r.returncode != 0:
+                die(f"key create {scope}: {r.stderr[-300:]}")
+            path = self.keys / f"{name}.json"
+            self.pil.page_e2e.private(path, r.stdout.strip())
+            setattr(self, f"{name}_key", path)
+        st, ob = self.pil.signed_ready(self.stack.base, str(self.read_key), "GET", "/v1/balance")
+        if st != 200:
+            die(f"the read key reads {st}")
+        self.old_key_balance = bare(ob)
+        time.sleep(4)
+
+    def measure(self):
+        s = {"chain": self.psql("journal", CHAIN_SQL),
+             "accounts": self.psql("identity", "SELECT count(*) FROM account"),
+             "api_keys": self.psql("identity", "SELECT count(*) || '|' || md5(string_agg(encode(id, 'hex') || state || permissions::text, ',' ORDER BY id)) FROM api_key"),
+             "refinery_journal": self.psql("journal", HISTORY_SQL),
+             "refinery_identity": self.psql("identity", HISTORY_SQL),
+             "kratos_identities": self.psql("kratos", "SELECT count(*) FROM identities"),
+             "kratos_sessions_active": self.psql("kratos", "SELECT count(*) FILTER (WHERE active AND expires_at > now()) FROM sessions"),
+             "lease": self.psql("journal", "SELECT epoch || '|' || holder FROM lease"),
+             "schema_journal": sorted(self.psql("journal", SCHEMA_SQL).splitlines()),
+             "schema_identity": sorted(self.psql("identity", SCHEMA_SQL).splitlines()),
+             "users": {}}
+        for name, u in self.users.items():
+            s1, sess = self.pil.v1(self.stack, u["client"], "GET", "/v1/session")
+            s2, orders = self.pil.v1(self.stack, u["client"], "GET", "/v1/orders/open")
+            s3, bal = self.pil.v1(self.stack, u["client"], "GET", "/v1/balance")
+            s4, _ = u["client"].call("GET", "/sessions/whoami")
+            s["users"][name] = {"session": s1, "account": sess.get("account") if isinstance(sess, dict) else None, "whoami": s4,
+                                "orders_status": s2, "orders": bare(orders), "balance_status": s3, "balance": bare(bal)}
+        return s
+
+    def probes(self):
+        out = {}
+        for path in ("/v1/status", "/v1/live", "/v1/markets"):
+            st, h, body = self.raw("GET", path)
+            try:
+                j = json.loads(body)
+            except ValueError:
+                j = None
+            out[path] = {"status": st, "shape": sorted(shape(j)), "headers": {a: h.get(a) for a in ("content-type", "cache-control", "x-content-type-options")}}
+        c = self.k.Client(self.stack.auth)
+        status, answer = self.pil.join(c, f"stranger-{secrets.token_hex(4)}@example.test", secrets.token_urlsafe(18))
+        out["uninvited_signup"] = {"status": status, "answer": json.dumps(answer, sort_keys=True)[:300]}
+        return out
+
+    def environment(self):
+        envs = docker("inspect", "-f", "{{range .Config.Env}}{{println .}}{{end}}", self.exchange).stdout
+        tcp = docker("exec", self.exchange, "cat", "/proc/net/tcp", "/proc/net/tcp6").stdout
+        ports = sorted({int(line.split()[1].split(":")[1], 16) for line in tcp.splitlines()[1:]
+                        if len(line.split()) > 3 and line.split()[3] == "0A" and line.split()[1].split(":")[0] != "0B00007F"})
+        published = docker("ps", "--filter", f"label=com.docker.compose.project={self.project}", "--format", "{{.Ports}}").stdout
+        log = docker("logs", self.exchange)
+        bad = [ln for ln in (log.stdout + log.stderr).splitlines() if re.search(r"(?i)\b(error|panic|fatal)\b", ln)]
+        return {"env": envs, "ports": ports, "published": published.strip(), "log_bad": bad}
+
+    def facts(self, carried):
+        info = docker("inspect", "-f", "{{.Image}}|{{.RestartCount}}", self.exchange).stdout.strip().split("|")
+        vols = docker("volume", "ls", "-q", "--filter", f"label=com.docker.compose.project={self.project}").stdout.split()
+        st, ob = self.pil.signed_ready(self.stack.base, str(self.read_key), "GET", "/v1/balance")
+        st2, tr = self.pil.signed_ready(self.stack.base, str(self.trade_key), "GET", "/v1/orders/open")
+        return {**carried, "project": self.project, "volumes": vols, "running_image_id": info[0], "restarts": info[1],
+                "read_key_status": st, "read_key_same": st == 200 and bare(ob) == self.old_key_balance,
+                "trade_key_status": st2, "trade_key_orders": len(bare(tr).get("orders", [])) if isinstance(tr, dict) else -1,
+                "probes_new": self.probes(), **self.environment(), "final_chain": self.psql("journal", CHAIN_SQL)}
+
+    def upgrade(self, from_images, to_images, bound):
+        for name, ref in from_images.items():
+            self.tag(name, ref)
+        r = self.compose("build", "page-feed", timeout=2400)
+        if r.returncode != 0:
+            die(f"the feed fixture image did not build: {r.stderr[-800:]}")
+        r = self.compose("up", "-d", "--wait", "--no-build", "front", "mailpit", timeout=1800)
+        if r.returncode != 0:
+            die(f"the from stack did not come up: {r.stderr[-1500:]}\n{self.compose('logs', '--no-color', '--tail', '60').stdout[-3000:]}")
+        self.stack.base = f"http://127.0.0.1:{self.env['FBX_PORT']}"
+        self.stack.auth = self.stack.base + "/auth"
+        self.stack.mailpit = f"http://127.0.0.1:{self.env['FBX_MAIL_PORT']}"
+        self.populate()
+        seq1 = self.psql("journal", "SELECT line FROM journal WHERE seq = 1")
+        if '"kind":"launch"' not in seq1:
+            die(f"the from journal's seq 1 is not a launch record: {seq1[:100]}")
+        before = self.measure()
+        probes_old = self.probes()
+        say("BEFORE chain", before["chain"], "journal versions", before["refinery_journal"], "identity", before["refinery_identity"])
+        r = self.compose("down", timeout=1800)
+        if r.returncode != 0:
+            die(f"compose down exited {r.returncode}: {r.stderr[-500:]}")
+        for name, ref in to_images.items():
+            self.tag(name, ref)
+        t_up = time.monotonic()
+        t_up_wall = time.time()
+        up = subprocess.Popen(["docker", "compose", "-p", self.project, *self.pil.FILES, "up", "-d", "--no-build", "front", "mailpit"],
+                              env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        first_wall = None
+        while time.monotonic() - t_up < 900:
+            if self.markets()[0] == 200:
+                first_wall = time.time()
+                break
+            time.sleep(0.25)
+        _, uerr = up.communicate(timeout=900)
+        if up.returncode != 0:
+            die(f"compose up with the to images exited {up.returncode}: {uerr[-800:]}")
+        if first_wall is None:
+            die("the to exchange never served /v1/markets within 900 s")
+        started = docker("inspect", "-f", "{{.State.StartedAt}}", self.exchange).stdout.strip()
+        m = re.fullmatch(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d+))?Z", started)
+        if not m:
+            die(f"unreadable StartedAt {started!r}")
+        epoch = datetime.strptime(m.group(1), "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc).timestamp() + float("0." + (m.group(2) or "0"))
+        time.sleep(3)
+        after = self.measure()
+        b = self.users["bob"]
+        st, ans = self.v1(b["client"], "POST", "/v1/orders", {"client_id": 5000, "side": "sell", "price": int(self.ticks * 1.25), "lots": 1, "tif": "gtc"})
+        if st == 200 and isinstance(ans, dict) and ans.get("order"):
+            self.v1(b["client"], "DELETE", f"/v1/orders/{ans['order']}")
+        carried = {"to_image_id": docker("image", "inspect", "-f", "{{.Id}}", f"fbx-exchange:{self.project}").stdout.strip(),
+                   "from_start_s": first_wall - epoch, "bound_s": bound,
+                   "bob_orders_before": len(before["users"]["bob"]["orders"].get("orders", [])),
+                   "new_order_status": st, "new_order_reply": ans.get("reply") if isinstance(ans, dict) else None,
+                   "probes_old": probes_old}
+        say(f"served {first_wall - epoch:.1f} s after the process started, {first_wall - t_up_wall:.1f} s after compose up began")
+        return before, after, self.facts(carried), carried
+
+    def tag(self, name, ref):
+        r = docker("tag", ref, f"{name}:{self.project}")
+        if r.returncode != 0:
+            die(f"docker tag {ref}: {r.stderr}")
+
+    def plant_stage(self, name):
+        if name == "sign_up_open":
+            self.env["FBX_OPEN_REGISTRATION"] = "true"
+            self.stack.env = self.env
+            r = self.compose("up", "-d", "--no-build", "front", "mailpit", timeout=900)
+            if r.returncode != 0:
+                die(f"recreating the exchange with open registration exited {r.returncode}: {r.stderr[-500:]}")
+            deadline = time.monotonic() + 300
+            while self.markets()[0] != 200 and time.monotonic() < deadline:
+                time.sleep(0.5)
+            time.sleep(3)
+        elif name == "public_listener":
+            r = docker("run", "-d", "--name", f"{self.project}-plant-listener", "--network", f"container:{self.exchange}", "--cap-drop", "ALL",
+                       "--entrypoint", "socat", SOCAT, "TCP-LISTEN:9000,fork,reuseaddr", "-")
+            if r.returncode != 0:
+                die(f"the planted listener did not start: {r.stderr[-300:]}")
+            self.helpers.append(f"{self.project}-plant-listener")
+            time.sleep(1)
+        elif name == "destructive_migration":
+            db, sql = PLANT_SQL[name]
+            self.psql(db, sql)
+        elif name == "changed_balance":
+            st, _ = self.v1(self.users["dave"]["client"], "POST", "/v1/faucet")
+            if st != 200:
+                die(f"the planted faucet claim answered {st}")
+        elif name == "lost_open_order":
+            c = self.users["carol"]
+            st, _ = self.v1(c["client"], "DELETE", f"/v1/orders/{c['orders'][0]}")
+            if st != 200:
+                die(f"the planted cancel answered {st}")
+        elif name == "lost_session":
+            ident = self.users["bob"]["identity"]
+            self.psql("kratos", f"UPDATE sessions SET active = false WHERE identity_id = '{ident}'")
+
+    def run_plants(self, control_after, carried):
+        seen, expect, restarted = set(), set(), False
+        for name, new in PLANTS.items():
+            self.plant_stage(name)
+            expect |= new
+            restarted = restarted or name == "sign_up_open"
+            stage = {**carried, "epoch_step": 1 if restarted else 0}
+            observed = self.facts(stage)
+            snap = self.measure()
+            got = set(report(judge(control_after, snap, observed), f"plant {name}"))
+            seen = got
+            if got != expect:
+                die(f"plant {name}: red checks {sorted(got)}, want exactly {sorted(expect)}")
+            say(f"plant {name}: red {sorted(got)} as declared")
+        return seen
+
+    def teardown(self):
+        for h in self.helpers:
+            docker("rm", "-f", h)
+        r = self.compose("down", "-v", "--remove-orphans", "--timeout", "5", timeout=1800)
+        left = docker("ps", "-aq", "--filter", f"label=com.docker.compose.project={self.project}").stdout.split()
+        vols = docker("volume", "ls", "-q", "--filter", f"label=com.docker.compose.project={self.project}").stdout.split()
+        for name in ("fbx-exchange", "fbx-front", "fbx-minio", "fbx-chrony", "fbx-page-test"):
+            docker("rmi", f"{name}:{self.project}")
+        say(f"teardown down -v exit {r.returncode}; containers left {left}; volumes left {vols}")
+        if r.returncode != 0 or left or vols:
+            die(f"teardown left containers {left} or volumes {vols} (exit {r.returncode})")
+
+
+PLANTS = {
+    "changed_balance": {"U11"},
+    "lost_open_order": {"U10"},
+    "sign_up_open": {"U8", "U14"},
+    "public_listener": {"U15"},
+    "lost_session": {"U8", "U9"},
+    "destructive_migration": {"U6", "U12"},
+}
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--plants", action="store_true")
+    parser.add_argument("--from", dest="from_sha")
+    args = parser.parse_args()
+    tools()
+    rc, head, err = git(ROOT, "rev-parse", "HEAD")
+    if rc != 0:
+        die(f"git rev-parse HEAD: {err}")
+    rc, dirty, _ = git(ROOT, "status", "--porcelain", "--untracked-files=no")
+    if dirty:
+        die("the working tree has uncommitted changes to tracked files, so HEAD is not what would be built")
+    try:
+        from_sha, to = release_pair(ROOT, args.from_sha, head)
+    except Refusal as e:
+        die(str(e))
+    say(f"upgrade rehearsal: from {from_sha} to {to}")
+    bound = start_bound_s()
+    sys.path.insert(0, str(HERE))
+    sys.path.insert(0, str(HERE / "page_e2e"))
+    import kratos_flows as k
+    import pilot_identity_local as pil
+    run = f"{time.strftime('%Y%m%dt%H%M%Sz', time.gmtime())}-{secrets.token_hex(4)}"
+    project = f"fbx-rehearsal-{run}"
+    results = None
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        os.chmod(tmp, 0o755)
+        from_tree = tmp / "from"
+        from_tree.mkdir()
+        export_tree(from_sha, from_tree)
+        images = {}
+        for label, tree in (("from", from_tree), ("to", ROOT)):
+            build(tree, tree, f"fbx-rehearsal-build:{label}-exchange-{project}", tree / "Dockerfile")
+            build(tree, tree / "deploy" / "front", f"fbx-rehearsal-build:{label}-front-{project}")
+        build(ROOT, ROOT / "deploy" / "minio", f"fbx-rehearsal-build:minio-{project}")
+        build(ROOT, ROOT / "deploy" / "chrony", f"fbx-rehearsal-build:chrony-{project}")
+        pre = f"fbx-rehearsal-build:"
+        from_images = {"fbx-exchange": f"{pre}from-exchange-{project}", "fbx-front": f"{pre}from-front-{project}",
+                       "fbx-minio": f"{pre}minio-{project}", "fbx-chrony": f"{pre}chrony-{project}"}
+        to_images = {"fbx-exchange": f"{pre}to-exchange-{project}", "fbx-front": f"{pre}to-front-{project}"}
+        secrets_dir, fixture, invites_dir, keys = tmp / "secrets", tmp / "fixture", tmp / "invites", tmp / "keys"
+        for d in (fixture, invites_dir, keys):
+            d.mkdir(mode=0o700)
+        subprocess.run([str(ROOT / "deploy" / "make-secrets.sh"), str(secrets_dir)], check=True, capture_output=True)
+        pil.page_e2e.feed_certificates(fixture)
+        invites = invites_dir / "invites"
+        invites.touch(mode=0o600)
+        files = ["-f", str(ROOT / "deploy" / "compose.yaml"), "-f", str(ROOT / "deploy" / "compose.identity.yaml"),
+                 "-f", str(ROOT / "deploy" / "compose.invites.yaml"), "-f", str(ROOT / "check" / "smoke.compose.yaml"),
+                 "-f", str(HERE / "upgrade_rehearsal.compose.yaml")]
+        pil.FILES = files
+        env = {**os.environ, "FBX_SECRETS": str(secrets_dir), "FBX_INVITES_DIR": str(invites_dir), "FBX_ENVIRONMENT": "certification",
+               "FBX_SEAL_INTERVAL_MS": "500", "FBX_UID": str(os.getuid()), "FBX_GID": str(os.getgid()), "FBX_PORT": str(free_port()), "FBX_MAIL_PORT": str(free_port()),
+               "FBX_TAG": project, "FBX_PAGE_FIXTURE": str(fixture), "FBX_SMOKE_CHRONYC": str(ROOT / "check" / "fixtures" / "trusted-chronyc")}
+        for v in ("FBX_LAUNCH_TERMS", "FBX_HOLDER", "FBX_LEASE_MS", "FBX_OPEN_REGISTRATION"):
+            env.pop(v, None)
+        r = Rehearsal(pil, k, project, env, invites, keys, args.plants)
+        try:
+            before, after, facts, carried = r.upgrade(from_images, to_images, bound)
+            results = report(judge(before, after, facts), "upgrade")
+            if results:
+                die(f"the upgrade turned {results} red")
+            if args.plants:
+                r.run_plants(after, carried)
+        finally:
+            for ref in [*from_images.values(), *to_images.values()]:
+                docker("rmi", ref)
+            r.teardown()
+    say(f"RESULT PASS: from {from_sha[:12]} to {to[:12]}, {len(CHECK_IDS)} checks green" + (f", {len(PLANTS)} planted breaks red as declared" if args.plants else ""))
+
+
+if __name__ == "__main__":
+    main()

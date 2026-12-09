@@ -40,7 +40,7 @@ MINIMUM = {"BTC": 10000, "USDT": 1000000, "ETH": 0, "TRX": 0}
 HARD_MAXIMUM = {"BTC": 21_000_000 * 10**8, "ETH": 10**27, "TRX": 10**18, "USDT": 10**18}
 FEE_COIN = {"bitcoin": "BTC", "ethereum": "ETH", "tron": "TRX"}
 DISPOSITION = ["credited", "suspense", "house", "foreign", "quarantined"]
-STATES = ["requested", "cancelled", "sending", "in_flight", "completed", "failed"]
+STATES = ["requested", "cancelled", "sending", "in_flight", "completed", "failed", "ambiguous"]
 ATTEMPT_KIND = ["send", "bump", "cancel"]
 RESULT = ["broadcast", "refused", "unknown"]
 FEED = ["deposits"]
@@ -579,13 +579,14 @@ def limits_consistent(state):
         need(entry == {"day": latest, "amount": same}, f"exchange_daily: {asset_id}'s {entry} is not the accounts' latest day {latest} and its sum {same}")
 
 
-def proof(v):
+def proof(v, ethereum=False):
     need(isinstance(v, list) and v, "proof: not a non-empty array")
     rising(v, lambda e: e.get("attempt") if isinstance(e, dict) else None, "proof")
     def spenders(s):
         need(isinstance(s, list) and s, "proof: spenders is empty")
         rising(s, lambda x: x.get("txid") if isinstance(x, dict) else None, "spenders")
-        return array(s, lambda x: cmap(x, [("block", block), ("txid", txid)], "spender"))
+        fields = [("block", block), ("gas", lambda g: null_or(g, gas)), ("txid", txid)] if PILOT_RULES["on"] and ethereum else [("block", block), ("txid", txid)]
+        return array(s, lambda x: cmap(x, fields, "spender"))
     return array(v, lambda e: cmap(e, [("attempt", attempt_number), ("spenders", spenders)], "proof entry"))
 
 
@@ -614,26 +615,79 @@ def broadcast(v):
 SETTLED = [("attempt", attempt_number), ("occurrence", occurrence), ("txid", txid), ("block", block), ("network_fee", amount), ("live", lambda b: boolean(b, "live"))]
 
 
+def gas(v):
+    out = cmap(v, [("effective_price", amount), ("used", amount)], "gas")
+    need(v["used"] >= 21000 and v["effective_price"] >= 1, "gas: used below 21,000 or effective_price below 1")
+    return out
+
+
+PILOT_RULES = {"on": False}
+PILOT_RULES_KEYS = ["house_operations", "executions", "indices", "sender_nonces"]
+
+
 def settled(v, what):
     rising(v, lambda e: (e.get("attempt"), e.get("occurrence")) if isinstance(e, dict) else None, what)
-    return array(v, lambda e: cmap(e, SETTLED, what))
+    fields = SETTLED + [("gas", lambda g: null_or(g, gas))] if PILOT_RULES["on"] else SETTLED
+    return array(v, lambda e: cmap(e, fields, what))
 
 
-def failures(v):
+def failures(v, ethereum=False):
     rising(v, lambda e: e.get("occurrence") if isinstance(e, dict) else None, "failures")
-    return array(v, lambda e: cmap(e, [("occurrence", occurrence), ("live", lambda b: boolean(b, "live")), ("proof", proof), ("network_fee", amount)], "failure"))
+    return array(v, lambda e: cmap(e, [("occurrence", occurrence), ("live", lambda b: boolean(b, "live")), ("proof", lambda x: proof(x, ethereum)), ("network_fee", amount)], "failure"))
+
+
+def attempt_fields(mainnet, ethereum=False):
+    fields = [
+            ("attempts", lambda a: pairs(a, [attempt_number], attempt, "prepared attempts") if mainnet else array(a, attempt)),
+            ("broadcasts", lambda b: array(b, broadcast)), ("completions", lambda c: settled(c, "completions")),
+            ("paid_twice", lambda p: settled(p, "paid_twice")), ("failures", lambda f: failures(f, ethereum)),
+        ]
+    if mainnet:
+        fields += [("newest_broadcast", lambda x: pairs(x, [attempt_number], lambda r: text(r, RESULT, "newest broadcast result"), "newest broadcast")), ("resolutions", resolutions)]
+    return fields
 
 
 def withdrawal(v, mainnet=False):
     fields = [
             ("account", account), ("rail", rail), ("to", address), ("amount", amount), ("fee", amount), ("client_id", client_id),
-            ("state", lambda s: text(s, STATES, "state")), ("attempts", lambda a: pairs(a, [attempt_number], attempt, "prepared attempts") if mainnet else array(a, attempt)),
-            ("broadcasts", lambda b: array(b, broadcast)), ("completions", lambda c: settled(c, "completions")),
-            ("paid_twice", lambda p: settled(p, "paid_twice")), ("failures", failures),
+            ("state", lambda s: text(s, STATES, "state")),
         ]
-    if mainnet:
-        fields += [("newest_broadcast", lambda x: pairs(x, [attempt_number], lambda r: text(r, RESULT, "newest broadcast result"), "newest broadcast")), ("resolutions", resolutions)]
-    return cmap(v, fields, "withdrawal")
+    ethereum = isinstance(v, dict) and isinstance(v.get("rail"), str) and "/" in v["rail"] and network_of(v["rail"]).split("-", 1)[0] == "ethereum"
+    return cmap(v, fields + attempt_fields(mainnet, ethereum), "withdrawal")
+
+
+def house_operation(v):
+    fields = [
+            ("kind", lambda k: text(k, ["sweep", "top_up"], "house operation kind")), ("client_id", client_id), ("rail", rail), ("address", address), ("amount", positive("house operation amount")),
+            ("sweep", lambda x: null_or(x, seq)), ("state", lambda s: text(s, STATES, "state")),
+        ]
+    out = cmap(v, fields + attempt_fields(True, True), "house operation")
+    need((v["kind"] == "top_up") == (v["sweep"] is not None), "house operation: a top-up names its sweep, a sweep names none")
+    need(asset_of(v["rail"]) == ("USDT" if v["kind"] == "sweep" else "ETH") and network_of(v["rail"]).split("-", 1)[0] == "ethereum", "house operation: not on its asset's Ethereum rail")
+    return out
+
+
+def execution(v):
+    need(isinstance(v, list) and len(v) == 4, "execution: not [id, attempt, occurrence, map]")
+    fields = [("txid", txid), ("block", block), ("gas", gas), ("network_fee", amount), ("live", lambda b: boolean(b, "live")), ("state_before", lambda x: text(x, ["sending", "in_flight"], "execution state_before"))]
+    out = head(4, 4) + seq(v[0]) + attempt_number(v[1]) + occurrence(v[2]) + cmap(v[3], fields, "execution")
+    need(v[3]["network_fee"] == v[3]["gas"]["used"] * v[3]["gas"]["effective_price"], "execution: network_fee is not gas used times effective price")
+    return out
+
+
+def pilot_rules_fields():
+    def executions(xs):
+        need(isinstance(xs, list), "executions: not an array")
+        out = array(xs, execution)
+        rising(xs, lambda x: (x[0], x[1], x[2]), "executions")
+        return out
+    def indices(xs):
+        return pairs(xs, [lambda n: text(n, ["ethereum", "ethereum-sepolia", "ethereum-anvil"], "index network")], lambda i: uint(i, 1, 2**31, "next index"), "indices")
+    def sender_nonces(xs):
+        need(isinstance(xs, list) and all(isinstance(x, list) and len(x) == 3 for x in xs), "sender_nonces: not an array of [network, address, nonce]")
+        rising(xs, lambda x: (x[0], x[1]), "sender_nonces")
+        return array(xs, lambda x: head(4, 3) + text(x[0], ["ethereum", "ethereum-sepolia", "ethereum-anvil"], "sender network") + address(x[1]) + uint(x[2], 0, MAX53, "consumed nonce"))
+    return [("house_operations", lambda x: pairs(x, [seq], house_operation, "house operations")), ("executions", executions), ("indices", indices), ("sender_nonces", sender_nonces)]
 
 
 def disposition(v, mainnet=False):
@@ -657,7 +711,10 @@ def origin(v):
 
 
 def resolutions(v):
-    out = array(v, lambda e: cmap(e, [("attempt", attempt_number), ("occurrence", occurrence), ("outcome", lambda x: text(x, ["paid", "not_paid"], "resolution outcome")), ("block", block), ("network_fee", amount), ("before", lambda x: text(x, ["sending", "in_flight"], "resolution before")), ("started_at", position), ("ended_at", lambda x: null_or(x, position)), ("untouched", lambda x: boolean(x, "resolution untouched"))], "resolution"))
+    fields = [("attempt", attempt_number), ("occurrence", occurrence), ("outcome", lambda x: text(x, ["paid", "not_paid"], "resolution outcome")), ("block", block), ("network_fee", amount), ("before", lambda x: text(x, ["sending", "in_flight", "ambiguous"], "resolution before")), ("started_at", position), ("ended_at", lambda x: null_or(x, position)), ("untouched", lambda x: boolean(x, "resolution untouched"))]
+    if PILOT_RULES["on"]:
+        fields.append(("gas", gas))
+    out = array(v, lambda e: cmap(e, fields, "resolution"))
     rising(v, lambda e: (e["attempt"], e["occurrence"]), "resolutions")
     return out
 
@@ -714,7 +771,10 @@ def pilot(v):
         return out
     def authorization(a):
         return cmap(a, [("kind", lambda x: text(x, ATTEMPT_KIND, "authorization kind")), ("destination", address), ("amount", amount), ("inputs_or_nonce", inputs), ("fence", lambda x: uint(x, 1, MAX53, "authorization fence")), ("position", position), ("live", lambda x: boolean(x, "authorization live"))], "authorization")
-    return cmap(v, [("owner_wallets", wallets), ("enrolled", enrolled), ("rail_flags", flags), ("house_records", houses), ("authorizations", lambda x: pairs(x, [seq, attempt_number], authorization, "authorizations")), ("highest_fence", lambda x: null_or(x, lambda n: uint(n, 1, MAX53, "highest fence"))), ("launch_hash", lambda h: hexbytes(h, 32, "launch hash"))], "pilot")
+    fields = [("owner_wallets", wallets), ("enrolled", enrolled), ("rail_flags", flags), ("house_records", houses), ("authorizations", lambda x: pairs(x, [seq, attempt_number], authorization, "authorizations")), ("highest_fence", lambda x: null_or(x, lambda n: uint(n, 1, MAX53, "highest fence"))), ("launch_hash", lambda h: hexbytes(h, 32, "launch hash"))]
+    if PILOT_RULES["on"]:
+        fields += pilot_rules_fields()
+    return cmap(v, fields, "pilot")
 
 
 def nonces(v):
@@ -782,6 +842,7 @@ def keys(v):
 
 
 def snapshot(v):
+    PILOT_RULES["on"] = isinstance(v, dict) and isinstance(v.get("pilot"), dict) and any(k in v["pilot"] for k in PILOT_RULES_KEYS)
     fields = [
             ("format", fixed(4, "format")),
             ("position", position),
@@ -991,7 +1052,7 @@ def custody_consistent(state):
         need(p is None or p["seq"] <= at, "a confirmed position is after the snapshot's position")
     holds = {}
     for i, w in c["withdrawals"]:
-        if w["state"] in ("requested", "sending", "in_flight"):
+        if w["state"] in ("requested", "sending", "in_flight", "ambiguous"):
             key = (w["account"], asset_of(w["rail"]))
             holds[key] = holds.get(key, 0) + w["amount"] + w["fee"]
         attempts = dict(w["attempts"]) if is_mainnet else {k + 1: a for k, a in enumerate(w["attempts"])}
@@ -1008,8 +1069,11 @@ def custody_consistent(state):
             need(w["newest_broadcast"] == [[n, newest[n]] for n in sorted(newest)], f"withdrawal {i}: newest broadcast does not match broadcast history")
             for res in w["resolutions"]:
                 n_ = res["attempt"]
-                need(w["rail"] == "USDT/ethereum" and n_ in attempts and attempts[n_]["kind"] in ("send", "bump"), f"withdrawal {i}: resolution requires a prepared Ethereum send or bump")
-                need(res["network_fee"] == attempts[n_]["network_fee"], f"withdrawal {i}: resolution fee differs from prepared attempt")
+                if res["before"] == "ambiguous" and res["outcome"] == "not_paid":
+                    need(res["network_fee"] == 0, f"withdrawal {i}: a not_paid resolution of an ambiguous failure books a fee")
+                else:
+                    need((w["rail"] == "USDT/ethereum" or res["before"] == "ambiguous") and n_ in attempts and attempts[n_]["kind"] in ("send", "bump"), f"withdrawal {i}: resolution requires a prepared Ethereum send or bump")
+                    need(res["network_fee"] == attempts[n_]["network_fee"], f"withdrawal {i}: resolution fee differs from prepared attempt")
                 start = res["started_at"]["seq"]
                 end = None if res["ended_at"] is None else res["ended_at"]["seq"]
                 need(i < start <= at and (end is None or start < end <= at), f"withdrawal {i}: resolution positions outside snapshot or out of order")
@@ -1055,7 +1119,7 @@ def custody_consistent(state):
         need(not live_p or w["state"] == "completed", f"withdrawal {i}: a live paid-twice record outside completed")
         need(w["fee"] == 0, f"withdrawal {i}: a fee other than 0 (format 2)")
         live_f = [e for e in w["failures"] if e["live"]]
-        need(len(live_f) == (1 if w["state"] == "failed" else 0), f"withdrawal {i}: {len(live_f)} live failures in {w['state']}")
+        need(len(live_f) == (1 if w["state"] in ("failed", "ambiguous") else 0), f"withdrawal {i}: {len(live_f)} live failures in {w['state']}")
         sends = [k for k, a in attempts.items() if a["kind"] in ("send", "bump")]
         if is_mainnet:
             sends = [k for wid, k, a in state["pilot"]["authorizations"] if wid == i and a["kind"] in ("send", "bump")]
@@ -1135,7 +1199,7 @@ def custody_consistent(state):
                     outflow += w["amount"] if asset_of(w["rail"]) == a else 0
                     outflow += e["network_fee"] if fee_coin(w["rail"]) == a else 0
             for e in w["failures"]:
-                if e["live"] and fee_coin(w["rail"]) == a:
+                if e["live"] and w["state"] != "ambiguous" and fee_coin(w["rail"]) == a:
                     outflow += e["network_fee"]
             if is_mainnet and fee_coin(w["rail"]) == a:
                 outflow += sum(r["network_fee"] for r in w["resolutions"] if r["outcome"] == "not_paid" and r["ended_at"] is None)

@@ -11,6 +11,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fbx_request
+sys.path.insert(0, str(Path(__file__).resolve().parent / "page_e2e"))
+import clients
 import kratos_flows as k
 import page_e2e
 
@@ -87,8 +89,8 @@ class Stack:
             return None, None
         path = keys / f"{account}-{secrets.token_hex(4)}.json"
         page_e2e.private(path, r.stdout.strip())
-        _, orders = fbx_request.signed(self.base, str(path), "GET", "/v1/orders/open")
-        _, balance = fbx_request.signed(self.base, str(path), "GET", "/v1/balance")
+        _, orders = signed_ready(self.base, str(path), "GET", "/v1/orders/open")
+        _, balance = signed_ready(self.base, str(path), "GET", "/v1/balance")
         return orders.get("orders") if isinstance(orders, dict) else None, balance
 
 
@@ -162,12 +164,32 @@ def second_factor(c, secret, after):
     return status, answer, after
 
 
+def signed_ready(base, key_file, method, target):
+    text = (Path(__file__).resolve().parent.parent / "crates" / "fbx-budget" / "src" / "lib.rs").read_text()
+    tries, wait = clients.tries(text), clients.budget_seconds(text, "RETRY_AFTER")
+    key_id, secret = fbx_request.read_key(key_file)
+
+    def once():
+        status, markets, _ = clients.until_answered(lambda: (*fbx_request.call(base, "GET", "/v1/markets"), {}), tries, wait)
+        if status != 200:
+            return status, markets, {}
+        now_us = time.time_ns() // 1000
+        timestamp = now_us // 1000
+        signature = fbx_request.sign(secret, markets["generation"], timestamp, now_us, method, target, b"")
+        headers = {"fbx-key": key_id, "fbx-generation": markets["generation"], "fbx-timestamp": str(timestamp),
+                   "fbx-nonce": str(now_us), "fbx-signature": signature}
+        return (*fbx_request.call(base, method, target, b"", headers), {})
+
+    status, answer, _ = clients.until_answered(once, tries, wait)
+    return status, answer
+
+
 def v1(stack, c, method, path, body=None):
     client = k.Client(stack.base, c.jar)
-    status, session = client.call("GET", "/v1/session")
+    status, session = client.ready("GET", "/v1/session")
     if method == "GET" or status != 200:
-        return (status, session) if path == "/v1/session" else client.call("GET", path)
-    return client.call(method, path, body, extra={"Origin": ORIGIN, "X-CSRF-Token": session["csrf"]})
+        return (status, session) if path == "/v1/session" else client.ready("GET", path)
+    return client.ready(method, path, body, extra={"Origin": ORIGIN, "X-CSRF-Token": session["csrf"]})
 
 
 def enrolled_user(stack, label):
@@ -335,10 +357,20 @@ def totp_reset_funded(stack, keys):
 def password_reset(stack, keys):
     problems = []
     user, error = funded_user(stack, "password", True)
+    signed_out = "an_operator_password_reset_signs_out_the_sessions_open_before_it"
     if error:
         check("L.3", "lost_password_reset_keeps_the_same_account_and_balance", [error])
+        check("L.3b", signed_out, [error])
         return
+    before = user["client"].call("GET", "/sessions/whoami")[0]
     r = stack.script("pilot-reset-identity.sh", "password", user["address"])
+    after = (user["client"].call("GET", "/sessions/whoami")[0], v1(stack, user["client"], "GET", "/v1/session")[0])
+    if before != 200:
+        check("L.3b", signed_out, [f"the session before the reset answered whoami {before}, so nothing is proved"])
+    elif r.returncode != 0:
+        check("L.3b", signed_out, [f"the password reset exited {r.returncode}: {r.stderr[-300:]}"])
+    else:
+        check("L.3b", signed_out, [] if after == (401, 401) else [f"a session open before the reset answers whoami {after[0]} and /v1/session {after[1]} after it, not 401"])
     told = re.search(r"^one-time password for \S+: (\S+)$", r.stdout, re.MULTILINE)
     if r.returncode != 0 or told is None:
         problems.append(f"sign-in refused: the password reset exited {r.returncode} and gave no one-time password")
@@ -449,7 +481,8 @@ def main():
             docker("volume", "rm", "fbx_postgres")
         hold.close()
     failed = [n for n, _, p in results if p]
-    sys.exit(1 if failed or len(results) != 6 else 0)
+    ran = sorted(n for n, _, _ in results)
+    sys.exit(1 if failed or ran != ["L.1", "L.2a", "L.2b", "L.3", "L.3b", "L.4", "L.5"] else 0)
 
 
 if __name__ == "__main__":

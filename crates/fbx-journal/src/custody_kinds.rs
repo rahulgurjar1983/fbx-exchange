@@ -1,6 +1,8 @@
 mod pilot;
+mod zr;
 
 pub use pilot::{InputsOrNonce, Outpoint, PilotBlock, PilotEvent, PilotKind, PilotSignature};
+pub use zr::{GAS_FLOOR, INDEX_TOP, ZrEvent};
 
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use fbx_core::AccountId;
@@ -998,7 +1000,38 @@ impl CustodyEvent {
         launch_hash: crate::RecordHash,
         generation: Generation,
     ) -> Result<Vec<u8>, JournalError> {
+        self.signed_message_of(launch_hash, generation, None)
+    }
+
+    /// The bytes both operators sign for a pilot-rules `deposit_address`: a mainnet signed
+    /// kind's, with the seat's account after the generation, so a signature binds the address to
+    /// its account (plan 1zr section 4, "Both operators sign every seat address").
+    ///
+    /// # Errors
+    ///
+    /// Fails if the record is not a pilot-rules `deposit_address`.
+    pub fn seat_signed_message(
+        &self,
+        launch_hash: crate::RecordHash,
+        generation: Generation,
+        account: AccountId,
+    ) -> Result<Vec<u8>, JournalError> {
+        self.signed_message_of(launch_hash, generation, Some(account))
+    }
+
+    fn signed_message_of(
+        &self,
+        launch_hash: crate::RecordHash,
+        generation: Generation,
+        account: Option<AccountId>,
+    ) -> Result<Vec<u8>, JournalError> {
         let kind = self.kind();
+        if (kind == "deposit_address") != account.is_some() {
+            return Err(JournalError::new(
+                "a seat address, and only a seat address, is signed with its account",
+                kind,
+            ));
+        }
         if ![
             "pilot_account_enrolled",
             "owner_wallet_added",
@@ -1011,6 +1044,7 @@ impl CustodyEvent {
             "house_address",
             "house_adjusted",
             "limits_changed",
+            "deposit_address",
         ]
         .contains(&kind)
         {
@@ -1026,6 +1060,9 @@ impl CustodyEvent {
         self.mainnet_nonce()?;
         let tag = format!("fbx-{}-v1", kind.replace('_', "-"));
         let mut message = format!("{tag}{launch_hash}{:032x}", generation.get()).into_bytes();
+        if let Some(account) = account {
+            message.extend_from_slice(format!("{:032x}", account.get()).as_bytes());
+        }
         message.extend_from_slice(canonical_text(&body)?.as_bytes());
         Ok(message)
     }
@@ -1042,6 +1079,32 @@ impl CustodyEvent {
         generation: Generation,
     ) -> Result<(), JournalError> {
         let message = self.mainnet_signed_message(launch_hash, generation)?;
+        self.verify_signed_by(keys, &message)
+    }
+
+    /// Checks both operators' signatures on a pilot-rules `deposit_address` over
+    /// [`Self::seat_signed_message`].
+    ///
+    /// # Errors
+    ///
+    /// Fails if the record is no pilot-rules seat address, or its signer set, keys or signatures
+    /// are invalid.
+    pub fn verify_seat_operators(
+        &self,
+        keys: &[OperatorKey; 2],
+        launch_hash: crate::RecordHash,
+        generation: Generation,
+        account: AccountId,
+    ) -> Result<(), JournalError> {
+        let message = self.seat_signed_message(launch_hash, generation, account)?;
+        self.verify_signed_by(keys, &message)
+    }
+
+    fn verify_signed_by(
+        &self,
+        keys: &[OperatorKey; 2],
+        message: &[u8],
+    ) -> Result<(), JournalError> {
         let value = self.to_value()?;
         let signatures = value
             .get("operators")
@@ -1073,7 +1136,7 @@ impl CustodyEvent {
             }
             let key = VerifyingKey::from_bytes(operator.as_bytes())
                 .map_err(|e| JournalError::new("invalid operator", e))?;
-            key.verify(&message, &Signature::from_bytes(&signature))
+            key.verify(message, &Signature::from_bytes(&signature))
                 .map_err(|e| JournalError::new("invalid operator signature", e))?;
             given.push(operator);
         }
@@ -1081,6 +1144,47 @@ impl CustodyEvent {
             return Err(JournalError::new("both operators must sign", self.kind()));
         }
         Ok(())
+    }
+
+    /// Parses the body of a record an operator signs in a mainnet journal (record format 2,
+    /// "Pilot signatures"), `operators` included, as the journal holds it: one of the eight
+    /// signed pilot kinds, the mainnet `house_address` or a pilot-rules seat `deposit_address`
+    /// (plan 1zr section 4), whose account is outside the body.
+    ///
+    /// # Errors
+    ///
+    /// Fails for another kind, or a body its kind's grammar refuses.
+    pub fn from_operator_body(kind: &str, body: &Value) -> Result<Self, JournalError> {
+        const SIGNED: [&str; 10] = [
+            "pilot_account_enrolled",
+            "owner_wallet_added",
+            "owner_wallet_removed",
+            "owner_wallet_confirmed",
+            "attempt_resolved",
+            "rail_paused",
+            "rail_resumed",
+            "rail_closing",
+            "house_address",
+            "deposit_address",
+        ];
+        if !SIGNED.contains(&kind) {
+            return Err(JournalError::new("not an operator-signed pilot kind", kind));
+        }
+        let event = Self::from_value(kind, body)
+            .ok_or_else(|| JournalError::new("not a mainnet operator body", kind))??;
+        if event.kind() != kind || !matches!(event, Self::Pilot(_)) {
+            return Err(JournalError::new("not a mainnet operator body", kind));
+        }
+        Ok(event)
+    }
+
+    /// The record's body as the journal writes it, `operators` included.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the event cannot be written as a body.
+    pub fn body_value(&self) -> Result<Value, JournalError> {
+        self.to_value()
     }
 
     pub(crate) fn from_value(kind: &str, value: &Value) -> Option<Result<Self, JournalError>> {
@@ -1228,7 +1332,10 @@ impl CustodyEvent {
             | Self::DepositCredited { .. }
             | Self::SuspenseCredited { .. }
             | Self::WithdrawalRequested { .. }
-            | Self::WithdrawalCancelled { .. }
+            | Self::KeyCreated { .. }
+            | Self::KeyScopesChanged { .. }
+            | Self::KeyRevoked { .. } => account.is_some_and(|a| ledger_of(a).is_none()),
+            Self::WithdrawalCancelled { .. }
             | Self::WithdrawalPrepared { .. }
             | Self::WithdrawalSent { .. }
             | Self::WithdrawalBroadcast { .. }
@@ -1237,10 +1344,7 @@ impl CustodyEvent {
             | Self::WithdrawalPaidTwice { .. }
             | Self::WithdrawalPaidTwiceReversed { .. }
             | Self::WithdrawalFailed { .. }
-            | Self::WithdrawalFailureReversed { .. }
-            | Self::KeyCreated { .. }
-            | Self::KeyScopesChanged { .. }
-            | Self::KeyRevoked { .. } => account.is_some_and(|a| ledger_of(a).is_none()),
+            | Self::WithdrawalFailureReversed { .. } => zr::user_or_house(account),
         };
         if wanted {
             Ok(())

@@ -1,0 +1,54 @@
+import sys
+
+REQUIRED = {
+    "facts": ["FACT exchange_restarts", "FACT exchange_started", "FACT watch_done", "FACT listeners", "FACT listen_settings", "FACT open_registration",
+              "FACT lease", "FACT identity_migrations", "FACT exchange_listening", "FACT migrations_applied", "FACT sqlstate_25p04",
+              "FACT image FBX_EXCHANGE_IMAGE=", "FACT image FBX_MINIO_IMAGE=", "FACT image FBX_CHRONY_IMAGE=", "FACT image FBX_FRONT_IMAGE=",
+              "FACT running fbx-exchange-1", "FACT running fbx-front-1", "FACT running fbx-net-1"],
+    "disk": ["DISK_AVAIL_KB"],
+    "feedback-count": ["FEEDBACK_UNLISTED"],
+    "settings": ["HOST_ENV_NAMES", "PHASE_ENV_NAMES", "EXCH_ENV_NAMES", "SET FBX_HOLDER", "SET FBX_LEASE_MS", "SET FBX_LAUNCH_TERMS", "SET FBX_FEED_URL",
+                 "SET FBX_OPEN_REGISTRATION", "FILE_SHA Caddyfile.pilot", "FILE_SHA compose.yaml", "FILE_SHA compose.identity.yaml",
+                 "FILE_SHA compose.invites.yaml", "FILE_SHA compose.cert.yaml", "FILE_SHA compose.pilot.yaml", "FILE_SHA compose.pilot-identity.yaml",
+                 "FILE_SHA kratos.yml", "FILE_SHA invites", "DROPINS", "LEASE"],
+    "snapshots": ["HEAD", "NEWEST_SNAPSHOT", "EXCH", "EXCH_LOG_LINES"],
+    "sessions": ["NOW", "KRATOS_SESSIONS", "KRATOS_IDENTITIES", "KRATOS", "KRATOS_YML"],
+    "pgstate": ["J_HEAD", "SNAPSHOT_SEQ", "LEASE", "STAT", "PG_START", "REFINERY", "EXCH"],
+    "record": ["J_HEAD", "J_GEN", "SEG", "WALK", "REFINERY", "KRATOS_IDENTITIES", "KEYSTORE_ACCOUNTS", "JOURNAL_ACCOUNTS_OPENED", "OPEN_GTC_ORDERS",
+               "TESTER_ACCOUNTS_WITH_OPEN_ORDERS", "KRATOS_SESSIONS", "EXCH", "UNIT"],
+    "chain": ["CHAIN"],
+    "backup": ["BACKUP_PLAN", "BACKUP_TOOLS", "BACKUP_PRECHECK"],
+}
+
+
+def value(lines, key):
+    for ln in lines:
+        if key.endswith("="):
+            if ln.startswith(key):
+                return ln[len(key):].strip()
+        elif ln == key or ln.startswith(key + " "):
+            return ln[len(key):].strip()
+    return None
+
+
+def main():
+    if len(sys.argv) != 2 or sys.argv[1] not in REQUIRED:
+        sys.exit(f"usage: required.py <{'|'.join(REQUIRED)}> < output")
+    lines = sys.stdin.read().splitlines()
+    problems = []
+    if lines[-1:] != ["DONE"]:
+        problems.append("the last line is not DONE")
+    for key in REQUIRED[sys.argv[1]]:
+        v = value(lines, key)
+        if v is None:
+            problems.append(f"{key} is missing")
+        elif not v:
+            problems.append(f"{key} is empty")
+    if sys.argv[1] == "backup" and "BACKUP_PRECHECK ok" not in lines:
+        problems.append("BACKUP_PRECHECK is not ok")
+    print("; ".join(problems) if problems else "ok")
+    sys.exit(1 if problems else 0)
+
+
+if __name__ == "__main__":
+    main()

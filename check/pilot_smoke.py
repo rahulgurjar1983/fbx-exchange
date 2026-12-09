@@ -289,10 +289,10 @@ class Pilot:
 
 def session_write(client, origin, method, path, body=None):
     v1 = k.Client(origin, client.jar)
-    status, session = v1.call("GET", "/v1/session")
+    status, session = v1.ready("GET", "/v1/session")
     if status != 200:
         return status, session
-    return v1.call(method, path, body, extra={"Origin": origin, "X-CSRF-Token": session["csrf"]})
+    return v1.ready(method, path, body, extra={"Origin": origin, "X-CSRF-Token": session["csrf"]})
 
 
 def sign_in(auth, address, password, secret, after):
@@ -314,7 +314,7 @@ def decimal_units(units, scale):
 
 
 def session_account(v1):
-    status, answer = v1.call("GET", "/v1/session")
+    status, answer = v1.ready("GET", "/v1/session")
     return answer.get("account") if status == 200 and isinstance(answer, dict) else None
 
 
@@ -335,7 +335,7 @@ def rails_problems(client, origin, terms):
         problems.append(f"the host's terms file lists the rails {terms.get('rails')}, not the plan's {PILOT_TERMS_RAILS}")
     if terms is not None and (not isinstance(terms.get("limits"), dict) or terms["limits"].get("BTC") != PILOT_TERMS_BTC):
         problems.append(f"the host's terms file has the BTC limits {(terms.get('limits') or {}).get('BTC')}, not the plan's {PILOT_TERMS_BTC}")
-    status, answer = k.Client(origin, client.jar).call("GET", "/v1/rails")
+    status, answer = k.Client(origin, client.jar).ready("GET", "/v1/rails")
     rails = answer.get("rails") if status == 200 and isinstance(answer, dict) else None
     if not isinstance(rails, list) or not all(isinstance(r, dict) for r in rails):
         return problems + [f"/v1/rails answered {status} with no rails list"]
@@ -420,7 +420,7 @@ def withdrawal_record(item):
 def withdrawal_history(v1, account):
     items, before = [], None
     while True:
-        status, page = v1.call("GET", "/v1/withdrawals?limit=100" + ("" if before is None else f"&before={before}"))
+        status, page = v1.ready("GET", "/v1/withdrawals?limit=100" + ("" if before is None else f"&before={before}"))
         if status != 200 or not isinstance(page, dict):
             return None, f"/v1/withdrawals answered {status}"
         if page.get("account") != account:
@@ -470,7 +470,7 @@ def withdrawal_problems(client, origin):
     account = session_account(v1)
     if account is None:
         return ["the smoke session names no account"]
-    status, balance = v1.call("GET", "/v1/balance")
+    status, balance = v1.ready("GET", "/v1/balance")
     held = (balance.get("btc_available"), balance.get("btc_held")) if status == 200 and isinstance(balance, dict) else None
     if held != ("0", "0"):
         return [f"the smoke account is not unfunded (balance {status}, BTC available and held {held}), so nothing was sent"]
@@ -612,16 +612,16 @@ def smoke(pilot, run, phase, lifespan, skip_cleanup):
             while time.monotonic() < deadline and filled != {a, b}:
                 for address, user in users.items():
                     v1 = k.Client(pilot.origin, user["client"].jar)
-                    status, session = v1.call("GET", "/v1/session")
+                    status, session = v1.ready("GET", "/v1/session")
                     opened = session.get("opened", {}) if isinstance(session, dict) else {}
-                    status, history = v1.call("GET", f"/v1/history?from_gen={opened.get('gen')}&from_seq={opened.get('seq')}")
+                    status, history = v1.ready("GET", f"/v1/history?from_gen={opened.get('gen')}&from_seq={opened.get('seq')}")
                     if status == 200 and any(e["kind"] == "fill" for e in history.get("entries", [])):
                         filled.add(address)
                 time.sleep(2)
             if filled != {a, b}:
                 problems.append(f"no fill in either history within {FILL_WAIT_S} s")
             for user in users.values():
-                status, balance = k.Client(pilot.origin, user["client"].jar).call("GET", "/v1/balance")
+                status, balance = k.Client(pilot.origin, user["client"].jar).ready("GET", "/v1/balance")
                 if status != 200 or balance.get("usdt_available") == "10000000000" and balance.get("btc_available") == "10000000":
                     problems.append("a balance did not move after the fill")
         else:
@@ -687,7 +687,7 @@ def smoke(pilot, run, phase, lifespan, skip_cleanup):
                 time.sleep(EXPIRY_WAIT_S)
                 if users[a]["client"].call("GET", "/sessions/whoami")[0] != 401:
                     problems.append(f"whoami 200 after {EXPIRY_WAIT_S} s")
-                if k.Client(pilot.origin, users[a]["client"].jar).call("GET", "/v1/session")[0] == 200:
+                if k.Client(pilot.origin, users[a]["client"].jar).ready("GET", "/v1/session")[0] == 200:
                     problems.append("the page still shows a session")
                 c, status, _ = sign_in(pilot.auth, a, users[a]["password"], users[a]["secret"], users[a]["step"])
                 if status != 200:

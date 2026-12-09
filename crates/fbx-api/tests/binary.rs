@@ -1162,6 +1162,30 @@ async fn an_interrupted_exchange_releases_its_lease_and_the_next_starts_at_once(
     released_on("INT").await;
 }
 
+#[tokio::test]
+async fn an_exchange_interrupted_as_soon_as_it_answers_releases_its_lease_and_the_next_starts_at_once()
+ {
+    let fifos = tempfile::tempdir().expect("a directory");
+    let fifo = fifos.path().join("serving");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo")
+            .success()
+    );
+    let pause = format!("serving:{}", fifo.display());
+    let mut x = exchange_with(SYNCED, &[("FBX_TEST_PAUSE", pause.as_str())]).await;
+    let held = holding(&fifo, fbx_budget::START_BOUND).await;
+    x.serving().await;
+    x.signal("INT");
+    drop(held);
+    x.exits_cleanly().await;
+    x.settings.retain(|(k, _)| k != "FBX_TEST_PAUSE");
+    x.respawn();
+    x.serving().await;
+}
+
 /// One raw answer: its status, its `Retry-After` in whole seconds if it has one, and its JSON
 /// body, or `None` when nothing answers.
 async fn told(addr: SocketAddr, method: &str, path: &str) -> Option<(u16, Option<u64>, Value)> {
@@ -2727,7 +2751,10 @@ async fn a_key_store_that_falls_silent_after_the_take_ends_the_start_inside_the_
     x.serving().await;
     let (epoch, _) = lease_row(&x).await;
     let keys = setting(&x, "FBX_KEYS_URL");
-    let silent = through(&keys, falls_silent_after(host_port(&keys), 2).await);
+    let silent = through(
+        &keys,
+        falls_silent_after_the_first(host_port(&keys), 1, 2).await,
+    );
     x.settings.retain(|(k, _)| k != "FBX_KEYS_URL");
     x.settings.push(("FBX_KEYS_URL".to_owned(), silent));
     let (mut writer, _writer_out) = x.beside("standby-b");
@@ -3118,13 +3145,30 @@ async fn a_lost_key_store_connection_stops_the_process_naming_it() {
 }
 
 async fn falls_silent_after(upstream: String, answers: usize) -> SocketAddr {
+    falls_silent_after_the_first(upstream, 0, answers).await
+}
+
+/// A proxy to `upstream` whose first `whole` connections pass every message, and whose later
+/// ones fall silent after `answers` `ReadyForQuery` messages each.
+async fn falls_silent_after_the_first(
+    upstream: String,
+    whole: usize,
+    answers: usize,
+) -> SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("a port");
     let addr = listener.local_addr().expect("an address");
     tokio::spawn(async move {
+        let mut accepted = 0_usize;
         while let Ok((inbound, _)) = listener.accept().await {
             let upstream = upstream.clone();
+            let answers = if accepted < whole {
+                usize::MAX
+            } else {
+                answers
+            };
+            accepted += 1;
             tokio::spawn(async move {
                 let Ok(out) = tokio::net::TcpStream::connect(upstream).await else {
                     return;
@@ -3801,28 +3845,53 @@ async fn http(addr: SocketAddr, request: &str) -> (u16, serde_json::Value) {
     (status, body)
 }
 
+/// Whether `answer` is a 503 the writer gives while it catches up, for a request it did not take:
+/// `resuming` (it journals the scheduled times it missed) or `records_unavailable` (the bucket is
+/// behind), both `not_applied` (spec 1 part 2, Errors; plan 1zg section 5.4), so the client may
+/// send the request again. `records_unavailable_pending` may have been recorded and is not one.
+/// A loaded host makes a running writer fall into both for a while after it first served.
+fn catching_up(answer: &(u16, serde_json::Value)) -> bool {
+    answer.0 == 503
+        && matches!(
+            answer.1["code"].as_str(),
+            Some("resuming" | "records_unavailable")
+        )
+}
+
 async fn generation(addr: SocketAddr) -> String {
-    let (status, v) = http(
-        addr,
-        "GET /v1/markets HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-    )
-    .await;
-    assert_eq!(status, 200, "{v}");
-    v["watermark"]["gen"]
-        .as_str()
-        .expect("a generation")
-        .to_owned()
+    for _ in 0..RESUMING_TRIES {
+        let answer = http(
+            addr,
+            "GET /v1/markets HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        if !catching_up(&answer) {
+            let (status, v) = answer;
+            assert_eq!(status, 200, "{v}");
+            return v["watermark"]["gen"]
+                .as_str()
+                .expect("a generation")
+                .to_owned();
+        }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "reads again every 100 ms while the writer catches up"
+        )]
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("/v1/markets still answered 503 while catching up after {RESUMING_TRIES} tries");
 }
 
 const RESUMING_TRIES: u64 = 100;
 
-/// Signs `request` as the key's `n`th request and sends it. A 503 `resuming` answer means the
-/// write was not taken (spec 1 part 2, Errors), and spec 1h tells the client to try again. The
+/// Signs `request` as the key's `n`th request and sends it. A 503 `resuming` or
+/// `records_unavailable` answer with `outcome` `not_applied` ([`catching_up`]) means the write
+/// was not taken (spec 1 part 2, Errors), and spec 1h tells the client to try again. The
 /// try may still have left traces: admission used up its nonce, and a faucet claim may have
 /// opened its account before the credit was refused. Opening an open account records nothing,
 /// so trying again is safe. The request is signed again with the next nonce, up to
-/// `RESUMING_TRIES` times, and the test fails naming the request if the exchange still answers
-/// `resuming`. Any other answer is returned at once. Request `n` signs nonces from
+/// `RESUMING_TRIES` times, and the test fails naming the request if the exchange is still
+/// catching up. Any other answer is returned at once. Request `n` signs nonces from
 /// `n * RESUMING_TRIES`, so every try of a later request carries a larger nonce than every try
 /// of an earlier one.
 async fn signed(
@@ -3833,19 +3902,24 @@ async fn signed(
 ) -> (u16, serde_json::Value) {
     let first = n.checked_mul(RESUMING_TRIES).expect("a nonce in range");
     let last = first.checked_add(RESUMING_TRIES).expect("a nonce in range");
+    let mut code = String::new();
     for nonce in first..last {
         let answer = signed_once(addr, key, nonce, request).await;
-        if (answer.0, answer.1["code"].as_str()) != (503, Some("resuming")) {
+        if !catching_up(&answer) {
             return answer;
         }
+        answer.1["code"]
+            .as_str()
+            .unwrap_or_default()
+            .clone_into(&mut code);
         #[expect(
             clippy::disallowed_methods,
-            reason = "retries every 100 ms while the server answers resuming"
+            reason = "retries every 100 ms while the server catches up"
         )]
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     let (method, target, _) = request;
-    panic!("{method} {target} still answered 503 resuming after {RESUMING_TRIES} tries");
+    panic!("{method} {target} still answered 503 {code} after {RESUMING_TRIES} tries");
 }
 
 async fn signed_once(
@@ -3976,6 +4050,41 @@ async fn a_write_answered_resuming_is_signed_again_with_a_larger_nonce_and_any_o
     assert!(
         nonces.windows(2).all(|w| w[0] < w[1]),
         "every try signs a larger nonce than the one before, as spec 1 signing item 4 asks: {nonces:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_write_answered_records_unavailable_is_signed_again_and_a_pending_answer_is_kept() {
+    let (addr, nonces) = stand_in(|n| match n {
+        0 => (
+            503,
+            r#"{"code":"records_unavailable","message":"trading paused: records unavailable","outcome":"not_applied"}"#,
+        ),
+        1 => (503, RESUMING),
+        2 => (200, r#"{"reply":"done"}"#),
+        _ => (
+            503,
+            r#"{"code":"records_unavailable_pending","message":"the request may have been recorded"}"#,
+        ),
+    })
+    .await;
+    let key = stand_in_key();
+    let (status, v) = signed(addr, &key, 1, ("POST", "/v1/orders", ORDER)).await;
+    assert_eq!(
+        (status, v["reply"].as_str()),
+        (200, Some("done")),
+        "a write refused while the writer catches up, paused then resuming, is signed again until it is taken: {v}"
+    );
+    let (status, v) = signed(addr, &key, 2, ("POST", "/v1/orders", ORDER)).await;
+    assert_eq!(
+        (status, v["code"].as_str()),
+        (503, Some("records_unavailable_pending")),
+        "an answer that may have been recorded is kept, never sent again: {v}"
+    );
+    assert_eq!(
+        nonces.lock().expect("the nonces").len(),
+        4,
+        "three tries of the first write and one of the second"
     );
 }
 
@@ -4277,6 +4386,73 @@ async fn the_key_command_is_refused_in_production_before_it_connects() {
 }
 
 const UNREACHABLE: &str = "postgres://fbx@127.0.0.1:1/nothing";
+
+async fn feedback_command(keys_url: &str, args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_fbx-exchange"))
+        .arg("feedback")
+        .args(args)
+        .env_clear()
+        .env("FBX_KEYS_URL", keys_url)
+        .output()
+        .await
+        .expect("the feedback command runs")
+}
+
+#[tokio::test]
+async fn the_feedback_command_prints_new_feedback_once_and_all_on_request_and_refuses_a_bad_argument()
+ {
+    let (keys_url, _dir, _master, _keys) = bare_key_store().await;
+    let out = feedback_command(&keys_url, &[]).await;
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        out.stdout.is_empty(),
+        "a store with no feedback prints nothing"
+    );
+    let keys = Keys::new(
+        connect(&keys_url).await,
+        fbx_api::keys::MasterKey::from_bytes([1; 32]),
+    );
+    keys.add_feedback(&fbx_api::support::NewFeedback {
+        identity: None,
+        view: "sign-in",
+        agent: "Browser/1.0",
+        message: "line one\nline two",
+        may_reply: false,
+    })
+    .await
+    .expect("stored");
+    let out = feedback_command(&keys_url, &[]).await;
+    assert!(out.status.success(), "{}", stderr(&out));
+    let lines: Vec<Value> = String::from_utf8(out.stdout)
+        .expect("text")
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("one JSON line each"))
+        .collect();
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0]["message"], "line one\nline two");
+    assert_eq!(lines[0]["view"], "sign-in");
+    assert_eq!(lines[0]["agent"], "Browser/1.0");
+    assert_eq!(lines[0]["may_reply"], false);
+    assert_eq!(lines[0]["identity"], Value::Null);
+    assert!(
+        lines[0]["received_at"]
+            .as_str()
+            .is_some_and(|t| t.ends_with('Z'))
+    );
+    let again = feedback_command(&keys_url, &[]).await;
+    assert!(
+        again.status.success() && again.stdout.is_empty(),
+        "listed once"
+    );
+    let all = feedback_command(&keys_url, &["--all"]).await;
+    assert_eq!(
+        String::from_utf8(all.stdout).expect("text").lines().count(),
+        1
+    );
+    let bad = feedback_command(&keys_url, &["--everything"]).await;
+    assert!(!bad.status.success() && bad.stdout.is_empty());
+    assert!(stderr(&bad).contains("--everything"), "{}", stderr(&bad));
+}
 
 #[tokio::test]
 async fn the_key_command_refuses_a_bad_argument_by_name_before_it_connects() {
@@ -6193,6 +6369,67 @@ async fn an_invite_file_that_cannot_work_refuses_the_start_naming_the_setting() 
 }
 
 #[tokio::test]
+async fn an_open_registration_setting_that_cannot_work_refuses_the_start_naming_the_setting() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let csrf = write(dir.path(), "csrf.key", &"cd".repeat(32));
+    let csrf = csrf.display().to_string();
+    let kratos = [
+        ("FBX_KRATOS_PUBLIC_URL", "http://127.0.0.1:1/"),
+        ("FBX_KRATOS_ADMIN_URL", "http://127.0.0.1:1/"),
+        ("FBX_CSRF_KEY_FILE", csrf.as_str()),
+        ("FBX_PAGE_ORIGIN", "http://127.0.0.1:8080"),
+    ];
+    for (value, with_kratos) in [("yes", true), ("TRUE", true), ("", true), ("true", false)] {
+        let mut overrides = vec![("FBX_OPEN_REGISTRATION", value)];
+        if with_kratos {
+            overrides.extend(kratos);
+        }
+        let mut x = exchange_with(SYNCED, &overrides).await;
+        let stderr = x.exit().await;
+        assert!(
+            stderr.contains("FBX_OPEN_REGISTRATION"),
+            "{value:?}: {stderr}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn open_registration_starts_without_reading_an_invite_list_and_false_or_unset_keeps_the_list()
+{
+    let dir = tempfile::tempdir().expect("a directory");
+    let csrf = write(dir.path(), "csrf.key", &"cd".repeat(32));
+    let csrf = csrf.display().to_string();
+    let missing = dir.path().join("missing").display().to_string();
+    let kratos = [
+        ("FBX_KRATOS_PUBLIC_URL", "http://127.0.0.1:1/"),
+        ("FBX_KRATOS_ADMIN_URL", "http://127.0.0.1:1/"),
+        ("FBX_CSRF_KEY_FILE", csrf.as_str()),
+        ("FBX_PAGE_ORIGIN", "http://127.0.0.1:8080"),
+    ];
+    let mut open = vec![
+        ("FBX_OPEN_REGISTRATION", "true"),
+        ("FBX_REGISTRATION_INVITES", missing.as_str()),
+    ];
+    open.extend(kratos);
+    let mut x = exchange_with(SYNCED, &open).await;
+    x.serving().await;
+    let unset = vec![("FBX_REGISTRATION_INVITES", missing.as_str())];
+    for setting in [Some("false"), None] {
+        let mut closed = unset.clone();
+        if let Some(value) = setting {
+            closed.push(("FBX_OPEN_REGISTRATION", value));
+        }
+        closed.extend(kratos);
+        let mut x = exchange_with(SYNCED, &closed).await;
+        let stderr = x.exit().await;
+        assert!(
+            stderr.contains("FBX_REGISTRATION_INVITES"),
+            "{setting:?}: {stderr}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_fifo_invite_file_refuses_the_start() {
     let dir = tempfile::tempdir().expect("a directory");
     let csrf = write(dir.path(), "csrf.key", &"cd".repeat(32));
@@ -6671,4 +6908,219 @@ async fn the_binary_serves_within_the_start_bound_over_an_old_journal() {
         "the exchange still serves while the walk runs"
     );
     x.killed().await;
+}
+
+/// The newest key-store migration this build carries, read from its migrations directory.
+fn release_keys_version() -> u32 {
+    std::fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations"))
+        .expect("the migrations directory")
+        .filter_map(|entry| {
+            let name = entry.expect("an entry").file_name().into_string().ok()?;
+            name.strip_prefix('V')?.split_once("__")?.0.parse().ok()
+        })
+        .max()
+        .expect("a migration")
+}
+
+/// An exchange whose key store this release installed and `sql` then changed, as another
+/// release's migrations or a damaged history would (plan 1zn).
+async fn exchange_on_changed_keys(sql: &str) -> Exchange {
+    exchange_holding_keys(sql, "").await.0
+}
+
+/// Starts on a key store `sql` changed, with `hold` run first on a connection the caller keeps,
+/// so a lock it takes is held while the exchange starts.
+async fn exchange_holding_keys(sql: &str, hold: &str) -> (Exchange, Client) {
+    let tag: u64 = rand::rng().random();
+    let (journal_admin, journal_db) = database(tag, "journal").await;
+    let mut admin = connect(&journal_admin).await;
+    let role = format!("fbx_writer_{tag:016x}");
+    let password = format!("pw{tag:016x}");
+    install(&mut admin, &role, &password)
+        .await
+        .expect("install");
+    let journal_url = with_role(&journal_admin, &role, &password);
+    let bucket = bucket(tag).await;
+    let dir = tempfile::tempdir().expect("a directory");
+    let (keys_url, keys_db) = database(tag, "identity").await;
+    let mut keys = connect(&keys_url).await;
+    Keys::install(&mut keys)
+        .await
+        .expect("this release's key store");
+    keys.batch_execute(sql)
+        .await
+        .expect("the key store changed");
+    let holder = connect(&keys_url).await;
+    holder.batch_execute(hold).await.expect("the hold");
+    let x = exchange_with_keys(
+        SYNCED,
+        (journal_url, role),
+        bucket,
+        (journal_db, (keys_url, keys_db)),
+        dir,
+        (&[], &[]),
+    )
+    .await;
+    (x, holder)
+}
+
+const AGED_FEEDBACK: &str = "INSERT INTO feedback (received_at, view, agent, message, may_reply) VALUES \
+     (now() - interval '91 days', 'account', 'Browser/1.0', 'an old message', false), \
+     (now() - interval '89 days', 'account', 'Browser/1.0', 'a younger message', false)";
+
+/// The first line the exchange writes to its log about the feedback expiry, read as it comes.
+async fn expiry_line(x: &mut Exchange) -> String {
+    let err = x.child.stderr.take().expect("stderr is read once");
+    let mut lines = tokio::io::BufReader::new(err).lines();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while let Some(line) = lines.next_line().await.expect("stderr reads") {
+            if line.starts_with("feedback expiry: ") {
+                return line;
+            }
+        }
+        panic!("the exchange ended before a feedback expiry line");
+    })
+    .await
+    .expect("a feedback expiry line within 30 s of the start")
+}
+
+async fn feedback_messages(x: &Exchange) -> Vec<String> {
+    connect(&setting(x, "FBX_KEYS_URL"))
+        .await
+        .query("SELECT message FROM feedback ORDER BY id", &[])
+        .await
+        .expect("the feedback")
+        .iter()
+        .map(|row| row.get(0))
+        .collect()
+}
+
+#[tokio::test]
+async fn the_feedback_expiry_deletes_feedback_past_ninety_days_at_start_and_logs_the_count() {
+    let (mut x, _holder) = exchange_holding_keys(AGED_FEEDBACK, "").await;
+    x.serving().await;
+    assert_eq!(expiry_line(&mut x).await, "feedback expiry: 1 deleted");
+    assert_eq!(feedback_messages(&x).await, ["a younger message"]);
+}
+
+#[tokio::test]
+async fn a_failed_feedback_expiry_is_logged_with_its_code_and_the_exchange_keeps_serving_keyed_requests()
+ {
+    let (mut x, holder) = exchange_holding_keys(
+        AGED_FEEDBACK,
+        "BEGIN; LOCK TABLE feedback IN ACCESS EXCLUSIVE MODE",
+    )
+    .await;
+    x.serving().await;
+    let (key, _) = made_key(&x, &["create", "--account", "new", "--scope", "trade"]).await;
+    let addr = x.addr().await;
+    let (status, v) = signed(addr, &key, 1, ("POST", "/v1/faucet", "")).await;
+    assert_eq!(status, 200, "a keyed request beside the locked expiry: {v}");
+    assert_eq!(
+        expiry_line(&mut x).await,
+        "feedback expiry: failed: SQLSTATE 55P03"
+    );
+    holder.batch_execute("ROLLBACK").await.expect("released");
+    let (status, v) = signed(addr, &key, 2, ("GET", "/v1/balance", "")).await;
+    assert_eq!(status, 200, "a keyed request after the failed run: {v}");
+    assert!(
+        x.child.try_wait().expect("the child").is_none(),
+        "the exchange is still running"
+    );
+    assert_eq!(
+        feedback_messages(&x).await,
+        ["an old message", "a younger message"],
+        "the failed run deleted nothing"
+    );
+}
+
+const NEXT_RELEASE_KEYS: &str = "ALTER TABLE api_key ADD COLUMN future_note text; \
+     INSERT INTO refinery_schema_history (version, name, applied_on, checksum) \
+     VALUES (1000, 'future_note', '2026-12-04T00:00:00Z', '1')";
+
+#[tokio::test]
+async fn an_exchange_starts_on_a_key_store_the_next_release_migrated_and_says_so() {
+    let mut x = exchange_on_changed_keys(NEXT_RELEASE_KEYS).await;
+    x.serving().await;
+    let (key, _) = made_key(&x, &["create", "--account", "new", "--scope", "trade"]).await;
+    let addr = x.addr().await;
+    let (status, v) = signed(addr, &key, 1, ("POST", "/v1/faucet", "")).await;
+    assert_eq!(status, 200, "the faucet: {v}");
+    let (status, v) = signed(addr, &key, 2, ("POST", "/v1/orders", ORDER)).await;
+    assert_eq!(
+        (status, v["reply"].as_str()),
+        (200, Some("accepted")),
+        "a place: {v}"
+    );
+    let order = v["order"].as_u64().expect("an order id");
+    let (status, v) = signed(
+        addr,
+        &key,
+        3,
+        ("DELETE", &format!("/v1/orders/{order}"), "{}"),
+    )
+    .await;
+    assert_eq!(
+        (status, v["reply"].as_str()),
+        (200, Some("cancelled")),
+        "a cancel: {v}"
+    );
+    x.killed().await;
+    let said = format!(
+        "key store schema is at V1000; this release knows up to V{}; continuing",
+        release_keys_version()
+    );
+    let printed = x.printed().await;
+    assert!(
+        printed.iter().any(|line| line == &said),
+        "the start says the key store is ahead: {printed:?}"
+    );
+}
+
+/// Starts on a key store `sql` damaged, and answers the refusal's standard error once the
+/// process has exited, asserting the lease was never taken.
+async fn refused_on_keys(sql: &str) -> String {
+    let mut x = exchange_on_changed_keys(sql).await;
+    let stderr = x.exit().await;
+    assert_eq!(
+        lease_row(&x).await,
+        (0, String::new()),
+        "a start refused for its key store's schema never took the lease: {stderr}"
+    );
+    stderr
+}
+
+#[tokio::test]
+async fn a_key_store_whose_known_migration_changed_is_refused_before_the_lease() {
+    let stderr =
+        refused_on_keys("UPDATE refinery_schema_history SET checksum = '1' WHERE version = 1")
+            .await;
+    assert!(
+        stderr.contains("FBX_KEYS_URL") && stderr.contains("V1") && stderr.contains("divergent"),
+        "{stderr}"
+    );
+}
+
+#[tokio::test]
+async fn a_key_store_missing_an_older_migration_is_refused_before_the_lease() {
+    let stderr = refused_on_keys("DELETE FROM refinery_schema_history WHERE version = 2").await;
+    assert!(
+        stderr.contains("FBX_KEYS_URL") && stderr.contains("V2") && stderr.contains("hole"),
+        "{stderr}"
+    );
+}
+
+#[tokio::test]
+async fn a_key_store_whose_floor_is_above_this_release_is_refused_before_the_lease() {
+    let stderr = refused_on_keys(
+        "CREATE TABLE public.schema_floor (release integer NOT NULL); \
+         INSERT INTO public.schema_floor (release) VALUES (1000); \
+         INSERT INTO refinery_schema_history (version, name, applied_on, checksum) \
+         VALUES (1000, 'contract', '2026-12-04T00:00:00Z', '1')",
+    )
+    .await;
+    assert!(
+        stderr.contains("FBX_KEYS_URL") && stderr.contains("floor") && stderr.contains("V1000"),
+        "{stderr}"
+    );
 }

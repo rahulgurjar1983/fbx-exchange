@@ -10,6 +10,7 @@ use tokio_postgres::{Client, GenericClient, NoTls};
 use fbx_budget::Op;
 use tokio::time::Instant;
 
+use crate::Schema;
 use crate::error::IoError;
 use crate::trace::{Event, Trace};
 
@@ -107,12 +108,15 @@ const INSTALL_MARK: &str = "made by fbx install as the journal's writer role";
 /// yet applied. A role install made before (its comment is `INSTALL_MARK`) gets the password, the
 /// statement bound and the grants again, so a run after a password change applies it; any other
 /// role of that name is refused, as it may hold more, before any migration runs. The role, its
-/// comment and its grants are one statement batch, so they commit together or not at all.
+/// comment and its grants are one statement batch, so they commit together or not at all. A
+/// journal the next release migrated is taken as it is (plan 1zn): answers how its schema stands.
 ///
 /// # Errors
 ///
-/// Fails if a statement or migration fails, or the role exists and install did not make it.
-pub async fn install(admin: &mut Client, role: &str, password: &str) -> Result<(), IoError> {
+/// Fails if a statement or migration fails, the migration history holds a changed or missing
+/// migration this release knows ([`crate::schema_against`]), or the role exists and install did
+/// not make it.
+pub async fn install(admin: &mut Client, role: &str, password: &str) -> Result<Schema, IoError> {
     let existing = admin
         .query_opt(
             "SELECT shobj_description(oid, 'pg_authid') FROM pg_roles WHERE rolname = $1",
@@ -129,8 +133,7 @@ pub async fn install(admin: &mut Client, role: &str, password: &str) -> Result<(
             ));
         }
     };
-    embedded::migrations::runner()
-        .run_async(admin)
+    let schema = crate::migrate(admin, embedded::migrations::runner())
         .await
         .map_err(IoError::migration)?;
     let row = admin
@@ -158,7 +161,7 @@ pub async fn install(admin: &mut Client, role: &str, password: &str) -> Result<(
         .await?;
     let statements: Vec<String> = (0..row.len()).map(|i| row.get(i)).collect();
     admin.batch_execute(&statements.join("; ")).await?;
-    Ok(())
+    Ok(schema)
 }
 
 /// A writer's transaction left open by [`JournalDb::renewal_held_for_test`].
@@ -648,6 +651,11 @@ impl JournalDb {
     /// writer restored from a snapshot knows the generations used before it (record format 2,
     /// section 1).
     ///
+    /// It reads only the records that start a generation, through `journal_kind_seq`: the
+    /// database lets only a `launch` at sequence number 1, a `region_loss_recovery` or a
+    /// `format_upgrade` start one, so their generations are every generation at or before
+    /// `last`, and the read does not grow with the journal (plan 1zm).
+    ///
     /// # Errors
     ///
     /// Fails on a database error or a malformed row.
@@ -655,14 +663,11 @@ impl JournalDb {
         self.statement();
         let last = seq_param(last)?;
         bounded(self.bounds.statement, async {
-            self.client
-                .query(
-                    "SELECT DISTINCT generation FROM journal WHERE seq <= $1",
-                    &[&last],
-                )
+            generation_starts(&self.client)
                 .await?
-                .iter()
-                .map(|r| generation(r.get(0)))
+                .into_iter()
+                .filter(|(_, seq, _)| *seq <= last)
+                .map(|(g, _, _)| Ok(g))
                 .collect()
         })
         .await
@@ -757,6 +762,19 @@ impl JournalDb {
                 .collect()
         })
         .await
+    }
+
+    /// The records after sequence number `after`, at most `limit` of them, by sequence number: one
+    /// page of a start's read of the records it replays, a range of `journal_pkey` (plan 1zm
+    /// slice 2).
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error or a line that is not a record.
+    pub async fn records_page(&self, after: u64, limit: usize) -> Result<Vec<Record>, IoError> {
+        let limit = i64::try_from(limit).map_err(|_e| IoError::invalid("a page past i64::MAX"))?;
+        self.lines(RECORDS_PAGE, &[&seq_param(after)?, &limit])
+            .await
     }
 
     /// The records of `kind` after sequence number `after` and at or before `through`, at most
@@ -1454,6 +1472,9 @@ const KIND_PAGE: &str = "SELECT line FROM journal WHERE kind = $1 AND seq > $2 A
 const NEWEST_OF_KIND: &str = "SELECT line FROM journal WHERE kind = $1 AND seq > $2 \
                               AND seq <= $3 ORDER BY seq DESC LIMIT 1";
 const RECORD_AT: &str = "SELECT line FROM journal WHERE seq = $1";
+const RECORDS_PAGE: &str = "SELECT line FROM journal WHERE seq > $1 ORDER BY seq LIMIT $2";
+const GENERATION_STARTS: &str = "SELECT generation, seq, kind FROM journal \
+                                 WHERE kind IN ('launch', 'region_loss_recovery', 'format_upgrade')";
 /// The most outcomes one published page may hold.
 const MAX_PUBLISHED_PAGE: i64 = 1_000;
 const PUBLISHED_PAGE: &str = "SELECT c.line, o.seq, o.generation, EXISTS (\
@@ -1534,6 +1555,46 @@ pub async fn launch_record(client: &mut Client) -> Result<Option<Record>, IoErro
             .transpose()?)
     })
     .await
+}
+
+/// The kind of the first record of `generation` in the journal `client` reads, or none if the
+/// journal holds no record of it (plan 1zm).
+///
+/// A generation's first record is the only one that may start it: a `launch`, a
+/// `region_loss_recovery` or a `format_upgrade`, as the database enforces. So it is found among
+/// those records through `journal_kind_seq`, and the read does not grow with the records before
+/// the generation.
+///
+/// # Errors
+///
+/// Fails on a database error or a read that outlasts its bound.
+pub async fn generation_first_kind(
+    client: &Client,
+    generation: Generation,
+) -> Result<Option<String>, IoError> {
+    bounded(fbx_budget::STATEMENT_BOUND, async {
+        Ok(generation_starts(client)
+            .await?
+            .into_iter()
+            .filter(|(g, _, _)| *g == generation)
+            .min_by_key(|(_, seq, _)| *seq)
+            .map(|(_, _, kind)| kind))
+    })
+    .await
+}
+
+/// Every record that starts a generation, its generation, sequence number and kind: the only
+/// read of them, so its plan can be nothing but `journal_kind_seq`'s three kinds, with no bound on
+/// `seq` that would let the planner walk `journal_pkey` instead (plan 1zm slice 2).
+async fn generation_starts(
+    client: &impl GenericClient,
+) -> Result<Vec<(Generation, i64, String)>, IoError> {
+    client
+        .query(GENERATION_STARTS, &[])
+        .await?
+        .iter()
+        .map(|r| Ok((generation(r.get(0))?, r.get(1), r.get(2))))
+        .collect()
 }
 
 /// Whether `launch`, a journal's record at `seq` 1, launches a mainnet journal.

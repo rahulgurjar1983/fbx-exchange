@@ -11,26 +11,13 @@
     state: directory
     mode: "0755"
 
-- name: Registration open to strangers, only with invites_enforced=false (break 5.1)
-  ansible.builtin.copy:
-    dest: /etc/systemd/system/fbx-pilot.service.d/open-registration.conf
-    content: |
-      [Service]
-      ExecStart=
-      ExecStart=/usr/bin/docker compose -p fbx {{ open_files }} $FBX_TERMS_COMPOSE up -d --no-build --remove-orphans
-      ExecStop=
-      ExecStop=/usr/bin/docker compose -p fbx {{ open_files }} $FBX_TERMS_COMPOSE down
-    mode: "0644"
-  vars:
-    open_files: "-f compose.yaml -f compose.identity.yaml -f compose.cert.yaml -f compose.pilot.yaml -f compose.pilot-identity.yaml -f compose.pilot-open-registration.yaml"
-  when: not (invites_enforced | default(true) | bool)
-  notify: Restart the stack
-
-- name: Registration by invite only
+- name: What an older release made for open registration is gone, the setting being FBX_OPEN_REGISTRATION in host.env now
   ansible.builtin.file:
-    path: /etc/systemd/system/fbx-pilot.service.d/open-registration.conf
+    path: "{{ item }}"
     state: absent
-  when: invites_enforced | default(true) | bool
+  loop:
+    - /etc/systemd/system/fbx-pilot.service.d/open-registration.conf
+    - /opt/fbx/deploy/compose.pilot-open-registration.yaml
   notify: Restart the stack
 
 - name: The custody listeners' settings

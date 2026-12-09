@@ -75,6 +75,7 @@
         - { src: "{{ aws }}/pilot-smoke-cleanup.sh", dest: pilot-smoke-cleanup.sh, mode: "0755" }
         - { src: "{{ aws }}/pilot-reset-identity.sh", dest: pilot-reset-identity.sh, mode: "0755" }
         - { src: "{{ aws }}/pilot-invites-replace.sh", dest: pilot-invites-replace.sh, mode: "0755" }
+        - { src: "{{ aws }}/pilot-feedback.sh", dest: pilot-feedback.sh, mode: "0755" }
         - { src: "{{ deploy }}/../check/fbx_request.py", dest: fbx_request.py, mode: "0644" }
 
     - name: The stack's files

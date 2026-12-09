@@ -5,6 +5,7 @@ mod archive;
 mod db;
 mod error;
 mod reader;
+mod schema;
 mod store;
 #[cfg(feature = "test-util")]
 pub mod trace;
@@ -16,9 +17,10 @@ pub use archive::{Archiver, Stopped, WalkPage};
 pub use db::HeldForTest;
 pub use db::{
     BLOCKER_GRACE, Breach, JournalBounds, JournalDb, Published, RESTORE_READS, SEGMENT_DEFINITIONS,
-    SegmentDefinition, SegmentDefinitions, WalkMark, install, is_mainnet, launch_record,
-    launches_mainnet,
+    SegmentDefinition, SegmentDefinitions, WalkMark, generation_first_kind, install, is_mainnet,
+    launch_record, launches_mainnet,
 };
 pub use error::IoError;
 pub use reader::ArchiveReader;
+pub use schema::{Schema, migrate, schema_against};
 pub use store::{Put, SegmentStore};

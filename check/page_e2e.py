@@ -11,9 +11,15 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "check" / "page_e2e"))
+import clients
 FILES = ["-f", str(ROOT / "deploy" / "compose.yaml"), "-f", str(ROOT / "deploy" / "compose.identity.yaml"),
          "-f", str(ROOT / "check" / "smoke.compose.yaml"), "-f", str(ROOT / "check" / "page_e2e.compose.yaml")]
 FUNDS_FILES = [*FILES, "-f", str(ROOT / "check" / "page_e2e.funds.compose.yaml")]
+MAINNET_FILES = [*FILES, "-f", str(ROOT / "check" / "page_e2e.mainnet.compose.yaml")]
+MAINNET_SEAL_INTERVAL_MS = "5000"
+MAINNET_HOURS_BACK = 29
+MAINNET_BUCKET = "backup"
 FUNDS_LIMIT_SATS = "50000"
 FUNDS_MINIMUM_SATS = "10000"
 FUNDS_CHANGED_DAY_SATS = "40000"
@@ -25,6 +31,7 @@ FUNDS_RAILS = [{"minimum": FUNDS_MINIMUM_SATS, "rail": "BTC/bitcoin-regtest", "t
                {"minimum": "1000000", "rail": "USDT/ethereum-sepolia", "token": "0x5fbdb2315678afecb367f032d93f642f64180aa3"}]
 LIMITS_CHANGED_TAG = b"fbx-limits-changed-v1"
 INVITE_FILES = [*FILES, "-f", str(ROOT / "deploy" / "compose.invites.yaml"), "-f", str(ROOT / "check" / "page_e2e.invites.compose.yaml")]
+OPEN_FILES = [*FILES, "-f", str(ROOT / "check" / "page_e2e.open.compose.yaml")]
 PILOT_SEAL_INTERVAL_MS = "500"
 
 
@@ -32,9 +39,18 @@ def fail(message):
     sys.exit(f"FAIL: {message}")
 
 
-def compose(project, env, *args, check=True, timeout=600, capture=True, files=FILES):
+def retry_env():
+    text = (ROOT / "crates" / "fbx-budget" / "src" / "lib.rs").read_text()
+    try:
+        tries, wait = clients.tries(text), clients.budget_seconds(text, "RETRY_AFTER")
+    except ValueError as e:
+        fail(str(e))
+    return ["-e", f"FBX_RETRY_TRIES={tries}", "-e", f"FBX_RETRY_AFTER_S={wait:g}"]
+
+
+def compose(project, env, *args, check=True, timeout=600, capture=True, files=FILES, stdin=None):
     return subprocess.run(["docker", "compose", "-p", project, *files, *args], env=env, capture_output=capture,
-                          text=True, check=check, timeout=timeout)
+                          text=True, check=check, timeout=timeout, input=stdin)
 
 
 def private(path, text):
@@ -124,20 +140,21 @@ def funds_terms(funds):
 
 
 def custody_certificates(funds):
-    for ca in ("ca", "client-ca", "operator-ca"):
+    for ca in ("ca", "client-ca", "operator-ca", "verifier-ca"):
         openssl("req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", str(funds / f"{ca}.key"),
                 "-out", str(funds / f"{ca}.pem"), "-days", "2", "-subj", f"/CN=fbx page check custody {ca}",
                 "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign")
     for name, usage, names, ca in (("server", "serverAuth", "IP:127.0.0.1,DNS:localhost,DNS:exchange", "ca"),
                                    ("client", "clientAuth", "DNS:custody", "client-ca"),
-                                   ("operator", "clientAuth", "DNS:operator", "operator-ca")):
+                                   ("operator", "clientAuth", "DNS:operator", "operator-ca"),
+                                   ("verifier", "clientAuth", "DNS:verifier", "verifier-ca")):
         (funds / f"{name}.ext").write_text(f"subjectAltName={names}\nbasicConstraints=critical,CA:FALSE\nextendedKeyUsage={usage}\n")
         openssl("req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", str(funds / f"{name}.key"),
                 "-out", str(funds / f"{name}.csr"), "-subj", f"/CN={name}")
         openssl("x509", "-req", "-in", str(funds / f"{name}.csr"), "-CA", str(funds / f"{ca}.pem"), "-CAkey", str(funds / f"{ca}.key"),
                 "-CAcreateserial", "-out", str(funds / f"{name}.pem"), "-days", "2", "-extfile", str(funds / f"{name}.ext"))
     spki = {}
-    for name in ("client", "operator"):
+    for name in ("client", "operator", "verifier"):
         public = subprocess.run(["openssl", "x509", "-in", str(funds / f"{name}.pem"), "-pubkey", "-noout"], capture_output=True,
                                 timeout=60, check=True).stdout
         der = subprocess.run(["openssl", "pkey", "-pubin", "-outform", "DER"], input=public, capture_output=True, timeout=60,
@@ -183,7 +200,7 @@ def funds_page(only=None, repeat=1):
                 fail(f"the funds stack did not come up: {r.stderr[-2000:]}\n{logs[-4000:]}")
             stores_in_memory(project, env, files=FUNDS_FILES)
             chosen = ["-e", f"FBX_FUNDS_CHECK={only}", "-e", f"FBX_FUNDS_REPEAT={repeat}"] if only else []
-            r = compose(project, env, "run", "--rm", "--no-deps", "-T", *chosen, "page-test", check=False, timeout=1800,
+            r = compose(project, env, "run", "--rm", "--no-deps", "-T", *retry_env(), *chosen, "page-test", check=False, timeout=1800,
                         capture=False, files=FUNDS_FILES)
             rc = r.returncode
             if rc != 0:
@@ -196,6 +213,146 @@ def funds_page(only=None, repeat=1):
             fail(f"the funds stack was not taken down: {down.stderr[-2000:]}")
         if rc != 0:
             fail(f"the funds browser run exited {rc}")
+
+
+def mainnet_journal(funds):
+    sys.path.insert(0, str(ROOT / "check"))
+    import datetime
+
+    import journal_lines_selftest as generator
+    base = datetime.datetime.now(datetime.UTC).replace(tzinfo=None, microsecond=0) - datetime.timedelta(hours=MAINNET_HOURS_BACK)
+    generator.at = lambda minutes, micro=0: (base + datetime.timedelta(minutes=minutes, microseconds=micro)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    specs = generator.mainnet_specs()
+    specs = specs[:generator.find(specs, "recovery")] + ambiguous_withdrawal(generator)
+    doc = generator.mainnet_doc(specs)
+    checked = Path(funds) / "mainnet-doc.json"
+    private(checked, json.dumps(doc))
+    tests = ROOT / "crates" / "fbx-journal" / "tests"
+    oracle = subprocess.run([sys.executable, "-I", str(ROOT / "check" / "journal_lines.py"), str(tests / "record_lines.json"),
+                             str(tests / "record_lines_format2.json"), str(checked)], capture_output=True, text=True, timeout=600)
+    if oracle.returncode != 0:
+        failing = [line for line in oracle.stdout.splitlines() if line.startswith("FAIL")]
+        fail(f"the mainnet page journal fails the line checker: {failing[:8]} {oracle.stderr[-500:]}")
+    lines = [item["line"] for item in doc["journals"][0]["lines"]]
+    last = json.loads(lines[-1])
+    if any(json.loads(line)["time"] > datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ") for line in lines):
+        fail("the mainnet page journal has a record in the future")
+    private(funds / "journal.sql", "".join([
+        "\\set ON_ERROR_STOP on\n",
+        "SELECT fbx_acquire('page-fixture', 10000) AS epoch \\gset\n",
+        "SELECT fbx_append(:epoch, ARRAY[", ",".join(f"$fbx${line}$fbx$" for line in lines), "]);\n",
+        "SELECT fbx_release(:epoch);\n"]))
+    head = {"generation": last["gen"], "seq": last["seq"], "hash": hashlib.sha256(lines[-1].encode()).hexdigest(),
+            "bucket": MAINNET_BUCKET}
+    private(funds / "checkpoint.json", json.dumps(head))
+    private(funds / "mainnet-lines.json", json.dumps(lines))
+    return lines
+
+
+def ambiguous_withdrawal(g):
+    a, seat = g.ADDRESSES, g.SEAT_A
+    deposit = g.identity(10000, 0, "bitcoin", a["deposit A btc"], None, "deposit btc for the ambiguous withdrawal")
+    tx, txid = g.bitcoin_tx([(deposit["txid"], 0)], [(a["W1"], 10000)])
+    request = g.Seq("ambiguous request")
+    return [
+        g.mk("deposit_credited", {"block": g.block("btc ambiguous deposit", 870010), "identity": deposit, "occurrence": 1,
+                                  "origin": [a["W1"]], "rail": "BTC/bitcoin"}, g.at(1690), seat),
+        g.balance(seat, "BTC", 10000, g.at(1690), reserved=10000),
+        g.mk("withdrawal_requested", {"amount": "10000", "client_id": 3, "fee": "0", "rail": "BTC/bitcoin", "to": a["W1"]},
+             g.at(1691), seat, "ambiguous request"),
+        g.balance(seat, "BTC", 0, g.at(1691), held=10000, reserved=10000),
+        g.mk("attempt_authorized", {"amount": "10000", "attempt": 1, "destination": a["W1"], "fence": 3, "id": request,
+                                    "inputs_or_nonce": [{"txid": deposit["txid"], "vout": 0}], "kind": "send"}, g.at(1692), seat),
+        g.mk("withdrawal_prepared", {"attempt": 1, "change": None, "expiry": None, "fence": 3, "id": request, "kind": "send",
+                                     "network_fee": "500", "tx": tx, "txid": txid}, g.at(1692), seat),
+        g.mk("withdrawal_broadcast", {"attempt": 1, "id": request, "reason": None, "result": "broadcast"}, g.at(1693), seat),
+        g.mk("withdrawal_sent", {"attempt": 1, "id": request, "txid": txid}, g.at(1693), seat),
+        g.mk("withdrawal_failed", {"id": request, "network_fee": "0", "occurrence": 1,
+                                   "proof": [{"attempt": 1, "spenders": [{"block": g.block("btc spend not ours", 870011),
+                                                                           "txid": g.label_hex("a spend not ours, for the page")}]}]},
+             g.at(1694), seat),
+    ]
+
+
+def mainnet_page():
+    with tempfile.TemporaryDirectory() as tmp:
+        project, env, _, funds = funds_fixture(Path(tmp), "fbx-mainnet-page")
+        lines = mainnet_journal(funds)
+        spki = {}
+        for name in ("verifier",):
+            public = subprocess.run(["openssl", "x509", "-in", str(funds / f"{name}.pem"), "-pubkey", "-noout"], capture_output=True,
+                                    timeout=60, check=True).stdout
+            der = subprocess.run(["openssl", "pkey", "-pubin", "-outform", "DER"], input=public, capture_output=True, timeout=60,
+                                 check=True).stdout
+            spki[name] = hashlib.sha256(der).hexdigest()
+        shots = Path(os.environ.get("FBX_MAINNET_SHOTS") or Path(tmp) / "shots")
+        shots.mkdir(parents=True, exist_ok=True)
+        env = {**env, "FBX_VERIFIER_LEAF_KEYS": spki["verifier"], "FBX_SEAL_INTERVAL_MS": MAINNET_SEAL_INTERVAL_MS,
+               "FBX_MAINNET_BUCKET": MAINNET_BUCKET, "FBX_MAINNET_SHOTS": str(shots)}
+        rc = 1
+        try:
+            r = compose(project, env, "up", "-d", "--quiet-pull", "--build", "install", check=False, timeout=2400, files=MAINNET_FILES)
+            if r.returncode != 0:
+                fail(f"the mainnet stack's install did not start: {r.stderr[-2000:]}")
+            r = compose(project, env, "wait", "install", check=False, timeout=600, files=MAINNET_FILES)
+            if r.returncode != 0:
+                logs = compose(project, env, "logs", "--no-color", "--tail", "60", check=False, files=MAINNET_FILES).stdout
+                fail(f"the mainnet stack's install failed: {r.stdout.strip()[-300:]} {logs[-3000:]}")
+            sql = (funds / "journal.sql").read_text()
+            r = compose(project, env, "exec", "-T", "postgres", "psql", "-q", "-U", "postgres", "-d", "journal", check=False, timeout=120,
+                        files=MAINNET_FILES, stdin=sql)
+            if r.returncode != 0:
+                fail(f"the mainnet journal did not load: {r.stderr[-2000:]}")
+            print(f"PASS: a mainnet journal of {len(lines)} records, launched {MAINNET_HOURS_BACK} h ago, is in the page stack's journal",
+                  flush=True)
+            r = compose(project, env, "up", "-d", "--wait", "--quiet-pull", "--build", "front", "page-origin", "mailpit",
+                        check=False, timeout=2400, files=MAINNET_FILES)
+            if r.returncode != 0:
+                logs = compose(project, env, "logs", "--no-color", "--tail", "60", check=False, files=MAINNET_FILES).stdout
+                fail(f"the mainnet stack did not come up: {r.stderr[-2000:]}\n{logs[-4000:]}")
+            stores_in_memory(project, env, files=MAINNET_FILES)
+            rc = mainnet_browser(project, env)
+            if rc != 0:
+                logs = compose(project, env, "logs", "--no-color", "--tail", "40", "exchange", "front", check=False,
+                               files=MAINNET_FILES).stdout
+                print(logs[-4000:], file=sys.stderr)
+        finally:
+            down = compose(project, env, "down", "-v", "--remove-orphans", "--timeout", "5", check=False, files=MAINNET_FILES)
+        if down.returncode != 0:
+            fail(f"the mainnet stack was not taken down: {down.stderr[-2000:]}")
+        if rc != 0:
+            fail(f"the mainnet browser run exited {rc}")
+
+
+SEAT_A = "a001"
+
+
+def seat_sql(identity):
+    if not re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", identity):
+        fail(f"the browser named no identity: {identity!r}")
+    return ("\\set ON_ERROR_STOP on\n"
+            f"\\set identity {identity}\n"
+            f"UPDATE account SET account = decode('{int(SEAT_A, 16):032x}', 'hex'), state = 'open' WHERE identity = :'identity';\n"
+            f"SELECT 1 / (count(*) = 1)::int FROM account WHERE identity = :'identity' "
+            f"AND account = decode('{int(SEAT_A, 16):032x}', 'hex');\n")
+
+
+def mainnet_browser(project, env):
+    args = ["docker", "compose", "-p", project, *MAINNET_FILES, "--profile", "page-test", "run", "--rm", "--no-deps", "-T", *retry_env(), "page-test"]
+    browser = subprocess.Popen(args, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    for line in browser.stdout:
+        print(line, end="", flush=True)
+        if line.startswith("SEAT "):
+            r = compose(project, env, "exec", "-T", "postgres", "psql", "-q", "-U", "postgres", "-d", "identity", check=False,
+                        timeout=60, files=MAINNET_FILES, stdin=seat_sql(line.split(" ", 1)[1].strip()))
+            if r.returncode != 0:
+                rows = compose(project, env, "exec", "-T", "postgres", "psql", "-q", "-U", "postgres", "-d", "identity", "-c",
+                               "SELECT identity, encode(account, 'hex'), state FROM account", check=False, timeout=60,
+                               files=MAINNET_FILES)
+                print(f"the identity database's accounts: {rows.stdout.strip()[-1500:]} {rows.stderr.strip()[-500:]}", flush=True)
+            browser.stdin.write("SEATED\n" if r.returncode == 0 else f"NOT SEATED {r.stderr.strip()[-300:]}\n")
+            browser.stdin.flush()
+    return browser.wait()
 
 
 def variants(path, name):
@@ -276,7 +433,7 @@ def invited_page():
                 logs = compose(project, env, "logs", "--no-color", "--tail", "60", check=False, files=INVITE_FILES).stdout
                 fail(f"the invite stack did not come up: {r.stderr[-2000:]}\n{logs[-4000:]}")
             stores_in_memory(project, env, files=INVITE_FILES)
-            r = compose(project, env, "run", "--rm", "--no-deps", "-T", "-e", f"FBX_INVITED={invited}",
+            r = compose(project, env, "run", "--rm", "--no-deps", "-T", *retry_env(), "-e", f"FBX_INVITED={invited}",
                         "-e", f"FBX_SEAL_INTERVAL_MS={PILOT_SEAL_INTERVAL_MS}", "page-test", check=False, timeout=1800,
                         capture=False, files=INVITE_FILES)
             rc = r.returncode
@@ -290,6 +447,91 @@ def invited_page():
             fail(f"the invite stack was not taken down: {down.stderr[-2000:]}")
         if rc != 0:
             fail(f"the invite browser run exited {rc}")
+
+
+def open_sign_ups_before_refusal():
+    found = re.findall(r"^pub const OPEN_REGISTRATIONS_PER_UNIT: u32 = (\d+);$", (ROOT / "crates" / "fbx-budget" / "src" / "lib.rs").read_text(), re.M)
+    if len(found) != 1:
+        fail("crates/fbx-budget/src/lib.rs names OPEN_REGISTRATIONS_PER_UNIT not once")
+    return found[0]
+
+
+def open_page():
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        project = f"fbx-open-page-{os.getpid()}"
+        secrets_dir, fixture = tmp / "secrets", tmp / "fixture"
+        fixture.mkdir(mode=0o700)
+        subprocess.run([str(ROOT / "deploy" / "make-secrets.sh"), str(secrets_dir)], check=True, capture_output=True)
+        feed_certificates(fixture)
+        private(fixture / "seller.json", "{}")
+        shots = Path(os.environ.get("FBX_OPEN_SHOTS") or tmp / "shots")
+        shots.mkdir(parents=True, exist_ok=True)
+        env = {**os.environ, "FBX_SECRETS": str(secrets_dir), "FBX_ENVIRONMENT": "local",
+               "FBX_UID": str(os.getuid()), "FBX_GID": str(os.getgid()), "FBX_PORT": "", "FBX_MAIL_PORT": "",
+               "FBX_TAG": project, "FBX_PAGE_FIXTURE": str(fixture), "FBX_OPEN_SHOTS": str(shots),
+               "FBX_SEAL_INTERVAL_MS": PILOT_SEAL_INTERVAL_MS,
+               "FBX_SMOKE_CHRONYC": str(ROOT / "check" / "fixtures" / "trusted-chronyc")}
+        rc = 1
+        try:
+            r = compose(project, env, "up", "-d", "--wait", "--quiet-pull", "--build", "front", "page-origin", "mailpit",
+                        check=False, timeout=2400, files=OPEN_FILES)
+            if r.returncode != 0:
+                logs = compose(project, env, "logs", "--no-color", "--tail", "60", check=False, files=OPEN_FILES).stdout
+                fail(f"the open sign-up stack did not come up: {r.stderr[-2000:]}\n{logs[-4000:]}")
+            stores_in_memory(project, env, files=OPEN_FILES)
+            r = compose(project, env, "run", "--rm", "--no-deps", "-T", *retry_env(), "-e",
+                        f"FBX_OPEN_SIGN_UPS_BEFORE_REFUSAL={open_sign_ups_before_refusal()}", "page-test", check=False, timeout=1800,
+                        capture=False, files=OPEN_FILES)
+            rc = r.returncode
+            if rc != 0:
+                logs = compose(project, env, "logs", "--no-color", "--tail", "40", "exchange", "front", check=False,
+                               files=OPEN_FILES).stdout
+                print(logs[-4000:], file=sys.stderr)
+            else:
+                operator_reads_the_feedback(project, env, shots)
+                daily_places_follow_real_kratos_answers(project, env)
+        finally:
+            down = compose(project, env, "down", "-v", "--remove-orphans", "--timeout", "5", check=False, files=OPEN_FILES)
+        if down.returncode != 0:
+            fail(f"the open sign-up stack was not taken down: {down.stderr[-2000:]}")
+        if rc != 0:
+            fail(f"the open sign-up browser run exited {rc}")
+
+
+def daily_places_follow_real_kratos_answers(project, env):
+    r = compose(project, env, "exec", "-T", "postgres", "psql", "-q", "-U", "postgres", "-d", "identity", "-tA", "-F", "=", "-c",
+                "SELECT kind, n FROM daily_count ORDER BY kind", check=False, timeout=120, files=OPEN_FILES)
+    if r.returncode != 0:
+        fail(f"the day's counts were not read: {r.stderr[-500:]}")
+    held = dict(line.split("=") for line in r.stdout.split())
+    made = open_sign_ups_before_refusal()
+    want = {"registrations": made, "emails": made, "feedback": "1"}
+    if held != want:
+        fail(f"after {made} sign-ups answered by the real Kratos, one refused by the network limit and one signed-out and one signed-in feedback message, the day's places are {held}, not {want}")
+    print("PASS: the_days_places_equal_the_registrations_the_real_kratos_answered_200_to_and_a_refused_sign_up_took_none", flush=True)
+
+
+def operator_reads_the_feedback(project, env, shots):
+    said = (shots / "words.txt").read_text().splitlines()
+    (shots / "words.txt").unlink()
+    r = compose(project, env, "exec", "-T", "exchange", "fbx-exchange", "feedback", check=False, timeout=120, files=OPEN_FILES)
+    if r.returncode != 0:
+        fail(f"the operator's feedback command exited {r.returncode}: {r.stderr[-1000:]}")
+    rows = [json.loads(line) for line in r.stdout.splitlines()]
+    by = {row["message"]: row for row in rows}
+    if sorted(by) != sorted(said):
+        fail(f"the operator's feedback command listed {sorted(by)}, not the two messages the browser sent {sorted(said)}")
+    signed, visitor = by[said[0]], by[said[1]]
+    if not (signed["may_reply"] is True and signed["view"] == "account" and re.fullmatch(r"[0-9a-f-]{36}", signed["identity"] or "")
+            and re.fullmatch(r"[0-9a-f]{32}", signed["account"] or "") and signed["agent"]):
+        fail(f"the signed-in feedback is not stored with its tick, view, identity, account and browser: {signed}")
+    if not (visitor["may_reply"] is False and visitor["view"] == "sign-in" and visitor["identity"] is None and visitor["agent"]):
+        fail(f"the signed-out feedback is not stored as a visitor's: {visitor}")
+    again = compose(project, env, "exec", "-T", "exchange", "fbx-exchange", "feedback", check=False, timeout=120, files=OPEN_FILES)
+    if again.returncode != 0 or again.stdout.strip():
+        fail(f"the operator's second read listed feedback again: {again.stdout[-300:]} {again.stderr[-300:]}")
+    print("PASS: the_operator_reads_each_new_feedback_once_with_its_account_view_browser_and_reply_tick_after_the_browser_sent_it", flush=True)
 
 
 CADDY_LOST = re.compile(r"handle @lost \{.*?header Retry-After (\d+)\s+respond `(\{.*?\})` 502", re.S)
@@ -311,8 +553,22 @@ def tools():
             fail(f"{tool} is required")
 
 
-def main_page(stage=None):
-    main_stack(["-e", f"FBX_REFUSAL_CODES={json.dumps(refusal_codes())}", "-e", f"FBX_PAGE_STAGE={stage or ''}", "page-test"])
+def privileged_seconds():
+    found = re.findall(r"^\s*privileged_session_max_age:\s*(\d+)(s|m)\s*$", (ROOT / "deploy" / "kratos" / "kratos.yml").read_text(), re.M)
+    if len(found) != 1:
+        fail("deploy/kratos/kratos.yml names no single privileged_session_max_age in seconds or minutes")
+    number, unit = found[0]
+    return int(number) * (60 if unit == "m" else 1)
+
+
+def main_page(stage=None, only=None):
+    chosen = ["-e", f"FBX_PAGE_ONLY={only}"] if only else []
+    if os.environ.get("FBX_DOCS_SHOTS"):
+        shots = Path(os.environ["FBX_DOCS_SHOTS"])
+        shots.mkdir(parents=True, exist_ok=True)
+        chosen += ["-v", f"{shots}:/shots"]
+    main_stack(["-e", f"FBX_REFUSAL_CODES={json.dumps(refusal_codes())}", "-e", f"FBX_PRIVILEGED_SESSION_S={privileged_seconds()}",
+                *chosen, "-e", f"FBX_PAGE_STAGE={stage or ''}", "page-test"])
 
 
 CACHE_OLD = ROOT / "check" / "page_e2e" / "cache_old"
@@ -425,15 +681,26 @@ def cache_page():
     print("PASS: after a swap of the front, an ordinary reload and a new tab show one release's HTML, stylesheet and script", flush=True)
 
 
-def main():
+def main_check():
     tools()
     main_page()
     cache_page()
     invited_page()
+    open_page()
+
+
+def funds_check():
+    tools()
     funds_page()
+    mainnet_page()
     funds = subprocess.run([sys.executable, "-I", str(ROOT / "check" / "page_e2e" / "custody_driver_selftest.py")], timeout=3600)
     if funds.returncode != 0:
         fail(f"the funds stack's custody driver self-test exited {funds.returncode}")
+
+
+def main():
+    main_check()
+    funds_check()
 
 
 def outage_page(repeat):
@@ -470,7 +737,7 @@ def main_stack(page_test):
             if set(json.loads(line)) != {"account", "id", "scope", "secret"}:
                 fail("the key command printed something other than one key line")
             private(fixture / "seller.json", line)
-            r = compose(project, env, "run", "--rm", "--no-deps", "-T", "-e", f"FBX_CADDY_LOST={lost}", *page_test,
+            r = compose(project, env, "run", "--rm", "--no-deps", "-T", *retry_env(), "-e", f"FBX_CADDY_LOST={lost}", *page_test,
                         check=False, timeout=1800, capture=False)
             rc = r.returncode
             if rc != 0:
@@ -487,15 +754,34 @@ def main_stack(page_test):
 if __name__ == "__main__":
     if len(sys.argv) == 1:
         main()
+    elif sys.argv[1:] == ["main-check"]:
+        main_check()
+    elif sys.argv[1:] == ["funds-check"]:
+        funds_check()
+    elif sys.argv[1:] == ["password-check"]:
+        tools()
+        main_page(only="password")
+    elif sys.argv[1:] == ["layout-check"]:
+        tools()
+        main_page(only="layout")
+    elif sys.argv[1:] == ["docs-check"]:
+        tools()
+        main_page(only="docs")
     elif sys.argv[1:] == ["order-check"]:
         tools()
         main_page("order")
+    elif sys.argv[1:] == ["mainnet-check"]:
+        tools()
+        mainnet_page()
     elif sys.argv[1:] == ["cache-check"]:
         tools()
         cache_page()
     elif sys.argv[1:] == ["invite-check"]:
         tools()
         invited_page()
+    elif sys.argv[1:] == ["open-check"]:
+        tools()
+        open_page()
     elif len(sys.argv) == 4 and sys.argv[1] == "funds-check":
         tools()
         funds_page(sys.argv[2], int(sys.argv[3]))
@@ -503,4 +789,4 @@ if __name__ == "__main__":
         tools()
         outage_page(int(sys.argv[2]))
     else:
-        fail("usage: page_e2e.py [order-check | cache-check | invite-check | funds-check NAME REPEAT | outage-check REPEAT]")
+        fail("usage: page_e2e.py [main-check | funds-check | mainnet-check | layout-check | docs-check | order-check | password-check | cache-check | invite-check | open-check | funds-check NAME REPEAT | outage-check REPEAT]")

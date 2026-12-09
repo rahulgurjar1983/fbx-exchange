@@ -150,6 +150,7 @@ case "$*" in
   "ec2 describe-instances "*"PublicIpAddress"*) echo 192.0.2.10 ;;
   "ec2 describe-instances "*"PrivateIpAddress"*) echo "${FAKE_PRIVATE_IP:-172.31.33.120}" ;;
   "ecr get-login-password "*) echo token ;;
+  "ecr describe-images "*"--repository-name ${FAKE_NO_IMAGE:-none} "*"--query"*) echo None ;;
   "ecr describe-images "*"--query"*) echo sha256:0000000000000000000000000000000000000000000000000000000000000000 ;;
   "ecr describe-images "*) echo "An error occurred (ImageNotFoundException) when calling the DescribeImages operation" >&2; exit 254 ;;
 esac
@@ -289,6 +290,15 @@ for refused in phase=production smtp_file=/tmp/x invites_enforced; do
 done
 echo "PASS: pilot-play.sh passes only the four break variables, invites_enforced, totp_enabled, seal_interval_ms and session_lifespan, and refuses any other before the play"
 echo "PASS: pilot-play.sh pins each image by digest from the pilot account's registry in us-east-1, which it reads from terraform output, with the phase, the test bucket and the build machine's invite, SMTP and launch-terms files"
+for missing in fbx-exchange fbx-front; do
+  : > "$fake/log"
+  if as 688090942172 env FAKE_NO_IMAGE="$missing" FBX_PILOT_DOMAIN=pilot.example.invalid FBX_PILOT_PHASE=certification bash "$copy/pilot-play.sh" "$commit" > "$fake/out" 2>&1; then
+    cat "$fake/out"; echo "FAIL: pilot-play.sh ran with no $missing image for $commit in ECR (describe-images gave None)" >&2; exit 1
+  fi
+  grep -qF "$missing" "$fake/out" || { cat "$fake/out"; echo "FAIL: pilot-play.sh did not name $missing when it has no image" >&2; exit 1; }
+  if grep -q '^ansible-playbook ' "$fake/log"; then echo "FAIL: pilot-play.sh ran the play with $missing@None" >&2; exit 1; fi
+done
+echo "PASS: pilot-play.sh refuses, naming the repository, when ECR gives no digest for an image of the commit"
 
 terms="$(mktemp -d)"
 trap 'rm -rf "$plain" "$each" "$fake" "$terms"' EXIT
@@ -383,6 +393,7 @@ for want in "host_key_checking = True" "pipelining = True"; do
   grep -qxF "$want" "$copy/ansible/ansible.cfg" || { echo "FAIL: deploy/aws/ansible/ansible.cfg lacks $want" >&2; exit 1; }
 done
 grep -q "^ansible-ssh-args -o UserKnownHostsFile=$fake/config/pilot-known_hosts -o StrictHostKeyChecking=yes " "$fake/log" || { cat "$fake/log"; echo "FAIL: pilot-play.sh did not pass its known hosts file and strict host key checking" >&2; exit 1; }
+grep -q "^ansible-ssh-args .* -o IdentitiesOnly=yes\( \|$\)" "$fake/log" || { cat "$fake/log"; echo "FAIL: pilot-play.sh did not pass -o IdentitiesOnly=yes to ssh" >&2; exit 1; }
 if grep -q '^ansible-playbook .*custody_listeners' "$fake/log"; then cat "$fake/log"; echo "FAIL: pilot-play.sh passed custody_listeners with no leaf keys" >&2; exit 1; fi
 echo "PASS: pilot-play.sh refuses a caller environment holding any ANSIBLE_* variable (exit 2) before any call, and runs Ansible with a fixed environment and ANSIBLE_CONFIG pinned to deploy/aws/ansible/ansible.cfg, which holds host key checking and pipelining"
 
@@ -498,6 +509,9 @@ echo "PASS: pilot-iam-check.sh passes only when both cross writes are explicitly
 python3 -I "$root/check/iam_param_reads.py" "$module"
 
 shellcheck "$aws/pilot-tf.sh" "$aws/pilot-play.sh" "$aws/launch-terms.sh" "$aws/push-images.sh" "$aws/pilot-iam-check.sh" "$aws/ses-smtp-key.sh" "$aws/pilot-rollout.sh" "$root/check/pilot_deploy.sh" "$root/check/push_images_selftest.sh"
+shellcheck -s bash -e SC2012 "$aws"/rollout/host/*.sh
+for f in "$aws"/rollout/*.py "$root"/check/pilot_signup_closed.py "$root"/check/pilot_rollout_smoke.py; do python3 -I -c 'import ast, sys; ast.parse(open(sys.argv[1]).read())' "$f"; done
 shellcheck -e SC2034 "$aws/pilot-kratos-admin.sh"
-shellcheck -e SC1091,SC2154 "$aws/pilot-smoke-invite.sh" "$aws/pilot-smoke-cleanup.sh" "$aws/pilot-reset-identity.sh"
-echo "PASS: shellcheck pilot-tf.sh pilot-play.sh launch-terms.sh push-images.sh pilot-iam-check.sh ses-smtp-key.sh pilot-rollout.sh pilot_deploy.sh push_images_selftest.sh, and the host's pilot-kratos-admin.sh, pilot-smoke-invite.sh, pilot-smoke-cleanup.sh and pilot-reset-identity.sh"
+python3 -I "$root/check/pilot_feedback_selftest.py"
+shellcheck -e SC1091,SC2154 "$aws/pilot-smoke-invite.sh" "$aws/pilot-smoke-cleanup.sh" "$aws/pilot-reset-identity.sh" "$aws/pilot-feedback.sh"
+echo "PASS: shellcheck pilot-tf.sh pilot-play.sh launch-terms.sh push-images.sh pilot-iam-check.sh ses-smtp-key.sh pilot-rollout.sh pilot_deploy.sh push_images_selftest.sh, the rollout command's host scripts and Python files parse, and the host's pilot-kratos-admin.sh, pilot-smoke-invite.sh, pilot-smoke-cleanup.sh and pilot-reset-identity.sh"

@@ -184,4 +184,98 @@ mod tests {
             .expect_err("a file of another owner is refused");
         assert!(refused.contains("owned by uid 0"), "{refused}");
     }
+
+    #[test]
+    fn the_oracles_staged_mainnet_form_and_a_launchable_pilot_journal_never_coexist() {
+        let oracle = include_str!("../../../check/journal_lines.py");
+        let stage = ["S1", "S2", "final"]
+            .into_iter()
+            .find(|stage| oracle.contains(&format!("\nMAINNET_FILE_STAGE = \"{stage}\"\n")))
+            .expect("check/journal_lines.py names its mainnet vectors' stage (plan 1zr section 9)");
+        assert!(
+            oracle.contains("\nSTAGES = (\"S1\", \"S2\", \"final\")\n"),
+            "the oracle's stages are S1, S2 and final"
+        );
+        if stage == "final" {
+            return;
+        }
+        let doc: serde_json::Value = serde_json::from_str(include_str!(
+            "../../fbx-journal/tests/record_lines_mainnet.json"
+        ))
+        .expect("the mainnet vectors");
+        let rehearsal: serde_json::Value = serde_json::from_str(include_str!(
+            "../../fbx-journal/tests/record_lines_pilot_eth.json"
+        ))
+        .expect("the pilot-eth vectors");
+        let launch_of = |doc: &serde_json::Value, journal: usize| -> serde_json::Value {
+            serde_json::from_str(
+                doc["journals"][journal]["lines"][0]["line"]
+                    .as_str()
+                    .expect("line"),
+            )
+            .expect("the launch")
+        };
+        let rehearsal_launch = launch_of(&rehearsal, 1);
+        assert_eq!(
+            rehearsal_launch["body"]["pilot_rules"],
+            serde_json::Value::Bool(true),
+            "the pilot-eth vectors' second journal is a rehearsal"
+        );
+        let mut launches = vec![("a mainnet journal", launch_of(&doc, 0))];
+        for set in fbx_journal::REHEARSAL_RAILS {
+            let mut launch = rehearsal_launch.clone();
+            for (rail, id) in launch["body"]["rails"]
+                .as_array_mut()
+                .expect("rails")
+                .iter_mut()
+                .zip(set)
+            {
+                rail["rail"] = id.into();
+            }
+            launches.push(("a rehearsal journal", launch));
+        }
+        for (what, launch) in launches {
+            let body = &launch["body"];
+            let mut terms = serde_json::json!({
+                "limits": body["limits"],
+                "markets": body["markets"],
+                "operators": body["operators"],
+                "rails": body["rails"],
+            });
+            if let Some(rules) = body.get("pilot_rules") {
+                terms["pilot_rules"] = rules.clone();
+            }
+            let dir = tempfile::tempdir().expect("a directory");
+            let path = dir.path().join("pilot-terms.json");
+            std::fs::write(&path, terms.to_string()).expect("written");
+            std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+                .expect("owner-only");
+            match super::read(super::open(&path).expect("opens")) {
+                Ok(terms) => panic!(
+                    "{what} launches while the oracle checks the mainnet vectors at stage {stage}: {terms:?}"
+                ),
+                Err(refused) => assert!(
+                    refused.contains("launches test journals only")
+                        || refused.contains("unknown field `pilot_rules`"),
+                    "{what} is refused for its pilot rules, not another reason: {refused}"
+                ),
+            }
+            let record = fbx_journal::Record::parse_line(&launch.to_string())
+                .expect("the launch line parses again");
+            let fbx_journal::Body::Launch {
+                custody: Some(custody),
+                ..
+            } = &record.body
+            else {
+                panic!("{what} launches with terms")
+            };
+            let refused = fbx_server::pilot_launch_refusal(custody).expect_err(&format!(
+                "the writer launches {what} while the oracle checks the mainnet vectors at stage {stage}"
+            ));
+            assert!(
+                refused.to_string().contains(fbx_server::PILOT_LAUNCH_LATER),
+                "{what} is refused by the writer for its pilot rules: {refused}"
+            );
+        }
+    }
 }

@@ -1,0 +1,7 @@
+{
+  "from": "adb1249907fdad0ac01448ca0224188dac2c5695",
+  "expected_changed_tasks": ["The stack's settings", "The pilot's site file", "Restart the stack"],
+  "expected_migrations": {"journal": [], "identity": []},
+  "expected_new_settings": [],
+  "expected_changed_files": ["Caddyfile.pilot"]
+}

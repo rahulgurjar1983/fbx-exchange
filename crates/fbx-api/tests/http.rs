@@ -136,6 +136,7 @@ struct Cut {
     stalled: Arc<AtomicBool>,
     quiet: tokio::sync::watch::Sender<bool>,
     arrived: Arc<std::sync::atomic::AtomicUsize>,
+    refused: Arc<std::sync::atomic::AtomicUsize>,
     hold: tokio::sync::watch::Sender<bool>,
     links: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
 }
@@ -151,6 +152,8 @@ impl Cut {
         let links: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>> = Arc::default();
         let quiet = tokio::sync::watch::Sender::new(false);
         let arrived: Arc<std::sync::atomic::AtomicUsize> = Arc::default();
+        let refused: Arc<std::sync::atomic::AtomicUsize> = Arc::default();
+        let turned = Arc::clone(&refused);
         let seen = Arc::clone(&arrived);
         let pause = tokio::sync::watch::Sender::new(false);
         let holding = pause.clone();
@@ -168,6 +171,7 @@ impl Cut {
                     continue;
                 }
                 if c.load(Ordering::SeqCst) {
+                    turned.fetch_add(1, Ordering::SeqCst);
                     continue;
                 }
                 let upstream = upstream.clone();
@@ -194,6 +198,7 @@ impl Cut {
             stalled,
             quiet,
             arrived,
+            refused,
             hold: pause,
             links,
         }
@@ -417,6 +422,8 @@ fn config() -> AppConfig {
         faucet: true,
         make_keys: true,
         sessions: None,
+        daily: fbx_api::sign_up::Daily::default(),
+        open_registration: false,
         lookup_bound: Duration::from_mins(1),
         request_queue: fbx_budget::REQUEST_QUEUE,
     }
@@ -3888,6 +3895,10 @@ struct Page {
 }
 
 async fn page_server(make_keys: bool) -> Page {
+    page_server_with(make_keys, fbx_api::sign_up::Daily::default()).await
+}
+
+async fn page_server_with(make_keys: bool, daily: fbx_api::sign_up::Daily) -> Page {
     let sessions: Sessions = Arc::default();
     sessions.lock().expect("sessions").insert(
         "ory_kratos_session=k1".to_owned(),
@@ -3904,6 +3915,7 @@ async fn page_server(make_keys: bool) -> Page {
         AppConfig {
             requests_per_second: 1_000,
             make_keys,
+            daily,
             ..session_config(&kratos, None)
         },
     )
@@ -6252,6 +6264,30 @@ fn rail_row(asset: &str, network: &str, minimum: &str, day: &str, exchange: Opti
     })
 }
 
+/// Each rail's minimum and limits from a `/v1/rails` answer, without the fields plan 1zp added
+/// (state, finality and the day's remainder), which their own tests check.
+fn limit_rows(rails: &Value) -> Value {
+    let keys = [
+        "asset",
+        "network",
+        "minimum",
+        "account_day_limit",
+        "exchange_day_limit",
+    ];
+    Value::Array(
+        rails
+            .as_array()
+            .expect("rails")
+            .iter()
+            .map(|r| {
+                keys.iter()
+                    .map(|k| ((*k).to_owned(), r[*k].clone()))
+                    .collect()
+            })
+            .collect(),
+    )
+}
+
 fn asset_limits_change_call(nonce: u128, asset: Asset, limits: fbx_journal::AssetLimits) -> Value {
     let event = CustodyEvent::LimitsChanged {
         limits: Box::new(Limits::certification().with(asset, limits)),
@@ -6308,7 +6344,7 @@ async fn rails_route_lists_each_user_rail_with_minimum_and_live_asset_limits() {
     let (status, v) = rails_of(&s, 1).await;
     assert_eq!(status, 200, "{v}");
     assert_eq!(
-        v["rails"],
+        limit_rows(&v["rails"]),
         json!([
             rail_row("BTC", "bitcoin-regtest", "0.0001", "0.05", None),
             rail_row("USDT", "ethereum-anvil", "1", "5000", None),
@@ -6334,7 +6370,7 @@ async fn rails_route_shows_a_changed_limit_after_limits_changed() {
     let (status, before) = rails_of(&s, 1).await;
     assert_eq!(status, 200, "{before}");
     assert_eq!(
-        before["rails"],
+        limit_rows(&before["rails"]),
         json!([rail_row("BTC", "bitcoin-regtest", "0.0001", "0.05", None)]),
         "{before}"
     );
@@ -6355,7 +6391,7 @@ async fn rails_route_shows_a_changed_limit_after_limits_changed() {
     let (status, after) = rails_of(&s, 2).await;
     assert_eq!(status, 200, "{after}");
     assert_eq!(
-        after["rails"],
+        limit_rows(&after["rails"]),
         json!([rail_row(
             "BTC",
             "bitcoin-regtest",
@@ -10465,27 +10501,23 @@ async fn segmented_journal(p: &Parts) -> Segmented {
     let mut db = JournalDb::connect(&p.journal_url, "segment-recovery", p.lease)
         .await
         .expect("the lease is free");
-    let (_, recovery) = Chain::recover(
-        SEGMENT_G2,
-        parent,
-        RecordFormat::Two,
-        Vec::new(),
-        now_micros(),
-    )
-    .expect("a recovery record");
+    let recovered = off_the_hour();
+    let (_, recovery) =
+        Chain::recover(SEGMENT_G2, parent, RecordFormat::Two, Vec::new(), recovered)
+            .expect("a recovery record");
     db.append(&[recovery]).await.expect("append the recovery");
     drop(db);
     expire_segment_leases(&p.journal_admin).await;
     let db = JournalDb::connect(&p.journal_url, "segment-g2", p.lease)
         .await
         .expect("the lease is free");
-    let mut writer = Writer::start(db, p.store.clone(), G1, now_micros(), TEST_CLOCK_ERROR_NS)
+    let mut writer = Writer::start(db, p.store.clone(), G1, recovered, TEST_CLOCK_ERROR_NS)
         .await
         .expect("the recovery replays");
     archive_all(&mut writer).await;
     for id in 4_u128..=6 {
         writer
-            .handle(Request::OpenAccount(AccountId::new(id)), now_micros(), None)
+            .handle(Request::OpenAccount(AccountId::new(id)), recovered, None)
             .await
             .expect("an account");
     }
@@ -10500,13 +10532,31 @@ async fn segmented_journal(p: &Parts) -> Segmented {
 async fn segmented_server() -> (Server, Segmented) {
     let p = parts().await;
     let segmented = Box::pin(segmented_journal(&p)).await;
+    let recovered = segmented.records[5].time;
     let db = JournalDb::connect(&p.journal_url, "segment-serve", p.lease)
         .await
         .expect("the lease is free");
-    let writer = Writer::start(db, p.store.clone(), G1, now_micros(), TEST_CLOCK_ERROR_NS)
+    let now = UtcMicros::new(
+        recovered
+            .get()
+            .checked_add(1_000_000)
+            .expect("a second later"),
+    );
+    let writer = Writer::start(db, p.store.clone(), G1, now, TEST_CLOCK_ERROR_NS)
         .await
         .expect("the journal replays");
-    let clock = Arc::new(SystemClock::with_health(HEALTHY));
+    let clock = Arc::new(ManualClock::new(now, HEALTHY));
+    let ticks = Arc::clone(&clock);
+    tokio::spawn(async move {
+        loop {
+            ticks.advance(Duration::from_millis(50));
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "moves the manual clock 50 ms per 50 ms of real time for the server's life"
+            )]
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    });
     let s = Box::pin(serve_writer_with(
         p,
         clock,
@@ -10516,6 +10566,20 @@ async fn segmented_server() -> (Server, Segmented) {
     ))
     .await;
     (s, segmented)
+}
+
+/// One minute past the next whole hour: `serve_writer_with` seals every hour on the hour from a
+/// region-loss recovery's time, so a generation recovered here, served on a clock that starts
+/// here, seals nothing for 59 minutes, whatever the wall time the test runs at.
+fn off_the_hour() -> UtcMicros {
+    const HOUR: u64 = 3_600_000_000;
+    let next = now_micros()
+        .get()
+        .checked_div(HOUR)
+        .and_then(|h| h.checked_add(1))
+        .and_then(|h| h.checked_mul(HOUR))
+        .expect("an hour");
+    UtcMicros::new(next.checked_add(60_000_000).expect("a minute past"))
 }
 
 async fn segment_page(s: &Server, query: &str) -> (u16, Value) {
@@ -15062,8 +15126,7 @@ async fn pilot_server(p: Parts, writer: Writer) -> (Server, Arc<ManualClock>) {
 async fn pilot_server_at(p: Parts, writer: Writer, now: UtcMicros) -> (Server, Arc<ManualClock>) {
     let clock = Arc::new(ManualClock::new(now, HEALTHY));
     let s = Box::pin(serve_writer(p, Arc::clone(&clock), config(), writer)).await;
-    #[expect(clippy::disallowed_methods, reason = "the served loop's first steps")]
-    ticking(&clock, tokio::time::sleep(fbx_budget::TICK * 2)).await;
+    archived_to_the_head(&s, &clock).await;
     (s, clock)
 }
 
@@ -15077,20 +15140,32 @@ async fn next_request_served(s: &Server, clock: &Arc<ManualClock>, key: &Key) {
 }
 
 #[tokio::test]
-async fn a_mainnet_cancel_is_answered_mainnet_unavailable_and_the_next_request_is_served() {
+async fn a_mainnet_modify_is_answered_mainnet_unavailable_and_a_cancel_is_served() {
     let p = parts().await;
     let (writer, _) = pilot_writer(&p, pilot_records().len()).await;
     let (s, clock) = pilot_server(p, writer).await;
     let key = s.key(PILOT_A001, Scope::Trade, &[]).await;
     let head = journal_head(&s).await;
-    let (status, answer) =
-        ticking(&clock, s.call(&key, "DELETE", "/v1/orders/56", Value::Null)).await;
+    let (status, answer) = ticking(
+        &clock,
+        s.call(
+            &key,
+            "PATCH",
+            "/v1/orders/56",
+            json!({"price": 10_300_000, "lots": 1, "expected": 1}),
+        ),
+    )
+    .await;
     assert_eq!(
         (status, answer["code"].as_str()),
         (409, Some("mainnet_unavailable")),
         "{answer}"
     );
-    assert_head(&s, head, "a refused cancel writes nothing").await;
+    assert_head(&s, head, "a refused modify writes nothing").await;
+    let (status, answer) =
+        ticking(&clock, s.call(&key, "DELETE", "/v1/orders/56", Value::Null)).await;
+    assert_eq!(status, 200, "a mainnet cancel is served: {answer}");
+    assert_eq!(answer["reply"], "cancelled", "{answer}");
     next_request_served(&s, &clock, &key).await;
 }
 
@@ -17137,8 +17212,29 @@ fn mainnet_matrix_body(path: &str, records: &[Record], (holder, token): (&str, i
         "/internal/v1/broadcast" => body_of(31),
         "/internal/v1/rail_pause" => pause_call(holder, token, "USDT/ethereum", "node"),
         "/internal/v1/funding_stop" => funding_call(holder, token, "USDT/ethereum", &json!(true)),
-        other => panic!("{other}: the matrix has no mainnet body for this call"),
+        operator => matrix_operator_body(operator, records),
     }
+}
+
+/// The tool-signed body of an operator call for the matrix's mainnet journal (plan 1zq).
+fn matrix_operator_body(path: &str, records: &[Record]) -> Value {
+    let mut operators =
+        [0, 1].map(|n| OperatorKey::from_bytes(pilot_operator(n).verifying_key().to_bytes()));
+    operators.sort();
+    let pin = fbx_operator::Pin {
+        launch_hash: records[0].hash().expect("the launch hash"),
+        generation: records[0].position.generation(),
+        mainnet: true,
+        operators,
+    };
+    let kind = path
+        .strip_prefix("/operator/v1/pilot/")
+        .unwrap_or_else(|| panic!("{path}: the matrix has no mainnet body for this call"));
+    operator_records_taken(&pin)
+        .into_iter()
+        .find(|r| r.kind == kind)
+        .unwrap_or_else(|| panic!("{path}: no tool record of this kind"))
+        .body
 }
 
 fn router_on(s: &Server, listener: internal_calls::Listener) -> axum::Router {
@@ -17588,6 +17684,7 @@ async fn every_journaled_call_returns_its_record_and_waits_for_its_watermark() {
                     internal_calls::Journal::Test => (true, false),
                     internal_calls::Journal::Mainnet => (false, true),
                     internal_calls::Journal::Both => (true, true),
+                    internal_calls::Journal::Elsewhere => (false, false),
                 },
                 "{path} ran on the journals the list names"
             );
@@ -19624,4 +19721,815 @@ async fn every_markets_answer_is_no_store_without_credentials() {
     })
     .await;
     assert_eq!(refused["cache"], json!(["no-store"]), "{refused}");
+}
+
+/// `/v1/markets` once the replayed journal's records are in the bucket, as the page reads it.
+async fn markets_once_archived(s: &Server, clock: &Arc<ManualClock>) -> Value {
+    for _ in 0..40 {
+        let (status, m) = ticking(clock, s.call_unsigned("GET", "/v1/markets")).await;
+        if status == 200 {
+            return m;
+        }
+        assert_eq!(m["code"], "records_unavailable", "{m}");
+    }
+    panic!("/v1/markets never answered 200");
+}
+
+fn rail_of<'a>(rails: &'a Value, network: &str) -> &'a Value {
+    rails
+        .as_array()
+        .and_then(|all| all.iter().find(|r| r["network"] == network))
+        .unwrap_or_else(|| panic!("a {network} rail in {rails}"))
+}
+
+#[tokio::test]
+async fn markets_on_a_mainnet_journal_name_the_mode_its_rails_and_no_faucet() {
+    let p = parts().await;
+    let (writer, _) = pilot_writer(&p, 63).await;
+    let (s, clock) = pilot_server(p, writer).await;
+    let m = markets_once_archived(&s, &clock).await;
+    assert_eq!(m["mode"], "mainnet", "{m}");
+    assert_eq!(m["faucet"], false, "a mainnet journal has no faucet: {m}");
+    let rails = &m["rails"];
+    assert_eq!(
+        rails.as_array().map(Vec::len),
+        Some(2),
+        "BTC and USDT only: {m}"
+    );
+    assert_eq!(
+        rail_of(rails, "bitcoin"),
+        &json!({"asset": "BTC", "network": "bitcoin", "state": "open", "minimum": "0.0001",
+                "finality": {"confirmations": 6}, "owner_wallet_delay_hours": 24}),
+    );
+    assert_eq!(
+        rail_of(rails, "ethereum"),
+        &json!({"asset": "USDT", "network": "ethereum", "state": "open", "minimum": "1",
+                "finality": {"finalized": true}, "owner_wallet_delay_hours": 24}),
+    );
+    let text = m.to_string();
+    assert!(
+        !text.contains("a001") && !text.contains("account"),
+        "nothing about an account: {text}"
+    );
+}
+
+#[tokio::test]
+async fn markets_name_a_closing_mainnet_rail_closing() {
+    let p = parts().await;
+    let (writer, records) = pilot_writer(&p, pilot_records().len()).await;
+    assert!(records.len() > 63);
+    let (s, clock) = pilot_server(p, writer).await;
+    let m = markets_once_archived(&s, &clock).await;
+    assert_eq!(rail_of(&m["rails"], "bitcoin")["state"], "closing", "{m}");
+    assert_eq!(rail_of(&m["rails"], "ethereum")["state"], "open", "{m}");
+}
+
+#[tokio::test]
+async fn markets_on_a_certification_journal_name_the_mode_its_rails_and_the_faucet() {
+    let p = parts().await;
+    let writer = custody_address_writer(&p).await;
+    let s = served_rails(writer, p).await;
+    let (status, m) = s.call_unsigned("GET", "/v1/markets").await;
+    assert_eq!(status, 200, "{m}");
+    assert_eq!(m["mode"], "certification", "{m}");
+    assert_eq!(m["faucet"], true, "{m}");
+    assert_eq!(
+        m["rails"],
+        json!([{"asset": "BTC", "network": "bitcoin-regtest", "state": "open", "minimum": "0.0001",
+                "finality": {"confirmations": 6}}]),
+    );
+}
+
+#[tokio::test]
+async fn rails_tell_a_mainnet_seat_what_it_can_still_withdraw_today() {
+    let p = parts().await;
+    let (writer, _) = pilot_writer(&p, 63).await;
+    let (s, clock) = pilot_server(p, writer).await;
+    let key = s.key(PILOT_A001, Scope::Read, &[]).await;
+    let (status, v) = ticking(&clock, s.call(&key, "GET", "/v1/rails", Value::Null)).await;
+    assert_eq!(status, 200, "{v}");
+    let btc = rail_of(&v["rails"], "bitcoin");
+    assert_eq!(btc["state"], "open", "{v}");
+    assert_eq!(btc["finality"], json!({"confirmations": 6}), "{v}");
+    assert_eq!(btc["day"], "2026-11-21", "{v}");
+    assert_eq!(
+        (&btc["account_day_left"], &btc["exchange_day_left"]),
+        (&json!("0.0003"), &json!("0.0002")),
+        "50,000 and 40,000 satoshis a day, 20,000 withdrawn today: {v}"
+    );
+    let usdt = rail_of(&v["rails"], "ethereum");
+    assert_eq!(
+        (&usdt["account_day_left"], &usdt["exchange_day_left"]),
+        (&json!("40"), &json!("40")),
+        "50 USDT a day, 10 withdrawn today: {v}"
+    );
+}
+
+#[tokio::test]
+async fn a_started_mainnet_server_serves_rails_though_its_first_archive_put_failed_once() {
+    let p = parts().await;
+    let (writer, _) = pilot_writer(&p, 63).await;
+    p.cut.cut();
+    let (blocked, refused) = (Arc::clone(&p.cut.blocked), Arc::clone(&p.cut.refused));
+    let mender = async move {
+        while refused.load(Ordering::SeqCst) == 0 {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "polls every 10 ms until the first archive put has been refused"
+            )]
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        blocked.store(false, Ordering::SeqCst);
+    };
+    let ((s, clock), ()) = tokio::join!(pilot_server(p, writer), mender);
+    let key = s.key(PILOT_A001, Scope::Read, &[]).await;
+    let (status, v) = ticking(&clock, s.call(&key, "GET", "/v1/rails", Value::Null)).await;
+    assert_eq!(status, 200, "{v}");
+}
+
+#[tokio::test]
+async fn a_mainnet_withdrawal_to_an_address_off_the_owner_list_is_answered_owner_wallet() {
+    let p = parts().await;
+    let (writer, _) = pilot_writer(&p, 63).await;
+    let (s, clock) = pilot_server(p, writer).await;
+    let key = s.withdraw_key(PILOT_A001, &["127.0.0.1/32"]).await;
+    let head = journal_head(&s).await;
+    let body = json!({
+        "client_id": 9,
+        "asset": "USDT",
+        "network": "ethereum",
+        "to": "0x1111111111111111111111111111111111111112",
+        "amount": "1",
+    });
+    let (status, answer) = ticking(&clock, s.call(&key, "POST", "/v1/withdrawals", body)).await;
+    assert_eq!(
+        (status, answer["code"].as_str()),
+        (409, Some("owner_wallet")),
+        "{answer}"
+    );
+    assert_head(&s, head, "a refused withdrawal writes nothing").await;
+    next_request_served(&s, &clock, &key).await;
+}
+
+async fn post_feedback(
+    s: &Server,
+    from: &str,
+    body: &Value,
+    cookie: Option<(&str, &[(&'static str, String)])>,
+) -> (u16, Value) {
+    let mut headers = vec![
+        ("content-type", "application/json".to_owned()),
+        ("x-forwarded-for", from.to_owned()),
+        ("user-agent", "Browser/1.0 (test)".to_owned()),
+    ];
+    if let Some((cookie, write)) = cookie {
+        headers.push(("cookie", cookie.to_owned()));
+        for (k, v) in write {
+            headers.push((*k, v.clone()));
+        }
+    }
+    let (status, bytes) = s
+        .http
+        .send(
+            s.addr,
+            "POST",
+            "/v1/feedback",
+            &headers,
+            serde_json::to_vec(body).expect("json"),
+        )
+        .await;
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+async fn stored_feedback(s: &Server) -> Vec<(String, Option<String>, String, String, bool)> {
+    connect(&s.parts.identity_admin)
+        .await
+        .query(
+            "SELECT message, identity, view, agent, may_reply FROM feedback ORDER BY id",
+            &[],
+        )
+        .await
+        .expect("feedback rows")
+        .iter()
+        .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4)))
+        .collect()
+}
+
+#[tokio::test]
+async fn feedback_from_a_visitor_is_stored_with_its_view_and_browser_and_no_account() {
+    let s = server().await;
+    let (status, v) = post_feedback(
+        &s,
+        "203.0.113.4",
+        &json!({"message": "The sign-up page is clear.", "may_reply": false, "view": "sign-in"}),
+        None,
+    )
+    .await;
+    assert_eq!((status, &v["received"]), (200, &json!(true)), "{v}");
+    assert_eq!(
+        stored_feedback(&s).await,
+        [(
+            "The sign-up page is clear.".to_owned(),
+            None,
+            "sign-in".to_owned(),
+            "Browser/1.0 (test)".to_owned(),
+            false
+        )]
+    );
+}
+
+#[tokio::test]
+async fn feedback_refuses_nothing_to_say_too_long_markup_and_control_characters_in_plain_words() {
+    let s = server().await;
+    let accepted = "é".repeat(fbx_budget::FEEDBACK_MAX_CHARS);
+    let (status, v) = post_feedback(
+        &s,
+        "203.0.113.4",
+        &json!({"message": accepted, "may_reply": true, "view": "account"}),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "a limit counts characters, not bytes: {v}");
+    let refused = [
+        ("", "say something"),
+        ("   \n ", "say something"),
+        (
+            &"x".repeat(fbx_budget::FEEDBACK_MAX_CHARS + 1),
+            "2,000 characters",
+        ),
+        ("see <b>this</b>", "< or >"),
+        ("a\u{7}bell", "control characters"),
+        ("a\u{1b}[31mred", "control characters"),
+        ("a\u{85}next line", "control characters"),
+    ];
+    for (n, (message, words)) in refused.into_iter().enumerate() {
+        let from = format!("203.0.113.{}", 20 + n);
+        let (status, v) = post_feedback(
+            &s,
+            &from,
+            &json!({"message": message, "may_reply": false, "view": "account"}),
+            None,
+        )
+        .await;
+        assert_eq!(
+            (status, v["code"].as_str()),
+            (400, Some("feedback")),
+            "{message:?}: {v}"
+        );
+        assert!(
+            v["message"].as_str().expect("words").contains(words),
+            "{message:?}: {v}"
+        );
+    }
+    for body in [
+        json!({"message": "ok", "may_reply": "yes", "view": "account"}),
+        json!({"message": "ok", "may_reply": false, "view": "Account<script>"}),
+        json!({"message": 7, "may_reply": false, "view": "account"}),
+        json!({"message": "ok", "may_reply": false, "view": "account", "extra": 1}),
+    ] {
+        let (status, v) = post_feedback(&s, "203.0.113.40", &body, None).await;
+        assert_eq!(
+            (status, v["code"].as_str()),
+            (400, Some("feedback")),
+            "{body}: {v}"
+        );
+    }
+    assert_eq!(
+        stored_feedback(&s).await.len(),
+        1,
+        "only the accepted one was stored"
+    );
+}
+
+#[tokio::test]
+async fn feedback_that_is_not_json_is_refused_and_a_browser_cannot_send_it_across_sites() {
+    let s = server().await;
+    let (status, bytes) = s
+        .http
+        .send(
+            s.addr,
+            "POST",
+            "/v1/feedback",
+            &[("content-type", "text/plain".to_owned())],
+            br#"{"message":"hi","may_reply":false,"view":"account"}"#.to_vec(),
+        )
+        .await;
+    assert_eq!(status, 415, "{}", String::from_utf8_lossy(&bytes));
+    assert!(stored_feedback(&s).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_signed_in_testers_feedback_carries_their_account_and_a_stale_cookie_is_still_taken_without_one()
+ {
+    let page = page_server(false).await;
+    let (status, v) = post_feedback(
+        &page.s,
+        "203.0.113.4",
+        &json!({"message": "Funds view is slow.", "may_reply": true, "view": "funds"}),
+        Some((&page.cookie, &page.write)),
+    )
+    .await;
+    assert_eq!((status, &v["received"]), (200, &json!(true)), "{v}");
+    let (status, v) = post_feedback(
+        &page.s,
+        "203.0.113.4",
+        &json!({"message": "Signed out by now.", "may_reply": false, "view": "sign-in"}),
+        Some(("ory_kratos_session=unknown", &page.write)),
+    )
+    .await;
+    assert_eq!((status, &v["received"]), (200, &json!(true)), "{v}");
+    let rows = stored_feedback(&page.s).await;
+    assert_eq!(rows[0].1.as_deref(), Some(IDENTITY_X));
+    assert!(rows[0].4);
+    assert_eq!(rows[1].1, None);
+    let listed = connect(&page.s.parts.identity_admin)
+        .await
+        .query_one(
+            "SELECT count(*) FROM feedback f JOIN account a ON a.identity = f.identity",
+            &[],
+        )
+        .await
+        .expect("a count")
+        .get::<_, i64>(0);
+    assert_eq!(listed, 1, "the signed-in row joins to an account");
+}
+
+#[tokio::test]
+async fn feedback_is_limited_per_account_and_per_network_and_a_limit_names_the_wait() {
+    let page = page_server(false).await;
+    let body = json!({"message": "Again.", "may_reply": false, "view": "account"});
+    for n in 0..fbx_budget::FEEDBACK_PER_IDENTITY {
+        let from = format!("198.51.100.{}", n + 1);
+        let (status, v) =
+            post_feedback(&page.s, &from, &body, Some((&page.cookie, &page.write))).await;
+        assert_eq!(status, 200, "{n}: {v}");
+    }
+    let (status, v) = post_feedback(
+        &page.s,
+        "198.51.100.200",
+        &body,
+        Some((&page.cookie, &page.write)),
+    )
+    .await;
+    assert_eq!(
+        (status, v["code"].as_str()),
+        (429, Some("feedback_rate")),
+        "{v}"
+    );
+    assert!(
+        v["message"].as_str().expect("words").contains("hour"),
+        "{v}"
+    );
+    for n in 0..fbx_budget::FEEDBACK_PER_UNIT {
+        let (status, v) = post_feedback(&page.s, "203.0.113.77", &body, None).await;
+        assert_eq!(status, 200, "{n}: {v}");
+    }
+    let (status, v) = post_feedback(&page.s, "203.0.113.77", &body, None).await;
+    assert_eq!(
+        (status, v["code"].as_str()),
+        (429, Some("feedback_rate")),
+        "{v}"
+    );
+    let (status, v) = post_feedback(&page.s, "203.0.113.78", &body, None).await;
+    assert_eq!(status, 200, "another network is not held back: {v}");
+}
+
+#[tokio::test]
+async fn feedback_pauses_at_the_days_ceiling() {
+    let p = parts().await;
+    let s = serve_with(
+        p,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        AppConfig {
+            daily: fbx_api::sign_up::Daily {
+                feedback: 2,
+                ..fbx_api::sign_up::Daily::default()
+            },
+            ..config()
+        },
+    )
+    .await;
+    let body = json!({"message": "Hello.", "may_reply": false, "view": "account"});
+    for n in 0..2 {
+        let from = format!("203.0.113.{}", 50 + n);
+        assert_eq!(post_feedback(&s, &from, &body, None).await.0, 200);
+    }
+    let (status, v) = post_feedback(&s, "203.0.113.60", &body, None).await;
+    assert_eq!(
+        (status, v["code"].as_str()),
+        (429, Some("feedback_paused")),
+        "{v}"
+    );
+    assert_eq!(
+        v["message"].as_str(),
+        Some("feedback is paused for today; try again tomorrow")
+    );
+    assert_eq!(stored_feedback(&s).await.len(), 2);
+}
+
+#[tokio::test]
+async fn the_faucet_pays_no_more_claims_in_a_day_than_its_ceiling_and_a_refused_claim_keeps_no_place()
+ {
+    let p = parts().await;
+    let s = serve_with(
+        p,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        AppConfig {
+            daily: fbx_api::sign_up::Daily {
+                faucet_claims: 2,
+                ..fbx_api::sign_up::Daily::default()
+            },
+            ..config()
+        },
+    )
+    .await;
+    let mut keys = Vec::new();
+    for account in [A, B, C] {
+        s.app.open_account(account).await.expect("provisioned");
+        keys.push(s.key(account, Scope::Trade, &[]).await);
+    }
+    let (status, v) = s.call(&keys[0], "POST", "/v1/faucet", Value::Null).await;
+    assert_eq!((status, v["reply"].as_str()), (200, Some("done")), "{v}");
+    let (status, v) = s.call(&keys[0], "POST", "/v1/faucet", Value::Null).await;
+    assert_eq!(
+        (status, v["code"].as_str()),
+        (409, Some("faucet_used")),
+        "the account's own once a day still holds: {v}"
+    );
+    let (status, v) = s.call(&keys[1], "POST", "/v1/faucet", Value::Null).await;
+    assert_eq!(
+        (status, v["reply"].as_str()),
+        (200, Some("done")),
+        "the refused claim kept no place in the day: {v}"
+    );
+    let (status, v) = s.call(&keys[2], "POST", "/v1/faucet", Value::Null).await;
+    assert_eq!(
+        (status, v["code"].as_str()),
+        (429, Some("faucet_paused")),
+        "{v}"
+    );
+    assert_eq!(
+        v["message"].as_str(),
+        Some("the faucet has paid its limit for today; try again tomorrow")
+    );
+}
+
+#[tokio::test]
+async fn the_global_feedback_ceiling_stops_signed_out_senders_and_never_a_signed_in_tester() {
+    let page = page_server_with(
+        false,
+        fbx_api::sign_up::Daily {
+            feedback: 2,
+            ..fbx_api::sign_up::Daily::default()
+        },
+    )
+    .await;
+    let body = json!({"message": "Hello.", "may_reply": false, "view": "account"});
+    for n in 0..2 {
+        let from = format!("203.0.113.{}", 50 + n);
+        assert_eq!(post_feedback(&page.s, &from, &body, None).await.0, 200);
+    }
+    let (status, v) = post_feedback(&page.s, "203.0.113.60", &body, None).await;
+    assert_eq!(
+        (status, v["code"].as_str()),
+        (429, Some("feedback_paused")),
+        "{v}"
+    );
+    let (status, v) = post_feedback(
+        &page.s,
+        "203.0.113.61",
+        &body,
+        Some((&page.cookie, &page.write)),
+    )
+    .await;
+    assert_eq!(
+        (status, &v["received"]),
+        (200, &json!(true)),
+        "a signed-in tester is still heard when signed-out senders have filled the day: {v}"
+    );
+}
+
+async fn claim(s: &Server, key: &Key, from: &str) -> (u16, Value) {
+    let n = s.nonce.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let extra = [("x-forwarded-for", from.to_owned())];
+    s.signed_with(key, n, "POST", "/v1/faucet", &Value::Null, &extra)
+        .await
+}
+
+#[tokio::test]
+async fn with_open_registration_the_faucet_pays_one_network_no_more_claims_than_its_limit_and_another_network_still_claims()
+ {
+    let s = serve_with(
+        parts().await,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        AppConfig {
+            open_registration: true,
+            ..config()
+        },
+    )
+    .await;
+    let mut keys = Vec::new();
+    for n in 0..=fbx_budget::FAUCET_PER_UNIT {
+        let account = AccountId::new(u128::from(n) + 1);
+        s.app.open_account(account).await.expect("provisioned");
+        keys.push(s.key(account, Scope::Trade, &[]).await);
+    }
+    for key in &keys[..keys.len() - 1] {
+        let (status, v) = claim(&s, key, "198.51.100.7").await;
+        assert_eq!(status, 200, "{v}");
+    }
+    let last = keys.last().expect("a key");
+    let (status, v) = claim(&s, last, "198.51.100.7").await;
+    assert_eq!(
+        (status, v["code"].as_str()),
+        (429, Some("faucet_rate")),
+        "{v}"
+    );
+    assert!(
+        v["message"]
+            .as_str()
+            .expect("words")
+            .contains("your network"),
+        "{v}"
+    );
+    let (status, v) = claim(&s, last, "198.51.100.8").await;
+    assert_eq!(status, 200, "another network is not held back: {v}");
+}
+
+#[tokio::test]
+async fn with_invitations_enforced_the_faucet_has_no_per_network_limit() {
+    let s = server().await;
+    for n in 0..=fbx_budget::FAUCET_PER_UNIT {
+        let account = AccountId::new(u128::from(n) + 1);
+        s.app.open_account(account).await.expect("provisioned");
+        let key = s.key(account, Scope::Trade, &[]).await;
+        let (status, v) = claim(&s, &key, "198.51.100.7").await;
+        assert_eq!(
+            status,
+            200,
+            "claim {} from one network, with invitations enforced: {v}",
+            n + 1
+        );
+    }
+}
+
+const PILOT_OPERATOR_SECRETS: [&str; 2] = [
+    "14fccbaaa7255c078b5b5e2f9a5ec60c07203b626d43ca0f45b981142b9b00d8",
+    "490f5dbe7691ae36109623d12506fbbd4582b1603ac948d012cd15dbac16104d",
+];
+
+fn pilot_operator(n: usize) -> SigningKey {
+    let secret = PILOT_OPERATOR_SECRETS[n];
+    let bytes: Vec<u8> = (0..secret.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&secret[i..i + 2], 16).expect("hex"))
+        .collect();
+    SigningKey::from_bytes(&bytes.try_into().expect("32 bytes"))
+}
+
+/// A record the operator tool drafts for the served journal and signs with the named vector
+/// operators: the tool builds the signed message, each key signs it, the tool adds the signature.
+fn tool_record(
+    pin: &fbx_operator::Pin,
+    kind: &str,
+    fields: &[(&str, &str)],
+    nonce: u128,
+    signers: &[usize],
+) -> fbx_operator::Request {
+    let fields: Vec<(String, String)> = fields
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect();
+    let mut request = fbx_operator::draft(kind, &fields, pin, nonce).expect("the tool drafts it");
+    let message = fbx_operator::message(&request).expect("the signed message");
+    for n in signers {
+        let key = pilot_operator(*n);
+        fbx_operator::add_signature(
+            &mut request,
+            OperatorKey::from_bytes(key.verifying_key().to_bytes()),
+            key.sign(&message).to_bytes(),
+        )
+        .expect("a signature the tool takes");
+    }
+    request
+}
+
+async fn operator_identity(s: &Server) -> (u16, Value) {
+    use axum::body::Body as HttpBody;
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+    let request = axum::http::Request::builder()
+        .method("GET")
+        .uri("/operator/v1/identity")
+        .body(HttpBody::empty())
+        .expect("request");
+    let response = fbx_api::internal::operator_api(s.app.service_handle())
+        .oneshot(request)
+        .await
+        .expect("response");
+    let status = response.status().as_u16();
+    let body = response
+        .into_body()
+        .collect()
+        .await
+        .expect("a body")
+        .to_bytes();
+    (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
+}
+
+/// One record of each operator-signed kind the mainnet vector journal takes now, as the tool
+/// drafts and signs them.
+fn operator_records_taken(pin: &fbx_operator::Pin) -> Vec<fbx_operator::Request> {
+    vec![
+        tool_record(
+            pin,
+            "pilot_account_enrolled",
+            &[
+                ("account", "0000000000000000000000000000a003"),
+                ("seat", "maker"),
+            ],
+            0x2001,
+            &[0, 1],
+        ),
+        tool_record(
+            pin,
+            "owner_wallet_added",
+            &[
+                ("rail", "USDT/ethereum"),
+                ("address", "0x000000000000000000000000000000000000dead"),
+                ("active_at", "2026-11-22T23:26:40.000000Z"),
+                (
+                    "evidence",
+                    "0x84f23c5d9433d65103a59de235b469db2d42e681626e76b5dc3225f355aa32d24cf339eb4197f977642761fe84d961b9f011cc7d66d3d5c48491d5ab8c3f93d91b",
+                ),
+            ],
+            0x2002,
+            &[0, 1],
+        ),
+        tool_record(
+            pin,
+            "owner_wallet_removed",
+            &[("rail", "USDT/ethereum"), ("address", PILOT_OWNER_WALLET)],
+            0x2003,
+            &[0, 1],
+        ),
+        tool_record(
+            pin,
+            "house_address",
+            &[
+                ("rail", "BTC/bitcoin"),
+                ("asset", "BTC"),
+                ("address", "bc1qpctyyuvqjvnka5w0y4pca2dtr25hvvtkpc9t35"),
+            ],
+            0x2004,
+            &[0, 1],
+        ),
+        tool_record(
+            pin,
+            "rail_paused",
+            &[("rail", "ETH/ethereum")],
+            0x2005,
+            &[1],
+        ),
+        tool_record(
+            pin,
+            "rail_resumed",
+            &[("rail", "ETH/ethereum")],
+            0x2006,
+            &[0, 1],
+        ),
+        tool_record(
+            pin,
+            "rail_closing",
+            &[("rail", "USDT/ethereum")],
+            0x2007,
+            &[0, 1],
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn every_signed_pilot_record_the_tool_builds_is_taken_on_its_operator_route() {
+    let p = parts().await;
+    let (writer, records) = pilot_writer(&p, pilot_records().len()).await;
+    let (s, clock) = pilot_server(p, writer).await;
+    let (status, identity) = ticking(&clock, operator_identity(&s)).await;
+    assert_eq!(status, 200, "{identity}");
+    let pin = fbx_operator::Pin::parse(&identity.to_string()).expect("the identity is a pin");
+    assert_eq!(pin.launch_hash, records[0].hash().expect("the launch hash"));
+    assert_eq!(
+        pin.generation,
+        records.last().expect("a record").position.generation()
+    );
+    assert!(pin.mainnet);
+    let operator = || fbx_api::internal::operator_api(s.app.service_handle());
+    for request in operator_records_taken(&pin) {
+        let head = journal_head(&s).await;
+        let path = format!("/operator/v1/pilot/{}", request.kind);
+        let (status, answer) =
+            ticking(&clock, post_json(operator(), &path, request.body.clone())).await;
+        assert_eq!(status, 200, "{}: {answer}", request.kind);
+        assert_eq!(answer["first"], true, "{}: {answer}", request.kind);
+        let written = requested_after(&s, head).await;
+        assert!(
+            written.iter().any(|r| r
+                .to_line()
+                .expect("a line")
+                .contains(&format!("\"kind\":\"{}\"", request.kind))),
+            "{}: the record is journaled",
+            request.kind
+        );
+    }
+    let rail = ticking(
+        &clock,
+        s.app.service_handle().rail_state("ETH/ethereum".to_owned()),
+    )
+    .await
+    .expect("the rail state");
+    assert!(rail.paused.is_empty(), "paused by one key, resumed by both");
+}
+
+#[tokio::test]
+async fn an_operator_route_refuses_one_key_where_two_are_needed_a_service_cause_and_another_kind() {
+    let p = parts().await;
+    let (writer, _) = pilot_writer(&p, pilot_records().len()).await;
+    let (s, clock) = pilot_server(p, writer).await;
+    let (_, identity) = ticking(&clock, operator_identity(&s)).await;
+    let pin = fbx_operator::Pin::parse(&identity.to_string()).expect("a pin");
+    let operator = || fbx_api::internal::operator_api(s.app.service_handle());
+    let mut service_cause = tool_record(
+        &pin,
+        "rail_paused",
+        &[("rail", "ETH/ethereum")],
+        0x3003,
+        &[],
+    );
+    service_cause.body["cause"] = json!("node");
+    let refused = [
+        (
+            "/operator/v1/pilot/rail_resumed",
+            tool_record(
+                &pin,
+                "rail_resumed",
+                &[("rail", "BTC/bitcoin")],
+                0x3001,
+                &[0],
+            )
+            .body,
+        ),
+        (
+            "/operator/v1/pilot/rail_closing",
+            tool_record(
+                &pin,
+                "rail_closing",
+                &[("rail", "ETH/ethereum")],
+                0x3002,
+                &[1],
+            )
+            .body,
+        ),
+        ("/operator/v1/pilot/rail_paused", service_cause.body),
+        (
+            "/operator/v1/pilot/rail_closing",
+            tool_record(
+                &pin,
+                "rail_resumed",
+                &[("rail", "BTC/bitcoin")],
+                0x3004,
+                &[0, 1],
+            )
+            .body,
+        ),
+        (
+            "/operator/v1/pilot/attempt_resolved",
+            tool_record(
+                &pin,
+                "attempt_resolved",
+                &[
+                    ("id", "27"),
+                    ("attempt", "1"),
+                    ("occurrence", "2"),
+                    ("outcome", "not_paid"),
+                    ("block.hash", &"ab".repeat(32)),
+                    ("block.height", "870009"),
+                    ("evidence", "a completed withdrawal is not ambiguous"),
+                ],
+                0x3005,
+                &[0, 1],
+            )
+            .body,
+        ),
+    ];
+    for (path, body) in refused {
+        let head = journal_head(&s).await;
+        let (status, answer) = ticking(&clock, post_json(operator(), path, body)).await;
+        assert!(
+            (400..500).contains(&status),
+            "{path} refuses: {status} {answer}"
+        );
+        assert_head(&s, head, "a refused operator record writes nothing").await;
+    }
 }

@@ -1,7 +1,9 @@
 # Spec 1m: the mainnet pilot
 
 Status: approved by Rahul at gate 1, 2026-11-13 ("Agree with your recommendations on all decisions"), with every recommendation below; draft 5, after Codex rounds 1 to 4 (the cap for a money spec). Slice 2 of the pilot plan Rahul
-approved on 2026-11-13. It amends spec 1c (record format 2) and fbx-custody's spec 3 (testnet
+approved on 2026-11-13. **Amended 2026-12-04 by plan 1zs** (owner's decisions of that day: Variant M
+manual signing, the flow caps, the holdings stop phases, the lifetime budget and the bot's funding);
+where the two differ, plan 1zs wins. It amends spec 1c (record format 2) and fbx-custody's spec 3 (testnet
 custody). Both stay as they are for test journals.
 
 ## Why
@@ -36,7 +38,11 @@ accepts that loss.
   that rises with each holder. The writer journals an `attempt_authorized` and a
   `withdrawal_prepared` only from the current token. The service signs only while its own monotonic
   clock says at least 10 of the lease's 30 seconds remain, and abandons a signing call after 5
-  seconds, discarding whatever it returns. A correctly running service broadcasts only bytes that are
+  seconds, discarding whatever it returns. **A manual adapter** (plan 1zs section 2, Variant M) is
+instead held by continuous renewal, discards any signature on a lease change, keeps no copy
+outside its memory and the journal, and cannot prepare a `send` or `bump` more than 60 minutes after
+its authorization, except to journal bytes already mined while the rail is paused, never to be
+broadcast (plan 1zs R1x); the 10 and 5 second rules bind the custody service only. A correctly running service broadcasts only bytes that are
   journaled and inside the verified run. **What this guarantees:** fenced authorization and journal
   admission, not that two processes can never produce a signature: a stalled old call may still
   return one after a new holder starts. Those bytes are never journaled and never broadcast by a
@@ -51,10 +57,14 @@ accepts that loss.
   start refuses the faucet, certification liquidity and the certification key command (spec 1,
   "Production"; spec 1b). Keys come only from spec 1k's journaled path. Replay refuses
   `faucet_credit` in a mainnet journal.
-- **Caps always on.** In a mainnet journal, `day`, `exchange_day` and `net` are never `null` for
-  BTC and USDT, at launch or in any `limits_changed`. The launch carries the pilot's values: 50,000
-  satoshis and 50,000,000 micro-USDT for each of the three. A `limits_changed` may lower them and
-  raise them back, never above those values. Raising them needs a new amendment.
+- **Caps always on.** In a mainnet journal, `day`, `deposit_day`, `exchange_day` and `net` are
+  never `null` for BTC and USDT, at launch or in any `limits_changed`. `deposit_day` is one
+  account's credits per UTC day, a key of pilot-rules journals, mainnet and rehearsal (plan 1zs
+  section 3.2; plan 1zr section 3). The launch carries
+  exactly plan 1zs's launch values (`deposit_day` 180,000 sat and 100 USDT; `day` and
+  `exchange_day` 1,800,000 sat and 1,000 USDT; `net` 90,000 sat and 50 USDT). A `limits_changed`
+  may set any value from 0 up to plan 1zs's maxima (section 3.3), never above. Raising a maximum
+  needs a new amendment.
 - **Enrolled accounts.** Pilot registration is invite-only (spec 1l). Each seat's account is
   admitted by `pilot_account_enrolled {account, seat, nonce, operators}`, signed by both operators.
   Its signed text attests that the account is Rahul's and plays that seat. In a mainnet journal the
@@ -131,8 +141,9 @@ active.
   never credited:** in a mainnet journal the writer and replay refuse `suspense_credited` for an
   `unknown_origin` entry, forever, whatever the inventory later holds. Of the other suspense
   reasons, only `over_limit` from an inventory origin is credited, once there is room (spec 1c),
-  and `rail_stopped` from an inventory origin, once its rail is open again (spec 1c's mainnet
-  amendment; on a closing rail it waits for the hand return);
+  and `rail_stopped` from an inventory origin, once its rail is not paused or closing and deposits
+  are resumed, to its original bound seat under plan 1zt's finality, binding and cap checks;
+  any suspense arrival with a bound seat can be credited only to that seat (plan 1zt, issue #334);
   `below_minimum`, `unassigned` and `wrong_asset` stay in suspense for spec 3e like
   `unknown_origin`.
 - **The snapshot.** Encoding 4 gains `owner_wallets` (with each entry's state and `active_at`),
@@ -146,11 +157,13 @@ active.
 - **Valued conservatively.** BTC at the higher of the exchange's reference price and the last hour's
   high on two public price sources; USDT at 1; ETH at the higher of two public sources. A price older
   than 5 minutes, or one source missing, counts as no price.
-- **The funding stop.** When holdings are worth more than US$100, or cannot be priced, the rail
+- **The funding stop.** When holdings are worth more than the stop (US$100 at first; US$500 only
+  after plan 1zs section 3.5's procedure, resuming under US$450), or cannot be priced, the rail
   enters **funding stop** (section 5): no new addresses are shown and pages go out. Addresses
   already shown can still receive coins; those are credited or held by the rules above. Withdrawals
   stay open, so Rahul can bring the total down. The stop lifts by itself when holdings are back
-  under US$90 and priced.
+  under US$90 (US$450 in phase 2) and priced. The lifetime funding budget (US$300 for the first phase) is a procedure,
+  not code (plan 1zs section 3.6).
 - **Gas.** The ETH house is funded only up to 0.01 ETH, and a gas top-up to a deposit address is
   1.5 times the sweep's estimated fee. ETH counts in holdings like the rest.
 
@@ -235,8 +248,8 @@ strictest flag that is set: paused, then closing, then funding stop; with none s
 | State | Entered by | Stops | Keeps | Left by |
 | --- | --- | --- | --- | --- |
 | Open | launch | nothing | everything | - |
-| Funding stop | `funding_stop` on, by the service: holdings over the target or unpriced | address display | everything else | `funding_stop` off, by the service: holdings under US$90 and priced |
-| Closing | `rail_closing`, both operators | address display; credits except Rahul's own over-limit suspense | withdrawals, sweeps, top-ups, chain watching | never (the pilot ends) |
+| Funding stop | `funding_stop` on, by the service: holdings over the target or unpriced | address display | everything else | `funding_stop` off, by the service: holdings under US$90 (US$450 in phase 2) and priced |
+| Closing | `rail_closing`, both operators, only after the deposits stop is off and held arrivals on the rail have been admitted (plan 1zt) | address display; credits except Rahul's own over-limit suspense | withdrawals, sweeps, top-ups, chain watching | never (the pilot ends) |
 | Paused | `rail_paused`: the service on any cause below, or one operator by hand | credits, address display, new prepares, sweeps, top-ups, bumps, first broadcasts | chain watching, removals, the status of attempts in flight, rebroadcasting an attempt already broadcast (the same bytes), and safety cancels (below) | `rail_resumed`, both operators, once the cause is clear |
 
 - **Safety cancels during a pause.** A cancel after a removal (section 2) may be prepared and
@@ -272,7 +285,7 @@ strictest flag that is set: paused, then closing, then funding stop; with none s
 | A hosted provider lies, lags or fails | Both must agree at a fresh finalized cut; fail closed | Both wrong in the same way |
 | Wrong chain or token | Chain id, contract, code hash pinned and checked every minute | None known |
 | Tether pauses, blacklists, charges a fee or deprecates | Checked every minute; a failed send is booked as failed | Funds frozen by Tether; accepted |
-| An operator key is lost or stolen | Both keys sign every inventory, pause, limit and adjustment change | Both are Rahul's: key separation, not two-person approval. A lost key means a new journal |
+| An operator key is lost or stolen | Both keys sign inventory, limit and adjustment changes and resumes; one operator key can pause a rail or stop a plan 1zt switch | Both are Rahul's: key separation, not two-person approval. A lost key means a new journal |
 | A withdrawal to a stranger | The inventory, checked by the writer and replay at the request and at preparation | A broken-into host can sign anything; an attempt prepared just before a removal |
 | An odd USDT receipt | Status 1 with odd evidence is uncertain: paused, held, resolved by both operators | None, if the operators judge it right |
 | Money from a stranger | Credited only from Rahul's wallets; others to `unknown_origin` | It sits in suspense until spec 3e |
@@ -306,14 +319,16 @@ strictest flag that is set: paused, then closing, then funding stop; with none s
 
 ## 9. Closing the pilot
 
-1. Both operators sign `rail_closing` on each rail: no new addresses, no new credits except
+1. Resume any deposits stop with both keys and admit all held arrivals first (plan 1zt);
+   `rail_closing` is refused while the stop is active or held arrivals remain on that rail.
+   Both operators then sign `rail_closing` on each rail: no new addresses, no new credits except
    Rahul's own over-limit suspense; withdrawals, sweeps and top-ups go on. While any rail is
    closing, the writer refuses new orders in a mainnet journal.
 2. Each seat cancels all its orders (cancel-all); a sealed batch ends at its outcome as usual, and
    its queued cancels apply then. When the book is empty, trading has stopped.
 3. Rahul's over-limit suspense is credited as room frees; spec 1c credits an entry whole, so an
-   entry larger than the cap itself (one deposit of more than 0.0005 BTC or 50 USDT) can never be
-   credited and stays for spec 3e. The runbook therefore says: never send more than the cap in one
+   entry larger than the cap itself (one deposit of more than `net` or `deposit_day` in force) can
+   never be credited and stays for spec 3e. The runbook therefore says: never send more than the cap in one
    transfer. Each seat withdraws to Rahul's inventory, sweeps moving USDT to the house first. The
    daily limits apply, so this can take more than one UTC day; the operators may lower no limit
    below what is left to withdraw.
@@ -348,7 +363,8 @@ is in the line checker, its self-test and the vectors before any Rust.
    cloned journal; keys are unreadable from another instance role.
 3. **Production rules hold.** A mainnet start with the faucet, certification liquidity or the key
    command configured is refused; replay refuses `faucet_credit`.
-4. **Only Tether's contract is USDT,** and **the caps stay on:** a null or above-pilot cap is refused.
+4. **Only Tether's contract is USDT,** and **the caps stay on:** a null cap, a launch other than plan
+   1zs's launch values and a cap above plan 1zs's maxima are refused.
 5. **Inventory records verify.** A wrong tag, a missing signature, a reused nonce, a proof for
    another launch hash, `active_at` under 24 hours, a non-canonical address, a duplicate add and a
    removal of an inactive address are each refused.
@@ -403,7 +419,7 @@ is in the line checker, its self-test and the vectors before any Rust.
     suspended, a confirmation after a removal, a confirmation for another recovery) is refused;
     replay and a snapshot restore give the same state at every position.
 26. **Fencing holds.** A signing call that spans a lease loss is abandoned and never reaches the
-    journal; a stale service's `attempt_authorized` and `withdrawal_prepared` are refused; failover
+    journal, for the service and for the manual adapter (plan 1zs slice 4); a stale service's `attempt_authorized` and `withdrawal_prepared` are refused; failover
     isolates the old instance first.
 27. **Safety cancels follow the chain view.** During a pause a safety cancel runs when both sources
     agree, and waits and pages when they do not.
@@ -424,6 +440,12 @@ is in the line checker, its self-test and the vectors before any Rust.
 33. **The whole pilot works on testnet.** In certification, every seat runs its journey with
     production configuration, both assets, trading, withdrawals, a reconciliation, a restart and a
     restore, before any real money.
+34. **The per-account deposit cap holds** (plan 1zs slices 0 and 1). A credit past `deposit_day` for
+    its UTC day is `over_limit`, is credited out only with room on the day of the credit out, and
+    replay and a snapshot restore agree.
+35. **An unprepared attempt expires** (plan 1zs slice 2). A `send` or `bump` is never prepared more
+    than 60 minutes after its authorization, except as a never-broadcast recovery preparation (R1x); then only a cancel is authorized, and the rail takes no
+    new request until the withdrawal ends.
 
 ## Decisions for Rahul at gate 1
 
@@ -444,3 +466,16 @@ is in the line checker, its self-test and the vectors before any Rust.
     signature that is never journaled or broadcast by a correct service (recommended to accept, as
     with host compromise). Spec 1p's failover starts a replacement signer only after the EC2 API
     shows the old instance stopped or terminated; otherwise it escalates.
+
+## Decisions of 2026-12-04 (owner; plan 1zs)
+
+1. Scope O only. Variant M: custody keys on the owner's hardware wallet; a manual adapter posts to
+   the existing custody listener.
+2. Flow caps: in 100 USDT and 180,000 sat per account per UTC day; out 1,000 USDT and 1,800,000 sat
+   per account and for the venue per UTC day; BTC figures in satoshis, reset by both operator keys
+   when BTC moves more than 20%.
+3. Holdings stop US$100 for the first 14 days, then US$500 after one full withdrawal and return of
+   the whole balance; lifetime funding budget US$300 for the first phase; never refill after an
+   unexplained difference; `net` 50 USDT and 90,000 sat while the stop is US$100.
+4. The operator bot may trade the owner's money as the ordinary `maker` seat: at most 25 USDT and
+   45,000 sat funded, a 10 USDT daily loss stop.

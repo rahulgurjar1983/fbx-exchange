@@ -1,0 +1,9 @@
+services:
+  exchange:
+    environment:
+      FBX_OPEN_REGISTRATION: "true"
+
+  page-test:
+    entrypoint: ["python3", "-I", "-u", "/test/open_browser.py"]
+    volumes:
+      - ${FBX_OPEN_SHOTS:?FBX_OPEN_SHOTS must name the directory for the open sign-up screenshots}:/shots

@@ -38,7 +38,8 @@ PAGE_HEADERS = {
 }
 HSTS = "max-age=31536000"
 SITE = DEPLOY / "front" / "site"
-SITE_PATHS = ["/", "/app.js", "/app.css", "/icon.svg", "/vendor/qrcode.js"]
+SITE_PATHS = ["/", "/app.js", "/app.css", "/icon.svg", "/vendor/qrcode.js", "/llms.txt"]
+FRONT_TEXT_TYPE = re.search(r'header @text Content-Type "([^"]+)"', (DEPLOY / "front" / "Caddyfile").read_text()).group(1)
 results = []
 
 
@@ -121,7 +122,8 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 def kratos_checks(run, tmp):
     template = AWS / "kratos.pilot.yml.j2"
     names = [("2.1", "pilot_kratos_starts_without_dev_and_answers_on_the_https_origin"),
-             ("2.2", "pilot_kratos_reads_smtp_only_from_its_secret_file")]
+             ("2.2", "pilot_kratos_reads_smtp_only_from_its_secret_file"),
+             ("2.7", "pilot_kratos_signs_out_the_other_sessions_at_a_password_change")]
     if not template.is_file():
         for number, name in names:
             check(number, name, [f"{template.relative_to(ROOT)} does not exist"])
@@ -137,6 +139,9 @@ def kratos_checks(run, tmp):
     smtp.write_text(f"courier:\n  smtp:\n    connection_uri: smtp://check:{password}@{UNREACHABLE}:587/\n")
     os.chmod(smtp, 0o644)
     rendered = yaml.safe_load((etc / "kratos.yml").read_text())
+    hooks = (((rendered.get("selfservice") or {}).get("flows") or {}).get("settings") or {}).get("after")
+    check(*names[2], [] if hooks == {"password": {"hooks": [{"hook": "revoke_active_sessions"}]}} else
+          [f"selfservice.flows.settings.after is {hooks}, not the revoke_active_sessions hook after a password change"])
     command = kratos_command(tmp)
     network, name = f"{run}-kratos", f"{run}-kratos"
     docker("network", "create", network)
@@ -303,6 +308,8 @@ def caddy_checks(run, tmp, front_image):
     for key, want in PAGE_HEADERS.items():
         if pages["/"][1].get(key) != want:
             problems.append(f"/ has {key} {pages['/'][1].get(key)!r}, not {want!r}")
+    if pages["/llms.txt"][1].get("content-type") != FRONT_TEXT_TYPE:
+        problems.append(f"/llms.txt has Content-Type {pages['/llms.txt'][1].get('content-type')!r}, not {FRONT_TEXT_TYPE!r}, the front Caddyfile's")
     for path in SITE_PATHS:
         if pages[path][1].get("cache-control") != "no-cache":
             problems.append(f"{path} has Cache-Control {pages[path][1].get('cache-control')!r}, not 'no-cache'")
@@ -368,7 +375,7 @@ def main():
             print(f"FAIL {number} {name}: {'; '.join(problems)}")
         else:
             print(f"PASS {number} {name}")
-    if failed or len(results) != 5:
+    if failed or len(results) != 6:
         sys.exit(1)
 
 

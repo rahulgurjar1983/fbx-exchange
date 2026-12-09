@@ -57,7 +57,7 @@ Encoding 3's enums stand, and:
 | --- | --- |
 | `reject` | encoding 3's sixteen, `frozen` (record format 2, section 2), and `price_range` and `value_too_large` (section 9; amended 2026-11-13: an account's answers keep a version-2 rejection, so encoding 4 must hold it) |
 | `disposition` | `credited`, `suspense`, `house`, `foreign`, `quarantined` |
-| `state` | `requested`, `cancelled`, `sending`, `in_flight`, `completed`, `failed` |
+| `state` | `requested`, `cancelled`, `sending`, `in_flight`, `completed`, `failed`, `ambiguous` (mainnet only, plan 1zo) |
 | `attempt_kind` | `send`, `bump`, `cancel` |
 | `result` | `broadcast`, `refused`, `unknown` |
 | `feed` | `deposits` |
@@ -107,6 +107,24 @@ times are microseconds since the epoch, as in encoding 3.
 | `authorizations` | arrays [`withdrawal_id`, `attempt`, map], by id then attempt, with every authorized attempt, including live unprepared attempts and dead attempts. The map has `kind`, `destination` (`address`), `amount`, `inputs_or_nonce`, `fence`, `position`, `live`, in that order. `inputs_or_nonce` is a nonempty array of maps `txid` (32 bytes), `vout` (uint up to 2^32 − 1), sorted by txid then vout and unique, for Bitcoin; for Ethereum it is a uint from 0 to 2^53 − 1. `fence` is a uint from 1 to 2^53 − 1. `live` is bool, false for an ended withdrawal. |
 | `highest_fence` | null before any authorization or preparation, otherwise the highest fence journaled by either kind, a uint from 1 to 2^53 − 1. It can exceed every authorization's fence. |
 | `launch_hash` | 32 bytes, the launch record's hash, retained for mainnet signature verification. |
+| `house_operations` | Plan 1zr. Pairs [`id` (uint, the request's sequence), map], by id. The map has, in order, `kind` (text `sweep` or `top_up`), `client_id`, `rail` (a `USDT` Ethereum rail for a sweep, an `ETH` one for a top-up), `address` (the sweep's source or the top-up's destination), `amount` (positive), `sweep` (the swept operation's id for a top-up, null for a sweep), `state` (as a withdrawal's), then the attempt fields of a mainnet withdrawal: `attempts`, `broadcasts`, `completions`, `paid_twice`, `failures`, `newest_broadcast`, `resolutions`. |
+| `executions` | Plan 1zr. Arrays [`id`, `attempt`, `occurrence`, map], by id, attempt and occurrence, every `attempt_execution_failed` of any operation, live or reopened. The map has `txid`, `block`, `gas`, `network_fee` (equal to its gas used times effective price), `live` (bool) and `state_before` (text `sending` or `in_flight`: the state the failed execution replaced, which a reopening needs). |
+| `indices` | Plan 1zr. Pairs [`network` (text `ethereum`, `ethereum-sepolia` or `ethereum-anvil`), next index (uint 1 to 2^31)], by network: the index the network's next `deposit_address` takes. |
+| `sender_nonces` | Plan 1zr. Arrays [`network`, `address`, nonce (uint up to 2^53 − 1)], by network then address: each sender's highest nonce consumed by a live final record of ours. |
+
+**Plan 1zr's form.** The last four keys come together or not at all. With them, `gas` is appended
+to every `completions` and `paid_twice` entry (a map `effective_price`, `used`, both `amount`,
+`used` at least 21,000 and `effective_price` at least 1, or null on a Bitcoin rail) and to every
+`resolutions` entry (a gas map), in `custody.withdrawals` and in `house_operations` alike; and on an
+Ethereum rail (every house operation, and a withdrawal whose rail's network is `ethereum` or
+`ethereum-*`) each failure proof spender is the map `block`, `gas` (a gas map, or null for a
+spender that is not one of our unbooked attempts), `txid`, in that order. A Bitcoin withdrawal's
+spender keeps `block`, `txid`. Without
+them the map is spec 1m's form above, which the Rust writer encodes until plan 1zr's slice S5; S5
+makes the plan 1zr form the only mainnet and rehearsal form. A rehearsal journal's snapshot carries
+the `pilot` map as a mainnet one does. Fixture: `snapshot_encoding_4_pilot_eth_state.json`, encoded
+to `snapshot_encoding_4_pilot_eth.hex`; `snapshot_encoding_4_selftest.py` checks both bytes and the
+plants that break each rule above.
 
 Mainnet inventory and house addresses use the canonical mainnet address rules of spec 1c section 2;
 Ethereum house entries share one address. Inventory is on user rails, its activation is at least
@@ -191,7 +209,7 @@ In mainnet withdrawals append `newest_broadcast`, pairs [`attempt`, `result`] so
 exactly the newest result of each attempt with a broadcast. `broadcasts` retains all results in
 journal order: whether an attempt has *ever* broadcast is also needed when a rail is paused. Append
 `resolutions`, maps sorted by attempt then occurrence, with `attempt`, `occurrence`, `outcome`
-(text `paid` or `not_paid`), `block`, `network_fee`, `before` (text `sending` or `in_flight`),
+(text `paid` or `not_paid`), `block`, `network_fee`, `before` (text `sending`, `in_flight` or, mainnet only, `ambiguous`),
 `started_at` (`position`), `ended_at` (`position` or null), and `untouched` (bool, whether no later
 record naming this withdrawal has been journaled). A null end means the resolution is live. An
 ended resolution has `untouched` false. A paid resolution has a matching completion with the same
@@ -251,7 +269,7 @@ and these, and the encoder refuses a state that breaks one:
   paid-twice record names a `send` or `bump` attempt, with that attempt's `txid` and `network_fee`;
   each attempt's completion and paid-twice occurrences together are 1 to n, and the failures'
   occurrences 1 to n; exactly one completion is live in `completed` and none otherwise; exactly
-  one failure is live in `failed` and none otherwise; a live paid-twice record exists only in `completed`
+  one failure is live in `failed` or `ambiguous` and none otherwise; a live paid-twice record exists only in `completed`
   (a reopening resolves one in its own transaction), names no live completion's attempt, and no
   attempt has two; in a test journal the live failure's proof names exactly the `send` and `bump` attempts, rising,
   and a reversed failure's names those of its time (the first k of them, since a reversal returns

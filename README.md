@@ -141,41 +141,45 @@ graph LR
       style 14 fill:#ffffff,stroke:#444444,color:#444444
       15["<div style='font-weight: bold'>Exchange server</div><div style='font-size: 70%; margin-top: 0px'>[Container: Rust, tokio, hyper]</div><div style='font-size: 80%; margin-top:10px'>The fbx-exchange binary: API,<br />service loop, writer, clock<br />and feed</div>"]
       style 15 fill:#ffffff,stroke:#444444,color:#444444
-      23["<div style='font-weight: bold'>Shard setup</div><div style='font-size: 70%; margin-top: 0px'>[Container: Rust, psql, mc]</div><div style='font-size: 80%; margin-top:10px'>One-shot jobs: the databases<br />and key-store role, the<br />journal, writer role and<br />bucket, the exchange's bucket<br />user, and in the local stack<br />the Kratos role and database</div>"]
+      23["<div style='font-weight: bold'>Operator tool</div><div style='font-size: 70%; margin-top: 0px'>[Container: Rust]</div><div style='font-size: 80%; margin-top:10px'>The fbx-operator command line<br />on an operator's own device:<br />builds a signed pilot record,<br />shows it in plain words,<br />signs it through ssh-agent<br />and submits it; it holds no<br />server setting and never<br />reads a private key</div>"]
       style 23 fill:#ffffff,stroke:#444444,color:#444444
-      24["<div style='font-weight: bold'>Journal database</div><div style='font-size: 70%; margin-top: 0px'>[Container: PostgreSQL 17]</div><div style='font-size: 80%; margin-top:10px'>PostgreSQL: the journal with<br />its lease, and the key store</div>"]
-      style 24 fill:#ffffff,stroke:#444444,color:#444444
-      25["<div style='font-weight: bold'>Records bucket</div><div style='font-size: 70%; margin-top: 0px'>[Container: S3, MinIO]</div><div style='font-size: 80%; margin-top:10px'>S3 with Object Lock (MinIO in<br />the local stack): segments<br />and snapshots, write-once</div>"]
+      25["<div style='font-weight: bold'>Shard setup</div><div style='font-size: 70%; margin-top: 0px'>[Container: Rust, psql, mc]</div><div style='font-size: 80%; margin-top:10px'>One-shot jobs: the databases<br />and key-store role, the<br />journal, writer role and<br />bucket, the exchange's bucket<br />user, and in the local stack<br />the Kratos role and database</div>"]
       style 25 fill:#ffffff,stroke:#444444,color:#444444
-      26["<div style='font-weight: bold'>Identity</div><div style='font-size: 70%; margin-top: 0px'>[Container: Ory Kratos]</div><div style='font-size: 80%; margin-top:10px'>Ory Kratos v26.2.0, in the<br />local stack only until spec<br />2: sign-up with a verified<br />email, password and TOTP;<br />headless, on private networks</div>"]
+      26["<div style='font-weight: bold'>Journal database</div><div style='font-size: 70%; margin-top: 0px'>[Container: PostgreSQL 17]</div><div style='font-size: 80%; margin-top:10px'>PostgreSQL: the journal with<br />its lease, and the key store</div>"]
       style 26 fill:#ffffff,stroke:#444444,color:#444444
-      27["<div style='font-weight: bold'>Mail sink</div><div style='font-size: 70%; margin-top: 0px'>[Container: Mailpit]</div><div style='font-size: 80%; margin-top:10px'>Mailpit: holds the local<br />stack's emails, such as<br />verification codes, for the<br />developer and the tests</div>"]
+      27["<div style='font-weight: bold'>Records bucket</div><div style='font-size: 70%; margin-top: 0px'>[Container: S3, MinIO]</div><div style='font-size: 80%; margin-top:10px'>S3 with Object Lock (MinIO in<br />the local stack): segments<br />and snapshots, write-once</div>"]
       style 27 fill:#ffffff,stroke:#444444,color:#444444
-      28["<div style='font-weight: bold'>Clock</div><div style='font-size: 70%; margin-top: 0px'>[Container: chrony]</div><div style='font-size: 80%; margin-top:10px'>chronyd: measures the clock<br />and reports its error; it<br />does not set it</div>"]
+      28["<div style='font-weight: bold'>Identity</div><div style='font-size: 70%; margin-top: 0px'>[Container: Ory Kratos]</div><div style='font-size: 80%; margin-top:10px'>Ory Kratos v26.2.0, in the<br />local stack only until spec<br />2: sign-up with a verified<br />email, password and TOTP;<br />headless, on private networks</div>"]
       style 28 fill:#ffffff,stroke:#444444,color:#444444
-      29["<div style='font-weight: bold'>CI</div><div style='font-size: 70%; margin-top: 0px'>[Container: GitHub Actions]</div><div style='font-size: 80%; margin-top:10px'>Format, lints, tests against<br />real PostgreSQL and MinIO,<br />spec checks, and the Docker<br />smoke and a seeded journal<br />fuzz smoke on each push; the<br />daily dependency audit and<br />journal fuzzing on the DL380<br />runner, one issue per<br />advisory or crash</div>"]
+      29["<div style='font-weight: bold'>Mail sink</div><div style='font-size: 70%; margin-top: 0px'>[Container: Mailpit]</div><div style='font-size: 80%; margin-top:10px'>Mailpit: holds the local<br />stack's emails, such as<br />verification codes, for the<br />developer and the tests</div>"]
       style 29 fill:#ffffff,stroke:#444444,color:#444444
+      30["<div style='font-weight: bold'>Clock</div><div style='font-size: 70%; margin-top: 0px'>[Container: chrony]</div><div style='font-size: 80%; margin-top:10px'>chronyd: measures the clock<br />and reports its error; it<br />does not set it</div>"]
+      style 30 fill:#ffffff,stroke:#444444,color:#444444
+      31["<div style='font-weight: bold'>CI</div><div style='font-size: 70%; margin-top: 0px'>[Container: GitHub Actions]</div><div style='font-size: 80%; margin-top:10px'>On a pull request only the<br />jobs its change class needs<br />(format, lints, tests against<br />real PostgreSQL and MinIO,<br />spec checks, the browser<br />suite, the Docker smoke, the<br />offline deployment suites, a<br />seeded journal fuzz smoke); a<br />quick job on each push to<br />main; everything nightly,<br />including the pilot release<br />upgraded to the candidate on<br />its own volumes; the daily<br />dependency audit and journal<br />fuzzing on the DL380 runner,<br />one issue per advisory or<br />crash</div>"]
+      style 31 fill:#ffffff,stroke:#444444,color:#444444
     end
 
     1-. "<div>Signs up and trades on the<br />web page, or places, modifies<br />and cancels orders with a<br />key; reads history</div><div style='font-size: 70%'>[HTTP, a session or signed requests; TLS at the edge is not built]</div>" .->14
     10-. "<div>Sends signed requests</div><div style='font-size: 70%'>[HTTP; TLS at the edge is not built]</div>" .->14
     14-. "<div>Passes requests on</div><div style='font-size: 70%'>[HTTP on loopback]</div>" .->15
-    15-. "<div>Reads keys and history</div><div style='font-size: 70%'>[SQL]</div>" .->24
-    15-. "<div>Reads the clock's error<br />before every seal</div><div style='font-size: 70%'>[chronyc]</div>" .->28
+    15-. "<div>Reads keys and history</div><div style='font-size: 70%'>[SQL]</div>" .->26
+    15-. "<div>Reads the clock's error<br />before every seal</div><div style='font-size: 70%'>[chronyc]</div>" .->30
     15-. "<div>Fetches the level-1 book for<br />the reference</div><div style='font-size: 70%'>[HTTPS]</div>" .->8
-    15-. "<div>Reads segments and their<br />versions for its checks</div><div style='font-size: 70%'>[S3]</div>" .->25
-    28-. "<div>Synchronises with</div><div style='font-size: 70%'>[NTP]</div>" .->9
-    23-. "<div>Creates the databases, roles<br />and journal</div><div style='font-size: 70%'>[SQL]</div>" .->24
-    23-. "<div>Creates the locked bucket and<br />the exchange's user</div><div style='font-size: 70%'>[S3]</div>" .->25
-    26-. "<div>Keeps identities and sessions<br />in its own database</div><div style='font-size: 70%'>[SQL]</div>" .->24
-    15-. "<div>Proxies sign-up and sign-in<br />under /auth/, and reads an<br />identity's factors</div><div style='font-size: 70%'>[HTTP on identity-admin]</div>" .->26
-    26-. "<div>Sends verification codes,<br />never links</div><div style='font-size: 70%'>[SMTP]</div>" .->27
-    3-. "<div>Runs once per shard</div><div style='font-size: 70%'>[Docker Compose]</div>" .->23
+    15-. "<div>Reads segments and their<br />versions for its checks</div><div style='font-size: 70%'>[S3]</div>" .->27
+    30-. "<div>Synchronises with</div><div style='font-size: 70%'>[NTP]</div>" .->9
+    25-. "<div>Creates the databases, roles<br />and journal</div><div style='font-size: 70%'>[SQL]</div>" .->26
+    25-. "<div>Creates the locked bucket and<br />the exchange's user</div><div style='font-size: 70%'>[S3]</div>" .->27
+    28-. "<div>Keeps identities and sessions<br />in its own database</div><div style='font-size: 70%'>[SQL]</div>" .->26
+    15-. "<div>Proxies sign-up and sign-in<br />under /auth/, and reads an<br />identity's factors</div><div style='font-size: 70%'>[HTTP on identity-admin]</div>" .->28
+    28-. "<div>Sends verification codes,<br />never links</div><div style='font-size: 70%'>[SMTP]</div>" .->29
+    3-. "<div>Runs once per shard</div><div style='font-size: 70%'>[Docker Compose]</div>" .->25
     3-. "<div>Watches health, the clock and<br />the logs</div><div style='font-size: 70%'>[logs, /v1/markets]</div>" .->15
-    4-. "<div>Reads the archived records<br />and checks the chain</div><div style='font-size: 70%'>[S3]</div>" .->25
-    12-. "<div>Runs on each push</div><div style='font-size: 70%'>[GitHub Actions]</div>" .->29
-    29-. "<div>Builds and tests</div><div style='font-size: 70%'>[cargo, Docker]</div>" .->15
-    29-. "<div>Drops each test's database on<br />the throwaway test server, a<br />PostgreSQL like the journal's</div><div style='font-size: 70%'>[SQL]</div>" .->24
+    3-. "<div>Reads, signs and submits<br />signed pilot records</div><div style='font-size: 70%'>[command line, ssh-agent]</div>" .->23
+    23-. "<div>Submits signed pilot records<br />and reads the journal's<br />identity</div><div style='font-size: 70%'>[HTTPS, mutual TLS, operator listener]</div>" .->15
+    4-. "<div>Reads the archived records<br />and checks the chain</div><div style='font-size: 70%'>[S3]</div>" .->27
+    12-. "<div>Runs on each push</div><div style='font-size: 70%'>[GitHub Actions]</div>" .->31
+    31-. "<div>Builds and tests</div><div style='font-size: 70%'>[cargo, Docker]</div>" .->15
+    31-. "<div>Drops each test's database on<br />the throwaway test server, a<br />PostgreSQL like the journal's</div><div style='font-size: 70%'>[SQL]</div>" .->26
 
   end
 ```
@@ -218,20 +222,22 @@ graph LR
 
       14["<div style='font-weight: bold'>Front</div><div style='font-size: 70%; margin-top: 0px'>[Container: Caddy]</div><div style='font-size: 80%; margin-top:10px'>Caddy: the public edge, and<br />the web page's static files;<br />the exchange itself listens<br />on loopback only</div>"]
       style 14 fill:#ffffff,stroke:#444444,color:#444444
-      24["<div style='font-weight: bold'>Journal database</div><div style='font-size: 70%; margin-top: 0px'>[Container: PostgreSQL 17]</div><div style='font-size: 80%; margin-top:10px'>PostgreSQL: the journal with<br />its lease, and the key store</div>"]
-      style 24 fill:#ffffff,stroke:#444444,color:#444444
-      25["<div style='font-weight: bold'>Records bucket</div><div style='font-size: 70%; margin-top: 0px'>[Container: S3, MinIO]</div><div style='font-size: 80%; margin-top:10px'>S3 with Object Lock (MinIO in<br />the local stack): segments<br />and snapshots, write-once</div>"]
-      style 25 fill:#ffffff,stroke:#444444,color:#444444
-      26["<div style='font-weight: bold'>Identity</div><div style='font-size: 70%; margin-top: 0px'>[Container: Ory Kratos]</div><div style='font-size: 80%; margin-top:10px'>Ory Kratos v26.2.0, in the<br />local stack only until spec<br />2: sign-up with a verified<br />email, password and TOTP;<br />headless, on private networks</div>"]
+      23["<div style='font-weight: bold'>Operator tool</div><div style='font-size: 70%; margin-top: 0px'>[Container: Rust]</div><div style='font-size: 80%; margin-top:10px'>The fbx-operator command line<br />on an operator's own device:<br />builds a signed pilot record,<br />shows it in plain words,<br />signs it through ssh-agent<br />and submits it; it holds no<br />server setting and never<br />reads a private key</div>"]
+      style 23 fill:#ffffff,stroke:#444444,color:#444444
+      26["<div style='font-weight: bold'>Journal database</div><div style='font-size: 70%; margin-top: 0px'>[Container: PostgreSQL 17]</div><div style='font-size: 80%; margin-top:10px'>PostgreSQL: the journal with<br />its lease, and the key store</div>"]
       style 26 fill:#ffffff,stroke:#444444,color:#444444
-      28["<div style='font-weight: bold'>Clock</div><div style='font-size: 70%; margin-top: 0px'>[Container: chrony]</div><div style='font-size: 80%; margin-top:10px'>chronyd: measures the clock<br />and reports its error; it<br />does not set it</div>"]
+      27["<div style='font-weight: bold'>Records bucket</div><div style='font-size: 70%; margin-top: 0px'>[Container: S3, MinIO]</div><div style='font-size: 80%; margin-top:10px'>S3 with Object Lock (MinIO in<br />the local stack): segments<br />and snapshots, write-once</div>"]
+      style 27 fill:#ffffff,stroke:#444444,color:#444444
+      28["<div style='font-weight: bold'>Identity</div><div style='font-size: 70%; margin-top: 0px'>[Container: Ory Kratos]</div><div style='font-size: 80%; margin-top:10px'>Ory Kratos v26.2.0, in the<br />local stack only until spec<br />2: sign-up with a verified<br />email, password and TOTP;<br />headless, on private networks</div>"]
       style 28 fill:#ffffff,stroke:#444444,color:#444444
+      30["<div style='font-weight: bold'>Clock</div><div style='font-size: 70%; margin-top: 0px'>[Container: chrony]</div><div style='font-size: 80%; margin-top:10px'>chronyd: measures the clock<br />and reports its error; it<br />does not set it</div>"]
+      style 30 fill:#ffffff,stroke:#444444,color:#444444
     end
 
     14-. "<div>Passes requests on</div><div style='font-size: 70%'>[HTTP on loopback]</div>" .->16
     16-. "<div>Submits each request in order<br />and drives the seals</div><div style='font-size: 70%'>[Rust]</div>" .->17
-    16-. "<div>Reads keys and history</div><div style='font-size: 70%'>[SQL]</div>" .->24
-    16-. "<div>Reads the clock's error<br />before every seal</div><div style='font-size: 70%'>[chronyc]</div>" .->28
+    16-. "<div>Reads keys and history</div><div style='font-size: 70%'>[SQL]</div>" .->26
+    16-. "<div>Reads the clock's error<br />before every seal</div><div style='font-size: 70%'>[chronyc]</div>" .->30
     16-. "<div>Fetches the level-1 book for<br />the reference</div><div style='font-size: 70%'>[HTTPS]</div>" .->8
     17-. "<div>Clears each batch</div><div style='font-size: 70%'>[Rust]</div>" .->18
     17-. "<div>Builds and chains each record</div><div style='font-size: 70%'>[Rust]</div>" .->19
@@ -241,12 +247,49 @@ graph LR
     20-. "<div>Reads its statement, bucket<br />and lease bounds from</div><div style='font-size: 70%'>[Rust]</div>" .->21
     22-. "<div>Parses records and segments<br />and walks the chain</div><div style='font-size: 70%'>[Rust]</div>" .->19
     22-. "<div>Reads its timing bounds from</div><div style='font-size: 70%'>[Rust]</div>" .->21
-    22-. "<div>Reads segments and their<br />versions for its checks</div><div style='font-size: 70%'>[S3]</div>" .->25
-    20-. "<div>Appends records and renews<br />the lease</div><div style='font-size: 70%'>[SQL]</div>" .->24
-    20-. "<div>Puts segments and snapshots<br />create-only</div><div style='font-size: 70%'>[S3]</div>" .->25
+    22-. "<div>Reads segments and their<br />versions for its checks</div><div style='font-size: 70%'>[S3]</div>" .->27
+    20-. "<div>Appends records and renews<br />the lease</div><div style='font-size: 70%'>[SQL]</div>" .->26
+    20-. "<div>Puts segments and snapshots<br />create-only</div><div style='font-size: 70%'>[S3]</div>" .->27
     19-. "<div>Uses the order and outcome<br />types</div><div style='font-size: 70%'>[Rust]</div>" .->18
-    26-. "<div>Keeps identities and sessions<br />in its own database</div><div style='font-size: 70%'>[SQL]</div>" .->24
-    16-. "<div>Proxies sign-up and sign-in<br />under /auth/, and reads an<br />identity's factors</div><div style='font-size: 70%'>[HTTP on identity-admin]</div>" .->26
+    28-. "<div>Keeps identities and sessions<br />in its own database</div><div style='font-size: 70%'>[SQL]</div>" .->26
+    16-. "<div>Proxies sign-up and sign-in<br />under /auth/, and reads an<br />identity's factors</div><div style='font-size: 70%'>[HTTP on identity-admin]</div>" .->28
+    23-. "<div>Submits signed pilot records<br />and reads the journal's<br />identity</div><div style='font-size: 70%'>[HTTPS, mutual TLS, operator listener]</div>" .->16
+    23-. "<div>Builds each record's signed<br />message and checks its<br />signatures</div><div style='font-size: 70%'>[Rust]</div>" .->19
+
+  end
+```
+
+### Component View: fbx-exchange - Operator tool
+
+Inside the operator tool: how a signed pilot record is built, signed and submitted
+
+```mermaid
+graph LR
+  linkStyle default fill:#ffffff
+
+  subgraph diagram ["Component View: fbx-exchange - Operator tool"]
+    style diagram fill:#ffffff,stroke:#ffffff
+
+    3["<div style='font-weight: bold'>Operator</div><div style='font-size: 70%; margin-top: 0px'>[Person]</div><div style='font-size: 80%; margin-top:10px'>Runs the venue: sets up each<br />shard, watches health and the<br />clock, answers pages</div>"]
+    style 3 fill:#ffffff,stroke:#444444,color:#444444
+
+    subgraph 13 ["fbx-exchange"]
+      style 13 fill:#ffffff,stroke:#444444,color:#444444
+
+      subgraph 23 ["Operator tool"]
+        style 23 fill:#ffffff,stroke:#444444,color:#444444
+
+        24["<div style='font-weight: bold'>fbx-operator</div><div style='font-size: 70%; margin-top: 0px'>[Component: Rust]</div><div style='font-size: 80%; margin-top:10px'>Drafts each operator-signed<br />pilot record, checks it<br />against the operator's pinned<br />journal, signs it through<br />ssh-agent and posts it to the<br />operator listener</div>"]
+        style 24 fill:#ffffff,stroke:#444444,color:#444444
+      end
+
+      15["<div style='font-weight: bold'>Exchange server</div><div style='font-size: 70%; margin-top: 0px'>[Container: Rust, tokio, hyper]</div><div style='font-size: 80%; margin-top:10px'>The fbx-exchange binary: API,<br />service loop, writer, clock<br />and feed</div>"]
+      style 15 fill:#ffffff,stroke:#444444,color:#444444
+    end
+
+    3-. "<div>Watches health, the clock and<br />the logs</div><div style='font-size: 70%'>[logs, /v1/markets]</div>" .->15
+    3-. "<div>Reads, signs and submits<br />signed pilot records</div><div style='font-size: 70%'>[command line, ssh-agent]</div>" .->24
+    24-. "<div>Submits signed pilot records<br />and reads the journal's<br />identity</div><div style='font-size: 70%'>[HTTPS, mutual TLS, operator listener]</div>" .->15
 
   end
 ```
@@ -265,18 +308,18 @@ graph LR
     subgraph 13 ["fbx-exchange"]
       style 13 fill:#ffffff,stroke:#444444,color:#444444
 
-      subgraph 29 ["CI"]
-        style 29 fill:#ffffff,stroke:#444444,color:#444444
+      subgraph 31 ["CI"]
+        style 31 fill:#ffffff,stroke:#444444,color:#444444
 
-        30["<div style='font-weight: bold'>fbx-test-db</div><div style='font-size: 70%; margin-top: 0px'>[Component: Rust]</div><div style='font-size: 80%; margin-top:10px'>The tests' databases, each<br />dropped when its test ends,<br />so the test server's data<br />fits in memory</div>"]
-        style 30 fill:#ffffff,stroke:#444444,color:#444444
+        32["<div style='font-weight: bold'>fbx-test-db</div><div style='font-size: 70%; margin-top: 0px'>[Component: Rust]</div><div style='font-size: 80%; margin-top:10px'>The tests' databases, each<br />dropped when its test ends,<br />so the test server's data<br />fits in memory</div>"]
+        style 32 fill:#ffffff,stroke:#444444,color:#444444
       end
 
-      24["<div style='font-weight: bold'>Journal database</div><div style='font-size: 70%; margin-top: 0px'>[Container: PostgreSQL 17]</div><div style='font-size: 80%; margin-top:10px'>PostgreSQL: the journal with<br />its lease, and the key store</div>"]
-      style 24 fill:#ffffff,stroke:#444444,color:#444444
+      26["<div style='font-weight: bold'>Journal database</div><div style='font-size: 70%; margin-top: 0px'>[Container: PostgreSQL 17]</div><div style='font-size: 80%; margin-top:10px'>PostgreSQL: the journal with<br />its lease, and the key store</div>"]
+      style 26 fill:#ffffff,stroke:#444444,color:#444444
     end
 
-    30-. "<div>Drops each test's database on<br />the throwaway test server, a<br />PostgreSQL like the journal's</div><div style='font-size: 70%'>[SQL]</div>" .->24
+    32-. "<div>Drops each test's database on<br />the throwaway test server, a<br />PostgreSQL like the journal's</div><div style='font-size: 70%'>[SQL]</div>" .->26
 
   end
 ```
@@ -313,32 +356,32 @@ graph LR
 
       14["<div style='font-weight: bold'>Front</div><div style='font-size: 70%; margin-top: 0px'>[Container: Caddy]</div><div style='font-size: 80%; margin-top:10px'>Caddy: the public edge, and<br />the web page's static files;<br />the exchange itself listens<br />on loopback only</div>"]
       style 14 fill:#ffffff,stroke:#444444,color:#444444
-      24["<div style='font-weight: bold'>Journal database</div><div style='font-size: 70%; margin-top: 0px'>[Container: PostgreSQL 17]</div><div style='font-size: 80%; margin-top:10px'>PostgreSQL: the journal with<br />its lease, and the key store</div>"]
-      style 24 fill:#ffffff,stroke:#444444,color:#444444
-      25["<div style='font-weight: bold'>Records bucket</div><div style='font-size: 70%; margin-top: 0px'>[Container: S3, MinIO]</div><div style='font-size: 80%; margin-top:10px'>S3 with Object Lock (MinIO in<br />the local stack): segments<br />and snapshots, write-once</div>"]
-      style 25 fill:#ffffff,stroke:#444444,color:#444444
-      28["<div style='font-weight: bold'>Clock</div><div style='font-size: 70%; margin-top: 0px'>[Container: chrony]</div><div style='font-size: 80%; margin-top:10px'>chronyd: measures the clock<br />and reports its error; it<br />does not set it</div>"]
-      style 28 fill:#ffffff,stroke:#444444,color:#444444
+      26["<div style='font-weight: bold'>Journal database</div><div style='font-size: 70%; margin-top: 0px'>[Container: PostgreSQL 17]</div><div style='font-size: 80%; margin-top:10px'>PostgreSQL: the journal with<br />its lease, and the key store</div>"]
+      style 26 fill:#ffffff,stroke:#444444,color:#444444
+      27["<div style='font-weight: bold'>Records bucket</div><div style='font-size: 70%; margin-top: 0px'>[Container: S3, MinIO]</div><div style='font-size: 80%; margin-top:10px'>S3 with Object Lock (MinIO in<br />the local stack): segments<br />and snapshots, write-once</div>"]
+      style 27 fill:#ffffff,stroke:#444444,color:#444444
+      30["<div style='font-weight: bold'>Clock</div><div style='font-size: 70%; margin-top: 0px'>[Container: chrony]</div><div style='font-size: 80%; margin-top:10px'>chronyd: measures the clock<br />and reports its error; it<br />does not set it</div>"]
+      style 30 fill:#ffffff,stroke:#444444,color:#444444
     end
 
     1["<div style='font-weight: bold'>Retail trader</div><div style='font-size: 70%; margin-top: 0px'>[Person]</div><div style='font-size: 80%; margin-top:10px'>Trades BTC/USDT through the<br />signed REST API with test<br />assets</div>"]
     style 1 fill:#ffffff,stroke:#444444,color:#444444
     14["<div style='font-weight: bold'>Front</div><div style='font-size: 70%; margin-top: 0px'>[Container: Caddy]</div><div style='font-size: 80%; margin-top:10px'>Caddy: the public edge, and<br />the web page's static files;<br />the exchange itself listens<br />on loopback only</div>"]
     style 14 fill:#ffffff,stroke:#444444,color:#444444
-    24["<div style='font-weight: bold'>Journal database</div><div style='font-size: 70%; margin-top: 0px'>[Container: PostgreSQL 17]</div><div style='font-size: 80%; margin-top:10px'>PostgreSQL: the journal with<br />its lease, and the key store</div>"]
-    style 24 fill:#ffffff,stroke:#444444,color:#444444
-    25["<div style='font-weight: bold'>Records bucket</div><div style='font-size: 70%; margin-top: 0px'>[Container: S3, MinIO]</div><div style='font-size: 80%; margin-top:10px'>S3 with Object Lock (MinIO in<br />the local stack): segments<br />and snapshots, write-once</div>"]
-    style 25 fill:#ffffff,stroke:#444444,color:#444444
-    28["<div style='font-weight: bold'>Clock</div><div style='font-size: 70%; margin-top: 0px'>[Container: chrony]</div><div style='font-size: 80%; margin-top:10px'>chronyd: measures the clock<br />and reports its error; it<br />does not set it</div>"]
-    style 28 fill:#ffffff,stroke:#444444,color:#444444
+    26["<div style='font-weight: bold'>Journal database</div><div style='font-size: 70%; margin-top: 0px'>[Container: PostgreSQL 17]</div><div style='font-size: 80%; margin-top:10px'>PostgreSQL: the journal with<br />its lease, and the key store</div>"]
+    style 26 fill:#ffffff,stroke:#444444,color:#444444
+    27["<div style='font-weight: bold'>Records bucket</div><div style='font-size: 70%; margin-top: 0px'>[Container: S3, MinIO]</div><div style='font-size: 80%; margin-top:10px'>S3 with Object Lock (MinIO in<br />the local stack): segments<br />and snapshots, write-once</div>"]
+    style 27 fill:#ffffff,stroke:#444444,color:#444444
+    30["<div style='font-weight: bold'>Clock</div><div style='font-size: 70%; margin-top: 0px'>[Container: chrony]</div><div style='font-size: 80%; margin-top:10px'>chronyd: measures the clock<br />and reports its error; it<br />does not set it</div>"]
+    style 30 fill:#ffffff,stroke:#444444,color:#444444
 
     1-. "<div>1. Sends a signed place</div><div style='font-size: 70%'>[HTTP, a session or signed requests; TLS at the edge is not built]</div>" .->14
     14-. "<div>2. Passes it on</div><div style='font-size: 70%'>[HTTP on loopback]</div>" .->16
     16-. "<div>3. Submits it; it joins the<br />open batch</div><div style='font-size: 70%'>[Rust]</div>" .->17
     17-. "<div>4. Appends its record under<br />the lease</div><div style='font-size: 70%'>[Rust]</div>" .->20
-    20-. "<div>5. Commits the record</div><div style='font-size: 70%'>[SQL]</div>" .->24
-    20-. "<div>6. Archives the segment; only<br />then is the order<br />acknowledged</div><div style='font-size: 70%'>[S3]</div>" .->25
-    16-. "<div>7. Reads the clock's error at<br />the scheduled time</div><div style='font-size: 70%'>[chronyc]</div>" .->28
+    20-. "<div>5. Commits the record</div><div style='font-size: 70%'>[SQL]</div>" .->26
+    20-. "<div>6. Archives the segment; only<br />then is the order<br />acknowledged</div><div style='font-size: 70%'>[S3]</div>" .->27
+    16-. "<div>7. Reads the clock's error at<br />the scheduled time</div><div style='font-size: 70%'>[chronyc]</div>" .->30
     16-. "<div>8. Seals the batch</div><div style='font-size: 70%'>[Rust]</div>" .->17
     17-. "<div>9. Clears it: one price,<br />allocation, tie rotation</div><div style='font-size: 70%'>[Rust]</div>" .->18
     17-. "<div>10. Appends the seal and the<br />outcome, then archives them</div><div style='font-size: 70%'>[Rust]</div>" .->20
@@ -359,34 +402,39 @@ graph LR
   c2["fbx-core"]
   c3["fbx-io"]
   c4["fbx-journal"]
-  c5["fbx-server"]
-  c6["fbx-test-db"]
-  c7["fbx-verifier"]
+  c5["fbx-operator"]
+  c6["fbx-server"]
+  c7["fbx-test-db"]
+  c8["fbx-verifier"]
   c0 --> c1
   c0 --> c2
   c0 --> c3
   c0 --> c4
-  c0 --> c5
+  c0 --> c6
   c0 -.->|tests| c0
   c0 -.->|tests| c3
-  c0 -.->|tests| c6
+  c0 -.->|tests| c5
+  c0 -.->|tests| c7
   c3 --> c1
   c3 --> c2
   c3 --> c4
   c3 -.->|tests| c3
-  c3 -.->|tests| c6
+  c3 -.->|tests| c7
   c4 --> c2
-  c5 --> c1
   c5 --> c2
-  c5 --> c3
   c5 --> c4
-  c5 -.->|tests| c3
-  c5 -.->|tests| c6
-  c7 --> c1
-  c7 --> c4
-  c7 -.->|tests| c2
-  c7 -.->|tests| c3
-  c7 -.->|tests| c6
+  c6 --> c1
+  c6 --> c2
+  c6 --> c3
+  c6 --> c4
+  c6 -.->|tests| c3
+  c6 -.->|tests| c5
+  c6 -.->|tests| c7
+  c8 --> c1
+  c8 --> c4
+  c8 -.->|tests| c2
+  c8 -.->|tests| c3
+  c8 -.->|tests| c7
 ```
 <!-- [[[end]]] -->
 
@@ -412,6 +460,9 @@ graph LR
 | fbx-budget | Timing budget | every timing lives in one table, and a gap model proves each lease-held path's worst gap is under the lease for every allowed lease |
 | fbx-verifier | Bounded pages | segment definitions and version listings are read a bounded page at a time |
 | fbx-verifier | Contiguous advance | the checkpoint moves only through a matching run, and stops at the first gap or mismatch |
+| fbx-operator | Keys stay with their holder | signatures come from the operator's ssh-agent, so the tool never sees a private key |
+| fbx-operator | Pin before sign | a record for another journal, generation or network is refused before anything is signed |
+| fbx-operator | Stop is easier than start | either key alone pauses a rail, resuming needs both |
 | Shard setup | Least privilege | the writer role writes only through the journal's functions, and the exchange's bucket user holds one bucket's policy |
 | Identity | Private admin API | Kratos binds its ports to its alias kratos-admin on an internal network that only it and the exchange (with the front in its namespace) join |
 | fbx-test-db | Clean room | every test drops the database it made, passing or failing, and a check after the run finds none left |
@@ -439,7 +490,8 @@ graph LR
 | Identity | Container | Ory Kratos v26.2.0, in the local stack only until spec 2: sign-up with a verified email, password and TOTP; headless, on private networks | Gives no session until the email is verified; Asks for TOTP once an identity has it; Keeps its ports off every network but the one it shares with the exchange (and the front in its namespace) |
 | Mail sink | Container | Mailpit: holds the local stack's emails, such as verification codes, for the developer and the tests | Holds every email the local stack sends, and sends nothing on |
 | Clock | Container | chronyd: measures the clock and reports its error; it does not set it | Selects a trusted source from its configured NTP servers; Reports its error bound truthfully |
-| CI | Container | Format, lints, tests against real PostgreSQL and MinIO, spec checks, and the Docker smoke and a seeded journal fuzz smoke on each push; the daily dependency audit and journal fuzzing on the DL380 runner, one issue per advisory or crash | Runs every check on every pull request, against real PostgreSQL and MinIO; Fails hard when a tool is missing |
+| Operator tool | Container | The fbx-operator command line on an operator's own device: builds a signed pilot record, shows it in plain words, signs it through ssh-agent and submits it; it holds no server setting and never reads a private key | Refuses a record for another journal, generation or network before anything is signed; Never reads a private key: signatures come from the operator's ssh-agent; Shows every signed field in plain words, and changes nothing on a dry run |
+| CI | Container | On a pull request only the jobs its change class needs (format, lints, tests against real PostgreSQL and MinIO, spec checks, the browser suite, the Docker smoke, the offline deployment suites, a seeded journal fuzz smoke); a quick job on each push to main; everything nightly, including the pilot release upgraded to the candidate on its own volumes; the daily dependency audit and journal fuzzing on the DL380 runner, one issue per advisory or crash | Runs every check a change class can break on its pull request, and every check nightly, against real PostgreSQL and MinIO; Fails hard when a tool is missing |
 <!-- [[[end]]] -->
 
 <!-- [[[cog import repodocs; cog.out(repodocs.raci()) ]]] -->
@@ -463,6 +515,7 @@ R does the work, A answers for it (one per activity), C is asked first, I is tol
 | Check a pull request | CI | Builder |  | Reviewer |
 | Merge to main, on green CI and a READY review | Builder | Owner | Reviewer | Operator |
 | Sign up and sign in with a verified email, password and TOTP (local stack) | Identity, Mail sink | Builder |  | Owner |
+| Sign and submit an operator record (plan 1zq) | Operator, Operator tool | Owner | Exchange server | Auditor |
 <!-- [[[end]]] -->
 
 ## Verify
@@ -473,10 +526,16 @@ each test binary and how many tests passed.
 
 | What | Command | Expected |
 | --- | --- | --- |
+| Every migration is additive for one release, so the previous release starts on the newer schema (plan 1zn) | `python3 -I check/migrations_additive.py && python3 -I check/migrations_additive_selftest.py` | two lines starting `PASS` |
+| A release starts on a key store and a journal the next release migrated, and refuses a changed or missing older migration before the lease (plan 1zn), with the test PostgreSQL and MinIO | `env=$(check/test_env.sh) && eval "$env"`, then `cargo test -p fbx-io --locked --test db -- install_ && cargo test -p fbx-api --features test-util --locked --test binary -- key_store` | exit 0 |
 | Format, lints and docs | `cargo fmt --all --check && cargo clippy --workspace --all-targets --locked -- -D warnings && cargo doc --workspace --no-deps --locked` | exit 0 |
 | Every Rust test, with the test PostgreSQL and MinIO | `env=$(check/test_env.sh) && eval "$env"`, then `cargo test --workspace --locked > test.log 2>&1 && python3 check/test_inventory.py test.log` | `PASS`: no test failed, ignored or filtered out, and every binary reported |
 | The recovery test fixture `fbx-recover-at` (spec 1y), with the test PostgreSQL and MinIO | `env=$(check/test_env.sh) && eval "$env"`, then `cargo test -p fbx-api --features test-util --locked --test recover_at && cargo test -p fbx-api --features test-util --locked --lib recover_at` | exit 0 |
 | A bounded start and the background archive walk (plan 1j slice 1), with the test PostgreSQL and MinIO | `env=$(check/test_env.sh) && eval "$env"`, then `cargo test -p fbx-io --locked --test bounded_start -- --nocapture && cargo test -p fbx-api --features test-util --locked --test binary the_binary_serves_within_the_start_bound_over_an_old_journal` | exit 0; each `PROBE` line shows `bucket_gets=2` and the same `statements` at 10, 1,000 and 5,000 segments; the binary's start over 5,000 segments makes at most 2 segment reads. On `main`'s start it goes red by that read count (5,001 reads), not by the time bound |
+| No start or takeover transaction reads or writes an unbounded part of the journal (plan 1zm, #291, #303): the generations before a snapshot, a new-generation check, a generation's first record and the snapshot restore read only the records that start a generation and the newest snapshot record; the tail is read in pages of `RECORDS_PAGE` rows (recent snapshot, snapshot far behind, no snapshot); a long outage's missed seals are journaled `SKIPS_PER_TRANSACTION` at a time; with the test PostgreSQL and MinIO | `env=$(check/test_env.sh) && eval "$env"`, then `cargo test -p fbx-io --locked --test db -- bounded_read && cargo test -p fbx-server --locked --test writer -- bounded_` | exit 0; rows are counted by Postgres (read counters, rows per writing transaction by `xmin`) and at the protocol (rows each transaction returns), not timed; on `main` each test is red by its row count |
+| A mainnet order is checked for enrolment and closing before the engine (plan 1zn part 2): an account not enrolled gets no order record, even for an order it cannot pay for or outside the collar; a closing rail answers `rail_closing` to a valid order, an unpaid one and one outside the collar, writing nothing; an enrolled account's rejections are still journaled | `cargo test -p fbx-server --locked --lib -- book::place_tests` | exit 0; on `main` both tests are red with the engine's rejection journaled |
+| The page in real-money mode (plan 1zp, G17): `/v1/markets` names the mode, the faucet and each rail's state, minimum and finality, nothing about an account; `/v1/rails` says what the account and the exchange can still withdraw that UTC day; a withdrawal off the owner list is answered `owner_wallet`; on a mainnet-mode stack (a mainnet journal from the oracle's generator, the verifier's checkpoint posted) the page says REAL MONEY, shows no faucet and no test-money, testnet or faucet word on any view, names each rail in words, shows the address with 6 confirmations, the day's remainder and the fee, an unknown sender as received and not credited, refuses testnet, legacy and mistyped addresses, asks for a new address's last 4 characters, sends to a known owner address, and shows a paused rail; certification shows no real-money word | `env=$(check/test_env.sh) && eval "$env"`, then `cargo test -p fbx-api --locked --test http -- markets_on_a markets_name_a rails_tell a_mainnet_withdrawal_to_an_address_off`; `python3 -I check/page_e2e.py mainnet-check` | exit 0; the browser run prints `PASS` for each check and saves the screenshots to `FBX_MAINNET_SHOTS` |
+| A mainnet seat can cancel and cancel-all (plan 1zn, #292): on the mainnet fixture a cancel releases the whole reserve and fee reserve, cancel-all cancels open-batch orders at once and queues sealed ones, both are taken while a rail is paused or closing, an account not enrolled is refused `not_enrolled`, the faucet and a modify stay refused `mainnet_unavailable`; one writer journey funds a second seat from an owner wallet, fills, cancels, cancels behind a seal, restarts twice with equal orders, balances and reserves, closes every rail and ends with no order or reserve, a withdrawable balance, and each asset's holdings in the journal moved only by the journey's credit; with the test PostgreSQL and MinIO | `env=$(check/test_env.sh) && eval "$env"`, then `cargo test -p fbx-server --locked --lib -- book::tests::a_mainnet && cargo test -p fbx-server --locked --test writer -- mainnet && cargo test -p fbx-api --locked --test http -- a_mainnet && cargo test -p fbx-api --locked --test service -- the_service_passes_a_refusals_reason` | exit 0; on `main` each new test is red with `Mainnet` |
 | Standby and takeover (plan 1zg slice 2): a second process answers 503 `standby` on every listener and `/v1/live` 200, takes the lease once it is free, survives dead connections, re-runs its checks after the take, and an old writer's held transaction never commits; `C4m` prints the take to an accepted order over plan 1j's old journal, with the test PostgreSQL and MinIO | `env=$(check/test_env.sh) && eval "$env"`, then `cargo test -p fbx-api --features test-util --locked --test binary -- --nocapture a_successor_waits a_standby_ an_old_writer_is_fenced a_takeover_` | exit 0; one `C4m:` line, under `TAKEOVER_BOUND` |
 | The verifier's passes and hourly audit, with the test PostgreSQL and MinIO | `env=$(check/test_env.sh) && eval "$env"`, then `cargo test -p fbx-verifier --locked` | exit 0 |
 | Every test drops its database | `check/test_db_leftovers.sh <postgres container>` | `PASS` |
@@ -491,13 +550,17 @@ each test binary and how many tests passed.
 | Caddy's typed answers for an exchange that is down (plan 1zg slice 1, C7): JSON 502 `upstream_lost` with the budget's `Retry-After`, a failed dial retried, a lost order or cancel never resent; the 503 protocol itself (C5, C5b, C6, C6b) is in the Rust tests | `python3 -I check/caddy_errors.py` (Docker, for the pinned Caddy image) | last line `PASS: Caddy's answers for an exchange that is down (plan 1zg slice 1, C7)` |
 | Timings come from the budget | `python3 check/timing_literals.py && check/timing_literals_selftest.sh` | two `PASS` lines |
 | Clippy refuses a sleep with no `#[expect]` and a bad `#[expect]` | `check/sleep_lint_selftest.sh` | `PASS` |
+| The checks behave like the page as a client: they ask again on `opening`, `resuming`, `records_unavailable` and 429, waiting each answer's `Retry-After`, up to fbx-budget's `RETRY_AFTER_HELD` over `RETRY_AFTER` tries, take any other answer at once, and judge a password change's old order posts one by one (each answered 401 or never completed) | `python3 -I check/page_e2e/clients_selftest.py` | `PASS` |
 | The test inventory itself | `python3 check/test_inventory_selftest.py` | `PASS` |
-| CI jobs run on the fleet with time limits and scheduled suites on the DL380s, each job in its slot with no fixed port, `/dev/shm` path or tool home named in a step, actions pinned; one gate, `ci-gate`, waits for every job and lets only `deploy-offline` be skipped, by the path decision | `python3 check/ci_jobs.py && python3 check/ci_jobs_selftest.py` | two `PASS` lines |
-| A pull request skips the offline deployment checks only when it changes no path in `check/ci_deploy_paths.txt`, judged from the merge base; any other event, an empty diff or unrelated histories run them, and a missing commit fails the job (plan 1zh part 2) | `check/ci_changes_selftest.sh` | one `PASS` line |
+| CI jobs run on the fleet with time limits and scheduled suites on the DL380s, `changes`, `docs` and `ci-gate` on the light lane `fbx-light` with no heavy step, the offline suites, self-tests and scheduled suites on the aux lane `fbx-aux`, each gated job with a cargo cap (6 heavy, 2 aux), each job in its slot with no fixed port, `/dev/shm` path or tool home named in a step, actions pinned; `changes` and `docs` run on every event, every other job is skipped only by the class decision, and one gate, `ci-gate`, waits for every job and allows only those skips; the class table runs every job in its FULL class and keeps the workflow, the CI scripts, Cargo files, migrations, matching, journal and custody code in FULL (plan 1zh part 3) | `python3 check/ci_jobs.py && python3 check/ci_jobs_selftest.py` | two `PASS` lines |
+| A change runs only the jobs its class needs (plan 1zh part 3): `check/ci_classes.toml` maps each tracked path by its longest listed prefix to one class, an unknown path to FULL, a pull request takes the union of its paths' classes from the merge base, a push to `main` runs `quick`, a scheduled or manual run runs FULL, and a missing commit or a bad table fails the job | `check/ci_changes_selftest.sh` | one `PASS` line |
+| A rollout's CI evidence (plan 1zh part 3): yes only for a commit on `main` whose latest FULL run, on it or an ancestor, is green in every FULL job, with only docs and page paths changed since; `pilot-rollout.sh` W1 and W8 refuse a commit without it, or when GitHub cannot answer, unless `FBX_ROLLOUT_WITHOUT_EVIDENCE` names a reason, which the record keeps (also `check/pilot_rollout_selftest.py` E.1, run by `check/pilot_deploy.sh`) | `python3 -I check/ci_release_evidence_selftest.py`; live: `check/ci_release_evidence.sh <sha>` | `PASS`; live, a `yes:` or `no:` line with its reasons |
+| One command for a pilot upgrade (plan 1zv): `pilot-rollout.sh <id> all <commit> <input>` runs journaled, resumable steps pinned to one commit and input (preconditions, before-record, a backup that continues the previous one, W1 with one retry for two named BuildKit errors, pre-pull, snapshot-gap wait, warm loop and a bounded watcher, a freshness check before W8, W8 with the outage measured, after-record, route and shape, smoke, feedback count and snapshot follow-up checks, the record file and a draft `pilot-release` PR); each stop condition is its own exit code; `probe` runs every read-only host script and changes nothing; proved against a fake host, and the host scripts against a fake Docker and Postgres, with a planted break each | `python3 -I check/pilot_rollout_selftest.py` (runs in `check/pilot_deploy.sh`) | only `PASS` lines, no `FAIL` |
+| The upgrade rehearsal (plan 1zv): the release the pilot runs (`deploy/aws/pilot-release`) is built from git beside the candidate, started with four users, resting and crossing orders and API keys, stopped with its volumes kept, and the candidate started on them; migrations keep every earlier version, no table or column is removed, the chain, lease, accounts, sessions, open orders and balances carry over, sign-up stays closed and only 8080 and 8081 listen; six planted breaks (a destructive migration, a lost session, a lost open order, a changed balance, sign-up left open, a public listener) each turn their checks red; a FULL-class job only, never on a pull request, and `ci_release_evidence.sh` needs it green | `python3 -I check/upgrade_rehearsal_selftest.py`; live: `python3 -I check/upgrade_rehearsal.py --plants` (Docker, idle box) | `PASS`; live, `RESULT PASS` with the 15 checks and 6 plants |
 | The journal fuzz targets (plan 1zf): they build, replay every committed regression input, and run seeded from a corpus the crate's own encoder writes, with no crash, hang or limit | `python3 -I check/fuzz_journal.py smoke` (Rust `nightly-2026-08-04`, cargo-fuzz 0.13.2) | `PASS` lines, last `PASS: the journal fuzz smoke` |
 | The journal fuzz run and its filing (plan 1zf): signatures from recorded libFuzzer reports, one issue per target and stack signature against a stand-in GitHub, and its workflow's pins and permissions | `python3 -I check/fuzz_journal_selftest.py` | `PASS` |
 | The daily dependency audit (plan 1ze): its scan and issue filing on recorded `cargo audit` and `cargo deny` output against a stand-in GitHub, one issue per advisory, a fetch failure its own issue, and its workflow's pins and permissions | `python3 -I check/daily_audit_selftest.py` | `PASS` |
-| The test environment | `check/test_env_parallel.sh && check/test_db_volume_selftest.sh && check/ci_minio_stop_selftest.sh && python3 check/pg_ready.py` | every line `PASS` |
+| The test environment | `check/test_env_parallel.sh && check/test_db_volume_foreign_selftest.sh && check/ci_minio_stop_selftest.sh && python3 check/pg_ready.py` | every line `PASS` |
 | The test MinIO keeps a new bucket's Object Lock while buckets are listed, and CI builds only the patched MinIO (#179) | `check/minio_lock_race.sh && check/minio_lock_race_selftest.sh && check/ci_minio_build_selftest.sh` | three `PASS` lines |
 | CI's clean-up stops an earlier job's leftovers of its own slot only, also on a host with two runners, and says why Docker refused | `check/ci_leftover_stop_selftest.sh && check/ci_cleanup_selftest.sh` | two `PASS` lines |
 | Each runner's slot (plan 1zh): slot `r1` on `main`'s tool, Cargo and rustup homes and MinIO data, every other slot on its own, refused when unset, unknown or held twice; two cold downloads of one file at once, by `check/ci_download.sh` and `check/pilot_cert_play.py` | `check/ci_slot_selftest.sh && check/ci_tools_download_selftest.sh` | two `PASS` lines |
@@ -508,16 +571,24 @@ each test binary and how many tests passed.
 | A stalled storage call stops the setup by name | `check/storage_setup_selftest.sh` | `PASS` |
 | A stalled database setup call stops the setup by name | `check/databases_setup_selftest.sh` | `PASS` |
 | Sign-in flows against Kratos | `python3 -I check/kratos_flows.py` | every line `PASS` |
+| An agent or a developer can use the public API without reading the source (agent docs): `/openapi.json` (OpenAPI 3.1) describes every route the public router serves, each with the scope and security its handler takes and the body fields and query parameters its parser reads (names and which are required; the response lists and shapes are compared with the code only for the refusal codes and, on the page stack, for the live answers' required fields), and every refusal code the code can answer with its status and plain meaning, and no other; the `/auth/` proxy is out of scope and the description says so; the stated rate defaults, signing window and history page size are the code's; `/docs/` shows each route and code from that file and every signed example request carries the signature the scheme gives; `/llms.txt` follows llmstxt.org and rules out real money; the sign-in page and the Account view's API keys card link the docs; on the page stack the front serves the three files with the page's headers, every described route is served, and the live answers carry the fields the file requires; screenshots at desktop and phone width go to `FBX_DOCS_SHOTS` | `python3 -I check/openapi_check.py && python3 -I check/openapi_check_selftest.py`; `python3 -I check/page_e2e.py docs-check`, also run by `python3 -I check/page_e2e.py main-check` | `PASS` lines; the selftest plants breaks on both sides (a route, method, code, scope, rate, table row or signature changed in the code or the files) and each turns the check red; `python3 check/openapi_check.py gen` rewrites the docs page's two tables from the description |
 | The web page in a browser | `python3 -I check/page_e2e.py && python3 -I check/page_e2e/waits_selftest.py` | every line `PASS` |
+| Open registration and its limits (class B, 2026-12-04): with `FBX_OPEN_REGISTRATION=true` any address registers, verifies by emailed code and enrols; an invite list and open registration are two modes; per network and per hour sign-ups, per address and per network emailed codes, and the day's ceilings for sign-ups and codes refuse the excess in plain words, never count a sign-up Kratos refused, and a refusal gives back the places it took; a profile email change counts as a code; the day's counts survive in the identity database, never pass their ceiling under two takes at once and start again on the next UTC day; the faucet has a day's ceiling for the exchange and a refused claim keeps no place, with the test PostgreSQL and MinIO | `env=$(check/test_env.sh) && eval "$env"`, then `cargo test -p fbx-api --features test-util --locked --test auth --test support && cargo test -p fbx-api --features test-util --locked --test http -- the_faucet_pays_no_more && cargo test -p fbx-api --features test-util --locked --test binary -- open_registration` | exit 0; on `main` each new test is red because the code is missing |
+| Feedback (class B): `POST /v1/feedback` stores up to 2,000 characters with its time, the signed-in identity if any, the page view and the browser's name; refuses nothing to say, too long, markup and control characters in plain words; is limited per identity, per network and per day; and `fbx-exchange feedback [--all]` lists new feedback once, with the test PostgreSQL and MinIO | `env=$(check/test_env.sh) && eval "$env"`, then `cargo test -p fbx-api --features test-util --locked --test http -- feedback && cargo test -p fbx-api --features test-util --locked --test binary -- the_feedback_command` | exit 0 |
+| Feedback retention (class B): feedback older than 90 days is deleted, read or not, oldest first, at most 500 rows a statement, by a task in the exchange that runs at start and every hour on a connection of its own, so a run waiting on a lock never delays a key lookup; a failed run logs its SQLSTATE and the next hour runs again (plan 1zw) | `env=$(check/test_env.sh) && eval "$env"`, then `cargo test -p fbx-api --features test-util --locked --test support && cargo test -p fbx-api --features test-util --locked --test binary -- feedback_expiry` | exit 0; on the PR's base each new test is red |
+| The open sign-up page in a browser (class B): the test-money line and the terms page, an unlisted address signing up and enrolling, feedback sent signed in and signed out and read by the operator command once, and a network over its sign-up limit told so in plain words; screenshots at desktop and phone width | `python3 -I check/page_e2e.py open-check` | every line `PASS`; screenshots in `FBX_OPEN_SHOTS` |
+| A signed-in person changes their password on the page (plan 1zi): different entries send nothing, Kratos's password rules show as text, a new attempt clears the last alert, a 429 says wait, a lost answer says the change may have gone through, a change that cannot reopen Trading says both facts, the change replaces the old password, signs out the account's other sessions and keeps this one and the API keys, and a session older than `privileged_session_max_age` is signed out with words to sign in again | `python3 -I check/page_e2e.py password-check`, also run by `python3 -I check/page_e2e.py` | every line `PASS` |
 | The page's colours as the browser renders them (plan 1zk): in light and dark, every visible text, field, button, alert, refusal, price panel line, stale line, warning, Send anyway, restarting line, and in the outage stack the pending-order line, the restarting screen, the Retry-with-wait message and the account-changed message reads at least 4.5:1 (large text 3:1) over its effective background, and field and button borders and focus outlines at least 3:1; disabled controls are listed as exempt. The proof is V4, V4b and V4c in the page check; `page_contrast.py` is a fast lint of the tokens and their literals, with planted breaks | `python3 -I check/page_e2e.py`; `python3 -I check/page_contrast.py && python3 -I check/page_contrast_selftest.py` | `PASS: V4 page_text_meets_wcag_aa_as_rendered` and `PASS: V4b withdrawal_confirmation_meets_wcag_aa_as_rendered` and `PASS: V4c outage_states_meet_wcag_aa_as_rendered`; every lint line `PASS` |
 | The FbatchEx logo files (plan 1zk): outlines only, no text, style, script or outside reference, named FbatchEx, each fill its token and at least 3:1 on its background, with planted breaks | `python3 -I check/page_logo.py && python3 -I check/page_logo_selftest.py` | every line `PASS` |
+| The one-screen trading page (plan 1zk layout, first slice): Trade, Orders on a phone, History, Funds and Account views one click apart, with Back working; at 1280x800 the reference price, both available balances, the whole ticket and the first open order show with no scroll, at 820x1180 too, and the ticket with Buy BTC at 390x844; a buy of 0.001 BTC takes Use reference, the size and Buy BTC with no scroll; an order whose answer was lost resolves once while another view is shown; Cancel all asks first with its count; 25/50/75/Max follow the integer formula; the fee rule and the amount before fees; Live, Prices not current, No reference price and Unavailable from the reads; focus clears both bars on a phone; no sideways scroll at 320 px; also run by `check/page_e2e.py` | `python3 -I check/page_e2e.py layout-check` | every line `PASS` |
 | The page's files after an upgrade of the front (plan 1zl): after a swap from a release before this fix, an ordinary reload shows the new HTML with the new stylesheet and script; after a swap between two releases with it, a reload and a new tab both do; `index.html` names each file as `?v=<its sha256>` and every file of the site is `Cache-Control: no-cache`; the build fails on any reference it does not fingerprint and on a site file name outside `[A-Za-z0-9._/-]`; also run by `check/page_e2e.py` | `python3 -I check/page_e2e.py cache-check`; `python3 -I check/front_fingerprint_selftest.py` | every line `PASS` |
 | The web page through an outage (plan 1zg slice 3, C8-C10h): it keeps the session, also on the second-factor screen, keeps an order whose answer was lost pending on its `client_id` through a step-up and an `off_chain` answer, never sends it as another account, never resends a cancel, honours `Retry-After`, and resends pending orders when `/v1/status` turns `serving`, except inside a 429's wait, which Retry keeps too; also run by `check/page_e2e.py` | `python3 -I check/page_e2e.py outage-check 1` | every line `PASS` |
 | The order form's reference price, accepted prices, available balance and warnings (plan 1zj): `/v1/markets` serves only the public reference, its time and the band's edges, which are the engine's own, never cached; the page shows them for the chosen side, warns before an order outside a market limit, the band or the balance, sends it on "Send anyway", and shows the server's answer | `env=$(check/test_env.sh) && eval "$env"`, then `cargo test -p fbx-api --locked --test http -- markets_ the_prices_markets every_markets_answer && cargo test -p fbx-api --locked --test reference`; `python3 -I check/page_e2e.py order-check` (the full page check in CI runs it too) | exit 0; every line `PASS`, P1-P14 among them |
 | Request signing and host keys | `python3 -I check/fbx_request_selftest.py && check/host_key_selftest.sh` | two `PASS` lines |
 | The key page on the try host | `python3 -I check/try_page_selftest.py && python3 -I check/try_page_sync_selftest.py && python3 -I check/try_page.py` | every line `PASS` |
 | The pilot's network and custody node, offline, with a real Bitcoin Core | `check/pilot_node.sh` | every line `PASS` |
-| The pilot's certification custody instance, offline: its Terraform on mock providers and the plan check on a recorded plan (T.1-T.6); its play's session guard and its testnet4 node play on a throwaway Ubuntu 24.04 host with a real Bitcoin Core, and its pinned AWS CLI (N.1-N.7); and the K and C rows below | `env=$(check/test_env.sh) && eval "$env"`, then `check/pilot_cert.sh` | every line `PASS` |
+| The pilot's certification custody instance, offline: its Terraform on mock providers and the plan check on a recorded plan (T.1-T.6); its play's session guard and its testnet4 node play on a throwaway Ubuntu 24.04 host with a real Bitcoin Core, and its pinned AWS CLI (N.1-N.9); and the K and C rows below | `env=$(check/test_env.sh) && eval "$env"`, then `check/pilot_cert.sh` | every line `PASS` |
+| The certification play's package step needs no live `snapshot.ubuntu.com` (issue #362): `check/pilot_cert_apt.py` stages its `.deb`, pinned by SHA-256, package and version in `check/pilot_cert_apt_pins.json`, through `check/ci_download.sh` into the slot's tool home as a local repo; a warm cache asks a 503 upstream nothing (A.1), a cold cache with a 503 fails naming the package and status after the bounded retries (A.2), an altered cached `.deb`, other bytes, or another version or package are refused (A.3-A.6), the index is replaced whole (A.7), no tool home is refused (A.8); its apt tasks retry five times, ten seconds apart, a list update trying once per attempt (R.1); the play installs the pinned version with the snapshot blocked (N.9); a play that failed before its disk task reports the failed task (M.1) | `python3 -I check/pilot_cert_apt_selftest.py && python3 -I check/pilot_cert_play_message_selftest.py && python3 -I check/pilot_cert_apt_retries_selftest.py`, also run by `check/pilot_cert.sh` | every line `PASS` |
 | The custody overlay on the pilot exchange host: plan 1x's six files plus `compose.pilot-custody.yaml` keep every 1x setting, add both internal listeners and nothing else (the launch terms live in `compose.pilot-terms.yaml` alone, L.3), publish 9443 on the private address and 9444 on loopback alone, and the unit's drop-in merges the seven in order, ending with `$FBX_TERMS_COMPOSE`, and is written or removed before the secrets and the terms reach the host (L.3, K.2, K.3) | `python3 -I check/pilot_custody_compose.py`, also run by `check/pilot_cert.sh` | every line `PASS` |
 | The custody and operator listeners' mutual TLS with the real exchange binary and `deploy/pilot-cert/cert-ca.sh`'s CAs and leaves, and the gate that refuses certification artifacts in mainnet settings, a wallet or a journal (C.1-C.4, C.6-C.8) | `env=$(check/test_env.sh) && eval "$env"`, then `python3 -I check/pilot_custody_tls.py`, also run by `check/pilot_cert.sh` | every line `PASS` |
 | The certification-artifact gate on its own, with keys it makes: PEM and DER certificates and keys under any setting, by absolute or relative path, a `_CA`, `_CERT` or `_KEY` file with no key failing closed, and an empty or partial inventory refused | `python3 -I check/cert_artifacts_absent_selftest.py`, also run by `check/pilot_cert.sh` | every line `PASS` |

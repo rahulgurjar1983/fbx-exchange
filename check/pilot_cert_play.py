@@ -15,6 +15,8 @@ ROOT = Path(__file__).resolve().parent.parent
 PILOT = ROOT / "deploy" / "pilot"
 PLAY = "/repo/deploy/pilot-cert/ansible/node.yml"
 CACHE = Path(os.environ.get("FBX_CI_TOOLS", Path.home() / ".cache" / "fbx-ci")) / "downloads"
+APT_PINS = ROOT / "check" / "pilot_cert_apt_pins.json"
+APT_TOOL = ROOT / "check" / "pilot_cert_apt.py"
 INSTANCE = "i-0123456789abcdef0"
 OTHER_INSTANCE = "i-0fedcba9876543210"
 MAINNET_INSTANCE = "i-011bee10bcf21df2a"
@@ -56,6 +58,7 @@ USER = "bitcoin-testnet4"
 LABEL = "fbx-cert-data"
 DISK_NODES = re.compile(r"^(sd|hd|vd|xvd|nvme|mmcblk|md|dm-|nbd|zram|sr)")
 BOUND_S = 120
+TEST_HOST_CPU_SHARES = 205
 AWS_CLI = "/usr/local/lib/fbx/aws-cli"
 OTHER_ZIP = "/var/lib/fbx-test/awscli-exe-linux-x86_64-other.zip"
 RESOLVED_DIR = "/etc/systemd/resolved.conf.d"
@@ -102,6 +105,21 @@ def fetch(url, name):
     return out
 
 
+def stage_packages():
+    r = subprocess.run([sys.executable, "-I", str(APT_TOOL), "stage", "--pins", str(APT_PINS)], capture_output=True, text=True, check=False)
+    if r.returncode != 0:
+        sys.exit(r.stderr.strip() or f"FAIL: {APT_TOOL.name} exited {r.returncode}")
+    return r.stdout.strip()
+
+
+def failure_summary(out):
+    failed = re.search(r"^fatal: \[[^]]*\]: FAILED! => .*$", out, re.M)
+    if not failed:
+        return ""
+    tasks = re.findall(r"^TASK \[[^]]*\]", out[:failed.start()], re.M)
+    return f"{tasks[-1] if tasks else 'before any task'} failed: {failed.group(0)[:600]}"
+
+
 def volume(n):
     return f"vol-{n:017x}"
 
@@ -114,7 +132,7 @@ class Host:
     def __init__(self, run, image, extra=()):
         self.name = f"{run}-node"
         self.loops = []
-        docker("run", "-d", "--name", self.name, "--privileged", "--cgroupns=private", "--tmpfs", "/run", "--tmpfs", "/run/lock",
+        docker("run", "-d", "--name", self.name, "--cpu-shares", str(TEST_HOST_CPU_SHARES), "--privileged", "--cgroupns=private", "--tmpfs", "/run", "--tmpfs", "/run/lock",
                "-v", f"{ROOT}:/repo:ro", *extra, image)
         up = self.sh(f"for i in $(seq 1 {BOUND_S}); do s=$(systemctl is-system-running 2>/dev/null || true); "
                      "case $s in running|degraded) echo $s; exit 0 ;; esac; sleep 1; done; systemctl list-jobs; exit 1", check=False, timeout=BOUND_S + 30)
@@ -164,6 +182,11 @@ class Host:
                      check=False, timeout=BOUND_S + 30)
         if up.returncode != 0:
             fail("the test's instance metadata answer did not start")
+        self.sh("echo '127.0.0.1 snapshot.ubuntu.com' >> /etc/hosts")
+        repo = stage_packages()
+        self.sh("install -d -m 0755 /var/lib/fbx-test/apt-repo && rm -f /etc/apt/sources.list.d/ubuntu.sources")
+        docker("cp", "-L", f"{repo}/.", f"{self.name}:/var/lib/fbx-test/apt-repo")
+        self.sh("printf 'deb [trusted=yes] file:/var/lib/fbx-test/apt-repo ./\\n' > /etc/apt/sources.list.d/fbx-test.list")
         self.sh("printf '[cert_custody]\\nlocalhost ansible_connection=local ansible_python_interpreter=/usr/bin/python3\\n' > /etc/fbx-test/inventory")
         self.sh(f"install -d -m 0755 {RESOLVED_DIR} && cat > {RESOLVED_DIR}/00-image.conf && systemctl restart systemd-resolved", stdin=IMAGE_RESOLVED)
 
@@ -229,7 +252,7 @@ def refused_before_mkfs(host, label, volume_id, links, said, fs_label=None, atta
     if rc == 0:
         problems.append(f"{label}: the play exited 0")
     if said not in out:
-        problems.append(f"{label}: the play did not say {said!r}: {out[-700:]}")
+        problems.append(f"{label}: the play did not say {said!r}: {failure_summary(out) or out[-700:]}")
     if "TASK [A blank data volume gets ext4" in out or re.search(r"formatted /dev/", out):
         problems.append(f"{label}: the play reached mkfs")
     for loop, print_ in before.items():
@@ -274,6 +297,20 @@ def volume_cases(host):
             problems.append("the right case: the decoy /dev/sdf, a blank disk no link names, changed")
     check("N.3", "the_play_formats_only_the_volume_named_by_id", problems)
     return rc == 0, out
+
+
+def packages_without_upstream(host, ok):
+    problems = []
+    if not ok:
+        problems.append("the right volume case failed, so no package step ran")
+    else:
+        if host.sh("getent hosts snapshot.ubuntu.com", check=False).stdout.split()[:1] != ["127.0.0.1"]:
+            problems.append("snapshot.ubuntu.com is reachable from the test host, so the package step was not tested without it")
+        for pin in json.loads(APT_PINS.read_text())["packages"]:
+            got = host.sh(f"dpkg-query -W -f '${{Version}}' {pin['name']}", check=False)
+            if got.returncode != 0 or got.stdout.strip() != pin["version"]:
+                problems.append(f"the play installed {pin['name']} {got.stdout.strip() or 'not at all'}, not the pinned {pin['version']}")
+    check("N.9", "the_package_step_needs_no_live_upstream", problems)
 
 
 def metadata_refusal(host):
@@ -505,6 +542,7 @@ def main():
         host.seed()
         metadata_refusal(host)
         ok, _ = volume_cases(host)
+        packages_without_upstream(host, ok)
         if ok:
             node_listens(host)
             cookie_only(host)
@@ -530,7 +568,7 @@ def main():
             print(f"FAIL {number} {name}: {'; '.join(problems)}")
         else:
             print(f"PASS {number} {name}")
-    want = {"N.1", "N.2", "N.3", "N.5", "N.6", "N.7", "N.8"}
+    want = {"N.1", "N.2", "N.3", "N.5", "N.6", "N.7", "N.8", "N.9"}
     if failed or {number for number, _, _ in results} != want or len({name for _, name, _ in results}) != len(results):
         sys.exit(1)
 

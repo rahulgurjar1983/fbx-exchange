@@ -1,0 +1,7 @@
+{
+  "from": "275c7b842998ffd7a45e5b7e0e9a3a390252c140",
+  "expected_changed_tasks": ["The stack's settings", "Restart the stack"],
+  "expected_migrations": {"journal": [], "identity": []},
+  "expected_new_settings": [],
+  "expected_changed_files": []
+}

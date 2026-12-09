@@ -17,6 +17,11 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent / "page_e2e"))
+import clients
+
+BUDGET = Path(__file__).resolve().parent.parent / "crates" / "fbx-budget" / "src" / "lib.rs"
+
 ROOT = Path(__file__).resolve().parent.parent
 KRATOS = "oryd/kratos@sha256:2a13bb8d362c7a7ae33bd7c0f5168aee46921f15c916a06346db91c06dc76643"
 MAILPIT = "axllent/mailpit@sha256:0790692be935ea4420d085694f7985b1f692ca6a8771ab0e0bd8ba75ac180498"
@@ -58,6 +63,14 @@ class Client:
         except json.JSONDecodeError:
             answer = raw.decode(errors="replace")
         return r.status, answer
+
+    def ready(self, method, path, body=None, extra=None, tries=None, wait=None):
+        if tries is None or wait is None:
+            text = BUDGET.read_text()
+            tries = clients.tries(text) if tries is None else tries
+            wait = clients.budget_seconds(text, "RETRY_AFTER") if wait is None else wait
+        status, answer, _ = clients.until_answered(lambda: (*self.call(method, path, body, extra), self.headers), tries, wait)
+        return status, answer
 
     def session_cookie(self):
         return [c for c in self.jar if c.name == "ory_kratos_session"]
@@ -413,21 +426,21 @@ def flows(kratos, admin, mailpit, restart, invites):
     passed("the step-up's own AAL2 login flow, completed with the TOTP code, makes the session AAL2")
 
     v1 = Client(kratos.rsplit("/auth", 1)[0], c.jar)
-    status, answer = v1.call("GET", "/v1/session")
+    status, answer = v1.ready("GET", "/v1/session")
     if status != 200 or not re.fullmatch(r"[0-9a-f]{32}", str(answer.get("account"))) \
             or not re.fullmatch(r"[0-9a-f]{64}", str(answer.get("csrf"))) or v1.headers.get("cache-control") != "no-store":
         fail(f"through the front, the AAL2 session's GET /v1/session must give its account and CSRF token, no-store: {status} {answer} {v1.headers}")
     account, token = answer["account"], answer["csrf"]
-    status, answer = v1.call("POST", "/v1/faucet", extra={"Origin": "http://127.0.0.1:8080"})
+    status, answer = v1.ready("POST", "/v1/faucet", extra={"Origin": "http://127.0.0.1:8080"})
     if status != 403 or answer.get("code") != "csrf":
         fail(f"a session write without its CSRF token must be 403 csrf: {status} {answer}")
-    status, answer = v1.call("POST", "/v1/faucet", extra={"Origin": "http://127.0.0.1:8080", "X-CSRF-Token": token})
+    status, answer = v1.ready("POST", "/v1/faucet", extra={"Origin": "http://127.0.0.1:8080", "X-CSRF-Token": token})
     if status != 200 or answer.get("reply") != "done":
         fail(f"the faucet claim with the token and the page origin must be done: {status} {answer}")
-    status, answer = v1.call("GET", "/v1/balance")
+    status, answer = v1.ready("GET", "/v1/balance")
     if status != 200 or answer.get("usdt_available") != "10000000000" or answer.get("btc_available") != "10000000":
         fail(f"the new account must hold the faucet's 10,000 USDT and 0.1 BTC: {status} {answer}")
-    status, again = v1.call("GET", "/v1/session")
+    status, again = v1.ready("GET", "/v1/session")
     if status != 200 or again.get("account") != account:
         fail(f"the same session must keep its account: {status} {again}")
     passed("through the front, the AAL2 session's GET /v1/session opens its account and gives its CSRF token (no-store); a write without the token is 403 csrf; with it and the page origin the faucet credits 10,000 USDT and 0.1 BTC")

@@ -20,6 +20,8 @@ use crate::ledgers::{
 use crate::writer::{Markets, RULE_VERSION, Request};
 
 #[cfg(test)]
+mod place_tests;
+#[cfg(test)]
 mod tests;
 
 /// The final answer to a request that waited for an outcome (spec 1 rule 4).
@@ -491,6 +493,27 @@ impl Book {
             PilotEvent::Deposit { .. } | PilotEvent::Prepared { .. } => {
                 return Err(WriterError::refused("pilot transition is not implemented"));
             }
+            PilotEvent::Zr(_) if !self.custody()?.terms().is_pilot_rules() => {
+                return Err(WriterError::refused(
+                    "pilot records require a pilot-rules journal: a pilot-rules kind is refused in a test journal",
+                ));
+            }
+            PilotEvent::Zr(zr) => match zr.kind() {
+                "house_address" => {
+                    let (rail, _, _) = crate::ledgers::zr_address(zr)?;
+                    let asset = rail_asset(&rail)
+                        .ok_or_else(|| WriterError::refused("an unknown asset"))?;
+                    Some(ledger_id(Ledger::House, asset))
+                }
+                "deposit_address" => {
+                    return Err(WriterError::refused(
+                        "a seat address is written with its account by the signed address call",
+                    ));
+                }
+                "sweep_requested" => Some(ledger_id(Ledger::House, Asset::Usdt)),
+                "top_up_requested" => Some(ledger_id(Ledger::House, Asset::Eth)),
+                _ => return Err(WriterError::refused(crate::ledgers::ZR_LATER)),
+            },
         };
         let resolution = match pilot.as_ref() {
             PilotEvent::Kind(PilotKind::AttemptResolved {
@@ -502,17 +525,25 @@ impl Book {
             PilotEvent::Kind(_)
             | PilotEvent::Deposit { .. }
             | PilotEvent::Prepared { .. }
-            | PilotEvent::HouseAddress { .. } => None,
+            | PilotEvent::HouseAddress { .. }
+            | PilotEvent::Zr(_) => None,
         };
         let before = account.map(|account| self.funds([account]));
         let mut next = self
             .ledgers
             .clone()
             .ok_or_else(|| WriterError::refused("pilot record before custody"))?;
-        if !matches!(
-            pilot.as_ref(),
-            PilotEvent::Kind(PilotKind::FundingStop { .. } | PilotKind::AttemptAuthorized { .. })
-        ) {
+        let unsigned = match pilot.as_ref() {
+            PilotEvent::Kind(
+                PilotKind::FundingStop { .. } | PilotKind::AttemptAuthorized { .. },
+            ) => true,
+            PilotEvent::Zr(zr) => matches!(zr.kind(), "sweep_requested" | "top_up_requested"),
+            PilotEvent::Kind(_)
+            | PilotEvent::Deposit { .. }
+            | PilotEvent::Prepared { .. }
+            | PilotEvent::HouseAddress { .. } => false,
+        };
+        if !unsigned {
             let hash = next.pilot_hash()?;
             next.consume_pilot_signature(&event, hash, tx.chain.head().position.generation())?;
         }
@@ -529,14 +560,37 @@ impl Book {
                 .custody()
                 .and_then(|l| l.resolution_settles(id, attempt, occurrence))
                 .map_err(WriterError::after_change)?;
-            if settles.amount != 0
+            let released = self
+                .custody()
+                .and_then(|l| l.resolution_release(id, attempt, occurrence))
+                .map_err(WriterError::after_change)?;
+            if released != 0 {
+                credit_user(
+                    &mut self.engine,
+                    settles.account,
+                    settles.asset,
+                    released,
+                    "a resolution's released hold",
+                )?;
+            }
+            if (settles.amount != 0 || released != 0)
                 && let Some(before) = before
             {
                 self.balances(&before, tx, false)?;
             }
-            self.house_block(tx, settles)?;
+            if settles.amount != 0 || settles.network_fee != 0 {
+                self.house_block(tx, settles)?;
+            }
         }
         Ok(at)
+    }
+
+    /// Whether the custodies hold a house operation, which encoding 4 cannot write until S5
+    /// (plan 1zr section 5).
+    pub(crate) fn holds_house_operation(&self) -> bool {
+        self.ledgers
+            .as_ref()
+            .is_some_and(Ledgers::holds_house_operation)
     }
 
     pub(crate) fn note_record_time(&mut self, time: UtcMicros) {
@@ -575,11 +629,14 @@ impl Book {
             .ok_or_else(|| WriterError::refused("a custody record before record format 2"))
     }
 
-    fn require_pilot_state(&self) -> Result<(), WriterError> {
-        if self.ledgers.as_ref().is_some_and(Ledgers::is_mainnet) {
+    /// Refuses, typed [`Reason::Mainnet`], a request a mainnet journal does not take: the
+    /// faucet, since a mainnet journal pays out no free money, and a modify, whose replacement
+    /// is a new order that a queued modify would place after a rail closes (plan 1zn section 5).
+    fn refuse_on_mainnet(&self) -> Result<(), WriterError> {
+        if self.ledgers.as_ref().is_some_and(Ledgers::is_pilot_rules) {
             return Err(WriterError::refused_as(
                 Reason::Mainnet,
-                "mainnet custody state is not implemented",
+                "a mainnet journal takes no faucet claim and no modify",
             ));
         }
         Ok(())
@@ -600,6 +657,9 @@ impl Book {
         if let Some(first) = self.custody()?.check_address(account, rail, address)? {
             return Ok(first);
         }
+        if self.custody()?.is_pilot_rules() {
+            return Err(WriterError::refused(crate::ledgers::SEAT_SIGNED));
+        }
         let position = tx
             .push(
                 Some(account),
@@ -615,6 +675,48 @@ impl Book {
         Ok(position)
     }
 
+    /// Writes a pilot-rules `deposit_address` (plan 1zr section 4, "Address bindings"): the
+    /// account's address on the rail with its index and both operators' signatures, whose nonce
+    /// joins the signed kinds' nonce set. A refusal changes nothing.
+    pub(crate) fn signed_address(
+        &mut self,
+        tx: &mut Tx,
+        account: AccountId,
+        event: CustodyEvent,
+    ) -> Result<Position, WriterError> {
+        let zr = crate::ledgers::zr_of(&event)
+            .filter(|zr| zr.kind() == "deposit_address")
+            .ok_or_else(|| WriterError::refused("not a pilot-rules deposit address"))?;
+        let (rail, address, index) = crate::ledgers::zr_address(zr)?;
+        if !self.engine.has_account(account) {
+            return Err(WriterError::refused("no such account"));
+        }
+        let mut next = self
+            .ledgers
+            .clone()
+            .ok_or_else(|| WriterError::refused("a custody record before record format 2"))?;
+        if !next.is_pilot_rules() {
+            return Err(WriterError::refused(
+                "pilot records require a pilot-rules journal: a pilot-rules kind is refused in a test journal",
+            ));
+        }
+        if next.check_address(account, &rail, &address)?.is_some() {
+            return Err(WriterError::refused(
+                "a second deposit_address of a bound address",
+            ));
+        }
+        next.check_seat_index(&rail, index)?;
+        let hash = next.pilot_hash()?;
+        next.consume_seat_signature(&event, hash, tx.chain.head().position.generation(), account)
+            .map_err(|e| WriterError::refused(format!("{}: {e}", crate::ledgers::SEAT_SIGNED)))?;
+        let position = tx
+            .push(Some(account), Body::Custody(event))
+            .map_err(WriterError::refused)?;
+        next.bind(account, &rail, &address, position);
+        self.ledgers = Some(next);
+        Ok(position)
+    }
+
     /// Writes `house_address` for the rail's asset, or answers the first record of a repeat.
     pub(crate) fn house_address(
         &mut self,
@@ -622,7 +724,7 @@ impl Book {
         rail: &str,
         address: &str,
     ) -> Result<Position, WriterError> {
-        if self.custody()?.is_mainnet() {
+        if self.custody()?.is_pilot_rules() {
             return Err(WriterError::refused(
                 "mainnet house addresses require operator signatures",
             ));
@@ -1153,8 +1255,9 @@ impl Book {
         if ledger_of(account).is_some() {
             return Err(WriterError::refused("a withdrawal by no user's account"));
         }
-        if self.custody()?.is_mainnet() && !self.custody()?.active_wallet(rail, to, tx.time) {
-            return Err(WriterError::refused(
+        if self.custody()?.is_pilot_rules() && !self.custody()?.active_wallet(rail, to, tx.time) {
+            return Err(WriterError::refused_as(
+                Reason::NotOwnerWallet,
                 "a withdrawal to an inactive owner wallet",
             ));
         }
@@ -1222,11 +1325,12 @@ impl Book {
                 }
                 fbx_journal::PilotEvent::Kind(_)
                 | fbx_journal::PilotEvent::Deposit { .. }
-                | fbx_journal::PilotEvent::HouseAddress { .. } => {
+                | fbx_journal::PilotEvent::HouseAddress { .. }
+                | fbx_journal::PilotEvent::Zr(_) => {
                     return Err(WriterError::refused("not a withdrawal_prepared"));
                 }
             },
-            _ if self.custody()?.is_mainnet() => {
+            _ if self.custody()?.is_pilot_rules() => {
                 return Err(WriterError::refused("mainnet preparation requires a fence"));
             }
             CustodyEvent::DepositAddress { .. }
@@ -1561,7 +1665,9 @@ impl Book {
     /// Writes `withdrawal_failed`: every attempt of the withdrawal is dead, so the hold returns to
     /// the account (paying any debt first) and the fee coin's house pays the network fee of our
     /// attempts among the spenders (record format 2, sections 4 and 5); a repeat answers the live
-    /// failure. A refusal changes nothing.
+    /// failure. In a mainnet journal a proof the writer cannot relate to its own attempts is
+    /// journaled alone and moves nothing: the withdrawal is `ambiguous` (plan 1zo). A refusal
+    /// changes nothing.
     pub(crate) fn fail(
         &mut self,
         tx: &mut Tx,
@@ -1569,7 +1675,7 @@ impl Book {
         proof: &[ProofAttempt],
         network_fee: u128,
     ) -> Result<Position, WriterError> {
-        let (account, occurrence) = match self.custody()?.fail_check(id, proof, network_fee)? {
+        let (account, occurrence) = match self.custody()?.fail_check(id, proof, network_fee)?.0 {
             Outcomes::Repeat(first) => return Ok(first),
             Outcomes::New(account, occurrence) => (account, occurrence),
         };
@@ -1585,10 +1691,13 @@ impl Book {
             )
             .map_err(WriterError::refused)?;
         let before = self.funds([account]);
-        let (settles, hold) = self
+        let Some((settles, hold)) = self
             .ledgers_mut()?
             .failed(id, occurrence, proof, network_fee, position)
-            .map_err(WriterError::after_change)?;
+            .map_err(WriterError::after_change)?
+        else {
+            return Ok(position);
+        };
         credit_user(
             &mut self.engine,
             account,
@@ -1815,8 +1924,14 @@ impl Book {
         request: Request,
         reference: Option<Price>,
     ) -> Result<Answer, WriterError> {
-        if !matches!(&request, Request::OpenAccount(_) | Request::Place(_)) {
-            self.require_pilot_state()?;
+        match &request {
+            Request::Faucet(..) | Request::Modify { .. } => self.refuse_on_mainnet()?,
+            Request::Cancel { account, .. } | Request::CancelAll(account) => {
+                if let Some(ledgers) = self.ledgers.as_ref() {
+                    ledgers.require_enrolled(*account)?;
+                }
+            }
+            Request::OpenAccount(_) | Request::Place(_) => {}
         }
         let seq = Seq::new(tx.next()?);
         match request {
@@ -1899,7 +2014,7 @@ impl Book {
     /// need and touch only their houses; an empty list refuses every claim, typed
     /// [`Reason::FaucetClosed`] (plan 1zb section 16, slice FA).
     fn faucet(&mut self, tx: &mut Tx, account: AccountId, day: u32) -> Result<Answer, WriterError> {
-        if self.ledgers.as_ref().is_some_and(Ledgers::is_mainnet) {
+        if self.ledgers.as_ref().is_some_and(Ledgers::is_pilot_rules) {
             return Err(WriterError::refused("the faucet is unavailable on mainnet"));
         }
         let listed = self.ledgers.as_ref().and_then(Ledgers::faucet_assets);
@@ -1970,14 +2085,8 @@ impl Book {
         if let Some(first) = self.engine.remembered(place.account, place.client_id) {
             return Ok(first.clone());
         }
-        if self.ledgers.as_ref().is_some_and(Ledgers::is_mainnet) {
-            let mut probe = self.engine.clone();
-            if matches!(
-                probe.place(place, seq, reference).reply,
-                Reply::Accepted { .. }
-            ) {
-                self.custody()?.order_accepted_check(place.account)?;
-            }
+        if let Some(ledgers) = self.ledgers.as_ref().filter(|l| l.is_pilot_rules()) {
+            ledgers.order_accepted_check(place.account)?;
         }
         let before = self.funds([place.account]);
         let answer = self.engine.place(place, seq, reference);

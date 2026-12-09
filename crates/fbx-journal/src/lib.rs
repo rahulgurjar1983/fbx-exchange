@@ -21,13 +21,14 @@ pub use chain::Chain;
 pub use commitment::{BOOK_BYTES, Commitment, SEAL_TAG, SealedOrder, SealedState};
 pub use custody::{
     AssetLimits, Custody, FORMAT_2_RAILS, Limits, MAINNET_RAILS, MarketLimits, Opening,
-    OperatorKey, PerAsset, Rail, TETHER_CONTRACT, canonical_address, hard_maximum,
+    OperatorKey, PerAsset, REHEARSAL_RAILS, Rail, TETHER_CONTRACT, canonical_address, hard_maximum,
 };
 pub use custody_kinds::{
     AMOUNT_BOUND, AdjustReason, AttemptKind, Block, BroadcastResult, CustodyBalance, CustodyEvent,
-    Feed, FinalOut, Identity, InputsOrNonce, Ledger, OperatorSignature, Outpoint, PilotBlock,
-    PilotEvent, PilotKind, PilotSignature, ProofAttempt, QuarantineReason, RailHeight, Spender,
-    SuspenseReason, canonical_ip_range, is_ledger, ledger_id, ledger_of,
+    Feed, FinalOut, GAS_FLOOR, INDEX_TOP, Identity, InputsOrNonce, Ledger, OperatorSignature,
+    Outpoint, PilotBlock, PilotEvent, PilotKind, PilotSignature, ProofAttempt, QuarantineReason,
+    RailHeight, Spender, SuspenseReason, ZrEvent, canonical_ip_range, is_ledger, ledger_id,
+    ledger_of,
 };
 pub use error::{CommitError, JournalError};
 pub use hash::{Checkpoint, RecordHash};
@@ -42,6 +43,6 @@ pub use record::{
 pub use segment::{Segment, SegmentKey};
 pub use transaction::{
     BitcoinInput, BitcoinOutput, BitcoinTransaction, EthereumTransaction, bitcoin_script_address,
-    bitcoin_transaction, ethereum_transaction,
+    bitcoin_transaction, ethereum_transaction, ethereum_transaction_on_any_chain,
 };
 pub use walk::{Stop, Walk, walk, walk_from};

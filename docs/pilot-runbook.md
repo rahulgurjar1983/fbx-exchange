@@ -645,6 +645,185 @@ and end in `~/.config/fbx/pilot-rollout-<id>.jsonl`, and its `rollback` reads on
 - `AWS_PROFILE=default` works for the management account 361248982964; W3 and R3 write the one NS
   record there.
 
+**CI evidence, before W1.** W1 and W8 run `check/ci_release_evidence.sh <commit>` first and refuse
+the commit unless the latest FULL CI run on it, or on an ancestor with only docs and page changes
+since, is green in every job (plan 1zh part 3). The script reads GitHub with `gh`, which takes the
+token from `gh auth login` or from `GH_TOKEN` (`set -a; . ~/.config/fbx/env-host-gh.env; set +a`),
+and resolves the repository from this checkout's `origin`. When GitHub cannot be reached, W1 and W8
+refuse. FULL runs every night at 23:17 UTC on `main`; for a newer commit, start one and wait for it:
+
+```
+gh workflow run ci.yml --repo rahulgurjar1983/fbx-exchange --ref main
+gh run list --repo rahulgurjar1983/fbx-exchange --workflow ci.yml --event workflow_dispatch --limit 1
+gh run watch --repo rahulgurjar1983/fbx-exchange <run id> --exit-status
+check/ci_release_evidence.sh "$(git rev-parse HEAD)"
+```
+
+`--ref main` runs `main`'s head, so the commit to deploy is `main`'s head when the run starts. A FULL
+run is about 150 runner-minutes; on 3 slots expect about 55 to 75 minutes when nothing else queues
+(run 47079854501: 2 h 10 min on 2 slots beside other runs). To roll out without evidence anyway,
+set `FBX_ROLLOUT_WITHOUT_EVIDENCE="<why>"` for W1 and W8; the step records `"evidence":"override"`,
+the reason and the script's answer in its `begin` line.
+
+**The upgrade rehearsal is part of that evidence (plan 1zv).** The FULL class holds the job
+`upgrade-rehearsal`: it builds the release the pilot runs, named by the one commit in
+`deploy/aws/pilot-release`, and the commit under test, starts the first on volumes, stops it with
+the volumes kept, starts the second on them, and compares 15 named checks, then plants six breaks
+and needs each red. A pull request never runs it. After a rollout, change `deploy/aws/pilot-release`
+to the commit now live in a pull request of its own (docs class, no other job runs). To run it by
+hand on an idle box: `python3 -I check/upgrade_rehearsal.py --plants` (not between 10:30 and 13:30 AEDT).
+
+**An upgrade rollout is one command (plan 1zv).** From the owner's box, with the config directory
+and `AWS_PROFILE=fbx-pilot`, and a clean checkout detached at the commit:
+
+```
+set -a; . ~/.config/fbx/env-host-gh.env; set +a
+deploy/aws/pilot-rollout.sh <rollout id> probe
+deploy/aws/pilot-rollout.sh <rollout id> all <commit> deploy/aws/rollout/inputs/<rollout id>.json
+```
+
+The input file is reviewed in a pull request before the run. It holds exactly: `from` (the commit in
+`deploy/aws/pilot-release`), `expected_changed_tasks` (the Ansible tasks and handlers W8 may change),
+`expected_migrations` (`journal` and `identity` versions the release adds), `expected_new_settings`
+(names new in `host.env`; they may also appear in the phase file and the exchange's environment),
+`expected_changed_files` (which of `Caddyfile.pilot`, the six compose files, `kratos.yml` and
+`invites` the release may change) and, if needed, `new_routes` (path, status, content type) and
+`"first_backup": true` (only when the host holds no earlier backup). The standing route
+expectations are `deploy/aws/rollout/routes.json`; `/v1/markets`, `/v1/status` and `/v1/live` must
+also have the shape the commit's `deploy/front/site/openapi.json` gives them (every required key,
+no key it does not list).
+
+The journal's first record pins the commit and the input's sha256. A later run under the same id
+with another commit or input stops at once with exit 42 and names both; a new commit takes a new id.
+`all` is the only supported path. W1 and W8 can be run directly without a pin; that is for recovery
+by someone who has read the journal `pilot-rollout-<id>.jsonl`, not for a rollout.
+
+`probe` runs every read-only host script (facts, chain, disk, feedback-count, settings, snapshots,
+sessions, pgstate, record, and the backup's checks without a backup), prints each one's output and
+`PROBE <script> PASS` only when it ran and returned every required fact non-empty
+(`deploy/aws/rollout/required.py`), and changes nothing: no journal step, and on the host only
+`record.sh`'s temporary directory under `/tmp`, removed when it exits. When `pgstate.sh` gives no
+journal head the probe does not run `chain.sh` and counts it failed. Run it
+before the first rollout with these scripts. It checks these host-side assumptions: `python3` and
+`nsenter` on the host; `docker exec fbx-exchange-1 cat /proc/net/tcp` works in the exchange container;
+`refinery_schema_history` exists in the identity database; chain.sh's hash rule, `sha256(line)`,
+holds (`bad_hash=0`); `public.feedback.listed_at` exists; `timeout`, `ionice` and `pg_dump` exist in
+the postgres container; `df -Pk` gives a figure; an earlier backup with journal rows is on the host;
+and `TZ=Australia/Sydney` resolves on this box (`PROBE operator-tz`). `nsenter` is used only by the
+watcher after the restart; the probe sees it only if `facts.sh` reports a `serve_seconds` later.
+
+The command runs, in order, U1 preconditions (idle box, clean checkout at the commit, `origin/main`
+not past it, CI evidence yes, `pilot-release` equal to `from`, `host.env` naming `from`'s images
+and the running exchange, front and net containers on them by image id), U2 before-record, U3 backup,
+C1, W1 (one retry only when the output holds `context deadline exceeded` or `lease does not exist`,
+after the box is checked again; anything else stops), U4 pre-pull of the four digests, U5 wait for
+the snapshot gap to close under 20,000 rows, U6 warm loop and watcher, C2, W8, U7 after-record and
+comparison, U8 public routes, U9 temporary-identity smoke (API level: the browser journey is covered
+by the page jobs on the same commit), U10 feedback count, F1, F2, F3 (15, 40 and 70 minutes after the
+restart: no restart, no failed snapshot, a snapshot from the new process), and U12: Kratos
+identities counted again, the record file `~/.config/fbx/rollout-<id>.txt` and a draft
+`pilot-release` pull request, whose number it prints. It never merges. U12 can run again after a
+push without a pull request: it reuses the branch on `origin` and an open pull request.
+
+U3 needs more than 3 GiB free on the host. The backup starts after the last journal row of the
+newest earlier backup on the host (`/var/backups/fbx-*/journal-rows-from-*.copy`), checks that
+row's hash against the journal, and refuses when there is none (unless the input says
+`first_backup`), when the journal head is not past it, or when the copy's first row is not the next
+one (a gap). All six backup checks must pass. C1 and C2 check the box again just before W1 and W8:
+not 10:30 to 13:30 AEDT, `TZ=Australia/Sydney` resolving, no Timeshift process, io pressure avg60
+under 20, no container running. C2 also stops with exit 43 when the before-record is older than
+`before_age_max_s` or the journal head is more than `backup_rows_behind_max` rows past the backup's
+last row; then run U2 and U3 again by hand and the same `all` command. U5, U6 and C2 run again on
+every resume until W8 has ended; U6 stops any earlier watcher before it arms a new one, and a refused
+U6, C2 or W8, or an `all` run that stops before W8 ends, stops the watcher on the host.
+
+W8 polls `GET /v1/live` from this box through the play and writes the outage (first answer that is
+not 200 to the last 200) to `w8-outage.txt` and the record file; no bound is enforced, because no
+budget names one. U7 also reads the logs after the restart: the exchange says `listening FBX_LISTEN
+127.0.0.1:8080`, the install container says `migrations applied`, and neither holds SQLSTATE 25P04.
+A destructive migration is not checked here: the nightly `upgrade-rehearsal` job
+(`check/upgrade_rehearsal.py`), which the CI evidence needs, refuses one on the same commit.
+
+It stops at the first failure and says where; the journal `pilot-rollout-<id>.jsonl` holds each
+step's begin and end. Run the same command again to resume: finished steps are skipped. F1 to F3
+exit 75 until they are due; run it again then. Stop conditions of U7 are exit codes: 21 restart count
+not 0, 22 time to serve over `START_BOUND`, not measured, measured for another process than the
+one running, or the watcher unfinished, 23 chain gap, bad hash or
+bad prev, head not the row count, generation or archive walk changed, 24 an identity or key store
+account of the before-record gone, 25 an active Kratos session of the before-record gone before it
+expires, 26 open orders changed, 27 an uninvited
+registration not refused (403), 28 listening sockets other than exactly `127.0.0.1:8080` (exchange)
+and `*:8000`, `*:8443` (Caddy), a `*_LISTEN` setting or open registration on, 29 `host.env` or a
+running container not on W1's digests or the lease not plus 1, 30 migrations not exactly the input's,
+31 a setting name, a `SET` count, a file hash or a systemd drop-in changed that the input does not
+expect, 32 the play recap failed or changed other tasks than the input's, 33 the logs after the
+restart (above). A fact a family compares that is missing or empty, before or after, fails that
+family with its code. A host script that exits non-zero or does not end with `DONE` stops its step
+with exit 1. U10 exits 41 when an unread feedback row is not the smoke's; it prints only the count
+and marks nothing read. U12 exits 24 when an identity of U7's after-record is gone.
+
+Identities, key store accounts and sessions are compared as "none lost": every one in the earlier
+record must still be there; new ones (a tester invited or signing in during the run, which can
+last 75 minutes before W8) pass, and their count is printed (`NOTE` lines of `compare.txt`, and U12's
+line). The records hold only the first 16 hex digits of each one's SHA-256, never a session
+token, cookie or address. Open orders stay an exact comparison: an order a tester places or
+cancels between U2 and W8 stops U7 with 26. Then compare `OPEN_GTC_ORDERS` in `before/record.txt`
+and `after/record.txt` with the journal's `order_accepted`, `order_cancelled` and `fill` rows
+after the before-record's `J_HEAD`: if every difference is a tester's own order, nothing was
+lost and the owner decides how to go on; the command has no override. There is no rollback, wipe or open sign-up in this command; section G of the p9
+procedure stays a manual one-way door.
+
+The time to serve counts only an exchange whose start differs from the start of the exchange that
+was running when U6 armed the watcher (read once, at arming): while the unit is `deactivating` the
+old exchange still answers for a moment, and its 200 is not the new process's (p10's first run,
+2026-12-08, stopped at U7 with 82,527 s for that reason; the true figure was 3.83 s). Comparing
+start times, not clocks, also counts a new exchange that starts within the second the unit leaves
+active. `facts.sh` reports `serve_started`, and U7 needs it to be the running exchange's start. If
+systemd restarts the stack a second time after W8, or W8 is run again without U6 arming the
+watcher again, the first 200 the watcher saw belongs to an exchange that is no longer running: U7
+exits 22 saying the time was measured for another process. Then check `docker inspect
+fbx-exchange-1` (StartedAt, RestartCount), `journalctl -u fbx-pilot` for the second restart and the
+watcher's `watch.log` on the host; the time to serve of the running exchange was not measured.
+
+When U7 stops on a comparison, read `compare.txt` and the files under `after/`. Running the same
+`all` command again takes `facts.sh` and the read-only sign-up probe again and compares again, so a
+fact that was not ready yet (the watcher still running) or a probe that got no answer can pass; a
+retaken fact or probe that is bad fails as before. The rest of the after-record (record, settings,
+pgstate, sessions, snapshots, chain), taken right after the restart, is kept, so a later take
+cannot hide a loss; that holds once the first take completed (the `after/taken` marker is written
+after its last file); before that, the whole take is simply repeated. The earlier `facts.txt`,
+`signup-after.txt` and `compare.txt` are kept beside the new ones with their time. There is no flag that skips
+a check. The scripts come from the pinned commit, so a bug in a measurement script found during a
+rollout is not fixed in that rollout: the owner closes it by hand with the direct steps (U8 to U12,
+F1 to F3) and writes in the record file why U7 was passed by hand and what was checked instead; the
+fix ships in the next release.
+
+After the run, the owner reads the feedback and marks it read by hand on the host:
+`sudo /opt/fbx/deploy/pilot-feedback.sh`. It shows the smoke's rows too (tagged `rollout smoke`).
+
+The waits and bounds are named variables. In `deploy/aws/pilot-rollout.sh`: `gap_wait_s` 4500 (the
+hourly snapshot, 3600 s, plus 900 s for it to be written and read) with `gap_every_s` 60 (one read a
+minute); `watch_wait_s` 420 (the watcher's `watch_after_s`, 300 s, plus 120 s for U7's reads) with
+`watch_every_s` 10; `ready_wait_s` 300 with `ready_every_s` 5 (the front and `/v1/markets` answer
+within 5 minutes of the play; p9's whole outage was 25.7 s); `before_age_max_s` 7200 (the longest
+designed path from U2 to C2: W1 with its retry, 26 minutes in p9, plus U5's full 4500 s plus about
+5 minutes, is 106 minutes; the next whole hour is 2 hours); `backup_rows_behind_max` 60000 (p9's
+journal grew 6,893 rows in 28.1 minutes, 245 rows a minute, from 3,030,483 at 21:58:51Z to
+3,037,376 at 22:26:56Z: about 29,400 rows in 7200 s, doubled for a busy hour and rounded up);
+`ssh_connect_s` 30, `ssh_alive_s` 15 and `ssh_alive_count` 4 (a dead connection ends after 60 s of
+no keepalive answer); `outage_poll_s` 0.5 and `outage_poll_timeout_s` 2 (as p9's poller). In
+`deploy/aws/rollout/host/watch.sh`: `watch_armed_max_s` 1800 (armed about a minute before W8; p8's
+play took 17 minutes with the restart about 7 minutes in, p9's 10.7; the watcher ends itself after 30
+minutes if no restart came) and `watch_after_s` 300 (five times `START_BOUND`, 60 s). In
+`deploy/aws/rollout/host/backup.sh`: `dump_max_s` 600 and `dump_kill_after_s` 10 for each `pg_dump`
+and the journal copy (p9's largest step, the copy of 1,549,483 rows, took 24.8 s); a copy moves
+into place only when every backup check passed, so a refused backup is never taken as the previous
+one. In `deploy/aws/rollout/host/chain.sh`: `chain_rows_max` 100000, the most rows it hashes; it
+refuses a start below 1 or more rows than that below the head. U7 asks from 1,000 rows below the
+before-record's head: those 1,000, plus at most `backup_rows_behind_max` (60,000) rows between the
+backup and W8, plus the rows written through W8 and U7 (p9: 11,511 from J_HEAD 3,030,045 to
+3,041,556), is about 72,500.
+
 **Steps.**
 
 1. **Offline.** `check/pilot_deploy.sh` and `python3 -I check/pilot_identity_local.py`. Gate: every
@@ -702,6 +881,18 @@ bucket was there before W2, is not the one this stack's state names, or is older
 with exit 3 on R4 while a version is still locked, and on R5 while state holds a spec 1x resource.
 Any AWS error other than "not found" stops the step too. Fix that and run it again.
 
+**Going back one release** (plan 1zn). The previous image starts against the newer release's
+databases: its start line says `key store schema is at V<n>; this release knows up to V<m>;
+continuing`, and the install job's says the same of the journal. That is safe because every
+migration is additive for one release (`check/migrations_additive.py`). It is not safe, and the
+start refuses, when a migration the previous release knows was changed (`divergent`) or one it
+knows is missing below the newest (`a hole`): roll forward instead. A release that contracts the
+schema (drops, renames or narrows anything an older release reads) marks the migration `--
+contract:` and raises `schema_floor`; every release below the floor then refuses to start
+(`the schema floor is V<n> ... roll forward`). Such a release needs its own plan with its
+rollback in it, and ships one release after the expand that stopped the use. A migration with an
+`-- additive:` line was judged safe by review only: read its reason before going back.
+
 To wipe the host's state (spec 1x section 6, R1): `ssh admin@<ip> sudo /opt/fbx/deploy/pilot-wipe.sh`.
 Identity resets for testers (spec 1x section 6):
 `ssh admin@<ip> sudo /opt/fbx/deploy/pilot-reset-identity.sh totp|password|revoke|abandon <address>`.
@@ -710,3 +901,60 @@ the identity holds no exchange account (`totp`). Once it holds one, `totp` refus
 account: tell the tester a lost device on an open account means a new account and its faucet
 balance is lost, have them cancel open orders, then run `abandon`. A way back in that keeps the
 account is issue #187.
+
+Open registration (class B, 2026-12-04) is off unless the play says `invites_enforced=false`; that
+writes `FBX_OPEN_REGISTRATION=true` to `/opt/fbx/host.env` and restarts the stack, and any other
+play writes `false`. The invite list stays mounted and is not read while it is on. The limits
+that hold with it on (numbers in `crates/fbx-budget`, enforced in `crates/fbx-api/src/sign_up.rs`):
+sign-ups per network and per hour, emailed codes per address and per network and per hour, and
+for the whole exchange a day's ceiling for new sign-ups, for emailed codes, for faucet claims and
+for feedback. A full day answers "paused, try again tomorrow" until 00:00 UTC. Check SES sending
+statistics for the first days before widening anything.
+
+Feedback is in the identity database, not the journal. Read what is new, once:
+`ssh admin@<ip> sudo /opt/fbx/deploy/pilot-feedback.sh`; everything again with `... pilot-feedback.sh all`.
+A signed-in tester who ticked "may reply" shows their account email there; the verification email
+cannot be answered, so that is the only way to reply.
+
+## Operator keys and signed records (plan 1zq)
+
+The owner makes these himself, on his own devices; no agent, server or repository ever holds the
+private halves. One kind of key serves both the journal's signed records and recovery approvals
+(plan 1zp's `ssh-keygen -Y sign -n fbx-recovery`).
+
+1. On the first device: `ssh-keygen -t ed25519 -C fbx-operator-1 -f ~/.ssh/fbx-operator-1`, with a
+   passphrase. On the second device: the same with `fbx-operator-2`. Not `-t ed25519-sk`: a FIDO
+   key's signatures do not verify as the journal's plain Ed25519.
+2. Copy each passphrase-protected private file once to an offline USB stick; keep the two sticks
+   in different places. A lost key cannot be replaced in a running journal.
+3. Send only the two `.pub` lines. `fbx-operator key fbx-operator-1.pub` prints the 64 hex
+   characters the launch terms' `operators` name; the same lines go into
+   `deploy/recovery/allowed_signers`.
+4. After launch, read the journal's identity once and keep it:
+   `fbx-operator identity --server https://localhost:9444 --ca ca.pem --cert op.pem --key op-key.pem --out journal.pin`
+   (through the Session Manager forward); check its launch hash against the launch ceremony's
+   record.
+   Read the identity again after any restart of the exchange, and compare the new file with the
+   pin you keep: the launch hash must be the same, and the generation may be higher. Keep the new
+   file as the pin only when the launch hash matches.
+5. To sign: `ssh-add -c -t 600 ~/.ssh/fbx-operator-1` (the agent asks you before each use and
+   forgets the key after ten minutes). Run `fbx-operator show request.json` first, always, on a
+   file the other key holder sent you. Then run
+   `fbx-operator sign request.json --pin journal.pin --public-key ~/.ssh/fbx-operator-1.pub`.
+   It shows the words and the signing hash. Type the last 6 characters of the hash to confirm, or
+   pass them as `--yes-i-read-it <last6>` in a script. Then run `ssh-add -d ~/.ssh/fbx-operator-1`.
+   Send the file to the other device for the second signature where two are needed. Then run
+   `fbx-operator submit request.json --pin journal.pin --server … --ca … --cert … --key …`.
+6. To stop a rail at once with either key alone:
+   `fbx-operator pause --rail BTC/bitcoin --pin journal.pin --public-key ~/.ssh/fbx-operator-1.pub --server … --ca … --cert … --key …`.
+   Resuming needs both keys.
+7. A house address needs both keys and carries its index, which the tool sets: 0 on an Ethereum
+   rail (Sepolia and anvil included), null on a Bitcoin rail. `fbx-operator draft house_address --pin journal.pin --set rail=ETH/ethereum --set asset=ETH --set address=0x… --out request.json`.
+8. A seat's deposit address needs both keys too, and its signature names the seat's account, so it
+   binds the address to that seat only. The owner checks the address on the device's screen for
+   its path first. `fbx-operator draft deposit_address --pin journal.pin --set account=<32 hex> --set rail=USDT/ethereum --set address=0x… --set index=<next index from 1> --out seat.json`
+   (a Bitcoin rail takes no `--set index`). Sign it on both devices as in step 5. `fbx-operator submit`
+   refuses it: the custody client's `address` call delivers the signed file (plan 1zr slice S6,
+   not built yet), so keep the file.
+
+Add `--dry-run` to any command to see what it would do; it writes, signs and sends nothing.

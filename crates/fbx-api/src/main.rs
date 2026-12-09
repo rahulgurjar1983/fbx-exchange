@@ -41,6 +41,10 @@
 //!   authorities), `FBX_CHRONYC` (default `chronyc`) and `FBX_S3_PATH_STYLE` (`1` for
 //!   path-style bucket addresses, `0` otherwise).
 //! - Optional: `FBX_REGISTRATION_INVITES`, the path to the registration invite file; requires Kratos.
+//! - Optional: `FBX_OPEN_REGISTRATION`, `true` or `false` (default `false`); requires Kratos.
+//!   `true` lets any address register, under the per-network, per-address and daily limits of
+//!   `fbx_api::sign_up`, and then the invite file is not read. `false` keeps the invite file as
+//!   it is.
 //! - Optional: `FBX_LAUNCH_TERMS`, the path to a test journal's custody terms (spec 1z): an
 //!   owner-only JSON file of `operators`, `rails` and, both or neither, `limits` and `markets`.
 //!   An empty journal is launched at record format 2 with them; a journal launched with equal
@@ -122,6 +126,12 @@
 //! and are refused in production before they connect: production keys come from the page, which
 //! journals a key's creation first (spec 1b, section 1).
 
+//! `fbx-exchange feedback [--all]` prints the feedback testers sent, one JSON line each, oldest
+//! first, `{"id","received_at","identity","account","view","agent","may_reply","message"}`: only
+//! what no earlier run printed, which it marks printed, or all of it with `--all`, which marks
+//! nothing. It reads `FBX_KEYS_URL`, installs the key store's schema if it is missing, and
+//! touches no journal.
+
 mod internal_tls;
 mod listeners;
 
@@ -179,9 +189,10 @@ async fn main() -> ExitCode {
         ["install"] => install().await.map(|()| ExitCode::SUCCESS),
         ["check-feed"] => check_feed().await,
         ["key", rest @ ..] => key(rest).await.map(|()| ExitCode::SUCCESS),
+        ["feedback", rest @ ..] => feedback(rest).await.map(|()| ExitCode::SUCCESS),
         ["check-records", rest @ ..] => check_records(rest).await,
         _ => Err(
-            "usage: fbx-exchange [install | check-feed | key create | key revoke | check-records [<generation>:<seq> ...]]"
+            "usage: fbx-exchange [install | check-feed | key create | key revoke | feedback [--all] | check-records [<generation>:<seq> ...]]"
                 .to_owned(),
         ),
     };
@@ -198,6 +209,7 @@ async fn main() -> ExitCode {
 /// Each configured listener requires its corresponding `FBX_<ROLE>_CA` and
 /// `FBX_<ROLE>_LEAF_KEYS`, a comma-separated list of SHA-256 SPKI hex digests.
 /// `FBX_INTERNAL_CERT` and `FBX_INTERNAL_KEY` name the shared server certificate and key.
+#[expect(clippy::struct_excessive_bools, reason = "one flag for each setting")]
 struct Settings {
     journal_url: String,
     keys_url: String,
@@ -225,6 +237,7 @@ struct Settings {
     pilot: Option<(String, String, String, String, String)>,
     kratos: Option<(Kratos, SessionConfig)>,
     registration_invites: Option<std::path::PathBuf>,
+    open_registration: bool,
 }
 
 fn setting(name: &str) -> Result<Option<String>, String> {
@@ -571,8 +584,27 @@ impl Settings {
             kratos: kratos()?,
             registration_invites: setting("FBX_REGISTRATION_INVITES")?
                 .map(std::path::PathBuf::from),
+            open_registration: match setting("FBX_OPEN_REGISTRATION")?.as_deref() {
+                None | Some("false") => false,
+                Some("true") => true,
+                Some(other) => {
+                    return Err(format!(
+                        "FBX_OPEN_REGISTRATION must be true or false, not {other:?}"
+                    ));
+                }
+            },
         };
-        if let Some(path) = &settings.registration_invites {
+        if settings.open_registration && settings.kratos.is_none() {
+            return Err(
+                "FBX_OPEN_REGISTRATION needs FBX_KRATOS_PUBLIC_URL and FBX_KRATOS_ADMIN_URL"
+                    .to_owned(),
+            );
+        }
+        if let Some(path) = settings
+            .registration_invites
+            .as_ref()
+            .filter(|_| !settings.open_registration)
+        {
             if settings.kratos.is_none() {
                 return Err(
                     "FBX_REGISTRATION_INVITES needs FBX_KRATOS_PUBLIC_URL and FBX_KRATOS_ADMIN_URL"
@@ -788,6 +820,42 @@ fn key_command(args: &[&str]) -> Result<KeyCommand, String> {
     }
 }
 
+async fn feedback(args: &[&str]) -> Result<(), String> {
+    let unlisted = match args {
+        [] => true,
+        ["--all"] => false,
+        [other, ..] => {
+            return Err(format!("feedback takes --all or nothing, not {other:?}"));
+        }
+    };
+    let keys_url = required("FBX_KEYS_URL")?;
+    let mut watched = tokio::task::JoinSet::new();
+    let keys = Keys::new(
+        key_store(&keys_url, &mut watched).await?.0,
+        MasterKey::from_bytes([0; 32]),
+    );
+    let listed = keys
+        .feedback(unlisted)
+        .await
+        .map_err(|e| format!("FBX_KEYS_URL: {e}"))?;
+    for f in listed {
+        println!(
+            "{}",
+            serde_json::json!({
+                "id": f.id,
+                "received_at": f.received_at,
+                "identity": f.identity,
+                "account": f.account,
+                "view": f.view,
+                "agent": f.agent,
+                "may_reply": f.may_reply,
+                "message": f.message,
+            })
+        );
+    }
+    Ok(())
+}
+
 async fn key(args: &[&str]) -> Result<(), String> {
     let environment = environment()?;
     if environment == "production" {
@@ -804,7 +872,7 @@ async fn key(args: &[&str]) -> Result<(), String> {
         .map_err(|e| format!("FBX_MASTER_KEY_FILE {master_file}: {e}"))?;
     let master = MasterKey::from_bytes(hex_bytes("the master key", &master_hex)?);
     let mut watched = tokio::task::JoinSet::new();
-    let keys = Keys::new(key_store(&keys_url, &mut watched).await?, master);
+    let keys = Keys::new(key_store(&keys_url, &mut watched).await?.0, master);
     match command {
         KeyCommand::Create {
             account,
@@ -869,9 +937,12 @@ async fn install() -> Result<(), String> {
         )
         .await
         .map_err(|e| format!("the journal database: {e}"))?;
-    fbx_io::install(&mut admin, &role, &password)
+    let schema = fbx_io::install(&mut admin, &role, &password)
         .await
         .map_err(|e| format!("the journal database: {e}"))?;
+    if let Some(line) = schema.ahead_line("journal") {
+        println!("{line}");
+    }
     if installed.get::<_, bool>(0) && installed.get::<_, bool>(1) {
         println!(
             "journal: already installed; migrations applied, writer role {role} brought up to date"
@@ -1017,6 +1088,18 @@ async fn probe_chronyc(chronyc: &str) -> Result<(), String> {
     }
 }
 
+fn watch_feedback_expiry(
+    keys_url: String,
+    clock: Arc<SystemClock>,
+    watched: &mut tokio::task::JoinSet<String>,
+) {
+    let expiry = fbx_api::support::feedback_expiry(keys_url, clock, report_line);
+    watched.spawn(async move {
+        expiry.await;
+        "the feedback expiry stopped".to_owned()
+    });
+}
+
 async fn follow_chrony(clock: Arc<SystemClock>) {
     let mut every = tokio::time::interval(CHRONY_EVERY);
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1127,13 +1210,13 @@ async fn connect(
 async fn key_store(
     url: &str,
     watched: &mut tokio::task::JoinSet<String>,
-) -> Result<tokio_postgres::Client, String> {
+) -> Result<(tokio_postgres::Client, fbx_io::Schema), String> {
     let mut client = connect(url, "FBX_KEYS_URL", watched).await?;
-    tokio::time::timeout(INSTALL_TIMEOUT, Keys::install(&mut client))
+    let schema = tokio::time::timeout(INSTALL_TIMEOUT, Keys::install(&mut client))
         .await
         .map_err(|_e| "FBX_KEYS_URL: the key store's schema was not installed in 15 s".to_owned())?
         .map_err(|e| format!("FBX_KEYS_URL: {e}"))?;
-    Ok(client)
+    Ok((client, schema))
 }
 
 fn app_config(s: &Settings) -> AppConfig {
@@ -1148,6 +1231,8 @@ fn app_config(s: &Settings) -> AppConfig {
         faucet: s.faucet,
         make_keys: s.make_keys,
         sessions: s.kratos.as_ref().map(|(_, sessions)| sessions.clone()),
+        daily: fbx_api::sign_up::Daily::default(),
+        open_registration: s.open_registration,
         lookup_bound: fbx_budget::LOOKUP_BOUND,
         request_queue: fbx_budget::REQUEST_QUEUE,
     }
@@ -1165,10 +1250,15 @@ fn auth_proxy(
     kratos: Kratos,
     app: &App,
     invites: Option<std::path::PathBuf>,
+    open: bool,
 ) -> Result<Proxy, String> {
     let proxy = Proxy::new(kratos, Arc::new(app.clone()))
         .map_err(|e| format!("FBX_KRATOS_PUBLIC_URL: {e}"))?;
-    if let Some(path) = invites {
+    if open {
+        proxy
+            .with_open_registration(fbx_api::sign_up::Open::new(Arc::new(app.clone())))
+            .map_err(|e| format!("FBX_OPEN_REGISTRATION: {e}"))
+    } else if let Some(path) = invites {
         proxy
             .with_invites(path)
             .map_err(|e| format!("FBX_REGISTRATION_INVITES: {e}"))
@@ -1321,7 +1411,8 @@ async fn launch_terms_setting() -> Result<Option<fbx_journal::Custody>, String> 
 }
 
 /// The checks a start makes before it asks for the lease: the launch record and `terms`, the
-/// backup position, and that the key store answers; its schema is installed only after the take,
+/// backup position, and that the key store answers with a schema this release can run on (plan
+/// 1zn: read only, so a refused start never takes the lease); its schema is installed only after the take,
 /// so a standby never changes the live writer's key store. Their connections close after them, so a standby that
 /// waits keeps none that can die; the take opens them again. Answers why `FBX_LAUNCH_TERMS` is
 /// refused, if it is.
@@ -1342,7 +1433,12 @@ async fn checked_before_the_lease(
         launched.as_ref().is_some_and(fbx_io::launches_mainnet),
         backup,
     )?;
-    connect(&s.keys_url, "FBX_KEYS_URL", &mut checking).await?;
+    let keys = connect(&s.keys_url, "FBX_KEYS_URL", &mut checking).await?;
+    tokio::time::timeout(INSTALL_TIMEOUT, Keys::schema(&keys))
+        .await
+        .map_err(|_e| "FBX_KEYS_URL: the key store's schema was not read in 15 s".to_owned())?
+        .map_err(|e| format!("FBX_KEYS_URL: {e}"))?;
+    drop(keys);
     drop(api_journal);
     checking.shutdown().await;
     Ok(Ok(()))
@@ -1545,8 +1641,8 @@ async fn released_by(db: JournalDb, deadline: tokio::time::Instant) -> Result<()
 /// After the take, opens the API journal and key store connections, installs the key store's
 /// schema and asks the archive checks again, each in the time left before `deadline` (plan 1zg
 /// section 5.1). Either step late ends the start as late, an archive refusal included, so no
-/// release is sent after the deadline; a refusal with both steps ended in time releases the
-/// lease in the time left.
+/// release is sent after the deadline; a refusal of either with both steps ended in time, a
+/// key store that cannot be installed included (plan 1zn), releases the lease in the time left.
 async fn opened_after_the_take(
     s: &Settings,
     pilot: Option<&PilotBuckets>,
@@ -1558,14 +1654,17 @@ async fn opened_after_the_take(
             #[cfg(feature = "test-util")]
             pause_for_test("take_connect").await?;
             let api_journal = connect(&s.journal_url, "FBX_JOURNAL_URL", watched).await?;
-            let keys_db = key_store(&s.keys_url, watched).await?;
+            let (keys_db, schema) = key_store(&s.keys_url, watched).await?;
+            if let Some(line) = schema.ahead_line("key store") {
+                println!("{line}");
+            }
             Ok::<_, String>((api_journal, keys_db))
         }),
         by(deadline, "the archive checks", check_archive(s, pilot))
     );
     match (archive, opened) {
         (Err(late @ StartEnded::Late(_)), _) | (_, Err(late @ StartEnded::Late(_))) => Err(late),
-        (Err(StartEnded::Failed(why)), _) => {
+        (Err(StartEnded::Failed(why)), _) | (Ok(()), Err(StartEnded::Failed(why))) => {
             released_by(db, deadline)
                 .await
                 .map_err(|ended| match ended {
@@ -1576,10 +1675,7 @@ async fn opened_after_the_take(
                 })?;
             Err(StartEnded::Failed(format!("after the take: {why}")))
         }
-        (Ok(()), opened) => {
-            let (api_journal, keys_db) = opened?;
-            Ok((db, api_journal, keys_db))
-        }
+        (Ok(()), Ok((api_journal, keys_db))) => Ok((db, api_journal, keys_db)),
     }
 }
 
@@ -1705,6 +1801,7 @@ async fn run() -> Result<ExitCode, String> {
     ))
     .await?;
     let walk_clock = Arc::clone(&clock);
+    let expiry_clock = Arc::clone(&clock);
     let app = App::start(
         writer,
         clock,
@@ -1720,7 +1817,10 @@ async fn run() -> Result<ExitCode, String> {
     .await?;
     let walk =
         held_for_test(app.archive_walk(s.journal_url.clone(), walk_store, walk_clock, report_line));
-    let kratos = s.kratos.map(|(kratos, _)| (kratos, s.registration_invites));
+    watch_feedback_expiry(s.keys_url.clone(), expiry_clock, &mut watched);
+    let kratos = s
+        .kratos
+        .map(|(kratos, _)| (kratos, s.registration_invites, s.open_registration));
     serve(kratos, s.listeners, listeners, app, watched, walk)
         .await
         .map(|()| ExitCode::SUCCESS)
@@ -1784,7 +1884,7 @@ fn pause_here_for_test(point: &str) -> Result<(), String> {
 }
 
 async fn serve(
-    kratos: Option<(Kratos, Option<std::path::PathBuf>)>,
+    kratos: Option<(Kratos, Option<std::path::PathBuf>, bool)>,
     settings: ListenerSettings,
     listeners: Vec<listeners::Bound>,
     app: App,
@@ -1792,8 +1892,8 @@ async fn serve(
     walk: impl Future<Output = String> + Send + 'static,
 ) -> Result<(), String> {
     let mut public = app.router();
-    if let Some((kratos, invites)) = kratos {
-        let proxy = auth_proxy(kratos, &app, invites)?;
+    if let Some((kratos, invites, open)) = kratos {
+        let proxy = auth_proxy(kratos, &app, invites, open)?;
         public = public.merge(proxy.router());
     }
     let routers = listeners::routers(
@@ -1805,13 +1905,14 @@ async fn serve(
     )?;
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(|e| format!("shutdown signal: {e}"))?;
+    let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+        .map_err(|e| format!("shutdown signal: {e}"))?;
     listeners::serve(listeners, routers, async {
+        #[cfg(feature = "test-util")]
+        pause_for_test("serving").await?;
         watched.spawn(async move { format!("the archive walk ended: {}", walk.await) });
         tokio::select! {
-            result = tokio::signal::ctrl_c() => match result {
-                Ok(()) => app.shutdown().await,
-                Err(e) => Err(format!("shutdown signal: {e}")),
-            },
+            _ = interrupt.recv() => app.shutdown().await,
             _ = terminate.recv() => app.shutdown().await,
             cause = app.stopped() => Err(format!("the writer stopped: {cause}")),
             ended = watched.join_next() => Err(match ended {
