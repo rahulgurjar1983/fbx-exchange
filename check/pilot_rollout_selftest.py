@@ -977,8 +977,11 @@ class RollRig(Rig):
         (self.repo / "rollout" / "routes.py").parent.mkdir(exist_ok=True)
         (self.repo / "rollout" / "routes.py").write_text("import os, sys\nsys.exit(int(open(os.path.join(os.environ['FAKE'], 'routes-rc')).read()) if os.path.exists(os.path.join(os.environ['FAKE'], 'routes-rc')) else 0)\n")
         (root / "check").mkdir(exist_ok=True)
-        (root / "check" / "pilot_rollout_smoke.py").write_text("import os, sys\nsys.exit(int(open(os.path.join(os.environ['FAKE'], 'smoke-rc')).read()) if os.path.exists(os.path.join(os.environ['FAKE'], 'smoke-rc')) else 0)\n")
-        (root / "check" / "pilot_signup_closed.py").write_text("import os\np = os.path.join(os.environ['FAKE'], 'signup-status')\nprint('uninvited registration answered', open(p).read().strip() if os.path.exists(p) else 403)\n")
+        (root / "check" / "pilot_rollout_smoke.py").write_text("import os, sys\nopen(os.path.join(os.environ['FAKE'], 'smoke-args'), 'w').write(' '.join(sys.argv[1:]))\nsys.exit(int(open(os.path.join(os.environ['FAKE'], 'smoke-rc')).read()) if os.path.exists(os.path.join(os.environ['FAKE'], 'smoke-rc')) else 0)\n")
+        for kind, default in (("closed", 403), ("open", 400)):
+            (root / "check" / f"pilot_signup_{kind}.py").write_text(
+                "import os\nf = os.environ['FAKE']\nopen(os.path.join(f, 'signup-calls'), 'a').write('" + kind + "\\n')\n"
+                "p = os.path.join(f, 'signup-status')\nprint('uninvited registration answered', open(p).read().strip() if os.path.exists(p) else " + str(default) + ")\n")
         (self.repo / "pilot-release").write_text(FROM_SHA + "\n")
         (root / ".gitignore").write_text("__pycache__/\n")
         subprocess.run(["git", "init", "-q", "-b", "main", str(root)], check=True)
@@ -2111,6 +2114,15 @@ def roll_probe(rig):
     (r.fake / "ssh-fail-pgstate").unlink()
     if rc == 0 or "chain" in r.ssh_names() or "PROBE chain FAIL" not in out + err:
         problems.append(f"with pgstate failing the probe must not run chain.sh (it would hash the whole journal) and must count it failed: {rc} {r.ssh_names()} {(out + err)[-300:]}")
+    for state, change in (("closed", None), ("open", ("FACT open_registration false", "FACT open_registration true")),
+                          ("closed", ("FACT open_registration false", "FACT open_registration unset"))):
+        kept = (r.fake / "host" / "before" / "facts.txt").read_text()
+        if change:
+            r.host("before", "facts", lambda t, c=change: swap(t, *c))
+        rc, out, err = probe()
+        (r.fake / "host" / "before" / "facts.txt").write_text(kept)
+        if rc != 0 or f"PROBE sign-up {state}" not in out or f"PROBE sign-up {'open' if state == 'closed' else 'closed'}" in out:
+            problems.append(f"probe should report the host's sign-up as {state} ({change}): {rc} {out[-300:]}")
     check("P.1", "probe_runs_every_read_only_host_script_changes_nothing_and_fails_on_an_empty_fact", problems)
 
 
@@ -2688,6 +2700,180 @@ def roll_host_scripts_are_files(rig):
     check("R.15", "the_host_scripts_are_repo_files_with_no_comment_address_or_key_path", problems)
 
 
+def open_rig(tmp, name, sign_up="open"):
+    r = RollRig(tmp / name)
+    spec = json.loads(r.input.read_text())
+    if sign_up is not None:
+        spec["sign_up"] = sign_up
+    r.input.write_text(json.dumps(spec))
+    if sign_up == "open":
+        r.host("after", "facts", lambda t: swap(t, "FACT open_registration false", "FACT open_registration true"))
+    return r
+
+
+def roll_open_sign_up_is_a_rollout_input(rig):
+    problems = []
+    r = open_rig(rig.tmp, "open")
+    bad = run_to_w8(r)
+    if bad:
+        problems.append(bad)
+    rc, out, err = r.go(step="W8")
+    plays = [l for l in r.log().splitlines() if l.startswith("pilot-play.sh ")]
+    want = f"pilot-play.sh {r.commit} invites_enforced=false phase=certification domain=pilot.fbatchex.com"
+    if rc != 0 or plays != [want]:
+        problems.append(f"sign_up open should make W8 pass invites_enforced=false and nothing else: {rc} {plays}")
+    rc, out, err = r.go(step="U7")
+    if rc != 0 or "sign-up: closed -> open" not in out or "PASS listeners" not in out or "PASS signup" not in out:
+        problems.append(f"an open rollout that ends open should pass U7 and name the change: {rc} {(out + err)[-300:]}")
+    if text(r.fake / "signup-calls").split() != ["open"]:
+        problems.append(f"U7 of an open rollout should run the open probe only: {text(r.fake / 'signup-calls')!r}")
+    rc, out, err = r.go()
+    if rc != 75 or text(r.fake / "smoke-args") != "https://pilot.fbatchex.com open":
+        problems.append(f"U9 of an open rollout should run the smoke in open mode: {rc} {text(r.fake / 'smoke-args')!r}")
+    d = RollRig(rig.tmp / "default")
+    run_to_w8(d)
+    d.go(step="W8")
+    plays = [l for l in d.log().splitlines() if l.startswith("pilot-play.sh ")]
+    d.go()
+    if "invites_enforced" in "".join(plays) or text(d.fake / "smoke-args") != "https://pilot.fbatchex.com" or text(d.fake / "signup-calls").split() != ["closed"]:
+        problems.append(f"with no sign_up the rollout must stay as it was: {plays} {text(d.fake / 'smoke-args')!r} {text(d.fake / 'signup-calls')!r}")
+    c = open_rig(rig.tmp, "closing", sign_up="invited")
+    c.host("before", "facts", lambda t: swap(t, "FACT open_registration false", "FACT open_registration true"))
+    run_to_w8(c)
+    c.go(step="W8")
+    rc, out, err = c.go(step="U7")
+    if rc != 0 or "sign-up: open -> closed" not in out or text(c.fake / "signup-calls").split() != ["closed"]:
+        problems.append(f"an invited rollout of an open host should close it and prove it closed: {rc} {(out + err)[-300:]}")
+    plants = (
+        ("open-requested-host-ends-closed", 28, lambda x: x.host("after", "facts", lambda t: swap(t, "FACT open_registration true", "FACT open_registration false"))),
+        ("probe-answers-invitation", 27, lambda x: (x.fake / "signup-status").write_text("403\n")),
+        ("probe-registered-someone", 27, lambda x: (x.fake / "signup-status").write_text("200\n")),
+        ("probe-no-answer", 27, lambda x: (x.fake / "signup-status").write_text("nothing\n")),
+        ("identity-lost", 24, lambda x: x.host("after", "sessions", lambda t: sessions_text(ids=IDS[1:]))),
+        ("account-lost", 24, lambda x: x.host("after", "record", lambda t: swap(t, f"KEYSTORE_ACCOUNT {ACCOUNTS[0]}\n", "")
+                                              .replace("KEYSTORE_ACCOUNTS total 19", "KEYSTORE_ACCOUNTS total 18"))),
+    )
+    for name, code, plant in plants:
+        x = open_rig(rig.tmp, name)
+        run_to_w8(x)
+        x.go(step="W8")
+        plant(x)
+        rc, out, err = x.go(step="U7")
+        ended = [l for l in x.record("r") if l["step"] == "U7" and l["event"] == "end"]
+        if rc != code or not ended or ended[-1]["exit"] != code:
+            problems.append(f"{name}: an open rollout should stop U7 with {code}, got {rc}: {(out + err)[-250:]}")
+    n = open_rig(rig.tmp, "strangers")
+    n.host("after", "sessions", lambda t: sessions_text(ids=IDS + [NEW_ID, "f7" * 8]))
+    run_to_w8(n)
+    n.go(step="W8")
+    rc, out, err = n.go(step="U7")
+    if rc != 0 or "identities: 2 new since the before-record" not in out:
+        problems.append(f"identities made by strangers must not fail an open rollout, and U7 reports how many: {rc} {(out + err)[-300:]}")
+    check("R.25", "open_sign_up_is_a_reviewed_input_the_play_the_probe_and_the_comparison_follow", problems)
+
+
+def roll_open_sign_up_is_refused_before_anything_changes(rig):
+    problems = []
+    for value in ("everyone", "OPEN", "", True, 1, None, ["open"]):
+        r = open_rig(rig.tmp, f"bad-{abs(hash(repr(value)))}", sign_up=value)
+        spec = json.loads(r.input.read_text())
+        spec["sign_up"] = value
+        r.input.write_text(json.dumps(spec))
+        rc, out, err = r.go()
+        if rc == 0 or "sign_up" not in out + err or r.record("r") or any(l.startswith(("ssh ", "pilot-play.sh", "hostscript")) for l in r.log().splitlines()):
+            problems.append(f"sign_up {value!r} should be refused before any step, naming sign_up: {rc} {(out + err)[-200:]} {r.record('r')[:1]}")
+    c = open_rig(rig.tmp, "custody")
+    c.host("before", "facts", lambda t: swap(t, "FACT listen_settings none", "FACT listen_settings FBX_CUSTODY_LISTEN"))
+    rc, out, err = c.go()
+    if rc == 0 or "custody" not in out + err or c.began("r", "U2") or c.began("r", "W8") or "pilot-play.sh" in c.log() or "push-images.sh" in c.log():
+        problems.append(f"sign_up open on a host with custody listeners must stop at U1 before anything changes: {rc} {(out + err)[-250:]}")
+    i = open_rig(rig.tmp, "custody-invited", sign_up="invited")
+    i.host("before", "facts", lambda t: swap(t, "FACT listen_settings none", "FACT listen_settings FBX_CUSTODY_LISTEN"))
+    rc, out, err = i.go(step="U1")
+    if rc != 0:
+        problems.append(f"an invited rollout must not be refused for custody listeners at U1: {rc} {(out + err)[-200:]}")
+    w = open_rig(rig.tmp, "w8-alone")
+    rc, out, err = w.go(step="W8")
+    if rc == 0 or "U1" not in out + err or "pilot-play.sh" in w.log():
+        problems.append(f"W8 of an open rollout must refuse until U1 has passed: {rc} {(out + err)[-250:]}")
+    check("R.26", "a_bad_sign_up_value_or_open_with_custody_is_refused_before_any_step_changes_anything", problems)
+
+
+def signup_open_probe_script(rig):
+    problems = []
+    import http.server
+    import threading
+    seen = []
+    state = {"status": 400}
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def reply(self, status, body):
+            data = json.dumps(body).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_GET(self):
+            seen.append(("GET", self.path, None))
+            self.reply(200, {"id": "f1", "ui": {"nodes": [{"attributes": {"name": "csrf_token", "value": "c"}}]}})
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            seen.append(("POST", self.path, body))
+            self.reply(state["status"], {"ui": {"messages": []}})
+
+        def log_message(self, *a):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    origin = f"http://127.0.0.1:{server.server_address[1]}"
+    script = ROOT / "check" / "pilot_signup_open.py"
+    try:
+        for status, rc_want in ((400, 0), (403, 1), (200, 1), (429, 1)):
+            state["status"] = status
+            seen.clear()
+            x = subprocess.run([sys.executable, "-I", str(script), origin], capture_output=True, text=True, timeout=60, check=False)
+            posts = [b for m, _, b in seen if m == "POST"]
+            if x.returncode != rc_want or f"answered {status}" not in x.stdout:
+                problems.append(f"the open probe against an answer of {status} should exit {rc_want} and print it: {x.returncode} {(x.stdout + x.stderr)[-200:]}")
+            if len(posts) != 1:
+                problems.append(f"the open probe should send exactly one submission, sent {len(posts)}")
+                continue
+            body = posts[0]
+            if not str(body["traits"]["email"]).endswith("@example.invalid") or len(body["password"]) >= 8 or body["method"] != "password":
+                problems.append(f"the open probe's submission must be one Kratos refuses and no mail can reach: {body['traits']} password length {len(body['password'])}")
+    finally:
+        server.shutdown()
+    check("R.27", "the_open_probe_sends_one_registration_that_cannot_create_an_identity_and_passes_only_on_400", problems)
+
+
+def smoke_open_mode_skips_the_invite(rig):
+    problems = []
+    sys.path.insert(0, str(ROOT / "check"))
+    try:
+        import pilot_rollout_smoke as m
+    finally:
+        sys.path.pop(0)
+    run = "20261210t010203z-0123abcd"
+    if m.invite_commands("invited", run) != [f"sudo -n /opt/fbx/deploy/pilot-smoke-invite.sh add {run}"]:
+        problems.append(f"an invited smoke should add its temporary address to the invite list first: {m.invite_commands('invited', run)}")
+    if m.invite_commands("open", run) != []:
+        problems.append(f"an open smoke must not put its address on the invite list: {m.invite_commands('open', run)}")
+    for argv, want in ((["https://x"], "invited"), (["https://x", "open"], "open"), (["https://x", "invited"], "invited")):
+        if m.mode_of(argv) != want:
+            problems.append(f"{argv} should mean {want}: {m.mode_of(argv)}")
+    for argv in (["https://x", "everyone"], ["https://x", "open", "more"], []):
+        try:
+            m.mode_of(argv)
+            problems.append(f"{argv} should be refused")
+        except SystemExit:
+            pass
+    check("R.28", "the_smoke_registers_an_address_on_no_list_when_sign_up_is_open", problems)
+
+
 def run_one(test):
     with tempfile.TemporaryDirectory() as tmp:
         try:
@@ -2717,7 +2903,9 @@ def main():
                 roll_backup_fresh_at_c2, roll_waits_are_bounded, roll_close_recounts_and_reruns, roll_outage_measured, roll_probe,
                 roll_host_script_arguments, host_scripts_fail_hard, host_facts_read_the_host, host_backup_takes_its_start_from_the_last_backup,
                 host_watcher_is_bounded_and_stoppable, host_chain_refuses_a_wide_window, host_record_on_a_fresh_host,
-                host_watcher_times_the_new_exchange, roll_u7_rerun_keeps_the_first_after_record)
+                host_watcher_times_the_new_exchange, roll_u7_rerun_keeps_the_first_after_record,
+                roll_open_sign_up_is_a_rollout_input, roll_open_sign_up_is_refused_before_anything_changes,
+                signup_open_probe_script, smoke_open_mode_skips_the_invite)
     for test in serial:
         run_one(test)
     from concurrent.futures import ThreadPoolExecutor
