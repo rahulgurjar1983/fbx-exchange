@@ -16,6 +16,7 @@ PILOT = ROOT / "deploy" / "pilot"
 PLAY = "/repo/deploy/pilot-cert/ansible/node.yml"
 CACHE = Path(os.environ.get("FBX_CI_TOOLS", Path.home() / ".cache" / "fbx-ci")) / "downloads"
 APT_PINS = ROOT / "check" / "pilot_cert_apt_pins.json"
+APT_TOOL = ROOT / "check" / "pilot_cert_apt.py"
 INSTANCE = "i-0123456789abcdef0"
 OTHER_INSTANCE = "i-0fedcba9876543210"
 MAINNET_INSTANCE = "i-011bee10bcf21df2a"
@@ -104,8 +105,19 @@ def fetch(url, name):
     return out
 
 
+def stage_packages():
+    r = subprocess.run([sys.executable, "-I", str(APT_TOOL), "stage", "--pins", str(APT_PINS)], capture_output=True, text=True, check=False)
+    if r.returncode != 0:
+        sys.exit(r.stderr.strip() or f"FAIL: {APT_TOOL.name} exited {r.returncode}")
+    return r.stdout.strip()
+
+
 def failure_summary(out):
-    return ""
+    failed = re.search(r"^fatal: \[[^]]*\]: FAILED! => .*$", out, re.M)
+    if not failed:
+        return ""
+    tasks = re.findall(r"^TASK \[[^]]*\]", out[:failed.start()], re.M)
+    return f"{tasks[-1] if tasks else 'before any task'} failed: {failed.group(0)[:600]}"
 
 
 def volume(n):
@@ -170,6 +182,11 @@ class Host:
                      check=False, timeout=BOUND_S + 30)
         if up.returncode != 0:
             fail("the test's instance metadata answer did not start")
+        self.sh("echo '127.0.0.1 snapshot.ubuntu.com' >> /etc/hosts")
+        repo = stage_packages()
+        self.sh("install -d -m 0755 /var/lib/fbx-test/apt-repo && rm -f /etc/apt/sources.list.d/ubuntu.sources")
+        docker("cp", "-L", f"{repo}/.", f"{self.name}:/var/lib/fbx-test/apt-repo")
+        self.sh("printf 'deb [trusted=yes] file:/var/lib/fbx-test/apt-repo ./\\n' > /etc/apt/sources.list.d/fbx-test.list")
         self.sh("printf '[cert_custody]\\nlocalhost ansible_connection=local ansible_python_interpreter=/usr/bin/python3\\n' > /etc/fbx-test/inventory")
         self.sh(f"install -d -m 0755 {RESOLVED_DIR} && cat > {RESOLVED_DIR}/00-image.conf && systemctl restart systemd-resolved", stdin=IMAGE_RESOLVED)
 
