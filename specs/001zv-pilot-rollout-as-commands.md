@@ -124,3 +124,43 @@ Review of #367: each follow-up is proved at its own offset on the fake clock; on
 follow the input file, and only on `all` and F1 to F3, refused before the pin line; the two poll
 overrides must be positive whole seconds, refused before any step; the journal writes `W1 retry`
 when the retry starts and `W1 retry_refused` when the wait ends in refusal.
+
+## 7. Open sign-up as a rollout input
+
+Class B (deploy tooling). The owner decided on 2026-12-04 to open sign-up (`FBX_OPEN_REGISTRATION`,
+limits in `crates/fbx-budget`). Today `pilot-play.sh <commit> invites_enforced=false` is run by hand
+and `compare.py` fails a rollout that ends open. Sign-up becomes one reviewed key of the input file,
+so no hand step remains. Proved only in `check/pilot_rollout_selftest.py` against the fake host and
+the local fake of the sign-up endpoint; nothing is sent to the real pilot while building it.
+
+Build or buy: no existing tool switches this one application setting; the Ansible variable and the
+play already exist, so the rollout only passes it. Nothing new is hand-rolled but the probe.
+
+- `sign_up` is optional in the input file: `"invited"` (the default, today's behaviour) or `"open"`.
+  `input.py` refuses any other value, and `pin_roll` runs it before any step.
+- `"open"`: W8 passes `invites_enforced=false` to the play. U7 expects the host's FACT
+  `open_registration` to be `true` after the play; `"invited"` expects `false` or `unset`, so an
+  open host is closed by the next default rollout and proved closed. U7 notes the change
+  (`sign-up: closed -> open`) so it is a named change, not a surprise.
+- The sign-up probe is read-only on the host's records. Closed: today's `check/pilot_signup_closed.py`
+  (an uninvited address must get 403 `invite`). Open: `check/pilot_signup_open.py` starts a
+  registration flow and submits an uninvited `.invalid` address with a one-character password. Open
+  sign-up passes it to Kratos, which refuses the password with 400 before any identity or mail
+  exists; closed sign-up would answer 403. The probe leaves one registration submission in the
+  proxy's in-memory per-network hourly count (limit `OPEN_REGISTRATIONS_PER_UNIT`) and no daily
+  count (the proxy gives the place back when Kratos does not accept the submission). It exits 1 on
+  any answer but 400, including 200, which would mean it had registered someone.
+- Identities, key-store accounts and sessions keep today's rule: every one of the before-record must
+  still be there; ones that appeared since are counted and never fail. A stranger's sign-up between
+  the records is therefore not a loss; a missing before-record identity still is, open or not.
+- U9's smoke, when open, does not add the temporary address to the invite list: it registers an
+  address that is on no list, which proves open sign-up, then verifies, signs in and cleans up as it
+  does today. Invited: unchanged.
+- `pilot-play.sh` keeps refusing `invites_enforced=false` with custody keys. The rollout never passes
+  custody keys, so U1 refuses `"open"` when the host's FACT `listen_settings` is not `none` (custody
+  listeners set `FBX_*_LISTEN`), before anything changes; W8 with `"open"` refuses unless U1 ended.
+- `pilot-rollout.sh <id> probe` also prints `PROBE sign-up open` or `closed` from the host's facts.
+- The runbook says to set `sign_up` in the reviewed input file and lists what to watch in the first
+  days: the sign-up, emailed-code, faucet and feedback day ceilings and SES sending statistics.
+- Left out: the orders comparison (`OPEN_GTC_ORDERS`) still fails when a stranger's order changes
+  it between the records; a rollout that opens sign-up runs on an idle box minutes after the play.
