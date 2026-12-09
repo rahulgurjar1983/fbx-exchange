@@ -89,6 +89,7 @@ case "$(basename "$0") $*" in
   "host-key.sh "*) [ ! -e "$FAKE/fail-host-key" ] || exit 1 ;;
   "push-images.sh "*) n=$(( $(cat "$FAKE/push-n" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$FAKE/push-n"
     if [ "$n" = 1 ] && [ -e "$FAKE/push-then-busy" ]; then cp "$FAKE/push-then-busy" "$FAKE/hhmm"; fi
+    if [ "$n" = 1 ] && [ -e "$FAKE/push-then-io" ]; then cp "$FAKE/push-then-io" "$FBX_PILOT_PROC/pressure/io"; if [ -e "$FAKE/io-low" ]; then echo $(( $(cat "$FAKE/clock") + 25 )) > "$FAKE/io-low-at"; fi; fi
     if [ -e "$FAKE/push-fail-$n" ]; then cat "$FAKE/push-fail-$n" >&2; exit 1; fi ;;
   "pilot-play.sh "*) if [ -e "$FAKE/play-waits-live" ]; then for _ in $(seq 200); do [ -s "$FAKE/live-answers" ] || break; sleep 0.05; done; fi
     touch "$FAKE/upgraded"; cat "$FAKE/play-output" 2>/dev/null || true; [ ! -e "$FAKE/fail-play" ] || exit 1 ;;
@@ -156,8 +157,17 @@ esac
 """,
     "date": r"""#!/usr/bin/env bash
 if [ "$*" = +%H%M ]; then cat "$FAKE/hhmm" 2>/dev/null || echo 0900; exit 0; fi
-if [ "$*" = +%s ] && [ -e "$FAKE/clock" ]; then n="$(cat "$FAKE/clock")"; echo $(( n + 1 )) > "$FAKE/clock"; echo "$n"; exit 0; fi
+if [ "$*" = +%s ] && [ -e "$FAKE/clock" ]; then n="$(cat "$FAKE/clock")"; echo $(( n + 1 )) > "$FAKE/clock"
+  if [ -e "$FAKE/io-low-at" ] && [ "$n" -ge "$(cat "$FAKE/io-low-at")" ]; then cp "$FAKE/io-low" "$FBX_PILOT_PROC/pressure/io"; rm "$FAKE/io-low-at"; fi
+  echo "$n"; exit 0; fi
 PATH="${PATH#*:}" exec date "$@"
+""",
+    "sleep": r"""#!/usr/bin/env bash
+case "${1:-}" in
+  "" | *[!0-9]*) PATH="${PATH#*:}" exec sleep "$@" ;;
+esac
+echo "$1" >> "$FAKE/sleeps"
+if [ -e "$FAKE/clock" ]; then echo $(( $(cat "$FAKE/clock") + $1 )) > "$FAKE/clock"; fi
 """,
     "curl": r"""#!/usr/bin/env bash
 if [ "${!#}" = https://pilot.fbatchex.com/v1/live ]; then
@@ -188,6 +198,7 @@ if [[ "$*" == *"bash -s"* ]]; then
   for f in "$(cat "$FAKE/hostdir")"/*.sh; do if [ "$(cat "$f")" = "$body" ]; then name="$(basename "$f" .sh)"; fi; done
   all="$*"; args=""; [[ "$all" != *"bash -s -- "* ]] || args="${all#*bash -s -- }"
   printf 'hostscript %s %s\n' "$name" "$args" >> "$FAKE/log"
+  if [ "$name" = snapshots ] && [ -e "$FAKE/clock" ]; then cat "$FAKE/clock" >> "$FAKE/snapshots-clock"; fi
   [ "$name" != backup ] || [[ " $args " != *" check "* ]] || name=backup-check
   phase=before; [ -e "$FAKE/upgraded" ] && phase=after
   [ ! -e "$FAKE/ssh-fail-$name" ] || { echo "ssh: connect to host failed" >&2; exit 255; }
@@ -1745,6 +1756,126 @@ def roll_follow_up(rig):
     check("R.13", "the_follow_ups_wait_until_due_and_fail_on_a_failed_snapshot_a_restart_or_no_new_snapshot", problems)
 
 
+def roll_w1_retry_waits_for_the_box_to_calm(rig):
+    problems = []
+    sig = "failed to solve: context deadline exceeded\n"
+    high = "some avg10=40.00 avg60=44.63 avg300=30.00 total=1\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n"
+    low = "some avg10=0.00 avg60=3.00 avg300=5.00 total=1\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n"
+
+    def planted(name, calms):
+        r = RollRig(rig.tmp / name)
+        r.env.update({"FBX_PILOT_IO_WAIT": "300", "FBX_PILOT_IO_EVERY": "10"})
+        for step in ("U1", "U2", "U3", "C1"):
+            r.go(step=step)
+        (r.fake / "push-fail-1").write_text(sig)
+        (r.fake / "push-then-io").write_text(high)
+        if calms:
+            (r.fake / "io-low").write_text(low)
+        return r
+
+    r = planted("io-calms", True)
+    rc, out, err = r.go()
+    pushes = [l for l in r.log().splitlines() if l.startswith("push-images.sh")]
+    retry = [l for l in r.record("r") if l["step"] == "W1" and l["event"] == "retry"]
+    sleeps = text(r.fake / "sleeps").split() if (r.fake / "sleeps").exists() else []
+    if rc != 75 or len(pushes) != 2 or len(retry) != 1 or not r.began("r", "U4") or "10" not in sleeps:
+        problems.append(f"io pressure high after the failed build and low 25 s later: W1 should wait, retry once and the rollout go on: "
+                        f"exit {rc}, {len(pushes)} pushes, {len(retry)} retry notes, sleeps {sleeps[:3]}, {(out + err)[-200:]}")
+    r = planted("io-stays-high", False)
+    (r.tmp / "tmpdir").mkdir()
+    r.env["TMPDIR"] = str(r.tmp / "tmpdir")
+    rc, out, err = r.go()
+    w1 = [l["event"] for l in r.record("r") if l["step"] == "W1" and l["event"] in ("retry", "retry_refused")]
+    if w1 != ["retry_refused"]:
+        problems.append(f"a retry that the box check refused after the wait must be journaled as retry_refused and never as a retry: {w1}")
+    if list((r.tmp / "tmpdir").iterdir()):
+        problems.append(f"a refused retry left a temporary file behind: {[p.name for p in (r.tmp / 'tmpdir').iterdir()]}")
+    pushes = [l for l in r.log().splitlines() if l.startswith("push-images.sh")]
+    waited = sum(int(n) for n in text(r.fake / "sleeps").split()) if (r.fake / "sleeps").exists() else 0
+    if rc != 1 or len(pushes) != 1 or r.began("r", "U4") or "io pressure avg60 is 44.63 on this box, not under 20" not in out + err:
+        problems.append(f"io pressure high throughout: W1 should refuse with the box check's message and exit 1, with no retry: "
+                        f"exit {rc}, {len(pushes)} pushes, {(out + err)[-200:]}")
+    if not 250 <= waited <= 300:
+        problems.append(f"the wait before the refusal should last up to the 300 s bound and not past it, not {waited} s")
+    for var in ("FBX_PILOT_IO_EVERY", "FBX_PILOT_FOLLOW_EVERY"):
+        for bad in ("0", "-5", "x", "1.5", ""):
+            q = RollRig(rig.tmp / f"every-{var.lower()}-{bad or 'empty'}")
+            q.env[var] = bad
+            rc, out, err = q.go(extra=("--wait",))
+            if rc != 1 or f"{var} must be a positive whole number of seconds" not in out + err or q.record("r"):
+                problems.append(f"{var}={bad!r} must be refused before any step runs: exit {rc}, {len(q.record('r'))} journal lines, {(out + err)[-200:]}")
+    check("R.23", "the_w1_retry_waits_a_bounded_time_for_io_pressure_to_fall_then_refuses", problems)
+
+
+def roll_all_waits_for_the_follow_ups(rig):
+    problems = []
+    r = RollRig(rig.tmp / "wait")
+    r.env["FBX_PILOT_FOLLOW_EVERY"] = "30"
+    rc, out, err = r.go()
+    if rc != 75:
+        problems.append(f"all without --wait should stop at F1 as not due: {rc} {(out + err)[-200:]}")
+    u7 = int(next(l for l in r.record("r") if l["step"] == "U7" and l["event"] == "begin")["t"])
+    rc, out, err = r.go(extra=("--wait",))
+    done = [s for s, e, x in r.steps() if e == "end" and x == 0]
+    clock = int((r.fake / "clock").read_text())
+    if rc != 0 or [s for s in ("F1", "F2", "F3", "U12") if s not in done] or "PASS all" not in out:
+        problems.append(f"all --wait should wait for F1, F2 and F3 and finish through U12: exit {rc}, {done[-5:]}, {(out + err)[-300:]}")
+    taken = [int(x) for x in text(r.fake / "snapshots-clock").split()][-3:]
+    for name, minutes, at in zip(("F1", "F2", "F3"), (15, 40, 70), taken):
+        if at < u7 + minutes * 60:
+            problems.append(f"all --wait must not run {name} before {minutes} minutes after U7 began: it took its snapshots {at - u7} s after")
+    if len(taken) != 3:
+        problems.append(f"F1, F2 and F3 should each take snapshots once: {taken}")
+    if clock < u7 + 70 * 60:
+        problems.append(f"all --wait must not finish before 70 minutes after U7 began: clock {clock - u7} s after it")
+    if clock > u7 + 70 * 60 + 600:
+        problems.append(f"all --wait waited past the F3 offset: clock {clock - u7} s after U7 began")
+    s = RollRig(rig.tmp / "wait-early")
+    s.env["FBX_PILOT_FOLLOW_EVERY"] = "30"
+    s.go()
+    (s.fake / "clock").write_text("4000000\n")
+    rc, out, err = s.go(extra=("--wait",))
+    if rc != 1 or "F1" in [st for st, e, x in s.steps() if e == "end" and x == 0] or not re.search(r"the clock stands \d+ s before U7 began", out + err):
+        problems.append(f"a clock standing before U7's start by more than the offset must refuse, not wait: exit {rc}, {(out + err)[-200:]}")
+    t = RollRig(rig.tmp / "args")
+    for step, extra in (("all", ("--now",)), ("all", ("--wait", "x")), ("F1", ("--now",)), ("F2", ("--wait", "x")), ("U3", ("--wait",)), ("C1", ("--wait",))):
+        rc, out, err = t.go(step=step, extra=extra)
+        if rc != 1 or "only --wait may follow the input file" not in out + err or t.record("r"):
+            problems.append(f"{step} {' '.join(extra)} must be refused before the pin line and any step: exit {rc}, "
+                            f"{len(t.record('r'))} journal lines, {(out + err)[-200:]}")
+    check("R.24", "all_wait_sleeps_until_each_follow_up_is_due_inside_its_offset_and_without_the_flag_exits_75", problems)
+
+
+def host_facts_use_the_last_arming(rig):
+    problems = []
+    h = HostRig(rig.tmp / "rearmed")
+    w = h.script("watch")
+    (w.parent / "watch.log").write_text(
+        "2026-12-08T21:00:00.000Z WATCH armed; unit active; exchange started=2026-12-07T22:00:00.000Z\n"
+        "2026-12-08T21:10:03.000Z FIRST markets 200 (exchange running started=2026-12-08T21:10:00.000Z restarts=0)\n"
+        "2026-12-08T21:12:00.000Z WATCH end; rewarms=0\n"
+        "2026-12-08T22:00:00.000Z WATCH armed; unit active; exchange started=2026-12-08T21:10:00.000Z\n"
+        "2026-12-08T22:00:05.000Z FIRST markets 200 (exchange running started=2026-12-08T21:10:00.000Z restarts=0)\n"
+        "2026-12-08T22:10:13.500Z FIRST markets 200 (exchange running started=2026-12-08T22:10:10.000Z restarts=0)\n"
+        "2026-12-08T22:12:00.000Z WATCH end; rewarms=0\n")
+    rc, out, err = h.run("facts", "r")
+    serve = re.search(r"^FACT serve_seconds ([0-9.]+)$", out, re.M)
+    started = re.search(r"^FACT serve_started (\S+)$", out, re.M)
+    if rc != 0 or not serve or serve.group(1) != "3.50" or not started or started.group(1) != "2026-12-08T22:10:10.000Z":
+        problems.append(f"after an exchange A to B, the watcher armed again and B to C, facts.sh should report C's 3.50 s: {rc} "
+                        f"{serve.group(0) if serve else 'no serve_seconds'} {started.group(0) if started else 'no serve_started'}")
+    (w.parent / "watch.log").write_text(
+        "2026-12-08T21:00:00.000Z WATCH armed; unit active; exchange started=2026-12-07T22:00:00.000Z\n"
+        "2026-12-08T21:10:03.000Z FIRST markets 200 (exchange running started=2026-12-08T21:10:00.000Z restarts=0)\n"
+        "2026-12-08T21:12:00.000Z WATCH end; rewarms=0\n"
+        "2026-12-08T22:00:00.000Z WATCH armed; unit active; exchange started=2026-12-08T21:10:00.000Z\n"
+        "2026-12-08T22:12:00.000Z WATCH end; rewarms=0\n")
+    rc, out, err = h.run("facts", "r")
+    if rc != 0 or "FACT serve_seconds" in out or "FACT serve_started" in out:
+        problems.append(f"a FIRST line before the last arming and none after it must give no serve_seconds, so U7 stops as not measured: {rc} {out[:200]!r}")
+    check("H.8", "facts_time_the_exchange_after_the_last_arming_of_the_watcher", problems)
+
+
 def roll_close_and_release_pr(rig):
     problems = []
     r = RollRig(rig.tmp / "close")
@@ -2581,7 +2712,8 @@ def main():
               w8_holds_past_the_records_outage_window, w8_keeps_the_first_host_record, rollout_needs_ci_evidence)
     parallel = (roll_runs_every_step_and_resumes, roll_never_rolls_back, roll_preconditions, roll_box_checks_before_w1_and_w8,
                 roll_before_record, roll_backup, roll_w1_retry, roll_prepull_gap_warm, roll_w8_and_compare, roll_routes, routes_script,
-                roll_smoke_and_feedback, roll_follow_up, roll_close_and_release_pr, roll_host_scripts_are_files, roll_pins_commit_and_input,
+                roll_smoke_and_feedback, roll_follow_up, roll_w1_retry_waits_for_the_box_to_calm, roll_all_waits_for_the_follow_ups, host_facts_use_the_last_arming,
+                roll_close_and_release_pr, roll_host_scripts_are_files, roll_pins_commit_and_input,
                 roll_backup_fresh_at_c2, roll_waits_are_bounded, roll_close_recounts_and_reruns, roll_outage_measured, roll_probe,
                 roll_host_script_arguments, host_scripts_fail_hard, host_facts_read_the_host, host_backup_takes_its_start_from_the_last_backup,
                 host_watcher_is_bounded_and_stoppable, host_chain_refuses_a_wide_window, host_record_on_a_fresh_host,
