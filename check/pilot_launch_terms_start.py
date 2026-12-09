@@ -83,9 +83,11 @@ def format_2(launch, file):
     problems = []
     if launch.get("kind") != "launch" or launch.get("fmt") != 2:
         problems.append(f"seq 1 is a {launch.get('kind')} at record format {launch.get('fmt')}, not a format-2 launch")
-    for field in ("operators", "rails", "limits", "markets"):
-        if body.get(field) != file[field]:
-            problems.append(f"the launch's {field} are {body.get(field)}, not the file's {file[field]}")
+    for field in ("operators", "rails", "limits", "markets", "faucet_assets"):
+        if body.get(field) != file.get(field):
+            problems.append(f"the launch's {field} are {body.get(field)}, not the file's {file.get(field)}")
+    if body.get("faucet_assets") != ["USDT"]:
+        problems.append(f"the launch's faucet pays {body.get('faucet_assets')}, not USDT alone (plan 1zb section 16.2, gap 5): the BTC house would back every claim")
     return problems
 
 

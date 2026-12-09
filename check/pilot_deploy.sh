@@ -316,7 +316,7 @@ judge_terms() {
   python3 -I - "$written" "$key1" "$key2" <<'PY'
 import json, sys
 path, a, b = sys.argv[1:4]
-want = {"limits": {
+want = {"faucet_assets": ["USDT"], "limits": {
     "BTC": {"ceiling": "2100000000000000", "day": "50000", "exchange_day": "50000", "net": "50000"},
     "ETH": {"ceiling": "1000000000000000000000000000", "day": None, "exchange_day": None, "net": None},
     "TRX": {"ceiling": "1000000000000000000", "day": None, "exchange_day": None, "net": None},
@@ -327,7 +327,7 @@ want = {"limits": {
 text = open(path).read()
 got = json.loads(text)
 if got != want or got["operators"] != sorted(got["operators"]) or not text.endswith("\n"):
-    sys.exit(f"{path} holds {text!r}, not plan 1z section 5's file with the keys rising")
+    sys.exit(f"{path} holds {text!r}, not plan 1z section 5's file with the keys rising and the faucet paying USDT alone (plan 1zb section 16.2, gap 5)")
 PY
 }
 for order in "$key1 $key2" "$key2 $key1"; do
@@ -368,7 +368,7 @@ fi
 grep -qF "another" "$written" || { echo "FAIL L.1 launch_terms_sh_writes_plan_1z_section_5s_file: the raced run replaced the other run's $written" >&2; exit 1; }
 if find "$terms/config" -name '.pilot-launch-terms.*' | grep -q .; then echo "FAIL L.1 launch_terms_sh_writes_plan_1z_section_5s_file: the raced run left its work file" >&2; exit 1; fi
 rm -f "$written"
-echo "PASS L.1 launch_terms_sh_writes_plan_1z_section_5s_file: two OpenSSL Ed25519 public keys in either order give plan 1z section 5's file with the keys rising, mode 0600, and a rerun with the same keys keeps it; equal keys, one or three keys, a key not 64 lowercase hex, other keys over an existing file are refused and write nothing, and a run whose file another run made between its check and its move is refused and leaves that file (the real binary's launch with it: L.1b in check/pilot_launch_terms_start.py)"
+echo "PASS L.1 launch_terms_sh_writes_plan_1z_section_5s_file: two OpenSSL Ed25519 public keys in either order give plan 1z section 5's file with the keys rising and faucet_assets ["USDT"] (plan 1zb 16.2 gap 5), mode 0600, and a rerun with the same keys keeps it; equal keys, one or three keys, a key not 64 lowercase hex, other keys over an existing file are refused and write nothing, and a run whose file another run made between its check and its move is refused and leaves that file (the real binary's launch with it: L.1b in check/pilot_launch_terms_start.py)"
 
 playing() { as 688090942172 env "$@" FBX_PILOT_DOMAIN=pilot.example.invalid FBX_PILOT_PHASE=certification bash "$copy/pilot-play.sh" "$commit" "${play_args[@]}"; }
 for variable in ANSIBLE_RUN_TAGS=timesync ANSIBLE_SKIP_TAGS=always ANSIBLE_CONFIG=/tmp/other.cfg ANSIBLE_INVENTORY=/tmp/other ANSIBLE_STRATEGY=debug; do
