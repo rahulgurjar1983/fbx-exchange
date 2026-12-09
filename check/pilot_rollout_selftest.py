@@ -2724,7 +2724,7 @@ def build5_after(text, name):
 def roll_build5_input(rig):
     problems = []
     if not BUILD5_INPUT.is_file():
-        check("B.1", "the_rollout_after_build_5_expects_the_terms_setting_and_the_unit_tasks",
+        check("L.11", "the_rollout_after_build_5_expects_the_terms_setting_and_the_unit_tasks",
               [f"{BUILD5_INPUT.relative_to(ROOT)} does not exist: the first all rollout after build 5 has no input that expects FBX_TERMS_COMPOSE and the unit's tasks"])
         return
     spec = json.loads(BUILD5_INPUT.read_text())
@@ -2767,7 +2767,7 @@ def roll_build5_input(rig):
             problems.append(f"{label}: the rollout of build 5's changes did not pass U7 and stop at the first follow-up: {rc} {u7[-1:]} {(out + err)[-400:]}")
         if not want_pass and (not u7 or u7[-1].get("exit") == 0 or "FBX_TERMS_COMPOSE" not in out + err + said):
             problems.append(f"{label}: U7 did not stop naming FBX_TERMS_COMPOSE, so the check does not show the input is what carries it: {rc} {u7[-1:]} {(out + err)[-300:]}")
-    check("B.1", "the_rollout_after_build_5_expects_the_terms_setting_and_the_unit_tasks", problems)
+    check("L.11", "the_rollout_after_build_5_expects_the_terms_setting_and_the_unit_tasks", problems)
 
 
 def run_one(test):
