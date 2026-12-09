@@ -3,7 +3,7 @@ set -euo pipefail
 shopt -s inherit_errexit
 umask 077
 for tool in awk aws base64 bash curl cut date dig docker gh git grep mktemp paste python3 sed sha256sum sort ssh shred stat tr; do command -v "$tool" >/dev/null || { echo "$tool is required" >&2; exit 1; }; done
-usage="usage: deploy/aws/pilot-rollout.sh <rollout id> W1 <commit> | W2 | W3 | W4 | W5 | W6 | W7 | W8 <commit> | rollback | probe | all <commit> <input file> | U1 .. U12, C1, C2, F1 .. F3 <commit> <input file>"
+usage="usage: deploy/aws/pilot-rollout.sh <rollout id> W1 <commit> | W2 | W3 | W4 | W5 | W6 | W7 | W8 <commit> | rollback | probe | all <commit> <input file> [--wait] | U1 .. U12, C1, C2, F1 .. F3 <commit> <input file> [--wait]"
 id="${1:?$usage}"
 step="${2:?$usage}"
 shift 2
@@ -20,6 +20,10 @@ gap_wait_s=4500
 gap_every_s=60
 watch_wait_s=420
 watch_every_s=10
+io_avg60_max=20
+io_calm_wait_s=300
+io_calm_every_s=10
+follow_every_s=30
 ready_wait_s=300
 ready_every_s=5
 before_age_max_s=7200
@@ -585,6 +589,18 @@ roll_args() {
   mkdir -p "$rolldir"
   chmod 700 "$rolldir"
 }
+wait_io_calm() {
+  local proc="${FBX_PILOT_PROC:-/proc}" every="${FBX_PILOT_IO_EVERY:-$io_calm_every_s}" wait_s="${FBX_PILOT_IO_WAIT:-$io_calm_wait_s}" end io
+  end=$(( $(date +%s) + wait_s ))
+  while :; do
+    io="$(sed -nE 's/^some .*avg60=([0-9.]+).*/\1/p' "$proc/pressure/io")"
+    [ -n "$io" ] || return 0
+    awk -v v="$io" -v m="$io_avg60_max" 'BEGIN { exit !(v < m) }' && return 0
+    [ "$(date +%s)" -lt "$end" ] || return 0
+    echo "io pressure avg60 is $io, not under $io_avg60_max; waiting for the build's own load to fall"
+    sleep "$every"
+  done
+}
 idle_box() {
   local proc="${FBX_PILOT_PROC:-/proc}" p io hhmm containers
   case "$(TZ=Australia/Sydney date +%z)" in +1000 | +1100) ;; *) refuse "TZ=Australia/Sydney does not resolve on this box (date +%z gives $(TZ=Australia/Sydney date +%z)); install tzdata" ;; esac
@@ -595,7 +611,7 @@ idle_box() {
   done
   io="$(sed -nE 's/^some .*avg60=([0-9.]+).*/\1/p' "$proc/pressure/io")"
   [ -n "$io" ] || refuse "there is no io pressure reading in $proc/pressure/io"
-  awk -v v="$io" 'BEGIN { exit !(v < 20) }' || refuse "io pressure avg60 is $io on this box, not under 20"
+  awk -v v="$io" -v m="$io_avg60_max" 'BEGIN { exit !(v < m) }' || refuse "io pressure avg60 is $io on this box, not under $io_avg60_max"
   containers="$(docker ps --format '{{.Names}}')" || refuse "docker ps failed on this box"
   [ -z "$containers" ] || refuse "containers are running on this box: $(tr '\n' ' ' <<<"$containers")"
 }
@@ -770,13 +786,23 @@ u10() {
   pass "$smoke unread feedback rows, all the smoke's; none marked read: the owner marks them by hand (docs/pilot-runbook.md)"
 }
 follow() {
-  local minutes="$1" base now due out epoch before_epoch
+  local minutes="$1" base now due out epoch before_epoch every="${FBX_PILOT_FOLLOW_EVERY:-$follow_every_s}" left
   shift
   roll_args "$@"
+  case "${3:-}" in "" | --wait) ;; *) refuse "the only argument after the input file is --wait" ;; esac
   base="$(field U7 begin t)"
   [[ "$base" =~ ^[0-9]+$ ]] || refuse "U7 has not begun, so there is no restart to follow"
   now="$(date +%s)"
   due=$((base + minutes * 60))
+  if [ "${3:-}" = --wait ]; then
+    [ $((due - now)) -le $((minutes * 60)) ] || refuse "the clock stands $((due - now - minutes * 60)) s before U7 began, so the $minutes minute follow-up is further away than its offset"
+    while [ "$now" -lt "$due" ]; do
+      left=$((due - now))
+      echo "waiting $left s for the $minutes minute follow-up"
+      sleep "$((left < every ? left : every))"
+      now="$(date +%s)"
+    done
+  fi
   if [ "$now" -lt "$due" ]; then
     echo "not due: $minutes minutes after the restart is $((due - now)) s away; run the same command again then"
     return 75
@@ -863,6 +889,7 @@ w1_with_retry() {
   if [ "$rc" != 0 ] && grep -qE 'context deadline exceeded|lease does not exist' "$out"; then
     note W1 retry ",\"signature\":\"$(grep -oE 'context deadline exceeded|lease does not exist' "$out" | head -1)\""
     echo "W1 failed with a known BuildKit transient; retrying once after checking the box"
+    wait_io_calm
     idle_box
     rc=0
     bash "$0" "$id" W1 "$commit" || rc=$?
@@ -875,8 +902,9 @@ all_stopped() {
   if [ "$rc" != 0 ] && began U6 && ! done_ok W8; then stop_watcher; fi
 }
 all() {
-  local s rc
+  local s rc wait_flag=""
   roll_args "$@"
+  case "${3:-}" in "") ;; --wait) wait_flag=--wait ;; *) refuse "the only argument after the input file is --wait" ;; esac
   trap all_stopped EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
@@ -889,6 +917,7 @@ all() {
     rc=0
     case "$s" in
       W1) w1_with_retry || rc=$? ;;
+      F1 | F2 | F3) bash "$0" "$id" "$s" "$commit" "$input" ${wait_flag:+"$wait_flag"} || rc=$? ;;
       *) bash "$0" "$id" "$s" "$commit" "$input" || rc=$? ;;
     esac
     if [ "$rc" != 0 ]; then

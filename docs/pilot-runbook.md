@@ -716,11 +716,14 @@ The command runs, in order, U1 preconditions (idle box, clean checkout at the co
 not past it, CI evidence yes, `pilot-release` equal to `from`, `host.env` naming `from`'s images
 and the running exchange, front and net containers on them by image id), U2 before-record, U3 backup,
 C1, W1 (one retry only when the output holds `context deadline exceeded` or `lease does not exist`,
-after the box is checked again; anything else stops), U4 pre-pull of the four digests, U5 wait for
+after the box is checked again, which first waits up to `io_calm_wait_s` 300 s, polling every
+`io_calm_every_s` 10 s, for io pressure avg60 to fall under 20, the build's own load; anything else stops), U4 pre-pull of the four digests, U5 wait for
 the snapshot gap to close under 20,000 rows, U6 warm loop and watcher, C2, W8, U7 after-record and
 comparison, U8 public routes, U9 temporary-identity smoke (API level: the browser journey is covered
 by the page jobs on the same commit), U10 feedback count, F1, F2, F3 (15, 40 and 70 minutes after the
-restart: no restart, no failed snapshot, a snapshot from the new process), and U12: Kratos
+restart: no restart, no failed snapshot, a snapshot from the new process; they exit 75 when
+not due, and `all <commit> <input> --wait` (or `F1`, `F2`, `F3` with `--wait`) sleeps until each is
+due, polling every `follow_every_s` 30 s, with no time added to the offsets), and U12: Kratos
 identities counted again, the record file `~/.config/fbx/rollout-<id>.txt` and a draft
 `pilot-release` pull request, whose number it prints. It never merges. U12 can run again after a
 push without a pull request: it reuses the branch on `origin` and an open pull request.
@@ -783,7 +786,8 @@ systemd restarts the stack a second time after W8, or W8 is run again without U6
 watcher again, the first 200 the watcher saw belongs to an exchange that is no longer running: U7
 exits 22 saying the time was measured for another process. Then check `docker inspect
 fbx-exchange-1` (StartedAt, RestartCount), `journalctl -u fbx-pilot` for the second restart and the
-watcher's `watch.log` on the host; the time to serve of the running exchange was not measured.
+watcher's `watch.log` on the host (`facts.sh` reads the last `WATCH armed` line and the first
+`FIRST markets 200` after it, so a second arming in one rollout is measured on its own); the time to serve of the running exchange was not measured.
 
 When U7 stops on a comparison, read `compare.txt` and the files under `after/`. Running the same
 `all` command again takes `facts.sh` and the read-only sign-up probe again and compares again, so a
@@ -798,13 +802,15 @@ rollout is not fixed in that rollout: the owner closes it by hand with the direc
 F1 to F3) and writes in the record file why U7 was passed by hand and what was checked instead; the
 fix ships in the next release.
 
-After the run, the owner reads the feedback and marks it read by hand on the host:
+The smoke's own feedback rows stay unread: `pilot-feedback.sh` marks every new row listed and cannot
+select the smoke's, so the owner does it. After the run, the owner reads the feedback and marks it read by hand on the host:
 `sudo /opt/fbx/deploy/pilot-feedback.sh`. It shows the smoke's rows too (tagged `rollout smoke`).
 
 The waits and bounds are named variables. In `deploy/aws/pilot-rollout.sh`: `gap_wait_s` 4500 (the
 hourly snapshot, 3600 s, plus 900 s for it to be written and read) with `gap_every_s` 60 (one read a
 minute); `watch_wait_s` 420 (the watcher's `watch_after_s`, 300 s, plus 120 s for U7's reads) with
-`watch_every_s` 10; `ready_wait_s` 300 with `ready_every_s` 5 (the front and `/v1/markets` answer
+`watch_every_s` 10; `io_calm_wait_s` 300 with `io_calm_every_s` 10 (W1's retry; the longest path
+below becomes 111 minutes); `follow_every_s` 30; `ready_wait_s` 300 with `ready_every_s` 5 (the front and `/v1/markets` answer
 within 5 minutes of the play; p9's whole outage was 25.7 s); `before_age_max_s` 7200 (the longest
 designed path from U2 to C2: W1 with its retry, 26 minutes in p9, plus U5's full 4500 s plus about
 5 minutes, is 106 minutes; the next whole hour is 2 hours); `backup_rows_behind_max` 60000 (p9's
