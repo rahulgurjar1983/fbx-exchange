@@ -981,7 +981,9 @@ class RollRig(Rig):
         for kind, default in (("closed", 403), ("open", 400)):
             (root / "check" / f"pilot_signup_{kind}.py").write_text(
                 "import os\nf = os.environ['FAKE']\nopen(os.path.join(f, 'signup-calls'), 'a').write('" + kind + "\\n')\n"
-                "p = os.path.join(f, 'signup-status')\nprint('uninvited registration answered', open(p).read().strip() if os.path.exists(p) else " + str(default) + ")\n")
+                "p = os.path.join(f, 'signup-status')\ns = open(p).read().strip() if os.path.exists(p) else '" + str(default) + "'\n"
+                "print('uninvited registration answered', s)\n"
+                "if s == '" + str(default) + "' and not os.path.exists(os.path.join(f, 'signup-unproved')):\n    print('PROVED sign-up " + kind + "')\n")
         (self.repo / "pilot-release").write_text(FROM_SHA + "\n")
         (root / ".gitignore").write_text("__pycache__/\n")
         subprocess.run(["git", "init", "-q", "-b", "main", str(root)], check=True)
@@ -2749,6 +2751,7 @@ def roll_open_sign_up_is_a_rollout_input(rig):
         ("probe-answers-invitation", 27, lambda x: (x.fake / "signup-status").write_text("403\n")),
         ("probe-registered-someone", 27, lambda x: (x.fake / "signup-status").write_text("200\n")),
         ("probe-no-answer", 27, lambda x: (x.fake / "signup-status").write_text("nothing\n")),
+        ("probe-400-not-proved-open", 27, lambda x: (x.fake / "signup-unproved").write_text("")),
         ("identity-lost", 24, lambda x: x.host("after", "sessions", lambda t: sessions_text(ids=IDS[1:]))),
         ("account-lost", 24, lambda x: x.host("after", "record", lambda t: swap(t, f"KEYSTORE_ACCOUNT {ACCOUNTS[0]}\n", "")
                                               .replace("KEYSTORE_ACCOUNTS total 19", "KEYSTORE_ACCOUNTS total 18"))),
@@ -2762,6 +2765,13 @@ def roll_open_sign_up_is_a_rollout_input(rig):
         ended = [l for l in x.record("r") if l["step"] == "U7" and l["event"] == "end"]
         if rc != code or not ended or ended[-1]["exit"] != code:
             problems.append(f"{name}: an open rollout should stop U7 with {code}, got {rc}: {(out + err)[-250:]}")
+    u = RollRig(rig.tmp / "closed-403-not-proved")
+    run_to_w8(u)
+    u.go(step="W8")
+    (u.fake / "signup-unproved").write_text("")
+    rc, out, err = u.go(step="U7")
+    if rc != 27:
+        problems.append(f"a closed probe that answered 403 without proving the proxy's invite refusal should stop U7 with 27: {rc} {(out + err)[-250:]}")
     n = open_rig(rig.tmp, "strangers")
     n.host("after", "sessions", lambda t: sessions_text(ids=IDS + [NEW_ID, "f7" * 8]))
     run_to_w8(n)
@@ -2780,7 +2790,7 @@ def roll_open_sign_up_is_refused_before_anything_changes(rig):
         spec["sign_up"] = value
         r.input.write_text(json.dumps(spec))
         rc, out, err = r.go()
-        if rc == 0 or "sign_up" not in out + err or r.record("r") or any(l.startswith(("ssh ", "pilot-play.sh", "hostscript")) for l in r.log().splitlines()):
+        if rc == 0 or f"has a sign_up of {json.dumps(value)}; it is \"invited\" or \"open\", and leaving it out means invited" not in out + err or r.record("r") or any(l.startswith(("ssh ", "pilot-play.sh", "hostscript")) for l in r.log().splitlines()):
             problems.append(f"sign_up {value!r} should be refused before any step, naming sign_up: {rc} {(out + err)[-200:]} {r.record('r')[:1]}")
     c = open_rig(rig.tmp, "custody")
     c.host("before", "facts", lambda t: swap(t, "FACT listen_settings none", "FACT listen_settings FBX_CUSTODY_LISTEN"))
@@ -2796,15 +2806,68 @@ def roll_open_sign_up_is_refused_before_anything_changes(rig):
     rc, out, err = w.go(step="W8")
     if rc == 0 or "U1" not in out + err or "pilot-play.sh" in w.log():
         problems.append(f"W8 of an open rollout must refuse until U1 has passed: {rc} {(out + err)[-250:]}")
+    p = RollRig(rig.tmp / "w8-other-input")
+    rc, out, err = p.go(step="U1")
+    if rc != 0:
+        problems.append(f"U1 of the invited input should pass: {rc} {(out + err)[-200:]}")
+    journal = (p.config / "pilot-rollout-r.jsonl").read_text()
+    spec = json.loads(p.input.read_text())
+    spec["sign_up"] = "open"
+    other = p.tmp / "other.json"
+    other.write_text(json.dumps(spec))
+    p.input = other
+    rc, out, err = p.go(step="W8")
+    if rc != 42 or "pilot-play.sh" in p.log() or (p.config / "pilot-rollout-r.jsonl").read_text() != journal or "input sha256" not in out + err:
+        problems.append(f"W8 given another input than the one U1 pinned must exit 42 before the play, journal unchanged: {rc} {(out + err)[-250:]}")
     check("R.26", "a_bad_sign_up_value_or_open_with_custody_is_refused_before_any_step_changes_anything", problems)
 
 
-def signup_open_probe_script(rig):
-    problems = []
+KRATOS_FLOW_ID = "66d047bd-8df1-4244-9762-33ba363bfc40"
+KRATOS_SHORT_PASSWORD = {
+    "expires_at": "2026-12-09T23:00:04.090691908Z", "id": KRATOS_FLOW_ID, "issued_at": "2026-12-09T22:00:04.090691908Z",
+    "organization_id": None, "request_url": "http://127.0.0.1:36855/self-service/registration/browser", "state": "choose_method",
+    "type": "browser",
+    "ui": {"action": f"http://127.0.0.1:4433/self-service/registration?flow={KRATOS_FLOW_ID}", "method": "POST", "nodes": [
+        {"attributes": {"disabled": False, "name": "csrf_token", "node_type": "input", "required": True, "type": "hidden", "value": "c"},
+         "group": "default", "messages": [], "meta": {}, "type": "input"},
+        {"attributes": {"autocomplete": "email", "disabled": False, "name": "traits.email", "node_type": "input", "required": True,
+                        "type": "email", "value": "stranger-0a1b2c3d@example.invalid"},
+         "group": "default", "messages": [], "meta": {"label": {"context": {"name": "traits.email", "title": "Email"}, "id": 1070002,
+                                                                "text": "Email", "type": "info"}}, "type": "input"},
+        {"attributes": {"disabled": False, "name": "password", "node_type": "input", "type": "text"}, "group": "default",
+         "messages": [{"context": {"actual_length": 1, "min_length": 8}, "id": 4000032,
+                       "text": "The password must be at least 8 characters long, but got 1.", "type": "error"}],
+         "meta": {}, "type": "input"},
+        {"attributes": {"disabled": False, "name": "method", "node_type": "input", "type": "submit", "value": "profile"}, "group": "profile",
+         "messages": [], "meta": {"label": {"id": 1040001, "text": "Sign up", "type": "info"}}, "type": "input"}]}}
+KRATOS_CSRF_REFUSAL = {"error": {"code": 403, "status": "Forbidden", "id": "security_csrf_violation",
+                                 "reason": "Please retry the flow and optionally clear your cookies."}}
+
+
+PROBE_AT_LOCAL = """import runpy, sys
+here, name, origin = sys.argv[1:4]
+sys.path.insert(0, here)
+import kratos_flows as k
+real = k.Client.__init__
+k.Client.__init__ = lambda self, base, jar=None: real(self, base.replace("https://pilot.fbatchex.com", origin), jar)
+sys.argv = [here + "/" + name, "https://pilot.fbatchex.com"]
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+
+
+def kratos_flow(flow_id=KRATOS_FLOW_ID, password_messages=None):
+    flow = json.loads(json.dumps(KRATOS_SHORT_PASSWORD))
+    flow["id"] = flow_id
+    if password_messages is not None:
+        flow["ui"]["nodes"][2]["messages"] = password_messages
+    return flow
+
+
+def run_signup_probe(name, answers):
     import http.server
     import threading
     seen = []
-    state = {"status": 400}
+    state = {}
 
     class H(http.server.BaseHTTPRequestHandler):
         def reply(self, status, body):
@@ -2817,12 +2880,14 @@ def signup_open_probe_script(rig):
 
         def do_GET(self):
             seen.append(("GET", self.path, None))
-            self.reply(200, {"id": "f1", "ui": {"nodes": [{"attributes": {"name": "csrf_token", "value": "c"}}]}})
+            flow = kratos_flow(password_messages=[])
+            flow["state"] = "choose_method"
+            self.reply(200, flow)
 
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             seen.append(("POST", self.path, body))
-            self.reply(state["status"], {"ui": {"messages": []}})
+            self.reply(*state["answer"])
 
         def log_message(self, *a):
             pass
@@ -2830,24 +2895,63 @@ def signup_open_probe_script(rig):
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     origin = f"http://127.0.0.1:{server.server_address[1]}"
-    script = ROOT / "check" / "pilot_signup_open.py"
+    out = []
     try:
-        for status, rc_want in ((400, 0), (403, 1), (200, 1), (429, 1)):
-            state["status"] = status
+        for label, status, body, rc_want in answers:
+            state["answer"] = (status, body)
             seen.clear()
-            x = subprocess.run([sys.executable, "-I", str(script), origin], capture_output=True, text=True, timeout=60, check=False)
-            posts = [b for m, _, b in seen if m == "POST"]
-            if x.returncode != rc_want or f"answered {status}" not in x.stdout:
-                problems.append(f"the open probe against an answer of {status} should exit {rc_want} and print it: {x.returncode} {(x.stdout + x.stderr)[-200:]}")
-            if len(posts) != 1:
-                problems.append(f"the open probe should send exactly one submission, sent {len(posts)}")
-                continue
-            body = posts[0]
-            if not str(body["traits"]["email"]).endswith("@example.invalid") or len(body["password"]) >= 8 or body["method"] != "password":
-                problems.append(f"the open probe's submission must be one Kratos refuses and no mail can reach: {body['traits']} password length {len(body['password'])}")
+            x = subprocess.run([sys.executable, "-I", "-c", PROBE_AT_LOCAL, str(ROOT / "check"), f"pilot_signup_{name}.py", origin],
+                               capture_output=True, text=True, timeout=60, check=False)
+            out.append((label, status, rc_want, x, [b for m, path, b in seen if m == "POST"], [path for m, path, _ in seen if m == "POST"]))
     finally:
         server.shutdown()
-    check("R.27", "the_open_probe_sends_one_registration_that_cannot_create_an_identity_and_passes_only_on_400", problems)
+    return out
+
+
+def probe_problems(name, results):
+    problems = []
+    for label, status, rc_want, x, posts, paths in results:
+        proved = re.search(rf"^PROVED sign-up {name}$", x.stdout, re.M)
+        if x.returncode != rc_want or bool(proved) != (rc_want == 0) or f"answered {status}" not in x.stdout:
+            problems.append(f"the {name} probe against {label} should exit {rc_want} and print PROVED only on a pass: {x.returncode} {(x.stdout + x.stderr)[-250:]}")
+        if len(posts) != 1:
+            problems.append(f"the {name} probe should send exactly one submission against {label}, sent {len(posts)}")
+            continue
+        body = posts[0]
+        if paths != [f"/auth/self-service/registration?flow={KRATOS_FLOW_ID}"] or not str(body["traits"]["email"]).endswith("@example.invalid") \
+                or len(body["password"]) >= 8 or body["method"] != "password":
+            problems.append(f"the {name} probe's submission must be one Kratos refuses and no mail can reach, to the flow it started: {paths} "
+                            f"{body['traits']} password length {len(body['password'])}")
+    return problems
+
+
+def signup_open_probe_script(rig):
+    framing = {"code": "framing", "message": "the client's address is missing or malformed"}
+    results = run_signup_probe("open", (
+        ("Kratos's observed 400 for a one-character password", 400, kratos_flow(), 0),
+        ("the proxy's own 400 framing", 400, framing, 1),
+        ("the proxy's own 400 body", 400, {"code": "body", "message": "the body is not JSON"}, 1),
+        ("a flow object that also carries a code", 400, {**kratos_flow(), "code": "body"}, 1),
+        ("the proxy's 403 invite", 403, {"code": "invite", "message": "registration is by invitation"}, 1),
+        ("a 200 that registered someone", 200, {"identity": {"id": "x"}, "session": None}, 1),
+        ("a 400 flow object of a different flow", 400, kratos_flow(flow_id="00000000-0000-4000-8000-000000000000"), 1),
+        ("a 400 flow object with no error on the password node", 400, kratos_flow(password_messages=[]), 1),
+        ("a 400 flow object with only an info message on the password node", 400,
+         kratos_flow(password_messages=[{"id": 1070001, "text": "Password", "type": "info"}]), 1),
+        ("429 signup_rate", 429, {"code": "signup_rate", "message": "too many sign-ups from your network; try again in an hour"}, 1),
+    ))
+    check("R.27", "the_open_probe_passes_only_on_kratos_refusing_the_password_of_its_own_flow_never_on_a_proxy_refusal", probe_problems("open", results))
+
+
+def signup_closed_probe_script(rig):
+    results = run_signup_probe("closed", (
+        ("the proxy's 403 invite", 403, {"code": "invite", "message": "registration is by invitation"}, 0),
+        ("a Kratos CSRF 403 with no code", 403, KRATOS_CSRF_REFUSAL, 1),
+        ("a 403 with another code", 403, {"code": "aal", "message": "x"}, 1),
+        ("an open host's Kratos 400 flow object", 400, kratos_flow(), 1),
+        ("a 200 that registered someone", 200, {"identity": {"id": "x"}, "session": None}, 1),
+    ))
+    check("R.29", "the_closed_probe_passes_only_on_the_proxys_invite_refusal_and_sends_a_password_kratos_refuses", probe_problems("closed", results))
 
 
 def smoke_open_mode_skips_the_invite(rig):
@@ -2905,7 +3009,7 @@ def main():
                 host_watcher_is_bounded_and_stoppable, host_chain_refuses_a_wide_window, host_record_on_a_fresh_host,
                 host_watcher_times_the_new_exchange, roll_u7_rerun_keeps_the_first_after_record,
                 roll_open_sign_up_is_a_rollout_input, roll_open_sign_up_is_refused_before_anything_changes,
-                signup_open_probe_script, smoke_open_mode_skips_the_invite)
+                signup_open_probe_script, smoke_open_mode_skips_the_invite, signup_closed_probe_script)
     for test in serial:
         run_one(test)
     from concurrent.futures import ThreadPoolExecutor
