@@ -1010,7 +1010,11 @@ before (`crates/fbx-api/src/launch_terms.rs:143-145`, `Start::AsBefore`). So:
   1x's play, which now writes the terms file. This happens before any tester is invited.
 - **Where the content comes from.** The builder's `deploy/aws/launch-terms.sh <key 1> <key 2>`
   writes plan 1z section 5's file to `~/.config/fbx/pilot-launch-terms.json` (0600) with the two
-  operator public keys, rising (fact 47). It takes the keys as 64 hex. Nothing else varies.
+  operator public keys, rising (fact 47), and `faucet_assets` `["USDT"]` (gap 5). It takes the
+  keys as 64 hex. Nothing else varies. The owner makes the keys with `ssh-keygen -t ed25519` on
+  his two devices and `fbx-operator key <file>.pub` prints each as 64 hex
+  (`docs/pilot-runbook.md`, "Operator keys and signed records", plan 1zq); tests use keys
+  OpenSSL generates, the same raw 32 bytes (fact 47).
 - **No cycle.** The file holds no wallet value (fact 34), so it needs nothing from W7. The order
   is: terms, relaunch, W5 again, W6, W7. W7 still follows W6, which writes the inventory with the
   new launch hash.
@@ -1052,8 +1056,9 @@ before (`crates/fbx-api/src/launch_terms.rs:143-145`, `Start::AsBefore`). So:
 - **Decision.** `rollout.sh`'s `leaf` and `ca_to` take the mode and owner per host: the exchange
   gets 0400 owned by the owner of `/opt/fbx/state/secrets` (as `internal.key` already is). The
   custody side stays as section 5's table says.
-- **The W5 gate.** It reads all five exchange files and all three custody files and fails on any
-  mode or owner other than the table's. Today it reads only the two keys (fact 39).
+- **The W5 gate.** It reads seven files, the exchange's four (`internal.key`, `internal.pem`,
+  `custody-ca.pem`, `operator-ca.pem`) and the custody side's three (`client.key`, `client.pem`,
+  `server-ca.pem`), and fails on any mode or owner other than the table's. Today it reads only the two keys (fact 39).
 - **Live fix.** The wipe removes today's files (fact 40), so W5 runs again after the relaunch.
   It makes a new server key, since a key is reused only when this rollout journaled its SHA-256
   and the file is there. The custody leaf and both CAs do not change. W5 takes no commit, and a
@@ -1230,7 +1235,7 @@ build 5's slices.
 | O | owner: two operator public keys (question 9); then `launch-terms.sh` writes the terms file | the file decodes: `python3 -I check/pilot_launch_terms.py --file ~/.config/fbx/pilot-launch-terms.json` | 0 |
 | 1x W1 | `pilot-rollout.sh p1-20261126 W1 C` | four digests | about 0.03 (one more image set) |
 | 1x W10 (new) | relaunch: refuse unless every Kratos identity is a smoke one (or the owner's `testers_told=yes`); journal the old journal's seq 1 and last seq (read only); `pilot-wipe.sh`; `pilot-play.sh C` (terms in, lifespan `24h`) | `/v1/markets` 200, and again after `RECORDS_OUTAGE`, as W8 asks; `/v1/rails` equals the pins (5.14's judge); `check/pilot_launch_terms.py --host` reads seq 1 and finds a format-2 launch equal to the file; Kratos `session.lifespan` `24h` | 0 |
-| W5 (again) | `rollout.sh c1-20261126 W5` at C | all eight files at section 5's mode and owner | 0 |
+| W5 (again) | `rollout.sh c1-20261126 W5` at C | all seven files at section 5's mode and owner | 0 |
 | W6 | `rollout.sh c1-20261126 W6 C`: the overlay alone | as before, plus `GET journal`'s `rails`, `limits` and `markets` equal the file (plan 1z section 7); `mainnet` false | 0 |
 | W7a (new) | `drill.sh keygen` writes `~/.config/fbx/pilot-cert-age.key` (0600) and `.pub` | both there; `.pub` is the key's recipient; neither existed before | 0 |
 | W7 | as before | as before | 0 |
@@ -1270,7 +1275,7 @@ Each row is a failing check first, then its code.
 | L.4 | `relaunch_refuses_a_host_with_a_tester_identity` (`check/pilot_rollout_selftest.py`: an identity that is not `smoke-*` stops 1x W10 before the wipe unless `testers_told=yes`, which is journaled; the journal's head is journaled first) | no guard |
 | L.6 | `the_terms_rule_runs_before_make_secrets` (`check/pilot_play.py`: on a fresh host with a terms file, the refusal check reads no `master_key` the same play made) | the rule after `make-secrets.sh` |
 | L.5 | `pilot_launch_terms_reads_seq_1_and_compares` (`check/pilot_launch_terms_selftest.py` on recorded lines: a format-2 launch equal to the file passes; a format-1 launch, other keys, other limits each fail) | no judge |
-| T5.1 | `w5_installs_exchange_files_0400_fbx_and_its_gate_reads_all_eight` (`check/pilot_cert_rollout_selftest.py`) | `install -m 0444 -o root` |
+| T5.1 | `w5_installs_exchange_files_0400_fbx_and_its_gate_reads_all_eight` (`check/pilot_cert_rollout_selftest.py`; the gate reads seven files, four exchange and three custody: the name's "eight" is kept so the check id does not change) | `install -m 0444 -o root` |
 | D.1 | `drill_container_has_no_swap_and_no_network`, **on the designated swap runner only** (a CI job with its own runner label, `swap`, on one host with active swap; its first step fails if `/proc/swaps` lists no device, never skips; inside, `memory.swap.max` 0, no interface but `lo`, `ulimit -c` 0; a planted write beyond the memory limit is killed and `memory.swap.current` stays 0). Which DL380 has swap is **OPEN** (`swapon --show` on each, not run here); the owner names it, else one gets a swap file | `--memory-swap` left out |
 | D.1b | `drill_container_works_without_host_swap_and_fails_closed` (ordinary CI, any runner: the drill container still reads `memory.swap.max` 0; `restore`'s judge, run on recorded `/proc/swaps` and cgroup files as the existing guard reads them (`deploy/pilot-cert/testnet4-wallet.sh:190-200`), accepts no swap device, accepts swap with `memory.swap.max` 0, refuses swap with `max`, and refuses an unreadable `/proc/swaps` or cgroup file) | the guard knows only `noswap` |
 | P.2 | `a_play_without_the_leaf_keys_keeps_the_custody_listeners` (`check/pilot_deploy.sh`: `pilot-play.sh` on a host with `custody-listeners.conf` and no keys is refused before Ansible) | the drop-in removed (fact 49) |
@@ -1298,9 +1303,11 @@ requests if a site needs a personal login, question 10, and naming the swap runn
     faucets. The custody launch terms list `faucet_assets` `["USDT"]` (16.2, gap 5). Option (a)
     needs 0.1 tBTC in the house per claim, which public faucets do not give. Slice FA and step
     W10d follow the answer (16.2, gap 5; 16.3).
-9. Which two Ed25519 keys sign this testnet journal (plan 1z question 1)? Default: two fresh
-   OpenSSL keys on your two devices. You send me only the two public keys (64 hex each); they
-   later sign the USDT `gain` and any `limits_change`.
+9. Which two Ed25519 keys sign this testnet journal (plan 1z question 1)? Default: the two
+   `ssh-keygen -t ed25519` keys of `docs/pilot-runbook.md`, "Operator keys and signed records"
+   (plan 1zq), one on each device. You send only the two `.pub` lines; `fbx-operator key`
+   prints each as the 64 hex `launch-terms.sh` takes. They later sign the USDT `gain` and any
+   `limits_change`.
 10. Wipe the pilot host's journal, identities and keys and relaunch with the terms, before any
     tester is invited (question 8)? Default: yes. Nothing of value is lost today.
 12. Run the drill in a container under the `docker` group, which is root on this box in effect?
