@@ -997,7 +997,7 @@ case "$step" in
   W5) run w5 ;;
   W6) run w6 ;;
   W7) run w7 ;;
-  W8) pin "${1:?W8 needs the commit}" ""; run w8 "$@" ;;
+  W8) if [ "$#" -ge 2 ]; then extra_args none "$@"; pin_roll "$@"; else pin "${1:?W8 needs the commit}" ""; fi; run w8 "$@" ;;
   W9) echo "W9 runs inside W8: Caddy asks for the certificate when the play starts it" >&2; exit 1 ;;
   rollback) rollback ;;
   probe) probe_host ;;

@@ -159,9 +159,9 @@ def judge(directory, spec, budget):
         signup = (directory / "signup-after.txt").read_text()
     except OSError:
         signup = ""
-    answer = {"invited": "403", "open": "400"}[sign_up]
-    if not re.search(rf"answered {answer}\b", signup):
-        j.fail("signup", f"an uninvited registration did not answer {answer} with sign-up {sign_up}: {signup.strip()[:120] or 'no answer'}")
+    answer, state = {"invited": ("403", "closed"), "open": ("400", "open")}[sign_up]
+    if not re.search(rf"answered {answer}\b", signup) or not re.search(rf"^PROVED sign-up {state}$", signup, re.M):
+        j.fail("signup", f"the sign-up probe did not prove sign-up {state} (an uninvited registration answered by {'Kratos with 400' if state == 'open' else 'the proxy with 403 invite'}): {signup.strip()[:160] or 'no answer'}")
     if fact(fac_a, "listeners") != LISTENERS:
         j.fail("listeners", f"listening sockets {fact(fac_a, 'listeners')}, want exactly {LISTENERS}")
     if fact(fac_a, "listen_settings") != "none":
