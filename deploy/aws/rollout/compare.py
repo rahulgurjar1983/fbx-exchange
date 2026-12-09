@@ -10,7 +10,7 @@ EXCHANGE_LISTENING = "FBX_LISTEN 127.0.0.1:8080"
 RUNNING = {"fbx-exchange-1": "fbx-exchange", "fbx-front-1": "fbx-front", "fbx-net-1": "fbx-front"}
 FILES = ("Caddyfile.pilot", "compose.yaml", "compose.identity.yaml", "compose.invites.yaml", "compose.cert.yaml", "compose.pilot.yaml",
          "compose.pilot-identity.yaml", "kratos.yml", "invites")
-SET_NAMES = ("FBX_HOLDER", "FBX_LEASE_MS", "FBX_LAUNCH_TERMS", "FBX_FEED_URL", "FBX_OPEN_REGISTRATION")
+SET_NAMES = ("FBX_HOLDER", "FBX_LEASE_MS", "FBX_LAUNCH_TERMS", "FBX_FEED_URL", "FBX_OPEN_REGISTRATION", "FBX_ACCOUNT_OPEN_MAX")
 
 
 def read(directory, phase, name):

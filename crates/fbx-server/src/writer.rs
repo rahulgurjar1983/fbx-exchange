@@ -16,7 +16,7 @@ use fbx_journal::{
     SNAPSHOT_FORMAT_2, Segment, SegmentKey, SkipReason, UtcMicros,
 };
 
-use crate::book::{Book, Confirmed, Final, Resume, Settled, Tx};
+use crate::book::{Admission, Book, Confirmed, Final, Resume, Settled, Tx};
 use crate::error::WriterError;
 use crate::ledgers::{
     ChainReading, Cut, DepositView, KeyView, Landing, Ledgers, RailState, Watch, WithdrawalState,
@@ -46,6 +46,52 @@ pub struct Markets {
     /// encoding-4 snapshot, which does not hold it, it is the snapshot's position: at or after
     /// the record that changed them, so that rule still holds.
     pub at: Option<Position>,
+    /// The live writer's cap on one account's open orders, `FBX_ACCOUNT_OPEN_MAX` (spec 1zu
+    /// section 10); not journaled. An account may hold the smaller of it and the limit in force.
+    pub account_open_max: Option<AccountOpenMax>,
+}
+
+/// A limit on the book's open orders below [`fbx_budget::BOOK_OPEN_MAX`] (spec 1zu section 6):
+/// from 1 to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BookOpenMax(usize);
+
+impl BookOpenMax {
+    /// The limit of `max` open orders; `None` outside 1 to [`fbx_budget::BOOK_OPEN_MAX`].
+    #[must_use]
+    pub fn new(max: usize) -> Option<Self> {
+        (1..=fbx_budget::BOOK_OPEN_MAX)
+            .contains(&max)
+            .then_some(Self(max))
+    }
+
+    /// The limit.
+    #[must_use]
+    pub const fn get(self) -> usize {
+        self.0
+    }
+}
+
+/// A cap on one account's open orders that the live writer applies to a new order (spec 1zu
+/// section 10): from 1 to [`AccountOpenMax::MOST`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AccountOpenMax(usize);
+
+impl AccountOpenMax {
+    /// The highest cap: the most open orders any market lets one account hold.
+    pub const MOST: usize = fbx_core::engine::EngineConfig::spec1().max_open_per_account;
+
+    /// The cap of `max` open orders; `None` outside 1 to [`AccountOpenMax::MOST`].
+    #[must_use]
+    pub fn new(max: usize) -> Option<Self> {
+        (1..=Self::MOST).contains(&max).then_some(Self(max))
+    }
+
+    /// The cap.
+    #[must_use]
+    pub const fn get(self) -> usize {
+        self.0
+    }
 }
 
 /// A request from an account, as the API hands it to the writer.
@@ -86,8 +132,9 @@ pub enum Request {
 pub struct Handled {
     /// The record the request created; for a repeated client order id, the first request's
     /// record; for a request that wrote nothing, the last record when it was answered. The
-    /// API replies once the archive has acknowledged it (Records 3); a transaction is never
-    /// split across segments, so that covers the whole transaction.
+    /// API replies once the archive has acknowledged it (Records 3). The archive cuts segments
+    /// at records, not transactions (`fbx_generation_end`, migration V17), so the transaction's
+    /// later records may be in the next segment.
     pub position: Position,
     /// The answer.
     pub answer: Answer,
@@ -115,6 +162,8 @@ pub struct Writer {
     asks: BTreeMap<String, BTreeSet<AccountId>>,
     pending: Option<Stopped>,
     stamp: Option<Box<Stamp>>,
+    book_open_max: usize,
+    account_open_max: Option<AccountOpenMax>,
 }
 
 /// A trusted clock reading for a `segment_confirmed`: its time and error, or `None` while the
@@ -497,6 +546,8 @@ impl Writer {
             asks: BTreeMap::new(),
             pending: None,
             stamp,
+            book_open_max: fbx_budget::BOOK_OPEN_MAX,
+            account_open_max: None,
         };
         writer.renew_now().await?;
         writer.found = writer.head();
@@ -510,6 +561,22 @@ impl Writer {
         Ok(writer)
     }
 
+    /// Lowers the most open orders the book may hold before the writer refuses a new order with
+    /// [`crate::Reason::BookFull`]; a start sets [`fbx_budget::BOOK_OPEN_MAX`], and no value
+    /// can raise it past that or refuse every order. Replay never checks it, so orders admitted
+    /// before it stay open. The exchange never calls it; tests fill a book with it.
+    pub const fn set_book_open_max(&mut self, max: BookOpenMax) {
+        self.book_open_max = max.get();
+    }
+
+    /// Caps the open orders one account may hold: a new order of an account that already holds
+    /// `max` is refused [`crate::Reason::TooManyOpen`], writing nothing, when `max` is below
+    /// the limit in force (spec 1zu section 10). A start sets no cap. Replay never checks it, so
+    /// a journal in which an account holds more replays unchanged.
+    pub const fn set_account_open_max(&mut self, max: Option<AccountOpenMax>) {
+        self.account_open_max = max;
+    }
+
     /// Handles one request at `now`, checked against `reference`.
     ///
     /// # Errors
@@ -517,8 +584,9 @@ impl Writer {
     /// Fails with [`WriterError::is_input`], changing nothing, if a number in the request is
     /// above 2^53 - 1, and with [`WriterError::is_refused`], changing nothing, if it opens an
     /// account starting with `ff`, the ledgers' prefix, that no account holds, under record
-    /// format 2, or if a mainnet journal refuses it, with its [`WriterError::reason`]. Any other
-    /// failure stops the writer.
+    /// format 2, or if a mainnet journal refuses it, or if it is a new order the live limits do
+    /// not take ([`crate::Reason::TooManyOpen`], [`crate::Reason::BookFull`], spec 1zu), with its
+    /// [`WriterError::reason`]. Any other failure stops the writer.
     pub async fn handle(
         &mut self,
         request: Request,
@@ -535,6 +603,15 @@ impl Writer {
             return Err(WriterError::refused(
                 "an account starting with ff, the ledgers' prefix, under record format 2",
             ));
+        }
+        if let Request::Place(place) = request {
+            self.book.admit(
+                &place,
+                Admission {
+                    book_open_max: self.book_open_max,
+                    account_open_max: self.account_open_max.map(AccountOpenMax::get),
+                },
+            )?;
         }
         let latch = self.stop.latch();
         let mut tx = Tx::new(self.chain.clone(), now);
@@ -1360,7 +1437,10 @@ impl Writer {
     /// 2, section 9).
     #[must_use]
     pub fn markets(&self) -> Markets {
-        self.book.markets()
+        Markets {
+            account_open_max: self.account_open_max,
+            ..self.book.markets()
+        }
     }
 
     fn running(&self) -> Result<(), WriterError> {

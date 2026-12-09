@@ -1624,6 +1624,7 @@
               "amount",
               "backup",
               "body",
+              "book_full",
               "changed_by_fill",
               "client_id",
               "clock",
@@ -2837,6 +2838,12 @@
         400
       ],
       "meaning": "The body is not JSON of the shape this route takes, a field is missing or of the wrong kind, or a query value is missing. A modify, cancel or cancel-all that sends an op field is refused too."
+    },
+    "book_full": {
+      "status": [
+        409
+      ],
+      "meaning": "The book already holds the most open orders the exchange takes. Nothing was written; cancel an order or try again later."
     },
     "changed_by_fill": {
       "status": [

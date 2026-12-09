@@ -280,6 +280,7 @@ FBX-Signature: 1b66fef158ef75ea6962ebc568617126178bc8b8c1b254e84c4fbb31149f8e50<
 <tr><td><code>amount</code></td><td>400</td><td>The withdrawal amount is not a valid decimal for the asset, is too small, or is more than the asset allows.</td></tr>
 <tr><td><code>backup</code></td><td>503</td><td>No verified backup position is known yet. Ask again after Retry-After.</td></tr>
 <tr><td><code>body</code></td><td>400</td><td>The body is not JSON of the shape this route takes, a field is missing or of the wrong kind, or a query value is missing. A modify, cancel or cancel-all that sends an op field is refused too.</td></tr>
+<tr><td><code>book_full</code></td><td>409</td><td>The book already holds the most open orders the exchange takes. Nothing was written; cancel an order or try again later.</td></tr>
 <tr><td><code>changed_by_fill</code></td><td>409</td><td>The order&#x27;s remaining size is not the size your modify expected, because a fill changed it. Read the open orders and decide again.</td></tr>
 <tr><td><code>client_id</code></td><td>400, 409</td><td>400: client_id is missing or out of range on a withdrawal. 409: this client_id was used before for a different withdrawal.</td></tr>
 <tr><td><code>clock</code></td><td>503</td><td>The exchange cannot trust its clock right now and wrote nothing. Ask again after Retry-After.</td></tr>

@@ -45,6 +45,11 @@
 //!   `true` lets any address register, under the per-network, per-address and daily limits of
 //!   `fbx_api::sign_up`, and then the invite file is not read. `false` keeps the invite file as
 //!   it is.
+//! - Optional: `FBX_ACCOUNT_OPEN_MAX`, a whole number from 1 to 200: the most open orders the
+//!   live writer lets one account hold, when it is below the limit in force (plan 1zu section
+//!   10). A new order past it is refused `too_many_open` and nothing is written; replay never
+//!   applies it, so changing or removing it never changes what the journal replays to. Unset,
+//!   the limit in force alone applies.
 //! - Optional: `FBX_LAUNCH_TERMS`, the path to a test journal's custody terms (spec 1z): an
 //!   owner-only JSON file of `operators`, `rails` and, both or neither, `limits` and `markets`.
 //!   An empty journal is launched at record format 2 with them; a journal launched with equal
@@ -160,7 +165,7 @@ use fbx_api::{
 use fbx_core::AccountId;
 use fbx_io::{JournalDb, SegmentStore};
 use fbx_journal::{Checkpoint, Generation, Position, Stop, UtcMicros, walk};
-use fbx_server::Writer;
+use fbx_server::{AccountOpenMax, Writer};
 use ipnet::IpNet;
 use rand::RngExt;
 use tokio_postgres::NoTls;
@@ -238,6 +243,7 @@ struct Settings {
     kratos: Option<(Kratos, SessionConfig)>,
     registration_invites: Option<std::path::PathBuf>,
     open_registration: bool,
+    account_open_max: Option<AccountOpenMax>,
 }
 
 fn setting(name: &str) -> Result<Option<String>, String> {
@@ -269,6 +275,15 @@ fn positive(name: &str, value: &str) -> Result<u64, String> {
         return Err(format!("{name} must be above 0"));
     }
     Ok(n)
+}
+
+fn account_open_max(value: &str) -> Result<AccountOpenMax, String> {
+    AccountOpenMax::new(number("FBX_ACCOUNT_OPEN_MAX", value)?).ok_or_else(|| {
+        format!(
+            "FBX_ACCOUNT_OPEN_MAX must be a whole number from 1 to {}, not {value:?}",
+            AccountOpenMax::MOST
+        )
+    })
 }
 
 fn lease_ms(value: &str) -> Result<u64, String> {
@@ -593,6 +608,10 @@ impl Settings {
                     ));
                 }
             },
+            account_open_max: setting("FBX_ACCOUNT_OPEN_MAX")?
+                .as_deref()
+                .map(account_open_max)
+                .transpose()?,
         };
         if settings.open_registration && settings.kratos.is_none() {
             return Err(
@@ -1791,7 +1810,8 @@ async fn run() -> Result<ExitCode, String> {
     .await?;
     trusted_after_the_take(&mut db, &clock, deadline).await?;
     let epoch = db.epoch();
-    let writer = Box::pin(start_writer(db, store, &clock, start)).await?;
+    let mut writer = Box::pin(start_writer(db, store, &clock, start)).await?;
+    writer.set_account_open_max(s.account_open_max);
     let config = app_config(&s);
     let keys = Box::pin(fenced_keys(
         keys_db,

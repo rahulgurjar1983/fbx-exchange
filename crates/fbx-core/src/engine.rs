@@ -1047,6 +1047,26 @@ impl Engine {
         Some((made, answer(reply, batch)))
     }
 
+    /// The open orders of every account, sealed or not.
+    #[must_use]
+    pub fn open_count(&self) -> usize {
+        self.live.len()
+    }
+
+    /// The open orders of one account, sealed or not.
+    #[must_use]
+    pub fn open_count_of(&self, account: AccountId) -> usize {
+        self.live.values().filter(|l| l.account == account).count()
+    }
+
+    /// Whether a new order of the account would reach the engine's checks of the order itself:
+    /// the account is open and not frozen, and no outcome's queued requests are still being
+    /// applied. Otherwise [`Engine::place`] rejects it for that.
+    #[must_use]
+    pub fn takes_orders_from(&self, account: AccountId) -> bool {
+        self.has_account(account) && !self.draining() && !self.frozen.contains(&account)
+    }
+
     /// Whether the account is open.
     #[must_use]
     pub fn has_account(&self, account: AccountId) -> bool {
