@@ -14,10 +14,16 @@ from datetime import datetime
 def when(text):
     m = re.fullmatch(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d+))?Z", text)
     return datetime.strptime(m.group(1), "%Y-%m-%dT%H:%M:%S").timestamp() + float("0." + (m.group(2) or "0")) if m else None
+armed = None
 for line in open(sys.argv[1]).read().splitlines():
+    a = re.match(r"\S+ WATCH armed; .*exchange started=([^; ]+)", line)
+    if a and armed is None:
+        armed = a.group(1)
     m = re.match(r"(\S+) FIRST markets 200 \(exchange .*started=(\S+) ", line)
-    if m and when(m.group(1)) and when(m.group(2)):
+    if m and armed is not None and m.group(2) != armed and when(m.group(1)) and when(m.group(2)):
         print(f"FACT serve_seconds {when(m.group(1)) - when(m.group(2)):.2f}")
+        print(f"FACT serve_started {m.group(2)}")
+        break
 PY
 fi
 tcp="$(docker exec "$exch" cat /proc/net/tcp /proc/net/tcp6)"

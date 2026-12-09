@@ -108,7 +108,9 @@ def judge(directory, spec, budget):
     if fact(fac_a, "watch_done") != "1":
         j.fail("serve", "the watcher had not finished, so the time to serve is unknown")
     elif serve is None:
-        j.fail("serve", "the watcher logged no first /v1/markets 200")
+        j.fail("serve", "time to serve not measured: the watcher logged no first /v1/markets 200 from an exchange started after the unit left active")
+    elif fact(fac_a, "serve_started") != fact(fac_a, "exchange_started"):
+        j.fail("serve", f"the time to serve was measured for the exchange started {fact(fac_a, 'serve_started')}, not the one running, started {fact(fac_a, 'exchange_started')}")
     elif not float(serve) < bound:
         j.fail("serve", f"served {serve} s after the process started, START_BOUND {bound:g} s")
     chain = read(directory, "after", "chain")
