@@ -784,7 +784,7 @@ follow() {
   out="$(host_script snapshots)"
   printf '%s\n' "$out" > "$rolldir/snapshots-$minutes.txt"
   [[ "$out" == *"restarts=0"* ]] || refuse "the exchange restarted after W8"
-  ! sed -n '/^SNAPSHOT_LOG_LINES:/,$p' <<<"$out" | grep -qi 'snapshot failed' || refuse "the exchange logged a failed records snapshot"
+  ! sed -n '/^SNAPSHOT_LOG_LINES:/,$p' <<<"$out" | grep -i 'snapshot failed' >/dev/null || refuse "the exchange logged a failed records snapshot"
   if [ "$minutes" = 70 ]; then
     epoch="$(sed -nE 's/^NEWEST_SNAPSHOT seq [0-9]+ time .* epoch ([0-9]+)$/\1/p' <<<"$out")"
     before_epoch="$(sed -nE 's/^LEASE ([0-9]+)\|.*/\1/p' "$rolldir/before/settings.txt")"
