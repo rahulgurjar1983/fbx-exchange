@@ -98,3 +98,24 @@ your approval; SSM Run Command (agent on the host, a tag-scoped policy) in place
 the rollout running on a GitHub-hosted runner, not the DL380s; the config-dir inputs (known hosts,
 tokens) moved to the host or to terraform output. Cost: the role and policy, an SSM path to
 every step that uses ssh, and a second place the live procedure runs. Not decided here.
+
+## 6. Follow-ups from p10 and p11
+
+Class B (deploy tooling). Proved only in `check/pilot_rollout_selftest.py` against its fake host.
+
+- #364: W1's one retry first waits for the box's io pressure avg60 to fall under the limit the
+  box check uses (20). The build's own load is what the old check saw. The wait is `io_calm_wait_s`
+  300, polled every `io_calm_every_s` 10, both at the top of `deploy/aws/pilot-rollout.sh`, with
+  the env overrides `FBX_PILOT_IO_WAIT` and `FBX_PILOT_IO_EVERY`. When the bound ends and the
+  pressure is still over, the box check refuses with its current message and exit code. Still one
+  retry, still only for the two named transients. U2 to C2 stays inside `before_age_max_s` (7200):
+  the longest path rises from 106 to 111 minutes.
+- #365 part 1: `all <commit> <input> --wait` sleeps until F1, F2 and F3 are due (15, 40 and 70
+  minutes after U7 began, the offsets `follow` already has), polling every `follow_every_s` 30
+  (`FBX_PILOT_FOLLOW_EVERY`), then goes on to U12. It adds no time: the wait ends at the step's
+  own due time, and a clock that stands before U7's start by more than the offset refuses. Without
+  the flag the run exits 75 as before.
+- #365 part 2 (the smoke marking its own feedback rows read) is left out. The only operator path,
+  `deploy/aws/pilot-feedback.sh`, marks every new row as listed and cannot select the smoke's;
+  marking selected rows needs a new privileged write script on the host. The issue stays open.
+- #360: `facts.sh` takes the last `WATCH armed` line and only `FIRST markets 200` lines after it.
