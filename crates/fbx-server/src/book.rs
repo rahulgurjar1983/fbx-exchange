@@ -20,6 +20,8 @@ use crate::ledgers::{
 use crate::writer::{Markets, RULE_VERSION, Request};
 
 #[cfg(test)]
+mod outcome_size_tests;
+#[cfg(test)]
 mod place_tests;
 #[cfg(test)]
 mod tests;

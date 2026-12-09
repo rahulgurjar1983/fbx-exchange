@@ -2,7 +2,7 @@ use fbx_core::engine::{Place, Reject, Reply, TimeInForce};
 use fbx_core::{AccountId, Lots, Price, Side};
 use fbx_journal::{Body, Record, UtcMicros};
 
-use super::{Book, Tx};
+use super::{Admission, Book, Tx};
 use crate::error::Reason;
 use crate::ledgers::Ledgers;
 use crate::writer::Request;
@@ -147,4 +147,42 @@ async fn a_closing_rail_answers_closing_to_every_order_whatever_else_is_wrong() 
         "the order accepted before the closing"
     );
     assert!(tx.records.is_empty(), "nothing is written");
+}
+
+fn place(account: AccountId, client_id: u64) -> Place {
+    Place {
+        account,
+        client_id,
+        side: Side::Buy,
+        price: Price::new(10_100_000),
+        lots: Lots::new(1),
+        tif: TimeInForce::GoodTillCancelled,
+    }
+}
+
+#[tokio::test]
+async fn a_full_book_answers_not_enrolled_and_rail_closing_first() {
+    let full = Admission {
+        book_open_max: 0,
+        account_open_max: None,
+    };
+    let reason = |book: &Book, place: Place| {
+        book.admit(&place, full)
+            .expect_err("a full book takes no new order")
+            .reason()
+    };
+    let (open, _) = mainnet(OPEN).await;
+    assert_eq!(
+        reason(&open, place(NOT_ENROLLED, 101)),
+        Some(Reason::NotEnrolled)
+    );
+    assert_eq!(reason(&open, place(ENROLLED, 101)), Some(Reason::BookFull));
+    let (closing, _) = mainnet(records().len()).await;
+    assert_eq!(
+        reason(&closing, place(ENROLLED, 101)),
+        Some(Reason::Closing)
+    );
+    closing
+        .admit(&place(ENROLLED, 1), full)
+        .expect("a repeated client order id answers its first answer");
 }

@@ -6369,6 +6369,26 @@ async fn an_invite_file_that_cannot_work_refuses_the_start_naming_the_setting() 
 }
 
 #[tokio::test]
+async fn an_account_open_max_outside_1_to_200_stops_the_start_naming_it() {
+    for (value, said) in [
+        ("0", "from 1 to 200"),
+        ("201", "from 1 to 200"),
+        ("-1", "not a number"),
+        ("twenty", "not a number"),
+        ("", "set but empty"),
+    ] {
+        let mut x = exchange_with(SYNCED, &[("FBX_ACCOUNT_OPEN_MAX", value)]).await;
+        let stderr = x.exit().await;
+        assert!(
+            stderr.contains("FBX_ACCOUNT_OPEN_MAX") && stderr.contains(said),
+            "{value:?}: {stderr}"
+        );
+    }
+    let mut x = exchange_with(SYNCED, &[("FBX_ACCOUNT_OPEN_MAX", "20")]).await;
+    x.serving().await;
+}
+
+#[tokio::test]
 async fn an_open_registration_setting_that_cannot_work_refuses_the_start_naming_the_setting() {
     let dir = tempfile::tempdir().expect("a directory");
     let csrf = write(dir.path(), "csrf.key", &"cd".repeat(32));

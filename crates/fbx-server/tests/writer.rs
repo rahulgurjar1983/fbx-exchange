@@ -25,9 +25,9 @@ use fbx_journal::{
     ledger_id, walk,
 };
 use fbx_server::{
-    AddressAsk, AttemptView, ChainReading, Cut, DepositState, DepositView, Disposed, KeyView,
-    Landing, Markets, Reason, Request, Resume, SNAPSHOT_FORMAT, Watch, WithdrawalState, Writer,
-    WriterError,
+    AccountOpenMax, AddressAsk, AttemptView, BookOpenMax, ChainReading, Cut, DepositState,
+    DepositView, Disposed, KeyView, Landing, Markets, Reason, Request, Resume, SNAPSHOT_FORMAT,
+    Watch, WithdrawalState, Writer, WriterError,
 };
 use fbx_test_db::{
     Dropped, RowCounter, advance_lease_clock, freeze_lease_clock, journal_rows_read,
@@ -17292,4 +17292,317 @@ async fn a_signed_record_right_after_a_generation_change_is_taken_alike_by_the_w
         "it used the snapshot"
     );
     assert_eq!(operator_reads(&restored), reads, "a restore reads the same");
+}
+
+async fn funded(writer: &mut Writer, accounts: &[AccountId]) {
+    for account in accounts {
+        handle(writer, Request::OpenAccount(*account)).await;
+        handle(writer, Request::Faucet(*account, 0)).await;
+    }
+}
+
+async fn try_handle(writer: &mut Writer, request: Request) -> Result<Reply, WriterError> {
+    writer
+        .handle(request, UtcMicros::new(T0 + 1_000), REF)
+        .await
+        .map(|handled| handled.answer.reply)
+}
+
+#[tokio::test]
+async fn an_order_at_the_book_open_limit_is_refused_book_full_and_one_below_it_is_accepted() {
+    let w = world().await;
+    let mut writer = w.start("a").await;
+    funded(&mut writer, &[A, B]).await;
+    writer.set_book_open_max(book_max(3));
+    let first = accepted(&mut writer, place(A, 1, Side::Buy, 9_900_001, 1)).await;
+    accepted(&mut writer, place(A, 2, Side::Buy, 9_900_002, 1)).await;
+    let third = try_handle(&mut writer, place(B, 1, Side::Buy, 9_900_003, 1))
+        .await
+        .expect("one below the limit takes an order");
+    assert!(matches!(third, Reply::Accepted { .. }), "{third:?}");
+    assert_eq!(writer.engine().open_count(), 3);
+    let head = writer.head();
+    let refused = try_handle(&mut writer, place(B, 2, Side::Buy, 9_900_004, 1))
+        .await
+        .expect_err("the book holds the most open orders it takes");
+    assert!(refused.is_refused(), "{refused}");
+    assert_eq!(refused.reason(), Some(Reason::BookFull), "{refused}");
+    assert_eq!(writer.head(), head, "a refusal writes nothing");
+    assert_eq!(writer.engine().open_count(), 3);
+    assert_eq!(
+        try_handle(&mut writer, place(A, 1, Side::Buy, 9_900_001, 1))
+            .await
+            .expect("a repeated client id answers the first answer at the limit"),
+        Reply::Accepted { order: first }
+    );
+    let replaced = try_handle(
+        &mut writer,
+        Request::Modify {
+            account: A,
+            order: first,
+            price: Price::new(9_900_010),
+            lots: Lots::new(1),
+            expected: Lots::new(1),
+        },
+    )
+    .await
+    .expect("a replacement swaps one order for one");
+    let Reply::Replaced { new, .. } = replaced else {
+        panic!("a replacement at the limit: {replaced:?}")
+    };
+    handle(
+        &mut writer,
+        Request::Cancel {
+            account: A,
+            order: new,
+        },
+    )
+    .await;
+    assert_eq!(writer.engine().open_count(), 2);
+    let retried = try_handle(&mut writer, place(B, 2, Side::Buy, 9_900_004, 1))
+        .await
+        .expect("a refused order was not remembered, so its client id may be sent again");
+    assert!(matches!(retried, Reply::Accepted { .. }), "{retried:?}");
+    assert_eq!(writer.engine().open_count(), 3);
+}
+
+#[tokio::test]
+async fn a_book_filled_to_the_limit_seals_clears_archives_and_restarts() {
+    let w = world().await;
+    let mut writer = w.start("a").await;
+    let accounts = [AccountId::new(11), AccountId::new(12), AccountId::new(13)];
+    let fourth = AccountId::new(14);
+    funded(
+        &mut writer,
+        &[accounts[0], accounts[1], accounts[2], fourth],
+    )
+    .await;
+    writer.set_book_open_max(book_max(600));
+    for (n, account) in accounts.iter().enumerate() {
+        for client_id in 1..=200_u64 {
+            let price = 9_000_000 + u64::try_from(n).expect("a count") * 200 + client_id;
+            accepted(&mut writer, place(*account, client_id, Side::Buy, price, 1)).await;
+        }
+    }
+    assert_eq!(writer.engine().open_count(), 600);
+    let refused = try_handle(&mut writer, place(fourth, 1, Side::Buy, 9_800_000, 1)).await;
+    assert_eq!(
+        refused
+            .expect_err("the 601st open order is refused")
+            .reason(),
+        Some(Reason::BookFull)
+    );
+    next_batch(&mut writer, 1).await;
+    writer.archive().await.expect("archive").expect("records");
+    let count = writer.records().await.expect("records").len();
+    writer.release().await.expect("a clean stop");
+    let again = w.start("b").await;
+    assert_eq!(again.records().await.expect("records").len(), count);
+    assert_eq!(again.engine().open_count(), 600);
+}
+
+fn book_max(n: usize) -> BookOpenMax {
+    BookOpenMax::new(n).expect("from 1 to BOOK_OPEN_MAX")
+}
+
+#[test]
+fn a_book_open_max_is_from_1_to_the_book_limit_and_an_account_open_max_from_1_to_200() {
+    assert_eq!(BookOpenMax::new(0), None, "0 would refuse every order");
+    assert_eq!(BookOpenMax::new(fbx_budget::BOOK_OPEN_MAX + 1), None);
+    assert_eq!(
+        BookOpenMax::new(fbx_budget::BOOK_OPEN_MAX).map(BookOpenMax::get),
+        Some(fbx_budget::BOOK_OPEN_MAX)
+    );
+    assert_eq!(AccountOpenMax::new(0), None);
+    assert_eq!(AccountOpenMax::new(201), None);
+    assert_eq!(AccountOpenMax::new(200).map(AccountOpenMax::get), Some(200));
+}
+
+fn open_max(n: usize) -> AccountOpenMax {
+    AccountOpenMax::new(n).expect("from 1 to 200")
+}
+
+fn refusal(result: Result<Reply, WriterError>) -> Option<Reason> {
+    let refused = result.expect_err("refused");
+    assert!(refused.is_refused(), "{refused}");
+    refused.reason()
+}
+
+#[tokio::test]
+async fn a_frozen_account_at_a_full_book_or_its_own_cap_is_answered_frozen() {
+    let w = world().await;
+    let mut writer = bound_writer(&w).await;
+    let deposit = btc(ADDRESS_A, 50_000, 1);
+    credit(&mut writer, BTC_RAIL, deposit.clone(), block(210))
+        .await
+        .expect("a credit");
+    accepted(&mut writer, place(A, 1, Side::Sell, 10_000_000, 1)).await;
+    remove(&mut writer, &deposit, 1)
+        .await
+        .expect("the credit's block left the chain");
+    handle(&mut writer, Request::OpenAccount(B)).await;
+    writer.set_book_open_max(book_max(writer.engine().open_count()));
+    assert_eq!(
+        handle(&mut writer, place(A, 2, Side::Sell, 10_000_000, 1)).await,
+        Reply::Rejected(Reject::Frozen),
+        "a full book does not hide the freeze"
+    );
+    let head = writer.head();
+    assert_eq!(
+        refusal(try_handle(&mut writer, place(B, 1, Side::Buy, 9_900_000, 1)).await),
+        Some(Reason::BookFull),
+        "an account that is not frozen meets the full book"
+    );
+    assert_eq!(writer.head(), head);
+    writer.set_book_open_max(book_max(fbx_budget::BOOK_OPEN_MAX));
+    writer.set_account_open_max(Some(open_max(1)));
+    assert_eq!(
+        handle(&mut writer, place(A, 3, Side::Sell, 10_000_000, 1)).await,
+        Reply::Rejected(Reject::Frozen),
+        "the account's own cap does not hide the freeze"
+    );
+}
+
+#[tokio::test]
+async fn an_account_at_its_open_max_is_refused_too_many_open_writing_nothing() {
+    let w = world().await;
+    let mut writer = w.start("a").await;
+    funded(&mut writer, &[A, B]).await;
+    writer.set_account_open_max(Some(open_max(2)));
+    let first = accepted(&mut writer, place(A, 1, Side::Buy, 9_900_001, 1)).await;
+    accepted(&mut writer, place(A, 2, Side::Buy, 9_900_002, 1)).await;
+    let head = writer.head();
+    assert_eq!(
+        refusal(try_handle(&mut writer, place(A, 3, Side::Buy, 9_900_003, 1)).await),
+        Some(Reason::TooManyOpen)
+    );
+    assert_eq!(writer.head(), head, "a refusal writes nothing");
+    assert_eq!(writer.engine().open_orders(A).len(), 2);
+    assert_eq!(
+        writer.engine().remembered(A, 3),
+        None,
+        "a refused client id is not remembered"
+    );
+    accepted(&mut writer, place(B, 1, Side::Buy, 9_900_004, 1)).await;
+    assert_eq!(
+        try_handle(&mut writer, place(A, 1, Side::Buy, 9_900_001, 1))
+            .await
+            .expect("a repeat answers its first answer at the cap"),
+        Reply::Accepted { order: first }
+    );
+    let replaced = handle(
+        &mut writer,
+        Request::Modify {
+            account: A,
+            order: first,
+            price: Price::new(9_900_010),
+            lots: Lots::new(1),
+            expected: Lots::new(1),
+        },
+    )
+    .await;
+    assert!(
+        matches!(replaced, Reply::Replaced { .. }),
+        "a replacement at the cap: {replaced:?}"
+    );
+    let Reply::CancelAll { cancelled, .. } = handle(&mut writer, Request::CancelAll(A)).await
+    else {
+        panic!("a cancel-all at the cap")
+    };
+    assert_eq!(cancelled.len(), 2);
+    let retried = try_handle(&mut writer, place(A, 3, Side::Buy, 9_900_003, 1))
+        .await
+        .expect("the refused client id places once there is room");
+    assert!(matches!(retried, Reply::Accepted { .. }), "{retried:?}");
+}
+
+#[tokio::test]
+async fn a_journal_past_the_account_open_max_replays_unchanged_and_the_account_places_again_below_it()
+ {
+    let w = world().await;
+    let mut writer = w.start("a").await;
+    funded(&mut writer, &[A]).await;
+    let mut orders = Vec::new();
+    for client_id in 1..=3_u64 {
+        orders.push(
+            accepted(
+                &mut writer,
+                place(A, client_id, Side::Buy, 9_900_000 + client_id, 1),
+            )
+            .await,
+        );
+    }
+    writer.release().await.expect("a clean stop");
+    let mut capped = w.start("b").await;
+    capped.set_account_open_max(Some(open_max(2)));
+    assert_eq!(
+        capped
+            .engine()
+            .open_orders(A)
+            .iter()
+            .map(|o| o.id)
+            .collect::<Vec<_>>(),
+        orders,
+        "a journal past the cap replays unchanged"
+    );
+    let head = capped.head();
+    assert_eq!(
+        refusal(try_handle(&mut capped, place(A, 4, Side::Buy, 9_900_004, 1)).await),
+        Some(Reason::TooManyOpen)
+    );
+    assert_eq!(capped.head(), head);
+    let replaced = handle(
+        &mut capped,
+        Request::Modify {
+            account: A,
+            order: orders[0],
+            price: Price::new(9_900_010),
+            lots: Lots::new(1),
+            expected: Lots::new(1),
+        },
+    )
+    .await;
+    assert!(matches!(replaced, Reply::Replaced { .. }), "{replaced:?}");
+    assert!(matches!(
+        handle(
+            &mut capped,
+            Request::Cancel {
+                account: A,
+                order: orders[1],
+            }
+        )
+        .await,
+        Reply::Cancelled { .. }
+    ));
+    assert_eq!(
+        refusal(try_handle(&mut capped, place(A, 4, Side::Buy, 9_900_004, 1)).await),
+        Some(Reason::TooManyOpen),
+        "two open orders are still at the cap"
+    );
+    assert!(matches!(
+        handle(
+            &mut capped,
+            Request::Cancel {
+                account: A,
+                order: orders[2],
+            }
+        )
+        .await,
+        Reply::Cancelled { .. }
+    ));
+    accepted(&mut capped, place(A, 4, Side::Buy, 9_900_004, 1)).await;
+    let records = capped.records().await.expect("records");
+    let open = capped.engine().open_orders(A);
+    capped.release().await.expect("a clean stop");
+    let uncapped = w.start("c").await;
+    assert_eq!(
+        uncapped.records().await.expect("records"),
+        records,
+        "a restart without the setting reads the same journal"
+    );
+    assert_eq!(
+        uncapped.engine().open_orders(A),
+        open,
+        "and replays it to the same orders"
+    );
 }

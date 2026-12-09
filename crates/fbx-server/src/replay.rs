@@ -1176,6 +1176,84 @@ mod tests {
         records
     }
 
+    fn journal_of_open_orders(orders: usize) -> Vec<Record> {
+        let time = UtcMicros::new(1_793_836_800_000_000);
+        let reference = Some(Price::new(10_000_000));
+        let (mut chain, launch) = Chain::launch(Generation::new(1), time, 1).expect("launch");
+        let listed = chain.append(time, None, Body::BookListed).expect("listing");
+        let mut records = vec![launch, listed];
+        let mut book = Book::new();
+        book.launched(time);
+        let per_account = 200;
+        for index in 0..orders {
+            let account = AccountId::new(
+                u128::try_from(index / per_account)
+                    .expect("a count")
+                    .checked_add(1)
+                    .expect("an id"),
+            );
+            let mut requests = Vec::new();
+            if index % per_account == 0 {
+                requests.push(Request::OpenAccount(account));
+                requests.push(Request::Faucet(account, 0));
+            }
+            requests.push(Request::Place(Place {
+                account,
+                client_id: u64::try_from(index % per_account)
+                    .expect("a count")
+                    .checked_add(1)
+                    .expect("an id"),
+                side: Side::Buy,
+                price: Price::new(
+                    9_000_000_u64
+                        .checked_add(u64::try_from(index).expect("a count"))
+                        .expect("a price"),
+                ),
+                lots: Lots::new(1),
+                tif: TimeInForce::GoodTillCancelled,
+            }));
+            for request in requests {
+                let mut tx = Tx::new(chain, time);
+                let answer = book.request(&mut tx, request, reference).expect("request");
+                assert!(!matches!(answer.reply, Reply::Rejected(_)), "{answer:?}");
+                chain = tx.chain;
+                records.extend(tx.records);
+            }
+        }
+        let mut tx = Tx::new(chain, time);
+        book.seal(
+            &mut tx,
+            UtcMicros::new(time.get().saturating_add(60_000_000)),
+            reference,
+        )
+        .expect("seal");
+        chain = tx.chain;
+        records.extend(tx.records);
+        let (outcome, fills) = book.compute().expect("compute");
+        let mut tx = Tx::new(chain, time);
+        book.settle(&mut tx, outcome, fills.as_ref(), 0)
+            .expect("settle");
+        records.extend(tx.records);
+        records
+    }
+
+    #[tokio::test]
+    async fn a_journal_with_more_open_orders_than_the_book_limit_replays_unchanged() {
+        let past = fbx_budget::BOOK_OPEN_MAX + 1;
+        let records = journal_of_open_orders(past);
+        let (_, book) = replay(&records, &mut Free)
+            .await
+            .expect("orders admitted before the limit replay");
+        let open: usize = (1..=past.div_ceil(200))
+            .map(|n| {
+                book.engine
+                    .open_orders(AccountId::new(u128::try_from(n).expect("a count")))
+                    .len()
+            })
+            .sum();
+        assert_eq!(open, past);
+    }
+
     #[tokio::test]
     async fn a_nonempty_batch_cannot_replay_a_no_trade_with_its_curve_removed() {
         let mut records = no_trade_journal(true);
