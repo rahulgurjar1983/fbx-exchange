@@ -755,8 +755,8 @@ one running, or the watcher unfinished, 23 chain gap, bad hash or
 bad prev, head not the row count, generation or archive walk changed, 24 an identity or key store
 account of the before-record gone, 25 an active Kratos session of the before-record gone before it
 expires, 26 open orders changed, 27 an uninvited
-registration not refused (403), 28 listening sockets other than exactly `127.0.0.1:8080` (exchange)
-and `*:8000`, `*:8443` (Caddy), a `*_LISTEN` setting or open registration on, 29 `host.env` or a
+registration not refused (403), or with `sign_up` open not answered 400 by Kratos, 28 listening sockets other than exactly `127.0.0.1:8080` (exchange)
+and `*:8000`, `*:8443` (Caddy), a `*_LISTEN` setting or open registration not as `sign_up` says, 29 `host.env` or a
 running container not on W1's digests or the lease not plus 1, 30 migrations not exactly the input's,
 31 a setting name, a `SET` count, a file hash or a systemd drop-in changed that the input does not
 expect, 32 the play recap failed or changed other tasks than the input's, 33 the logs after the
@@ -773,7 +773,7 @@ token, cookie or address. Open orders stay an exact comparison: an order a teste
 cancels between U2 and W8 stops U7 with 26. Then compare `OPEN_GTC_ORDERS` in `before/record.txt`
 and `after/record.txt` with the journal's `order_accepted`, `order_cancelled` and `fill` rows
 after the before-record's `J_HEAD`: if every difference is a tester's own order, nothing was
-lost and the owner decides how to go on; the command has no override. There is no rollback, wipe or open sign-up in this command; section G of the p9
+lost and the owner decides how to go on; the command has no override. There is no rollback or wipe in this command, and it changes sign-up only as the input's `sign_up` says; section G of the p9
 procedure stays a manual one-way door.
 
 The time to serve counts only an exchange whose start differs from the start of the exchange that
@@ -911,14 +911,26 @@ account: tell the tester a lost device on an open account means a new account an
 balance is lost, have them cancel open orders, then run `abandon`. A way back in that keeps the
 account is issue #187.
 
-Open registration (class B, 2026-12-04) is off unless the play says `invites_enforced=false`; that
-writes `FBX_OPEN_REGISTRATION=true` to `/opt/fbx/host.env` and restarts the stack, and any other
-play writes `false`. The invite list stays mounted and is not read while it is on. The limits
-that hold with it on (numbers in `crates/fbx-budget`, enforced in `crates/fbx-api/src/sign_up.rs`):
-sign-ups per network and per hour, emailed codes per address and per network and per hour, and
-for the whole exchange a day's ceiling for new sign-ups, for emailed codes, for faucet claims and
-for feedback. A full day answers "paused, try again tomorrow" until 00:00 UTC. Check SES sending
-statistics for the first days before widening anything.
+Open registration (class B, 2026-12-04) is a key of the reviewed rollout input, never a hand step.
+Set `"sign_up": "open"` in the input file to open sign-up and `"sign_up": "invited"`, or leave the key
+out, to close it; the next `all` run passes `invites_enforced=false` to the play (which writes
+`FBX_OPEN_REGISTRATION=true` to `/opt/fbx/host.env`) or the default, and U7 proves the result: the
+host's setting, and a read-only probe that sends one registration of a `.invalid` address with a
+one-character password (open answers 400 from Kratos and creates nothing; invited answers 403).
+`all` refuses `"open"` at U1 when the host runs custody listeners, and any other value of
+`sign_up` before the first step. `pilot-rollout.sh <id> probe` prints `PROBE sign-up open` or
+`closed`. The invite list stays mounted and is not read while sign-up is open.
+
+What to watch in the first days (numbers in `crates/fbx-budget`, enforced in
+`crates/fbx-api/src/sign_up.rs`). The day ceilings are 200 sign-ups, 1,000 emailed codes, 500
+faucet claims and 2,000 feedback messages, counted per UTC day in the identity database; read
+today's with `ssh admin@<ip> sudo docker exec -u postgres fbx-postgres-1 psql -X -At -d identity -c
+"SELECT kind, n FROM daily_count WHERE day = current_date"` (kinds `registrations`, `emails`,
+`faucet`, `feedback`). A full day answers "paused, try again tomorrow" until 00:00 UTC. Check SES
+sending statistics (`aws --profile fbx-pilot sesv2 get-account` for the sending quota and
+`aws --profile fbx-pilot cloudwatch get-metric-statistics` for Bounce and Complaint, or the SES
+console's reputation page) each day before widening anything. The per-network and per-address hourly
+limits are in memory and reset when the stack restarts.
 
 Feedback is in the identity database, not the journal. Read what is new, once:
 `ssh admin@<ip> sudo /opt/fbx/deploy/pilot-feedback.sh`; everything again with `... pilot-feedback.sh all`.

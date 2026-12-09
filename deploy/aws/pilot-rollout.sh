@@ -3,7 +3,7 @@ set -euo pipefail
 shopt -s inherit_errexit
 umask 077
 for tool in awk aws base64 bash curl cut date dig docker gh git grep mktemp paste python3 sed sha256sum sort ssh shred stat tr; do command -v "$tool" >/dev/null || { echo "$tool is required" >&2; exit 1; }; done
-usage="usage: deploy/aws/pilot-rollout.sh <rollout id> W1 <commit> | W2 | W3 | W4 | W5 | W6 | W7 | W8 <commit> | rollback | probe | all <commit> <input file> [--wait] | U1 .. U12, C1, C2 <commit> <input file> | F1 .. F3 <commit> <input file> [--wait]"
+usage="usage: deploy/aws/pilot-rollout.sh <rollout id> W1 <commit> | W2 | W3 | W4 | W5 | W6 | W7 | W8 <commit> [input file] | rollback | probe | all <commit> <input file> [--wait] | U1 .. U12, C1, C2 <commit> <input file> | F1 .. F3 <commit> <input file> [--wait]"
 id="${1:?$usage}"
 step="${2:?$usage}"
 shift 2
@@ -260,7 +260,14 @@ else:
 PY
 }
 w8() {
-  local commit="${1:?W8 needs the commit}" ip got answer wait_s every end url outage_ms first budget="$here/../../crates/fbx-budget/src/lib.rs"
+  local commit="${1:?W8 needs the commit}" ip got answer wait_s every end url outage_ms first budget="$here/../../crates/fbx-budget/src/lib.rs" signup=invited open_args=()
+  if [ -n "${2:-}" ]; then
+    signup="$(python3 -I "$here/rollout/input.py" "$2" sign_up)" || refuse "the input file $2 is not acceptable"
+  fi
+  if [ "$signup" = open ]; then
+    done_ok U1 || refuse "the input opens sign-up and U1 has not passed: U1 refuses a host with custody listeners before anything changes"
+    open_args=(invites_enforced=false)
+  fi
   outage_ms="$(sed -nE 's/^pub const RECORDS_OUTAGE: Duration = ms\(([0-9_]+)\);$/\1/p' "$budget" | tr -d _)"
   [[ "$outage_ms" =~ ^[0-9]+$ ]] || refuse "$budget holds no RECORDS_OUTAGE in ms; W8 cannot tell how long the exchange answers before its records check"
   ip="$(tf output -raw exchange_public_ip)"
@@ -272,7 +279,7 @@ w8() {
   poll_live "$rolldir/w8-outage.txt" &
   w8_poller=$!
   trap 'if [ -n "${w8_poller:-}" ]; then kill "$w8_poller" 2>/dev/null || true; fi' EXIT
-  FBX_PILOT_DOMAIN="$domain" FBX_PILOT_PHASE=certification bash "$here/pilot-play.sh" "$commit" 2>&1 | tee "$rolldir/w8.log"
+  FBX_PILOT_DOMAIN="$domain" FBX_PILOT_PHASE=certification bash "$here/pilot-play.sh" "$commit" ${open_args[@]+"${open_args[@]}"} 2>&1 | tee "$rolldir/w8.log"
   wait_s="${FBX_PILOT_READY_WAIT:-$ready_wait_s}"
   every="${FBX_PILOT_READY_EVERY:-$ready_every_s}"
   end=$(( $(date +%s) + wait_s ))
@@ -628,6 +635,7 @@ idle_box() {
 digest_of() {
   aws ecr describe-images --region us-east-1 --repository-name "$1" --image-ids "imageTag=$2" --query 'imageDetails[0].imageDigest' --output text
 }
+sign_up_of() { python3 -I "$here/rollout/input.py" "$1" sign_up; }
 fact_of() { sed -nE "s/^FACT $2 (.*)$/\1/p" <<<"$1" | head -1; }
 u1() {
   local facts repo want line container ref same
@@ -640,6 +648,10 @@ u1() {
   evidence "$commit" >/dev/null
   [ "$(git -C "$root" show "$commit:deploy/aws/pilot-release")" = "$from" ] || refuse "deploy/aws/pilot-release at $commit does not name the input's from, $from"
   facts="$(host_script facts "$id")"
+  if [ "$(sign_up_of "$input")" = open ]; then
+    line="$(fact_of "$facts" listen_settings)"
+    [ "$line" = none ] || refuse "the input opens sign-up, but the host runs custody listeners (listen_settings: ${line:-missing}); pilot-play.sh refuses open sign-up with custody keys and there is no decision to allow it"
+  fi
   for repo in "${repos[@]}"; do
     want="$(digest_of "$repo" "$from")"
     line="$(grep -F "FACT image ${image_var[$repo]}=" <<<"$facts" || true)"
@@ -756,7 +768,7 @@ u7() {
     if [ -f "$rolldir/compare.txt" ]; then cp "$rolldir/compare.txt" "$rolldir/compare-$stamp.txt"; fi
   fi
   printf '%s\n' "$facts" > "$rolldir/after/facts.txt"
-  python3 -I "$root/check/pilot_signup_closed.py" "https://$domain" > "$rolldir/signup-after.txt" 2>&1 || true
+  python3 -I "$root/check/pilot_signup_$(case "$(sign_up_of "$input")" in open) echo open ;; *) echo closed ;; esac).py" "https://$domain" > "$rolldir/signup-after.txt" 2>&1 || true
   if [ ! -f "$rolldir/after/taken" ]; then
     for name in record settings pgstate sessions snapshots; do
       host_script "$name" > "$rolldir/after/$name.txt"
@@ -778,7 +790,9 @@ u8() {
 }
 u9() {
   roll_args "$@"
-  python3 -I "$root/check/pilot_rollout_smoke.py" "https://$domain" | tee "$rolldir/smoke.txt"
+  local mode=()
+  if [ "$(sign_up_of "$input")" = open ]; then mode=(open); fi
+  python3 -I "$root/check/pilot_rollout_smoke.py" "https://$domain" ${mode[@]+"${mode[@]}"} | tee "$rolldir/smoke.txt"
   pass "the temporary identity registered, verified, signed in at aal2 and was removed; no faucet, no order"
 }
 u10() {
@@ -940,7 +954,7 @@ all() {
 }
 
 probe_host() {
-  local name out rc failed=0 head="" verdict args tz
+  local name out rc failed=0 head="" verdict args tz signup=""
   for name in facts disk feedback-count settings snapshots sessions pgstate record chain backup; do
     case "$name" in
       facts) args=("$id") ;;
@@ -958,6 +972,7 @@ probe_host() {
     rc=0
     out="$(on_host sudo -n bash -s -- "${args[@]}" < "$here/rollout/host/$name.sh" 2>&1)" || rc=$?
     if [ "$name" = pgstate ]; then head="$(sed -nE 's/^J_HEAD ([0-9]+)$/\1/p' <<<"$out")"; fi
+    if [ "$name" = facts ]; then signup="$(sed -nE 's/^FACT open_registration (.*)$/\1/p' <<<"$out")"; fi
     echo "== $name.sh ${args[*]} (exit $rc)"
     printf '%s\n' "$out"
     if [ "$rc" != 0 ]; then
@@ -967,6 +982,7 @@ probe_host() {
     fi
     if [ "$verdict" = ok ]; then echo "PROBE $name PASS"; else echo "PROBE $name FAIL: $verdict"; failed=1; fi
   done
+  case "$signup" in true) echo "PROBE sign-up open" ;; false | unset) echo "PROBE sign-up closed" ;; *) echo "PROBE sign-up FAIL: FACT open_registration is '$signup'"; failed=1 ;; esac
   tz="$(TZ=Australia/Sydney date +%z)"
   case "$tz" in +1000 | +1100) echo "PROBE operator-tz PASS: TZ=Australia/Sydney gives $tz" ;; *) echo "PROBE operator-tz FAIL: TZ=Australia/Sydney gives $tz"; failed=1 ;; esac
   [ "$failed" = 0 ] || { echo "FAIL probe: a host script did not run or returned a required fact empty" >&2; exit 1; }

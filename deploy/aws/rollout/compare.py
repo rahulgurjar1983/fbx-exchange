@@ -154,18 +154,24 @@ def judge(directory, spec, budget):
         b, a = value(rec_b, key), value(rec_a, key)
         if j.both("orders", key, b, a) and strip(b) != strip(a):
             j.fail("orders", f"{key} {b} -> {a}")
+    sign_up = spec.get("sign_up", "invited")
     try:
         signup = (directory / "signup-after.txt").read_text()
     except OSError:
         signup = ""
-    if not re.search(r"answered 403\b", signup):
-        j.fail("signup", f"an uninvited registration did not answer 403: {signup.strip()[:120] or 'no answer'}")
+    answer = {"invited": "403", "open": "400"}[sign_up]
+    if not re.search(rf"answered {answer}\b", signup):
+        j.fail("signup", f"an uninvited registration did not answer {answer} with sign-up {sign_up}: {signup.strip()[:120] or 'no answer'}")
     if fact(fac_a, "listeners") != LISTENERS:
         j.fail("listeners", f"listening sockets {fact(fac_a, 'listeners')}, want exactly {LISTENERS}")
     if fact(fac_a, "listen_settings") != "none":
         j.fail("listeners", f"listener settings {fact(fac_a, 'listen_settings')}")
-    if fact(fac_a, "open_registration") not in ("false", "unset"):
-        j.fail("listeners", f"FBX_OPEN_REGISTRATION is {fact(fac_a, 'open_registration')}")
+    wanted = ("true",) if sign_up == "open" else ("false", "unset")
+    if fact(fac_a, "open_registration") not in wanted:
+        j.fail("listeners", f"FBX_OPEN_REGISTRATION is {fact(fac_a, 'open_registration')}, want {' or '.join(wanted)} with sign-up {sign_up}")
+    was = "open" if fact(fac_b, "open_registration") == "true" else "closed"
+    if was != ("open" if sign_up == "open" else "closed"):
+        j.notes.append(f"sign-up: {was} -> {'open' if sign_up == 'open' else 'closed'}")
     try:
         w1 = sorted(ln for ln in (directory / "w1-images.env").read_text().split() if ln)
     except OSError:

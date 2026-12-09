@@ -19,9 +19,18 @@ def need(ok, what):
         raise RuntimeError(what)
 
 
+def mode_of(argv):
+    if not 1 <= len(argv) <= 2 or not argv[0].startswith("https://") or (len(argv) == 2 and argv[1] not in ("invited", "open")):
+        sys.exit("usage: pilot_rollout_smoke.py <https origin> [invited|open]")
+    return argv[1] if len(argv) == 2 else "invited"
+
+
+def invite_commands(mode, run):
+    return [] if mode == "open" else [f"sudo -n /opt/fbx/deploy/pilot-smoke-invite.sh add {run}"]
+
+
 def main():
-    if len(sys.argv) != 2 or not sys.argv[1].startswith("https://"):
-        sys.exit("usage: pilot_rollout_smoke.py <https origin>")
+    mode = mode_of(sys.argv[1:])
     origin = sys.argv[1].rstrip("/")
     config = Path(os.environ.get("FBX_PILOT_CONFIG", Path.home() / ".config" / "fbx"))
     pilot = ps.Pilot(origin, config)
@@ -31,10 +40,11 @@ def main():
     since = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime())
     rc = 1
     try:
-        pilot.ssh(f"sudo -n /opt/fbx/deploy/pilot-smoke-invite.sh add {run}")
+        for command in invite_commands(mode, run):
+            pilot.ssh(command)
         c = k.Client(pilot.auth)
         status, _ = k.submit(c, "registration", k.start(c, "registration"), {"method": "password", "traits": {"email": address}, "password": password})
-        need(status == 200, f"the invited smoke address registers ({status})")
+        need(status == 200, f"the {'uninvited' if mode == 'open' else 'invited'} smoke address registers ({status})")
         key, _, code = pilot.code(address, since)
         need(code is not None, "the verification mail arrives")
         flow = k.start(c, "verification")
