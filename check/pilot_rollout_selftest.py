@@ -2688,6 +2688,88 @@ def roll_host_scripts_are_files(rig):
     check("R.15", "the_host_scripts_are_repo_files_with_no_comment_address_or_key_path", problems)
 
 
+BUILD5_INPUT = AWS / "rollout" / "inputs" / "p12-1zb-build5.json"
+BUILD5_SOURCES = {"The stack's unit": "fbx-pilot.service", "The script that makes the secrets": "make-secrets.sh",
+                  "The stack's files": "compose.pilot-terms.yaml"}
+
+
+def play_names():
+    import yaml
+    play = yaml.safe_load((AWS / "ansible" / "pilot.yml").read_text())[0]
+
+    def expand(tasks):
+        found = []
+        for task in tasks:
+            imported = task.get("ansible.builtin.import_tasks")
+            found += expand(yaml.safe_load((AWS / "ansible" / imported).read_text())) if imported else [task]
+        return found
+    return expand(play["tasks"]), play.get("handlers") or []
+
+
+def build5_after(text, name):
+    if name == "settings":
+        text = text.replace("HOST_ENV_NAMES FBX_A,FBX_B,FBX_OPEN_REGISTRATION", "HOST_ENV_NAMES FBX_A,FBX_B,FBX_TERMS_COMPOSE")
+        text = text.replace("EXCH_ENV_NAMES FBX_A,FBX_B,FBX_OPEN_REGISTRATION,", "EXCH_ENV_NAMES FBX_A,FBX_B,")
+        text = text.replace("SET FBX_OPEN_REGISTRATION 2", "SET FBX_OPEN_REGISTRATION 0")
+        return text.replace("FILE_SHA compose.pilot-identity.yaml 7e57ab1e55667788", f"FILE_SHA compose.pilot-identity.yaml {FILES['compose.pilot-identity.yaml']}")
+    if name == "pgstate":
+        return text.replace("REFINERY 18,19,20,21", "REFINERY 18,19,20")
+    if name == "record":
+        return text.replace("REFINERY 21", "REFINERY 20")
+    if name == "facts":
+        return text.replace("FACT identity_migrations 1,9,10", "FACT identity_migrations 1,9")
+    return text
+
+
+def roll_build5_input(rig):
+    problems = []
+    if not BUILD5_INPUT.is_file():
+        check("B.1", "the_rollout_after_build_5_expects_the_terms_setting_and_the_unit_tasks",
+              [f"{BUILD5_INPUT.relative_to(ROOT)} does not exist: the first all rollout after build 5 has no input that expects FBX_TERMS_COMPOSE and the unit's tasks"])
+        return
+    spec = json.loads(BUILD5_INPUT.read_text())
+    tasks, handlers = play_names()
+    names = {t.get("name") for t in tasks} | {h.get("name") for h in handlers}
+    for name in spec.get("expected_changed_tasks", []):
+        if name not in names:
+            problems.append(f"the input expects the task {name!r}, which pilot.yml does not have")
+    by_name = {t.get("name"): t for t in tasks}
+    for name, source in BUILD5_SOURCES.items():
+        task = json.dumps(by_name.get(name) or {})
+        if source not in task:
+            problems.append(f"pilot.yml's {name!r} no longer copies {source}, so the input's reason to expect it is gone")
+        elif name not in spec.get("expected_changed_tasks", []):
+            problems.append(f"the input does not expect {name!r}, which copies {source}, changed by build 5")
+    settings = (by_name.get("The stack's settings") or {}).get("ansible.builtin.copy", {}).get("content", "")
+    if "FBX_TERMS_COMPOSE=" not in settings:
+        problems.append("the play's host.env no longer writes FBX_TERMS_COMPOSE")
+    if spec.get("expected_new_settings") != ["FBX_TERMS_COMPOSE"]:
+        problems.append(f"the input expects the new settings {spec.get('expected_new_settings')}, not ['FBX_TERMS_COMPOSE']")
+    play = "PLAY [The pilot site] ***\n" + "".join(f"{'RUNNING HANDLER' if n == 'Restart the stack' else 'TASK'} [{n}] ***\nchanged: [pilot]\n"
+                                                    for n in spec.get("expected_changed_tasks", []))
+    play += f"TASK [Anything unchanged] ***\nok: [pilot]\nPLAY RECAP ***\npilot : ok=60 changed={len(spec.get('expected_changed_tasks', []))} unreachable=0 failed=0 skipped=12 rescued=0 ignored=0\n"
+    p11 = json.loads((AWS / "rollout" / "inputs" / "p11-20261210.json").read_text())
+    for label, given, want_pass in (("build 5's input", spec, True), ("p11's input", p11, False)):
+        r = RollRig(rig.tmp / label.split()[0].replace("'", ""))
+        r.input.write_text(json.dumps({**given, "from": FROM_SHA}))
+        (r.fake / "play-output").write_text(play)
+        for name, content in canned("after", r.commit).items():
+            (r.fake / "host" / "after" / f"{name}.txt").write_text(build5_after(content, name))
+        bad = run_to_w8(r)
+        if bad:
+            problems.append(f"{label}: {bad}")
+            continue
+        rc, out, err = r.go()
+        u7 = [l for l in r.record("r") if l["step"] == "U7" and l["event"] == "end"]
+        compared = r.config / "pilot-rollout-r" / "compare.txt"
+        said = text(compared) if compared.exists() else ""
+        if want_pass and (rc != 75 or not u7 or u7[-1].get("exit") != 0):
+            problems.append(f"{label}: the rollout of build 5's changes did not pass U7 and stop at the first follow-up: {rc} {u7[-1:]} {(out + err)[-400:]}")
+        if not want_pass and (not u7 or u7[-1].get("exit") == 0 or "FBX_TERMS_COMPOSE" not in out + err + said):
+            problems.append(f"{label}: U7 did not stop naming FBX_TERMS_COMPOSE, so the check does not show the input is what carries it: {rc} {u7[-1:]} {(out + err)[-300:]}")
+    check("B.1", "the_rollout_after_build_5_expects_the_terms_setting_and_the_unit_tasks", problems)
+
+
 def run_one(test):
     with tempfile.TemporaryDirectory() as tmp:
         try:
@@ -2717,7 +2799,7 @@ def main():
                 roll_backup_fresh_at_c2, roll_waits_are_bounded, roll_close_recounts_and_reruns, roll_outage_measured, roll_probe,
                 roll_host_script_arguments, host_scripts_fail_hard, host_facts_read_the_host, host_backup_takes_its_start_from_the_last_backup,
                 host_watcher_is_bounded_and_stoppable, host_chain_refuses_a_wide_window, host_record_on_a_fresh_host,
-                host_watcher_times_the_new_exchange, roll_u7_rerun_keeps_the_first_after_record)
+                host_watcher_times_the_new_exchange, roll_u7_rerun_keeps_the_first_after_record, roll_build5_input)
     for test in serial:
         run_one(test)
     from concurrent.futures import ThreadPoolExecutor
