@@ -35,7 +35,7 @@ def needs():
     steps = {
         "W4": play + [CERT_HOST],
         "W5": tools_of(CERT / "cert-ca.sh") + [CERT_HOST],
-        "W6": tools_of(AWS / "pilot-play.sh") + [CERT_HOST],
+        "W6": tools_of(AWS / "pilot-play.sh") + tools_of(CERT / "cert-ca.sh") + [CERT_HOST],
         "W7": [CERT_HOST],
         "W8": TOOLS.search(restore[0]).group(1).split(),
         "W9": tools_of(CERT / "tf.sh"),
