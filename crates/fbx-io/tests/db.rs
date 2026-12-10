@@ -3270,9 +3270,13 @@ async fn install_refuses_a_journal_whose_floor_is_above_this_release() {
     );
 }
 
-const INTENDED_DIFFERENCES: &[i32] = &[];
+/// The named differences between V22 and V21's answers; each has its own test of that name.
+const INTENDED_DIFFERENCES: &[&str] =
+    &["an_array_v21_refuses_at_its_first_line_and_too_large_to_check_in_the_bound_times_out"];
 const APPEND_FUZZ_SEED: u64 = 0x375_0021_0022;
 const APPEND_FUZZ_ARRAYS: i32 = 20_000;
+const APPEND_FUZZ_V21_ACCEPTS: i64 = 6_171;
+const APPEND_FUZZ_V21_MULTI_LINE_ACCEPTS: i64 = 4_263;
 
 #[tokio::test]
 async fn v22_and_v21_agree_on_generated_lines() {
@@ -3410,17 +3414,24 @@ async fn seed_append_fuzz_journal(
 async fn assert_append_fuzz_results(admin: &Client, database_time: Duration) {
     let counts = admin
         .query_one(
-            "SELECT sum(compared), sum(v21_accepted) FROM pg_temp.append_counts",
+            "SELECT sum(compared), sum(v21_accepted), sum(v21_accepted_multi) \
+             FROM pg_temp.append_counts",
             &[],
         )
         .await
         .expect("the number of arrays actually compared");
     let compared: i64 = counts.get(0);
     let accepted: i64 = counts.get(1);
-    assert_eq!(compared, i64::from(APPEND_FUZZ_ARRAYS));
-    assert!((1..compared).contains(&accepted));
+    let multi: i64 = counts.get(2);
     eprintln!(
-        "seed {APPEND_FUZZ_SEED:#x}, {compared} arrays, {accepted} V21 accepts, database {database_time:?}"
+        "seed {APPEND_FUZZ_SEED:#x}, {compared} arrays, {accepted} V21 accepts, \
+         {multi} of them of more than one line, database {database_time:?}"
+    );
+    assert_eq!(compared, i64::from(APPEND_FUZZ_ARRAYS));
+    assert_eq!(
+        (accepted, multi),
+        (APPEND_FUZZ_V21_ACCEPTS, APPEND_FUZZ_V21_MULTI_LINE_ACCEPTS),
+        "the seeded generator still reaches the same accepted arrays"
     );
     let differences: Vec<_> = admin
         .query(
@@ -3438,11 +3449,10 @@ async fn assert_append_fuzz_results(admin: &Client, database_time: Duration) {
             )
         })
         .collect();
-    let ids: Vec<_> = differences.iter().map(|(id, ..)| *id).collect();
-    assert_eq!(
-        ids.as_slice(),
-        INTENDED_DIFFERENCES,
-        "{:?}",
+    assert!(
+        differences.is_empty(),
+        "the fuzz runs without a transaction bound and so meets none of {INTENDED_DIFFERENCES:?}: \
+         {:?}",
         differences.get(..differences.len().min(12))
     );
 }
@@ -3835,4 +3845,66 @@ async fn a_small_and_a_large_append_in_one_session_run_one_plan_that_holds_neith
             "no plan carries a value of either call"
         );
     }
+}
+
+async fn first_line_refused(
+    db: &Db,
+    epoch: i64,
+    lines: usize,
+) -> (Option<(String, String)>, Option<(String, String)>) {
+    let mut lines = raw_append_lines(&records(u64::try_from(lines).expect("a count")));
+    lines[0] = lines[0].replacen(r#""seq":1,"#, r#""seq":2,"#, 1);
+    let bound = format!(
+        "SET transaction_timeout = {}",
+        millis(fbx_budget::WRITER_TRANSACTION_BOUND)
+    );
+    let code = |e: tokio_postgres::Error| {
+        e.as_db_error()
+            .map(|d| (d.code().code().to_owned(), d.message().to_owned()))
+    };
+    let writer_role = connect(&db.writer_url).await;
+    writer_role.batch_execute(&bound).await.expect("the bound");
+    let v22 = writer_role
+        .execute("SELECT fbx_append($1, $2)", &[&epoch, &lines])
+        .await
+        .err()
+        .and_then(code);
+    let admin = connect(&db.admin_url).await;
+    admin.batch_execute(&bound).await.expect("the bound");
+    let v21 = admin
+        .execute("SELECT fbx_append_v21($1, $2)", &[&epoch, &lines])
+        .await
+        .err()
+        .and_then(code);
+    (v22, v21)
+}
+
+#[tokio::test]
+async fn an_array_v21_refuses_at_its_first_line_and_too_large_to_check_in_the_bound_times_out() {
+    assert_eq!(
+        INTENDED_DIFFERENCES,
+        ["an_array_v21_refuses_at_its_first_line_and_too_large_to_check_in_the_bound_times_out"]
+    );
+    let db = fresh().await;
+    let w = writer(&db, "a", MAX_LEASE).await;
+    let (v22, v21) = first_line_refused(&db, w.epoch(), 1_000).await;
+    assert_eq!(
+        v21,
+        Some((
+            "FB003".to_owned(),
+            "chain break at 2: an empty journal starts with a launch".to_owned()
+        ))
+    );
+    assert_eq!(
+        v22, v21,
+        "an array above the pilot's largest outcome gets V21's answer"
+    );
+    let (v22, v21) = first_line_refused(&db, w.epoch(), 60_000).await;
+    assert_eq!(
+        (v22.map(|(code, _)| code), v21.map(|(code, _)| code)),
+        (Some("25P04".to_owned()), Some("FB003".to_owned())),
+        "V22 checks the whole array before V21's loop finds the first line's error"
+    );
+    let admin = connect(&db.admin_url).await;
+    assert!(journal_lines(&admin).await.is_empty());
 }
