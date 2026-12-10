@@ -529,7 +529,9 @@ class SystemdHost:
         up = sh(self.name, f"for i in $(seq 1 {BOUND_S}); do s=$(systemctl is-system-running 2>/dev/null || true); "
                 "case $s in running|degraded) echo $s; exit 0 ;; esac; sleep 1; done; systemctl list-jobs; exit 1", check=False, timeout=BOUND_S + 30)
         if up.returncode != 0:
-            fail(f"systemd did not come up in the Debian 13 host {self.name}: {(up.stdout + up.stderr)[-800:]}")
+            state = docker("inspect", "-f", "{{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}} error={{.State.Error}}", self.name, check=False)
+            logs = docker("logs", "--tail", "40", self.name, check=False)
+            fail(f"systemd did not come up in the Debian 13 host {self.name}: {(up.stdout + up.stderr)[-800:]}; container {(state.stdout + state.stderr).strip()}; its last lines: {(logs.stdout + logs.stderr)[-1500:]}")
 
     def invocations(self, *units):
         r = sh(self.name, " && ".join(f"systemctl show -p InvocationID --value {u}" for u in units), check=False)
@@ -1007,6 +1009,10 @@ def interrupted_first_play(run, image):
     check("L.9", "an_interrupted_first_play_reruns_with_its_terms", problems)
 
 
+LEFTOVER_CALLS = [["ps", "-aq", "--filter", "label=com.docker.compose.project=fbx"],
+                  ["network", "ls", "-q", "--filter", "label=com.docker.compose.project=fbx"]]
+
+
 def unit_calls(host):
     r = sh(host.name, "cat /var/log/docker.calls 2>/dev/null; rm -f /var/log/docker.calls", check=False)
     return [json.loads(line) for line in r.stdout.splitlines() if line]
@@ -1048,10 +1054,10 @@ def unit_follows_host_env(run, image, problems):
     custody_files = ["-f", "compose.pilot-custody.yaml"]
     terms_words = TERMS_FILES.split()
     for label, files in (("no terms", want_base), ("terms", want_base + terms_words), ("custody and terms", want_base + custody_files + terms_words)):
-        want = [["compose", "-p", "fbx", *files, "up", "-d", "--no-build", "--remove-orphans"], ["compose", "-p", "fbx", *files, "down"]]
+        want = [*LEFTOVER_CALLS, ["compose", "-p", "fbx", *files, "up", "-d", "--no-build", "--remove-orphans"], ["compose", "-p", "fbx", *files, "down"]]
         if calls.get(label) != want:
-            problems.append(f"with {label} the real unit ran docker {calls.get(label)}, not {want}")
-    return {label: [c[0][i + 1] for i, w in enumerate(c[0]) if w == "-f"] for label, c in calls.items() if c}
+            problems.append(f"with {label} the real unit ran docker {calls.get(label)}, not {want}: a start must first clear the networks a failed up left, only when no container of the project exists (issue #380)")
+    return {label: [u[i + 1] for i, w in enumerate(u) if w == "-f"] for label, c in calls.items() for u in [next((x for x in c if x[:1] == ["compose"]), [])] if c}
 
 
 def terms_follow_the_hosts_file(run, image, play_problems):

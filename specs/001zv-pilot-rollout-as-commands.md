@@ -182,3 +182,51 @@ play already exist, so the rollout only passes it. Nothing new is hand-rolled bu
   before-record and the after-record. The fix there allows an order or session change only when
   journal rows after the before-record or a Kratos logout explain it; it is needed before the second
   rollout with sign-up open.
+
+## 8. Issue #380: the stack's networks, and closing a W8 recovered by hand
+
+Class B (deploy tooling), written after rollout p12-20261211 lost the pilot for 2 min 20 s.
+
+Why two networks were fixed: plan 1b gives the host's chrony `cmdallow` for the stack's `default`
+and `clock` networks alone, so the exchange (in `net`'s namespace) can read chrony's error over UDP
+323 and nothing else can. The other three networks had no address, and Docker took one from its
+default pools (172.17.0.0/16 to 172.31.0.0/16 in /16s, then 192.168.0.0/16 in /20s; measured in
+Debian 13's Docker 26.1.5). The pools rotate: after networks are removed, the next one is not the
+lowest free range (measured: 18 networks made and removed, the next took 192.168.96.0/20). So
+whether an auto network lands on 172.20.0.0/16 before `fbx_default` exists depends on the host's
+history and Compose's order, and a failed `up` leaves its networks for every retry.
+
+Plan, in four parts:
+
+1. Every network of the host stacks gets a fixed /24 in 10.231.0.0/16, outside every default pool,
+   the default VPC (172.31.0.0/16) and docker0, so no auto network anywhere on the host can take it
+   first: `default` 10.231.0.0/24 and `clock` 10.231.1.0/24 (`compose.cert.yaml`, both the try
+   host and the pilot), `identity-admin` .2, `identity-store` .3 and `mail-out` .4
+   (`compose.pilot-identity.yaml`, pilot only). The local compose files keep Docker's pools: CI runs
+   several projects of them on one daemon, and fixed ranges there would collide. chrony takes
+   commands from the two new ranges and, for one release, from the old two, because the play
+   restarts chrony early and the running stack keeps its old addresses until the play's own
+   restart; the next release drops them.
+2. `check/pilot_compose.py` 1.8 merges every file list the repo runs on a host (the unit, the
+   custody drop-in, the terms overlay, both, the try host's unit) and fails when a network has no
+   subnet, two overlap, one overlaps a default pool or the VPC, or chrony does not take commands
+   from every network `net` reaches the host through.
+3. `check/pilot_networks.py` (part `host`) runs the pilot stack's networks on a Debian 13 test host
+   with its own Docker: Kratos's networks made first as on 2026-12-10, then ten `down`/`up`
+   cycles; and the unit's next start after a failed `up` left the old networks.
+4. The unit gets `ExecStartPre=-` that removes this project's networks only when the project has no
+   container; Docker itself refuses to remove a network with a running endpoint, and the `-` keeps a
+   refused removal from blocking a start.
+
+Closing a W8 recovered by hand: W8 refuses to run again once its play reached `Restart the stack`
+and failed (exit 44), so its log and outage record stay. `W8R <commit> <input> <file>` records what
+was done (the file), checks the host runs W1's images and serves through the records window,
+appends the outage to `w8-outage.txt` and journals `budget breached`. After W8R, U7 compares as
+usual and exits 45 when only the play family fails: not a pass. `all` goes on after U7's 45 only
+when W8R passed, so U8 to F3 run, and U12 writes the recovery into the record and the
+`pilot-release` pull request.
+
+Build or buy (searched 2026-12-11): the standard fixes are an explicit, non-overlapping subnet per
+network or `default-address-pools` in `daemon.json`; Docker has no setting that orders Compose's
+network creation. The first is taken: the host's daemon configuration stays Debian's default, and
+the stack carries its own addresses.
