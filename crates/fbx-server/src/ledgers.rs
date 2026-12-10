@@ -736,6 +736,12 @@ pub(crate) const HOUSE_CANCEL_LATER: &str =
 pub(crate) const REHEARSAL_LATER: &str =
     "a rehearsal journal waits for plan 1zr's later slices: its snapshot (S5)";
 
+/// Why the writer refuses plan 1zs's five-key `limits` (with `deposit_day`) until the slice that
+/// books it (plan 1zs section 4, slice 1). Slice 0 reads and writes the form; the writer that
+/// enforces it comes later.
+pub(crate) const DEPOSIT_DAY_LATER: &str =
+    "a limits map with deposit_day waits for plan 1zs's slice 1";
+
 /// The refusal of a pilot-rules `deposit_address` that is not signed by both operators.
 pub(crate) const SEAT_SIGNED: &str =
     "a pilot-rules deposit address carries both operators' signatures";
@@ -1133,6 +1139,9 @@ fn check_pilot_caps(limits: &Limits, exact: bool) -> Result<(), WriterError> {
 pub(crate) fn check_pilot_launch(terms: &Custody, launch: bool) -> Result<(), WriterError> {
     if terms.is_rehearsal() {
         return Err(WriterError::refused(REHEARSAL_LATER));
+    }
+    if terms.limits().has_deposit_day() {
+        return Err(WriterError::refused(DEPOSIT_DAY_LATER));
     }
     if terms.is_mainnet() {
         if !launch {
@@ -2540,6 +2549,9 @@ impl Ledgers {
         let CustodyEvent::LimitsChanged { limits, nonce, .. } = event else {
             return Err(WriterError::refused("not a limits_changed"));
         };
+        if limits.has_deposit_day() {
+            return Err(WriterError::refused(DEPOSIT_DAY_LATER));
+        }
         self.verify_signed(event, generation)?;
         if self.nonces.contains(nonce) {
             return Err(WriterError::refused(
@@ -9112,6 +9124,7 @@ mod tests {
         assert_not_a_refusal(result, "a failure reversal");
     }
 
+    mod deposit_day;
     mod sweeps;
     mod zr;
 }

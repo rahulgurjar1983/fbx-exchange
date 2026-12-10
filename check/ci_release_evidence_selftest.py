@@ -11,7 +11,7 @@ SCRIPT = HERE / "ci_release_evidence.sh"
 FIXTURES = HERE / "fixtures" / "ci_release_evidence"
 REPO = "repos/{owner}/{repo}"
 RUNS = f"{REPO}/actions/workflows/ci.yml/runs?branch=main&status=completed&per_page=100"
-FULL_JOBS = ["changes", "docs", "quick", "check", "selftests", "docker-smoke", "page-main", "page-funds", "deploy-records",
+FULL_JOBS = ["changes", "docs", "quick", "check", "selftests", "docker-smoke", "page-main", "page-funds", "deploy-records", "deploy-host",
              "deploy-node", "deploy-cert", "fuzz-smoke", "upgrade-rehearsal", "ci-gate"]
 TARGET = "f83d0a087d035ce066c5c2ca1f6760834e7acd47"
 EARLIER = "e74ad09fc7f3b059769745fcf8a0b9f57710bf35"

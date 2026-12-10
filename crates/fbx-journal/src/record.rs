@@ -698,6 +698,7 @@ impl Body {
                 ));
             }
         };
+        custody.check_deposit_day_form()?;
         Ok(Self::Launch {
             rule_version: w.rule_version,
             custody: Some(custody),
@@ -719,6 +720,12 @@ impl Body {
             &w.markets,
             w.faucet_assets.as_deref(),
         )?;
+        if custody.limits().has_deposit_day() {
+            return Err(JournalError::new(
+                "a limits map with deposit_day exists only in a pilot-rules journal, and a format_upgrade is never one",
+                "format_upgrade",
+            ));
+        }
         if custody
             .rails()
             .iter()

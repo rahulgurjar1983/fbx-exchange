@@ -15,8 +15,8 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 fails=0
 cases=0
-all="check deploy-cert deploy-node deploy-records docker-smoke fuzz-smoke page-funds page-main quick selftests upgrade-rehearsal"
-full_pr="check deploy-cert deploy-node deploy-records docker-smoke fuzz-smoke page-funds page-main quick selftests"
+all="check deploy-cert deploy-host deploy-node deploy-records docker-smoke fuzz-smoke page-funds page-main quick selftests upgrade-rehearsal"
+full_pr="check deploy-cert deploy-host deploy-node deploy-records docker-smoke fuzz-smoke page-funds page-main quick selftests"
 
 g() { git -C "$repo" -c user.name=selftest -c user.email=selftest@invalid -c commit.gpgsign=false "$@"; }
 
@@ -99,10 +99,10 @@ fresh; put deploy/front/site/app.css "body { margin: 0 }"; head="$(commit page)"
 pr "(a) only deploy/front/site/app.css: the page class, none of check, deploy or fuzz" "page-main page-funds"
 
 fresh; put deploy/front/site/index.html; head="$(commit page-index)"
-pr "the page's index.html, which the records suite's pilot front check serves and fingerprints" "page-main page-funds deploy-records"
+pr "the page's index.html, which the records suite's pilot front check serves and fingerprints" "page-main page-funds deploy-records deploy-host"
 
 fresh; put deploy/front/site/vendor/qrcode.js; head="$(commit page-vendor)"
-pr "a vendored page file, which the records suite's pilot front check serves" "page-main page-funds deploy-records"
+pr "a vendored page file, which the records suite's pilot front check serves" "page-main page-funds deploy-records deploy-host"
 
 fresh; put specs/x.md; head="$(commit docs)"
 pr "(b) only specs/x.md: the docs class" ""
@@ -159,7 +159,7 @@ fresh; put check/new_helper.py; head="$(commit check-helper)"
 pr "a new file under check/ that no entry names: FULL" "$full_pr"
 
 fresh; put deploy/aws/main.tf changed; head="$(commit aws)"
-pr "deploy/aws: the three offline deployment suites and the checks that read deploy/aws" "deploy-records deploy-node deploy-cert docker-smoke page-main selftests"
+pr "deploy/aws: the three offline deployment suites and the checks that read deploy/aws" "deploy-records deploy-host deploy-node deploy-cert docker-smoke page-main selftests"
 
 fresh; put deploy/pilot/ansible/node.yml; head="$(commit pilot-node)"
 pr "deploy/pilot: the node suite and the cert suite, which reads it" "deploy-node deploy-cert"
@@ -171,13 +171,13 @@ fresh; put check/pilot_cert.sh; head="$(commit cert-suite)"
 pr "the cert suite's own script: that suite alone" "deploy-cert"
 
 fresh; put check/pilot_deploy.sh; head="$(commit records-suite)"
-pr "the records suite's own script: that suite alone" "deploy-records"
+pr "the records suite's own script: that suite alone" "deploy-records deploy-host"
 
 fresh; put docs/pilot-runbook.md changed; head="$(commit runbook)"
-pr "the pilot runbook, which a Rust test and the records suite read" "check deploy-records"
+pr "the pilot runbook, which a Rust test and the records suite read" "check deploy-records deploy-host"
 
 fresh; put specs/001zb-pilot-custody-deploy.md; head="$(commit plan-1zb)"
-pr "plan 1zb, which the records and cert suites read" "deploy-cert deploy-records"
+pr "plan 1zb, which the records and cert suites read" "deploy-cert deploy-records deploy-host"
 
 fresh; put check/page_e2e.py; head="$(commit page-check)"
 pr "the browser suite's driver, which the identity check imports" "page-main page-funds docker-smoke"

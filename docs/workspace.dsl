@@ -117,7 +117,7 @@ workspace "fbx-exchange" "A frequent batch auction exchange: matching, API, reco
             }
             ci = container "CI" "On a pull request only the jobs its change class needs (format, lints, tests against real PostgreSQL and MinIO, spec checks, the browser suite, the Docker smoke, the offline deployment suites, a seeded journal fuzz smoke); a quick job on each push to main; everything nightly, including the pilot release upgraded to the candidate on its own volumes; the daily dependency audit and journal fuzzing on the DL380 runner, one issue per advisory or crash" "GitHub Actions" {
                 properties {
-                    "ci" "changes, docs, quick, check, selftests, docker-smoke, page-main, page-funds, deploy-records, deploy-node, deploy-cert, fuzz-smoke, upgrade-rehearsal, ci-gate, daily-audit, daily-audit-file, fuzz-journal, fuzz-journal-file"
+                    "ci" "changes, docs, quick, check, selftests, docker-smoke, page-main, page-funds, deploy-records, deploy-host, deploy-node, deploy-cert, fuzz-smoke, upgrade-rehearsal, ci-gate, daily-audit, daily-audit-file, fuzz-journal, fuzz-journal-file"
                 }
                 testdb = component "fbx-test-db" "The tests' databases, each dropped when its test ends, so the test server's data fits in memory" "Rust" {
                     properties {

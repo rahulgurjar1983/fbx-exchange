@@ -22,7 +22,7 @@ vectors and plants through the release binary, also replays this plan's (slice 0
 | Owned by | Records, keys and state |
 | --- | --- |
 | **1zr** | `launch.pilot_rules` and the rehearsal journal's definition; `sweep_requested`, `top_up_requested`, `attempt_execution_failed`; `index`, `nonce` and `operators` on `deposit_address`; `index` on `house_address`; `gas` on completions, paid-twice records, resolutions and failure spenders; house operations on the attempt kinds; per-sender nonces; encoding-4 `pilot` fields `house_operations`, `executions`, `indices`, `sender_nonces`; `record_lines_pilot_eth.json` |
-| **1zs (this plan)** | the `limits` key `deposit_day`; the pilot launch values and maxima of `deposit_day`, `day`, `exchange_day` and `net` (section 3.3; they replace 1m's 50,000 pins, which 1zr's vectors use until this plan's slice 0); classification step 4 and the credit-out rule; R1, R1x, R2, R3 and the high-water time; encoding-4 `pilot` fields `time_high`, `deposit_day`, `deposit_daily`, and `time` on each `pilot.authorizations` entry |
+| **1zs (this plan)** | the `limits` key `deposit_day`; the pilot launch values and maxima of `deposit_day`, `day`, `exchange_day` and `net` (section 3.3; they replace 1m's 50,000 pins, which 1zr's vectors use until this plan's slice 0); classification step 4 and the credit-out rule; R1, R1x, R2, R3 and the high-water time; encoding-4 `pilot` fields `deposit_day`, `deposit_daily`, and `time` and `time_high` on each `pilot.authorizations` entry |
 
 **No contradiction with 1zr, by construction:**
 
@@ -30,12 +30,13 @@ vectors and plants through the release binary, also replays this plan's (slice 0
   carries "the pilot's exact values" (1zr section 3): after this plan's slice 0 those are section
   3.3's launch values, five keys per asset, in both kinds of pilot-rules journal.
 - **Launch fields.** 1zr adds `pilot_rules`; this plan adds none (only the `limits` member).
-- **Encoding 4.** This plan's three `pilot` fields are appended after 1zr's four (`sender_nonces`
+- **Encoding 4.** This plan's two `pilot` fields are appended after 1zr's four (`sender_nonces`
   last), so 1zr's order stands.
-- **Vectors.** Slice 0 regenerates, in its tests commit, `record_lines_mainnet.json` (after 1zr's S1
-  regeneration) and both journals of `record_lines_pilot_eth.json` (`mainnet_usdt`,
-  `rehearsal_sepolia`) with five-key `limits` and the new launch values, and adds the `deposit_day`
-  journal of 3.2 to `record_lines_pilot_eth.json` as a third, rehearsal, journal. Each new named check
+- **Vectors.** Slice 0 regenerates, in its tests commit, the rehearsal journal of
+  `record_lines_pilot_eth.json` (`rehearsal_sepolia`) with five-key `limits` and the new launch
+  values, and adds the `deposit_day` journal of 3.2 to it as a third, rehearsal, journal. The
+  mainnet-rails journals (`record_lines_mainnet.json`, `mainnet_usdt`) keep their four-key form
+  until slice 1 (section 4, slice 0 build choices). Each new named check
   gets a plant in 1zr's pilot-eth plant set, with its valid control, per 1zr section 9's rule.
 - **House operations.** 1zr's sweeps and top-ups move no N, `day` or `exchange_day` (1zr section 4),
   and they move no `deposit_day` either: they are not credits to an account. R1 to R3 apply to
@@ -165,8 +166,10 @@ the owner's device or, if it is lost, his seed words loaded into a second device
 is the journal's **high-water time** at that record (the latest record `time` from the
 authorization up to and including that record) minus the `time` of its `attempt_authorized` record.
 It never goes down, so once an attempt has expired it stays expired, even after a clock step back.
-Replay keeps the high-water time as one number, and encoding 4's `pilot` map carries it
-(`time_high`). Both are the writer's trusted clock (spec 1m section 2, "Trusted time"), so replay computes
+The age is never negative: the authorization's own `time` is in the range. Replay keeps one
+high-water time per authorization, and encoding 4 carries it on each `pilot.authorizations` entry
+(`time_high`, beside `time`); it stops moving at the attempt's `withdrawal_prepared`, after which
+the age decides nothing. Both are the writer's trusted clock (spec 1m section 2, "Trusted time"), so replay computes
 the same age. Record times are not monotone across service steps (`last_stamp` is reset each step,
 `crates/fbx-api/src/service.rs:1146`), so a clock step back only makes an attempt look younger, and a
 step forward expires it early, for good: both are safe.
@@ -238,7 +241,8 @@ the completion as for any completion (spec 1c). Both operators resume the rail o
 is clean.
 
 **Snapshot.** Encoding 4's `pilot.authorizations` entries gain `time` (the authorization record's
-time), so a restore computes the age as replay does. This is a step-0 format change (slice 0).
+time) and `time_high` (its high-water time at the snapshot's position), so a restore computes the
+age as replay does. This is a step-0 format change (slice 0).
 
 ## 3. Part B: the caps
 
@@ -323,8 +327,9 @@ have sent to `over_limit` is refused; an `over_limit` entry is refused when neit
 nor `deposit_day` (step 4) lacked room at its position.
 
 **Snapshot.** Encoding 4's `pilot` map (pilot-rules state, `crates/fbx-server/src/encoding4.rs:1624-1667`;
-a rehearsal journal's snapshot carries it too, 1zr section 5) gains three fields, appended after
-1zr's `sender_nonces`: `time_high` (2.4), `deposit_day` (pairs [`asset`, `amount`] for
+a rehearsal journal's snapshot carries it too, 1zr section 5) gains two fields, appended after
+1zr's `sender_nonces` (2.4's per-authorization `time` and `time_high` sit in `authorizations`):
+`deposit_day` (pairs [`asset`, `amount`] for
 `BTC` and `USDT`: the values in force) and `deposit_daily` (pairs [`account`, `asset`, map `day`
 (uint), `amount`]: the sum for the UTC day of the account's newest credit of the asset; no entry
 before its first credit). The top-level `limits` stays four members wide, so test-journal snapshots
@@ -443,7 +448,7 @@ not limit it more than any seat. The limits are the bot's own (plan 1zl, policy 
 Each slice is plan → failing tests (their own commit) → code. Each test below fails on today's main
 for the reason given. Days are agent-days, Codex rounds included (class A caps at four).
 
-### Slice 0: the format gate (Python only; fbx-exchange `check/` and vectors), 3 days
+### Slice 0: the format gate (fbx-exchange `check/`, vectors, the journal crate's reading, the writer's refusal), 3 days
 
 Built on top of 1zr S0 (section 0). Tests, in `check/journal_lines_selftest.py` (1zr's pilot-eth
 plant set, each plant after its valid control) and the regenerated vectors:
@@ -457,12 +462,79 @@ plant set, each plant after its valid control) and the regenerated vectors:
 - `a_removed_credit_gives_no_deposit_day_room_back`; `a_clock_step_back_over_midnight_adds_to_the_newer_day`.
 - `an_unprepared_send_older_than_an_hour_is_never_prepared` (R1), `only_a_cancel_follows_an_expired_send` (R2),
   `a_request_on_a_rail_with_an_expired_attempt_is_refused` (R3), `a_late_cancel_is_taken`.
-- The encoding-4 oracle: `pilot` with `deposit_day`, `deposit_daily` and authorization `time`.
+- The encoding-4 oracle: `pilot` with `deposit_day`, `deposit_daily` and authorization `time` and `time_high`.
 
 Wrong builds to try (each must turn a test red): count removals as giving room back; use the day of
 arrival, not the record's `time`; apply step 4 before `unknown_origin`; let a `suspense_credited`
 skip `deposit_day`; measure the age from the `withdrawal_prepared`'s parent instead of the
 authorization's `time`; apply R1 to a cancel; keep the 50,000 maxima.
+
+**Slice 0 build choices (2026-12-07).** Each choice below was made on the reading that cannot
+lose or strand money. No pilot-rules journal can launch before gate G5, which waits on slices 0,
+1 and 2 (`crates/fbx-api/src/launch_terms.rs`, `read`: a mainnet journal's terms are refused).
+Slice 2 is in that list because the line checker enforces R1 to R3 on every pilot-rules journal
+from this slice, and the writer only from slice 2: a writer that launched before slice 2 could
+journal a preparation the checker refuses. A second switch guards it:
+`check/journal_lines.py` states `UNPREPARED_AGE_WRITER_LATER = True`, and the guard test below fails
+while it is true and the launch path takes a mainnet or rehearsal journal's terms. Slice 2 sets it
+`False` in the commit that teaches the writer R1 to R3.
+
+- **The stage decision: no new stage; a second, independent switch.** 1zr S2's `STAGES` are one
+  line, S1, S2, `final`, and 1zr S4 sets `final` when the writer books gas. This slice's form
+  cannot be a fourth stage on that line: the writer replays every mainnet vector and refuses a
+  launch whose caps are not today's 50,000 pins (`check_pilot_caps`, `ledgers.rs`), so a
+  five-key mainnet vector may land only in slice 1, which teaches the writer the new caps, and
+  slice 1 may land before or after 1zr S4. So `MAINNET_FILE_STAGE` stays `S2`, `STAGES` is
+  unchanged, and `check/journal_lines.py` states the new axis as `DEPOSIT_DAY_MAINNET_LATER =
+  True`. While it is true, a journal whose rails are mainnet keeps the four-key `limits` and the
+  50,000 pins at every stage (the four-key form is required, the five-key form refused), in
+  `record_lines_mainnet.json` and in the pilot-eth `mainnet_usdt` journal alike; a rehearsal
+  journal takes the five-key form and the 3.3 launch values at once. Slice 1 sets it `False`
+  and regenerates both mainnet-rails journals in the same commit that teaches the writer;
+  then a mainnet journal takes the five-key form only. The selftest takes a mainnet journal in
+  each form under each setting and requires the other form to be refused by the named check.
+  **The guard widens:** `the_oracles_staged_mainnet_form_and_a_launchable_pilot_journal_never_coexist`
+  also fails while either switch (`DEPOSIT_DAY_MAINNET_LATER`, `UNPREPARED_AGE_WRITER_LATER`) is
+  `True` and the launch path takes a mainnet or rehearsal journal's terms, even at stage `final`.
+- **The `rehearsal_sepolia` journal is regenerated with the five-key launch.**
+  The writer still refuses every rehearsal journal (1zr S2, naming S5), so this changes no Rust
+  test. A third journal, `rehearsal_deposit_day`, on the regtest/anvil set, is the 3.2 journey.
+- **`net` binds before `deposit_day` at the launch values.** `net` is 50 USDT, `deposit_day` 100
+  USDT: a first account's credits cannot reach 100 while `net` has no room. So the journey's
+  `limits_changed` first raises USDT's `net` to its phase-2 value (3.5, within 3.3's maximum),
+  then the credits reach `deposit_day` exactly with room in `net`.
+- **The high-water time is per authorization (review 1, 2026-12-08).** Section 2.4 defined the
+  age per attempt and also said replay keeps "one number". One number cannot give each attempt its
+  own range: with a record at 10:00, a clock step back of 90 minutes, and a send authorized at 08:31
+  and prepared at 08:32, one number gives an age of 89 minutes (refused, and R3 blocks the rail),
+  where 2.4's definition gives 1 minute (taken). The definition, "a step back only makes an attempt
+  look younger" and slice 2's `a_negative_age_is_zero` and `expiry_survives_a_clock_step_back` all
+  read per attempt, so 2.4 now says per authorization and the single pilot-level `time_high` is
+  gone. Each authorization's `time_high` starts at its own `time`, takes every later record's
+  `time` while the attempt is unprepared, and stops at its `withdrawal_prepared`. Expired means
+  `time_high` minus `time` over 60 minutes; it never goes back.
+- **`deposit_day` counts BTC and USDT only.** Replay adds a credit to the (day, sum) pairs only for
+  the two assets that have a `deposit_day`; a credit of a gas asset (none is possible on today's
+  rails) moves nothing, as encoding 4's `deposit_daily` holds only `BTC` and `USDT`.
+- **R1x is slice 2's.** Slice 0 takes R1, R2 and R3 only. The line checker refuses every
+  `withdrawal_prepared` of a `send` or `bump` older than 60 minutes; slice 2 adds R1x's
+  recovery preparation, with its own vectors, in the same commit as the writer.
+- **Encoding 4: the two fields come with plan 1zr's four.** The `pilot` map's two new keys
+  and each authorization's `time` and `time_high` are required exactly when plan 1zr's four keys
+  are present, and refused without them. A map without all six is spec 1m's form, which the Rust
+  encoder writes until 1zr's S5. A map with 1zr's four and not 1zs's two is refused, and so is one
+  with 1zs's two and not 1zr's four, so the one format gate cannot be built half.
+- **The journal crate reads and writes both forms; the writer refuses the new one.**
+  `Limits` keeps the five-key form beside the four-key form without a change to `AssetLimits`;
+  a launch or upgrade whose terms are not pilot-rules but carry `deposit_day` is refused by the
+  crate. `check_pilot_launch` and `change_limits` refuse a `limits` map with `deposit_day`,
+  naming slice 1 (`DEPOSIT_DAY_LATER`, `crates/fbx-server/src/ledgers.rs`), as the writer
+  refuses every plan 1zr record until its slice. A `format_upgrade` never carries `deposit_day`,
+  whatever its rails (it is never a pilot-rules record): the crate and the checker both refuse it
+  by the `deposit_day` check. **Known gap:** `Record::parse_line` has no journal context, so it
+  reads a five-key `limits_changed` in any journal; the line checker refuses one outside a
+  pilot-rules journal. The guard on the write path is the writer's own refusal
+  (`DEPOSIT_DAY_LATER` in `change_limits`, and from slice 1 the journal's terms), not the parser.
 
 ### Slice 1: the writer's caps (fbx-journal, fbx-server, fbx-api), 3 days
 
@@ -485,7 +557,8 @@ Wrong builds: the same as slice 0, against Rust.
 ### Slice 2: the unprepared age (fbx-server), 3 days
 
 R1, R1x, R2 and R3 in `prepare_event_check` (`ledgers.rs:2718`), the authorization check (`authorize`, `:1472-1560`) and
-`request_check` (`:2418`); the authorization's `time` in state and encoding 4.
+`request_check` (`:2418`); each authorization's `time` and `time_high` in state and encoding 4.
+`UNPREPARED_AGE_WRITER_LATER` turns `False` in the same commit.
 
 Tests: `a_preparation_61_minutes_after_its_authorization_is_refused`;
 `a_preparation_59_minutes_after_is_taken_under_a_new_holders_token`;

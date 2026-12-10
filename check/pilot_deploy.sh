@@ -9,7 +9,7 @@ aws="$root/deploy/aws"
 module="$aws/terraform/pilot"
 offline=(env -u TF_DATA_DIR -u AWS_PROFILE -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY -u AWS_SESSION_TOKEN -u AWS_REGION -u AWS_DEFAULT_REGION
   AWS_CONFIG_FILE=/dev/null AWS_SHARED_CREDENTIALS_FILE=/dev/null AWS_EC2_METADATA_DISABLED=true TF_IN_AUTOMATION=1)
-
+part_infra() {
 terraform fmt -check -recursive "$aws"
 echo "PASS: terraform fmt -check -recursive deploy/aws"
 
@@ -82,13 +82,6 @@ for playbook in pilot-site.yml pilot.yml verifier.yml; do
 done
 echo "PASS: ansible-playbook --syntax-check pilot-site.yml pilot.yml verifier.yml"
 
-python3 -I "$root/check/pilot_compose.py"
-python3 -I "$root/check/pilot_front.py"
-python3 -I "$root/check/pilot_play.py"
-python3 -I "$root/check/pilot_smoke_selftest.py"
-python3 -I "$root/check/pilot_secret_paths_selftest.py"
-python3 -I "$root/check/pilot_rollout_selftest.py"
-python3 -I "$root/check/pilot_invite_switch.py"
 bash "$root/check/push_images_selftest.sh"
 python3 -I - "$root" <<'PY'
 import pathlib
@@ -514,6 +507,17 @@ if as 361248982964 bash "$copy/pilot-iam-check.sh" > "$fake/out" 2>&1; then echo
 echo "PASS: pilot-iam-check.sh passes only when both cross writes are explicitly denied with each bucket's policy, the certification role pulls the four repositories alone, each writer role may put and lock its own bucket's records with the keys the writer sends, and names what failed"
 
 python3 -I "$root/check/iam_param_reads.py" "$module"
+python3 -I "$root/check/pilot_rollout_selftest.py"
+
+}
+
+part_host() {
+python3 -I "$root/check/pilot_compose.py"
+python3 -I "$root/check/pilot_front.py"
+python3 -I "$root/check/pilot_play.py"
+python3 -I "$root/check/pilot_smoke_selftest.py"
+python3 -I "$root/check/pilot_secret_paths_selftest.py"
+python3 -I "$root/check/pilot_invite_switch.py"
 
 shellcheck "$aws/pilot-tf.sh" "$aws/pilot-play.sh" "$aws/launch-terms.sh" "$aws/push-images.sh" "$aws/pilot-iam-check.sh" "$aws/ses-smtp-key.sh" "$aws/pilot-rollout.sh" "$root/check/pilot_deploy.sh" "$root/check/push_images_selftest.sh"
 shellcheck -s bash -e SC2012 "$aws"/rollout/host/*.sh
@@ -522,3 +526,11 @@ shellcheck -e SC2034 "$aws/pilot-kratos-admin.sh"
 python3 -I "$root/check/pilot_feedback_selftest.py"
 shellcheck -e SC1091,SC2154 "$aws/pilot-smoke-invite.sh" "$aws/pilot-smoke-cleanup.sh" "$aws/pilot-reset-identity.sh" "$aws/pilot-feedback.sh"
 echo "PASS: shellcheck pilot-tf.sh pilot-play.sh launch-terms.sh push-images.sh pilot-iam-check.sh ses-smtp-key.sh pilot-rollout.sh pilot_deploy.sh push_images_selftest.sh, the rollout command's host scripts and Python files parse, and the host's pilot-kratos-admin.sh, pilot-smoke-invite.sh, pilot-smoke-cleanup.sh and pilot-reset-identity.sh"
+}
+
+case "${1:-all}" in
+  infra) part_infra ;;
+  host) part_host ;;
+  all) part_infra; part_host ;;
+  *) echo "usage: check/pilot_deploy.sh [infra|host|all]" >&2; exit 2 ;;
+esac

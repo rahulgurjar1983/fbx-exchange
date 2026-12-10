@@ -690,6 +690,24 @@ def pilot_rules_fields():
     return [("house_operations", lambda x: pairs(x, [seq], house_operation, "house operations")), ("executions", executions), ("indices", indices), ("sender_nonces", sender_nonces)]
 
 
+DEPOSIT_DAY = {"on": False}
+DEPOSIT_DAY_KEYS = ["deposit_day", "deposit_daily"]
+
+
+def deposit_day_fields():
+    def per_asset(xs):
+        return pairs(xs, [lambda a: text(a, ["BTC", "USDT"], "deposit_day asset")], amount, "deposit_day")
+    def daily(xs):
+        def entry(e):
+            need(isinstance(e, list) and len(e) == 4, "deposit_daily: not [account, asset, map day, amount]")
+            return head(4, 4) + account(e[0]) + text(e[1], ["BTC", "USDT"], "deposit_daily asset") + cmap(e[2], [("day", lambda n: uint(n, 0, MAX53, "deposit day"))], "deposit_daily entry") + amount(e[3])
+        need(isinstance(xs, list) and all(isinstance(e, list) and len(e) == 4 for e in xs), "deposit_daily: not an array of [account, asset, map day, amount]")
+        out = array(xs, entry)
+        rising(xs, lambda x: (x[0], x[1]), "deposit_daily")
+        return out
+    return [("deposit_day", per_asset), ("deposit_daily", daily)]
+
+
 def disposition(v, mainnet=False):
     fields = [
             ("occurrence", occurrence), ("kind", lambda k: text(k, DISPOSITION, "disposition")), ("account", lambda a: null_or(a, account)),
@@ -770,10 +788,16 @@ def pilot(v):
         rising(x, lambda e: (e["txid"], e["vout"]), "authorization outpoints")
         return out
     def authorization(a):
-        return cmap(a, [("kind", lambda x: text(x, ATTEMPT_KIND, "authorization kind")), ("destination", address), ("amount", amount), ("inputs_or_nonce", inputs), ("fence", lambda x: uint(x, 1, MAX53, "authorization fence")), ("position", position), ("live", lambda x: boolean(x, "authorization live"))], "authorization")
+        fields = [("kind", lambda x: text(x, ATTEMPT_KIND, "authorization kind")), ("destination", address), ("amount", amount), ("inputs_or_nonce", inputs), ("fence", lambda x: uint(x, 1, MAX53, "authorization fence")), ("position", position)]
+        if DEPOSIT_DAY["on"]:
+            fields += [("time", time), ("time_high", time)]
+        fields.append(("live", lambda x: boolean(x, "authorization live")))
+        return cmap(a, fields, "authorization")
     fields = [("owner_wallets", wallets), ("enrolled", enrolled), ("rail_flags", flags), ("house_records", houses), ("authorizations", lambda x: pairs(x, [seq, attempt_number], authorization, "authorizations")), ("highest_fence", lambda x: null_or(x, lambda n: uint(n, 1, MAX53, "highest fence"))), ("launch_hash", lambda h: hexbytes(h, 32, "launch hash"))]
     if PILOT_RULES["on"]:
         fields += pilot_rules_fields()
+    if DEPOSIT_DAY["on"]:
+        fields += deposit_day_fields()
     return cmap(v, fields, "pilot")
 
 
@@ -843,6 +867,7 @@ def keys(v):
 
 def snapshot(v):
     PILOT_RULES["on"] = isinstance(v, dict) and isinstance(v.get("pilot"), dict) and any(k in v["pilot"] for k in PILOT_RULES_KEYS)
+    DEPOSIT_DAY["on"] = PILOT_RULES["on"]
     fields = [
             ("format", fixed(4, "format")),
             ("position", position),
@@ -1007,6 +1032,17 @@ def pilot_consistent(state):
             for a in auths.get(wid, {}).values():
                 expected = network_of(w["rail"]) == "bitcoin" or a["inputs_or_nonce"] not in dead_nonces
                 need(a["live"] == expected, "authorizations: live flag differs from live resolutions")
+    if DEPOSIT_DAY["on"]:
+        deposit_day_consistent(state)
+
+
+def deposit_day_consistent(state):
+    p = state["pilot"]
+    need([a for a, _ in p["deposit_day"]] == ["BTC", "USDT"], "deposit_day: not exactly BTC and USDT, by asset")
+    accounts = [e[0] for e in p["deposit_daily"]]
+    need(all(a not in LEDGERS for a in accounts), "deposit_daily: an account is a ledger")
+    need(all(e[3] > 0 for e in p["deposit_daily"]), "deposit_daily: a zero amount has no entry")
+    need(all(a[2]["time"] <= a[2]["time_high"] for a in p["authorizations"]), "time_high: before its authorization's time")
 
 
 def custody_consistent(state):

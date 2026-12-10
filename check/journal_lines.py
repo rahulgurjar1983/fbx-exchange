@@ -118,6 +118,11 @@ GAS_FLOOR = 21000
 TETHER = "0xdac17f958d2ee523a2206206994597c13d831ec7"
 ETH_ZERO = "0x" + "0" * 40
 PILOT_CAPS = {"BTC": 50_000, "USDT": 50_000_000}
+PILOT_LAUNCH = {"BTC": {"deposit_day": 180_000, "day": 1_800_000, "exchange_day": 1_800_000, "net": 90_000}, "USDT": {"deposit_day": 100_000_000, "day": 1_000_000_000, "exchange_day": 1_000_000_000, "net": 50_000_000}}
+PILOT_MAXIMUM = {"BTC": {"deposit_day": 270_000, "day": 2_700_000, "exchange_day": 2_700_000, "net": 450_000}, "USDT": {"deposit_day": 100_000_000, "day": 1_000_000_000, "exchange_day": 1_000_000_000, "net": 250_000_000}}
+UNPREPARED_MAX = datetime.timedelta(minutes=60)
+DEPOSIT_DAY_MAINNET_LATER = True
+UNPREPARED_AGE_WRITER_LATER = True
 SEATS = ("auditor", "maker", "retail-1", "retail-2")
 PAUSE_CAUSES = ("node", "operator", "provider", "uncertain_send", "usdt_check")
 TRANSFER = bytes.fromhex("a9059cbb")
@@ -513,16 +518,21 @@ def rails_problems(rails):
     return found
 
 
+FOUR_KEYS = {"ceiling", "day", "exchange_day", "net"}
+FIVE_KEYS = {"ceiling", "day", "deposit_day", "exchange_day", "net"}
+
+
 def limits_shape(v):
     return (
         isinstance(v, dict) and set(v) == set(ASSET_IDS)
-        and all(isinstance(e, dict) and set(e) == {"ceiling", "day", "exchange_day", "net"} and is_decimal(e["ceiling"]) and all(e[k] is None or is_decimal(e[k]) for k in ("day", "exchange_day", "net")) for e in v.values())
+        and all(isinstance(e, dict) and set(e) in (FOUR_KEYS, FIVE_KEYS) and is_decimal(e["ceiling"]) and all(e[k] is None or is_decimal(e[k]) for k in set(e) - {"ceiling"}) for e in v.values())
+        and len({frozenset(e) for e in v.values()}) == 1
     )
 
 
 def limits_problems(limits, rails):
     if not limits_shape(limits):
-        return ["the map is not each of the four assets with exactly a decimal ceiling and a decimal or null day, exchange_day and net"]
+        return ["the map is not each of the four assets with exactly a decimal ceiling and a decimal or null day, exchange_day and net, and for plan 1zs's pilot-rules journals a deposit_day, on every asset or none"]
     found = []
     for asset, e in sorted(limits.items()):
         ceiling = int(e["ceiling"])
@@ -534,6 +544,11 @@ def limits_problems(limits, rails):
             found.append(f"{asset}'s day is not at most its ceiling")
         if not user and e["day"] is not None:
             found.append(f"{asset} is a gas asset with a day")
+        if "deposit_day" in e:
+            if user and (e["deposit_day"] is None or int(e["deposit_day"]) > ceiling):
+                found.append(f"{asset}'s deposit_day is not a decimal at most its ceiling")
+            if not user and e["deposit_day"] is not None:
+                found.append(f"{asset} is a gas asset with a deposit_day")
         for cap in ("exchange_day", "net"):
             if (not user and e[cap] is not None) or (e[cap] is not None and int(e[cap]) > HARD_MAXIMUM[asset]):
                 found.append(f"{asset}'s {cap} is not null or at most its hard maximum for a user asset, and null for a gas asset")
@@ -585,7 +600,7 @@ def limits_check(checks, limits, rails):
 
 def limits_of(limits):
     number = lambda v: None if v is None else int(v)
-    return {a: (int(e["ceiling"]), number(e["day"]), number(e["exchange_day"]), number(e["net"])) for a, e in limits.items()}
+    return {a: (int(e["ceiling"]), number(e["day"]), number(e["exchange_day"]), number(e["net"]), number(e.get("deposit_day"))) for a, e in limits.items()}
 
 
 def mainnet_rails_check(checks, rails):
@@ -598,7 +613,19 @@ def mainnet_rails_check(checks, rails):
             checks["USDT/ethereum's token is Tether's pinned contract (spec 1m section 1)"] = r.get("token") == TETHER
 
 
-def pilot_caps_check(checks, limits, launch=False):
+def pilot_caps_check(checks, limits, gen, launch=False):
+    five = five_keys(limits)
+    if gen.deposit_day:
+        checks[ZS["five"]] = five
+        if not five:
+            return
+        values = [(limits[a]["deposit_day"], a, "deposit_day") for a in ("BTC", "USDT")] + [(limits[a][cap], a, cap) for a in ("BTC", "USDT") for cap in ("day", "exchange_day", "net")]
+        if launch:
+            checks[ZS["launch"]] = all(v is not None and int(v) == PILOT_LAUNCH[a][cap] for v, a, cap in values)
+        else:
+            checks[ZS["maximum"]] = all(v is not None and int(v) <= PILOT_MAXIMUM[a][cap] for v, a, cap in values)
+        return
+    checks[ZS["four"]] = not five
     caps = [(limits[a][cap], top) for a, top in PILOT_CAPS.items() for cap in ("day", "exchange_day", "net")] if limits_shape(limits) else None
     if launch:
         checks["a mainnet launch's BTC and USDT day, exchange_day and net are exactly 50,000 satoshis and 50,000,000 micro-USDT (spec 1m section 1)"] = caps is not None and all(v is not None and int(v) == top for v, top in caps)
@@ -634,6 +661,7 @@ class Generation:
         self.pilot_rules = pilot_rules
         self.legacy = legacy
         self.launch_hash = launch_hash
+        self.deposit_day = not legacy and (self.rehearsal or (self.mainnet_rails and not DEPOSIT_DAY_MAINNET_LATER))
         self.tokens = {TETHER} | {r["token"] for r in self.rails.values() if isinstance(r.get("token"), str)}
 
     def chain_id(self, rail):
@@ -847,12 +875,31 @@ ZR = {
 OPEN = ("requested", "sending", "in_flight")
 
 
+def five_keys(limits):
+    return limits_shape(limits) and all("deposit_day" in e for e in limits.values())
+
+
+ZS = {
+    "five": "a pilot-rules journal's limits map has the five keys, deposit_day between day and exchange_day (plan 1zs section 3.2)",
+    "four": "only a pilot-rules journal carries deposit_day: any other journal's limits keeps its four keys (plan 1zs section 3.2)",
+    "launch": "a pilot-rules launch's BTC and USDT deposit_day, day, exchange_day and net are exactly the 2026-12-04 values (plan 1zs section 3.3)",
+    "maximum": "in a pilot-rules journal BTC's and USDT's deposit_day, day, exchange_day and net are never null and at most the 2026-12-04 maxima (plan 1zs section 3.3)",
+    "deposit_day": "a credit keeps its account's credits of the asset on the record's UTC day within the deposit_day in force (plan 1zs section 3.2)",
+    "credit_out": "a suspense_credited keeps the account's credits of the asset on its UTC day within the deposit_day in force (plan 1zs section 3.2)",
+    "age": "a send or bump is prepared at most 60 minutes after its authorization's time (plan 1zs R1)",
+    "r2": "while a withdrawal has an expired attempt only a cancel is authorized (plan 1zs R2)",
+    "r3": "a withdrawal_requested on a rail with an expired attempt is refused with reason limit (plan 1zs R3)",
+}
+
+
 class Withdrawal:
     def __init__(self, account, body, kind="withdrawal", sender=None, source=None, sweep=None):
         self.account = account
         self.rail = body["rail"]
         self.to = body["to"]
         self.authorized = {}
+        self.auth_time = {}
+        self.auth_high = {}
         self.amount = int(body["amount"])
         self.fee = int(body["fee"])
         self.state = "requested"
@@ -911,9 +958,11 @@ class Replay:
         self.withdrawals = {}
         self.client_ids = set()
         self.daily = {}
+        self.deposit_daily = {}
+        self.aging = {}
         self.cursors = {}
         self.nonces = set()
-        self.limits = {a: (HARD_MAXIMUM[a], None, None, None) for a in ASSET_IDS}
+        self.limits = {a: (HARD_MAXIMUM[a], None, None, None, None) for a in ASSET_IDS}
         self.version = None
         self.markets = None
         self.markets_next = None
@@ -1272,6 +1321,10 @@ class Replay:
             checks["no credit on a paused asset's rails (section 4, reconciliation)"] = asset_of(rail) not in self.paused
             checks["a credit keeps the asset's net deposits within its net in force (section 3)"] = self.fits_net(asset, amount)
             self.enrolled_only(checks, "deposit_credited", account, gen)
+            if gen.deposit_day:
+                day = day_of(record["time"])
+                checks[ZS["deposit_day"]] = self.fits_deposit_day(account, asset, day, amount)
+                self.count_credit(account, asset, day, amount)
             if gen.mainnet:
                 checks["a mainnet credit's every origin address is an active owner-inventory address of its rail at the credit's position (spec 1m section 2)"] = addressed
                 checks["a mainnet deposit whose origin holds null, an input that pays from no address, is never credited (spec 1m section 2)"] = None not in body["origin"]
@@ -1283,8 +1336,9 @@ class Replay:
             if reason == "below_minimum":
                 checks["a below_minimum entry's address is bound and its amount below the minimum"] = owner is not None and owner[1] == rail and rail in gen.rails and amount < int(gen.rails[rail]["minimum"])
             elif reason == "over_limit":
+                no_room = not self.fits_net(asset, amount) or (gen.deposit_day and owner is not None and not self.fits_deposit_day(owner[0], asset, day_of(record["time"]), amount))
                 checks["an over_limit entry's address is bound, its amount at least the minimum, and it would take the asset's net deposits past its net in force (section 3)"] = (
-                    owner is not None and owner[1] == rail and rail in gen.rails and amount >= int(gen.rails[rail]["minimum"]) and not self.fits_net(asset, amount)
+                    owner is not None and owner[1] == rail and rail in gen.rails and amount >= int(gen.rails[rail]["minimum"]) and no_room
                 )
                 if gen.mainnet:
                     checks["a mainnet over_limit entry comes from an active owner-inventory origin; any other is unknown_origin (spec 1m section 2)"] = inventory
@@ -1295,7 +1349,7 @@ class Replay:
             elif reason == "rail_stopped":
                 checks["a rail_stopped entry is a transfer every other rule would credit, seen while its rail is paused or closing (spec 1m section 5)"] = (
                     owner is not None and owner[1] == rail and rail in gen.rails and amount >= int(gen.rails[rail]["minimum"]) and inventory
-                    and self.fits_net(asset, amount) and bool(self.flags_of(rail) & {"paused", "closing"})
+                    and self.fits_net(asset, amount) and (not gen.deposit_day or self.fits_deposit_day(owner[0], asset, day_of(record["time"]), amount)) and bool(self.flags_of(rail) & {"paused", "closing"})
                 )
             elif reason == "unassigned_address":
                 checks["an unassigned_address entry's address is bound to no account and no house"] = owner is None and not any(network_of(r) == network and a == to for r, a, _ in self.house_addresses)
@@ -1354,6 +1408,10 @@ class Replay:
             if entry["reason"] == "rail_stopped":
                 checks["a rail_stopped entry is credited out only on a rail neither paused nor closing (spec 1m section 5)"] = not self.flags_of(entry["rail"]) & {"paused", "closing"}
         checks["a suspense_credited keeps the asset's net deposits within its net in force (section 3)"] = self.fits_net(entry["asset"], entry["amount"])
+        if gen.deposit_day:
+            day = day_of(record["time"])
+            checks[ZS["credit_out"]] = self.fits_deposit_day(account, entry["asset"], day, entry["amount"])
+            self.count_credit(account, entry["asset"], day, entry["amount"])
         self.net[entry["asset"]] += entry["amount"]
         self.move(entry["account"], entry["asset"], available=-entry["amount"])
         self.move(account, entry["asset"], available=entry["amount"])
@@ -1371,6 +1429,8 @@ class Replay:
         self.enrolled_only(checks, "withdrawal_requested", account, gen)
         if gen.mainnet:
             checks["a mainnet withdrawal goes only to an active owner-inventory address of its rail (spec 1m section 2)"] = self.active_wallet(rail, body["to"])
+        if gen.mainnet:
+            checks[ZS["r3"]] = rail not in self.rail_expired()
         day = day_of(record["time"])
         newest, everyone = self.exchange_daily.get(asset, (day, 0))
         checks["a withdrawal request is not on a UTC day before the asset's newest request's (section 4)"] = day >= newest
@@ -1428,6 +1488,8 @@ class Replay:
                 if gen.zr and parsed is not None and terms is not None:
                     self.zr_terms(checks, w, body["kind"], terms, parsed, gen)
             self.fenced(checks, body["fence"])
+            if terms is not None and body["kind"] != "cancel" and not w.house and attempt in w.auth_high:
+                checks[ZS["age"]] = self.attempt_age(w, attempt) <= UNPREPARED_MAX
         else:
             checks["an attempt is one past the withdrawal's last prepared attempt"] = attempt == newest + 1
             checks["withdrawal_prepared from requested (a send, attempt 1), in_flight, or sending after a refused broadcast (the state machine)"] = self.may_prepare(w, body["kind"], attempt, False)
@@ -1495,6 +1557,50 @@ class Replay:
     def fits_net(self, asset, amount):
         cap = self.limits[asset][3] if asset in self.limits else None
         return cap is None or self.net[asset] + amount <= cap
+
+    def credited_on(self, account, asset, day):
+        kept_day, kept = self.deposit_daily.get((account, asset), (None, 0))
+        counted = day if kept_day is None else max(day, kept_day)
+        return counted, (kept if kept_day == counted else 0)
+
+    def deposit_day_cap(self, asset):
+        return self.limits[asset][4] if asset in self.limits else None
+
+    def fits_deposit_day(self, account, asset, day, amount):
+        cap = self.deposit_day_cap(asset)
+        counted, kept = self.credited_on(account, asset, day)
+        return cap is None or kept + amount <= cap
+
+    def count_credit(self, account, asset, day, amount):
+        if asset not in ("BTC", "USDT"):
+            return
+        counted, kept = self.credited_on(account, asset, day)
+        self.deposit_daily[(account, asset)] = (counted, kept + amount)
+
+    def advance_time(self, record):
+        at = instant(record["time"])
+        for seq, w in list(self.aging.items()):
+            waiting = [n for n in w.auth_high if n not in w.attempts]
+            if not waiting:
+                del self.aging[seq]
+            for n in waiting:
+                w.auth_high[n] = max(w.auth_high[n], at)
+
+    def attempt_age(self, w, attempt):
+        return w.auth_high[attempt] - w.auth_time[attempt]
+
+    def expired(self, w):
+        return [
+            n for n, t in w.authorized.items()
+            if t["kind"] in ("send", "bump") and n in w.auth_high and n not in w.attempts and self.attempt_age(w, n) > UNPREPARED_MAX
+        ]
+
+    def rail_expired(self):
+        found = set()
+        for w in self.withdrawals.values():
+            if not w.house and w.state not in ("completed", "failed", "cancelled") and self.expired(w):
+                found.add(w.rail)
+        return found
 
     def settle(self, checks, w, account, sign, amount_from, nf):
         asset, coin = asset_of(w.rail), fee_coin(w.rail)
@@ -1761,7 +1867,9 @@ class Replay:
         checks["a nonce neither signed kind used before (section 4): a nonce is never seen twice"] = body["nonce"] not in self.nonces
         self.nonces.add(body["nonce"])
         if gen.mainnet:
-            pilot_caps_check(checks, body["limits"])
+            pilot_caps_check(checks, body["limits"], gen)
+        else:
+            checks[ZS["four"]] = not five_keys(body["limits"])
         if limits_check(checks, body["limits"], list(gen.rails.values())):
             limits = limits_of(body["limits"])
             effective = self.markets_next if self.markets_next is not None else self.markets
@@ -2012,6 +2120,8 @@ class Replay:
         checks["an authorized attempt is one past the withdrawal's newest authorized attempt (spec 1m section 2)"] = attempt == max(w.authorized, default=0) + 1
         checks["attempt_authorized follows the withdrawal_prepared state machine: a send first from requested, any kind from in_flight, after a refused broadcast from sending, and a cancel from sending or over an earlier authorized attempt (spec 1m section 2)"] = self.may_prepare(w, kind, attempt, True)
         checks["while a rail is paused only a cancel is authorized or prepared (spec 1m section 5)"] = kind == "cancel" or "paused" not in self.flags_of(w.rail)
+        if gen is not None and gen.mainnet and not w.house:
+            checks[ZS["r2"]] = kind == "cancel" or not self.expired(w)
         bitcoin = not is_ethereum(w.rail)
         network = network_of(w.rail)
         if not bitcoin:
@@ -2076,6 +2186,9 @@ class Replay:
             else:
                 checks["an authorized attempt reserves no outpoint or nonce that a live or reserved attempt of another withdrawal on the network from the same sender holds (spec 1m section 4, nonces)"] = not (mine & taken)
         w.authorized[attempt] = body
+        if gen is not None and gen.mainnet and is_str(record.get("time"), TIME):
+            w.auth_time[attempt] = w.auth_high[attempt] = instant(record["time"])
+            self.aging[body["id"]] = w
 
     def on_attempt_resolved(self, checks, record, body, account, gen):
         self.fresh(checks, body["nonce"])
@@ -2397,6 +2510,7 @@ def upgrade_checks(j, record, body, fmt):
     )
     checks["format_upgrade carries two operator keys, 64 hex, sorted, distinct"] = is_operator_keys(body["operators"])
     checks["each of format_upgrade's operator keys is an Ed25519 point's canonical encoding (RFC 8032)"] = is_operator_keys(body["operators"]) and all(is_point(k) for k in body["operators"])
+    checks[ZS["four"]] = not five_keys(body["limits"])
     if limits_check(checks, body["limits"], body["rails"] if isinstance(body["rails"], list) else []):
         j.replay.limits = limits_of(body["limits"])
     if markets_check(checks, body["markets"]):
@@ -2455,6 +2569,7 @@ def journal_checks(j, record, item):
     r.chain = j.active
     if fmt == 2 and gen.mainnet and is_str(record.get("time"), TIME):
         r.tick(record["time"])
+        r.advance_time(record)
     if gen.mainnet and kind == "faucet_credit":
         checks["no faucet_credit in a mainnet journal (spec 1m section 1)"] = False
     if fmt == 1:
@@ -2483,7 +2598,9 @@ def journal_checks(j, record, item):
             checks[f"a format-2 launch's rails are format 2's ({'; '.join(problems) or 'ok'})"] = not problems
             mainnet_rails_check(checks, body.get("rails"))
             if gen.mainnet:
-                pilot_caps_check(checks, body.get("limits"), launch=True)
+                pilot_caps_check(checks, body.get("limits"), gen, launch=True)
+            else:
+                checks[ZS["four"]] = not five_keys(body.get("limits"))
             checks["a format-2 launch carries two operator keys, 64 hex, sorted, distinct"] = is_operator_keys(body.get("operators"))
             checks["each of a format-2 launch's operator keys is an Ed25519 point's canonical encoding (RFC 8032)"] = is_operator_keys(body.get("operators")) and all(is_point(k) for k in body["operators"])
             if limits_check(checks, body.get("limits"), body.get("rails") if isinstance(body.get("rails"), list) else []):
