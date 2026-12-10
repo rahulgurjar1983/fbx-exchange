@@ -28,12 +28,13 @@ WRITE_PROBE = "touch /var/lib/fbx/probe && rm -- /var/lib/fbx/probe"
 NOTE_WALK = "public.fbx_note_walk(bigint, bigint, bytea, bigint, bytea, text)"
 BUCKET = "fbx-rails-journal"
 HOSTS = {"rails-primary": ("fbx-exchange-rails-p", "fbx-backup-rails-p"), "rails-restored": ("fbx-exchange-rails-r", "fbx-backup-rails-r")}
-ORDER = [("rails.stack", "rails.writable"), ("rails.backup", "rails.backed_up"), ("rails.ran_past_the_backup", "rails.ahead"),
+ORDER = [("rails.stack", "rails.writable"), ("rails.authorize_refused_while_running", "rails.custody_refused"),
+         ("rails.pause_before_backup", "rails.paused"), ("rails.backup", "rails.backed_up"), ("rails.ran_past_the_backup", "rails.ahead"),
          ("rails.disaster", "rails.lost"), ("rails.R1_fence", "R1"), ("rails.R3_unseal", "R4"), ("rails.R4_restore_database", "R5"),
          ("rails.R4_recovery_marked", "rails.marker_present"), ("rails.R5_postgres", "R6"), ("rails.R6_catch_up", "rails.catch_up"),
-         ("rails.R7_verify", "R2"), ("rails.R8_suspend_keys", "R7b"), ("rails.R9_serve_refused_while_rails_run", "rails.live"),
-         ("rails.custody_refused_while_recovering", "rails.custody_refused"), ("rails.pause_by_tool_then_serve", "rails.open"),
-         ("rails.custody_served_after_the_pauses", "rails.custody_served"), ("rails.early_resume_refused", "rails.early"),
+         ("rails.R7_verify", "R2"), ("rails.R8_suspend_keys", "R7b"),
+         ("rails.listeners_refused_with_prebackup_pauses", "rails.listeners_closed"), ("rails.pause_by_tool_then_serve", "rails.paused"),
+         ("rails.listeners_served_after_fresh_pauses", "rails.listeners_open"), ("rails.early_resume_refused", "rails.early"),
          ("rails.R12_full_walk", "R12"), ("rails.two_key_resume_accepted", "rails.accepted"),
          ("rails.breach_marker_written_database_write_fails", "rails.unrecorded"), ("rails.marker_honoured_after_clean_audit", "rails.marked"),
          ("rails.removal_then_resume_accepted", "rails.accepted")]
@@ -50,18 +51,34 @@ def need(ok, why):
 
 def verify_recovering(status, body):
     need(status == 503 and isinstance(body, dict) and body.get("code") == "recovering" and body.get("outcome") == "not_applied",
-         f"the restored exchange did not answer the typed 503 recovering while a rail ran: {status} {body}")
+         f"the restored exchange did not answer the typed 503 recovering: {status} {body}")
 
 
 def verify_open(status):
-    need(status == 200, f"the exchange did not serve after every rail was paused: {status}")
+    need(status == 200, f"the exchange did not serve after the fresh operator pauses: {status}")
 
 
-def verify_paused_records(lines):
-    kinds = [json.loads(line) for line in lines]
-    need(len(kinds) == len(RAILS) and sorted(k["body"].get("rail") for k in kinds) == sorted(RAILS)
-         and all(k["kind"] == "rail_paused" and k["body"].get("cause") == "operator" and len(k["body"].get("operators", [])) == 1 for k in kinds),
-         f"the journal does not hold one one-key operator pause for each rail: {lines}")
+def verify_paused_records(lines, after):
+    records = [json.loads(line) for line in lines]
+    need(len(records) == len(RAILS) and sorted(r["body"].get("rail") for r in records) == sorted(RAILS)
+         and all(r["seq"] > after and r["kind"] == "rail_paused" and r["body"].get("cause") == "operator"
+                 and len(r["body"].get("operators", [])) == 1 for r in records),
+         f"the journal does not hold one one-key operator pause per rail after {after}: {lines}")
+    return records
+
+
+def verify_listener_probes(answers, recovering):
+    for name in ("public", "custody", "operator"):
+        status, body = answers[name]
+        try:
+            if recovering and name == "operator":
+                need(status == 503, f"HEAD identity answered {status} during recovery")
+            elif recovering:
+                verify_recovering(status, body)
+            else:
+                verify_open(status)
+        except Refused as error:
+            raise Refused(f"{name}: {error}") from error
 
 
 def verify_early_refusal(rc, text):
@@ -100,12 +117,10 @@ def verify_live_recovering(status, body):
 
 
 def verify_custody_refused(status, body):
-    need(status == 503 and isinstance(body, dict) and body.get("code") == "recovering" and body.get("outcome") == "not_applied",
-         f"the custody listener served a money call while a rail ran: {status} {body}")
-
-
-def verify_custody_served(status, body):
-    need(status == 200, f"the custody listener did not serve after every rail was paused: {status} {body}")
+    try:
+        verify_recovering(status, body)
+    except Refused as error:
+        raise Refused(f"custody authorize with a running rail: {error}") from error
 
 
 def verify_backed_up(rc, out):
@@ -152,9 +167,13 @@ def openssh_key(secret_hex, comment):
             f"ssh-ed25519 {base64.b64encode(blob).decode()} {comment}\n")
 
 
-def journal_sql():
+def journal_lines():
     document = json.loads((ROOT / "crates" / "fbx-journal" / "tests" / "record_lines_mainnet.json").read_text())
-    lines = [item["line"] for item in document["journals"][0]["lines"][:LINES]]
+    return [item["line"] for item in document["journals"][0]["lines"]]
+
+
+def journal_sql():
+    lines = journal_lines()[:LINES]
     return "".join(["\\set ON_ERROR_STOP on\n", "SELECT fbx_acquire('rails-drill', 10000) AS epoch \\gset\n",
                     "SELECT fbx_append(:epoch, ARRAY[", ",".join(f"$fbx${line}$fbx$" for line in lines), "]);\n",
                     "SELECT fbx_release(:epoch);\n"])
@@ -244,13 +263,17 @@ class Drill:
     def markets(self):
         return self.public()
 
-    def custody(self, path):
+    def internal(self, listener, method, path, body=None):
         t = self.work / "tls"
+        cert, port = {"custody": ("client", 9443), "operator": ("operator", 9444)}[listener]
         context = ssl.create_default_context(cafile=str(t / "ca.pem"))
-        context.load_cert_chain(str(t / "client.pem"), str(t / "client.key"))
-        connection = http.client.HTTPSConnection("127.0.0.1", self.port(9443), context=context, timeout=10)
+        context.load_cert_chain(str(t / f"{cert}.pem"), str(t / f"{cert}.key"))
+        connection = http.client.HTTPSConnection("127.0.0.1", self.port(port), context=context, timeout=10)
         try:
-            connection.request("GET", path)
+            if body is None:
+                connection.request(method, path)
+            else:
+                connection.request(method, path, json.dumps(body), {"Content-Type": "application/json"})
             answer = connection.getresponse()
             raw = answer.read()
             try:
@@ -259,6 +282,24 @@ class Drill:
                 return answer.status, raw.decode(errors="replace")
         finally:
             connection.close()
+
+    def custody(self, path):
+        return self.internal("custody", "GET", path)
+
+    def listener_probes(self, evidence, recovering):
+        answers = {
+            "public": self.markets(),
+            "custody": self.custody(f"/internal/v1/withdrawals?rail={RAILS[0]}"),
+            "operator": self.internal("operator", "HEAD", "/operator/v1/identity"),
+        }
+        (self.work / "evidence" / evidence).write_text(json.dumps(answers, indent=1, sort_keys=True))
+        verify_listener_probes(answers, recovering)
+        return answers
+
+    def pause_lines(self, after):
+        records = self.psql(f"""SELECT line FROM journal WHERE seq > {after} AND line LIKE '%"kind":"rail_paused"%' ORDER BY seq""")
+        need(records.returncode == 0, f"reading the journal's pause records failed: {records.stderr}")
+        return records.stdout.splitlines()
 
     def until(self, status, code=None, seconds=300):
         deadline = time.monotonic() + seconds
@@ -270,6 +311,8 @@ class Drill:
                 last = None
             if last and last[0] == status and (code is None or (isinstance(last[1], dict) and last[1].get("code") == code)):
                 return last
+            if last and last[0] == 200 and status == 503:
+                verify_recovering(*last)
             time.sleep(1)
         raise Refused(f"the exchange did not answer {status} {code or ''} within {seconds} s: {last}")
 
@@ -410,12 +453,40 @@ def drill(m):
         need(loaded.returncode == 0, f"the mainnet journal did not load: {loaded.stderr[-800:]}")
         probe_rc, probe_out = d.exchange_sh(WRITE_PROBE)
         verify_writable(probe_rc, probe_out)
+        marked = d.exchange("restore", "mark")
+        need(marked.returncode == 0, f"the custody write drill could not mark the data volume: {marked.stderr}")
         d.start(first=True)
-        d.until(200)
+        return {"journal_records": LINES, "bucket": BUCKET, "records_user": records, "backup_user": backup, "write_probe": probe_out.strip()[-120:]}
+
+    def authorize_refused():
+        d.until(503, "recovering")
+        present_rc, _ = d.exchange_sh(f"test -f /var/lib/fbx/{MARKER_FILE}")
+        verify_marker(present_rc, True)
+        need(not d.pause_lines(0), "the authorize probe requires a journal with running rails")
+        authorization = json.loads(journal_lines()[LINES])
+        need(authorization["kind"] == "attempt_authorized", "the journal vector does not supply an authorize request")
+        body = authorization["body"]
+        del body["fence"]
+        body.update(holder="00000000000000000000000000000001", token=1)
+        status, response = d.internal("custody", "POST", "/internal/v1/authorize", body)
+        evidence = {"method": "POST", "path": "/internal/v1/authorize", "status": status, "body": response}
+        (d.work / "evidence" / "authorize-while-recovering.json").write_text(json.dumps(evidence, indent=1, sort_keys=True))
+        verify_custody_refused(status, response)
+        return evidence
+
+    def pause_before_backup():
+        identity = d.tool("identity", "--server", d.server(), *d.tls(), "--out", str(d.pin))
+        need(identity.returncode == 0, f"the operator tool could not read the primary's pin: {identity.stdout} {identity.stderr}")
+        shutil.copy(d.pin, d.work / "evidence" / "journal.pin")
+        for rail in RAILS:
+            d.pause(rail)
+        verify_open(d.until(200)[0])
         d.stop()
-        archived = d.psql("SELECT count(*) FROM segment").stdout.strip()
-        need(archived.isdigit() and int(archived) > 0, f"the drill's exchange archived no segment before the backup: {archived!r}")
-        return {"journal_records": LINES, "segments_before_the_backup": int(archived), "bucket": BUCKET, "records_user": records, "backup_user": backup, "write_probe": probe_out.strip()[-120:]}
+        archived = d.psql("SELECT count(*) FROM segment")
+        need(archived.returncode == 0 and archived.stdout.strip().isdigit() and int(archived.stdout) > 0,
+             f"the drill's exchange archived no segment before the backup: {archived.stdout!r} {archived.stderr}")
+        ctx["prebackup_pauses"] = verify_paused_records(d.pause_lines(0), after=LINES)
+        return {"prebackup_pauses": [r["seq"] for r in ctx["prebackup_pauses"]], "segments_before_the_backup": int(archived.stdout)}
 
     def backup():
         head = d.psql("SELECT max(seq) FROM journal").stdout.strip()
@@ -497,7 +568,10 @@ def drill(m):
         held = d.psql("SELECT max(seq) FROM journal")
         m.verify_r6(r.stdout.strip(), held.returncode, held.stdout.strip())
         ctx["cut"] = int(held.stdout.strip())
-        return {"in_recovery": r.stdout.strip(), "journal_head": held.stdout.strip()}
+        restored_pauses = verify_paused_records(d.pause_lines(0), after=LINES)
+        need(restored_pauses == ctx["prebackup_pauses"], "the restored database does not hold the pre-backup pauses")
+        return {"in_recovery": r.stdout.strip(), "journal_head": held.stdout.strip(),
+                "restored_prebackup_pauses": [pause["seq"] for pause in restored_pauses]}
 
     def catch_up():
         d.dc("run", "--rm", "install", timeout=1800)
@@ -529,62 +603,45 @@ def drill(m):
 
     def refused():
         d.start(first=True)
-        got = []
-        for _ in range(3):
-            status, body = d.until(503, "recovering", 600)
-            verify_recovering(status, body)
-            got.append(body)
-            time.sleep(1)
-        live = d.public("/v1/live")
-        verify_live_recovering(*live)
-        status = d.public("/v1/status")
-        verify_recovering(*status)
-        identity = d.tool("identity", "--server", d.server(), *d.tls(), "--out", str(d.pin))
-        need(identity.returncode == 0, f"the operator listener did not answer while the public routes were closed: {identity.stdout} {identity.stderr}")
-        shutil.copy(d.pin, d.work / "evidence" / "journal.pin")
-        return {"public_answer": got[-1], "live": live[1], "status": status[1],
-                "operator_listener": "answered identity while the public routes answered recovering"}
-
-    def custody_refused():
-        answers = {}
-        for rail in RAILS:
-            status, body = d.custody(f"/internal/v1/withdrawals?rail={rail}")
-            verify_custody_refused(status, body)
-            answers[rail] = {"status": status, "body": body}
-        live = d.custody("/v1/live")
-        verify_live_recovering(*live)
-        (d.work / "evidence" / "custody-while-recovering.json").write_text(json.dumps({"withdrawals": answers, "live": live}, indent=1, sort_keys=True))
-        return {"withdrawals": answers[RAILS[0]], "live": live[1]}
+        d.until(503, "recovering", 600)
+        identity = d.work / "restored-journal.pin"
+        result = d.tool("identity", "--server", d.server(), *d.tls(), "--out", str(identity))
+        need(result.returncode == 0, f"the operator listener did not answer identity while routes were closed: {result.stdout} {result.stderr}")
+        need(json.loads(identity.read_text()) == json.loads(d.pin.read_text()), "the restored journal's pin differs from the primary's")
+        shutil.copy(identity, d.work / "evidence" / identity.name)
+        answers = d.listener_probes("listeners-while-recovering.json", recovering=True)
+        live = {"public": d.public("/v1/live"), "custody": d.custody("/v1/live"),
+                "operator": d.internal("operator", "GET", "/v1/live")}
+        for observation in live.values():
+            verify_live_recovering(*observation)
+        verify_recovering(*d.public("/v1/status"))
+        operator_status = d.internal("operator", "GET", "/v1/status")
+        verify_recovering(*operator_status)
+        return {"listeners": answers, "live": live, "operator_status": operator_status}
 
     def paused():
         shown = []
         t = m.now()
         for rail in RAILS:
-            status, body = d.markets()
-            verify_recovering(status, body)
+            verify_recovering(*d.markets())
             shown.append(d.pause(rail).strip()[-200:])
             if rail != RAILS[-1]:
                 present_rc, _ = d.exchange_sh(f"test -f /var/lib/fbx/{MARKER_FILE}")
                 verify_marker(present_rc, True)
         verify_open(d.until(200)[0])
         opened = m.now()
-        records = d.psql("SELECT line FROM journal WHERE line LIKE '%\"kind\":\"rail_paused\"%' ORDER BY seq")
-        verify_paused_records([line for line in records.stdout.splitlines() if line])
+        after = int(ctx["h_archive"].split(":")[1])
+        pauses = verify_paused_records(d.pause_lines(after), after)
         present_rc, _ = d.exchange_sh(f"test -f /var/lib/fbx/{MARKER_FILE}")
         verify_marker(present_rc, False)
-        state["rails_rto"] = {"disaster_at": ctx["disaster_at"], "opened_at": opened, "rto_seconds": round(opened - ctx["disaster_at"], 1),
-                              "pause_seconds": round(opened - t, 1)}
+        state["rails_rto"] = {"workload": "pilot-rules journal with rails paused before backup",
+                              "disaster_at": ctx["disaster_at"], "markets_opened_at": opened,
+                              "rto_seconds": round(opened - ctx["disaster_at"], 1), "pause_seconds": round(opened - t, 1)}
         m.save(state)
-        return {"paused": shown, "served_after": "the last pause", **state["rails_rto"]}
+        return {"fresh_pauses": [pause["seq"] for pause in pauses], "operator_answers": shown, **state["rails_rto"]}
 
-    def custody_served():
-        answers = {}
-        for rail in RAILS:
-            status, body = d.custody(f"/internal/v1/withdrawals?rail={rail}")
-            verify_custody_served(status, body)
-            answers[rail] = {"status": status, "body": body}
-        (d.work / "evidence" / "custody-after-the-pauses.json").write_text(json.dumps(answers, indent=1, sort_keys=True))
-        return {"withdrawals": answers[RAILS[0]]}
+    def listeners_served():
+        return d.listener_probes("listeners-after-fresh-pauses.json", recovering=False)
 
     def early():
         d.stop()
@@ -668,11 +725,12 @@ def drill(m):
         verify_resume_accepted(rc, text)
         return {"clean_audits": count, "accepted": text.strip()[-200:]}
 
-    steps = {"rails.stack": stack, "rails.backup": backup, "rails.ran_past_the_backup": ran, "rails.disaster": disaster, "rails.R1_fence": fence,
+    steps = {"rails.stack": stack, "rails.authorize_refused_while_running": authorize_refused,
+             "rails.pause_before_backup": pause_before_backup, "rails.backup": backup, "rails.ran_past_the_backup": ran, "rails.disaster": disaster, "rails.R1_fence": fence,
              "rails.R3_unseal": unseal, "rails.R4_restore_database": restore_database, "rails.R4_recovery_marked": restore_marked,
              "rails.R5_postgres": postgres_up, "rails.R6_catch_up": catch_up, "rails.R7_verify": verify, "rails.R8_suspend_keys": suspend,
-             "rails.R9_serve_refused_while_rails_run": refused, "rails.custody_refused_while_recovering": custody_refused,
-             "rails.pause_by_tool_then_serve": paused, "rails.custody_served_after_the_pauses": custody_served,
+             "rails.listeners_refused_with_prebackup_pauses": refused, "rails.pause_by_tool_then_serve": paused,
+             "rails.listeners_served_after_fresh_pauses": listeners_served,
              "rails.early_resume_refused": early, "rails.R12_full_walk": walk, "rails.two_key_resume_accepted": accepted,
              "rails.breach_marker_written_database_write_fails": breach, "rails.marker_honoured_after_clean_audit": honoured,
              "rails.removal_then_resume_accepted": removed}

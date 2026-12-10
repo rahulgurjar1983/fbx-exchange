@@ -34,8 +34,7 @@ pub enum Unavailable {
     Price,
     /// This process holds no lease: it waits to take over from the writer (plan 1zg slice 2).
     Standby,
-    /// A recovered exchange keeps its routes closed until every rail of its journal is paused
-    /// (plan 1zp sections 17 and 18).
+    /// A recovered exchange waits for a fresh signed pause per rail (plan 1zp sections 17 and 18).
     Recovering,
 }
 

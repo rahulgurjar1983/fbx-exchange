@@ -14,6 +14,7 @@ pub mod keys;
 pub mod launch_terms;
 #[cfg(feature = "test-util")]
 pub mod recover_at;
+/// The recovery gate (plan 1zp sections 17 and 18).
 pub mod recovery;
 mod reference;
 pub mod retention;

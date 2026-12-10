@@ -186,6 +186,16 @@ impl ServiceHandle {
         crate::unavailable::live(self.state.serving())
     }
 
+    pub(crate) fn startup_head(&self) -> Position {
+        self.state.startup_head
+    }
+
+    pub(crate) fn acknowledged_through(&self, at: Position) -> bool {
+        self.acknowledged
+            .borrow()
+            .is_some_and(|head| head.generation() == at.generation() && head.seq() >= at.seq())
+    }
+
     /// The full configured custody lease duration in milliseconds.
     #[must_use]
     pub const fn custody_lease_ms(&self) -> u64 {
@@ -1242,6 +1252,7 @@ struct AppState {
     keys: Keys,
     journal: Client,
     generation: String,
+    startup_head: Position,
     seal_interval_ms: u64,
     custody_lease_ms: u64,
     rate: Mutex<Buckets<AccountId>>,
@@ -2033,7 +2044,8 @@ impl App {
         } = startup;
         check_start(&writer, &backup, &config)?;
         let rails = writer.custody_rails();
-        let current = writer.head().generation().get();
+        let startup_head = writer.head();
+        let current = startup_head.generation().get();
         let first = generation_first(&journal, current).await?;
         if first.as_deref() == Some("region_loss_recovery") {
             keys.recover(current, &writer.keys())
@@ -2069,17 +2081,13 @@ impl App {
         }
         let (out, watches) = Outlets::new(&service, &mono);
         let (stop, stop_rx) = watch::channel(false);
-        let cause = Arc::clone(&out.cause);
-        #[cfg(feature = "test-util")]
-        let turns = Arc::clone(&out.turns);
-        tokio::spawn(run(service, wakes, rx, stop_rx, out));
         let app = Self {
             state: Arc::new(AppState {
                 #[cfg(feature = "test-util")]
                 answer_wait_for_test: Mutex::new(None),
                 #[cfg(feature = "test-util")]
-                turns,
-                cause,
+                turns: Arc::clone(&out.turns),
+                cause: Arc::clone(&out.cause),
                 stop,
                 ended: watches.ended,
                 commands,
@@ -2094,6 +2102,7 @@ impl App {
                 keys,
                 journal,
                 generation,
+                startup_head,
                 seal_interval_ms,
                 custody_lease_ms,
                 rate: Mutex::new(Buckets::default()),
@@ -2116,6 +2125,7 @@ impl App {
                 feedback: crate::sign_up::EndpointLimits::new(&key_clock),
             }),
         };
+        tokio::spawn(run(service, wakes, rx, stop_rx, out));
         app.resume_provisioning()
             .await
             .map_err(|e| format!("key provisioning: {e}"))?;

@@ -1,17 +1,6 @@
-//! The recovery gate (plan 1zp sections 17 and 18): a restored exchange keeps every listener
-//! closed until every rail of its journal is paused.
-//!
-//! `fbx-exchange restore` marks the data directory with [`MARKER`] before it reads anything.
-//! A start that finds the marker on a journal with pausable rails (a mainnet or rehearsal
-//! journal) answers every request on every listener with the typed 503 `recovering`, except
-//! `GET /v1/live` (200, the process answers) and the operator's pin read and one-key pause
-//! ([`OPERATOR_OPEN`]), until each rail's pause is live in the journal. Then it removes the
-//! marker and opens. A journal without such rails has nothing to pause: its start removes the
-//! marker and serves. The marker is a file and not a journal record on purpose: no record kind
-//! or pause cause is added, so a mainnet journal's frozen format is not touched.
-
 use std::fs::File;
 use std::io;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,6 +10,7 @@ use axum::extract::{Request, State};
 use axum::http::Method;
 use axum::middleware::{self, Next};
 use axum::response::Response;
+use fbx_journal::Position;
 
 use crate::http::ServiceHandle;
 use crate::unavailable;
@@ -36,15 +26,15 @@ pub const OPERATOR_OPEN: [(&str, &str); 2] = [
 ];
 
 /// Marks `data_dir` as holding a restored journal, flushed to disk. Marking twice changes
-/// nothing.
+/// nothing when the existing marker is valid.
 ///
 /// # Errors
 ///
-/// Fails if the file or the directory cannot be created or flushed.
+/// Fails if the directory or marker cannot be flushed, or an existing marker is invalid.
 pub fn mark(data_dir: &Path) -> io::Result<()> {
     match File::create_new(data_dir.join(MARKER)) {
         Ok(file) => file.sync_all()?,
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => check_marker(data_dir)?,
         Err(e) => return Err(e),
     }
     File::open(data_dir)?.sync_all()
@@ -63,6 +53,22 @@ pub fn pending(data_dir: &Path) -> io::Result<bool> {
     }
 }
 
+fn check_marker(data_dir: &Path) -> io::Result<()> {
+    let metadata = File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(data_dir.join(MARKER))?
+        .metadata()?;
+    if metadata.is_file() && metadata.len() == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the recovery marker must be an empty regular file",
+        ))
+    }
+}
+
 fn clear(data_dir: &Path) -> io::Result<()> {
     match std::fs::remove_file(data_dir.join(MARKER)) {
         Ok(()) => {}
@@ -75,6 +81,7 @@ fn clear(data_dir: &Path) -> io::Result<()> {
 struct Gate {
     data_dir: PathBuf,
     rails: Vec<String>,
+    startup_head: Position,
     handle: ServiceHandle,
     open: AtomicBool,
     checking: tokio::sync::Mutex<()>,
@@ -91,18 +98,27 @@ impl Gate {
         }
         for rail in &self.rails {
             let state = self.handle.rail_state(rail.clone()).await;
-            if !state.is_ok_and(|state| !state.paused.is_empty()) {
+            if !state.is_ok_and(|state| {
+                state.paused.iter().any(|(cause, at)| {
+                    cause == "operator"
+                        && at.generation() == self.startup_head.generation()
+                        && at.seq() > self.startup_head.seq()
+                        && self.handle.acknowledged_through(*at)
+                })
+            }) {
                 return false;
             }
         }
-        if let Err(e) = clear(&self.data_dir) {
+        if let Err(e) = check_marker(&self.data_dir).and_then(|()| clear(&self.data_dir)) {
             eprintln!(
-                "every rail is paused, but the recovery marker {} cannot be removed, so this exchange stays closed: {e}",
+                "the exchange stays closed because checking or removing the recovery marker {} failed: {e}",
                 self.data_dir.join(MARKER).display()
             );
             return false;
         }
-        eprintln!("every rail is paused: the recovered exchange opens its routes");
+        eprintln!(
+            "fresh operator pauses are acknowledged on every rail: the recovered exchange opens its routes"
+        );
         self.open.store(true, Ordering::Release);
         true
     }
@@ -114,7 +130,7 @@ struct Closed {
     open: &'static [(&'static str, &'static str)],
 }
 
-async fn closed_until_paused(
+async fn closed_until_fresh_pauses(
     State(closed): State<Closed>,
     request: Request,
     next: Next,
@@ -131,12 +147,12 @@ async fn closed_until_paused(
     }
 }
 
-/// Closes a recovered exchange's listeners until every rail of its journal is paused.
+/// Holds a recovered exchange closed until the archive acknowledges a fresh signed pause per rail.
 ///
-/// While the gate holds, each guarded listener answers `GET /v1/live` 200 with the state
-/// `recovering`, and every other request the typed 503 `recovering`, `/v1/status` included;
-/// the operator listener also serves [`OPERATOR_OPEN`]. One gate serves every listener, so the
-/// last pause opens them all.
+/// The operator submits each pause after the offline recovery checks. Pauses must follow the
+/// journal head read at startup, including on a restart while the marker is still present.
+/// Each guarded listener answers `GET /v1/live` 200 with the state `recovering`, and every
+/// other request the typed 503 `recovering`, except [`OPERATOR_OPEN`] on the operator listener.
 pub struct Guard {
     gate: Option<Arc<Gate>>,
 }
@@ -156,8 +172,8 @@ impl Guard {
     ///
     /// # Errors
     ///
-    /// Fails if the marker's presence cannot be determined or it cannot be removed, or an
-    /// exchange without an operator listener would stay closed for good.
+    /// Fails if the marker cannot be checked or is invalid, a railless journal cannot remove
+    /// it, or a pilot-rules journal with rails has no operator listener.
     pub fn new(
         data_dir: &Path,
         pilot_rules: bool,
@@ -169,6 +185,7 @@ impl Guard {
         if !pending(data_dir).map_err(|e| format!("checking the recovery marker {shown}: {e}"))? {
             return Ok(Self { gate: None });
         }
+        check_marker(data_dir).map_err(|e| format!("checking the recovery marker {shown}: {e}"))?;
         if !pilot_rules || rails.is_empty() {
             clear(data_dir).map_err(|e| format!("removing the recovery marker {shown}: {e}"))?;
             return Ok(Self { gate: None });
@@ -179,13 +196,14 @@ impl Guard {
             ));
         }
         eprintln!(
-            "The exchange was restored: every listener answers 503 recovering until every rail is paused ({}). Pause them through the operator listener (docs/pilot-runbook.md, R9).",
+            "The exchange was restored: listeners answer 503 recovering until fresh operator pauses are acknowledged for every rail ({}). Follow R9 in docs/pilot-runbook.md.",
             rails.join(", ")
         );
         Ok(Self {
             gate: Some(Arc::new(Gate {
                 data_dir: data_dir.to_path_buf(),
                 rails,
+                startup_head: handle.startup_head(),
                 handle,
                 open: AtomicBool::new(false),
                 checking: tokio::sync::Mutex::new(()),
@@ -201,7 +219,7 @@ impl Guard {
                     gate: Arc::clone(gate),
                     open,
                 },
-                closed_until_paused,
+                closed_until_fresh_pauses,
             )),
         }
     }

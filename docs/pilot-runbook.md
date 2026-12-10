@@ -903,8 +903,8 @@ FBX_PILOT_DOMAIN=pilot.fbatchex.com FBX_PILOT_PHASE=$PHASE deploy/aws/pilot-play
 ```
 
 A journal with rails (every real-money journal) is restored with its operator and custody
-listeners, because the recovery pause in R9 is made through the operator listener: without it the
-restored exchange refuses to start. Run the custody overlay too, with the same two leaf-key lists
+listeners. R9 needs a fresh signed pause for every rail through the operator listener. The
+restored exchange refuses to start without that listener. Run the custody overlay too, with the same two leaf-key lists
 the old host had. Each digest is the SHA-256 of a client certificate's public key, so recompute
 the lists from the certificates. Use the custody service's client certificate (on the custody
 host) and each operator's `op.pem` (on their machines). For certification,
@@ -962,7 +962,7 @@ Expected: pgBackRest's `restore command end: completed successfully` and `restor
 fbx_postgres in <n> s`. Before pgBackRest changes anything, the script writes the recovery marker
 `recovery-pending` into the `exchange-data` volume (`fbx-exchange restore mark`, which prints
 `{"marked":"/var/lib/fbx/recovery-pending"}`); if it cannot, it stops with nothing restored. From
-here on, the restored exchange will not open until R9's pauses. For a point in time instead of the newest WAL, pass
+here on, the restored exchange needs R9's fresh signed pauses. For a point in time instead of the newest WAL, pass
 `'YYYY-MM-DD HH:MM:SS+00'`; if the repository was tampered with, add the repository time from
 before the tampering as the second argument (`--repo-target-time`). **Stop on any error.**
 
@@ -1024,7 +1024,7 @@ The offline audit must exit 0 and publish a checkpoint. A breach requires the re
 procedure. Count offline audit time separately from the R2 timing gate.
 
 **R8 (new host). Suspend API keys, end sessions and prove accounts before serving.**
-A key revoked or a password changed after the database cut could work again. Suspend keys
+Keep the exchange stopped through the offline checks below. A key revoked or a password changed after the database cut could work again. Suspend keys
 until their owners re-enable them and end all sessions:
 
 ```bash
@@ -1064,8 +1064,9 @@ result.** The witness repeats the following proofs.
 
 **Stop on any difference.**
 
-**R9 (new host). Keep custody stopped, start the stack, pause every rail, then check
-readiness.** First, on the custody host, stop the custody service and keep it from starting:
+**R9 (new host). Keep custody stopped, start the stack, record a fresh pause for every rail,
+then check readiness.** Start R9 only after R6, R7 and the offline R8 checks have passed.
+First, on the custody host, stop the custody service and keep it from starting:
 
 ```bash
 sudo systemctl disable --now fbx-custody
@@ -1075,21 +1076,24 @@ systemctl is-active fbx-custody; systemctl is-enabled fbx-custody
 Expected: `inactive` and `disabled`. **Stop if either differs.** Hold all manual sends. Custody
 starts again only in R13.
 
-The restored exchange refuses to serve until every rail of its journal is paused (plan 1zp
-sections 17 and 18). R4 and R6 marked its data volume, so after the start every listener answers
-503 `recovering`, the custody listener included: `credit`, `authorize`, `broadcast`, `sent`,
-`withdrawals` and every other custody call. Only `GET /v1/live`, the operator listener's
-`identity` and the one-key `rail_paused` answer. Pause each rail with ONE operator key through
-the Session Manager forward (the pin is the one kept under "Operator keys and signed records",
-step 4). Keep public trading closed until R11. From the start command, allow 2,400 seconds in
-total to start the stack, pause the rails, and get HTTP 200 from markets in the recovered
-generation and HTTP 401 from anonymous who-am-I. The generation is the first field of
-`H_archive`.
+R4 and R6 marked the exchange data volume. At startup the exchange captures the restored
+journal head. Every listener answers 503 `recovering` until the archive acknowledges a new
+signed operator pause for every rail after that head. Repeat the pause for each rail even
+if it was already paused at backup. If the exchange restarts with the marker still present,
+repeat the whole round of pauses. An unreadable marker keeps the exchange closed.
 
-Health while it waits: `GET /v1/live` answers 200 `{"state":"recovering"}` on every listener
-(the process is alive: a monitor must not restart it), and `GET /v1/status` answers 503
-`recovering` with `Retry-After` (it is not ready). The rollout's readiness check (W8, `/v1/markets`
-200) fails until the last pause. Never run a rollout on a restored host before R9 ends.
+While the gate holds, `credit`, `authorize`, `broadcast`, `sent`, `withdrawals` and all
+other custody calls are refused. `GET /v1/live` answers 200 `{"state":"recovering"}` on
+each listener so a monitor can see that the process is alive. `GET /v1/status` answers 503
+`recovering` with `Retry-After`. Only the operator listener's `identity` and one-key
+`rail_paused` calls also reach their handlers.
+
+Use ONE operator key through the Session Manager forward. Use the pin kept under
+"Operator keys and signed records", step 4. Keep public trading closed until R11.
+From the start command, allow 2,400 seconds in total to start the stack, record the new
+pauses, and get HTTP 200 from markets in the recovered generation and HTTP 401 from
+anonymous who-am-I. The generation is the first field of `H_archive`. Rollout readiness
+(W8, `/v1/markets` 200) fails until the last pause is acknowledged. Run rollouts only after R9.
 
 On the new host, in the shell that will also run the readiness loop below:
 
@@ -1101,21 +1105,30 @@ timeout 2400s sudo systemctl enable --now fbx-pilot || exit 1
 On the operator's machine, through the forward:
 
 ```bash
-fbx-operator identity --server https://localhost:9444 --ca ca.pem --cert op.pem --key op-key.pem --out journal.now
-cmp <(jq -S 'del(.generation)' journal.pin) <(jq -S 'del(.generation)' journal.now)
+fbx-operator identity --server https://localhost:9444 --ca ca.pem --cert op.pem --key op-key.pem --out journal.now || exit 1
+cmp <(jq -S 'del(.generation)' journal.pin) <(jq -S 'del(.generation)' journal.now) || exit 1
+```
+
+Expect `identity` to answer and `cmp` to print nothing. Check that public `/v1/markets`,
+`/internal/v1/withdrawals?rail=BTC/bitcoin` from the custody host with its client certificate,
+and `HEAD /operator/v1/identity` through the forward with the operator client certificate each
+answer 503. The public and custody probes and the operator's `GET /v1/status` return the
+`recovering` code in their bodies. **Stop if a check differs.** Record the fresh pauses through
+the forward.
+
+```bash
 ssh-add -c -t 600 ~/.ssh/fbx-operator-1
 for rail in BTC/bitcoin USDT/ethereum; do
-  fbx-operator pause --rail "$rail" --pin journal.pin --public-key ~/.ssh/fbx-operator-1.pub --server https://localhost:9444 --ca ca.pem --cert op.pem --key op-key.pem
+  fbx-operator pause --rail "$rail" --pin journal.pin --public-key ~/.ssh/fbx-operator-1.pub --server https://localhost:9444 --ca ca.pem --cert op.pem --key op-key.pem || exit 1
 done
 ssh-add -d ~/.ssh/fbx-operator-1
 ```
 
-Expected: `identity` answers while markets still answer 503 `recovering`; `cmp` prints nothing (the
-launch hash and operators are the pinned ones); each `pause` prints `journaled:` and the record.
-Name every rail of the journal (the pilot's are the two above; `ETH/ethereum` only if its launch
-terms list it): the exchange opens after the last one and logs `every rail is paused: the
-recovered exchange opens its public routes`. **Stop if identity never answers, `cmp` differs, or a
-pause is refused.** Then, on the new host:
+Each `pause` prints `journaled:` with `"first":true`. Name every rail in the launch terms.
+Include `ETH/ethereum` if those terms list it. After the last pause is acknowledged,
+the exchange logs `fresh operator pauses are acknowledged on every rail: the recovered exchange opens its routes`
+on the next guarded request. Repeat the three requests and expect HTTP 200 on each.
+**Stop if a check differs or a pause is refused.** Then, on the new host:
 
 ```bash
 base=https://pilot.fbatchex.com
@@ -1262,7 +1275,8 @@ host is terminated.
 step (`mark`, `check`, `catch-up`, `verify`, `audit`, `suspend-keys`) writes `recovery-pending`
 into `FBX_DATA_DIR` before it reads anything, and needs `FBX_DATA_DIR` to be set. Run against
 the volume of an exchange that is serving, it changes nothing now, but the next start of a
-journal with rails waits for a one-key pause of every rail (R9) before any listener serves.
+journal with rails waits for a fresh acknowledged one-key pause on each rail (R9) before
+serving traffic.
 Rails paused that way stay paused until a two-key resume (R13). Run restore steps only in a
 recovery.
 

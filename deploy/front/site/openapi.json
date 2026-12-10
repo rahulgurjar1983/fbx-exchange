@@ -37,7 +37,7 @@
       "get": {
         "operationId": "getStatus",
         "summary": "Is this process serving?",
-        "description": "200 only while this process holds the exchange's writer lease and serves. Otherwise the 503 a trading request would get now, with its `state` (`resuming`, `paused`, `stopped`, `standby` or `recovering`). A restored exchange answers 503 `recovering` until every rail of its journal is paused. Poll this while you wait out a `Retry-After`.",
+        "description": "200 only while this process holds the exchange's writer lease and serves. Otherwise the 503 a trading request would get now, with its `state` (`resuming`, `paused`, `stopped`, `standby` or `recovering`). A restored exchange answers 503 `recovering` until the operator records fresh pauses for every rail. Poll this while you wait out a `Retry-After`.",
         "tags": [
           "Health"
         ],
@@ -3131,7 +3131,7 @@
       "status": [
         503
       ],
-      "meaning": "The exchange was restored from its records and keeps its public routes closed until every rail is paused. Trading and transfers are closed for now. Nothing was written. Ask again after Retry-After."
+      "meaning": "The exchange was restored from its records and keeps its public routes closed until the operator records fresh pauses for every rail. Trading and transfers are closed for now. Nothing was written. Ask again after Retry-After."
     },
     "resuming": {
       "status": [

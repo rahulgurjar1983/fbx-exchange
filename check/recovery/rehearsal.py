@@ -1497,11 +1497,8 @@ def phase_measure():
     rto = state["first_new"]["at"] - state["disaster_at"] if state.get("first_new") else None
     archive_bytes = sum(p.stat().st_size for p in (RIG / "evidence" / "archive").rglob("*") if p.is_file()) if (RIG / "evidence" / "archive").exists() else None
     last = state.get("last_acked")
-    drill = state.get("rails_rto") or {}
-    pause = drill.get("pause_seconds")
-    record("measure", start(), 0, rto_seconds=rto and round(rto, 1), acked_before_disaster=state.get("acked_count"),
-           rails_drill_rto_seconds=drill.get("rto_seconds"), rails_pause_seconds=pause,
-           rto_with_the_pause_seconds=round(rto + pause, 1) if rto is not None and pause is not None else None,
+    record("measure", start(), 0, workload="certification journal",
+           rto_seconds=round(rto, 1) if rto is not None else None, acked_before_disaster=state.get("acked_count"),
            last_acked=last and f"{last['gen']}:{last['seq']}", restored_head=state.get("restored_head"), h_archive=state.get("h_archive"),
            step_seconds={k_: v["seconds"] for k_, v in by.items() if k_.startswith("R")}, archive_bytes=archive_bytes,
            grown_to=state.get("grown_to"),
