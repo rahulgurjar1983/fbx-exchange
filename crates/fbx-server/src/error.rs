@@ -44,6 +44,14 @@ pub enum Reason {
     Mainnet,
     /// The journal's terms list no asset for the faucet to pay (plan 1zb section 16, slice FA).
     FaucetClosed,
+    /// The book already holds the most open orders the live writer takes (spec 1zu).
+    BookFull,
+    /// The account already holds the most open orders the live writer takes from one account,
+    /// `FBX_ACCOUNT_OPEN_MAX` (spec 1zu section 10).
+    TooManyOpen,
+    /// The requests waiting for the sealed batch's outcome would pass the most the live writer
+    /// lets wait, [`fbx_budget::QUEUED_MAX`] (spec 1zu section 12).
+    QueueFull,
 }
 
 #[derive(Debug)]

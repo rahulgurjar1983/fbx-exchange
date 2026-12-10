@@ -4,7 +4,8 @@ import sys
 from pathlib import Path
 
 REQUIRED = {"from", "expected_changed_tasks", "expected_migrations", "expected_new_settings", "expected_changed_files"}
-ALLOWED = REQUIRED | {"new_routes", "first_backup", "sign_up"}
+ALLOWED = REQUIRED | {"new_routes", "first_backup", "sign_up", "book_open_max", "account_open_max"}
+LIMITS = {"book_open_max": 10000, "account_open_max": 200}
 SIGN_UP = ("invited", "open")
 FILES = {"Caddyfile.pilot", "compose.yaml", "compose.identity.yaml", "compose.invites.yaml", "compose.cert.yaml", "compose.pilot.yaml",
          "compose.pilot-identity.yaml", "kratos.yml", "invites"}
@@ -24,7 +25,7 @@ def main():
     if not isinstance(spec, dict):
         fail("is not a JSON object")
     if set(spec) - ALLOWED or REQUIRED - set(spec):
-        fail(f"has keys {sorted(spec)}; it takes exactly {sorted(REQUIRED)} and may add new_routes, first_backup and sign_up")
+        fail(f"has keys {sorted(spec)}; it takes exactly {sorted(REQUIRED)} and may add new_routes, first_backup, sign_up, book_open_max and account_open_max")
     if not isinstance(spec["from"], str) or not re.fullmatch(r"[0-9a-f]{40}", spec["from"]):
         fail("names a from that is not a full 40-hex commit")
     for key in ("expected_changed_tasks", "expected_new_settings", "expected_changed_files"):
@@ -43,6 +44,9 @@ def main():
         fail("has a first_backup that is not true; leave it out when an earlier backup is on the host")
     if "sign_up" in spec and (not isinstance(spec["sign_up"], str) or spec["sign_up"] not in SIGN_UP):
         fail(f"has a sign_up of {json.dumps(spec['sign_up'])}; it is \"invited\" or \"open\", and leaving it out means invited")
+    for key, most in LIMITS.items():
+        if key in spec and not (type(spec[key]) is int and 1 <= spec[key] <= most):
+            fail(f"has a {key} of {json.dumps(spec[key])}; it is a whole number from 1 to {most}, and leaving it out keeps the play's own")
     if len(sys.argv) == 3:
         v = spec.get(sys.argv[2], "invited" if sys.argv[2] == "sign_up" else "")
         print(v if isinstance(v, (str, int)) else json.dumps(v))
