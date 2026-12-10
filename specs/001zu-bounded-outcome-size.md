@@ -1,15 +1,21 @@
 # Plan 1zu: a bound on the book's open orders, so an outcome always fits a segment (G15, #295)
 
-Status: second revision, 2026-12-10. Class A: matching and journal. Fixes issue #295.
+Status: third revision, 2026-12-10. Class A: matching and journal. Fixes issue #295.
 Revision 2 puts the refusal after the account's own refusals (section 4), keeps the test limit
 bounded so no code can raise it or refuse every order (section 6), says which tests are guards (section 8), and adds a
 per-account cap for open sign-up, `FBX_ACCOUNT_OPEN_MAX` (section 10).
+Revision 3 bounds the requests that wait for a sealed batch's outcome, `QUEUED_MAX` (section 12),
+and says what this plan bounds and what it does not (sections 9 and 12.5).
 
 An outcome record carries one curve point for every distinct price in the sealed book. Nothing
 bounds the number of open orders in the whole book, so a deep enough book writes an outcome that
 is bigger than one archive segment. The archive then cannot cut a segment, and the watermark stops
 there. This plan puts a limit on the open orders in the book, checked when the live writer admits
 an order, small enough that the largest outcome always fits.
+
+What it bounds is the size of one record, the outcome. It does not bound the outcome's
+transaction in time: section 12 bounds the part of that transaction that requests waiting for the
+outcome add, and section 12.5 says what is still unbounded.
 
 ## 1. Facts from the code
 
@@ -22,6 +28,7 @@ an order, small enough that the largest outcome always fits.
 | So the points are at most the open orders at the seal. Replacing an order keeps the count | `check_and_open` in `crates/fbx-core/src/engine.rs` |
 | An account may hold at most `max_open` orders, at most 200 (market limits, record format 2 section 9). Nothing bounds the number of accounts, so nothing bounds the book | `MarketLimits::check` in `crates/fbx-journal/src/custody.rs` |
 | No other record scales with book depth: a fill, an expiry and a balance are one account each; `cancel_all` lists at most one account's 200 orders; a snapshot record holds a digest | `crates/fbx-journal/src/kinds.rs` |
+| A cancel or modify of a sealed order, and a cancel-all's cancel of each sealed order, waits in a queue with no limit; a second cancel of the same sealed order queues again. The outcome's transaction then writes each waiting request's final record and its account's changed balances | `cancel`, `modify`, `cancel_all` and `apply_queued` in `crates/fbx-core/src/engine.rs`; `settle` and `drain` in `crates/fbx-server/src/book.rs` |
 | Live requests enter by `Writer::handle`. A replay calls the book directly, so a check in `Writer::handle` never runs on replay | `crates/fbx-server/src/writer.rs`, `crates/fbx-server/src/replay.rs` |
 | Replay feeds every order record back through `Book::request` and the engine, and refuses the journal if the records it makes differ from the ones it read (`same(records, i, &tx.records)`) | `grep -n "same(records" crates/fbx-server/src/replay.rs` |
 
@@ -137,6 +144,11 @@ Section 10's tests are in section 10.4.
 
 ## 9. Not proven
 
+This plan bounds the outcome record (sections 2 and 3) and the records the waiting requests add
+to the outcome's transaction (section 12). It does not prove that the outcome's transaction
+commits within `WRITER_TRANSACTION_BOUND` (2 s) for a full book: that transaction also writes a
+fill for each filled order, an expiry and a fee release for each order they touch, and up to two
+balances for each account in the batch, so it grows with the book (section 12.5).
 The stall itself is shown from the code and the sizes above, not by a failing archive run on a
 book of 86,000 orders. The limit is not tested at its production value through the database
 (the writer test uses 600 and the book-level test uses 10,001). Snapshot objects in the bucket also
@@ -240,3 +252,85 @@ for the operator's own orders, is out of scope here and is needed before real mo
 Recorded in the PR: for each proof, the failing line at the test commit and at head with the
 admission taken out or put back in the first revision's order, and green at head. For the replay
 guard, the failing line with `Book::admit` planted in replay's order path.
+
+For section 12: the failing line at the test commit, and at head with the `admit_queued` call
+taken out of `Writer::handle`; green at head.
+
+## 12. A bound on the requests waiting for an outcome: `QUEUED_MAX`
+
+### 12.1 The problem
+
+Between a seal and its outcome, a cancel or modify of a sealed order is queued, and a cancel-all
+queues a cancel for each of the account's sealed orders. Nothing limits the queue: the same sealed
+order may be cancelled again and again, and each cancel queues (section 1). The outcome then drains
+every queued request in its own transaction. With one open order, a long enough queue gives a
+transaction of any size.
+
+The exchange's service cannot do this today: it seals and journals the outcome in one turn
+(`Service::seal`, `crates/fbx-api/src/service.rs`, `self.writer.seal(...)` then
+`self.writer.outcome(...)`), and `Writer::start` journals the outcome of a batch left sealed before
+it returns a writer. So no API request ever meets a sealed batch. But `Writer::handle` takes a
+request between `Writer::seal` and `Writer::outcome`, and a later service could leave that gap.
+This plan closes it at the writer, as section 4 defers to "draining" for the same reason.
+
+### 12.2 The bound and its arithmetic
+
+`QUEUED_MAX = 200` requests may wait for one outcome (`fbx_budget`).
+
+- One waiting request adds at most 3 records to the outcome's transaction: its final answer
+  (`order_cancelled`, `order_modified`, `order_replaced` or `request_refused`) and at most one
+  balance record for each of the account's two assets (`drain` and `balances` in
+  `crates/fbx-server/src/book.rs`). The writer test below measures it on a drained queue.
+- So the queue adds at most 3 x 200 = 600 records. Check: `python3 -c 'print(3*200)'`.
+- At the pilot's measured cost of about 1 ms a journal row (plan 1zm, slice 2:
+  `grep -n "1 ms on the pilot" specs/001zm-bounded-start-statements.md`), 600 rows take about
+  0.6 s of the writer's 2 s `transaction_timeout` (`WRITER_TRANSACTION_BOUND`). On the 16 ms a row
+  of a cold rehearsal disk they would not fit; neither does a large outcome (section 12.5).
+- 200 is the most open orders one account may hold (`max_open_per_account` in
+  `EngineConfig::spec1`, and `AccountOpenMax::MOST`). So one account's kill switch, a cancel-all
+  of all its orders while they are sealed, always fits an empty queue. A test checks that
+  `QUEUED_MAX` equals that number.
+
+### 12.3 The refusal
+
+The live writer refuses, typed `Reason::QueueFull`, a cancel, a modify or a cancel-all that would
+queue when the requests already queued and the ones it would add are more than `QUEUED_MAX`. The
+API would answer 409 `queue_full`. A cancel-all adds one request for each of the account's sealed
+orders; a cancel or modify adds one when its order is the account's and sealed, else none.
+
+- It writes nothing: no record, no change to the book or a balance. Nothing waits and nothing is
+  remembered, so the same request may be sent again after the outcome.
+- A request that would not queue is never refused by it: a cancel or modify of an order in the
+  open batch, a cancel-all of an account with no sealed order, a new order, a faucet claim.
+- Its order of checks follows `Book::request`: a mainnet modify answers `mainnet_unavailable` and
+  an account not enrolled answers `not_enrolled` first. The engine's own answers (an order that is
+  not the account's, an outcome still draining) are left to the engine, since such a request
+  would not queue.
+- The check is `Book::admit_queued`, called only by `Writer::handle`; replay, a snapshot restore
+  and a standby never call it (section 10.3). A journal that already holds a longer queue replays
+  and drains it unchanged. Tests lower the bound with `Writer::set_queued_max`, which takes a
+  `QueuedMax` from 1 to `QUEUED_MAX`, as `BookOpenMax` does.
+- No record kind, grammar line, snapshot encoding or migration changes (section 6).
+
+The code is in `deploy/front/site/openapi.json`, the docs table and the page's messages, since
+every typed reason is. No API test answers 409 `queue_full`, because no API request can meet a
+sealed batch (section 12.1).
+
+### 12.4 Tests
+
+| Outcome | Test | Kind |
+| --- | --- | --- |
+| A first cancel and a modify of a sealed order queue; a cancel, and a cancel-all that would pass the bound, are refused `queue_full` writing nothing; a cancel and a new order in the open batch are taken; each drained request adds at most 3 records; after the outcome the refused cancel is taken | `a_request_that_would_queue_past_the_queued_max_is_refused_queue_full_writing_nothing` in `crates/fbx-server/tests/writer.rs` | Proof |
+| A journal holding a longer queue than the bound drains it at the next start, unchanged | `a_journal_with_a_longer_queue_than_the_queued_max_drains_it_at_start` in the same file | Guard: replay and start never applied a bound |
+| A queued max is from 1 to `QUEUED_MAX`, and `QUEUED_MAX` is one account's most open orders | `a_queued_max_is_from_1_to_the_queue_limit_one_accounts_most_open_orders` in the same file | Proof |
+| On a mainnet journal a full queue answers `not_enrolled` and `mainnet_unavailable` first | `a_full_queue_answers_not_enrolled_and_mainnet_first` in `crates/fbx-server/src/book/place_tests.rs` | Proof |
+
+### 12.5 What is still not bounded
+
+- A journal that already holds a queue longer than `QUEUED_MAX` (only a writer driven outside the
+  service could have made one) drains all of it in the outcome's transaction at the next start.
+- The outcome's own records grow with the batch: up to a fill, an expiry and a fee release per
+  sealed order and two balances per account. With `BOOK_OPEN_MAX` = 10,000 orders that is far
+  more than the 2,000 rows (2,000 ms / 1 ms) that fit `WRITER_TRANSACTION_BOUND` at 1 ms a row. Plan 1zm listed it
+  as unbounded ("a cap is a market-rule decision"); this plan does not change that, and a full
+  book that clears in full is not measured against the bound.
