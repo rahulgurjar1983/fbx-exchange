@@ -20,6 +20,11 @@ HEADER_OK = re.compile(r"^(set -|shopt -s |[a-z_]+=|  AWS_CONFIG_FILE=|for tool 
 GATE = "ci-gate"
 
 
+def ends_part(lines, number):
+    after = [l for l in lines[number:] if l.strip()]
+    return not after or bool(PART_FN.match(after[0])) or after[0].startswith("case ")
+
+
 def script_problems(text):
     found = []
     lines = text.splitlines()
@@ -37,7 +42,7 @@ def script_problems(text):
                 tail.append((number, line))
             else:
                 header.append((number, line))
-        elif line == "}":
+        elif line == "}" and ends_part(lines, number):
             current = None
         else:
             parts[current].append(line)
