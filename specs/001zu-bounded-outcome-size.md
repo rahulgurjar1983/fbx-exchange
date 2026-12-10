@@ -1,11 +1,14 @@
 # Plan 1zu: a bound on the book's open orders, so an outcome always fits a segment (G15, #295)
 
-Status: third revision, 2026-12-10. Class A: matching and journal. Fixes issue #295.
+Status: fourth revision, 2026-12-10. Class A: matching and journal. Fixes issue #295.
 Revision 2 puts the refusal after the account's own refusals (section 4), keeps the test limit
 bounded so no code can raise it or refuse every order (section 6), says which tests are guards (section 8), and adds a
 per-account cap for open sign-up, `FBX_ACCOUNT_OPEN_MAX` (section 10).
 Revision 3 bounds the requests that wait for a sealed batch's outcome, `QUEUED_MAX` (section 12),
 and says what this plan bounds and what it does not (sections 9 and 12.5).
+Revision 4 measures the outcome's transaction against the 2 s `WRITER_TRANSACTION_BOUND`, finds
+that a book of 2,000 orders already stops the exchange for good, and adds the start setting
+`FBX_BOOK_OPEN_MAX` so the pilot runs with a book whose worst outcome fits (section 13).
 
 An outcome record carries one curve point for every distinct price in the sealed book. Nothing
 bounds the number of open orders in the whole book, so a deep enough book writes an outcome that
@@ -13,9 +16,11 @@ is bigger than one archive segment. The archive then cannot cut a segment, and t
 there. This plan puts a limit on the open orders in the book, checked when the live writer admits
 an order, small enough that the largest outcome always fits.
 
-What it bounds is the size of one record, the outcome. It does not bound the outcome's
-transaction in time: section 12 bounds the part of that transaction that requests waiting for the
-outcome add, and section 12.5 says what is still unbounded.
+What `BOOK_OPEN_MAX` bounds is the size of one record, the outcome. It does not bound the
+outcome's transaction in time: at 10,000 orders that transaction takes about 20 s and the writer
+role's 2 s bound ends it (section 13). Section 12 bounds what waiting requests add to it, and
+section 13 measures it and adds `FBX_BOOK_OPEN_MAX`, the live book limit an operator sets so the
+worst transaction fits.
 
 ## 1. Facts from the code
 
@@ -145,10 +150,8 @@ Section 10's tests are in section 10.4.
 ## 9. Not proven
 
 This plan bounds the outcome record (sections 2 and 3) and the records the waiting requests add
-to the outcome's transaction (section 12). It does not prove that the outcome's transaction
-commits within `WRITER_TRANSACTION_BOUND` (2 s) for a full book: that transaction also writes a
-fill for each filled order, an expiry and a fee release for each order they touch, and up to two
-balances for each account in the batch, so it grows with the book (section 12.5).
+to the outcome's transaction (section 12). Section 13 measures the transaction's time on server 1;
+the pilot's own cost per record is not measured (section 13.4).
 The stall itself is shown from the code and the sizes above, not by a failing archive run on a
 book of 86,000 orders. The limit is not tested at its production value through the database
 (the writer test uses 600 and the book-level test uses 10,001). Snapshot objects in the bucket also
@@ -334,3 +337,139 @@ sealed batch (section 12.1).
   more than the 2,000 rows (2,000 ms / 1 ms) that fit `WRITER_TRANSACTION_BOUND` at 1 ms a row. Plan 1zm listed it
   as unbounded ("a cap is a market-rule decision"); this plan does not change that, and a full
   book that clears in full is not measured against the bound.
+
+## 13. The outcome's transaction in time: `FBX_BOOK_OPEN_MAX`
+
+### 13.1 The bound applies, and nothing splits the transaction
+
+- The writer's session runs every transaction under `transaction_timeout` =
+  `WRITER_TRANSACTION_BOUND`, 2,000 ms, set after the lease is taken (`JournalDb::connect_with`,
+  `crates/fbx-io/src/db.rs`, `SET transaction_timeout` with `bounds.transaction`;
+  `JournalBounds::PRODUCTION`). The client also bounds the statement at `STATEMENT_BOUND`, 2,500 ms.
+- `Writer::outcome` builds the whole outcome in one `Tx` and `Writer::commit` writes it with one
+  `JournalDb::append`, one `SELECT fbx_append($1, $2)` statement (`crates/fbx-io/src/db.rs` line
+  556). So the outcome, its fills, expiries, releases, balances and drained requests commit in
+  one statement under the 2 s bound.
+- When that statement outlasts the bound, the session ends and the writer stops. A start replays
+  the journal back to the sealed batch, and `Writer::start` journals the outcome again before it
+  takes any request (`writer.rs`, `if writer.book.is_sealed() { writer.outcome(..) }`), with the
+  same records. Measured below: the start fails the same way, so the exchange does not come back.
+  The error the writer prints is "this writer's lease has expired or been taken over", not a
+  timeout.
+
+### 13.2 The records an outcome writes
+
+From `Book::settle` and `Engine::apply_outcome` (`crates/fbx-server/src/book.rs`,
+`crates/fbx-core/src/engine.rs`):
+
+- 1 `outcome` record.
+- Per sealed order, at most two of: a `fill`, an `order_expired` (an IOC order still open) and a
+  `fee_released`. Never all three: an order that fills in its own batch pays its fee from its
+  whole reserve and releases nothing, and an order from an earlier batch released its reserve at
+  its first outcome (`release_fee`).
+- Per account in the batch, at most 2 `balance` records (BTC and USDT) and 1 `rotation`.
+- Record format 2 only: 1 fee ledger balance when fees moved (`fee_ledger`).
+- Then at most 3 per queued request (section 12).
+
+So with N orders, one per account, the code allows at most **5N + 2** records, plus the queue.
+
+The worst shape measured: N accounts, one order each, in one batch. Half sell one lot, good till
+cancelled, at distinct prices below the reference. Half buy two lots, immediate or cancel, all at
+one price above it. Every order fills; each buy fills one lot and expires the other. That is
+1 + N fills + N/2 expiries + 2N balances = **3.5N + 1** records in format 1, and 3.5N + 2 in
+format 2 (the pilot's). The count is exact at every N below. No rotation appeared. A second
+shape, every order filling whole (one lot each, all good till cancelled), writes 3N + 1.
+
+### 13.3 Measured
+
+`check/outcome_commit.sh` on server 1 (DL380 G7, Xeon E5620 at 2.40 GHz), 2026-12-10, test
+PostgreSQL 17 in Docker on tmpfs with `fsync=off`, so the database never waits for a disk. Five
+batches per N under bounds that never fire; a sixth under `JournalBounds::PRODUCTION`. The
+database's time is `pg_stat_user_functions` for `fbx_append` over each batch's seal and outcome,
+read after the writer's session ended, with the count checked to be exactly those two calls.
+
+| N | records | `Writer::outcome` median ms (worst) | database median ms (worst) | database µs per record | production bounds | the start after |
+| --- | --- | --- | --- | --- | --- | --- |
+| 500 | 1,751 | 1,048 (1,055) | 994 (1,004) | 568 | commits, 1,010 ms | - |
+| 1,000 | 3,501 | 2,008 (2,078) | 1,905 (1,969) | 544 | commits, 2,082 ms | - |
+| 2,000 | 7,001 | 4,219 (4,443) | 3,995 (4,201) | 570 | fails after 2,225 ms | fails after 5,979 ms |
+| 5,000 | 17,501 | 10,466 (11,219) | 9,874 (10,621) | 564 | fails after 2,566 ms | fails after 12,244 ms |
+| 10,000 | 35,001 | 20,567 (20,838) | 19,396 (19,664) | 554 | fails after 3,140 ms | fails after 25,524 ms |
+
+The 3N + 1 shape on the same server: 1,501 / 3,001 / 6,001 / 15,001 / 30,001 records, database
+median 861 / 1,693 / 3,348 / 8,397 / 16,675 ms; it fails from N = 2,000 too.
+
+A least-squares fit of the five rows gives about 0.59 ms a record and 44 ms fixed for
+`Writer::outcome` (0.55 ms and 53 ms for the database alone). The cost is in `fbx_append` per
+record, not in a disk: each line is parsed as JSON, checked against regular expressions, hashed,
+and inserted under the journal's indexes, two of them expressions over the parsed line
+(`V9__record_format_2.sql`, `V4__journal_account_index.sql`, `V12__restore_reads.sql`).
+
+### 13.4 The pilot's cost per record is not measured
+
+- Plan 1zm's "about 1 ms on the pilot's gp3" (`grep -n "1 ms on the pilot"
+  specs/001zm-bounded-start-statements.md`) is stated without a measurement on file. It is the
+  cost of a cold random index read, not this per-record work. The measured figures behind 1zm are
+  14.8 ms per random 8 KiB read on the rehearsal laptop disk
+  (`~/claude/fbx-next/design-review-2026-11-18/p8-start-scan-gate/disk-speed.log`) and about
+  16 ms per index leaf (`gate-operator-notes.log` there).
+- The pilot exchange is a `t3.small`, 2 vCPUs at 2.5 GHz, unlimited credits, with PostgreSQL on the
+  same host (read only: `aws --profile fbx-pilot ec2 describe-instances` and
+  `describe-instance-credit-specifications`). Its journal is on disk with `fsync` on, and is about
+  3 million rows, so a record may also wait for index pages that are not in memory.
+- So this plan uses two costs: server 1's measured 0.59 ms a record plus 44 ms, and 1 ms a record
+  plus 44 ms as the pilot's until it is measured. A run of `check/outcome_commit.sh` on a
+  pilot-shaped host is still needed.
+
+### 13.5 The largest book that fits half the bound
+
+Half of `WRITER_TRANSACTION_BOUND` is 1,000 ms. Check:
+`python3 -c 'f=lambda b,a=44,r=1000:(r-a)/b; print([int((f(b)-2)/k) for b in (0.59,1.0) for k in (3.5,5)])'`
+prints `[462, 323, 272, 190]`.
+
+| cost per record | worst shape measured, 3.5N + 2 | code ceiling, 5N + 2 |
+| --- | --- | --- |
+| 0.59 ms (server 1) | N ≤ 462 | N ≤ 323 |
+| 1 ms (1zm's figure) | N ≤ 272 | N ≤ 190 |
+
+**The pilot's value: `book_open_max=190`.** It is the code ceiling at 1 ms a record, so it holds
+for any book shape until the pilot's cost is measured above 1 ms. Even small books are close:
+N = 1,000 already takes 2,008 ms on server 1, and N = 500 takes 1,048 ms, more than the half.
+
+### 13.6 The setting
+
+`FBX_BOOK_OPEN_MAX`, optional, a whole number from 1 to `BOOK_OPEN_MAX`. Set, the live writer
+refuses a new order `book_full` when the book holds that many open orders (`Writer::set_book_open_max`,
+called by the exchange's start in `crates/fbx-api/src/main.rs`). Unset, the limit stays
+`BOOK_OPEN_MAX` = 10,000, which section 13.3 shows does not fit: the default is not safe, and the
+pilot must set it. Replay, restore and a standby never apply it (section 10.3), so a journal whose
+book is above it replays unchanged; an invalid value stops the start naming the setting.
+
+It travels like `FBX_ACCOUNT_OPEN_MAX` (section 10.5): `deploy/aws/pilot-play.sh book_open_max=<n>`
+(1 to 10,000), the play's input rule in `deploy/aws/ansible/pilot-inputs.yml`, a
+`FBX_BOOK_OPEN_MAX=<n>` line in `/opt/fbx/host.env` from `pilot-phase.yml` only when given, a bare
+`FBX_BOOK_OPEN_MAX:` key in `compose.pilot.yaml`, and `SET FBX_BOOK_OPEN_MAX` in the rollout's
+`settings.sh`, `compare.py` and `required.py`.
+
+### 13.7 Tests
+
+| Outcome | Test | Kind |
+| --- | --- | --- |
+| `0`, `10001`, `-1`, text and an empty value stop the start naming `FBX_BOOK_OPEN_MAX`; `1` serves, takes one order and refuses the second `book_full` | `a_book_open_max_outside_1_to_10000_stops_the_start_and_1_refuses_a_second_order` in `crates/fbx-api/tests/binary.rs` | Proof |
+| `pilot-play.sh` passes `book_open_max=1` and `=10000` to the play and refuses `0`, `10001`, `01` and `2x` | `check/pilot_deploy.sh` | Proof |
+| The rollout sees a changed or missing `SET FBX_BOOK_OPEN_MAX` (exit 31) | plants `book-open-max-set` and `book-open-max-unread` in `check/pilot_rollout_selftest.py` | Proof |
+| The table of section 13.3 | `check/outcome_commit.sh` | Measurement, about 40 minutes, so not in the test suites |
+
+### 13.8 What stays unbounded
+
+- Unset, the book limit is 10,000, and a book of 2,000 orders that clears stops the exchange for
+  good. Nothing but the operator's setting prevents it.
+- A journal whose book already holds more orders than the setting writes an outcome as large as its
+  book; a restart with a lower setting does not shrink it.
+- The queue adds up to 600 records (section 12), about 0.6 s at 1 ms. No API request can fill it.
+- The pilot's cost per record, and a cold cache, are not measured (section 13.4).
+- A smaller book is easier to fill: at 190 orders and `FBX_ACCOUNT_OPEN_MAX=20`, ten accounts fill
+  it and every new order is then refused `book_full`. Open sign-up still needs the flooding
+  controls of section 10.6.
+- A cheaper `fbx_append` per record, or a transaction bound sized to the book, would raise the
+  limit; neither is in this plan.
