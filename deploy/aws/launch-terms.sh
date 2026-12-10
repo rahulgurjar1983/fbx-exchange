@@ -28,6 +28,7 @@ with open(path, "w") as f:
 PY
 if [ -e "$out" ] || [ -L "$out" ]; then
   cmp -s "$work" "$out" || { echo "refused: $out exists with other terms; a journal launched with it keeps it. Move it away only before a wipe" >&2; exit 1; }
+  [ "$(stat -c %a "$out")" = 600 ] || { echo "refused: $out holds these terms but is not owner-only (0600); run chmod 600 on it" >&2; exit 1; }
   echo "kept: $out already holds these terms"
   exit 0
 fi
