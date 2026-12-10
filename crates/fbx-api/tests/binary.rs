@@ -7692,3 +7692,238 @@ async fn restore_refuses_a_malformed_command_before_it_connects() {
         );
     }
 }
+
+const RECOVERING_RAILS: [&str; 3] = ["BTC/bitcoin", "ETH/ethereum", "USDT/ethereum"];
+
+async fn recovery_fixture(data: &Path, setup: &VerifierSetup) -> (String, String, Exchange) {
+    let settings: Vec<_> = setup
+        .settings
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let data = data.display().to_string();
+    let settings = [
+        settings.as_slice(),
+        &[
+            ("FBX_DATA_DIR", data.as_str()),
+            ("FBX_BACKUP_POSITION", "verifier"),
+            ("FBX_BACKUP_BUCKET", "backup"),
+            ("FBX_SEAL_INTERVAL_MS", "60000"),
+        ],
+    ]
+    .concat();
+    let (_, journal, keys, exchange) =
+        Box::pin(exchange_on_fixture((MAINNET_LINES, 0, 28), true, &settings)).await;
+    (journal, keys, exchange)
+}
+
+async fn recovery_write_seen(db: &Client, sql: &str, bound: Duration) -> bool {
+    tokio::time::timeout(bound, async {
+        loop {
+            if db
+                .query_one(sql, &[])
+                .await
+                .expect("read the planted state")
+                .get(0)
+            {
+                return;
+            }
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "polls the actual database until the existing expiry or startup bound"
+            )]
+            tokio::time::sleep(fbx_budget::TICK).await;
+        }
+    })
+    .await
+    .is_ok()
+}
+
+async fn waits_for_recovery_to_open(
+    x: &mut Exchange,
+    setup: &VerifierSetup,
+    data: &Path,
+    db: &Client,
+    sql: &str,
+    task: &str,
+) {
+    recovering_or_open(x, (503, "recovering")).await;
+    assert!(
+        !recovery_write_seen(db, sql, fbx_budget::FEEDBACK_EXPIRY_WAIT).await,
+        "{task} wrote before the recovery gate opened"
+    );
+    let marker = data.join(fbx_api::recovery::MARKER);
+    assert!(marker.exists());
+    pause_running_rails(x, setup, &marker, &RECOVERING_RAILS).await;
+    assert!(
+        recovery_write_seen(db, sql, Duration::from_secs(30)).await,
+        "{task} did not write after the recovery gate opened"
+    );
+}
+
+#[tokio::test]
+async fn recovery_holds_feedback_expiry_until_the_gate_opens() {
+    let dir = tempfile::tempdir().expect("the data directory");
+    let setup = verifier_setup(dir.path());
+    let (_, url, mut x) = Box::pin(recovery_fixture(dir.path(), &setup)).await;
+    x.serving_after_a_killed_writer().await;
+    x.killed().await;
+    let keys = connect(&url).await;
+    keys.batch_execute(AGED_FEEDBACK)
+        .await
+        .expect("plant old feedback");
+    fbx_api::recovery::mark(dir.path()).expect("mark recovery");
+    x.start_again(SYNCED).await;
+    waits_for_recovery_to_open(
+        &mut x,
+        &setup,
+        dir.path(),
+        &keys,
+        "SELECT NOT EXISTS (SELECT 1 FROM feedback WHERE message = 'an old message')",
+        "feedback expiry",
+    )
+    .await;
+    assert_eq!(feedback_messages(&x).await, ["a younger message"]);
+}
+
+#[tokio::test]
+async fn recovery_holds_archive_walk_writes_until_the_gate_opens() {
+    let dir = tempfile::tempdir().expect("the data directory");
+    let setup = verifier_setup(dir.path());
+    fbx_api::recovery::mark(dir.path()).expect("mark recovery");
+    let (url, _, mut x) = Box::pin(recovery_fixture(dir.path(), &setup)).await;
+    waits_for_recovery_to_open(
+        &mut x,
+        &setup,
+        dir.path(),
+        &connect(&url).await,
+        "SELECT through > 0 FROM archive_walk WHERE id = 1",
+        "archive walk",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn recovery_holds_the_feedback_schema_upgrade_until_the_gate_opens() {
+    let dir = tempfile::tempdir().expect("the data directory");
+    let setup = verifier_setup(dir.path());
+    let (_, url, mut x) = Box::pin(recovery_fixture(dir.path(), &setup)).await;
+    x.serving_after_a_killed_writer().await;
+    x.killed().await;
+    let keys = connect(&url).await;
+    keys.batch_execute(
+        "DROP TABLE feedback, daily_count; DELETE FROM refinery_schema_history WHERE version = 10",
+    )
+    .await
+    .expect("restore the key schema from before feedback retention");
+    fbx_api::recovery::mark(dir.path()).expect("mark recovery");
+    x.start_again(SYNCED).await;
+    waits_for_recovery_to_open(
+        &mut x,
+        &setup,
+        dir.path(),
+        &keys,
+        "SELECT to_regclass('public.feedback') IS NOT NULL",
+        "feedback schema upgrade",
+    )
+    .await;
+}
+
+async fn recovery_holds_key_job(kind: &str) {
+    use fbx_api::keys::{Fence, MasterKey, Scope};
+    let dir = tempfile::tempdir().expect("the data directory");
+    let setup = verifier_setup(dir.path());
+    let (_, url, mut x) = Box::pin(recovery_fixture(dir.path(), &setup)).await;
+    x.serving_after_a_killed_writer().await;
+    x.killed().await;
+    let admin = connect(&url).await;
+    let key_store = async || {
+        let row = admin
+            .query_one("SELECT generation, epoch FROM key_fence", &[])
+            .await
+            .expect("the exchange took the fence");
+        let bytes: Vec<u8> = row.get(0);
+        let generation = u128::from_be_bytes(bytes.try_into().expect("the generation"));
+        Keys::with_fence(
+            connect(&url).await,
+            MasterKey::from_bytes([0xab; 32]),
+            Fence {
+                generation,
+                epoch: row.get(1),
+            },
+        )
+    };
+    let account = fbx_core::AccountId::new(0xa001);
+    let key = key_store()
+        .await
+        .create_production(account, [42; 16], Scope::Trade.into(), &[])
+        .await
+        .expect("plant the production creation");
+    let active = "SELECT EXISTS (SELECT 1 FROM api_key WHERE state = 'active')";
+    let sql = match kind {
+        "creation" => active,
+        "revoke" | "scopes" => {
+            x.start_again(SYNCED).await;
+            assert!(recovery_write_seen(&admin, active, Duration::from_secs(30)).await);
+            x.killed().await;
+            let keys = key_store().await;
+            if kind == "revoke" {
+                assert_eq!(
+                    keys.begin_revoke(key.id, account)
+                        .await
+                        .expect("plant revocation"),
+                    Some(true)
+                );
+            } else {
+                assert!(
+                    keys.begin_scopes(key.id, account, Scope::Read.into(), &[])
+                        .await
+                        .expect("plant scope change")
+                );
+            }
+            "SELECT NOT EXISTS (SELECT 1 FROM api_key WHERE pending_kind IS NOT NULL)"
+        }
+        _ => panic!("unknown key job {kind}"),
+    };
+    fbx_api::recovery::mark(dir.path()).expect("mark recovery");
+    x.start_again(SYNCED).await;
+    waits_for_recovery_to_open(&mut x, &setup, dir.path(), &admin, sql, kind).await;
+}
+
+#[tokio::test]
+async fn recovery_holds_pending_key_creation_until_the_gate_opens() {
+    Box::pin(recovery_holds_key_job("creation")).await;
+}
+
+#[tokio::test]
+async fn recovery_holds_pending_key_revocation_until_the_gate_opens() {
+    Box::pin(recovery_holds_key_job("revoke")).await;
+}
+
+#[tokio::test]
+async fn recovery_holds_pending_key_scope_change_until_the_gate_opens() {
+    Box::pin(recovery_holds_key_job("scopes")).await;
+}
+
+#[tokio::test]
+async fn recovery_holds_scheduled_seals_and_clock_samples_until_the_gate_opens() {
+    let dir = tempfile::tempdir().expect("the data directory");
+    let setup = verifier_setup(dir.path());
+    fbx_api::recovery::mark(dir.path()).expect("mark recovery");
+    let (url, _, mut x) = Box::pin(recovery_fixture(dir.path(), &setup)).await;
+    let journal = connect(&url).await;
+    waits_for_recovery_to_open(
+        &mut x, &setup, dir.path(), &journal,
+        "SELECT EXISTS (SELECT 1 FROM journal WHERE seq > 28 AND kind IN ('clock_sample', 'seal', 'seal_skipped'))",
+        "scheduled clock and seal work",
+    ).await;
+    for sql in [
+        "SELECT EXISTS (SELECT 1 FROM journal WHERE seq > 28 AND kind = 'clock_sample')",
+        "SELECT EXISTS (SELECT 1 FROM journal WHERE seq > 28 AND kind IN ('seal', 'seal_skipped'))",
+    ] {
+        assert!(
+            recovery_write_seen(&journal, sql, Duration::from_secs(30)).await,
+            "scheduled work did not resume: {sql}"
+        );
+    }
+}

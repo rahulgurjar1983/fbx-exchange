@@ -280,7 +280,15 @@ if journal.count("$fbx$") != 2 * rails.LINES or "fbx_acquire" not in journal:
 else:
     print("PASS rails: the journal load appends the vector's first lines under one lease")
 order = [name for name, _ in rails.ORDER]
-planted_for = {name: PLANTED[key] for name, key in rails.ORDER}
+planted_for = {name: PLANTED[key] for name, key in rails.ORDER if key in PLANTED}
+new_plants = {
+    "rails.feedback_retained": lambda: rails.verify_feedback_count(0, "0", 1),
+    "rails.feedback_expired": lambda: rails.verify_feedback_count(0, "1", 0),
+    "rails.first_order_accepted": lambda: rails.verify_recovered_order(409, {}, "g", 100),
+    "rails.first_custody_accepted": lambda: rails.verify_recovered_authorize(409, {}, "g", 100, 1),
+    "rails.recovery_times": lambda: rails.recovery_times(2000, None, 2211.375),
+}
+planted_for.update(new_plants)
 for name in ("rails.R4_recovery_marked", "rails.authorize_refused_while_running", "rails.listeners_refused_with_prebackup_pauses", "rails.listeners_served_after_fresh_pauses", "rails.R4_restore_database",
              "rails.R6_catch_up", "rails.R1_fence"):
     if name not in order:
@@ -298,6 +306,64 @@ required_order = [
 if [name for name in order if name in required_order] != required_order:
     failures += 1
     print("FAIL rails: the write, pre-backup pauses, restore checks and listener probes are out of order")
+def recovery_proof_step(name, work):
+    try:
+        work()
+    except (AttributeError, rails.Refused) as error:
+        return f"{name}: {error}"
+    return None
+
+
+def rails_transaction_plants():
+    gen = "ab" * 16
+    account = "00" * 14 + "a001"
+    order = {"reply": "accepted", "order": 101, "watermark": {"gen": gen, "seq": 102}}
+    custody = {"first": True, "position": {"generation": gen, "seq": 103}, "fence": 1}
+    archived_order = {"kind": "order_accepted", "account": account, "seq": 101, "gen": gen,
+                      "body": {"client_id": 328}}
+    archived_custody = {"kind": "attempt_authorized", "account": account, "seq": 103, "gen": gen,
+                        "body": {"id": 27, "attempt": 1}}
+    failed = 0
+    for label, verify, good, plants in [
+        ("order", "verify_recovered_order", (200, order, gen, 100),
+         [(0, None, gen, 100), (409, {"reply": "rejected"}, gen, 100), (200, {"reply": "accepted"}, gen, 100)]),
+        ("custody", "verify_recovered_authorize", (200, custody, gen, 100, 1),
+         [(0, None, gen, 100, 1), (409, {"code": "refused"}, gen, 100, 1),
+          (200, {**custody, "first": False}, gen, 100, 1)]),
+        ("archived order", "verify_recovered_record", (archived_order, gen, 101, "order_accepted", account, {"client_id": 328}),
+         [(None, gen, 101, "order_accepted", account, {"client_id": 328}),
+          (archived_order, gen, 101, "order_accepted", account, {"client_id": 999})]),
+        ("archived custody", "verify_recovered_record", (archived_custody, gen, 103, "attempt_authorized", account, {"id": 27}),
+         [(None, gen, 103, "attempt_authorized", account, {"id": 27}),
+          (archived_custody, gen, 103, "attempt_authorized", account, {"id": 99})]),
+        ("feedback during recovery", "verify_feedback_count", (0, "1", 1), [(0, "0", 1)]),
+        ("feedback after recovery", "verify_feedback_count", (0, "0", 0), [(0, "1", 0)]),
+    ]:
+        check = getattr(rails, verify, None)
+        if check is None or recovery_proof_step(label, lambda: check(*good)):
+            print(f"FAIL rails: the {label} success observation is missing or refused")
+            failed += 1
+            continue
+        for plant in plants:
+            if not recovery_proof_step(label, lambda: check(*plant)):
+                print(f"FAIL rails: a planted {label} observation passed")
+                failed += 1
+        print(f"Checked rails {label} observations")
+    measure = getattr(rails, "recovery_times", None)
+    expected = {"disaster_at": 2000, "order_accepted_at": 2210.125, "custody_accepted_at": 2211.375,
+                "order_rto_seconds": 210.125, "custody_rto_seconds": 211.375}
+    if measure is None or measure(2000, 2210.125, 2211.375) != expected:
+        print("FAIL rails: the two RTOs did not use the rails disaster and acceptance timestamps")
+        failed += 1
+    return failed
+
+
+failures += rails_transaction_plants()
+new_steps = ["rails.feedback_retained", "rails.feedback_expired", "rails.two_key_resume_accepted",
+             "rails.first_order_accepted", "rails.first_custody_accepted", "rails.recovery_times"]
+if [name for name in order if name in new_steps] != new_steps:
+    print("FAIL rails: retention, expiry, resume, accepted transactions and measurement are out of order")
+    failures += 1
 for name in order:
     ran = []
 

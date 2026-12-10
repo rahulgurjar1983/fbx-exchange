@@ -21066,3 +21066,69 @@ async fn an_operator_route_refuses_one_key_where_two_are_needed_a_service_cause_
         assert_head(&s, head, "a refused operator record writes nothing").await;
     }
 }
+
+#[tokio::test]
+async fn recovery_holds_scheduled_snapshots_until_the_gate_opens() {
+    let p = parts().await;
+    let (writer, _) = pilot_writer(&p, 28).await;
+    let rails: Vec<String> = writer.custody_rails().into_iter().map(|r| r.id).collect();
+    let hour = u64::try_from(fbx_budget::SNAPSHOT_EVERY.as_micros()).expect("an hour");
+    let boundary = (PILOT_NOW / hour + 1) * hour;
+    let now = UtcMicros::new(boundary - 2_000_000);
+    let (s, clock) = Box::pin(pilot_server_at(p, writer, now)).await;
+    let (_, identity) = ticking(&clock, operator_identity(&s)).await;
+    let pin = fbx_operator::Pin::parse(&identity.to_string()).expect("a pin");
+    let dir = tempfile::tempdir().expect("the data directory");
+    fbx_api::recovery::mark(dir.path()).expect("the marker");
+    let guard = fbx_api::recovery::Guard::new(
+        dir.path(),
+        true,
+        rails.clone(),
+        true,
+        s.app.service_handle(),
+    )
+    .expect("the recovery guard");
+    let public = guard.public(s.app.router());
+    let operator = guard.operator(fbx_api::internal::operator_api(s.app.service_handle()));
+    let admin = connect(&s.parts.journal_admin).await;
+    let snapshots = || async {
+        journal_records(&admin)
+            .await
+            .iter()
+            .filter(|row| matches!(row.body, Body::Snapshot { .. }))
+            .count()
+    };
+    let before = snapshots().await;
+    clock.advance(Duration::from_secs(3));
+    archived_to_the_head(&s, &clock).await;
+    assert_eq!(guarded_get(&clock, &public, "/v1/status").await.0, 503);
+    assert_eq!(
+        snapshots().await,
+        before,
+        "the scheduled snapshot wrote during recovery"
+    );
+    for (nonce, rail) in (0x4400_u128..).zip(&rails) {
+        let request = tool_record(&pin, "rail_paused", &[("rail", rail)], nonce, &[1]);
+        let (status, answer) = ticking(
+            &clock,
+            post_json(
+                operator.clone(),
+                "/operator/v1/pilot/rail_paused",
+                request.body,
+            ),
+        )
+        .await;
+        assert_eq!(status, 200, "{rail}: {answer}");
+    }
+    assert_eq!(guarded_get(&clock, &public, "/v1/status").await.0, 200);
+    tokio::time::timeout(
+        fbx_budget::FEEDBACK_EXPIRY_WAIT,
+        ticking(&clock, async {
+            while snapshots().await == before {
+                tokio::task::yield_now().await;
+            }
+        }),
+    )
+    .await
+    .expect("the due snapshot runs after opening");
+}
