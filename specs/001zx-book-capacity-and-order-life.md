@@ -282,8 +282,12 @@ of section 4."**
 3. **One feed on the test pilot, halting when stale; two sources before real money.**
    Alternative: one feed for real money too; cost: any 10 s Coinbase gap halts real trading.
 4. **Life 24 h, enforced at the seal; release 50 a seal.**
-5. **Custody relaunch at format 2 now; format 3 on the test journal by a second reset; the
-   real-money journal born at format 3.** Alternative: a 2-to-3 upgrade spec; cost above.
+5. **Custody relaunch at format 2 now; format 3 on the test journal by a second reset.**
+6. **The first real-money journal, holding the owner's money alone, launches at format 2 and is
+   treated as disposable; the journal that admits anyone else is born at format 3.** Cost: every
+   balance withdrawn on chain and a second key ceremony between the two. Alternative: build
+   format 3 first, so one real-money journal serves both; cost: the owner's own deposits wait for
+   slices 0 to 5. Second alternative: a 2-to-3 upgrade spec, which does not exist.
 
 ## 12. Where a ruling meets the code, and open points
 
