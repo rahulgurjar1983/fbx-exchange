@@ -250,6 +250,8 @@ class Rig:
         budget.mkdir(parents=True)
         shutil.copy(ROOT / "crates" / "fbx-budget" / "src" / "lib.rs", budget / "lib.rs")
         shutil.copy(AWS / "terraform" / "pilot" / "stack.tf", self.repo / "terraform" / "pilot" / "stack.tf")
+        (self.repo / "ansible").mkdir()
+        shutil.copy(AWS / "ansible" / "pilot-inputs.yml", self.repo / "ansible" / "pilot-inputs.yml")
         for name in ("pilot-tf.sh", "push-images.sh", "ses-smtp-key.sh", "pilot-iam-check.sh", "pilot-play.sh", "host-key.sh"):
             (self.repo / name).write_text(STUB)
         (self.bin / "aws").write_text(FAKE_AWS)
@@ -940,7 +942,8 @@ def canned(phase, commit):
                   "TESTER_ACCOUNTS_WITH_OPEN_ORDERS 1\nKRATOS_SESSIONS active 1\nJOURNAL_ACCOUNTS_OPENED 19 faucet_claims_total 3 faucet_claims_by_tester_accounts 3\n"
                   "EXCH x 2026-12-08T22:42:27Z 0\nUNIT active\nDONE\n",
         "settings": f"T x\nHOST_ENV_NAMES {settings}\nPHASE_ENV_NAMES FBX_PHASE_A\nEXCH_ENV_NAMES {settings},FBX_LISTEN\n"
-                    f"SET FBX_HOLDER 0\nSET FBX_LEASE_MS 0\nSET FBX_LAUNCH_TERMS 0\nSET FBX_FEED_URL 0\nSET FBX_OPEN_REGISTRATION {2 if after else 0}\nSET FBX_ACCOUNT_OPEN_MAX 0\nSET FBX_BOOK_OPEN_MAX 0\n"
+                    f"SET FBX_HOLDER 0\nSET FBX_LEASE_MS 0\nSET FBX_LAUNCH_TERMS 0\nSET FBX_FEED_URL 0\nSET FBX_OPEN_REGISTRATION {2 if after else 0}\nSET FBX_ACCOUNT_OPEN_MAX 0\nSET FBX_BOOK_OPEN_MAX 2\n"
+                    "VALUE FBX_ACCOUNT_OPEN_MAX - -\nVALUE FBX_BOOK_OPEN_MAX 190 190\n"
                     + "".join(f"FILE_SHA {name} {sha}\n" for name, sha in files.items())
                     + f"DROPINS none\nLEASE {lease}|holder-{lease}|2026-12-08\nDONE\n",
         "pgstate": f"T x\nJ_HEAD {head}\nSNAPSHOT_SEQ {head - 14000}\nLEASE {lease}|holder-{lease}\nSTAT journal seq_scan 212\nPG_START x\nREFINERY {versions}\nEXCH x\nDONE\n",
@@ -1480,8 +1483,13 @@ def roll_w8_and_compare(rig):
         ("exchange-setting-new", 31, "after", "settings", "EXCH_ENV_NAMES FBX_A,FBX_B,FBX_OPEN_REGISTRATION,FBX_LISTEN", "EXCH_ENV_NAMES FBX_A,FBX_B,FBX_OPEN_REGISTRATION,FBX_LISTEN,FBX_SURPRISE"),
         ("setting-set-twice", 31, "after", "settings", "SET FBX_HOLDER 0", "SET FBX_HOLDER 1"),
         ("account-open-max-set", 31, "after", "settings", "SET FBX_ACCOUNT_OPEN_MAX 0", "SET FBX_ACCOUNT_OPEN_MAX 1"),
-        ("book-open-max-set", 31, "after", "settings", "SET FBX_BOOK_OPEN_MAX 0", "SET FBX_BOOK_OPEN_MAX 1"),
-        ("book-open-max-unread", 31, "after", "settings", "SET FBX_BOOK_OPEN_MAX 0\n", ""),
+        ("book-open-max-set", 31, "after", "settings", "SET FBX_BOOK_OPEN_MAX 2", "SET FBX_BOOK_OPEN_MAX 3"),
+        ("book-open-max-unread", 31, "after", "settings", "SET FBX_BOOK_OPEN_MAX 2\n", ""),
+        ("book-open-max-value-changed-same-count", 34, "after", "settings", "VALUE FBX_BOOK_OPEN_MAX 190 190", "VALUE FBX_BOOK_OPEN_MAX 10000 10000"),
+        ("book-open-max-exchange-differs", 34, "after", "settings", "VALUE FBX_BOOK_OPEN_MAX 190 190", "VALUE FBX_BOOK_OPEN_MAX 190 10000"),
+        ("book-open-max-value-unread", 34, "after", "settings", "VALUE FBX_BOOK_OPEN_MAX 190 190\n", ""),
+        ("book-open-max-absent-both-sides", 34, "both", "settings", "SET FBX_BOOK_OPEN_MAX 2\nVALUE FBX_ACCOUNT_OPEN_MAX - -\nVALUE FBX_BOOK_OPEN_MAX 190 190\n",
+         "SET FBX_BOOK_OPEN_MAX 0\nVALUE FBX_ACCOUNT_OPEN_MAX - -\nVALUE FBX_BOOK_OPEN_MAX - -\n"),
         ("caddyfile-changed", 31, "after", "settings", "FILE_SHA Caddyfile.pilot 8653e4e9a0c3d2f1", "FILE_SHA Caddyfile.pilot deadbeefa0c3d2f1"),
         ("invites-changed", 31, "after", "settings", "FILE_SHA invites 6666666666666666", "FILE_SHA invites 7777777777777777"),
         ("file-gone", 31, "after", "settings", "FILE_SHA kratos.yml 5d3c82b8634158fd\n", ""),
@@ -1507,12 +1515,16 @@ def roll_w8_and_compare(rig):
         return text
 
     for n, (name, code, phase, file, old, new) in enumerate(plants):
-        target = p.fake / file if phase == "fake" else p.fake / "host" / phase / f"{file}.txt"
+        target = p.fake / file if phase == "fake" else p.fake / "host" / ("after" if phase == "both" else phase) / f"{file}.txt"
         kept = target.read_text() if target.exists() else None
+        taken = p.config / "pilot-rollout-r" / "before" / f"{file}.txt"
+        taken_kept = taken.read_text() if phase == "both" else None
         if phase == "fake":
             target.write_text(new + "\n")
         else:
-            p.host(phase, file, lambda t, o=filled(old), w=filled(new): swap(t, o, w))
+            p.host("after" if phase == "both" else phase, file, lambda t, o=filled(old), w=filled(new): swap(t, o, w))
+        if phase == "both":
+            taken.write_text(swap(taken_kept, filled(old), filled(new)))
         (p.config / "pilot-rollout-r" / "after" / "taken").unlink(missing_ok=True)
         rc, out, err = p.go() if n == 0 else p.go(step="U7")
         ended = [l for l in p.record("r") if l["step"] == "U7" and l["event"] == "end"]
@@ -1524,6 +1536,8 @@ def roll_w8_and_compare(rig):
             target.unlink()
         else:
             target.write_text(kept)
+        if taken_kept is not None:
+            taken.write_text(taken_kept)
     (p.config / "pilot-rollout-r" / "after" / "taken").unlink(missing_ok=True)
     rc, out, err = p.go(step="U7")
     if rc != 0:
@@ -2866,6 +2880,56 @@ def roll_open_sign_up_is_a_rollout_input(rig):
     check("R.25", "open_sign_up_is_a_reviewed_input_the_play_the_probe_and_the_comparison_follow", problems)
 
 
+def limit_rig(tmp, name, **keys):
+    r = RollRig(tmp / name)
+    spec = json.loads(r.input.read_text())
+    spec.update(keys)
+    r.input.write_text(json.dumps(spec))
+    return r
+
+
+def u7_of(r, phase_files=()):
+    for phase, file, old, new in phase_files:
+        r.host(phase, file, lambda t, o=old, w=new: swap(t, o, w))
+    run_to_w8(r)
+    r.go(step="W8")
+    plays = [l for l in r.log().splitlines() if l.startswith("pilot-play.sh ")]
+    rc, out, err = r.go(step="U7")
+    return plays, rc, out + err
+
+
+def roll_book_and_account_limits_are_rollout_inputs(rig):
+    problems = []
+    plays, rc, out = u7_of(RollRig(rig.tmp / "limits-default"))
+    if rc != 0 or any("open_max" in p for p in plays):
+        problems.append(f"with no limit in the input W8 should pass none and U7 should want the play's 190: {rc} {plays} {out[-200:]}")
+    plays, rc, out = u7_of(limit_rig(rig.tmp, "book-named", book_open_max=250))
+    if not plays or "book_open_max=250" not in plays[0].split() or rc != 34 or "FBX_BOOK_OPEN_MAX" not in out:
+        problems.append(f"book_open_max 250 should go to the play, and a host still on 190 should stop U7 with 34 naming it: {rc} {plays} {out[-200:]}")
+    plays, rc, out = u7_of(limit_rig(rig.tmp, "book-kept", book_open_max=250),
+                           (("after", "settings", "VALUE FBX_BOOK_OPEN_MAX 190 190", "VALUE FBX_BOOK_OPEN_MAX 250 250"),))
+    if rc != 0:
+        problems.append(f"a host that runs the input's book_open_max 250 should pass U7: {rc} {out[-200:]}")
+    held = (("before", "settings", "SET FBX_ACCOUNT_OPEN_MAX 0", "SET FBX_ACCOUNT_OPEN_MAX 2"),
+            ("after", "settings", "SET FBX_ACCOUNT_OPEN_MAX 0", "SET FBX_ACCOUNT_OPEN_MAX 2"))
+    plays, rc, out = u7_of(limit_rig(rig.tmp, "account-named", account_open_max=20), held)
+    if not plays or "account_open_max=20" not in plays[0].split() or rc != 34 or "FBX_ACCOUNT_OPEN_MAX" not in out:
+        problems.append(f"account_open_max 20 should go to the play, and a host without it should stop U7 with 34 naming it: {rc} {plays} {out[-200:]}")
+    plays, rc, out = u7_of(limit_rig(rig.tmp, "account-kept", account_open_max=20),
+                           held + (("after", "settings", "VALUE FBX_ACCOUNT_OPEN_MAX - -", "VALUE FBX_ACCOUNT_OPEN_MAX 20 20"),))
+    if rc != 0:
+        problems.append(f"a host that runs the input's account_open_max 20 should pass U7: {rc} {out[-200:]}")
+    for key, says, values in (("book_open_max", "a whole number from 1 to 10000", (0, 10001, "190", 1.5, True, None, -1)),
+                              ("account_open_max", "a whole number from 1 to 200", (0, 201, "20", 2.0, False, None))):
+        for v in values:
+            r = limit_rig(rig.tmp, f"bad-{key}-{abs(hash(repr(v)))}", **{key: v})
+            rc, out, err = r.go()
+            if rc == 0 or f"has a {key} of {json.dumps(v)}; it is {says}" not in out + err or r.record("r") \
+                    or any(l.startswith(("ssh ", "pilot-play.sh", "hostscript")) for l in r.log().splitlines()):
+                problems.append(f"{key} {v!r} should be refused before any step, naming {key}: {rc} {(out + err)[-200:]}")
+    check("R.30", "the_book_and_account_limits_are_reviewed_inputs_the_play_and_u7_follow", problems)
+
+
 def roll_open_sign_up_is_refused_before_anything_changes(rig):
     problems = []
     for value in ("everyone", "OPEN", "", True, 1, None, ["open"]):
@@ -3093,6 +3157,7 @@ def main():
                 host_watcher_is_bounded_and_stoppable, host_chain_refuses_a_wide_window, host_record_on_a_fresh_host,
                 host_watcher_times_the_new_exchange, roll_u7_rerun_keeps_the_first_after_record, roll_build5_input,
                 roll_open_sign_up_is_a_rollout_input, roll_open_sign_up_is_refused_before_anything_changes,
+                roll_book_and_account_limits_are_rollout_inputs,
                 signup_open_probe_script, smoke_open_mode_skips_the_invite, signup_closed_probe_script)
     for test in serial:
         run_one(test)

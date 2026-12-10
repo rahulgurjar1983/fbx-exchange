@@ -17548,22 +17548,44 @@ async fn a_request_that_would_queue_past_the_queued_max_is_refused_queue_full_wr
     );
 }
 
+async fn queued_requests(w: &World) -> i64 {
+    let sql = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../deploy/aws/queued-requests.sql"
+    ))
+    .expect("the operator's queue check, deploy/aws/queued-requests.sql");
+    connect(&w.admin_url)
+        .await
+        .query_one(sql.as_str(), &[])
+        .await
+        .expect("the queue check runs on the journal")
+        .get(0)
+}
+
 #[tokio::test]
 async fn a_journal_with_a_longer_queue_than_the_queued_max_drains_it_at_start() {
     let w = world().await;
     let mut writer = w.start("a").await;
     funded(&mut writer, &[A]).await;
     let order = accepted(&mut writer, place(A, 1, Side::Buy, 9_900_001, 1)).await;
+    accepted(&mut writer, place(A, 2, Side::Buy, 9_900_002, 1)).await;
+    assert_eq!(queued_requests(&w).await, 0, "nothing is sealed yet");
     seal_the_batch(&mut writer).await;
     let cancel = Request::Cancel { account: A, order };
     for _ in 0..4 {
         assert_eq!(handle(&mut writer, cancel).await, Reply::Queued { order });
     }
+    handle(&mut writer, Request::CancelAll(A)).await;
     writer.set_queued_max(queued_max(1));
     assert_eq!(
         writer.engine().queued_len(),
-        4,
+        6,
         "a lower bound drops nothing queued"
+    );
+    assert_eq!(
+        queued_requests(&w).await,
+        6,
+        "the operator's check counts four cancels and the cancel-all's two"
     );
     writer.archive().await.expect("archive").expect("records");
     writer.release().await.expect("a clean stop");
@@ -17573,6 +17595,11 @@ async fn a_journal_with_a_longer_queue_than_the_queued_max_drains_it_at_start() 
         "the start journals the outcome"
     );
     assert_eq!(again.engine().queued_len(), 0);
+    assert_eq!(
+        queued_requests(&w).await,
+        0,
+        "the outcome drained the queue"
+    );
     assert_eq!(again.engine().open_count(), 0);
     let records = again.records().await.expect("records");
     let finals: Vec<&Body> = records
@@ -17593,7 +17620,7 @@ async fn a_journal_with_a_longer_queue_than_the_queued_max_drains_it_at_start() 
         .collect();
     assert_eq!(
         finals.len(),
-        4,
+        6,
         "every queued request is drained: {finals:?}"
     );
 }
