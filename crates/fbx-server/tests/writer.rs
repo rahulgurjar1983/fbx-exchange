@@ -26,8 +26,8 @@ use fbx_journal::{
 };
 use fbx_server::{
     AccountOpenMax, AddressAsk, AttemptView, BookOpenMax, ChainReading, Cut, DepositState,
-    DepositView, Disposed, KeyView, Landing, Markets, Reason, Request, Resume, SNAPSHOT_FORMAT,
-    Watch, WithdrawalState, Writer, WriterError,
+    DepositView, Disposed, Final, KeyView, Landing, Markets, QueuedMax, Reason, Request, Resume,
+    SNAPSHOT_FORMAT, Watch, WithdrawalState, Writer, WriterError,
 };
 use fbx_test_db::{
     Dropped, RowCounter, advance_lease_clock, freeze_lease_clock, journal_rows_read,
@@ -17416,6 +17416,205 @@ fn a_book_open_max_is_from_1_to_the_book_limit_and_an_account_open_max_from_1_to
     assert_eq!(AccountOpenMax::new(0), None);
     assert_eq!(AccountOpenMax::new(201), None);
     assert_eq!(AccountOpenMax::new(200).map(AccountOpenMax::get), Some(200));
+}
+
+fn queued_max(n: usize) -> QueuedMax {
+    QueuedMax::new(n).expect("from 1 to QUEUED_MAX")
+}
+
+async fn seal_the_batch(w: &mut Writer) {
+    w.seal(
+        UtcMicros::new(T0 + 60_000_000),
+        UtcMicros::new(T0 + 60_000_100),
+        REF,
+    )
+    .await
+    .expect("seal");
+}
+
+async fn at_most_three_records_each(writer: &Writer, answers: &[Final]) {
+    let records = writer.records().await.expect("records");
+    let end = records.last().expect("a record").position.seq() + 1;
+    let starts: Vec<u64> = answers.iter().map(|f| f.position.seq()).collect();
+    for (i, start) in starts.iter().enumerate() {
+        let next = starts.get(i + 1).copied().unwrap_or(end);
+        assert!(
+            next - start <= 3,
+            "a drained request writes its final answer and at most two balances; {} wrote {}",
+            start,
+            next - start
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_request_that_would_queue_past_the_queued_max_is_refused_queue_full_writing_nothing() {
+    let w = world().await;
+    let mut writer = w.start("a").await;
+    funded(&mut writer, &[A, B]).await;
+    writer.set_queued_max(queued_max(3));
+    let first = accepted(&mut writer, place(A, 1, Side::Buy, 9_900_001, 1)).await;
+    let second = accepted(&mut writer, place(A, 2, Side::Buy, 9_900_002, 2)).await;
+    let other = accepted(&mut writer, place(B, 1, Side::Buy, 9_900_003, 1)).await;
+    seal_the_batch(&mut writer).await;
+    let cancel_first = Request::Cancel {
+        account: A,
+        order: first,
+    };
+    let cancel_other = Request::Cancel {
+        account: B,
+        order: other,
+    };
+    assert_eq!(
+        handle(&mut writer, cancel_first).await,
+        Reply::Queued { order: first },
+        "a first cancel of a sealed order queues"
+    );
+    assert_eq!(
+        handle(
+            &mut writer,
+            Request::Modify {
+                account: A,
+                order: second,
+                price: Price::new(9_900_002),
+                lots: Lots::new(1),
+                expected: Lots::new(2),
+            },
+        )
+        .await,
+        Reply::Queued { order: second }
+    );
+    let head = writer.head();
+    assert_eq!(
+        refusal(try_handle(&mut writer, Request::CancelAll(A)).await),
+        Some(Reason::QueueFull),
+        "a cancel-all of two sealed orders would make 4 of 3"
+    );
+    assert_eq!(writer.head(), head, "a refusal writes nothing");
+    assert_eq!(writer.engine().queued_len(), 2);
+    assert_eq!(
+        handle(&mut writer, cancel_first).await,
+        Reply::Queued { order: first },
+        "a repeat queues up to the bound"
+    );
+    assert_eq!(writer.engine().queued_len(), 3);
+    let head = writer.head();
+    let funds = [writer.engine().funds(A), writer.engine().funds(B)];
+    assert_eq!(
+        refusal(try_handle(&mut writer, cancel_first).await),
+        Some(Reason::QueueFull)
+    );
+    assert_eq!(
+        refusal(try_handle(&mut writer, cancel_other).await),
+        Some(Reason::QueueFull),
+        "another account's first cancel meets the full queue"
+    );
+    assert_eq!(
+        refusal(try_handle(&mut writer, Request::CancelAll(B)).await),
+        Some(Reason::QueueFull)
+    );
+    assert_eq!(writer.head(), head, "a refusal writes nothing");
+    assert_eq!(writer.engine().queued_len(), 3);
+    assert_eq!([writer.engine().funds(A), writer.engine().funds(B)], funds);
+    assert_eq!(writer.engine().open_count(), 3);
+    let unsealed = accepted(&mut writer, place(B, 2, Side::Buy, 9_900_004, 1)).await;
+    assert!(
+        matches!(
+            handle(
+                &mut writer,
+                Request::Cancel {
+                    account: B,
+                    order: unsealed,
+                },
+            )
+            .await,
+            Reply::Cancelled { .. }
+        ),
+        "a new order and a cancel in the open batch do not queue"
+    );
+    let settled = writer
+        .outcome(UtcMicros::new(T0 + 60_000_200), TEST_CLOCK_ERROR_NS)
+        .await
+        .expect("outcome");
+    assert_eq!(settled.answers.len(), 3);
+    at_most_three_records_each(&writer, &settled.answers).await;
+    assert_eq!(writer.engine().queued_len(), 0);
+    assert!(
+        matches!(
+            handle(&mut writer, cancel_other).await,
+            Reply::Cancelled { .. }
+        ),
+        "after the outcome the refused cancel is taken"
+    );
+}
+
+#[tokio::test]
+async fn a_journal_with_a_longer_queue_than_the_queued_max_drains_it_at_start() {
+    let w = world().await;
+    let mut writer = w.start("a").await;
+    funded(&mut writer, &[A]).await;
+    let order = accepted(&mut writer, place(A, 1, Side::Buy, 9_900_001, 1)).await;
+    seal_the_batch(&mut writer).await;
+    let cancel = Request::Cancel { account: A, order };
+    for _ in 0..4 {
+        assert_eq!(handle(&mut writer, cancel).await, Reply::Queued { order });
+    }
+    writer.set_queued_max(queued_max(1));
+    assert_eq!(
+        writer.engine().queued_len(),
+        4,
+        "a lower bound drops nothing queued"
+    );
+    writer.archive().await.expect("archive").expect("records");
+    writer.release().await.expect("a clean stop");
+    let again = w.start("b").await;
+    assert!(
+        !again.engine().is_sealed(),
+        "the start journals the outcome"
+    );
+    assert_eq!(again.engine().queued_len(), 0);
+    assert_eq!(again.engine().open_count(), 0);
+    let records = again.records().await.expect("records");
+    let finals: Vec<&Body> = records
+        .iter()
+        .map(|r| &r.body)
+        .filter(|b| {
+            matches!(
+                b,
+                Body::OrderCancelled {
+                    queued_at: Some(_),
+                    ..
+                } | Body::RequestRefused {
+                    queued_at: Some(_),
+                    ..
+                }
+            )
+        })
+        .collect();
+    assert_eq!(
+        finals.len(),
+        4,
+        "every queued request is drained: {finals:?}"
+    );
+}
+
+#[test]
+fn a_queued_max_is_from_1_to_the_queue_limit_one_accounts_most_open_orders() {
+    assert_eq!(
+        QueuedMax::new(0),
+        None,
+        "0 would refuse every request that queues"
+    );
+    assert_eq!(QueuedMax::new(fbx_budget::QUEUED_MAX + 1), None);
+    assert_eq!(
+        QueuedMax::new(fbx_budget::QUEUED_MAX).map(QueuedMax::get),
+        Some(fbx_budget::QUEUED_MAX)
+    );
+    assert_eq!(
+        fbx_budget::QUEUED_MAX,
+        AccountOpenMax::MOST,
+        "one account's cancel-all of all its sealed orders fits an empty queue"
+    );
 }
 
 fn open_max(n: usize) -> AccountOpenMax {
