@@ -940,7 +940,7 @@ def canned(phase, commit):
                   "TESTER_ACCOUNTS_WITH_OPEN_ORDERS 1\nKRATOS_SESSIONS active 1\nJOURNAL_ACCOUNTS_OPENED 19 faucet_claims_total 3 faucet_claims_by_tester_accounts 3\n"
                   "EXCH x 2026-12-08T22:42:27Z 0\nUNIT active\nDONE\n",
         "settings": f"T x\nHOST_ENV_NAMES {settings}\nPHASE_ENV_NAMES FBX_PHASE_A\nEXCH_ENV_NAMES {settings},FBX_LISTEN\n"
-                    f"SET FBX_HOLDER 0\nSET FBX_LEASE_MS 0\nSET FBX_LAUNCH_TERMS 0\nSET FBX_FEED_URL 0\nSET FBX_OPEN_REGISTRATION {2 if after else 0}\nSET FBX_ACCOUNT_OPEN_MAX 0\n"
+                    f"SET FBX_HOLDER 0\nSET FBX_LEASE_MS 0\nSET FBX_LAUNCH_TERMS 0\nSET FBX_FEED_URL 0\nSET FBX_OPEN_REGISTRATION {2 if after else 0}\nSET FBX_ACCOUNT_OPEN_MAX 0\nSET FBX_BOOK_OPEN_MAX 0\n"
                     + "".join(f"FILE_SHA {name} {sha}\n" for name, sha in files.items())
                     + f"DROPINS none\nLEASE {lease}|holder-{lease}|2026-12-08\nDONE\n",
         "pgstate": f"T x\nJ_HEAD {head}\nSNAPSHOT_SEQ {head - 14000}\nLEASE {lease}|holder-{lease}\nSTAT journal seq_scan 212\nPG_START x\nREFINERY {versions}\nEXCH x\nDONE\n",
@@ -1480,6 +1480,8 @@ def roll_w8_and_compare(rig):
         ("exchange-setting-new", 31, "after", "settings", "EXCH_ENV_NAMES FBX_A,FBX_B,FBX_OPEN_REGISTRATION,FBX_LISTEN", "EXCH_ENV_NAMES FBX_A,FBX_B,FBX_OPEN_REGISTRATION,FBX_LISTEN,FBX_SURPRISE"),
         ("setting-set-twice", 31, "after", "settings", "SET FBX_HOLDER 0", "SET FBX_HOLDER 1"),
         ("account-open-max-set", 31, "after", "settings", "SET FBX_ACCOUNT_OPEN_MAX 0", "SET FBX_ACCOUNT_OPEN_MAX 1"),
+        ("book-open-max-set", 31, "after", "settings", "SET FBX_BOOK_OPEN_MAX 0", "SET FBX_BOOK_OPEN_MAX 1"),
+        ("book-open-max-unread", 31, "after", "settings", "SET FBX_BOOK_OPEN_MAX 0\n", ""),
         ("caddyfile-changed", 31, "after", "settings", "FILE_SHA Caddyfile.pilot 8653e4e9a0c3d2f1", "FILE_SHA Caddyfile.pilot deadbeefa0c3d2f1"),
         ("invites-changed", 31, "after", "settings", "FILE_SHA invites 6666666666666666", "FILE_SHA invites 7777777777777777"),
         ("file-gone", 31, "after", "settings", "FILE_SHA kratos.yml 5d3c82b8634158fd\n", ""),
