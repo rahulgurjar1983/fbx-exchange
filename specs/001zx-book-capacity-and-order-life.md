@@ -1,12 +1,12 @@
 # Plan 1zx: book capacity, order life and a two-sided price band
 
-Status: plan, revision 2, 2026-12-10. Nothing here is built. Class A: matching, journal and
-records. Revision 1 got "REDESIGN" from the hostile review (`368-codex-terra1.txt`): displacement
-and a band on a walkable reference were themselves weapons. Revision 2 drops displacement, puts
-the band on the outside feed, makes order life a hard maximum, and lands every rule on a new
-journal. It builds on plan 1zu (PR #350, branch `fix/295-bound-outcome-size`): at most
+Status: plan, revision 3, 2026-12-10. Nothing here is built. Class A: matching, journal and
+records. Review 1 (`368-codex-terra1.txt`) said REDESIGN; revision 2 dropped displacement. Review
+2 (`368-codex-terra2-findings.txt`) said BUILD AFTER fair admission, enforceable expiry, feed
+resilience, tier invariants, verified release and replay, and a gated format-3 launch. Revision 3
+answers it. It builds on plan 1zu (PR #350, branch `fix/295-bound-outcome-size`): at most
 `BOOK_OPEN_MAX` = 10,000 open orders, refused `book_full` at live admission, nothing written.
-Code facts are read on `origin/main` e9b833cf and the PR #350 head 7b29d837.
+Code is read on `origin/main` e9b833cf and the PR #350 head 7b29d837.
 
 Every attack states its cost in accounts, money and time. Prices assume r = 100,000 USDT a BTC
 for illustration, so one lot (0.0001 BTC) is worth 10 USDT.
@@ -15,213 +15,233 @@ for illustration, so one lot (0.0001 BTC) is worth 10 USDT.
 
 | Fact | Where |
 | --- | --- |
-| Every open order is sealed into every batch. A seal needs no sealed batch and no queued request, so at a seal no order is sealed | `seal`, `crates/fbx-core/src/engine.rs:788-822` |
+| `Book::seal` takes the seal's `scheduled`, calls `Engine::seal`, which seals every live order, then journals `C` over `sealed_orders()` with `scheduled`. Replay calls `Book::seal` with the journaled `scheduled`, after checking it never goes back | `crates/fbx-server/src/book.rs:2167-2231`; `crates/fbx-core/src/engine.rs:788-822`; `crates/fbx-server/src/replay.rs:774-781` |
 | The band is one-sided: a buy above `r(1+c)` or a sell below `r(1−c)` is refused `collar`; c = 10% | `outside_collar`, `engine.rs:1391-1414` |
-| The reference is the last clear while under 10 minutes old, else the feed's mid while under 10 s old and at most 1 s ahead, else none | `crates/fbx-api/src/reference.rs:25-41`; `LAST_CLEAR_AGE`, `QUOTE_AGE`, `QUOTE_AHEAD`, `crates/fbx-budget/src/lib.rs:19-23` |
-| The feed is Coinbase's BTC-USDT level-1 book mid, rounded down to the tick, fetched every second | `crates/fbx-api/src/feed.rs:11-19`, `main.rs:39`, `FEED_EVERY` `lib.rs:125`; spec 1 rule 3, `specs/001-crypto-batch-demo.md:56-70` |
+| The reference is the last clear while under 10 minutes old, else the feed's mid while under 10 s old and at most 1 s ahead | `crates/fbx-api/src/reference.rs:25-41`; `crates/fbx-budget/src/lib.rs:19-23` |
+| Freshness is judged at the request's stamp for admission and at the seal's own stamp (`sealed_at`), not `scheduled`. A clock fault skips the seal (`SkipReason::Clock`) | `crates/fbx-api/src/service.rs:1274`, `:1991-2003` |
+| The feed is Coinbase's BTC-USDT level-1 mid, fetched every second; an auction, a missing side or a crossed book gives no quote. The process exits if the feed follower stops | `crates/fbx-api/src/feed.rs:85-100`; `main.rs:39`, `:80-84`; `lib.rs:125` |
 | `order_accepted` and `seal` journal a reference price only, not its source or time | `crates/fbx-journal/src/record.rs:113-121`, `:159-175` |
-| A buy holds `price × lots` micro-USDT plus a 4,000 micro-USDT fee reserve; a sell holds `lots × 10,000` sat. Every sealed order's fee reserve is released at its first outcome | `check_and_open`, `engine.rs:1131-1232`; `release_fee`, `:940-946`, `:987-1000` |
-| `release` ignores `release_fee`'s `None`, and `release_lots` returns silently if the account is missing | `engine.rs:1324-1345` |
-| Changed balances are written by `balances`, which repays format-2 debt first and writes one record per changed asset, account by account, BTC before USDT | `crates/fbx-server/src/book.rs:1157-1200` |
-| A same-price modify to a size no larger keeps the order and its priority; any other modify replaces it with a new order id. `Modify` is refused on a mainnet journal | `modify_now`, `engine.rs:1240-1290`; `book.rs:1929` |
-| Replay re-runs the writer on each record and checks it writes the same records | `again`, `same`, `crates/fbx-server/src/replay.rs:201-231`, `:708` |
-| The per-account cap is the engine's `max_open_per_account`: 200 under rule version 1, the market's `max_open` (1 to 200) under format 2's market limits | `engine.rs:45`, `:1168`; `crates/fbx-server/src/ledgers.rs:2574-2584` |
-| Enrolment exists only on pilot-rules journals: pilot records are refused elsewhere. Seats are exactly `auditor`, `maker`, `retail-1`, `retail-2`. The faucet does not run on pilot-rules journals | `ledgers.rs:2110-2112`, `:1521-1532`; `crates/fbx-journal/src/custody_kinds/pilot.rs:313`; `book.rs:2017-2019` |
-| Sign-up with registration open: 5 an hour per address unit (IPv4 address or IPv6 /64), 20 an hour per /48, 200 a day exchange-wide. Faucet: one claim per account per UTC day, 20 a day per unit, 80 per /48, 500 exchange-wide; a claim pays 0.1 BTC and 10,000 USDT | `lib.rs:186-208`; `engine.rs:9-13`, `:149` |
-| Requests: 20 a second per account, 100 a second per address | `crates/fbx-api/src/main.rs:542-568` |
-| `WRITER_TRANSACTION_BOUND` is 2 s; `SKIPS_PER_TRANSACTION` = 50 was chosen to stay far inside it on a cold disk | `lib.rs:83-86`, `:260` |
-| A new kind, rule version, engine rule or snapshot encoding is a record format change. A format changes only at a launch or a planned-upgrade record that starts a generation. Readers go first | `specs/001a-record-format-1.md` section 2, lines 30-46 |
+| A buy holds `price × lots` micro-USDT plus a 4,000 micro-USDT fee reserve; a sell holds `lots × 10,000` sat and no fee reserve. Every sealed order's fee reserve is released at its first outcome | `check_and_open`, `engine.rs:1131-1232`; `:940-946` |
+| `release` ignores `release_fee`'s `None`; `release_lots` returns silently if the account is missing | `engine.rs:1324-1345` |
+| `balances` repays format-2 debt first, then writes one record per changed asset per account | `book.rs:1157-1200` |
+| A same-price modify to a size no larger keeps the order and its priority; any other modify replaces it with a new id. `Modify` is refused on mainnet | `engine.rs:1240-1290`; `book.rs:1929` |
+| The account cap is the engine's `max_open_per_account`: 200 under rule version 1, the market's `max_open` (1 to 200, changed by `limits_changed`) under format 2 | `engine.rs:45`, `:1168`; `crates/fbx-server/src/ledgers.rs:2574-2584` |
+| Pilot records (enrolment among them) are refused on any journal that is not pilot-rules. Seats are exactly `auditor`, `maker`, `retail-1`, `retail-2`, one account each. No faucet on pilot-rules journals | `ledgers.rs:2110-2112`, `:1521-1532`; `crates/fbx-journal/src/custody_kinds/pilot.rs:313`; `book.rs:2017-2019` |
+| Sign-up with registration open: 5 an hour per address unit (IPv4 address or IPv6 /64), 20 an hour per /48, 200 a day exchange-wide. Faucet: one claim per account per UTC day, 20 a day per unit, 80 per /48, 500 exchange-wide; 0.1 BTC and 10,000 USDT a claim | `lib.rs:186-208`; `engine.rs:9-13`, `:149` |
+| Requests: 20 a second per account, 100 a second per address. No exchange-wide request or journal budget: only a 1,024-request queue, and a seal waits behind at most one request | `crates/fbx-api/src/main.rs:542-568`; `REQUEST_QUEUE`, `REQUESTS_PER_TURN`, `lib.rs:90-93` |
+| A new kind, rule version or snapshot encoding is a format change, made only at a launch or a planned-upgrade record that starts a generation; readers first | `specs/001a-record-format-1.md` section 2 |
+| Format 2 defines `format_upgrade` only from format 1, and refuses one that names a mainnet rail. A format-2 launch needs an empty journal | `specs/001c-record-format-2.md:109`; `crates/fbx-journal/src/chain.rs:113-121`; `crates/fbx-api/src/launch_terms.rs:141-165` |
 
-## 1. Rulings this revision follows
-
-No displacement: an order leaves only by its owner, a fill or its life. Bounded admission in
-per-side pools, with room reserved for seats and the bot. A band on the outside feed, which no
-trade here moves. A hard 24 h life with bounded expiry work. Caps are quotas, not a Sybil
-defence. Nothing changes on the live format-1 journal.
-
-## 2. The design in one table
+## 1. The design in one table
 
 | Mechanic | Rule a tester is shown | Where it runs |
 | --- | --- | --- |
-| Pools | Each side holds at most 5,000 orders: 1,000 reserved for seats and the market maker, 3,750 for other resting orders, 250 for one-batch (IOC) orders. A full pool refuses `book_full` | live admission, like PR #350 |
-| Band | Buys and sells must be within 10% of the outside reference price; with no fresh outside price, nothing is accepted and the batch is held | admission and replace, replayed |
-| Life | An order ends 24 hours after it was accepted. To stay, place it again; it joins the queue afresh | the seal transaction, replayed |
-| Caps | A test account may hold 20 open orders; a seat holds up to the market's `max_open` (200) | admission, replayed |
+| Pools | Each side holds at most 5,000 orders: 1,000 reserved for seats and the market maker, 3,750 for other resting orders, 250 for one-batch (IOC) orders, at most 2 per account per batch | live admission, like PR #350 |
+| Shrinking cap | A test account may hold 20 open orders; on a side whose open pool is half full or more, at most 5 on that side | admission, replayed |
+| Band | Buys and sells within 10% of the outside price; with no fresh outside price nothing is accepted and the batch is held | admission, replayed |
+| Life | An order takes part in no batch sealed 24 hours or more after it was accepted. To stay, place it again; it joins the queue afresh | the seal, replayed |
 
-All four are rule version 3 of record format 3 (section 7), named by the new journal's launch.
+No order is ever removed to make room. All of it is rule version 3 of record format 3 (section 7).
 
-## 3. Pools: bounded admission with reserved room
-
-### 3.1 Tiers
-
-| Tier | On a test journal | On a pilot-rules journal |
-| --- | --- | --- |
-| Reserved | An account named by a new kind `seat_reserved {account, seat}`, signed by both operator keys like `pilot_account_enrolled`, which test journals refuse (`ledgers.rs:2110-2112`). The bot's account is one | Every enrolled seat (the bot trades as `maker`) |
-| Open | Every other account (faucet-funded, unvetted) | None: only enrolled seats trade |
-
-### 3.2 Pool sizes, per side
-
-| Pool | Test journal | Pilot-rules journal | Who may use it |
-| --- | --- | --- | --- |
-| `RESERVED_SIDE` | 1,000 | 5,000 | reserved accounts, GTC and IOC |
-| `OPEN_GTC_SIDE` | 3,750 | 0 | open accounts, GTC |
-| `OPEN_IOC_SIDE` | 250 | 0 | open accounts, IOC |
-| Side total | 5,000 | 5,000 | |
-
-Two sides make 10,000, plan 1zu's measured bound, so an outcome still fits a segment 8.5 times.
-Per side, not shared, so a one-sided flood cannot block the other side.
-
-**The reserved pool can never be full for a reserved account.** The writer refuses a
-`seat_reserved` or an enrolment that would make (reserved accounts) × (their cap) exceed
-`RESERVED_SIDE`. Each account's orders on one side are at most its cap, so the reserved orders on
-a side are at most `RESERVED_SIDE`, and a reserved account always finds room up to its own cap.
-Test journal: 1,000 / 200 = 5 reserved accounts (the bot and four seats). Pilot-rules: 4 seats ×
-200 = 800 ≤ 5,000, and up to 25 seats fit. Check: `python3 -c 'print(1000//200, 4*200, 5000//200)'`.
-
-### 3.3 Admission
-
-A Place is refused `book_full` (409, nothing written, as PR #350) when its pool on its side is
-full. The check runs after the account's own refusals (PR #350 section 4) and before #350's
-whole-book check, which stays as a guard. A replace keeps its slot. An IOC counts until its
-batch's outcome. An overdue order (section 5) counts until it is removed. Counts only fall by a
-cancel, a fill, an IOC expiry or a life end, so a count read at admission is exact: there is no
-later trim to disagree with it (revision 1's Q5 is gone). Pool counts are derived from book state
-and tiers, both in the journal and the snapshot, so a standby and a restore admit alike.
-
-### 3.4 The faucet attack, worked through with the real limits
-
-| Step | Need | Cost |
-| --- | --- | --- |
-| Fill both open GTC pools | 7,500 orders at 20 an account: 375 accounts | 375 sign-ups; 375 claims |
-| Hold the IOC lane of both sides | 250 IOCs a side each batch; an account sends 10 a batch (20 a second): 25 accounts a side | 50 accounts, 1,000 requests a second for as long as it lasts, from at least 10 address units |
-| Total | 425 accounts | 2.1 days of the exchange's 200 sign-ups, so 3 UTC days; 425 claims need 6 IPv6 /48s in one day or 2 a day over 3 days |
-| Money | 20 one-lot buys inside the band at 0.9r hold 180.08 USDT; 20 one-lot sells hold 0.002 BTC | 1.8% of one claim. Free |
-
-Check: `python3 -c 'import math;print(math.ceil(7500/20), math.ceil(250/10)*2, 425/200, 425/80, 20*9+20*0.004)'`.
-
-**What he achieves.** After about 3 days, no other open account can rest an order on either
-side, and other open accounts' IOCs race his for the lane every batch. Accounts persist, so he
-keeps it: at each life end he re-enters. Genuine sign-ups are crowded out while he registers.
-
-**What he cannot achieve.** Keep out the bot or any seat (3.2). Stop trades between seats, the
-bot and whoever holds a slot. Remove anyone's accepted order. Move the band (section 4). Make an
-outcome larger than 10,000 points. Make a seal do more than `LIFE_ENDS_PER_SEAL` removals.
-
-**Residual risk, stated plainly.** On test money this denial is cheap and lasting; it is not
-self-defeating. The levers are outside this plan: close open sign-up (`FBX_OPEN_REGISTRATION`),
-or reserve genuine testers by `seat_reserved` within the 5 slots.
-
-### 3.5 Real money
-
-On a pilot-rules journal every trading account is an identified, enrolled seat, the open pools
-are 0, and 3.2's bound makes contention impossible: no seat can deny another room, at any cost.
-Money limits it too, and every resting order sits in the band where anyone can hit it. Under the
-pilot's `net` cap of 50 USDT and 90,000 sat (spec 1zs section 1), all seats together can rest 5
-one-lot buys at 0.9r (9 USDT each) and 9 one-lot sells. A full reserved side, 25 seats × 200
-one-lot buys at 0.9r, would hold 45,000 USDT for 0.5 BTC, all filled by a 10% fall, with the move
-as the loss. Check: `python3 -c 'print(50/9, 90000/10000, 5000*9, 5000/10000)'`. A 26th seat at
-cap 200 is refused at enrolment, so contention never returns silently.
-
-## 4. The band on an outside reference
-
-**Reference.** Under rule version 3 the reference is the outside feed's mid only: Coinbase's
-BTC-USDT level-1 mid, as `feed.rs` reads it, usable while under `QUOTE_AGE` (10 s) old and at
-most `QUOTE_AHEAD` (1 s) ahead. The last clear is never used. Spec 1zk (`specs/001zk-page-design.md:559-562`)
-requires the bot's quotes to be tied to the external reference. **Assumption, not verifiable
-here:** the bot reads the same Coinbase mid; the bot code is outside this repo. Slice 1 makes
-the bot read `/v1/markets` `reference` so the two cannot differ.
-
-**Rule.** A buy or sell is refused `collar` unless its price is from `⌈r(10,000 − bp)/10,000⌉` to
-`⌊r(10,000 + bp)/10,000⌋` ticks, bp = 1,000. Checked at place, replace and queued replace, and
-for IOC, against the reference journaled in that record; a same-price size-down modify is not.
-
-| Question | Answer |
-| --- | --- |
-| Stale feed | No reference: a place is refused `no_reference`, and a seal journals `reference: null` and ends in a hold (spec 1 rule 4). Never a fallback to the last trade |
-| Feed disagrees with the book | A batch whose clearing price is more than 10% from the frozen feed reference is held, as the collar does today (`outcome.rs`, `exceeded`). The hold is the only answer |
-| Records | `order_accepted`, `order_rejected`, `request_refused` and `seal` gain `reference_at`, the quote's own time. Replay refuses a reference whose `reference_at` is 10 s or more before the record's `time` or over 1 s after it, so freshness is checkable, not trusted |
-| A resting order the band leaves behind | Stays. It can fill only at a price the collar holds, so it is inert until the price returns or its life ends |
-
-**What the band stops**, at r = 100,000: every order outside 90,000 to 110,000 USDT. A one-lot
-buy must hold at least 9 USDT instead of today's 1 micro-USDT at a price of 0.01 USDT. Reference
-walking (review P1): two accounts crossing one lot change nothing, because no trade here feeds the
-reference. **What it does not stop:** a flood inside the band (the pools bound that); free test
-money; a move of over 10% in a day, which strands orders until their life ends; a wrong or
-manipulated Coinbase BTC-USDT top of book (its cost is **not measured**). With one feed, a feed
-outage of over 10 s halts trading (decision 3).
-
-## 5. Order life: a hard maximum
-
-**Rule.** Each order has `life_from`, the `time` of its `order_accepted` (a replace makes a new
-order, so a new `life_from`). A same-price size-down modify keeps it. It is overdue at a seal
-whose `scheduled` ≥ `life_from + ORDER_LIFE`, `ORDER_LIFE` = 24 h. There is no renewal that keeps
-priority: to stay, a trader re-enters and joins the queue afresh. On mainnet that means cancel
-and place, since `Modify` is refused there (`book.rs:1929`).
-
-**Bounded work.** At each seal, before sealing, the writer ends at most `LIFE_ENDS_PER_SEAL` = 50
-overdue orders, by (`life_from`, order id) ascending. The rest are the backlog: they stay open,
-tradable and counted in their pool, and end at later seals. A full book of 10,000 synchronised
-orders drains in 200 seals, 100 s at 500 ms. 50 follows `SKIPS_PER_TRANSACTION`'s precedent; it is
-**not measured** for this work. A seal transaction gains at most 50 removal records and 50
-balance records (each removal changes one asset of one account). Check:
-`python3 -c 'print(10000/50*0.5, 50+50)'`.
-
-**Gate before real money (G15b).** A benchmark on the pilot's disk class, cold cache, commits a
-seal with 50 life ends after a worst-case outcome at 10,000 orders, 1,000 times. It passes when
-p99 is under 500 ms, a quarter of `WRITER_TRANSACTION_BOUND`. If not, the constant is lowered and
-the benchmark re-run. No latency is claimed until it runs.
-
-| Question | Answer |
-| --- | --- |
-| Wall time or batches | Journaled wall time: `life_from` and `seal.scheduled`. Exact on replay; a halt does not stretch it |
-| Journal growth | At most one life end per accepted order: no amplification over place and cancel |
-| Records | New kind `order_life_ended {order}`, then `balances`' records, before the `seal` record. Not `order_expired` (IOC, in an outcome) nor `order_cancelled` (read as the owner's cancel, `replay.rs:908-911`) |
-| Timer and halts | The cancel-after timer (draft PR #260) is an ordinary `cancel_all` and does not extend life. A halt (plan 1zt) has no seals, so no life ends; the backlog drains after it |
-| API and page | `order_life_s` 86400 in `/v1/markets`; `ends_at` per order; history `expired`, `why: "life"`. Page: "An order ends 24 hours after it is accepted. To keep trading, place it again; it joins the queue afresh." |
-
-**What life does.** It removes abandoned orders and caps time priority at 24 h. It does not free
-an active trader's slot: he re-enters at once.
-
-## 6. Replay and balance invariants (review P2)
-
-| # | Invariant | Test |
-| --- | --- | --- |
-| I1 | Which orders end is a function of immutable keys only: `life_from` and order id, and the seal's `scheduled`. No side counts, map order or arrival inside a batch | `life_ends_are_chosen_by_life_from_then_id` |
-| I2 | A restore and a standby choose the same: `life_from` and each account's tier are in snapshot encoding 5 | `a_standby_and_a_restore_end_the_same_orders` |
-| I3 | Life ends belong to the seal of their own transaction: replay starts a seal transaction at an `order_life_ended`, takes `scheduled` from the `seal` record that ends that run with the same envelope `time`, and refuses a life end after a `seal` record, outside a seal transaction, not overdue at that `scheduled`, or beyond 50 | `a_life_end_outside_its_seal_transaction_is_refused` |
-| I4 | A removal releases the remaining principal (buy: price × remaining lots micro-USDT; sell: remaining lots × 10,000 sat) and any unused fee reserve, through `balances`, which repays format-2 debt first | `a_life_end_releases_principal_and_fee_reserve_and_repays_debt` |
-| I5 | Every changed balance is journaled, and the sum of all accounts' funds and the fee account is unchanged by a removal | `a_life_end_conserves_funds` |
-| I6 | A release that cannot be applied is a hard error that fails the transaction. The new path must not reuse `release` as it is: it discards `release_fee`'s `None` and `release_lots` returns silently (`engine.rs:1324-1345`) | `a_release_that_overflows_fails_the_transaction` |
-| I7 | The band is re-checked on replay against the journaled `reference` and `reference_at` | `a_replay_refuses_a_stale_reference` |
-
-## 7. Switching on: a new journal, format 3
+## 2. Reserved seats (review 2, P2)
 
 | Item | Rule |
 | --- | --- |
-| Live format-1 journal | Unchanged. No new kind, field or rule reaches it |
-| What is new | Record format 3 = format 2 plus `seat_reserved`, `order_life_ended`, `reference_at`, rule version 3 (two-sided band on the feed, tiers, caps, life) and snapshot encoding 5. Grammar in `check/journal_lines.py`, vectors, Rust parse and print |
-| How it arrives | The pilot's custody relaunch (plan 1zb, 1x W10), a wipe the owner approved, launches the new journal at format 3, rule version 3, with the launch terms |
-| Readers first | Per 001a section 2: every reader of the new journal reads format 3 before the writer writes it. Old binaries refuse it by `fmt`; roll forward only |
-| PR #350 | Its `book_full` stays as the whole-book guard. Its `FBX_ACCOUNT_OPEN_MAX` stopgap guards the format-1 journal until the relaunch, then goes |
+| Test journal | New kind `seat_reserved {account, seat}`, signed by both operator keys like `pilot_account_enrolled` (which test journals refuse). Seats: `maker`, `tester-1` to `tester-4` |
+| Pilot-rules journal | The reserved tier is enrolment itself (four seats) |
+| One to one | One account per seat and one seat per account; the writer refuses a repeat either way, as `enrol_pilot_seat` does |
+| Eligible | The operator's bot account, and testers the owner names and knows in person. Never an account no one can name |
+| Revocation | New kind `seat_released {seat}`, both operator keys. Always accepted (see the invariant) |
+| Orders when tier or cap changes | Each order keeps the pool it was admitted to (journaled state, in snapshot encoding 5) until it leaves. Nothing is moved or removed. An account above a lowered cap keeps its orders and places again once below it |
+| Invariant, per side | (orders in the reserved pool held by accounts no longer reserved) + Σ cap of reserved accounts ≤ `RESERVED_SIDE` |
+| When checked | At every `seat_reserved`, `seat_released`, enrolment and `limits_changed`, in the writer's transition for that record, so replay re-runs it and refuses a journal that breaks it |
+
+A release never breaks the invariant: the account's cap leaves the sum and at most that many of
+its orders join the leftovers. A designation can wait for leftovers to leave, at most a day
+(section 5). So a reserved account always finds room up to its own cap. Test: 1,000 / 200 = 5
+reserved accounts. Pilot-rules: 4 × 200 = 800 ≤ 5,000. Check: `python3 -c 'print(1000//200, 4*200)'`.
+
+## 3. Pools and admission
+
+| Pool, per side | Test journal | Pilot-rules journal |
+| --- | --- | --- |
+| `RESERVED_SIDE` (reserved accounts, GTC and IOC) | 1,000 | 5,000 |
+| `OPEN_GTC_SIDE` (open accounts, GTC) | 3,750 | 0 |
+| `OPEN_IOC_SIDE` (open accounts, IOC) | 250 | 0 |
+
+Two sides make 10,000, plan 1zu's measured bound. A Place is refused `book_full` (409, nothing
+written, as PR #350) when its pool on its side is full, after the account's own refusals and
+before #350's whole-book guard. A replace keeps its slot. An order counts until it leaves: by
+cancel, fill, IOC expiry or release after its life (section 5). Counts never fall by a later
+trim, so a count read at admission is exact. They are derived from journaled state, so a standby
+and a restore admit alike.
+
+**Shrinking cap (ruling).** An open account's cap is 20. While its side's open GTC pool holds
+1,875 or more (half), a Place on that side is refused `too_many_open` if the account already holds
+5 or more orders there. Nothing resting is removed when the cap shrinks.
+
+**IOC lane (ruling).** An open account may hold at most 2 lane slots in one batch. The lane is
+still first come within those limits.
+
+### 3.1 The faucet attack, with both rules
+
+An account holding any order above half on a side holds at most 5 there, so above-half orders
+need 3,750 / 10 = 375 accounts holding 5 a side; the 3,750 below half need 188 more at 20 each.
+Mixing does worse. The lane needs 125 accounts (2 slots a side each, 250 a side).
+
+| Item | Before (revision 2) | With both rules |
+| --- | --- | --- |
+| Accounts for both GTC pools | 375 | 563 |
+| Accounts for both lanes | 50 | 125 |
+| Total, and days of the 200-a-day sign-up limit | 425, 2.1 days | 688, 3.4 days (4 UTC days) |
+| Faucet claims: /48s in one day, or a day over 4 days | 6 | 9, or 3 |
+| Lane traffic | 1,000 requests a second | 1,000 a second, from at least 10 address units |
+| Money | 1.8% of one claim an account | the same: free |
+
+Check: `python3 -c 'import math;print(math.ceil(3750/10)+math.ceil(3750/20), 2*250//4, 688/200, math.ceil(688/80), math.ceil(688/4/80))'`.
+
+**What it buys him.** After about 4 days no other open account rests an order, and his lane
+accounts race honest IOCs each batch. Accounts persist; at each life end he re-enters.
+**What an honest tester can still do.** Place up to 5 resting orders a side whenever the pool is
+under full (it falls at each life end of his orders); send IOCs to the bot and the seats, 2 lane
+slots a batch, when he arrives before the lane fills; cancel; ask the owner for a reserved seat.
+**What he cannot do.** Keep out the bot or a seat (section 2), remove any order, move the band,
+exceed 10,000 points in an outcome, or make a seal do more than section 5's bounded work.
+
+**Stated plainly:** on free money this occupation cannot be made self-defeating. The rules raise
+it from 425 to 688 accounts and 3 to 4 days. The operator's levers are to close sign-up
+(`FBX_OPEN_REGISTRATION=false`) and to reset the test journal, which the sign-up page will say
+can happen.
+
+**A cheaper rule that does better (proposed beside the ruling).** Share the open GTC pool by the
+network an account registered from (its /48, or IPv4 address), as sign-up already counts it:
+at most 100 open GTC orders a side per network. Then 3,750 / 100 = 38 networks, against 9 /48s
+above. Costs: honest users behind one carrier or campus network share 100; the network tag lives
+in the API's sign-up data, not the journal, so it is a live-only rule like `book_full`, and a
+coarse network prefix is personal data to keep. Check: `python3 -c 'print(-(-3750//100))'`.
+
+### 3.2 Real money
+
+Every trading account is an identified seat, open pools are 0, and section 2 rules out
+contention at any cost. Every resting order sits in the band where anyone can hit it. The pilot's
+`net` cap (50 USDT, 90,000 sat, spec 1zs section 1) lets all seats rest 5 one-lot buys at 0.9r and
+9 sells. A full side, 5,000 one-lot buys at 0.9r, would hold 45,000 USDT and be filled by a 10%
+fall. Check: `python3 -c 'print(50/9, 90000/10000, 5000*9)'`.
+
+## 4. The band on an outside price
+
+**Rule.** Under rule version 3 the reference is the outside mid only; the last clear is never
+used. A buy or sell is refused `collar` unless its price is from `⌈r(10,000 − 1,000)/10,000⌉` to
+`⌊r(10,000 + 1,000)/10,000⌋` ticks. Checked at place, replace, queued replace and IOC, against
+the reference journaled in that record; a same-price size-down modify is not checked. A resting
+order the band leaves behind stays: it can fill only at a price the collar holds.
+
+| Question | Answer |
+| --- | --- |
+| Which clock | The writer's trusted clock: the request's stamp at admission, the seal's own stamp at a seal, even a delayed one, never `scheduled`. Fresh: under 10 s old and at most 1 s ahead. A clock fault skips the seal, as today |
+| Stale or no quote | A place is refused `no_reference`; a seal journals no reference and ends in a hold. Never a fallback |
+| Disagrees with the book | A clear more than 10% from the reference is held, as the collar does today |
+| Null pairing | `reference` and `reference_quote` are both present or both null, on every record that carries them |
+| Provenance | `reference_at` alone proves age, not source. So the writer journals `reference_quote {source, quote_time, fetched_at, mid, body_sha256}` each time it adopts a new quote, at most once a second, and the raw body is kept in the records bucket under its hash. Orders and seals name the quote's position. Replay checks the hash, the null pairing, freshness at the record's time, and that quote times never go back |
+| What provenance cannot prove | Coinbase's answers are not signed (**assumption**), so the body shows what we received, not that Coinbase sent it. An auditor checks it against Coinbase's public history |
+| Journal growth | At most 86,400 quote records a day, against 345,600 seal and outcome records. Check: `python3 -c 'print(86400, 2*2*86400)'` |
+
+**What it stops**, at r = 100,000: every order outside 90,000 to 110,000 USDT; a one-lot buy
+holds at least 9 USDT instead of 1 micro-USDT. Two accounts trading here cannot move it.
+**What it does not stop:** a flood inside the band; a move of over 10% in a day (orders strand
+until their life); moving Coinbase's BTC-USDT best bid or ask during a fetch (cost **not
+measured**).
+
+**Test pilot cost of one feed.** Any feed gap, auction or network fault over 10 s holds every
+batch until a fresh quote. That is the price of one feed, accepted for test money.
+**Before real money (an item of G15b):** a second independent source; the reference is the
+median of the fresh sources, and none when fewer than two are fresh or they differ by more than
+1%; a recovery procedure that resumes only after the sources agree for 60 s, with no operator
+price override. The 1% and 60 s are proposals.
+
+## 5. Order life: excluded at the first seal past 24 hours
+
+**Rule.** Each order has `life_from`, the `time` of its `order_accepted` (a replace is a new order
+with a new `life_from`; a same-price size-down modify keeps it). `ends_at` = `life_from` + 24 h.
+`Engine::seal` takes the seal's `scheduled` and leaves out of the batch every live order with
+`ends_at` ≤ `scheduled`, marking it lapsed. A lapsed order is never sealed again, so it cannot
+trade. Its last possible batch is sealed before `ends_at`, and that batch's outcome follows within
+one seal interval.
+
+**Why replay agrees.** The set left out depends only on `life_from` and the lapsed flag (book
+state, in snapshot encoding 5) and the journaled `scheduled`, which replay passes to `Book::seal`
+(`replay.rs:774-781`). `C` is computed over `sealed_orders()` (`book.rs:2201-2231`), so the seal
+record itself commits to which orders were left out: a writer that sealed a lapsed order writes a
+different `C`, and replay refuses the journal.
+
+**Bounded release.** At each seal, before sealing, the writer releases at most
+`LIFE_ENDS_PER_SEAL` = 50 lapsed orders, by (`life_from`, order id): each gets
+`order_life_ended {order}`, its reserves back and `balances`' records. The rest wait. A waiting
+order holds its pool slot, cannot trade, and its owner may cancel it at once (it is unsealed). A
+modify of it is refused `lapsed`. Halts have no seals, so nothing lapses or trades in a halt; the
+first seal after it leaves out every overdue order.
+
+**Per-seal bound.** A removal changes at most two assets of one account (a buy releases USDT
+only and a sell BTC only, `engine.rs:1131-1232`, but `balances` may write both after a debt
+repayment). So a seal transaction gains at most 50 + 2 × 50 = 150 records. A full book of 10,000
+lapsed orders is released in 200 seals, 100 s at 500 ms. Check: `python3 -c 'print(50+2*50, 10000/50*0.5)'`.
+
+**Churn today.** A cancel and a re-place are two requests and about four records. At 20 requests
+a second an account makes about 40 records a second; an address unit at 100 a second, about 200;
+ten units, about 2,000. Nothing exchange-wide limits it. Fees are paid only on trades.
+
+**Gate before real money (G15b).** On the pilot's disk class, cold cache: (a) a seal releasing 50
+lapsed orders after a worst-case outcome at 10,000 orders, 1,000 times, p99 under 500 ms; (b) an
+hour of the churn above from ten address units, with seal lateness p99 under 250 ms; (c) after
+that hour, a restart that serves within `START_BOUND` (60 s, plan 1j). If any fails, the constant or a new
+exchange-wide request budget changes and the run repeats. No latency is claimed before it runs.
+
+API and page: `ends_at` per order; state `lapsed` until released, then `expired` with
+`why: "life"`. Page: "An order can trade only in batches sealed before its end time, 24 hours
+after it was accepted. To keep trading, place it again; it joins the queue afresh."
+
+## 6. Replay and balance invariants
+
+| # | Invariant | Test |
+| --- | --- | --- |
+| I1 | A seal leaves out exactly the live orders with `ends_at` ≤ its `scheduled`; `C` covers the rest | `an_order_is_in_no_batch_sealed_at_or_after_its_end`; `a_seal_that_includes_a_lapsed_order_is_refused_on_replay` |
+| I2 | Releases are chosen by `life_from`, then order id, and the seal's `scheduled`; never by map order or side counts | `releases_are_chosen_by_life_from_then_id` |
+| I3 | Releases belong to their own seal transaction: replay takes `scheduled` from the `seal` record ending that run with the same envelope `time`, and refuses a release after a `seal`, outside a seal transaction, of an order not lapsed, or beyond 50 | `a_release_outside_its_seal_transaction_is_refused` |
+| I4 | A release returns the remaining principal and any unused fee reserve through `balances`, which repays format-2 debt first; every changed asset is journaled | `a_release_returns_principal_and_fee_reserve_and_repays_debt` |
+| I5 | Funds of all accounts plus the fee account are unchanged by a release | `a_release_conserves_funds` |
+| I6 | A release that cannot apply fails the transaction. The new path does not reuse `release` as it is (`engine.rs:1324-1345`) | `a_release_that_overflows_fails_the_transaction` |
+| I7 | `life_from`, lapsed flags, pool of each order and tiers are in snapshot encoding 5; a restore and a standby seal and release alike | `a_standby_and_a_restore_seal_and_release_the_same_orders` |
+| I8 | Section 2's invariant holds after every tier and cap record, on replay too | `a_designation_that_breaks_the_reserved_bound_is_refused_on_replay` |
+| I9 | Section 4's quote checks (hash, null pairing, freshness at the record's time, quote times never going back) | `a_replay_refuses_a_stale_or_unpaired_reference` |
+
+## 7. Switching on: format 3, test journal first
+
+| Item | Rule |
+| --- | --- |
+| Live format-1 journal | Unchanged |
+| Format 3 | Format 2 plus `seat_reserved`, `seat_released`, `order_life_ended`, `reference_quote`, reason `lapsed`, rule version 3 and snapshot encoding 5. Grammar in `check/journal_lines.py`, vectors, Rust parse and print, readers first (001a section 2) |
+| Custody relaunch | Goes ahead at format 2 now, as plan 1zb's 1x W10. Real deposits and withdrawals come first. Not gated on this plan |
+| Test journal | Format 3 arrives by a second reset of the test journal, a new format-3 launch (test money; the page warns of resets). `launch_terms.rs` today launches only format 2, so slice 6 adds a format-3 launch |
+| Real-money journal | Must be launched at format 3 before G15b passes. A pilot-rules journal launched at format 2 can **never** take these rules: format 2 has no upgrade from 2, and a `format_upgrade` naming a mainnet rail is refused (`chain.rs:113-121`). Its only route is a second real-money journal: every balance withdrawn on chain, a new launch and a second key ceremony (plan 1zr section 2) |
+| Alternative | A 2-to-3 planned upgrade. Cost: a spec that does not exist; it would work on a test journal, and on a mainnet journal only if the mainnet-rail refusal is lifted, itself a security decision |
+| PR #350 | `book_full` stays as the whole-book guard; `FBX_ACCOUNT_OPEN_MAX` guards journals before format 3 |
+
+A pilot-rules journal at format 2 has four seats, small caps and no faucet pool, so flooding does
+not arise; it keeps today's walkable band and has no order life.
 
 ## 8. Neighbouring exploits
 
-Spoofing an indicative price: nothing about the open batch is published; keep it so, and add a
-random seal end (Xetra, Cboe PAB) with any indicative price. Last-moment cancels: no change while
-nothing is displayed. Pool state: publish each pool's count and size in `/v1/markets`, so agents
-see `book_full` coming; counts, not prices.
+Nothing about the open batch is published, so there is no indicative price to spoof; with one,
+add a random seal end (Xetra, Cboe PAB). Last-moment cancels need no change while nothing is
+displayed. `/v1/markets` will show each pool's count and size: counts, not prices.
 
 ## 9. Build versus buy
 
-Searched 2026-12-10 (revision 1); no library does this, it is engine logic. Bounded admission and
-per-account caps follow Binance (`MAX_NUM_ORDERS`, `EXCHANGE_MAX_NUM_ORDERS`,
-https://developers.binance.com/docs/binance-spot-api-docs/filters), Kraken's tiered open-order
-limits (https://docs.kraken.com/api/docs/guides/spot-ratelimits/) and Cboe's maximum open order
-limits (plan 1zu section 7). A two-sided band follows Binance's `PERCENT_PRICE_BY_SIDE`; CME bands
-around a reference (https://www.cmegroup.com/education/courses/introduction-to-futures/price-limits-price-banding.html).
-No venue found displaces resting orders, which revision 2 now matches. Per-tier pools are
-hand-rolled, one counter per pool, because no venue reference for them was found. An
-outside-index band follows derivatives venues' index prices (**not re-searched**; assumption).
+Searched 2026-12-10: engine logic, no library. Admission caps follow Binance
+(`MAX_NUM_ORDERS`, `PERCENT_PRICE_BY_SIDE`, https://developers.binance.com/docs/binance-spot-api-docs/filters),
+Kraken (https://docs.kraken.com/api/docs/guides/spot-ratelimits/) and Cboe (plan 1zu section 7).
+No venue found displaces orders. Pools and lane limits are hand-rolled counters. A median of
+outside sources follows derivatives index prices (**not re-searched**; assumption).
 
 ## 10. Slices, in build order
 
@@ -229,55 +249,63 @@ Each slice: failing tests in their own commit, then code. Each test fails on mai
 
 | Slice | Class | Content | Acceptance tests, by outcome |
 | --- | --- | --- | --- |
-| 0 Format 3 | A | kinds, `reference_at`, rule version 3, encoding 5, grammar, vectors, readers | `format_3_kinds_parse_and_print`; `a_format_2_reader_refuses_fmt_3_by_name`; `a_format_1_journal_replays_unchanged` |
-| 1 Feed reference and band | A | rule-3 reference from the feed only; two-sided band; hold on stale | `a_clear_here_never_moves_the_band`; `a_stale_feed_refuses_places_and_holds_the_seal`; `a_buy_below_the_band_is_refused_collar`; `a_resting_order_left_outside_the_band_stays_open` |
-| 2 Tiers and caps | A | `seat_reserved`; tiered `max_open`; the reserved-room bound at designation and enrolment | `the_21st_order_of_an_open_account_is_refused_too_many_open`; `a_sixth_reserved_account_at_cap_200_is_refused` |
-| 3 Pools | A | live per-side pools and IOC lane | `a_full_open_pool_refuses_book_full_and_a_seat_still_places`; `an_open_ioc_uses_the_lane_when_the_gtc_pool_is_full`; `a_restore_admits_as_the_primary` |
-| 4 Life | A | `life_from`, bounded ends, backlog; I1 to I6 | section 6's tests; `an_order_ends_at_the_first_seal_24_hours_after_acceptance`; `a_replace_gets_a_new_life_and_new_priority`; `at_most_50_orders_end_at_one_seal_and_the_rest_wait` |
-| 5 Benchmark | A | section 5's cold-disk run | p99 under 500 ms, recorded |
-| 6 API, page, relaunch | B | `/v1/markets` fields, sentences, terms at format 3 | `markets_shows_band_pools_life_and_caps`; browser check of the sentences |
+| 0 Format 3 | A | kinds, reason, rule version 3, encoding 5, grammar, vectors, readers | `format_3_kinds_parse_and_print`; `a_format_2_reader_refuses_fmt_3_by_name` |
+| 1 Feed band | A | feed-only reference, `reference_quote`, two-sided band, hold on stale | `a_clear_here_never_moves_the_band`; `a_stale_feed_refuses_places_and_holds_the_seal`; I9 |
+| 2 Tiers | A | `seat_reserved`, `seat_released`, one-to-one, I8 | `a_second_seat_for_one_account_is_refused`; I8 |
+| 3 Pools and caps | A | per-side pools, shrinking cap, lane limit | `a_full_open_pool_refuses_book_full_and_a_seat_still_places`; `above_half_an_account_holds_at_most_5_on_that_side`; `a_third_lane_slot_in_one_batch_is_refused` |
+| 4 Life | A | exclusion at the seal, bounded release, lapsed state | I1 to I7; `a_lapsed_order_can_be_cancelled_and_not_modified` |
+| 5 Benchmark | A | section 5's runs (a), (b), (c) | recorded p99s and start time |
+| 6 Launch, API, page | B | format-3 test launch, `/v1/markets` fields, sentences, reset warning | `markets_shows_band_pools_life_and_caps`; browser check |
 
-Wrong builds, each turning a test red: last-clear fallback; priority-keeping renewal; map-order
-life ends; principal released without the fee reserve; a replace counted as a new slot.
+Wrong builds, each turning a test red: last-clear fallback; sealing a lapsed order; map-order
+releases; principal released without the fee reserve; a replace counted as a new slot; a
+designation checked live only.
 
-**Real-money gate.** Proposed **G15b: "Book capacity under hostile load: format 3 with rule
-version 3 (pools, feed band, 24 h life, tiered caps) is in the format gate and the writer before
-G5, slices 0 to 4 green and slice 5's benchmark passed on the pilot's disk class."**
+**Real-money gate.** Proposed **G15b: "Book capacity under hostile load: the real-money journal is
+launched at format 3, rule version 3; slices 0 to 4 green; slice 5's runs passed on the pilot's
+disk class; a second independent price source with the disagreement rule and recovery procedure
+of section 4."**
 
 ## 11. Decisions for the owner
 
-1. **Reserve room for seats and the bot: 1,000 a side on test journals.** This reverses revision
-   1's "no room reserved for the bot". Alternative: no reservation; cost: 500 free accounts
-   (10,000 / 20) keep the bot and every seat out.
-2. **Pools 1,000 / 3,750 / 250 a side on test journals.** Alternative: no IOC lane; cost: a full
-   open pool also blocks open accounts' takers.
-3. **One feed; stale means no trading.** Alternative: a second feed (spec 4) before real money;
-   cost: a build slice and a second disagreement rule.
-4. **Life 24 h, hard, no priority-keeping renewal.**
-5. **Test cap 20, seat cap 200.**
-6. **The rules arrive with the custody relaunch at format 3.** Alternative: relaunch first at
-   format 2 and add them later; cost: a second wipe, or a 2-to-3 planned upgrade no spec defines.
+1. **Reserve 1,000 a side for seats and the bot on test journals** (reverses revision 1). Without
+   it, 500 free accounts keep the bot and every seat out.
+2. **Shrinking cap 20 / 5 at half, and 2 lane slots a batch.** Alternative: add the per-network
+   share (3.1); cost: shared networks and a live-only rule.
+3. **One feed on the test pilot, halting when stale; two sources before real money.**
+   Alternative: one feed for real money too; cost: any 10 s Coinbase gap halts real trading.
+4. **Life 24 h, enforced at the seal; release 50 a seal.**
+5. **Custody relaunch at format 2 now; format 3 on the test journal by a second reset; the
+   real-money journal born at format 3.** Alternative: a 2-to-3 upgrade spec; cost above.
 
 ## 12. Where a ruling meets the code, and open points
 
 | # | Point |
 | --- | --- |
-| R1 | Ruling 1's "enrolled seats" do not exist on test journals: pilot records are refused there (`ledgers.rs:2110-2112`). The reserved pool needs the new kind `seat_reserved`. And "never kept out" holds only with 3.2's bound (accounts × cap ≤ reserved pool); without it, reserved accounts contend with each other |
-| R2 | Ruling 2's "price the bot's quotes are already tied to": the exchange's outside price is verified (Coinbase mid); that the bot uses it is not (bot code is elsewhere). Today the exchange itself prefers the last clear, so the band's reference is a rule change, not a reuse |
-| R4 | Ruling 4 holds, and pools do not make it a Sybil defence: 3.4's denial costs about 425 accounts, 3 days and no money |
-| R5 | Ruling 5 depends on order: these rules need format 3. If the custody relaunch runs before slice 0 is built, they cannot arrive with its launch terms without a second wipe or an undefined format-2-to-3 upgrade (decision 6). **Assumed** from operating notes: no wipe since 2026-11-29, so the relaunch has not run |
-| O1 | The pool refusal is live-only and writes nothing, as PR #350's, so the journal shows no refused order. The IOC lane is first come each batch, so an attacker who sends first wins it |
-| O2 | Not measured: the cost to move Coinbase's BTC-USDT top of book; `LIFE_ENDS_PER_SEAL` = 50 and the 500 ms pass mark until slice 5 runs. Out of scope: sign-up exhaustion (200 a day) as a denial of service |
+| R1 | The shrinking cap is a modest gain: 425 to 688 accounts, 3 to 4 days. The per-network share does better (38 networks) at the costs stated |
+| R2 | 2 slots a batch does not make the lane fair: 125 accounts that send first still fill it. A fair draw would need a deterministic seeded lottery at the seal, not built here |
+| R3-R6 | Hold, with precisions: an order can fill in the batch sealed just before `ends_at`, its outcome up to one interval later; a stolen pair of operator keys can grant reserved room; `reference_quote` proves what we received, not what Coinbase sent; sells hold no fee reserve, but the bound counts two assets because of debt repayment |
+| R7 | Holds for the test journal. If any pilot-rules journal launches at format 2, G15b can never pass on it; the cost is a second real-money journal (section 7) |
+| O1 | Pool refusals are live-only and unjournaled, as PR #350's. Sign-up exhaustion (200 a day) is itself a denial of service, out of scope |
+| O2 | Not measured: the cost to move Coinbase's best price; the 50, 500 ms, 250 ms, 1% and 60 s values until slice 5 and the second source exist |
 
-## 13. The review's findings and the rulings
+## 13. Findings of both reviews
 
-| Finding | Ruling | Section |
+| Review, finding | Ruling | Section |
 | --- | --- | --- |
-| P1 Displacement buys priority over honest orders; the bot's 4 orders do not ensure room | Fixed by dropping displacement; bounded admission with a reserved pool proven never full for its accounts | 3.2, 3.3 |
-| P1 Q1 Crossing orders can be displaced | Fixed: nothing is displaced; excess is refused at admission | 3.3 |
-| P1 Reference walking defeats the band | Fixed by a feed-only reference with `reference_at`, a hold when stale, and no last-clear fallback. The band is called an admission filter, with numbers | 4 |
-| P1 Q2 Housekeeping can stall the writer | Fixed in design: no displacement work; at most 50 life ends a seal with a backlog; a cold-disk benchmark gates real money. Latency not claimed | 5 |
-| P1 Q4 Format 1 cannot take these records | Fixed: format 3 on a new journal at the custody relaunch, readers first; format 1 untouched | 7 |
-| P2 Renewal makes 24 h ineffective; `Modify` refused on mainnet | Fixed: hard maximum, re-entry takes new priority; mainnet re-entry is cancel and place | 5 |
-| P2 Replay and balance invariants | Fixed by I1 to I7, including the silent-release gap found in `engine.rs:1324-1345` | 6 |
-| Caps and the 5,000 split are quotas, not Sybil defences | Accepted: called quotas; sizes derived from plan 1zu's measured bound and the seat policy | 3.2, 3.4 |
+| 1 P1 Displacement buys priority; the bot's 4 orders do not ensure room | Fixed: no displacement; reserved pool with a checked invariant | 2, 3 |
+| 1 P1 Crossing orders can be displaced | Fixed: excess refused at admission | 3 |
+| 1 P1 Reference walking | Fixed: outside-only reference, hold when stale | 4 |
+| 1 P1 Housekeeping can stall the writer | Fixed in design: 150 records a seal at most; benchmark gate | 5 |
+| 1 P1 Format 1 cannot take these records | Fixed: format 3 on new journals; format 1 untouched | 7 |
+| 1 P2 Renewal; `Modify` refused on mainnet | Fixed: re-entry takes new priority; mainnet re-entry is cancel and place | 5 |
+| 1 P2 Replay and balance invariants | Fixed in design: I1 to I9 | 6 |
+| 2 P1 Open pools occupied indefinitely (and 1: caps are quotas) | Not solvable on free money, said plainly; cost raised to 688 accounts and 4 days; levers and an alternative rule given | 3.1 |
+| 2 P1 IOC lane first-arrival race | Partly: 2 slots per account a batch, 125 accounts to hold it; still a race | 3, 12 R2 |
+| 2 P2 Reserved status, invariants on change | Fixed: one-to-one, eligibility, revocation, orders keep their pool, invariant on every change and on replay | 2, I8 |
+| 2 P2 One feed: price and availability | Test pilot: accepted, halt stated. Real money: two sources, disagreement rule, recovery, in G15b | 4, 10 |
+| 2 P2 `reference_at` proves age, not provenance | Fixed as far as possible: `reference_quote` with body hash, raw body kept, null pairing, clocks named | 4, I9 |
+| 2 P1 "Hard" 24 h is false | Fixed: lapsed orders are left out of the seal and `C`; release is bounded; API reworded | 5, I1 |
+| 2 P2 Churn; two-asset release bound | Fixed: 2 assets a removal, 150 a seal; churn rates stated; churn and restart in the benchmark | 5 |
+| 2 P2 Relaunch ordering | Rebutted by ruling: custody relaunch at format 2 is not gated; format 3 reaches the test journal by reset and must be on any real-money journal before G15b | 7 |
+| 2 Parameters unvalidated | Accepted: each is a proposal until slice 5 and the second source exist | 12 O2 |
