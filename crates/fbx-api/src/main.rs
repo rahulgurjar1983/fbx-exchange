@@ -1446,11 +1446,10 @@ async fn checked_before_the_lease(
 
 /// One try for the writer lease: the leased journal, or `None` so a standby asks again (plan
 /// 1zg section 5.1) while another process holds a live lease, when the take ran out its acquire
-/// bound waiting on the lease row (fenced: `fbx_acquire` raises no `FB002`, so only `25P04`
-/// fences a take, C2d), or when the database connection failed (C2c). Any other error, a
-/// refused password or a missing schema, ends the start. `seen` keeps the holder the last
-/// `FB001` named, for the takeover line. The leased journal comes with the deadline of the
-/// steps after the take ([`take_deadline`]).
+/// bound waiting on the lease row (`25P04`, C2d), or when the database connection failed (C2c).
+/// A refused password, a missing schema or any other error ends the start. `seen` keeps the
+/// holder the last `FB001` named for the takeover line. The leased journal comes with the
+/// deadline of the steps after the take ([`take_deadline`]).
 async fn try_lease(
     s: &Settings,
     seen: &mut Option<String>,
@@ -1470,7 +1469,7 @@ async fn try_lease(
             *seen = e.held_by().map(str::to_owned);
             Ok(None)
         }
-        Ok(Err(e)) if e.is_fenced() || e.is_connection() => Ok(None),
+        Ok(Err(e)) if e.is_transaction_timeout() || e.is_connection() => Ok(None),
         Ok(Err(e)) => Err(format!("FBX_JOURNAL_URL: {e}")),
         Err(_elapsed) => Ok(None),
     }

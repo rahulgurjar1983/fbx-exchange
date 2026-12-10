@@ -235,6 +235,12 @@ impl WriterError {
         matches!(&self.kind, Kind::Io(e) if e.is_fenced())
     }
 
+    /// The database ended the writer's session at its transaction timeout.
+    #[must_use]
+    pub const fn is_transaction_timeout(&self) -> bool {
+        matches!(&self.kind, Kind::Io(e) if e.is_transaction_timeout())
+    }
+
     /// The journal and the bucket do not form one chain: the archive's last two segments are
     /// both missing, a wrong or lost bucket or a deletion (plan 1j section 4.1).
     #[must_use]
