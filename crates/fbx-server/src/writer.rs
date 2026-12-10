@@ -587,7 +587,8 @@ impl Writer {
     /// Lowers the most open orders the book may hold before the writer refuses a new order with
     /// [`crate::Reason::BookFull`]; a start sets [`fbx_budget::BOOK_OPEN_MAX`], and no value
     /// can raise it past that or refuse every order. Replay never checks it, so orders admitted
-    /// before it stay open. The exchange never calls it; tests fill a book with it.
+    /// before it stay open. The exchange calls it with `FBX_BOOK_OPEN_MAX` (spec 1zu section 13);
+    /// tests fill a book with it.
     pub const fn set_book_open_max(&mut self, max: BookOpenMax) {
         self.book_open_max = max.get();
     }

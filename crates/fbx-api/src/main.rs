@@ -50,6 +50,10 @@
 //!   10). A new order past it is refused `too_many_open` and nothing is written; replay never
 //!   applies it, so changing or removing it never changes what the journal replays to. Unset,
 //!   the limit in force alone applies.
+//! - Optional: `FBX_BOOK_OPEN_MAX`, a whole number from 1 to 10,000 (`fbx_budget::BOOK_OPEN_MAX`):
+//!   the most open orders the live writer lets the whole book hold (plan 1zu section 13). A new
+//!   order past it is refused `book_full` and nothing is written; replay never applies it.
+//!   Unset, the book holds up to `BOOK_OPEN_MAX`.
 //! - Optional: `FBX_LAUNCH_TERMS`, the path to a test journal's custody terms (spec 1z): an
 //!   owner-only JSON file of `operators`, `rails` and, both or neither, `limits` and `markets`.
 //!   An empty journal is launched at record format 2 with them; a journal launched with equal
@@ -165,7 +169,7 @@ use fbx_api::{
 use fbx_core::AccountId;
 use fbx_io::{JournalDb, SegmentStore};
 use fbx_journal::{Checkpoint, Generation, Position, Stop, UtcMicros, walk};
-use fbx_server::{AccountOpenMax, Writer};
+use fbx_server::{AccountOpenMax, BookOpenMax, Writer};
 use ipnet::IpNet;
 use rand::RngExt;
 use tokio_postgres::NoTls;
@@ -244,6 +248,7 @@ struct Settings {
     registration_invites: Option<std::path::PathBuf>,
     open_registration: bool,
     account_open_max: Option<AccountOpenMax>,
+    book_open_max: Option<BookOpenMax>,
 }
 
 fn setting(name: &str) -> Result<Option<String>, String> {
@@ -282,6 +287,15 @@ fn account_open_max(value: &str) -> Result<AccountOpenMax, String> {
         format!(
             "FBX_ACCOUNT_OPEN_MAX must be a whole number from 1 to {}, not {value:?}",
             AccountOpenMax::MOST
+        )
+    })
+}
+
+fn book_open_max(value: &str) -> Result<BookOpenMax, String> {
+    BookOpenMax::new(number("FBX_BOOK_OPEN_MAX", value)?).ok_or_else(|| {
+        format!(
+            "FBX_BOOK_OPEN_MAX must be a whole number from 1 to {}, not {value:?}",
+            fbx_budget::BOOK_OPEN_MAX
         )
     })
 }
@@ -611,6 +625,10 @@ impl Settings {
             account_open_max: setting("FBX_ACCOUNT_OPEN_MAX")?
                 .as_deref()
                 .map(account_open_max)
+                .transpose()?,
+            book_open_max: setting("FBX_BOOK_OPEN_MAX")?
+                .as_deref()
+                .map(book_open_max)
                 .transpose()?,
         };
         if settings.open_registration && settings.kratos.is_none() {
@@ -1745,6 +1763,15 @@ async fn start_writer(
     .map_err(|e| format!("the writer: {e}"))
 }
 
+/// The live writer's limits on new orders from the settings, `FBX_ACCOUNT_OPEN_MAX` and
+/// `FBX_BOOK_OPEN_MAX` (plan 1zu sections 10 and 13); replay never applies them.
+fn live_limits(writer: &mut Writer, s: &Settings) {
+    writer.set_account_open_max(s.account_open_max);
+    if let Some(max) = s.book_open_max {
+        writer.set_book_open_max(max);
+    }
+}
+
 async fn run() -> Result<ExitCode, String> {
     let s = Settings::from_env()?;
     let backup = backup_source()?;
@@ -1811,7 +1838,7 @@ async fn run() -> Result<ExitCode, String> {
     trusted_after_the_take(&mut db, &clock, deadline).await?;
     let epoch = db.epoch();
     let mut writer = Box::pin(start_writer(db, store, &clock, start)).await?;
-    writer.set_account_open_max(s.account_open_max);
+    live_limits(&mut writer, &s);
     let config = app_config(&s);
     let keys = Box::pin(fenced_keys(
         keys_db,

@@ -32,6 +32,12 @@
     fail_msg: "account_open_max must be a whole number from 1 to 200, not {{ account_open_max | default('') | to_json }}"
     quiet: true
 
+- name: book_open_max, when given, is a whole number from 1 to 10000, so a typo can never refuse every order
+  ansible.builtin.assert:
+    that: book_open_max is not defined or (book_open_max | string) is match('^([1-9][0-9]{0,3}|10000)$')
+    fail_msg: "book_open_max must be a whole number from 1 to 10000, not {{ book_open_max | default('') | to_json }}"
+    quiet: true
+
 - name: The invite list on the build machine
   ansible.builtin.stat:
     path: "{{ invites_file }}"

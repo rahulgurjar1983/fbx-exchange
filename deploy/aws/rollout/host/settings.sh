@@ -5,7 +5,7 @@ echo "T $(date -u +%FT%TZ)"
 echo "HOST_ENV_NAMES $(names < /opt/fbx/host.env)"
 echo "PHASE_ENV_NAMES $(names < /opt/fbx/phase-exchange.env)"
 echo "EXCH_ENV_NAMES $(names <<<"$exch_env")"
-for v in FBX_HOLDER FBX_LEASE_MS FBX_LAUNCH_TERMS FBX_FEED_URL FBX_OPEN_REGISTRATION FBX_ACCOUNT_OPEN_MAX; do
+for v in FBX_HOLDER FBX_LEASE_MS FBX_LAUNCH_TERMS FBX_FEED_URL FBX_OPEN_REGISTRATION FBX_ACCOUNT_OPEN_MAX FBX_BOOK_OPEN_MAX; do
   echo "SET $v $(printf '%s\n%s\n%s\n' "$(cat /opt/fbx/host.env)" "$(cat /opt/fbx/phase-exchange.env)" "$exch_env" | grep -c "^$v=" || true)"
 done
 for f in Caddyfile.pilot compose.yaml compose.identity.yaml compose.invites.yaml compose.cert.yaml compose.pilot.yaml compose.pilot-identity.yaml kratos/kratos.yml; do

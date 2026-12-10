@@ -62,6 +62,8 @@
       FBX_OPEN_REGISTRATION={{ 'true' if (invites_enforced | default(true)) in [false, 'false'] else 'false' }}
       {% if account_open_max is defined %}FBX_ACCOUNT_OPEN_MAX={{ account_open_max }}
       {% endif %}
+      {% if book_open_max is defined %}FBX_BOOK_OPEN_MAX={{ book_open_max }}
+      {% endif %}
       FBX_EXCHANGE_IMAGE={{ images['fbx-exchange'] }}
       FBX_MINIO_IMAGE={{ images['fbx-minio'] }}
       FBX_CHRONY_IMAGE={{ images['fbx-chrony'] }}
