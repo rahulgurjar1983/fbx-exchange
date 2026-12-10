@@ -1,0 +1,59 @@
+- name: The stack's unit
+  ansible.builtin.copy:
+    src: "{{ aws }}/fbx-pilot.service"
+    dest: /etc/systemd/system/fbx-pilot.service
+    mode: "0644"
+  notify: Restart the stack
+
+- name: The unit's drop-in directory
+  ansible.builtin.file:
+    path: /etc/systemd/system/fbx-pilot.service.d
+    state: directory
+    mode: "0755"
+
+- name: What an older release made for open registration is gone, the setting being FBX_OPEN_REGISTRATION in host.env now
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - /etc/systemd/system/fbx-pilot.service.d/open-registration.conf
+    - /opt/fbx/deploy/compose.pilot-open-registration.yaml
+  notify: Restart the stack
+
+- name: The custody listeners' settings
+  ansible.builtin.copy:
+    dest: /opt/fbx/custody.env
+    content: |
+      FBX_PRIVATE_IP={{ custody_listeners.private_ip }}
+      FBX_CUSTODY_LEAF_KEYS={{ custody_listeners.custody_leaf_keys }}
+      FBX_OPERATOR_LEAF_KEYS={{ custody_listeners.operator_leaf_keys }}
+    mode: "0644"
+  when: custody_listeners is defined
+  notify: Restart the stack
+
+- name: The custody overlay in the stack's unit
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/fbx-pilot.service.d/custody-listeners.conf
+    content: |
+      [Service]
+      EnvironmentFile=/opt/fbx/custody.env
+      ExecStart=
+      ExecStart=/usr/bin/docker compose -p fbx {{ custody_files }} $FBX_TERMS_COMPOSE up -d --no-build --remove-orphans
+      ExecStop=
+      ExecStop=/usr/bin/docker compose -p fbx {{ custody_files }} $FBX_TERMS_COMPOSE down
+    mode: "0644"
+  vars:
+    custody_files: "-f compose.yaml -f compose.identity.yaml -f compose.invites.yaml -f compose.cert.yaml -f compose.pilot.yaml -f compose.pilot-identity.yaml -f compose.backup.yaml -f compose.pilot-backup.yaml -f compose.pilot-custody.yaml"
+  when: custody_listeners is defined
+  notify: Restart the stack
+
+- name: No custody overlay without custody_listeners
+  ansible.builtin.file:
+    path: /etc/systemd/system/fbx-pilot.service.d/custody-listeners.conf
+    state: absent
+  when: custody_listeners is not defined
+  notify: Restart the stack
+
+- name: systemd reads the new unit and drop-ins before any secret or terms reach the host
+  ansible.builtin.systemd_service:
+    daemon_reload: true

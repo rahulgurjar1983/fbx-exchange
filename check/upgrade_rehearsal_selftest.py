@@ -1,0 +1,261 @@
+import copy
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
+sys.path.insert(0, str(HERE))
+import ci_classes
+import upgrade_rehearsal as ur
+
+FROM = "a" * 40
+TO = "b" * 40
+fails = []
+total = 0
+
+
+def need(ok, what):
+    global total
+    total += 1
+    if not ok:
+        fails.append(what)
+        print(f"FAIL {what}")
+
+
+def user(account, orders, usdt):
+    return {"session": 200, "account": account, "whoami": 200, "orders_status": 200,
+            "orders": {"orders": orders}, "balance_status": 200, "balance": {"usdt_available": usdt, "btc_available": "10000000"}}
+
+
+def order(n):
+    return {"order": n, "side": "buy", "price": 9_500_000, "lots": 2, "tif": "gtc"}
+
+
+def snapshot(count, epoch, journal_versions, extra_columns=()):
+    columns = ["journal.seq:bigint", "journal.line:text", "journal.hash:bytea", "account.account:bytea", "account.state:text", *extra_columns]
+    return {
+        "chain": f"count={count} max={count} gaps=0 bad_hash=0 bad_prev=0 gens=1 epochs=1..{epoch}",
+        "accounts": "4",
+        "api_keys": "2|0123456789abcdef0123456789abcdef",
+        "refinery_journal": ",".join(str(v) for v in journal_versions),
+        "refinery_identity": "1,2,3,4,5,6,7,8,9",
+        "kratos_identities": "4",
+        "kratos_sessions_active": "4",
+        "lease": f"{epoch}|holder-{epoch}",
+        "schema_journal": sorted(columns),
+        "schema_identity": sorted(["api_key.id:bytea", "api_key.state:text"]),
+        "users": {
+            "alice": user("aa", [order(5), order(6)], "9000000000"),
+            "bob": user("bb", [order(7)], "9500000000"),
+            "carol": user("cc", [order(8)], "10000000000"),
+            "dave": user("dd", [], "0"),
+        },
+    }
+
+
+def probe(status=200, shape=(".a", ".b")):
+    return {"status": status, "shape": sorted(shape), "headers": {"content-type": "application/json", "cache-control": "no-store"}}
+
+
+def control():
+    before = snapshot(100, 1, range(1, 21))
+    after = snapshot(160, 2, range(1, 22), ["record_kind.note:text"])
+    old = {"/v1/status": probe(), "/v1/live": probe(shape=(".live",)), "/v1/markets": probe(shape=(".reference", ".generation")),
+           "uninvited_signup": {"status": 403, "answer": '{"code": "invite"}'}}
+    new = copy.deepcopy(old)
+    new["/v1/markets"]["shape"] = sorted([".reference", ".generation", ".mode"])
+    facts = {
+        "project": "fbx-rehearsal-x",
+        "volumes": ["fbx-rehearsal-x_minio", "fbx-rehearsal-x_postgres"],
+        "to_image_id": "sha256:" + "1" * 64,
+        "running_image_id": "sha256:" + "1" * 64,
+        "restarts": "0",
+        "from_start_s": 3.6,
+        "bound_s": 60.0,
+        "read_key_status": 200,
+        "read_key_same": True,
+        "trade_key_status": 200,
+        "trade_key_orders": 1,
+        "bob_orders_before": 1,
+        "new_order_status": 200,
+        "new_order_reply": "accepted",
+        "probes_old": old,
+        "probes_new": new,
+        "env": "FBX_OPEN_REGISTRATION=false\nFBX_REGISTRATION_INVITES=/run/fbx-invites/invites\nFBX_LISTEN=127.0.0.1:8080\n",
+        "ports": [8080, 8081],
+        "published": "127.0.0.1:40000->8081/tcp",
+        "log_bad": [],
+        "final_chain": "count=170 max=170 gaps=0 bad_hash=0 bad_prev=0 gens=1 epochs=1..2",
+    }
+    return before, after, facts
+
+
+def red(before, after, facts):
+    return sorted(i for i, problems in ur.judge(before, after, facts).items() if problems)
+
+
+def plant(name, expect, change):
+    before, after, facts = control()
+    change(before, after, facts)
+    got = red(before, after, facts)
+    need(got == sorted(expect), f"{name}: red checks {got}, want {sorted(expect)}")
+
+
+def drop_column(before, after, facts):
+    after["schema_journal"] = [c for c in after["schema_journal"] if c != "account.state:text"]
+
+
+def retype_column(before, after, facts):
+    after["schema_journal"] = [c.replace("journal.line:text", "journal.line:jsonb") for c in after["schema_journal"]]
+
+
+def drop_table(before, after, facts):
+    after["schema_identity"] = []
+
+
+def lose_session(before, after, facts):
+    after["users"]["alice"]["whoami"] = 401
+    after["users"]["alice"]["session"] = 401
+    after["kratos_sessions_active"] = "3"
+
+
+def lose_order(before, after, facts):
+    after["users"]["alice"]["orders"]["orders"] = [order(5)]
+
+
+def change_balance(before, after, facts):
+    after["users"]["dave"]["balance"]["usdt_available"] = "10000000000"
+
+
+def open_signup(before, after, facts):
+    facts["env"] = facts["env"].replace("FBX_OPEN_REGISTRATION=false", "FBX_OPEN_REGISTRATION=true")
+    facts["probes_new"]["uninvited_signup"] = {"status": 200, "answer": '{"state": "sent_email"}'}
+
+
+def public_listener(before, after, facts):
+    facts["env"] += "FBX_OPERATOR_LISTEN=0.0.0.0:9000\n"
+    facts["ports"] = [8080, 8081, 9000]
+    facts["published"] += ", 0.0.0.0:9000->9000/tcp"
+
+
+def releases():
+    global total
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = Path(tmp) / "repo"
+
+        def g(*a):
+            r = subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@invalid", "-c", "commit.gpgsign=false", *a],
+                               capture_output=True, text=True, check=True)
+            return r.stdout.strip()
+
+        (repo / "deploy" / "aws").mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
+        (repo / "x").write_text("1")
+        g("add", "-A")
+        g("commit", "-q", "-m", "one")
+        one = g("rev-parse", "HEAD")
+        (repo / "x").write_text("2")
+        g("add", "-A")
+        g("commit", "-q", "-m", "two")
+        two = g("rev-parse", "HEAD")
+        release = repo / "deploy" / "aws" / "pilot-release"
+
+        def refused(text, args, what):
+            if text is None:
+                release.unlink(missing_ok=True)
+            else:
+                release.write_text(text)
+            try:
+                ur.release_pair(repo, *args)
+            except ur.Refusal:
+                need(True, what)
+                return
+            need(False, what)
+
+        release.write_text(one + "\n")
+        need(ur.release_pair(repo, None, two) == (one, two), "the from release is the tracked file's commit, the to release the given commit")
+        need(ur.release_pair(repo, None, one) == (one, one), "a to equal to the from release is a restart rehearsal, not an error")
+        refused(None, (None, two), "no release file is refused")
+        refused("", (None, two), "an empty release file is refused")
+        refused(one[:12] + "\n", (None, two), "a short commit in the release file is refused")
+        refused(one + "\n" + two + "\n", (None, two), "two commits in the release file are refused")
+        refused("main\n", (None, two), "a branch name in the release file is refused")
+        refused("f" * 40 + "\n", (None, two), "a release commit the clone does not have is refused")
+        refused(two + "\n", (None, one), "a from release that is not an ancestor of to is refused (roll forward only)")
+        refused(one + "\n", (None, "e" * 40), "a to commit the clone does not have is refused")
+        refused(one + "\n", (None, "main"), "a to that is not a full commit is refused")
+
+
+def wiring():
+    ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
+    need(re.search(r"^  upgrade-rehearsal:\n", ci, re.M) is not None, "ci.yml has the job upgrade-rehearsal")
+    block = ci[ci.index("  upgrade-rehearsal:\n"):]
+    block = block[:block.index("\n  ci-gate:")] if "\n  ci-gate:" in block else block
+    need("python3 -I check/upgrade_rehearsal_selftest.py" in block, "the job runs this selftest first")
+    need("python3 -I check/upgrade_rehearsal.py --plants" in block, "the job runs the rehearsal with the planted breaks")
+    need("fetch-depth: 0" in block, "the job's checkout has the history the from release needs")
+    gate = ci[ci.index("\n  ci-gate:"):]
+    need("upgrade-rehearsal" in gate.split("steps:")[0], "ci-gate needs the job")
+    classes, paths = ci_classes.load()
+    need(classes.get("scheduled") == ["upgrade-rehearsal"], "class scheduled names the job and only it")
+    need("upgrade-rehearsal" in classes["full"], "class full runs the job")
+    others = sorted(c for c, jobs in classes.items() if "upgrade-rehearsal" in jobs and c not in ("full", "scheduled"))
+    need(not others, f"no other class runs the job on a pull request: {others}")
+    chosen, selected, skip, why = ci_classes.decide("pull_request", ["crates/fbx-core/src/lib.rs"], classes, paths)
+    need("upgrade-rehearsal" in skip, "a FULL pull request skips the rehearsal")
+    for event in ("schedule", "workflow_dispatch"):
+        chosen, selected, skip, why = ci_classes.decide(event, [], classes, paths)
+        need("upgrade-rehearsal" in selected and "upgrade-rehearsal" not in skip, f"a {event} run runs the rehearsal")
+    text = (ROOT / "deploy" / "aws" / "pilot-release").read_text() if (ROOT / "deploy" / "aws" / "pilot-release").exists() else ""
+    need(re.fullmatch(r"[0-9a-f]{40}\n", text) is not None, "deploy/aws/pilot-release holds one commit")
+
+
+def main():
+    before, after, facts = control()
+    need(red(before, after, facts) == [], "the control, a clean upgrade, turns no check red")
+    need(sorted(ur.judge(before, after, facts)) == sorted(ur.CHECK_IDS), "the judge answers for every named check")
+    plant("a destructive migration that drops a column", ["U6"], drop_column)
+    plant("a destructive migration that retypes a column", ["U6"], retype_column)
+    plant("a destructive migration that drops a table", ["U6"], drop_table)
+    plant("a lost session", ["U8", "U9"], lose_session)
+    plant("a lost open order", ["U10"], lose_order)
+    plant("a changed balance", ["U11"], change_balance)
+    plant("sign-up left open", ["U14"], open_signup)
+    plant("a public operator listener", ["U15"], public_listener)
+    plant("a removed migration version", ["U5"], lambda b, a, f: a.update(refinery_journal="1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,21"))
+    plant("a migration applied twice", ["U5"], lambda b, a, f: a.update(refinery_journal="1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,21"))
+    plant("a key store history that lost a version", ["U5"], lambda b, a, f: a.update(refinery_identity="1,2,3,4,5,6,7,8"))
+    plant("a journal gap", ["U7"], lambda b, a, f: a.update(chain="count=160 max=161 gaps=1 bad_hash=0 bad_prev=0 gens=1 epochs=1..2"))
+    plant("a bad hash", ["U7"], lambda b, a, f: a.update(chain="count=160 max=160 gaps=0 bad_hash=1 bad_prev=0 gens=1 epochs=1..2"))
+    plant("fewer journal rows", ["U7"], lambda b, a, f: a.update(chain="count=90 max=90 gaps=0 bad_hash=0 bad_prev=0 gens=1 epochs=1..2"))
+    plant("a lease epoch that jumped by two", ["U7"], lambda b, a, f: a.update(lease="3|holder-3"))
+    plant("a lost identity", ["U8"], lambda b, a, f: a.update(kratos_identities="3"))
+    plant("a changed API key set", ["U8"], lambda b, a, f: a.update(api_keys="2|ffffffffffffffffffffffffffffffff"))
+    plant("a lost account", ["U8"], lambda b, a, f: a.update(accounts="3"))
+    plant("an account that changed", ["U9"], lambda b, a, f: a["users"]["bob"].update(account="zz"))
+    plant("a volume that was not kept", ["U2"], lambda b, a, f: f.update(volumes=[]))
+    plant("the old image still running", ["U3"], lambda b, a, f: f.update(running_image_id="sha256:" + "2" * 64))
+    plant("a restart", ["U3"], lambda b, a, f: f.update(restarts="1"))
+    plant("a start slower than the bound", ["U4"], lambda b, a, f: f.update(from_start_s=61.0))
+    plant("an old read key that stopped working", ["U12"], lambda b, a, f: f.update(read_key_status=401))
+    plant("a read key that reads another balance", ["U12"], lambda b, a, f: f.update(read_key_same=False))
+    plant("a new order refused", ["U12"], lambda b, a, f: f.update(new_order_status=503))
+    plant("a field lost from /v1/markets", ["U13"], lambda b, a, f: f["probes_new"]["/v1/markets"].update(shape=[".reference"]))
+    plant("a changed /v1/status", ["U13"], lambda b, a, f: f["probes_new"]["/v1/status"].update(status=500))
+    plant("an error line in the exchange log", ["U16"], lambda b, a, f: f.update(log_bad=["ERROR boom"]))
+    plant("a broken chain after new traffic", ["U7"], lambda b, a, f: f.update(final_chain="count=170 max=170 gaps=2 bad_hash=0 bad_prev=0 gens=1 epochs=1..2"))
+    need(ur.PLANTS and {n for n in ur.PLANTS} == {"destructive_migration", "lost_session", "lost_open_order", "changed_balance", "sign_up_open", "public_listener"},
+         "the live rehearsal plants exactly the six named breaks")
+    releases()
+    wiring()
+    if fails:
+        sys.exit(f"{len(fails)} of {total} cases failed")
+    print(f"PASS: upgrade_rehearsal judges a clean upgrade green and turns exactly the named checks red for each planted break, takes only a tracked full commit that is an ancestor of the candidate, and is wired as a scheduled-only CI job ({total} cases)")
+
+
+if __name__ == "__main__":
+    main()

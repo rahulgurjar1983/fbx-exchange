@@ -2,17 +2,40 @@
 set -euo pipefail
 shopt -s inherit_errexit
 umask 077
-for tool in aws base64 bash curl cut date dig gh grep mktemp paste python3 sed sha256sum sort ssh shred stat tr; do command -v "$tool" >/dev/null || { echo "$tool is required" >&2; exit 1; }; done
-usage="usage: deploy/aws/pilot-rollout.sh <rollout id> W1 <commit> | W2 | W3 | W4 | W5 | W6 | W7 | W8 <commit> | rollback"
+for tool in awk aws base64 bash curl cut date dig docker gh git grep mktemp paste python3 sed sha256sum sort ssh shred stat tr; do command -v "$tool" >/dev/null || { echo "$tool is required" >&2; exit 1; }; done
+usage="usage: deploy/aws/pilot-rollout.sh <rollout id> W1 <commit> | W2 | W3 | W4 | W5 | W6 | W7 | W8 <commit> [input file] | rollback | probe | all <commit> <input file> [--wait] | U1 .. U12, C1, C2 <commit> <input file> | F1 .. F3 <commit> <input file> [--wait]"
 id="${1:?$usage}"
 step="${2:?$usage}"
 shift 2
+for poll in FBX_PILOT_IO_EVERY FBX_PILOT_FOLLOW_EVERY; do
+  [ -z "${!poll+x}" ] || [[ "${!poll}" =~ ^[1-9][0-9]*$ ]] || { echo "FAIL $step: $poll must be a positive whole number of seconds, not '${!poll}'" >&2; exit 1; }
+done
 [[ "$id" =~ ^[a-z0-9][a-z0-9-]{0,39}$ ]] || { echo "the rollout id is lower-case letters, digits and dashes, at most 40" >&2; exit 1; }
 pilot_account=688090942172
 default_account=361248982964
 parent_zone=Z10157617EFPV9KWVD16
 domain=pilot.fbatchex.com
 repos=(fbx-exchange fbx-minio fbx-chrony fbx-front fbx-postgres)
+declare -A image_var=([fbx-exchange]=FBX_EXCHANGE_IMAGE [fbx-minio]=FBX_MINIO_IMAGE [fbx-chrony]=FBX_CHRONY_IMAGE [fbx-front]=FBX_FRONT_IMAGE [fbx-postgres]=FBX_POSTGRES_IMAGE)
+snapshot_gap_max=20000
+free_kb_min=3145728
+gap_wait_s=4500
+gap_every_s=60
+watch_wait_s=420
+watch_every_s=10
+io_avg60_max=20
+io_calm_wait_s=300
+io_calm_every_s=10
+follow_every_s=30
+ready_wait_s=300
+ready_every_s=5
+before_age_max_s=7200
+backup_rows_behind_max=60000
+ssh_connect_s=30
+ssh_alive_s=15
+ssh_alive_count=4
+outage_poll_s=0.5
+outage_poll_timeout_s=2
 test_bucket=fbx-pilot-test-records-688090942172-us-east-1-an
 mail_bucket=fbx-pilot-mail-688090942172-us-east-1-an
 rule_set=fbx-pilot
@@ -25,8 +48,11 @@ account="$(aws sts get-caller-identity --query Account --output text)"
 [ "$account" = "$pilot_account" ] || { echo "these AWS credentials are account $account, not the pilot's $pilot_account; use AWS_PROFILE=fbx-pilot" >&2; exit 1; }
 mkdir -p "$config"
 record="$config/pilot-rollout-$id.jsonl"
-touch "$record"
-chmod 600 "$record"
+rolldir="$config/pilot-rollout-$id"
+if [ "$step" != probe ]; then
+  touch "$record"
+  chmod 600 "$record"
+fi
 
 note() { printf '{"rollout":"%s","step":"%s","event":"%s","time":"%s"%s}\n' "$id" "$1" "$2" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${3:-}" >> "$record"; }
 began() { grep -qF "\"step\":\"$1\",\"event\":\"begin\"" "$record"; }
@@ -34,7 +60,8 @@ has() { grep -qF "\"step\":\"$1\",\"event\":\"$2\"" "$record"; }
 field() { grep -F "\"step\":\"$1\",\"event\":\"$2\"" "$record" | tail -1 | sed -nE "s/.*\"$3\":\"?([^\",}]*)\"?.*/\1/p"; }
 tf() { bash "$here/pilot-tf.sh" "$@"; }
 on_host() {
-  ssh -o UserKnownHostsFile="$config/pilot-exchange-known_hosts" -o StrictHostKeyChecking=yes -o BatchMode=yes \
+  ssh -o UserKnownHostsFile="$config/pilot-exchange-known_hosts" -o StrictHostKeyChecking=yes -o BatchMode=yes -o IdentitiesOnly=yes \
+    -o ConnectTimeout="$ssh_connect_s" -o ServerAliveInterval="$ssh_alive_s" -o ServerAliveCountMax="$ssh_alive_count" \
     -i "$config/try-host-ssh" "admin@$(tf output -raw exchange_public_ip)" "$@"
 }
 as_default() {
@@ -45,7 +72,7 @@ as_default() {
 }
 dots() { sed 's/\.$//' | tr '[:upper:]' '[:lower:]' | sort; }
 pass() { echo "PASS $step: $*"; }
-refuse() { echo "FAIL $step: $*" >&2; return 1; }
+refuse() { echo "FAIL $step: $*" >&2; exit 1; }
 probe() {
   local missing="$1" err rc=0
   shift
@@ -93,6 +120,12 @@ w1() {
     digest="$(aws ecr describe-images --region us-east-1 --repository-name "$repo" --image-ids "imageTag=$commit" --query 'imageDetails[0].imageDigest' --output text)"
     [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || refuse "$repo has no image $commit"
   done
+  mkdir -p "$rolldir"
+  chmod 700 "$rolldir"
+  for repo in "${repos[@]}"; do
+    digest="$(aws ecr describe-images --region us-east-1 --repository-name "$repo" --image-ids "imageTag=$commit" --query 'imageDetails[0].imageDigest' --output text)"
+    echo "${image_var[$repo]}=$(tf output -raw registry)/$repo@$digest"
+  done | sort > "$rolldir/w1-images.env"
   pass "five digests for $commit"
 }
 w2() {
@@ -193,16 +226,59 @@ w7() {
 host_state() {
   on_host sudo -n sh -s < "$here/pilot-host-state.sh"
 }
+poll_live() {
+  local out="$1" last="" code every="${FBX_PILOT_OUTAGE_EVERY:-$outage_poll_s}"
+  while :; do
+    code="$(curl -s -o /dev/null --max-time "$outage_poll_timeout_s" -w '%{http_code}' "https://$domain/v1/live" 2>/dev/null)" || true
+    code="${code%% *}"
+    code="${code:-000}"
+    if [ "$code" != "$last" ]; then echo "$(date -u +%FT%T.%3NZ) live=$code" >> "$out"; last="$code"; fi
+    sleep "$every"
+  done
+}
+outage() {
+  python3 -I - "$1" <<'PY' | tee -a "$1"
+import sys
+from datetime import datetime
+rows = []
+for line in open(sys.argv[1]).read().splitlines():
+    when, _, state = line.partition(" live=")
+    if state:
+        rows.append((when, datetime.strptime(when, "%Y-%m-%dT%H:%M:%S.%fZ"), state))
+down = next((r for r in rows if r[2] != "200"), None)
+if down is None:
+    print("OUTAGE /v1/live none seen from this box")
+else:
+    back = [r for r in rows if r[2] == "200" and r[1] > down[1]]
+    if back:
+        print(f"OUTAGE /v1/live seconds {(back[-1][1] - down[1]).total_seconds():.2f} from {down[0]} to {back[-1][0]}")
+    else:
+        print(f"OUTAGE /v1/live not back by the end of W8 from {down[0]}")
+PY
+}
 w8() {
-  local commit="${1:?W8 needs the commit}" ip got answer wait_s every end url outage_ms first budget="$here/../../crates/fbx-budget/src/lib.rs"
+  local commit="${1:?W8 needs the commit}" ip got answer wait_s every end url outage_ms first budget="$here/../../crates/fbx-budget/src/lib.rs" signup=invited open_args=()
+  if [ -n "${2:-}" ]; then
+    signup="$(python3 -I "$here/rollout/input.py" "$2" sign_up)" || refuse "the input file $2 is not acceptable"
+  fi
+  if [ "$signup" = open ]; then
+    done_ok U1 || refuse "the input opens sign-up and U1 has not passed: U1 refuses a host with custody listeners before anything changes"
+    open_args=(invites_enforced=false)
+  fi
   outage_ms="$(sed -nE 's/^pub const RECORDS_OUTAGE: Duration = ms\(([0-9_]+)\);$/\1/p' "$budget" | tr -d _)"
   [[ "$outage_ms" =~ ^[0-9]+$ ]] || refuse "$budget holds no RECORDS_OUTAGE in ms; W8 cannot tell how long the exchange answers before its records check"
   ip="$(tf output -raw exchange_public_ip)"
   got="$(dig +short "$domain" @1.1.1.1)"
   [ "$got" = "$ip" ] || refuse "$domain resolves to [$got], not the Elastic IP; the play would start Caddy before its name works"
-  FBX_PILOT_DOMAIN="$domain" FBX_PILOT_PHASE=certification bash "$here/pilot-play.sh" "$commit"
-  wait_s="${FBX_PILOT_READY_WAIT:-300}"
-  every="${FBX_PILOT_READY_EVERY:-5}"
+  mkdir -p "$rolldir"
+  chmod 700 "$rolldir"
+  : > "$rolldir/w8-outage.txt"
+  poll_live "$rolldir/w8-outage.txt" &
+  w8_poller=$!
+  trap 'if [ -n "${w8_poller:-}" ]; then kill "$w8_poller" 2>/dev/null || true; fi' EXIT
+  FBX_PILOT_DOMAIN="$domain" FBX_PILOT_PHASE=certification bash "$here/pilot-play.sh" "$commit" ${open_args[@]+"${open_args[@]}"} 2>&1 | tee "$rolldir/w8.log"
+  wait_s="${FBX_PILOT_READY_WAIT:-$ready_wait_s}"
+  every="${FBX_PILOT_READY_EVERY:-$ready_every_s}"
   end=$(( $(date +%s) + wait_s ))
   for url in "https://$domain/" "https://$domain/v1/markets"; do
     while :; do
@@ -215,6 +291,10 @@ w8() {
   while [ "$(date +%s)" -le $(( first + (outage_ms + 999) / 1000 )) ]; do sleep "$every"; done
   answer="$(curl -sS --max-time 20 -o /dev/null -w '%{http_code} %{ssl_verify_result}' "https://$domain/v1/markets")" || true
   [ "$answer" = "200 0" ] || refuse "https://$domain/v1/markets gives $answer, not 200 0, more than RECORDS_OUTAGE ($outage_ms ms) after it first answered 200 0: the exchange cannot archive its records"
+  kill "$w8_poller" 2>/dev/null || true
+  wait "$w8_poller" 2>/dev/null || true
+  w8_poller=""
+  outage "$rolldir/w8-outage.txt"
   pass "https://$domain/ and https://$domain/v1/markets, through the front to the exchange, answer 200 with a verified certificate, and /v1/markets still does after RECORDS_OUTAGE ($outage_ms ms)"
 }
 
@@ -241,6 +321,7 @@ run() {
   shift
   case "$step" in
     W1 | W8) extra=",\"commit\":\"$1\"$(evidence "${1:?$step needs the commit}")" || exit 1 ;;
+    U* | C* | F*) extra=",\"commit\":\"${1:?$step needs the commit}\",\"t\":$(date +%s)" ;;
     W2) extra=",\"resources\":[$(sed -nE 's/^resource "([a-z0-9_]+)" "([a-z0-9_]+)".*/"\1.\2"/p' "$here/terraform/pilot/stack.tf" | paste -sd, -)]" ;;
   esac
   if [ "$step" = W8 ]; then
@@ -259,6 +340,9 @@ run() {
   rc=$?
   set -e
   note "$step" end ",\"exit\":$rc"
+  if [ "$rc" != 0 ]; then
+    case "$step" in U6 | C2 | W8) if began U6; then stop_watcher; fi ;; esac
+  fi
   exit "$rc"
 }
 
@@ -464,16 +548,472 @@ rollback() {
   done
 }
 
+root="$(cd "$here/../.." && pwd)"
+host_script() {
+  local name="$1" out
+  shift
+  out="$(on_host sudo -n bash -s -- "$@" < "$here/rollout/host/$name.sh")" || { printf '%s\n' "$out" >&2; refuse "the host's $name.sh exited non-zero"; }
+  [ "$(tail -n 1 <<<"$out")" = DONE ] || { printf '%s\n' "$out" >&2; refuse "the host's $name.sh did not finish: its last line is not DONE"; }
+  printf '%s\n' "$out"
+}
+stop_watcher() {
+  local dir="/var/tmp/fbx-$id"
+  on_host "sudo -n sh -c 'test ! -f $dir/watch.sh || bash $dir/watch.sh stop'" >/dev/null \
+    || echo "$step: could not stop the watcher on the host; it stops by itself after watch_armed_max_s (deploy/aws/rollout/host/watch.sh)" >&2
+}
+pin() {
+  local commit="$1" input_sha="$2" line pinned_commit pinned_sha other
+  line="$(grep -m1 -F '"event":"pinned"' "$record" || true)"
+  if [ -z "$line" ]; then
+    [ -n "$input_sha" ] || return 0
+    other="$(sed -nE 's/.*"commit":"([0-9a-f]+)".*/\1/p' "$record" | grep -vxF "$commit" | head -1 || true)"
+    if [ -n "$other" ]; then
+      echo "FAIL $step: rollout $id already ran commit $other; this run gives commit $commit; start a new rollout id" >&2
+      exit 42
+    fi
+    note pin pinned ",\"commit\":\"$commit\",\"input_sha256\":\"$input_sha\""
+    return 0
+  fi
+  pinned_commit="$(sed -nE 's/.*"commit":"([0-9a-f]+)".*/\1/p' <<<"$line")"
+  pinned_sha="$(sed -nE 's/.*"input_sha256":"([0-9a-f]+)".*/\1/p' <<<"$line")"
+  if [ "$commit" != "$pinned_commit" ] || { [ -n "$input_sha" ] && [ "$input_sha" != "$pinned_sha" ]; }; then
+    echo "FAIL $step: rollout $id is pinned to commit $pinned_commit and input sha256 $pinned_sha; this run gives commit $commit and input sha256 ${input_sha:-none}; a resumed run takes the same commit and input, another takes a new rollout id" >&2
+    exit 42
+  fi
+}
+extra_args() {
+  local allow="$1"
+  shift
+  [ "$#" -le 2 ] && return 0
+  [ "$allow" = wait ] && [ "$#" = 3 ] && [ "$3" = --wait ] && return 0
+  refuse "only --wait may follow the input file, and only on all and F1 to F3; got: ${*:3}"
+}
+pin_roll() {
+  local commit="${1:?$step needs the commit}" input="${2:?$step needs the input file}"
+  [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || refuse "$commit is not a full 40-hex commit"
+  python3 -I "$here/rollout/input.py" "$input" >/dev/null || refuse "the input file $input is not acceptable"
+  pin "$commit" "$(sha256sum "$input" | cut -c1-64)"
+}
+roll_args() {
+  commit="${1:?$step needs the commit}"
+  input="${2:?$step needs the input file}"
+  [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || refuse "$commit is not a full 40-hex commit"
+  python3 -I "$here/rollout/input.py" "$input" >/dev/null || refuse "the input file $input is not acceptable"
+  from="$(python3 -I "$here/rollout/input.py" "$input" from)"
+  mkdir -p "$rolldir"
+  chmod 700 "$rolldir"
+}
+wait_io_calm() {
+  local proc="${FBX_PILOT_PROC:-/proc}" every="${FBX_PILOT_IO_EVERY-$io_calm_every_s}" wait_s="${FBX_PILOT_IO_WAIT:-$io_calm_wait_s}" end io
+  end=$(( $(date +%s) + wait_s ))
+  while :; do
+    io="$(sed -nE 's/^some .*avg60=([0-9.]+).*/\1/p' "$proc/pressure/io")"
+    [ -n "$io" ] || return 0
+    awk -v v="$io" -v m="$io_avg60_max" 'BEGIN { exit !(v < m) }' && return 0
+    [ "$(date +%s)" -lt "$end" ] || return 0
+    echo "io pressure avg60 is $io, not under $io_avg60_max; waiting for the build's own load to fall"
+    sleep "$every"
+  done
+}
+idle_box() {
+  local proc="${FBX_PILOT_PROC:-/proc}" p io hhmm containers
+  case "$(TZ=Australia/Sydney date +%z)" in +1000 | +1100) ;; *) refuse "TZ=Australia/Sydney does not resolve on this box (date +%z gives $(TZ=Australia/Sydney date +%z)); install tzdata" ;; esac
+  hhmm="$(TZ=Australia/Sydney date +%H%M)"
+  if [ "$((10#$hhmm))" -ge 1030 ] && [ "$((10#$hhmm))" -lt 1330 ]; then refuse "it is $hhmm in Sydney, between 10:30 and 13:30, when Timeshift runs on this box"; fi
+  for p in "$proc"/[0-9]*/comm; do
+    if [ -r "$p" ] && grep -qi timeshift "$p"; then refuse "a timeshift process is running on this box"; fi
+  done
+  io="$(sed -nE 's/^some .*avg60=([0-9.]+).*/\1/p' "$proc/pressure/io")"
+  [ -n "$io" ] || refuse "there is no io pressure reading in $proc/pressure/io"
+  awk -v v="$io" -v m="$io_avg60_max" 'BEGIN { exit !(v < m) }' || refuse "io pressure avg60 is $io on this box, not under $io_avg60_max"
+  containers="$(docker ps --format '{{.Names}}')" || refuse "docker ps failed on this box"
+  [ -z "$containers" ] || refuse "containers are running on this box: $(tr '\n' ' ' <<<"$containers")"
+}
+digest_of() {
+  aws ecr describe-images --region us-east-1 --repository-name "$1" --image-ids "imageTag=$2" --query 'imageDetails[0].imageDigest' --output text
+}
+sign_up_of() { python3 -I "$here/rollout/input.py" "$1" sign_up; }
+fact_of() { sed -nE "s/^FACT $2 (.*)$/\1/p" <<<"$1" | head -1; }
+u1() {
+  local facts repo want line container ref same
+  roll_args "$@"
+  idle_box
+  [ -z "$(git -C "$root" status --porcelain)" ] || refuse "the checkout has changes; the rollout runs a clean checkout"
+  [ "$(git -C "$root" rev-parse HEAD)" = "$commit" ] || refuse "HEAD is not $commit; check it out first"
+  git -C "$root" fetch -q origin || refuse "git fetch origin failed"
+  [ -z "$(git -C "$root" rev-list "$commit..origin/main")" ] || refuse "main has moved past $commit; re-read the diff and rehearse what main now holds"
+  evidence "$commit" >/dev/null
+  [ "$(git -C "$root" show "$commit:deploy/aws/pilot-release")" = "$from" ] || refuse "deploy/aws/pilot-release at $commit does not name the input's from, $from"
+  facts="$(host_script facts "$id")"
+  if [ "$(sign_up_of "$input")" = open ]; then
+    line="$(fact_of "$facts" listen_settings)"
+    [ "$line" = none ] || refuse "the input opens sign-up, but the host runs custody listeners (listen_settings: ${line:-missing}); pilot-play.sh refuses open sign-up with custody keys and there is no decision to allow it"
+  fi
+  for repo in "${repos[@]}"; do
+    want="$(digest_of "$repo" "$from")"
+    line="$(grep -F "FACT image ${image_var[$repo]}=" <<<"$facts" || true)"
+    [ -n "$line" ] && [ "${line##*@}" = "$want" ] || refuse "live is not the release $from: the host's ${image_var[$repo]} is ${line##*@}, ECR has $want for $repo"
+  done
+  for container in fbx-exchange-1:fbx-exchange fbx-front-1:fbx-front fbx-net-1:fbx-front; do
+    want="$(digest_of "${container#*:}" "$from")"
+    line="$(grep -F "FACT running ${container%%:*} " <<<"$facts" || true)"
+    read -r _ _ _ ref same <<<"$line"
+    [ "${ref##*@}" = "$want" ] && [ "${same:-}" = yes ] || refuse "live is not the release $from: ${container%%:*} runs ${ref:-nothing} (image id matches: ${same:-no}), ECR has $want for ${container#*:}"
+  done
+  pass "the box is idle, the checkout is clean at $commit, main has not moved, CI evidence is yes, and the host runs $from"
+}
+u2() {
+  local name
+  roll_args "$@"
+  mkdir -p "$rolldir/before"
+  for name in record settings pgstate sessions snapshots; do
+    host_script "$name" > "$rolldir/before/$name.txt"
+  done
+  host_script facts "$id" > "$rolldir/before/facts.txt"
+  head="$(sed -nE 's/^J_HEAD ([0-9]+) .*/\1/p' "$rolldir/before/record.txt")"
+  [[ "$head" =~ ^[0-9]+$ ]] || refuse "the host's record names no journal head"
+  host_script chain "$((head > 1000 ? head - 1000 : 1))" > "$rolldir/before/chain.txt"
+  AWS_PROFILE=fbx-pilot aws cloudwatch describe-alarms --region us-east-1 --query "MetricAlarms[?StateValue=='ALARM'].AlarmName" --output text > "$rolldir/alarms-before.txt"
+  pass "the host's journal, identities, orders, sessions, settings and snapshots are on record in $rolldir/before"
+}
+u3() {
+  local kb out first=()
+  roll_args "$@"
+  kb="$(host_script disk | sed -nE 's/^DISK_AVAIL_KB ([0-9]+)$/\1/p')"
+  [[ "$kb" =~ ^[0-9]+$ ]] || refuse "the host gave no free disk figure"
+  [ "$kb" -gt "$free_kb_min" ] || refuse "the host has $kb KB free, under $free_kb_min KB, which the backup needs"
+  if [ "$(python3 -I "$here/rollout/input.py" "$input" first_backup)" = True ]; then first=(first_backup); fi
+  out="$(host_script backup "$id" run "${first[@]}")"
+  printf '%s\n' "$out" > "$rolldir/backup.txt"
+  ! grep -q 'BACKUP_CHECK .* FAIL' <<<"$out" || refuse "a backup check failed: $(grep 'BACKUP_CHECK .* FAIL' <<<"$out" | head -1)"
+  [ "$(grep -c 'BACKUP_CHECK .* ok' <<<"$out")" -ge 6 ] || refuse "the backup reported fewer than six passing checks"
+  grep -qE '^BACKUP_DONE .* last [0-9]+ ' <<<"$out" || refuse "the backup did not report BACKUP_DONE with its last row"
+  pass "$(grep '^BACKUP_DONE ' <<<"$out")"
+}
+c1() { roll_args "$@"; idle_box; pass "the box is idle before W1"; }
+stale() { echo "FAIL $step: $*; run U2 and U3 again (pilot-rollout.sh $id U2 <commit> <input>, then U3), then the same all command" >&2; exit 43; }
+c2() {
+  local u2 age last head behind
+  roll_args "$@"
+  idle_box
+  u2="$(grep -F '"step":"U2","event":"begin"' "$record" | tail -1 | sed -nE 's/.*"t":([0-9]+).*/\1/p')"
+  [[ "$u2" =~ ^[0-9]+$ ]] || refuse "U2 has not begun, so there is no before-record"
+  age=$(( $(date +%s) - u2 ))
+  [ "$age" -le "$before_age_max_s" ] || stale "the before-record is $age s old, over before_age_max_s ($before_age_max_s s)"
+  last="$(sed -nE 's/^BACKUP_DONE .* last ([0-9]+) .*/\1/p' "$rolldir/backup.txt" 2>/dev/null || true)"
+  [[ "$last" =~ ^[0-9]+$ ]] || refuse "U3's backup names no last row"
+  head="$(host_script snapshots | sed -nE 's/^HEAD ([0-9]+)$/\1/p')"
+  [[ "$head" =~ ^[0-9]+$ ]] || refuse "the host gave no journal head"
+  behind=$((head - last))
+  [ "$behind" -le "$backup_rows_behind_max" ] || stale "the journal head $head is $behind rows past the backup's last row $last, over backup_rows_behind_max ($backup_rows_behind_max)"
+  pass "the box is idle before W8; the before-record is $age s old and the journal head is $behind rows past the backup"
+}
+u4() {
+  local out refs=() repo
+  roll_args "$@"
+  [ -s "$rolldir/w1-images.env" ] || refuse "W1 wrote no image list"
+  while read -r repo; do refs+=("${repo#*=}"); done < "$rolldir/w1-images.env"
+  [ "${#refs[@]}" = "${#repos[@]}" ] || refuse "W1's image list does not hold one image for each of the ${#repos[@]} repositories"
+  out="$(host_script prepull "${refs[@]}")" || { echo "$out" >&2; refuse "the host could not pull every image"; }
+  [ "$(grep -c 'present=1$' <<<"$out")" = "${#repos[@]}" ] || refuse "not every image is present on the host after the pull: $out"
+  pass "the ${#repos[@]} W1 images are on the host"
+}
+u5() {
+  local out head snap gap end every="${FBX_PILOT_GAP_EVERY:-$gap_every_s}" wait_s="${FBX_PILOT_GAP_WAIT:-$gap_wait_s}"
+  roll_args "$@"
+  end=$(( $(date +%s) + wait_s ))
+  while :; do
+    out="$(host_script snapshots)"
+    head="$(sed -nE 's/^HEAD ([0-9]+)$/\1/p' <<<"$out")"
+    snap="$(sed -nE 's/^NEWEST_SNAPSHOT seq ([0-9]+) .*/\1/p' <<<"$out")"
+    [[ "$head" =~ ^[0-9]+$ && "$snap" =~ ^[0-9]+$ ]] || refuse "the host gave no journal head and newest snapshot"
+    gap=$((head - snap))
+    if [ "$gap" -lt "$snapshot_gap_max" ]; then pass "the newest snapshot is $gap rows behind the head, under $snapshot_gap_max"; return; fi
+    [ "$(date +%s)" -lt "$end" ] || refuse "the newest snapshot is still $gap rows behind the head (bound $snapshot_gap_max) after $wait_s s"
+    echo "the newest snapshot is $gap rows behind the head; waiting for the hourly snapshot"
+    sleep "$every"
+  done
+}
+u6() {
+  local f dir="/var/tmp/fbx-$id"
+  roll_args "$@"
+  stop_watcher
+  on_host "sudo -n mkdir -p $dir && sudo -n chmod 700 $dir"
+  for f in warm.sh watch.sh; do on_host "sudo -n tee $dir/$f >/dev/null" < "$here/rollout/host/$f"; done
+  on_host "sudo -n bash $dir/warm.sh measure" > "$rolldir/warm-before.txt"
+  [ "$(tail -n 1 "$rolldir/warm-before.txt")" = DONE ] || refuse "warm.sh measure did not finish"
+  on_host "sudo -n sh -c 'cd $dir && nohup setsid bash watch.sh >/dev/null 2>&1 < /dev/null &'"
+  pass "warm.sh and watch.sh are on the host and the watcher is armed"
+}
+u7() {
+  local name facts end every="${FBX_PILOT_WATCH_EVERY:-$watch_every_s}" wait_s="${FBX_PILOT_WATCH_WAIT:-$watch_wait_s}" head code stamp
+  roll_args "$@"
+  has W8 end || refuse "W8 has not ended"
+  mkdir -p "$rolldir/after"
+  end=$(( $(date +%s) + wait_s ))
+  while :; do
+    facts="$(host_script facts "$id")"
+    [ "$(fact_of "$facts" watch_done)" = 1 ] && break
+    [ "$(date +%s)" -lt "$end" ] || break
+    sleep "$every"
+  done
+  if [ -f "$rolldir/after/taken" ]; then
+    stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+    echo "U7 runs again: facts.sh and the sign-up probe are taken again; the after-record of $(cat "$rolldir/after/taken") (record, settings, pgstate, sessions, snapshots, chain) is kept"
+    if [ -f "$rolldir/after/facts.txt" ]; then cp "$rolldir/after/facts.txt" "$rolldir/after/facts-$stamp.txt"; fi
+    if [ -f "$rolldir/signup-after.txt" ]; then cp "$rolldir/signup-after.txt" "$rolldir/signup-after-$stamp.txt"; fi
+    if [ -f "$rolldir/compare.txt" ]; then cp "$rolldir/compare.txt" "$rolldir/compare-$stamp.txt"; fi
+  fi
+  printf '%s\n' "$facts" > "$rolldir/after/facts.txt"
+  python3 -I "$root/check/pilot_signup_$(case "$(sign_up_of "$input")" in open) echo open ;; *) echo closed ;; esac).py" "https://$domain" > "$rolldir/signup-after.txt" 2>&1 || true
+  if [ ! -f "$rolldir/after/taken" ]; then
+    for name in record settings pgstate sessions snapshots; do
+      host_script "$name" > "$rolldir/after/$name.txt"
+    done
+    head="$(sed -nE 's/^J_HEAD ([0-9]+) .*/\1/p' "$rolldir/before/record.txt")"
+    host_script chain "$((head > 1000 ? head - 1000 : 1))" > "$rolldir/after/chain.txt"
+    AWS_PROFILE=fbx-pilot aws cloudwatch describe-alarms --region us-east-1 --query "MetricAlarms[?StateValue=='ALARM'].AlarmName" --output text > "$rolldir/alarms-after.txt"
+    date -u +%FT%TZ > "$rolldir/after/taken"
+  fi
+  code=0
+  python3 -I "$here/rollout/compare.py" "$rolldir" "$input" "$root/crates/fbx-budget/src/lib.rs" | tee "$rolldir/compare.txt" || code="${PIPESTATUS[0]}"
+  [ "$code" = 0 ] || { echo "STOP U7: the comparison failed with exit $code" >&2; return "$code"; }
+  pass "the host after W8 matches the host before it, apart from what the input expects"
+}
+u8() {
+  roll_args "$@"
+  python3 -I "$here/rollout/routes.py" "https://$domain" "$here/rollout/routes.json" "$input" "$root/deploy/front/site/openapi.json" | tee "$rolldir/routes.txt"
+  pass "every public route answers as the tracked expectations say"
+}
+u9() {
+  roll_args "$@"
+  local mode=()
+  if [ "$(sign_up_of "$input")" = open ]; then mode=(open); fi
+  python3 -I "$root/check/pilot_rollout_smoke.py" "https://$domain" ${mode[@]+"${mode[@]}"} | tee "$rolldir/smoke.txt"
+  pass "the temporary identity registered, verified, signed in at aal2 and was removed; no faucet, no order"
+}
+u10() {
+  local out unlisted smoke others
+  roll_args "$@"
+  out="$(host_script feedback-count)"
+  unlisted="$(sed -nE 's/^FEEDBACK_UNLISTED ([0-9]+) SMOKE ([0-9]+)$/\1/p' <<<"$out")"
+  smoke="$(sed -nE 's/^FEEDBACK_UNLISTED ([0-9]+) SMOKE ([0-9]+)$/\2/p' <<<"$out")"
+  [[ "$unlisted" =~ ^[0-9]+$ && "$smoke" =~ ^[0-9]+$ ]] || refuse "the host gave no feedback count"
+  others=$((unlisted - smoke))
+  if [ "$others" != 0 ]; then
+    echo "FAIL $step: $others unread feedback rows are not the smoke's; nothing was marked read; the owner reads them first (docs/pilot-runbook.md)" >&2
+    return 41
+  fi
+  pass "$smoke unread feedback rows, all the smoke's; none marked read: the owner marks them by hand (docs/pilot-runbook.md)"
+}
+follow() {
+  local minutes="$1" base now due out epoch before_epoch every="${FBX_PILOT_FOLLOW_EVERY-$follow_every_s}" left
+  shift
+  roll_args "$@"
+  base="$(field U7 begin t)"
+  [[ "$base" =~ ^[0-9]+$ ]] || refuse "U7 has not begun, so there is no restart to follow"
+  now="$(date +%s)"
+  due=$((base + minutes * 60))
+  if [ "${3:-}" = --wait ]; then
+    [ $((due - now)) -le $((minutes * 60)) ] || refuse "the clock stands $((due - now - minutes * 60)) s before U7 began, so the $minutes minute follow-up is further away than its offset"
+    while [ "$now" -lt "$due" ]; do
+      left=$((due - now))
+      echo "waiting $left s for the $minutes minute follow-up"
+      sleep "$((left < every ? left : every))"
+      now="$(date +%s)"
+    done
+  fi
+  if [ "$now" -lt "$due" ]; then
+    echo "not due: $minutes minutes after the restart is $((due - now)) s away; run the same command again then"
+    return 75
+  fi
+  out="$(host_script snapshots)"
+  printf '%s\n' "$out" > "$rolldir/snapshots-$minutes.txt"
+  [[ "$out" == *"restarts=0"* ]] || refuse "the exchange restarted after W8"
+  ! sed -n '/^SNAPSHOT_LOG_LINES:/,$p' <<<"$out" | grep -i 'snapshot failed' >/dev/null || refuse "the exchange logged a failed records snapshot"
+  if [ "$minutes" = 70 ]; then
+    epoch="$(sed -nE 's/^NEWEST_SNAPSHOT seq [0-9]+ time .* epoch ([0-9]+)$/\1/p' <<<"$out")"
+    before_epoch="$(sed -nE 's/^LEASE ([0-9]+)\|.*/\1/p' "$rolldir/before/settings.txt")"
+    [[ "$epoch" =~ ^[0-9]+$ && "$before_epoch" =~ ^[0-9]+$ ]] && [ "$epoch" -gt "$before_epoch" ] || refuse "the newest snapshot is from epoch ${epoch:-none}, not from the new process (after epoch $before_epoch)"
+  fi
+  pass "$minutes minutes after the restart: no restart, no failed snapshot"
+}
+f1() { follow 15 "$@"; }
+f2() { follow 40 "$@"; }
+f3() { follow 70 "$@"; }
+u12() {
+  local record_file="$config/rollout-$id.txt" branch url wt now lost new
+  roll_args "$@"
+  now="$(host_script sessions)"
+  printf '%s\n' "$now" > "$rolldir/sessions-close.txt"
+  python3 -I "$here/rollout/identities.py" "$rolldir/after/sessions.txt" "$rolldir/sessions-close.txt" > "$rolldir/identities-close.txt" || refuse "the after-record or the host gave no Kratos identity list that matches its count"
+  read -r lost new < "$rolldir/identities-close.txt"
+  if [ "$lost" != 0 ]; then
+    echo "FAIL $step: $lost identities of U7's after-record are gone; no record file, no pull request" >&2
+    return 24
+  fi
+  {
+    echo "Rollout $id: the pilot moved from $from to $commit. Roll-forward only; nothing was rolled back or wiped."
+    echo "CI evidence: $(grep -F '"step":"W8","event":"begin"' "$record" | tail -1 | sed -nE 's/.*"evidence":"([a-z]+)".*/\1/p')"
+    echo "-- backup"; grep -h '^BACKUP_' "$rolldir/backup.txt"
+    echo "-- images W1 pushed and the host now runs"; cat "$rolldir/w1-images.env"
+    echo "-- before and after"
+    grep -hE '^(J_HEAD|J_GEN|WALK|KRATOS_IDENTITIES|KEYSTORE_ACCOUNTS|OPEN_GTC_ORDERS|KRATOS_SESSIONS)' "$rolldir/before/record.txt" | sed 's/^/before: /'
+    grep -hE '^(J_HEAD|J_GEN|WALK|KRATOS_IDENTITIES|KEYSTORE_ACCOUNTS|OPEN_GTC_ORDERS|KRATOS_SESSIONS)' "$rolldir/after/record.txt" | sed 's/^/after: /'
+    echo "Kratos identities at close: none of U7's after-record lost, $new new"
+    grep -h 'FACT serve_seconds' "$rolldir/after/facts.txt" || true
+    echo "-- outage across W8, GET /v1/live from the operator box"; grep -h '^OUTAGE ' "$rolldir/w8-outage.txt" || echo "OUTAGE not measured"
+    grep -h 'PLAY RECAP' -A1 "$rolldir/w8.log" || true
+    echo "-- comparison (U7)"; cat "$rolldir/compare.txt"
+    echo "-- routes"; cat "$rolldir/routes.txt"
+    echo "-- smoke"; grep -E '^\[.*\] (PASS|FAIL|RESULT)' "$rolldir/smoke.txt" | sed -E 's/^\[[^]]*\] //' || true
+    echo "-- feedback: the smoke's rows stay unread; the owner reads and marks them (docs/pilot-runbook.md)"
+    echo "-- follow-ups"; for n in 15 40 70; do echo "$n min: $(grep -c 'restarts=0' "$rolldir/snapshots-$n.txt" || true) restarts-zero line"; done
+    echo "-- unproven: whether a tester noticed the outage; the catch-up path for more than 50 rows; real tester feedback"
+  } > "$record_file"
+  chmod 600 "$record_file"
+  if [ "$(git -C "$root" show origin/main:deploy/aws/pilot-release 2>/dev/null)" = "$commit" ]; then
+    pass "the record is in $record_file and main already names $commit in deploy/aws/pilot-release; identities: none lost since U7, $new new"
+    return
+  fi
+  branch="pilot-release-$id"
+  url="$(cd "$root" && gh pr list --head "$branch" --state open --json url --jq '.[0].url // ""')"
+  if [ -z "$url" ]; then
+    if git -C "$root" ls-remote --exit-code --heads origin "$branch" >/dev/null; then
+      git -C "$root" fetch -q origin "$branch"
+      [ "$(git -C "$root" show FETCH_HEAD:deploy/aws/pilot-release)" = "$commit" ] || refuse "origin's $branch does not name $commit in deploy/aws/pilot-release; the owner decides"
+    else
+      wt="$rolldir/release-worktree"
+      if [ -e "$wt" ]; then git -C "$root" worktree remove --force "$wt"; fi
+      git -C "$root" worktree prune
+      if git -C "$root" show-ref --verify --quiet "refs/heads/$branch"; then git -C "$root" branch -D -q "$branch"; fi
+      git -C "$root" worktree add -q -b "$branch" "$wt" origin/main
+      printf '%s\n' "$commit" > "$wt/deploy/aws/pilot-release"
+      git -C "$wt" add deploy/aws/pilot-release
+      git -C "$wt" commit -q -m "pilot-release: the pilot runs $commit (rollout $id)"
+      git -C "$wt" push -q origin "$branch"
+      git -C "$root" worktree remove --force "$wt"
+      git -C "$root" branch -D -q "$branch"
+    fi
+    printf 'What: records that the pilot now runs %s, so the next upgrade rehearsal starts from it.\nVerify: the nightly upgrade-rehearsal job rehearses from it; not visible on the pilot, which is already on it (rollout %s).\nExpect: one file changes, deploy/aws/pilot-release; class B, docs class for CI.\n' "$commit" "$id" > "$rolldir/release-pr-body.txt"
+    url="$(cd "$root" && gh pr create --draft --base main --head "$branch" --title "pilot-release: the pilot runs ${commit:0:8}" --body-file "$rolldir/release-pr-body.txt")"
+  fi
+  echo "pilot-release PR #${url##*/}: $url (draft; merge it yourself)"
+  pass "the record is in $record_file and the pilot-release PR is open as a draft; identities: none lost since U7, $new new"
+}
+done_ok() { grep -qE "\"step\":\"$1\",\"event\":\"end\",.*\"exit\":0\}" "$record"; }
+w1_with_retry() {
+  local out sig rc=0
+  out="$(mktemp)"
+  bash "$0" "$id" W1 "$commit" 2>&1 | tee "$out" || rc="${PIPESTATUS[0]}"
+  if [ "$rc" != 0 ] && grep -qE 'context deadline exceeded|lease does not exist' "$out"; then
+    sig="$(grep -oE 'context deadline exceeded|lease does not exist' "$out" | head -1)"
+    rm -f "$out"
+    echo "W1 failed with a known BuildKit transient; retrying once after checking the box"
+    wait_io_calm
+    (idle_box) || { note W1 retry_refused ",\"signature\":\"$sig\""; return 1; }
+    note W1 retry ",\"signature\":\"$sig\""
+    rc=0
+    bash "$0" "$id" W1 "$commit" || rc=$?
+  fi
+  rm -f "$out"
+  return "$rc"
+}
+all_stopped() {
+  local rc=$?
+  if [ "$rc" != 0 ] && began U6 && ! done_ok W8; then stop_watcher; fi
+}
+all() {
+  local s rc wait_flag=""
+  roll_args "$@"
+  [ "${3:-}" != --wait ] || wait_flag=--wait
+  trap all_stopped EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  for s in U1 U2 U3 C1 W1 U4 U5 U6 C2 W8 U7 U8 U9 U10 F1 F2 F3 U12; do
+    case "$s" in
+      C1) if done_ok W1; then echo "SKIP $s: W1 has ended"; continue; fi ;;
+      U5 | U6 | C2) if done_ok W8; then echo "SKIP $s: W8 has ended"; continue; fi ;;
+      *) if done_ok "$s"; then echo "SKIP $s: finished"; continue; fi ;;
+    esac
+    rc=0
+    case "$s" in
+      W1) w1_with_retry || rc=$? ;;
+      F1 | F2 | F3) bash "$0" "$id" "$s" "$commit" "$input" ${wait_flag:+"$wait_flag"} || rc=$? ;;
+      *) bash "$0" "$id" "$s" "$commit" "$input" || rc=$? ;;
+    esac
+    if [ "$rc" != 0 ]; then
+      echo "STOP $s: exit $rc; the journal $record shows where; run the same command again to resume" >&2
+      exit "$rc"
+    fi
+  done
+  echo "PASS all: rollout $id is done"
+}
+
+probe_host() {
+  local name out rc failed=0 head="" verdict args tz signup=""
+  for name in facts disk feedback-count settings snapshots sessions pgstate record chain backup; do
+    case "$name" in
+      facts) args=("$id") ;;
+      backup) args=("$id" check) ;;
+      chain)
+        if [ -z "$head" ]; then
+          echo "PROBE chain FAIL: not run, because pgstate.sh gave no J_HEAD and chain.sh checks only a window below the head"
+          failed=1
+          continue
+        fi
+        args=("$(( head > 1000 ? head - 1000 : 1 ))")
+        ;;
+      *) args=() ;;
+    esac
+    rc=0
+    out="$(on_host sudo -n bash -s -- "${args[@]}" < "$here/rollout/host/$name.sh" 2>&1)" || rc=$?
+    if [ "$name" = pgstate ]; then head="$(sed -nE 's/^J_HEAD ([0-9]+)$/\1/p' <<<"$out")"; fi
+    if [ "$name" = facts ]; then signup="$(sed -nE 's/^FACT open_registration (.*)$/\1/p' <<<"$out")"; fi
+    echo "== $name.sh ${args[*]} (exit $rc)"
+    printf '%s\n' "$out"
+    if [ "$rc" != 0 ]; then
+      verdict="exited $rc"
+    else
+      verdict="$(python3 -I "$here/rollout/required.py" "$name" <<<"$out")" || true
+    fi
+    if [ "$verdict" = ok ]; then echo "PROBE $name PASS"; else echo "PROBE $name FAIL: $verdict"; failed=1; fi
+  done
+  case "$signup" in true) echo "PROBE sign-up open" ;; false | unset) echo "PROBE sign-up closed" ;; *) echo "PROBE sign-up FAIL: FACT open_registration is '$signup'"; failed=1 ;; esac
+  tz="$(TZ=Australia/Sydney date +%z)"
+  case "$tz" in +1000 | +1100) echo "PROBE operator-tz PASS: TZ=Australia/Sydney gives $tz" ;; *) echo "PROBE operator-tz FAIL: TZ=Australia/Sydney gives $tz"; failed=1 ;; esac
+  [ "$failed" = 0 ] || { echo "FAIL probe: a host script did not run or returned a required fact empty" >&2; exit 1; }
+  echo "PASS probe: every read-only host script ran and returned every required fact; nothing was changed and no journal step written"
+}
+
 case "$step" in
-  W1) run w1 "$@" ;;
+  W1) pin "${1:?W1 needs the commit}" ""; run w1 "$@" ;;
   W2) run w2 ;;
   W3) run w3 ;;
   W4) run w4 ;;
   W5) run w5 ;;
   W6) run w6 ;;
   W7) run w7 ;;
-  W8) run w8 "$@" ;;
+  W8) if [ "$#" -ge 2 ]; then extra_args none "$@"; pin_roll "$@"; else pin "${1:?W8 needs the commit}" ""; fi; run w8 "$@" ;;
   W9) echo "W9 runs inside W8: Caddy asks for the certificate when the play starts it" >&2; exit 1 ;;
   rollback) rollback ;;
+  probe) probe_host ;;
+  all) extra_args wait "$@"; pin_roll "$@"; all "$@" ;;
+  U1) extra_args none "$@"; pin_roll "$@"; run u1 "$@" ;;
+  U2) extra_args none "$@"; pin_roll "$@"; run u2 "$@" ;;
+  U3) extra_args none "$@"; pin_roll "$@"; run u3 "$@" ;;
+  C1) extra_args none "$@"; pin_roll "$@"; run c1 "$@" ;;
+  C2) extra_args none "$@"; pin_roll "$@"; run c2 "$@" ;;
+  U4) extra_args none "$@"; pin_roll "$@"; run u4 "$@" ;;
+  U5) extra_args none "$@"; pin_roll "$@"; run u5 "$@" ;;
+  U6) extra_args none "$@"; pin_roll "$@"; run u6 "$@" ;;
+  U7) extra_args none "$@"; pin_roll "$@"; run u7 "$@" ;;
+  U8) extra_args none "$@"; pin_roll "$@"; run u8 "$@" ;;
+  U9) extra_args none "$@"; pin_roll "$@"; run u9 "$@" ;;
+  U10) extra_args none "$@"; pin_roll "$@"; run u10 "$@" ;;
+  F1) extra_args wait "$@"; pin_roll "$@"; run f1 "$@" ;;
+  F2) extra_args wait "$@"; pin_roll "$@"; run f2 "$@" ;;
+  F3) extra_args wait "$@"; pin_roll "$@"; run f3 "$@" ;;
+  U12) extra_args none "$@"; pin_roll "$@"; run u12 "$@" ;;
   *) echo "$usage" >&2; exit 1 ;;
 esac

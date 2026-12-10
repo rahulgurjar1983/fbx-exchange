@@ -24,7 +24,7 @@ Also: send each order with your own `client_id`; if an answer is lost, send the 
 
 ### Feedback
 
-Use Send feedback in the page's Account view, or `POST /v1/feedback`, to say what worked, what did not, and any request or answer that surprised you.
+Use Send feedback in the page's Account view, or `POST /v1/feedback`, to say what worked, what did not, and any request or answer that surprised you. Feedback is deleted 90 days after you send it. Your account email is kept with your account.
 
 ### Not available
 

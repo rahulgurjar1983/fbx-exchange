@@ -9,7 +9,7 @@ aws="$root/deploy/aws"
 module="$aws/terraform/pilot"
 offline=(env -u TF_DATA_DIR -u AWS_PROFILE -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY -u AWS_SESSION_TOKEN -u AWS_REGION -u AWS_DEFAULT_REGION
   AWS_CONFIG_FILE=/dev/null AWS_SHARED_CREDENTIALS_FILE=/dev/null AWS_EC2_METADATA_DISABLED=true TF_IN_AUTOMATION=1)
-
+part_infra() {
 terraform fmt -check -recursive "$aws"
 echo "PASS: terraform fmt -check -recursive deploy/aws"
 
@@ -82,13 +82,6 @@ for playbook in pilot-site.yml pilot.yml verifier.yml; do
 done
 echo "PASS: ansible-playbook --syntax-check pilot-site.yml pilot.yml verifier.yml"
 
-python3 -I "$root/check/pilot_compose.py"
-python3 -I "$root/check/pilot_front.py"
-python3 -I "$root/check/pilot_play.py"
-python3 -I "$root/check/pilot_smoke_selftest.py"
-python3 -I "$root/check/pilot_secret_paths_selftest.py"
-python3 -I "$root/check/pilot_rollout_selftest.py"
-python3 -I "$root/check/pilot_invite_switch.py"
 bash "$root/check/push_images_selftest.sh"
 python3 -I - "$root" <<'PY'
 import pathlib
@@ -151,6 +144,7 @@ case "$*" in
   "ec2 describe-instances "*"PublicIpAddress"*) echo 192.0.2.10 ;;
   "ec2 describe-instances "*"PrivateIpAddress"*) echo "${FAKE_PRIVATE_IP:-172.31.33.120}" ;;
   "ecr get-login-password "*) echo token ;;
+  "ecr describe-images "*"--repository-name ${FAKE_NO_IMAGE:-none} "*"--query"*) echo None ;;
   "ecr describe-images "*"--query"*) echo sha256:0000000000000000000000000000000000000000000000000000000000000000 ;;
   "ecr describe-images "*) echo "An error occurred (ImageNotFoundException) when calling the DescribeImages operation" >&2; exit 254 ;;
 esac
@@ -272,7 +266,7 @@ play="$(grep '^ansible-playbook ' "$fake/log")"
 for want in "\"registry\":\"$registry\"" "\"fbx-exchange\":\"$registry/fbx-exchange@sha256:" "\"fbx-postgres\":\"$registry/fbx-postgres@sha256:" '"database_backup_bucket":"fbx-pilot-database-backup-688090942172-us-west-2-an"' "\"aws_account_id\":\"688090942172\"" '"primary_bucket":"fbx-pilot-records-primary-688090942172-us-east-1-an"'; do
   grep -qF "$want" <<<"$play" || { cat "$fake/log"; echo "FAIL: pilot-play.sh did not pass $want" >&2; exit 1; }
 done
-for want in '"phase":"certification"' '"test_bucket":"fbx-pilot-test-records-688090942172-us-east-1-an"' "\"invites_file\":\"$fake/config/pilot-invites\"" "\"smtp_file\":\"$fake/config/pilot-ses-smtp.yml\""; do
+for want in '"phase":"certification"' '"test_bucket":"fbx-pilot-test-records-688090942172-us-east-1-an"' "\"invites_file\":\"$fake/config/pilot-invites\"" "\"smtp_file\":\"$fake/config/pilot-ses-smtp.yml\"" "\"terms_file\":\"$fake/config/pilot-launch-terms.json\""; do
   grep -qF "$want" <<<"$play" || { cat "$fake/log"; echo "FAIL: pilot-play.sh did not pass $want" >&2; exit 1; }
 done
 for allowed in invites_enforced=false totp_enabled=false seal_interval_ms=600000 session_lifespan=2m stack_running=false; do
@@ -289,7 +283,93 @@ for refused in phase=production smtp_file=/tmp/x invites_enforced stack_running=
   if grep -q '^ansible-playbook ' "$fake/log"; then echo "FAIL: pilot-play.sh ran the play with $refused" >&2; exit 1; fi
 done
 echo "PASS: pilot-play.sh passes only the four break variables, invites_enforced, totp_enabled, seal_interval_ms and session_lifespan, and stack_running=false for a recovery (runbook R3), and refuses any other before the play"
-echo "PASS: pilot-play.sh pins each image by digest from the pilot account's registry in us-east-1, which it reads from terraform output, with the phase, the test bucket and the build machine's invite and SMTP files"
+echo "PASS: pilot-play.sh pins each image by digest from the pilot account's registry in us-east-1, which it reads from terraform output, with the phase, the test bucket and the build machine's invite, SMTP and launch-terms files"
+for missing in fbx-exchange fbx-front; do
+  : > "$fake/log"
+  if as 688090942172 env FAKE_NO_IMAGE="$missing" FBX_PILOT_DOMAIN=pilot.example.invalid FBX_PILOT_PHASE=certification bash "$copy/pilot-play.sh" "$commit" > "$fake/out" 2>&1; then
+    cat "$fake/out"; echo "FAIL: pilot-play.sh ran with no $missing image for $commit in ECR (describe-images gave None)" >&2; exit 1
+  fi
+  grep -qF "$missing" "$fake/out" || { cat "$fake/out"; echo "FAIL: pilot-play.sh did not name $missing when it has no image" >&2; exit 1; }
+  if grep -q '^ansible-playbook ' "$fake/log"; then echo "FAIL: pilot-play.sh ran the play with $missing@None" >&2; exit 1; fi
+done
+echo "PASS: pilot-play.sh refuses, naming the repository, when ECR gives no digest for an image of the commit"
+
+terms="$(mktemp -d)"
+trap 'rm -rf "$plain" "$each" "$fake" "$terms"' EXIT
+mkdir -m 0700 "$terms/config"
+for n in 1 2; do
+  openssl genpkey -algorithm ed25519 -out "$terms/operator-$n.key" 2>/dev/null
+  openssl pkey -in "$terms/operator-$n.key" -pubout -outform DER | tail -c 32 | od -An -v -tx1 | tr -d ' \n' > "$terms/operator-$n.hex"
+done
+key1="$(cat "$terms/operator-1.hex")"
+key2="$(cat "$terms/operator-2.hex")"
+[[ "$key1" =~ ^[0-9a-f]{64}$ ]] && [[ "$key2" =~ ^[0-9a-f]{64}$ ]] && [ "$key1" != "$key2" ] || { echo "FAIL L.1: OpenSSL did not give two 64-hex Ed25519 public keys" >&2; exit 1; }
+written="$terms/config/pilot-launch-terms.json"
+writes() { env FBX_PILOT_CONFIG="$terms/config" bash "$aws/launch-terms.sh" "$@"; }
+judge_terms() {
+  python3 -I - "$written" "$key1" "$key2" <<'PY'
+import json, sys
+path, a, b = sys.argv[1:4]
+want = {"faucet_assets": ["USDT"], "limits": {
+    "BTC": {"ceiling": "2100000000000000", "day": "50000", "exchange_day": "50000", "net": "50000"},
+    "ETH": {"ceiling": "1000000000000000000000000000", "day": None, "exchange_day": None, "net": None},
+    "TRX": {"ceiling": "1000000000000000000", "day": None, "exchange_day": None, "net": None},
+    "USDT": {"ceiling": "1000000000000000000", "day": "50000000", "exchange_day": "50000000", "net": "50000000"}},
+    "markets": {"BTC-USDT": {"max_lots": 10000, "max_open": 200, "max_price": 10000000000, "max_value": "1000000000000", "min_price": 1}},
+    "operators": sorted([a, b]),
+    "rails": [{"minimum": "10000", "rail": "BTC/bitcoin-testnet4", "token": None}]}
+text = open(path).read()
+got = json.loads(text)
+if got != want or got["operators"] != sorted(got["operators"]) or not text.endswith("\n"):
+    sys.exit(f"{path} holds {text!r}, not plan 1z section 5's file with the keys rising and the faucet paying USDT alone (plan 1zb section 16.2, gap 5)")
+PY
+}
+for order in "$key1 $key2" "$key2 $key1"; do
+  rm -f "$written"
+  read -r -a keys <<<"$order"
+  writes "${keys[@]}" > "$terms/out" 2>&1 || { cat "$terms/out"; echo "FAIL L.1 launch_terms_sh_writes_plan_1z_section_5s_file: launch-terms.sh refused two good keys" >&2; exit 1; }
+  judge_terms || { echo "FAIL L.1 launch_terms_sh_writes_plan_1z_section_5s_file: keys given as $order" >&2; exit 1; }
+  [ "$(stat -c %a "$written")" = 600 ] || { echo "FAIL L.1 launch_terms_sh_writes_plan_1z_section_5s_file: $written is $(stat -c %a "$written"), not 0600" >&2; exit 1; }
+done
+writes "$key2" "$key1" > "$terms/out" 2>&1 || { cat "$terms/out"; echo "FAIL L.1 launch_terms_sh_writes_plan_1z_section_5s_file: a rerun with the same keys was refused" >&2; exit 1; }
+for loose in 644 640 660; do
+  chmod "$loose" "$written"
+  if writes "$key1" "$key2" > "$terms/out" 2>&1; then echo "FAIL L.1 launch_terms_sh_writes_plan_1z_section_5s_file: a rerun kept an identical file that is mode $loose" >&2; exit 1; fi
+  grep -q "not owner-only (0600)" "$terms/out" || { cat "$terms/out"; echo "FAIL L.1 launch_terms_sh_writes_plan_1z_section_5s_file: the refusal of a mode $loose file does not say it is not owner-only (0600)" >&2; exit 1; }
+  [ "$(stat -c %a "$written")" = "$loose" ] || { echo "FAIL L.1 launch_terms_sh_writes_plan_1z_section_5s_file: the refused rerun changed the mode of $written" >&2; exit 1; }
+done
+chmod 600 "$written"
+before="$(sha256sum "$written")"
+other="$(printf 'e%.0s' {1..64})"
+for refused in "$key1 $key1" "$key1" "$key1 $key2 $other" "${key1:1} $key2" "${key1^^} $key2" "${key1:1}g $key2" "$key1 $other"; do
+  read -r -a keys <<<"$refused"
+  if writes "${keys[@]}" > "$terms/out" 2>&1; then echo "FAIL L.1 launch_terms_sh_writes_plan_1z_section_5s_file: launch-terms.sh accepted '$refused'" >&2; exit 1; fi
+  [ "$(sha256sum "$written")" = "$before" ] || { echo "FAIL L.1 launch_terms_sh_writes_plan_1z_section_5s_file: the refused '$refused' changed $written" >&2; exit 1; }
+done
+rm -f "$written"
+for refused in "$key1 $key1" "${key1^^} $key2"; do
+  read -r -a keys <<<"$refused"
+  if writes "${keys[@]}" > "$terms/out" 2>&1; then echo "FAIL L.1 launch_terms_sh_writes_plan_1z_section_5s_file: launch-terms.sh accepted '$refused'" >&2; exit 1; fi
+  [ ! -e "$written" ] || { echo "FAIL L.1 launch_terms_sh_writes_plan_1z_section_5s_file: the refused '$refused' wrote $written" >&2; exit 1; }
+done
+mkdir "$terms/race"
+cat > "$terms/race/mv" <<'MV'
+#!/bin/sh
+for last; do :; done
+printf '{"another":"run"}\n' > "$last"
+chmod 600 "$last"
+/usr/bin/mv "$@" 2>/dev/null
+exit 0
+MV
+chmod 755 "$terms/race/mv"
+rm -f "$written"
+if env PATH="$terms/race:$PATH" FBX_PILOT_CONFIG="$terms/config" bash "$aws/launch-terms.sh" "$key1" "$key2" > "$terms/out" 2>&1; then
+  cat "$terms/out"; echo "FAIL L.1 launch_terms_sh_writes_plan_1z_section_5s_file: another run made $written between the check and the move, and launch-terms.sh reported success" >&2; exit 1
+fi
+grep -qF "another" "$written" || { echo "FAIL L.1 launch_terms_sh_writes_plan_1z_section_5s_file: the raced run replaced the other run's $written" >&2; exit 1; }
+if find "$terms/config" -name '.pilot-launch-terms.*' | grep -q .; then echo "FAIL L.1 launch_terms_sh_writes_plan_1z_section_5s_file: the raced run left its work file" >&2; exit 1; fi
+rm -f "$written"
+echo "PASS L.1 launch_terms_sh_writes_plan_1z_section_5s_file: two OpenSSL Ed25519 public keys in either order give plan 1z section 5's file with the keys rising and faucet_assets [\"USDT\"] (plan 1zb 16.2 gap 5), mode 0600, and a rerun with the same keys keeps it only while the file is 0600 (a looser mode is refused); equal keys, one or three keys, a key not 64 lowercase hex, other keys over an existing file are refused and write nothing, and a run whose file another run made between its check and its move is refused and leaves that file (the real binary's launch with it: L.1b in check/pilot_launch_terms_start.py)"
 
 playing() { as 688090942172 env "$@" FBX_PILOT_DOMAIN=pilot.example.invalid FBX_PILOT_PHASE=certification bash "$copy/pilot-play.sh" "$commit" "${play_args[@]}"; }
 for variable in ANSIBLE_RUN_TAGS=timesync ANSIBLE_SKIP_TAGS=always ANSIBLE_CONFIG=/tmp/other.cfg ANSIBLE_INVENTORY=/tmp/other ANSIBLE_STRATEGY=debug; do
@@ -314,6 +394,7 @@ for want in "host_key_checking = True" "pipelining = True"; do
   grep -qxF "$want" "$copy/ansible/ansible.cfg" || { echo "FAIL: deploy/aws/ansible/ansible.cfg lacks $want" >&2; exit 1; }
 done
 grep -q "^ansible-ssh-args -o UserKnownHostsFile=$fake/config/pilot-known_hosts -o StrictHostKeyChecking=yes " "$fake/log" || { cat "$fake/log"; echo "FAIL: pilot-play.sh did not pass its known hosts file and strict host key checking" >&2; exit 1; }
+grep -q "^ansible-ssh-args .* -o IdentitiesOnly=yes\( \|$\)" "$fake/log" || { cat "$fake/log"; echo "FAIL: pilot-play.sh did not pass -o IdentitiesOnly=yes to ssh" >&2; exit 1; }
 if grep -q '^ansible-playbook .*custody_listeners' "$fake/log"; then cat "$fake/log"; echo "FAIL: pilot-play.sh passed custody_listeners with no leaf keys" >&2; exit 1; fi
 echo "PASS: pilot-play.sh refuses a caller environment holding any ANSIBLE_* variable (exit 2) before any call, and runs Ansible with a fixed environment and ANSIBLE_CONFIG pinned to deploy/aws/ansible/ansible.cfg, which holds host key checking and pipelining"
 
@@ -427,8 +508,21 @@ if as 361248982964 bash "$copy/pilot-iam-check.sh" > "$fake/out" 2>&1; then echo
 echo "PASS: pilot-iam-check.sh passes only when both cross writes are explicitly denied with each bucket's policy, the certification role pulls the five repositories alone, each writer role may put and lock its own bucket's records with the keys the writer sends, and names what failed"
 
 python3 -I "$root/check/iam_param_reads.py" "$module"
+python3 -I "$root/check/pilot_rollout_selftest.py"
 
-shellcheck "$aws/pilot-tf.sh" "$aws/pilot-play.sh" "$aws/push-images.sh" "$aws/pilot-iam-check.sh" "$aws/ses-smtp-key.sh" "$aws/pilot-rollout.sh" "$aws/pilot-host-state.sh" "$root/check/pilot_deploy.sh" "$root/check/push_images_selftest.sh"
+}
+
+part_host() {
+python3 -I "$root/check/pilot_compose.py"
+python3 -I "$root/check/pilot_front.py"
+python3 -I "$root/check/pilot_play.py"
+python3 -I "$root/check/pilot_smoke_selftest.py"
+python3 -I "$root/check/pilot_secret_paths_selftest.py"
+python3 -I "$root/check/pilot_invite_switch.py"
+
+shellcheck "$aws/pilot-tf.sh" "$aws/pilot-play.sh" "$aws/launch-terms.sh" "$aws/push-images.sh" "$aws/pilot-iam-check.sh" "$aws/ses-smtp-key.sh" "$aws/pilot-rollout.sh" "$aws/pilot-host-state.sh" "$root/check/pilot_deploy.sh" "$root/check/push_images_selftest.sh"
+shellcheck -s bash -e SC2012 "$aws"/rollout/host/*.sh
+for f in "$aws"/rollout/*.py "$root"/check/pilot_signup_closed.py "$root"/check/pilot_signup_open.py "$root"/check/pilot_rollout_smoke.py; do python3 -I -c 'import ast, sys; ast.parse(open(sys.argv[1]).read())' "$f"; done
 shellcheck -e SC2034 "$aws/pilot-kratos-admin.sh"
 python3 -I "$root/check/pilot_feedback_selftest.py"
 shellcheck -e SC1091,SC2154 "$aws/pilot-smoke-invite.sh" "$aws/pilot-smoke-cleanup.sh" "$aws/pilot-reset-identity.sh" "$aws/pilot-feedback.sh"
@@ -437,7 +531,7 @@ echo "PASS: the rehearsal's stop lines stop on a planted failure at every step, 
 bash "$root/check/recovery/restore_database_selftest.sh"
 shellcheck "$aws/database-backup-metrics.sh" "$root/deploy/database-backup.sh" "$root/deploy/recovery/seal-secrets.sh" "$root/deploy/recovery/unseal-secrets.sh" "$root/deploy/recovery/restore-database.sh" "$root/deploy/recovery/prove-accounts.sh" "$root/check/recovery/rehearse.sh" "$root/check/recovery/restore_database_selftest.sh"
 echo "PASS: shellcheck database-backup.sh and the recovery scripts seal-secrets.sh, unseal-secrets.sh, restore-database.sh, prove-accounts.sh, rehearse.sh and restore_database_selftest.sh"
-echo "PASS: shellcheck pilot-tf.sh pilot-play.sh push-images.sh pilot-iam-check.sh ses-smtp-key.sh pilot-rollout.sh pilot-host-state.sh pilot_deploy.sh push_images_selftest.sh, and the host's pilot-kratos-admin.sh, pilot-smoke-invite.sh, pilot-smoke-cleanup.sh, pilot-reset-identity.sh and pilot-feedback.sh"
+echo "PASS: shellcheck pilot-tf.sh pilot-play.sh launch-terms.sh push-images.sh pilot-iam-check.sh ses-smtp-key.sh pilot-rollout.sh pilot-host-state.sh pilot_deploy.sh push_images_selftest.sh, the rollout command's host scripts and Python files parse, and the host's pilot-kratos-admin.sh, pilot-smoke-invite.sh, pilot-smoke-cleanup.sh and pilot-reset-identity.sh"
 
 python3 -I - "$root" <<'PY'
 import re, sys
@@ -493,3 +587,11 @@ if problems:
     sys.exit(1)
 print(f"PASS: every host path the recovery runbook names ({len(named)}) is installed by the play, with the backup overlay in the unit, the backup and sealing timers, the postgres image and backup bucket in host.env, and R3's stack_running=false")
 PY
+}
+
+case "${1:-all}" in
+  infra) part_infra ;;
+  host) part_host ;;
+  all) part_infra; part_host ;;
+  *) echo "usage: check/pilot_deploy.sh [infra|host|all]" >&2; exit 2 ;;
+esac

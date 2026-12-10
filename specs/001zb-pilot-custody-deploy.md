@@ -1010,7 +1010,11 @@ before (`crates/fbx-api/src/launch_terms.rs:143-145`, `Start::AsBefore`). So:
   1x's play, which now writes the terms file. This happens before any tester is invited.
 - **Where the content comes from.** The builder's `deploy/aws/launch-terms.sh <key 1> <key 2>`
   writes plan 1z section 5's file to `~/.config/fbx/pilot-launch-terms.json` (0600) with the two
-  operator public keys, rising (fact 47). It takes the keys as 64 hex. Nothing else varies.
+  operator public keys, rising (fact 47), and `faucet_assets` `["USDT"]` (gap 5). It takes the
+  keys as 64 hex. Nothing else varies. The owner makes the keys with `ssh-keygen -t ed25519` on
+  his two devices and `fbx-operator key <file>.pub` prints each as 64 hex
+  (`docs/pilot-runbook.md`, "Operator keys and signed records", plan 1zq); tests use keys
+  OpenSSL generates, the same raw 32 bytes (fact 47).
 - **No cycle.** The file holds no wallet value (fact 34), so it needs nothing from W7. The order
   is: terms, relaunch, W5 again, W6, W7. W7 still follows W6, which writes the inventory with the
   new launch hash.
@@ -1052,8 +1056,9 @@ before (`crates/fbx-api/src/launch_terms.rs:143-145`, `Start::AsBefore`). So:
 - **Decision.** `rollout.sh`'s `leaf` and `ca_to` take the mode and owner per host: the exchange
   gets 0400 owned by the owner of `/opt/fbx/state/secrets` (as `internal.key` already is). The
   custody side stays as section 5's table says.
-- **The W5 gate.** It reads all five exchange files and all three custody files and fails on any
-  mode or owner other than the table's. Today it reads only the two keys (fact 39).
+- **The W5 gate.** It reads seven files, the exchange's four (`internal.key`, `internal.pem`,
+  `custody-ca.pem`, `operator-ca.pem`) and the custody side's three (`client.key`, `client.pem`,
+  `server-ca.pem`), and fails on any mode or owner other than the table's. Today it reads only the two keys (fact 39).
 - **Live fix.** The wipe removes today's files (fact 40), so W5 runs again after the relaunch.
   It makes a new server key, since a key is reused only when this rollout journaled its SHA-256
   and the file is there. The custody leaf and both CAs do not change. W5 takes no commit, and a
@@ -1230,7 +1235,7 @@ build 5's slices.
 | O | owner: two operator public keys (question 9); then `launch-terms.sh` writes the terms file | the file decodes: `python3 -I check/pilot_launch_terms.py --file ~/.config/fbx/pilot-launch-terms.json` | 0 |
 | 1x W1 | `pilot-rollout.sh p1-20261126 W1 C` | four digests | about 0.03 (one more image set) |
 | 1x W10 (new) | relaunch: refuse unless every Kratos identity is a smoke one (or the owner's `testers_told=yes`); journal the old journal's seq 1 and last seq (read only); `pilot-wipe.sh`; `pilot-play.sh C` (terms in, lifespan `24h`) | `/v1/markets` 200, and again after `RECORDS_OUTAGE`, as W8 asks; `/v1/rails` equals the pins (5.14's judge); `check/pilot_launch_terms.py --host` reads seq 1 and finds a format-2 launch equal to the file; Kratos `session.lifespan` `24h` | 0 |
-| W5 (again) | `rollout.sh c1-20261126 W5` at C | all eight files at section 5's mode and owner | 0 |
+| W5 (again) | `rollout.sh c1-20261126 W5` at C | all seven files at section 5's mode and owner | 0 |
 | W6 | `rollout.sh c1-20261126 W6 C`: the overlay alone | as before, plus `GET journal`'s `rails`, `limits` and `markets` equal the file (plan 1z section 7); `mainnet` false | 0 |
 | W7a (new) | `drill.sh keygen` writes `~/.config/fbx/pilot-cert-age.key` (0600) and `.pub` | both there; `.pub` is the key's recipient; neither existed before | 0 |
 | W7 | as before | as before | 0 |
@@ -1270,7 +1275,7 @@ Each row is a failing check first, then its code.
 | L.4 | `relaunch_refuses_a_host_with_a_tester_identity` (`check/pilot_rollout_selftest.py`: an identity that is not `smoke-*` stops 1x W10 before the wipe unless `testers_told=yes`, which is journaled; the journal's head is journaled first) | no guard |
 | L.6 | `the_terms_rule_runs_before_make_secrets` (`check/pilot_play.py`: on a fresh host with a terms file, the refusal check reads no `master_key` the same play made) | the rule after `make-secrets.sh` |
 | L.5 | `pilot_launch_terms_reads_seq_1_and_compares` (`check/pilot_launch_terms_selftest.py` on recorded lines: a format-2 launch equal to the file passes; a format-1 launch, other keys, other limits each fail) | no judge |
-| T5.1 | `w5_installs_exchange_files_0400_fbx_and_its_gate_reads_all_eight` (`check/pilot_cert_rollout_selftest.py`) | `install -m 0444 -o root` |
+| T5.1 | `w5_installs_exchange_files_0400_fbx_and_its_gate_reads_all_eight` (`check/pilot_cert_rollout_selftest.py`; the gate reads seven files, four exchange and three custody: the name's "eight" is kept so the check id does not change) | `install -m 0444 -o root` |
 | D.1 | `drill_container_has_no_swap_and_no_network`, **on the designated swap runner only** (a CI job with its own runner label, `swap`, on one host with active swap; its first step fails if `/proc/swaps` lists no device, never skips; inside, `memory.swap.max` 0, no interface but `lo`, `ulimit -c` 0; a planted write beyond the memory limit is killed and `memory.swap.current` stays 0). Which DL380 has swap is **OPEN** (`swapon --show` on each, not run here); the owner names it, else one gets a swap file | `--memory-swap` left out |
 | D.1b | `drill_container_works_without_host_swap_and_fails_closed` (ordinary CI, any runner: the drill container still reads `memory.swap.max` 0; `restore`'s judge, run on recorded `/proc/swaps` and cgroup files as the existing guard reads them (`deploy/pilot-cert/testnet4-wallet.sh:190-200`), accepts no swap device, accepts swap with `memory.swap.max` 0, refuses swap with `max`, and refuses an unreadable `/proc/swaps` or cgroup file) | the guard knows only `noswap` |
 | P.2 | `a_play_without_the_leaf_keys_keeps_the_custody_listeners` (`check/pilot_deploy.sh`: `pilot-play.sh` on a host with `custody-listeners.conf` and no keys is refused before Ansible) | the drop-in removed (fact 49) |
@@ -1298,9 +1303,11 @@ requests if a site needs a personal login, question 10, and naming the swap runn
     faucets. The custody launch terms list `faucet_assets` `["USDT"]` (16.2, gap 5). Option (a)
     needs 0.1 tBTC in the house per claim, which public faucets do not give. Slice FA and step
     W10d follow the answer (16.2, gap 5; 16.3).
-9. Which two Ed25519 keys sign this testnet journal (plan 1z question 1)? Default: two fresh
-   OpenSSL keys on your two devices. You send me only the two public keys (64 hex each); they
-   later sign the USDT `gain` and any `limits_change`.
+9. Which two Ed25519 keys sign this testnet journal (plan 1z question 1)? Default: the two
+   `ssh-keygen -t ed25519` keys of `docs/pilot-runbook.md`, "Operator keys and signed records"
+   (plan 1zq), one on each device. You send only the two `.pub` lines; `fbx-operator key`
+   prints each as the 64 hex `launch-terms.sh` takes. They later sign the USDT `gain` and any
+   `limits_change`.
 10. Wipe the pilot host's journal, identities and keys and relaunch with the terms, before any
     tester is invited (question 8)? Default: yes. Nothing of value is lost today.
 12. Run the drill in a container under the `docker` group, which is root on this box in effect?
@@ -1373,3 +1380,222 @@ finding wrong. Each was checked in this worktree; none was wrong.
 Also added from the overseer, not from the review: the 2026-11-29 plan 1j wipe (format 1, no
 rail terms) does not replace this rollout's own wipe and relaunch, and c1's W5 must run again
 after it (start of section 16).
+
+### 16.8 Build 5 deploy slices: Codex review round 1 and rulings
+
+Review file: `~/claude/fbx-next/design-review-2026-11-18/1zb-gaps-codex1.txt` (Codex, PR #247 at
+`e54f5141`; 5 findings). The overseer ruled on each; each ruling was checked against the code.
+
+1. **A forced restart could start the journal without the terms (taken, the second way).** The
+   terms copy notified the restart (`deploy/aws/ansible/pilot-phase.yml:141-149`) before
+   `host.env` set `FBX_TERMS_COMPOSE` (`:216-241`), and `force_handlers` runs the restart after a
+   failure in between. A host upgraded from `main` has a worse gap: its unit and its custody
+   drop-in name no terms at all (`git show 0973c7c6:deploy/aws/fbx-pilot.service`), and the play
+   rewrote them only after the phase tasks. The overseer preferred the unit working the terms out
+   from the file at start. That needs a start script in the base unit and both drop-ins, and the
+   rollout rig, which plants the real unit (`check/pilot_cert_rollout_selftest.py:248-250`),
+   would plant the script too. **The plan takes the overseer's second way instead**, with the
+   same guarantee: in one play, before the terms reach the host and before `make-secrets.sh`,
+   (a) the unit and both drop-ins are written (`pilot-unit.yml`, from the phase tasks), and
+   (b) `host.env` names `compose.pilot-terms.yaml` whenever the build machine holds the terms
+   file. So from the moment the file can exist on the host, every start names it, and a start
+   with `host.env` naming it and no file fails (fact 51). Check **L.7**
+   `a_failed_play_never_starts_the_journal_without_its_terms` (`check/pilot_play.py`, a systemd
+   test host with a recording `docker`): a wiped host with `main`'s unit, a stale custody
+   drop-in and an old `host.env` gets a terms file and a play that fails after the copy; every
+   `compose up` the forced restart makes while the host holds the file names the overlay, and
+   one is made. K.3 adds: the custody drop-in is written or removed before the terms are copied.
+2. **A refused play changed the host (taken).** `pilot.yml` ran `pilot-common.yml` and made
+   Caddy's directories before the terms rule. The phase assert and the terms rule move to a new
+   `pilot-terms.yml`, the play's first import; it holds only `stat` and `assert`. The other
+   refusals stay where Docker is installed. Check **L.8**
+   `a_refused_terms_play_changes_nothing_on_a_fresh_host`: the rule is the first task, its file
+   reads only, and a production play with a terms file on a never-played host leaves `/opt`,
+   `/etc/systemd/system` and the `fbx` user as they were. The test host now runs the tasks of
+   `pilot.yml` itself up to the phase tasks, `pilot-common.yml` replaced by its user and
+   directory tasks, so the order under test is the play's.
+3. **An interrupted first play could not be rerun (taken, adapted).** `master_key` was made
+   (`pilot-phase.yml:134-139`) before the terms were copied, and the rule reads `master_key` as
+   a launched journal. Copying the terms into the secrets folder first does not work:
+   `make-secrets.sh` refuses a folder that is not empty (`deploy/make-secrets.sh:6-11`) and
+   renames its whole folder into place (`:58`). So `make-secrets.sh <dir> [<terms file>]` takes
+   the terms as an optional second argument and puts them in the same rename: `master_key` and
+   `launch-terms.json` appear together or not at all. The play stages the build machine's file
+   in `/opt/fbx/state` for it, then removes the staged copy. Check **L.9**
+   `an_interrupted_first_play_reruns_with_its_terms`: a `make-secrets.sh` that exits 1 just after
+   making the secrets stops the first play; the rerun passes and installs the terms.
+4. **`mv -n` could report success for other terms (taken).** `launch-terms.sh` refuses when its
+   work file is still there after the move: another run made the file in between. L.1 adds the
+   race through an `mv` on `PATH` that makes the destination first.
+5. **Preflight missed base tools (taken).** `rollout.sh` itself calls `bash`, `cat`, `chmod`,
+   `cp`, `dirname`, `mkdir`, `mv`, `paste`, `rm`, `sed`, `tail`, `touch` and `tr` (lines 50,
+   57-58, 125, 155, 240, 260-266, 284, 309, 325, 339-346, 367), and preflight named none. They
+   join its base list. PF.1 adds: preflight with each of them missing fails and names it.
+
+Not changed: the custody overlay play (`pilot-custody-overlay.yml`, W6) keeps its own copy of
+the custody tasks; it writes the same drop-in with `$FBX_TERMS_COMPOSE`.
+
+### 16.9 Build 5 deploy slices: Codex review round 2 and rulings
+
+Review file: `~/claude/fbx-next/design-review-2026-11-18/1zb-gaps-codex2.txt` (Codex, PR #247 at
+`dff7322e`; 3 findings). The overseer ruled on each. Each ruling was checked against the code at
+`934859e9`. None was wrong. One detail of ruling 1 was corrected (the reboot), as noted below.
+The invariant all three serve is: **an exchange never starts on a journal without its declared
+terms**.
+
+1. **The unit systemd has loaded can be `main`'s (taken).**
+   - **The gap.** `pilot-unit.yml:1-6` writes the new unit with no daemon-reload. The first
+     reload is the restart handler (`pilot.yml:139-143`) or the last task (`pilot.yml:116-121`).
+     Until then systemd runs the unit it loaded at boot.
+   - **How it happens.** Take a host upgraded from `main` and wiped with `pilot-wipe.sh`, which
+     stops the unit. A reboot before the play loads `main`'s unit from disk. That unit fails with
+     no secrets: `docker compose config` with an empty secrets folder exits 1 with
+     `env file .../kratos-database.env not found` (Compose 5.8.1, run 2026-12-02). So
+     `Restart=on-failure` (`fbx-pilot.service:15-16`) retries every 30 s with `main`'s
+     `ExecStart`, which never names `$FBX_TERMS_COMPOSE`. Then `make-secrets.sh` makes
+     `master_key` and the terms (`pilot-phase.yml:153-158`), and the next retry starts that
+     journal without the terms overlay.
+   - **The correction.** A reboot reads the unit files from disk, so a reboot after the unit
+     task runs the new unit. A reboot before it runs `main`'s unit only while the host holds no
+     secrets, and that start fails as shown above. The rest of the ruling stands.
+   - **The guard: `ConditionPathExists=!/opt/fbx/terms-pending` in `fbx-pilot.service`.**
+     systemd skips a start whose condition is false. A skip is not a failure, so
+     `Restart=on-failure` does not retry it. Why not a mask:
+     - `systemctl mask` refuses a unit whose file is in `/etc/systemd/system` ("File ... already
+       exists", systemd-devel 2019-03-22; Launchpad bug 1868909).
+     - `/etc` ranks above `/run` in the unit search path (`man 5 systemd.unit`), so a
+       `--runtime` mask in `/run` would not hide the `/etc` file. This was not spiked here.
+     - A runtime mask is also gone after a reboot. The file the condition reads stays.
+     The condition is negative so that a host already holding a journal needs no new file and
+     never stops. The rollout rig plants the real unit and has no such file
+     (`check/pilot_cert_rollout_selftest.py:251`).
+   - **The order in the phase tasks**, only on a host with no `master_key` when the play began:
+     1. Write `/opt/fbx/terms-pending`.
+     2. Stop `fbx-pilot` if its unit file exists. A stop cancels a pending automatic restart.
+     3. Write the unit and the drop-ins.
+     4. `daemon-reload` at once, before `host.env`, the secrets or the terms. This step runs on
+        every host.
+     5. Place the secrets and the terms, and check them (item 2).
+     6. Remove `/opt/fbx/terms-pending`. This step runs on every host.
+   - **What this guarantees.** From step 1 until step 6, no start runs on the new unit, whether
+     it comes from a restart, from `force_handlers` or from a reboot. The old unit can no longer
+     restart itself after step 2. A failed play leaves the file in place, so the stack stays
+     down until a rerun finishes. That is fail-closed.
+   - **Check L.7** `a_play_cut_at_any_task_never_starts_the_journal_without_its_terms`
+     (`check/pilot_play.py`). It is red on `934859e9`.
+     - **The host.** A systemd Debian 13 test host upgraded from `main` and wiped: `main`'s real
+       unit with `Restart=on-failure`, `main`'s custody drop-in and an old `host.env`. A test
+       drop-in sets `RestartSec=1` and `StartLimitIntervalSec=0` so that the restart loop runs
+       within the check. A recording `docker` fails `compose up` while `master_key` is absent,
+       so the loop really runs.
+     - **What it does at each cut.** The play is cut after every task from the phase marker
+       to just before Kratos's SMTP file. After each cut, the unit gets 3 s to restart itself.
+       Then, from the first task after the unit's own tasks, comes a `systemctl start` with no
+       `daemon-reload`, which runs whatever unit systemd has loaded. Last comes a simulated
+       reboot (`daemon-reload`, then a restart).
+     - **Why the start without a reload.** The stop and the reload each close the gap alone,
+       so without that start a build missing the reload would pass. Between the unit task and
+       the reload, a hand-made start still runs `main`'s unit. That start finds no secrets and
+       fails (the fact pinned above), so the check leaves those few cuts out.
+     - **What it asserts.** No `compose up` ever runs while `master_key` exists unless it
+       names `compose.pilot-terms.yaml` and the terms file exists. Once the play has written
+       the unit, no `compose up` runs at all until the last cut. At the last cut, the
+       simulated reboot starts the stack with the overlay, so the guard does not block for
+       good.
+     - **Non-vacuous.** Before each cut, the old unit has restarted itself at least twice.
+   - **K.3:** keeps its order rule, under the terms task's new name (item 2).
+2. **The terms source was read three times and checked once (taken as P2).**
+   - **The gap.** The terms rule checks the build machine's file
+     (`pilot-terms.yml:7-14`, `:29-36`). The play then copies the source again to stage it
+     (`pilot-phase.yml:144-151`) and a third time over the installed terms (`:165-173`). Neither
+     copy is compared with the checksum the rule checked.
+   - **The fix.**
+     - **One copy from the source.** The staged copy takes Ansible `copy`'s own `validate`: the
+       file is written only if its SHA-256 is the one checked. A `stat` of the staged file then
+       asserts the same checksum, because `copy` skips `validate` when the destination already
+       holds the same bytes.
+     - **The second copy goes.** After `make-secrets.sh`, the installed file's SHA-256 must
+       equal the checked one. A `file` task then sets 0400 `fbx` (renamed "The launch terms,
+       0400 to the fbx user").
+     - **The last read.** The source is read once more, by `stat` only, before
+       `/opt/fbx/terms-pending` is removed. A file that changed, appeared or went away refuses
+       the play, and the pending file keeps the stack down.
+   - **What "host unchanged from that point" means here.** No byte of the replaced file
+     reaches the host. A replacement before the staging copy is refused there, before
+     `make-secrets.sh`. A later one is refused before the stack may start, with the checked
+     terms installed.
+   - **Check L.10** `a_terms_file_replaced_mid_play_is_refused_and_never_reaches_the_host`.
+     - **When it replaces the file.** After the terms rule, just before `make-secrets.sh`, and
+       just after it.
+     - **What it asserts.** Each play is refused. Nothing under `/opt` holds the replacement.
+       The staged file is gone or equals the checked one. The installed terms, when present,
+       equal the checked ones. `/opt/fbx/terms-pending` is still there, so no start can follow.
+3. **Refusals ran after `pilot-common.yml` (taken).**
+   - **The gap.** `pilot.yml:15-16` runs `pilot-common.yml` (packages, chrony, sshd, Docker, the
+     `fbx` user, directories) before the input asserts in `pilot-phase.yml:1-69`. `force_handlers`
+     (`pilot.yml:4`) then applies what was notified.
+   - **The fix.** `pilot-terms.yml` becomes `pilot-inputs.yml`, still the first import. It
+     holds every refusal and only reads, using `stat`, `slurp`, `find`, `assert`, `set_fact`
+     and one `docker volume ls`. In order:
+     - the phase;
+     - every variable the play needs (`pilot_domain`, the four `images`, `registry`, the buckets,
+       the regions, `aws_account_id`);
+     - the invite file;
+     - the SMTP file and its mode;
+     - the custody settings' shape (moved from `pilot-unit.yml`);
+     - `stack.tf`'s test expiry;
+     - the terms rule;
+     - the phase marker;
+     - an unmarked host's state.
+   - **An unmarked host's state** is read before Docker is installed. If `/usr/bin/docker` is
+     there, Docker must answer `docker volume ls`; if not, `/var/lib/docker/volumes/fbx_postgres`
+     must be absent. One behaviour changes: a never-played host with Docker installed but
+     stopped is now refused ("Docker did not answer"). Before, the play started Docker first.
+   - **Check L.8** `a_refused_play_changes_nothing_on_the_host`.
+     - **The structure.** The first import holds the terms rule and only read-only modules.
+     - **The refusals.** On one Debian 13 test host, each refusal runs in turn: terms in
+       production, no invite file, a 0644 SMTP file, no `pilot_domain`, an unknown phase,
+       malformed `custody_listeners`, a marker of the other phase, an unmarked host holding
+       secrets, and Docker down.
+     - **What it compares.** A manifest of the host taken before and after each refusal: path,
+       type, mode, owner, size and file mtime for the whole root filesystem, minus `/proc`,
+       `/sys`, `/dev`, `/run`, `/tmp`, `/var/log`, `/var/cache`, `/var/lib/docker`,
+       `/root/.ansible` and `__pycache__`. It adds the SHA-256 of every file under `/etc`,
+       `/opt`, `/root`, `/usr/local` and `/var/lib`, and the Docker volumes. The two must be
+       equal.
+
+Test plumbing:
+- Every non-systemd test host gets the recording `systemctl` that 3.7 already used. It now
+  answers `show` as loaded and inactive, so the play's stop and daemon-reload run there.
+- The harness passes `registry`.
+- `run_play` can leave out a variable.
+
+Wrong builds (each must turn its check red at run time): L.7 without the daemon-reload, and
+without the stop; L.10 with the second copy from the source back; L.8 with the invite asserts
+back after `pilot-common.yml`; K.3 with the old task name.
+
+#### 16.9.1 Codex review round 3 (`1zb-gaps-codex3.txt`, 3 findings, all taken)
+
+1. **A source re-read on a journal host refused after changes (P2).** The last read of the
+   build machine's terms ran on every host. On a host whose journal existed before the play,
+   it refused after `host.env` and the unit were written, and `force_handlers` restarted the
+   stack. The terms were the checked ones, but the message "stays stopped" was false there.
+   Changed: the last read runs only on a new journal, where `/opt/fbx/terms-pending` holds the
+   stack. On a journal host, no task reads the source after the rule. The installed terms
+   stay the checked ones, and the next play refuses the difference (L.2). L.10 adds this case:
+   the play passes, the host keeps the checked terms, and the next play is refused.
+2. **L.7 stubbed the restart handler and waited a fixed 3 s (P2).** Changed:
+   - The handler stays a stand-in at each cut. Run for real, it ended every cut with a
+     `daemon-reload` that replaced `main`'s loaded unit. That hid the very gap the cut looks
+     for: a play still running past that task, whose handlers have not run (red run
+     2026-12-01: on `934859e9`, L.7 found only a handler exit). The simulated reboot is the
+     handler's own two steps (`daemon-reload`, then a restart, `pilot.yml:139-143`), so it
+     also covers `force_handlers` after a failure at that task.
+   - The wait for the unit's own restart reads the unit's state. If systemd holds a pending
+     automatic restart (`activating`/`auto-restart`), L.7 waits, up to 30 s, until two more
+     `compose up` calls are recorded. If not, none can come.
+   - The reboot stays a simulation: `daemon-reload`, which re-reads every unit file as a boot
+     does, then a restart. The guard file lives in `/opt`, which a reboot keeps.
+3. **L.10 accepted any failure (P3).** Changed: each case must fail with its own refusal:
+   - "failed to validate" when the file changes before the staging copy;
+   - "changed during the play" when it changes after.

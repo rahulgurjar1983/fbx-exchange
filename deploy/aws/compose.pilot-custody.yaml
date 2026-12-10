@@ -13,7 +13,5 @@ services:
       FBX_OPERATOR_LEAF_KEYS: ${FBX_OPERATOR_LEAF_KEYS:?FBX_OPERATOR_LEAF_KEYS must list the operator leaves' SPKI SHA-256}
       FBX_INTERNAL_CERT: /run/fbx-tls/internal.pem
       FBX_INTERNAL_KEY: /run/fbx-tls/internal.key
-      FBX_LAUNCH_TERMS: /run/fbx-launch/terms.json
     volumes:
       - ${FBX_SECRETS:-./secrets}/tls:/run/fbx-tls:ro
-      - ${FBX_SECRETS:-./secrets}/launch-terms.json:/run/fbx-launch/terms.json:ro

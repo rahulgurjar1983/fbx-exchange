@@ -2,8 +2,7 @@
 set -euo pipefail
 shopt -s inherit_errexit
 umask 077
-for tool in aws base64 cut date grep mktemp openssl python3 sha256sum ssh stat sync; do command -v "$tool" >/dev/null || { echo "$tool is required" >&2; exit 1; }; done
-usage="usage: deploy/pilot-cert/rollout.sh <rollout id> W4 <commit> | W5 | W6 <commit> | W7 | W8 | W9 | W10 <commit> sha256:<digest> | rollback | clean"
+usage="usage: deploy/pilot-cert/rollout.sh <rollout id> W4 <commit> | W5 | W6 <commit> | W7 | W8 | W9 | W10 <commit> sha256:<digest> | rollback | clean | preflight"
 id="${1:?$usage}"
 step="${2:?$usage}"
 shift 2
@@ -11,10 +10,37 @@ shift 2
 case "$step" in
   W4 | W6) [ "$#" = 1 ] && [[ "$1" =~ ^[0-9a-f]{40}$ ]] || { echo "$usage" >&2; exit 2; } ;;
   W10) [ "$#" = 2 ] && [[ "$1" =~ ^[0-9a-f]{40}$ ]] && [[ "$2" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "$usage" >&2; exit 2; } ;;
-  W5 | W7 | W8 | W9 | rollback | clean) [ "$#" = 0 ] || { echo "$usage" >&2; exit 2; } ;;
+  W5 | W7 | W8 | W9 | rollback | clean | preflight) [ "$#" = 0 ] || { echo "$usage" >&2; exit 2; } ;;
   W0 | W1 | W2 | W3 | W11) echo "$step is not this script's: it covers W4-W10 and their rollback R10-R4; plan 1zb section 7 runs $step by hand until slice 7" >&2; exit 2 ;;
   *) echo "$usage" >&2; exit 2 ;;
 esac
+cert_host=session-manager-plugin
+node_play="ansible-playbook aws cut date git mktemp python3 readlink sha256sum ssh tee terraform $cert_host"
+declare -A needs=(
+  [W4]="$node_play"
+  [W5]="openssl sha256sum mktemp cut install $cert_host"
+  [W6]="ansible-playbook aws cat date git install mktemp ssh tee terraform wc $cert_host"
+  [W7]="$cert_host"
+  [W8]="age bitcoind bitcoin-cli findmnt python3 sha256sum stat"
+  [W9]="terraform aws python3 sha256sum stat"
+  [W10]="$node_play"
+  [rollback]="$cert_host"
+  [clean]="$cert_host"
+)
+wanted="aws base64 bash cat chmod cp cut date dirname grep mkdir mktemp mv openssl paste python3 rm sed sha256sum ssh stat sync tail touch tr"
+if [ "$step" = preflight ]; then wanted="$wanted ${needs[*]}"; else wanted="$wanted ${needs[$step]}"; fi
+missing=""
+for tool in $wanted; do
+  if ! command -v "$tool" >/dev/null && [[ " $missing " != *" $tool "* ]]; then missing="$missing $tool"; fi
+done
+if [ -n "$missing" ]; then
+  echo "FAIL $step: the build machine lacks${missing}; $step needs them here (plan 1zb section 16, gap 4). Install them; nothing was done" >&2
+  exit 1
+fi
+if [ "$step" = preflight ]; then
+  echo "PASS preflight: every tool W4-W10, rollback and clean need is on this build machine's PATH"
+  exit 0
+fi
 pilot_account=688090942172
 mainnet_instance=i-011bee10bcf21df2a
 server_ip=172.31.33.120
@@ -136,10 +162,10 @@ print("\nmain(json.loads(%r))" % json.dumps(r))' "$request" ${journal:+"$journal
 }
 objects_are() {
   python3 -I -c 'import json, sys
-v = json.loads(sys.argv[1])
-if not isinstance(v, list) or [[o.get("kind"), o.get("path")] for o in v] != json.loads(sys.argv[2]):
+v = json.load(sys.stdin)
+if not isinstance(v, list) or [[o.get("kind"), o.get("path")] for o in v] != json.loads(sys.argv[1]):
     sys.exit("the host answered for other objects than the step names")
-print(json.dumps(v, sort_keys=True, separators=(",", ":")))' "$1" "$2"
+print(json.dumps(v, sort_keys=True, separators=(",", ":")))' "$2" <<<"$1"
 }
 snapshot() {
   local s="$1" host out
@@ -228,7 +254,7 @@ openssl req -new -key "\$key" -subj '/CN=$cn'
 HOST
 }
 leaf() {
-  local host="$1" role="$2" key="$3" cn="$4" owner="$5" out="$6" work answer digest issued spki
+  local host="$1" role="$2" key="$3" cn="$4" owner="$5" out="$6" mode="$7" by="$8" work answer digest issued spki
   work="$(mktemp -d)"
   answer="$(host_key "$host" "$key" "$cn" "$owner")" || { rm -rf "$work"; refuse "could not make the $role key on the $host host"; }
   digest="$(sed -n 's/^key_sha256 \([0-9a-f]\{64\}\)$/\1/p' <<<"$answer")"
@@ -238,15 +264,15 @@ leaf() {
   spki="$(spki_of_csr "$work/csr")"
   issued="$config/pilot-cert-ca/issued/$role-$spki.pem"
   if [ -f "$issued" ]; then cp "$issued" "$work/leaf.pem"; else bash "$here/cert-ca.sh" sign "$role" "$work/csr" "$work/leaf.pem" >/dev/null; fi
-  on "$host" sudo -n install -m 0444 -o root -g root /dev/stdin "$out" < "$work/leaf.pem"
+  on "$host" sudo -n install -m "$mode" -o "${by%%:*}" -g "${by##*:}" /dev/stdin "$out" < "$work/leaf.pem"
   note W5 leaf ",\"host\":\"$host\",\"role\":\"$role\",\"spki_sha256\":\"$spki\""
   rm -rf "$work"
 }
 ca_to() {
-  local host="$1" role="$2" out="$3" work
+  local host="$1" role="$2" out="$3" mode="$4" by="$5" work
   work="$(mktemp -d)"
   bash "$here/cert-ca.sh" ca "$role" "$work/ca.pem" >/dev/null
-  on "$host" sudo -n install -m 0444 -o root -g root /dev/stdin "$out" < "$work/ca.pem"
+  on "$host" sudo -n install -m "$mode" -o "${by%%:*}" -g "${by##*:}" /dev/stdin "$out" < "$work/ca.pem"
   rm -rf "$work"
 }
 
@@ -260,17 +286,18 @@ w4() {
   pass "the node play ran; the node and its timer are active; /dev/disk/by-id journaled"
 }
 w5() {
-  local operator_key="$config/pilot-cert-operator.key" operator_pem="$config/pilot-cert-operator.pem" work spki mode owner h k
+  local operator_key="$config/pilot-cert-operator.key" operator_pem="$config/pilot-cert-operator.pem" work spki mode owner h k wrong
+  local -a want
   if [ ! -d "$config/pilot-cert-ca" ]; then
     bash "$here/cert-ca.sh" init >/dev/null
     note W5 ca ",\"made\":true"
   fi
-  leaf cert custody "$tls/client.key" fbx-pilot-cert-custody root:root "$tls/client.pem"
-  ca_to cert server "$tls/server-ca.pem"
+  leaf cert custody "$tls/client.key" fbx-pilot-cert-custody root:root "$tls/client.pem" 0444 root:root
+  ca_to cert server "$tls/server-ca.pem" 0444 root:root
   owner="$(on exchange sudo -n stat -c %U:%G /opt/fbx/state/secrets)" || refuse "the exchange host has no /opt/fbx/state/secrets (plan 1x's play makes it)"
-  leaf exchange server "$xtls/internal.key" fbx-pilot-cert-server "$owner" "$xtls/internal.pem"
-  ca_to exchange custody "$xtls/custody-ca.pem"
-  ca_to exchange operator "$xtls/operator-ca.pem"
+  leaf exchange server "$xtls/internal.key" fbx-pilot-cert-server "$owner" "$xtls/internal.pem" 0400 "$owner"
+  ca_to exchange custody "$xtls/custody-ca.pem" 0400 "$owner"
+  ca_to exchange operator "$xtls/operator-ca.pem" 0400 "$owner"
   if [ -e "$operator_key" ] || [ -e "$operator_pem" ]; then
     grep -qF "\"step\":\"W5\",\"event\":\"operator\"" "$record" || refuse "$operator_key or $operator_pem exists and this rollout did not make it; move it away or use its own rollout"
   fi
@@ -286,11 +313,20 @@ w5() {
   fi
   spki="$(openssl x509 -in "$operator_pem" -noout -pubkey | openssl pkey -pubin -outform DER | sha256sum | cut -d' ' -f1)"
   grep -qF "\"role\":\"operator\",\"spki_sha256\":\"$spki\"" "$record" || note W5 leaf ",\"host\":\"local\",\"role\":\"operator\",\"spki_sha256\":\"$spki\""
-  for mode in "cert $tls/client.key" "exchange $xtls/internal.key"; do
-    read -r h k <<<"$mode"
-    [ "$(on "$h" sudo -n stat -c %a "$k")" = 400 ] || refuse "$k on the $h host is not 0400"
+  wrong=""
+  for h in cert exchange; do
+    if [ "$h" = cert ]; then
+      want=("400,root:root,$tls/client.key" "444,root:root,$tls/client.pem" "444,root:root,$tls/server-ca.pem")
+    else
+      want=("400,$owner,$xtls/internal.key" "400,$owner,$xtls/internal.pem" "400,$owner,$xtls/custody-ca.pem" "400,$owner,$xtls/operator-ca.pem")
+    fi
+    mode="$(on "$h" sudo -n stat -c %a,%U:%G,%n "${want[@]##*,}")" || refuse "could not read the TLS files' modes on the $h host"
+    for k in "${want[@]}"; do
+      grep -qxF -- "$k" <<<"$mode" || wrong="$wrong; ${k##*,} on the $h host is $(grep -F ",${k##*,}" <<<"$mode" | cut -d, -f1-2 | tr , ' '), not $(cut -d, -f1-2 <<<"$k" | tr , ' ')"
+    done
   done
-  pass "three leaves signed by their own CAs; each key 0400 on its host; SPKI digests journaled"
+  [ -z "$wrong" ] || refuse "W5's gate: ${wrong#; } (plan 1zb section 5's table)"
+  pass "three leaves signed by their own CAs; the exchange's four TLS files 0400 $owner, the custody side's key 0400 and certificates 0444 root; SPKI digests journaled"
 }
 w6() {
   local commit="$1" custody operator work code launch
@@ -464,7 +500,7 @@ import json, sys
 sys.exit(0 if any(v.get("step") == "W10" and v.get("event") == "end" and v.get("exit") == 0 for v in map(json.loads, filter(None, open(sys.argv[1]).read().split("\n")))) else 1)
 PY
   for host in cert exchange; do
-    grep -F '"event":"prior"' "$record" | grep -qF "\"host\":\"$host\"" || continue
+    grep -F '"event":"prior"' "$record" | grep -F "\"host\":\"$host\"" >/dev/null || continue
     if out="$(host_py "$host" "{\"mode\":\"clean\",\"rollout\":\"$id\",\"host\":\"$host\"}")"; then
       python3 -I -c 'import json, sys
 for d in json.loads(sys.argv[1]).get("done", []):

@@ -1,3 +1,4 @@
+import base64
 import importlib.util
 import json
 import os
@@ -22,6 +23,7 @@ ANSIBLE = ROOT / "deploy" / "aws" / "ansible"
 SCRIPT = CERT / "rollout.sh"
 COMMIT = "0123456789abcdef0123456789abcdef01234567"
 DIGEST = "sha256:" + "a" * 64
+LONG = 300000
 LAUNCH = "1d2c3b4a" * 8
 TLS = "/etc/fbx-custody/tls"
 XTLS = "/opt/fbx/state/secrets/tls"
@@ -199,6 +201,8 @@ class Rig:
         (self.bin / "ssh").write_text(FAKE_SSH)
         (self.bin / "aws").write_text(FAKE_AWS)
         (self.bin / "sync").write_text(SYNC_SHIM)
+        for tool in ("session-manager-plugin", "age", "bitcoind", "bitcoin-cli"):
+            (self.bin / tool).write_text(f"#!/bin/sh\necho \"{tool} must not run in this rig: $*\" >&2\nexit 99\n")
         for f in self.bin.iterdir():
             f.chmod(0o755)
         (self.fake / "account").write_text("688090942172\n")
@@ -542,6 +546,48 @@ def clean_after_acceptance(rig):
     return problems
 
 
+def clean_with_a_long_journal(rig):
+    problems = []
+    rig.host.sh(f"head -c {LONG} /dev/zero | tr '\\0' x > /etc/fbx-custody/service.env")
+    for name in ("pilot-cert-operator.key", "pilot-cert-operator.pem"):
+        (rig.config / name).unlink(missing_ok=True)
+    try:
+        rc, out, err = rig.run("cert7", "W5")
+        if rc != 0:
+            return [f"W5 exited {rc}: {(out + err)[-600:]}"]
+        rc, out, err = rig.run("cert7", "W10", COMMIT, DIGEST)
+        if rc != 0:
+            return [f"W10 exited {rc}: {(out + err)[-600:]}"]
+        rc, out, err = rig.run("cert7", "clean")
+        left = backups(rig.host, "cert7")
+        if rc != 0 or left:
+            problems.append(f"clean with a journal over the pipe size exited {rc} or left {left}: {(out + err)[-400:]}")
+    finally:
+        rig.host.sh("rm -f /etc/fbx-custody/service.env")
+    return problems
+
+
+def w10_with_a_long_prior_state(rig):
+    problems = []
+    rig.host.sh(f"head -c {LONG} /dev/zero | tr '\\0' y > /etc/fbx-custody/service.env")
+    for name in ("pilot-cert-operator.key", "pilot-cert-operator.pem"):
+        (rig.config / name).unlink(missing_ok=True)
+    try:
+        rc, out, err = rig.run("cert12", "W5")
+        if rc != 0:
+            return [f"W5 exited {rc}: {(out + err)[-600:]}"]
+        rc, out, err = rig.run("cert12", "W10", COMMIT, DIGEST)
+        if rc != 0:
+            return [f"W10 over a {LONG}-byte service.env exited {rc}: {(out + err)[-600:]}"]
+        prior = [o for l in rig.record("cert12") if l["step"] == "W10" and l["event"] == "prior" and l["host"] == "cert" for o in l["objects"]
+                 if o["path"] == "/etc/fbx-custody/service.env"]
+        if len(prior) != 1 or base64.b64decode(prior[0].get("content", "")) != b"y" * LONG:
+            problems.append(f"W10's prior line does not hold the {LONG}-byte service.env the host had")
+    finally:
+        rig.host.sh("rm -f /etc/fbx-custody/service.env")
+    return problems
+
+
 HOOK = r"""
 _classified = state_of
 
@@ -565,6 +611,65 @@ fcntl.flock(fd, fcntl.LOCK_EX)
 open("/run/fbx-test-lock-held", "w").write(str(os.getpid()))
 time.sleep(600)
 """
+
+
+INSTALL_BREAK = r"""#!/bin/sh
+/usr/bin/install "$@" || exit
+for a; do last="$a"; done
+case "$last" in
+  */operator-ca.pem) chmod 0444 "$last"; chown root:root "$last" ;;
+  */server-ca.pem) chmod 0644 "$last" ;;
+esac
+"""
+W5_FILES = {f"{XTLS}/internal.key": "400 fbx:fbx", f"{XTLS}/internal.pem": "400 fbx:fbx", f"{XTLS}/custody-ca.pem": "400 fbx:fbx",
+            f"{XTLS}/operator-ca.pem": "400 fbx:fbx", f"{TLS}/client.key": "400 root:root", f"{TLS}/client.pem": "444 root:root",
+            f"{TLS}/server-ca.pem": "444 root:root"}
+
+
+def w5_tls_modes(rig):
+    problems = []
+    host = rig.host
+    owner = host.sh("stat -c %U:%G /opt/fbx/state/secrets").stdout.strip()
+    host.sh("id fbx >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin fbx; chown fbx:fbx /opt/fbx/state/secrets")
+    operator = [rig.config / "pilot-cert-operator.key", rig.config / "pilot-cert-operator.pem"]
+    kept = rig.tmp / "operator-kept"
+    kept.mkdir()
+
+    def own_operator():
+        for path in operator:
+            if path.exists():
+                path.chmod(0o600)
+                path.unlink() if (kept / path.name).exists() else path.rename(kept / path.name)
+    try:
+        own_operator()
+        rc, out, err = rig.run("t51", "W5")
+        if rc != 0:
+            problems.append(f"W5 exited {rc}: {(out + err)[-600:]}")
+        got = {}
+        for line in host.sh("stat -c '%a %U:%G %n' " + " ".join(W5_FILES), check=False).stdout.splitlines():
+            mode, who, path = line.split(" ", 2)
+            got[path] = f"{mode} {who}"
+        for path, want in W5_FILES.items():
+            if got.get(path) != want:
+                problems.append(f"W5 left {path} {got.get(path)}, not {want} (plan 1zb section 5's table)")
+        host.sh("cat > /usr/local/bin/install && chmod 0755 /usr/local/bin/install", stdin=INSTALL_BREAK)
+        own_operator()
+        rc, out, err = rig.run("t51b", "W5")
+        said = out + err
+        if rc == 0:
+            problems.append("W5 passed its gate with operator-ca.pem 0444 root and server-ca.pem 0644")
+        for name in (f"{XTLS}/operator-ca.pem", f"{TLS}/server-ca.pem"):
+            if name not in said:
+                problems.append(f"W5's gate did not name {name}: {said[-600:]}")
+    finally:
+        host.sh(f"rm -f /usr/local/bin/install; chown {owner} /opt/fbx/state/secrets")
+        for path in operator:
+            if path.exists():
+                path.chmod(0o600)
+                path.unlink()
+            if (kept / path.name).exists():
+                (kept / path.name).rename(path)
+    return problems
 
 
 def restored_lines(rig, rollout):
@@ -908,6 +1013,9 @@ def main():
             check("S5.11i", "a_held_lock_or_a_change_between_read_and_write_stops_with_the_object_untouched", change_between_read_and_write, rig, before)
             check("S5.11j", "a_systemctl_answer_outside_the_pinned_pairs_is_refused", systemctl_pairs, rig, before)
             check("S5.11g", "clean_removes_the_backups_only_after_w10", clean_after_acceptance, rig)
+            check("S5.11m", "clean_removes_every_hosts_backups_whatever_the_journal_size", clean_with_a_long_journal, rig)
+            check("S5.11n", "a_w_step_journals_a_prior_state_over_the_argument_limit", w10_with_a_long_prior_state, rig)
+            check("T5.1", "w5_installs_exchange_files_0400_fbx_and_its_gate_reads_all_eight", w5_tls_modes, rig)
             check("S5.11k", "w4s_node_play_writes_only_journaled_or_reported_objects", play_scope, "W4", "node.yml")
             check("S5.11l", "w10s_custody_play_writes_only_journaled_or_reported_objects", play_scope, "W10", "custody.yml")
     finally:
@@ -922,7 +1030,7 @@ def main():
             print(f"FAIL {number} {name}: {'; '.join(problems)}")
         else:
             print(f"PASS {number} {name}")
-    if failed or len(results) != 13:
+    if failed or len(results) != 16:
         sys.exit(1)
 
 

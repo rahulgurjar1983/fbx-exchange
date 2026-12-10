@@ -99,17 +99,18 @@ esac
 images="{"
 for service in exchange minio chrony front postgres; do
   digest="$(aws ecr describe-images --region "$primary_region" --repository-name "fbx-$service" --image-ids "imageTag=$commit" --query 'imageDetails[0].imageDigest' --output text)"
+  [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "refused: fbx-$service has no image $commit in ECR (describe-images gave '$digest'); run W1 for $commit first" >&2; exit 1; }
   images="$images\"fbx-$service\":\"$registry/fbx-$service@$digest\","
 done
 images="${images%,}}"
 cfg="$here/ansible/ansible.cfg"
 [ -f "$cfg" ] || { echo "$cfg is missing" >&2; exit 1; }
-ssh_args="-o UserKnownHostsFile=$known -o StrictHostKeyChecking=yes -o ControlMaster=auto -o ControlPersist=120s"
+ssh_args="-o UserKnownHostsFile=$known -o StrictHostKeyChecking=yes -o ControlMaster=auto -o ControlPersist=120s -o IdentitiesOnly=yes"
 if [ -n "${FBX_PILOT_SSH_PROXY:-}" ]; then ssh_args="$ssh_args -o ProxyCommand=\"$FBX_PILOT_SSH_PROXY\""; fi
 play=(env -i PATH="$PATH" HOME="$HOME" LANG=C.UTF-8 ANSIBLE_CONFIG="$cfg" ANSIBLE_PRIVATE_KEY_FILE="$config/try-host-ssh" ANSIBLE_SSH_ARGS="$ssh_args")
 for variable in AWS_PROFILE AWS_REGION AWS_DEFAULT_REGION AWS_CONFIG_FILE AWS_SHARED_CREDENTIALS_FILE AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN; do
   [ -z "${!variable+set}" ] || play+=("$variable=${!variable}")
 done
 "${play[@]}" ansible-playbook -i "$inventory" "$here/ansible/$playbook" "${breaks[@]}" "${custody[@]}" \
-  -e "{\"images\":$images,\"registry\":\"$registry\",\"primary_bucket\":\"$primary_bucket\",\"backup_bucket\":\"$backup_bucket\",\"primary_region\":\"$primary_region\",\"backup_region\":\"$backup_region\",\"aws_account_id\":\"$pilot_account\",\"pilot_domain\":\"$domain\",\"phase\":\"$phase\",\"test_bucket\":\"$test_bucket\",\"database_backup_bucket\":\"$database_backup_bucket\",\"recipients_file\":\"$config/pilot-recovery-recipients\",\"invites_file\":\"$config/pilot-invites\",\"smtp_file\":\"$config/pilot-ses-smtp.yml\"}" 2>&1 | tee "$config/pilot-ansible-$(date -u +%Y%m%dT%H%M%SZ).log"
+  -e "{\"images\":$images,\"registry\":\"$registry\",\"primary_bucket\":\"$primary_bucket\",\"backup_bucket\":\"$backup_bucket\",\"primary_region\":\"$primary_region\",\"backup_region\":\"$backup_region\",\"aws_account_id\":\"$pilot_account\",\"pilot_domain\":\"$domain\",\"phase\":\"$phase\",\"test_bucket\":\"$test_bucket\",\"database_backup_bucket\":\"$database_backup_bucket\",\"recipients_file\":\"$config/pilot-recovery-recipients\",\"invites_file\":\"$config/pilot-invites\",\"smtp_file\":\"$config/pilot-ses-smtp.yml\",\"terms_file\":\"$config/pilot-launch-terms.json\"}" 2>&1 | tee "$config/pilot-ansible-$(date -u +%Y%m%dT%H%M%SZ).log"
 exit "${PIPESTATUS[0]}"

@@ -3,14 +3,15 @@ Description=The fbx pilot's Compose stack
 Requires=docker.service
 After=docker.service network-online.target chrony.service
 Wants=network-online.target
+ConditionPathExists=!/opt/fbx/terms-pending
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
 WorkingDirectory=/opt/fbx/deploy
 EnvironmentFile=/opt/fbx/host.env
-ExecStart=/usr/bin/docker compose -p fbx -f compose.yaml -f compose.identity.yaml -f compose.invites.yaml -f compose.cert.yaml -f compose.pilot.yaml -f compose.pilot-identity.yaml -f compose.backup.yaml -f compose.pilot-backup.yaml up -d --no-build --remove-orphans
-ExecStop=/usr/bin/docker compose -p fbx -f compose.yaml -f compose.identity.yaml -f compose.invites.yaml -f compose.cert.yaml -f compose.pilot.yaml -f compose.pilot-identity.yaml -f compose.backup.yaml -f compose.pilot-backup.yaml down
+ExecStart=/usr/bin/docker compose -p fbx -f compose.yaml -f compose.identity.yaml -f compose.invites.yaml -f compose.cert.yaml -f compose.pilot.yaml -f compose.pilot-identity.yaml -f compose.backup.yaml -f compose.pilot-backup.yaml $FBX_TERMS_COMPOSE up -d --no-build --remove-orphans
+ExecStop=/usr/bin/docker compose -p fbx -f compose.yaml -f compose.identity.yaml -f compose.invites.yaml -f compose.cert.yaml -f compose.pilot.yaml -f compose.pilot-identity.yaml -f compose.backup.yaml -f compose.pilot-backup.yaml $FBX_TERMS_COMPOSE down
 TimeoutStartSec=900
 Restart=on-failure
 RestartSec=30

@@ -217,6 +217,20 @@ pub const FEEDBACK_PER_UNIT: u32 = 20;
 pub const FEEDBACK_PER_WIDE: u32 = 60;
 /// Feedback messages the whole exchange stores in one UTC day.
 pub const FEEDBACK_PER_DAY: u32 = 2_000;
+/// How long feedback is kept after it is received, read or not (plan 1zw).
+pub const FEEDBACK_RETENTION: Duration = ms(7_776_000_000);
+/// How often the exchange deletes the feedback past `FEEDBACK_RETENTION` (plan 1zw).
+pub const FEEDBACK_EXPIRY_EVERY: Duration = ms(3_600_000);
+/// The most feedback rows one expiry statement deletes (plan 1zw).
+pub const FEEDBACK_EXPIRY_BATCH: i64 = 500;
+/// The server-side `lock_timeout` on the feedback expiry's own connection (plan 1zw).
+///
+/// Its `statement_timeout` is twice this, since `PostgreSQL` ends a lock wait as a statement
+/// timeout when the two are equal.
+pub const FEEDBACK_EXPIRY_BOUND: Duration = ms(2_000);
+/// The client bound on each statement of the feedback expiry, over twice
+/// [`FEEDBACK_EXPIRY_BOUND`] so the server ends a stalled statement first (plan 1zw).
+pub const FEEDBACK_EXPIRY_WAIT: Duration = ms(5_000);
 /// The most characters one feedback message holds.
 pub const FEEDBACK_MAX_CHARS: usize = 2_000;
 /// The most characters of a browser's name a feedback message keeps.

@@ -7,8 +7,10 @@ import subprocess
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import jinja2
 import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -21,6 +23,22 @@ CONFIG = "/root/.config/fbx"
 INVITES = f"{CONFIG}/pilot-invites"
 SMTP = f"{CONFIG}/pilot-ses-smtp.yml"
 TARGET = "/opt/fbx/state/secrets/kratos.smtp.yml"
+TERMS_LOCAL = f"{CONFIG}/pilot-launch-terms.json"
+TERMS_HOST = "/opt/fbx/state/secrets/launch-terms.json"
+TERMS_OVERLAY = "compose.pilot-terms.yaml"
+TERMS_WORD = "$FBX_TERMS_COMPOSE"
+TERMS_FILES = f"-f {TERMS_OVERLAY}"
+TERMS_TARGET = "/run/fbx-launch/terms.json"
+TERMS_RULE = "The launch terms match the host's journal"
+SYSTEMCTL_SHIM = (
+    "#!/bin/sh\n"
+    "echo \"$*\" >> /var/log/systemctl.calls\n"
+    "case \"$1\" in\n"
+    "  stop|restart) ids=$(docker ps -aq --filter label=com.docker.compose.project=fbx); [ -z \"$ids\" ] || docker rm -f $ids >/dev/null ;;\n"
+    "  show) printf 'LoadState=loaded\\nActiveState=inactive\\n' ;;\n"
+    "esac\n"
+)
+DOCKER_RECORDER = "#!/usr/bin/python3\nimport json, sys\nopen('/var/log/docker.calls', 'a').write(json.dumps(sys.argv[1:]) + '\\n')\n"
 KRATOS_UID = "10000"
 TEST_BUCKET = "fbx-pilot-test-records-688090942172-us-east-1-an"
 PRIMARY_BUCKET = "fbx-pilot-records-primary-688090942172-us-east-1-an"
@@ -60,10 +78,80 @@ def sh(name, script, check=True, timeout=600):
     return r
 
 
+STUB_HANDLER = {"name": "Restart the stack", "ansible.builtin.debug": {"msg": "the stack would restart here"}}
+COMMON_STAND_IN = ("The fbx user owns the secrets", "Directories")
+
+
+def play_extra(phase):
+    return {
+        "phase": phase,
+        "images": {f"fbx-{s}": f"registry.example.test/fbx-{s}@{DIGEST}" for s in ("exchange", "minio", "chrony", "front", "postgres")},
+        "primary_bucket": PRIMARY_BUCKET, "backup_bucket": "fbx-pilot-records-backup-688090942172-us-west-2-an",
+        "test_bucket": TEST_BUCKET, "database_backup_bucket": "fbx-pilot-database-backup-688090942172-us-west-2-an", "primary_region": "us-east-1", "backup_region": "us-west-2",
+        "aws_account_id": "688090942172", "pilot_domain": "pilot.example.test", "registry": "registry.example.test",
+        "invites_file": INVITES, "smtp_file": SMTP, "terms_file": TERMS_LOCAL,
+    }
+
+
+def flat_tasks():
+    ansible = AWS / "ansible"
+    play = yaml.safe_load((ansible / "pilot.yml").read_text())[0]
+    common = {t.get("name"): t for t in yaml.safe_load((ansible / "pilot-common.yml").read_text())}
+
+    def expand(tasks):
+        found = []
+        for task in tasks:
+            name = task.get("ansible.builtin.import_tasks")
+            if name == "pilot-common.yml":
+                found += [common[n] for n in COMMON_STAND_IN]
+            elif name:
+                found += expand(yaml.safe_load((ansible / name).read_text()))
+            else:
+                found.append(task)
+        return found
+
+    tasks = []
+    for task in play["tasks"]:
+        tasks += expand([task])
+        if task.get("ansible.builtin.import_tasks") == "pilot-phase.yml":
+            return tasks
+    fail("pilot.yml does not import pilot-phase.yml")
+
+
+def harness_of(tasks, handlers):
+    play = yaml.safe_load((AWS / "ansible" / "pilot.yml").read_text())[0]
+    return yaml.safe_dump([{"name": "pilot.yml's tasks up to its phase tasks, on a throwaway Debian 13 host", "hosts": "localhost",
+                            "connection": "local", "become": True, "force_handlers": play.get("force_handlers", False),
+                            "vars": {"deploy": "/repo/deploy", "aws": "/repo/deploy/aws"}, "tasks": tasks, "handlers": handlers}], sort_keys=False)
+
+
+def harness(handlers):
+    return harness_of(flat_tasks(), handlers)
+
+
+def run_play(name, playbook, phase, more, drop=()):
+    docker("exec", "-i", name, "bash", "-c", "cat > /tmp/pilot-harness.yml", stdin=playbook)
+    extra = {k: v for k, v in {**play_extra(phase), **more}.items() if k not in drop}
+    r = docker("exec", name, "ansible-playbook", "-vv", "-i", "localhost,", "/tmp/pilot-harness.yml",
+               "-e", json.dumps(extra), check=False, timeout=900)
+    return r.returncode, r.stdout + r.stderr
+
+
+def play_tasks(path=None):
+    path = path or AWS / "ansible" / "pilot.yml"
+    found = []
+    items = yaml.safe_load(path.read_text())
+    for task in items[0]["tasks"] if path.name == "pilot.yml" else items:
+        name = task.get("ansible.builtin.import_tasks")
+        found += play_tasks(path.parent / name) if name else [task]
+    return found
+
+
 class Host:
     def __init__(self, run, image, label, docker_up=True):
         self.name = f"{run}-{label}"
         docker("run", "-d", "--name", self.name, "--cpu-shares", str(TEST_HOST_CPU_SHARES), "-v", f"{ROOT}:/repo:ro", "--privileged", "-v", "/var/lib/docker", image)
+        docker("exec", "-i", self.name, "bash", "-c", "cat > /usr/local/bin/systemctl; chmod 755 /usr/local/bin/systemctl", stdin=SYSTEMCTL_SHIM)
         if docker_up:
             sh(self.name, "nohup dockerd > /var/log/dockerd.log 2>&1 &")
             up = sh(self.name, f"for i in $(seq 1 {BOUND_S}); do docker info >/dev/null 2>&1 && exit 0; sleep 1; done; tail -20 /var/log/dockerd.log; exit 1",
@@ -78,18 +166,8 @@ class Host:
         docker("exec", "-i", self.name, "bash", "-c", f"umask 077; cat > {SMTP}; chmod {smtp_mode} {SMTP}",
                stdin=f"courier:\n  smtp:\n    connection_uri: smtp://AKIACHECK:{password}@email-smtp.us-east-1.amazonaws.com:587/\n")
 
-    def play(self, phase):
-        extra = {
-            "phase": phase,
-            "images": {f"fbx-{s}": f"registry.example.test/fbx-{s}@{DIGEST}" for s in ("exchange", "minio", "chrony", "front", "postgres")},
-            "primary_bucket": PRIMARY_BUCKET, "backup_bucket": "fbx-pilot-records-backup-688090942172-us-west-2-an",
-            "test_bucket": TEST_BUCKET, "database_backup_bucket": "fbx-pilot-database-backup-688090942172-us-west-2-an", "primary_region": "us-east-1", "backup_region": "us-west-2",
-            "aws_account_id": "688090942172", "pilot_domain": "pilot.example.test",
-            "invites_file": INVITES, "smtp_file": SMTP,
-        }
-        r = docker("exec", self.name, "ansible-playbook", "-vv", "-i", "localhost,", "/repo/check/pilot_play/phase.yml",
-                   "-e", json.dumps(extra), check=False, timeout=900)
-        return r.returncode, r.stdout + r.stderr
+    def play(self, phase, drop=(), **more):
+        return run_play(self.name, harness([STUB_HANDLER]), phase, more, drop)
 
     def env(self):
         r = sh(self.name, "cat /opt/fbx/host.env", check=False)
@@ -97,6 +175,24 @@ class Host:
 
     def exists(self, path):
         return sh(self.name, f"test -e {path}", check=False).returncode == 0
+
+    def local_terms(self, text):
+        docker("exec", "-i", self.name, "bash", "-c", f"umask 077; install -d -m 0700 {CONFIG}; cat > {TERMS_LOCAL}", stdin=text)
+
+    def no_local_terms(self):
+        sh(self.name, f"rm -f {TERMS_LOCAL}")
+
+    def held(self):
+        return sh(self.name, "find /opt/fbx /etc/systemd/system -xdev -printf '%p %y %m %U %G\\n' | sort; "
+                  "find /opt/fbx /etc/systemd/system -xdev -type f -print0 | sort -z | xargs -0 -r sha256sum; docker volume ls -q").stdout
+
+    def stat(self, path):
+        return sh(self.name, f"stat -c '%a %U %G' {path}", check=False).stdout.split()
+
+    def wipe(self):
+        docker("exec", "-i", self.name, "bash", "-c", "cat > /usr/local/bin/systemctl; chmod 755 /usr/local/bin/systemctl", stdin=SYSTEMCTL_SHIM)
+        r = sh(self.name, "/repo/deploy/aws/pilot-wipe.sh", check=False)
+        return r.returncode, r.stdout + r.stderr
 
 
 def refuses(run, image):
@@ -359,14 +455,7 @@ def unmarked_host_fails_closed(run, image):
 def wipe_and_restart(run, image):
     problems = []
     host = Host(run, image, "wipe")
-    shim = (
-        "#!/bin/sh\n"
-        "echo \"$*\" >> /var/log/systemctl.calls\n"
-        "case \"$1\" in\n"
-        "  stop|restart) ids=$(docker ps -aq --filter label=com.docker.compose.project=fbx); [ -z \"$ids\" ] || docker rm -f $ids >/dev/null ;;\n"
-        "esac\n"
-    )
-    docker("exec", "-i", host.name, "bash", "-c", "cat > /usr/local/bin/systemctl; chmod 755 /usr/local/bin/systemctl", stdin=shim)
+    docker("exec", "-i", host.name, "bash", "-c", "cat > /usr/local/bin/systemctl; chmod 755 /usr/local/bin/systemctl", stdin=SYSTEMCTL_SHIM)
     seed = ("docker volume create --label com.docker.compose.project=fbx --label com.docker.compose.volume=postgres fbx_postgres >/dev/null; "
             "docker volume create --label com.docker.compose.project=fbx --label com.docker.compose.volume=exchange-data fbx_exchange-data >/dev/null; "
             "install -d -m 0700 /opt/fbx/state/secrets; echo key > /opt/fbx/state/secrets/master_key")
@@ -537,6 +626,491 @@ def build_play_image(run):
     return tag
 
 
+def terms_text():
+    return json.dumps({"operators": sorted(secrets.token_hex(32) for _ in range(2)),
+                       "rails": [{"minimum": "10000", "rail": "BTC/bitcoin-testnet4", "token": None}]}, sort_keys=True) + "\n"
+
+
+def terms_rule_order():
+    names = [t.get("name") for t in play_tasks()]
+    if TERMS_RULE not in names:
+        return [f"pilot.yml has no task {TERMS_RULE!r}"]
+    problems = []
+    for later in ("The phase marker, written on the first run", "The secrets, made on the host once"):
+        if later not in names or names.index(TERMS_RULE) > names.index(later):
+            problems.append(f"{TERMS_RULE!r} does not run before {later!r}, so the refusal could read a master_key this play made")
+    return problems
+
+
+def terms_installed(host, text, problems, label):
+    stat = host.stat(TERMS_HOST)
+    if stat != ["400", "fbx", "fbx"]:
+        problems.append(f"{label}: {TERMS_HOST} is {stat}, not 400 fbx fbx")
+    if sh(host.name, f"cmp -s {TERMS_LOCAL} {TERMS_HOST}", check=False).returncode != 0:
+        problems.append(f"{label}: {TERMS_HOST} does not hold the build machine's file")
+    if host.env().get("FBX_TERMS_COMPOSE") != TERMS_FILES:
+        problems.append(f"{label}: host.env FBX_TERMS_COMPOSE is {host.env().get('FBX_TERMS_COMPOSE')!r}, not {TERMS_FILES!r}")
+
+
+def refused_unchanged(host, said, problems, label):
+    before = host.held()
+    rc, out = host.play("certification")
+    if rc == 0 or said not in out:
+        problems.append(f"{label}: the play exited {rc} without saying {said!r}: {out[-600:]}")
+    if host.held() != before:
+        problems.append(f"{label}: the refused play changed the host")
+
+
+def terms_cases(run, image, prod):
+    l2, l2b, l6 = [], [], terms_rule_order()
+    fresh = Host(run, image, "terms-fresh")
+    fresh.controller(secrets.token_hex(20))
+    text = terms_text()
+    fresh.local_terms(text)
+    rc, out = fresh.play("certification")
+    if rc != 0:
+        l6.append(f"a fresh host with a terms file was refused by its first play, exit {rc}: {out[-600:]}")
+        l2.append("a fresh host with a terms file was refused")
+    else:
+        terms_installed(fresh, text, l2, "a fresh host")
+        rc, out = fresh.play("certification")
+        if rc != 0 or "changed=0" not in out:
+            l2b.append(f"a second play on the format-2 host exited {rc} and was not changed=0: {out[-400:]}")
+        terms_installed(fresh, text, l2b, "a restarted format-2 host")
+        fresh.local_terms(terms_text())
+        refused_unchanged(fresh, "differ from the build machine's", l2, "a host whose terms differ")
+        fresh.no_local_terms()
+        refused_unchanged(fresh, "the build machine does not hold", l2b, "a format-2 host with the build machine's file removed")
+        if fresh.stat(TERMS_HOST) != ["400", "fbx", "fbx"] or fresh.env().get("FBX_TERMS_COMPOSE") != TERMS_FILES:
+            l2b.append("the refused play on the format-2 host did not keep the host's file and its overlay")
+    old = Host(run, image, "terms-format1")
+    old.controller(secrets.token_hex(20))
+    rc, out = old.play("certification")
+    if rc != 0:
+        l2b.append(f"a fresh host with no terms file was refused, exit {rc}: {out[-600:]}")
+    else:
+        for label in ("a fresh format-1 host", "a restarted format-1 host"):
+            if old.exists(TERMS_HOST):
+                l2b.append(f"{label} holds {TERMS_HOST}")
+            if old.env().get("FBX_TERMS_COMPOSE") != "":
+                l2b.append(f"{label}: host.env FBX_TERMS_COMPOSE is {old.env().get('FBX_TERMS_COMPOSE')!r}, not empty")
+            if label.startswith("a fresh"):
+                rc, out = old.play("certification")
+                if rc != 0 or "changed=0" not in out:
+                    l2b.append(f"a second play on the format-1 host exited {rc} and was not changed=0: {out[-400:]}")
+        old.local_terms(text)
+        refused_unchanged(old, "this journal was launched without terms: wipe it first", l2, "a format-1 host given terms")
+        if old.exists(TERMS_HOST):
+            l2.append(f"the refused format-1 host holds {TERMS_HOST}")
+        rc, out = old.wipe()
+        if rc != 0:
+            l2.append(f"pilot-wipe.sh exited {rc}: {out[-400:]}")
+        rc, out = old.play("certification")
+        if rc != 0:
+            l2.append(f"after pilot-wipe.sh the play with terms exited {rc}: {out[-600:]}")
+        else:
+            terms_installed(old, text, l2, "the wiped host")
+    prod.local_terms(text)
+    before = prod.held()
+    rc, out = prod.play("production")
+    if rc == 0 or "test journals only" not in out:
+        l2.append(f"a production play with a terms file exited {rc} without saying terms launch test journals only: {out[-400:]}")
+    if prod.held() != before:
+        l2.append("the refused production play changed the host")
+    prod.no_local_terms()
+    check("L.2", "the_play_installs_the_terms_and_refuses_a_journal_launched_without_them", l2)
+    check("L.6", "the_terms_rule_runs_before_make_secrets", l6)
+    return l2b
+
+
+MAIN_FILES = "-f compose.yaml -f compose.identity.yaml -f compose.invites.yaml -f compose.cert.yaml -f compose.pilot.yaml -f compose.pilot-identity.yaml"
+MAIN_UNIT = f"""[Unit]
+Description=The fbx pilot's Compose stack
+Requires=docker.service
+After=docker.service network-online.target chrony.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=/opt/fbx/deploy
+EnvironmentFile=/opt/fbx/host.env
+ExecStart=/usr/bin/docker compose -p fbx {MAIN_FILES} up -d --no-build --remove-orphans
+ExecStop=/usr/bin/docker compose -p fbx {MAIN_FILES} down
+TimeoutStartSec=900
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target
+"""
+MAIN_CUSTODY_DROP_IN = f"""[Service]
+EnvironmentFile=/opt/fbx/custody.env
+ExecStart=
+ExecStart=/usr/bin/docker compose -p fbx {MAIN_FILES} -f compose.pilot-custody.yaml up -d --no-build --remove-orphans
+ExecStop=
+ExecStop=/usr/bin/docker compose -p fbx {MAIN_FILES} -f compose.pilot-custody.yaml down
+"""
+LOOP_DROP_IN = "[Unit]\nStartLimitIntervalSec=0\n\n[Service]\nRestartSec=1\n"
+JOURNAL_KEY = "/opt/fbx/state/secrets/master_key"
+TERMS_RECORDER = ("#!/usr/bin/python3\nimport json, os, sys\n"
+                  f"key = os.path.exists('{JOURNAL_KEY}')\n"
+                  "unit = open('/etc/systemd/system/fbx-pilot.service').read() if os.path.exists('/etc/systemd/system/fbx-pilot.service') else ''\n"
+                  f"open('/var/log/docker.calls', 'a').write(json.dumps({{'argv': sys.argv[1:], 'terms': os.path.exists('{TERMS_HOST}'), 'key': key, "
+                  "'unit_new': '$FBX_TERMS_COMPOSE' in unit}) + '\\n')\n"
+                  "sys.exit(1 if sys.argv[1:3] == ['volume', 'inspect'] or (sys.argv[1:2] == ['compose'] and 'up' in sys.argv and not key) else 0)\n")
+UPGRADED_RESET = ("systemctl stop fbx-pilot 2>/dev/null || true; systemctl reset-failed fbx-pilot 2>/dev/null || true; "
+                  "rm -rf /opt/fbx /etc/systemd/system/fbx-pilot.service.d /var/log/docker.calls; "
+                  "install -d /opt/fbx/deploy /etc/systemd/system/fbx-pilot.service.d; printf 'certification\\n' > /opt/fbx/phase; "
+                  "printf 'FBX_SECRETS=/opt/fbx/state/secrets\\n' > /opt/fbx/host.env; printf 'FBX_PRIVATE_IP=172.31.33.120\\n' > /opt/fbx/custody.env")
+CUTS_FROM = "The phase marker, written on the first run"
+CUTS_TO = "Kratos's SMTP file"
+UNIT_DONE = "The exchange's settings for this phase alone"
+CUT_HOSTS = 4
+RESTART_BOUND_S = 30
+
+
+def calls_of(host):
+    r = sh(host.name, "cat /var/log/docker.calls 2>/dev/null || true", check=False)
+    return [json.loads(line) for line in r.stdout.splitlines() if line]
+
+
+def ups(calls):
+    return [c for c in calls if c.get("argv", [])[:1] == ["compose"] and "up" in c["argv"]]
+
+
+def upgraded_host(host):
+    sh(host.name, UPGRADED_RESET)
+    for path, text in (("/etc/systemd/system/fbx-pilot.service", MAIN_UNIT),
+                       ("/etc/systemd/system/fbx-pilot.service.d/custody-listeners.conf", MAIN_CUSTODY_DROP_IN),
+                       ("/etc/systemd/system/fbx-pilot.service.d/zz-loop.conf", LOOP_DROP_IN)):
+        docker("exec", "-i", host.name, "bash", "-c", f"cat > {path}", stdin=text)
+    sh(host.name, "systemctl daemon-reload && systemctl enable fbx-pilot >/dev/null 2>&1; systemctl start --no-block fbx-pilot; sleep 3")
+    return len(ups(calls_of(host)))
+
+
+def own_restarts(host):
+    state = sh(host.name, "systemctl show -p ActiveState -p SubState --value fbx-pilot", check=False).stdout.split()
+    if "activating" not in state and "auto-restart" not in state:
+        return calls_of(host), None
+    base = len(ups(calls_of(host)))
+    for _ in range(RESTART_BOUND_S):
+        calls = calls_of(host)
+        if len(ups(calls)) >= base + 2:
+            return calls, None
+        time.sleep(1)
+    return calls_of(host), f"systemd held a restart ({state}) but ran fewer than two in {RESTART_BOUND_S} s"
+
+
+def cut_at(host, tasks, k, last, started):
+    problems = []
+    label = f"cut after {tasks[k - 1].get('name')!r}"
+    looped = upgraded_host(host)
+    if looped < 2:
+        problems.append(f"{label}: main's unit on the upgraded host restarted itself {looped} times in 3 s, so the cut proves nothing")
+    sh(host.name, ": > /var/log/docker.calls")
+    rc, out = run_play(host.name, harness_of(tasks[:k], [STUB_HANDLER]), "certification", {})
+    if rc != 0:
+        problems.append(f"{label}: the play up to the cut exited {rc}: {out[-500:]}")
+    own, stalled = own_restarts(host)
+    if stalled:
+        problems.append(f"{label}: {stalled}")
+    forced = []
+    if started:
+        sh(host.name, ": > /var/log/docker.calls; systemctl start fbx-pilot || true", check=False)
+        forced = calls_of(host)
+    sh(host.name, ": > /var/log/docker.calls; systemctl daemon-reload; systemctl restart fbx-pilot || true", check=False)
+    boot = calls_of(host)
+    for when, calls in (("by its own restart", own), ("by a start without a daemon-reload", forced),
+                        ("after a reboot or the play's restart handler (daemon-reload, then restart)", boot)):
+        for call in ups(calls):
+            if call["key"] and (TERMS_OVERLAY not in call["argv"] or not call["terms"]):
+                problems.append(f"{label}: {when} the stack started a journal without its terms: docker {' '.join(call['argv'])} (terms file there: {call['terms']})")
+            elif call["unit_new"] and not last:
+                problems.append(f"{label}: {when} the stack started after the play wrote its unit and before the terms were in place: docker {' '.join(call['argv'])}")
+    if last and not any(c["key"] and c["terms"] and TERMS_OVERLAY in c["argv"] for c in ups(boot)):
+        problems.append(f"{label}: after the whole terms placement a reboot did not start the stack with {TERMS_OVERLAY}, so the guard blocks for good: {boot}")
+    return problems
+
+
+def failed_play_keeps_the_terms(run, image):
+    tasks = flat_tasks()
+    names = [t.get("name") for t in tasks]
+    if CUTS_FROM not in names or CUTS_TO not in names or UNIT_DONE not in names:
+        check("L.7", "a_play_cut_at_any_task_never_starts_the_journal_without_its_terms", [f"the play has no task {CUTS_FROM!r}, {UNIT_DONE!r} or {CUTS_TO!r}"])
+        return
+    cuts = list(range(names.index(CUTS_FROM) + 1, names.index(CUTS_TO) + 1))
+    hosts = []
+    for i in range(CUT_HOSTS):
+        host = SystemdHost(run, image, f"terms-cut-{i}")
+        docker("exec", "-i", host.name, "bash", "-c", "cat > /usr/bin/docker; chmod 755 /usr/bin/docker", stdin=TERMS_RECORDER)
+        Host.controller(host, secrets.token_hex(20))
+        Host.local_terms(host, terms_text())
+        hosts.append(host)
+
+    def walk(i):
+        found = []
+        for k in cuts[i::CUT_HOSTS]:
+            found += cut_at(hosts[i], tasks, k, k == cuts[-1], k > names.index(UNIT_DONE))
+        return found
+
+    with ThreadPoolExecutor(CUT_HOSTS) as pool:
+        problems = [p for found in pool.map(walk, range(CUT_HOSTS)) for p in found]
+    check("L.7", "a_play_cut_at_any_task_never_starts_the_journal_without_its_terms", problems)
+
+
+READ_ONLY = {"ansible.builtin.assert", "ansible.builtin.stat", "ansible.builtin.slurp", "ansible.builtin.find", "ansible.builtin.set_fact"}
+TASK_WORDS = {"name", "when", "register", "delegate_to", "become", "quiet", "loop", "vars", "changed_when", "failed_when"}
+VOLUME_LIST = ["docker", "volume", "ls", "-q", "--filter", "name=^fbx_postgres$"]
+MANIFEST = ("{ find / -xdev \\( -path /proc -o -path /sys -o -path /dev -o -path /run -o -path /tmp -o -path /var/log -o -path /var/cache "
+            "-o -path /var/lib/docker -o -path /var/lib/containerd -o -path /root/.ansible -o -path /repo -o -name __pycache__ \\) -prune "
+            "-o -type d -printf '%p d %m %U %G\\n' -o -printf '%p %y %m %U %G %s %T@\\n'; } | sort; "
+            "find /etc /opt /root /usr/local /var/lib -xdev \\( -path /var/lib/docker -o -path /var/lib/containerd -o -path /root/.ansible "
+            "-o -name __pycache__ \\) -prune -o -type f -print0 2>/dev/null | sort -z | xargs -0 -r sha256sum; docker volume ls -q 2>/dev/null || true")
+
+
+def first_import_reads_only():
+    problems = []
+    play = yaml.safe_load((AWS / "ansible" / "pilot.yml").read_text())[0]["tasks"]
+    first = play[0].get("ansible.builtin.import_tasks") if play else None
+    if first is None or first == "pilot-common.yml" or not (AWS / "ansible" / first).is_file():
+        return [f"pilot.yml's first task is {play[0] if play else None}, not the import of its own read-only file"]
+    own = yaml.safe_load((AWS / "ansible" / first).read_text())
+    if TERMS_RULE not in [t.get("name") for t in own]:
+        problems.append(f"pilot.yml's first import {first} does not hold {TERMS_RULE!r}")
+    for task in own:
+        modules = [k for k in task if k not in TASK_WORDS]
+        listing = len(modules) == 1 and modules[0] == "ansible.builtin.command" and (task[modules[0]] or {}).get("argv") == VOLUME_LIST \
+            and task.get("changed_when") is False
+        if not listing and (len(modules) != 1 or modules[0] not in READ_ONLY):
+            problems.append(f"{first}'s task {task.get('name')!r} uses {modules}, not a read-only module")
+    return problems
+
+
+def refused_fresh_host(run, image):
+    problems = first_import_reads_only()
+    host = Host(run, image, "refusals")
+    host.controller(secrets.token_hex(20))
+    bad_custody = {"custody_listeners": {"private_ip": "10.0.0.1", "custody_leaf_keys": "a" * 64, "operator_leaf_keys": "b" * 64}}
+    cases = [
+        ("terms in production", f"umask 077; printf '%s' '{terms_text().strip()}' > {TERMS_LOCAL}", f"rm -f {TERMS_LOCAL}",
+         "production", (), {}, "test journals only"),
+        ("no invite file", f"rm -f {INVITES}", f"printf 'tester-a@example.test\\n' > {INVITES}; chmod 0600 {INVITES}",
+         "certification", (), {}, "the invite list"),
+        ("a 0644 SMTP file", f"chmod 0644 {SMTP}", f"chmod 0600 {SMTP}", "certification", (), {}, "readable by group or others"),
+        ("no pilot_domain", "true", "true", "certification", ("pilot_domain",), {}, "the play needs"),
+        ("an unknown phase", "true", "true", "staging", (), {}, "phase must be certification or production"),
+        ("malformed custody_listeners", "true", "true", "certification", (), bad_custody, "custody_listeners needs"),
+        ("a production host", "install -d /opt/fbx; printf 'production\\n' > /opt/fbx/phase", "rm -rf /opt/fbx", "certification", (), {},
+         "this is a production host"),
+        ("an unmarked host with secrets", "install -d -m 0700 /opt/fbx/state/secrets; echo key > /opt/fbx/state/secrets/master_key",
+         "rm -rf /opt/fbx", "production", (), {}, "has no phase marker but holds state"),
+        ("Docker down", "kill $(cat /var/run/docker.pid); for i in $(seq 1 30); do docker info >/dev/null 2>&1 || exit 0; sleep 1; done; exit 1",
+         "true", "certification", (), {}, "Docker did not answer"),
+    ]
+    for label, seed, undo, phase, drop, more, said in cases:
+        sh(host.name, seed)
+        before = sh(host.name, MANIFEST).stdout
+        rc, out = host.play(phase, drop=drop, **more)
+        after = sh(host.name, MANIFEST).stdout
+        if rc == 0 or said not in out:
+            problems.append(f"{label}: the play exited {rc} without saying {said!r}: {out[-400:]}")
+        if after != before:
+            changed = sorted(set(after.splitlines()) ^ set(before.splitlines()))
+            problems.append(f"{label}: the refused play changed the host: {changed[:6]}")
+        sh(host.name, undo)
+    check("L.8", "a_refused_play_changes_nothing_on_the_host", problems)
+
+
+STAGED = "/opt/fbx/state/launch-terms.json"
+SECRETS_TASK = "The secrets, made on the host once"
+PENDING = "/opt/fbx/terms-pending"
+
+
+def replaced_terms_mid_play(run, image):
+    problems = []
+    tasks = flat_tasks()
+    names = [t.get("name") for t in tasks]
+    if TERMS_RULE not in names or SECRETS_TASK not in names:
+        check("L.10", "a_terms_file_replaced_mid_play_is_refused_and_never_reaches_the_host", [f"the play has no task {TERMS_RULE!r} or {SECRETS_TASK!r}"])
+        return
+    host = Host(run, image, "terms-replaced")
+    host.controller(secrets.token_hex(20))
+    points = (("after the terms rule", names.index(TERMS_RULE) + 1, "failed to validate"),
+              ("just before make-secrets.sh", names.index(SECRETS_TASK), "changed during the play"),
+              ("just after make-secrets.sh", names.index(SECRETS_TASK) + 1, "changed during the play"))
+    for label, at, said in points:
+        text, other = terms_text(), terms_text()
+        sh(host.name, "rm -rf /opt/fbx")
+        host.local_terms(text)
+        docker("exec", "-i", host.name, "bash", "-c", "cat > /tmp/checked-terms.json", stdin=text)
+        inject = {"name": "The operator replaces the build machine's terms mid-play",
+                  "ansible.builtin.copy": {"content": other, "dest": TERMS_LOCAL, "mode": "0600"}, "delegate_to": "localhost", "become": False}
+        rc, out = run_play(host.name, harness_of(tasks[:at] + [inject] + tasks[at:], [STUB_HANDLER]), "certification", {})
+        if rc == 0 or said not in out:
+            problems.append(f"{label}: the play exited {rc} without {said!r} although the build machine's terms changed after the rule checked them: {out[-400:]}")
+        mark = json.loads(other)["operators"][0]
+        held = sh(host.name, f"grep -rlF -- {mark} /opt 2>/dev/null || true").stdout.split()
+        if held:
+            problems.append(f"{label}: the replaced terms reached the host in {held}")
+        for path in (STAGED, TERMS_HOST):
+            if host.exists(path) and sh(host.name, f"cmp -s /tmp/checked-terms.json {path}", check=False).returncode != 0:
+                problems.append(f"{label}: {path} is not the terms the rule checked")
+        if not host.exists(PENDING):
+            problems.append(f"{label}: after the refusal no {PENDING} keeps the stack from starting")
+    text, other = terms_text(), terms_text()
+    sh(host.name, "rm -rf /opt/fbx")
+    host.local_terms(text)
+    docker("exec", "-i", host.name, "bash", "-c", "cat > /tmp/checked-terms.json", stdin=text)
+    rc, out = host.play("certification")
+    if rc != 0:
+        problems.append(f"a journal host: the first play exited {rc}: {out[-400:]}")
+    else:
+        inject = {"name": "The operator replaces the build machine's terms mid-play",
+                  "ansible.builtin.copy": {"content": other, "dest": TERMS_LOCAL, "mode": "0600"}, "delegate_to": "localhost", "become": False}
+        at = names.index(TERMS_RULE) + 1
+        rc, out = run_play(host.name, harness_of(tasks[:at] + [inject] + tasks[at:], [STUB_HANDLER]), "certification", {})
+        if rc != 0:
+            problems.append(f"a journal host: a play whose source changed after the rule exited {rc} part way, after changing the host: {out[-400:]}")
+        if sh(host.name, f"cmp -s /tmp/checked-terms.json {TERMS_HOST}", check=False).returncode != 0:
+            problems.append(f"a journal host: {TERMS_HOST} is not the journal's checked terms")
+        if sh(host.name, f"grep -rlF -- {json.loads(other)['operators'][0]} /opt 2>/dev/null || true").stdout.split():
+            problems.append("a journal host: the replaced terms reached the host")
+        rc, out = host.play("certification")
+        if rc == 0 or "differ from the build machine's" not in out:
+            problems.append(f"a journal host: the next play exited {rc} without refusing the changed terms: {out[-400:]}")
+    check("L.10", "a_terms_file_replaced_mid_play_is_refused_and_never_reaches_the_host", problems)
+
+
+CRASHING_SECRETS = "#!/usr/bin/env bash\n/repo/deploy/make-secrets.sh \"$@\" || exit\nexit 1\n"
+
+
+def interrupted_first_play(run, image):
+    problems = []
+    host = Host(run, image, "terms-interrupted")
+    host.controller(secrets.token_hex(20))
+    text = terms_text()
+    host.local_terms(text)
+    docker("exec", "-i", host.name, "bash", "-c", "install -d /tmp/crash-deploy; cat > /tmp/crash-deploy/make-secrets.sh; chmod 755 /tmp/crash-deploy/make-secrets.sh",
+           stdin=CRASHING_SECRETS)
+    rc, out = host.play("certification", deploy="/tmp/crash-deploy")
+    if rc == 0 or not host.exists("/opt/fbx/state/secrets/master_key"):
+        problems.append(f"the first play with a make-secrets.sh that stops just after the secrets exited {rc} or made no master_key: {out[-600:]}")
+    rc, out = host.play("certification")
+    if rc != 0:
+        problems.append(f"the rerun after the interrupted first play exited {rc}: {out[-600:]}")
+    else:
+        terms_installed(host, text, problems, "the rerun host")
+    if host.exists("/opt/fbx/state/launch-terms.json"):
+        problems.append("the rerun left a staged copy of the terms in /opt/fbx/state")
+    check("L.9", "an_interrupted_first_play_reruns_with_its_terms", problems)
+
+
+def unit_calls(host):
+    r = sh(host.name, "cat /var/log/docker.calls 2>/dev/null; rm -f /var/log/docker.calls", check=False)
+    return [json.loads(line) for line in r.stdout.splitlines() if line]
+
+
+def compose_of(deploy, env, files):
+    args = ["docker", "compose", "-p", "fbx"]
+    for name in files:
+        args += ["-f", name]
+    r = subprocess.run([*args, "config", "--format", "json"], cwd=deploy, env=env, capture_output=True, text=True, timeout=120, check=False)
+    return (json.loads(r.stdout), None) if r.returncode == 0 else (None, r.stderr.strip()[-600:])
+
+
+def terms_mounts(model):
+    exchange = model["services"]["exchange"]
+    return (exchange.get("environment") or {}).get("FBX_LAUNCH_TERMS"), [v for v in exchange.get("volumes") or [] if v.get("target") == TERMS_TARGET]
+
+
+def unit_follows_host_env(run, image, problems):
+    custody = [t for t in play_tasks() if t.get("name") == "The custody overlay in the stack's unit"]
+    if len(custody) != 1:
+        problems.append("pilot.yml has no single task \"The custody overlay in the stack's unit\"")
+        return {}
+    drop_in = jinja2.Template(custody[0]["ansible.builtin.copy"]["content"], undefined=jinja2.StrictUndefined).render(**(custody[0].get("vars") or {}))
+    host = SystemdHost(run, image, "terms-unit")
+    sh(host.name, "install -d /opt/fbx/deploy /etc/systemd/system/fbx-pilot.service.d")
+    docker("exec", "-i", host.name, "bash", "-c", "cat > /usr/bin/docker; chmod 755 /usr/bin/docker", stdin=DOCKER_RECORDER)
+    docker("exec", "-i", host.name, "bash", "-c", "cat > /etc/systemd/system/fbx-pilot.service", stdin=(AWS / "fbx-pilot.service").read_text())
+    sh(host.name, "printf 'FBX_PRIVATE_IP=172.31.33.120\\n' > /opt/fbx/custody.env")
+    calls = {}
+    for label, line, with_custody in (("no terms", "FBX_TERMS_COMPOSE=", False), ("terms", f"FBX_TERMS_COMPOSE={TERMS_FILES}", False),
+                                      ("custody and terms", f"FBX_TERMS_COMPOSE={TERMS_FILES}", True)):
+        sh(host.name, f"printf '%s\\n' '{line}' > /opt/fbx/host.env")
+        if with_custody:
+            docker("exec", "-i", host.name, "bash", "-c", "cat > /etc/systemd/system/fbx-pilot.service.d/custody-listeners.conf", stdin=drop_in)
+        sh(host.name, "systemctl daemon-reload && systemctl restart fbx-pilot && systemctl stop fbx-pilot", check=False)
+        calls[label] = unit_calls(host)
+    want_base = [w for name in pilot_compose.ORDER for w in ("-f", name)]
+    custody_files = ["-f", "compose.pilot-custody.yaml"]
+    terms_words = TERMS_FILES.split()
+    for label, files in (("no terms", want_base), ("terms", want_base + terms_words), ("custody and terms", want_base + custody_files + terms_words)):
+        want = [["compose", "-p", "fbx", *files, "up", "-d", "--no-build", "--remove-orphans"], ["compose", "-p", "fbx", *files, "down"]]
+        if calls.get(label) != want:
+            problems.append(f"with {label} the real unit ran docker {calls.get(label)}, not {want}")
+    return {label: [c[0][i + 1] for i, w in enumerate(c[0]) if w == "-f"] for label, c in calls.items() if c}
+
+
+def terms_follow_the_hosts_file(run, image, play_problems):
+    problems = list(play_problems)
+    lists = unit_follows_host_env(run, image, problems)
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        deploy, secrets_dir, invites = tmp / "deploy", tmp / "state" / "secrets", tmp / "invites"
+        deploy.mkdir()
+        invites.mkdir()
+        (tmp / "docker").mkdir()
+        made = subprocess.run([str(DEPLOY / "make-secrets.sh"), str(secrets_dir)], capture_output=True, text=True, timeout=120, check=False)
+        if made.returncode != 0:
+            fail(f"make-secrets.sh exited {made.returncode}")
+        (secrets_dir / "launch-terms.json").write_text(terms_text())
+        for dest, src in pilot_compose.shipped().items():
+            if src.is_file():
+                shutil.copy(src, deploy / dest)
+        if TERMS_OVERLAY not in pilot_compose.shipped():
+            problems.append(f"pilot.yml does not ship {TERMS_OVERLAY}")
+        env = {**pilot_compose.host_env(secrets_dir, invites, "certification"), "FBX_PRIVATE_IP": "172.31.33.120",
+               "FBX_CUSTODY_LEAF_KEYS": "a" * 64, "FBX_OPERATOR_LEAF_KEYS": "b" * 64}
+        for label, files in lists.items():
+            model, error = compose_of(deploy, env, files)
+            if model is None:
+                problems.append(f"with {label} the unit's files do not merge: {error}")
+                continue
+            setting, mounted = terms_mounts(model)
+            if label == "no terms":
+                if setting is not None or mounted:
+                    problems.append(f"with no terms the exchange still gets FBX_LAUNCH_TERMS {setting!r} or the mount {mounted}")
+                continue
+            want = [{"type": "bind", "source": str(secrets_dir / "launch-terms.json"), "target": TERMS_TARGET, "read_only": True,
+                     "bind": {"create_host_path": False}}]
+            if setting != TERMS_TARGET or mounted != want:
+                problems.append(f"with {label} the exchange gets FBX_LAUNCH_TERMS {setting!r} and {mounted}, not {TERMS_TARGET} and {want}")
+        stand_in = tmp / "stand-in.yaml"
+        stand_in.write_text(yaml.safe_dump({"services": {"exchange": {"image": f"{run}-play", "network_mode": "none",
+                                                                      "entrypoint": ["test", "-f", TERMS_TARGET]}}}))
+        empty = tmp / "empty-secrets"
+        empty.mkdir()
+        project = f"{run}-terms"
+        if (AWS / TERMS_OVERLAY).is_file():
+            shutil.copy(AWS / TERMS_OVERLAY, tmp / TERMS_OVERLAY)
+            for label, folder, ok in (("a missing terms file", empty, False), ("the terms file", secrets_dir, True)):
+                r = subprocess.run(["docker", "compose", "-p", project, "-f", str(stand_in), "-f", str(tmp / TERMS_OVERLAY), "up", "--no-build",
+                                    "--abort-on-container-exit", "--exit-code-from", "exchange"], cwd=tmp, env={**os.environ, "FBX_SECRETS": str(folder)},
+                                   capture_output=True, text=True, timeout=BOUND_S, check=False)
+                subprocess.run(["docker", "compose", "-p", project, "-f", str(stand_in), "down", "-v"], cwd=tmp, capture_output=True, timeout=BOUND_S, check=False)
+                if ok and r.returncode != 0:
+                    problems.append(f"with {label} the overlay's start exited {r.returncode}: {(r.stdout + r.stderr)[-400:]}")
+                if not ok and (r.returncode == 0 or "bind source path does not exist" not in r.stdout + r.stderr):
+                    problems.append(f"with {label} the overlay's start exited {r.returncode} without Docker's 'bind source path does not exist': {(r.stdout + r.stderr)[-400:]}")
+                if not ok and (folder / "launch-terms.json").exists():
+                    problems.append(f"with {label} the start made {folder / 'launch-terms.json'}")
+        else:
+            problems.append(f"deploy/aws/{TERMS_OVERLAY} does not exist")
+    check("L.2b", "the_terms_overlay_follows_the_hosts_file", problems)
+
+
 def main():
     for tool in ("docker", "openssl"):
         if shutil.which(tool) is None:
@@ -557,6 +1131,11 @@ def main():
         unmarked_host_fails_closed(run, image)
         wipe_and_restart(run, image)
         resolver_off(run, image)
+        terms_follow_the_hosts_file(run, image, terms_cases(run, image, prod))
+        failed_play_keeps_the_terms(run, image)
+        refused_fresh_host(run, image)
+        interrupted_first_play(run, image)
+        replaced_terms_mid_play(run, image)
         exchange = build_exchange(run)
         images.append(exchange)
         production_refuses_keys(run, exchange)
@@ -573,7 +1152,7 @@ def main():
             print(f"FAIL {number} {name}: {'; '.join(problems)}")
         else:
             print(f"PASS {number} {name}")
-    if failed or len(results) != 9:
+    if failed or len(results) != 16:
         sys.exit(1)
 
 
