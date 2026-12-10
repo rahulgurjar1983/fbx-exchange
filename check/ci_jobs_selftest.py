@@ -412,6 +412,7 @@ TABLE_PLANTS = {
     "a full class missing a decided job": TABLE.replace('full = ["check", "deploy-records"]', 'full = ["check"]').replace('deploy = ["deploy-records"]', "deploy = []"),
     "a class naming a job the workflow does not have": TABLE.replace('deploy = ["deploy-records"]', 'deploy = ["deploy-records", "deploy-all"]').replace('full = ["check", "deploy-records"]', 'full = ["check", "deploy-records", "deploy-all"]'),
     "a full class not running a job another class runs": TABLE.replace('deploy = ["deploy-records"]', 'deploy = ["deploy-records", "fuzz-smoke"]'),
+    "a scheduled-only job that a path class also runs, so a pull request would run it": TABLE.replace("main = [", 'scheduled = ["deploy-records"]\nmain = ['),
     "a path naming a class that does not exist": TABLE + '"fuzz" = "fuzzing"\n',
     "a glob in a path": TABLE + '"specs/*.md" = "docs"\n',
     "pathspec magic in a path": TABLE + '":(glob)specs" = "docs"\n',

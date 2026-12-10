@@ -1,0 +1,11 @@
+services:
+  exchange:
+    environment:
+      FBX_LAUNCH_TERMS: /run/fbx-launch/terms.json
+    volumes:
+      - type: bind
+        source: ${FBX_SECRETS:-./secrets}/launch-terms.json
+        target: /run/fbx-launch/terms.json
+        read_only: true
+        bind:
+          create_host_path: false

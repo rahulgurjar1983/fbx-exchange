@@ -15,7 +15,8 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 fails=0
 cases=0
-all="check deploy-cert deploy-node deploy-records docker-smoke fuzz-smoke page-funds page-main quick selftests"
+all="check deploy-cert deploy-host deploy-node deploy-records docker-smoke fuzz-smoke page-funds page-main quick selftests upgrade-rehearsal"
+full_pr="check deploy-cert deploy-host deploy-node deploy-records docker-smoke fuzz-smoke page-funds page-main quick selftests"
 
 g() { git -C "$repo" -c user.name=selftest -c user.email=selftest@invalid -c commit.gpgsign=false "$@"; }
 
@@ -98,10 +99,10 @@ fresh; put deploy/front/site/app.css "body { margin: 0 }"; head="$(commit page)"
 pr "(a) only deploy/front/site/app.css: the page class, none of check, deploy or fuzz" "page-main page-funds"
 
 fresh; put deploy/front/site/index.html; head="$(commit page-index)"
-pr "the page's index.html, which the records suite's pilot front check serves and fingerprints" "page-main page-funds deploy-records"
+pr "the page's index.html, which the records suite's pilot front check serves and fingerprints" "page-main page-funds deploy-records deploy-host"
 
 fresh; put deploy/front/site/vendor/qrcode.js; head="$(commit page-vendor)"
-pr "a vendored page file, which the records suite's pilot front check serves" "page-main page-funds deploy-records"
+pr "a vendored page file, which the records suite's pilot front check serves" "page-main page-funds deploy-records deploy-host"
 
 fresh; put specs/x.md; head="$(commit docs)"
 pr "(b) only specs/x.md: the docs class" ""
@@ -113,10 +114,10 @@ fresh; put crates/fbx-api/src/http.rs changed; head="$(commit api)"
 pr "(c) crates/fbx-api/src/http.rs: Rust and the browser" "check docker-smoke page-main page-funds"
 
 fresh; put crates/fbx-io/migrations/V21__next.sql; head="$(commit migration)"
-pr "(d) crates/fbx-io/migrations/V21.sql: FULL" "$all"
+pr "(d) crates/fbx-io/migrations/V21.sql: FULL" "$full_pr"
 
 fresh; put .github/workflows/ci.yml changed; head="$(commit workflow)"
-pr "(e) .github/workflows/ci.yml: FULL" "$all"
+pr "(e) .github/workflows/ci.yml: FULL" "$full_pr"
 
 fresh; put deploy/front/site/app.css changed; put crates/fbx-api/src/http.rs changed; put specs/x.md; head="$(commit mixed)"
 pr "(f) a mixed page, API and docs change: the union" "check docker-smoke page-main page-funds"
@@ -125,40 +126,40 @@ fresh; put deploy/front/site/app.css changed; put fuzz/README.md changed; head="
 pr "(f) a mixed page and fuzz change: the union" "page-main page-funds fuzz-smoke"
 
 fresh; put newtool/run.sh; head="$(commit unknown)"
-pr "(g) an unknown new top-level path: FULL" "$all"
+pr "(g) an unknown new top-level path: FULL" "$full_pr"
 
 fresh; put specs/x.md; put newtool/run.sh; head="$(commit unknown-and-docs)"
-pr "(g) an unknown path beside a docs file: FULL" "$all"
+pr "(g) an unknown path beside a docs file: FULL" "$full_pr"
 
 fresh; put crates/fbx-core/src/lib.rs changed; head="$(commit core)"
-pr "fbx-core, matching and money: FULL" "$all"
+pr "fbx-core, matching and money: FULL" "$full_pr"
 
 fresh; put crates/fbx-api/src/internal_tls.rs; head="$(commit custody-tls)"
-pr "the custody link in fbx-api: FULL" "$all"
+pr "the custody link in fbx-api: FULL" "$full_pr"
 
 fresh; put crates/fbx-api/migrations/V3__x.sql; head="$(commit api-migration)"
-pr "a migration under fbx-api: FULL" "$all"
+pr "a migration under fbx-api: FULL" "$full_pr"
 
 fresh; put crates/fbx-api/README.md; head="$(commit crate-readme)"
 pr "a crate README, which rustdoc and clippy read: the Rust class" "check"
 
 fresh; put Cargo.lock "changed"; head="$(commit lock)"
-pr "Cargo.lock: FULL, so cargo audit and cargo deny run" "$all"
+pr "Cargo.lock: FULL, so cargo audit and cargo deny run" "$full_pr"
 
 fresh; put .cargo/config.toml "[build]"; head="$(commit cargo-config)"
-pr "a new Cargo configuration: FULL" "$all"
+pr "a new Cargo configuration: FULL" "$full_pr"
 
 fresh; printf 'true\n' >> "$repo/check/ci_changes.sh"; head="$(commit decision)"
-pr "a change to the decision script: FULL" "$all"
+pr "a change to the decision script: FULL" "$full_pr"
 
 fresh; printf '\n' >> "$repo/check/ci_classes.toml"; head="$(commit table)"
-pr "a change to the class table: FULL" "$all"
+pr "a change to the class table: FULL" "$full_pr"
 
 fresh; put check/new_helper.py; head="$(commit check-helper)"
-pr "a new file under check/ that no entry names: FULL" "$all"
+pr "a new file under check/ that no entry names: FULL" "$full_pr"
 
 fresh; put deploy/aws/main.tf changed; head="$(commit aws)"
-pr "deploy/aws: the three offline deployment suites and the checks that read deploy/aws" "deploy-records deploy-node deploy-cert docker-smoke page-main selftests"
+pr "deploy/aws: the three offline deployment suites and the checks that read deploy/aws" "deploy-records deploy-host deploy-node deploy-cert docker-smoke page-main selftests"
 
 fresh; put deploy/pilot/ansible/node.yml; head="$(commit pilot-node)"
 pr "deploy/pilot: the node suite and the cert suite, which reads it" "deploy-node deploy-cert"
@@ -170,13 +171,13 @@ fresh; put check/pilot_cert.sh; head="$(commit cert-suite)"
 pr "the cert suite's own script: that suite alone" "deploy-cert"
 
 fresh; put check/pilot_deploy.sh; head="$(commit records-suite)"
-pr "the records suite's own script: that suite alone" "deploy-records"
+pr "the records suite's own script: that suite alone" "deploy-records deploy-host"
 
 fresh; put docs/pilot-runbook.md changed; head="$(commit runbook)"
-pr "the pilot runbook, which a Rust test and the records suite read" "check deploy-records"
+pr "the pilot runbook, which a Rust test and the records suite read" "check deploy-records deploy-host"
 
 fresh; put specs/001zb-pilot-custody-deploy.md; head="$(commit plan-1zb)"
-pr "plan 1zb, which the records and cert suites read" "deploy-cert deploy-records"
+pr "plan 1zb, which the records and cert suites read" "deploy-cert deploy-records deploy-host"
 
 fresh; put check/page_e2e.py; head="$(commit page-check)"
 pr "the browser suite's driver, which the identity check imports" "page-main page-funds docker-smoke"
@@ -185,22 +186,22 @@ fresh; put fuzz/README.md changed; head="$(commit fuzz)"
 pr "fuzz/: the fuzz smoke" "fuzz-smoke"
 
 fresh; put deployx/notes.md; head="$(commit near-names)"
-pr "a name that only starts like a listed path: unknown, FULL" "$all"
+pr "a name that only starts like a listed path: unknown, FULL" "$full_pr"
 
 fresh; put specs.md; head="$(commit near-file)"
-pr "a file named like a listed directory: unknown, FULL" "$all"
+pr "a file named like a listed directory: unknown, FULL" "$full_pr"
 
 fresh; head="$(commit empty)"
-pr "an empty diff: FULL" "$all"
+pr "an empty diff: FULL" "$full_pr"
 
 fresh; head="$base"
-pr "a head equal to its base: FULL" "$all"
+pr "a head equal to its base: FULL" "$full_pr"
 
 fresh; g mv deploy/front/site/app.css crates/app.css; head="$(commit rename-out)"
-pr "a rename from the page into crates/: both paths, FULL" "$all"
+pr "a rename from the page into crates/: both paths, FULL" "$full_pr"
 
 fresh; g mv crates/fbx-core/src/lib.rs specs/lib.rs; head="$(commit rename-in)"
-pr "a rename from fbx-core into specs/: both paths, FULL" "$all"
+pr "a rename from fbx-core into specs/: both paths, FULL" "$full_pr"
 
 fresh; for i in $(seq 1 350); do put "specs/many/page-$i.md"; done; head="$(commit many-docs)"
 pr "350 docs files: the docs class" ""
@@ -212,7 +213,10 @@ fresh; put specs/001a-plan.md changed; head="$(commit behind)"; g checkout -q ma
 pr "a docs-only head behind a base that changed fbx-core: the docs class" ""
 
 fresh; g checkout -q --orphan rewritten; g rm -rqf .; mkdir -p "$repo/check"; cp "$script" "$classes" "$table" "$repo/check/"; put specs/001a-plan.md rewritten; head="$(commit force-pushed)"
-pr "a head force-pushed onto a history unrelated to its base: FULL" "$all"
+pr "a head force-pushed onto a history unrelated to its base: FULL" "$full_pr"
+
+fresh; put crates/fbx-io/migrations/V21__next.sql; head="$(commit migration-again)"
+pr "a pull request that is FULL still leaves the scheduled-only upgrade rehearsal out" "$full_pr"
 
 fresh; put specs/001a-plan.md changed; head="$(commit docs)"
 expect "a push to main with a docs-only diff: the main class alone" "quick" push "$base" "$head"
@@ -237,7 +241,7 @@ pr "a glob in the class table" fail
 fresh; put specs/001a-plan.md changed; sed -i 's/^"specs" = "docs"$/"specs" = "doc"/' "$repo/check/ci_classes.toml"; head="$(commit docs)"
 pr "a path naming a class that does not exist" fail
 
-fresh; put specs/001a-plan.md changed; sed -i '/^full = /s/, "fuzz-smoke"\]$/]/' "$repo/check/ci_classes.toml"; head="$(commit docs)"
+fresh; put specs/001a-plan.md changed; sed -i '/^full = /s/"fuzz-smoke", //' "$repo/check/ci_classes.toml"; head="$(commit docs)"
 pr "a full class that drops a job a class runs" fail
 
 fresh; put specs/001a-plan.md changed; rm "$repo/check/ci_classes.toml"; head="$(commit docs)"

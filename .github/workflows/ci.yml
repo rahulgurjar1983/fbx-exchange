@@ -80,6 +80,8 @@ jobs:
           python3 check/ci_jobs_selftest.py
           check/ci_changes_selftest.sh
           python3 -I check/ci_release_evidence_selftest.py
+          python3 -I check/deploy_split.py
+          python3 -I check/deploy_split_selftest.py
       - name: remove what this run started, even when it was cancelled (spec 1f)
         if: always()
         run: check/ci_cleanup.sh
@@ -233,7 +235,7 @@ jobs:
       - name: the test MinIO keeps a new bucket's Object Lock while buckets are listed (spec 1w, #179)
         run: check/minio_lock_race.sh
       - name: test databases live in memory and leave no volume behind (it stops MinIO, so it runs last)
-        run: check/test_db_volume_selftest.sh
+        run: check/test_db_volume_foreign_selftest.sh
       - name: remove what this run started, even when it was cancelled (spec 1f)
         if: always()
         run: check/ci_cleanup.sh
@@ -448,8 +450,56 @@ jobs:
           done
           got="$(docker exec "${pg[0]}" psql -U postgres -tAc "SHOW log_line_prefix")"
           [ "$got" = '%m [%p] %d %u ' ] || { echo "log_line_prefix is '$got', so the server log cannot name a session's database" >&2; exit 1; }
-      - name: the pilot's AWS records deployment, offline (spec 1n slice 6c)
-        run: check/pilot_deploy.sh
+      - name: the pilot's AWS records deployment, offline, Terraform, images, wrappers and fake tools (spec 1n slice 6c, issue #372)
+        run: check/pilot_deploy.sh infra
+      - name: remove what this run started, even when it was cancelled (spec 1f)
+        if: always()
+        run: check/ci_cleanup.sh
+
+  deploy-host:
+    needs: changes
+    if: ${{ !contains(fromJSON(needs.changes.outputs.skip || '[]'), 'deploy-host') }}
+    runs-on: [self-hosted, fbx-aux]
+    timeout-minutes: 50
+    env:
+      CARGO_BUILD_JOBS: "2"
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - name: this runner's slot, its own Rust, Cargo and tool homes and MinIO data (plan 1zh)
+        run: check/ci_slot.sh
+      - name: remove what an earlier cancelled run of this repo left (spec 1f)
+        run: check/ci_cleanup.sh
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: 1.96.0
+          components: rustfmt, clippy
+      - name: uv, Python, Node.js, Terraform, Ansible, shellcheck and MinIO, pinned and hash-checked (spec 1f)
+        run: check/ci_tools.sh
+        env:
+          FBX_CI_TARGET: ${{ github.event_name == 'pull_request' && 'pr' || 'main' }}
+      - name: this checkout's test PostgreSQL and MinIO on ports Docker and MinIO pick, the database writing without waiting for the disk (plan 1zh)
+        run: |
+          env_out="$(check/test_env.sh)"
+          eval "$env_out"
+          for v in FBX_TEST_DATABASE_URL FBX_TEST_S3_ENDPOINT FBX_TEST_S3_ACCESS_KEY FBX_TEST_S3_SECRET_KEY; do
+            [ -n "${!v:-}" ] || { echo "check/test_env.sh gave no $v" >&2; exit 1; }
+            echo "$v=${!v}" >> "$GITHUB_ENV"
+          done
+          mapfile -t pg < <(docker ps -q --filter "label=fbx.test-env.root=$(pwd -P)")
+          [ "${#pg[@]}" = 1 ] || { echo "found ${#pg[@]} test databases of this checkout, not 1" >&2; exit 1; }
+          echo "FBX_TEST_PG=${pg[0]}" >> "$GITHUB_ENV"
+          tmpfs="$(docker inspect -f '{{json .HostConfig.Tmpfs}}' "${pg[0]}")"
+          grep -q '"/var/lib/postgresql/data"' <<<"$tmpfs" || { echo "the test database's data is not on a tmpfs: $tmpfs" >&2; exit 1; }
+          for setting in fsync synchronous_commit full_page_writes; do
+            got="$(docker exec "${pg[0]}" psql -U postgres -tAc "SHOW $setting")"
+            [ "$got" = off ] || { echo "$setting is $got, not off" >&2; exit 1; }
+          done
+          got="$(docker exec "${pg[0]}" psql -U postgres -tAc "SHOW log_line_prefix")"
+          [ "$got" = '%m [%p] %d %u ' ] || { echo "log_line_prefix is '$got', so the server log cannot name a session's database" >&2; exit 1; }
+      - name: the pilot's AWS records deployment, offline, the host stack, front, play and rollout (spec 1n slice 6c, issue #372)
+        run: check/pilot_deploy.sh host
       - name: remove what this run started, even when it was cancelled (spec 1f)
         if: always()
         run: check/ci_cleanup.sh
@@ -587,8 +637,32 @@ jobs:
         if: always()
         run: check/ci_cleanup.sh
 
+  upgrade-rehearsal:
+    needs: changes
+    if: ${{ !contains(fromJSON(needs.changes.outputs.skip || '[]'), 'upgrade-rehearsal') }}
+    runs-on: [self-hosted, dl380]
+    timeout-minutes: 60
+    env:
+      CARGO_BUILD_JOBS: "6"
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: this runner's slot, its own Rust, Cargo and tool homes and MinIO data (plan 1zh)
+        run: check/ci_slot.sh
+      - name: remove what an earlier cancelled run of this repo left (spec 1f)
+        run: check/ci_cleanup.sh
+      - name: the rehearsal's judge turns each planted break red after a green control (plan 1zv)
+        run: python3 -I check/upgrade_rehearsal_selftest.py
+      - name: the pilot's release upgraded to this commit on its own volumes, then the same six breaks planted for real (plan 1zv)
+        run: python3 -I check/upgrade_rehearsal.py --plants
+      - name: remove what this run started, even when it was cancelled (spec 1f)
+        if: always()
+        run: check/ci_cleanup.sh
+
   ci-gate:
-    needs: [changes, docs, quick, check, selftests, docker-smoke, page-main, page-funds, deploy-records, deploy-node, deploy-cert, fuzz-smoke]
+    needs: [changes, docs, quick, check, selftests, docker-smoke, page-main, page-funds, deploy-records, deploy-host, deploy-node, deploy-cert, fuzz-smoke, upgrade-rehearsal]
     if: always()
     runs-on: [self-hosted, fbx-light]
     timeout-minutes: 5

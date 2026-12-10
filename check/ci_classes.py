@@ -9,6 +9,7 @@ HERE = Path(__file__).resolve().parent
 TABLE = HERE / "ci_classes.toml"
 FULL = "full"
 MAIN = "main"
+SCHEDULED = "scheduled"
 NOT_LITERAL = re.compile(r"[*?\[\]\\]")
 
 
@@ -52,6 +53,10 @@ def structure_problems(data):
     every = {j for jobs in classes.values() for j in jobs}
     if set(classes[FULL]) != every:
         found.append(f"class full runs {sorted(classes[FULL])}, not every job a class names {sorted(every)}")
+    for name, jobs in classes.items():
+        held = sorted(set(jobs) & set(classes.get(SCHEDULED, [])))
+        if held and name not in (FULL, SCHEDULED):
+            found.append(f"class {name!r} runs {held}, which only a scheduled or manual run may start: they are in class {SCHEDULED!r}")
     if not classes[MAIN]:
         found.append("class main runs no job, so a push to main would check nothing")
     for entry, name in paths.items():
@@ -81,7 +86,8 @@ def decide(event, files, classes, paths):
         chosen, why = {MAIN}, "a push runs the main class"
     else:
         chosen, why = {FULL}, f"a {event or 'missing'} event runs everything"
-    selected = {j for c in chosen for j in classes[c]}
+    held_back = set(classes.get(SCHEDULED, [])) if event == "pull_request" else set()
+    selected = {j for c in chosen for j in classes[c] if not (c == FULL and j in held_back)}
     skip = sorted(set(classes[FULL]) - selected)
     return sorted(chosen), sorted(selected), skip, why
 

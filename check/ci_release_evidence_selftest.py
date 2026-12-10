@@ -11,8 +11,8 @@ SCRIPT = HERE / "ci_release_evidence.sh"
 FIXTURES = HERE / "fixtures" / "ci_release_evidence"
 REPO = "repos/{owner}/{repo}"
 RUNS = f"{REPO}/actions/workflows/ci.yml/runs?branch=main&status=completed&per_page=100"
-FULL_JOBS = ["changes", "docs", "quick", "check", "selftests", "docker-smoke", "page-main", "page-funds", "deploy-records",
-             "deploy-node", "deploy-cert", "fuzz-smoke", "ci-gate"]
+FULL_JOBS = ["changes", "docs", "quick", "check", "selftests", "docker-smoke", "page-main", "page-funds", "deploy-records", "deploy-host",
+             "deploy-node", "deploy-cert", "fuzz-smoke", "upgrade-rehearsal", "ci-gate"]
 TARGET = "f83d0a087d035ce066c5c2ca1f6760834e7acd47"
 EARLIER = "e74ad09fc7f3b059769745fcf8a0b9f57710bf35"
 OLDER = "5a60e44d0cef065c5f290a42ab5a3c994d31c181"
@@ -115,6 +115,12 @@ def cases():
         {(TARGET, TARGET): compare("identical")})
     yield "a FULL run of an older workflow missing a job", "no", answers(
         recorded_with(green), {1: jobs(1, TARGET, lambda js: [j for j in js if j["name"] != "selftests"])},
+        {(TARGET, TARGET): compare("identical")})
+    yield "a FULL run whose upgrade rehearsal failed", "no", answers(
+        recorded_with(green), {1: jobs(1, TARGET, lambda js: [dict(j, conclusion="failure") if j["name"] == "upgrade-rehearsal" else j for j in js])},
+        {(TARGET, TARGET): compare("identical")})
+    yield "a FULL run with no upgrade rehearsal job", "no", answers(
+        recorded_with(green), {1: jobs(1, TARGET, lambda js: [j for j in js if j["name"] != "upgrade-rehearsal"])},
         {(TARGET, TARGET): compare("identical")})
     yield "the recorded push run's jobs, which are not the FULL class", "no", answers(
         recorded_with(green), {1: RECORDED_JOBS}, {(TARGET, TARGET): compare("identical")})
