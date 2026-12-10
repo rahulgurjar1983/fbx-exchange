@@ -331,7 +331,7 @@ gives 403 until the TOTP step makes it `aal2`.
   - **relaunch** (plan 1zb build 5, W10 below): the wipe, then the play, which in the
     certification phase copies `~/.config/fbx/pilot-launch-terms.json` to
     `/opt/fbx/state/secrets/launch-terms.json` (0400 `fbx`) and sets `FBX_LAUNCH_TERMS` in
-    `compose.pilot.yaml`. The play refuses a host that holds `master_key` and no terms file, so it
+    `deploy/aws/compose.pilot-terms.yaml`, which `FBX_TERMS_COMPOSE` in `host.env` selects. The play refuses a host that holds `master_key` and no terms file, so it
     never restarts a format-1 journal with the terms (`launch_terms.rs:157-160`). Checks L.1, L.2
     and L.4 in plan 1zb section 16.4. A wipe removes every identity, account, balance and key.
 - **Disclosure.** The page text in section 3, checked by 2.6.
