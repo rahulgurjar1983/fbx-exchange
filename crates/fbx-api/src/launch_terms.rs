@@ -196,7 +196,17 @@ mod tests {
             oracle.contains("\nSTAGES = (\"S1\", \"S2\", \"final\")\n"),
             "the oracle's stages are S1, S2 and final"
         );
-        if stage == "final" {
+        let later = oracle.contains("\nDEPOSIT_DAY_MAINNET_LATER = True\n");
+        assert!(
+            later || oracle.contains("\nDEPOSIT_DAY_MAINNET_LATER = False\n"),
+            "check/journal_lines.py states whether the mainnet-rails journals still wait for plan 1zs's slice 1"
+        );
+        let age_later = oracle.contains("\nUNPREPARED_AGE_WRITER_LATER = True\n");
+        assert!(
+            age_later || oracle.contains("\nUNPREPARED_AGE_WRITER_LATER = False\n"),
+            "check/journal_lines.py states whether the writer still waits for plan 1zs's slice 2 to enforce R1 to R3"
+        );
+        if stage == "final" && !later && !age_later {
             return;
         }
         let doc: serde_json::Value = serde_json::from_str(include_str!(
@@ -252,7 +262,7 @@ mod tests {
                 .expect("owner-only");
             match super::read(super::open(&path).expect("opens")) {
                 Ok(terms) => panic!(
-                    "{what} launches while the oracle checks the mainnet vectors at stage {stage}: {terms:?}"
+                    "{what} launches while the oracle checks the mainnet vectors at stage {stage}, deposit_day later {later}, unprepared age later {age_later}: {terms:?}"
                 ),
                 Err(refused) => assert!(
                     refused.contains("launches test journals only")
