@@ -26,8 +26,13 @@ LISTENERS = {
     "FBX_OPERATOR_LEAF_KEYS": OPERATOR_KEYS,
     "FBX_INTERNAL_CERT": f"{TLS}/internal.pem",
     "FBX_INTERNAL_KEY": f"{TLS}/internal.key",
-    "FBX_LAUNCH_TERMS": "/run/fbx-launch/terms.json",
 }
+TERMS_OVERLAY = "compose.pilot-terms.yaml"
+TERMS_WANT = {"services": {"exchange": {
+    "environment": {"FBX_LAUNCH_TERMS": "/run/fbx-launch/terms.json"},
+    "volumes": [{"type": "bind", "source": "${FBX_SECRETS:-./secrets}/launch-terms.json", "target": "/run/fbx-launch/terms.json",
+                 "read_only": True, "bind": {"create_host_path": False}}]}}}
+TERMS_WORD = "$FBX_TERMS_COMPOSE"
 DROP_IN = "/etc/systemd/system/fbx-pilot.service.d/custody-listeners.conf"
 CUSTODY_ENV = "/opt/fbx/custody.env"
 CUSTODY_ENV_KEYS = ["FBX_PRIVATE_IP", "FBX_CUSTODY_LEAF_KEYS", "FBX_OPERATOR_LEAF_KEYS"]
@@ -38,9 +43,14 @@ def check(number, name, problems):
     results.append((number, name, problems))
 
 
-def tasks():
-    play = yaml.safe_load((base.AWS / "ansible" / "pilot.yml").read_text())
-    return play[0]["tasks"]
+def tasks(path=None):
+    path = path or base.AWS / "ansible" / "pilot.yml"
+    items = yaml.safe_load(path.read_text())
+    found = []
+    for t in items[0]["tasks"] if path.name == "pilot.yml" else items:
+        name = t.get("ansible.builtin.import_tasks")
+        found += tasks(path.parent / name) if name else [t]
+    return found
 
 
 def task(name):
@@ -93,14 +103,11 @@ def keeps_plan_1x(six, seven, secrets):
                 if m_after.get(target) != mount:
                     problems.append(f"exchange's mount at {target} is {m_after.get(target)}, not plan 1x's {mount}")
             extra = sorted(set(m_after) - set(m_before))
-            if extra != sorted([TLS, "/run/fbx-launch/terms.json"]):
-                problems.append(f"exchange gains the mounts {extra}, not {TLS} and /run/fbx-launch/terms.json alone")
+            if extra != [TLS]:
+                problems.append(f"exchange gains the mounts {extra}, not {TLS} alone")
             tls = m_after.get(TLS) or {}
             if not tls.get("read_only") or tls.get("source") != str(secrets / "tls"):
                 problems.append(f"exchange does not mount {secrets / 'tls'} read-only at {TLS}: {tls}")
-            terms = m_after.get("/run/fbx-launch/terms.json") or {}
-            if not terms.get("read_only") or terms.get("source") != str(secrets / "launch-terms.json"):
-                problems.append(f"exchange does not mount {secrets / 'launch-terms.json'} read-only: {terms}")
             before = {k: v for k, v in before.items() if k not in ("environment", "volumes")}
             after = {k: v for k, v in after.items() if k not in ("environment", "volumes")}
         if before != after:
@@ -108,6 +115,24 @@ def keeps_plan_1x(six, seven, secrets):
             problems.append(f"{name} differs from plan 1x's in {changed}")
     if six.get("networks") != seven.get("networks"):
         problems.append("the networks differ from plan 1x's")
+    return problems
+
+
+def terms_overlay_alone():
+    problems = []
+    text = (base.AWS / OVERLAY).read_text()
+    for word in ("FBX_LAUNCH_TERMS", "launch-terms", "fbx-launch"):
+        if word in text:
+            problems.append(f"{OVERLAY} still names {word}: the terms leave the custody overlay (plan 1zb section 16.2, gap 1)")
+    path = base.AWS / TERMS_OVERLAY
+    if not path.is_file():
+        return [*problems, f"deploy/aws/{TERMS_OVERLAY} does not exist"]
+    got = yaml.safe_load(path.read_text())
+    if got != TERMS_WANT:
+        problems.append(f"{TERMS_OVERLAY} holds {got}, not the setting and its long-syntax mount with create_host_path false alone: {TERMS_WANT}")
+    files = base.shipped()
+    if files.get(TERMS_OVERLAY) != path:
+        problems.append(f"pilot.yml does not ship {TERMS_OVERLAY} from deploy/aws")
     return problems
 
 
@@ -152,6 +177,11 @@ def files_of(command):
     return [words[i + 1] for i, w in enumerate(words) if w == "-f"]
 
 
+def terms_word_before(command, verb):
+    words = command.split()
+    return TERMS_WORD in words and words.index(TERMS_WORD) == len(words) - len(verb.split()) - 1
+
+
 def unit_merges_seven():
     problems = []
     files = base.shipped()
@@ -176,6 +206,8 @@ def unit_merges_seven():
             problems.append(f"{key} merges {files_of(values[1])}, not {ORDER}")
         if not values[1].startswith("/usr/bin/docker compose -p fbx ") or not values[1].endswith(f" {verb}"):
             problems.append(f"{key} is {values[1]!r}, not docker compose -p fbx ... {verb}")
+        if not terms_word_before(values[1], verb):
+            problems.append(f"{key} is {values[1]!r}: it does not end its files with {TERMS_WORD}, so a host with launch terms would lose them under W6")
     if lines.get("EnvironmentFile") != [CUSTODY_ENV]:
         problems.append(f"the drop-in reads EnvironmentFile {lines.get('EnvironmentFile')}, not {CUSTODY_ENV}")
     if drop.get("when") != "custody_listeners is defined" or drop.get("notify") != "Restart the stack":
@@ -210,6 +242,12 @@ def unit_merges_seven():
             problems.append(f"the play does not run {names} in that order")
         if "The stack runs at boot" in order and any(n in order and order.index(n) > order.index("The stack runs at boot") for n in names):
             problems.append("the custody tasks run after the stack is started")
+    drops = ["The custody overlay in the stack's unit", "No custody overlay without custody_listeners"]
+    for later in ("The secrets, made on the host once", "The launch terms, 0400 to the fbx user"):
+        if later not in order:
+            problems.append(f"the play has no task {later!r}")
+        elif any(n not in order or order.index(n) > order.index(later) for n in drops):
+            problems.append(f"the play writes or removes the custody drop-in after {later!r}, so a forced restart in between starts the terms' journal from the old drop-in")
     return problems
 
 
@@ -239,12 +277,12 @@ def main():
         six, error = model(deploy, env, base.ORDER)
         seven, error7 = (None, f"the play does not ship {OVERLAY}") if not (deploy / OVERLAY).is_file() else model(deploy, env, ORDER)
         if six is None or seven is None:
-            for number, name in (("K.1", "custody_overlay_keeps_plan_1x_settings_and_adds_both_listeners"),
+            for number, name in (("L.3", "the_custody_overlay_adds_only_the_listeners"),
                                  ("K.2", "net_publishes_9443_on_the_private_address_and_9444_on_loopback_only")):
                 check(number, name, [f"the files do not merge: {error or error7}"])
         else:
-            check("K.1", "custody_overlay_keeps_plan_1x_settings_and_adds_both_listeners",
-                  keeps_plan_1x(six, seven, secrets) + refuses_without_settings(deploy, env))
+            check("L.3", "the_custody_overlay_adds_only_the_listeners",
+                  keeps_plan_1x(six, seven, secrets) + refuses_without_settings(deploy, env) + terms_overlay_alone())
             check("K.2", "net_publishes_9443_on_the_private_address_and_9444_on_loopback_only", publishes(seven, six))
     failed = 0
     for number, name, problems in sorted(results):
