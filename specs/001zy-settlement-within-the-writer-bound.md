@@ -93,9 +93,9 @@ S1 acceptance (tests fail on `main`, where V22 does not exist):
   pinned Tether contract, wrong `prev`, gaps, a launch later; and multi-line arrays with a
   recovery or upgrade at the start, middle and end, with right and wrong parent fields, a reused
   generation, and a bad line before and after the transition. Each array runs through V21 and
-  V22 in rolled-back transactions: same verdict, SQLSTATE and message. Any line one accepts and
-  the other refuses must appear in the test's named list `INTENDED_DIFFERENCES`, which is empty;
-  any other difference fails the build. About 50 s of database time (measured, section 11; the
+  V22 in rolled-back transactions: same verdict, SQLSTATE, message and inserted rows (seq,
+  generation, hash, kind, epoch, line). The test's named list `INTENDED_DIFFERENCES` holds one
+  entry, which the fuzz cannot reach (section 11); any difference in the fuzz fails the build. About 50 s of database time (measured, section 11; the
   V21 oracle alone takes about 22 s), inside the CI test step.
 - `two_appends_under_one_epoch_commit_one_and_refuse_the_other`;
   `a_takeover_waits_for_an_append_then_fences_it`; `a_bad_line_in_the_middle_writes_nothing`.
@@ -233,5 +233,40 @@ Side costs (per-call times inside the differential fuzz, 20,000 arrays):
   V21's loop. The writer sends no such array.
 - One valid 1 MiB line: V22 129-133 ms, V21 44-46 ms (the set query parses and compares the line
   several times).
-- The fuzz: 49.2 s of database time, 57.6 s for the test (before the setting: 72 s and 80 s).
+- The fuzz: 49.2-50.0 s of database time, 57.6-58.5 s for the test (before the setting: 72 s
+  and 80 s). The fixed seed makes V21 accept 6,171 of the 20,000 arrays, 4,263 of them with more
+  than one line; the test asserts both counts.
   `cargo test -p fbx-io --locked --test db -- v22_and_v21_agree_on_generated_lines --nocapture`.
+
+The one intended difference (`INTENDED_DIFFERENCES`). V22 checks the whole array before its
+fallback, so for an array V21 refuses, V22 spends the set query's time first: 134-139 µs a line
+when the first line's error is in the chain checks. A line that is not JSON stops the set query
+at once (V22 took 236 ms against V21's 206 ms for a 60,000-line array). Measured on server 1
+under the 2 s bound, with a first line whose seq is wrong:
+
+| Lines | V21 | V22 |
+| --- | --- | --- |
+| 1,000 | `FB003`, 13 ms | `FB003`, 154 ms |
+| 10,000 | `FB003`, 49 ms | `FB003`, 1,393 ms |
+| 15,000 | `FB003`, 60 ms | `FB003`, 2,008 ms |
+| 20,000 to 60,000 | `FB003`, 74-206 ms | `25P04` at the bound |
+
+So past about 15,000 lines V22 answers `25P04` where V21 answers `FB003`. This is accepted
+because:
+- only the writer role (and the owner) may call `fbx_append`;
+- the writer builds every line itself from its own chain;
+- both answers stop the writer (`Writer::handle` and `outcome` keep their stop latch on a failed
+  commit: `self.commit(tx).await?` comes before `self.stop.unlatch`);
+- a valid array of that size also outlasts the bound (V22 commits about 9,000 records in 2 s).
+The pilot's largest outcome at `FBX_BOOK_OPEN_MAX=190` is 5N + 2 = 952 records; the largest
+`BOOK_OPEN_MAX` allows (10,000) is 50,002, which outlasts the bound under V21 and V22 alike.
+Test: `an_array_v21_refuses_at_its_first_line_and_too_large_to_check_in_the_bound_times_out` pins
+`25P04` against `FB003` at 60,000 lines and V21's exact answer from V22 at 1,000.
+
+The generation lookup on a large journal. A recovery or upgrade checks that no generation start
+in the journal used its generation. The generic plan, on a synthetic 3.9 million-row journal
+(1,837 MB, analyzed, tmpfs, server 1), is `Index Scan using journal_kind_seq`,
+`kind = ANY ('{launch,region_loss_recovery,format_upgrade}')`, filter `generation = fields.g`:
+0.025 ms, reading only the generation starts (one row here). Its cost follows the number of
+generations, not the journal's size, and V21 runs the same query. A two-line append starting
+with a recovery took 9.5 ms on its first call and 1.9 ms after. No index change is needed.
