@@ -1,220 +1,266 @@
 # Plan 1zy: a full book settles inside the writer's 2 s bound (#375)
 
-Status: plan, 2026-12-10. Nothing here is built. Class A: journal, matching, timers.
-Goal: a book of at least 5,000 open orders (10,000 if reachable) clears in one batch without
-stopping the exchange, proven by measurement. `WRITER_TRANSACTION_BOUND` (2,000 ms) never widens.
-It follows plan 1zu (PR #350, branch `fix/295-bound-outcome-size`), whose section 13 measured the
-defect and whose stopgap `FBX_BOOK_OPEN_MAX=190` blocks open sign-up.
+Status: plan, revision 2, 2026-12-11. Nothing here is built. Class A: journal, matching, timers.
+Revision 1 was reviewed REDESIGN (`375-plan-codex-terra1-findings.txt`). Revision 2 has no
+recomputation: an outcome's first transaction stages all of it, later ones move it into the
+journal (5); it adds a visibility contract (6), S1's mechanics and fuzz (7), a pause budget (8).
+Goal: a book of 5,000 open orders (10,000 if reachable) clears in one batch without stopping the
+exchange, proven by measurement, with `WRITER_TRANSACTION_BOUND` (2,000 ms) never widened.
 
-## 1. The defect
+## 0. Review findings and rulings
 
-- `Writer::outcome` builds the whole outcome in one `Tx`; `Writer::commit` writes it with one
-  `SELECT fbx_append($1, $2)` (`crates/fbx-io/src/db.rs` 556-570) under the session's
-  `transaction_timeout` = `WRITER_TRANSACTION_BOUND` (`crates/fbx-budget/src/lib.rs` 260).
-- N orders that all fill write 3.5N + 1 records (code ceiling 5N + 2) at 0.55 ms of database time
-  each on server 1, so N = 2,000 fails, and `Writer::start` (`writer.rs` 507) writes the same
-  outcome again before taking requests: the exchange never comes back (1zu section 13.3).
-- SQLSTATE 25P04 maps to `Kind::Fenced` (`crates/fbx-io/src/error.rs` 108), so the log says "this
-  writer's lease has expired or been taken over", not "timeout".
-
-## 2. Where the 0.55 ms goes (step 1)
-
-Method: throwaway scripts (local branch `exp/append-profile`, never pushed, never product code)
-run on server 1 by `agent-work.sh run 1 settle-exp`, 2026-12-10, then `clean`. PostgreSQL 17.6,
-the test image's settings (tmpfs, `fsync=off`), the 21 migrations applied in order, 20,001 rows,
-then one 1zu worst-shape batch: N = 2,000, 7,001 lines (an outcome of 49,182 bytes, 2,000 fills,
-1,000 expiries, 4,000 balances; other lines 312 bytes on average). Each variant runs in `BEGIN ...
-ROLLBACK`, then `VACUUM`; 5 runs, median shown. A variant is V21's `fbx_append` with one part
-taken out; "micro" times one expression over the same 7,001 lines in one `SELECT`.
-
-| Variant (7,001 records) | median ms | µs a record | what it costs |
-| --- | --- | --- | --- |
-| V21 as deployed | 3,906 | 558 | 100% |
-| without the whole-line regular expression (V21 line 41) | 2,588 | 370 | 1,318 ms, 34% |
-| without the 5 field regexes (account, seq, gen, prev, time) | 3,513 | 502 | 393 ms, 10% |
-| without the `record_kind` lookup | 3,725 | 532 | 181 ms, 5% |
-| without the time cast and the 1970 check | 3,781 | 540 | 125 ms, 3% |
-| without the key-set subquery; without the format-2 kind list | 3,918; 4,186 | - | within run noise |
-| every check removed, loop and insert kept | 1,301 | 186 | all checks: 2,605 ms, 67% |
-| loop insert only, no parse in the function | 1,103 | 158 | |
-| the same, `kind` column and 3 expression indexes dropped | 449 | 64 | indexes and `kind`: 654 ms, 17% |
-| one `INSERT ... SELECT`, no checks | 825 | 118 | the per-row plpgsql loop: about 280 ms, 7% |
-
-Micro, per line: `line::jsonb` 7 µs (48.9 ms / 7,001); `sha256` 5 µs (32.3 ms); the whole-line
-regex 231 µs (1,620 ms), 228 µs without the outcome line, 232 µs with non-capturing groups
-`(?:`; the key-set subquery 20 µs; the time cast 8 µs.
-
-Findings:
-- One regular expression is a third of the cost: about 230 µs on a 312-byte line. Not the big
-  outcome line, not capture groups. It also repeats what 5 field regexes check again.
-- Parsing and hashing are small. A line is parsed about 4 times (the function, the `kind` column,
-  the account index, the recovery index predicate), a balance line twice more.
-- With today's indexes and no checks at all a record costs 104-118 µs (two runs).
-- Cost is linear: 35,001 records (N = 10,000) took 19,766 ms, 565 µs each.
-- The unique index on `hash` costs little warm (2,652 ms with, 2,623 ms without).
-
-Two set-based rewrites that keep the checks:
-
-| Rewrite | N = 2,000 median ms | µs a record | gain over V21 (same run) |
-| --- | --- | --- | --- |
-| `opt2`: the checks as one set query, same regex | 2,652 | 379 | 1.47x |
-| `opt3`: envelope rebuilt from the parsed values and compared as text; field formats on short strings; time by round trip through `to_char`; the body's text re-parsed and compared | 1,413 | 202 | 2.77x |
-| `opt3`, `kind` column and expression indexes dropped | 949 | 136 | 4.13x |
-| `opt3` at N = 10,000 (35,001 records) | 7,037 | 201 | linear |
-
-Pilot-shaped run (`profile.sh pilot`): 3,900,000 rows (2,575 MB) on a Docker volume on server 1's
-disk, `fsync` on, default `shared_buffers`, `--cpus 2 --memory 2g`, warm after the load, 3 runs:
-V21 4,144 ms (592 µs), committed once 4,568 ms (652 µs); `opt2` 2,836 ms (405 µs).
-
-Logs: `exp/logs/tmpfs.log`, `opt.log`, `opt3.log` on branch `exp/append-profile` (28a5918e).
-Arithmetic: `python3 -c 'print(round(3920/1413,2),round(3906/2652,2),round(3920/949,2),round(4568/7001*1000))'`.
-
-## 3. What an outcome promises today
-
-- Atomic: all records of one outcome commit in one transaction, or none (spec 1 Records 4;
-  `specs/001a-record-format-1.md`, "Records 4's order").
-- Replay rebuilds the outcome from its `outcome` record and the fills after it (`recorded_fills`,
-  `replay.rs` 818) and refuses a journal that ends early: "the journal ends before the writer's N
-  records" (`same`, `replay.rs` 201-226).
-- The archive already cuts segments by record, not transaction (1zu section 1), so the bucket can
-  already show a prefix of an outcome. A standby takes over through `Writer::start`.
-
-## 4. Candidate fixes (step 2)
-
-| | (a) cheaper append | (b) outcome in bounded parts | (c) at most K orders fill a batch |
-| --- | --- | --- | --- |
-| What changes | migration V22 `CREATE OR REPLACE FUNCTION fbx_append`: `opt3`'s set-based checks and one insert | `Writer::outcome` commits in parts of at most `OUTCOME_PART_RECORDS`; a start finishes a part-written outcome before anything else | a market rule: K orders fill, the rest wait for the next batch |
-| Journal format | none: same lines (one stricter case, section 6 S1) | no new kind; "one transaction" becomes "finished by the next writer" | new rule version: a format change at a launch or upgrade |
-| Replay, archive | unchanged | replay takes a matching prefix of an outcome only at the journal's end | replay must reproduce the rationing |
-| Standby, recovery | unchanged | takeover finishes it (same start path); no recovery inside an outcome | unchanged |
-| Gain, measured | 2.77x (4.13x if the expression indexes also go) | any N: each transaction holds at most P records | N per batch capped at K |
-| Risk class; build | A; small: one migration, a differential test | A; medium: writer, replay, start, recovery | A plus market design; large |
-
-(c) is not recommended. Rationing a uniform-price auction leaves orders priced better than the
-clearing price unfilled, which breaks the auction's main promise. Each order counts one whatever
-its size, so a flood of one-lot orders at aggressive prices takes the K places (plan 1zx's costs:
-free accounts, 20 orders each). It needs a format change and buys only what the stopgap buys.
-Also not chosen: fewer records per outcome (2N of 3.5N are balances, derivable from fills): a
-format change for at most 2.3x. A wider bound is ruled out.
-
-Build versus buy (searched 2026-12-10): TigerBeetle caps a request at 8,189-8,190 events and
-makes a larger unit atomic only as linked chains inside one request (docs.tigerbeetle.com, client
-requests). Kafka's KIP-868 writes an atomic set larger than one batch between begin and end
-markers; readers skip an unfinished set and recovery aborts it. pgledger and PostgreSQL threads
-favour set-based checks over per-row work; none bounds a large atomic write. Our journal is
-append-only under Object Lock, so a part cannot be aborted. But the `outcome` record and the
-sealed book fix every later record of that outcome, so (b) finishes instead of aborting and needs
-no marker. No library fits; (a) is PostgreSQL set-based SQL, the standard tool.
-
-## 5. The route and its numbers (step 3)
-
-Half the bound is 1,000 ms; 1zu measured 44 ms fixed. For a record cost c, one transaction holds
-N ≤ ((1,000 - 44) / c - 2) / k, k = 3.5 (worst measured) or 5 (code ceiling).
-Check: `python3 -c 'f=lambda c,k:int(((1000-44)/c-2)/k); print([f(c,k) for c in (0.558,0.202,0.104,1.0,0.36) for k in (3.5,5)])'`.
-
-| one transaction at | N, 3.5N + 2 | N, 5N + 2 |
+| Finding (review 1) | Ruling | Section |
 | --- | --- | --- |
-| 558 µs (V21, server 1) | 488 | 342 |
-| 202 µs (`opt3`, server 1) | 1,351 | 946 |
-| 104 µs (no checks at all) | 2,625 | 1,838 |
-| 1 ms (pilot today, assumed) | 272 | 190 |
-| 360 µs (pilot with V22, assumed: 1 ms / 2.77) | 758 | 530 |
+| P1 Finishing by recomputation ties recovery to the engine version | No recomputation. The first transaction stages every remaining line; any release drains it byte for byte | 5 |
+| P1 A prefix is no completion protocol; crash and truncation look alike | `outcome_pending` holds the outcome's last seq and last hash, committed with part 1; complete = staging empty and the tail hash equals it | 5.2, 5.4 |
+| P1 What the archive, confirmation, a standby, a verifier, a reader see between parts | One complete head; every consumer audited | 6 |
+| P2 S1 equivalence unproven | V22 accepts only what V21 accepts by construction; seeded differential fuzz; intended differences: none | 7 |
+| P2 Set insert: ordering, chain, concurrency | Ordinality, per-row predecessor, generation rules, an advisory lock; tests | 7 |
+| P2 "Serves nothing" too broad | Narrowed: writer commands, seals, snapshots; the HTTP gate after 5 s | 8 |
+| P2 The pause is an abuse decision | A pause budget sets the pilot bound; attack costs before and after plan 1zx | 8 |
+| Simpler route: bound the book with S1 alone | Taken as the first shipped step | 4, 9 |
 
-N = 5,000 at the ceiling needs 26,153 records/s (38 µs each); N = 10,000 needs 52,303 (19 µs).
-Check: `python3 -c 'print(round(25002/0.956),round(956/25002*1000),round(50002/0.956),round(956/50002*1000))'`.
-Even with no checks, one transaction stops near N = 1,838: (a) alone cannot meet the goal.
+## 1. The defect (from plan 1zu section 13)
 
-**Recommended: S0, then (a), then (b).** (b) makes any N fit the bound. (a) shortens the whole
-outcome, which is the time the exchange serves no request (section 8).
+One `SELECT fbx_append` (`db.rs` 556-570) writes the whole outcome under the 2,000 ms bound. N
+orders that all fill write 3.5N + 1 records (ceiling 5N + 2) at 0.55 ms each on server 1: N = 2,000
+fails, `Writer::start` (`writer.rs` 507) retries it, the exchange never returns. 25P04 maps to
+`Kind::Fenced` (`error.rs` 108), so the log blames the lease.
 
-- Part size `OUTCOME_PART_RECORDS = 500`: 280 ms at V21's 558 µs, 101 ms at `opt3`, 500 ms at
-  the 1 ms pilot assumption: at most half the bound in every case measured or assumed.
-- Whole outcome at N = 10,000, worst shape (35,002 records): 19.5 s today and 7.1 s with V22 on
-  server 1; 35.0 s today and 12.6 s with V22 at the pilot assumptions. Code ceiling with V22 on
-  server 1: 10.1 s. N = 5,000 with V22 on server 1: 3.5 s.
-  Check: `python3 -c 'print([round(r*c/1000,1) for r,c in ((35002,.558),(35002,.202),(35002,1),(35002,.36),(50002,.202),(17502,.202))])'`.
+## 2. Where the time goes (measured, revision 1)
 
-The pilot's cost is not measured. Assumption: 1 ms a record (1zm's figure); server 1 under pilot
-shape measured 652 µs committed, on an older CPU (Xeon E5620). A safe measurement: restore the
-pilot's newest snapshot and journal copy on the rehearsal rig (a t3.small, gp3, PostgreSQL 17.6
-in Docker, the rollout's images), never the live host, and run `check/outcome_commit.sh 2000`
-there, once after a host restart (cold) and once warm.
+Server 1, PostgreSQL 17.6, the test image's settings (tmpfs, `fsync=off`), V21 applied, one 1zu
+worst-shape batch of 7,001 lines; each variant in `BEGIN ... ROLLBACK`, median of 5. Scripts and
+logs: local branch `exp/append-profile` (never pushed), `exp/logs/*.log`.
 
-## 6. Slices in build order (step 4)
+| Part of V21 `fbx_append` | ms of 3,906 | µs a record |
+| --- | --- | --- |
+| The whole-line regex (V21 line 41), 228 µs a 312-byte line, capture groups or not | 1,318 | 188 |
+| 5 field regexes, `record_kind` lookup, time cast (all checks: 2,605 ms, 67%) | 699 | 100 |
+| `kind` column and 3 expression indexes | 654 | 93 |
+| Per-row plpgsql loop; parse 7 µs and hash 5 µs a line | about 280; small | 40; 12 |
 
-Each slice: failing tests first, then code, separate commits. Every test named fails on `main`.
+`opt3`, a set-based rewrite with the same checks (envelope rebuilt from the parsed values and
+compared as text, body re-parsed and compared, field formats on short strings): 1,413 ms, 202 µs
+a record, 2.77x; linear to 35,001 records (7,037 ms). Pilot-shaped (3.9 M rows, 2.6 GB, disk,
+`fsync` on, 2 CPUs, 2 GB): V21 592 µs a record, 652 µs committed; `opt2` 405 µs. In one
+transaction of 35,001 lines this shape is slow either way: V21 23.7-32.8 s, `opt3` 23.6-25.7 s
+(673-735 µs a record). S1 speeds up checks, not a large transaction's index and WAL work.
 
-**S0. A timeout says timeout.** 25P04 becomes `Kind::TransactionTimeout`: "the writer's
-transaction outlasted its transaction_timeout"; the writer still stops.
-- `an_append_past_the_transaction_bound_is_reported_as_a_timeout_not_a_lost_lease`
-  (`crates/fbx-io/tests/db.rs`): a 1 ms transaction bound, 2,000 records.
-- `a_writer_whose_outcome_times_out_stops_and_says_timeout` (`crates/fbx-server/tests/writer.rs`).
-- Wrong builds: still `Fenced`; a plain database error the service retries as a connection fault;
-  a writer that keeps serving.
+## 3. What an outcome promises
 
-**S1. V22 `fbx_append` (option a).** Same lines accepted and refused, `FB003` with V21's message
-for the first failing line; a failing cast is caught and reported as `FB003`, never another code.
-- `v22_accepts_and_refuses_exactly_the_lines_v21_does` (`crates/fbx-io/tests/db.rs`): V21's body
-  under another name; every `record_lines*.json` line, and one mutated line per V21 refusal
-  (missing or extra key, escaped hex, `seq` 1.5 and 2^53, `1e3`, time 24:00 and Feb 30, unknown
-  kind, format-2 kind in format 1, gap, wrong `prev`, generation change, a launch later) through
-  both. One stricter case, listed by the test: a line with a duplicate top-level key, which V21
-  may accept and the Rust writer never writes.
-- Measurement S1-M: `profile.sh`'s method on V22 at N = 2,000: median under 220 µs a record.
-- Wrong builds: a dropped check (its mutated line passes); a fixture line refused; rows inserted
-  out of order; a gap inside one array accepted; another error code.
+- Today: one transaction or none (spec 1 Records 4). Replay rebuilds an outcome from its record
+  and the fills after it (`replay.rs` 818) and refuses a journal that ends early (`same`, 201-226).
+- After S2: durable as a whole when its first transaction commits, complete when staging is
+  empty; nothing else is appended meanwhile, and no consumer reads past the complete head.
 
-**S2. An outcome in parts (option b).**
-- `an_outcome_larger_than_a_part_commits_in_parts`: test part size 50, 100 orders; the outcome
-  spans ⌈records / 50⌉ database transactions (`xmin` groups); on `main`, one.
-- `a_start_after_a_stop_between_parts_finishes_the_outcome_with_the_same_records`: the lease is
-  taken over after part 1; the next start writes the rest; the journal equals an uninterrupted
-  twin's byte for byte. On `main` the start refuses "the journal ends before".
-- `a_part_written_outcome_that_differs_from_its_recomputation_stops_the_start`: integrity breach.
-- `a_short_transaction_not_at_the_end_or_not_an_outcome_is_still_refused` (guard).
-- `nothing_is_written_between_the_parts_of_an_outcome_at_start`: format 2 with confirmations due;
-  the rest of the outcome precedes any `segment_confirmed`.
-- `a_recovery_cannot_start_inside_an_outcome`.
-- Wrong builds: the finish after `catch_up`; a finish that clears again at another price; a prefix
-  accepted mid-journal; a part without its lease check; a part above P.
+## 4. Options
 
-**Gate M** (after S2): `check/outcome_commit.sh 5000 10000` under `JournalBounds::PRODUCTION` on
-server 1: every outcome commits, the slowest part under 1,000 ms, the journal byte-identical to
-the patient run; then a forced timeout (one part under a 1 ms bound), a start that finishes the
-outcome, and the next batch sealed. Then the rehearsal rig at N = 5,000. Only then may
-`FBX_BOOK_OPEN_MAX` rise, to the largest N that passed there.
+| | Bound the book, S1 alone | (b) S1 + staged parts (S2) | (c) ration fills per batch |
+| --- | --- | --- | --- |
+| What | V22 `fbx_append`; `FBX_BOOK_OPEN_MAX` set so one outcome fits half the bound. Every open order is sealed into every batch (`Engine::seal`), so a book bound is a batch bound | section 5 | K orders fill, the rest wait |
+| Format | none | none: two tables, no record kind | new rule version |
+| N it buys | pilot shape 410 (`opt2` measured, plus 60 µs commit) to about 700 (`opt3`, derived 213 + 60 µs); server 1: 946; today 190 | any N; the pause sets it (section 8) | K |
+| Risk; build | A; small | A; medium | A plus market design; large |
 
-## 7. Atomicity after S2
+(c) is rejected: rationing leaves orders priced better than the clearing price unfilled, and
+one-lot floods take the K places. The reviewer's cap on admitted orders per batch is the book
+bound above, since a batch holds the whole book. Fewer records per outcome (balances are 2N of
+3.5N) needs a format change for at most 2.3x. A wider bound is ruled out.
 
-Promised: once the `outcome` record is committed, the rest of that outcome is fixed, and the next
-writer writes it before any other record. Not promised: that no reader sees a part. The archive
-and a reader of the database can see one; the bucket already can today. Replies go out after the
-last part, as now.
+Build versus buy (2026-12-10): TigerBeetle links events only inside one request of at most
+8,189-8,190; Kafka KIP-868 brackets an oversized atomic set with markers and aborts an unfinished
+one; pgledger favours set-based checks. Our journal cannot abort (append-only, Object Lock), so S2
+makes the set durable first and completes it, in plain PostgreSQL tables; no library fits.
 
-## 8. What stays unbounded
+## 5. S2: an outcome staged, then drained
 
-- The outcome's wall time: 7.1 s at N = 10,000 on server 1 with V22, about 12.6 s on the pilot
-  if the assumptions hold. No request or seal is served meanwhile; missed seals become
-  `seal_skipped`. Nothing bounds this pause.
-- The pilot's real cost a record, cold cache included, until the rig measures it.
-- A start's total time with an outcome to finish (each transaction bounded, not the sum).
+### 5.1 Tables (migration V23, owner-only, the writer role has no table grant)
 
-## 9. Decisions for the owner
+| Table | Columns | Keys |
+| --- | --- | --- |
+| `outcome_pending` | `id` (= 1), `outcome_seq`, `last_seq`, `last_hash` (32 bytes), `generation` (16 bytes), `epoch` | one row at most: one outcome is incomplete at a time |
+| `outcome_staging` | `seq`, `generation`, `line` | `seq` primary key; `seq` from `outcome_seq` + part 1 to `last_seq`, gapless |
 
-1. Outcomes "finished by the next writer" instead of one transaction. Recommended: yes.
-   Alternative: keep one transaction; the book stays near 190 orders.
-2. Order S0, S1, S2, then raise `FBX_BOOK_OPEN_MAX`. Alternative: S2 first; any N fits sooner,
-   but N = 10,000 pauses the exchange about 20 s on server 1.
-3. A finish after a crash clears the rest again from the sealed book and must equal what was
-   written, else the start fails closed. Recommended: yes. Alternative: a format change that
-   journals all fills first, as one more record kind.
-4. Rule out (c). Recommended: yes. Alternative: a rule version with rationing (section 4).
+### 5.2 Functions (SECURITY DEFINER, like `fbx_append`)
 
-## 10. Questions for a hostile reviewer
+- `fbx_append_outcome(epoch, first lines, rest lines, last_hash)`: lease check, the journal lock
+  (section 7), V22 append of the first part (the `outcome` record and up to P - 1 more), then one
+  `INSERT ... SELECT` of the rest with seq from array ordinality (no per-row checks), then the
+  `outcome_pending` row. One transaction. Refused if a pending row exists.
+- `fbx_drain(epoch, max)`: lease check, journal lock, `outcome_pending FOR UPDATE`; takes the
+  lowest `max` staged lines, appends them through V22 (every envelope and chain check), deletes
+  them; when none are left, checks the tail is (`last_seq`, `last_hash`) and deletes the pending
+  row. Returns the lines left. It reads no record body and runs no engine code.
+- While a pending row exists, `fbx_append` called by the writer role refuses with `FB003` "an
+  outcome is incomplete" (the drain uses V22's internal form), and `fbx_define_segment` refuses a
+  segment past the complete head: nothing is appended or archived between parts, at any writer.
 
-- Can a new release that clears differently meet an outcome part-written by the old one? S2 must
-  refuse, not finish; can a rollout land mid-outcome?
-- Does any reader (API history, published page, Records export, `journal_lines.py`) assume all of
-  an outcome's records exist once its `outcome` record does?
-- Is `opt3`'s text comparison as strict as V21's regex for every line, and is the corpus complete?
-- Is a pause of several seconds at N = 5,000-10,000 acceptable before open sign-up?
+### 5.3 Who drains
+
+`Writer::outcome` calls `fbx_append_outcome` then `fbx_drain` until 0, with the commit lease
+check before each. `Writer::begin` (`writer.rs` 429, after `db.renew()`, before
+`snapshot::restore` and `tail_from`) drains first; a restart and a standby's takeover use it. So
+replay always sees complete outcomes and is unchanged, and any release finishes any earlier
+release's outcome while the line grammar is one release back compatible (plan 1zn).
+
+### 5.4 Fencing and inconsistent states
+
+- Two writers: each call holds the lease row `FOR SHARE`, so a takeover waits, then the old epoch
+  fails `FB002`. Two calls under one epoch serialize on the journal lock and `FOR UPDATE`; the
+  second drains the next lines or none. `journal.seq` is the primary key: nothing lands twice.
+- Staging that does not continue the journal (first staged seq is not tail + 1, its `prev` is not
+  the tail hash, or another generation): journal and staging come from different moments, or
+  were edited. Draining would fork or drop records, so the start stops naming both positions.
+  One case is safe and handled: the journal already holds the staged lines (its row at `last_seq`
+  has `last_hash`); staging is a stale copy and is deleted.
+- A journal that ends inside an outcome with no pending row (staging lost): replay meets a proper
+  prefix, and `same` always refuses one, since the rebuilt transaction is longer. S2 names it:
+  "the journal ends inside the outcome at seq S and nothing is staged". It stops; recovery is a
+  restore of journal rows and staging from one backup.
+
+### 5.5 Backup, replication, recovery
+
+- No database replica exists. `deploy/aws/rollout/host/backup.sh` takes `pg_dump` of all but the
+  journal rows (line 66) and copies those separately (line 68): two snapshots. S2 excludes the new
+  tables from the dump and copies journal rows and both tables in one `REPEATABLE READ` session;
+  a restore loads the three, and section 5.4 catches any mismatch.
+- The records bucket never needs staging: the archive stops at the complete head (section 6).
+- A region-loss recovery (`fbx-recover-at`, not shipped, owner 2026-12-01) cuts the journal at a
+  position (`fbx-recover-at.rs` 785). It must refuse a cut past the complete head and delete both
+  tables in the same transaction; the incomplete outcome is then lost like any unarchived record.
+
+## 6. Visibility: the complete head
+
+Complete head = `outcome_seq - 1` while a pending row exists, else the journal tail.
+
+| Consumer | Where it reads | Held today? | Change |
+| --- | --- | --- | --- |
+| Archive export | `Archiver::step_until`: `db.tail()` then `generation_end`, `define_segment` (`archive.rs` 172-178) | no | read the complete head; `fbx_define_segment` refuses past it (5.2) |
+| Segment confirmation, format 2 | `confirm`, `catch_up`, `check_confirmations` (`writer.rs` 839, 789, 756) follow the archive's stops (`holds_a_format_2_outcome`, 2429) | via archive | drain before them at start (5.3) |
+| Snapshots | `Writer::snapshot` (`writer.rs` 1094) at a service turn | live yes; start after drain | V22 refuses appends while pending |
+| Replies | after the archive acknowledges (`service.rs` `unarchived`) | via archive | none |
+| API reads | history bounded by `acknowledged` (`http.rs` 7436-7465); markets at the watermark; published page via `segment_confirmed`; custody hash lookups at a verifier checkpoint (`http.rs` 272, 1979) | via archive | none. `OPENED_SQL` and `RECOVERY_SQL` are unbounded but cannot match an outcome's records |
+| Standby | takes the lease, runs `Writer::begin` | yes | drain first (5.3) |
+| Verifiers | `ArchiveReader` walk, the verifier position, Records export, `journal_lines.py`: bucket segments only | via archive | none |
+| Operator scripts | `backup.sh`, `chain.sh`, `pgstate.sh`, `record.sh`, `snapshots.sh` read the raw head | no | print the staged count and the complete head; backup as 5.5 |
+| `fbx-recover-at` | truncates the journal | no | 5.5 |
+| Any direct SQL reader | the journal table | cannot be held | runbook: rows past the complete head are not settled |
+
+## 7. S1: V22 `fbx_append`
+
+- Fast path, one set query: rows numbered by array ordinality; row i has seq = tail seq + i and
+  `prev` = sha256 of row i - 1's line (row 1: the tail hash); generation and format equal the
+  predecessor's, unless the row is a `region_loss_recovery` or `format_upgrade` whose parent
+  fields name the predecessor's generation, seq and hash and whose generation no earlier row or
+  journal generation start uses; `format_upgrade` only from format 1 to 2; `launch` only as seq 1
+  of an empty journal; plus every V21 envelope check, as in `opt3`. All rows valid: one `INSERT
+  ... SELECT ... ORDER BY` ordinality.
+- Any row invalid: V22 runs V21's row loop (kept as an internal function) on the same array, so
+  the first error, its SQLSTATE and its text are V21's by construction, and a line the fast path
+  refused but V21 accepts (the duplicate-key case of revision 1) is still accepted.
+  Safety property: the fast path accepts only lines V21 accepts. Intended differences: none.
+- Every append and drain takes `pg_advisory_xact_lock` on one journal key after the lease check.
+  Two calls under one epoch serialize; the second reads the new tail and fails `FB003` "does not
+  follow" (V21 today: `FB003` or a unique violation 23505, by timing).
+- `v22_and_v21_agree_on_generated_lines` (`crates/fbx-io/tests/db.rs`), pinned seed, 20,000
+  lines from `record_lines*.json` mutated: key order, duplicate keys, whitespace, escapes
+  (`\u0061`, `\/`), Unicode, number forms (`1.0`, `1e3`, `-0`, leading zero, 2^53), trailing
+  data, newlines, a 1 MiB body, bad dates (Feb 30, 24:00, :60, year 0000), wrong `prev`, gaps,
+  generation and format changes, arrays with the bad line first, middle, last. Each array runs
+  through V21 and V22 in rolled-back transactions: same verdict, SQLSTATE and message. About 12 s
+  of database time, inside the CI test step.
+- `two_appends_under_one_epoch_commit_one_and_refuse_the_other`; `a_takeover_waits_for_an_append_then_fences_it`;
+  `a_bad_line_in_the_middle_writes_nothing`.
+
+## 8. The pause, as a budget
+
+While an outcome settles the writer serves no command, seal or snapshot (one loop step). Measured at N = 10,000 (35,001 lines), server 1, S1 + S2, 3 runs: staging 34,501 lines 267-276 ms
+(8.2 µs a line); first transaction 552-941 ms; 70 drains of 500, median 128-154 ms, slowest 249
+ms; complete with the hash checked every run. Whole outcome 9.5-11.7 s: 271-334 µs a record.
+Pilot-shaped (same N, 2 runs each), V22: staging 569-596 ms rolled back (17 µs a line); first
+transaction, committed, 1,630-1,666 ms, over half the bound; drains median 237-250 ms, slowest
+803 ms; whole outcome 18.2-19.2 s, 521-548 µs a record. With V21: drains up to 920 ms, whole
+30.6-34.8 s. Every run completed with the hash checked. Logs: `exp/logs/stage.log` (40c25158).
+Check: `python3 -c 'print([round((f+70*m)/35001*1000) for f,m in ((941,153.5),(552,127.6),(1666,250.2),(1630,237.2))])'`.
+
+Pilot bound from a pause budget B: N = (B / c - 2) / 5 at the code ceiling, c the per-record cost.
+
+| Budget B | server 1, 334 µs | pilot-shaped, 550 µs |
+| --- | --- | --- |
+| 2 s | 1,197 | 726 |
+| 5 s | 2,993 | 1,817 |
+| 10 s | 5,987 | 3,635 |
+
+Check: `python3 -c 'print([int((B/c-2)/5) for c in (0.334,0.550) for B in (2000,5000,10000)])'`.
+So at pilot shape the goal costs pauses: N = 5,000 ceiling is 25,002 records, about 13.8 s.
+
+- Over 5 s the HTTP gate answers 503 `records_unavailable`: the loop's beat is older than `WEDGED`
+  and the oldest unarchived record older than `RECORDS_OUTAGE` (`http.rs` 2515-2522,
+  `crates/fbx-budget/src/lib.rs` 17, 65). So 10 s means every pause also shows as an outage.
+- The batch clock does not move: seals stay on the 500 ms grid. Each grid time missed during the
+  pause is journaled after it as one `seal_skipped` (reason `late`, or `records` past 5 s), in
+  transactions of 50 (`Writer::seals_skipped`, `SKIPS_PER_TRANSACTION`): about 2 per second paused.
+- Recommended: B = 2 s, so `FBX_BOOK_OPEN_MAX` = 726 until the rig measures the pilot itself.
+
+Repeating the worst pause (derived, not measured): keep M - 1 resting sells, send one buy that
+takes them all. Records grow with fills and with accounts (2 balances each). Each order is a
+request: 20 a second per account (`FBX_RATE`), 100 per address unit (plan 1zx section 0).
+- Today, with `FBX_ACCOUNT_OPEN_MAX=20`: M / 20 accounts give about 1.1 × M records; one order
+  per account gives about 3 × M records but takes M accounts, M / 200 days of the whole exchange's
+  sign-up allowance. Funds are no limit: one faucet claim pays for 1,000 one-lot orders. A repeat
+  needs the sells re-placed: M / (100 × address units) seconds.
+- After plan 1zx: the open GTC pool holds 3,750 a side and filling it takes 563 accounts and 2.8
+  days of sign-ups (1zx section 3.1); the worst batch is then about 3,751 fills plus 2 balances
+  per account, about 4,900 records, repeatable as fast as 3,750 sells can be re-placed.
+
+## 9. Slices in build order
+
+Failing tests first, then code, separate commits; each test named here fails on `main`.
+
+1. **S0** 25P04 becomes `Kind::TransactionTimeout`, "the writer's transaction outlasted its
+   transaction_timeout"; the writer still stops. `an_append_past_the_transaction_bound_is_reported_as_a_timeout_not_a_lost_lease`
+   (fbx-io), `a_writer_whose_outcome_times_out_stops_and_says_timeout` (fbx-server). Wrong
+   builds: still `Fenced`; retried as a connection fault; a writer that keeps serving.
+2. **S1** V22 and the tests of section 7. Ship it; measure on the rehearsal rig (a t3.small, gp3,
+   a restored copy of the pilot journal, never the live host) with `check/outcome_commit.sh`;
+   raise `FBX_BOOK_OPEN_MAX` to the largest N whose ceiling outcome fits half the bound there.
+3. **S2** V23 and section 5. Tests: `an_outcome_larger_than_a_part_is_staged_and_drained_in_parts`,
+   `a_start_after_a_stop_between_parts_drains_the_staged_lines_byte_for_byte`,
+   `a_start_with_staging_from_another_moment_stops_naming_both_positions`,
+   `a_start_whose_journal_ends_inside_an_outcome_with_nothing_staged_stops`,
+   `stale_staging_already_in_the_journal_is_deleted`, `nothing_is_appended_or_archived_while_an_outcome_is_incomplete`,
+   `a_takeover_drains_before_replay_and_before_any_confirmation`, `a_release_with_another_engine_drains_an_older_outcome`
+   (fixture staging, no engine call). Wrong builds: drain after `catch_up`; a drain that
+   re-clears; draining staging that does not continue the tail; archiving past the complete head;
+   staging backed up in a second snapshot.
+4. **Gate M**: `check/outcome_commit.sh 5000 10000` under `JournalBounds::PRODUCTION` on server
+   1: every outcome completes, every transaction under 1,000 ms, the journal byte-identical to the
+   patient run; a forced timeout in a drain, then a start that drains and seals the next batch.
+   The same at N = 5,000 on the rig. Then the bound rises to the section 8 value the owner picks.
+
+## 10. Decisions for the owner
+
+1. Outcomes durable at their first transaction and complete when staging is empty. Recommended:
+   yes. Alternative: one transaction, and the book stays at S1's bound (410-700).
+2. Pause budget 2 s (pilot bound 726 with S2). Alternative: 5 s (1,817; the HTTP gate's edge) or
+   10 s (3,635; each pause also shows as an outage).
+3. Order S0, S1 (raise the bound), S2. Alternative: S2 first; larger books sooner, longer pauses.
+
+## 11. Open points and what stays unbounded
+
+- **The first transaction at pilot shape.** Staging every line in the first transaction took
+  1,630-1,666 ms committed at N = 10,000 (V22), over half the bound; rolled back, staging alone
+  took 569-596 ms, so most of the rest is the commit writing about 11 MB of rows and WAL to disk.
+  Derived limit at that shape: about 40 µs a staged line, so the first transaction fits half the
+  bound up to about N = 3,800 (ceiling) or 5,400 (worst measured). Proposal to measure in S2:
+  stage the rest as one compressed array value in `outcome_pending` instead of one row a line.
+  Check: `python3 -c 'x=(1650-250)/34501; n=(1000-250)/x; print(round(x*1000,1), int((n+498)/5), int((n+498)/3.5))'`.
+- On server 1 with V21 the first transaction took up to 1,108 ms (2 of 3 runs over half) while
+  another agent shared the server: S2 needs S1.
+- Sending a 35,001-line outcome (about 11 MB) from the writer to PostgreSQL is not measured; the
+  measurements start from an array already in the database.
+- Replay of a complete journal still rebuilds every outcome with the engine, so a release that
+  clears differently cannot replay old history. True today; S2 adds no new dependency.
+- Unbounded: the pause beyond the owner's budget; the pilot's own cost until the rig; the first
+  transaction's growth with staged lines (above); direct SQL readers past the complete head (6).
