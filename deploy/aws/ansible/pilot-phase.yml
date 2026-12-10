@@ -60,6 +60,9 @@
       FBX_GID={{ fbx_user.group }}
       FBX_SEAL_INTERVAL_MS={{ seal_interval_ms | default(500) }}
       FBX_OPEN_REGISTRATION={{ 'true' if (invites_enforced | default(true)) in [false, 'false'] else 'false' }}
+      {% if account_open_max is defined %}FBX_ACCOUNT_OPEN_MAX={{ account_open_max }}
+      {% endif %}
+      FBX_BOOK_OPEN_MAX={{ pilot_book_open_max }}
       FBX_EXCHANGE_IMAGE={{ images['fbx-exchange'] }}
       FBX_MINIO_IMAGE={{ images['fbx-minio'] }}
       FBX_CHRONY_IMAGE={{ images['fbx-chrony'] }}

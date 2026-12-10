@@ -53,6 +53,7 @@ WANT_ENV = {
     "production": {"FBX_ENVIRONMENT": "production", "FBX_RETENTION_DAYS": "2557", "FBX_BACKUP_POSITION": "verifier",
                    "FBX_RECORDS_BUCKET": PRIMARY_BUCKET},
 }
+SAFE_BOOK_OPEN_MAX = "190"
 results = []
 
 
@@ -287,6 +288,25 @@ def host_env_per_phase(hosts):
             problems.append(f"{phase}: host.env FBX_INVITES_DIR={env.get('FBX_INVITES_DIR')}")
         problems += phase_exchange_env(host, phase, env)
     check("3.5", "host_env_holds_1_day_in_certification_and_2557_in_production", problems)
+
+
+def book_limit(cert, prod):
+    problems = []
+    for phase, host in (("certification", cert), ("production", prod)):
+        env = host.env()
+        if env.get("FBX_BOOK_OPEN_MAX") != SAFE_BOOK_OPEN_MAX:
+            problems.append(f"{phase}: a play with no book_open_max wrote FBX_BOOK_OPEN_MAX={env.get('FBX_BOOK_OPEN_MAX')}, not {SAFE_BOOK_OPEN_MAX}")
+        if "FBX_ACCOUNT_OPEN_MAX" in env:
+            problems.append(f"{phase}: a play with no account_open_max wrote FBX_ACCOUNT_OPEN_MAX={env['FBX_ACCOUNT_OPEN_MAX']}")
+    rc, out = cert.play("certification", book_open_max="500", account_open_max="20")
+    env = cert.env()
+    if rc != 0 or env.get("FBX_BOOK_OPEN_MAX") != "500" or env.get("FBX_ACCOUNT_OPEN_MAX") != "20":
+        problems.append(f"book_open_max=500 account_open_max=20 exited {rc} and wrote {env.get('FBX_BOOK_OPEN_MAX')} and {env.get('FBX_ACCOUNT_OPEN_MAX')}: {out[-300:]}")
+    rc, out = cert.play("certification")
+    env = cert.env()
+    if rc != 0 or env.get("FBX_BOOK_OPEN_MAX") != SAFE_BOOK_OPEN_MAX or "FBX_ACCOUNT_OPEN_MAX" in env:
+        problems.append(f"the next play with neither put back {env.get('FBX_BOOK_OPEN_MAX')} and {env.get('FBX_ACCOUNT_OPEN_MAX')}, not {SAFE_BOOK_OPEN_MAX} and none: {out[-300:]}")
+    check("3.5b", "host_env_holds_book_open_max_190_unless_the_play_names_another", problems)
 
 
 def phase_exchange_env(host, phase, env):
@@ -1107,6 +1127,7 @@ def main():
         prod.controller(secrets.token_hex(20))
         prod_first = prod.play("production")
         host_env_per_phase({"certification": (cert, cert_first), "production": (prod, prod_first)})
+        book_limit(cert, prod)
         production_refuses_certification(cert, prod)
         invite_replace(cert)
         unmarked_host_fails_closed(run, image)
@@ -1133,7 +1154,7 @@ def main():
             print(f"FAIL {number} {name}: {'; '.join(problems)}")
         else:
             print(f"PASS {number} {name}")
-    if failed or len(results) != 16:
+    if failed or len(results) != 17:
         sys.exit(1)
 
 

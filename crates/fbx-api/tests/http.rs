@@ -28,7 +28,7 @@ use fbx_journal::{
     Position, ProofAttempt, Record, RecordFormat, SNAPSHOT_FORMAT_2, Segment, SegmentKey, Spender,
     Stop, UtcMicros, walk,
 };
-use fbx_server::{Landing, Request, Writer};
+use fbx_server::{AccountOpenMax, BookOpenMax, Landing, Request, Writer};
 use fbx_test_db::Dropped;
 use rand::RngExt;
 use serde_json::{Value, json};
@@ -20532,4 +20532,89 @@ async fn an_operator_route_refuses_one_key_where_two_are_needed_a_service_cause_
         );
         assert_head(&s, head, "a refused operator record writes nothing").await;
     }
+}
+
+#[tokio::test]
+async fn an_order_past_the_book_open_limit_is_answered_book_full_and_writes_nothing() {
+    let p = parts().await;
+    let db = JournalDb::connect(&p.journal_url, "http", p.lease)
+        .await
+        .expect("the lease is free");
+    let mut writer = Writer::start(db, p.store.clone(), G1, now_micros(), TEST_CLOCK_ERROR_NS)
+        .await
+        .expect("start");
+    writer.set_book_open_max(BookOpenMax::new(1).expect("from 1 to BOOK_OPEN_MAX"));
+    let s = Box::pin(serve_writer(
+        p,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        config(),
+        writer,
+    ))
+    .await;
+    let key = trader(&s, A).await;
+    let (status, v) = s
+        .call(&key, "POST", "/v1/orders", order(1, "buy", 10_000_000, 1))
+        .await;
+    assert_eq!(
+        (status, v["reply"].as_str()),
+        (200, Some("accepted")),
+        "{v}"
+    );
+    let head = journal_head(&s).await;
+    let (status, answer) = s
+        .call(&key, "POST", "/v1/orders", order(2, "buy", 9_999_999, 1))
+        .await;
+    assert_eq!(
+        (status, answer["code"].as_str()),
+        (409, Some("book_full")),
+        "{answer}"
+    );
+    assert_head(&s, head, "a refused order writes nothing").await;
+}
+
+#[tokio::test]
+async fn an_account_at_its_open_max_is_answered_too_many_open_and_markets_shows_the_cap() {
+    let p = parts().await;
+    let db = JournalDb::connect(&p.journal_url, "http", p.lease)
+        .await
+        .expect("the lease is free");
+    let mut writer = Writer::start(db, p.store.clone(), G1, now_micros(), TEST_CLOCK_ERROR_NS)
+        .await
+        .expect("start");
+    writer.set_account_open_max(Some(AccountOpenMax::new(1).expect("from 1 to 200")));
+    let s = Box::pin(serve_writer(
+        p,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        config(),
+        writer,
+    ))
+    .await;
+    let markets = markets_of(&s).await;
+    assert_eq!(
+        (
+            markets["max_open_orders"].clone(),
+            markets["max_open_orders_next"].clone()
+        ),
+        (json!(1), Value::Null),
+        "{markets}"
+    );
+    let key = trader(&s, A).await;
+    let (status, v) = s
+        .call(&key, "POST", "/v1/orders", order(1, "buy", 10_000_000, 1))
+        .await;
+    assert_eq!(
+        (status, v["reply"].as_str()),
+        (200, Some("accepted")),
+        "{v}"
+    );
+    let head = journal_head(&s).await;
+    let (status, answer) = s
+        .call(&key, "POST", "/v1/orders", order(2, "buy", 9_999_999, 1))
+        .await;
+    assert_eq!(
+        (status, answer["code"].as_str()),
+        (409, Some("too_many_open")),
+        "{answer}"
+    );
+    assert_head(&s, head, "a refused order writes nothing").await;
 }

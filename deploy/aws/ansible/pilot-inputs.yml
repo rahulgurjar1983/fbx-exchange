@@ -26,6 +26,22 @@
     fail_msg: "invites_enforced must be true or false, not {{ invites_enforced | default(true) | to_json }}"
     quiet: true
 
+- name: account_open_max, when given, is a whole number from 1 to 200, so a typo can never refuse every order
+  ansible.builtin.assert:
+    that: account_open_max is not defined or (account_open_max | string) is match('^([1-9]|[1-9][0-9]|1[0-9][0-9]|200)$')
+    fail_msg: "account_open_max must be a whole number from 1 to 200, not {{ account_open_max | default('') | to_json }}"
+    quiet: true
+
+- name: book_open_max, when given, is a whole number from 1 to 10000, so a typo can never refuse every order
+  ansible.builtin.assert:
+    that: book_open_max is not defined or (book_open_max | string) is match('^([1-9][0-9]{0,3}|10000)$')
+    fail_msg: "book_open_max must be a whole number from 1 to 10000, not {{ book_open_max | default('') | to_json }}"
+    quiet: true
+
+- name: The book's open-order limit, 190 unless the play names one (spec 1zu section 13)
+  ansible.builtin.set_fact:
+    pilot_book_open_max: "{{ book_open_max | default(190) }}"
+
 - name: The invite list on the build machine
   ansible.builtin.stat:
     path: "{{ invites_file }}"
