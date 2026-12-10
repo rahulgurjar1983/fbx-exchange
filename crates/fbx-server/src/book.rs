@@ -1969,6 +1969,49 @@ impl Book {
         Ok(())
     }
 
+    /// Refuses, typed [`Reason::QueueFull`] and writing nothing, a cancel, modify or cancel-all
+    /// that would queue when the requests already waiting for the sealed batch's outcome and the
+    /// ones it adds are more than `queued_max` (spec 1zu section 12). A cancel or modify adds one
+    /// when its order is the account's and sealed; a cancel-all adds one for each of the
+    /// account's sealed orders. The mainnet refusals of [`Book::request`] are answered first; a
+    /// request that would not queue is left to the engine.
+    pub(crate) fn admit_queued(
+        &self,
+        request: &Request,
+        queued_max: usize,
+    ) -> Result<(), WriterError> {
+        let adds = match *request {
+            Request::Modify { account, order, .. } => {
+                self.refuse_on_mainnet()?;
+                usize::from(self.open(account, order).is_some_and(|o| o.sealed))
+            }
+            Request::Cancel { account, order } => {
+                if let Some(ledgers) = self.ledgers.as_ref() {
+                    ledgers.require_enrolled(account)?;
+                }
+                usize::from(self.open(account, order).is_some_and(|o| o.sealed))
+            }
+            Request::CancelAll(account) => {
+                if let Some(ledgers) = self.ledgers.as_ref() {
+                    ledgers.require_enrolled(account)?;
+                }
+                self.engine
+                    .open_orders(account)
+                    .iter()
+                    .filter(|o| o.sealed)
+                    .count()
+            }
+            Request::OpenAccount(_) | Request::Faucet(..) | Request::Place(_) => 0,
+        };
+        if adds > 0 && self.engine.queued_len().saturating_add(adds) > queued_max {
+            return Err(WriterError::refused_as(
+                Reason::QueueFull,
+                "the requests waiting for the sealed batch's outcome are the most the exchange lets wait",
+            ));
+        }
+        Ok(())
+    }
+
     /// Makes one request and writes its records, with the account's resulting balances.
     pub(crate) fn request(
         &mut self,

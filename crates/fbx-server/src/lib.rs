@@ -22,5 +22,5 @@ pub use ledgers::{
 pub use snapshot::FORMAT as SNAPSHOT_FORMAT;
 pub use writer::{
     AccountOpenMax, AddressAsk, BookOpenMax, Handled, Markets, PILOT_LAUNCH_LATER, PUBLISHED_PAGE,
-    RULE_VERSION, Request, Writer, pilot_launch_refusal,
+    QueuedMax, RULE_VERSION, Request, Writer, pilot_launch_refusal,
 };

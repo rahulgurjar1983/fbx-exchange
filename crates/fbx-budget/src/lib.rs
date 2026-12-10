@@ -139,6 +139,12 @@ pub const SEGMENT_BODY_MAX: usize = 4 * 1024 * 1024;
 /// An outcome's curve has at most one point per open order, so this bounds the largest record a
 /// batch writes to an eighth of [`SEGMENT_BODY_MAX`].
 pub const BOOK_OPEN_MAX: usize = 10_000;
+/// The most requests the live writer lets wait for a sealed batch's outcome (spec 1zu section 12).
+///
+/// One account's most open orders, so its cancel-all of every sealed order fits an empty queue.
+/// Each waiting request adds at most 3 records to the outcome's transaction, so the queue adds at
+/// most 600.
+pub const QUEUED_MAX: usize = 200;
 /// The shortest lease the exchange runs with: the shortest for which every path's worst gap
 /// fits, a bucket put being the longest step.
 pub const MIN_LEASE: Duration = ms(15_000);

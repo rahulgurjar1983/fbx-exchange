@@ -4879,6 +4879,7 @@ impl From<Refusal> for ApiError {
                     fbx_server::Reason::FaucetClosed => (StatusCode::CONFLICT, "faucet_closed"),
                     fbx_server::Reason::BookFull => (StatusCode::CONFLICT, "book_full"),
                     fbx_server::Reason::TooManyOpen => (StatusCode::CONFLICT, "too_many_open"),
+                    fbx_server::Reason::QueueFull => (StatusCode::CONFLICT, "queue_full"),
                 };
                 Self::new(status, code, code)
             }

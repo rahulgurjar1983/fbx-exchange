@@ -1664,6 +1664,7 @@
               "permissions",
               "price",
               "price_range",
+              "queue_full",
               "rail",
               "rail_closing",
               "range",
@@ -3082,6 +3083,12 @@
         409
       ],
       "meaning": "The price is outside the market's allowed range."
+    },
+    "queue_full": {
+      "status": [
+        409
+      ],
+      "meaning": "Too many requests are already waiting for the sealed batch's outcome. Nothing was written; send it again after the outcome."
     },
     "rail": {
       "status": [

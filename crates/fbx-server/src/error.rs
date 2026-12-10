@@ -49,6 +49,9 @@ pub enum Reason {
     /// The account already holds the most open orders the live writer takes from one account,
     /// `FBX_ACCOUNT_OPEN_MAX` (spec 1zu section 10).
     TooManyOpen,
+    /// The requests waiting for the sealed batch's outcome would pass the most the live writer
+    /// lets wait, [`fbx_budget::QUEUED_MAX`] (spec 1zu section 12).
+    QueueFull,
 }
 
 #[derive(Debug)]

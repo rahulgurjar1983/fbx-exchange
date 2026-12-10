@@ -41,6 +41,7 @@
     frozen: "your account is frozen; contact the operator",
     client_id: "this order number was already used for another request",
     book_full: "the book is full for now; cancel an open order or try again later",
+    queue_full: "too many requests are waiting for this batch's outcome; try again in a moment",
     clock: "orders paused: the clock is not trusted; cancels still work",
     insufficient: "not enough balance",
     limit: "it is over a limit for today (UTC)",
@@ -175,6 +176,7 @@
     faucet_closed: "The faucet is closed on this exchange; test funds come from the operator.",
     book_full: "The book is full for now; try again later.",
     too_many_open: "You have the most open orders an account may hold; cancel one first.",
+    queue_full: "Too many requests are waiting for the batch's outcome; try again in a moment.",
   };
   const FUNDS_REFUSED = "The exchange refused this request.";
   const BECH32 = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";

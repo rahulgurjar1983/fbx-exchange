@@ -72,6 +72,27 @@ impl BookOpenMax {
     }
 }
 
+/// A limit on the requests waiting for an outcome below [`fbx_budget::QUEUED_MAX`] (spec 1zu
+/// section 12): from 1 to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QueuedMax(usize);
+
+impl QueuedMax {
+    /// The limit of `max` waiting requests; `None` outside 1 to [`fbx_budget::QUEUED_MAX`].
+    #[must_use]
+    pub fn new(max: usize) -> Option<Self> {
+        (1..=fbx_budget::QUEUED_MAX)
+            .contains(&max)
+            .then_some(Self(max))
+    }
+
+    /// The limit.
+    #[must_use]
+    pub const fn get(self) -> usize {
+        self.0
+    }
+}
+
 /// A cap on one account's open orders that the live writer applies to a new order (spec 1zu
 /// section 10): from 1 to [`AccountOpenMax::MOST`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -164,6 +185,7 @@ pub struct Writer {
     stamp: Option<Box<Stamp>>,
     book_open_max: usize,
     account_open_max: Option<AccountOpenMax>,
+    queued_max: usize,
 }
 
 /// A trusted clock reading for a `segment_confirmed`: its time and error, or `None` while the
@@ -548,6 +570,7 @@ impl Writer {
             stamp,
             book_open_max: fbx_budget::BOOK_OPEN_MAX,
             account_open_max: None,
+            queued_max: fbx_budget::QUEUED_MAX,
         };
         writer.renew_now().await?;
         writer.found = writer.head();
@@ -577,6 +600,14 @@ impl Writer {
         self.account_open_max = max;
     }
 
+    /// Lowers the most requests that may wait for a sealed batch's outcome before the writer
+    /// refuses one that would queue with [`crate::Reason::QueueFull`]; a start sets
+    /// [`fbx_budget::QUEUED_MAX`]. Replay and a start's own outcome never check it, so requests
+    /// already queued stay queued. The exchange never calls it; tests fill a queue with it.
+    pub const fn set_queued_max(&mut self, max: QueuedMax) {
+        self.queued_max = max.get();
+    }
+
     /// Handles one request at `now`, checked against `reference`.
     ///
     /// # Errors
@@ -585,8 +616,9 @@ impl Writer {
     /// above 2^53 - 1, and with [`WriterError::is_refused`], changing nothing, if it opens an
     /// account starting with `ff`, the ledgers' prefix, that no account holds, under record
     /// format 2, or if a mainnet journal refuses it, or if it is a new order the live limits do
-    /// not take ([`crate::Reason::TooManyOpen`], [`crate::Reason::BookFull`], spec 1zu), with its
-    /// [`WriterError::reason`]. Any other failure stops the writer.
+    /// not take ([`crate::Reason::TooManyOpen`], [`crate::Reason::BookFull`], spec 1zu), or if it
+    /// would queue past the waiting requests' limit ([`crate::Reason::QueueFull`], spec 1zu
+    /// section 12), with its [`WriterError::reason`]. Any other failure stops the writer.
     pub async fn handle(
         &mut self,
         request: Request,
@@ -613,6 +645,7 @@ impl Writer {
                 },
             )?;
         }
+        self.book.admit_queued(&request, self.queued_max)?;
         let latch = self.stop.latch();
         let mut tx = Tx::new(self.chain.clone(), now);
         let answer = match self.book.request(&mut tx, request, reference) {
