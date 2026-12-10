@@ -517,7 +517,7 @@ python3 -I "$root/check/iam_param_reads.py" "$module"
 
 shellcheck "$aws/pilot-tf.sh" "$aws/pilot-play.sh" "$aws/launch-terms.sh" "$aws/push-images.sh" "$aws/pilot-iam-check.sh" "$aws/ses-smtp-key.sh" "$aws/pilot-rollout.sh" "$root/check/pilot_deploy.sh" "$root/check/push_images_selftest.sh"
 shellcheck -s bash -e SC2012 "$aws"/rollout/host/*.sh
-for f in "$aws"/rollout/*.py "$root"/check/pilot_signup_closed.py "$root"/check/pilot_rollout_smoke.py; do python3 -I -c 'import ast, sys; ast.parse(open(sys.argv[1]).read())' "$f"; done
+for f in "$aws"/rollout/*.py "$root"/check/pilot_signup_closed.py "$root"/check/pilot_signup_open.py "$root"/check/pilot_rollout_smoke.py; do python3 -I -c 'import ast, sys; ast.parse(open(sys.argv[1]).read())' "$f"; done
 shellcheck -e SC2034 "$aws/pilot-kratos-admin.sh"
 python3 -I "$root/check/pilot_feedback_selftest.py"
 shellcheck -e SC1091,SC2154 "$aws/pilot-smoke-invite.sh" "$aws/pilot-smoke-cleanup.sh" "$aws/pilot-reset-identity.sh" "$aws/pilot-feedback.sh"
