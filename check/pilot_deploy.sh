@@ -338,6 +338,13 @@ for order in "$key1 $key2" "$key2 $key1"; do
   [ "$(stat -c %a "$written")" = 600 ] || { echo "FAIL L.1 launch_terms_sh_writes_plan_1z_section_5s_file: $written is $(stat -c %a "$written"), not 0600" >&2; exit 1; }
 done
 writes "$key2" "$key1" > "$terms/out" 2>&1 || { cat "$terms/out"; echo "FAIL L.1 launch_terms_sh_writes_plan_1z_section_5s_file: a rerun with the same keys was refused" >&2; exit 1; }
+for loose in 644 640 660; do
+  chmod "$loose" "$written"
+  if writes "$key1" "$key2" > "$terms/out" 2>&1; then echo "FAIL L.1 launch_terms_sh_writes_plan_1z_section_5s_file: a rerun kept an identical file that is mode $loose" >&2; exit 1; fi
+  grep -q "not owner-only (0600)" "$terms/out" || { cat "$terms/out"; echo "FAIL L.1 launch_terms_sh_writes_plan_1z_section_5s_file: the refusal of a mode $loose file does not say it is not owner-only (0600)" >&2; exit 1; }
+  [ "$(stat -c %a "$written")" = "$loose" ] || { echo "FAIL L.1 launch_terms_sh_writes_plan_1z_section_5s_file: the refused rerun changed the mode of $written" >&2; exit 1; }
+done
+chmod 600 "$written"
 before="$(sha256sum "$written")"
 other="$(printf 'e%.0s' {1..64})"
 for refused in "$key1 $key1" "$key1" "$key1 $key2 $other" "${key1:1} $key2" "${key1^^} $key2" "${key1:1}g $key2" "$key1 $other"; do
@@ -368,7 +375,7 @@ fi
 grep -qF "another" "$written" || { echo "FAIL L.1 launch_terms_sh_writes_plan_1z_section_5s_file: the raced run replaced the other run's $written" >&2; exit 1; }
 if find "$terms/config" -name '.pilot-launch-terms.*' | grep -q .; then echo "FAIL L.1 launch_terms_sh_writes_plan_1z_section_5s_file: the raced run left its work file" >&2; exit 1; fi
 rm -f "$written"
-echo "PASS L.1 launch_terms_sh_writes_plan_1z_section_5s_file: two OpenSSL Ed25519 public keys in either order give plan 1z section 5's file with the keys rising and faucet_assets [\"USDT\"] (plan 1zb 16.2 gap 5), mode 0600, and a rerun with the same keys keeps it; equal keys, one or three keys, a key not 64 lowercase hex, other keys over an existing file are refused and write nothing, and a run whose file another run made between its check and its move is refused and leaves that file (the real binary's launch with it: L.1b in check/pilot_launch_terms_start.py)"
+echo "PASS L.1 launch_terms_sh_writes_plan_1z_section_5s_file: two OpenSSL Ed25519 public keys in either order give plan 1z section 5's file with the keys rising and faucet_assets [\"USDT\"] (plan 1zb 16.2 gap 5), mode 0600, and a rerun with the same keys keeps it only while the file is 0600 (a looser mode is refused); equal keys, one or three keys, a key not 64 lowercase hex, other keys over an existing file are refused and write nothing, and a run whose file another run made between its check and its move is refused and leaves that file (the real binary's launch with it: L.1b in check/pilot_launch_terms_start.py)"
 
 playing() { as 688090942172 env "$@" FBX_PILOT_DOMAIN=pilot.example.invalid FBX_PILOT_PHASE=certification bash "$copy/pilot-play.sh" "$commit" "${play_args[@]}"; }
 for variable in ANSIBLE_RUN_TAGS=timesync ANSIBLE_SKIP_TAGS=always ANSIBLE_CONFIG=/tmp/other.cfg ANSIBLE_INVENTORY=/tmp/other ANSIBLE_STRATEGY=debug; do
