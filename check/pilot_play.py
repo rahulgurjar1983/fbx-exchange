@@ -529,7 +529,9 @@ class SystemdHost:
         up = sh(self.name, f"for i in $(seq 1 {BOUND_S}); do s=$(systemctl is-system-running 2>/dev/null || true); "
                 "case $s in running|degraded) echo $s; exit 0 ;; esac; sleep 1; done; systemctl list-jobs; exit 1", check=False, timeout=BOUND_S + 30)
         if up.returncode != 0:
-            fail(f"systemd did not come up in the Debian 13 host {self.name}: {(up.stdout + up.stderr)[-800:]}")
+            state = docker("inspect", "-f", "{{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}} error={{.State.Error}}", self.name, check=False)
+            logs = docker("logs", "--tail", "40", self.name, check=False)
+            fail(f"systemd did not come up in the Debian 13 host {self.name}: {(up.stdout + up.stderr)[-800:]}; container {(state.stdout + state.stderr).strip()}; its last lines: {(logs.stdout + logs.stderr)[-1500:]}")
 
     def invocations(self, *units):
         r = sh(self.name, " && ".join(f"systemctl show -p InvocationID --value {u}" for u in units), check=False)
