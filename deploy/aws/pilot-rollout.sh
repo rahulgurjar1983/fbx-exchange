@@ -3,7 +3,7 @@ set -euo pipefail
 shopt -s inherit_errexit
 umask 077
 for tool in awk aws base64 bash curl cut date dig docker gh git grep mktemp paste python3 sed sha256sum sort ssh shred stat tr; do command -v "$tool" >/dev/null || { echo "$tool is required" >&2; exit 1; }; done
-usage="usage: deploy/aws/pilot-rollout.sh <rollout id> W1 <commit> | W2 | W3 | W4 | W5 | W6 | W7 | W8 <commit> [input file] | rollback | probe | all <commit> <input file> [--wait] | U1 .. U12, C1, C2 <commit> <input file> | F1 .. F3 <commit> <input file> [--wait]"
+usage="usage: deploy/aws/pilot-rollout.sh <rollout id> W1 <commit> | W2 | W3 | W4 | W5 | W6 | W7 | W8 <commit> [input file] | W8R <commit> <input file> <what was done> | rollback | probe | all <commit> <input file> [--wait] | U1 .. U12, C1, C2 <commit> <input file> | F1 .. F3 <commit> <input file> [--wait]"
 id="${1:?$usage}"
 step="${2:?$usage}"
 shift 2
@@ -260,7 +260,7 @@ else:
 PY
 }
 w8() {
-  local commit="${1:?W8 needs the commit}" ip got answer wait_s every end url outage_ms first budget="$here/../../crates/fbx-budget/src/lib.rs" signup=invited open_args=()
+  local commit="${1:?W8 needs the commit}" ip got signup=invited open_args=()
   if [ -n "${2:-}" ]; then
     signup="$(python3 -I "$here/rollout/input.py" "$2" sign_up)" || refuse "the input file $2 is not acceptable"
     for limit in book_open_max account_open_max; do
@@ -272,8 +272,7 @@ w8() {
     done_ok U1 || refuse "the input opens sign-up and U1 has not passed: U1 refuses a host with custody listeners before anything changes"
     open_args+=(invites_enforced=false)
   fi
-  outage_ms="$(sed -nE 's/^pub const RECORDS_OUTAGE: Duration = ms\(([0-9_]+)\);$/\1/p' "$budget" | tr -d _)"
-  [[ "$outage_ms" =~ ^[0-9]+$ ]] || refuse "$budget holds no RECORDS_OUTAGE in ms; W8 cannot tell how long the exchange answers before its records check"
+  records_outage
   ip="$(tf output -raw exchange_public_ip)"
   got="$(dig +short "$domain" @1.1.1.1)"
   [ "$got" = "$ip" ] || refuse "$domain resolves to [$got], not the Elastic IP; the play would start Caddy before its name works"
@@ -284,6 +283,20 @@ w8() {
   w8_poller=$!
   trap 'if [ -n "${w8_poller:-}" ]; then kill "$w8_poller" 2>/dev/null || true; fi' EXIT
   FBX_PILOT_DOMAIN="$domain" FBX_PILOT_PHASE=certification bash "$here/pilot-play.sh" "$commit" ${open_args[@]+"${open_args[@]}"} 2>&1 | tee "$rolldir/w8.log"
+  serving
+  kill "$w8_poller" 2>/dev/null || true
+  wait "$w8_poller" 2>/dev/null || true
+  w8_poller=""
+  outage "$rolldir/w8-outage.txt"
+  pass "https://$domain/ and https://$domain/v1/markets, through the front to the exchange, answer 200 with a verified certificate, and /v1/markets still does after RECORDS_OUTAGE ($outage_ms ms)"
+}
+records_outage() {
+  local budget="$here/../../crates/fbx-budget/src/lib.rs"
+  outage_ms="$(sed -nE 's/^pub const RECORDS_OUTAGE: Duration = ms\(([0-9_]+)\);$/\1/p' "$budget" | tr -d _)"
+  [[ "$outage_ms" =~ ^[0-9]+$ ]] || refuse "$budget holds no RECORDS_OUTAGE in ms; $step cannot tell how long the exchange answers before its records check"
+}
+serving() {
+  local answer wait_s every end url first
   wait_s="${FBX_PILOT_READY_WAIT:-$ready_wait_s}"
   every="${FBX_PILOT_READY_EVERY:-$ready_every_s}"
   end=$(( $(date +%s) + wait_s ))
@@ -298,11 +311,46 @@ w8() {
   while [ "$(date +%s)" -le $(( first + (outage_ms + 999) / 1000 )) ]; do sleep "$every"; done
   answer="$(curl -sS --max-time 20 -o /dev/null -w '%{http_code} %{ssl_verify_result}' "https://$domain/v1/markets")" || true
   [ "$answer" = "200 0" ] || refuse "https://$domain/v1/markets gives $answer, not 200 0, more than RECORDS_OUTAGE ($outage_ms ms) after it first answered 200 0: the exchange cannot archive its records"
-  kill "$w8_poller" 2>/dev/null || true
-  wait "$w8_poller" 2>/dev/null || true
-  w8_poller=""
-  outage "$rolldir/w8-outage.txt"
-  pass "https://$domain/ and https://$domain/v1/markets, through the front to the exchange, answer 200 with a verified certificate, and /v1/markets still does after RECORDS_OUTAGE ($outage_ms ms)"
+}
+restart_reached() { [ -f "$rolldir/w8.log" ] && grep -qF 'RUNNING HANDLER [Restart the stack]' "$rolldir/w8.log"; }
+ended_with() { grep -qE "\"step\":\"$1\",\"event\":\"end\",.*\"exit\":$2\}" "$record"; }
+w8_again() {
+  if done_ok W8 || ! restart_reached; then return 0; fi
+  if done_ok W8R; then
+    echo "FAIL W8: W8 of rollout $id failed at the stack's restart and W8R recorded its recovery by hand; its log and outage record are kept; run the same all command to go on" >&2
+  else
+    echo "FAIL W8: W8 of rollout $id reached the stack's restart and failed; a rerun would replace w8.log and w8-outage.txt with a play that changes nothing. Bring the stack back by hand if it is down (docs/pilot-runbook.md), write down what was done, then run: deploy/aws/pilot-rollout.sh $id W8R <commit> <input file> <that file>" >&2
+  fi
+  exit 44
+}
+w8r() {
+  local file="${3:?W8R needs the file that says what was done}" facts line container want ref same down back
+  roll_args "$1" "$2"
+  began W8 || refuse "W8 has not begun; there is nothing to recover"
+  ! done_ok W8 || refuse "W8 passed; there is nothing to recover"
+  restart_reached || refuse "W8's play did not reach the stack's restart; run W8 again"
+  ! done_ok W8R || refuse "W8R already recorded the recovery; run the same all command to go on"
+  [ -f "$file" ] && [ -s "$file" ] || refuse "$file is missing or empty; it says what was done to bring the stack back, with times"
+  [ -s "$rolldir/w1-images.env" ] || refuse "W1 wrote no image list"
+  records_outage
+  facts="$(host_script facts "$id")"
+  while read -r line; do
+    grep -qxF "FACT image $line" <<<"$facts" || refuse "the host's host.env does not name W1's $line"
+  done < "$rolldir/w1-images.env"
+  for container in fbx-exchange-1:fbx-exchange fbx-front-1:fbx-front fbx-net-1:fbx-front; do
+    want="$(grep -F "/${container#*:}@" "$rolldir/w1-images.env" | cut -d= -f2-)"
+    line="$(grep -F "FACT running ${container%%:*} " <<<"$facts" || true)"
+    read -r _ _ _ ref same <<<"$line"
+    [ -n "$want" ] && [ "${ref:-}" = "$want" ] && [ "${same:-}" = yes ] || refuse "${container%%:*} runs ${ref:-nothing} (image id matches: ${same:-no}), not W1's $want"
+  done
+  serving
+  back="$(date -u +%FT%T.%3NZ)"
+  down="$(sed -nE 's/^([^ ]+) live=([0-9]+)$/\1 \2/p' "$rolldir/w8-outage.txt" | awk '$2 != "200" {print $1; exit}')"
+  cp "$file" "$rolldir/w8-recovery.txt"
+  chmod 600 "$rolldir/w8-recovery.txt"
+  echo "OUTAGE /v1/live budget breached: down from ${down:-unseen}, not back by the end of W8; back by $back (W8R)" | tee -a "$rolldir/w8-outage.txt"
+  note W8R recovered ",\"budget\":\"breached\",\"down_from\":\"${down:-unseen}\",\"back_by\":\"$back\",\"recovery_sha256\":\"$(sha256sum < "$file" | cut -c1-64)\""
+  pass "W8's failed restart is recorded as recovered by hand (w8-recovery.txt), the outage budget as breached; the host runs W1's images and serves past RECORDS_OUTAGE ($outage_ms ms)"
 }
 
 json_text() { python3 -I -c 'import json, sys; print(json.dumps(sys.argv[1]))' "$1"; }
@@ -328,7 +376,7 @@ run() {
   shift
   case "$step" in
     W1 | W8) extra=",\"commit\":\"$1\"$(evidence "${1:?$step needs the commit}")" || exit 1 ;;
-    U* | C* | F*) extra=",\"commit\":\"${1:?$step needs the commit}\",\"t\":$(date +%s)" ;;
+    U* | C* | F* | W8R) extra=",\"commit\":\"${1:?$step needs the commit}\",\"t\":$(date +%s)" ;;
     W2) extra=",\"resources\":[$(sed -nE 's/^resource "([a-z0-9_]+)" "([a-z0-9_]+)".*/"\1.\2"/p' "$here/terraform/pilot/stack.tf" | paste -sd, -)]" ;;
   esac
   if [ "$step" = W8 ]; then
@@ -784,6 +832,10 @@ u7() {
   fi
   code=0
   python3 -I "$here/rollout/compare.py" "$rolldir" "$input" "$root/crates/fbx-budget/src/lib.rs" | tee "$rolldir/compare.txt" || code="${PIPESTATUS[0]}"
+  if [ "$code" != 0 ] && done_ok W8R && [ "$(grep -c '^FAIL ' "$rolldir/compare.txt")" = 1 ] && grep -q '^FAIL play' "$rolldir/compare.txt"; then
+    echo "STOP U7: every family but the play passed; W8's restart failed and was recovered by hand (W8R), so U7 is not a pass (exit 45); the read-only checks and the smoke go on" >&2
+    return 45
+  fi
   [ "$code" = 0 ] || { echo "STOP U7: the comparison failed with exit $code" >&2; return "$code"; }
   pass "the host after W8 matches the host before it, apart from what the input expects"
 }
@@ -870,6 +922,10 @@ u12() {
     echo "Kratos identities at close: none of U7's after-record lost, $new new"
     grep -h 'FACT serve_seconds' "$rolldir/after/facts.txt" || true
     echo "-- outage across W8, GET /v1/live from the operator box"; grep -h '^OUTAGE ' "$rolldir/w8-outage.txt" || echo "OUTAGE not measured"
+    if done_ok W8R; then
+      echo "-- W8's restart failed and the stack was recovered by hand (W8R): the outage budget was breached; U7 did not pass (exit 45: every family but the play passed). What was done:"
+      cat "$rolldir/w8-recovery.txt"
+    fi
     grep -h 'PLAY RECAP' -A1 "$rolldir/w8.log" || true
     echo "-- comparison (U7)"; cat "$rolldir/compare.txt"
     echo "-- routes"; cat "$rolldir/routes.txt"
@@ -903,6 +959,7 @@ u12() {
       git -C "$root" branch -D -q "$branch"
     fi
     printf 'What: records that the pilot now runs %s, so the next upgrade rehearsal starts from it.\nVerify: the nightly upgrade-rehearsal job rehearses from it; not visible on the pilot, which is already on it (rollout %s).\nExpect: one file changes, deploy/aws/pilot-release; class B, docs class for CI.\n' "$commit" "$id" > "$rolldir/release-pr-body.txt"
+    if done_ok W8R; then printf "Note: W8's restart failed and the stack was recovered by hand (W8R); the outage budget was breached and U7 did not pass. The record file says what was done.\n" >> "$rolldir/release-pr-body.txt"; fi
     url="$(cd "$root" && gh pr create --draft --base main --head "$branch" --title "pilot-release: the pilot runs ${commit:0:8}" --body-file "$rolldir/release-pr-body.txt")"
   fi
   echo "pilot-release PR #${url##*/}: $url (draft; merge it yourself)"
@@ -928,7 +985,7 @@ w1_with_retry() {
 }
 all_stopped() {
   local rc=$?
-  if [ "$rc" != 0 ] && began U6 && ! done_ok W8; then stop_watcher; fi
+  if [ "$rc" != 0 ] && began U6 && ! done_ok W8 && ! done_ok W8R; then stop_watcher; fi
 }
 all() {
   local s rc wait_flag=""
@@ -940,7 +997,11 @@ all() {
   for s in U1 U2 U3 C1 W1 U4 U5 U6 C2 W8 U7 U8 U9 U10 F1 F2 F3 U12; do
     case "$s" in
       C1) if done_ok W1; then echo "SKIP $s: W1 has ended"; continue; fi ;;
-      U5 | U6 | C2) if done_ok W8; then echo "SKIP $s: W8 has ended"; continue; fi ;;
+      U5 | U6 | C2) if done_ok W8 || done_ok W8R; then echo "SKIP $s: W8 has ended"; continue; fi ;;
+      W8) if done_ok W8R; then echo "SKIP W8: its restart failed and W8R recorded the recovery by hand"; continue; fi
+        if done_ok W8; then echo "SKIP $s: finished"; continue; fi ;;
+      U7) if done_ok W8R && ended_with U7 45; then echo "SKIP U7: compared after W8R; not a pass"; continue; fi
+        if done_ok U7; then echo "SKIP $s: finished"; continue; fi ;;
       *) if done_ok "$s"; then echo "SKIP $s: finished"; continue; fi ;;
     esac
     rc=0
@@ -949,6 +1010,10 @@ all() {
       F1 | F2 | F3) bash "$0" "$id" "$s" "$commit" "$input" ${wait_flag:+"$wait_flag"} || rc=$? ;;
       *) bash "$0" "$id" "$s" "$commit" "$input" || rc=$? ;;
     esac
+    if [ "$s" = U7 ] && [ "$rc" = 45 ] && done_ok W8R; then
+      echo "U7: not a pass (W8 recovered by hand); going on with the read-only checks and the smoke"
+      continue
+    fi
     if [ "$rc" != 0 ]; then
       echo "STOP $s: exit $rc; the journal $record shows where; run the same command again to resume" >&2
       exit "$rc"
@@ -1001,7 +1066,8 @@ case "$step" in
   W5) run w5 ;;
   W6) run w6 ;;
   W7) run w7 ;;
-  W8) if [ "$#" -ge 2 ]; then extra_args none "$@"; pin_roll "$@"; else pin "${1:?W8 needs the commit}" ""; fi; run w8 "$@" ;;
+  W8) if [ "$#" -ge 2 ]; then extra_args none "$@"; pin_roll "$@"; else pin "${1:?W8 needs the commit}" ""; fi; w8_again; run w8 "$@" ;;
+  W8R) [ "$#" = 3 ] || refuse "W8R takes the commit, the input file and the file that says what was done"; pin_roll "$1" "$2"; run w8r "$@" ;;
   W9) echo "W9 runs inside W8: Caddy asks for the certificate when the play starts it" >&2; exit 1 ;;
   rollback) rollback ;;
   probe) probe_host ;;
