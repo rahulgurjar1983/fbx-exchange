@@ -48,10 +48,41 @@ PLANTED = {
     "P": lambda: r.verify_p(["1 balance differences"]),
 }
 failures = 0
+r.save({
+    "disaster_at": 1000,
+    "first_new": {"at": 1224.6},
+    "rails_rto": {"rto_seconds": 182.2, "pause_seconds": 18.6},
+})
+r.STEPS.touch()
+r.phase_measure()
+measurement = json.loads(r.STEPS.read_text().splitlines()[-1])
+if ((measurement.get("workload"), measurement["rto_seconds"]) == ("certification journal", 224.6)
+        and not any(name in measurement for name in ("rto_with_the_pause_seconds", "rails_drill_rto_seconds", "rails_pause_seconds"))):
+    print("PASS measure: the certification journal reports only its own interval")
+else:
+    failures += 1
+    print(f"FAIL measure: expected only the certification journal's labeled 224.6 s interval: {measurement}")
+
+recovery_answer = (503, {"code": "recovering", "outcome": "not_applied"})
+opened_answer = (200, {})
+
+
+def listener_answers(answer):
+    return dict.fromkeys(("public", "custody", "operator"), answer)
+
+
+def pause_records(first):
+    return [json.dumps({"seq": seq, "kind": "rail_paused", "body": {
+        "rail": rail, "cause": "operator", "operators": [{}],
+    }}) for seq, rail in enumerate(rails.RAILS, first)]
+
+
 GOOD.update({
     "rails.recovering": lambda: rails.verify_recovering(503, {"code": "recovering", "outcome": "not_applied"}),
     "rails.open": lambda: rails.verify_open(200),
-    "rails.paused": lambda: rails.verify_paused_records([json.dumps({"kind": "rail_paused", "body": {"rail": rail, "cause": "operator", "operators": [{}]}}) for rail in rails.RAILS]),
+    "rails.paused": lambda: rails.verify_paused_records(pause_records(31), after=30),
+    "rails.listeners_closed": lambda: rails.verify_listener_probes({**listener_answers(recovery_answer), "operator": (503, "")}, recovering=True),
+    "rails.listeners_open": lambda: rails.verify_listener_probes(listener_answers(opened_answer), recovering=False),
     "rails.early": lambda: rails.verify_early_refusal(1, f"the operator listener refused it (409 Conflict): {rails.EARLY}"),
     "rails.marked": lambda: rails.verify_marker_refusal(1, f"the operator listener refused it (409 Conflict): {rails.MARKED}"),
     "rails.accepted": lambda: rails.verify_resume_accepted(0, 'journaled: {"first":true,"position":{"seq":9}}\n'),
@@ -61,7 +92,6 @@ GOOD.update({
     "rails.writable": lambda: rails.verify_writable(0, ""),
     "rails.live": lambda: rails.verify_live_recovering(200, {"state": "recovering"}),
     "rails.custody_refused": lambda: rails.verify_custody_refused(503, {"code": "recovering", "state": "recovering", "outcome": "not_applied"}),
-    "rails.custody_served": lambda: rails.verify_custody_served(200, {"withdrawals": []}),
     "rails.backed_up": lambda: rails.verify_backed_up(0, "P00 INFO: backup command end: completed successfully"),
     "rails.ahead": lambda: rails.verify_archive_ahead_of_backup(28, 9031),
     "rails.lost": lambda: rails.verify_lost([], False),
@@ -71,7 +101,9 @@ GOOD.update({
 PLANTED.update({
     "rails.recovering": lambda: rails.verify_recovering(200, {"markets": []}),
     "rails.open": lambda: rails.verify_open(503),
-    "rails.paused": lambda: rails.verify_paused_records([json.dumps({"kind": "rail_paused", "body": {"rail": rails.RAILS[0], "cause": "operator", "operators": [{}]}})]),
+    "rails.paused": lambda: rails.verify_paused_records(pause_records(28), after=30),
+    "rails.listeners_closed": lambda: rails.verify_listener_probes({**listener_answers(recovery_answer), "operator": opened_answer}, recovering=True),
+    "rails.listeners_open": lambda: rails.verify_listener_probes({**listener_answers(opened_answer), "custody": recovery_answer}, recovering=False),
     "rails.early": lambda: rails.verify_early_refusal(0, 'journaled: {"first":true}'),
     "rails.marked": lambda: rails.verify_marker_refusal(1, f"the operator listener refused it (409 Conflict): {rails.EARLY}"),
     "rails.accepted": lambda: rails.verify_resume_accepted(1, f"the operator listener refused it (409 Conflict): {rails.EARLY}"),
@@ -80,8 +112,7 @@ PLANTED.update({
     "rails.marker_absent": lambda: rails.verify_marker(0, False),
     "rails.writable": lambda: rails.verify_writable(1, "touch: cannot touch '/var/lib/fbx/probe': Permission denied"),
     "rails.live": lambda: rails.verify_live_recovering(503, {"code": "recovering", "state": "recovering"}),
-    "rails.custody_refused": lambda: rails.verify_custody_refused(200, {"withdrawals": []}),
-    "rails.custody_served": lambda: rails.verify_custody_served(503, {"code": "recovering"}),
+    "rails.custody_refused": lambda: rails.verify_custody_refused(409, {"code": "lease"}),
     "rails.backed_up": lambda: rails.verify_backed_up(0, "ERROR: [082]: WAL segment was not archived before the 120000ms timeout"),
     "rails.ahead": lambda: rails.verify_archive_ahead_of_backup(28, 28),
     "rails.lost": lambda: rails.verify_lost(["g14m_postgres"], False),
@@ -250,7 +281,7 @@ else:
     print("PASS rails: the journal load appends the vector's first lines under one lease")
 order = [name for name, _ in rails.ORDER]
 planted_for = {name: PLANTED[key] for name, key in rails.ORDER}
-for name in ("rails.R4_recovery_marked", "rails.custody_refused_while_recovering", "rails.custody_served_after_the_pauses", "rails.R4_restore_database",
+for name in ("rails.R4_recovery_marked", "rails.authorize_refused_while_running", "rails.listeners_refused_with_prebackup_pauses", "rails.listeners_served_after_fresh_pauses", "rails.R4_restore_database",
              "rails.R6_catch_up", "rails.R1_fence"):
     if name not in order:
         failures += 1
@@ -258,9 +289,15 @@ for name in ("rails.R4_recovery_marked", "rails.custody_refused_while_recovering
 if order.index("rails.R4_recovery_marked") != order.index("rails.R4_restore_database") + 1 or order.index("rails.R4_recovery_marked") > order.index("rails.R6_catch_up"):
     failures += 1
     print("FAIL rails: the marker is not checked right after R4, before R6 writes it again")
-if not order.index("rails.custody_refused_while_recovering") < order.index("rails.pause_by_tool_then_serve") < order.index("rails.custody_served_after_the_pauses"):
+required_order = [
+    "rails.authorize_refused_while_running", "rails.pause_before_backup", "rails.backup",
+    "rails.R4_restore_database", "rails.R6_catch_up", "rails.R7_verify", "rails.R8_suspend_keys",
+    "rails.listeners_refused_with_prebackup_pauses", "rails.pause_by_tool_then_serve",
+    "rails.listeners_served_after_fresh_pauses",
+]
+if [name for name in order if name in required_order] != required_order:
     failures += 1
-    print("FAIL rails: custody is not refused before the pauses and served after them")
+    print("FAIL rails: the write, pre-backup pauses, restore checks and listener probes are out of order")
 for name in order:
     ran = []
 

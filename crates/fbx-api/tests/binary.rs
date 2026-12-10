@@ -7324,8 +7324,140 @@ async fn recovering_or_open(x: &mut Exchange, wanted: (u16, &str)) {
     panic!("the markets route never answered {wanted:?}");
 }
 
+const RECOVERY_WITHDRAWALS: &str = "/internal/v1/withdrawals?rail=BTC/bitcoin";
+
+async fn recovery_get(client: &reqwest::Client, port: u16, path: &str) -> (u16, Value) {
+    let answer = client
+        .get(internal_url(port, path))
+        .send()
+        .await
+        .expect("the listener answers");
+    let status = answer.status().as_u16();
+    let body = serde_json::from_str(&answer.text().await.expect("an answer")).expect("JSON");
+    (status, body)
+}
+
+async fn recovery_pin(client: &reqwest::Client, port: u16) -> fbx_operator::Pin {
+    let identity = client
+        .get(internal_url(port, "/operator/v1/identity"))
+        .send()
+        .await
+        .expect("the operator listener answers identity");
+    assert_eq!(identity.status().as_u16(), 200);
+    fbx_operator::Pin::parse(&identity.text().await.expect("an answer"))
+        .expect("the identity is a pin")
+}
+
+async fn assert_authorize_recovers(client: &reqwest::Client, custody: u16) {
+    let authorize = client
+        .post(internal_url(custody, "/internal/v1/authorize"))
+        .header("content-type", "application/json")
+        .body(
+            json!({
+                "holder": "00000000000000000000000000000001",
+                "token": 1,
+                "id": 27,
+                "attempt": 1,
+                "kind": "send",
+                "destination": "bc1qjs22q3axflnc3p46jayf92vp7ejtr4mr0yyxme",
+                "amount": "20000",
+                "inputs_or_nonce": [{"txid": "276af67889ad6bca21a584cf9795bff67f58e383ab06bc2c06b1f58f6f068ad3", "vout": 0}],
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .expect("the custody listener answers authorize");
+    let status = authorize.status().as_u16();
+    let body: serde_json::Value =
+        serde_json::from_str(&authorize.text().await.expect("the authorize answer"))
+            .expect("a JSON answer");
+    assert_eq!(
+        (status, body["code"].as_str(), body["outcome"].as_str()),
+        (503, Some("recovering"), Some("not_applied")),
+        "custody authorize is closed while a rail runs: {body}"
+    );
+}
+
+async fn pause_running_rails(
+    x: &mut Exchange,
+    setup: &VerifierSetup,
+    marker: &Path,
+    rails: &[&str],
+) {
+    recovering_or_open(x, (503, "recovering")).await;
+    let custody = x.listening("FBX_CUSTODY_LISTEN").await.port();
+    assert_authorize_recovers(&setup.custody_client, custody).await;
+    let (status, body) = recovery_get(&setup.custody_client, custody, RECOVERY_WITHDRAWALS).await;
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (503, Some("recovering")),
+        "custody withdrawals are closed while a rail runs: {body}"
+    );
+    let (status, body) = recovery_get(&setup.custody_client, custody, "/v1/live").await;
+    assert_eq!(
+        (status, body["state"].as_str()),
+        (200, Some("recovering")),
+        "the custody listener's live says the process answers: {body}"
+    );
+    let port = x.listening("FBX_OPERATOR_LISTEN").await.port();
+    let pin = recovery_pin(&setup.operator_client, port).await;
+    for (nonce, rail) in (0x5000_u128..).zip(rails.iter().copied()) {
+        recovering_or_open(x, (503, "recovering")).await;
+        assert!(
+            marker.exists(),
+            "{rail}: the marker stays while a rail is not paused"
+        );
+        assert_eq!(
+            one_key_pause(&setup.operator_client, port, &pin, rail, nonce).await,
+            200,
+            "{rail}: one key pauses it"
+        );
+    }
+    recovering_or_open(x, (200, "")).await;
+    assert!(
+        !marker.exists(),
+        "the marker is removed when the exchange opens"
+    );
+    let (status, body) = recovery_get(&setup.custody_client, custody, RECOVERY_WITHDRAWALS).await;
+    assert_eq!(status, 200, "custody is served after the pauses: {body}");
+}
+
+async fn assert_recovery_listeners(
+    x: &mut Exchange,
+    setup: &VerifierSetup,
+    wanted: (u16, &str),
+    why: &str,
+) {
+    let public = x.addr().await;
+    let markets = markets_answer(public).await.expect("markets answers");
+    let custody = x.listening("FBX_CUSTODY_LISTEN").await.port();
+    let (status, body) = recovery_get(&setup.custody_client, custody, RECOVERY_WITHDRAWALS).await;
+    let custody = (status, body["code"].as_str().unwrap_or_default());
+    let operator = x.listening("FBX_OPERATOR_LISTEN").await.port();
+    let head = setup
+        .operator_client
+        .head(internal_url(operator, "/operator/v1/identity"))
+        .send()
+        .await
+        .expect("the operator listener answers HEAD");
+    assert_eq!(
+        (
+            (markets.0, markets.1.as_str()),
+            custody,
+            head.status().as_u16()
+        ),
+        (wanted, wanted, wanted.0),
+        "{why}"
+    );
+    if wanted.0 == 503 {
+        let (status, body) = recovery_get(&setup.operator_client, operator, "/v1/status").await;
+        assert_eq!((status, body["code"].as_str()), (503, Some("recovering")));
+    }
+}
+
 #[tokio::test]
-async fn a_restored_mainnet_journal_serves_only_after_the_operator_pauses_every_rail() {
+async fn a_restored_mainnet_journal_requires_fresh_operator_pauses() {
     let dir = tempfile::tempdir().expect("a directory");
     let data = dir.path().join("data");
     std::fs::create_dir(&data).expect("the data directory");
@@ -7344,69 +7476,72 @@ async fn a_restored_mainnet_journal_serves_only_after_the_operator_pauses_every_
     ]);
     let (_, _, _, mut x) =
         Box::pin(exchange_on_fixture((MAINNET_LINES, 0, 28), true, &settings)).await;
-    recovering_or_open(&mut x, (503, "recovering")).await;
-    let custody = x.listening("FBX_CUSTODY_LISTEN").await.port();
-    let custody_answer = |client: reqwest::Client, path: &'static str| async move {
-        let answer = client
-            .get(internal_url(custody, path))
-            .send()
-            .await
-            .expect("the custody listener answers");
-        let status = answer.status().as_u16();
-        let body: serde_json::Value =
-            serde_json::from_str(&answer.text().await.expect("an answer")).expect("a JSON answer");
-        (status, body)
-    };
-    let (status, body) = custody_answer(
-        setup.custody_client.clone(),
-        "/internal/v1/withdrawals?rail=BTC/bitcoin",
+    let marker = data.join("recovery-pending");
+    let rails = ["BTC/bitcoin", "ETH/ethereum", "USDT/ethereum"];
+    pause_running_rails(&mut x, &setup, &marker, &rails).await;
+    x.killed().await;
+
+    fbx_api::recovery::mark(&data).expect("mark a restore of the already-paused journal");
+    x.start_again(SYNCED).await;
+    let operator = &setup.operator_client;
+    let operator_port = x.listening("FBX_OPERATOR_LISTEN").await.port();
+    let pin = recovery_pin(operator, operator_port).await;
+    let closed = (503, "recovering");
+    assert_recovery_listeners(
+        &mut x,
+        &setup,
+        closed,
+        "the pauses from before recovery cannot open any listener",
     )
     .await;
+    assert!(marker.exists());
     assert_eq!(
-        (status, body["code"].as_str()),
-        (503, Some("recovering")),
-        "custody withdrawals are closed while a rail runs: {body}"
+        one_key_pause(operator, operator_port, &pin, rails[0], 0x5100).await,
+        200
     );
-    let (status, body) = custody_answer(setup.custody_client.clone(), "/v1/live").await;
-    assert_eq!(
-        (status, body["state"].as_str()),
-        (200, Some("recovering")),
-        "the custody listener's live says the process answers: {body}"
-    );
-    let port = x.listening("FBX_OPERATOR_LISTEN").await.port();
-    let identity = setup
-        .operator_client
-        .get(internal_url(port, "/operator/v1/identity"))
-        .send()
-        .await
-        .expect("the operator listener answers while the public routes are closed");
-    assert_eq!(identity.status().as_u16(), 200);
-    let pin = fbx_operator::Pin::parse(&identity.text().await.expect("an answer"))
-        .expect("the identity is a pin");
-    let rails = ["BTC/bitcoin", "ETH/ethereum", "USDT/ethereum"];
-    for (nonce, rail) in (0x5000_u128..).zip(rails) {
-        recovering_or_open(&mut x, (503, "recovering")).await;
-        assert!(
-            data.join("recovery-pending").exists(),
-            "{rail}: the marker stays while a rail is not paused"
-        );
+    x.killed().await;
+
+    x.start_again(SYNCED).await;
+    let operator_port = x.listening("FBX_OPERATOR_LISTEN").await.port();
+    let pin = recovery_pin(operator, operator_port).await;
+    for (nonce, rail) in (0x5200_u128..).zip(&rails[1..]) {
         assert_eq!(
-            one_key_pause(&setup.operator_client, port, &pin, rail, nonce).await,
+            one_key_pause(operator, operator_port, &pin, rail, nonce).await,
             200,
-            "{rail}: one key pauses it"
+            "{rail}: the operator re-pauses it"
         );
     }
-    recovering_or_open(&mut x, (200, "")).await;
-    assert!(
-        !data.join("recovery-pending").exists(),
-        "the marker is removed when the exchange opens"
-    );
-    let (status, body) = custody_answer(
-        setup.custody_client.clone(),
-        "/internal/v1/withdrawals?rail=BTC/bitcoin",
+    assert_recovery_listeners(
+        &mut x,
+        &setup,
+        closed,
+        "the earlier pause for the first rail cannot open this restart",
     )
     .await;
-    assert_eq!(status, 200, "custody is served after the pauses: {body}");
+    std::fs::write(&marker, "corrupt").expect("damage the marker");
+    assert_eq!(
+        one_key_pause(operator, operator_port, &pin, rails[0], 0x5300).await,
+        200
+    );
+    assert_recovery_listeners(
+        &mut x,
+        &setup,
+        closed,
+        "an invalid marker holds even after every rail has a fresh pause",
+    )
+    .await;
+    std::fs::write(&marker, "").expect("restore the empty marker");
+    assert_recovery_listeners(
+        &mut x,
+        &setup,
+        (200, ""),
+        "fresh signed pauses open every listener",
+    )
+    .await;
+    assert!(
+        !marker.exists(),
+        "the marker is removed when the exchange opens"
+    );
     x.killed().await;
     x.start_again(SYNCED).await;
     recovering_or_open(&mut x, (200, "")).await;
