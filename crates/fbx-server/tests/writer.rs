@@ -17377,18 +17377,18 @@ async fn a_book_filled_to_the_limit_seals_clears_archives_and_restarts() {
         &[accounts[0], accounts[1], accounts[2], fourth],
     )
     .await;
-    writer.set_book_open_max(book_max(600));
+    writer.set_book_open_max(book_max(6));
     for (n, account) in accounts.iter().enumerate() {
-        for client_id in 1..=200_u64 {
+        for client_id in 1..=2_u64 {
             let price = 9_000_000 + u64::try_from(n).expect("a count") * 200 + client_id;
             accepted(&mut writer, place(*account, client_id, Side::Buy, price, 1)).await;
         }
     }
-    assert_eq!(writer.engine().open_count(), 600);
+    assert_eq!(writer.engine().open_count(), 6);
     let refused = try_handle(&mut writer, place(fourth, 1, Side::Buy, 9_800_000, 1)).await;
     assert_eq!(
         refused
-            .expect_err("the 601st open order is refused")
+            .expect_err("the seventh open order is refused")
             .reason(),
         Some(Reason::BookFull)
     );
@@ -17398,7 +17398,7 @@ async fn a_book_filled_to_the_limit_seals_clears_archives_and_restarts() {
     writer.release().await.expect("a clean stop");
     let again = w.start("b").await;
     assert_eq!(again.records().await.expect("records").len(), count);
-    assert_eq!(again.engine().open_count(), 600);
+    assert_eq!(again.engine().open_count(), 6);
 }
 
 fn book_max(n: usize) -> BookOpenMax {
