@@ -3579,6 +3579,7 @@ async fn a_second_install_applies_a_new_writer_password_and_a_missing_migration(
              'pilot_account_enrolled', 'owner_wallet_added', 'owner_wallet_removed', \
              'owner_wallet_confirmed', 'attempt_authorized', 'attempt_resolved', \
              'rail_paused', 'rail_resumed', 'rail_closing', 'funding_stop'); \
+             DROP FUNCTION public.fbx_append_v21(bigint, text[]); \
              DROP FUNCTION public.fbx_note_walk(bigint, bigint, bytea, bigint, bytea, text); \
              DROP TABLE public.archive_walk; \
              ALTER TABLE public.segment DROP COLUMN defined_at; \
@@ -3629,7 +3630,20 @@ async fn a_second_install_applies_a_new_writer_password_and_a_missing_migration(
         .expect("a lookup")
         .get(0);
     assert!(
-        append.contains("a format-2 launch or an upgrade needs rails as an array of rail objects"),
+        append.contains("PERFORM public.fbx_append_v21(p_epoch, p_lines)"),
+        "the second install brought back the newest migration's set-based append"
+    );
+    let row_loop: String = admin
+        .query_one(
+            "SELECT pg_get_functiondef('public.fbx_append_v21(bigint, text[])'::regprocedure)",
+            &[],
+        )
+        .await
+        .expect("a lookup")
+        .get(0);
+    assert!(
+        row_loop
+            .contains("a format-2 launch or an upgrade needs rails as an array of rail objects"),
         "the second install brought back the newest migration's rails rule"
     );
     let writer =
