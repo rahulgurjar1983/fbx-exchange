@@ -16,6 +16,11 @@ REVIEWED = {
             "statements": ["insert into record_kind", "replace function fbx_append"],
             "reason": "plan 1zr S3 adds three record kinds to record_kind and to fbx_append's rule that keeps format-2 kinds out of a format-1 journal; the previous release writes none of them",
         },
+        "V22": {
+            "sha256": "f53474fae0334ba40cea613be18005421c28df323e14d11948845621fb83354d",
+            "statements": ["revoke function fbx_append_v21", "replace function fbx_append"],
+            "reason": "plan 1zy S1 keeps the append signature, grants and record and error contract, and makes its V21 fallback private",
+        },
     },
 }
 MARKER = re.compile(r"^--[ \t]*(additive|contract):[ \t]*(\S.*)$")
@@ -152,6 +157,7 @@ def judged(s, earlier, created):
     return "not an additive statement"
 
 
+REVOKE_FUNCTION = re.compile(rf"^REVOKE ALL ON FUNCTION ({NAME})\s*\([^)]*\) FROM PUBLIC$", re.I)
 INSERT_KIND = re.compile(r"^INSERT\s+INTO\s+(?:public\.)?record_kind\b", re.I)
 
 
@@ -161,6 +167,9 @@ def kind_of(s):
     m = FUNCTION.match(s)
     if m and m.group(1):
         return f"replace function {bare(m.group(2))}"
+    m = REVOKE_FUNCTION.match(s)
+    if m:
+        return f"revoke function {bare(m.group(1))}"
     return None
 
 
