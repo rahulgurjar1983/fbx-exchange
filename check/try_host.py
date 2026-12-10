@@ -40,7 +40,8 @@ process.stdout.write(await m.sign(v.secret, v.generation, v.timestamp, v.nonce, 
 """
 HOST_TOOLS = ["python3", "chronyc", "sha256sum", "docker", "sshd", "systemctl"]
 REPOSITORIES = ["fbx-exchange", "fbx-front", "fbx-chrony", "fbx-minio"]
-DOCKER_NETWORKS = ["172.20.0.0/24", "172.20.1.0/24"]
+DOCKER_NETWORKS = ["10.231.0.0/24", "10.231.1.0/24"]
+CHRONY_RANGES = sorted(DOCKER_NETWORKS + ["172.20.0.0/24", "172.20.1.0/24"])
 
 
 def fail(what):
@@ -230,8 +231,8 @@ def monitoring_only(host, config):
     if any(l[0] in ("cmdkey", "keyfile", "allow", "deny", "cmddeny") for l in lines):
         fail(f"the host's chrony has a command key or serves time: {[l for l in lines if l[0] in ('cmdkey', 'keyfile', 'allow', 'deny', 'cmddeny')]}")
     allowed = [l[1] for l in lines if l[0] == "cmdallow" and len(l) == 2]
-    if sorted(allowed) != DOCKER_NETWORKS or len(allowed) != len([l for l in lines if l[0] == "cmdallow"]):
-        fail(f"the host's chrony takes commands from {allowed}, not the Docker networks {DOCKER_NETWORKS} alone")
+    if sorted(allowed) != CHRONY_RANGES or len(allowed) != len([l for l in lines if l[0] == "cmdallow"]):
+        fail(f"the host's chrony takes commands from {allowed}, not the Docker networks {DOCKER_NETWORKS} and their old ranges alone {CHRONY_RANGES}")
     vpcs = [ipaddress.ip_network(v["CidrBlock"]) for v in aws("ec2", "describe-vpcs", "--filters", "Name=is-default,Values=true")["Vpcs"]]
     if not vpcs or any(ipaddress.ip_network(a).overlaps(v) for a in allowed for v in vpcs):
         fail(f"a chrony command range overlaps the VPC {vpcs}")

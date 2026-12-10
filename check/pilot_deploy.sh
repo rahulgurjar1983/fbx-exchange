@@ -515,6 +515,7 @@ part_host() {
 python3 -I "$root/check/pilot_compose.py"
 python3 -I "$root/check/pilot_front.py"
 python3 -I "$root/check/pilot_play.py"
+python3 -I "$root/check/pilot_networks.py"
 python3 -I "$root/check/pilot_smoke_selftest.py"
 python3 -I "$root/check/pilot_secret_paths_selftest.py"
 python3 -I "$root/check/pilot_invite_switch.py"
