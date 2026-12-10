@@ -17,6 +17,7 @@ TABLE = "check/ci_classes.toml"
 PART_FN = re.compile(r"^part_([a-z]+)\(\) \{$")
 BRANCH = re.compile(r"^  ([a-z*]+)\) (.*) ;;$")
 HEADER_OK = re.compile(r"^(set -|shopt -s |[a-z_]+=|  AWS_CONFIG_FILE=|for tool in |  command -v |done$)")
+HEADER_SUBSTITUTION = {"root"}
 GATE = "ci-gate"
 
 
@@ -56,6 +57,8 @@ def script_problems(text):
     for number, line in header:
         if line.strip() and not line.startswith("#!") and not HEADER_OK.match(line):
             found.append(f"{SCRIPT}:{number}: runs outside every part: {line.strip()[:80]!r}")
+        elif ("$(" in line or "`" in line) and not (line.startswith("  command -v ") or line.split("=", 1)[0] in HEADER_SUBSTITUTION):
+            found.append(f"{SCRIPT}:{number}: a header line runs a command in both parts: {line.strip()[:80]!r}")
     body = [(n, l) for n, l in tail if l.strip()]
     if not body or body[0][1] != 'case "${1:-all}" in' or body[-1][1] != "esac":
         found.append(f"{SCRIPT}: after its parts it is not a lone case over \"${{1:-all}}\" ending in esac; lines outside every part: {[l.strip()[:60] for _, l in body[:3]]}")
@@ -67,6 +70,9 @@ def script_problems(text):
             found.append(f"{SCRIPT}:{number}: runs outside every part: {line.strip()[:80]!r}")
         else:
             branches[m.group(1)] = m.group(2)
+    for label in branches:
+        if label not in parts and label not in ("all", "*"):
+            found.append(f"{SCRIPT}: the case has a branch {label!r}, which is not a part, all or the refusal")
     for name in parts:
         if branches.get(name) != f"part_{name}":
             found.append(f"{SCRIPT}: the case does not run part {name} alone with `{name}) part_{name} ;;`")
@@ -75,11 +81,6 @@ def script_problems(text):
     if "exit 2" not in branches.get("*", ""):
         found.append(f"{SCRIPT}: an unknown part is not refused with exit 2")
     return found
-
-
-def runs_of(job):
-    steps = job.get("steps") or []
-    return [(step, str(step.get("run", "")).split()) for step in steps if isinstance(step, dict)]
 
 
 def shared_steps(job):
@@ -91,14 +92,17 @@ def workflow_problems(parts, workflow_text, classes):
     jobs = yaml.safe_load(workflow_text).get("jobs", {})
     owner = {}
     for job_id, job in jobs.items():
-        for step, words in runs_of(job):
-            for i, word in enumerate(words):
-                if word == SCRIPT:
-                    arg = words[i + 1] if i + 1 < len(words) else None
-                    if arg not in parts:
-                        found.append(f"{WORKFLOW}: job {job_id} runs {SCRIPT} with {arg!r}, not one part of {sorted(parts)}")
-                    else:
-                        owner.setdefault(arg, []).append((job_id, step))
+        for step in job.get("steps") or []:
+            if not isinstance(step, dict) or SCRIPT not in str(step.get("run", "")):
+                continue
+            words = str(step["run"]).split()
+            arg = words[1] if len(words) == 2 and words[0] == SCRIPT else None
+            if arg not in parts:
+                found.append(f"{WORKFLOW}: job {job_id} runs `{' '.join(words)}`, not exactly {SCRIPT} and one part of {sorted(parts)}")
+            elif "if" in step or "continue-on-error" in step:
+                found.append(f"{WORKFLOW}: job {job_id}'s step for part {arg} carries if or continue-on-error, so it may not run or may fail softly")
+            else:
+                owner.setdefault(arg, []).append((job_id, step))
     jobs_of = {}
     for part in parts:
         runners = owner.get(part, [])
