@@ -1,6 +1,6 @@
 # Plan 1zu: a bound on the book's open orders, so an outcome always fits a segment (G15, #295)
 
-Status: fourth revision, 2026-12-10. Class A: matching and journal. Fixes issue #295.
+Status: fifth revision, 2026-12-10. Class A: matching and journal. Fixes issue #295.
 Revision 2 puts the refusal after the account's own refusals (section 4), keeps the test limit
 bounded so no code can raise it or refuse every order (section 6), says which tests are guards (section 8), and adds a
 per-account cap for open sign-up, `FBX_ACCOUNT_OPEN_MAX` (section 10).
@@ -9,6 +9,9 @@ and says what this plan bounds and what it does not (sections 9 and 12.5).
 Revision 4 measures the outcome's transaction against the 2 s `WRITER_TRANSACTION_BOUND`, finds
 that a book of 2,000 orders already stops the exchange for good, and adds the start setting
 `FBX_BOOK_OPEN_MAX` so the pilot runs with a book whose worst outcome fits (section 13).
+Revision 5, after the second review: the pilot play always writes `FBX_BOOK_OPEN_MAX`, 190 unless
+told otherwise, and the rollout proves the value the exchange runs with (13.6); an empty queue is
+a stated precondition with an operator check (12.5); the combined worst case is in 13.5.
 
 An outcome record carries one curve point for every distinct price in the sealed book. Nothing
 bounds the number of open orders in the whole book, so a deep enough book writes an outcome that
@@ -330,8 +333,20 @@ sealed batch (section 12.1).
 
 ### 12.5 What is still not bounded
 
-- A journal that already holds a queue longer than `QUEUED_MAX` (only a writer driven outside the
-  service could have made one) drains all of it in the outcome's transaction at the next start.
+- A journal that already holds a queue longer than `QUEUED_MAX` drains all of it in the outcome's
+  transaction at the next start. This is a precondition, not a code change: no request path of
+  the API can make such a journal, because the service seals and journals the outcome in one turn
+  (`crates/fbx-api/src/service.rs` lines 2004 and 2012, `self.writer.seal(..)` then
+  `self.writer.outcome(..)`), and a start journals the outcome of a batch left sealed before it
+  takes any request (`crates/fbx-server/src/writer.rs` line 581). So the pilot's journal, written
+  only through the service, holds no queue at a start. An operator confirms it, read only, with
+  `ssh <host> docker exec -i -u postgres fbx-postgres-1 psql -X -At -v ON_ERROR_STOP=1 -d journal
+  < deploy/aws/queued-requests.sql`, which prints the number of requests waiting for the last
+  seal's outcome: 0 when the last seal has its outcome, else its `request_queued` records plus the
+  cancels each `cancel_all` queued. The writer test
+  `a_journal_with_a_longer_queue_than_the_queued_max_drains_it_at_start` runs that file on a sealed
+  journal and checks its answer equals the engine's queue, and 0 after the start drains it. A
+  journal for which it prints more than `QUEUED_MAX` is not covered by section 12.
 - The outcome's own records grow with the batch: up to a fill, an expiry and a fee release per
   sealed order and two balances per account. With `BOOK_OPEN_MAX` = 10,000 orders that is far
   more than the 2,000 rows (2,000 ms / 1 ms) that fit `WRITER_TRANSACTION_BOUND` at 1 ms a row. Plan 1zm listed it
@@ -432,24 +447,54 @@ prints `[462, 323, 272, 190]`.
 | 0.59 ms (server 1) | N ≤ 462 | N ≤ 323 |
 | 1 ms (1zm's figure) | N ≤ 272 | N ≤ 190 |
 
-**The pilot's value: `book_open_max=190`.** It is the code ceiling at 1 ms a record, so it holds
-for any book shape until the pilot's cost is measured above 1 ms. Even small books are close:
-N = 1,000 already takes 2,008 ms on server 1, and N = 500 takes 1,048 ms, more than the half.
+**The pilot's value: `book_open_max=190`, provisional.** It is the code ceiling at 1 ms a record,
+so it holds for any book shape only while the pilot's cost stays at or under 1 ms a record. That
+cost is not measured; issue #375 tracks measuring it on a pilot-shaped host. Even small books are
+close: N = 1,000 already takes 2,008 ms on server 1, and N = 500 takes 1,048 ms, more than the half.
+
+The combined worst case adds a full queue (section 12): 5 x 190 + 2 + 3 x 200 = 1,552 records.
+At 1 ms a record plus the measured 44 ms that is about 1,596 ms, inside 2,000 ms but not inside
+the half. At server 1's 0.59 ms it is about 960 ms. Check:
+`python3 -c 'r=5*190+2+3*200; print(r, 44+r, round(44+0.59*r))'` prints `1552 1596 960`. No API
+request can fill the queue (section 12.1), which is why 190 is derived without it.
+`check/outcome_commit.sh` does not run this combined case: a queue needs requests between the seal
+and the outcome, and every request shape found writes at most 2 records per queued request (its
+final answer and one balance), not the 3 the code allows, so a run would measure fewer records
+than the ceiling. The time per record is flat from 1,751 to 35,001 records (section 13.3), so the
+combined case's time on server 1 follows from its record count.
 
 ### 13.6 The setting
 
 `FBX_BOOK_OPEN_MAX`, optional, a whole number from 1 to `BOOK_OPEN_MAX`. Set, the live writer
 refuses a new order `book_full` when the book holds that many open orders (`Writer::set_book_open_max`,
-called by the exchange's start in `crates/fbx-api/src/main.rs`). Unset, the limit stays
-`BOOK_OPEN_MAX` = 10,000, which section 13.3 shows does not fit: the default is not safe, and the
-pilot must set it. Replay, restore and a standby never apply it (section 10.3), so a journal whose
-book is above it replays unchanged; an invalid value stops the start naming the setting.
+called by the exchange's start in `crates/fbx-api/src/main.rs`). Replay, restore and a standby
+never apply it (section 10.3), so a journal whose book is above it replays unchanged; an invalid
+value stops the start naming the setting.
 
-It travels like `FBX_ACCOUNT_OPEN_MAX` (section 10.5): `deploy/aws/pilot-play.sh book_open_max=<n>`
-(1 to 10,000), the play's input rule in `deploy/aws/ansible/pilot-inputs.yml`, a
-`FBX_BOOK_OPEN_MAX=<n>` line in `/opt/fbx/host.env` from `pilot-phase.yml` only when given, a bare
-`FBX_BOOK_OPEN_MAX:` key in `compose.pilot.yaml`, and `SET FBX_BOOK_OPEN_MAX` in the rollout's
-`settings.sh`, `compare.py` and `required.py`.
+The exchange's own default, when the setting is unset, stays `BOOK_OPEN_MAX` = 10,000. It is not
+safe on the pilot's numbers (section 13.3), but it is the bound that keeps an outcome inside a
+segment (section 3), and the right time limit depends on the host's cost per record, which only
+the deployment knows. So the safe value is set where the deployment is: the pilot play.
+
+The pilot play always writes it. `pilot-inputs.yml` defines the play's value once, in the task
+"The book's open-order limit, 190 unless the play names one (spec 1zu section 13)":
+`pilot_book_open_max` is `book_open_max` when given (1 to 10,000, checked by the input rule
+before it) and 190 otherwise. `pilot-phase.yml` writes `FBX_BOOK_OPEN_MAX` from it into
+`/opt/fbx/host.env` on every play; `compose.pilot.yaml` passes it to the exchange.
+`deploy/aws/pilot-play.sh book_open_max=<n>` overrides it. `FBX_ACCOUNT_OPEN_MAX` stays as it was:
+written only when `account_open_max` is given.
+
+The rollout proves the value the exchange runs with. The input may name `book_open_max` (a whole
+number from 1 to 10,000) and `account_open_max` (1 to 200); `input.py` refuses anything else
+before any step, and U1 pins the input's sha256 as for every key. W8 passes a named value to the
+play. `settings.sh` prints `VALUE <name> <host.env value> <exchange value>` for both settings, `-`
+when absent. At U7 `compare.py` wants `FBX_BOOK_OPEN_MAX` equal in both to the input's value, or to
+the play's default read from `pilot-inputs.yml` when the input names none, and
+`FBX_ACCOUNT_OPEN_MAX` equal in both to the input's value when it names one. A missing or different
+value fails U7 with exit 34, `limits`, its own reason. The `SET` counts stay as before.
+
+The first rollout of this release moves the pilot from no `FBX_BOOK_OPEN_MAX` to 190, so its input
+names `FBX_BOOK_OPEN_MAX` in `expected_new_settings`.
 
 ### 13.7 Tests
 
@@ -458,15 +503,20 @@ It travels like `FBX_ACCOUNT_OPEN_MAX` (section 10.5): `deploy/aws/pilot-play.sh
 | `0`, `10001`, `-1`, text and an empty value stop the start naming `FBX_BOOK_OPEN_MAX`; `1` serves, takes one order and refuses the second `book_full` | `a_book_open_max_outside_1_to_10000_stops_the_start_and_1_refuses_a_second_order` in `crates/fbx-api/tests/binary.rs` | Proof |
 | `pilot-play.sh` passes `book_open_max=1` and `=10000` to the play and refuses `0`, `10001`, `01` and `2x` | `check/pilot_deploy.sh` | Proof |
 | The rollout sees a changed or missing `SET FBX_BOOK_OPEN_MAX` (exit 31) | plants `book-open-max-set` and `book-open-max-unread` in `check/pilot_rollout_selftest.py` | Proof |
+| A play with no `book_open_max` writes `FBX_BOOK_OPEN_MAX=190` in host.env, in both phases; `book_open_max=500 account_open_max=20` writes both; the next play with neither puts back 190 and no account cap | check 3.5b in `check/pilot_play.py` (run by `check/pilot_deploy.sh`) | Proof |
+| U7 fails with 34 when the value changes with the same count, when the exchange's value differs from host.env's, when the value is unread, and when it is absent on both sides | plants `book-open-max-value-changed-same-count`, `book-open-max-exchange-differs`, `book-open-max-value-unread`, `book-open-max-absent-both-sides` in `check/pilot_rollout_selftest.py` | Proof |
+| An input's `book_open_max` and `account_open_max` go to the play and U7 wants them; bad values are refused before any step | R.30 in `check/pilot_rollout_selftest.py` | Proof |
+| The operator's queue check counts what the engine holds | `a_journal_with_a_longer_queue_than_the_queued_max_drains_it_at_start` in `crates/fbx-server/tests/writer.rs` | Proof |
 | The table of section 13.3 | `check/outcome_commit.sh` | Measurement, about 40 minutes, so not in the test suites |
 
 ### 13.8 What stays unbounded
 
-- Unset, the book limit is 10,000, and a book of 2,000 orders that clears stops the exchange for
-  good. Nothing but the operator's setting prevents it.
+- Unset, the exchange's book limit is 10,000, and a book of 2,000 orders that clears stops the
+  exchange for good. The pilot play always sets 190; any other deployment must set its own.
 - A journal whose book already holds more orders than the setting writes an outcome as large as its
   book; a restart with a lower setting does not shrink it.
-- The queue adds up to 600 records (section 12), about 0.6 s at 1 ms. No API request can fill it.
+- The queue adds up to 600 records (section 12), about 0.6 s at 1 ms; with it the worst case is
+  1,552 records (13.5). No API request can fill it.
 - The pilot's cost per record, and a cold cache, are not measured (section 13.4).
 - A smaller book is easier to fill: at 190 orders and `FBX_ACCOUNT_OPEN_MAX=20`, ten accounts fill
   it and every new order is then refused `book_full`. Open sign-up still needs the flooding
