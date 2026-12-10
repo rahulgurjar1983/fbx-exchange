@@ -2631,9 +2631,9 @@ RECOVERY = ("2026-12-10T20:27:37Z systemctl stop fbx-pilot; docker network rm fb
             "docker compose ... create --no-build databases; systemctl start fbx-pilot; 20:27:45Z exchange started\n")
 
 
-def failed_restart(r):
+def failed_restart(r, play=FAILED_RESTART):
     bad = run_to_w8(r)
-    (r.fake / "play-output").write_text(FAILED_RESTART)
+    (r.fake / "play-output").write_text(play)
     (r.fake / "fail-play").touch()
     (r.fake / "live-answers").write_text("200\n000\n000\n")
     (r.fake / "play-waits-live").touch()
@@ -2701,6 +2701,21 @@ def roll_w8_recovered_by_hand_is_closed(rig):
     rc, out, err = u.go()
     if rc != 21 or any(l["step"] == "U8" for l in u.record("r")):
         problems.append(f"after W8R a comparison that fails more than the play should stop U7 with its own code and run nothing after: {rc} {(out + err)[-200:]}")
+    v = RollRig(rig.tmp / "recovered-other-change")
+    failed_restart(v, FAILED_RESTART.replace("RUNNING HANDLER", "TASK [Something the input does not expect] ***\nchanged: [pilot]\nRUNNING HANDLER"))
+    rc, out, err = v.go(step="W8R", extra=(str(note),))
+    v.go()
+    if any(l["step"] == "U7" and l["event"] == "end" and l["exit"] in (0, 45) for l in v.record("r")) or any(l["step"] == "U8" for l in v.record("r")):
+        problems.append(f"after W8R a play that also changed a task the input does not expect must stop U7 with 32, not 45: {[(l['step'], l.get('exit')) for l in v.record('r') if l['event'] == 'end']}")
+    w = RollRig(rig.tmp / "restart-fine-serving-not")
+    run_to_w8(w)
+    (w.fake / "exchange-down").touch()
+    rc, out, err = w.go(step="W8")
+    (w.fake / "exchange-down").unlink()
+    rc2, out2, err2 = w.go(step="W8R", extra=(str(note),))
+    rc3, out3, err3 = w.go(step="U7")
+    if rc == 0 or rc2 == 0 or rc3 == 0:
+        problems.append(f"a W8 whose restart passed but whose front did not answer is not a restart recovered by hand: W8R must refuse it and U7 must not pass after it: W8 {rc}, W8R {rc2}, U7 {rc3} {(out3 + err3)[-200:]}")
     check("R.31", "a_w8_whose_restart_failed_is_closed_by_w8r_which_records_the_breach_u7_does_not_pass_and_the_read_only_checks_still_run", problems)
 
 
@@ -2874,6 +2889,11 @@ def roll_p13_input(rig):
         for source in sources:
             if source not in task:
                 problems.append(f"pilot.yml's {name!r} no longer copies {source}, so the input's reason to expect it is gone")
+    for path in [AWS / "chrony.host.conf", *(AWS / f for f in P13_FILES)]:
+        if "10.231." not in path.read_text():
+            problems.append(f"{path.relative_to(ROOT)} holds no 10.231 range, so the input's reason to expect it changed (issue #380) is gone")
+    if "ExecStartPre=" not in (AWS / "fbx-pilot.service").read_text():
+        problems.append("fbx-pilot.service has no ExecStartPre, so the input's reason to expect The stack's unit changed is gone")
     if "Restart chrony" not in json.dumps(by_name.get(P13_CHRONY) or {}):
         problems.append(f"{P13_CHRONY!r} no longer notifies Restart chrony")
     if spec.get("expected_new_settings") != []:
