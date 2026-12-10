@@ -2,6 +2,8 @@
   "from": "13bcc97449d4c64e09dd3506298dc618733e8c06",
   "expected_changed_tasks": ["The stack's unit", "The stack's files", "The script that makes the secrets", "The stack's settings", "Restart the stack"],
   "expected_migrations": {"journal": [], "identity": []},
-  "expected_new_settings": ["FBX_TERMS_COMPOSE"],
-  "expected_changed_files": []
+  "expected_new_settings": ["FBX_ACCOUNT_OPEN_MAX", "FBX_BOOK_OPEN_MAX", "FBX_TERMS_COMPOSE"],
+  "expected_changed_files": ["compose.pilot.yaml"],
+  "sign_up": "invited",
+  "account_open_max": 20
 }
