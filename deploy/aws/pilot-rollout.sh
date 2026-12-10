@@ -329,6 +329,7 @@ w8r() {
   began W8 || refuse "W8 has not begun; there is nothing to recover"
   ! done_ok W8 || refuse "W8 passed; there is nothing to recover"
   restart_reached || refuse "W8's play did not reach the stack's restart; run W8 again"
+  python3 -I "$here/rollout/recovered.py" "$rolldir" "$input" || refuse "W8R closes only a W8 whose play changed the input's tasks and failed at the stack's restart; the owner decides"
   ! done_ok W8R || refuse "W8R already recorded the recovery; run the same all command to go on"
   [ -f "$file" ] && [ -s "$file" ] || refuse "$file is missing or empty; it says what was done to bring the stack back, with times"
   [ -s "$rolldir/w1-images.env" ] || refuse "W1 wrote no image list"
@@ -804,6 +805,7 @@ u7() {
   local name facts end every="${FBX_PILOT_WATCH_EVERY:-$watch_every_s}" wait_s="${FBX_PILOT_WATCH_WAIT:-$watch_wait_s}" head code stamp
   roll_args "$@"
   has W8 end || refuse "W8 has not ended"
+  done_ok W8 || done_ok W8R || refuse "W8 failed and W8R has not recorded a recovery by hand; nothing after a failed W8 can pass"
   mkdir -p "$rolldir/after"
   end=$(( $(date +%s) + wait_s ))
   while :; do
@@ -832,7 +834,8 @@ u7() {
   fi
   code=0
   python3 -I "$here/rollout/compare.py" "$rolldir" "$input" "$root/crates/fbx-budget/src/lib.rs" | tee "$rolldir/compare.txt" || code="${PIPESTATUS[0]}"
-  if [ "$code" != 0 ] && done_ok W8R && [ "$(grep -c '^FAIL ' "$rolldir/compare.txt")" = 1 ] && grep -q '^FAIL play' "$rolldir/compare.txt"; then
+  if [ "$code" != 0 ] && done_ok W8R && [ "$(grep -c '^FAIL ' "$rolldir/compare.txt")" = 1 ] && grep -q '^FAIL play' "$rolldir/compare.txt" \
+    && python3 -I "$here/rollout/recovered.py" "$rolldir" "$input" >/dev/null; then
     echo "STOP U7: every family but the play passed; W8's restart failed and was recovered by hand (W8R), so U7 is not a pass (exit 45); the read-only checks and the smoke go on" >&2
     return 45
   fi

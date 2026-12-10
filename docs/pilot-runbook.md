@@ -797,7 +797,9 @@ deploy/aws/pilot-rollout.sh <rollout id> W8R <commit> deploy/aws/rollout/inputs/
 deploy/aws/pilot-rollout.sh <rollout id> all <commit> deploy/aws/rollout/inputs/<rollout id>.json --wait
 ```
 
-W8R refuses unless W8 failed after reaching the restart, the file is there and not empty, the host
+W8R refuses unless W8's play changed the input's tasks and failed at `Restart the stack` alone
+(`deploy/aws/rollout/recovered.py`; a restart that passed and a front that did not answer is not
+this case, and the owner decides), the file is there and not empty, the host
 runs W1's images (host.env and the exchange, front and net containers) and `/` and `/v1/markets`
 answer 200 past `RECORDS_OUTAGE`. It keeps W8's log and outage lines, adds `OUTAGE /v1/live budget
 breached: down from <first non-200>, not back by the end of W8; back by <now> (W8R)`, copies the
@@ -805,7 +807,8 @@ file to `w8-recovery.txt` and journals `W8R recovered` with `"budget":"breached"
 W8, and U7 compares as always: when every family but the play passes it exits 45, which is not a
 pass; `all` goes on only after a 45 that follows W8R, so U8, U9, U10 and F1 to F3 still run. U12's
 record and the `pilot-release` pull request say the restart failed, the budget was breached, U7
-did not pass and what was done. Any other failing family stops U7 with its own code as before.
+did not pass and what was done. Any other failing family stops U7 with its own code as before. U7 refuses outright after a failed W8
+without W8R.
 W8 does not try to foresee this failure before the restart: with every range fixed and outside
 Docker's pools, the only way left to fail is a network someone made by hand in 10.231.0.0/16, and
 check 1.8 keeps the stack's own ranges apart.
