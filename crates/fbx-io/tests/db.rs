@@ -16,6 +16,11 @@ use rand::Rng;
 use serde_json::json;
 use tokio_postgres::{Client, NoTls};
 
+#[path = "support/append_cases.rs"]
+mod append_cases;
+
+use append_cases::{AppendHead, append_fixtures, generated_append_array};
+
 const G1: Generation = Generation::new(0x6f1c_3e2a_9b8d_4f7e_0a1b_2c3d_4e5f_6071);
 const T0: u64 = 1_793_836_800_000_000;
 const SHORT: Duration = Duration::from_secs(2);
@@ -3263,4 +3268,481 @@ async fn install_refuses_a_journal_whose_floor_is_above_this_release() {
         refused.contains("floor") && refused.contains("V1000"),
         "{refused}"
     );
+}
+
+const INTENDED_DIFFERENCES: &[i32] = &[];
+const APPEND_FUZZ_SEED: u64 = 0x375_0021_0022;
+const APPEND_FUZZ_ARRAYS: i32 = 20_000;
+
+#[tokio::test]
+async fn v22_and_v21_agree_on_generated_lines() {
+    use rand::SeedableRng;
+    let db = fresh().await;
+    freeze_lease_clock(&db.admin_url).await;
+    let w = writer(&db, "a", MAX_LEASE).await;
+    let admin = connect(&db.admin_url).await;
+    let installed: bool = admin
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM refinery_schema_history WHERE version = 22)",
+            &[],
+        )
+        .await
+        .expect("read the installed migrations")
+        .get(0);
+    assert!(installed, "the differential requires V22 to be installed");
+    let (_, released_append) = include_str!("../migrations/V21__house_operation_kinds.sql")
+        .split_once("CREATE OR REPLACE FUNCTION public.fbx_append(")
+        .expect("released V21 append");
+    admin
+        .batch_execute(&format!(
+            "CREATE FUNCTION public.fbx_append_reference({released_append}"
+        ))
+        .await
+        .expect("install the independent V21 oracle");
+    admin
+        .batch_execute(include_str!("fixtures/compare_appends.sql"))
+        .await
+        .expect("install the test's transaction driver");
+    let kinds: Vec<String> = admin
+        .query("SELECT kind FROM public.record_kind ORDER BY kind", &[])
+        .await
+        .expect("V21 kinds")
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    let fixtures = append_fixtures();
+    let mut rng = rand::rngs::StdRng::seed_from_u64(APPEND_FUZZ_SEED);
+    let mut head = AppendHead::empty();
+    let mut prefix: Vec<String> = Vec::new();
+    let states = [
+        (0, 2_000),
+        (2_000, 10_500),
+        (10_500, 19_000),
+        (19_000, APPEND_FUZZ_ARRAYS),
+    ];
+    let mut database_time = Duration::ZERO;
+    for (state, (first, end)) in states.into_iter().enumerate() {
+        seed_append_fuzz_journal(&admin, w.epoch(), state, &mut head, &mut prefix).await;
+        for start in (first..end).step_by(250) {
+            let cases: Vec<_> = (start..end.min(start + 250))
+                .map(|id| json!({
+                    "id": id,
+                    "lines": generated_append_array(
+                        usize::try_from(id - first).expect("slot"), &head, &fixtures, &kinds, &mut rng,
+                    ),
+                }))
+                .collect();
+            admin
+                .execute(
+                    "INSERT INTO pg_temp.append_cases (id, lines) \
+                 SELECT (c->>'id')::integer, CASE WHEN jsonb_typeof(c->'lines') = 'array' \
+                     THEN ARRAY(SELECT jsonb_array_elements_text(c->'lines')) END \
+                 FROM jsonb_array_elements($1::text::jsonb) AS c",
+                    &[&serde_json::to_string(&cases).expect("cases serialize")],
+                )
+                .await
+                .expect("load generated arrays");
+        }
+        let began = Instant::now();
+        admin
+            .batch_execute(&format!(
+                "CALL pg_temp.compare_appends({}, {})",
+                w.epoch(),
+                head.seq
+            ))
+            .await
+            .expect("compare V21 and V22, rolling back each call");
+        database_time += began.elapsed();
+    }
+    assert_append_fuzz_results(&admin, database_time).await;
+}
+
+async fn seed_append_fuzz_journal(
+    admin: &Client,
+    epoch: i64,
+    state: usize,
+    head: &mut AppendHead,
+    prefix: &mut Vec<String>,
+) {
+    if state == 1 {
+        prefix.push(head.push("launch", "{}"));
+        let generation = "20000000000000000000000000000000";
+        let line = head.transition("region_loss_recovery", generation, 1, "");
+        head.extend(&line, generation, 1);
+        prefix.push(line);
+    } else if state == 2 {
+        let generation = "40000000000000000000000000000000";
+        let line = head.transition("format_upgrade", generation, 2, r#","rails":[]"#);
+        head.extend(&line, generation, 2);
+        prefix.push(line);
+    }
+    admin
+        .batch_execute("TRUNCATE public.journal, pg_temp.append_cases")
+        .await
+        .expect("start a fresh journal");
+    admin
+        .execute(
+            "SELECT public.fbx_append_reference($1, $2)",
+            &[&epoch, prefix],
+        )
+        .await
+        .expect("seed the journal with V21");
+    if state == 3 {
+        head.seq = 9_007_199_254_740_989;
+        let line = head.push("clock_sample", "{}");
+        admin
+            .execute(
+                "INSERT INTO public.journal (seq, generation, line, hash, epoch) \
+                 VALUES ($1, decode($2, 'hex'), $3, decode($4, 'hex'), $5)",
+                &[
+                    &i64::try_from(head.seq).expect("sequence"),
+                    &head.generation,
+                    &line,
+                    &head.hash,
+                    &epoch,
+                ],
+            )
+            .await
+            .expect("seed a tail just below the sequence ceiling");
+    }
+}
+
+async fn assert_append_fuzz_results(admin: &Client, database_time: Duration) {
+    let counts = admin
+        .query_one(
+            "SELECT sum(compared), sum(v21_accepted) FROM pg_temp.append_counts",
+            &[],
+        )
+        .await
+        .expect("the number of arrays actually compared");
+    let compared: i64 = counts.get(0);
+    let accepted: i64 = counts.get(1);
+    assert_eq!(compared, i64::from(APPEND_FUZZ_ARRAYS));
+    assert!((1..compared).contains(&accepted));
+    eprintln!(
+        "seed {APPEND_FUZZ_SEED:#x}, {compared} arrays, {accepted} V21 accepts, database {database_time:?}"
+    );
+    let differences: Vec<_> = admin
+        .query(
+            "SELECT id, v21, v22 FROM pg_temp.append_differences ORDER BY id",
+            &[],
+        )
+        .await
+        .expect("comparison results")
+        .iter()
+        .map(|row| {
+            (
+                row.get::<_, i32>(0),
+                row.get::<_, String>(1),
+                row.get::<_, String>(2),
+            )
+        })
+        .collect();
+    let ids: Vec<_> = differences.iter().map(|(id, ..)| *id).collect();
+    assert_eq!(
+        ids.as_slice(),
+        INTENDED_DIFFERENCES,
+        "{:?}",
+        differences.get(..differences.len().min(12))
+    );
+}
+
+fn raw_append_lines(records: &[Record]) -> Vec<String> {
+    records
+        .iter()
+        .map(|record| record.to_line().expect("line"))
+        .collect()
+}
+
+fn append_error(err: &tokio_postgres::Error) -> (&str, &str) {
+    let err = err.as_db_error().expect("a PostgreSQL error");
+    (err.code().code(), err.message())
+}
+
+async fn journal_lines(admin: &Client) -> Vec<String> {
+    admin
+        .query("SELECT line FROM journal ORDER BY seq", &[])
+        .await
+        .expect("read the journal")
+        .iter()
+        .map(|row| row.get(0))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_set_append_inserts_in_array_order_with_each_rows_predecessor() {
+    let db = fresh().await;
+    let w = writer(&db, "a", MAX_LEASE).await;
+    let raw = connect(&db.writer_url).await;
+    let admin = connect(&db.admin_url).await;
+    admin.batch_execute(
+        "CREATE TABLE inserted_rows (ord bigint GENERATED ALWAYS AS IDENTITY, seq bigint); \
+         CREATE TABLE insert_batches (n bigint); \
+         CREATE FUNCTION record_inserted_row() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN INSERT INTO public.inserted_rows(seq) VALUES (NEW.seq); RETURN NEW; END $$; \
+         CREATE FUNCTION record_insert_batch() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN INSERT INTO public.insert_batches SELECT count(*) FROM appended; RETURN NULL; END $$; \
+         CREATE TRIGGER row_order BEFORE INSERT ON journal FOR EACH ROW EXECUTE FUNCTION record_inserted_row(); \
+         CREATE TRIGGER whole_batch AFTER INSERT ON journal REFERENCING NEW TABLE AS appended \
+         FOR EACH STATEMENT EXECUTE FUNCTION record_insert_batch();",
+    ).await.expect("observe real insert order and statement boundaries");
+    let mut head = AppendHead::empty();
+    let mut lines = vec![head.push("launch", "{}"), head.push("clock_sample", "{}")];
+    for (kind, generation, fmt, rails) in [
+        (
+            "region_loss_recovery",
+            "20000000000000000000000000000000",
+            1,
+            "",
+        ),
+        (
+            "format_upgrade",
+            "30000000000000000000000000000000",
+            2,
+            r#","rails":[]"#,
+        ),
+    ] {
+        let line = head.transition(kind, generation, fmt, rails);
+        head.extend(&line, generation, fmt);
+        lines.extend([
+            line,
+            head.push("clock_sample", r#"{"b": 1, "a":"\/","b":1e3}"#),
+        ]);
+    }
+    raw.execute(
+        "SELECT fbx_append($1, ('[0:' || (cardinality($2::text[]) - 1) || ']=' || $2::text)::text[])",
+        &[&w.epoch(), &lines],
+    )
+        .await.expect("append the whole array");
+    let ordered: Vec<i64> = admin
+        .query("SELECT seq FROM inserted_rows ORDER BY ord", &[])
+        .await
+        .expect("physical insertion order")
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(
+        ordered,
+        (1..=i64::try_from(lines.len()).expect("length")).collect::<Vec<_>>()
+    );
+    assert_eq!(journal_lines(&admin).await, lines);
+    let broken = admin
+        .query(
+            "SELECT seq FROM (SELECT seq, line, hash, lag(hash) OVER (ORDER BY seq) AS prev, \
+             row_number() OVER (ORDER BY seq) AS ord FROM journal) AS chain \
+         WHERE seq <> ord OR (line::jsonb)->>'seq' <> seq::text \
+           OR (line::jsonb)->>'prev' <> coalesce(encode(prev, 'hex'), repeat('0', 64)) \
+           OR hash <> sha256(convert_to(line, 'UTF8'))",
+            &[],
+        )
+        .await
+        .expect("check each predecessor, sequence and line hash");
+    assert!(broken.is_empty());
+    let batches: Vec<i64> = admin
+        .query("SELECT n FROM insert_batches", &[])
+        .await
+        .expect("insert statements")
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(batches, [i64::try_from(lines.len()).expect("length")]);
+
+    let generation = head.generation.clone();
+    let duplicate = head
+        .line("clock_sample", "{}", &generation, head.format)
+        .replacen(r#""body":{}"#, r#""body":{},"body":{}"#, 1);
+    head.extend(&duplicate, &generation, head.format);
+    let extra = vec![duplicate, head.push("clock_sample", "{}")];
+    raw.execute("SELECT fbx_append($1, $2)", &[&w.epoch(), &extra])
+        .await
+        .expect("V21 accepts a duplicate top-level body key");
+    let rows = journal_lines(&admin).await;
+    assert_eq!(&rows[lines.len()..], extra);
+    let inserts: i64 = admin
+        .query_one("SELECT count(*) FROM insert_batches WHERE n = 1", &[])
+        .await
+        .expect("V21's inserts for the two fallback rows")
+        .get(0);
+    assert_eq!(inserts, 2);
+    let err = raw
+        .execute("SELECT fbx_append_v21($1, ARRAY[]::text[])", &[&w.epoch()])
+        .await
+        .expect_err("the fallback is internal to the wrapper");
+    assert_eq!(append_error(&err).0, "42501");
+}
+
+async fn append_wait_event(admin: &Client, application: &str) -> String {
+    wait_on_lock(admin, application).await;
+    admin
+        .query_one(
+            "SELECT wait_event FROM pg_stat_activity WHERE application_name = $1",
+            &[&application],
+        )
+        .await
+        .expect("the waiting session")
+        .get(0)
+}
+
+#[tokio::test]
+async fn two_appends_under_one_epoch_commit_one_and_refuse_the_other() {
+    let db = fresh().await;
+    let w = writer(&db, "a", MAX_LEASE).await;
+    let mut first = connect(&db.writer_url).await;
+    let second = connect(&db.writer_url).await;
+    second
+        .batch_execute("SET application_name = 'same_epoch_append'")
+        .await
+        .expect("name");
+    let admin = connect(&db.admin_url).await;
+    let lines = raw_append_lines(&records(3));
+    let epoch = w.epoch();
+    let txn = first.transaction().await.expect("begin");
+    txn.execute("SELECT fbx_append($1, $2)", &[&epoch, &lines])
+        .await
+        .expect("first append");
+    let contender_lines = lines.clone();
+    let competing = tokio::spawn(async move {
+        second
+            .execute("SELECT fbx_append($1, $2)", &[&epoch, &contender_lines])
+            .await
+    });
+    let waited_on = append_wait_event(&admin, "same_epoch_append").await;
+    assert!(
+        journal_lines(&admin).await.is_empty(),
+        "the first append is uncommitted"
+    );
+    txn.commit().await.expect("commit the first append");
+    let err = competing
+        .await
+        .expect("the second call completes")
+        .expect_err("the second append is refused");
+    assert_eq!(
+        append_error(&err),
+        ("FB003", "chain break at 1: does not follow 3")
+    );
+    assert_eq!(waited_on, "advisory");
+    assert_eq!(journal_lines(&admin).await, lines);
+}
+
+async fn journal_advisory_locks(admin: &Client, application: &str) -> i64 {
+    admin.query_one(
+        "SELECT count(*) FROM pg_locks JOIN pg_stat_activity USING (pid) \
+         WHERE datname = current_database() AND application_name = $1 AND locktype = 'advisory' AND granted",
+        &[&application],
+    ).await.expect("the session's locks").get(0)
+}
+
+#[tokio::test]
+async fn a_takeover_waits_for_an_append_then_fences_it() {
+    let db = fresh().await;
+    freeze_lease_clock(&db.admin_url).await;
+    let w = writer(&db, "a", SHORT).await;
+    let epoch = w.epoch();
+    let mut blocker = connect(&db.admin_url).await;
+    let lease = blocker.transaction().await.expect("begin");
+    lease
+        .query_one("SELECT id FROM lease FOR UPDATE", &[])
+        .await
+        .expect("hold the lease row");
+    let old = connect(&db.writer_url).await;
+    old.batch_execute("SET application_name = 'append_before_takeover'; BEGIN")
+        .await
+        .expect("name and begin");
+    let lines = raw_append_lines(&records(3));
+    let writer_lines = lines.clone();
+    let appending = tokio::spawn(async move {
+        old.execute("SELECT fbx_append($1, $2)", &[&epoch, &writer_lines])
+            .await
+            .expect("append");
+        old
+    });
+    let admin = connect(&db.admin_url).await;
+    append_wait_event(&admin, "append_before_takeover").await;
+    assert_eq!(
+        journal_advisory_locks(&admin, "append_before_takeover").await,
+        0
+    );
+    lease
+        .commit()
+        .await
+        .expect("let the append take the lease row");
+    let old = appending.await.expect("the append completes");
+    assert_eq!(
+        journal_advisory_locks(&admin, "append_before_takeover").await,
+        1
+    );
+    advance_lease_clock(&db.admin_url, SHORT).await;
+    let takeover = connect(&db.writer_url).await;
+    takeover
+        .batch_execute("SET application_name = 'takeover_during_append'")
+        .await
+        .expect("name");
+    let taking = tokio::spawn(async move {
+        takeover
+            .query_one("SELECT fbx_acquire('b', $1)", &[&millis(MAX_LEASE)])
+            .await
+    });
+    append_wait_event(&admin, "takeover_during_append").await;
+    assert!(journal_lines(&admin).await.is_empty());
+    old.batch_execute("COMMIT")
+        .await
+        .expect("commit the append before the takeover");
+    let next_epoch: i64 = taking
+        .await
+        .expect("the takeover finishes")
+        .expect("the takeover succeeds")
+        .get(0);
+    assert_eq!(next_epoch, epoch + 1);
+    let err = old
+        .execute("SELECT fbx_append($1, $2)", &[&epoch, &lines])
+        .await
+        .expect_err("old epoch is fenced");
+    assert_eq!(
+        append_error(&err),
+        ("FB002", "fenced: epoch 1 is not the live lease")
+    );
+    assert_eq!(journal_lines(&admin).await, lines);
+}
+
+#[tokio::test]
+async fn a_bad_line_in_the_middle_writes_nothing() {
+    let db = fresh().await;
+    let w = writer(&db, "a", MAX_LEASE).await;
+    let raw = connect(&db.writer_url).await;
+    let admin = connect(&db.admin_url).await;
+    admin.batch_execute(
+        "CREATE SEQUENCE observed_prefix; \
+         CREATE FUNCTION record_prefix() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+           IF NOT EXISTS (SELECT 1 FROM pg_locks WHERE pid = pg_backend_pid() \
+                          AND locktype = 'advisory' AND granted) THEN \
+             RAISE EXCEPTION 'append wrote without the journal lock'; \
+           END IF; \
+           PERFORM nextval('public.observed_prefix'); RETURN NEW; END $$; \
+         CREATE TRIGGER observe_prefix BEFORE INSERT ON journal FOR EACH ROW EXECUTE FUNCTION record_prefix();",
+    ).await.expect("observe the row loop inside the journal lock even across rollback");
+    let lines = raw_append_lines(&records(3));
+    let mut bad = lines.clone();
+    bad[1] = "{".to_owned();
+    bad[2] = "[]".to_owned();
+    let err = raw
+        .execute("SELECT fbx_append($1, $2)", &[&w.epoch(), &bad])
+        .await
+        .expect_err("the middle line is invalid");
+    assert_eq!(
+        append_error(&err),
+        ("FB003", "chain break: a line is not JSON")
+    );
+    let observed = admin
+        .query_one("SELECT last_value, is_called FROM observed_prefix", &[])
+        .await
+        .expect("the invalid array replayed its first row under the lock");
+    assert_eq!(
+        (observed.get::<_, i64>(0), observed.get::<_, bool>(1)),
+        (1, true)
+    );
+    assert!(journal_lines(&admin).await.is_empty());
+    raw.execute("SELECT fbx_append($1, $2)", &[&w.epoch(), &lines])
+        .await
+        .expect("a later valid append commits");
+    assert_eq!(journal_lines(&admin).await, lines);
 }
