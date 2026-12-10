@@ -446,6 +446,21 @@ impl Keys {
             .map_err(KeyError::Other)
     }
 
+    /// Installs the schema needed to reconcile and fence keys during recovery. The
+    /// daily-count and feedback migration can wait until the recovery gate opens.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::install`].
+    pub async fn install_for_recovery(admin: &mut Client) -> Result<fbx_io::Schema, KeyError> {
+        fbx_io::migrate(
+            admin,
+            embedded::migrations::runner().set_target(refinery::Target::Version(9)),
+        )
+        .await
+        .map_err(KeyError::Other)
+    }
+
     /// How the key store's schema stands against this release, read only (plan 1zn).
     ///
     /// # Errors

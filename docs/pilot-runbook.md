@@ -1263,11 +1263,19 @@ systemctl is-active fbx-custody; systemctl is-enabled fbx-custody
 Expected: `inactive` and `disabled`. **Stop if either differs.** Hold all manual sends. Custody
 starts again only in R13.
 
-R4 and R6 marked the exchange data volume. At startup the exchange captures the restored
-journal head. Every listener answers 503 `recovering` until the archive acknowledges a new
-signed operator pause for every rail after that head. Repeat the pause for each rail even
-if it was already paused at backup. If the exchange restarts with the marker still present,
-repeat the whole round of pauses. An unreadable marker keeps the exchange closed.
+R4 and R6 marked the exchange data volume. The exchange cannot verify that operators completed
+R6, R7 and R8. Both operators review the recorded heads, verification output, key suspension,
+session count and account proofs, then sign the decision to pause and open the recovery gate
+in the evidence file. Use the two evidence signatures shown in R11. This two-key pause sign-off
+is the operators' attestation that R6 through R8 passed. One operator uses one key for each
+on-wire pause. R13 separately requires both keys to resume a rail.
+
+The startup log gives the head for this process. The gate requires an operator pause in the
+same generation with a sequence strictly greater than that head, acknowledged by the archive,
+for every rail in the launch terms. Pause each rail again even if it was paused at backup.
+A restart with `recovery-pending` still present captures a new startup head. Repeat the entire
+round of fresh pauses after that restart. An unreadable, nonempty or invalid marker keeps the
+exchange closed.
 
 While the gate holds, `credit`, `authorize`, `broadcast`, `sent`, `withdrawals` and all
 other custody calls are refused. `GET /v1/live` answers 200 `{"state":"recovering"}` on
@@ -1311,11 +1319,47 @@ done
 ssh-add -d ~/.ssh/fbx-operator-1
 ```
 
-Each `pause` prints `journaled:` with `"first":true`. Name every rail in the launch terms.
-Include `ETH/ethereum` if those terms list it. After the last pause is acknowledged,
-the exchange logs `fresh operator pauses are acknowledged on every rail: the recovered exchange opens its routes`
-on the next guarded request. Repeat the three requests and expect HTTP 200 on each.
-**Stop if a check differs or a pause is refused.** Then, on the new host:
+Name every rail in the launch terms. Include `ETH/ethereum` if those terms list it. Require
+exit 0 and `journaled:` with `"first":true` for each pause. Keep each printed
+`position.generation` and `position.seq`. Compare each generation with the startup head and
+each sequence with that head's sequence. After the last pause is acknowledged, the next
+guarded request logs
+`fresh operator pauses are acknowledged on every rail: the recovered exchange opens its routes`.
+Repeat the three requests and expect HTTP 200 on each. Check that the markets
+`watermark.gen` is the recovered generation and `watermark.seq` is at least the largest fresh
+pause sequence. The exchange removes and flushes `/var/lib/fbx/recovery-pending` when it opens.
+
+**Stop if a check differs, a pause is refused, or readiness reaches its deadline.** If the
+archive never acknowledges a pause, the gate stays closed. Keep custody stopped and trading
+closed. Save the tool output and run `sudo -E docker compose $FBX_COMPOSE logs exchange`. Check
+for records-outage, clock, lease or marker errors. Compare the archive's `check-records` end
+using the recovered stack and archive settings from R12 with the latest printed pause
+position. Pass each known pause as a `generation:seq` argument to `check-records`. Require a
+matching `at <generation>:<seq>:` record for the right rail and `cause=operator`. Check the
+archive bucket, credentials and connectivity from the recovered host. An unacknowledged
+pause may already be in PostgreSQL. Keep the journal and the marker for reconciliation.
+
+If the logs report a marker error, stop the exchange and check the file as the exchange user
+on the same data volume:
+
+```bash
+sudo -E docker compose $FBX_COMPOSE run --rm --no-deps -T --entrypoint /bin/sh exchange \
+  -ec 'p=/var/lib/fbx/recovery-pending; test -f "$p" && test ! -L "$p" && test -r "$p" && test ! -s "$p"'
+```
+
+Expected exit 0. Repair access to the volume or marker. If the marker is damaged, move it
+to the recovery evidence with the exchange stopped, then recreate it on the same volume.
+Leave a valid marker in place.
+
+```bash
+sudo -E docker compose $FBX_COMPOSE run --rm --no-deps -T exchange restore mark
+```
+
+Require exit 0 and repeat the file check before restarting. After fixing the archive or
+marker, recheck R6 through R8 while stopped, update the two-key sign-off and restart R9
+with a fresh round. If the recovered host still cannot write to the archive, keep it closed
+and recover on a host with working access, starting at R1. On a successful round, finish
+readiness on the new host:
 
 ```bash
 base=https://pilot.fbatchex.com
@@ -1420,9 +1464,9 @@ sudo -E docker compose $FBX_COMPOSE run --rm --no-deps -T --entrypoint /bin/sh e
 ```
 
 **R13. Resume the rails with two keys.** Only after R12 passed, and after the archive breach
-marker (above) is cleared if one was present. For each paused rail, `BTC/bitcoin` first and then
-`USDT/ethereum`, the two operators make one request and each signs it on their own device. On
-the first operator's machine:
+marker (above) is cleared if one was present. For each paused rail in the launch terms,
+starting with `BTC/bitcoin`, the two operators make one request and each signs it on their
+own device. On the first operator's machine:
 
 ```bash
 fbx-operator draft rail_resumed --pin journal.pin --set rail=BTC/bitcoin --out resume-btc.json

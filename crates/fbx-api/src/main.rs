@@ -1163,7 +1163,7 @@ async fn feedback(args: &[&str]) -> Result<(), String> {
     let keys_url = required("FBX_KEYS_URL")?;
     let mut watched = tokio::task::JoinSet::new();
     let keys = Keys::new(
-        key_store(&keys_url, &mut watched).await?.0,
+        key_store(&keys_url, &mut watched, false).await?.0,
         MasterKey::from_bytes([0; 32]),
     );
     let listed = keys
@@ -1204,7 +1204,7 @@ async fn key(args: &[&str]) -> Result<(), String> {
         .map_err(|e| format!("FBX_MASTER_KEY_FILE {master_file}: {e}"))?;
     let master = MasterKey::from_bytes(hex_bytes("the master key", &master_hex)?);
     let mut watched = tokio::task::JoinSet::new();
-    let keys = Keys::new(key_store(&keys_url, &mut watched).await?.0, master);
+    let keys = Keys::new(key_store(&keys_url, &mut watched, false).await?.0, master);
     match command {
         KeyCommand::Create {
             account,
@@ -1421,13 +1421,23 @@ async fn probe_chronyc(chronyc: &str) -> Result<(), String> {
 }
 
 fn watch_feedback_expiry(
-    keys_url: String,
+    keys_url: &str,
     clock: Arc<SystemClock>,
+    app: &App,
+    finish_schema: bool,
     watched: &mut tokio::task::JoinSet<String>,
 ) {
-    let expiry = fbx_api::support::feedback_expiry(keys_url, clock, report_line);
+    let keys_url = keys_url.to_owned();
+    let handle = app.service_handle();
     watched.spawn(async move {
-        expiry.await;
+        handle.wait_until_recovered().await;
+        if finish_schema {
+            let mut opening = tokio::task::JoinSet::new();
+            if let Err(why) = key_store(&keys_url, &mut opening, false).await {
+                return format!("the key store upgrade after recovery: {why}");
+            }
+        }
+        fbx_api::support::feedback_expiry(keys_url, clock, report_line).await;
         "the feedback expiry stopped".to_owned()
     });
 }
@@ -1488,7 +1498,12 @@ fn take_fetch(
     }
 }
 
-fn announce(listeners: Vec<listeners::Bound>) -> Vec<listeners::Bound> {
+async fn bind_and_announce(s: &Settings) -> Result<Vec<listeners::Bound>, String> {
+    let mut addresses = vec![("FBX_LISTEN", s.listen, None)];
+    for (role, tls) in s.listeners.roles.iter().zip(&s.listeners.tls) {
+        addresses.push((role.name, role.address, Some(Arc::clone(tls))));
+    }
+    let listeners = listeners::bind(addresses).await?;
     let mut out = std::io::stdout().lock();
     for listener in &listeners {
         let _ = writeln!(
@@ -1498,7 +1513,7 @@ fn announce(listeners: Vec<listeners::Bound>) -> Vec<listeners::Bound> {
             listener.address()
         );
     }
-    listeners
+    Ok(listeners)
 }
 
 async fn wait_for_trusted_clock(clock: &SystemClock) {
@@ -1542,9 +1557,17 @@ async fn connect(
 async fn key_store(
     url: &str,
     watched: &mut tokio::task::JoinSet<String>,
+    recovering: bool,
 ) -> Result<(tokio_postgres::Client, fbx_io::Schema), String> {
     let mut client = connect(url, "FBX_KEYS_URL", watched).await?;
-    let schema = tokio::time::timeout(INSTALL_TIMEOUT, Keys::install(&mut client))
+    let install = async {
+        if recovering {
+            Keys::install_for_recovery(&mut client).await
+        } else {
+            Keys::install(&mut client).await
+        }
+    };
+    let schema = tokio::time::timeout(INSTALL_TIMEOUT, install)
         .await
         .map_err(|_e| "FBX_KEYS_URL: the key store's schema was not installed in 15 s".to_owned())?
         .map_err(|e| format!("FBX_KEYS_URL: {e}"))?;
@@ -1989,17 +2012,27 @@ async fn opened_after_the_take(
     pilot: Option<&PilotBuckets>,
     (db, deadline): (JournalDb, tokio::time::Instant),
     watched: &mut tokio::task::JoinSet<String>,
-) -> Result<(JournalDb, tokio_postgres::Client, tokio_postgres::Client), StartEnded> {
+    recovering: bool,
+) -> Result<
+    (
+        JournalDb,
+        tokio_postgres::Client,
+        tokio_postgres::Client,
+        bool,
+    ),
+    StartEnded,
+> {
     let (opened, archive) = tokio::join!(
         by(deadline, "FBX_JOURNAL_URL and FBX_KEYS_URL", async {
             #[cfg(feature = "test-util")]
             pause_for_test("take_connect").await?;
             let api_journal = connect(&s.journal_url, "FBX_JOURNAL_URL", watched).await?;
-            let (keys_db, schema) = key_store(&s.keys_url, watched).await?;
+            let (keys_db, schema) = key_store(&s.keys_url, watched, recovering).await?;
             if let Some(line) = schema.ahead_line("key store") {
                 println!("{line}");
             }
-            Ok::<_, String>((api_journal, keys_db))
+            let finish_schema = recovering && schema.database.is_none_or(|v| v < schema.release);
+            Ok::<_, String>((api_journal, keys_db, finish_schema))
         }),
         by(deadline, "the archive checks", check_archive(s, pilot))
     );
@@ -2016,7 +2049,9 @@ async fn opened_after_the_take(
                 })?;
             Err(StartEnded::Failed(format!("after the take: {why}")))
         }
-        (Ok(()), Ok((api_journal, keys_db))) => Ok((db, api_journal, keys_db)),
+        (Ok(()), Ok((api_journal, keys_db, finish_schema))) => {
+            Ok((db, api_journal, keys_db, finish_schema))
+        }
     }
 }
 
@@ -2116,11 +2151,7 @@ async fn run() -> Result<ExitCode, String> {
     check_archive(&s, pilot.as_ref()).await?;
     let walk_store = store.clone();
     wait_for_trusted_clock(&clock).await;
-    let mut addresses = vec![("FBX_LISTEN", s.listen, None)];
-    for (role, tls) in s.listeners.roles.iter().zip(&s.listeners.tls) {
-        addresses.push((role.name, role.address, Some(Arc::clone(tls))));
-    }
-    let listeners = announce(listeners::bind(addresses).await?);
+    let listeners = bind_and_announce(&s).await?;
     if let Err(why) = checked_before_the_lease(&s, terms.as_ref(), &backup).await? {
         return Ok(launch_terms_refused(&why));
     }
@@ -2131,11 +2162,14 @@ async fn run() -> Result<ExitCode, String> {
             Ok(leased) => leased,
             Err(why) => return Ok(launch_terms_refused(&why)),
         };
-    let (mut db, api_journal, keys_db) = Box::pin(opened_after_the_take(
+    let recovering = fbx_api::recovery::pending(&s.data_dir)
+        .map_err(|e| format!("checking the FBX_DATA_DIR recovery marker: {e}"))?;
+    let (mut db, api_journal, keys_db, finish_schema) = Box::pin(opened_after_the_take(
         &s,
         pilot.as_ref(),
         (db, deadline),
         &mut watched,
+        recovering,
     ))
     .await?;
     trusted_after_the_take(&mut db, &clock, deadline).await?;
@@ -2154,10 +2188,9 @@ async fn run() -> Result<ExitCode, String> {
     ))
     .await?;
     let walk_clock = Arc::clone(&clock);
-    let expiry_clock = Arc::clone(&clock);
-    let app = App::start(
+    let app = App::start_with_recovery(
         writer,
-        clock,
+        Arc::clone(&clock),
         feed,
         service,
         Startup {
@@ -2166,11 +2199,12 @@ async fn run() -> Result<ExitCode, String> {
             config,
             backup,
         },
+        recovering,
     )
     .await?;
     let walk =
         held_for_test(app.archive_walk(s.journal_url.clone(), walk_store, walk_clock, report_line));
-    watch_feedback_expiry(s.keys_url.clone(), expiry_clock, &mut watched);
+    watch_feedback_expiry(&s.keys_url, clock, &app, finish_schema, &mut watched);
     let kratos = s
         .kratos
         .map(|(kratos, _)| (kratos, s.registration_invites, s.open_registration));
@@ -2295,7 +2329,11 @@ async fn serve(
     listeners::serve(listeners, routers, async {
         #[cfg(feature = "test-util")]
         pause_for_test("serving").await?;
-        watched.spawn(async move { format!("the archive walk ended: {}", walk.await) });
+        let handle = app.service_handle();
+        watched.spawn(async move {
+            handle.wait_until_recovered().await;
+            format!("the archive walk ended: {}", walk.await)
+        });
         tokio::select! {
             _ = interrupt.recv() => app.shutdown().await,
             _ = terminate.recv() => app.shutdown().await,

@@ -120,6 +120,7 @@ impl Gate {
             "fresh operator pauses are acknowledged on every rail: the recovered exchange opens its routes"
         );
         self.open.store(true, Ordering::Release);
+        self.handle.set_recovered(true);
         true
     }
 }
@@ -183,11 +184,13 @@ impl Guard {
     ) -> Result<Self, String> {
         let shown = data_dir.join(MARKER).display().to_string();
         if !pending(data_dir).map_err(|e| format!("checking the recovery marker {shown}: {e}"))? {
+            handle.set_recovered(true);
             return Ok(Self { gate: None });
         }
         check_marker(data_dir).map_err(|e| format!("checking the recovery marker {shown}: {e}"))?;
         if !pilot_rules || rails.is_empty() {
             clear(data_dir).map_err(|e| format!("removing the recovery marker {shown}: {e}"))?;
+            handle.set_recovered(true);
             return Ok(Self { gate: None });
         }
         if !operator_listener {
@@ -195,15 +198,17 @@ impl Guard {
                 "the recovery marker {shown} keeps this exchange closed until an operator pauses its rails, and FBX_OPERATOR_LISTEN is not set"
             ));
         }
+        handle.set_recovered(false);
+        let startup_head = handle.startup_head();
         eprintln!(
-            "The exchange was restored: listeners answer 503 recovering until fresh operator pauses are acknowledged for every rail ({}). Follow R9 in docs/pilot-runbook.md.",
+            "The exchange was restored at startup head {startup_head}: listeners answer 503 recovering until fresh operator pauses are acknowledged for every rail ({}). Follow R9 in docs/pilot-runbook.md.",
             rails.join(", ")
         );
         Ok(Self {
             gate: Some(Arc::new(Gate {
                 data_dir: data_dir.to_path_buf(),
                 rails,
-                startup_head: handle.startup_head(),
+                startup_head,
                 handle,
                 open: AtomicBool::new(false),
                 checking: tokio::sync::Mutex::new(()),

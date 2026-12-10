@@ -9,6 +9,7 @@ import ssl
 import subprocess
 import sys
 import time
+from decimal import Decimal
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -19,6 +20,10 @@ VECTOR_OPERATORS = ("14fccbaaa7255c078b5b5e2f9a5ec60c07203b626d43ca0f45b981142b9
                     "490f5dbe7691ae36109623d12506fbbd4582b1603ac948d012cd15dbac16104d")
 RAILS = ("BTC/bitcoin", "ETH/ethereum", "USDT/ethereum")
 LINES = 28
+SEAT = "0000000000000000000000000000a001"
+CUSTODY_HOLDER = "00000000000000000000000000000001"
+ORDER_CLIENT_ID = 328
+FEEDBACK = "rails recovery retention probe"
 EARLY = "the rail stays paused until this exchange finishes checking the archive from the beginning"
 MARKED = "the rail stays paused because the exchange has an archive breach marker"
 MARKER_FILE = "recovery-pending"
@@ -33,9 +38,12 @@ ORDER = [("rails.stack", "rails.writable"), ("rails.authorize_refused_while_runn
          ("rails.disaster", "rails.lost"), ("rails.R1_fence", "R1"), ("rails.R3_unseal", "R4"), ("rails.R4_restore_database", "R5"),
          ("rails.R4_recovery_marked", "rails.marker_present"), ("rails.R5_postgres", "R6"), ("rails.R6_catch_up", "rails.catch_up"),
          ("rails.R7_verify", "R2"), ("rails.R8_suspend_keys", "R7b"),
-         ("rails.listeners_refused_with_prebackup_pauses", "rails.listeners_closed"), ("rails.pause_by_tool_then_serve", "rails.paused"),
-         ("rails.listeners_served_after_fresh_pauses", "rails.listeners_open"), ("rails.early_resume_refused", "rails.early"),
-         ("rails.R12_full_walk", "R12"), ("rails.two_key_resume_accepted", "rails.accepted"),
+         ("rails.listeners_refused_with_prebackup_pauses", "rails.listeners_closed"), ("rails.feedback_retained", "rails.feedback_retained"),
+         ("rails.pause_by_tool_then_serve", "rails.paused"), ("rails.listeners_served_after_fresh_pauses", "rails.listeners_open"),
+         ("rails.feedback_expired", "rails.feedback_expired"), ("rails.R12_full_walk", "R12"),
+         ("rails.two_key_resume_accepted", "rails.accepted"), ("rails.first_order_accepted", "rails.first_order_accepted"),
+         ("rails.first_custody_accepted", "rails.first_custody_accepted"), ("rails.recovery_times", "rails.recovery_times"),
+         ("rails.early_resume_refused", "rails.early"),
          ("rails.breach_marker_written_database_write_fails", "rails.unrecorded"), ("rails.marker_honoured_after_clean_audit", "rails.marked"),
          ("rails.removal_then_resume_accepted", "rails.accepted")]
 
@@ -123,6 +131,53 @@ def verify_custody_refused(status, body):
         raise Refused(f"custody authorize with a running rail: {error}") from error
 
 
+def verify_recovered_order(status, body, generation, after):
+    answer = body if isinstance(body, dict) else {}
+    order = answer.get("order")
+    mark = answer.get("watermark")
+    need(status == 200 and answer.get("reply") == "accepted" and type(order) is int and order > after
+         and isinstance(mark, dict) and mark.get("gen") == generation
+         and type(mark.get("seq")) is int and mark["seq"] >= order,
+         f"the enrolled seat's new order was missing or refused: {status} {body}")
+    return order
+
+
+def verify_recovered_authorize(status, body, generation, after, token):
+    answer = body if isinstance(body, dict) else {}
+    position = answer.get("position")
+    need(status == 200 and answer.get("first") is True and answer.get("fence") == token
+         and isinstance(position, dict) and position.get("generation") == generation
+         and type(position.get("seq")) is int and position["seq"] > after,
+         f"the new custody authorization was missing or refused: {status} {body}")
+    return position["seq"]
+
+
+def verify_recovered_record(record, generation, seq, kind, account, fields):
+    need(isinstance(record, dict)
+         and (record.get("gen"), record.get("seq"), record.get("kind"), record.get("account")) == (generation, seq, kind, account)
+         and isinstance(record.get("body"), dict) and all(record["body"].get(k) == v for k, v in fields.items()),
+         f"the archive is missing {kind} for {account} at {generation}:{seq} with {fields}")
+
+
+def verify_feedback_count(rc, output, wanted):
+    need(rc == 0 and output.strip() == str(wanted),
+         f"expected {wanted} planted feedback rows, got exit {rc} and {output!r}")
+
+
+def recovery_times(disaster, order, custody):
+    need(all(type(t) in (int, float) for t in (disaster, order, custody)) and disaster < order <= custody,
+         "the rails run is missing a valid disaster, order or custody acceptance timestamp")
+    return {"disaster_at": disaster, "order_accepted_at": order, "custody_accepted_at": custody,
+            "order_rto_seconds": round(order - disaster, 3), "custody_rto_seconds": round(custody - disaster, 3)}
+
+
+def authorize_body(token):
+    record = next(json.loads(line) for line in journal_lines() if '"kind":"attempt_authorized"' in line)
+    body = record["body"]
+    del body["fence"]
+    return {**body, "holder": CUSTODY_HOLDER, "token": token}
+
+
 def verify_backed_up(rc, out):
     need(rc == 0 and "backup command end: completed successfully" in out, f"the drill's full backup failed: {rc} {out[-300:]}")
 
@@ -196,7 +251,7 @@ class Drill:
         m = self.m
         for name, (records, backup) in HOSTS.items():
             m.HOST_USERS[name], m.BACKUP_USERS[name] = records, backup
-        env = m.stack_env(secrets, m.RIG / "primary" / "invites", host)
+        env = m.stack_env(secrets, self.work / "invites", host)
         env.update({"FBX_RAILS_DIR": str(self.work), "FBX_RAILS_CUSTODY_SPKI": self.spki["client"],
                     "FBX_RAILS_OPERATOR_SPKI": self.spki["operator"], "FBX_RAILS_VERIFIER_SPKI": self.spki["verifier"]})
         return env
@@ -223,6 +278,37 @@ class Drill:
 
     def psql(self, statement, database="journal"):
         return self.dc("exec", "-T", "postgres", "psql", "-X", "-At", "-v", "ON_ERROR_STOP=1", "-U", "postgres", "-d", database, "-c", statement, check=False, timeout=300)
+
+    def identity_stack(self):
+        stack = self.m.pil.Stack(self.project, self.stack_env, self.work / "invites" / "invites")
+        stack.base = f"http://127.0.0.1:{self.port(8081)}"
+        stack.auth = stack.base + "/auth"
+        answer = self.dc("port", "mailpit", "8025", check=False, timeout=120)
+        address = answer.stdout.strip()
+        need(answer.returncode == 0 and re.fullmatch(r"127\.0\.0\.1:\d+", address),
+             f"the rails stack did not publish Mailpit: {answer.stderr}")
+        stack.mailpit = f"http://{address}"
+        return stack
+
+    def evidence(self, name, observation):
+        (self.work / "evidence" / name).write_text(json.dumps(observation, indent=1, sort_keys=True))
+        return observation
+
+    def feedback_count(self):
+        return self.psql(f"SELECT count(*) FROM feedback WHERE message = '{FEEDBACK}'", "identity")
+
+    def archived_record(self, generation, seq, kind, fields):
+        defined = self.psql(
+            f"SELECT first FROM segment WHERE first <= {seq} AND last >= {seq} ORDER BY first DESC LIMIT 1")
+        first = defined.stdout.strip()
+        need(defined.returncode == 0 and first.isdigit(), f"no segment contains {kind} at {seq}: {defined.stderr}")
+        key = f"r/{BUCKET}/{generation}/{int(first):020d}"
+        object_ = self.m.records_mc(self.stack_env, "cat", key, check=False)
+        need(object_.returncode == 0, f"reading the archive segment for {kind} at {seq} failed: {object_.stderr}")
+        records = map(json.loads, object_.stdout.splitlines()[:-1])
+        record = next((line for line in records if line.get("seq") == seq), None)
+        verify_recovered_record(record, generation, seq, kind, SEAT, fields)
+        return {"segment": key, "record": record}
 
     def users(self, host):
         m = self.m
@@ -426,8 +512,9 @@ def last_json(text):
 def drill(m):
     d = Drill(m)
     d.work.mkdir(mode=0o700)
-    for name in ("keys", "tls", "evidence", "primary", "restored"):
+    for name in ("keys", "tls", "evidence", "primary", "restored", "invites"):
         (d.work / name).mkdir(mode=0o700)
+    (d.work / "invites" / "invites").touch()
     from page_e2e import custody_certificates
     d.spki = custody_certificates(d.work / "tls")
     for n, secret in enumerate(VECTOR_OPERATORS):
@@ -463,12 +550,7 @@ def drill(m):
         present_rc, _ = d.exchange_sh(f"test -f /var/lib/fbx/{MARKER_FILE}")
         verify_marker(present_rc, True)
         need(not d.pause_lines(0), "the authorize probe requires a journal with running rails")
-        authorization = json.loads(journal_lines()[LINES])
-        need(authorization["kind"] == "attempt_authorized", "the journal vector does not supply an authorize request")
-        body = authorization["body"]
-        del body["fence"]
-        body.update(holder="00000000000000000000000000000001", token=1)
-        status, response = d.internal("custody", "POST", "/internal/v1/authorize", body)
+        status, response = d.internal("custody", "POST", "/internal/v1/authorize", authorize_body(1))
         evidence = {"method": "POST", "path": "/internal/v1/authorize", "status": status, "body": response}
         (d.work / "evidence" / "authorize-while-recovering.json").write_text(json.dumps(evidence, indent=1, sort_keys=True))
         verify_custody_refused(status, response)
@@ -481,6 +563,15 @@ def drill(m):
         for rail in RAILS:
             d.pause(rail)
         verify_open(d.until(200)[0])
+        user, error = m.pil.enrolled_user(d.identity_stack(), "rails-seat")
+        need(error is None, f"could not prepare the enrolled rails seat: {error}")
+        identity = user["identity"]
+        need(re.fullmatch(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", identity), "the rails seat has no Kratos identity")
+        seated = d.psql(
+            f"INSERT INTO account (identity, account, state) VALUES ('{identity}', decode('{SEAT}', 'hex'), 'open')",
+            "identity")
+        need(seated.returncode == 0, f"the rig could not link its Kratos identity to the enrolled journal seat: {seated.stderr}")
+        ctx["user"] = user
         d.stop()
         archived = d.psql("SELECT count(*) FROM segment")
         need(archived.returncode == 0 and archived.stdout.strip().isdigit() and int(archived.stdout) > 0,
@@ -599,7 +690,13 @@ def drill(m):
         ended = d.psql("TRUNCATE sessions CASCADE; SELECT count(*) FROM sessions", "kratos")
         sessions = ended.stdout.strip().splitlines()[-1] if ended.stdout.strip() else None
         m.verify_r7b(r.returncode, said, ended.returncode, sessions)
-        return {"suspend": said, "sessions_left": sessions}
+        planted = d.psql(
+            "INSERT INTO feedback (received_at, view, agent, message, may_reply) "
+            f"VALUES (now() - interval '91 days', 'account', 'recovery rig', '{FEEDBACK}', false) "
+            "RETURNING id", "identity")
+        need(planted.returncode == 0 and planted.stdout.splitlines()[0].isdigit(),
+             f"the rig could not plant old feedback: {planted.stderr}")
+        return {"suspend": said, "sessions_left": sessions, "feedback_id": int(planted.stdout.splitlines()[0])}
 
     def refused():
         d.start(first=True)
@@ -619,6 +716,27 @@ def drill(m):
         verify_recovering(*operator_status)
         return {"listeners": answers, "live": live, "operator_status": operator_status}
 
+    def feedback_retained():
+        deadline = time.monotonic() + 5
+        while True:
+            row = d.feedback_count()
+            verify_feedback_count(row.returncode, row.stdout, 1)
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.25)
+        verify_recovering(*d.markets())
+        return d.evidence("feedback-while-recovering.json", {"at": m.now(), "rows": int(row.stdout)})
+
+    def feedback_expired():
+        deadline = time.monotonic() + 5
+        while True:
+            row = d.feedback_count()
+            if row.returncode != 0 or row.stdout.strip() == "0" or time.monotonic() >= deadline:
+                break
+            time.sleep(0.25)
+        verify_feedback_count(row.returncode, row.stdout, 0)
+        return d.evidence("feedback-after-opening.json", {"at": m.now(), "rows": int(row.stdout)})
+
     def paused():
         shown = []
         t = m.now()
@@ -634,16 +752,16 @@ def drill(m):
         pauses = verify_paused_records(d.pause_lines(after), after)
         present_rc, _ = d.exchange_sh(f"test -f /var/lib/fbx/{MARKER_FILE}")
         verify_marker(present_rc, False)
-        state["rails_rto"] = {"workload": "pilot-rules journal with rails paused before backup",
-                              "disaster_at": ctx["disaster_at"], "markets_opened_at": opened,
-                              "rto_seconds": round(opened - ctx["disaster_at"], 1), "pause_seconds": round(opened - t, 1)}
-        m.save(state)
-        return {"fresh_pauses": [pause["seq"] for pause in pauses], "operator_answers": shown, **state["rails_rto"]}
+        ctx["markets"] = {"markets_opened_at": opened, "markets_rto_seconds": round(opened - ctx["disaster_at"], 3),
+                          "pause_seconds": round(opened - t, 1)}
+        return {"fresh_pauses": [pause["seq"] for pause in pauses], "operator_answers": shown,
+                "disaster_at": ctx["disaster_at"], **ctx["markets"]}
 
     def listeners_served():
         return d.listener_probes("listeners-after-fresh-pauses.json", recovering=False)
 
     def early():
+        d.pause(RAILS[0])
         d.stop()
         d.start(held=True)
         d.hold_audit()
@@ -651,6 +769,7 @@ def drill(m):
         rc, text = d.resume(RAILS[0], "resume-early")
         verify_early_refusal(rc, text)
         (d.work / "evidence" / "early-resume.txt").write_text(text)
+        d.release_audit()
         return {"refused": text.strip()[-200:], "image": "test-util (FBX_TEST_PAUSE=archive_walk) for this step and the next"}
 
     def walk():
@@ -661,16 +780,62 @@ def drill(m):
         return {"full_walk_end": end, "seconds": round(m.now() - t, 1)}
 
     def accepted():
-        before = len(d.walk_lines()[1])
-        d.release_audit()
-        count, _ = d.walked(before)
-        rc, text = d.resume(RAILS[0], "resume")
-        verify_resume_accepted(rc, text)
-        (d.work / "evidence" / "resume-accepted.txt").write_text(text)
-        return {"accepted": text.strip()[-200:], "audits": count}
+        count, _ = d.walked(0)
+        resumes = {}
+        for index, rail in enumerate(RAILS):
+            rc, text = d.resume(rail, f"resume-{index}")
+            verify_resume_accepted(rc, text)
+            (d.work / "evidence" / f"resume-accepted-{index}.txt").write_text(text)
+            resumes[rail] = text.strip()[-200:]
+        return {"accepted": resumes, "audits": count}
+
+    def first_order():
+        stack = d.identity_stack()
+        client, status, who = m.signed_in(stack, ctx["user"])
+        need(status == 200 and isinstance(who, dict)
+             and who.get("authenticator_assurance_level") == "aal2"
+             and who.get("identity", {}).get("id") == ctx["user"]["identity"],
+             f"the recovered seat could not sign in with password and TOTP: {status}")
+        status, session = m.pil.v1(stack, client, "GET", "/v1/session")
+        need(status == 200 and isinstance(session, dict) and session.get("account") == SEAT and session.get("csrf"),
+             f"the recovered session could not place an order for the enrolled seat: {status}")
+        status, markets = d.markets()
+        gen, after, _ = ctx["h_archive"].split(":")
+        need(status == 200 and markets.get("generation") == gen and markets.get("mode") == "mainnet"
+             and markets.get("reference"), "the recovered pilot-rules book has no reference price")
+        request = {"client_id": ORDER_CLIENT_ID, "side": "buy",
+                   "price": int(Decimal(markets["reference"]["price"]) * 100), "lots": 1, "tif": "gtc"}
+        order_client = m.pil.k.Client(stack.base, client.jar)
+        status, answer = order_client.call("POST", "/v1/orders", request,
+                                           extra={"Origin": m.pil.ORIGIN, "X-CSRF-Token": session["csrf"]})
+        at = m.now()
+        seq = verify_recovered_order(status, answer, gen, int(after))
+        proof = d.archived_record(gen, seq, "order_accepted", request)
+        ctx["order_accepted_at"] = at
+        return d.evidence("first-accepted-order.json", {"at": at, "status": status, "body": answer, **proof})
+
+    def first_custody():
+        lease_status, lease = d.internal("custody", "POST", "/internal/v1/lease", {"holder": CUSTODY_HOLDER})
+        need(lease_status == 200 and isinstance(lease, dict) and type(lease.get("token")) is int,
+             f"the recovered custody listener did not grant the rig a lease: {lease_status} {lease}")
+        token = lease["token"]
+        request = authorize_body(token)
+        status, answer = d.internal("custody", "POST", "/internal/v1/authorize", request)
+        at = m.now()
+        gen, after, _ = ctx["h_archive"].split(":")
+        seq = verify_recovered_authorize(status, answer, gen, int(after), token)
+        proof = d.archived_record(gen, seq, "attempt_authorized",
+                                  {**{k: v for k, v in request.items() if k not in ("holder", "token")}, "fence": token})
+        ctx["custody_accepted_at"] = at
+        return d.evidence("first-accepted-custody.json", {"at": at, "status": status, "body": answer, **proof})
+
+    def measure():
+        times = recovery_times(ctx["disaster_at"], ctx.get("order_accepted_at"), ctx.get("custody_accepted_at"))
+        state["rails_rto"] = {"workload": "pilot-rules journal with rails paused before backup", **ctx["markets"], **times}
+        m.save(state)
+        return d.evidence("recovery-times.json", state["rails_rto"])
 
     def breach():
-        d.pause(RAILS[0])
         d.logs("held-exchange.log")
         d.stop()
         first = d.psql("SELECT min(first) FROM segment").stdout.strip()
@@ -731,7 +896,10 @@ def drill(m):
              "rails.R5_postgres": postgres_up, "rails.R6_catch_up": catch_up, "rails.R7_verify": verify, "rails.R8_suspend_keys": suspend,
              "rails.listeners_refused_with_prebackup_pauses": refused, "rails.pause_by_tool_then_serve": paused,
              "rails.listeners_served_after_fresh_pauses": listeners_served,
+             "rails.feedback_retained": feedback_retained, "rails.feedback_expired": feedback_expired,
              "rails.early_resume_refused": early, "rails.R12_full_walk": walk, "rails.two_key_resume_accepted": accepted,
+             "rails.first_order_accepted": first_order, "rails.first_custody_accepted": first_custody,
+             "rails.recovery_times": measure,
              "rails.breach_marker_written_database_write_fails": breach, "rails.marker_honoured_after_clean_audit": honoured,
              "rails.removal_then_resume_accepted": removed}
     try:

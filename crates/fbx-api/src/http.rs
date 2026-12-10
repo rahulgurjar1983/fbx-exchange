@@ -190,6 +190,15 @@ impl ServiceHandle {
         self.state.startup_head
     }
 
+    pub(crate) fn set_recovered(&self, open: bool) {
+        self.state.recovered.send_replace(open);
+    }
+
+    /// Waits until the recovery marker has been cleared by the guard.
+    pub async fn wait_until_recovered(&self) {
+        self.state.wait_until_recovered().await;
+    }
+
     pub(crate) fn acknowledged_through(&self, at: Position) -> bool {
         self.acknowledged
             .borrow()
@@ -1239,6 +1248,7 @@ struct AppState {
     turns: Arc<Mutex<Vec<(u64, u64)>>>,
     cause: Arc<Mutex<Option<String>>>,
     stop: watch::Sender<bool>,
+    recovered: watch::Sender<bool>,
     ended: watch::Receiver<Option<Ended>>,
     commands: mpsc::Sender<Command>,
     acknowledged: watch::Receiver<Option<Position>>,
@@ -2036,6 +2046,33 @@ impl App {
         C: Clock + Send + Sync + 'static,
         F: Feed + Send + 'static,
     {
+        Box::pin(Self::start_with_recovery(
+            writer, clock, feed, service, startup, false,
+        ))
+        .await
+    }
+
+    /// Starts the app and holds routine background writes until the recovery guard opens.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::start`].
+    ///
+    /// # Panics
+    ///
+    /// As [`Self::start`].
+    pub async fn start_with_recovery<C, F>(
+        writer: Writer,
+        clock: Arc<C>,
+        feed: F,
+        service: ServiceConfig,
+        startup: Startup,
+        recovering: bool,
+    ) -> Result<Self, String>
+    where
+        C: Clock + Send + Sync + 'static,
+        F: Feed + Send + 'static,
+    {
         let Startup {
             keys,
             journal,
@@ -2059,8 +2096,7 @@ impl App {
             .map_err(|e| format!("key catch-up: {e}"))?;
         let generation = format!("{current:032x}");
         let (commands, rx) = mpsc::channel(config.request_queue);
-        let wakes = Arc::clone(&clock);
-        let ticks = Arc::clone(&clock);
+        let (wakes, ticks) = (Arc::clone(&clock), Arc::clone(&clock));
         let mono: Mono = Arc::new(move || ticks.monotonic());
         let key_clock = MonoClock(Arc::clone(&mono));
         let seal_interval_ms =
@@ -2079,6 +2115,7 @@ impl App {
                 .await
                 .map_err(|e| format!("key catch-up revocation: {e}"))?;
         }
+        let (recovered, recovery) = watch::channel(!recovering);
         let (out, watches) = Outlets::new(&service, &mono);
         let (stop, stop_rx) = watch::channel(false);
         let app = Self {
@@ -2089,6 +2126,7 @@ impl App {
                 turns: Arc::clone(&out.turns),
                 cause: Arc::clone(&out.cause),
                 stop,
+                recovered,
                 ended: watches.ended,
                 commands,
                 acknowledged: watches.acknowledged,
@@ -2125,7 +2163,7 @@ impl App {
                 feedback: crate::sign_up::EndpointLimits::new(&key_clock),
             }),
         };
-        tokio::spawn(run(service, wakes, rx, stop_rx, out));
+        tokio::spawn(run(service, wakes, rx, stop_rx, out, recovery));
         app.resume_provisioning()
             .await
             .map_err(|e| format!("key provisioning: {e}"))?;
@@ -2152,9 +2190,15 @@ impl AppState {
         }
     }
 
+    async fn wait_until_recovered(&self) {
+        let mut recovered = self.recovered.subscribe();
+        let _ = recovered.wait_for(|open| *open).await;
+    }
+
     fn revoke(self: &Arc<Self>, id: [u8; 16], account: AccountId, position: Option<Position>) {
         let state = Arc::clone(self);
         tokio::spawn(async move {
+            state.wait_until_recovered().await;
             let position = if let Some(position) = position {
                 position
             } else {
@@ -2185,6 +2229,7 @@ impl AppState {
     fn change_scopes(self: &Arc<Self>, change: crate::keys::PendingChange) {
         let state = Arc::clone(self);
         tokio::spawn(async move {
+            state.wait_until_recovered().await;
             let id = change.id;
             let position = if let Some(position) = change.position {
                 position
@@ -2236,6 +2281,7 @@ impl AppState {
     fn provision(self: &Arc<Self>, id: [u8; 16]) {
         let state = Arc::clone(self);
         tokio::spawn(async move {
+            state.wait_until_recovered().await;
             let Ok(rows) = state.keys.pending_creations().await else {
                 return;
             };
@@ -2907,6 +2953,7 @@ async fn run<C: Clock + 'static, F: Feed>(
     mut rx: mpsc::Receiver<Command>,
     mut stop: watch::Receiver<bool>,
     out: Outlets,
+    recovered: watch::Receiver<bool>,
 ) {
     let mut pending: Vec<PendingAnswer> = Vec::new();
     let mut stopped = false;
@@ -2923,7 +2970,8 @@ async fn run<C: Clock + 'static, F: Feed>(
         let mut busy = false;
         if !stopped && clock.monotonic() >= next_wake {
             busy = true;
-            if let Err(e) = service.step().await {
+            let open = *recovered.borrow();
+            if let Err(e) = service.step_with_recovery_gate(open).await {
                 *out.cause.lock().unwrap_or_else(PoisonError::into_inner) = Some(e.to_string());
                 stopped = true;
             }
