@@ -17,7 +17,7 @@ REVIEWED = {
             "reason": "plan 1zr S3 adds three record kinds to record_kind and to fbx_append's rule that keeps format-2 kinds out of a format-1 journal; the previous release writes none of them",
         },
         "V22": {
-            "sha256": "f53474fae0334ba40cea613be18005421c28df323e14d11948845621fb83354d",
+            "sha256": "42f5b8b5aa0f8e5338f484c3a3fd19ab6500bc665dd8f89bbc4be26f4a8d0564",
             "statements": ["revoke function fbx_append_v21", "replace function fbx_append"],
             "reason": "plan 1zy S1 keeps the append signature, grants and record and error contract, and makes its V21 fallback private",
         },

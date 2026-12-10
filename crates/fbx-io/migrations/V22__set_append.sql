@@ -168,7 +168,8 @@ $$;
 REVOKE ALL ON FUNCTION public.fbx_append_v21(bigint, text[]) FROM PUBLIC;
 
 CREATE OR REPLACE FUNCTION public.fbx_append(p_epoch bigint, p_lines text[]) RETURNS void
-LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+SET plan_cache_mode = force_generic_plan AS $$
 DECLARE
     tail public.journal%ROWTYPE;
     tail_fmt text;
