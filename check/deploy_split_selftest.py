@@ -31,6 +31,13 @@ def plant(script, workflow, classes, name):
         "a part job decided by another name": (script, workflow.replace("'deploy-host') }}", "'deploy-records') }}"), classes),
         "a part job with another time limit": (script, workflow.replace("timeout-minutes: 50", "timeout-minutes: 60", 1), classes),
         "a part job without the cleanup step": (script, drop_cleanup(workflow), classes),
+        "a part step that ends in || true": (script, workflow.replace("        run: check/pilot_deploy.sh host\n", "        run: check/pilot_deploy.sh host || true\n"), classes),
+        "a part step that only echoes the command": (script, workflow.replace("        run: check/pilot_deploy.sh host\n", "        run: echo check/pilot_deploy.sh host\n"), classes),
+        "a part step with an if": (script, workflow.replace("        run: check/pilot_deploy.sh host\n", "        run: check/pilot_deploy.sh host\n        if: false\n"), classes),
+        "a part step that continues on error": (script, workflow.replace("        run: check/pilot_deploy.sh host\n", "        run: check/pilot_deploy.sh host\n        continue-on-error: true\n"), classes),
+        "a header assignment that runs a command": (script.replace("set -euo pipefail\n", 'set -euo pipefail\nx="$(python3 -I check/left_out.py)"\n', 1), workflow, classes),
+        "a header assignment that runs a backtick command": (script.replace("set -euo pipefail\n", "set -euo pipefail\nx=`python3 -I check/left_out.py`\n", 1), workflow, classes),
+        "a third case branch": (script.replace('  *) echo "usage', '  x) python3 left.py ;;\n  *) echo "usage', 1), workflow, classes),
         "a class that runs one part's job only": (script, workflow, {**classes, "deploy-records": ["deploy-records"]}),
     }[name]
 
@@ -48,6 +55,13 @@ NAMES = [
     "a part job decided by another name",
     "a part job with another time limit",
     "a part job without the cleanup step",
+    "a part step that ends in || true",
+    "a part step that only echoes the command",
+    "a part step with an if",
+    "a part step that continues on error",
+    "a header assignment that runs a command",
+    "a header assignment that runs a backtick command",
+    "a third case branch",
     "a class that runs one part's job only",
 ]
 
