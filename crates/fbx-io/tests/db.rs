@@ -2808,6 +2808,63 @@ async fn a_set_transaction_bound_is_the_sessions_own_and_survives_a_confirmation
 }
 
 #[tokio::test]
+async fn an_append_past_the_transaction_bound_is_reported_as_a_timeout_not_a_lost_lease() {
+    let db = fresh().await;
+    let batch = records(2_000);
+    let bounds = JournalBounds {
+        transaction: Duration::from_millis(1),
+        ..JournalBounds::PRODUCTION
+    };
+    let mut w = JournalDb::connect_with(&db.writer_url, "a", MAX_LEASE, bounds)
+        .await
+        .expect("the lease is free");
+    let err = w.append(&batch).await.expect_err("the append times out");
+    assert_eq!(
+        err.to_string(),
+        "the writer's transaction outlasted its transaction_timeout"
+    );
+    assert!(!err.is_fenced() && !err.is_connection(), "{err}");
+    let admin = connect(&db.admin_url).await;
+    assert_eq!(lease_row(&admin).await.0, w.epoch());
+    assert!(
+        admin
+            .query("SELECT seq FROM journal", &[])
+            .await
+            .expect("journal")
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn an_append_by_that_times_out_reports_the_timeout_when_the_session_ends() {
+    let db = fresh().await;
+    let mut w = writer(&db, "a", MAX_LEASE).await;
+    let mut admin = connect(&db.admin_url).await;
+    let held = admin.transaction().await.expect("begin");
+    held.query_one("SELECT id FROM lease FOR UPDATE", &[])
+        .await
+        .expect("hold the lease row past the append deadline");
+    let bound = JournalBounds::PRODUCTION.transaction;
+    let err = w
+        .append_by(&records(3), Instant::now() + bound, bound / 2)
+        .await
+        .expect_err("the server ends the append's session");
+    assert_eq!(
+        err.to_string(),
+        "the writer's transaction outlasted its transaction_timeout"
+    );
+    assert!(!err.is_fenced() && !err.is_connection(), "{err}");
+    held.rollback().await.expect("release the lease row");
+    assert!(
+        admin
+            .query("SELECT seq FROM journal", &[])
+            .await
+            .expect("journal")
+            .is_empty()
+    );
+}
+
+#[tokio::test]
 async fn a_transaction_bound_under_productions_is_the_sessions_own() {
     let db = fresh().await;
     let bounds = JournalBounds {
@@ -2999,10 +3056,11 @@ async fn a_takeover_leaves_a_blocking_session_younger_than_its_own_transaction_b
     .expect("the contender's connect ends within the outer wait")
     .expect_err("the contender's acquire bound ends its wait");
     let waited = asked.elapsed();
-    assert!(
-        err.is_fenced(),
-        "the acquire bound ended the session: {err}"
+    assert_eq!(
+        err.to_string(),
+        "the writer's transaction outlasted its transaction_timeout"
     );
+    assert!(!err.is_fenced() && !err.is_connection(), "{err}");
     assert!(
         waited >= bounds.acquire,
         "the acquire ended after {waited:?}, before its own bound"

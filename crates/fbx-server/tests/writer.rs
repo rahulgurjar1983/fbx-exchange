@@ -16129,13 +16129,110 @@ async fn a_writer_whose_transaction_bound_fires_stops() {
         .renew()
         .await
         .expect_err("the server ends the session at its transaction bound");
-    assert!(e.is_fenced(), "{e}");
+    assert!(
+        e.to_string()
+            .contains("the writer's transaction outlasted its transaction_timeout"),
+        "{e}"
+    );
+    assert!(!e.is_fenced(), "{e}");
     assert!(!e.is_refused(), "{e}");
     assert!(!e.to_string().contains("gave no answer"), "{e}");
     assert!(writer.is_stopped());
     txn.rollback()
         .await
         .expect("the admin session lets the row go");
+}
+
+#[tokio::test]
+async fn a_writer_whose_outcome_times_out_stops_and_says_timeout() {
+    let w = world().await;
+    let db = JournalDb::connect(&w.writer_url, "a", LEASE)
+        .await
+        .expect("the lease is free");
+    let mut writer = Writer::start(
+        db,
+        w.store.clone(),
+        G1,
+        UtcMicros::new(T0),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("start");
+    let now = UtcMicros::new(T0 + 60_000_000);
+    writer.seal(now, now, REF).await.expect("seal");
+    let mut admin = connect(&w.admin_url).await;
+    let txn = admin.transaction().await.expect("begin");
+    txn.execute("SELECT epoch FROM lease WHERE id = 1 FOR UPDATE", &[])
+        .await
+        .expect("the admin session holds the lease row");
+    let err = writer
+        .outcome(now, TEST_CLOCK_ERROR_NS)
+        .await
+        .expect_err("the outcome times out");
+    assert!(
+        err.to_string()
+            .contains("the writer's transaction outlasted its transaction_timeout"),
+        "{err}"
+    );
+    assert!(!err.is_fenced() && !err.is_refused(), "{err}");
+    assert!(writer.is_stopped());
+    assert!(
+        writer
+            .outcome(now, TEST_CLOCK_ERROR_NS)
+            .await
+            .expect_err("the writer has stopped")
+            .is_stopped()
+    );
+    txn.rollback()
+        .await
+        .expect("the admin session lets the row go");
+    assert!(
+        admin
+            .query("SELECT seq FROM journal WHERE kind = 'outcome'", &[])
+            .await
+            .expect("journal")
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn a_writer_whose_transaction_bound_fires_in_archive_work_stops() {
+    for defining_segment in [true, false] {
+        let w = world().await;
+        let mut writer = w.start("a").await;
+        handle(&mut writer, Request::OpenAccount(A)).await;
+        let mut admin = connect(&w.admin_url).await;
+        let txn = admin.transaction().await.expect("begin");
+        txn.query_one("SELECT epoch FROM lease WHERE id = 1 FOR UPDATE", &[])
+            .await
+            .expect("the admin session holds the lease row");
+        let err = if defining_segment {
+            writer
+                .archive()
+                .await
+                .expect_err("the segment definition times out")
+        } else {
+            writer
+                .note_walk(&fbx_io::WalkPage {
+                    through: None,
+                    breach: None,
+                    checked: 0,
+                    expired: 0,
+                    done: true,
+                })
+                .await
+                .expect_err("the walk mark times out")
+        };
+        assert_eq!(
+            err.to_string(),
+            "the writer's transaction outlasted its transaction_timeout"
+        );
+        assert!(!err.is_fenced(), "{err}");
+        assert!(writer.is_stopped(), "defining segment: {defining_segment}");
+        txn.rollback()
+            .await
+            .expect("the admin session lets the row go");
+    }
 }
 
 fn test_s3() -> S3 {
