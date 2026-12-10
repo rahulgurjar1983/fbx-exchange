@@ -112,5 +112,5 @@ for variable in AWS_PROFILE AWS_REGION AWS_DEFAULT_REGION AWS_CONFIG_FILE AWS_SH
   [ -z "${!variable+set}" ] || play+=("$variable=${!variable}")
 done
 "${play[@]}" ansible-playbook -i "$inventory" "$here/ansible/$playbook" "${breaks[@]}" "${custody[@]}" \
-  -e "{\"images\":$images,\"registry\":\"$registry\",\"primary_bucket\":\"$primary_bucket\",\"backup_bucket\":\"$backup_bucket\",\"primary_region\":\"$primary_region\",\"backup_region\":\"$backup_region\",\"aws_account_id\":\"$pilot_account\",\"pilot_domain\":\"$domain\",\"phase\":\"$phase\",\"test_bucket\":\"$test_bucket\",\"invites_file\":\"$config/pilot-invites\",\"smtp_file\":\"$config/pilot-ses-smtp.yml\"}" 2>&1 | tee "$config/pilot-ansible-$(date -u +%Y%m%dT%H%M%SZ).log"
+  -e "{\"images\":$images,\"registry\":\"$registry\",\"primary_bucket\":\"$primary_bucket\",\"backup_bucket\":\"$backup_bucket\",\"primary_region\":\"$primary_region\",\"backup_region\":\"$backup_region\",\"aws_account_id\":\"$pilot_account\",\"pilot_domain\":\"$domain\",\"phase\":\"$phase\",\"test_bucket\":\"$test_bucket\",\"invites_file\":\"$config/pilot-invites\",\"smtp_file\":\"$config/pilot-ses-smtp.yml\",\"terms_file\":\"$config/pilot-launch-terms.json\"}" 2>&1 | tee "$config/pilot-ansible-$(date -u +%Y%m%dT%H%M%SZ).log"
 exit "${PIPESTATUS[0]}"

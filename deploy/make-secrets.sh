@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
-dir="${1:?usage: deploy/make-secrets.sh <dir>}"
+dir="${1:?usage: deploy/make-secrets.sh <dir> [<launch terms file>]}"
+terms="${2:-}"
+[ -z "$terms" ] || [ -f "$terms" ] || { echo "the launch terms $terms are not a file" >&2; exit 1; }
 command -v openssl >/dev/null || { echo "openssl is required" >&2; exit 1; }
 [ "$(id -u)" != 0 ] || { echo "run make-secrets not as root: the secret-holding services run as its uid" >&2; exit 1; }
 if [ -e "$dir" ]; then
@@ -51,6 +53,7 @@ DSN=postgres://kratos:$kratos@postgres:5432/kratos?sslmode=disable
 SECRETS_COOKIE=$(openssl rand -hex 32)
 SECRETS_CIPHER=$(openssl rand -hex 16)
 ENV
+[ -z "$terms" ] || cp "$terms" "$tmp/launch-terms.json"
 printf '*\n' > "$tmp/.gitignore"
 chmod 600 "$tmp"/* "$tmp/.gitignore"
 chmod 700 "$tmp"

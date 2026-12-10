@@ -201,6 +201,8 @@ class Rig:
         (self.bin / "ssh").write_text(FAKE_SSH)
         (self.bin / "aws").write_text(FAKE_AWS)
         (self.bin / "sync").write_text(SYNC_SHIM)
+        for tool in ("session-manager-plugin", "age", "bitcoind", "bitcoin-cli"):
+            (self.bin / tool).write_text(f"#!/bin/sh\necho \"{tool} must not run in this rig: $*\" >&2\nexit 99\n")
         for f in self.bin.iterdir():
             f.chmod(0o755)
         (self.fake / "account").write_text("688090942172\n")
@@ -611,6 +613,65 @@ time.sleep(600)
 """
 
 
+INSTALL_BREAK = r"""#!/bin/sh
+/usr/bin/install "$@" || exit
+for a; do last="$a"; done
+case "$last" in
+  */operator-ca.pem) chmod 0444 "$last"; chown root:root "$last" ;;
+  */server-ca.pem) chmod 0644 "$last" ;;
+esac
+"""
+W5_FILES = {f"{XTLS}/internal.key": "400 fbx:fbx", f"{XTLS}/internal.pem": "400 fbx:fbx", f"{XTLS}/custody-ca.pem": "400 fbx:fbx",
+            f"{XTLS}/operator-ca.pem": "400 fbx:fbx", f"{TLS}/client.key": "400 root:root", f"{TLS}/client.pem": "444 root:root",
+            f"{TLS}/server-ca.pem": "444 root:root"}
+
+
+def w5_tls_modes(rig):
+    problems = []
+    host = rig.host
+    owner = host.sh("stat -c %U:%G /opt/fbx/state/secrets").stdout.strip()
+    host.sh("id fbx >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin fbx; chown fbx:fbx /opt/fbx/state/secrets")
+    operator = [rig.config / "pilot-cert-operator.key", rig.config / "pilot-cert-operator.pem"]
+    kept = rig.tmp / "operator-kept"
+    kept.mkdir()
+
+    def own_operator():
+        for path in operator:
+            if path.exists():
+                path.chmod(0o600)
+                path.unlink() if (kept / path.name).exists() else path.rename(kept / path.name)
+    try:
+        own_operator()
+        rc, out, err = rig.run("t51", "W5")
+        if rc != 0:
+            problems.append(f"W5 exited {rc}: {(out + err)[-600:]}")
+        got = {}
+        for line in host.sh("stat -c '%a %U:%G %n' " + " ".join(W5_FILES), check=False).stdout.splitlines():
+            mode, who, path = line.split(" ", 2)
+            got[path] = f"{mode} {who}"
+        for path, want in W5_FILES.items():
+            if got.get(path) != want:
+                problems.append(f"W5 left {path} {got.get(path)}, not {want} (plan 1zb section 5's table)")
+        host.sh("cat > /usr/local/bin/install && chmod 0755 /usr/local/bin/install", stdin=INSTALL_BREAK)
+        own_operator()
+        rc, out, err = rig.run("t51b", "W5")
+        said = out + err
+        if rc == 0:
+            problems.append("W5 passed its gate with operator-ca.pem 0444 root and server-ca.pem 0644")
+        for name in (f"{XTLS}/operator-ca.pem", f"{TLS}/server-ca.pem"):
+            if name not in said:
+                problems.append(f"W5's gate did not name {name}: {said[-600:]}")
+    finally:
+        host.sh(f"rm -f /usr/local/bin/install; chown {owner} /opt/fbx/state/secrets")
+        for path in operator:
+            if path.exists():
+                path.chmod(0o600)
+                path.unlink()
+            if (kept / path.name).exists():
+                (kept / path.name).rename(path)
+    return problems
+
+
 def restored_lines(rig, rollout):
     return [l for l in rig.record(rollout) if l["event"] == "restored"]
 
@@ -954,6 +1015,7 @@ def main():
             check("S5.11g", "clean_removes_the_backups_only_after_w10", clean_after_acceptance, rig)
             check("S5.11m", "clean_removes_every_hosts_backups_whatever_the_journal_size", clean_with_a_long_journal, rig)
             check("S5.11n", "a_w_step_journals_a_prior_state_over_the_argument_limit", w10_with_a_long_prior_state, rig)
+            check("T5.1", "w5_installs_exchange_files_0400_fbx_and_its_gate_reads_all_eight", w5_tls_modes, rig)
             check("S5.11k", "w4s_node_play_writes_only_journaled_or_reported_objects", play_scope, "W4", "node.yml")
             check("S5.11l", "w10s_custody_play_writes_only_journaled_or_reported_objects", play_scope, "W10", "custody.yml")
     finally:
@@ -968,7 +1030,7 @@ def main():
             print(f"FAIL {number} {name}: {'; '.join(problems)}")
         else:
             print(f"PASS {number} {name}")
-    if failed or len(results) != 15:
+    if failed or len(results) != 16:
         sys.exit(1)
 
 
