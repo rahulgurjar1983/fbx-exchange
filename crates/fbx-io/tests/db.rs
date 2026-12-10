@@ -3746,3 +3746,93 @@ async fn a_bad_line_in_the_middle_writes_nothing() {
         .expect("a later valid append commits");
     assert_eq!(journal_lines(&admin).await, lines);
 }
+
+#[tokio::test]
+async fn the_installed_append_is_planned_once_not_per_call() {
+    let db = fresh().await;
+    let admin = connect(&db.admin_url).await;
+    let settings: Option<Vec<String>> = admin
+        .query_one(
+            "SELECT proconfig FROM pg_proc \
+             WHERE oid = 'public.fbx_append(bigint, text[])'::regprocedure",
+            &[],
+        )
+        .await
+        .expect("the installed append")
+        .get(0);
+    assert!(
+        settings
+            .unwrap_or_default()
+            .iter()
+            .any(|setting| setting == "plan_cache_mode=force_generic_plan"),
+        "fbx_append plans its set query once for any array size"
+    );
+}
+
+async fn connect_hearing_notices(
+    url: &str,
+) -> (Client, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    let (client, mut connection) = tokio_postgres::connect(url, NoTls)
+        .await
+        .expect("PostgreSQL accepts the connection");
+    let heard = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = std::sync::Arc::clone(&heard);
+    tokio::spawn(async move {
+        while let Some(message) = std::future::poll_fn(|cx| connection.poll_message(cx)).await {
+            if let Ok(tokio_postgres::AsyncMessage::Notice(notice)) = message {
+                sink.lock()
+                    .expect("the notices")
+                    .push(notice.message().to_owned());
+            }
+        }
+    });
+    (client, heard)
+}
+
+#[tokio::test]
+async fn a_small_and_a_large_append_in_one_session_run_one_plan_that_holds_neither_calls_lines() {
+    let db = fresh().await;
+    let w = writer(&db, "a", MAX_LEASE).await;
+    let (admin, heard) = connect_hearing_notices(&db.admin_url).await;
+    admin
+        .batch_execute(
+            "LOAD 'auto_explain'; \
+             SET auto_explain.log_min_duration = 0; \
+             SET auto_explain.log_nested_statements = on; \
+             SET auto_explain.log_verbose = on; \
+             SET auto_explain.log_parameter_max_length = 0; \
+             SET auto_explain.log_level = notice",
+        )
+        .await
+        .expect("PostgreSQL shows each plan it runs");
+    let lines = raw_append_lines(&records(500));
+    let (small, large) = lines.split_at(2);
+    for part in [small, large] {
+        admin
+            .execute("SELECT fbx_append($1, $2)", &[&w.epoch(), &part])
+            .await
+            .expect("a valid append");
+    }
+    assert_eq!(journal_lines(&admin).await, lines);
+    let plans: Vec<String> = heard
+        .lock()
+        .expect("the notices")
+        .iter()
+        .filter(|notice| notice.contains("WITH parsed AS MATERIALIZED"))
+        .map(|notice| {
+            notice
+                .split_once("plan:")
+                .map_or_else(|| notice.clone(), |(_, plan)| plan.to_owned())
+        })
+        .collect();
+    assert_eq!(plans.len(), 2, "one set query a call");
+    assert_eq!(plans[0], plans[1], "both calls ran the same plan");
+    for line in [&small[1], &large[large.len() - 1]] {
+        let line: serde_json::Value = serde_json::from_str(line).expect("a line");
+        let prev = line["prev"].as_str().expect("a predecessor hash");
+        assert!(
+            plans.iter().all(|plan| !plan.contains(prev)),
+            "no plan carries a value of either call"
+        );
+    }
+}
