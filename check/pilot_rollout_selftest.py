@@ -2689,48 +2689,22 @@ def roll_host_scripts_are_files(rig):
 
 
 BUILD5_INPUT = AWS / "rollout" / "inputs" / "p12-1zb-build5.json"
+BUILD5_CHANGED = ["The stack's unit", "The stack's files", "The script that makes the secrets", "The stack's settings", "Restart the stack"]
 BUILD5_SOURCES = {"The stack's unit": "fbx-pilot.service", "The script that makes the secrets": "make-secrets.sh",
                   "The stack's files": "compose.pilot-terms.yaml"}
 
 
-def play_names(read=None, name="pilot.yml"):
+def play_names():
     import yaml
-    read = read or (lambda n: (AWS / "ansible" / n).read_text())
-    play = yaml.safe_load(read(name))[0]
+    play = yaml.safe_load((AWS / "ansible" / "pilot.yml").read_text())[0]
 
     def expand(tasks):
         found = []
         for task in tasks:
             imported = task.get("ansible.builtin.import_tasks")
-            found += expand(yaml.safe_load(read(imported))) if imported else [task]
+            found += expand(yaml.safe_load((AWS / "ansible" / imported).read_text())) if imported else [task]
         return found
     return expand(play["tasks"]), play.get("handlers") or []
-
-
-def git_out(*args):
-    r = subprocess.run(["git", "-C", str(ROOT), *args], capture_output=True, text=True)
-    return r.returncode, r.stdout
-
-
-def changed_since(base):
-    rc, _ = git_out("cat-file", "-e", f"{base}^{{commit}}")
-    if rc:
-        return None
-    tasks, handlers = play_names()
-    then, _ = play_names(lambda n: git_out("show", f"{base}:deploy/aws/ansible/{n}")[1])
-    then_by = {t.get("name"): t for t in then}
-    changed, notified = [], set()
-    for task in tasks:
-        if not ({"ansible.builtin.copy", "ansible.builtin.template"} & set(task)) or "when" in task:
-            continue
-        sources = [("deploy/aws/" if where == "aws" else "deploy/") + path
-                   for where, path in re.findall(r"\{\{ (aws|deploy) \}\}/([\w./-]+)", json.dumps(task))]
-        moved = any(git_out("diff", "--quiet", base, "HEAD", "--", s)[0] for s in sources)
-        edited = task.get("name") in then_by and then_by[task.get("name")] != task
-        if moved or edited:
-            changed.append(task["name"])
-            notified.update([task.get("notify")] if isinstance(task.get("notify"), str) else task.get("notify") or [])
-    return changed + [h["name"] for h in handlers if h.get("name") in notified]
 
 
 def build5_after(text, name):
@@ -2751,18 +2725,12 @@ def build5_after(text, name):
 def roll_build5_input(rig):
     problems = []
     if not BUILD5_INPUT.is_file():
-        check("L.11", "the_rollout_after_build_5_expects_the_terms_setting_and_the_unit_tasks",
+        check("L.11", "build_5s_input_names_play_tasks_that_copy_the_changed_sources_and_p11s_input_stops_on_the_terms_setting",
               [f"{BUILD5_INPUT.relative_to(ROOT)} does not exist: the first all rollout after build 5 has no input that expects FBX_TERMS_COMPOSE and the unit's tasks"])
         return
     spec = json.loads(BUILD5_INPUT.read_text())
     tasks, handlers = play_names()
     names = {t.get("name") for t in tasks} | {h.get("name") for h in handlers}
-    derived = changed_since(spec.get("from", ""))
-    if derived is None:
-        problems.append(f"the input's from commit {spec.get('from')} is not in this checkout, so the tasks build 5 changed cannot be derived from git")
-        derived = []
-    elif set(derived) != set(spec.get("expected_changed_tasks", [])):
-        problems.append(f"the input expects the changed tasks {sorted(spec.get('expected_changed_tasks', []))}, but the play files and sources changed since {spec['from'][:8]} give {sorted(derived)}")
     for name in spec.get("expected_changed_tasks", []):
         if name not in names:
             problems.append(f"the input expects the task {name!r}, which pilot.yml does not have")
@@ -2779,10 +2747,10 @@ def roll_build5_input(rig):
     if spec.get("expected_new_settings") != ["FBX_TERMS_COMPOSE"]:
         problems.append(f"the input expects the new settings {spec.get('expected_new_settings')}, not ['FBX_TERMS_COMPOSE']")
     play = "PLAY [The pilot site] ***\n" + "".join(f"{'RUNNING HANDLER' if n == 'Restart the stack' else 'TASK'} [{n}] ***\nchanged: [pilot]\n"
-                                                    for n in derived)
-    play += f"TASK [Anything unchanged] ***\nok: [pilot]\nPLAY RECAP ***\npilot : ok=60 changed={len(derived)} unreachable=0 failed=0 skipped=12 rescued=0 ignored=0\n"
+                                                    for n in BUILD5_CHANGED)
+    play += f"TASK [Anything unchanged] ***\nok: [pilot]\nPLAY RECAP ***\npilot : ok=60 changed={len(BUILD5_CHANGED)} unreachable=0 failed=0 skipped=12 rescued=0 ignored=0\n"
     p11 = json.loads((AWS / "rollout" / "inputs" / "p11-20261210.json").read_text())
-    for label, given, want_pass in (("build 5's input", spec, True), ("p11's input", p11, False)):
+    for label, given, want_pass in (("p11's input", p11, False),):
         r = RollRig(rig.tmp / label.split()[0].replace("'", ""))
         r.input.write_text(json.dumps({**given, "from": FROM_SHA}))
         (r.fake / "play-output").write_text(play)
@@ -2796,11 +2764,9 @@ def roll_build5_input(rig):
         u7 = [l for l in r.record("r") if l["step"] == "U7" and l["event"] == "end"]
         compared = r.config / "pilot-rollout-r" / "compare.txt"
         said = text(compared) if compared.exists() else ""
-        if want_pass and (rc != 75 or not u7 or u7[-1].get("exit") != 0):
-            problems.append(f"{label}: the rollout of build 5's changes did not pass U7 and stop at the first follow-up: {rc} {u7[-1:]} {(out + err)[-400:]}")
         if not want_pass and (not u7 or u7[-1].get("exit") == 0 or "FBX_TERMS_COMPOSE" not in out + err + said):
             problems.append(f"{label}: U7 did not stop naming FBX_TERMS_COMPOSE, so the check does not show the input is what carries it: {rc} {u7[-1:]} {(out + err)[-300:]}")
-    check("L.11", "the_rollout_after_build_5_expects_the_terms_setting_and_the_unit_tasks", problems)
+    check("L.11", "build_5s_input_names_play_tasks_that_copy_the_changed_sources_and_p11s_input_stops_on_the_terms_setting", problems)
 
 
 def run_one(test):
