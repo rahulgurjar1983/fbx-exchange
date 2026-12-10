@@ -19,11 +19,11 @@ def drop_cleanup(workflow):
 
 def plant(script, workflow, classes, name):
     return {
-        "a check line left outside every part": (script.replace("\ncase ", '\npython3 -I check/left_out.py\ncase ', 1), workflow, classes),
+        "a check line left outside every part": (script.replace('\ncase "${1:-all}"', '\npython3 -I check/left_out.py\ncase "${1:-all}"', 1), workflow, classes),
         "a check line before the first part": (script.replace("set -euo pipefail\n", "set -euo pipefail\npython3 -I check/left_out.py\n", 1), workflow, classes),
         "all that skips a part": (script.replace("; part_host", "", 1), workflow, classes),
         "a part the case does not run": (script.replace("  host) part_host ;;\n", "", 1), workflow, classes),
-        "an unknown part taken": (script.replace("exit 2", "exit 0", 1), workflow, classes),
+        "an unknown part taken": (script.replace("; exit 2 ;;", "; exit 0 ;;", 1), workflow, classes),
         "a part with no job in the workflow": (script, workflow.replace("check/pilot_deploy.sh host", "true"), classes),
         "a job that runs the whole script": (script, workflow.replace("check/pilot_deploy.sh host", "check/pilot_deploy.sh"), classes),
         "a job that runs all": (script, workflow.replace("check/pilot_deploy.sh host", "check/pilot_deploy.sh all"), classes),
