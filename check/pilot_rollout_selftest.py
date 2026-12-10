@@ -2719,10 +2719,14 @@ def roll_host_scripts_are_files(rig):
     check("R.15", "the_host_scripts_are_repo_files_with_no_comment_address_or_key_path", problems)
 
 
-BUILD5_INPUT = AWS / "rollout" / "inputs" / "p12-1zb-build5.json"
-BUILD5_CHANGED = ["The stack's unit", "The stack's files", "The script that makes the secrets", "The stack's settings", "Restart the stack"]
-BUILD5_SOURCES = {"The stack's unit": "fbx-pilot.service", "The script that makes the secrets": "make-secrets.sh",
-                  "The stack's files": "compose.pilot-terms.yaml"}
+P12_INPUT = AWS / "rollout" / "inputs" / "p12-20261211.json"
+P12_CHANGED = ["The stack's unit", "The stack's files", "The script that makes the secrets", "The stack's settings", "Restart the stack"]
+P12_SOURCES = {"The stack's unit": ["fbx-pilot.service"], "The script that makes the secrets": ["make-secrets.sh"],
+               "The stack's files": ["compose.pilot-terms.yaml", "compose.pilot.yaml"]}
+P12_HOST_SETTINGS = ["FBX_ACCOUNT_OPEN_MAX", "FBX_BOOK_OPEN_MAX", "FBX_TERMS_COMPOSE"]
+P12_EXCHANGE_SETTINGS = ["FBX_ACCOUNT_OPEN_MAX", "FBX_BOOK_OPEN_MAX"]
+P12_ACCOUNT_OPEN_MAX = 20
+P12_NAME = "p12s_input_names_the_traced_tasks_settings_file_and_limit_and_passes_u7_on_a_host_changed_as_traced_while_p11s_and_build_5s_stop"
 
 
 def play_names():
@@ -2738,66 +2742,94 @@ def play_names():
     return expand(play["tasks"]), play.get("handlers") or []
 
 
-def build5_after(text, name):
+def p12_host(phase, text, name):
+    if name == "settings" and phase == "before":
+        text = swap(text, "SET FBX_BOOK_OPEN_MAX 2", "SET FBX_BOOK_OPEN_MAX 0")
+        return swap(text, "VALUE FBX_BOOK_OPEN_MAX 190 190", "VALUE FBX_BOOK_OPEN_MAX - -")
+    if phase == "before":
+        return text
     if name == "settings":
-        text = text.replace("HOST_ENV_NAMES FBX_A,FBX_B,FBX_OPEN_REGISTRATION", "HOST_ENV_NAMES FBX_A,FBX_B,FBX_TERMS_COMPOSE")
-        text = text.replace("EXCH_ENV_NAMES FBX_A,FBX_B,FBX_OPEN_REGISTRATION,", "EXCH_ENV_NAMES FBX_A,FBX_B,")
-        text = text.replace("SET FBX_OPEN_REGISTRATION 2", "SET FBX_OPEN_REGISTRATION 0")
-        return text.replace("FILE_SHA compose.pilot-identity.yaml 7e57ab1e55667788", f"FILE_SHA compose.pilot-identity.yaml {FILES['compose.pilot-identity.yaml']}")
+        text = swap(text, "HOST_ENV_NAMES FBX_A,FBX_B,FBX_OPEN_REGISTRATION", "HOST_ENV_NAMES FBX_A,FBX_B," + ",".join(P12_HOST_SETTINGS))
+        text = swap(text, "EXCH_ENV_NAMES FBX_A,FBX_B,FBX_OPEN_REGISTRATION,", "EXCH_ENV_NAMES FBX_A,FBX_B," + ",".join(P12_EXCHANGE_SETTINGS) + ",")
+        text = swap(text, "SET FBX_OPEN_REGISTRATION 2", "SET FBX_OPEN_REGISTRATION 0")
+        text = swap(text, "SET FBX_ACCOUNT_OPEN_MAX 0", "SET FBX_ACCOUNT_OPEN_MAX 2")
+        text = swap(text, "VALUE FBX_ACCOUNT_OPEN_MAX - -", f"VALUE FBX_ACCOUNT_OPEN_MAX {P12_ACCOUNT_OPEN_MAX} {P12_ACCOUNT_OPEN_MAX}")
+        text = swap(text, f"FILE_SHA compose.pilot.yaml {FILES['compose.pilot.yaml']}", "FILE_SHA compose.pilot.yaml a1a1a1a1a1a1a1a1")
+        return swap(text, "FILE_SHA compose.pilot-identity.yaml 7e57ab1e55667788", f"FILE_SHA compose.pilot-identity.yaml {FILES['compose.pilot-identity.yaml']}")
     if name == "pgstate":
-        return text.replace("REFINERY 18,19,20,21", "REFINERY 18,19,20")
+        return swap(text, "REFINERY 18,19,20,21", "REFINERY 18,19,20")
     if name == "record":
-        return text.replace("REFINERY 21", "REFINERY 20")
+        return swap(text, "REFINERY 21", "REFINERY 20")
     if name == "facts":
-        return text.replace("FACT identity_migrations 1,9,10", "FACT identity_migrations 1,9")
+        return swap(text, "FACT identity_migrations 1,9,10", "FACT identity_migrations 1,9")
     return text
 
 
-def roll_build5_input(rig):
+def roll_p12_input(rig):
     problems = []
-    if not BUILD5_INPUT.is_file():
-        check("L.11", "build_5s_input_names_play_tasks_that_copy_the_changed_sources_and_p11s_input_stops_on_the_terms_setting",
-              [f"{BUILD5_INPUT.relative_to(ROOT)} does not exist: the first all rollout after build 5 has no input that expects FBX_TERMS_COMPOSE and the unit's tasks"])
+    if not P12_INPUT.is_file():
+        check("L.11", P12_NAME, [f"{P12_INPUT.relative_to(ROOT)} does not exist: rollout p12 from the live release has no reviewed input"])
         return
-    spec = json.loads(BUILD5_INPUT.read_text())
+    spec = json.loads(P12_INPUT.read_text())
+    release = (AWS / "pilot-release").read_text().strip()
+    if spec.get("from") != release:
+        problems.append(f"the input's from is {spec.get('from')}, not deploy/aws/pilot-release's {release}")
     tasks, handlers = play_names()
     names = {t.get("name") for t in tasks} | {h.get("name") for h in handlers}
     for name in spec.get("expected_changed_tasks", []):
         if name not in names:
             problems.append(f"the input expects the task {name!r}, which pilot.yml does not have")
+    if sorted(spec.get("expected_changed_tasks", [])) != sorted(P12_CHANGED):
+        problems.append(f"the input expects the changed tasks {spec.get('expected_changed_tasks')}, not the traced {P12_CHANGED}")
     by_name = {t.get("name"): t for t in tasks}
-    for name, source in BUILD5_SOURCES.items():
+    for name, sources in P12_SOURCES.items():
         task = json.dumps(by_name.get(name) or {})
-        if source not in task:
-            problems.append(f"pilot.yml's {name!r} no longer copies {source}, so the input's reason to expect it is gone")
-        elif name not in spec.get("expected_changed_tasks", []):
-            problems.append(f"the input does not expect {name!r}, which copies {source}, changed by build 5")
+        for source in sources:
+            if source not in task:
+                problems.append(f"pilot.yml's {name!r} no longer copies {source}, so the input's reason to expect it is gone")
     settings = (by_name.get("The stack's settings") or {}).get("ansible.builtin.copy", {}).get("content", "")
-    if "FBX_TERMS_COMPOSE=" not in settings:
-        problems.append("the play's host.env no longer writes FBX_TERMS_COMPOSE")
-    if spec.get("expected_new_settings") != ["FBX_TERMS_COMPOSE"]:
-        problems.append(f"the input expects the new settings {spec.get('expected_new_settings')}, not ['FBX_TERMS_COMPOSE']")
+    for setting in P12_HOST_SETTINGS:
+        if f"{setting}=" not in settings:
+            problems.append(f"the play's host.env no longer writes {setting}")
+    compose = (AWS / "compose.pilot.yaml").read_text()
+    for setting in P12_EXCHANGE_SETTINGS:
+        if not re.search(rf"^      {setting}:$", compose, re.M):
+            problems.append(f"compose.pilot.yaml no longer hands {setting} from host.env to the exchange")
+    if spec.get("expected_new_settings") != P12_HOST_SETTINGS:
+        problems.append(f"the input expects the new settings {spec.get('expected_new_settings')}, not {P12_HOST_SETTINGS}")
+    if spec.get("expected_changed_files") != ["compose.pilot.yaml"]:
+        problems.append(f"the input expects the changed files {spec.get('expected_changed_files')}, not ['compose.pilot.yaml']")
+    if spec.get("expected_migrations") != {"journal": [], "identity": []}:
+        problems.append(f"the input expects the migrations {spec.get('expected_migrations')}, not none")
+    if spec.get("account_open_max") != P12_ACCOUNT_OPEN_MAX or "book_open_max" in spec or spec.get("sign_up") != "invited":
+        problems.append(f"the input should set account_open_max {P12_ACCOUNT_OPEN_MAX}, leave book_open_max to the play and keep sign-up invited: {spec}")
     play = "PLAY [The pilot site] ***\n" + "".join(f"{'RUNNING HANDLER' if n == 'Restart the stack' else 'TASK'} [{n}] ***\nchanged: [pilot]\n"
-                                                    for n in BUILD5_CHANGED)
-    play += f"TASK [Anything unchanged] ***\nok: [pilot]\nPLAY RECAP ***\npilot : ok=60 changed={len(BUILD5_CHANGED)} unreachable=0 failed=0 skipped=12 rescued=0 ignored=0\n"
+                                                    for n in P12_CHANGED)
+    play += f"TASK [Anything unchanged] ***\nok: [pilot]\nPLAY RECAP ***\npilot : ok=60 changed={len(P12_CHANGED)} unreachable=0 failed=0 skipped=12 rescued=0 ignored=0\n"
     p11 = json.loads((AWS / "rollout" / "inputs" / "p11-20261210.json").read_text())
-    for label, given, want_pass in (("p11's input", p11, False),):
+    build5 = {**spec, "expected_new_settings": ["FBX_TERMS_COMPOSE"], "expected_changed_files": []}
+    for label, given, want_pass, names_it in (("p12's input", spec, True, ""), ("p11's input", p11, False, "FBX_TERMS_COMPOSE"),
+                                              ("build 5's input", build5, False, "FBX_ACCOUNT_OPEN_MAX")):
         r = RollRig(rig.tmp / label.split()[0].replace("'", ""))
         r.input.write_text(json.dumps({**given, "from": FROM_SHA}))
         (r.fake / "play-output").write_text(play)
-        for name, content in canned("after", r.commit).items():
-            (r.fake / "host" / "after" / f"{name}.txt").write_text(build5_after(content, name))
+        for phase in ("before", "after"):
+            for name, content in canned(phase, r.commit).items():
+                (r.fake / "host" / phase / f"{name}.txt").write_text(p12_host(phase, content, name))
         bad = run_to_w8(r)
         if bad:
             problems.append(f"{label}: {bad}")
             continue
-        rc, out, err = r.go()
-        u7 = [l for l in r.record("r") if l["step"] == "U7" and l["event"] == "end"]
+        r.go(step="W8")
+        plays = [l.split() for l in r.log().splitlines() if l.startswith("pilot-play.sh ")]
+        rc, out, err = r.go(step="U7")
         compared = r.config / "pilot-rollout-r" / "compare.txt"
         said = text(compared) if compared.exists() else ""
-        if not want_pass and (not u7 or u7[-1].get("exit") == 0 or "FBX_TERMS_COMPOSE" not in out + err + said):
-            problems.append(f"{label}: U7 did not stop naming FBX_TERMS_COMPOSE, so the check does not show the input is what carries it: {rc} {u7[-1:]} {(out + err)[-300:]}")
-    check("L.11", "build_5s_input_names_play_tasks_that_copy_the_changed_sources_and_p11s_input_stops_on_the_terms_setting", problems)
+        if want_pass and (rc != 0 or not plays or f"account_open_max={P12_ACCOUNT_OPEN_MAX}" not in plays[0] or any("book_open_max" in a for a in plays[0])):
+            problems.append(f"{label}: W8 should pass account_open_max={P12_ACCOUNT_OPEN_MAX} and no book_open_max, and U7 should pass on a host changed as traced: {rc} {plays} {(out + err + said)[-400:]}")
+        if not want_pass and (rc == 0 or names_it not in out + err + said):
+            problems.append(f"{label}: U7 did not stop naming {names_it} on a host changed as traced: {rc} {(out + err)[-300:]}")
+    check("L.11", P12_NAME, problems)
 
 
 def open_rig(tmp, name, sign_up="open"):
@@ -3155,7 +3187,7 @@ def main():
                 roll_backup_fresh_at_c2, roll_waits_are_bounded, roll_close_recounts_and_reruns, roll_outage_measured, roll_probe,
                 roll_host_script_arguments, host_scripts_fail_hard, host_facts_read_the_host, host_backup_takes_its_start_from_the_last_backup,
                 host_watcher_is_bounded_and_stoppable, host_chain_refuses_a_wide_window, host_record_on_a_fresh_host,
-                host_watcher_times_the_new_exchange, roll_u7_rerun_keeps_the_first_after_record, roll_build5_input,
+                host_watcher_times_the_new_exchange, roll_u7_rerun_keeps_the_first_after_record, roll_p12_input,
                 roll_open_sign_up_is_a_rollout_input, roll_open_sign_up_is_refused_before_anything_changes,
                 roll_book_and_account_limits_are_rollout_inputs,
                 signup_open_probe_script, smoke_open_mode_skips_the_invite, signup_closed_probe_script)
