@@ -1,0 +1,9 @@
+{
+  "from": "8103059d1d494dbdb692dd09c3076c2dfed83937",
+  "expected_changed_tasks": ["The host's chrony takes the Amazon Time Sync endpoint alone", "Restart chrony", "The stack's unit", "The stack's files", "The stack's settings", "Restart the stack"],
+  "expected_migrations": {"journal": [], "identity": []},
+  "expected_new_settings": [],
+  "expected_changed_files": ["compose.cert.yaml", "compose.pilot-identity.yaml"],
+  "sign_up": "invited",
+  "account_open_max": 20
+}

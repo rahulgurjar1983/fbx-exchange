@@ -765,6 +765,59 @@ family with its code. A host script that exits non-zero or does not end with `DO
 with exit 1. U10 exits 41 when an unread feedback row is not the smoke's; it prints only the count
 and marks nothing read. U12 exits 24 when an identity of U7's after-record is gone.
 
+**When W8's restart fails (issue #380, rollout p12-20261211).** The play's handler `Restart the
+stack` fails and systemd retries every 30 s. Before this fix the stack's three identity networks
+had no fixed range, Docker could give one of them 172.20.0.0/16 first, and then `fbx_default` or
+`fbx_clock` failed with `Pool overlaps with other one on this address space`; the failed `up` left
+its networks, so every retry failed the same way. Since the fix every network of the stack has a
+fixed range in 10.231.0.0/16, outside Docker's pools, and the unit's `ExecStartPre` removes the
+project's networks before each start when no container of the project exists. On the host, as it
+was done at 20:27:37Z on 2026-12-10 (2 min 20 s down in all):
+
+```
+sudo systemctl stop fbx-pilot
+sudo docker ps -aq --filter label=com.docker.compose.project=fbx          # must print nothing
+sudo docker network ls --filter label=com.docker.compose.project=fbx      # the networks the failed up left
+sudo docker network rm fbx_identity-admin fbx_identity-store fbx_mail-out # the leftovers listed above
+sudo sh -c 'set -a; . /opt/fbx/host.env; set +a; cd /opt/fbx/deploy && docker compose -p fbx -f compose.yaml -f compose.identity.yaml -f compose.invites.yaml -f compose.cert.yaml -f compose.pilot.yaml -f compose.pilot-identity.yaml $FBX_TERMS_COMPOSE create --no-build databases'
+sudo systemctl start fbx-pilot
+curl -s -o /dev/null -w '%{http_code}\n' https://pilot.fbatchex.com/v1/markets   # 200
+```
+
+`create databases` makes `fbx_default` first, before any network without a range; it is needed only
+on a release before the fix. With the fix, `systemctl stop fbx-pilot` then `systemctl start
+fbx-pilot` is enough. Note each command with its time in a file as you go.
+
+Then close the rollout with the command, not by hand. W8 refuses to run again once its play reached
+`Restart the stack` and failed (exit 44): a rerun would replace `w8.log` and `w8-outage.txt` with a
+play that changes nothing. Instead run
+
+```
+deploy/aws/pilot-rollout.sh <rollout id> W8R <commit> deploy/aws/rollout/inputs/<rollout id>.json <file saying what was done>
+deploy/aws/pilot-rollout.sh <rollout id> all <commit> deploy/aws/rollout/inputs/<rollout id>.json --wait
+```
+
+W8R refuses unless W8 failed after reaching the restart, the file is there and not empty, the host
+runs W1's images (host.env and the exchange, front and net containers) and `/` and `/v1/markets`
+answer 200 past `RECORDS_OUTAGE`. It keeps W8's log and outage lines, adds `OUTAGE /v1/live budget
+breached: down from <first non-200>, not back by the end of W8; back by <now> (W8R)`, copies the
+file to `w8-recovery.txt` and journals `W8R recovered` with `"budget":"breached"`. `all` then skips
+W8, and U7 compares as always: when every family but the play passes it exits 45, which is not a
+pass; `all` goes on only after a 45 that follows W8R, so U8, U9, U10 and F1 to F3 still run. U12's
+record and the `pilot-release` pull request say the restart failed, the budget was breached, U7
+did not pass and what was done. Any other failing family stops U7 with its own code as before.
+W8 does not try to foresee this failure before the restart: with every range fixed and outside
+Docker's pools, the only way left to fail is a network someone made by hand in 10.231.0.0/16, and
+check 1.8 keeps the stack's own ranges apart.
+
+The first restart with the fix (rollout p13, input `deploy/aws/rollout/inputs/p13-20261211.json`):
+the play restarts chrony early with both the new ranges and the old 172.20.0.0/24 and
+172.20.1.0/24, so the running exchange keeps reading the clock; then `Restart the stack` runs the
+new unit's `down` (removes the five old networks with their containers), `ExecStartPre` (nothing
+left to remove), and `up`, which makes all five in 10.231.0.0/16 (proved in
+`check/pilot_networks.py` N.2 from the old layout). The release after p13 drops the two old ranges
+from `chrony.host.conf`.
+
 Identities, key store accounts and sessions are compared as "none lost": every one in the earlier
 record must still be there; new ones (a tester invited or signing in during the run, which can
 last 75 minutes before W8) pass, and their count is printed (`NOTE` lines of `compare.txt`, and U12's
