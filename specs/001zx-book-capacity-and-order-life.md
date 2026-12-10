@@ -51,14 +51,15 @@ No order is ever removed to make room. All of it is rule version 3 of record for
 | Pilot-rules journal | The reserved tier is enrolment itself (four seats) |
 | One to one | One account per seat and one seat per account; the writer refuses a repeat either way, as `enrol_pilot_seat` does |
 | Eligible | The operator's bot account, and testers the owner names and knows in person. Never an account no one can name |
-| Revocation | New kind `seat_released {seat}`, both operator keys. Always accepted (see the invariant) |
+| Revocation | New kind `seat_released {seat}`, both operator keys |
 | Orders when tier or cap changes | Each order keeps the pool it was admitted to (journaled state, in snapshot encoding 5) until it leaves. Nothing is moved or removed. An account above a lowered cap keeps its orders and places again once below it |
-| Invariant, per side | (orders in the reserved pool held by accounts no longer reserved) + Σ cap of reserved accounts ≤ `RESERVED_SIDE` |
-| When checked | At every `seat_reserved`, `seat_released`, enrolment and `limits_changed`, in the writer's transition for that record, so replay re-runs it and refuses a journal that breaks it |
+| Invariant, per side | (orders in the reserved pool held by accounts no longer reserved) + Σ over reserved accounts of max(its cap, its orders resting in the reserved pool on that side) ≤ `RESERVED_SIDE` |
+| When checked | At every `seat_reserved`, `seat_released`, enrolment and `limits_changed` (cap up or down), in the writer's transition for that record, so replay re-runs it and refuses a journal that breaks it. A record that would break it is refused until the account's resting orders fall |
 
-A release never breaks the invariant: the account's cap leaves the sum and at most that many of
-its orders join the leftovers. A designation can wait for leftovers to leave, at most a day
-(section 5). So a reserved account always finds room up to its own cap. Test: 1,000 / 200 = 5
+Counting max(cap, resting) makes a cap decrease and a revocation safe in sequence (review 3): an
+account holding 200 reserved orders whose cap falls to 5 still counts 200, and when it is revoked
+those 200 move from its term to the leftovers, so the sum does not grow. A designation or a cap
+increase can wait for leftovers to leave, at most a day (section 5). So a reserved account always finds room up to its own cap. Test: 1,000 / 200 = 5
 reserved accounts. Pilot-rules: 4 × 200 = 800 ≤ 5,000. Check: `python3 -c 'print(1000//200, 4*200)'`.
 
 ## 3. Pools and admission
@@ -76,9 +77,10 @@ cancel, fill, IOC expiry or release after its life (section 5). Counts never fal
 trim, so a count read at admission is exact. They are derived from journaled state, so a standby
 and a restore admit alike.
 
-**Shrinking cap (ruling).** An open account's cap is 20. While its side's open GTC pool holds
-1,875 or more (half), a Place on that side is refused `too_many_open` if the account already holds
-5 or more orders there. Nothing resting is removed when the cap shrinks.
+**Shrinking cap (ruling).** An open account's cap is 20 orders of any kind. While its side's open
+GTC pool holds 1,875 or more (half), a GTC Place on that side is refused `too_many_open` if the
+account already holds 5 or more GTC orders there. IOCs count only toward the 20 and the lane
+limit. Nothing resting is removed when the cap shrinks.
 
 **IOC lane (ruling).** An open account may hold at most 2 lane slots in one batch. The lane is
 still first come within those limits.
@@ -87,20 +89,22 @@ still first come within those limits.
 
 An account holding any order above half on a side holds at most 5 there, so above-half orders
 need 3,750 / 10 = 375 accounts holding 5 a side; the 3,750 below half need 188 more at 20 each.
-Mixing does worse. The lane needs 125 accounts (2 slots a side each, 250 a side).
+Mixing does worse. The lane needs 125 accounts (2 slots a side each, 250 a side), but those can
+be the 375 accounts holding 10 GTC orders, which have 10 left under the cap of 20 (review 3), so
+the lane adds no accounts.
 
 | Item | Before (revision 2) | With both rules |
 | --- | --- | --- |
 | Accounts for both GTC pools | 375 | 563 |
-| Accounts for both lanes | 50 | 125 |
-| Total, and days of the 200-a-day sign-up limit | 425, 2.1 days | 688, 3.4 days (4 UTC days) |
-| Faucet claims: /48s in one day, or a day over 4 days | 6 | 9, or 3 |
+| Accounts for both lanes | 50 | 0 more (125 of the 375 above) |
+| Total, and days of the 200-a-day sign-up limit | 425, 2.1 days | 563, 2.8 days (at least 3 UTC dates) |
+| Faucet claims: /48s in one day, or a day over 3 days | 6 | 8, or 3 |
 | Lane traffic | 1,000 requests a second | 1,000 a second, from at least 10 address units |
 | Money | 1.8% of one claim an account | the same: free |
 
-Check: `python3 -c 'import math;print(math.ceil(3750/10)+math.ceil(3750/20), 2*250//4, 688/200, math.ceil(688/80), math.ceil(688/4/80))'`.
+Check: `python3 -c 'import math;n=math.ceil(3750/10)+math.ceil(3750/20);print(n, 250//2, n/200, math.ceil(n/80), math.ceil(n/3/80))'`.
 
-**What it buys him.** After about 4 days no other open account rests an order, and his lane
+**What it buys him.** After about 3 days no other open account rests an order, and his lane
 accounts race honest IOCs each batch. Accounts persist; at each life end he re-enters.
 **What an honest tester can still do.** Place up to 5 resting orders a side whenever the pool is
 under full (it falls at each life end of his orders); send IOCs to the bot and the seats, 2 lane
@@ -109,16 +113,18 @@ slots a batch, when he arrives before the lane fills; cancel; ask the owner for 
 exceed 10,000 points in an outcome, or make a seal do more than section 5's bounded work.
 
 **Stated plainly:** on free money this occupation cannot be made self-defeating. The rules raise
-it from 425 to 688 accounts and 3 to 4 days. The operator's levers are to close sign-up
+it from 425 to 563 accounts; both need at least 3 UTC dates of sign-ups. The operator's levers are to close sign-up
 (`FBX_OPEN_REGISTRATION=false`) and to reset the test journal, which the sign-up page will say
 can happen.
 
 **A cheaper rule that does better (proposed beside the ruling).** Share the open GTC pool by the
 network an account registered from (its /48, or IPv4 address), as sign-up already counts it:
-at most 100 open GTC orders a side per network. Then 3,750 / 100 = 38 networks, against 9 /48s
+at most 100 open GTC orders a side per network. Then 3,750 / 100 = 38 networks, against 8 /48s
 above. Costs: honest users behind one carrier or campus network share 100; the network tag lives
 in the API's sign-up data, not the journal, so it is a live-only rule like `book_full`, and a
-coarse network prefix is personal data to keep. Check: `python3 -c 'print(-(-3750//100))'`.
+coarse network prefix is personal data to keep. Its protection cannot be relied on until the
+registration tag is journaled on the account and kept in the snapshot, so a restore and a standby
+apply it alike. Check: `python3 -c 'print(-(-3750//100))'`.
 
 ### 3.2 Real money
 
@@ -142,7 +148,8 @@ order the band leaves behind stays: it can fill only at a price the collar holds
 | Stale or no quote | A place is refused `no_reference`; a seal journals no reference and ends in a hold. Never a fallback |
 | Disagrees with the book | A clear more than 10% from the reference is held, as the collar does today |
 | Null pairing | `reference` and `reference_quote` are both present or both null, on every record that carries them |
-| Provenance | `reference_at` alone proves age, not source. So the writer journals `reference_quote {source, quote_time, fetched_at, mid, body_sha256}` each time it adopts a new quote, at most once a second, and the raw body is kept in the records bucket under its hash. Orders and seals name the quote's position. Replay checks the hash, the null pairing, freshness at the record's time, and that quote times never go back |
+| Provenance | `reference_at` alone proves age, not source. So the writer journals `reference_quote {source, quote_time, fetched_at, mid, body_sha256}` each time it adopts a new quote, at most once a second, and the raw body is kept in the records bucket under its hash, as long as the segment that holds the record. Orders and seals name the quote's position. Replay checks the hash, the null pairing, freshness at the record's time, and that quote times never go back |
+| Binding the price to the body (review 3) | `source` must be one the launch terms list. Replay parses the stored body with the same deterministic parser as `feed.rs` (mid rounded down to the tick, time rounded down to the microsecond); the mid and time it yields must equal the `reference_quote`'s `mid` and `quote_time`, and the `reference` of every order or seal that names it must equal that mid. Any mismatch refuses the journal. A body that is missing or does not hash to `body_sha256` refuses replay on a real-money journal; on a test journal too, since the body is kept with its segment |
 | What provenance cannot prove | Coinbase's answers are not signed (**assumption**), so the body shows what we received, not that Coinbase sent it. An auditor checks it against Coinbase's public history |
 | Journal growth | At most 86,400 quote records a day, against 345,600 seal and outcome records. Check: `python3 -c 'print(86400, 2*2*86400)'` |
 
@@ -209,10 +216,10 @@ after it was accepted. To keep trading, place it again; it joins the queue afres
 | I3 | Releases belong to their own seal transaction: replay takes `scheduled` from the `seal` record ending that run with the same envelope `time`, and refuses a release after a `seal`, outside a seal transaction, of an order not lapsed, or beyond 50 | `a_release_outside_its_seal_transaction_is_refused` |
 | I4 | A release returns the remaining principal and any unused fee reserve through `balances`, which repays format-2 debt first; every changed asset is journaled | `a_release_returns_principal_and_fee_reserve_and_repays_debt` |
 | I5 | Funds of all accounts plus the fee account are unchanged by a release | `a_release_conserves_funds` |
-| I6 | A release that cannot apply fails the transaction. The new path does not reuse `release` as it is (`engine.rs:1324-1345`) | `a_release_that_overflows_fails_the_transaction` |
+| I6 | Under rule version 3 a release that cannot apply fails the transaction and leaves the order open, on every path that releases: the life release, the owner's cancel of a waiting or any other order (`cancel_now`, `engine.rs:1234`), cancel-all, a replace and an IOC expiry. `release` as it is (`engine.rs:1324-1345`) is not used | `a_release_that_overflows_fails_the_transaction`; `a_cancel_whose_release_cannot_apply_fails_and_keeps_the_order` |
 | I7 | `life_from`, lapsed flags, pool of each order and tiers are in snapshot encoding 5; a restore and a standby seal and release alike | `a_standby_and_a_restore_seal_and_release_the_same_orders` |
-| I8 | Section 2's invariant holds after every tier and cap record, on replay too | `a_designation_that_breaks_the_reserved_bound_is_refused_on_replay` |
-| I9 | Section 4's quote checks (hash, null pairing, freshness at the record's time, quote times never going back) | `a_replay_refuses_a_stale_or_unpaired_reference` |
+| I8 | Section 2's invariant holds after every tier and cap record, on replay too | `a_designation_that_breaks_the_reserved_bound_is_refused_on_replay`; `a_cap_decrease_then_revocation_keeps_the_reserved_bound` |
+| I9 | Section 4's quote checks: listed source, hash, parsed mid and time equal to the record and to every `reference` naming it, null pairing, freshness at the record's time, quote times never going back, body present | `a_replay_refuses_a_stale_or_unpaired_reference`; `a_reference_that_differs_from_its_parsed_body_is_refused`; `a_missing_quote_body_refuses_replay` |
 
 ## 7. Switching on: format 3, test journal first
 
@@ -222,7 +229,7 @@ after it was accepted. To keep trading, place it again; it joins the queue afres
 | Format 3 | Format 2 plus `seat_reserved`, `seat_released`, `order_life_ended`, `reference_quote`, reason `lapsed`, rule version 3 and snapshot encoding 5. Grammar in `check/journal_lines.py`, vectors, Rust parse and print, readers first (001a section 2) |
 | Custody relaunch | Goes ahead at format 2 now, as plan 1zb's 1x W10. Real deposits and withdrawals come first. Not gated on this plan |
 | Test journal | Format 3 arrives by a second reset of the test journal, a new format-3 launch (test money; the page warns of resets). `launch_terms.rs` today launches only format 2, so slice 6 adds a format-3 launch |
-| Real-money journal | Must be launched at format 3 before G15b passes. A pilot-rules journal launched at format 2 can **never** take these rules: format 2 has no upgrade from 2, and a `format_upgrade` naming a mainnet rail is refused (`chain.rs:113-121`). Its only route is a second real-money journal: every balance withdrawn on chain, a new launch and a second key ceremony (plan 1zr section 2) |
+| Real-money journal | Must be launched at format 3 before G15b passes. Under the current code and specs, a pilot-rules journal launched at format 2 cannot take these rules: format 2 defines no upgrade from 2, and the code refuses a `format_upgrade` naming a mainnet rail (`chain.rs:113-121`). Until a 2-to-3 upgrade is specified, its only route is a second real-money journal: every balance withdrawn on chain, a new launch and a second key ceremony (plan 1zr section 2) |
 | Alternative | A 2-to-3 planned upgrade. Cost: a spec that does not exist; it would work on a test journal, and on a mainnet journal only if the mainnet-rail refusal is lifted, itself a security decision |
 | PR #350 | `book_full` stays as the whole-book guard; `FBX_ACCOUNT_OPEN_MAX` guards journals before format 3 |
 
@@ -282,10 +289,10 @@ of section 4."**
 
 | # | Point |
 | --- | --- |
-| R1 | The shrinking cap is a modest gain: 425 to 688 accounts, 3 to 4 days. The per-network share does better (38 networks) at the costs stated |
+| R1 | The shrinking cap is a modest gain: 425 to 563 accounts, still 3 UTC dates. The per-network share does better (38 networks) at the costs stated |
 | R2 | 2 slots a batch does not make the lane fair: 125 accounts that send first still fill it. A fair draw would need a deterministic seeded lottery at the seal, not built here |
 | R3-R6 | Hold, with precisions: an order can fill in the batch sealed just before `ends_at`, its outcome up to one interval later; a stolen pair of operator keys can grant reserved room; `reference_quote` proves what we received, not what Coinbase sent; sells hold no fee reserve, but the bound counts two assets because of debt repayment |
-| R7 | Holds for the test journal. If any pilot-rules journal launches at format 2, G15b can never pass on it; the cost is a second real-money journal (section 7) |
+| R7 | Holds for the test journal. If a pilot-rules journal launches at format 2, G15b cannot pass on it under the current code and specs; the cost is a second real-money journal, or a 2-to-3 upgrade spec that does not exist yet (section 7) |
 | O1 | Pool refusals are live-only and unjournaled, as PR #350's. Sign-up exhaustion (200 a day) is itself a denial of service, out of scope |
 | O2 | Not measured: the cost to move Coinbase's best price; the 50, 500 ms, 250 ms, 1% and 60 s values until slice 5 and the second source exist |
 
@@ -300,7 +307,7 @@ of section 4."**
 | 1 P1 Format 1 cannot take these records | Fixed: format 3 on new journals; format 1 untouched | 7 |
 | 1 P2 Renewal; `Modify` refused on mainnet | Fixed: re-entry takes new priority; mainnet re-entry is cancel and place | 5 |
 | 1 P2 Replay and balance invariants | Fixed in design: I1 to I9 | 6 |
-| 2 P1 Open pools occupied indefinitely (and 1: caps are quotas) | Not solvable on free money, said plainly; cost raised to 688 accounts and 4 days; levers and an alternative rule given | 3.1 |
+| 2 P1 Open pools occupied indefinitely (and 1: caps are quotas) | Not solvable on free money, said plainly; cost raised to 563 accounts, at least 3 UTC dates; levers and an alternative rule given | 3.1 |
 | 2 P1 IOC lane first-arrival race | Partly: 2 slots per account a batch, 125 accounts to hold it; still a race | 3, 12 R2 |
 | 2 P2 Reserved status, invariants on change | Fixed: one-to-one, eligibility, revocation, orders keep their pool, invariant on every change and on replay | 2, I8 |
 | 2 P2 One feed: price and availability | Test pilot: accepted, halt stated. Real money: two sources, disagreement rule, recovery, in G15b | 4, 10 |
@@ -309,3 +316,7 @@ of section 4."**
 | 2 P2 Churn; two-asset release bound | Fixed: 2 assets a removal, 150 a seal; churn rates stated; churn and restart in the benchmark | 5 |
 | 2 P2 Relaunch ordering | Rebutted by ruling: custody relaunch at format 2 is not gated; format 3 reaches the test journal by reset and must be on any real-money journal before G15b | 7 |
 | 2 Parameters unvalidated | Accepted: each is a proposal until slice 5 and the second source exist | 12 O2 |
+| 3 P2 Cap decrease then revocation breaks the reserved invariant | Fixed: the invariant counts max(cap, resting) per reserved account; a breaking record is refused until orders fall; test added | 2, I8 |
+| 3 P2 Quote checks do not bind the used price to the body | Fixed: listed source, deterministic parse, equality with the quote record and every `reference`; a missing body refuses replay | 4, I9 |
+| 3 P2 Cancel of a waiting order bypasses atomic release | Fixed: I6 covers every release path under rule version 3, `cancel_now` included; test added | 6, I6 |
+| 3 P2 688 double-counts lane accounts; network tag is live-only | Fixed: 563 accounts, at least 3 UTC dates; the network share needs a journaled tag in the snapshot first | 3.1 |
