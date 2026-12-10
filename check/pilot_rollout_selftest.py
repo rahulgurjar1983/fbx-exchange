@@ -2693,17 +2693,44 @@ BUILD5_SOURCES = {"The stack's unit": "fbx-pilot.service", "The script that make
                   "The stack's files": "compose.pilot-terms.yaml"}
 
 
-def play_names():
+def play_names(read=None, name="pilot.yml"):
     import yaml
-    play = yaml.safe_load((AWS / "ansible" / "pilot.yml").read_text())[0]
+    read = read or (lambda n: (AWS / "ansible" / n).read_text())
+    play = yaml.safe_load(read(name))[0]
 
     def expand(tasks):
         found = []
         for task in tasks:
             imported = task.get("ansible.builtin.import_tasks")
-            found += expand(yaml.safe_load((AWS / "ansible" / imported).read_text())) if imported else [task]
+            found += expand(yaml.safe_load(read(imported))) if imported else [task]
         return found
     return expand(play["tasks"]), play.get("handlers") or []
+
+
+def git_out(*args):
+    r = subprocess.run(["git", "-C", str(ROOT), *args], capture_output=True, text=True)
+    return r.returncode, r.stdout
+
+
+def changed_since(base):
+    rc, _ = git_out("cat-file", "-e", f"{base}^{{commit}}")
+    if rc:
+        return None
+    tasks, handlers = play_names()
+    then, _ = play_names(lambda n: git_out("show", f"{base}:deploy/aws/ansible/{n}")[1])
+    then_by = {t.get("name"): t for t in then}
+    changed, notified = [], set()
+    for task in tasks:
+        if not ({"ansible.builtin.copy", "ansible.builtin.template"} & set(task)) or "when" in task:
+            continue
+        sources = [("deploy/aws/" if where == "aws" else "deploy/") + path
+                   for where, path in re.findall(r"\{\{ (aws|deploy) \}\}/([\w./-]+)", json.dumps(task))]
+        moved = any(git_out("diff", "--quiet", base, "HEAD", "--", s)[0] for s in sources)
+        edited = task.get("name") in then_by and then_by[task.get("name")] != task
+        if moved or edited:
+            changed.append(task["name"])
+            notified.update([task.get("notify")] if isinstance(task.get("notify"), str) else task.get("notify") or [])
+    return changed + [h["name"] for h in handlers if h.get("name") in notified]
 
 
 def build5_after(text, name):
@@ -2730,6 +2757,12 @@ def roll_build5_input(rig):
     spec = json.loads(BUILD5_INPUT.read_text())
     tasks, handlers = play_names()
     names = {t.get("name") for t in tasks} | {h.get("name") for h in handlers}
+    derived = changed_since(spec.get("from", ""))
+    if derived is None:
+        problems.append(f"the input's from commit {spec.get('from')} is not in this checkout, so the tasks build 5 changed cannot be derived from git")
+        derived = []
+    elif set(derived) != set(spec.get("expected_changed_tasks", [])):
+        problems.append(f"the input expects the changed tasks {sorted(spec.get('expected_changed_tasks', []))}, but the play files and sources changed since {spec['from'][:8]} give {sorted(derived)}")
     for name in spec.get("expected_changed_tasks", []):
         if name not in names:
             problems.append(f"the input expects the task {name!r}, which pilot.yml does not have")
@@ -2746,8 +2779,8 @@ def roll_build5_input(rig):
     if spec.get("expected_new_settings") != ["FBX_TERMS_COMPOSE"]:
         problems.append(f"the input expects the new settings {spec.get('expected_new_settings')}, not ['FBX_TERMS_COMPOSE']")
     play = "PLAY [The pilot site] ***\n" + "".join(f"{'RUNNING HANDLER' if n == 'Restart the stack' else 'TASK'} [{n}] ***\nchanged: [pilot]\n"
-                                                    for n in spec.get("expected_changed_tasks", []))
-    play += f"TASK [Anything unchanged] ***\nok: [pilot]\nPLAY RECAP ***\npilot : ok=60 changed={len(spec.get('expected_changed_tasks', []))} unreachable=0 failed=0 skipped=12 rescued=0 ignored=0\n"
+                                                    for n in derived)
+    play += f"TASK [Anything unchanged] ***\nok: [pilot]\nPLAY RECAP ***\npilot : ok=60 changed={len(derived)} unreachable=0 failed=0 skipped=12 rescued=0 ignored=0\n"
     p11 = json.loads((AWS / "rollout" / "inputs" / "p11-20261210.json").read_text())
     for label, given, want_pass in (("build 5's input", spec, True), ("p11's input", p11, False)):
         r = RollRig(rig.tmp / label.split()[0].replace("'", ""))
