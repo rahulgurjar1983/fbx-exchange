@@ -32,6 +32,8 @@ pub struct SegmentStore {
     clock: fn() -> UtcMicros,
     retention: std::time::Duration,
     expiry: Option<std::time::Duration>,
+    snapshot_bound: usize,
+    compressed_bound: usize,
 }
 
 impl SegmentStore {
@@ -46,7 +48,27 @@ impl SegmentStore {
             clock: system_now,
             retention: fbx_budget::RECORD_RETENTION,
             expiry: None,
+            snapshot_bound: fbx_budget::SNAPSHOT_BYTES_MAX,
+            compressed_bound: fbx_budget::SNAPSHOT_COMPRESSED_BYTES_MAX,
         }
+    }
+
+    /// The most bytes this store reads from a snapshot's old key and from its compressed key
+    /// (plan 1zz S1): `SNAPSHOT_BYTES_MAX` and `SNAPSHOT_COMPRESSED_BYTES_MAX`.
+    #[must_use]
+    pub const fn snapshot_read_bounds(&self) -> (usize, usize) {
+        (self.snapshot_bound, self.compressed_bound)
+    }
+
+    /// The same store, reading at most `plain` bytes from a snapshot's old key and `compressed`
+    /// from its compressed key, so a test can put an object past a bound without writing one of
+    /// the budget's size.
+    #[cfg(feature = "test-util")]
+    #[must_use]
+    pub const fn with_snapshot_read_bounds(mut self, plain: usize, compressed: usize) -> Self {
+        self.snapshot_bound = plain;
+        self.compressed_bound = compressed;
+        self
     }
 
     /// The same store over a bucket whose lifecycle expires objects `expiry` after creation
@@ -178,28 +200,34 @@ impl SegmentStore {
         Box::pin(self.put_once(&compressed_snapshot_key(position), bytes, last)).await
     }
 
-    /// The snapshot at a position's old key, or `None` if there is none.
+    /// The snapshot at a position's old key, or `None` if there is none. At most
+    /// [`SegmentStore::snapshot_read_bounds`]' first bound and one byte more are read.
     ///
     /// # Errors
     ///
-    /// Fails on a storage error.
+    /// Fails on a storage error, and with [`IoError::is_past_read_bound`] for an object past
+    /// the bound.
     pub async fn snapshot(&self, position: Position) -> Result<Option<Vec<u8>>, IoError> {
         self.log(Op::BucketGet);
-        self.get_key(&snapshot_key(position)).await
+        self.get_bounded(&snapshot_key(position), self.snapshot_bound)
+            .await
     }
 
     /// The compressed snapshot at a position, as stored, or `None` if there is none (plan 1zz
-    /// S1).
+    /// S1). At most [`SegmentStore::snapshot_read_bounds`]' second bound and one byte more are
+    /// read.
     ///
     /// # Errors
     ///
-    /// Fails on a storage error.
+    /// Fails on a storage error, and with [`IoError::is_past_read_bound`] for an object past
+    /// the bound.
     pub async fn compressed_snapshot(
         &self,
         position: Position,
     ) -> Result<Option<Vec<u8>>, IoError> {
         self.log(Op::BucketGet);
-        self.get_key(&compressed_snapshot_key(position)).await
+        self.get_bounded(&compressed_snapshot_key(position), self.compressed_bound)
+            .await
     }
 
     /// The positions of every snapshot in the bucket, in order, each once whether its old key,
@@ -307,6 +335,51 @@ impl SegmentStore {
         Ok(Box::pin(self.get_with_retention(key))
             .await?
             .map(|(bytes, _, _)| bytes))
+    }
+
+    async fn get_bounded(&self, key: &str, bound: usize) -> Result<Option<Vec<u8>>, IoError> {
+        let got = self
+            .client
+            .get_object()
+            .bucket(self.bucket.as_ref())
+            .key(key)
+            .send()
+            .await;
+        let object = match got {
+            Ok(object) => object,
+            Err(e) if e.raw_response().map(|r| r.status().as_u16()) == Some(404) => {
+                return Ok(None);
+            }
+            Err(e) => return Err(IoError::storage(e)),
+        };
+        if object
+            .content_length()
+            .and_then(|n| usize::try_from(n).ok())
+            .is_some_and(|n| n > bound)
+        {
+            return Err(IoError::past_read_bound(key, bound));
+        }
+        let mut body = object.body;
+        let read = async {
+            let mut out = Vec::new();
+            while let Some(chunk) = body.try_next().await.map_err(IoError::storage)? {
+                out.extend_from_slice(&chunk);
+                if out.len() > bound {
+                    return Err(IoError::past_read_bound(key, bound));
+                }
+            }
+            Ok(out)
+        };
+        let bytes = match self.body_limit {
+            Some(limit) => tokio::time::timeout(limit, read).await.map_err(|_e| {
+                IoError::storage(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("the body of {key} took over {} ms", limit.as_millis()),
+                ))
+            })??,
+            None => read.await?,
+        };
+        Ok(Some(bytes))
     }
 
     async fn get_with_retention(

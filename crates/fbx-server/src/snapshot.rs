@@ -220,6 +220,18 @@ fn unpacked(packed: &[u8], named: [u8; 32]) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+/// A snapshot read, with an object past its read bound turned into the reason to pass it over;
+/// any other storage error stays an error.
+fn within(
+    read: Result<Option<Vec<u8>>, fbx_io::IoError>,
+) -> Result<Result<Option<Vec<u8>>, String>, fbx_io::IoError> {
+    match read {
+        Ok(found) => Ok(Ok(found)),
+        Err(e) if e.is_past_read_bound() => Ok(Err(e.to_string())),
+        Err(e) => Err(e),
+    }
+}
+
 /// Why a position's compressed object was passed over, naming its key.
 fn compressed_passed_over(covers: Position, why: &str) -> String {
     format!("{}: {why}", fbx_io::compressed_snapshot_key(covers))
@@ -317,17 +329,23 @@ async fn named_bytes(
     passed_over: &mut Vec<(Position, String)>,
 ) -> Result<Result<Vec<u8>, String>, WriterError> {
     crate::writer::check(db, Threshold::Unit).await?;
-    if let Some(packed) = store.compressed_snapshot(covers).await? {
-        crate::writer::check(db, Threshold::Unit).await?;
-        db.note(Op::Decode);
-        match unpacked(&packed, named) {
-            Ok(bytes) => return Ok(Ok(bytes)),
-            Err(why) => passed_over.push((covers, compressed_passed_over(covers, &why))),
+    match within(store.compressed_snapshot(covers).await)? {
+        Ok(Some(packed)) => {
+            crate::writer::check(db, Threshold::Unit).await?;
+            db.note(Op::Decode);
+            match unpacked(&packed, named) {
+                Ok(bytes) => return Ok(Ok(bytes)),
+                Err(why) => passed_over.push((covers, compressed_passed_over(covers, &why))),
+            }
         }
+        Ok(None) => {}
+        Err(why) => passed_over.push((covers, compressed_passed_over(covers, &why))),
     }
     crate::writer::check(db, Threshold::Unit).await?;
-    let Some(bytes) = store.snapshot(covers).await? else {
-        return Ok(Err("the object is missing".to_owned()));
+    let bytes = match within(store.snapshot(covers).await)? {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return Ok(Err("the object is missing".to_owned())),
+        Err(why) => return Ok(Err(why)),
     };
     crate::writer::check(db, Threshold::Unit).await?;
     db.note(Op::Decode);
@@ -428,8 +446,8 @@ pub(crate) async fn check(
         else {
             continue;
         };
-        if let Some(packed) = store.compressed_snapshot(covers).await? {
-            match unpacked(&packed, named_digest) {
+        match within(store.compressed_snapshot(covers).await)? {
+            Ok(Some(packed)) => match unpacked(&packed, named_digest) {
                 Ok(bytes) => {
                     if let Some(why) = undecodable(format, &bytes) {
                         found.push((covers, compressed_passed_over(covers, &why)));
@@ -437,17 +455,20 @@ pub(crate) async fn check(
                     continue;
                 }
                 Err(why) => found.push((covers, compressed_passed_over(covers, &why))),
-            }
+            },
+            Ok(None) => {}
+            Err(why) => found.push((covers, compressed_passed_over(covers, &why))),
         }
-        match store.snapshot(covers).await? {
-            None => found.push((covers, "the object is missing".to_owned())),
-            Some(bytes) if digest(&bytes) != named_digest => {
+        match within(store.snapshot(covers).await)? {
+            Err(why) => found.push((covers, why)),
+            Ok(None) => found.push((covers, "the object is missing".to_owned())),
+            Ok(Some(bytes)) if digest(&bytes) != named_digest => {
                 found.push((
                     covers,
                     "the object's digest is not the one named".to_owned(),
                 ));
             }
-            Some(bytes) => {
+            Ok(Some(bytes)) => {
                 if let Some(why) = undecodable(format, &bytes) {
                     found.push((covers, why));
                 }
