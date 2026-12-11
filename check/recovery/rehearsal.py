@@ -47,6 +47,8 @@ ARCHIVE_BUCKET = "fbx-journal"
 STACK_FILES = ["compose.yaml", "compose.identity.yaml", "compose.invites.yaml", "compose.backup.yaml"]
 STEPS = RIG / "steps.jsonl"
 STATE = RIG / "state.json"
+RESUMING_SECONDS = 120
+LONG_WAIT_SECONDS = 3 * 3600
 LOCK = threading.Lock()
 
 
@@ -64,6 +66,17 @@ def utc(t):
 
 def load_average():
     return Path("/proc/loadavg").read_text().split()[0]
+
+
+def through_resuming(call, seconds=RESUMING_SECONDS):
+    began = now()
+    deadline = began + seconds
+    while True:
+        status, answer = call()
+        if not (status == 503 and isinstance(answer, dict) and answer.get("code") == "resuming"
+                and answer.get("outcome") == "not_applied" and now() < deadline):
+            return status, answer, round(now() - began, 3)
+        time.sleep(2)
 
 
 START_LOAD = {}
@@ -369,13 +382,8 @@ def make_user(stack, label, resting_base):
     resting = []
     for n in range(2):
         cid = 900_000 + n
-        deadline = now() + 120
-        while True:
-            status, answer = pil.v1(stack, c, "POST", "/v1/orders",
-                                    {"client_id": cid, "side": "buy", "price": resting_base - 1000 * n, "lots": 1, "tif": "gtc"})
-            if not (status == 503 and answer.get("code") == "resuming" and answer.get("outcome") == "not_applied" and now() < deadline):
-                break
-            time.sleep(2)
+        status, answer, _ = through_resuming(lambda: pil.v1(stack, c, "POST", "/v1/orders", {
+            "client_id": cid, "side": "buy", "price": resting_base - 1000 * n, "lots": 1, "tif": "gtc"}))
         if status != 200 or answer.get("reply") != "accepted":
             raise RuntimeError(f"{label}'s resting order answered {status}: {answer}")
         resting.append({"client_id": cid, "order": answer["order"], "watermark": answer.get("watermark")})
@@ -1308,7 +1316,7 @@ def run_full_walk(env):
 
 
 def wait_for_background(env, log_name="restored-archive-walk.log"):
-    deadline = now() + 3 * 3600
+    deadline = now() + LONG_WAIT_SECONDS
     while now() < deadline:
         logs = timestamped_logs(RESTORED, env, "exchange")
         found = re.findall(r"^.*archive walk: \d+ checked.*$", logs, re.M)

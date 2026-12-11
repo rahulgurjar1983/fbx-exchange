@@ -142,6 +142,22 @@ def verify_recovered_order(status, body, generation, after):
     return order
 
 
+def recovered_order(m, send, generation, after, seconds):
+    status, answer, waited = m.through_resuming(send, seconds)
+    return verify_recovered_order(status, answer, generation, after), status, answer, waited
+
+
+def verify_caught_up(status, body):
+    need(status == 200 and isinstance(body, dict) and body.get("state") == "serving",
+         f"the primary did not finish journaling the scheduled times missed since the vector's launch: {status} {body}")
+
+
+def primary_caught_up(m, probe, seconds):
+    status, body, waited = m.through_resuming(probe, seconds)
+    verify_caught_up(status, body)
+    return waited
+
+
 def verify_recovered_authorize(status, body, generation, after, token):
     answer = body if isinstance(body, dict) else {}
     position = answer.get("position")
@@ -572,12 +588,15 @@ def drill(m):
             "identity")
         need(seated.returncode == 0, f"the rig could not link its Kratos identity to the enrolled journal seat: {seated.stderr}")
         ctx["user"] = user
+        ctx["primary_catch_up_seconds"] = primary_caught_up(m, lambda: d.public("/v1/status"), m.LONG_WAIT_SECONDS)
         d.stop()
         archived = d.psql("SELECT count(*) FROM segment")
         need(archived.returncode == 0 and archived.stdout.strip().isdigit() and int(archived.stdout) > 0,
              f"the drill's exchange archived no segment before the backup: {archived.stdout!r} {archived.stderr}")
         ctx["prebackup_pauses"] = verify_paused_records(d.pause_lines(0), after=LINES)
-        return {"prebackup_pauses": [r["seq"] for r in ctx["prebackup_pauses"]], "segments_before_the_backup": int(archived.stdout)}
+        return {"prebackup_pauses": [r["seq"] for r in ctx["prebackup_pauses"]], "segments_before_the_backup": int(archived.stdout),
+                "primary_catch_up_seconds": ctx["primary_catch_up_seconds"],
+                "primary_catch_up": "outside the recovery time; grows with the age of the vector's launch record"}
 
     def backup():
         head = d.psql("SELECT max(seq) FROM journal").stdout.strip()
@@ -806,13 +825,15 @@ def drill(m):
         request = {"client_id": ORDER_CLIENT_ID, "side": "buy",
                    "price": int(Decimal(markets["reference"]["price"]) * 100), "lots": 1, "tif": "gtc"}
         order_client = m.pil.k.Client(stack.base, client.jar)
-        status, answer = order_client.call("POST", "/v1/orders", request,
-                                           extra={"Origin": m.pil.ORIGIN, "X-CSRF-Token": session["csrf"]})
+        seq, status, answer, waited = recovered_order(m, lambda: order_client.call(
+            "POST", "/v1/orders", request, extra={"Origin": m.pil.ORIGIN, "X-CSRF-Token": session["csrf"]}),
+            gen, int(after), m.RESUMING_SECONDS)
         at = m.now()
-        seq = verify_recovered_order(status, answer, gen, int(after))
         proof = d.archived_record(gen, seq, "order_accepted", request)
         ctx["order_accepted_at"] = at
-        return d.evidence("first-accepted-order.json", {"at": at, "status": status, "body": answer, **proof})
+        ctx["order_resuming_wait_seconds"] = waited
+        return d.evidence("first-accepted-order.json", {"at": at, "status": status, "body": answer,
+                                                         "resuming_wait_seconds": waited, **proof})
 
     def first_custody():
         lease_status, lease = d.internal("custody", "POST", "/internal/v1/lease", {"holder": CUSTODY_HOLDER})
@@ -831,7 +852,9 @@ def drill(m):
 
     def measure():
         times = recovery_times(ctx["disaster_at"], ctx.get("order_accepted_at"), ctx.get("custody_accepted_at"))
-        state["rails_rto"] = {"workload": "pilot-rules journal with rails paused before backup", **ctx["markets"], **times}
+        state["rails_rto"] = {"workload": "pilot-rules journal with rails paused before backup", **ctx["markets"], **times,
+                              "order_resuming_wait_seconds": ctx["order_resuming_wait_seconds"],
+                              "ready": "when the first order is accepted; markets answer 200 earlier"}
         m.save(state)
         return d.evidence("recovery-times.json", state["rails_rto"])
 
