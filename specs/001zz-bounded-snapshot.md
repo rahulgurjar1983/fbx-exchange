@@ -20,8 +20,9 @@ Measured offline at today's size (2.09 M batches, section 2.3): encoding takes 6
 2 GB of transient memory, decoding on restart 9.8 s, and every finished order that names a recent
 batch adds 7.7 ms to each because one consistency check is quadratic. The upload is the symptom
 seen first; encode time past `WEDGED` (5 s), decode past `DECODE_BOUND` (2 s) and memory on a 2 GB
-host are as close or closer. These numbers do not fit the pilot's object landing at 07:00:03, so
-the first step of S1 is the same measurement on a t3.small rig (S1, section 8).
+host are as close or closer. These are encoding 4's numbers, a format-2 journal's; the pilot's
+journal is format 1 and its encoding 3 takes 0.6 s and 575 MB at the same size (0.2). A format-2
+journal is supported up to 350,000 batches (2 days of seals) until S2 ships (0.2).
 
 Order of work:
 - **S0 (days, no byte changes): the consistency checks use an index.** Same bytes, same refusals; it
@@ -59,7 +60,70 @@ Consequence: the limit is the host's network allowance, not the time of one try 
 so S1 is the quick fix (a 4.6 MB object is about 14 times inside one attempt) and is built now,
 as release 1 = S0 + S1a + S1b, at zstd level 3. S2 stays the lasting fix. Encode time against
 `WEDGED` on a t3.small was not measured on the rig; the pilot's object lands at :00:03, so the
-encode fits today. No time bound widens.
+encode fits today. No time bound widens. Why it fits, and why a format-2 journal will not: 0.2.
+
+## 0.2 Format 2 finding 2026-12-12
+
+The pilot was launched without `FBX_LAUNCH_TERMS` (checked by the coordinator 12-12), so its
+journal is record format 1 and its writer encodes **encoding 3**: `Writer::snapshot` picks encoding
+4 only when `book.ledgers` is set (`crates/fbx-server/src/writer.rs:1227-1231`), and only a launch
+with custody terms sets it. Encoding 3 is one typed CBOR write and one typed check
+(`encoding3.rs:34-40`). Section 2.3 and the first `snapshot_speed` measured **encoding 4**, the
+encoding of every journal launched with custody terms, which includes any custody or real-money
+launch.
+
+The pilot's own timeline agrees with encoding 3. "after 3.75s" in its log is the S3 client's
+operation timeout, `bucket_call` of the 15 s lease (`crates/fbx-api/src/main.rs:2080`), which
+starts at the put. The put therefore started at about :00:00.85 (4.6 - 3.75), so the encode and
+everything before the put took under 0.85 s.
+
+Measured on gurjar (i5-4570T, release, toolchain 1.96.0) with
+`cargo run --release --locked -p fbx-server --example snapshot_speed -- <encoding> <batches>`,
+1,000 finished orders each, peak = the process's `VmHWM` from a reset before the run:
+
+| Encoding | Batches | Object | Encode | zstd 3 | Decode + restore | Peak memory |
+| --- | --- | --- | --- | --- | --- | --- |
+| 3 (format 1, the pilot) | 209,000 | 7.6 MB | 0.06 s | - | 0.08 s | 49 MB |
+| 3 (format 1, the pilot) | 2,090,000 | 77.2 MB | 0.58-0.74 s | 0.18 s | 0.79-0.89 s | 575 MB |
+| 4 (format 2) | 209,000 | 7.6 MB | 0.64 s | 0.05 s | 1.06 s | 276 MB |
+| 4 (format 2) | 350,000 | 12.9 MB | 1.04-1.12 s | 0.03-0.08 s | 1.75-1.91 s | 477 MB |
+| 4 (format 2) | 2,090,000 | 77.2 MB | 6.6 s | 0.54 s | 11.0 s | 2.71 GB |
+
+Both grow linearly in the batches (10x batches, about 10x time). The encoding-3 row is the pilot's
+object size, fits its "under 0.85 s", and is near its measured peak of 417 MB. The 209,000-batch
+rows of encoding 3 were timed without the 1,000 finished orders and without compression.
+
+**Cause.** Encoding 4 writes the book in encoding 3, reads those bytes back into a `Value` tree,
+then encodes the tree with every schema check and checks it again
+(`crates/fbx-server/src/encoding4/state.rs:13-22`; `encoding4.rs:3549-3557`). Split at 2.09 M
+batches on gurjar (temporary timers, not committed): encoding-3 book bytes 0.18 s, reading them into
+the tree 2.30 s, encoding the tree 2.36 s, the consistency checks on the tree 0.98 s, dropping the
+tree 0.32 s. The tree is also the memory: about 1.28 kB a batch at its peak against 37 encoded
+bytes. `python3 -c 'print((2710-477)/(2.09-0.35)/1e3)'` gives 1.28 kB a batch.
+
+**Consequence.** A fresh format-2 journal at 2 seals a second (172,800 batches a day) passes
+`WEDGED` and the host's memory within days of launch:
+- `WEDGED` (5 s, encode plus compress): at 3.47 µs a batch on gurjar after about 1.46 M batches,
+  8.4 days; at server 1's 6.3 µs a batch (its 13.2 s at 2.09 M, 5.1) after about 0.79 M batches,
+  4.6 days. `python3 -c 'g=(7.19-1.157)/1.74e6;print(g, (5-1.157)/g+0.35e6, ((5-1.157)/g+0.35e6)/172800, 5/(13.2/2.09e6)/172800)'`.
+- Memory: half of the t3.small's 2 GiB (the other half is the host's other services) after about
+  0.82 M batches, 4.7 days; all of it after about 1.65 M batches, 9.6 days.
+  `python3 -c 'k=1.28e3;b=477e6-0.35e6*k;print((2**30-b)/k/172800, (2**31-b)/k/172800)'`.
+
+**Supported limit until S2 ships: 350,000 batch entries in a format-2 journal**, 2.0 days of
+seals after a fresh format-2 launch at 2 seals a second (`python3 -c 'print(350000/(2*86400))'`
+gives 2.03). At it, encode plus compress takes 1.1 s on gurjar and about 2.2 s on server 1, under
+half of `WEDGED` (the margin for a host slower than the measuring one), and the peak is 477 MB,
+under half the pilot host's memory. `snapshot_speed` asserts both at 350,000 in CI; at 2.09 M it
+fails both (7.2 s, 2.71 GB). Encoding 3 is asserted at the pilot's 2.09 M inside `WEDGED` and the
+same memory bound. No bound widens.
+
+**Rulings (coordinator, 2026-12-12).**
+1. **S2 (bounded batches) gates the custody and real-money relaunch.** No journal is launched with
+   custody terms for use beyond 2 days until S2b is deployed: a format-2 journal needs S2 before its
+   batches pass the supported limit.
+2. **A direct encoding-4 encoder is added as its own slice to evaluate (S1c, section 5), not built
+   here.**
 
 ## 1. Facts from the code
 
@@ -143,10 +207,10 @@ The quadratic check: `batches_named` looks each named batch up in a `Vec` of eve
 later snapshot and every restart, growing with the batch count.
 `python3 -c 'print((44638-6040)/5000, (13618-6040)/1000)'`.
 
-These figures are from a 2013 desktop core, not a t3.small. They conflict with the pilot: a 6 s
-encode and a 2 GB transient on a 2 GB host do not fit an object that lands at 07:00:03. Either
-the pilot's encode is faster, or S3's Last-Modified is the time the put started rather than ended,
-or the host swaps. The S1 rig settles it (section 8).
+These figures are encoding 4's, the encoding of a format-2 journal. The pilot's journal is format
+1 and encodes encoding 3, which takes 0.6 s and 575 MB at the same 2.09 M batches; that is why
+its object lands at :00:03 (0.2). They hold for any journal launched with custody terms, and set
+the supported limit of 0.2.
 
 ### 2.4 Orders: what a trader controls
 
@@ -354,11 +418,10 @@ If snapshots stop before release 1 ships:
   snapshot_speed`, three runs, load1 1.6 to 3.5 of 16 threads): 2,090,000 batches and 1,000
   finished orders encode to 77,240,608 bytes in 11.9 / 12.5 / 12.7 s; zstd 3 makes 3,215,252
   bytes (24x) in 0.87 s; decompress 0.13 s; decode and restore 18.3 s. Encode plus compress is
-  12.8 to 13.6 s against `WEDGED` 5 s, so the example exits 1 there. This is section 2.3's
-  encode on another host (gurjar 6.0 s), not S1's cost (0.87 s), and it conflicts with the
-  pilot's object landing at :00:03; whether S1 ships while encode is past `WEDGED` on the CI
-  hosts, and whether the gate is judged on pilot-class hardware, is the owner's question. The
-  example and its CI step stay as written.
+  12.8 to 13.6 s against `WEDGED` 5 s, so the example exited 1 there. That run timed encoding 4,
+  a format-2 journal's, not the pilot's encoding 3 (0.2). The example now asserts encoding 3 at
+  the pilot's 2.09 M batches inside `WEDGED` and encoding 4 at its supported limit of 350,000
+  inside half of `WEDGED`, each with its peak memory at most half the pilot host's 2 GiB.
 - **The start says what it did:** `start: from the snapshot at <generation>:<seq>, <n> passed
   over[: <position> (<why>); ...]; compressed snapshots on|off`, or `from the launch`.
 - **Rehearsal:** `check/upgrade_rehearsal.py --snapshots` (U17-U22; section 6 named U16, which
@@ -457,6 +520,18 @@ Tests (fail on `main`, where no `.z` path exists):
 - Wrong builds: digest over compressed bytes; no ceiling; `.z` not tried first; the old key no
   longer read; a bad `.z` that skips the old key at the same position.
 
+### S1c. A direct encoding-4 encoder (to evaluate, not built)
+
+Encode the writer's state straight to encoding-4 bytes with typed checks, as encoding 3 does,
+instead of writing encoding 3, reading it into a `Value` tree and encoding the tree (0.2,
+"Cause"). From 0.2's split at 2.09 M batches it would remove the tree's read (2.30 s), its encode
+(2.36 s), its checks (0.98 s, done on typed data instead) and its drop (0.32 s): about 6 of 6.6 s,
+leaving about what encoding 3 takes (0.6 s), and the tree's peak of about 2.1 GB, leaving about
+encoding 3's 575 MB. A matching typed decoder would do the same for the 11 s decode. Cost: a second
+writer of encoding 4 that must give byte-equal output; it needs a differential test against the
+`Value` path and the oracle on every published fixture and on generated states. It does not bound
+growth: S2 is still needed, since every encoder is linear in the batches. Evaluate after S2a.
+
 ### R. What one account can make the engine remember (before S2b and before any real money)
 
 Who reads a remembered refusal: only the duplicate check. A resend of a refused client id returns
@@ -507,6 +582,8 @@ Tests (fail on `main`):
   measured in wall time; Q counted from memory that a restart loses.
 
 ### S2. Snapshot encoding 5: only the batches something live names (the fix for seals)
+
+S2b deployed is the gate for any custody or real-money launch (0.2, ruling 1).
 
 The keep-set. K(state) = the `open.batch` of every live order, the sealed batch and every sealed
 order's batch, and every value in `engine.rotation`. A pure function of the state.
