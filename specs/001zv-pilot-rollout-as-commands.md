@@ -297,6 +297,13 @@ Closing p12-20261211 (W8 failed at the restart, recovered by hand at 20:27:45Z, 
 hand in #381): W8R would refuse, because the host now runs p13's images. Run `superseded` with
 p12's commit and input, a file with the hand recovery's commands and times, and p13's id and input.
 
+Review of #384 (Codex terra, read-only): an F step counts as passed only when its last end is 0,
+so a rerun that refuses after an earlier pass stops `all` and U12; the judge reads the restart and
+the newest snapshot only from the evidence's lines before `SNAPSHOT_LOG_LINES:`, ends the log
+section at the last `EXCH_LOG_LINES` line followed by `DONE`, and refuses status lines that are not
+in time order; `superseded` refuses a later rollout pinned before this W8 ended; L.12 also requires
+p13's input to keep its reviewed `from`, 8103059d.
+
 Build or buy (searched 2026-12-11): deployment tools with post-deploy verification (Argo Rollouts
 analysis runs, Spinnaker canary analysis, Flagger) have pass, fail and inconclusive results; none
 journals an operator's step-by-step rollout or reads this exchange's log lines. The judge is ours;
