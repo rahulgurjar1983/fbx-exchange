@@ -1444,6 +1444,16 @@ and resting orders with it. A revoked key answers 401. One new test order is acc
 the archive contains its acceptance record. **Stop on any difference.** Never set
 `FBX_LAUNCH_BESIDE` in this procedure.
 
+Recovery is ready only when that test order is accepted. Markets can answer 200 first. When
+the gate opens, the exchange journals every scheduled time it missed while down. Until it
+catches up, `GET /v1/status` and every order answer 503 `resuming`. Send the test order again
+every 2 seconds while it answers `resuming`, until the R9 deadline. Any other refusal stops
+R9. The catch-up writes one record per missed scheduled time: about 2 records for each
+second of outage at the 500 ms seal interval. Recovery attempt 18 (2026-12-11, server 1)
+caught up about 1,231 records a second, so the wait is about the outage divided by 615.
+A one-hour outage waits about 6 seconds. An outage longer than about 17 days takes longer
+than R9's 2,400-second budget (issue #387).
+
 At R11, send every account holder and the status page these words (fill `T_d`):
 
 > The exchange was restored from its records after an outage at `T_d` UTC. No order or trade
