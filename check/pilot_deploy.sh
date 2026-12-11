@@ -583,6 +583,19 @@ if "stack_running" not in (aws / "ansible" / "pilot.yml").read_text():
     problems.append("the play has no stack_running switch to keep the stack stopped for a recovery (runbook R3)")
 if "stack_running=false" not in section:
     problems.append("runbook R3 does not run the play with stack_running=false")
+tasks = play[0]["tasks"]
+names = [task.get("name", "") for task in tasks]
+started = next((i for i, n in enumerate(names) if n.startswith("The stack runs at boot")), None)
+stanza = [i for i, task in enumerate(tasks)
+          if (task.get("ansible.builtin.command") or {}).get("argv") == ["/opt/fbx/deploy/database-backup.sh", "stanza"]]
+if started is None or len(stanza) != 1 or stanza[0] < started:
+    problems.append("the play does not create the pgBackRest stanza once, with /opt/fbx/deploy/database-backup.sh stanza, after the stack starts")
+else:
+    task = tasks[stanza[0]]
+    if task.get("when") != "running" or any(k in task for k in ("ignore_errors", "failed_when")):
+        problems.append("the stanza task must run whenever the stack runs and fail the play if pgBackRest refuses")
+if "database-backup.sh stanza" not in runbook:
+    problems.append("the runbook does not say the play creates the stanza so a new host archives WAL from its first start")
 if problems:
     for p in problems:
         print(f"FAIL: {p}")

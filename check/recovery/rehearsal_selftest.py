@@ -273,7 +273,7 @@ for n, secret in enumerate(rails.VECTOR_OPERATORS):
         print(f"FAIL rails: the OpenSSH key made from vector operator {n} is not the key ssh-keygen reads from it")
     else:
         print(f"PASS rails: vector operator {n} makes an OpenSSH key ssh-keygen accepts")
-journal = rails.journal_sql()
+journal = rails.journal_sql(rails.journal_lines())
 if journal.count("$fbx$") != 2 * rails.LINES or "fbx_acquire" not in journal:
     failures += 1
     print("FAIL rails: the journal load does not append exactly the vector lines")
@@ -458,9 +458,80 @@ def archiving_cases():
     return failed
 
 
+def retimed_journal_cases():
+    import contextlib
+    import datetime
+    import hashlib
+    import io
+    import subprocess
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    import journal_lines as jl
+    failed = 0
+
+    def say(ok, label, detail=""):
+        nonlocal failed
+        if not ok:
+            failed += 1
+        print(f"{'PASS' if ok else 'FAIL'} rails journal: {label}{f' ({detail})' if detail else ''}")
+
+    def oracle(doc):
+        path = r.STEPS.parent / "oracle-mainnet.json"
+        path.write_text(json.dumps(doc))
+        with contextlib.redirect_stdout(io.StringIO()):
+            return jl.check_mainnet(path)
+
+    committed = jl.LINES_MAINNET.read_bytes()
+    try:
+        import retime_vector as rv
+    except ImportError as error:
+        say(False, "check/recovery/retime_vector.py makes the drill's journal", error)
+        return failed
+    doc = json.loads(committed)
+    utc = datetime.timezone.utc
+    for start in (datetime.datetime(2026, 12, 11, 12, 0, 0, 500000, tzinfo=utc), datetime.datetime(2026, 12, 12, 0, 2, 30, tzinfo=utc)):
+        launch = rv.launch_for(doc, rails.LINES, start)
+        made = rv.retime(doc, launch)
+        lines = [json.loads(item["line"]) for item in made["journals"][0]["lines"]]
+        times = [rv.instant(record["time"]) for record in lines]
+        loaded = times[rails.LINES - 1]
+        span = rv.instant(json.loads(doc["journals"][0]["lines"][rails.LINES - 1]["line"])["time"]) - rv.instant(json.loads(doc["journals"][0]["lines"][0]["line"])["time"])
+        say(times[0] == launch and loaded <= start and start - loaded < datetime.timedelta(days=1),
+            f"for a run starting {start.isoformat()} the journal launches at {launch.isoformat()}, its last loaded record before the start",
+            f"backlog {start - times[0]}, the vector's own span {span}")
+        fails = oracle(made)
+        say(fails == 0, f"the repo's journal oracle accepts the copy made for {start.isoformat()}: chain, operator signatures and 24-hour owner wallets", f"{fails} failed")
+        say(json.dumps(rv.retime(doc, launch), sort_keys=True) == json.dumps(made, sort_keys=True), "the copy is the same for the same launch")
+    unsigned = json.loads(json.dumps(made))
+    items = unsigned["journals"][0]["lines"]
+    for index, item in enumerate(items):
+        record = json.loads(item["line"])
+        if record["kind"] == "owner_wallet_added":
+            record["body"]["active_at"] = rv.stamp(rv.instant(record["body"]["active_at"]) + datetime.timedelta(seconds=1))
+            items[index] = {"line": rv.canonical(record), "hash": hashlib.sha256(rv.canonical(record).encode()).hexdigest()}
+            for later in range(index + 1, len(items)):
+                after = json.loads(items[later]["line"])
+                if after["kind"] not in ("launch", "format_upgrade", "region_loss_recovery") and after["seq"] > 1:
+                    after["prev"] = items[later - 1]["hash"]
+                items[later] = {"line": rv.canonical(after), "hash": hashlib.sha256(rv.canonical(after).encode()).hexdigest()}
+            break
+    say(oracle(unsigned) > 0, "a copy whose signed body changed without new signatures is refused by the oracle")
+    say(jl.LINES_MAINNET.read_bytes() == committed, "the committed mainnet vector is unchanged", hashlib.sha256(committed).hexdigest())
+    sql = rails.journal_sql([item["line"] for item in made["journals"][0]["lines"]])
+    say(sql.count("$fbx$") == 2 * rails.LINES and made["journals"][0]["lines"][0]["line"] in sql
+        and doc["journals"][0]["lines"][0]["line"] not in sql, "the journal load appends the run's copy, not the committed vector")
+    out = r.STEPS.parent / "rails-journal.json"
+    cli = subprocess.run([sys.executable, "-I", str(Path(rv.__file__)), "--start", "2026-12-11T12:00:00.500000Z",
+                          "--loaded", str(rails.LINES), "--out", str(out)], capture_output=True, text=True)
+    digest = hashlib.sha256(out.read_bytes()).hexdigest() if out.exists() else None
+    say(cli.returncode == 0 and digest is not None and f"sha256 {digest}" in cli.stdout and "launch 2026-12-10T" in cli.stdout,
+        "the command writes the copy and prints its launch and sha256", (cli.stdout + cli.stderr).strip()[-300:])
+    return failed
+
+
 failures += rails_transaction_plants()
 failures += resuming_cases()
 failures += archiving_cases()
+failures += retimed_journal_cases()
 new_steps =["rails.feedback_retained", "rails.feedback_expired", "rails.two_key_resume_accepted",
              "rails.first_order_accepted", "rails.first_custody_accepted", "rails.recovery_times"]
 if [name for name in order if name in new_steps] != new_steps:
