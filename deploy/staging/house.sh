@@ -35,10 +35,10 @@ port_of() {
   printf '%s' "$p"
 }
 call() {
-  local role="$1" port="$2"
-  shift 2
+  local role="$1" port="$2" path="$3"
+  shift 3
   curl -sS --max-time 30 --cert "$state/tls/$role.pem" --key "$state/tls/$role.key" --cacert "$state/tls/ca.pem" "$@" \
-    -w '\n%{http_code}' "https://localhost:$port"
+    -w '\n%{http_code}' "https://localhost:$port$path"
 }
 custody_port="$(port_of 9443)"
 operator_port="$(port_of 9444)"
@@ -73,8 +73,8 @@ journaled() {
 was="$(journaled)"
 if [ "$was" != "$house" ]; then
   [ -z "$was" ] || fail "the journal holds the house address $was, not the custody wallet's $house"
-  answer="$(call operator "$operator_port" -X POST -H 'Content-Type: application/json' \
-    --data "{\"rail\":\"$rail\",\"address\":\"$house\"}" "/operator/v1/house_address")" || fail "POST house_address did not answer"
+  answer="$(call operator "$operator_port" /operator/v1/house_address -X POST -H 'Content-Type: application/json' \
+    --data "{\"rail\":\"$rail\",\"address\":\"$house\"}")" || fail "POST house_address did not answer"
   [ "$(tail -n 1 <<<"$answer")" = 200 ] || fail "POST house_address answered $(tail -n 1 <<<"$answer"): $(sed '$d' <<<"$answer")"
   [ "$(journaled)" = "$house" ] || fail "the journal does not hold the house address $house after the post"
 fi
