@@ -944,7 +944,7 @@ def canned(phase, commit):
                   "EXCH x 2026-12-08T22:42:27Z 0\nUNIT active\nDONE\n",
         "settings": f"T x\nHOST_ENV_NAMES {settings}\nPHASE_ENV_NAMES FBX_PHASE_A\nEXCH_ENV_NAMES {settings},FBX_LISTEN\n"
                     f"SET FBX_HOLDER 0\nSET FBX_LEASE_MS 0\nSET FBX_LAUNCH_TERMS 0\nSET FBX_FEED_URL 0\nSET FBX_OPEN_REGISTRATION {2 if after else 0}\nSET FBX_ACCOUNT_OPEN_MAX 0\nSET FBX_BOOK_OPEN_MAX 2\n"
-                    "VALUE FBX_ACCOUNT_OPEN_MAX - -\nVALUE FBX_BOOK_OPEN_MAX 190 190\n"
+                    "VALUE FBX_ACCOUNT_OPEN_MAX - -\nVALUE FBX_BOOK_OPEN_MAX 190 190\nSET FBX_COMPRESSED_SNAPSHOTS 0\nVALUE FBX_COMPRESSED_SNAPSHOTS - -\n"
                     + "".join(f"FILE_SHA {name} {sha}\n" for name, sha in files.items())
                     + f"DROPINS none\nLEASE {lease}|holder-{lease}|2026-12-08\nDONE\n",
         "pgstate": f"T x\nJ_HEAD {head}\nSNAPSHOT_SEQ {head - 14000}\nLEASE {lease}|holder-{lease}\nSTAT journal seq_scan 212\nPG_START x\nREFINERY {versions}\nEXCH x\nDONE\n",
@@ -1491,6 +1491,10 @@ def roll_w8_and_compare(rig):
         ("book-open-max-value-unread", 34, "after", "settings", "VALUE FBX_BOOK_OPEN_MAX 190 190\n", ""),
         ("book-open-max-absent-both-sides", 34, "both", "settings", "SET FBX_BOOK_OPEN_MAX 2\nVALUE FBX_ACCOUNT_OPEN_MAX - -\nVALUE FBX_BOOK_OPEN_MAX 190 190\n",
          "SET FBX_BOOK_OPEN_MAX 0\nVALUE FBX_ACCOUNT_OPEN_MAX - -\nVALUE FBX_BOOK_OPEN_MAX - -\n"),
+        ("compressed-snapshots-set", 31, "after", "settings", "SET FBX_COMPRESSED_SNAPSHOTS 0", "SET FBX_COMPRESSED_SNAPSHOTS 2"),
+        ("compressed-snapshots-unread", 31, "after", "settings", "SET FBX_COMPRESSED_SNAPSHOTS 0\n", ""),
+        ("compressed-snapshots-on-without-the-input", 34, "after", "settings", "VALUE FBX_COMPRESSED_SNAPSHOTS - -", "VALUE FBX_COMPRESSED_SNAPSHOTS true true"),
+        ("compressed-snapshots-value-unread", 34, "after", "settings", "VALUE FBX_COMPRESSED_SNAPSHOTS - -\n", ""),
         ("caddyfile-changed", 31, "after", "settings", "FILE_SHA Caddyfile.pilot 8653e4e9a0c3d2f1", "FILE_SHA Caddyfile.pilot deadbeefa0c3d2f1"),
         ("invites-changed", 31, "after", "settings", "FILE_SHA invites 6666666666666666", "FILE_SHA invites 7777777777777777"),
         ("file-gone", 31, "after", "settings", "FILE_SHA kratos.yml 5d3c82b8634158fd\n", ""),
@@ -3269,6 +3273,37 @@ def roll_book_and_account_limits_are_rollout_inputs(rig):
     check("R.30", "the_book_and_account_limits_are_reviewed_inputs_the_play_and_u7_follow", problems)
 
 
+def roll_compressed_snapshots_are_a_rollout_input(rig):
+    problems = []
+    plays, rc, out = u7_of(RollRig(rig.tmp / "compressed-default"))
+    if rc != 0 or any("compressed_snapshots" in p for p in plays):
+        problems.append(f"with no compressed_snapshots in the input W8 should pass none and U7 should want it unset: {rc} {plays} {out[-200:]}")
+    plays, rc, out = u7_of(limit_rig(rig.tmp, "compressed-off", compressed_snapshots=False))
+    if rc != 0 or any("compressed_snapshots" in p for p in plays):
+        problems.append(f"compressed_snapshots false should pass none to the play and want it unset: {rc} {plays} {out[-200:]}")
+    on = (("after", "settings", "HOST_ENV_NAMES FBX_A,FBX_B,FBX_OPEN_REGISTRATION", "HOST_ENV_NAMES FBX_A,FBX_B,FBX_COMPRESSED_SNAPSHOTS,FBX_OPEN_REGISTRATION"),
+          ("after", "settings", "EXCH_ENV_NAMES FBX_A,FBX_B,FBX_OPEN_REGISTRATION,FBX_LISTEN", "EXCH_ENV_NAMES FBX_A,FBX_B,FBX_COMPRESSED_SNAPSHOTS,FBX_OPEN_REGISTRATION,FBX_LISTEN"),
+          ("after", "settings", "SET FBX_COMPRESSED_SNAPSHOTS 0", "SET FBX_COMPRESSED_SNAPSHOTS 2"))
+    named = {"compressed_snapshots": True, "expected_new_settings": ["FBX_OPEN_REGISTRATION", "FBX_COMPRESSED_SNAPSHOTS"]}
+    plays, rc, out = u7_of(limit_rig(rig.tmp, "compressed-named", **named), on)
+    if not plays or "compressed_snapshots=true" not in plays[0].split() or rc != 34 or "FBX_COMPRESSED_SNAPSHOTS" not in out:
+        problems.append(f"compressed_snapshots true should go to the play, and a host whose exchange does not run it should stop U7 with 34 naming it: {rc} {plays} {out[-200:]}")
+    kept = on + (("after", "settings", "VALUE FBX_COMPRESSED_SNAPSHOTS - -", "VALUE FBX_COMPRESSED_SNAPSHOTS true true"),)
+    plays, rc, out = u7_of(limit_rig(rig.tmp, "compressed-kept", **named), kept)
+    if rc != 0:
+        problems.append(f"a host that runs compressed_snapshots true as the input says should pass U7: {rc} {out[-200:]}")
+    plays, rc, out = u7_of(limit_rig(rig.tmp, "compressed-unexpected", compressed_snapshots=True), kept)
+    if rc != 31 or "FBX_COMPRESSED_SNAPSHOTS" not in out:
+        problems.append(f"compressed_snapshots true without FBX_COMPRESSED_SNAPSHOTS in expected_new_settings should stop U7 with 31 naming it: {rc} {out[-200:]}")
+    for v in ("true", 1, 0, None, "false", ["true"]):
+        r = limit_rig(rig.tmp, f"bad-compressed-{abs(hash(repr(v)))}", compressed_snapshots=v)
+        rc, out, err = r.go()
+        if rc == 0 or f"has a compressed_snapshots of {json.dumps(v)}; it is true or false, and leaving it out means false" not in out + err or r.record("r") \
+                or any(l.startswith(("ssh ", "pilot-play.sh", "hostscript")) for l in r.log().splitlines()):
+            problems.append(f"compressed_snapshots {v!r} should be refused before any step, naming compressed_snapshots: {rc} {(out + err)[-200:]}")
+    check("R.34", "compressed_snapshots_is_a_reviewed_input_the_play_and_u7_follow", problems)
+
+
 def roll_open_sign_up_is_refused_before_anything_changes(rig):
     problems = []
     for value in ("everyone", "OPEN", "", True, 1, None, ["open"]):
@@ -3497,7 +3532,7 @@ def main():
                 host_watcher_times_the_new_exchange, roll_u7_rerun_keeps_the_first_after_record, roll_w8_recovered_by_hand_is_closed, roll_snapshot_failed_and_recovered_is_a_breach,
                 roll_superseded_closes_a_recovered_w8, roll_p13_input,
                 roll_open_sign_up_is_a_rollout_input, roll_open_sign_up_is_refused_before_anything_changes,
-                roll_book_and_account_limits_are_rollout_inputs,
+                roll_book_and_account_limits_are_rollout_inputs, roll_compressed_snapshots_are_a_rollout_input,
                 signup_open_probe_script, smoke_open_mode_skips_the_invite, signup_closed_probe_script)
     for test in serial:
         run_one(test)

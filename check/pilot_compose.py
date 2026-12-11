@@ -323,6 +323,20 @@ def every_network_has_its_own_subnet(deploy, env):
     return problems
 
 
+def compressed_snapshots_from_host_env(deploy, env):
+    problems = []
+    for setting, want in ((None, None), ("true", "true"), ("false", "false")):
+        given = dict(env) if setting is None else {**env, "FBX_COMPRESSED_SNAPSHOTS": setting}
+        m, error = model(deploy, given)
+        if error is not None:
+            problems.append(f"the six files do not merge with FBX_COMPRESSED_SNAPSHOTS={setting}: {error}")
+            continue
+        got = ((m.get("services") or {}).get("exchange", {}).get("environment") or {}).get("FBX_COMPRESSED_SNAPSHOTS")
+        if got != want:
+            problems.append(f"host.env FBX_COMPRESSED_SNAPSHOTS={setting} gives the exchange {got}, not {want}")
+    return problems
+
+
 def main():
     for tool in ("docker", "openssl"):
         if shutil.which(tool) is None:
@@ -351,6 +365,8 @@ def main():
         for phase in PHASES:
             if error is None:
                 models[phase], error = model(deploy, host_env(secrets, invites, phase))
+        check("1.9", "pilot_exchange_takes_compressed_snapshots_from_host_env_and_none_without_it",
+              compressed_snapshots_from_host_env(deploy, host_env(secrets, invites, "certification")) if not missing else [f"the play does not ship {missing}"])
         check("1.8", "every_host_stack_network_has_its_own_subnet_outside_dockers_pools_and_chrony_takes_nets",
               every_network_has_its_own_subnet(deploy, host_env(secrets, invites, "certification")) if not missing else [f"the play does not ship {missing}"])
     if error is not None:

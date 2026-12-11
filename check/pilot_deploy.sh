@@ -268,20 +268,20 @@ done
 for want in '"phase":"certification"' '"test_bucket":"fbx-pilot-test-records-688090942172-us-east-1-an"' "\"invites_file\":\"$fake/config/pilot-invites\"" "\"smtp_file\":\"$fake/config/pilot-ses-smtp.yml\"" "\"terms_file\":\"$fake/config/pilot-launch-terms.json\""; do
   grep -qF "$want" <<<"$play" || { cat "$fake/log"; echo "FAIL: pilot-play.sh did not pass $want" >&2; exit 1; }
 done
-for allowed in invites_enforced=false totp_enabled=false seal_interval_ms=600000 session_lifespan=2m account_open_max=20 book_open_max=10000 book_open_max=1; do
+for allowed in invites_enforced=false totp_enabled=false seal_interval_ms=600000 session_lifespan=2m account_open_max=20 book_open_max=10000 book_open_max=1 compressed_snapshots=true compressed_snapshots=false; do
   : > "$fake/log"
   as 688090942172 env FBX_PILOT_DOMAIN=pilot.example.invalid FBX_PILOT_PHASE=certification bash "$copy/pilot-play.sh" "$commit" "$allowed" > "$fake/out" \
     || { cat "$fake/out"; echo "FAIL: pilot-play.sh refused the break variable $allowed" >&2; exit 1; }
   grep '^ansible-playbook ' "$fake/log" | grep -qF -- " -e $allowed" || { cat "$fake/log"; echo "FAIL: pilot-play.sh did not pass -e $allowed to the play" >&2; exit 1; }
 done
-for refused in phase=production smtp_file=/tmp/x invites_enforced account_open_max=0 account_open_max=201 account_open_max=20x book_open_max=0 book_open_max=10001 book_open_max=01 book_open_max=2x; do
+for refused in phase=production smtp_file=/tmp/x invites_enforced account_open_max=0 account_open_max=201 account_open_max=20x book_open_max=0 book_open_max=10001 book_open_max=01 book_open_max=2x compressed_snapshots=yes compressed_snapshots=TRUE compressed_snapshots=; do
   : > "$fake/log"
   if as 688090942172 env FBX_PILOT_DOMAIN=pilot.example.invalid FBX_PILOT_PHASE=certification bash "$copy/pilot-play.sh" "$commit" "$refused" > "$fake/out" 2>&1; then
     echo "FAIL: pilot-play.sh accepted $refused" >&2; exit 1
   fi
   if grep -q '^ansible-playbook ' "$fake/log"; then echo "FAIL: pilot-play.sh ran the play with $refused" >&2; exit 1; fi
 done
-echo "PASS: pilot-play.sh passes only the six break variables, invites_enforced, totp_enabled, seal_interval_ms, session_lifespan, account_open_max (1 to 200) and book_open_max (1 to 10000), and refuses any other before the play"
+echo "PASS: pilot-play.sh passes only the six break variables, invites_enforced, totp_enabled, seal_interval_ms, session_lifespan, account_open_max (1 to 200), book_open_max (1 to 10000) and compressed_snapshots (true or false), and refuses any other before the play"
 echo "PASS: pilot-play.sh pins each image by digest from the pilot account's registry in us-east-1, which it reads from terraform output, with the phase, the test bucket and the build machine's invite, SMTP and launch-terms files"
 for missing in fbx-exchange fbx-front; do
   : > "$fake/log"
