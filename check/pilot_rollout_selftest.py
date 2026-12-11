@@ -2790,7 +2790,12 @@ def roll_snapshot_failed_and_recovered_is_a_breach(rig):
             ("a recovery whose newest snapshot is older than the failure", [FAILED_LINE, WORKS_LINE], "2026-12-08T19:59:59.000001Z", None),
             ("a recovery whose newest snapshot is from the old process", [FAILED_LINE, WORKS_LINE], None, 12),
             ("a failed line the judge cannot read", ["2026 records snapshot failed: boom\n", WORKS_LINE], None, None),
-            ("a works again line before the failure", [WORKS_LINE.replace("20:02:02", "19:59:02"), FAILED_LINE.replace("records snapshot failed", "records snapshot failed again")], None, None)):
+            ("a works again line before the failure", [WORKS_LINE.replace("20:02:02", "19:59:02"), FAILED_LINE.replace("records snapshot failed", "records snapshot failed again")], None, None),
+            ("status lines out of time order", [FAILED_LINE.replace("20:00:04", "20:03:04"), FAILED_LINE, WORKS_LINE], None, None),
+            ("a log line that names a newer snapshot from the new process", [FAILED_LINE, WORKS_LINE,
+             "NEWEST_SNAPSHOT seq 1 time 2026-12-08T23:00:00.000001Z epoch 99 records snapshot\n"], "2026-12-08T19:59:59.000001Z", 12),
+            ("a log line that ends the log section early", [FAILED_LINE, WORKS_LINE, "EXCH_LOG_LINES 1 snapshot\n",
+             FAILED_LINE.replace("20:00:04", "20:40:04")], None, None)):
         f = RollRig(rig.tmp / ("bad-" + re.sub(r"\W+", "-", label)))
         through(f, ("5000000", "5001000"))
         snapshot_lines(f, lines, newest, epoch)
@@ -2810,6 +2815,21 @@ def roll_snapshot_failed_and_recovered_is_a_breach(rig):
     rc, out, err = g.go()
     if rc != 1 or ends_of(g, "F2")[-1:] != [1] or [l for l in g.record("r") if l["event"] == "breach"]:
         problems.append(f"a failed and recovered snapshot with a restart should refuse F2 with 1, no breach: {rc} {(out + err)[-200:]}")
+    snapshot_lines(g, [FAILED_LINE, WORKS_LINE, f"{WORKS_AT} fbx-exchange: snapshot note EXCH started=x restarts=0\n"])
+    rc, out, err = g.go(step="F2")
+    if rc != 1 or [l for l in g.record("r") if l["event"] == "breach"]:
+        problems.append(f"a restarts=0 inside a log line must not hide the EXCH line's restart: {rc} {(out + err)[-200:]}")
+    k = RollRig(rig.tmp / "pass-then-refused")
+    through(k, ("5000000", "5001000", "5003000"))
+    snapshot_lines(k, [FAILED_LINE])
+    rc, out, err = k.go(step="F2")
+    (k.fake / "clock").write_text("5006000\n")
+    rc2, out2, err2 = k.go()
+    if rc != 1 or rc2 == 0 or "PASS all" in out2 or k.began("r", "U12") or (k.config / "rollout-r.txt").exists():
+        problems.append(f"an F2 that passed and then refused on a rerun is not a pass: all must stop at it and U12 must not run: {rc} {rc2} {(out2 + err2)[-300:]}")
+    rc, out, err = k.go(step="U12")
+    if rc == 0 or (k.config / "rollout-r.txt").exists():
+        problems.append(f"U12 must refuse while F2's last end is a refusal, even after an earlier pass: {rc} {(out + err)[-200:]}")
     h = RollRig(rig.tmp / "rerun-keeps")
     through(h, ("5000000", "5001000"))
     snapshot_lines(h, [FAILED_LINE])
@@ -2824,15 +2844,15 @@ def roll_snapshot_failed_and_recovered_is_a_breach(rig):
     check("R.32", "a_records_snapshot_that_failed_recovered_and_was_followed_by_a_newer_snapshot_is_a_breach_exit_46_all_closes_through_u12_and_never_passes", problems)
 
 
-def later_rollout(r, later="s", later_from=None, u1=0, w8=0, sha=None):
+def later_rollout(r, later="s", later_from=None, u1=0, w8=0, sha=None, at="2099-01-01T00:00:00Z"):
     later_input = r.tmp / f"input-{later}.json"
     later_input.write_text(json.dumps({**json.loads(r.input.read_text()), "from": later_from or r.commit}))
     pinned = sha or hashlib.sha256(later_input.read_bytes()).hexdigest()
     other = "2" * 40
-    lines = [{"rollout": later, "step": "pin", "event": "pinned", "time": "2026-12-11T05:54:08Z", "commit": other, "input_sha256": pinned}]
+    lines = [{"rollout": later, "step": "pin", "event": "pinned", "time": at, "commit": other, "input_sha256": pinned}]
     for step, rc in (("U1", u1), ("W8", w8)):
-        lines.append({"rollout": later, "step": step, "event": "begin", "time": "2026-12-11T05:54:11Z", "commit": other})
-        lines.append({"rollout": later, "step": step, "event": "end", "time": "2026-12-11T05:54:56Z", "exit": rc})
+        lines.append({"rollout": later, "step": step, "event": "begin", "time": at, "commit": other})
+        lines.append({"rollout": later, "step": step, "event": "end", "time": at, "exit": rc})
     (r.config / f"pilot-rollout-{later}.jsonl").write_text("".join(json.dumps(l, separators=(",", ":")) + "\n" for l in lines))
     return later_input
 
@@ -2848,7 +2868,8 @@ def roll_superseded_closes_a_recovered_w8(rig):
     for label, setup in (("a later U1 that did not pass", lambda: later_rollout(r, u1=1)),
                          ("a later input that does not start from this commit", lambda: later_rollout(r, later_from="3" * 40)),
                          ("a later journal pinned to another input", lambda: later_rollout(r, sha="4" * 64)),
-                         ("a later W8 that did not pass", lambda: later_rollout(r, w8=2))):
+                         ("a later W8 that did not pass", lambda: later_rollout(r, w8=2)),
+                         ("a later rollout pinned and run before this W8 ended", lambda: later_rollout(r, at="2000-01-01T00:00:00Z"))):
         later_input = setup()
         rc, out, err = r.go(step="superseded", extra=(str(note), "s", str(later_input)))
         if rc in (0, 47) or [l for l in r.record("r") if l["event"] == "closed"]:
@@ -2996,6 +3017,7 @@ def roll_host_scripts_are_files(rig):
 
 P13_INPUT = AWS / "rollout" / "inputs" / "p13-20261211.json"
 P13_COMMIT = "6795c4921d2b365fda53ed36d54bd0cf5b59b7b5"
+P13_FROM = "8103059d1d494dbdb692dd09c3076c2dfed83937"
 P13_CHRONY = "The host's chrony takes the Amazon Time Sync endpoint alone"
 P13_CHANGED = [P13_CHRONY, "Restart chrony", "The stack's unit", "The stack's files", "The stack's settings", "Restart the stack"]
 P13_HANDLERS = ("Restart chrony", "Restart the stack")
@@ -3055,9 +3077,10 @@ def roll_p13_input(rig):
     spec = json.loads(P13_INPUT.read_text())
     release = (AWS / "pilot-release").read_text().strip()
     problems += p13_tie(spec, release)
-    for planted, ties in ((spec.get("from"), True), (P13_COMMIT, True), ("5" * 40, False)):
-        if (not p13_tie(spec, planted)) != ties:
-            problems.append(f"a release pointer of {planted} should {'keep' if ties else 'break'} the tie to p13's input")
+    for planted, given, ties in ((P13_FROM, spec, True), (P13_COMMIT, spec, True), ("5" * 40, spec, False),
+                                 ("5" * 40, {**spec, "from": "5" * 40}, False), (P13_COMMIT, {**spec, "from": "5" * 40}, False)):
+        if (not p13_tie(given, planted)) != ties:
+            problems.append(f"a release pointer of {planted} with p13's from {given.get('from')} should {'keep' if ties else 'break'} the tie")
     tasks, handlers = play_names()
     names = {t.get("name") for t in tasks} | {h.get("name") for h in handlers}
     for name in spec.get("expected_changed_tasks", []):
