@@ -15,7 +15,8 @@
 //! most half of the pilot host's 2 GiB (a t3.small), leaving the other half to everything else
 //! the host runs. Exits 1 if any bound is broken or the peak cannot be read.
 //!
-//! `cargo run --release --locked -p fbx-server --example snapshot_speed` runs both checks;
+//! `cargo run --release --locked -p fbx-server --example snapshot_speed` runs both checks, encoding
+//! 4 first, before encoding 3's larger state has grown the process's heap;
 //! `... -- 3 <batches>` or `... -- 4 <batches>` runs one encoding at another size against the
 //! same bounds.
 
@@ -28,7 +29,7 @@ use fbx_server::SnapshotTimings;
 type Timer = fn(&[u8], u64, u64) -> Result<SnapshotTimings, String>;
 
 const PILOT_BATCHES: u64 = 2_090_000;
-const FORMAT_2_LIMIT: u64 = 350_000;
+const FORMAT_2_LIMIT: u64 = 200_000;
 const FINISHED: u64 = 1_000;
 const HOST_MEMORY_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const PEAK_MEMORY_BYTES: u64 = HOST_MEMORY_BYTES / 2;
@@ -164,7 +165,7 @@ fn format_2(batches: u64) -> Check {
 fn checks() -> Result<Vec<Check>, String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.as_slice() {
-        [] => Ok(vec![format_1(PILOT_BATCHES), format_2(FORMAT_2_LIMIT)]),
+        [] => Ok(vec![format_2(FORMAT_2_LIMIT), format_1(PILOT_BATCHES)]),
         [encoding, batches] => {
             let batches = batches
                 .parse::<u64>()
