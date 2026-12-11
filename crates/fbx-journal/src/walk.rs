@@ -54,6 +54,7 @@ struct Branch {
 struct Store<'a> {
     segments: &'a BTreeMap<SegmentKey, Vec<u8>>,
     parsed: HashMap<SegmentKey, Option<Vec<Record>>>,
+    first_unreadable: BTreeMap<Generation, SegmentKey>,
     by_generation: BTreeMap<Generation, BTreeMap<u64, SegmentKey>>,
 }
 
@@ -69,6 +70,7 @@ impl<'a> Store<'a> {
         Self {
             segments,
             parsed: HashMap::new(),
+            first_unreadable: BTreeMap::new(),
             by_generation,
         }
     }
@@ -106,10 +108,14 @@ impl<'a> Store<'a> {
                 let end = self
                     .read(key)
                     .and_then(|r| r.last().map(|l| l.position.seq()));
-                if let Some(end) = end
-                    && before.is_none_or(|(_, last)| end > last)
-                {
-                    before = Some((key, end));
+                match end {
+                    Some(end) if before.is_none_or(|(_, last)| end > last) => {
+                        before = Some((key, end));
+                    }
+                    Some(_) => {}
+                    None => {
+                        self.first_unreadable.entry(key.generation()).or_insert(key);
+                    }
                 }
             }
         }
@@ -227,13 +233,11 @@ impl Store<'_> {
         }
     }
 
-    fn unreadable_at_or_before(&mut self, generation: Generation, seq: u64) -> Option<SegmentKey> {
-        let keys: Vec<SegmentKey> = self
-            .by_generation
+    fn unreadable_at_or_before(&self, generation: Generation, seq: u64) -> Option<SegmentKey> {
+        self.first_unreadable
             .get(&generation)
-            .map(|f| f.range(..=seq).map(|(_, k)| *k).collect())
-            .unwrap_or_default();
-        keys.into_iter().find(|k| self.read(*k).is_none())
+            .copied()
+            .filter(|key| key.first() <= seq)
     }
 
     fn first_record(&mut self, key: SegmentKey) -> (Option<Record>, bool) {

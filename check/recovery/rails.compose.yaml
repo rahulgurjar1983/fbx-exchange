@@ -1,0 +1,32 @@
+services:
+  postgres:
+    environment:
+      PGBACKREST_REPO1_PATH: /pgbackrest-rails
+  install:
+    environment:
+      FBX_BUCKET: fbx-rails-journal
+  exchange:
+    environment:
+      FBX_BUCKET: fbx-rails-journal
+      FBX_BACKUP_POSITION: verifier
+      FBX_BACKUP_BUCKET: backup
+      FBX_CUSTODY_LISTEN: 0.0.0.0:9443
+      FBX_CUSTODY_CA: /run/fbx-tls/client-ca.pem
+      FBX_CUSTODY_LEAF_KEYS: ${FBX_RAILS_CUSTODY_SPKI:?the rails drill must generate a custody certificate}
+      FBX_OPERATOR_LISTEN: 0.0.0.0:9444
+      FBX_OPERATOR_CA: /run/fbx-tls/operator-ca.pem
+      FBX_OPERATOR_LEAF_KEYS: ${FBX_RAILS_OPERATOR_SPKI:?the rails drill must generate an operator certificate}
+      FBX_VERIFIER_LISTEN: 0.0.0.0:9445
+      FBX_VERIFIER_CA: /run/fbx-tls/verifier-ca.pem
+      FBX_VERIFIER_LEAF_KEYS: ${FBX_RAILS_VERIFIER_SPKI:?the rails drill must generate a verifier certificate}
+      FBX_INTERNAL_CERT: /run/fbx-tls/server.pem
+      FBX_INTERNAL_KEY: /run/fbx-tls/server.key
+    volumes:
+      - ${FBX_RAILS_DIR:?FBX_RAILS_DIR must name the rails drill's directory}/tls/client-ca.pem:/run/fbx-tls/client-ca.pem:ro
+      - ${FBX_RAILS_DIR}/tls/operator-ca.pem:/run/fbx-tls/operator-ca.pem:ro
+      - ${FBX_RAILS_DIR}/tls/verifier-ca.pem:/run/fbx-tls/verifier-ca.pem:ro
+      - ${FBX_RAILS_DIR}/tls/server.pem:/run/fbx-tls/server.pem:ro
+      - ${FBX_RAILS_DIR}/tls/server.key:/run/fbx-tls/server.key:ro
+    ports:
+      - "127.0.0.1::9443"
+      - "127.0.0.1::9444"

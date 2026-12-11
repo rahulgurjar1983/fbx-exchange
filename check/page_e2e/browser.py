@@ -1052,11 +1052,15 @@ def keys_section(run, page):
     page.get_by_role("button", name="Refresh keys").click()
     row = page.get_by_role("row").filter(has_text=suspended)
     expect(row.get_by_label("State")).to_have_text("suspended")
-    write(page, row.get_by_role("button", name="Confirm"))
+    notice = page.get_by_text("If you revoked a key before the outage, revoke it again.", exact=False)
+    expect(notice).to_be_visible()
+    expect(row.get_by_role("button", name="Revoke", exact=True)).to_be_visible()
+    write(page, row.get_by_role("button", name="Re-enable", exact=True))
     expect(row.get_by_label("State")).to_have_text("active")
     if not state["confirmed"]:
         fail("the confirm was sent without the session's CSRF token")
-    expect(row.get_by_role("button", name="Confirm")).to_have_count(0)
+    expect(row.get_by_role("button", name="Re-enable", exact=True)).to_have_count(0)
+    expect(notice).not_to_be_visible()
     expect(row).to_contain_text(SCRIPT)
     if page.evaluate("window.__pwned === 1") or page.get_by_role("row").filter(has_text="../").count():
         fail("a key list carrying markup ran it, or a key id that is not 32 hex digits was shown")
@@ -1085,7 +1089,7 @@ def keys_section(run, page):
     with page.expect_request(HISTORY):
         pass
     expect(page.get_by_label("Key secret")).to_be_visible()
-    passed("a suspended key is shown with a Confirm button that sends the session's token, and is active after it; every key write carries that token; a key made while the screen's first read is still running keeps its secret on screen; key fields carrying markup are shown as text; a key id that is not 32 hex digits is never shown or sent; the secret never reaches the console")
+    passed("a suspended key shows the recovery notice, Re-enable and Revoke. Re-enable uses the session's token and makes the key active. Every key write carries that token. A key made while the first read is running keeps its secret on screen. Key fields carrying markup appear as text. Unsafe key IDs are never shown or sent. The secret stays out of the console.")
 
 
 def ended_session_keys(run, page):
@@ -2543,6 +2547,15 @@ def rendered_trading(run, page, c, scheme):
     c.measure(page, scheme, "restarting (503 resuming)", ("#connection",))
     balance.off()
     expect(page.locator("#connection")).to_have_text("")
+    restored = Switch(page, "**/v1/status")
+    answer_restored = lambda route: route.fulfill(status=503, headers={"Retry-After": "1", "Cache-Control": "no-store"},
+                                                  json={"code": "recovering", "state": "recovering", "message": "restored", "outcome": "not_applied"})
+    balance.act = answer_restored
+    restored.act = answer_restored
+    expect(page.locator("#connection")).to_contain_text("the exchange is being restored; trading and transfers are closed for now")
+    restored.off()
+    balance.off()
+    expect(page.locator("#connection")).to_have_text("")
     page.get_by_label("Price").fill("")
     page.get_by_label("Size").fill("")
     settled(page)
@@ -2630,6 +2643,12 @@ def main():
         if os.environ.get("FBX_PAGE_ONLY") == "password":
             password_change_stale(run, password_change(run))
             origins(run)
+            browser.close()
+            return
+        if os.environ.get("FBX_PAGE_ONLY") == "keys":
+            ctx, page, *_ = main_flow(run)
+            keys_section(run, page)
+            ctx.close()
             browser.close()
             return
         import docs_browser

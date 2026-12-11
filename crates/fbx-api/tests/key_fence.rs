@@ -782,3 +782,65 @@ async fn the_catch_up_names_live_journal_keys_the_store_lost_or_revoked_and_clea
         assert!(changes.iter().any(|change| change.id == journal_revoked.id));
     }
 }
+
+#[tokio::test]
+async fn the_catch_up_revokes_a_restored_active_key_the_journal_revoked_after_the_backup() {
+    let (url, _db, keys) = recovery_store().await;
+    let mut restored = production(&keys, 1).await;
+    keys.activate(restored.id).await.expect("activate");
+    restored.revoked = true;
+    let kept = production(&keys, 2).await;
+    keys.activate(kept.id).await.expect("activate");
+    let journal = [restored.clone(), kept.clone()];
+    for _ in 0..2 {
+        assert_eq!(keys.catch_up(&journal).await.expect("catch up"), Vec::new());
+        assert_eq!(state(&url, restored.id).await, "revoked");
+        assert_eq!(state(&url, kept.id).await, "active");
+    }
+}
+
+#[tokio::test]
+async fn a_recovery_suspends_every_live_key_until_its_owner_confirms_it_and_revoked_keys_stay_revoked()
+ {
+    let (url, _db, keys) = recovery_store().await;
+    let generation = 0x1234_u128;
+    let journaled = production(&keys, 1).await;
+    keys.activate(journaled.id).await.expect("activate");
+    let (certification, _) = keys
+        .create_active(AccountId::new(2), Scope::Trade, &[])
+        .await
+        .expect("a certification key");
+    let revoked = production(&keys, 3).await;
+    keys.activate(revoked.id).await.expect("activate");
+    keys.revoke(revoked.id).await.expect("revoke");
+    let creating = production(&keys, 4).await;
+    assert_eq!(
+        keys.suspend_for_recovery(generation)
+            .await
+            .expect("suspend"),
+        2
+    );
+    assert_eq!(state(&url, journaled.id).await, "suspended");
+    assert_eq!(state(&url, certification).await, "suspended");
+    assert_eq!(state(&url, revoked.id).await, "revoked");
+    assert_eq!(
+        keys.suspend_for_recovery(generation)
+            .await
+            .expect("suspend again"),
+        2
+    );
+    assert!(
+        keys.confirm(certification, generation)
+            .await
+            .expect("confirm")
+    );
+    assert_eq!(state(&url, certification).await, "active");
+    assert!(!keys.confirm(revoked.id, generation).await.expect("confirm"));
+    assert_eq!(state(&url, revoked.id).await, "revoked");
+    assert_eq!(state(&url, journaled.id).await, "suspended");
+    assert_eq!(state(&url, creating.id).await, "creating");
+    keys.activate(creating.id)
+        .await
+        .expect("replay confirms creation");
+    assert_eq!(state(&url, creating.id).await, "suspended");
+}

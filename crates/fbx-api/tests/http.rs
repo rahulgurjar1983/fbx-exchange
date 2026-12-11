@@ -17642,10 +17642,24 @@ async fn every_test_journal_write_keeps_its_rule() -> Vec<&'static str> {
     ran
 }
 
+async fn startup_audit_done(s: &Server, clock: &Arc<ManualClock>) {
+    let (report, mut lines) = walk_lines();
+    let walk = tokio::spawn(s.app.archive_walk(
+        s.parts.journal_url.clone(),
+        s.parts.store.clone(),
+        Arc::clone(clock),
+        report,
+    ));
+    assert!(ticking(clock, next_walk(&mut lines)).await > 0);
+    walk.abort();
+}
+
 async fn every_mainnet_write_keeps_its_rule() -> Vec<&'static str> {
     let p = parts().await;
-    let (writer, records) = pilot_writer(&p, 28).await;
+    let (mut writer, records) = pilot_writer(&p, 28).await;
+    archive_all(&mut writer).await;
     let (s, clock) = pilot_server(p, writer).await;
+    startup_audit_done(&s, &clock).await;
     let token = lease_for(&s, MATRIX_HOLDER).await;
     let mut ran = Vec::new();
     for &(listener, _, path, _, record, repeat) in &internal_calls::CALLS {
@@ -18884,10 +18898,530 @@ async fn next_walk(rx: &mut tokio::sync::mpsc::UnboundedReceiver<String>) -> u64
     checked.unwrap_or_else(|| panic!("not a walk line: {line}"))
 }
 
-fn until_midnight(now: UtcMicros) -> Duration {
-    let day = u64::try_from(fbx_budget::ARCHIVE_WALK_EVERY.as_micros()).expect("a day");
-    let next = (now.get() / day + 1) * day;
-    Duration::from_micros(next - now.get())
+#[tokio::test]
+async fn startup_archive_walk_controls_operator_rail_resume() {
+    Box::pin(operator_resume_after_walk(false)).await;
+}
+
+#[tokio::test]
+async fn startup_archive_walk_breach_keeps_operator_rail_resume_refused() {
+    Box::pin(operator_resume_after_walk(true)).await;
+}
+
+async fn operator_resume_after_walk(corrupt: bool) {
+    use fbx_journal::{PilotEvent, PilotKind};
+
+    let p = parts().await;
+    let (cut, _) = pilot_records()
+        .into_iter()
+        .enumerate()
+        .skip_while(|(_, record)| !matches!(record.body, Body::RegionLossRecovery { .. }))
+        .find(|(_, record)| {
+            matches!(&record.body, Body::Custody(CustodyEvent::Pilot(event))
+                if matches!(event.as_ref(), PilotEvent::Kind(PilotKind::RailResumed { .. })))
+        })
+        .expect("the first two-key resume after recovery");
+    let (mut writer, records) = pilot_writer(&p, cut).await;
+    let record = record_json(&records[cut]);
+    let resume = &record["body"];
+    archive_all(&mut writer).await;
+    let head = writer.head();
+    let key = nth_segment(&p, 0).await;
+    if corrupt {
+        s3_at(&env("FBX_TEST_S3_ENDPOINT"))
+            .delete_object()
+            .bucket(&p.bucket)
+            .key(key.to_string())
+            .send()
+            .await
+            .expect("hide the first archived segment");
+    }
+    let (s, clock) = Box::pin(pilot_server(p, writer)).await;
+    let post = || {
+        internal_call(
+            fbx_api::internal::operator_api(s.app.service_handle()),
+            "POST",
+            "/operator/v1/pilot/rail_resumed",
+            Some(resume),
+        )
+    };
+    let (status, answer) = ticking(&clock, post()).await;
+    assert_eq!(
+        status, 409,
+        "resume while the startup audit is pending: {answer}"
+    );
+    assert_eq!(
+        answer["reason"],
+        "the rail stays paused until this exchange finishes checking the archive from the beginning"
+    );
+
+    let (report, mut lines) = walk_lines();
+    let walk = tokio::spawn(s.app.archive_walk(
+        s.parts.journal_url.clone(),
+        s.parts.store.clone(),
+        Arc::clone(&clock),
+        report,
+    ));
+    if corrupt {
+        let ended = tokio::time::timeout(Duration::from_secs(20), walk)
+            .await
+            .expect("the walk ends on the breach")
+            .expect("the walk task");
+        assert!(
+            ended.contains("integrity breach") && ended.contains(&key.to_string()),
+            "{ended}"
+        );
+        let (status, answer) = ticking(&clock, post()).await;
+        assert_eq!(
+            status, 503,
+            "the stopped exchange refuses the same resume: {answer}"
+        );
+        let reader = ArchiveReader::connect(&s.parts.journal_url)
+            .await
+            .expect("a reader");
+        assert_eq!(
+            reader
+                .walk_mark()
+                .await
+                .expect("the mark")
+                .breach
+                .map(|b| b.key),
+            Some(key)
+        );
+    } else {
+        assert!(ticking(&clock, next_walk(&mut lines)).await > 0);
+        let (status, answer) = ticking(&clock, post()).await;
+        assert_eq!(
+            status, 200,
+            "a clean startup audit opens the gate: {answer}"
+        );
+        assert!(
+            answer["position"]["seq"]
+                .as_u64()
+                .is_some_and(|seq| seq > head.seq())
+        );
+        assert_eq!(answer["first"], true);
+        walk.abort();
+        s.app.shutdown().await.expect("release the writer lease");
+    }
+}
+
+#[tokio::test]
+async fn the_operator_listener_serves_no_test_only_rail_resume_route() {
+    let p = parts().await;
+    let (writer, _) = pilot_writer(&p, pilot_records().len()).await;
+    let (s, clock) = pilot_server(p, writer).await;
+    for body in [json!({}), json!({"rail": "BTC/bitcoin"})] {
+        let (status, _) = ticking(
+            &clock,
+            internal_call(
+                fbx_api::internal::operator_api(s.app.service_handle()),
+                "POST",
+                "/operator/v1/rail_resume",
+                Some(&body),
+            ),
+        )
+        .await;
+        assert_eq!(status, 404, "{body}: the probe route is not served");
+    }
+    assert!(
+        !fbx_api::internal::operator_calls()
+            .iter()
+            .any(|(_, path)| *path == "/operator/v1/rail_resume"),
+        "the route list names no probe route"
+    );
+}
+
+async fn guarded_live(
+    clock: &Arc<ManualClock>,
+    public: &axum::Router,
+) -> (u16, Value, Option<String>) {
+    guarded_get(clock, public, "/v1/live").await
+}
+
+async fn guarded_get(
+    clock: &Arc<ManualClock>,
+    public: &axum::Router,
+    path: &str,
+) -> (u16, Value, Option<String>) {
+    use axum::body::Body as HttpBody;
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+    let request = axum::http::Request::builder()
+        .method("GET")
+        .uri(path)
+        .body(HttpBody::empty())
+        .expect("request");
+    let response = ticking(clock, public.clone().oneshot(request))
+        .await
+        .expect("response");
+    let status = response.status().as_u16();
+    let wait = response
+        .headers()
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let body = response
+        .into_body()
+        .collect()
+        .await
+        .expect("a body")
+        .to_bytes();
+    (
+        status,
+        serde_json::from_slice(&body).unwrap_or(Value::Null),
+        wait,
+    )
+}
+
+#[tokio::test]
+async fn a_restored_exchange_answers_recovering_until_every_rail_is_paused_and_then_removes_its_marker()
+ {
+    let p = parts().await;
+    let (writer, _) = pilot_writer(&p, pilot_records().len()).await;
+    let rails: Vec<String> = writer.custody_rails().into_iter().map(|r| r.id).collect();
+    assert!(
+        rails.len() >= 3,
+        "the vector journal has several rails: {rails:?}"
+    );
+    let (s, clock) = pilot_server(p, writer).await;
+    let (_, identity) = ticking(&clock, operator_identity(&s)).await;
+    let pin = fbx_operator::Pin::parse(&identity.to_string()).expect("a pin");
+    let dir = tempfile::tempdir().expect("a directory");
+    fbx_api::recovery::mark(dir.path()).expect("the marker");
+    let public = fbx_api::recovery::guard(
+        s.app.router(),
+        dir.path(),
+        true,
+        rails.clone(),
+        true,
+        s.app.service_handle(),
+    )
+    .expect("a guarded router");
+    let marker = dir.path().join("recovery-pending");
+    for (nonce, rail) in (0x4000_u128..).zip(&rails) {
+        let (status, body, _) = guarded_live(&clock, &public).await;
+        assert_eq!(
+            (status, body["state"].as_str()),
+            (200, Some("recovering")),
+            "before {rail} is paused, live says the process answers and is recovering: {body}"
+        );
+        let (status, body, wait) = guarded_get(&clock, &public, "/v1/status").await;
+        assert_eq!(
+            (status, body["code"].as_str(), body["outcome"].as_str()),
+            (503, Some("recovering"), Some("not_applied")),
+            "before {rail} is paused: {body}"
+        );
+        assert!(wait.is_some(), "the refusal carries Retry-After");
+        assert_eq!(
+            body["state"], "recovering",
+            "the status words the page reads: {body}"
+        );
+        assert!(marker.exists(), "the marker stays while {rail} runs");
+        let request = tool_record(&pin, "rail_paused", &[("rail", rail)], nonce, &[1]);
+        let (status, answer) = ticking(
+            &clock,
+            post_json(
+                fbx_api::internal::operator_api(s.app.service_handle()),
+                "/operator/v1/pilot/rail_paused",
+                request.body.clone(),
+            ),
+        )
+        .await;
+        assert_eq!(status, 200, "{rail}: one key pauses it: {answer}");
+    }
+    let (status, body, _) = guarded_get(&clock, &public, "/v1/status").await;
+    assert_eq!(status, 200, "every rail is paused: {body}");
+    assert!(
+        !marker.exists(),
+        "the marker goes when the last rail is paused"
+    );
+}
+
+async fn guarded_call(
+    clock: &Arc<ManualClock>,
+    router: &axum::Router,
+    method: &str,
+    path: &str,
+) -> (u16, Value) {
+    ticking(clock, internal_call(router.clone(), method, path, None)).await
+}
+
+async fn closed_while_recovering(
+    clock: &Arc<ManualClock>,
+    name: &str,
+    router: &axum::Router,
+    calls: &[(&'static str, &'static str)],
+    open: &[(&str, &str)],
+) {
+    assert!(!calls.is_empty(), "{name} lists its calls");
+    for (method, path) in calls.iter().copied().chain([("GET", "/v1/status")]) {
+        if open.contains(&(method, path)) {
+            continue;
+        }
+        let (status, body) = guarded_call(clock, router, method, path).await;
+        assert_eq!(
+            (
+                status,
+                body["code"].as_str(),
+                body["state"].as_str(),
+                body["outcome"].as_str()
+            ),
+            (
+                503,
+                Some("recovering"),
+                Some("recovering"),
+                Some("not_applied")
+            ),
+            "{name} {method} {path} answers recovering while a rail runs: {body}"
+        );
+    }
+    let (status, body) = guarded_call(clock, router, "GET", "/v1/live").await;
+    assert_eq!(
+        (status, body["state"].as_str()),
+        (200, Some("recovering")),
+        "{name}: live says the process answers: {body}"
+    );
+}
+
+async fn custody_withdrawals(
+    clock: &Arc<ManualClock>,
+    custody: &axum::Router,
+    rail: &str,
+) -> (u16, Value) {
+    guarded_call(
+        clock,
+        custody,
+        "GET",
+        &format!("/internal/v1/withdrawals?rail={rail}"),
+    )
+    .await
+}
+
+async fn named_money_calls_closed(clock: &Arc<ManualClock>, custody: &axum::Router) {
+    for path in [
+        "/internal/v1/withdrawals?rail=BTC/bitcoin",
+        "/internal/v1/authorize",
+        "/internal/v1/credit",
+        "/internal/v1/broadcast",
+        "/internal/v1/sent",
+    ] {
+        let method = if path.contains("withdrawals") {
+            "GET"
+        } else {
+            "POST"
+        };
+        let (status, body) = guarded_call(clock, custody, method, path).await;
+        assert_eq!(
+            (status, body["code"].as_str()),
+            (503, Some("recovering")),
+            "custody {path} is closed: {body}"
+        );
+    }
+}
+
+async fn serving_after_the_pauses(clock: &Arc<ManualClock>, name: &str, router: &axum::Router) {
+    let (status, body) = guarded_call(clock, router, "GET", "/v1/live").await;
+    assert_eq!(
+        (status, body["state"].as_str()),
+        (200, Some("serving")),
+        "{name}: live after the pauses: {body}"
+    );
+}
+
+#[tokio::test]
+async fn a_restored_exchange_closes_every_public_route_feedback_included_until_every_rail_is_paused()
+ {
+    let p = parts().await;
+    let (writer, _) = pilot_writer(&p, pilot_records().len()).await;
+    let rails: Vec<String> = writer.custody_rails().into_iter().map(|r| r.id).collect();
+    let (s, clock) = pilot_server(p, writer).await;
+    let dir = tempfile::tempdir().expect("a directory");
+    fbx_api::recovery::mark(dir.path()).expect("the marker");
+    let guard =
+        fbx_api::recovery::Guard::new(dir.path(), true, rails, true, s.app.service_handle())
+            .expect("a guard");
+    let public = guard.public(s.app.router());
+    for (method, path) in [
+        ("POST", "/v1/feedback"),
+        ("GET", "/v1/status"),
+        ("GET", "/v1/markets"),
+        ("GET", "/v1/balance"),
+        ("GET", "/v1/deposit-address"),
+        ("GET", "/v1/rails"),
+        ("GET", "/v1/deposits"),
+        ("POST", "/v1/withdrawals"),
+        ("GET", "/v1/withdrawals"),
+        ("DELETE", "/v1/withdrawals/1"),
+        ("GET", "/v1/orders/open"),
+        ("POST", "/v1/orders"),
+        ("DELETE", "/v1/orders"),
+        ("PATCH", "/v1/orders/1"),
+        ("DELETE", "/v1/orders/1"),
+        ("GET", "/v1/history"),
+    ] {
+        let (status, body) = guarded_call(&clock, &public, method, path).await;
+        assert_eq!(
+            (status, body["code"].as_str(), body["outcome"].as_str()),
+            (503, Some("recovering"), Some("not_applied")),
+            "public {method} {path} answers recovering while a rail runs: {body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_restored_exchange_closes_every_call_on_every_internal_listener_but_the_pause_until_every_rail_is_paused()
+ {
+    let p = parts().await;
+    let (writer, _) = pilot_writer(&p, pilot_records().len()).await;
+    let rails: Vec<String> = writer.custody_rails().into_iter().map(|r| r.id).collect();
+    let (s, clock) = pilot_server(p, writer).await;
+    let dir = tempfile::tempdir().expect("a directory");
+    fbx_api::recovery::mark(dir.path()).expect("the marker");
+    let guard = fbx_api::recovery::Guard::new(
+        dir.path(),
+        true,
+        rails.clone(),
+        true,
+        s.app.service_handle(),
+    )
+    .expect("a guard");
+    let custody = guard.custody(fbx_api::internal::custody_api(s.app.service_handle()));
+    let operator = guard.operator(fbx_api::internal::operator_api(s.app.service_handle()));
+    let verifier = guard.verifier(fbx_api::internal::verifier_api(s.app.service_handle()));
+    let open = fbx_api::recovery::OPERATOR_OPEN;
+    assert_eq!(
+        open.to_vec(),
+        vec![
+            ("GET", "/operator/v1/identity"),
+            ("POST", "/operator/v1/pilot/rail_paused")
+        ],
+        "only the pin read and the one-key pause stay open"
+    );
+    let listeners = [
+        ("custody", &custody, fbx_api::internal::custody_calls()),
+        ("operator", &operator, fbx_api::internal::operator_calls()),
+        ("verifier", &verifier, fbx_api::internal::verifier_calls()),
+    ];
+    for (name, router, calls) in &listeners {
+        let kept_open: &[(&str, &str)] = if *name == "operator" { &open } else { &[] };
+        closed_while_recovering(&clock, name, router, calls, kept_open).await;
+    }
+    named_money_calls_closed(&clock, &custody).await;
+    let (status, identity) = guarded_call(&clock, &operator, "GET", "/operator/v1/identity").await;
+    assert_eq!(status, 200, "the pin read stays open: {identity}");
+    let pin = fbx_operator::Pin::parse(&identity.to_string()).expect("a pin");
+    let resume = tool_record(
+        &pin,
+        "rail_resumed",
+        &[("rail", &rails[0])],
+        0x6100,
+        &[0, 1],
+    );
+    let (status, answer) = ticking(
+        &clock,
+        post_json(
+            operator.clone(),
+            "/operator/v1/pilot/rail_resumed",
+            resume.body.clone(),
+        ),
+    )
+    .await;
+    assert_eq!(
+        (status, answer["code"].as_str()),
+        (503, Some("recovering")),
+        "a two-key resume is closed while recovering: {answer}"
+    );
+    for (nonce, rail) in (0x6000_u128..).zip(&rails) {
+        let (status, body) = custody_withdrawals(&clock, &custody, rail).await;
+        assert_eq!(
+            (status, body["code"].as_str()),
+            (503, Some("recovering")),
+            "custody withdrawals stay closed before {rail} is paused: {body}"
+        );
+        let request = tool_record(&pin, "rail_paused", &[("rail", rail)], nonce, &[1]);
+        let (status, answer) = ticking(
+            &clock,
+            post_json(
+                operator.clone(),
+                "/operator/v1/pilot/rail_paused",
+                request.body.clone(),
+            ),
+        )
+        .await;
+        assert_eq!(status, 200, "{rail}: one key pauses it: {answer}");
+    }
+    for rail in &rails {
+        let (status, body) = custody_withdrawals(&clock, &custody, rail).await;
+        assert_eq!(
+            status, 200,
+            "custody withdrawals for {rail} after the pauses: {body}"
+        );
+    }
+    for (name, router, _) in &listeners {
+        serving_after_the_pauses(&clock, name, router).await;
+    }
+    assert!(
+        !dir.path().join("recovery-pending").exists(),
+        "the marker goes when the last rail is paused"
+    );
+}
+
+#[tokio::test]
+async fn the_recovery_gate_changes_nothing_without_a_marker_or_without_rails() {
+    let p = parts().await;
+    let (writer, _) = pilot_writer(&p, pilot_records().len()).await;
+    let rails: Vec<String> = writer.custody_rails().into_iter().map(|r| r.id).collect();
+    let (s, clock) = pilot_server(p, writer).await;
+    let dir = tempfile::tempdir().expect("a directory");
+    let unmarked = fbx_api::recovery::guard(
+        s.app.router(),
+        dir.path(),
+        true,
+        rails,
+        true,
+        s.app.service_handle(),
+    )
+    .expect("a router");
+    assert_eq!(
+        guarded_live(&clock, &unmarked).await.0,
+        200,
+        "no marker, unpaused rails"
+    );
+    fbx_api::recovery::mark(dir.path()).expect("the marker");
+    let railless = fbx_api::recovery::guard(
+        s.app.router(),
+        dir.path(),
+        false,
+        Vec::new(),
+        false,
+        s.app.service_handle(),
+    )
+    .expect("a router");
+    assert_eq!(
+        guarded_live(&clock, &railless).await.0,
+        200,
+        "no rails to pause"
+    );
+    assert!(
+        !dir.path().join("recovery-pending").exists(),
+        "a journal without rails drops the marker"
+    );
+    fbx_api::recovery::mark(dir.path()).expect("the marker");
+    let refused = fbx_api::recovery::guard(
+        s.app.router(),
+        dir.path(),
+        true,
+        vec!["BTC/bitcoin".to_owned()],
+        false,
+        s.app.service_handle(),
+    );
+    assert!(
+        refused
+            .err()
+            .is_some_and(|why| why.contains("FBX_OPERATOR_LISTEN")),
+        "no operator listener, no way to open"
+    );
 }
 
 #[tokio::test]
@@ -19019,10 +19553,12 @@ async fn a_walk_page_the_writer_cannot_record_is_retried_and_trading_goes_on() {
 }
 
 #[tokio::test]
-async fn the_archive_walk_runs_at_start_and_again_at_midnight_utc_on_the_service_clock() {
+async fn the_archive_walk_runs_at_start_and_on_the_next_utc_hour() {
+    const DAY: u64 = 86_400_000_000;
+    const HOUR: u64 = 3_600_000_000;
     let p = parts().await;
     let writer = seeded(&p, 5).await;
-    let start = now_micros();
+    let start = UtcMicros::new((now_micros().get() / DAY + 1) * DAY + HOUR);
     let clock = Arc::new(ManualClock::new(start, HEALTHY));
     let s = Box::pin(serve_writer(p, Arc::clone(&clock), config(), writer)).await;
     let (report, mut lines) = walk_lines();
@@ -19037,16 +19573,11 @@ async fn the_archive_walk_runs_at_start_and_again_at_midnight_utc_on_the_service
         first >= 5,
         "the start's walk compares every seeded segment: {first}"
     );
-    let to_midnight = until_midnight(start);
-    clock.advance(
-        to_midnight
-            .checked_sub(Duration::from_millis(1))
-            .expect("a millisecond before midnight"),
-    );
+    clock.advance(Duration::from_micros(HOUR - 1_000));
     let early = tokio::time::timeout(Duration::from_millis(500), lines.recv()).await;
     assert!(
         early.is_err(),
-        "no walk before 00:00 UTC on the service clock: {early:?}"
+        "no walk before 02:00 UTC on the service clock: {early:?}"
     );
     let reader = ArchiveReader::connect(&s.parts.journal_url)
         .await
@@ -19073,7 +19604,7 @@ async fn the_archive_walk_runs_at_start_and_again_at_midnight_utc_on_the_service
     assert_eq!(
         first + second,
         u64::try_from(walked).expect("a count"),
-        "the midnight walk starts where the first ended: {first} then {second}"
+        "the hourly walk starts where the first ended: {first} then {second}"
     );
 }
 
@@ -20414,8 +20945,10 @@ fn operator_records_taken(pin: &fbx_operator::Pin) -> Vec<fbx_operator::Request>
 #[tokio::test]
 async fn every_signed_pilot_record_the_tool_builds_is_taken_on_its_operator_route() {
     let p = parts().await;
-    let (writer, records) = pilot_writer(&p, pilot_records().len()).await;
+    let (mut writer, records) = pilot_writer(&p, pilot_records().len()).await;
+    archive_all(&mut writer).await;
     let (s, clock) = pilot_server(p, writer).await;
+    startup_audit_done(&s, &clock).await;
     let (status, identity) = ticking(&clock, operator_identity(&s)).await;
     assert_eq!(status, 200, "{identity}");
     let pin = fbx_operator::Pin::parse(&identity.to_string()).expect("the identity is a pin");
@@ -20532,6 +21065,72 @@ async fn an_operator_route_refuses_one_key_where_two_are_needed_a_service_cause_
         );
         assert_head(&s, head, "a refused operator record writes nothing").await;
     }
+}
+
+#[tokio::test]
+async fn recovery_holds_scheduled_snapshots_until_the_gate_opens() {
+    let p = parts().await;
+    let (writer, _) = pilot_writer(&p, 28).await;
+    let rails: Vec<String> = writer.custody_rails().into_iter().map(|r| r.id).collect();
+    let hour = u64::try_from(fbx_budget::SNAPSHOT_EVERY.as_micros()).expect("an hour");
+    let boundary = (PILOT_NOW / hour + 1) * hour;
+    let now = UtcMicros::new(boundary - 2_000_000);
+    let (s, clock) = Box::pin(pilot_server_at(p, writer, now)).await;
+    let (_, identity) = ticking(&clock, operator_identity(&s)).await;
+    let pin = fbx_operator::Pin::parse(&identity.to_string()).expect("a pin");
+    let dir = tempfile::tempdir().expect("the data directory");
+    fbx_api::recovery::mark(dir.path()).expect("the marker");
+    let guard = fbx_api::recovery::Guard::new(
+        dir.path(),
+        true,
+        rails.clone(),
+        true,
+        s.app.service_handle(),
+    )
+    .expect("the recovery guard");
+    let public = guard.public(s.app.router());
+    let operator = guard.operator(fbx_api::internal::operator_api(s.app.service_handle()));
+    let admin = connect(&s.parts.journal_admin).await;
+    let snapshots = || async {
+        journal_records(&admin)
+            .await
+            .iter()
+            .filter(|row| matches!(row.body, Body::Snapshot { .. }))
+            .count()
+    };
+    let before = snapshots().await;
+    clock.advance(Duration::from_secs(3));
+    archived_to_the_head(&s, &clock).await;
+    assert_eq!(guarded_get(&clock, &public, "/v1/status").await.0, 503);
+    assert_eq!(
+        snapshots().await,
+        before,
+        "the scheduled snapshot wrote during recovery"
+    );
+    for (nonce, rail) in (0x4400_u128..).zip(&rails) {
+        let request = tool_record(&pin, "rail_paused", &[("rail", rail)], nonce, &[1]);
+        let (status, answer) = ticking(
+            &clock,
+            post_json(
+                operator.clone(),
+                "/operator/v1/pilot/rail_paused",
+                request.body,
+            ),
+        )
+        .await;
+        assert_eq!(status, 200, "{rail}: {answer}");
+    }
+    assert_eq!(guarded_get(&clock, &public, "/v1/status").await.0, 200);
+    tokio::time::timeout(
+        fbx_budget::FEEDBACK_EXPIRY_WAIT,
+        ticking(&clock, async {
+            while snapshots().await == before {
+                tokio::task::yield_now().await;
+            }
+        }),
+    )
+    .await
+    .expect("the due snapshot runs after opening");
 }
 
 #[tokio::test]

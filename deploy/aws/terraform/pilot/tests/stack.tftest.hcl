@@ -302,9 +302,9 @@ run "certification_role_pulls_only_the_pilot_repositories" {
       for statement in jsondecode(aws_iam_role_policy.cert_writer.policy).Statement :
       statement.Effect == "Allow" &&
       toset(flatten([statement.Action])) == toset(["ecr:BatchGetImage", "ecr:GetDownloadUrlForLayer", "ecr:BatchCheckLayerAvailability"]) &&
-      toset(flatten([statement.Resource])) == toset([for s in ["fbx-exchange", "fbx-minio", "fbx-chrony", "fbx-front"] : "arn:aws:ecr:us-east-1:688090942172:repository/${s}"])
+      toset(flatten([statement.Resource])) == toset([for s in ["fbx-exchange", "fbx-minio", "fbx-chrony", "fbx-front", "fbx-postgres"] : "arn:aws:ecr:us-east-1:688090942172:repository/${s}"])
     ])
-    error_message = "the certification role does not pull from the four pilot repositories alone."
+    error_message = "the certification role does not pull from the five pilot repositories alone."
   }
 }
 

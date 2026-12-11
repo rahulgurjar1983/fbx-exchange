@@ -195,7 +195,11 @@ def unit_merges_seven():
     copy = drop.get("ansible.builtin.copy") or {}
     if copy.get("dest") != DROP_IN:
         problems.append(f"the drop-in goes to {copy.get('dest')}, not {DROP_IN}")
-    content = jinja2.Template(copy.get("content", ""), undefined=jinja2.StrictUndefined).render(**(drop.get("vars") or {}))
+    play_vars = yaml.safe_load((base.AWS / "ansible" / "pilot.yml").read_text())[0].get("vars") or {}
+    scope = dict(play_vars)
+    for key, value in (drop.get("vars") or {}).items():
+        scope[key] = jinja2.Template(value, undefined=jinja2.StrictUndefined).render(**scope) if isinstance(value, str) else value
+    content = jinja2.Template(copy.get("content", ""), undefined=jinja2.StrictUndefined).render(**scope)
     lines = unit_lines(content)
     for key, verb in (("ExecStart", "up -d --no-build --remove-orphans"), ("ExecStop", "down")):
         values = lines.get(key, [])

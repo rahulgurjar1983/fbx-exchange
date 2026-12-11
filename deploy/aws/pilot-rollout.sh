@@ -15,8 +15,8 @@ pilot_account=688090942172
 default_account=361248982964
 parent_zone=Z10157617EFPV9KWVD16
 domain=pilot.fbatchex.com
-repos=(fbx-exchange fbx-minio fbx-chrony fbx-front)
-declare -A image_var=([fbx-exchange]=FBX_EXCHANGE_IMAGE [fbx-minio]=FBX_MINIO_IMAGE [fbx-chrony]=FBX_CHRONY_IMAGE [fbx-front]=FBX_FRONT_IMAGE)
+repos=(fbx-exchange fbx-minio fbx-chrony fbx-front fbx-postgres)
+declare -A image_var=([fbx-exchange]=FBX_EXCHANGE_IMAGE [fbx-minio]=FBX_MINIO_IMAGE [fbx-chrony]=FBX_CHRONY_IMAGE [fbx-front]=FBX_FRONT_IMAGE [fbx-postgres]=FBX_POSTGRES_IMAGE)
 snapshot_gap_max=20000
 free_kb_min=3145728
 gap_wait_s=4500
@@ -126,7 +126,7 @@ w1() {
     digest="$(aws ecr describe-images --region us-east-1 --repository-name "$repo" --image-ids "imageTag=$commit" --query 'imageDetails[0].imageDigest' --output text)"
     echo "${image_var[$repo]}=$(tf output -raw registry)/$repo@$digest"
   done | sort > "$rolldir/w1-images.env"
-  pass "four digests for $commit"
+  pass "five digests for $commit"
 }
 w2() {
   local rc=0 test_held mail_held prior name
@@ -221,13 +221,10 @@ w6() {
 }
 w7() {
   bash "$here/pilot-iam-check.sh"
-  pass "every cross write is denied and only the four repositories pull"
+  pass "every cross write is denied and only the five repositories pull"
 }
 host_state() {
-  on_host sudo -n sh -s <<'HOST'
-for p in /opt/fbx/phase /opt/fbx/state; do if [ -e "$p" ]; then echo "$p=true"; else echo "$p=false"; fi; done
-if docker volume inspect fbx_postgres >/dev/null 2>&1; then echo fbx_postgres=true; else echo fbx_postgres=false; fi
-HOST
+  on_host sudo -n sh -s < "$here/pilot-host-state.sh"
 }
 poll_live() {
   local out="$1" last="" code every="${FBX_PILOT_OUTAGE_EVERY:-$outage_poll_s}"
@@ -434,7 +431,7 @@ run() {
     bash "$here/host-key.sh" "$(tf output -raw exchange_public_ip)" "$instance" "$config/pilot-exchange-known_hosts" us-east-1 || { echo "FAIL W8: host-key.sh could not pin the exchange host's key" >&2; exit 1; }
     if ! has W8 host; then
       state="$(host_state)" || { echo "FAIL W8: could not read the host's state before the play" >&2; exit 1; }
-      note W8 host ",\"phase_marker\":$(sed -n 's|^/opt/fbx/phase=||p' <<<"$state"),\"state_dir\":$(sed -n 's|^/opt/fbx/state=||p' <<<"$state"),\"postgres_volume\":$(sed -n 's|^fbx_postgres=||p' <<<"$state")"
+      note W8 host ",\"phase_marker\":$(sed -n 's|^/opt/fbx/phase=||p' <<<"$state"),\"state_dir\":$(sed -n 's|^/opt/fbx/state=||p' <<<"$state"),\"postgres_volume\":$(sed -n 's|^fbx_postgres=||p' <<<"$state"),\"exchange_data_volume\":$(sed -n 's|^fbx_exchange-data=||p' <<<"$state")"
     fi
   fi
   note "$step" begin "$extra"
@@ -451,13 +448,13 @@ run() {
 
 r1() {
   if ! began W8; then pass "W8 never began; nothing to wipe"; return; fi
-  if [ "$(field W8 host state_dir)" != false ] || [ "$(field W8 host postgres_volume)" != false ]; then
+  if [ "$(field W8 host state_dir)" != false ] || [ "$(field W8 host postgres_volume)" != false ] || [ "$(field W8 host exchange_data_volume)" != false ]; then
     echo "R1: host state existed before rollout $id; not wiped; the owner decides" >&2
     exit 1
   fi
   on_host sudo -n /opt/fbx/deploy/pilot-wipe.sh
-  on_host 'sudo -n sh -c "! systemctl is-active --quiet fbx-pilot && ! docker volume inspect fbx_postgres >/dev/null 2>&1 && [ ! -e /opt/fbx/state ]"' \
-    || refuse "the host still runs fbx-pilot or holds fbx_postgres or /opt/fbx/state"
+  on_host 'sudo -n sh -c "! systemctl is-active --quiet fbx-pilot && ! docker volume inspect fbx_postgres >/dev/null 2>&1 && ! docker volume inspect fbx_exchange-data >/dev/null 2>&1 && [ ! -e /opt/fbx/state ]"' \
+    || refuse "the host still runs fbx-pilot or holds fbx_postgres, fbx_exchange-data or /opt/fbx/state"
   pass "the host is wiped"
 }
 r2() {
@@ -816,10 +813,10 @@ u4() {
   roll_args "$@"
   [ -s "$rolldir/w1-images.env" ] || refuse "W1 wrote no image list"
   while read -r repo; do refs+=("${repo#*=}"); done < "$rolldir/w1-images.env"
-  [ "${#refs[@]}" = 4 ] || refuse "W1's image list does not hold four images"
+  [ "${#refs[@]}" = "${#repos[@]}" ] || refuse "W1's image list does not hold one image for each of the ${#repos[@]} repositories"
   out="$(host_script prepull "${refs[@]}")" || { echo "$out" >&2; refuse "the host could not pull every image"; }
-  [ "$(grep -c 'present=1$' <<<"$out")" = 4 ] || refuse "not every image is present on the host after the pull: $out"
-  pass "the four W1 images are on the host"
+  [ "$(grep -c 'present=1$' <<<"$out")" = "${#repos[@]}" ] || refuse "not every image is present on the host after the pull: $out"
+  pass "the ${#repos[@]} W1 images are on the host"
 }
 u5() {
   local out head snap gap end every="${FBX_PILOT_GAP_EVERY:-$gap_every_s}" wait_s="${FBX_PILOT_GAP_WAIT:-$gap_wait_s}"

@@ -3580,6 +3580,7 @@ async fn a_second_install_applies_a_new_writer_password_and_a_missing_migration(
              'owner_wallet_confirmed', 'attempt_authorized', 'attempt_resolved', \
              'rail_paused', 'rail_resumed', 'rail_closing', 'funding_stop'); \
              DROP FUNCTION public.fbx_append_v21(bigint, text[]); \
+             DROP FUNCTION IF EXISTS public.fbx_latch_archive_breach(bigint, bigint, bytea, text); \
              DROP FUNCTION public.fbx_note_walk(bigint, bigint, bytea, bigint, bytea, text); \
              DROP TABLE public.archive_walk; \
              ALTER TABLE public.segment DROP COLUMN defined_at; \
@@ -6649,6 +6650,58 @@ async fn exchange_on_records(
     String,
     Exchange,
 ) {
+    Box::pin(exchange_on_records_without(
+        records,
+        installed_keys,
+        overrides,
+        &[],
+    ))
+    .await
+}
+
+/// As [`exchange_on_fixture`], without the settings `removed` names.
+async fn exchange_on_fixture_without(
+    (fixture, index, lines): (&str, usize, usize),
+    installed_keys: bool,
+    overrides: &[(&str, &str)],
+    removed: &[&str],
+) -> (
+    Option<Vec<(&'static str, Vec<String>)>>,
+    String,
+    String,
+    Exchange,
+) {
+    let doc: serde_json::Value = serde_json::from_str(fixture).expect("the fixture");
+    let records: Vec<Record> = doc["journals"][index]["lines"]
+        .as_array()
+        .expect("lines")
+        .iter()
+        .take(lines)
+        .map(|line| Record::parse_line(line["line"].as_str().expect("a line")).expect("a record"))
+        .collect();
+    Box::pin(exchange_on_records_without(
+        &records,
+        installed_keys,
+        overrides,
+        removed,
+    ))
+    .await
+}
+
+/// As [`exchange_on_records`], without the settings `removed` names. `FBX_DATA_DIR` is the
+/// directory that holds the master key, as the deployed stack names its data volume, unless
+/// `overrides` names another.
+async fn exchange_on_records_without(
+    records: &[Record],
+    installed_keys: bool,
+    overrides: &[(&str, &str)],
+    removed: &[&str],
+) -> (
+    Option<Vec<(&'static str, Vec<String>)>>,
+    String,
+    String,
+    Exchange,
+) {
     let tag: u64 = rand::rng().random();
     let (journal_admin, journal_db) = database(tag, "journal").await;
     let mut admin = connect(&journal_admin).await;
@@ -6676,13 +6729,19 @@ async fn exchange_on_records(
     };
     let bucket = bucket(tag).await;
     let dir = tempfile::tempdir().expect("a directory");
+    let data_dir = dir.path().display().to_string();
+    let mut settings: Vec<(&str, &str)> = Vec::new();
+    if !overrides.iter().any(|(name, _)| *name == "FBX_DATA_DIR") {
+        settings.push(("FBX_DATA_DIR", data_dir.as_str()));
+    }
+    settings.extend_from_slice(overrides);
     let x = exchange_with_keys(
         SYNCED,
         (journal_url, role),
         bucket,
         (journal_db, (keys_url.clone(), keys_db)),
         dir,
-        (overrides, &[]),
+        (&settings, removed),
     )
     .await;
     (before, journal_admin, keys_url, x)
@@ -7196,4 +7255,821 @@ async fn a_key_store_whose_floor_is_above_this_release_is_refused_before_the_lea
         stderr.contains("FBX_KEYS_URL") && stderr.contains("floor") && stderr.contains("V1000"),
         "{stderr}"
     );
+}
+
+#[tokio::test]
+async fn production_refuses_a_launch_beside_other_journals_before_it_connects() {
+    let mut overrides = PILOT.to_vec();
+    overrides.push(("FBX_LAUNCH_BESIDE", "5a0e7c2193b44d188e6f0a2b3c4d5e6f"));
+    let mut x = exchange_with(SYNCED, &overrides).await;
+    let stderr = x.exit().await;
+    assert!(
+        stderr.contains("FBX_LAUNCH_BESIDE is refused in production"),
+        "production with a launch beside: {stderr}"
+    );
+    assert!(
+        !stderr.contains("pilot requires"),
+        "production with a launch beside reached the bucket checks: {stderr}"
+    );
+}
+
+#[tokio::test]
+async fn a_launch_beside_names_only_generations() {
+    for value in [
+        "5a0e7c21",
+        "5a0e7c2193b44d188e6f0a2b3c4d5e6g",
+        "5a0e7c2193b44d188e6f0a2b3c4d5e6f,",
+    ] {
+        let mut x = exchange_with(SYNCED, &[("FBX_LAUNCH_BESIDE", value)]).await;
+        let stderr = x.exit().await;
+        assert!(
+            stderr.contains("FBX_LAUNCH_BESIDE") && stderr.contains("32 hex digits"),
+            "{value:?}: {stderr}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn every_restore_step_marks_the_data_directory_before_it_reads_anything() {
+    for args in [
+        vec!["restore", "check"],
+        vec!["restore", "catch-up"],
+        vec!["restore", "verify"],
+        vec!["restore", "audit"],
+        vec!["restore", "suspend-keys"],
+        vec!["restore", "rewind"],
+        vec!["restore"],
+    ] {
+        let dir = tempfile::tempdir().expect("a directory");
+        let output = Command::new(env!("CARGO_BIN_EXE_fbx-exchange"))
+            .args(&args)
+            .env_clear()
+            .env("FBX_JOURNAL_URL", "postgres://unused@127.0.0.1:1/unused")
+            .env("FBX_BUCKET", "unused")
+            .env("FBX_ENVIRONMENT", "certification")
+            .env("FBX_DATA_DIR", dir.path())
+            .output()
+            .await
+            .expect("the binary runs");
+        assert!(!output.status.success(), "{args:?}: no database answers");
+        let marked = dir.path().join("recovery-pending").exists();
+        assert_eq!(
+            marked,
+            !matches!(args[..], ["restore"] | ["restore", "rewind"]),
+            "{args:?}: the marker is written by a valid restore step and by no malformed one: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_restore_step_without_fbx_data_dir_is_refused_and_marks_nothing() {
+    for args in [
+        vec!["restore", "check"],
+        vec!["restore", "catch-up"],
+        vec!["restore", "verify"],
+        vec!["restore", "audit"],
+        vec!["restore", "suspend-keys"],
+        vec!["restore", "mark"],
+    ] {
+        let dir = tempfile::tempdir().expect("a directory");
+        let master = write(dir.path(), "master.key", &"ab".repeat(32));
+        let output = Command::new(env!("CARGO_BIN_EXE_fbx-exchange"))
+            .args(&args)
+            .env_clear()
+            .env("FBX_JOURNAL_URL", "postgres://unused@127.0.0.1:1/unused")
+            .env("FBX_KEYS_URL", "postgres://unused@127.0.0.1:1/unused")
+            .env("FBX_BUCKET", "unused")
+            .env("FBX_ENVIRONMENT", "certification")
+            .env("FBX_MASTER_KEY_FILE", &master)
+            .output()
+            .await
+            .expect("the binary runs");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {stderr}");
+        assert!(stderr.contains("FBX_DATA_DIR"), "{args:?}: {stderr}");
+        assert!(
+            !dir.path().join("recovery-pending").exists(),
+            "{args:?}: no marker beside the master key"
+        );
+    }
+}
+
+#[tokio::test]
+async fn restore_mark_writes_the_marker_and_needs_no_database() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let output = Command::new(env!("CARGO_BIN_EXE_fbx-exchange"))
+        .args(["restore", "mark"])
+        .env_clear()
+        .env("FBX_DATA_DIR", dir.path())
+        .output()
+        .await
+        .expect("the binary runs");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{stdout} {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(dir.path().join("recovery-pending").exists(), "{stdout}");
+    let said: serde_json::Value = serde_json::from_str(stdout.trim()).expect("one JSON line");
+    assert_eq!(
+        said["marked"],
+        dir.path().join("recovery-pending").display().to_string(),
+        "{stdout}"
+    );
+}
+
+#[tokio::test]
+async fn a_pilot_rules_journal_refuses_to_start_without_fbx_data_dir_and_a_certification_one_falls_back()
+ {
+    let (before, journal_admin, keys_url, mut x) = Box::pin(exchange_on_fixture_without(
+        (MAINNET_LINES, 0, 28),
+        true,
+        &[
+            ("FBX_BACKUP_POSITION", "verifier"),
+            ("FBX_BACKUP_BUCKET", "backup"),
+        ],
+        &["FBX_DATA_DIR"],
+    ))
+    .await;
+    assert!(
+        !x.settings.iter().any(|(name, _)| name == "FBX_DATA_DIR"),
+        "the start names no data directory"
+    );
+    let stderr = x.exit().await;
+    assert!(
+        stderr.contains("FBX_DATA_DIR") && stderr.contains("pilot-rules"),
+        "{stderr}"
+    );
+    left_as_it_was(before, &journal_admin, &keys_url).await;
+    let mut certification = exchange_with(SYNCED, &[]).await;
+    assert!(
+        !certification
+            .settings
+            .iter()
+            .any(|(name, _)| name == "FBX_DATA_DIR"),
+        "the certification start names no data directory"
+    );
+    certification.serving().await;
+}
+
+const VECTOR_OPERATORS: [&str; 2] = [
+    "14fccbaaa7255c078b5b5e2f9a5ec60c07203b626d43ca0f45b981142b9b00d8",
+    "490f5dbe7691ae36109623d12506fbbd4582b1603ac948d012cd15dbac16104d",
+];
+
+fn vector_operator(n: usize) -> ed25519_dalek::SigningKey {
+    let bytes: Vec<u8> = (0..32)
+        .map(|i| u8::from_str_radix(&VECTOR_OPERATORS[n][2 * i..2 * i + 2], 16).expect("hex"))
+        .collect();
+    ed25519_dalek::SigningKey::from_bytes(&bytes.try_into().expect("32 bytes"))
+}
+
+async fn one_key_pause(
+    client: &reqwest::Client,
+    port: u16,
+    pin: &fbx_operator::Pin,
+    rail: &str,
+    nonce: u128,
+) -> u16 {
+    use ed25519_dalek::Signer;
+    let fields = vec![("rail".to_owned(), rail.to_owned())];
+    let mut request =
+        fbx_operator::draft("rail_paused", &fields, pin, nonce).expect("the tool drafts a pause");
+    let message = fbx_operator::message(&request).expect("the signed message");
+    let key = vector_operator(1);
+    fbx_operator::add_signature(
+        &mut request,
+        fbx_journal::OperatorKey::from_bytes(key.verifying_key().to_bytes()),
+        key.sign(&message).to_bytes(),
+    )
+    .expect("a signature the tool takes");
+    client
+        .post(internal_url(port, "/operator/v1/pilot/rail_paused"))
+        .header("content-type", "application/json")
+        .body(request.body.to_string())
+        .send()
+        .await
+        .expect("the operator listener answers")
+        .status()
+        .as_u16()
+}
+
+async fn recovering_or_open(x: &mut Exchange, wanted: (u16, &str)) {
+    for _ in 0..300 {
+        if let Some(addr) = x.announced("FBX_LISTEN")
+            && let Some((status, code)) = markets_answer(addr).await
+            && (status, code.as_str()) == wanted
+        {
+            return;
+        }
+        if let Some(report) = x.died().await {
+            panic!("the binary exited before it answered {wanted:?}: {report}");
+        }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "polls every 100 ms until the markets route answers; 300 polls are the failure bound"
+        )]
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("the markets route never answered {wanted:?}");
+}
+
+const RECOVERY_WITHDRAWALS: &str = "/internal/v1/withdrawals?rail=BTC/bitcoin";
+
+async fn recovery_get(client: &reqwest::Client, port: u16, path: &str) -> (u16, Value) {
+    let answer = client
+        .get(internal_url(port, path))
+        .send()
+        .await
+        .expect("the listener answers");
+    let status = answer.status().as_u16();
+    let body = serde_json::from_str(&answer.text().await.expect("an answer")).expect("JSON");
+    (status, body)
+}
+
+async fn recovery_pin(client: &reqwest::Client, port: u16) -> fbx_operator::Pin {
+    let identity = client
+        .get(internal_url(port, "/operator/v1/identity"))
+        .send()
+        .await
+        .expect("the operator listener answers identity");
+    assert_eq!(identity.status().as_u16(), 200);
+    fbx_operator::Pin::parse(&identity.text().await.expect("an answer"))
+        .expect("the identity is a pin")
+}
+
+async fn assert_authorize_recovers(client: &reqwest::Client, custody: u16) {
+    let authorize = client
+        .post(internal_url(custody, "/internal/v1/authorize"))
+        .header("content-type", "application/json")
+        .body(
+            json!({
+                "holder": "00000000000000000000000000000001",
+                "token": 1,
+                "id": 27,
+                "attempt": 1,
+                "kind": "send",
+                "destination": "bc1qjs22q3axflnc3p46jayf92vp7ejtr4mr0yyxme",
+                "amount": "20000",
+                "inputs_or_nonce": [{"txid": "276af67889ad6bca21a584cf9795bff67f58e383ab06bc2c06b1f58f6f068ad3", "vout": 0}],
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .expect("the custody listener answers authorize");
+    let status = authorize.status().as_u16();
+    let body: serde_json::Value =
+        serde_json::from_str(&authorize.text().await.expect("the authorize answer"))
+            .expect("a JSON answer");
+    assert_eq!(
+        (status, body["code"].as_str(), body["outcome"].as_str()),
+        (503, Some("recovering"), Some("not_applied")),
+        "custody authorize is closed while a rail runs: {body}"
+    );
+}
+
+async fn pause_running_rails(
+    x: &mut Exchange,
+    setup: &VerifierSetup,
+    marker: &Path,
+    rails: &[&str],
+) {
+    recovering_or_open(x, (503, "recovering")).await;
+    let custody = x.listening("FBX_CUSTODY_LISTEN").await.port();
+    assert_authorize_recovers(&setup.custody_client, custody).await;
+    let (status, body) = recovery_get(&setup.custody_client, custody, RECOVERY_WITHDRAWALS).await;
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (503, Some("recovering")),
+        "custody withdrawals are closed while a rail runs: {body}"
+    );
+    let (status, body) = recovery_get(&setup.custody_client, custody, "/v1/live").await;
+    assert_eq!(
+        (status, body["state"].as_str()),
+        (200, Some("recovering")),
+        "the custody listener's live says the process answers: {body}"
+    );
+    let port = x.listening("FBX_OPERATOR_LISTEN").await.port();
+    let pin = recovery_pin(&setup.operator_client, port).await;
+    for (nonce, rail) in (0x5000_u128..).zip(rails.iter().copied()) {
+        recovering_or_open(x, (503, "recovering")).await;
+        assert!(
+            marker.exists(),
+            "{rail}: the marker stays while a rail is not paused"
+        );
+        assert_eq!(
+            one_key_pause(&setup.operator_client, port, &pin, rail, nonce).await,
+            200,
+            "{rail}: one key pauses it"
+        );
+    }
+    recovering_or_open(x, (200, "")).await;
+    assert!(
+        !marker.exists(),
+        "the marker is removed when the exchange opens"
+    );
+    let (status, body) = recovery_get(&setup.custody_client, custody, RECOVERY_WITHDRAWALS).await;
+    assert_eq!(status, 200, "custody is served after the pauses: {body}");
+}
+
+async fn assert_recovery_listeners(
+    x: &mut Exchange,
+    setup: &VerifierSetup,
+    wanted: (u16, &str),
+    why: &str,
+) {
+    let public = x.addr().await;
+    let markets = markets_answer(public).await.expect("markets answers");
+    let custody = x.listening("FBX_CUSTODY_LISTEN").await.port();
+    let (status, body) = recovery_get(&setup.custody_client, custody, RECOVERY_WITHDRAWALS).await;
+    let custody = (status, body["code"].as_str().unwrap_or_default());
+    let operator = x.listening("FBX_OPERATOR_LISTEN").await.port();
+    let head = setup
+        .operator_client
+        .head(internal_url(operator, "/operator/v1/identity"))
+        .send()
+        .await
+        .expect("the operator listener answers HEAD");
+    assert_eq!(
+        (
+            (markets.0, markets.1.as_str()),
+            custody,
+            head.status().as_u16()
+        ),
+        (wanted, wanted, wanted.0),
+        "{why}"
+    );
+    if wanted.0 == 503 {
+        let (status, body) = recovery_get(&setup.operator_client, operator, "/v1/status").await;
+        assert_eq!((status, body["code"].as_str()), (503, Some("recovering")));
+    }
+}
+
+#[tokio::test]
+async fn a_restored_mainnet_journal_requires_fresh_operator_pauses() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let data = dir.path().join("data");
+    std::fs::create_dir(&data).expect("the data directory");
+    fbx_api::recovery::mark(&data).expect("the marker");
+    let setup = verifier_setup(dir.path());
+    let data_dir = data.display().to_string();
+    let mut settings: Vec<(&str, &str)> = setup
+        .settings
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    settings.extend([
+        ("FBX_DATA_DIR", data_dir.as_str()),
+        ("FBX_BACKUP_POSITION", "verifier"),
+        ("FBX_BACKUP_BUCKET", "backup"),
+    ]);
+    let (_, _, _, mut x) =
+        Box::pin(exchange_on_fixture((MAINNET_LINES, 0, 28), true, &settings)).await;
+    let marker = data.join("recovery-pending");
+    let rails = ["BTC/bitcoin", "ETH/ethereum", "USDT/ethereum"];
+    pause_running_rails(&mut x, &setup, &marker, &rails).await;
+    x.killed().await;
+
+    fbx_api::recovery::mark(&data).expect("mark a restore of the already-paused journal");
+    x.start_again(SYNCED).await;
+    let operator = &setup.operator_client;
+    let operator_port = x.listening("FBX_OPERATOR_LISTEN").await.port();
+    let pin = recovery_pin(operator, operator_port).await;
+    let closed = (503, "recovering");
+    assert_recovery_listeners(
+        &mut x,
+        &setup,
+        closed,
+        "the pauses from before recovery cannot open any listener",
+    )
+    .await;
+    assert!(marker.exists());
+    assert_eq!(
+        one_key_pause(operator, operator_port, &pin, rails[0], 0x5100).await,
+        200
+    );
+    x.killed().await;
+
+    x.start_again(SYNCED).await;
+    let operator_port = x.listening("FBX_OPERATOR_LISTEN").await.port();
+    let pin = recovery_pin(operator, operator_port).await;
+    for (nonce, rail) in (0x5200_u128..).zip(&rails[1..]) {
+        assert_eq!(
+            one_key_pause(operator, operator_port, &pin, rail, nonce).await,
+            200,
+            "{rail}: the operator re-pauses it"
+        );
+    }
+    assert_recovery_listeners(
+        &mut x,
+        &setup,
+        closed,
+        "the earlier pause for the first rail cannot open this restart",
+    )
+    .await;
+    std::fs::write(&marker, "corrupt").expect("damage the marker");
+    assert_eq!(
+        one_key_pause(operator, operator_port, &pin, rails[0], 0x5300).await,
+        200
+    );
+    assert_recovery_listeners(
+        &mut x,
+        &setup,
+        closed,
+        "an invalid marker holds even after every rail has a fresh pause",
+    )
+    .await;
+    std::fs::write(&marker, "").expect("restore the empty marker");
+    assert_recovery_listeners(
+        &mut x,
+        &setup,
+        (200, ""),
+        "fresh signed pauses open every listener",
+    )
+    .await;
+    assert!(
+        !marker.exists(),
+        "the marker is removed when the exchange opens"
+    );
+    x.killed().await;
+    x.start_again(SYNCED).await;
+    recovering_or_open(&mut x, (200, "")).await;
+}
+
+#[tokio::test]
+async fn a_restored_journal_without_rails_serves_and_loses_the_marker() {
+    let dir = tempfile::tempdir().expect("a directory");
+    fbx_api::recovery::mark(dir.path()).expect("the marker");
+    let data = dir.path().display().to_string();
+    let mut x = exchange_with(SYNCED, &[("FBX_DATA_DIR", data.as_str())]).await;
+    x.serving().await;
+    assert!(
+        !dir.path().join("recovery-pending").exists(),
+        "a certification journal has no rail to pause: it serves and removes the marker"
+    );
+}
+
+#[tokio::test]
+async fn a_restored_mainnet_journal_without_an_operator_listener_refuses_to_start() {
+    let dir = tempfile::tempdir().expect("a directory");
+    fbx_api::recovery::mark(dir.path()).expect("the marker");
+    let data = dir.path().display().to_string();
+    let setup = verifier_setup(dir.path());
+    let mut settings: Vec<(&str, &str)> = setup
+        .settings
+        .iter()
+        .filter(|(k, _)| !k.starts_with("FBX_OPERATOR_"))
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    settings.extend([
+        ("FBX_DATA_DIR", data.as_str()),
+        ("FBX_BACKUP_POSITION", "verifier"),
+        ("FBX_BACKUP_BUCKET", "backup"),
+    ]);
+    let (_, _, _, mut x) =
+        Box::pin(exchange_on_fixture((MAINNET_LINES, 0, 28), true, &settings)).await;
+    let stderr = x.exit().await;
+    assert!(
+        stderr.contains("FBX_OPERATOR_LISTEN") && stderr.contains("recovery marker"),
+        "{stderr}"
+    );
+}
+
+#[tokio::test]
+async fn restore_refuses_a_malformed_command_before_it_connects() {
+    for args in [
+        vec!["restore"],
+        vec!["restore", "rewind"],
+        vec!["restore", "catch-up", "--generation", "5a0e7c21"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_fbx-exchange"))
+            .args(&args)
+            .env_clear()
+            .env("FBX_JOURNAL_URL", "postgres://unused@127.0.0.1:1/unused")
+            .env("FBX_BUCKET", "unused")
+            .output()
+            .await
+            .expect("the binary runs");
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("restore check") && stderr.contains("restore catch-up"),
+            "{args:?}: {stderr}"
+        );
+        assert!(
+            !stderr.contains("no answer"),
+            "{args:?} connected: {stderr}"
+        );
+    }
+}
+
+const RECOVERING_RAILS: [&str; 3] = ["BTC/bitcoin", "ETH/ethereum", "USDT/ethereum"];
+
+/// The seal interval of a recovery test's runs after the fixture's first: a divisor of
+/// [`fbx_budget::MAX_SEAL_INTERVAL`], so the seals owed when the gate opens are at most one
+/// first-run interval of them whatever the fixture's age, and short enough that a scheduled seal
+/// falls inside the wait after the gate opens.
+const RECOVERY_SEAL_INTERVAL_MS: &str = "10000";
+
+/// A killed exchange on the mainnet fixture whose first run journaled the seals the fixture's age
+/// missed, at the longest interval, and put them in the bucket; later runs seal every
+/// [`RECOVERY_SEAL_INTERVAL_MS`].
+async fn recovery_fixture(data: &Path, setup: &VerifierSetup) -> (String, String, Exchange) {
+    let settings: Vec<_> = setup
+        .settings
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let data = data.display().to_string();
+    let catch_up = fbx_budget::MAX_SEAL_INTERVAL.as_millis().to_string();
+    let settings = [
+        settings.as_slice(),
+        &[
+            ("FBX_DATA_DIR", data.as_str()),
+            ("FBX_BACKUP_POSITION", "verifier"),
+            ("FBX_BACKUP_BUCKET", "backup"),
+            ("FBX_SEAL_INTERVAL_MS", catch_up.as_str()),
+        ],
+    ]
+    .concat();
+    let (_, journal, keys, mut x) =
+        Box::pin(exchange_on_fixture((MAINNET_LINES, 0, 28), true, &settings)).await;
+    x.serving_after_a_killed_writer().await;
+    caught_up_and_acknowledged(&mut x, &connect(&journal).await).await;
+    x.killed().await;
+    for (name, value) in &mut x.settings {
+        if name == "FBX_SEAL_INTERVAL_MS" {
+            RECOVERY_SEAL_INTERVAL_MS.clone_into(value);
+        }
+    }
+    (journal, keys, x)
+}
+
+async fn caught_up_and_acknowledged(x: &mut Exchange, journal: &Client) {
+    let caught_up = format!(
+        "SELECT EXISTS (SELECT 1 FROM journal WHERE kind = 'seal_skipped' \
+         AND (line::jsonb #>> '{{body,scheduled}}')::timestamptz >= now() - make_interval(secs => {}))",
+        2 * fbx_budget::MAX_SEAL_INTERVAL.as_secs()
+    );
+    if !recovery_write_seen(journal, &caught_up, Duration::from_secs(30)).await {
+        let report = x.killed().await;
+        panic!("the first run did not journal the seals the fixture missed: {report}");
+    }
+    let head = u64::try_from(journal_head(journal).await).expect("a sequence number");
+    let addr = x.addr().await;
+    let acknowledged = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let (status, v) = http(
+                addr,
+                "GET /v1/markets HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+            if status == 200
+                && v["watermark"]["seq"]
+                    .as_u64()
+                    .is_some_and(|seq| seq >= head)
+            {
+                return;
+            }
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "polls the watermark until the bucket holds the first run's records"
+            )]
+            tokio::time::sleep(fbx_budget::TICK).await;
+        }
+    })
+    .await;
+    if acknowledged.is_err() {
+        let report = x.killed().await;
+        panic!("the bucket did not acknowledge the first run's head {head}: {report}");
+    }
+}
+
+async fn journal_head(journal: &Client) -> i64 {
+    journal
+        .query_one("SELECT max(seq) FROM journal", &[])
+        .await
+        .expect("the journal head")
+        .get(0)
+}
+
+async fn recovery_write_seen(db: &Client, sql: &str, bound: Duration) -> bool {
+    tokio::time::timeout(bound, async {
+        loop {
+            if db
+                .query_one(sql, &[])
+                .await
+                .expect("read the planted state")
+                .get(0)
+            {
+                return;
+            }
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "polls the actual database until the existing expiry or startup bound"
+            )]
+            tokio::time::sleep(fbx_budget::TICK).await;
+        }
+    })
+    .await
+    .is_ok()
+}
+
+async fn waits_for_recovery_to_open(
+    x: &mut Exchange,
+    setup: &VerifierSetup,
+    data: &Path,
+    db: &Client,
+    sql: &str,
+    task: &str,
+) {
+    recovering_or_open(x, (503, "recovering")).await;
+    assert!(
+        !recovery_write_seen(db, sql, fbx_budget::FEEDBACK_EXPIRY_WAIT).await,
+        "{task} wrote before the recovery gate opened"
+    );
+    let marker = data.join(fbx_api::recovery::MARKER);
+    assert!(marker.exists());
+    pause_running_rails(x, setup, &marker, &RECOVERING_RAILS).await;
+    if !recovery_write_seen(db, sql, Duration::from_secs(30)).await {
+        let report = x.killed().await;
+        panic!("{task} did not write after the recovery gate opened: {report}");
+    }
+}
+
+#[tokio::test]
+async fn recovery_holds_feedback_expiry_until_the_gate_opens() {
+    let dir = tempfile::tempdir().expect("the data directory");
+    let setup = verifier_setup(dir.path());
+    let (_, url, mut x) = Box::pin(recovery_fixture(dir.path(), &setup)).await;
+    let keys = connect(&url).await;
+    keys.batch_execute(AGED_FEEDBACK)
+        .await
+        .expect("plant old feedback");
+    fbx_api::recovery::mark(dir.path()).expect("mark recovery");
+    x.start_again(SYNCED).await;
+    waits_for_recovery_to_open(
+        &mut x,
+        &setup,
+        dir.path(),
+        &keys,
+        "SELECT NOT EXISTS (SELECT 1 FROM feedback WHERE message = 'an old message')",
+        "feedback expiry",
+    )
+    .await;
+    assert_eq!(feedback_messages(&x).await, ["a younger message"]);
+}
+
+#[tokio::test]
+async fn recovery_holds_archive_walk_writes_until_the_gate_opens() {
+    let dir = tempfile::tempdir().expect("the data directory");
+    let setup = verifier_setup(dir.path());
+    let (url, _, mut x) = Box::pin(recovery_fixture(dir.path(), &setup)).await;
+    let journal = connect(&url).await;
+    let through: i64 = journal
+        .query_one("SELECT through FROM archive_walk WHERE id = 1", &[])
+        .await
+        .expect("the walk's mark")
+        .get(0);
+    fbx_api::recovery::mark(dir.path()).expect("mark recovery");
+    x.start_again(SYNCED).await;
+    waits_for_recovery_to_open(
+        &mut x,
+        &setup,
+        dir.path(),
+        &journal,
+        &format!("SELECT through > {through} FROM archive_walk WHERE id = 1"),
+        "archive walk",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn recovery_holds_the_feedback_schema_upgrade_until_the_gate_opens() {
+    let dir = tempfile::tempdir().expect("the data directory");
+    let setup = verifier_setup(dir.path());
+    let (_, url, mut x) = Box::pin(recovery_fixture(dir.path(), &setup)).await;
+    let keys = connect(&url).await;
+    keys.batch_execute(
+        "DROP TABLE feedback, daily_count; DELETE FROM refinery_schema_history WHERE version = 10",
+    )
+    .await
+    .expect("restore the key schema from before feedback retention");
+    fbx_api::recovery::mark(dir.path()).expect("mark recovery");
+    x.start_again(SYNCED).await;
+    waits_for_recovery_to_open(
+        &mut x,
+        &setup,
+        dir.path(),
+        &keys,
+        "SELECT to_regclass('public.feedback') IS NOT NULL",
+        "feedback schema upgrade",
+    )
+    .await;
+}
+
+async fn recovery_holds_key_job(kind: &str) {
+    use fbx_api::keys::{Fence, MasterKey, Scope};
+    let dir = tempfile::tempdir().expect("the data directory");
+    let setup = verifier_setup(dir.path());
+    let (_, url, mut x) = Box::pin(recovery_fixture(dir.path(), &setup)).await;
+    let admin = connect(&url).await;
+    let key_store = async || {
+        let row = admin
+            .query_one("SELECT generation, epoch FROM key_fence", &[])
+            .await
+            .expect("the exchange took the fence");
+        let bytes: Vec<u8> = row.get(0);
+        let generation = u128::from_be_bytes(bytes.try_into().expect("the generation"));
+        Keys::with_fence(
+            connect(&url).await,
+            MasterKey::from_bytes([0xab; 32]),
+            Fence {
+                generation,
+                epoch: row.get(1),
+            },
+        )
+    };
+    let account = fbx_core::AccountId::new(0xa001);
+    let key = key_store()
+        .await
+        .create_production(account, [42; 16], Scope::Trade.into(), &[])
+        .await
+        .expect("plant the production creation");
+    let active = "SELECT EXISTS (SELECT 1 FROM api_key WHERE state = 'active')";
+    let sql = match kind {
+        "creation" => active,
+        "revoke" | "scopes" => {
+            x.start_again(SYNCED).await;
+            assert!(recovery_write_seen(&admin, active, Duration::from_secs(30)).await);
+            x.killed().await;
+            let keys = key_store().await;
+            if kind == "revoke" {
+                assert_eq!(
+                    keys.begin_revoke(key.id, account)
+                        .await
+                        .expect("plant revocation"),
+                    Some(true)
+                );
+            } else {
+                assert!(
+                    keys.begin_scopes(key.id, account, Scope::Read.into(), &[])
+                        .await
+                        .expect("plant scope change")
+                );
+            }
+            "SELECT NOT EXISTS (SELECT 1 FROM api_key WHERE pending_kind IS NOT NULL)"
+        }
+        _ => panic!("unknown key job {kind}"),
+    };
+    fbx_api::recovery::mark(dir.path()).expect("mark recovery");
+    x.start_again(SYNCED).await;
+    waits_for_recovery_to_open(&mut x, &setup, dir.path(), &admin, sql, kind).await;
+}
+
+#[tokio::test]
+async fn recovery_holds_pending_key_creation_until_the_gate_opens() {
+    Box::pin(recovery_holds_key_job("creation")).await;
+}
+
+#[tokio::test]
+async fn recovery_holds_pending_key_revocation_until_the_gate_opens() {
+    Box::pin(recovery_holds_key_job("revoke")).await;
+}
+
+#[tokio::test]
+async fn recovery_holds_pending_key_scope_change_until_the_gate_opens() {
+    Box::pin(recovery_holds_key_job("scopes")).await;
+}
+
+#[tokio::test]
+async fn recovery_holds_scheduled_seals_and_clock_samples_until_the_gate_opens() {
+    let dir = tempfile::tempdir().expect("the data directory");
+    let setup = verifier_setup(dir.path());
+    let (url, _, mut x) = Box::pin(recovery_fixture(dir.path(), &setup)).await;
+    let journal = connect(&url).await;
+    let head = journal_head(&journal).await;
+    fbx_api::recovery::mark(dir.path()).expect("mark recovery");
+    x.start_again(SYNCED).await;
+    waits_for_recovery_to_open(
+        &mut x, &setup, dir.path(), &journal,
+        &format!("SELECT EXISTS (SELECT 1 FROM journal WHERE seq > {head} AND kind IN ('clock_sample', 'seal', 'seal_skipped'))"),
+        "scheduled clock and seal work",
+    ).await;
+    for sql in [
+        format!(
+            "SELECT EXISTS (SELECT 1 FROM journal WHERE seq > {head} AND kind = 'clock_sample')"
+        ),
+        format!(
+            "SELECT EXISTS (SELECT 1 FROM journal WHERE seq > {head} AND kind IN ('seal', 'seal_skipped'))"
+        ),
+    ] {
+        assert!(
+            recovery_write_seen(&journal, &sql, Duration::from_secs(30)).await,
+            "scheduled work did not resume: {sql}"
+        );
+    }
 }

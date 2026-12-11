@@ -297,6 +297,9 @@ jobs:
           python3 -I check/try_host_selftest.py
           check/host_key_selftest.sh
           check/timing_literals_selftest.sh
+          check/production_binary_selftest.sh
+          python3 -I check/recovery/rehearsal_selftest.py
+          check/recovery/restore_database_selftest.sh
           check/sleep_lint_selftest.sh
           check/docker_smoke_selftest.sh
           check/storage_setup_selftest.sh

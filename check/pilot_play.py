@@ -86,9 +86,9 @@ COMMON_STAND_IN = ("The fbx user owns the secrets", "Directories")
 def play_extra(phase):
     return {
         "phase": phase,
-        "images": {f"fbx-{s}": f"registry.example.test/fbx-{s}@{DIGEST}" for s in ("exchange", "minio", "chrony", "front")},
+        "images": {f"fbx-{s}": f"registry.example.test/fbx-{s}@{DIGEST}" for s in ("exchange", "minio", "chrony", "front", "postgres")},
         "primary_bucket": PRIMARY_BUCKET, "backup_bucket": "fbx-pilot-records-backup-688090942172-us-west-2-an",
-        "test_bucket": TEST_BUCKET, "primary_region": "us-east-1", "backup_region": "us-west-2",
+        "test_bucket": TEST_BUCKET, "database_backup_bucket": "fbx-pilot-database-backup-688090942172-us-west-2-an", "primary_region": "us-east-1", "backup_region": "us-west-2",
         "aws_account_id": "688090942172", "pilot_domain": "pilot.example.test", "registry": "registry.example.test",
         "invites_file": INVITES, "smtp_file": SMTP, "terms_file": TERMS_LOCAL,
     }
@@ -477,13 +477,28 @@ def wipe_and_restart(run, image):
     host = Host(run, image, "wipe")
     docker("exec", "-i", host.name, "bash", "-c", "cat > /usr/local/bin/systemctl; chmod 755 /usr/local/bin/systemctl", stdin=SYSTEMCTL_SHIM)
     seed = ("docker volume create --label com.docker.compose.project=fbx --label com.docker.compose.volume=postgres fbx_postgres >/dev/null; "
+            "docker volume create --label com.docker.compose.project=fbx --label com.docker.compose.volume=exchange-data fbx_exchange-data >/dev/null; "
             "install -d -m 0700 /opt/fbx/state/secrets; echo key > /opt/fbx/state/secrets/master_key")
     sh(host.name, seed)
     sh(host.name, "systemctl restart fbx-pilot")
-    if sh(host.name, "docker volume inspect fbx_postgres", check=False).returncode != 0:
-        problems.append("restart removed fbx_postgres")
+    for volume in ("fbx_postgres", "fbx_exchange-data"):
+        if sh(host.name, f"docker volume inspect {volume}", check=False).returncode != 0:
+            problems.append(f"restart removed {volume}")
     if not host.exists("/opt/fbx/state/secrets/master_key"):
         problems.append("restart removed /opt/fbx/state")
+    probe = AWS / "pilot-host-state.sh"
+    expected = {"/opt/fbx/state": "true", "fbx_postgres": "true", "fbx_exchange-data": "true"}
+
+    def host_state():
+        r = docker("exec", "-i", host.name, "sh", "-s", stdin=probe.read_text(), check=False) if probe.is_file() else None
+        if r is None or r.returncode != 0:
+            problems.append(f"{probe.relative_to(ROOT)} did not run on the test host: {'missing' if r is None else (r.stdout + r.stderr)[-300:]}")
+            return {}
+        return dict(line.split("=", 1) for line in r.stdout.split() if "=" in line)
+
+    seen = host_state()
+    if any(seen.get(name) != value for name, value in expected.items()):
+        problems.append(f"before the wipe the rollout's host probe saw {seen}, not {expected}")
     wipe = AWS / "pilot-wipe.sh"
     if not wipe.is_file():
         problems.append(f"{wipe.relative_to(ROOT)} does not exist")
@@ -491,10 +506,14 @@ def wipe_and_restart(run, image):
         r = sh(host.name, "/repo/deploy/aws/pilot-wipe.sh", check=False)
         if r.returncode != 0:
             problems.append(f"pilot-wipe.sh exited {r.returncode}: {(r.stdout + r.stderr)[-400:]}")
-        if sh(host.name, "docker volume inspect fbx_postgres", check=False).returncode == 0:
-            problems.append("after the wipe fbx_postgres is still there")
+        for volume in ("fbx_postgres", "fbx_exchange-data"):
+            if sh(host.name, f"docker volume inspect {volume}", check=False).returncode == 0:
+                problems.append(f"after the wipe {volume} is still there")
         if host.exists("/opt/fbx/state"):
             problems.append("after the wipe /opt/fbx/state is still there")
+        seen = host_state()
+        if any(seen.get(name) != "false" for name in expected):
+            problems.append(f"after the wipe the rollout's host probe saw {seen}, not all false")
         calls = sh(host.name, "cat /var/log/systemctl.calls", check=False).stdout.splitlines()
         if "stop fbx-pilot" not in calls:
             problems.append(f"the wipe did not stop the unit first: {calls}")

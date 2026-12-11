@@ -1,0 +1,8 @@
+[Unit]
+Description=The fbx pilot's database backup (%i)
+Requires=docker.service
+After=docker.service fbx-pilot.service
+
+[Service]
+Type=oneshot
+ExecStart=/opt/fbx/deploy/database-backup.sh %i

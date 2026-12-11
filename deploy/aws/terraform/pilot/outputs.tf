@@ -89,3 +89,7 @@ output "cert_writer_role_arn" {
 output "ses_smtp_user" {
   value = aws_iam_user.ses_smtp.name
 }
+
+output "database_backup_bucket" {
+  value = aws_s3_bucket.database_backup.bucket
+}

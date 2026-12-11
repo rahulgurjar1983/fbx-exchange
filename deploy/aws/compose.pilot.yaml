@@ -30,6 +30,7 @@ services:
       FBX_ACCOUNT_OPEN_MAX:
       FBX_BOOK_OPEN_MAX:
       FBX_MASTER_KEY_FILE: /run/fbx-secrets/master_key
+      FBX_DATA_DIR: /var/lib/fbx
       FBX_CHRONY_HOST: host.docker.internal
       FBX_CHRONY_PORT: "323"
       FBX_BACKUP_BUCKET: ${FBX_BACKUP_BUCKET:?FBX_BACKUP_BUCKET must name the backup bucket}

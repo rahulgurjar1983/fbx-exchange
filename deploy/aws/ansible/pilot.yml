@@ -8,6 +8,7 @@
     invites_file: "{{ lookup('env', 'HOME') }}/.config/fbx/pilot-invites"
     smtp_file: "{{ lookup('env', 'HOME') }}/.config/fbx/pilot-ses-smtp.yml"
     terms_file: "{{ lookup('env', 'HOME') }}/.config/fbx/pilot-launch-terms.json"
+    running: "{{ stack_running | default(true) | bool }}"
   tasks:
     - name: Every input, the host's phase and the terms rule, read before any change
       ansible.builtin.import_tasks: pilot-inputs.yml
@@ -77,6 +78,60 @@
         - { src: "{{ aws }}/pilot-invites-replace.sh", dest: pilot-invites-replace.sh, mode: "0755" }
         - { src: "{{ aws }}/pilot-feedback.sh", dest: pilot-feedback.sh, mode: "0755" }
         - { src: "{{ deploy }}/../check/fbx_request.py", dest: fbx_request.py, mode: "0644" }
+        - { src: "{{ deploy }}/database-backup.sh", dest: database-backup.sh, mode: "0755" }
+        - { src: "{{ aws }}/database-backup-metrics.sh", dest: database-backup-metrics.sh, mode: "0755" }
+
+    - name: The recovery directory
+      ansible.builtin.file:
+        path: /opt/fbx/deploy/recovery
+        state: directory
+        mode: "0755"
+
+    - name: The recovery scripts (docs/pilot-runbook.md, Recovery)
+      ansible.builtin.copy:
+        src: "{{ deploy }}/recovery/{{ item.dest }}"
+        dest: "/opt/fbx/deploy/recovery/{{ item.dest }}"
+        mode: "0755"
+      loop:
+        - { dest: seal-secrets.sh }
+        - { dest: unseal-secrets.sh }
+        - { dest: restore-database.sh }
+        - { dest: prove-accounts.sh }
+
+    - name: The owner's age recipients for the sealed secrets copy
+      ansible.builtin.copy:
+        src: "{{ recipients_file }}"
+        dest: /opt/fbx/recovery-recipients
+        mode: "0644"
+
+    - name: The database backup cipher pass, made on the host once
+      ansible.builtin.shell:
+        cmd: |
+          set -eu
+          f=/opt/fbx/state/secrets/pgbackrest.env
+          if [ -e "$f" ]; then exit 0; fi
+          umask 077
+          printf 'PGBACKREST_REPO1_CIPHER_PASS=%s\n' "$(openssl rand -hex 32)" > "$f.tmp"
+          mv "$f.tmp" "$f"
+          echo made
+      become_user: fbx
+      register: cipher_made
+      changed_when: "'made' in cipher_made.stdout"
+      no_log: true
+
+    - name: The backup and sealing units
+      ansible.builtin.copy:
+        src: "{{ aws }}/{{ item.dest }}"
+        dest: "/etc/systemd/system/{{ item.dest }}"
+        mode: "0644"
+      loop:
+        - { dest: fbx-database-backup@.service }
+        - { dest: fbx-database-backup-full.timer }
+        - { dest: fbx-database-backup-diff.timer }
+        - { dest: fbx-database-backup-check.service }
+        - { dest: fbx-database-backup-check.timer }
+        - { dest: fbx-seal-secrets.service }
+        - { dest: fbx-seal-secrets.timer }
 
     - name: The stack's files
       ansible.builtin.copy:
@@ -91,6 +146,8 @@
         - { src: "{{ aws }}/compose.pilot.yaml", dest: compose.pilot.yaml }
         - { src: "{{ aws }}/compose.pilot-identity.yaml", dest: compose.pilot-identity.yaml }
         - { src: "{{ aws }}/compose.pilot-custody.yaml", dest: compose.pilot-custody.yaml }
+        - { src: "{{ deploy }}/compose.backup.yaml", dest: compose.backup.yaml }
+        - { src: "{{ aws }}/compose.pilot-backup.yaml", dest: compose.pilot-backup.yaml }
         - { src: "{{ aws }}/compose.pilot-terms.yaml", dest: compose.pilot-terms.yaml }
       notify: Restart the stack
 
@@ -114,12 +171,30 @@
       register: stray
       changed_when: "'removed' in stray.stdout"
 
-    - name: The stack runs at boot
+    - name: The stack runs at boot, or stays stopped for a recovery (stack_running=false, runbook R3)
       ansible.builtin.systemd_service:
         name: fbx-pilot
-        enabled: true
-        state: started
+        enabled: "{{ running }}"
+        state: "{{ 'started' if running else 'stopped' }}"
         daemon_reload: true
+
+    - name: The database backup stanza, so the host archives WAL from the stack's first start
+      ansible.builtin.command:
+        argv: ["/opt/fbx/deploy/database-backup.sh", "stanza"]
+      when: running
+      changed_when: false
+
+    - name: The backup and sealing timers run with the stack
+      ansible.builtin.systemd_service:
+        name: "{{ item }}"
+        enabled: "{{ running }}"
+        state: "{{ 'started' if running else 'stopped' }}"
+        daemon_reload: true
+      loop:
+        - fbx-database-backup-full.timer
+        - fbx-database-backup-diff.timer
+        - fbx-database-backup-check.timer
+        - fbx-seal-secrets.timer
 
   handlers:
     - name: Restart chrony
@@ -142,3 +217,4 @@
         name: fbx-pilot
         state: restarted
         daemon_reload: true
+      when: running

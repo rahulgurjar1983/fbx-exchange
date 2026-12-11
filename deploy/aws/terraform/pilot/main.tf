@@ -22,7 +22,7 @@ data "aws_vpc" "backup" {
 locals {
   pilot_account      = "688090942172"
   management_account = "361248982964"
-  services           = ["fbx-exchange", "fbx-minio", "fbx-chrony", "fbx-front"]
+  services           = ["fbx-exchange", "fbx-minio", "fbx-chrony", "fbx-front", "fbx-postgres"]
 
   primary_bucket_arn = "arn:aws:s3:::${var.primary_bucket}"
   backup_bucket_arn  = "arn:aws:s3:::${var.backup_bucket}"
@@ -802,6 +802,9 @@ resource "aws_instance" "exchange" {
     volume_type = "gp3"
     volume_size = 20
     encrypted   = true
+    tags = {
+      "fbx-backup" = "daily"
+    }
   }
 
   tags = {
