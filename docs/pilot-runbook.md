@@ -1449,10 +1449,25 @@ the gate opens, the exchange journals every scheduled time it missed while down.
 catches up, `GET /v1/status` and every order answer 503 `resuming`. Send the test order again
 every 2 seconds while it answers `resuming`, until the R9 deadline. Any other refusal stops
 R9. The catch-up writes one record per missed scheduled time: about 2 records for each
-second of outage at the 500 ms seal interval. Recovery attempt 18 (2026-12-11, server 1)
-caught up about 1,231 records a second, so the wait is about the outage divided by 615.
-A one-hour outage waits about 6 seconds. An outage longer than about 17 days takes longer
-than R9's 2,400-second budget (issue #387).
+second of outage at the 500 ms seal interval. The measured catch-up rate varies: about
+1,231 records a second in recovery attempt 18 (2026-12-11, server 1) and 328 to 860 in
+attempt 19, on faster hardware than the pilot host. Plan on the slow end:
+
+| Outage | Records owed | Wait at 328 records/s | Wait at 1,231 records/s |
+|---|---|---|---|
+| 1 hour | 7,200 | 22 s | 6 s |
+| 1 day | 172,800 | 9 min | 2 min 20 s |
+| 4.6 days | about 790,000 | 40 min | 11 min |
+
+The catch-up shares R9's 2,400-second budget with every other R9 step, so at the slow rate
+an outage longer than about 4 days cannot finish inside R9, and at the fastest measured rate
+the limit is about 17 days (issue #387). No rate has been measured on the pilot host.
+
+To tell slow progress from a hang, read `watermark.seq` in the 503 `resuming` body twice,
+10 seconds apart: it must rise. If it rises, the exchange is catching up; if the R9 deadline
+arrives first, stop, keep the gate result, and record the two readings and their times: the
+exchange stays closed to orders and no money moves. If it does not rise, treat it as a
+failed R9 and stop.
 
 At R11, send every account holder and the status page these words (fill `T_d`):
 
