@@ -63,6 +63,8 @@
       {% if account_open_max is defined %}FBX_ACCOUNT_OPEN_MAX={{ account_open_max }}
       {% endif %}
       FBX_BOOK_OPEN_MAX={{ pilot_book_open_max }}
+      {% if (compressed_snapshots | default(false) | string | lower) == 'true' %}FBX_COMPRESSED_SNAPSHOTS=true
+      {% endif %}
       FBX_EXCHANGE_IMAGE={{ images['fbx-exchange'] }}
       FBX_MINIO_IMAGE={{ images['fbx-minio'] }}
       FBX_CHRONY_IMAGE={{ images['fbx-chrony'] }}

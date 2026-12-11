@@ -4,7 +4,7 @@ import sys
 from pathlib import Path
 
 REQUIRED = {"from", "expected_changed_tasks", "expected_migrations", "expected_new_settings", "expected_changed_files"}
-ALLOWED = REQUIRED | {"new_routes", "first_backup", "sign_up", "book_open_max", "account_open_max"}
+ALLOWED = REQUIRED | {"new_routes", "first_backup", "sign_up", "book_open_max", "account_open_max", "compressed_snapshots"}
 LIMITS = {"book_open_max": 10000, "account_open_max": 200}
 SIGN_UP = ("invited", "open")
 FILES = {"Caddyfile.pilot", "compose.yaml", "compose.identity.yaml", "compose.invites.yaml", "compose.cert.yaml", "compose.pilot.yaml",
@@ -25,7 +25,7 @@ def main():
     if not isinstance(spec, dict):
         fail("is not a JSON object")
     if set(spec) - ALLOWED or REQUIRED - set(spec):
-        fail(f"has keys {sorted(spec)}; it takes exactly {sorted(REQUIRED)} and may add new_routes, first_backup, sign_up, book_open_max and account_open_max")
+        fail(f"has keys {sorted(spec)}; it takes exactly {sorted(REQUIRED)} and may add new_routes, first_backup, sign_up, book_open_max, account_open_max and compressed_snapshots")
     if not isinstance(spec["from"], str) or not re.fullmatch(r"[0-9a-f]{40}", spec["from"]):
         fail("names a from that is not a full 40-hex commit")
     for key in ("expected_changed_tasks", "expected_new_settings", "expected_changed_files"):
@@ -47,8 +47,12 @@ def main():
     for key, most in LIMITS.items():
         if key in spec and not (type(spec[key]) is int and 1 <= spec[key] <= most):
             fail(f"has a {key} of {json.dumps(spec[key])}; it is a whole number from 1 to {most}, and leaving it out keeps the play's own")
+    if "compressed_snapshots" in spec and type(spec["compressed_snapshots"]) is not bool:
+        fail(f"has a compressed_snapshots of {json.dumps(spec['compressed_snapshots'])}; it is true or false, and leaving it out means false")
     if len(sys.argv) == 3:
         v = spec.get(sys.argv[2], "invited" if sys.argv[2] == "sign_up" else "")
+        if sys.argv[2] == "compressed_snapshots":
+            v = "true" if v is True else ""
         print(v if isinstance(v, (str, int)) else json.dumps(v))
 
 

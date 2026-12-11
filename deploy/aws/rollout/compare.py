@@ -12,7 +12,7 @@ FILES = ("Caddyfile.pilot", "compose.yaml", "compose.identity.yaml", "compose.in
          "compose.pilot-identity.yaml", "kratos.yml", "invites")
 LIMITS = (("FBX_BOOK_OPEN_MAX", "book_open_max"), ("FBX_ACCOUNT_OPEN_MAX", "account_open_max"))
 PLAY_INPUTS = Path(__file__).resolve().parent.parent / "ansible" / "pilot-inputs.yml"
-SET_NAMES = ("FBX_HOLDER", "FBX_LEASE_MS", "FBX_LAUNCH_TERMS", "FBX_FEED_URL", "FBX_OPEN_REGISTRATION", "FBX_ACCOUNT_OPEN_MAX", "FBX_BOOK_OPEN_MAX")
+SET_NAMES = ("FBX_HOLDER", "FBX_LEASE_MS", "FBX_LAUNCH_TERMS", "FBX_FEED_URL", "FBX_OPEN_REGISTRATION", "FBX_ACCOUNT_OPEN_MAX", "FBX_BOOK_OPEN_MAX", "FBX_COMPRESSED_SNAPSHOTS")
 
 
 def read(directory, phase, name):
@@ -235,6 +235,10 @@ def judge(directory, spec, budget):
         if got != [str(want), str(want)]:
             host, exch = (got + ["unread", "unread"])[:2]
             j.fail("limits", f"{name} after W8 is {host} in host.env and {exch} in the exchange, want {want} in both")
+    want = "true true" if spec.get("compressed_snapshots") is True else "- -"
+    got = value(set_a, "VALUE FBX_COMPRESSED_SNAPSHOTS")
+    if got != want:
+        j.fail("limits", f"FBX_COMPRESSED_SNAPSHOTS after W8 is {got or 'unread'} (host.env, exchange), want {want}")
     b, a = value(set_b, "DROPINS"), value(set_a, "DROPINS")
     if j.both("settings", "DROPINS", b, a) and b != a:
         j.fail("settings", f"systemd drop-ins {b} -> {a}")

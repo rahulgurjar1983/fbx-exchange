@@ -5,10 +5,10 @@ echo "T $(date -u +%FT%TZ)"
 echo "HOST_ENV_NAMES $(names < /opt/fbx/host.env)"
 echo "PHASE_ENV_NAMES $(names < /opt/fbx/phase-exchange.env)"
 echo "EXCH_ENV_NAMES $(names <<<"$exch_env")"
-for v in FBX_HOLDER FBX_LEASE_MS FBX_LAUNCH_TERMS FBX_FEED_URL FBX_OPEN_REGISTRATION FBX_ACCOUNT_OPEN_MAX FBX_BOOK_OPEN_MAX; do
+for v in FBX_HOLDER FBX_LEASE_MS FBX_LAUNCH_TERMS FBX_FEED_URL FBX_OPEN_REGISTRATION FBX_ACCOUNT_OPEN_MAX FBX_BOOK_OPEN_MAX FBX_COMPRESSED_SNAPSHOTS; do
   echo "SET $v $(printf '%s\n%s\n%s\n' "$(cat /opt/fbx/host.env)" "$(cat /opt/fbx/phase-exchange.env)" "$exch_env" | grep -c "^$v=" || true)"
 done
-for v in FBX_ACCOUNT_OPEN_MAX FBX_BOOK_OPEN_MAX; do
+for v in FBX_ACCOUNT_OPEN_MAX FBX_BOOK_OPEN_MAX FBX_COMPRESSED_SNAPSHOTS; do
   host="$(sed -nE "s/^$v=(.+)$/\1/p" /opt/fbx/host.env | tail -n 1)"
   exch="$(sed -nE "s/^$v=(.+)$/\1/p" <<<"$exch_env" | tail -n 1)"
   echo "VALUE $v ${host:--} ${exch:--}"
