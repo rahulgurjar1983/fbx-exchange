@@ -3,11 +3,26 @@ set -euo pipefail
 here="$(cd "${BASH_SOURCE[0]%/*}" && pwd -P)"
 . "$here/lib.sh"
 staging_args "$@"
+no_more_args "$@"
 fail() {
   echo "FAIL: $*" >&2
   exit 1
 }
 umask 077
+
+now="$(date +%s)"
+if marker_read; then
+  own_marker
+  [ "$now" -lt "$deadline" ] \
+    || refuse "the $chain journal was launched at $(utc "$marker_launched"), older than the $journal_limit_hours h limit (deadline $(utc "$deadline")): run wipe.sh $chain, then up.sh $chain"
+  [ ! -f "$state/stopped" ] || refuse "$(cat "$state/stopped")"
+  [ -d "$state" ] || refuse "the marker $marker is here but the state $state is not: run wipe.sh $chain"
+else
+  made="$(docker ps -aq --filter "label=com.docker.compose.project=$project")$(docker volume ls -q --filter "label=com.docker.compose.project=$project")" \
+    || fail "docker could not list $project's containers and volumes"
+  [ -z "$made" ] && [ ! -e "$state" ] \
+    || refuse "$project already has containers, volumes or the state $state, but no ownership marker: it is not this stack's, so nothing is touched"
+fi
 
 src="${FBX_CUSTODY_SRC:-}"
 [ -n "$src" ] && [ -d "$src/crates/fbx-custody-service" ] && [ -f "$src/Dockerfile" ] \
@@ -21,6 +36,11 @@ if ! docker image inspect "$FBX_CUSTODY_IMAGE" >/dev/null 2>&1; then
     || fail "the custody image did not build from $src at $commit"
 fi
 
+if ! marker_read; then
+  docker volume create --label "fbx.staging.owner=$project" --label "fbx.staging.chain=$chain" --label "fbx.staging.launched=$now" "$marker" >/dev/null \
+    || fail "docker did not make the ownership marker $marker"
+  own_marker
+fi
 mkdir -p "$state"
 chmod 700 "$state"
 if [ -f "$state/chain" ]; then
@@ -105,5 +125,15 @@ fi
 export FBX_STAGING_JOURNAL="$launch" FBX_STAGING_WALLET="fbx-staging-${launch:0:16}"
 compose up -d --wait custody || { compose logs --no-color --tail 40 custody >&2 || true; fail "the custody service did not start"; }
 
+if ! systemctl --user is-active --quiet "$timer.timer"; then
+  systemctl --user reset-failed "$timer.timer" "$timer.service" >/dev/null 2>&1 || true
+  systemd-run --user --quiet --unit "$timer" --on-calendar "$(utc "$deadline")" --timer-property=AccuracySec=1s \
+    --setenv=PATH="$PATH" --setenv=HOME="$HOME" ${FBX_STAGING_ROOT:+--setenv=FBX_STAGING_ROOT="$FBX_STAGING_ROOT"} \
+    "$BASH" "$here/stop.sh" "$chain" \
+    || fail "systemd-run --user could not arm the stop at the deadline; is the user's systemd manager running (loginctl show-user $(id -un) -p Linger)?"
+fi
+systemctl --user is-active --quiet "$timer.timer" || fail "the stop timer $timer.timer is not active"
+
 page="$(compose port exchange 8081 | head -n 1)"
 echo "PASS: $project is up on $chain: journal $launch, page http://$page, custody $FBX_CUSTODY_IMAGE with the wallet $FBX_STAGING_WALLET, chain volume $FBX_STAGING_CHAIN_VOLUME"
+echo "deadline $deadline: the journal was launched at $(utc "$marker_launched"); the stack stops at $(utc "$deadline") ($journal_limit_hours h), then run wipe.sh $chain"

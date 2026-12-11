@@ -1,3 +1,5 @@
+name: fbx-staging-check
+
 services:
   exchange:
     environment:

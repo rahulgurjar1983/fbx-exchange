@@ -94,3 +94,7 @@ volumes:
     external: true
     name: ${FBX_STAGING_CHAIN_VOLUME:?FBX_STAGING_CHAIN_VOLUME must name the chain volume up.sh made}
   bitcoin-rpc:
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "uid=${FBX_UID},gid=${FBX_GID},mode=0700"
