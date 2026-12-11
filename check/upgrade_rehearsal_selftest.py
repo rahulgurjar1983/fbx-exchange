@@ -271,6 +271,22 @@ def snapshot_stages():
     snapshot_plant("the old release's snapshot missing", ["U17"], lambda f: f.update(keys_old=[]))
 
 
+def newest_snapshot_reads_the_record_line():
+    gen = "6f1c3e2a9b8d4f7e0a1b2c3d4e5f6071"
+    line = json.dumps({"account": None, "body": {"covers_gen": gen, "covers_seq": 4100, "digest": "ab" * 32, "format": 3},
+                       "fmt": 1, "gen": gen, "kind": "snapshot", "prev": "00" * 32, "seq": 4101, "time": "2026-12-11T14:00:00.000000Z"},
+                      separators=(",", ":"), sort_keys=True)
+    r = ur.Rehearsal.__new__(ur.Rehearsal)
+    r.psql = lambda db, sql: line
+    try:
+        got = r.newest_snapshot()
+    except (KeyError, ValueError) as e:
+        got = f"{type(e).__name__}: {e}"
+    need(got == (f"{gen}:4100", 4100), f"the newest snapshot is read from the record line's body: {got}")
+    r.psql = lambda db, sql: ""
+    need(r.newest_snapshot() is None, "no snapshot record reads as none")
+
+
 def main():
     before, after, facts = control()
     need(red(before, after, facts) == [], "the control, a clean upgrade, turns no check red")
@@ -311,6 +327,7 @@ def main():
     wiring()
     restart_plant_waits_for_status()
     snapshot_stages()
+    newest_snapshot_reads_the_record_line()
     if fails:
         sys.exit(f"{len(fails)} of {total} cases failed")
     print(f"PASS: upgrade_rehearsal judges a clean upgrade green and turns exactly the named checks red for each planted break, takes only a tracked full commit that is an ancestor of the candidate, and is wired as a scheduled-only CI job ({total} cases)")
