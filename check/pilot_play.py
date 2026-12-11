@@ -1186,7 +1186,7 @@ def main():
             print(f"FAIL {number} {name}: {'; '.join(problems)}")
         else:
             print(f"PASS {number} {name}")
-    if failed or len(results) != 17:
+    if failed or len(results) != 18:
         sys.exit(1)
 
 
