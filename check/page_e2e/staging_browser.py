@@ -143,17 +143,18 @@ def main():
             record("signs_up_verifies_the_email_and_enrols_totp_on_the_page", [])
         except Exception as e:
             record("signs_up_verifies_the_email_and_enrols_totp_on_the_page", [str(e)[:600]])
-            return
+            sys.exit(1)
         record("the_funds_view_shows_a_real_deposit_address", page_shows_an_address(page))
         try:
             record("a_real_deposit_counts_its_confirmations_and_is_credited_after_final", deposit_journey(page))
         except Exception as e:
             record("a_real_deposit_counts_its_confirmations_and_is_credited_after_final", [str(e)[:600]])
-            return
+            sys.exit(1)
         try:
             record("a_withdrawal_at_aal2_is_sent_confirmed_and_completed_with_its_txid", withdrawal_journey(page))
         except Exception as e:
             record("a_withdrawal_at_aal2_is_sent_confirmed_and_completed_with_its_txid", [str(e)[:600]])
+            sys.exit(1)
         browser.close()
 
 

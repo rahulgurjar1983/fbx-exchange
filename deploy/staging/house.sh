@@ -14,6 +14,10 @@ fund_sats="${FBX_STAGING_HOUSE_FUND:-80000}"
 own_marker
 [ -f "$state/launch" ] || fail "$state holds no launch: run up.sh $chain first"
 [ ! -f "$state/stopped" ] || refuse "$(cat "$state/stopped")"
+command -v flock >/dev/null || { echo "flock is required" >&2; exit 1; }
+exec 9>>"$state/house.lock"
+flock -n 9 || refuse "another house.sh holds $state/house.lock: wait for it to finish, then run house.sh again"
+pending_file="$state/house-funding"
 stack_env
 wallet="$FBX_STAGING_WALLET"
 rail="BTC/bitcoin-$chain"
@@ -79,19 +83,54 @@ if [ "$was" != "$house" ]; then
   [ "$(journaled)" = "$house" ] || fail "the journal does not hold the house address $house after the post"
 fi
 
+journal_lines() {
+  compose exec -T postgres psql -U postgres -d journal -tAc "SELECT line FROM journal ORDER BY seq"
+}
 house_balance() {
-  compose exec -T postgres psql -U postgres -d journal -tAc "SELECT line FROM journal ORDER BY seq" \
-    | python3 -I "$here/house_balance.py" "$house" "$rail"
+  journal_lines | python3 -I "$here/house_balance.py" "$house" "$rail"
 }
 balance="$(house_balance)" || fail "the house balance could not be read from the journal"
 
-if [ "$balance" -lt "$need" ]; then
+funder_ready() {
+  local known
   known="$(cli listwalletdir | python3 -I -c 'import json, sys; print("yes" if any(w["name"] == sys.argv[1] for w in json.load(sys.stdin)["wallets"]) else "no")' "$funder")"
   if [ "$known" = no ]; then
     cli -named createwallet "wallet_name=$funder" descriptors=true load_on_startup=true >/dev/null
   elif ! cli listwallets | python3 -I -c 'import json, sys; sys.exit(0 if sys.argv[1] in json.load(sys.stdin) else 1)' "$funder"; then
     cli loadwallet "$funder" >/dev/null
   fi
+}
+
+waiting=""
+if [ -f "$pending_file" ]; then
+  waiting="$(cat "$pending_file")"
+  [[ "$waiting" =~ ^[0-9a-f]{64}$ ]] || fail "$pending_file holds '$waiting', not a txid; look at the funder's sends before removing it"
+  credited="$(journal_lines | python3 -I -c 'import json, sys
+txid = sys.argv[1]
+for raw in sys.stdin:
+    raw = raw.strip()
+    if raw:
+        line = json.loads(raw)
+        if line.get("kind") == "house_funded" and ((line.get("body") or {}).get("identity") or {}).get("txid") == txid:
+            print("yes")
+            sys.exit(0)
+print("no")' "$waiting")" || fail "the journal could not be read for the pending house funding $waiting"
+  if [ "$credited" = yes ]; then
+    rm -f "$pending_file"
+    waiting=""
+  else
+    funder_ready
+    confirmations="$(cli -rpcwallet="$funder" gettransaction "$waiting" | python3 -I -c 'import json, sys; print(int(json.load(sys.stdin)["confirmations"]))')" \
+      || fail "the funder $funder does not know the pending house funding $waiting; look at it before any new send"
+    [ "$confirmations" -ge 0 ] \
+      || fail "the pending house funding $waiting has $confirmations confirmations: another transaction replaced it; look at it before removing $pending_file"
+  fi
+fi
+
+if [ "$balance" -lt "$need" ]; then
+  [ -z "$waiting" ] \
+    || refuse "the house funding $waiting from $funder has $confirmations confirmations and is not credited yet (house $balance sats): run house.sh again after 6 confirmations"
+  funder_ready
   funder_sats() {
     cli -rpcwallet="$funder" getbalances | python3 -I -c 'import json, sys; from decimal import Decimal; print(int(Decimal(str(json.load(sys.stdin)["mine"]["trusted"])) * 100000000))'
   }
@@ -104,20 +143,10 @@ if [ "$balance" -lt "$need" ]; then
   fi
   amount="$(python3 -I -c 'import sys; from decimal import Decimal; print(Decimal(int(sys.argv[1])) / 100000000)' "$fund_sats")"
   txid="$(cli -rpcwallet="$funder" -named sendtoaddress "address=$house" "amount=$amount" fee_rate=2)"
-  echo "sent $fund_sats sats from $funder to the house $house: $txid"
-  if [ "$chain" = regtest ]; then
-    cli generatetoaddress 6 "$(cli -rpcwallet="$funder" getnewaddress funder bech32)" >/dev/null
-    target=$((balance + fund_sats))
-    for _ in $(seq 1 120); do
-      balance="$(house_balance)" || fail "the house balance could not be read from the journal"
-      [ "$balance" -lt "$target" ] || break
-      sleep 1
-    done
-    [ "$balance" -ge "$target" ] || fail "the custody service did not credit the house's $fund_sats sats within 120 tries (house $balance sats)"
-  else
-    refuse "the funding $txid is not final yet: run house.sh again after 6 confirmations"
-  fi
+  [[ "$txid" =~ ^[0-9a-f]{64}$ ]] || fail "the funder's send answered '$txid', not a txid"
+  printf '%s\n' "$txid" > "$pending_file.part"
+  mv "$pending_file.part" "$pending_file"
+  refuse "the house holds $balance sats, less than two withdrawal fees ($need sats): sent $fund_sats sats from $funder to the house $house in $txid; run house.sh again after 6 confirmations"
 fi
-[ "$balance" -ge "$need" ] \
-  || refuse "the house holds $balance sats, less than two withdrawal fees ($need sats at the fee cap of $fee_cap): the journey stops here"
+[ -z "$waiting" ] || echo "the house funding $waiting from $funder has $confirmations confirmations and is not credited yet"
 echo "PASS: house $house on $rail holds $balance sats, at least two withdrawal fees ($need sats)"
