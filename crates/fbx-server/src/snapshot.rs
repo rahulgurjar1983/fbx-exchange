@@ -34,6 +34,108 @@ pub(crate) fn encode_4(head: Checkpoint, book: &Book) -> Result<Vec<u8>, WriterE
     encoding4::encode_state(&state).map_err(WriterError::unexpected)
 }
 
+/// The zstd level a compressed snapshot is written at (plan 1zz S1b): 16.7 times smaller than
+/// the pilot's object of 2026-12-11 in 0.31 s on a t3.small (RIG-RUN C, libzstd 1.5.7).
+const LEVEL: i32 = 3;
+
+/// The object a compressed snapshot stores: `bytes` as one zstd frame at [`LEVEL`]. The same
+/// bytes always give the same object, so a retried put finds its own bytes.
+pub(crate) fn compress(bytes: &[u8]) -> Result<Vec<u8>, WriterError> {
+    zstd::bulk::compress(bytes, LEVEL)
+        .map_err(|e| WriterError::unexpected(format!("the snapshot did not compress: {e}")))
+}
+
+/// What one snapshot of a grown state took, step by step (plan 1zz S1b).
+#[derive(Debug, Clone, Copy)]
+pub struct SnapshotTimings {
+    /// The encoding-4 bytes' length.
+    pub encoded_bytes: usize,
+    /// The compressed object's length.
+    pub compressed_bytes: usize,
+    /// Encoding and checking the state and taking its digest, as the writer's snapshot does.
+    pub encode: std::time::Duration,
+    /// Compressing the bytes, as the writer's snapshot does next.
+    pub compress: std::time::Duration,
+    /// Decompressing the object under the ceiling, as a start does.
+    pub decompress: std::time::Duration,
+    /// Decoding the bytes and restoring a book from them, as a start does next.
+    pub decode: std::time::Duration,
+}
+
+/// Times one hourly snapshot of a grown state, for `examples/snapshot_speed.rs` (plan 1zz S1b).
+///
+/// The state is the encoding-4 one `state` holds, with `batches` more batch entries after its
+/// own, two sequence numbers apart, and `finished` filled orders naming the newest of them.
+///
+/// # Errors
+///
+/// Fails if `state` is not encoding-4 bytes, if the grown state does not encode, or if the
+/// object does not decompress under the ceiling to the bytes encoded.
+pub fn snapshot_timings(
+    state: &[u8],
+    batches: u64,
+    finished: u64,
+) -> Result<SnapshotTimings, String> {
+    let value = encoding4::decode(state)?;
+    let (head, mut book) = encoding4::parts(&value)?;
+    let generation = head.position.generation();
+    let first = book
+        .batches
+        .keys()
+        .next_back()
+        .copied()
+        .unwrap_or_default()
+        .saturating_add(2);
+    let mut newest = first;
+    for n in 0..batches {
+        newest = n.saturating_mul(2).saturating_add(first);
+        book.batches
+            .insert(newest, Position::new(generation, newest));
+    }
+    let mut st = book.engine.state();
+    let account = *st
+        .accounts
+        .keys()
+        .next()
+        .ok_or_else(|| "the state holds no account".to_owned())?;
+    let after = st.gone.keys().next_back().map_or(0, |id| id.get());
+    for i in 0..finished {
+        st.gone.insert(
+            fbx_core::OrderId::new(after.saturating_add(u128::from(i)).saturating_add(1)),
+            (
+                account,
+                fbx_core::engine::Gone::Filled,
+                Some(fbx_core::BatchId::new(newest)),
+            ),
+        );
+    }
+    book.engine = fbx_core::engine::Engine::from_state(book.engine.config(), st);
+    let clock = std::time::Instant::now();
+    let bytes = encode_4(head, &book).map_err(|e| e.to_string())?;
+    let named = digest(&bytes);
+    let encode = clock.elapsed();
+    let clock = std::time::Instant::now();
+    let packed = compress(&bytes).map_err(|e| e.to_string())?;
+    let compress = clock.elapsed();
+    let clock = std::time::Instant::now();
+    let back = decompress(&packed)?;
+    let decompress = clock.elapsed();
+    if digest(&back) != named {
+        return Err("the object decompressed to other bytes".to_owned());
+    }
+    let clock = std::time::Instant::now();
+    encoding4::parts(&encoding4::decode(&back)?)?;
+    let decode = clock.elapsed();
+    Ok(SnapshotTimings {
+        encoded_bytes: bytes.len(),
+        compressed_bytes: packed.len(),
+        encode,
+        compress,
+        decompress,
+        decode,
+    })
+}
+
 /// The SHA-256 a snapshot record names its bytes by.
 pub(crate) fn digest(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
