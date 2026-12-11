@@ -1,0 +1,56 @@
+# Staging: try a deposit and a withdrawal yourself
+
+This is a private copy of the exchange on our server 1 (192.168.68.131). It uses Bitcoin testnet4
+coins, which are worth nothing. Your accounts and coins there are thrown away after each session.
+
+## Before you start
+
+- Ask for a session ("start staging"). You get back the time it stops: at most 24 hours later.
+- You need your desktop (gurjar) on the home network and a testnet4 wallet, or ask us to send
+  the test coins for you.
+
+## 1. Open the tunnel
+
+On your desktop, open a terminal and run this one command. Leave the window open while you use
+the page; close it when you are done.
+
+```
+ssh -i ~/.ssh/fbx-dl380 -N -L 8080:127.0.0.1:8080 -L 8025:127.0.0.1:8025 rahul@192.168.68.131
+```
+
+It prints nothing. That is normal.
+
+## 2. Make an account
+
+1. Open **http://127.0.0.1:8080** in your browser. Type it exactly; `localhost` does not work.
+2. Choose **Create an account**. Any email address will do: no real email is sent.
+3. Your code arrives in the test mailbox at **http://127.0.0.1:8025**. Open the newest mail and type
+   the code on the page. The mailbox shows the mail of every test account.
+4. Sign in. Scan the QR code with your authenticator app and type the code it shows.
+
+## 3. Deposit
+
+1. Open **Funds**. You see your deposit address and its QR code.
+2. Send at least 0.0001 test BTC to that address from your testnet4 wallet.
+3. Your deposit shows as **Pending** with a count of confirmations. It is credited after 6.
+   A confirmation comes about every 10 minutes, so this takes about an hour. Some take longer.
+4. When it says **Credited**, your BTC balance goes up.
+
+## 4. Withdraw
+
+1. Under **Withdraw**, paste an address from your testnet4 wallet and an amount of at least 0.0001
+   BTC. Choose **Review**.
+2. Tick the box, type the last 4 characters of the address, and choose **Send withdrawal**.
+3. You see **Withdrawal requested**, then the transaction id, then the confirmations, then
+   **Completed**. This also takes about an hour.
+
+## The 24 hour limit
+
+The copy stops by itself at the time you were given. After that the page does not open and it
+cannot be started again; only a wipe and a new session help. Nothing is lost at the stop: coins
+still in it stay there until the wipe.
+
+## When you are done
+
+Close the tunnel window and ask for a wipe ("wipe staging"). The wipe sends every coin left in the
+copy back to our test wallet and deletes the accounts. A new session starts fresh.
