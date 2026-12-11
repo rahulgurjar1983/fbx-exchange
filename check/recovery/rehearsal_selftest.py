@@ -358,8 +358,78 @@ def rails_transaction_plants():
     return failed
 
 
+def answers(*replies):
+    sent = []
+
+    def send():
+        sent.append(len(sent))
+        return replies[min(len(sent), len(replies)) - 1]
+    return send, sent
+
+
+RESUMING = (503, {"code": "resuming", "outcome": "not_applied", "message": "journaling the scheduled times missed while down"})
+
+
+def resuming_cases():
+    gen = "ab" * 16
+    accepted = (200, {"reply": "accepted", "order": 101, "watermark": {"gen": gen, "seq": 102}})
+    serving = (200, {"state": "serving", "generation": gen})
+    failed = 0
+
+    def case(label, work, passes):
+        nonlocal failed
+        try:
+            outcome = work()
+        except (AssertionError, AttributeError, TypeError, rails.Refused) as error:
+            outcome = error
+        ok = not isinstance(outcome, Exception) if passes else isinstance(outcome, rails.Refused)
+        if not ok:
+            failed += 1
+        print(f"{'PASS' if ok else 'FAIL'} rails resuming: {label} ({outcome})")
+        return outcome
+
+    def first_order(replies, seconds):
+        send, sent = answers(*replies)
+        seq, status, answer, waited = rails.recovered_order(r, send, gen, 100, seconds)
+        if len(sent) != len(replies) or seq != 101 or waited <= 0:
+            raise AssertionError(f"sent {len(sent)} orders, seq {seq}, waited {waited}")
+        return {"sent": len(sent), "waited": waited}
+
+    def first_order_refused(replies, seconds):
+        send, sent = answers(*replies)
+        try:
+            rails.recovered_order(r, send, gen, 100, seconds)
+        finally:
+            if len(sent) != 1:
+                raise AssertionError(f"a refusal other than resuming was retried: {len(sent)} orders")
+
+    def primary(replies, seconds):
+        probe, sent = answers(*replies)
+        waited = rails.primary_caught_up(r, probe, seconds)
+        if len(sent) != len(replies) or waited <= 0:
+            raise AssertionError(f"probed {len(sent)} times, waited {waited}")
+        return {"probes": len(sent), "waited": waited}
+
+    case("the first order after one resuming answer is sent again and accepted, with the wait counted",
+         lambda: first_order([RESUMING, accepted], r.RESUMING_SECONDS), True)
+    case("a first order that stays resuming past the bound fails",
+         lambda: first_order_refused([RESUMING], 0), False)
+    case("a first order refused for another reason fails at once",
+         lambda: first_order_refused([(409, {"reply": "rejected", "code": "refused"})], r.RESUMING_SECONDS), False)
+    case("a first order answered recovering fails at once",
+         lambda: first_order_refused([(503, {"code": "recovering", "outcome": "not_applied"})], r.RESUMING_SECONDS), False)
+    case("the primary's status after one resuming answer is probed again and its catch-up wait counted",
+         lambda: primary([RESUMING, serving], r.LONG_WAIT_SECONDS), True)
+    case("a primary that stays resuming past the bound fails",
+         lambda: primary([RESUMING], 0), False)
+    case("a primary status other than serving fails",
+         lambda: primary([(503, {"code": "recovering", "outcome": "not_applied"})], r.LONG_WAIT_SECONDS), False)
+    return failed
+
+
 failures += rails_transaction_plants()
-new_steps = ["rails.feedback_retained", "rails.feedback_expired", "rails.two_key_resume_accepted",
+failures += resuming_cases()
+new_steps =["rails.feedback_retained", "rails.feedback_expired", "rails.two_key_resume_accepted",
              "rails.first_order_accepted", "rails.first_custody_accepted", "rails.recovery_times"]
 if [name for name in order if name in new_steps] != new_steps:
     print("FAIL rails: retention, expiry, resume, accepted transactions and measurement are out of order")
