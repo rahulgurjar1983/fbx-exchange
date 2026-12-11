@@ -1,7 +1,7 @@
 import sys
 
 REQUIRED = {
-    "facts": ["FACT exchange_restarts", "FACT exchange_started", "FACT watch_done", "FACT listeners", "FACT listen_settings", "FACT open_registration",
+    "facts": ["FACT exchange_restarts", "FACT exchange_started", "FACT watch_done", "FACT listeners", "FACT listen_settings", "FACT open_registration", "FACT compressed_snapshots",
               "FACT lease", "FACT identity_migrations", "FACT exchange_listening", "FACT migrations_applied", "FACT sqlstate_25p04",
               "FACT image FBX_EXCHANGE_IMAGE=", "FACT image FBX_MINIO_IMAGE=", "FACT image FBX_CHRONY_IMAGE=", "FACT image FBX_FRONT_IMAGE=",
               "FACT running fbx-exchange-1", "FACT running fbx-front-1", "FACT running fbx-net-1"],

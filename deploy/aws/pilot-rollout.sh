@@ -746,10 +746,19 @@ u1() {
   [ -z "$(git -C "$root" status --porcelain)" ] || refuse "the checkout has changes; the rollout runs a clean checkout"
   [ "$(git -C "$root" rev-parse HEAD)" = "$commit" ] || refuse "HEAD is not $commit; check it out first"
   git -C "$root" fetch -q origin || refuse "git fetch origin failed"
-  [ -z "$(git -C "$root" rev-list "$commit..origin/main")" ] || refuse "main has moved past $commit; re-read the diff and rehearse what main now holds"
+  if [ "$commit" = "$from" ]; then
+    [ "$(git -C "$root" show origin/main:deploy/aws/pilot-release)" = "$from" ] || refuse "a settings-only rollout keeps the running release $from, so deploy/aws/pilot-release on origin/main must name it first"
+  else
+    [ -z "$(git -C "$root" rev-list "$commit..origin/main")" ] || refuse "main has moved past $commit; re-read the diff and rehearse what main now holds"
+    [ "$(git -C "$root" show "$commit:deploy/aws/pilot-release")" = "$from" ] || refuse "deploy/aws/pilot-release at $commit does not name the input's from, $from"
+  fi
   evidence "$commit" >/dev/null
-  [ "$(git -C "$root" show "$commit:deploy/aws/pilot-release")" = "$from" ] || refuse "deploy/aws/pilot-release at $commit does not name the input's from, $from"
   facts="$(host_script facts "$id")"
+  line="$(fact_of "$facts" compressed_snapshots)"
+  case "$line" in true | unset) ;; *) refuse "the host does not say whether its exchange writes compressed snapshots (compressed_snapshots: ${line:-missing})" ;; esac
+  if [ "$(python3 -I "$here/rollout/input.py" "$input" compressed_snapshots)" = true ] && [ "$line" != true ] && [ "$commit" != "$from" ]; then
+    refuse "the input turns compressed snapshots on while it changes the release from $from to $commit; turn them on in a settings-only rollout of the running release, whose exchange already reads .z objects (plan 1zz 5.1)"
+  fi
   if [ "$(sign_up_of "$input")" = open ]; then
     line="$(fact_of "$facts" listen_settings)"
     [ "$line" = none ] || refuse "the input opens sign-up, but the host runs custody listeners (listen_settings: ${line:-missing}); pilot-play.sh refuses open sign-up with custody keys and there is no decision to allow it"
