@@ -311,6 +311,23 @@ def snapshot_hour_alignment():
     need("waits" in order[0][1] and str(every - lead - 100) in order[0][1], f"the printed line names the wait in seconds: {order[0][1]!r}")
 
 
+def restage_recreates_the_front_with_the_exchange():
+    calls = []
+    r = ur.Rehearsal.__new__(ur.Rehearsal)
+    r.env, r.stack = {}, SimpleNamespace(env=None)
+    r.compose = lambda *args, timeout=600: calls.append(args) or subprocess.CompletedProcess(args, 0, "", "")
+    r.tag = lambda name, ref: None
+    r.users_state = lambda: {"bob": 1}
+    r.markets = lambda: (200, {})
+    r.serving = lambda: 200
+    r.started_at = lambda: __import__('time').time()
+    r.start_said = lambda: "start: x"
+    r.restage({"fbx-exchange": "x"}, True, "S1b")
+    ups = [c for c in calls if c[:1] == ("up",)]
+    need(len(ups) == 1 and "--force-recreate" in ups[0] and {"exchange", "front"} <= set(ups[0]),
+         f"a restage recreates the front with the exchange, since the front lives in the exchange's network namespace: {calls}")
+
+
 def scheduled_snapshots_run():
     wf_path = ROOT / ".github" / "workflows" / "upgrade-snapshots.yml"
     need(wf_path.is_file(), "the snapshot stages run in their own scheduled workflow, upgrade-snapshots.yml")
@@ -368,6 +385,7 @@ def main():
     snapshot_stages()
     newest_snapshot_reads_the_record_line()
     snapshot_hour_alignment()
+    restage_recreates_the_front_with_the_exchange()
     scheduled_snapshots_run()
     if fails:
         sys.exit(f"{len(fails)} of {total} cases failed")
