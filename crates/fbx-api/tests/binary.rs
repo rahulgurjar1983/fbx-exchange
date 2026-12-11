@@ -7768,6 +7768,15 @@ async fn restore_refuses_a_malformed_command_before_it_connects() {
 
 const RECOVERING_RAILS: [&str; 3] = ["BTC/bitcoin", "ETH/ethereum", "USDT/ethereum"];
 
+/// The seal interval of a recovery test's runs after the fixture's first: a divisor of
+/// [`fbx_budget::MAX_SEAL_INTERVAL`], so the seals owed when the gate opens are at most one
+/// first-run interval of them whatever the fixture's age, and short enough that a scheduled seal
+/// falls inside the wait after the gate opens.
+const RECOVERY_SEAL_INTERVAL_MS: &str = "10000";
+
+/// A killed exchange on the mainnet fixture whose first run journaled the seals the fixture's age
+/// missed, at the longest interval, and put them in the bucket; later runs seal every
+/// [`RECOVERY_SEAL_INTERVAL_MS`].
 async fn recovery_fixture(data: &Path, setup: &VerifierSetup) -> (String, String, Exchange) {
     let settings: Vec<_> = setup
         .settings
@@ -7775,19 +7784,76 @@ async fn recovery_fixture(data: &Path, setup: &VerifierSetup) -> (String, String
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
     let data = data.display().to_string();
+    let catch_up = fbx_budget::MAX_SEAL_INTERVAL.as_millis().to_string();
     let settings = [
         settings.as_slice(),
         &[
             ("FBX_DATA_DIR", data.as_str()),
             ("FBX_BACKUP_POSITION", "verifier"),
             ("FBX_BACKUP_BUCKET", "backup"),
-            ("FBX_SEAL_INTERVAL_MS", "60000"),
+            ("FBX_SEAL_INTERVAL_MS", catch_up.as_str()),
         ],
     ]
     .concat();
-    let (_, journal, keys, exchange) =
+    let (_, journal, keys, mut x) =
         Box::pin(exchange_on_fixture((MAINNET_LINES, 0, 28), true, &settings)).await;
-    (journal, keys, exchange)
+    x.serving_after_a_killed_writer().await;
+    caught_up_and_acknowledged(&mut x, &connect(&journal).await).await;
+    x.killed().await;
+    for (name, value) in &mut x.settings {
+        if name == "FBX_SEAL_INTERVAL_MS" {
+            RECOVERY_SEAL_INTERVAL_MS.clone_into(value);
+        }
+    }
+    (journal, keys, x)
+}
+
+async fn caught_up_and_acknowledged(x: &mut Exchange, journal: &Client) {
+    let caught_up = format!(
+        "SELECT EXISTS (SELECT 1 FROM journal WHERE kind = 'seal_skipped' \
+         AND (line::jsonb #>> '{{body,scheduled}}')::timestamptz >= now() - make_interval(secs => {}))",
+        2 * fbx_budget::MAX_SEAL_INTERVAL.as_secs()
+    );
+    if !recovery_write_seen(journal, &caught_up, Duration::from_secs(30)).await {
+        let report = x.killed().await;
+        panic!("the first run did not journal the seals the fixture missed: {report}");
+    }
+    let head = u64::try_from(journal_head(journal).await).expect("a sequence number");
+    let addr = x.addr().await;
+    let acknowledged = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let (status, v) = http(
+                addr,
+                "GET /v1/markets HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+            if status == 200
+                && v["watermark"]["seq"]
+                    .as_u64()
+                    .is_some_and(|seq| seq >= head)
+            {
+                return;
+            }
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "polls the watermark until the bucket holds the first run's records"
+            )]
+            tokio::time::sleep(fbx_budget::TICK).await;
+        }
+    })
+    .await;
+    if acknowledged.is_err() {
+        let report = x.killed().await;
+        panic!("the bucket did not acknowledge the first run's head {head}: {report}");
+    }
+}
+
+async fn journal_head(journal: &Client) -> i64 {
+    journal
+        .query_one("SELECT max(seq) FROM journal", &[])
+        .await
+        .expect("the journal head")
+        .get(0)
 }
 
 async fn recovery_write_seen(db: &Client, sql: &str, bound: Duration) -> bool {
@@ -7839,8 +7905,6 @@ async fn recovery_holds_feedback_expiry_until_the_gate_opens() {
     let dir = tempfile::tempdir().expect("the data directory");
     let setup = verifier_setup(dir.path());
     let (_, url, mut x) = Box::pin(recovery_fixture(dir.path(), &setup)).await;
-    x.serving_after_a_killed_writer().await;
-    x.killed().await;
     let keys = connect(&url).await;
     keys.batch_execute(AGED_FEEDBACK)
         .await
@@ -7863,14 +7927,21 @@ async fn recovery_holds_feedback_expiry_until_the_gate_opens() {
 async fn recovery_holds_archive_walk_writes_until_the_gate_opens() {
     let dir = tempfile::tempdir().expect("the data directory");
     let setup = verifier_setup(dir.path());
-    fbx_api::recovery::mark(dir.path()).expect("mark recovery");
     let (url, _, mut x) = Box::pin(recovery_fixture(dir.path(), &setup)).await;
+    let journal = connect(&url).await;
+    let through: i64 = journal
+        .query_one("SELECT through FROM archive_walk WHERE id = 1", &[])
+        .await
+        .expect("the walk's mark")
+        .get(0);
+    fbx_api::recovery::mark(dir.path()).expect("mark recovery");
+    x.start_again(SYNCED).await;
     waits_for_recovery_to_open(
         &mut x,
         &setup,
         dir.path(),
-        &connect(&url).await,
-        "SELECT through > 0 FROM archive_walk WHERE id = 1",
+        &journal,
+        &format!("SELECT through > {through} FROM archive_walk WHERE id = 1"),
         "archive walk",
     )
     .await;
@@ -7881,8 +7952,6 @@ async fn recovery_holds_the_feedback_schema_upgrade_until_the_gate_opens() {
     let dir = tempfile::tempdir().expect("the data directory");
     let setup = verifier_setup(dir.path());
     let (_, url, mut x) = Box::pin(recovery_fixture(dir.path(), &setup)).await;
-    x.serving_after_a_killed_writer().await;
-    x.killed().await;
     let keys = connect(&url).await;
     keys.batch_execute(
         "DROP TABLE feedback, daily_count; DELETE FROM refinery_schema_history WHERE version = 10",
@@ -7907,8 +7976,6 @@ async fn recovery_holds_key_job(kind: &str) {
     let dir = tempfile::tempdir().expect("the data directory");
     let setup = verifier_setup(dir.path());
     let (_, url, mut x) = Box::pin(recovery_fixture(dir.path(), &setup)).await;
-    x.serving_after_a_killed_writer().await;
-    x.killed().await;
     let admin = connect(&url).await;
     let key_store = async || {
         let row = admin
@@ -7982,20 +8049,26 @@ async fn recovery_holds_pending_key_scope_change_until_the_gate_opens() {
 async fn recovery_holds_scheduled_seals_and_clock_samples_until_the_gate_opens() {
     let dir = tempfile::tempdir().expect("the data directory");
     let setup = verifier_setup(dir.path());
-    fbx_api::recovery::mark(dir.path()).expect("mark recovery");
     let (url, _, mut x) = Box::pin(recovery_fixture(dir.path(), &setup)).await;
     let journal = connect(&url).await;
+    let head = journal_head(&journal).await;
+    fbx_api::recovery::mark(dir.path()).expect("mark recovery");
+    x.start_again(SYNCED).await;
     waits_for_recovery_to_open(
         &mut x, &setup, dir.path(), &journal,
-        "SELECT EXISTS (SELECT 1 FROM journal WHERE seq > 28 AND kind IN ('clock_sample', 'seal', 'seal_skipped'))",
+        &format!("SELECT EXISTS (SELECT 1 FROM journal WHERE seq > {head} AND kind IN ('clock_sample', 'seal', 'seal_skipped'))"),
         "scheduled clock and seal work",
     ).await;
     for sql in [
-        "SELECT EXISTS (SELECT 1 FROM journal WHERE seq > 28 AND kind = 'clock_sample')",
-        "SELECT EXISTS (SELECT 1 FROM journal WHERE seq > 28 AND kind IN ('seal', 'seal_skipped'))",
+        format!(
+            "SELECT EXISTS (SELECT 1 FROM journal WHERE seq > {head} AND kind = 'clock_sample')"
+        ),
+        format!(
+            "SELECT EXISTS (SELECT 1 FROM journal WHERE seq > {head} AND kind IN ('seal', 'seal_skipped'))"
+        ),
     ] {
         assert!(
-            recovery_write_seen(&journal, sql, Duration::from_secs(30)).await,
+            recovery_write_seen(&journal, &sql, Duration::from_secs(30)).await,
             "scheduled work did not resume: {sql}"
         );
     }
