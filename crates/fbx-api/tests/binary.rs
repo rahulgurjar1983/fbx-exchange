@@ -7828,10 +7828,10 @@ async fn waits_for_recovery_to_open(
     let marker = data.join(fbx_api::recovery::MARKER);
     assert!(marker.exists());
     pause_running_rails(x, setup, &marker, &RECOVERING_RAILS).await;
-    assert!(
-        recovery_write_seen(db, sql, Duration::from_secs(30)).await,
-        "{task} did not write after the recovery gate opened"
-    );
+    if !recovery_write_seen(db, sql, Duration::from_secs(30)).await {
+        let report = x.killed().await;
+        panic!("{task} did not write after the recovery gate opened: {report}");
+    }
 }
 
 #[tokio::test]
