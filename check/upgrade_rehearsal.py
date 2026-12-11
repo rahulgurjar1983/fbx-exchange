@@ -622,7 +622,7 @@ class Rehearsal:
         else:
             self.env.pop("FBX_COMPRESSED_SNAPSHOTS", None)
         self.stack.env = self.env
-        r = self.compose("up", "-d", "--no-build", "--no-deps", "--force-recreate", "exchange", timeout=900)
+        r = self.compose("up", "-d", "--no-build", "--no-deps", "--force-recreate", "exchange", "front", timeout=900)
         if r.returncode != 0:
             die(f"{label}: recreating the exchange exited {r.returncode}: {r.stderr[-500:]}")
         deadline = time.monotonic() + 900
