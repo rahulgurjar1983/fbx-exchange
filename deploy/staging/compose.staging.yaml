@@ -1,0 +1,96 @@
+name: fbx-staging
+
+services:
+  exchange:
+    environment:
+      FBX_SEAL_INTERVAL_MS: "500"
+      FBX_LAUNCH_TERMS: /run/fbx-terms/terms.json
+      FBX_CUSTODY_LISTEN: 0.0.0.0:9443
+      FBX_CUSTODY_CA: /run/fbx-tls/client-ca.pem
+      FBX_CUSTODY_LEAF_KEYS: ${FBX_CUSTODY_LEAF_KEYS:?FBX_CUSTODY_LEAF_KEYS must be the custody leaf's SPKI SHA-256}
+      FBX_OPERATOR_LISTEN: 0.0.0.0:9444
+      FBX_OPERATOR_CA: /run/fbx-tls/operator-ca.pem
+      FBX_OPERATOR_LEAF_KEYS: ${FBX_OPERATOR_LEAF_KEYS:?FBX_OPERATOR_LEAF_KEYS must be the operator leaf's SPKI SHA-256}
+      FBX_INTERNAL_CERT: /run/fbx-tls/server.pem
+      FBX_INTERNAL_KEY: /run/fbx-tls/server.key
+    volumes:
+      - ${FBX_STAGING_STATE:?FBX_STAGING_STATE must name the staging stack's state folder}/terms.json:/run/fbx-terms/terms.json:ro
+      - ${FBX_STAGING_STATE}/tls/client-ca.pem:/run/fbx-tls/client-ca.pem:ro
+      - ${FBX_STAGING_STATE}/tls/operator-ca.pem:/run/fbx-tls/operator-ca.pem:ro
+      - ${FBX_STAGING_STATE}/tls/server.pem:/run/fbx-tls/server.pem:ro
+      - ${FBX_STAGING_STATE}/tls/server.key:/run/fbx-tls/server.key:ro
+    ports:
+      - "127.0.0.1:${FBX_STAGING_CUSTODY_PORT-9443}:9443"
+      - "127.0.0.1:${FBX_STAGING_OPERATOR_PORT-9444}:9444"
+
+  bitcoind:
+    image: fbx-bitcoind:${FBX_TAG:-local}
+    build:
+      context: ./staging/bitcoind
+      args:
+        DEBIAN_SNAPSHOT: "20261101T000000Z"
+      additional_contexts:
+        snapshot: ./snapshot
+    user: "${FBX_UID:?FBX_UID must be the state's owner (id -u)}:${FBX_GID:?FBX_GID must be the state's group (id -g)}"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    tmpfs: [/tmp]
+    command:
+      - -chain=testnet4
+      - -prune=30000
+      - -blockfilterindex=1
+      - -dbcache=300
+      - -maxmempool=50
+      - -listen=0
+      - -server=1
+      - -rpcbind=127.0.0.1
+      - -rpcallowip=127.0.0.1
+      - -rpccookiefile=/run/bitcoin/rpc.cookie
+      - -datadir=/data
+      - -printtoconsole=1
+    volumes:
+      - chain:/data
+      - bitcoin-rpc:/run/bitcoin
+    healthcheck:
+      test: ["CMD", "bitcoin-cli", "-chain=testnet4", "-datadir=/data", "-rpcconnect=127.0.0.1", "-rpccookiefile=/run/bitcoin/rpc.cookie", "getblockchaininfo"]
+      interval: 5s
+      start_period: 600s
+      retries: 120
+    restart: unless-stopped
+
+  custody:
+    image: ${FBX_CUSTODY_IMAGE:?FBX_CUSTODY_IMAGE must name the fbx-custody image up.sh built}
+    pull_policy: never
+    user: "${FBX_UID}:${FBX_GID}"
+    network_mode: service:bitcoind
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    depends_on:
+      bitcoind: { condition: service_healthy }
+      exchange: { condition: service_started }
+    environment:
+      FBX_CUSTODY_JOURNAL: ${FBX_STAGING_JOURNAL:-}
+      FBX_CUSTODY_INTERNAL_URL: https://exchange:9443
+      FBX_CUSTODY_CA: /run/fbx-tls/ca.pem
+      FBX_CUSTODY_CERT: /run/fbx-tls/client.pem
+      FBX_CUSTODY_KEY: /run/fbx-tls/client.key
+      FBX_CUSTODY_RAILS: BTC/bitcoin-testnet4
+      FBX_BITCOIN_RPC_URL: http://127.0.0.1:48332
+      FBX_BITCOIN_RPC_COOKIE: /run/bitcoin/rpc.cookie
+      FBX_BITCOIN_WALLET: ${FBX_STAGING_WALLET:-}
+      FBX_BITCOIN_FEE_CAP: "5000"
+      FBX_CUSTODY_WATCH_BLOCKS: "144"
+    volumes:
+      - bitcoin-rpc:/run/bitcoin:ro
+      - ${FBX_STAGING_STATE}/tls/ca.pem:/run/fbx-tls/ca.pem:ro
+      - ${FBX_STAGING_STATE}/tls/client.pem:/run/fbx-tls/client.pem:ro
+      - ${FBX_STAGING_STATE}/tls/client.key:/run/fbx-tls/client.key:ro
+    restart: unless-stopped
+
+volumes:
+  chain:
+    external: true
+    name: ${FBX_STAGING_CHAIN_VOLUME:?FBX_STAGING_CHAIN_VOLUME must name the chain volume up.sh made}
+  bitcoin-rpc:

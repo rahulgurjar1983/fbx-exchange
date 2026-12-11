@@ -1,0 +1,26 @@
+services:
+  exchange:
+    environment:
+      FBX_CHRONYC: /run/fbx-fixture/chronyc
+    volumes:
+      - ../check/fixtures/trusted-chronyc:/run/fbx-fixture/chronyc:ro
+
+  bitcoind:
+    command: !override
+      - -regtest
+      - -blockfilterindex=1
+      - -listen=0
+      - -server=1
+      - -rpcbind=127.0.0.1
+      - -rpcallowip=127.0.0.1
+      - -rpccookiefile=/run/bitcoin/rpc.cookie
+      - -datadir=/data
+      - -printtoconsole=1
+    healthcheck:
+      test: ["CMD", "bitcoin-cli", "-regtest", "-datadir=/data", "-rpcconnect=127.0.0.1", "-rpccookiefile=/run/bitcoin/rpc.cookie", "getblockchaininfo"]
+      start_period: 60s
+
+  custody:
+    environment:
+      FBX_CUSTODY_RAILS: BTC/bitcoin-regtest
+      FBX_BITCOIN_RPC_URL: http://127.0.0.1:18443

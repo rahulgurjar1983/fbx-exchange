@@ -155,8 +155,12 @@ graph LR
       style 29 fill:#ffffff,stroke:#444444,color:#444444
       30["<div style='font-weight: bold'>Clock</div><div style='font-size: 70%; margin-top: 0px'>[Container: chrony]</div><div style='font-size: 80%; margin-top:10px'>chronyd: measures the clock<br />and reports its error; it<br />does not set it</div>"]
       style 30 fill:#ffffff,stroke:#444444,color:#444444
-      31["<div style='font-weight: bold'>CI</div><div style='font-size: 70%; margin-top: 0px'>[Container: GitHub Actions]</div><div style='font-size: 80%; margin-top:10px'>On a pull request only the<br />jobs its change class needs<br />(format, lints, tests against<br />real PostgreSQL and MinIO,<br />spec checks, the browser<br />suite, the Docker smoke, the<br />offline deployment suites, a<br />seeded journal fuzz smoke); a<br />quick job on each push to<br />main; everything nightly,<br />including the pilot release<br />upgraded to the candidate on<br />its own volumes; the daily<br />dependency audit and journal<br />fuzzing on the DL380 runner,<br />one issue per advisory or<br />crash</div>"]
+      31["<div style='font-weight: bold'>Staging Bitcoin node</div><div style='font-size: 70%; margin-top: 0px'>[Container: Bitcoin Core]</div><div style='font-size: 80%; margin-top:10px'>Bitcoin Core 30.2 in the<br />staging stack only (plan<br />1zza): testnet4, pruned, with<br />the filter index; its chain<br />volume outlives a wipe</div>"]
       style 31 fill:#ffffff,stroke:#444444,color:#444444
+      32["<div style='font-weight: bold'>Staging custody</div><div style='font-size: 70%; margin-top: 0px'>[Container: Rust]</div><div style='font-size: 80%; margin-top:10px'>The real fbx-custody service<br />in test mode, in the staging<br />stack only (plan 1zza): it<br />holds the custody lease and<br />answers deposits and<br />withdrawals through the<br />custody listener</div>"]
+      style 32 fill:#ffffff,stroke:#444444,color:#444444
+      33["<div style='font-weight: bold'>CI</div><div style='font-size: 70%; margin-top: 0px'>[Container: GitHub Actions]</div><div style='font-size: 80%; margin-top:10px'>On a pull request only the<br />jobs its change class needs<br />(format, lints, tests against<br />real PostgreSQL and MinIO,<br />spec checks, the browser<br />suite, the Docker smoke, the<br />offline deployment suites, a<br />seeded journal fuzz smoke); a<br />quick job on each push to<br />main; everything nightly,<br />including the pilot release<br />upgraded to the candidate on<br />its own volumes; the daily<br />dependency audit and journal<br />fuzzing on the DL380 runner,<br />one issue per advisory or<br />crash</div>"]
+      style 33 fill:#ffffff,stroke:#444444,color:#444444
     end
 
     1-. "<div>Signs up and trades on the<br />web page, or places, modifies<br />and cancels orders with a<br />key; reads history</div><div style='font-size: 70%'>[HTTP, a session or signed requests; TLS at the edge is not built]</div>" .->14
@@ -164,6 +168,8 @@ graph LR
     14-. "<div>Passes requests on</div><div style='font-size: 70%'>[HTTP on loopback]</div>" .->15
     15-. "<div>Reads keys and history</div><div style='font-size: 70%'>[SQL]</div>" .->26
     15-. "<div>Reads the clock's error<br />before every seal</div><div style='font-size: 70%'>[chronyc]</div>" .->30
+    32-. "<div>Holds the custody lease and<br />reports deposits and<br />withdrawals</div><div style='font-size: 70%'>[HTTPS, mutual TLS]</div>" .->15
+    32-. "<div>Makes addresses, watches the<br />chain and sends withdrawals</div><div style='font-size: 70%'>[JSON-RPC on 127.0.0.1]</div>" .->31
     15-. "<div>Fetches the level-1 book for<br />the reference</div><div style='font-size: 70%'>[HTTPS]</div>" .->8
     15-. "<div>Reads segments and their<br />versions for its checks</div><div style='font-size: 70%'>[S3]</div>" .->27
     30-. "<div>Synchronises with</div><div style='font-size: 70%'>[NTP]</div>" .->9
@@ -177,9 +183,9 @@ graph LR
     3-. "<div>Reads, signs and submits<br />signed pilot records</div><div style='font-size: 70%'>[command line, ssh-agent]</div>" .->23
     23-. "<div>Submits signed pilot records<br />and reads the journal's<br />identity</div><div style='font-size: 70%'>[HTTPS, mutual TLS, operator listener]</div>" .->15
     4-. "<div>Reads the archived records<br />and checks the chain</div><div style='font-size: 70%'>[S3]</div>" .->27
-    12-. "<div>Runs on each push</div><div style='font-size: 70%'>[GitHub Actions]</div>" .->31
-    31-. "<div>Builds and tests</div><div style='font-size: 70%'>[cargo, Docker]</div>" .->15
-    31-. "<div>Drops each test's database on<br />the throwaway test server, a<br />PostgreSQL like the journal's</div><div style='font-size: 70%'>[SQL]</div>" .->26
+    12-. "<div>Runs on each push</div><div style='font-size: 70%'>[GitHub Actions]</div>" .->33
+    33-. "<div>Builds and tests</div><div style='font-size: 70%'>[cargo, Docker]</div>" .->15
+    33-. "<div>Drops each test's database on<br />the throwaway test server, a<br />PostgreSQL like the journal's</div><div style='font-size: 70%'>[SQL]</div>" .->26
 
   end
 ```
@@ -232,12 +238,15 @@ graph LR
       style 28 fill:#ffffff,stroke:#444444,color:#444444
       30["<div style='font-weight: bold'>Clock</div><div style='font-size: 70%; margin-top: 0px'>[Container: chrony]</div><div style='font-size: 80%; margin-top:10px'>chronyd: measures the clock<br />and reports its error; it<br />does not set it</div>"]
       style 30 fill:#ffffff,stroke:#444444,color:#444444
+      32["<div style='font-weight: bold'>Staging custody</div><div style='font-size: 70%; margin-top: 0px'>[Container: Rust]</div><div style='font-size: 80%; margin-top:10px'>The real fbx-custody service<br />in test mode, in the staging<br />stack only (plan 1zza): it<br />holds the custody lease and<br />answers deposits and<br />withdrawals through the<br />custody listener</div>"]
+      style 32 fill:#ffffff,stroke:#444444,color:#444444
     end
 
     14-. "<div>Passes requests on</div><div style='font-size: 70%'>[HTTP on loopback]</div>" .->16
     16-. "<div>Submits each request in order<br />and drives the seals</div><div style='font-size: 70%'>[Rust]</div>" .->17
     16-. "<div>Reads keys and history</div><div style='font-size: 70%'>[SQL]</div>" .->26
     16-. "<div>Reads the clock's error<br />before every seal</div><div style='font-size: 70%'>[chronyc]</div>" .->30
+    32-. "<div>Holds the custody lease and<br />reports deposits and<br />withdrawals</div><div style='font-size: 70%'>[HTTPS, mutual TLS]</div>" .->16
     16-. "<div>Fetches the level-1 book for<br />the reference</div><div style='font-size: 70%'>[HTTPS]</div>" .->8
     17-. "<div>Clears each batch</div><div style='font-size: 70%'>[Rust]</div>" .->18
     17-. "<div>Builds and chains each record</div><div style='font-size: 70%'>[Rust]</div>" .->19
@@ -308,18 +317,18 @@ graph LR
     subgraph 13 ["fbx-exchange"]
       style 13 fill:#ffffff,stroke:#444444,color:#444444
 
-      subgraph 31 ["CI"]
-        style 31 fill:#ffffff,stroke:#444444,color:#444444
+      subgraph 33 ["CI"]
+        style 33 fill:#ffffff,stroke:#444444,color:#444444
 
-        32["<div style='font-weight: bold'>fbx-test-db</div><div style='font-size: 70%; margin-top: 0px'>[Component: Rust]</div><div style='font-size: 80%; margin-top:10px'>The tests' databases, each<br />dropped when its test ends,<br />so the test server's data<br />fits in memory</div>"]
-        style 32 fill:#ffffff,stroke:#444444,color:#444444
+        34["<div style='font-weight: bold'>fbx-test-db</div><div style='font-size: 70%; margin-top: 0px'>[Component: Rust]</div><div style='font-size: 80%; margin-top:10px'>The tests' databases, each<br />dropped when its test ends,<br />so the test server's data<br />fits in memory</div>"]
+        style 34 fill:#ffffff,stroke:#444444,color:#444444
       end
 
       26["<div style='font-weight: bold'>Journal database</div><div style='font-size: 70%; margin-top: 0px'>[Container: PostgreSQL 17]</div><div style='font-size: 80%; margin-top:10px'>PostgreSQL: the journal with<br />its lease, and the key store</div>"]
       style 26 fill:#ffffff,stroke:#444444,color:#444444
     end
 
-    32-. "<div>Drops each test's database on<br />the throwaway test server, a<br />PostgreSQL like the journal's</div><div style='font-size: 70%'>[SQL]</div>" .->26
+    34-. "<div>Drops each test's database on<br />the throwaway test server, a<br />PostgreSQL like the journal's</div><div style='font-size: 70%'>[SQL]</div>" .->26
 
   end
 ```
@@ -465,6 +474,7 @@ graph LR
 | fbx-operator | Stop is easier than start | either key alone pauses a rail, resuming needs both |
 | Shard setup | Least privilege | the writer role writes only through the journal's functions, and the exchange's bucket user holds one bucket's policy |
 | Identity | Private admin API | Kratos binds its ports to its alias kratos-admin on an internal network that only it and the exchange (with the front in its namespace) join |
+| Staging custody | Shared namespace | custody runs in the node container's network namespace, so its node is on 127.0.0.1 as the service requires |
 | fbx-test-db | Clean room | every test drops the database it made, passing or failing, and a check after the run finds none left |
 <!-- [[[end]]] -->
 
@@ -490,6 +500,8 @@ graph LR
 | Identity | Container | Ory Kratos v26.2.0, in the local stack only until spec 2: sign-up with a verified email, password and TOTP; headless, on private networks | Gives no session until the email is verified; Asks for TOTP once an identity has it; Keeps its ports off every network but the one it shares with the exchange (and the front in its namespace) |
 | Mail sink | Container | Mailpit: holds the local stack's emails, such as verification codes, for the developer and the tests | Holds every email the local stack sends, and sends nothing on |
 | Clock | Container | chronyd: measures the clock and reports its error; it does not set it | Selects a trusted source from its configured NTP servers; Reports its error bound truthfully |
+| Staging Bitcoin node | Container | Bitcoin Core 30.2 in the staging stack only (plan 1zza): testnet4, pruned, with the filter index; its chain volume outlives a wipe | Runs only in the staging stack, on testnet4 or regtest, never on mainnet; Answers RPC on 127.0.0.1 alone; Keeps its chain through a wipe |
+| Staging custody | Container | The real fbx-custody service in test mode, in the staging stack only (plan 1zza): it holds the custody lease and answers deposits and withdrawals through the custody listener | Runs only in the staging stack, in test mode, with a wallet of its own for each journal; Refuses a journal other than the one up.sh read; Reaches its node on 127.0.0.1 and the exchange only through mutual TLS |
 | Operator tool | Container | The fbx-operator command line on an operator's own device: builds a signed pilot record, shows it in plain words, signs it through ssh-agent and submits it; it holds no server setting and never reads a private key | Refuses a record for another journal, generation or network before anything is signed; Never reads a private key: signatures come from the operator's ssh-agent; Shows every signed field in plain words, and changes nothing on a dry run |
 | CI | Container | On a pull request only the jobs its change class needs (format, lints, tests against real PostgreSQL and MinIO, spec checks, the browser suite, the Docker smoke, the offline deployment suites, a seeded journal fuzz smoke); a quick job on each push to main; everything nightly, including the pilot release upgraded to the candidate on its own volumes; the daily dependency audit and journal fuzzing on the DL380 runner, one issue per advisory or crash | Runs every check a change class can break on its pull request, and every check nightly, against real PostgreSQL and MinIO; Fails hard when a tool is missing |
 <!-- [[[end]]] -->
@@ -516,6 +528,7 @@ R does the work, A answers for it (one per activity), C is asked first, I is tol
 | Merge to main, on green CI and a READY review | Builder | Owner | Reviewer | Operator |
 | Sign up and sign in with a verified email, password and TOTP (local stack) | Identity, Mail sink | Builder |  | Owner |
 | Sign and submit an operator record (plan 1zq) | Operator, Operator tool | Owner | Exchange server | Auditor |
+| Bring the staging stack up for a deposit and withdrawal session, and wipe it after (plan 1zza) | Builder, Staging Bitcoin node, Staging custody | Owner |  | Operator |
 <!-- [[[end]]] -->
 
 ## Verify
