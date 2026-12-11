@@ -241,8 +241,10 @@ def staged():
     line = lambda at, form: f"start: from the snapshot at {at}, 0 passed over; compressed snapshots {form}"
     stage = lambda text: {"line": text, "served_s": 3.5, "state_same": True}
     return {"old": old, "new": new, "bound_s": 60.0, "keys_old": ["4100"], "keys_new": ["11300.z"],
+            "tail": {"rows": 14100, "seals": 6960}, "rolled": f"{'1' * 32}:25500", "keys_rolled": ["25500"],
             "stages": {"s1a": stage(line(old, "off")), "s1b": stage(line(old, "on")), "s1b_again": stage(line(new, "on")),
-                       "rollback": stage(line(new, "off")), "below": {"line": None, "served_s": 9.0, "state_same": True}}}
+                       "rollback": stage(line(new, "off")),
+                       "below": {"line": None, "served_s": 9.0, "state_same": True, "rows_read": 240}}}
 
 
 def snapshot_plant(name, expect, change):
@@ -269,6 +271,11 @@ def snapshot_stages():
     snapshot_plant("the release below S1a slower than the bound", ["U22"], lambda f: f["stages"]["below"].update(served_s=75.0))
     snapshot_plant("the release below S1a lost a balance", ["U22"], lambda f: f["stages"]["below"].update(state_same=False))
     snapshot_plant("the old release's snapshot missing", ["U17"], lambda f: f.update(keys_old=[]))
+    snapshot_plant("a rollback tail shorter than the seals since the snapshot", ["U20"], lambda f: f["tail"].update(rows=6000))
+    snapshot_plant("the rolled-back S1a's snapshot at its .z key", ["U20"], lambda f: f.update(keys_rolled=["25500.z"]))
+    snapshot_plant("the rolled-back S1a wrote no snapshot", ["U20"], lambda f: f.update(keys_rolled=[]))
+    snapshot_plant("the old release replayed from the launch", ["U22"], lambda f: f["stages"]["below"].update(rows_read=25600))
+    snapshot_plant("the old release's rows read unmeasured", ["U22"], lambda f: f["stages"]["below"].update(rows_read=None))
 
 
 def newest_snapshot_reads_the_record_line():
@@ -309,6 +316,25 @@ def snapshot_hour_alignment():
     need([o[0] for o in order] == ["say", "sleep"] and order[1][1] == every - lead - 100,
          f"the rehearsal says the wait, then waits it: {order}")
     need("waits" in order[0][1] and str(every - lead - 100) in order[0][1], f"the printed line names the wait in seconds: {order[0][1]!r}")
+
+
+def rollback_waits_for_the_largest_tail_the_hour_allows():
+    every, lead = 3600, ur.ROLLBACK_LEAD_S
+    need(0 < lead < every // 4, f"the rollback lead is a few minutes: {lead}")
+    base = 1_765_000_000 - 1_765_000_000 % every
+    snapshot_at = base + 5
+    need(ur.rollback_wait(snapshot_at + 60, snapshot_at, every, lead) == every - lead - 60,
+         "after the .z snapshot the rollback waits until the lead before the next hour")
+    need(ur.rollback_wait(base + every - lead + 10, snapshot_at, every, lead) == 0,
+         "a rollback already inside the lead goes at once")
+    order = []
+    r = ur.Rehearsal.__new__(ur.Rehearsal)
+    r.clock = lambda: snapshot_at + 100
+    r.sleep = lambda secs: order.append(("sleep", secs))
+    r.say = lambda *a: order.append(("say", " ".join(str(x) for x in a)))
+    r.wait_for_the_tail(snapshot_at)
+    need([o[0] for o in order] == ["say", "sleep"] and order[1][1] == every - lead - 100 and str(every - lead - 100) in order[0][1],
+         f"the rehearsal says the tail wait in seconds, then waits it: {order}")
 
 
 def restage_recreates_the_front_with_the_exchange():
@@ -386,6 +412,7 @@ def main():
     newest_snapshot_reads_the_record_line()
     snapshot_hour_alignment()
     restage_recreates_the_front_with_the_exchange()
+    rollback_waits_for_the_largest_tail_the_hour_allows()
     scheduled_snapshots_run()
     if fails:
         sys.exit(f"{len(fails)} of {total} cases failed")
