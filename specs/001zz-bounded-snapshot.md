@@ -350,6 +350,15 @@ If snapshots stop before release 1 ships:
   a rollback to release 1 restarts from a snapshot at most an hour old. After release 2 has
   written a `.z` object, the only rollback target is release 1 (the setting removed); a release
   before S1a passes every `.z` over as missing and replays from the last old-key snapshot.
+- **Measured 2026-12-11 on server 1** (`cargo run --release --locked -p fbx-server --example
+  snapshot_speed`, three runs, load1 1.6 to 3.5 of 16 threads): 2,090,000 batches and 1,000
+  finished orders encode to 77,240,608 bytes in 11.9 / 12.5 / 12.7 s; zstd 3 makes 3,215,252
+  bytes (24x) in 0.87 s; decompress 0.13 s; decode and restore 18.3 s. Encode plus compress is
+  12.8 to 13.6 s against `WEDGED` 5 s, so the example exits 1 there. This is section 2.3's
+  encode on another host (gurjar 6.0 s), not S1's cost (0.87 s), and it conflicts with the
+  pilot's object landing at :00:03; whether S1 ships while encode is past `WEDGED` on the CI
+  hosts, and whether the gate is judged on pilot-class hardware, is the owner's question. The
+  example and its CI step stay as written.
 - **The start says what it did:** `start: from the snapshot at <generation>:<seq>, <n> passed
   over[: <position> (<why>); ...]; compressed snapshots on|off`, or `from the launch`.
 - **Rehearsal:** `check/upgrade_rehearsal.py --snapshots` (U17-U22; section 6 named U16, which
