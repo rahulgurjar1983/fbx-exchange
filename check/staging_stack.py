@@ -268,6 +268,11 @@ def main():
         if not (STAGING / f"{name}.sh").is_file():
             fail(f"deploy/staging/{name}.sh is missing")
     limit = limit_hours()
+    if not os.environ.get("XDG_RUNTIME_DIR"):
+        runtime = Path(f"/run/user/{os.getuid()}")
+        if not runtime.is_dir() or runtime.stat().st_uid != os.getuid():
+            fail(f"XDG_RUNTIME_DIR is unset and {runtime} is not this user's: the stop timer's user manager cannot be read")
+        os.environ["XDG_RUNTIME_DIR"] = str(runtime)
     try:
         if anything_left() or exists("volume", MARKER) or exists("volume", CHAIN_VOLUME):
             fail(f"{PROJECT} has containers, volumes, a marker or a chain volume from an earlier run; remove them first")
