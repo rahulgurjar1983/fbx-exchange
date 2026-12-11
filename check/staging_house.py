@@ -46,7 +46,14 @@ def facts(state):
     balances = [l for l in lines if l["kind"] == "balance" and l["account"] == ledger]
     launch = (state / "launch").read_text().strip()
     wallet = f"fbx-staging-{launch[:16]}"
-    labelled = json.loads(s.cli(f"-rpcwallet={wallet}", "getaddressesbylabel", "house"))
+    for _ in range(s.LEASE_TRIES):
+        if wallet in json.loads(s.cli("listwallets")):
+            break
+        time.sleep(1)
+    else:
+        raise s.Broken(f"the custody service did not load its wallet {wallet} within {s.LEASE_TRIES} tries")
+    labels = json.loads(s.cli(f"-rpcwallet={wallet}", "listlabels"))
+    labelled = json.loads(s.cli(f"-rpcwallet={wallet}", "getaddressesbylabel", "house")) if "house" in labels else {}
     return {"addresses": [a["body"]["address"] for a in addresses], "funded": [int(f["body"]["identity"]["amount"]) for f in funded],
             "balance": int(balances[-1]["body"]["available"]) if balances else 0, "labelled": sorted(labelled), "wallet": wallet}
 
