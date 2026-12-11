@@ -54,7 +54,7 @@ while IFS= read -r w; do
   read -r trusted other < <(balance "$w") || fail "the node could not read the wallet $w's balance"
   echo "wallet $w holds $trusted sats spendable and $other sats pending or immature"
   if [ "$trusted" -gt 0 ] && [ -n "$sweep" ]; then
-    txid="$(cli -rpcwallet="$w" sendall "[\"$sweep\"]" | python3 -I -c 'import json, sys; v = json.load(sys.stdin); print(v["txid"] if v.get("complete") else "")')" \
+    txid="$(cli -rpcwallet="$w" -named sendall "recipients=[\"$sweep\"]" fee_rate=2 | python3 -I -c 'import json, sys; v = json.load(sys.stdin); print(v["txid"] if v.get("complete") else "")')" \
       || fail "sendall from $w to $sweep failed"
     [[ "$txid" =~ ^[0-9a-f]{64}$ ]] || fail "sendall from $w to $sweep gave no txid"
     echo "swept $trusted sats from $w to $sweep: $txid"
