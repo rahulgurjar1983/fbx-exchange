@@ -1,8 +1,10 @@
 # Plan 1zz: a records snapshot that stops growing (#384 part 1)
 
-Status: plan, revision 2, 2026-12-11. Nothing here is built. Review 1
+Status: plan, revision 3, 2026-12-11. Nothing here is built. Review 1
 (`384-plan-codex-terra1.txt`) said BUILD AFTER S2's switch and rollback, complete pruning and
-recovery, and S1's rollback and fallback; revision 2 answers it (section 9). Class A: records, replay, retention.
+recovery, and S1's rollback and fallback; revision 2 answered it. Review 2
+(`384-plan-codex-terra2-findings.txt`) said BUILD AFTER S0's retry, an abuse bound brought
+forward, and every S2 reader; revision 3 applies the coordinator's rulings on it (section 9). Class A: records, replay, retention.
 Code is read on `origin/main` ca583883. No time bound widens: `bucket_attempt` (1.875 s),
 `bucket_call` (3.75 s), `DECODE_BOUND` (2 s), `WEDGED` (5 s) and `START_BOUND` (60 s) stay.
 
@@ -22,14 +24,18 @@ the first step of S1 is the same measurement on a t3.small rig (S1, section 8).
 
 Order of work:
 - **S0 (days, no byte changes): the consistency checks use an index.** Same bytes, same refusals; it
-  removes the 7.7 ms per finished order. It ships with decision 1 (a), a retry at the next hour.
+  removes the 7.7 ms per finished order. It does not make the upload fit: the object is the same.
 - **S1 (this week, no journal change): compress the stored object.** The digest stays the digest of
   the encoding-4 bytes, so every journal record and every replay is unchanged. A stopgap: it fixes
   the upload for about two months, not memory or encode time. It is built only if the t3.small rig
   shows today's encode fits `WEDGED`; otherwise S2 is the first real step.
+- **R (before S2b and before any real money): refusals are refused at admission and accepted
+  places are budgeted per account.** Nothing new in the journal; what one account can make the
+  engine remember falls from up to 190 MB a day to Q × 147 B a day.
 - **S2 (the fix for the growth today): snapshot encoding 5 keeps only the batches a live order or
   an account's rotation names.** It adds one value (5) to the snapshot record's `format`, so it
-  ships reader first, writer second.
+  ships reader first, writer second, and every independent reader of the journal must accept it
+  first.
 - **S3 (before open sign-up or 100x load): bounded order history.** Client ids and finished
   orders are remembered for a horizon set by records. It changes answers, so it needs the owner.
 
@@ -182,11 +188,11 @@ What breaks first, in order (each item a scenario under its stated assumptions):
 6. **A full replay re-encodes every hourly snapshot.** Replay encodes the whole book again at each
    encoding-4 record (`replay.rs:743-763`). About 290 hourly records so far, at 2.3's linear
    3 s per million batches, sum to about 290 × 3 s × 1.05 M average batches ≈ 15 min of encoding,
-   growing with the square of the journal's age: the drill, the daily audit and any start with no
-   usable snapshot pay it. `python3 -c 'print(290*3*1.045/60)'`.
+   growing with the square of the journal's age: the weekly restore drill
+   (`Writer::start_from_launch`, `writer.rs:397-412`) and any start with no usable snapshot pay it. `python3 -c 'print(290*3*1.045/60)'`.
 
 The orphans (1) and the rollout block (2) come first. A release must reach the pilot before every
-try fails, or decision 1 applies.
+try fails; section 5.0 says which and how.
 
 ### 2.6 What the stored objects already cost
 
@@ -207,7 +213,7 @@ question as much as a timing one. `python3 -c 'print(2*24*6.39*12.1**2/2/1e3, 2*
 | `answers` + `placed` | `Engine::place` (`engine.rs:663`), `Book::admit` (`book.rs:1942`), `Book::place` (`book.rs:2180`), `Writer::handle` (`writer.rs:656-664`) | a repeated client id returns the first answer and its record position and places nothing | every client id ever used, if a resend at any age must be safe. Forgetting one turns a late resend into a second order: money |
 | all four | replay (`replay.rs:743-763`) | re-encodes the whole state at every snapshot record and compares the digest | whatever the snapshot encoding of that record held at write time |
 | order history | `GET /v1/history` reads the journal by account (`crates/fbx-api/src/http.rs:7422-7460`), not the book | | pruning the book changes no history answer |
-| audit | `snapshot::check` (drill) checks every named object's digest and decodes encodings 3 and 4; any other format passes on its digest alone (`snapshot.rs:179-215`); the daily audit replays the journal | | the drill must decode every encoding the journal names, encoding 5 included (S2) |
+| audit | `snapshot::check` (drill) checks every named object's digest and decodes encodings 3 and 4; any other format passes on its digest alone (`snapshot.rs:179-215`); the weekly restore drill replays the journal from the launch (`writer.rs:397-412`). `check/daily_audit.py` is the dependency audit and reads neither | | the drill must decode every encoding the journal names, encoding 5 included (S2) |
 | lifecycle | `encoding4::state` builds encoding 4 from encoding 3's book bytes (`encoding4/state.rs:13-22`); `parts` restores through `encoding3::book_from_bytes` (`state.rs:94`); `snapshot::restore` picks the newest named object and passes over the rest by name (`snapshot.rs:55-110`); `SegmentStore::snapshots` lists keys of exactly 20 digits (`store.rs:177-192`, `:380`; used by tests only) | every path a snapshot travels | each must know encoding 5 (S2) and the compressed key (S1) |
 
 Answers that would change and whether that is acceptable:
@@ -253,6 +259,51 @@ client ids (S3).
 
 ## 5. Slices
 
+### 5.0 What ships first and by when
+
+By 2.5's scenario every hourly try fails from 12-12 to 12-14. S0 does not change the object. The
+slice that restores a fitting upload soonest is **S1**: today's object compressed is about 12.8 MB
+at deflate level 1 (4.1), about 0.3 s at the 41 MB/s a try now reaches. S2 also makes it fit
+(the object drops to the fixed part plus orders), but it is a grammar change that waits for every
+reader (S2a's gate) and two releases, so it cannot land first.
+
+Shortest safe path, in releases:
+1. **The rig, before any release** (S1, first bullet): measure on a t3.small that encode plus
+   compression plus a put of the compressed object fit one `bucket_attempt`. If the encode alone is
+   past `WEDGED` there too, S1 still fixes the upload (the API pauses each hour, `http.rs:2515-2522`,
+   as it may today), and S2 fixes the pause.
+2. **Release 1 = S0 + S1a + S1b in one release, while some hourly try still succeeds.** S1's two
+   steps exist so that a rollback to S1a stays possible. When the last good snapshot is already
+   stale, a rollback below S1 replays from that stale snapshot either way, so the two-step rollout
+   buys nothing and costs a day. One release, with rollback below it declared unsupported once it
+   has written a `.z` object, and rehearsed (S1, U16) before it ships.
+3. Release 2 = R. Release 3 = S2a (after every reader in S2's inventory accepts the switch).
+   Release 4 = S2b.
+
+If snapshots stop before release 1 ships:
+- **Rollouts.** U5 refuses once the newest snapshot is 20,000 rows behind, about 83 minutes after
+  the last good one (`pilot-rollout.sh:20`, `:777-791`). While the retry still works now and then,
+  run the rollout of release 1 right after a good snapshot. If none succeeds any more, the only
+  rollout path is to raise `snapshot_gap_max` by hand for that one rollout, which means the new
+  release starts by replaying the whole tail since the last good snapshot: do it only after the
+  replay measurement below says the tail fits `START_BOUND`.
+- **Restarts.** Do not restart the exchange by choice. A forced restart replays every record since
+  the last good snapshot (14,400 rows an hour, 2.5); how long that takes on a t3.small is not
+  measured. Measurement to run on the rig: start from a snapshot with 14,400, 28,800 and 57,600
+  rows of tail at pilot shape and time `/v1/markets`' first 200.
+- **What to watch.** Each hour: the `snapshot failed` log lines and their count; the newest
+  snapshot's gap (`host_script snapshots`, U5's own probe); the number of objects under
+  `snapshots/` written in the hour (read-only list; more than one an hour is orphans); API 503
+  `records_unavailable` around :00 (a step over `WEDGED`); the exchange's resident memory, swap
+  use and any OOM kill (`free`, `dmesg`); and whether the host's network allowance is exceeded
+  during the put (`ethtool -S <ena device> | grep allowance_exceeded`, before and after :00).
+- **A larger instance.** It would buy runway only if the put is limited by the host's network
+  allowance or the encode by CPU credits or memory. Evidence that shows it, none assumed:
+  `bw_out_allowance_exceeded` rising during the put on the pilot; `CPUCreditBalance` near zero at
+  :00 (CloudWatch, read-only); swap in use or an OOM kill; and on the rig, the same put and encode
+  timed on a t3.small and on a t3.medium and an m7i.large with the same image. If none of the
+  pilot counters move, a larger instance buys nothing and S1 is the only short path.
+
 ### S0. The consistency checks look batches up in an index (same bytes, same refusals)
 
 - `batches_named` (`encoding4.rs:1963-2004`) builds a `BTreeSet` of the batch keys once and looks
@@ -275,7 +326,8 @@ client ids (S3).
     unchanged.
 - Wrong builds: an index built per lookup; a check removed instead of sped up; the named list
   walked in another order.
-- Shipped with S0: decision 1 (a).
+- S0 does not make the upload fit and is not a fix for #384; it removes a cost that grows with
+  every finished order and would otherwise hide inside S1's and S2's measurements.
 
 ### S1. The stored object is compressed (no journal change)
 
@@ -300,7 +352,31 @@ client ids (S3).
   `.z`. A rollback from S1b to S1a is safe. A rollback below S1a after S1b wrote a snapshot is not
   supported: that release finds no snapshot it can read since S1b and replays from the last
   uncompressed one, a tail that passes the start bound within hours. The rollout names S1a as the
-  only rollback target once S1b has run, and the rehearsal proves S1b → S1a.
+  only rollback target once S1b has run, and the rehearsal proves S1b → S1a. If snapshots have
+  already stopped, S1a and S1b ship as one release (5.0); its rollback is then unsupported.
+
+The fallback envelope:
+- **Ceiling.** `SNAPSHOT_BYTES_MAX` = 512 MiB of decompressed bytes. Today's legitimate object is
+  77.5 MB and grows 6.4 MB a day until S2, so the ceiling is reached in about 68 days; S2 must ship
+  well before, and the ceiling is a size, so raising it later is a reviewed change, not a time
+  bound. `python3 -c 'print((512*2**20/1e6-77.5)/6.39)'`. Decompression reads at most the ceiling
+  plus one byte and refuses beyond, so a hostile object cannot exhaust memory; peak memory is the
+  compressed object plus at most the ceiling, measured on the rig at today's size.
+- **Tested against real shapes**: every published fixture (`check/snapshot_encoding_3.hex`,
+  `check/snapshot_encoding_4*.hex`) and a generated 2.09 M-batch state round-trip under the
+  ceiling; a state one byte past it is refused by name.
+- **Both keys unusable at a position**: passed over by name, the next older snapshot record is
+  tried (`snapshot.rs:55-110`, unchanged).
+- **No usable snapshot at all**: the start replays from the launch, as today. On the pilot that is
+  4.2 M rows plus a re-encode at every snapshot record (2.5 item 6): far past `START_BOUND`. It is
+  an outage, not a recovery path, and the rehearsal shows it as one: U4 ("serves /v1/markets
+  within START_BOUND") fails, and the passed-over list names each snapshot and why.
+- **Rehearsed rollback S1b → S1a** with a realistic tail: U16 runs old release → S1a → S1b, writes
+  three `.z` snapshots, adds a tail of 14,400 records (an hour at pilot shape), rolls back to S1a
+  and requires its start within `START_BOUND` from the newest `.z`.
+- Changed snapshot duration changes when later seals land (the step is shorter): live timing after
+  S1 differs from before, as it does after any change in step time; no record's content depends on
+  it beyond `seal_skipped`, which replay already reads from the journal.
 
 Tests (fail on `main`, where no `.z` path exists):
 - `a_compressed_snapshot_restores_to_the_state_the_uncompressed_one_restores`
@@ -313,8 +389,59 @@ Tests (fail on `main`, where no `.z` path exists):
   `...then_to_the_older_snapshot` when both fail; the drill (`snapshot::check`) reports the bad `.z`
   by name in both cases.
 - `a_retried_compressed_put_that_finds_its_own_bytes_is_accepted_and_other_bytes_are_a_breach`.
+- `every_published_fixture_and_a_pilot_sized_state_round_trip_under_the_ceiling`.
+- `a_start_with_every_snapshot_unusable_names_each_one_it_passed_over` (the no-snapshot case).
 - Wrong builds: digest over compressed bytes; no ceiling; `.z` not tried first; the old key no
   longer read; a bad `.z` that skips the old key at the same position.
+
+### R. What one account can make the engine remember (before S2b and before any real money)
+
+Who reads a remembered refusal: only the duplicate check. A resend of a refused client id returns
+the first refusal and its record position and writes nothing (`book.rs:2180`, `writer.rs:656-664`).
+Nothing else reads it: history reads the journal (section 3), and no rule uses past refusals. So a
+refusal need not be remembered at all, as long as nothing was placed, which is true of every
+refusal.
+
+The slice, in two parts, neither changing the journal's grammar:
+1. **Engine refusals move to admission.** `Engine` gains `refusal(&place, reference) ->
+   Option<Reject>`, the checks of `check_and_open` (`engine.rs:1151-1232`) without the opening;
+   `check_and_open` calls it, so the two cannot differ. `Book::admit` (`book.rs:1935-1960`), which
+   already runs first and writes nothing for `too_many_open` and `book_full` (`writer.rs:640-648`),
+   calls it after the remembered-id check and refuses the place with the same reason and nothing
+   journaled, nothing remembered. A resend of that client id is judged again; it cannot place twice
+   because nothing was placed. `outcome_pending` and `unknown_account` move the same way.
+2. **A budget of accepted places per account.** Admission refuses a place with a new client id,
+   `too_many_orders`, when the account already has Q entries in `placed` whose record sequence is
+   within the last W rows of the journal (both deployment settings, like `FBX_BOOK_OPEN_MAX`;
+   W = 345,600 rows is about a day at pilot shape). The count is read from `placed`, which is book
+   state, keyed by account (`book.rs:213`), so a restart gives the same count. The operator's bot
+   gets its own Q from its measured daily order count, which the plan does not have.
+
+Journal compatibility: old journals replay unchanged (the engine still remembers the refusals they
+hold, and admission never runs in replay). New journals hold fewer `order_refused` records and no
+new kind or field. The API answer for an engine refusal changes from an accepted request carrying
+a refusal to a typed refusal with nothing applied, as `book_full` is today: a Class B change to
+`openapi.json` and the page, and decision 5 (refusals leave the records).
+
+Cost to an attacker, per account, encoded snapshot bytes:
+- Before: up to 190 MB a day from refused places (2.4), or about 121 MB a day by placing and
+  cancelling funded orders at 10 a second each (147 B each, funds only reserved for a moment).
+  `python3 -c 'print(20*86400*110, 10*86400*140)'`.
+- After: refusals cost nothing. Accepted places cost at most Q × 147 B per W: at Q = 2,000 a day,
+  0.29 MB a day per account. `python3 -c 'print(2000*147)'`. Still unbounded over months until S3
+  forgets; R bounds the rate, S3 the total.
+
+Tests (fail on `main`):
+- `a_place_the_engine_would_refuse_is_refused_at_admission_and_leaves_no_record_and_no_answer`, for
+  each engine reason.
+- `refusal_and_check_and_open_agree_on_every_generated_place` (pinned seed, 20,000 places over
+  funds, band, reference, frozen and draining states).
+- `a_resend_of_a_client_id_refused_at_admission_is_judged_again_and_places_once`.
+- `the_qth_place_in_the_window_is_accepted_and_the_next_is_refused_too_many_orders`, and again
+  after a restart from a snapshot (same count).
+- `an_old_journal_with_remembered_refusals_replays_unchanged`.
+- Wrong builds: a predicted refusal that differs from the engine's; a refusal journaled; the window
+  measured in wall time; Q counted from memory that a restart loses.
 
 ### S2. Snapshot encoding 5: only the batches something live names (the fix for seals)
 
@@ -358,6 +485,22 @@ order's batch, and every value in `engine.rotation`. A pure function of the stat
   with sign-ups (one rotation number each). `gone`, `answers` and `placed` still grow: S2 bounds
   time, not orders.
 
+**Every reader of the journal grammar and of snapshot objects** (S2a's gate: each accepts a journal
+holding the switch, with its own test, before S2b may run anywhere):
+
+| Reader | What it reads | Today with encoding 5 | Change and test |
+| --- | --- | --- | --- |
+| `fbx_journal` grammar (`kinds.rs:272-281`), used by the writer, replay, the archive (`fbx-io`), the API, `fbx-operator` and `fbx-verifier` (`crates/fbx-verifier/src/verifier.rs:8`, `Segment::parse` at `:416`, `:447`, `:491`) | every record line | refuses: "a snapshot encoding that never was" | accept 5 in format 2; refuse 4 after 5. `a_journal_holding_the_switch_parses_in_fbx_journal` (`crates/fbx-journal/tests/format2.rs`) and `the_verifier_walks_a_journal_holding_the_switch` (`crates/fbx-verifier`) |
+| `check/journal_lines.py`, the Python oracle of the grammar, run in CI (`ci.yml:292`) and by `check/page_e2e.py:231` | every record line | refuses (`journal_lines.py:2653-2657` allows 4 only in format 2) | the same rule; a fixture line with the switch in `record_lines*.json`; `journal_lines_selftest.py` case for 5 and for 4 after 5 |
+| `snapshot::restore` / `load` / `check` (the start and the drill) | snapshot objects | no decoder for 5; the drill passes it on its digest alone (`snapshot.rs:201-211`) | decode 5; `the_drill_decodes_encoding_5`, the restore tests above |
+| Replay and the weekly restore drill (`Writer::start_from_launch`, `writer.rs:397-412`) | the whole journal | "no encoder for snapshot format 5" (`replay.rs:743-753`) | encode 5 and the switch; the differential tests above |
+| `check/snapshot_encoding_4.py` and a new `snapshot_encoding_5.py` (oracles) | state JSON to bytes | no encoding 5 | the new oracle and its selftest publish fixed bytes |
+| `fbx-recover-at` (`crates/fbx-api/src/bin/fbx-recover-at.rs`, `recover_at.rs`) | journal records through `fbx_journal` | refuses the line | rebuilt from S2a; `recover_at_reads_a_journal_holding_the_switch` |
+| Recovery tooling on `origin/feat/g14-recovery` (spec `001zp-recovery-procedure.md`, `deploy/recovery/*.sh`, its `check` scripts) | the database and bucket copy; its copy step skips `snapshots/` | its exchange image refuses the journal if built before S2a | the branch rebases on S2a before it is used on a journal with the switch; its rehearsal adds a journal holding the switch |
+| `check/upgrade_rehearsal.py` | old release → new release on a live journal | the old release refuses a journal with the switch (rollback below S2a) | U17 below: S2a replays a journal S2b wrote; the rehearsal never rolls below S2a |
+| `deploy/aws/pilot-rollout.sh` U5 probe (`host_script snapshots`) | the newest snapshot record's sequence | reads `seq` only | none; a selftest case with an encoding-5 record |
+| The deployed verifier host (backup position `verifier`, `pilot-phase.yml:81`) | the backup bucket's segments | runs whatever image it was given | it is upgraded to S2a before S2b runs on the pilot, checked by its own walk of a journal holding the switch |
+
 Tests (fail on `main`, where encoding 5 does not exist):
 - `the_live_writers_book_and_a_full_replays_book_are_equal_across_the_switch`: a journal with
   encoding-4 snapshots, the switch, empty batches, orders resting across the switch, fills, a
@@ -398,6 +541,29 @@ Not designed here past its rule; it needs decision 3, and its own plan.
 - Both change journaled refusals: a new rule version, in force from the seal that carries it.
 - Size: at most cap × accounts remembered answers plus H batches of finished orders.
 
+The cap's contract (R already keeps refusals out, so only accepted places fill it):
+- **Sizing.** cap = Q of R for the same window: an account that stays inside R's budget never
+  meets the cap. H is counted in scheduled times, so a day at 500 ms is H = 172,800; the cap and
+  H are market limits, journaled by `limits_changed` and checked in replay.
+- **Expiry while idle or skipped.** An answer ages by scheduled times, and every scheduled time is
+  journaled, as a `seal` or a `seal_skipped` (`service.rs:1180-1208`; plan 1zm), so the horizon
+  moves during an idle book, an outage and a restart alike, and replay moves it at the same
+  records. The forgetting runs at each `seal` and `seal_skipped`, oldest first, bounded per record
+  by `SKIPS_PER_TRANSACTION`-style batching so a long outage does not make one huge transaction.
+- **Client guidance** (`openapi.json`, the docs page): use rising client ids (the current time in
+  microseconds is enough); resend only inside H, and after a `client_id_stale` read
+  `/v1/orders/open` and `/v1/history` instead; `too_many_ids` carries the scheduled time at which
+  the oldest remembered answer is forgotten, so a client knows when it may place again.
+- **Recovery from a full cap.** It clears by itself as answers age out; nothing an operator does
+  is needed or offered (there is no journal kind to clear it, and adding one would let an operator
+  reopen a forgotten client id). Cancels and cancel-all still work while the cap is full: they
+  remember nothing.
+- **Tests, against replay and restore:** the cap's refusal at cap, the forgetting across idle
+  batches and across a `seal_skipped` run, a resend inside and outside H, a high forgotten id
+  blocking a lower fresh one, each repeated from a restore of a snapshot taken mid-horizon.
+- The cap bounds each account, not the number of accounts; sign-up's own limits (plan 1zx) bound
+  those.
+
 ### S3 runway: 100x order flow
 
 With S2, growth is orders only. At pilot load orders are below the measurement's resolution
@@ -425,16 +591,19 @@ With S2, growth is orders only. At pilot load orders are below the measurement's
 
 ## 7. Decisions for the owner
 
-1. **What to do if every try fails before S1 or S2 is on the pilot.** There is no setting that
-   turns snapshots off (`service.rs:2206-2208` reads the constant). Each all-fail hour leaves 60
-   locked 77.5 MB objects in each bucket. Options: (a) a one-line release that retries a failed
-   snapshot at the next hour instead of after 60 s (`SNAPSHOT_RETRY`, a retry spacing, not an
-   operation's bound), cutting orphans 60x; (b) accept the orphans for the days until S2.
-   Recommended: (a), shipped with S0, because U5 blocks every rollout 83 minutes after the last
-   good snapshot: the release carrying S0 and (a) must reach the pilot while some hourly try still
-   works, or the owner must run that one rollout with U5's bound raised by hand.
-2. **Build S0 now, then the S1 rig, then S2; S1 only if the rig shows the encode fits; S3 before
-   open sign-up.** Recommended: yes.
+1. **Fewer locked junk objects while tries fail: a separate, bounded retry policy, not part of
+   any slice here.** `SNAPSHOT_RETRY` stays 60 s (spec 1 Records 6, asserted in
+   `crates/fbx-budget/tests/budget.rs:36`). If the owner wants fewer orphans before S1 ships, a
+   policy could space retries out after N failed tries in a row, but only with: the restart replay
+   measured on the rig for the longest gap the policy allows (5.0), inside `START_BOUND`; U5
+   headroom stated (U5 already refuses 83 minutes after the last good snapshot, so any spacing past
+   that blocks rollouts until a try succeeds); an alert on every failed try and on the gap; and a
+   recovery step (the operator's rollout of the fixing release right after the next good
+   snapshot). Recommended: no such policy; ship S1 instead, since each day of the policy's design
+   is a day of orphans anyway.
+2. **Order: the S1 rig now; release 1 = S0 + S1 (one release if snapshots have stopped); release
+   2 = R; then S2a, gated on every reader, then S2b; S3 before open sign-up.** R is required before
+   any real money. Recommended: yes.
 3. **S3's rule: refuse client ids older than a records horizon, and forget finished orders after
    it.** Recommended: yes, H = one day of batches, with a cap of remembered ids per account;
    alternative: keep every id forever and cap order requests per account per day.
@@ -442,6 +611,10 @@ With S2, growth is orders only. At pilot load orders are below the measurement's
    seven years in two buckets costs more each day. Recommended: put snapshots under a separate
    prefix with a short Compliance period (for example 35 days) by a bucket policy that allows it;
    needs the retention review that set 2,557 days.
+
+5. **Refusals leave the records (R).** An order the engine would refuse is refused at admission
+   and not journaled, as `book_full` and `too_many_open` are today. Recommended: yes; the
+   request is still in the access log, and nothing was placed.
 
 ## 8. Open points (unverified)
 
@@ -476,4 +649,18 @@ recovery transitions, and specifying S1 rollback and object fallback tests.
 | P3 | Reader table misses lifecycle paths | Fixed: a lifecycle row (state build, restore through encoding 3, selection and pass-over, listing) (section 3) |
 
 No finding was rebutted. Revision 2 is not re-reviewed.
+
+Review 2: Codex `gpt-6.1-terra` on revision 2 (commit 57a34a53). File:
+`~/claude/fbx-next/design-review-2026-11-18/real-money-pilot/384-plan-codex-terra2-findings.txt`.
+Verdict: BUILD AFTER changing S0's retry policy, bringing an abuse bound forward, and covering all
+S2 readers. Rulings are the coordinator's.
+
+| # | Finding | Ruling | Where the text changed |
+| --- | --- | --- | --- |
+| P1 | An hourly retry in S0 breaks U5 and the start's "up to an hour of replay"; `SNAPSHOT_RETRY` is Records 6 | Accepted: S0 is the lookup change alone and does not make the upload fit; `SNAPSHOT_RETRY` stays; fewer orphans only as a separate bounded policy with measured restart and U5 headroom, an alert and a recovery step | Summary; S0; decision 1 |
+| P1 | Remembered requests: one account grows the snapshot for everyone; bound it before real money | Accepted: new slice R before S2b and before real money: engine refusals move to admission (nothing reads a remembered refusal but the duplicate check), accepted places budgeted per account in a records window; no grammar change; attacker cost before and after | Summary; R; decision 5 |
+| P2 | S2's reader-first rollout omits independent readers (`journal_lines.py`, the verifier through `kinds.rs`, audit, recovery tooling) | Accepted: an inventory of every reader of the grammar and of snapshot objects, each with a change and a test; all of them accepting a journal holding the switch is S2a's gate | S2, reader table; section 3 audit row (the daily audit is the dependency audit; the weekly restore drill is the replay) |
+| P2 | S3's cap needs an availability contract | Accepted: sizing, expiry by scheduled times through idle and skipped batches, client guidance, self-clearing recovery, tests against replay and restore | S3, the cap's contract |
+| P2 | S1 needs a measurable fallback envelope | Accepted: a 512 MiB ceiling with its runway, fixtures and a pilot-sized state under it, both keys unusable, no usable snapshot shown as an outage, S1b to S1a rehearsed with an hour of tail | S1, the fallback envelope |
+| | Coordinator item 5 | New section: which slice restores a fitting upload, the shortest path in releases, what the operator does if snapshots stop, and the evidence a larger instance would need | 5.0 |
 
