@@ -775,7 +775,7 @@ RESTART_BOUND_S = 30
 
 def calls_of(host):
     r = sh(host.name, "cat /var/log/docker.calls 2>/dev/null || true", check=False)
-    return [json.loads(line) for line in r.stdout.splitlines() if line]
+    return [json.loads(line) for line in r.stdout.split("\n")[:-1] if line]
 
 
 def ups(calls):
