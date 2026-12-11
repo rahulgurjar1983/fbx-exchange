@@ -665,6 +665,14 @@ mod tests {
     }
 
     #[test]
+    fn the_compressed_read_bound_is_zstds_worst_case_for_the_ceiling() {
+        assert_eq!(
+            fbx_budget::SNAPSHOT_COMPRESSED_BYTES_MAX,
+            zstd::zstd_safe::compress_bound(fbx_budget::SNAPSHOT_BYTES_MAX)
+        );
+    }
+
+    #[test]
     fn a_compressed_object_past_the_ceiling_or_unreadable_is_refused_by_name() {
         let ceiling = fbx_budget::SNAPSHOT_BYTES_MAX;
         assert_eq!(ceiling, 512 * 1024 * 1024, "plan 1zz S1: 512 MiB");

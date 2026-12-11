@@ -325,6 +325,67 @@ async fn a_retried_compressed_put_that_finds_its_own_bytes_is_accepted_and_other
     );
 }
 
+#[test]
+fn a_store_reads_each_snapshot_key_within_its_budget() {
+    let s3 = S3::from_conf(
+        aws_sdk_s3::Config::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .region(Region::new("us-east-1"))
+            .build(),
+    );
+    assert_eq!(
+        SegmentStore::new(s3, "b").snapshot_read_bounds(),
+        (
+            fbx_budget::SNAPSHOT_BYTES_MAX,
+            fbx_budget::SNAPSHOT_COMPRESSED_BYTES_MAX
+        )
+    );
+}
+
+#[tokio::test]
+async fn a_snapshot_read_past_its_bound_is_refused_by_name_and_one_at_it_is_read() {
+    let w = world().await;
+    let [plain, compressed] = [10, 11].map(|n| head(&records(n)).position);
+    let last = records(10).last().expect("last record").time;
+    let store = w.store().with_snapshot_read_bounds(16, 8);
+    store
+        .put_snapshot(plain, &[7; 17], last)
+        .await
+        .expect("plain");
+    store
+        .put_compressed_snapshot(compressed, &[7; 9], last)
+        .await
+        .expect("compressed");
+    let past = store.snapshot(plain).await.expect_err("17 bytes past 16");
+    assert!(past.is_past_read_bound(), "{past}");
+    assert!(
+        past.to_string().contains(&format!(
+            "snapshots/{:032x}/{:020}",
+            plain.generation().get(),
+            plain.seq()
+        )) && past.to_string().contains("16 bytes"),
+        "{past}"
+    );
+    let past = store
+        .compressed_snapshot(compressed)
+        .await
+        .expect_err("9 bytes past 8");
+    assert!(past.is_past_read_bound(), "{past}");
+    assert!(
+        past.to_string().contains(".z") && past.to_string().contains("8 bytes"),
+        "{past}"
+    );
+    let at = w.store().with_snapshot_read_bounds(17, 9);
+    assert_eq!(
+        at.snapshot(plain).await.expect("17 at 17"),
+        Some(vec![7; 17])
+    );
+    assert_eq!(
+        at.compressed_snapshot(compressed).await.expect("9 at 9"),
+        Some(vec![7; 9])
+    );
+}
+
 #[tokio::test]
 async fn the_bucket_lists_each_snapshot_position_once_whichever_keys_hold_it() {
     let w = world().await;

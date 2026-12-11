@@ -1865,6 +1865,90 @@ async fn a_snapshot_whose_decompressed_bytes_pass_the_ceiling_is_passed_over_by_
 }
 
 #[tokio::test]
+async fn a_compressed_object_past_its_read_bound_falls_back_to_the_old_key_at_the_same_position() {
+    let w = world().await;
+    let (mut first, at) = snapshot_after_a_session(&w).await;
+    accepted(&mut first, place(A, 9, Side::Buy, 10_000_000, 2)).await;
+    let before = first.engine().clone();
+    first
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
+    let plain = w.store.snapshot(at).await.expect("get").expect("there");
+    let packed = zstd3(&plain);
+    w.store
+        .put_compressed_snapshot(at, &packed, UtcMicros::new(T0))
+        .await
+        .expect("put");
+    let bounded = w
+        .store
+        .clone()
+        .with_snapshot_read_bounds(fbx_budget::SNAPSHOT_BYTES_MAX, packed.len() - 1);
+    let second = start_on(&w, &bounded, "b").await;
+    assert_eq!(
+        second.restored_from(),
+        Some(at),
+        "the old key at the same position"
+    );
+    assert_eq!(
+        names(second.passed_over()),
+        vec![(at, true, false)],
+        "{:?}",
+        second.passed_over()
+    );
+    assert!(
+        second.passed_over()[0].1.contains("read bound"),
+        "{:?}",
+        second.passed_over()
+    );
+    assert_eq!(second.engine(), &before);
+    let found = second.check_snapshots().await.expect("check");
+    assert_eq!(names(&found), vec![(at, true, false)], "{found:?}");
+    assert!(found[0].1.contains("read bound"), "{found:?}");
+}
+
+#[tokio::test]
+async fn a_plain_object_past_its_read_bound_is_passed_over_to_the_older_snapshot() {
+    let w = world().await;
+    let (older, newer, before) = two_plain_snapshots(&w).await;
+    let older_len = w
+        .store
+        .snapshot(older)
+        .await
+        .expect("get")
+        .expect("there")
+        .len();
+    let newer_len = w
+        .store
+        .snapshot(newer)
+        .await
+        .expect("get")
+        .expect("there")
+        .len();
+    assert!(newer_len > older_len, "{newer_len} {older_len}");
+    let bounded = w
+        .store
+        .clone()
+        .with_snapshot_read_bounds(older_len, fbx_budget::SNAPSHOT_COMPRESSED_BYTES_MAX);
+    let second = start_on(&w, &bounded, "b").await;
+    assert_eq!(second.restored_from(), Some(older));
+    assert_eq!(second.passed_over().len(), 1, "{:?}", second.passed_over());
+    assert_eq!(second.passed_over()[0].0, newer);
+    assert!(
+        second.passed_over()[0].1.contains("read bound"),
+        "{:?}",
+        second.passed_over()
+    );
+    assert_eq!(second.engine(), &before);
+    let found = second.check_snapshots().await.expect("check");
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(
+        found[0].0 == newer && found[0].1.contains("read bound"),
+        "{found:?}"
+    );
+}
+
+#[tokio::test]
 async fn a_start_with_every_snapshot_unusable_names_each_one_it_passed_over() {
     let w = world().await;
     let other = world().await;
