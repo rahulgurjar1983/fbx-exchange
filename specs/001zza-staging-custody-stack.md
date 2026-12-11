@@ -104,8 +104,9 @@ so.
   `deploy-cert` job, selected by `deploy/staging` and their own paths in `check/ci_classes.toml`.
 - `check/staging_stack.py` needs an fbx-custody checkout (`FBX_CUSTODY_SRC`), and stops with
   exit 1 without one. The exchange's CI has no read access to the private fbx-custody repository.
-  So it runs on server 1 through `agent-work.sh run-ci`, and is not in PR CI until the owner
-  gives a read-only deploy key (open question 1).
+  So it runs on server 1 through `agent-work.sh run-ci`. It is a server-run check and is not
+  in PR CI: no CI step names it, so a green PR says nothing about it. Its evidence is the
+  server run's log, cited in the PR. (Ruling 2026-12-12: no deploy key for now.)
 
 ## 6. Not in this slice
 
@@ -113,8 +114,9 @@ so.
   operator listener, the bring-up on server 1 and its first sync, the owner's runbook, and a page
   check against the real custody service.
 
-## 7. Open questions for the owner
+## 7. Rulings (2026-12-12)
 
-1. Add a read-only deploy key for fbx-custody to fbx-exchange CI, so that `staging_stack.py`
-   runs in PR CI? Recommended: yes, scoped to a `fetch` step as fbx-custody's CI does for the
-   exchange.
+1. The fbx-custody test harness sets `FBX_RETENTION_DAYS` when it starts the exchange, in its
+   own custody branch; the custody pin then moves to the exchange the staging stack builds.
+2. No fbx-custody deploy key in fbx-exchange CI for now: `check/staging_stack.py` stays a
+   server-run check (section 5).
