@@ -178,6 +178,12 @@
         state: "{{ 'started' if running else 'stopped' }}"
         daemon_reload: true
 
+    - name: The database backup stanza, so the host archives WAL from the stack's first start
+      ansible.builtin.command:
+        argv: ["/opt/fbx/deploy/database-backup.sh", "stanza"]
+      when: running
+      changed_when: false
+
     - name: The backup and sealing timers run with the stack
       ansible.builtin.systemd_service:
         name: "{{ item }}"
