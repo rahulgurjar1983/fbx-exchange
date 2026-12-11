@@ -67,6 +67,10 @@
       FBX_MINIO_IMAGE={{ images['fbx-minio'] }}
       FBX_CHRONY_IMAGE={{ images['fbx-chrony'] }}
       FBX_FRONT_IMAGE={{ images['fbx-front'] }}
+      FBX_POSTGRES_IMAGE={{ images['fbx-postgres'] }}
+      FBX_DATABASE_BACKUP_BUCKET={{ database_backup_bucket }}
+      FBX_DATABASE_BACKUP_REGION={{ backup_region }}
+      FBX_DATABASE_BACKUP_ENDPOINT=s3.{{ backup_region }}.amazonaws.com
       FBX_PRIMARY_BUCKET={{ primary_bucket }}
       FBX_BACKUP_BUCKET={{ backup_bucket }}
       FBX_PRIMARY_REGION={{ primary_region }}

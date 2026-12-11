@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parent.parent
 DEPLOY = ROOT / "deploy"
 AWS = DEPLOY / "aws"
 ORDER = ["compose.yaml", "compose.identity.yaml", "compose.invites.yaml", "compose.cert.yaml", "compose.pilot.yaml",
-         "compose.pilot-identity.yaml"]
+         "compose.pilot-identity.yaml", "compose.backup.yaml", "compose.pilot-backup.yaml"]
 DOMAIN = "pilot.example.test"
 SMTP_FILE = "/run/fbx-secrets/kratos.smtp.yml"
 IDENTITY_SETTINGS = ["FBX_KRATOS_PUBLIC_URL", "FBX_KRATOS_ADMIN_URL", "FBX_CSRF_KEY_FILE", "FBX_PAGE_ORIGIN",
@@ -88,6 +88,10 @@ def host_env(secrets, invites, phase):
         "FBX_MINIO_IMAGE": f"registry.example.test/fbx-minio@{DIGEST}",
         "FBX_CHRONY_IMAGE": f"registry.example.test/fbx-chrony@{DIGEST}",
         "FBX_FRONT_IMAGE": f"registry.example.test/fbx-front@{DIGEST}",
+        "FBX_POSTGRES_IMAGE": f"registry.example.test/fbx-postgres@{DIGEST}",
+        "FBX_DATABASE_BACKUP_BUCKET": "fbx-pilot-database-backup-688090942172-us-west-2-an",
+        "FBX_DATABASE_BACKUP_REGION": "us-west-2",
+        "FBX_DATABASE_BACKUP_ENDPOINT": "s3.us-west-2.amazonaws.com",
         "FBX_PRIMARY_BUCKET": "fbx-pilot-records-primary-688090942172-us-east-1-an",
         "FBX_BACKUP_BUCKET": "fbx-pilot-records-backup-688090942172-us-west-2-an",
         "FBX_PRIMARY_REGION": "us-east-1",
@@ -221,6 +225,27 @@ def archive_expiry_per_phase(models):
                 problems.append(f"production: exchange has FBX_ARCHIVE_EXPIRY_DAYS={env['FBX_ARCHIVE_EXPIRY_DAYS']!r}; production must not carry it")
         elif env.get("FBX_ARCHIVE_EXPIRY_DAYS") != days:
             problems.append(f"{phase}: exchange FBX_ARCHIVE_EXPIRY_DAYS is {env.get('FBX_ARCHIVE_EXPIRY_DAYS')}, not {days}, stack.tf's test_expiry_days")
+    return problems
+
+
+def postgres_archives_its_wal_from_the_registry_image(m):
+    problems = []
+    pg = m["services"].get("postgres", {})
+    if pg.get("image") != f"registry.example.test/fbx-postgres@{DIGEST}":
+        problems.append(f"postgres runs {pg.get('image')}, not FBX_POSTGRES_IMAGE")
+    if pg.get("build"):
+        problems.append("postgres would be built on the host")
+    command = " ".join(pg.get("command") or [])
+    for want in ("archive_mode=on", "archive_command=pgbackrest archive-push %p", "archive_timeout=60"):
+        if want not in command:
+            problems.append(f"postgres runs without {want}")
+    env = pg.get("environment") or {}
+    want = {"PGBACKREST_REPO1_S3_BUCKET": "fbx-pilot-database-backup-688090942172-us-west-2-an", "PGBACKREST_REPO1_S3_REGION": "us-west-2",
+            "PGBACKREST_REPO1_S3_ENDPOINT": "s3.us-west-2.amazonaws.com", "PGBACKREST_REPO1_CIPHER_TYPE": "aes-256-cbc",
+            "PGBACKREST_REPO1_S3_KEY_TYPE": "auto"}
+    for key, value in want.items():
+        if env.get(key) != value:
+            problems.append(f"postgres has {key}={env.get(key)!r}, not {value!r}")
     return problems
 
 
@@ -359,8 +384,9 @@ def main():
                              ("1.3", "pilot_net_joins_identity_admin_and_no_kratos_port_is_published"),
                              ("1.4", "pilot_kratos_alone_reaches_mail_out"),
                              ("1.6", "pilot_phase_settings_come_from_host_env"),
-                             ("1.7", "pilot_certification_exchange_has_the_test_bucket_expiry_and_production_none")):
-            check(number, name, [f"the six files do not merge: {error}"])
+                             ("1.7", "pilot_certification_exchange_has_the_test_bucket_expiry_and_production_none"),
+                             ("1.8", "pilot_postgres_archives_its_wal_from_the_registry_image")):
+            check(number, name, [f"the files do not merge: {error}"])
     else:
         m = models["certification"]
         check("1.1", "pilot_stack_runs_kratos_without_dev_or_mailpit", kratos_without_dev(m))
@@ -370,6 +396,7 @@ def main():
         check("1.6", "pilot_phase_settings_come_from_host_env", phase_from_host_env(models))
         check("1.7", "pilot_certification_exchange_has_the_test_bucket_expiry_and_production_none",
               archive_expiry_per_phase(models))
+        check("1.8", "pilot_postgres_archives_its_wal_from_the_registry_image", postgres_archives_its_wal_from_the_registry_image(m))
     failed = 0
     for number, name, problems in sorted(results):
         if problems:

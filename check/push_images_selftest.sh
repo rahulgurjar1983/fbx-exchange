@@ -46,7 +46,7 @@ FAKE
 chmod +x "$fake/bin/"*
 mkdir -p "$fake/repo/deploy/aws"
 cp "$script" "$root/deploy/aws/Caddyfile.pilot.j2" "$fake/repo/deploy/aws/"
-touch "$fake/repo/deploy/compose.yaml"
+touch "$fake/repo/deploy/compose.yaml" "$fake/repo/deploy/compose.backup.yaml"
 git -C "$fake/repo" init -q
 git -C "$fake/repo" add -A
 git -C "$fake/repo" -c user.name=check -c user.email=check@example.invalid commit -q -m copy
@@ -61,11 +61,11 @@ digest_of() { echo "sha256:$(printf '%s' "fbx-$1" | sha256sum | cut -c1-64)"; }
 
 : > "$fake/log"
 run > "$fake/out" 2>&1 || fail "it refused a first push"
-for service in minio chrony install front; do
+for service in minio chrony install front postgres; do
   grep -qxF "docker-compose-line   $service:" "$fake/log" || fail "its Compose build did not label the $service build"
 done
-[ "$(grep -c "^docker-compose-line  *org\.opencontainers\.image\.revision: \"\{0,1\}$commit\"\{0,1\}$" "$fake/log")" = 4 ] || fail "its Compose build did not set org.opencontainers.image.revision=$commit on the four builds"
-for service in exchange minio chrony front; do
+[ "$(grep -c "^docker-compose-line  *org\.opencontainers\.image\.revision: \"\{0,1\}$commit\"\{0,1\}$" "$fake/log")" = 5 ] || fail "its Compose build did not set org.opencontainers.image.revision=$commit on the five builds"
+for service in exchange minio chrony front postgres; do
   grep -qxF "docker push -q $registry/fbx-$service:$commit" "$fake/log" || fail "it did not push fbx-$service"
   grep -qxF "fbx-$service $registry/fbx-$service@$(digest_of "$service")" "$fake/out" || fail "it did not print fbx-$service's digest"
 done
@@ -73,7 +73,7 @@ done
 : > "$fake/log"
 run > "$fake/out" 2>&1 || fail "it refused tags already in ECR whose label is the commit"
 if grep -q '^docker push \|^docker tag ' "$fake/log"; then fail "it pushed or tagged a tag already in ECR"; fi
-for service in exchange minio chrony front; do
+for service in exchange minio chrony front postgres; do
   grep -qxF "docker pull -q $registry/fbx-$service@$(digest_of "$service")" "$fake/log" || fail "it did not pull fbx-$service by describe-images's digest"
   grep -qE "^docker image inspect .*org\.opencontainers\.image\.revision.* $registry/fbx-$service@$(digest_of "$service")$" "$fake/log" || fail "it did not read fbx-$service's revision label"
   grep -qxF "fbx-$service $registry/fbx-$service@$(digest_of "$service")" "$fake/out" || fail "it did not print fbx-$service's digest for the tag already in ECR"
@@ -120,7 +120,7 @@ git -C "$fake/repo" reset -q --hard "$commit"
 : > "$fake/log"
 run > "$fake/out" 2>&1 || fail "it refused origin git@github.com:rahulgurjar1983/fbx-exchange.git with the commit on origin/main: $(tail -n 1 "$fake/out")"
 echo "PASS push_images_builds_only_a_clean_fbx_exchange_commit_on_origin_main: deploy/aws/push-images.sh refuses an origin not github.com/rahulgurjar1983/fbx-exchange (or none), a dirty tree and a commit not on origin/main before Docker or ECR, and takes the ssh origin form"
-echo "PASS $name: deploy/aws/push-images.sh builds the four images with org.opencontainers.image.revision=<commit> through a Compose file of its own; a tag already in ECR is pulled by describe-images's digest and taken only when its label is the commit (another commit's, an empty or a short label is refused with no push and no image line); a describe-images error other than ImageNotFoundException stops it"
+echo "PASS $name: deploy/aws/push-images.sh builds the five images with org.opencontainers.image.revision=<commit> through a Compose file of its own; a tag already in ECR is pulled by describe-images's digest and taken only when its label is the commit (another commit's, an empty or a short label is refused with no push and no image line); a describe-images error other than ImageNotFoundException stops it"
 
 modes=push_images_pushes_only_images_whose_user_runs_their_helpers
 real_docker="$(command -v docker)"
@@ -151,7 +151,7 @@ caddy="$(sed -n 's/^COPY --from=\(caddy:[^ ]*\) .*/\1/p' "$root/deploy/front/Doc
 fixture() {
   local chronyc_copy="$1" exchange_copy="${2:-COPY --chmod=755 exchange /usr/local/bin/fbx-exchange}" repo="$real/repo"
   rm -rf "$repo"
-  mkdir -p "$repo/deploy/aws" "$repo/deploy/exchange" "$repo/deploy/minio" "$repo/deploy/chrony" "$repo/deploy/front/site/vendor"
+  mkdir -p "$repo/deploy/aws" "$repo/deploy/exchange" "$repo/deploy/minio" "$repo/deploy/chrony" "$repo/deploy/front/site/vendor" "$repo/deploy/postgres"
   cp "$script" "$repo/deploy/aws/"
   if [ -n "${3:-}" ]; then printf '%s\n' "$3" > "$repo/deploy/aws/Caddyfile.pilot.j2"; else cp "$root/deploy/aws/Caddyfile.pilot.j2" "$repo/deploy/aws/"; fi
   cp "$root/deploy/aws/Caddyfile.cert" "$repo/deploy/aws/"
@@ -165,7 +165,8 @@ exec cat "$3"
 STUB
   cp "$repo/deploy/chrony/stub" "$repo/deploy/front/stub"
   printf '#!/bin/sh\nexit 0\n' > "$repo/deploy/minio/stub"
-  chmod 755 "$repo/deploy/exchange/fbx-chronyc" "$repo/deploy/exchange/exchange" "$repo/deploy/exchange/broken" "$repo/deploy/exchange/stub" "$repo/deploy/chrony/stub" "$repo/deploy/front/stub" "$repo/deploy/minio/stub"
+  cp "$repo/deploy/minio/stub" "$repo/deploy/postgres/stub"
+  chmod 755 "$repo/deploy/exchange/fbx-chronyc" "$repo/deploy/exchange/exchange" "$repo/deploy/exchange/broken" "$repo/deploy/exchange/stub" "$repo/deploy/chrony/stub" "$repo/deploy/front/stub" "$repo/deploy/minio/stub" "$repo/deploy/postgres/stub"
   echo 'port 0' > "$repo/deploy/chrony/chrony.conf"
   echo ':80' > "$repo/deploy/front/Caddyfile"
   echo page > "$repo/deploy/front/site/index.html"
@@ -175,6 +176,13 @@ STUB
   printf 'FROM %s\nCOPY --chmod=755 stub /usr/sbin/chronyd\nCOPY chrony.conf /etc/chrony/chrony.conf\nUSER 65532:65532\n' "$base" > "$repo/deploy/chrony/Dockerfile"
   printf 'FROM %s\nCOPY --from=%s /usr/bin/caddy /usr/bin/caddy.pinned\nRUN cp /usr/bin/caddy.pinned /usr/bin/caddy && rm /usr/bin/caddy.pinned\nCOPY Caddyfile /etc/caddy/Caddyfile\nCOPY site /srv/site\nUSER 65532:65532\n' "$base" "$caddy" > "$repo/deploy/front/Dockerfile"
   printf 'FROM %s\nCOPY --chmod=755 stub /usr/local/bin/minio\nCOPY --chmod=755 stub /usr/local/bin/mc\nCOPY --chmod=755 stub /usr/local/bin/fbx-storage-setup\nCOPY journal-policy.json /etc/fbx/journal-policy.json\nUSER 65532:65532\n' "$base" > "$repo/deploy/minio/Dockerfile"
+  printf 'FROM %s\nCOPY --chmod=755 stub /usr/bin/pgbackrest\nCOPY --chmod=755 stub /usr/bin/age\nUSER 999:999\n' "$base" > "$repo/deploy/postgres/Dockerfile"
+  cat > "$repo/deploy/compose.backup.yaml" <<'COMPOSE'
+services:
+  postgres:
+    image: fbx-postgres:${FBX_TAG}
+    build: ./postgres
+COMPOSE
   cat > "$repo/deploy/compose.yaml" <<'COMPOSE'
 services:
   minio:
@@ -196,7 +204,7 @@ COMPOSE
   git -C "$repo" remote add origin https://github.com/rahulgurjar1983/fbx-exchange.git
   git -C "$repo" update-ref refs/remotes/origin/main HEAD
   fixture_commit="$(git -C "$repo" rev-parse HEAD)"
-  for service in exchange minio chrony front; do built+=("fbx-$service:$fixture_commit" "$registry/fbx-$service:$fixture_commit"); done
+  for service in exchange minio chrony front postgres; do built+=("fbx-$service:$fixture_commit" "$registry/fbx-$service:$fixture_commit"); done
 }
 run_under() {
   ( umask "$1"; env -i PATH="$real/bin:$fake/bin:$PATH" HOME="$fake/home" REAL_DOCKER="$real_docker" FAKE_REGISTRY="$registry" FAKE_LOG="$fake/log" FAKE_STORE="$fake/store" FAKE_BUILT="$fake/built" FAKE_ECR_ERROR= bash "$real/repo/deploy/aws/push-images.sh" "$fixture_commit" pilot )
@@ -220,28 +228,28 @@ run_under 077 > "$fake/out" 2>&1 || real_fail "under umask 077 it refused images
 [ "$(mode_in exchange /usr/local/bin/fbx-chronyc)" = 755 ] || real_fail "under umask 077 fbx-chronyc in fbx-exchange is $(mode_in exchange /usr/local/bin/fbx-chronyc), not the 755 git holds"
 [ "$(mode_in chrony /etc/chrony/chrony.conf)" = 644 ] || real_fail "under umask 077 chrony.conf in fbx-chrony is $(mode_in chrony /etc/chrony/chrony.conf), not 644"
 [ "$(mode_in front /srv/site/vendor)" = 755 ] || real_fail "under umask 077 /srv/site/vendor in fbx-front is $(mode_in front /srv/site/vendor), not 755"
-for service in exchange minio chrony front; do
+for service in exchange minio chrony front postgres; do
   grep -qxF "docker push -q $registry/fbx-$service:$fixture_commit" "$fake/log" || real_fail "under umask 077 it did not push fbx-$service"
 done
-echo "PASS $modes: deploy/aws/push-images.sh runs each built image as its own user before any push and refuses all four, naming the image, when fbx-exchange's user cannot run fbx-chronyc (no tag, no push, no image line); run under umask 077 it still builds files at git's modes (fbx-chronyc 755, chrony.conf 644, a site folder 755) and pushes"
+echo "PASS $modes: deploy/aws/push-images.sh runs each built image as its own user before any push and refuses all five, naming the image, when fbx-exchange's user cannot run fbx-chronyc (no tag, no push, no image line); run under umask 077 it still builds files at git's modes (fbx-chronyc 755, chrony.conf 644, a site folder 755) and pushes"
 
 held_check=push_images_checks_the_registrys_image_for_a_tag_already_in_ecr
 held() {
   local service file
-  for service in exchange minio chrony front; do
+  for service in exchange minio chrony front postgres; do
     file="$real/held-$service.Dockerfile"
     sed "$1" "$real/repo/deploy/$service/Dockerfile" > "$file"
     "$real_docker" build -q --label "org.opencontainers.image.revision=$fixture_commit" -t "fake-ecr/fbx-$service:held" -f "$file" "$real/repo/deploy/$service" >/dev/null
     echo "label=$fixture_commit" > "$fake/store/fbx-$service"
   done
-  built+=(fake-ecr/fbx-exchange:held fake-ecr/fbx-minio:held fake-ecr/fbx-chrony:held fake-ecr/fbx-front:held)
+  built+=(fake-ecr/fbx-exchange:held fake-ecr/fbx-minio:held fake-ecr/fbx-chrony:held fake-ecr/fbx-front:held fake-ecr/fbx-postgres:held)
 }
 held_fail() { cat "$fake/log" "$fake/out" 2>/dev/null; echo "FAIL $held_check: $1" >&2; exit 1; }
 
 rm -f "$fake/store/"*
 fixture 'COPY --chmod=755 fbx-chronyc /usr/local/bin/fbx-chronyc'
 held 's|^COPY .*fbx-chronyc.*$|COPY --chmod=700 fbx-chronyc /usr/local/bin/fbx-chronyc|'
-rm -f "$fake/store/fbx-minio" "$fake/store/fbx-chrony" "$fake/store/fbx-front"
+rm -f "$fake/store/fbx-minio" "$fake/store/fbx-chrony" "$fake/store/fbx-front" "$fake/store/fbx-postgres"
 : > "$fake/log"
 if run_under 022 > "$fake/out" 2>&1; then held_fail "it took fbx-exchange:$fixture_commit already in ECR whose fbx-chronyc is mode 700, though its own build is sound"; fi
 if grep -q '^docker push \|^docker tag ' "$fake/log"; then held_fail "it pushed or tagged an image when the fbx-exchange already in ECR cannot run fbx-chronyc"; fi
@@ -256,11 +264,11 @@ held 's|^$||'
 : > "$fake/log"
 run_under 022 > "$fake/out" 2>&1 || held_fail "it refused sound images already in ECR with the commit's label: $(tail -n 3 "$fake/out")"
 if grep -q '^docker push \|^docker tag ' "$fake/log"; then held_fail "it pushed or tagged a tag already in ECR"; fi
-for service in exchange minio chrony front; do
+for service in exchange minio chrony front postgres; do
   grep -q "^docker run .* $registry/fbx-$service@$(digest_of "$service") " "$fake/log" || held_fail "it did not run its check on the registry's fbx-$service by digest"
   grep -qxF "fbx-$service $registry/fbx-$service@$(digest_of "$service")" "$fake/out" || held_fail "it did not print the registry's fbx-$service digest"
 done
-echo "PASS $held_check: for a tag already in ECR deploy/aws/push-images.sh runs the check on the registry's image by the digest it prints, not on its own build; one whose fbx-chronyc is mode 700 is refused before any push or image line (the other three absent from ECR are not pushed either), naming the digest and saying the tag is immutable and a new commit is needed; sound registry images are taken"
+echo "PASS $held_check: for a tag already in ECR deploy/aws/push-images.sh runs the check on the registry's image by the digest it prints, not on its own build; one whose fbx-chronyc is mode 700 is refused before any push or image line (the other four absent from ECR are not pushed either), naming the digest and saying the tag is immutable and a new commit is needed; sound registry images are taken"
 
 runtime=push_images_runs_each_image_as_the_compose_files_do
 runtime_fail() { cat "$fake/log" "$fake/out" 2>/dev/null; echo "FAIL $runtime: $1" >&2; exit 1; }
@@ -300,4 +308,5 @@ for flag in "--read-only" "--cap-drop ALL" "--security-opt no-new-privileges:tru
   grep -qF -- "$flag" <<<"$front_run" || runtime_fail "it ran fbx-front without $flag, which the pilot's compose files set: $front_run"
 done
 if grep -qF -- "--user" <<<"$front_run"; then runtime_fail "it ran fbx-front as another user than the image's, which the compose files keep: $front_run"; fi
+grep -q "^docker run .* fbx-postgres:$fixture_commit -c .*pgbackrest version.*age --version" "$fake/log" || runtime_fail "it did not run pgbackrest and age in fbx-postgres before pushing it"
 echo "PASS $runtime: deploy/aws/push-images.sh runs fbx-exchange as uid 64999 (the host's fbx user stands in: not root, not 65532, not in its group) read-only with no capabilities and refuses one whose fbx-chronyc is 0750 owned by 65532 or whose binary does not run (it needs fbx-exchange's usage line); it adapts the commit's deploy/aws/Caddyfile.pilot.j2 mounted read-only in fbx-front as the image's user and refuses one Caddy rejects; sound images built with the real Caddy and the real template are pushed"

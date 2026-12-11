@@ -5,6 +5,7 @@ mod archive;
 mod db;
 mod error;
 mod reader;
+pub mod restore;
 mod schema;
 mod store;
 #[cfg(feature = "test-util")]

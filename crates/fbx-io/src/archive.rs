@@ -21,6 +21,7 @@ use crate::store::SegmentStore;
 #[derive(Debug, Clone)]
 pub struct Archiver {
     acknowledged: Option<Checkpoint>,
+    unchecked: bool,
 }
 
 impl Archiver {
@@ -34,6 +35,13 @@ impl Archiver {
     /// the next segment's definition (plan 1j section 4.2). Before every statement and get it
     /// checks the lease `db` holds at a tenth of its length (fbx-exchange spec 2), so no gap
     /// between renewals holds more than one of them.
+    ///
+    /// It also refuses, before anything is put, a database behind the archive (the bucket holds
+    /// a segment after the last defined one in its generation, and no recovery record has moved
+    /// the journal to a new generation since, which leaves those segments orphaned) and a journal that has archived nothing while the
+    /// bucket holds another journal's segments (plan 1zp). A bucket that cannot be listed at
+    /// start leaves the second check to the first archive step, so a start still serves into a
+    /// records outage.
     ///
     /// # Errors
     ///
@@ -60,8 +68,15 @@ impl Archiver {
         for key in &tail {
             held.push(Held::read(db, store, *key).await?);
         }
+        let mut unchecked = false;
         let acknowledged = match held.as_slice() {
-            [] => None,
+            [] => {
+                match refuse_another_journal(db, store).await {
+                    Err(e) if e.is_storage() => unchecked = true,
+                    other => other?,
+                }
+                None
+            }
             [only] => only.present.then(|| end(&only.segment)),
             [last, before, ..] => match (last.present, before.present) {
                 (true, true) => Some(end(&last.segment)),
@@ -95,7 +110,13 @@ impl Archiver {
                 }
             },
         };
-        Ok(Self { acknowledged })
+        if let Some(last) = held.first().filter(|last| last.present) {
+            refuse_a_database_behind(db, store, last.segment.key()).await?;
+        }
+        Ok(Self {
+            acknowledged,
+            unchecked,
+        })
     }
 
     /// The last acknowledged record: the end of the unbroken run in the bucket.
@@ -153,6 +174,10 @@ impl Archiver {
         stops: &mut (dyn FnMut(&Segment) -> bool + Send),
         acked: &mut (dyn FnMut(u64) + Send),
     ) -> Result<Option<Stopped>, IoError> {
+        if self.unchecked {
+            refuse_another_journal(db, store).await?;
+            self.unchecked = false;
+        }
         let done = self.acknowledged.map_or(0, |c| c.position.seq());
         unit(db).await?;
         for key in db.segments_from(done.saturating_add(1)).await? {
@@ -193,6 +218,8 @@ impl Archiver {
 /// there, and how many segments it compared and found expired.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WalkPage {
+    from: Option<Checkpoint>,
+    upto: Option<Checkpoint>,
     /// The end of the last segment compared clean or expired, or the mark it started from.
     pub through: Option<Checkpoint>,
     /// The first breach on this page; the walk stops at it.
@@ -203,6 +230,20 @@ pub struct WalkPage {
     pub expired: u64,
     /// Whether the walk has reached `upto`.
     pub done: bool,
+}
+
+impl WalkPage {
+    /// The point before this page, or genesis when absent.
+    #[must_use]
+    pub const fn from(&self) -> Option<Checkpoint> {
+        self.from
+    }
+
+    /// The acknowledged head selected at the start of this walk.
+    #[must_use]
+    pub const fn upto(&self) -> Option<Checkpoint> {
+        self.upto
+    }
 }
 
 impl Archiver {
@@ -228,6 +269,8 @@ impl Archiver {
         now: UtcMicros,
     ) -> Result<WalkPage, IoError> {
         let mut page = WalkPage {
+            from,
+            upto,
             through: from,
             breach: None,
             checked: 0,
@@ -441,4 +484,50 @@ fn end(segment: &Segment) -> Checkpoint {
         Position::new(segment.key().generation(), segment.last()),
         segment.end_hash(),
     )
+}
+
+async fn refuse_a_database_behind(
+    db: &mut JournalDb,
+    store: &SegmentStore,
+    last: SegmentKey,
+) -> Result<(), IoError> {
+    unit(db).await?;
+    if let Some(next) = store.after(last).await? {
+        unit(db).await?;
+        if db
+            .tail()
+            .await?
+            .is_some_and(|tail| tail.position.generation() != last.generation())
+        {
+            return Ok(());
+        }
+        return Err(IoError::chain_break(format!(
+            "the bucket holds segment {next} after {last}, this database's last defined segment: \
+             the database is behind the archive (restored from a backup?), and a start would \
+             write a different record at the same position; run fbx-exchange restore catch-up \
+             (docs/pilot-runbook.md, Recovery)"
+        )));
+    }
+    Ok(())
+}
+
+async fn refuse_another_journal(db: &mut JournalDb, store: &SegmentStore) -> Result<(), IoError> {
+    unit(db).await?;
+    let found: Vec<String> = store
+        .generations()
+        .await?
+        .into_iter()
+        .filter(|generation| !store.beside().contains(generation))
+        .map(|generation| format!("{:032x}", generation.get()))
+        .collect();
+    if found.is_empty() {
+        return Ok(());
+    }
+    Err(IoError::chain_break(format!(
+        "this journal has archived nothing, but the bucket holds segments of generation {}: \
+         empty volumes started against a used bucket would launch a second journal beside it; \
+         restore the database (docs/pilot-runbook.md, Recovery), or, to launch a new journal \
+         beside those on purpose (certification only), name each in FBX_LAUNCH_BESIDE",
+        found.join(", ")
+    )))
 }

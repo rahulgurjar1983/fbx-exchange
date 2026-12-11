@@ -27,6 +27,12 @@
 //!   pass 2). A segment missing past them, counted to the next 00:00 UTC, is expired, not a
 //!   breach (plan 1j section 4.2). Every phase but production needs it, and production refuses
 //!   it, both before anything connects; in production every missing segment is a breach.
+//! - Optional: `FBX_LAUNCH_BESIDE`, comma-separated generations (32 hex digits each) a journal
+//!   that has archived nothing may find in its bucket: earlier journals an operator chose to
+//!   launch beside, after a certification wipe. Without it such a journal refuses a bucket that
+//!   holds any segment, so empty volumes never launch a second journal into a used bucket (plan
+//!   1zp); a journal whose database is behind the bucket refuses too, naming
+//!   `fbx-exchange restore catch-up`. Production refuses the setting.
 //! - `FBX_LISTEN`: the address to serve on. It must be a loopback address: the API is plain
 //!   HTTP and a front on the same machine terminates TLS (spec 1 part 2, Transport). Serve
 //!   mode prints one `listening <SETTING> <address>` line per listener once every bind has
@@ -94,7 +100,7 @@
 //!
 //! The start reads only the archive's last two segments (plan 1j section 4.1). Once it serves,
 //! the background archive walk compares the older segments with the bucket on a read-only
-//! journal connection of its own, after every start and at each 00:00 UTC, and prints
+//! journal connection of its own, after every start and at each UTC hour, and prints
 //! `archive walk: <n> checked, <e> expired, done in <ms> ms` to stderr. A breach it finds is
 //! recorded under the lease, the writer stops, the process exits naming the key, and every
 //! later start refuses on it.
@@ -126,6 +132,20 @@
 //! cannot read. It reads `FBX_ADMIN_URL` (the journal database as its owner),
 //! `FBX_WRITER_ROLE`, `FBX_WRITER_PASSWORD_FILE`, `FBX_BUCKET` and `FBX_RETENTION_DAYS`, with
 //! `FBX_S3_PATH_STYLE` and the AWS SDK's own settings as above.
+//!
+//! `fbx-exchange restore check|catch-up [--generation <32 hex>]` compares the journal database
+//! (`FBX_JOURNAL_URL`, as the writer, while no exchange holds the lease) with the archive
+//! (`FBX_BUCKET`, `FBX_S3_PATH_STYLE`) and prints one JSON line: `state` `level`, `behind`
+//! (segments archived after the database's last defined one) or `ahead` (records not yet in a
+//! segment, never acknowledged), the head as `<generation>:<seq>:<hash>` and the keys. `catch-up`
+//! first appends every archived segment past the database's last one, from the archive alone
+//! with `--generation` on an empty journal (plan 1zp section 3.7); it never deletes a row. Exit 0
+//! level, 3 behind, 4 ahead, 2 refused. `restore suspend-keys` (`FBX_JOURNAL_URL`,
+//! `FBX_KEYS_URL`, `FBX_MASTER_KEY_FILE`) suspends every live API key for the journal's
+//! generation, so none authenticates until its owner confirms it, and prints `{"suspended": n}`.
+//! Every `restore` step first writes the recovery marker into `FBX_DATA_DIR`, which it requires
+//! (plan 1zp section 18); `restore mark` writes only the marker, reads nothing else, and prints
+//! `{"marked": <path>}`.
 //!
 //! `fbx-exchange key create --account new|<32 hex> --scope trade|read [--range <CIDR>]...` makes
 //! an active API key and prints one JSON line, `{"account","id","scope","secret"}`, with the
@@ -188,6 +208,10 @@ const CHECK_FEED_NOT_USABLE: u8 = 2;
 const CHECK_FEED_NO_QUOTE: u8 = 3;
 const CHECK_RECORDS_SETUP: u8 = 2;
 const LAUNCH_TERMS_REFUSED: u8 = 2;
+const RESTORE_REFUSED: u8 = 2;
+const RESTORE_BEHIND: u8 = 3;
+const RESTORE_AHEAD: u8 = 4;
+const RESTORE_USAGE: &str = "usage: fbx-exchange restore check [--generation <32 hex>] | fbx-exchange restore catch-up [--generation <32 hex>] | fbx-exchange restore verify | fbx-exchange restore audit | fbx-exchange restore suspend-keys | fbx-exchange restore mark";
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -200,8 +224,9 @@ async fn main() -> ExitCode {
         ["key", rest @ ..] => key(rest).await.map(|()| ExitCode::SUCCESS),
         ["feedback", rest @ ..] => feedback(rest).await.map(|()| ExitCode::SUCCESS),
         ["check-records", rest @ ..] => check_records(rest).await,
+        ["restore", rest @ ..] => restore(rest).await,
         _ => Err(
-            "usage: fbx-exchange [install | check-feed | key create | key revoke | feedback [--all] | check-records [<generation>:<seq> ...]]"
+            "usage: fbx-exchange [install | check-feed | key create | key revoke | feedback [--all] | check-records [<generation>:<seq> ...] | restore check|catch-up|verify|audit|suspend-keys|mark]"
                 .to_owned(),
         ),
     };
@@ -218,14 +243,22 @@ async fn main() -> ExitCode {
 /// Each configured listener requires its corresponding `FBX_<ROLE>_CA` and
 /// `FBX_<ROLE>_LEAF_KEYS`, a comma-separated list of SHA-256 SPKI hex digests.
 /// `FBX_INTERNAL_CERT` and `FBX_INTERNAL_KEY` name the shared server certificate and key.
+///
+/// `FBX_DATA_DIR` is the writable directory for the archive breach marker and the recovery
+/// marker (`fbx-exchange restore` writes it; see `fbx_api::recovery`). On a certification
+/// journal it defaults to the directory holding `FBX_MASTER_KEY_FILE`; a pilot-rules journal
+/// refuses to start without it (plan 1zp section 18).
 #[expect(clippy::struct_excessive_bools, reason = "one flag for each setting")]
 struct Settings {
     journal_url: String,
     keys_url: String,
     master: MasterKey,
+    data_dir: std::path::PathBuf,
+    data_dir_from: DataDirFrom,
     bucket: String,
     retention: Retention,
     archive_expiry: Option<Duration>,
+    beside: std::collections::BTreeSet<fbx_journal::Generation>,
     faucet: bool,
     make_keys: bool,
     listen: SocketAddr,
@@ -249,6 +282,40 @@ struct Settings {
     open_registration: bool,
     account_open_max: Option<AccountOpenMax>,
     book_open_max: Option<BookOpenMax>,
+}
+
+fn launch_beside(
+    production: bool,
+) -> Result<std::collections::BTreeSet<fbx_journal::Generation>, String> {
+    let Some(value) = setting("FBX_LAUNCH_BESIDE")? else {
+        return Ok(std::collections::BTreeSet::new());
+    };
+    if production {
+        return Err(
+            "FBX_LAUNCH_BESIDE is refused in production: a production bucket holds one \
+                    journal"
+                .to_owned(),
+        );
+    }
+    value
+        .split(',')
+        .map(|hex| {
+            let hex = hex.trim();
+            if hex.len() == 32
+                && hex
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                && let Ok(value) = u128::from_str_radix(hex, 16)
+            {
+                Ok(fbx_journal::Generation::new(value))
+            } else {
+                Err(format!(
+                    "FBX_LAUNCH_BESIDE takes generations, each 32 hex digits, comma-separated: \
+                     {hex:?}"
+                ))
+            }
+        })
+        .collect()
 }
 
 fn setting(name: &str) -> Result<Option<String>, String> {
@@ -507,6 +574,63 @@ fn listener_settings(public: SocketAddr) -> Result<ListenerSettings, String> {
     Ok(ListenerSettings { roles, tls })
 }
 
+/// Where the data directory came from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DataDirFrom {
+    /// `FBX_DATA_DIR` named it.
+    Setting,
+    /// The fallback: the directory holding `FBX_MASTER_KEY_FILE`.
+    MasterKey,
+}
+
+/// The data directory, and where it came from.
+fn data_dir() -> Result<(std::path::PathBuf, DataDirFrom), String> {
+    if let Some(dir) = setting("FBX_DATA_DIR")? {
+        return Ok((std::path::PathBuf::from(dir), DataDirFrom::Setting));
+    }
+    let master_file = required("FBX_MASTER_KEY_FILE")?;
+    Ok((
+        std::path::Path::new(&master_file)
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .to_path_buf(),
+        DataDirFrom::MasterKey,
+    ))
+}
+
+/// Refuses a pilot-rules journal's start when `FBX_DATA_DIR` is unset: its recovery and archive
+/// breach markers must be where the restore wrote them, never in a fallback (plan 1zp section 18).
+fn check_data_dir(pilot_rules: bool, from: DataDirFrom) -> Result<(), String> {
+    if pilot_rules && from == DataDirFrom::MasterKey {
+        return Err(
+            "FBX_DATA_DIR is not set: a pilot-rules journal keeps its recovery and archive breach markers in its own data volume and does not fall back to the master key's directory; set FBX_DATA_DIR (the stack sets /var/lib/fbx)"
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
+fn launches_pilot_rules(launch: &fbx_journal::Record) -> bool {
+    matches!(
+        launch.body,
+        fbx_journal::Body::Launch {
+            custody: Some(ref terms),
+            ..
+        } if terms.is_pilot_rules()
+    )
+}
+
+fn mark_recovering() -> Result<std::path::PathBuf, String> {
+    let dir = setting("FBX_DATA_DIR")?.ok_or_else(|| {
+        "FBX_DATA_DIR must name the exchange's data directory: a restore marks it for the restored exchange to read (plan 1zp section 18)".to_owned()
+    })?;
+    let dir = std::path::PathBuf::from(dir);
+    fbx_api::recovery::mark(&dir)
+        .map_err(|e| format!("the recovery marker in {}: {e}", dir.display()))?;
+    Ok(dir.join(fbx_api::recovery::MARKER))
+}
+
 fn report_line(line: &str) {
     eprintln!("{line}");
 }
@@ -520,6 +644,7 @@ impl Settings {
         let master_hex = std::fs::read_to_string(&master_file)
             .map_err(|e| format!("FBX_MASTER_KEY_FILE {master_file}: {e}"))?;
         let master = MasterKey::from_bytes(hex_bytes("the master key", &master_hex)?);
+        let (data_dir, data_dir_from) = data_dir()?;
         if setting("FBX_GENERATION")?.is_some() {
             return Err(
                 "FBX_GENERATION is not read: a launch draws its own generation (spec 1 Records 2)"
@@ -532,6 +657,7 @@ impl Settings {
         let archive_expiry =
             archive_expiry_for(&environment, setting("FBX_ARCHIVE_EXPIRY_DAYS")?.as_deref())
                 .map_err(|e| e.to_string())?;
+        let beside = launch_beside(production)?;
         let listen = required("FBX_LISTEN")?;
         let public: SocketAddr = listen
             .parse()
@@ -548,9 +674,12 @@ impl Settings {
             journal_url,
             keys_url,
             master,
+            data_dir,
+            data_dir_from,
             bucket: required("FBX_BUCKET")?,
             retention,
             archive_expiry,
+            beside,
             faucet: !production,
             make_keys: !production,
             listen: public,
@@ -783,6 +912,209 @@ async fn check_records(args: &[&str]) -> Result<ExitCode, String> {
     )
 }
 
+fn restore_args(args: &[&str]) -> Result<(bool, Option<fbx_journal::Generation>), String> {
+    let (catch_up, rest) = match args {
+        ["check", rest @ ..] => (false, rest),
+        ["catch-up", rest @ ..] => (true, rest),
+        _ => return Err(RESTORE_USAGE.to_owned()),
+    };
+    let generation = match rest {
+        [] => None,
+        ["--generation", hex] => Some(fbx_journal::Generation::new(u128::from_be_bytes(
+            lower_hex_16("--generation", hex).map_err(|e| format!("{e}; {RESTORE_USAGE}"))?,
+        ))),
+        _ => return Err(RESTORE_USAGE.to_owned()),
+    };
+    Ok((catch_up, generation))
+}
+
+async fn restore(args: &[&str]) -> Result<ExitCode, String> {
+    let refused = |e: String| {
+        eprintln!("fbx-exchange: {e}");
+        Ok(ExitCode::from(RESTORE_REFUSED))
+    };
+    if args == ["mark"] {
+        return match mark_recovering() {
+            Ok(marker) => {
+                println!(
+                    "{}",
+                    serde_json::json!({"marked": marker.display().to_string()})
+                );
+                Ok(ExitCode::SUCCESS)
+            }
+            Err(e) => refused(e),
+        };
+    }
+    if args == ["suspend-keys"] {
+        if let Err(e) = mark_recovering() {
+            return refused(e);
+        }
+        return suspend_keys().await.or_else(refused);
+    }
+    if args == ["verify"] || args == ["audit"] {
+        if let Err(e) = mark_recovering() {
+            return refused(e);
+        }
+        return verify_recovery(args == ["audit"]).await.or_else(refused);
+    }
+    let (catch_up, generation) = match restore_args(args) {
+        Ok(parsed) => parsed,
+        Err(e) => return refused(e),
+    };
+    if let Err(e) = mark_recovering() {
+        return refused(e);
+    }
+    let (url, bucket, path_style) = match (
+        required("FBX_JOURNAL_URL"),
+        required("FBX_BUCKET"),
+        flag("FBX_S3_PATH_STYLE"),
+    ) {
+        (Ok(url), Ok(bucket), Ok(path_style)) => (url, bucket, path_style),
+        (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => return refused(e),
+    };
+    let store = SegmentStore::new(s3_client(path_style, INSTALL_LEASE).await, &bucket)
+        .with_body_limit(bucket_attempt(INSTALL_LEASE));
+    let mut db = match JournalDb::connect(&url, "fbx-exchange-restore", INSTALL_LEASE).await {
+        Ok(db) => db,
+        Err(e) => return refused(format!("FBX_JOURNAL_URL: {e}; stop the exchange first")),
+    };
+    let added = if catch_up {
+        match fbx_io::restore::catch_up(&mut db, &store, generation).await {
+            Ok(added) => added,
+            Err(e) => return refused(format!("catch-up stopped: {e}")),
+        }
+    } else {
+        Vec::new()
+    };
+    let compared = match fbx_io::restore::compare(&db, &store, generation).await {
+        Ok(c) => c,
+        Err(e) => return refused(format!("compare: {e}")),
+    };
+    let tail = db.tail().await.map_err(|e| e.to_string())?;
+    let defined_through = db.last_defined().await.map_err(|e| e.to_string())?;
+    db.release().await.map_err(|e| e.to_string())?;
+    let state = if !compared.archived_after.is_empty() {
+        "behind"
+    } else if tail.is_some_and(|t| t.position.seq() > defined_through) {
+        "ahead"
+    } else {
+        "level"
+    };
+    println!(
+        "{}",
+        serde_json::json!({
+            "state": state,
+            "added": added.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            "last_defined": compared.last_defined.map(|k| k.to_string()),
+            "defined_through": defined_through,
+            "archived_after": compared.archived_after.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            "head": tail.map(restore_checkpoint),
+        })
+    );
+    Ok(match state {
+        "behind" => ExitCode::from(RESTORE_BEHIND),
+        "ahead" => ExitCode::from(RESTORE_AHEAD),
+        _ => ExitCode::SUCCESS,
+    })
+}
+
+fn restore_checkpoint(checkpoint: Checkpoint) -> String {
+    format!(
+        "{:032x}:{}:{}",
+        checkpoint.position.generation().get(),
+        checkpoint.position.seq(),
+        checkpoint.hash
+    )
+}
+
+/// Verifies the archived suffix, or audits from genesis with the exchange stopped.
+async fn verify_recovery(full: bool) -> Result<ExitCode, String> {
+    const MAX_RECORDS: u64 = 350_000;
+    let url = required("FBX_JOURNAL_URL")?;
+    let bucket = required("FBX_BUCKET")?;
+    let path_style = flag("FBX_S3_PATH_STYLE")?;
+    let keep = retention(&required("FBX_ENVIRONMENT")?)?;
+    let store = SegmentStore::new(s3_client(path_style, INSTALL_LEASE).await, &bucket)
+        .with_body_limit(bucket_attempt(INSTALL_LEASE))
+        .with_retention(keep.record);
+    let mut db = JournalDb::connect(&url, "fbx-exchange-restore", INSTALL_LEASE)
+        .await
+        .map_err(|e| format!("FBX_JOURNAL_URL: {e}; stop the exchange first"))?;
+    let verify = async {
+        let reader = fbx_io::ArchiveReader::connect(&url).await?;
+        let now = UtcMicros::new(now_unix_millis().saturating_mul(1_000));
+        if full {
+            Box::pin(fbx_io::restore::audit(&mut db, &reader, &store, now)).await
+        } else {
+            Box::pin(fbx_io::restore::verify(
+                &mut db,
+                &reader,
+                &store,
+                now,
+                MAX_RECORDS,
+            ))
+            .await
+        }
+    };
+    let verified = if full {
+        verify.await.map_err(|e| e.to_string())
+    } else {
+        match tokio::time::timeout(fbx_budget::RECOVERY_VERIFY_BOUND, verify).await {
+            Ok(result) => result.map_err(|e| e.to_string()),
+            Err(_) => Err("recovery verification exceeded 20 minutes".to_owned()),
+        }
+    };
+    let released = db.release().await;
+    let verified = verified?;
+    released.map_err(|e| e.to_string())?;
+    let records =
+        verified.head.position.seq() - verified.from.map_or(0, |mark| mark.position.seq());
+    println!(
+        "{}",
+        serde_json::json!({
+            "checkpoint": verified.from.map(restore_checkpoint), "head": restore_checkpoint(verified.head),
+            "records": records, "segments": verified.segments, "limit": (!full).then_some(MAX_RECORDS),
+        })
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn suspend_keys() -> Result<ExitCode, String> {
+    let url = required("FBX_JOURNAL_URL")?;
+    let keys_url = required("FBX_KEYS_URL")?;
+    let master_file = required("FBX_MASTER_KEY_FILE")?;
+    let master_hex = std::fs::read_to_string(&master_file)
+        .map_err(|e| format!("FBX_MASTER_KEY_FILE {master_file}: {e}"))?;
+    let master = MasterKey::from_bytes(hex_bytes("the master key", &master_hex)?);
+    let db = JournalDb::connect(&url, "fbx-exchange-restore", INSTALL_LEASE)
+        .await
+        .map_err(|e| format!("FBX_JOURNAL_URL: {e}; stop the exchange first"))?;
+    let generation = db
+        .tail()
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "the journal is empty: nothing to recover".to_owned())?
+        .position
+        .generation()
+        .get();
+    db.release().await.map_err(|e| e.to_string())?;
+    let (client, connection) =
+        tokio::time::timeout(CONNECT_TIMEOUT, tokio_postgres::connect(&keys_url, NoTls))
+            .await
+            .map_err(|_e| "FBX_KEYS_URL: no answer in 5 s".to_owned())?
+            .map_err(|e| format!("FBX_KEYS_URL: {e}"))?;
+    tokio::spawn(connection);
+    let suspended = Keys::new(client, master)
+        .suspend_for_recovery(generation)
+        .await
+        .map_err(|e| format!("suspending the keys: {e}"))?;
+    println!(
+        "{}",
+        serde_json::json!({"suspended": suspended, "generation": format!("{generation:032x}")})
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
 enum KeyCommand {
     Create {
         account: Option<[u8; 16]>,
@@ -868,7 +1200,7 @@ async fn feedback(args: &[&str]) -> Result<(), String> {
     let keys_url = required("FBX_KEYS_URL")?;
     let mut watched = tokio::task::JoinSet::new();
     let keys = Keys::new(
-        key_store(&keys_url, &mut watched).await?.0,
+        key_store(&keys_url, &mut watched, false).await?.0,
         MasterKey::from_bytes([0; 32]),
     );
     let listed = keys
@@ -909,7 +1241,7 @@ async fn key(args: &[&str]) -> Result<(), String> {
         .map_err(|e| format!("FBX_MASTER_KEY_FILE {master_file}: {e}"))?;
     let master = MasterKey::from_bytes(hex_bytes("the master key", &master_hex)?);
     let mut watched = tokio::task::JoinSet::new();
-    let keys = Keys::new(key_store(&keys_url, &mut watched).await?.0, master);
+    let keys = Keys::new(key_store(&keys_url, &mut watched, false).await?.0, master);
     match command {
         KeyCommand::Create {
             account,
@@ -1126,13 +1458,23 @@ async fn probe_chronyc(chronyc: &str) -> Result<(), String> {
 }
 
 fn watch_feedback_expiry(
-    keys_url: String,
+    keys_url: &str,
     clock: Arc<SystemClock>,
+    app: &App,
+    finish_schema: bool,
     watched: &mut tokio::task::JoinSet<String>,
 ) {
-    let expiry = fbx_api::support::feedback_expiry(keys_url, clock, report_line);
+    let keys_url = keys_url.to_owned();
+    let handle = app.service_handle();
     watched.spawn(async move {
-        expiry.await;
+        handle.wait_until_recovered().await;
+        if finish_schema {
+            let mut opening = tokio::task::JoinSet::new();
+            if let Err(why) = key_store(&keys_url, &mut opening, false).await {
+                return format!("the key store upgrade after recovery: {why}");
+            }
+        }
+        fbx_api::support::feedback_expiry(keys_url, clock, report_line).await;
         "the feedback expiry stopped".to_owned()
     });
 }
@@ -1193,7 +1535,12 @@ fn take_fetch(
     }
 }
 
-fn announce(listeners: Vec<listeners::Bound>) -> Vec<listeners::Bound> {
+async fn bind_and_announce(s: &Settings) -> Result<Vec<listeners::Bound>, String> {
+    let mut addresses = vec![("FBX_LISTEN", s.listen, None)];
+    for (role, tls) in s.listeners.roles.iter().zip(&s.listeners.tls) {
+        addresses.push((role.name, role.address, Some(Arc::clone(tls))));
+    }
+    let listeners = listeners::bind(addresses).await?;
     let mut out = std::io::stdout().lock();
     for listener in &listeners {
         let _ = writeln!(
@@ -1203,7 +1550,7 @@ fn announce(listeners: Vec<listeners::Bound>) -> Vec<listeners::Bound> {
             listener.address()
         );
     }
-    listeners
+    Ok(listeners)
 }
 
 async fn wait_for_trusted_clock(clock: &SystemClock) {
@@ -1247,9 +1594,17 @@ async fn connect(
 async fn key_store(
     url: &str,
     watched: &mut tokio::task::JoinSet<String>,
+    recovering: bool,
 ) -> Result<(tokio_postgres::Client, fbx_io::Schema), String> {
     let mut client = connect(url, "FBX_KEYS_URL", watched).await?;
-    let schema = tokio::time::timeout(INSTALL_TIMEOUT, Keys::install(&mut client))
+    let install = async {
+        if recovering {
+            Keys::install_for_recovery(&mut client).await
+        } else {
+            Keys::install(&mut client).await
+        }
+    };
+    let schema = tokio::time::timeout(INSTALL_TIMEOUT, install)
         .await
         .map_err(|_e| "FBX_KEYS_URL: the key store's schema was not installed in 15 s".to_owned())?
         .map_err(|e| format!("FBX_KEYS_URL: {e}"))?;
@@ -1329,7 +1684,8 @@ async fn archive_store(s: &Settings) -> Result<(SegmentStore, Option<PilotBucket
     };
     let store = SegmentStore::new(s3, &s.bucket)
         .with_body_limit(bucket_attempt(s.lease))
-        .with_retention(s.retention.record);
+        .with_retention(s.retention.record)
+        .with_beside(s.beside.clone());
     let store = match s.archive_expiry {
         Some(expiry) => store.with_expiry(expiry),
         None => store,
@@ -1469,6 +1825,10 @@ async fn checked_before_the_lease(
     check_backup_position(
         launched.as_ref().is_some_and(fbx_io::launches_mainnet),
         backup,
+    )?;
+    check_data_dir(
+        launched.as_ref().is_some_and(launches_pilot_rules),
+        s.data_dir_from,
     )?;
     let keys = connect(&s.keys_url, "FBX_KEYS_URL", &mut checking).await?;
     tokio::time::timeout(INSTALL_TIMEOUT, Keys::schema(&keys))
@@ -1657,6 +2017,10 @@ async fn leased(
         launched.as_ref().is_some_and(fbx_io::launches_mainnet),
         backup,
     )?;
+    check_data_dir(
+        launched.as_ref().is_some_and(launches_pilot_rules),
+        s.data_dir_from,
+    )?;
     Ok(Ok((db, start, deadline)))
 }
 
@@ -1684,17 +2048,27 @@ async fn opened_after_the_take(
     pilot: Option<&PilotBuckets>,
     (db, deadline): (JournalDb, tokio::time::Instant),
     watched: &mut tokio::task::JoinSet<String>,
-) -> Result<(JournalDb, tokio_postgres::Client, tokio_postgres::Client), StartEnded> {
+    recovering: bool,
+) -> Result<
+    (
+        JournalDb,
+        tokio_postgres::Client,
+        tokio_postgres::Client,
+        bool,
+    ),
+    StartEnded,
+> {
     let (opened, archive) = tokio::join!(
         by(deadline, "FBX_JOURNAL_URL and FBX_KEYS_URL", async {
             #[cfg(feature = "test-util")]
             pause_for_test("take_connect").await?;
             let api_journal = connect(&s.journal_url, "FBX_JOURNAL_URL", watched).await?;
-            let (keys_db, schema) = key_store(&s.keys_url, watched).await?;
+            let (keys_db, schema) = key_store(&s.keys_url, watched, recovering).await?;
             if let Some(line) = schema.ahead_line("key store") {
                 println!("{line}");
             }
-            Ok::<_, String>((api_journal, keys_db))
+            let finish_schema = recovering && schema.database.is_none_or(|v| v < schema.release);
+            Ok::<_, String>((api_journal, keys_db, finish_schema))
         }),
         by(deadline, "the archive checks", check_archive(s, pilot))
     );
@@ -1711,7 +2085,9 @@ async fn opened_after_the_take(
                 })?;
             Err(StartEnded::Failed(format!("after the take: {why}")))
         }
-        (Ok(()), Ok((api_journal, keys_db))) => Ok((db, api_journal, keys_db)),
+        (Ok(()), Ok((api_journal, keys_db, finish_schema))) => {
+            Ok((db, api_journal, keys_db, finish_schema))
+        }
     }
 }
 
@@ -1762,6 +2138,25 @@ async fn start_writer(
     .map_err(|e| format!("the writer: {e}"))
 }
 
+fn followers(
+    clock: &Arc<SystemClock>,
+    coinbase: Coinbase,
+) -> (tokio::task::JoinSet<String>, Arc<FixedFeed>) {
+    let mut watched = tokio::task::JoinSet::new();
+    let chrony = Arc::clone(clock);
+    watched.spawn(async move {
+        follow_chrony(chrony).await;
+        "the chrony follower stopped".to_owned()
+    });
+    let feed = Arc::new(FixedFeed::new(None));
+    let (quotes, feed_clock) = (Arc::clone(&feed), Arc::clone(clock));
+    watched.spawn(async move {
+        follow_feed(coinbase, quotes, feed_clock).await;
+        "the feed follower stopped".to_owned()
+    });
+    (watched, feed)
+}
+
 /// The live writer's limits on new orders from the settings, `FBX_ACCOUNT_OPEN_MAX` and
 /// `FBX_BOOK_OPEN_MAX` (plan 1zu sections 10 and 13); replay never applies them.
 fn live_limits(writer: &mut Writer, s: &Settings) {
@@ -1796,27 +2191,12 @@ async fn run() -> Result<ExitCode, String> {
         s.chronyc.clone(),
         READING_MAX_AGE,
     ));
-    let mut watched = tokio::task::JoinSet::new();
-    let chrony = Arc::clone(&clock);
-    watched.spawn(async move {
-        follow_chrony(chrony).await;
-        "the chrony follower stopped".to_owned()
-    });
-    let feed = Arc::new(FixedFeed::new(None));
-    let (quotes, feed_clock) = (Arc::clone(&feed), Arc::clone(&clock));
-    watched.spawn(async move {
-        follow_feed(coinbase, quotes, feed_clock).await;
-        "the feed follower stopped".to_owned()
-    });
+    let (mut watched, feed) = followers(&clock, coinbase);
     let (store, pilot) = archive_store(&s).await?;
     check_archive(&s, pilot.as_ref()).await?;
     let walk_store = store.clone();
     wait_for_trusted_clock(&clock).await;
-    let mut addresses = vec![("FBX_LISTEN", s.listen, None)];
-    for (role, tls) in s.listeners.roles.iter().zip(&s.listeners.tls) {
-        addresses.push((role.name, role.address, Some(Arc::clone(tls))));
-    }
-    let listeners = announce(listeners::bind(addresses).await?);
+    let listeners = bind_and_announce(&s).await?;
     if let Err(why) = checked_before_the_lease(&s, terms.as_ref(), &backup).await? {
         return Ok(launch_terms_refused(&why));
     }
@@ -1827,17 +2207,24 @@ async fn run() -> Result<ExitCode, String> {
             Ok(leased) => leased,
             Err(why) => return Ok(launch_terms_refused(&why)),
         };
-    let (mut db, api_journal, keys_db) = Box::pin(opened_after_the_take(
+    let recovering = fbx_api::recovery::pending(&s.data_dir)
+        .map_err(|e| format!("checking the FBX_DATA_DIR recovery marker: {e}"))?;
+    let (mut db, api_journal, keys_db, finish_schema) = Box::pin(opened_after_the_take(
         &s,
         pilot.as_ref(),
         (db, deadline),
         &mut watched,
+        recovering,
     ))
     .await?;
     trusted_after_the_take(&mut db, &clock, deadline).await?;
     let epoch = db.epoch();
-    let mut writer = Box::pin(start_writer(db, store, &clock, start)).await?;
+    let mut writer = Box::pin(start_writer(db, store, &clock, start))
+        .await?
+        .with_archive_breach_marker(&s.data_dir)
+        .map_err(|e| format!("FBX_DATA_DIR: {e}"))?;
     live_limits(&mut writer, &s);
+    let recovery = Recovery::of(&s, &writer);
     let config = app_config(&s);
     let keys = Box::pin(fenced_keys(
         keys_db,
@@ -1847,10 +2234,9 @@ async fn run() -> Result<ExitCode, String> {
     ))
     .await?;
     let walk_clock = Arc::clone(&clock);
-    let expiry_clock = Arc::clone(&clock);
-    let app = App::start(
+    let app = App::start_with_recovery(
         writer,
-        clock,
+        Arc::clone(&clock),
         feed,
         service,
         Startup {
@@ -1859,17 +2245,25 @@ async fn run() -> Result<ExitCode, String> {
             config,
             backup,
         },
+        recovering,
     )
     .await?;
     let walk =
         held_for_test(app.archive_walk(s.journal_url.clone(), walk_store, walk_clock, report_line));
-    watch_feedback_expiry(s.keys_url.clone(), expiry_clock, &mut watched);
+    watch_feedback_expiry(&s.keys_url, clock, &app, finish_schema, &mut watched);
     let kratos = s
         .kratos
         .map(|(kratos, _)| (kratos, s.registration_invites, s.open_registration));
-    serve(kratos, s.listeners, listeners, app, watched, walk)
-        .await
-        .map(|()| ExitCode::SUCCESS)
+    serve(
+        kratos,
+        (s.listeners, recovery),
+        listeners,
+        app,
+        watched,
+        walk,
+    )
+    .await
+    .map(|()| ExitCode::SUCCESS)
 }
 
 /// The archive walk, held first at the `archive_walk` test stop point.
@@ -1929,9 +2323,27 @@ fn pause_here_for_test(point: &str) -> Result<(), String> {
     Ok(())
 }
 
+struct Recovery {
+    data_dir: std::path::PathBuf,
+    pilot_rules: bool,
+    rails: Vec<String>,
+    operator_listener: bool,
+}
+
+impl Recovery {
+    fn of(s: &Settings, writer: &Writer) -> Self {
+        Self {
+            data_dir: s.data_dir.clone(),
+            pilot_rules: writer.mainnet(),
+            rails: writer.custody_rails().into_iter().map(|r| r.id).collect(),
+            operator_listener: s.listeners.roles.iter().any(|role| role.name == "OPERATOR"),
+        }
+    }
+}
+
 async fn serve(
     kratos: Option<(Kratos, Option<std::path::PathBuf>, bool)>,
-    settings: ListenerSettings,
+    (settings, recovery): (ListenerSettings, Recovery),
     listeners: Vec<listeners::Bound>,
     app: App,
     mut watched: tokio::task::JoinSet<String>,
@@ -1942,12 +2354,19 @@ async fn serve(
         let proxy = auth_proxy(kratos, &app, invites, open)?;
         public = public.merge(proxy.router());
     }
+    let guard = fbx_api::recovery::Guard::new(
+        &recovery.data_dir,
+        recovery.pilot_rules,
+        recovery.rails,
+        recovery.operator_listener,
+        app.service_handle(),
+    )?;
     let routers = listeners::routers(
-        public,
+        guard.public(public),
         settings.roles.into_iter().map(|role| role.name),
-        &fbx_api::internal::custody_api(app.service_handle()),
-        &fbx_api::internal::operator_api(app.service_handle()),
-        &fbx_api::internal::verifier_api(app.service_handle()),
+        &guard.custody(fbx_api::internal::custody_api(app.service_handle())),
+        &guard.operator(fbx_api::internal::operator_api(app.service_handle())),
+        &guard.verifier(fbx_api::internal::verifier_api(app.service_handle())),
     )?;
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(|e| format!("shutdown signal: {e}"))?;
@@ -1956,7 +2375,11 @@ async fn serve(
     listeners::serve(listeners, routers, async {
         #[cfg(feature = "test-util")]
         pause_for_test("serving").await?;
-        watched.spawn(async move { format!("the archive walk ended: {}", walk.await) });
+        let handle = app.service_handle();
+        watched.spawn(async move {
+            handle.wait_until_recovered().await;
+            format!("the archive walk ended: {}", walk.await)
+        });
         tokio::select! {
             _ = interrupt.recv() => app.shutdown().await,
             _ = terminate.recv() => app.shutdown().await,

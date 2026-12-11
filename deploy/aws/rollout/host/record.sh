@@ -65,7 +65,7 @@ print("TESTER_ACCOUNTS_WITH_OPEN_ORDERS", len({open_[s][0] for s in t_open}))
 PY
 echo "PS:"; docker ps -a --format '{{.Names}} {{.Image}} {{.Status}}'
 echo "EXCH $(docker inspect -f '{{.Config.Image}} {{.State.StartedAt}} {{.RestartCount}}' fbx-exchange-1)"
-echo "DIGESTS:"; grep -E '^FBX_(EXCHANGE|MINIO|CHRONY|FRONT)_IMAGE=' /opt/fbx/host.env
+echo "DIGESTS:"; grep -E '^FBX_(EXCHANGE|MINIO|CHRONY|FRONT|POSTGRES)_IMAGE=' /opt/fbx/host.env
 echo "UNIT $(systemctl is-active fbx-pilot)"
 echo "DF $(df -h / | tail -1)"
 echo DONE

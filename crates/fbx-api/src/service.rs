@@ -1185,16 +1185,25 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
     /// Fails if the writer fails and stops; a bucket that cannot be reached is not an error
     /// here, it becomes a records outage.
     pub async fn step(&mut self) -> Result<(), WriterError> {
+        self.step_with_recovery_gate(true).await
+    }
+
+    pub(crate) async fn step_with_recovery_gate(&mut self, open: bool) -> Result<(), WriterError> {
         self.last_stamp = UtcMicros::new(0);
         self.prune_pending();
         let r = self.read();
         self.observe(&r);
-        self.sample(&r, true).await?;
-        let (sealed, r) = match self.seal(&r, true).await? {
-            Progress::Done(now) => (true, now),
-            Progress::Idle | Progress::Behind => (false, r),
+        let (sealed, r) = if open {
+            self.sample(&r, true).await?;
+            let (sealed, r) = match self.seal(&r, true).await? {
+                Progress::Done(now) => (true, now),
+                Progress::Idle | Progress::Behind => (false, r),
+            };
+            self.snapshot(&r).await?;
+            (sealed, r)
+        } else {
+            (false, r)
         };
-        self.snapshot(&r).await?;
         let due = self
             .last_archive
             .is_none_or(|at| r.mono.saturating_sub(at) >= ARCHIVE_EVERY);
@@ -1622,6 +1631,15 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
     /// As [`Writer::note_walk`].
     pub async fn note_walk(&mut self, page: &fbx_io::WalkPage) -> Result<(), WriterError> {
         self.writer.note_walk(page).await
+    }
+
+    /// As [`Writer::note_cached_walk`], observes a page already covered by the reporting mark.
+    ///
+    /// # Errors
+    ///
+    /// As [`Writer::note_cached_walk`].
+    pub fn note_cached_walk(&mut self, page: &fbx_io::WalkPage) -> Result<(), WriterError> {
+        self.writer.note_cached_walk(page)
     }
 
     /// The writer.

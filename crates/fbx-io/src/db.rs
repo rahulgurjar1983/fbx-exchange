@@ -149,7 +149,8 @@ pub async fn install(admin: &mut Client, role: &str, password: &str) -> Result<S
                             public.fbx_append(bigint, text[]), \
                             public.fbx_define_segment(bigint, bigint, bigint), \
                             public.fbx_custody_lease(bigint, uuid, boolean), \
-                            public.fbx_note_walk(bigint, bigint, bytea, bigint, bytea, text) TO %I', $1::text)",
+                            public.fbx_note_walk(bigint, bigint, bytea, bigint, bytea, text), \
+                            public.fbx_latch_archive_breach(bigint, bigint, bytea, text) TO %I', $1::text)",
             &[
                 &role,
                 &password,
@@ -1089,6 +1090,28 @@ impl JournalDb {
         .await
     }
 
+    /// Latches the first archive breach under the lease, independently of cached walk progress.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the lease is lost or the database refuses the write.
+    pub async fn latch_archive_breach(&mut self, breach: &Breach) -> Result<(), IoError> {
+        self.statement();
+        let first = seq_param(breach.key.first())?;
+        let generation = breach.key.generation().get().to_be_bytes();
+        bounded(self.bounds.statement, async {
+            self.client
+                .execute(
+                    "SELECT fbx_latch_archive_breach($1, $2, $3, $4)",
+                    &[&self.epoch, &first, &generation.as_slice(), &breach.why],
+                )
+                .await
+                .map_err(IoError::from_database)?;
+            Ok(())
+        })
+        .await
+    }
+
     /// When the segment after the one starting at `first` was defined, by the database's clock:
     /// the latest time that segment's put can have been made, as the archiver defines the next
     /// segment only after the put (plan 1j section 4.2). `None` when none follows it.
@@ -1618,11 +1641,11 @@ pub fn launches_mainnet(launch: &Record) -> bool {
     )
 }
 
-fn seq_param(seq: u64) -> Result<i64, IoError> {
+pub(crate) fn seq_param(seq: u64) -> Result<i64, IoError> {
     i64::try_from(seq).map_err(|_e| IoError::invalid("a sequence number above i64::MAX"))
 }
 
-fn seq_value(seq: i64) -> Result<u64, IoError> {
+pub(crate) fn seq_value(seq: i64) -> Result<u64, IoError> {
     u64::try_from(seq).map_err(|_e| IoError::invalid("a negative sequence number"))
 }
 

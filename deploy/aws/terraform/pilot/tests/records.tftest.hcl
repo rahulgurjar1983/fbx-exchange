@@ -798,7 +798,7 @@ run "the_images_come_from_the_pilot_accounts_own_registry" {
   command = plan
   assert {
     condition = (
-      toset(keys(aws_ecr_repository.service)) == toset(["fbx-exchange", "fbx-minio", "fbx-chrony", "fbx-front"]) &&
+      toset(keys(aws_ecr_repository.service)) == toset(["fbx-exchange", "fbx-minio", "fbx-chrony", "fbx-front", "fbx-postgres"]) &&
       alltrue([
         for name, repository in aws_ecr_repository.service :
         repository.name == name && repository.image_tag_mutability == "IMMUTABLE" && repository.image_scanning_configuration[0].scan_on_push

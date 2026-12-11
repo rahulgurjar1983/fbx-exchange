@@ -48,6 +48,7 @@
     mainnet_unavailable: "this exchange does not take this request yet",
     not_enrolled: "your account is not enrolled on this exchange yet; ask the operator",
     owner_wallet: "that address is not on the owner's wallet list, or was added less than 24 hours ago",
+    archive_audit_pending: "the exchange is still checking its archive, so this route stays closed; try again later",
     paused: "this is paused by the exchange; try later",
     rail_closing: "a deposit and withdrawal route is closing, so orders are not taken",
     state: "the request no longer applies: the order or withdrawal has moved on",
@@ -74,6 +75,7 @@
     opening: "your account is being opened",
     stopped: "the exchange is not answering; try again shortly",
     unavailable: "the exchange is not answering; try again shortly",
+    recovering: "The exchange is being restored. Trading and transfers are closed for now.",
   };
   const RESTARTING = "the exchange is restarting; you stay signed in";
   const OUTAGE_WORDS = {
@@ -84,6 +86,7 @@
     paused: "trading paused: records unavailable",
     stopped: RESTARTING,
     unreachable: RESTARTING,
+    recovering: "the exchange is being restored; trading and transfers are closed for now",
   };
 
   const FUNDS_ASSET = "BTC";
@@ -170,6 +173,7 @@
     mainnet_unavailable: "Withdrawals are not open on this exchange.",
     not_enrolled: "Your account is not enrolled for withdrawals yet; tell the operator.",
     owner_wallet: "This address is not on the owner's wallet list, or was added less than 24 hours ago.",
+    archive_audit_pending: "The exchange is still checking its archive, so withdrawals stay closed; try again later.",
     rail_closing: "This withdrawal route is closing.",
     state: "Too late: the withdrawal is already being sent.",
     withdrawal: "There is no such withdrawal.",
@@ -1299,6 +1303,7 @@
           el("button", { type: "submit", text: "Create key" })),
         el("div", { id: "new-key" }),
         el("button", { type: "button", text: "Refresh keys", on: { click: () => once(() => readKeys(false)) } }),
+        el("p", { id: "keys-suspended", hidden: "", text: "Suspended keys cannot access your account. Sign in with your password and authenticator code to re-enable each key you still use. If you revoked a key before the outage, revoke it again. Revoke keys you no longer use or do not recognise." }),
         el("p", { class: "empty", id: "keys-empty", text: "No API keys yet. A key lets a program read or trade for this account." }),
         el("table", { "aria-label": "API keys", id: "keys-table", hidden: "" }, el("thead", {}, el("tr", {}, ...["Key", "Scope", "State", "Ranges", "Addresses", ""].map((h) => el("th", { text: h })))), el("tbody", { id: "keys" }))),
       card("c-feedback", "account",
@@ -3089,11 +3094,12 @@
     const shown = keys.filter((k) => KEY_ID.test(k.id));
     document.getElementById("keys-table").hidden = !shown.length;
     document.getElementById("keys-empty").hidden = shown.length > 0;
+    document.getElementById("keys-suspended").hidden = !shown.some((k) => k.state === "suspended");
     body.replaceChildren(...shown.map((k) => {
       const addresses = Array.isArray(k.addresses) ? k.addresses.map(String) : [];
       const ranges = Array.isArray(k.ranges) ? k.ranges.map(String) : [];
       const buttons = [];
-      if (k.state === "suspended") buttons.push(el("button", { type: "button", text: "Confirm", on: { click: () => once(() => keyAction("POST", `/v1/keys/${k.id}/confirm`, "key confirmed")) } }));
+      if (k.state === "suspended") buttons.push(el("button", { type: "button", text: "Re-enable", on: { click: () => once(() => keyAction("POST", `/v1/keys/${k.id}/confirm`, "key re-enabled")) } }));
       if (addresses.length) buttons.push(el("button", { type: "button", text: "Clear addresses", on: { click: () => once(() => keyAction("DELETE", `/v1/keys/${k.id}/addresses`, "addresses cleared")) } }));
       if (k.state !== "revoked") buttons.push(el("button", { type: "button", text: "Revoke", on: { click: () => once(() => keyAction("DELETE", `/v1/keys/${k.id}`, "key revoked")) } }));
       return el("tr", {},
@@ -3150,6 +3156,11 @@
     if (s !== mine) return;
     if (r.status === 200) {
       say(done);
+      await readKeys(false);
+      return;
+    }
+    if (r.status === 202 && r.data && r.data.done === false) {
+      say("key access ended. The exchange is recording the revocation.");
       await readKeys(false);
       return;
     }

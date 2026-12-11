@@ -172,6 +172,12 @@ impl IoError {
         matches!(self.kind, Kind::Unavailable(_))
     }
 
+    /// The bucket could not be read or written: a timeout, a refused call or a transport error.
+    #[must_use]
+    pub const fn is_storage(&self) -> bool {
+        matches!(self.kind, Kind::Storage(_))
+    }
+
     /// Another writer holds a live lease.
     #[must_use]
     pub const fn is_held(&self) -> bool {

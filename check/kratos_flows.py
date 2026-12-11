@@ -47,12 +47,12 @@ class Client:
         self.set_cookies = []
         self.headers = {}
 
-    def call(self, method, path, body=None, extra=None):
+    def call(self, method, path, body=None, extra=None, *, timeout=30):
         data = None if body is None else json.dumps(body).encode()
         req = urllib.request.Request(self.base + path, data=data, method=method,
                                      headers={"Accept": "application/json", "Content-Type": "application/json", **(extra or {})})
         try:
-            r = self.opener.open(req, timeout=30)
+            r = self.opener.open(req, timeout=timeout)
         except urllib.error.HTTPError as e:
             r = e
         raw = r.read()

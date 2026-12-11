@@ -186,6 +186,25 @@ impl ServiceHandle {
         crate::unavailable::live(self.state.serving())
     }
 
+    pub(crate) fn startup_head(&self) -> Position {
+        self.state.startup_head
+    }
+
+    pub(crate) fn set_recovered(&self, open: bool) {
+        self.state.recovered.send_replace(open);
+    }
+
+    /// Waits until the recovery marker has been cleared by the guard.
+    pub async fn wait_until_recovered(&self) {
+        self.state.wait_until_recovered().await;
+    }
+
+    pub(crate) fn acknowledged_through(&self, at: Position) -> bool {
+        self.acknowledged
+            .borrow()
+            .is_some_and(|head| head.generation() == at.generation() && head.seq() >= at.seq())
+    }
+
     /// The full configured custody lease duration in milliseconds.
     #[must_use]
     pub const fn custody_lease_ms(&self) -> u64 {
@@ -1229,6 +1248,7 @@ struct AppState {
     turns: Arc<Mutex<Vec<(u64, u64)>>>,
     cause: Arc<Mutex<Option<String>>>,
     stop: watch::Sender<bool>,
+    recovered: watch::Sender<bool>,
     ended: watch::Receiver<Option<Ended>>,
     commands: mpsc::Sender<Command>,
     acknowledged: watch::Receiver<Option<Position>>,
@@ -1242,6 +1262,7 @@ struct AppState {
     keys: Keys,
     journal: Client,
     generation: String,
+    startup_head: Position,
     seal_interval_ms: u64,
     custody_lease_ms: u64,
     rate: Mutex<Buckets<AccountId>>,
@@ -1612,6 +1633,7 @@ enum Command {
     },
     NoteWalk {
         page: fbx_io::WalkPage,
+        record: bool,
         reply: oneshot::Sender<Result<(), Walked>>,
     },
     SegmentDefinitions {
@@ -2024,6 +2046,33 @@ impl App {
         C: Clock + Send + Sync + 'static,
         F: Feed + Send + 'static,
     {
+        Box::pin(Self::start_with_recovery(
+            writer, clock, feed, service, startup, false,
+        ))
+        .await
+    }
+
+    /// Starts the app and holds routine background writes until the recovery guard opens.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::start`].
+    ///
+    /// # Panics
+    ///
+    /// As [`Self::start`].
+    pub async fn start_with_recovery<C, F>(
+        writer: Writer,
+        clock: Arc<C>,
+        feed: F,
+        service: ServiceConfig,
+        startup: Startup,
+        recovering: bool,
+    ) -> Result<Self, String>
+    where
+        C: Clock + Send + Sync + 'static,
+        F: Feed + Send + 'static,
+    {
         let Startup {
             keys,
             journal,
@@ -2032,7 +2081,8 @@ impl App {
         } = startup;
         check_start(&writer, &backup, &config)?;
         let rails = writer.custody_rails();
-        let current = writer.head().generation().get();
+        let startup_head = writer.head();
+        let current = startup_head.generation().get();
         let first = generation_first(&journal, current).await?;
         if first.as_deref() == Some("region_loss_recovery") {
             keys.recover(current, &writer.keys())
@@ -2046,8 +2096,7 @@ impl App {
             .map_err(|e| format!("key catch-up: {e}"))?;
         let generation = format!("{current:032x}");
         let (commands, rx) = mpsc::channel(config.request_queue);
-        let wakes = Arc::clone(&clock);
-        let ticks = Arc::clone(&clock);
+        let (wakes, ticks) = (Arc::clone(&clock), Arc::clone(&clock));
         let mono: Mono = Arc::new(move || ticks.monotonic());
         let key_clock = MonoClock(Arc::clone(&mono));
         let seal_interval_ms =
@@ -2066,20 +2115,18 @@ impl App {
                 .await
                 .map_err(|e| format!("key catch-up revocation: {e}"))?;
         }
+        let (recovered, recovery) = watch::channel(!recovering);
         let (out, watches) = Outlets::new(&service, &mono);
         let (stop, stop_rx) = watch::channel(false);
-        let cause = Arc::clone(&out.cause);
-        #[cfg(feature = "test-util")]
-        let turns = Arc::clone(&out.turns);
-        tokio::spawn(run(service, wakes, rx, stop_rx, out));
         let app = Self {
             state: Arc::new(AppState {
                 #[cfg(feature = "test-util")]
                 answer_wait_for_test: Mutex::new(None),
                 #[cfg(feature = "test-util")]
-                turns,
-                cause,
+                turns: Arc::clone(&out.turns),
+                cause: Arc::clone(&out.cause),
                 stop,
+                recovered,
                 ended: watches.ended,
                 commands,
                 acknowledged: watches.acknowledged,
@@ -2093,6 +2140,7 @@ impl App {
                 keys,
                 journal,
                 generation,
+                startup_head,
                 seal_interval_ms,
                 custody_lease_ms,
                 rate: Mutex::new(Buckets::default()),
@@ -2115,6 +2163,7 @@ impl App {
                 feedback: crate::sign_up::EndpointLimits::new(&key_clock),
             }),
         };
+        tokio::spawn(run(service, wakes, rx, stop_rx, out, recovery));
         app.resume_provisioning()
             .await
             .map_err(|e| format!("key provisioning: {e}"))?;
@@ -2141,9 +2190,15 @@ impl AppState {
         }
     }
 
+    async fn wait_until_recovered(&self) {
+        let mut recovered = self.recovered.subscribe();
+        let _ = recovered.wait_for(|open| *open).await;
+    }
+
     fn revoke(self: &Arc<Self>, id: [u8; 16], account: AccountId, position: Option<Position>) {
         let state = Arc::clone(self);
         tokio::spawn(async move {
+            state.wait_until_recovered().await;
             let position = if let Some(position) = position {
                 position
             } else {
@@ -2174,6 +2229,7 @@ impl AppState {
     fn change_scopes(self: &Arc<Self>, change: crate::keys::PendingChange) {
         let state = Arc::clone(self);
         tokio::spawn(async move {
+            state.wait_until_recovered().await;
             let id = change.id;
             let position = if let Some(position) = change.position {
                 position
@@ -2225,6 +2281,7 @@ impl AppState {
     fn provision(self: &Arc<Self>, id: [u8; 16]) {
         let state = Arc::clone(self);
         tokio::spawn(async move {
+            state.wait_until_recovered().await;
             let Ok(rows) = state.keys.pending_creations().await else {
                 return;
             };
@@ -2313,16 +2370,16 @@ impl App {
     /// The background archive walk (plan 1j section 4.2).
     ///
     /// Each walk connects a read-only, lease-free reader to `journal_url`, reads the walk's
-    /// recorded mark and asks the service loop for the writer's acknowledged point, then
-    /// compares every segment between them with
+    /// reporting cache and asks the service loop for the writer's acknowledged point, then
+    /// compares every segment from genesis on startup or from this process's last verified point with
     /// `store`, a page of `REPLAY_CHUNK` keys at a time, never the segment in flight, judging
     /// expiry by `clock`; a page on an untrusted reading fails the walk. Only each
     /// page's verdict goes through the service loop, which records it under the lease, so no
-    /// bucket read holds up a request or a seal. It walks once at once, then at each 00:00 UTC
+    /// bucket read holds up a request or a seal. It walks once at once, then at each UTC hour
     /// by `clock`; a walk that fails short of a breach is tried again after
     /// `ARCHIVE_WALK_RETRY`. Each walk ends with `archive walk: <n> checked, <e> expired, done
     /// in <ms> ms` to `report`. It ends, giving why, once the writer has stopped, as it does
-    /// right after a breach is recorded.
+    /// right after a breach is recorded. A complete audit publishes an archive checkpoint.
     pub fn archive_walk<C: Clock + 'static>(
         &self,
         journal_url: String,
@@ -2332,10 +2389,23 @@ impl App {
     ) -> impl Future<Output = String> + Send + 'static {
         let commands = self.state.commands.clone();
         async move {
+            let mut from = None;
+            let mut complete_prefix = true;
             loop {
                 let began = clock.monotonic();
-                let wait = match walk_once(&commands, &journal_url, &store, &clock).await {
-                    Ok((checked, expired)) => {
+                let wait = match walk_once(
+                    &commands,
+                    &journal_url,
+                    &store,
+                    &clock,
+                    from,
+                    complete_prefix,
+                )
+                .await
+                {
+                    Ok((checked, expired, through)) => {
+                        from = through;
+                        complete_prefix &= expired == 0;
                         let took = clock.monotonic().saturating_sub(began).as_millis();
                         report(&format!(
                             "archive walk: {checked} checked, {expired} expired, done in {took} ms"
@@ -2529,7 +2599,7 @@ fn gate_answer(
     lease_until: Duration,
 ) -> Result<(), ApiError> {
     match gate_state(gate, now, beat, lease_until) {
-        Serving::Stopped | Serving::Standby => Err(ApiError::stopped()),
+        Serving::Stopped | Serving::Standby | Serving::Recovering => Err(ApiError::stopped()),
         Serving::Paused => Err(Refusal::RecordsUnavailable.into()),
         Serving::Serving | Serving::Resuming => Ok(()),
     }
@@ -2780,8 +2850,8 @@ fn until_next_walk(now: fbx_journal::UtcMicros) -> Duration {
     let next = now
         .get()
         .checked_div(every)
-        .and_then(|days| days.checked_add(1))
-        .and_then(|days| days.checked_mul(every))
+        .and_then(|hours| hours.checked_add(1))
+        .and_then(|hours| hours.checked_mul(every))
         .unwrap_or(u64::MAX);
     Duration::from_micros(next.saturating_sub(now.get()))
 }
@@ -2791,7 +2861,9 @@ async fn walk_once<C: Clock>(
     journal_url: &str,
     store: &SegmentStore,
     clock: &C,
-) -> Result<(u64, u64), Walked> {
+    mut from: Option<fbx_journal::Checkpoint>,
+    complete_prefix: bool,
+) -> Result<(u64, u64, Option<fbx_journal::Checkpoint>), Walked> {
     let ended = |_e| Walked::Stopped("the service loop has ended".to_owned());
     let failed = |e: fbx_io::IoError| Walked::Failed(e.to_string());
     let reader = fbx_io::ArchiveReader::connect(journal_url)
@@ -2803,7 +2875,12 @@ async fn walk_once<C: Clock>(
         .await
         .map_err(|_e| Walked::Stopped("the service loop has ended".to_owned()))?;
     let upto = answer.await.map_err(ended)?.map_err(Walked::Stopped)?;
-    let mut from = reader.walk_mark().await.map_err(failed)?.through;
+    let cached = reader
+        .walk_mark()
+        .await
+        .map_err(failed)?
+        .through
+        .map_or(0, |mark| mark.position.seq());
     let (mut checked, mut expired) = (0_u64, 0_u64);
     loop {
         let (now, health) = clock.reading();
@@ -2821,15 +2898,40 @@ async fn walk_once<C: Clock>(
         let done = page.done;
         let through = page.through;
         if through != from || breached {
+            let record = breached || through.is_some_and(|mark| mark.position.seq() > cached);
             let (reply, answer) = oneshot::channel();
             commands
-                .send(Command::NoteWalk { page, reply })
+                .send(Command::NoteWalk {
+                    page,
+                    record,
+                    reply,
+                })
                 .await
                 .map_err(|_e| Walked::Stopped("the service loop has ended".to_owned()))?;
             answer.await.map_err(ended)??;
         }
-        if done || breached {
-            return Ok((checked, expired));
+        if done {
+            if through != upto {
+                return Err(Walked::Failed(
+                    "the audit did not reach the acknowledged head".to_owned(),
+                ));
+            }
+            if let Some(mark) = through.filter(|_| complete_prefix && expired == 0) {
+                let (at, health) = clock.reading();
+                if health.is_fault() {
+                    return Err(Walked::Failed(
+                        "the checkpoint time is untrusted".to_owned(),
+                    ));
+                }
+                let key = reader
+                    .segment_ending_at(mark.position)
+                    .await
+                    .map_err(failed)?;
+                Box::pin(store.publish_audit_checkpoint(mark, key, at))
+                    .await
+                    .map_err(failed)?;
+            }
+            return Ok((checked, expired, through));
         }
         from = through;
     }
@@ -2851,6 +2953,7 @@ async fn run<C: Clock + 'static, F: Feed>(
     mut rx: mpsc::Receiver<Command>,
     mut stop: watch::Receiver<bool>,
     out: Outlets,
+    recovered: watch::Receiver<bool>,
 ) {
     let mut pending: Vec<PendingAnswer> = Vec::new();
     let mut stopped = false;
@@ -2867,7 +2970,8 @@ async fn run<C: Clock + 'static, F: Feed>(
         let mut busy = false;
         if !stopped && clock.monotonic() >= next_wake {
             busy = true;
-            if let Err(e) = service.step().await {
+            let open = *recovered.borrow();
+            if let Err(e) = service.step_with_recovery_gate(open).await {
                 *out.cause.lock().unwrap_or_else(PoisonError::into_inner) = Some(e.to_string());
                 stopped = true;
             }
@@ -3276,8 +3380,17 @@ async fn dispatch<C: Clock + 'static, F: Feed>(
         Command::WalkUpto { reply } => {
             let _ = reply.send(Ok(service.writer().acknowledged()));
         }
-        Command::NoteWalk { page, reply } => {
-            let noted = service.note_walk(&page).await.map_err(|e| {
+        Command::NoteWalk {
+            page,
+            record,
+            reply,
+        } => {
+            let result = if record {
+                service.note_walk(&page).await
+            } else {
+                service.note_cached_walk(&page)
+            };
+            let noted = result.map_err(|e| {
                 let why = e.to_string();
                 if service.writer().is_stopped() {
                     *cause.lock().unwrap_or_else(PoisonError::into_inner) = Some(why.clone());
@@ -4877,6 +4990,9 @@ impl From<Refusal> for ApiError {
                     fbx_server::Reason::NotOwnerWallet => (StatusCode::CONFLICT, "owner_wallet"),
                     fbx_server::Reason::Mainnet => (StatusCode::CONFLICT, "mainnet_unavailable"),
                     fbx_server::Reason::FaucetClosed => (StatusCode::CONFLICT, "faucet_closed"),
+                    fbx_server::Reason::ArchiveAuditPending => {
+                        (StatusCode::CONFLICT, "archive_audit_pending")
+                    }
                     fbx_server::Reason::BookFull => (StatusCode::CONFLICT, "book_full"),
                     fbx_server::Reason::TooManyOpen => (StatusCode::CONFLICT, "too_many_open"),
                     fbx_server::Reason::QueueFull => (StatusCode::CONFLICT, "queue_full"),

@@ -34,9 +34,8 @@ pub const SAMPLE_EVERY: Duration = ms(60_000);
 pub const SNAPSHOT_EVERY: Duration = ms(3_600_000);
 /// How long after a failed snapshot the writer tries again (spec 1 Records 6).
 pub const SNAPSHOT_RETRY: Duration = ms(60_000);
-/// How far apart the background archive walk runs: after every start, then at each 00:00 UTC,
-/// with the midnight snapshot (plan 1j section 4.2).
-pub const ARCHIVE_WALK_EVERY: Duration = ms(86_400_000);
+/// The background archive walk runs after every start and at each UTC hour (plan 1zp section 10).
+pub const ARCHIVE_WALK_EVERY: Duration = ms(3_600_000);
 /// How long after a walk that failed short of a breach (a database or bucket error) it tries
 /// again (plan 1j section 4.2).
 pub const ARCHIVE_WALK_RETRY: Duration = ms(60_000);
@@ -79,6 +78,10 @@ pub const RETRY_AFTER_OUTAGE: Duration = RECORDS_OUTAGE;
 pub const RETRY_AFTER_HELD: Duration = ms(60_000);
 /// How long a key creation waits for delivery (spec 1k section 3).
 pub const KEY_DELIVERY_WAIT: Duration = ms(6_000);
+/// How long a recovery that checks only the last checkpoint waits for its verification (plan 1zp).
+pub const RECOVERY_VERIFY_BOUND: Duration = ms(1_200_000);
+/// How often a restore renews its lease while a long step runs (plan 1zp).
+pub const RESTORE_RENEW_EVERY: Duration = ms(1_000);
 /// The most missed scheduled times one step journals.
 pub const SKIPS_PER_STEP: usize = 1_000;
 /// The most `seal_skipped` records one transaction journals, so a catch-up after a long outage
@@ -361,6 +364,8 @@ pub enum Op {
     Statement,
     /// One bucket get, its body included.
     BucketGet,
+    /// One page of a bucket listing.
+    BucketList,
     /// One bucket put, the get after a 412 included.
     BucketPut,
     /// One chrony read.
@@ -376,7 +381,7 @@ pub enum Op {
 pub const fn op_bound(op: Op, lease: Duration) -> Duration {
     match op {
         Op::Statement => STATEMENT_BOUND,
-        Op::BucketGet => bucket_get(lease),
+        Op::BucketGet | Op::BucketList => bucket_get(lease),
         Op::BucketPut => bucket_put(lease),
         Op::ChronyRead => CHRONY_READ_BOUND,
         Op::Decode => DECODE_BOUND,
@@ -410,6 +415,7 @@ const COMMIT: Step = step(Threshold::Commit, Op::Statement);
 const CHRONY: Step = step(Threshold::Commit, Op::ChronyRead);
 const UNIT: Step = step(Threshold::Unit, Op::Statement);
 const GET: Step = step(Threshold::Unit, Op::BucketGet);
+const LIST: Step = step(Threshold::Unit, Op::BucketList);
 const PUT: Step = step(Threshold::Unit, Op::BucketPut);
 const TRUST: Step = step(Threshold::Unit, Op::ChronyRead);
 const STAMP: Step = step(Threshold::Renewal, Op::ChronyRead);
@@ -449,7 +455,7 @@ pub const PATHS: &[Path] = &[
     },
     Path {
         name: "reconcile",
-        steps: &[UNIT, GET],
+        steps: &[UNIT, GET, LIST],
     },
     Path {
         name: "start",
