@@ -1,0 +1,120 @@
+# Plan 1zza: a disposable staging stack with the real custody service
+
+Status: plan, draft 1, 2026-12-12. Class B (deploy tooling). It changes no market rule, no record
+kind, no API route and no pilot file. Lines are read at fbx-exchange `5b4d9e6d` (main) and
+fbx-custody `7febc6b` (main).
+
+## Why
+
+The owner has never made a deposit and a withdrawal himself. The pilot cannot show it yet: it runs
+journal format 1, with no custody terms. This plan builds a staging stack that he can bring up
+shortly before a session and wipe after it. It runs on DL380 server 1 (192.168.68.131), which we
+own, and he reaches it through an SSH tunnel. It needs no DNS, no AWS and no pilot wipe. On the
+Funds screen he asks for a BTC testnet4 deposit address, deposits, watches the confirmations, sees
+the balance, withdraws, and sees the txid.
+
+This plan is slice 1: the Compose overlay, the up and wipe scripts, and their checks. Later slices
+cover house funding on testnet4, the bring-up on server 1, and the owner's runbook.
+
+## 1. What exists, and what was measured
+
+| # | Fact | Command | Answer |
+|---|---|---|---|
+| 1 | The local stack | `deploy/compose.yaml`, `deploy/compose.identity.yaml` | Postgres, MinIO, chrony, exchange, front, Kratos and mailpit; page on `127.0.0.1:${FBX_PORT-8080}` |
+| 2 | The page check's funds overlay | `docker compose -f deploy/compose.yaml -f deploy/compose.identity.yaml -f check/page_e2e.funds.compose.yaml config -q` | `service "page-test" has neither an image nor a build context`: it cannot be merged without `check/page_e2e.compose.yaml`, so the staging overlay repeats its exchange part (terms and listeners) and drops the fake custody driver |
+| 3 | The terms file | `deploy/aws/launch-terms.sh` | writes `$FBX_PILOT_CONFIG/pilot-launch-terms.json` (0600) from two Ed25519 operator keys; one rail, `BTC/bitcoin-testnet4`, minimum 10000 sats |
+| 4 | The node URL rule | fbx-custody `crates/fbx-custody-service/src/lib.rs` `Settings::from_env` | `FBX_BITCOIN_RPC_URL` must be `http` on `127.0.0.1`, `[::1]` or `localhost`: the custody container shares the node container's network namespace |
+| 5 | The test mode | fbx-custody `crates/fbx-custody-node/src/lib.rs` `BitcoinNode::open` | without `FBX_BITCOIN_PILOT` it loads `FBX_BITCOIN_WALLET` or creates it, unencrypted; it refuses a node without `-blockfilterindex`, and a wallet born below the node's prune height |
+| 6 | The launch hash | fbx-custody `Settings::check_journal`; `deploy/pilot-cert/rollout.sh` `w6` | the service refuses a journal whose `launch` is not `FBX_CUSTODY_JOURNAL`; the pilot reads it from `GET /internal/v1/journal` with the custody leaf |
+| 7 | The custody pin | fbx-custody `grep commit= check/exchange.sh` on main | `1e431f8c` (the scoping note said `29649ea4`); the pilot runs `6795c492` (`deploy/aws/pilot-release`); 81 commits apart (`git log --oneline 1e431f8c..6795c492 \| wc -l`), `internal.rs` among them |
+| 8 | The pilot node's settings | `deploy/pilot-cert/ansible/cert.json` | prune 30000 MiB, dbcache 300, maxmempool 50, RPC 48332, fee cap 5000, watch 144 blocks |
+| 9 | Bitcoin Core | fbx-custody `check/bitcoind.sh` | 30.2, `bitcoin-30.2-x86_64-linux-gnu.tar.gz`, SHA-256 `6aa7bb4f...72f75d8` |
+| 10 | `/v1/rails` | `crates/fbx-api/src/http.rs` `rails` | needs a key with the `read` scope; `fbx-exchange key create --account new --scope read` makes one |
+| 11 | Plan id | `git ls-tree origin/plan/bounded-snapshot specs/` | `001zz` is taken by PR #386, so this plan is `001zza` |
+
+## 2. Build or buy
+
+- **Compose, reused.** The local stack already runs every exchange part. The overlay adds two
+  services to it. There is no new orchestrator.
+- **Bitcoin Core image.** A web search (2026-12-12, "Bitcoin Core official Docker image") found
+  no image that the Bitcoin Core project itself publishes. `bitcoin/bitcoin` on Docker Hub is
+  built from a contributor's repository (`willcl-ark/bitcoin-core-docker`), and the rest are
+  third-party. The overlay builds its own image from the release tarball. It uses the SHA-256 pin
+  that fbx-custody CI already uses (fact 9), on the pinned Debian base of `deploy/minio`.
+- **Why not a second AWS host.** A host costs money each month (plan 1zb fact 10), and it needs
+  DNS, certificates and AWS writes. It would also share an account with the pilot. Server 1 is
+  ours, idle between rehearsals, and reached by an SSH tunnel. A wipe there touches nothing of
+  the pilot's.
+
+## 3. The design
+
+`deploy/staging/compose.staging.yaml` goes on top of `compose.yaml` and `compose.identity.yaml`:
+
+- **exchange**: `FBX_LAUNCH_TERMS`, the custody and operator listeners (page check pattern), and
+  the TLS files from the stack's state folder. Ports 9443 and 9444 are published on `127.0.0.1`
+  only. `FBX_SEAL_INTERVAL_MS` is 500, as on the pilot.
+- **bitcoind**: our image; testnet4, `prune=30000`, `blockfilterindex=1`, RPC on 127.0.0.1 alone.
+  The cookie goes on a tmpfs volume shared with custody. Chain data goes on the external volume
+  `${FBX_STAGING_CHAIN_VOLUME}`, which `up.sh` creates and a wipe keeps.
+- **custody**: the real `fbx-custody-service` image in test mode, in the bitcoind container's
+  network namespace (fact 4). It reaches the exchange at `https://exchange:9443`. Its wallet is
+  named after the launch hash, so each journal starts with a fresh wallet born after the prune
+  height (fact 5).
+
+`deploy/staging/compose.staging-regtest.yaml` is the CI variant. It runs bitcoind on regtest with
+no pruning, and the custody rail is `BTC/bitcoin-regtest`.
+
+`deploy/staging/up.sh [testnet4|regtest]` and `deploy/staging/wipe.sh [testnet4|regtest]`:
+
+- The Compose project is `fbx-staging`, or `fbx-staging-<suffix>` from `COMPOSE_PROJECT_NAME`.
+  Any other name is refused before any Docker call, so the scripts cannot reach the pilot or
+  cert stacks (`fbx`). They pass `-p` and every `-f` themselves.
+- Every tool is checked first. A missing tool stops the script with exit 1.
+- State lives in `${FBX_STAGING_ROOT:-$HOME/.local/state}/<project>`. It holds the secrets
+  (`deploy/make-secrets.sh`), throwaway operator keys, the terms (`deploy/aws/launch-terms.sh`;
+  the regtest variant swaps the rail), the throwaway TLS files, and `launch`.
+- `up`: make what is missing, then start the stack without custody. Read the launch hash from
+  `GET /internal/v1/journal` with the custody leaf (the custody reads the journal from its first
+  record). Keep it, or refuse if it differs from the kept one. Then start custody.
+- `wipe`: `down -v` (journal, identities, mail), then remove the state folder. The chain volume
+  is kept.
+
+**The 24 h limit.** A journal with custody terms (format 2) must not run longer than about 24 h.
+The records snapshot of a format-2 journal uses encoding 4, which takes too long past about
+200,000 batches (issue #384, plan 1zz). At 500 ms a seal, that is 172,800 batches a day. So the
+stack comes up shortly before a session and is wiped after it. The runbook (a later slice) says
+so.
+
+## 4. Acceptance examples
+
+| Id | Given / when | Then | Check |
+|---|---|---|---|
+| A1 | fbx-custody's `check/exchange.sh` pins `6795c492`; `check/image_run.sh` on regtest | `PASS: the image ... holds the lease and passes`. A real incompatibility stops the slice and is reported | custody `check/image_run.sh` (server 1) |
+| B1 | the four files merged for testnet4 | bitcoind runs testnet4 with `prune=30000`, `blockfilterindex=1`, RPC bound to 127.0.0.1; chain on the external volume; custody in bitcoind's namespace with `FBX_CUSTODY_RAILS=BTC/bitcoin-testnet4`, the RPC on 127.0.0.1:48332 and no `FBX_BITCOIN_PILOT`; exchange with the terms and both listeners, 9443/9444 published on 127.0.0.1 alone, seal 500 ms; no service publishes on any other address; project `fbx-staging` | `check/staging_compose.py` |
+| B2 | the regtest variant merged | the same, with `-regtest`, no prune, rail `BTC/bitcoin-regtest`, RPC 18443 | `check/staging_compose.py` |
+| B3 | the regtest variant brought up by `up.sh regtest` with the real custody image | `/v1/rails` with a read key lists exactly the terms' rails and minimums, and custody prints `lease held` | `check/staging_stack.py` |
+| C1 | `COMPOSE_PROJECT_NAME` is `fbx`, `fbx-pilot`, `fbx-cert` or `staging` | `up.sh` and `wipe.sh` exit 2 with `refused`, and Docker is never called | `check/staging_up_selftest.sh` |
+| C2 | a required tool (`openssl`, `docker`, `python3`, `curl`) is not on PATH | exit 1, naming it | `check/staging_up_selftest.sh` |
+| C3 | `up` run twice | the second run exits 0 with the same launch hash, terms, operator keys and TLS files | `check/staging_stack.py` |
+| C4 | `wipe` | the journal and identity volumes and the state folder are gone; the chain volume is still there; a new `up` gives a new launch hash | `check/staging_stack.py` |
+
+## 5. Checks and CI
+
+- `check/staging_compose.py` and `check/staging_up_selftest.sh` start nothing. They run in the
+  `deploy-cert` job, selected by `deploy/staging` and their own paths in `check/ci_classes.toml`.
+- `check/staging_stack.py` needs an fbx-custody checkout (`FBX_CUSTODY_SRC`), and stops with
+  exit 1 without one. The exchange's CI has no read access to the private fbx-custody repository.
+  So it runs on server 1 through `agent-work.sh run-ci`, and is not in PR CI until the owner
+  gives a read-only deploy key (open question 1).
+
+## 6. Not in this slice
+
+- House funding on testnet4 (testnet4-wallet.sh's funder), the house address posting through the
+  operator listener, the bring-up on server 1 and its first sync, the owner's runbook, and a page
+  check against the real custody service.
+
+## 7. Open questions for the owner
+
+1. Add a read-only deploy key for fbx-custody to fbx-exchange CI, so that `staging_stack.py`
+   runs in PR CI? Recommended: yes, scoped to a `fetch` step as fbx-custody's CI does for the
+   exchange.
