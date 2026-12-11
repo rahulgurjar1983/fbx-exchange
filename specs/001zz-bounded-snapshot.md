@@ -1,6 +1,7 @@
 # Plan 1zz: a records snapshot that stops growing (#384 part 1)
 
-Status: plan, revision 3, 2026-12-11. Nothing here is built. Review 1
+Status: plan, revision 3, 2026-12-11. S0 and S1 (S1a, S1b) are built on branch
+`feat/1zz-s0-s1-snapshot` (section 5.1); R, S2 and S3 are not. Review 1
 (`384-plan-codex-terra1.txt`) said BUILD AFTER S2's switch and rollback, complete pruning and
 recovery, and S1's rollback and fallback; revision 2 answered it. Review 2
 (`384-plan-codex-terra2-findings.txt`) said BUILD AFTER S0's retry, an abuse bound brought
@@ -324,6 +325,38 @@ If snapshots stop before release 1 ships:
   :00 (CloudWatch, read-only); swap in use or an OOM kill; and on the rig, the same put and encode
   timed on a t3.small and on a t3.medium and an m7i.large with the same image. If none of the
   pilot counters move, a larger instance buys nothing and S1 is the only short path.
+
+### 5.1 S0 and S1 as built, and their rollout (2026-12-11)
+
+- **The switch is a setting, not a build.** One image carries S0, S1a and S1b.
+  `FBX_COMPRESSED_SNAPSHOTS` unset or `false` is S1a: every start and the drill read a
+  position's `.z` object first and then its old key, and the writer writes the old key.
+  `true` is S1b: the writer writes `.z`. The journal record is byte-equal either way. So the
+  plan's two releases are this image twice, and the rehearsed rollback from S1b to S1a is the
+  setting removed and a restart.
+- **Rollout input, release 1 (S0 + S1a):** the new commit only; no new setting
+  (`expected_new_settings: []`) and no changed file beyond what the release itself changes.
+  Rollback below it is supported: it writes nothing new.
+- **Rollout input, release 2 (S1b):** the same commit, `FBX_COMPRESSED_SNAPSHOTS=true` in the
+  stack's settings: `expected_new_settings: ["FBX_COMPRESSED_SNAPSHOTS"]`,
+  `expected_changed_tasks` including "The stack's settings" and "Restart the stack", and
+  `expected_changed_files: ["compose.pilot.yaml"]` once the deploy passes the setting through.
+  Not built here: `deploy/aws/compose.pilot.yaml` has no `FBX_COMPRESSED_SNAPSHOTS:` line,
+  `deploy/aws/ansible/pilot-phase.yml` writes no value for it, and
+  `deploy/aws/rollout/host/settings.sh` and `rollout/compare.py` (`SET_NAMES`) do not read it;
+  each is one line plus its selftest case.
+- **When:** run release 2 right after a good hourly snapshot (a `records snapshot works again`
+  or a first try that did not fail, and U5's gap small), so the rollout's own gap check passes and
+  a rollback to release 1 restarts from a snapshot at most an hour old. After release 2 has
+  written a `.z` object, the only rollback target is release 1 (the setting removed); a release
+  before S1a passes every `.z` over as missing and replays from the last old-key snapshot.
+- **The start says what it did:** `start: from the snapshot at <generation>:<seq>, <n> passed
+  over[: <position> (<why>); ...]; compressed snapshots on|off`, or `from the launch`.
+- **Rehearsal:** `check/upgrade_rehearsal.py --snapshots` (U17-U22; section 6 named U16, which
+  the rehearsal already uses for the log check). The differential of section 6 is
+  `a_restore_from_each_snapshot_of_either_form_equals_a_full_replay` in
+  `crates/fbx-server/tests/writer.rs`; the Docker rehearsal compares each user's orders and
+  balance across every restart instead, since the binary has no drill mode.
 
 ### S0. The consistency checks look batches up in an index (same bytes, same refusals)
 
