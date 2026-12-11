@@ -39,6 +39,27 @@ Order of work:
 - **S3 (before open sign-up or 100x load): bounded order history.** Client ids and finished
   orders are remembered for a horizon set by records. It changes answers, so it needs the owner.
 
+## 0.1 Measured 2026-12-11
+
+Records: `design-review-2026-11-18/real-money-pilot/rig-20261211/RIG-RUN.txt` and issue #384's
+comment of 12:30Z.
+- On the live pilot the hourly snapshot (77.5 MB, growing 6.4 MB a day) failed its first try at
+  07, 09, 10, 11 and 12:00Z and the retry worked within 1 to 2 minutes. The pilot host shows
+  `bw_out_allowance_exceeded: 4586` (`ethtool -S`): two back-to-back tries outrun the host's
+  network burst allowance.
+- A fresh t3.small in the same region puts the same 77.5 MB object in 957 ms median, 1,040 ms max
+  over 30 tries (RIG-RUN B).
+- zstd level 3 on the real object: 4.6 MB (16.7x) in 0.31 s using 40 MB; that object uploads in
+  128 ms median, 213 ms max (RIG-RUN C, B).
+- The live exchange's memory is not the limit: RSS 182 MB, peak 417 MB six hours after a restart.
+  The rig's decode-memory figure came from its harness and does not apply.
+
+Consequence: the limit is the host's network allowance, not the time of one try on a fresh host,
+so S1 is the quick fix (a 4.6 MB object is about 14 times inside one attempt) and is built now,
+as release 1 = S0 + S1a + S1b, at zstd level 3. S2 stays the lasting fix. Encode time against
+`WEDGED` on a t3.small was not measured on the rig; the pilot's object lands at :00:03, so the
+encode fits today. No time bound widens.
+
 ## 1. Facts from the code
 
 | Fact | Where |
