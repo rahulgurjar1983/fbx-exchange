@@ -22,7 +22,7 @@ batch adds 7.7 ms to each because one consistency check is quadratic. The upload
 seen first; encode time past `WEDGED` (5 s), decode past `DECODE_BOUND` (2 s) and memory on a 2 GB
 host are as close or closer. These are encoding 4's numbers, a format-2 journal's; the pilot's
 journal is format 1 and its encoding 3 takes 0.6 s and 575 MB at the same size (0.2). A format-2
-journal is supported up to 350,000 batches (2 days of seals) until S2 ships (0.2).
+journal is supported up to 200,000 batches (1.2 days of seals) until S2 ships (0.2).
 
 Order of work:
 - **S0 (days, no byte changes): the consistency checks use an index.** Same bytes, same refusals; it
@@ -89,6 +89,21 @@ Measured on gurjar (i5-4570T, release, toolchain 1.96.0) with
 | 4 (format 2) | 350,000 | 12.9 MB | 1.04-1.12 s | 0.03-0.08 s | 1.75-1.91 s | 477 MB |
 | 4 (format 2) | 2,090,000 | 77.2 MB | 6.6 s | 0.54 s | 11.0 s | 2.71 GB |
 
+The same on server 2 (DL380, a CI host), `1zz-s1-upgrade-rehearsal/e4-limit-server2.txt` and
+`snapshot-speed-server2-loaded.txt` in the review folder, three runs each:
+
+| Encoding | Batches | Encode plus zstd 3 | Peak memory | Load |
+| --- | --- | --- | --- | --- |
+| 4 | 150,000 | 0.92-1.06 s | 203 MB | load1 6 to 8 |
+| 4 | 200,000 | 1.32-1.37 s; 1.42-1.51 s with 4 CI jobs running | 271 MB | load1 6 to 8 |
+| 4 | 250,000 | 1.57-1.65 s | 351 MB | load1 6 to 8 |
+| 4 | 300,000 | 1.79-1.90 s | 408 MB | load1 6 to 8 |
+| 4 | 350,000 | 2.77 s (after encoding 3 in the same process) | 477 MB | its own gate run |
+| 3 | 2,090,000 | 1.43-1.97 s | 575 MB | 4 CI jobs running |
+
+A CI host is about 2.3 times slower per encode than gurjar, and the pilot (encoding 3 under
+0.85 s) is near gurjar: `python3 -c 'print(1.51/0.66, 2.77/1.08)'`.
+
 Both grow linearly in the batches (10x batches, about 10x time). The encoding-3 row is the pilot's
 object size, fits its "under 0.85 s", and is near its measured peak of 417 MB. The 209,000-batch
 rows of encoding 3 were timed without the 1,000 finished orders and without compression.
@@ -110,17 +125,20 @@ bytes. `python3 -c 'print((2710-477)/(2.09-0.35)/1e3)'` gives 1.28 kB a batch.
   0.82 M batches, 4.7 days; all of it after about 1.65 M batches, 9.6 days.
   `python3 -c 'k=1.28e3;b=477e6-0.35e6*k;print((2**30-b)/k/172800, (2**31-b)/k/172800)'`.
 
-**Supported limit until S2 ships: 350,000 batch entries in a format-2 journal**, 2.0 days of
-seals after a fresh format-2 launch at 2 seals a second (`python3 -c 'print(350000/(2*86400))'`
-gives 2.03). At it, encode plus compress takes 1.1 s on gurjar and about 2.2 s on server 1, under
-half of `WEDGED` (the margin for a host slower than the measuring one), and the peak is 477 MB,
-under half the pilot host's memory. `snapshot_speed` asserts both at 350,000 in CI; at 2.09 M it
-fails both (7.2 s, 2.71 GB). Encoding 3 is asserted at the pilot's 2.09 M inside `WEDGED` and the
+**Supported limit until S2 ships: 200,000 batch entries in a format-2 journal**, 1.2 days of
+seals after a fresh format-2 launch at 2 seals a second (`python3 -c 'print(200000/(2*86400))'`
+gives 1.16). It is the largest round count whose encode plus compress stays under half of `WEDGED`
+on a CI host with 4 CI jobs running, with 40% to spare (1.51 s of 2.5 s); half of `WEDGED` is the
+margin for a host slower than the measuring one, and a CI host is already about 2.3 times slower
+than the pilot class, so on a t3.small the step is about 0.7 s (gurjar's 1.1 s at 350,000, scaled). 350,000 failed that bound once on
+server 2 (2.77 s). The peak at 200,000 is 271 MB, a quarter of the memory bound (half the pilot
+host's 2 GiB). `snapshot_speed` asserts both at 200,000 in CI, encoding 4 first; at 2.09 M it fails
+both (7.2 s on gurjar, 2.71 GB). Encoding 3 is asserted at the pilot's 2.09 M inside `WEDGED` and the
 same memory bound. No bound widens.
 
 **Rulings (coordinator, 2026-12-12).**
 1. **S2 (bounded batches) gates the custody and real-money relaunch.** No journal is launched with
-   custody terms for use beyond 2 days until S2b is deployed: a format-2 journal needs S2 before its
+   custody terms for use beyond 1.2 days until S2b is deployed: a format-2 journal needs S2 before its
    batches pass the supported limit.
 2. **A direct encoding-4 encoder is added as its own slice to evaluate (S1c, section 5), not built
    here.**
@@ -436,7 +454,7 @@ If snapshots stop before release 1 ships:
   bytes (24x) in 0.87 s; decompress 0.13 s; decode and restore 18.3 s. Encode plus compress is
   12.8 to 13.6 s against `WEDGED` 5 s, so the example exited 1 there. That run timed encoding 4,
   a format-2 journal's, not the pilot's encoding 3 (0.2). The example now asserts encoding 3 at
-  the pilot's 2.09 M batches inside `WEDGED` and encoding 4 at its supported limit of 350,000
+  the pilot's 2.09 M batches inside `WEDGED` and encoding 4 at its supported limit of 200,000
   inside half of `WEDGED`, each with its peak memory at most half the pilot host's 2 GiB.
 - **The start says what it did:** `start: from the snapshot at <generation>:<seq>, <n> passed
   over[: <position> (<why>); ...]; compressed snapshots on|off`, or `from the launch`.
