@@ -1,3 +1,4 @@
+import hashlib
 import json
 import re
 import os
@@ -2719,6 +2720,163 @@ def roll_w8_recovered_by_hand_is_closed(rig):
     check("R.31", "a_w8_whose_restart_failed_is_closed_by_w8r_which_records_the_breach_u7_does_not_pass_and_the_read_only_checks_still_run", problems)
 
 
+FAILED_AT = "2026-12-08T20:00:04.600323385Z"
+WORKS_AT = "2026-12-08T20:02:02.570114201Z"
+FAILED_LINE = f"{FAILED_AT} fbx-exchange: records snapshot failed: storage: request has timed out: operation timeout (all attempts including retries) occurred after 3.75s\n"
+WORKS_LINE = f"{WORKS_AT} fbx-exchange: records snapshot works again\n"
+
+
+def snapshot_lines(r, lines, newest=None, epoch=None):
+    def change(t):
+        t = re.sub(r"(?s)SNAPSHOT_LOG_LINES:\n.*?EXCH_LOG_LINES", lambda _: "SNAPSHOT_LOG_LINES:\n" + "".join(lines) + "EXCH_LOG_LINES", t)
+        if newest:
+            t = re.sub(r"(?m)^(NEWEST_SNAPSHOT seq \d+ time )\S+", lambda m: m.group(1) + newest, t)
+        if epoch is not None:
+            t = re.sub(r"(?m)^(NEWEST_SNAPSHOT .* epoch )\d+$", lambda m: m.group(1) + str(epoch), t)
+        return t
+    r.host("after", "snapshots", change)
+
+
+def ends_of(r, step):
+    return [l["exit"] for l in r.record("r") if l["step"] == step and l["event"] == "end"]
+
+
+def roll_snapshot_failed_and_recovered_is_a_breach(rig):
+    problems = []
+    r = RollRig(rig.tmp / "breach")
+    through(r, ("5000000", "5001000"))
+    snapshot_lines(r, [FAILED_LINE, WORKS_LINE])
+    (r.fake / "clock").write_text("5003000\n")
+    rc, out, err = r.go()
+    breach = [l for l in r.record("r") if l["step"] == "F2" and l["event"] == "breach"]
+    rolldir = r.config / "pilot-rollout-r"
+    verdict = rolldir / "snapshots-40-verdict.txt"
+    if 46 not in ends_of(r, "F2") or 0 in ends_of(r, "F2") or len(breach) != 1 or breach[0].get("last_failed_at") != FAILED_AT \
+            or breach[0].get("works_again_at") != WORKS_AT or not verdict.exists() or "BREACH" not in text(verdict):
+        problems.append(f"a failed snapshot followed by works again and a newer snapshot from the new process should end F2 with 46 and journal the breach: "
+                        f"{ends_of(r, 'F2')} {breach} {(out + err)[-300:]}")
+    if rc != 75 or ends_of(r, "F3") or "PASS all" in out:
+        problems.append(f"all should go on after F2's breach and wait for F3 (75): {rc} {(out + err)[-300:]}")
+    (r.fake / "clock").write_text("5006000\n")
+    rc, out, err = r.go()
+    body = text(r.config / "rollout-r.txt") if (r.config / "rollout-r.txt").exists() else ""
+    pr = text(rolldir / "release-pr-body.txt") if (rolldir / "release-pr-body.txt").exists() else ""
+    if rc != 46 or "PASS all" in out or "CLOSED all" not in out + err or 46 not in ends_of(r, "F3") or 0 not in ends_of(r, "U12"):
+        problems.append(f"all should close the rollout through F3 and U12 and end with 46 and CLOSED, never PASS: {rc} {ends_of(r, 'F3')} {ends_of(r, 'U12')} {(out + err)[-300:]}")
+    if "breach" not in body or FAILED_AT not in body or WORKS_AT not in body or "not a pass" not in pr or "snapshot" not in pr \
+            or len([l for l in r.log().splitlines() if l.startswith("gh pr create")]) != 1:
+        problems.append(f"U12's record and the release PR should name the snapshot breach, its times and not a pass: {body[-500:]} {pr}")
+    rc, out, err = r.go()
+    if rc != 46 or "PASS all" in out or [l for l in r.log().splitlines() if l.startswith("gh pr")]:
+        problems.append(f"a rerun of a closed rollout with a breach should end 46 again, open no PR and never say PASS: {rc} {(out + err)[-200:]}")
+    for label, lines, newest, epoch in (
+            ("a failure with no recovery", [FAILED_LINE], None, None),
+            ("a recovery and a failure after it", [FAILED_LINE, WORKS_LINE, FAILED_LINE.replace("20:00:04", "20:30:04")], None, None),
+            ("a recovery whose newest snapshot is older than the failure", [FAILED_LINE, WORKS_LINE], "2026-12-08T19:59:59.000001Z", None),
+            ("a recovery whose newest snapshot is from the old process", [FAILED_LINE, WORKS_LINE], None, 12),
+            ("a failed line the judge cannot read", ["2026 records snapshot failed: boom\n", WORKS_LINE], None, None),
+            ("a works again line before the failure", [WORKS_LINE.replace("20:02:02", "19:59:02"), FAILED_LINE.replace("records snapshot failed", "records snapshot failed again")], None, None)):
+        f = RollRig(rig.tmp / ("bad-" + re.sub(r"\W+", "-", label)))
+        through(f, ("5000000", "5001000"))
+        snapshot_lines(f, lines, newest, epoch)
+        (f.fake / "clock").write_text("5003000\n")
+        rc, out, err = f.go()
+        if rc != 1 or ends_of(f, "F2")[-1:] != [1] or [l for l in f.record("r") if l["event"] == "breach"] or f.began("r", "F3"):
+            problems.append(f"{label}: F2 should refuse with 1, journal no breach and run nothing after: {rc} {ends_of(f, 'F2')} {(out + err)[-300:]}")
+        (f.fake / "clock").write_text("5006000\n")
+        rc, out, err = f.go(step="U12")
+        if rc == 0 or (f.config / "rollout-r.txt").exists() or [l for l in f.log().splitlines() if l.startswith("gh pr")]:
+            problems.append(f"{label}: U12 run by hand after F2 refused should refuse, write no record and open no PR: {rc} {(out + err)[-200:]}")
+    g = RollRig(rig.tmp / "breach-and-restart")
+    through(g, ("5000000", "5001000"))
+    snapshot_lines(g, [FAILED_LINE, WORKS_LINE])
+    g.host("after", "snapshots", lambda t: swap(t, "restarts=0", "restarts=1"))
+    (g.fake / "clock").write_text("5003000\n")
+    rc, out, err = g.go()
+    if rc != 1 or ends_of(g, "F2")[-1:] != [1] or [l for l in g.record("r") if l["event"] == "breach"]:
+        problems.append(f"a failed and recovered snapshot with a restart should refuse F2 with 1, no breach: {rc} {(out + err)[-200:]}")
+    h = RollRig(rig.tmp / "rerun-keeps")
+    through(h, ("5000000", "5001000"))
+    snapshot_lines(h, [FAILED_LINE])
+    (h.fake / "clock").write_text("5003000\n")
+    h.go()
+    first = text(h.config / "pilot-rollout-r" / "snapshots-40.txt")
+    snapshot_lines(h, [FAILED_LINE, WORKS_LINE])
+    rc, out, err = h.go()
+    kept = [p for p in (h.config / "pilot-rollout-r").glob("snapshots-40-*.txt") if p.name != "snapshots-40-verdict.txt" and text(p) == first]
+    if 46 not in ends_of(h, "F2") or len(kept) != 1:
+        problems.append(f"a rerun of F2 after a refusal should keep the first evidence and end 46 on the recovered evidence: {ends_of(h, 'F2')} {[p.name for p in kept]} {(out + err)[-200:]}")
+    check("R.32", "a_records_snapshot_that_failed_recovered_and_was_followed_by_a_newer_snapshot_is_a_breach_exit_46_all_closes_through_u12_and_never_passes", problems)
+
+
+def later_rollout(r, later="s", later_from=None, u1=0, w8=0, sha=None):
+    later_input = r.tmp / f"input-{later}.json"
+    later_input.write_text(json.dumps({**json.loads(r.input.read_text()), "from": later_from or r.commit}))
+    pinned = sha or hashlib.sha256(later_input.read_bytes()).hexdigest()
+    other = "2" * 40
+    lines = [{"rollout": later, "step": "pin", "event": "pinned", "time": "2026-12-11T05:54:08Z", "commit": other, "input_sha256": pinned}]
+    for step, rc in (("U1", u1), ("W8", w8)):
+        lines.append({"rollout": later, "step": step, "event": "begin", "time": "2026-12-11T05:54:11Z", "commit": other})
+        lines.append({"rollout": later, "step": step, "event": "end", "time": "2026-12-11T05:54:56Z", "exit": rc})
+    (r.config / f"pilot-rollout-{later}.jsonl").write_text("".join(json.dumps(l, separators=(",", ":")) + "\n" for l in lines))
+    return later_input
+
+
+def roll_superseded_closes_a_recovered_w8(rig):
+    problems = []
+    note = rig.tmp / "recovery.txt"
+    note.write_text(RECOVERY)
+    r = RollRig(rig.tmp / "superseded")
+    bad, rc, said = failed_restart(r)
+    if bad or rc == 0:
+        problems.append(f"the planted failed restart should fail W8: {bad} {rc} {said[-200:]}")
+    for label, setup in (("a later U1 that did not pass", lambda: later_rollout(r, u1=1)),
+                         ("a later input that does not start from this commit", lambda: later_rollout(r, later_from="3" * 40)),
+                         ("a later journal pinned to another input", lambda: later_rollout(r, sha="4" * 64)),
+                         ("a later W8 that did not pass", lambda: later_rollout(r, w8=2))):
+        later_input = setup()
+        rc, out, err = r.go(step="superseded", extra=(str(note), "s", str(later_input)))
+        if rc in (0, 47) or [l for l in r.record("r") if l["event"] == "closed"]:
+            problems.append(f"superseded with {label} should be refused and journal nothing: {rc} {(out + err)[-200:]}")
+    later_input = later_rollout(r)
+    for label, extra in (("no file", (str(r.tmp / "missing.txt"), "s", str(later_input))), ("itself as the later rollout", (str(note), "r", str(r.input)))):
+        rc, out, err = r.go(step="superseded", extra=extra)
+        if rc in (0, 47) or [l for l in r.record("r") if l["event"] == "closed"]:
+            problems.append(f"superseded with {label} should be refused: {rc} {(out + err)[-200:]}")
+    rolldir = r.config / "pilot-rollout-r"
+    kept = text(rolldir / "w8-outage.txt")
+    host = r.host_state()
+    rc, out, err = r.go(step="superseded", extra=(str(note), "s", str(later_input)))
+    closed = [l for l in r.record("r") if l["step"] == "superseded" and l["event"] == "closed"]
+    body = text(r.config / "rollout-r.txt") if (r.config / "rollout-r.txt").exists() else ""
+    outage = text(rolldir / "w8-outage.txt")
+    if rc != 47 or ends_of(r, "superseded") != [47] or len(closed) != 1 or closed[0].get("budget") != "breached" or closed[0].get("by") != "s" \
+            or text(rolldir / "w8-recovery.txt") != RECOVERY or not outage.startswith(kept) or "(superseded by s)" not in outage \
+            or "superseded by s" not in body or RECOVERY.strip() not in body or "not a pass" not in body:
+        problems.append(f"superseded should exit 47, journal closed with the breached budget, keep what was done and write the record: {rc} {closed} {outage[-200:]} {body[-300:]} {(out + err)[-200:]}")
+    if r.ssh_names() or [l for l in r.log().splitlines() if l.startswith(("gh pr", "pilot-play.sh"))] or r.host_state() != host:
+        problems.append(f"superseded must not touch the host or open a PR: {r.log()[-300:]}")
+    rc, out, err = r.go(step="superseded", extra=(str(note), "s", str(later_input)))
+    if rc in (0, 47) or len([l for l in r.record("r") if l["event"] == "closed"]) != 1:
+        problems.append(f"a second superseded should be refused: {rc} {(out + err)[-200:]}")
+    rc, out, err = r.go()
+    if rc == 0 or [l for l in r.log().splitlines() if l.startswith("pilot-play.sh")] or r.began("r", "U7"):
+        problems.append(f"all after superseded should refuse and run nothing: {rc} {(out + err)[-200:]}")
+    w = RollRig(rig.tmp / "superseded-after-w8r")
+    failed_restart(w)
+    w.go(step="W8R", extra=(str(note),))
+    rc, out, err = w.go(step="superseded", extra=(str(note), "s", str(later_rollout(w))))
+    if rc in (0, 47):
+        problems.append(f"superseded after W8R should be refused: W8R is the close for a host still on this release: {rc} {(out + err)[-200:]}")
+    p = RollRig(rig.tmp / "superseded-w8-passed")
+    run_to_w8(p)
+    p.go(step="W8")
+    rc, out, err = p.go(step="superseded", extra=(str(note), "s", str(later_rollout(p))))
+    if rc in (0, 47):
+        problems.append(f"superseded after a W8 that passed should be refused: {rc} {(out + err)[-200:]}")
+    check("R.33", "a_w8_whose_restart_failed_on_a_host_a_later_rollout_moved_on_is_closed_by_superseded_exit_47_never_a_pass_and_touches_nothing", problems)
+
+
 def host_watcher_is_bounded_and_stoppable(rig):
     problems = []
     import time
@@ -2822,6 +2980,7 @@ def roll_host_scripts_are_files(rig):
 
 
 P13_INPUT = AWS / "rollout" / "inputs" / "p13-20261211.json"
+P13_COMMIT = "6795c4921d2b365fda53ed36d54bd0cf5b59b7b5"
 P13_CHRONY = "The host's chrony takes the Amazon Time Sync endpoint alone"
 P13_CHANGED = [P13_CHRONY, "Restart chrony", "The stack's unit", "The stack's files", "The stack's settings", "Restart the stack"]
 P13_HANDLERS = ("Restart chrony", "Restart the stack")
@@ -2867,6 +3026,12 @@ def p13_host(phase, text, name):
     return text
 
 
+def p13_tie(spec, release):
+    if release in (spec.get("from"), P13_COMMIT):
+        return []
+    return [f"deploy/aws/pilot-release names {release}: neither p13's from {spec.get('from')} nor the commit p13 rolled out, {P13_COMMIT}"]
+
+
 def roll_p13_input(rig):
     problems = []
     if not P13_INPUT.is_file():
@@ -2874,8 +3039,10 @@ def roll_p13_input(rig):
         return
     spec = json.loads(P13_INPUT.read_text())
     release = (AWS / "pilot-release").read_text().strip()
-    if spec.get("from") != release:
-        problems.append(f"the input's from is {spec.get('from')}, not deploy/aws/pilot-release's {release}")
+    problems += p13_tie(spec, release)
+    for planted, ties in ((spec.get("from"), True), (P13_COMMIT, True), ("5" * 40, False)):
+        if (not p13_tie(spec, planted)) != ties:
+            problems.append(f"a release pointer of {planted} should {'keep' if ties else 'break'} the tie to p13's input")
     tasks, handlers = play_names()
     names = {t.get("name") for t in tasks} | {h.get("name") for h in handlers}
     for name in spec.get("expected_changed_tasks", []):
@@ -3286,7 +3453,8 @@ def main():
                 roll_backup_fresh_at_c2, roll_waits_are_bounded, roll_close_recounts_and_reruns, roll_outage_measured, roll_probe,
                 roll_host_script_arguments, host_scripts_fail_hard, host_facts_read_the_host, host_backup_takes_its_start_from_the_last_backup,
                 host_watcher_is_bounded_and_stoppable, host_chain_refuses_a_wide_window, host_record_on_a_fresh_host,
-                host_watcher_times_the_new_exchange, roll_u7_rerun_keeps_the_first_after_record, roll_w8_recovered_by_hand_is_closed, roll_p13_input,
+                host_watcher_times_the_new_exchange, roll_u7_rerun_keeps_the_first_after_record, roll_w8_recovered_by_hand_is_closed, roll_snapshot_failed_and_recovered_is_a_breach,
+                roll_superseded_closes_a_recovered_w8, roll_p13_input,
                 roll_open_sign_up_is_a_rollout_input, roll_open_sign_up_is_refused_before_anything_changes,
                 roll_book_and_account_limits_are_rollout_inputs,
                 signup_open_probe_script, smoke_open_mode_skips_the_invite, signup_closed_probe_script)
