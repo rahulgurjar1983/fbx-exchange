@@ -287,6 +287,7 @@ new_plants = {
     "rails.first_order_accepted": lambda: rails.verify_recovered_order(409, {}, "g", 100),
     "rails.first_custody_accepted": lambda: rails.verify_recovered_authorize(409, {}, "g", 100, 1),
     "rails.recovery_times": lambda: rails.recovery_times(2000, None, 2211.375),
+    "rails.wal_archiving": lambda: rails.verify_archiving(268, "00000001000000010000000C", "00000001000000010000000D", "00000001000000000000000B"),
 }
 planted_for.update(new_plants)
 for name in ("rails.R4_recovery_marked", "rails.authorize_refused_while_running", "rails.listeners_refused_with_prebackup_pauses", "rails.listeners_served_after_fresh_pauses", "rails.R4_restore_database",
@@ -427,8 +428,39 @@ def resuming_cases():
     return failed
 
 
+def archiving_cases():
+    failed = 0
+    switched = "000000010000000000000005"
+    cases = [
+        ("archiving that never failed and holds the switched segment passes", (0, "", switched, switched), True),
+        ("a failure older than the last archived segment passes", (2, "000000010000000000000002", switched, switched), True),
+        ("archiving that is failing now fails", (268, "00000001000000010000000C", switched, "00000001000000000000000B"), False),
+        ("a failure at the switched segment fails", (1, switched, switched, "000000010000000000000004"), False),
+        ("a switched segment not yet archived fails", (0, "", switched, "000000010000000000000004"), False),
+        ("nothing archived at all fails", (0, "", switched, ""), False),
+    ]
+    for label, row, passes in cases:
+        try:
+            rails.verify_archiving(*row)
+            outcome = None
+        except (AttributeError, TypeError, rails.Refused) as error:
+            outcome = error
+        ok = outcome is None if passes else isinstance(outcome, rails.Refused)
+        if not ok:
+            failed += 1
+        print(f"{'PASS' if ok else 'FAIL'} rails archiving: {label} ({outcome})")
+    steps = [name for name, _ in rails.ORDER]
+    placed = ("rails.wal_archiving" in steps
+              and steps.index("rails.stack") < steps.index("rails.wal_archiving") < steps.index("rails.pause_before_backup"))
+    if not placed:
+        failed += 1
+    print(f"{'PASS' if placed else 'FAIL'} rails archiving: WAL archiving is proved after the stack starts and before the pauses open the catch-up")
+    return failed
+
+
 failures += rails_transaction_plants()
 failures += resuming_cases()
+failures += archiving_cases()
 new_steps =["rails.feedback_retained", "rails.feedback_expired", "rails.two_key_resume_accepted",
              "rails.first_order_accepted", "rails.first_custody_accepted", "rails.recovery_times"]
 if [name for name in order if name in new_steps] != new_steps:
