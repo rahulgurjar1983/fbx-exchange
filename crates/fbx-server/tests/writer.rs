@@ -1674,6 +1674,224 @@ async fn the_drill_reads_every_named_snapshot_and_reports_one_that_is_missing() 
     assert_eq!(found[0].0, tail);
 }
 
+fn zstd3(bytes: &[u8]) -> Vec<u8> {
+    zstd::encode_all(bytes, 3).expect("zstd compresses")
+}
+
+fn compressed_key(at: Position) -> String {
+    format!(
+        "snapshots/{:032x}/{:020}.z",
+        at.generation().get(),
+        at.seq()
+    )
+}
+
+async fn start_on(w: &World, store: &SegmentStore, holder: &str) -> Writer {
+    let db = JournalDb::connect(&w.writer_url, holder, LEASE)
+        .await
+        .expect("the lease is free");
+    Writer::start(
+        db,
+        store.clone(),
+        G1,
+        UtcMicros::new(T0),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("start")
+}
+
+/// Two snapshots of one journal, both with the old key, and the engine at its head, the writer
+/// gone.
+async fn two_plain_snapshots(w: &World) -> (Position, Position, fbx_core::engine::Engine) {
+    let (mut first, older) = snapshot_after_a_session(w).await;
+    accepted(&mut first, place(A, 9, Side::Buy, 10_000_000, 2)).await;
+    let newer = first
+        .snapshot(UtcMicros::new(SNAP.get() + 5))
+        .await
+        .expect("a newer snapshot");
+    accepted(&mut first, place(B, 9, Side::Sell, 10_400_000, 1)).await;
+    let engine = first.engine().clone();
+    first
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
+    (older, newer, engine)
+}
+
+fn names(found: &[(Position, String)]) -> Vec<(Position, bool, bool)> {
+    found
+        .iter()
+        .map(|(at, why)| {
+            (
+                *at,
+                why.contains(&compressed_key(*at)),
+                why.contains("the object is missing"),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_start_restores_from_a_compressed_object_when_the_old_key_is_absent() {
+    let w = world().await;
+    let other = world().await;
+    let (mut first, at) = snapshot_after_a_session(&w).await;
+    accepted(&mut first, place(A, 9, Side::Buy, 10_000_000, 2)).await;
+    let before = first.engine().clone();
+    first
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
+    let plain = w.store.snapshot(at).await.expect("get").expect("there");
+    other
+        .store
+        .put_compressed_snapshot(at, &zstd3(&plain), UtcMicros::new(T0))
+        .await
+        .expect("put");
+    let second = start_on(&w, &other.store, "b").await;
+    assert_eq!(
+        second.restored_from(),
+        Some(at),
+        "the journal names the digest of the bytes the compressed object holds"
+    );
+    assert!(
+        second.passed_over().is_empty(),
+        "{:?}",
+        second.passed_over()
+    );
+    assert_eq!(second.engine(), &before);
+    assert_eq!(second.check_snapshots().await.expect("check"), vec![]);
+}
+
+#[tokio::test]
+async fn a_corrupt_compressed_object_falls_back_to_the_old_key_at_the_same_position() {
+    let w = world().await;
+    let (mut first, at) = snapshot_after_a_session(&w).await;
+    accepted(&mut first, place(A, 9, Side::Buy, 10_000_000, 2)).await;
+    let before = first.engine().clone();
+    first
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
+    w.store
+        .put_compressed_snapshot(at, b"not a zstd frame", UtcMicros::new(T0))
+        .await
+        .expect("put");
+    let second = w.start("b").await;
+    assert_eq!(
+        second.restored_from(),
+        Some(at),
+        "the old key at the same position"
+    );
+    assert_eq!(
+        names(second.passed_over()),
+        vec![(at, true, false)],
+        "{:?}",
+        second.passed_over()
+    );
+    assert_eq!(second.engine(), &before);
+    let found = second.check_snapshots().await.expect("check");
+    assert_eq!(names(&found), vec![(at, true, false)], "{found:?}");
+}
+
+#[tokio::test]
+async fn a_corrupt_compressed_object_falls_back_to_the_old_key_then_to_the_older_snapshot() {
+    let w = world().await;
+    let other = world().await;
+    let (older, newer, before) = two_plain_snapshots(&w).await;
+    let plain_older = w.store.snapshot(older).await.expect("get").expect("there");
+    other
+        .store
+        .put_snapshot(older, &plain_older, UtcMicros::new(T0))
+        .await
+        .expect("put");
+    other
+        .store
+        .put_compressed_snapshot(newer, &zstd3(&plain_older), UtcMicros::new(T0))
+        .await
+        .expect("put");
+    let second = start_on(&w, &other.store, "b").await;
+    assert_eq!(second.restored_from(), Some(older));
+    assert_eq!(
+        names(second.passed_over()),
+        vec![(newer, true, false), (newer, false, true)],
+        "{:?}",
+        second.passed_over()
+    );
+    assert!(
+        second.passed_over()[0].1.contains("digest"),
+        "the compressed object decompresses to bytes the journal does not name: {:?}",
+        second.passed_over()
+    );
+    assert_eq!(second.engine(), &before);
+    let found = second.check_snapshots().await.expect("check");
+    assert_eq!(
+        names(&found),
+        vec![(newer, true, false), (newer, false, true)],
+        "{found:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_snapshot_whose_decompressed_bytes_pass_the_ceiling_is_passed_over_by_name() {
+    let w = world().await;
+    let (mut first, at) = snapshot_after_a_session(&w).await;
+    accepted(&mut first, place(A, 9, Side::Buy, 10_000_000, 2)).await;
+    first
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
+    let past = fbx_budget::SNAPSHOT_BYTES_MAX + 1;
+    let mut bomb = Vec::new();
+    zstd::stream::copy_encode(
+        std::io::Read::take(std::io::repeat(0), u64::try_from(past).expect("fits")),
+        &mut bomb,
+        3,
+    )
+    .expect("zstd compresses");
+    w.store
+        .put_compressed_snapshot(at, &bomb, UtcMicros::new(T0))
+        .await
+        .expect("put");
+    let second = w.start("b").await;
+    assert_eq!(second.restored_from(), Some(at));
+    assert_eq!(names(second.passed_over()), vec![(at, true, false)]);
+    assert!(
+        second.passed_over()[0].1.contains("ceiling"),
+        "{:?}",
+        second.passed_over()
+    );
+}
+
+#[tokio::test]
+async fn a_start_with_every_snapshot_unusable_names_each_one_it_passed_over() {
+    let w = world().await;
+    let other = world().await;
+    let (older, newer, before) = two_plain_snapshots(&w).await;
+    for at in [older, newer] {
+        other
+            .store
+            .put_compressed_snapshot(at, b"not a zstd frame", UtcMicros::new(T0))
+            .await
+            .expect("put");
+    }
+    let second = start_on(&w, &other.store, "b").await;
+    assert_eq!(second.restored_from(), None, "it replays from the launch");
+    assert_eq!(
+        names(second.passed_over()),
+        vec![
+            (newer, true, false),
+            (newer, false, true),
+            (older, true, false),
+            (older, false, true)
+        ],
+        "{:?}",
+        second.passed_over()
+    );
+    assert_eq!(second.engine(), &before);
+}
+
 #[tokio::test]
 async fn clock_samples_and_skipped_seals_are_journaled_and_replay() {
     let w = world().await;

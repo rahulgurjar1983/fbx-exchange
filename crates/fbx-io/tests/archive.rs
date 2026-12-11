@@ -266,6 +266,94 @@ async fn a_snapshot_retry_accepts_identical_bytes_and_refuses_different_bytes() 
 }
 
 #[tokio::test]
+async fn a_retried_compressed_put_that_finds_its_own_bytes_is_accepted_and_other_bytes_are_a_breach()
+ {
+    let w = world().await;
+    let position = head(&records(10)).position;
+    let last = records(10).last().expect("last record").time;
+    let earliest = last
+        .get()
+        .checked_div(1_000_000)
+        .expect("seconds")
+        .checked_add(fbx_budget::RECORD_RETENTION.as_secs())
+        .expect("retention deadline");
+    assert_eq!(
+        w.store()
+            .put_compressed_snapshot(position, b"compressed", last)
+            .await
+            .expect("create"),
+        Put::Created
+    );
+    assert_eq!(
+        w.store()
+            .put_compressed_snapshot(position, b"compressed", last)
+            .await
+            .expect("retry"),
+        Put::AlreadyThere
+    );
+    assert!(
+        w.store()
+            .put_compressed_snapshot(position, b"different", last)
+            .await
+            .expect_err("different")
+            .is_integrity_breach()
+    );
+    let key = format!(
+        "snapshots/{:032x}/{:020}.z",
+        position.generation().get(),
+        position.seq()
+    );
+    let retention =
+        w.s3.get_object_retention()
+            .bucket(&w.bucket)
+            .key(&key)
+            .send()
+            .await
+            .expect("the object is at the compressed key");
+    let retention = retention.retention().expect("object retention");
+    assert_eq!(retention.mode(), Some(&ObjectLockRetentionMode::Compliance));
+    let until = retention.retain_until_date().expect("deadline").secs();
+    assert!(u64::try_from(until).expect("positive deadline") >= earliest);
+    assert_eq!(
+        w.store().compressed_snapshot(position).await.expect("get"),
+        Some(b"compressed".to_vec())
+    );
+    assert_eq!(
+        w.store().snapshot(position).await.expect("get"),
+        None,
+        "the old key holds nothing"
+    );
+}
+
+#[tokio::test]
+async fn the_bucket_lists_each_snapshot_position_once_whichever_keys_hold_it() {
+    let w = world().await;
+    let store = w.store();
+    let [plain, compressed, both] = [10, 11, 12].map(|n| head(&records(n)).position);
+    let last = records(10).last().expect("last record").time;
+    store
+        .put_snapshot(plain, b"plain", last)
+        .await
+        .expect("plain");
+    store
+        .put_compressed_snapshot(compressed, b"compressed", last)
+        .await
+        .expect("compressed");
+    store
+        .put_snapshot(both, b"plain", last)
+        .await
+        .expect("both, plain");
+    store
+        .put_compressed_snapshot(both, b"compressed", last)
+        .await
+        .expect("both, compressed");
+    assert_eq!(
+        store.snapshots().await.expect("list"),
+        vec![plain, compressed, both]
+    );
+}
+
+#[tokio::test]
 async fn a_put_long_after_its_last_record_locks_from_the_put() {
     let w = world().await;
     let store = w.store();

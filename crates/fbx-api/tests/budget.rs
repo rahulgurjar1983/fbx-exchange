@@ -363,6 +363,7 @@ async fn a_start_from_a_sealed_snapshot_checks_every_read_get_and_its_outcome_co
     let mut expected = vec![
         (U, Op::Statement),
         (U, Op::BucketGet),
+        (U, Op::BucketGet),
         (U, Op::Decode),
         (U, Op::Statement),
         (U, Op::Statement),

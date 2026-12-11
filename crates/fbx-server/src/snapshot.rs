@@ -389,6 +389,61 @@ mod tests {
         assert!(fee.contains("over 2^64 - 1"), "{fee}");
     }
 
+    fn bytes_of_hex(text: &str) -> Vec<u8> {
+        let hex = text.lines().next().expect("the bytes");
+        hex.as_bytes()
+            .chunks(2)
+            .map(|pair| {
+                u8::from_str_radix(std::str::from_utf8(pair).expect("ASCII"), 16).expect("hex")
+            })
+            .collect()
+    }
+
+    fn zeros_compressed(n: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        let zeros = std::io::Read::take(std::io::repeat(0), u64::try_from(n).expect("fits"));
+        zstd::stream::copy_encode(zeros, &mut out, 3).expect("zstd compresses");
+        out
+    }
+
+    #[test]
+    fn every_published_fixture_round_trips_through_zstd_under_the_ceiling() {
+        for published in [
+            include_str!("../../../check/snapshot_encoding_3.hex"),
+            include_str!("../../../check/snapshot_encoding_4.hex"),
+            include_str!("../../../check/snapshot_encoding_4_mainnet.hex"),
+            include_str!("../../../check/snapshot_encoding_4_mainnet_edge.hex"),
+            include_str!("../../../check/snapshot_encoding_4_pilot_eth.hex"),
+        ] {
+            let bytes = bytes_of_hex(published);
+            let packed = zstd::encode_all(bytes.as_slice(), 3).expect("zstd compresses");
+            assert_eq!(decompress(&packed).expect("it decompresses"), bytes);
+        }
+    }
+
+    #[test]
+    fn a_compressed_object_past_the_ceiling_or_unreadable_is_refused_by_name() {
+        let ceiling = fbx_budget::SNAPSHOT_BYTES_MAX;
+        assert_eq!(ceiling, 512 * 1024 * 1024, "plan 1zz S1: 512 MiB");
+        assert_eq!(
+            decompress(&zeros_compressed(ceiling))
+                .expect("an object of exactly the ceiling")
+                .len(),
+            ceiling
+        );
+        let past = decompress(&zeros_compressed(ceiling + 1)).expect_err("one byte past it");
+        assert!(
+            past.contains("ceiling") && past.contains(&ceiling.to_string()),
+            "{past}"
+        );
+        let garbage = decompress(b"not a zstd frame").expect_err("not zstd");
+        assert!(garbage.contains("unreadable"), "{garbage}");
+        let (bytes, _) = published();
+        let packed = zstd::encode_all(bytes.as_slice(), 3).expect("zstd compresses");
+        let cut = decompress(&packed[..packed.len() / 2]).expect_err("a cut frame");
+        assert!(cut.contains("unreadable"), "{cut}");
+    }
+
     #[test]
     fn an_object_fits_only_the_record_whose_position_and_hash_it_names() {
         let (bytes, _) = published();
