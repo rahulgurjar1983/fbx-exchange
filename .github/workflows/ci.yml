@@ -604,6 +604,7 @@ jobs:
           python3 -I check/staging_compose.py
           check/staging_up_selftest.sh
           python3 -I check/staging_page_selftest.py
+          python3 -I check/staging_testnet4_selftest.py
       - name: remove what this run started, even when it was cancelled (spec 1f)
         if: always()
         run: check/ci_cleanup.sh

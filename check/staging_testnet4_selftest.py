@@ -1,0 +1,45 @@
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / "page_e2e"))
+import staging_words as w
+
+TXID = "ab" * 32
+TB1 = "tb1qutpnl7fg7fjg0ars0lk2tzmmka395qpsqqsmpy"
+
+
+def main():
+    problems = []
+    cases = [
+        (w.deposit_seen("Pending: 0.0002 BTC, 1 confirmation. Not spendable yet. Transaction " + TXID), ("pending", 1)),
+        (w.deposit_seen("Pending: 0.0002 BTC, 3 confirmations. Not spendable yet. Transaction " + TXID), ("pending", 3)),
+        (w.deposit_seen("Credited: 0.0002 BTC, in block 123456. Transaction " + TXID), ("credited", 123456)),
+        (w.deposit_seen("Received, not credited"), None),
+        (w.withdrawal_seen(f"Withdrawal 1: 0.0001 BTC to {TB1}. Sent: transaction {TXID}, not yet confirmed."), ("sent", TXID, 0)),
+        (w.withdrawal_seen(f"Withdrawal 1: 0.0001 BTC to {TB1}. Sent: transaction {TXID}, 1 confirmation."), ("sent", TXID, 1)),
+        (w.withdrawal_seen(f"Withdrawal 1: 0.0001 BTC to {TB1}. Sent: transaction {TXID}, 4 confirmations."), ("sent", TXID, 4)),
+        (w.withdrawal_seen(f"Withdrawal 1: 0.0001 BTC to {TB1}. Completed: transaction {TXID}, in block 9."), ("completed", TXID, 9)),
+        (w.withdrawal_seen(f"Withdrawal 1: 0.0001 BTC to {TB1}. Requested: waiting to be sent."), ("waiting",)),
+        (w.withdrawal_seen(f"Withdrawal 1: 0.0001 BTC to {TB1}. Being sent."), ("waiting",)),
+        (w.withdrawal_seen(f"Withdrawal 1: 0.0001 BTC to {TB1}. Failed. The held amount is back in your available balance."), ("ended", "Failed")),
+        (w.withdrawal_seen(f"Withdrawal 1: 0.0001 BTC to {TB1}. Under review: custody reported this withdrawal as failed"), ("ended", "Under review")),
+    ]
+    for got, want in cases:
+        if got != want:
+            problems.append(f"read {got}, not {want}")
+    if w.counted([1, 2, 4, 5], 6) != []:
+        problems.append("a rising count below final with a skipped block was refused")
+    for seen in ([], [2, 1], [1, 1], [1, 6], [0, 1]):
+        if not w.counted(seen, 6):
+            problems.append(f"the count {seen} was accepted")
+    if w.sats("0.00020000") != 20000 or w.sats("0.0001") != 10000:
+        problems.append("BTC text was not read as whole satoshis")
+    if problems:
+        print("FAIL T.1 the_journey_reads_the_funds_screens_words: " + "; ".join(problems), file=sys.stderr)
+        sys.exit(1)
+    print("PASS T.1 the_journey_reads_the_funds_screens_words: pending counts, credits, sent and completed withdrawals with their txids, "
+          "and the end states are read from the page's own words; a count must rise and stay below final")
+
+
+if __name__ == "__main__":
+    main()
