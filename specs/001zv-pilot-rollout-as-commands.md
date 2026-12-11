@@ -230,3 +230,81 @@ Build or buy (searched 2026-12-11): the standard fixes are an explicit, non-over
 network or `default-address-pools` in `daemon.json`; Docker has no setting that orders Compose's
 network creation. The first is taken: the host's daemon configuration stays Debian's default, and
 the stack carries its own addresses.
+
+## 9. Issue #384: a records snapshot that failed and recovered, and closing p12 and p13
+
+Class B (deploy tooling), written after rollout p13-20261211 stopped at F2. Proved only in
+`check/pilot_rollout_selftest.py` against its fake host; nothing is sent to the real pilot while
+building it.
+
+What happened: at 07:00:04Z the exchange logged `records snapshot failed: storage: request has timed
+out ... after 3.75s` and at 07:02:02Z `records snapshot works again`, with a snapshot stamped
+07:02:00. F2 took its evidence at 07:01:15Z, between the two, and refused, correctly. F2 can only
+refuse, so F3 and U12 never ran and `deploy/aws/pilot-release` stayed behind a release that is live.
+The first try on the hour failed in three of the last four hours, before and after the release, so
+this is not caused by p13 (the cause is issue #384 part 1, not this section).
+
+Plan:
+
+1. `deploy/aws/rollout/host/snapshots.sh` prints every log line of the running exchange that names
+   a snapshot, not the last five, so no failure since the start can fall out of the evidence.
+2. `deploy/aws/rollout/snapshots.py <evidence> <epoch before W8>` judges an F step's evidence: no
+   `records snapshot failed` line, exit 0. A breach, exit 46, only when all of these hold: every
+   line naming a failed snapshot has the exchange's form `<time> fbx-exchange: records snapshot
+   failed: <error>`; the last snapshot status line is `<time> fbx-exchange: records snapshot works
+   again`, at or after the last failure; the newest snapshot in the journal is stamped after the last
+   failure; and it is from the new process (its epoch is above the lease epoch of the before-record).
+   Anything else with a failed line exits 1: a failure with no recovery after it, a recovery without
+   a newer snapshot, a newer snapshot from the old process, or a line it cannot read.
+3. F1 to F3 refuse a restart first (exit 1, as today), then run the judge. On 46 the step journals
+   `<step> breach` (number of failures, first and last failure, recovery, newest snapshot and its
+   epoch), keeps the judge's words in `snapshots-<minutes>-verdict.txt` and exits 46: never a pass.
+   F3's check that the newest snapshot is from the new process still applies on a pass. A rerun of an
+   F step keeps the earlier evidence as `snapshots-<minutes>-<time>.txt` before it takes new evidence.
+4. `all` goes on after a 46 from F1, F2 or F3 only when that step journaled `breach`; a resumed run
+   skips an F step whose last end is 46 with a breach. After U12 it ends with `CLOSED all: ...
+   with a breach ...; not a pass` and exit 46, never `PASS all`, when any F step journaled a breach.
+5. U12 refuses (exit 1, no record, no pull request) unless F1, F2 and F3 each ended 0, or ended 46
+   with a breach journaled. Its record names every breach with the judge's words, and the
+   `pilot-release` pull request body says the snapshot failed, recovered and was recorded as a
+   breach, not a pass.
+6. Closing a rollout that a later one superseded: `superseded <commit> <input> <what was done>
+   <later id> <later input>`. For a W8 whose restart failed (the case W8R closes) when the host has
+   since moved to a later release, so W8R's check that the host runs this rollout's images can no
+   longer hold. It refuses unless: W8 reached `Restart the stack` and failed and `recovered.py`
+   passes; no W8R and no U12 ended 0; the file is not empty; the later rollout's journal is pinned
+   to another commit and to the later input's sha256; the later input's `from` is this rollout's
+   commit; the later rollout's U1 ended 0 (it proved the host ran this commit's images and
+   `pilot-release` at its commit named this one); and the later rollout's W8 ended 0 or W8R
+   recorded. It copies the file to `w8-recovery.txt`, adds `OUTAGE /v1/live budget breached ...
+   (superseded by <later id>)` to `w8-outage.txt`, journals `superseded closed` with
+   `"budget":"breached"`, writes the record file saying U7 to F3 and U12 of this rollout did not
+   run and which later step proved what, and exits 47: closed, not a pass. `all` on that rollout
+   refuses afterwards. It changes nothing on the host and opens no pull request.
+
+Why 46 and 47: the codes in use are 21 to 33, 41 to 45 and 75 (`docs/pilot-runbook.md`).
+
+Closing p13-20261211 (stopped at F2, exit 1): from a checkout of the commit that carries this
+section, at least ten minutes past an hour so the hourly try is over, run the same `all` command
+with p13's commit and input. U1 to F1 are skipped as finished; F2 and F3 take new evidence (F2's
+first file is kept) and end 0 or 46; U12 writes the record and opens the draft pull request that
+moves `deploy/aws/pilot-release` from 8103059d to 6795c492. Check L.12 ties p13's input to the
+release: it now passes while the pointer names either the input's `from` or the commit p13
+rolled out (`6795c4921d2b365fda53ed36d54bd0cf5b59b7b5`), and fails on any other, so the pointer
+moves without breaking the tie and the next rollout's input replaces L.12.
+
+Closing p12-20261211 (W8 failed at the restart, recovered by hand at 20:27:45Z, pointer moved by
+hand in #381): W8R would refuse, because the host now runs p13's images. Run `superseded` with
+p12's commit and input, a file with the hand recovery's commands and times, and p13's id and input.
+
+Review of #384 (Codex terra, read-only): an F step counts as passed only when its last end is 0,
+so a rerun that refuses after an earlier pass stops `all` and U12; the judge reads the restart and
+the newest snapshot only from the evidence's lines before `SNAPSHOT_LOG_LINES:`, ends the log
+section at the last `EXCH_LOG_LINES` line followed by `DONE`, and refuses status lines that are not
+in time order; `superseded` refuses a later rollout pinned before this W8 ended; L.12 also requires
+p13's input to keep its reviewed `from`, 8103059d.
+
+Build or buy (searched 2026-12-11): deployment tools with post-deploy verification (Argo Rollouts
+analysis runs, Spinnaker canary analysis, Flagger) have pass, fail and inconclusive results; none
+journals an operator's step-by-step rollout or reads this exchange's log lines. The judge is ours;
+the pattern (a third outcome that is neither pass nor silent retry) is theirs.

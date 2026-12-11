@@ -763,7 +763,8 @@ expect, 32 the play recap failed or changed other tasks than the input's, 33 the
 restart (above). A fact a family compares that is missing or empty, before or after, fails that
 family with its code. A host script that exits non-zero or does not end with `DONE` stops its step
 with exit 1. U10 exits 41 when an unread feedback row is not the smoke's; it prints only the count
-and marks nothing read. U12 exits 24 when an identity of U7's after-record is gone.
+and marks nothing read. U12 exits 24 when an identity of U7's after-record is gone, and 1 unless F1,
+F2 and F3 each passed or recorded a snapshot breach (46, below).
 
 **When W8's restart fails (issue #380, rollout p12-20261211).** The play's handler `Restart the
 stack` fails and systemd retries every 30 s. Before this fix the stack's three identity networks
@@ -812,6 +813,42 @@ without W8R.
 W8 does not try to foresee this failure before the restart: with every range fixed and outside
 Docker's pools, the only way left to fail is a network someone made by hand in 10.231.0.0/16, and
 check 1.8 keeps the stack's own ranges apart.
+
+**When a records snapshot failed and recovered (issue #384, rollout p13-20261211).** F1 to F3
+read every snapshot line the running exchange logged (`host/snapshots.sh`) and judge them with
+`deploy/aws/rollout/snapshots.py`. No `records snapshot failed` line: pass. A breach, exit 46, only
+when every failed line has the exchange's form, the last snapshot line is `records snapshot works
+again`, the newest snapshot in the journal is stamped after the last failure, and it is from the new
+process. The step journals `<step> breach` with the times, writes the judge's words to
+`snapshots-<minutes>-verdict.txt` and exits 46: not a pass. A failure with no recovery after it, a
+recovery with no newer snapshot, an old-process snapshot, a line it cannot read or a restart still
+exits 1. A rerun keeps the earlier evidence as `snapshots-<minutes>-<time>.txt`. `all` goes on after
+a journaled breach; U12's record and the `pilot-release` pull request name it, and `all` ends with
+`CLOSED all ... not a pass` and exit 46. Run an F step at least ten minutes past an hour: the hourly
+snapshot's first try is on the hour.
+
+To close p13-20261211 (stopped at F2 with exit 1 while the 07:00 failure had not yet recovered),
+from a clean checkout of the commit that carries this section, with `AWS_PROFILE=fbx-pilot`:
+
+```
+deploy/aws/pilot-rollout.sh p13-20261211 all 6795c4921d2b365fda53ed36d54bd0cf5b59b7b5 deploy/aws/rollout/inputs/p13-20261211.json
+```
+
+**When a later rollout moved the host on before a failed W8 was closed (p12-20261211).** W8R checks
+that the host runs this rollout's images, so it refuses once a later rollout replaced them. Write
+the hand recovery's commands and times in a file, then run
+
+```
+deploy/aws/pilot-rollout.sh <rollout id> superseded <commit> <input> <file saying what was done> <later rollout id> <later input>
+```
+
+It refuses unless W8's play failed at `Restart the stack` alone, no W8R and no U12 passed, the file
+is not empty, and the later rollout is pinned to another commit and to the later input, whose
+`from` is this commit, with its U1 passed (it proved the host ran this commit) and its W8 passed or
+recorded by W8R. It keeps W8's log, adds the breached outage line `(superseded by <later id>)`,
+copies the file to `w8-recovery.txt`, writes `~/.config/fbx/rollout-<id>.txt`, journals
+`superseded closed` with `"budget":"breached"` and exits 47: closed, not a pass. It touches no host
+and opens no pull request; `all` on that rollout refuses afterwards.
 
 The first restart with the fix (rollout p13, input `deploy/aws/rollout/inputs/p13-20261211.json`):
 the play restarts chrony early with both the new ranges and the old 172.20.0.0/24 and
