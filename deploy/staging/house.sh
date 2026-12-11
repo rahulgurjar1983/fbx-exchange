@@ -129,7 +129,7 @@ fi
 
 if [ "$balance" -lt "$need" ]; then
   [ -z "$waiting" ] \
-    || refuse "the house funding $waiting from $funder has $confirmations confirmations and is not credited yet (house $balance sats): run house.sh again after 6 confirmations"
+    || refuse "the house funding $waiting has $confirmations confirmations and is not credited yet (from $funder; house $balance sats): run house.sh again after 6 confirmations"
   funder_ready
   funder_sats() {
     cli -rpcwallet="$funder" getbalances | python3 -I -c 'import json, sys; from decimal import Decimal; print(int(Decimal(str(json.load(sys.stdin)["mine"]["trusted"])) * 100000000))'
@@ -148,5 +148,5 @@ if [ "$balance" -lt "$need" ]; then
   mv "$pending_file.part" "$pending_file"
   refuse "the house holds $balance sats, less than two withdrawal fees ($need sats): sent $fund_sats sats from $funder to the house $house in $txid; run house.sh again after 6 confirmations"
 fi
-[ -z "$waiting" ] || echo "the house funding $waiting from $funder has $confirmations confirmations and is not credited yet"
+[ -z "$waiting" ] || echo "the house funding $waiting has $confirmations confirmations and is not credited yet (from $funder)"
 echo "PASS: house $house on $rail holds $balance sats, at least two withdrawal fees ($need sats)"
