@@ -32,6 +32,7 @@ REMOVE_BREACH = "rm -- /var/lib/fbx/archive-breach && sync -f /var/lib/fbx"
 WRITE_PROBE = "touch /var/lib/fbx/probe && rm -- /var/lib/fbx/probe"
 NOTE_WALK = "public.fbx_note_walk(bigint, bigint, bytea, bigint, bytea, text)"
 BUCKET = "fbx-rails-journal"
+VECTOR = ROOT / "crates" / "fbx-journal" / "tests" / "record_lines_mainnet.json"
 HOSTS = {"rails-primary": ("fbx-exchange-rails-p", "fbx-backup-rails-p"), "rails-restored": ("fbx-exchange-rails-r", "fbx-backup-rails-r")}
 ORDER = [("rails.stack", "rails.writable"), ("rails.authorize_refused_while_running", "rails.custody_refused"),
          ("rails.wal_archiving", "rails.wal_archiving"),
@@ -195,8 +196,8 @@ def recovery_times(disaster, order, custody):
             "order_rto_seconds": round(order - disaster, 3), "custody_rto_seconds": round(custody - disaster, 3)}
 
 
-def authorize_body(token):
-    record = next(json.loads(line) for line in journal_lines() if '"kind":"attempt_authorized"' in line)
+def authorize_body(lines, token):
+    record = next(json.loads(line) for line in lines if '"kind":"attempt_authorized"' in line)
     body = record["body"]
     del body["fence"]
     return {**body, "holder": CUSTODY_HOLDER, "token": token}
@@ -246,13 +247,13 @@ def openssh_key(secret_hex, comment):
             f"ssh-ed25519 {base64.b64encode(blob).decode()} {comment}\n")
 
 
-def journal_lines():
-    document = json.loads((ROOT / "crates" / "fbx-journal" / "tests" / "record_lines_mainnet.json").read_text())
+def journal_lines(path=VECTOR):
+    document = json.loads(Path(path).read_text())
     return [item["line"] for item in document["journals"][0]["lines"]]
 
 
-def journal_sql():
-    lines = journal_lines()[:LINES]
+def journal_sql(lines):
+    lines = lines[:LINES]
     return "".join(["\\set ON_ERROR_STOP on\n", "SELECT fbx_acquire('rails-drill', 10000) AS epoch \\gset\n",
                     "SELECT fbx_append(:epoch, ARRAY[", ",".join(f"$fbx${line}$fbx$" for line in lines), "]);\n",
                     "SELECT fbx_release(:epoch);\n"])
@@ -552,6 +553,13 @@ def drill(m):
     d.stack_env = d.env("rails-primary", secrets_dir)
     state = m.load()
     ctx = {}
+    copy = d.work / "evidence" / "rails-journal.json"
+    command = [sys.executable, "-I", str(HERE / "retime_vector.py"), "--start", m.utc(m.now()).replace("Z", "000Z"),
+               "--loaded", str(LINES), "--out", str(copy)]
+    made = m.run(command, check=False, timeout=600)
+    (d.work / "evidence" / "rails-journal.txt").write_text(" ".join(command) + "\n" + made.stdout + made.stderr)
+    need(made.returncode == 0, f"the drill could not make its re-timed journal: {made.stdout[-300:]} {made.stderr[-600:]}")
+    d.lines = journal_lines(copy)
 
     def stack():
         d.build_tool()
@@ -564,7 +572,7 @@ def drill(m):
         need(stanza.returncode == 0, f"the rails primary's pgBackRest stanza was not created: {stanza.stdout[-300:]} {stanza.stderr[-300:]}")
         d.dc("run", "--rm", "install", timeout=1800)
         d.dc("run", "--rm", "kratos-migrate", timeout=1800)
-        loaded = d.dc("exec", "-T", "postgres", "psql", "-q", "-U", "postgres", "-d", "journal", stdin=journal_sql(), check=False)
+        loaded = d.dc("exec", "-T", "postgres", "psql", "-q", "-U", "postgres", "-d", "journal", stdin=journal_sql(d.lines), check=False)
         need(loaded.returncode == 0, f"the mainnet journal did not load: {loaded.stderr[-800:]}")
         probe_rc, probe_out = d.exchange_sh(WRITE_PROBE)
         verify_writable(probe_rc, probe_out)
@@ -578,7 +586,7 @@ def drill(m):
         present_rc, _ = d.exchange_sh(f"test -f /var/lib/fbx/{MARKER_FILE}")
         verify_marker(present_rc, True)
         need(not d.pause_lines(0), "the authorize probe requires a journal with running rails")
-        status, response = d.internal("custody", "POST", "/internal/v1/authorize", authorize_body(1))
+        status, response = d.internal("custody", "POST", "/internal/v1/authorize", authorize_body(d.lines, 1))
         evidence = {"method": "POST", "path": "/internal/v1/authorize", "status": status, "body": response}
         (d.work / "evidence" / "authorize-while-recovering.json").write_text(json.dumps(evidence, indent=1, sort_keys=True))
         verify_custody_refused(status, response)
@@ -862,7 +870,7 @@ def drill(m):
         need(lease_status == 200 and isinstance(lease, dict) and type(lease.get("token")) is int,
              f"the recovered custody listener did not grant the rig a lease: {lease_status} {lease}")
         token = lease["token"]
-        request = authorize_body(token)
+        request = authorize_body(d.lines, token)
         status, answer = d.internal("custody", "POST", "/internal/v1/authorize", request)
         at = m.now()
         gen, after, _ = ctx["h_archive"].split(":")
