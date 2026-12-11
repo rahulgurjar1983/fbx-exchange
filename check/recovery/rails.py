@@ -521,8 +521,8 @@ class Drill:
             self.agent.wait(timeout=30)
             self.agent = None
 
-    def logs(self, name):
-        logs = self.dc("logs", "--no-color", "--timestamps", "exchange", check=False, timeout=300)
+    def logs(self, name, service="exchange"):
+        logs = self.dc("logs", "--no-color", "--timestamps", service, check=False, timeout=300)
         (self.work / "evidence" / name).write_text(logs.stdout + logs.stderr)
 
 
@@ -656,6 +656,8 @@ def drill(m):
         return {"backup_head": ctx["backup_head"], "journal_head": journal_head, "last_archived": segments}
 
     def disaster():
+        d.logs(f"exchange-{d.primary}-before-disaster.log")
+        d.logs(f"postgres-{d.primary}-before-disaster.log", "postgres")
         ctx["disaster_at"] = m.now()
         d.dc("kill", timeout=300)
         d.dc("down", "-v", "--remove-orphans", timeout=600)
