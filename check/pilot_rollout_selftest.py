@@ -3338,6 +3338,16 @@ def roll_compressed_snapshots_turn_on_only_in_a_settings_only_rollout(rig):
     rc, out, err = r.go(step="U1")
     if rc != 0:
         problems.append(f"a settings-only rollout of the running release may turn compressed snapshots on: {rc} {(out + err)[-300:]}")
+    r = settings_only_rig(rig.tmp, "settings-only-to-u7", compressed_snapshots=True,
+                          expected_new_settings=["FBX_OPEN_REGISTRATION", "FBX_COMPRESSED_SNAPSHOTS"])
+    on = (("after", "settings", "HOST_ENV_NAMES FBX_A,FBX_B,FBX_OPEN_REGISTRATION", "HOST_ENV_NAMES FBX_A,FBX_B,FBX_COMPRESSED_SNAPSHOTS,FBX_OPEN_REGISTRATION"),
+          ("after", "settings", "EXCH_ENV_NAMES FBX_A,FBX_B,FBX_OPEN_REGISTRATION,FBX_LISTEN", "EXCH_ENV_NAMES FBX_A,FBX_B,FBX_COMPRESSED_SNAPSHOTS,FBX_OPEN_REGISTRATION,FBX_LISTEN"),
+          ("after", "settings", "SET FBX_COMPRESSED_SNAPSHOTS 0", "SET FBX_COMPRESSED_SNAPSHOTS 2"),
+          ("after", "settings", "VALUE FBX_COMPRESSED_SNAPSHOTS - -", "VALUE FBX_COMPRESSED_SNAPSHOTS true true"),
+          ("after", "facts", "FACT compressed_snapshots unset", "FACT compressed_snapshots true"))
+    plays, rc, out = u7_of(r, on)
+    if rc != 0 or not plays or plays[0].split()[1] != r.commit or "compressed_snapshots=true" not in plays[0].split():
+        problems.append(f"a settings-only rollout should play the running release with compressed_snapshots=true and pass U7: {rc} {plays} {out[-300:]}")
     r = settings_only_rig(rig.tmp, "settings-only-unreleased", released=False, compressed_snapshots=True)
     rc, out, err = r.go(step="U1")
     if rc == 0 or "settings-only" not in out + err or "pilot-release" not in out + err:
